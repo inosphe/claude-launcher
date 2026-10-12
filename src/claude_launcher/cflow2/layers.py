@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
+import yaml
+
 from .. import config
 from . import ir
 from . import layouts
@@ -336,6 +338,17 @@ def list_definitions(cwd: Optional[str] = None) -> List[Located2]:
             chart = _compile(path, cwd)
         except Exception as exc:  # noqa: BLE001 - a listing must survive any file
             item.error = str(exc) or type(exc).__name__
+            # A procedure with an invalid body still belongs in Procedures.
+            # Metadata is only for display; keep the compiler's error above.
+            try:
+                doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+                if isinstance(doc, dict):
+                    kind = doc.get("kind", ir.KIND_WORKFLOW)
+                    item.kind = kind if kind in ir.KINDS else None
+                    description = doc.get("description")
+                    item.description = description if isinstance(description, str) else ""
+            except (OSError, UnicodeError, yaml.YAMLError):
+                pass
         else:
             item.kind = chart.kind
             item.description = chart.description

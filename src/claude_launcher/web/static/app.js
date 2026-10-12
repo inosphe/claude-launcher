@@ -15757,6 +15757,17 @@ function renderFlowsTabs() {
 
 let flowDefinition = null;
 let flowDefinitionsFor = null;
+let flowDefinitionRows = [];
+let flowDefinitionKind = "workflow";
+let flowDefinitionSelected = null;
+let flowDefinitionRequest = 0;
+let flowDefinitionCatalogRequest = 0;
+let flowDefinitionProject = null;
+const FLOW_DEFINITION_KINDS = {
+  workflow: ["Workflows", "Complete workflows that can be started as runs."],
+  procedure: ["Procedures", "Reusable procedures called by workflows or other procedures."],
+  library: ["Libraries", "Shared procedures, rules and fragments included by other definitions."],
+};
 
 function flowEditorMessage(message, bad = false) {
   const result = $("flow-editor-result");
@@ -15765,10 +15776,14 @@ function flowEditorMessage(message, bad = false) {
 }
 
 function flowEditorDirty() {
-  const dirty = flowDefinition && $("flow-editor-text").value !== flowDefinition.text;
+  const dirty = !!(flowDefinition && $("flow-editor-text").value !== flowDefinition.text);
   $("flow-editor-dirty").textContent = dirty ? "Unsaved changes" : "";
   if (dirty) $("flow-editor-effective").textContent = "";
   return dirty;
+}
+
+function flowEditorCanLeave() {
+  return !flowEditorDirty() || window.confirm("Discard unsaved definition changes?");
 }
 
 async function flowEditorResponse(response) {
@@ -15777,22 +15792,43 @@ async function flowEditorResponse(response) {
   return body;
 }
 
+function flowDefinitionKey(row) {
+  return JSON.stringify([row.name, row.layer, row.path, row.version]);
+}
+
+function flowDefinitionDefaultCwd() {
+  const project = projectsCache.find(p => p.name === currentProject);
+  const sessions = sessionsCache.filter(sessionInCurrentProject);
+  return (project || {}).default_cwd ||
+    (sessions.find(s => s.name === currentName) || sessions[0] || {}).cwd || "";
+}
+
 function openFlowDefinitions() {
   const cwd = $("flow-editor-cwd");
   const choices = $("flow-editor-directories");
   choices.innerHTML = "";
-  for (const dir of [...new Set(sessionsCache.map(s => s.cwd).filter(Boolean))]) {
+  const defaultCwd = flowDefinitionDefaultCwd();
+  for (const dir of [...new Set([defaultCwd, ...sessionsCache.filter(sessionInCurrentProject)
+    .map(s => s.cwd)].filter(Boolean))]) {
     const option = document.createElement("option");
     option.value = dir;
     choices.appendChild(option);
   }
-  if (!cwd.value) cwd.value = (sessionsCache.find(s => s.name === currentName) ||
-                              sessionsCache[0] || {}).cwd || "";
+  let loading = false;
+  if (flowDefinitionProject !== currentProject) {
+    if (!flowEditorCanLeave()) return;
+    flowDefinitionProject = currentProject;
+    cwd.value = defaultCwd;
+    // A project switch is a new catalog even if both default directories match.
+    loading = true;
+    loadFlowDefinitions(true);
+  } else if (!cwd.value && defaultCwd) cwd.value = defaultCwd;
   $("flow-editor-open").onclick = () => loadFlowDefinitions();
-  $("flow-editor-choice").onchange = () => loadFlowDefinition();
+  cwd.onkeydown = event => { if (event.key === "Enter") loadFlowDefinitions(); };
+  $("flow-definition-search").oninput = renderFlowDefinitionList;
   $("flow-editor-text").oninput = flowEditorDirty;
   $("flow-editor-text").onkeydown = event => {
-    if (event.key === "Tab" && !event.shiftKey) {
+    if (event.key === "Tab" && !event.shiftKey && !event.currentTarget.readOnly) {
       event.preventDefault();
       const field = event.currentTarget;
       field.setRangeText("  ", field.selectionStart, field.selectionEnd, "end");
@@ -15804,147 +15840,216 @@ function openFlowDefinitions() {
   };
   $("flow-editor-validate").onclick = () => checkFlowDefinition(false);
   $("flow-editor-save").onclick = () => checkFlowDefinition(true);
-  if (flowDefinitionsFor !== cwd.value) loadFlowDefinitions();
+  renderFlowDefinitionTabs();
+  if (!loading && flowDefinitionsFor !== cwd.value) loadFlowDefinitions();
 }
 
-async function loadFlowDefinitions() {
-  const cwd = $("flow-editor-cwd").value;
-  if (flowEditorDirty() && !window.confirm("Discard unsaved workflow changes?")) {
+function renderFlowDefinitionTabs() {
+  const tabs = $("flow-definition-tabs");
+  tabs.replaceChildren();
+  const kinds = Object.keys(FLOW_DEFINITION_KINDS);
+  for (const [index, kind] of kinds.entries()) {
+    const count = flowDefinitionRows.filter(r => r.kind === kind).length;
+    const tab = el("button", "flow-definition-tab", FLOW_DEFINITION_KINDS[kind][0]);
+    tab.type = "button";
+    tab.id = `flow-definition-tab-${kind}`;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-controls", "flow-definition-list");
+    tab.setAttribute("aria-selected", String(kind === flowDefinitionKind));
+    tab.tabIndex = kind === flowDefinitionKind ? 0 : -1;
+    tab.appendChild(el("span", "flow-definition-tab-count", String(count)));
+    tab.onclick = () => selectFlowDefinitionKind(kind);
+    tab.onkeydown = event => {
+      const offsets = { ArrowRight: 1, ArrowLeft: -1, Home: -index, End: kinds.length - index - 1 };
+      if (!(event.key in offsets)) return;
+      event.preventDefault();
+      const next = kinds[(index + offsets[event.key] + kinds.length) % kinds.length];
+      selectFlowDefinitionKind(next);
+      $(`flow-definition-tab-${flowDefinitionKind}`).focus();
+    };
+    tabs.appendChild(tab);
+  }
+  $("flow-definition-list").setAttribute("aria-labelledby", `flow-definition-tab-${flowDefinitionKind}`);
+  $("flow-definition-kind-note").textContent = FLOW_DEFINITION_KINDS[flowDefinitionKind][1];
+}
+
+function renderFlowDefinitionList() {
+  const list = $("flow-definition-list");
+  list.replaceChildren();
+  const query = $("flow-definition-search").value.trim().toLowerCase();
+  const rows = flowDefinitionRows.filter(r => r.kind === flowDefinitionKind);
+  const shown = rows.filter(r => [r.name, r.description, r.layer, r.path]
+    .some(value => String(value || "").toLowerCase().includes(query)));
+  $("flow-definition-count").textContent = `${shown.length} of ${rows.length} definitions`;
+  if (!shown.length) {
+    list.appendChild(el("p", "flow-definition-empty", query
+      ? "No definitions match your search."
+      : `No ${FLOW_DEFINITION_KINDS[flowDefinitionKind][0].toLowerCase()} found in this directory.`));
+  }
+  for (const row of shown) {
+    const selected = flowDefinitionSelected && flowDefinitionKey(row) === flowDefinitionKey(flowDefinitionSelected);
+    const button = el("button", "flow-definition-item" + (selected ? " selected" : ""));
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(!!selected));
+    button.appendChild(el("strong", "", row.name));
+    const info = [`v${row.version}`, row.layer];
+    if (row.version === 1) info.push("deprecated");
+    if (!row.active) info.push("shadowed");
+    if (row.error) info.push("invalid");
+    button.appendChild(el("span", "flow-definition-item-meta", info.join(" · ")));
+    if (row.description) button.appendChild(el("span", "flow-definition-item-description", row.description));
+    button.title = row.path;
+    button.onclick = () => loadFlowDefinition(row);
+    list.appendChild(button);
+  }
+}
+
+function resetFlowDefinition() {
+  flowDefinition = null;
+  flowDefinitionSelected = null;
+  $("flow-editor-text").value = "";
+  $("flow-editor-effective").textContent = "";
+  $("flow-editor-source").textContent = "";
+  $("flow-definition-title").textContent = "Select a definition";
+  $("flow-definition-description").textContent = "";
+  $("flow-definition-badges").replaceChildren();
+  $("flow-definition-content").classList.add("hidden");
+  flowEditorReadOnly(true);
+  flowEditorDirty();
+}
+
+function selectFlowDefinitionKind(kind) {
+  if (kind === flowDefinitionKind || !flowEditorCanLeave()) return;
+  ++flowDefinitionRequest;
+  flowDefinitionKind = kind;
+  $("flow-definition-search").value = "";
+  resetFlowDefinition();
+  renderFlowDefinitionTabs();
+  renderFlowDefinitionList();
+  const first = flowDefinitionRows.find(r => r.kind === kind);
+  if (first) loadFlowDefinition(first, true);
+  else flowEditorMessage("Choose another category or directory to browse definitions.");
+}
+
+async function loadFlowDefinitions(confirmed = false) {
+  const cwd = $("flow-editor-cwd").value.trim();
+  if (!confirmed && !flowEditorCanLeave()) {
     $("flow-editor-cwd").value = flowDefinitionsFor || cwd;
     return;
   }
-  flowDefinitionsFor = null;
-  flowDefinition = null;
-  $("flow-editor-text").value = "";
-  $("flow-editor-effective").textContent = "";
+  const request = ++flowDefinitionCatalogRequest;
+  ++flowDefinitionRequest;
+  const previous = flowDefinitionSelected;
+  flowDefinitionsFor = cwd;
+  flowDefinitionRows = [];
+  resetFlowDefinition();
+  renderFlowDefinitionTabs();
+  renderFlowDefinitionList();
   flowEditorMessage("Loading definitions…");
   try {
     const data = await flowEditorResponse(await api(
       `/api/cflow/definitions?cwd=${encodeURIComponent(cwd)}`));
-    const choice = $("flow-editor-choice");
-    choice.innerHTML = "";
-    for (const row of data.definitions || []) {
-      const option = document.createElement("option");
-      option.value = JSON.stringify([row.name, row.layer, row.path]);
-      option.textContent = `${row.name} · ${row.layer} · ${row.path.split(/[\\/]/).pop()}` +
-        (row.active ? " · active" : " · shadowed") + " · v1 (deprecated)";
-      choice.appendChild(option);
-    }
-    // The v2 definitions, read-only here: the compiled tree and the static
-    // check's findings (GET /api/cflow2/definition). The 4th element of
-    // the value marks them.
-    for (const row of data.definitions_v2 || []) {
-      const option = document.createElement("option");
-      option.value = JSON.stringify([row.name, row.layer, row.path, 2]);
-      option.textContent = `${row.name} · ${row.layer} · v2` +
-        (row.kind === "procedure" ? " · procedure" : "") +
-        (row.error ? " · invalid" : "") + " · read-only";
-      choice.appendChild(option);
-    }
-    flowDefinitionsFor = cwd;
-    if (choice.options.length) await loadFlowDefinition();
-    else flowEditorMessage("No workflow definitions found in this directory.");
+    if (request !== flowDefinitionCatalogRequest) return;
+    flowDefinitionRows = [
+      ...(data.definitions || []).map(row => ({ ...row, version: 1, kind: "workflow" })),
+      ...(data.definitions_v2 || []).map(row => ({ ...row, version: 2,
+        kind: Object.hasOwn(FLOW_DEFINITION_KINDS, row.kind) ? row.kind : "workflow" })),
+    ].sort((a, b) => b.version - a.version || a.name.localeCompare(b.name));
+    renderFlowDefinitionTabs();
+    renderFlowDefinitionList();
+    const rows = flowDefinitionRows.filter(r => r.kind === flowDefinitionKind);
+    const first = rows.find(r => previous && flowDefinitionKey(r) === flowDefinitionKey(previous)) || rows[0];
+    if (first) await loadFlowDefinition(first, true);
+    else flowEditorMessage("Choose another category or directory to browse definitions.");
   } catch (error) {
-    flowEditorMessage(error.message, true);
+    if (request === flowDefinitionCatalogRequest) {
+      flowDefinitionsFor = null;
+      flowEditorMessage(error.message, true);
+    }
   }
 }
 
-async function loadFlowDefinition() {
-  if (flowEditorDirty() && !window.confirm("Discard unsaved workflow changes?")) {
-    $("flow-editor-choice").value = JSON.stringify([
-      flowDefinition.name, flowDefinition.layer, flowDefinition.path]);
-    return;
-  }
-  const choice = $("flow-editor-choice").value;
-  if (!choice) return;
-  const [name, layer, path, version] = JSON.parse(choice);
-  const cwd = $("flow-editor-cwd").value;
-  flowDefinition = null;
-  $("flow-editor-text").value = "";
-  $("flow-editor-effective").textContent = "";
-  flowEditorReadOnly(version === 2);
-  if (version === 2) {
-    await loadFlowDefinitionV2(cwd, name);
-    return;
-  }
-  flowEditorMessage("Loading source…");
+async function loadFlowDefinition(row, confirmed = false) {
+  if (!confirmed && !flowEditorCanLeave()) return;
+  const request = ++flowDefinitionRequest;
+  const cwd = flowDefinitionsFor;
+  resetFlowDefinition();
+  flowDefinitionSelected = row;
+  renderFlowDefinitionList();
+  $("flow-definition-title").textContent = row.name;
+  $("flow-definition-description").textContent = row.description || "";
+  $("flow-editor-source").textContent = row.path;
+  const badges = [row.kind, `v${row.version}`, row.layer,
+    row.version === 2 ? "Read-only" : "Editable · deprecated"];
+  if (!row.active) badges.push("Shadowed");
+  for (const badge of badges) $("flow-definition-badges").appendChild(el("span", "flow-definition-badge", badge));
+  $("flow-editor-effective-label").textContent = row.version === 2 ? "Compiled structure" : "Effective definition after inheritance";
+  flowEditorMessage("Loading definition…");
   try {
-    const query = new URLSearchParams({ cwd, name, layer, path });
-    flowDefinition = await flowEditorResponse(await api(`/api/cflow/definition?${query}`));
-    $("flow-editor-text").value = flowDefinition.text;
-    $("flow-editor-source").textContent = flowDefinition.path;
-    flowEditorDirty();
-    flowEditorMessage("Source loaded. Validate before saving.");
-    await checkFlowDefinition(false);
+    const query = new URLSearchParams({ cwd, name: row.name });
+    if (row.version === 1) { query.set("layer", row.layer); query.set("path", row.path); }
+    const doc = await flowEditorResponse(await api(`/api/cflow${row.version === 2 ? "2" : ""}/definition?${query}`));
+    if (request !== flowDefinitionRequest) return;
+    $("flow-editor-text").value = doc.text || "";
+    $("flow-editor-source").textContent = doc.path || row.path;
+    $("flow-definition-content").classList.remove("hidden");
+    if (row.version === 1) {
+      flowDefinition = doc;
+      flowEditorReadOnly(false);
+      flowEditorDirty();
+      await checkFlowDefinition(false);
+      return;
+    }
+    $("flow-definition-description").textContent = (doc.chart || {}).description || row.description || "";
+    if (doc.error) { flowEditorMessage(`Does not compile: ${doc.error}`, true); return; }
+    $("flow-editor-effective").textContent = cflow2TreeRows(doc.chart, null)
+      .map(r => "  ".repeat(r.depth) + (r.role ? `${r.role}: ` : "") + `${r.icon} ${r.text}`)
+      .join("\n") || "This library provides reusable definitions through include.";
+    const findings = doc.findings || [];
+    flowEditorMessage([
+      `${Object.keys((doc.chart || {}).nodes || {}).length} nodes · ${(doc.delegations || []).length} delegation points`,
+      ...((doc.chart || {}).warnings || []).map(w => `Warning: ${w}`),
+      ...(findings.length ? findings.map(f => `${f.level}: ${f.code}${f.node ? ` [${f.node}]` : ""}: ${f.message}`)
+        : ["Checks: no findings"]),
+    ].join("\n"), findings.some(f => f.level === "error"));
   } catch (error) {
-    flowEditorMessage(error.message, true);
+    if (request === flowDefinitionRequest) flowEditorMessage(error.message, true);
   }
 }
 
-/* The editor's v2 mode: the source shown read-only, Validate and Save off. */
 function flowEditorReadOnly(on) {
   $("flow-editor-text").readOnly = !!on;
   $("flow-editor-validate").disabled = !!on;
   $("flow-editor-save").disabled = !!on;
-}
-
-/* One v2 definition: its source, the compiled tree (in the "effective"
-   pane) and the static check's findings. */
-async function loadFlowDefinitionV2(cwd, name) {
-  flowEditorMessage("Loading v2 definition…");
-  try {
-    const query = new URLSearchParams({ cwd, name });
-    const doc = await flowEditorResponse(await api(`/api/cflow2/definition?${query}`));
-    $("flow-editor-text").value = doc.text || "";
-    $("flow-editor-source").textContent = doc.path || "";
-    flowEditorDirty();
-    if (doc.error) {
-      flowEditorMessage(`Does not compile: ${doc.error}`, true);
-      return;
-    }
-    $("flow-editor-effective").textContent = cflow2TreeRows(doc.chart, null)
-      .map((r) => "  ".repeat(r.depth) + (r.role ? `${r.role}: ` : "") + `${r.icon} ${r.text}`)
-      .join("\n");
-    const findings = doc.findings || [];
-    flowEditorMessage([
-      "cflow v2 definition (read-only here; edit the file, then 'claunch cflow2 validate').",
-      `${Object.keys((doc.chart || {}).nodes || {}).length} nodes · ${(doc.delegations || []).length} delegation points`,
-      ...((doc.chart || {}).warnings || []).map((w) => `Warning: ${w}`),
-      ...(findings.length
-        ? findings.map((f) => `${f.level}: ${f.code}${f.node ? ` [${f.node}]` : ""}: ${f.message}`)
-        : ["Checks: no findings"]),
-    ].join("\n"), findings.some((f) => f.level === "error"));
-  } catch (error) {
-    flowEditorMessage(error.message, true);
-  }
+  $("flow-editor-validate").classList.toggle("hidden", !!on);
+  $("flow-editor-save").classList.toggle("hidden", !!on);
+  $("flow-editor-mode").textContent = on ? "Read-only · edit the source file to make changes" : "Editable · validate before saving";
 }
 
 async function checkFlowDefinition(save) {
   if (!flowDefinition) return;
-  if (save && !flowEditorDirty()) {
-    flowEditorMessage("No changes to save.");
-    return;
-  }
+  if (save && !flowEditorDirty()) { flowEditorMessage("No changes to save."); return; }
+  const request = flowDefinitionRequest;
+  const definition = flowDefinition;
   const body = {
-    cwd: $("flow-editor-cwd").value,
-    name: flowDefinition.name, layer: flowDefinition.layer, path: flowDefinition.path,
-    text: $("flow-editor-text").value, revision: flowDefinition.revision,
+    cwd: flowDefinitionsFor, name: definition.name, layer: definition.layer, path: definition.path,
+    text: $("flow-editor-text").value, revision: definition.revision,
   };
   $("flow-editor-effective").textContent = "";
   flowEditorMessage(save ? "Validating and saving…" : "Validating…");
   try {
     const endpoint = save ? "/api/cflow/definition" : "/api/cflow/definition/validate";
     const response = await api(endpoint, {
-      method: save ? "PUT" : "POST",
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      method: save ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
     const result = await flowEditorResponse(response);
+    if (request !== flowDefinitionRequest || flowDefinition !== definition) return;
     const validation = result.validation;
     if (save) { flowDefinition = result; flowEditorDirty(); }
+    if ($("flow-editor-text").value !== body.text) return;
     $("flow-editor-effective").textContent = validation.effective_yaml;
     flowEditorMessage([
-      save ? "Saved." : "Valid workflow.",
-      `Deprecated format: ${CFLOW_V1_NOTE}`,
+      save ? "Saved." : "Valid workflow.", `Deprecated format: ${CFLOW_V1_NOTE}`,
       `${validation.steps} steps · start: ${validation.start}`,
       ...validation.bases.map(base => `Inherited: ${base}`),
       ...validation.warnings.map(value => `Warning: ${value}`),
@@ -15952,7 +16057,7 @@ async function checkFlowDefinition(save) {
       ...validation.advice.map(value => `Advice: ${value}`),
     ].join("\n"));
   } catch (error) {
-    flowEditorMessage(error.message, true);
+    if (request === flowDefinitionRequest) flowEditorMessage(error.message, true);
   }
 }
 
@@ -16818,6 +16923,7 @@ function setCurrentProject(name) {
   // with no request, so the pick shows the moment it is made.
   refreshSessions({ cached: true });
   refreshMeshList({ cached: true });
+  if (currentPage === "flows" && flowsSection === "definitions") openFlowDefinitions();
   if (currentPage === "home") renderHome();
   if (currentPage === "chart" || (typeof sessionView !== "undefined" && sessionView === "chart")) {
     globalThis.ChartPage?.render(true);
@@ -17229,6 +17335,7 @@ async function refreshProjects(opts) {
       setCurrentProject("");
     } else renderProjectTabs();
     if (wsOpen) renderWorkspaces();
+    if (currentPage === "flows" && flowsSection === "definitions" && !$("flow-editor-cwd").value) openFlowDefinitions();
     if (currentPage === "home") renderHome();
   }
   // The form's row: only on an opening's read, never the poll's

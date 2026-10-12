@@ -2389,7 +2389,7 @@ def definitions(cwd: str) -> List[dict]:
         return [dict(row) for row in hit[1]]
     rows = [
         {"name": i.name, "layer": i.layer, "path": str(i.path), "version": 2,
-         "kind": i.kind, "error": i.error, "active": True}
+         "kind": i.kind, "description": i.description, "error": i.error, "active": True}
         for i in layers.list_definitions(cwd)
     ]
     _DEFS[cwd] = (stamp, rows)
