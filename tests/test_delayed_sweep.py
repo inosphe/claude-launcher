@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import os
@@ -1663,7 +1664,18 @@ def test_the_runner_is_the_packaged_module_not_a_checkout_copy(tmp_path):
     argv = daemon_sweep.runner_argv(python, "job1", db, scratch)
 
     assert argv[:2] == [python, "-c"]
-    assert QUEUE_MODULE in argv[2] and str(daemon_sweep.package_root()) in argv[2]
+    assert QUEUE_MODULE in argv[2]
+    # The bootstrap is Python source: the root is a string literal, so on
+    # Windows each backslash is written twice. Parse it instead of searching
+    # for the raw path (claunch-6p28b).
+    inserted = [
+        node.args[1].value
+        for node in ast.walk(ast.parse(argv[2]))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "insert" and len(node.args) == 2
+        and isinstance(node.args[1], ast.Constant)
+    ]
+    assert inserted == [str(daemon_sweep.package_root())]
     assert "tools/delayed_sweep.py" not in " ".join(argv)
     assert argv[3:] == ["--database", str(db), "run-one", "--job", "job1",
                         "--scratch", str(scratch)]
