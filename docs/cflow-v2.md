@@ -2684,6 +2684,38 @@ blocks:
 - 데몬 토큰은 서버에 남는다. 두 라우트는 데몬의 인증을 그대로 지나고, 응답 본문에
   자격 증명을 싣지 않는다.
 
+### 2.15 데몬 API 데모 워크플로 (`relay-demo-v2`, claunch-bqwf9)
+
+`relay-demo-v2`는 claunch 데몬 API에만 의존하는 별도 프로세스(데모)를 워크트리에서
+만들고, 데몬과 별개의 relay 터널로 사용자에게 노출한 뒤, 사용자가 thread로 보내는
+요청을 짧은 회차로 처리하는 정의다. claunch-al7b9(결정 타임라인 데모,
+`demos/timeline/`)가 거친 절차를 옮겼다.
+
+쓰는 경우: 본체(데몬 모듈, `web/static`)를 바꾸기 전에 화면과 쓰기 범위를 사용자와
+반복해서 맞춰야 하는 기능. 데모는 데몬 HTTP API만 쓰므로 데몬 재기동 없이 고치고
+다시 띄울 수 있다. 본체로 옮기는 일은 런 끝에 자식 이슈로 남는다.
+
+시작 입력: `issue`(데모 이슈, 비우면 deferrals가 만들어 `flow_input`으로 채운다),
+`demo_dir`(예 `demos/timeline`), `tunnel_name`(데몬 터널과 다른 이름).
+
+| 단계 | 하는 일 | 다음으로 넘어가는 조건 |
+|---|---|---|
+| `align` · `align-confirm` | thread로 설계 질문을 제안서 형식(문제 제기, 선택지, 기대 효과와 리스크)으로 묻고 결정 목록을 만든다 | 사람이 `go`를 고른다(`revise`면 다시 정렬) |
+| `scaffold` | 데몬 클라이언트, 수집기·원장, 투영, 허용 목록 명령, 서버, 개발 루프, `README.md` | verify: 데모 `README.md`가 있고 작업 트리가 깨끗하다 |
+| `relay-list` | `store.relays_config()`의 id와 주소를 읽는다(토큰은 출력하지 않는다) | 개수(`count`)로 분기 |
+| `relay-missing` | relay가 0개일 때 relay 없이 진행할지 묻는다 | 사람이 `local-only` 또는 `stop`을 고른다 |
+| `relay-pick` | relay가 2개 이상일 때 relay id를 선택지로 사람에게 묻는다. 1개면 이 단계 없이 그 relay를 쓴다 | 사람의 답 `decision`이 relay id다 |
+| `relay-connect` | `RelayUplink`로 별도 터널을 등록하고 `https://<relay>/t/<터널>/`을 playwright로 측정한 뒤 주소를 thread로 알린다 | verify: 작업 트리가 깨끗하다 |
+| `iterations` · `iterate` | thread 요청 하나마다 원인 확인 → 수정 → playwright 측정 → 커밋 → `thread_reply` → 이슈 코멘트 | verify: 작업 트리가 깨끗하다. 사용자가 끝내자고 하면 결과 `ended` |
+| `end-confirm` | 반복을 끝낼지 묻는다 | 사람이 `end`를 고를 때만 루프를 나간다 |
+| `deferrals` | 미룬 일과 본체 통합을 이슈의 자식 이슈로 만든다 | verify: `issue`에 parent-child 자식 이슈가 있다 |
+| `wrapup` | 회차별 요약, relay 정보, 자식 이슈 id를 이슈 코멘트와 thread에 남긴다 | — |
+
+모든 작업에 실리는 규칙: 실제 세션에 사용자로 행동하는 명령의 성공 경로를
+실행하지 않는다(거절 경로만 실측), 데몬 재기동·정지를 하지 않는다, 산출물은
+`$CLAUNCH_SCRATCH`·`$CLAUNCH_TEST_DIR`에 둔다, 데몬·relay 토큰은 데모 서버 밖으로
+내보내지 않는다. 검사는 `tests/test_cflow2_relay_demo.py`가 한다.
+
 ## 3. IR
 
 IR은 JSON으로 직렬화되는 statechart다. 버전은 `ir_version`(현재 1)으로 표시한다.
