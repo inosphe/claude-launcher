@@ -222,7 +222,10 @@ let pendingWorktreeMode = "";
 // rows as the draft left them — the browser harness is where the capture is
 // exercised.
 let newFormPristine = null;
-` + ["readNewFormDraft", "newFormDraftAnswer", "saveNewFormDraft",
+// No form here was opened from an agent's spawn request (gds6-k3r4); the
+// guard reads the modal record, which this harness leaves at none.
+let sessionModal = null;
+` + ["spawnRequestForm", "readNewFormDraft", "newFormDraftAnswer", "saveNewFormDraft",
      "setNewFormDraftSelect", "setNewFormDraftCheck",
      "captureNewFormPristine", "restoreNewFormDraft"]
       .map(slice).join("\n") + `

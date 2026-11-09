@@ -181,6 +181,25 @@ const readNewFormDraft = eval(`(${slice("readNewFormDraft")})`);
 const newFormDraftAnswer = eval(`(${slice("newFormDraftAnswer")})`);
 const saveNewFormDraft = eval(`(${slice("saveNewFormDraft")})`);
 
+/* ---- a tab switch puts the seed back (gds6-k3r4) ---------------------- */
+/* The box keeps the answers it was opened with, so a switch between the two
+   tabs re-applies them over the rows that switch's rebuilds dropped. Both
+   halves are named in the source: the view carries the seed, and the tab
+   function hands it back to the applier after the parent's work. */
+const view = src.slice(src.indexOf("function createSessionFormView("),
+                       src.indexOf("function sessionFormView("));
+if (!/seed: options\.seed \|\| null/.test(view)) {
+  failures++;
+  console.error("FAIL the form view must keep the seed so a tab switch can " +
+                "put its answers back");
+}
+const setTab = slice("setSessionModalTab");
+if (!/applySessionModalSeed\(f, view\.seed, \{ retab: true \}\)/.test(setTab)) {
+  failures++;
+  console.error("FAIL setSessionModalTab must re-apply the opening's seed " +
+                "after the rows that follow the parent were redone");
+}
+
 const form = { _seeding: false, elements: {} };
 for (const name of NEW_FORM_DRAFT_FIELDS) {
   form.elements[name] = {
@@ -189,6 +208,9 @@ for (const name of NEW_FORM_DRAFT_FIELDS) {
 }
 const $ = (id) => (id === "new-session" ? form : null);
 const sessionFormView = () => ({ mode: "new" });
+/* The record a form opened for a spawn request carries (gds6-k3r4). */
+let sessionModal = null;
+const spawnRequestForm = eval(`(${slice("spawnRequestForm")})`);
 
 /* The operator's standing answers, as a previous session left them. The
    target row is seeded to a value the draft does not hold, so a leak is
@@ -207,6 +229,20 @@ form.elements.model.value = "operator-choice";
 saveNewFormDraft();
 check("the operator's change after seeding reaches the draft",
       (readNewFormDraft() || {}).model, "operator-choice");
+
+/* ---- a spawn request's form records nothing (gds6-k3r4) -------------- */
+/* The same operator change as above, but the open form belongs to an agent's
+   request: the draft is the person's own and stays as it was. The guard is
+   the request record, so clearing it puts the write back. */
+sessionModal = { spawnRequest: "ccc333" };
+form.elements.model.value = "request-choice";
+saveNewFormDraft();
+check("a form opened for a spawn request leaves the draft alone",
+      (readNewFormDraft() || {}).model, "operator-choice");
+sessionModal = null;
+saveNewFormDraft();
+check("...and the same change on a form that is nobody's request is recorded",
+      (readNewFormDraft() || {}).model, "request-choice");
 
 if (failures) {
   console.error(`\n${failures} failure(s)`);

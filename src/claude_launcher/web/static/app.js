@@ -19622,7 +19622,9 @@ $("new-session").addEventListener("submit", async (e) => {
       return;
     }
     // A launch is a use: its workflow moves to the front of the recent row.
-    workflowRecentRecord(f.workflow.value);
+    // A form opened for a spawn request is the exception (gds6-k3r4): its
+    // answers belong to that request, not to this browser's next opening.
+    if (!spawnRequestForm()) workflowRecentRecord(f.workflow.value);
     f.name.value = "";
     // A resume choice is spent: leaving it selected would point the next
     // Create at the same conversation and quietly open it twice. The role is
@@ -19657,22 +19659,26 @@ $("new-session").addEventListener("submit", async (e) => {
     if (sessionModal) sessionModal.spent = new Set(SESSION_FORM_SPENT);
     syncForkAvailability();
     // What the next opening starts from — the CLI wizard's recall_fields,
-    // and only the rows that actually travelled.
-    saveSpawnRecall({
-      parent: parent ? parent.name : "",
-      profile: body.profile, borrow: body.borrow,
-      null_token: !!body.null_token, role: body.role,
-      // A launch whose row was closed carried no worktree answer, so the
-      // last one the operator did give is kept rather than overwritten with
-      // a "no worktree" the policy picked for them.
-      worktree_mode: worktreeUsable ? worktreeMode : spawnRecall().worktree_mode,
-    });
-    // A child's Model row, under its parent's profile — only when the row
-    // was the operator's to answer; a greyed row holds the parent's model,
-    // which is nobody's pick.
-    if (parent && f.model && !f.model.disabled && f._modelHarness &&
-        (f.model.options || []).length > 1) {
-      saveSpawnModelRecall(parent, f._modelHarness, f.model.value);
+    // and only the rows that actually travelled. Not for a spawn request's
+    // form (gds6-k3r4): what the person answers there answers the agent's
+    // request, and the next quick spawn must not open with it.
+    if (!spawnRequestForm()) {
+      saveSpawnRecall({
+        parent: parent ? parent.name : "",
+        profile: body.profile, borrow: body.borrow,
+        null_token: !!body.null_token, role: body.role,
+        // A launch whose row was closed carried no worktree answer, so the
+        // last one the operator did give is kept rather than overwritten with
+        // a "no worktree" the policy picked for them.
+        worktree_mode: worktreeUsable ? worktreeMode : spawnRecall().worktree_mode,
+      });
+      // A child's Model row, under its parent's profile — only when the row
+      // was the operator's to answer; a greyed row holds the parent's model,
+      // which is nobody's pick.
+      if (parent && f.model && !f.model.disabled && f._modelHarness &&
+          (f.model.options || []).length > 1) {
+        saveSpawnModelRecall(parent, f._modelHarness, f.model.value);
+      }
     }
     const info = await resp.json();
     // The spawn endpoint wraps the child (it also reports the parent and what
@@ -57415,6 +57421,16 @@ function newFormDraftAnswer(control) {
   return control.type === "checkbox" ? !!control.checked : String(control.value ?? "");
 }
 
+/* A form opened from an agent's spawn request (the card's Manual, or Open
+   form on one taken by hand) belongs to THAT request, not to the browser.
+   Whatever is answered in it is this request's, and keeping it would leave
+   the next New session or Spawn child opening on the agent's ask instead of
+   the person's own last answers (gds6-k3r4). Every place the form records an
+   answer in localStorage asks this first. */
+function spawnRequestForm() {
+  return !!(sessionModal && sessionModal.spawnRequest);
+}
+
 function saveNewFormDraft() {
   if (newFormDraftRestoring) return;
   const f = $("new-session");
@@ -57423,6 +57439,7 @@ function saveNewFormDraft() {
   // recording them would make the next New session open on whatever the
   // last spawn request asked for (claunch-8x6v2).
   if (f._seeding) return;
+  if (spawnRequestForm()) return;
   const draft = readNewFormDraft() || {};
   for (const name of NEW_FORM_DRAFT_FIELDS) {
     const answer = newFormDraftAnswer(f.elements[name]);
@@ -57965,6 +57982,10 @@ function createSessionFormView(mode, host, options = {}) {
     modes: host === "page" ? ["new", "spawn"] : (options.modes || [mode]),
     parent: options.parent || "", source: options.source || null,
     newSeed: options.newSeed || null,
+    // The answers the opener seeded the rows with. Kept on the view because
+    // a tab switch redoes the rows that follow the parent, and those
+    // rebuilds drop the seed's answers (see setSessionModalTab).
+    seed: options.seed || null,
   };
 }
 
@@ -58023,8 +58044,12 @@ function ensureOption(select, value, label) {
    Only the keys the seed actually carries are touched: everything else is
    what the browser last used, then the form's own defaults — the same
    precedence the wizard had. */
-function applySessionModalSeed(f, seed) {
+function applySessionModalSeed(f, seed, options) {
   if (!seed) return;
+  // A tab switch puts the seed back over the rows its rebuild dropped
+  // (setSessionModalTab). The context items are the opening's and are put on
+  // once: this pass must not undo an edit made from this box.
+  const retab = !!(options && options.retab);
   // openSessionModal applies the seed TWICE: once as the form opens, and
   // once after the daemon's option fills, which is what puts back a value a
   // picker rebuild dropped. The second pass is the one that used to run
@@ -58064,7 +58089,7 @@ function applySessionModalSeed(f, seed) {
   }
   // The request's context items travel with its task (gds6-bfu7); held
   // outside the named rows, so they are put back whole.
-  if (Array.isArray(seed.opening_contexts) && typeof setOpeningContexts === "function") {
+  if (!retab && Array.isArray(seed.opening_contexts) && typeof setOpeningContexts === "function") {
     setOpeningContexts(seed.opening_contexts);
   }
   // The mesh before the role: the role list is the mesh's. Held the way a
@@ -58432,6 +58457,24 @@ function setSessionModalTab(tab) {
   // have inherited from its parent, written once, the first time the tab is
   // opened (later visits keep what the operator picked there).
   if (want === "new") spendSpawnSameDirectory(f, view);
+  // The tab switch redoes every row that follows the parent — profile,
+  // harness, model, effort, project, directory — and a rebuild starts the row
+  // on the parent's answer or the list's first entry, which is how a spawn
+  // request's own answers fell off the form when a person looked at the other
+  // tab (gds6-k3r4). The seed is put back after that work, the same way
+  // openSessionModal applies it after the daemon's option fills: a row the
+  // person has answered since the box opened is still theirs (_answeredRows).
+  // The opening's context items are left alone here — the seed put them on
+  // once, and a person may have edited them from this box.
+  if (view.seed) {
+    const wasSeeding = !!f._seeding;
+    f._seeding = true;
+    try {
+      applySessionModalSeed(f, view.seed, { retab: true });
+    } finally {
+      f._seeding = wasSeeding;
+    }
+  }
   // The box is sized per tab (child-spawn-open in the sheet).
   if (sessionModal && !sessionModal.fork) {
     const overlay = $("modal-overlay");
@@ -58558,6 +58601,7 @@ async function openSessionModal(opts = {}) {
                spawnRequest: opts.spawnRequest || null };
   f._sessionView = createSessionFormView(tab, "dialog", {
     parent, source: opts.source, newSeed: opts.newSeed,
+    seed: opts.seed || null,
     modes: tab === "fork" ? null : opts.modes,
   });
   // Every answer in an earlier opening belongs to that opening: the seed
