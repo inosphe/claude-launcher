@@ -64721,6 +64721,11 @@ function notify(title, sub, opts) {
     o.routine ? { read: true } : {}
   ));
   if (remote && (remote.dismissed || remote.read === true)) return null;
+  // Raised while the page is still loading: it was there before the page
+  // was, so it goes to the history only and puts up no card
+  // (claunch-0a5nk.1.1). The row above is the record. Guarded: reduced
+  // harnesses slice notify() without the hold.
+  if (typeof noticeCardsHeld !== "undefined" && noticeCardsHeld) return null;
   // With the history panel open the notice goes to the panel only: no card
   // now, and none left behind to pop up once the panel closes (claunch-k2khb).
   if (noticePanelOpen()) return null;
@@ -65238,6 +65243,17 @@ function noticeFlipMove(tops) {
    five-line preview so the reader can tell what the notice is about
    (thread th-e3d6db). */
 const NOTICE_FOLD_MAX_PX = 260;
+/* On a phone (the 600px step) a card folds from a lower height, to the
+   three-line preview style.css clamps it to there (claunch-0a5nk.1.1): the
+   strip shows one card whole, and that card has to leave the screen to the
+   page under it. */
+const NOTICE_FOLD_PHONE_PX = 150;
+
+function noticeFoldMaxPx() {
+  const phone = typeof matchMedia === "function"
+    && matchMedia("(max-width: 600px)").matches;
+  return phone ? NOTICE_FOLD_PHONE_PX : NOTICE_FOLD_MAX_PX;
+}
 
 function noticeFoldSet(node, toggle, flip) {
   const folded = flip ? !node.classList.contains("folded") : true;
@@ -65267,7 +65283,7 @@ function noticeFoldClassify(node) {
   const height = node.getBoundingClientRect().height;
   if (!height) return;             // hidden surface: measured again when shown
   node.__noticeFoldClassified = true;
-  if (height <= NOTICE_FOLD_MAX_PX) return;
+  if (height <= noticeFoldMaxPx()) return;
   const keep = (child) =>
     /(?:^|\s)(?:notice-title|notice-row-head|gate-actions|notice-when|notice-close)(?:\s|$)/
       .test(child.className || "");
@@ -65372,7 +65388,10 @@ function noticeCardPlace(host, node, at, opts) {
 }
 
 /* The first frame is up: the held cards go on screen, in the order they
-   arrived (noticeCardPlace re-sorts by stamp anyway, so a card that aged
+   arrived. What is held is only what arrived after its kind's first answer:
+   a notice raised during the loading window goes to the history alone
+   (notify), and a request the first answer listed is kept quiet
+   (gateFirstLoadQuiet), so neither is queued here (claunch-0a5nk.1.1) (noticeCardPlace re-sorts by stamp anyway, so a card that aged
    while it waited lands where its own age says). Called once, from boot().
    `__noticeDropped` is what the cards put away while they were held carry:
    a request that was answered, hidden or reminded before the page stood has
@@ -65508,6 +65527,9 @@ function gateRemindChip(type, rid) {
    before. */
 function gateRemind(type, rid, after) {
   const id = String(rid);
+  // A reminder asks for the card back at its time: a request kept quiet at
+  // load is not to stay quiet past it.
+  gateFirstLoadQuiet.delete(`${type}:${id}`);
   const choice = noticeRemindChoice(after) || NOTICE_REMIND_CHOICES[0];
   const now = Date.now();
   gateRemindIds.set(`${type}:${id}`, {
@@ -65985,8 +66007,9 @@ function gateHistorySettle(type, rid, status) {
 /* Reconciles one gate's poll: settles the rows whose request is no longer
    pending, and forgets hidden ids that can no longer come back. `all` is
    every record the poll returned, settled ones included. */
-function gateHistorySync(type, pending, all) {
+function gateHistorySync(type, pending, all, opts) {
   gatePending[type] = pending;
+  if (!opts || opts.prime !== false) gateFirstLoadPrime(type, pending);
   const live = new Set(pending.map((r) => String(r.id)));
   const byId = new Map((all || []).map((r) => [String(r.id), r]));
   for (const entry of noticeHistory) {
@@ -66015,6 +66038,11 @@ function gateHistorySync(type, pending, all) {
     if (rec.type === type && !live.has(rec.rid)) { gateRemindIds.delete(id); reminded = true; }
   }
   if (reminded) gateRemindSave();
+  // A quiet id goes with its request too: a reused id is a new request.
+  for (const id of [...gateFirstLoadQuiet]) {
+    const [kind, ...rest] = id.split(":");
+    if (kind === type && !live.has(rest.join(":"))) gateFirstLoadQuiet.delete(id);
+  }
   noticeBellPaint();
   noticePanelPaint();
 }
@@ -66032,7 +66060,37 @@ function gateIsHidden(type, rid) {
    chip, because a reminded request is not hidden — the reader asked for it
    back, and the row says when. */
 function gateCardAside(type, rid) {
-  return gateIsHidden(type, rid) || gateRemindDown(type, rid);
+  return gateIsHidden(type, rid) || gateRemindDown(type, rid)
+    || gateFirstLoadQuiet.has(`${type}:${rid}`);
+}
+
+/* No burst on entering the page (claunch-0a5nk.1.1). The requests a kind's
+   first answer lists were already waiting before this page was opened: they
+   go to the bell and the panel's Waiting on you, and put up no card. A
+   request that arrives after that answer puts up its card as before.
+
+   The set is this page's own and is not stored. It is not Hide: Hide is
+   per request, kept across reloads, and takes the request off the bell's
+   count; a quiet request keeps its place in the count and in Waiting on you,
+   and its row carries Show card to put the card up after all. The user's
+   answer on what counts as first: everything the first answer lists, also
+   what arrived while the page was closed (plan decision d-closed).
+
+   Primed in gateHistorySync, the one call every gate refresh makes with its
+   whole pending list once the daemon answered — so a kind whose first read
+   failed is primed by the first read that succeeds, and a later boot()
+   (the daemon came back) primes nothing again. */
+const gateFirstLoadQuiet = new Set();
+const gateFirstLoadPrimed = new Set();
+
+function gateFirstLoadPrime(type, pending) {
+  if (gateFirstLoadPrimed.has(type)) return;
+  gateFirstLoadPrimed.add(type);
+  for (const rec of pending || []) gateFirstLoadQuiet.add(`${type}:${String(rec.id)}`);
+}
+
+function gateIsQuiet(type, rid) {
+  return gateFirstLoadQuiet.has(`${type}:${rid}`);
 }
 
 function gateHide(type, rid) {
@@ -66054,6 +66112,8 @@ function gateHide(type, rid) {
 
 function gateUnhide(type, rid) {
   gateHiddenIds.delete(`${type}:${rid}`);
+  // Show card on a request kept quiet at load puts its card up as well.
+  gateFirstLoadQuiet.delete(`${type}:${rid}`);
   // "Show card" also ends a reminder (claunch-6scxn): both presses mean "put
   // this card back now", and a reminder left standing would take it down
   // again at its next step, which is the opposite of what was asked.
@@ -66375,6 +66435,13 @@ function noticePanelGateRow(type, rec) {
     head.appendChild(gateRemindChip(type, rid));
     actions.appendChild(noticePanelButton(
       "Show card", "", "bring this card back now and drop the reminder",
+      () => gateUnhide(type, rid)
+    ));
+  } else if (!hidden && gateIsQuiet(type, rid)) {
+    // Waiting since before this page was opened, so no card went up for it
+    // (claunch-0a5nk.1.1); the press puts one up.
+    actions.appendChild(noticePanelButton(
+      "Show card", "", "put a card for this request in the corner",
       () => gateUnhide(type, rid)
     ));
   }
@@ -68810,7 +68877,7 @@ async function refreshMeshJoinGate() {
 const RUN_GATE_PREFIX = "run-gate-";
 /* The last records handed in, so a card shown again (gateUnhide) or a
    kind unhidden is redrawn without waiting for the next poll. */
-let runGateLast = { pending: [], settled: [] };
+let runGateLast = { pending: [], settled: [], fed: false };
 /* The message of each session's pending nudge: the driver's own line rides
    on the run's card instead of a second card (refreshNudgeGate). */
 let runGateNudgeNotes = {};
@@ -68954,11 +69021,17 @@ function runGateSync(pending, settled) {
 }
 
 function applyRunGate(pending, settled) {
-  runGateLast = { pending: pending || [], settled: settled || [] };
+  // `fed`: a cflow poll has handed records over. A redraw of the last list
+  // (noticeGateRefresh, a reminder coming due at load) before that passes
+  // the empty initial list back, and that is no answer: it must not count
+  // as the kind's first one (claunch-0a5nk.1.1), or the real first list
+  // would put up every card at once.
+  const fed = runGateLast.fed || pending !== runGateLast.pending;
+  runGateLast = { pending: pending || [], settled: settled || [], fed };
   const host = $("notices");
   if (!host) return;
   const recs = runGateLast.pending.map((r) => ({ ...r, status: "pending" }));
-  gateHistorySync("ask", recs, runGateLast.settled.concat(recs));
+  gateHistorySync("ask", recs, runGateLast.settled.concat(recs), { prime: fed });
   const seen = new Set();
   for (const rec of recs) {
     const key = RUN_GATE_PREFIX + rec.id;

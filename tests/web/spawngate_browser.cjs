@@ -130,6 +130,11 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
     // Reads go one by one, so the route above sees each path (the batch
     // endpoint is not what is under test).
     await page.evaluate(() => { window.batchable = () => false; });
+    // boot() is cut out, so this read would be the kind's first answer, and
+    // the requests it lists would be kept quiet as waiting before the page
+    // opened (claunch-0a5nk.1.1). The page here is one that already had its
+    // first answer, with nothing in it: these requests arrive after it.
+    await page.evaluate(() => gateFirstLoadPrime("spawn", []));
     await page.evaluate(() => refreshSpawnGate());
 
     const spawnCard = page.locator('.notice.spawn-gate', { hasText: 'no running session does it' });

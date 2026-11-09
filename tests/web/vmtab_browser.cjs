@@ -192,12 +192,26 @@ const server = http.createServer((req, res) => {
     assert.match(await page.getAttribute("#vm-view iframe", "src"), /vm\?embed=1$/);
     const frame = page.frameLocator("#vm-view iframe");
 
-    // 1b. the nav item counts the pending requests and the dashboard raised one card for them
+    // 1b. the nav item counts the pending requests. The request was waiting
+    //     before the page opened, so it is in the history and puts up no
+    //     card (claunch-0a5nk.1.1); one that arrives later puts up its card.
     await page.waitForFunction(() => { const b = document.getElementById("vm-nav-badge"); return b && !b.hidden && b.textContent === "1"; }, null, { timeout: 8000 });
-    await page.waitForFunction(() => /s2 asks for a VM/.test(document.getElementById("notices").innerText), null, { timeout: 8000 });
-    const cardText = await page.locator("#notices").innerText();
-    assert.match(cardText, /VM alpha: scopes: files\+exec; share out \(rw, WRITE\) \/work\/out/);
-    assert.equal(await page.locator("#notices .notice", { hasText: "s2 asks for a VM" }).count(), 1, "one card per request");
+    await page.waitForFunction(() => booted === true, null, { timeout: 8000 });
+    const loadRow = await page.evaluate(() => {
+      const e = noticeHistory.find((r) => /s2 asks for a VM/.test(r.title || ""));
+      return e ? e.sub : null;
+    });
+    assert.match(loadRow || "", /VM alpha: scopes: files\+exec; share out \(rw, WRITE\) \/work\/out/,
+      "the waiting request is in the notification history");
+    assert.equal(await page.locator("#notices .notice", { hasText: "s2 asks for a VM" }).count(), 0,
+      "no card for a request that was waiting at load");
+    VM.requests.push({ id: "r9", session: "s7", scopes: ["files"], reason: "later", shares: [] });
+    await page.evaluate(() => refreshVmRequests());   // the next poll's read
+    await page.waitForFunction(() => /s7 asks for a VM/.test(document.getElementById("notices").innerText), null, { timeout: 15000 });
+    assert.equal(await page.locator("#notices .notice", { hasText: "s7 asks for a VM" }).count(), 1, "one card per request");
+    VM.requests.pop();
+    await page.evaluate(() => refreshVmRequests());
+    await page.waitForFunction(() => !/s7 asks for a VM/.test(document.getElementById("notices").innerText), null, { timeout: 15000 });
 
     // 2. the panel and the register form
     await frame.locator(".vm-card", { hasText: "alpha" }).waitFor({ timeout: 5000 });

@@ -290,6 +290,10 @@ function build(opts) {
     "confirm", "prompt",
     "__doc", "__win", "sessionsCache",
     code +
+    // The page modelled here already had each kind's first answer, so a
+    // request a read lists arrives after it and puts up its card
+    // (claunch-0a5nk.1.1: the first answer's requests are kept quiet).
+    "\nfor (const s of NOTICE_SOURCES) gateFirstLoadPrimed.add(s.id);" +
     "\nreturn {notify, refreshRestartGate, refreshGotoGate, refreshReposyncGate, runGateSync," +
     " refreshNudgeGate, refreshMeshJoinGate, noticeGatePoll," +
     " refreshSpawnGate, refreshResumeGate, refreshKillGate," +

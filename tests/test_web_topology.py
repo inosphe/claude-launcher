@@ -791,6 +791,7 @@ BROWSER_CHECKS = [
         "noticewrap_browser.cjs",
         "noticefold_browser.cjs",
         "noticeload_browser.cjs",
+        "noticestack_browser.cjs",
         "sessiontooltip_browser.cjs",
         "skipconfirm_browser.cjs",
 ]
