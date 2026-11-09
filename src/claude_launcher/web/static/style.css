@@ -4745,6 +4745,14 @@ body.split-float .split-frame-grip:hover {
   mask-image: linear-gradient(#000 8.5em, transparent);
 }
 .sess-task-more { margin: 8px 0 0; }
+/* A section list that grew past its fold limit (sessFold in app.js): the
+   toggle names how many rows are behind it, and the rows leave the flow
+   until it is pressed. A closed fold costs the rail nothing — the heading
+   above it still says what the section is and how much of it there is. */
+.sess-fold { margin-top: 6px; }
+.sess-fold-toggle { margin: 0; padding: 4px 10px; font-size: 12px; }
+.sess-fold-body { margin-top: 6px; }
+.sess-fold.folded .sess-fold-body { display: none; }
 /* What the opening carried besides its text: image thumbnails in a wrapping
    row (each opens full size), then the uploaded files as download links. */
 .sess-task-attach { margin-top: 8px; }

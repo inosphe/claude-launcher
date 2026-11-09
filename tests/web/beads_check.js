@@ -40,6 +40,13 @@ function slice(name) {
   }
   throw new Error("unbalanced " + name);
 }
+/* A one-line `const` from app.js, so the rail's fold limit is the app's and
+   not a number retyped here. */
+function constLine(name) {
+  const m = src.match(new RegExp(`^const ${name} = .*$`, "m"));
+  if (!m) throw new Error("missing const " + name);
+  return m[0] + "\n";
+}
 
 /* ---- stub DOM ---------------------------------------------------------- */
 function node(tag) {
@@ -110,6 +117,8 @@ new Function(
   + slice("beadsStatusBadge") + slice("beadsPriBadge") + slice("beadsIssueRow")
   + slice("beadsBoardLabel") + slice("beadsBoardWhere")
   + slice("beadsNameOfRoot") + slice("sessBeadsBoardLine")
+  + constLine("SESS_FOLD_ROWS") + constLine("sessFoldOpen")
+  + slice("sessFold")
   + slice("localStamp") + slice("sessBeads") + slice("sessBeadsCreate")
   + slice("sessBeadsCreateForm") + slice("sessBeadsFiledNote")
   + slice("url")
@@ -241,6 +250,22 @@ check("the answer line names the issue, where it went, and whether the session w
       ["t-1 filed by user, assigned as s1's issue · notice queued to the session",
        "t-2 filed by user, assigned on s1's queue · no notice sent"]);
 check("the heading counts", box.kids[0].text, "Beads (1)");
+
+/* A session that a dozen issues name is a long list in a rail read for one
+   fact at a time, so the rows fold (sessFold, claunch-r9s3j). The verbs --
+   file an issue, open the board -- stay outside the fold. */
+box = railOf({ name: "s1", status: "idle" },
+             { issue: null, issues: Array.from({ length: 12 }, (_, i) => ({
+               id: `i${i}`, title: `issue ${i}`, status: "open", priority: 2,
+             })) });
+check("a long issue list folds", box.find("sess-fold").length, 1);
+check("with every issue still behind the fold", box.find("beads-row").length, 12);
+check("the toggle counts them",
+      box.find("sess-fold-toggle")[0].text, "Show all 12 issues");
+check("the create form stays outside the fold",
+      box.find("sess-fold")[0].find("sess-beads-create").length, 0);
+check("and so does the way to the board",
+      box.find("sess-fold")[0].kids.some((k) => k.text === "Open board"), false);
 
 box = railOf({ name: "s1", status: "exited" }, { issues: [] });
 check("an exited session gets no create form", box.find("sess-beads-create").length, 0);

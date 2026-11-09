@@ -35663,7 +35663,16 @@ function sessBeads(data) {
   if (!issues.length) {
     box.appendChild(el("p", "wf-note", "no issue on the board names this session"));
   }
-  for (const i of issues) box.appendChild(beadsIssueRow(i, { compact: true }));
+  // The rows are their own node so a session that a dozen issues name can
+  // fold the list (sessFold). The create form and the way to the board
+  // stay outside the fold: they are the section's verbs, not its rows.
+  if (issues.length) {
+    const list = el("div", "sess-beads-list");
+    for (const i of issues) list.appendChild(beadsIssueRow(i, { compact: true }));
+    box.appendChild(typeof sessFold === "function"
+      ? sessFold(s.name, "beads", list, issues.length, "issues")
+      : list);
+  }
   if (s.name && s.status !== "exited") {
     box.appendChild(sessBeadsCreate(s.name, !!b.issue));
   }
@@ -35987,6 +35996,7 @@ function sessCommits(data) {
   // directory the daemon has none of, and neither is evidence about commits.
   if (!c) return box;
   const rows = c.commits || [];
+  const name = data.session && data.session.name;
   box.appendChild(el("h3", null, `Commits (${c.count || rows.length || 0})`));
   box.appendChild(el("p", "wf-note",
     "what this session committed in its directory, read from the " +
@@ -35996,6 +36006,10 @@ function sessCommits(data) {
     box.appendChild(el("p", "wf-note", "no stamped commit found"));
     return box;
   }
+  // The rows go into their own node so a long round's list can be folded
+  // behind its heading (sessFold): ten commit rows is where the list starts
+  // pushing the sections under it off the rail.
+  const list = el("div", "sess-commit-list");
   for (const r of rows) {
     const row = el("div", "sess-commit");
     row.appendChild(el("span", "sess-commit-sha", r.short || ""));
@@ -36005,13 +36019,17 @@ function sessCommits(data) {
     row.appendChild(el("span", "sess-commit-bits", bits.join("  ·  ")));
     row.title = r.sha || "";
     // The row opens the commit's page (commit-page.js, claunch-tb145).
-    const name = data.session && data.session.name;
     if (name && r.sha && globalThis.CommitPage) {
       globalThis.CommitPage.link(row, r.sha, { session: name });
       row.title = `${r.sha}\nclick: open the commit and its diff`;
     }
-    box.appendChild(row);
+    list.appendChild(row);
   }
+  // Guarded like the panel's other late helpers: the node harnesses slice
+  // this builder alone, without the fold's state.
+  box.appendChild(typeof sessFold === "function"
+    ? sessFold(name, "commits", list, rows.length, "commits", 10)
+    : list);
   return box;
 }
 
@@ -53170,7 +53188,13 @@ function sessStoragePanel(name) {
       tbody.appendChild(tr);
     }
     table.appendChild(tbody);
-    tableBox.appendChild(table);
+    // The rows are the section's whole point, but a scratch directory holds
+    // more of them than anyone reads here, so past eight the table folds
+    // and the totals above it stay (sessFold). The total is what a reader
+    // opens this section for; the paths are what they open it *then*.
+    tableBox.appendChild(typeof sessFold === "function"
+      ? sessFold(name, "storage", table, rows.length, "entries")
+      : table);
   };
   const seen = sessStorageSeen.get(name);
   if (seen && Date.now() - seen.at < 60000) draw(seen.doc, seen.error);
@@ -53243,6 +53267,62 @@ const sessTaskOpen = new Set();   // session names whose task is unfolded
    much of the rail the section takes, not what the task says. */
 function taskIsLong(text) {
   return text.split("\n").length > 8 || text.length > 480;
+}
+
+/* ---- the sections that grow with the work --------------------------------
+
+   A panel is read one fact at a time, and four of its sections grow with the
+   work rather than with the session: the scratch directory's entries, the
+   commits a round left, a leader's children, and the board issues that name
+   the session. A long list in any of them stops being what the reader came
+   for and becomes what they scroll past on every visit — s29's panel, with
+   all four at once, is where this was reported (claunch-r9s3j).
+
+   So a list past its own limit is drawn as a fold: the section's heading and
+   its explanation stay, the rows go behind a toggle that names how many
+   there are. Under the limit the builder returns the list unwrapped, so a
+   short section reads exactly as it did and a fold is never a decoration.
+
+   `body` is the node the rows were built into and `rows` how many it holds.
+   The limit is per section because the rows are not the same height: a
+   commit row is two lines at the rail's width, a storage row is one.
+
+   Which folds are open is held in sessFoldOpen, keyed "<session>/<section>",
+   and not on the node — the 2s poll rebuilds every node in this panel, so
+   state kept on the node would fold shut under the reader's hand, the same
+   reason sessTaskOpen exists. Keying by session means the panel repointed at
+   another session does not inherit a fold, and the same session keeps it. */
+const SESS_FOLD_ROWS = 8;
+const sessFoldOpen = new Set();   // "<session>/<section>" of the unfolded lists
+
+function sessFold(name, key, body, rows, noun, limit) {
+  const max = Number.isFinite(limit) ? limit : SESS_FOLD_ROWS;
+  if (!(rows > max)) return body;
+  const k = `${name || ""}/${key}`;
+  const open = sessFoldOpen.has(k);
+  const wrap = el("div", "sess-fold" + (open ? "" : " folded"));
+  const toggle = el(
+    "button", "wf-btn option sess-fold-toggle",
+    open ? `Hide ${rows} ${noun}` : `Show all ${rows} ${noun}`
+  );
+  toggle.type = "button";
+  // For a screen reader, which cannot count the rows the toggle is hiding.
+  if (typeof toggle.setAttribute === "function") {
+    toggle.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+  toggle.title = open
+    ? "fold this list back to its heading"
+    : `this section holds ${rows} ${noun}; the rest of the panel is below it`;
+  toggle.addEventListener("click", () => {
+    if (open) sessFoldOpen.delete(k);
+    else sessFoldOpen.add(k);
+    refreshSession();   // redraw now, not at the poll's leisure
+  });
+  const inner = el("div", "sess-fold-body");
+  inner.appendChild(body);
+  wrap.appendChild(toggle);
+  wrap.appendChild(inner);
+  return wrap;
 }
 
 function sessTask(s) {
@@ -59576,6 +59656,10 @@ function renderSessKids(bodyEl, doc) {
       "no children — the quick job form above spawns one"));
     return;
   }
+  // The roster goes into its own node so a leader with a dozen children can
+  // fold it (sessFold); the nudge below stays outside the fold, because it
+  // is the section's verb and it names the idle children itself.
+  const list = el("div", "sess-kids-list");
   for (const k of kids) {
     const row = el("div", "sess-kid");
     // The children endpoint carries the status word only; the grade's
@@ -59594,8 +59678,11 @@ function renderSessKids(bodyEl, doc) {
       row.appendChild(el("span", "meta sess-kid-flow",
         `${k.cflow.workflow || "run"}${k.cflow.step ? " · " + k.cflow.step : ""}`));
     }
-    bodyEl.appendChild(row);
+    list.appendChild(row);
   }
+  bodyEl.appendChild(typeof sessFold === "function"
+    ? sessFold(bodyEl.dataset.slot, "children", list, kids.length, "children")
+    : list);
 
   const idle = kids.filter((k) => k.status === "idle").map((k) => k.name);
   const nudge = el(
