@@ -499,7 +499,10 @@ function mdLite(src) {
       out.push(`<ul>${buf.map((b) => `<li>${inline(b)}</li>`).join("")}</ul>`); continue;
     }
     if (!ln.trim()) { i++; continue; }
-    const buf = [];
+    // The first line always goes in: a line the stop pattern matches but no
+    // branch above took (e.g. "| a | b" with no closing pipe) used to leave
+    // `i` where it was and loop forever, freezing the page (th-4c735a).
+    const buf = [lines[i++]];
     while (i < lines.length && lines[i].trim() && !/^(```|#{1,4}\s|\s*\||\s*([-*]|\d+\.)\s)/.test(lines[i])) buf.push(lines[i++]);
     out.push(`<p>${buf.map(inline).join("<br>")}</p>`);
   }
