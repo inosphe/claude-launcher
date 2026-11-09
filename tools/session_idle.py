@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from claude_launcher.gates import session_idle as _impl  # noqa: E402
 
 # The module's names, private ones included, so a caller that loads this file
-# (tests/test_gate_session_idle.py) reads the same functions and constants.
+# (tests/test_gds_job_v2.py) reads the same functions and constants.
 globals().update(
     {k: v for k, v in vars(_impl).items() if not (k.startswith("__") and k.endswith("__"))}
 )
