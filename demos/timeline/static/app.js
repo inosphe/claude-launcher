@@ -566,7 +566,7 @@ function facts(d) {
   const t = Date.parse(d.t);
   const end = d.state === "open" ? Date.parse(st.view.now) : (d.t_close ? Date.parse(d.t_close) : t);
   return `<dl class="facts">
-    <dt>세션</dt><dd>${esc(d.session || "–")} ${s.category ? `<span class="badge">${esc(s.category)}</span>` : ""}${s.run ? ` <span class="badge" title="워크플로 런 진행 중">${esc(s.run.workflow)} · ${esc(s.run.status)}</span>` : ""}${s.role ? ` <span class="badge">${esc(s.role)}</span>` : ""}</dd>
+    <dt>세션</dt><dd>${esc(d.session || "–")} ${winBtn(d.session)} ${s.category ? `<span class="badge">${esc(s.category)}</span>` : ""}${s.run ? ` <span class="badge" title="워크플로 런 진행 중">${esc(s.run.workflow)} · ${esc(s.run.status)}</span>` : ""}${s.role ? ` <span class="badge">${esc(s.role)}</span>` : ""}</dd>
     <dt>레인</dt><dd>${lane ? `${esc(lane.ref)} · ${esc(trunc(lane.title, 60))}` : esc(d.lane)}</dd>
     ${lane ? `<dt>밴드</dt><dd>${esc(lane.band)}</dd>` : ""}
     ${s.project ? `<dt>project</dt><dd>${esc(s.project)}</dd>` : ""}
@@ -668,7 +668,7 @@ function eventCard(ev) {
   const t = Date.parse(ev.t);
   return `<div class="card-head"><span class="badge">${esc(SOURCE_LABEL[ev.source] || ev.source)}</span></div>
     <div class="title">${esc(trunc(ev.title, 120))}</div>
-    <dl class="facts"><dt>세션</dt><dd>${esc(ev.session)}</dd><dt>시각</dt><dd>${fmtTime(t, true)}</dd></dl>
+    <dl class="facts"><dt>세션</dt><dd>${esc(ev.session)} ${winBtn(ev.session)}</dd><dt>시각</dt><dd>${fmtTime(t, true)}</dd></dl>
     <div class="body" id="ev-body">${mdLite(ev.excerpt)}</div><div id="result"></div>
     ${sessionTools(ev.session, ev.key.startsWith("tmsg:") || ev.key.startsWith("umsg:") ? { thread: ev.key.split(":")[1], title: ev.title } : null)}`;
 }
@@ -679,7 +679,7 @@ function laneCard(laneId) {
   const decs = st.layout.decisions.filter((d) => d.lane === laneId);
   return `<div class="card-head"><span class="badge">${l.kind === "issue" ? "beads 이슈" : "세션"}</span>${l.status ? `<span class="badge">${esc(l.status)}</span>` : ""}</div>
     <div class="title">${esc(l.ref)} · ${esc(l.title)}</div>
-    <dl class="facts"><dt>밴드</dt><dd>${esc(l.band)}</dd><dt>세션</dt><dd>${esc(l.sessions.join(", ") || "–")}</dd>
+    <dl class="facts"><dt>밴드</dt><dd>${esc(l.band)}</dd><dt>세션</dt><dd>${l.sessions.length ? l.sessions.map((n) => `${esc(n)} ${winBtn(n)}`).join(" ") : "–"}</dd>
     <dt>결정</dt><dd>대기 ${decs.filter((d) => d.state === "open").length} · 구간 안 ${decs.length}</dd>
     ${l.members && l.members.length ? `<dt>묶인 이슈</dt><dd>같은 세션이 함께 다루는 이슈 ${l.members.length}개<ul class="members">${l.members.map((m) => `<li>${esc(m.id)}${m.status ? ` (${esc(m.status)})` : ""} · ${esc(trunc(m.title, 60))}</li>`).join("")}</ul></dd>` : ""}</dl>
     <div id="result"></div>${sessionTools(l.sessions[l.sessions.length - 1])}`;
@@ -961,9 +961,76 @@ $("#cap").onchange = (e) => { const v = e.target.value; st.showFolded = v === "a
 for (const k of ["project", "mesh", "reports"]) $(`#ov-${k}`).onchange = (e) => { st.ov[k] = e.target.checked; render(); };
 window.addEventListener("resize", () => render());
 window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && st.win) { closeWin(); return; }
   if (e.target instanceof Element && e.target.closest("textarea,input,select")) return;
+  if (e.key === "o" && !st.win) { const d = st.layout.decisions.find((x) => x.key === st.selected); const l = st.selectedLane && laneLabel(st.selectedLane); const n = d ? d.session : l && l.sessions[l.sessions.length - 1]; if (n) openWin(n); return; }
   if (e.key === "j" || e.key === "ArrowRight") moveCursor(1);
   if (e.key === "k" || e.key === "ArrowLeft") moveCursor(-1);
 });
 
 load(true).then(() => { loadCmdLog(); poll(); });
+
+/* ---------- session window (th-4c735a 2026-11-10) ----------
+   The dashboard's own session page (#/s/<name>: header buttons, terminal,
+   bottom/right panes, input form) in an iframe over the timeline. Nothing is
+   re-implemented: the frame is the dashboard, with the dashboard's auth.
+   Through the relay both pages are on one origin (/t/<daemon>/ and
+   /t/<demo>/), so the frame's left session rail is hidden by a style injected
+   into it; on a cross-origin address (local 127.0.0.1 ports) the frame shows
+   the page as it is and the window says so.
+   Closing: Escape, a click outside the window, or ✕. Escape typed inside the
+   frame closes only when the key is not going to the terminal or a text
+   field there, because Escape in the terminal is the session's interrupt. */
+function winBtn(session) {
+  if (!session) return "";
+  return `<button class="win-btn" data-win="${esc(session)}" title="세션 ${esc(session)}을 창으로 엽니다 (o)">창으로 열기</button>`;
+}
+function dashUrl(session) {
+  return `${st.view.dashboard.replace(/#.*$/, "")}#/s/${encodeURIComponent(session)}`;
+}
+// #notices: the dashboard's floating notice cards are about every session and
+// would cover this one; the timeline itself is where those decisions are shown.
+const FRAME_STYLE = `#sidebar, #rail-split, #mobile-top, #mobile-bottom, #mobile-tabs, #notices { display: none !important; }
+#main { width: 100% !important; }`;
+function openWin(session) {
+  closeWin();
+  const url = dashUrl(session);
+  const s = (st.view.sessions || {})[session] || {};
+  const box = document.createElement("div");
+  box.id = "win-backdrop";
+  box.innerHTML = `<div id="win" role="dialog" aria-label="세션 ${esc(session)}">
+    <div class="win-bar"><b>${esc(session)}</b>${s.category ? ` <span class="badge">${esc(s.category)}</span>` : ""}
+      <span class="win-task">${esc(trunc(s.task || "", 90))}</span><span id="win-note" class="note"></span>
+      <a class="win-act" href="${esc(url)}" title="대시보드의 이 세션 페이지로 이동합니다">확대 ↗</a>
+      <button class="win-act" id="win-close" title="닫기 (Esc, 창 밖 클릭)">✕</button></div>
+    <iframe id="win-frame" src="${esc(url)}" title="세션 ${esc(session)}"></iframe></div>`;
+  document.body.appendChild(box);
+  box.addEventListener("mousedown", (e) => { if (e.target === box) closeWin(); });
+  $("#win-close").onclick = closeWin;
+  const frame = $("#win-frame");
+  frame.addEventListener("load", () => {
+    let doc;
+    try { doc = frame.contentDocument; } catch { doc = null; }
+    if (!doc) { $("#win-note").textContent = "다른 출처라 대시보드의 왼쪽 목록을 숨기지 못했습니다"; return; }
+    const tag = doc.createElement("style");
+    tag.textContent = FRAME_STYLE;
+    doc.head.appendChild(tag);
+    doc.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      const t = e.target;
+      const typing = t && t.closest && t.closest(".xterm, textarea, input, select, [contenteditable=true], dialog[open]");
+      if (!typing) closeWin();
+    });
+    frame.contentWindow.dispatchEvent(new Event("resize"));
+  });
+  st.win = session;
+}
+function closeWin() {
+  const b = $("#win-backdrop");
+  if (b) b.remove();
+  st.win = null;
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest && e.target.closest("[data-win]");
+  if (b) { e.preventDefault(); openWin(b.dataset.win); }
+});

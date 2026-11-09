@@ -169,3 +169,11 @@ a { color: var(--sel); }
 .ctx-part { margin-top: 8px; }
 .ctx-h { color: var(--faint); font-size: 11px; margin-bottom: 3px; }
 .ctx-task { white-space: pre-wrap; font-size: 12px; max-height: 220px; overflow-y: auto; border-left: 3px solid var(--usermsg); padding: 2px 8px; }
+
+#win-backdrop { position: fixed; inset: 0; background: rgba(15, 20, 30, .38); z-index: 50; display: grid; place-items: center; }
+#win { width: min(1500px, 94vw); height: 90vh; background: var(--surface); border-radius: 10px; box-shadow: 0 12px 40px rgba(0,0,0,.35); display: flex; flex-direction: column; overflow: hidden; resize: both; min-width: 480px; min-height: 320px; }
+.win-bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.win-task { color: var(--faint); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: 1; min-width: 0; }
+.win-act { border: 1px solid var(--line); background: var(--bg); color: inherit; border-radius: 6px; padding: 3px 10px; text-decoration: none; cursor: pointer; font-size: 13px; }
+#win-frame { flex: 1; border: 0; width: 100%; background: #0d1117; }
+.win-btn { font-size: 11px; padding: 1px 7px; border-radius: 5px; border: 1px solid var(--line); background: var(--bg); cursor: pointer; color: inherit; }
