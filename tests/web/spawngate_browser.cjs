@@ -283,9 +283,29 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
       ['spawn', 'op1']);
     assert.equal(await page.evaluate(() => $('new-session').task.value), SPEC.task,
       'switching tabs keeps the request\'s answers');
+    // The tab switch rebuilds every row that follows the parent, and those
+    // rebuilds used to drop the request's answers (gds6-k3r4): what the asker
+    // named is still on the form on the way over and on the way back.
+    const keptRows = () => page.evaluate(() => {
+      const f = $('new-session');
+      return { profile: f.profile.value, task: f.task.value, workflow: f.workflow.value };
+    });
+    assert.deepEqual(await keptRows(), { profile: 'p', task: SPEC.task, workflow: 'improv-worker-v2' },
+      'the Spawn child tab keeps the profile and workflow the request named');
     await page.click('#new-tab-new');
     assert.deepEqual(await page.evaluate(() => [sessionFormView().mode, $('new-session').parent.value]),
       ['new', '']);
+    assert.deepEqual(await keptRows(), { profile: 'p', task: SPEC.task, workflow: 'improv-worker-v2' },
+      'and the New session tab keeps them too');
+    // A form opened for a request records nothing in the browser (gds6-k3r4):
+    // the draft the person's own form keeps is left exactly as it was.
+    assert.equal(await page.evaluate(() => localStorage.getItem('claunch_new_form:/')), null,
+      'the request\'s rows never reach the New form draft');
+    await page.evaluate(() => { const f = $('new-session');
+      f.task.value = 'edited in the request form';
+      f.task.dispatchEvent(new Event('input', { bubbles: true })); });
+    assert.equal(await page.evaluate(() => localStorage.getItem('claunch_new_form:/')), null,
+      'an edit made in the request\'s form is not the browser\'s standing answer');
     await spawnCard.waitFor({ state: 'detached' });
     if (process.env.CLAUNCH_SCRATCH) {
       await page.screenshot({ path: path.join(process.env.CLAUNCH_SCRATCH, 'spawngate-manual.png') });
@@ -379,6 +399,12 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
     assert.deepEqual(await made(childRec(), 'new'),
       ['/api/sessions', ['ccc333', { session: 'solo', created_as: 'root' }]],
       'a child request made from New session is reported top-level');
+    // A create from a request's form records nothing either (gds6-k3r4):
+    // the next quick spawn must not open on what answered an agent's ask.
+    assert.equal(await page.evaluate(() => localStorage.getItem('claunch_spawn_recall:/')), null,
+      'a request form records no spawn recall');
+    assert.equal(await page.evaluate(() => localStorage.getItem('claunch_workflow_recent:/')), null,
+      'nor a recent workflow');
     assert.deepEqual(await made(childRec(), 'spawn'),
       ['/api/sessions/w1/children', ['ccc333', { session: 'kid1', created_as: 'child' }]],
       'a child request made from Spawn child is reported as a child');
