@@ -179,3 +179,16 @@ a { color: var(--sel); }
 .win-btn { font-size: 11px; padding: 1px 7px; border-radius: 5px; border: 1px solid var(--line); background: var(--bg); cursor: pointer; color: inherit; }
 #win-backdrop.win-off { visibility: hidden; pointer-events: none; }
 #win-backdrop.win-off * { visibility: hidden !important; }
+
+/* session context: folded by default (th-4c735a) */
+.ctx { margin-top: 6px; }
+.ctx-part { margin-top: 4px; }
+.ctx-h { all: unset; cursor: pointer; color: var(--faint); font-size: 11px; display: block; }
+.ctx-h::before { content: "▸ "; }
+#ctx.brief-open .ctx-brief .ctx-h::before, #ctx.task-open .ctx-taskp .ctx-h::before { content: "▾ "; }
+.ctx-one { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ctx-full { display: none; }
+#ctx.brief-open .ctx-full { display: grid; }
+#ctx.brief-open .ctx-one { display: none; }
+.ctx-task { cursor: pointer; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; max-height: none; }
+#ctx.task-open .ctx-task { display: block; -webkit-line-clamp: unset; max-height: 320px; overflow-y: auto; cursor: auto; }

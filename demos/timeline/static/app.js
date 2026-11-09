@@ -611,7 +611,7 @@ function renderPanel() {
     const feedPos = same && feed ? { top: feed.scrollTop, atEnd: feed.scrollHeight - feed.scrollTop - feed.clientHeight < 8 } : null;
     el.innerHTML = html;
     // the session's context sits right under the facts, above the decision body
-    const ctx = el.querySelector("details.ctx"), fdl = el.querySelector("dl.facts");
+    const ctx = el.querySelector(".ctx"), fdl = el.querySelector("dl.facts");
     if (ctx && fdl) fdl.after(ctx);
     after();
     loads();
@@ -703,7 +703,7 @@ function sessionTools(session, thread) {
   return `${thread ? `<div class="section"><h3>thread 답장 · ${esc(trunc(thread.title || thread.thread, 50))}</h3><textarea id="thread-text" placeholder="이 thread에 사용자로 답장합니다"></textarea><button id="send-thread" data-thread="${esc(thread.thread)}">보내기 전 확인</button></div>` : ""}
     <div class="section"><h3>세션 ${esc(session)}에 텍스트 입력</h3><textarea id="input-text" placeholder="세션 터미널에 사용자 입력으로 전달됩니다"></textarea><button id="send-input" data-session="${esc(session)}">보내기 전 확인</button></div>
     <div id="confirm2"></div>
-    <details class="section ctx" open><summary><h3>세션 ${esc(session)}의 맥락 (opening task · briefing)</h3></summary><div id="ctx">${(!st.skipCache && ctxCache.get(session)) || `<span class="note">불러오는 중…</span>`}</div></details>
+    <div class="section ctx"><div id="ctx" class="${ctxFoldClass()}">${(!st.skipCache && ctxCache.get(session)) || `<span class="note">세션 맥락 불러오는 중…</span>`}</div></div>
     <div class="section"><h3>세션 ${esc(session)}의 최근 보고 (사용자에게 보낸 글, 오래된 것부터)</h3><div class="feed" id="feed">${(!st.skipCache && feedCache.get(session)) || `<span class="note">불러오는 중…</span>`}</div></div>`;
 }
 
@@ -743,6 +743,18 @@ async function loadFeed(session) {
 }
 
 let ctxFor = null;
+// fold state of the context block, kept across selections and refreshes;
+// applied as classes on #ctx so the cached HTML never changes with it
+const ctxFold = { brief: false, task: false };
+function ctxFoldClass() { return `${ctxFold.brief ? "brief-open" : ""} ${ctxFold.task ? "task-open" : ""}`.trim(); }
+document.addEventListener("click", (e) => {
+  const f = e.target.closest && e.target.closest("#ctx [data-fold]");
+  if (!f) return;
+  if (f.classList.contains("ctx-task") && window.getSelection && String(window.getSelection()).length) return; // selecting text
+  ctxFold[f.dataset.fold] = !ctxFold[f.dataset.fold];
+  const el = $("#ctx");
+  if (el) el.className = ctxFoldClass();
+});
 const CTX_FIELDS = [["one-line-job-description", "한 줄 요약"], ["goal", "목표"], ["now", "지금"], ["progress", "진행"], ["state", "상태"]];
 async function loadContext(session) {
   if (!session) return;
@@ -752,10 +764,13 @@ async function loadContext(session) {
   if (ctxFor !== session) return;
   const b = c.briefing || {};
   const brief = CTX_FIELDS.filter(([k]) => b[k]).map(([k, label]) => `<dt>${label}</dt><dd>${esc(b[k])}</dd>`).join("");
-  const html = `<div class="ctx-part"><div class="ctx-h">briefing${c.briefing_at ? ` · ${fmtTime(Date.parse(c.briefing_at), true)} 생성` : ""}</div>
-      ${brief ? `<dl class="facts">${brief}</dl>` : `<p class="note">briefing 없음${c.briefing_error ? ` (${esc(c.briefing_error)})` : ""}</p>`}</div>
-    <div class="ctx-part"><div class="ctx-h">opening task${c.opening_at ? ` · ${fmtTime(Date.parse(c.opening_at), true)} 세션 생성` : ""}${c.task_source === "opening" ? " · 기록된 opening에서 추출" : ""}</div>
-      ${c.task ? `<div class="ctx-task">${esc(c.task)}</div>` : `<p class="note">opening task 없음</p>`}</div>`;
+  // Folded by default so the decision body stays near the top (th-4c735a):
+  // briefing folds to its one-line summary, the opening task to three lines.
+  const oneLine = b["one-line-job-description"] || b.goal || b.now || "";
+  const html = `<div class="ctx-part ctx-brief"><button class="ctx-h" data-fold="brief" title="briefing 펼치기/접기">briefing${c.briefing_at ? ` · ${fmtTime(Date.parse(c.briefing_at), true)}` : ""}</button>
+      ${brief ? `<div class="ctx-one">${esc(oneLine)}</div><dl class="facts ctx-full">${brief}</dl>` : `<p class="note">briefing 없음${c.briefing_error ? ` (${esc(c.briefing_error)})` : ""}</p>`}</div>
+    <div class="ctx-part ctx-taskp"><button class="ctx-h" data-fold="task" title="opening task 펼치기/접기">opening task${c.opening_at ? ` · ${fmtTime(Date.parse(c.opening_at), true)} 세션 생성` : ""}${c.task_source === "opening" ? " · 기록된 opening에서 추출" : ""}</button>
+      ${c.task ? `<div class="ctx-task" data-fold="task">${esc(c.task)}</div>` : `<p class="note">opening task 없음</p>`}</div>`;
   const prev = ctxCache.get(session);
   ctxCache.set(session, html);
   const el = $("#ctx");
