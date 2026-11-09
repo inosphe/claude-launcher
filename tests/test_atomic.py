@@ -283,3 +283,44 @@ def test_a_read_refused_with_errno_only_is_retried(tmp_path, monkeypatch):
     monkeypatch.setattr(type(doc), "read_text", flaky)
     monkeypatch.setattr(atomic.time, "sleep", lambda _s: None)
     assert atomic.read_text(doc) == "whole"
+
+
+@windows_only
+def test_plan_aggregators_and_routing_writes_retry_a_refused_replace(
+    tmp_path, monkeypatch
+):
+    """The two writers the full sweep failed in go through the retry (claunch-6p28b.1).
+
+    ``Aggregators.bind`` and ``routing._write_atomic`` called ``os.replace``
+    directly, so one WinError 5 failed the write. Each now rides
+    :func:`atomic.replace`, so two refusals cost a retry, and neither leaves a
+    scratch file behind.
+    """
+    from claude_launcher import routing
+    from claude_launcher.daemon import plan_api
+
+    real = os.replace
+    state = {"left": 0}
+
+    def flaky(a, b):
+        if state["left"] > 0:
+            state["left"] -= 1
+            raise _perm(5)
+        return real(a, b)
+
+    monkeypatch.setattr(atomic.os, "replace", flaky)
+    monkeypatch.setattr(atomic, "BACKOFF", (0.0, 0.0, 0.0))
+
+    state["left"] = 2
+    target = tmp_path / "users.json"
+    routing._write_atomic(target, '{"a": 1}')
+    assert target.read_text(encoding="utf-8") == '{"a": 1}'
+
+    state["left"] = 2
+    agg = plan_api.Aggregators(tmp_path / "plan_aggregators.json")
+    row = agg.bind("proj", "s1", "p")
+    assert row["session"] == "s1"
+    assert "proj" in agg.load()
+
+    assert state["left"] == 0
+    assert not list(tmp_path.glob("*.tmp"))
