@@ -39,7 +39,7 @@ const st = {
   view: null, hours: 24, t0: 0, t1: 0, scrollY: 0, width: 0, height: 0,
   selected: null, selectedLane: null, expanded: new Set(), cursorIdx: 0,
   ov: { project: true, mesh: false, reports: true }, version: -1, staticHash: null,
-  focus: true, cap: 40, showFolded: false,
+  focus: true, active: 24, group: "pm", cap: 40, showFolded: false,
   layout: null, drag: null,
 };
 
@@ -53,7 +53,7 @@ async function getJSON(url, opts) {
 }
 
 async function load(fit) {
-  const v = await getJSON(`api/view?hours=${st.hours}&focus=${st.focus ? 1 : 0}`);
+  const v = await getJSON(`api/view?hours=${st.hours}&focus=${st.focus ? 1 : 0}&active=${st.active}&group=${st.group}`);
   st.view = v;
   st.version = v.version;
   if (st.staticHash && st.staticHash !== v.static) { location.reload(); return; }
@@ -354,7 +354,7 @@ function render() {
       if (l.depth > 0) G.push(`<path class="lane-tree" d="M${ix - 8} ${y - 4}V${y + LANE_H / 2}H${ix - 2}"/>`);
       G.push(`<text class="lane-id" x="${ix}" y="${y + 17}">${esc(trunc(id, 22))}</text>`);
       const tx = ix + Math.min(150, 7 * Math.min(22, id.length) + 8);
-      G.push(`<text class="lane-text" x="${tx}" y="${y + 17}">${esc(fitPx(l.title, GUTTER - tx - (l.open ? 42 : 10)))}<title>${esc(l.title)}${l.status ? ` (${esc(l.status)})` : ""}\n세션: ${esc(l.sessions.join(", "))}</title></text>`);
+      G.push(`<text class="lane-text" x="${tx}" y="${y + 17}">${esc(fitPx((l.members && l.members.length ? `+${l.members.length} ` : "") + l.title, GUTTER - tx - (l.open ? 42 : 10)))}<title>${esc(l.title)}${l.members && l.members.length ? `\n함께 묶인 이슈 ${l.members.length}개: ${esc(l.members.map((m) => m.id).join(", "))}` : ""}${l.status ? ` (${esc(l.status)})` : ""}\n세션: ${esc(l.sessions.join(", "))}</title></text>`);
       if (l.open) G.push(`<text class="band-sub" x="${GUTTER - 8}" y="${y + 17}" text-anchor="end" style="fill:var(--open);font-weight:700">◇${l.open}</text>`);
       G.push(`</g>`);
     }
@@ -440,6 +440,9 @@ function render() {
   const N = [`<line class="now-line" x1="${xn}" x2="${xn}" y1="${AXIS_H - 6}" y2="${H}"/>`,
     `<text class="now-text" x="${xn - 4}" y="${AXIS_H + 12}" text-anchor="end">지금</text>`];
 
+  // order: main background, projection lines, main glyphs. The background is
+  // M[0]; drawing it after the lines cut them off at the lane area's top edge.
+  parts.push(M.shift());
   parts.push(`<g clip-path="url(#clip-draw)">${P.join("")}</g>`);
   parts.push(M.join(""));
   parts.push(`<g clip-path="url(#clip-draw)">${N.join("")}</g>`);
@@ -461,7 +464,9 @@ function renderStatus() {
   $("#n-split").textContent = `긴급 ${tiers[0]} · 기본 ${tiers[1]} · 미뤄도 됨 ${tiers[2]}`;
   $("#chip-open").title = `보이는 세션의 대기 ${openAll.length}건\n세션 상태별: ${Object.entries(byCat).map(([k, n]) => `${k} ${n}`).join(", ")}\n메인 줄 표시: ${st.layout.open.length}건 · 접힘 ${st.layout.folded.length}건`;
   const h = v.hidden;
-  $("#hidden-note").textContent = h ? `숨김: 세션 ${h.sessions}개${Object.keys(h.open_by_category).length ? ` (대기 ${Object.entries(h.open_by_category).map(([k, n]) => `${k} ${n}`).join(", ")})` : ""} · 레인 ${st.layout.hiddenLanes}개` : `레인 숨김 ${st.layout.hiddenLanes}개`;
+  const why = (k) => k === "비활성" ? `최근 활동 없음` : k;
+  $("#hidden-note").textContent = h ? `숨김: 세션 ${h.sessions}개${Object.keys(h.open_by_category).length ? ` (대기 결정 ${Object.entries(h.open_by_category).map(([k, n]) => `${why(k)} ${n}`).join(", ")})` : ""} · 레인 ${st.layout.hiddenLanes}개` : `레인 숨김 ${st.layout.hiddenLanes}개`;
+  $("#hidden-note").title = h ? `숨긴 세션의 사유별 수: ${Object.entries(h.sessions_by_reason || {}).map(([k, n]) => `${why(k)} ${n}`).join(", ")}` : "";
   $("#n-dec").textContent = `${st.layout.decisions.length}`;
 }
 
@@ -521,15 +526,38 @@ function moveCursor(delta) {
   revealSelected();
 }
 
+/* Moving the cursor glides the view so the selected point lands on a fixed
+   anchor: 45% across the time axis and 40% down the lane area. Every move
+   re-anchors, so consecutive moves read as one continuous pan (th-4c735a). */
+const GLIDE_MS = 480;
 function revealSelected() {
   const d = st.layout.decisions.find((x) => x.key === st.selected);
   if (!d) return;
   const ly = st.layout.laneY[d.lane];
   const viewH = st.height - AXIS_H - MAIN_H;
-  if (ly !== undefined && (ly < st.scrollY + 20 || ly > st.scrollY + viewH - 20)) st.scrollY = Math.max(0, ly - viewH / 3);
+  const w = st.t1 - st.t0;
   const t = Date.parse(d.t);
-  if (t < st.t0 || t > st.t1) { const w = st.t1 - st.t0; st.t0 = t - w * 0.3; st.t1 = st.t0 + w; }
-  render();
+  const to = {
+    t0: t - w * 0.45,
+    y: ly === undefined ? st.scrollY : Math.max(0, Math.min(ly - viewH * 0.4, Math.max(0, st.layout.total - viewH + 40))),
+  };
+  glide(to);
+}
+function glide(to) {
+  const from = { t0: st.t0, y: st.scrollY };
+  const w = st.t1 - st.t0;
+  const tok = (st.glideTok = (st.glideTok || 0) + 1);
+  const start = performance.now();
+  const ease = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+  const step = (now) => {
+    if (st.glideTok !== tok) return; // the user took over (wheel, drag, a newer move)
+    const k = ease(Math.min(1, (now - start) / GLIDE_MS));
+    st.t0 = from.t0 + (to.t0 - from.t0) * k; st.t1 = st.t0 + w;
+    st.scrollY = from.y + (to.y - from.y) * k;
+    render();
+    if (k < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
 }
 
 function facts(d) {
@@ -627,7 +655,8 @@ function laneCard(laneId) {
   return `<div class="card-head"><span class="badge">${l.kind === "issue" ? "beads 이슈" : "세션"}</span>${l.status ? `<span class="badge">${esc(l.status)}</span>` : ""}</div>
     <div class="title">${esc(l.ref)} · ${esc(l.title)}</div>
     <dl class="facts"><dt>밴드</dt><dd>${esc(l.band)}</dd><dt>세션</dt><dd>${esc(l.sessions.join(", ") || "–")}</dd>
-    <dt>결정</dt><dd>대기 ${decs.filter((d) => d.state === "open").length} · 구간 안 ${decs.length}</dd></dl>
+    <dt>결정</dt><dd>대기 ${decs.filter((d) => d.state === "open").length} · 구간 안 ${decs.length}</dd>
+    ${l.members && l.members.length ? `<dt>묶인 이슈</dt><dd>같은 세션이 함께 다루는 이슈 ${l.members.length}개<ul class="members">${l.members.map((m) => `<li>${esc(m.id)}${m.status ? ` (${esc(m.status)})` : ""} · ${esc(trunc(m.title, 60))}</li>`).join("")}</ul></dd>` : ""}</dl>
     <div id="result"></div>${sessionTools(l.sessions[l.sessions.length - 1])}`;
 }
 
@@ -826,7 +855,7 @@ svg.addEventListener("mousemove", (e) => {
   tip.style.left = `${Math.max(4, x)}px`; tip.style.top = `${y}px`;
 });
 svg.addEventListener("mouseleave", () => { tip.hidden = true; });
-svg.addEventListener("mousedown", (e) => {
+svg.addEventListener("mousedown", (e) => { st.glideTok = (st.glideTok || 0) + 1;
   if (e.button !== 0 || e.offsetX < GUTTER) return;
   st.drag = { x: e.clientX, t0: st.t0, t1: st.t1, moved: false };
   svg.classList.add("dragging");
@@ -838,7 +867,7 @@ window.addEventListener("mouseup", () => {
   setTimeout(() => { st.drag = null; }, moved ? 0 : 0);
   if (!moved) st.drag = null;
 });
-svg.addEventListener("wheel", (e) => {
+svg.addEventListener("wheel", (e) => { st.glideTok = (st.glideTok || 0) + 1;
   e.preventDefault();
   if (e.ctrlKey || e.metaKey) {
     const r = svg.getBoundingClientRect();
@@ -864,12 +893,14 @@ $("#next").onclick = () => moveCursor(1);
 $("#chip-open").onclick = () => { st.cursorIdx = 0; selectCursor(); revealSelected(); };
 $("#fit").onclick = () => { fitWindow(); render(); };
 $("#hours").onchange = (e) => { st.hours = Number(e.target.value); load(true); };
-$("#focus").onchange = (e) => { st.focus = e.target.checked; load(false); };
+$("#focus").onchange = (e) => { st.focus = e.target.checked; $("#active").disabled = !st.focus; load(false); };
+$("#group").onchange = (e) => { st.group = e.target.value; load(false); };
+$("#active").onchange = (e) => { st.active = Number(e.target.value); load(false); };
 $("#cap").onchange = (e) => { const v = e.target.value; st.showFolded = v === "all"; if (v !== "all") st.cap = Number(v); computeLayout(); renderStatus(); render(); };
 for (const k of ["project", "mesh", "reports"]) $(`#ov-${k}`).onchange = (e) => { st.ov[k] = e.target.checked; render(); };
 window.addEventListener("resize", () => render());
 window.addEventListener("keydown", (e) => {
-  if (e.target.closest("textarea,input,select")) return;
+  if (e.target instanceof Element && e.target.closest("textarea,input,select")) return;
   if (e.key === "j" || e.key === "ArrowRight") moveCursor(1);
   if (e.key === "k" || e.key === "ArrowLeft") moveCursor(-1);
 });

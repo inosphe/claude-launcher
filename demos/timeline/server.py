@@ -158,9 +158,14 @@ def make_app(args) -> web.Application:
             hours = 24.0
         hours = max(0.5, min(24 * 14, hours))
         focus = request.query.get("focus", "1") != "0"
+        try:
+            active = float(request.query.get("active", "24"))
+        except ValueError:
+            active = 24.0
+        group = "cat" if request.query.get("group") == "cat" else "pm"
         data = await asyncio.to_thread(build_view, ledger, hours, collector.status,
                                        {"relay": relay_info(), "dashboard": dashboard_base(),
-                                        "static": static_hash(), "boot": boot_id}, focus)
+                                        "static": static_hash(), "boot": boot_id}, focus, active, group)
         resp = web.Response(text=json.dumps(data, ensure_ascii=False), content_type="application/json")
         resp.enable_compression()
         return resp

@@ -77,8 +77,14 @@ def decision_words(ev: dict, now: datetime) -> Dict[str, Any]:
     return {"words": sorted(words), "tier": tier, "tier_rule": rule}
 
 
+def last_active(doc: dict) -> str:
+    return max((doc.get(k) or "") for k in ("last_activity_at", "last_output_at", "last_input_at", "exited_at",
+                                              "created_at"))
+
+
 def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict,
-               focus: bool = True) -> Dict[str, Any]:
+               focus: bool = True, active_hours: float = 24,
+               group: str = "pm") -> Dict[str, Any]:
     now = datetime.now(timezone.utc)
     t_from = _iso(now - timedelta(hours=hours))
     now_s = _iso(now)
@@ -88,36 +94,105 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
     meshes = ledger.ref("meshes", []) or []
 
     mesh_of: Dict[str, List[str]] = {}
+    mesh_member: Dict[tuple, dict] = {}  # (mesh, session) -> {role, parent}
     for m in meshes:
         for mem in m.get("members") or []:
             if mem.get("session"):
                 mesh_of.setdefault(mem["session"], []).append(m["name"])
+                mesh_member[(m["name"], mem["session"])] = mem
 
-    def watched(name: str) -> bool:
+    active_from = _iso(now - timedelta(hours=active_hours)) if active_hours > 0 else ""
+
+    def why_hidden(name: str) -> Optional[str]:
+        """None when the session is watched; else the reason it is hidden."""
         if not name:
-            return True
+            return None
         doc = sessions.get(name)
         if not doc:
-            return False
-        return doc.get("category") in FOCUS_CATEGORIES or bool(doc.get("run"))
+            return "기록 없음"
+        if not (doc.get("category") in FOCUS_CATEGORIES or doc.get("run")):
+            return doc.get("category") or "기록 없음"
+        if active_from and last_active(doc) < active_from:
+            return "비활성"
+        return None
+
+    def watched(name: str) -> bool:
+        return why_hidden(name) is None
 
     hidden = {"open_by_category": {}, "sessions": 0, "events": 0}
 
+    # -- one session, several issues: one lane group (th-4c735a 2026-11-10) --
+    # Issues a watched session works on (its own ``issue`` plus the fleet view's
+    # link / assignee / task matches) are merged with union-find; the group's
+    # lane is named after the representative issue and lists the others.
+    links = ledger.ref("issue_sessions", {}) or {}
+    issues_of: Dict[str, set] = {}
+    for iid, names in links.items():
+        for n in names:
+            issues_of.setdefault(n, set()).add(iid)
+    parent_uf: Dict[str, str] = {}
+
+    def find(x: str) -> str:
+        parent_uf.setdefault(x, x)
+        while parent_uf[x] != x:
+            parent_uf[x] = parent_uf[parent_uf[x]]
+            x = parent_uf[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent_uf[max(ra, rb)] = min(ra, rb)
+
+    primary: Dict[str, str] = {}
+    for name, doc in sessions.items():
+        if focus and not watched(name):
+            continue
+        mine = set(issues_of.get(name, set()))
+        if doc.get("issue"):
+            mine.add(doc["issue"])
+        if not mine:
+            continue
+        primary[name] = doc.get("issue") or sorted(mine)[0]
+        first = sorted(mine)[0]
+        for iid in mine:
+            union(first, iid)
+    groups: Dict[str, List[str]] = {}
+    for iid in list(parent_uf):
+        groups.setdefault(find(iid), []).append(iid)
+    # representative: the issue the most recently active session is on
+    rep_of: Dict[str, str] = {}
+    for root, members in groups.items():
+        best = None
+        for name, iid in primary.items():
+            if find(iid) == root:
+                key = last_active(sessions.get(name) or {})
+                if best is None or key > best[0]:
+                    best = (key, iid)
+        rep = best[1] if best else sorted(members)[0]
+        for iid in members:
+            rep_of[iid] = rep
+    group_members: Dict[str, List[str]] = {}
+    for iid, rep in rep_of.items():
+        group_members.setdefault(rep, []).append(iid)
+
     def lane_of_session(name: str) -> str:
+        if name in primary:
+            return f"issue:{rep_of.get(primary[name], primary[name])}"
         s = sessions.get(name) or {}
         if s.get("issue"):
-            return f"issue:{s['issue']}"
+            return f"issue:{rep_of.get(s['issue'], s['issue'])}"
         return f"session:{name}" if name else SYSTEM_LANE
 
     rows = ledger.events_since(t_from)
     events = []
     lanes_used: Dict[str, dict] = {}
     for r in rows:
-        if focus and not watched(r["session"]):
+        why = why_hidden(r["session"]) if focus else None
+        if why:
             hidden["events"] += 1
             if r["kind"] == "decision" and r["state"] == "open":
-                cat = (sessions.get(r["session"]) or {}).get("category") or "기록 없음"
-                hidden["open_by_category"][cat] = hidden["open_by_category"].get(cat, 0) + 1
+                hidden["open_by_category"][why] = hidden["open_by_category"].get(why, 0) + 1
             continue
         lane = lane_of_session(r["session"])
         ev = {"key": r["key"], "kind": r["kind"], "source": r["source"], "session": r["session"],
@@ -158,9 +233,24 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
 
     # -- lane tree (L1) ------------------------------------------------------
     def parent_lane(lane: str) -> Optional[str]:
-        if lane.startswith("issue:"):
-            p = (issues.get(lane[6:]) or {}).get("parent")
-            return f"issue:{p}" if p else None
+        """The parent issue's lane; a parent inside the same group is skipped over."""
+        if not lane.startswith("issue:"):
+            return None
+        me = lane[6:]
+        rep = rep_of.get(me, me)
+        cur = me
+        for _ in range(12):
+            p = (issues.get(cur) or {}).get("parent")
+            if not p:
+                # a merged group: the parent of any member that leaves the group
+                for m in group_members.get(rep, []):
+                    mp = (issues.get(m) or {}).get("parent")
+                    if mp and rep_of.get(mp, mp) != rep:
+                        return f"issue:{rep_of.get(mp, mp)}"
+                return None
+            if rep_of.get(p, p) != rep:
+                return f"issue:{rep_of.get(p, p)}"
+            cur = p
         return None
 
     lanes: Dict[str, dict] = {}
@@ -187,8 +277,11 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
         lid = lane["id"]
         if lid.startswith("issue:"):
             i = issues.get(lid[6:]) or {}
+            members = sorted(m for m in group_members.get(lid[6:], []) if m != lid[6:])
             return {"kind": "issue", "ref": lid[6:], "title": i.get("title") or lid[6:],
-                    "status": i.get("status"), "workspace": i.get("workspace")}
+                    "status": i.get("status"), "workspace": i.get("workspace"),
+                    "members": [{"id": m, "title": (issues.get(m) or {}).get("title") or m,
+                                 "status": (issues.get(m) or {}).get("status")} for m in members]}
         if lid.startswith("session:"):
             s = sessions.get(lid[8:]) or {}
             return {"kind": "session", "ref": lid[8:],
@@ -275,7 +368,10 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
         return (st["first"], project_of(lid), lid)
 
     ordered: List[dict] = []
-    for b in sorted(bands.values(), key=band_key):
+    if group == "pm":
+        ordered = _pm_bands(lanes, stat, label, project_of, sessions, mesh_of, mesh_member,
+                            lane_of_session, watched if focus else (lambda n: True), events)
+    for b in (sorted(bands.values(), key=band_key) if group != "pm" else []):
         b_lanes = []
 
         def walk(lid: str, depth: int) -> None:
@@ -324,10 +420,133 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
         "decisions": decisions, "segments": segments, "edges": edges,
         "sessions": {n: {k: s.get(k) for k in ("status", "category", "run", "project", "issue", "role", "task", "parent")}
                      for n, s in sessions.items() if lane_of_session(n) in lanes},
-        "focus": focus, "hidden": {**hidden, "sessions": sum(
-            1 for n in sessions if not watched(n))} if focus else None,
+        "focus": focus, "active_hours": active_hours, "group": group,
+        "hidden": {**hidden, "sessions": sum(1 for n in sessions if not watched(n)),
+                   "sessions_by_reason": _count(why_hidden(n) for n in sessions)} if focus else None,
         "collectors": collector_status, **extra,
     }
+
+
+NO_PROJECT = "project 없음"
+NO_MESH = "mesh 없음"
+
+
+ROLE_RANK = {"leader": 0, "worker+merger": 1, "merger": 1, "worker": 2, "free-role": 3,
+             "reviewer": 4}
+
+
+def _pm_bands(lanes, stat, label, project_of, sessions, mesh_of, mesh_member,
+              lane_of_session, watched, events) -> List[dict]:
+    """Bands by (project, mesh); lanes inside a band in topological order.
+
+    Edges point parent -> child: the beads parent of an issue lane, the spawn
+    parent of a session, and the session's parent in the mesh tree. Only edges
+    inside one band order anything; an edge across bands does not move a lane.
+    Among lanes free to go next (Kahn), a child of the most recently placed lane
+    goes first, so a subtree stays contiguous; then the mesh role (leader,
+    merger, worker, free-role, reviewer); then the earliest open decision; then
+    the earliest activity. A cycle is broken by taking the lane with the fewest
+    unplaced parents. Indent depth is the longest path from a source inside the
+    band, capped at 4.
+    """
+    def mesh_main(lid: str) -> str:
+        count: Dict[str, int] = {}
+        for n in lanes[lid]["sessions"]:
+            for m in mesh_of.get(n, [])[:1]:
+                count[m] = count.get(m, 0) + 1
+        return min(count, key=lambda m: (-count[m], m)) if count else NO_MESH
+
+    key_of = {lid: (project_of(lid) or NO_PROJECT, mesh_main(lid)) for lid in lanes}
+
+    def inherited(lid: str, guard: int = 0):
+        # an ancestor issue with no session of its own sits with its first child
+        if lanes[lid]["sessions"] or guard > 12:
+            return key_of[lid]
+        for c in lanes[lid]["children"]:
+            k = inherited(c, guard + 1)
+            if k != (NO_PROJECT, NO_MESH):
+                return k
+        return key_of[lid]
+    key_of = {lid: inherited(lid) for lid in lanes}
+    edges = set()
+    for lid, l in lanes.items():
+        if l["parent"] and l["parent"] in lanes:
+            edges.add((l["parent"], lid))
+    for name, doc in sessions.items():
+        if not watched(name):
+            continue
+        pars = [doc.get("parent")] + [(mesh_member.get((m, name)) or {}).get("parent")
+                                      for m in mesh_of.get(name, [])[:1]]
+        for par in pars:
+            if not par or par not in sessions:
+                continue
+            a, b = lane_of_session(par), lane_of_session(name)
+            if a in lanes and b in lanes and a != b:
+                edges.add((a, b))
+
+    def role_rank(lid: str) -> int:
+        mesh = key_of[lid][1]
+        return min((ROLE_RANK.get((mesh_member.get((mesh, n)) or {}).get("role"), 5)
+                    for n in lanes[lid]["sessions"]), default=5)
+    first_open: Dict[str, str] = {}
+    for ev in events:
+        if ev["kind"] == "decision" and ev["state"] == "open" and ev["lane"] in lanes:
+            first_open[ev["lane"]] = min(first_open.get(ev["lane"], ev["t"]), ev["t"])
+
+    def prio(lid: str):
+        fo = first_open.get(lid)
+        return (role_rank(lid), fo is None, fo or "", stat(lid)["first"], lid)
+
+    groups: Dict[tuple, List[str]] = {}
+    for lid, k in key_of.items():
+        groups.setdefault(k, []).append(lid)
+    out = []
+    for k, members in groups.items():
+        mset = set(members)
+        inc = {lid: set() for lid in members}
+        outs = {lid: set() for lid in members}
+        for a, b in edges:
+            if a in mset and b in mset:
+                inc[b].add(a)
+                outs[a].add(b)
+        order: List[str] = []
+        depth: Dict[str, int] = {}
+        left = set(members)
+        placed_at: Dict[str, int] = {}
+        while left:
+            free = [x for x in left if not (inc[x] & left)]
+            if not free:  # cycle: take the lane with the fewest unplaced parents
+                free = [min(left, key=lambda x: (len(inc[x] & left), prio(x)))]
+            nxt = min(free, key=lambda x: (-max((placed_at.get(p, -1) for p in inc[x]),
+                                                 default=-1), prio(x)))
+            placed_at[nxt] = len(order)
+            depth[nxt] = min(4, max((depth.get(p, -1) + 1 for p in inc[nxt] if p in depth),
+                                    default=0))
+            order.append(nxt)
+            left.discard(nxt)
+        b_lanes = []
+        for lid in order:
+            l = lanes[lid]
+            ps = [p for p in inc[lid] if p in depth]
+            b_lanes.append({"id": lid, "depth": depth[lid], "parent": ps[0] if ps else None,
+                            "sessions": l["sessions"], "open": stat(lid)["open"],
+                            "project": project_of(lid), **label(l)})
+        n_open = sum(stat(x)["open"] for x in members)
+        fo = min((first_open[x] for x in members if x in first_open), default=None)
+        last = max(stat(x)["last"] for x in members)
+        out.append({"name": f"{k[0]} · {k[1]}", "project": k[0], "mesh": k[1],
+                    "categorized": k[0] != NO_PROJECT, "open": n_open, "lanes": b_lanes,
+                    "_key": (k[0] == NO_PROJECT, fo is None, fo or "", _neg(last))})
+    out.sort(key=lambda b: b.pop("_key"))
+    return out
+
+
+def _count(values) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    for v in values:
+        if v:
+            out[v] = out.get(v, 0) + 1
+    return out
 
 
 def _neg(iso: str) -> str:

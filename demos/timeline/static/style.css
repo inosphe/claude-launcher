@@ -160,3 +160,5 @@ a { color: var(--sel); }
 .empty { color: var(--muted); padding: 20px 4px; }
 
 .split { font-size: 11px; color: var(--muted); }
+
+.facts ul.members{margin:4px 0 0;padding-left:16px;font-size:12px}

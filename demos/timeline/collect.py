@@ -444,6 +444,40 @@ class Collector:
                 want.add(rec["parent"])
         return n
 
+    async def issue_links(self) -> int:
+        """Which issues each session works on (link / assignee / task; not created_by).
+
+        The daemon's fleet view tags every issue with the sessions it matches and
+        why (``daemon/beads.py`` fleet_view, ``via``). ``created_by`` alone is not
+        work on the issue -- a leader files dozens -- so it is left out. Used to
+        put one session's issues on one lane group (th-4c735a 2026-11-10).
+        """
+        if time.time() - getattr(self, "_links_at", 0) < 300:
+            return 0
+        data = await self.c.get("/api/beads")
+        known = set(self._sessions)
+        out: Dict[str, List[str]] = {}
+        meta: Dict[str, dict] = {}
+        for b in data.get("boards") or []:
+            for i in b.get("issues") or []:
+                names = []
+                for t in i.get("sessions") or []:
+                    via = t.get("via")
+                    via = set(via) if isinstance(via, list) else {via}
+                    if via - {"created_by"} and t.get("name") in known:
+                        names.append(t["name"])
+                if names:
+                    out[i["id"]] = sorted(set(names))
+                    meta[i["id"]] = {"title": i.get("title"), "status": i.get("status")}
+        self.l.put_ref("refs", "issue_sessions", out)
+        issues = self.l.refs("issues")
+        for iid, m in meta.items():  # titles for issues the board collector has not fetched
+            if iid not in issues:
+                self.l.put_ref("issues", iid, {"id": iid, "title": m["title"], "status": m["status"],
+                                               "parent": None, "_at": 0, "from_fleet": True})
+        self._links_at = time.time()
+        return len(out)
+
     async def categories(self) -> int:
         issues = self.l.refs("issues")
         workspaces = sorted({i.get("workspace") for i in issues.values() if i.get("workspace")})
@@ -480,7 +514,8 @@ class Collector:
         for m in data.get("meshes") or []:
             out.append({"name": m.get("name"), "project": m.get("project"),
                         "members": [{"session": x.get("session"), "handle": x.get("handle"),
-                                     "role": x.get("role"), "joined_at": norm_t(x.get("joined_at"))}
+                                     "role": x.get("role"), "parent": x.get("parent"),
+                                     "joined_at": norm_t(x.get("joined_at"))}
                                     for x in m.get("members") or []]})
         self.l.put_ref("refs", "meshes", out)
         self.l.put_ref("refs", "relay", data.get("relay") or {})
@@ -492,7 +527,7 @@ class Collector:
     async def run(self) -> None:
         fast = [("sessions", self.sessions), ("gates", self.gates), ("requests", self.requests),
                 ("qa", self.qa), ("threads", self.threads), ("transcripts", self.transcripts)]
-        slow = [("plan_wrapup", self.plan_wrapup), ("board", self.board),
+        slow = [("plan_wrapup", self.plan_wrapup), ("issue_links", self.issue_links), ("board", self.board),
                 ("meshes", self.meshes), ("categories", self.categories)]
         last_slow = 0.0
         while True:
