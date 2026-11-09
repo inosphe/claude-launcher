@@ -1,25 +1,23 @@
-/* The token timeline at the foot of the overlay (claunch-0af4e), run against
-   the real functions from app.js.
+/* The token timeline at the foot of the overlay and its detail modal
+   (claunch-0af4e, gds6-zvwm), run against the real functions from app.js.
 
    What has to hold:
      drawn      -- one stacked area and line per part (cached input, write,
                    input), one value per request on an axis of request order
                    (claunch-0af4e.1.2), a dashed mark per compaction on the
                    step down it causes, a solid diamond-headed mark per
-                   profile swap (claunch-0af4e.1.1), and the zoomed chart adds
-                   the height axis' maximum, the axis (request numbers with
-                   their times), legend and readout.
+                   profile swap (claunch-0af4e.1.1), and the grown chart adds
+                   the height axis' maximum, the axis and the legend.
      read       -- /api/sessions/<name>/token-series is asked out of the batch,
-                   once per TTL and window; the hover view asks for window=full
-                   and draws the capped series until it arrives.
+                   once per TTL and window; the overlay asks for window=cap
+                   and the detail chart for window=full.
      nothing    -- an unavailable answer or one without points draws nothing.
-     overlay    -- one chart for the whole overlay (the same session series
-                   under both blocks drew it twice), hovering it grows it to
-                   the zoomed view and leaving restores the small one.
-     release    -- the hover also ends on a pointer move outside every chart,
-                   so a chart replaced by a repaint (no mouseleave) or moved
-                   out from under the pointer by the zoom cannot keep the
-                   zoomed view on (claunch-a27zc). */
+     panel      -- the block is the small chart plus one `detail` button; the
+                   chart itself listens to no pointer event and carries no
+                   hover title (gds6-zvwm).
+     range      -- a dragged range sums the four billed parts, counts the
+                   requests it stands for, marks a range of grouped points
+                   approximate, and writes the sentence under the chart. */
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(
@@ -81,17 +79,10 @@ const document = {
     if (i >= 0) docListeners.splice(i, 1);
   },
 };
-/* What lies under the pointer is a hit test; the event's own target is the
-   overlay, as a real browser aims the move right after a repaint. */
-let underPointer = null;
-document.elementFromPoint = () => underPointer;
+/* What lies under the pointer used to matter to the hover release; the
+   chart no longer watches the pointer at all (gds6-zvwm), so the stub only
+   has to exist for the code paths that ask. */
 const overlayNode = { closest: () => null };
-const moveOn = (inChart) => {
-  underPointer = { closest: (sel) => (inChart && sel === ".term-series" ? {} : null) };
-  for (const [ev, fn] of docListeners.slice()) {
-    if (ev === "mousemove") fn({ target: overlayNode, clientX: 5, clientY: 5 });
-  }
-};
 const calls = [];
 let reply = null;
 const api = async (p, opts) => { calls.push([p, opts]); return reply; };
@@ -105,7 +96,7 @@ new Function(
   '"use strict";\n' + consts + ["termSeriesRead", "termSeriesData", "termSeriesTotal", "termSeriesIndexAt", "termSeriesScale",
     "termSeriesTicks", "termSeriesTick", "termSeriesTickLabelY", "termSeriesPrice",
     "termSeriesCostText", "termSeriesCostParts", "termSeriesCostBox", "termSeriesChart",
-    "termSeriesPointerCheck", "termSeriesRelease", "termSeriesMaker",
+    "termSeriesRange", "termSeriesRangeText", "termSeriesPanel",
     "priceCurrency", "priceAnyProvider", "priceRateFor", "sessionPriceProvider",
     "cacheWriteRate", "readingCost", "usageCost"].map(slice).join("\n") + `
 exports.read = termSeriesRead;
@@ -114,15 +105,16 @@ exports.chart = termSeriesChart;
 exports.scale = termSeriesScale;
 exports.tickLabelY = termSeriesTickLabelY;
 exports.indexAt = termSeriesIndexAt;
-exports.maker = termSeriesMaker;
+exports.panel = termSeriesPanel;
+exports.range = termSeriesRange;
+exports.rangeText = termSeriesRangeText;
 exports.reads = termSeriesReads;
 exports.price = termSeriesPrice;
 exports.setPrices = (v) => { modelPrices = v; };
 exports.consts = { TERM_SERIES_LOG_BASE, TERM_SERIES_TICK_COUNT, TERM_SERIES_ZOOM_HEIGHT,
   TERM_SERIES_PLOT_INSET, TERM_SERIES_TICK_LABEL_HEIGHT,
-  TERM_SERIES_TICK_LABEL_LIFT, TERM_SERIES_TICK_LABEL_MIN };
-exports.hover = (v) => { termSeriesHover = v; };
-exports.hovered = () => termSeriesHover;
+  TERM_SERIES_TICK_LABEL_LIFT, TERM_SERIES_TICK_LABEL_MIN,
+  TERM_SERIES_DETAIL_WIDTH, TERM_SERIES_DRAG_MIN };
 `)(ctx, node, document, api, renderTermTps,
   (s) => `${Math.floor(s / 60)}m`, (n) => String(n), null);
 
@@ -166,11 +158,12 @@ const series = (win, start = 1000) => ({
   check("the swap names the profiles and when", swap.kids[2].textContent,
         "profile swap opencode \u2192 opencode2, 2m ago");
   check("the small chart draws no height label", svg.kids.some((k) => k.attrs.class === "term-series-ymax"), false);
-  check("the small chart has no axis or legend", small.kids.length, 1);
+  check("the small chart has no hover title either -- the values are in the detail modal",
+        small.title, "");
   const big = ctx.chart(series("full"), true);
-  check("zoomed chart: svg, axis, legend, readout",
+  check("zoomed chart: svg, axis, legend (no hover readout any more)",
         big.kids.map((k) => k.attrs.class || k.className),
-        ["term-series-chart", "term-series-axis", "term-series-legend", "term-series-readout"]);
+        ["term-series-chart", "term-series-axis", "term-series-legend"]);
   check("the legend names the parts, the compaction and the swap",
         big.kids[2].kids.map((k) => k.textContent),
         ["cached input", "input", "write", "compaction", "profile swap"]);
@@ -181,23 +174,11 @@ const series = (win, start = 1000) => ({
   const rule = zsvg.kids.filter((k) => k.attrs.class === "term-series-ymax-rule");
   check("the maximum has a rule level with the largest context, among the axis' own rules",
         [rule.some((k) => k.attrs.y1 === "2.0"), rule.every((k) => k.attrs.y1 === k.attrs.y2)], [true, true]);
-  /* Two lines: which request, then what it sent (claunch-k5udr.1). One line
-     of both ran out of the box and across the terminal under it. */
-  const readoutLines = (chart) => chart.kids[3].kids.map((k) => k.textContent);
-  check("the readout has two lines", big.kids[3].kids.map((k) => k.className),
-        ["term-series-readout-line", "term-series-readout-line"]);
-  big.kids[0].handlers.mousemove({ clientX: 100 });
-  check("the readout names the request under the pointer, with its time and context",
-        readoutLines(big), ["#4 · 1m ago", "44 = in 2 · cached 40 · write 2"]);
-  big.kids[0].handlers.mousemove({ clientX: 0 });
-  check("the first request is under the left edge", readoutLines(big), ["#1 · 6m ago", "13 = in 1 · cached 10 · write 2"]);
-  const grouped = ctx.chart({ ...series("full"), points: series("full").points.map((p) => ({ ...p, count: 5 })) }, true);
-  grouped.kids[0].handlers.mousemove({ clientX: 100 });
-  check("a point that stands for several requests says so on its own line",
-        readoutLines(grouped), ["#4 · 1m ago · max of 5", "44 = in 2 · cached 40 · write 2"]);
-  big.kids[0].handlers.mouseleave();
-  check("the readout is blank on both lines once the pointer leaves",
-        readoutLines(big).map((t) => t.trim()), ["", ""]);
+  /* The chart carries no pointer readout: the grown chart and the range the
+     pointer drags live in the detail modal (gds6-zvwm), so the chart's own
+     svg listens to nothing. */
+  check("the chart itself listens to no pointer event",
+        Object.keys(zsvg.handlers), []);
 
   // The height axis (claunch-nw9ca, retuned in claunch-nw9ca.1): a log axis
   // whose middle is 1/(1+sqrt(B)) of the top, so 250k of a 1M window sits at
@@ -357,10 +338,6 @@ const series = (win, start = 1000) => ({
         ["2.5", "6", "11", "18", "29"]);
   check("the axis row names the first, the middle and the last request with their times",
         big.kids[1].kids.map((k) => k.textContent), ["#1 · 6m ago", "#3 · 3m ago", "#4 · 1m ago"]);
-  check("the tooltip counts the requests, names the last and largest context and the swap",
-        [small.title.startsWith("context of 4 requests over 6m; last 44, largest 44"),
-         small.title.includes("1 profile swap"), small.title.includes("1 compaction")],
-        [true, true, true]);
   const lone = ctx.chart({ ...series("cap"), points: [series("cap").points[0]], compactions: [], swaps: [] }, true);
   check("a single request is drawn across the chart, its axis names it once",
         [lone.kids[0].kids[1].attrs.points.split(" ").length, lone.kids[1].kids.map((k) => k.textContent)],
@@ -406,24 +383,14 @@ const series = (win, start = 1000) => ({
     const parts = (priced.kids[1].kids[1].textContent.match(/\d+\.\d+/g) || []).map(Number);
     return Math.abs(parts.reduce((a, b) => a + b, 0) - 0.76) < 1e-9;
   })(), true);
-  check("the tooltip names the estimate, the request count and where the rates came from",
-        [priced.title.includes("≈ $0.7600 estimated for 2 requests at Settings → Model prices"),
-         priced.title.includes("for deepseek-v4.1-flash on deepseek")],
-        [true, true]);
   const pricedZoom = ctx.chart(costData, true, price);
   check("the zoomed chart carries the window's estimate under its legend",
         pricedZoom.kids.map((k) => k.attrs.class || k.className),
-        ["term-series-chart", "term-series-axis", "term-series-legend",
-         "term-series-cost", "term-series-readout"]);
+        ["term-series-chart", "term-series-axis", "term-series-legend", "term-series-cost"]);
   check("...with the same two lines as the small one",
         pricedZoom.kids[3].kids.map((k) => k.textContent),
         ["≈ $0.7600",
          "read $0.1000 · cached read $0.5000 · cache write $0.1000 · output $0.0600"]);
-  pricedZoom.kids[0].handlers.mousemove({ clientX: 100 });
-  check("the request under the pointer names itself and what it sent, and carries no cost " +
-        "-- the axis is request order, so a slice's estimate describes no period (claunch-kr3wr)",
-        [pricedZoom.kids[4].kids[0].textContent, pricedZoom.kids[4].kids[1].textContent],
-        ["#2 · 5m ago", "10500 = in 1000 · cached 9000 · write 500"]);
   /* The Stats table's rule, reused here: cache write is named only when the
      window wrote any (claunch-60y0d.1). */
   const noWrite = ctx.chart({ ...costData, totals: { ...costData.totals, cache_write: 0 } }, false, price);
@@ -431,75 +398,72 @@ const series = (win, start = 1000) => ({
         noWrite.kids[1].kids[1].textContent,
         "read $0.1000 · cached read $0.5000 · output $0.0600");
   const unpriced = ctx.chart(costData, false, unknown);
-  check("an unpriced model draws no caption, and the tooltip says where to set rates",
-        [unpriced.kids.length, unpriced.title.includes(
-          "not priced — set rates for unpriced-model in Settings → Model prices")],
-        [1, true]);
+  check("an unpriced model draws no caption", unpriced.kids.length, 1);
   ctx.setPrices(null);
   check("no price table at all draws no caption either",
         ctx.chart(costData, false, ctx.price({ context: { model: "deepseek-v4.1-flash" } })).kids.length, 1);
 
   // Reading.
   reply = answer(series("cap"));
-  check("nothing before the first answer", ctx.data("s1", false), null);
+  check("nothing before the first answer", ctx.data("s1", "cap"), null);
   check("asked out of the batch with the capped window",
         calls.map(([p, o]) => [p, o.noBatch]), [["/api/sessions/s1/token-series?window=cap", true]]);
-  ctx.data("s1", false);
+  ctx.data("s1", "cap");
   check("a read in flight is not asked again", calls.length, 1);
   await settle(); await settle();
-  check("the capped series is drawn once it arrived", ctx.data("s1", false).window, "cap");
+  check("the capped series is drawn once it arrived", ctx.data("s1", "cap").window, "cap");
   check("the answer repaints the overlay", renders >= 1, true);
   reply = answer(series("full"));
-  check("hovering draws the capped series until the full one arrives", ctx.data("s1", true).window, "cap");
+  check("the detail chart draws the capped series until the full one arrives",
+        ctx.data("s1", "full"), null);
   check("and asks for the whole conversation",
         calls.map(([p]) => p).slice(-1), ["/api/sessions/s1/token-series?window=full"]);
   await settle(); await settle();
-  check("then draws the full one", ctx.data("s1", true).window, "full");
+  check("then draws the full one", ctx.data("s1", "full").window, "full");
   ctx.reads.full.at -= 60000;
-  ctx.data("s1", true);
+  ctx.data("s1", "full");
   check("a stale full read is asked again", calls.length, 3);
 
   // Another session starts afresh; an unavailable answer draws nothing.
   reply = answer({ available: false, reason: "no transcript" });
-  ctx.data("s2", false);
+  ctx.data("s2", "cap");
   await settle(); await settle();
-  check("an unavailable answer draws nothing", ctx.data("s2", false), null);
+  check("an unavailable answer draws nothing", ctx.data("s2", "cap"), null);
 
-  // Hover: the chart grows under the pointer.
-  ctx.hover(false);
-  const make = ctx.maker(series("cap"), series("full"), false);
-  const b = make("series");
-  check("unhovered, the chart is small and capped", b.className, "term-series");
-  const before = renders;
-  b.handlers.mouseenter();
-  check("entering the chart names it as the hovered one and repaints",
-        [ctx.hovered(), renders - before], ["series", 1]);
-  b.handlers.mouseenter();
-  check("a second enter on it changes nothing", renders - before, 1);
-  check("the hover watches pointer moves on the document",
-        docListeners.map(([ev, , c]) => [ev, c]), [["mousemove", true]]);
-  const repaint = ctx.maker(series("cap"), series("full"), "series");
-  const grown = repaint("series");
-  check("the repaint grows the hovered chart, with the whole conversation",
-        [grown.className, grown.kids.length], ["term-series zoom", 4]);
-  b.handlers.mouseleave();
-  check("leaving switches it off and repaints", [ctx.hovered(), renders - before], [false, 2]);
-  check("and stops watching", docListeners.length, 0);
+  // ---- The panel: the small chart and its detail button (gds6-zvwm) ----
+  const panel = ctx.panel("s1", series("cap"), null);
+  check("the block holds the small chart and one detail button",
+        panel.kids.map((k) => k.className), ["term-series", "term-series-detail"]);
+  check("the button is the only thing in the block that says what it does",
+        [panel.kids[1].tag, panel.kids[1].textContent], ["button", "detail"]);
+  check("the chart stays small in the block",
+        [panel.kids[0].kids[0].attrs.width, panel.kids[0].kids[0].attrs.height], ["120", "26"]);
+  check("the chart itself has no hover handler any more",
+        Object.keys(panel.kids[0].kids[0].handlers), []);
 
-  // The chart the pointer entered is replaced by a repaint: the new one never
-  // got a mouseenter, so its mouseleave cannot be relied on.
-  const c = make("series");
-  c.handlers.mouseenter();
-  const zoomed = ctx.maker(series("cap"), series("full"), "series")("series");
-  const mid = renders;
-  moveOn(true);
-  check("a move over a chart keeps the zoomed view", [ctx.hovered(), renders - mid], ["series", 0]);
-  moveOn(false);
-  check("a move outside every chart ends it and repaints",
-        [ctx.hovered(), renders - mid, docListeners.length], [false, 1, 0]);
-  c.handlers.mouseleave();
-  zoomed.handlers.mouseleave();
-  check("a late mouseleave after that changes nothing", renders - mid, 1);
+  // ---- A dragged range (gds6-zvwm) ----
+  const pts4 = series("full").points;
+  const sum = ctx.range(pts4, 1, 3);
+  check("a range sums the four billed parts and counts the requests it stands for",
+        [sum.sum, sum.requests, sum.grouped, sum.from, sum.to],
+        [{ input: 4, cache_read: 75, cache_write: 8, output: 0 }, 3, false, 2, 4]);
+  const groups4 = pts4.map((p) => ({ ...p, count: 3 }));
+  const gsum = ctx.range(groups4, 0, 1);
+  check("a range of grouped points is approximate and counts each group's requests",
+        [gsum.grouped, gsum.requests, gsum.from, gsum.to], [true, 6, 1, 2]);
+  check("the sentence names the range, its requests, what it sent and its estimate",
+        ctx.rangeText(sum, price),
+        "#2–#4 · 3 requests · in 4 · cached 75 · write 8 · out 0 · ≈ $0.0001");
+  check("a range without rates leaves the estimate out",
+        ctx.rangeText(sum, null), "#2–#4 · 3 requests · in 4 · cached 75 · write 8 · out 0");
+  check("a grouped range writes ≈ and says why",
+        ctx.rangeText(gsum, null),
+        "≈ #1–#2 · 6 requests · in 2 · cached 40 · write 4 · out 0" +
+        " (a grouped point carries its group's largest request)");
+  check("a single request is one request", ctx.rangeText(ctx.range(pts4, 2, 2), null),
+        "#3–#3 · 1 request · in 1 · cached 5 · write 4 · out 0");
+  check("the detail chart is wider than the small one so a range can be dragged",
+        [ctx.consts.TERM_SERIES_DETAIL_WIDTH > 120, ctx.consts.TERM_SERIES_DRAG_MIN > 0], [true, true]);
 
   if (failures) { console.error(`${failures} failure(s)`); process.exit(1); }
   console.log("termseries_check: ok");

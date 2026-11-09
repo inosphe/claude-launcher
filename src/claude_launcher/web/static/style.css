@@ -208,15 +208,14 @@ html[data-theme="light"] #term-tps-overlay .term-tps-small,
 html[data-theme="light"] #term-tps-overlay .term-usage-item.low,
 html[data-theme="light"] #term-tps-overlay .term-series-axis { color: var(--term-muted); }
 html[data-theme="light"] #term-tps-overlay .term-usage-who,
-html[data-theme="light"] #term-tps-overlay .term-series-legend,
-html[data-theme="light"] #term-tps-overlay .term-series-readout { color: var(--term-strong); }
+html[data-theme="light"] #term-tps-overlay .term-series-legend { color: var(--term-strong); }
 html[data-theme="light"] #term-tps-overlay .term-usage-item.mid { color: var(--term-tps); }
 html[data-theme="light"] #term-tps-overlay .term-usage-item.high { color: var(--term-tps-err); }
 html[data-theme="light"] #term-tps-overlay.idle .term-tps-chart polyline { stroke: var(--term-line-idle); }
 html[data-theme="light"] #term-tps-overlay .term-tps-live + .term-tps-last,
 html[data-theme="light"] #term-tps-overlay .term-tps-live + .term-usage,
 html[data-theme="light"] #term-tps-overlay .term-tps-last + .term-usage,
-html[data-theme="light"] #term-tps-overlay .term-series { border-top-color: var(--term-divider); }
+html[data-theme="light"] #term-tps-overlay .term-series-block { border-top-color: var(--term-divider); }
 html[data-theme="light"] #term-tps-overlay .term-series-compaction { stroke: var(--term-tps-err); }
 html[data-theme="light"] #term-tps-overlay .term-series-swap line { stroke: var(--term-swap); }
 html[data-theme="light"] #term-tps-overlay .term-series-swap polygon {
@@ -229,6 +228,20 @@ html[data-theme="light"] #term-tps-overlay .term-series-key.compaction::before {
 html[data-theme="light"] #term-tps-overlay .term-series-key.swap::before { background: var(--term-swap); }
 html[data-theme="light"] #term-tps-overlay .term-series-cost { color: var(--term-strong); }
 html[data-theme="light"] #term-tps-overlay .term-series-cost-parts { color: var(--term-muted); }
+/* The detail chart lives in the page's modal, outside the overlay, so its
+   colours are derived here too (gds6-zvwm). */
+html[data-theme="light"] .term-series-modal .term-series-compaction { stroke: var(--term-tps-err); }
+html[data-theme="light"] .term-series-modal .term-series-swap line { stroke: var(--term-swap); }
+html[data-theme="light"] .term-series-modal .term-series-swap polygon { fill: var(--term-swap); stroke: var(--term-swap-edge); }
+html[data-theme="light"] .term-series-modal .term-series-ymax-rule { stroke: var(--term-rule); }
+html[data-theme="light"] .term-series-modal .term-series-ytick { fill: var(--term-muted); stroke: var(--term-halo); }
+html[data-theme="light"] .term-series-modal .term-series-ymax { fill: var(--term-strong); stroke: var(--term-halo); }
+html[data-theme="light"] .term-series-modal .term-series-axis,
+html[data-theme="light"] .term-series-modal .term-series-cost-parts,
+html[data-theme="light"] .term-series-empty { color: var(--term-muted); }
+html[data-theme="light"] .term-series-modal .term-series-legend,
+html[data-theme="light"] .term-series-modal .term-series-cost,
+html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong); }
 
 /* Keep the filter panel and session list visually continuous. */
 .session-filters {
@@ -11825,13 +11838,28 @@ a.category-ref:hover { text-decoration: underline; }
 /* The token timeline at the foot of the overlay (claunch-0af4e): stacked
    running totals of cached input, write and input, compactions as dashed red
    marks and profile swaps as solid cyan ones with a diamond head. The overlay
-   itself takes no pointer events; the chart switches them on so hovering it
-   can grow it to the whole conversation. */
-#term-tps-overlay .term-series {
-  pointer-events: auto; cursor: default;
+   takes no pointer events; the block's `detail` button does, and the chart
+   itself does not — it never grows on a hover, and the grown chart with its
+   range selection is the modal that button opens (gds6-zvwm). */
+#term-tps-overlay .term-series-block {
+  display: flex; flex-direction: column; align-items: flex-end; gap: 2px;
   margin-top: 2px; padding-top: 3px;
   border-top: 1px solid rgba(139, 148, 158, 0.28);
+}
+#term-tps-overlay .term-series {
+  pointer-events: none; cursor: default;
   display: flex; flex-direction: column; align-items: stretch; gap: 2px;
+}
+#term-tps-overlay .term-series-detail {
+  pointer-events: auto; cursor: pointer;
+  font: inherit; font-size: 10px; line-height: 14px;
+  color: #c9d1d9; background: rgba(139, 148, 158, 0.16);
+  border: 1px solid rgba(139, 148, 158, 0.44); border-radius: 4px;
+  padding: 0 6px;
+}
+#term-tps-overlay .term-series-detail:hover,
+#term-tps-overlay .term-series-detail:focus-visible {
+  color: #e6edf3; border-color: #58a6ff; background: rgba(88, 166, 255, 0.18);
 }
 #term-tps-overlay .term-series-chart { display: block; overflow: visible; }
 #term-tps-overlay .term-series-line { fill: none; stroke-width: 1; stroke-linejoin: round; }
@@ -11882,29 +11910,69 @@ a.category-ref:hover { text-decoration: underline; }
   white-space: nowrap; font-variant-numeric: tabular-nums;
 }
 #term-tps-overlay .term-series-cost-parts { color: #8b949e; }
-/* The zoomed chart is exactly as wide as its plot, and two fixed rows under
-   the legend are reserved for the readout (claunch-k5udr, claunch-k5udr.1).
-   The readout's text changes as the pointer moves, and it used to widen the
-   box the chart is laid out in: the overlay is anchored at its top-right
-   corner, so every longer readout made the box wider and moved the plot
-   left, out from under a pointer that had not moved -- which cleared the
-   readout, shrank the box and moved the plot back. Pinning the box's width
-   and keeping the readout out of the flow holds the chart still. The text
-   is two lines now -- which request, then what it sent -- because one line
-   of those numbers ran past the plot and across the terminal under it; the
-   reserved height covers both lines whether or not they have text, and the
-   box clips either line rather than let it leave the overlay. */
-#term-tps-overlay .term-series.zoom {
-  position: relative; width: 320px; padding-bottom: 26px;
+/* The detail modal (gds6-zvwm): the whole conversation at 480px, dragged to
+   pick a range, with the range's tokens and estimate under it and a reset.
+   The chart never reacts to a hover; the pointer is only for the drag. The
+   chart classes are repeated here because the overlay-scoped rules above do
+   not reach into the modal. */
+.term-series-modal { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.term-series-modal-chart { overflow-x: auto; }
+.term-series-modal .term-series { display: flex; flex-direction: column; align-items: stretch; gap: 2px; }
+.term-series-modal .term-series-chart {
+  display: block; overflow: visible; user-select: none; touch-action: none; cursor: crosshair;
 }
-#term-tps-overlay .term-series-readout {
-  position: absolute; right: 0; bottom: 0;
-  width: 100%; height: 24px; overflow: hidden;
-  font-size: 10px; line-height: 12px; color: #c9d1d9;
+.term-series-modal .term-series-line { fill: none; stroke-width: 1; stroke-linejoin: round; }
+.term-series-modal .term-series-compaction { stroke: #ff7b72; stroke-width: 1; stroke-dasharray: 2 2; }
+.term-series-modal .term-series-swap line { stroke: #39c5cf; stroke-width: 1; }
+.term-series-modal .term-series-swap polygon { fill: #39c5cf; stroke: #0d1117; stroke-width: 0.5; }
+.term-series-modal .term-series-ymax-rule {
+  stroke: rgba(139, 148, 158, 0.45); stroke-width: 1; stroke-dasharray: 1 3;
 }
-#term-tps-overlay .term-series-readout-line {
-  height: 12px; line-height: 12px; text-align: right; white-space: nowrap;
+.term-series-modal .term-series-ytick {
+  fill: #8b949e; font-size: 9px; paint-order: stroke;
+  stroke: rgba(13, 17, 23, 0.85); stroke-width: 3px; stroke-linejoin: round;
 }
+.term-series-modal .term-series-ymax {
+  fill: #c9d1d9; font-size: 10px; paint-order: stroke;
+  stroke: rgba(13, 17, 23, 0.85); stroke-width: 3px; stroke-linejoin: round;
+}
+.term-series-modal .term-series-axis {
+  display: flex; justify-content: space-between; gap: 8px;
+  font-size: 10px; line-height: 12px; color: #8b949e; white-space: nowrap;
+}
+.term-series-modal .term-series-legend {
+  display: flex; flex-wrap: wrap; gap: 2px 10px;
+  font-size: 10px; line-height: 12px; color: #c9d1d9; white-space: nowrap;
+}
+.term-series-modal .term-series-key::before {
+  content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 4px;
+  background: var(--key, #8b949e); border-radius: 2px;
+}
+.term-series-modal .term-series-key.compaction::before {
+  background: none; width: 0; height: 8px; border-left: 1px dashed #ff7b72; border-radius: 0;
+}
+.term-series-modal .term-series-key.swap::before {
+  background: #39c5cf; width: 6px; height: 6px; margin-right: 5px; border-radius: 0;
+  transform: rotate(45deg);
+}
+.term-series-modal .term-series-cost {
+  font-size: 10px; line-height: 12px; color: #c9d1d9; text-align: right;
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.term-series-modal .term-series-cost-parts { color: #8b949e; }
+.term-series-selection { fill: rgba(88, 166, 255, 0.22); stroke: #58a6ff; stroke-width: 1; }
+.term-series-modal-summary {
+  min-height: 16px; font-size: 11px; line-height: 16px; color: #c9d1d9;
+  font-variant-numeric: tabular-nums;
+}
+.term-series-empty { font-size: 12px; color: #8b949e; }
+.term-series-modal-bar { display: flex; justify-content: flex-end; gap: 8px; }
+.term-series-reset {
+  font: inherit; font-size: 11px; color: #c9d1d9;
+  background: rgba(139, 148, 158, 0.16); border: 1px solid rgba(139, 148, 158, 0.44);
+  border-radius: 4px; padding: 1px 8px; cursor: pointer;
+}
+.term-series-reset:disabled { opacity: 0.45; cursor: default; }
 
 /* Hive (#/hive, hive-page.js): projects, meshes, session trees and the
    board's work on one pan-and-zoom canvas (claunch-yzgqb). One shape at

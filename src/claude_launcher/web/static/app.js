@@ -10148,12 +10148,14 @@ function tpsSparkline(series) {
    One chart at the foot of the overlay: the context size of each request,
    fresh input, cache read and cache write stacked (GET
    /api/sessions/<name>/token-series), one value per request on an axis of
-   request order (every request the same width; the time of a request is in
-   the tick labels and the readout). The small chart shows the last 200
-   requests of the conversation (window=cap, claunch-bx7o2); while
-   the pointer is over the chart it grows and shows the whole conversation
-   (window=full). A compaction is a vertical mark where the context falls.
-   The overlay takes no pointer events, so only the charts switch them on. */
+   request order (every request the same width; the time of a request is on
+   the axis of the grown chart). The overlay's chart shows the last 200
+   requests of the conversation (window=cap, claunch-bx7o2) and never reacts
+   to a hover: a `detail` button beside it opens the grown chart with the
+   whole conversation (window=full), where the pointer is used to drag a range
+   and the range's tokens and estimate are summed under it (gds6-zvwm). A
+   compaction is a vertical mark where the context falls. The overlay takes no
+   pointer events, so only the detail button switches them on. */
 const TERM_SERIES_TTL_MS = { cap: 30 * 1000, full: 15 * 1000 };
 /* The parts, bottom to top, with the colour and label each one is drawn in:
    the smallest on the bottom, so that each boundary is a visible step. */
@@ -10199,15 +10201,26 @@ const TERM_SERIES_TICK_LABEL_LIFT = 2;
 const TERM_SERIES_TICK_LABEL_MIN = 8;
 /* window -> {name, at, data, pending}; one session at a time. */
 const termSeriesReads = {};
-/* Whether the pointer is on the chart: its slot name, or false for none. */
-let termSeriesHover = false;
-/* Where the pointer last lay on the zoomed plot, as a fraction of its width,
-   or null when it is not on it. The chart is rebuilt every second by the live
-   poll, and a rebuilt node has seen no mouse move, so the readout is filled
-   from this when it is built (claunch-v5z9y). A fraction and not a request
-   index: a request that arrives between two repaints moves the indices, and
-   the readout has to keep naming the request under the pointer. */
-let termSeriesPointerAt = null;
+/* The range picked by dragging on the detail chart, as two fractions of the
+   plot's width (a < b), or null. A fraction and not a request index: a
+   request that arrives while the chart is open moves the indices, and the
+   reader's range is a stretch of the plot, not a request number. */
+let termSeriesSelection = null;
+/* The drag in flight, {a, b, moved}, while a pointer button is down on the
+   detail chart; null otherwise. */
+let termSeriesDrag = null;
+/* Repaints the open detail chart once its series arrives from the daemon;
+   null while no detail chart is open. The modal is not part of the overlay's
+   live repaint, so it redraws itself through this hook. */
+let termSeriesModalPaint = null;
+/* The detail chart's width: wider than the small chart so a range can be
+   dragged precisely. */
+const TERM_SERIES_DETAIL_WIDTH = 480;
+/* The least horizontal travel, in pixels, that counts as a drag rather than
+   a click: a plain click clears the selection. */
+const TERM_SERIES_DRAG_MIN = 3;
+/* The namespace the charts' SVG nodes are made in. */
+const TERM_SERIES_NS = "http://www.w3.org/2000/svg";
 
 function termSeriesRead(name, win, now = Date.now()) {
   let read = termSeriesReads[win];
@@ -10228,19 +10241,18 @@ function termSeriesRead(name, win, now = Date.now()) {
         read.pending = false;
         read.at = Date.now();
         if (typeof renderTermTps === "function") renderTermTps();
+        if (typeof termSeriesModalPaint === "function") termSeriesModalPaint();
       });
   }
   return read.data;
 }
 
-/* What the charts draw now: the whole conversation while hovered (the capped
-   one until it arrives), else the capped one. Null when the session has no
-   usage records. */
-function termSeriesData(name, hover) {
+/* The series a chart reads: the capped one that the overlay draws, or the
+   whole conversation that the detail chart draws. Null when the session has
+   no usage records (or until the read arrives). */
+function termSeriesData(name, window) {
   if (!name) return null;
-  const cap = termSeriesRead(name, "cap");
-  if (!hover) return cap;
-  return termSeriesRead(name, "full") || cap;
+  return termSeriesRead(name, window === "full" ? "full" : "cap");
 }
 
 function termSeriesTotal(p) {
@@ -10436,8 +10448,9 @@ function termSeriesChart(data, zoom, price) {
   const NS = "http://www.w3.org/2000/svg";
   /* The zoomed height comes from TERM_SERIES_ZOOM_HEIGHT because the tick
      picker derives its label-clearance floor from that height and the inset
-     below (claunch-nw9ca.1). */
-  const w = zoom ? 320 : 120, h = zoom ? TERM_SERIES_ZOOM_HEIGHT : 26;
+     below (claunch-nw9ca.1). The detail chart is wider than the small one so
+     a range can be dragged precisely (gds6-zvwm). */
+  const w = zoom ? TERM_SERIES_DETAIL_WIDTH : 120, h = zoom ? TERM_SERIES_ZOOM_HEIGHT : 26;
   const box = el("div", "term-series" + (zoom ? " zoom" : ""));
   const svg = document.createElementNS(NS, "svg");
   // setAttribute only: an SVG element's className is a read-only
@@ -10480,7 +10493,6 @@ function termSeriesChart(data, zoom, price) {
     svg.appendChild(line);
     above.forEach((v, i) => { below[i] = v; });
   }
-  const span = Math.max(1, data.until - data.start);
   const xOfTime = (at) => xAt(termSeriesIndexAt(drawn, at));
   for (const at of data.compactions || []) {
     const x = xOfTime(at).toFixed(1);
@@ -10582,28 +10594,12 @@ function termSeriesChart(data, zoom, price) {
   }
   box.appendChild(svg);
   const compactions = (data.compactions || []).length;
-  const last = pts[pts.length - 1];
-  const asked = data.count || pts.length;
-  const of = data.requests > asked ? `the last ${asked} of ${data.requests}` : String(asked);
   /* What the requests this chart stands for are estimated to have cost at
      the Settings → Model prices rates (claunch-i6xl2). It prices the window's
      totals, not the drawn points: past `points` requests a point is the
-     largest of its group, so summing points would undercount. With no rates
-     the chart says so in its tooltip rather than writing a $0. */
+     largest of its group, so summing points would undercount. */
   const cost = termSeriesCostText(price, data.totals);
   const costParts = cost ? termSeriesCostParts(price, data.totals) : "";
-  const costOf = price && price.model
-    ? ` for ${price.model}${price.provider ? ` on ${price.provider}` : ""}` : "";
-  const costLine = cost
-    ? `; ${cost} estimated for ${asked} request${asked > 1 ? "s" : ""} at Settings → Model prices${costOf}`
-    : (price && price.model && !price.rates
-        ? `; not priced — set rates for ${price.model} in Settings → Model prices` : "");
-  box.title = `context of ${of} request${asked > 1 ? "s" : ""} over ${fmtAge(span)}; ` +
-    `last ${usageShort(termSeriesTotal(last))}, largest ${usageShort(peak)}` +
-    (compactions ? `; ${compactions} compaction${compactions > 1 ? "s" : ""}` : "") +
-    (swaps.length ? `; ${swaps.length} profile swap${swaps.length > 1 ? "s" : ""}` : "") +
-    costLine +
-    (zoom ? "" : "\nhover for the whole conversation");
   if (zoom) {
     const axis = el("div", "term-series-axis");
     /* The time of a request is not on the axis, so three of the requests
@@ -10619,87 +10615,195 @@ function termSeriesChart(data, zoom, price) {
     }
     if (compactions) legend.appendChild(el("span", "term-series-key compaction", "compaction"));
     if (swaps.length) legend.appendChild(el("span", "term-series-key swap", "profile swap"));
-    /* The readout is two lines (claunch-k5udr.1): which request, then what it
-       sent. One line could not hold both -- a long one ran out of the box
-       and across the terminal under it. Both lines are laid out whether or
-       not they have text, so the reserved height does not change with the
-       pointer. It carries no cost: the axis is request order, so the estimate
-       for a slice of it describes no period a reader can act on (the window's
-       own estimate is under the legend), and the user asked for it gone
-       (claunch-kr3wr). */
-    const readout = el("div", "term-series-readout");
-    const when = el("div", "term-series-readout-line", " ");
-    const what = el("div", "term-series-readout-line", " ");
-    readout.append(when, what);
-    const show = (frac) => {
-      const p = pts[Math.max(0, Math.min(pts.length - 1, Math.round(frac * (pts.length - 1))))];
-      /* Which request on one line (the group size belongs to it, not to the
-         numbers), what it sent on the other: the numbers alone are the long
-         line, and the widest of them still fits the plot's 320px. */
-      when.textContent = `#${p.n} · ${ago(p.t)}` + (p.count > 1 ? ` · max of ${p.count}` : "");
-      what.textContent = `${usageShort(termSeriesTotal(p))} = in ${usageShort(p.input)}` +
-        ` · cached ${usageShort(p.cache_read)} · write ${usageShort(p.cache_write)}`;
-    };
-    if (termSeriesPointerAt !== null) show(termSeriesPointerAt);
-    svg.addEventListener("mousemove", (ev) => {
-      const rect = svg.getBoundingClientRect();
-      termSeriesPointerAt = rect.width ? (ev.clientX - rect.left) / rect.width : 0;
-      show(termSeriesPointerAt);
-    });
-    svg.addEventListener("mouseleave", () => {
-      termSeriesPointerAt = null;
-      when.textContent = " ";
-      what.textContent = " ";
-    });
     /* The window's estimate under the legend, where it describes the whole
-       plot rather than the request under the pointer. */
+       plot rather than one request. The chart carries no hover readout: the
+       value of one request or of a dragged range is drawn in the detail
+       modal, which grows from the `detail` button (gds6-zvwm). */
     const costBox = cost ? termSeriesCostBox(cost, costParts) : null;
-    box.append(...[axis, legend, costBox, readout].filter(Boolean));
+    box.append(...[axis, legend, costBox].filter(Boolean));
   }
   if (!zoom && cost) box.appendChild(termSeriesCostBox(cost, costParts));
   return box;
 }
 
-/* Only the chart under the pointer grows. It is anchored at its top-right
-   corner, so the zoomed chart covers the small one and stays under the
-   pointer; growing both moved the usage chart down by the height the
-   throughput chart gained, out from under the pointer (claunch-a27zc). A
-   chart rebuilt under a stationary pointer keeps the state; it ends on the
-   chart's own mouseleave, or on the first pointer move anywhere outside a
-   chart, which is what ends it when the chart the pointer entered was
-   replaced by a repaint: a removed node gets no mouseleave. Where the
-   pointer is comes from a hit test at the event's point, because the event
-   right after a repaint is aimed at the removed node's nearest remaining
-   ancestor (the overlay), not at the chart that now lies there. */
-function termSeriesPointerCheck(ev) {
-  if (!ev) return;
-  const at = typeof document.elementFromPoint === "function"
-    ? document.elementFromPoint(ev.clientX, ev.clientY) : ev.target;
-  if (at && typeof at.closest === "function" && at.closest(".term-series")) return;
-  termSeriesRelease();
+/* The overlay's chart and its one control: a `detail` button that opens the
+   grown chart. The chart never grows on a hover, and carries no hover
+   tooltip: the values are read in the modal, where the pointer is there to
+   drag (gds6-zvwm). The overlay is rebuilt every poll, so the button is
+   rebuilt with it; the modal it opens is not part of that repaint. */
+function termSeriesPanel(name, data, price) {
+  const block = el("div", "term-series-block");
+  block.appendChild(termSeriesChart(data, false, price));
+  const button = el("button", "term-series-detail", "detail");
+  button.type = "button";
+  button.title = "open the context chart and drag to sum a range";
+  button.addEventListener("click", () => openTermSeriesDetail(name, price));
+  block.appendChild(button);
+  return block;
 }
 
-function termSeriesRelease() {
-  if (!termSeriesHover) return;
-  termSeriesHover = false;
-  termSeriesPointerAt = null;
-  document.removeEventListener("mousemove", termSeriesPointerCheck, true);
-  if (typeof renderTermTps === "function") renderTermTps();
+/* The requests a dragged range holds: the four billed parts summed over the
+   drawn points, the number of requests they stand for, and whether any point
+   is a group's largest request rather than a request (sessionstats.series
+   groups past `points`, and a grouped point carries the largest of its
+   group) — `grouped` makes the sum approximate and says so. */
+function termSeriesRange(pts, lo, hi) {
+  const sum = { input: 0, cache_read: 0, cache_write: 0, output: 0 };
+  let requests = 0, grouped = false;
+  for (let i = lo; i <= hi; i++) {
+    const p = pts[i];
+    for (const key of Object.keys(sum)) sum[key] += Number(p[key]) || 0;
+    const count = Number(p.count) || 1;
+    requests += count;
+    if (count > 1) grouped = true;
+  }
+  return { sum, requests, grouped, from: pts[lo].n, to: pts[hi].n };
 }
 
-function termSeriesMaker(small, zoomed, hover, price) {
-  const make = (slot) => {
-    const box = termSeriesChart(hover === slot ? zoomed : small, hover === slot, price);
-    box.addEventListener("mouseenter", () => {
-      if (termSeriesHover === slot) return;
-      termSeriesHover = slot;
-      document.addEventListener("mousemove", termSeriesPointerCheck, true);
-      if (typeof renderTermTps === "function") renderTermTps();
-    });
-    box.addEventListener("mouseleave", termSeriesRelease);
-    return box;
+/* The sentence under the detail chart: which requests the range holds, what
+   they sent, and what they are estimated to have cost. Grouped points make
+   the figures approximate, so the sentence starts with ≈ and says why. */
+function termSeriesRangeText(range, price) {
+  const s = range.sum;
+  const parts = [
+    `#${range.from}–#${range.to}`,
+    `${range.requests} request${range.requests === 1 ? "" : "s"}`,
+    `in ${usageShort(s.input)}`,
+    `cached ${usageShort(s.cache_read)}`,
+  ];
+  if (s.cache_write > 0) parts.push(`write ${usageShort(s.cache_write)}`);
+  parts.push(`out ${usageShort(s.output)}`);
+  const cost = termSeriesCostText(price, s);
+  if (cost) parts.push(cost);
+  return (range.grouped ? "≈ " : "") + parts.join(" · ") +
+    (range.grouped ? " (a grouped point carries its group's largest request)" : "");
+}
+
+/* The detail chart: the whole conversation, grown, with the range the user
+   drags on it summed under it. It reads `window=full` when it opens (the
+   request the hover view used to make) and repaints itself when that read
+   lands — termSeriesModalPaint is the hook termSeriesRead calls. */
+function openTermSeriesDetail(name, price) {
+  const panel = el("div", "term-series-modal");
+  const holder = el("div", "term-series-modal-chart");
+  const summary = el("div", "term-series-modal-summary");
+  const bar = el("div", "term-series-modal-bar");
+  const reset = el("button", "term-series-reset", "reset");
+  reset.type = "button";
+  bar.appendChild(reset);
+  panel.append(holder, summary, bar);
+  termSeriesSelection = null;
+  termSeriesDrag = null;
+  let data = null;
+  let svg = null;
+  let pts = null;
+
+  const picked = () => {
+    const live = termSeriesDrag || termSeriesSelection;
+    if (!live || !pts || pts.length < 2) return null;
+    const last = pts.length - 1;
+    return {
+      lo: Math.round(Math.min(live.a, live.b) * last),
+      hi: Math.round(Math.max(live.a, live.b) * last),
+    };
   };
-  return make;
+
+  const paintSelection = () => {
+    if (!svg) { summary.textContent = ""; reset.disabled = true; return; }
+    const band = typeof svg.querySelector === "function" ? svg.querySelector(".term-series-selection") : null;
+    if (band) band.remove();
+    const range = picked();
+    if (!range) {
+      summary.textContent = pts && pts.length > 1 ? "drag across the chart to sum a range" : "";
+      reset.disabled = true;
+      return;
+    }
+    if (range.hi > range.lo) {
+      const step = range.lo / (pts.length - 1);
+      const rect = document.createElementNS(TERM_SERIES_NS, "rect");
+      rect.setAttribute("class", "term-series-selection");
+      rect.setAttribute("x", (step * TERM_SERIES_DETAIL_WIDTH).toFixed(1));
+      rect.setAttribute("width", (((range.hi - range.lo) / (pts.length - 1)) * TERM_SERIES_DETAIL_WIDTH).toFixed(1));
+      rect.setAttribute("y", "0");
+      rect.setAttribute("height", String(TERM_SERIES_ZOOM_HEIGHT));
+      svg.appendChild(rect);
+    }
+    summary.textContent = termSeriesRangeText(termSeriesRange(pts, range.lo, range.hi), price);
+    reset.disabled = false;
+  };
+
+  const attachDrag = () => {
+    if (!svg) return;
+    const at = (ev) => {
+      const rect = svg.getBoundingClientRect();
+      return rect.width ? Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width)) : 0;
+    };
+    const width = () => svg.getBoundingClientRect().width || TERM_SERIES_DETAIL_WIDTH;
+    svg.addEventListener("pointerdown", (ev) => {
+      if (!pts || pts.length < 2) return;
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      termSeriesDrag = { a: at(ev), b: at(ev), moved: false };
+      if (typeof svg.setPointerCapture === "function" && ev.pointerId !== undefined) {
+        try { svg.setPointerCapture(ev.pointerId); } catch { /* a synthetic event has no pointer to capture */ }
+      }
+      paintSelection();
+    });
+    svg.addEventListener("pointermove", (ev) => {
+      if (!termSeriesDrag) return;
+      termSeriesDrag.b = at(ev);
+      if (Math.abs(termSeriesDrag.b - termSeriesDrag.a) * width() >= TERM_SERIES_DRAG_MIN) {
+        termSeriesDrag.moved = true;
+      }
+      paintSelection();
+    });
+    /* A press that never travels a few pixels is a click, and a click
+       clears the range rather than selecting one request. */
+    const finish = () => {
+      if (!termSeriesDrag) return;
+      const drag = termSeriesDrag;
+      termSeriesDrag = null;
+      termSeriesSelection = drag.moved
+        ? { a: Math.min(drag.a, drag.b), b: Math.max(drag.a, drag.b) } : null;
+      paintSelection();
+    };
+    svg.addEventListener("pointerup", finish);
+    svg.addEventListener("pointercancel", finish);
+  };
+
+  const paint = () => {
+    data = termSeriesRead(name, "full") || termSeriesRead(name, "cap");
+    if (!data || !Array.isArray(data.points) || !data.points.length) {
+      holder.replaceChildren(el("div", "term-series-empty", "reading the series…"));
+      svg = null;
+      pts = null;
+      paintSelection();
+      return;
+    }
+    pts = data.points;
+    const chart = termSeriesChart(data, true, price);
+    holder.replaceChildren(chart);
+    svg = chart.firstChild;
+    attachDrag();
+    paintSelection();
+  };
+
+  reset.addEventListener("click", () => {
+    termSeriesSelection = null;
+    termSeriesDrag = null;
+    paintSelection();
+  });
+  termSeriesModalPaint = paint;
+  paint();
+  Promise.resolve(showModal({
+    title: `Context chart — ${name}`,
+    body: "The context size of each request, in request order. Drag across the chart to sum a range.",
+    controls: panel,
+    actions: [{ label: "close", value: null }],
+  })).then(() => {
+    if (termSeriesModalPaint === paint) termSeriesModalPaint = null;
+    termSeriesSelection = null;
+    termSeriesDrag = null;
+  });
 }
 
 /* Started by the first paint that has an overlay to feed; each tick decides
@@ -10919,13 +11023,13 @@ function renderTermTps() {
       };
     }
     if (parts && usage) parts.usage = usage;
-    /* The timeline charts under the blocks (claunch-0af4e). Guarded like the
-       other live-view helpers: the node harnesses slice this function alone. */
-    const seriesHover = typeof termSeriesHover !== "undefined" && termSeriesHover;
+    /* The timeline chart under the blocks (claunch-0af4e). It reads the
+       capped series and draws it at one size; the grown chart and its range
+       selection live in the modal the `detail` button opens (gds6-zvwm).
+       Guarded like the other live-view helpers: the node harnesses slice
+       this function alone. */
     const seriesData = parts && typeof termSeriesData === "function"
-      ? termSeriesData(currentName, !!seriesHover) : null;
-    const seriesSmall = seriesHover && seriesData ? termSeriesData(currentName, false) || seriesData
-      : seriesData;
+      ? termSeriesData(currentName, "cap") : null;
     /* The rates to price the charted requests at, from the session's model
        and provider (claunch-i6xl2). Recomputed every pass: the table is read
        once and can change under Settings → Model prices, and the key below
@@ -10933,7 +11037,7 @@ function renderTermTps() {
     const seriesPrice = parts && typeof termSeriesPrice === "function"
       ? termSeriesPrice(s) : null;
     if (parts && seriesData) {
-      parts.timeline = `${seriesData.window}|${seriesData.until}|${seriesData.requests}|${seriesHover}` +
+      parts.timeline = `${seriesData.window}|${seriesData.until}|${seriesData.requests}` +
         `|${typeof modelPricesKey === "string" ? modelPricesKey : ""}`;
     }
     const key = parts ? JSON.stringify(parts) : null;
@@ -10961,11 +11065,12 @@ function renderTermTps() {
           }
         }
       }
-      const makeChart = parts.timeline ? termSeriesMaker(seriesSmall, seriesData, seriesHover, seriesPrice) : null;
       /* One chart for the whole overlay, under the last block: the token
          series belongs to the session, so drawing it under each block showed
-         the same chart twice. */
-      const chart = makeChart ? makeChart("series") : null;
+         the same chart twice. The chart travels with the `detail` button
+         that opens the grown one (gds6-zvwm). */
+      const chart = parts.timeline && typeof termSeriesPanel === "function"
+        ? termSeriesPanel(currentName, seriesData, seriesPrice) : null;
       if (parts.usageOnly) {
         overlay.replaceChildren(...[usageBox, chart].filter(Boolean));
         overlay.title = parts.usage.title;
