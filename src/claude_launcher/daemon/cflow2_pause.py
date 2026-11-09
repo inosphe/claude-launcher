@@ -14,6 +14,22 @@ what a person's own ``claunch hold``/pause writes and what the wake and
 recovery paths consult. Nothing here writes session state: while the run sits
 in that wait, the repeating sources are held and the plan pane's blocks are
 deferred, and the moment the wait ends both go back to normal by themselves.
+
+Two questions are asked here, and they are not the same one:
+
+``scope_paused`` — the plan gate's ``pause`` alone. It also stops the plan
+pane's answers from being typed into the session, on the promise that the
+session re-reads the plan when the pause ends; only that node carries the
+promise, so only that node may answer True to it.
+
+``scope_on_user_gate`` — any gate only a person releases: an open ``user``
+choice, an ask that fell to a human, a halt, the driver's move request, or a
+wait on the plan-waiting gate. The person asked that the repeating sources
+be held while the session waits on them at all, not only in ``pause``
+(claunch-7s4sr, 2026-11-09). Nothing is guessed here either: the judgement
+is :func:`.cflow2_web.waits_on_person`, the same one the rail row draws its
+``blocking`` flag from, so a gate the dashboard shows as the person's is a
+gate whose reminders are held.
 """
 
 from __future__ import annotations
@@ -77,3 +93,33 @@ def session_paused(manager, name: str) -> bool:
         return False
     cwd = getattr(getattr(session, "sdef", None), "cwd", "") or ""
     return scope_paused(cwd, name)
+
+
+def scope_on_user_gate(cwd: Optional[str], scope: Optional[str]) -> bool:
+    """Whether the run in ``(cwd, scope)`` is stopped on a person's gate.
+
+    Wider than :func:`scope_paused`: the pause node, every open ``user``
+    choice, every ask that fell to a human, a halt, the driver's move
+    request, and any wait on the plan-waiting gate. The judgement itself is
+    :func:`.cflow2_web.waits_on_person`, so the reminder clock and the rail
+    row answer "does a person release this run" from one place.
+    """
+    if not cwd or not scope:
+        return False
+    try:
+        from . import cflow2_web
+    except Exception:  # noqa: BLE001 - no web surfaces in this build
+        return False
+    return cflow2_web.waits_on_person(cwd, scope)
+
+
+def session_on_user_gate(manager, name: str) -> bool:
+    """``scope_on_user_gate`` for a managed session (see :func:`session_paused`)."""
+    try:
+        session = manager.get(name)
+    except Exception:  # noqa: BLE001 - an unknown session owes nobody anything
+        return False
+    if getattr(session, "exited", False):
+        return False
+    cwd = getattr(getattr(session, "sdef", None), "cwd", "") or ""
+    return scope_on_user_gate(cwd, name)

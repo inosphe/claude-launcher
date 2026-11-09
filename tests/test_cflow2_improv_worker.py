@@ -152,18 +152,16 @@ V2_INSTEAD_BATCH = """상한 10개에 닿으면) 배치의 이슈 전부를 in_r
 #: in DIVERGENCES, and a re-introduced difference is a test failure, not a
 #: silently allowed one.
 
-#: claunch-e179c (user decision 2026-11-07, v2 only): v2's settle-stall is the
-#: worker's mechanical judgement, not a person's question.
-V1_ONLY_STALL = """settle-stall로 사람이 처분한다. 그러므로 이 리더가 그 보드 쓰기를
-하는 자리는 wrapup의 pool ask와 거부권 둘이다 — pool ask에 답하지
-않으면 워커는 기다리다 사람에게 넘어간다."""
-V2_INSTEAD_STALL = """settle-stall에서 워커가 끝내도 유실되는 일감이 없는지 판정한다. 그러므로 이 리더가 그 보드 쓰기를
-하는 자리는 wrapup의 pool ask와 거부권 둘이다 — pool ask에 답하지
-않으면 워커는 기다리다 settle-stall의 판정으로 넘어간다."""
+#: claunch-e179c (user decision 2026-11-07) made v2's settle-stall the
+#: worker's mechanical judgement; claunch-7s4sr (user instruction 2026-11-09)
+#: put the person's proceed|keep-waiting question back after the 30-minute
+#: budget, so the block no longer diverges from v1's wording here.
+V1_ONLY_CADENCE = """타이머가 여섯 번 깨우는 동안에도 안 서면"""
+V2_INSTEAD_CADENCE = """타이머가 3분 간격으로 열 번 깨우는 동안에도 안 서면"""
 
 #: Every declared v2 divergence from the v1 block, as (v1 text, v2 text).
 DIVERGENCES = [(V1_ONLY, V2_INSTEAD), (V1_ONLY_BATCH, V2_INSTEAD_BATCH),
-               (V1_ONLY_STALL, V2_INSTEAD_STALL)]
+               (V1_ONLY_CADENCE, V2_INSTEAD_CADENCE)]
 
 
 def _words(text: str) -> str:
@@ -2352,25 +2350,36 @@ def test_settle_check_ends_only_on_every_issue_closed_or_a_leader_hold():
     assert "in_progress인 항목에는 queue-recheck의 done 규칙(unqueue)을 적용하지 않는다" in words
 
 
-def test_settle_stall_is_the_agents_mechanical_judgement():
-    """claunch-e179c (2026-11-07, user): proceed/keep-waiting is answered from
-    the board, the session list and the assignees' runs -- s1329 put the same
-    verdict to a person who had nothing to add, and a proceed then met the
-    end-decision question again. The stall is an agent choose; the person's
-    one question is end-decision, whose brief carries the stall's reason."""
+def test_settle_stall_asks_the_person_after_the_budget():
+    """claunch-7s4sr (2026-11-09, user): the 30-minute recheck budget ends at
+    the person's proceed|keep-waiting question -- the agent may not keep
+    waiting on its own past it. The brief carries what claunch-e179c built
+    (who holds each remaining issue, what blocks it), because "no material to
+    decide on" was that decision's reason for taking the question away."""
     chart = _chart()
     stall = next(n for n in chart.nodes.values() if n.label == "settle-stall")
-    assert stall.type == "choose" and stall.get("chooser") == "agent"
-    assert stall.get("require_reason") is True
-    assert [o["name"] for o in stall.get("options")] == ["proceed", "keep-waiting"]
-    words = _words(stall.props["prompt"])
-    assert "사람에게 묻지 않는다" in words
-    assert "이 세션 자신이 해야 하는 경우가 없다" in words
+    call = chart.node(stall.id + ".call")
+    assert call.type == "scope" and call.get("proc") == "ask-user"
+    # the call's choices are the two answers (a `cases` call fixes them)
+    assert stall.get("cases") == ["proceed", "keep-waiting"]
+    with_ = call.get("with_") or {}
+    assert {"lit": True} == with_.get("require_reason")
+    assert with_.get("criteria") == {"lit": ["deferrable"]}
+    words = _words(f"{with_.get('topic', {}).get('lit', '')}\n"
+                   f"{with_.get('context', {}).get('lit', '')}")
+    # the two answers, and the material the person decides on
+    assert "proceed" in words and "keep-waiting" in words
+    assert "실제로 막고 있는 지점" in words
     assert "`sides.stack.live`" in words
-    # the person's one question carries the stall's reason
+    assert "loop_limit" in words
+    # keep-waiting goes back to the rechecks; proceed leaves settle
+    cases = chart.node(stall.id + ".cases")
+    targets = {b["guard"].split("'")[-2]: chart.node(b["child"]).get("op")
+               for b in cases.get("branches")}
+    assert targets == {"proceed": "break", "keep-waiting": "continue"}
+    # the end-decision brief still carries the stall's findings
     end = [n for n in chart.nodes.values()
-           if n.type == "scope" and n.get("proc") == "ask-user"
-           and "settle-stall의 proceed" in str(n.get("with_"))]
+           if "settle-stall" in str(n.get("with_")) and "proceed" in str(n.get("with_"))]
     assert [n.id for n in end] and all("end-decision" in n.id for n in end)
 
 
@@ -3181,8 +3190,8 @@ def _settle_flow():
 
 def test_the_settle_wait_paces_only_unsettled():
     poll, _chart_ = _settle_flow()
-    assert "every" not in poll["retry"] and poll["retry"]["max"] == 7
-    assert poll["retry"]["do"]["choose"]["options"]["unsettled"]["interval"] == 600
+    assert "every" not in poll["retry"] and poll["retry"]["max"] == 11
+    assert poll["retry"]["do"]["choose"]["options"]["unsettled"]["interval"] == 180
 
 
 def _settle_step(st, kw, now):
@@ -3205,15 +3214,17 @@ def test_settled_can_be_chosen_while_unsettled_is_held(tmp_path, monkeypatch):
     st = runtime.select(None, "unsettled", "s1 open", now=t0, **kw)
     st = _settle_step(st, kw, t0 + 1)
     st = runtime.select(None, "unsettled", "s1 open", now=t0 + 2, **kw)
-    assert st["held"]["option"] == "unsettled" and st["held"]["opens_at"] == t0 + 600
+    assert st["held"]["option"] == "unsettled" and st["held"]["opens_at"] == t0 + 180
     # the last issue closes inside the window: settled is still selectable
     st = runtime.select(None, "settled", "all closed", now=t0 + 60, **kw)
     assert [t["label"] for t in st["tasks"]] == ["stub-settled"]
     assert "hold_cancelled" in [e["event"] for e in runtime.journal(**kw)]
 
 
-def test_unsettled_reaches_the_stall_after_the_same_hour(tmp_path, monkeypatch):
-    """Seven checks, ten minutes apart, as with the former ``every: 600``."""
+def test_unsettled_reaches_the_stall_after_ten_three_minute_rechecks(tmp_path, monkeypatch):
+    """Eleven checks, three minutes apart -- the 30-minute budget
+    (claunch-7s4sr). The shorter window keeps the waking turn inside the KV
+    cache's life."""
     from claude_launcher.cflow2 import runtime
 
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
@@ -3222,13 +3233,16 @@ def test_unsettled_reaches_the_stall_after_the_same_hour(tmp_path, monkeypatch):
     _poll, chart = _settle_flow()
     runtime.start(chart, caps={}, now=t0, **kw)
     st = runtime.select(None, "unsettled", "open", now=t0, **kw)
-    for k in range(1, 7):
-        st = _settle_step(st, kw, t0 + (k - 1) * 600 + 1)
-        runtime.select(None, "unsettled", "open", now=t0 + (k - 1) * 600 + 2, **kw)
-        st = runtime.wait_tick(t0 + k * 600 - 1, **kw)
-        assert st["ticked"] == 0
-        st = runtime.wait_tick(t0 + k * 600, **kw)
+    for k in range(1, 11):
+        # the recheck wakes, re-reads and picks unsettled again; the pick is
+        # held until the window opens and the daemon's tick confirms it.
+        st = _settle_step(st, kw, t0 + (k - 1) * 180 + 1)
+        runtime.select(None, "unsettled", "open", now=t0 + (k - 1) * 180 + 2, **kw)
+        st = runtime.wait_tick(t0 + k * 180, **kw)
         assert st["ticked"] == 1
+    # ten windows later (30 minutes) the retry budget is spent: the stall
+    # question stands instead of an eleventh recheck.
+    assert 10 * 180 == 1800
     assert [t["label"] for t in st["tasks"]] == ["stub-stall"]
 
 

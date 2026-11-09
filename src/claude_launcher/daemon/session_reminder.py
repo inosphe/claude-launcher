@@ -582,18 +582,21 @@ class SessionReminderService:
             return bool(reader())
         return bool(getattr(getattr(session, "sdef", None), "reminder_paused", False))
 
-    def paused_in_plan_gate(self, name: str) -> bool:
-        """Whether the session's v2 run waits in the plan gate's ``pause``.
+    def waits_on_person(self, name: str) -> bool:
+        """Whether the session's v2 run is stopped on a person's gate.
 
-        The person asked that a paused session look held without being held:
-        the run keeps its own record (``cflow2_pause``), and nothing is
-        written to the session, so the wake and recovery paths are untouched.
+        An open ``user`` choice, an ask that fell to a human, a halt, the
+        driver's move request, a wait on the plan-waiting gate, or the plan
+        gate's ``pause``. The person asked that a session waiting on them
+        look held without being held: the run keeps its own record
+        (``cflow2_pause``), and nothing is written to the session, so the
+        wake and recovery paths are untouched (claunch-7s4sr).
         """
         try:
             from . import cflow2_pause
         except Exception:  # noqa: BLE001 - no v2 clock at all
             return False
-        return cflow2_pause.session_paused(self.manager, name)
+        return cflow2_pause.session_on_user_gate(self.manager, name)
 
     def session_faulted(self, name: str) -> bool:
         """Whether ``name`` is stopped by an active session fault
@@ -633,6 +636,47 @@ class SessionReminderService:
         if goal is not None:
             goal.update(at=stamp, held_at=None)
             sources.append("score_goal")
+        return sources
+
+    def _hold_for_gate(
+        self,
+        name: str,
+        *,
+        cwd: str = "",
+        role_due: bool = False,
+        packs_due: bool = False,
+        goal_due: bool = False,
+        now: Optional[float] = None,
+    ) -> List[str]:
+        """Hold the sources that came due while the run waits on a person.
+
+        ``held_at`` is the idle path's stamp (``_deliver_session``): the
+        source is not spoken now, and the first turn after the gate opens
+        re-arms it from then instead of paying out the waiting time at once.
+        Only the sources that were actually due are stamped -- a source with
+        nothing to say this pass has no delivery to hold back.
+        """
+        stamp = time.monotonic() if now is None else now
+        sources: List[str] = []
+        if cwd:
+            entry = self._seen.get((cwd, name))
+            if entry is not None:
+                entry["held_at"] = stamp
+                sources.append("cflow")
+        if role_due and name in self._roles:
+            self._roles[name]["held_at"] = stamp
+            sources.append("role")
+        if packs_due and name in self._packs:
+            self._packs[name]["held_at"] = stamp
+            sources.append("prompt_packs")
+        if goal_due and name in self._goals:
+            self._goals[name]["held_at"] = stamp
+            sources.append("score_goal")
+        if sources:
+            log.debug(
+                "session reminder held for %r while its run waits on a person (%s)",
+                name, ", ".join(sources),
+            )
         return sources
 
     def set_paused(
@@ -1077,15 +1121,29 @@ class SessionReminderService:
         for cwd, scope, block, kind in cflow_due:
             if kind == "signal":
                 await self._deliver(cwd, scope, block, kind)
-            elif not self.session_paused(scope) and not self.session_faulted(scope) \
-                    and not self.paused_in_plan_gate(scope):
+            elif not self.session_paused(scope) and not self.session_faulted(scope):
                 reminders[scope] = (cwd, block)
 
         for name in sorted(
             set(reminders) | set(roles_due) | set(packs_due) | goals_due
         ):
-            if self.session_paused(name) or self.session_faulted(name) \
-                    or self.paused_in_plan_gate(name):
+            if self.session_paused(name) or self.session_faulted(name):
+                continue
+            if self.waits_on_person(name):
+                # A person's gate: the run is stopped on somebody else, so a
+                # reminder would only restate a position this session cannot
+                # move. Mark what came due as held rather than dropping it --
+                # the first delivery after the gate opens re-arms its
+                # interval instead of firing a backlog (claunch-7s4sr, the
+                # same stamp the idle path writes).
+                self._hold_for_gate(
+                    name,
+                    cwd=(reminders.get(name) or ("", ""))[0],
+                    role_due=name in roles_due,
+                    packs_due=name in packs_due,
+                    goal_due=name in goals_due,
+                    now=now,
+                )
                 continue
             cflow_item = reminders.get(name)
             if cflow_item is not None:

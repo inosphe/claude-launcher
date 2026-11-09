@@ -937,6 +937,94 @@ def list_runs(cwds: Sequence[str]) -> List[dict]:
     return out
 
 
+def _owed_by_person(state: dict, chart, inst: Optional[dict] = None) -> tuple:
+    """What only a person releases on this run, as ``(owed, optional)``.
+
+    ``owed`` is the blocking list: an open choice whose chooser is ``user``,
+    an ask that fell to a human (or a halt), the driver's pending move
+    request, and a wait on the plan-waiting gate -- the run is stopped there
+    until the user decides in the plan panel (claunch-rzepk). ``optional``
+    is its other half (claunch-hbmhk): user choices the run is NOT stopped
+    on, because the region around them settles without their branch.
+
+    One reader besides the rail row: the reminder clock holds a session's
+    repeating sources while its run waits on a person (claunch-7s4sr), and
+    it has to ask the same question the rail answers as ``blocking``.
+    """
+    from ..cflow2 import runtime
+
+    inst = state.get("inst") or {} if inst is None else inst
+    owed: List[str] = []
+    optional: List[str] = []
+    for iid, rec in sorted(inst.items()):
+        if rec.get("await") != runtime.AW_CHOOSE:
+            continue
+        try:
+            node = chart.node(rec.get("node"))
+        except Exception:  # noqa: BLE001
+            continue
+        if (node.get("chooser") or ir.CHOOSER_AGENT) == ir.CHOOSER_USER:
+            label = node.get("title") or node.label or node.id
+            if runtime.optional_choice(inst, chart, iid):
+                optional.append(f"optional: {label}")
+            else:
+                owed.append(f"choose: {label}")
+    status = state.get("status")
+    if status == runtime.ST_WAITING:
+        for a in state.get("approvals") or []:
+            kind = a.get("kind")
+            if kind == "ask" and a.get("resolution") != runtime.RES_HUMAN:
+                continue
+            if kind == runtime.HOLD_HALT:
+                owed.append(f"halted: {a.get('monitor')}")
+            else:
+                owed.append(f"{kind}: {a.get('label') or a.get('node') or a.get('instance')}")
+    move = runtime.pending_move(state)
+    if move is not None:
+        # The driver asked a person to move the run (flow_request_move): the
+        # driver is held until somebody answers, whatever the status says.
+        what = "report" if move.get("kind") == runtime.MOVE_KIND_REPORT else "move"
+        owed.append(f"{what}: {move.get('title') or move.get('label') or move.get('node')}")
+    for iid, rec in sorted(inst.items()):
+        if rec.get("await") != runtime.AW_WAIT:
+            continue
+        try:
+            node = chart.node(rec.get("node"))
+        except Exception:  # noqa: BLE001
+            continue
+        if _is_plan_wait(node):
+            # The run is stopped until the person decides in the plan panel
+            # (claunch-rzepk). Nobody else releases it, so it is owed, and
+            # owed is what makes the rail row raise a card at all.
+            owed.append(f"plan: {node.id}")
+    return owed, optional
+
+
+def waits_on_person(cwd: str, scope: str) -> bool:
+    """Whether the v2 run in ``(cwd, scope)`` is stopped on a person's gate.
+
+    The rail's ``blocking`` fact, read without the rail's answers: an open
+    user choice, an ask that fell to a human, a halt, the driver's move
+    request, or a wait on the plan-waiting gate. Anything unreadable answers
+    False -- a run whose state cannot be read has not shown that a person
+    owes it anything, and holding a session's reminders for that would
+    silence it for the wrong reason.
+    """
+    from ..cflow2 import store as store2
+
+    try:
+        st = store2.RunStore(cwd, scope)
+        if not st.exists():
+            return False
+        state = st.load_state()
+        chart = st.load_chart()
+    except Exception:  # noqa: BLE001 - unreadable is not a gate
+        log.debug("cflow2 gate check skipped %s/%s", scope, cwd, exc_info=True)
+        return False
+    owed, _optional = _owed_by_person(state, chart)
+    return bool(owed)
+
+
 def rail_entry(cwd: str, scope: str) -> Optional[dict]:
     """The session rail's line for the v2 run a session drives: the run in
     the session's own directory under the session's own name, or ``None``.
@@ -981,14 +1069,6 @@ def rail_entry(cwd: str, scope: str) -> Optional[dict]:
                 "entered_at": None, "round": None, "round_now": None}
     inst = state.get("inst") or {}
     current = []
-    owed = []
-    # Choices nobody has to take (claunch-hbmhk): the region around them
-    # settles without their branch and cancels them, so the run goes on
-    # whether or not the person answers. They are kept apart from ``owed``
-    # -- which is what the row is amber for -- and carried in their own
-    # list, because the door is still worth showing: it is the one thing
-    # the reader may do to this run right now.
-    optional = []
     # The oldest active instance: how long the run has been in the tasks it
     # is in now. A run that advances replaces this instance, so the stamp
     # moves with it.
@@ -1003,47 +1083,8 @@ def rail_entry(cwd: str, scope: str) -> Optional[dict]:
         except Exception:  # noqa: BLE001
             continue
         current.append(node.get("title") or node.label or node.id)
-    for iid, rec in sorted(inst.items()):
-        if rec.get("await") != runtime.AW_CHOOSE:
-            continue
-        try:
-            node = chart.node(rec.get("node"))
-        except Exception:  # noqa: BLE001
-            continue
-        if (node.get("chooser") or ir.CHOOSER_AGENT) == ir.CHOOSER_USER:
-            label = node.get("title") or node.label or node.id
-            if runtime.optional_choice(inst, chart, iid):
-                optional.append(f"optional: {label}")
-            else:
-                owed.append(f"choose: {label}")
+    owed, optional = _owed_by_person(state, chart, inst)
     status = state.get("status")
-    if status == runtime.ST_WAITING:
-        for a in state.get("approvals") or []:
-            kind = a.get("kind")
-            if kind == "ask" and a.get("resolution") != runtime.RES_HUMAN:
-                continue
-            if kind == runtime.HOLD_HALT:
-                owed.append(f"halted: {a.get('monitor')}")
-            else:
-                owed.append(f"{kind}: {a.get('label') or a.get('node') or a.get('instance')}")
-    move = runtime.pending_move(state)
-    if move is not None:
-        # The driver asked a person to move the run (flow_request_move): the
-        # driver is held until somebody answers, whatever the status says.
-        what = "report" if move.get("kind") == runtime.MOVE_KIND_REPORT else "move"
-        owed.append(f"{what}: {move.get('title') or move.get('label') or move.get('node')}")
-    for iid, rec in sorted(inst.items()):
-        if rec.get("await") != runtime.AW_WAIT:
-            continue
-        try:
-            node = chart.node(rec.get("node"))
-        except Exception:  # noqa: BLE001
-            continue
-        if _is_plan_wait(node):
-            # The run is stopped until the person decides in the plan panel
-            # (claunch-rzepk). Nobody else releases it, so it is owed, and
-            # owed is what makes the rail row raise a card at all.
-            owed.append(f"plan: {node.id}")
     answers = _rail_answers(str(st.cwd), st.scope, state) if (owed or optional) else []
     return {
         "cwd": str(st.cwd),
