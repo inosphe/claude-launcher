@@ -308,7 +308,26 @@ class Collector:
         for t, up in todo[:60]:  # bound one cycle; the rest come next cycle
             doc = await self.c.get(f"/api/threads/{t['id']}")
             title = t.get("title") or t["id"]
-            for m in doc.get("messages") or []:
+            msgs = doc.get("messages") or []
+            # Thread reports as decisions (th-4c735a 2026-11-10, tier 2): in each
+            # run of agent messages between two user messages, the LAST one is a
+            # decision -- the person is to read it. It closes when the person
+            # writes in the thread after it (state user), when the thread is
+            # closed (other), or by 「읽음 처리」 in this demo (thread.ack, user).
+            # The earlier messages of the run stay reports.
+            closed = (t.get("status") or doc.get("status")) == "closed"
+            heads = {}
+            pending = None
+            for m in msgs:
+                if m.get("kind") == "message" and m.get("author") == "agent":
+                    pending = m
+                elif m.get("kind") == "message" and m.get("author") == "user":
+                    if pending is not None:
+                        heads[pending.get("seq")] = ("user", norm_t(m.get("at")), "사용자가 thread에 답함")
+                    pending = None
+            if pending is not None:
+                heads[pending.get("seq")] = (("other", up, "thread 닫힘") if closed else ("open", None, None))
+            for m in msgs:
                 kind = m.get("kind")
                 author = m.get("author")
                 at = norm_t(m.get("at")) or up
@@ -327,9 +346,14 @@ class Collector:
                                  "t_close": norm_t(ans.get("at")),
                                  "closer": "사용자 답변" if ans.get("at") else None})
                 elif kind == "message" and author == "agent":
-                    rows.append({**base, "key": f"tmsg:{t['id']}:{m['seq']}", "kind": "report",
-                                 "source": "thread", "title": f"[{title}]",
-                                 "body": m.get("body") or ""})
+                    head = heads.get(m.get("seq"))
+                    row = {**base, "key": f"tmsg:{t['id']}:{m['seq']}", "kind": "report",
+                           "source": "thread", "title": f"[{title}]", "body": m.get("body") or ""}
+                    if head:
+                        row.update({"kind": "decision", "state": head[0], "t_close": head[1],
+                                    "closer": head[2],
+                                    "title": f"[{title}] " + first_line(m.get("body"), 100)})
+                    rows.append(row)
                 elif kind == "message" and author == "user":
                     rows.append({**base, "key": f"umsg:{t['id']}:{m['seq']}", "kind": "user",
                                  "source": "thread", "title": f"[{title}] 사용자",

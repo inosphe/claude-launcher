@@ -519,10 +519,19 @@ function selectCursor() {
   render();
 }
 
-function moveCursor(delta) {
+/* ←/→ (j/k) step through every waiting decision on the main line in time
+   order; Shift+←/→ (J/K) step only through tiers 0 and 1, skipping the
+   deferrable ones (th-4c735a 2026-11-10). */
+function moveCursor(delta, urgentOnly = false) {
   const n = st.layout.open.length;
   if (!n) return;
-  st.cursorIdx = (st.cursorIdx + delta + n) % n;
+  if (urgentOnly) {
+    for (let i = 1; i <= n; i++) {
+      const j = (((st.cursorIdx + delta * i) % n) + n) % n;
+      if (st.layout.open[j].tier <= 1) { st.cursorIdx = j; break; }
+      if (i === n) return; // none in tiers 0-1
+    }
+  } else st.cursorIdx = (st.cursorIdx + delta + n) % n;
   selectCursor();
   revealSelected();
 }
@@ -651,6 +660,9 @@ function decisionCard(d) {
     if (p.rediscuss && p.rediscuss.label) opts.push(p.rediscuss.label);
     actions = `<div class="section"><h3>답 (${p.multi ? "여러 개 선택" : "하나 선택"} · 메모)</h3><div class="opts">${opts.map((o) => `<button class="opt" data-choice="${esc(o)}">${esc(o)}</button>`).join("")}</div>
       <div class="section"><h3>메모</h3><textarea id="reason"></textarea></div><button id="send-qa" class="primary">보내기 전 확인</button><div id="confirm"></div></div>`;
+  } else if (d.state === "open" && d.source === "thread") {
+    actions = `<div class="section"><h3>처리</h3><p class="note">thread 보고는 읽을 글입니다(등급 미뤄도 됨). thread에 답하면 닫히고, 답할 것이 없으면 읽음으로 닫습니다. 읽음 표시는 이 데모에만 기록되고 세션에는 전달되지 않습니다.</p>
+      <button id="send-ack" class="primary">읽음 처리</button></div>`;
   } else if (d.state === "open" && d.source === "ask") {
     const t = p.ask_type;
     const opts = t === "approve" ? ["approve", "deny"] : t === "choice" ? (p.choices || []) : [];
@@ -806,6 +818,15 @@ function wireDecision(d) {
     const s = $("#send-ask");
     if (s) s.onclick = () => confirmBox("#confirm", `대상: 세션 ${d.session} · ${p.thread_title || p.thread} 질문\n답변: ${reason()}`,
       async () => ({ ...(await sendCmd("ask.answer", { key: d.key, text: reason() })), decision: d.key }));
+  }
+  if (d.source === "thread") {
+    const a = $("#send-ack");
+    if (a) a.onclick = async () => {
+      a.disabled = true;
+      const res = await sendCmd("thread.ack", { key: d.key });
+      $("#result").innerHTML = res.ok ? `<p class="note">읽음으로 닫았습니다(이 데모의 원장에만 기록).</p>` : `<p class="note err">실패: ${esc(res.error || "")}</p>`;
+      if (res.ok) { await load(false); advanceAfter(d.key); } else a.disabled = false;
+    };
   }
   if (d.source === "qa") {
     const picked = new Set();
@@ -972,8 +993,8 @@ window.addEventListener("keydown", (e) => {
     if (n) openWin(n, e.key === "o" ? panelFocus(d) : null);
     return;
   }
-  if (e.key === "j" || e.key === "ArrowRight") moveCursor(1);
-  if (e.key === "k" || e.key === "ArrowLeft") moveCursor(-1);
+  if (e.key === "j" || e.key === "J" || e.key === "ArrowRight") { e.preventDefault(); moveCursor(1, e.shiftKey); }
+  if (e.key === "k" || e.key === "K" || e.key === "ArrowLeft") { e.preventDefault(); moveCursor(-1, e.shiftKey); }
 });
 
 load(true).then(() => { loadCmdLog(); poll(); });

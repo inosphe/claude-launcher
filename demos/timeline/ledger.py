@@ -94,7 +94,9 @@ class Ledger:
                     continue
                 # A decision once closed by the user stays 'user' even when a
                 # later read of its source no longer carries that evidence.
-                if cur is not None and cur["state"] == "user" and r.get("state") == "other":
+                # (also against 'open': a demo-only close such as thread.ack has no
+                # trace at the source, and a just-sent answer lags the source)
+                if cur is not None and cur["state"] == "user" and r.get("state") in ("other", "open"):
                     new = new[:3] + ("user", cur["closer"]) + new[5:]
                     if tuple(cur) == new:
                         continue

@@ -134,6 +134,13 @@ def thread_reply(ledger: Ledger, body: dict):
     return f"/api/threads/{_q(tid)}/messages", {"text": _text(body)}, None, tid
 
 
+def thread_ack(ledger: Ledger, body: dict):
+    """Mark a thread report read. Demo-only: nothing is sent to the daemon,
+    which keeps no per-person read mark for threads; the ledger records it."""
+    row, _ = _open_decision(ledger, body.get("key"), "thread")
+    return None, {}, row["key"], row["session"]
+
+
 def session_input(ledger: Ledger, body: dict):
     name = str(body.get("session") or "")
     if name not in ledger.refs("sessions"):
@@ -146,6 +153,7 @@ COMMANDS: Dict[str, Callable] = {
     "qa.answer": qa_answer,
     "ask.answer": ask_answer,
     "thread.reply": thread_reply,
+    "thread.ack": thread_ack,
     "session.input": session_input,
 }
 
@@ -155,6 +163,9 @@ async def run(client: DaemonClient, ledger: Ledger, name: str, body: dict) -> di
     if builder is None:
         raise CommandError(403, f"command {name!r} is not on the allow-list")
     path, dbody, key, target = builder(ledger, body)
+    if path is None:  # local-only command
+        seq = ledger.log_command(name, target or "", key, dbody, True, {"local": True})
+        return {"ok": True, "command": name, "seq": seq, "daemon_path": None, "response": {"local": True}}
     try:
         resp = await client.post(path, dbody)
         ok = True

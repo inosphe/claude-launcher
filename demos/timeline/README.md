@@ -36,6 +36,9 @@ $PY run.py --port 8391 --relay relay-ysh --relay-name claunch-timeline-dev   # �
   - 11건 이상 몰린 구간은 묶음 하나로 그린다. 구간 시작 전부터 대기 중인 결정은 왼쪽의 별도 블록에 모은다.
   - 커서는 가장 오래된 대기 결정에 둔다.
 - **D2 토픽 축**: 레인은 beads 이슈다. 이슈가 없는 세션은 세션 레인이 된다. 밴드는 카테고리이고, RAG 유사도는 아직 구현하지 않았다. project는 배경 띠, mesh는 경계선으로 그린다.
+- **결정 등급**: 0 긴급·마감 임박(`fatal`·`urgent`·`expiring`), 1 기본(`blocking`), 2 미뤄도 됨(`deferrable`). 메인 줄 표시 한도는 등급 다음 오래된 순으로 채운다.
+  - thread 보고(사용자 지정 2026-11-10): thread에서 사용자 글 사이의 에이전트 글 중 마지막 하나가 2등급 결정이다. 사용자가 그 뒤에 thread에 쓰면 닫히고, thread가 닫히면 다른 주체가 닫은 것으로 본다. 「읽음 처리」(`thread.ack`)는 데몬에 보내지 않고 이 원장에만 기록한다.
+  - ←/→는 모든 대기 결정을, Shift+←/→는 0·1등급만 순회한다.
 - **D3 범위**: kill·spawn·restart·plan·wrapup은 표시만 하고 대시보드로 링크한다(`claunch-al7b9.2`).
 
 ## 미룬 일

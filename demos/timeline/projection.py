@@ -70,6 +70,9 @@ def decision_words(ev: dict, now: datetime) -> Dict[str, Any]:
         if needle in label:
             words.add("deferrable")
             rule = why
+    if ev["source"] == "thread":
+        words.add("deferrable")
+        rule = "thread 보고: 사용자가 읽을 글 (사용자 지정 2026-11-10)"
     if ev["source"] == "wrapup":
         words.add("deferrable")
         rule = "wrapup 검토는 세션 진행을 막지 않음 (데모 규칙)"
