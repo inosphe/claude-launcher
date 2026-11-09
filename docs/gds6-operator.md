@@ -34,6 +34,14 @@ gds6는 분석·설계를 자기 LLM 호출로 끝내지 않고 claunch 세션�
 (`shared/claunch.ts:280-307`, `shared/job-runner.ts:149`). 그 워크플로의 정본은
 claunch 쪽 `src/claude_launcher/workflows/gds-job.yaml`이고, 터미널 없는 런으로
 분류된다(`src/claude_launcher/daemon/beads.py:776-800`, `TERMINALLESS_WORKFLOWS`).
+이 v1 정의는 deprecated다(claunch-fvbz0). 대체 정의는
+`src/claude_launcher/workflows/v2/gds-job-v2.yaml`이고, 세션 생성 본문에
+`workflow: gds-job-v2`와 `cflow_inputs: {idle_seconds?, deadline_seconds?}`(기본 600·8100)를
+싣는다. 그 런에는 task도 choice도 없고, `claunch gate session-idle`이 세션이
+idle_seconds 동안 idle이거나 deadline_seconds를 넘겼다고 판정하면 런이 끝나 데몬이
+세션을 종료한다. v1 이름으로 만들면 생성 응답의 `deprecated`와 데몬 로그가 이를
+알린다(`daemon/api.DEPRECATED_WORKFLOWS`). 계약은 claunch-fvbz0·gds6-g0ui의
+CONTRACT v3 코멘트다.
 역할 어휘에도 그 세션을 위한 `analyst`가 있다(`src/claude_launcher/daemon/mesh_roles.py:528-539`,
 별칭 `job`·`gds`·`analysis`).
 

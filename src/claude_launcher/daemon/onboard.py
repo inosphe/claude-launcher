@@ -614,6 +614,7 @@ def preflight(
     workflow_version = 1
     workflow_params = None
     cflow_inputs = None
+    passive = False
     if workflow:
         try:
             chosen = cflow2_web.choose(
@@ -632,6 +633,7 @@ def preflight(
                 cflow_inputs = cflow2_web.check_inputs(chart, body.get("cflow_inputs"),
                                                        profile or None)
                 workflow_version = 2
+                passive = chart_is_passive(chart)
         except cflow2_web.InputsInvalid as exc:
             raise OnboardError(str(exc), exc.errors) from None
         except cflow2_web.ChoiceError as exc:
@@ -693,6 +695,7 @@ def preflight(
             parent=parent,
             parent_handle=parent_handle,
             workflow_version=workflow_version,
+            passive=passive,
         ),
         workflow_version=workflow_version,
         workflow_params=workflow_params,
@@ -711,6 +714,7 @@ def _identity_block(
     parent: str = "",
     parent_handle: str = "",
     workflow_version: int = 1,
+    passive: bool = False,
 ) -> str:
     """The unchanging half, phrased for a system prompt.
 
@@ -746,7 +750,18 @@ def _identity_block(
                 "command; use rebrief to recover them when needed."
             )
         )
-    if workflow and workflow_version == 2:
+    if workflow and workflow_version == 2 and passive:
+        # A run with no task and no choice (chart_is_passive): the same
+        # answer as its opening block, so the two never disagree.
+        lines.append(
+            f"This session runs under the cflow v2 run of workflow {workflow!r}"
+            + (f" (scope {scope!r})" if scope else "")
+            + ". That run has no task and no choice for you: do not call "
+            "flow_* tools for it. Do the opening task and end your turn; the "
+            "daemon ends the run and this session when the session has been "
+            "idle long enough or its deadline passes."
+        )
+    elif workflow and workflow_version == 2:
         lines.append(
             f"This session drives the cflow v2 run of workflow {workflow!r}"
             + (f" (scope {scope!r})" if scope else "")
@@ -921,7 +936,21 @@ async def arrange(plan: Plan, *, name: str, cwd: str, mesh_mgr,
     if plan.workflow:
         started = _start_workflow(plan, name=name, cwd=cwd)
         result["workflow"] = started
-        if started.get("ok") and plan.workflow_version == 2:
+        if started.get("ok") and plan.workflow_version == 2 and started.get("passive"):
+            sections.append(
+                "---\n"
+                "# claunch cflow2: run assigned at creation -- machine-generated\n"
+                f"workflow: {plan.workflow} (cflow v2)\n"
+                f"scope: {started.get('scope')}\n"
+                + (f"context: {plan.context}\n" if plan.context else "")
+                + "protocol: this run has no task and no choice for you. Do "
+                "not call flow_status or any flow_* tool for it. Do the "
+                "opening task; when it is done, end your turn. The daemon "
+                "ends the run, and this session with it, once the session "
+                "has been idle long enough or its deadline passes.\n"
+                "---"
+            )
+        elif started.get("ok") and plan.workflow_version == 2:
             sections.append(
                 "---\n"
                 "# claunch cflow2: run assigned at creation -- machine-generated\n"
@@ -1157,7 +1186,28 @@ def _start_v2(plan: Plan, *, name: str, cwd: str) -> dict:
         "version": 2,
         "run": payload.get("run"),
         "active": payload.get("active") or [],
+        "passive": chart_is_passive(chart),
     }
+
+
+#: Node types that give the run's driver something to do: a task to report,
+#: a choice to take, a group whose members are forked tasks.
+_DRIVER_NODE_TYPES = frozenset({"task", "choose", "group"})
+
+
+def chart_is_passive(chart) -> bool:
+    """Whether a v2 definition has nothing for its driver to do.
+
+    Such a run (gds-job-v2: one wait inside a deadline, claunch-fvbz0) moves
+    and ends on the engine's own clock. Its opening must not send the agent
+    to flow_status: the session's harness may have no cflow tools at all
+    (pi), and an agent told to drive a run it cannot drive spends turns on
+    it instead of the opening task.
+    """
+    nodes = getattr(chart, "nodes", None)
+    if not nodes:
+        return False
+    return not any(getattr(n, "type", None) in _DRIVER_NODE_TYPES for n in nodes.values())
 
 
 def open_with(session, block: str, *, before=None) -> None:

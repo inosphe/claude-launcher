@@ -3125,6 +3125,13 @@ class Session:
             "last_visited_at": self.last_visited_at,
             "last_input_at": self.last_input_at,
             "last_activity_at": self.last_activity_at(),
+            # Seconds the session has been idle by the daemon's own judgement
+            # (:meth:`idle_since`), ``None`` while it is busy or starting. Not
+            # a stamp: the harness decides what idle means (a parked pi by
+            # PTY silence, claude by its screen and turn marker), and
+            # ``claunch gate session-idle`` reads this to end a task-less
+            # run (gds-job-v2, claunch-fvbz0). Not on the rail poll's list.
+            "idle_for": self.idle_since(),
             # How much the screen moved in the last minute (rows, see
             # IdleTracker.moved_rows): the rail grades a busy dot by it, so
             # a turn streaming a reply and one parked on a tool call stop

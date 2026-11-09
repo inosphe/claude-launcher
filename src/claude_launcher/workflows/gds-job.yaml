@@ -1,5 +1,11 @@
 # gds-job — 애플리케이션이 만든 1회성 분석 세션의 런. 사람 승인 없이 끝난다.
 #
+# DEPRECATED (claunch-fvbz0): gds-job-v2(workflows/v2/gds-job-v2.yaml)로 옮긴다.
+# v2는 세션이 idle_seconds 동안 idle이면 런을 끝내 잡이 끝난 세션이 2시간
+# 15분을 기다리지 않는다. 이 정의는 gds6가 옮길 때까지(gds6-g0ui) 그대로
+# 동작하고, 이것으로 세션을 만들면 생성 응답의 `deprecated`와 데몬 로그가
+# 대체 정의를 알린다(daemon/api.DEPRECATED_WORKFLOWS). 제거는 후속 이슈다.
+#
 # 누가 이 런을 도는가: gds(gds6 plane) 같은 애플리케이션이 `POST /api/sessions`
 # 로 세우는 분석 세션(job-<id>)이다. 오프닝 태스크가 곧 작업 규격이고, 결과는
 # 애플리케이션의 제출 도구(submit_<kind>)로 서버에 넘긴다. 이 세션은 부모도
@@ -46,7 +52,7 @@
 # 검증기(REJECTED/accepted)가 하고, 이 런은 그 결과를 다시 재지 않는다.
 name: gds-job
 description: >-
-  애플리케이션이 만든 1회성 분석 세션: 오프닝 태스크의 작업을 수행하고 제출
+  (deprecated — gds-job-v2를 쓴다) 애플리케이션이 만든 1회성 분석 세션: 오프닝 태스크의 작업을 수행하고 제출
   도구로 결과를 넘기면 끝이다. 사람 게이트가 없다 — cflow 도구가 있으면
   제출 직후 next로 end, 없으면(pi) timer 시한(약 2시간 15분) 뒤 데몬이 end로
   옮기며, done이 되면 kill-on-end가 세션을 종료한다. 세션 생성 본문에
