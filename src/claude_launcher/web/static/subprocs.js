@@ -12,6 +12,8 @@
      (daemon/cflow2_web.rail_subprocs); the notification of a fallback is
      the daemon's own (spawn_events, kind fallback).
    - SubprocPane: the split pane behind the header's ⤷ sub button. It lists
+     the run's calls so far, open and finished, with a link to each callee
+     run (`calls` of the same answer, claunch-5h24e.2), then
      every procedure the run could call (GET /api/cflow2/procedures), the
      ones that cannot run now disabled with the reason as their tooltip,
      an "available only" filter, a call as the user (POST /api/cflow2/call),
@@ -202,6 +204,8 @@ function makeSubprocPane({ root, session }) {
     if (procs.refusal) shell.append(node("p", `No call can start now: ${procs.refusal}`, "subproc-refusal"));
     if (note) shell.append(node("p", note, "subproc-note"));
 
+    shell.append(callSection(procs.calls || []));
+
     const list = node("ul", null, "subproc-list");
     const all = procs.procedures || [];
     const shown = availableOnly ? all.filter((p) => p.available) : all;
@@ -215,6 +219,45 @@ function makeSubprocPane({ root, session }) {
       list);
     shell.append(packSection(row, packs));
     el.replaceChildren(shell);
+  }
+
+  /* The run's calls so far, open and finished (claunch-5h24e.2): which task
+     called which procedure, how it ended, and the callee run's page. */
+  function callSection(calls) {
+    const sec = node("div", null, "subproc-calls");
+    sec.append(node("h4", `Calls in this run (${calls.length})`));
+    if (!calls.length) {
+      sec.append(node("p", "no sub procedure has been called in this run yet", "subproc-muted"));
+      return sec;
+    }
+    const list = node("ul", null, "subproc-list");
+    for (const c of calls.slice().reverse()) {
+      const li = node("li", null, "subproc-item subproc-call subproc-call-" + (c.status || "unknown"));
+      const top = node("div", null, "subproc-row");
+      top.append(node("span", c.procedure || "?", "subproc-name"));
+      const state = (c.status || "") + (c.outcome ? ` → ${c.outcome}` : "");
+      top.append(node("span", state, `subproc-tag subproc-tag-${c.status || "unknown"}`));
+      top.append(node("span", c.mode || "inline", "subproc-tag"));
+      if (c.by) top.append(node("span", `by ${c.by}`, "subproc-muted"));
+      li.append(top);
+      const meta = node("div", null, "subproc-desc");
+      meta.append(document.createTextNode(`${c.id} · task ${c.label || c.node || "?"}`));
+      if (c.started) meta.append(document.createTextNode(` · ${String(c.started).replace("T", " ").slice(0, 19)}`));
+      if (c.scope && c.cwd) {
+        meta.append(document.createTextNode(" · "));
+        const a = node("a", c.scope, "mono");
+        a.href = "#/wf/" + encodeURIComponent(`${c.scope}|${c.cwd}`);
+        a.title = "open the callee run";
+        meta.append(a);
+      }
+      if (c.fallback && c.fallback.cause) {
+        meta.append(document.createTextNode(` · fork→inline: ${c.fallback.cause}`));
+      }
+      li.append(meta);
+      list.append(li);
+    }
+    sec.append(list);
+    return sec;
   }
 
   function item(row, procs, p) {

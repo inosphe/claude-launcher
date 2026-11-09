@@ -925,7 +925,8 @@ inputs:
 - 선언 키: `type`(기본 `string`), `label`, `help`, `required`(기본 false),
   `default`, `choices`(`enum`만), `placeholder`, `precheck`, `set_by`(아래
   「시작 뒤에 채우는 입력」), `options`(`string`만, 아래 「목록에서 고르는 입력」),
-  `group`, `wide`(아래 「폼의 묶음」). 이름은 식별자 규칙을 따른다.
+  `group`, `wide`(아래 「폼의 묶음」), `round_reset`, `lock`(아래 「회차 리셋과
+  잠금」). 이름은 식별자 규칙을 따른다.
   모르는 type, type과 맞지 않는 `default`, `enum`이 아닌 입력의 `choices`는
   컴파일 오류다.
 
@@ -1055,6 +1056,45 @@ inputs:
   status`·웹의 `inputs`가 새 값을 보인다. 이미 지난 가드는 다시 평가되지 않는다.
   `chart.json` 스냅샷은 시작 때 값 그대로다. 다음 회차(2.1 recur)는 런 상태의
   `data.inputs`를 이어받는다.
+
+#### 회차 리셋과 잠금(`round_reset`·`lock`, claunch-5h24e.1)
+
+입력 값이 런의 진행에 따라 바뀌거나 다른 입력에 묶여야 할 때 쓰는 두 키다.
+
+```yaml
+inputs:
+  round_mode:
+    type: enum
+    choices: [auto, work, investigation]
+    default: auto
+    set_by: [user]
+    round_reset: auto        # 둘째 회차부터 회차 시작 때 auto로
+  require_coding_approval:
+    type: bool
+    set_by: [user]
+    lock: {by: round_mode, in: [investigation], value: false}
+```
+
+- `round_reset: <값>`: `rounds: true` 루프(2.3)가 둘째 이후 반복에 들어갈 때
+  런타임(`runtime._round_reset_inputs`)이 그 값을 입력에 쓴다. 저널은
+  `input_set {name, value, by: round-reset, round, was}`다. 직전 회차 도중에
+  사람이 그 입력을 썼으면(`set_input` caller user, 런 상태 `input_writes`에 회차
+  번호가 남는다) 그 값을 유지한다 — 다음 회차를 위해 미리 고른 값이 회차 시작 때
+  지워지지 않는다. 첫 회차와 회차 루프가 없는 정의에는 아무것도 쓰지 않는다.
+  값은 그 입력의 type으로 검사한다. `invariants`·`acceptance`에는 쓸 수 없다.
+- `lock: {by, in, value}`: 입력 `by`가 `in`의 값 중 하나인 동안 이 입력은 읽기
+  전용이고 `value`로 고정된다.
+  - 시작: `inputs.normalize`가 보낸 값과 관계없이 `value`로 쓴다(폼은 그 칸을
+    비활성으로 그리고 고정 값을 보인다).
+  - 시작 뒤: `inputs.settle`이 그 입력의 쓰기를 거절한다(`... is read-only while
+    <by> is <값>`). `by`의 쓰기나 회차 리셋이 잠금을 세우면 같은 쓰기에서 고정
+    값도 쓴다(`inputs.forced`, 저널 `input_set by: lock`).
+  - `by`가 `in`을 벗어나면 잠금이 풀리고 입력은 고정 값을 유지한다. 다시 바꾸는
+    것은 사람이다.
+  - `by`는 선언된 다른 입력이고, 그 자신이 잠금을 가질 수 없다(사슬 금지). `in`의
+    값은 `by`의 type으로, `value`는 이 입력의 type으로 검사한다.
+  - `inputs.view`가 `lock`을 그대로 싣고, 새 세션 폼·spawn 모달·런 페이지 편집기가
+    이 값으로 칸을 비활성으로 그린다.
 
 #### 입력 사이의 제약(input_constraints)
 
@@ -2450,6 +2490,11 @@ roles: {type: whitelist, roles: [unreal]} # 생략하면 모든 역할
   항목에 `available`과 `why`를 싣는다. `why`는 `call`이 거절할 때와 같은 판정이다(런
   상태, 활성 작업 없음, 이미 열린 호출, 카탈로그 전용, 역할 필터, 재귀, 깊이, 컴파일
   오류).
+- 같은 응답의 `calls`는 그 런의 호출 기록 전부다(`cflow2_web.calls`: 열린 것과 끝난
+  것, procedure, 부른 작업, status·outcome, mode, by, callee 런의 scope). 패널은 이
+  목록을 「Calls in this run」으로 최신부터 보여 주고, 각 줄이 callee 런 페이지
+  (`#/wf/<scope>|<cwd>`)로 이어진다(claunch-5h24e.2). 세션 카드·헤더 칩은 지금처럼
+  열린 호출만 그린다.
 - 웹의 ⤷ sub 패널(`subprocs.js`)은 이 목록을 그대로 보여 주고, 부를 수 없는 항목은
   비활성으로 두고 `why`를 마우스오버 툴팁과 본문에 적는다. 「available only」 체크박스가
   목록을 거른다. 호출은 `POST /api/cflow2/call {cwd, scope, procedure, node, with,
@@ -2459,6 +2504,35 @@ roles: {type: whitelist, roles: [unreal]} # 생략하면 모든 역할
   항목이 비활성이다. 호출 뒤 데몬이 드라이버에 알림을 넣고, 알림에 호출한 쪽(세션
   이름 또는 사용자)을 적는다.
 - 같은 패널에서 팩을 설치·제거하고 역할 필터를 편집한다(2.12.1).
+
+#### 2.12.4 improv-worker-v2의 작업 단위: work·investigation procedure (claunch-5h24e)
+
+improv-worker-v2는 회차의 작업 본체를 동적 호출로 부른다. 호출되는 정의는 패키지
+레이어의 `kind: procedure` 파일 둘이다.
+
+| 정의 | 부르는 작업 | 본문 | 반환(ok) |
+|---|---|---|---|
+| `improv-work-v2` | item의 `work` | 그룹 found(found-issue) 안의 그룹 slices(fork-slice) 안의 `implement`, parallel_fork면 `slice-merge` | files, summary, tried, found?, delegated?, stack_open? |
+| `improv-investigation-v2` | worker-round의 `investigation` | 그룹 found 안의 `investigate`, `answer-record`(이슈에 `ANSWER:` 코멘트, 변경이 필요하면 후속 이슈) | summary, answer, evidence, tried, needs_change, followups?, found? |
+
+- 어느 쪽을 부르는지는 회차 성격 `data.round_kind.kind`다. worker-round가 회차
+  시작에 work로 쓰고, full 회차의 `round-kind`가 시작 입력 `round_mode`
+  (auto | work | investigation, 2.6 「회차 리셋과 잠금」)로 덮어쓴다. auto면 에이전트의
+  `round-kind-choice`가 고른다. investigation이면 회차 본문(`round-body`)이 batch
+  (일감 루프·착지) 대신 `investigation` 하나이고, 작업 위치·브랜치·착지 매체·코딩 전
+  시뮬레이션(`work-setup`)도 건너뛴다. 이슈는 wrapup이 조건부 규칙
+  `investigation-round`에 따라 `answered (investigation round)` 사유로 닫는다.
+- 두 정의는 `include: [improv-worker-v2]`로 워커의 규칙·조각·프로시저를 가져온다.
+  규칙의 `deliver`에 `implement`·`investigate`를 적은 것(scope-discipline,
+  no-premature-rebase, record-tries, plan-panel)이 callee 작업에 붙는다. 규칙은
+  워커 정의에서만 고친다.
+- 부르는 작업(`work`, `investigation`)의 label과 returns는 그대로라서 item의
+  `bind: work_report`와 그 값을 읽는 노드는 바뀌지 않는다. 위임 경로
+  (`delegate-work`)는 호출을 거치지 않는다.
+- 호출은 부르는 순간의 정의와 data 사본으로 고정된다. 회차 도중 `round_mode`나 정의
+  파일을 바꿔도 이미 연 호출에는 소급하지 않는다.
+- 실행 상태는 ⤷ sub 패널의 「Calls in this run」(2.12.3)과 런 페이지의 Calls 표에
+  보인다.
 
 ### 2.13 사용자 조율 워크플로우 (`improv-coordinator-v2`)
 
