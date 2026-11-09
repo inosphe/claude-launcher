@@ -430,6 +430,40 @@ def _first_typed_char(data: bytes) -> str:
     return ""
 
 
+def _frame_can_leave_bash_mode(data: bytes, *, in_paste: bool = False) -> bool:
+    """Whether ``data`` presses a key that ends bash mode on an empty line.
+
+    Two of them, and they end it in different ways: a submit (a CR or LF
+    outside a bracketed paste and not preceded by a backslash, the other
+    spelling of a line break *inside* a draft) runs the line and the mode
+    goes with it, and a backspace in the emptied query is the key that leaves
+    the mode without running anything. Neither the character count nor the
+    open-draft state can answer this: ``C-u`` and ``C-c`` empty the line as
+    well and leave the mode on, which is exactly why the mode needs a flag of
+    its own (claunch-n8tji.1).
+
+    Delete forward is left out on purpose. It removes a character the same
+    way, but on an empty line it does nothing at all — including nothing to
+    the mode — and answering "left" for it would send the next message into
+    the shell.
+    """
+    for kind, i, j in _input_tokens(data):
+        if kind == "seq":
+            seq = data[i:j]
+            if seq == b"\x1b[200~":
+                in_paste = True
+            elif seq == b"\x1b[201~":
+                in_paste = False
+            continue
+        if kind != "byte" or in_paste:
+            continue
+        if data[i] in (0x08, 0x7F):
+            return True
+        if data[i] in (0x0D, 0x0A) and not (i and data[i - 1] == 0x5C):
+            return True
+    return False
+
+
 def draft_edit_from_bytes(
     data: bytes, *, in_paste: bool = False
 ) -> Tuple[int, bool, bool]:
@@ -679,6 +713,32 @@ def delivery_wake(by: str):
         yield
     finally:
         _DELIVERY_WAKE.reset(token)
+
+
+async def _leave_bash_mode(session, reason: str) -> None:
+    """Take a composer out of bash mode before typing an automated line.
+
+    A backspace in the empty query is the key that leaves the mode. Escape
+    and C-c leave it too, but they also cut off whatever the session is
+    doing, and a message must not stop the receiver's turn to be heard
+    (claunch-n8tji, s954-rev2's review). Only the empty-query case belongs
+    here: while the line still holds text the backspace would delete that
+    text instead, so a caller that finds an unsent line either submits it or
+    leaves it alone.
+
+    The flag goes with the write, so the next message does not send a second
+    exit key into a composer that is already out of the mode (claunch-n8tji.1).
+    A plain function rather than a method, like :func:`_deliver_after_hold`:
+    the guard tests bind single ``Session`` methods onto a stand-in, and one
+    more method to bind is one more thing that stand-in can forget.
+    """
+    session._bash_mode = False
+    log.info(
+        "delivery to %r closed bash mode before typing (%s)",
+        getattr(getattr(session, "sdef", None), "name", "?"),
+        reason,
+    )
+    await session.write_bytes(b"\x7f")
 
 
 async def _deliver_after_hold(session, text, **kwargs) -> bool:
@@ -1013,6 +1073,16 @@ class Session:
         #: :meth:`_deliver` to send the key that leaves the mode, and keeps
         #: that extra key out of harnesses that have no such mode.
         self._draft_head = ""
+        #: Whether bash mode is on for the line right now. ``_draft_head``
+        #: answers "which line was opened with ``!``", but it is emptied
+        #: together with ``_draft_chars``, and a bare ``!`` leaves the query
+        #: empty — so the character count cannot answer "is the mode on". This
+        #: flag is that answer: set when a fresh line opens with ``!``, cleared
+        #: when the line is submitted or when this daemon sends the key that
+        #: leaves the mode. :meth:`send_keys` reads it, because a caller that
+        #: types text into someone's terminal must not have that text run as a
+        #: shell script (claunch-n8tji.1).
+        self._bash_mode = False
         #: Bytes of an escape sequence or a UTF-8 character that were cut off
         #: at the end of the last keystroke frame, and when they arrived. They
         #: are read with the next frame's bytes instead of being taken for
@@ -1866,7 +1936,14 @@ class Session:
             )
             if self.exited:
                 return False
-            if not quiet and self.draft_open():
+            # A composer in bash mode counts as busy even when it is empty:
+            # ``!`` opens the mode without entering the query, so an empty
+            # composer can be a shell line somebody is part-way through
+            # typing, and a paste into it would be run by its Enter
+            # (claunch-n8tji.1).
+            if not quiet and (
+                self.draft_open() or getattr(self, "_bash_mode", False)
+            ):
                 if not force:
                     # Not a failure to report to anyone: somebody is
                     # mid-sentence at this keyboard. Said out loud all the
@@ -1890,14 +1967,30 @@ class Session:
                 # and the paste below starts on an empty composer. Clearing
                 # the line instead would throw somebody's writing away to
                 # make room for a message that can simply follow it.
-                log.info(
-                    "deliver to %r forced past an unsent line: submitting "
-                    "that line first, so the delivery follows it instead of "
-                    "landing inside it",
-                    self.sdef.name,
-                )
-                await self.write_bytes(b"\r")
-                await asyncio.sleep(FORCE_DRAFT_SETTLE)
+                if self.draft_open():
+                    log.info(
+                        "deliver to %r forced past an unsent line: submitting "
+                        "that line first, so the delivery follows it instead of "
+                        "landing inside it",
+                        self.sdef.name,
+                    )
+                    await self.write_bytes(b"\r")
+                    await asyncio.sleep(FORCE_DRAFT_SETTLE)
+                    self._draft_open = False
+                    self._draft_chars = 0
+                    self._draft_head = ""
+                    self._draft_uncommitted = False
+                    # The submitted line took bash mode with it: it either ran
+                    # as a shell command and ended, or was never in it.
+                    self._bash_mode = False
+                else:
+                    # The composer is empty and only the mode holds it: a CR
+                    # here is a no-op that leaves the mode exactly where it
+                    # was, so the key that ends it is the one to send.
+                    await _leave_bash_mode(
+                        self,
+                        "a forced delivery followed an empty bash-mode line",
+                    )
             else:
                 # A composer the guard let go of is not an empty composer:
                 # DRAFT_GUARD ends the *hold*, it cannot delete what is in the
@@ -1909,7 +2002,8 @@ class Session:
                 # the count goes to the log because the only thing this loses
                 # is text typed at least DRAFT_GUARD ago.
                 stale = int(getattr(self, "_draft_chars", 0) or 0)
-                if stale > 0 and not self.draft_open():
+                abandoned = stale > 0 and not self.draft_open()
+                if abandoned:
                     log.info(
                         "delivery to %r cleared an abandoned composer (%d chars, "
                         "left on screen for longer than DRAFT_GUARD); a paste "
@@ -1918,25 +2012,26 @@ class Session:
                         stale,
                     )
                     await self.write_bytes(b"\x15")
-                    if getattr(self, "_draft_head", "") == "!":
-                        # C-u empties the query; it does not leave bash mode,
-                        # which is a mode rather than a line and was opened by
-                        # a ``!`` that never entered the query at all. A
-                        # backspace in the now-empty query is the key that
-                        # closes it — Escape and C-c also close it, but they
-                        # also cut off whatever this session is doing, and a
-                        # delivery must not stop the receiver's turn to be
-                        # heard (claunch-n8tji, s954-rev2's review).
-                        log.info(
-                            "delivery to %r closed bash mode before pasting "
-                            "(the abandoned line opened with '!')",
-                            self.sdef.name,
-                        )
-                        await self.write_bytes(b"\x7f")
                     self._draft_open = False
                     self._draft_chars = 0
                     self._draft_head = ""
                     self._draft_uncommitted = False
+                # C-u empties the query; it does not leave bash mode, which
+                # is a mode rather than a line and was opened by a ``!`` that
+                # never entered the query at all. So the mode is asked about
+                # on its own rather than as part of the abandoned-line fix:
+                # a line its own writer already emptied with C-u leaves a
+                # clean composer that is still in the shell, and the paste
+                # runs there exactly the same (claunch-n8tji.1).
+                if getattr(self, "_bash_mode", False) or (
+                    abandoned and getattr(self, "_draft_head", "") == "!"
+                ):
+                    await _leave_bash_mode(
+                        self,
+                        "the abandoned line opened with '!'"
+                        if abandoned
+                        else "the composer was empty but bash mode was still on",
+                    )
             # State-dependent reminders resolve after readiness and draft
             # waits, so a newer user rating can replace or cancel them.
             if before is not None:
@@ -2287,16 +2382,29 @@ class Session:
                 # The line went away with its submit (or was discarded);
                 # only what was typed after it, in this same frame, remains.
                 self._draft_chars = max(0, delta)
+                # ``!`` when the line that just went away had opened bash
+                # mode and the mode did not end with it (C-u): the query is
+                # empty, but the next character typed is still a shell
+                # command, so the delivery path's "which character opened
+                # this line" question keeps that answer.
                 self._draft_head = (
-                    _first_typed_char(data) if self._draft_chars > 0 else ""
+                    _first_typed_char(data)
+                    if self._draft_chars > 0
+                    else ("!" if getattr(self, "_bash_mode", False) else "")
                 )
                 self._draft_open = self._draft_chars > 0
                 self._draft_uncommitted = False
             elif delta:
-                if not getattr(self, "_draft_chars", 0):
+                if not getattr(self, "_draft_chars", 0) and not getattr(
+                    self, "_bash_mode", False
+                ):
                     # The composer was empty, so this frame opens the line —
                     # and the character it opens with is the one the delivery
                     # path needs to know (``!`` is bash mode, claunch-n8tji).
+                    # Not when the mode is on, though: then the empty composer
+                    # is a shell line already (``!`` never entered the query,
+                    # so typing ``l`` after it is not a line that opened with
+                    # ``l``).
                     self._draft_head = _first_typed_char(data)
                 self._draft_chars = max(
                     0, getattr(self, "_draft_chars", 0) + delta
@@ -2308,6 +2416,22 @@ class Session:
                 # draft now, a submit/clear closed it.
                 self._draft_open = self._draft_chars > 0
                 self._draft_uncommitted = False
+            # What the frame did to bash mode, which is not the same question
+            # as what it did to the line. ``!`` opens the mode without
+            # entering the query, so an empty composer can still be in it —
+            # and the mode outlives C-u, the key this daemon uses to empty a
+            # line, so pasting a delivery behind it runs the message as a
+            # shell script instead of handing it to the agent
+            # (claunch-n8tji, claunch-n8tji.1). A line that holds text is in
+            # the mode exactly when the character that opened it was ``!``;
+            # with the line empty only the two keys that really end the mode
+            # say so — see :func:`_frame_can_leave_bash_mode`. Errs toward
+            # "still on": that costs one backspace in an empty composer,
+            # while the other error runs a message as a shell script.
+            if getattr(self, "_draft_chars", 0) > 0:
+                self._bash_mode = getattr(self, "_draft_head", "") == "!"
+            elif _frame_can_leave_bash_mode(data):
+                self._bash_mode = False
         if data or composing:
             # claunch-m2v4w: a held draft is diagnosed from this line after
             # the fact. When a session is held over a composer its operator
@@ -2494,6 +2618,15 @@ class Session:
         submits an open draft before writing the requested line, preserving
         both messages while avoiding the normal 30-second wait.
 
+        A composer in the harness's bash mode is left before the text is
+        written and before an unsent line is submitted into (claunch-n8tji.1):
+        the mode is opened by a leading ``!`` that never enters the query, so
+        an empty composer can still be a shell line, and text typed behind it
+        is run by the Enter that follows. The mode is left with a backspace in
+        the empty query — the key the human would press — and a line already
+        holding a shell command is submitted on ``force`` and refused
+        otherwise, the same bargain this path makes for any other unsent line.
+
         Raises :class:`KeyboardHeld` when the hold runs out with an unsent
         line still in the composer. Refusing is the point: this path has no
         queue to fall back on, so the two available answers are "tell the
@@ -2524,9 +2657,19 @@ class Session:
                 terminal_only=True,
                 timeout=FORCE_TYPING_GRACE if force else None,
             )
-            if not quiet and self.draft_open():
+            if not quiet and (
+                self.draft_open() or getattr(self, "_bash_mode", False)
+            ):
                 if force:
-                    await self.submit_open_draft()
+                    if self.draft_open():
+                        await self.submit_open_draft()
+                    if getattr(self, "_bash_mode", False):
+                        # No line to submit, only the mode: a CR here would
+                        # be a no-op and leave it on.
+                        await _leave_bash_mode(
+                            self,
+                            "a forced send-keys followed an empty bash-mode line",
+                        )
                 else:
                     raise KeyboardHeld(
                         f"session {self.sdef.name!r}: someone is typing there "
@@ -2534,12 +2677,42 @@ class Session:
                         f"use 'claunch mesh send' / the deliver API, which keeps "
                         f"the message and types it in when the line is free."
                     )
+            if getattr(self, "_bash_mode", False) and getattr(
+                self, "_draft_chars", 0
+            ) > 0:
+                # An unsent line in bash mode is a shell command waiting for
+                # its Enter. Text written here would join that command and
+                # its Enter would run the whole thing — the delivery path's
+                # splice, with a shell as the victim (claunch-n8tji.1).
+                # Nothing is typed over it: submit it as its own line when an
+                # operator forces the send, and refuse otherwise, so the
+                # human's command and the caller's text both survive.
+                if force:
+                    await self.submit_open_draft()
+                else:
+                    raise KeyboardHeld(
+                        f"session {self.sdef.name!r}: an unsent line is in "
+                        f"bash mode in that terminal — nothing was sent, "
+                        f"because the text would have run as part of that "
+                        f"shell command. Wait for it to be sent or cleared."
+                    )
             if self.exited:
                 raise SessionGone(f"session {self.sdef.name!r} has exited")
         # Text holds the typing lock from its write to its Enter; a bare key
         # is not held behind someone else's paste, for the reason above.
         held = _typing_lock(self) if has_text else contextlib.nullcontext()
         async with held:
+            if has_text and getattr(self, "_bash_mode", False):
+                # An empty composer can still be in bash mode: ``!`` opens
+                # the mode without entering the query, so C-u — the key that
+                # empties a line — leaves it on, and the text below would be
+                # run as a shell script by its Enter (claunch-n8tji.1).
+                # Leave the mode with the one key that does not also cut off
+                # the receiver's turn, then type.
+                await _leave_bash_mode(
+                    self,
+                    "the send-keys text would have run as a shell command",
+                )
             self.note_human_input(data=data)
             head, submit = keys_mod.split_submit(data)
             if submit and self.screen.bracketed_paste:
@@ -2586,6 +2759,9 @@ class Session:
         self._draft_chars = 0
         self._draft_head = ""
         self._draft_uncommitted = False
+        # The CR submits the line, so it ends bash mode along with it — or
+        # runs the shell command the line held and ends it that way.
+        self._bash_mode = False
         self._input_paste = False
         self._input_paste_at = 0.0
         await asyncio.sleep(FORCE_DRAFT_SETTLE)

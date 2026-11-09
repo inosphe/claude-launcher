@@ -48,6 +48,7 @@ RAW_WRITER_ALLOWLIST = {
     ("daemon/session.py", "send_keys"): "implements the raw keystroke path",
     ("daemon/session.py", "_confirm_submit"): "re-sends the submitting Enter of paste/send_keys while no turn has started",
     ("daemon/session.py", "submit_open_draft"): "the bare CR that submits a human's own unsent line, for an operator forcing past it",
+    ("daemon/session.py", "_leave_bash_mode"): "the one backspace that leaves the harness's bash mode, so the message typed next is not run as a shell command — a keypress, not a message (claunch-n8tji.1)",
     ("daemon/api.py", "h_session_keys"): "raw keyboard passthrough over HTTP",
     ("daemon/api.py", "_deliver_pasted_image"): "the image-paste chord a human pressed in the web session line — a keystroke the harness reads its own clipboard with, carrying no message text",
     ("daemon/session_input.py", "type_line"): "the web session line's own keys/paste for a line a human queued while the session was exited, or typed in another daemon's shadow view (daemon/shadow.py, text only, never forced) — the same passthrough as h_session_keys; deliver() would stamp it as an automated message",
