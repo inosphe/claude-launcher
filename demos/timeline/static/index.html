@@ -22,12 +22,16 @@
         <option value="168">7일</option>
       </select>
     </label>
+    <label class="tog" title="running · hold · paused 세션과 워크플로가 도는 세션만 봅니다"><input type="checkbox" id="focus" checked> 내가 볼 세션만</label>
+    <label>메인 표시
+      <select id="cap"><option value="20">20건</option><option value="40" selected>40건</option><option value="80">80건</option><option value="all">전체</option></select>
+    </label>
     <label class="tog"><input type="checkbox" id="ov-project" checked> project 띠</label>
     <label class="tog"><input type="checkbox" id="ov-mesh"> mesh 경계</label>
     <label class="tog"><input type="checkbox" id="ov-reports" checked> 보고 표시</label>
     <button id="fit" title="표시 구간 전체를 화면에 맞춥니다">전체 보기</button>
   </div>
-  <div class="status" id="status" title="수집기 상태">…</div>
+  <div class="status"><span id="hidden-note"></span> · <span id="status" title="수집기 상태">…</span></div>
 </header>
 <main id="main">
   <section id="canvas-wrap">

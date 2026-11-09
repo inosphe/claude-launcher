@@ -31,7 +31,54 @@ def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict) -> Dict[str, Any]:
+#: Session partitions a person watches (user, th-4c735a 2026-11-10): running, hold
+#: (and its delayed variant), paused -- plus any session whose workflow run is
+#: still going. Everything else (killed, failed, archived without a live run) is
+#: hidden from the view and counted in ``hidden``.
+FOCUS_CATEGORIES = {"running", "hold", "delayed", "paused"}
+
+#: Notice criteria words (web/static/app.js NOTICE_CRITERIA) -> timeline tier.
+#: 0: fatal / urgent / expiring; 1: blocking (the default); 2: deferrable.
+EXPIRING_S = 30 * 60
+
+#: Demo-side rule until the workflow declares it (see th-4c735a): these
+#: decisions read as ``deferrable``.
+DEFERRABLE_RULES = (
+    ("release-decision", "improv-worker-v2 settle 단계의 세션 정리 질문 (데모 규칙)"),
+)
+
+
+def decision_words(ev: dict, now: datetime) -> Dict[str, Any]:
+    p = ev.get("payload") or {}
+    card = p.get("card") or {}
+    words = set(w for w in card.get("criteria") or [] if isinstance(w, str))
+    if card.get("urgent"):
+        words.add("urgent")
+    if ev["source"] in ("gate", "qa", "ask", "kill", "spawn", "restart", "plan", "wrapup"):
+        words.add("blocking")
+    deadline = p.get("deadline")
+    if deadline:
+        try:
+            d = datetime.fromisoformat(str(deadline).replace("Z", "+00:00"))
+            if (d - now).total_seconds() <= EXPIRING_S:
+                words.add("expiring")
+        except ValueError:
+            pass
+    rule = None
+    label = (ev.get("title") or "") + " " + str(card.get("label") or "")
+    for needle, why in DEFERRABLE_RULES:
+        if needle in label:
+            words.add("deferrable")
+            rule = why
+    if ev["source"] == "wrapup":
+        words.add("deferrable")
+        rule = "wrapup 검토는 세션 진행을 막지 않음 (데모 규칙)"
+    tier = 0 if words & {"fatal", "urgent", "expiring"} else (2 if "deferrable" in words else 1)
+    return {"words": sorted(words), "tier": tier, "tier_rule": rule}
+
+
+def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict,
+               focus: bool = True) -> Dict[str, Any]:
     now = datetime.now(timezone.utc)
     t_from = _iso(now - timedelta(hours=hours))
     now_s = _iso(now)
@@ -46,6 +93,16 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
             if mem.get("session"):
                 mesh_of.setdefault(mem["session"], []).append(m["name"])
 
+    def watched(name: str) -> bool:
+        if not name:
+            return True
+        doc = sessions.get(name)
+        if not doc:
+            return False
+        return doc.get("category") in FOCUS_CATEGORIES or bool(doc.get("run"))
+
+    hidden = {"open_by_category": {}, "sessions": 0, "events": 0}
+
     def lane_of_session(name: str) -> str:
         s = sessions.get(name) or {}
         if s.get("issue"):
@@ -56,6 +113,12 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
     events = []
     lanes_used: Dict[str, dict] = {}
     for r in rows:
+        if focus and not watched(r["session"]):
+            hidden["events"] += 1
+            if r["kind"] == "decision" and r["state"] == "open":
+                cat = (sessions.get(r["session"]) or {}).get("category") or "기록 없음"
+                hidden["open_by_category"][cat] = hidden["open_by_category"].get(cat, 0) + 1
+            continue
         lane = lane_of_session(r["session"])
         ev = {"key": r["key"], "kind": r["kind"], "source": r["source"], "session": r["session"],
               "t": r["t"], "t_close": r["t_close"], "state": r["state"], "closer": r["closer"],
@@ -73,6 +136,7 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
                                  if k in ("thread", "thread_title", "id", "seq")}
             elif isinstance(card, dict):  # the panel needs the options, not the card's prose twice
                 ev["payload"]["card"] = {k: v for k, v in card.items() if k not in ("prompt", "prompt_md")}
+            ev.update(decision_words(ev, now))
         else:
             ev["excerpt"] = (r["body"] or "")[:240]
         events.append(ev)
@@ -84,6 +148,8 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
 
     # sessions alive in the window keep their lane even without events
     for name, s in sessions.items():
+        if focus and not watched(name):
+            continue
         start = s.get("created_at") or t_from
         end = s.get("exited_at") if s.get("status") == "exited" else now_s
         if end and end >= t_from and start <= now_s:
@@ -114,7 +180,7 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
             lanes[lane["parent"]]["children"].append(lane["id"])
     for name, s in sessions.items():
         lane = lane_of_session(name)
-        if lane in lanes:
+        if lane in lanes and (not focus or watched(name)):
             lanes[lane]["sessions"].append(name)
 
     def label(lane: dict) -> dict:
@@ -231,7 +297,7 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
     edges = []
     for name, s in sessions.items():
         lane = lane_of_session(name)
-        if lane not in lanes:
+        if lane not in lanes or (focus and not watched(name)):
             continue
         start = s.get("created_at") or t_from
         end = s.get("exited_at") if s.get("status") == "exited" and s.get("exited_at") else now_s
@@ -256,8 +322,10 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
         "now": now_s, "from": t_from, "hours": hours, "version": ledger.version,
         "bands": ordered, "events": [e for e in events if e["kind"] != "decision"],
         "decisions": decisions, "segments": segments, "edges": edges,
-        "sessions": {n: {k: s.get(k) for k in ("status", "project", "issue", "role", "task", "parent")}
+        "sessions": {n: {k: s.get(k) for k in ("status", "category", "run", "project", "issue", "role", "task", "parent")}
                      for n, s in sessions.items() if lane_of_session(n) in lanes},
+        "focus": focus, "hidden": {**hidden, "sessions": sum(
+            1 for n in sessions if not watched(n))} if focus else None,
         "collectors": collector_status, **extra,
     }
 

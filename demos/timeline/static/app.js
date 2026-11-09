@@ -39,6 +39,7 @@ const st = {
   view: null, hours: 24, t0: 0, t1: 0, scrollY: 0, width: 0, height: 0,
   selected: null, selectedLane: null, expanded: new Set(), cursorIdx: 0,
   ov: { project: true, mesh: false, reports: true }, version: -1, staticHash: null,
+  focus: true, cap: 40, showFolded: false,
   layout: null, drag: null,
 };
 
@@ -52,7 +53,7 @@ async function getJSON(url, opts) {
 }
 
 async function load(fit) {
-  const v = await getJSON(`api/view?hours=${st.hours}`);
+  const v = await getJSON(`api/view?hours=${st.hours}&focus=${st.focus ? 1 : 0}`);
   st.view = v;
   st.version = v.version;
   if (st.staticHash && st.staticHash !== v.static) { location.reload(); return; }
@@ -88,23 +89,44 @@ async function poll() {
 }
 
 /* ---------- layout ---------- */
+/* Which open decisions the main line shows: sorted by tier (0 urgent/expiring,
+   1 blocking, 2 deferrable) then age, the first `cap` are shown; the rest are
+   folded into one counted block. Shown ones keep D1's occurrence order. */
 function computeLayout() {
   const v = st.view;
-  const rows = [];      // {type:'band'|'lane', y, ...}
+  const openAll = v.decisions.filter((d) => d.state === "open");
+  const ranked = [...openAll].sort((a, b) => (a.tier - b.tier) || (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
+  const cap = st.showFolded ? Infinity : st.cap;
+  const folded = new Set(ranked.slice(cap).map((d) => d.key));
+  const decisions = v.decisions.filter((d) => !folded.has(d.key));
+  const open = decisions.filter((d) => d.state === "open");
+  // lanes: keep a lane when it has a shown decision or any activity; ancestors stay for the tree
+  const keep = new Set();
+  for (const d of decisions) keep.add(d.lane);
+  for (const e of v.events) keep.add(e.lane);
+  const parentOf = {};
+  for (const b of v.bands) for (const l of b.lanes) parentOf[l.id] = l.parent;
+  for (const id of [...keep]) { let p = parentOf[id]; let n = 0; while (p && n++ < 12) { keep.add(p); p = parentOf[p]; } }
+  const rows = [];
   const laneY = {};
   let y = 0;
+  let hiddenLanes = 0;
   for (const b of v.bands) {
-    rows.push({ type: "band", y, band: b });
+    const lanes = b.lanes.filter((l) => keep.has(l.id));
+    hiddenLanes += b.lanes.length - lanes.length;
+    if (!lanes.length) continue;
+    const bOpen = lanes.reduce((n, l) => n + open.filter((d) => d.lane === l.id).length, 0);
+    rows.push({ type: "band", y, band: { ...b, lanes, open: bOpen } });
     y += BAND_H;
-    for (const l of b.lanes) {
-      rows.push({ type: "lane", y, lane: l, band: b.name });
+    for (const l of lanes) {
+      const lo = open.filter((d) => d.lane === l.id).length;
+      rows.push({ type: "lane", y, lane: { ...l, open: lo }, band: b.name });
       laneY[l.id] = y + LANE_H / 2;
       y += LANE_H;
     }
   }
-  const decisions = v.decisions;
-  const open = decisions.filter((d) => d.state === "open");
-  st.layout = { rows, laneY, total: y, decisions, open };
+  const foldedList = ranked.slice(cap);
+  st.layout = { rows, laneY, total: y, decisions, open, folded: foldedList, openAll, hiddenLanes };
   st.cursorIdx = Math.min(st.cursorIdx, Math.max(0, open.length - 1));
 }
 
@@ -356,7 +378,7 @@ function render() {
   const my = AXIS_H + MAIN_H / 2 + 6;
   M.push(`<text class="main-label" x="10" y="${AXIS_H + 26}">나의 결정 (메인 타임라인)</text>`);
   M.push(`<text class="main-sub" x="10" y="${AXIS_H + 44}">발생 시각 순 · 겹치면 오른쪽으로 ${DELTA}px씩</text>`);
-  M.push(`<text class="main-sub" x="10" y="${AXIS_H + 60}">대기 ${st.layout.open.length}건 · 구간 안 ${st.layout.decisions.length}건</text>`);
+  M.push(`<text class="main-sub" x="10" y="${AXIS_H + 60}">표시 대기 ${st.layout.open.length}건 · 접힘 ${st.layout.folded.length}건</text>`);
   M.push(`<line class="gutter-edge" x1="${GUTTER}" x2="${GUTTER}" y1="${AXIS_H}" y2="${lanesTop}"/>`);
   M.push(`<line class="main-line" x1="${GUTTER}" x2="${W}" y1="${my}" y2="${my}"/>`);
   if (xOf(fromMs) > GUTTER + 2) M.push(`<line class="grid" x1="${xOf(fromMs)}" x2="${xOf(fromMs)}" y1="${AXIS_H}" y2="${lanesTop}" style="stroke-dasharray:2 3"/>`);
@@ -404,6 +426,15 @@ function render() {
     M.push(`<rect class="cursor-ring" x="${p.x - 4}" y="${my - 15}" width="${p.w + 8}" height="30" rx="8"/>`);
     M.push(`<text class="cursor-text" x="${p.x + p.w / 2}" y="${my - 20}" text-anchor="middle">다음 결정</text>`);
   }
+  // the folded block: lower-priority decisions the cap left out, counted, at the right edge
+  const fl = st.layout.folded;
+  if (fl.length) {
+    const fx = W - 128;
+    const byTier = [0, 1, 2].map((t) => fl.filter((d) => d.tier === t).length);
+    M.push(`<g class="hit" data-folded="1"><rect class="bundle-done" x="${fx}" y="${my - 13}" width="120" height="26" rx="6" style="stroke-dasharray:4 2"/>
+      <text class="bundle-text" x="${fx + 60}" y="${my + 4}" text-anchor="middle">접힘 ${fl.length}건</text></g>`);
+    M.push(`<text class="main-sub" x="${fx}" y="${my + 28}">우선순위 낮음${byTier[2] ? ` · 미뤄도 됨 ${byTier[2]}` : ""}</text>`);
+  }
   // now line across everything
   const xn = xOf(nowMs);
   const N = [`<line class="now-line" x1="${xn}" x2="${xn}" y1="${AXIS_H - 6}" y2="${H}"/>`,
@@ -422,11 +453,15 @@ function renderStatus() {
   const relay = demo.relay ? (demo.connected ? `<span class="ok">relay ${esc(demo.relay)} 연결됨</span>` : `<span class="bad">relay ${esc(demo.relay)} 끊김</span>`) : "relay 미사용";
   const last = Object.values(v.collectors || {}).map((s) => s.at).sort().pop();
   $("#status").innerHTML = `${relay} · 수집 ${last ? fmtTime(Date.parse(last)) : "–"}${bad.length ? ` · <span class="bad" title="${esc(bad.map(([k, s]) => `${k}: ${s.error}`).join("\n"))}">수집 실패 ${bad.length}</span>` : ""}`;
-  const openAll = st.layout.open;
-  const exited = openAll.filter((d) => (v.sessions[d.session] || {}).status === "exited").length;
+  const openAll = st.layout.openAll;
+  const byCat = {};
+  for (const d of openAll) { const c = (v.sessions[d.session] || {}).category || "기록 없음"; byCat[c] = (byCat[c] || 0) + 1; }
+  const tiers = [0, 1, 2].map((t) => openAll.filter((d) => d.tier === t).length);
   $("#n-open").textContent = `${openAll.length}`;
-  $("#n-split").textContent = `실행 중 세션 ${openAll.length - exited} · 종료된 세션 ${exited}`;
-  $("#chip-open").title = `대기 ${openAll.length}건 = 실행 중 세션 ${openAll.length - exited}건 + 종료된 세션에 남은 ${exited}건`;
+  $("#n-split").textContent = `긴급 ${tiers[0]} · 기본 ${tiers[1]} · 미뤄도 됨 ${tiers[2]}`;
+  $("#chip-open").title = `보이는 세션의 대기 ${openAll.length}건\n세션 상태별: ${Object.entries(byCat).map(([k, n]) => `${k} ${n}`).join(", ")}\n메인 줄 표시: ${st.layout.open.length}건 · 접힘 ${st.layout.folded.length}건`;
+  const h = v.hidden;
+  $("#hidden-note").textContent = h ? `숨김: 세션 ${h.sessions}개${Object.keys(h.open_by_category).length ? ` (대기 ${Object.entries(h.open_by_category).map(([k, n]) => `${k} ${n}`).join(", ")})` : ""} · 레인 ${st.layout.hiddenLanes}개` : `레인 숨김 ${st.layout.hiddenLanes}개`;
   $("#n-dec").textContent = `${st.layout.decisions.length}`;
 }
 
@@ -503,7 +538,7 @@ function facts(d) {
   const t = Date.parse(d.t);
   const end = d.state === "open" ? Date.parse(st.view.now) : (d.t_close ? Date.parse(d.t_close) : t);
   return `<dl class="facts">
-    <dt>세션</dt><dd>${esc(d.session || "–")} ${s.status ? `<span class="badge">${esc(s.status)}</span>` : ""}${s.role ? ` <span class="badge">${esc(s.role)}</span>` : ""}</dd>
+    <dt>세션</dt><dd>${esc(d.session || "–")} ${s.category ? `<span class="badge">${esc(s.category)}</span>` : ""}${s.run ? ` <span class="badge" title="워크플로 런 진행 중">${esc(s.run.workflow)} · ${esc(s.run.status)}</span>` : ""}${s.role ? ` <span class="badge">${esc(s.role)}</span>` : ""}</dd>
     <dt>레인</dt><dd>${lane ? `${esc(lane.ref)} · ${esc(trunc(lane.title, 60))}` : esc(d.lane)}</dd>
     ${lane ? `<dt>밴드</dt><dd>${esc(lane.band)}</dd>` : ""}
     ${s.project ? `<dt>project</dt><dd>${esc(s.project)}</dd>` : ""}
@@ -532,6 +567,11 @@ function renderPanel() {
   el.innerHTML = `<div class="empty">대기 중인 결정이 없습니다. 캔버스에서 사건이나 레인을 누르면 여기에 표시됩니다.</div>`;
 }
 
+const TIER_LABEL = ["긴급·마감 임박", "기본", "미뤄도 됨"];
+function tierBadge(d) {
+  if (d.tier === undefined) return "";
+  return `<span class="badge" title="criteria: ${esc((d.words || []).join(", "))}${d.tier_rule ? `\n규칙: ${esc(d.tier_rule)}` : ""}">등급 ${TIER_LABEL[d.tier]}</span>`;
+}
 function stateBadge(d) {
   return `<span class="badge badge-${d.state}">${d.state === "open" ? "◇" : d.state === "user" ? "●" : "○"} ${STATE_LABEL[d.state] || d.state}</span>`;
 }
@@ -563,7 +603,7 @@ function decisionCard(d) {
     actions = `<div class="section"><h3>답 (${esc(t)})</h3><div class="opts">${opts.map((o) => `<button class="opt" data-opt="${esc(o)}">${esc(o)}</button>`).join("")}</div>
       <div class="section"><h3>${t === "text" ? "답변 (필수)" : "메모 (선택)"}</h3><textarea id="reason"></textarea></div>${t === "text" ? `<button id="send-ask" class="primary">보내기 전 확인</button>` : ""}<div id="confirm"></div></div>`;
   }
-  return `<div class="card-head"><span class="badge">${esc(SOURCE_LABEL[d.source] || d.source)}</span>${stateBadge(d)}</div>
+  return `<div class="card-head"><span class="badge">${esc(SOURCE_LABEL[d.source] || d.source)}</span>${stateBadge(d)}${d.state === "open" ? tierBadge(d) : ""}</div>
     <div class="title">${esc(d.title)}</div>${facts(d)}
     ${d.body || d.body_more ? `<div class="body" id="dec-body">${mdLite(d.body)}${d.body_more ? `<p class="note">…전문을 불러오는 중</p>` : ""}</div>` : ""}
     ${actions}
@@ -715,7 +755,7 @@ async function loadCmdLog() {
 
 /* ---------- interaction ---------- */
 function eventAt(target) {
-  const g = target.closest("[data-dec],[data-ev],[data-bundle],[data-backlog],[data-lane]");
+  const g = target.closest("[data-dec],[data-ev],[data-bundle],[data-backlog],[data-folded],[data-lane]");
   return g;
 }
 
@@ -725,6 +765,7 @@ svg.addEventListener("click", (e) => {
   if (!g) return;
   if (g.dataset.bundle) { st.expanded.add(g.dataset.bundle); render(); return; }
   if (g.dataset.backlog) { st.cursorIdx = 0; selectCursor(); revealSelected(); return; }
+  if (g.dataset.folded) { st.showFolded = true; $("#cap").value = "all"; computeLayout(); renderStatus(); render(); return; }
   if (g.dataset.dec) {
     st.selected = g.dataset.dec;
     const d = st.layout.decisions.find((x) => x.key === st.selected);
@@ -762,6 +803,10 @@ svg.addEventListener("mousemove", (e) => {
   } else if (g.dataset.ev) {
     const ev = st.view.events.find((x) => x.key === g.dataset.ev);
     if (ev) html = `<b>${esc(SOURCE_LABEL[ev.source] || ev.source)}</b> · ${esc(ev.session)} · ${fmtTime(Date.parse(ev.t), true)}\n${esc(trunc(ev.excerpt || ev.title, 260))}`;
+  } else if (g.dataset.folded) {
+    const fl = st.layout.folded;
+    const rules = [...new Set(fl.map((d) => d.tier_rule).filter(Boolean))];
+    html = `메인 줄 표시 한도(${st.cap}건)를 넘어 접은 대기 결정 ${fl.length}건\n정렬: 등급(긴급·마감 임박 → 기본 → 미뤄도 됨) 다음 오래된 순\n미뤄도 됨: ${fl.filter((d) => d.tier === 2).length}건${rules.length ? `\n규칙: ${rules.join(" / ")}` : ""}\n누르면 모두 펼칩니다`;
   } else if (g.dataset.backlog) {
     const b = st.mainPos.find((p) => p.kind === "backlog");
     if (b) {
@@ -819,6 +864,8 @@ $("#next").onclick = () => moveCursor(1);
 $("#chip-open").onclick = () => { st.cursorIdx = 0; selectCursor(); revealSelected(); };
 $("#fit").onclick = () => { fitWindow(); render(); };
 $("#hours").onchange = (e) => { st.hours = Number(e.target.value); load(true); };
+$("#focus").onchange = (e) => { st.focus = e.target.checked; load(false); };
+$("#cap").onchange = (e) => { const v = e.target.value; st.showFolded = v === "all"; if (v !== "all") st.cap = Number(v); computeLayout(); renderStatus(); render(); };
 for (const k of ["project", "mesh", "reports"]) $(`#ov-${k}`).onchange = (e) => { st.ov[k] = e.target.checked; render(); };
 window.addEventListener("resize", () => render());
 window.addEventListener("keydown", (e) => {

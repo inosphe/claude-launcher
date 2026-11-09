@@ -73,6 +73,23 @@ def norm_t(value: Any) -> Optional[str]:
         return None
 
 
+def session_category(s: dict) -> str:
+    """The daemon's seven partitions (daemon/session.py session_category), from the API row."""
+    if s.get("archived_at"):
+        return "archived"
+    if s.get("status") == "exited":
+        if s.get("held_at"):
+            return "delayed" if s.get("delayed_at") else "hold"
+        if s.get("failed_at"):
+            return "failed"
+        return "paused" if s.get("paused_at") else "killed"
+    return "running"
+
+
+#: cflow v2 run states that mean the workflow has not finished.
+RUN_ACTIVE = ("running", "waiting_approval")
+
+
 def first_line(text: Any, n: int = 140) -> str:
     s = str(text or "").strip().splitlines()
     return (s[0] if s else "")[:n]
@@ -111,6 +128,11 @@ class Collector:
     # -- sessions ------------------------------------------------------------
     async def sessions(self) -> int:
         data = await self.c.get("/api/sessions")
+        runs = (await self.c.get("/api/cflow2/runs")).get("runs") or []
+        active_runs: Dict[str, dict] = {}
+        for r in runs:
+            if r.get("status") in RUN_ACTIVE and r.get("session"):
+                active_runs[r["session"]] = {"workflow": r.get("workflow"), "status": r.get("status")}
         horizon = datetime.now(timezone.utc) - SESSION_HORIZON
         with self.l.lock:  # sessions an open decision still waits on are kept past the horizon
             pinned = {r[0] for r in self.l.db.execute(
@@ -136,7 +158,8 @@ class Collector:
                 "last_activity_at": norm_t(s.get("last_activity_at")),
                 "last_output_at": norm_t(s.get("last_output_at")),
                 "task": first_line(s.get("task"), 200), "branch": s.get("branch"),
-                "harness": s.get("harness"), "category": s.get("category"),
+                "harness": s.get("harness"), "category": session_category(s),
+                "run": active_runs.get(name),
             }
             keep[name] = doc
             self.l.put_ref("sessions", name, doc)
