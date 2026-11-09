@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import time
 
 import pytest
@@ -21,6 +22,7 @@ import pytest
 from claude_launcher import profile, store
 from claude_launcher.cflow import engine as cflow_engine
 from claude_launcher.cflow.engine import CflowError
+from claude_launcher.cflow2 import store as cflow2_store
 from claude_launcher.daemon import cflow_clock, mesh_roles, rebrief, session_reminder, wallclock
 from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.harness import SessionDef
@@ -1170,6 +1172,38 @@ def test_role_source_reminds_a_session_with_no_cflow_run(proj):
     assert "## Role" in block
     assert "role: worker on m" in block
     assert "## Cflow" not in block
+
+
+def test_a_session_paused_in_the_plan_gate_hears_no_reminder(proj):
+    """라운드 막바지 plan 게이트의 pause 동안에는 리마인더를 타이핑하지 않는다.
+
+    pause는 런이 들고 있다(`cflow2_pause`: 활성 인스턴스가
+    `closure-pause-wait`) — 세션 상태(사람의 pause·hold)를 건드리지 않으므로
+    깨어나면 저절로 풀린다. 이 테스트가 덮는 것은 그 판정을 부르는
+    `session_reminder.tick`의 억제 호출부다(claunch-umf88.1.1).
+    """
+    cwd = str(proj)
+    sess = _FakeSession("w1", cwd)
+    mgr = _KinManager({"w1": sess})
+    mesh_mgr = _FakeMeshMgr(_FakeMesh("m", 0), role="worker")
+    service = session_reminder.SessionReminderService(mgr, mesh_mgr)
+
+    run = cflow2_store.RunStore(cwd, "w1")
+    run.dir.mkdir(parents=True, exist_ok=True)
+    run.state_path.write_text(
+        json.dumps({"active": ["i1"], "inst": {"i1": {"node": "round/settle/closure-pause-wait"}}}),
+        encoding="utf-8")
+    assert service.paused_in_plan_gate("w1") is True     # the guard reads this run
+
+    asyncio.run(service.tick(1000.0))      # first sight arms the role source
+    asyncio.run(service.tick(1601.0))      # due, and held: nothing is typed
+    assert sess.delivered == []
+
+    run.state_path.unlink()                # the person's pause is over
+    assert service.paused_in_plan_gate("w1") is False
+    asyncio.run(service.tick(2202.0))
+    assert len(sess.delivered) == 1
+    assert "## Role" in sess.delivered[0]
 
 
 class _StillScreenSession(_FakeSession):
