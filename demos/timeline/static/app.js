@@ -566,7 +566,7 @@ function facts(d) {
   const t = Date.parse(d.t);
   const end = d.state === "open" ? Date.parse(st.view.now) : (d.t_close ? Date.parse(d.t_close) : t);
   return `<dl class="facts">
-    <dt>세션</dt><dd>${esc(d.session || "–")} ${winBtn(d.session)} ${s.category ? `<span class="badge">${esc(s.category)}</span>` : ""}${s.run ? ` <span class="badge" title="워크플로 런 진행 중">${esc(s.run.workflow)} · ${esc(s.run.status)}</span>` : ""}${s.role ? ` <span class="badge">${esc(s.role)}</span>` : ""}</dd>
+    <dt>세션</dt><dd>${esc(d.session || "–")} ${winBtn(d.session)} ${panelBtn(d)} ${s.category ? `<span class="badge">${esc(s.category)}</span>` : ""}${s.run ? ` <span class="badge" title="워크플로 런 진행 중">${esc(s.run.workflow)} · ${esc(s.run.status)}</span>` : ""}${s.role ? ` <span class="badge">${esc(s.role)}</span>` : ""}</dd>
     <dt>레인</dt><dd>${lane ? `${esc(lane.ref)} · ${esc(trunc(lane.title, 60))}` : esc(d.lane)}</dd>
     ${lane ? `<dt>밴드</dt><dd>${esc(lane.band)}</dd>` : ""}
     ${s.project ? `<dt>project</dt><dd>${esc(s.project)}</dd>` : ""}
@@ -668,7 +668,7 @@ function eventCard(ev) {
   const t = Date.parse(ev.t);
   return `<div class="card-head"><span class="badge">${esc(SOURCE_LABEL[ev.source] || ev.source)}</span></div>
     <div class="title">${esc(trunc(ev.title, 120))}</div>
-    <dl class="facts"><dt>세션</dt><dd>${esc(ev.session)} ${winBtn(ev.session)}</dd><dt>시각</dt><dd>${fmtTime(t, true)}</dd></dl>
+    <dl class="facts"><dt>세션</dt><dd>${esc(ev.session)} ${winBtn(ev.session)} ${panelBtn(ev)}</dd><dt>시각</dt><dd>${fmtTime(t, true)}</dd></dl>
     <div class="body" id="ev-body">${mdLite(ev.excerpt)}</div><div id="result"></div>
     ${sessionTools(ev.session, ev.key.startsWith("tmsg:") || ev.key.startsWith("umsg:") ? { thread: ev.key.split(":")[1], title: ev.title } : null)}`;
 }
@@ -963,7 +963,14 @@ window.addEventListener("resize", () => render());
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && st.win) { closeWin(); return; }
   if (e.target instanceof Element && e.target.closest("textarea,input,select")) return;
-  if (e.key === "o" && !st.win) { const d = st.layout.decisions.find((x) => x.key === st.selected); const l = st.selectedLane && laneLabel(st.selectedLane); const n = d ? d.session : l && l.sessions[l.sessions.length - 1]; if (n) openWin(n); return; }
+  if ((e.key === "o" || e.key === "O") && !st.win) {
+    // o: the selected item's panel (QA, thread, run …) when it has one, else the session; Shift+O: the session
+    const d = st.layout.decisions.find((x) => x.key === st.selected) || (st.view.events || []).find((x) => x.key === st.selected);
+    const l = st.selectedLane && laneLabel(st.selectedLane);
+    const n = d ? d.session : l && l.sessions[l.sessions.length - 1];
+    if (n) openWin(n, e.key === "o" ? panelFocus(d) : null);
+    return;
+  }
   if (e.key === "j" || e.key === "ArrowRight") moveCursor(1);
   if (e.key === "k" || e.key === "ArrowLeft") moveCursor(-1);
 });
@@ -983,35 +990,92 @@ load(true).then(() => { loadCmdLog(); poll(); });
    field there, because Escape in the terminal is the session's interrupt. */
 function winBtn(session) {
   if (!session) return "";
-  return `<button class="win-btn" data-win="${esc(session)}" title="세션 ${esc(session)}을 창으로 엽니다 (o)">창으로 열기</button>`;
+  return `<button class="win-btn" data-win="${esc(session)}" title="세션 ${esc(session)}을 창으로 엽니다 (Shift+O)">창으로 열기</button>`;
 }
-function dashUrl(session) {
-  return `${st.view.dashboard.replace(/#.*$/, "")}#/s/${encodeURIComponent(session)}`;
+
+/* What a decision or event opens as a panel: the session page with that
+   pane enlarged and the item focused. */
+const PANEL_LABEL = { qa: "QA 패널", threads: "thread 패널", run: "run 패널", wrapup: "wrapup 패널", plan: "plan 패널" };
+function panelFocus(x) {
+  if (!x || !x.session) return null;
+  const p = x.payload || {};
+  if (x.source === "qa" && p.id) return { pane: "qa", qid: p.id };
+  if (x.source === "ask" && p.thread) return { pane: "threads", tid: p.thread };
+  const tm = /^(?:tmsg|umsg):(th-[^:]+)/.exec(x.key || "");
+  if (tm) return { pane: "threads", tid: tm[1] };
+  if (x.source === "gate" && p.cwd) return { pane: "run", wf: `${p.scope || "default"}|${p.cwd}` };
+  if (x.source === "wrapup") return { pane: "wrapup" };
+  if (x.source === "plan") return { pane: "plan" };
+  return null;
+}
+function panelBtn(x) {
+  const f = panelFocus(x);
+  if (!f) return "";
+  return `<button class="win-btn win-panel" data-win="${esc(x.session)}" data-focus="${esc(JSON.stringify(f))}" title="세션 페이지에서 ${PANEL_LABEL[f.pane]}을 크게 열고 이 항목으로 이동합니다 (o)">${PANEL_LABEL[f.pane]} 열기</button>`;
+}
+function dashBase() { return st.view.dashboard.replace(/#.*$/, ""); }
+function dashUrl(session) { return `${dashBase()}#/s/${encodeURIComponent(session)}`; }
+function sameOrigin() {
+  try { return new URL(dashBase(), location.href).origin === location.origin; } catch { return false; }
+}
+/* Where the frame goes. Same origin: always the session page, the pane is
+   opened from inside. Cross-origin nothing inside can be driven, so the
+   dashboard's own standalone page is used where one exists (the thread page,
+   the run page); QA has none and stays on the session page. */
+function frameUrl(session, focus) {
+  if (!focus || sameOrigin()) return dashUrl(session);
+  if (focus.pane === "threads") return `${dashBase()}#/threads/tree/${encodeURIComponent(focus.tid)}`;
+  if (focus.pane === "run") return `${dashBase()}#/wf/${encodeURIComponent(focus.wf)}`;
+  return dashUrl(session);
+}
+function expandUrl(session, focus) {
+  if (focus && focus.pane === "run") return `${dashBase()}#/wf/${encodeURIComponent(focus.wf)}`;
+  return dashUrl(session);
 }
 // #notices: the dashboard's floating notice cards are about every session and
 // would cover this one; the timeline itself is where those decisions are shown.
 const FRAME_STYLE = `#sidebar, #rail-split, #mobile-top, #mobile-bottom, #mobile-tabs, #notices { display: none !important; }
 #main { width: 100% !important; }`;
-function openWin(session) {
+
+/* The dashboard keeps each session's pane layout in its localStorage, which
+   this frame shares with the person's own dashboard tabs. A panel opened here
+   writes that layout, so closing the window writes the previous one back.
+   「확대」 leaves it as opened, since that is the view being expanded into. */
+function applyFocus(w, session, focus) {
+  if (typeof w.setSessLayout !== "function" || typeof w.sessLayoutFor !== "function") return false;
+  const was = w.sessLayoutFor(session);
+  st.winRestore = { w, session, prev: { split: was.split, pane: was.pane, max: !!was.max } };
+  if (focus.pane === "qa") w.QaPane?.reveal(session, focus.qid);
+  if (focus.pane === "threads") w.ThreadsPane?.focus(session, focus.tid);
+  w.setSessLayout(session, { split: true, pane: focus.pane, max: true });
+  return true;
+}
+function openWin(session, focus) {
   closeWin();
-  const url = dashUrl(session);
+  const url = frameUrl(session, focus);
   const s = (st.view.sessions || {})[session] || {};
   const box = document.createElement("div");
   box.id = "win-backdrop";
   box.innerHTML = `<div id="win" role="dialog" aria-label="세션 ${esc(session)}">
-    <div class="win-bar"><b>${esc(session)}</b>${s.category ? ` <span class="badge">${esc(s.category)}</span>` : ""}
+    <div class="win-bar"><b>${esc(session)}</b>${focus ? ` <span class="badge">${PANEL_LABEL[focus.pane]}</span>` : ""}${s.category ? ` <span class="badge">${esc(s.category)}</span>` : ""}
       <span class="win-task">${esc(trunc(s.task || "", 90))}</span><span id="win-note" class="note"></span>
-      <a class="win-act" href="${esc(url)}" title="대시보드의 이 세션 페이지로 이동합니다">확대 ↗</a>
+      <a class="win-act" id="win-expand" href="${esc(expandUrl(session, focus))}" title="대시보드의 이 페이지로 이동합니다">확대 ↗</a>
       <button class="win-act" id="win-close" title="닫기 (Esc, 창 밖 클릭)">✕</button></div>
     <iframe id="win-frame" src="${esc(url)}" title="세션 ${esc(session)}"></iframe></div>`;
   document.body.appendChild(box);
   box.addEventListener("mousedown", (e) => { if (e.target === box) closeWin(); });
-  $("#win-close").onclick = closeWin;
+  $("#win-close").onclick = () => closeWin();
+  $("#win-expand").onclick = () => { st.winRestore = null; };
   const frame = $("#win-frame");
   frame.addEventListener("load", () => {
     let doc;
     try { doc = frame.contentDocument; } catch { doc = null; }
-    if (!doc) { $("#win-note").textContent = "다른 출처라 대시보드의 왼쪽 목록을 숨기지 못했습니다"; return; }
+    if (!doc) {
+      $("#win-note").textContent = focus && focus.pane === "qa"
+        ? "다른 출처라 QA 패널을 열지 못했습니다. 세션 화면의 ? qa를 누르세요"
+        : "다른 출처라 대시보드의 왼쪽 목록을 숨기지 못했습니다";
+      return;
+    }
     const tag = doc.createElement("style");
     tag.textContent = FRAME_STYLE;
     doc.head.appendChild(tag);
@@ -1021,16 +1085,35 @@ function openWin(session) {
       const typing = t && t.closest && t.closest(".xterm, textarea, input, select, [contenteditable=true], dialog[open]");
       if (!typing) closeWin();
     });
-    frame.contentWindow.dispatchEvent(new Event("resize"));
+    const w = frame.contentWindow;
+    w.dispatchEvent(new Event("resize"));
+    if (focus) {
+      // the page boots asynchronously; try until its layout functions answer
+      let tries = 0;
+      const tick = () => {
+        if (st.win !== session) return;
+        if (applyFocus(w, session, focus)) return;
+        if (++tries < 40) setTimeout(tick, 150);
+        else $("#win-note").textContent = "패널을 열지 못했습니다(대시보드가 준비되지 않음)";
+      };
+      tick();
+    }
   });
   st.win = session;
 }
 function closeWin() {
+  const r = st.winRestore;
+  st.winRestore = null;
+  if (r) { try { r.w.setSessLayout(r.session, r.prev); } catch { /* the frame is gone */ } }
   const b = $("#win-backdrop");
   if (b) b.remove();
   st.win = null;
 }
 document.addEventListener("click", (e) => {
   const b = e.target.closest && e.target.closest("[data-win]");
-  if (b) { e.preventDefault(); openWin(b.dataset.win); }
+  if (!b) return;
+  e.preventDefault();
+  let focus = null;
+  try { focus = b.dataset.focus ? JSON.parse(b.dataset.focus) : null; } catch { focus = null; }
+  openWin(b.dataset.win, focus);
 });
