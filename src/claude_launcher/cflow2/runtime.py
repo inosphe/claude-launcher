@@ -6522,6 +6522,12 @@ def describe(r: Run) -> Dict[str, Any]:
                 "prompt": render(node.get("prompt"), env),
                 "chooser": node.get("chooser") or ir.CHOOSER_AGENT,
                 "require_reason": bool(node.get("require_reason")),
+                # What the step declared about its own notice
+                # (frontend.ASK_CRITERIA): a choice a person must take is a
+                # notice too, and words like history-only/silent say where it
+                # belongs (claunch-o1ubj).
+                "criteria": [str(c) for c in (node.get("criteria") or [])
+                             if isinstance(c, str)],
                 "options": avail, "unavailable": unavail,
                 # the node entered and started waiting on this pick then; the
                 # notification's age is this stamp (claunch-l9znm.1)

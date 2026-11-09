@@ -2982,6 +2982,64 @@ function gotoRec(rec) {
       w.api.noticeCriteriaOf({ gateType: "ask", criteria: ["deferrable"] })
         .has("deferrable"), null);
   }
+  /* --- where a notice may appear, from the step's own words ------------
+     (claunch-o1ubj, user in thread th-795435, 2026-11-09)
+
+     Two more criteria say where a gate's notice belongs at all:
+     `history-only` keeps the row in the notification history but raises no
+     corner card (the run's release question), and `silent` puts it nowhere
+     on the dashboard (the targeted-test skip door) — not in the strip, not
+     in the history, not in the panel, not in the bell's count. The run page
+     and the terminal strip still answer both; only this page's notices
+     stop. A gate that declares neither behaves as every gate did before. */
+  {
+    const w = build();
+    const rec = (id, label, criteria) => ({
+      id, session: "s1", cwd: "/w/s1", scope: "s1", version: 2, kind: "ask",
+      label, prompt: `${label}?`, criteria, presses: [],
+    });
+    // The release question is a v2 ask; the skip door is a v2 choose.
+    const loud = rec("ask2-loud", "landing-review", []);
+    const quiet = rec("ask2-quiet", "release-decision", ["history-only"]);
+    const mute = { ...rec("v2-skip", "test-skip-gate", ["silent"]), kind: "choose" };
+    w.api.runGateSync([loud, quiet, mute], []);
+    const hasRow = (rid) => w.api.noticeHistory.some(
+      (e) => e.gate && String(e.gate.rid) === rid);
+    check("an ordinary gate raises its card",
+          w.api.cards.includes("run-gate-ask2-loud"), w.api.cards);
+    check("history-only raises no corner card",
+          !w.api.cards.includes("run-gate-ask2-quiet"), w.api.cards);
+    check("history-only keeps its row in the notification history",
+          hasRow("ask2-quiet"), w.api.noticeHistory);
+    check("silent raises no corner card",
+          !w.api.cards.includes("run-gate-v2-skip"), w.api.cards);
+    check("silent writes no history row",
+          !hasRow("v2-skip"), w.api.noticeHistory);
+    // The bell counts the ordinary gate and the history-only one — the
+    // release question still waits on a person and is still listed — and
+    // not the silent one, which this page shows nowhere.
+    check("silent is counted by no bell badge", w.badge() === "2", w.badge());
+    w.api.noticePanelToggle(true);
+    check("the panel lists the history-only request", /release-decision/.test(w.panel()),
+          w.panel());
+    check("the panel lists no row for the silent gate",
+          !/test-skip-gate/.test(w.panel()), w.panel());
+  }
+  {
+    // A card raised by an earlier poll comes down when the step turns
+    // history-only, rather than standing because nothing swept it. A fresh
+    // world: opening the panel puts every card away for good (claunch-paqfs).
+    const w = build();
+    const quiet = { id: "ask2-quiet", session: "s1", cwd: "/w/s1", scope: "s1",
+      version: 2, kind: "ask", label: "release-decision", prompt: "end or hold?",
+      presses: [] };
+    w.api.runGateSync([quiet], []);
+    check("a gate that declares nothing raises its card",
+          w.api.cards.includes("run-gate-ask2-quiet"), w.api.cards);
+    w.api.runGateSync([{ ...quiet, criteria: ["history-only"] }], []);
+    check("and loses it when the step declares history-only",
+          !w.api.cards.includes("run-gate-ask2-quiet"), w.api.cards);
+  }
   /* --- the panel's sub tabs (claunch-slab3) ----------------------------
 
      The reader asked for "Waiting on you" and History as sub tabs in place

@@ -1039,7 +1039,13 @@ ASK_DELEGATE_KEYS = ("allow",)
 #: surface acts on it today. ``fatal``, ``blocking`` and ``expiring`` are derived by the
 #: dashboard from what the notice already is (a stopped leader, a gate, a
 #: deadline) and are not declared here.
-ASK_CRITERIA = ("deferrable",)
+#:
+#: Two more words say where the notice belongs at all (claunch-o1ubj, user
+#: in thread th-795435, 2026-11-09): ``history-only`` keeps the request out
+#: of the floating card strip but leaves its row in the notification history,
+#: and ``silent`` keeps it out of both — the run still waits on the person,
+#: they just are not told about it on the dashboard.
+ASK_CRITERIA = ("deferrable", "history-only", "silent")
 #: ``${params.NAME}`` -- the one reference ask.format/choices/from may hold.
 _PARAM_REF = re.compile(r"^\$\{\s*\$?params\.([A-Za-z_][A-Za-z0-9_]*)\s*\}$")
 _PARAM_REF_BARE = re.compile(r"^\$params\.([A-Za-z_][A-Za-z0-9_]*)$")
@@ -1181,22 +1187,26 @@ def _ask_urgent(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int
     return value
 
 
-def _ask_criteria(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int) -> list:
+def _ask_criteria(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int,
+                  key: str = "ask.criteria") -> list:
     """``ask.criteria``: keywords the step says about its own notice, beyond
     ``ask.urgent``. A list of names from :data:`ASK_CRITERIA`, or nothing.
 
     The dashboard decides how a notice is shown from these words and from
     what the notice already is; adding a word here is how a step asks to be
-    treated differently without any surface learning its name."""
+    treated differently without any surface learning its name.
+
+    ``key`` is the spelling the error message uses — a ``choose`` reads the
+    same list under ``choose.criteria`` (claunch-o1ubj)."""
     value = ask.get("criteria", [])
     if value is None:
         return []
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        raise ctx.err(file, aline, f"task {name!r}: ask.criteria must be a list of names")
+        raise ctx.err(file, aline, f"task {name!r}: {key} must be a list of names")
     for one in value:
         if one not in ASK_CRITERIA:
             raise ctx.err(file, aline,
-                          f"task {name!r}: ask.criteria names {one!r}; the criteria are "
+                          f"task {name!r}: {key} names {one!r}; the criteria are "
                           + ", ".join(ASK_CRITERIA))
     return list(dict.fromkeys(value))
 
@@ -1544,7 +1554,8 @@ def _b_choose(ctx, sc, node, value, m, line):
     node.type = ir.T_CHOOSE
     spec = _need_map(ctx, sc.file, value, "choose", line)
     _check_keys(ctx, sc.file, spec, ("prompt", "chooser", "require_reason", "options",
-                                     "from", "otherwise", "timeout", "delegate"), "choose")
+                                     "from", "otherwise", "timeout", "delegate",
+                                     "criteria"), "choose")
     chooser = spec.get("chooser", ir.CHOOSER_AGENT)
     if chooser not in ir.CHOOSERS:
         raise ctx.err(sc.file, line, f"choose.chooser must be one of {', '.join(ir.CHOOSERS)}")
@@ -1557,7 +1568,13 @@ def _b_choose(ctx, sc, node, value, m, line):
     prompt = _expand(ctx, prompt, sc.file, line)
     opts = _need_map(ctx, sc.file, _require(ctx, sc, spec, "options", "choose", line), "choose.options", line)
     options: List[Dict[str, Any]] = []
-    node.props = {"prompt": prompt, "chooser": chooser, "require_reason": rr, "options": options}
+    # The same words an ask may declare about its own notice (:data:`ASK_CRITERIA`):
+    # a choice a person takes is a notice too, and ``history-only``/``silent``
+    # say where it belongs (claunch-o1ubj).
+    node.props = {"prompt": prompt, "chooser": chooser, "require_reason": rr,
+                  "options": options,
+                  "criteria": _ask_criteria(ctx, sc.file, "choose", spec, line,
+                                            key="choose.criteria")}
     for name, opt in opts.items():
         oline = _key_line(opts, name, line)
         opt = _need_map(ctx, sc.file, opt, f"choose option {name!r}", oline)
