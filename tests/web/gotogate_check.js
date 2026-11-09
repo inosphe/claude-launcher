@@ -135,7 +135,11 @@ function build() {
     // Left without an argument: Node's real BroadcastChannel would hold the
     // process open (claunch-j6lg0).
     "BroadcastChannel", "sessionsCache",
-    code + "\nreturn { refreshGotoGate," +
+    code +
+    // The page modelled here already had each kind's first answer, so a
+    // request a read lists arrives after it and puts up its card
+    // (claunch-0a5nk.1.1: the first answer's requests are kept quiet).
+    "\nfor (const s of NOTICE_SOURCES) gateFirstLoadPrimed.add(s.id);" + "\nreturn { refreshGotoGate," +
     " get cards() { return [...notices.keys()]; } };"
   )(
     (id) => nodes[id],
