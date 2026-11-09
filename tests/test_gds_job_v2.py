@@ -309,12 +309,21 @@ def test_the_opening_of_a_passive_run_does_not_send_the_agent_to_flow_status():
     assert "flow_status, then" in driven
 
 
-def test_both_names_are_terminalless():
-    assert {"gds-job", "gds-job-v2"} <= beads.TERMINALLESS_WORKFLOWS
+def test_only_the_v2_name_is_terminalless():
+    assert "gds-job-v2" in beads.TERMINALLESS_WORKFLOWS
+    assert "gds-job" not in beads.TERMINALLESS_WORKFLOWS      # removed, claunch-7jmeg
 
 
-def test_the_v1_name_carries_a_deprecation_notice_and_v2_does_not():
-    notice = api.deprecated_workflow_notice("gds-job", 1)
-    assert notice["replacement"] == "gds-job-v2"
+def test_the_v1_definition_is_gone_and_carries_no_deprecation_notice():
+    """claunch-7jmeg: the v1 gds-job was removed once gds6 moved to v2.
+
+    The name is no longer bundled, so a request for it fails like any other
+    unknown workflow instead of starting with a notice.
+    """
+    from claude_launcher.cflow import state as sstate
+
+    assert "gds-job" not in dict(sstate.bundled_workflows())
+    assert "gds-job" not in api.DEPRECATED_WORKFLOWS
+    assert api.deprecated_workflow_notice("gds-job", 1) is None
     assert api.deprecated_workflow_notice("gds-job-v2", 2) is None
     assert api.deprecated_workflow_notice("improv-worker", 1) is None

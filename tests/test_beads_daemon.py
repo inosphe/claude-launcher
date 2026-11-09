@@ -729,18 +729,18 @@ def test_a_terminal_less_workflow_answers_no_issue_by_itself():
     """
     fill = beads_mod.default_board_answer
 
-    body = {"task": "extract this", "workflow": "gds-job"}
+    body = {"task": "extract this", "workflow": "gds-job-v2"}
     assert fill(body) == beads_mod.NONE_WAIT
     assert beads_mod.none_mode(body) == beads_mod.NONE_WAIT
 
     # The request's own answer wins on either side.
-    kept = {"task": "go", "workflow": "gds-job", "beads": True}
+    kept = {"task": "go", "workflow": "gds-job-v2", "beads": True}
     assert fill(kept) is None and "beads" in kept and kept["beads"] is True
-    no_issue = {"task": "go", "workflow": "gds-job", "beads": False}
+    no_issue = {"task": "go", "workflow": "gds-job-v2", "beads": False}
     assert fill(no_issue) is None
-    named = {"task": "go", "workflow": "gds-job", "issue": "claunch-9"}
+    named = {"task": "go", "workflow": "gds-job-v2", "issue": "claunch-9"}
     assert fill(named) is None and "beads" not in named
-    written = {"task": "go", "workflow": "gds-job", "issue_text": "spec"}
+    written = {"task": "go", "workflow": "gds-job-v2", "issue_text": "spec"}
     assert fill(written) is None and "beads" not in written
 
     # Every other workflow is left exactly as it was.
@@ -754,7 +754,7 @@ def test_a_job_session_mints_nothing_even_with_no_answer_from_the_caller(repo):
     board = _board(br, repo)
 
     async def run():
-        body = {"task": "extract this", "workflow": "gds-job"}
+        body = {"task": "extract this", "workflow": "gds-job-v2"}
         beads_mod.default_board_answer(body)
         assert await board.ensure_issue(
             _Sess(_sdef("job-abc", repo)), body=body, parent=None,
@@ -775,7 +775,7 @@ def test_a_job_session_mints_nothing_even_with_no_answer_from_the_caller(repo):
 def test_a_prose_issue_reference_is_not_an_answer_for_a_job_session(repo):
     """A task that names an id in prose does not opt the job session back in.
 
-    gds-job tasks carry ``issue: <id>`` to say what the analysis is about, and
+    gds-job-v2 tasks carry ``issue: <id>`` to say what the analysis is about, and
     ``adopt_input_issue`` reads exactly that line as a board answer. Here it
     must not: only the body's fields answer, because an adopted issue puts
     "keep its status current" back into an opening that forbids terminal
@@ -786,7 +786,7 @@ def test_a_prose_issue_reference_is_not_an_answer_for_a_job_session(repo):
     board = _board(br, repo)
 
     async def run():
-        body = {"task": "extract this\nissue: claunch-9", "workflow": "gds-job"}
+        body = {"task": "extract this\nissue: claunch-9", "workflow": "gds-job-v2"}
         assert beads_mod.default_board_answer(body) == beads_mod.NONE_WAIT
         assert body["beads"] is False
         assert await board.ensure_issue(
@@ -804,15 +804,7 @@ def test_a_gds_job_session_starts_with_the_no_issue_answer(home, tmp_path, repo)
     job-runner used to send before 0748d3ca -- and the opening that came back
     carried an issue it could not settle.
     """
-    from claude_launcher.cflow import state as sstate
-
     _register_py_harness()
-    layers = repo / ".claunch" / "workflows"
-    layers.mkdir(parents=True)
-    (layers / "gds-job.yaml").write_text(
-        dict(sstate.bundled_workflows())["gds-job"].read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
     br = FakeBr()
     board = _board(br, repo)
     seen = {}
@@ -834,7 +826,7 @@ def test_a_gds_job_session_starts_with_the_no_issue_answer(home, tmp_path, repo)
             resp = await client.post(
                 "/api/sessions",
                 json={"name": "job-a", "profile": "py", "cwd": str(repo),
-                      "task": "extract this document", "workflow": "gds-job"},
+                      "task": "extract this document", "workflow": "gds-job-v2"},
                 headers=BEARER,
             )
             assert resp.status == 201, await resp.text()

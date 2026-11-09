@@ -12630,7 +12630,7 @@ async def _onboard_and_launch(
     # matches the same pattern (s88 P1). A board that cannot be read is
     # still no reason to refuse; that is reported in `unsettled` below.
     #
-    # A workflow with no terminal for the board (gds-job, the one-shot
+    # A workflow with no terminal for the board (gds-job-v2, the one-shot
     # analysis session an application starts) answers the board question the
     # same way a caller does when it wants no issue, and it is answered here
     # so the mint, the opening and the report read one answer
@@ -12862,17 +12862,11 @@ async def _onboard_and_launch(
     return report
 
 
-#: v1 workflows that still start but have a v2 replacement. Removed together
-#: with the v1 definition once its callers have moved (claunch-fvbz0 D4).
-DEPRECATED_WORKFLOWS = {
-    "gds-job": (
-        "gds-job-v2",
-        "workflow 'gds-job' (cflow v1) is deprecated: use 'gds-job-v2' "
-        "(cflow_inputs {idle_seconds?, deadline_seconds?}); it ends the "
-        "session once it has been idle long enough, without the agent "
-        "choosing to",
-    ),
-}
+#: v1 workflows that still start but have a v2 replacement, as
+#: ``{name: (replacement, message)}``. An entry is removed together with the
+#: v1 definition once its callers have moved (claunch-fvbz0 D4; gds-job went
+#: in claunch-7jmeg).
+DEPRECATED_WORKFLOWS: dict = {}
 
 
 def deprecated_workflow_notice(workflow: str, version: int) -> Optional[dict]:

@@ -18,5 +18,6 @@ rejection, so resend rather than rewrite.
 Once the submission is accepted you are done — end your turn. Do not
 spawn children, create board issues, make branches, or run a kill
 command on yourself: the application ends your session after storing
-the result, and the gds-job run's timer ends it if that call never
-comes. If nobody gave you a task, say so and stop.
+the result, and the gds-job-v2 run ends it once the session has been
+idle long enough, or at its deadline, if that call never comes. If
+nobody gave you a task, say so and stop.

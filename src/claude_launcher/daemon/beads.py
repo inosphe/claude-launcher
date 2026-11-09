@@ -810,7 +810,7 @@ def none_mode(body: dict) -> Optional[str]:
 # the board is for -- "keep its status current" on the way in and the
 # wind-down block on the way out. In one measured corpus those turns were
 # 70.5% of the job sessions' tokens (claunch-nwnt5).
-TERMINALLESS_WORKFLOWS = frozenset({"gds-job", "gds-job-v2"})
+TERMINALLESS_WORKFLOWS = frozenset({"gds-job-v2"})
 
 
 def default_board_answer(body: dict) -> Optional[str]:
