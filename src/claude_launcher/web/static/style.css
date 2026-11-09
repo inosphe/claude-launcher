@@ -4290,11 +4290,17 @@ body.term-split #terminal { flex: var(--split-term, 0.6) 1 0; min-height: 80px; 
 /* ---- floating: the pane over the terminal instead of under it ----
    body.split-float (syncSplitPane) takes the pane out of #main's column:
    it keeps the box app.js paints (--float-w/-h/-right/-bottom, px from
-   #main's right and bottom edges) and the terminal keeps the whole height
-   it had. Sizing the pane, moving it or closing it therefore no longer
-   resizes the terminal underneath — the reason for the mode (claunch-
-   xkw8o). The bar between the two is gone with the boundary it dragged. */
+   #main's right and bottom edges). Sizing the pane, moving it or closing it
+   therefore no longer resizes the canvas underneath — the reason for the
+   mode (claunch-xkw8o). The bar between the two is gone with the boundary it
+   dragged. What the column gave the docked pane does not stay empty: with the
+   pane gone the canvas is the only growable item, and a flex factor below 1
+   only claims that fraction of the free space, leaving the rest of the
+   column blank under the session line (claunch-xkw8o.1). It takes all of it,
+   and the line stays its own row at the bottom. */
 body.split-float #term-split { display: none; }
+body.split-float #terminal,
+body.split-float[data-page="log"] #log-view { flex-grow: 1; }
 body.split-float #term-wf {
   position: absolute; z-index: 6; flex: none;
   right: var(--float-right, 12px); bottom: var(--float-bottom, 12px);

@@ -128,6 +128,8 @@ const rect = (page, sel) => page.locator(sel).evaluate(n => {
        sizing that box no longer resizes the terminal. */
     const floatBox = page.locator("#term-wf .split-frame-floatbox");
     assert.ok(await floatBox.count() === 1, "the pane's head carries the float checkbox");
+    const termDocked = await rect(page, "#terminal");
+    const paneDocked = await box(page, "#term-wf");
     await floatBox.check();
     await page.waitForFunction(() =>
       document.body.classList.contains("split-float"));
@@ -138,10 +140,29 @@ const rect = (page, sel) => page.locator(sel).evaluate(n => {
     const termFloat = await rect(page, "#terminal");
     const floatRect = await rect(page, "#term-wf");
     const composerFloat = await box(page, "#term-composer");
+    const mainFloat = await box(page, "#main");
     assert.ok(floatRect.top > 0 && floatRect.left > 0
               && floatRect.bottom <= composerFloat.top + 1,
               "the floating pane sits over the canvas and clears the input line: "
               + JSON.stringify({termFloat, floatRect, composerFloat}));
+    // The card fills the column down to the session line (no strip of empty
+    // window under it), and the canvas takes the height the docked pane gave
+    // up, so the line lands on #main's bottom edge (claunch-xkw8o.1).
+    assert.ok(Math.abs(floatRect.bottom - composerFloat.top) < 1.5,
+              "the floating box's bottom stands on the session line's top edge: "
+              + JSON.stringify({box_bottom: floatRect.bottom, line_top: composerFloat.top}));
+    assert.ok(Math.abs(composerFloat.bottom - mainFloat.bottom) < 1.5,
+              "the session line sits on the column's bottom edge: "
+              + JSON.stringify({line_bottom: composerFloat.bottom, main_bottom: mainFloat.bottom}));
+    assert.ok(Math.abs(termFloat.bottom - composerFloat.top) < 1.5,
+              "the terminal fills the column above the session line: "
+              + JSON.stringify({term_bottom: termFloat.bottom, line_top: composerFloat.top}));
+    // The bar is inside the column while docked and gone while floating, so
+    // the canvas gains the pane and the bar together.
+    assert.ok(Math.abs(termFloat.height - (termDocked.height + paneDocked.height + bar.height)) < 2.5,
+              "floating hands the docked pane's height to the terminal: "
+              + JSON.stringify({docked: termDocked.height, floating: termFloat.height,
+                                pane: paneDocked.height, bar: bar.height}));
 
     // Drag the corner up and left (the grip sits near the window's edge):
     // the box shrinks, and the terminal underneath does not move by a pixel

@@ -103,7 +103,8 @@ function build(o = {}) {
                     "term-qabtn", "term-threadsbtn", "term-clibtn", "term-vmbtn",
                     "term-wrapupbtn", "term-planbtn"]) nodes[id] = node(id);
   // The session's input line under the column: a floating pane's default
-  // corner must clear it (floatFloor). "hidden" is the page without one.
+  // corner stands on its top edge (floatFloor). "hidden" is the page without
+  // one, where nothing sits below the corner.
   const shelf = o.shelf === "hidden"
     ? { top: MAIN_BOX.bottom, bottom: MAIN_BOX.bottom, height: 0, left: MAIN_BOX.left, right: MAIN_BOX.right, width: MAIN_BOX.width }
     : { top: 560, bottom: 660, height: 100, left: MAIN_BOX.left, right: MAIN_BOX.right, width: MAIN_BOX.width };
@@ -187,7 +188,7 @@ function check(name, cond, extra) {
   const style = w.nodes["term-wf"].style.vars;
   check("the box is painted for the stylesheet",
         style["--float-w"] === "495px" && style["--float-h"] === "310px"
-        && style["--float-right"] === "12px" && style["--float-bottom"] === "112px", style);
+        && style["--float-right"] === "12px" && style["--float-bottom"] === "100px", style);
   // Closing it while floating gives the terminal nothing back, because the
   // terminal never gave anything up.
   w.ctx.setSessLayout("s15", { split: false });
@@ -230,8 +231,8 @@ function check(name, cond, extra) {
         && box.h === Math.round(MAIN_BOX.height * 0.5), box);
   check("...sitting against the right edge",
         box.right === w.ctx.FLOAT_EDGE, box);
-  check("...and above the session's input line, not over it",
-        box.bottom === MAIN_BOX.bottom - 560 + w.ctx.FLOAT_EDGE, box);
+  check("...and its bottom stands on the session's input line, not clear of it",
+        box.bottom === MAIN_BOX.bottom - 560, box);
 }
 {
   // A page with no session input line has nothing to clear.
@@ -371,6 +372,12 @@ check("the pane takes the whole column back when it is not floating",
       /body\.split-float #term-split \{ display: none; \}/.test(css)
       && /body\.split-float #term-wf \{[\s\S]*?position: absolute;/.test(css)
       && /#main \{[^}]*position: relative;/.test(css));
+// With the pane out of the column the canvas is the only growable item left;
+// its docked flex factor (< 1) would claim just that share of the free space
+// and leave the rest of the column blank under the session line.
+check("the canvas takes the column the floating pane gave up",
+      /body\.split-float #terminal,[\s\S]{0,120}?flex-grow: 1;/.test(css)
+      && /body\.split-float\[data-page="log"\] #log-view[\s\S]{0,120}?flex-grow: 1;/.test(css));
 check("the grip is drawn only while floating",
       /\.split-frame-grip \{ display: none; \}/.test(css)
       && /body\.split-float \.split-frame-grip \{\s*display: block;/.test(css));
