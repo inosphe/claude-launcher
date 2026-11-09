@@ -12837,7 +12837,39 @@ async def _onboard_and_launch(
         report["beads"]["notified"] = await _tell_issue_holder(
             request, joiner=name, linked=linked
         )
+    notice = deprecated_workflow_notice(plan.workflow, plan.workflow_version)
+    if notice:
+        # The session starts all the same (D4, claunch-fvbz0): a caller that
+        # has not moved yet keeps working; the response and the log say what
+        # to move to.
+        log.warning("session %s: %s", name, notice["message"])
+        report["deprecated"] = notice
     return report
+
+
+#: v1 workflows that still start but have a v2 replacement. Removed together
+#: with the v1 definition once its callers have moved (claunch-fvbz0 D4).
+DEPRECATED_WORKFLOWS = {
+    "gds-job": (
+        "gds-job-v2",
+        "workflow 'gds-job' (cflow v1) is deprecated: use 'gds-job-v2' "
+        "(cflow_inputs {idle_seconds?, deadline_seconds?}); it ends the "
+        "session once it has been idle long enough, without the agent "
+        "choosing to",
+    ),
+}
+
+
+def deprecated_workflow_notice(workflow: str, version: int) -> Optional[dict]:
+    """``{"workflow", "replacement", "message"}`` for a deprecated v1
+    workflow, else None."""
+    if version == 2 or not workflow:
+        return None
+    entry = DEPRECATED_WORKFLOWS.get(str(workflow).strip())
+    if entry is None:
+        return None
+    replacement, message = entry
+    return {"workflow": workflow, "replacement": replacement, "message": message}
 
 
 async def _tell_issue_holder(request: web.Request, *, joiner: str, linked: dict) -> str:

@@ -1,0 +1,70 @@
+cflow: 2
+name: gds-job-v2
+description: >-
+  gds6 job 세션의 수명 — 에이전트가 아무것도 고르지 않아도 세션이 끝난다.
+  세션이 idle_seconds 동안 idle이거나 deadline_seconds를 넘기면 런이 끝(done)에
+  닿고 데몬이 세션을 종료한다.
+
+# 왜 이 워크플로가 있는가 (claunch-fvbz0, 짝 이슈 gds6-g0ui)
+# v1 gds-job은 타이머 두 스텝으로 약 2h15m 뒤에만 끝났다. 잡이 일찍 끝나도
+# gds6 서버의 kill 호출이 빠지면 세션이 그 시간 동안 남았다. 이 런에는
+# task도 choice도 없다: pi 세션에는 cflow 도구가 없고, 열린 agent 선택은
+# 데몬이 「waiting on you」 알림을 타이핑하게 해 비용이 샌다(gds6-676x.7).
+# 런을 끝내는 것은 아래 wait의 probe 하나다(사용자 결정 D1~D4, thread
+# th-c25263; 계약은 claunch-fvbz0·gds6-g0ui의 CONTRACT v3 코멘트).
+#
+# · probe `claunch gate session-idle`(gates/session_idle.py)은 데몬의
+#   idle 판정(Session.idle_since, 세션 기록의 idle_for)을 읽는다. 첫 출력
+#   전(starting)과 busy는 1, idle_seconds 이상 idle이거나 세션 나이가
+#   deadline_seconds 이상이거나 세션이 종료됐으면 0, 판정할 수 없으면 2다.
+#   pi는 turn_start부터 agent_end까지 작업 표시를 80ms마다 다시 그리므로,
+#   출력 없는 긴 도구 호출도 idle이 아니다(claunch-fvbz0 MEASURE).
+#   제출이 거절되어 서버가 수정 지시를 타이핑하면 그 응답 출력으로 idle
+#   계산이 처음부터 다시 시작된다.
+# · 시한(deadline_seconds)은 probe가 세션의 created_at으로 잰다. v2
+#   timeout·wait의 seconds는 정의의 리터럴이라 입력을 받지 못한다. 바깥의
+#   timeout(43200초)은 probe가 계속 판정하지 못할 때(데몬이 세션 기록을 주지
+#   못함)만 쓰이는 상한이다.
+# · 판정 불가(undecidable)는 세션을 끝내지 않고 루프를 다시 돈다. 한 바퀴는
+#   poll 30초 × undecided_max 5 = 150초라 43200초 안에 288바퀴이고, loop의
+#   max 1000에 닿지 않는다.
+# · 정상 경로는 지금처럼 gds6 서버의 kill(retire)이다. 이 런은 그것이 빠질
+#   때의 종료 경로이고, 둘이 겹쳐도 kill은 멱등이다.
+default_role: analyst
+inputs:
+  idle_seconds:
+    type: int
+    label: idle 판정 시간(초)
+    help: 세션이 이 시간 동안 idle이면 런이 끝나고 세션이 종료된다. 거절 뒤 수정 지시까지 이보다 오래 걸리는 잡은 늘린다
+    default: 600
+  deadline_seconds:
+    type: int
+    label: 전체 시한(초)
+    help: 세션이 만들어진 뒤 이 시간이 지나면 idle 여부와 관계없이 런이 끝난다. 43200 이하로 준다
+    default: 8100
+
+nodes: {}
+
+body:
+  id: life
+  timeout:
+    seconds: 43200
+    do:
+      id: watch
+      loop:
+        while: "true"
+        max: 1000
+        do:
+          seq:
+            - id: session-idle
+              wait:
+                probe: ["claunch", "gate", "session-idle",
+                        "--for", "$CFLOW_IN_IDLE_SECONDS",
+                        "--deadline", "$CFLOW_IN_DEADLINE_SECONDS"]
+                poll: 30
+                undecided_max: 5
+                describe: 세션이 idle_seconds 동안 idle이거나 deadline_seconds를 넘겼다
+              on:
+                undecidable: {continue: watch}
+            - {break: watch}
+    else: end

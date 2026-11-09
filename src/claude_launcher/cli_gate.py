@@ -46,6 +46,11 @@ GATES = {
     # 0 clear, 1 still waiting, 2 cannot tell (also: the plan is another
     # run's or round's).
     "plan-waiting": "plan_waiting",
+    # Has the run's session been idle for --for seconds (or exited)? Polled
+    # by gds-job-v2's one wait, the only thing that ends that task-less run
+    # besides its deadline (claunch-fvbz0). 0 idle long enough, 1 not yet,
+    # 2 cannot tell.
+    "session-idle": "session_idle",
 }
 
 
