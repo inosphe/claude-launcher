@@ -4436,8 +4436,14 @@ def test_land_declares_and_routes_blocked_out_of_the_batch():
     catch = try_node["catch"]
     assert set(catch) == {"rework", "landed", "held", "blocked", "pr-submitted"}
     # a blocked round is over: continuing would re-run the work that was just
-    # refused a request, so it leaves the batch loop like held does.
-    assert catch["blocked"] == {"break": "batch"}
+    # refused a request, so it leaves the batch loop like held does. It also
+    # marks the round (claunch-dglwq): a blocked round has no merge, so the
+    # rounds loop must not let it reach settle. tests/test_worker_v2_blocked_settle.py
+    # holds that gate; this line holds the mark it reads.
+    assert catch["blocked"] == [
+        {"id": "blocked-mark", "call": "round-blocked-mark",
+         "with": {"blocked": True}, "bind": "blocked_round"},
+        {"break": "batch"}]
     assert catch["rework"] == {"continue": "batch"}
     # a submitted round is over too: the PR is open and the merge is the
     # person's, so the batch must not re-run the work under another request.
