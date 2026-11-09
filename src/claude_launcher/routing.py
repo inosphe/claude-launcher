@@ -73,7 +73,7 @@ import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional
 
-from . import config, metering, store
+from . import atomic, config, metering, store
 
 if TYPE_CHECKING:  # a borrow's lender, for the annotations only
     from .profile import Profile
@@ -1042,9 +1042,9 @@ def _read_json(path: Path) -> dict:
 
 
 def _write_atomic(path: Path, text: str) -> None:
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    with atomic.scratch(path) as tmp:
+        tmp.write_text(text, encoding="utf-8")
+        atomic.replace(tmp, path)
 
 
 def _start_diagnosis(child, port: int) -> str:
