@@ -1087,6 +1087,45 @@ profiles:
   the `models:` values undecorated.
 - Claude Code prints `[claude-code:unrecognized_model]` for an id it does not
   know. The request still reaches the backend; it is a notice, not a failure.
+- **Usage and cost are read in the console, not with the key.** The
+  data-plane key has no usage route (`GET
+  https://apis.opengateway.ai/api/analysis/usage` answers `404`) and the
+  management surface wants a login session, so no `claunch` command can ask
+  the account what it spent. `claunch usage <profile>` reports only what this
+  machine forwarded (`opengateway-local`), which is a subset of the account:
+  requests from other machines, other tools or a shim that failed to start
+  are not in it, and it carries token counts rather than a dollar figure. The
+  account's own figures are in the console — `/billing` (balance and spend),
+  `/analysis/usage` (24h, 7d, 30d, 90d; by key, model and status; CSV export)
+  and `/logs` (per-request cost).
+- **A request can be attributed to a session: set `session_header`.** The
+  gateway records the request headers it documents (`docs/gateway/headers`),
+  including `x-opengateway-session-id`, and shows them with each request in
+  the console's usage and log views. Sending that header on every request
+  takes one config key, no code:
+
+  ```yaml
+  providers:
+    opengateway:
+      session_header: x-opengateway-session-id
+  ```
+
+  The value is the caller's session name, or `claunch` when the caller has
+  none (the daemon's own calls send `claunch-briefing`, `claunch-observer` or
+  `claunch-rag`). Setting it also puts the provider behind the routing shim
+  even with metering off, which is the same path the metering records come
+  from. It is not set by default: the gateway is shared by every session on
+  the machine, and what that header costs an account is the account owner's
+  call.
+- **A budget warning arrives as a response header.** When the account nears
+  or passes the spending limit configured on the console's Quota page,
+  OpenGateway answers with `X-OG-Budget-Warn`, and past the limit it refuses
+  with `429` and an error body typed `budget_exceeded`. Both are not visible
+  in the request/response your harness prints, so claunch keeps them: the
+  metering record carries the warning, and `claunch usage <profile>` names it
+  and the number of refusals on its reading line (`· budget warn …`,
+  `· N budget refused`). They appear only for traffic this machine forwarded,
+  for the same reason the token counts do.
 
 ### Installing one from the dashboard (Settings ▸ Providers)
 
