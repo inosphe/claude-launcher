@@ -2092,7 +2092,11 @@ current hash; a result that fails the config file's load checks is 422 and
 nothing is written; otherwise the file is saved atomically and the new
 `{"doc", "hash"}` comes back. `GET`/`PUT /api/config/profiles/<profile>/token`
 reads and stores a token-kind profile's `.launcher-token` (`{"token"}`); an
-`oauth` profile is 400. Token values never appear in `/api/config/doc` or in a
+`oauth` profile is 400. On a profile with a key pool the `PUT` replaces the
+selected key's token inside the pool, as `claunch set-token` does, so the next
+launch keeps it; the rest of the pool (`.launcher-keys.json`) is not
+synchronised by this route. A token the pool already holds under another key
+is 409. Token values never appear in `/api/config/doc` or in a
 `PUT` answer.
 
 ## Profile sync server
