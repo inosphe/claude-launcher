@@ -150,7 +150,7 @@ textarea { width: 100%; min-height: 64px; padding: 6px 8px; resize: vertical; }
 .result { margin-top: 8px; font-size: 12px; white-space: pre-wrap; }
 .result.ok { color: var(--ok); } .result.bad { color: var(--bad); }
 .note { color: var(--muted); font-size: 12px; }
-.feed { display: flex; flex-direction: column; gap: 6px; }
+.feed { display: flex; flex-direction: column; gap: 6px; max-height: 420px; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; }
 .feed-item { border-left: 3px solid var(--report); padding: 2px 8px; font-size: 12px; }
 .feed-item.user { border-color: var(--usermsg); }
 .feed-item.decision { border-color: var(--open); }
@@ -162,3 +162,10 @@ a { color: var(--sel); }
 .split { font-size: 11px; color: var(--muted); }
 
 .facts ul.members{margin:4px 0 0;padding-left:16px;font-size:12px}
+.ctx summary { cursor: pointer; list-style: none; }
+.ctx summary h3 { display: inline; }
+.ctx summary::before { content: "▸ "; color: var(--faint); }
+.ctx[open] summary::before { content: "▾ "; }
+.ctx-part { margin-top: 8px; }
+.ctx-h { color: var(--faint); font-size: 11px; margin-bottom: 3px; }
+.ctx-task { white-space: pre-wrap; font-size: 12px; max-height: 220px; overflow-y: auto; border-left: 3px solid var(--usermsg); padding: 2px 8px; }

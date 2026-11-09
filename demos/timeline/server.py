@@ -191,6 +191,49 @@ def make_app(args) -> web.Application:
         return web.json_response({"session": name, "events": [dict(r) for r in reversed(rows)],
                                   "doc": ledger.refs("sessions").get(name)})
 
+    context_cache: dict = {}
+
+    async def session_context(request):
+        """Opening task and the daemon's cached briefing of one session.
+
+        The opening as recorded is the prompt packs, the machine-generated
+        blocks and then the task typed by the person; the task is the text
+        after the last machine block. ``?cached=1`` makes the daemon return its
+        saved briefing and compose one only when none exists.
+        """
+        name = request.match_info["name"]
+        hit = context_cache.get(name)
+        loop = asyncio.get_running_loop()
+        if hit and loop.time() - hit[0] < 120:
+            return web.json_response(hit[1])
+        out = {"session": name, "task": "", "task_source": "", "briefing": None, "briefing_error": ""}
+        # the daemon's own record of the task first; the recorded opening is a
+        # fallback because a prompt pack's body has no closing marker, so the
+        # text after the last block can start with that pack's body
+        try:
+            doc = await client.get(f"/api/sessions/{name}")
+            out["task"] = (doc.get("task") or "").strip()
+            out["task_source"] = "session.task" if out["task"] else ""
+            out["opening_at"] = doc.get("created_at")
+        except DaemonError as exc:
+            out["task_error"] = str(exc)
+        if not out["task"]:
+            try:
+                op = await client.get(f"/api/sessions/{name}/opening")
+                out["task"] = opening_task(op.get("text") or "")
+                out["task_source"] = "opening" if out["task"] else ""
+                out["opening_at"] = op.get("recorded_at")
+            except DaemonError as exc:
+                out["task_error"] = str(exc)
+        try:
+            b = await client.get(f"/api/sessions/{name}/briefing", cached="1")
+            out["briefing"] = b.get("briefing")
+            out["briefing_at"] = b.get("generated_at")
+        except DaemonError as exc:
+            out["briefing_error"] = str(exc)
+        context_cache[name] = (loop.time(), out)
+        return web.json_response(out)
+
     async def thread_read(request):
         tid = request.match_info["tid"]
         try:
@@ -223,6 +266,7 @@ def make_app(args) -> web.Application:
     app.router.add_get("/api/event/{key}", event)
     app.router.add_get("/api/session/{name}", lane_feed)
     app.router.add_get("/api/thread/{tid}", thread_read)
+    app.router.add_get("/api/session/{name}/context", session_context)
     app.router.add_get("/api/commands", cmd_log)
     app.router.add_post("/cmd/{name}", cmd)
 
@@ -245,6 +289,22 @@ def make_app(args) -> web.Application:
     app.on_startup.append(on_start)
     app.on_cleanup.append(on_stop)
     return app
+
+
+def opening_task(text: str) -> str:
+    """Best-effort task from a recorded opening: what follows the last block.
+
+    Only a fallback: a prompt pack's block is ``---``/header/``---`` and then
+    its body with no closing marker, so when a pack is the last block the
+    result starts with that body.
+    """
+    head = text.rfind("\n# claunch")
+    if text.startswith("# claunch") and head < 0:
+        head = 0
+    if head < 0:
+        return text.strip()
+    close = text.find("\n---\n", head)
+    return text[close + 5:].strip() if close >= 0 else ""
 
 
 async def start_uplink(app, args) -> None:

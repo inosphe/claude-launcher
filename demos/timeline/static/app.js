@@ -584,15 +584,40 @@ function renderPanel() {
   st.panelFor = `${st.selected}|${st.selectedLane}|${st.view ? st.view.version : ""}`;
   if (typing && same) return;
   st.panelSel = `${st.selected}|${st.selectedLane}`;
+  // The panel is rebuilt only when its HTML changes; when it is rebuilt for the
+  // same selection the scroll positions (panel and feed) are carried over.
+  // The comparison key is the card rendered without the parts filled in later
+  // (feed, context, full body), so a feed update alone never rebuilds the panel;
+  // those parts refresh themselves in place via `loads`.
+  const paint = (card, after, loads = () => {}) => {
+    st.skipCache = true;
+    const key = card();
+    st.skipCache = false;
+    if (same && key === st.panelKey) { loads(); return; }
+    st.panelKey = key;
+    const html = card();
+    const top = same ? el.scrollTop : 0;
+    const feed = $("#feed");
+    const feedPos = same && feed ? { top: feed.scrollTop, atEnd: feed.scrollHeight - feed.scrollTop - feed.clientHeight < 8 } : null;
+    el.innerHTML = html;
+    // the session's context sits right under the facts, above the decision body
+    const ctx = el.querySelector("details.ctx"), fdl = el.querySelector("dl.facts");
+    if (ctx && fdl) fdl.after(ctx);
+    after();
+    loads();
+    const f2 = $("#feed");
+    if (f2) f2.scrollTop = !feedPos || feedPos.atEnd ? f2.scrollHeight : feedPos.top;
+    el.scrollTop = top;
+  };
   const n = st.layout.open.length;
   const cur = st.layout.open.findIndex((d) => d.key === st.selected);
   $("#cursor-pos").textContent = n ? (cur >= 0 ? `대기 결정 ${cur + 1} / ${n}` : `대기 ${n}건 · 선택한 항목은 대기 아님`) : "대기 결정 없음";
   const d = st.layout.decisions.find((x) => x.key === st.selected);
-  if (d) { el.innerHTML = decisionCard(d); wireDecision(d); loadFeed(d.session); loadBody(d); return; }
+  if (d) { paint(() => decisionCard(d), () => wireDecision(d), () => { loadFeed(d.session); loadContext(d.session); loadBody(d); }); return; }
   const ev = st.view.events.find((x) => x.key === st.selected);
-  if (ev) { el.innerHTML = eventCard(ev); wireSession(ev.session, ev); loadFeed(ev.session); return; }
-  if (st.selectedLane) { el.innerHTML = laneCard(st.selectedLane); const l = laneLabel(st.selectedLane); const sname = l && l.sessions[l.sessions.length - 1]; if (sname) { wireSession(sname); loadFeed(sname); } return; }
-  el.innerHTML = `<div class="empty">대기 중인 결정이 없습니다. 캔버스에서 사건이나 레인을 누르면 여기에 표시됩니다.</div>`;
+  if (ev) { paint(() => eventCard(ev), () => wireSession(ev.session, ev), () => { loadFeed(ev.session); loadContext(ev.session); }); return; }
+  if (st.selectedLane) { const l = laneLabel(st.selectedLane); const sname = l && l.sessions[l.sessions.length - 1]; paint(() => laneCard(st.selectedLane), () => { if (sname) wireSession(sname); }, () => { if (sname) { loadFeed(sname); loadContext(sname); } }); return; }
+  paint(() => `<div class="empty">대기 중인 결정이 없습니다. 캔버스에서 사건이나 레인을 누르면 여기에 표시됩니다.</div>`, () => {});
 }
 
 const TIER_LABEL = ["긴급·마감 임박", "기본", "미뤄도 됨"];
@@ -633,7 +658,7 @@ function decisionCard(d) {
   }
   return `<div class="card-head"><span class="badge">${esc(SOURCE_LABEL[d.source] || d.source)}</span>${stateBadge(d)}${d.state === "open" ? tierBadge(d) : ""}</div>
     <div class="title">${esc(d.title)}</div>${facts(d)}
-    ${d.body || d.body_more ? `<div class="body" id="dec-body">${mdLite(d.body)}${d.body_more ? `<p class="note">…전문을 불러오는 중</p>` : ""}</div>` : ""}
+    ${d.body || d.body_more ? `<div class="body" id="dec-body">${!st.skipCache && bodyCache.has(d.key) ? bodyCache.get(d.key) : `${mdLite(d.body)}${d.body_more ? `<p class="note">…전문을 불러오는 중</p>` : ""}`}</div>` : ""}
     ${actions}
     <div id="result"></div>
     ${sessionTools(d.session, p.thread ? { thread: p.thread, title: p.thread_title } : null)}`;
@@ -665,15 +690,20 @@ function sessionTools(session, thread) {
   return `${thread ? `<div class="section"><h3>thread 답장 · ${esc(trunc(thread.title || thread.thread, 50))}</h3><textarea id="thread-text" placeholder="이 thread에 사용자로 답장합니다"></textarea><button id="send-thread" data-thread="${esc(thread.thread)}">보내기 전 확인</button></div>` : ""}
     <div class="section"><h3>세션 ${esc(session)}에 텍스트 입력</h3><textarea id="input-text" placeholder="세션 터미널에 사용자 입력으로 전달됩니다"></textarea><button id="send-input" data-session="${esc(session)}">보내기 전 확인</button></div>
     <div id="confirm2"></div>
-    <div class="section"><h3>세션 ${esc(session)}의 최근 보고 (사용자에게 보낸 글)</h3><div class="feed" id="feed"><span class="note">불러오는 중…</span></div></div>`;
+    <details class="section ctx" open><summary><h3>세션 ${esc(session)}의 맥락 (opening task · briefing)</h3></summary><div id="ctx">${(!st.skipCache && ctxCache.get(session)) || `<span class="note">불러오는 중…</span>`}</div></details>
+    <div class="section"><h3>세션 ${esc(session)}의 최근 보고 (사용자에게 보낸 글, 오래된 것부터)</h3><div class="feed" id="feed">${(!st.skipCache && feedCache.get(session)) || `<span class="note">불러오는 중…</span>`}</div></div>`;
 }
 
+const bodyCache = new Map(), feedCache = new Map(), ctxCache = new Map();
 async function loadBody(d) {
   if (!d.body_more) return;
+  if (bodyCache.has(d.key)) { const el = $("#dec-body"); if (el && st.selected === d.key && el.dataset.full !== "1") { el.innerHTML = bodyCache.get(d.key); el.dataset.full = "1"; } return; }
   let full;
   try { full = await getJSON(`api/event/${encodeURIComponent(d.key)}`); } catch { return; }
+  const html = full.body ? mdLite(full.body) : `<p class="note">본문 없음</p>`;
+  bodyCache.set(d.key, html);
   const el = $("#dec-body");
-  if (el && st.selected === d.key) el.innerHTML = full.body ? mdLite(full.body) : `<p class="note">본문 없음</p>`;
+  if (el && st.selected === d.key) { el.innerHTML = html; el.dataset.full = "1"; }
 }
 
 let feedFor = null;
@@ -685,10 +715,41 @@ async function loadFeed(session) {
   if (feedFor !== session) return;
   const el = $("#feed");
   if (!el) return;
-  const items = d.events.filter((e) => e.kind !== "life").slice(-25).reverse();
-  el.innerHTML = items.length ? items.map((e) => `<div class="feed-item ${e.kind === "user" ? "user" : e.kind === "decision" ? "decision" : ""}">
+  const items = d.events.filter((e) => e.kind !== "life").slice(-25);
+  const html = items.length ? items.map((e) => `<div class="feed-item ${e.kind === "user" ? "user" : e.kind === "decision" ? "decision" : ""}">
     <div class="ft">${fmtTime(Date.parse(e.t), true)} · ${esc(SOURCE_LABEL[e.source] || e.source)}${e.kind === "decision" ? ` · ${esc(STATE_LABEL[e.state] || "")}` : ""}</div>
     <div class="fb">${esc(trunc(e.body || e.title, 600))}</div></div>`).join("") : `<span class="note">원장에 이 세션의 보고가 아직 없습니다.</span>`;
+  const first = !el.querySelector(".feed-item") && !el.dataset.filled;
+  if (feedCache.get(session) === html && !first) return; // same content: leave the DOM and its scroll alone
+  feedCache.set(session, html);
+  const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
+  const top = el.scrollTop;
+  el.innerHTML = html;
+  el.dataset.filled = "1";
+  el.scrollTop = first || atEnd ? el.scrollHeight : top; // newest is at the bottom; follow it only if already there
+}
+
+let ctxFor = null;
+const CTX_FIELDS = [["one-line-job-description", "한 줄 요약"], ["goal", "목표"], ["now", "지금"], ["progress", "진행"], ["state", "상태"]];
+async function loadContext(session) {
+  if (!session) return;
+  ctxFor = session;
+  let c;
+  try { c = await getJSON(`api/session/${encodeURIComponent(session)}/context`); } catch { return; }
+  if (ctxFor !== session) return;
+  const b = c.briefing || {};
+  const brief = CTX_FIELDS.filter(([k]) => b[k]).map(([k, label]) => `<dt>${label}</dt><dd>${esc(b[k])}</dd>`).join("");
+  const html = `<div class="ctx-part"><div class="ctx-h">briefing${c.briefing_at ? ` · ${fmtTime(Date.parse(c.briefing_at), true)} 생성` : ""}</div>
+      ${brief ? `<dl class="facts">${brief}</dl>` : `<p class="note">briefing 없음${c.briefing_error ? ` (${esc(c.briefing_error)})` : ""}</p>`}</div>
+    <div class="ctx-part"><div class="ctx-h">opening task${c.opening_at ? ` · ${fmtTime(Date.parse(c.opening_at), true)} 세션 생성` : ""}${c.task_source === "opening" ? " · 기록된 opening에서 추출" : ""}</div>
+      ${c.task ? `<div class="ctx-task">${esc(c.task)}</div>` : `<p class="note">opening task 없음</p>`}</div>`;
+  const prev = ctxCache.get(session);
+  ctxCache.set(session, html);
+  const el = $("#ctx");
+  if (!el) return;
+  // what the block shows now: set by this function, or painted from the cache with the panel
+  const shown = el.dataset.html !== undefined ? el.dataset.html : (el.querySelector(".ctx-part") ? prev : undefined);
+  if (shown !== html) { el.innerHTML = html; el.dataset.html = html; }
 }
 
 function confirmBox(target, what, run) {
