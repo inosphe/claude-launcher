@@ -55,6 +55,7 @@ from typing import Optional
 
 from aiohttp import web
 
+from .. import atomic
 from ..plan import joint as plan_joint
 from ..plan import overview as plan_overview
 from ..plan import store as plan_store
@@ -222,9 +223,9 @@ class Aggregators:
         data = self.load()
         data[project] = {"session": session, "profile": profile, "started_at": int(time.time())}
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(self.path)
+        with atomic.scratch(self.path) as tmp:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            atomic.replace(tmp, self.path)
         return data[project]
 
 
