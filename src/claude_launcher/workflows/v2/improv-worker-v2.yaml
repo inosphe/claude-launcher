@@ -226,7 +226,9 @@ inputs:
     help: landing이면 첫 회차가 코딩 없이 착지 절차로만 돈다. 이미 커밋된 브랜치를 착지시킬 때 쓴다. 그 회차 뒤에는 일반 회차로 돌아간다
   # 회차의 성격(claunch-5h24e.1). work는 코드를 바꾸는 작업 회차, investigation은
   # 브랜치·커밋·착지 없이 조사하고 답을 기록하는 조사 회차다. auto면 worker-round의
-  # round-kind-choice가 목표 수립 뒤에 에이전트 판정으로 고른다. 정해진 성격은
+  # round-kind-choice가 목표 수립 뒤에 에이전트 판정으로 고른다 — 에이전트는
+  # user-delegation으로 그 결정을 사용자 질문(round-kind-ask)에 넘길 수 있다
+  # (claunch-5h24e.3). 정해진 성격은
   # data.round_kind에 남고, 회차 본문(batch 또는 investigation)이 그 값으로 갈린다.
   # round_reset: 둘째 회차부터 회차 시작 때 auto로 돌아간다 — 직전 회차 도중에
   # 사람이 바꾼 값은 유지된다(inputs.round_resets의 keep, docs 2.6).
@@ -237,7 +239,7 @@ inputs:
     choices: [auto, work, investigation]
     default: auto
     label: 회차 성격
-    help: work면 코드를 바꾸는 작업 회차, investigation이면 브랜치·커밋·착지 없이 조사하고 결과를 ANSWER 코멘트로 남기는 조사 회차, auto면 목표 수립 뒤 에이전트가 정한다. 둘째 회차부터는 회차 시작 때 auto로 돌아간다(직전 회차 도중에 바꾼 값은 유지). investigation이면 코딩 승인은 끄고 바꿀 수 없다
+    help: work면 코드를 바꾸는 작업 회차, investigation이면 브랜치·커밋·착지 없이 조사하고 결과를 ANSWER 코멘트로 남기는 조사 회차, auto면 목표 수립 뒤 에이전트가 정한다(에이전트가 사용자 질문으로 넘길 수도 있다). 둘째 회차부터는 회차 시작 때 auto로 돌아간다(직전 회차 도중에 바꾼 값은 유지). investigation이면 코딩 승인은 끄고 바꿀 수 없다
     group: 회차 성격
     set_by: [user]
     round_reset: auto
@@ -567,7 +569,8 @@ data:
             pr_url: null, pr_number: null, at: null, title: null}
   work_report: {}
   # 이 회차의 성격(claunch-5h24e.1): round-kind-set이 회차 시작에 work로 쓰고,
-  # full 회차의 round-kind가 시작 입력 round_mode(또는 auto일 때 에이전트 판정)로
+  # full 회차의 round-kind가 시작 입력 round_mode(또는 auto일 때 에이전트 판정,
+  # 에이전트가 위임하면 사용자 질문의 답)로
   # 덮어쓴다. kind가 investigation이면 회차 본문이 batch 대신 investigation이다.
   round_kind: {kind: work, reason: null, by: null}
   # 조사 회차의 결과(investigation 노드가 improv-investigation-v2 호출의 값을 보고한다).
@@ -5466,15 +5469,18 @@ procedures:
     description: >-
       이 회차의 성격을 data.round_kind에 쓴다(claunch-5h24e.1). kind는 work |
       investigation, by는 누가 정했는가(default 회차 시작의 기본값, input 시작 입력
-      round_mode, agent round-kind-choice의 판정 — 그 판정의 근거는 선택의 reason에 있다).
+      round_mode, agent round-kind-choice의 판정 — 그 판정의 근거는 선택의 reason에 있다,
+      user 에이전트가 user-delegation으로 넘긴 사용자 질문 round-kind-ask의 답).
+      reason은 사용자 답의 이유다(그 밖의 경우 null).
     params:
       kind: {type: str, default: work}
       by: {type: str, default: default}
+      reason: {type: str, default: null}
     returns:
       ok: {kind: str, reason: "str?", by: str}
     body:
       - return: ok
-        value: {kind: "$params.kind", reason: null, by: "$params.by"}
+        value: {kind: "$params.kind", reason: "$params.reason", by: "$params.by"}
 
   sim-idle:
     description: >-
@@ -7865,8 +7871,14 @@ procedures:
                             improv-investigation-v2를 부르고, 결과를 이슈에 `ANSWER:`
                             코멘트로 남긴 뒤 닫는다. 조사 결과 변경이 필요하면 후속 이슈를
                             만들고, 그 일은 다음 회차(또는 그 이슈를 잡는 세션)의 work다.
-                          reason에는 요청의 어느 말로 판정했는지 인용해 적는다. 사용자는
-                          run panel에서 round_mode를 work·investigation으로 고정할 수 있다.
+                          · **user-delegation** — 위 두 기준으로 갈리지 않거나(요청이 조사만으로
+                            끝날지 변경까지 갈지 사용자의 의도에 달렸다), 사용자가 회차 성격을
+                            직접 정하겠다고 했다. 사용자에게 work·investigation을 묻는 질문
+                            (round-kind-ask)이 대시보드에 열리고, 회차는 그 답을 기다린다.
+                            work로 정할 근거가 있으면 고르지 않는다 — 사용자를 세우는 비용이 든다.
+                          reason에는 요청의 어느 말로 판정했는지(user-delegation이면 무엇이
+                          갈리지 않는지) 인용해 적는다. 사용자는 run panel에서 round_mode를
+                          work·investigation으로 고정할 수 있다.
                         options:
                           work:
                             description: 변경을 내는 작업 회차 — 브랜치 준비, 일감 처리(work procedure 호출), 착지로 간다
@@ -7874,6 +7886,51 @@ procedures:
                           investigation:
                             description: 변경 없는 조사 회차 — investigation procedure를 부르고 ANSWER 코멘트로 마감한다
                             then: {call: round-kind-set, with: {kind: investigation, by: agent}, bind: round_kind}
+                          user-delegation:
+                            description: 회차 성격을 사용자에게 묻는다 — 질문의 답(work | investigation)으로 회차가 갈린다
+                            then:
+                              # 사용자 질문(claunch-5h24e.3). 선택지 이름은 cases의 키가
+                              # 정한다. reframe이 세 번이면(ask-user가 reframe으로 끝난다)
+                              # 판단이 서지 않은 것이므로 work다 — 위 기준과 같다.
+                              id: round-kind-ask
+                              call: ask-user
+                              with:
+                                nudge: |
+                                  이 질문은 사람의 답을 기다리고, 답이 올 때까지 회차가 멈춘다.
+                                  질문 brief를 쓴 뒤 턴을 끝내기 전에 MCP `flow_nudge(message)`를
+                                  **한 번** 부른다. 메시지는 한두 줄로 이 회차를 work로 할지
+                                  investigation으로 할지 정해 달라는 것, 이슈 id, 답하는 명령
+                                  (`claunch cflow2 approve <instance> --option <선택지>`)을 담는다.
+                                  답이 오지 않으면 다시 부르지 않는다.
+                                topic: |
+                                  이 회차(회차 이슈는 intake-issue의 보고)를 어느 성격으로 진행할지
+                                  사용자가 정한다. 에이전트가 round-kind-choice에서 판정을
+                                  사용자에게 넘겼다 — 넘긴 이유는 그 선택의 reason이다.
+                                  work: 코드·문서·설정을 바꾸는 작업 회차. 브랜치를 만들고
+                                        일감 처리(improv-work-v2 호출)와 착지로 간다.
+                                  investigation: 브랜치·커밋·착지 없이 조사하고 답을 이슈에
+                                        `ANSWER:` 코멘트로 남긴 뒤 닫는 조사 회차
+                                        (improv-investigation-v2 호출). 조사 결과 변경이
+                                        필요하면 후속 이슈가 생기고 그 일은 다음 회차의 work다.
+                                  각 선택지의 위험·결과는 요청과 이슈 본문에서 확인한 사실로
+                                  쓴다. 권장안은 요청이 변경을 기대하는지로 고른다.
+                                context: |
+                                  intake·prior-context·intake-issue의 보고, 회차 이슈의 본문과 코멘트
+                                  (`claunch beads show <회차 이슈> --json`), 오프닝 태스크와 사용자의 말.
+                              cases:
+                                work:
+                                  call: round-kind-set
+                                  with: {kind: work, by: user, reason: "$result['ask-pose'].value.reason"}
+                                  bind: round_kind
+                                investigation:
+                                  call: round-kind-set
+                                  with: {kind: investigation, by: user, reason: "$result['ask-pose'].value.reason"}
+                                  bind: round_kind
+                              on:
+                                reframe:
+                                  call: round-kind-set
+                                  with: {kind: work, by: user, reason: "$result['ask-pose'].value.reason"}
+                                  bind: round_kind
               # 조사 회차에는 작업 위치·브랜치·착지 매체·코딩 전 시뮬레이션이 없다.
               - id: work-setup
                 cond:

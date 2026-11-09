@@ -28,7 +28,11 @@ END_SITES = ("settle/end-decision.call", "settle/release-decision.call")
 # the 60-second plan gate asks pause/skip/reject with a five-minute deadline, the
 # same shape as end-decision, so it raises itself on the dashboard the same way.
 CLOSURE_SITE = "settle/closure-choice.call"
-NUDGING_SITES = END_SITES + (CLOSURE_SITE,)
+# claunch-5h24e.3: the round-kind question an agent hands to the user
+# (round-kind-choice's user-delegation) stops the round before any work, so it
+# raises itself the same way.
+ROUND_KIND_SITE = "round/round-kind-ask.call"
+NUDGING_SITES = END_SITES + (CLOSURE_SITE, ROUND_KIND_SITE)
 
 
 def _chart():

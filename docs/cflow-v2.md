@@ -2518,7 +2518,10 @@ improv-worker-v2는 회차의 작업 본체를 동적 호출로 부른다. 호�
 - 어느 쪽을 부르는지는 회차 성격 `data.round_kind.kind`다. worker-round가 회차
   시작에 work로 쓰고, full 회차의 `round-kind`가 시작 입력 `round_mode`
   (auto | work | investigation, 2.6 「회차 리셋과 잠금」)로 덮어쓴다. auto면 에이전트의
-  `round-kind-choice`가 고른다. investigation이면 회차 본문(`round-body`)이 batch
+  `round-kind-choice`가 고른다. 에이전트가 세 번째 선택지 `user-delegation`을 고르면
+  사용자 질문 `round-kind-ask`(ask-user, 선택지 work·investigation, 대시보드 알림)가
+  열리고 그 답이 회차 성격이 된다(`by: user`, `reason`은 답의 이유, claunch-5h24e.3).
+  세 번 reframe으로 답하면 work다. investigation이면 회차 본문(`round-body`)이 batch
   (일감 루프·착지) 대신 `investigation` 하나이고, 작업 위치·브랜치·착지 매체·코딩 전
   시뮬레이션(`work-setup`)도 건너뛴다. 이슈는 wrapup이 조건부 규칙
   `investigation-round`에 따라 `answered (investigation round)` 사유로 닫는다.
