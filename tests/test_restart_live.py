@@ -329,3 +329,102 @@ def test_host_code_stale_reads_the_check():
         raise OSError("down")
 
     assert restart_live.host_code_stale(boom) is None
+
+
+# -- waiting for running sweep jobs (claunch-tafim) -------------------------
+
+
+def _jobs(value):
+    return lambda repo: value
+
+
+def test_sweep_idle_probe_exit_codes(capsys):
+    assert restart_live.main(["--sweep-idle"], jobs=_jobs([])) == 0
+    assert restart_live.main(["--sweep-idle"], jobs=_jobs(["j1"])) == 1
+    assert "j1" in capsys.readouterr().out
+    assert restart_live.main(["--sweep-idle"], jobs=_jobs(None)) == 2
+
+
+def test_sweep_idle_probe_restarts_nothing(verdict, restarts):
+    verdict(deploy_check.NOT_RESTARTED)
+    calls, run = restarts
+    restart_live.main(["--sweep-idle"], run=run, jobs=_jobs([]))
+    assert calls == []
+
+
+def test_the_limit_covers_one_full_sweep():
+    """Round 41 measured 969.8 s and 1108.4 s for a full sweep."""
+    assert restart_live.SWEEP_WAIT_LIMIT > 1108.4
+
+
+def test_running_jobs_read_from_the_queue_status(monkeypatch):
+    import json
+    import types
+
+    monkeypatch.setattr(restart_live.shutil, "which", lambda name: "/fake/claunch")
+    doc = {"jobs": [{"id": "a", "status": "running"}, {"id": "b", "status": "queued"},
+                    {"id": "c", "status": "passed"}], "pauses": []}
+    seen = {}
+
+    def run(argv, **kw):
+        seen["argv"] = argv
+        return types.SimpleNamespace(stdout=json.dumps(doc))
+
+    assert restart_live.running_sweep_jobs(Path("r"), run=run) == ["a"]
+    assert seen["argv"] == ["/fake/claunch", "delayed-sweep", "status", "--repo", "r"]
+
+
+def test_an_unreadable_queue_does_not_block_the_restart(monkeypatch):
+    monkeypatch.setattr(restart_live.shutil, "which", lambda name: "/fake/claunch")
+
+    def boom(argv, **kw):
+        raise OSError("no queue")
+
+    assert restart_live.running_sweep_jobs(Path("."), run=boom) is None
+    monkeypatch.setattr(restart_live.shutil, "which", lambda name: None)
+    assert restart_live.running_sweep_jobs(Path(".")) is None
+
+
+def test_a_running_job_is_named_on_the_gate_card(verdict, restarts):
+    verdict(deploy_check.NOT_RESTARTED)
+    calls, run = restarts
+    assert restart_live.main([], run=run, jobs=_jobs(["abb6d803"])) == 0
+    reason = calls[0][calls[0].index("--reason") + 1]
+    assert "abb6d803" in reason and "interrupts" in reason
+
+
+def test_an_idle_or_unreadable_queue_leaves_the_card_unchanged(verdict, restarts):
+    verdict(deploy_check.NOT_RESTARTED)
+    calls, run = restarts
+    for value in ([], None):
+        calls.clear()
+        restart_live.main([], run=run, jobs=_jobs(value))
+        assert "WARNING" not in calls[0][calls[0].index("--reason") + 1]
+
+
+def _leader_nodes():
+    import yaml
+
+    wf = TOOLS.parent / "src/claude_launcher/workflows/v2/improv-leader-v2.yaml"
+    return yaml.safe_load(wf.read_text(encoding="utf-8"))
+
+
+def test_the_leader_waits_for_idle_sweeps_before_reflect():
+    """claunch-tafim: the wait is a workflow node placed before ``reflect``, with
+    the probe above, the limit above, and a timeout that goes on to the gate."""
+    doc = _leader_nodes()
+    retry = doc["procedures"]["reflect-live"]["body"]["cond"][0]["then"][0]["try"]["retry"]["do"]["seq"]
+    ids = [n.get("id") if isinstance(n, dict) else n for n in retry]
+    assert ids.index("sweep-idle") < ids.index("deployed-wait")
+    node = next(n for n in retry if isinstance(n, dict) and n.get("id") == "sweep-idle")
+    assert "restart_live.py --sweep-idle" in node["wait"]["probe"]
+    assert node["wait"]["seconds"] == restart_live.SWEEP_WAIT_LIMIT
+    handlers = node.get("on", node.get(True))  # PyYAML (YAML 1.1) reads a bare `on` as True
+    assert handlers["timeout"] == [] and handlers["undecidable"] == []
+
+
+def test_the_reflect_restart_timeout_stays_within_the_model_cap():
+    """The wait cannot live in the script: ``restart.timeout`` is capped at 900 s
+    and a full sweep takes longer."""
+    timeout = _leader_nodes()["nodes"]["reflect"]["restart"]["timeout"]
+    assert timeout <= 900 < restart_live.SWEEP_WAIT_LIMIT

@@ -66,6 +66,7 @@ README, "Who may restart or stop the daemon").
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 import sys
@@ -159,11 +160,52 @@ def _unserved(repo: Path, branch: str, daemon_json: Optional[Path]) -> list:
     return [line for line in out.splitlines() if line.strip()]
 
 
-def restart_reason(verdict: int, unserved: list, host_changed: Optional[list] = None) -> str:
+#: How long the workflow's ``sweep-idle`` wait (improv-leader-v2, before
+#: ``reflect``) polls for running sweep jobs before it lets the restart go to
+#: the approval gate anyway (claunch-tafim). It lives in the workflow because
+#: ``reflect``'s ``restart.timeout`` is capped at 900 s by the cflow model and
+#: a full sweep measured 969.8 s and 1108.4 s in round 41. 1500 s covers one
+#: run with ~35% headroom. Past it the gate card names the job a restart
+#: interrupts, and the person deciding the card is the one who is asked.
+SWEEP_WAIT_LIMIT = 1500
+
+#: ``--sweep-idle`` exit codes, the probe protocol of a workflow ``wait``.
+SWEEP_IDLE, SWEEP_BUSY, SWEEP_UNKNOWN = 0, 1, 2
+
+
+def running_sweep_jobs(repo: Path, run=subprocess.run) -> Optional[list]:
+    """Ids of this repository's delayed-sweep jobs in status ``running``.
+    The pause job counts: a restart interrupts it as it does any other, and
+    an interrupted pause job gets another attempt, which lengthens the
+    pause. None when the queue cannot be read (no ``claunch``, bad output);
+    the caller then restarts as before."""
+    exe = shutil.which("claunch")
+    if exe is None:
+        return None
+    try:
+        proc = run(
+            [exe, "delayed-sweep", "status", "--repo", str(repo)],
+            capture_output=True, text=True, timeout=60,
+        )
+        doc = json.loads(proc.stdout)
+        return [j["id"] for j in doc["jobs"] if j.get("status") == "running"]
+    except Exception:  # noqa: BLE001 - best effort; an unreadable queue must not block
+        return None
+
+
+def restart_reason(
+    verdict: int, unserved: list, host_changed: Optional[list] = None,
+    sweeping: Optional[list] = None,
+) -> str:
     """What the approval card shows: why this restart is needed, and what
     it does with the PTY host (``host_changed``: :func:`host_code_stale`, or
     :func:`host_code_changed` when the daemon cannot answer)."""
     lines = [_RESTARTING_BECAUSE[verdict]]
+    if sweeping:
+        lines.append(
+            f"WARNING: sweep job(s) {', '.join(sweeping)} are running; this "
+            f"restart interrupts them (attempts +1)"
+        )
     if host_changed:
         lines.append(
             f"with the PTY host: its code changed ({', '.join(host_changed[:5])}"
@@ -192,7 +234,9 @@ def _restart_command(reason: str = "", *, with_pty_host: bool = False) -> list:
     return command
 
 
-def main(argv: Optional[list] = None, *, run=subprocess.call, check=None) -> int:
+def main(argv: Optional[list] = None, *, run=subprocess.call, check=None,
+         jobs=None) -> int:
+    jobs = jobs or running_sweep_jobs
     ap = argparse.ArgumentParser(
         prog="restart_live",
         description="restart the live daemon if it is serving older code than <branch>",
@@ -202,10 +246,26 @@ def main(argv: Optional[list] = None, *, run=subprocess.call, check=None) -> int
     ap.add_argument("--daemon-json", type=Path, default=None)
     ap.add_argument("--allow-dirty", default=None, metavar="PATHS|sha1:HEX")
     ap.add_argument(
+        "--sweep-idle", action="store_true",
+        help="probe only: exit 0 when no sweep job of --repo is running, 1 when "
+             "one is, 2 when the queue cannot be read; restarts nothing",
+    )
+    ap.add_argument(
         "--dry-run", action="store_true",
         help="say what would happen and exit 0 without restarting anything",
     )
     args = ap.parse_args(argv)
+
+    if args.sweep_idle:
+        running = jobs(args.repo)
+        if running is None:
+            print("cannot read the sweep queue", file=sys.stderr)
+            return SWEEP_UNKNOWN
+        if running:
+            print(f"sweep job(s) running: {', '.join(running)}")
+            return SWEEP_BUSY
+        print("no sweep job is running")
+        return SWEEP_IDLE
 
     check_argv = ["--repo", str(args.repo), "--branch", args.branch]
     if args.daemon_json is not None:
@@ -220,8 +280,10 @@ def main(argv: Optional[list] = None, *, run=subprocess.call, check=None) -> int
     host_changed = host_code_stale(check)
     if host_changed is None:
         host_changed = host_code_changed(args.repo, args.branch, args.daemon_json)
+    sweeping = [] if args.dry_run else (jobs(args.repo) or [])
     reason = restart_reason(
         verdict, _unserved(args.repo, args.branch, args.daemon_json), host_changed,
+        sweeping,
     )
     print(reason, file=sys.stderr)
     with_host = bool(host_changed)
