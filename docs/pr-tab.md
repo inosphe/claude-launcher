@@ -37,6 +37,35 @@
    forge를 기다리는 일은 없고, 테스트나 CLI가 목록을 읽는다고 `gh`가 뜨지도
    않는다.
 
+### 1.2 행의 상태 — `data.landing.status`
+
+행의 상태 칩은 기록의 `status`에서 나온다. 값이 없으면 화면은 그 행을 `recorded`로
+그린다(`static/pr-page.js`의 `prState()`). 런이 끝난 세션의 행이 `recorded`로 보이던
+문제가 `claunch-ijkge.4.1.1`이다.
+
+| 값 | 쓰는 자리 | 행에 보이는 것 |
+|---|---|---|
+| `open` | `pr-publish` — PR을 열거나 같은 브랜치의 열린 PR을 갱신한 직후 | `open` 칩 |
+| `merged` | `confirm-landed`를 지나는 다섯 착지 경로 각각이 바로 뒤에 부르는 `landing-status` | `merged` 칩 |
+| `closed` | 이 워크플로는 쓰지 않는다. PR 위저드 기록이나 `prs` 컬렉션 기록이 실어 온 값 | `closed` 칩 |
+| `null` | 로컬 착지(`local-landing`) — PR이 없으므로 행도 서지 않는다 | 행 없음 |
+| 없음(키 부재) | 이 값을 쓰기 전에 끝난 런 | `recorded` 칩 |
+
+상태는 날짜·제목과 같은 착지 기록(`data.landing`)에 있다. 세션 상태 파일의 마지막
+`data.landing`을 읽는 경로(`session_prs.for_session`)가 그대로 행이 되므로, 런이
+끝난 뒤에도 값이 남는다. `prs` 컬렉션은 다른 수명을 쓴다 — `lifecycle: {reset_at:
+[finish], drop: settled}`이라 런이 끝나는 자리에서 정산된 항목이 빠진다. 그래서
+컬렉션 대신 착지 기록에 값을 둔다.
+
+`status`를 value 맵에서 한 키만 바꿀 수는 없다. `bind`는 `data.landing` 자체를
+반환값으로 교체하므로(병합 함수가 없다), 절차 `landing-status`가 기존 필드를 모두
+다시 싣고 `status`만 인자 값으로 바꾼다. `landing-medium`·`pr-or-local`·
+`local-landing`의 `returns`에는 `status`를 넣지 않는다 — 선택 필드를 선언하면
+엔진이 그 자리에 `None`을 실어, 상태를 쓰지 않는 경로가 빈 값을 쓰게 된다.
+
+`closed`는 이 워크플로의 어떤 단계도 만들지 않는다. PR 모음의 watch는 MERGED만
+재고(`gh pr view … = MERGED`), 착지 확인도 머지 여부만 본다.
+
 ## 2. 브라우저는 forge에 닿지 않는다
 
 PR 탭은 릴레이 터널(`https://relay.inosphe.work/t/<backend>/`) 아래에서도 열린다.
