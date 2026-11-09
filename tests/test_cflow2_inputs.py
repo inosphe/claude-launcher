@@ -39,7 +39,7 @@ def test_schema_lands_in_meta():
     assert sch["goal"] == {"type": "text", "label": "목표", "help": "", "required": True,
                            "default": None, "choices": None, "placeholder": "",
                            "precheck": None, "set_by": [], "options": None,
-                           "group": None, "wide": False}
+                           "group": None, "wide": False, "round_reset": None, "lock": None}
     assert sch["rounds"]["default"] == 3 and sch["mode"]["choices"] == ["full", "quick"]
     assert C("nodes: {a: {prompt: a}}\nbody: a\n").meta["inputs"] == {}
 

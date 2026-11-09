@@ -66,6 +66,21 @@ An input declared ``set_by: [user]`` may be changed by a person at any time
 it may be a ``bool``. :func:`settle` checks either write the way
 :func:`normalize` checks a start.
 
+Two declaration keys tie an input's value to the run's course:
+
+- ``round_reset: <value>`` -- when a ``rounds: true`` loop starts its second
+  or later iteration, the runtime writes this value into the input
+  (journal ``input_set`` with ``by: round-reset``). An input a person wrote
+  during the round that just ended keeps that write (:func:`round_resets`'s
+  ``keep``): a value chosen for the next round is not lost at its start.
+- ``lock: {by, in, value}`` -- while input ``by`` holds one of the values in
+  ``in``, this input is read-only and holds ``value``. :func:`normalize`
+  forces it at start, :func:`settle` refuses a write to it, and a write of
+  ``by`` that makes the lock hold also writes ``value`` into it
+  (:func:`forced`). When ``by`` leaves ``in`` the input keeps the forced
+  value until somebody changes it. ``by`` may not be locked itself.
+  :func:`view` hands the lock to forms, which draw the input disabled.
+
 Probes are shell commands a person typed. They run as written; no run value
 is ever substituted into them (the same rule as ``verify``).
 
@@ -103,7 +118,10 @@ LIST_TYPES = (T_LIST, T_INVARIANTS, T_ACCEPTANCE)
 CHECK_TYPES = (T_INVARIANTS, T_ACCEPTANCE)
 
 KEYS = ("type", "label", "help", "required", "default", "choices", "placeholder", "precheck",
-        "set_by", "options", "group", "wide")
+        "set_by", "options", "group", "wide", "round_reset", "lock")
+#: Keys of ``lock:`` (module doc): the input whose value locks this one, the
+#: values of it that lock, and the value this input is held at meanwhile.
+LOCK_KEYS = ("by", "in", "value")
 #: What ``options.from`` may name (the module docstring): the lists a host's
 #: catalog answers.
 OPT_PROFILES = "profiles"
@@ -252,13 +270,27 @@ def schema(raw: Any) -> Dict[str, Dict[str, Any]]:
             "options": options,
             "group": group,
             "wide": wide,
+            "round_reset": None,
+            "lock": None,
         }
         if decl.get("default") is not None:
             value, err = _coerce(entry, decl["default"], strict=True)
             if err:
                 raise InputsError(f"input {name!r}: default {decl['default']!r} {err}")
             entry["default"] = value
+        if decl.get("round_reset") is not None:
+            if typ in CHECK_TYPES:
+                raise InputsError(f"input {name!r}: round_reset does not apply to type {typ}")
+            value, err = _coerce(entry, decl["round_reset"], strict=True)
+            if err:
+                raise InputsError(f"input {name!r}: round_reset {decl['round_reset']!r} {err}")
+            entry["round_reset"] = value
         out[name] = entry
+        if decl.get("lock") is not None:
+            entry["lock"] = decl["lock"]  # checked below, once every input is known
+    for name, entry in out.items():
+        if entry.get("lock") is not None:
+            entry["lock"] = _lock_decl(name, entry, entry["lock"], out)
     for name, entry in out.items():
         parent = (entry.get("options") or {}).get("of")
         if parent is None:
@@ -270,6 +302,85 @@ def schema(raw: Any) -> Dict[str, Dict[str, Any]]:
         if ((pdecl.get("options") or {}).get("from")) != OPT_PROFILES:
             raise InputsError(f"input {name!r}: options.of names {parent!r}, which is not an "
                               f"input with options from {OPT_PROFILES}")
+    return out
+
+
+def _lock_decl(name: str, entry: Dict[str, Any], raw: Any,
+               decls: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """``lock:`` checked: ``{by, in, value}``. ``by`` names another declared
+    input that is not itself locked (no chains), ``in`` lists values of it
+    (each checked against its type), ``value`` is a value of this input."""
+    if not isinstance(raw, dict):
+        raise InputsError(f"input {name!r}: lock must be a mapping (by, in, value)")
+    unknown = [k for k in raw if k not in LOCK_KEYS]
+    if unknown:
+        raise InputsError(f"input {name!r}: unknown lock key {unknown[0]!r} "
+                          f"(allowed: {', '.join(LOCK_KEYS)})")
+    if entry["type"] in CHECK_TYPES:
+        raise InputsError(f"input {name!r}: lock does not apply to type {entry['type']}")
+    by = raw.get("by")
+    if not isinstance(by, str) or by not in decls:
+        raise InputsError(f"input {name!r}: lock.by must name a declared input")
+    if by == name:
+        raise InputsError(f"input {name!r}: lock.by names the input itself")
+    if (decls[by].get("lock")) is not None:
+        raise InputsError(f"input {name!r}: lock.by names {by!r}, which is locked itself")
+    when = raw.get("in")
+    if not isinstance(when, list) or not when:
+        raise InputsError(f"input {name!r}: lock.in must be a non-empty list of values of {by!r}")
+    held = []
+    for v in when:
+        got, err = _coerce(decls[by], v, strict=True)
+        if err:
+            raise InputsError(f"input {name!r}: lock.in value {v!r} of {by!r} {err}")
+        held.append(got)
+    if "value" not in raw:
+        raise InputsError(f"input {name!r}: lock needs the value the input is held at")
+    if raw["value"] is None:
+        value = _empty(entry)
+    else:
+        value, err = _coerce(entry, raw["value"], strict=True)
+        if err:
+            raise InputsError(f"input {name!r}: lock.value {raw['value']!r} {err}")
+    return {"by": by, "in": held, "value": value}
+
+
+def lock_of(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any],
+            name: str) -> Optional[Dict[str, Any]]:
+    """Input ``name``'s ``lock`` when it holds for ``values`` (its ``by``
+    input holds one of ``in``), else ``None``."""
+    lock = ((schema_ or {}).get(name) or {}).get("lock")
+    if not lock:
+        return None
+    return lock if (values or {}).get(lock["by"]) in lock["in"] else None
+
+
+def forced(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any]) -> Dict[str, Any]:
+    """name -> value for every input whose ``lock`` holds for ``values`` and
+    whose value differs from the one the lock holds it at: what a write of
+    the ``by`` input (or a start) must also write."""
+    out: Dict[str, Any] = {}
+    for name in schema_ or {}:
+        lock = lock_of(schema_, values, name)
+        if lock is not None and (values or {}).get(name) != lock["value"]:
+            out[name] = copy.deepcopy(lock["value"])
+    return out
+
+
+def round_resets(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any],
+                 keep: Optional[List[str]] = None) -> Dict[str, Any]:
+    """name -> value for every input declaring ``round_reset`` whose value
+    differs from it, skipping the names in ``keep`` (inputs a person wrote
+    during the round that just ended -- their write carries to the next
+    round). What the runtime writes when a ``rounds: true`` loop starts its
+    second or later iteration. Locks are applied on top
+    (:func:`forced`) by the caller."""
+    out: Dict[str, Any] = {}
+    for name, decl in (schema_ or {}).items():
+        if decl.get("round_reset") is None or name in (keep or []):
+            continue
+        if (values or {}).get(name) != decl["round_reset"]:
+            out[name] = copy.deepcopy(decl["round_reset"])
     return out
 
 
@@ -660,6 +771,9 @@ def normalize(schema_: Dict[str, Dict[str, Any]], raw: Optional[Dict[str, Any]],
             errors[name] = f"{decl['label']} is required"
             continue
         values[name] = value
+    for name, value in forced(schema_, values).items():
+        if name in values:
+            values[name] = value
     for name, err in option_errors(schema_, values, catalog).items():
         errors.setdefault(name, err)
         values.pop(name, None)
@@ -711,6 +825,11 @@ def settle(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any], name: str
         raise InputsError(f"input {name!r} is fixed when the run starts; its declaration has "
                           f"no set_by: [{setter}]")
     current = (values or {}).get(name)
+    lock = lock_of(schema_, values, name)
+    if lock is not None:
+        raise InputsError(f"{decl['label']} is read-only while {lock['by']} is "
+                          f"{(values or {}).get(lock['by'])}; it holds "
+                          f"{json.dumps(lock['value'], ensure_ascii=False)}")
     if setter == SETTER_USER:
         if _is_empty(raw) and decl["type"] != T_BOOL:
             if decl.get("required"):
@@ -738,6 +857,7 @@ def settle(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any], name: str
         if _is_empty(value):
             raise InputsError(f"input {name!r}: an empty value writes nothing")
     merged = {**(values or {}), name: value}
+    merged.update(forced(schema_, merged))
     if catalog is not None:
         err = _option_error(schema_, merged, name, catalog)
         if err:
@@ -838,7 +958,8 @@ def view(schema_: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 __all__ = ("TYPES", "InputsError", "schema", "constraints", "violations", "normalize", "check",
-           "settle", "apply", "view", "option_items", "option_errors", "option_lists")
+           "settle", "apply", "view", "option_items", "option_errors", "option_lists",
+           "lock_of", "forced", "round_resets")
 
 
 # --------------------------------------------------------------------------- #

@@ -1010,6 +1010,8 @@ def _loop_iterate(r: Run, iid: str) -> None:
         return
     frame["iter"] += 1
     frame["phase"] = "body"
+    if node.get("rounds") is True and frame["iter"] >= 2:
+        _round_reset_inputs(r, int(frame["iter"]) - int(frame.get("base") or 0))
     env: Dict[str, Any] = {}
     if node.get("mode") == ir.LOOP_FOREACH:
         env = _item_env(node, frame["items"][frame["iter"] - 1])
@@ -1018,6 +1020,39 @@ def _loop_iterate(r: Run, iid: str) -> None:
         env["vars"]["attempt"] = frame["iter"]
         env["prev"] = frame.get("last")
     _enter_child(r, iid, node.get("child"), "body", env)
+
+
+#: ``by`` of the ``input_set`` a round's start writes (docs/cflow-v2.md 2.6).
+BY_ROUND_RESET = "round-reset"
+#: ``by`` of the ``input_set`` a lock writes into the input it holds.
+BY_LOCK = "lock"
+
+
+def _round_reset_inputs(r: Run, new_round: int) -> None:
+    """Write the ``round_reset`` values of the start inputs as a ``rounds:
+    true`` loop starts round ``new_round`` (>= 2), and the values the inputs'
+    locks then hold. An input a person wrote during the round that just
+    ended (``state.input_writes``) keeps that write."""
+    from . import inputs as inputs_mod
+
+    decls = (r.chart.meta or {}).get("inputs") or {}
+    if not any(d.get("round_reset") is not None for d in decls.values()):
+        return
+    data = r.state.setdefault("data", {})
+    current = dict(data.get("inputs") or {})
+    writes = r.state.get("input_writes") or {}
+    keep = [n for n, rnd in writes.items() if rnd == new_round - 1]
+    resets = inputs_mod.round_resets(decls, current, keep)
+    if not resets:
+        return
+    merged = {**current, **resets}
+    locks = inputs_mod.forced(decls, merged)
+    merged.update(locks)
+    for name, value in list(resets.items()) + list(locks.items()):
+        r.emit("input_set", name=name, value=value,
+               by=BY_LOCK if name in locks else BY_ROUND_RESET, round=new_round)
+        r.events[-1]["was"] = current.get(name)
+    data["inputs"] = merged
 
 
 def _foreach_par_start(r: Run, iid: str) -> None:
@@ -4599,10 +4634,21 @@ def set_input(name: str, value: Any, *, session: str = "", caller: str = CALLER_
         was = current.get(name)
         before = copy.deepcopy(data)
         current[name] = got
+        # inputs whose lock the write makes hold take the value it holds them at
+        locks = inputs_mod.forced(meta.get("inputs") or {}, current)
+        current.update(locks)
         data["inputs"] = current
         by = CALLER_USER if person else (session or "unmanaged")
         r.emit("input_set", name=name, value=got, by=by)
         r.events[-1]["was"] = was  # kept when empty: what the write replaced
+        for lname, lvalue in locks.items():
+            r.emit("input_set", name=lname, value=lvalue, by=BY_LOCK)
+            r.events[-1]["was"] = before.get("inputs", {}).get(lname)
+        if person:
+            # the round of a person's write: a round_reset input keeps it
+            # into the next round (_round_reset_inputs)
+            rnd = current_round(r.state, r.chart)
+            r.state.setdefault("input_writes", {})[name] = rnd if rnd is not None else 1
         # what the change turns on or off and which open tasks read it
         # (claunch-cetzf.1); the nudge carries it as a block
         open_tasks = [(iid, inst["node"]) for iid, inst in r.inst.items()
