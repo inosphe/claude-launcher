@@ -430,22 +430,37 @@ def _first_typed_char(data: bytes) -> str:
     return ""
 
 
-def _frame_can_leave_bash_mode(data: bytes, *, in_paste: bool = False) -> bool:
-    """Whether ``data`` presses a key that ends bash mode on an empty line.
+def _frame_ends_bash_mode(
+    data: bytes, *, chars: int, in_paste: bool = False
+) -> bool:
+    """Whether ``data`` presses a key that ends bash mode, in frame order.
 
-    Two of them, and they end it in different ways: a submit (a CR or LF
-    outside a bracketed paste and not preceded by a backslash, the other
-    spelling of a line break *inside* a draft) runs the line and the mode
-    goes with it, and a backspace in the emptied query is the key that leaves
-    the mode without running anything. Neither the character count nor the
-    open-draft state can answer this: ``C-u`` and ``C-c`` empty the line as
-    well and leave the mode on, which is exactly why the mode needs a flag of
-    its own (claunch-n8tji.1).
+    Two keys end it, and both of them are judged against the composer *at the
+    moment they arrive*, not against the count the frame leaves behind: a
+    submit (a CR or LF outside a bracketed paste, not preceded by a backslash
+    — the other spelling of a line break *inside* a draft) runs the line and
+    the mode goes with it, and a backspace in an **already empty** query is
+    the key that leaves the mode without running anything. ``chars`` is the
+    composer's count before the frame; it moves through the frame the same
+    way :func:`draft_edit_from_bytes` moves it.
 
-    Delete forward is left out on purpose. It removes a character the same
-    way, but on an empty line it does nothing at all — including nothing to
-    the mode — and answering "left" for it would send the next message into
-    the shell.
+    Order is the whole point: a frame that types a character and erases it
+    again (``b"l\\x7f"``) leaves an empty, still-shell composer — its
+    backspace deleted a character, which is not the same key as a backspace
+    on nothing — so a net count of zero must not end the mode (s1249-rev's
+    review of claunch-n8tji.1). Neither the count nor the open-draft state
+    can answer this on their own: ``C-u`` and ``C-c`` empty the line as well
+    and leave the mode on, which is why the mode needs a flag of its own.
+
+    Delete forward is deliberately not an exit. It removes a character the
+    same way a backspace does, but on an empty line it does nothing at all —
+    including nothing to the mode — and answering "left" for it would send
+    the next message into the shell.
+
+    Multi-byte characters are counted per byte here, which overstates the
+    length of a line. That error only ever keeps the mode on — the direction
+    that sends one harmless backspace instead of typing a message into a
+    shell — so it is left alone rather than re-deriving the decoder.
     """
     for kind, i, j in _input_tokens(data):
         if kind == "seq":
@@ -454,13 +469,36 @@ def _frame_can_leave_bash_mode(data: bytes, *, in_paste: bool = False) -> bool:
                 in_paste = True
             elif seq == b"\x1b[201~":
                 in_paste = False
+            elif seq == b"\x1b[3~" and not in_paste and chars > 0:
+                chars -= 1  # Delete forward: a character less, no exit
+            elif j - i == 2 and data[i + 1] in (0x0D, 0x0A) and not in_paste:
+                chars += 1  # Alt/Shift-Enter: a line break *inside* the draft
             continue
-        if kind != "byte" or in_paste:
+        if kind != "byte":
             continue
-        if data[i] in (0x08, 0x7F):
-            return True
-        if data[i] in (0x0D, 0x0A) and not (i and data[i - 1] == 0x5C):
-            return True
+        b = data[i]
+        if in_paste:
+            # Inside a bracketed paste every byte is text, not a key: it
+            # lengthens the line and nothing else.
+            if b >= 0x20 or b in (0x0D, 0x0A):
+                chars += 1
+            continue
+        if b in (0x0D, 0x0A):
+            if i and data[i - 1] == 0x5C:
+                chars += 1  # the backslash spelling of the same line break
+            elif chars > 0:
+                return True  # the line is submitted, and the mode with it
+            # A submit on an empty query runs nothing and leaves the mode
+            # where it was; treating it as an exit would type the next
+            # message into the shell.
+        elif b in (0x03, 0x15):  # C-c, C-u — the line is gone, the mode is not
+            chars = 0
+        elif b in (0x08, 0x7F):
+            if chars == 0:
+                return True  # the key that leaves the mode
+            chars -= 1
+        elif b >= 0x20:
+            chars += 1
     return False
 
 
@@ -2373,8 +2411,10 @@ class Session:
                 self._draft_uncommitted = True
             self._draft_open = True
         if data:
+            carried_paste = self._carried_paste(now)
+            chars_before = int(getattr(self, "_draft_chars", 0) or 0)
             delta, cleared, paste = draft_edit_from_bytes(
-                data, in_paste=self._carried_paste(now)
+                data, in_paste=carried_paste
             )
             self._input_paste = paste
             self._input_paste_at = now if paste else 0.0
@@ -2425,12 +2465,15 @@ class Session:
             # (claunch-n8tji, claunch-n8tji.1). A line that holds text is in
             # the mode exactly when the character that opened it was ``!``;
             # with the line empty only the two keys that really end the mode
-            # say so — see :func:`_frame_can_leave_bash_mode`. Errs toward
-            # "still on": that costs one backspace in an empty composer,
-            # while the other error runs a message as a shell script.
+            # say so, judged in the order the frame pressed them — see
+            # :func:`_frame_ends_bash_mode`. Errs toward "still on": that
+            # costs one backspace in an empty composer, while the other
+            # error runs a message as a shell script.
             if getattr(self, "_draft_chars", 0) > 0:
                 self._bash_mode = getattr(self, "_draft_head", "") == "!"
-            elif _frame_can_leave_bash_mode(data):
+            elif _frame_ends_bash_mode(
+                data, chars=chars_before, in_paste=carried_paste
+            ):
                 self._bash_mode = False
         if data or composing:
             # claunch-m2v4w: a held draft is diagnosed from this line after

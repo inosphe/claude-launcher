@@ -713,6 +713,11 @@ def test_submitting_or_erasing_the_line_leaves_bash_mode():
     assert s._bash_mode is False, "a submitted shell command left the mode"
 
     s.note_human_input(at_terminal=True, data=b"!")
+    # The first backspace deletes the line's only character; the mode is
+    # still on and the query is empty only after it. The second one lands on
+    # that empty query and is the key that leaves the mode.
+    s.note_human_input(at_terminal=True, data=b"\x7f")
+    assert s._bash_mode is True, "deleting a character is not the exit key"
     s.note_human_input(at_terminal=True, data=b"\x7f")
     assert s._bash_mode is False, "the exit key was pressed"
 
@@ -731,6 +736,56 @@ def test_delete_forward_on_an_empty_shell_line_does_not_end_the_mode():
 
     s.note_human_input(at_terminal=True, data=b"\x7f")
     assert s._bash_mode is False
+
+
+def test_a_frame_that_types_then_erases_leaves_the_mode_on(monkeypatch):
+    """Order inside one keystroke frame is the whole judgement.
+
+    ``b"l\\x7f"`` ends with an empty composer, but its backspace deleted a
+    character — that is not the key that leaves bash mode, which only works
+    on an already empty query. Reading the frame's net count instead of its
+    order said "the mode ended" and the next message went into the shell
+    (s1249-rev's review of claunch-n8tji.1).
+    """
+    monkeypatch.setattr(session_mod, "TYPING_GUARD", 0.0)
+    monkeypatch.setattr(session_mod, "TYPING_HOLD_TIMEOUT", 0.05)
+    s, writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"!")
+    s.note_human_input(at_terminal=True, data=b"\x15")  # the human clears it
+    assert s._bash_mode is True
+
+    s.note_human_input(at_terminal=True, data=b"l\x7f")
+    assert s._draft_chars == 0
+    assert s._bash_mode is True, "deleting a character is not the exit key"
+
+    asyncio.run(s.send_keys(["do X"]))
+    assert writes == [b"\x7f", b"do X"]
+
+
+def test_a_pasted_line_erased_in_the_same_frame_leaves_the_mode_on():
+    """The same ordering, with a bracketed paste in front of it: the paste
+    fills the shell line, two backspaces empty it again, and the composer is
+    still a shell."""
+    s, _writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"!")
+    s.note_human_input(at_terminal=True, data=b"\x15")
+
+    s.note_human_input(
+        at_terminal=True, data=b"\x1b[200~ls\x1b[201~\x7f\x7f"
+    )
+    assert s._draft_chars == 0
+    assert s._bash_mode is True
+
+
+def test_a_submit_on_an_empty_shell_query_leaves_the_mode_on():
+    """Enter on an empty bash line runs nothing, so it ends nothing. Reading
+    it as an exit would type the next message into the shell."""
+    s, _writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"!")
+    s.note_human_input(at_terminal=True, data=b"\x15")
+
+    s.note_human_input(at_terminal=True, data=b"\r")
+    assert s._bash_mode is True
 
 
 def test_ordinary_lines_never_set_bash_mode():
