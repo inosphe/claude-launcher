@@ -1738,7 +1738,10 @@ MEDIUM_SCENARIOS = {
     "landing-ok": (False, [("remote-setup", "ok", _SETUP), ("pr-open", "ok", _PR)],
                    ["remote-setup", "pr-open", "after"],
                    {"landing": _LANDED,
-                    "published": {**_SETUP, "pr_url": "u", "pr_number": 7, "tip": "t"}}),
+                    # pr-publish stamps the status it knows at that moment
+                    # (claunch-ijkge.4.1.1): the PR is open, not merged yet.
+                    "published": {**_SETUP, "pr_url": "u", "pr_number": 7, "tip": "t",
+                                  "status": "open"}}),
     "landing-retry-ok": (False, [("remote-setup", "blocked", {"reason": "R1"}),
                                  ("answer", "retry", None), ("remote-setup", "ok", _SETUP),
                                  ("pr-open", "failed", {"reason": "F1"})],
@@ -1764,7 +1767,7 @@ MEDIUM_SCENARIOS = {
                        ["remote-setup", "pr-open", "ask-frame", "pr-open", "after"],
                        {"landing": _LANDED,
                         "published": {**_SETUP, "pr_url": "u", "pr_number": 7,
-                                      "tip": "t"}}),
+                                      "tip": "t", "status": "open"}}),
     # a brief spelling 'Local' answers the definition's 'local' (Z2)
     "case-Local": (False, [("remote-setup", "blocked", {"reason": "R1"}),
                            ("answer", "Local", ("retry", "Local"))],
@@ -1837,6 +1840,94 @@ def test_pr_publish_keeps_the_title_the_pr_was_opened_with(tmp_path, monkeypatch
     published = data["published"]
     assert published["title"] == "Add the PR tab"
     assert _STAMP.match(published["at"])
+
+
+def test_pr_publish_records_the_status_it_knows(tmp_path, monkeypatch):
+    """``pr-publish`` stamps the status it knows on the landing record
+    (claunch-ijkge.4.1.1): the PR is open and not merged. The record has to
+    carry it because ``collections.prs`` drops settled items at finish, and a
+    row without a status is what the PR page shows as ``RECORDED``."""
+    from claude_launcher.cflow2 import runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    st = runtime.start(_medium_flow(tmp_path), caps={}, params={"force_pr": True}, **kw)
+
+    def report(label, outcome="ok", value=None):
+        iid = next(t["instance"] for t in st["tasks"]
+                   if t["label"].rsplit("/", 1)[-1] == label)
+        return runtime.report(iid, outcome, value, **kw)
+
+    st = report("remote-setup", "ok", _SETUP)
+    assert runtime.RunStore(str(tmp_path), "m").load_state()["data"]["landing"].get("status") is None
+    st = report("pr-open", "ok", _PR)
+    data = runtime.RunStore(str(tmp_path), "m").load_state()["data"]
+    # the medium is chosen before any PR exists, so it claims no status; the
+    # step that opens the PR is where "open" becomes a fact
+    assert data["landing"].get("status") is None
+    assert data["published"]["status"] == "open"
+
+
+def test_landing_status_rewrites_only_the_status(tmp_path, monkeypatch):
+    """``landing-status`` is how a bound map gets one field changed: the
+    landing record is bound whole by the medium and PR steps, so the only way
+    to update ``status`` is to hand every field back. A record without
+    ``title``/``tip`` comes out with nulls rather than an error — the expr
+    language reads a missing key as null."""
+    from claude_launcher.cflow2 import frontend, runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    flow = {"cflow": 2, "name": "status-flow",
+            "params": {"record": {"default": {"medium": "pr", "reason": "why",
+                                              "remote": "origin", "repo": "o/r",
+                                              "base": "master", "pr_url": "u",
+                                              "pr_number": 7}}},
+            "nodes": {"after": {"prompt": "after"}},
+            "procedures": {"landing-status": yaml.safe_load(
+                V2.read_text(encoding="utf-8"))["procedures"]["landing-status"]},
+            "body": [{"call": "landing-status", "bind": "landing",
+                      "with": {"landing": "$params.record", "status": "merged"}},
+                     "after"]}
+    chart = frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
+                                  resolve_include=layers.resolver(str(tmp_path)))
+    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    st = runtime.start(chart, caps={}, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["after"]
+    landing = runtime.RunStore(str(tmp_path), "m").load_state()["data"]["landing"]
+    assert landing == {"medium": "pr", "reason": "why", "remote": "origin",
+                       "repo": "o/r", "base": "master", "pr_url": "u",
+                       "pr_number": 7, "tip": None, "at": None, "title": None,
+                       "status": "merged"}
+
+
+def _step_lists(node):
+    """Every list of steps anywhere in a compiled document."""
+    if isinstance(node, list):
+        yield node
+        for item in node:
+            yield from _step_lists(item)
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from _step_lists(value)
+
+
+def test_every_branch_that_lands_records_the_merged_status():
+    """Every path that ends a round as ``landed`` writes ``status: merged`` into
+    the landing record (claunch-ijkge.4.1.1). A branch without it leaves a
+    finished session's row showing no status, which is the defect this fixes —
+    so the guard is on the shape of the definition, not on one branch."""
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    assert "status" in doc["data"]["landing"], "the landing record declares no status"
+    seen = 0
+    for seq in _step_lists(doc):
+        for i, step in enumerate(seq):
+            if not isinstance(step, dict) or step.get("call") != "confirm-landed":
+                continue
+            seen += 1
+            follow = seq[i + 1] if i + 1 < len(seq) else None
+            assert isinstance(follow, dict) and follow.get("call") == "landing-status", \
+                f"confirm-landed at {seq[:i]} is not followed by landing-status: {follow!r}"
+            assert follow.get("bind") == "landing"
+            assert (follow.get("with") or {}).get("status") == "merged"
+    assert seen == 5, f"expected the five landed branches, found {seen}"
 
 
 # -- landing-review asks whoever takes the landing request (claunch-yq80p.12) -

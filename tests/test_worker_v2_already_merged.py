@@ -64,6 +64,9 @@ def _chart(tmp_path):
                              "base": "master", "pr_url": None, "pr_number": None}},
         "procedures": {
             "confirm-landed": {"body": ["landed"]},
+            # the real procedure: the landed branch writes the final status
+            # into ``data.landing`` right after the check (claunch-ijkge.4.1.1)
+            "landing-status": doc["procedures"]["landing-status"],
             "land": {
                 "returns": doc["procedures"]["land"]["returns"],
                 "body": [gate, "landing-stand-in",
@@ -146,7 +149,11 @@ def test_landed_goes_through_the_same_machine_check_as_already_landed():
     doc = _doc()
     gate = _node(_land_body(doc), "already-merged")["choose"]["options"]["landed"]["then"]
     assert gate[0] == {"call": "confirm-landed"}
-    assert gate[1]["return"] == "landed"
+    # the check's ok branch records the status it just confirmed
+    # (claunch-ijkge.4.1.1), then ends the round as landed
+    assert gate[1] == {"call": "landing-status", "bind": "landing",
+                       "with": {"landing": "$data.landing", "status": "merged"}}
+    assert gate[2]["return"] == "landed"
     probe = doc["procedures"]["confirm-landed"]["body"]["par"]["branches"]["probe"]
     assert "claunch gate landed-check" in probe["wait"]["probe"]
 

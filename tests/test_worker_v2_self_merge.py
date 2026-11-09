@@ -89,6 +89,9 @@ def _chart(tmp_path):
             "self-merge": procs["self-merge"],
             "self-merge-arm": procs["self-merge-arm"],
             "confirm-landed": {"body": ["landed"]},
+            # the real procedure: every landed branch writes the final status
+            # into ``data.landing`` right after the check (claunch-ijkge.4.1.1)
+            "landing-status": procs["landing-status"],
             "land": {
                 "returns": procs["land"]["returns"],
                 "body": [

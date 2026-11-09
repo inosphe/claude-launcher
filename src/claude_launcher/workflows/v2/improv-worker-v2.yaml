@@ -565,8 +565,14 @@ data:
   # 값으로 날짜 타임라인을 세우므로, 컬렉션 항목이 정산 뒤 빠져도 행은 날짜를
   # 잃지 않는다(claunch-ijkge.4.1.3). `title`은 PR을 여는 단계가 이미 아는
   # 제목이고, 모르는 갈래(로컬 착지)에서는 null로 남긴다 — 지어내지 않는다.
+  # `status`는 이 회차가 마지막으로 아는 PR 상태다(claunch-ijkge.4.1.1): PR을
+  # 연 단계가 open을, 착지 확인(confirm-landed)을 지난 단계가 merged를 쓴다.
+  # `collections.prs`가 `lifecycle: {reset_at: [finish], drop: settled}`라 런이
+  # 끝나면 정산된 항목이 사라지므로, PR 탭 행은 이 값이 없으면 상태를 잃고
+  # `RECORDED`로 보인다. 로컬 착지(PR 없음)는 null로 남긴다 — 상태가 없는 것이
+  # 사실이다.
   landing: {medium: local, reason: "", remote: null, repo: null, base: null,
-            pr_url: null, pr_number: null, at: null, title: null}
+            pr_url: null, pr_number: null, at: null, title: null, status: null}
   work_report: {}
   # 이 회차의 성격(claunch-5h24e.1): round-kind-set이 회차 시작에 work로 쓰고,
   # full 회차의 round-kind가 시작 입력 round_mode(또는 auto일 때 에이전트 판정,
@@ -5508,6 +5514,9 @@ procedures:
   local-landing:
     params:
       reason: {type: str, required: true}
+    # status는 여기 없다 — PR이 없는 갈래라 기록할 상태가 없고, 스키마에 넣으면
+    # 반환값이 status: null로 채워져 data.landing에 빈 키가 하나 는다
+    # (claunch-ijkge.4.1.1: 없는 상태는 없는 채로 둔다).
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
            pr_url: "str?", pr_number: "int?", at: "str?"}
@@ -5528,6 +5537,8 @@ procedures:
       ask: {type: bool, default: true, description: 실패 시 사용자에게 묻는가(거짓이면 로컬로 대체)}
       topic: {type: str, required: true, description: 사용자 질문의 topic}
       local_reason: {type: str, required: true, description: 사용자가 local을 골랐을 때 남기는 사유}
+    # status는 pr-publish·landing-status만 낸다 — 여기에 스키마로 두면 로컬로
+    # 내려온 갈래도 status: null을 실어 data.landing에 빈 키가 는다.
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
            pr_url: "str?", pr_number: "int?", at: "str?", title: "str?"}
@@ -5574,6 +5585,8 @@ procedures:
       기본은 PR이고, PR을 만들 수 없으면 사유를 남기고 로컬 착지로 대체한다.
       force_pr이면(또는 원격 편성이면) 대체하지 않고 사람의 판단을 기다린다.
       force_no_pr이면 로컬이다. 반환값은 data.landing에 묶인다.
+    # status는 여기서 정해지지 않는다(이 단계는 매체만 정한다) — PR을 여는
+    # pr-publish가 open을, 착지 확인 뒤 land가 merged를 쓴다(claunch-ijkge.4.1.1).
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
            pr_url: "str?", pr_number: "int?", at: "str?", title: "str?"}
@@ -5615,7 +5628,8 @@ procedures:
       force_pr: {type: bool, default: false}
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
-           pr_url: "str?", pr_number: "int?", tip: "str?", at: "str?", title: "str?"}
+           pr_url: "str?", pr_number: "int?", tip: "str?", at: "str?", title: "str?",
+           status: "str?"}
     body:
       id: publish-blocked
       call: pr-or-local
@@ -5640,7 +5654,43 @@ procedures:
                     pr_number: "$result['pr-open'].value.number",
                     tip: "$result['pr-open'].value.tip",
                     at: {expr: "now()"},
-                    title: "$result['pr-open'].value.title"}
+                    title: "$result['pr-open'].value.title",
+                    # PR이 열린 시점의 상태(claunch-ijkge.4.1.1). 이 회차가 마지막으로
+                    # 아는 값이고, 착지가 확인되면 land가 landed로 덮는다. `collections.prs`
+                    # 정산(reset_at: [finish])이 항목을 지운 뒤에도 PR 탭 행이 상태를
+                    # 갖게 하는 자리다.
+                    status: open}
+
+  landing-status:
+    description: >-
+      착지 기록(data.landing)의 `status`를 바꿔 그대로 돌려준다(claunch-ijkge.4.1.1).
+      PR 탭 행이 런 종료 뒤에도 마지막 알려진 상태를 보이게 하는 값이고, 값의
+      출처는 이 워크플로다 — `collections.prs`는 `lifecycle: {reset_at: [finish],
+      drop: settled}`이라 정산된 항목이 사라진다.
+      landing은 매체 결정(landing-medium)·PR 발행(pr-publish)에서 통째로 bind되므로
+      한 필드만 바꾸는 길이 없다. 이 프로시저가 같은 필드를 그대로 실어 나르며
+      `status`만 새 값으로 바꾸고, 호출부는 `bind: landing`으로 data.landing을
+      덮어쓴다. 없는 필드는 null로 나간다(expr의 map 조회는 없는 키에 null을 낸다).
+    params:
+      landing: {type: map, required: true}
+      status: {type: str, required: true}
+    returns:
+      ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
+           pr_url: "str?", pr_number: "int?", tip: "str?", at: "str?", title: "str?",
+           status: "str?"}
+    body:
+      - return: ok
+        value: {medium: "$params.landing.medium",
+                reason: "$params.landing.reason",
+                remote: "$params.landing.remote",
+                repo: "$params.landing.repo",
+                base: "$params.landing.base",
+                pr_url: "$params.landing.pr_url",
+                pr_number: "$params.landing.pr_number",
+                tip: "$params.landing.tip",
+                at: "$params.landing.at",
+                title: "$params.landing.title",
+                status: "$params.status"}
 
   resolve-issue:
     description: >-
@@ -6381,6 +6431,12 @@ procedures:
       # 반영이 끝났다. 착지 판정은 평소처럼 기계가 한다(머지 커밋이 내 tip을
       # 부모로 갖는가 + 트리가 깨끗한가).
       - call: confirm-landed
+      # 착지가 확인됐다 — PR 탭 행이 런 종료 뒤에도 상태를 보이도록 landing에 남긴다
+      # (claunch-ijkge.4.1.1). 로컬 착지는 PR url이 없어 행이 서지 않으므로 이 값이
+      # 화면에 닿지 않는다(session_prs.clean은 url 있는 기록만 행으로 만든다).
+      - call: landing-status
+        bind: landing
+        with: {landing: "$data.landing", status: merged}
       - self-merge-record
       - return: landed
         value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
@@ -6591,6 +6647,9 @@ procedures:
               description: 이 회차의 커밋이 이미 통합 대상에 머지됐다 — 착지를 기계로 확인하고 land를 landed로 끝낸다(요청·리뷰·사람 질문 없음)
               then:
                 - call: confirm-landed
+                - call: landing-status
+                  bind: landing
+                  with: {landing: "$data.landing", status: merged}
                 - return: landed
                   value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
             not-landed:
@@ -7190,6 +7249,9 @@ procedures:
                 - if: "$result['merge-ready'].value.code == 5"
                   then:
                     - call: confirm-landed
+                    - call: landing-status
+                      bind: landing
+                      with: {landing: "$data.landing", status: merged}
                     - return: landed
                       value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
                 - else: []
@@ -7533,6 +7595,9 @@ procedures:
                         description: 상위가 머지했다는 통지를 받았거나 조상 확인이 착지를 말한다 — 기계 확인으로
                         then:
                           - call: confirm-landed
+                          - call: landing-status
+                            bind: landing
+                            with: {landing: "$data.landing", status: merged}
                           - return: landed
                             value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
                       rebase:
@@ -7615,6 +7680,9 @@ procedures:
                             on:
                               merged:
                                 - call: confirm-landed
+                                - call: landing-status
+                                  bind: landing
+                                  with: {landing: "$data.landing", status: merged}
                                 - return: landed
                                   value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
                           - return: rework

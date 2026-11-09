@@ -3544,8 +3544,14 @@ v2 워커의 착지 요청은 기본으로 pull request를 거친다. 로컬 착
   `<sha> @ <remote>/<ref>`로 쓰고(docs/remote-commit-protocol.md), rebase 기준은
   `<remote>/<base>`(브랜치 upstream)다.
 - 결과는 `data.landing`(`medium`, `reason`, `remote`, `repo`, `base`, `pr_url`,
-  `pr_number`, `tip`)에 묶인다. `tip`은 게시(`pr-publish`)가 PR이 가리키는
-  커밋으로 채운다(10a.1의 `PR SUBMITTED` 마커가 이 값을 쓴다).
+  `pr_number`, `tip`, `at`, `title`, `status`)에 묶인다. `tip`은 게시
+  (`pr-publish`)가 PR이 가리키는 커밋으로 채운다(10a.1의 `PR SUBMITTED` 마커가 이
+  값을 쓴다). `at`은 기록 시각(`now()`), `title`은 PR 제목, `status`는 이 회차가
+  마지막으로 아는 PR 상태다 — `pr-publish`가 `open`, `confirm-landed`를 지난
+  경로가 `landing-status`로 `merged`를 쓴다(`collections.prs`가
+  `lifecycle: {reset_at: [finish], drop: settled}`라 런이 끝나면 정산된 항목이
+  빠지므로, PR 탭이 상태를 잃지 않으려면 착지 기록에 값이 있어야 한다;
+  docs/pr-tab.md §1.2). 로컬 착지는 `status`가 null로 남는다.
 - 게시: 동료 리뷰 통과 뒤 `medium == 'pr'`이면 프로시저 `pr-publish`(작업
   `pr-open`)가 명시 refspec으로 push하고 `git ls-remote`로 원격 SHA를 확인한 뒤 PR을
   열거나(이미 같은 브랜치의 OPEN PR이 있으면 갱신만) 결과를 `data.landing`에 다시
