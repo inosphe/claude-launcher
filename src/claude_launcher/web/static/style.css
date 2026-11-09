@@ -10782,6 +10782,9 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .thh-thread { margin: 12px 0; display: flex; flex-direction: column; gap: 6px; }
 .thh-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
 .thh-sess { font-family: monospace; font-size: 12px; }
+/* A thread's own id (th-…), on every card and list row: muted, and it keeps
+   its width while a long excerpt or title truncates. */
+.thh-id { font-family: monospace; font-size: 11px; color: #7d8590; flex: none; user-select: all; }
 .thh-state { font-size: 11px; padding: 0 6px; border-radius: 8px; border: 1px solid #30363d; color: #7d8590; }
 .thh-state.thh-open { color: #3fb950; border-color: #238636; }
 .thh-when { margin-left: auto; }

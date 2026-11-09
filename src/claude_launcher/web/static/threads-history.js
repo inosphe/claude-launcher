@@ -456,11 +456,20 @@
     return box;
   }
 
+  // The thread's own id (th-…), shown on every thread card and list row so
+  // the user can name the thread to a session, or find it in the store,
+  // without opening it first.
+  function threadId(t) {
+    const span = node("span", "thh-id", t.id);
+    span.title = "thread id";
+    return span;
+  }
+
   function card(t) {
     const box = node("section", "window-section thh-thread");
     box.dataset.thread = t.id;
     const head = node("div", "thh-head");
-    head.append(sessionLink(t.session), node("strong", "thh-title", t.title),
+    head.append(sessionLink(t.session), threadId(t), node("strong", "thh-title", t.title),
       node("span", `thh-state thh-${t.status}`, t.status),
       node("span", "wf-note thh-when", when(t.updated_at)));
     box.append(head);
@@ -485,7 +494,8 @@
     line.append(node("span", "thh-title", t.title), node("span", `thh-state thh-${t.status}`, t.status));
     row.append(line);
     const sub = node("div", "thh-rowsub wf-note");
-    sub.append(node("span", "thh-excerpt", t.excerpt || "no messages yet"),
+    sub.append(threadId(t),
+      node("span", "thh-excerpt", t.excerpt || "no messages yet"),
       node("span", "thh-when", when(t.updated_at)));
     row.append(sub);
     row.addEventListener("click", () => go("tree", t.id));
@@ -622,7 +632,7 @@
     box.dataset.thread = t.id;
     const head = node("div", "thh-head");
     if (state.view === "newest") head.append(node("span", "thh-badge", "newest"));
-    head.append(sessionLink(t.session), node("strong", "thh-title", t.title),
+    head.append(sessionLink(t.session), threadId(t), node("strong", "thh-title", t.title),
       node("span", `thh-state thh-${t.status}`, t.status),
       node("span", "wf-note thh-when", when(t.updated_at)));
     box.append(head);

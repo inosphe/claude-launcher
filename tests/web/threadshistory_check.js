@@ -85,6 +85,9 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.ok(cards[0].textContent.includes('4 older message(s) not shown'));
   assert.ok(cards[1].textContent.includes('no messages yet'));
   assert.strictEqual(cards[0].byClass('thh-sess')[0].href, '#/s/s1');
+  // The thread's own id is on the card, so it can be named without opening it.
+  assert.deepStrictEqual(cards.map(c => c.byClass('thh-id').map(s => s.textContent)),
+                         [['th-a'], ['th-b']]);
   const pagers = view.byClass('thh-pager');
   assert.strictEqual(pagers.length, 2);                       // above and below the list
   const [newer, , older] = pagers[0].children;
@@ -193,6 +196,9 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.deepStrictEqual(groups.map(g => g.dataset.session), ['s2', 's1']);
   assert.deepStrictEqual(groups[1].byClass('thh-trow').map(r => r.dataset.thread), ['th-2', 'th-1']);
   assert.ok(groups[1].byClass('thh-srow')[0].textContent.includes('2 thread(s) · 1 open'));
+  // Each list row carries its thread's id, not only the title.
+  assert.deepStrictEqual(groups[1].byClass('thh-trow').map(r => r.byClass('thh-id')[0].textContent),
+                         ['th-2', 'th-1']);
   assert.ok(view.byClass('thh-detail')[0].textContent.includes('Pick a thread'));
 
   // Picking a thread reads only that one; the list is not fetched again.
@@ -202,6 +208,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.deepStrictEqual(calls, ['/api/threads/th-1']);
   const shown = view.byClass('thh-detail')[0];
   assert.strictEqual(shown.dataset.thread, 'th-1');
+  assert.strictEqual(shown.byClass('thh-id')[0].textContent, 'th-1');   // the head names the thread
   assert.ok(shown.textContent.includes('body of th-1'));
   assert.ok(view.byClass('thh-trow').find(r => r.dataset.thread === 'th-1').className.includes('active'));
 
