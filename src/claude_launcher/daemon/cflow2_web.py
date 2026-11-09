@@ -1330,6 +1330,10 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
             "label": c.get("label") or c.get("node"),
             "prompt": _rail_prompt(c.get("prompt")),
             "require_reason": bool(c.get("require_reason")),
+            # What the step declared about its own notice (choose.criteria):
+            # carried through unchanged, as an ask's is below. A person's
+            # choice is a notice too (claunch-o1ubj).
+            "criteria": [str(x) for x in (c.get("criteria") or [])],
             # A door the run is not stopped on (claunch-hbmhk): the card says
             # so, and its age reads as how long the door has been open
             # rather than how long the person has held the run.

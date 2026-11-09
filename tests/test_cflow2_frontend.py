@@ -150,6 +150,23 @@ def test_ask_criteria_is_a_declared_keyword_list():
         "body: x\n", "nodes:\n  x: {prompt: p, ask: {prompt: q, criteria: deferrable}}\n")
 
 
+def test_choose_criteria_reads_the_same_words_as_an_ask():
+    """``choose.criteria`` (claunch-o1ubj): a choice a person must take is a
+    notice too, so it declares where that notice belongs with the same
+    closed vocabulary an ask uses. The error names the key it was written
+    under, so a typo in a choose is not reported as a fault in an ask."""
+    body = ("body:\n  choose:\n    prompt: q\n    chooser: user\n"
+            "    %s\n    options:\n      a: {then: b}\n      c: {then: c}\n")
+    chart = C(body % "criteria: [history-only, silent]")
+    choose = [n for n in chart.nodes.values() if n.type == ir.T_CHOOSE][0]
+    assert choose.get("criteria") == ["history-only", "silent"]
+    plain = C(body % "require_reason: false")
+    assert [n for n in plain.nodes.values()
+            if n.type == ir.T_CHOOSE][0].get("criteria") == []
+    msg = err(body % "criteria: [someday]")
+    assert "choose.criteria" in msg and "someday" in msg and "silent" in msg
+
+
 def test_fragments_expand_nested_and_text_id_ignores_values():
     chart = C("body: x\n", """
         fragments:

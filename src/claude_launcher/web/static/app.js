@@ -65065,6 +65065,9 @@ function noticeNewerFirst(a, b) {
    `urgent`     the step said so (a workflow's `urgent: true`)
    `expiring`   a deadline settles it on its own, and that deadline is near
    `deferrable` the step said the question can wait (`ask.criteria`)
+   `history-only` the step said not to raise a corner card for it; its row
+                stays in the notification history (`ask`/`choose` criteria)
+   `silent`     the step said to show it nowhere on the dashboard at all
 
    `fatal`, `blocking` and `expiring` are read off the notice; `urgent` and
    `deferrable` are declared by the step. `deferrable` is the one
@@ -65073,7 +65076,8 @@ function noticeNewerFirst(a, b) {
    "Waiting on you" fold that read these words to hide the deferrable ones
    was replaced by the panel's sub tabs, claunch-slab3; the vocabulary
    stays.) */
-const NOTICE_CRITERIA = ["fatal", "blocking", "urgent", "expiring", "deferrable"];
+const NOTICE_CRITERIA = ["fatal", "blocking", "urgent", "expiring", "deferrable",
+                         "history-only", "silent"];
 /* How near a deadline has to be to count as `expiring`. */
 const NOTICE_EXPIRING_MS = 30 * 60 * 1000;
 
@@ -66083,10 +66087,14 @@ function noticeGatePoll() {
 
 /* The waiting requests of the kinds this reader shows; a hidden kind's are
    counted apart (gateHiddenKindCount). */
+/* A gate its step declared silent is counted by none of these
+   (claunch-o1ubj): these numbers are what the bell and the panel say about
+   the dashboard's waiting surface, and the step asked for that gate not to
+   appear there at all. The run page and the terminal strip still answer it. */
 function gatePendingCount() {
   let n = 0;
   for (const [type, recs] of Object.entries(gatePending)) {
-    if (noticeSourceShown(type)) n += recs.length;
+    if (noticeSourceShown(type)) n += recs.filter((r) => noticeGatePlacement(r) !== "silent").length;
   }
   return n;
 }
@@ -66094,7 +66102,7 @@ function gatePendingCount() {
 function gateHiddenKindCount() {
   let n = 0;
   for (const [type, recs] of Object.entries(gatePending)) {
-    if (!noticeSourceShown(type)) n += recs.length;
+    if (!noticeSourceShown(type)) n += recs.filter((r) => noticeGatePlacement(r) !== "silent").length;
   }
   return n;
 }
@@ -66106,7 +66114,10 @@ function gateWaitingCount() {
   let n = 0;
   for (const [type, recs] of Object.entries(gatePending)) {
     if (!noticeSourceShown(type)) continue;
-    for (const rec of recs) if (!gateIsRead(type, String(rec.id))) n += 1;
+    for (const rec of recs) {
+      if (noticeGatePlacement(rec) === "silent") continue;
+      if (!gateIsRead(type, String(rec.id))) n += 1;
+    }
   }
   return n;
 }
@@ -66830,7 +66841,12 @@ function noticePanelPaint() {
   const waiting = [];
   for (const [type, recs] of Object.entries(gatePending)) {
     if (!noticeSourceShown(type)) continue;
-    for (const rec of recs) waiting.push([type, rec]);
+    // A silent gate gets no row here either (claunch-o1ubj): the panel is
+    // the dashboard's other surface for the same notice.
+    for (const rec of recs) {
+      if (noticeGatePlacement(rec) === "silent") continue;
+      waiting.push([type, rec]);
+    }
   }
   const openedAt = ([type, rec]) => {
     const entry = gateHistoryEntry(type, String(rec.id));
@@ -68876,6 +68892,20 @@ function runGateShortfall(rec) {
    and each open used to paint the whole panel, so a poll that saw N new
    requests rebuilt it N times (claunch-n39r2). applyRunGate is the work; the
    batch around it is what makes the panel be built once. */
+/* Where a gate's notice may appear, from what its step declared about it
+   (ask.criteria / choose.criteria, claunch-o1ubj, user in thread th-795435):
+   "silent" for a request shown nowhere on the dashboard, "history" for one
+   that keeps its history row and panel presence but raises no corner card,
+   and null for the ordinary gate that does both. The words are the same
+   vocabulary noticeCriteriaOf reads; a step that declares neither behaves
+   exactly as every gate did before them. */
+function noticeGatePlacement(rec) {
+  const words = Array.isArray(rec && rec.criteria) ? rec.criteria : [];
+  if (words.includes("silent")) return "silent";
+  if (words.includes("history-only")) return "history";
+  return null;
+}
+
 function runGateSync(pending, settled) {
   return noticePanelBatch(() => applyRunGate(pending, settled));
 }
@@ -68889,6 +68919,11 @@ function applyRunGate(pending, settled) {
   const seen = new Set();
   for (const rec of recs) {
     const key = RUN_GATE_PREFIX + rec.id;
+    // A gate its step declared silent is shown nowhere — no history row, no
+    // panel row, no card (claunch-o1ubj). It stays in gatePending above, so
+    // a nudge for this run still reads as covered rather than raising a
+    // second card; the run page and the terminal strip still answer it.
+    if (noticeGatePlacement(rec) === "silent") continue;
     gateHistoryOpen("ask", String(rec.id), `${rec.session} ${runGateTitle(rec)}`,
                     rec.prompt || "",
                     Object.assign({ session: rec.session },
@@ -68910,6 +68945,10 @@ function applyRunGate(pending, settled) {
       noticeAgeSetFor(notices.get(key).node, openedOnThisClock(rec.opened),
                       !!rec.optional);
     }
+    // history-only: the row gateHistoryOpen wrote above is all this notice
+    // gets — no corner card. Not added to `seen`, so a card left by an
+    // earlier poll is taken down by the sweep below.
+    if (noticeGatePlacement(rec) === "history") continue;
     if (gateCardAside("ask", rec.id)) continue;
     seen.add(key);
     const note = runGateNudgeNotes[rec.session] || "";

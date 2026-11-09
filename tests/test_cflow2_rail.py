@@ -607,6 +607,57 @@ def test_ask_criteria_reaches_the_status_the_rail_and_the_nudge(proj):
         executors.register(None)
 
 
+CRITERIA_CHOOSE = """\
+cflow: 2
+name: critchoose
+description: a user choice that says where its own notice belongs
+nodes:
+  a: {title: Step A, prompt: do a}
+  b: {title: Step B, prompt: do b}
+body:
+  seq:
+    - choose:
+        prompt: skip the tests?
+        chooser: user
+        criteria: [history-only]
+        options:
+          skip: {then: a}
+          keep: {then: b}
+"""
+
+
+def test_choice_criteria_reaches_the_status_the_rail_and_the_nudge(proj):
+    """``choose.criteria`` (claunch-o1ubj) is the ask's vocabulary applied to
+    a choice a person takes: the step says where its notice belongs
+    (``history-only``, ``silent``) and the dashboard acts on it. The same
+    three hops are asserted as for an ask -- the status payload, the rail's
+    answer row and the gate row -- because a word that reaches only the
+    chart changes nothing on the page."""
+    from claude_launcher.daemon import flow_nudge
+
+    executors.register(None)
+    cwd = str(proj)
+    v2 = proj / ".claunch" / "workflows" / "v2"
+    (v2 / "critchoose.yaml").write_text(CRITERIA_CHOOSE, encoding="utf-8")
+    try:
+        runtime.start(layers.load("critchoose", cwd), cwd=cwd, scope="s1", caps={})
+
+        # Hop 1: the status payload the run page and the rail read.
+        (choice,) = runtime.status(cwd=cwd, scope="s1")["choices"]
+        assert choice["chooser"] == "user"
+        assert choice["criteria"] == ["history-only"]
+
+        # Hop 2: the rail's answer row.
+        (ans,) = _rail(cwd, "s1")["s1"]["answers"]
+        assert ans["kind"] == "choose" and ans["criteria"] == ["history-only"]
+
+        # Hop 3: the gate row the dashboard draws it from.
+        (gate,) = flow_nudge.v2_gates(_rail(cwd, "s1")["s1"])
+        assert gate["kind"] == "choose" and gate["criteria"] == ["history-only"]
+    finally:
+        executors.register(None)
+
+
 def test_rail_answers_carry_what_the_terminal_strip_posts(proj):
     """``answers`` (claunch-bpziz): each owed item with the instance and
     options the run page posts, so the terminal strip's press -- the same

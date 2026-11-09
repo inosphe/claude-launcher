@@ -6105,6 +6105,13 @@ procedures:
                                 choose:
                                   chooser: user
                                   require_reason: true
+                                  # 이 문은 테스트가 도는 동안만 열려 있고 사람이 답하지
+                                  # 않아도 테스트 루프가 끝나며 스스로 사라진다. 그래서
+                                  # 대시보드 어디에도 띄우지 않는다 — floating card도
+                                  # notification history도 아니다(사용자 지시,
+                                  # 2026-11-09 thread th-795435). 런 페이지와 터미널
+                                  # 스트립에서는 그대로 답할 수 있다.
+                                  criteria: [silent]
                                   prompt: |
                                     표적 테스트가 도는 동안(review → targeted-test 루프) 사람이 그 실행을
                                     멈추고 다음 단계로 넘길 수 있는 문이다(claunch-dsr4o). 에이전트는 이
@@ -8574,7 +8581,10 @@ procedures:
                       # 접혀 있을 때 이 질문을 접는다(스레드 th-3b3470, 2026-10-30
                       # 사용자 결정). 순위가 아니라 선언이므로 다른 워크플로의 게이트는
                       # 영향받지 않는다.
-                      criteria: [deferrable]
+                      # `history-only`: 릴리스 질문은 급하지 않으므로 floating
+                      # notification card를 띄우지 않고 notification history에만
+                      # 남긴다(사용자 지시, 2026-11-09 thread th-795435).
+                      criteria: [deferrable, history-only]
                       # 같은 이유(claunch-q4cqy.4): 이 질문은 기한이 없어 사용자가 자리를
                       # 비우면 무한정 선다. 드라이버가 알림을 올려야 사용자가 안다.
                       # $CLAUNCH_SESSION을 그대로 싣기 위해 lit로 감싼다 — 맨 문자열의 $는
