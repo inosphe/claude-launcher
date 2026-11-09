@@ -7705,6 +7705,13 @@ async def h_cflow2_procedures(request: web.Request) -> web.Response:
     cwd, scope = _cflow2_slot(request)
     node = request.query.get("node") or None
     data = await asyncio.to_thread(cflow2_runtime.callable_procedures, cwd, scope, node)
+    # the run's calls so far, open and finished (claunch-5h24e.2): the pane lists
+    # them above the picker, each with the callee run's slot to open
+    try:
+        state = await asyncio.to_thread(cflow2_store.RunStore(cwd, scope).load_state)
+        data["calls"] = cflow2_web.calls(state or {})
+    except Exception:  # noqa: BLE001 - the picker still answers without the history
+        data["calls"] = []
     return json_response(data)
 
 

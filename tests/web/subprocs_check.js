@@ -53,6 +53,13 @@ const calls = [];
 const PROCS = {
   run: 'r1', scope: 's1@main', task: 'n3', task_label: 'round/work', fork_calls: true,
   roles: ['worker'], refusal: '',
+  // the run's calls, open and finished (claunch-5h24e.2), oldest first
+  calls: [
+    { id: 'c1', label: 'work', procedure: 'improv-work-v2', status: 'returned', outcome: 'ok',
+      mode: 'inline', by: 'agent', scope: 's1@main~c1', cwd: '/w', started: '2026-11-09T08:00:00+00:00' },
+    { id: 'c2', label: 'investigation', procedure: 'improv-investigation-v2', status: 'running',
+      mode: 'inline', by: 'user', scope: 's1@main~c2', cwd: '/w' },
+  ],
   procedures: [
     { name: 'sim-run', source: 'calls', available: true, why: '', mode: 'inline', declared: true,
       params: { question: { type: 'str', required: true }, purpose: { type: 'str', default: 'spec' } } },
@@ -134,6 +141,14 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/
   assert.deepStrictEqual(calls.slice(0, 2).map(c => [c.path, c.query.scope || null]),
     [['/api/cflow2/procedures', 's1@main'], ['/api/cflow2/packs', null]]);
   assert.ok(text(host).includes('Sub procedures (1/2 available)'));
+  // the calls so far, newest first, each linking to its callee run
+  assert.ok(text(host).includes('Calls in this run (2)'));
+  const callItems = walk(host).filter(e => String(e.className).includes('subproc-call '));
+  assert.deepStrictEqual(callItems.map(e => e.className.split(' ').pop()),
+    ['subproc-call-running', 'subproc-call-returned']);
+  assert.ok(text(callItems[1]).includes('returned → ok') && text(callItems[1]).includes('task work'));
+  const link = walk(callItems[1]).find(e => e.tag === 'a');
+  assert.strictEqual(link.href, '#/wf/' + encodeURIComponent('s1@main~c1|/w'));
   const blocked = itemOf(host, 'unreal:editor-handoff');
   assert.ok(blocked.className.includes('disabled'));
   assert.strictEqual(blocked.title, PROCS.procedures[1].why, 'the reason is the tooltip');

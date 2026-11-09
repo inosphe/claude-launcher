@@ -157,7 +157,8 @@ sides:
 #   docs/cflow-v2.md 2.9). 마일스톤 publishes/awaits -> 이 런의 log `signals`
 #   (cut-wanted, frozen, landed, rebased)와 stack 런의 `side:stack:signals`(cut). 컷 대기
 #   (cut-wait)는 엔진이 판정하는 wait until fresh(...)다.
-# - found-issue 서브 런(work에서 손으로 start) -> work를 감싼 group `found`.
+# - found-issue 서브 런(work에서 손으로 start) -> group `found`. 지금은 work가
+#   동적 호출로 부르는 improv-work-v2의 implement를 감싼다(claunch-5h24e.2).
 # - await-landing <-> landing-nudge 순환(interval: 600) -> loop await 안의
 #   choose 옵션 nudge의 interval: 600(docs 「choose interval」). 루프 전체를
 #   멈추는 every가 아니다 -- 재촉 간격 안에서도 landed·rebase·declined를 고를
@@ -223,6 +224,23 @@ inputs:
     default: full
     label: 시작 지점
     help: landing이면 첫 회차가 코딩 없이 착지 절차로만 돈다. 이미 커밋된 브랜치를 착지시킬 때 쓴다. 그 회차 뒤에는 일반 회차로 돌아간다
+  # 회차의 성격(claunch-5h24e.1). work는 코드를 바꾸는 작업 회차, investigation은
+  # 브랜치·커밋·착지 없이 조사하고 답을 기록하는 조사 회차다. auto면 worker-round의
+  # round-kind-choice가 목표 수립 뒤에 에이전트 판정으로 고른다. 정해진 성격은
+  # data.round_kind에 남고, 회차 본문(batch 또는 investigation)이 그 값으로 갈린다.
+  # round_reset: 둘째 회차부터 회차 시작 때 auto로 돌아간다 — 직전 회차 도중에
+  # 사람이 바꾼 값은 유지된다(inputs.round_resets의 keep, docs 2.6).
+  # 회차 중간에 바꾸면 다음 판정 지점부터 적용된다: 이미 부른 work·investigation
+  # procedure 호출에는 소급하지 않는다.
+  round_mode:
+    type: enum
+    choices: [auto, work, investigation]
+    default: auto
+    label: 회차 성격
+    help: work면 코드를 바꾸는 작업 회차, investigation이면 브랜치·커밋·착지 없이 조사하고 결과를 ANSWER 코멘트로 남기는 조사 회차, auto면 목표 수립 뒤 에이전트가 정한다. 둘째 회차부터는 회차 시작 때 auto로 돌아간다(직전 회차 도중에 바꾼 값은 유지). investigation이면 코딩 승인은 끄고 바꿀 수 없다
+    group: 회차 성격
+    set_by: [user]
+    round_reset: auto
   scope:
     type: list
     label: 범위(경로·glob)
@@ -254,6 +272,9 @@ inputs:
     # item의 coding-approval-check가 일감마다 읽으므로, 사람이 런 도중에 켜면
     # 다음 일감부터 승인 게이트가 선다(claunch-umq1f). 에이전트는 쓰지 못한다.
     set_by: [user]
+    # 조사 회차에는 코딩이 없으므로 승인 게이트도 없다(claunch-5h24e.1): round_mode가
+    # investigation인 동안 이 값은 false로 고정되고 읽기 전용이다(docs 2.6 lock).
+    lock: {by: round_mode, in: [investigation], value: false}
   require_merge_approval:
     type: bool
     default: false
@@ -545,6 +566,12 @@ data:
   landing: {medium: local, reason: "", remote: null, repo: null, base: null,
             pr_url: null, pr_number: null, at: null, title: null}
   work_report: {}
+  # 이 회차의 성격(claunch-5h24e.1): round-kind-set이 회차 시작에 work로 쓰고,
+  # full 회차의 round-kind가 시작 입력 round_mode(또는 auto일 때 에이전트 판정)로
+  # 덮어쓴다. kind가 investigation이면 회차 본문이 batch 대신 investigation이다.
+  round_kind: {kind: work, reason: null, by: null}
+  # 조사 회차의 결과(investigation 노드가 improv-investigation-v2 호출의 값을 보고한다).
+  investigation: {}
   # 이번 일감을 누가 구현하는가(claunch-yl0to). route-* 작업이 확정할 때마다
   # 덮어쓴다: mode는 direct(이 세션) | delegate(하위 설정 자식). 위임 작업의
   # 재작업(delegated-rework-approval)은 mode가 delegate인지로 가른다.
@@ -727,7 +754,7 @@ rules:
       한 교대에 상위가 지정한 base가 12분 만에 두 번 낡은 것이 실측됐고, 같은
       교대에 상위의 restack 요구를 거절한 워커가 옳았다
       (claunch-no-premature-rebase-lhcz).
-    deliver: [work, rework-gate]
+    deliver: [implement, rework-gate]
   record-tries:
     text: |
       ── 시도 기록: 대화가 압축되기 전에 남긴다 ──
@@ -750,7 +777,7 @@ rules:
       claunch-qs4l9: s933 런 저널에서 탐색이 가장 많은 work 노드의 text가 0자·45자였고,
       round-report는 wrapup 반환값만 받아 대화에만 있던 판단과 실패 경위를 보고서에
       실을 수 없었다.
-    deliver: [work, review, targeted-test, rebase]
+    deliver: [implement, investigate, review, targeted-test, rebase]
   plan-panel:
     text: |
       ── plan 패널: 사용자가 읽는 계획 (claunch-7jzp8) ──
@@ -768,7 +795,10 @@ rules:
         plan의 closure로 넘어온다 — 지우지 않는다(빼고 써도 저장소가 다시
         붙인다). note와 보류(deferred)한 verify는 넘어오지 않는다. plan_get의 `run`·`round`가 이 회차(`flow_status`의 `run`,
         `round_now`)가 아니면 쓰기 전에 `plan_new_round(run, round, issue=<회차
-        이슈>)`를 부른다 — 같은 회차면 아무것도 바꾸지 않는다.
+        이슈>)`를 부른다 — 같은 회차면 아무것도 바꾸지 않는다. 호출된 sub
+        procedure 런(scope가 `<세션 scope>~c<n>`인 런 — improv-work-v2,
+        improv-investigation-v2)의 run은 부모 런과 다르다: 거기서는 부모 런
+        (scope를 주지 않은 `flow_status`)의 `run`·`round_now`와 비교한다.
       · 착수할 때(coding-plan, 그 단계가 없으면 plan-seed, 그것도 없으면
         work를 시작할 때) 이 회차 plan에 steps가 없으면 plan_set으로 쓴다:
         title은 목표 요지, goal은 목표·범위 한두 줄, issue는 회차 이슈.
@@ -831,7 +861,7 @@ rules:
       이유(사람 확인 미완, 연관 후속 작업)도 패널의 closure로 드러낸다(th-0b38dc).
       claunch-r3j1o: 회차가 바뀌어도 plan 하나에 덧쓰면 앞 회차의 결정이 같은 id의
       다음 회차 결정으로 이어지고, 회차별 기록이 남지 않았다.
-    deliver: [coding-plan, plan-seed, work, wrapup]
+    deliver: [coding-plan, plan-seed, implement, investigate, wrapup]
 
 # ── 카테고리 갱신 절차(claunch-06fwj) ──────────────────────────────────
 # 회차 앞(intake 뒤·코딩 전)과 wrapup 뒤의 두 노드가 같은 산문을 쓴다. 산문을
@@ -841,6 +871,30 @@ rules:
 # wrap-up pane에서 수정·삭제·확정하고, 확정할 때 데몬이 그 인자로 category_assign과
 # 같은 연산을 실행한다. 겹치는 라벨은 그 확정에서 409로 거절되고 임시본은 failed로
 # 남는다.
+  # 조사 회차의 마감(claunch-5h24e, plan 결정 d-inv-close). round_kind가 회차마다
+  # 바뀌므로 조건부 규칙이다 — 작업 회차의 wrapup·round-report에는 붙지 않는다.
+  investigation-round:
+    when: "$data.round_kind.kind == 'investigation'"
+    text: |
+      ── 조사 회차 (round_kind = investigation) ──
+      이 회차는 조사 회차다: 브랜치·커밋·착지가 없고, 결과는 investigation의
+      보고(data.investigation의 answer·evidence·needs_change·followups)다. 착지
+      (landed·hold·PR)를 전제로 한 지시는 이 회차에 적용되지 않는다.
+      · 이슈 마감: answer-record가 남긴 `ANSWER:` 코멘트가 회차 이슈에 있는지
+        `claunch beads comments <이슈>`로 확인하고, 있으면 `claunch beads close
+        <이슈> --reason "answered (investigation round)"`로 닫는다. 조사 회차에서는
+        머지 해시 대신 이 코멘트가 닫을 근거다. 코멘트가 없으면 닫지 않고
+        `HOLD: investigation answer missing` 코멘트를 남긴다. 후속 이슈
+        (followups)는 닫지 않는다 — 다음 회차나 그 이슈를 잡는 세션의 일이다.
+      · 트리: 조사 회차는 파일을 바꾸지 않았어야 한다. `git status --porcelain`이
+        비어 있지 않으면 그 변경을 되돌리지 말고 보고의 gaps에 적는다.
+      · 회차 보고서: 커밋 0건이 정상이다. 질문, 답, 근거, 후속 이슈를 싣는다.
+    why: >-
+      사용자 요청(claunch-5h24e A): 조사로 끝나는 회차를 명시적인 상태로 둔다.
+      닫는 방식은 plan 결정 d-inv-close의 「ANSWER 코멘트 후 닫음」이다 — 공통
+      규칙의 「닫을 자격은 머지 해시」에 조사 회차의 예외를 하나 더한다.
+    deliver: [wrapup, round-report]
+
 fragments:
   category-tag: |
     이 세션과 그 이슈를 워크스페이스 카테고리 트리의 어디에 둘지 정해
@@ -945,7 +999,6 @@ fragments:
     · 이 점검은 회차를 막지 않는다 — `wrapup_list`·`wrapup_update`·
       `wrapup_withdraw` 가운데 하나라도 없거나(「unknown tool」, 「not
       configured」) 데몬에 닿지 않으면 사유를 한 줄 적고 다음 단계로 간다.
-
 nodes:
   # ── 회차 시작 ────────────────────────────────────────────────────────
   intake:
@@ -2389,124 +2442,42 @@ nodes:
     prompt: 사용자의 답을 기다린다. 이 작업은 ask가 답을 받으면 끝난다.
     effects: [fs.read]
 
+  # 구현 작업(claunch-5h24e.2): 구현 본체는 procedure 정의 improv-work-v2
+  # (workflows/v2/improv-work-v2.yaml)의 implement이고, 그룹 found·slices와
+  # slice-merge도 그 정의에 있다. 이 노드는 그 정의를 동적 호출로 부르고(docs 2.12)
+  # 돌아온 값을 그대로 보고한다 — 라벨이 work라서 item의 bind(work_report)와
+  # 이 노드를 읽는 쪽은 그대로다. 위임 경로(delegate-work)는 이 노드를 지나지 않는다.
   work:
     title: 작업 실행
     prompt: |
-      피처 브랜치에서 목표를 구현한다. 커밋은 작고 초점 있게 만든다.
+      이 일감의 구현은 sub procedure `improv-work-v2`가 한다. 이 작업은 그 호출을
+      열고, 호출된 런을 끝까지 진행한 뒤, 돌아온 값을 이 작업의 보고로 옮긴다.
 
-      시작 입력 simulation이 off가 아니면(지금 ${data.inputs.simulation}) 코딩 전
-      시뮬레이션 결과가 ${data.sim}에 있다. 찾은 gap 가운데 구현으로 메울 수 있는
-      것은 이 작업에서 다룬다. required면 착지 전에 같은 시뮬레이션을 다시 돌려
-      미결이 0이어야 한다(sim-gate).
-
-      작업 중
-      정본 규칙과 어긋나는 선택지가 나타나면 혼자 정하지 말고 리더에게
-      물어 단일 규칙으로 기록되게 한다.
-
-      ── 발견은 그룹 `found`로 처리한다 ──
-      범위 밖 발견의 절차(범위 판정 → 이슈 등록 → 위임 판정)는 `found-issue`
-      프로시저다. 발견마다 `flow_fork`에 `group: found`와 `with: {parent: <이
-      회차 이슈 id>, summary: <한 줄 요지>}`를 주어 멤버 하나를 세우고, 그
-      멤버의 작업과 선택을 진행한다. 발견마다 멤버 하나이고 한 세션에 동시에
-      셋까지다. 세운 멤버가 전부 끝나야 이 작업이 끝난다 — 직접 폴링하지
-      않는다. 판정·이슈 id·자식 세션은 멤버의 결과에 남고, 아래 보고에는 그
-      id들만 옮겨 적는다 — wrapup의 생성 이슈 정산이 그 판정을 읽는다.
-      (stack side 런은 세션 수명이라 이 그룹에 들지 않는다.)
-
-      ── 작업 병렬 fork: 그룹 `slices` (지금 parallel_fork=${data.inputs.parallel_fork}) ──
-      parallel_fork가 true일 때만 이 절이 적용된다. false면 그룹 `slices`는
-      멤버를 받지 않으므로(`can_fork: false`) 아래를 건너뛰고 혼자 구현한다.
-      true면 구현에 들어가기 전에 일감을 조각으로 나눌 수 있는지 먼저 본다.
-      조각은 서로 겹치지 않는 파일 집합(소유 경로)을 가진 독립 작업이다 —
-      같은 파일을 두 조각이 고쳐야 하거나 앞 조각의 결과가 있어야 시작할 수
-      있는 일은 한 조각이다. 나눌 것이 없으면 혼자 구현한다(조각 0개).
-      나누면 조각마다 `flow_fork`에 `group: slices`와 `with: {goal: <조각의
-      목표 한두 문장>, paths: [<소유 경로>...], tests: <그 조각의 표적 테스트
-      파일, 없으면 "">}`를 준다. 한 회차에 다섯 조각까지다(group limit 5).
-      fork는 이 세션의 대화를 복사한 quick-fork이고 이 체크아웃에서 동시에
-      돈다 — 엔진이 조각마다 그 세션을 세우고, 세울 수 없으면(auto-compact까지
-      100k 토큰 미만, 스폰 정책 거절) 그 조각의 task가 이 런에 돌아온다: 그때는
-      그 조각을 직접 한다. 이 세션은 남은 부분(어느 조각에도 주지 않은 파일)만
-      고친다. **조각을 하나라도 세웠으면 이 작업에서 커밋하지 않는다** — fork가
-      같은 index를 쓰는 동안 커밋하면 남의 staged 변경이 섞이고, 커밋은 모든
-      조각이 돌아온 뒤 slice-merge가 한 번에 한다. 조각을 세우지 않았으면
-      지금처럼 이 작업에서 커밋한다. 보고의 summary에 조각 목록(goal·paths)을
-      적는다.
-
-      ── 발견 즉시 가르는 것 하나: 위임(child) ──
-      만든 이슈가 다음 넷을 전부 만족하면 지금 자식 세션에 넘긴다 — spawn
-      `--issue <id>`(데몬이 자식을 assignee로 쓴다; 스폰은 공통 규칙이
-      허용하는 배정 경로다): (1) 이 회차 브랜치와 파일·영역이 겹치지
-      않는다, (2) 규격이 지금 서 있다, (3) 이 세션의 컨텍스트가 필요 없다,
-      (4) 부모 회차의 착지 전에 끝나는 크기다 — 그리고 `children`이 남은
-      슬롯을 답한다. 넷 중 하나라도 아니면 여기서 넘기지 않는다: wrapup의
-      생성 이슈 정산이 self/spawn/pool로 가른다. 위임을 일찍 정하는 이유는
-      병렬 시간이고, 직접 처리를 늦게 정하는 이유는 그것이 다음 회차의
-      일이기 때문이다.
-
-      ── 자식의 관계: stacked / independent (claunch-yq80p.9) ──
-      자식 워커를 spawn할 때 관계를 정해 그 자식 런의 시작 입력으로 준다:
-      spawn의 `workflow: improv-worker-v2`, `cflow_inputs: {relation: <관계>}`
-      (생략하면 stacked). 판단 기준은 하나다 — **자식이 아직 master에 없는
-      코드(내 회차 브랜치나 스택 브랜치에만 있는 것)를 필요로 하면 stacked, 아니면
-      independent.** 「같은 기능의 일부」나 「내가 리뷰하고 싶다」는 기준이 아니다:
-      independent 자식도 상태는 내가 본다.
-      · stacked: 기준 = 내 스택 브랜치, 착지 = 내 stack 런이 스택 브랜치에
-        머지하고 내 착지에 실린다(PR이면 base = 원격의 스택 브랜치). 보드는 자식
-        이슈를 내 회차 이슈의 자식으로 만들고(`--parent <회차 이슈>`) 내 회차
-        이슈가 그 자식 이슈에 막힌다(`claunch beads dep add <회차 이슈> <자식
-        이슈>`, blocks).
-      · independent: 기준 = master, 착지 = 그 자식이 리더 착지 큐에 직접
-        요청한다(엔진의 `leader:landing` push). 내 착지와 무관하게 먼저 또는
-        나중에 착지한다. 보드는 `--parent` 없이 만들고 related로 잇는다
-        (`claunch beads dep add <자식 이슈> <회차 이슈> -t related`). 내 일은
-        상태 관제다(멈춤·실패·완료를 `claunch cflow2 status -t <자식> --json`으로
-        확인) — 리뷰·rebase 통지·컷은 없다.
-      고른 관계와 근거(어떤 미착지 코드가 필요한가, 또는 필요 없음)를 자식 이슈에
-      `RELATION: <관계> — <근거>` 코멘트로 남긴다. 판단이 갈리면(필요한 코드가
-      곧 착지할 예정 등) 상위에 묻는다.
-
-      ── 자식을 두면: stack side 런 ──
-      stack side 런은 stacked 자식이 있을 때만 필요하다 — independent 자식만
-      두면 세우지 않는다.
-      자식(하위 워커)의 브랜치는 내 회차 브랜치에 직접 모으지 않고, 세션
-      수명의 스택 브랜치 `<내 세션>-stack`에 모은다. 그 관제는 이 정의가
-      `sides:`로 선언한 side 런 `stack`(정의 stack-v2)이 맡는다. **첫 stacked 자식을
-      spawn하거나 넘겨받을 때(reparent — mesh-delegate) 한 번** 세운다:
-      `flow_start`에 `side: stack`, `inputs: {issue: <이 회차 이슈 id>, base:
-      <내 회차 브랜치의 지금 tip(전체 SHA)>, remote: <원격>, repo: <저장소>}`.
-      remote·repo는 이 회차의 착지 매체가 pr일 때 그 값(지금 medium=${data.landing.medium},
-      remote=${data.landing.remote}, repo=${data.landing.repo})이고, local이면
-      뺀다 — 그러면 스택은 로컬에만 있고 자식은 로컬 착지다. remote가 있으면
-      stack 런이 `<내 세션>-stack`을 원격에 두고, 자식 PR의 base가 그 원격
-      브랜치다(stacked PR). 이미 서 있으면(flow_status의
-      `sides.stack.live`가 true) 다시 세우지 않는다. 그 런은 세션이 끝날
-      때까지 돌고, 세션이 끝나면 데몬이 중단한다. 착지 절차는 그 런이 살아
-      있는지(`side('stack').live`)를 엔진이 직접 보고 컷을 요청하고 받는다 —
-      보고에 따로 실을 값은 없다. 자식 spawn의 세부(기준 브랜치, task의 세 줄,
-      rebase_onto, 넘겨받은 자식의 재정렬)는 stack 런의 open이 적고, 자식의
-      요청 심사·착지는 그 런의 standby·land가 한다 — 그 런의 flow_* 호출에는
-      `side: stack`을 준다. 두 런이 만나는 자리는 신호 log다: 이 런의
-      stack-cut이 컷을 요청하고(signals에 cut-wanted), cut-wait가 stack 런의 컷
-      (side:stack:signals의 cut)을 기다려 stack-merge가 스택 브랜치를 --no-ff로
-      한 번 머지하며, integration-request와 착지 확인이 제출(frozen)과
-      착지(landed)를 알린다. 신호는 엔진이 쓴다 — 손으로 쓰지 않는다.
-      자식의 태스크에 반드시 적는 세 줄: **기준 브랜치 = `<내 세션>-stack`
-      @ <tip>, 통합 대상 = 그 브랜치(master도 내 회차 브랜치도 아님),
-      완료 보고·착지 요청 수신자 = 나**. 스폰은 `worktree: <내 세션>-
-      <요지>`와 `rebase_onto: <내 세션>-stack`으로 스택 위에 자른다.
-      이 회차의 목표가 자식 스택뿐이면(위임 전용 회차 — mesh-delegate로 선
-      워커의 첫 회차) 기능 커밋 0건이 정상이다: 스택을 세우고 자식을
-      넘겨받은 것이 이 회차의 작업이고, 착지분은 stack-merge의 컷 머지다.
-      보고에는 바꾼 파일과 접근 방식 요지, 발견 이슈 id, 위임한 자식
-      (세션·이슈 id), stack side 런을 세웠으면 그 사실을 남긴다.
+      1. 부른다: `flow_call`에 `procedure: improv-work-v2`(이 작업이 활성이면
+         `node`는 생략해도 된다). 대시보드 세션의 ⤷ sub 패널과 세션 카드에 호출이
+         보인다. 사용자가 그 패널에서 이미 불렀으면 다시 부르지 않는다 —
+         `flow_status`의 `calls`에 열린 호출이 있는지 먼저 본다.
+      2. 진행한다: 호출된 런의 scope는 `flow_status`의 `calls[].scope`
+         (`<이 런 scope>~c<n>`)다. 그 scope를 주고 `flow_status`·`flow_report`·
+         `flow_fork`로 그 런의 작업(implement, 조각을 세웠으면 slice-merge)을
+         진행한다. 구현의 지시·규칙은 그 런의 작업 프롬프트에 있다. 그 런은 이
+         런의 data 사본으로 시작하므로 시작 입력·이슈·착지 매체 값이 같다.
+         작업 병렬 fork(지금 parallel_fork=${data.inputs.parallel_fork})가 켜져
+         있으면 그 런의 implement가 그룹 slices에 조각을 세운다.
+      3. 옮긴다: 호출된 런이 끝나면 이 작업이 다시 `tasks`에 나타나고
+         `call_result {outcome, value}`를 싣는다. outcome이 ok면 value를 그대로
+         이 작업의 보고 value로 낸다(files, summary, tried, found, delegated,
+         stack_open). fail이면 이유(`value.reason`)를 읽고, 고칠 수 있으면 다시
+         부르고(새 호출은 앞 call_result를 지운다), 고칠 수 없으면 이 작업을
+         fail로 보고한다.
+      호출을 열지 않고 이 작업에서 직접 구현하지 않는다 — sub procedure 호출이
+      이 정의의 작업 단위이고, 사람은 sub 패널에서 그 진행을 본다. 호출이 거절되면
+      (재기동 전 데몬이 정의를 모른다 등) 거절 메시지를 이슈에 `TRIED:`로 남기고
+      직접 구현한 뒤 그 사실을 보고의 summary에 적는다.
     done_when: |
-      intake에서 정한 범위의 구현이 피처 브랜치 커밋으로 존재하고(위임
-      전용 회차면 커밋 대신 stack side 런과 넘겨받은 자식 목록이다)(범위 밖
-      파일은 건드리지 않았다), 바꾼 파일 목록과 접근 방식 요지, 범위 밖
-      발견이 있었다면 그 이슈 id, 위임한 자식이 있으면 그 세션·이슈 id(승인
-      대기가 길어지면 `pending <요청 id>`, spawn-pending)가 보고에 있다.
-    rules: [spawn-pending]
+      improv-work-v2 호출이 returned로 끝났고 그 값이 이 작업의 보고에 옮겨져 있다
+      (호출이 거절돼 직접 구현했으면 그 사유가 summary에 있다).
+    calls: [improv-work-v2]
     # v1 work 스텝의 triggers: [briefing]. 들어가는 순간 데몬이 드라이버
     # 세션의 LLM 브리핑을 다시 구성한다(docs/cflow-v2.md 2.8).
     triggers: [briefing]
@@ -2515,40 +2486,32 @@ nodes:
            stack_open: "bool?"}
     effects: [fs.write, git.commit, board.write, session.spawn, mesh.send]
 
-  slice-merge:
-    title: 병렬 조각 모으기
+  # 조사 회차의 본문(claunch-5h24e.2). worker-round의 round-body가 data.round_kind.kind가
+  # investigation일 때 부른다. 조사 본체는 procedure 정의 improv-investigation-v2다.
+  investigation:
+    title: 조사 실행
     prompt: |
-      work가 세운 조각(그룹 `slices`)이 전부 돌아왔다. 조각마다 with(goal·paths·
-      tests)와 결과(outcome, value의 files·summary·tests): ${result.slices.value.members} 조각이 없었으면(members가
-      비었다) 할 일은 work의 보고를 그대로 옮기는 것뿐이다 — 커밋도 확인도
-      하지 않는다.
+      이 회차는 조사 회차다(회차 성격 ${data.round_kind.kind}, 정한 쪽 ${data.round_kind.by}).
+      브랜치·커밋·착지가 없다. 조사는 sub procedure `improv-investigation-v2`가 한다.
 
-      조각이 있었으면 이 체크아웃의 변경 전부가 아직 커밋되지 않은 상태다.
-      1. 경계 검사: `git status --porcelain`의 경로 각각이 어느 조각의 paths
-         또는 work가 직접 고친 파일에 드는지 대조한다. 어느 쪽에도 들지 않는
-         경로, 두 조각에 걸친 경로가 있으면 그 diff를 읽고 이 회차의 범위
-         안인지 판정한다 — 범위 밖이면 되돌리지 말고 그 조각을 맡았던
-         fork의 요약과 함께 이슈 코멘트에 남긴 뒤 사용자·상위에 묻는다.
-      2. 실패한 조각(outcome이 ok가 아닌 것): 그 조각의 paths에 남은 변경을
-         읽고 직접 마무리하거나, 마무리할 수 없으면 그 사유를 보고에 적는다.
-      3. 검토: 조각마다 `git diff -- <paths>`를 읽고 그 조각의 목표와 맞는지,
-         조각 사이의 인터페이스(함수 이름·인자·데이터 형태)가 서로 맞는지 본다.
-         어긋나면 여기서 고친다.
-      4. 커밋: 조각 단위로 커밋한다 — `git add -- <그 조각의 paths>` 뒤
-         `git commit`(메시지에 조각의 목표). work가 직접 고친 부분도 따로
-         커밋한다. 이 시점에는 fork가 모두 끝났으므로 index를 쓰는 것은 이
-         세션뿐이다.
-      보고의 files는 work의 files와 조각들의 files를 합친 목록, summary는 조각별
-      한 줄 요지와 커밋 해시, tried는 위 1~3에서 고치거나 되돌린 것이다. found·
-      delegated·stack_open은 work의 보고에서 옮긴다.
+      1. 부른다: `flow_call`에 `procedure: improv-investigation-v2`. 사용자가 ⤷ sub
+         패널에서 이미 불렀으면 다시 부르지 않는다(`flow_status`의 `calls`).
+      2. 진행한다: 호출된 런의 scope(`calls[].scope`)를 주고 그 런의 작업
+         (investigate, answer-record)을 진행한다.
+      3. 옮긴다: 돌아온 `call_result`가 ok면 value를 그대로 이 작업의 보고로 낸다.
+         fail이면 이유를 읽고 다시 부르거나 이 작업을 fail로 보고한다.
+      조사 도중 코드를 바꿔야 한다는 결론이 나면 고치지 않는다: 그 procedure가
+      후속 이슈를 만들고 needs_change를 true로 돌려준다. 이 회차는 그대로
+      wrapup으로 가고, 그 변경은 다음 회차(round_mode가 auto로 돌아간 뒤 work)나
+      그 이슈를 잡는 세션의 일이다.
     done_when: |
-      조각이 없었으면 work의 보고가 옮겨져 있다. 조각이 있었으면 `git status
-      --porcelain`이 비었고(이 회차 범위의 변경이 전부 커밋됐다), 조각별 커밋
-      해시와 경계 검사 결과가 보고에 있다.
+      improv-investigation-v2 호출이 returned로 끝났고 그 값(answer, evidence,
+      needs_change, followups)이 이 작업의 보고에 옮겨져 있다.
+    calls: [improv-investigation-v2]
     returns:
-      ok: {files: list, summary: str, tried: list, found: "list?", delegated: "list?",
-           stack_open: "bool?"}
-    effects: [fs.write, git.commit, board.write]
+      ok: {summary: str, answer: str, evidence: list, tried: list, needs_change: bool,
+           followups: "list?", found: "list?"}
+    effects: [board.write, mesh.send]
 
   test-skipped:
     title: 표적 테스트 생략 기록
@@ -5499,6 +5462,20 @@ procedures:
           summary: "$result['slice-work'].value.summary"
           tests: "$result['slice-work'].value.tests"
 
+  round-kind-set:
+    description: >-
+      이 회차의 성격을 data.round_kind에 쓴다(claunch-5h24e.1). kind는 work |
+      investigation, by는 누가 정했는가(default 회차 시작의 기본값, input 시작 입력
+      round_mode, agent round-kind-choice의 판정 — 그 판정의 근거는 선택의 reason에 있다).
+    params:
+      kind: {type: str, default: work}
+      by: {type: str, default: default}
+    returns:
+      ok: {kind: str, reason: "str?", by: str}
+    body:
+      - return: ok
+        value: {kind: "$params.kind", reason: null, by: "$params.by"}
+
   sim-idle:
     description: >-
       이 회차에 sim-check가 돌지 않았을 때 data.sim을 초기값으로 되돌린다(claunch-qrh0a).
@@ -5947,63 +5924,47 @@ procedures:
                         - if: "$data.inputs.session_routing == true"
                           then: {seq: [route-planned], bind: route}
                         - else: []
-            - id: work-group
-              group:
-                name: found
-                run: found-issue
-                limit: 3
-                do:
-                  - cond:
-                    - if: "$data.inputs.session_routing == true and $data.route.mode == 'delegate'"
-                      then:
-                        # 자식이 멈추거나(escalated) 실패하면 사람이 다음 진행을 정한다:
-                        # 직접 이어서(경로가 direct가 되어 루프를 나가 아래 work로),
-                        # 다시 위임(이 루프의 다음 회차), 계획부터 다시. 루프를 나가는
-                        # 조건이 경로라서 아래 catch 본문에 break 라벨이 없다 — 같은
-                        # 본문을 test-rework-route의 재위임 루프가 그대로 쓴다.
-                        id: delegated
-                        loop:
-                          while: "$data.route.mode == 'delegate'"
-                          max: 5
-                          do:
-                            try:
-                              - {seq: [delegate-work], bind: work_report}
-                              - {break: delegated}
-                            catch:
-                              escalated: &delegated-rework
-                                try: [delegated-rework-approval]
-                                catch:
-                                  rework-direct: {seq: [route-direct], bind: route}
-                                  rework-delegate: {seq: [route-delegate], bind: route}
-                                  reject:
-                                    # direct로 표시해야 계획 재작성으로 간다(위임 경로로
-                                    # 남으면 rework-route가 다시 열린다)
-                                    - {seq: [route-direct], bind: route}
-                                    - {continue: plan-work}
-                              failed: *delegated-rework
-                    - else: []
-                  # work는 이 자리 하나에서만 부른다: 라벨이 하나여야 `work`로
-                  # 보이고 result['work']로 읽힌다. 위임이 끝까지 갔으면 경로가
-                  # delegate로 남아 건너뛴다.
-                  # parallel_fork(claunch-dm09i): work가 조각마다 slices에 멤버를
-                  # 세우면 엔진이 이 세션의 quick-fork에 맡긴다. 끄면 allow가
-                  # 거짓이라 멤버 없이 합류하고, slice-merge는 work 보고를 옮긴다.
-                  - cond:
-                    - if: "$data.inputs.session_routing != true or $data.route.mode != 'delegate'"
-                      then:
-                        - id: slices
-                          group:
-                            name: slices
-                            run: fork-slice
-                            limit: 5
-                            member_executor: [fork, inline]
-                            allow: "$data.inputs.parallel_fork == true"
-                            do: {seq: [work], bind: work_report}
-                        - cond:
-                          - if: "$data.inputs.parallel_fork == true"
-                            then: {seq: [slice-merge], bind: work_report}
-                          - else: []
-                    - else: []
+            # 구현(claunch-5h24e.2): 발견 그룹 found와 작업 병렬 fork 그룹 slices는
+            # work가 부르는 procedure improv-work-v2 안에 있다. 이 자리에는 위임
+            # 경로와 work 호출만 남는다.
+            - cond:
+              - if: "$data.inputs.session_routing == true and $data.route.mode == 'delegate'"
+                then:
+                  # 자식이 멈추거나(escalated) 실패하면 사람이 다음 진행을 정한다:
+                  # 직접 이어서(경로가 direct가 되어 루프를 나가 아래 work로),
+                  # 다시 위임(이 루프의 다음 회차), 계획부터 다시. 루프를 나가는
+                  # 조건이 경로라서 아래 catch 본문에 break 라벨이 없다 — 같은
+                  # 본문을 test-rework-route의 재위임 루프가 그대로 쓴다.
+                  id: delegated
+                  loop:
+                    while: "$data.route.mode == 'delegate'"
+                    max: 5
+                    do:
+                      try:
+                        - {seq: [delegate-work], bind: work_report}
+                        - {break: delegated}
+                      catch:
+                        escalated: &delegated-rework
+                          try: [delegated-rework-approval]
+                          catch:
+                            rework-direct: {seq: [route-direct], bind: route}
+                            rework-delegate: {seq: [route-delegate], bind: route}
+                            reject:
+                              # direct로 표시해야 계획 재작성으로 간다(위임 경로로
+                              # 남으면 rework-route가 다시 열린다)
+                              - {seq: [route-direct], bind: route}
+                              - {continue: plan-work}
+                        failed: *delegated-rework
+              - else: []
+            # work는 이 자리 하나에서만 부른다: 라벨이 하나여야 `work`로
+            # 보이고 result['work']로 읽힌다. 위임이 끝까지 갔으면 경로가
+            # delegate로 남아 건너뛴다.
+            # parallel_fork(claunch-dm09i)의 그룹 slices와 slice-merge는
+            # improv-work-v2 안에서 돈다 — 호출된 런의 implement가 조각을 세운다.
+            - cond:
+              - if: "$data.inputs.session_routing != true or $data.route.mode != 'delegate'"
+                then: {seq: [work], bind: work_report}
+              - else: []
             - id: test-decision
               choose:
                 chooser: agent
@@ -7738,11 +7699,15 @@ procedures:
     returns:
       ok: {release: "bool?"}
     body:
+      # 회차 성격의 기본값(claunch-5h24e.1): 두 갈래 모두 처음에 work로 되돌리고,
+      # full 회차의 round-kind가 덮어쓴다. stack-only·landing 회차는 이 값으로
+      # 작업 회차다.
       - id: round-start
         cond:
           - if: "$params.mode == 'stack-only'"
             then:
-              id: stack-round
+            - {call: round-kind-set, with: {kind: work, by: default}, bind: round_kind}
+            - id: stack-round
               choose:
                 # 배정 큐가 비었는데 자식이 아직 작업 중이면 이 세션의 다음 착지는
                 # 자기 코드가 아니라 그 자식들의 스택이다(claunch-4iw7과 같은 공백).
@@ -7789,6 +7754,7 @@ procedures:
                       return: ok
                       value: {release: true}
           - else:
+              - {call: round-kind-set, with: {kind: work, by: default}, bind: round_kind}
               - intake
               # 선행 맥락 검색은 회차를 막지 않는다(v1 intake와 같다). 검색이
               # 실패로 끝나도(도구 거절 등 — claunch-onbdf. timeout은 이 노드를
@@ -7869,202 +7835,255 @@ procedures:
                   - if: "$data.inputs.knowledge_recall == true"
                     then: [knowledge-recall]
                   - else: []
-              - id: workspace
-                call: workspace
-              - branch-setup
-              - id: medium
-                call: landing-medium
-                bind: landing
-              # 코딩 전 시뮬레이션(claunch-qrh0a, qa-d0605072): 시작 입력
-              # simulation이 off가 아니면 회차마다 한 번 sim-run을 부른다. 값을
-              # 둘 다 적는 것은 이 입력이 없는 런(값 null)을 off로 읽기 위해서다.
-              - id: sim-precheck
+              # 회차 성격(claunch-5h24e.1): 목표·이슈가 정해진 뒤, 브랜치를 만들기
+              # 전에 정한다. 시작 입력 round_mode가 work·investigation이면 그 값이고,
+              # auto면 에이전트가 판정한다. 그 밖의 mode(landing·stack-only)는
+              # 회차 시작에 쓴 work 그대로다.
+              - id: round-kind
                 cond:
-                  - if: "$data.inputs.simulation == 'advisory' or $data.inputs.simulation == 'required'"
-                    then: {seq: [sim-check], bind: sim}
-                  # data.sim은 회차 사이에 남는다. 이 회차에 돌지 않았으면 초기값으로
-                  # 되돌려, 착지 전에 required로 바뀌었을 때 sim-gate가 앞 회차의
-                  # findings=clear로 통과하지 않게 한다.
-                  - else: {call: sim-idle, bind: sim}
-      - id: batch
-        loop:
-          while: "true"
-          max: 25
-          do:
-            try:
-              # 착수 정당성 점검(claunch-101wi): 일감 처리(코딩 승인 게이트 포함)
-              # 앞에서 회차마다 한 번. 재작업으로 돌아온 패스와 stack-only 회차는
-              # 착수가 이미 결정됐거나 이 세션의 구현이 없으므로 다시 재지 않는다.
-              # 재작업 패스는 둘이다: land가 rework로 끝난 패스(land_out.rework)와
-              # sim-gate의 sim-recheck가 rework로 끝난 패스. 후자는 land_out을 쓰지
-              # 않고 data.sim에 rework 값을 묶으며, reason은 그 모양에만 있다
-              # (sim-check·sim-idle의 값에는 없다). 정당하면 사람을 세우지 않는다.
-              - id: feasibility
-                cond:
-                  - if: "$params.mode == 'full' and $data.land_out.rework != true and $data.sim.reason == null"
-                    then:
-                      id: feasibility-check
+                  - if: "$params.mode != 'full'"
+                    then: []
+                  - if: "$data.inputs.round_mode == 'work' or $data.inputs.round_mode == 'investigation'"
+                    then: {call: round-kind-set, with: {kind: "$data.inputs.round_mode", by: input}, bind: round_kind}
+                  - else:
+                      id: round-kind-choice
                       choose:
                         chooser: agent
                         require_reason: true
                         prompt: |
-                          목표·이슈·브랜치가 정해졌고 아직 코드를 바꾸지 않았다. 일감
-                          처리(코딩 승인 게이트, 작업)에 들어가기 전에 이 작업의 수행이
-                          정당한지 스스로 판정한다. 판정 재료는 intake·prior-context·
-                          intake-issue의 보고, 이슈 본문과 코멘트(`claunch beads show
-                          ${data.claim.issue} --json`, `claunch beads comments
-                          ${data.claim.issue}`), 저장소(`git log`, `git grep`)다.
-                          항목마다 확인한 것과 결과를 reason에 한 줄씩 적는다.
-                          1. 출처: 목표가 사용자 지시·리더 배정·이슈 본문 가운데 하나에
-                             근거한다. 지시를 지어내거나 넓혀 읽은 목표가 아니다.
-                          2. 필요성: 같은 일이 이미 master에 있거나(이미 해결됨) 다른
-                             이슈·살아 있는 세션이 같은 일을 맡고 있지 않다(prior-context의
-                             duplicate·related).
-                          3. 충돌: 정본 규칙·사용자 결정·리더 판정(doc 이슈, 판정 코멘트,
-                             리더 fyi의 답)과 어긋나지 않는다.
-                          4. 권한: 이 세션이 할 수 없는 행위(데몬 재기동·정지, master
-                             머지·push, 다른 저장소·다른 세션의 워크트리 수정, 실제 홈
-                             쓰기)가 없이는 목표가 서지 않는 경우가 아니다.
-                          5. 실현 가능성: 필요한 파일·도구·의존이 있고, 배치 밖 일감에
-                             막혀(blocked) 있지 않다.
-                          다섯이 전부 참이면 justified다. 하나라도 거짓이거나 판단이 서지
-                          않으면 unjustified다 — 사용자가 승인·거절한다. 다섯이 전부
-                          참인데 「그래도 물어보는 편이 안전하다」로 unjustified를 고르지
-                          않는다. 그 선택은 회차마다 사람을 세우고, 그렇게 서는 문은
-                          읽히지 않게 된다.
+                          이 회차의 성격을 정한다(시작 입력 round_mode가 auto다). 목표·이슈가
+                          정해졌고 아직 브랜치를 만들지 않았으며 코드도 바꾸지 않았다.
+                          판정 재료는 intake·prior-context·intake-issue의 보고, 이슈 본문과
+                          코멘트(`claunch beads show ${data.claim.issue} --json`), 오프닝
+                          태스크와 사용자의 말이다.
+                          · **work** — 요청이 코드·문서·설정의 변경을 기대한다. 고칠 대상을
+                            찾으려면 조사가 먼저 필요해도, 결과로 변경을 내야 하는 요청이면
+                            work다. 판단이 서지 않으면 work다.
+                          · **investigation** — 요청이 답·원인·측정·설명을 구하고, 변경을
+                            기대하지 않는다(사용자가 「조사만」「확인만」이라고 했거나, 질문의
+                            형태로만 왔다). 조사 회차는 브랜치·커밋·착지 없이
+                            improv-investigation-v2를 부르고, 결과를 이슈에 `ANSWER:`
+                            코멘트로 남긴 뒤 닫는다. 조사 결과 변경이 필요하면 후속 이슈를
+                            만들고, 그 일은 다음 회차(또는 그 이슈를 잡는 세션)의 work다.
+                          reason에는 요청의 어느 말로 판정했는지 인용해 적는다. 사용자는
+                          run panel에서 round_mode를 work·investigation으로 고정할 수 있다.
                         options:
-                          justified:
-                            description: 다섯 항목이 전부 참이다 — 사람을 세우지 않고 일감 처리로 간다
-                            then: []
-                          unjustified:
-                            description: 하나라도 거짓이거나 판단이 서지 않는다 — 사용자에게 착수 승인·거절을 받는다
-                            then:
-                              try: [feasibility-gate]
-                              catch:
-                                infeasible:
-                                  - feasibility-hold
-                                  - {break: batch}
-                  - else: []
-              - id: items-pass
+                          work:
+                            description: 변경을 내는 작업 회차 — 브랜치 준비, 일감 처리(work procedure 호출), 착지로 간다
+                            then: {call: round-kind-set, with: {kind: work, by: agent}, bind: round_kind}
+                          investigation:
+                            description: 변경 없는 조사 회차 — investigation procedure를 부르고 ANSWER 코멘트로 마감한다
+                            then: {call: round-kind-set, with: {kind: investigation, by: agent}, bind: round_kind}
+              # 조사 회차에는 작업 위치·브랜치·착지 매체·코딩 전 시뮬레이션이 없다.
+              - id: work-setup
                 cond:
-                  # 첫 패스는 full 회차에서만 일감을 돈다. rework로 돌아온 패스는
-                  # 회차 종류와 관계없이 작업부터 다시 한다(v1: changes/withdraw/
-                  # rework-gate -> work).
-                  - if: "$params.mode == 'full' or $data.land_out.rework == true"
-                    then:
-                      id: items
-                      loop:
-                        while: "true"
-                        max: 10
-                        do:
-                          # 사람의 강제 이동 대상(docs 2.11): 지금 일감을 작업부터 다시 한다
-                          - id: item
-                            call: item
-                            force_target: true
-                            with: {verify: "$params.verify"}
-                          - id: queue-next
-                            choose:
-                              # 판정 재료가 전부 보드에 있다. 배치 상한(10)은 여기서 센다.
-                              chooser: agent
-                              require_reason: true
-                              prompt: |
-                                커밋이 끝났다. 큐를 다시 읽는다 — 기억이 아니라 보드로:
-                                `claunch beads list --assignee $CLAUNCH_SESSION --status open
-                                --status in_ready --limit 0 --json`. 작업 중에 새로 배정된 일감도
-                                여기서 처음 보인다. 무엇이 나왔는지(id 목록과 이번 배치에 이미
-                                실린 일감 수)를 reason에 적는다.
-                                착지 요청 전에 사용자가 같은 작업의 후속을 터미널로 지시했으면
-                                먼저 그것을 이 배치의 일감으로 만든다: 주 이슈의 자식 이슈
-                                (`--parent <주 이슈> --labels user-direct --assignee
-                                $CLAUNCH_SESSION`)로 만들고 위 목록을 다시 읽는다. 그 후속을
-                                착지 뒤 다음 회차로 미루면 커밋 하나짜리 PR이 하나 더 생긴다.
-                                · **next** — 남은 일감이 있고, 이 배치에 실린 일감이 10개
-                                  미만이며, 다음 일감이 같은 브랜치에 얹어도 되는 것이다. 얹어도
-                                  되는 것은 둘이다. (1) 이 배치와 같은 연속 작업(series): 배치에
-                                  실린 일감과 parent가 같은 형제, 배치에 실린 일감의 자식·후속,
-                                  배치에 실린 일감에 의존하는 것. 영역(daemon·web UI·워크플로)이
-                                  달라도 next다(claunch-7r1qr: s791의 claunch-iw5i8.1~.5가
-                                  「.2에 막혔다」「영역이 다르다」로 매번 drained되어 커밋 1개짜리
-                                  PR 다섯 개 #196 #199 #208 #211 #214로 따로 머지됐다). (2) 연속
-                                  작업은 아니어도 같은 영역이고 intake가 무관하다고 적지 않은 것.
-                                  **blocked 판정은 배치 밖 의존만 센다**: `br`은 의존 대상이
-                                  closed가 될 때까지 blocked로 표시하지만, 의존 대상이 이 배치에
-                                  실려 이 브랜치에 커밋됐으면(in_progress — 착지 뒤에야 닫힌다)
-                                  그 의존은 이 브랜치가 이미 채웠다. reason에 의존마다 「배치
-                                  안」·「배치 밖」을 적는다.
-                                · **drained** — 남은 일감이 없다. 남았더라도 배치가 10개에
-                                  닿았거나, 남은 것이 전부 무관(연속 작업도 아니고 영역도 다름)·
-                                  배치 밖 의존으로 차단·다른 저장소 영역이면 drained다 — 그
-                                  일감들은 큐에 그대로 두고(상태·assignee 손대지 않는다) 착지 뒤
-                                  queue-recheck가 다시 읽는다(착수할 수 있으면 다음 회차, 아니면
-                                  그때 풀에 되돌린다).
-                                연속 작업의 일감이면 모호해도 next다 — 같은 기능을 PR 여러 개로
-                                쪼개면 리뷰·통합·스윕이 그 수만큼 돈다. 연속 작업이 아닌
-                                일감이 모호하면 drained다 — 착지 한 번이 더 도는 쪽이, 무관한
-                                일감이 한 머지에 실리는 쪽보다 싸다.
-                              options:
-                                next:
-                                  description: 큐의 다음 일감을 이 배치에 싣는다
-                                  then: item-intake
-                                drained:
-                                  description: 큐가 비었거나 배치 상한·무관 일감으로 여기서 끊는다 — 배치 전체를 착지 절차로 넘긴다
-                                  then: {break: items}
-                  # stack-only 회차(위임 전용)에는 items가 돌지 않는다. 그런데
-                  # `result` 표는 라벨마다 한 칸이고 회차 경계에서 비워지지 않으므로
-                  # (cflow2/runtime.py의 node_key·_complete), 이 자리가 `[]`로 끝나면
-                  # 칸에는 앞 회차의 목록이 그대로 남는다. 그래서 peer-review ask가
-                  # `result['items'].value`를 읽으면 stack-only 회차의 「함께 실린
-                  # 이슈」가 이번 브랜치의 것이 아닌 목록으로 렌더된다(claunch-0adj8 —
-                  # 엔진 probe로 확인: full 회차 뒤의 stack-only 회차에서 앞 회차
-                  # 목록이 그대로 보였다).
-                  #
-                  # 답은 items-pass 자신이 회차마다 완료되는 것이다: cond의 두 갈래가
-                  # 모두 값을 내면 그 노드의 칸은 회차 안에서만 뜻이 있다. ask는 그
-                  # 칸(`result['items-pass'].value`)을 읽는다. else는 빈 foreach라
-                  # 값이 `[]`다 — 빈 목록이 「단일 일감」의 표기라는 ask의 문구가
-                  # 그대로 선다.
+                  - if: "$data.round_kind.kind == 'investigation'"
+                    then: []
                   - else:
-                      foreach:
-                        in: "[]"
-                        as: carried
-                        do: []
-              # 시뮬레이션 게이트(claunch-qrh0a, qa-008521b4): simulation=required면
-              # 착지 절차 전에 미결이 0이어야 한다. 구현을 고쳐야 하면 sim-recheck가
-              # rework로 끝나고 아래 catch가 일감을 작업부터 다시 돌린다(full 회차만 —
-              # stack-only 회차에는 이 세션의 구현이 없다). 상한에 닿으면 사람이
-              # 연장하거나 simulation을 바꾼다.
-              - id: sim-gate
+                      - id: workspace
+                        call: workspace
+                      - branch-setup
+                      - id: medium
+                        call: landing-medium
+                        bind: landing
+                      # 코딩 전 시뮬레이션(claunch-qrh0a, qa-d0605072): 시작 입력
+                      # simulation이 off가 아니면 회차마다 한 번 sim-run을 부른다. 값을
+                      # 둘 다 적는 것은 이 입력이 없는 런(값 null)을 off로 읽기 위해서다.
+                      - id: sim-precheck
+                        cond:
+                          - if: "$data.inputs.simulation == 'advisory' or $data.inputs.simulation == 'required'"
+                            then: {seq: [sim-check], bind: sim}
+                          # data.sim은 회차 사이에 남는다. 이 회차에 돌지 않았으면 초기값으로
+                          # 되돌려, 착지 전에 required로 바뀌었을 때 sim-gate가 앞 회차의
+                          # findings=clear로 통과하지 않게 한다.
+                          - else: {call: sim-idle, bind: sim}
+      # 회차 본문(claunch-5h24e.2): 작업 회차는 batch(일감 루프 → 착지), 조사 회차는
+      # investigation 노드 하나다 — 그 노드가 improv-investigation-v2를 동적 호출로
+      # 부른다(docs 2.12). 어느 쪽이든 wrapup·회차 보고서로 이어진다.
+      - id: round-body
+        cond:
+          - if: "$data.round_kind.kind == 'investigation'"
+            then: {seq: [investigation], bind: investigation}
+          - else:
+              - id: batch
                 loop:
-                  while: "$params.mode == 'full' and $data.inputs.simulation == 'required' and $data.sim.findings != 'clear'"
-                  max: 5
-                  do: {seq: [sim-recheck], bind: sim}
-              # 사람의 강제 이동 대상(docs 2.11): 착지 절차를 처음부터 다시 한다
-              - id: land
-                call: land
-                bind: land_out
-                force_target: true
-                with: {mode: "$params.mode", allow: "$params.allow"}
-            catch:
-              rework: {continue: batch}
-              landed: {break: batch}
-              held: {break: batch}
-              # 차단으로 착지 요청을 세우지 않았다(claunch-improver-
-              # integration-request-blocked-o6paj). 이 회차는 착지 없이
-              # 마감한다 — rework처럼 배치를 다시 돌지 않고(`continue: batch`),
-              # held처럼 배치 루프를 빠져나와 wrapup·회차 보고를 지난다.
-              # 그래서 worker-round가 ok로 끝나고, rounds.do의 다음 문장
-              # recheck(queue-recheck)가 실행된다. 이 갈래가 없던 동안에는
-              # blocked가 catch되지 않아 이 try 밖으로 fail로 탈출했고,
-              # round·rounds가 차례로 fail이 되어 queue-recheck가 통째로
-              # 건너뛰어졌다(런 20261027-164135-3ad031 저널 02:33:08).
-              blocked: {break: batch}
-              # auto_merge=false로 PR 제출에서 끝난 회차(claunch-ijkge). 머지를
-              # 하지 않고 마감하므로 rework처럼 배치를 다시 돌지 않고, held·
-              # blocked와 같이 배치 루프를 나와 wrapup·회차 보고를 지난다.
-              # 이 갈래가 없으면 pr-submitted가 catch되지 않아 이 try 밖으로
-              # fail로 탈출하고 queue-recheck가 통째로 건너뛰어진다(blocked와
-              # 같은 이유).
-              pr-submitted: {break: batch}
+                  while: "true"
+                  max: 25
+                  do:
+                    try:
+                      # 착수 정당성 점검(claunch-101wi): 일감 처리(코딩 승인 게이트 포함)
+                      # 앞에서 회차마다 한 번. 재작업으로 돌아온 패스와 stack-only 회차는
+                      # 착수가 이미 결정됐거나 이 세션의 구현이 없으므로 다시 재지 않는다.
+                      # 재작업 패스는 둘이다: land가 rework로 끝난 패스(land_out.rework)와
+                      # sim-gate의 sim-recheck가 rework로 끝난 패스. 후자는 land_out을 쓰지
+                      # 않고 data.sim에 rework 값을 묶으며, reason은 그 모양에만 있다
+                      # (sim-check·sim-idle의 값에는 없다). 정당하면 사람을 세우지 않는다.
+                      - id: feasibility
+                        cond:
+                          - if: "$params.mode == 'full' and $data.land_out.rework != true and $data.sim.reason == null"
+                            then:
+                              id: feasibility-check
+                              choose:
+                                chooser: agent
+                                require_reason: true
+                                prompt: |
+                                  목표·이슈·브랜치가 정해졌고 아직 코드를 바꾸지 않았다. 일감
+                                  처리(코딩 승인 게이트, 작업)에 들어가기 전에 이 작업의 수행이
+                                  정당한지 스스로 판정한다. 판정 재료는 intake·prior-context·
+                                  intake-issue의 보고, 이슈 본문과 코멘트(`claunch beads show
+                                  ${data.claim.issue} --json`, `claunch beads comments
+                                  ${data.claim.issue}`), 저장소(`git log`, `git grep`)다.
+                                  항목마다 확인한 것과 결과를 reason에 한 줄씩 적는다.
+                                  1. 출처: 목표가 사용자 지시·리더 배정·이슈 본문 가운데 하나에
+                                     근거한다. 지시를 지어내거나 넓혀 읽은 목표가 아니다.
+                                  2. 필요성: 같은 일이 이미 master에 있거나(이미 해결됨) 다른
+                                     이슈·살아 있는 세션이 같은 일을 맡고 있지 않다(prior-context의
+                                     duplicate·related).
+                                  3. 충돌: 정본 규칙·사용자 결정·리더 판정(doc 이슈, 판정 코멘트,
+                                     리더 fyi의 답)과 어긋나지 않는다.
+                                  4. 권한: 이 세션이 할 수 없는 행위(데몬 재기동·정지, master
+                                     머지·push, 다른 저장소·다른 세션의 워크트리 수정, 실제 홈
+                                     쓰기)가 없이는 목표가 서지 않는 경우가 아니다.
+                                  5. 실현 가능성: 필요한 파일·도구·의존이 있고, 배치 밖 일감에
+                                     막혀(blocked) 있지 않다.
+                                  다섯이 전부 참이면 justified다. 하나라도 거짓이거나 판단이 서지
+                                  않으면 unjustified다 — 사용자가 승인·거절한다. 다섯이 전부
+                                  참인데 「그래도 물어보는 편이 안전하다」로 unjustified를 고르지
+                                  않는다. 그 선택은 회차마다 사람을 세우고, 그렇게 서는 문은
+                                  읽히지 않게 된다.
+                                options:
+                                  justified:
+                                    description: 다섯 항목이 전부 참이다 — 사람을 세우지 않고 일감 처리로 간다
+                                    then: []
+                                  unjustified:
+                                    description: 하나라도 거짓이거나 판단이 서지 않는다 — 사용자에게 착수 승인·거절을 받는다
+                                    then:
+                                      try: [feasibility-gate]
+                                      catch:
+                                        infeasible:
+                                          - feasibility-hold
+                                          - {break: batch}
+                          - else: []
+                      - id: items-pass
+                        cond:
+                          # 첫 패스는 full 회차에서만 일감을 돈다. rework로 돌아온 패스는
+                          # 회차 종류와 관계없이 작업부터 다시 한다(v1: changes/withdraw/
+                          # rework-gate -> work).
+                          - if: "$params.mode == 'full' or $data.land_out.rework == true"
+                            then:
+                              id: items
+                              loop:
+                                while: "true"
+                                max: 10
+                                do:
+                                  # 사람의 강제 이동 대상(docs 2.11): 지금 일감을 작업부터 다시 한다
+                                  - id: item
+                                    call: item
+                                    force_target: true
+                                    with: {verify: "$params.verify"}
+                                  - id: queue-next
+                                    choose:
+                                      # 판정 재료가 전부 보드에 있다. 배치 상한(10)은 여기서 센다.
+                                      chooser: agent
+                                      require_reason: true
+                                      prompt: |
+                                        커밋이 끝났다. 큐를 다시 읽는다 — 기억이 아니라 보드로:
+                                        `claunch beads list --assignee $CLAUNCH_SESSION --status open
+                                        --status in_ready --limit 0 --json`. 작업 중에 새로 배정된 일감도
+                                        여기서 처음 보인다. 무엇이 나왔는지(id 목록과 이번 배치에 이미
+                                        실린 일감 수)를 reason에 적는다.
+                                        착지 요청 전에 사용자가 같은 작업의 후속을 터미널로 지시했으면
+                                        먼저 그것을 이 배치의 일감으로 만든다: 주 이슈의 자식 이슈
+                                        (`--parent <주 이슈> --labels user-direct --assignee
+                                        $CLAUNCH_SESSION`)로 만들고 위 목록을 다시 읽는다. 그 후속을
+                                        착지 뒤 다음 회차로 미루면 커밋 하나짜리 PR이 하나 더 생긴다.
+                                        · **next** — 남은 일감이 있고, 이 배치에 실린 일감이 10개
+                                          미만이며, 다음 일감이 같은 브랜치에 얹어도 되는 것이다. 얹어도
+                                          되는 것은 둘이다. (1) 이 배치와 같은 연속 작업(series): 배치에
+                                          실린 일감과 parent가 같은 형제, 배치에 실린 일감의 자식·후속,
+                                          배치에 실린 일감에 의존하는 것. 영역(daemon·web UI·워크플로)이
+                                          달라도 next다(claunch-7r1qr: s791의 claunch-iw5i8.1~.5가
+                                          「.2에 막혔다」「영역이 다르다」로 매번 drained되어 커밋 1개짜리
+                                          PR 다섯 개 #196 #199 #208 #211 #214로 따로 머지됐다). (2) 연속
+                                          작업은 아니어도 같은 영역이고 intake가 무관하다고 적지 않은 것.
+                                          **blocked 판정은 배치 밖 의존만 센다**: `br`은 의존 대상이
+                                          closed가 될 때까지 blocked로 표시하지만, 의존 대상이 이 배치에
+                                          실려 이 브랜치에 커밋됐으면(in_progress — 착지 뒤에야 닫힌다)
+                                          그 의존은 이 브랜치가 이미 채웠다. reason에 의존마다 「배치
+                                          안」·「배치 밖」을 적는다.
+                                        · **drained** — 남은 일감이 없다. 남았더라도 배치가 10개에
+                                          닿았거나, 남은 것이 전부 무관(연속 작업도 아니고 영역도 다름)·
+                                          배치 밖 의존으로 차단·다른 저장소 영역이면 drained다 — 그
+                                          일감들은 큐에 그대로 두고(상태·assignee 손대지 않는다) 착지 뒤
+                                          queue-recheck가 다시 읽는다(착수할 수 있으면 다음 회차, 아니면
+                                          그때 풀에 되돌린다).
+                                        연속 작업의 일감이면 모호해도 next다 — 같은 기능을 PR 여러 개로
+                                        쪼개면 리뷰·통합·스윕이 그 수만큼 돈다. 연속 작업이 아닌
+                                        일감이 모호하면 drained다 — 착지 한 번이 더 도는 쪽이, 무관한
+                                        일감이 한 머지에 실리는 쪽보다 싸다.
+                                      options:
+                                        next:
+                                          description: 큐의 다음 일감을 이 배치에 싣는다
+                                          then: item-intake
+                                        drained:
+                                          description: 큐가 비었거나 배치 상한·무관 일감으로 여기서 끊는다 — 배치 전체를 착지 절차로 넘긴다
+                                          then: {break: items}
+                          # stack-only 회차(위임 전용)에는 items가 돌지 않는다. 그런데
+                          # `result` 표는 라벨마다 한 칸이고 회차 경계에서 비워지지 않으므로
+                          # (cflow2/runtime.py의 node_key·_complete), 이 자리가 `[]`로 끝나면
+                          # 칸에는 앞 회차의 목록이 그대로 남는다. 그래서 peer-review ask가
+                          # `result['items'].value`를 읽으면 stack-only 회차의 「함께 실린
+                          # 이슈」가 이번 브랜치의 것이 아닌 목록으로 렌더된다(claunch-0adj8 —
+                          # 엔진 probe로 확인: full 회차 뒤의 stack-only 회차에서 앞 회차
+                          # 목록이 그대로 보였다).
+                          #
+                          # 답은 items-pass 자신이 회차마다 완료되는 것이다: cond의 두 갈래가
+                          # 모두 값을 내면 그 노드의 칸은 회차 안에서만 뜻이 있다. ask는 그
+                          # 칸(`result['items-pass'].value`)을 읽는다. else는 빈 foreach라
+                          # 값이 `[]`다 — 빈 목록이 「단일 일감」의 표기라는 ask의 문구가
+                          # 그대로 선다.
+                          - else:
+                              foreach:
+                                in: "[]"
+                                as: carried
+                                do: []
+                      # 시뮬레이션 게이트(claunch-qrh0a, qa-008521b4): simulation=required면
+                      # 착지 절차 전에 미결이 0이어야 한다. 구현을 고쳐야 하면 sim-recheck가
+                      # rework로 끝나고 아래 catch가 일감을 작업부터 다시 돌린다(full 회차만 —
+                      # stack-only 회차에는 이 세션의 구현이 없다). 상한에 닿으면 사람이
+                      # 연장하거나 simulation을 바꾼다.
+                      - id: sim-gate
+                        loop:
+                          while: "$params.mode == 'full' and $data.inputs.simulation == 'required' and $data.sim.findings != 'clear'"
+                          max: 5
+                          do: {seq: [sim-recheck], bind: sim}
+                      # 사람의 강제 이동 대상(docs 2.11): 착지 절차를 처음부터 다시 한다
+                      - id: land
+                        call: land
+                        bind: land_out
+                        force_target: true
+                        with: {mode: "$params.mode", allow: "$params.allow"}
+                    catch:
+                      rework: {continue: batch}
+                      landed: {break: batch}
+                      held: {break: batch}
+                      # 차단으로 착지 요청을 세우지 않았다(claunch-improver-
+                      # integration-request-blocked-o6paj). 이 회차는 착지 없이
+                      # 마감한다 — rework처럼 배치를 다시 돌지 않고(`continue: batch`),
+                      # held처럼 배치 루프를 빠져나와 wrapup·회차 보고를 지난다.
+                      # 그래서 worker-round가 ok로 끝나고, rounds.do의 다음 문장
+                      # recheck(queue-recheck)가 실행된다. 이 갈래가 없던 동안에는
+                      # blocked가 catch되지 않아 이 try 밖으로 fail로 탈출했고,
+                      # round·rounds가 차례로 fail이 되어 queue-recheck가 통째로
+                      # 건너뛰어졌다(런 20261027-164135-3ad031 저널 02:33:08).
+                      blocked: {break: batch}
+                      # auto_merge=false로 PR 제출에서 끝난 회차(claunch-ijkge). 머지를
+                      # 하지 않고 마감하므로 rework처럼 배치를 다시 돌지 않고, held·
+                      # blocked와 같이 배치 루프를 나와 wrapup·회차 보고를 지난다.
+                      # 이 갈래가 없으면 pr-submitted가 catch되지 않아 이 try 밖으로
+                      # fail로 탈출하고 queue-recheck가 통째로 건너뛰어진다(blocked와
+                      # 같은 이유).
+                      pr-submitted: {break: batch}
       - wrapup
       # wrapup 뒤 카테고리 재확인(claunch-06fwj): 회차가 실제로 무엇이었는지가
       # 마감 기록까지 끝난 이 자리에서 가장 정확하다. 앞의 category-tag와 같은

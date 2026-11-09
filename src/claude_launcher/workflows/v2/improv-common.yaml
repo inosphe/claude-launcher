@@ -210,7 +210,7 @@ rules:
       범위 밖 수정은 이 회차의 심사 대상이 아닌 변경을 같은 착지에 싣는다.
       발견을 이슈로 남기지 않으면 그 결함은 이 대화와 함께 사라진다(v1
       improv-worker work 스텝, found-issue 서브 런 도입 회차).
-    deliver: [work, item-intake]
+    deliver: [work, implement, investigate, item-intake]
   spawn-pending:
     text: |
       ── 자식 spawn은 승인 대기로 돌아온다 (claunch-iw5i8.16) ──

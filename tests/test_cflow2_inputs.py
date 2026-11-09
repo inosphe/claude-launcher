@@ -39,7 +39,7 @@ def test_schema_lands_in_meta():
     assert sch["goal"] == {"type": "text", "label": "목표", "help": "", "required": True,
                            "default": None, "choices": None, "placeholder": "",
                            "precheck": None, "set_by": [], "options": None,
-                           "group": None, "wide": False}
+                           "group": None, "wide": False, "round_reset": None, "lock": None}
     assert sch["rounds"]["default"] == 3 and sch["mode"]["choices"] == ["full", "quick"]
     assert C("nodes: {a: {prompt: a}}\nbody: a\n").meta["inputs"] == {}
 
@@ -190,7 +190,9 @@ def test_worker_v2_groups_the_approval_reviewer_routing_and_pr_inputs():
         "retrospection_auto_record": "지식 기록",
         # claunch-cetzf.2 / claunch-5sryb: the work location and the
         # pre-settle closure wait are concerns of their own.
-        "allow_work_on_main": "작업 위치", "require_plan_closure": "종료 정산"}
+        "allow_work_on_main": "작업 위치", "require_plan_closure": "종료 정산",
+        # claunch-5h24e.1: the round kind is a concern of its own.
+        "round_mode": "회차 성격"}
     # A block of its own concern: it does not share a grid with the inputs
     # declared around it, so the switches no longer pair with the round limit
     # above them.

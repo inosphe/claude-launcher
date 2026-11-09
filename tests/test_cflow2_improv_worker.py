@@ -32,18 +32,11 @@ BLOCK_START = "── beads(br) 규칙 — 공통 ──"
 BLOCK_END = "것만은 금지다."
 
 # The findings the checker reports. They are accepted, with these reasons:
-#   par-write-overlap [round/item/work-group] — the `found` group runs the
-#   work task next to found-issue members. The members write the board only
-#   through `claunch beads` (one DB, its own lock) and spawn sessions; they do
-#   not write the worktree, so there is no path to declare and no overlap
-#   with `work`'s fs.write. The checker cannot see that from undeclared paths.
-#   par-write-overlap [round/item/slices] — the parallel_fork group
-#   (claunch-dm09i). Its members write the checkout, but each one only the
-#   paths work hands it at flow_fork (`with.paths`), which are decided per
-#   item and cannot be declared in the chart; slice-merge checks the boundary
-#   with `git status` before it commits.
-ACCEPTED_WARNINGS = {("par-write-overlap", "round/item/work-group"),
-                     ("par-write-overlap", "round/item/slices"),
+#   (the `found` and `slices` groups that used to warn par-write-overlap here
+#   moved with the work task into improv-work-v2, claunch-5h24e.2 -- their
+#   reasons are kept in tests/test_cflow2_round_mode.py, which checks that
+#   definition)
+ACCEPTED_WARNINGS = {
                      # claunch-0b8dx: no cap on the number of rounds
                      ("unbounded-visits", None),
                      # claunch-yzwut: the one place a worker may merge master --
@@ -69,7 +62,7 @@ V1_TO_V2 = {
     "workspace-ok": ["workspace-ok"],
     "workspace-gate": ["workspace-gate"],
     "branch-setup": ["branch-setup"],
-    "work": ["work", "work-group"],
+    "work": ["work"],
     "test-decision": ["test-decision"],
     "test-skipped": ["test-skipped"],
     "review": ["review", "targeted-test", "tests"],
@@ -101,8 +94,11 @@ V1_TO_V2 = {
     "end-hold": ["end-hold"],
 }
 
+# found-issue left the worker's own IR with the found group: the group runs in
+# improv-work-v2 and improv-investigation-v2 (claunch-5h24e.2), which reach the
+# procedure through `include: [improv-worker-v2]`.
 PROCEDURES = {"resolve-issue", "workspace", "item", "land", "settle",
-              "worker-round", "queue-recheck", "confirm-landed", "found-issue"}
+              "worker-round", "queue-recheck", "confirm-landed", "round-kind-set"}
 
 # prior-context, targeted-test and merge-ready are the driver's (claunch-onbdf):
 # a read-only delegate has no shell on the claude harness.
@@ -2130,7 +2126,11 @@ def _batch_step(doc, step_id):
     ``feasibility`` (claunch-101wi), and a guard pinned to an index breaks
     on every step added in front of the one it means.
     """
-    steps = doc["procedures"]["worker-round"]["body"][1]["loop"]["do"]["try"]
+    # the batch is the work round's body (claunch-5h24e.2: round-body's else)
+    body = doc["procedures"]["worker-round"]["body"][1]
+    assert body["id"] == "round-body", body.get("id")
+    [batch] = [s for s in body["cond"][1]["else"] if s.get("id") == "batch"]
+    steps = batch["loop"]["do"]["try"]
     found = [s for s in steps if isinstance(s, dict) and s.get("id") == step_id]
     assert len(found) == 1, [s.get("id") if isinstance(s, dict) else s for s in steps]
     return found[0]
@@ -3189,7 +3189,10 @@ def test_a_failed_retrospective_still_reaches_the_end_decision(tmp_path, monkeyp
 
 #: The nodes where a round's exploration happens; each reports its tries and
 #: gets the rule that says to leave them on the issue as they happen.
-TRIES = ("work", "review", "targeted-test", "rebase")
+TRIES = ("implement", "investigate", "review", "targeted-test", "rebase")
+#: Where each of them is a node: the implementation and the investigation are
+#: sub procedures the worker calls (claunch-5h24e.2).
+TRIES_IN = {"implement": "improv-work-v2", "investigate": "improv-investigation-v2"}
 
 
 def test_the_tries_rule_reaches_the_exploring_nodes_and_their_returns_require_it():
@@ -3198,13 +3201,15 @@ def test_the_tries_rule_reaches_the_exploring_nodes_and_their_returns_require_it
     assert "record-tries" in chart.rules
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
     assert doc["rules"]["record-tries"]["deliver"] == list(TRIES)
-    by_label = {n.label: n for n in chart.nodes.values() if n.type == "task"}
     for label in TRIES:
+        name = TRIES_IN.get(label, "improv-worker-v2")
+        by_label = {n.label: n for n in layers.load(name).nodes.values() if n.type == "task"}
         authored, _, rules = by_label[label].props["prompt"].partition("── 규칙 ──")
         # delivered by the compiler, not typed into each prompt
         assert "TRIED:" in rules, label
         assert "TRIED:" not in authored, label
-        ok = doc["nodes"][label]["returns"]["ok"]
+        src = yaml.safe_load((V2.parent / f"{name}.yaml").read_text(encoding="utf-8"))
+        ok = src["nodes"][label]["returns"]["ok"]
         assert ok["tried"] == "list", label
         # required (an empty list is the answer for a round that went straight)
         without = {k: None for k in ok if k != "tried"}
@@ -3825,7 +3830,9 @@ def test_a_child_spawn_waits_for_the_spawn_request_block():
     carries the spawn-pending rule; a node that does not spawn does not
     (claunch-fuw9o)."""
     spawning = {
-        "improv-worker-v2": ("work", "wrapup", "found-handoff"),
+        "improv-worker-v2": ("wrapup",),
+        # the worker's implementation, called from its work task (claunch-5h24e.2)
+        "improv-work-v2": ("implement", "found-handoff"),
         "stack-v2": ("open",),
         "improv-leader-v2": ("handle-regression",),
     }
@@ -4271,26 +4278,6 @@ def test_chart_prose_reaches_a_done_when():
 # -- parallel_fork (claunch-dm09i) --------------------------------------------------
 
 
-def _fork_item(tmp_path, monkeypatch, parallel):
-    """The real item route with parallel_fork set, implementation tasks stubbed."""
-    import json
-
-    from claude_launcher.cflow2 import frontend, inputs, runtime
-
-    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
-    doc["body"] = [{"call": "item"}]
-    doc.pop("spec", None)
-    for name in ("test-skipped", "commit"):
-        doc["nodes"][name] = {"prompt": name}
-    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
-                                  resolve_include=layers.resolver())
-    chart = inputs.apply(chart, {} if parallel is None else {"parallel_fork": parallel})
-    kw = {"cwd": str(tmp_path), "scope": "forking", "now": 1.0}
-    st = runtime.start(chart, caps={}, **kw)
-    return _start_work(st, kw), kw
-
-
 WORK_OK = {"files": ["a.py"], "summary": "s", "tried": []}
 
 
@@ -4300,35 +4287,75 @@ def test_parallel_fork_is_a_user_settable_bool_off_by_default():
     assert decl.get("set_by") == ["user"] and decl.get("group") == "병렬 작업"
 
 
+def _work_proc(tmp_path, monkeypatch, parallel):
+    """improv-work-v2 the way the worker's work task reaches it: a flow_call
+    (docs 2.12) from a task declaring ``calls: [improv-work-v2]``. The groups
+    found and slices and slice-merge moved there from the worker's item
+    (claunch-5h24e.2); the callee runs with a copy of the caller's data, so
+    ``inputs.parallel_fork`` is the caller's. Returns the callee's status and
+    its slot (``kw``, scope ``<caller>~c1``)."""
+    import textwrap
+
+    from claude_launcher.cflow2 import frontend, inputs, runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    caller = frontend.compile_text(textwrap.dedent("""
+        cflow: 2
+        name: caller
+        inputs:
+          parallel_fork: {type: bool, default: false}
+        nodes:
+          work: {prompt: W, calls: [improv-work-v2]}
+        body: [work]
+    """))
+    caller = inputs.apply(caller, {} if parallel is None else {"parallel_fork": parallel})
+    base = {"cwd": str(tmp_path), "now": 1.0}
+    runtime.start(caller, caps={}, scope="forking", driver="drv", **base)
+    out = runtime.call("improv-work-v2", "work", None, scope="forking", **base)
+    kw = {**base, "scope": out["called"]["scope"]}
+    return runtime.status(**kw), kw
+
+
+def _caller_back(kw):
+    """The caller's work task once the callee returned: its call_result."""
+    from claude_launcher.cflow2 import runtime
+
+    st = runtime.status(cwd=kw["cwd"], scope="forking", now=kw["now"])
+    assert "tasks" in st, st
+    [work] = [t for t in st["tasks"] if t["label"] == "work"]
+    return work["call_result"]
+
+
 @pytest.mark.parametrize("parallel", [None, False])
 def test_parallel_fork_off_keeps_work_alone_and_skips_slice_merge(tmp_path, monkeypatch,
                                                                   parallel):
     from claude_launcher.cflow2 import runtime
 
-    st, kw = _fork_item(tmp_path, monkeypatch, parallel)
-    assert [t["label"] for t in st["tasks"]] == ["work"]
+    st, kw = _work_proc(tmp_path, monkeypatch, parallel)
+    assert [t["label"] for t in st["tasks"]] == ["implement"]
     slices = next(g for g in st["groups"] if g["name"] == "slices")
     assert slices["can_fork"] is False and slices["limit"] == 5
     with pytest.raises(runtime.FlowError, match="does not take members"):
         runtime.fork("slices", {"goal": "g", "paths": ["a.py"]}, **kw)
     st = runtime.report(st["tasks"][0]["instance"], "ok", WORK_OK, **kw)
-    assert not st["tasks"]
-    assert [c["label"] for c in st["choices"]] == ["test-decision"]
+    assert not st.get("tasks") and st["status"] == "done", st["status"]
+    back = _caller_back(kw)
+    assert back["outcome"] == "ok" and back["value"]["files"] == ["a.py"]
 
 
 def test_parallel_fork_on_joins_every_slice_before_slice_merge(tmp_path, monkeypatch):
     from claude_launcher.cflow2 import runtime
 
-    st, kw = _fork_item(tmp_path, monkeypatch, True)
+    st, kw = _work_proc(tmp_path, monkeypatch, True)
     slices = next(g for g in st["groups"] if g["name"] == "slices")
     assert slices["can_fork"] is True and slices["member_executor"] == ["fork", "inline"]
     for i in range(2):
         runtime.fork("slices", {"goal": f"g{i}", "paths": [f"p{i}/"]}, **kw)
     st = runtime.status(**kw)
     # no daemon in a test: fork falls back inline and the slices come back here
-    assert sorted(t["label"] for t in st["tasks"]) == ["slice-work", "slice-work", "work"]
+    assert sorted(t["label"] for t in st["tasks"]) == ["implement", "slice-work", "slice-work"]
     assert "p0/" in " ".join(t["prompt"] for t in st["tasks"])
-    work = next(t for t in st["tasks"] if t["label"] == "work")
+    work = next(t for t in st["tasks"] if t["label"] == "implement")
     st = runtime.report(work["instance"], "ok", WORK_OK, **kw)
     # the group waits for both slices
     assert [t["label"] for t in st["tasks"]] == ["slice-work", "slice-work"]
@@ -4337,14 +4364,16 @@ def test_parallel_fork_on_joins_every_slice_before_slice_merge(tmp_path, monkeyp
                             {"files": ["p.py"], "summary": "x", "tests": "none"}, **kw)
     [merge] = st["tasks"]
     assert merge["label"] == "slice-merge" and "g0" in merge["prompt"]
-    st = runtime.report(merge["instance"], "ok", WORK_OK, **kw)
-    assert [c["label"] for c in st["choices"]] == ["test-decision"]
+    st = runtime.report(merge["instance"], "ok", {**WORK_OK, "files": ["a.py", "p.py"]}, **kw)
+    assert st["status"] == "done"
+    # the value the caller gets is slice-merge's, not implement's
+    assert _caller_back(kw)["value"]["files"] == ["a.py", "p.py"]
 
 
 def test_parallel_fork_limit_is_five_slices(tmp_path, monkeypatch):
     from claude_launcher.cflow2 import runtime
 
-    _, kw = _fork_item(tmp_path, monkeypatch, True)
+    _, kw = _work_proc(tmp_path, monkeypatch, True)
     for i in range(5):
         runtime.fork("slices", {"goal": f"g{i}", "paths": [f"p{i}/"]}, **kw)
     with pytest.raises(runtime.FlowError, match="limit of 5"):
@@ -4352,7 +4381,7 @@ def test_parallel_fork_limit_is_five_slices(tmp_path, monkeypatch):
 
 
 def test_the_work_prompt_holds_the_parallel_fork_rules():
-    prose = _chart_prose(_chart())
+    prose = _chart_prose(layers.load("improv-work-v2"))
     for anchor in ("group: slices", "조각을 하나라도 세웠으면 이 작업에서 커밋하지 않는다",
                    "auto-compact까지 100k 토큰 미만"):
         assert _words(anchor) in prose, anchor
@@ -4947,7 +4976,7 @@ def test_every_plan_writer_is_told_to_open_this_round_first():
     round's, and plan-seed writes only when this round's plan has no steps."""
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
     rule = doc["rules"]["plan-panel"]
-    assert {"coding-plan", "plan-seed", "work"} <= set(rule["deliver"])
+    assert {"coding-plan", "plan-seed", "implement", "investigate"} <= set(rule["deliver"])
     text = _words(rule["text"])
     assert "plan_new_round" in text and "round_now" in text
     assert "note와 보류(deferred)한 verify는 넘어오지 않는다" in text

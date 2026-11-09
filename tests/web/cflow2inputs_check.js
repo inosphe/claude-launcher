@@ -202,6 +202,8 @@ console.log("cflow2inputs_check: ok");
        return n;
      }
      ${slice("cflowInputsForm")}
+     ${slice("cflowLockHolds")}
+     ${slice("cflowInputLocks")}
      ${slice("cflowInputBlocks")}
      ${slice("cflowInputGroup")}
      ${slice("cflowInputRow")}
@@ -235,6 +237,27 @@ console.log("cflow2inputs_check: ok");
   assert.deepStrictEqual(ctx.cflowInputsValues(d), {
     relation: "stacked", force_pr: false, color: "red",
   });
+
+  // lock (claunch-5h24e.1): while round_mode is investigation the approval
+  // box is disabled and holds false whatever was seeded; another mode leaves
+  // it editable with its own value
+  const LOCKED = [
+    { name: "round_mode", type: "enum", choices: ["auto", "work", "investigation"],
+      default: "auto" },
+    { name: "approve", type: "bool", default: true,
+      lock: { by: "round_mode", in: ["investigation"], value: false } },
+  ];
+  const lk = elem("div");
+  fctx.cflowInputsForm(lk, LOCKED, [], { round_mode: "investigation", approve: true });
+  assert.deepStrictEqual(ctx.cflowInputsValues(lk), { round_mode: "investigation", approve: false });
+  const lrow = lk.querySelectorAll(".cf2-input").find((r) => r.dataset.input === "approve");
+  assert.strictEqual(lrow.querySelector(".cf2-input-value").disabled, true);
+  assert.ok(lrow.querySelector(".cf2-input-lock").textContent.includes("read-only while round_mode"));
+  const free = elem("div");
+  fctx.cflowInputsForm(free, LOCKED, [], { round_mode: "work" });
+  assert.deepStrictEqual(ctx.cflowInputsValues(free), { round_mode: "work", approve: true });
+  assert.strictEqual(free.querySelectorAll(".cf2-input").find((r) => r.dataset.input === "approve")
+    .querySelector(".cf2-input-value").disabled, false);
 
   // Help is folded behind a per-row toggle (claunch-npfyd): the paragraph is
   // in the row, the toggle carries the open state, and a field without help
@@ -301,6 +324,8 @@ console.log("cflow2inputs_check: ok");
      }
      ${slice("cflowInputsValues")}
      ${slice("cflowInputsForm")}
+     ${slice("cflowLockHolds")}
+     ${slice("cflowInputLocks")}
      ${slice("cflowInputBlocks")}
      ${slice("cflowInputGroup")}
      ${slice("cflowInputRow")}

@@ -514,7 +514,10 @@ def test_stacked_pr_wiring():
     worker = runtime.load_definition("improv-worker-v2")
     wtasks = {n.label: n for n in worker.nodes.values() if n.get("prompt")}
     assert "--base <기준 브랜치>" in wtasks["remote-setup"].get("prompt")
-    assert "remote: <원격>, repo: <저장소>" in wtasks["work"].get("prompt")
+    # the work prompt is the called procedure's implement (claunch-5h24e.2)
+    impl = {n.label: n for n in runtime.load_definition("improv-work-v2").nodes.values()
+            if n.get("prompt")}
+    assert "remote: <원격>, repo: <저장소>" in impl["implement"].get("prompt")
     assert "Stacked on <부모 세션>-stack" in wtasks["pr-open"].get("prompt")
 
 

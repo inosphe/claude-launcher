@@ -30983,6 +30983,60 @@ function cflowInputRow(field, seeded) {
   return row;
 }
 
+/* What an input's `lock: {by, in, value}` (docs/cflow-v2.md 2.6, claunch-
+   5h24e.1) does to a form: while input `by` holds one of `in`, the locked
+   input's control is disabled and holds `value` -- the daemon forces the
+   same value at start, so the box shows what the run will get. When `by`
+   leaves `in` the control is enabled again and keeps the forced value. */
+function cflowLockHolds(lock, byValue) {
+  return !!lock && (lock.in || []).some((v) => String(v) === String(byValue));
+}
+
+function cflowInputLocks(box, fields) {
+  const locked = (fields || []).filter((f) => f && f.lock && f.lock.by);
+  if (!locked.length) return;
+  const rowOf = (name) => Array.from(box.querySelectorAll(".cf2-input"))
+    .find((r) => r.dataset.input === name) || null;
+  const valueOf = (name) => {
+    const row = rowOf(name);
+    const c = row && row.querySelector(".cf2-input-value");
+    if (!c) return undefined;
+    return c.type === "checkbox" ? !!c.checked : c.value;
+  };
+  const apply = () => {
+    for (const f of locked) {
+      const row = rowOf(f.name);
+      const c = row && row.querySelector(".cf2-input-value");
+      if (!c) continue;
+      const on = cflowLockHolds(f.lock, valueOf(f.lock.by));
+      if (on) {
+        if (c.type === "checkbox") c.checked = !!f.lock.value;
+        else c.value = f.lock.value == null ? "" : String(f.lock.value);
+      }
+      c.disabled = on;
+      row.classList.toggle("cf2-input-locked", on);
+      let note = row.querySelector(".cf2-input-lock");
+      if (!note) {
+        note = el("p", "wf-note cf2-input-lock hidden");
+        row.appendChild(note);
+      }
+      note.textContent = on
+        ? `read-only while ${f.lock.by} is ${valueOf(f.lock.by)} — holds ${JSON.stringify(f.lock.value)}`
+        : "";
+      note.classList.toggle("hidden", !on);
+    }
+  };
+  const bys = new Set(locked.map((f) => f.lock.by));
+  for (const name of bys) {
+    const row = rowOf(name);
+    if (row) {
+      row.addEventListener("change", apply);
+      row.addEventListener("input", apply);
+    }
+  }
+  apply();
+}
+
 function cflowInputsForm(box, fields, constraints, seeded) {
   box.appendChild(el("h4", "cf2-inputs-title", "Workflow variables"));
   box.appendChild(el("p", "wf-note", "Start inputs of this workflow (* = required)"));
@@ -30992,6 +31046,7 @@ function cflowInputsForm(box, fields, constraints, seeded) {
     const target = block.group ? cflowInputGroup(box, block.group) : box;
     for (const field of block.fields) target.appendChild(cflowInputRow(field, seeded));
   }
+  cflowInputLocks(box, fields);
   if ((constraints || []).length) {
     const list = el("div", "cf2-constraints");
     list.appendChild(el("p", "wf-note", "Rules across these inputs:"));
@@ -50933,8 +50988,23 @@ function cflow2InputsBlock(values, decls, post, options) {
       const cell = el("div", "cf2-run-input-cell");
       // a settable input's editor holds its value; long prose still reads in
       // full above the editor, a short value would only repeat it
-      if (!settable || text.length > 80 || text.includes("\n")) cell.appendChild(valueCell(text));
-      if (settable) cell.appendChild(cflow2InputEditor(k, v, declOf[k], post, (options || {})[k]));
+      // a locked input (decl `lock`, claunch-5h24e.1) is read-only while its
+      // `by` input holds one of `in`: the value shows, the editor does not
+      const lock = (declOf[k] || {}).lock;
+      const held = settable && cflowLockHolds(lock, values[(lock || {}).by]);
+      if (!settable || held || text.length > 80 || text.includes("\n")) cell.appendChild(valueCell(text));
+      if (held) {
+        row.classList.add("locked");
+        cell.appendChild(el("p", "wf-note cf2-input-lock",
+          `read-only while ${lock.by} is ${values[lock.by]}`));
+      } else if (settable) {
+        cell.appendChild(cflow2InputEditor(k, v, declOf[k], post, (options || {})[k]));
+      }
+      const reset = (declOf[k] || {}).round_reset;
+      if (reset != null) {
+        cell.appendChild(el("p", "wf-note cf2-input-reset",
+          `back to ${JSON.stringify(reset)} at the start of each later round, unless changed during the round before`));
+      }
       row.appendChild(cell);
       grid.appendChild(row);
     }
