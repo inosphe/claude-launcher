@@ -6477,6 +6477,10 @@ procedures:
       # decision·tip·repo는 landing-target-gate가 남기는 값이다
       # (claunch-1aj1a.1). land가 no-target 갈래에서 그것을 landing_route로
       # 묶어 두고, 다음 회차는 tip이 그대로면 같은 질문을 건너뛴다.
+      # claunch-dglwq(사용자 지시 2026-11-09): 이 결과로 끝난 회차는 브랜치가
+      # 아직 통합 대상에 실리지 않았으므로 settle로 들어가지 않는다 —
+      # worker-round가 이를 표시해 값으로 내보내고, rounds의 settle-entry
+      # 게이트가 대기 뒤 회차를 다시 세운다.
       blocked: {reason: str, decision: "str?", tip: "str?", repo: "str?", owner: "str?",
                 issue: "str?", relation: "str?"}
       # auto_merge=false로 PR만 제출하고 회차를 끝낸 처분(claunch-ijkge).
@@ -6495,6 +6499,15 @@ procedures:
         call: self-merge-arm
         with: {armed: false}
         bind: self_merge
+      # 이 회차의 blocked 표시를 지운다(claunch-dglwq). 착지 절차가 blocked로
+      # 끝나면 worker-round의 blocked catch가 다시 세우고, rounds의 settle-entry
+      # 게이트가 그 값을 읽어 settle 진입을 막는다. 회차가 land에 닿지 못하면
+      # (feasibility-hold·drained) 이 노드가 돌지 않아 앞 회차의 값이 남는데,
+      # 그 값이 참이면 게이트가 보수적으로 회차를 다시 세울 뿐이다.
+      - id: round-blocked-reset
+        call: round-blocked-mark
+        with: {blocked: false}
+        bind: blocked_round
       # branch-setup이 mode=main을 기록한 회차(claunch-cetzf.2): 착지 요청·rebase·리뷰·push를
       # 건너뛰고 master 커밋 해시를 landed로 반환한다. worker-round의 catch
       # landed가 배치를 끝내고 wrapup이 그 해시로 이슈를 닫는다.
@@ -7607,6 +7620,48 @@ procedures:
                           - return: rework
                             value: {reason: withdrawn, rework: true}
 
+  blocked-before-settle:
+    description: >-
+      land가 blocked(착지 요청 없음)로 끝난 회차를 settle에 들이지 않는다
+      (claunch-dglwq, 사용자 지시 2026-11-09 「머지 전에 settle로 못 들어가도록」,
+      사례 런 20261109-054134-ddca08). 그 회차의 브랜치는 아직 통합 대상에
+      실리지 않았다 — 그래서 queue-recheck를 부르지 않고(그 판정의 done을 받지
+      않는다), 차단이 풀리기를 기다린 뒤 회차를 다시 세운다. 기다리는 이유는
+      차단(저장소 동결, 착지 요청을 받을 세션 없음)이 저절로 풀리는 상태라서다:
+      곧바로 다시 세우면 같은 차단을 연달아 만난다. 회차를 다시 세우는 것이
+      착지를 다시 시도하는 길이다 — 새 회차의 land가 같은 브랜치에서 착지 절차를
+      다시 돌고(브랜치는 branch-setup의 재사용 판정이 그대로 쓴다), 차단이 풀렸으면
+      그 회차가 요청을 세운다. 돌려주는 next는 done이 아니다 — rounds의 while이
+      그 값으로 회차를 계속 돌린다. 이 절차가 서는 동안 회차 수는 계속 늘어나므로
+      사용자가 max_rounds를 걸어 두었으면 그 상한이 먼저 설 수 있다(그 상한은
+      사용자가 건 명시적 경계다).
+    returns:
+      ok: {next: str, mode: str}
+    body:
+      - id: blocked-wait
+        wait:
+          seconds: 1800
+          describe: >-
+            착지 요청이 막혀 있다 — 풀리기를 기다린 뒤 회차를 다시 세워 착지를
+            다시 시도한다(브랜치는 그대로 동결)
+      - return: ok
+        value: {next: next-round, mode: full}
+
+  round-blocked-mark:
+    description: >-
+      이 회차의 land가 blocked(착지 요청 없음)로 끝났는지 표시한다(claunch-dglwq).
+      worker-round가 회차에 들어설 때 false로 지우고, blocked catch에서 true로
+      세우며, 마지막 round-outcome이 그 값을 이 절차의 반환값으로 낸다. rounds는
+      그 값으로 settle 진입을 막는다. 본문은 값을 그대로 돌려주는 return 하나다 —
+      데이터 변수를 쓰는 길이 노드 결과의 bind뿐이기 때문이다.
+    params:
+      blocked: {type: bool, default: false}
+    returns:
+      ok: {blocked: bool}
+    body:
+      - return: ok
+        value: {blocked: "$params.blocked"}
+
   queue-recheck:
     description: >-
       회차가 마감된 뒤 배정 큐를 보드에서 다시 읽고 다음 회차를 정한다(v1
@@ -7710,7 +7765,11 @@ procedures:
       allow: {type: list, default: [request, escalate, no-target]}
       verify: {type: str, default: ""}
     returns:
-      ok: {release: "bool?"}
+      # release: stack-round가 스택을 봉인했다(rounds가 회차 루프를 끝낸다).
+      # blocked: land가 착지 요청 없이(blocked) 끝난 회차다 — 브랜치가 아직
+      # 통합 대상에 실리지 않았으므로 rounds의 settle-entry 게이트가 이 회차를
+      # settle에 들이지 않는다(claunch-dglwq).
+      ok: {release: "bool?", blocked: "bool?"}
     body:
       # 회차 성격의 기본값(claunch-5h24e.1): 두 갈래 모두 처음에 work로 되돌리고,
       # full 회차의 round-kind가 덮어쓴다. stack-only·landing 회차는 이 값으로
@@ -8140,7 +8199,16 @@ procedures:
                       # blocked가 catch되지 않아 이 try 밖으로 fail로 탈출했고,
                       # round·rounds가 차례로 fail이 되어 queue-recheck가 통째로
                       # 건너뛰어졌다(런 20261027-164135-3ad031 저널 02:33:08).
-                      blocked: {break: batch}
+                      # claunch-dglwq(사용자 지시 2026-11-09): 이 회차는 착지 없이
+                      # 마감하되 머지 전에는 settle로 들어가지 않는다. 표시를 세우고
+                      # 배치를 나와 wrapup·회차 보고를 지나며, rounds의 settle-entry
+                      # 게이트가 이 표시를 읽어 회차를 다시 세운다.
+                      blocked:
+                        - id: blocked-mark
+                          call: round-blocked-mark
+                          with: {blocked: true}
+                          bind: blocked_round
+                        - {break: batch}
                       # auto_merge=false로 PR 제출에서 끝난 회차(claunch-ijkge). 머지를
                       # 하지 않고 마감하므로 rework처럼 배치를 다시 돌지 않고, held·
                       # blocked와 같이 배치 루프를 나와 wrapup·회차 보고를 지난다.
@@ -8168,6 +8236,18 @@ procedures:
             then: [glossary-draft]
           - else: []
       - round-report
+      # 회차의 착지 결과를 부른 쪽(rounds)에 값으로 내보낸다(claunch-dglwq).
+      # blocked는 브랜치가 아직 통합 대상에 실리지 않았다는 뜻이므로, rounds는
+      # queue-recheck를 부르지 않고 차단이 풀리기를 기다린 뒤 회차를 다시 세운다.
+      - id: round-outcome
+        cond:
+          - if: "$data.blocked_round.blocked == true"
+            then:
+              return: ok
+              value: {blocked: true}
+          - else:
+              return: ok
+              value: {blocked: false}
 
   settle:
     description: >-
@@ -8745,10 +8825,22 @@ body:
           - cond:
               - if: "$data.round.release == true"
                 then: {break: rounds}
+              # settle 진입 게이트(claunch-dglwq, 사용자 지시 2026-11-09):
+              # land가 blocked(착지 요청 없음)로 끝난 회차는 브랜치가 아직 통합
+              # 대상에 실리지 않았다. queue-recheck의 done을 그대로 받으면 회차
+              # 루프가 끝나고 finally의 settle이 돌아, PR이 열린 채 세션이 정산·
+              # 종료 결정으로 간다(런 20261109-054134-ddca08 실측). 그래서 이
+              # 회차는 queue-recheck를 부르지 않고, 차단이 풀리기를 기다린 뒤
+              # 회차를 다시 세운다 — settle로 가는 길이 열리지 않는다.
+              - if: "$data.round.blocked == true"
+                then:
+                  - id: blocked-before-settle
+                    call: blocked-before-settle
+                    bind: recheck
               - else:
-                  id: recheck
-                  call: queue-recheck
-                  bind: recheck
+                  - id: recheck
+                    call: queue-recheck
+                    bind: recheck
   finally:
     id: settle
     call: settle
