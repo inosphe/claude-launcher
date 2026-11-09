@@ -4,6 +4,9 @@
 A. The start input ``round_mode`` (auto | work | investigation) says what a
    round is. ``auto`` is the agent's call (``round-kind-choice``); the others
    fix it. From the second round on it resets to ``auto`` (``round_reset``).
+   The agent may hand the choice to the user (``user-delegation``,
+   claunch-5h24e.3): a question asks work or investigation and the answer is
+   the round kind, ``by: user``.
    While it is ``investigation`` the coding approval input is read-only and
    false (``lock``).
 B. The round's work is a sub procedure call: the work task calls
@@ -153,7 +156,7 @@ def _kind_run(kw, round_mode="auto", mode="full"):
     rbody = json.loads(json.dumps(_find(body, "round-body")))
     rbody["cond"][1]["else"] = ["batch"]
     flow = {
-        "cflow": 2, "name": "round-kind-run",
+        "cflow": 2, "name": "round-kind-run", "include": ["ask-common"],
         "inputs": {k: doc["inputs"][k] for k in ("round_mode", "require_coding_approval")},
         "data": {"claim": {"issue": "X-1", "how": "claimed"},
                  "round_kind": doc["data"]["round_kind"], "investigation": {}},
@@ -171,7 +174,8 @@ def _kind_run(kw, round_mode="auto", mode="full"):
         },
         "body": [{"call": "worker-round"}],
     }
-    chart = frontend.compile_text(json.dumps(flow, ensure_ascii=False))
+    chart = frontend.compile_text(json.dumps(flow, ensure_ascii=False),
+                                  resolve_include=layers.resolver(kw["cwd"]))
     chart = inputs.apply(chart, inputs.check(chart.meta["inputs"],
                                              {"round_mode": round_mode,
                                               "require_coding_approval": True},
@@ -202,6 +206,56 @@ def test_auto_is_the_agents_choice_with_a_reason(kw):
                         reason="「원인만 알려 줘」", **kw)
     assert _labels(st) == ["investigation"]
     assert _kind(kw)["by"] == "agent"
+
+
+def test_the_agent_choice_offers_the_user_delegation():
+    kind = _find(_doc()["procedures"]["worker-round"]["body"], "round-kind-choice")
+    assert list(kind["choose"]["options"]) == ["work", "investigation", "user-delegation"]
+    assert "user-delegation" in kind["choose"]["prompt"]
+    assert kind["choose"]["chooser"] == "agent" and kind["choose"]["require_reason"]
+
+
+_BRIEF = {"problem": "p", "options": [
+    {"name": n, "summary": "s", "risk": "r", "outcome": "o", "reversibility": "reversible"}
+    for n in ("work", "investigation")], "recommendation": "work", "why": "w"}
+
+
+def _delegate(kw):
+    st = _kind_run(kw, "auto")
+    st = runtime.select(st["choices"][0]["instance"], "user-delegation",
+                        reason="「조사부터 해 볼까」 — 변경까지 갈지 갈리지 않는다", **kw)
+    assert not st.get("choices") and _labels(st) == ["ask-frame"]
+    st = runtime.report(st["tasks"][0]["instance"], "ok", {"brief": _BRIEF}, **kw)
+    (ask,) = st["asks"]
+    assert [o["name"] for o in ask["options"]][:2] == ["work", "investigation"]
+    # the pose tells the driver to raise the question on the dashboard
+    assert "flow_nudge" in ask["task_prompt"]
+    return st
+
+
+@pytest.mark.parametrize("answer, after", [("work", "setup"),
+                                           ("investigation", "investigation")])
+def test_user_delegation_asks_the_user_and_the_answer_is_the_kind(kw, answer, after):
+    _delegate(kw)
+    with pytest.raises(runtime.FlowError):
+        # the driver cannot answer it: the ask waits on a person
+        runtime.approve(None, decision=answer, caller=runtime.CALLER_AGENT, **kw)
+    runtime.approve(None, decision=answer, reason="이번엔 " + answer, **kw)
+    st = runtime.status(**kw)
+    assert _labels(st) == [after]
+    assert _kind(kw) == {"kind": answer, "reason": "이번엔 " + answer, "by": "user"}
+
+
+def test_a_question_reframed_three_times_is_a_work_round(kw):
+    st = _delegate(kw)
+    for _ in range(3):
+        runtime.approve(None, decision="reframe", reason="둘 다 아니다", **kw)
+        st = runtime.status(**kw)
+        if _labels(st) != ["ask-frame"] and _labels(st) != ["ask-reframe"]:
+            break
+        st = runtime.report(st["tasks"][0]["instance"], "ok", {"brief": _BRIEF}, **kw)
+    assert _labels(st) == ["setup"]
+    assert _kind(kw) == {"kind": "work", "reason": "둘 다 아니다", "by": "user"}
 
 
 @pytest.mark.parametrize("mode", ["stack-only", "landing"])
