@@ -376,6 +376,43 @@ def test_the_error_message_is_kept_short():
     assert len(err["message"]) == metering.ERROR_MESSAGE_LIMIT
 
 
+# --------------------------------------------------------------------------- #
+# the budget warning a gateway sends in a response header (claunch-smlcx.3)
+# --------------------------------------------------------------------------- #
+def test_the_budget_warning_a_gateway_sent_is_kept_in_the_record():
+    """The warning rides on the response header. The shim forwards the
+    response untouched and keeps nothing of it, so once the call is over the
+    record is the only place the account's own notice still exists."""
+    m = metering.Meter(session="s1", path="/v1/messages")
+    m.headers(200, _Headers({"content-type": "application/json",
+                             "X-OG-Budget-Warn": "  80% of budget used "}))
+    m.chunk(json.dumps({"model": "m", "usage": {"input_tokens": 3,
+                                                "output_tokens": 4}}).encode())
+
+    assert m.finish()["budget_warn"] == "80% of budget used"
+
+
+def test_a_response_without_the_warning_grows_no_field():
+    """Every other record keeps the shape it had: "no warning" is the absence
+    of the key, not a null a reader has to tell apart from an empty one."""
+    m = metering.Meter(session="s1", path="/v1/messages")
+    m.headers(200, _Headers({"content-type": "application/json"}))
+    m.chunk(json.dumps({"model": "m", "usage": {"input_tokens": 3,
+                                                "output_tokens": 4}}).encode())
+
+    assert "budget_warn" not in m.finish()
+
+
+def test_a_budget_warning_value_is_kept_short():
+    """Same reasoning as the error message: the value lands on a line the
+    dashboard rewrites several times a second."""
+    m = metering.Meter(session="s1", path="/v1/messages")
+    m.headers(200, _Headers({"content-type": "application/json",
+                             "x-og-budget-warn": "x" * 900}))
+
+    assert len(m.finish()["budget_warn"]) == metering.BUDGET_WARN_VALUE_LIMIT
+
+
 def test_session_summary_carries_the_last_calls_error(home):
     """The row's `error` is the same call's status read beside it -- a 200
     that failed says so through this field and nowhere else."""
