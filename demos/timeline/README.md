@@ -8,7 +8,7 @@ claunch 본체로 통합하는 일은 `claunch-al7b9.3`이다.
 ```
 PY=~/.local/share/claunch-nogil/tools/claude-launcher/bin/python   # aiohttp, claude_launcher 포함
 cd demos/timeline
-$PY run.py --port 8391 --relay relay-nc --relay-name claunch-timeline-dev
+$PY run.py --port 8391 --relay relay-ysh --relay-name claunch-timeline-dev   # 사용자 결정(2026-11-10): relay.inosphe.work
 ```
 
 - `run.py`는 `*.py`가 바뀌면 서버를 재시작한다. `static/*`가 바뀌면 페이지가 해시를 보고 스스로 새로고침한다.
