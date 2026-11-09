@@ -29671,14 +29671,17 @@ function clampFloat(v, lo, hi) {
 }
 
 /* The default corner keeps a margin from #main's bottom — and, when the
-   session's input line is showing, clears it: a card over the terminal is
-   useful, one over the box the reader types into is not. */
+   session's input line is showing, it stops on that line's top edge: the card
+   fills the column down to where the reader types, and the terminal under it
+   keeps the whole rest (claunch-xkw8o.1). A gap of even FLOAT_EDGE there reads
+   as a strip of empty window between the two. With no input line the corner
+   keeps its margin from the edge, since nothing sits below it. */
 function floatFloor(main) {
   const shelf = $("term-composer");
   const r = shelf && typeof shelf.getBoundingClientRect === "function"
     ? shelf.getBoundingClientRect() : null;
   if (!r || !r.height) return FLOAT_EDGE;
-  return Math.max(FLOAT_EDGE, Math.round(main.bottom - r.top + FLOAT_EDGE));
+  return Math.max(0, Math.round(main.bottom - r.top));
 }
 
 function floatBox(name) {
