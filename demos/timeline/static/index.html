@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>결정 타임라인</title>
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+<header id="top">
+  <div class="brand">결정 타임라인 <span class="demo">데모 · claunch-al7b9</span></div>
+  <div class="chips">
+    <button id="chip-open" class="chip chip-open" title="사용자의 결정을 기다리는 항목 수. 누르면 가장 오래된 항목으로 이동합니다">대기 결정 <b id="n-open">–</b> <span id="n-split" class="split"></span></button>
+    <span class="chip" title="표시 구간 안의 결정 수(처리됨 포함)">이 구간의 결정 <b id="n-dec">–</b></span>
+  </div>
+  <div class="controls">
+    <label>구간
+      <select id="hours">
+        <option value="6">6시간</option>
+        <option value="24" selected>24시간</option>
+        <option value="72">3일</option>
+        <option value="168">7일</option>
+      </select>
+    </label>
+    <label class="tog"><input type="checkbox" id="ov-project" checked> project 띠</label>
+    <label class="tog"><input type="checkbox" id="ov-mesh"> mesh 경계</label>
+    <label class="tog"><input type="checkbox" id="ov-reports" checked> 보고 표시</label>
+    <button id="fit" title="표시 구간 전체를 화면에 맞춥니다">전체 보기</button>
+  </div>
+  <div class="status" id="status" title="수집기 상태">…</div>
+</header>
+<main id="main">
+  <section id="canvas-wrap">
+    <svg id="canvas" xmlns="http://www.w3.org/2000/svg"></svg>
+    <div id="tip" hidden></div>
+    <div id="legend">
+      <span><i class="g g-open"></i>대기</span>
+      <span><i class="g g-user"></i>사용자가 처리</span>
+      <span><i class="g g-other"></i>사용자 아닌 주체가 닫음</span>
+      <span><i class="g g-ext"></i>대시보드에서 처리</span>
+      <span class="hint">휠: 레인 스크롤 · Shift+휠/드래그: 시간 이동 · Ctrl+휠: 확대</span>
+    </div>
+  </section>
+  <aside id="panel">
+    <div id="cursor-bar">
+      <button id="prev" title="이전 대기 결정">◀</button>
+      <div id="cursor-pos">대기 결정 없음</div>
+      <button id="next" title="다음 대기 결정">▶</button>
+    </div>
+    <div id="detail"></div>
+    <details id="cmdlog-wrap">
+      <summary>보낸 명령 기록</summary>
+      <div id="cmdlog"></div>
+    </details>
+  </aside>
+</main>
+<script src="static/app.js"></script>
+</body>
+</html>

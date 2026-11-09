@@ -1,0 +1,830 @@
+/* Decision timeline (claunch-al7b9).
+
+   X = time (left -> right). Y = topic lanes (beads issue tree, grouped in
+   category bands; D2). On top, one serialized main timeline of the user's
+   decisions (D1):
+
+   - a decision sits at x = its occurrence time;
+   - a decision closer than DELTA px to the previous one is pushed right to
+     prev + DELTA (linear probing), so the order never changes; the projection
+     line from its lane diamond leans by the offset, which shows it was moved;
+   - state is a glyph: ◇ open, ● closed by the user, ○ closed by someone else;
+   - a run of more than BUNDLE_MAX decisions packed together is drawn as one
+     bundle with its count, expandable;
+   - the cursor is the leftmost open decision: the panel shows it, and acting
+     on it moves the cursor to the next.
+
+   Everything the page fetches is a relative URL (works under /t/<name>/). */
+"use strict";
+
+const DELTA = 14;          // min px between two main-line glyphs
+const BUNDLE_MAX = 10;     // more than this packed -> bundle
+const GUTTER = 330;        // lane label column (px)
+const AXIS_H = 26;
+const MAIN_H = 96;
+const LANE_H = 26;
+const BAND_H = 24;
+const DISPLAY_ONLY = new Set(["kill", "spawn", "restart", "plan", "wrapup"]);
+const SOURCE_LABEL = {
+  gate: "cflow 게이트", qa: "QA 질문", ask: "thread 질문", kill: "kill 승인 요청",
+  spawn: "spawn 승인 요청", restart: "데몬 재기동 승인", plan: "plan 결정", wrapup: "wrapup 검토",
+  transcript: "에이전트 보고", thread: "thread 메시지", session: "세션", nudge: "응답 재촉",
+};
+const STATE_LABEL = { open: "대기", user: "사용자가 처리", other: "사용자 아닌 주체가 닫음" };
+
+const $ = (s) => document.querySelector(s);
+const svg = $("#canvas");
+const tip = $("#tip");
+const st = {
+  view: null, hours: 24, t0: 0, t1: 0, scrollY: 0, width: 0, height: 0,
+  selected: null, selectedLane: null, expanded: new Set(), cursorIdx: 0,
+  ov: { project: true, mesh: false, reports: true }, version: -1, staticHash: null,
+  layout: null, drag: null,
+};
+
+/* ---------- data ---------- */
+async function getJSON(url, opts) {
+  const r = await fetch(url, opts);
+  if (r.status === 401) { location.href = "login"; throw new Error("login"); }
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok && !("ok" in d)) throw new Error(d.error || r.status);
+  return d;
+}
+
+async function load(fit) {
+  const v = await getJSON(`api/view?hours=${st.hours}`);
+  st.view = v;
+  st.version = v.version;
+  if (st.staticHash && st.staticHash !== v.static) { location.reload(); return; }
+  st.staticHash = v.static;
+  if (fit || !st.t1) fitWindow();
+  else {
+    // keep the user's zoom, but follow "now" if it was in view
+    const nowMs = Date.parse(v.now);
+    if (st.t1 >= nowMs - 60e3 * 2) { const w = st.t1 - st.t0; st.t1 = nowMs + w * 0.04; st.t0 = st.t1 - w; }
+  }
+  computeLayout();
+  renderStatus();
+  render();
+  if (!st.selected && !st.selectedLane) selectCursor();
+  else if (st.panelFor !== `${st.selected}|${st.selectedLane}|${st.view.version}`) renderPanel();
+}
+
+function fitWindow() {
+  const nowMs = Date.parse(st.view.now);
+  const from = Date.parse(st.view.from);
+  const w = nowMs - from;
+  st.t0 = from - w * 0.01;
+  st.t1 = nowMs + w * 0.04;
+}
+
+async function poll() {
+  try {
+    const v = await getJSON("api/version");
+    if (st.staticHash && v.static !== st.staticHash) { location.reload(); return; }
+    if (v.version !== st.version) await load(false);
+  } catch (e) { /* status shows staleness */ }
+  setTimeout(poll, 3000);
+}
+
+/* ---------- layout ---------- */
+function computeLayout() {
+  const v = st.view;
+  const rows = [];      // {type:'band'|'lane', y, ...}
+  const laneY = {};
+  let y = 0;
+  for (const b of v.bands) {
+    rows.push({ type: "band", y, band: b });
+    y += BAND_H;
+    for (const l of b.lanes) {
+      rows.push({ type: "lane", y, lane: l, band: b.name });
+      laneY[l.id] = y + LANE_H / 2;
+      y += LANE_H;
+    }
+  }
+  const decisions = v.decisions;
+  const open = decisions.filter((d) => d.state === "open");
+  st.layout = { rows, laneY, total: y, decisions, open };
+  st.cursorIdx = Math.min(st.cursorIdx, Math.max(0, open.length - 1));
+}
+
+function xOf(ms) { return GUTTER + (ms - st.t0) / (st.t1 - st.t0) * (st.width - GUTTER); }
+function tOf(x) { return st.t0 + (x - GUTTER) / (st.width - GUTTER) * (st.t1 - st.t0); }
+
+/* D1: main-line positions with linear probing, bundles for dense runs. */
+function mainPositions() {
+  const out = [];       // {kind:'one', d, x, xo} | {kind:'bundle', items, x, w, id}
+  const fromMs = Date.parse(st.view.from);
+  const all = st.layout.decisions;
+  // decisions that started before the window: one explicit block at the left edge
+  const before = all.filter((d) => Date.parse(d.t) < fromMs);
+  const ds = all.filter((d) => Date.parse(d.t) >= fromMs);
+  let i = 0;
+  let prevX = -Infinity;
+  const left = GUTTER + 4;
+  if (before.length) {
+    out.push({ kind: "backlog", items: before, x: GUTTER + 6, w: 84, id: "backlog" });
+    prevX = GUTTER + 6 + 84 + 4;
+  }
+  while (i < ds.length) {
+    // a run: consecutive decisions whose occurrence x are within DELTA of each other
+    let j = i;
+    const xs = [];
+    while (j < ds.length) {
+      const xo = Math.max(left, xOf(Date.parse(ds[j].t)));
+      if (j > i && xo - xs[xs.length - 1] >= DELTA) break;
+      xs.push(xo); j++;
+    }
+    const run = ds.slice(i, j);
+    const id = `${run[0].key}~${run.length}`;
+    if (run.length > BUNDLE_MAX && !st.expanded.has(id)) {
+      const x = Math.max(xs[0], prevX + DELTA);
+      out.push({ kind: "bundle", items: run, x, w: 46, id, xo: xs[0] });
+      prevX = x + 46;
+    } else {
+      run.forEach((d, k) => {
+        const x = Math.max(xs[k], prevX + DELTA);
+        out.push({ kind: "one", d, x, xo: xs[k], id: run.length > BUNDLE_MAX ? id : null });
+        prevX = x;
+      });
+    }
+    i = j;
+  }
+  return out;
+}
+
+/* ---------- render ---------- */
+const NS = "http://www.w3.org/2000/svg";
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function trunc(s, n) { s = String(s || ""); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
+/* truncate to an estimated pixel width (CJK ~12px, others ~7px at 12px font) */
+function fitPx(s, px) {
+  s = String(s || "");
+  let w = 0, i = 0;
+  for (; i < s.length; i++) { w += s.charCodeAt(i) > 0x2e80 ? 12 : 7; if (w > px) break; }
+  return i < s.length ? s.slice(0, Math.max(0, i - 1)) + "…" : s;
+}
+
+function hashHue(s) { let h = 0; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h % 360; }
+function projectFill(p) { return `hsla(${hashHue(p)}, 60%, 55%, 0.10)`; }
+
+function glyph(d, x, y, r, extra = "") {
+  const ext = DISPLAY_ONLY.has(d.source);
+  if (d.state === "open") {
+    const cls = ext ? "d-ext" : "d-open";
+    return `<path class="${cls} hit" ${extra} d="M${x} ${y - r}L${x + r} ${y}L${x} ${y + r}L${x - r} ${y}Z"/>`;
+  }
+  const cls = d.state === "user" ? "d-user" : "d-other";
+  return `<circle class="${cls} hit" ${extra} cx="${x}" cy="${y}" r="${r * 0.72}"/>`;
+}
+
+function ticks() {
+  const span = st.t1 - st.t0;
+  const pxPerMs = (st.width - GUTTER) / span;
+  const steps = [5, 15, 30, 60, 180, 360, 720, 1440].map((m) => m * 60e3);
+  const step = steps.find((s) => s * pxPerMs >= 80) || steps[steps.length - 1];
+  const out = [];
+  const tzOff = new Date().getTimezoneOffset() * 60e3;
+  let t = Math.ceil((st.t0 - tzOff) / step) * step + tzOff;
+  for (; t <= st.t1; t += step) out.push(t);
+  return { out, step };
+}
+
+function fmtTime(ms, withDay) {
+  const d = new Date(ms);
+  const hm = d.toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false });
+  return withDay ? `${d.getMonth() + 1}/${d.getDate()} ${hm}` : hm;
+}
+function fmtDur(ms) {
+  const m = Math.round(ms / 60e3);
+  if (m < 60) return `${m}분`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}시간 ${m % 60}분`;
+  return `${Math.floor(h / 24)}일 ${h % 24}시간`;
+}
+
+function render() {
+  if (!st.view) return;
+  const rect = svg.getBoundingClientRect();
+  st.width = rect.width; st.height = rect.height;
+  const W = st.width, H = st.height;
+  const lanesTop = AXIS_H + MAIN_H;
+  const viewH = H - lanesTop;
+  st.scrollY = Math.max(0, Math.min(st.scrollY, Math.max(0, st.layout.total - viewH + 40)));
+  const sy = st.scrollY;
+  const v = st.view;
+  const nowMs = Date.parse(v.now);
+  const fromMs = Date.parse(v.from);
+  const parts = [];
+
+  parts.push(`<defs><clipPath id="clip-lanes"><rect x="0" y="${lanesTop}" width="${W}" height="${viewH}"/></clipPath>
+    <clipPath id="clip-draw"><rect x="${GUTTER}" y="0" width="${W - GUTTER}" height="${H}"/></clipPath></defs>`);
+
+  // ---- lanes layer (scrolls) ----
+  const L = [];
+  const { out: tk, step } = ticks();
+  for (const t of tk) {
+    const x = xOf(t);
+    L.push(`<line class="grid" x1="${x}" x2="${x}" y1="${lanesTop}" y2="${H}"/>`);
+  }
+  const vis = (y) => y + lanesTop - sy > lanesTop - 40 && y + lanesTop - sy < H + 40;
+  const Y = (y) => y + lanesTop - sy;
+  const laneY = st.layout.laneY;
+
+  // overlays first (under everything)
+  if (st.ov.project || st.ov.mesh) {
+    for (const s of v.segments) {
+      const ly = laneY[s.lane];
+      if (ly === undefined || !vis(ly)) continue;
+      const x0 = Math.max(GUTTER, xOf(Date.parse(s.start)));
+      const x1 = Math.min(W, xOf(Date.parse(s.end)));
+      if (x1 <= x0) continue;
+      if (st.ov.project && s.project)
+        L.push(`<rect x="${x0}" y="${Y(ly) - LANE_H / 2 + 1}" width="${x1 - x0}" height="${LANE_H - 2}" fill="${projectFill(s.project)}"><title>project: ${esc(s.project)} · ${esc(s.session)}</title></rect>`);
+      if (st.ov.mesh) (s.meshes || []).slice(0, 3).forEach((m, k) => {
+        const inset = 2 + k * 3;
+        L.push(`<rect class="ov-mesh" x="${x0 + inset}" y="${Y(ly) - LANE_H / 2 + inset}" width="${Math.max(2, x1 - x0 - 2 * inset)}" height="${LANE_H - 2 * inset}" style="stroke:hsl(${hashHue(m)},55%,45%)"><title>mesh: ${esc(m)} · ${esc(s.session)}</title></rect>`);
+        if (k === 0 && x1 - x0 > 60) L.push(`<text class="ov-mesh-text" x="${x0 + 4}" y="${Y(ly) - LANE_H / 2 + 9}" style="fill:hsl(${hashHue(m)},55%,45%)">${esc(trunc(m, 18))}</text>`);
+      });
+    }
+  }
+
+  // band backgrounds + lane rows
+  for (const r of st.layout.rows) {
+    if (!vis(r.y)) continue;
+    if (r.type === "band") {
+      L.push(`<rect class="band-bg" x="0" y="${Y(r.y)}" width="${W}" height="${BAND_H}"/>`);
+    }
+  }
+  // session segments (lane lines), forks/joins
+  for (const s of v.segments) {
+    const ly = laneY[s.lane];
+    if (ly === undefined || !vis(ly)) continue;
+    const x0 = Math.max(GUTTER, xOf(Date.parse(s.start)));
+    const x1 = Math.min(W, xOf(Date.parse(s.end)));
+    if (x1 <= x0) continue;
+    const alive = s.status !== "exited";
+    L.push(`<line class="${alive ? "seg-alive" : "seg"}" x1="${x0}" x2="${x1}" y1="${Y(ly)}" y2="${Y(ly)}"><title>${esc(s.session)} (${esc(s.status)})</title></line>`);
+  }
+  for (const e of v.edges) {
+    const a = laneY[e.from], b = laneY[e.to];
+    if (a === undefined || b === undefined) continue;
+    const x = xOf(Date.parse(e.t));
+    if (x < GUTTER) continue;
+    const ya = Y(a), yb = Y(b), dx = 18;
+    const cls = e.type === "fork" ? "fork" : "join";
+    const involved = st.selectedLane && (e.from === st.selectedLane || e.to === st.selectedLane);
+    if (!involved) {
+      // a stub at the child lane only: the full curve is drawn for the selected lane
+      const yc = e.type === "fork" ? yb : ya;
+      L.push(`<path class="${cls}" d="M${x} ${yc - 7}V${yc + 7}" style="opacity:.5"><title>${e.type === "fork" ? "분화" : "합류"}: ${esc(e.session)} (레인을 선택하면 연결선이 보입니다)</title></path>`);
+      continue;
+    }
+    L.push(`<path class="${cls}" d="M${x - (e.type === "fork" ? dx : 0)} ${ya} C ${x} ${ya}, ${x - dx} ${yb}, ${x + (e.type === "fork" ? 0 : dx)} ${yb}"><title>${e.type === "fork" ? "분화" : "합류"}: ${esc(e.session)}</title></path>`);
+  }
+  // reports & life events
+  if (st.ov.reports) for (const ev of v.events) {
+    const ly = laneY[ev.lane];
+    if (ly === undefined || !vis(ly)) continue;
+    const x = xOf(Date.parse(ev.t));
+    if (x < GUTTER || x > W) continue;
+    const y = Y(ly);
+    const at = `data-ev="${esc(ev.key)}"`;
+    if (ev.source === "transcript") L.push(`<line class="rep hit" ${at} x1="${x}" x2="${x}" y1="${y - 7}" y2="${y + 7}"/>`);
+    else if (ev.kind === "user") L.push(`<path class="rep-user hit" ${at} d="M${x} ${y - 6}L${x + 5} ${y + 4}L${x - 5} ${y + 4}Z"/>`);
+    else if (ev.source === "thread") L.push(`<rect class="rep-thread hit" ${at} x="${x - 3}" y="${y - 3}" width="6" height="6" rx="1"/>`);
+    else if (ev.source === "nudge") L.push(`<circle class="rep-nudge hit" ${at} cx="${x}" cy="${y}" r="5"/>`);
+    else if (ev.kind === "life") {
+      const end = ev.key.endsWith(":end");
+      L.push(`<path class="seg-cap hit" ${at} d="M${x} ${y - 6}V${y + 6}${end ? `M${x - 4} ${y}H${x}` : `M${x} ${y}H${x + 4}`}"/>`);
+    }
+  }
+  // decisions in lanes: diamond at occurrence + wait bar
+  for (const d of st.layout.decisions) {
+    const ly = laneY[d.lane];
+    if (ly === undefined || !vis(ly)) continue;
+    const t = Date.parse(d.t);
+    const x = Math.max(GUTTER + 2, xOf(t));
+    const y = Y(ly);
+    const xe = d.state === "open" ? xOf(nowMs) : (d.t_close ? xOf(Date.parse(d.t_close)) : x);
+    if (xe > x + 1) L.push(`<line class="${d.state === "open" ? "wait-open" : "wait-closed"}" x1="${x}" x2="${Math.min(W, xe)}" y1="${y}" y2="${y}"/>`);
+    L.push(glyph(d, x, y, 6, `data-dec="${esc(d.key)}"`));
+    if (st.selected === d.key) L.push(`<circle class="sel-ring" cx="${x}" cy="${y}" r="11"/>`);
+  }
+  parts.push(`<g clip-path="url(#clip-lanes)"><g clip-path="url(#clip-draw)">${L.join("")}</g>`);
+
+  // gutter (labels), drawn over the drawing area's left edge
+  const G = [`<rect class="gutter-bg" x="0" y="${lanesTop}" width="${GUTTER}" height="${viewH}"/>`];
+  for (const r of st.layout.rows) {
+    if (!vis(r.y)) continue;
+    if (r.type === "band") {
+      const b = r.band;
+      G.push(`<rect class="band-bg" x="0" y="${Y(r.y)}" width="${GUTTER}" height="${BAND_H}"/>`);
+      G.push(`<text class="band-text" x="8" y="${Y(r.y) + 16}">${esc(trunc(b.name, 34))}</text>`);
+      G.push(`<text class="band-sub" x="${GUTTER - 8}" y="${Y(r.y) + 16}" text-anchor="end">${b.lanes.length}레인${b.open ? ` · 대기 ${b.open}` : ""}${b.categorized ? "" : ""}</text>`);
+    } else {
+      const l = r.lane;
+      const y = Y(r.y);
+      const ix = 10 + l.depth * 14;
+      const sel = st.selectedLane === l.id ? " lane-sel" : "";
+      const id = l.kind === "issue" ? l.ref : l.kind === "session" ? l.ref : "";
+      G.push(`<g class="lane-row${sel} hit" data-lane="${esc(l.id)}"><rect class="lane-hit" x="0" y="${y}" width="${GUTTER}" height="${LANE_H}"/>`);
+      if (l.depth > 0) G.push(`<path class="lane-tree" d="M${ix - 8} ${y - 4}V${y + LANE_H / 2}H${ix - 2}"/>`);
+      G.push(`<text class="lane-id" x="${ix}" y="${y + 17}">${esc(trunc(id, 22))}</text>`);
+      const tx = ix + Math.min(150, 7 * Math.min(22, id.length) + 8);
+      G.push(`<text class="lane-text" x="${tx}" y="${y + 17}">${esc(fitPx(l.title, GUTTER - tx - (l.open ? 42 : 10)))}<title>${esc(l.title)}${l.status ? ` (${esc(l.status)})` : ""}\n세션: ${esc(l.sessions.join(", "))}</title></text>`);
+      if (l.open) G.push(`<text class="band-sub" x="${GUTTER - 8}" y="${y + 17}" text-anchor="end" style="fill:var(--open);font-weight:700">◇${l.open}</text>`);
+      G.push(`</g>`);
+    }
+  }
+  G.push(`<line class="gutter-edge" x1="${GUTTER}" x2="${GUTTER}" y1="${lanesTop}" y2="${H}"/>`);
+  parts.push(G.join("") + `</g>`);
+
+  // ---- axis + main timeline (fixed) ----
+  const M = [`<rect class="main-bg" x="0" y="0" width="${W}" height="${lanesTop}"/>`];
+  let lastDay = "";
+  for (const t of tk) {
+    const x = xOf(t);
+    if (x < GUTTER) continue;
+    const d = new Date(t);
+    const day = `${d.getMonth() + 1}/${d.getDate()}`;
+    const showDay = day !== lastDay && (d.getHours() === 0 && d.getMinutes() === 0 || !lastDay);
+    M.push(`<line class="grid" x1="${x}" x2="${x}" y1="${AXIS_H - 6}" y2="${lanesTop}"/>`);
+    M.push(`<text class="${showDay ? "axis-day" : "axis-text"}" x="${x + 3}" y="15">${showDay ? fmtTime(t, true) : fmtTime(t, false)}</text>`);
+    lastDay = day;
+  }
+  const my = AXIS_H + MAIN_H / 2 + 6;
+  M.push(`<text class="main-label" x="10" y="${AXIS_H + 26}">나의 결정 (메인 타임라인)</text>`);
+  M.push(`<text class="main-sub" x="10" y="${AXIS_H + 44}">발생 시각 순 · 겹치면 오른쪽으로 ${DELTA}px씩</text>`);
+  M.push(`<text class="main-sub" x="10" y="${AXIS_H + 60}">대기 ${st.layout.open.length}건 · 구간 안 ${st.layout.decisions.length}건</text>`);
+  M.push(`<line class="gutter-edge" x1="${GUTTER}" x2="${GUTTER}" y1="${AXIS_H}" y2="${lanesTop}"/>`);
+  M.push(`<line class="main-line" x1="${GUTTER}" x2="${W}" y1="${my}" y2="${my}"/>`);
+  if (xOf(fromMs) > GUTTER + 2) M.push(`<line class="grid" x1="${xOf(fromMs)}" x2="${xOf(fromMs)}" y1="${AXIS_H}" y2="${lanesTop}" style="stroke-dasharray:2 3"/>`);
+
+  const pos = mainPositions();
+  st.mainPos = pos;
+  const cursor = st.layout.open[st.cursorIdx];
+  const P = [];   // projection lines (drawn above lanes, below main glyphs)
+  for (const p of pos) {
+    if (p.kind === "backlog") {
+      const nOpen = p.items.filter((d) => d.state === "open").length;
+      const oldest = p.items[0];
+      M.push(`<g class="hit" data-backlog="1"><rect class="bundle" x="${p.x}" y="${my - 13}" width="${p.w}" height="26" rx="6" style="stroke-dasharray:4 2"/>
+        <text class="bundle-text" x="${p.x + p.w / 2}" y="${my + 4}" text-anchor="middle">◇ ${nOpen}건</text></g>`);
+      M.push(`<text class="main-sub" x="${p.x}" y="${my + 28}" style="fill:var(--open)">구간 이전부터 대기</text>`);
+      M.push(`<text class="main-sub" x="${p.x}" y="${my + 42}">${fmtTime(Date.parse(oldest.t), true)}부터</text>`);
+      continue;
+    }
+    if (p.kind === "bundle") {
+      const nOpen = p.items.filter((d) => d.state === "open").length;
+      M.push(`<g class="hit" data-bundle="${esc(p.id)}"><rect class="${nOpen ? "bundle" : "bundle-done"}" x="${p.x}" y="${my - 11}" width="${p.w}" height="22" rx="6"/>
+        <text class="bundle-text" x="${p.x + p.w / 2}" y="${my + 4}" text-anchor="middle">${p.items.length}건</text>
+        <title>${p.items.length}건이 ${DELTA}px 안에 몰려 있어 묶었습니다 (대기 ${nOpen}건). 누르면 펼칩니다.</title></g>`);
+      if (nOpen) M.push(`<text class="main-sub" x="${p.x + p.w / 2}" y="${my + 26}" text-anchor="middle" style="fill:var(--open)">대기 ${nOpen}</text>`);
+      continue;
+    }
+    const d = p.d;
+    M.push(glyph(d, p.x, my, 8, `data-dec="${esc(d.key)}"`));
+    const ly = laneY[d.lane];
+    const showProj = d.state === "open" || st.selected === d.key;
+    if (showProj && ly !== undefined) {
+      const yl = Y(ly);
+      const ylc = Math.max(lanesTop, Math.min(H, yl));
+      const xl = Math.max(GUTTER + 2, xOf(Date.parse(d.t)));
+      P.push(`<path class="${st.selected === d.key ? "proj proj-sel" : "proj"}" d="M${p.x} ${my + 8} L${p.x} ${lanesTop - 4} L${xl} ${Math.min(ylc, lanesTop + 6)} L${xl} ${ylc - (yl === ylc ? 7 : 0)}"/>`);
+    }
+    if (st.selected === d.key) M.push(`<circle class="sel-ring" cx="${p.x}" cy="${my}" r="13"/>`);
+    if (cursor && cursor.key === d.key) {
+      M.push(`<circle class="cursor-ring" cx="${p.x}" cy="${my}" r="15"/>`);
+      M.push(`<text class="cursor-text" x="${p.x}" y="${my - 20}" text-anchor="middle">다음 결정</text>`);
+    }
+  }
+  // the bundle holding the cursor gets the ring too
+  if (cursor) for (const p of pos) if ((p.kind === "bundle" || p.kind === "backlog") && p.items.some((d) => d.key === cursor.key)) {
+    M.push(`<rect class="cursor-ring" x="${p.x - 4}" y="${my - 15}" width="${p.w + 8}" height="30" rx="8"/>`);
+    M.push(`<text class="cursor-text" x="${p.x + p.w / 2}" y="${my - 20}" text-anchor="middle">다음 결정</text>`);
+  }
+  // now line across everything
+  const xn = xOf(nowMs);
+  const N = [`<line class="now-line" x1="${xn}" x2="${xn}" y1="${AXIS_H - 6}" y2="${H}"/>`,
+    `<text class="now-text" x="${xn - 4}" y="${AXIS_H + 12}" text-anchor="end">지금</text>`];
+
+  parts.push(`<g clip-path="url(#clip-draw)">${P.join("")}</g>`);
+  parts.push(M.join(""));
+  parts.push(`<g clip-path="url(#clip-draw)">${N.join("")}</g>`);
+  svg.innerHTML = parts.join("");
+}
+
+function renderStatus() {
+  const v = st.view;
+  const bad = Object.entries(v.collectors || {}).filter(([, s]) => !s.ok);
+  const demo = (v.relay && v.relay.demo) || {};
+  const relay = demo.relay ? (demo.connected ? `<span class="ok">relay ${esc(demo.relay)} 연결됨</span>` : `<span class="bad">relay ${esc(demo.relay)} 끊김</span>`) : "relay 미사용";
+  const last = Object.values(v.collectors || {}).map((s) => s.at).sort().pop();
+  $("#status").innerHTML = `${relay} · 수집 ${last ? fmtTime(Date.parse(last)) : "–"}${bad.length ? ` · <span class="bad" title="${esc(bad.map(([k, s]) => `${k}: ${s.error}`).join("\n"))}">수집 실패 ${bad.length}</span>` : ""}`;
+  const openAll = st.layout.open;
+  const exited = openAll.filter((d) => (v.sessions[d.session] || {}).status === "exited").length;
+  $("#n-open").textContent = `${openAll.length}`;
+  $("#n-split").textContent = `실행 중 세션 ${openAll.length - exited} · 종료된 세션 ${exited}`;
+  $("#chip-open").title = `대기 ${openAll.length}건 = 실행 중 세션 ${openAll.length - exited}건 + 종료된 세션에 남은 ${exited}건`;
+  $("#n-dec").textContent = `${st.layout.decisions.length}`;
+}
+
+/* ---------- panel ---------- */
+function mdLite(src) {
+  const lines = String(src || "").replace(/\r/g, "").split("\n");
+  const out = [];
+  let i = 0;
+  const inline = (s) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+  while (i < lines.length) {
+    const ln = lines[i];
+    if (/^```/.test(ln)) {
+      const buf = []; i++;
+      while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
+      i++; out.push(`<pre>${esc(buf.join("\n"))}</pre>`); continue;
+    }
+    if (/^\s*\|.*\|\s*$/.test(ln)) {
+      const rows = [];
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(lines[i++]);
+      const cells = rows.filter((r) => !/^\s*\|[\s:|-]+\|\s*$/.test(r)).map((r) => r.trim().slice(1, -1).split("|"));
+      out.push(`<table>${cells.map((c, k) => `<tr>${c.map((x) => `<${k ? "td" : "th"}>${inline(x.trim())}</${k ? "td" : "th"}>`).join("")}</tr>`).join("")}</table>`);
+      continue;
+    }
+    const h = /^(#{1,4})\s+(.*)/.exec(ln);
+    if (h) { out.push(`<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`); i++; continue; }
+    if (/^\s*([-*]|\d+\.)\s+/.test(ln)) {
+      const buf = [];
+      while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) buf.push(lines[i++].replace(/^\s*([-*]|\d+\.)\s+/, ""));
+      out.push(`<ul>${buf.map((b) => `<li>${inline(b)}</li>`).join("")}</ul>`); continue;
+    }
+    if (!ln.trim()) { i++; continue; }
+    const buf = [];
+    while (i < lines.length && lines[i].trim() && !/^(```|#{1,4}\s|\s*\||\s*([-*]|\d+\.)\s)/.test(lines[i])) buf.push(lines[i++]);
+    out.push(`<p>${buf.map(inline).join("<br>")}</p>`);
+  }
+  return out.join("");
+}
+
+function laneLabel(laneId) {
+  for (const b of st.view.bands) for (const l of b.lanes) if (l.id === laneId) return { ...l, band: b.name };
+  return null;
+}
+
+function selectCursor() {
+  const c = st.layout.open[st.cursorIdx];
+  st.selected = c ? c.key : null;
+  st.selectedLane = c ? c.lane : null;
+  renderPanel();
+  render();
+}
+
+function moveCursor(delta) {
+  const n = st.layout.open.length;
+  if (!n) return;
+  st.cursorIdx = (st.cursorIdx + delta + n) % n;
+  selectCursor();
+  revealSelected();
+}
+
+function revealSelected() {
+  const d = st.layout.decisions.find((x) => x.key === st.selected);
+  if (!d) return;
+  const ly = st.layout.laneY[d.lane];
+  const viewH = st.height - AXIS_H - MAIN_H;
+  if (ly !== undefined && (ly < st.scrollY + 20 || ly > st.scrollY + viewH - 20)) st.scrollY = Math.max(0, ly - viewH / 3);
+  const t = Date.parse(d.t);
+  if (t < st.t0 || t > st.t1) { const w = st.t1 - st.t0; st.t0 = t - w * 0.3; st.t1 = st.t0 + w; }
+  render();
+}
+
+function facts(d) {
+  const s = st.view.sessions[d.session] || {};
+  const lane = laneLabel(d.lane);
+  const t = Date.parse(d.t);
+  const end = d.state === "open" ? Date.parse(st.view.now) : (d.t_close ? Date.parse(d.t_close) : t);
+  return `<dl class="facts">
+    <dt>세션</dt><dd>${esc(d.session || "–")} ${s.status ? `<span class="badge">${esc(s.status)}</span>` : ""}${s.role ? ` <span class="badge">${esc(s.role)}</span>` : ""}</dd>
+    <dt>레인</dt><dd>${lane ? `${esc(lane.ref)} · ${esc(trunc(lane.title, 60))}` : esc(d.lane)}</dd>
+    ${lane ? `<dt>밴드</dt><dd>${esc(lane.band)}</dd>` : ""}
+    ${s.project ? `<dt>project</dt><dd>${esc(s.project)}</dd>` : ""}
+    <dt>발생</dt><dd>${fmtTime(t, true)}</dd>
+    <dt>${d.state === "open" ? "대기" : "처리까지"}</dt><dd>${fmtDur(end - t)}</dd>
+    ${d.state !== "open" ? `<dt>닫힘</dt><dd>${d.t_close ? fmtTime(Date.parse(d.t_close), true) : "–"} · ${esc(d.closer || "")}</dd>` : ""}
+  </dl>`;
+}
+
+function renderPanel() {
+  const el = $("#detail");
+  // a refresh must not wipe what the user is typing: keep the panel while a textarea holds text
+  const typing = [...el.querySelectorAll("textarea")].some((t) => t.value.trim());
+  const same = st.panelSel === `${st.selected}|${st.selectedLane}`;
+  st.panelFor = `${st.selected}|${st.selectedLane}|${st.view ? st.view.version : ""}`;
+  if (typing && same) return;
+  st.panelSel = `${st.selected}|${st.selectedLane}`;
+  const n = st.layout.open.length;
+  const cur = st.layout.open.findIndex((d) => d.key === st.selected);
+  $("#cursor-pos").textContent = n ? (cur >= 0 ? `대기 결정 ${cur + 1} / ${n}` : `대기 ${n}건 · 선택한 항목은 대기 아님`) : "대기 결정 없음";
+  const d = st.layout.decisions.find((x) => x.key === st.selected);
+  if (d) { el.innerHTML = decisionCard(d); wireDecision(d); loadFeed(d.session); loadBody(d); return; }
+  const ev = st.view.events.find((x) => x.key === st.selected);
+  if (ev) { el.innerHTML = eventCard(ev); wireSession(ev.session, ev); loadFeed(ev.session); return; }
+  if (st.selectedLane) { el.innerHTML = laneCard(st.selectedLane); const l = laneLabel(st.selectedLane); const sname = l && l.sessions[l.sessions.length - 1]; if (sname) { wireSession(sname); loadFeed(sname); } return; }
+  el.innerHTML = `<div class="empty">대기 중인 결정이 없습니다. 캔버스에서 사건이나 레인을 누르면 여기에 표시됩니다.</div>`;
+}
+
+function stateBadge(d) {
+  return `<span class="badge badge-${d.state}">${d.state === "open" ? "◇" : d.state === "user" ? "●" : "○"} ${STATE_LABEL[d.state] || d.state}</span>`;
+}
+
+function decisionCard(d) {
+  const p = d.payload || {};
+  let actions = "";
+  if (d.state === "open" && DISPLAY_ONLY.has(d.source)) {
+    actions = `<div class="section"><h3>처리</h3><p class="note">1차 데모에서는 이 종류의 결정을 표시만 합니다(되돌리기 어려운 명령, claunch-al7b9.2). 대시보드에서 처리하세요.</p>
+      <a href="${esc(st.view.dashboard)}" target="_blank" rel="noopener">claunch 대시보드 열기 ↗</a> <span class="note">세션 ${esc(d.session)}</span></div>`;
+  } else if (d.state === "open" && d.source === "gate") {
+    const card = p.card || {};
+    const kind = card.kind || p.gate_kind;
+    let opts = [];
+    if (kind === "ask" || kind === "choose") opts = (card.options || []).map((o) => ({ v: o.name || String(o), d: o.description || "", rec: card.recommended === (o.name || o) }));
+    else if (kind === "loop_limit" || kind === "visit_limit") opts = kind === "visit_limit" ? [{ v: "1", d: "한 번 더 방문 허용" }, { v: "stop", d: "여기서 멈춤 (outcome fail)" }] : [{ v: "5", d: "5회 더" }, { v: "15", d: "15회 더" }, { v: "stop", d: "루프 멈춤 (outcome fail)" }];
+    else if (kind === "move") opts = [{ v: "approve", d: `이동 승인: ${card.label || ""}` }, { v: "deny", d: "거절" }];
+    actions = opts.length ? `<div class="section"><h3>응답 (${esc(kind)})</h3><div class="opts">${opts.map((o) => `<button class="opt${o.rec ? " rec" : ""}" data-opt="${esc(o.v)}">${esc(o.v)}<span class="od">${esc(o.d)}</span></button>`).join("")}</div>
+      <div class="section"><h3>이유 (선택, reframe는 필수)</h3><textarea id="reason"></textarea></div><div id="confirm"></div></div>`
+      : `<div class="section"><p class="note">'${esc(kind)}' 게이트는 여기서 답할 수 없습니다. 대시보드의 run 페이지를 여세요.</p><a href="${esc(st.view.dashboard)}" target="_blank" rel="noopener">대시보드 ↗</a></div>`;
+  } else if (d.state === "open" && d.source === "qa") {
+    const opts = (p.options || []).map((o) => o.label);
+    if (p.rediscuss && p.rediscuss.label) opts.push(p.rediscuss.label);
+    actions = `<div class="section"><h3>답 (${p.multi ? "여러 개 선택" : "하나 선택"} · 메모)</h3><div class="opts">${opts.map((o) => `<button class="opt" data-choice="${esc(o)}">${esc(o)}</button>`).join("")}</div>
+      <div class="section"><h3>메모</h3><textarea id="reason"></textarea></div><button id="send-qa" class="primary">보내기 전 확인</button><div id="confirm"></div></div>`;
+  } else if (d.state === "open" && d.source === "ask") {
+    const t = p.ask_type;
+    const opts = t === "approve" ? ["approve", "deny"] : t === "choice" ? (p.choices || []) : [];
+    actions = `<div class="section"><h3>답 (${esc(t)})</h3><div class="opts">${opts.map((o) => `<button class="opt" data-opt="${esc(o)}">${esc(o)}</button>`).join("")}</div>
+      <div class="section"><h3>${t === "text" ? "답변 (필수)" : "메모 (선택)"}</h3><textarea id="reason"></textarea></div>${t === "text" ? `<button id="send-ask" class="primary">보내기 전 확인</button>` : ""}<div id="confirm"></div></div>`;
+  }
+  return `<div class="card-head"><span class="badge">${esc(SOURCE_LABEL[d.source] || d.source)}</span>${stateBadge(d)}</div>
+    <div class="title">${esc(d.title)}</div>${facts(d)}
+    ${d.body || d.body_more ? `<div class="body" id="dec-body">${mdLite(d.body)}${d.body_more ? `<p class="note">…전문을 불러오는 중</p>` : ""}</div>` : ""}
+    ${actions}
+    <div id="result"></div>
+    ${sessionTools(d.session, p.thread ? { thread: p.thread, title: p.thread_title } : null)}`;
+}
+
+function eventCard(ev) {
+  const t = Date.parse(ev.t);
+  return `<div class="card-head"><span class="badge">${esc(SOURCE_LABEL[ev.source] || ev.source)}</span></div>
+    <div class="title">${esc(trunc(ev.title, 120))}</div>
+    <dl class="facts"><dt>세션</dt><dd>${esc(ev.session)}</dd><dt>시각</dt><dd>${fmtTime(t, true)}</dd></dl>
+    <div class="body" id="ev-body">${mdLite(ev.excerpt)}</div><div id="result"></div>
+    ${sessionTools(ev.session, ev.key.startsWith("tmsg:") || ev.key.startsWith("umsg:") ? { thread: ev.key.split(":")[1], title: ev.title } : null)}`;
+}
+
+function laneCard(laneId) {
+  const l = laneLabel(laneId);
+  if (!l) return "";
+  const decs = st.layout.decisions.filter((d) => d.lane === laneId);
+  return `<div class="card-head"><span class="badge">${l.kind === "issue" ? "beads 이슈" : "세션"}</span>${l.status ? `<span class="badge">${esc(l.status)}</span>` : ""}</div>
+    <div class="title">${esc(l.ref)} · ${esc(l.title)}</div>
+    <dl class="facts"><dt>밴드</dt><dd>${esc(l.band)}</dd><dt>세션</dt><dd>${esc(l.sessions.join(", ") || "–")}</dd>
+    <dt>결정</dt><dd>대기 ${decs.filter((d) => d.state === "open").length} · 구간 안 ${decs.length}</dd></dl>
+    <div id="result"></div>${sessionTools(l.sessions[l.sessions.length - 1])}`;
+}
+
+function sessionTools(session, thread) {
+  if (!session) return "";
+  return `${thread ? `<div class="section"><h3>thread 답장 · ${esc(trunc(thread.title || thread.thread, 50))}</h3><textarea id="thread-text" placeholder="이 thread에 사용자로 답장합니다"></textarea><button id="send-thread" data-thread="${esc(thread.thread)}">보내기 전 확인</button></div>` : ""}
+    <div class="section"><h3>세션 ${esc(session)}에 텍스트 입력</h3><textarea id="input-text" placeholder="세션 터미널에 사용자 입력으로 전달됩니다"></textarea><button id="send-input" data-session="${esc(session)}">보내기 전 확인</button></div>
+    <div id="confirm2"></div>
+    <div class="section"><h3>세션 ${esc(session)}의 최근 보고 (사용자에게 보낸 글)</h3><div class="feed" id="feed"><span class="note">불러오는 중…</span></div></div>`;
+}
+
+async function loadBody(d) {
+  if (!d.body_more) return;
+  let full;
+  try { full = await getJSON(`api/event/${encodeURIComponent(d.key)}`); } catch { return; }
+  const el = $("#dec-body");
+  if (el && st.selected === d.key) el.innerHTML = full.body ? mdLite(full.body) : `<p class="note">본문 없음</p>`;
+}
+
+let feedFor = null;
+async function loadFeed(session) {
+  if (!session) return;
+  feedFor = session;
+  let d;
+  try { d = await getJSON(`api/session/${encodeURIComponent(session)}`); } catch { return; }
+  if (feedFor !== session) return;
+  const el = $("#feed");
+  if (!el) return;
+  const items = d.events.filter((e) => e.kind !== "life").slice(-25).reverse();
+  el.innerHTML = items.length ? items.map((e) => `<div class="feed-item ${e.kind === "user" ? "user" : e.kind === "decision" ? "decision" : ""}">
+    <div class="ft">${fmtTime(Date.parse(e.t), true)} · ${esc(SOURCE_LABEL[e.source] || e.source)}${e.kind === "decision" ? ` · ${esc(STATE_LABEL[e.state] || "")}` : ""}</div>
+    <div class="fb">${esc(trunc(e.body || e.title, 600))}</div></div>`).join("") : `<span class="note">원장에 이 세션의 보고가 아직 없습니다.</span>`;
+}
+
+function confirmBox(target, what, run) {
+  const box = $(target);
+  box.innerHTML = `<div class="confirm"><b>이 내용을 보냅니다</b><div class="what">${esc(what)}</div>
+    <div class="row"><button class="primary" id="c-go">보내기</button><button id="c-cancel">취소</button></div></div>`;
+  $("#c-cancel").onclick = () => { box.innerHTML = ""; };
+  $("#c-go").onclick = async () => {
+    $("#c-go").disabled = true;
+    const res = await run();
+    box.innerHTML = "";
+    const r = $("#result") || box;
+    if (res.ok) {
+      r.className = "result ok";
+      r.textContent = `전송됨 (${res.command}, 기록 #${res.seq}). 원장을 다시 읽는 중…`;
+    } else {
+      r.className = "result bad";
+      r.textContent = `실패: ${res.error || JSON.stringify(res.response)}`;
+    }
+    loadCmdLog();
+    setTimeout(() => load(false).then(() => { if (res.ok && res.decision) advanceAfter(res.decision); }), 600);
+  };
+}
+
+async function sendCmd(name, body) {
+  try {
+    const r = await fetch(`cmd/${name}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json().catch(() => ({}));
+    return { ...d, ok: r.ok && d.ok !== false };
+  } catch (e) { return { ok: false, error: String(e) }; }
+}
+
+function advanceAfter(key) {
+  // the decision just answered left the open list: select the next one in order
+  const idx = st.layout.open.findIndex((d) => d.key === key);
+  if (idx < 0) { st.cursorIdx = Math.min(st.cursorIdx, Math.max(0, st.layout.open.length - 1)); selectCursor(); revealSelected(); }
+}
+
+function wireDecision(d) {
+  const p = d.payload || {};
+  const reason = () => ($("#reason") || {}).value || "";
+  if (d.source === "gate") document.querySelectorAll(".opt[data-opt]").forEach((b) => b.onclick = () => {
+    const opt = b.dataset.opt;
+    confirmBox("#confirm", `대상: 세션 ${d.session} · 게이트 ${d.title}\n응답: ${opt}${reason() ? `\n이유: ${reason()}` : ""}`,
+      async () => ({ ...(await sendCmd("gate.answer", { key: d.key, option: opt, reason: reason() })), decision: d.key }));
+  });
+  if (d.source === "ask") {
+    document.querySelectorAll(".opt[data-opt]").forEach((b) => b.onclick = () => {
+      const opt = b.dataset.opt;
+      confirmBox("#confirm", `대상: 세션 ${d.session} · ${p.thread_title || p.thread} 질문\n응답: ${opt}${reason() ? `\n메모: ${reason()}` : ""}`,
+        async () => ({ ...(await sendCmd("ask.answer", { key: d.key, decision: opt, text: reason() })), decision: d.key }));
+    });
+    const s = $("#send-ask");
+    if (s) s.onclick = () => confirmBox("#confirm", `대상: 세션 ${d.session} · ${p.thread_title || p.thread} 질문\n답변: ${reason()}`,
+      async () => ({ ...(await sendCmd("ask.answer", { key: d.key, text: reason() })), decision: d.key }));
+  }
+  if (d.source === "qa") {
+    const picked = new Set();
+    document.querySelectorAll(".opt[data-choice]").forEach((b) => b.onclick = () => {
+      const c = b.dataset.choice;
+      if (!p.multi) { picked.clear(); document.querySelectorAll(".opt[data-choice]").forEach((x) => x.classList.remove("picked")); }
+      if (picked.has(c)) { picked.delete(c); b.classList.remove("picked"); } else { picked.add(c); b.classList.add("picked"); }
+    });
+    $("#send-qa").onclick = () => confirmBox("#confirm", `대상: 세션 ${d.session} · QA ${p.id}\n선택: ${[...picked].join(", ") || "(없음)"}\n메모: ${reason() || "(없음)"}`,
+      async () => ({ ...(await sendCmd("qa.answer", { key: d.key, choices: [...picked], text: reason() })), decision: d.key }));
+  }
+  wireSession(d.session);
+}
+
+function wireSession(session) {
+  const ti = $("#send-thread");
+  if (ti) ti.onclick = () => {
+    const text = $("#thread-text").value.trim();
+    if (!text) return;
+    confirmBox("#confirm2", `대상: thread ${ti.dataset.thread} (세션 ${session})\n내용:\n${text}`,
+      () => sendCmd("thread.reply", { thread: ti.dataset.thread, text }));
+  };
+  const si = $("#send-input");
+  if (si) si.onclick = () => {
+    const text = $("#input-text").value.trim();
+    if (!text) return;
+    confirmBox("#confirm2", `대상: 세션 ${si.dataset.session} 터미널 (사용자 입력으로 전달)\n내용:\n${text}`,
+      () => sendCmd("session.input", { session: si.dataset.session, text }));
+  };
+}
+
+async function loadCmdLog() {
+  try {
+    const d = await getJSON("api/commands");
+    $("#cmdlog").innerHTML = d.commands.length ? d.commands.map((c) => `<div class="cmd-row"><span class="${c.ok ? "ok" : "bad"}">${c.ok ? "성공" : "실패"}</span> #${c.seq} ${esc(c.command)} → ${esc(c.target)} · ${fmtTime(Date.parse(c.at + (c.at.endsWith("Z") ? "" : "Z")), true)}<br><span class="note">${esc(trunc(c.body, 160))}</span></div>`).join("") : `<div class="note">아직 보낸 명령이 없습니다.</div>`;
+  } catch { /* ignore */ }
+}
+
+/* ---------- interaction ---------- */
+function eventAt(target) {
+  const g = target.closest("[data-dec],[data-ev],[data-bundle],[data-backlog],[data-lane]");
+  return g;
+}
+
+svg.addEventListener("click", (e) => {
+  if (st.drag && st.drag.moved) return;
+  const g = eventAt(e.target);
+  if (!g) return;
+  if (g.dataset.bundle) { st.expanded.add(g.dataset.bundle); render(); return; }
+  if (g.dataset.backlog) { st.cursorIdx = 0; selectCursor(); revealSelected(); return; }
+  if (g.dataset.dec) {
+    st.selected = g.dataset.dec;
+    const d = st.layout.decisions.find((x) => x.key === st.selected);
+    st.selectedLane = d && d.lane;
+    const oi = st.layout.open.findIndex((x) => x.key === st.selected);
+    if (oi >= 0) st.cursorIdx = oi;
+  } else if (g.dataset.ev) {
+    st.selected = g.dataset.ev;
+    const ev = st.view.events.find((x) => x.key === st.selected);
+    st.selectedLane = ev && ev.lane;
+  } else if (g.dataset.lane) {
+    st.selected = null; st.selectedLane = g.dataset.lane;
+  }
+  renderPanel(); render();
+});
+
+svg.addEventListener("mousemove", (e) => {
+  if (st.drag) {
+    const dx = e.clientX - st.drag.x;
+    if (Math.abs(dx) > 3) st.drag.moved = true;
+    const msPerPx = (st.t1 - st.t0) / (st.width - GUTTER);
+    st.t0 = st.drag.t0 - dx * msPerPx; st.t1 = st.drag.t1 - dx * msPerPx;
+    render(); return;
+  }
+  const g = eventAt(e.target);
+  if (!g || g.dataset.lane) { tip.hidden = true; return; }
+  let html = "";
+  if (g.dataset.dec) {
+    const d = st.layout.decisions.find((x) => x.key === g.dataset.dec);
+    if (d) {
+      const t = Date.parse(d.t);
+      const end = d.state === "open" ? Date.parse(st.view.now) : d.t_close ? Date.parse(d.t_close) : t;
+      html = `<b>${esc(SOURCE_LABEL[d.source] || d.source)} · ${esc(STATE_LABEL[d.state])}</b>\n${esc(trunc(d.title, 140))}\n세션 ${esc(d.session)} · 발생 ${fmtTime(t, true)}\n${d.state === "open" ? "대기" : "처리까지"} ${fmtDur(end - t)}${d.state !== "open" ? ` · ${esc(d.closer || "")}` : ""}`;
+    }
+  } else if (g.dataset.ev) {
+    const ev = st.view.events.find((x) => x.key === g.dataset.ev);
+    if (ev) html = `<b>${esc(SOURCE_LABEL[ev.source] || ev.source)}</b> · ${esc(ev.session)} · ${fmtTime(Date.parse(ev.t), true)}\n${esc(trunc(ev.excerpt || ev.title, 260))}`;
+  } else if (g.dataset.backlog) {
+    const b = st.mainPos.find((p) => p.kind === "backlog");
+    if (b) {
+      const ex = b.items.filter((d) => (st.view.sessions[d.session] || {}).status === "exited").length;
+      html = `표시 구간(${st.hours}시간) 이전에 생겨 아직 대기 중인 결정 ${b.items.length}건\n가장 오래된 것: ${fmtTime(Date.parse(b.items[0].t), true)}\n종료된 세션의 결정 ${ex}건 · 실행 중 세션 ${b.items.length - ex}건\n누르면 가장 오래된 결정(커서)으로 이동합니다`;
+    }
+  } else if (g.dataset.bundle) {
+    const b = st.mainPos.find((p) => p.id === g.dataset.bundle && p.kind === "bundle");
+    if (b) html = `${b.items.length}건 묶음 · 대기 ${b.items.filter((d) => d.state === "open").length}건\n${fmtTime(Date.parse(b.items[0].t), true)} ~ ${fmtTime(Date.parse(b.items[b.items.length - 1].t), true)}\n누르면 펼칩니다`;
+  }
+  if (!html) { tip.hidden = true; return; }
+  tip.innerHTML = html;
+  tip.hidden = false;
+  const r = svg.getBoundingClientRect();
+  let x = e.clientX - r.left + 14, y = e.clientY - r.top + 14;
+  if (x + 380 > r.width) x = e.clientX - r.left - 390;
+  tip.style.left = `${Math.max(4, x)}px`; tip.style.top = `${y}px`;
+});
+svg.addEventListener("mouseleave", () => { tip.hidden = true; });
+svg.addEventListener("mousedown", (e) => {
+  if (e.button !== 0 || e.offsetX < GUTTER) return;
+  st.drag = { x: e.clientX, t0: st.t0, t1: st.t1, moved: false };
+  svg.classList.add("dragging");
+});
+window.addEventListener("mouseup", () => {
+  if (!st.drag) return;
+  const moved = st.drag.moved;
+  svg.classList.remove("dragging");
+  setTimeout(() => { st.drag = null; }, moved ? 0 : 0);
+  if (!moved) st.drag = null;
+});
+svg.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  if (e.ctrlKey || e.metaKey) {
+    const r = svg.getBoundingClientRect();
+    const x = Math.max(GUTTER, e.clientX - r.left);
+    const t = tOf(x);
+    const k = Math.exp(e.deltaY * 0.0015);
+    const minSpan = 10 * 60e3, maxSpan = 15 * 864e5;
+    const span = Math.max(minSpan, Math.min(maxSpan, (st.t1 - st.t0) * k));
+    const f = (t - st.t0) / (st.t1 - st.t0);
+    st.t0 = t - f * span; st.t1 = st.t0 + span;
+  } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+    const msPerPx = (st.t1 - st.t0) / (st.width - GUTTER);
+    const d = (e.shiftKey ? e.deltaY : e.deltaX) * msPerPx;
+    st.t0 += d; st.t1 += d;
+  } else {
+    st.scrollY += e.deltaY;
+  }
+  render();
+}, { passive: false });
+
+$("#prev").onclick = () => moveCursor(-1);
+$("#next").onclick = () => moveCursor(1);
+$("#chip-open").onclick = () => { st.cursorIdx = 0; selectCursor(); revealSelected(); };
+$("#fit").onclick = () => { fitWindow(); render(); };
+$("#hours").onchange = (e) => { st.hours = Number(e.target.value); load(true); };
+for (const k of ["project", "mesh", "reports"]) $(`#ov-${k}`).onchange = (e) => { st.ov[k] = e.target.checked; render(); };
+window.addEventListener("resize", () => render());
+window.addEventListener("keydown", (e) => {
+  if (e.target.closest("textarea,input,select")) return;
+  if (e.key === "j" || e.key === "ArrowRight") moveCursor(1);
+  if (e.key === "k" || e.key === "ArrowLeft") moveCursor(-1);
+});
+
+load(true).then(() => { loadCmdLog(); poll(); });
