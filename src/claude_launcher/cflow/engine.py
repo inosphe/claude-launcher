@@ -3500,8 +3500,8 @@ def _start_impl(
         **({"inputs": resolved_inputs} if resolved_inputs is not None else {}),
     }
     # The start step is an arrival like any other: a workflow whose START is
-    # a timed wait (gds-job — a run its driver has no tools to advance) must
-    # be armed here, or the daemon has nothing to fire and the run sits at
+    # a timed wait (a run its driver has no tools to advance) must be armed
+    # here, or the daemon has nothing to fire and the run sits at
     # its first step forever. `_move_to` arms every later arrival.
     # Before the first save: a recurring workflow's queue outlives its round.
     if not sub:

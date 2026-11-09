@@ -530,7 +530,7 @@ roles:
     # A one-shot session an APPLICATION created (gds6's plane spawns one per
     # analysis job as job-<id>): its opening task is the whole specification,
     # its result goes to the application's submission tool, and it ends on
-    # its own — the paired workflow (gds-job) reaches done without a human
+    # its own — the paired workflow (gds-job-v2) reaches done without a human
     # gate and the daemon's kill-on-end returns the slot. No parent, no
     # board issue, no branch, no children. The aliases are the words an
     # application's session name or handle is likely to lead with.
