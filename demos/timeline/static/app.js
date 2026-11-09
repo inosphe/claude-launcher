@@ -463,6 +463,7 @@ function renderStatus() {
   $("#n-open").textContent = `${openAll.length}`;
   $("#n-split").textContent = `긴급 ${tiers[0]} · 기본 ${tiers[1]} · 미뤄도 됨 ${tiers[2]}`;
   $("#chip-open").title = `보이는 세션의 대기 ${openAll.length}건\n세션 상태별: ${Object.entries(byCat).map(([k, n]) => `${k} ${n}`).join(", ")}\n메인 줄 표시: ${st.layout.open.length}건 · 접힘 ${st.layout.folded.length}건`;
+  if (!st.warm) setTimeout(ensureWarm, 1500);  // boot the dashboard frame in the background
   const h = v.hidden;
   const why = (k) => k === "비활성" ? `최근 활동 없음` : k;
   $("#hidden-note").textContent = h ? `숨김: 세션 ${h.sessions}개${Object.keys(h.open_by_category).length ? ` (대기 결정 ${Object.entries(h.open_by_category).map(([k, n]) => `${why(k)} ${n}`).join(", ")})` : ""} · 레인 ${st.layout.hiddenLanes}개` : `레인 숨김 ${st.layout.hiddenLanes}개`;
@@ -1034,38 +1035,147 @@ function expandUrl(session, focus) {
 }
 // #notices: the dashboard's floating notice cards are about every session and
 // would cover this one; the timeline itself is where those decisions are shown.
-const FRAME_STYLE = `#sidebar, #rail-split, #mobile-top, #mobile-bottom, #mobile-tabs, #notices { display: none !important; }
+// #session-tabs: the dashboard's recent/pinned session tab strip (th-4c735a).
+const FRAME_STYLE = `#sidebar, #rail-split, #mobile-top, #mobile-bottom, #mobile-tabs, #notices, #session-tabs { display: none !important; }
 #main { width: 100% !important; }`;
 
 /* The dashboard keeps each session's pane layout in its localStorage, which
    this frame shares with the person's own dashboard tabs. A panel opened here
    writes that layout, so closing the window writes the previous one back.
    「확대」 leaves it as opened, since that is the view being expanded into. */
+/* The dashboard's per-browser state this frame touches, by its storage keys
+   (app.js: BASE is the dashboard's path): the session tab strip, which every
+   visit to #/s/<name> appends to, and each session's pane layout. Both are
+   read before the frame loads and written back when the window closes, so a
+   look through the window leaves the person's dashboard tabs as they were.
+   The layout is also written BEFORE the frame loads when a panel is asked
+   for: the page then boots with the panel already open and enlarged, instead
+   of drawing the session first and switching after. */
+function dashKeys() {
+  const path = new URL(dashBase(), location.href).pathname.replace(/[^/]*$/, "");
+  return { tabs: `claunch_session_tabs:${path}`, lay: `claunch_sesslayout:${path}` };
+}
+function readJSON(k, dflt) { try { return JSON.parse(localStorage.getItem(k) || "null") ?? dflt; } catch { return dflt; } }
+function snapshotDash(session) {
+  try {
+    const k = dashKeys();
+    const lay = readJSON(k.lay, {});
+    return { k, tabs: localStorage.getItem(k.tabs), session, hadLay: Object.prototype.hasOwnProperty.call(lay, session), lay: lay[session] };
+  } catch { return null; }
+}
+function restoreDash(snap) {
+  if (!snap) return;
+  try {
+    if (snap.tabs === null) localStorage.removeItem(snap.k.tabs); else localStorage.setItem(snap.k.tabs, snap.tabs);
+    const lay = readJSON(snap.k.lay, {});
+    if (snap.hadLay) lay[snap.session] = snap.lay; else delete lay[snap.session];
+    localStorage.setItem(snap.k.lay, JSON.stringify(lay));
+  } catch { /* storage off */ }
+}
+function presetPanel(session, focus) {
+  try {
+    const k = dashKeys();
+    const lay = readJSON(k.lay, {});
+    lay[session] = { ...(lay[session] || {}), split: true, pane: focus.pane, max: true, float: false };
+    localStorage.setItem(k.lay, JSON.stringify(lay));
+  } catch { /* storage off: the panel is opened after load instead */ }
+}
 function applyFocus(w, session, focus) {
   if (typeof w.setSessLayout !== "function" || typeof w.sessLayoutFor !== "function") return false;
-  const was = w.sessLayoutFor(session);
-  st.winRestore = { w, session, prev: { split: was.split, pane: was.pane, max: !!was.max } };
   if (focus.pane === "qa") w.QaPane?.reveal(session, focus.qid);
   if (focus.pane === "threads") w.ThreadsPane?.focus(session, focus.tid);
-  w.setSessLayout(session, { split: true, pane: focus.pane, max: true });
+  const now = w.sessLayoutFor(session);
+  if (!(now.split && now.pane === focus.pane && now.max)) w.setSessLayout(session, { split: true, pane: focus.pane, max: true });
   return true;
+}
+/* One dashboard, booted once (th-4c735a 2026-11-10). Measured on the local
+   daemon: a fresh frame spends about 3 s before its first API request —
+   48 scripts, app.js alone 3.1 MB, all `Cache-Control: no-cache` — and only
+   then draws the session. So on a same-origin address one frame is loaded in
+   the background when the page starts and kept; opening a window shows it and
+   changes its hash (#/s/<name>), closing hides it and sends it back to #/.
+   In that frame, writes to the session tab list are dropped: the dashboard
+   keeps 5 recent tabs and a visit through this window would push one of the
+   person's own tabs out (session-tabs.js trim). Cross-origin the frame
+   cannot be driven, so each window loads its own frame as before. */
+function winShell(session, focus) {
+  const s = (st.view.sessions || {})[session] || {};
+  return `<b>${esc(session)}</b>${focus ? ` <span class="badge">${PANEL_LABEL[focus.pane]}</span>` : ""}${s.category ? ` <span class="badge">${esc(s.category)}</span>` : ""}
+      <span class="win-task">${esc(trunc(s.task || "", 90))}</span><span id="win-note" class="note"></span>
+      <a class="win-act" id="win-expand" href="${esc(expandUrl(session, focus))}" title="대시보드의 이 페이지로 이동합니다">확대 ↗</a>
+      <button class="win-act" id="win-close" title="닫기 (Esc, 창 밖 클릭)">✕</button>`;
+}
+function frameKeys(doc) {
+  doc.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !st.win) return;
+    const t = e.target;
+    const typing = t && t.closest && t.closest(".xterm, textarea, input, select, [contenteditable=true], dialog[open]");
+    if (!typing) closeWin();
+  });
+}
+function ensureWarm() {
+  if (st.warm || !st.view || !sameOrigin()) return st.warm;
+  const box = document.createElement("div");
+  box.id = "win-backdrop";
+  box.className = "win-off";
+  box.innerHTML = `<div id="win" role="dialog"><div class="win-bar" id="win-bar"></div>
+    <iframe id="win-frame" src="${esc(dashBase())}#/" title="claunch 대시보드"></iframe></div>`;
+  document.body.appendChild(box);
+  box.addEventListener("mousedown", (e) => { if (e.target === box) closeWin(); });
+  const frame = box.querySelector("iframe");
+  const warm = (st.warm = { box, frame, ready: false, waiters: [] });
+  frame.addEventListener("load", () => {
+    let doc;
+    try { doc = frame.contentDocument; } catch { doc = null; }
+    if (!doc) return;
+    const tag = doc.createElement("style");
+    tag.textContent = FRAME_STYLE;
+    doc.head.appendChild(tag);
+    frameKeys(doc);
+    const w = frame.contentWindow;
+    const tabsKey = dashKeys().tabs;
+    const setItem = w.Storage.prototype.setItem;
+    w.Storage.prototype.setItem = function (k, v) { if (k === tabsKey) return; return setItem.call(this, k, v); };
+    let tries = 0;
+    const ready = () => {
+      if (typeof w.setSessLayout === "function") { warm.ready = true; warm.waiters.splice(0).forEach((f) => f()); return; }
+      if (++tries < 200) setTimeout(ready, 100);
+    };
+    ready();
+  });
+  return warm;
 }
 function openWin(session, focus) {
   closeWin();
+  const warm = ensureWarm();
+  if (!warm) return openColdWin(session, focus);
+  st.win = session;
+  st.winRestore = snapshotDash(session);
+  if (focus) presetPanel(session, focus);
+  $("#win-bar").innerHTML = winShell(session, focus);
+  $("#win-close").onclick = () => closeWin();
+  $("#win-expand").onclick = () => { st.winRestore = null; };
+  warm.box.classList.remove("win-off");
+  const go = () => {
+    if (st.win !== session) return;
+    const w = warm.frame.contentWindow;
+    w.location.hash = `#/s/${encodeURIComponent(session)}`;
+    if (focus) applyFocus(w, session, focus);
+    w.dispatchEvent(new Event("resize"));
+  };
+  if (warm.ready) go();
+  else { $("#win-note").textContent = "대시보드를 불러오는 중…"; warm.waiters.push(() => { const n = $("#win-note"); if (n) n.textContent = ""; go(); }); }
+}
+function openColdWin(session, focus) {
   const url = frameUrl(session, focus);
-  const s = (st.view.sessions || {})[session] || {};
   const box = document.createElement("div");
   box.id = "win-backdrop";
   box.innerHTML = `<div id="win" role="dialog" aria-label="세션 ${esc(session)}">
-    <div class="win-bar"><b>${esc(session)}</b>${focus ? ` <span class="badge">${PANEL_LABEL[focus.pane]}</span>` : ""}${s.category ? ` <span class="badge">${esc(s.category)}</span>` : ""}
-      <span class="win-task">${esc(trunc(s.task || "", 90))}</span><span id="win-note" class="note"></span>
-      <a class="win-act" id="win-expand" href="${esc(expandUrl(session, focus))}" title="대시보드의 이 페이지로 이동합니다">확대 ↗</a>
-      <button class="win-act" id="win-close" title="닫기 (Esc, 창 밖 클릭)">✕</button></div>
+    <div class="win-bar" id="win-bar">${winShell(session, focus)}</div>
     <iframe id="win-frame" src="${esc(url)}" title="세션 ${esc(session)}"></iframe></div>`;
   document.body.appendChild(box);
   box.addEventListener("mousedown", (e) => { if (e.target === box) closeWin(); });
   $("#win-close").onclick = () => closeWin();
-  $("#win-expand").onclick = () => { st.winRestore = null; };
   const frame = $("#win-frame");
   frame.addEventListener("load", () => {
     let doc;
@@ -1074,29 +1184,6 @@ function openWin(session, focus) {
       $("#win-note").textContent = focus && focus.pane === "qa"
         ? "다른 출처라 QA 패널을 열지 못했습니다. 세션 화면의 ? qa를 누르세요"
         : "다른 출처라 대시보드의 왼쪽 목록을 숨기지 못했습니다";
-      return;
-    }
-    const tag = doc.createElement("style");
-    tag.textContent = FRAME_STYLE;
-    doc.head.appendChild(tag);
-    doc.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape") return;
-      const t = e.target;
-      const typing = t && t.closest && t.closest(".xterm, textarea, input, select, [contenteditable=true], dialog[open]");
-      if (!typing) closeWin();
-    });
-    const w = frame.contentWindow;
-    w.dispatchEvent(new Event("resize"));
-    if (focus) {
-      // the page boots asynchronously; try until its layout functions answer
-      let tries = 0;
-      const tick = () => {
-        if (st.win !== session) return;
-        if (applyFocus(w, session, focus)) return;
-        if (++tries < 40) setTimeout(tick, 150);
-        else $("#win-note").textContent = "패널을 열지 못했습니다(대시보드가 준비되지 않음)";
-      };
-      tick();
     }
   });
   st.win = session;
@@ -1104,9 +1191,16 @@ function openWin(session, focus) {
 function closeWin() {
   const r = st.winRestore;
   st.winRestore = null;
-  if (r) { try { r.w.setSessLayout(r.session, r.prev); } catch { /* the frame is gone */ } }
-  const b = $("#win-backdrop");
-  if (b) b.remove();
+  const warm = st.warm;
+  if (warm && warm.box.isConnected) {
+    warm.box.classList.add("win-off");
+    // back to the dashboard's home: the session's terminal is let go while hidden
+    try { if (st.win) warm.frame.contentWindow.location.hash = "#/"; } catch { /* gone */ }
+  } else {
+    const b = $("#win-backdrop");
+    if (b) b.remove();
+  }
+  restoreDash(r);
   st.win = null;
 }
 document.addEventListener("click", (e) => {

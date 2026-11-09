@@ -177,3 +177,5 @@ a { color: var(--sel); }
 .win-act { border: 1px solid var(--line); background: var(--bg); color: inherit; border-radius: 6px; padding: 3px 10px; text-decoration: none; cursor: pointer; font-size: 13px; }
 #win-frame { flex: 1; border: 0; width: 100%; background: #0d1117; }
 .win-btn { font-size: 11px; padding: 1px 7px; border-radius: 5px; border: 1px solid var(--line); background: var(--bg); cursor: pointer; color: inherit; }
+#win-backdrop.win-off { visibility: hidden; pointer-events: none; }
+#win-backdrop.win-off * { visibility: hidden !important; }
