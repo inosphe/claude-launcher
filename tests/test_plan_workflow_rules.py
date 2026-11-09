@@ -11,17 +11,24 @@ import yaml
 from claude_launcher import plan_mcp
 
 V2 = Path(plan_mcp.__file__).resolve().parent / "workflows" / "v2"
+#: The procedures a definition calls whose nodes take its rules by include.
+CALLEES = {"improv-worker-v2": ("improv-work-v2", "improv-investigation-v2")}
 
 
 @pytest.mark.parametrize("name, rule, nodes, tools", [
-    ("improv-worker-v2", "plan-panel", ["coding-plan", "plan-seed", "work", "wrapup"], ["plan_set", "plan_node", "plan_get"]),
+    # implement and investigate are nodes of the procedures the worker calls
+    # (improv-work-v2, improv-investigation-v2 -- claunch-5h24e.2)
+    ("improv-worker-v2", "plan-panel", ["coding-plan", "plan-seed", "implement", "investigate", "wrapup"], ["plan_set", "plan_node", "plan_get"]),
     ("improv-leader-v2", "worker-plans", ["intake", "integrate-preflight"], ["plan_get"]),
 ])
 def test_rule_is_delivered_and_names_real_tools(name, rule, nodes, tools):
     doc = yaml.safe_load((V2 / f"{name}.yaml").read_text(encoding="utf-8"))
     r = doc["rules"][rule]
     assert r["deliver"] == nodes
-    assert set(nodes) <= set(doc["nodes"])
+    called = {}
+    for callee in CALLEES.get(name, ()):
+        called.update(yaml.safe_load((V2 / f"{callee}.yaml").read_text(encoding="utf-8"))["nodes"])
+    assert set(nodes) <= set(doc["nodes"]) | set(called)
     for tool in tools:
         assert tool in r["text"] and tool in plan_mcp.TOOL_NAMES
     assert "claunch-7jzp8" in r["why"]

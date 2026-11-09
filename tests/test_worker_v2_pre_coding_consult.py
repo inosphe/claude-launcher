@@ -74,11 +74,16 @@ def test_the_consult_stage_stands_after_the_claim_and_before_the_branch():
     steps = body[0]["cond"][1]["else"]
     ids = [s.get("id") if isinstance(s, dict) else s for s in steps]
     assert ids.index("pre-coding-consult") == ids.index("resolve") + 1
-    assert ids.index("pre-coding-consult") < ids.index("workspace")
-    assert ids.index("pre-coding-consult") < ids.index("branch-setup")
-    # the batch (feasibility, items, land) is the round's next statement
-    assert body[1]["id"] == "batch"
-    batch = [s.get("id") if isinstance(s, dict) else s for s in body[1]["loop"]["do"]["try"]]
+    # the round kind (claunch-5h24e.1) is decided after the consult, and the
+    # work round's setup (workspace, branch) stands after it
+    assert ids.index("pre-coding-consult") < ids.index("round-kind") < ids.index("work-setup")
+    setup = steps[ids.index("work-setup")]["cond"][1]["else"]
+    sids = [s.get("id") if isinstance(s, dict) else s for s in setup]
+    assert "workspace" in sids and "branch-setup" in sids
+    # the batch (feasibility, items, land) is the work round's body
+    assert body[1]["id"] == "round-body"
+    [b] = [s for s in body[1]["cond"][1]["else"] if s.get("id") == "batch"]
+    batch = [s.get("id") if isinstance(s, dict) else s for s in b["loop"]["do"]["try"]]
     assert "feasibility" in batch and "items-pass" in batch and "land" in batch
 
 

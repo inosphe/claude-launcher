@@ -53,9 +53,7 @@ V2 = Path(claude_launcher.__file__).parent / "workflows" / "v2" / "improv-worker
 try:
     from test_cflow2_improv_worker import ACCEPTED_WARNINGS
 except ImportError:  # pragma: no cover - pytest puts tests/ on sys.path
-    ACCEPTED_WARNINGS = {("par-write-overlap", "round/item/work-group"),
-                         ("par-write-overlap", "round/item/slices"),
-                         ("unbounded-visits", None)}
+    ACCEPTED_WARNINGS = {("unbounded-visits", None)}
 
 
 def _doc() -> Dict[str, Any]:
