@@ -10,7 +10,8 @@
    reset (another until) raises again; the card comes down when the row goes
    (resumed, killed, archived); a card put away in another browser raises
    nothing and adds no history row; with the history panel open nothing is
-   recorded. */
+   recorded; and the poll's FIRST answer -- what was already paused when the
+   page opened -- writes its rows and puts up no card (claunch-0a5nk.1.1.1). */
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
@@ -55,14 +56,25 @@ function harness() {
   let panel = false;
   const remote = new Map();
   const raised = [];
+  const rows = [];
   const dismissed = [];
   const ctx = {
     FAULT_RESET_PREFIX: "fault-reset-",
     faultResetDrawn: new Map(),
+    // Whether this poll has answered before (claunch-0a5nk.1.1.1): the first
+    // answer's rows are history only. Every block but firstAnswer starts from
+    // the running page, where the first answer is already behind it.
+    faultResetFeedAnswered: true,
     noticeSync: { remote },
     noticeSourceShown: () => true,
     noticePanelOpen: () => panel,
-    notify: (title, sub, opts) => { raised.push({ title, sub, opts }); return {}; },
+    // notify records a history row for every call and draws a card unless
+    // the call asked for the row alone.
+    notify: (title, sub, opts) => {
+      raised.push({ title, sub, opts });
+      rows.push(title);
+      return (opts || {}).historyOnly ? { historyOnly: true } : {};
+    },
     dismissNotice: (key) => { dismissed.push(key); },
     api: async () => ({
       ok: true,
@@ -75,15 +87,47 @@ function harness() {
   vm.runInContext(slice("faultResetSub"), ctx);
   vm.runInContext(slice("refreshFaultResets"), ctx);
   return {
-    ctx, raised, dismissed, remote,
+    ctx, raised, rows, dismissed, remote,
     pending(r) { pending = r; },
     due(r) { due = r; },
     panel(v) { panel = v; },
+    // Every block below is about what the poll does once the page is
+    // running: the poll has answered before, so its rows are cards. The
+    // first answer is its own block (firstAnswer).
+    answered(v = true) { ctx.faultResetFeedAnswered = v; },
     run: () => ctx.refreshFaultResets(),
   };
 }
 
+/* The sessions already paused when the page opened (claunch-0a5nk.1.1.1):
+   the first answer's rows go to the history and put up no card, and the
+   answer that follows does not read them as cards it failed to draw. An
+   alert that appears or changes after that first answer still carries one. */
+async function firstAnswer() {
+  const h = harness();
+  h.answered(false);
+  h.due([row("s29"), row("s31")]);
+  await h.run();
+  is(h.raised.length === 2, `the first answer records a row per session, ${h.raised.length}`);
+  is(h.raised.every((c) => (c.opts || {}).historyOnly === true),
+     "and asks for no card for any of them");
+  is(h.ctx.faultResetDrawn.size === 2,
+     `the signature is recorded for the rows it drew, ${h.ctx.faultResetDrawn.size}`);
+  await h.run();
+  is(h.raised.length === 2,
+     `the next answer raises nothing for what was already there, ${h.raised.length}`);
+  is(h.dismissed.length === 0, "and takes nothing down");
+  // A pause recorded after the first answer is an event: it carries a card.
+  h.due([row("s29"), row("s31"), row("s44")]);
+  await h.run();
+  const last = h.raised[h.raised.length - 1] || {};
+  is(h.raised.length === 3, `a pause recorded after it has its card, ${h.raised.length}`);
+  is(!(last.opts || {}).historyOnly, "and that one is not history-only");
+  is(/s44/.test(last.title || ""), `the card names the new session: ${last.title}`);
+}
+
 (async () => {
+  await firstAnswer();
   // --- the reset is still ahead: the card says so, once -------------------
   let h = harness();
   h.pending([row("s29")]);
