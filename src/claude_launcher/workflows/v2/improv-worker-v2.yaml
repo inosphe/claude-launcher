@@ -135,6 +135,12 @@ sides:
 #                            (이미 머지된 회차 — land의 landing 바로 앞. 이 회차 커밋이
 #                            이미 통합 대상에 있으면 confirm-landed로 landed. 이 워커나
 #                            부모 워커가 고른다. claunch-yzwut.2)
+#   (v2 전용)              -> already-merged-check(task, verify)
+#                            (위 게이트가 지나간 뒤 「착지 요청을 받을 세션이 없다」로
+#                            선 회차가 그 사이 다른 세션의 머지로 이미 착지했는지 —
+#                            land의 no-target 갈래 첫 자리에서 에이전트가 고르고,
+#                            `claunch gate landed-check --tip`이 기계로 다시 잰다.
+#                            claunch-gukrf)
 #   (v2 전용)              -> category-tag, category-refresh
 #                            (워크스페이스 카테고리 배치 — intake 뒤·코딩 전과
 #                            wrapup 뒤. 세션의 wrap-up 임시본으로 남기고 사용자가
@@ -5229,6 +5235,33 @@ nodes:
       ok: {why: str, members: str, relation: "str?", owner: "str?"}
     effects: [fs.read, board.write]
 
+  already-merged-check:
+    title: 이미 머지됐는지 기계로 다시 잰다 (에이전트의 landed 답)
+    prompt: |
+      이 회차의 커밋이 이미 통합 대상에 들어갔다는 답(landing-target-already-merged
+      의 landed)을 기계가 다시 잰다(claunch-gukrf). 넘기는 값은 이 런의 커밋이고
+      (`data.commit.tip`), 명령은 아래 검사와 같은 것이다:
+          claunch gate landed-check --tip
+      `--tip`에 값을 주지 않으면 런의 `data.commit`(JSON)에서 tip을 읽는다 —
+      프롬프트 환경변수 `CFLOW_DATA_COMMIT`이 그 값을 나르므로 셸이 JSON을
+      전개하지 않고 cmd.exe에서도 같은 명령이 된다.
+
+      종료 코드가 0이면 이 보고가 그대로 적용된다. 아니면 보고가 거절되어
+      명령의 출력 꼬리가 거절 사유로 돌아온다 — 그때는 아직 머지되지 않은
+      것이므로 이 갈래를 고른 것이 틀렸다. not-landed로 다시 고르고, 같은
+      seq가 이어지는 replay·재측정·사람 질문 경로로 간다(그 선택은 이 노드를
+      지나지 않는다).
+
+      보고에 실을 것: 명령과 종료 코드, 실린 대상 브랜치와 머지 커밋, 동결된 tip.
+    done_when: |
+      `claunch gate landed-check --tip`이 종료 코드 0으로 끝났고, 그 출력이 가리킨
+      대상 브랜치와 머지 커밋, 그리고 동결된 tip이 보고에 있다.
+    # --tip을 값 없이 준다: 값은 verify_env가 싣는 CFLOW_DATA_COMMIT에서 온다.
+    verify: claunch gate landed-check --tip
+    returns:
+      ok: {tip: str}
+    effects: [fs.read]
+
   # ── 자기 착지(merge-by-agent, claunch-yzwut) ───────────────────────────
   self-merge-prepare:
     title: 자기 착지 준비 (대상 고정 → rebase → 리뷰 유효성 → 재측정)
@@ -7129,11 +7162,78 @@ procedures:
               # 4시간이다(런 20261027-192120-21d28c, claunch-od1mx).
               # 이 갈래는 integration-request를 지나지 않으므로 보드를 건드리지
               # 않는다: in_review 전이도 LANDING REQUEST 코멘트도 없다.
-              description: 착지 요청을 받을 세션이 없다(게이트 1) — 요청을 세우지 않고 이 런의 착지 경로를 사람이 정한다
+              description: 착지 요청을 받을 세션이 없다(게이트 1) — 이 회차가 그 사이 다른 세션의 머지로 이미 착지했으면 에이전트가 landed로 마감하고, 아니면 이 런의 착지 경로를 사람이 정한다
               when: "'no-target' in $params.allow"
               then:
                 id: landing-target
                 seq:
+                  # claunch-gukrf(사용자 지시): 이 회차의 커밋이 다른 세션의
+                  # 머지로 통합 대상에 이미 들어갔는지는 에이전트가 정할 수
+                  # 있고, 그 판정은 기계가 잰다. s6900 실측: already-merged
+                  # 게이트는 06:35에 정직하게 not-landed를 냈고, 그 뒤 리더가
+                  # 브랜치를 머지했는데 여기서 사람에게 물어 merge-by-person
+                  # (blocked)으로 끝났다 — 사람은 「내가 직접 머지한다」를
+                  # 골랐지만 실제로는 이미 머지돼 있었다. merge-by-person은
+                  # 그 의도가 아니므로, 그 경우를 에이전트가 닫을 수 있게 한다.
+                  #
+                  # replay보다 **앞**에 선다: 사람이 앞 회차에서 merge-by-person
+                  # 이나 freeze-and-close로 답했어도 그 뒤에 머지가 일어났을 수
+                  # 있고, replay는 그 답을 그대로 다시 내므로 뒤에 두면 그
+                  # 회차가 영원히 blocked로 남는다.
+                  - id: landing-target-already-merged
+                    choose:
+                      chooser: agent
+                      require_reason: true
+                      prompt: |
+                        착지 요청을 받을 세션이 없다고 기계가 쟀다(여섯째 확인
+                        exit 1). 그런데 이 회차의 커밋이 **다른 경로로 이미 통합
+                        대상에 들어갔을 수 있다** — 사람이 PR을 직접 머지했거나,
+                        리더가 이 브랜치를 배치에 실었거나, 앞 회차의 착지가 그
+                        사이에 끝났을 수 있다. 그 경우 아래 갈래를 사람에게
+                        물을 필요가 없다.
+
+                        판정은 짐작이 아니라 명령이다. 이 회차의 커밋 해시를
+                        넘겨 기계에 묻는다:
+                            claunch gate landed-check --tip
+                        `--tip`에 값을 주지 않으면 이 런의 `data.commit.tip`
+                        (지금 값: `${data.commit.tip}`)을 읽는다. 다른 해시를
+                        재려면 `--tip <해시>`로 넘긴다.
+                        종료 코드 셋:
+                            0 — 그 커밋이 통합 대상에 있다. landed다.
+                            1 — 아직 없다. not-landed다.
+                            2 — 판정 불가(이 체크아웃에 없는 커밋, 저장소를 읽지
+                                못함). not-landed다 — 모르는 것을 landed로
+                                밀지 않는다.
+                        확인에 쓴 명령과 종료 코드, 머지 커밋 해시를 reason에
+                        적는다.
+
+                        정직하게: 이 선택은 사람의 착지 결정을 대신하지 않는다.
+                        이미 머지됐다는 증거가 명령 출력으로 설 때만 landed다.
+                        확신이 서지 않으면 not-landed를 고른다 — 그 갈래는
+                        지금까지의 경로(replay·재측정·사람 질문)를 그대로 간다.
+                      options:
+                        landed:
+                          description: 이 회차의 커밋이 이미 통합 대상에 있다(게이트 0) — 착지를 기계로 다시 확인하고 land를 landed로 끝낸다(요청·사람 질문 없음)
+                          # 커밋이 없는 회차(분석 회차)는 이 갈래를 고를 수 없다.
+                          # 재는 값 자체가 없기 때문이고, 이 가드가 없으면 그
+                          # 회차가 검증에서 막히며 한 턴을 더 쓴다.
+                          when: "$data.commit.tip"
+                          then:
+                            # 에이전트가 고른 것을 기계가 다시 잰다. 이 태스크의
+                            # verify가 같은 명령이라, 이미 머지되지 않은 커밋을
+                            # landed로 고르면 report가 거절되고 실패 출력이 이
+                            # 태스크로 돌아온다 — 에이전트는 not-landed로 다시
+                            # 고르거나, 아직 없으면 replay·재측정으로 간다.
+                            - already-merged-check
+                            - call: confirm-landed
+                            - call: landing-status
+                              bind: landing
+                              with: {landing: "$data.landing", status: merged}
+                            - return: landed
+                              value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
+                        not-landed:
+                          description: 아직 머지되지 않았거나 판정할 수 없다(게이트 1·2) — 지금까지의 경로(replay·재측정·사람 질문)로 간다
+                          then: []
                   # claunch-1aj1a.1: 같은 질문을 두 번 묻지 않는다. 여기까지
                   # 왔다는 것은 여섯째 확인이 방금 「대상 없음」을 냈다는
                   # 뜻이고, 그 질문의 답은 사람이 정한 착지 경로다. 다시

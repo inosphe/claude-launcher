@@ -451,12 +451,18 @@ def test_the_gate_call_binds_the_answer_for_the_next_round():
 def test_the_gate_is_still_asked_when_nothing_is_recorded():
     """The replay must not swallow the first question: the branch runs it
     first, its ``ask-again`` case is an empty tree, and the re-measure and the
-    person's gate come after it in the same seq."""
+    person's gate come after it in the same seq.
+
+    ``landing-target-already-merged`` (claunch-gukrf) comes first of all: the
+    round may have landed by another session's merge since the sixth check,
+    and that case is the agent's to close. It is only reachable when the
+    commit exists, and its ``not-merged`` answer is an empty tree, so the
+    person's gate keeps its place behind the replay."""
     tree = _land_no_target()
     seq = tree.get("seq") or []
     ids = [n.get("id") for n in seq if isinstance(n, dict)]
-    assert ids == ["landing-target-replay", "landing-target-retry",
-                   "landing-target-reroute"], ids
+    assert ids == ["landing-target-already-merged", "landing-target-replay",
+                   "landing-target-retry", "landing-target-reroute"], ids
     # ...and the gate is still reached on that seq: the ask is the else of the
     # re-route, so a run that never sees a target still ends at the person
     # (the middle branch is the replayed merge-by-agent, claunch-yzwut)

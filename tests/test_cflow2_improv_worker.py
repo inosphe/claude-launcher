@@ -1925,7 +1925,10 @@ def test_every_branch_that_lands_records_the_merged_status():
                 f"confirm-landed at {seq[:i]} is not followed by landing-status: {follow!r}"
             assert follow.get("bind") == "landing"
             assert (follow.get("with") or {}).get("status") == "merged"
-    assert seen == 5, f"expected the five landed branches, found {seen}"
+    # five from claunch-ijkge.4.1.1, plus claunch-gukrf's no-target
+    # already-merged branch (the agent's ``landed`` answer re-measures the
+    # named commit, then records the same status as every other landing).
+    assert seen == 6, f"expected the six landed branches, found {seen}"
 
 
 # -- landing-review asks whoever takes the landing request (claunch-yq80p.12) -
