@@ -212,6 +212,11 @@ async def run(client: DaemonClient, ledger: Ledger, name: str, body: dict) -> di
     if path is None:  # local-only command
         seq = ledger.log_command(name, target or "", key, dbody, True, {"local": True})
         return {"ok": True, "command": name, "seq": seq, "daemon_path": None, "response": {"local": True}}
+    if name == "restart.answer":
+        # the path names no id: answer only while this request holds the slot
+        cur = (await client.get("/api/daemon/restart-request") or {}).get("request") or {}
+        if f"restart:{cur.get('id')}" != key or (cur.get("status") or "pending") != "pending":
+            raise CommandError(409, "this restart request no longer holds the daemon's request slot")
     try:
         resp = await client.post(path, dbody)
         ok = True
