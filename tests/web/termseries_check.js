@@ -457,15 +457,29 @@ const series = (win, start = 1000) => ({
     ...series("full"),
     points: [at(1, 30), at(2, 20), at(3, 1)],
     totals: { input: 99, cache_read: 99, cache_write: 99, output: 99 },
+    compactions: [dayAgo(30), dayAgo(2)],
     swaps: [{ at: dayAgo(30), from: "a", to: "b" }, { at: dayAgo(2), from: "b", to: "c" }],
   }, now);
   check("only the requests of the last 24 hours stay", win.points.map((p) => p.n), [2, 3]);
   check("the totals are the kept points', not the whole conversation's",
         win.totals, { input: 2, cache_read: 0, cache_write: 0, output: 0 });
   check("a swap older than the window is dropped", win.swaps.map((s) => s.from), ["b"]);
+  /* A compaction is a time, placed with termSeriesIndexAt, which clamps to the
+     ends: one left in from before the window is drawn at x=0, as if it had
+     happened just now (gds6-zvwm.3, caught in review). */
+  check("a compaction older than the window is dropped", win.compactions, [dayAgo(2)]);
   check("the window starts 24 hours back", Math.round(now / 1000 - win.start), 24 * 3600);
   check("a series wholly inside the window is kept as it came, exact totals and all",
-        ctx.window({ ...series("full"), points: [at(1, 1)] }, now).totals, series("full").totals);
+        ctx.window({ ...series("full"), points: [at(1, 1)], compactions: [], swaps: [] }, now)
+          .totals, series("full").totals);
+  check("an old compaction alone still cuts the series, so it is not kept as it came",
+        ctx.window({ ...series("full"), points: [at(1, 1)], compactions: [dayAgo(30)] }, now)
+          .compactions, []);
+  check("a series with every mark inside the window keeps the daemon's exact totals",
+        ctx.window({ ...series("full"), points: [at(1, 1)],
+                     compactions: [dayAgo(2)],
+                     swaps: [{ at: dayAgo(2), from: "b", to: "c" }] }, now).totals,
+        series("full").totals);
   check("a day without a request leaves no points",
         ctx.window({ ...series("full"), points: [at(1, 25)] }, now).points, []);
 

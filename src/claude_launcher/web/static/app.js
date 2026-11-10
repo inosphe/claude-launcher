@@ -10276,29 +10276,36 @@ function termSeriesData(name) {
 }
 
 /* The points of `data` inside the last 24 hours, and the totals of those
-   points, as the copy the charts draw. Returns `data` itself when every point
-   is inside the window, so the daemon's exact totals are kept; otherwise the
-   totals are summed from the drawn points (a grouped point carries the
-   largest request of its group, so the sum undercounts, and the caption's
-   "≈" stands for that). A window with no request comes back with no points:
-   the charts say so rather than draw an empty plot as if it were data. */
+   points, as the copy the charts draw. Returns `data` itself when nothing is
+   dropped — every point, swap and compaction is inside the window — so the
+   daemon's exact totals are kept; otherwise the totals are summed from the
+   drawn points (a grouped point carries the largest request of its group, so
+   the sum undercounts, and the caption's "≈" stands for that). A window with
+   no request comes back with no points: the charts say so rather than draw an
+   empty plot as if it were data.
+
+   Everything that is marked on the request-order axis is filtered, not just
+   the points: `swaps` (objects with `at`) and `compactions` (epoch seconds)
+   are placed with termSeriesIndexAt, which clamps to the ends, so an old mark
+   left in would be drawn at x=0 as if it had happened just now
+   (gds6-zvwm.3, caught in review). */
 function termSeriesWindow(data, now = Date.now()) {
   if (!data || !Array.isArray(data.points) || !data.points.length) return data;
   const until = now / 1000;
   const since = until - TERM_SERIES_WINDOW_SECONDS;
   const points = data.points.filter((p) => Number(p.t) >= since);
-  if (points.length === data.points.length) return data;
+  const swaps = (data.swaps || []).filter((m) => Number(m.at) >= since);
+  const compactions = (data.compactions || []).filter((m) => Number(m) >= since);
+  const kept =
+    points.length === data.points.length &&
+    swaps.length === (data.swaps || []).length &&
+    compactions.length === (data.compactions || []).length;
+  if (kept) return data;
   const totals = { input: 0, cache_read: 0, cache_write: 0, output: 0 };
   for (const p of points) {
     for (const key of Object.keys(totals)) totals[key] += Number(p[key]) || 0;
   }
-  return {
-    ...data,
-    points,
-    totals,
-    start: since,
-    swaps: (data.swaps || []).filter((m) => m.at >= since),
-  };
+  return { ...data, points, totals, start: since, swaps, compactions };
 }
 
 function termSeriesTotal(p) {

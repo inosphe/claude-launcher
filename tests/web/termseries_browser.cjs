@@ -77,11 +77,14 @@ ${["termSeriesRead", "termSeriesData", "termSeriesWindow", "termSeriesTotal", "t
     "termSeriesRangeText", "termSeriesPanel", "openTermSeriesDetail"].map(slice).join("\n")}
 /* The daemon's answer. The charts cut it to the last 24 hours themselves, so
    the requests are placed in the last hour of the real clock: a fixture on a
-   fixed epoch would fall out of the window and draw nothing. */
+   fixed epoch would fall out of the window and draw nothing. The first
+   compaction is 30 hours back on purpose: the window has to drop it, or
+   termSeriesIndexAt clamps it to the left edge and draws it as if it had just
+   happened (gds6-zvwm.3, caught in review). */
 const T0 = Math.floor(Date.now() / 1000) - 3600;
 const series = (win) => ({
   available: true, window: win, start: T0, until: T0 + 3600, requests: 30, count: 30,
-  compactions: [T0 + 1800],
+  compactions: [T0 - 30 * 3600, T0 + 1800],
   swaps: [{ at: T0 + 2400, from: "opencode", to: "opencode2" }],
   points: Array.from({ length: 30 }, (_, i) => ({
     t: T0 + i * 120, n: i + 1, count: 1, input: 5, cache_read: (i < 15 ? 50 + i * 10 : 10 + i) * 1000,
@@ -146,6 +149,14 @@ renderTermTps();
     assert.equal(await p.$$eval("#term-tps-overlay .term-series-detail", (n) => n.length), 1,
       "with its one detail button");
     assert.equal(await p.$eval(".term-series-detail", (n) => n.textContent), "detail");
+
+    /* The window also drops old compactions: drawn, one would be clamped to
+       x=0 by termSeriesIndexAt and read as a compaction that just happened
+       (gds6-zvwm.3, caught in review). */
+    const marks = await p.$$eval("#term-tps-overlay .term-series-compaction",
+      (ns) => ns.map((n) => Number(n.getAttribute("x1"))));
+    assert.equal(marks.length, 1, "only the compaction inside the window is drawn");
+    assert.ok(marks[0] > 1, `the kept compaction is not clamped to the left edge (x=${marks[0]})`);
 
     /* The button floats in the overlay's empty upper left, not on the chart
        row, and it is readable (gds6-zvwm.3). */
