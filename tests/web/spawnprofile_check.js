@@ -82,9 +82,17 @@ function select(options) {
       else if (at < sel._index) sel._index--;
     },
     /* What the form hears when the row picks a profile itself: the handlers
-       that redraw the harness, model and borrow rows below it. */
+       that redraw the harness, model and borrow rows below it. `_onChange`
+       stands in for the tracking listener app.js hangs on the form, which
+       is what decides whether a change was the person's answer. */
     dispatchEvent(event) {
-      (sel._fired ||= []).push(event.type);
+      const type = (event && event.type) || "change";
+      (sel._fired ||= []).push(type);
+      // A listener hears the row as the event's target — app.js's own events
+      // carry none until a DOM dispatches them, so the stub supplies it here.
+      // Without that, a listener that takes "no target" for "not a row"
+      // would swallow every change and read green whatever `_seeding` says.
+      if (typeof sel._onChange === "function") sel._onChange({ type, target: sel });
       return true;
     },
   };
@@ -226,6 +234,74 @@ const rowOf = (sel) => ({
   check("a held profile the list will not take leaves the row alone",
         sel.value, "aaa");
   check("...and the hold does not survive to a later pass", f._openerProfile, "");
+}
+
+/* ---- the request's own word, over the one the box opened with ---------- */
+/* The hold above is what a box opened FOR a request starts on. The request
+   may also name a profile of its own, and that seed is the newer word: it
+   lands through applySessionModalSeed, which writes the row and dispatches
+   its change so the rows below follow — under `_seeding`, because that
+   change is the form's write and not the person's. The seed then refuses
+   rows the person has answered (`_answeredRows`).
+
+   Both halves hang on one rule, and it is the hold's pass that has to keep
+   it: if the hold writes its row OUTSIDE `_seeding`, the tracking listener
+   records it as an answer, and the request's own profile is refused by the
+   guard a moment later. The headless probe caught that (ds4 stayed claude);
+   no harness did — `_seeding` could be deleted from syncSpawnProfileRow and
+   everything stayed green (gds6-k3r4.1.1). These cases pin it.
+
+   `applySessionModalSeed` is run as the real function, not a stand-in: the
+   guard under test is the one it applies, and a rewrite of it here would
+   only test the rewrite. Only the `profile` key is seeded, so every other
+   branch of it stays shut. */
+const holdOpenerProfile = eval(`(${slice("holdOpenerProfile")})`);
+const applySessionModalSeed = eval(`(${slice("applySessionModalSeed")})`);
+
+/* app.js's tracking listener, reduced to its one decision — the `for (const
+   kind of ["change", "input"])` block over the form:
+
+     if (form._seeding || !control) return;
+     (form._answeredRows ||= new Set()).add(control);
+*/
+function trackAnswers(f, select) {
+  select._onChange = (e) => {
+    const control = e && e.target;
+    if (f._seeding || !control) return;
+    (f._answeredRows ||= new Set()).add(control);
+  };
+}
+
+/* The order: hold, then the request's seed, then the person. */
+{
+  const sel = select(list(["aaa", "claude", "ds4"]));
+  const f = { profile: sel, _answeredRows: new Set() };
+  trackAnswers(f, sel);
+  holdOpenerProfile(f, "claude");
+  syncSpawnProfileRow(f, null);
+  check("the hold's own write is not recorded as the person's answer",
+        f._answeredRows.size, 0);
+  applySessionModalSeed(f, { profile: "ds4" }, {});
+  check("a profile the request named lands over the hold", sel.value, "ds4");
+  check("...and the seed spends the hold", f._openerProfile, "");
+}
+
+/* The other direction, so the guard is pinned from both sides: an answer the
+   person gave outlives the seed. */
+{
+  const sel = select(list(["aaa", "claude", "ds4"]));
+  const f = { profile: sel, _answeredRows: new Set() };
+  trackAnswers(f, sel);
+  holdOpenerProfile(f, "claude");
+  syncSpawnProfileRow(f, null);
+  sel.value = "aaa";                       // the person picks one
+  // Not under _seeding, and carrying the row like a DOM event does: this is
+  // the person's answer.
+  sel.dispatchEvent(new Event("change"));
+  applySessionModalSeed(f, { profile: "ds4" }, {});
+  check("a profile the person picked outlives the seed", sel.value, "aaa");
+  check("...and the person's pick is what the form recorded",
+        f._answeredRows.size, 1);
 }
 
 if (failures) {
