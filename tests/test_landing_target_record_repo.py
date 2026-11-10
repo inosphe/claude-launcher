@@ -264,12 +264,22 @@ def test_a_record_pointing_at_another_repository_is_ignored(repos, monkeypatch):
 
 def test_an_undecidable_record_keeps_the_old_answer(repos, monkeypatch):
     """No remote on the worktree, and no ``repo`` in the record, are both
-    "cannot tell" -- not "another repository". The path is used as before."""
+    "cannot tell" -- not "another repository". The path is used as before.
+
+    The second half carries a remote on purpose. A record with no ``repo``
+    is the shape local landings write by default (``repo: null`` plus a
+    worktree that has one), and there the answer must not be decided by the
+    slug comparison at all: without that, ``""`` matches no slug and the
+    record -- with no repository to disagree with -- would be discarded,
+    which is the mis-measurement gds6-zvwm.3.3.1.1 fixed. The first half's
+    worktree has no remote, so it cannot pin that branch.
+    """
     _session, land = repos
 
     _patch_state(monkeypatch, _record(land, CLAUDE_REPO))
     assert cflow2_triggers.landing_checkout("/session", "w1") == str(land)
 
+    _remote(land, "git@github.ncsoft.com:RnIAgentDev/claunch.git")
     _patch_state(monkeypatch, _record(land, ""))
     assert cflow2_triggers.landing_checkout("/session", "w1") == str(land)
     assert api._measured_checkout("/session", "w1") == str(land)
