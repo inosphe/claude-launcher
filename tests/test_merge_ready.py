@@ -870,10 +870,53 @@ def test_a_branch_cut_and_not_committed_on_is_still_ready(
     assert "nothing to land" in out
 
 
-def test_the_run_directory_is_not_taken_for_the_workers_tree(
+def test_head_is_the_tree_the_command_was_run_in(
     tmp_path_factory, monkeypatch, capsys
 ):
-    """Keyed at the root, standing in the worktree: read the worktree."""
+    """``--branch HEAD`` names the tree the gate runs in, not the session's.
+
+    The daemon registers a checkout for the session, and that checkout is the
+    wrong tree for this question whenever the run is keyed at a workspace root
+    while the round's branch lives in another repository's worktree: measured
+    that way the gate read an unrelated HEAD and answered ``ready: nothing to
+    land``, exit 0 (gds6-zvwm.3.3 -- the third sighting of this shape).
+    """
+    _, wt = _root_and_worktree(tmp_path_factory, "cwd-wins")
+    elsewhere = _another_repository(tmp_path_factory, "cwd-elsewhere")
+    monkeypatch.setattr(
+        checkout, "own_checkout", lambda *a, **k: (str(elsewhere), checkout.SESSION)
+    )
+    monkeypatch.chdir(wt)
+    code = merge_ready.main([])
+    out = capsys.readouterr()
+    assert code == merge_ready.READY, out.out + out.err
+    assert "aligned" in out.out
+
+
+def test_head_falls_back_to_the_session_checkout_outside_a_worktree(
+    tmp_path_factory, monkeypatch, capsys
+):
+    """A directory that is not a git working tree answers nothing, so the
+    session's checkout keeps the question -- the answer this always gave."""
+    _, wt = _root_and_worktree(tmp_path_factory, "outside-a-tree")
+    plain = tmp_path_factory.mktemp("plain-dir")
+    monkeypatch.setattr(
+        checkout, "own_checkout", lambda *a, **k: (str(wt), checkout.SESSION)
+    )
+    monkeypatch.chdir(plain)
+    code = merge_ready.main([])
+    out = capsys.readouterr()
+    assert code == merge_ready.READY, out.out + out.err
+    assert "aligned" in out.out
+
+
+def test_standing_on_the_target_in_the_run_directory_says_so(
+    tmp_path_factory, monkeypatch, capsys
+):
+    """The inversion the rule brings: when the command's own tree IS the
+    target, HEAD is that tree and "did it land" has no answer. The gate used
+    to answer ``nothing to land`` here (confident, and about the wrong tree);
+    it now names the real cause."""
     root, wt = _root_and_worktree(tmp_path_factory, "keyed-away")
     monkeypatch.setattr(
         checkout, "own_checkout", lambda *a, **k: (str(wt), checkout.SESSION)
@@ -881,8 +924,21 @@ def test_the_run_directory_is_not_taken_for_the_workers_tree(
     monkeypatch.chdir(root)
     code = merge_ready.main([])
     out = capsys.readouterr()
-    assert code == merge_ready.READY, out.out + out.err
-    assert "aligned" in out.out
+    assert code == merge_ready.CANNOT_TELL, out.out + out.err
+    assert "integration target itself" in out.err
+
+
+def test_an_explicit_repo_still_wins_over_the_run_directory(
+    tmp_path_factory, monkeypatch, capsys
+):
+    """``--repo`` names the tree to answer for; the command's own directory
+    is a default, not a precedence."""
+    _, wt = _root_and_worktree(tmp_path_factory, "explicit-vs-cwd")
+    root, _ = _root_and_worktree(tmp_path_factory, "cwd-on-target")
+    monkeypatch.chdir(root)
+    code, out = _verdict(wt, capsys)
+    assert code == merge_ready.READY, out
+    assert "aligned" in out
 
 
 def test_an_explicit_repo_survives_the_lookup_failing(

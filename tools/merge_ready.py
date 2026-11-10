@@ -248,7 +248,31 @@ DERIVE_FROM_TARGET = "@target"
 BLOCKED_LISTED = 10
 
 
-def _resolve_repo(explicit: Optional[str]) -> Tuple[Path, str]:
+def _cwd_toplevel() -> Optional[Path]:
+    """The working tree this command was run in, or ``None`` when it was not
+    run in one.
+
+    ``git rev-parse --show-toplevel`` rather than ``cwd``: a gate is often run
+    from a subdirectory of the tree it is about, and the subdirectory is not
+    an answer any git question accepts.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except Exception:  # noqa: BLE001 - no git on PATH, or it would not start
+        return None
+    if proc.returncode != 0:
+        return None
+    out = (proc.stdout or "").strip()
+    return Path(out) if out else None
+
+
+def _resolve_repo(explicit: Optional[str], prefer_cwd: bool = False) -> Tuple[Path, str]:
     """Which checkout to ask about, and how we came to think so.
 
     Same resolution as ``landed_check.py``, and for the same defect: the run's
@@ -262,7 +286,22 @@ def _resolve_repo(explicit: Optional[str]) -> Tuple[Path, str]:
     that precedence lives in ``own_checkout`` so all three answers are decided
     in one place. Every failure of the lookup falls back to the working
     directory, the answer this always gave.
+
+    ``prefer_cwd`` is the third answer, for the one subject the daemon cannot
+    know about: ``--branch HEAD`` (the default) means "the tree I am standing
+    in", and the tree the command was run in is a better reading of that than
+    the checkout the daemon registered for the session. Without it a run keyed
+    at a workspace root and standing in another repository's worktree measured
+    the *session* checkout's HEAD -- a tree holding none of this round's
+    commits -- and answered ``ready: nothing to land``, exit 0, about a branch
+    it never looked at (gds6-zvwm.3.3, the third sighting of that shape).
+    A directory that is not a git working tree keeps the old answer: the
+    session checkout, else the run directory.
     """
+    if explicit is None and prefer_cwd:
+        here = _cwd_toplevel()
+        if here is not None:
+            return here, "command cwd"
     try:
         from claude_launcher.cflow import checkout
 
@@ -1255,8 +1294,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--repo",
         default=None,
         help=(
-            "repository to ask about. Omitted: this session's own checkout as "
-            "the daemon records it, falling back to the working directory"
+            "repository to ask about. Omitted: the working tree the command "
+            "was run in when --branch is HEAD (that is what HEAD names), else "
+            "this session's own checkout as the daemon records it, falling "
+            "back to the working directory"
         ),
     )
     parser.add_argument(
@@ -1344,7 +1385,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
-    repo, repo_how = _resolve_repo(args.repo)
+    # ``HEAD`` is the one subject that names a tree rather than a branch, so
+    # the tree the command was run in answers it (gds6-zvwm.3.3). Any named
+    # branch keeps the session's checkout: that checkout is where the daemon
+    # knows the branch to be, and ``_branch_elsewhere`` below still covers the
+    # case where it lives in another repository.
+    repo, repo_how = _resolve_repo(args.repo, prefer_cwd=args.branch == "HEAD")
     # Ask about the branch where it lives. A branch that is not in the
     # checkout this session stands in is not a branch that does not exist --
     # it is a branch of another repository, and the checkout we resolved
