@@ -67,6 +67,7 @@ new Function("document", "exports", `
   ${sliceTo("const MD_BLOCK_START", ";")}
   ${sliceTo("const MD_SAFE_HREF", ";")}
   ${sliceTo("const MD_BEADS_ID =", ";")}
+  ${sliceTo("const MD_INTERNAL_ID_PREFIXES = new Set([", "]);")}
   ${sliceTo("let beadsIdPrefixes", ";")}
   ${sliceTo("let mdLinkDepth", ";")}
   ${sliceTo("const MD_INLINE = [", "\n];")}
@@ -297,6 +298,46 @@ const inline = (s) => mdBlocks(s)[0];
      "an email address is not an issue id");
   eq(walk(inline("under dir/claunch-adk8 or so")).filter((k) => k.tag === "a").length, 0,
      "an id-shaped path tail stays text");
+}
+{
+  // claunch mints ids for its own objects that look exactly like issue ids
+  // (prefix, dash, lowercase hex with digits). Linking those opened a board
+  // page for an issue that never existed — the dashboard showed a thread id
+  // as a beads link (claunch-lukfj). Every prefix below is read from the
+  // module that mints it.
+  for (const mention of [
+    "th-4acf1b",        // threads/store.py
+    "qa-78302411",      // qa/store.py
+    "qn-1a2b3c4d",      // qa/store.py nudge
+    "ask2-1a2b3c4d",    // cflow2/runtime.py
+    "ask-1a2b3c",       // cflow/engine.py
+    "mr-1a2b3c",        // cflow2/runtime.py move request
+    "gr-1a2b3c",        // cflow/engine.py
+    "run-1a2b3c4d",     // cflow/engine.py
+    "req-1a2b3c",       // cflow/engine.py, daemon/mesh.py
+    "sim-1a2b3c",       // sim/store.py
+    "mt-1a2b3c",        // megathread/store.py
+    "loop-1a2b3c4d",    // daemon/loops.py
+    "wd-1a2b3c4d",      // wrapup/store.py
+    "rt-1a2b3c4d",      // retrospection.py
+    "qf-1a2b3c4d",      // daemon/handoff.py
+    "msg-1a2b3c4d",     // daemon/mesh.py
+    "w-1a2b3c",         // daemon/webdebug.py window
+  ]) {
+    eq(walk(inline(`see ${mention} for it`)).filter((k) => k.tag === "a").length, 0,
+       `an internal claunch id (${mention}) is not a beads link`);
+  }
+  // A digit-bearing id whose prefix the page does not know still links: the
+  // real boards' ids must not be caught by the internal-prefix guard.
+  const p = inline("see claunch-dvg6c and gds6-bfu7.1");
+  eq(walk(p).filter((k) => k.tag === "a").length, 2,
+     "real issue ids still link with the internal-prefix guard in place");
+  // And a board's own issue_prefix still wins over the guard, so a board
+  // that ever minted under an internal-looking prefix is not silenced.
+  beadsIdPrefixes.add("th");
+  eq(walk(inline("th-4acf1b")).filter((k) => k.tag === "a").length, 1,
+     "a prefix the page has seen from a real board links even if it looks internal");
+  beadsIdPrefixes.delete("th");
 }
 {
   // Markdown's own markers keep their meaning: an id inside a code span or

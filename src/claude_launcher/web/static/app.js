@@ -31977,6 +31977,24 @@ const MD_SAFE_HREF = /^(https?:\/\/|mailto:|#|\/)/i;
    must not be glued to a word char, path, email, or another dash on either
    side — "state-of-the-art" and "dir/claunch-x" stay text. */
 const MD_BEADS_ID = /^[a-z][a-z0-9]*-[a-z0-9]{3,}(?:\.\d+)?(?![\w@-])/;
+/* Prefixes claunch mints for its OWN objects, which are not issue ids: a
+   thread (th-4acf1b), a QA question and nudge (qa-…, qn-…), a cflow v1/v2
+   ask (ask-…, ask2-…), a move request, gate, group, run or request
+   (mr-/g-/gr-/run-/req-), a simulation, megathread, loop, wrapup draft,
+   retrospection, handoff, plan node, profile key, shell, agent timer, mesh
+   message or spooled request. They look exactly like issue ids — a slug
+   prefix, a dash, lowercase hex with digits — so the digit rule below
+   linked them, and the link opened a board page for an issue that does not
+   exist (claunch-lukfj, seen on a thread body in the dashboard). Each one
+   here was read from the module that mints it; a prefix is added only with
+   its minting site. A real board whose prefix collides with one of these
+   would stop linking, which is why the list stays short and every entry is
+   accounted for. */
+const MD_INTERNAL_ID_PREFIXES = new Set([
+  "th", "qa", "qn", "ask", "ask2", "mr", "g", "gr", "run", "req", "rq",
+  "sim", "mt", "loop", "wd", "rt", "qf", "n", "k", "sh", "t", "msg", "w",
+  "parent",
+]);
 /* Issue prefixes the daemon's boards mint under (board_head.issue_prefix),
    collected from every beads payload the page receives. A mention whose id
    carries one of these prefixes links even with no digit in it
@@ -32044,9 +32062,11 @@ function mdInline(src) {
     // A mid-word underscore is part of the word: test_web_topology.py
     if (c === "_" && i > 0 && /\w/.test(text[i - 1])) { plain += c; i++; continue; }
     // A beads issue id mentioned in prose links to its board page. Guarded
-    // from link labels (mdLinkDepth), mid-word/mid-path positions, and ids
+    // from link labels (mdLinkDepth), mid-word/mid-path positions, ids
     // that carry no digit unless their prefix is a known board's — plain
-    // hyphenated words like "node-based" must stay text.
+    // hyphenated words like "node-based" must stay text — and prefixes
+    // claunch mints for its own objects (th-, qa-, ask2- …), which are not
+    // issues at all.
     if (!mdLinkDepth && /[a-z0-9]/.test(c) &&
         !(i > 0 && /[\w/.@-]/.test(text[i - 1]))) {
       const m = MD_BEADS_ID.exec(text.slice(i));
@@ -32054,9 +32074,17 @@ function mdInline(src) {
         const token = m[0];
         const base = token.replace(/\.\d+$/, "");
         const dash = base.indexOf("-");
+        const prefix = base.slice(0, dash);
         const suffix = base.slice(dash + 1);
-        if (beadsIdPrefixes.has(base.slice(0, dash)) ||
-            (/\d/.test(base) && /[a-z]/.test(suffix))) {
+        // A prefix the page has seen from a real board wins: that is the
+        // daemon saying it mints ids under this prefix. Otherwise an
+        // internal claunch object (MD_INTERNAL_ID_PREFIXES) stays text —
+        // its id would open a board page for an issue that never existed.
+        const links =
+          beadsIdPrefixes.has(prefix) ||
+          (!MD_INTERNAL_ID_PREFIXES.has(prefix) &&
+            /\d/.test(base) && /[a-z]/.test(suffix));
+        if (links) {
           flush();
           const a = el("a", "md-link md-beads-link", token);
           a.setAttribute("href", "#/beads/" + encodeURIComponent(base));
