@@ -277,6 +277,9 @@ def test_timeline_page_focus_and_time_scrollbar():
     js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
     assert "if (!st.selected && !st.selectedLane) focusOnEntry();" in js
     assert "open.findIndex((d) => Date.parse(d.t) >= from)" in js
+    # th-4c735a 11:20: plain arrows walk every decision, Shift only the waiting ones
+    assert "const list = openOnly ? st.layout.open : st.layout.decisions;" in js
+    assert "moveCursor(1, e.shiftKey)" in js
 
 
 def test_timeline_page_uses_the_gated_api_paths():

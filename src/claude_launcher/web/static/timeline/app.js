@@ -623,20 +623,32 @@ function selectCursor() {
   render();
 }
 
-/* ←/→ (j/k) step through every waiting decision on the main line in time
-   order; Shift+←/→ (J/K) step only through tiers 0 and 1, skipping the
-   deferrable ones (th-4c735a 2026-11-10). */
-function moveCursor(delta, urgentOnly = false) {
-  const n = st.layout.open.length;
+/* Arrow keys (th-4c735a 2026-11-10 11:20):
+   ←/→ (j/k)        every decision on the main line in time order, the
+                    answered and closed ones included;
+   Shift+←/→ (J/K)  only the ones waiting for an answer, every tier (0-2).
+   Both start from the selected item, so switching between them does not
+   jump back to where the other one left off. */
+function moveCursor(delta, openOnly = false) {
+  const list = openOnly ? st.layout.open : st.layout.decisions;
+  const n = list.length;
   if (!n) return;
-  if (urgentOnly) {
-    for (let i = 1; i <= n; i++) {
-      const j = (((st.cursorIdx + delta * i) % n) + n) % n;
-      if (st.layout.open[j].tier <= 1) { st.cursorIdx = j; break; }
-      if (i === n) return; // none in tiers 0-1
-    }
-  } else st.cursorIdx = (st.cursorIdx + delta + n) % n;
-  selectCursor();
+  let i = list.findIndex((d) => d.key === st.selected);
+  if (i < 0) {
+    // the selection is not in this list (a closed item, an event, a lane):
+    // the next one in time from it, or the first
+    const cur = st.layout.decisions.find((d) => d.key === st.selected) || st.view.events.find((e) => e.key === st.selected);
+    if (!cur) i = delta > 0 ? -1 : n;
+    // i is placed so that i + delta lands on the next (or previous) one in time
+    else i = delta > 0 ? list.filter((d) => d.t <= cur.t).length - 1 : list.filter((d) => d.t < cur.t).length;
+  }
+  const d = list[((i + delta) % n + n) % n];
+  const oi = st.layout.open.findIndex((x) => x.key === d.key);
+  if (oi >= 0) st.cursorIdx = oi;
+  st.selected = d.key;
+  st.selectedLane = d.lane;
+  renderPanel();
+  render();
   revealSelected();
 }
 
@@ -725,7 +737,8 @@ function renderPanel() {
   };
   const n = st.layout.open.length;
   const cur = st.layout.open.findIndex((d) => d.key === st.selected);
-  $("#cursor-pos").textContent = n ? (cur >= 0 ? `대기 결정 ${cur + 1} / ${n}` : `대기 ${n}건 · 선택한 항목은 대기 아님`) : "대기 결정 없음";
+  const all = st.layout.decisions.findIndex((x) => x.key === st.selected);
+  $("#cursor-pos").textContent = n ? (cur >= 0 ? `대기 결정 ${cur + 1} / ${n}` : all >= 0 ? `결정 ${all + 1} / ${st.layout.decisions.length} · 대기 ${n}건` : `대기 ${n}건 · 선택한 항목은 대기 아님`) : "대기 결정 없음";
   const d = st.layout.decisions.find((x) => x.key === st.selected);
   if (d) { paint(() => decisionCard(d), () => wireDecision(d), () => { loadFeed(d.session); loadContext(d.session); if (threadRef(d)) loadThreadCtx(d); else loadBody(d); }); return; }
   const ev = st.view.events.find((x) => x.key === st.selected);
@@ -1171,8 +1184,9 @@ svg.addEventListener("wheel", (e) => { st.glideTok = (st.glideTok || 0) + 1;
   render();
 }, { passive: false });
 
-$("#prev").onclick = () => moveCursor(-1);
-$("#next").onclick = () => moveCursor(1);
+// the ◀ ▶ buttons are the waiting-decision walk (Shift+←/→)
+$("#prev").onclick = () => moveCursor(-1, true);
+$("#next").onclick = () => moveCursor(1, true);
 $("#chip-open").onclick = () => { st.cursorIdx = 0; selectCursor(); revealSelected(); };
 $("#fit").onclick = () => { fitWindow(); render(); };
 $("#hours").onchange = (e) => { st.hours = Number(e.target.value); load(true); };

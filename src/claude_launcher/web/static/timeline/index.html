@@ -49,14 +49,14 @@
       <span><i class="g g-user"></i>사용자가 처리</span>
       <span><i class="g g-other"></i>사용자 아닌 주체가 닫음</span>
       <span><i class="g g-ext"></i>대시보드에서 처리</span>
-      <span class="hint">←/→: 대기 결정 하나씩 · Shift+←/→: 긴급·기본만 · o: 패널 · 휠: 레인 스크롤 · Shift+휠/드래그/아래 스크롤바: 시간 이동 · Ctrl+휠: 확대</span>
+      <span class="hint">←/→: 모든 결정(완료 포함) · Shift+←/→: 대기 결정만 · o: 패널 · 휠: 레인 스크롤 · Shift+휠/드래그/아래 스크롤바: 시간 이동 · Ctrl+휠: 확대</span>
     </div>
   </section>
   <aside id="panel">
     <div id="cursor-bar">
-      <button id="prev" title="이전 대기 결정 (←, Shift+←는 긴급·기본만)">◀</button>
+      <button id="prev" title="이전 대기 결정 (Shift+←, ←는 완료 포함 모든 결정)">◀</button>
       <div id="cursor-pos">대기 결정 없음</div>
-      <button id="next" title="다음 대기 결정 (→, Shift+→는 긴급·기본만)">▶</button>
+      <button id="next" title="다음 대기 결정 (Shift+→, →는 완료 포함 모든 결정)">▶</button>
     </div>
     <div id="detail"></div>
     <details id="cmdlog-wrap">
