@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -245,6 +246,55 @@ def session_facts(manager: Any) -> Callable[[str, str], Dict[str, Any]]:
     return facts
 
 
+def _repo_slug(url: str) -> Optional[str]:
+    """``host/owner/repo`` (lowercase) for a remote URL -- the spelling the
+    landing record keeps as ``data.landing.repo`` (:func:`.api`'s
+    ``pr-preflight`` writes it). None for a local-path remote, which names no
+    repository to compare."""
+    from ..ghcli import parse_remote_url
+
+    host, path = parse_remote_url(url)
+    if not host or not path:
+        return None
+    return f"{host}/{path}".strip("/").lower()
+
+
+def _checkout_repo_slugs(where: str) -> List[str]:
+    """The ``host/owner/repo`` slugs a checkout's remotes name.
+
+    Empty for a directory that is not a repository, for one with no remotes,
+    and when every remote is a local path -- all of which are "this checkout
+    names no repository", not "a different one"."""
+    try:
+        names = subprocess.run(["git", "-C", where, "remote"], check=False,
+                               capture_output=True, text=True)
+    except OSError:
+        return []
+    if names.returncode != 0:
+        return []
+    slugs: List[str] = []
+    for remote in (r.strip() for r in names.stdout.splitlines()):
+        if not remote:
+            continue
+        url = subprocess.run(["git", "-C", where, "remote", "get-url", remote],
+                             check=False, capture_output=True, text=True)
+        if url.returncode != 0:
+            continue
+        slug = _repo_slug(url.stdout.strip())
+        if slug:
+            slugs.append(slug)
+    return slugs
+
+
+def _names_record_repo(where: str, want: str) -> bool:
+    """Does ``where`` fetch from the repository ``want`` names?
+
+    Undecidable is not a mismatch: a checkout whose remotes name no
+    repository at all (no remote, local-path remotes) keeps the old answer."""
+    slugs = _checkout_repo_slugs(where)
+    return not slugs or want in slugs
+
+
 def landing_checkout(cwd: str, scope: str) -> str:
     """The checkout the run's own landing record names, or "" (gds6-zvwm.3.3.1.1).
 
@@ -256,15 +306,33 @@ def landing_checkout(cwd: str, scope: str) -> str:
     run's own statement about where its landing comes from, which is what
     :func:`measure_facts`'s transcript guess cannot be.
 
-    Empty for a run with no record (or a worktree since removed): the caller
-    then keeps the checkout it would have measured."""
+    A record is taken only when its ``worktree`` is a checkout of the
+    repository its ``repo`` names (gds6-9wwj): a record whose two fields
+    disagree would have the daemon measure and route some other repository's
+    directory, which is the failure this record exists to prevent. The
+    comparison is by remote-URL slug, as :func:`..gates.landed_check` makes
+    it; a record that cannot decide the question (no ``repo``, a worktree
+    whose remotes name no repository) keeps the old answer, the path.
+
+    Empty for a run with no record (or a worktree since removed, or one that
+    belongs to another repository): the caller then keeps the checkout it
+    would have measured."""
     try:
         state = cflow2_store.RunStore(cwd, scope).load_state()
     except Exception:  # noqa: BLE001 - no run, unreadable run: no record
         return ""
     record = ((state.get("data") or {}).get("landing") or {})
-    where = str((record.get("worktree") if isinstance(record, dict) else "") or "").strip()
-    return where if where and Path(where).is_dir() else ""
+    if not isinstance(record, dict):
+        return ""
+    where = str(record.get("worktree") or "").strip()
+    if not where or not Path(where).is_dir():
+        return ""
+    want = str(record.get("repo") or "").strip().strip("/").lower()
+    if want and not _names_record_repo(where, want):
+        log.info("landing record %s names %s, but its worktree %s is another "
+                 "repository: ignored", scope, want, where)
+        return ""
+    return where
 
 
 def facts_in(where: str, facts: Dict[str, Any], session: str) -> Dict[str, Any]:

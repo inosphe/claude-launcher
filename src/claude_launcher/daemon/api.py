@@ -8240,16 +8240,14 @@ def _measured_checkout(cwd: str, scope: str) -> str:
     worktree: the worker's own repository had the request's tip already, and
     the walk said "nothing to land". A value that is not a directory (a
     worktree removed after its landing) falls back to ``cwd`` rather than
-    turning a stale record into an undecidable walk."""
-    try:
-        state = cflow2_store.RunStore(cwd, scope).load_state()
-    except Exception:  # noqa: BLE001 - no run, unreadable run: the cwd stands
-        return cwd
-    record = ((state.get("data") or {}).get("landing") or {})
-    where = str((record.get("worktree") if isinstance(record, dict) else "") or "").strip()
-    if where and os.path.isdir(where):
-        return where
-    return cwd
+    turning a stale record into an undecidable walk, and so does a record
+    whose worktree is a checkout of some other repository than the one its
+    ``repo`` names (gds6-9wwj) -- the routing reads the record through the
+    same check (:func:`.cflow2_triggers.landing_checkout`), so the probe and
+    the push cannot measure different repositories."""
+    from . import cflow2_triggers
+
+    return cflow2_triggers.landing_checkout(cwd, scope) or cwd
 
 
 def _run_relation(cwd: str, scope: str) -> str:

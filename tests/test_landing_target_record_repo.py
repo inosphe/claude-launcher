@@ -215,3 +215,61 @@ def test_the_endpoint_reports_what_it_measured(tmp_path, monkeypatch):
             await client.close()
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# The record has two fields, and they must agree (gds6-9wwj).
+#
+# ``worktree`` says which checkout to measure, ``repo`` which repository it is.
+# Believed on the strength of the directory alone, a record could point the
+# probe and the push at a directory of some *other* repository -- the same
+# wrong-repository answer the record was introduced to fix, one level up. The
+# two are compared by remote-URL slug, as ``gates/landed_check`` does; when
+# the comparison cannot decide (no ``repo``, a checkout whose remotes name no
+# repository) the old answer stands.
+# --------------------------------------------------------------------------- #
+
+CLAUDE_REPO = "github.ncsoft.com/RnIAgentDev/claunch"
+GDS6_REPO = "github.ncsoft.com/RnIAgentDev/gds6"
+
+
+def _remote(path, url):
+    _git(path, "remote", "add", "origin", url)
+
+
+def _record(worktree, repo):
+    return {"data": {"landing": {"worktree": str(worktree), "repo": repo}}}
+
+
+def test_a_record_of_the_worktrees_own_repository_is_measured(repos, monkeypatch):
+    """Both consumers take the worktree when the two fields agree."""
+    _session, land = repos
+    _remote(land, "git@github.ncsoft.com:RnIAgentDev/claunch.git")
+    _patch_state(monkeypatch, _record(land, CLAUDE_REPO))
+
+    assert cflow2_triggers.landing_checkout("/session", "w1") == str(land)
+    assert api._measured_checkout("/session", "w1") == str(land)
+
+
+def test_a_record_pointing_at_another_repository_is_ignored(repos, monkeypatch):
+    """A worktree of another repository is not this record's checkout: the
+    push reads nothing and the probe keeps the slot's directory."""
+    _session, land = repos
+    _remote(land, "git@github.ncsoft.com:RnIAgentDev/gds6.git")
+    _patch_state(monkeypatch, _record(land, CLAUDE_REPO))
+
+    assert cflow2_triggers.landing_checkout("/session", "w1") == ""
+    assert api._measured_checkout("/session", "w1") == "/session"
+
+
+def test_an_undecidable_record_keeps_the_old_answer(repos, monkeypatch):
+    """No remote on the worktree, and no ``repo`` in the record, are both
+    "cannot tell" -- not "another repository". The path is used as before."""
+    _session, land = repos
+
+    _patch_state(monkeypatch, _record(land, CLAUDE_REPO))
+    assert cflow2_triggers.landing_checkout("/session", "w1") == str(land)
+
+    _patch_state(monkeypatch, _record(land, ""))
+    assert cflow2_triggers.landing_checkout("/session", "w1") == str(land)
+    assert api._measured_checkout("/session", "w1") == str(land)
