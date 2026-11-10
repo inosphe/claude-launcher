@@ -465,6 +465,60 @@ def test_fetch_without_a_target_cannot_tell(base, capsys):
 
 
 # --------------------------------------------------------------------------- #
+# the landing record names the repository (gds6-zvwm.1)
+# --------------------------------------------------------------------------- #
+# A session standing in repository A whose branch was published to repository
+# B: the probe resolved A's checkout and asked whether B's base contained A's
+# HEAD. That reads "not yet" (1) forever, and 1 never turns the wait
+# undecidable, so the round sat out the 24-hour clock. Measured: PR #965 had
+# landed as 49d2a68 while a gds6 checkout kept answering 'not yet'.
+def _with_url(repo: Path, remote: str, url: str) -> Path:
+    _git(repo, "remote", "add", remote, url)
+    return repo
+
+
+def test_a_record_for_another_repository_cannot_tell(base, capsys):
+    _with_url(base, "origin", "git@ghe.example:org/gds6.git")
+    rec = json.dumps({"medium": "pr", "remote": "origin", "base": "master",
+                      "repo": "ghe.example/org/claunch"})
+    assert _run(base, "--landing", rec) == landed_check.CANNOT_TELL
+    err = capsys.readouterr().err
+    assert "ghe.example/org/gds6" in err and "ghe.example/org/claunch" in err
+
+
+def test_a_record_naming_a_remote_this_checkout_lacks_cannot_tell(base, capsys):
+    rec = json.dumps({"medium": "pr", "remote": "origin", "base": "master",
+                      "repo": "ghe.example/org/claunch"})
+    assert _run(base, "--landing", rec) == landed_check.CANNOT_TELL
+    assert "no such remote" in capsys.readouterr().err
+
+
+def test_a_record_tip_this_checkout_does_not_have_cannot_tell(base, capsys):
+    rec = json.dumps({"medium": "local", "tip": "3e537ff2d" + "0" * 31})
+    assert _run(base, "--landing", rec) == landed_check.CANNOT_TELL
+    assert "not a commit in this checkout" in capsys.readouterr().err
+
+
+def test_a_record_for_this_repository_keeps_the_question(base):
+    """Same repository under another URL spelling (https vs scp, case, .git):
+    the check goes on to the usual question -- here 'not yet'."""
+    _with_url(base, "origin", "https://GHE.example/org/claunch.git")
+    tip = _git(base, "rev-parse", "HEAD").strip()
+    rec = json.dumps({"medium": "local", "remote": "origin",
+                      "repo": "ghe.example/org/claunch", "tip": tip})
+    assert _run(base, "--landing", rec) == 1
+
+
+def test_a_local_path_remote_is_not_compared(tmp_path):
+    """A remote that is a path names no host/owner/repo; nothing contradicts
+    the record, so the PR question runs as before."""
+    worker = _build_pr_landing(tmp_path)
+    rec = json.dumps({"medium": "pr", "remote": "ghe", "base": "master",
+                      "repo": "ghe.example/org/claunch"})
+    assert _run(worker, "--landing", rec) == 0
+
+
+# --------------------------------------------------------------------------- #
 # git's output is read as UTF-8 (claunch-gds6-subprocess-decode-cp949-ja5ih)
 # --------------------------------------------------------------------------- #
 def test_a_korean_subject_is_read_whole(tmp_path):

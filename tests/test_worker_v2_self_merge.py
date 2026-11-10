@@ -83,7 +83,8 @@ def _chart(tmp_path):
         "cflow": 2, "name": "self-merge-drive",
         "data": {"self_merge": {"armed": False, "reason": None},
                  "landing": {"medium": "pr", "remote": "origin", "repo": "h/o/r",
-                             "base": "master", "pr_url": None, "pr_number": 7},
+                             "base": "master", "pr_url": None, "pr_number": 7,
+                             "tip": "b0", "status": "open"},
                  "claim": {"issue": "x-1", "how": "claimed"}},
         "procedures": {
             "self-merge": procs["self-merge"],
@@ -92,6 +93,9 @@ def _chart(tmp_path):
             # the real procedure: every landed branch writes the final status
             # into ``data.landing`` right after the check (claunch-ijkge.4.1.1)
             "landing-status": procs["landing-status"],
+            # the real procedure: prepare's rebased tip goes into
+            # ``data.landing.tip`` before apply reads it (gds6-zvwm.2)
+            "landing-retip": procs["landing-retip"],
             "land": {
                 "returns": procs["land"]["returns"],
                 "body": [
@@ -113,7 +117,7 @@ def _chart(tmp_path):
 
 
 PREPARED = {"target": "master", "target_tip": "t0", "tip": "b1", "reviewed_tip": "b0",
-            "tests": "12 passed"}
+            "range_diff": "같음: = 1줄, reviewed b0 -> tip b1", "tests": "12 passed"}
 
 
 def _drive(tmp_path, monkeypatch, script: Dict[str, List[Any]]):
@@ -216,6 +220,83 @@ def test_a_dirty_target_checkout_is_blocked_and_not_retried(tmp_path, monkeypatc
         "self-merge-apply": [("blocked", {"reason": "root checkout has changes"})]})
     assert path.count("self-merge-apply") == 1, path
     assert _land(st)["outcome"] == "blocked", _land(st)
+
+
+# --------------------------------------------------------------------------- #
+# the landing record follows the rebase (gds6-zvwm.2)
+# --------------------------------------------------------------------------- #
+def _until_apply(tmp_path, monkeypatch, prepared: List[Dict[str, Any]],
+                 moved: int = 0):
+    """Drive to the ``moved``-th+1 ``self-merge-apply``; return its status."""
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    st = runtime.start(_chart(tmp_path), caps={}, **kw)
+    preps = list(prepared)
+    for _ in range(50):
+        task = st["tasks"][0]
+        label = task["label"].rsplit("/", 1)[-1]
+        if label == "self-merge-apply":
+            if moved == 0:
+                return st, task
+            moved -= 1
+            st = runtime.report(task["instance"], "moved", {"reason": "moved"}, **kw)
+            continue
+        value = preps.pop(0) if label == "self-merge-prepare" else {}
+        st = runtime.report(task["instance"], "ok", value, **kw)
+    raise AssertionError("never reached self-merge-apply")
+
+
+def test_the_rebased_tip_replaces_the_reviewed_tip_in_the_landing_record(
+        tmp_path, monkeypatch):
+    """PR #965: prepare rebased 173571070 to 3e537ff2d and apply merged the
+    new tip, but data.landing.tip stayed on the reviewed one, so the landing
+    evidence named a commit that was never merged."""
+    st, task = _until_apply(tmp_path, monkeypatch, [PREPARED])
+    landing = st["data"]["landing"]
+    assert landing["tip"] == "b1", landing
+    # every other field of the record is carried as it was
+    assert (landing["pr_number"], landing["repo"], landing["status"]) == (7, "h/o/r", "open")
+    # apply's compare-and-swap is spelled with that tip, and the prompt shows
+    # the reviewed tip and the range-diff it was checked with
+    prompt = " ".join(task["prompt"].split())
+    assert "반영할 tip: b1 —" in prompt, prompt
+    assert "리뷰 tip b0" in prompt, prompt
+    assert PREPARED["range_diff"] in task["prompt"]
+
+
+def test_a_second_attempt_carries_its_own_rebased_tip(tmp_path, monkeypatch):
+    second = dict(PREPARED, target_tip="t1", tip="b2")
+    st, _ = _until_apply(tmp_path, monkeypatch, [PREPARED, second], moved=1)
+    assert st["data"]["landing"]["tip"] == "b2", st["data"]["landing"]
+
+
+def test_apply_reads_the_landing_record_for_the_tip_it_publishes():
+    node = _doc()["nodes"]["self-merge-apply"]
+    assert "${data.landing.tip}" in node["prompt"]
+    assert "${result['self-merge-prepare'].value.tip}" not in node["prompt"]
+    prep = _doc()["nodes"]["self-merge-prepare"]
+    assert "range_diff" in prep["returns"]["ok"], prep["returns"]
+
+
+def test_every_attempt_retips_between_prepare_and_apply():
+    body = _doc()["procedures"]["self-merge"]["body"]
+    seqs = []
+
+    def walk(tree):
+        if isinstance(tree, dict):
+            if "try" in tree:
+                seqs.append(tree["try"]["seq"])
+            for v in tree.values():
+                walk(v)
+        elif isinstance(tree, list):
+            for v in tree:
+                walk(v)
+    walk(body)
+    assert len(seqs) == 3, seqs
+    for seq in seqs:
+        assert seq[0] == "self-merge-prepare" and seq[2] == "self-merge-apply", seq
+        assert seq[1]["call"] == "landing-retip" and seq[1]["bind"] == "landing", seq
+        assert seq[1]["with"]["tip"] == "$result['self-merge-prepare'].value.tip", seq
 
 
 # --------------------------------------------------------------------------- #

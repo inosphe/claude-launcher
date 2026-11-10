@@ -5263,6 +5263,12 @@ nodes:
          `>`가 있으면(충돌 해결이나 대상 변경으로 패치 내용이 바뀌었다)
          outcome **review**(reason: range-diff 요약). 호출부가 submit을
          처음부터 다시 돌아 새 tip을 리뷰받는다.
+         rebase 뒤 HEAD가 reviewed_tip과 다르면(대상이 움직여 해시가 새로
+         찍혔다) range_diff에 「같음: `=` N줄, reviewed <reviewed_tip> → tip
+         <rebase 뒤 HEAD>」를 적는다 — 리뷰한 패치와 착지할 tip이 같은
+         내용이라는 기계 확인이고, 착지 기록을 읽는 사람이 range-diff를 다시
+         돌리지 않아도 되게 한다(gds6-zvwm.2). 둘이 같으면 「같음: rebase로
+         바뀐 것 없음」이다.
       5. 재측정: 새 tip에서 표적 테스트를 돌린다
          (`uv run --no-sync python tools/changed_tests.py --base T`, 저장소의
          표적 명령이 따로 있으면 그것). 텍스트 충돌이 없어도 의미 충돌은 있을
@@ -5275,9 +5281,12 @@ nodes:
          `git push --force-with-lease=<브랜치>:<올리기 전 원격 tip> <원격>
          HEAD:refs/heads/<브랜치>`. 기준 브랜치로는 push하지 않는다.
       이슈에 한 줄 남긴다:
-          SELF-MERGE @ <tip> — target <기준> @ <T>, reviewed <reviewed_tip>, range-diff <같음|다름>, tests <수치>
+          SELF-MERGE @ <tip> — target <기준> @ <T>, reviewed <reviewed_tip>, range-diff <range_diff>, tests <수치>
       보고 형식: {target: <기준>, target_tip: T, tip: <rebase 뒤 HEAD>,
-      reviewed_tip, tests: <표적 수치 요약>}.
+      reviewed_tip, range_diff: <4의 요약>, tests: <표적 수치 요약>}.
+      보고의 tip은 이 스텝 뒤에 착지 기록(data.landing.tip)이 된다 — 다음
+      스텝(self-merge-apply)과 착지 확인·마감 기록이 그 값을 읽으므로, rebase
+      전 tip이 아니라 지금 HEAD(`git rev-parse HEAD`)를 적는다.
     done_when: |
       T가 하나로 고정돼 보고에 있고, 브랜치가 T 위로 rebase돼 있으며
       (`git merge-base --is-ancestor T HEAD`가 0), range-diff가 리뷰한 패치와
@@ -5285,7 +5294,8 @@ nodes:
       보고와 이슈의 SELF-MERGE 코멘트에 있다. 대상 브랜치는 움직이지 않았다.
     executor: [inline]
     returns:
-      ok: {target: str, target_tip: str, tip: str, reviewed_tip: str, tests: str}
+      ok: {target: str, target_tip: str, tip: str, reviewed_tip: str, range_diff: str,
+           tests: str}
       review: {reason: str}
       target: {reason: str}
       rework: {reason: "str?", rework: bool}
@@ -5297,7 +5307,11 @@ nodes:
     prompt: |
       앞 스텝이 고정한 대상 tip: ${result['self-merge-prepare'].value.target_tip}
       (기준 ${result['self-merge-prepare'].value.target}), 반영할 tip:
-      ${result['self-merge-prepare'].value.tip}. 대상이 아직 그 tip일 때만
+      ${data.landing.tip} — rebase 뒤 tip이고, 프로시저가 prepare 직후 착지
+      기록(data.landing.tip)을 그 값으로 바꿨다(리뷰 tip
+      ${result['self-merge-prepare'].value.reviewed_tip}, range-diff
+      ${result['self-merge-prepare'].value.range_diff}). 아래 명령의 <반영할
+      tip>은 이 값이다. 대상이 아직 그 tip일 때만
       반영한다. 대상이 움직였으면 아무것도 덮어쓰지 않고 outcome **moved**로
       끝낸다 — 프로시저가 다음 시도를 처음(대상 고정)부터 다시 한다.
 
@@ -5696,6 +5710,33 @@ procedures:
                 at: "$params.landing.at",
                 title: "$params.landing.title",
                 status: "$params.status"}
+
+  landing-retip:
+    description: >-
+      착지 기록(data.landing)의 `tip`만 새 값으로 바꿔 그대로 돌려준다
+      (gds6-zvwm.2). self-merge-prepare가 rebase로 tip을 새로 찍은 뒤 호출부가
+      `bind: landing`으로 덮어쓴다 — landing은 통째로 bind되므로 한 필드만
+      바꾸는 길이 이 프로시저다(landing-status와 같은 모양).
+    params:
+      landing: {type: map, required: true}
+      tip: {type: str, required: true}
+    returns:
+      ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
+           pr_url: "str?", pr_number: "int?", tip: "str?", at: "str?", title: "str?",
+           status: "str?"}
+    body:
+      - return: ok
+        value: {medium: "$params.landing.medium",
+                reason: "$params.landing.reason",
+                remote: "$params.landing.remote",
+                repo: "$params.landing.repo",
+                base: "$params.landing.base",
+                pr_url: "$params.landing.pr_url",
+                pr_number: "$params.landing.pr_number",
+                tip: "$params.tip",
+                at: "$params.landing.at",
+                title: "$params.landing.title",
+                status: "$params.landing.status"}
 
   resolve-issue:
     description: >-
@@ -6200,6 +6241,13 @@ procedures:
               # landed-unclear 질문이 뜬다(claunch-eyajw). claude-launcher 체크아웃
               # 안에서는 claunch gate가 그 체크아웃의 tools/landed_check.py를 실행한다
               # (cli_gate).
+              # 착지 기록은 저장소도 말한다(gds6-zvwm.1): 이 프로브가 재는
+              # 체크아웃(세션 자신의 것, 없으면 런 디렉터리)의 <remote> URL이
+              # 기록의 repo가 아니거나 기록의 tip이 그 체크아웃에 없으면
+              # landed_check는 1(아직)이 아니라 2(판정 불가)를 낸다. 세션은
+              # A 저장소에 서 있고 브랜치는 B 저장소에 있는 회차가 그 경우다 —
+              # 1은 undecidable로 바뀌지 않아 24시간 timeout까지 섰고, 2는
+              # 세 번(3분) 뒤 landed-unclear로 사람에게 묻는다.
               probe: 'claunch gate landed-check --landing && git diff --quiet && git diff --cached --quiet'
               poll: 60
               seconds: 86400
@@ -6419,16 +6467,21 @@ procedures:
       review: {reason: str}
       target: {reason: str}
     body:
+      # prepare가 rebase한 tip을 착지 기록에 바로 싣는다(gds6-zvwm.2) — apply의
+      # --match-head-commit·로컬 머지, 착지 확인과 마감 기록이 모두
+      # data.landing.tip을 읽는다. 이 갱신이 없으면 기록은 PR을 연 때(리뷰한)
+      # tip에 머물고, 착지한 tip과 다른 해시가 남는다(PR #965: 기록
+      # 173571070, 착지 3e537ff2d).
       - id: self-merge-attempt-1
-        try: {seq: [self-merge-prepare, self-merge-apply]}
+        try: {seq: [self-merge-prepare, {call: landing-retip, bind: landing, with: {landing: "$data.landing", tip: "$result['self-merge-prepare'].value.tip"}}, self-merge-apply]}
         catch:
           moved:
             id: self-merge-attempt-2
-            try: {seq: [self-merge-prepare, self-merge-apply]}
+            try: {seq: [self-merge-prepare, {call: landing-retip, bind: landing, with: {landing: "$data.landing", tip: "$result['self-merge-prepare'].value.tip"}}, self-merge-apply]}
             catch:
               moved:
                 id: self-merge-attempt-3
-                try: {seq: [self-merge-prepare, self-merge-apply]}
+                try: {seq: [self-merge-prepare, {call: landing-retip, bind: landing, with: {landing: "$data.landing", tip: "$result['self-merge-prepare'].value.tip"}}, self-merge-apply]}
                 catch:
                   moved:
                     return: blocked

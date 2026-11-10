@@ -38,6 +38,14 @@ master-only reading ``merge_ready.py`` was cured of.
 
 Exit code 0 = landed, 1 = not yet, 2 = could not tell.
 
+``--landing`` (the v2 run's ``data.landing``) also says *which repository*
+the question is about. When the checkout resolved here is a different one --
+its ``<remote>`` URL is not the record's ``repo``, or the record's ``tip`` is
+not a commit here -- the answer is 2, not 1: a session standing in one
+repository whose branch lives in another would otherwise read "not yet" until
+the wait's 24-hour clock ran out, because "not yet" never turns undecidable
+(gds6-zvwm.1).
+
 ``--target`` narrows the question to one branch and asks plain ancestry
 instead, which is what a nested worker wants (its target is the parent's
 branch, not master). Left off, the merge-parent scan runs over every other
@@ -222,26 +230,82 @@ LANDING_ENV = "CFLOW_DATA_LANDING"
 LANDING_FROM_ENV = object()
 
 
+def _parse_landing(text: object) -> Tuple[Optional[dict], Optional[str]]:
+    """``(record, why)`` from ``--landing``'s value: the record (or None when
+    there is none) and why it cannot be read."""
+    if text is LANDING_FROM_ENV:
+        text = os.environ.get(LANDING_ENV, "")
+    text = (str(text or "")).strip()
+    if not text or text == "null":
+        return None, None
+    try:
+        rec = json.loads(text)
+    except ValueError as exc:
+        return None, f"--landing is not JSON: {exc}"
+    if rec is None:
+        return None, None
+    if not isinstance(rec, dict):
+        return None, f"--landing must be a JSON object, got {type(rec).__name__}"
+    return rec, None
+
+
+def _repo_slug(url: str) -> Optional[str]:
+    """``host/owner/repo`` (lowercase) for a remote URL, the spelling
+    ``pr-preflight`` records as ``data.landing.repo``; None for a local path
+    remote, which names no repository to compare."""
+    try:
+        from ..ghcli import parse_remote_url
+    except Exception:
+        return None
+    host, path = parse_remote_url(url)
+    if not host or not path:
+        return None
+    return f"{host}/{path}".strip("/").lower()
+
+
+def _landing_mismatch(repo: Path, how: str, rec: dict) -> Optional[str]:
+    """Why ``repo`` is not the repository the landing record is about, or None.
+
+    The probe asks about the checkout it resolves (the session's own, or the
+    run's directory), and the record says where the branch was published.
+    When a session stands in one repository and its branch lives in another
+    (gds6-zvwm.1: a gds6 session landing a claunch branch), the question
+    "does <remote>/<base> contain my HEAD" is asked of the wrong HEAD and
+    answers "not yet" forever -- 1, not 2, so the wait never turns
+    undecidable and the round sits out its 24-hour clock. Each fact below
+    that contradicts the record makes the answer "cannot tell" instead.
+    A fact that cannot be read (no ``repo`` in the record, a local-path
+    remote) is no contradiction: the check stays as it was.
+    """
+    want = str(rec.get("repo") or "").strip().strip("/").lower()
+    remote = str(rec.get("remote") or "").strip()
+    if want and remote:
+        proc = _git(repo, "remote", "get-url", remote)
+        if proc.returncode != 0:
+            return (f"the landing record names remote {remote!r} of {want}, "
+                    f"and this checkout ({repo}, {how}) has no such remote")
+        have = _repo_slug(proc.stdout.strip())
+        if have is not None and have != want:
+            return (f"this checkout ({repo}, {how}) is {have}, but the landing "
+                    f"record is about {want} -- the branch lives in another "
+                    f"repository. Run the check there (--repo <that worktree>)")
+    tip = str(rec.get("tip") or "").strip()
+    if tip and _git(repo, "cat-file", "-e", f"{tip}^{{commit}}").returncode != 0:
+        return (f"the landing record's tip {tip[:12]} is not a commit in this "
+                f"checkout ({repo}, {how}) -- the branch lives in another "
+                f"repository. Run the check there (--repo <that worktree>)")
+    return None
+
+
 def _apply_landing(args: argparse.Namespace) -> Optional[str]:
     """Turn ``--landing`` (the v2 run's ``data.landing`` as JSON) into the
     question to ask. A PR landing is merged on the remote base -- the merge
     commit is not here until fetched, and the local default question would
     read "not yet" forever -- so it asks ``<remote>/<base>`` with a fetch.
     Returns why it cannot tell, or None."""
-    text = args.landing
-    if text is LANDING_FROM_ENV:
-        text = os.environ.get(LANDING_ENV, "")
-    text = (text or "").strip()
-    if not text or text == "null":
-        return None
-    try:
-        rec = json.loads(text)
-    except ValueError as exc:
-        return f"--landing is not JSON: {exc}"
-    if rec is None:
-        return None
-    if not isinstance(rec, dict):
-        return f"--landing must be a JSON object, got {type(rec).__name__}"
+    rec, why = _parse_landing(args.landing)
+    if why or rec is None:
+        return why
     if rec.get("medium") != "pr" or args.target:
         return None
     remote, base = rec.get("remote"), rec.get("base")
@@ -298,7 +362,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             "the leader merged the pull request on the remote base, so the "
             "question becomes --target <remote>/<base> --fetch; any other "
             "medium (or null) leaves the local question as it is. An explicit "
-            "--target wins over the record."
+            "--target wins over the record. When the record names a repo "
+            "(host/owner/repo) its remote here does not point at, or a tip "
+            "this checkout does not have, the answer is 2 (cannot tell): the "
+            "branch lives in another repository (gds6-zvwm.1)."
         ),
     )
     args = parser.parse_args(argv)
@@ -308,6 +375,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"cannot tell: {why}", file=sys.stderr)
             return CANNOT_TELL
     repo, how = _resolve_repo(args.repo)
+    if args.landing is not None:
+        rec, _ = _parse_landing(args.landing)
+        why = _landing_mismatch(repo, how, rec) if rec else None
+        if why:
+            print(f"cannot tell: {why}", file=sys.stderr)
+            return CANNOT_TELL
 
     if args.fetch:
         if not args.target:
