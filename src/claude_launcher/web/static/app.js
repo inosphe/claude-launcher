@@ -10149,11 +10149,13 @@ function tpsSparkline(series) {
    fresh input, cache read and cache write stacked (GET
    /api/sessions/<name>/token-series), one value per request on an axis of
    request order (every request the same width; the time of a request is on
-   the axis of the grown chart). The overlay's chart shows the last 200
-   requests of the conversation (window=cap, claunch-bx7o2) and never reacts
-   to a hover: a `detail` button beside it opens the grown chart with the
-   whole conversation (window=full), where the pointer is used to drag a range
-   and the range's tokens and estimate are summed under it (gds6-zvwm). A
+   the axis of the grown chart). Both charts draw the last 24 hours, counted
+   back from now: they read `window=full` and cut it in the page
+   (termSeriesWindow), because the capped window (the last 200 requests) can
+   start inside those 24 hours on a busy session (gds6-zvwm.3). The overlay's
+   chart never reacts to a hover: a `detail` button floating in its upper
+   left opens the grown chart, where the pointer is used to drag a range and
+   the range's tokens and estimate are summed under it (gds6-zvwm). A
    compaction is a vertical mark where the context falls. The overlay takes no
    pointer events, so only the detail button switches them on. */
 const TERM_SERIES_TTL_MS = { cap: 30 * 1000, full: 15 * 1000 };
@@ -10739,10 +10741,11 @@ function termSeriesRangeText(range, price) {
     (range.grouped ? " (a grouped point carries its group's largest request)" : "");
 }
 
-/* The detail chart: the whole conversation, grown, with the range the user
-   drags on it summed under it. It reads `window=full` when it opens (the
-   request the hover view used to make) and repaints itself when that read
-   lands — termSeriesModalPaint is the hook termSeriesRead calls. */
+/* The detail chart: the last 24 hours of the conversation, grown, with the
+   range the user drags on it summed under it. It reads `window=full` and cuts
+   the window in the page, as the overlay's chart does, and repaints itself
+   when that read lands — termSeriesModalPaint is the hook termSeriesRead
+   calls. It is drawn at the dialog's own width (gds6-zvwm.3). */
 function openTermSeriesDetail(name, price) {
   const panel = el("div", "term-series-modal");
   const holder = el("div", "term-series-modal-chart");
