@@ -364,3 +364,15 @@ def test_a_lagging_source_read_does_not_reopen_an_answered_decision(tmp_path):
     row = led.event("kill:k1")
     assert (row["state"], row["closer"]) == ("user", "타임라인에서 사용자가 응답")
     assert row["t_close"], "the close time is kept too"
+
+
+def test_timeline_page_logs_in_again_instead_of_framing_the_dashboard():
+    """th-4c735a 2026-11-10: after a daemon restart the login cookie is stale;
+    the page re-mints it with the dashboard's stored token and never loads
+    the dashboard inside its own frame."""
+    js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
+    assert 'localStorage.getItem(`claunch_token:${DASH_PATH}`)' in js
+    assert 'fetch("../api/auth/session"' in js
+    assert 'location.href = "../"' not in js
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    assert "const TOKEN_KEY = `claunch_token:${BASE}`;" in app, "the key the page reads"

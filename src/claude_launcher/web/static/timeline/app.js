@@ -70,9 +70,40 @@ const st = {
 // The page is /timeline/ on the daemon; its API is the dashboard's /api/ gate
 // (login cookie), relative so the same page works under a relay prefix.
 const API = "../api/timeline/";
+/* A daemon restart forgets every login cookie (api.py keeps them in memory),
+   so the page's next read is 401 while the dashboard around it still holds
+   its token. The dashboard's own answer is used here: the token it stored
+   for its path (app.js TOKEN_KEY, shared storage on one origin) mints a new
+   cookie, and the read is sent again. Without it the 401 sent this frame to
+   "../" and the whole dashboard was drawn inside the Timeline page
+   (th-4c735a 2026-11-10). With no stored token the login page is the
+   top window's, never this frame's. */
+const DASH_PATH = new URL("../", location.href).pathname;
+let relogging = null;
+function relogin() {
+  if (!relogging) {
+    relogging = (async () => {
+      let token = null;
+      try { token = localStorage.getItem(`claunch_token:${DASH_PATH}`); } catch { token = null; }
+      if (!token) return false;
+      const r = await fetch("../api/auth/session", {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }),
+      }).catch(() => null);
+      return !!(r && r.ok);
+    })().finally(() => { setTimeout(() => { relogging = null; }, 0); });
+  }
+  return relogging;
+}
+function toLogin() {
+  let top = window;
+  try { if (window.top.location.origin === location.origin) top = window.top; } catch { top = window; }
+  top.location.href = new URL("../", location.href).href;
+}
 async function getJSON(url, opts) {
-  const r = await fetch(url, opts);
-  if (r.status === 401) { location.href = "../"; throw new Error("login"); }
+  let r = await fetch(url, opts);
+  if (r.status === 401 && await relogin()) r = await fetch(url, opts);
+  if (r.status === 401) { toLogin(); throw new Error("login"); }
   const d = await r.json().catch(() => ({}));
   if (!r.ok && !("ok" in d)) throw new Error(d.error || r.status);
   return d;
@@ -997,7 +1028,10 @@ function confirmBox(target, what, run) {
 
 async function sendCmd(name, body) {
   try {
-    const r = await fetch(`${API}cmd/${name}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const send = () => fetch(`${API}cmd/${name}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    let r = await send();
+    // 401 is refused before any handler runs, so sending again cannot answer twice
+    if (r.status === 401 && await relogin()) r = await send();
     const d = await r.json().catch(() => ({}));
     return { ...d, ok: r.ok && d.ok !== false };
   } catch (e) { return { ok: false, error: String(e) }; }
