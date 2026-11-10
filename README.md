@@ -1094,10 +1094,21 @@ profiles:
   the account what it spent. `claunch usage <profile>` reports only what this
   machine forwarded (`opengateway-local`), which is a subset of the account:
   requests from other machines, other tools or a shim that failed to start
-  are not in it, and it carries token counts rather than a dollar figure. The
+  are not in it, and its own dollar figure is an estimate (next bullet). The
   account's own figures are in the console — `/billing` (balance and spend),
   `/analysis/usage` (24h, 7d, 30d, 90d; by key, model and status; CSV export)
   and `/logs` (per-request cost).
+- **The reading estimates cost from a price table, and says so.** With
+  `daemon.opengateway_price_fallback` on (the default) `claunch usage` groups
+  the forwarded records by model and multiplies their tokens by the
+  per-million rates in Settings ▸ Model prices (`daemon.model_prices`),
+  appending `· ≈ $0.0011 (추정)` to the counts. The figure is a fallback, not
+  the bill: retries and rate limits count as the records show them, this
+  gateway never reports cache writes, and the rates are whatever a person
+  entered. A model with no row in the table is named (`· N 모델
+  미산정(<model>)`) rather than counted as free; with no table at all the
+  line stays as it was and the command prints where to fill one in.
+  `opengateway_price_fallback: false` puts the bare counts back.
 - **A request can be attributed to a session: set `session_header`.** The
   gateway records the request headers it documents (`docs/gateway/headers`),
   including `x-opengateway-session-id`, and shows them with each request in

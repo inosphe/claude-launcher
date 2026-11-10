@@ -270,3 +270,109 @@ def test_the_usage_page_payload_carries_the_line(monkeypatch):
         "1 req · in 2.0k · cache 0 · out 7",
         "1 req · in 2.0k · cache 0 · out 7",
     ]
+
+
+# --------------------------------------------------------------------------- #
+# the cost fallback (claunch-smlcx.4.1)
+#
+# The gateway bills the account and only its console says what it charged, so
+# the reading estimates: the tokens this machine forwarded, at the price table
+# a person fills in on Settings. The estimate is marked as one, an unpriced
+# model is named instead of counted as free, and an empty table stays off the
+# line while the command tells the person where to fill it in.
+# --------------------------------------------------------------------------- #
+
+def _set_prices(table):
+    store.update(lambda doc: doc.setdefault("daemon", {}).__setitem__(
+        "model_prices", table))
+
+
+def _set_fallback(on):
+    store.update(lambda doc: doc.setdefault("daemon", {}).__setitem__(
+        "opengateway_price_fallback", on))
+
+
+def test_a_priced_model_puts_an_estimate_on_the_line():
+    prof = _gateway_profile()
+    _set_prices({"opengateway": {"deepseek/x": {
+        "input": 1.0, "cache_read": 0.1, "output": 2.0}}})
+    now = datetime.now(timezone.utc)
+
+    report = _read(
+        prof,
+        _record(_stamp(now=now), input_tokens=1000, cache_read=500, output_tokens=10),
+        now=now,
+    )
+
+    # (1.0 x 1000 + 0.1 x 500 + 2.0 x 10) / 1e6
+    today, month = report.windows
+    assert today.detail == "1 req · in 1.0k · cache 500 · out 10 · ≈ $0.0011 (추정)"
+    assert month.detail == today.detail
+    estimate = report.raw["cost_estimate"]["windows"][0]
+    assert estimate["priced_models"] == 1
+    assert estimate["unpriced_models"] == []
+    assert "cost_hint" not in report.raw
+
+
+def test_an_unpriced_model_is_named_and_not_counted_as_free():
+    prof = _gateway_profile()
+    _set_prices({"opengateway": {"other/model": {"input": 1.0}}})
+    now = datetime.now(timezone.utc)
+
+    report = _read(prof, _record(_stamp(now=now), input_tokens=1000), now=now)
+
+    # The row exists for another model, so this is not "the table is empty":
+    # the model this machine actually forwarded is named.
+    assert report.windows[0].detail == "1 req · in 1.0k · cache 0 · out 0 · 1 모델 미산정(deepseek/x)"
+    estimate = report.raw["cost_estimate"]["windows"][0]
+    assert estimate["usd"] == 0
+    assert estimate["priced_models"] == 0
+    assert estimate["unpriced_models"] == ["deepseek/x"]
+    assert "Settings" in report.raw["cost_hint"]
+
+
+def test_the_estimate_is_switched_off_by_the_setting():
+    prof = _gateway_profile()
+    _set_prices({"opengateway": {"deepseek/x": {"input": 1.0}}})
+    _set_fallback(False)
+    now = datetime.now(timezone.utc)
+
+    report = _read(prof, _record(_stamp(now=now), input_tokens=1000), now=now)
+
+    assert report.windows[0].detail == "1 req · in 1.0k · cache 0 · out 0"
+    assert "cost_estimate" not in report.raw
+    assert "cost_hint" not in report.raw
+
+
+def test_the_cache_read_and_output_rates_are_each_applied():
+    prof = _gateway_profile()
+    # Input left out counts as 0, so what is left is exactly these two rates.
+    _set_prices({"*": {"deepseek/x": {"cache_read": 1.0, "output": 1.0}}})
+    now = datetime.now(timezone.utc)
+
+    report = _read(
+        prof,
+        _record(_stamp(now=now), cache_read=1_000_000, output_tokens=1_000_000),
+        now=now,
+    )
+
+    assert report.windows[0].detail.endswith("· ≈ $2.00 (추정)")
+    assert report.raw["cost_estimate"]["windows"][0]["usd"] == 2.0
+
+
+def test_an_empty_price_table_says_where_to_fill_it_in(capsys):
+    prof = _gateway_profile()
+    now = datetime.now(timezone.utc)
+
+    report = _read(prof, _record(_stamp(now=now), input_tokens=1000), now=now)
+    # Nothing on the line itself -- a table nobody filled in is not a fact
+    # about this model.
+    assert report.windows[0].detail == "1 req · in 1.0k · cache 0 · out 0"
+    assert "Settings" in report.raw["cost_hint"]
+    assert "daemon.model_prices" in report.raw["cost_hint"]
+
+    cli._print_usage("og", report)
+
+    out = capsys.readouterr().out
+    assert "Settings" in out
+    assert "providers.opengateway" in out
