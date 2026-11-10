@@ -546,6 +546,14 @@ DAEMON_DEFAULTS = {
     # ``claunch daemon config model_price_currency`` like the other live
     # machine settings.
     "model_price_currency": "$",
+    # Whether the OpenGateway reading estimates cost from the price table
+    # (usage.py ``_opengateway_cost``, claunch-smlcx.4.1). That gateway has
+    # no usage API a data-plane key can read, so the only cost figure this
+    # machine can produce is "tokens it forwarded x daemon.model_prices" --
+    # an estimate, given on the reading's own line and marked as one. Off
+    # (false) puts the line back to the bare token counts. Read on every
+    # reading, no restart needed.
+    "opengateway_price_fallback": True,
     # Turn-end QA nudges (daemon/qa_nudge.py, claunch-165w6): when a session
     # goes busy -> idle and its last reply asked the user something in plain
     # text instead of through qa_ask, Jev (daemon/jev.py) classifies the

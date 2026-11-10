@@ -1506,6 +1506,13 @@ def _print_usage(name: str, report: usage.UsageReport) -> None:
                 money += f", ${w.remaining_dollars:.2f} left"
             note = f"{money}  {note}".strip()
         print(f"  {w.name:<18} {bar} {w.utilization:5.1f}%  {note}")
+    # The opengateway reading's cost estimate is a fallback built from the
+    # price table; when the table cannot price a model the line says so in
+    # two words, and this is where the instruction to fill it in goes
+    # (claunch-smlcx.4.1).
+    hint = report.raw.get("cost_hint")
+    if hint:
+        print(f"  {hint}")
 
 
 def _bar(pct: float, width: int = 20) -> str:
