@@ -3568,12 +3568,17 @@ def _select_check(r: Run, node: Optional[str], option: str, *, caller: str, who:
     iid = _find(r, node, (AW_CHOOSE,), "choice")
     n = r.node_of(iid)
     parts = ir.chooser_set(n)
-    if caller != CALLER_USER and caller not in parts:
+    # An ``agent`` gate stays open to the driver's parent, as it was before
+    # claunch-rbn72.3 (claunch-rbn72.3.1): only a person's gate was ever
+    # restricted to the person and the parent, and the list spelling only
+    # narrows that one. ``[user]`` / ``[parent]`` keep their meaning.
+    parent_door = caller == CALLER_PARENT and ir.CHOOSER_AGENT in parts
+    if caller != CALLER_USER and caller not in parts and not parent_door:
         # Who may take this pick is the definition's statement
         # (claunch-rbn72.3): ``user`` names the person and the parent,
-        # ``[user]`` the person alone, ``agent`` the driver alone. A person is
-        # always admitted -- they outrank every door here and may take the
-        # driver's own choice as they always could.
+        # ``[user]`` the person alone, ``agent`` the driver and its parent. A
+        # person is always admitted -- they outrank every door here and may
+        # take the driver's own choice as they always could.
         parent = driver_parent_of(r.state)
         extra = (f" Its parent {parent!r} may answer it too, with "
                  f"flow_select(scope={r.state.get('scope')!r})."
@@ -3584,7 +3589,7 @@ def _select_check(r: Run, node: Optional[str], option: str, *, caller: str, who:
             f"'claunch cflow2 select {iid} <option>' or on the run page.{extra} "
             f"{NUDGE_HINT}"
         )
-    if caller == CALLER_PARENT:
+    if caller == CALLER_PARENT and ir.CHOOSER_PARENT in parts:
         _parent_pick_checks(r, iid, n, option, refusal)
     opts = {o["name"]: o for o in n.get("options") or []}
     if option not in opts:
