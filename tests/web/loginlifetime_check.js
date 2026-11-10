@@ -15,7 +15,8 @@
        probe), writes it under the token box, and hides the line when the
        daemon answers with no rule at all; it reads the rule again on every
        render (a lifetime changed in another tab is not stale here) and keeps
-       the last value when a read fails;
+       the last value when a read fails -- both when the daemon answers with
+       an error status and when the fetch itself rejects;
      - the Settings card's select offers exactly the choices the daemon
        offers (0 = never expires, then the periods), shows the saved value, a
        change PUTs {days}, and Reset sends the built-in default;
@@ -72,9 +73,15 @@ function build(opts = {}) {
     const next = answers.shift() || { status: 200, body: {} };
     return { ok: next.status === 200, status: next.status, json: async () => next.body };
   };
+  // A fetch that never reaches the daemon (offline, DNS, a dropped
+  // connection) rejects rather than answering with a status. `reject` in an
+  // answer reproduces that: the call goes out, nothing comes back.
   const fetchHealth = async (url) => {
     calls.push({ url, method: "GET" });
     const next = answers.shift() || { status: 200, body: {} };
+    if (next.reject) throw next.reject === true
+      ? new TypeError("Failed to fetch")
+      : next.reject;
     return { ok: next.status === 200, status: next.status, json: async () => next.body };
   };
   const document = {
@@ -170,6 +177,36 @@ function build(opts = {}) {
     assert.match(elements["auth-expiry"].textContent, /last 30 days/,
                  "an unresponsive daemon does not blank the line");
     assert.equal(elements["auth-expiry"].classList.contains("hidden"), false);
+  }
+
+  /* ---- a read that never reaches the daemon keeps the rule too -------- */
+  /* The 500 above is answered by the daemon: fetch resolves, `json()` hands
+     back an empty body and the renderer simply finds no rule in it. A fetch
+     that rejects never gets that far -- it lands in the `catch`, which is a
+     different branch. Both must leave the line alone (claunch-vagw7.1.1). */
+  {
+    const { w, calls, elements } = build({
+      health: [{ status: 200, body: { login: { days: 30, max_age: 2592000 } } },
+               { reject: true }],
+    });
+    await w.authExpiryRender();
+    assert.match(elements["auth-expiry"].textContent, /last 30 days/);
+    await w.authExpiryRender();
+    assert.equal(calls.length, 2, "the retry really went out");
+    assert.match(elements["auth-expiry"].textContent, /last 30 days/,
+                 "a fetch that rejects does not blank the line");
+    assert.equal(elements["auth-expiry"].classList.contains("hidden"), false,
+                 "the line stays drawn when the daemon cannot be reached");
+  }
+
+  /* A rejection on the very first render has no earlier value to keep, so
+     the line stays hidden rather than drawing something made up. */
+  {
+    const { w, elements } = build({ health: [{ reject: new Error("offline") }] });
+    await w.authExpiryRender();
+    assert.equal(elements["auth-expiry"].textContent, "",
+                 "nothing invented when the first read rejects");
+    assert.equal(elements["auth-expiry"].classList.contains("hidden"), true);
   }
 
   {
