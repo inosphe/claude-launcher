@@ -1196,10 +1196,10 @@ def chart_is_passive(chart) -> bool:
 
     Such a run (gds-job-v2: one wait inside a deadline, claunch-fvbz0; its
     budget gate is the user's, claunch-l0pak) moves and ends on the engine's
-    own clock. Its opening must not send the agent to flow_status: the
-    session's harness may have no cflow tools at all (pi), and an agent told
-    to drive a run it cannot drive spends turns on it instead of the opening
-    task.
+    own clock. Its opening must not send the agent to flow_status: the run
+    has nothing for it to move (its only agent choice is the quiet give-up
+    door, claunch-cb3kh, which the tool guidance names), and an agent told
+    to drive such a run spends turns on it instead of the opening task.
     """
     from ..cflow2 import ir as cflow2_ir
 

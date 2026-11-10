@@ -587,8 +587,10 @@ def run_is_passive(st: RunStore) -> bool:
     """Whether the run in this slot leaves its driver nothing to do
     (:func:`.ir.chart_is_passive` on its snapshot). Every nudge typed after
     a person's command tells the driver to call flow_status; a passive
-    run's driver (a pi job session, gds-job-v2) has no cflow tools, so the
-    line would only spend a turn (gds6-676x.7, claunch-l0pak). An unreadable
+    run's driver (a pi job session, gds-job-v2) has nothing to move -- its
+    only choice is the quiet give-up door (claunch-cb3kh), which it takes
+    from its tool guidance -- so the line would only spend a turn
+    (gds6-676x.7, claunch-l0pak). An unreadable
     snapshot is not passive: the nudge goes out as before."""
     from . import ir
 

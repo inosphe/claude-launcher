@@ -7785,9 +7785,9 @@ async def h_cflow2_select(request: web.Request) -> web.Response:
     words = cflow2_runtime.person_pick_words(payload, option)
     if await asyncio.to_thread(_cflow2_run_is_passive, cwd, scope):
         # gds-job-v2's budget gate (claunch-l0pak): the run moves on the
-        # pick alone and its driver (a pi agent with no cflow tools) has
-        # nothing to do -- a nudge to call flow_status would only spend a
-        # turn (gds6-676x.7).
+        # pick alone and its driver has nothing to do (its give-up door is
+        # quiet, claunch-cb3kh) -- a nudge to call flow_status would only
+        # spend a turn (gds6-676x.7).
         payload["nudge_scheduled_sessions"] = []
         return json_response(payload)
     payload["nudge_scheduled_sessions"] = await _nudge_sessions(
