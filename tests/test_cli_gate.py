@@ -105,6 +105,9 @@ def test_this_checkout_resolves_to_its_own_tools_script():
 # is claunch-bxxji / claunch-l6aay.1; a new entry here needs the same reason.
 _TOOLS_PROBES_STILL_ALLOWED = {
     ("improv-leader-v2.yaml", "tools/deploy_check.py"),
+    # reflect's sweep-idle wait asks about the sweep queue of the daemon whose
+    # restart hook is this repository's tools/restart_live.py (claunch-tafim)
+    ("improv-leader-v2.yaml", "tools/restart_live.py"),
     ("perf-monitor-v2.yaml", "tools/perf_probe.py"),
 }
 

@@ -125,6 +125,16 @@ def _admit(ld, code=0):
     ld.tick(lambda cmd, cwd: (code, "check-batch"))
 
 
+def _sweep_idle(ld, code=0):
+    """Each entry into ``reflect`` first passes the ``sweep-idle`` wait
+    (claunch-tafim): its probe answers 0 when no sweep job of the repository
+    is running, 1 while one is, 2 when the queue cannot be read."""
+    assert ld.tasks() == []
+    assert [w["node"].rsplit("/", 1)[-1] for w in ld.st["waits"]] == ["sweep-idle"]
+    ld.now += 31
+    ld.tick(lambda cmd, cwd: (code, "sweep probe"))
+
+
 def _preflight(ld):
     ld.report("intake")
     ld.select("integrate")
@@ -179,6 +189,7 @@ def test_default_and_enabled_restart_deploy_before_notice_without_sweep(tmp_path
     _preflight(ld)
     _merged(ld)
     ld.report("checkpoint-check", verify=_allow)
+    _sweep_idle(ld)
     assert ld.tasks() == ["reflect"]
     assert not ld.st.get("delegations")  # no full sweep on the critical path
     with pytest.raises(runtime.FlowError, match="restart is pending"):
@@ -218,6 +229,7 @@ def test_paused_repository_can_reflect_existing_merges_without_admitting_new_mer
     ld.report("integrate-preflight", "ok", {"batch": [{"issue": "x"}], "repo": "/repo"})
     _admit(ld, 2)
     ld.select("reflect-pending")
+    _sweep_idle(ld)
     assert ld.tasks() == ["reflect"]
     ld.restart()
     ld.report("reflect")
@@ -232,6 +244,7 @@ def test_failed_deployment_retries_then_records_failure_before_notice(tmp_path):
     _preflight(ld)
     _merged(ld)
     ld.report("checkpoint-check", verify=_allow)
+    _sweep_idle(ld)
     ld.restart(code=1)
     ld.report("reflect")
     ld.tick(lambda cmd, cwd: (1, "still serving old code"))
@@ -240,6 +253,7 @@ def test_failed_deployment_retries_then_records_failure_before_notice(tmp_path):
     assert ld.tasks() == ["reflect-pregate"]
     ld.report("reflect-pregate")
     ld.select("retry")
+    _sweep_idle(ld)
     assert ld.tasks() == ["reflect"]
     ld.restart()
     ld.report("reflect")
@@ -258,6 +272,7 @@ def _reach_reflect(ld):
     _preflight(ld)
     _merged(ld)
     ld.report("checkpoint-check", verify=_allow)
+    _sweep_idle(ld)
     assert ld.tasks() == ["reflect"]
 
 
@@ -272,6 +287,7 @@ def test_failed_restart_goes_to_pregate_without_the_deploy_wait(tmp_path):
     ld.select("retry")
     # a new visit: the daemon claims and runs the restart again (the command goes
     # through the approval gate each time), the leader runs nothing itself
+    _sweep_idle(ld)
     assert ld.tasks() == ["reflect"]
     ld.restart(code=0)
     ld.report("reflect")
@@ -304,6 +320,8 @@ def test_restart_failures_exhaust_five_attempts_into_reflect_closed(tmp_path):
         assert ld.tasks() == ["reflect-pregate"]
         ld.report("reflect-pregate")
         ld.select("retry")
+        if attempt < 4:
+            _sweep_idle(ld)
     assert ld.tasks() == ["reflect-closed"]
     ld.report("reflect-closed")
     assert ld.tasks() == ["landed-notice"]
@@ -316,6 +334,33 @@ def test_restart_failed_requires_a_reason(tmp_path):
     ld.restart(code=1)
     with pytest.raises(runtime.FlowError):
         ld.report("reflect", "restart_failed", {})
+
+
+def test_a_running_sweep_holds_reflect_until_it_ends(tmp_path):
+    """claunch-tafim: while a sweep job runs (probe exit 1) reflect is not
+    offered; the first poll that finds none (exit 0) releases it."""
+    ld = Leader(tmp_path, restart_live=True)
+    _preflight(ld)
+    _merged(ld)
+    ld.report("checkpoint-check", verify=_allow)
+    assert ld.tasks() == []
+    for _ in range(3):
+        ld.now += 31
+        ld.tick(lambda cmd, cwd: (1, "sweep job(s) running: j1"))
+        assert ld.tasks() == []
+    ld.now += 31
+    ld.tick(lambda cmd, cwd: (0, "no sweep job is running"))
+    assert ld.tasks() == ["reflect"]
+
+
+def test_the_sweep_wait_expires_into_reflect(tmp_path):
+    ld = Leader(tmp_path, restart_live=True)
+    _preflight(ld)
+    _merged(ld)
+    ld.report("checkpoint-check", verify=_allow)
+    ld.now += 1501
+    ld.tick(lambda cmd, cwd: (1, "sweep job(s) running: j1"))
+    assert ld.tasks() == ["reflect"]
 
 
 def test_missing_checkpoint_holds_the_report_without_running_tests(tmp_path):

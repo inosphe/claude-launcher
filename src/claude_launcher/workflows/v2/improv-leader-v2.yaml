@@ -475,6 +475,11 @@ nodes:
       재기동 명령을 직접 실행하는 일은 없다. 시도는 deployed-wait 만료와 합쳐
       5회이고, 소진하거나 close를 고르면 reflect-closed(반영 실패/미확인)다.
 
+      선행 조건: 이 작업 앞의 sweep-idle 대기가 실행 중인 sweep job이 끝나기를
+      최대 1500초 기다린다(실행 중인 job에는 pause job도 든다). 만료돼도 막지
+      않고 이 작업으로 오며, 그때 restart 명령이 중단될 job을 승인 게이트 카드에
+      적는다 — 카드의 연장·거절이 사람의 진행 판단이다.
+
       선행 심사: 재기동 결과를 기다리는 동안 리더의 턴은 비어 있고 master는
       움직이지 않는다. 이 시간에 다음 회차의 후보를 미리 심사한다.
       collections.landing에서 status가 requested이고 증거(브랜치, tip, 표적
@@ -702,6 +707,24 @@ procedures:
                   max: 5
                   do:
                     seq:
+                      # 재기동 선행 조건(claunch-tafim): 이 저장소에서 실행 중인 sweep job이
+                      # 끝날 때까지 기다린다. 재기동이 실행 중인 sweep을 `runner interrupted`로
+                      # 중단시켜 attempts가 늘고 pause가 길어졌다(round 39~41). 대기를 reflect의
+                      # restart 스크립트에 두지 않는 이유: restart.timeout 상한이 900초(cflow.model)인데
+                      # 전체 sweep은 970~1110초가 걸린다. 실행 중인 job에는 pause job 자신도 든다
+                      # (재기동은 pause job도 중단시켜 pause를 늘린다). 만료(1500초)와 판정 불가는
+                      # 막지 않고 reflect로 진행한다 — 무한 대기로 pause 해제와 배포가 막히면 안 되고,
+                      # 그때는 restart 스크립트가 승인 게이트 카드에 중단될 job을 적어 사람에게 묻는다.
+                      - id: sweep-idle
+                        wait:
+                          describe: 이 저장소에서 실행 중인 sweep job이 없다
+                          probe: 'uv run --no-sync python tools/restart_live.py --sweep-idle'
+                          poll: 30
+                          seconds: 1500
+                          undecided_max: 3
+                        on:
+                          timeout: []
+                          undecidable: []
                       - seq: [reflect]
                         on:
                           restart_failed: &pregate
