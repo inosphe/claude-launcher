@@ -297,6 +297,12 @@ async def api_for(tmp_path, host):
     app = web.Application()
     vm_api.install(app, reg, mgr, hub, frames, presets)
     async with TestClient(TestServer(app)) as client:
+        # The hub starts a recovery task at startup that adopts tart's state (the fake says
+        # "stopped") on a worker thread. A test that moves the VM to running before it ends
+        # would be rolled back at a random moment (vm_not_ready, claunch-9a7e1): wait for it.
+        recovery = (app["vm_hub"]["tasks"] or [None, None, None])[2]
+        if recovery is not None:
+            await recovery
         client.fake, client.reg, client.mgr = fake, reg, mgr
         yield client
 
