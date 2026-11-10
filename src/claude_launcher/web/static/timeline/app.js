@@ -53,7 +53,7 @@ const SOURCE_LABEL = {
   spawn: "spawn 승인 요청", restart: "데몬 재기동 승인", plan: "plan 결정", wrapup: "wrapup 검토",
   transcript: "에이전트 보고", thread: "thread 메시지", session: "세션", nudge: "응답 재촉",
 };
-const STATE_LABEL = { open: "대기", user: "사용자가 처리", other: "사용자 아닌 주체가 닫음" };
+const STATE_LABEL = { open: "대기", user: "사용자가 처리", other: "다른 경로로 닫힘" };
 
 const $ = (s) => document.querySelector(s);
 const svg = $("#canvas");
@@ -736,8 +736,41 @@ function facts(d) {
     <dt>발생</dt><dd>${fmtTime(t, true)}</dd>
     <dt>${d.state === "open" ? "대기" : "처리까지"}</dt><dd>${fmtDur(end - t)}</dd>
     ${d.state !== "open" ? `<dt>닫힘</dt><dd>${d.t_close ? fmtTime(Date.parse(d.t_close), true) : "–"} · ${esc(d.closer || "")}</dd>` : ""}
+    ${d.state !== "open" && d.session ? `<dt>지금 대기</dt><dd>${waitingNow(d)}</dd>` : ""}
   </dl>`;
 }
+
+/* A closed decision's panel says what its session waits on now, with a way
+   there: the session's badges are its current state, so next to a closed
+   gate they read as if that gate still waited (th-43d76f 2026-11-10). */
+function waitingNow(d) {
+  const open = st.view.decisions.filter((x) => x.session === d.session && x.state === "open" && x.key !== d.key);
+  if (!open.length) return `<span class="note">이 세션에 대기 중인 결정 없음</span>`;
+  return open.slice(-4).reverse().map((x) =>
+    `<button class="opt go" data-goto="${esc(x.key)}">${esc(SOURCE_LABEL[x.source] || x.source)} · ${esc(trunc(x.title, 48))}<span class="od">${fmtTime(Date.parse(x.t), true)}부터 대기 · 이동</span></button>`).join("")
+    + (open.length > 4 ? `<span class="note">외 ${open.length - 4}건</span>` : "");
+}
+function gotoDecision(key) {
+  const d = st.view.decisions.find((x) => x.key === key);
+  if (!d) return;
+  if (!st.layout.decisions.some((x) => x.key === key)) {
+    // folded past the main line's cap: unfold, as a press on the folded block does
+    st.showFolded = true; $("#cap").value = "all"; computeLayout(); renderStatus();
+  }
+  const oi = st.layout.open.findIndex((x) => x.key === key);
+  if (oi >= 0) st.cursorIdx = oi;
+  st.selected = key;
+  st.selectedLane = d.lane;
+  renderPanel();
+  render();
+  revealSelected();
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest && e.target.closest("[data-goto]");
+  if (!b) return;
+  e.preventDefault();
+  gotoDecision(b.dataset.goto);
+});
 
 function renderPanel() {
   const el = $("#detail");

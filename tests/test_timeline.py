@@ -379,3 +379,42 @@ def test_timeline_page_logs_in_again_instead_of_framing_the_dashboard():
     assert 'location.href = "../"' not in js
     app = (STATIC / "app.js").read_text(encoding="utf-8")
     assert "const TOKEN_KEY = `claunch_token:${BASE}`;" in app, "the key the page reads"
+
+
+def test_a_resolved_gate_says_how_it_closed(tmp_path):
+    """th-43d76f 2026-11-10: the gate registry writes 'resolved' for every gate
+    that left the run's waiting list, so a question a deadline cancelled with
+    no answer read as answered. The collector reads the node's journal."""
+    from claude_launcher.timeline.collect import Collector, how_closed
+
+    inst = "settle/closure-choice.call/ask-pose@351"
+    left = {"event": "left", "instance": inst, "outcome": "cancelled", "why": "timeout"}
+    assert how_closed([left]) == ("other", "기한 초과로 취소됨 (응답 없음)")
+    assert how_closed([{"event": "ask_answered", "instance": inst, "decision": "pass",
+                        "by": "s1-rev", "channel": "responder"}, left]) == ("other", "응답: pass (s1-rev)")
+    assert how_closed([{"event": "selected", "instance": inst, "option": "skip", "by": "user"}])[0] == "user"
+    assert how_closed([]) is None
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    stub = _StubClient()
+    stub.answers["/api/gates"] = {"gates": [{
+        "key": "w1:r1:ask:ask2-x", "session": "w1", "kind": "ask", "cwd": "/w", "scope": "w1@main",
+        "item": "ask2-x", "opened_at": 1794286466.0, "closed_at": 1794286743.0,
+        "close_reason": "resolved", "card": {"instance": inst, "label": "settle/closure-choice/ask-pose"}}]}
+    stub.answers["/api/cflow2/node"] = {"journal": [left, {**left, "instance": "other@1", "why": "x"}]}
+    asyncio.run(Collector(stub, led).gates())
+    row = led.event("gate:w1:r1:ask:ask2-x")
+    assert (row["state"], row["closer"]) == ("other", "기한 초과로 취소됨 (응답 없음)")
+    node_reads = [c for c in stub.calls if c[1] == "/api/cflow2/node"]
+    assert node_reads == [("GET", "/api/cflow2/node",
+                           {"cwd": "/w", "scope": "w1@main", "node": "settle/closure-choice.call/ask-pose"})]
+
+
+def test_a_closed_decision_points_at_what_its_session_waits_on_now():
+    js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
+    assert "<dt>지금 대기</dt><dd>${waitingNow(d)}</dd>" in js
+    assert 'e.target.closest("[data-goto]")' in js
+    assert '"사용자 아닌 주체가 닫음"' not in js
+    assert "사용자 아닌 주체" not in (STATIC / "timeline" / "index.html").read_text(encoding="utf-8")
+    # a decision folded past the cap is unfolded before it is selected
+    assert "if (!st.layout.decisions.some((x) => x.key === key)) {" in js

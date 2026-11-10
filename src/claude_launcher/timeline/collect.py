@@ -95,6 +95,35 @@ def first_line(text: Any, n: int = 140) -> str:
     return (s[0] if s else "")[:n]
 
 
+#: Node journals read per gates pass: the first passes meet the whole backlog
+#: of closed gates, newest first; the rest are read on the passes after.
+GATE_HOW_PER_PASS = 20
+HUMAN_BY = ("user", "web", "cli", "human")
+WHY = {"timeout": "기한 초과로 취소됨 (응답 없음)",
+       "par settled (race)": "병렬 갈래가 먼저 끝나 취소됨"}
+
+
+def how_closed(events: List[dict]) -> Optional[tuple]:
+    """(state, closer) from one gate instance's journal events, or None."""
+    for e in events:
+        if e.get("event") == "ask_answered":
+            by = str(e.get("by") or "")
+            human = by in HUMAN_BY or e.get("channel") == "human"
+            return ("user" if human else "other",
+                    f"응답: {e.get('decision') or '?'} ({by or '주체 미기록'})")
+        if e.get("event") == "selected":
+            by = str(e.get("by") or "")
+            return ("user" if by in HUMAN_BY else "other",
+                    f"선택: {e.get('option') or '?'} ({by or '주체 미기록'})")
+    for e in events:
+        if e.get("event") == "left":
+            if e.get("outcome") == "cancelled":
+                why = str(e.get("why") or "")
+                return "other", WHY.get(why, f"취소됨 ({why or '이유 미기록'})")
+            return "other", f"진행됨 ({e.get('outcome') or 'ok'}, 응답 주체 미기록)"
+    return None
+
+
 class Collector:
     def __init__(self, client: DaemonClient, ledger: Ledger) -> None:
         self.c = client
@@ -105,6 +134,7 @@ class Collector:
         self._tx_seen: Dict[str, str] = {}
         self._tx_queue: List[str] = []
         self._sessions: Dict[str, dict] = {}
+        self._gate_how: Dict[str, Optional[tuple]] = {}  # gate key -> (state, closer) from its run
         self.kick = asyncio.Event()  # set by the command side: re-read now
 
     # -- bookkeeping ---------------------------------------------------------
@@ -178,19 +208,45 @@ class Collector:
         return n
 
     # -- cflow v2 gates ------------------------------------------------------
+    async def gate_how(self, g: dict) -> Optional[tuple]:
+        """How a gate the registry closed as 'resolved' really closed, read from
+        its node's journal (/api/cflow2/node): the registry writes 'resolved'
+        for every gate that left the run's waiting list, so an answer and a
+        deadline that cancelled an unanswered question looked the same
+        (th-43d76f 2026-11-10). None when the journal does not say."""
+        card = g.get("card") or {}
+        inst = str(card.get("instance") or (g.get("item") if "@" in str(g.get("item") or "") else "") or "")
+        if not inst or not g.get("cwd") or not g.get("scope"):
+            return None
+        try:
+            doc = await self.c.get("/api/cflow2/node", cwd=g["cwd"], scope=g["scope"],
+                                   node=inst.rsplit("@", 1)[0])
+        except DaemonError:
+            return None
+        return how_closed([e for e in (doc or {}).get("journal") or [] if e.get("instance") == inst])
+
     async def gates(self) -> int:
         data = await self.c.get("/api/gates", state="all", limit=3000)
         rows = []
-        for g in data.get("gates") or []:
+        budget = GATE_HOW_PER_PASS
+        for g in sorted(data.get("gates") or [], key=lambda x: -(x.get("closed_at") or 0)):
             card = g.get("card") or {}
             closed = norm_t(g.get("closed_at"))
             reason = g.get("close_reason") or ""
             state = "open" if not closed else "other"
             closer = None
             if closed:
-                closer = {"resolved": "해결됨 (응답 주체 미기록)", "run ended": "run 종료",
+                closer = {"resolved": "런의 대기 목록에서 빠짐 (경로 미기록)", "run ended": "run 종료",
                           "session archived": "세션 보관", "session removed": "세션 제거"
                           }.get(reason, reason or "닫힘")
+                key = g.get("key")
+                if reason == "resolved":
+                    if key not in self._gate_how and budget > 0:
+                        budget -= 1
+                        self._gate_how[key] = await self.gate_how(g)
+                    how = self._gate_how.get(key)
+                    if how:
+                        state, closer = how
             rows.append({
                 "key": f"gate:{g.get('key')}", "kind": "decision", "source": "gate",
                 "session": g.get("session") or "",
