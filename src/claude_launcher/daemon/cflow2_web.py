@@ -947,6 +947,14 @@ def _owed_by_person(state: dict, chart, inst: Optional[dict] = None) -> tuple:
     is its other half (claunch-hbmhk): user choices the run is NOT stopped
     on, because the region around them settles without their branch.
 
+    An ask routed to the driver's parent is owed too (claunch-rbn72). The
+    parent answers it from its own turn, but the delegation adds a hand and
+    takes none away -- and while a routed ask is ``resolution: asked`` the
+    run is not ``waiting_approval`` and no other branch below would list it,
+    so leaving it out made the question invisible to the person for as long
+    as the parent took (or for ever, with no timeout). It reads
+    ``runtime.parent_asked`` for the same fact ``flow_gates`` does.
+
     One reader besides the rail row: the reminder clock holds a session's
     repeating sources while its run waits on a person (claunch-7s4sr), and
     it has to ask the same question the rail answers as ``blocking``.
@@ -979,6 +987,13 @@ def _owed_by_person(state: dict, chart, inst: Optional[dict] = None) -> tuple:
                 owed.append(f"halted: {a.get('monitor')}")
             else:
                 owed.append(f"{kind}: {a.get('label') or a.get('node') or a.get('instance')}")
+    # An ask the driver's parent is holding (claunch-rbn72): the run is not
+    # waiting_approval on it, so nothing above lists it, and the parent's
+    # answer is not the person's only door -- theirs stays open.
+    held_by_parent = set(runtime.parent_asked(state))
+    for aid in sorted(held_by_parent):
+        rec = (state.get("asks") or {}).get(aid) or {}
+        owed.append(f"ask: {rec.get('label') or rec.get('node') or aid}")
     move = runtime.pending_move(state)
     if move is not None:
         # The driver asked a person to move the run (flow_request_move): the
@@ -1383,13 +1398,22 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
                         for o in c.get("options") or []],
             **_rail_opened(c.get("opened_at")),
         })
+    # An ask a routed group holds for the driver's parent (claunch-rbn72)
+    # carries a card too. ``owed`` lists it (``runtime.parent_asked``), so the
+    # strip must be able to press it as well; ``held_by_parent`` says on the
+    # card that a second hand is on it, so an answer here reads as the person
+    # taking it first rather than as the only door.
+    held_by_parent = set(runtime.parent_asked(state))
     for a in payload.get("asks") or []:
-        if a.get("resolution") != runtime.RES_HUMAN:
+        asked_by_parent = a.get("resolution") == runtime.RES_ASKED \
+            and str(a.get("ask") or "") in held_by_parent
+        if a.get("resolution") != runtime.RES_HUMAN and not asked_by_parent:
             continue
         q = a.get("question") or {}
         out.append({
             "kind": "ask", "instance": a.get("instance"), "ask": a.get("ask"),
             "urgent": bool(a.get("urgent")),
+            "held_by_parent": asked_by_parent,
             # What the step declared about its own notice (ask.criteria):
             # keywords the dashboard shows by, carried through unchanged.
             "criteria": [str(c) for c in (a.get("criteria") or [])],

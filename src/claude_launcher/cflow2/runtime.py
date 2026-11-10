@@ -418,6 +418,30 @@ def gate_authority(state: Dict[str, Any], session: str) -> str:
     return CALLER_PARENT if parent and session == parent else ""
 
 
+def parent_asked(state: Dict[str, Any]) -> List[str]:
+    """The ids of open asks a routed group is holding for the driver's
+    parent (claunch-rbn72).
+
+    A person's gate that was routed (``ask.from`` naming ``{role: parent}``)
+    stands at ``resolution: asked`` while the parent has it, and the run is
+    not ``waiting_approval`` at that point -- so the dashboard's ``owed``
+    readers saw nothing at all. The delegation adds a hand and takes none
+    away: the person may answer first, and this is what says so. Empty for a
+    run with no parent, an ask with no deadline-free parent in its ``asked``
+    list, or one that already fell through to ``human`` (which those readers
+    list on their own)."""
+    parent = driver_parent_of(state)
+    if not parent:
+        return []
+    out: List[str] = []
+    for rec in (state.get("asks") or {}).values():
+        if rec.get("status") != "open" or rec.get("resolution") != RES_ASKED:
+            continue
+        if any(str(e.get("session") or "") == parent for e in rec.get("asked") or []):
+            out.append(str(rec.get("id") or ""))
+    return [x for x in out if x]
+
+
 def _cap_on(value: Any) -> bool:
     if isinstance(value, dict):
         return bool(value.get("enabled"))
@@ -7262,6 +7286,29 @@ def _open_ask(r: Run, iid: str, node: ir.Node) -> None:
            otherwise=spec["otherwise"])
     if not spec["from"]:
         _ask_fall(r, rec, "the ask declares no 'from' candidates")
+    elif spec["from"] and not _ask_routable(r, spec["from"]):
+        # Every candidate is the driver's parent and this run has none: the
+        # question is a person's from the moment it opens, exactly as it was
+        # before the definition declared the parent (claunch-rbn72). Waiting
+        # for a routing pass that could only skip the group would leave the
+        # ask in `routing` -- not `waiting_approval` -- so a person's card
+        # never rose. `_gate_routable` makes the same call for a routed gate.
+        rec["skipped"].append({"group": 0,
+                               "candidate": f"{PARENT_ROLE} (driver's parent)",
+                               "reason": "the driving session has no parent session"})
+        _ask_fall(r, rec, "the driving session has no parent session")
+
+
+def _ask_routable(r: Run, cands: List[Dict[str, Any]]) -> bool:
+    """Whether any of ``cands`` could answer now -- the ask counterpart of
+    :func:`_gate_routable`. A ``{role: parent}`` candidate needs the run to
+    have a parent; any other candidate is left to routing, which reads the
+    mesh roster and knows when it cannot."""
+    parent = driver_parent_of(r.state)
+    for c in cands:
+        if (c or {}).get("role") != PARENT_ROLE or parent:
+            return True
+    return False
 
 
 # -- gate asks: a person's gate routed to the parent ------------------------
@@ -7929,11 +7976,21 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
     or as the driver (``caller`` agent: flow_approve, only once the ask fell
     through to ``otherwise: self``).
 
+    ``caller`` may also be ``CALLER_PARENT``: the driving session's parent
+    answering a gate only a person was left to take (claunch-rbn72). The
+    three doors onto a person's gate -- ``select``, ``resolve_move`` and this
+    one -- then admit the same hand, which is what the workflow prose already
+    promised for ``end-decision``/``release-decision`` (claunch-7vf2z). The
+    allow list (``rec['delegate']['allow']``) still binds it: a pick outside
+    the list is journaled and dropped to the person, exactly as a
+    ``flow_answer`` on a routed ask is.
+
     ``decision`` is an option name (an ask with ``options``) or approve /
     decline; ``decline`` is shorthand for the latter. The payload's
     ``answered`` names the responders that still had the question, so the
     caller can tell them it is closed (:func:`.asks.withdraw`)."""
     answered: Dict[str, Any] = {}
+    refusal: Dict[str, Any] = {}
 
     acc_state = None
     try:
@@ -7951,11 +8008,19 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
 
     def op(r: Run) -> None:
         _require_progress(r)
+        parent = caller == CALLER_PARENT
+        if parent and gate_authority(r.state, by or "") != CALLER_PARENT:
+            # the same hand `select` and `resolve_move` check: only the parent
+            # recorded on the run, never the driver and never a sibling
+            raise FlowError(
+                f"{by or 'this caller'} may not answer this run's ask: it is the user's, "
+                f"and only the driving session's parent "
+                f"({driver_parent_of(r.state) or 'none'}) answers it in the hierarchy")
         if caller != CALLER_USER:
             _require_no_move_request(r)
         iid = _find(r, node, (AW_APPROVAL,), "ask")
         rec = r.state["asks"][r.inst[iid]["frame"]["ask"]]
-        if caller != CALLER_USER and rec.get("resolution") != RES_SELF:
+        if caller != CALLER_USER and not parent and rec.get("resolution") != RES_SELF:
             raise FlowError(
                 f"{rec['id']} on task {rec.get('label') or rec['node']} is not yours to "
                 f"answer -- {_ask_how(iid, rec)}. A run cannot approve its own ask; only "
@@ -7970,6 +8035,26 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
                             f"({', '.join(o['name'] for o in _ask_choices(rec))})")
         choice = _ask_decision(rec, choice)
         _ask_need_reason(rec, choice, reason, by_user=caller == CALLER_USER)
+        handle = (by or CALLER_USER) if caller != CALLER_AGENT else "driver"
+        if parent and _delegated_refusal(r, rec, choice, session=by or ""):
+            # A delegated answerer's pick outside ``delegate.allow``: not
+            # applied, and the question stays where it stands -- with the
+            # person, since that is the only group an approve can reach.
+            # Recorded the same way a flow_answer's refusal is, then refused
+            # to the caller rather than silently dropped.
+            allow = list((rec.get("delegate") or {}).get("allow") or [])
+            r.emit("ask_delegated_refused", ask=rec["id"], node=rec["node"],
+                   instance=iid, decision=choice, by=handle, by_session=handle,
+                   reason=reason, allow=allow, channel="parent")
+            # Raised after the run is saved: a raise in here would roll the
+            # journal entry back with the rest of the write, leaving the
+            # refusal unrecorded (the same trap ``deferred_error`` exists for).
+            refusal.update(
+                why=f"{choice!r} is not one of the options {handle} may take on "
+                    f"{rec['id']} ({', '.join(allow)}); nothing was applied and the "
+                    f"question stays with the person",
+                ask=rec["id"])
+            return
         answered.update({
             "ask": rec["id"], "instance": iid, "node": rec["node"], "label": rec.get("label"),
             "decision": choice, "workflow": r.state.get("workflow"),
@@ -7977,10 +8062,22 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
             "pending": [dict(e) for e in rec.get("asked") or []]
             if rec.get("resolution") == RES_ASKED else [],
         })
+        if parent:
+            # the question may be held by a routed group (the parent itself,
+            # or a reviewer group before it fell through): that group is told
+            # it is closed, as a person's answer does.
+            _withdraw(r, rec, f"answered by {handle}: {choice}")
+            _ask_resolve(r, rec, choice, by=handle, reason=reason, channel="parent")
+            return
         who = by or (CALLER_USER if caller == CALLER_USER else "driver")
         _ask_resolve(r, rec, choice, by=who, reason=reason,
                      channel="human" if caller == CALLER_USER else "self")
     _mutate(cwd, scope, now, op)
+    if refusal:
+        # The journal entry is saved; now refuse the caller. Nothing else was
+        # written, so the run is exactly as it stood -- plus the record that
+        # this hand tried to overreach.
+        raise FlowError(refusal["why"])
     payload = status(cwd=cwd, scope=scope, now=now, tick=False)
     payload["answered"] = answered
     return payload

@@ -1027,6 +1027,11 @@ USER_QUESTIONS = {
 #: are inside it.
 PR_QUESTIONS = ("medium-blocked", "publish-blocked")
 
+#: Asked of a person, and of the child's parent session too (claunch-rbn72):
+#: the end-of-round questions. Without a parent the definition behaves as
+#: before -- the ask falls to the person the moment it opens.
+PARENT_QUESTIONS = ("end-decision", "release-decision")
+
 
 def _asked(chart, wrapper):
     """A ``call: ask-user`` with ``cases`` is a seq [call, cond]; the choices
@@ -1092,7 +1097,14 @@ def test_user_questions_call_ask_user_with_fixed_choices_and_reasons():
         assert cases == choices, label
         assert w["choices"] == {"lit": choices}, label
         assert w["require_reason"] == {"lit": True}, label
-        assert "from" not in w, f"{label}: a user question has no other responder"
+        if label in PARENT_QUESTIONS:
+            # the two end-of-round questions are also the parent session's
+            # (claunch-rbn72): a person who walked away does not hold the
+            # child's slot for ever
+            assert w["from"] == {"lit": [{"role": "parent"}]}, label
+            assert w["delegate"] == {"lit": {"allow": ["end", "new-task"]}}, label
+        else:
+            assert "from" not in w, f"{label}: a user question has no other responder"
     for label in PR_QUESTIONS:
         skeleton = labelled[label]
         assert skeleton.type == "scope" and skeleton.get("proc") == "pr-or-local", label
