@@ -115,16 +115,22 @@ async function load(fit) {
   st.version = v.version;
   if (st.staticHash && st.staticHash !== v.static) { location.reload(); return; }
   st.staticHash = v.static;
-  if (fit || !st.t1) fitWindow();
-  else {
-    // keep the user's zoom, but follow "now" if it was in view
-    const nowMs = Date.parse(v.now);
-    if (st.t1 >= nowMs - 60e3 * 2) { const w = st.t1 - st.t0; st.t1 = nowMs + w * 0.04; st.t0 = st.t1 - w; }
+  const nowMs = Date.parse(v.now);
+  const entry = fit || !st.t1;
+  if (entry) fitWindow();
+  else if (st.nowMs && st.t1 >= st.nowMs) {
+    // "now" was in view: move with it by the time that passed, keeping the
+    // user's pan and zoom. Snapping the right edge back to now+4% undid any
+    // drag that left now in view (th-4c735a 2026-11-10 14:40).
+    const d = nowMs - st.nowMs;
+    st.t0 += d; st.t1 += d;
   }
+  st.nowMs = nowMs;
   computeLayout();
   renderStatus();
   render();
-  if (!st.selected && !st.selectedLane) focusOnEntry();
+  // the entry focus moves the lanes; a refresh after entry never does
+  if (entry && !st.selected && !st.selectedLane) focusOnEntry();
   else if (st.panelFor !== `${st.selected}|${st.selectedLane}|${st.view.version}`) renderPanel();
 }
 
