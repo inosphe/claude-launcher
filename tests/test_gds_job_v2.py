@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -218,8 +219,12 @@ def test_a_session_that_has_not_written_yet_is_not_idle(home, tmp_path, monkeypa
 # the definition and the run
 # --------------------------------------------------------------------------- #
 def _wait():
+    """The idle watch: the ``idle`` branch of the awaiting-submission race
+    (claunch-l0pak) -- its own loop around the session-idle wait."""
     doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    loop = doc["body"]["timeout"]["do"]["loop"]
+    race = doc["body"]["timeout"]["do"]["loop"]["do"]["seq"][0]
+    assert race["par"]["settle"] == "race"
+    loop = race["par"]["branches"]["idle"]["loop"]
     return doc, loop, loop["do"]["seq"][0]
 
 
@@ -244,7 +249,7 @@ def test_an_undecidable_watch_stays_inside_its_caps():
     assert outer / lap < loop["max"]
     assert doc["inputs"]["deadline_seconds"]["default"] < outer
     on = wait.get("on", wait.get(True))
-    assert on == {"undecidable": {"continue": "watch"}}
+    assert on == {"undecidable": {"continue": "idle-watch"}}
 
 
 def _start(tmp_path):
@@ -327,3 +332,309 @@ def test_the_v1_definition_is_gone_and_carries_no_deprecation_notice():
     assert api.deprecated_workflow_notice("gds-job", 1) is None
     assert api.deprecated_workflow_notice("gds-job-v2", 2) is None
     assert api.deprecated_workflow_notice("improv-worker", 1) is None
+
+
+# --------------------------------------------------------------------------- #
+# submission outcomes (claunch-l0pak): succeeded -> finish -> end, exhausted ->
+# an optional user gate "extend the submission budget" that times out to end
+# --------------------------------------------------------------------------- #
+def _set(tmp_path, status, at):
+    """What the gds6 server sends: POST /api/cflow2/collection as a person."""
+    runtime.collection_op("set", "submission", cwd=str(tmp_path), scope=SCOPE,
+                          principal="person", session=runtime.CALLER_USER,
+                          key="job", fields={"status": status}, now=at)
+
+
+def _record(tmp_path, at):
+    payload = _status(tmp_path, at)
+    items = payload["collections"]["submission"]["items"]
+    assert len(items) == 1 and items[0]["job"] == "job"
+    return items[0]
+
+
+def _busy(probe, cwd, *args, env=None, **kwargs):
+    return (1, "busy")
+
+
+def _idle(probe, cwd, *args, env=None, **kwargs):
+    return (0, "idle")
+
+
+def _waiting(payload):
+    return sorted(str(w["node"]).rsplit("/", 1)[-1] for w in payload.get("waits") or [])
+
+
+def _gate(payload):
+    return [c for c in payload.get("choices") or [] if c.get("label") == "budget-extend"]
+
+
+def test_the_run_seeds_one_pending_submission_record(tmp_path):
+    _start(tmp_path)
+    assert _record(tmp_path, T0 + 1)["status"] == "pending"
+
+
+def test_a_succeeded_submission_finishes_then_ends(tmp_path):
+    _start(tmp_path)
+    _tick(tmp_path, T0 + 31, _busy)
+    _set(tmp_path, "succeeded", T0 + 40)
+    _tick(tmp_path, T0 + 41, _busy)
+    payload = _status(tmp_path, T0 + 42)
+    assert payload["status"] == "running"
+    assert _waiting(payload) == ["finish"]
+    assert not cflow2_clock._waits_on_driver(payload)
+    seen = []
+
+    def runner(probe, cwd, *args, env=None, **kwargs):
+        seen.append(runtime.expand_argv(probe, env))
+        return (0, "idle")
+
+    _tick(tmp_path, T0 + 60, runner)
+    assert _status(tmp_path, T0 + 61)["status"] == "done"
+    assert seen[0][:5] == ["claunch", "gate", "session-idle", "--for", "60"]
+
+
+def test_a_finish_that_never_goes_idle_ends_at_its_cap(tmp_path):
+    _start(tmp_path)
+    _set(tmp_path, "succeeded", T0 + 5)
+    _tick(tmp_path, T0 + 6, _busy)
+    for at in range(20, 900, 15):
+        _tick(tmp_path, T0 + at, _busy)
+    _tick(tmp_path, T0 + 910, _busy)
+    assert _status(tmp_path, T0 + 911)["status"] == "done"
+
+
+def test_an_exhausted_budget_opens_an_optional_user_gate(tmp_path):
+    _start(tmp_path)
+    _set(tmp_path, "exhausted", T0 + 5)
+    _tick(tmp_path, T0 + 6, _busy)
+    payload = _status(tmp_path, T0 + 7)
+    gate_ = _gate(payload)
+    assert gate_, payload.get("choices")
+    assert gate_[0]["chooser"] == "user"
+    assert gate_[0]["optional"] is True
+    assert {o["name"] for o in gate_[0]["options"]} == {"extend", "end"}
+    assert not cflow2_clock._waits_on_driver(payload)
+    # the idle probe does not run while the gate is open: an idle agent after
+    # its last rejected submission does not end the run under the gate.
+    assert _waiting(payload) == ["budget-expire"]
+
+
+def test_an_unanswered_gate_ends_the_run(tmp_path):
+    _start(tmp_path)
+    _set(tmp_path, "exhausted", T0 + 5)
+    _tick(tmp_path, T0 + 6, _idle)
+    _tick(tmp_path, T0 + 1000, _idle)
+    assert _status(tmp_path, T0 + 1001)["status"] == "running"
+    _tick(tmp_path, T0 + 6 + 1801, _idle)
+    assert _status(tmp_path, T0 + 6 + 1802)["status"] == "done"
+
+
+def test_end_on_the_gate_ends_the_run(tmp_path):
+    _start(tmp_path)
+    _set(tmp_path, "exhausted", T0 + 5)
+    _tick(tmp_path, T0 + 6, _busy)
+    runtime.select("budget-extend", "end", "no", caller=runtime.CALLER_USER,
+                   cwd=str(tmp_path), scope=SCOPE, now=T0 + 10)
+    assert _status(tmp_path, T0 + 11)["status"] == "done"
+
+
+def test_extend_waits_for_the_server_then_submits_again_and_succeeds(tmp_path):
+    _start(tmp_path)
+    _set(tmp_path, "exhausted", T0 + 5)
+    _tick(tmp_path, T0 + 6, _busy)
+    runtime.select("budget-extend", "extend", "more", caller=runtime.CALLER_USER,
+                   cwd=str(tmp_path), scope=SCOPE, now=T0 + 100)
+    # what the gds6 server reads on its heartbeat
+    assert _record(tmp_path, T0 + 101)["status"] == "extend_requested"
+    payload = _status(tmp_path, T0 + 102)
+    assert _waiting(payload) == ["extend-ack"]
+    # the server raised the budget and typed the resume order, then acks
+    _set(tmp_path, "pending", T0 + 130)
+    _tick(tmp_path, T0 + 131, _busy)
+    payload = _status(tmp_path, T0 + 132)
+    assert payload["status"] == "running"
+    assert _waiting(payload) == ["session-idle", "submission-result"]
+    _set(tmp_path, "succeeded", T0 + 400)
+    _tick(tmp_path, T0 + 401, _busy)
+    _tick(tmp_path, T0 + 420, _idle)
+    assert _status(tmp_path, T0 + 421)["status"] == "done"
+
+
+def test_an_extend_the_server_never_acks_ends_the_run(tmp_path):
+    _start(tmp_path)
+    _set(tmp_path, "exhausted", T0 + 5)
+    _tick(tmp_path, T0 + 6, _busy)
+    runtime.select("budget-extend", "extend", "more", caller=runtime.CALLER_USER,
+                   cwd=str(tmp_path), scope=SCOPE, now=T0 + 100)
+    _tick(tmp_path, T0 + 100 + 601, _busy)
+    assert _status(tmp_path, T0 + 100 + 602)["status"] == "done"
+
+
+def test_the_idle_path_still_ends_the_run_with_no_submission_signal(tmp_path):
+    _start(tmp_path)
+    _tick(tmp_path, T0 + 31, _busy)
+    assert _status(tmp_path, T0 + 32)["status"] == "running"
+    _tick(tmp_path, T0 + 62, _idle)
+    assert _status(tmp_path, T0 + 63)["status"] == "done"
+    assert _record(tmp_path, T0 + 64)["status"] == "pending"
+
+
+def test_the_agent_cannot_pick_the_gate(tmp_path):
+    _start(tmp_path)
+    _set(tmp_path, "exhausted", T0 + 5)
+    _tick(tmp_path, T0 + 6, _busy)
+    with pytest.raises(Exception):
+        runtime.select("budget-extend", "extend", "me", caller=runtime.CALLER_AGENT,
+                       cwd=str(tmp_path), scope=SCOPE, now=T0 + 10)
+
+
+def test_only_the_server_side_sets_the_outcome(tmp_path):
+    """The driver cannot claim a success; the person (the gds6 server over
+    HTTP) cannot claim an extension the gate did not grant."""
+    _start(tmp_path)
+    with pytest.raises(Exception):
+        runtime.collection_op("set", "submission", cwd=str(tmp_path), scope=SCOPE,
+                              principal="driver", session=SCOPE, key="job",
+                              fields={"status": "succeeded"}, now=T0 + 5)
+    with pytest.raises(Exception):
+        _set(tmp_path, "extend_requested", T0 + 6)
+
+
+# --------------------------------------------------------------------------- #
+# the HTTP contract the gds6 server uses (claunch-l0pak CONTRACT)
+# --------------------------------------------------------------------------- #
+def _http(fn):
+    import time as _time
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=50, restore_default=True)
+        app = api.build_app(mgr, "sekrit", started_at=_time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            return await fn(client, {"Authorization": "Bearer sekrit"})
+        finally:
+            await client.close()
+
+    return asyncio.run(run())
+
+
+def test_the_server_signals_reads_and_acks_over_http(tmp_path, monkeypatch):
+    """exhausted over POST /api/cflow2/collection; the person's extend on
+    POST /api/cflow2/select types nothing into the job session; the server
+    reads extend_requested off GET /api/cflow2/run and acks with pending."""
+    nudged = []
+
+    async def spy(*args, **kwargs):
+        nudged.append(args)
+        return ["job-abc"]
+
+    monkeypatch.setattr(api, "_nudge_sessions", spy)
+    runtime.start(_chart(), cwd=str(tmp_path), scope=SCOPE, inputs={})
+    cwd = str(tmp_path)
+
+    async def go(client, bearer):
+        async def record():
+            doc = await (await client.get(f"/api/cflow2/run?cwd={cwd}&scope={SCOPE}",
+                                          headers=bearer)).json()
+            items = doc["collections"]["submission"]["items"]
+            assert len(items) == 1 and items[0]["job"] == "job"
+            return items[0]
+
+        async def set_status(status):
+            return await client.post("/api/cflow2/collection", headers=bearer, json={
+                "cwd": cwd, "scope": SCOPE, "op": "set", "collection": "submission",
+                "key": "job", "fields": {"status": status}})
+
+        assert (await record())["status"] == "pending"
+        assert (await set_status("exhausted")).status == 200
+        runtime.wait_tick(None, _busy, cwd=cwd, scope=SCOPE)
+        resp = await client.post("/api/cflow2/select", headers=bearer, json={
+            "cwd": cwd, "scope": SCOPE, "node": "budget-extend", "option": "extend",
+            "reason": "the user pressed it"})
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["nudge_scheduled_sessions"] == []
+        assert (await record())["status"] == "extend_requested"
+        assert (await set_status("pending")).status == 200
+        runtime.wait_tick(None, _busy, cwd=cwd, scope=SCOPE)
+        assert (await set_status("succeeded")).status == 200
+        runtime.wait_tick(time.time() + 20, _idle, cwd=cwd, scope=SCOPE)
+        # a person cannot grant an extension the gate did not
+        assert (await set_status("extend_requested")).status >= 400
+
+    _http(go)
+    assert nudged == []
+    assert runtime.status(cwd=str(tmp_path), scope=SCOPE, tick=False)["status"] == "done"
+
+
+def test_a_pick_on_a_run_with_driver_work_still_nudges(tmp_path, monkeypatch):
+    nudged = []
+
+    async def spy(*args, **kwargs):
+        nudged.append(args)
+        return []
+
+    monkeypatch.setattr(api, "_nudge_sessions", spy)
+    chart = frontend.compile_text("""cflow: 2
+name: picked
+nodes:
+  after: {prompt: A}
+body:
+  seq:
+    - id: gate
+      choose:
+        chooser: user
+        prompt: pick
+        options: {go: {description: go, then: after}}
+""")
+    assert not onboard.chart_is_passive(chart)
+    runtime.start(chart, cwd=str(tmp_path), scope=SCOPE, inputs={})
+
+    async def go(client, bearer):
+        resp = await client.post("/api/cflow2/select", headers=bearer, json={
+            "cwd": str(tmp_path), "scope": SCOPE, "node": "gate", "option": "go"})
+        assert resp.status == 200, await resp.text()
+
+    _http(go)
+    assert len(nudged) == 1
+
+
+def test_a_user_gate_alone_keeps_a_chart_passive():
+    chart = frontend.compile_text("""cflow: 2
+name: gated
+body:
+  choose:
+    chooser: user
+    prompt: pick
+    options: {go: {description: go, then: end}}
+""")
+    assert onboard.chart_is_passive(chart)
+    agent = frontend.compile_text("""cflow: 2
+name: agent-gated
+body:
+  choose:
+    prompt: pick
+    options: {go: {description: go, then: end}}
+""")
+    assert not onboard.chart_is_passive(agent)
+
+
+def test_an_extend_picked_late_is_not_cut_by_the_gate_timer(tmp_path):
+    """The gate's 1800 seconds stop once extend is picked: an extend at
+    1790s still has the full ack window."""
+    _start(tmp_path)
+    _set(tmp_path, "exhausted", T0 + 5)
+    _tick(tmp_path, T0 + 6, _busy)
+    runtime.select("budget-extend", "extend", "late", caller=runtime.CALLER_USER,
+                   cwd=str(tmp_path), scope=SCOPE, now=T0 + 6 + 1790)
+    _tick(tmp_path, T0 + 6 + 1850, _busy)
+    payload = _status(tmp_path, T0 + 6 + 1851)
+    assert payload["status"] == "running"
+    assert _waiting(payload) == ["extend-ack"]
+    _set(tmp_path, "pending", T0 + 6 + 1900)
+    _tick(tmp_path, T0 + 6 + 1901, _busy)
+    assert _waiting(_status(tmp_path, T0 + 6 + 1902)) == ["session-idle", "submission-result"]

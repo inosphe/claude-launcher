@@ -20,4 +20,6 @@ spawn children, create board issues, make branches, or run a kill
 command on yourself: the application ends your session after storing
 the result, and the gds-job-v2 run ends it once the session has been
 idle long enough, or at its deadline, if that call never comes. If
+the server later types a resume instruction after your submissions ran
+out (a person extended the budget), carry on from it. If
 nobody gave you a task, say so and stop.

@@ -751,7 +751,7 @@ def _identity_block(
             )
         )
     if workflow and workflow_version == 2 and passive:
-        # A run with no task and no choice (chart_is_passive): the same
+        # A run with no task and no agent choice (chart_is_passive): the same
         # answer as its opening block, so the two never disagree.
         lines.append(
             f"This session runs under the cflow v2 run of workflow {workflow!r}"
@@ -1191,7 +1191,7 @@ def _start_v2(plan: Plan, *, name: str, cwd: str) -> dict:
 
 
 #: Node types that give the run's driver something to do: a task to report,
-#: a choice to take, a group whose members are forked tasks.
+#: an agent's choice to take, a group whose members are forked tasks.
 _DRIVER_NODE_TYPES = frozenset({"task", "choose", "group"})
 
 
@@ -1207,7 +1207,21 @@ def chart_is_passive(chart) -> bool:
     nodes = getattr(chart, "nodes", None)
     if not nodes:
         return False
-    return not any(getattr(n, "type", None) in _DRIVER_NODE_TYPES for n in nodes.values())
+    return not any(_driver_node(n) for n in nodes.values())
+
+
+def _driver_node(node) -> bool:
+    """A node its driver has to act on. A ``choose`` whose chooser is the
+    user is a person's (or the parent's) gate: gds-job-v2's optional
+    "extend the submission budget" gate (claunch-l0pak) is taken from the
+    dashboard while the pi agent, which has no cflow tools, does nothing."""
+    kind = getattr(node, "type", None)
+    if kind not in _DRIVER_NODE_TYPES:
+        return False
+    if kind == "choose":
+        props = getattr(node, "props", None) or {}
+        return props.get("chooser", "agent") != "user"
+    return True
 
 
 def open_with(session, block: str, *, before=None) -> None:

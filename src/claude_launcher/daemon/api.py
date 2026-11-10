@@ -7681,11 +7681,28 @@ async def h_cflow2_select(request: web.Request) -> web.Response:
         caller=cflow2_runtime.CALLER_USER, cwd=cwd, scope=scope,
     )
     words = cflow2_runtime.person_pick_words(payload, option)
+    if await asyncio.to_thread(_cflow2_run_is_passive, cwd, scope):
+        # gds-job-v2's budget gate (claunch-l0pak): the run moves on the
+        # pick alone and its driver (a pi agent with no cflow tools) has
+        # nothing to do -- a nudge to call flow_status would only spend a
+        # turn (gds6-676x.7).
+        payload["nudge_scheduled_sessions"] = []
+        return json_response(payload)
     payload["nudge_scheduled_sessions"] = await _nudge_sessions(
         request.app["manager"], cwd, scope,
         NUDGE_CFLOW2_PICKED.format(option=option, **words),
     )
     return json_response(payload)
+
+
+def _cflow2_run_is_passive(cwd: str, scope: str) -> bool:
+    """Whether the run in this slot is one whose driver has nothing to do
+    (``onboard.chart_is_passive`` on its snapshot). Unreadable is not."""
+    try:
+        chart = cflow2_store.RunStore(cwd, scope).load_chart()
+    except Exception:  # noqa: BLE001 -- no snapshot: nudge as before
+        return False
+    return onboard.chart_is_passive(chart)
 
 
 NUDGE_CFLOW2_CALLED = (

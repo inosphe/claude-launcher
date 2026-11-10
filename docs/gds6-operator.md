@@ -35,9 +35,21 @@ gds6는 분석·설계를 자기 LLM 호출로 끝내지 않고 claunch 세션�
 정본은 claunch 쪽 `src/claude_launcher/workflows/v2/gds-job-v2.yaml`이고, 터미널 없는
 런으로 분류된다(`src/claude_launcher/daemon/beads.py`의 `TERMINALLESS_WORKFLOWS`).
 세션 생성 본문에 `cflow_inputs: {idle_seconds?, deadline_seconds?}`(기본 600·8100)를
-실을 수 있다. 그 런에는 task도 choice도 없고, `claunch gate session-idle`이 세션이
+실을 수 있다(제출 성공 뒤 마무리 idle 시간 `finish_idle_seconds`, 기본 60도 있다).
+그 런에는 task도 에이전트가 고르는 choice도 없고, `claunch gate session-idle`이 세션이
 idle_seconds 동안 idle이거나 deadline_seconds를 넘겼다고 판정하면 런이 끝나 데몬이
-세션을 종료한다. 계약은 claunch-fvbz0·gds6-g0ui의 CONTRACT v3 코멘트다. v1 정의
+세션을 종료한다. 계약은 claunch-fvbz0·gds6-g0ui의 CONTRACT v3 코멘트다.
+제출 결과는 런의 queue 컬렉션 `submission`(레코드 하나, key `job`)으로 들어온다
+(claunch-l0pak·gds6-g0ui.2의 CONTRACT): gds6 서버가 `POST /api/cflow2/collection`
+(`op: set`, `key: job`)으로 status를 `succeeded`(제출 승인)나 `exhausted`(제출 한도
+소진)로 바꾼다. `succeeded`면 런은 세션이 finish_idle_seconds 동안 idle이 되기를 최대
+900초 기다린 뒤 끝난다. `exhausted`면 선택형 사용자 게이트 `budget-extend`(「제출
+예산 늘리기」 extend / 「지금 끝내기」 end)가 세션 레일과 터미널 위 답변 스트립에
+optional로 열리고, 1800초 동안 아무도 고르지 않으면 런이 끝난다. extend를 고르면
+status가 `extend_requested`가 되고, 서버가 `GET /api/cflow2/run`에서 그것을 읽어
+한도를 올리고 재개 지시를 타이핑한 뒤 `pending`으로 되돌리면(600초 안) 런은 제출
+대기로 돌아간다. 게이트를 고른 뒤 데몬은 세션에 nudge를 타이핑하지 않는다.
+deadline_seconds는 연장 뒤에도 세션 생성 시각 기준이다. v1 정의
 `gds-job`은 claunch-7jmeg에서 패키지에서 제거됐다. 전역 레이어에 심어 둔 사본은
 `claunch cflow update`가 `RETIRED`로 지운다(`cflow/install._retire_unpackaged`).
 역할 어휘에도 그 세션을 위한 `analyst`가 있다(`src/claude_launcher/daemon/mesh_roles.py:528-539`,
