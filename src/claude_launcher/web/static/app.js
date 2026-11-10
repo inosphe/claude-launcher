@@ -19176,7 +19176,45 @@ function syncSpawnProfileRow(f, parent) {
       const first = kept || [...sel.options].find((o) => !o.disabled);
       sel.value = first ? first.value : "";
     }
+  } else {
+    // No parent and no entry to take away: the row stands on whichever
+    // profile the list put first, and that is a profile nobody picked. A box
+    // opened FOR a request is about the session that asked, so its first
+    // screen names that session's profile instead — the hold openSessionModal
+    // leaves (gds6-k3r4.1). Spent once, here, which is before the request's
+    // own seed lands: a profile the request named is the newer word.
+    const held = baseProfileName(f._openerProfile || "");
+    if (!held || !sel.options.length) return;
+    f._openerProfile = "";
+    const kept = [...sel.options].find((o) => o.value === held && !o.disabled);
+    if (!kept || sel.value === kept.value) return;
+    sel.value = kept.value;
+    // The rows below follow the profile the way they do when a person picks
+    // it: harness, model, borrow all read this row's change. The form's own
+    // write, not the person's — the tracking listeners must not take it as an
+    // answer, or the seed that lands next (a profile the request itself
+    // named) would be refused by the answered-row guard (applySessionModalSeed).
+    if (typeof sel.dispatchEvent === "function") {
+      const wasSeeding = !!f._seeding;
+      f._seeding = true;
+      try {
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      } finally {
+        f._seeding = wasSeeding;
+      }
+    }
   }
+}
+
+/* The profile a box was opened for. A spawn request's Manual opens on the
+   New tab, which has no inherit entry to stand on (claunch-oaxni) — but the
+   request is still about the session that asked, so that session's profile
+   is the row's answer, not the list's first entry. Held on the form until
+   the row can take it (the profile list lands after the box opens), and for
+   one pass only: the request's own seed, or the person, answers after it. */
+function holdOpenerProfile(f, profile) {
+  if (!f) return;
+  f._openerProfile = String(profile || "").trim();
 }
 
 /* The same shape again for the project row, and here the empty entry is the
@@ -30642,6 +30680,9 @@ async function openNewSession(mesh) {
   // A new opening: answers given before it are not this form's (see the
   // tracking listeners' comment).
   $("new-session")._answeredRows = new Set();
+  // The page's own form is nobody's request: whatever an earlier Manual held
+  // for its asker's profile is not this opening's (holdOpenerProfile).
+  holdOpenerProfile($("new-session"), "");
   // As in openSessionModal: the rows the poll leaves alone are read here.
   refreshResumeChoices();
   refreshParentChoices();
@@ -58476,6 +58517,9 @@ function applySessionModalSeed(f, seed, options) {
     if (answered(select)) continue;
     if (![...(select.options || [])].some((o) => o.value === seed[key])) continue;
     select.value = seed[key];
+    // A profile the request named is the newer word for a row the opener's
+    // own profile was only standing in for (holdOpenerProfile).
+    if (key === "profile") holdOpenerProfile(f, "");
     // The form's own write: the change below runs the rows that follow this
     // pick, and it must not be read as the operator answering that row (see
     // the tracking listeners) or spending the mesh this seed is still
@@ -58913,6 +58957,11 @@ async function openSessionModal(opts = {}) {
   // below must land on every row this box starts with (see the tracking
   // listeners' comment).
   f._answeredRows = new Set();
+  // A box opened FOR a request is about the session that asked, and the tab
+  // it opens on may have dropped that session as a parent row: the Profile
+  // row names the asker's profile rather than the list's first entry
+  // (gds6-k3r4.1).
+  holdOpenerProfile(f, opts.parentProfile);
   sessionModal = st;
   // The page head says "New session" above a form that is now inside a box
   // with a title of its own, so it is the one part of the page the modal
@@ -68750,17 +68799,22 @@ async function spawnGateManual(rec) {
   // the request's own).
   if (typeof clearOpeningContexts === "function") clearOpeningContexts();
   const modes = ["new", "spawn"];
+  // Who asked. The request is about this session, so a tab that has no parent
+  // row standing (the Manual's New tab, claunch-oaxni) still has its answer to
+  // the Profile row's question: the profile the asker runs (gds6-k3r4.1).
+  const asker = (sessionsCache || []).find((s) => s.name === rec.session);
+  const parentProfile = asker ? asker.profile || "" : "";
   if (rec.scope === "child") {
-    const asker = (sessionsCache || []).find((s) => s.name === rec.session);
     const cwd = spec.cwd || (asker && asker.cwd ? spawnSameRoot(asker.cwd) : "");
     await openSessionModal({
-      tab: "spawn", parent: rec.session, seed, spawnRequest: rec.id,
+      tab: "spawn", parent: rec.session, parentProfile, seed, spawnRequest: rec.id,
       modes, newSeed: cwd ? { cwd } : null,
     });
     return;
   }
   await openSessionModal({
-    tab: "new", parent: rec.session, seed, newSeed: spec.cwd ? { cwd: spec.cwd } : null,
+    tab: "new", parent: rec.session, parentProfile, seed,
+    newSeed: spec.cwd ? { cwd: spec.cwd } : null,
     spawnRequest: rec.id, modes,
   });
 }

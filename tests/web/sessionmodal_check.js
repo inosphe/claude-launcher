@@ -347,7 +347,7 @@ function renderNewUsage() { state.calls.push("usage"); }
 ` + slice("clampSpawnSize") + slice("spawnSizeRecall") + slice("spawnSizeApply")
   + slice("spawnSizeRemember")
   + slice("readParentMeshes")
-  + slice("ensureOption") + slice("applySessionModalSeed")
+  + slice("ensureOption") + slice("holdOpenerProfile") + slice("applySessionModalSeed")
   + slice("applySessionModalRecall") + slice("sessionMeshNow")
   + slice("renderSessionConnect") + slice("refreshSessionConnect")
   + slice("sessionConnectFields") + slice("setSessionModalTab")
