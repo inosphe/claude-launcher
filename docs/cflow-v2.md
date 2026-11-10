@@ -2417,9 +2417,14 @@ yaml 산문에 적은 「부모가 `flow_select`로 고른다」는 ask에 `choo
 
 - **누가 부모인가**: `gate_authority`(`runtime.py`) 하나가 정한다. `driver_parent`에
   기록된 세션만 통과하고, 드라이버와 형제는 거절한다. 부모가 없는 런에서 그 호출은
-  거절되고 질문은 사람 몫으로 남는다. 이 문은 정의의 선언과 무관하게 열려 있다 —
-  `from`을 선언하지 않은 ask도 부모가 답할 수 있다(사람이 방치한 질문을 부모가
-  회수하는 것이 이 변경의 목적이다, thread th-2b312a).
+  거절되고 질문은 사람 몫으로 남는다.
+- **선언이 문을 연다** (claunch-rbn72.3). 이 문은 그 ask의 `from`이
+  `{role: parent}`를 지목할 때만 열린다(`runtime._parent_declared`). 처음 이 문을
+  놓았을 때는 반대였다 — 문은 위계이고 선언과 무관했으며, `from`을 선언하지 않은
+  ask도 부모가 답했다(사람이 방치한 질문을 부모가 회수한다는 이유, thread th-2b312a).
+  사용자가 그 암묵성을 지적으로 바꿨다: 부모의 권한은 정의에 드러나야 하고, 정의가
+  부모에게 묻지 않은 질문은 부모가 닫을 것이 아니다. 같은 회차에 `choose`의
+  `chooser`도 목록 표기를 받게 되었다(아래 「chooser의 표기」).
 - **허용 목록**: `delegate.allow`는 이 문에도 걸린다. 목록 밖 선택은 적용되지 않고
   저널 `ask_delegated_refused`(`channel: parent`)로 남은 뒤 호출자에게
   `FlowError`로 거절된다 — 질문은 그대로 사람에게 남는다(`resolution`이 바뀌지
@@ -2444,11 +2449,10 @@ yaml 산문에 적은 「부모가 `flow_select`로 고른다」는 ask에 `choo
     일어난다. 어느 쪽이 이기든 저널에는 그 손이 남는다.
 - **정의 쪽 선언**: `improv-worker-v2`의 `end-decision`·`release-decision`이
   `from: [{role: parent}]`와 `delegate: {allow: [end, new-task]}`를 선언한다. 이
-  선언이 없어도 부모의 `flow_approve`는 열려 있다 — 문은 위계이지 선언이 아니다.
-  선언이 더하는 것은 라우팅된 길이다: 질문이 부모 터미널에 타이핑되고
-  `flow_answer`로도 답할 수 있으며, 부모가 쥐고 있는 동안 레일 카드가 그 사실을
-  표시한다. 선언이 없으면 질문은 곧바로 `resolution: human`으로 서고 부모는
-  `flow_approve` 한 문으로만 답한다.
+  선언이 `flow_approve`의 부모 분기를 여는 것이다(claunch-rbn72.3): 질문이 부모
+  터미널에 타이핑되고 `flow_answer`·`flow_approve` 어느 쪽으로도 답할 수 있으며,
+  부모가 쥐고 있는 동안 레일 카드가 그 사실을 표시한다. 선언이 없으면 질문은 곧바로
+  `resolution: human`으로 서고 부모에게는 문이 없다.
 - **부모가 없는 런**: `from`이 부모뿐인 ask는 열리는 순간 사람에게 내려간다
   (`_open_ask`의 `_ask_routable`). 라우팅 패스가 채울 수 없는 그룹을 기다리며
   `resolution: routing`에 서면 그 ask는 `waiting_approval`이 아니라 사람의 카드가
@@ -2456,6 +2460,49 @@ yaml 산문에 적은 「부모가 `flow_select`로 고른다」는 ask에 `choo
   없던 때와 같은 상태다. `_gate_routable`이 라우팅된 게이트에 대해 같은 판정을 한다.
   `hold`·`self-improve`·`auto-release`는 사람 몫으로 남는다 — 보류·회고·정리는
   보존 기간과 개선 범위에 관한 결정이다.
+
+#### chooser의 표기: `[user, parent]` (claunch-rbn72.3)
+
+`choose`의 `chooser`는 이름 하나 또는 이름의 목록을 받는다. 목록 표기는 게이트의
+답하는 자를 정의에 드러내려고 생겼다 — 그전에는 `chooser: user` 게이트의 부모 문이
+엔진의 습관이었고 정의 어디에도 적혀 있지 않았다.
+
+| 표기 | 답할 수 있는 자 |
+|---|---|
+| `agent` | 드라이버 |
+| `user` | 사람 **과** 부모 (예전 그대로 — 위계의 안전판) |
+| `[user, parent]` | 위와 같다. 같은 grant를 정의에 적은 것 |
+| `[user]` | 사람만. **스칼라가 말할 수 없던 것** |
+| `[parent]` | 부모만 (드라이버가 사람을 기다리지 않고 위로 넘기는 게이트) |
+
+- 스칼라 `user`는 종전 의미를 유지한다(사용자 결정, thread th-2b312a A안). 그래야
+  저장소 밖 정의와 전역 레이어의 옛 사본이 부모 문을 잃지 않는다. 목록은 **완전한
+  진술**이다 — `[user]`가 부모를 닫으므로, 목록 표기가 처음으로 『사람만』을 말할 수
+  있게 한다.
+- 읽는 자리는 하나다: `ir.chooser_set(node)`가 정규화한 집합을 돌려주고
+  (`ir.chooser_name`은 단일 문자열 표면용), 런타임·프런트엔드·검사기·MCP·데몬이
+  전부 그것을 부른다. `node.get("chooser")`를 직접 비교하면 목록이 "user 아님"으로
+  읽혀 게이트가 조용히 닫힌다.
+- `run status`의 `choices[*]`에 `chooser`(대표 이름)와 `choosers`(정확한 집합)가 함께
+  실린다. 대시보드·시계·스레드 게이트는 `choosers`를 먼저 보고, 그 키가 없는 옛
+  페이로드는 `chooser` 문자열로 되돌아간다.
+- `agent`는 다른 이름과 함께 쓸 수 없다(드라이버가 답하는 선택은 게이트가 아니다).
+  `quiet`와 `interval`은 `agent` 단독일 때만 선언할 수 있다.
+- **`delegate`·`from`·`timeout`을 선언한 게이트는 사람 또는 부모를 지목해야 한다** —
+  `chooser: user`의 스칼라·목록 어느 쪽이든 된다.
+
+##### 이 회차가 함께 닫은 두 구멍 (claunch-rbn72.1, .2)
+
+`flow_select`(부모의 선택 문)가 게이트 ask와 같은 규칙을 쓰지 않던 자리 둘이다.
+
+| 문제 | 이전 동작 | 지금 동작 |
+|---|---|---|
+| 허용 목록 (`claunch-rbn72.1`) | `delegate.allow`는 `flow_answer`에만 걸렸다. 같은 게이트에서 목록 밖 선택지가 `flow_select`로는 그대로 적용됐다 | 두 문 모두 거절한다. `flow_select`의 거절은 저널 `select_delegated_refused`로 남고(선택지·허용 목록·`channel: parent`), 질문은 사람에게 그대로 남는다 |
+| 기한 (`claunch-rbn72.2`) | 게이트 ask가 `timeout`으로 `resolution: human`이 된 뒤에도 `flow_select`는 계속 답했다. 같은 시점 `flow_answer`는 거절했다 | 부모의 `flow_select`도 기한 뒤에는 거절한다(저널 `select_after_deadline`). 사람은 기한에 묶이지 않는다 — 기한은 라우팅 그룹의 것이다(2.11) |
+
+두 거절 모두 `_mutate`가 저장을 마친 뒤에 던진다: 안에서 던지면 저널 항목이 함께
+롤백되어 거절 기록이 사라진다. 선언이 없는 게이트(`from`도 `delegate`도 `timeout`도
+없는, 위임 이전에 쓰인 모든 게이트)는 두 검사를 그대로 통과한다.
 
 ### 2.12 동적 호출: `calls`와 `flow_call` (claunch-z17c9)
 

@@ -65,14 +65,21 @@ def _find_ask(payload: Dict[str, Any], wanted: str) -> Optional[Dict[str, Any]]:
     return by_label[0] if len(by_label) == 1 else None
 
 
+def _is_person_choice(c: Dict[str, Any]) -> bool:
+    """Whether a payload choice is a person's -- read from the set the runtime
+    now carries (``choosers``), falling back to the single string a payload
+    written before ``chooser: [user, parent]`` existed still has."""
+    return cflow_ir.CHOOSER_USER in set(c.get("choosers") or [c.get("chooser") or ""])
+
+
 def _find_choice(payload: Dict[str, Any], wanted: str) -> Optional[Dict[str, Any]]:
     for c in payload.get("choices") or []:
-        if (c.get("chooser") or "") != cflow_ir.CHOOSER_USER:
+        if not _is_person_choice(c):
             continue
         if wanted in (c.get("instance"),):
             return c
     by_label = [c for c in payload.get("choices") or []
-                if (c.get("chooser") or "") == cflow_ir.CHOOSER_USER
+                if _is_person_choice(c)
                 and wanted and wanted in (c.get("label"), c.get("node"))]
     return by_label[0] if len(by_label) == 1 else None
 

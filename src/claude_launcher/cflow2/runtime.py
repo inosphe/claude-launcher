@@ -873,8 +873,8 @@ def _en_cond(r: Run, iid: str, node: ir.Node) -> None:
 def _en_choose(r: Run, iid: str, node: ir.Node) -> None:
     r.inst[iid]["await"] = AW_CHOOSE
     r.emit("waiting", node=node.id, instance=iid, kind="choose",
-           chooser=node.get("chooser") or ir.CHOOSER_AGENT)
-    if (node.get("chooser") or ir.CHOOSER_AGENT) == ir.CHOOSER_USER:
+           chooser=ir.chooser_name(node))
+    if ir.CHOOSER_USER in ir.chooser_set(node):
         _gate_open_choice(r, iid, node)
 
 
@@ -1904,7 +1904,7 @@ def _user_gates(chart: ir.Chart, node_id: str) -> List[str]:
     with ``ask``. A delegate has no person to put them to."""
     out = []
     for n in _subtree(chart, node_id):
-        if n.type == ir.T_CHOOSE and (n.get("chooser") or ir.CHOOSER_AGENT) == ir.CHOOSER_USER:
+        if n.type == ir.T_CHOOSE and ir.CHOOSER_USER in ir.chooser_set(n):
             out.append(f"choose {n.label or n.id} (chooser: user)")
         elif n.type == ir.T_TASK and n.get("ask"):
             out.append(f"task {n.label or n.id} (ask)")
@@ -2569,7 +2569,7 @@ def _gate_waits(state: Dict[str, Any], chart: Optional[ir.Chart],
                 node = chart.node(inst["node"])
             except ir.IRError:
                 continue
-            if (node.get("chooser") or ir.CHOOSER_AGENT) == ir.CHOOSER_USER:
+            if ir.CHOOSER_USER in ir.chooser_set(node):
                 out.append(f"user choice {node.label or iid}")
     # A nested delegation run that waits on a person is the parent's wait
     # too: replacing the parent would abort it (G2).
@@ -3457,10 +3457,95 @@ NUDGE_HINT = ("The user may not be watching this terminal. The dashboard already
               "flow_nudge(message) once to put its one-line summary on that card, then wait")
 
 
+def _chooser_text(node: ir.Node) -> str:
+    """How a definition spelled its chooser, for an error a person reads: the
+    name as written, or the list (``chooser: [user, parent]``)."""
+    raw = node.get("chooser")
+    if isinstance(raw, (list, tuple)):
+        return f"chooser: [{', '.join(str(x) for x in raw)}]"
+    return f"chooser: {raw or ir.CHOOSER_AGENT}"
+
+
+def _parent_pick_checks(r: Run, iid: str, n: ir.Node, option: str,
+                        refusal: Optional[Dict[str, Any]] = None) -> None:
+    """What a parent's pick on a person's gate must pass besides the option
+    itself: the gate's ``delegate.allow`` list and its deadline.
+
+    Both are the gate's own declarations, read from the ``choose`` node
+    (``_choose_gate`` in the frontend normalises them):
+
+    * ``delegate.allow`` -- the options a delegated answerer may take. A pick
+      outside it is refused here rather than applied (claunch-rbn72.1): the
+      ask side has enforced this since claunch-vjp4y.2
+      (:func:`_delegated_refusal`), and a parent that could take any option
+      through ``flow_select`` made the list advisory on the other door.
+    * the deadline -- a gate opened as an ask expires
+      (:func:`_ask_fall` -> ``resolution: human``), but the instance stays
+      ``AW_CHOOSE`` and this door kept taking picks after it
+      (claunch-rbn72.2). A person is not bound by it (docs 2.11: the deadline
+      belongs to the routing group); the parent is the group it was given to.
+
+    A gate that declares neither -- every gate written before delegation
+    existed -- passes both checks unchanged.
+
+    A refusal is **journaled before it is raised**: ``_mutate`` rolls a
+    raise back with the rest of the write, so a refusal raised inside ``op``
+    leaves no record at all (the trap claunch-rbn72 hit with
+    ``ask_delegated_refused``). The message goes into ``refusal['why']`` and
+    the caller raises it after the run is saved."""
+    parent = driver_parent_of(r.state)
+    allow = [str(a) for a in ((n.get("gate") or {}).get("delegate") or {}).get("allow") or []]
+    if allow and str(option).casefold() not in {a.casefold() for a in allow}:
+        why = (f"option {option!r} is not one {parent or 'the parent'} may take on "
+               f"{n.label or n.id} (delegate.allow: {', '.join(allow)}); nothing was applied "
+               f"and the question stays with the person")
+        if refusal is not None:
+            r.emit("select_delegated_refused", node=n.id, instance=iid, option=option,
+                   allow=allow, channel="parent")
+            refusal["why"] = why
+            return
+        raise FlowError(why)
+    gate = _gate_open_choice_of(r, iid)
+    if not gate or not gate.get("expired"):
+        return
+    why = (f"the parent's window on {n.label or n.id} closed at "
+           f"{_iso(gate['expired'])}; the question is the person's now "
+           f"(delegate timeout). Nothing was applied")
+    if refusal is not None:
+        r.emit("select_after_deadline", node=n.id, instance=iid, option=option,
+               ask=gate.get("ask"), deadline=gate.get("expired"), channel="parent")
+        refusal["why"] = why
+        return
+    raise FlowError(why)
+
+
+def _gate_open_choice_of(r: Run, iid: str) -> Optional[Dict[str, Any]]:
+    """The gate ask of a ``choose`` instance, if the run opened one, with
+    ``expired`` set when its routing window ran out.
+
+    Two sources have to agree for a parent's pick to be late rather than
+    early: the ask record for this instance says a deadline passed and it is
+    no longer with a routed group (``resolution`` left ``routing``/``asked``).
+    An ask that routed to the parent and is still waiting there has not
+    expired -- that is the ordinary case, and ``expired`` stays ``None``."""
+    for rec in (r.state.get("asks") or {}).values():
+        g = rec.get("gate") or {}
+        if g.get("target") != GATE_CHOICE or str(g.get("instance") or "") != str(iid):
+            continue
+        if rec.get("status") != "open":
+            return None
+        if rec.get("resolution") in (RES_ROUTING, RES_ASKED):
+            return None
+        return {"ask": rec.get("id"), "resolution": rec.get("resolution"),
+                "expired": rec.get("deadline") or r.now}
+    return None
+
+
 def _select_check(r: Run, node: Optional[str], option: str, *, caller: str, who: str,
                   reason: Optional[str],
                   person: Optional[bool] = None,
-                  value: Any = None) -> Tuple[str, ir.Node, Dict[str, Any]]:
+                  value: Any = None,
+                  refusal: Optional[Dict[str, Any]] = None) -> Tuple[str, ir.Node, Dict[str, Any]]:
     """The checks every pick passes before it is taken: the caller's authority
     over a person's choice, the choice's own gate, the option and its guard,
     and the reason the choice asks for.
@@ -3482,17 +3567,25 @@ def _select_check(r: Run, node: Optional[str], option: str, *, caller: str, who:
             f"it in the hierarchy")
     iid = _find(r, node, (AW_CHOOSE,), "choice")
     n = r.node_of(iid)
-    chooser = n.get("chooser") or ir.CHOOSER_AGENT
-    if chooser == ir.CHOOSER_USER and caller not in (CALLER_USER, CALLER_PARENT):
+    parts = ir.chooser_set(n)
+    if caller != CALLER_USER and caller not in parts:
+        # Who may take this pick is the definition's statement
+        # (claunch-rbn72.3): ``user`` names the person and the parent,
+        # ``[user]`` the person alone, ``agent`` the driver alone. A person is
+        # always admitted -- they outrank every door here and may take the
+        # driver's own choice as they always could.
         parent = driver_parent_of(r.state)
         extra = (f" Its parent {parent!r} may answer it too, with "
-                 f"flow_select(scope={r.state.get('scope')!r})." if parent else "")
+                 f"flow_select(scope={r.state.get('scope')!r})."
+                 if parent and ir.CHOOSER_PARENT in parts else "")
         raise FlowError(
-            f"choice {n.label or n.id} is the user's (chooser: user). Present the "
-            f"options and your recommendation to the user; they pick with "
+            f"choice {n.label or n.id} ({_chooser_text(n)}) is not yours to answer. "
+            f"Present the options and your recommendation to the user; they pick with "
             f"'claunch cflow2 select {iid} <option>' or on the run page.{extra} "
             f"{NUDGE_HINT}"
         )
+    if caller == CALLER_PARENT:
+        _parent_pick_checks(r, iid, n, option, refusal)
     opts = {o["name"]: o for o in n.get("options") or []}
     if option not in opts:
         raise FlowError(f"no option {option!r} (options: {', '.join(opts)})")
@@ -3575,11 +3668,16 @@ def select(node: Optional[str], option: str, reason: Optional[str] = None, *,
     """
     person = caller == CALLER_USER
     who = str(by or "").strip() or caller
+    refusal: Dict[str, Any] = {}
 
     def op(r: Run) -> None:
         _require_progress(r)
         iid, n, opt = _select_check(r, node, option, caller=caller, who=who, reason=reason,
-                                    person=person, value=value)
+                                    person=person, value=value, refusal=refusal)
+        if refusal.get("why"):
+            # a parent's pick the gate's own declaration refuses: journaled by
+            # _parent_pick_checks, raised once the run is saved
+            return
         frame = r.inst[iid]["frame"]
         held = frame.get("held")
         opens = _window_opens(r, n, opt)
@@ -3608,6 +3706,8 @@ def select(node: Optional[str], option: str, reason: Optional[str] = None, *,
                      delegated=caller == CALLER_PARENT, value=value)
     out: Dict[str, Any] = {}
     _mutate(cwd, scope, now, op)
+    if refusal.get("why"):
+        raise FlowError(refusal["why"])
     payload = status(cwd=cwd, scope=scope, now=now, tick=False)
     if out.get("held"):
         h = out["held"]
@@ -6600,7 +6700,8 @@ def describe(r: Run) -> Dict[str, Any]:
             choices.append({
                 "instance": iid, "node": node.id, "label": shown_label(r.chart, node),
                 "prompt": render(node.get("prompt"), env),
-                "chooser": node.get("chooser") or ir.CHOOSER_AGENT,
+                "chooser": ir.chooser_name(node),
+                "choosers": sorted(ir.chooser_set(node)),
                 "require_reason": bool(node.get("require_reason")),
                 # What the step declared about its own notice
                 # (frontend.ASK_CRITERIA): a choice a person must take is a
@@ -6755,10 +6856,10 @@ def describe(r: Run) -> Dict[str, Any]:
     hints = []
     if tasks:
         hints.append("do each task, then flow_report(node=<instance>, outcome, value)")
-    if any((c.get("chooser") or ir.CHOOSER_AGENT) != ir.CHOOSER_USER for c in choices):
+    if any(ir.CHOOSER_AGENT in set(c.get("choosers") or [c.get("chooser")]) for c in choices):
         hints.append("pick with flow_select(node, option, reason)")
     users = [c.get("instance") for c in choices
-             if (c.get("chooser") or ir.CHOOSER_AGENT) == ir.CHOOSER_USER]
+             if ir.CHOOSER_USER in set(c.get("choosers") or [c.get("chooser")])]
     if users:
         parent = driver_parent_of(s)
         hints.append(f"{', '.join(map(str, users))}: the user's choice (chooser: user) -- "
@@ -7449,8 +7550,15 @@ def _gate_open(r: Run, target: str, *, instance: str, node_id: str, label: str,
 
 
 def _gate_open_choice(r: Run, iid: str, node: ir.Node) -> Optional[Dict[str, Any]]:
-    """A ``chooser: user`` choice stood: ask the parent too, if the choice
-    declared candidates and one of them can answer now."""
+    """A person's gate stood: ask the parent too, if the choice declared
+    candidates and one of them can answer now.
+
+    Only a gate whose chooser names the parent opens one
+    (claunch-rbn72.3): ``chooser: [user]`` is the person alone, and opening
+    a routing record for it would hand the parent a door the definition
+    closed. The scalar ``user`` names it, as it always effectively did."""
+    if ir.CHOOSER_PARENT not in ir.chooser_set(node):
+        return None
     spec = _gate_spec(r, GATE_CHOICE, node)
     if not spec or not spec["from"] or not _gate_routable(r, spec):
         return None
@@ -8026,6 +8134,16 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
                 f"answer -- {_ask_how(iid, rec)}. A run cannot approve its own ask; only "
                 f"an ask whose candidates all fell through to 'otherwise: self' is the "
                 f"driver's")
+        if parent and not _parent_declared(rec):
+            # The ask's own ``from`` says who answers it (claunch-rbn72.3). A
+            # question that never named the parent is the person's and the
+            # driver's to answer -- the parent's door on it was this
+            # function's habit, not the definition's word.
+            raise FlowError(
+                f"{rec['id']} on task {rec.get('label') or rec['node']} does not name the "
+                f"parent among its answerers (from: "
+                f"{', '.join(_cand_text(c) for c in rec.get('from') or []) or 'none'}); "
+                f"it is the person's to answer. Nothing was applied")
         if decline and decision not in (None, ASK_DECLINE):
             raise FlowError("give --decline or a decision, not both")
         choice = decision if decision is not None else (
@@ -8081,6 +8199,20 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
     payload = status(cwd=cwd, scope=scope, now=now, tick=False)
     payload["answered"] = answered
     return payload
+
+
+def _parent_declared(rec: Dict[str, Any]) -> bool:
+    """Whether the ask itself names the driving session's parent among its
+    answerers (``from: [{role: parent}]``), so the parent's answer is the
+    definition's word and not this engine's habit (claunch-rbn72.3).
+
+    ``rec['from']`` is already normalised when the ask opens
+    (:func:`_ask_spec`), so an ask stored before this change answers the same
+    way as one opened today. An ask with no ``from`` at all is the person's:
+    it never named anyone."""
+    role = PARENT_ROLE
+    return any(str((c or {}).get("role") or "").lower() == role
+               for c in rec.get("from") or [])
 
 
 def _delegated_refusal(r: Run, rec: Dict[str, Any], choice: str, *, session: str) -> bool:

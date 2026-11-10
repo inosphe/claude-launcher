@@ -6207,7 +6207,9 @@ procedures:
                               skip-gate:
                                 id: test-skip-gate
                                 choose:
-                                  chooser: user
+                                  # 부모가 자식의 표적 테스트 실행을 멈출 수 있다 —
+                                  # 오래 걸리는 실행을 상위가 거둘 자리다(claunch-rbn72.3).
+                                  chooser: [user, parent]
                                   require_reason: true
                                   # 이 문은 테스트가 도는 동안만 열려 있고 사람이 답하지
                                   # 않아도 테스트 루프가 끝나며 스스로 사라진다. 그래서

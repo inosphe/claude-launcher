@@ -133,6 +133,81 @@ CHOOSER_AGENT = "agent"
 CHOOSER_USER = "user"
 CHOOSERS = (CHOOSER_AGENT, CHOOSER_USER)
 
+#: The answerers a ``choose`` may name in ``chooser``. ``agent`` and ``user``
+#: are the two the engine has always had; ``parent`` is the driving session's
+#: parent, which the engine let answer a ``chooser: user`` gate anyway
+#: (claunch-vjp4y) without any definition saying so. Naming it makes the
+#: grant visible where it is decided (claunch-rbn72.3).
+CHOOSER_PARENT = "parent"
+CHOOSER_PARTS = (CHOOSER_AGENT, CHOOSER_USER, CHOOSER_PARENT)
+
+
+def chooser_set(node: Any) -> frozenset:
+    """The answerers a ``choose`` node names, as a set of
+    :data:`CHOOSER_PARTS` members.
+
+    ``chooser`` takes a name or a list of names (``chooser: [user, parent]``),
+    because a gate's answerers had no spelling until claunch-rbn72.3: a
+    ``chooser: user`` gate was the person's and the parent's, and the
+    parent's half was the engine's implicit habit rather than the
+    definition's word. Every reader goes through here -- a raw
+    ``node.get("chooser")`` comparison reads the list as "not user" and
+    quietly closes the gate.
+
+    The scalar spellings keep the meaning they have always had, so a
+    definition or a global-layer copy written before this change behaves
+    exactly as it did:
+
+    * ``agent`` -- the driver alone.
+    * ``user`` -- the person **and** the parent: the hierarchy's safety net
+      (user decision, thread th-2b312a option A). Writing it as
+      ``[user, parent]`` says the same thing and documents it.
+
+    The list spelling is a complete statement of who may answer, not an
+    addition to the scalar meaning: ``[user]`` is the person alone, which the
+    scalar cannot say, and ``[parent]`` is the parent alone (a gate the driver
+    hands up without waiting for a person). That is the whole point of the
+    spelling -- before it, "a person, not the parent" was unsayable.
+
+    An unknown member is dropped rather than raised here: the frontend is
+    where a definition's spelling is validated, and a loaded IR must keep
+    running a snapshot even if a part is later withdrawn."""
+    # Both a compiled ``Node`` (props behind ``.get``) and a raw mapping (a
+    # chart read back from a run file, a test's literal) are accepted; a
+    # ``Node`` is a dataclass, not a mapping, so ``isinstance(x, Mapping)``
+    # alone would read every compiled choice as ``agent``.
+    raw = node.get("chooser") if hasattr(node, "get") else None
+    if raw is None:
+        raw = CHOOSER_AGENT
+    if isinstance(raw, (list, tuple)):
+        out = {str(name or "").strip().lower() for name in raw}
+        out &= set(CHOOSER_PARTS)
+        return frozenset(out or {CHOOSER_AGENT})
+    part = str(raw or "").strip().lower()
+    if part == CHOOSER_USER:
+        # the scalar keeps its parent door (see the docstring)
+        return frozenset({CHOOSER_USER, CHOOSER_PARENT})
+    if part == CHOOSER_PARENT:
+        return frozenset({CHOOSER_PARENT})
+    return frozenset({CHOOSER_AGENT})
+
+
+def chooser_name(node: Any) -> str:
+    """One name for a ``chooser``, for the surfaces that carry a single
+    string (the run payload the dashboard, the clock and the thread gates
+    read).
+
+    ``user`` wins over ``parent`` over ``agent``: the question this string
+    answers everywhere is "may a person take it", and a gate a person may
+    take must read as theirs however else it is spelled. The exact set
+    travels beside it as ``choosers`` for a surface that needs it."""
+    parts = chooser_set(node)
+    for name in (CHOOSER_USER, CHOOSER_PARENT, CHOOSER_AGENT):
+        if name in parts:
+            return name
+    return CHOOSER_AGENT
+
+
 #: Default of the top-level ``max_visits`` (``chart.meta['max_visits']``): how
 #: many times one node may be entered over a whole run before the run holds
 #: for a person (reason ``visit_limit``), whatever loop got it there.
@@ -584,7 +659,7 @@ def is_driver_node(node: "Node") -> bool:
         props = node.props or {}
         if props.get("quiet"):
             return False
-        return props.get("chooser", CHOOSER_AGENT) != CHOOSER_USER
+        return CHOOSER_AGENT in chooser_set(props)
     return True
 
 

@@ -254,7 +254,10 @@ body:
                                 gate:
                                   id: auto-execute
                                   choose:
-                                    chooser: user
+                                    # push 승인은 사람 몫이다. 목록 표기를 써서 부모의
+                                    # 문을 닫는다 — `chooser: user`(스칼라)는 부모의 문을
+                                    # 함께 연다(claunch-rbn72.3).
+                                    chooser: [user]
                                     prompt: |
                                       push 실행 승인의 optional gate다. 고르지 않으면 5분 뒤 자격 판정
                                       (approval-check)을 거쳐 자동으로 실행한다.
@@ -285,7 +288,8 @@ body:
                 - stall-notice
                 - id: sync-stall
                   choose:
-                    chooser: user
+                    # 자율 재시도가 멈췄을 때 계속·종료는 부모가 판단할 수 있다(claunch-rbn72.3).
+                    chooser: [user, parent]
                     require_reason: true
                     prompt: |
                       자율 재시도가 멈췄다. 이유는 이슈 코멘트와 stall-notice 보고에 있다.

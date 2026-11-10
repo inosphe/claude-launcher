@@ -302,7 +302,7 @@ def end_decision(cwd: str, scope: str) -> Optional[dict]:
                 return {"version": 2, "instance": a.get("instance"),
                         "label": a.get("label") or a.get("node")}
         for c in payload.get("choices") or []:
-            if (c.get("chooser") or ir.CHOOSER_AGENT) != ir.CHOOSER_USER:
+            if ir.CHOOSER_USER not in set(c.get("choosers") or [c.get("chooser")]):
                 continue
             if END_OPTION in {o.get("name") for o in c.get("options") or []}:
                 return {"version": 2, "instance": c.get("instance"),
