@@ -15,10 +15,14 @@
                    now, are drawn; the totals are the kept points', and an
                    empty window says so (gds6-zvwm.3).
      nothing    -- an unavailable answer or one without points draws nothing.
-     panel      -- the block is the small chart plus one `detail` button
-                   (which style.css floats in the overlay's upper left); the
-                   chart itself listens to no pointer event and carries no
-                   hover title (gds6-zvwm).
+     panel      -- the block is the small chart, and that chart is the control:
+                   a click (or Enter/Space) on it opens the detail modal, it
+                   carries a pointer cursor and a hover highlight through
+                   style.css, and it still listens to no hover and carries no
+                   hover title (gds6-zvwm, gds6-zvwm.3.2).
+     caption    -- the estimate's second line abbreviates its four parts as
+                   r / cr / cw / w, in the order and with the rounding
+                   claunch-kr3wr fixed (gds6-zvwm.3.2).
      range      -- a dragged range sums the four billed parts, counts the
                    requests it stands for, marks a range of grouped points
                    approximate, and writes the sentence under the chart. */
@@ -94,9 +98,12 @@ let renders = 0;
 const renderTermTps = () => { renders++; };
 
 const ctx = {};
+/* The modal opener the panel calls — the check only records it (the modal's
+   own behaviour is termseries_browser.cjs's). */
+const detailCalls = [];
 new Function(
   "exports", "el", "document", "api", "renderTermTps", "fmtAge", "usageShort",
-  "modelPrices",
+  "modelPrices", "openTermSeriesDetail",
   '"use strict";\n' + consts + ["termSeriesRead", "termSeriesData", "termSeriesWindow", "termSeriesTotal", "termSeriesIndexAt", "termSeriesScale",
     "termSeriesTicks", "termSeriesTick", "termSeriesTickLabelY", "termSeriesPrice",
     "termSeriesCostText", "termSeriesCostParts", "termSeriesCostBox", "termSeriesChart",
@@ -121,7 +128,8 @@ exports.consts = { TERM_SERIES_LOG_BASE, TERM_SERIES_TICK_COUNT, TERM_SERIES_ZOO
   TERM_SERIES_TICK_LABEL_LIFT, TERM_SERIES_TICK_LABEL_MIN,
   TERM_SERIES_DETAIL_WIDTH, TERM_SERIES_DRAG_MIN };
 `)(ctx, node, document, api, renderTermTps,
-  (s) => `${Math.floor(s / 60)}m`, (n) => String(n), null);
+  (s) => `${Math.floor(s / 60)}m`, (n) => String(n), null,
+  (name, price) => detailCalls.push([name, price]));
 
 let failures = 0;
 function check(label, actual, expected) {
@@ -398,7 +406,7 @@ const series = (win, start = 1000) => ({
         [2, "term-series-cost",
          [["term-series-cost-total", "≈ $0.7600"],
           ["term-series-cost-parts",
-           "read $0.1000 · cached read $0.5000 · cache write $0.1000 · output $0.0600"]]]);
+           "r $0.1000 · cr $0.5000 · cw $0.1000 · w $0.0600"]]]);
   check("the split's parts add up to the total it is printed under", (() => {
     const parts = (priced.kids[1].kids[1].textContent.match(/\d+\.\d+/g) || []).map(Number);
     return Math.abs(parts.reduce((a, b) => a + b, 0) - 0.76) < 1e-9;
@@ -410,13 +418,13 @@ const series = (win, start = 1000) => ({
   check("...with the same two lines as the small one",
         pricedZoom.kids[3].kids.map((k) => k.textContent),
         ["≈ $0.7600",
-         "read $0.1000 · cached read $0.5000 · cache write $0.1000 · output $0.0600"]);
+         "r $0.1000 · cr $0.5000 · cw $0.1000 · w $0.0600"]);
   /* The Stats table's rule, reused here: cache write is named only when the
      window wrote any (claunch-60y0d.1). */
   const noWrite = ctx.chart({ ...costData, totals: { ...costData.totals, cache_write: 0 } }, false, price);
-  check("a window that wrote no cache leaves cache write out of the split",
+  check("a window that wrote no cache leaves cw out of the split",
         noWrite.kids[1].kids[1].textContent,
-        "read $0.1000 · cached read $0.5000 · output $0.0600");
+        "r $0.1000 · cr $0.5000 · w $0.0600");
   const unpriced = ctx.chart(costData, false, unknown);
   check("an unpriced model draws no caption", unpriced.kids.length, 1);
   ctx.setPrices(null);
@@ -483,19 +491,33 @@ const series = (win, start = 1000) => ({
   check("a day without a request leaves no points",
         ctx.window({ ...series("full"), points: [at(1, 25)] }, now).points, []);
 
-  // ---- The panel: the small chart and its detail button (gds6-zvwm) ----
+  // ---- The panel: the small chart is the control (gds6-zvwm.3.2) ----
   const panel = ctx.panel("s1", series("cap"), null);
-  check("the block holds the small chart and one detail button",
-        panel.kids.map((k) => k.className), ["term-series", "term-series-detail"]);
-  check("the button is the only thing in the block that says what it does",
-        [panel.kids[1].tag, panel.kids[1].textContent], ["button", "detail"]);
+  check("the block holds the small chart and nothing else",
+        panel.kids.map((k) => k.className), ["term-series"]);
+  check("no detail button is added beside it",
+        panel.kids.some((k) => k.className === "term-series-detail" || k.textContent === "detail"), false);
   check("the chart stays small in the block",
         [panel.kids[0].kids[0].attrs.width, panel.kids[0].kids[0].attrs.height], ["120", "26"]);
-  check("the chart itself has no hover handler any more",
-        Object.keys(panel.kids[0].kids[0].handlers), []);
+  check("the chart itself has no hover handler and no hover title",
+        [Object.keys(panel.kids[0].kids[0].handlers), panel.kids[0].kids[0].title], [[], ""]);
+  check("the block is a button: role, tab stop, and the click it takes",
+        [panel.kids[0].attrs.role, panel.kids[0].attrs.tabindex,
+         Object.keys(panel.kids[0].handlers).sort()], ["button", "0", ["click", "keydown"]]);
+  check("the block says what clicking it does",
+        panel.kids[0].title, "open the context chart and drag to sum a range");
+  /* A click opens the detail modal, and so do Enter and Space from the
+     keyboard — the button this replaced took both. */
+  const opened = detailCalls;
+  panel.kids[0].handlers.click({});
+  check("a click on the chart opens the detail modal", opened, [["s1", null]]);
+  const key = (k) => { opened.length = 0; panel.kids[0].handlers.keydown({ key: k }); return opened.length; };
+  check("Enter and Space open it from the keyboard, and other keys do not",
+        [key("Enter"), key(" "), key("a")], [1, 1, 0]);
   const quiet = ctx.panel("s1", { ...series("full"), points: [] }, null);
-  check("a window with no request says so in place of the plot",
-        quiet.kids.map((k) => k.className), ["term-series-empty", "term-series-detail"]);
+  check("a window with no request says so in place of the plot, and opens nothing",
+        quiet.kids.map((k) => [k.className, Object.keys(k.handlers)]),
+        [["term-series-empty", []]]);
   check("and says which window it means", quiet.kids[0].textContent,
         "no requests in the last 24 hours");
 

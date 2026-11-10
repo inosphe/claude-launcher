@@ -274,6 +274,29 @@ def _resolve_repo(explicit: Optional[str]) -> Tuple[Path, str]:
         return Path(explicit or ".").resolve(), "named" if explicit else "run cwd"
 
 
+def _branch_elsewhere(branch: str) -> Tuple[Optional[Path], str]:
+    """A known checkout whose repository has ``branch``, or ``(None, why)``.
+
+    The other half of the defect ``_resolve_repo`` documents, and the one
+    ``--landing`` hit in ``landed_check.py`` (gds6-zvwm.3.1): a run keyed at a
+    workspace root has its branch in *another* repository's worktree, so the
+    checkout this session stands in resolves fine and simply does not have the
+    branch. Measured that way this gate answered ``cannot tell: no commit
+    's6912-...'`` -- true about the tree it looked in, and useless, because the
+    branch was one repository away.
+
+    ``--repo`` still wins outright -- a caller that names a checkout is
+    answerable to that checkout, and a gate that quietly measured a different
+    repository would be worse than one that refuses. This runs only when no
+    ``--repo`` was given and the branch is not in the checkout we resolved.
+    """
+    try:
+        from claude_launcher.gates.landed_check import checkout_holding
+    except Exception:  # noqa: BLE001 - no package, nothing to ask
+        return None, "the claunch gates package is not importable"
+    return checkout_holding(branch)
+
+
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     # UTF-8, not the locale: git writes paths, subjects and diffs as UTF-8,
     # and on a Windows console the locale is cp949. Decoding with it killed
@@ -1322,6 +1345,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
     repo, repo_how = _resolve_repo(args.repo)
+    # Ask about the branch where it lives. A branch that is not in the
+    # checkout this session stands in is not a branch that does not exist --
+    # it is a branch of another repository, and the checkout we resolved
+    # cannot answer for it (gds6-zvwm.3.1). Explicit ``--repo`` is not
+    # overridden: see :func:`_branch_elsewhere`.
+    branch_elsewhere = ""
+    if (not args.repo and args.branch and args.branch != "HEAD"
+            and _resolve(repo, args.branch) is None):
+        other, why = _branch_elsewhere(args.branch)
+        branch_elsewhere = why
+        if other is not None:
+            repo, repo_how = other, why
+            branch_elsewhere = ""
 
     if args.fetch:
         target_name = args.target or _target(repo, args.branch)[0]
@@ -1332,9 +1368,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     tip = _resolve(repo, args.branch)
     if tip is None:
+        # The lookup above may have looked for this branch elsewhere and come
+        # back unable to choose; its reason is the useful half of this answer.
         print(
             f"cannot tell: no commit {args.branch!r} in {repo} "
-            f"(not a repository?)",
+            f"(not a repository?)"
+            + (f"; {branch_elsewhere}" if branch_elsewhere else ""),
             file=sys.stderr,
         )
         return CANNOT_TELL
