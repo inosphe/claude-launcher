@@ -158,7 +158,10 @@ def chooser_set(node: Any) -> frozenset:
     definition or a global-layer copy written before this change behaves
     exactly as it did:
 
-    * ``agent`` -- the driver alone.
+    * ``agent`` -- the driver. ``chooser_set`` returns ``{agent}`` for it.
+      The driver's parent may also pick through ``flow_select`` without
+      being in the set: ``runtime._select_check`` lets a parent through
+      on a gate whose set holds ``agent`` (claunch-rbn72.3.1).
     * ``user`` -- the person **and** the parent: the hierarchy's safety net
       (user decision, thread th-2b312a option A). Writing it as
       ``[user, parent]`` says the same thing and documents it.
