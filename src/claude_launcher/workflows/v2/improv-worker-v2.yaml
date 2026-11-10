@@ -5589,11 +5589,17 @@ procedures:
       ask: {type: bool, default: true, description: 실패 시 사용자에게 묻는가(거짓이면 로컬로 대체)}
       topic: {type: str, required: true, description: 사용자 질문의 topic}
       local_reason: {type: str, required: true, description: 사용자가 local을 골랐을 때 남기는 사유}
+      # 로컬로 내려온 갈래도 착지 기록에 워크트리를 남긴다(gds6-zvwm.3.3.1).
+      # 호출자가 자기 스코프의 값을 넘긴다 — 여기서 $result를 읽으면 splice된
+      # return이 호출자 스코프에서 컴파일되므로 어느 $result가 보이는지가
+      # 호출자마다 달라진다.
+      worktree: {type: "str?", description: "이 회차의 워크트리 경로(branch-setup)"}
     # status는 pr-publish·landing-status만 낸다 — 여기에 스키마로 두면 로컬로
     # 내려온 갈래도 status: null을 실어 data.landing에 빈 키가 는다.
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
-           pr_url: "str?", pr_number: "int?", at: "str?", title: "str?"}
+           pr_url: "str?", pr_number: "int?", at: "str?", title: "str?",
+           worktree: "str?"}
     body:
       id: attempts
       loop:
@@ -5622,13 +5628,15 @@ procedures:
                           - call: local-landing
                             with: {reason: "$params.local_reason"}
                           - return: ok
-                            value: {medium: local, reason: "$prev.reason", at: {expr: "now()"}}
+                            value: {medium: local, reason: "$prev.reason", at: {expr: "now()"},
+                                    worktree: "$params.worktree"}
                 - else:
                     waterfall:
                       - call: local-landing
                         with: {reason: "$prev.reason"}
                       - return: ok
-                        value: {medium: local, reason: "$prev.reason", at: {expr: "now()"}}
+                        value: {medium: local, reason: "$prev.reason", at: {expr: "now()"},
+                                worktree: "$params.worktree"}
             failed: *recover
 
   landing-medium:
@@ -5641,12 +5649,17 @@ procedures:
     # pr-publish가 open을, 착지 확인 뒤 land가 merged를 쓴다(claunch-ijkge.4.1.1).
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
-           pr_url: "str?", pr_number: "int?", at: "str?", title: "str?"}
+           pr_url: "str?", pr_number: "int?", at: "str?", title: "str?",
+           worktree: "str?"}
     body:
       id: medium-blocked
       call: pr-or-local
       with:
         local_reason: user chose local while PR was blocked
+        # 착지 기록이 회차의 워크트리를 실어 나르게 한다(gds6-zvwm.3.3.1) —
+        # 게이트가 데몬 인벤토리에서 「그 저장소의 어느 체크아웃인가」를 추측하지
+        # 않도록 branch-setup이 이미 아는 경로를 그대로 싣는다.
+        worktree: "$result['branch-setup'].value.worktree"
         topic: |
           이 회차는 PR로만 착지해야 하는데(force_pr 입력 또는 원격 편성) 지금
           PR을 만들 수 없다(사유는 근거 칸의 값). `claunch cflow2 pr-preflight`가
@@ -5667,7 +5680,8 @@ procedures:
                     remote: "$result['remote-setup'].value.remote",
                     repo: "$result['remote-setup'].value.repo",
                     base: "$result['remote-setup'].value.base",
-                    at: {expr: "now()"}}
+                    at: {expr: "now()"},
+                    worktree: "$result['branch-setup'].value.worktree"}
 
   pr-publish:
     description: >-
@@ -5681,13 +5695,16 @@ procedures:
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
            pr_url: "str?", pr_number: "int?", tip: "str?", at: "str?", title: "str?",
-           status: "str?"}
+           status: "str?", worktree: "str?"}
     body:
       id: publish-blocked
       call: pr-or-local
       with:
         ask: "$params.force_pr"
         local_reason: user chose local after pr-open failed
+        # landing은 통째로 bind되므로 이 프로시저가 워크트리를 그대로 실어
+        # 나르지 않으면 앞 단계가 실은 값이 여기서 사라진다(gds6-zvwm.3.3.1).
+        worktree: "$params.landing.worktree"
         topic: |
           force_pr 입력으로 이 회차는 PR로만 착지해야 하는데 push 또는 PR
           생성이 실패했다(명령과 출력은 근거 칸의 값). `git ls-remote`와
@@ -5707,6 +5724,7 @@ procedures:
                     tip: "$result['pr-open'].value.tip",
                     at: {expr: "now()"},
                     title: "$result['pr-open'].value.title",
+                    worktree: "$params.landing.worktree",
                     # PR이 열린 시점의 상태(claunch-ijkge.4.1.1). 이 회차가 마지막으로
                     # 아는 값이고, 착지가 확인되면 land가 landed로 덮는다. `collections.prs`
                     # 정산(reset_at: [finish])이 항목을 지운 뒤에도 PR 탭 행이 상태를
@@ -5730,7 +5748,7 @@ procedures:
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
            pr_url: "str?", pr_number: "int?", tip: "str?", at: "str?", title: "str?",
-           status: "str?", merge: "str?"}
+           status: "str?", merge: "str?", worktree: "str?"}
     body:
       - return: ok
         value: {medium: "$params.landing.medium",
@@ -5743,6 +5761,9 @@ procedures:
                 tip: "$params.landing.tip",
                 at: "$params.landing.at",
                 title: "$params.landing.title",
+                # 기록을 통째로 다시 쓰는 프로시저는 워크트리도 그대로 실어
+                # 나른다(gds6-zvwm.3.3.1) — 빠뜨리면 착지 판정 직전에 사라진다.
+                worktree: "$params.landing.worktree",
                 status: "$params.status",
                 # self-merge 회차가 만든 머지 커밋(gds6-zvwm.3.1 규격 3).
                 # landed-wait 프로브는 이 기록을 CFLOW_DATA_LANDING으로 받으므로,
@@ -5761,7 +5782,7 @@ procedures:
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
            pr_url: "str?", pr_number: "int?", tip: "str?", at: "str?", title: "str?",
-           status: "str?"}
+           status: "str?", worktree: "str?"}
     body:
       - return: ok
         value: {medium: "$params.landing.medium",
@@ -5774,6 +5795,10 @@ procedures:
                 tip: "$params.tip",
                 at: "$params.landing.at",
                 title: "$params.landing.title",
+                # landing-status와 같은 이유로 워크트리도 그대로 싣는다
+                # (gds6-zvwm.3.3.1) — tip만 바꾸는 프로시저라도 기록은 통째로
+                # 다시 쓰인다.
+                worktree: "$params.landing.worktree",
                 status: "$params.landing.status"}
 
   resolve-issue:

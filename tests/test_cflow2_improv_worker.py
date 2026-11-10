@@ -1695,7 +1695,7 @@ def test_pr_or_local_retries_then_falls_back_locally(tmp_path, monkeypatch):
     # the attempt block's return ended landing-medium; optional fields were filled
     assert _no_stamp(landing) == {"medium": "pr", "reason": "gh ok", "remote": "origin",
                                   "repo": "o/r", "base": "master", "pr_url": None,
-                                  "pr_number": None}
+                                  "pr_number": None, "worktree": None}
     # pr-publish without force_pr: a failed pr-open falls back to local, no question
     st = report("pr-open", "failed", {"reason": "push refused: stale info"})
     assert st["tasks"][0]["label"].rsplit("/", 1)[-1] == "local-landing-policy"
@@ -1730,8 +1730,14 @@ def test_pr_or_local_user_local_answer(tmp_path, monkeypatch):
 # (measured old == new at c28cb8a6 / 577b5cce); pinned here as values.
 _SETUP = {"medium": "pr", "reason": "gh ok", "remote": "origin", "repo": "o/r", "base": "master"}
 _PR = {"url": "u", "number": 7, "branch": "b", "base": "master", "tip": "t", "issues": []}
-_LANDED = {**_SETUP, "pr_url": None, "pr_number": None}
-_NONE = {"remote": None, "repo": None, "base": None, "pr_url": None, "pr_number": None}
+_LANDED = {**_SETUP, "pr_url": None, "pr_number": None, "worktree": None}
+# `worktree` is the field the record carries so a gate need not guess which
+# checkout of the repository to ask (gds6-zvwm.3.3.1). These flows have no
+# branch-setup step, so the value is null — the key is present because the
+# schema names it, which is the claunch-ijkge.4.1.1 shape: a declared optional
+# field materializes as null rather than staying absent.
+_NONE = {"remote": None, "repo": None, "base": None, "pr_url": None, "pr_number": None,
+         "worktree": None}
 MEDIUM_SCENARIOS = {
     "landing-ok": (False, [("remote-setup", "ok", _SETUP), ("pr-open", "ok", _PR)],
                    ["remote-setup", "pr-open", "after"],
@@ -1739,7 +1745,7 @@ MEDIUM_SCENARIOS = {
                     # pr-publish stamps the status it knows at that moment
                     # (claunch-ijkge.4.1.1): the PR is open, not merged yet.
                     "published": {**_SETUP, "pr_url": "u", "pr_number": 7, "tip": "t",
-                                  "status": "open"}}),
+                                  "status": "open", "worktree": None}}),
     "landing-retry-ok": (False, [("remote-setup", "blocked", {"reason": "R1"}),
                                  ("answer", "retry", None), ("remote-setup", "ok", _SETUP),
                                  ("pr-open", "failed", {"reason": "F1"})],
@@ -1765,7 +1771,7 @@ MEDIUM_SCENARIOS = {
                        ["remote-setup", "pr-open", "ask-frame", "pr-open", "after"],
                        {"landing": _LANDED,
                         "published": {**_SETUP, "pr_url": "u", "pr_number": 7,
-                                      "tip": "t", "status": "open"}}),
+                                      "tip": "t", "status": "open", "worktree": None}}),
     # a brief spelling 'Local' answers the definition's 'local' (Z2)
     "case-Local": (False, [("remote-setup", "blocked", {"reason": "R1"}),
                            ("answer", "Local", ("retry", "Local"))],
@@ -1865,6 +1871,112 @@ def test_pr_publish_records_the_status_it_knows(tmp_path, monkeypatch):
     assert data["published"]["status"] == "open"
 
 
+def test_the_landing_record_carries_the_worktree_branch_setup_named(tmp_path, monkeypatch):
+    """The landing record carries the round's worktree (gds6-zvwm.3.3.1).
+
+    Every step that binds ``landing`` rewrites the map whole, so the field has
+    to survive all of them: the medium picks it up from ``branch-setup``, the
+    PR step hands it back, and ``landing-status`` hands it back again when the
+    landing is confirmed. A gate reading the record can then ask that checkout
+    rather than guess which checkout of the repository the round used.
+    """
+    from claude_launcher.cflow2 import frontend, runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    procs = {k: doc["procedures"][k]
+             for k in ("pr-or-local", "local-landing", "landing-medium",
+                       "pr-publish", "landing-status")}
+    nodes = {k: {kk: vv for kk, vv in doc["nodes"][k].items() if kk in ("title", "prompt", "returns")}
+             for k in ("remote-setup", "pr-open", "local-landing-policy")}
+    nodes["branch-setup"] = {"prompt": "branch-setup",
+                             "returns": doc["nodes"]["branch-setup"]["returns"]}
+    nodes["after"] = {"prompt": "after"}
+    flow = {"cflow": 2, "name": "worktree-flow", "include": ["ask-common"],
+            "params": {"force_pr": {"default": False}},
+            "nodes": nodes, "procedures": procs,
+            "body": ["branch-setup",
+                     {"call": "landing-medium", "bind": "landing"},
+                     {"call": "pr-publish", "bind": "published",
+                      "with": {"landing": "$data.landing", "force_pr": "$params.force_pr"}},
+                     {"call": "landing-status", "bind": "landing",
+                      "with": {"landing": "$data.landing", "status": "merged"}},
+                     "after"]}
+    chart = frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
+                                  resolve_include=layers.resolver(str(tmp_path)))
+    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    st = runtime.start(chart, caps={}, **kw)
+
+    def report(label, outcome="ok", value=None):
+        iid = next(t["instance"] for t in st["tasks"]
+                   if t["label"].rsplit("/", 1)[-1] == label)
+        return runtime.report(iid, outcome, value, **kw)
+
+    worktree = str(tmp_path / "worktrees" / "round-5")
+    st = report("branch-setup", "ok", {"base": "master", "base_hash": "abc", "branch": "b",
+                                       "shared": False, "worktree": worktree})
+    st = report("remote-setup", "ok", _SETUP)
+    data = runtime.RunStore(str(tmp_path), "m").load_state()["data"]
+    assert data["landing"]["worktree"] == worktree
+    st = report("pr-open", "ok", _PR)
+    data = runtime.RunStore(str(tmp_path), "m").load_state()["data"]
+    assert data["published"]["worktree"] == worktree
+    assert data["landing"]["worktree"] == worktree
+    assert [t["label"] for t in st["tasks"]] == ["after"]
+    state = runtime.RunStore(str(tmp_path), "m").load_state()["data"]
+    # landing-status rewrites the record whole; the worktree survives it too
+    assert state["landing"]["worktree"] == worktree
+    assert state["landing"]["status"] == "merged"
+
+
+def test_a_local_landing_record_keeps_the_worktree_too(tmp_path, monkeypatch):
+    """The local fallback carries the worktree as well (gds6-zvwm.3.3.1).
+
+    ``pr-or-local`` hands its local answer back from the caller's scope, so
+    the path travels as a parameter rather than through ``$result`` — without
+    that, the very rounds that cannot open a PR would be the ones whose record
+    still leaves a gate guessing which checkout to ask.
+    """
+    from claude_launcher.cflow2 import frontend, runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    procs = {k: doc["procedures"][k]
+             for k in ("pr-or-local", "local-landing", "landing-medium")}
+    nodes = {k: {kk: vv for kk, vv in doc["nodes"][k].items() if kk in ("title", "prompt", "returns")}
+             for k in ("remote-setup", "local-landing-policy")}
+    nodes["branch-setup"] = {"prompt": "branch-setup",
+                             "returns": doc["nodes"]["branch-setup"]["returns"]}
+    nodes["after"] = {"prompt": "after"}
+    flow = {"cflow": 2, "name": "local-worktree-flow", "include": ["ask-common"],
+            "nodes": nodes, "procedures": procs,
+            "body": ["branch-setup",
+                     {"call": "landing-medium", "bind": "landing"},
+                     "after"]}
+    chart = frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
+                                  resolve_include=layers.resolver(str(tmp_path)))
+    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    st = runtime.start(chart, caps={}, **kw)
+
+    def report(label, outcome="ok", value=None):
+        iid = next(t["instance"] for t in st["tasks"]
+                   if t["label"].rsplit("/", 1)[-1] == label)
+        return runtime.report(iid, outcome, value, **kw)
+
+    worktree = str(tmp_path / "worktrees" / "round-5")
+    st = report("branch-setup", "ok", {"base": "master", "base_hash": "abc", "branch": "b",
+                                       "shared": False, "worktree": worktree})
+    st = report("remote-setup", "blocked", {"reason": "gh not logged in"})
+    frame = next(t for t in st["tasks"] if t["label"].rsplit("/", 1)[-1] == "ask-frame")
+    runtime.report(frame["instance"], "ok", {"brief": BRIEF}, **kw)
+    runtime.approve(None, decision="local", reason="no gh", **kw)
+    st = runtime.status(**kw)
+    assert st["tasks"][0]["label"].rsplit("/", 1)[-1] == "local-landing-policy"
+    st = report("local-landing-policy", "ok", {})
+    landing = runtime.RunStore(str(tmp_path), "m").load_state()["data"]["landing"]
+    assert landing["medium"] == "local"
+    assert landing["worktree"] == worktree
+    assert [t["label"] for t in st["tasks"]] == ["after"]
+
+
 def test_landing_status_rewrites_only_the_status(tmp_path, monkeypatch):
     """``landing-status`` is how a bound map gets one field changed: the
     landing record is bound whole by the medium and PR steps, so the only way
@@ -1896,7 +2008,7 @@ def test_landing_status_rewrites_only_the_status(tmp_path, monkeypatch):
     assert landing == {"medium": "pr", "reason": "why", "remote": "origin",
                        "repo": "o/r", "base": "master", "pr_url": "u",
                        "pr_number": 7, "tip": None, "at": None, "title": None,
-                       "status": "merged", "merge": None}
+                       "status": "merged", "merge": None, "worktree": None}
 
 
 def _step_lists(node):
