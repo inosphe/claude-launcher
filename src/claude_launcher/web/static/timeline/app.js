@@ -24,7 +24,30 @@ const AXIS_H = 26;
 const MAIN_H = 96;
 const LANE_H = 26;
 const BAND_H = 24;
-const DISPLAY_ONLY = new Set(["kill", "spawn", "restart", "plan", "wrapup"]);
+// Decisions taken in the session's own panes (plan, wrapup): the card's
+// button opens that pane in the session window. Approval requests (kill,
+// spawn, restart) are answered here since th-4c735a 2026-11-10.
+const DISPLAY_ONLY = new Set(["plan", "wrapup"]);
+// The answers an approval request offers, as the dashboard's notice cards
+// do (app.js killGate/spawnGateButtons/restart card): [value, label, note, green]
+function approvalOpts(d) {
+  const p = d.payload || {};
+  if (d.source === "kill") return [
+    ["approve", "Approve — 세션 종료", `${d.session}을 지금 끝냅니다(보드 이슈를 쥐고 있으면 정리 요청 뒤). 되돌릴 수 없습니다`, true],
+    ["reject", "Reject", "아무것도 끝내지 않고, 요청한 세션에 거절을 알립니다", false]];
+  if (d.source === "spawn") return [
+    ...(p.kind === "resume"
+      ? [["approve", "Resume", "세션을 자기 대화로 지금 다시 띄웁니다", true],
+         ["spawn", "New session", "종료된 채 두고 대체 명세로 새 세션을 만듭니다", false]]
+      : [["approve", "Approve — 생성", p.scope === "child" ? `${d.session}의 자식 세션을 요청대로 지금 만듭니다` : "최상위 세션을 요청대로 지금 만듭니다", true]]),
+    ["reject", "Reject", "아무것도 만들지 않습니다", false],
+    ["extend", "+5분", "결정이 아닙니다: 마감을 5분 늦추고 요청은 열린 채 남습니다", false]];
+  if (d.source === "restart") return [
+    ["approve", "Approve — 데몬 재기동", "데몬과 모든 터미널이 재기동됩니다. 이 페이지도 잠시 끊깁니다", true],
+    ["reject", "Reject", "재기동하지 않습니다. 요청한 세션은 계속 진행합니다", false],
+    ["extend", "+5분", "결정이 아닙니다: 마감을 늦춥니다", false]];
+  return [];
+}
 const SOURCE_LABEL = {
   gate: "cflow 게이트", qa: "QA 질문", ask: "thread 질문", kill: "kill 승인 요청",
   spawn: "spawn 승인 요청", restart: "데몬 재기동 승인", plan: "plan 결정", wrapup: "wrapup 검토",
@@ -600,20 +623,32 @@ function selectCursor() {
   render();
 }
 
-/* ←/→ (j/k) step through every waiting decision on the main line in time
-   order; Shift+←/→ (J/K) step only through tiers 0 and 1, skipping the
-   deferrable ones (th-4c735a 2026-11-10). */
-function moveCursor(delta, urgentOnly = false) {
-  const n = st.layout.open.length;
+/* Arrow keys (th-4c735a 2026-11-10 11:20):
+   ←/→ (j/k)        every decision on the main line in time order, the
+                    answered and closed ones included;
+   Shift+←/→ (J/K)  only the ones waiting for an answer, every tier (0-2).
+   Both start from the selected item, so switching between them does not
+   jump back to where the other one left off. */
+function moveCursor(delta, openOnly = false) {
+  const list = openOnly ? st.layout.open : st.layout.decisions;
+  const n = list.length;
   if (!n) return;
-  if (urgentOnly) {
-    for (let i = 1; i <= n; i++) {
-      const j = (((st.cursorIdx + delta * i) % n) + n) % n;
-      if (st.layout.open[j].tier <= 1) { st.cursorIdx = j; break; }
-      if (i === n) return; // none in tiers 0-1
-    }
-  } else st.cursorIdx = (st.cursorIdx + delta + n) % n;
-  selectCursor();
+  let i = list.findIndex((d) => d.key === st.selected);
+  if (i < 0) {
+    // the selection is not in this list (a closed item, an event, a lane):
+    // the next one in time from it, or the first
+    const cur = st.layout.decisions.find((d) => d.key === st.selected) || st.view.events.find((e) => e.key === st.selected);
+    if (!cur) i = delta > 0 ? -1 : n;
+    // i is placed so that i + delta lands on the next (or previous) one in time
+    else i = delta > 0 ? list.filter((d) => d.t <= cur.t).length - 1 : list.filter((d) => d.t < cur.t).length;
+  }
+  const d = list[((i + delta) % n + n) % n];
+  const oi = st.layout.open.findIndex((x) => x.key === d.key);
+  if (oi >= 0) st.cursorIdx = oi;
+  st.selected = d.key;
+  st.selectedLane = d.lane;
+  renderPanel();
+  render();
   revealSelected();
 }
 
@@ -702,7 +737,8 @@ function renderPanel() {
   };
   const n = st.layout.open.length;
   const cur = st.layout.open.findIndex((d) => d.key === st.selected);
-  $("#cursor-pos").textContent = n ? (cur >= 0 ? `대기 결정 ${cur + 1} / ${n}` : `대기 ${n}건 · 선택한 항목은 대기 아님`) : "대기 결정 없음";
+  const all = st.layout.decisions.findIndex((x) => x.key === st.selected);
+  $("#cursor-pos").textContent = n ? (cur >= 0 ? `대기 결정 ${cur + 1} / ${n}` : all >= 0 ? `결정 ${all + 1} / ${st.layout.decisions.length} · 대기 ${n}건` : `대기 ${n}건 · 선택한 항목은 대기 아님`) : "대기 결정 없음";
   const d = st.layout.decisions.find((x) => x.key === st.selected);
   if (d) { paint(() => decisionCard(d), () => wireDecision(d), () => { loadFeed(d.session); loadContext(d.session); if (threadRef(d)) loadThreadCtx(d); else loadBody(d); }); return; }
   const ev = st.view.events.find((x) => x.key === st.selected);
@@ -724,8 +760,16 @@ function decisionCard(d) {
   const p = d.payload || {};
   let actions = "";
   if (d.state === "open" && DISPLAY_ONLY.has(d.source)) {
-    actions = `<div class="section"><h3>처리</h3><p class="note">타임라인에서는 이 종류의 결정을 표시만 합니다(되돌리기 어려운 명령, claunch-al7b9.2). 대시보드에서 처리하세요.</p>
-      <a href="${esc(st.view.dashboard)}" target="_blank" rel="noopener">claunch 대시보드 열기 ↗</a> <span class="note">세션 ${esc(d.session)}</span></div>`;
+    const f = panelFocus(d);
+    actions = `<div class="section"><h3>처리</h3><p class="note">${d.source === "plan" ? "계획 미결 항목" : "wrapup 검토"}은 세션의 ${PANEL_LABEL[d.source]}에서 처리합니다. 아래 버튼이 그 패널을 창으로 엽니다.</p>
+      <div class="opts">${f ? `<button class="opt go win-btn win-panel" data-win="${esc(d.session)}" data-focus="${esc(JSON.stringify(f))}">${PANEL_LABEL[f.pane]} 열기<span class="od">세션 ${esc(d.session)}의 ${PANEL_LABEL[f.pane]}을 크게 엽니다 (o)</span></button>` : ""}</div></div>`;
+  } else if (d.state === "open" && approvalOpts(d).length) {
+    const p = d.payload || {};
+    const who = d.source === "kill" ? `요청: ${p.requester || "?"} → 대상: ${d.session}${p.target_role ? ` (${p.target_role})` : ""}`
+      : d.source === "spawn" ? `요청: ${d.session}${p.spec && (p.spec.name || p.spec.handle) ? ` → ${p.spec.name || p.spec.handle}` : ""}${p.spec && p.spec.workflow ? ` · ${p.spec.workflow}` : ""}`
+      : `요청: ${d.session}`;
+    actions = `<div class="section"><h3>응답 (${esc(SOURCE_LABEL[d.source] || d.source)})</h3><p class="note">${esc(who)}${p.deadline ? ` · 마감 ${esc(fmtTime(Date.parse(p.deadline), true))}` : " · 마감 없음"}</p>
+      <div class="opts">${approvalOpts(d).map(([v, label, note, go]) => `<button class="opt${go ? " go" : ""}" data-appr="${esc(v)}" data-label="${esc(label)}">${esc(label)}<span class="od">${esc(note)}</span></button>`).join("")}</div><div id="confirm"></div></div>`;
   } else if (d.state === "open" && d.source === "gate") {
     const card = p.card || {};
     const kind = card.kind || p.gate_kind;
@@ -740,7 +784,7 @@ function decisionCard(d) {
     else if (kind === "move") opts = [{ v: "approve", d: `이동 승인: ${card.label || ""}`, go: true }, { v: "deny", d: "거절" }];
     actions = opts.length ? `<div class="section"><h3>응답 (${esc(kind)})</h3><div class="opts">${opts.map((o) => `<button class="opt${o.go ? " go" : ""}${o.rec ? " rec" : ""}" data-opt="${esc(o.v)}">${esc(o.v)}<span class="od">${esc(o.d)}</span></button>`).join("")}</div>
       <div class="section"><h3>이유 (선택, reframe는 필수)</h3><textarea id="reason"></textarea></div><div id="confirm"></div></div>`
-      : `<div class="section"><p class="note">'${esc(kind)}' 게이트는 여기서 답할 수 없습니다. 대시보드의 run 페이지를 여세요.</p><a href="${esc(st.view.dashboard)}" target="_blank" rel="noopener">대시보드 ↗</a></div>`;
+      : `<div class="section"><h3>처리</h3><p class="note">'${esc(kind)}' 게이트는 세션의 run 패널에서 답합니다.</p><div class="opts">${panelFocus(d) ? `<button class="opt go win-btn win-panel" data-win="${esc(d.session)}" data-focus="${esc(JSON.stringify(panelFocus(d)))}">run 패널 열기<span class="od">세션 ${esc(d.session)}의 run 패널을 크게 엽니다 (o)</span></button>` : `<a href="${esc(st.view.dashboard)}" target="_blank" rel="noopener">대시보드 ↗</a>`}</div></div>`;
   } else if (d.state === "open" && d.source === "qa") {
     const opts = (p.options || []).map((o) => o.label);
     if (p.rediscuss && p.rediscuss.label) opts.push(p.rediscuss.label);
@@ -983,6 +1027,11 @@ function wireDecision(d) {
     if (s) s.onclick = () => confirmBox("#confirm", `대상: 세션 ${d.session} · ${p.thread_title || p.thread} 질문\n답변: ${reason()}`,
       async () => ({ ...(await sendCmd("ask.answer", { key: d.key, text: reason() })), decision: d.key }));
   }
+  if (approvalOpts(d).length) document.querySelectorAll(".opt[data-appr]").forEach((b) => b.onclick = () => {
+    const v = b.dataset.appr;
+    confirmBox("#confirm", `대상: ${d.title}\n응답: ${b.dataset.label}`,
+      async () => ({ ...(await sendCmd(`${d.source}.answer`, { key: d.key, decision: v })), decision: d.key }));
+  });
   if (d.source === "thread") {
     const a = $("#send-ack");
     if (a) a.onclick = async () => {
@@ -1135,8 +1184,9 @@ svg.addEventListener("wheel", (e) => { st.glideTok = (st.glideTok || 0) + 1;
   render();
 }, { passive: false });
 
-$("#prev").onclick = () => moveCursor(-1);
-$("#next").onclick = () => moveCursor(1);
+// the ◀ ▶ buttons are the waiting-decision walk (Shift+←/→)
+$("#prev").onclick = () => moveCursor(-1, true);
+$("#next").onclick = () => moveCursor(1, true);
 $("#chip-open").onclick = () => { st.cursorIdx = 0; selectCursor(); revealSelected(); };
 $("#fit").onclick = () => { fitWindow(); render(); };
 $("#hours").onchange = (e) => { st.hours = Number(e.target.value); load(true); };
