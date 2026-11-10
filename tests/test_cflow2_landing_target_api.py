@@ -203,3 +203,36 @@ def test_the_probe_and_the_trigger_read_the_same_directories(home, monkeypatch):
             await client.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("relation", ["stacked", "independent"])
+def test_the_router_reads_mesh_membership_by_session_name(home, monkeypatch, relation):
+    """``scope`` is the run's slot (``s7051@main``) but mesh membership is
+    keyed by session name, as ``push_landing`` passes it. A probe that handed
+    the slot to the Router asked ``meshes_for_session('s7051@main')``, got no
+    mesh, and reported "this session is in no mesh"."""
+    from claude_launcher.daemon.api import _landing_target
+
+    _patch_holders(monkeypatch)
+    asked: list = []
+
+    class FakeMesh:
+        def meshes_for_session(self, name):
+            asked.append(name)
+            return [{"mesh": "m"}] if name == "s7051" else []
+
+        def get(self, name):
+            raise AssertionError("no leader lookup needed: membership is what is pinned")
+
+    async def run():
+        mgr = _manager()
+        try:
+            return await asyncio.to_thread(
+                _landing_target, mgr, FakeMesh(), ["/repo"], "/repo",
+                "s7051@main", relation)
+        finally:
+            await mgr.shutdown_all()
+
+    doc = asyncio.run(run())
+    assert asked and set(asked) == {"s7051"}, asked
+    assert "no mesh" not in doc["why"], doc["why"]
