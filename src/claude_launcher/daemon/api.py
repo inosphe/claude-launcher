@@ -8278,8 +8278,12 @@ def _landing_target(manager: Any, mesh: Any, cwds: Sequence[str], cwd: str,
                        f"'independent' -- no push would be filed for it",
                 "passed": [], "refused": []}
     router = Router(manager, mesh, cflow2_triggers.landing_holders(manager, cwds))
-    found = (router.independent(cwd, scope) if relation == "independent"
-             else router.stacked(cwd, scope))
+    # ``scope`` is the run's slot (``s7051@main``); the Router reads mesh
+    # membership by session name, as ``push_landing`` passes it, so a slot
+    # name would find no mesh ("this session is in no mesh").
+    session = cflow2_store.session_of(cflow2_store.normalize_scope(scope))
+    found = (router.independent(cwd, session) if relation == "independent"
+             else router.stacked(cwd, session))
     holder = found.holder
     return {
         "owner": found.owner,
