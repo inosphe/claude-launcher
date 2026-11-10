@@ -72,7 +72,7 @@ async function tryStoredLogin() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token }),
   });
-  if (resp.ok) return true;
+  if (resp.ok) { rememberLoginAt(Date.now()); return true; }
   if (resp.status === 401) localStorage.removeItem(TOKEN_KEY); // rotated
   return false;
 }
@@ -1675,6 +1675,89 @@ function showAuth() {
   const opening = overlay.classList.contains("hidden");
   overlay.classList.remove("hidden");
   if (opening) $("auth-token").focus();
+  authExpiryRender();
+}
+
+/* How long a login lasts, on the login screen itself (claunch-vagw7).
+   The daemon's answer is /api/health's `login` block -- that probe needs no
+   credential, which is the state this overlay is shown in. `days` 0 means a
+   login never expires; a positive number is the lifetime the daemon enforces
+   (cookie Max-Age and server-side check alike). The line also names when
+   this browser's own login ends, which needs nothing from the daemon: the
+   page remembers when it signed in (LOGIN_AT_KEY), and the rule says how
+   long from there. */
+const LOGIN_AT_KEY = `claunch_login_at:${BASE}`;
+let loginRule = null;
+
+function storedLoginAt() {
+  try {
+    const at = Number(localStorage.getItem(LOGIN_AT_KEY));
+    return Number.isFinite(at) && at > 0 ? at : 0;
+  } catch { return 0; }
+}
+
+function rememberLoginAt(at) {
+  try {
+    if (at) localStorage.setItem(LOGIN_AT_KEY, String(at));
+    else localStorage.removeItem(LOGIN_AT_KEY);
+  } catch { /* storage blocked: the countdown just does not show */ }
+}
+
+function loginDaysText(days) {
+  const n = Number(days);
+  if (!(n > 0)) return "";
+  if (n === 1) return "1 day";
+  return `${n} days`;
+}
+
+/* The line under the token box, from a policy answer and the moment this
+   browser last signed in (0 when it does not know). Pure so the harness can
+   call it with any pair. */
+function loginExpiryText(rule, loginAt) {
+  if (!rule) return "";
+  const days = Number(rule.days);
+  if (!(days > 0)) {
+    return "Logins do not expire. This browser stays signed in until the " +
+      "daemon restarts (logins live in its memory) or the token is rotated.";
+  }
+  const lifetime = `Logins last ${loginDaysText(days)}.`;
+  const at = Number(loginAt) || 0;
+  if (!at) return `${lifetime} You will paste the token again after that.`;
+  const ends = at + days * 86400000;
+  const left = ends - Date.now();
+  if (left <= 0) {
+    return `${lifetime} This browser's login has expired; sign in again.`;
+  }
+  const when = new Date(ends).toLocaleString();
+  return `${lifetime} This browser signed in ` +
+    `${loginElapsedText(Date.now() - at)} ago and will ask for the token ${when}.`;
+}
+
+/* A coarse "how long ago": minutes, hours or days, one unit. */
+function loginElapsedText(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return "less than a minute";
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} minute${m === 1 ? "" : "s"}`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `${h} hour${h === 1 ? "" : "s"}`;
+  const d = Math.round(h / 24);
+  return `${d} days`;
+}
+
+async function authExpiryRender() {
+  const box = $("auth-expiry");
+  if (!box) return;
+  if (!loginRule) {
+    try {
+      const resp = await fetch(url("/api/health"), { cache: "no-store" });
+      const live = await resp.json();
+      if (live && live.login) loginRule = live.login;
+    } catch { /* the daemon is not answering: keep whatever the line said */ }
+  }
+  const text = loginExpiryText(loginRule, storedLoginAt());
+  if (text && box.textContent !== text) box.textContent = text;
+  box.classList.toggle("hidden", !text);
 }
 
 $("auth-submit").addEventListener("click", doAuth);
@@ -1695,6 +1778,11 @@ async function doAuth() {
     return;
   }
   localStorage.setItem(TOKEN_KEY, token); // survive daemon restarts
+  rememberLoginAt(Date.now());
+  // The answer carries the rule this login was minted under; the Settings
+  // page may have changed it while this page was open.
+  const data = await resp.json().catch(() => ({}));
+  if (data && data.login) loginRule = data.login;
   $("auth-error").classList.add("hidden");
   $("auth-overlay").classList.add("hidden");
   $("auth-token").value = "";
@@ -32699,6 +32787,7 @@ function openSettings(section) {
   refreshPtyHostSetting();
   refreshTestOutputDir();
   refreshDelegateSetting();
+  refreshLoginLifetime();
   refreshSweepBatchSetting();
   refreshKeySwitchSetting();
   refreshWebdebugSetting();
@@ -40331,6 +40420,7 @@ function renderWorkspaces() {
   view.appendChild(ptyHostSettingCard());
   view.appendChild(testOutputDirCard());
   view.appendChild(delegateSettingCard());
+  view.appendChild(loginLifetimeCard());
   view.appendChild(sweepBatchSettingCard());
   view.appendChild(keySwitchSettingCard());
   view.appendChild(webdebugSettingCard());
@@ -43126,6 +43216,119 @@ function delegateSettingCard() {
   const model = el("label", "delegate-field", " Model preset ");
   model.appendChild(delegateSelect("delegate-model", "model", st.model, st.presets, st.defaults.model));
   card.append(profile, model);
+  return card;
+}
+
+/* Browser login lifetime (claunch-vagw7) -- daemon.web_login_lifetime_days,
+   read and written with GET/PUT /api/login-lifetime. The daemon reads it
+   LIVE, at each login (for the cookie's Max-Age) and at each request (for
+   the server-side check), so a saved value applies without a restart. The
+   same answer shows on the login screen, read from /api/health. */
+let loginLifetimeSetting = {
+  days: 0, default: 0, choices: [0, 1, 7, 30, 90], loaded: false,
+  error: "", busy: false,
+};
+
+function takeLoginLifetimeSetting(data) {
+  Object.assign(loginLifetimeSetting, {
+    days: Number(data.days) || 0,
+    default: Number(data.default) || 0,
+    choices: Array.isArray(data.choices) && data.choices.length
+      ? data.choices.map(Number) : loginLifetimeSetting.choices,
+    loaded: true, error: "",
+  });
+}
+
+async function refreshLoginLifetime() {
+  try {
+    const resp = await api("/api/login-lifetime");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeLoginLifetimeSetting(data);
+    // The login screen keeps the rule it read; this page just learned it,
+    // so the next time the overlay opens it shows the current one (the GET
+    // answer carries the same policy /api/health would).
+    loginRule = data.policy || loginRule;
+  } catch (err) {
+    loginLifetimeSetting.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function saveLoginLifetime(days) {
+  loginLifetimeSetting.busy = true;
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/login-lifetime", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ days }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeLoginLifetimeSetting(data);
+    loginRule = data.policy || null;
+  } catch (err) {
+    loginLifetimeSetting.error = String(err);
+  }
+  loginLifetimeSetting.busy = false;
+  renderWorkspaces();
+}
+
+/* One option's text for a day count; 0 is the never-expires answer. */
+function loginLifetimeLabel(days) {
+  const n = Number(days);
+  if (!(n > 0)) return "never expires";
+  return n === 1 ? "1 day" : `${n} days`;
+}
+
+function loginLifetimeCard() {
+  const st = loginLifetimeSetting;
+  const card = el("section", "ws-add login-lifetime-settings");
+  card.appendChild(el("h3", null, "Browser login lifetime"));
+  card.appendChild(el("p", "wf-note",
+    "How long a token login to this dashboard lasts. The daemon puts the " +
+    "same lifetime on the login cookie and checks it on every request, so a " +
+    "daemon that stays up for weeks stops honouring a login it handed out " +
+    "weeks ago. A login never survives a daemon restart (logins live in its " +
+    "memory), whatever this says. Same setting as " +
+    "daemon.web_login_lifetime_days in ~/.claude-launcher/.claunch.yaml; a " +
+    "saved value applies from the next login, no restart needed."));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", "reading…"));
+    return card;
+  }
+  const row = el("div", "sweep-batch-row");
+  const select = document.createElement("select");
+  select.id = "login-lifetime-days";
+  select.disabled = st.busy;
+  for (const days of st.choices) {
+    const opt = document.createElement("option");
+    opt.value = String(days);
+    opt.textContent = loginLifetimeLabel(days);
+    select.appendChild(opt);
+  }
+  select.value = String(st.days);
+  select.addEventListener("change", () => saveLoginLifetime(Number(select.value)));
+  const reset = el("button", "wf-btn clear", "Reset");
+  reset.type = "button";
+  reset.disabled = st.busy || st.days === st.default;
+  reset.title = `back to the default, ${loginLifetimeLabel(st.default)}`;
+  reset.addEventListener("click", () => saveLoginLifetime(st.default));
+  const head = el("label", "sweep-batch-label", "Login lasts ");
+  head.append(select, reset);
+  row.appendChild(head);
+  row.appendChild(el("p", "wf-note",
+    st.days > 0
+      ? `A login now ends ${loginDaysText(st.days)} after it is made, and this ` +
+        "browser shows that count on the login screen. Logins already made " +
+        "end once they are older than this value."
+      : "Logins do not expire. This is the behaviour the daemon always had: " +
+        "the cookie lives as long as the browser session, and a daemon " +
+        "restart ends every login. Pick a period to make the browser ask for " +
+        "the token again after it."));
+  card.appendChild(row);
   return card;
 }
 
