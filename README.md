@@ -5652,9 +5652,13 @@ per host name, so open both pages under the same name.
   positive number of days puts that `Max-Age` on the cookie and makes the
   daemon refuse a login older than that on every request — a daemon that
   stays up for weeks stops honouring a login it handed out weeks ago. The
-  value is read live, so it applies from the next login with no restart. The
+  value is read live, so it applies from the next login with no restart.
+  Lowering it also ends a login already handed out: the age is compared
+  against the current setting on every request, so a shorter lifetime expires
+  existing logins once they are older than it. The
   login screen states the rule in force (read from `/api/health`, which needs
-  no credential).
+  no credential, and read again each time the screen opens, so a lifetime
+  changed in another tab is not shown stale).
 - **Binding** defaults to `127.0.0.1`. For LAN/phone access:
   `claunch daemon config host 0.0.0.0` then `claunch daemon restart` (the
   token is then the only barrier — prefer a TLS reverse proxy on hostile

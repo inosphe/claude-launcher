@@ -13,10 +13,14 @@
        a negative time left;
      - authExpiryRender reads the rule from /api/health (the unauthenticated
        probe), writes it under the token box, and hides the line when the
-       daemon answers with no rule at all;
+       daemon answers with no rule at all; it reads the rule again on every
+       render (a lifetime changed in another tab is not stale here) and keeps
+       the last value when a read fails;
      - the Settings card's select offers exactly the choices the daemon
        offers (0 = never expires, then the periods), shows the saved value, a
        change PUTs {days}, and Reset sends the built-in default;
+     - the card's note says that lowering the lifetime also ends logins
+       already handed out (claunch-vagw7.1);
      - style.css keeps the card's own class and its narrow-media rule, so it
        does not inherit another card's layout. */
 const fs = require("node:fs");
@@ -135,9 +139,37 @@ function build(opts = {}) {
     const box = elements["auth-expiry"];
     assert.match(box.textContent, /last 30 days/);
     assert.equal(box.classList.contains("hidden"), false, "a rule is shown");
-    // A second render reuses the answer instead of probing again.
+  }
+
+  /* ---- each render reads the rule again (claunch-vagw7.1) ------------ */
+  /* The login screen has no polling behind it. Reading the rule once and
+     keeping it meant a lifetime changed in another tab stayed stale here
+     until the page was reloaded. */
+  {
+    const { w, calls, elements } = build({
+      health: [{ status: 200, body: { login: { days: 30, max_age: 2592000 } } },
+               { status: 200, body: { login: { days: 1, max_age: 86400 } } }],
+    });
     await w.authExpiryRender();
-    assert.equal(calls.length, 1, "the rule is read once");
+    assert.match(elements["auth-expiry"].textContent, /last 30 days/);
+    await w.authExpiryRender();
+    assert.equal(calls.length, 2, "the second render probes /api/health again");
+    assert.match(elements["auth-expiry"].textContent, /last 1 day/,
+                 "the line follows the rule the daemon now reports");
+  }
+
+  /* ---- a failed read keeps the rule the page already showed ---------- */
+  {
+    const { w, calls, elements } = build({
+      health: [{ status: 200, body: { login: { days: 30, max_age: 2592000 } } },
+               { status: 500, body: {} }],
+    });
+    await w.authExpiryRender();
+    await w.authExpiryRender();
+    assert.equal(calls.length, 2, "the retry really went out");
+    assert.match(elements["auth-expiry"].textContent, /last 30 days/,
+                 "an unresponsive daemon does not blank the line");
+    assert.equal(elements["auth-expiry"].classList.contains("hidden"), false);
   }
 
   {
@@ -170,6 +202,13 @@ function build(opts = {}) {
                      ["never expires", "1 day", "7 days", "30 days", "90 days"]);
     assert.equal(select.value, "7", "the saved value is chosen");
     assert.equal(w.loginLifetimeLabel(0), "never expires");
+    // The card's note says what lowering the value does to live logins
+    // (claunch-vagw7.1): the daemon measures every request against the
+    // setting, so a shorter lifetime also ends logins already handed out.
+    const note = card.children.find((c) => c.cls === "wf-note");
+    assert.ok(note, "the card carries its note");
+    assert.match(note.text, /lowering it also ends/i);
+    assert.match(note.text, /already handed out/i);
   }
 
   /* ---- a change PUTs the day count; Reset sends the default ---------- */

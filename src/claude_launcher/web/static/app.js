@@ -1748,13 +1748,15 @@ function loginElapsedText(ms) {
 async function authExpiryRender() {
   const box = $("auth-expiry");
   if (!box) return;
-  if (!loginRule) {
-    try {
-      const resp = await fetch(url("/api/health"), { cache: "no-store" });
-      const live = await resp.json();
-      if (live && live.login) loginRule = live.login;
-    } catch { /* the daemon is not answering: keep whatever the line said */ }
-  }
+  // Read the rule every time the overlay opens. This page has no polling
+  // behind the login screen, so a lifetime changed in another tab would
+  // otherwise stay stale here until a reload. A failed read keeps the last
+  // value we saw, so an unresponsive daemon cannot blank the line.
+  try {
+    const resp = await fetch(url("/api/health"), { cache: "no-store" });
+    const live = await resp.json();
+    if (live && live.login) loginRule = live.login;
+  } catch { /* the daemon is not answering: keep whatever the line said */ }
   const text = loginExpiryText(loginRule, storedLoginAt());
   if (text && box.textContent !== text) box.textContent = text;
   box.classList.toggle("hidden", !text);
@@ -43321,7 +43323,9 @@ function loginLifetimeCard() {
     "weeks ago. A login never survives a daemon restart (logins live in its " +
     "memory), whatever this says. Same setting as " +
     "daemon.web_login_lifetime_days in ~/.claude-launcher/.claunch.yaml; a " +
-    "saved value applies from the next login, no restart needed."));
+    "saved value applies from the next login, no restart needed. The " +
+    "lifetime is measured again on every request, so lowering it also ends " +
+    "logins already handed out once their age passes the new value."));
   if (st.error) card.appendChild(el("p", "error", st.error));
   if (!st.loaded) {
     card.appendChild(el("p", "wf-note", "reading…"));
