@@ -11848,12 +11848,16 @@ a.category-ref:hover { text-decoration: underline; }
 
 /* The token timeline at the foot of the overlay (claunch-0af4e): stacked
    running totals of cached input, write and input, compactions as dashed red
-   marks and profile swaps as solid cyan ones with a diamond head. The overlay
-   takes no pointer events; the block's `detail` button does, and the chart
-   itself does not — it never grows on a hover, and the grown chart with its
-   range selection is the modal that button opens (gds6-zvwm). */
+   marks and profile swaps as solid cyan ones with a diamond head, all of the
+   last 24 hours. The overlay takes no pointer events; the block's `detail`
+   button does, and the chart itself does not — it never grows on a hover, and
+   the grown chart with its range selection is the modal that button opens
+   (gds6-zvwm). The chart is right-aligned with the lines above it, and the
+   button floats in the empty upper left of the overlay, which keeps a gutter
+   for it, instead of sitting on the block's line (gds6-zvwm.3). */
+#term-tps-overlay:has(> .term-series-block) { padding-left: 44px; }
 #term-tps-overlay .term-series-block {
-  display: flex; flex-direction: column; align-items: flex-end; gap: 2px;
+  display: flex; justify-content: flex-end;
   margin-top: 2px; padding-top: 3px;
   border-top: 1px solid rgba(139, 148, 158, 0.28);
 }
@@ -11861,16 +11865,20 @@ a.category-ref:hover { text-decoration: underline; }
   pointer-events: none; cursor: default;
   display: flex; flex-direction: column; align-items: stretch; gap: 2px;
 }
+#term-tps-overlay .term-series-empty {
+  font-size: 10px; line-height: 14px; color: #8b949e; white-space: nowrap;
+}
 #term-tps-overlay .term-series-detail {
+  position: absolute; left: 5px; top: 4px;
   pointer-events: auto; cursor: pointer;
-  font: inherit; font-size: 10px; line-height: 14px;
-  color: #c9d1d9; background: rgba(139, 148, 158, 0.16);
-  border: 1px solid rgba(139, 148, 158, 0.44); border-radius: 4px;
-  padding: 0 6px;
+  font: inherit; font-size: 11px; line-height: 16px; font-weight: 600;
+  color: #e6edf3; background: rgba(88, 166, 255, 0.18);
+  border: 1px solid rgba(88, 166, 255, 0.55); border-radius: 4px;
+  padding: 0 7px;
 }
 #term-tps-overlay .term-series-detail:hover,
 #term-tps-overlay .term-series-detail:focus-visible {
-  color: #e6edf3; border-color: #58a6ff; background: rgba(88, 166, 255, 0.18);
+  color: #ffffff; border-color: #58a6ff; background: rgba(88, 166, 255, 0.34);
 }
 #term-tps-overlay .term-series-chart { display: block; overflow: visible; }
 #term-tps-overlay .term-series-line { fill: none; stroke-width: 1; stroke-linejoin: round; }
@@ -11927,7 +11935,11 @@ a.category-ref:hover { text-decoration: underline; }
    chart classes are repeated here because the overlay-scoped rules above do
    not reach into the modal. */
 .term-series-modal { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.term-series-modal-chart { overflow-x: auto; }
+/* No horizontal scrollbar: the chart is drawn at the dialog's own width
+   (openTermSeriesDetail measures the holder), so nothing here needs to
+   scroll (gds6-zvwm.3). `min-width: 0` lets the column shrink in the first
+   place. */
+.term-series-modal-chart { min-width: 0; }
 .term-series-modal .term-series { display: flex; flex-direction: column; align-items: stretch; gap: 2px; }
 .term-series-modal .term-series-chart {
   display: block; overflow: visible; user-select: none; touch-action: none; cursor: crosshair;

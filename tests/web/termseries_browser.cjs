@@ -56,7 +56,8 @@ body { margin: 0; background: #000; }
 #terminal { height: 100%; flex: none; }
 #modal-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, .6); }
 #modal-overlay.hidden { display: none; }
-#modal-overlay .modal { width: 560px; margin: 40px auto; padding: 16px; }
+#modal-overlay .modal { width: 560px; max-width: calc(100vw - 48px); box-sizing: border-box;
+  margin: 40px auto; padding: 16px; }
 </style><script>${theme}</script></head><body>
 <div id="term"><div id="terminal"><div id="term-tps-overlay"></div></div></div>
 <div id="modal-overlay" class="hidden"></div>
@@ -70,18 +71,20 @@ function el(tag, cls, text) {
 }
 const fmtAge = (s) => Math.round(s / 60) + "m", usageShort = (n) => String(n);
 ${src.slice(constStart, constEnd)}
-${["termSeriesRead", "termSeriesData", "termSeriesTotal", "termSeriesIndexAt", "termSeriesScale",
+${["termSeriesRead", "termSeriesData", "termSeriesWindow", "termSeriesTotal", "termSeriesIndexAt", "termSeriesScale",
     "termSeriesTicks", "termSeriesTick", "termSeriesTickLabelY", "termSeriesCostText",
     "termSeriesCostParts", "termSeriesCostBox", "termSeriesChart", "termSeriesRange",
     "termSeriesRangeText", "termSeriesPanel", "openTermSeriesDetail"].map(slice).join("\n")}
-/* The daemon's answer: the capped window under the overlay and the whole
-   conversation under the modal. Two reads, so the modal sees its own one. */
+/* The daemon's answer. The charts cut it to the last 24 hours themselves, so
+   the requests are placed in the last hour of the real clock: a fixture on a
+   fixed epoch would fall out of the window and draw nothing. */
+const T0 = Math.floor(Date.now() / 1000) - 3600;
 const series = (win) => ({
-  available: true, window: win, start: 0, until: 3600, requests: 30, count: 30,
-  compactions: [1800],
-  swaps: [{ at: 2400, from: "opencode", to: "opencode2" }],
+  available: true, window: win, start: T0, until: T0 + 3600, requests: 30, count: 30,
+  compactions: [T0 + 1800],
+  swaps: [{ at: T0 + 2400, from: "opencode", to: "opencode2" }],
   points: Array.from({ length: 30 }, (_, i) => ({
-    t: i * 120, n: i + 1, count: 1, input: 5, cache_read: (i < 15 ? 50 + i * 10 : 10 + i) * 1000,
+    t: T0 + i * 120, n: i + 1, count: 1, input: 5, cache_read: (i < 15 ? 50 + i * 10 : 10 + i) * 1000,
     cache_write: 8000, output: 0 })),
   totals: { input: 150, cache_read: 2e6, cache_write: 240000, output: 0 },
   limits: { top: 1e6, sides: [
@@ -123,7 +126,8 @@ function renderTermTps() {
   usageRow.append(el("span", "term-usage-who", "claude"), el("span", "term-usage-item low", "5h 12%"),
     el("span", "term-usage-item mid", "7d 60%"), el("span", "term-usage-item high", "7d 95%"));
   usageBox.appendChild(usageRow);
-  overlay.replaceChildren(lastBox, usageBox, termSeriesPanel("s1", series("cap"), null));
+  overlay.replaceChildren(lastBox, usageBox,
+    termSeriesPanel("s1", termSeriesWindow(series("full")), null));
 }
 renderTermTps();
 </script></body></html>`;
@@ -142,6 +146,32 @@ renderTermTps();
     assert.equal(await p.$$eval("#term-tps-overlay .term-series-detail", (n) => n.length), 1,
       "with its one detail button");
     assert.equal(await p.$eval(".term-series-detail", (n) => n.textContent), "detail");
+
+    /* The button floats in the overlay's empty upper left, not on the chart
+       row, and it is readable (gds6-zvwm.3). */
+    const chrome = await p.evaluate(() => {
+      const box = (sel) => document.querySelector(sel).getBoundingClientRect();
+      const btn = document.querySelector("#term-tps-overlay .term-series-detail");
+      const style = getComputedStyle(btn);
+      return {
+        overlay: box("#term-tps-overlay").toJSON(),
+        line: box("#term-tps-overlay .term-tps-last").toJSON(),
+        chart: box("#term-tps-overlay .term-series-chart").toJSON(),
+        button: box("#term-tps-overlay .term-series-detail").toJSON(),
+        position: style.position,
+        fontSize: style.fontSize,
+        fontWeight: style.fontWeight,
+      };
+    });
+    assert.equal(chrome.position, "absolute", "the detail button is floating, out of the block's flow");
+    assert.ok(chrome.button.bottom <= chrome.chart.top + 1,
+      "it sits above the chart's row, in the overlay's upper left");
+    assert.ok(chrome.button.left - chrome.overlay.left < 14,
+      `at the overlay's left edge (${(chrome.button.left - chrome.overlay.left).toFixed(1)}px in)`);
+    assert.equal(chrome.fontSize, "11px", "and its text is no longer the cramped 10px");
+    assert.equal(chrome.fontWeight, "600", "nor the thin weight it had");
+    assert.ok(Math.abs(chrome.chart.right - chrome.line.right) < 1.5,
+      `the chart stays right-aligned with the lines above it (${chrome.chart.right} vs ${chrome.line.right})`);
 
     /* On a hover the chart stays small and says nothing. */
     const small = await (await p.$("#term-tps-overlay .term-series")).boundingBox();
@@ -162,6 +192,15 @@ renderTermTps();
       "the detail button opens the modal");
     const plot = await (await p.$("#modal-overlay .term-series-modal-chart .term-series-chart")).boundingBox();
     assert.equal(Math.round(plot.width), 480, "the modal chart is the wide one");
+    const fits = await p.evaluate(() => {
+      const holder = document.querySelector("#modal-overlay .term-series-modal-chart");
+      return { scroll: holder.scrollWidth, client: holder.clientWidth };
+    });
+    assert.ok(fits.scroll <= fits.client,
+      `the modal chart does not spill into a horizontal scrollbar (${fits.scroll} > ${fits.client})`);
+    assert.equal(await p.$eval("#modal-overlay .modal p", (n) => n.textContent),
+      "The context size of each request over the last 24 hours, in request order.",
+      "the body no longer repeats the drag hint the summary already gives");
     assert.ok(await p.$$eval("#modal-overlay .term-series-modal .term-series-legend", (n) => n.length) === 1,
       "with the legend");
     assert.equal(await p.$eval("#modal-overlay .term-series-ymax", (n) => n.textContent),
@@ -227,6 +266,25 @@ renderTermTps();
     await p.waitForTimeout(80);
     assert.equal(await p.$eval(".term-series-modal-summary", (n) => n.textContent),
       "drag across the chart to sum a range", "a reopened modal starts without a range");
+
+    /* A narrow window: the chart takes the dialog's own width instead of
+       spilling into a horizontal scrollbar (gds6-zvwm.3). */
+    await p.setViewportSize({ width: 420, height: 700 });
+    if (await p.$("#modal-overlay .modal")) await p.click(".modal-action");
+    await p.click(".term-series-detail");
+    await p.waitForTimeout(150);
+    const narrow = await p.evaluate(() => {
+      const holder = document.querySelector("#modal-overlay .term-series-modal-chart");
+      const chart = holder.querySelector(".term-series-chart");
+      return { scroll: holder.scrollWidth, client: holder.clientWidth,
+               chart: chart.getBoundingClientRect().width };
+    });
+    assert.ok(narrow.client < 480, `the narrow dialog is narrower than the detail width (${narrow.client})`);
+    assert.equal(Math.round(narrow.chart), Math.round(narrow.client),
+      "the chart is drawn at the dialog's width, not the fixed detail width");
+    assert.ok(narrow.scroll <= narrow.client,
+      `and there is no horizontal scrollbar (${narrow.scroll} > ${narrow.client})`);
+    await p.setViewportSize({ width: 900, height: 700 });
 
     /* The light page: the modal's chart is coloured from the same tokens the
        overlay's chart is (its rules are repeated for it). */
