@@ -968,10 +968,11 @@ const RUN = {
   }
   // The window allows the daemon-clock line between the cache write and the
   // feed (claunch-l9znm.1): the skew has to be set before personGateRecords
-  // stamps a gate row's opened, so it sits ahead of runGateFeed.
+  // stamps a gate row's opened, so it sits ahead of runGateFeed. Each poll
+  // names itself to the feed (claunch-0a5nk.1.1.1).
   check("both polls feed the channel",
-        /cflow2RailCache = rows;[\s\S]{0,400}runGateFeed\(\)/.test(src) &&
-          /runGateFeed\(\);[^\n]*\n\s*renderTermTimer\(\);/.test(src));
+        /cflow2RailCache = rows;[\s\S]{0,400}runGateFeed\("v2"\)/.test(src) &&
+          /runGateFeed\("v1"\);[^\n]*\n\s*renderTermTimer\(\);/.test(src));
 
   /* ---- the markup, the stylesheet, the call sites ---- */
   const at = (id) => html.indexOf(`id="${id}"`);

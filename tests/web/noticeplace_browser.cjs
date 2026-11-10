@@ -117,9 +117,19 @@ const server = http.createServer((req, res) => {
     };
 
     // A sticky card is one that does not time out under the measurement.
+    // Dealt only once the first frame stands: a notice raised while the page
+    // is still loading goes to the history and puts up no card
+    // (claunch-0a5nk.1.1), which is a rule about arrival, not about where a
+    // card lands. The old wait — the first session row, which comes before
+    // boot() finishes — was sometimes enough and sometimes not, so this
+    // harness failed about half its runs on a page whose placement was
+    // correct.
     const showCard = async (title) => {
+      await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
       await page.evaluate(t => notify(t, "measurement card", { sticky: true, key: "place-" + t }), title);
       await settle();
+      assert.equal(await page.evaluate(t => !!notices.get("place-" + t), title), true,
+        `${title}: the card was dealt`);
     };
 
     // The invariant of this harness, in one place: no card may start above

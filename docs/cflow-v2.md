@@ -366,8 +366,7 @@ ask:
   선언이다 — 대시보드는 알림을 순위로 줄 세우지 않고, 어떤 말을 가졌는지로 보여 줄지
   정한다. `ask`와 `choose`가 같은 목록을 읽는다(claunch-o1ubj): 사람이 고르는
   선택도 알림이고, 자기 알림의 성격을 같은 말로 선언한다. 스텝이 선언할 수 있는
-  말은 셋이다.
-  - `deferrable`: 「지금 답하지 않아도 되는 질문」. 알림 창의 「Waiting on you」가
+  말은 셋이다.  - `deferrable`: 「지금 답하지 않아도 되는 질문」. 알림 창의 「Waiting on you」가
     접혀 있을 때 그 행을 접힌다(스레드 th-3b3470, 2026-10-30).
   - `history-only`: 코너의 floating 카드를 띄우지 않고 알림 기록에만 남긴다.
   - `silent`: 대시보드 어디에도 띄우지 않는다 — 카드도, 알림 기록도, 알림 창의
@@ -378,6 +377,20 @@ ask:
   `urgent`(`urgent: true`), `expiring`(기한이 30분 안). `deferrable`은 `urgent`나
   `fatal`에 지므로, 두 선언이 겹치면 보이는 쪽이 이긴다. 목록의 기본값은 빈
   목록이고, 이 키가 없는 워크플로(예전에 컴파일된 차트 포함)는 지금과 같다.
+- 첫 진입 억제(claunch-0a5nk.1.1): 페이지를 처음 열 때 이미 대기 중이던 요청은
+  카드로 올리지 않는다. 페이지를 연 사람에게 그것은 새 사건이 아니고, 다섯 개가
+  쌓이면 폰 화면을 다 덮었다. 그 요청들은 종 배지의 수효와 알림 창의 「Waiting on
+  you」에 그대로 남고, 행의 `Show card`로 카드를 올릴 수 있다. 페이지가 선 뒤에
+  도착한 요청은 지금까지대로 카드를 올린다.
+  `ask` 종류는 피드가 둘이다 — v1 cflow 폴(`/api/cflow`)과 v2 rail 폴
+  (`/api/cflow2/rail`). `personGateRecords`가 두 캐시를 합쳐 한 목록을 만들므로,
+  종류 단위 prime을 먼저 답한 폴이 정하면 v1 런이 없는 보드(v1 폴이 빈 목록으로
+  답한다)에서 종류가 빈 채로 prime되고 rail의 대기 건이 전부 신규로 보인다. 그래서
+  `app.js`의 `gateFirstLoadPrimeAsk`가 두 피드의 첫 답을 각각 받아 합집합으로
+  prime하며, 그 전에는 카드도 스윕도 돌리지 않는다(4초 안에 다른 피드가 답하지
+  않으면 답한 것만으로 prime한다). `refreshLeaderFaults`·`refreshFaultResets`는
+  `boot()` 목록에 없어 첫 `pollTick`에서 처음 도는데, 그 첫 답도 같은 규칙으로
+  행만 남긴다.
   `/api/cflow2/rail`의 `answers[]`와 `flow_status`의 `asks`·`choices` 항목이
   `criteria`를 싣는다. 예: `improv-worker-v2`의 `release-decision`·`end-decision`
   (`deferrable`, release-decision은 `history-only`도)과 `test-skip-gate`(`silent`).

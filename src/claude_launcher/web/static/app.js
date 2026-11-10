@@ -8291,8 +8291,9 @@ async function refreshCflow2Rail() {
   cflow2RailCache = rows;
   railClockSkew = railSkewOf(data && data.now, railClockSkew);
   // every person gate joins the notification channel, every poll
-  // (claunch-whm4e.1; urgent asks only, before: claunch-x76l8.1)
-  if (typeof runGateFeed === "function") runGateFeed();
+  // (claunch-whm4e.1; urgent asks only, before: claunch-x76l8.1). "v2" is
+  // the feed's name to the ask kind's first-answer rule (claunch-0a5nk.1.1.1).
+  if (typeof runGateFeed === "function") runGateFeed("v2");
   // the rows carry each session's lifecycle (claunch-6vq2m)
   if (typeof refreshGateSessionStates === "function") refreshGateSessionStates();
   if (sig === cflow2RailSig) return;
@@ -13672,7 +13673,9 @@ async function refreshCflow() {
     if (typeof renderSessionGrid === "function") renderSessionGrid(); // and the grid's gate highlight, read off the same cache
     applyRailQuiet();    // one of its two flags is read off this very cache
   }
-  runGateFeed();       // every gated run's card (claunch-whm4e.1)
+  // "v1" is this poll's name to the ask kind's first-answer rule
+  // (claunch-0a5nk.1.1.1).
+  runGateFeed("v1");   // every gated run's card (claunch-whm4e.1)
   renderTermTimer();   // the attached session's own header chip
   renderTermCflow();   // and the answer strip over its terminal
   if (repaintRail && currentPage === "home") renderHome();
@@ -26002,11 +26005,14 @@ function noteRailReconnect() {
 }
 
 /* The two polls each hand the channel the whole set: one feed, so neither
-   settles the other's records as gone. */
-function runGateFeed() {
+   settles the other's records as gone. `feed` names the poll that is
+   answering ("v1" the cflow poll, "v2" the rail poll): the "ask" kind is fed
+   by both, and its first-answer rule counts the first answer of EACH of them
+   rather than of whichever arrives first (claunch-0a5nk.1.1.1). */
+function runGateFeed(feed) {
   if (typeof runGateSync !== "function") return;
   const { pending, settled } = personGateRecords();
-  runGateSync(pending, settled);
+  runGateSync(pending, settled, feed);
 }
 
 /* ---- delivery chip (#term-hold) ----
@@ -65077,6 +65083,15 @@ function notify(title, sub, opts) {
     o.routine ? { read: true } : {}
   ));
   if (remote && (remote.dismissed || remote.read === true)) return null;
+  // A notice the page found already standing when it opened: the row above
+  // is the record, and no card goes up (claunch-0a5nk.1.1.1). This is what
+  // the loading window below does for a notice raised while the page was
+  // coming up, for a poll whose FIRST answer is the whole state the reader
+  // arrived to -- a stopped leader, a usage-limit pause. Unlike that window,
+  // the caller records its own signature for the row it put down, so the
+  // next poll does not put the card up a few seconds later; only a change in
+  // what an alert says raises a card after this.
+  if (o.historyOnly) return rec;
   // Raised while the page is still loading: it was there before the page
   // was, so it goes to the history only and puts up no card
   // (claunch-0a5nk.1.1). The row above is the record. Guarded: reduced
@@ -66447,6 +66462,77 @@ function gateFirstLoadPrime(type, pending) {
   if (gateFirstLoadPrimed.has(type)) return;
   gateFirstLoadPrimed.add(type);
   for (const rec of pending || []) gateFirstLoadQuiet.add(`${type}:${String(rec.id)}`);
+}
+
+/* The "ask" kind is the one kind with two feeds (claunch-0a5nk.1.1.1). The
+   v1 cflow poll and the v2 rail poll each hand in the merged set, so priming
+   on the first hand-in let whichever answered first decide the kind's first
+   answer: a board with no v1 runs answers v1 with an empty list, the kind is
+   primed with nothing, and the rail's answer then reads every run that was
+   already waiting as a new arrival. The user saw five such cards on entering
+   the page.
+
+   So each feed has its own first answer, and the kind is primed once both
+   have given one, with the union of what they listed. `feed` is the name the
+   poll gives itself ("v1", "v2"); `fed` is applyRunGate's own flag that this
+   call carries a poll's records rather than a redraw of the last list. A
+   call with no feed name (a redraw) answers nothing and primes nothing.
+
+   The records of the feed that answers first are already the ones a card
+   would be drawn for, so until the kind is primed the card pass is held back
+   as well (`askPrimeReady` is false): drawing them and taking them down
+   again would be the same burst with a shorter life. Nothing is lost —
+   askPrimeSettle redraws from the records this call is holding.
+
+   A feed that has not answered within ASK_PRIME_FEED_WAIT_MS of the other
+   is not going to (a route that failed, a daemon older than one of them):
+   the kind is primed on what did answer, which makes the suppression late
+   rather than absent. */
+const ASK_PRIME_FEEDS = ["v1", "v2"];
+const ASK_PRIME_FEED_WAIT_MS = 4000;
+const askPrimeAnswered = new Map();   // feed -> ids that feed listed
+let askPrimeSettled = false;
+let askPrimeTimer = null;
+
+/* True when the card pass may run: the kind is primed (now or already). */
+function gateFirstLoadPrimeAsk(feed, recs, fed) {
+  if (askPrimeSettled) return true;
+  if (!fed) return false;
+  const name = ASK_PRIME_FEEDS.includes(feed) ? feed : null;
+  if (!name) return false;
+  if (!askPrimeAnswered.has(name)) {
+    askPrimeAnswered.set(name, (recs || []).map((r) => String(r.id)));
+    askPrimeTimeoutArm();
+  }
+  if (askPrimeAnswered.size < ASK_PRIME_FEEDS.length) return false;
+  askPrimeSettle();
+  return true;
+}
+
+/* Primes the kind from every feed that answered, once. */
+function askPrimeSettle() {
+  if (askPrimeSettled) return;
+  askPrimeSettled = true;
+  if (askPrimeTimer) { clearTimeout(askPrimeTimer); askPrimeTimer = null; }
+  const ids = [];
+  for (const list of askPrimeAnswered.values()) ids.push(...list);
+  gateFirstLoadPrime("ask", ids.map((id) => ({ id })));
+}
+
+function askPrimeTimeoutArm() {
+  if (askPrimeTimer || askPrimeSettled) return;
+  askPrimeTimer = setTimeout(() => {
+    askPrimeTimer = null;
+    const wasSettled = askPrimeSettled;
+    askPrimeSettle();
+    if (wasSettled) return;
+    // The kind was primed here rather than by a second answer, so the cards
+    // held back from the answer that did come are drawn now -- the same pass
+    // a completing answer would have run (gateFirstLoadPrimeAsk).
+    if (typeof runGateSync === "function" && runGateLast.fed) {
+      runGateSync(runGateLast.pending, runGateLast.settled);
+    }
+  }, ASK_PRIME_FEED_WAIT_MS);
 }
 
 function gateIsQuiet(type, rid) {
@@ -69402,11 +69488,11 @@ function noticeGatePlacement(rec) {
   return null;
 }
 
-function runGateSync(pending, settled) {
-  return noticePanelBatch(() => applyRunGate(pending, settled));
+function runGateSync(pending, settled, feed) {
+  return noticePanelBatch(() => applyRunGate(pending, settled, feed));
 }
 
-function applyRunGate(pending, settled) {
+function applyRunGate(pending, settled, feed) {
   // `fed`: a cflow poll has handed records over. A redraw of the last list
   // (noticeGateRefresh, a reminder coming due at load) before that passes
   // the empty initial list back, and that is no answer: it must not count
@@ -69417,7 +69503,22 @@ function applyRunGate(pending, settled) {
   const host = $("notices");
   if (!host) return;
   const recs = runGateLast.pending.map((r) => ({ ...r, status: "pending" }));
-  gateHistorySync("ask", recs, runGateLast.settled.concat(recs), { prime: fed });
+  // The ask kind has two feeds and each of them has its own first answer
+  // (claunch-0a5nk.1.1.1). `personGateRecords` builds one merged list, so a
+  // single per-kind prime let whichever poll answered first decide it: the
+  // v1 poll answers with no v1 gates on a board that is all v2 runs, primed
+  // the kind with nothing, and the rail's answer then read every waiting run
+  // as a new arrival -- five cards on entering the page. Prime is held back
+  // until every feed has answered once, and takes the union of what they
+  // listed; a call that names no feed (a redraw) primes nothing.
+  //
+  // A caller that names no feed at all is not a poll of the page: the
+  // reduced harnesses deal the records by hand and drive the kind's first
+  // answer themselves, so for them the rule stays what it was.
+  const byFeed = ASK_PRIME_FEEDS.includes(feed);
+  const primeReady = byFeed ? gateFirstLoadPrimeAsk(feed, recs, fed) : true;
+  gateHistorySync("ask", recs, runGateLast.settled.concat(recs),
+                  { prime: byFeed ? false : fed });
   const seen = new Set();
   for (const rec of recs) {
     const key = RUN_GATE_PREFIX + rec.id;
@@ -69452,6 +69553,12 @@ function applyRunGate(pending, settled) {
     // earlier poll is taken down by the sweep below.
     if (noticeGatePlacement(rec) === "history") continue;
     if (gateCardAside("ask", rec.id)) continue;
+    // The kind's first answer is not complete yet (gateFirstLoadPrimeAsk):
+    // no card is drawn for anything until it is, so the records that were
+    // already waiting never go up and come down again. The sweep below is
+    // held for the same reason -- a card from an earlier poll is nothing
+    // this page has to take down while it is still deciding its first answer.
+    if (!primeReady) continue;
     seen.add(key);
     const note = runGateNudgeNotes[rec.session] || "";
     const card = notices.get(key);
@@ -69498,11 +69605,13 @@ function applyRunGate(pending, settled) {
                   { optionalAge: !!rec.optional });
     notices.set(key, { node, timer: null });
   }
+  // Held with the card pass above: while the kind's first answer is still
+  // incomplete this call is not the state to sweep against.
+  if (!primeReady) return;
   for (const key of [...notices.keys()]) {
     if (key.startsWith(RUN_GATE_PREFIX) && !seen.has(key)) dismissNotice(key);
   }
 }
-
 /* ------------------------------------------------------------------ */
 /* leader faults: the harness stopped the session a mesh routes through */
 /* ------------------------------------------------------------------ */
@@ -69526,6 +69635,14 @@ function applyRunGate(pending, settled) {
    too. */
 const LEADER_FAULT_PREFIX = "leader-fault-";
 const leaderFaultRaised = new Map();   // card key -> the signature raised
+
+/* Whether this poll has answered once already. Its first answer lists what
+   was stopped before the page was opened, which is not an event the reader
+   needs a card for (claunch-0a5nk.1.1.1): the row goes to the history and
+   the panel, and a card is raised only for an alert that appears after it,
+   or for one whose wording changes. The flag is set after a whole answer is
+   processed, so a failed request leaves the next answer as the first one. */
+let leaderFaultFeedAnswered = false;
 
 function leaderFaultSub(a) {
   const f = a.fault || {};
@@ -69551,6 +69668,7 @@ async function refreshLeaderFaults() {
   } catch {
     return;
   }
+  const first = !leaderFaultFeedAnswered;
   const rows = body && Array.isArray(body.alerts) ? body.alerts : [];
   const live = new Set();
   for (const a of rows) {
@@ -69579,6 +69697,12 @@ async function refreshLeaderFaults() {
     const drawn = notify(`leader stopped: ${a.handle || session}`, leaderFaultSub(a), {
       source: "fault", key, kind: "fatal", sticky: true,
       session,
+      // What was already stopped when the page opened is a thing to know,
+      // not a thing happening now: its row goes to the history and its card
+      // does not go up (claunch-0a5nk.1.1.1). `drawn` is the row, which is
+      // what records the signature below -- so the next poll does not read
+      // this same alert as one that never got its card.
+      historyOnly: first,
     });
     if (!drawn) continue;
     leaderFaultRaised.set(key, sig);
@@ -69600,6 +69724,7 @@ async function refreshLeaderFaults() {
     if (!key.startsWith(LEADER_FAULT_PREFIX) || live.has(key)) continue;
     dismissNotice(key);
   }
+  leaderFaultFeedAnswered = true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -69619,6 +69744,12 @@ async function refreshLeaderFaults() {
    card comes down when the row goes — resumed, killed or archived. */
 const FAULT_RESET_PREFIX = "fault-reset-";
 const faultResetDrawn = new Map();   // card key -> `${until}|due` last drawn
+
+/* Whether this poll has answered once already (claunch-0a5nk.1.1.1), read
+   the same way as leaderFaultFeedAnswered above: the sessions already paused
+   when the page opened keep their rows and put up no cards, and an alert
+   that appears or changes after that answer carries its card. */
+let faultResetFeedAnswered = false;
 
 function faultResetSub(r) {
   const f = r.fault || {};
@@ -69644,6 +69775,7 @@ async function refreshFaultResets() {
   } catch {
     return;
   }
+  const first = !faultResetFeedAnswered;
   const rows = [];
   for (const key of ["resets", "pending"]) {
     const list = body && Array.isArray(body[key]) ? body[key] : [];
@@ -69681,6 +69813,12 @@ async function refreshFaultResets() {
       : `usage limit pause: ${session}`;
     const drawn = notify(title, faultResetSub(r), {
       source: "fault", key, sticky: true, session, sync,
+      // A pause that was already recorded when the page opened goes to the
+      // history and puts up no card (claunch-0a5nk.1.1.1). The signature is
+      // recorded for the row below, so the next poll does not read it as a
+      // card that failed to draw; the phase change (pending -> due) and a
+      // pause recorded after this answer raise cards as before.
+      historyOnly: first,
     });
     if (!drawn) continue;
     faultResetDrawn.set(key, state);
@@ -69690,6 +69828,7 @@ async function refreshFaultResets() {
     faultResetDrawn.delete(key);
     dismissNotice(key);
   }
+  faultResetFeedAnswered = true;
 }
 
 /* ------------------------------------------------------------------ */
