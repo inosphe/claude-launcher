@@ -527,6 +527,30 @@ def test_t11_choice_and_text_asks(st):
     assert st.open_asks("s1") == 0                                # both asks are answered
 
 
+def test_t11_a_gate_answer_keeps_the_runs_receipt(st):
+    """claunch-1kd6q: an ask that carries a run gate records the run's receipt
+    beside the person's answer -- the run was moved before this write, and the
+    entry says what it did with the answer."""
+    tid = st.open("s1", "s1", "gate")["thread"]["id"]
+    gate = {"kind": "ask", "cwd": "/x", "scope": "s1", "ask": "ask2-1",
+            "instance": "a@1", "label": "a", "prompt": "go?", "options": [],
+            "unavailable": [], "result": None}
+    ask = st.post("s1", tid, "a — go?", kind="ask",
+                  data={"type": "approve", "choices": [], "answer": None,
+                        "gate": gate})["message"]
+    receipt = {"kind": "ask", "decision": "approve", "ask": "ask2-1",
+               "run": "r1", "run_status": "running"}
+    out = st.answer(S.USER, tid, ask["seq"], decision="approve", gate_result=receipt)
+    assert out["data"]["answer"]["decision"] == "approve"
+    assert out["data"]["gate"]["result"] == receipt
+    assert out["data"]["gate"]["ask"] == "ask2-1"          # the snapshot is kept
+    # an ask without a gate ignores the argument rather than inventing one
+    plain = st.post("s1", tid, "plain?", kind="ask",
+                    data={"type": "approve", "choices": [], "answer": None})["message"]
+    out = st.answer(S.USER, tid, plain["seq"], decision="deny", gate_result=receipt)
+    assert "gate" not in out["data"]
+
+
 def test_t11_retrying_the_same_answer_is_idempotent_across_time(st, monkeypatch):
     """claunch-etw0s rework (reviewer s1389-rev): the idempotency comparison
     excludes the ``at`` stamp -- like the operator conversation's answer --

@@ -31,6 +31,23 @@ in the thread. Reach for `qa_ask` when the question belongs in the QA pane
 guidance says so; reach for `thread_ask` for the small in-topic question.
 Unanswered asks are bounded (50) — do not stack asks the user has not seen.
 
+### A cflow run's gate, answered from the thread
+
+When your cflow run waits on the person — an open ask, or a `chooser: user`
+choice — and the person is reading a thread, post it there with
+`thread_ask(gate=...)` instead of retyping the question. `gate` is the ask id
+(`ask2-...` from `flow_asks`) or the choice's instance from `flow_status`; do
+not pass `text`/`type`/`choices`, they come from the run. The thread shows the
+gate's short description and its own buttons, and the person's press answers
+the run through the same person path the run panel and the notification card
+use (`asks.human_approve` for an ask, `runtime.select` as the user for a
+choice). So the run moves on its own; you do not call `flow_answer` after it —
+call `flow_status` for the new state and continue. A gate the person already
+answered (here or in the run panel) stops offering buttons, and a press on one
+that closed in the meantime is refused with the run's reason. Only your own
+run's gate can be posted; a move request and a loop or visit limit are answered
+on the run page and are not gates you post here.
+
 Write every `thread_reply` and `thread_open` text as
 GitHub-flavored markdown: the pane renders it (headings, lists, **bold**,
 `code`, fenced code blocks, tables, links) and keeps single line breaks; it

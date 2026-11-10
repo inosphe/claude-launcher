@@ -1193,6 +1193,81 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.ok(src.includes("답변 대기 — 소유 세션의 창에서 답합니다"));
   }
 
+  /* a cflow run gate (claunch-1kd6q): the entry the daemon wrote for a run's
+     ask draws the gate chip and the run's own buttons; pressing one posts the
+     run's option name as the decision. A gate the run no longer waits on
+     (state closed) offers no buttons. */
+  {
+    let answered = null;
+    let state = "open";
+    const gateT = {id: "th-g", session: "s1", title: "Gate", status: "open", last_seq: 3,
+                   last: {author: "agent", body: "**a** — approve?"}};
+    const gateMsgs = () => [
+      {seq: 3, author: "agent", kind: "ask", body: "**a** — approve?",
+       at: "2026-11-10T00:00:00+00:00",
+       data: answered
+         ? {type: "approve", choices: [], answer: answered, gate: {kind: "ask", scope: "s1@d",
+            label: "a", prompt: "approve?", options: [{name: "approve", description: ""},
+            {name: "decline", description: "do not enter"}], unavailable: [], state: "answered",
+            result: {kind: "ask", decision: "approve", run_status: "running"}}}
+         : {type: "approve", choices: [], answer: null, gate: {kind: "ask", scope: "s1@d",
+            label: "a", prompt: "approve?", options: [{name: "approve", description: ""},
+            {name: "decline", description: "do not enter"}], unavailable: [], state, result: null}}},
+    ];
+    const gcalls = [];
+    const gapi = async (p, opts = {}) => {
+      gcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...gateT}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-g?after=")) doc = {thread: {...gateT}, messages: gateMsgs()};
+      else if (p.endsWith("/answer")) {
+        answered = {decision: "approve", text: null, at: "2026-11-10T00:00:02+00:00"};
+        gateT.updated_at = `answered ${gcalls.length}`;
+        doc = {message: gateMsgs()[0]};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const gh = document.createElement("div");
+    P.mount(gh, "s1", {api: gapi, storageKey: "gk"});
+    await settle();
+    const bubble = gh.querySelector(".th-ask");
+    assert.ok(bubble.querySelector(".th-ask-gate"), "the gate entry carries the 게이트 chip");
+    assert.deepEqual([...bubble.querySelectorAll(".th-ask-btn")].map((b) => b.textContent),
+                     ["승인", "거절"], "the run's options are the buttons");
+    assert.ok(bubble.querySelectorAll(".th-ask-btn")[1].title.includes("do not enter"),
+              "an option's description is its tooltip");
+    bubble.querySelectorAll(".th-ask-btn")[0].fire("click");
+    await settle();
+    assert.deepEqual(gcalls.find((c) => c[1].endsWith("/answer")),
+                     ["POST", "/api/threads/th-g/asks/3/answer", {decision: "approve"}]);
+    assert.ok([...gh.querySelectorAll(".th-ask-said")].some((n) => n.text().includes("런 반영됨")),
+              "the run's receipt shows on the answered gate");
+    P.unmount();
+
+    // 거절 is the run's "decline" option; the thread ask's reject decision is
+    // "deny", which is what the answer route validates against.
+    answered = null;
+    gateT.updated_at = "asked again";
+    P.mount(gh, "s1", {api: gapi, storageKey: "gk3"});
+    await settle();
+    gh.querySelectorAll(".th-ask-btn")[1].fire("click");
+    await settle();
+    assert.deepEqual(gcalls.filter((c) => c[1].endsWith("/answer")).pop(),
+                     ["POST", "/api/threads/th-g/asks/3/answer", {decision: "deny"}]);
+    P.unmount();
+
+    // the run moved on elsewhere: the annotation says closed, no buttons
+    answered = null;
+    state = "closed";
+    gateT.updated_at = "closed elsewhere";
+    P.mount(gh, "s1", {api: gapi, storageKey: "gk2"});
+    await settle();
+    const closed = gh.querySelector(".th-ask");
+    assert.ok(!closed.querySelector(".th-ask-btn"), "a closed gate offers no buttons");
+    assert.ok(closed.querySelector(".th-ask-waiting").text().includes("이미 처리되었습니다"));
+    P.unmount();
+  }
+
   /* resend & revert (claunch-tpbqz): a user message carries hover actions
      that re-type it into the sessions its mentions name -- for a message
      the daemon accepted but a hung or restarted harness never got. A

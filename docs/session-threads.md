@@ -123,6 +123,26 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 - QA 도구와의 구분: `thread_ask`는 QA pane 레코드도 개정도 없이 쓰레드 안에서 한 쌍으로 끝나는 경량
   질문이다. QA pane에 기록되어야 할 결정은 `qa_ask`를 쓴다(안내는 팩 `mcp-threads`).
 
+## cflow 게이트를 쓰레드로 (claunch-1kd6q)
+
+에이전트가 `thread_ask(gate=...)`로 자기 cflow v2 런의 열린 게이트를 쓰레드에 올린다. 게이트의 설명과
+버튼은 런에서 오고, 사용자의 선택은 런 패널·알림 카드와 같은 사람 응답 경로로 런에 적용된다.
+
+| 동작 | 경로 | 비고 |
+|---|---|---|
+| 게이트 게시 | MCP `thread_ask(thread_id, gate)` → `POST /api/threads/{id}/asks {session, gate, cwd}` | `gate`는 ask id(`ask2-…`) 또는 `chooser: user` choice의 instance. text/type/choices는 함께 줄 수 없다(400) |
+| 게이트 해석 | `src/claude_launcher/daemon/thread_gates.py` `resolve()` | `runtime.status(tick=False)`에서 게이트를 읽어 `data.gate`(run·cwd·scope·ask/instance·label·prompt·options·unavailable)를 만든다. 런이 살아 있지 않거나 그 게이트가 없으면 400 |
+| 답변 적용 | `POST /api/threads/{id}/asks/{seq}/answer {decision?, text?}` — 사용자만 | `thread_gates.apply()`가 ask면 `asks.human_approve`, choice면 `runtime.select(caller=USER)`를 호출한다. 런이 거절하면(이미 닫힘·이유 필요 등) 409이고 entry에는 아무것도 쓰지 않는다 |
+| 결과 기록 | `data.gate.result` | 답변 기록과 같은 쓰기에서 `{kind, decision, ask, run, run_status}`를 남긴다. `data.answer`는 기존과 같다 |
+| 현재성 | `GET /api/threads/{id}`의 `thread_gates.annotate()` | 게이트 entry마다 `data.gate.state`를 `open`/`closed`/`answered`로 응답 사본에 적는다. 런 패널에서 이미 답한 게이트는 버튼을 그리지 않는다(저장하지 않음) |
+
+- 도구 설명·지침은 팩 `mcp-threads`와 `threads_mcp.py`의 `thread_ask` 스키마에 있다.
+- ask의 `options`가 `approve`/`decline` 두 개면 쓰레드 `type`은 `approve`(승인/거절 버튼), 그 밖에는
+  `choice`다. 선택지가 1개거나 10개를 넘거나 이름이 300자를 넘으면 쓰레드 카드로 그릴 수 없으므로 400으로
+  거절하고 런 패널에서 답하라고 알린다.
+- 다루지 않는 게이트: move 요청, loop/visit limit. 각자의 런 페이지 조작으로 답한다.
+- 데몬 코드 변경이므로 라이브 대시보드에서의 확인은 데몬 재기동 뒤에 가능하다(재기동은 사용자 명령).
+
 ## 게스트 (claunch-p9wes)
 
 쓰레드 하나에 다른 세션을 게스트로 초대할 수 있다. 게스트의 역할은 리뷰와 조언이다. 게스트는 그 쓰레드의 작업을

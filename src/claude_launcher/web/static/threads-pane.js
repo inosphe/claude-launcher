@@ -1014,9 +1014,16 @@ globalThis.ThreadsPane = (() => {
      state. The thread's owner answers here (approve/deny buttons, choice
      buttons, or a free-text field); a guest of the thread and the all-
      threads page see the question read-only. The answer is recorded on the
-     entry and typed into the asking session as one thread block. */
+     entry and typed into the asking session as one thread block.
+
+     A gate ask (claunch-1kd6q) is a cflow2 run's own gate: the daemon writes
+     its description, and the buttons are the run's options -- pressing one
+     answers the run, exactly as the run panel's buttons do. `gate.state`
+     (annotated on every read) says whether the run still waits on it, so a
+     gate the user answered elsewhere stops offering buttons. */
   const askDrafts = new Map();   // `${tid}:${seq}` -> the note being typed
   const ASK_TYPE_LABEL = {approve: "승인 요청", choice: "선택", text: "질문"};
+  const GATE_DECISION_LABEL = {approve: "승인", deny: "거절", decline: "거절"};
 
   function answerAsk(tid, seq, decision) {
     const key = `ask:${tid}:${seq}`;
@@ -1040,7 +1047,7 @@ globalThis.ThreadsPane = (() => {
   function entrySig(messages) {
     return messages.map((m) => {
       const d = m.data || {};
-      if (m.kind === "ask") return `${m.seq}:${(d.answer || {}).at || ""}`;
+      if (m.kind === "ask") return `${m.seq}:${(d.answer || {}).at || ""}:${(d.gate || {}).state || ""}`;
       if (d.reverted_at) return `${m.seq}:r:${d.reverted_at}`;
       const n = (d.resent_at || []).length;
       return n ? `${m.seq}:s:${n}` : "";
@@ -1050,21 +1057,37 @@ globalThis.ThreadsPane = (() => {
   function askBubble(t, m) {
     const data = m.data || {};
     const type = data.type || "text";
+    const gate = data.gate || null;
     const answer = data.answer || null;
     const mine = t.session === name;   // the owner's pane answers; a guest's watches
     const row = node("div", "th-msg th-ask th-agent");
     const meta = node("div", "th-msg-meta");
-    meta.append(node("span", "th-msg-who", speaker(m, t.session)),
-                node("span", "th-ask-type", ASK_TYPE_LABEL[type] || type),
+    meta.append(node("span", "th-msg-who", speaker(m, t.session)));
+    if (gate) meta.append(node("span", "th-ask-gate", "게이트"));
+    meta.append(node("span", "th-ask-type",
+                     gate ? (type === "approve" ? "승인 요청" : "선택") : (ASK_TYPE_LABEL[type] || type)),
                 node("span", "th-msg-at", stamp(m.at)));
     row.append(meta);
     row.append(bodyOf(m.body));
     const box = node("div", "th-ask-answer");
     if (answer && answer.at) {
+      const receipt = (gate && gate.result) || null;
       const said = type === "approve" ? (answer.decision === "approve" ? "승인" : "거절")
         : (type === "choice" ? answer.decision : null);
       box.append(node("small", "th-ask-said", ["사용자 답변", said].filter(Boolean).join(" · ")));
       if (answer.text) box.append(bodyOf(answer.text));
+      if (receipt) {
+        box.append(node("small", "th-ask-said",
+                        `런 반영됨 · ${gate.scope || ""}${receipt.run_status ? ` · ${receipt.run_status}` : ""}`));
+      }
+      row.append(box);
+      return row;
+    }
+    if (gate && gate.state && gate.state !== "open") {
+      box.append(node("small", "th-ask-waiting",
+                      gate.state === "closed"
+                        ? "이 게이트는 이미 처리되었습니다 — 런이 더 기다리지 않습니다"
+                        : "게이트 상태를 읽지 못했습니다 — 런 패널에서 확인하세요"));
       row.append(box);
       return row;
     }
@@ -1085,14 +1108,28 @@ globalThis.ThreadsPane = (() => {
       }
     });
     const buttons = node("div", "th-ask-buttons");
-    const button = (label, decision) => {
-      const b = node("button", "term-btn th-ask-btn", busy ? "전송 중…" : label);
+    const button = (labelText, decision, title) => {
+      const b = node("button", "term-btn th-ask-btn", busy ? "전송 중…" : labelText);
       b.type = "button";
       b.disabled = busy || (decision === undefined && !(askDrafts.get(draftKey) || "").trim());
+      if (title) b.title = title;
       b.addEventListener("click", () => answerAsk(t.id, m.seq, decision));
       buttons.append(b);
     };
-    if (type === "approve") { button("승인", "approve"); button("거절", "deny"); }
+    if (gate) {
+      // The run's own options: an option the run marks unavailable stays
+      // visible but cannot be pressed (the run would refuse it). The thread
+      // ask's reject decision is "deny", the run's option name "decline".
+      for (const o of gate.options || []) {
+        const decision = type === "approve" && o.name === "decline" ? "deny" : o.name;
+        if (o.unavailable) {
+          button(GATE_DECISION_LABEL[o.name] || o.name, decision, "지금은 선택할 수 없습니다");
+          buttons.lastChild.disabled = true;
+          continue;
+        }
+        button(GATE_DECISION_LABEL[o.name] || o.name, decision, o.description || "");
+      }
+    } else if (type === "approve") { button("승인", "approve"); button("거절", "deny"); }
     else if (type === "choice") for (const c of data.choices || []) button(c, c);
     else button("답변 전송", undefined);
     box.append(field, buttons);

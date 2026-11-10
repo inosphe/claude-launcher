@@ -423,11 +423,21 @@
     // so it shows the answer state instead of the pane's answer controls.
     if (m.kind === "ask") {
       const data = m.data || {};
+      const gate = data.gate || null;
       const answer = data.answer || {};
       const said = data.type === "approve" ? (answer.decision === "approve" ? "승인" : "거절")
         : data.type === "choice" ? answer.decision : null;
+      if (gate) {
+        const chip = node("span", "thh-ask-gate", "게이트");
+        if (gate.scope) chip.title = `cflow2 런 ${gate.scope}`;
+        meta.append(chip);
+      }
+      // A gate the run no longer waits on says so instead of "답변 대기"
+      // (claunch-1kd6q): the daemon annotates state on every read.
+      const closed = !answer.at && gate && gate.state && gate.state !== "open";
       meta.append(node("span", answer.at ? "thh-ask-answered" : "thh-ask-waiting",
-                       answer.at ? ["사용자 답변", said].filter(Boolean).join(" · ") : "답변 대기"));
+                       answer.at ? ["사용자 답변", said].filter(Boolean).join(" · ")
+                         : closed ? "게이트 처리됨" : "답변 대기"));
       if (answer.at && answer.text) msg.append(body(node("div", "thh-body thh-answer"), answer.text));
     }
     const pics = images(m);
