@@ -10244,11 +10244,11 @@ function tpsSparkline(series) {
    back from now: they read `window=full` and cut it in the page
    (termSeriesWindow), because the capped window (the last 200 requests) can
    start inside those 24 hours on a busy session (gds6-zvwm.3). The overlay's
-   chart never reacts to a hover: a `detail` button floating in its upper
-   left opens the grown chart, where the pointer is used to drag a range and
-   the range's tokens and estimate are summed under it (gds6-zvwm). A
-   compaction is a vertical mark where the context falls. The overlay takes no
-   pointer events, so only the detail button switches them on. */
+   chart never reacts to a hover: a click on the block opens the grown chart,
+   where the pointer is used to drag a range and the range's tokens and
+   estimate are summed under it (gds6-zvwm, gds6-zvwm.3.2). A compaction is a
+   vertical mark where the context falls. The overlay takes no pointer events,
+   so only the chart block switches them on. */
 const TERM_SERIES_TTL_MS = { cap: 30 * 1000, full: 15 * 1000 };
 /* The parts, bottom to top, with the colour and label each one is drawn in:
    the smallest on the bottom, so that each boundary is a visible step. */
@@ -10558,12 +10558,15 @@ function termSeriesCostText(price, tokens) {
 }
 
 /* What that estimate breaks down into, as the caption's second line writes
-   it: "read $0.042 · cached read $8.31 · output $0.018". Cache write is
-   named only when the window wrote any — the rule the Stats table set for
-   the same four parts (claunch-60y0d.1). Each part is priced by readingCost
-   over its one bucket, at the same rates the total uses, so a cache-write
-   rate that falls back to the read rate counts the same way in both
-   (claunch-kr3wr). */
+   it: "r $0.042 · cr $8.31 · w $0.018". The four parts keep the order and
+   the per-part rounding claunch-kr3wr fixed for the caption — only the
+   labels are abbreviated (r read, cr cached read, cw cache write, w output),
+   because the full names made this line wider than the overlay it captions
+   (gds6-zvwm.3.2). Cache write is named only when the window wrote any — the
+   rule the Stats table set for the same four parts (claunch-60y0d.1). Each
+   part is priced by readingCost over its one bucket, at the same rates the
+   total uses, so a cache-write rate that falls back to the read rate counts
+   the same way in both (claunch-kr3wr). */
 function termSeriesCostParts(price, tokens) {
   if (!price || !tokens || typeof readingCost !== "function") return "";
   const currency = typeof priceCurrency === "function" ? priceCurrency() : "$";
@@ -10573,9 +10576,9 @@ function termSeriesCostParts(price, tokens) {
     const amount = cost > 0 && cost < 0.00005 ? cost.toFixed(6) : usageCost(cost);
     return `${label} ${currency}${amount}`;
   };
-  const parts = [part("read", "input"), part("cached read", "cache_read")];
-  if (+tokens.cache_write > 0) parts.push(part("cache write", "cache_write"));
-  parts.push(part("output", "output"));
+  const parts = [part("r", "input"), part("cr", "cache_read")];
+  if (+tokens.cache_write > 0) parts.push(part("cw", "cache_write"));
+  parts.push(part("w", "output"));
   return parts.filter(Boolean).join(" · ");
 }
 
@@ -10772,7 +10775,7 @@ function termSeriesChart(data, zoom, price, width) {
     /* The window's estimate under the legend, where it describes the whole
        plot rather than one request. The chart carries no hover readout: the
        value of one request or of a dragged range is drawn in the detail
-       modal, which grows from the `detail` button (gds6-zvwm). */
+       modal, which the overlay's chart opens (gds6-zvwm, gds6-zvwm.3.2). */
     const costBox = cost ? termSeriesCostBox(cost, costParts) : null;
     box.append(...[axis, legend, costBox].filter(Boolean));
   }
@@ -10780,25 +10783,36 @@ function termSeriesChart(data, zoom, price, width) {
   return box;
 }
 
-/* The overlay's chart and its one control: a `detail` button that opens the
-   grown chart. The button is not part of the chart's row -- style.css floats it
-   in the overlay's empty upper left and keeps a gutter for it there, so the
-   row under the numbers stays a chart (gds6-zvwm.3). The chart never grows on
-   a hover, and carries no hover tooltip: the values are read in the modal,
-   where the pointer is there to drag (gds6-zvwm). The overlay is rebuilt every
-   poll, so the button is rebuilt with it; the modal it opens is not part of
-   that repaint. A window with no request says so in place of the plot. */
+/* The overlay's chart, which is itself the control that opens the grown
+   chart: a click anywhere on the block — plot, axis or cost caption — opens
+   the detail modal, and Enter or Space does the same from the keyboard. The
+   `detail` button that used to float in the overlay's upper left is gone
+   (gds6-zvwm.3.2); style.css gives the block a pointer cursor and a highlight
+   on hover so the affordance is visible before the click. The chart never
+   grows on a hover and carries no hover tooltip: the values are read in the
+   modal, where the pointer is there to drag (gds6-zvwm). The overlay is
+   rebuilt every poll, so the control is rebuilt with it; the modal it opens is
+   not part of that repaint. A window with no request says so in place of the
+   plot and opens nothing. */
 function termSeriesPanel(name, data, price) {
   const block = el("div", "term-series-block");
   const points = data && Array.isArray(data.points) ? data.points : [];
-  block.appendChild(points.length
-    ? termSeriesChart(data, false, price)
-    : el("div", "term-series-empty", "no requests in the last 24 hours"));
-  const button = el("button", "term-series-detail", "detail");
-  button.type = "button";
-  button.title = "open the context chart and drag to sum a range";
-  button.addEventListener("click", () => openTermSeriesDetail(name, price));
-  block.appendChild(button);
+  if (!points.length) {
+    block.appendChild(el("div", "term-series-empty", "no requests in the last 24 hours"));
+    return block;
+  }
+  const chart = termSeriesChart(data, false, price);
+  const open = () => openTermSeriesDetail(name, price);
+  chart.addEventListener("click", open);
+  chart.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" && ev.key !== " " && ev.key !== "Spacebar") return;
+    if (typeof ev.preventDefault === "function") ev.preventDefault();
+    open();
+  });
+  chart.setAttribute("role", "button");
+  chart.setAttribute("tabindex", "0");
+  chart.title = "open the context chart and drag to sum a range";
+  block.appendChild(chart);
   return block;
 }
 

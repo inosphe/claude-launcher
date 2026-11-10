@@ -11863,36 +11863,36 @@ a.category-ref:hover { text-decoration: underline; }
 /* The token timeline at the foot of the overlay (claunch-0af4e): stacked
    running totals of cached input, write and input, compactions as dashed red
    marks and profile swaps as solid cyan ones with a diamond head, all of the
-   last 24 hours. The overlay takes no pointer events; the block's `detail`
-   button does, and the chart itself does not — it never grows on a hover, and
-   the grown chart with its range selection is the modal that button opens
-   (gds6-zvwm). The chart is right-aligned with the lines above it, and the
-   button floats in the empty upper left of the overlay, which keeps a gutter
-   for it, instead of sitting on the block's line (gds6-zvwm.3). */
-#term-tps-overlay:has(> .term-series-block) { padding-left: 44px; }
+   last 24 hours. The block is the overlay's one control: a click on it opens
+   the grown chart, where a range is dragged (gds6-zvwm.3.2, replacing the
+   `detail` button of gds6-zvwm/gds6-zvwm.3). So the block takes pointer
+   events, shows a pointer cursor, and tints itself and its outline on hover
+   and on keyboard focus — the chart still never grows on a hover, and carries
+   no hover tooltip. The chart is right-aligned with the lines above it; the
+   gutter the floating button needed is gone with it. */
 #term-tps-overlay .term-series-block {
   display: flex; justify-content: flex-end;
   margin-top: 2px; padding-top: 3px;
   border-top: 1px solid rgba(139, 148, 158, 0.28);
 }
 #term-tps-overlay .term-series {
-  pointer-events: none; cursor: default;
-  display: flex; flex-direction: column; align-items: stretch; gap: 2px;
+  pointer-events: auto; cursor: pointer;
+  /* flex-end, not stretch: with a cost caption under the plot the column is
+     as wide as that caption, and the 120px plot has to sit under its right
+     edge — the alignment the lines above it keep (gds6-zvwm.3, caught by the
+     captioned fixture in gds6-zvwm.3.2). */
+  display: flex; flex-direction: column; align-items: flex-end; gap: 2px;
+  border-radius: 4px;
+  transition: background-color 120ms ease, box-shadow 120ms ease;
 }
+#term-tps-overlay .term-series:hover,
+#term-tps-overlay .term-series:focus-visible {
+  background: rgba(88, 166, 255, 0.14);
+  box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.55);
+}
+#term-tps-overlay .term-series:focus-visible { outline: none; }
 #term-tps-overlay .term-series-empty {
   font-size: 10px; line-height: 14px; color: #8b949e; white-space: nowrap;
-}
-#term-tps-overlay .term-series-detail {
-  position: absolute; left: 5px; top: 4px;
-  pointer-events: auto; cursor: pointer;
-  font: inherit; font-size: 11px; line-height: 16px; font-weight: 600;
-  color: #e6edf3; background: rgba(88, 166, 255, 0.18);
-  border: 1px solid rgba(88, 166, 255, 0.55); border-radius: 4px;
-  padding: 0 7px;
-}
-#term-tps-overlay .term-series-detail:hover,
-#term-tps-overlay .term-series-detail:focus-visible {
-  color: #ffffff; border-color: #58a6ff; background: rgba(88, 166, 255, 0.34);
 }
 #term-tps-overlay .term-series-chart { display: block; overflow: visible; }
 #term-tps-overlay .term-series-line { fill: none; stroke-width: 1; stroke-linejoin: round; }
@@ -11935,9 +11935,11 @@ a.category-ref:hover { text-decoration: underline; }
    prices (claunch-i6xl2). A caption under the small chart, and under the
    zoomed chart's legend; the number is right-aligned so its last digit sits
    over the plot's right edge. Nothing is drawn where the table has no rates
-   for the session's model -- the chart's tooltip says so instead. The second
-   line splits that total by what was billed -- read, cached read, output,
-   and cache write when the window wrote any (claunch-kr3wr). */
+   for the session's model -- nothing is drawn in its place. The second
+   line splits that total by what was billed -- r read, cr cached read, cw
+   cache write (when the window wrote any) and w output, in that order
+   (claunch-kr3wr); the abbreviations keep the line from widening the overlay
+   past the chart it captions (gds6-zvwm.3.2). */
 #term-tps-overlay .term-series-cost {
   font-size: 10px; line-height: 12px; color: #c9d1d9; text-align: right;
   white-space: nowrap; font-variant-numeric: tabular-nums;

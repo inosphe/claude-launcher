@@ -5,12 +5,15 @@
    what it cannot show is what a browser does with a chart that is rebuilt
    under the pointer, and with a drag on a real SVG. This runs the real
    termSeries* functions from app.js and the real style.css in Chromium, in a
-   layout the overlay uses (throughput block, usage block, the chart block
-   with its detail button), and drives it with real mouse input:
+   layout the overlay uses (throughput block, usage block, the chart block),
+   and drives it with real mouse input:
 
    - the chart does not grow on a hover and carries no tooltip;
-   - the `detail` button opens the modal, with the grown chart, its axis and
-     legend, in the page's own dialog;
+   - the chart block is the control (gds6-zvwm.3.2): no `detail` button,
+     a pointer cursor, a highlight on hover, and a click opens the modal with
+     the grown chart, its axis and legend, in the page's own dialog;
+   - the cost caption's split reads r / cr / cw / w, and the whole overlay is
+     narrower than the full-word caption made it (gds6-zvwm.3.2);
    - dragging across the modal chart draws a band and sums that range (tokens
      and estimate) under it; the reset button clears the range;
    - the plot's height axis keeps its labels clear of each other (the geometry
@@ -71,10 +74,16 @@ function el(tag, cls, text) {
 }
 const fmtAge = (s) => Math.round(s / 60) + "m", usageShort = (n) => String(n);
 ${src.slice(constStart, constEnd)}
+let modelPrices = null;
+${["priceCurrency", "cacheWriteRate", "readingCost", "usageCost"].map(slice).join("\n")}
 ${["termSeriesRead", "termSeriesData", "termSeriesWindow", "termSeriesTotal", "termSeriesIndexAt", "termSeriesScale",
     "termSeriesTicks", "termSeriesTick", "termSeriesTickLabelY", "termSeriesCostText",
     "termSeriesCostParts", "termSeriesCostBox", "termSeriesChart", "termSeriesRange",
     "termSeriesRangeText", "termSeriesPanel", "openTermSeriesDetail"].map(slice).join("\n")}
+/* Rates for the caption: this fixture bills ~$1.48 for the window, and the
+   split is r $0.0002 · cr $1.00 · cw $0.48 · w $0.0000 — wide enough that
+   the full words would set the overlay's width (gds6-zvwm.3.2). */
+const PRICE = { rates: { input: 1, cache_read: 0.5, cache_write: 2, output: 4 } };
 /* The daemon's answer. The charts cut it to the last 24 hours themselves, so
    the requests are placed in the last hour of the real clock: a fixture on a
    fixed epoch would fall out of the window and draw nothing. The first
@@ -130,7 +139,7 @@ function renderTermTps() {
     el("span", "term-usage-item mid", "7d 60%"), el("span", "term-usage-item high", "7d 95%"));
   usageBox.appendChild(usageRow);
   overlay.replaceChildren(lastBox, usageBox,
-    termSeriesPanel("s1", termSeriesWindow(series("full")), null));
+    termSeriesPanel("s1", termSeriesWindow(series("full")), PRICE));
 }
 renderTermTps();
 </script></body></html>`;
@@ -146,9 +155,20 @@ renderTermTps();
     assert.deepEqual(errors, [], "the overlay builds without an error (a throw here froze the overlay)");
     assert.equal(await p.$$eval("#term-tps-overlay .term-series", (n) => n.length), 1,
       "the overlay draws one chart");
-    assert.equal(await p.$$eval("#term-tps-overlay .term-series-detail", (n) => n.length), 1,
-      "with its one detail button");
-    assert.equal(await p.$eval(".term-series-detail", (n) => n.textContent), "detail");
+    assert.equal(await p.$$eval("#term-tps-overlay .term-series-detail", (n) => n.length), 0,
+      "with no detail button beside it any more");
+    assert.equal(await p.$$eval("#term-tps-overlay .term-series[role=button][tabindex='0']", (n) => n.length), 1,
+      "the chart block itself is the control, and it is a tab stop");
+
+    /* The caption's split is abbreviated (gds6-zvwm.3.2), so the line that
+       used to set the overlay's width no longer does: with the full words and
+       the button's 44px gutter this overlay was ~470px across. */
+    const split = await p.$eval("#term-tps-overlay .term-series-cost-parts", (n) => n.textContent);
+    assert.match(split, /^r \$\d+\.\d+ · cr \$\d+\.\d+ · cw \$\d+\.\d+ · w \$\d+\.\d+$/,
+      `the split reads r / cr / cw / w in the order claunch-kr3wr fixed, got ${JSON.stringify(split)}`);
+    const overlayWidth = await p.$eval("#term-tps-overlay", (n) => n.getBoundingClientRect().width);
+    assert.ok(overlayWidth < 320,
+      `the overlay is narrower than the full-word caption made it (${overlayWidth.toFixed(1)}px)`);
 
     /* The window also drops old compactions: drawn, one would be clamped to
        x=0 by termSeriesIndexAt and read as a compaction that just happened
@@ -158,49 +178,53 @@ renderTermTps();
     assert.equal(marks.length, 1, "only the compaction inside the window is drawn");
     assert.ok(marks[0] > 1, `the kept compaction is not clamped to the left edge (x=${marks[0]})`);
 
-    /* The button floats in the overlay's empty upper left, not on the chart
-       row, and it is readable (gds6-zvwm.3). */
+    /* The chart is right-aligned with the lines above it, and it reads as
+       clickable before the click: a pointer cursor and a highlight on hover
+       (gds6-zvwm.3.2). */
     const chrome = await p.evaluate(() => {
       const box = (sel) => document.querySelector(sel).getBoundingClientRect();
-      const btn = document.querySelector("#term-tps-overlay .term-series-detail");
-      const style = getComputedStyle(btn);
+      const chartBox = document.querySelector("#term-tps-overlay .term-series");
+      const style = getComputedStyle(chartBox);
       return {
-        overlay: box("#term-tps-overlay").toJSON(),
         line: box("#term-tps-overlay .term-tps-last").toJSON(),
         chart: box("#term-tps-overlay .term-series-chart").toJSON(),
-        button: box("#term-tps-overlay .term-series-detail").toJSON(),
-        position: style.position,
-        fontSize: style.fontSize,
-        fontWeight: style.fontWeight,
+        cursor: style.cursor,
+        background: style.backgroundColor,
       };
     });
-    assert.equal(chrome.position, "absolute", "the detail button is floating, out of the block's flow");
-    assert.ok(chrome.button.bottom <= chrome.chart.top + 1,
-      "it sits above the chart's row, in the overlay's upper left");
-    assert.ok(chrome.button.left - chrome.overlay.left < 14,
-      `at the overlay's left edge (${(chrome.button.left - chrome.overlay.left).toFixed(1)}px in)`);
-    assert.equal(chrome.fontSize, "11px", "and its text is no longer the cramped 10px");
-    assert.equal(chrome.fontWeight, "600", "nor the thin weight it had");
+    assert.equal(chrome.cursor, "pointer", "the chart shows a pointer cursor");
+    assert.equal(chrome.background, "rgba(0, 0, 0, 0)", "it is not tinted until the pointer is on it");
     assert.ok(Math.abs(chrome.chart.right - chrome.line.right) < 1.5,
       `the chart stays right-aligned with the lines above it (${chrome.chart.right} vs ${chrome.line.right})`);
 
-    /* On a hover the chart stays small and says nothing. */
+    /* On a hover the chart stays small and says nothing, but it lights up as
+       the control it is (gds6-zvwm.3.2). */
     const small = await (await p.$("#term-tps-overlay .term-series")).boundingBox();
     await p.mouse.move(10, 600);
     await p.mouse.move(small.x + small.width / 2, small.y + small.height / 2, { steps: 5 });
-    await p.waitForTimeout(120);
+    await p.waitForTimeout(220);
     assert.equal(await p.$$eval(".term-series.zoom", (n) => n.length), 0,
       "a hover draws no grown chart any more");
-    assert.equal(await p.$eval("#term-tps-overlay .term-series", (n) => n.title), "",
-      "and the chart carries no hover title");
+    assert.equal(await p.$eval("#term-tps-overlay .term-series", (n) => n.title),
+      "open the context chart and drag to sum a range",
+      "the block's only title says what a click does");
+    assert.equal(await p.$eval("#term-tps-overlay .term-series-chart",
+      (n) => n.getAttribute("title")), null,
+      "and no value tooltip is back on the chart itself (only its marks name themselves)");
+    const hover = await p.evaluate(() => {
+      const style = getComputedStyle(document.querySelector("#term-tps-overlay .term-series"));
+      return { background: style.backgroundColor, shadow: style.boxShadow };
+    });
+    assert.equal(hover.background, "rgba(88, 166, 255, 0.14)", "a hover tints the chart block");
+    assert.match(hover.shadow, /88, 166, 255/, "and rings it, so the click target is visible");
     assert.equal(await p.$eval("#term-tps-overlay .term-series-chart", (n) => n.getBoundingClientRect().width), 120,
       "the chart keeps its small width under the pointer");
 
-    /* The button opens the modal with the whole conversation. */
-    await p.click(".term-series-detail");
+    /* The block opens the modal with the whole conversation. */
+    await p.click("#term-tps-overlay .term-series");
     await p.waitForTimeout(120);
     assert.equal(await p.$$eval("#modal-overlay .term-series-modal", (n) => n.length), 1,
-      "the detail button opens the modal");
+      "a click on the chart opens the modal");
     const plot = await (await p.$("#modal-overlay .term-series-modal-chart .term-series-chart")).boundingBox();
     assert.equal(Math.round(plot.width), 480, "the modal chart is the wide one");
     const fits = await p.evaluate(() => {
@@ -245,8 +269,9 @@ renderTermTps();
     assert.ok(Math.abs(bandBox.x - (plot.x + plot.width * 0.2)) < 12,
       `the band starts where the drag started (got ${bandBox.x})`);
     const summary = await p.$eval(".term-series-modal-summary", (n) => n.textContent);
-    assert.match(summary, /^#\d+–#\d+ · \d+ requests · in \d+ · cached \d+ · write \d+ · out \d+$/,
-      `the summary names the range and what it sent, got ${JSON.stringify(summary)}`);
+    assert.match(summary,
+      /^#\d+–#\d+ · \d+ requests · in \d+ · cached \d+ · write \d+ · out \d+( · ≈ \$\d+\.\d+)?$/,
+      `the summary names the range, what it sent and its estimate, got ${JSON.stringify(summary)}`);
     assert.equal(await p.$eval(".term-series-reset", (n) => n.disabled), false, "reset is enabled with a range");
 
     /* reset clears it, and a click without a drag selects nothing. */
@@ -273,7 +298,7 @@ renderTermTps();
     /* Closing clears the range; a reopen starts without one. */
     await p.click(".modal-action");
     assert.equal(await p.$$eval("#modal-overlay .term-series-modal", (n) => n.length), 0, "close empties the modal");
-    await p.click(".term-series-detail");
+    await p.click("#term-tps-overlay .term-series");
     await p.waitForTimeout(80);
     assert.equal(await p.$eval(".term-series-modal-summary", (n) => n.textContent),
       "drag across the chart to sum a range", "a reopened modal starts without a range");
@@ -282,7 +307,7 @@ renderTermTps();
        spilling into a horizontal scrollbar (gds6-zvwm.3). */
     await p.setViewportSize({ width: 420, height: 700 });
     if (await p.$("#modal-overlay .modal")) await p.click(".modal-action");
-    await p.click(".term-series-detail");
+    await p.click("#term-tps-overlay .term-series");
     await p.waitForTimeout(150);
     const narrow = await p.evaluate(() => {
       const holder = document.querySelector("#modal-overlay .term-series-modal-chart");
