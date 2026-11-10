@@ -679,6 +679,197 @@ def test_bare_keys_still_go_through_an_open_draft(monkeypatch, args):
 
 
 # --------------------------------------------------------------------------- #
+# bash mode: a mode, not a line, so it survives the line being emptied
+# --------------------------------------------------------------------------- #
+def test_c_u_empties_the_query_and_keeps_bash_mode():
+    """The fact the whole state field exists for.
+
+    ``!`` opens Claude Code's bash mode and never enters the query, so the
+    composer is empty and still a shell. ``C-u`` empties the query; the mode
+    stays on, and the next Enter runs whatever follows (claunch-n8tji.1). The
+    character count cannot carry this — it is back to zero — so the mode is
+    tracked on its own.
+    """
+    s, _writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"!")
+    assert s._bash_mode is True
+    assert s._draft_chars == 1
+
+    s.note_human_input(at_terminal=True, data=b"\x15")
+    assert s._draft_chars == 0
+    assert s.draft_open() is False
+    assert s._bash_mode is True, "C-u does not leave bash mode"
+
+
+def test_submitting_or_erasing_the_line_leaves_bash_mode():
+    """The two keys that do end it. A submit runs the command and the mode
+    goes with the line; a backspace in the empty query is the key this
+    daemon sends to leave the mode, so a human pressing it has left too."""
+    s, _writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"!ls")
+    assert s._bash_mode is True
+
+    s.note_human_input(at_terminal=True, data=b"\r")
+    assert s._bash_mode is False, "a submitted shell command left the mode"
+
+    s.note_human_input(at_terminal=True, data=b"!")
+    # The first backspace deletes the line's only character; the mode is
+    # still on and the query is empty only after it. The second one lands on
+    # that empty query and is the key that leaves the mode.
+    s.note_human_input(at_terminal=True, data=b"\x7f")
+    assert s._bash_mode is True, "deleting a character is not the exit key"
+    s.note_human_input(at_terminal=True, data=b"\x7f")
+    assert s._bash_mode is False, "the exit key was pressed"
+
+
+def test_delete_forward_on_an_empty_shell_line_does_not_end_the_mode():
+    """Backspace and Delete subtract a character alike, but only on a line
+    that has one. On the empty query a backspace leaves the mode and Delete
+    does nothing, so treating the two as one would send the next message
+    into the shell (claunch-n8tji.1)."""
+    s, _writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"!")
+    s.note_human_input(at_terminal=True, data=b"\x15")
+
+    s.note_human_input(at_terminal=True, data=b"\x1b[3~")
+    assert s._bash_mode is True
+
+    s.note_human_input(at_terminal=True, data=b"\x7f")
+    assert s._bash_mode is False
+
+
+def test_a_frame_that_types_then_erases_leaves_the_mode_on(monkeypatch):
+    """Order inside one keystroke frame is the whole judgement.
+
+    ``b"l\\x7f"`` ends with an empty composer, but its backspace deleted a
+    character — that is not the key that leaves bash mode, which only works
+    on an already empty query. Reading the frame's net count instead of its
+    order said "the mode ended" and the next message went into the shell
+    (s1249-rev's review of claunch-n8tji.1).
+    """
+    monkeypatch.setattr(session_mod, "TYPING_GUARD", 0.0)
+    monkeypatch.setattr(session_mod, "TYPING_HOLD_TIMEOUT", 0.05)
+    s, writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"!")
+    s.note_human_input(at_terminal=True, data=b"\x15")  # the human clears it
+    assert s._bash_mode is True
+
+    s.note_human_input(at_terminal=True, data=b"l\x7f")
+    assert s._draft_chars == 0
+    assert s._bash_mode is True, "deleting a character is not the exit key"
+
+    asyncio.run(s.send_keys(["do X"]))
+    assert writes == [b"\x7f", b"do X"]
+
+
+def test_a_pasted_line_erased_in_the_same_frame_leaves_the_mode_on():
+    """The same ordering, with a bracketed paste in front of it: the paste
+    fills the shell line, two backspaces empty it again, and the composer is
+    still a shell."""
+    s, _writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"!")
+    s.note_human_input(at_terminal=True, data=b"\x15")
+
+    s.note_human_input(
+        at_terminal=True, data=b"\x1b[200~ls\x1b[201~\x7f\x7f"
+    )
+    assert s._draft_chars == 0
+    assert s._bash_mode is True
+
+
+def test_a_submit_on_an_empty_shell_query_leaves_the_mode_on():
+    """Enter on an empty bash line runs nothing, so it ends nothing. Reading
+    it as an exit would type the next message into the shell."""
+    s, _writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"!")
+    s.note_human_input(at_terminal=True, data=b"\x15")
+
+    s.note_human_input(at_terminal=True, data=b"\r")
+    assert s._bash_mode is True
+
+
+def test_ordinary_lines_never_set_bash_mode():
+    """The mode key is for the line that needs it. An abandoned ordinary line
+    must not have a backspace typed into its empty composer."""
+    s, _writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"an old thought")
+    assert s._bash_mode is False
+    s.note_human_input(at_terminal=True, data=b"\x15")
+    assert s._bash_mode is False
+
+
+def test_send_keys_leaves_bash_mode_before_typing(monkeypatch):
+    """The gap this round closes.
+
+    ``send_keys`` guarded on the open draft alone, so it asked "is there text
+    in the composer" — and after ``C-u`` there is none, while the composer is
+    still a shell. The text went in behind the mode and ran as a script on
+    its Enter. Now the mode is left first, with the one key that does not
+    also cut off the receiver's turn.
+    """
+    monkeypatch.setattr(session_mod, "TYPING_GUARD", 0.0)
+    monkeypatch.setattr(session_mod, "TYPING_HOLD_TIMEOUT", 0.05)
+    s, writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"!ls")
+    s.note_human_input(at_terminal=True, data=b"\x15")  # the human clears it
+    assert s._bash_mode is True
+
+    asyncio.run(s.send_keys(["do X"]))
+
+    assert writes == [b"\x7f", b"do X"]
+    assert s._bash_mode is False, "the exit key is sent once per mode"
+
+
+def test_send_keys_writes_no_extra_key_when_the_mode_is_off(monkeypatch):
+    """The other half of the byte pin: a composer that was never in bash mode
+    gets its text and nothing else."""
+    monkeypatch.setattr(session_mod, "TYPING_GUARD", 0.0)
+    monkeypatch.setattr(session_mod, "TYPING_HOLD_TIMEOUT", 0.05)
+    s, writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"a thought")
+    s.note_human_input(at_terminal=True, data=b"\x15")
+
+    asyncio.run(s.send_keys(["do X"]))
+
+    assert writes == [b"do X"]
+
+
+def test_send_keys_refuses_an_unsent_shell_command(monkeypatch):
+    """Text already in the shell line is someone's command. A backspace would
+    delete its last character and any text this path wrote would join it, so
+    the send is refused: the sender retries, the human's line stays whole."""
+    monkeypatch.setattr(session_mod, "TYPING_GUARD", 0.0)
+    monkeypatch.setattr(session_mod, "TYPING_HOLD_TIMEOUT", 0.05)
+    s, writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"!rm -rf build")
+    assert s._bash_mode is True
+
+    with pytest.raises(KeyboardHeld):
+        asyncio.run(s.send_keys(["do X"]))
+    assert writes == []
+    assert s._bash_mode is True, "a refusal writes nothing at all"
+
+
+def test_a_delivery_after_c_u_leaves_the_mode_it_left_on(monkeypatch):
+    """``deliver`` had the same hole as ``send_keys``, one branch narrower:
+    the abandoned-line fix was gated on a non-zero character count, and C-u
+    leaves zero. The mode is asked about on its own now."""
+    monkeypatch.setattr(session_mod, "TYPING_GUARD", 0.0)
+    monkeypatch.setattr(session_mod, "TYPING_HOLD_TIMEOUT", 0.05)
+    monkeypatch.setattr(session_mod, "PASTE_ENTER_DELAY", 0.0)
+    monkeypatch.setattr(session_mod, "delivery_stamp", lambda: "[T]")
+    s, writes = _fake_session()
+    s.note_human_input(at_terminal=True, data=b"!")
+    s.note_human_input(at_terminal=True, data=b"\x15")
+    assert s.draft_open() is False
+    assert s._bash_mode is True
+
+    assert asyncio.run(s.deliver("mesh: hello")) is True
+
+    assert writes == [b"\x7f", b"\x1b[200~[T]\rmesh: hello\x1b[201~", b"\r"]
+
+
+# --------------------------------------------------------------------------- #
 # and the same answer across the process boundary
 # --------------------------------------------------------------------------- #
 CHILD = (
