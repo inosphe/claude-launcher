@@ -3645,9 +3645,16 @@ v2 워커의 착지 요청은 기본으로 pull request를 거친다. 로컬 착
   `landing-queue` 타입이 이 필드를 선언한다. `pr_url`이 있는 행은 리더의 PR 후보
   (`gh pr merge --merge --match-head-commit <tip>`, claunch-yq80p.6)이고 없으면 로컬
   후보다. 마커는 `LANDING REQUEST @ <sha> @ <remote>/<브랜치> pr: <url>`이다.
-- 착지 판정: 착지 대기 프로브는 `claunch gate landed-check --landing`이다(값 없이
-  주면 `CFLOW_DATA_LANDING`을 읽는다). 판정 코드는 패키지의
+- 착지 판정: 착지 대기 프로브는 `claunch gate landed-check --landing --require-clean`이다
+  (값 없이 주면 `CFLOW_DATA_LANDING`을 읽는다). 판정 코드는 패키지의
   `claude_launcher.gates.landed_check`에 있어서 어느 저장소에서나 답한다.
+  `--require-clean`은 프로브가 셸에서 `git diff --quiet && git diff --cached
+  --quiet`를 부르던 절반을 게이트 안으로 들인 것이다 — 셸의 cwd는 착지 기록이
+  다른 저장소를 가리키는 회차에서 판정 대상과 다른 트리다(gds6-zvwm.3.3).
+  기록에 `merge`가 실려 있으면(자기 착지 회차가 `self-merge-apply`의 머지 커밋을
+  `landing-status`로 남긴다) 게이트는 동결 tip 대신 **그 커밋이 대상 브랜치에
+  있는지**를 직접 묻는다 — 리베이스·retip으로 tip이 바뀐 회차에도 답이 선다
+  (gds6-zvwm.3.1 규격 3).
   claude-launcher 체크아웃 안에서는 `claunch gate`가 그 체크아웃의
   `tools/landed_check.py`를 실행한다(claunch-bxxji.1).
   기록의 `medium`이 `pr`이면 `--target <remote>/<base> --fetch`와 같은 질문이 된다 —
