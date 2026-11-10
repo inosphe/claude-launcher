@@ -2364,7 +2364,9 @@ def test_settle_stall_asks_the_person_after_the_budget():
     assert stall.get("cases") == ["proceed", "keep-waiting"]
     with_ = call.get("with_") or {}
     assert {"lit": True} == with_.get("require_reason")
-    assert with_.get("criteria") == {"lit": ["deferrable"]}
+    # a card in the open list, not the folded history: the session is held here
+    # until this question is answered (qa-80084390, 2026-11-10)
+    assert "criteria" not in with_
     words = _words(f"{with_.get('topic', {}).get('lit', '')}\n"
                    f"{with_.get('context', {}).get('lit', '')}")
     # the two answers, and the material the person decides on

@@ -8620,15 +8620,20 @@ procedures:
                 # 지시다. 판정 재료는 e179c가 만든 것을 그대로 쓴다 — 남은 일감마다
                 # 누가 쥐고 어디서 막히는지를 질문의 근거에 적어, 사람이 의도가 아니라
                 # 사실 위에서 고르게 한다(그 재료가 없던 것이 e179c의 근거였다).
+                # 사람이 답할 때까지 세션은 이 질문 앞에서 대기 상태다. 그동안
+                # 반복 리마인더는 held다 — 이 ask가 열려 있는 한 데몬의 게이트 판정
+                # (`daemon/cflow2_web.waits_on_person`)이 참이고,
+                # `daemon/session_reminder`가 role·packs·goal·cflow 소스에 `held_at`을
+                # 찍는다. 답이 오면 그 표식이 첫 배달을 재무장시킨다.
                 - id: settle-stall
                   call: ask-user
                   bind: settle_stall
                   with:
                     require_reason: true
-                    # 기한이 없는 질문이라 답이 늦어도 잃는 것이 없다 — 알림이
-                    # `deferrable`을 선언해 창의 접힌 목록에서 빠진다(end-decision·
-                    # closure-choice와 같은 이유, th-3b3470).
-                    criteria: [deferrable]
+                    # 이 질문은 회차를 슬롯에 붙잡아 두므로(end-decision과 달리
+                    # 세션이 이 답을 기다려야 움직인다) 알림은 접힌 목록이 아니라
+                    # 다른 게이트와 같은 자리에 선다 — 사용자가 고른 답도 「카드가
+                    # 뜨는 질문」(1안)이었다(qa-80084390, 2026-11-10).
                     topic: |
                       이 세션을 지금 끝낼 것인가(proceed), 보드가 바뀔 때까지 더 기다릴
                       것인가(keep-waiting). 3분 간격 열 번(30분)의 재확인이 보드를 다시
