@@ -751,7 +751,7 @@ def _identity_block(
             )
         )
     if workflow and workflow_version == 2 and passive:
-        # A run with no task and no choice (chart_is_passive): the same
+        # A run with no task and no agent choice (chart_is_passive): the same
         # answer as its opening block, so the two never disagree.
         lines.append(
             f"This session runs under the cflow v2 run of workflow {workflow!r}"
@@ -1190,24 +1190,20 @@ def _start_v2(plan: Plan, *, name: str, cwd: str) -> dict:
     }
 
 
-#: Node types that give the run's driver something to do: a task to report,
-#: a choice to take, a group whose members are forked tasks.
-_DRIVER_NODE_TYPES = frozenset({"task", "choose", "group"})
-
-
 def chart_is_passive(chart) -> bool:
-    """Whether a v2 definition has nothing for its driver to do.
+    """Whether a v2 definition has nothing for its driver to do
+    (:func:`claude_launcher.cflow2.ir.chart_is_passive`).
 
-    Such a run (gds-job-v2: one wait inside a deadline, claunch-fvbz0) moves
-    and ends on the engine's own clock. Its opening must not send the agent
-    to flow_status: the session's harness may have no cflow tools at all
-    (pi), and an agent told to drive a run it cannot drive spends turns on
-    it instead of the opening task.
+    Such a run (gds-job-v2: one wait inside a deadline, claunch-fvbz0; its
+    budget gate is the user's, claunch-l0pak) moves and ends on the engine's
+    own clock. Its opening must not send the agent to flow_status: the
+    session's harness may have no cflow tools at all (pi), and an agent told
+    to drive a run it cannot drive spends turns on it instead of the opening
+    task.
     """
-    nodes = getattr(chart, "nodes", None)
-    if not nodes:
-        return False
-    return not any(getattr(n, "type", None) in _DRIVER_NODE_TYPES for n in nodes.values())
+    from ..cflow2 import ir as cflow2_ir
+
+    return cflow2_ir.chart_is_passive(chart)
 
 
 def open_with(session, block: str, *, before=None) -> None:

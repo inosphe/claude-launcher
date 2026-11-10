@@ -568,6 +568,34 @@ def subtree_is_flat(chart: Chart, node_id: str) -> bool:
 FORCE_TARGET = "force_target"
 
 
+#: Node types that give a run's driver something to do: a task to report,
+#: an agent's choice to take, a group whose members are forked tasks.
+DRIVER_NODE_TYPES = frozenset({"task", "choose", "group"})
+
+
+def is_driver_node(node: "Node") -> bool:
+    """A node the run's driver has to act on. A ``choose`` whose chooser is
+    the user is a person's (or the parent's) gate, not the driver's."""
+    if node.type not in DRIVER_NODE_TYPES:
+        return False
+    if node.type == "choose":
+        return (node.props or {}).get("chooser", CHOOSER_AGENT) != CHOOSER_USER
+    return True
+
+
+def chart_is_passive(chart: Chart) -> bool:
+    """Whether a definition has nothing for its driver to do: no task, no
+    agent's choice, no fork group. Such a run (gds-job-v2, claunch-fvbz0)
+    moves on the engine's clock and on people's picks; its driver -- a pi
+    agent with no cflow tools -- is never sent to flow_status: not by its
+    opening, and not by a nudge after a person acted on the run
+    (claunch-l0pak's optional budget gate)."""
+    nodes = getattr(chart, "nodes", None)
+    if not nodes:
+        return False
+    return not any(is_driver_node(n) for n in nodes.values())
+
+
 def force_slot(chart: Chart, parent_id: str, child_id: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """Where ``child_id`` sits under ``parent_id``, as a forced move would seat
     it: ``(slot, "")`` with the role the child plays and the parent's frame
