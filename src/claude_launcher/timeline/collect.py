@@ -218,7 +218,8 @@ class Collector:
                 "t_close": norm_t(r.get("decided_at")) if state != "open" else None,
                 "state": state, "closer": None if state == "open" else f"{st} ({r.get('decided_by') or '주체 미기록'})",
                 "title": f"kill 승인 요청: {r.get('target')}", "body": r.get("reason") or "",
-                "payload": {"requester": r.get("session"), "force": r.get("force"), "status": st},
+                "payload": {"requester": r.get("session"), "force": r.get("force"), "status": st,
+                            "target_role": r.get("target_role")},
             })
         spawns = (await self.c.get("/api/spawn-requests")).get("requests") or []
         for r in spawns:
@@ -233,7 +234,8 @@ class Collector:
                 "state": state, "closer": None if state == "open" else f"{st} ({r.get('decided_by') or '주체 미기록'})",
                 "title": f"{r.get('kind') or 'spawn'} 승인 요청: {spec.get('name') or spec.get('handle') or ''}",
                 "body": (r.get("reason") or "") + ("\n\n" + spec.get("task", "") if spec.get("task") else ""),
-                "payload": {"deadline": r.get("deadline"), "spec": {k: spec.get(k) for k in ("name", "handle", "role", "workflow")}, "status": st},
+                "payload": {"deadline": r.get("deadline"), "spec": {k: spec.get(k) for k in ("name", "handle", "role", "workflow")}, "status": st,
+                            "kind": r.get("kind"), "scope": r.get("scope"), "target": r.get("target")},
             })
         rr = (await self.c.get("/api/daemon/restart-request")).get("request")
         if isinstance(rr, dict) and rr:

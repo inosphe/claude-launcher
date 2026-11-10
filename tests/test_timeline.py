@@ -203,6 +203,50 @@ def test_thread_read_pages_through_the_daemon(home, tmp_path):
     asyncio.run(run())
 
 
+def test_approval_requests_are_answered_on_the_dashboards_paths(home, tmp_path):
+    """kill, spawn (and resume) and restart requests get their answers from the
+    timeline (th-4c735a 2026-11-10): the daemon paths are the ones the
+    dashboard's notice cards post to, the ledger must hold the request as
+    open, and an answer the request does not offer is refused before any
+    daemon call."""
+    def req(key, source, session, **payload):
+        return {"key": key, "kind": "decision", "source": source, "session": session,
+                "t": "2026-11-10T00:00:00Z", "state": "open", "title": key,
+                "payload": payload}
+
+    async def run():
+        app, svc = _app(tmp_path)
+        svc.ledger.upsert_events([
+            req("kill:k1", "kill", "w1", requester="lead"),
+            req("spawn:s1", "spawn", "lead", kind="spawn", scope="child"),
+            req("spawn:r1", "spawn", "lead", kind="resume"),
+            req("restart:x1", "restart", "w2"),
+        ])
+        client = await _client(app)
+
+        async def send(name, key, decision):
+            svc.client.calls.clear()
+            resp = await client.post(f"/api/timeline/cmd/{name}",
+                                     json={"key": key, "decision": decision}, headers=AUTH)
+            return resp.status, [c[1] for c in svc.client.calls if c[0] == "POST"]
+
+        try:
+            assert await send("kill.answer", "kill:k1", "maybe") == (400, [])
+            assert await send("spawn.answer", "spawn:s1", "spawn") == (400, [])
+            assert await send("restart.answer", "restart:x1", "now") == (400, [])
+            assert await send("kill.answer", "spawn:s1", "approve") == (404, [])
+            assert await send("kill.answer", "kill:k1", "reject") == (200, ["/api/kill-requests/k1/reject"])
+            # answered: the ledger holds it closed now, so a second press is refused
+            assert await send("kill.answer", "kill:k1", "approve") == (409, [])
+            assert await send("spawn.answer", "spawn:s1", "extend") == (200, ["/api/spawn-requests/s1/extend"])
+            assert await send("spawn.answer", "spawn:r1", "spawn") == (200, ["/api/spawn-requests/r1/spawn"])
+            assert await send("restart.answer", "restart:x1", "reject") == (200, ["/api/daemon/restart-request/reject"])
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_ledger_lives_in_the_daemon_dir(home):
     from claude_launcher.daemon import paths
 

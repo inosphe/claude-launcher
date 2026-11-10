@@ -6,9 +6,12 @@ ledger (the event exists, is a decision of the right source and still open,
 the option is one the record offers) and builds the daemon call itself. A
 command not listed in :data:`COMMANDS` is refused (claunch-al7b9 D3 Q5).
 
-Not listed on purpose (display only in phase 1, claunch-al7b9.2): kill,
-spawn, resume, restart and reposync approvals, mesh join/wire requests, plan
-and wrapup decisions. Those decisions carry a link to the dashboard instead.
+Approval requests (th-4c735a 2026-11-10, claunch-al7b9.2): ``kill.answer``,
+``spawn.answer`` (spawn and resume) and ``restart.answer`` post to the same
+daemon paths the dashboard's notice cards do. Plan and wrapup decisions are
+taken in the session's own panes; the page opens those panes instead.
+Still not listed: reposync approvals and mesh join/wire requests (the ledger
+does not collect them).
 
 Every command, accepted or refused by the daemon, is written to the ledger's
 ``commands`` table; an accepted command on a decision marks it closed by the
@@ -148,6 +151,46 @@ def session_input(ledger: Ledger, body: dict):
     return f"/api/sessions/{_q(name)}/deliver", {"text": _text(body)}, None, name
 
 
+def kill_answer(ledger: Ledger, body: dict):
+    """Approve or reject an agent's request to end a session (th-4c735a
+    2026-11-10, the kill part of claunch-al7b9.2). The daemon path is the one
+    the dashboard's kill card posts to (``app.js`` killGatePost); the ledger
+    must still hold the request as open, so a request answered elsewhere is
+    refused here with 409 rather than sent again."""
+    row, p = _open_decision(ledger, body.get("key"), "kill")
+    decision = str(body.get("decision") or "")
+    if decision not in ("approve", "reject"):
+        raise CommandError(400, "decision must be 'approve' or 'reject'")
+    rid = row["key"].split(":", 1)[1]
+    return f"/api/kill-requests/{_q(rid)}/{decision}", {}, row["key"], row["session"]
+
+
+def spawn_answer(ledger: Ledger, body: dict):
+    """An agent's request for a new session (or to resume one): the answers
+    the dashboard's spawn card offers (``app.js`` spawnGateButtons) except
+    Manual, which is a form and stays on the dashboard."""
+    row, p = _open_decision(ledger, body.get("key"), "spawn")
+    decision = str(body.get("decision") or "")
+    allowed = ("approve", "spawn", "reject", "extend") if p.get("kind") == "resume" \
+        else ("approve", "reject", "extend")
+    if decision not in allowed:
+        raise CommandError(400, f"decision must be one of {list(allowed)}")
+    rid = row["key"].split(":", 1)[1]
+    return f"/api/spawn-requests/{_q(rid)}/{decision}", {}, row["key"], row["session"]
+
+
+def restart_answer(ledger: Ledger, body: dict):
+    """A session's request to restart the daemon. The daemon holds one at a
+    time, so the path names no id; the ledger still has to hold this one as
+    open. Approve sends no options: a PTY host on older code makes the daemon
+    refuse with 409 and the dashboard card offers the two ways on from there."""
+    row, _ = _open_decision(ledger, body.get("key"), "restart")
+    decision = str(body.get("decision") or "")
+    if decision not in ("approve", "reject", "extend"):
+        raise CommandError(400, "decision must be 'approve', 'reject' or 'extend'")
+    return f"/api/daemon/restart-request/{decision}", {}, row["key"], row["session"]
+
+
 COMMANDS: Dict[str, Callable] = {
     "gate.answer": gate_answer,
     "qa.answer": qa_answer,
@@ -155,6 +198,9 @@ COMMANDS: Dict[str, Callable] = {
     "thread.reply": thread_reply,
     "thread.ack": thread_ack,
     "session.input": session_input,
+    "kill.answer": kill_answer,
+    "spawn.answer": spawn_answer,
+    "restart.answer": restart_answer,
 }
 
 
