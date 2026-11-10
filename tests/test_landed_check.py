@@ -50,6 +50,17 @@ def _load():
 landed_check = _load()
 
 
+@pytest.fixture(autouse=True)
+def no_fleet(monkeypatch):
+    """The record-driven checkout lookup asks the daemon for its worktree
+    inventory. A unit test is not on that machine's fleet, so the inventory is
+    empty unless a test gives one -- which also keeps a live daemon out of the
+    assertions below (gds6-zvwm.3.1)."""
+    from claude_launcher.gates import landed_check as impl
+
+    monkeypatch.setattr(impl, "_record_worktrees", lambda: ([], ""))
+
+
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
@@ -516,6 +527,110 @@ def test_a_local_path_remote_is_not_compared(tmp_path):
     rec = json.dumps({"medium": "pr", "remote": "ghe", "base": "master",
                       "repo": "ghe.example/org/claunch"})
     assert _run(worker, "--landing", rec) == 0
+
+
+# --------------------------------------------------------------------------- #
+# the record's repository is not this checkout (gds6-zvwm.3.1)
+# --------------------------------------------------------------------------- #
+# Measured on a live round: the session stood in gds6, its branch was published
+# to claunch, and the wait probe answered 2 on every poll -- so the round
+# stopped at a person's confirmed/held question although git had the landing.
+# The gate now asks the question in a checkout of the record's repository.
+def _other_repo(tmp_path: Path, landed: bool) -> Path:
+    """A repository that fetches from the record's ``repo``, with a ``feature``
+    branch that landed into ``master`` as a ``--no-ff`` merge (or did not)."""
+    repo = tmp_path / "other"
+    repo.mkdir()
+    _git(repo, "init", "-b", "master")
+    _commit(repo, "base")
+    _with_url(repo, "origin", "git@ghe.example:org/claunch.git")
+    _git(repo, "checkout", "-b", "feature")
+    _commit(repo, "work")
+    if landed:
+        _git(repo, "checkout", "master")
+        _git(repo, "merge", "--no-ff", "-m", "land feature", "feature")
+        _git(repo, "checkout", "feature")
+    return repo
+
+
+def _inventory(*paths: Path) -> list:
+    rows = []
+    for path in paths:
+        head = _git(path, "rev-parse", "HEAD").strip()
+        rows.append({"root": str(path), "path": str(path), "head": head[:12],
+                     "branch": "feature", "sessions": []})
+    return rows
+
+
+def _record(repo: Path, **extra) -> str:
+    return json.dumps({"medium": "local", "remote": "origin",
+                       "repo": "ghe.example/org/claunch",
+                       "tip": _git(repo, "rev-parse", "feature").strip(), **extra})
+
+
+def test_a_record_for_another_repository_is_asked_there(base, tmp_path, monkeypatch, capsys):
+    """This checkout is gds6 and the record is about claunch: the frozen tip is
+    not here, and the daemon's inventory names the claunch worktree that has
+    it. The answer is that worktree's, not "cannot tell"."""
+    from claude_launcher.gates import landed_check as impl
+
+    other = _other_repo(tmp_path, landed=False)
+    monkeypatch.setattr(impl, "_record_worktrees", lambda: (_inventory(other), ""))
+    assert _run(base, "--landing", _record(other)) == 1
+    assert capsys.readouterr().err == ""
+
+
+def test_the_landing_it_finds_there_reads_landed(base, tmp_path, monkeypatch, capsys):
+    from claude_launcher.gates import landed_check as impl
+
+    other = _other_repo(tmp_path, landed=True)
+    monkeypatch.setattr(impl, "_record_worktrees", lambda: (_inventory(other), ""))
+    assert _run(base, "--landing", _record(other)) == 0
+    assert "landed" in capsys.readouterr().out
+
+
+def test_the_record_s_own_worktree_is_used_before_the_inventory(base, tmp_path, capsys):
+    """A run that recorded where its branch lives needs no daemon at all."""
+    other = _other_repo(tmp_path, landed=True)
+    assert _run(base, "--landing", _record(other, worktree=str(other))) == 0
+    assert "landed" in capsys.readouterr().out
+
+
+def test_a_worktree_of_another_repository_is_not_taken_for_it(base, tmp_path, monkeypatch, capsys):
+    """The inventory's rows are named, not trusted: a worktree that does not
+    fetch from the record's repository cannot move the question into it."""
+    from claude_launcher.gates import landed_check as impl
+
+    other = _other_repo(tmp_path, landed=True)
+    _git(other, "remote", "set-url", "origin", "git@ghe.example:org/gds6.git")
+    monkeypatch.setattr(impl, "_record_worktrees", lambda: (_inventory(other), ""))
+    assert _run(base, "--landing", _record(other)) == landed_check.CANNOT_TELL
+    assert "no checkout of ghe.example/org/claunch" in capsys.readouterr().err
+
+
+def test_the_frozen_tip_comes_from_the_runs_commit_when_the_record_has_none(
+        base, tmp_path, monkeypatch, capsys):
+    """``data.landing`` says where and how, ``data.commit`` says which commit;
+    the probe carries both, and the search for the branch needs the tip."""
+    from claude_launcher.gates import landed_check as impl
+
+    _with_url(base, "origin", "git@ghe.example:org/gds6.git")
+    other = _other_repo(tmp_path, landed=True)
+    monkeypatch.setattr(impl, "_record_worktrees", lambda: (_inventory(other), ""))
+    monkeypatch.setenv(impl.COMMIT_ENV,
+                       json.dumps({"tip": _git(other, "rev-parse", "feature").strip()}))
+    rec = json.dumps({"medium": "local", "remote": "origin",
+                      "repo": "ghe.example/org/claunch"})
+    assert _run(base, "--landing", rec) == 0
+    assert "landed" in capsys.readouterr().out
+
+
+def test_when_no_checkout_of_it_is_known_the_answer_stays_cannot_tell(base, tmp_path, capsys):
+    _with_url(base, "origin", "git@ghe.example:org/gds6.git")
+    other = _other_repo(tmp_path, landed=True)
+    assert _run(base, "--landing", _record(other)) == landed_check.CANNOT_TELL
+    err = capsys.readouterr().err
+    assert "another repository" in err and "no checkout of it was found" in err
 
 
 # --------------------------------------------------------------------------- #

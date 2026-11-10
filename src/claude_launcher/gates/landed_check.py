@@ -41,10 +41,17 @@ Exit code 0 = landed, 1 = not yet, 2 = could not tell.
 ``--landing`` (the v2 run's ``data.landing``) also says *which repository*
 the question is about. When the checkout resolved here is a different one --
 its ``<remote>`` URL is not the record's ``repo``, or the record's ``tip`` is
-not a commit here -- the answer is 2, not 1: a session standing in one
-repository whose branch lives in another would otherwise read "not yet" until
-the wait's 24-hour clock ran out, because "not yet" never turns undecidable
-(gds6-zvwm.1).
+not a commit here -- the gate asks the question in a checkout of the record's
+own repository instead of answering 2 (gds6-zvwm.3.1): the record's
+``worktree`` when it names one, else the worktree the daemon's inventory
+reports for that repository at that tip, else the worktree this session
+stands in among that repository's. Before that lookup existed, a session
+standing in one repository whose branch lives in another read "not yet" until
+the wait's 24-hour clock ran out (1 never turns undecidable), or -- once
+``--landing`` was compared against the checkout -- answered 2 on every poll
+and stopped the round at a person's question even though git had the landing
+(gds6-zvwm.1, gds6-zvwm.3.1). Only when no such checkout can be found does the
+answer stay 2, and the sentence then says what was searched.
 
 ``--target`` narrows the question to one branch and asks plain ancestry
 instead, which is what a nested worker wants (its target is the parent's
@@ -273,7 +280,9 @@ def _landing_mismatch(repo: Path, how: str, rec: dict) -> Optional[str]:
     "does <remote>/<base> contain my HEAD" is asked of the wrong HEAD and
     answers "not yet" forever -- 1, not 2, so the wait never turns
     undecidable and the round sits out its 24-hour clock. Each fact below
-    that contradicts the record makes the answer "cannot tell" instead.
+    that contradicts the record names that instead of answering, and the
+    caller then asks the same question in a checkout of the record's own
+    repository (:func:`_checkout_for_record`, gds6-zvwm.3.1).
     A fact that cannot be read (no ``repo`` in the record, a local-path
     remote) is no contradiction: the check stays as it was.
     """
@@ -288,13 +297,147 @@ def _landing_mismatch(repo: Path, how: str, rec: dict) -> Optional[str]:
         if have is not None and have != want:
             return (f"this checkout ({repo}, {how}) is {have}, but the landing "
                     f"record is about {want} -- the branch lives in another "
-                    f"repository. Run the check there (--repo <that worktree>)")
+                    f"repository")
     tip = str(rec.get("tip") or "").strip()
     if tip and _git(repo, "cat-file", "-e", f"{tip}^{{commit}}").returncode != 0:
         return (f"the landing record's tip {tip[:12]} is not a commit in this "
                 f"checkout ({repo}, {how}) -- the branch lives in another "
-                f"repository. Run the check there (--repo <that worktree>)")
+                f"repository")
     return None
+
+
+#: The daemon route that lists the launcher worktrees of every repository the
+#: fleet has touched (:mod:`claude_launcher.daemon.worktree_inventory`). It is
+#: how a gate that runs in one repository finds a checkout of another: the
+#: daemon is the only holder of that map (gds6-zvwm.3.1).
+WORKTREES_PATH = "/api/worktrees"
+#: Ceiling on that call. The route walks every repository the fleet has touched
+#: (measured at 1.9s for about 560 worktrees of two repositories), so the 3s a
+#: status probe uses is not enough for it; this is spent only on the path where
+#: the record's repository is not this checkout.
+WORKTREES_TIMEOUT = 10.0
+
+
+#: The probe environment variable that carries ``data.commit`` -- the run's own
+#: frozen tip. ``data.landing`` records where and how a landing happens, not
+#: which commit it is about (that is this run's ``commit`` step's answer), so a
+#: probe searching another repository for the branch needs both.
+COMMIT_ENV = "CFLOW_DATA_COMMIT"
+
+
+def _record_tip(rec: dict) -> str:
+    """The commit the landing is about: the record's own ``tip``, else the
+    run's ``data.commit.tip`` from the probe environment (empty when neither)."""
+    tip = str(rec.get("tip") or "").strip()
+    if tip:
+        return tip
+    raw = (os.environ.get(COMMIT_ENV) or "").strip()
+    if not raw or raw == "null":
+        return ""
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return ""
+    return str(doc.get("tip") or "").strip() if isinstance(doc, dict) else ""
+
+
+def _record_worktrees() -> Tuple[List[dict], str]:
+    """Every launcher worktree the daemon knows, flattened to
+    ``{root, path, head, branch, sessions}`` rows -- or ``([], why)``.
+
+    Degrades quietly, like every other best-effort lookup in this workflow: no
+    daemon, an old daemon without the route, an unreadable answer all leave the
+    caller exactly where it was before this existed.
+    """
+    try:
+        from .. import daemon_client
+    except Exception:  # noqa: BLE001 - no package, no client
+        return [], "the claunch daemon client is not importable"
+    client = daemon_client.connect()
+    if client is None:
+        # connect() answers None both for "nothing is running" and for "it is
+        # too busy to answer"; the sentence has to allow for both.
+        return [], "the claunch daemon did not answer (not running, or too busy)"
+    try:
+        doc = client.get(WORKTREES_PATH, timeout=WORKTREES_TIMEOUT) or {}
+    except daemon_client.DaemonClientError as exc:
+        return [], f"the daemon did not answer ({exc})"
+    repos = doc.get("repos") if isinstance(doc, dict) else None
+    if not isinstance(repos, list):
+        return [], "the daemon's worktree inventory was unreadable"
+    rows: List[dict] = []
+    for repo in repos:
+        if not isinstance(repo, dict):
+            continue
+        root = str(repo.get("root") or "")
+        worktrees = repo.get("worktrees")
+        if not root or not isinstance(worktrees, list):
+            continue
+        for row in worktrees:
+            if isinstance(row, dict) and row.get("path"):
+                rows.append({**row, "root": root})
+    return rows, ""
+
+
+def _checkout_for_record(rec: dict) -> Tuple[Optional[Path], str]:
+    """A checkout of the repository the landing record names, or ``(None, why)``.
+
+    The order is evidence first: the record's own ``worktree`` when a run
+    recorded one, then the worktree whose HEAD *is* the frozen tip (the branch
+    this round froze is checked out where it was committed), then the worktree
+    this session stands in among that repository's -- the same session that
+    filed the landing is the one asking. A candidate has to be a checkout of
+    the record's repository (one of its remote URLs spells the record's
+    ``repo``) and to hold the record's tip, so a name collision cannot move
+    the question into an unrelated tree.
+    """
+    want = str(rec.get("repo") or "").strip().strip("/").lower()
+    tip = _record_tip(rec)
+    session = (os.environ.get("CLAUNCH_SESSION") or "").strip()
+
+    def usable(path: Path) -> bool:
+        if not path or not str(path) or not path.is_dir():
+            return False
+        if want and not _is_record_repo(path, want):
+            return False
+        return not tip or _git(
+            path, "cat-file", "-e", f"{tip}^{{commit}}").returncode == 0
+
+    named = str(rec.get("worktree") or "").strip()
+    if named and usable(Path(named)):
+        return Path(named), "the landing record's worktree"
+    rows, why = _record_worktrees()
+    if not rows:
+        return None, why
+    by_tip = [r for r in rows
+              if tip and str(r.get("head") or "").startswith(tip[:12])]
+    mine = [r for r in rows
+            if session and any(isinstance(s, dict) and s.get("name") == session
+                               for s in (r.get("sessions") or []))]
+    for group in (by_tip, mine):
+        for row in group:
+            path = Path(str(row.get("path") or ""))
+            if usable(path):
+                return path, "the daemon's worktree inventory"
+    label = want or "the record's repository"
+    return None, (
+        f"no checkout of {label} carrying the record's tip "
+        f"{tip[:12] or '(none named)'} is known here "
+        f"({len(rows)} worktree(s) searched)")
+
+
+def _is_record_repo(path: Path, want: str) -> bool:
+    """Does ``path`` fetch from the repository ``want`` names?"""
+    remotes = _git(path, "remote")
+    if remotes.returncode != 0:
+        return False
+    for remote in (r.strip() for r in remotes.stdout.splitlines()):
+        if not remote:
+            continue
+        url = _git(path, "remote", "get-url", remote)
+        if url.returncode == 0 and _repo_slug(url.stdout.strip()) == want:
+            return True
+    return False
 
 
 def _apply_landing(args: argparse.Namespace) -> Optional[str]:
@@ -364,8 +507,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             "medium (or null) leaves the local question as it is. An explicit "
             "--target wins over the record. When the record names a repo "
             "(host/owner/repo) its remote here does not point at, or a tip "
-            "this checkout does not have, the answer is 2 (cannot tell): the "
-            "branch lives in another repository (gds6-zvwm.1)."
+            "this checkout does not have, the question moves to a checkout of "
+            "that repository -- the record's `worktree`, else one the daemon's "
+            "worktree inventory reports at that tip -- because the branch "
+            "lives in another repository (gds6-zvwm.1, gds6-zvwm.3.1). Only "
+            "when none can be found is the answer 2 (cannot tell)."
         ),
     )
     args = parser.parse_args(argv)
@@ -379,8 +525,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         rec, _ = _parse_landing(args.landing)
         why = _landing_mismatch(repo, how, rec) if rec else None
         if why:
-            print(f"cannot tell: {why}", file=sys.stderr)
-            return CANNOT_TELL
+            # The record is about another repository: ask the question in a
+            # checkout of *that* one rather than answering "cannot tell" on a
+            # clock (gds6-zvwm.3.1).
+            other, how_other = _checkout_for_record(rec)
+            if other is None:
+                print(
+                    f"cannot tell: {why}; {how_other or 'no checkout of it was found'}. "
+                    f"Run the check there (--repo <that worktree>)",
+                    file=sys.stderr,
+                )
+                return CANNOT_TELL
+            repo, how = other, how_other
 
     if args.fetch:
         if not args.target:
