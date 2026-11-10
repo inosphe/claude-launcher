@@ -70,6 +70,23 @@ const all = (node = root) => [node, ...node.children.flatMap(c => typeof c === '
 const button = label => all().find(n => n.tag === 'button' && n.textContent === label);
 const labelled = label => all().find(n => n.attributes['aria-label'] === label);
 const texts = tag => all().filter(n => n.tag === tag).map(n => n.textContent);
+/* Theme (claunch-d0hji.1): the light page is derived by theme.js, which
+   rewrites every colour in the sheet -- a hand-written light block would be
+   rewritten too and come back dark. So the fleet tokens are written once,
+   dark, and their derived values must read as a light page. */
+{
+  const css = fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/style.css'), 'utf8');
+  assert(!/data-theme="light"\][^{]*#fleet-view/.test(css), 'no hand-written light rule for #fleet-view');
+  const block = /#fleet-view \{([^}]*)\}/.exec(css)[1];
+  const token = name => new RegExp(`${name}:\\s*([^;]+);`).exec(block)[1].trim();
+  const theme = require(path.join(__dirname, '../../src/claude_launcher/web/static/theme.js'));
+  const lum = c => { const [r, g, b] = theme.parseColor(c); return (Math.max(r, g, b) + Math.min(r, g, b)) / 2 / 255; };
+  for (const name of ['--fl-background', '--fl-panel-background', '--fl-raise-background']) {
+    assert(lum(token(name)) < 0.2, `${name} is dark in the dark theme`);
+    assert(lum(theme.lightValue(token(name), name)) > 0.8, `${name} turns light in the light theme`);
+  }
+  assert(lum(theme.lightValue(token('--fl-text'), '--fl-text')) < 0.2, '--fl-text turns dark in the light theme');
+}
 async function settle() { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); }
 async function tick() { const due = timers; timers = []; due.forEach(fn => fn()); await settle(); }
 (async () => {
