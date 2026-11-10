@@ -314,7 +314,7 @@ globalThis.FleetPage = (() => {
     form.appendChild(node("h3", "fl-step", "1 · 프리셋"));
     const cards = node("div", "fl-presets");
     for (const p of meta.presets) {
-      const c = node("button", `fl-preset${p.name === L.preset ? " fl-on" : ""}${p.errors.length ? " fl-bad" : ""}`);
+      const c = node("button", `wf-btn fl-preset${p.name === L.preset ? " fl-on" : ""}${p.errors.length ? " fl-bad" : ""}`);
       c.type = "button";
       c.setAttribute("aria-label", `프리셋 ${p.name}`);
       c.appendChild(node("strong", null, p.title || p.name));
