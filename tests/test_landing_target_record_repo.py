@@ -139,6 +139,53 @@ def test_a_tip_already_in_the_records_trunk_names_that_checkout(repos):
     assert str(session) not in refused
 
 
+def test_the_router_is_handed_the_record_worktree(repos, monkeypatch):
+    """The refusal and the routing must measure the same checkout.
+
+    ``push_landing`` reads the repository from ``cflow_landing.common_dir``
+    of the checkout it is given, and picks the holder by it. Handed the
+    session's slot directory it looked for a holder in the session's
+    repository and dropped the round's (``takes landings for another
+    repository``); the refusal above it, meanwhile, had already been fixed
+    to measure the record's worktree. Measured as they really are: the cwd
+    ``_push`` receives and the worktree the record names differ.
+    """
+    session, land = repos
+    _patch_state(monkeypatch, {"data": {"landing": {"worktree": str(land)}}})
+    seen = {}
+
+    def fake_push_landing(manager, mesh, *, cwd, session, target, items, cwds, tid=None):
+        seen["cwd"] = cwd
+        return True, "routed"
+
+    monkeypatch.setattr(cflow2_triggers, "push_landing", fake_push_landing)
+    ok, detail = cflow2_triggers._push(
+        None, str(session), "w1", {"to": "parent:landing"}, True, [str(session)],
+        lambda c, s: _facts(session), scope="w1")
+
+    assert ok and detail == "routed"
+    assert seen["cwd"] == str(land)
+
+
+def test_a_run_without_a_record_still_routes_from_its_own_checkout(tmp_path, monkeypatch):
+    """No record keeps the old answer: the checkout the push arrived with."""
+    session = _repo(tmp_path / "session", branch="feature")
+    _patch_state(monkeypatch, {"data": {}})
+    seen = {}
+
+    def fake_push_landing(manager, mesh, *, cwd, session, target, items, cwds, tid=None):
+        seen["cwd"] = cwd
+        return True, "routed"
+
+    monkeypatch.setattr(cflow2_triggers, "push_landing", fake_push_landing)
+    ok, _detail = cflow2_triggers._push(
+        None, str(session), "w1", {"to": "parent:landing"}, True, [str(session)],
+        lambda c, s: _facts(session), scope="w1")
+
+    assert ok
+    assert seen["cwd"] == str(session)
+
+
 def test_the_endpoint_reports_what_it_measured(tmp_path, monkeypatch):
     """The probe's answer carries the checkout it measured, so a reader can
     tell "nobody takes this in B" from "nobody takes this in A"."""

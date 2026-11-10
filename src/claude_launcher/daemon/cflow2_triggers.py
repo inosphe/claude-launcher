@@ -748,12 +748,16 @@ def _push(manager: Any, cwd: str, session: str, push: Dict[str, Any], landing: b
         return False, ("a trigger pushes to 'parent:<collection>' or 'leader:<collection>', "
                        f"not {push.get('to')!r}")
     facts = facts_fn(cwd, session)
+    routed_in = cwd
     if landing:
         # The run's landing record names the checkout it lands from. A round
         # working in another repository's worktree must be measured there:
         # its session checkout's tip is no evidence about the round's tip
         # (gds6-zvwm.3.3.1.1).
-        facts = facts_in(landing_checkout(cwd, scope), facts, session)
+        recorded = landing_checkout(cwd, scope)
+        if recorded:
+            routed_in = recorded
+            facts = facts_in(recorded, facts, session)
         # The v1 trigger's reasons, word for word where they apply.
         if not facts.get("head"):
             return False, f"no commit readable in {cwd}"
@@ -770,7 +774,12 @@ def _push(manager: Any, cwd: str, session: str, push: Dict[str, Any], landing: b
     except PushError as exc:
         return False, str(exc)
     if name == LANDING:
-        return push_landing(manager, mesh, cwd=cwd, session=session, target=target,
+        # The router reads the repository from this checkout's common dir, so
+        # it must be the one the round lands from -- the same one the refusal
+        # above measured. Handing it the slot directory kept routing to the
+        # session's repository and dropped the round's landing holder
+        # (gds6-zvwm.3.3.1.1).
+        return push_landing(manager, mesh, cwd=routed_in, session=session, target=target,
                             items=items, cwds=cwds, tid=tid)
     to = push_to_leader if target == "leader" else push_to_parent
     return to(manager, session=session, name=name, items=items, cwds=cwds, tid=tid)
