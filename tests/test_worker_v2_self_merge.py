@@ -82,9 +82,16 @@ def _chart(tmp_path):
     flow = {
         "cflow": 2, "name": "self-merge-drive",
         "data": {"self_merge": {"armed": False, "reason": None},
+                 # ``worktree`` rides in the record (gds6-zvwm.3.3.1): every
+                 # step that writes ``data.landing`` whole must carry it, or a
+                 # self-merge round silently loses the checkout the landing
+                 # gate reads. It is here so the retip below can be measured --
+                 # with the key absent, a dropped wiring answers ``None`` and
+                 # no test notices.
                  "landing": {"medium": "pr", "remote": "origin", "repo": "h/o/r",
                              "base": "master", "pr_url": None, "pr_number": 7,
-                             "tip": "b0", "status": "open"},
+                             "tip": "b0", "status": "open",
+                             "worktree": "/w/self-merge-round"},
                  "claim": {"issue": "x-1", "how": "claimed"}},
         "procedures": {
             "self-merge": procs["self-merge"],
@@ -256,6 +263,11 @@ def test_the_rebased_tip_replaces_the_reviewed_tip_in_the_landing_record(
     assert landing["tip"] == "b1", landing
     # every other field of the record is carried as it was
     assert (landing["pr_number"], landing["repo"], landing["status"]) == (7, "h/o/r", "open")
+    # including the worktree: the retip rewrites ``data.landing`` whole, so a
+    # dropped wiring here leaves the landing gate with no checkout to read
+    # (gds6-zvwm.3.3.1 -- the reviewer's mutant: delete this line's wiring and
+    # every other self-merge test stays green)
+    assert landing["worktree"] == "/w/self-merge-round", landing
     # apply's compare-and-swap is spelled with that tip, and the prompt shows
     # the reviewed tip and the range-diff it was checked with
     prompt = " ".join(task["prompt"].split())
