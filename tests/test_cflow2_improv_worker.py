@@ -1890,10 +1890,13 @@ def test_landing_status_rewrites_only_the_status(tmp_path, monkeypatch):
     st = runtime.start(chart, caps={}, **kw)
     assert [t["label"] for t in st["tasks"]] == ["after"]
     landing = runtime.RunStore(str(tmp_path), "m").load_state()["data"]["landing"]
+    # ``merge`` is the newest field of the record (gds6-zvwm.3.1 규격 3): the
+    # self-merge branch hands the merge commit it made back through this same
+    # procedure, and every other caller leaves it null.
     assert landing == {"medium": "pr", "reason": "why", "remote": "origin",
                        "repo": "o/r", "base": "master", "pr_url": "u",
                        "pr_number": 7, "tip": None, "at": None, "title": None,
-                       "status": "merged"}
+                       "status": "merged", "merge": None}
 
 
 def _step_lists(node):
@@ -1911,7 +1914,14 @@ def test_every_branch_that_lands_records_the_merged_status():
     """Every path that ends a round as ``landed`` writes ``status: merged`` into
     the landing record (claunch-ijkge.4.1.1). A branch without it leaves a
     finished session's row showing no status, which is the defect this fixes —
-    so the guard is on the shape of the definition, not on one branch."""
+    so the guard is on the shape of the definition, not on one branch.
+
+    자기 착지(self-merge-run) 갈래는 그 쓰기가 ``confirm-landed`` **앞**에
+    온다: 프로브가 착지 기록을 ``CFLOW_DATA_LANDING`` 으로 받아 그 안의
+    머지 해시를 대상 브랜치와 대조하기 때문이다(gds6-zvwm.3.1 규격 3,
+    봉인 없이도 답이 서게 하는 자리). 그래서 불변식은 자리가 아니라 목록
+    안의 유일성과 방향이다 — 순서를 한 모양으로 못 박으면 두 요구가
+    서로를 밀어낸다."""
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
     assert "status" in doc["data"]["landing"], "the landing record declares no status"
     seen = 0
@@ -1920,11 +1930,21 @@ def test_every_branch_that_lands_records_the_merged_status():
             if not isinstance(step, dict) or step.get("call") != "confirm-landed":
                 continue
             seen += 1
-            follow = seq[i + 1] if i + 1 < len(seq) else None
-            assert isinstance(follow, dict) and follow.get("call") == "landing-status", \
-                f"confirm-landed at {seq[:i]} is not followed by landing-status: {follow!r}"
-            assert follow.get("bind") == "landing"
-            assert (follow.get("with") or {}).get("status") == "merged"
+            writes = [j for j, s in enumerate(seq)
+                      if isinstance(s, dict) and s.get("call") == "landing-status"
+                      and (s.get("with") or {}).get("status") == "merged"]
+            assert len(writes) == 1, \
+                f"confirm-landed at {seq[:i]} sits with {len(writes)} merged writes"
+            j = writes[0]
+            write = seq[j]
+            assert write.get("bind") == "landing"
+            if "merge" in (write.get("with") or {}):
+                # 프로브가 읽을 값을 쓰는 자리 — 반드시 앞이다.
+                assert j == i - 1, \
+                    f"the write carrying the merge must precede confirm-landed: {seq[:i]}"
+            else:
+                assert j == i + 1, \
+                    f"confirm-landed at {seq[:i]} is not followed by landing-status: {seq[j]!r}"
     # five from claunch-ijkge.4.1.1, plus claunch-gukrf's no-target
     # already-merged branch (the agent's ``landed`` answer re-measures the
     # named commit, then records the same status as every other landing).
