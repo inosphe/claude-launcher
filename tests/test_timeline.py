@@ -289,7 +289,10 @@ def test_timeline_page_focus_and_time_scrollbar():
     html = (STATIC / "timeline" / "index.html").read_text(encoding="utf-8")
     assert '<div id="hscroll"' in html and '<div id="hthumb">' in html
     js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
-    assert "if (!st.selected && !st.selectedLane) focusOnEntry();" in js
+    assert "if (entry && !st.selected && !st.selectedLane) focusOnEntry();" in js
+    # th-4c735a 14:40: a refresh moves the window by the elapsed time only
+    assert "st.t0 += d; st.t1 += d;" in js
+    assert "w * 0.04; st.t0 = st.t1 - w;" not in js
     assert "open.findIndex((d) => Date.parse(d.t) >= from)" in js
     # th-4c735a 11:20: plain arrows walk every decision, Shift only the waiting ones
     assert "const list = openOnly ? st.layout.open : st.layout.decisions;" in js
