@@ -162,7 +162,9 @@ TOOLS = [
             "The one exception is a child of yours -- name its run with 'scope' "
             "(and 'cwd' when it lives elsewhere) and the choice its driver may "
             "not take is yours to take, as flow_gates lists. Your answer is "
-            "journaled as the parent's; the user may still answer it too."
+            "journaled as the parent's; the user may still answer it too. An "
+            "option that lists 'fields' needs 'value': an object with those "
+            "fields (a list type names the strings it may be; '?' is optional)."
         ),
         "inputSchema": {
             "type": "object",
@@ -170,6 +172,7 @@ TOOLS = [
                 "node": {"type": "string", "description": "choice instance id or label"},
                 "option": {"type": "string"},
                 "reason": {"type": "string", "description": "why; journaled. Always say why as an agent -- what you read and what you saw in it, not the option's name again. Steps downstream read your reason ('end-new-task' takes its new task from it), so when you answer for a child include the work issue id and the evidence. Only a person may leave it out"},
+                "value": {"type": "object", "description": "the option's fields, when the option lists 'fields' (flow_status choices[].options[].fields); refused for an option without fields"},
                 "scope": _SCOPE, "cwd": _CWD, "side": _SIDE,
             },
             "required": ["option"],
@@ -908,6 +911,7 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
             args.get("reason"),
             caller=runtime.CALLER_PARENT if parent else runtime.CALLER_AGENT,
             cwd=cwd, scope=scope, by=session if parent else None,
+            value=args.get("value"),
         )
         if parent and not out.get("held"):
             _wake_driver(cwd, scope, PARENT_PICKED.format(

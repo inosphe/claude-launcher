@@ -65,8 +65,30 @@ def _hidden_tools() -> tuple:
     (``daemon/qa_api.py``), which is the enforcement -- this is only the
     surface. An operator whose record keeps QA (``_operator_qa``) is offered
     both. Every other session offers everything.
+
+    ``CLAUNCH_MCP_TOOLS`` (:data:`TOOLS_ENV`) narrows the surface to the tools
+    it names, comma-separated: a gds6 job session that runs claude with only
+    this server gets flow_status and flow_select and nothing else
+    (claunch-cb3kh). A hidden tool is refused when called as well
+    (:meth:`mcp_rpc.Server.handle`), so the list is enforced, not drawn.
     """
-    return qa_mcp.TOOL_NAMES if _operator_session() and not _operator_qa() else ()
+    hidden = set(qa_mcp.TOOL_NAMES if _operator_session() and not _operator_qa() else ())
+    allowed = allowed_tools()
+    if allowed is not None:
+        hidden |= {t["name"] for srv in SERVERS for t in srv.tools
+                   if t.get("name") not in allowed}
+    return tuple(sorted(hidden))
+
+
+#: Comma-separated tool names this process offers; unset or empty offers all.
+TOOLS_ENV = "CLAUNCH_MCP_TOOLS"
+
+
+def allowed_tools() -> "frozenset | None":
+    """The names :data:`TOOLS_ENV` allows, or None when it is unset/empty."""
+    raw = os.environ.get(TOOLS_ENV, "")
+    names = frozenset(n.strip() for n in raw.split(",") if n.strip())
+    return names or None
 
 
 SERVERS = (
@@ -118,4 +140,12 @@ TOOLS = SERVER.tools
 
 def serve() -> int:
     """Blocking stdio loop; returns when stdin closes."""
+    allowed = allowed_tools()
+    if allowed is not None:
+        unknown = sorted(allowed - {t.get("name") for t in TOOLS})
+        if unknown:
+            import sys
+
+            print(f"claunch mcp: {TOOLS_ENV} names unknown tool(s): {', '.join(unknown)}",
+                  file=sys.stderr)
     return SERVER.serve()

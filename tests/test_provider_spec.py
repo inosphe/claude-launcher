@@ -1013,8 +1013,17 @@ def test_pi_launch_loads_the_tools_extension_on_every_provider(home):
 def test_pi_tools_can_be_switched_off_per_profile(home):
     _provider("ds", DEEPSEEK)
     p = _profile_on("work", "ds", harness="pi")
-    store.set_profile_field(p.name, "harness_options", {"pi": {"tools": {"full_read": False}}})
     entry = harnesses.get("pi")
+    # full_read off: the extension still loads for the cflow tools
+    # (flow_status, flow_select -- claunch-cb3kh) and the env names them
+    store.set_profile_field(p.name, "harness_options", {"pi": {"tools": {"full_read": False}}})
+    cmd = runner.harness_launch_args(p, entry, [])
+    assert str(pi_provider.tools_extension_path()) in cmd
+    env = runner.harness_child_env(p, entry, base_env={})
+    assert env[pi_provider.ENV_TOOLS] == "flow_status,flow_select"
+    # every builtin off: no extension, an empty set
+    store.set_profile_field(p.name, "harness_options", {"pi": {"tools": {
+        name: False for name in pi_provider.BUILTIN_TOOLS}}})
     cmd = runner.harness_launch_args(p, entry, [])
     assert str(pi_provider.tools_extension_path()) not in cmd
     assert str(pi_provider.activity_extension_path()) in cmd
@@ -1055,7 +1064,8 @@ def test_sessiondef_tools_round_trip_and_validation(home):
 def test_session_tools_override_the_profile_default(home):
     _provider("ds", DEEPSEEK)
     p = _profile_on("work", "ds", harness="pi")
-    store.set_profile_field(p.name, "harness_options", {"pi": {"tools": {"full_read": False}}})
+    store.set_profile_field(p.name, "harness_options", {"pi": {"tools": {
+        name: False for name in pi_provider.BUILTIN_TOOLS}}})
     entry = harnesses.get("pi")
     tools_ext = str(pi_provider.tools_extension_path())
     # Profile default: off.
@@ -1064,6 +1074,8 @@ def test_session_tools_override_the_profile_default(home):
     cmd = runner.harness_launch_args(p, entry, [], tools=["full_read"])
     assert tools_ext in cmd
     env = runner.harness_child_env(p, entry, base_env={}, tools=["full_read"])
+    assert env[pi_provider.ENV_TOOLS] == "full_read"
+    env = runner.harness_child_env(p, entry, base_env={}, tools=list(pi_provider.BUILTIN_TOOLS))
     assert pi_provider.ENV_TOOLS not in env  # the full set: nothing to narrow
     # Session says none while the profile default is on.
     store.set_profile_field(p.name, "harness_options", {})

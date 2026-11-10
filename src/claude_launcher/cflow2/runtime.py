@@ -3435,7 +3435,8 @@ NUDGE_HINT = ("The user may not be watching this terminal. The dashboard already
 
 def _select_check(r: Run, node: Optional[str], option: str, *, caller: str, who: str,
                   reason: Optional[str],
-                  person: Optional[bool] = None) -> Tuple[str, ir.Node, Dict[str, Any]]:
+                  person: Optional[bool] = None,
+                  value: Any = None) -> Tuple[str, ir.Node, Dict[str, Any]]:
     """The checks every pick passes before it is taken: the caller's authority
     over a person's choice, the choice's own gate, the option and its guard,
     and the reason the choice asks for.
@@ -3483,14 +3484,58 @@ def _select_check(r: Run, node: Optional[str], option: str, *, caller: str, who:
     if (n.get("require_reason") and not person
             and not (reason or "").strip()):
         raise FlowError(f"choice {n.label or n.id} requires a reason")
+    if opt.get("fields"):
+        problems = option_value_problems(opt["fields"], value)
+        if problems:
+            raise FlowError(
+                f"option {option!r} of {n.label or n.id} needs a value with its fields "
+                f"(flow_select value): {'; '.join(problems)}")
+    elif value is not None:
+        raise FlowError(f"option {option!r} of {n.label or n.id} declares no fields; "
+                        f"pick it without a value")
     return iid, n, opt
+
+
+def option_value_problems(fields: Dict[str, Any], value: Any) -> List[str]:
+    """What is wrong with ``value`` for a choose option's ``fields``
+    (claunch-cb3kh); empty when it fits. A field is required unless its
+    type ends in ``?``; a list type is the set of strings the field may be.
+    Extra fields are refused: the picker's value is what the run hands on."""
+    if not isinstance(value, dict):
+        return [f"value must be an object with {', '.join(fields)}"]
+    out: List[str] = []
+    for fname, ftype in fields.items():
+        if isinstance(ftype, list):
+            if fname not in value or value[fname] is None:
+                out.append(f"{fname} is required (one of {', '.join(ftype)})")
+            elif value[fname] not in ftype:
+                out.append(f"{fname} must be one of {', '.join(ftype)} "
+                           f"(got {value[fname]!r})")
+            continue
+        optional = ftype.endswith("?")
+        base = ftype[:-1] if optional else ftype
+        if fname not in value or value[fname] is None:
+            if not optional:
+                out.append(f"{fname} is required ({base})")
+            continue
+        check = _TYPES.get(base)
+        if check is not None and not check(value[fname]):
+            out.append(f"{fname} must be {base} (got {type(value[fname]).__name__})")
+    extra = sorted(set(value) - set(fields))
+    if extra:
+        out.append(f"unknown field(s) {', '.join(extra)} (fields: {', '.join(fields)})")
+    return out
 
 
 def select(node: Optional[str], option: str, reason: Optional[str] = None, *,
            caller: str = CALLER_AGENT, cwd: Optional[str] = None,
            scope: Optional[str] = None, now: Optional[float] = None,
-           by: Optional[str] = None) -> Dict[str, Any]:
+           by: Optional[str] = None, value: Any = None) -> Dict[str, Any]:
     """Pick an option of an active ``choose``.
+
+    ``value`` is what an option with ``fields:`` needs handed over with the
+    pick (claunch-cb3kh); it is checked against those fields and its
+    ``then`` reads it as ``$picked``. An option without fields takes none.
 
     ``caller`` is the authority the pick stands on: ``CALLER_USER`` for a
     person, ``CALLER_PARENT`` for the driver's parent session answering a
@@ -3510,7 +3555,7 @@ def select(node: Optional[str], option: str, reason: Optional[str] = None, *,
     def op(r: Run) -> None:
         _require_progress(r)
         iid, n, opt = _select_check(r, node, option, caller=caller, who=who, reason=reason,
-                                    person=person)
+                                    person=person, value=value)
         frame = r.inst[iid]["frame"]
         held = frame.get("held")
         opens = _window_opens(r, n, opt)
@@ -3536,7 +3581,7 @@ def select(node: Optional[str], option: str, reason: Optional[str] = None, *,
                    why=f"{who} chose {option}")
         override = person and opens is not None and r.now < opens
         _take_option(r, iid, n, opt, reason, who, override=override,
-                     delegated=caller == CALLER_PARENT)
+                     delegated=caller == CALLER_PARENT, value=value)
     out: Dict[str, Any] = {}
     _mutate(cwd, scope, now, op)
     payload = status(cwd=cwd, scope=scope, now=now, tick=False)
@@ -3626,7 +3671,8 @@ def _batch_status(r: Run, opt: Dict[str, Any], opens: Optional[float]) -> Dict[s
 
 
 def _take_option(r: Run, iid: str, n: ir.Node, opt: Dict[str, Any], reason: Optional[str],
-                 by: str, override: bool = False, delegated: bool = False) -> None:
+                 by: str, override: bool = False, delegated: bool = False,
+                 value: Any = None) -> None:
     option = opt["name"]
     # the gate stands only while nobody has taken it: a pick -- a person's,
     # the parent's through flow_select, a paced window's -- closes the gate
@@ -3640,9 +3686,12 @@ def _take_option(r: Run, iid: str, n: ir.Node, opt: Dict[str, Any], reason: Opti
     r.inst[iid]["frame"]["option_by"] = by
     if opt.get("interval"):
         r.state.setdefault("windows", {})[_window_key(n, option)] = r.now
+    if opt.get("fields"):
+        r.inst[iid]["frame"]["option_value"] = value
     r.emit("selected", node=n.id, instance=iid, option=option, reason=reason, by=by,
            override=True if override else None,
-           **({"delegated": True} if delegated else {}))
+           **({"delegated": True} if delegated else {}),
+           **({"value": value} if opt.get("fields") else {}))
     if by == CALLER_USER or delegated:
         # a person's pick, or the driver's parent answering for the person
         # (claunch-vjp4y): both are instructions the driver must see, and the
@@ -3653,9 +3702,14 @@ def _take_option(r: Run, iid: str, n: ir.Node, opt: Dict[str, Any], reason: Opti
                       "by": by, "delegated": bool(delegated)})
         del picks[:-PERSON_PICKS_KEPT]
     if opt.get("child"):
-        _enter_child(r, iid, opt["child"], "option")
+        env = None
+        if opt.get("fields"):
+            # ``$picked`` in the option's then (claunch-cb3kh)
+            parent_vars = (r.inst[iid].get("env") or {}).get("vars") or {}
+            env = {"vars": {**parent_vars, "picked": value}}
+        _enter_child(r, iid, opt["child"], "option", env)
     else:
-        _complete(r, iid, ir.OUTCOME_OK, None)
+        _complete(r, iid, ir.OUTCOME_OK, value if opt.get("fields") else None)
 
 
 def person_pick_words(payload: Dict[str, Any], option: str) -> Dict[str, str]:
@@ -6509,6 +6563,8 @@ def describe(r: Run) -> Dict[str, Any]:
                 except expr_mod.ExprError:
                     ok = False
                 entry = {"name": opt["name"], "description": opt.get("description") or ""}
+                if opt.get("fields"):
+                    entry["fields"] = opt["fields"]
                 if opt.get("interval"):
                     entry["interval"] = opt["interval"]
                     opens = _window_opens(r, node, opt)
@@ -6538,6 +6594,9 @@ def describe(r: Run) -> Dict[str, Any]:
                 # drawn as a choice.
                 "optional": optional_choice(r.inst, r.chart, iid),
             })
+            if node.get("quiet"):
+                # the driver may take it but is never sent to it (claunch-cb3kh)
+                choices[-1]["quiet"] = True
             held = inst["frame"].get("held")
             gate_view = _gate_view(s, GATE_CHOICE, iid)
             if gate_view:

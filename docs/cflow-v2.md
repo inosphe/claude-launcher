@@ -688,7 +688,7 @@ body:
 | `seq` | `seq: [a, b, c]` | 순서대로 실행 |
 | `waterfall` | `waterfall: [a, b]` | `seq`와 같고, 각 항목의 결과 값을 다음 항목의 `$prev`로 넘긴다 |
 | `cond` | `cond: [{if: EXPR, then: T}, …, {else: T}]` | 식으로 기계가 고르는 분기 |
-| `choose` | `choose: {prompt, chooser, options: {name: {description, then: T}}}` | 에이전트나 사용자가 고르는 분기. 옵션에 `when: EXPR`을 붙이면 거짓일 때 고를 수 없다. `interval: SECONDS`를 붙이면 에이전트의 선택이 그 간격으로 제한된다(아래 「choose interval」) |
+| `choose` | `choose: {prompt, chooser, options: {name: {description, then: T}}}` | 에이전트나 사용자가 고르는 분기. 옵션에 `when: EXPR`을 붙이면 거짓일 때 고를 수 없다. `interval: SECONDS`를 붙이면 에이전트의 선택이 그 간격으로 제한된다(아래 「choose interval」). 옵션의 `fields:`는 선택과 함께 넘길 값, `quiet: true`는 드라이버를 보내지 않는 에이전트 선택이다(아래 「choose fields·quiet」) |
 | `foreach` | `foreach: {in: EXPR, as: item, do: T, par: false}` | 목록의 항목마다 실행 |
 | `loop` | `loop: {while: EXPR \| until: EXPR, max: N, do: T, rounds: true, self_answer: {probe, describe}}` | 조건 루프. `max` 필수. `rounds: true`는 이 루프의 반복이 워크플로의 회차라는 선언이다(표시용 `round_now`가 이 값만 회차로 읽는다, 2.1). `self_answer`는 상한에 선 이 반복을 세션 에이전트가 `flow_extend`로 열 수 있게 하는 명령이다(4.2 — 통과할 때만 열린다) |
 | `par` | `par: {branches: {a: T, b: T}, settle: all}` | 병렬 실행. `settle`은 `all`, `allSettled`, `race`, `any`, `quorum:K` |
@@ -779,6 +779,29 @@ v1 `checklist:`의 대응:
 | `checklist_passed` / `checklist_expired` 저널 | `checks_passed` / `checks_expired` |
 | 같은 방문 안에서 재기동은 한 번 | 작업의 `restart`(2.2)는 인스턴스마다 한 번. 다시 시도하려면 반복으로 작업에 다시 들어간다 |
 | `by:`로 사람이 표시하는 항목(`editable`) | 대응 없음. 사람이 정할 조건은 `chooser: user` 선택이나 `ask`로 쓴다 |
+
+#### choose fields·quiet
+
+옵션의 `fields:`는 그 옵션을 고르는 쪽이 함께 넘겨야 하는 값이다(claunch-cb3kh,
+gds-job-v2의 give-up). 선택 하나에 구조화된 사유를 싣는다.
+
+- 형식: `fields: {이름: 타입}`. 타입은 `returns`와 같다(`str`·`int`·`float`·`bool`·
+  `list`·`dict`·`any`, 끝의 `?`는 선택 필드). 문자열 목록(`[a, b, c]`)은 그 값 가운데
+  하나여야 하는 필드다. 빈 `fields`, 모르는 타입, `interval`과 함께 쓰는 것은 컴파일
+  오류다.
+- 고르기: `flow_select`의 `value`(객체)로 넘긴다. 엔진이 필수 필드·타입·목록 값과
+  선언에 없는 필드를 검사하고, 틀리면 선택을 거절한다(런은 그대로). `fields`가 없는
+  옵션에 `value`를 주어도 거절한다. 대시보드·CLI의 사람 선택은 `value`를 싣지 않으므로
+  `fields`가 있는 옵션은 고를 수 없다.
+- 읽기: 옵션의 `then` 안에서 `$picked`(넘긴 값)로 읽는다. 예:
+  `then: {return: given_up, value: {reason: $picked.reason}}`. `then`이 없으면 선택의
+  결과 value가 그 값이다. `flow_status`의 `choices[].options[].fields`가 선언을 싣는다.
+
+`choose`의 `quiet: true`(`chooser: agent`에서만)는 드라이버가 스스로 고를 수 있지만
+드라이버를 그리로 보내지 않는 선택이다. `ir.is_driver_node`가 드라이버 일로 세지 않으므로
+그것만 있는 차트는 passive로 남고(오프닝에 flow_status 안내 없음, 사람의 선택 뒤 nudge
+없음), 데몬 clock은 그 선택 때문에 「waiting on you」를 타이핑하지 않는다
+(`cflow2_clock._driver_choice`). `flow_status`의 선택에 `quiet: true`가 실린다.
 
 #### choose interval
 

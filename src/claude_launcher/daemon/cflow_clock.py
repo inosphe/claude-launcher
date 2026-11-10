@@ -62,7 +62,7 @@ from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from .. import store
 from ..cflow import engine as cflow_engine, landing as cflow_landing, model as cflow_model, state as cflow_state
-from ..cflow2 import ir as cflow2_ir, runtime as cflow2_runtime, store as cflow2_store
+from ..cflow2 import runtime as cflow2_runtime, store as cflow2_store
 from . import actors, briefing, instance_manifest, landing_route, pools, session_fault, session_procs, status_checks
 from . import paths as daemon_paths
 from .session import STATUS_BUSY, STATUS_IDLE, delivery_wake
@@ -1093,9 +1093,11 @@ def _driver_delegations(payload: dict) -> list:
 def v2_position(payload: dict) -> tuple:
     """A v2 run's position key: what it waits on the driver for. Instance
     ids carry their visit (``a@3``), so a loop's next lap is a new position."""
+    from . import cflow2_clock
+
     tasks = sorted(str(t.get("instance")) for t in payload.get("tasks") or [])
     choices = sorted(str(c.get("instance")) for c in payload.get("choices") or []
-                     if c.get("chooser") == cflow2_ir.CHOOSER_AGENT and not c.get("held"))
+                     if cflow2_clock._driver_choice(c))
     delegations = sorted(str(d.get("id")) for d in _driver_delegations(payload))
     return ("v2", payload.get("run"), payload.get("status"), tuple(tasks), tuple(choices),
             tuple(delegations))
@@ -1132,8 +1134,9 @@ def v2_reminder_block(payload: dict, interval: float,
     moved, and points at ``flow_status`` for the rest.
     """
     tasks = payload.get("tasks") or []
-    choices = [c for c in payload.get("choices") or []
-               if c.get("chooser") == cflow2_ir.CHOOSER_AGENT and not c.get("held")]
+    from . import cflow2_clock
+
+    choices = [c for c in payload.get("choices") or [] if cflow2_clock._driver_choice(c)]
     at = [str(t.get("label") or t.get("instance")) for t in tasks]
     at += [str(c.get("label") or c.get("instance")) for c in choices]
     at += [str(d.get("label") or d.get("node") or d.get("id"))

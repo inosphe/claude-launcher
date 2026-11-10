@@ -7,14 +7,23 @@
 //    and binaries, and reports the size it returned so the caller can judge
 //    the context it just spent.
 //
+//  - flow_status, flow_select: the cflow v2 agent tools a Claude session gets
+//    from claunch's MCP server. Pi has no MCP, so each call runs
+//    `claunch cflow2 agent-call <tool> <json>` in this session's environment
+//    and directory -- the same engine call, authority and payload as the MCP
+//    tool (claunch-cb3kh: a gds6 job session reads its run and takes its own
+//    give-up door).
+//
 // CLAUNCH_PI_TOOLS names the tools to register (comma-separated); unset means
 // all of them. The launcher sets it from `harness_options.pi.tools`.
 
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { Type } from "@sinclair/typebox";
 
-const ALL_TOOLS = ["full_read"];
+const FLOW_TOOLS = ["flow_status", "flow_select"];
+const ALL_TOOLS = ["full_read", ...FLOW_TOOLS];
 
 function enabledTools() {
   const raw = process.env.CLAUNCH_PI_TOOLS;
@@ -64,8 +73,77 @@ export function fullRead(file, cwd) {
   return { text: `${header}\n${body}`, lines: count, bytes: buffer.length, path: p };
 }
 
+/** The argv that runs one cflow2 agent tool for this session. */
+export function agentCallArgv(tool, params) {
+  const bin = process.env.CLAUNCH_CLI || "claunch";
+  return [bin, ["cflow2", "agent-call", tool, JSON.stringify(params ?? {})]];
+}
+
+/** Run `claunch cflow2 agent-call` and turn its JSON line into a tool result. */
+export function agentCall(tool, params, cwd, run = execFile) {
+  const [bin, args] = agentCallArgv(tool, params);
+  return new Promise((resolve) => {
+    run(bin, args, { cwd, env: process.env, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+      let doc = null;
+      try {
+        doc = JSON.parse(String(stdout || "").trim().split("\n").pop() || "null");
+      } catch (_e) {
+        doc = null;
+      }
+      if (doc && doc.ok) {
+        resolve({ content: [{ type: "text", text: JSON.stringify(doc.result, null, 2) }], details: {}, isError: false });
+        return;
+      }
+      const why = (doc && doc.error) || String(stderr || "").trim() || (err && err.message) || "no answer";
+      resolve({ content: [{ type: "text", text: `error: ${why}` }], details: {}, isError: true });
+    });
+  });
+}
+
+function registerFlowTools(pi, enabled) {
+  if (enabled.has("flow_status")) {
+    pi.registerTool({
+      name: "flow_status",
+      label: "Flow Status",
+      description:
+        "Where this session's cflow v2 run stands: its status, open choices (with each " +
+        "option's fields), waits, and, once finished, its outcome and value.",
+      promptSnippet: "Read this session's cflow run: status, open choices and their options",
+      parameters: Type.Object({}),
+      async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+        return agentCall("flow_status", {}, (ctx && ctx.cwd) || process.cwd());
+      },
+    });
+  }
+  if (enabled.has("flow_select")) {
+    pi.registerTool({
+      name: "flow_select",
+      label: "Flow Select",
+      description:
+        "Pick an option of an open choice of this session's cflow v2 run (flow_status " +
+        "'choices'). An option that lists 'fields' needs 'value': an object with exactly " +
+        "those fields (a list type names the strings a field may be). A wrong or missing " +
+        "field is refused and the run is unchanged; fix it and call again.",
+      promptSnippet: "Pick an option of an open choice of this session's cflow run",
+      promptGuidelines: [
+        "Pick give-up only when the job cannot succeed as given; say why in reason and fill every field of value.",
+      ],
+      parameters: Type.Object({
+        node: Type.Optional(Type.String({ description: "the choice's label or instance id" })),
+        option: Type.String({ description: "the option's name" }),
+        reason: Type.Optional(Type.String({ description: "why, from what you read" })),
+        value: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "the option's fields" })),
+      }),
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        return agentCall("flow_select", params ?? {}, (ctx && ctx.cwd) || process.cwd());
+      },
+    });
+  }
+}
+
 export default function (pi) {
   const enabled = enabledTools();
+  registerFlowTools(pi, enabled);
   if (!enabled.has("full_read")) return;
 
   pi.registerTool({
