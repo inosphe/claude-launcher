@@ -12000,6 +12000,10 @@ a.category-ref:hover { text-decoration: underline; }
    laid out like #vm-view's frame. */
 #timeline-view { flex: 1; display: flex; min-height: 0; padding: 0; position: relative; overflow: hidden; }
 #timeline-view > iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; }
+/* The floating notice cards are the decisions the timeline already lists,
+   and on this page they covered its detail panel and took its clicks
+   (measured on the live daemon, th-4c735a 2026-11-10). */
+body[data-page="timeline"] #notices { display: none; }
 #hive-view { flex: 1; display: flex; flex-direction: column; overflow: hidden; padding: 18px 22px 12px; min-height: 0; }
 #hive-view .wf-head { display: flex; align-items: baseline; gap: 12px; flex: none; }
 .hive-muted { color: #8b949e; font-size: 12px; }
