@@ -7,7 +7,7 @@ user and a session, held in the session's threads pane.
   POST /api/threads                              open    {session | to, title?, text?, qa?, fork?}
   GET  /api/threads/{id}[?after=&limit=&reader=] the thread and its messages
   POST /api/threads/{id}/messages                post    {session?, text, ask_qa?}
-  POST /api/threads/{id}/asks                    ask     {session, text, type?, choices?} (thread_ask)
+  POST /api/threads/{id}/asks                    ask     {session, text, type?, choices? | gate, cwd?} (thread_ask)
   POST /api/threads/{id}/asks/{seq}/answer       answer  {decision?, text?} — the user answers
   POST /api/threads/{id}/close                   close   {session?}
   POST /api/threads/{id}/reopen                  reopen  {session?}
@@ -130,7 +130,7 @@ from urllib.parse import quote
 from aiohttp import web
 
 from ..threads import store as thread_store
-from . import paths, talk_links, thread_images, thread_notices, uploads
+from . import paths, talk_links, thread_gates, thread_images, thread_notices, uploads
 
 log = logging.getLogger(__name__)
 
@@ -188,6 +188,23 @@ def _ask_kind(body: dict):
     elif choices:
         raise thread_store.ThreadError("choices belong to a choice ask")
     return kind, choices
+
+
+def _gate_answer_check(data: dict, decision, text) -> None:
+    """The answer contract of a gate entry, checked before the run is touched.
+
+    The store checks the same contract when it records the answer, but by then
+    the run has already moved -- a press with a decision the entry cannot hold
+    must be refused before it counts."""
+    kind = data.get("type") or "text"
+    if kind == "approve":
+        if decision not in ("approve", "deny"):
+            raise thread_store.ThreadError("decision must be 'approve' or 'deny'")
+    elif kind == "choice":
+        if decision not in (data.get("choices") or []):
+            raise thread_store.ThreadError("decision must be one of the ask's choices")
+    elif not (isinstance(text, str) and text.strip()):
+        raise thread_store.ThreadError("answer is required")
 
 
 def _subject_line(thread: dict) -> list[str]:
@@ -360,13 +377,19 @@ def ask_answered_text(thread: dict, message: dict) -> str:
     ask (claunch-etw0s) -- the thread counterpart of a QA answer block."""
     tid = thread["id"]
     answer = ((message.get("data") or {}).get("answer")) or {}
+    gate = ((message.get("data") or {}).get("gate")) or {}
     decision = answer.get("decision")
     said = {"approve": "approved", "deny": "denied"}.get(decision, decision)
-    lines = [f"{PREFIX} {tid} \"{thread['title']}\"] The user answered your ask:"]
+    lines = [f"{PREFIX} {tid} \"{thread['title']}\"] "
+             + ("The user answered the cflow2 gate you posted:" if gate else "The user answered your ask:")]
     if said:
         lines.append(f"  decision: {said}")
     if answer.get("text"):
         lines.append(_quote(answer["text"]))
+    receipt = gate.get("result") or {}
+    if receipt:
+        lines.append(f"  gate: {gate.get('label') or gate.get('instance')} on run {gate.get('scope')} "
+                     f"-- the run took it (status {receipt.get('run_status')})")
     return "\n".join(lines)
 
 
@@ -935,13 +958,22 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                               reader=q.get("reader") or thread_store.USER)
         if err:
             return err
+        # A gate entry says whether the run still waits on it (claunch-1kd6q):
+        # answered in the run panel, or moved past, it stops offering buttons.
+        await asyncio.to_thread(thread_gates.annotate, res["messages"])
         await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
         return web.json_response(res)
 
     async def h_ask(request):
         """The agent's ask in one of its threads (thread_ask MCP tool,
         claunch-etw0s): kind 'ask', the user answers in the pane. Nothing is
-        typed into the session for its own ask."""
+        typed into the session for its own ask.
+
+        ``gate`` (claunch-1kd6q) posts an open gate of this session's own run
+        instead of a free-form question: the text, type and choices come from
+        the run, the entry keeps the gate's reference, and answering it applies
+        the person's decision to the run through the same path the run panel
+        uses (daemon/thread_gates.py)."""
         body = await body_of(request)
         actor = actor_of(body)
         tid = request.match_info["id"]
@@ -961,16 +993,32 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if actor != t["session"]:
             return web.json_response(
                 {"error": "a session asks in its own thread; a guest advises and does not ask"}, status=403)
-        try:
-            text = _ask_text(body.get("text"))
-            kind, choices = _ask_kind(body)
-        except thread_store.ThreadError as exc:
-            return web.json_response({"error": str(exc)}, status=exc.status)
+        gate_spec = body.get("gate")
+        gate = None
+        if gate_spec:
+            if body.get("text") or body.get("type") or body.get("choices"):
+                return web.json_response(
+                    {"error": "a gate ask takes its text and options from the run: give 'gate' alone"},
+                    status=400)
+            try:
+                gate = await asyncio.to_thread(thread_gates.resolve, actor, gate_spec,
+                                               cwd=str(body.get("cwd") or "") or None)
+                text, kind, choices = thread_gates.render(gate)
+            except thread_store.ThreadError as exc:
+                return web.json_response({"error": str(exc)}, status=exc.status)
+        else:
+            try:
+                text = _ask_text(body.get("text"))
+                kind, choices = _ask_kind(body)
+            except thread_store.ThreadError as exc:
+                return web.json_response({"error": str(exc)}, status=exc.status)
         if await asyncio.to_thread(threads.open_asks, actor) >= thread_store.MAX_OPEN_ASKS:
             return web.json_response(
                 {"error": f"{thread_store.MAX_OPEN_ASKS} unanswered asks; wait for the user before asking more"},
                 status=400)
         data = {"type": kind, "choices": choices, "answer": None}
+        if gate is not None:
+            data["gate"] = gate
         res, err = await call(threads.post, actor, tid, text, kind="ask", data=data)
         if err:
             return err
@@ -979,7 +1027,12 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     async def h_answer(request):
         """The user's answer to the agent's ask (the threads pane): recorded
-        on the entry and typed into the owning session."""
+        on the entry and typed into the owning session.
+
+        A gate entry (claunch-1kd6q) is answered in the run as well: the same
+        calls the run panel makes apply the decision first, so a press on a
+        gate that closed in the meantime is refused with the run's reason and
+        nothing is recorded on the entry."""
         body = await body_of(request)
         actor = actor_of(body)
         tid, seq = request.match_info["id"], request.match_info["seq"]
@@ -992,8 +1045,27 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             seq = int(seq)
         except (TypeError, ValueError):
             return web.json_response({"error": "seq must be an integer"}, status=400)
+        receipt = None
+        gate = None
+        try:
+            t = await asyncio.to_thread(threads.get, tid)
+            row = await asyncio.to_thread(threads.entry, tid, seq)
+        except thread_store.ThreadError as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+        data = (row or {}).get("data") or {}
+        if isinstance(data.get("gate"), dict):
+            gate = data["gate"]
+        if gate is not None and not ((data.get("answer") or {}).get("at")):
+            decision = body.get("decision")
+            try:
+                _gate_answer_check(data, decision, body.get("text"))
+                receipt = await asyncio.to_thread(thread_gates.apply, gate,
+                                                  None if decision in (None, "") else str(decision),
+                                                  body.get("text"))
+            except thread_store.ThreadError as exc:
+                return web.json_response({"error": str(exc)}, status=exc.status)
         msg, err = await call(threads.answer, actor, tid, seq, decision=body.get("decision"),
-                              text=body.get("text"))
+                              text=body.get("text"), gate_result=receipt)
         if err:
             return err
         res = {"message": msg}

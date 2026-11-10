@@ -31,6 +31,13 @@ is no participant of the thread is returned in ``unknown_mentions``.
 ``@user`` (claunch-ikcvw) names the person reading the thread and no
 session: it is what a guest writes to answer the user alone, and a message
 carrying only ``@user`` is typed into nobody.
+
+Run gates (claunch-1kd6q). ``thread_ask(gate=...)`` posts an open gate of the
+asking session's own cflow v2 run -- an ask id or a ``chooser: user`` choice's
+instance -- instead of a free-form question. The daemon reads the gate from the
+run and draws the question and its buttons; the person's press is applied to the
+run through the same calls the run panel makes (``asks.human_approve`` /
+``runtime.select`` as a person), and the entry records the run's receipt.
 """
 
 from __future__ import annotations
@@ -43,11 +50,10 @@ from . import daemon_client, mcp_rpc
 
 INSTRUCTIONS = """\
 Session threads (thread_* tools): answer a "[claunch thread th-... ]" block
-with thread_reply on that thread, in markdown. thread_ask asks the user a
-simple approve/choice/text question there -- no QA record; use qa_ask when
-the question belongs in the QA pane. When the user must act now, alert them
-in a thread (every message there is a dashboard notice). Full guidance:
-prompt pack 'mcp-threads' (load it on demand, see Prompt packs).
+with thread_reply there, in markdown. thread_ask asks a simple question, or
+posts a cflow run gate the user answers as in the run panel; qa_ask is for
+the QA pane. When the user must act now, alert them in a thread (each message
+there is a dashboard notice). Full guidance: prompt pack 'mcp-threads'.
 """
 
 _TID = {"thread_id": {"type": "string", "description": "thread id (th-xxxxxx)"}}
@@ -109,7 +115,12 @@ TOOLS = [
                     "pane: 'approve' (they approve or deny), 'choice' (they pick one of 'choices'), or "
                     "'text' (they answer freely). Simpler than a QA question (qa_ask): no QA pane "
                     "record, no revisions -- one question, one answer, kept in the thread. The answer "
-                    "is typed back to you as a thread block when it comes.",
+                    "is typed back to you as a thread block when it comes. "
+                    "'gate' posts an open gate of your own cflow run instead of a free-form question: "
+                    "the ask id (ask2-...) from flow_asks, or a chooser 'user' choice's instance from "
+                    "flow_status. The question and its buttons come from the run, and the user's press "
+                    "answers the run itself -- exactly as the run panel or the notification card does, "
+                    "as a person's answer -- so give 'gate' without text/type/choices.",
      "inputSchema": {"type": "object", "properties": {
          **_TID,
          "text": {"type": "string", "description": "the question, at most 4000 characters"},
@@ -118,8 +129,11 @@ TOOLS = [
                                  "picks one of 'choices'; text: a free-text answer"},
          "choices": {"type": "array", "items": {"type": "string"},
                      "description": "2..10 nonempty options, each at most 300 characters -- a choice "
-                                    "ask only"}},
-         "required": ["thread_id", "text"]}},
+                                    "ask only"},
+         "gate": {"type": "string",
+                  "description": "an open gate of your own run to post instead of a question: its ask "
+                                 "id or a user choice's instance"}},
+         "required": ["thread_id"]}},
     {"name": "thread_open",
      "description": "Start a new thread with the user on a sub-topic, optionally with its first message. "
                     "Open one whenever what you have to say has diverged from an existing thread's "
@@ -245,6 +259,13 @@ def call_tool(name: str, args: dict) -> dict:
         return c.post(f"/api/threads/{tid}/messages", body)
     if name == "thread_ask":
         tid = _tid(args)
+        gate = str(args.get("gate") or "").strip()
+        if gate:
+            # A run gate: the daemon reads it out of the run and draws the card
+            # (claunch-1kd6q). cwd is this session's (the MCP server's), the
+            # same one its flow_* tools read the run from.
+            return c.post(f"/api/threads/{tid}/asks",
+                          {"session": me, "gate": gate, "cwd": os.getcwd()})
         body = {"session": me, "text": args.get("text") or "", "type": args.get("type") or "approve"}
         if args.get("choices"):
             body["choices"] = args["choices"]

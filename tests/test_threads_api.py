@@ -3,11 +3,14 @@ caller identity, and the [claunch thread <id>] block typed into the owning
 session when the user writes."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from claude_launcher.cflow2 import frontend as cflow_frontend
+from claude_launcher.cflow2 import runtime as cflow_runtime
 from claude_launcher.daemon import threads_api
 from claude_launcher.threads import store as S
 
@@ -1237,4 +1240,98 @@ def test_a_resend_after_its_notice_settled_still_gets_its_own_queue_slot(home, t
         assert again["delivered"] is True and again["hold"] == "exited"
         assert [q["notice"] for q in thread_notices.pending("s1")] == [f"{tid}:m{seq}:r2"]
 
+    run(tmp_path, scenario)
+
+
+# -- a cflow run gate posted into a thread (claunch-1kd6q) -------------------
+
+def _gate_run(tmp_path, body):
+    """A live v2 run in ``tmp_path`` (scope ``s1``) whose body is ``body``.
+
+    A ``choose`` node is a body item with its own id (as in a compiled chart),
+    not a task key; ``askme`` is a task that parks on a person's ask."""
+    flow = {"cflow": 2, "name": "gates", "returns": {"ok": {}},
+            "nodes": {"askme": {"ask": {"prompt": "approve?", "otherwise": "human"}}},
+            "body": body}
+    chart = cflow_frontend.compile_text(json.dumps(flow, ensure_ascii=False))
+    cflow_runtime.start(chart, caps={}, now=1_000.0, cwd=str(tmp_path), scope="s1")
+
+
+#: A choice only the person can take.
+_PICKME = {"id": "pickme", "choose": {
+    "chooser": "user", "prompt": "which?",
+    "options": {"a": {"then": [{"return": "ok"}]}, "b": {"then": [{"return": "ok"}]}}}}
+
+
+def test_an_ask_gate_is_posted_and_the_answer_moves_the_run(tmp_path):
+    """claunch-1kd6q: thread_ask(gate=...) posts the run's own ask -- its
+    description and buttons come from the run -- and the user's press answers
+    the run through the person path the run panel uses."""
+    _gate_run(tmp_path, ["askme"])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Gate"}))["thread"]["id"]
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        (ask,) = st["asks"]
+        posted = await req("POST", f"/api/threads/{tid}/asks",
+                           {"session": "s1", "gate": ask["ask"], "cwd": str(tmp_path)})
+        m = posted["message"]
+        assert m["kind"] == "ask" and m["data"]["type"] == "approve"
+        assert m["data"]["gate"]["ask"] == ask["ask"]
+        assert m["data"]["gate"]["prompt"] == "approve?" and m["data"]["gate"]["result"] is None
+        assert "approve?" in m["body"] and "cflow2 런" in m["body"]
+        assert mgr.sessions["s1"].delivered == []          # its own gate post is not typed back
+
+        read = await req("GET", f"/api/threads/{tid}")
+        gate = read["messages"][-1]["data"]["gate"]
+        assert gate["state"] == "open"                     # the run still waits on it
+
+        out = await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer",
+                        {"decision": "approve", "text": "go"})
+        receipt = out["message"]["data"]["gate"]["result"]
+        assert receipt["kind"] == "ask" and receipt["run_status"] == "running"
+        assert out["message"]["data"]["answer"]["decision"] == "approve"
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        assert [t["label"] for t in st["tasks"]] == ["askme"]
+        block = mgr.sessions["s1"].delivered[-1]
+        assert "answered the cflow2 gate you posted" in block and "the run took it" in block
+
+        await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer", {"decision": "deny"}, status=409)
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"][-1]["data"]["gate"]["state"] == "answered"
+
+        # a gate ask takes its text from the run; free-form fields are refused
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": ask["ask"], "text": "x"}, status=400)
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": "ask2-nope", "cwd": str(tmp_path)}, status=400)
+    run(tmp_path, scenario)
+
+
+def test_a_user_choice_gate_and_one_answered_elsewhere(tmp_path):
+    """claunch-1kd6q: a `chooser: user` choice is posted with its options, and
+    a gate the person answered in the run panel stops offering buttons here
+    (the read annotates it) while a press on it is refused."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        (choice,) = st["choices"]
+        posted = await req("POST", f"/api/threads/{tid}/asks",
+                           {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        m = posted["message"]
+        assert m["data"]["type"] == "choice" and m["data"]["choices"] == ["a", "b"]
+        assert m["data"]["gate"]["kind"] == "choice"
+
+        # answered in the run panel instead: the entry says so on the next read
+        cflow_runtime.select(choice["instance"], "a", caller=cflow_runtime.CALLER_USER,
+                             cwd=str(tmp_path), scope="s1")
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"][-1]["data"]["gate"]["state"] == "closed"
+        out = await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer",
+                        {"decision": "b"}, status=409)
+        assert out["error"]
+        # nothing was recorded on the entry: the person's press never landed
+        assert read["messages"][-1]["data"]["answer"] is None
     run(tmp_path, scenario)

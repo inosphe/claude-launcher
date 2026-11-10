@@ -10820,6 +10820,8 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
    state is a chip in the meta row; the answer text lands under the body. */
 .thh-ask-waiting { color: #d29922; }
 .thh-ask-answered { color: #3fb950; font-weight: 600; }
+.thh-ask-gate { padding: 0 5px; border: 1px solid #1f6feb; border-radius: 8px; color: #58a6ff;
+  font-size: 10px; font-weight: 600; }
 .thh-answer { border-left: 2px solid #30363d; padding-left: 8px; color: #c9d1d9; }
 /* View modes (claunch-zny1o): tree / newest share a list panel | detail split. */
 .thh-modes { display: inline-flex; border: 1px solid #30363d; border-radius: 6px; overflow: hidden; }
@@ -11145,6 +11147,8 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
    decision buttons (or the free-text field) until the user answers. */
 .th-msg.th-ask { border-color: #9e6a03; background: #1c1a10; }
 .th-ask-type { padding: 0 6px; border: 1px solid #9e6a03; border-radius: 8px; color: #d29922;
+  font-size: 10px; font-weight: 600; }
+.th-ask-gate { padding: 0 6px; border: 1px solid #1f6feb; border-radius: 8px; color: #58a6ff;
   font-size: 10px; font-weight: 600; }
 .th-ask-answer { margin-top: 6px; border-top: 1px dashed #30363d; padding-top: 6px; }
 .th-ask-waiting { color: #d29922; }

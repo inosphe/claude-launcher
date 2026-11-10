@@ -783,6 +783,23 @@ class ThreadStore:
             row = self._row(db, tid)
             return self._view(db, row)
 
+    def entry(self, tid: str, seq: int) -> Optional[dict]:
+        """One message of a thread, or None.
+
+        The threads answer route reads the entry before it touches anything
+        else: a run gate is answered on the run first, and the entry says
+        whether there is a gate to answer (claunch-1kd6q). ``read`` pages, so
+        it cannot answer for an old entry."""
+        try:
+            seq = int(seq)
+        except (TypeError, ValueError):
+            return None
+        with self._connect() as db:
+            self._row(db, tid)
+            r = db.execute("SELECT * FROM messages WHERE seq = ? AND thread = ?",
+                           (seq, tid)).fetchone()
+            return _message(r) if r is not None else None
+
     def has_image(self, tid: str, name: str) -> bool:
         """Whether a message of thread ``tid`` carries the image ``name``."""
         if not _IMAGE_NAME.fullmatch(str(name or "")):
@@ -1130,7 +1147,8 @@ class ThreadStore:
                 (owner,),
             ).fetchone()[0]
 
-    def answer(self, actor: str, tid: str, seq: int, *, decision=None, text=None) -> dict:
+    def answer(self, actor: str, tid: str, seq: int, *, decision=None, text=None,
+               gate_result: Optional[dict] = None) -> dict:
         """Record ``actor``'s answer to the agent's ask ``seq`` of thread
         ``tid``: only the user answers (the asking session waits, as in the
         operator conversation). ``decision`` is 'approve'/'deny' for an
@@ -1139,7 +1157,12 @@ class ThreadStore:
         same decision and note is idempotent -- compared without the ``at``
         stamp, the way the operator conversation's answer works
         (daemon/operators_v2.py) -- and only a different answer is a
-        conflict."""
+        conflict.
+
+        An ask that carries a run gate (``data["gate"]``, claunch-1kd6q) also
+        records the run's receipt under ``gate["result"]``: the answer was
+        applied to the run before this call, and the entry says what the run
+        did with it."""
         if actor != USER:
             raise Forbidden("only the user answers an ask; the asking session waits for them")
         with self._write() as db:
@@ -1168,6 +1191,8 @@ class ThreadStore:
                     raise Conflict("ask already answered")
                 return _message(r)
             data["answer"] = answer
+            if gate_result is not None and isinstance(data.get("gate"), dict):
+                data["gate"] = {**data["gate"], "result": gate_result}
             db.execute("UPDATE messages SET data = ? WHERE seq = ?", (_data(data), int(seq)))
             db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (_now(), tid))
             return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone())

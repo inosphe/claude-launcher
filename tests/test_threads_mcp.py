@@ -260,6 +260,32 @@ def test_thread_ask_posts_to_the_asks_route(monkeypatch):
 def test_thread_ask_is_a_registered_tool_with_its_types():
     tools = {t["name"]: t for t in threads_mcp.TOOLS}
     ask = tools["thread_ask"]
-    assert ask["inputSchema"]["required"] == ["thread_id", "text"]
+    # text is not required any more: the gate form carries no question of its
+    # own (claunch-1kd6q), and the daemon refuses a call with neither
+    assert ask["inputSchema"]["required"] == ["thread_id"]
+    assert "gate" in ask["inputSchema"]["properties"]
     assert ask["inputSchema"]["properties"]["type"]["enum"] == ["approve", "choice", "text"]
     assert "QA" in ask["description"]            # the lighter-than-qa_ask line is told
+
+
+def test_a_gate_ask_sends_the_gate_and_the_cwd(monkeypatch, tmp_path):
+    """claunch-1kd6q: thread_ask(gate=...) posts the gate id with the agent's
+    working directory -- the one its flow_* tools read the run from -- and
+    sends no free-form question with it."""
+    import os
+
+    client = Client()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    monkeypatch.chdir(tmp_path)
+    threads_mcp.call_tool("thread_ask", {"thread_id": "th-1", "gate": "ask2-abc"})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/asks",
+                                {"session": "s7", "gate": "ask2-abc", "cwd": os.getcwd()})
+    threads_mcp.call_tool("thread_ask", {"thread_id": "th-1", "text": "q"})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/asks",
+                                {"session": "s7", "text": "q", "type": "approve"})
+    tools = {t["name"]: t for t in threads_mcp.TOOLS}
+    schema = tools["thread_ask"]["inputSchema"]
+    assert "gate" in schema["properties"]
+    assert schema["required"] == ["thread_id"]     # text is not required when a gate is posted
+    assert "cflow run" in tools["thread_ask"]["description"]
