@@ -81,6 +81,12 @@ function select(options) {
       if (wasSelected) sel._index = sel.options.length ? 0 : -1;
       else if (at < sel._index) sel._index--;
     },
+    /* What the form hears when the row picks a profile itself: the handlers
+       that redraw the harness, model and borrow rows below it. */
+    dispatchEvent(event) {
+      (sel._fired ||= []).push(event.type);
+      return true;
+    },
   };
   return sel;
 }
@@ -162,6 +168,64 @@ const rowOf = (sel) => ({
   syncSpawnProfileRow({ profile: sel }, { name: "w1", profile: "nc" });
   check("a parent again puts the inherit entry back, on top",
         [sel.options[0].value, rowOf(sel).value], ["", ""]);
+}
+
+/* ---- the box that never saw a parent: a spawn request's Manual --------- */
+/* The request's Manual opens on the New tab, whose row has no inherit entry
+   at all: the list is free to put its own first profile there, which is
+   `codex`, sorted above the requester's and picked by nobody (gds6-k3r4.1).
+   openSessionModal holds the opener's profile on the form, and this first
+   pass — before the request's seed lands — is what spends it. */
+{
+  const sel = select(list(["aaa", "claude", "codex"]));
+  const f = { profile: sel, _openerProfile: "claude" };
+  syncSpawnProfileRow(f, null);
+  check("a request's first screen names the requester's profile",
+        sel.value, "claude");
+  check("...and the rows below are told to follow it",
+        sel._fired, ["change"]);
+  check("the hold is spent: from here the row is the person's",
+        f._openerProfile, "");
+}
+
+/* A qualified session profile ("nc:claude") is the same answer by its base
+   name, as on the tab that drops a parent. */
+{
+  const sel = select(list(["aaa", "nc"]));
+  const f = { profile: sel, _openerProfile: "nc:claude" };
+  syncSpawnProfileRow(f, null);
+  check("a qualified requester profile lands on its base name", sel.value, "nc");
+}
+
+/* One shot. The seed that lands after this (a profile the request itself
+   named) and anything the person picks are newer words for the row. */
+{
+  const sel = select(list(["aaa", "claude", "codex"]));
+  const f = { profile: sel, _openerProfile: "claude" };
+  syncSpawnProfileRow(f, null);
+  sel.value = "codex";
+  syncSpawnProfileRow(f, null);
+  check("a later pass leaves the row where it stands", sel.value, "codex");
+}
+
+/* Nothing held: the row is left where the list put it, as before. */
+{
+  const sel = select(list(["aaa", "claude"]));
+  const f = { profile: sel };
+  syncSpawnProfileRow(f, null);
+  check("no hold leaves the row alone", sel.value, "aaa");
+}
+
+/* A profile this list will not take (retired, or shut): the row cannot name
+   it, and the hold is not kept for a later pass — it would land over an
+   answer given minutes later. */
+{
+  const sel = select([new Option("aaa", "aaa"), new Option("claude", "claude", true)]);
+  const f = { profile: sel, _openerProfile: "claude" };
+  syncSpawnProfileRow(f, null);
+  check("a held profile the list will not take leaves the row alone",
+        sel.value, "aaa");
+  check("...and the hold does not survive to a later pass", f._openerProfile, "");
 }
 
 if (failures) {
