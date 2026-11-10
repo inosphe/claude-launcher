@@ -20,6 +20,7 @@ kill-on-end stops the session. What is pinned here:
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -222,13 +223,14 @@ def _wait():
     """The idle watch: the ``idle`` branch of the awaiting-submission race
     (claunch-l0pak) -- its own loop around the session-idle wait."""
     doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    race = doc["body"]["timeout"]["do"]["loop"]["do"]["seq"][0]
+    watch = doc["body"]["timeout"]["do"]["par"]["branches"]["lifecycle"]
+    race = watch["loop"]["do"]["seq"][0]
     assert race["par"]["settle"] == "race"
     loop = race["par"]["branches"]["idle"]["loop"]
     return doc, loop, loop["do"]["seq"][0]
 
 
-def test_the_definition_has_nothing_for_an_agent_to_do():
+def test_the_definition_sends_its_agent_to_nothing():
     chart = _chart()
     assert onboard.chart_is_passive(chart)
     doc, _loop, wait = _wait()
@@ -670,3 +672,230 @@ body: a
     assert asks.nudge_driver("call flow_status", cwd=str(other), scope=SCOPE,
                              nudge_fn=spy)
     assert len(typed) == 1
+
+
+# --------------------------------------------------------------------------- #
+# the agent's give-up door (claunch-cb3kh CONTRACT 확정 v2)
+# --------------------------------------------------------------------------- #
+GIVE_UP = {"reason": "the task needs a dataset the job was not given",
+           "blocker_kind": "missing_input",
+           "needed_action": "attach the dataset to the job and run it again",
+           "evidence": ["README says data/train.csv", "data/ is empty"]}
+
+
+def _give_up(tmp_path, at, value=GIVE_UP, caller=runtime.CALLER_AGENT):
+    return runtime.select("give-up", "give-up", "cannot succeed as given", caller=caller,
+                          cwd=str(tmp_path), scope=SCOPE, now=at, value=value)
+
+
+def _door(payload):
+    return [c for c in payload.get("choices") or [] if c.get("label") == "give-up"]
+
+
+def _ended_given_up(tmp_path, at):
+    payload = _status(tmp_path, at)
+    assert payload["status"] == "done"
+    assert payload["outcome"] == "given_up"
+    assert payload["value"] == GIVE_UP
+
+
+def test_the_give_up_door_is_open_quiet_and_keeps_the_chart_passive(tmp_path):
+    assert onboard.chart_is_passive(_chart())
+    _start(tmp_path)
+    payload = _status(tmp_path, T0 + 1)
+    door = _door(payload)
+    assert door, payload.get("choices")
+    assert door[0]["chooser"] == "agent" and door[0]["quiet"] is True
+    assert door[0]["optional"] is True
+    (opt,) = door[0]["options"]
+    assert opt["name"] == "give-up"
+    assert opt["fields"]["blocker_kind"] == [
+        "missing_prerequisite", "contradictory_rules", "missing_input", "out_of_scope"]
+    # nothing is typed into the job session for it
+    assert not cflow2_clock._waits_on_driver(payload)
+    assert cflow2_clock._wait_identity(payload) == ()
+
+
+def test_give_up_while_awaiting_submission_ends_the_run_as_given_up(tmp_path):
+    _start(tmp_path)
+    _tick(tmp_path, T0 + 31, _busy)
+    _give_up(tmp_path, T0 + 40)
+    _ended_given_up(tmp_path, T0 + 41)
+
+
+def test_give_up_while_the_budget_gate_is_open(tmp_path):
+    _start(tmp_path)
+    _set(tmp_path, "exhausted", T0 + 5)
+    _tick(tmp_path, T0 + 6, _busy)
+    payload = _status(tmp_path, T0 + 7)
+    assert _gate(payload) and _door(payload)
+    _give_up(tmp_path, T0 + 20)
+    _ended_given_up(tmp_path, T0 + 21)
+
+
+def test_give_up_while_waiting_for_the_extend_ack(tmp_path):
+    _start(tmp_path)
+    _set(tmp_path, "exhausted", T0 + 5)
+    _tick(tmp_path, T0 + 6, _busy)
+    runtime.select("budget-extend", "extend", "more", caller=runtime.CALLER_USER,
+                   cwd=str(tmp_path), scope=SCOPE, now=T0 + 100)
+    assert _waiting(_status(tmp_path, T0 + 101)) == ["extend-ack"]
+    _give_up(tmp_path, T0 + 120)
+    _ended_given_up(tmp_path, T0 + 121)
+
+
+def test_give_up_while_finishing_after_a_success(tmp_path):
+    _start(tmp_path)
+    _set(tmp_path, "succeeded", T0 + 5)
+    _tick(tmp_path, T0 + 6, _busy)
+    assert _waiting(_status(tmp_path, T0 + 7)) == ["finish"]
+    _give_up(tmp_path, T0 + 20)
+    _ended_given_up(tmp_path, T0 + 21)
+
+
+def test_the_other_endings_stay_ok(tmp_path):
+    _start(tmp_path)
+    _tick(tmp_path, T0 + 31, _idle)
+    payload = _status(tmp_path, T0 + 32)
+    assert payload["status"] == "done" and payload["outcome"] == "ok"
+
+
+@pytest.mark.parametrize("value, problem", [
+    (None, "value must be an object"),
+    ({k: v for k, v in GIVE_UP.items() if k != "needed_action"}, "needed_action is required"),
+    ({**GIVE_UP, "blocker_kind": "tired"}, "blocker_kind must be one of"),
+    ({**GIVE_UP, "evidence": "data/ is empty"}, "evidence must be list"),
+    ({**GIVE_UP, "mood": "low"}, "unknown field(s) mood"),
+])
+def test_a_give_up_with_bad_fields_is_refused_and_the_run_goes_on(tmp_path, value, problem):
+    _start(tmp_path)
+    with pytest.raises(runtime.FlowError, match=re.escape(problem)):
+        _give_up(tmp_path, T0 + 10, value=value)
+    payload = _status(tmp_path, T0 + 11)
+    assert payload["status"] == "running" and _door(payload)
+
+
+def test_a_person_pick_without_the_fields_is_refused(tmp_path):
+    """The dashboard's select carries no value, so the agent's door is not a
+    person's (CONTRACT v2)."""
+    _start(tmp_path)
+    with pytest.raises(runtime.FlowError, match="needs a value"):
+        _give_up(tmp_path, T0 + 10, value=None, caller=runtime.CALLER_USER)
+
+
+def test_a_value_on_an_option_without_fields_is_refused(tmp_path):
+    _start(tmp_path)
+    _set(tmp_path, "exhausted", T0 + 5)
+    _tick(tmp_path, T0 + 6, _busy)
+    with pytest.raises(runtime.FlowError, match="declares no fields"):
+        runtime.select("budget-extend", "end", "no", caller=runtime.CALLER_USER,
+                       cwd=str(tmp_path), scope=SCOPE, now=T0 + 10, value={"x": 1})
+
+
+def test_the_server_reads_the_give_up_over_http(tmp_path):
+    runtime.start(_chart(), cwd=str(tmp_path), scope=SCOPE, inputs={})
+    cwd = str(tmp_path)
+    runtime.select("give-up", "give-up", "cannot succeed", caller=runtime.CALLER_AGENT,
+                   cwd=cwd, scope=SCOPE, value=GIVE_UP)
+
+    async def go(client, bearer):
+        doc = await (await client.get(f"/api/cflow2/run?cwd={cwd}&scope={SCOPE}",
+                                      headers=bearer)).json()
+        return doc
+
+    doc = _http(go)
+    # the response's top-level status, and the finished run's outcome and
+    # value under "run" (cflow2_web.run_detail: run = runtime.status)
+    assert doc["status"] == "done"
+    assert doc["run"]["outcome"] == "given_up"
+    assert doc["run"]["value"] == GIVE_UP
+
+
+# --------------------------------------------------------------------------- #
+# the compiler's checks of quiet and fields
+# --------------------------------------------------------------------------- #
+def _choose_chart(choose: str) -> str:
+    return ("cflow: 2\nname: t\nbody:\n  id: c\n  choose:\n" +
+            "".join(f"    {line}\n" for line in choose.strip().splitlines()))
+
+
+@pytest.mark.parametrize("choose, problem", [
+    ("chooser: user\nquiet: true\noptions:\n  a: {then: end}", "quiet keeps an agent's"),
+    ("quiet: yes please\noptions:\n  a: {then: end}", "quiet must be true or false"),
+    ("options:\n  a: {then: end, fields: {x: number}}", "unknown type 'number'"),
+    ("options:\n  a: {then: end, fields: {x: []}}", "non-empty list of strings"),
+    ("options:\n  a: {then: end, fields: {}}", "at least one field"),
+    ("options:\n  a: {then: end, interval: 10, fields: {x: str}}", "fields and interval"),
+])
+def test_the_compiler_refuses_bad_quiet_and_fields(choose, problem):
+    with pytest.raises(frontend.FrontendError, match=re.escape(problem)):
+        frontend.compile_text(_choose_chart(choose))
+
+
+def test_a_quiet_choice_is_not_driver_work_and_a_plain_one_is():
+    from claude_launcher.cflow2 import ir
+
+    quiet = frontend.compile_text(_choose_chart("quiet: true\noptions:\n  a: {then: end}"))
+    plain = frontend.compile_text(_choose_chart("options:\n  a: {then: end}"))
+    assert ir.chart_is_passive(quiet) and not ir.chart_is_passive(plain)
+    assert cflow2_clock._driver_choice({"chooser": "agent"})
+    assert not cflow2_clock._driver_choice({"chooser": "agent", "quiet": True})
+
+
+# --------------------------------------------------------------------------- #
+# the tools a job session gets
+# --------------------------------------------------------------------------- #
+def test_claunch_mcp_offers_only_the_listed_tools(monkeypatch):
+    from claude_launcher import mcp_server
+
+    monkeypatch.setenv(mcp_server.TOOLS_ENV, "flow_status, flow_select")
+    listed = mcp_server.SERVER.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert sorted(t["name"] for t in listed["result"]["tools"]) == ["flow_select", "flow_status"]
+    refused = mcp_server.SERVER.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                        "params": {"name": "send", "arguments": {}}})
+    assert refused["result"]["isError"] is True
+    assert "not available to this session" in refused["result"]["content"][0]["text"]
+    monkeypatch.delenv(mcp_server.TOOLS_ENV)
+    everything = mcp_server.SERVER.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+    assert len(everything["result"]["tools"]) > 2
+
+
+def test_agent_call_gives_up_as_the_driver(tmp_path, monkeypatch, capsys):
+    """What pi_tools.mjs runs: `claunch cflow2 agent-call` drives the
+    session's own run with the MCP tool's authority."""
+    import argparse
+    import json as _json
+
+    from claude_launcher import cli_cflow2
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLAUNCH_SESSION", SCOPE)
+    runtime.start(_chart(), cwd=str(tmp_path), scope=SCOPE, inputs={}, driver=SCOPE)
+
+    def call(tool, args):
+        code = cli_cflow2._cmd_agent_call(argparse.Namespace(tool=tool, args=_json.dumps(args)))
+        return code, _json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+    code, doc = call("flow_status", {})
+    assert code == 0 and doc["ok"] and _door(doc["result"])
+    code, doc = call("flow_select", {"node": "give-up", "option": "give-up", "reason": "no",
+                                     "value": {"reason": "x"}})
+    assert code == 1 and "needed_action is required" in doc["error"]
+    code, doc = call("flow_select", {"node": "give-up", "option": "give-up",
+                                     "reason": "cannot succeed", "value": GIVE_UP})
+    assert code == 0 and doc["result"]["outcome"] == "given_up"
+    code, doc = call("flow_report", {})
+    assert code == 2 and "agent-call serves" in doc["error"]
+    # another session may not drive this run
+    monkeypatch.setenv("CLAUNCH_SESSION", "someone-else")
+    code, doc = call("flow_status", {"scope": SCOPE})
+    assert code == 1 and "may not operate it" in doc["error"]
+
+
+def test_the_pi_extension_registers_the_flow_tools():
+    from claude_launcher import pi_provider
+
+    text = (ROOT / "src" / "claude_launcher" / "pi_tools.mjs").read_text(encoding="utf-8")
+    assert 'name: "flow_status"' in text and 'name: "flow_select"' in text
+    assert '"cflow2", "agent-call"' in text
+    assert {"flow_status", "flow_select"} <= set(pi_provider.BUILTIN_TOOLS)

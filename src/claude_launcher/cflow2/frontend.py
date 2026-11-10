@@ -1555,7 +1555,7 @@ def _b_choose(ctx, sc, node, value, m, line):
     spec = _need_map(ctx, sc.file, value, "choose", line)
     _check_keys(ctx, sc.file, spec, ("prompt", "chooser", "require_reason", "options",
                                      "from", "otherwise", "timeout", "delegate",
-                                     "criteria"), "choose")
+                                     "criteria", "quiet"), "choose")
     chooser = spec.get("chooser", ir.CHOOSER_AGENT)
     if chooser not in ir.CHOOSERS:
         raise ctx.err(sc.file, line, f"choose.chooser must be one of {', '.join(ir.CHOOSERS)}")
@@ -1571,14 +1571,26 @@ def _b_choose(ctx, sc, node, value, m, line):
     # The same words an ask may declare about its own notice (:data:`ASK_CRITERIA`):
     # a choice a person takes is a notice too, and ``history-only``/``silent``
     # say where it belongs (claunch-o1ubj).
+    quiet = spec.get("quiet", False)
+    if not isinstance(quiet, bool):
+        raise ctx.err(sc.file, line, "choose.quiet must be true or false")
+    if quiet and chooser != ir.CHOOSER_AGENT:
+        raise ctx.err(sc.file, line, "choose.quiet keeps an agent's choice from waking its "
+                                     "driver; it needs chooser: agent")
     node.props = {"prompt": prompt, "chooser": chooser, "require_reason": rr,
                   "options": options,
                   "criteria": _ask_criteria(ctx, sc.file, "choose", spec, line,
                                             key="choose.criteria")}
+    if quiet:
+        # A door the driver may take but is never sent to (claunch-cb3kh):
+        # it is not driver work (ir.is_driver_node) and the clock does not
+        # nudge for it.
+        node.props["quiet"] = True
     for name, opt in opts.items():
         oline = _key_line(opts, name, line)
         opt = _need_map(ctx, sc.file, opt, f"choose option {name!r}", oline)
-        _check_keys(ctx, sc.file, opt, ("description", "then", "when", "interval", "batch"),
+        _check_keys(ctx, sc.file, opt, ("description", "then", "when", "interval", "batch",
+                                        "fields"),
                     f"choose option {name!r}")
         guard = (_expr_text(ctx, sc.file, opt["when"], f"choose.options.{name}.when", oline)
                  if opt.get("when") is not None else None)
@@ -1605,12 +1617,44 @@ def _b_choose(ctx, sc, node, value, m, line):
             entry["interval"] = interval
         if batch is not None:
             entry["batch"] = batch
+        if opt.get("fields") is not None:
+            if interval is not None:
+                raise ctx.err(sc.file, oline, f"choose option {name!r}: fields and interval "
+                                              f"do not combine (a held pick keeps no value)")
+            entry["fields"] = _option_fields(ctx, sc.file, opt["fields"], str(name), oline)
         options.append(entry)
     if not options:
         raise ctx.err(sc.file, line, "choose needs at least one option")
     gate = _choose_gate(ctx, sc, spec, options, chooser, line)
     if gate:
         node.props.update(gate)
+
+
+def _option_fields(ctx, file: str, value: Any, name: str, line: int) -> Dict[str, Any]:
+    """``fields:`` of a choose option (claunch-cb3kh): the value the picker
+    must hand over with the pick (flow_select ``value``), which the option's
+    ``then`` reads as ``$picked``. Each field is a type as in ``returns``
+    (:data:`RETURN_TYPES`, optional with ``?``) or a list of the strings it
+    may be (an enum)."""
+    fmap = _need_map(ctx, file, value, f"choose option {name!r} fields", line)
+    if not fmap:
+        raise ctx.err(file, line, f"choose option {name!r}: fields needs at least one field")
+    out: Dict[str, Any] = {}
+    for fname, ftype in fmap.items():
+        fline = _key_line(fmap, fname, line)
+        if isinstance(ftype, list):
+            if not ftype or not all(isinstance(v, str) and v for v in ftype):
+                raise ctx.err(file, fline, f"choose option {name!r} field {fname!r}: an enum "
+                                           f"is a non-empty list of strings")
+            out[str(fname)] = [str(v) for v in ftype]
+            continue
+        base = ftype[:-1] if isinstance(ftype, str) and ftype.endswith("?") else ftype
+        if base not in RETURN_TYPES:
+            raise ctx.err(file, fline, f"choose option {name!r} field {fname!r}: unknown type "
+                                       f"{ftype!r} (allowed: {', '.join(RETURN_TYPES)}, optional "
+                                       f"with '?', or a list of strings)")
+        out[str(fname)] = str(ftype)
+    return out
 
 
 GATE_KEYS = ("from", "otherwise", "timeout", "delegate")

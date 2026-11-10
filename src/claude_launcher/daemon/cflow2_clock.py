@@ -1707,13 +1707,21 @@ def _driver_runs(entry: Dict[str, Any]) -> bool:
             and not entry.get("held"))
 
 
+def _driver_choice(choice: Dict[str, Any]) -> bool:
+    """An open choice the driver is waited on for: the agent's, not held
+    for a window, and not ``quiet`` -- a quiet choice (gds-job-v2's give-up,
+    claunch-cb3kh) is a door the driver may take on its own; nothing is
+    typed into its session for it."""
+    return (choice.get("chooser") == ir.CHOOSER_AGENT and not choice.get("held")
+            and not choice.get("quiet"))
+
+
 def _waits_on_driver(payload: Dict[str, Any]) -> bool:
     """The run now needs its driver: an active task, an agent's choice, or a
     sub-agent delegation only the driver can run (claunch-7u8as)."""
     if payload.get("tasks"):
         return True
-    if any(c.get("chooser") == ir.CHOOSER_AGENT and not c.get("held")
-           for c in payload.get("choices") or []):
+    if any(_driver_choice(c) for c in payload.get("choices") or []):
         return True
     return any(_driver_runs(d) for d in payload.get("delegations") or [])
 
@@ -1733,7 +1741,7 @@ def _wait_identity(payload: Dict[str, Any]) -> Tuple[str, ...]:
         at.append(str(task.get("instance") or task.get("id")
                       or task.get("label") or ""))
     for choice in payload.get("choices") or []:
-        if choice.get("chooser") == ir.CHOOSER_AGENT and not choice.get("held"):
+        if _driver_choice(choice):
             at.append(str(choice.get("instance") or choice.get("id")
                           or choice.get("label") or ""))
     for entry in payload.get("delegations") or []:
@@ -1747,7 +1755,7 @@ def moved_block(scope: str, payload: Dict[str, Any], why: str = WHY_CLOCK) -> st
     a delegation somebody else finished)."""
     at = [t.get("label") or t.get("instance") for t in payload.get("tasks") or []]
     at += [c.get("label") or c.get("instance") for c in payload.get("choices") or []
-           if c.get("chooser") == ir.CHOOSER_AGENT and not c.get("held")]
+           if _driver_choice(c)]
     at += [d.get("label") or d.get("node") or d.get("id")
            for d in payload.get("delegations") or [] if _driver_runs(d)]
     return "\n".join([

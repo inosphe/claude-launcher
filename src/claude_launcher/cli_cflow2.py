@@ -863,6 +863,42 @@ PR_READY = 0
 PR_BLOCKED = 1
 
 
+#: The cflow2 MCP tools ``agent-call`` serves (claunch-cb3kh): what a gds6 job
+#: session needs to read its run and take its own give-up door. A pi session
+#: has no MCP; pi_tools.mjs registers these names and runs this command.
+AGENT_CALL_TOOLS = ("flow_status", "flow_select")
+
+
+def _cmd_agent_call(args: argparse.Namespace) -> int:
+    """Run one cflow2 agent tool the way the MCP server would for this
+    session: :func:`claude_launcher.cflow2.mcp.call_tool` in this process,
+    with its environment (``CLAUNCH_SESSION``) and directory -- the same
+    authority (the driver, or its parent) and the same brief payload. Prints
+    ``{"ok": true, "result": ...}`` or ``{"ok": false, "error": ...}``;
+    exit 0 / 1 (2 for a malformed call)."""
+    from .cflow2 import mcp as cflow2_mcp
+
+    if args.tool not in AGENT_CALL_TOOLS:
+        print(json.dumps({"ok": False, "error": f"agent-call serves {', '.join(AGENT_CALL_TOOLS)}; "
+                                                f"not {args.tool!r}"}))
+        return 2
+    try:
+        call_args = json.loads(args.args or "{}")
+    except json.JSONDecodeError as exc:
+        print(json.dumps({"ok": False, "error": f"arguments are not JSON: {exc}"}))
+        return 2
+    if not isinstance(call_args, dict):
+        print(json.dumps({"ok": False, "error": "arguments must be one JSON object"}))
+        return 2
+    try:
+        out = cflow2_mcp.call_tool(args.tool, call_args)
+    except cflow2_mcp.SERVER.errors as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+    print(json.dumps({"ok": True, "result": out}, ensure_ascii=False, default=str))
+    return 0
+
+
 def _cmd_pr_preflight(args: argparse.Namespace) -> int:
     """Can this directory land through a pull request right now? The same
     facts the session panel's PR wizard checks (prflow.preview): a
@@ -1134,6 +1170,13 @@ def register(sub) -> None:
                    "(a stack child's <parent>-stack); default: the configured base")
     q.add_argument("--compact", action="store_true", help="one line of JSON")
     q.set_defaults(func=_cmd_pr_preflight)
+
+    q = csub.add_parser("agent-call", help="call a cflow2 agent tool (flow_status, "
+                        "flow_select) as this session's agent -- the path a pi session's "
+                        "claunch extension takes; prints the tool's JSON payload")
+    q.add_argument("tool", help=f"one of: {', '.join(AGENT_CALL_TOOLS)}")
+    q.add_argument("args", nargs="?", default="{}", help="the tool's arguments as one JSON object")
+    q.set_defaults(func=_cmd_agent_call)
 
     # Packaged workflows need a probe available outside this repository's
     # tools/ directory. This command only reads board and checkout evidence.

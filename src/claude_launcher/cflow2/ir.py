@@ -575,21 +575,29 @@ DRIVER_NODE_TYPES = frozenset({"task", "choose", "group"})
 
 def is_driver_node(node: "Node") -> bool:
     """A node the run's driver has to act on. A ``choose`` whose chooser is
-    the user is a person's (or the parent's) gate, not the driver's."""
+    the user is a person's (or the parent's) gate, not the driver's; a
+    ``quiet`` agent's choice is a door the driver may take on its own and is
+    never sent to (gds-job-v2's give-up, claunch-cb3kh)."""
     if node.type not in DRIVER_NODE_TYPES:
         return False
     if node.type == "choose":
-        return (node.props or {}).get("chooser", CHOOSER_AGENT) != CHOOSER_USER
+        props = node.props or {}
+        if props.get("quiet"):
+            return False
+        return props.get("chooser", CHOOSER_AGENT) != CHOOSER_USER
     return True
 
 
 def chart_is_passive(chart: Chart) -> bool:
     """Whether a definition has nothing for its driver to do: no task, no
-    agent's choice, no fork group. Such a run (gds-job-v2, claunch-fvbz0)
-    moves on the engine's clock and on people's picks; its driver -- a pi
-    agent with no cflow tools -- is never sent to flow_status: not by its
-    opening, and not by a nudge after a person acted on the run
-    (claunch-l0pak's optional budget gate)."""
+    agent's choice the driver is sent to, no fork group. Such a run
+    (gds-job-v2, claunch-fvbz0) moves on the engine's clock and on people's
+    picks; its driver is never sent to flow_status: not by its opening, and
+    not by a nudge after a person acted on the run (claunch-l0pak's optional
+    budget gate). A ``quiet`` choice keeps a chart passive: the driver may
+    take it with its own flow_select (gds-job-v2's give-up, claunch-cb3kh;
+    a pi job session gets flow_status/flow_select from pi_tools.mjs), and
+    nothing sends it there."""
     nodes = getattr(chart, "nodes", None)
     if not nodes:
         return False
