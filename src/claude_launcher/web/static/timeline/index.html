@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>결정 타임라인</title>
+<link rel="stylesheet" href="../static/timeline/style.css">
+</head>
+<body>
+<header id="top">
+  <div class="brand">결정 타임라인</div>
+  <div class="chips">
+    <button id="chip-open" class="chip chip-open" title="사용자의 결정을 기다리는 항목 수. 누르면 가장 오래된 항목으로 이동합니다">대기 결정 <b id="n-open">–</b> <span id="n-split" class="split"></span></button>
+    <span class="chip" title="표시 구간 안의 결정 수(처리됨 포함)">이 구간의 결정 <b id="n-dec">–</b></span>
+  </div>
+  <div class="controls">
+    <label>구간
+      <select id="hours">
+        <option value="6">6시간</option>
+        <option value="24" selected>24시간</option>
+        <option value="72">3일</option>
+        <option value="168">7일</option>
+      </select>
+    </label>
+    <label class="tog" title="running · hold · paused 세션과 워크플로가 도는 세션만 봅니다"><input type="checkbox" id="focus" checked> 내가 볼 세션만</label>
+    <label title="레인을 묶는 기준. project·mesh는 묶음 안에서 부모(beads parent, 세션을 띄운 세션)가 자식보다 위에 오도록 위상 정렬합니다">묶음
+      <select id="group"><option value="pm" selected>project · mesh</option><option value="cat">카테고리</option></select>
+    </label>
+    <label title="마지막 활동(출력·입력·종료) 시각이 이 범위 안인 세션만 봅니다">최근 활동
+      <select id="active"><option value="1">1시간</option><option value="6">6시간</option><option value="24" selected>24시간</option><option value="72">3일</option><option value="0">제한 없음</option></select>
+    </label>
+    <label>메인 표시
+      <select id="cap"><option value="20">20건</option><option value="40" selected>40건</option><option value="80">80건</option><option value="all">전체</option></select>
+    </label>
+    <label class="tog"><input type="checkbox" id="ov-project" checked> project 띠</label>
+    <label class="tog"><input type="checkbox" id="ov-mesh"> mesh 경계</label>
+    <label class="tog"><input type="checkbox" id="ov-reports" checked> 보고 표시</label>
+    <button id="fit" title="표시 구간 전체를 화면에 맞춥니다">전체 보기</button>
+  </div>
+  <div class="status"><span id="hidden-note"></span> · <span id="status" title="수집기 상태">…</span></div>
+</header>
+<main id="main">
+  <section id="canvas-wrap">
+    <svg id="canvas" xmlns="http://www.w3.org/2000/svg"></svg>
+    <div id="tip" hidden></div>
+    <div id="legend">
+      <span><i class="g g-open"></i>대기</span>
+      <span><i class="g g-user"></i>사용자가 처리</span>
+      <span><i class="g g-other"></i>사용자 아닌 주체가 닫음</span>
+      <span><i class="g g-ext"></i>대시보드에서 처리</span>
+      <span class="hint">←/→: 대기 결정 하나씩 · Shift+←/→: 긴급·기본만 · o: 패널 · 휠: 레인 스크롤 · Shift+휠/드래그: 시간 이동 · Ctrl+휠: 확대</span>
+    </div>
+  </section>
+  <aside id="panel">
+    <div id="cursor-bar">
+      <button id="prev" title="이전 대기 결정 (←, Shift+←는 긴급·기본만)">◀</button>
+      <div id="cursor-pos">대기 결정 없음</div>
+      <button id="next" title="다음 대기 결정 (→, Shift+→는 긴급·기본만)">▶</button>
+    </div>
+    <div id="detail"></div>
+    <details id="cmdlog-wrap">
+      <summary>보낸 명령 기록</summary>
+      <div id="cmdlog"></div>
+    </details>
+  </aside>
+</main>
+<script src="../static/timeline/app.js"></script>
+</body>
+</html>

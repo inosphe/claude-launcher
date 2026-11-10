@@ -1,0 +1,50 @@
+# 결정 타임라인 (claunch-al7b9)
+
+모든 세션의 결정과 보고를 하나의 XY 캔버스에 그린다. 사용자가 처리할 결정은 하나의 직렬화된 메인 줄에 놓인다.
+대시보드의 rail 메뉴 **Timeline**(`#/timeline`, Mesh 바로 앞)이 이 페이지를 연다.
+
+## 위치와 실행 (claunch-al7b9.3)
+
+- 데몬이 서빙한다. 별도 프로세스·relay 터널·데모 비밀번호는 없다(사용자 결정 2026-11-10, th-4c735a 「A로 바로 통합」).
+- 페이지: `GET /timeline/`(정적, `/`와 같은 취급). 자산: `web/static/timeline/*`(기존 `/static` 경로).
+  대시보드의 `#/timeline`은 이 페이지를 iframe으로 띄운다. relay로 대시보드를 열면 같은 prefix 아래에서 열린다.
+- 데이터: `/api/timeline/*`. 대시보드와 같은 `/api/` 인증(로그인 쿠키 또는 Bearer)을 거친다.
+- 수집기는 페이지가 열려 있을 때만 돈다. 첫 `/api/timeline/*` 요청이 시작하고, 요청이 `IDLE_STOP`초(600) 없으면 멈춘다.
+- 원장: `<런처 홈>/daemon/timeline/ledger.sqlite3`(`paths.daemon_dir()` 아래).
+- 코드가 바뀌면 데몬 재기동이 있어야 반영된다(재기동은 사용자 명령). 정적 파일만 바뀐 경우 페이지가 해시를 보고 스스로 새로고침한다.
+
+## 구조 (CQRS)
+
+| 부분 | 파일 | 역할 |
+|---|---|---|
+| 데몬 접근 | `timeline/client.py` | 데몬 자신의 `/api/*`를 loopback으로 부르는 클라이언트. 주소는 `daemon.json`, 토큰은 데몬이 넘긴다. 토큰은 브라우저로 나가지 않는다 |
+| Query 쓰기 | `timeline/collect.py` | 데몬 API를 폴링해 사건 원장에 정규화해 쓴다. 출처와 사건 키의 표는 모듈 docstring에 있다 |
+| 읽기 모델 | `timeline/ledger.py` | SQLite `events` / `sessions` / `issues` / `refs` / `commands` |
+| 투영 | `timeline/projection.py` | 레인 트리(L1 parent-child), 밴드(project·mesh 또는 카테고리), 분화·합류 연결선 |
+| Command | `timeline/commands.py` | 허용 목록 `gate.answer`, `qa.answer`, `ask.answer`, `thread.reply`, `thread.ack`, `session.input`. 원장에서 대상이 열린 결정인지와 선택지를 검사한 뒤 데몬 경로를 직접 만든다 |
+| 라우트·수명 | `timeline/service.py` | 라우트 등록(`install`), 수집기의 지연 시작과 유휴 정지 |
+| 화면 | `web/static/timeline/` | 빌드 단계 없는 JS와 SVG |
+
+데몬 API로만 읽고 쓰는 경계는 그대로 두었다. 수집기와 명령은 데몬을 API로만 보므로 프로세스 밖으로 다시 옮길 때 바꿀 것이 없다.
+명령은 데몬 토큰(Bearer)으로 나가고 `X-Claunch-Actor`로 보낸 주체를 밝힌다. 페이지에서 보낸 명령은 `user`이고, `/api/timeline/cmd`를 부른 요청이 이 헤더를 실었으면 그 값을 그대로 넘긴다(`service.request_actor`).
+
+## 확정된 규칙
+
+- **D1 메인 타임라인**
+  - 결정의 x 위치는 발생 시각이다. 앞 점과 14px보다 가까우면 오른쪽으로 민다(선형 탐사).
+  - 기호: ◇ 대기, ● 사용자가 처리, ○ 사용자 아닌 주체가 닫음.
+  - 11건 이상 몰린 구간은 묶음 하나로 그린다. 구간 시작 전부터 대기 중인 결정은 왼쪽의 별도 블록에 모은다.
+  - 커서는 가장 오래된 대기 결정에 둔다.
+- **D2 토픽 축**: 레인은 beads 이슈다. 이슈가 없는 세션은 세션 레인이 된다. 밴드는 카테고리이고, RAG 유사도는 아직 구현하지 않았다. project는 배경 띠, mesh는 경계선으로 그린다.
+- **결정 등급**: 0 긴급·마감 임박(`fatal`·`urgent`·`expiring`), 1 기본(`blocking`), 2 미뤄도 됨(`deferrable`). 메인 줄 표시 한도는 등급 다음 오래된 순으로 채운다.
+  - thread 보고(사용자 지정 2026-11-10): thread에서 사용자 글 사이의 에이전트 글 중 마지막 하나가 2등급 결정이다. 사용자가 그 뒤에 thread에 쓰면 닫히고, thread가 닫히면 다른 주체가 닫은 것으로 본다. 「읽음 처리」(`thread.ack`)는 데몬에 보내지 않고 이 원장에만 기록한다.
+  - ←/→는 모든 대기 결정을, Shift+←/→는 0·1등급만 순회한다.
+- **D3 범위**: kill·spawn·restart·plan·wrapup은 표시만 하고 대시보드로 링크한다(`claunch-al7b9.2`).
+
+## 미룬 일
+
+| 이슈 | 내용 |
+|---|---|
+| `claunch-al7b9.1` | 폴링을 이벤트 구독으로 바꾸기 |
+| `claunch-al7b9.2` | 되돌리기 어려운 승인을 타임라인에서 처리하기 |
+| `claunch-al7b9.4` | 범위가 제한된 토큰 |

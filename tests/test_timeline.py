@@ -1,0 +1,210 @@
+"""The decision timeline inside the daemon (claunch-al7b9.3).
+
+What is pinned here:
+
+* the page (/timeline/) and its assets are served; its data routes are under
+  the dashboard's /api/ gate and refuse a request with no credential;
+* the collectors start on the first /api/timeline/* request and stop after
+  IDLE_STOP seconds with none -- a daemon nobody watches the timeline of does
+  no timeline polling;
+* the view and the command allow-list answer through the daemon app;
+* the dashboard has the Timeline nav entry before Mesh and the #/timeline
+  route that frames the page.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from pathlib import Path
+
+from claude_launcher.daemon.api import build_app
+from claude_launcher.daemon.manager import SessionManager
+from claude_launcher.timeline import service as tl
+from claude_launcher.timeline.ledger import Ledger
+
+AUTH = {"Authorization": "Bearer sekrit"}
+STATIC = Path(tl.__file__).resolve().parent.parent / "web" / "static"
+
+
+class _StubClient:
+    """Stands in for the loopback DaemonClient: every read answers empty."""
+
+    def __init__(self) -> None:
+        self.calls: list = []
+        self.closed = 0
+
+    async def get(self, path, **params):
+        self.calls.append(("GET", path))
+        return {}
+
+    async def post(self, path, body, *, headers=None):
+        self.calls.append(("POST", path, headers))
+        return {}
+
+    async def close(self):
+        self.closed += 1
+
+    def acting_as(self, actor):
+        from claude_launcher.timeline.client import ActingClient
+        return ActingClient(self, actor)
+
+
+def _app(tmp_path):
+    mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+    app = build_app(mgr, "sekrit", started_at=time.monotonic())
+    svc = app[tl.APP_KEY]
+    svc.client = _StubClient()
+    svc._ledger = Ledger(tmp_path / "ledger.sqlite3")
+    return app, svc
+
+
+async def _client(app):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    return client
+
+
+def _decision(key="qa:q1", session="w1", state="open"):
+    return {"key": key, "kind": "decision", "source": "qa", "session": session,
+            "t": "2026-11-10T00:00:00Z", "state": state, "title": "질문",
+            "payload": {"id": "q1"}}
+
+
+def test_page_and_assets_are_served_and_the_api_is_gated(home, tmp_path):
+    async def run():
+        app, svc = _app(tmp_path)
+        client = await _client(app)
+        try:
+            page = await client.get("/timeline/")
+            assert page.status == 200
+            html = await page.text()
+            assert "../static/timeline/app.js" in html
+            assert (await client.get("/timeline", allow_redirects=False)).status == 302
+            js = await client.get("/static/timeline/app.js")
+            assert js.status == 200
+            # no credential: refused before any handler, so nothing started
+            assert (await client.get("/api/timeline/view")).status == 401
+            assert (await client.post("/api/timeline/cmd/qa.answer", json={})).status == 401
+            assert not svc.running
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_view_answers_from_the_ledger_and_starts_the_collectors(home, tmp_path):
+    async def run():
+        app, svc = _app(tmp_path)
+        svc.ledger.upsert_events([_decision()])
+        client = await _client(app)
+        try:
+            resp = await client.get("/api/timeline/view?hours=48&focus=0", headers=AUTH)
+            assert resp.status == 200
+            view = await resp.json()
+            assert [d["key"] for d in view["decisions"]] == ["qa:q1"]
+            assert view["dashboard"] == "../"
+            assert svc.running
+            await asyncio.sleep(0.05)
+            assert svc.client.calls, "the collectors read the daemon through the client"
+            ev = await client.get("/api/timeline/event/qa:q1", headers=AUTH)
+            assert (await ev.json())["payload"] == {"id": "q1"}
+            assert (await client.get("/api/timeline/event/nope", headers=AUTH)).status == 404
+        finally:
+            await client.close()
+        assert not svc.running, "app shutdown stops the collectors"
+
+    asyncio.run(run())
+
+
+def test_collectors_stop_after_the_idle_window(home, tmp_path, monkeypatch):
+    monkeypatch.setattr(tl, "IDLE_STOP", 0.05)
+
+    async def run():
+        _, svc = _app(tmp_path)
+        svc.touch()
+        assert svc.running
+        for _ in range(100):
+            if not svc.running:
+                break
+            await asyncio.sleep(0.02)
+        assert not svc.running
+        assert svc.client.closed >= 1
+        svc.touch()  # the next request starts them again
+        assert svc.running
+        await svc.shutdown()
+
+    asyncio.run(run())
+
+
+def test_command_allow_list_through_the_daemon(home, tmp_path):
+    async def run():
+        app, svc = _app(tmp_path)
+        client = await _client(app)
+        try:
+            resp = await client.post("/api/timeline/cmd/session.kill", json={}, headers=AUTH)
+            assert resp.status == 403
+            resp = await client.post("/api/timeline/cmd/qa.answer", data="x", headers=AUTH)
+            assert resp.status == 400
+            # an answer to a decision the ledger does not hold is refused
+            resp = await client.post("/api/timeline/cmd/qa.answer",
+                                     json={"key": "qa:none", "answer": "a"}, headers=AUTH)
+            assert resp.status in (404, 409)
+            assert not [c for c in svc.client.calls if c[0] == "POST"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_command_declares_who_sent_it(home, tmp_path):
+    """The daemon records the page's write as the user's, or as the actor the
+    request to /api/timeline/cmd declared -- never as an anonymous shell."""
+    async def run():
+        app, svc = _app(tmp_path)
+        svc.ledger.upsert_events([_decision("qa:q1"), _decision("qa:q2")])
+        client = await _client(app)
+        try:
+            for key, extra, want in (("qa:q1", {}, "user"),
+                                     ("qa:q2", {"X-Claunch-Actor": "agent:w9"}, "agent:w9")):
+                svc.client.calls.clear()
+                resp = await client.post("/api/timeline/cmd/qa.answer",
+                                         json={"key": key, "text": "네"},
+                                         headers={**AUTH, **extra})
+                assert resp.status == 200, await resp.text()
+                posts = [c for c in svc.client.calls if c[0] == "POST"]
+                assert len(posts) == 1
+                assert posts[0][2] == {"X-Claunch-Actor": want}
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_ledger_lives_in_the_daemon_dir(home):
+    from claude_launcher.daemon import paths
+
+    assert tl.ledger_path().parent == paths.daemon_dir() / "timeline"
+
+
+def test_dashboard_nav_and_route():
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    nav = re.findall(r'<a href="(#/[^"]*)" data-page="([^"]+)"', html)
+    pages = [p for _, p in nav]
+    assert ("#/timeline", "timeline") in nav
+    assert pages.index("timeline") + 1 == pages.index("meshes"), "Timeline sits in Mesh's place"
+    assert 'id="timeline-view"' in html
+    js = (STATIC / "app.js").read_text(encoding="utf-8")
+    assert 'if (parts[0] === "timeline") return { page: "timeline" };' in js
+    assert 'case "timeline": openTimelinePage(); break;' in js
+    assert 'timeline: "timeline-view",' in js
+    assert 'frame.src = "timeline/";' in js
+
+
+def test_timeline_page_uses_the_gated_api_paths():
+    js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
+    assert 'const API = "../api/timeline/";' in js
+    # every data call goes through API; none is relative to the page itself
+    assert not re.search(r'(?:getJSON|fetch)\(\s*[`"\'](?:api|cmd)/', js)
