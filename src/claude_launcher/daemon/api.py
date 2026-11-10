@@ -8213,16 +8213,43 @@ async def h_cflow2_landing_target(request: web.Request) -> web.Response:
     relation = (request.query.get("relation") or "").strip()
     if not relation:
         relation = await asyncio.to_thread(_run_relation, cwd, scope)
+    # The run's landing record names the checkout the round actually lands
+    # from: a worker whose round lives in another repository's worktree is
+    # measured there, not in the slot's own directory (gds6-zvwm.3.3.1.1).
+    measured = await asyncio.to_thread(_measured_checkout, cwd, scope)
     clock = request.app.get("cflow2_clock")
     if clock is not None:
         cwds = await asyncio.to_thread(clock.trigger_cwds)
     else:
-        cwds = [cwd]
+        cwds = [measured]
     mesh = request.app.get("mesh")
     data = await asyncio.to_thread(
-        _landing_target, request.app["manager"], mesh, cwds, cwd, scope, relation
+        _landing_target, request.app["manager"], mesh, cwds, measured, scope, relation
     )
+    data["measured"] = measured
     return json_response(data)
+
+
+def _measured_checkout(cwd: str, scope: str) -> str:
+    """The checkout the run's landing record names, else the slot's ``cwd``.
+
+    ``data.landing.worktree`` is written by ``branch-setup`` (a v2 workflow
+    step) and carried into the record by the landing steps, so it is the run
+    itself saying which checkout will be pushed. Measuring the slot's
+    directory instead refused a round that landed from another repository's
+    worktree: the worker's own repository had the request's tip already, and
+    the walk said "nothing to land". A value that is not a directory (a
+    worktree removed after its landing) falls back to ``cwd`` rather than
+    turning a stale record into an undecidable walk."""
+    try:
+        state = cflow2_store.RunStore(cwd, scope).load_state()
+    except Exception:  # noqa: BLE001 - no run, unreadable run: the cwd stands
+        return cwd
+    record = ((state.get("data") or {}).get("landing") or {})
+    where = str((record.get("worktree") if isinstance(record, dict) else "") or "").strip()
+    if where and os.path.isdir(where):
+        return where
+    return cwd
 
 
 def _run_relation(cwd: str, scope: str) -> str:

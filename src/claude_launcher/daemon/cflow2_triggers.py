@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..cflow import engine as cflow_engine, landing as cflow_landing, state as cflow_state
-from ..cflow2 import expr as cflow2_expr, runtime
+from ..cflow2 import expr as cflow2_expr, runtime, store as cflow2_store
 from .session import delivery_wake
 
 log = logging.getLogger("claunch.daemon.cflow2.triggers")
@@ -245,6 +245,39 @@ def session_facts(manager: Any) -> Callable[[str, str], Dict[str, Any]]:
     return facts
 
 
+def landing_checkout(cwd: str, scope: str) -> str:
+    """The checkout the run's own landing record names, or "" (gds6-zvwm.3.3.1.1).
+
+    ``data.landing.worktree`` is written by ``branch-setup`` and carried by
+    the landing steps. A round that lands from another repository's worktree
+    is measured there: its session checkout's tip is in its own repository's
+    master, so measuring the session answered "already contained in master:
+    nothing to land" about a branch that was never pushed. The record is the
+    run's own statement about where its landing comes from, which is what
+    :func:`measure_facts`'s transcript guess cannot be.
+
+    Empty for a run with no record (or a worktree since removed): the caller
+    then keeps the checkout it would have measured."""
+    try:
+        state = cflow2_store.RunStore(cwd, scope).load_state()
+    except Exception:  # noqa: BLE001 - no run, unreadable run: no record
+        return ""
+    record = ((state.get("data") or {}).get("landing") or {})
+    where = str((record.get("worktree") if isinstance(record, dict) else "") or "").strip()
+    return where if where and Path(where).is_dir() else ""
+
+
+def facts_in(where: str, facts: Dict[str, Any], session: str) -> Dict[str, Any]:
+    """``facts`` with the head, branch and checkout measured in ``where``.
+
+    ``in_review`` is kept from the given facts: it is the issue board's
+    answer about the session, not about a checkout."""
+    if not where:
+        return facts
+    return dict(facts, head=cflow_landing.head(where),
+                branch=cflow_landing.branch(where), checkout=where)
+
+
 #: Branches a landing request is never for: the integration branch itself.
 #: A request measured on one of these was measured in the wrong checkout,
 #: and its tip is already in the target -- the queue would mark it landed at
@@ -282,7 +315,8 @@ def landing_refusal(facts: Dict[str, Any]) -> Optional[str]:
         for trunk in TRUNKS:
             if cflow_landing.landed(str(facts["checkout"]), str(head), trunk):
                 return (f"{branch} @ {str(head)[:12]} is already contained in {trunk}: "
-                        "there is nothing to land, nothing was pushed")
+                        f"there is nothing to land, nothing was pushed "
+                        f"(measured in {where})")
     return None
 
 
@@ -633,7 +667,7 @@ async def perform(manager: Any, cwd: str, scope: str, trig: Dict[str, Any], *,
         return await asyncio.to_thread(
             _push, manager, cwd, driver, push, is_landing(trig), list(cwds),
             facts_fn or session_facts(manager), trigger_tid(cwd, scope, trig),
-            trig.get("data"), mesh)
+            trig.get("data"), mesh, scope)
     return False, f"this daemon has no trigger action named {do!r}"
 
 
@@ -708,13 +742,18 @@ def trigger_tid(cwd: str, scope: str, trig: Dict[str, Any]) -> str:
 def _push(manager: Any, cwd: str, session: str, push: Dict[str, Any], landing: bool,
           cwds: List[str], facts_fn: Callable[[str, str], Dict[str, Any]],
           tid: Optional[str] = None, data: Optional[Dict[str, Any]] = None,
-          mesh: Any = None) -> Result:
+          mesh: Any = None, scope: str = "") -> Result:
     target, name = split_addr(push.get("to"))
     if target not in ("parent", "leader") or not name:
         return False, ("a trigger pushes to 'parent:<collection>' or 'leader:<collection>', "
                        f"not {push.get('to')!r}")
     facts = facts_fn(cwd, session)
     if landing:
+        # The run's landing record names the checkout it lands from. A round
+        # working in another repository's worktree must be measured there:
+        # its session checkout's tip is no evidence about the round's tip
+        # (gds6-zvwm.3.3.1.1).
+        facts = facts_in(landing_checkout(cwd, scope), facts, session)
         # The v1 trigger's reasons, word for word where they apply.
         if not facts.get("head"):
             return False, f"no commit readable in {cwd}"
