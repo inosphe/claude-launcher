@@ -291,7 +291,11 @@ def test_a_user_gate_inside_a_delegated_subtree_runs_inline(tmp_path):
     fb = [e for e in d.events("fallback") if "person's gate" in str(e.get("cause"))]
     assert fb and fb[0]["route"].endswith("-> inline")
     d.report(d.inst("a"))
-    with pytest.raises(runtime.FlowError, match="user's"):
+    # The gate is the person's; the driver is refused. The wording is the one
+    # ``_select_check`` has carried since claunch-rbn72.3 spelled the answerers
+    # out -- it names who *is* allowed (the person, and the parent when the
+    # definition declared one) instead of only saying the driver is not.
+    with pytest.raises(runtime.FlowError, match="is not yours to answer"):
         runtime.select(None, "ship", **d.kw())
 
 

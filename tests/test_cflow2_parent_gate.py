@@ -1047,11 +1047,61 @@ def test_the_frontend_validates_the_chooser_spelling():
     assert "is empty" in compiles("[]")
 
 
+#: A gate that closes the parent's door in the definition *and* declares the
+#: parent as an ask candidate. The two lines disagree, and the definition wins:
+#: ``_gate_open_choice`` refuses to stand a routing record for a gate whose
+#: chooser does not name the parent (claunch-rbn72.3). Without that guard the
+#: parent would get an ask on a gate the definition closed -- and answering it
+#: would land, because ``select``'s parent path only reads the routing record.
+CLOSED_DOOR_GATE = """
+cflow: 2
+name: t
+nodes:
+  a: {prompt: a}
+body:
+  seq:
+    - a
+    - choose:
+        chooser: [user]
+        prompt: which way?
+        from: [{role: parent}]
+        options:
+          yes: {then: []}
+          no: {then: []}
+"""
+
+
+def _closed_door_gate(tmp_path):
+    cwd, scope = str(tmp_path), "w1"
+    st = runtime.start(frontend.compile_text(textwrap.dedent(CLOSED_DOOR_GATE)), cwd=cwd,
+                       scope=scope, caps={}, now=T0, driver=scope, driver_parent="boss")
+    inst = [t["instance"] for t in st["tasks"] if t["label"] == "a"][0]
+    runtime.report(inst, "ok", None, cwd=cwd, scope=scope, now=T0)
+    return cwd, scope, runtime.status(cwd=cwd, scope=scope, now=T0)
+
+
+def test_a_gate_that_closed_the_parent_door_opens_no_ask_for_it(tmp_path):
+    """`chooser: [user]` plus `from: [{role: parent}]`: the person still needs
+    an ask (that is how their card stands), but the parent must not get one."""
+    cwd, scope, shell = _closed_door_gate(tmp_path)
+    inst = shell["choices"][0]["instance"]
+    state = RunStore(cwd, scope).load_state()
+    # The record's own ``kind`` is "decision"; which gate it stands for is
+    # ``gate.target`` (``runtime.GATE_CHOICE``). Filtering on ``kind`` finds
+    # nothing and reads as "no ask" whether the guard is there or not.
+    gate_asks = [a for a in (state.get("asks") or {}).values()
+                 if (a.get("gate") or {}).get("target") == runtime.GATE_CHOICE]
+    assert gate_asks == [], gate_asks
+    # ...and the parent's door really is shut: the answer cannot come from it.
+    with pytest.raises(runtime.FlowError, match="not yours to answer"):
+        runtime.select(inst, "yes", reason="r", caller=runtime.CALLER_PARENT, by="boss",
+                       cwd=cwd, scope=scope, now=T0)
+
+
 # --------------------------------------------------------------------------- #
 # claunch-rbn72.1 / .2: the gate's own ceiling binds the parent's select door
 # --------------------------------------------------------------------------- #
-DELEGATED_GATE = """
-cflow: 2
+DELEGATED_GATE = """cflow: 2
 name: t
 nodes:
   a: {prompt: a}
