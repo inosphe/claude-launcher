@@ -20,7 +20,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from ledger import Ledger
+from .ledger import Ledger
 
 UNCATEGORIZED = "미분류"
 NO_ISSUE = "이슈 없는 세션"
@@ -44,7 +44,7 @@ EXPIRING_S = 30 * 60
 #: Demo-side rule until the workflow declares it (see th-4c735a): these
 #: decisions read as ``deferrable``.
 DEFERRABLE_RULES = (
-    ("release-decision", "improv-worker-v2 settle 단계의 세션 정리 질문 (데모 규칙)"),
+    ("release-decision", "improv-worker-v2 settle 단계의 세션 정리 질문 (타임라인 규칙)"),
 )
 
 
@@ -75,7 +75,7 @@ def decision_words(ev: dict, now: datetime) -> Dict[str, Any]:
         rule = "thread 보고: 사용자가 읽을 글 (사용자 지정 2026-11-10)"
     if ev["source"] == "wrapup":
         words.add("deferrable")
-        rule = "wrapup 검토는 세션 진행을 막지 않음 (데모 규칙)"
+        rule = "wrapup 검토는 세션 진행을 막지 않음 (타임라인 규칙)"
     tier = 0 if words & {"fatal", "urgent", "expiring"} else (2 if "deferrable" in words else 1)
     return {"words": sorted(words), "tier": tier, "tier_rule": rule}
 

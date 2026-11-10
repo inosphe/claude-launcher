@@ -17,7 +17,7 @@ An event is one thing that happened in one session at one time:
 ``state`` (decisions)
     ``open`` -- waiting on a person.
     ``user`` -- closed, and there is evidence a person closed it (the answer
-    record names the user, or this demo sent the command).
+    record names the user, or the timeline sent the command).
     ``other`` -- closed with no such evidence (an agent, a timeout, a run that
     ended, a session archived). The record says which when it can (``closer``).
 """
@@ -94,7 +94,7 @@ class Ledger:
                     continue
                 # A decision once closed by the user stays 'user' even when a
                 # later read of its source no longer carries that evidence.
-                # (also against 'open': a demo-only close such as thread.ack has no
+                # (also against 'open': a timeline-only close such as thread.ack has no
                 # trace at the source, and a just-sent answer lags the source)
                 if cur is not None and cur["state"] == "user" and r.get("state") in ("other", "open"):
                     new = new[:3] + ("user", cur["closer"]) + new[5:]
@@ -155,7 +155,7 @@ class Ledger:
                  json.dumps(response, ensure_ascii=False)[:4000]))
             if ok and event_key:
                 self.db.execute(
-                    "UPDATE events SET state='user', closer='이 데모에서 사용자가 응답',"
+                    "UPDATE events SET state='user', closer='타임라인에서 사용자가 응답',"
                     " t_close=COALESCE(t_close, strftime('%Y-%m-%dT%H:%M:%SZ','now')),"
                     " updated=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
                     " WHERE key=? AND kind='decision'", (event_key,))

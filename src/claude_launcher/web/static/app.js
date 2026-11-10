@@ -29099,6 +29099,7 @@ function mobileTitle() {
       ? "workflows · orphans" : flowsSection === "definitions"
       ? "workflows · definitions" : "workflows";
     case "window": return "measurement window";
+    case "timeline": return "decision timeline";
     case "stats": return "session statistics";
     case "chart": return "session chart";
     case "hive": return "hive";
@@ -29305,6 +29306,7 @@ const VIEWS = {
   meshes: "meshes-view",
   flows: "flows-view",
   window: "window-view",
+  timeline: "timeline-view",
   stats: "stats-view",
   chart: "chart-view",
   hive: "hive-view",
@@ -30248,6 +30250,7 @@ function parseHash(h) {
       ? parts[1] : "" };
   }
   if (parts[0] === "window") return { page: "window" };
+  if (parts[0] === "timeline") return { page: "timeline" };
   if (parts[0] === "chart") return { page: "chart" };
   if (parts[0] === "hive") return { page: "hive" };
   if (parts[0] === "vm") return { page: "vm" };
@@ -30455,6 +30458,7 @@ function route() {
     case "new": showView("new"); openNewSession(r.mesh); break;
     case "flows": openFlows(r.section); break;
     case "window": openWindowPage(); break;
+    case "timeline": openTimelinePage(); break;
     case "stats": openStatsPage(r.name, r.compare); break;
     case "chart": showView("chart"); globalThis.ChartPage.open(); break;
     case "hive": showView("hive"); globalThis.HivePage.open(); break;
@@ -70718,4 +70722,24 @@ function wsLocalSyncControls(name) {
   }
   box.addEventListener("toggle", () => { if (box.open && !loaded) { loaded = true; refresh(); } });
   return box;
+}
+
+
+/* ---------------------------------------------------------------- */
+/* decision timeline (#/timeline, claunch-al7b9.3)                     */
+/* ---------------------------------------------------------------- */
+/* Every session's decisions on one serialized main line. The page is the
+   daemon's own /timeline/ (timeline/service.py), framed here so it keeps the
+   rail and the address bar of the dashboard; the frame is created on the
+   first visit and kept, so going back to it does not rebuild the canvas or
+   re-boot the dashboard frame it opens session windows in. */
+function openTimelinePage() {
+  showView("timeline");
+  const host = document.getElementById("timeline-view");
+  if (!host || host.querySelector("iframe.timeline-frame")) return;
+  const frame = document.createElement("iframe");
+  frame.className = "timeline-frame";
+  frame.title = "decision timeline";
+  frame.src = "timeline/";
+  host.appendChild(frame);
 }

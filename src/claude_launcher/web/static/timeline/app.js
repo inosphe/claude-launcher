@@ -44,16 +44,19 @@ const st = {
 };
 
 /* ---------- data ---------- */
+// The page is /timeline/ on the daemon; its API is the dashboard's /api/ gate
+// (login cookie), relative so the same page works under a relay prefix.
+const API = "../api/timeline/";
 async function getJSON(url, opts) {
   const r = await fetch(url, opts);
-  if (r.status === 401) { location.href = "login"; throw new Error("login"); }
+  if (r.status === 401) { location.href = "../"; throw new Error("login"); }
   const d = await r.json().catch(() => ({}));
   if (!r.ok && !("ok" in d)) throw new Error(d.error || r.status);
   return d;
 }
 
 async function load(fit) {
-  const v = await getJSON(`api/view?hours=${st.hours}&focus=${st.focus ? 1 : 0}&active=${st.active}&group=${st.group}`);
+  const v = await getJSON(`${API}view?hours=${st.hours}&focus=${st.focus ? 1 : 0}&active=${st.active}&group=${st.group}`);
   st.view = v;
   st.version = v.version;
   if (st.staticHash && st.staticHash !== v.static) { location.reload(); return; }
@@ -81,7 +84,7 @@ function fitWindow() {
 
 async function poll() {
   try {
-    const v = await getJSON("api/version");
+    const v = await getJSON(API + "version");
     if (st.staticHash && v.static !== st.staticHash) { location.reload(); return; }
     if (v.version !== st.version) await load(false);
   } catch (e) { /* status shows staleness */ }
@@ -452,10 +455,8 @@ function render() {
 function renderStatus() {
   const v = st.view;
   const bad = Object.entries(v.collectors || {}).filter(([, s]) => !s.ok);
-  const demo = (v.relay && v.relay.demo) || {};
-  const relay = demo.relay ? (demo.connected ? `<span class="ok">relay ${esc(demo.relay)} 연결됨</span>` : `<span class="bad">relay ${esc(demo.relay)} 끊김</span>`) : "relay 미사용";
   const last = Object.values(v.collectors || {}).map((s) => s.at).sort().pop();
-  $("#status").innerHTML = `${relay} · 수집 ${last ? fmtTime(Date.parse(last)) : "–"}${bad.length ? ` · <span class="bad" title="${esc(bad.map(([k, s]) => `${k}: ${s.error}`).join("\n"))}">수집 실패 ${bad.length}</span>` : ""}`;
+  $("#status").innerHTML = `수집 ${last ? fmtTime(Date.parse(last)) : "–"}${bad.length ? ` · <span class="bad" title="${esc(bad.map(([k, s]) => `${k}: ${s.error}`).join("\n"))}">수집 실패 ${bad.length}</span>` : ""}`;
   const openAll = st.layout.openAll;
   const byCat = {};
   for (const d of openAll) { const c = (v.sessions[d.session] || {}).category || "기록 없음"; byCat[c] = (byCat[c] || 0) + 1; }
@@ -646,7 +647,7 @@ function decisionCard(d) {
   const p = d.payload || {};
   let actions = "";
   if (d.state === "open" && DISPLAY_ONLY.has(d.source)) {
-    actions = `<div class="section"><h3>처리</h3><p class="note">1차 데모에서는 이 종류의 결정을 표시만 합니다(되돌리기 어려운 명령, claunch-al7b9.2). 대시보드에서 처리하세요.</p>
+    actions = `<div class="section"><h3>처리</h3><p class="note">타임라인에서는 이 종류의 결정을 표시만 합니다(되돌리기 어려운 명령, claunch-al7b9.2). 대시보드에서 처리하세요.</p>
       <a href="${esc(st.view.dashboard)}" target="_blank" rel="noopener">claunch 대시보드 열기 ↗</a> <span class="note">세션 ${esc(d.session)}</span></div>`;
   } else if (d.state === "open" && d.source === "gate") {
     const card = p.card || {};
@@ -664,7 +665,7 @@ function decisionCard(d) {
     actions = `<div class="section"><h3>답 (${p.multi ? "여러 개 선택" : "하나 선택"} · 메모)</h3><div class="opts">${opts.map((o) => `<button class="opt" data-choice="${esc(o)}">${esc(o)}</button>`).join("")}</div>
       <div class="section"><h3>메모</h3><textarea id="reason"></textarea></div><button id="send-qa" class="primary">보내기 전 확인</button><div id="confirm"></div></div>`;
   } else if (d.state === "open" && d.source === "thread") {
-    actions = `<div class="section"><h3>처리</h3><p class="note">thread 보고는 읽을 글입니다(등급 미뤄도 됨). thread에 답하면 닫히고, 답할 것이 없으면 읽음으로 닫습니다. 읽음 표시는 이 데모에만 기록되고 세션에는 전달되지 않습니다.</p>
+    actions = `<div class="section"><h3>처리</h3><p class="note">thread 보고는 읽을 글입니다(등급 미뤄도 됨). thread에 답하면 닫히고, 답할 것이 없으면 읽음으로 닫습니다. 읽음 표시는 타임라인 원장에만 기록되고 세션에는 전달되지 않습니다.</p>
       <button id="send-ack" class="primary">읽음 처리</button></div>`;
   } else if (d.state === "open" && d.source === "ask") {
     const t = p.ask_type;
@@ -715,7 +716,7 @@ async function loadBody(d) {
   if (!d.body_more) return;
   if (bodyCache.has(d.key)) { const el = $("#dec-body"); if (el && st.selected === d.key && el.dataset.full !== "1") { el.innerHTML = bodyCache.get(d.key); el.dataset.full = "1"; } return; }
   let full;
-  try { full = await getJSON(`api/event/${encodeURIComponent(d.key)}`); } catch { return; }
+  try { full = await getJSON(`${API}event/${encodeURIComponent(d.key)}`); } catch { return; }
   const html = full.body ? mdLite(full.body) : `<p class="note">본문 없음</p>`;
   bodyCache.set(d.key, html);
   const el = $("#dec-body");
@@ -727,7 +728,7 @@ async function loadFeed(session) {
   if (!session) return;
   feedFor = session;
   let d;
-  try { d = await getJSON(`api/session/${encodeURIComponent(session)}`); } catch { return; }
+  try { d = await getJSON(`${API}session/${encodeURIComponent(session)}`); } catch { return; }
   if (feedFor !== session) return;
   const el = $("#feed");
   if (!el) return;
@@ -763,7 +764,7 @@ async function loadContext(session) {
   if (!session) return;
   ctxFor = session;
   let c;
-  try { c = await getJSON(`api/session/${encodeURIComponent(session)}/context`); } catch { return; }
+  try { c = await getJSON(`${API}session/${encodeURIComponent(session)}/context`); } catch { return; }
   if (ctxFor !== session) return;
   const b = c.briefing || {};
   const brief = CTX_FIELDS.filter(([k]) => b[k]).map(([k, label]) => `<dt>${label}</dt><dd>${esc(b[k])}</dd>`).join("");
@@ -807,7 +808,7 @@ function confirmBox(target, what, run) {
 
 async function sendCmd(name, body) {
   try {
-    const r = await fetch(`cmd/${name}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const r = await fetch(`${API}cmd/${name}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const d = await r.json().catch(() => ({}));
     return { ...d, ok: r.ok && d.ok !== false };
   } catch (e) { return { ok: false, error: String(e) }; }
@@ -842,7 +843,7 @@ function wireDecision(d) {
     if (a) a.onclick = async () => {
       a.disabled = true;
       const res = await sendCmd("thread.ack", { key: d.key });
-      $("#result").innerHTML = res.ok ? `<p class="note">읽음으로 닫았습니다(이 데모의 원장에만 기록).</p>` : `<p class="note err">실패: ${esc(res.error || "")}</p>`;
+      $("#result").innerHTML = res.ok ? `<p class="note">읽음으로 닫았습니다(타임라인 원장에만 기록).</p>` : `<p class="note err">실패: ${esc(res.error || "")}</p>`;
       if (res.ok) { await load(false); advanceAfter(d.key); } else a.disabled = false;
     };
   }
@@ -878,7 +879,7 @@ function wireSession(session) {
 
 async function loadCmdLog() {
   try {
-    const d = await getJSON("api/commands");
+    const d = await getJSON(API + "commands");
     $("#cmdlog").innerHTML = d.commands.length ? d.commands.map((c) => `<div class="cmd-row"><span class="${c.ok ? "ok" : "bad"}">${c.ok ? "성공" : "실패"}</span> #${c.seq} ${esc(c.command)} → ${esc(c.target)} · ${fmtTime(Date.parse(c.at + (c.at.endsWith("Z") ? "" : "Z")), true)}<br><span class="note">${esc(trunc(c.body, 160))}</span></div>`).join("") : `<div class="note">아직 보낸 명령이 없습니다.</div>`;
   } catch { /* ignore */ }
 }
@@ -1021,10 +1022,10 @@ load(true).then(() => { loadCmdLog(); poll(); });
    The dashboard's own session page (#/s/<name>: header buttons, terminal,
    bottom/right panes, input form) in an iframe over the timeline. Nothing is
    re-implemented: the frame is the dashboard, with the dashboard's auth.
-   Through the relay both pages are on one origin (/t/<daemon>/ and
-   /t/<demo>/), so the frame's left session rail is hidden by a style injected
-   into it; on a cross-origin address (local 127.0.0.1 ports) the frame shows
-   the page as it is and the window says so.
+   The timeline is served by the daemon (/timeline/, claunch-al7b9.3), so the
+   frame is on the same origin and its left session rail is hidden by a style
+   injected into it; a cross-origin dashboard address (the code keeps the
+   path) shows the page as it is and the window says so.
    Closing: Escape, a click outside the window, or ✕. Escape typed inside the
    frame closes only when the key is not going to the terminal or a text
    field there, because Escape in the terminal is the session's interrupt. */
@@ -1141,7 +1142,7 @@ function winShell(session, focus) {
   const s = (st.view.sessions || {})[session] || {};
   return `<b>${esc(session)}</b>${focus ? ` <span class="badge">${PANEL_LABEL[focus.pane]}</span>` : ""}${s.category ? ` <span class="badge">${esc(s.category)}</span>` : ""}
       <span class="win-task">${esc(trunc(s.task || "", 90))}</span><span id="win-note" class="note"></span>
-      <a class="win-act" id="win-expand" href="${esc(expandUrl(session, focus))}" title="대시보드의 이 페이지로 이동합니다">확대 ↗</a>
+      <a class="win-act" id="win-expand" target="_top" href="${esc(expandUrl(session, focus))}" title="대시보드의 이 페이지로 이동합니다">확대 ↗</a>
       <button class="win-act" id="win-close" title="닫기 (Esc, 창 밖 클릭)">✕</button>`;
 }
 function frameKeys(doc) {

@@ -33,8 +33,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from daemon_client import DaemonClient, DaemonError
-from ledger import Ledger
+from .client import DaemonClient, DaemonError
+from .ledger import Ledger
 
 log = logging.getLogger("timeline.collect")
 
@@ -313,7 +313,7 @@ class Collector:
             # run of agent messages between two user messages, the LAST one is a
             # decision -- the person is to read it. It closes when the person
             # writes in the thread after it (state user), when the thread is
-            # closed (other), or by 「읽음 처리」 in this demo (thread.ack, user).
+            # closed (other), or by 「읽음 처리」 in the timeline (thread.ack, user).
             # The earlier messages of the run stay reports.
             closed = (t.get("status") or doc.get("status")) == "closed"
             heads = {}

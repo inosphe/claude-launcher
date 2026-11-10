@@ -1586,6 +1586,11 @@ def build_app(
     # the only reading of these that does not start from a session or an
     # issue the reader already has in hand.
     r.add_get("/api/reports", h_reports_index)
+    # The decision timeline (claunch-al7b9.3): its page at /timeline/, its
+    # reads and allow-listed writes under /api/timeline/*. Its collectors
+    # read this daemon over loopback and run only while the page is open.
+    from ..timeline import service as timeline_service
+    timeline_service.install(app, token)
     r.add_get("/", h_index)
     if _STATIC_DIR.is_dir():
         r.add_static("/static", _STATIC_DIR)

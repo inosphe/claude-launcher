@@ -35,7 +35,6 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 
 #top { display: flex; align-items: center; gap: 16px; padding: 8px 14px; background: var(--surface); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .brand { font-weight: 650; font-size: 15px; }
-.demo { font-weight: 400; color: var(--muted); font-size: 12px; margin-left: 6px; }
 .chips { display: flex; gap: 8px; }
 .chip { display: inline-flex; gap: 6px; align-items: center; padding: 3px 10px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); }
 .chip-open { background: var(--open-soft); border-color: var(--open); color: var(--open); }
