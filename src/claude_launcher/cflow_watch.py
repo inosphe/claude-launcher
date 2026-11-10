@@ -107,7 +107,7 @@ def token(cwd: str, scope: str) -> str:
 
 
 def _v2_slot(cwd: str, scope: str) -> Optional[dict]:
-    from .cflow2 import runtime as v2_runtime, store as v2_store
+    from .cflow2 import ir as v2_ir, runtime as v2_runtime, store as v2_store
 
     st = v2_store.RunStore(cwd, scope)
     if not st.exists():
@@ -137,7 +137,11 @@ def _v2_slot(cwd: str, scope: str) -> Optional[dict]:
                 node = chart.node(rec.get("node"))
             except Exception:  # noqa: BLE001
                 continue
-            if (node.get("chooser") or "") == "user":
+            # Read through ``ir.chooser_set``, not the raw property: a
+            # definition that spells ``chooser: [user, parent]`` (or
+            # ``[user]``) is a list, and comparing it to the string "user"
+            # reads every list as "not the person's" (claunch-rbn72.3).
+            if v2_ir.CHOOSER_USER in v2_ir.chooser_set(node):
                 owed.append(f"choose: {title}")
     for approval in state.get("approvals") or []:
         kind = str(approval.get("kind") or "")

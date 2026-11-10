@@ -134,6 +134,41 @@ def test_a_gate_is_delivered_by_default_and_a_pacing_wait_is_not(tmp_path):
     assert explicit["events"], explicit
 
 
+def _gate_chart(chooser):
+    return """
+nodes:
+  a: {prompt: 'A task'}
+body:
+  seq:
+    - choose:
+        prompt: which way?
+        chooser: %s
+        options:
+          left: {then: a}
+""" % chooser
+
+
+@pytest.mark.parametrize("chooser", ["user", "[user, parent]", "[user]"])
+def test_a_list_spelling_of_the_person_gate_is_still_owed(tmp_path, chooser):
+    """A watcher reads the chooser through ``ir.chooser_set``, not as a string.
+
+    ``chooser`` takes a name or a list (claunch-rbn72.3). Comparing the raw
+    property to ``"user"`` reads every list as "not the person's", so a
+    definition that spelled ``[user, parent]`` -- the spelling this round
+    wrote into four workflows -- would drop out of a watcher's owed list.
+    """
+    scope = _start(tmp_path, chart_text=_gate_chart(chooser))
+    found = cflow_watch.slot(str(tmp_path), scope)
+    assert [o for o in found["owed"] if o.startswith("choose: ")], found["owed"]
+
+
+def test_a_parent_only_gate_is_not_the_watchers_to_answer(tmp_path):
+    """``[parent]`` leaves the person no door, so a watcher is owed nothing."""
+    scope = _start(tmp_path, chart_text=_gate_chart("[parent]"))
+    found = cflow_watch.slot(str(tmp_path), scope)
+    assert [o for o in found["owed"] if o.startswith("choose: ")] == [], found["owed"]
+
+
 def _hold(scope, cwd, *approvals):
     """Write approvals onto a started run (the shape ``store``/``runtime`` hold)."""
     st = v2_store.RunStore(str(cwd), scope)
