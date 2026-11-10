@@ -70,8 +70,29 @@ async function load(fit) {
   computeLayout();
   renderStatus();
   render();
-  if (!st.selected && !st.selectedLane) selectCursor();
+  if (!st.selected && !st.selectedLane) focusOnEntry();
   else if (st.panelFor !== `${st.selected}|${st.selectedLane}|${st.view.version}`) renderPanel();
+}
+
+/* On entry the view is the selected range up to now (fitWindow), and the
+   focus is the first waiting decision inside that range -- the point the
+   eye lands on is the one the panel shows (th-4c735a 2026-11-10). Only when
+   none waits inside it does the focus go to the newest one before it (the
+   "구간 이전부터 대기" block). The view is not moved in time; the lanes
+   scroll so the focused lane is in sight. */
+function focusOnEntry() {
+  const from = Date.parse(st.view.from);
+  const open = st.layout.open;
+  const i = open.findIndex((d) => Date.parse(d.t) >= from);
+  st.cursorIdx = i >= 0 ? i : Math.max(0, open.length - 1);
+  selectCursor();
+  const d = open[st.cursorIdx];
+  const ly = d && st.layout.laneY[d.lane];
+  if (ly !== undefined && ly !== null) {
+    const viewH = st.height - AXIS_H - MAIN_H;
+    st.scrollY = Math.max(0, Math.min(ly - viewH * 0.4, Math.max(0, st.layout.total - viewH + 40)));
+    render();
+  }
 }
 
 function fitWindow() {
@@ -450,7 +471,63 @@ function render() {
   parts.push(M.join(""));
   parts.push(`<g clip-path="url(#clip-draw)">${N.join("")}</g>`);
   svg.innerHTML = parts.join("");
+  renderScroll();
 }
+
+/* ---------- time scrollbar (th-4c735a 2026-11-10) ----------
+   A horizontal scrollbar under the lanes for the time axis: the track is the
+   selected range up to now (widened to wherever the view has been panned),
+   the thumb is the part on screen. Drag the thumb to move through time; a
+   press on the track centres the view there. Width (zoom) is Ctrl+wheel. */
+function timeDomain() {
+  const now = Date.parse(st.view.now), from = Date.parse(st.view.from);
+  const pad = (now - from) * 0.04;
+  return [Math.min(from - pad, st.t0), Math.max(now + pad, st.t1)];
+}
+function renderScroll() {
+  const bar = $("#hscroll"), th = $("#hthumb");
+  if (!bar || !th || !st.view) return;
+  bar.style.left = `${GUTTER}px`;
+  const [d0, d1] = st.scrollDrag ? st.scrollDrag.dom : timeDomain();
+  const W = bar.clientWidth;
+  if (!W) return;
+  const w = Math.max(28, (st.t1 - st.t0) / (d1 - d0) * W);
+  const l = Math.max(0, Math.min(W - w, (st.t0 - d0) / (d1 - d0) * W));
+  th.style.left = `${l}px`;
+  th.style.width = `${w}px`;
+}
+(function wireScroll() {
+  const bar = $("#hscroll"), th = $("#hthumb");
+  if (!bar || !th) return;
+  th.addEventListener("mousedown", (e) => {
+    e.preventDefault(); e.stopPropagation();
+    st.glideTok = (st.glideTok || 0) + 1;
+    st.scrollDrag = { x: e.clientX, t0: st.t0, dom: timeDomain() };
+    th.classList.add("on");
+  });
+  window.addEventListener("mousemove", (e) => {
+    const g = st.scrollDrag;
+    if (!g) return;
+    const [d0, d1] = g.dom;
+    const span = st.t1 - st.t0;
+    const t0 = g.t0 + (e.clientX - g.x) / bar.clientWidth * (d1 - d0);
+    st.t0 = Math.max(d0, Math.min(d1 - span, t0)); st.t1 = st.t0 + span;
+    render();
+  });
+  window.addEventListener("mouseup", () => {
+    if (!st.scrollDrag) return;
+    st.scrollDrag = null; th.classList.remove("on");
+    renderScroll();
+  });
+  bar.addEventListener("mousedown", (e) => {
+    if (e.target !== bar) return;
+    const [d0, d1] = timeDomain();
+    const r = bar.getBoundingClientRect();
+    const t = d0 + (e.clientX - r.left) / r.width * (d1 - d0);
+    const span = st.t1 - st.t0;
+    glide({ t0: Math.max(d0, Math.min(d1 - span, t - span / 2)), y: st.scrollY });
+  });
+})();
 
 function renderStatus() {
   const v = st.view;

@@ -225,6 +225,16 @@ def test_dashboard_nav_and_route():
     assert 'body[data-page="timeline"] #notices { display: none; }' in css
 
 
+def test_timeline_page_focus_and_time_scrollbar():
+    """th-4c735a 2026-11-10: the entry focus is the first waiting decision in
+    the shown range, and the time axis has a draggable scrollbar."""
+    html = (STATIC / "timeline" / "index.html").read_text(encoding="utf-8")
+    assert '<div id="hscroll"' in html and '<div id="hthumb">' in html
+    js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
+    assert "if (!st.selected && !st.selectedLane) focusOnEntry();" in js
+    assert "open.findIndex((d) => Date.parse(d.t) >= from)" in js
+
+
 def test_timeline_page_uses_the_gated_api_paths():
     js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
     assert 'const API = "../api/timeline/";' in js
