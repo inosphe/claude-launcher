@@ -1032,7 +1032,14 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         A gate entry (claunch-1kd6q) is answered in the run as well: the same
         calls the run panel makes apply the decision first, so a press on a
         gate that closed in the meantime is refused with the run's reason and
-        nothing is recorded on the entry."""
+        nothing is recorded on the entry.
+
+        The run is applied before the entry is written, so that order inverts
+        for a store failure: the run took the answer but the entry could not
+        say so (claunch-1kd6q.2). That path is retried once and then answered
+        as ``recorded: false`` with the run's receipt, so a press is never
+        reported as lost when the run has it -- the pane's next read annotates
+        the card from the run and stops offering buttons."""
         body = await body_of(request)
         actor = actor_of(body)
         tid, seq = request.match_info["id"], request.match_info["seq"]
@@ -1064,10 +1071,28 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                                                   body.get("text"))
             except thread_store.ThreadError as exc:
                 return web.json_response({"error": str(exc)}, status=exc.status)
-        msg, err = await call(threads.answer, actor, tid, seq, decision=body.get("decision"),
-                              text=body.get("text"), gate_result=receipt)
-        if err:
-            return err
+        msg = None
+        if receipt is not None:
+            failure = None
+            for _attempt in (1, 2):
+                try:
+                    msg = await asyncio.to_thread(
+                        threads.answer, actor, tid, seq, decision=body.get("decision"),
+                        text=body.get("text"), gate_result=receipt)
+                    failure = None
+                    break
+                except thread_store.ThreadError as exc:
+                    failure = exc
+            if failure is not None:
+                return web.json_response(
+                    {"recorded": False, "run_applied": True, "gate_result": receipt,
+                     "error": f"the run took this answer, but recording it on the entry "
+                              f"failed: {failure}"})
+        else:
+            msg, err = await call(threads.answer, actor, tid, seq, decision=body.get("decision"),
+                                  text=body.get("text"), gate_result=None)
+            if err:
+                return err
         res = {"message": msg}
         t = await asyncio.to_thread(threads.get, tid)
         tell(res, t["session"], ask_answered_text(t, msg),

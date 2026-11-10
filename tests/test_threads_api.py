@@ -11,6 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from claude_launcher.cflow2 import frontend as cflow_frontend
 from claude_launcher.cflow2 import runtime as cflow_runtime
+from claude_launcher.cflow2 import store as cflow_store
 from claude_launcher.daemon import threads_api
 from claude_launcher.threads import store as S
 
@@ -1245,8 +1246,9 @@ def test_a_resend_after_its_notice_settled_still_gets_its_own_queue_slot(home, t
 
 # -- a cflow run gate posted into a thread (claunch-1kd6q) -------------------
 
-def _gate_run(tmp_path, body):
-    """A live v2 run in ``tmp_path`` (scope ``s1``) whose body is ``body``.
+def _gate_run(tmp_path, body, scope="s1"):
+    """A live v2 run in ``tmp_path`` (scope ``s1`` unless given) whose body is
+    ``body``.
 
     A ``choose`` node is a body item with its own id (as in a compiled chart),
     not a task key; ``askme`` is a task that parks on a person's ask."""
@@ -1254,7 +1256,7 @@ def _gate_run(tmp_path, body):
             "nodes": {"askme": {"ask": {"prompt": "approve?", "otherwise": "human"}}},
             "body": body}
     chart = cflow_frontend.compile_text(json.dumps(flow, ensure_ascii=False))
-    cflow_runtime.start(chart, caps={}, now=1_000.0, cwd=str(tmp_path), scope="s1")
+    cflow_runtime.start(chart, caps={}, now=1_000.0, cwd=str(tmp_path), scope=scope)
 
 
 #: A choice only the person can take.
@@ -1333,5 +1335,90 @@ def test_a_user_choice_gate_and_one_answered_elsewhere(tmp_path):
                         {"decision": "b"}, status=409)
         assert out["error"]
         # nothing was recorded on the entry: the person's press never landed
+        assert read["messages"][-1]["data"]["answer"] is None
+    run(tmp_path, scenario)
+
+
+def test_a_gate_spec_cannot_name_another_sessions_run(tmp_path):
+    """claunch-1kd6q.1: the object form of `gate` carries a `scope`, and that
+    scope must be one of the asking session's own slots. s2's ask posted into
+    s1's thread just because the body named s2 was the hole; the asking
+    session's own nested run stays allowed, so the rule is the session and not
+    the exact scope."""
+    _gate_run(tmp_path, ["askme"])                       # s1's own run
+    _gate_run(tmp_path, ["askme"], scope="s2")           # another session's
+    _gate_run(tmp_path, ["askme"], scope="s1~c1")        # s1's nested run
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Mine"}))["thread"]["id"]
+        (their_ask,) = cflow_runtime.status(cwd=str(tmp_path), scope="s2", tick=False)["asks"]
+
+        out = await req("POST", f"/api/threads/{tid}/asks",
+                        {"session": "s1", "gate": {"gate": their_ask["ask"], "cwd": str(tmp_path),
+                                                   "scope": "s2"}},
+                        status=400)
+        assert "own runs" in out["error"] and "s2@main" in out["error"]
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"] == []                                   # nothing posted
+
+        # the session's own slots, named explicitly, still pass
+        for scope in ("s1", "s1~c1"):
+            (ask,) = cflow_runtime.status(cwd=str(tmp_path), scope=scope, tick=False)["asks"]
+            posted = await req("POST", f"/api/threads/{tid}/asks",
+                               {"session": "s1", "gate": {"gate": ask["ask"], "cwd": str(tmp_path),
+                                                          "scope": scope}})
+            gate = posted["message"]["data"]["gate"]
+            assert gate["ask"] == ask["ask"] and gate["scope"] == cflow_store.normalize_scope(scope)
+    run(tmp_path, scenario)
+
+
+def test_a_store_failure_after_the_run_took_the_answer_is_reported_not_lost(tmp_path, monkeypatch):
+    """claunch-1kd6q.2: the run is applied before the entry is written, so a
+    store failure there leaves the run answered and the entry unanswered.
+    A press must not read as lost: the write is retried once, and a failure
+    that persists is answered as ``recorded: false`` with the run's receipt
+    while the pane's next read annotates the card from the run."""
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir(), second.mkdir()
+    _gate_run(first, ["askme"])
+    _gate_run(second, ["askme"])
+
+    real = S.ThreadStore.answer
+    state = {"fail": 0}
+
+    def flaky(self, *args, **kwargs):
+        if state["fail"]:
+            state["fail"] -= 1
+            raise S.ThreadError("disk is busy")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(S.ThreadStore, "answer", flaky)
+
+    async def scenario(req, mgr):
+        # one failure: the retry records it and the press reads as normal
+        state["fail"] = 1
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Retry"}))["thread"]["id"]
+        (ask,) = cflow_runtime.status(cwd=str(second), scope="s1", tick=False)["asks"]
+        m = (await req("POST", f"/api/threads/{tid}/asks",
+                       {"session": "s1", "gate": ask["ask"], "cwd": str(second)}))["message"]
+        out = await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer", {"decision": "approve"})
+        assert out["message"]["data"]["answer"]["decision"] == "approve"
+        assert "recorded" not in out                       # the normal answer is unchanged
+        assert not cflow_runtime.status(cwd=str(second), scope="s1", tick=False).get("asks")
+
+        # both attempts fail: the run keeps the answer, and the response says so
+        state["fail"] = 5
+        tid2 = (await req("POST", "/api/threads", {"session": "s1", "title": "Lost"}))["thread"]["id"]
+        (ask,) = cflow_runtime.status(cwd=str(first), scope="s1", tick=False)["asks"]
+        m2 = (await req("POST", f"/api/threads/{tid2}/asks",
+                        {"session": "s1", "gate": ask["ask"], "cwd": str(first)}))["message"]
+        out = await req("POST", f"/api/threads/{tid2}/asks/{m2['seq']}/answer", {"decision": "approve"})
+        assert out["recorded"] is False and out["run_applied"] is True
+        assert out["gate_result"]["kind"] == "ask" and out["gate_result"]["decision"] == "approve"
+        assert "the run took this answer" in out["error"]
+        assert not cflow_runtime.status(cwd=str(first), scope="s1", tick=False).get("asks")
+        # the card reconciles on the next read: the run no longer waits on it
+        read = await req("GET", f"/api/threads/{tid2}")
+        assert read["messages"][-1]["data"]["gate"]["state"] == "closed"
         assert read["messages"][-1]["data"]["answer"] is None
     run(tmp_path, scenario)
