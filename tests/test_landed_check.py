@@ -463,6 +463,99 @@ def test_an_explicit_target_wins_over_the_landing_record(tmp_path):
     assert _run(worker, "--landing", rec, "--target", "ghe/master") == 1
 
 
+# --------------------------------------------------------------------------- #
+# the merge the round made, compared directly (gds6-zvwm.3.1 spec 3)
+#
+# A frozen tip is a proxy for "did this land": the real question is whether
+# the merge that carried the round in is on the target. self-merge-apply names
+# that merge and improv-worker-v2 writes it back into the landing record, so
+# the gate can answer the real question -- and still answer it after a rebase
+# or a retip replaced the tip the record froze.
+# --------------------------------------------------------------------------- #
+def _merge_into(base: Path, branch: str, name: str) -> str:
+    """``--no-ff``-merge ``branch`` into the current branch, returning the M."""
+    _git(base, "merge", "-q", "--no-ff", "-m", name, branch)
+    return _git(base, "rev-parse", "HEAD").strip()
+
+
+def _merge_record(medium: str, base_branch: str, merge: str) -> str:
+    return json.dumps({"medium": medium, "base": base_branch, "merge": merge})
+
+
+def test_a_recorded_merge_on_the_target_is_landed(base, capsys):
+    _git(base, "checkout", "-q", "master")
+    merge = _merge_into(base, "feature", "merge feature")
+    rec = _merge_record("local", "master", merge)
+    assert _run(base, "--landing", rec) == 0
+    assert f"landed: master contains merge {merge[:12]}" in capsys.readouterr().out
+
+
+def test_a_recorded_merge_that_did_not_reach_the_target_is_not_yet(base, capsys):
+    """The merge exists here, but on a branch that never went back to master:
+    a round that merged and then lost the target reads "not yet", not "landed"."""
+    _git(base, "checkout", "-q", "-b", "sidetrack", "master")
+    merge = _merge_into(base, "feature", "merge feature elsewhere")
+    _git(base, "checkout", "-q", "master")
+    rec = _merge_record("local", "master", merge)
+    assert _run(base, "--landing", rec) == 1
+    assert f"not yet: master does not contain merge {merge[:12]}" in capsys.readouterr().out
+
+
+def test_a_recorded_merge_this_repository_does_not_hold_cannot_tell(base, capsys):
+    """Nothing was measured, so the answer is 2 -- a commit this checkout does
+    not have is not a branch that did not land."""
+    rec = _merge_record("local", "master", "0" * 40)
+    assert _run(base, "--landing", rec) == landed_check.CANNOT_TELL
+    assert "is not a commit in" in capsys.readouterr().err
+
+
+def test_a_pr_record_with_a_merge_is_asked_after_the_fetch(tmp_path, capsys):
+    """A PR landing's merge commit lives on the remote base until fetched --
+    the record's merge is compared there, not in the local branch."""
+    worker = _build_pr_landing(tmp_path)
+    leader_merge = _git(tmp_path / "leader", "rev-parse", "HEAD").strip()
+    rec = json.dumps({"medium": "pr", "remote": "ghe", "base": "master",
+                      "merge": leader_merge})
+    assert _run(worker, "--landing", rec) == 0
+    assert "landed: ghe/master contains merge" in capsys.readouterr().out
+
+
+def test_without_a_merge_the_record_still_answers_by_tip(base):
+    """The proxy is not removed for records that carry no merge -- every
+    other landing shape keeps the frozen-tip question."""
+    rec = json.dumps({"medium": "local", "base": "master"})
+    assert _run(base, "--landing", rec) == 1
+
+
+# --------------------------------------------------------------------------- #
+# the frozen half, asked in the checkout the landing is measured in
+#
+# The probe used to be `claunch gate landed-check --landing && git diff --quiet
+# && git diff --cached --quiet`. The shell half ran in the run's cwd, which is
+# a different repository whenever the record names one -- so a dirty unrelated
+# tree could hold a confirmed landing at "not yet" forever, and a clean one
+# could pass over the branch it was meant to freeze (gds6-zvwm.3.3).
+# --------------------------------------------------------------------------- #
+def test_require_clean_is_answered_in_the_measured_checkout(base, capsys):
+    _git(base, "checkout", "-q", "master")
+    merge = _merge_into(base, "feature", "merge feature")
+    rec = _merge_record("local", "master", merge)
+    assert _run(base, "--landing", rec, "--require-clean") == 0
+    capsys.readouterr()
+    (base / "base").write_text("edited\n", encoding="utf-8")
+    assert _run(base, "--landing", rec, "--require-clean") == 1
+    assert "is not clean" in capsys.readouterr().err
+
+
+def test_require_clean_cannot_tell_when_git_cannot_read_the_tree(base, capsys):
+    _git(base, "checkout", "-q", "master")
+    merge = _merge_into(base, "feature", "merge feature")
+    rec = _merge_record("local", "master", merge)
+    (base / ".git" / "index").write_text("not an index\n", encoding="utf-8")
+    assert _run(base, "--landing", rec, "--require-clean") == landed_check.CANNOT_TELL
+    assert "could not read" in capsys.readouterr().err
+
+
 def test_fetch_of_a_local_only_target_cannot_tell(base, capsys):
     """A local branch tracks no remote; refreshing it is a wrong question,
     not a silent no-op -- the gate says so instead of measuring stale state."""

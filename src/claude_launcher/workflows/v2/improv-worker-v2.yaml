@@ -5726,10 +5726,11 @@ procedures:
     params:
       landing: {type: map, required: true}
       status: {type: str, required: true}
+      merge: {type: "str?", default: null}
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
            pr_url: "str?", pr_number: "int?", tip: "str?", at: "str?", title: "str?",
-           status: "str?"}
+           status: "str?", merge: "str?"}
     body:
       - return: ok
         value: {medium: "$params.landing.medium",
@@ -5742,7 +5743,11 @@ procedures:
                 tip: "$params.landing.tip",
                 at: "$params.landing.at",
                 title: "$params.landing.title",
-                status: "$params.status"}
+                status: "$params.status",
+                # self-merge 회차가 만든 머지 커밋(gds6-zvwm.3.1 규격 3).
+                # landed-wait 프로브는 이 기록을 CFLOW_DATA_LANDING으로 받으므로,
+                # 프로브 문자열을 고치지 않고도 게이트가 이 해시를 직접 대조한다.
+                merge: "$params.merge"}
 
   landing-retip:
     description: >-
@@ -6257,6 +6262,11 @@ procedures:
               # merged: 동결된 내 tip을 부모로 갖는 머지 커밋이 통합 대상에 있다
               #   (contains가 아니다 — 후손은 통합이 아니다. 0=착지/1=아직/2=판정 불가).
               # frozen: 추적 파일에 미커밋 변경이 없다(브랜치가 동결된 상태다).
+              #   이 절반도 게이트가 맡는다(--require-clean). 셸에서 `git diff
+              #   --quiet`를 부르면 그 cwd의 저장소를 재는데, 착지 기록이 다른
+              #   저장소를 가리키는 회차에서는 그것이 판정 대상과 다른 트리다
+              #   (gds6-zvwm.3.3). 게이트는 착지 판정을 내리는 그 체크아웃에서
+              #   함께 잰다.
               # 종료 코드는 그대로 wait의 판정이다(2.3 wait): 0 = 착지, 1 = 아직,
               # 그 밖(landed_check의 2 = 판정 불가, git의 128) = 판정 불가.
               # 판정 불가가 세 번 이어지면 undecidable, 하루가 지나면 timeout으로
@@ -6281,7 +6291,7 @@ procedures:
               # A 저장소에 서 있고 브랜치는 B 저장소에 있는 회차가 그 경우다 —
               # 1은 undecidable로 바뀌지 않아 24시간 timeout까지 섰고, 2는
               # 세 번(3분) 뒤 landed-unclear로 사람에게 묻는다.
-              probe: 'claunch gate landed-check --landing && git diff --quiet && git diff --cached --quiet'
+              probe: 'claunch gate landed-check --landing --require-clean'
               poll: 60
               seconds: 86400
               undecided_max: 3
@@ -6519,15 +6529,20 @@ procedures:
                   moved:
                     return: blocked
                     value: {reason: "자기 착지를 세 번 시도하는 동안 대상 브랜치가 매번 움직였다 — 매 시도의 대상 tip은 이슈의 SELF-MERGE 코멘트에 있다"}
+      # 착지 기록에 먼저 쓴다 — confirm-landed의 landed-wait 프로브는 이 기록을
+      # CFLOW_DATA_LANDING으로 받아, 여기 실린 머지 해시를 대상 브랜치와 직접
+      # 대조한다(gds6-zvwm.3.1 규격 3). 프로브 문자열은 그대로 두고 도구가
+      # 기본값으로 읽는다. PR 탭 행이 런 종료 뒤에도 상태를 보이도록 남기는
+      # 값이기도 하다(claunch-ijkge.4.1.1). 로컬 착지는 PR url이 없어 행이
+      # 서지 않으므로 이 값이 화면에 닿지 않는다(session_prs.clean은 url 있는
+      # 기록만 행으로 만든다). apply가 성공한 자리이므로 merged는 그 시점에
+      # 이미 참이다 — 프로브는 「그 머지가 정말 대상에 실렸는가」를 다시 잰다.
+      - call: landing-status
+        bind: landing
+        with: {landing: "$data.landing", status: merged, merge: "$result['self-merge-apply'].value.merge"}
       # 반영이 끝났다. 착지 판정은 평소처럼 기계가 한다(머지 커밋이 내 tip을
       # 부모로 갖는가 + 트리가 깨끗한가).
       - call: confirm-landed
-      # 착지가 확인됐다 — PR 탭 행이 런 종료 뒤에도 상태를 보이도록 landing에 남긴다
-      # (claunch-ijkge.4.1.1). 로컬 착지는 PR url이 없어 행이 서지 않으므로 이 값이
-      # 화면에 닿지 않는다(session_prs.clean은 url 있는 기록만 행으로 만든다).
-      - call: landing-status
-        bind: landing
-        with: {landing: "$data.landing", status: merged}
       - self-merge-record
       - return: landed
         value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}

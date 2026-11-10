@@ -526,6 +526,41 @@ def _apply_landing(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
+def _verdict_on_merge(repo: Path, how: str, merge: str, target: Optional[str]) -> int:
+    """Did the merge commit the record names reach the target?
+
+    The frozen tip is a *proxy* for the landing: what the round needs to know
+    is whether the merge that carried its work in is on the integration
+    branch. ``self-merge-apply`` names that merge, so when the landing record
+    carries it the question is asked of the merge itself -- and stays
+    answerable in the one case the proxy cannot answer, a tip a later rebase
+    or retip has replaced (gds6-zvwm.3.1, spec 3). A merge this checkout does
+    not hold is ``cannot tell`` (2), never "not yet": nothing was measured.
+    """
+    resolved = _git(repo, "rev-parse", "--verify", "--quiet", f"{merge}^{{commit}}")
+    if resolved.returncode != 0 or not resolved.stdout.strip():
+        print(
+            f"cannot tell: the landing record's merge {merge!r} is not a commit "
+            f"in {repo} ({how}), so whether it landed was not measured",
+            file=sys.stderr,
+        )
+        return CANNOT_TELL
+    sha = resolved.stdout.strip()
+    branch = target or DEFAULT_TARGET
+    if _git(repo, "rev-parse", "--verify", "--quiet", branch).returncode != 0:
+        print(
+            f"cannot tell: no branch {branch!r} in {repo} to compare the merge "
+            f"{sha[:12]} against",
+            file=sys.stderr,
+        )
+        return CANNOT_TELL
+    if _git(repo, "merge-base", "--is-ancestor", sha, branch).returncode == 0:
+        print(f"landed: {branch} contains merge {sha[:12]}")
+        return 0
+    print(f"not yet: {branch} does not contain merge {sha[:12]}")
+    return 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -574,6 +609,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         ),
     )
     parser.add_argument(
+        "--require-clean",
+        action="store_true",
+        help=(
+            "also require the resolved checkout to hold no uncommitted change "
+            "to a tracked file (the branch is frozen, so a landing measured "
+            "here is a landing of what was reviewed). Done in the checkout the "
+            "rest of the question is asked in: the improv-worker-v2 probe used "
+            "to run `git diff --quiet` in the shell's directory, which is a "
+            "different repository whenever the landing record names one "
+            "(gds6-zvwm.3.3)."
+        ),
+    )
+    parser.add_argument(
         "--landing",
         nargs="?",
         const=LANDING_FROM_ENV,
@@ -593,7 +641,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             "that repository -- the record's `worktree`, else one the daemon's "
             "worktree inventory reports at that tip -- because the branch "
             "lives in another repository (gds6-zvwm.1, gds6-zvwm.3.1). Only "
-            "when none can be found is the answer 2 (cannot tell)."
+            "when none can be found is the answer 2 (cannot tell). A record "
+            "carrying a `merge` (the commit self-merge-apply made, written "
+            "back by improv-worker-v2's landing-status) is answered against "
+            "that commit directly: landed iff the target contains it."
         ),
     )
     args = parser.parse_args(argv)
@@ -603,8 +654,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"cannot tell: {why}", file=sys.stderr)
             return CANNOT_TELL
     repo, how = _resolve_repo(args.repo)
+    record = None
     if args.landing is not None:
         rec, _ = _parse_landing(args.landing)
+        record = rec
         why = _landing_mismatch(repo, how, rec) if rec else None
         if why:
             # The record is about another repository: ask the question in a
@@ -619,7 +672,29 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 return CANNOT_TELL
             repo, how = other, how_other
-
+    if args.require_clean:
+        # The frozen half of the landed-wait probe. It belongs in this
+        # checkout, not in the shell's directory: the probe's `git diff
+        # --quiet` measured whatever tree the run's cwd happened to be, which
+        # is a different repository whenever the record names one.
+        for what, argv in (("working tree", ("diff", "--quiet")),
+                           ("index", ("diff", "--cached", "--quiet"))):
+            probe = _git(repo, *argv)
+            if probe.returncode == 1:
+                print(
+                    f"not yet: the {what} of {repo} is not clean -- the branch "
+                    f"is not frozen, so a landing measured here would be a "
+                    f"landing of something else",
+                    file=sys.stderr,
+                )
+                return 1
+            if probe.returncode != 0:
+                print(
+                    f"cannot tell: git could not read the {what} of {repo}: "
+                    f"{probe.stderr.strip()}",
+                    file=sys.stderr,
+                )
+                return CANNOT_TELL
     if args.fetch:
         if not args.target:
             print("--fetch needs --target <remote-tracking branch>", file=sys.stderr)
@@ -628,6 +703,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         if remote is None:
             print(f"cannot tell: {why}", file=sys.stderr)
             return CANNOT_TELL
+
+    # A self-merge round records the merge commit it made (self-merge-apply ->
+    # landing-status -> data.landing.merge). That commit is the landing, so
+    # the question is answered against it directly instead of through the
+    # frozen tip -- a tip a rebase or a retip has since replaced still landed
+    # if its merge is on the target (gds6-zvwm.3.1, spec 3). Asked after the
+    # fetch: a PR landing's merge is on the remote base until then.
+    if record and not args.tip:
+        named_merge = str(record.get("merge") or "").strip()
+        if named_merge:
+            target = args.target or str(record.get("base") or "").strip() or None
+            return _verdict_on_merge(repo, how, named_merge, target)
 
     tip_proc = _git(repo, "rev-parse", "HEAD")
     if tip_proc.returncode != 0:
