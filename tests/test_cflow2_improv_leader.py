@@ -481,6 +481,16 @@ def test_pr_candidates_follow_the_measured_merge_procedure():
     assert "git.push" in by_label["integrate"].get("effects")
 
 
+def test_standby_ends_the_turn_instead_of_polling():
+    # claunch-qj9go: "관제를 계속한다" read as a polling loop on `wait`
+    prompt = _chart().node("standby").get("prompt")
+    assert "관제를 계속한다" not in prompt
+    for needle in ("고를 후보가 없으면 flow_select를 하지 않고 턴을 끝낸다",
+                   "`wait`", "폴링하지 않는다",
+                   "새 착지\n요청과 통합 창 열림은 데몬이 이 터미널을 깨운다"):
+        assert needle in prompt, needle
+
+
 def test_the_leader_registers_a_remote_workers_pr_request(tmp_path):
     ld = Leader(tmp_path)
     item = {"issue": "x-9", "branch": "origin/s9-x", "tip": "c" * 40, "requested_by": "s9",
