@@ -75,6 +75,17 @@ BUFFER_LIMIT = 8 * 1024 * 1024
 #: second.
 ERROR_MESSAGE_LIMIT = 200
 
+#: Response header OpenGateway sends when an account is near or over its
+#: budget. It is not a status and the shim forwards the response untouched, so
+#: once the answer has gone by the warning is unrecoverable unless the record
+#: keeps it -- and the OpenGateway reading is built from these records, which
+#: makes the record the only place it can still be shown (claunch-smlcx.3).
+BUDGET_WARN_HEADER = "x-og-budget-warn"
+
+#: How much of that header's value the record keeps, on the same reasoning as
+#: :data:`ERROR_MESSAGE_LIMIT`.
+BUDGET_WARN_VALUE_LIMIT = 120
+
 #: How a record's ``ts`` is written and read back: local time with its own UTC
 #: offset. The offset is what makes an age computable from a file that may
 #: carry records written on either side of a clock change.
@@ -183,6 +194,12 @@ class Meter:
     ``{"type": "error", ...}`` (a rate limit raised mid-request, an overloaded
     model) looks like a successful call to everything that reads only the
     status (claunch-waakh.1).
+
+    ``budget_warn`` is the account's own warning that it is near or over its
+    budget, which a gateway sends as a response header rather than in the
+    answer. Nothing else keeps it: after this response is forwarded no party
+    downstream sees the header, so the record is where it has to live
+    (claunch-smlcx.3).
     """
 
     session: Optional[str]
@@ -192,6 +209,7 @@ class Meter:
     stream: Optional[bool] = None
     status: Optional[int] = None
     error: Optional[dict] = None
+    budget_warn: Optional[str] = None
     encoding: Optional[str] = None
     first_byte: Optional[float] = None
     first_token: Optional[float] = None
@@ -214,6 +232,8 @@ class Meter:
         self.stream = "text/event-stream" in ctype
         enc = (headers.get("content-encoding") or "").lower().strip()
         self.encoding = enc or None
+        warn = (headers.get(BUDGET_WARN_HEADER) or "").strip()
+        self.budget_warn = warn[:BUDGET_WARN_VALUE_LIMIT] or None
         self.first_byte = time.monotonic()
 
     def chunk(self, data: bytes) -> None:
@@ -438,7 +458,7 @@ class Meter:
         tps_total = None
         if out_tokens and total_s > 0:
             tps_total = round(out_tokens / total_s, 2)
-        return {
+        record = {
             "ts": time.strftime(TS_FORMAT),
             "session": self.session,
             "path": self.path,
@@ -466,6 +486,12 @@ class Meter:
             "tps_total": tps_total,
             "counted": out_tokens is not None,
         }
+        # Written only when the answer carried one: every other record stays
+        # the shape it had, and "no warning" is the absence of the key rather
+        # than a null a reader has to tell apart from a warning with no text.
+        if self.budget_warn:
+            record["budget_warn"] = self.budget_warn
+        return record
 
 
 def _delta_chars(delta: dict, keys) -> int:

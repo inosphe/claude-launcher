@@ -142,6 +142,71 @@ def test_a_cache_write_figure_is_named_on_the_line():
     )
 
 
+# --------------------------------------------------------------------------- #
+# the account's budget signals (claunch-smlcx.3)
+# --------------------------------------------------------------------------- #
+def test_a_budget_warning_from_the_gateway_is_named_on_the_line():
+    """The gateway sends its warning as a response header, so the record is
+    the only carrier left by the time this reader runs. A warning that is
+    kept and not shown would be recorded for nothing."""
+    prof = _gateway_profile()
+    report = _read(
+        prof,
+        _record(_stamp(), input_tokens=10, budget_warn="80% of budget used"),
+    )
+
+    assert report.windows[0].detail == (
+        "1 req · in 10 · cache 0 · out 0 · budget warn 80% of budget used"
+    )
+    assert report.raw["budget_warnings"] == 1
+
+
+def test_the_newest_warning_in_a_bucket_is_the_one_shown():
+    """`metering.load` returns records oldest first, so the last record
+    carrying a warning is the account's latest notice; an older one would
+    name a threshold that has since moved."""
+    prof = _gateway_profile()
+    now = datetime.now(timezone.utc)
+    report = _read(
+        prof,
+        _record(_stamp(timedelta(minutes=-5), now=now), budget_warn="50% of budget used"),
+        _record(_stamp(now=now), budget_warn="95% of budget used"),
+        now=now,
+    )
+
+    assert report.windows[0].detail.endswith("· budget warn 95% of budget used")
+    assert report.raw["budget_warnings"] == 2
+
+
+def test_a_refused_budget_is_named_apart_from_the_failed_count():
+    """A 429 is also how an ordinary rate limit arrives. Counting both as
+    "failed" would leave the reader unable to tell a throttled minute from
+    the account having run out of money."""
+    prof = _gateway_profile()
+    report = _read(
+        prof,
+        _record(_stamp(), status=429, error={
+            "type": "budget_exceeded", "message": "budget exceeded",
+        }),
+        _record(_stamp(), status=429, error={"type": "rate_limit_error"}),
+    )
+
+    assert report.windows[0].detail == (
+        "2 req · in 0 · cache 0 · out 0 · 2 failed · 1 budget refused"
+    )
+    assert report.raw["budget_refused"] == 1
+
+
+def test_a_clean_reading_names_no_budget_signal():
+    """The segments are conditional for the same reason "0 failed" is left
+    off: a signal on every line stops being a signal."""
+    prof = _gateway_profile()
+    report = _read(prof, _record(_stamp(), input_tokens=5, output_tokens=2))
+
+    assert report.windows[0].detail == "1 req · in 5 · cache 0 · out 2"
+    assert (report.raw["budget_warnings"], report.raw["budget_refused"]) == (0, 0)
+
+
 def test_metering_off_is_refused_instead_of_read_as_zero():
     """No shim means no records, and "0 req" would be a measurement where
     nothing was measured (peer review, claunch-firtc)."""

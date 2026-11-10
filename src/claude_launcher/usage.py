@@ -927,22 +927,48 @@ def _record_time(record: dict) -> Optional[datetime]:
     return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
 
 
+def _budget_refused(record: dict) -> bool:
+    """Whether this request was refused because the account's budget ran out.
+
+    OpenGateway answers ``429`` with an error body typed ``budget_exceeded``.
+    The type is the signal rather than the status: a 429 is also how an
+    ordinary rate limit arrives, and only a refused budget is worth naming
+    apart from the failed count.
+    """
+    error = record.get("error")
+    if not isinstance(error, dict):
+        return False
+    return any(
+        "budget_exceeded" in str(error.get(key) or "").lower()
+        for key in ("type", "code", "message")
+    )
+
+
 def _opengateway_totals(records: List[dict]) -> dict:
-    """Requests and the four token quantities of one bucket of records.
+    """Requests, the four token quantities and the budget signals of one
+    bucket of records.
 
     The quantities are kept apart for the reason :mod:`tokenusage` keeps them
     apart: a session sends most of its input as cache reads, so a single
     "input" figure would be dominated by the cheapest component
     (claunch-ha2s9). Each one is printed as well (:func:`_opengateway_detail`),
     so nothing is summed here and then dropped from the line.
+
+    ``budget_warn`` is the newest warning the gateway sent in this bucket.
+    ``metering.load`` returns records oldest first, so the last one carrying a
+    warning is the newest; the value is kept from a record
+    (``metering.BUDGET_WARN_HEADER``) because nothing else sees that header.
     """
     def answered(record: dict) -> bool:
         status = record.get("status")
         return not record.get("error") and (status is None or 200 <= int(status) < 300)
 
+    warned = [str(r.get("budget_warn")) for r in records if r.get("budget_warn")]
     return {
         "requests": len(records),
         "failed": sum(1 for r in records if not answered(r)),
+        "budget_warn": warned[-1] if warned else None,
+        "budget_refused": sum(1 for r in records if _budget_refused(r)),
         "input_tokens": sum(int(r.get("input_tokens") or 0) for r in records),
         "cache_read": sum(int(r.get("cache_read") or 0) for r in records),
         "cache_write": sum(int(r.get("cache_write") or 0) for r in records),
@@ -958,6 +984,12 @@ def _opengateway_detail(totals: dict) -> str:
     noise. The cache write figure is named the same way -- this gateway does
     not report it today, so most readings leave it out, and a reading that
     carries it must not lose it behind the cache read figure.
+
+    The budget signals are named the same way. A warning is the account's own
+    notice that it is near its limit, which the gateway sends as a response
+    header and which would otherwise be lost with the response; a refusal is
+    counted apart from ``failed`` because a budget that ran out is a
+    different problem from a backend that errored (claunch-smlcx.3).
     """
     line = (
         f"{_compact_count(totals['requests'])} req · "
@@ -969,6 +1001,10 @@ def _opengateway_detail(totals: dict) -> str:
         line += f" · cache write {_compact_count(totals['cache_write'])}"
     if totals["failed"]:
         line += f" · {_compact_count(totals['failed'])} failed"
+    if totals["budget_refused"]:
+        line += f" · {_compact_count(totals['budget_refused'])} budget refused"
+    if totals["budget_warn"]:
+        line += f" · budget warn {totals['budget_warn']}"
     return line
 
 
@@ -1038,6 +1074,11 @@ def _fetch_opengateway(profile: Profile, now: Optional[datetime] = None) -> Usag
         "upstream": upstream,
         "records": len(records),
         "undated": undated,
+        # Both signals travel on the records rather than on any API, so they
+        # are totalled over every record this reading holds, not per window:
+        # a budget that ran out three days ago still explains today's 429s.
+        "budget_warnings": sum(1 for r in records if r.get("budget_warn")),
+        "budget_refused": sum(1 for r in records if _budget_refused(r)),
         "accounts_for": "every session on this machine that forwarded to this gateway",
     }
     return UsageReport(windows=windows, raw=raw, source="opengateway-local")
