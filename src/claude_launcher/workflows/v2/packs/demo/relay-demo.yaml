@@ -1,0 +1,40 @@
+cflow: 2
+name: relay-demo
+kind: procedure
+description: >-
+  다른 런의 활성 작업에서 부르는 데몬 API 데모 절차(claunch-bqwf9.1). 본문은
+  패키지 레이어의 프로시저 relay-demo-body이고, 이 파일은 params를 그대로 넘기는
+  call 하나다. 절차를 고칠 때는 workflows/v2/relay-demo-body.yaml만 고친다.
+
+# 팩 파일은 layers.load_file로 컴파일되므로 call의 이름은 부르는 런 디렉터리의
+# 레이어(프로젝트, 전역, 패키지)에서 찾는다(procpacks.load). 본문의 이름이
+# relay-demo-body인 이유: 팩 프로시저의 이름은 파일 이름(relay-demo)이고, 본문도
+# relay-demo였을 때 컴파일러가 이 call을 재귀 호출(relay-demo -> relay-demo)로
+# 거절했다.
+
+params:
+  issue: {type: str, required: true, description: 데모의 보드 이슈 id. 미룬 일과 본체 통합 이슈가 이 이슈의 자식으로 걸린다}
+  demo_dir: {type: str, required: true, description: 워크트리 안의 데모 경로(예 demos/timeline)}
+  tunnel_name: {type: str, default: "", description: "데몬의 터널과 다른 relay 터널 이름. 비우면 claunch-<데모 이름>-dev"}
+
+returns:
+  ok:
+    demo_dir: str
+    tunnel_url: str
+    commits: list
+    deferred: list
+
+body:
+  - id: demo
+    call: relay-demo-body
+    bind: demo_out
+    with:
+      issue: "$params.issue"
+      demo_dir: "$params.demo_dir"
+      tunnel_name: "$params.tunnel_name"
+  - return: ok
+    value:
+      demo_dir: "$data.demo_out.demo_dir"
+      tunnel_url: "$data.demo_out.tunnel_url"
+      commits: "$data.demo_out.commits"
+      deferred: "$data.demo_out.deferred"

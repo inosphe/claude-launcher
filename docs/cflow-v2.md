@@ -2464,6 +2464,12 @@ roles: {type: whitelist, roles: [unreal]} # 생략하면 모든 역할
   에디터 전용 작업을 사람 `operator`에게 배정하는 beads 이슈로 만들고, `build-check`는
   Build.cs 의존성·UHT 매크로·권위 경계를 점검한다. 규칙의 원문은 prompt pack
   `unreal-operator`다.
+- 예시 팩: 패키지의 `packs/demo`(역할 필터 없음). `demo:relay-demo`는 데몬 API 데모
+  절차(2.15)를 다른 런 안에서 부르는 래퍼다. 본문은 레이어의 일반 프로시저이고 팩
+  프로시저는 그것을 `call:` 하나로 부른다. 팩 파일은 `layers.load_file`로 컴파일되므로
+  그 `call:`의 이름은 부르는 런 디렉터리의 레이어에서 찾는다(`procpacks.load`).
+  본문 이름이 팩 프로시저 이름(파일 이름)과 같으면 컴파일러가 재귀 호출로 거절하므로
+  본문은 다른 이름(`relay-demo-body`)을 쓴다.
 
 #### 2.12.2 포크 호출과 인라인 fallback (claunch-8t5r0.2)
 
@@ -2684,24 +2690,49 @@ blocks:
 - 데몬 토큰은 서버에 남는다. 두 라우트는 데몬의 인증을 그대로 지나고, 응답 본문에
   자격 증명을 싣지 않는다.
 
-### 2.15 데몬 API 데모 워크플로 (`relay-demo-v2`, claunch-bqwf9)
+### 2.15 데몬 API 데모 절차 (`relay-demo-body`, `relay-demo-v2`, `demo:relay-demo`; claunch-bqwf9, .1)
 
-`relay-demo-v2`는 claunch 데몬 API에만 의존하는 별도 프로세스(데모)를 워크트리에서
+데몬 API 데모 절차는 claunch 데몬 API에만 의존하는 별도 프로세스(데모)를 워크트리에서
 만들고, 데몬과 별개의 relay 터널로 사용자에게 노출한 뒤, 사용자가 thread로 보내는
-요청을 짧은 회차로 처리하는 정의다. claunch-al7b9(결정 타임라인 데모,
-`demos/timeline/`)가 거친 절차를 옮겼다.
+요청을 짧은 회차로 처리한다. claunch-al7b9(결정 타임라인 데모, `demos/timeline/`)가
+거친 절차를 옮겼다.
+
+절차의 정본은 파일 하나이고, 부르는 정의가 둘이다(claunch-bqwf9.1, 사용자 결정
+「둘 다 유지(얇은 래퍼)」):
+
+| 파일 | 정의 | 용도 |
+|---|---|---|
+| `workflows/v2/relay-demo-body.yaml` | 프로시저 `relay-demo-body` | 단계·규칙·verify의 정본. 절차를 고칠 때는 이 파일만 고친다 |
+| `workflows/v2/relay-demo-v2.yaml` | 워크플로 `relay-demo-v2` | 단독 실행. 시작 입력을 params로 넘기는 `call:` 하나 |
+| `workflows/v2/packs/demo/relay-demo.yaml` | 팩 프로시저 `demo:relay-demo` | 다른 런의 활성 작업에서 호출. params를 그대로 넘기는 `call:` 하나 |
+
+정적 `call:`은 팩 이름(`<pack>:<proc>`)을 받지 않는다. 팩 프로시저는 작업의 동적
+호출(2.12)로만 부를 수 있고, 팩이 설치되어 있어야 한다. 그래서 단독 실행용 워크플로는
+팩을 거치지 않고 본문을 직접 부른다. 팩을 설치하지 않아도 `relay-demo-v2`는 동작한다.
+
+다른 런 안에서 부르는 방법: 사람이 이 작업 공간에 팩 `demo`를 설치한다(웹의 ⤷ sub
+패널 또는 `POST /api/cflow2/packs/install`. 에이전트의 요청은 403이다, 2.12.1). 설치한
+뒤에는 어느 런이든 활성 작업에서 ⤷ sub 패널이나 `flow_call`(`procedure:
+demo:relay-demo`, `with: {issue, demo_dir, tunnel_name?}`)로 부른다. 팩에 역할 필터가
+없으므로 역할과 무관하게 부를 수 있다. 호출된 런이 끝나면 부른 작업에
+`call_result`로 `ok {demo_dir, tunnel_url, commits, deferred}`가 돌아온다.
 
 쓰는 경우: 본체(데몬 모듈, `web/static`)를 바꾸기 전에 화면과 쓰기 범위를 사용자와
 반복해서 맞춰야 하는 기능. 데모는 데몬 HTTP API만 쓰므로 데몬 재기동 없이 고치고
 다시 띄울 수 있다. 본체로 옮기는 일은 런 끝에 자식 이슈로 남는다.
 
-시작 입력: `issue`(데모 이슈, 비우면 deferrals가 만들어 `flow_input`으로 채운다),
-`demo_dir`(예 `demos/timeline`), `tunnel_name`(데몬 터널과 다른 이름).
+params(워크플로에서는 같은 이름의 시작 입력): `issue`(필수, 데모 이슈. 미룬 일이 이
+이슈의 자식으로 걸린다), `demo_dir`(필수, 예 `demos/timeline`), `tunnel_name`(데몬
+터널과 다른 이름, 비우면 `claunch-<데모 이름>-dev`). claunch-bqwf9에서는 `issue`와
+`demo_dir`을 비워 시작할 수 있었다. 이번에 둘 다 필수가 되었다: 본문 안의 verify는 params를
+환경 변수 `CFLOW_IN_<NAME>`으로 읽고, params는 호출 시점에 고정되어 런 도중
+`flow_input`으로 바꿀 수 없기 때문이다. scaffold의 verify는 `demo_dir`이 비면 거절한다
+(전에는 비어 있을 때 아무 `demos/*/README.md`로도 통과했다).
 
 | 단계 | 하는 일 | 다음으로 넘어가는 조건 |
 |---|---|---|
 | `align` · `align-confirm` | thread로 설계 질문을 제안서 형식(문제 제기, 선택지, 기대 효과와 리스크)으로 묻고 결정 목록을 만든다 | 사람이 `go`를 고른다(`revise`면 다시 정렬) |
-| `scaffold` | 데몬 클라이언트, 수집기·원장, 투영, 허용 목록 명령, 서버, 개발 루프, `README.md` | verify: 데모 `README.md`가 있고 작업 트리가 깨끗하다 |
+| `scaffold` | 데몬 클라이언트, 수집기·원장, 투영, 허용 목록 명령, 서버, 개발 루프, `README.md` | verify: `demo_dir`이 비어 있지 않고, `<demo_dir>/README.md`가 있고, 작업 트리가 깨끗하다 |
 | `relay-list` | `store.relays_config()`의 id와 주소를 읽는다(토큰은 출력하지 않는다) | 개수(`count`)로 분기 |
 | `relay-missing` | relay가 0개일 때 relay 없이 진행할지 묻는다 | 사람이 `local-only` 또는 `stop`을 고른다 |
 | `relay-pick` | relay가 2개 이상일 때 relay id를 선택지로 사람에게 묻는다. 1개면 이 단계 없이 그 relay를 쓴다 | 사람의 답 `decision`이 relay id다 |
@@ -2709,12 +2740,13 @@ blocks:
 | `iterations` · `iterate` | thread 요청 하나마다 원인 확인 → 수정 → playwright 측정 → 커밋 → `thread_reply` → 이슈 코멘트 | verify: 작업 트리가 깨끗하다. 사용자가 끝내자고 하면 결과 `ended` |
 | `end-confirm` | 반복을 끝낼지 묻는다 | 사람이 `end`를 고를 때만 루프를 나간다 |
 | `deferrals` | 미룬 일과 본체 통합을 이슈의 자식 이슈로 만든다 | verify: `issue`에 parent-child 자식 이슈가 있다 |
-| `wrapup` | 회차별 요약, relay 정보, 자식 이슈 id를 이슈 코멘트와 thread에 남긴다 | — |
+| `wrapup` | 회차별 요약, relay 정보, 자식 이슈 id를 이슈 코멘트와 thread에 남긴다. 브라우저 주소와 이 런의 커밋 목록을 보고한다 | 프로시저가 `ok {demo_dir, tunnel_url, commits, deferred}`를 반환한다 |
 
 모든 작업에 실리는 규칙: 실제 세션에 사용자로 행동하는 명령의 성공 경로를
 실행하지 않는다(거절 경로만 실측), 데몬 재기동·정지를 하지 않는다, 산출물은
 `$CLAUNCH_SCRATCH`·`$CLAUNCH_TEST_DIR`에 둔다, 데몬·relay 토큰은 데모 서버 밖으로
-내보내지 않는다. 검사는 `tests/test_cflow2_relay_demo.py`가 한다.
+내보내지 않는다. 검사는 `tests/test_cflow2_relay_demo.py`가 한다. 구조 검사는 세 정의
+모두에 돌고, 팩은 임시 프로젝트에 설치한 뒤 실제로 호출해 본문의 첫 작업까지 확인한다.
 
 ## 3. IR
 
