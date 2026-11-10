@@ -191,3 +191,19 @@ a { color: var(--sel); }
 #ctx.brief-open .ctx-one { display: none; }
 .ctx-task { cursor: pointer; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; max-height: none; }
 #ctx.task-open .ctx-task { display: block; -webkit-line-clamp: unset; max-height: 320px; overflow-y: auto; cursor: auto; }
+
+/* gate answers in the dashboard's colours (style.css .wf-btn.approve, .tcf-btn.proposed) */
+.opt.go { background: #238636; border-color: #238636; color: #fff; }
+.opt.go:hover { background: #2ea043; border-color: #2ea043; }
+.opt.go .od { color: #d6f5dd; }
+.opt.rec { border-color: #e3b341; box-shadow: 0 0 0 1px #e3b341; font-weight: 600; }
+.opt.rec::after { color: #b8860b; }
+.opt.go.picked { outline: 2px solid var(--sel); outline-offset: 1px; background: #1a6e2c; }
+
+/* thread context: the item highlighted, its neighbours dimmed */
+.tctx { display: flex; flex-direction: column; gap: 6px; }
+.tmsg { border: 1px solid var(--line-2); border-radius: 6px; padding: 6px 9px; }
+.tmsg-head { font-size: 12px; margin-bottom: 2px; }
+.tmsg-ctx { opacity: .62; font-size: 12px; background: var(--surface-2); }
+.tmsg-ctx.tmsg-user { border-left: 3px solid var(--usermsg); }
+.tmsg-focus { border: 1px solid var(--sel); border-left: 4px solid var(--sel); background: color-mix(in srgb, var(--sel) 9%, var(--surface)); box-shadow: 0 1px 4px #0001; }

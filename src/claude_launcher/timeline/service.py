@@ -228,9 +228,13 @@ class TimelineService:
         return web.json_response(out)
 
     async def h_thread(self, request: web.Request) -> web.Response:
+        # read as the user: the daemon moves no read position for that reader
+        # (threads/store.py read); ``after`` pages a thread past its first 500
+        after = request.query.get("after")
         try:
             return web.json_response(
-                await self.client.get(f"/api/threads/{request.match_info['tid']}"))
+                await self.client.get(f"/api/threads/{request.match_info['tid']}",
+                                      after=after if after and after.isdigit() else None))
         except DaemonError as exc:
             return web.json_response({"error": str(exc)}, status=exc.status or 502)
 

@@ -35,7 +35,7 @@ class _StubClient:
         self.closed = 0
 
     async def get(self, path, **params):
-        self.calls.append(("GET", path))
+        self.calls.append(("GET", path, params))
         return {}
 
     async def post(self, path, body, *, headers=None):
@@ -183,6 +183,26 @@ def test_a_command_declares_who_sent_it(home, tmp_path):
     asyncio.run(run())
 
 
+def test_thread_read_pages_through_the_daemon(home, tmp_path):
+    """The context around a thread item: the thread read as the user (the
+    daemon moves no read position for that reader), ``after`` passed on so a
+    thread past its first page can be read, anything else dropped."""
+    async def run():
+        app, svc = _app(tmp_path)
+        client = await _client(app)
+        try:
+            for q, want in (("", None), ("?after=6100", "6100"), ("?after=x", None)):
+                svc.client.calls.clear()
+                resp = await client.get(f"/api/timeline/thread/th-abc{q}", headers=AUTH)
+                assert resp.status == 200
+                reads = [c for c in svc.client.calls if c[1] == "/api/threads/th-abc"]
+                assert reads == [("GET", "/api/threads/th-abc", {"after": want})]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_ledger_lives_in_the_daemon_dir(home):
     from claude_launcher.daemon import paths
 
@@ -201,6 +221,8 @@ def test_dashboard_nav_and_route():
     assert 'case "timeline": openTimelinePage(); break;' in js
     assert 'timeline: "timeline-view",' in js
     assert 'frame.src = "timeline/";' in js
+    css = (STATIC / "style.css").read_text(encoding="utf-8")
+    assert 'body[data-page="timeline"] #notices { display: none; }' in css
 
 
 def test_timeline_page_uses_the_gated_api_paths():

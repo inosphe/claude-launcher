@@ -627,9 +627,9 @@ function renderPanel() {
   const cur = st.layout.open.findIndex((d) => d.key === st.selected);
   $("#cursor-pos").textContent = n ? (cur >= 0 ? `대기 결정 ${cur + 1} / ${n}` : `대기 ${n}건 · 선택한 항목은 대기 아님`) : "대기 결정 없음";
   const d = st.layout.decisions.find((x) => x.key === st.selected);
-  if (d) { paint(() => decisionCard(d), () => wireDecision(d), () => { loadFeed(d.session); loadContext(d.session); loadBody(d); }); return; }
+  if (d) { paint(() => decisionCard(d), () => wireDecision(d), () => { loadFeed(d.session); loadContext(d.session); if (threadRef(d)) loadThreadCtx(d); else loadBody(d); }); return; }
   const ev = st.view.events.find((x) => x.key === st.selected);
-  if (ev) { paint(() => eventCard(ev), () => wireSession(ev.session, ev), () => { loadFeed(ev.session); loadContext(ev.session); }); return; }
+  if (ev) { paint(() => eventCard(ev), () => wireSession(ev.session, ev), () => { loadFeed(ev.session); loadContext(ev.session); if (threadRef(ev)) loadThreadCtx(ev); }); return; }
   if (st.selectedLane) { const l = laneLabel(st.selectedLane); const sname = l && l.sessions[l.sessions.length - 1]; paint(() => laneCard(st.selectedLane), () => { if (sname) wireSession(sname); }, () => { if (sname) { loadFeed(sname); loadContext(sname); } }); return; }
   paint(() => `<div class="empty">대기 중인 결정이 없습니다. 캔버스에서 사건이나 레인을 누르면 여기에 표시됩니다.</div>`, () => {});
 }
@@ -653,10 +653,15 @@ function decisionCard(d) {
     const card = p.card || {};
     const kind = card.kind || p.gate_kind;
     let opts = [];
-    if (kind === "ask" || kind === "choose") opts = (card.options || []).map((o) => ({ v: o.name || String(o), d: o.description || "", rec: card.recommended === (o.name || o) }));
-    else if (kind === "loop_limit" || kind === "visit_limit") opts = kind === "visit_limit" ? [{ v: "1", d: "한 번 더 방문 허용" }, { v: "stop", d: "여기서 멈춤 (outcome fail)" }] : [{ v: "5", d: "5회 더" }, { v: "15", d: "15회 더" }, { v: "stop", d: "루프 멈춤 (outcome fail)" }];
-    else if (kind === "move") opts = [{ v: "approve", d: `이동 승인: ${card.label || ""}` }, { v: "deny", d: "거절" }];
-    actions = opts.length ? `<div class="section"><h3>응답 (${esc(kind)})</h3><div class="opts">${opts.map((o) => `<button class="opt${o.rec ? " rec" : ""}" data-opt="${esc(o.v)}">${esc(o.v)}<span class="od">${esc(o.d)}</span></button>`).join("")}</div>
+    // Colours follow the dashboard's gate strip and notice cards
+    // (app.js termCflow2Answers, cf2LimitPresses): an ask's answers are green
+    // except decline and reframe, a move's approve and a limit's extension are
+    // green, a choice's options and stop/deny keep the plain face, and the
+    // recommended answer gets the gold edge.
+    if (kind === "ask" || kind === "choose") opts = (card.options || []).map((o) => { const v = o.name || String(o); return { v, d: o.description || "", rec: card.recommended === v, go: kind === "ask" && v !== "decline" && v !== "reframe" }; });
+    else if (kind === "loop_limit" || kind === "visit_limit") opts = kind === "visit_limit" ? [{ v: "1", d: "한 번 더 방문 허용", go: true }, { v: "stop", d: "여기서 멈춤 (outcome fail)" }] : [{ v: "5", d: "5회 더", go: true }, { v: "15", d: "15회 더", go: true }, { v: "stop", d: "루프 멈춤 (outcome fail)" }];
+    else if (kind === "move") opts = [{ v: "approve", d: `이동 승인: ${card.label || ""}`, go: true }, { v: "deny", d: "거절" }];
+    actions = opts.length ? `<div class="section"><h3>응답 (${esc(kind)})</h3><div class="opts">${opts.map((o) => `<button class="opt${o.go ? " go" : ""}${o.rec ? " rec" : ""}" data-opt="${esc(o.v)}">${esc(o.v)}<span class="od">${esc(o.d)}</span></button>`).join("")}</div>
       <div class="section"><h3>이유 (선택, reframe는 필수)</h3><textarea id="reason"></textarea></div><div id="confirm"></div></div>`
       : `<div class="section"><p class="note">'${esc(kind)}' 게이트는 여기서 답할 수 없습니다. 대시보드의 run 페이지를 여세요.</p><a href="${esc(st.view.dashboard)}" target="_blank" rel="noopener">대시보드 ↗</a></div>`;
   } else if (d.state === "open" && d.source === "qa") {
@@ -670,12 +675,12 @@ function decisionCard(d) {
   } else if (d.state === "open" && d.source === "ask") {
     const t = p.ask_type;
     const opts = t === "approve" ? ["approve", "deny"] : t === "choice" ? (p.choices || []) : [];
-    actions = `<div class="section"><h3>답 (${esc(t)})</h3><div class="opts">${opts.map((o) => `<button class="opt" data-opt="${esc(o)}">${esc(o)}</button>`).join("")}</div>
+    actions = `<div class="section"><h3>답 (${esc(t)})</h3><div class="opts">${opts.map((o) => `<button class="opt${t === "approve" && o === "approve" ? " go" : ""}" data-opt="${esc(o)}">${esc(o)}</button>`).join("")}</div>
       <div class="section"><h3>${t === "text" ? "답변 (필수)" : "메모 (선택)"}</h3><textarea id="reason"></textarea></div>${t === "text" ? `<button id="send-ask" class="primary">보내기 전 확인</button>` : ""}<div id="confirm"></div></div>`;
   }
   return `<div class="card-head"><span class="badge">${esc(SOURCE_LABEL[d.source] || d.source)}</span>${stateBadge(d)}${d.state === "open" ? tierBadge(d) : ""}</div>
     <div class="title">${esc(d.title)}</div>${facts(d)}
-    ${d.body || d.body_more ? `<div class="body" id="dec-body">${!st.skipCache && bodyCache.has(d.key) ? bodyCache.get(d.key) : `${mdLite(d.body)}${d.body_more ? `<p class="note">…전문을 불러오는 중</p>` : ""}`}</div>` : ""}
+    ${threadRef(d) ? threadCtxBox(d.key, d.body) : d.body || d.body_more ? `<div class="body" id="dec-body">${!st.skipCache && bodyCache.has(d.key) ? bodyCache.get(d.key) : `${mdLite(d.body)}${d.body_more ? `<p class="note">…전문을 불러오는 중</p>` : ""}`}</div>` : ""}
     ${actions}
     <div id="result"></div>
     ${sessionTools(d.session, p.thread ? { thread: p.thread, title: p.thread_title } : null)}`;
@@ -686,7 +691,7 @@ function eventCard(ev) {
   return `<div class="card-head"><span class="badge">${esc(SOURCE_LABEL[ev.source] || ev.source)}</span></div>
     <div class="title">${esc(trunc(ev.title, 120))}</div>
     <dl class="facts"><dt>세션</dt><dd>${esc(ev.session)} ${winBtn(ev.session)} ${panelBtn(ev)}</dd><dt>시각</dt><dd>${fmtTime(t, true)}</dd></dl>
-    <div class="body" id="ev-body">${mdLite(ev.excerpt)}</div><div id="result"></div>
+    ${threadRef(ev) ? threadCtxBox(ev.key, ev.excerpt) : `<div class="body" id="ev-body">${mdLite(ev.excerpt)}</div>`}<div id="result"></div>
     ${sessionTools(ev.session, ev.key.startsWith("tmsg:") || ev.key.startsWith("umsg:") ? { thread: ev.key.split(":")[1], title: ev.title } : null)}`;
 }
 
@@ -712,6 +717,69 @@ function sessionTools(session, thread) {
 }
 
 const bodyCache = new Map(), feedCache = new Map(), ctxCache = new Map();
+
+/* ---------- thread context (th-4c735a 2026-11-10) ----------
+   A thread message (a report, a thread report decision, an ask) is shown
+   with the messages around it: THREAD_BEFORE before and THREAD_AFTER after,
+   from the thread as the daemon has it now. The message itself is the
+   highlighted one, at full length; the others are context, dimmed and cut. */
+const THREAD_BEFORE = 3, THREAD_AFTER = 2, THREAD_TTL = 15000;
+const threadDocs = new Map();   // tid -> {at, doc}
+const threadCtxCache = new Map();   // item key -> rendered html
+function threadRef(x) {
+  const m = /^(?:tmsg|umsg|ask):(th-[^:]+):(\d+)/.exec(x.key || "");
+  if (m) return { tid: m[1], seq: Number(m[2]) };
+  const p = x.payload || {};
+  if (x.source === "thread" && p.thread && p.seq != null) return { tid: p.thread, seq: Number(p.seq) };
+  return null;
+}
+function threadCtxBox(key, fallback) {
+  const html = (!st.skipCache && threadCtxCache.get(key)) || `<div class="tmsg tmsg-focus">${mdLite(fallback || "")}</div><p class="note">앞뒤 메시지를 불러오는 중…</p>`;
+  return `<div class="section"><h3>thread 맥락 <span class="note">앞 ${THREAD_BEFORE} · 뒤 ${THREAD_AFTER}개, 강조한 글이 이 항목</span></h3><div class="tctx" id="tctx">${html}</div></div>`;
+}
+async function loadThreadCtx(x, retried) {
+  const ref = threadRef(x);
+  if (!ref) return;
+  const now = Date.now();
+  let hit = threadDocs.get(ref.tid);
+  const cached = !!hit && now - hit.at <= THREAD_TTL;
+  if (!cached) {
+    hit = null;
+    // the daemon pages a thread from its start (500 a page); read on until
+    // the page past the item's neighbours, a few pages at most
+    const all = [];
+    let after = 0;
+    try {
+      for (let page = 0; page < 8; page++) {
+        const doc = await getJSON(`${API}thread/${encodeURIComponent(ref.tid)}${after ? `?after=${after}` : ""}`);
+        all.push(...(doc.messages || []));
+        if (!doc.more || !all.length) { hit = { at: now, doc: { ...doc, messages: all } }; break; }
+        after = Number(all[all.length - 1].seq);
+        if (after > ref.seq && all.filter((m) => Number(m.seq) > ref.seq).length > THREAD_AFTER) { hit = { at: now, doc: { ...doc, messages: all } }; break; }
+      }
+    } catch { return; }
+    if (!hit) return;
+    threadDocs.set(ref.tid, hit);
+  }
+  const msgs = (hit.doc.messages || []).filter((m) => m.kind === "message" || m.kind === "ask");
+  const i = msgs.findIndex((m) => Number(m.seq) === ref.seq);
+  if (i < 0) {
+    // a cached read that stops short of this item: read the thread again once
+    if (cached && !retried) { threadDocs.delete(ref.tid); return loadThreadCtx(x, true); }
+    return;
+  }
+  const win = msgs.slice(Math.max(0, i - THREAD_BEFORE), i + THREAD_AFTER + 1);
+  const owner = hit.doc.session || (hit.doc.thread && hit.doc.thread.session) || "";
+  const html = win.map((m) => {
+    const focus = Number(m.seq) === ref.seq;
+    const who = m.author === "user" ? "사용자" : (m.author === "agent" ? (owner || "에이전트") : m.author || "");
+    const body = focus ? m.body || "" : trunc((m.body || "").replace(/\s+/g, " "), 240);
+    return `<div class="tmsg ${focus ? "tmsg-focus" : "tmsg-ctx"} tmsg-${m.author === "user" ? "user" : "agent"}"><div class="tmsg-head"><b>${esc(who)}</b>${m.kind === "ask" ? ` <span class="badge">ask</span>` : ""} <span class="note">${m.at ? fmtTime(Date.parse(m.at), true) : ""} · #${esc(m.seq)}</span></div>${mdLite(body)}</div>`;
+  }).join("") + (i + THREAD_AFTER + 1 < msgs.length ? `<p class="note">뒤로 ${msgs.length - (i + THREAD_AFTER + 1)}개 더</p>` : "");
+  threadCtxCache.set(x.key, html);
+  const el = $("#tctx");
+  if (el && st.selected === x.key && el.innerHTML !== html) el.innerHTML = html;
+}
 async function loadBody(d) {
   if (!d.body_more) return;
   if (bodyCache.has(d.key)) { const el = $("#dec-body"); if (el && st.selected === d.key && el.dataset.full !== "1") { el.innerHTML = bodyCache.get(d.key); el.dataset.full = "1"; } return; }
