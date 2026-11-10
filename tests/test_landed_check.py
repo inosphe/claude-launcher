@@ -634,6 +634,64 @@ def test_when_no_checkout_of_it_is_known_the_answer_stays_cannot_tell(base, tmp_
 
 
 # --------------------------------------------------------------------------- #
+# which repository has the branch (the gate that is told a branch, not a record)
+# --------------------------------------------------------------------------- #
+# ``landed_check`` reads the branch out of a landing record; ``merge_ready`` is
+# told one and resolves a checkout first, so its half of gds6-zvwm.3.1 is this
+# lookup: no record to carry the repository, only the daemon's inventory.
+def _inert_repo(tmp_path: Path, name: str) -> Path:
+    repo = tmp_path / name
+    repo.mkdir()
+    _git(repo, "init", "-b", "master")
+    _commit(repo, "base")
+    return repo
+
+
+def test_the_checkout_holding_a_branch_is_found_through_the_inventory(
+    tmp_path, monkeypatch
+):
+    """The branch is not checked out anywhere -- only ``refs/heads`` has it,
+    and refs are shared across a repository's worktrees, so the root answers."""
+    from claude_launcher.gates import landed_check as impl
+
+    holder = _other_repo(tmp_path, landed=False)
+    _git(holder, "checkout", "master")
+    inert = _inert_repo(tmp_path, "inert")
+    monkeypatch.setattr(
+        impl, "_record_worktrees", lambda: (_inventory(holder, inert), "")
+    )
+    where, how = impl.checkout_holding("feature")
+    assert where == holder
+    assert "another repository" in how
+
+
+def test_a_branch_no_known_repository_has_says_so(tmp_path, monkeypatch):
+    from claude_launcher.gates import landed_check as impl
+
+    monkeypatch.setattr(
+        impl, "_record_worktrees",
+        lambda: (_inventory(_inert_repo(tmp_path, "one")), ""),
+    )
+    where, why = impl.checkout_holding("nowhere")
+    assert where is None
+    assert "no repository the daemon knows" in why and "nowhere" in why
+
+
+def test_two_repositories_holding_the_same_name_are_both_named(tmp_path, monkeypatch):
+    from claude_launcher.gates import landed_check as impl
+
+    first = _other_repo(tmp_path, landed=False)
+    (tmp_path / "b").mkdir()
+    second = _other_repo(tmp_path / "b", landed=False)
+    monkeypatch.setattr(
+        impl, "_record_worktrees", lambda: (_inventory(first, second), "")
+    )
+    where, why = impl.checkout_holding("feature")
+    assert where is None
+    assert str(first) in why and str(second) in why
+
+
+# --------------------------------------------------------------------------- #
 # git's output is read as UTF-8 (claunch-gds6-subprocess-decode-cp949-ja5ih)
 # --------------------------------------------------------------------------- #
 def test_a_korean_subject_is_read_whole(tmp_path):

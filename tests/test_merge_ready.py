@@ -899,6 +899,112 @@ def test_an_explicit_repo_survives_the_lookup_failing(
 
 
 # --------------------------------------------------------------------------- #
+# the branch is in another repository
+#
+# The same defect one layer out (gds6-zvwm.3.1). A cflow run keyed at a
+# workspace root -- a gds6 session landing code in claunch -- resolves its own
+# checkout perfectly well; that checkout just does not have the branch. The
+# gate then answered "cannot tell: no commit 's6912-...' in <this repo>": true,
+# and useless, because the branch was two repositories away. The daemon's
+# worktree inventory is the only map of the rest of the fleet, so the gate asks
+# git which of the repositories it names holds the branch.
+# --------------------------------------------------------------------------- #
+def _another_repository(tmp_path_factory, label, branch="elsewhere-feature"):
+    """A second repository that has ``branch`` and is not checked out on it."""
+    other = tmp_path_factory.mktemp(label)
+    _git(other, "init", "-q", "-b", "master")
+    _write(other, "base.py", "base = 1\n")
+    _commit(other, "base")
+    _git(other, "checkout", "-q", "-b", branch)
+    _write(other, "mine.py", "x = 1\n")
+    _commit(other, "work")
+    _git(other, "checkout", "-q", "master")
+    return other
+
+
+def _inventory(*roots):
+    """What ``landed_check._record_worktrees`` returns: flattened rows."""
+    return (
+        [
+            {"root": str(r), "path": str(r), "branch": None, "head": "",
+             "sessions": []}
+            for r in roots
+        ],
+        "",
+    )
+
+
+def _verdict_here(capsys, *argv):
+    """Run the gate the way a run does -- no ``--repo``, so the resolution runs."""
+    code = merge_ready.main([*argv])
+    out = capsys.readouterr()
+    return code, (out.out + out.err)
+
+
+def test_a_branch_in_another_repository_is_measured_there(
+    tmp_path_factory, monkeypatch, capsys
+):
+    holder, _ = _root_and_worktree(tmp_path_factory, "holder")
+    elsewhere = _another_repository(tmp_path_factory, "elsewhere-repo")
+    monkeypatch.setattr(
+        checkout, "own_checkout", lambda *a, **k: (str(elsewhere), "run cwd")
+    )
+    from claude_launcher.gates import landed_check
+
+    monkeypatch.setattr(
+        landed_check, "_record_worktrees", lambda: _inventory(elsewhere, holder)
+    )
+    code, out = _verdict_here(capsys, "--branch", "feature")
+    # The answer is the holder's: ``elsewhere`` has no ``feature`` at all, so
+    # "aligned" can only have been measured in the repository that does.
+    assert code == merge_ready.READY, out
+    assert "aligned" in out and "clean-target" not in out
+
+
+def test_two_repositories_holding_the_same_branch_name_are_not_guessed(
+    tmp_path_factory, monkeypatch, capsys
+):
+    """A branch name shared by two repositories is not a coin to flip.
+
+    ``s<session>-...`` names are all but unique, but "all but" is not the
+    property a gate needs: measuring the wrong repository answers about a
+    branch nobody asked about, and the caller cannot tell it happened.
+    """
+    first, _ = _root_and_worktree(tmp_path_factory, "twin-a")
+    second = _another_repository(tmp_path_factory, "twin-b", branch="feature")
+    elsewhere = _another_repository(tmp_path_factory, "twin-c")
+    monkeypatch.setattr(
+        checkout, "own_checkout", lambda *a, **k: (str(elsewhere), "run cwd")
+    )
+    from claude_launcher.gates import landed_check
+
+    monkeypatch.setattr(
+        landed_check, "_record_worktrees",
+        lambda: _inventory(elsewhere, first, second),
+    )
+    code, out = _verdict_here(capsys, "--branch", "feature")
+    assert code == merge_ready.CANNOT_TELL, out
+    assert str(first) in out and str(second) in out
+
+
+def test_an_explicit_repo_is_not_overridden_by_a_branch_elsewhere(
+    tmp_path_factory, monkeypatch, capsys
+):
+    """``--repo`` names the tree to answer for; a gate that quietly measured
+    another repository would be worse than one that refuses."""
+    holder, _ = _root_and_worktree(tmp_path_factory, "explicit-holder")
+    elsewhere = _another_repository(tmp_path_factory, "explicit-elsewhere")
+    from claude_launcher.gates import landed_check
+
+    monkeypatch.setattr(
+        landed_check, "_record_worktrees", lambda: _inventory(elsewhere, holder)
+    )
+    code, out = _verdict(elsewhere, capsys, "--branch", "feature")
+    assert code == merge_ready.CANNOT_TELL, out
+    assert "the branch lives in another repository" not in out
+
+
+# --------------------------------------------------------------------------- #
 # the tree the merge runs in
 #
 # Everything above asks about two commits. A merge happens in a working tree,

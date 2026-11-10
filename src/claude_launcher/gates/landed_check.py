@@ -440,6 +440,48 @@ def _is_record_repo(path: Path, want: str) -> bool:
     return False
 
 
+def checkout_holding(branch: str) -> Tuple[Optional[Path], str]:
+    """A known checkout whose repository has ``branch``, or ``(None, why)``.
+
+    For the gates that are *told* a branch but resolve a checkout first
+    (``tools/merge_ready.py``): when the resolved checkout's repository does
+    not have the branch, the branch lives in another repository and no amount
+    of looking from here finds it -- git only sees one repository at a time.
+    The daemon's worktree inventory is the only map of the rest of the fleet
+    (gds6-zvwm.3.1), so this takes the repositories from it and asks git,
+    once per repository rather than once per worktree, which of them holds
+    ``refs/heads/<branch>``.
+
+    Two repositories holding a branch of the same name is not a case to guess
+    at: both are named in the reason and the caller stays where it was. A
+    repository is a root, not a worktree, because a branch is usually not
+    checked out anywhere and the refs are shared across a repository's
+    worktrees.
+    """
+    rows, why = _record_worktrees()
+    if not rows:
+        return None, why
+    roots: List[Path] = []
+    for row in rows:
+        root = Path(str(row.get("root") or ""))
+        if str(root) and root not in roots and root.is_dir():
+            roots.append(root)
+    if not roots:
+        return None, "the daemon's worktree inventory named no checkout"
+    ref = f"refs/heads/{branch}"
+    hits = [root for root in roots
+            if _git(root, "rev-parse", "--verify", "--quiet", ref).returncode == 0]
+    if len(hits) == 1:
+        return hits[0], f"the branch lives in another repository; asked {hits[0]}"
+    if not hits:
+        return None, (f"no repository the daemon knows has a branch {branch!r} "
+                      f"({len(roots)} searched)")
+    return None, (
+        f"two repositories the daemon knows have a branch {branch!r} "
+        f"({', '.join(str(h) for h in hits)}) -- name the one to measure "
+        f"with --repo")
+
+
 def _apply_landing(args: argparse.Namespace) -> Optional[str]:
     """Turn ``--landing`` (the v2 run's ``data.landing`` as JSON) into the
     question to ask. A PR landing is merged on the remote base -- the merge
