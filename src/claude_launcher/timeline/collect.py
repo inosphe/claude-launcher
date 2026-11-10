@@ -256,7 +256,17 @@ class Collector:
                 "title": "사람 응답 재촉 (flow_nudge)", "body": r.get("message") or "",
                 "payload": {"items": r.get("items"), "status": r.get("status")},
             })
-        return self.l.upsert_events(rows)
+        n = self.l.upsert_events(rows)
+        # A request the daemon no longer lists is not waiting any more. The
+        # restart slot holds one request and empties once it is carried out,
+        # so without this every earlier restart request stayed open, and its
+        # button would have answered whichever request holds the slot now.
+        for source, closer in (("kill", "kill 요청 목록에서 사라짐 (주체 미기록)"),
+                               ("spawn", "spawn 요청 목록에서 사라짐 (주체 미기록)"),
+                               ("restart", "재기동 요청 슬롯에서 사라짐 (주체 미기록)")):
+            seen = {r["key"] for r in rows if r["source"] == source and r["state"] == "open"}
+            n += self.l.close_missing(source, seen, now_iso(), closer)
+        return n
 
     # -- QA ------------------------------------------------------------------
     async def qa(self) -> int:

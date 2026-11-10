@@ -97,7 +97,7 @@ class Ledger:
                 # (also against 'open': a timeline-only close such as thread.ack has no
                 # trace at the source, and a just-sent answer lags the source)
                 if cur is not None and cur["state"] == "user" and r.get("state") in ("other", "open"):
-                    new = new[:3] + ("user", cur["closer"]) + new[5:]
+                    new = new[:2] + (cur["t_close"] or new[2], "user", cur["closer"]) + new[5:]
                     if tuple(cur) == new:
                         continue
                 self.db.execute(
@@ -107,8 +107,9 @@ class Ledger:
                     " state=excluded.state, closer=excluded.closer, title=excluded.title,"
                     " body=excluded.body, payload=excluded.payload,"
                     " updated=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+                    # ``new``, not ``r``: it carries the kept 'user' close above
                     (r["key"], r["kind"], r["source"], r.get("session") or "", r["t"],
-                     r.get("t_close"), r.get("state"), r.get("closer"),
+                     new[2], new[3], new[4],
                      r.get("title") or "", r.get("body") or "", payload))
                 n += 1
             if n:

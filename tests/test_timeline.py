@@ -33,10 +33,11 @@ class _StubClient:
     def __init__(self) -> None:
         self.calls: list = []
         self.closed = 0
+        self.answers: dict = {}
 
     async def get(self, path, **params):
         self.calls.append(("GET", path, params))
-        return {}
+        return self.answers.get(path, {})
 
     async def post(self, path, body, *, headers=None):
         self.calls.append(("POST", path, headers))
@@ -222,6 +223,14 @@ def test_approval_requests_are_answered_on_the_dashboards_paths(home, tmp_path):
             req("spawn:r1", "spawn", "lead", kind="resume"),
             req("restart:x1", "restart", "w2"),
         ])
+        # the collectors start with the first request: the daemon lists these
+        # as pending, or they would close them as no longer listed
+        svc.client.answers.update({
+            "/api/kill-requests": {"requests": [{"id": "k1", "status": "pending", "target": "w1"}]},
+            "/api/spawn-requests": {"requests": [{"id": i, "status": "pending", "kind": k}
+                                                 for i, k in (("s1", "spawn"), ("r1", "resume"))]},
+            "/api/daemon/restart-request": {"request": {"id": "x1", "status": "pending"}},
+        })
         client = await _client(app)
 
         async def send(name, key, decision):
@@ -240,6 +249,11 @@ def test_approval_requests_are_answered_on_the_dashboards_paths(home, tmp_path):
             assert await send("kill.answer", "kill:k1", "approve") == (409, [])
             assert await send("spawn.answer", "spawn:s1", "extend") == (200, ["/api/spawn-requests/s1/extend"])
             assert await send("spawn.answer", "spawn:r1", "spawn") == (200, ["/api/spawn-requests/r1/spawn"])
+            # restart names no id on its path: refused unless this request holds the slot
+            svc.client.answers["/api/daemon/restart-request"] = {"request": {"id": "x0", "status": "pending"}}
+            assert await send("restart.answer", "restart:x1", "reject") == (409, [])
+            svc.ledger.upsert_events([req("restart:x1", "restart", "w2")])  # reopen in case a pass closed it
+            svc.client.answers["/api/daemon/restart-request"] = {"request": {"id": "x1", "status": "pending"}}
             assert await send("restart.answer", "restart:x1", "reject") == (200, ["/api/daemon/restart-request/reject"])
         finally:
             await client.close()
@@ -287,3 +301,66 @@ def test_timeline_page_uses_the_gated_api_paths():
     assert 'const API = "../api/timeline/";' in js
     # every data call goes through API; none is relative to the page itself
     assert not re.search(r'(?:getJSON|fetch)\(\s*[`"\'](?:api|cmd)/', js)
+
+
+def test_open_approval_requests_survive_the_focus_filter(tmp_path):
+    """th-4c735a 2026-11-10: a kill request naming an exited session waited
+    with no button because the default focus (watched sessions only) hid it.
+    Open kill / spawn / restart requests stay on the line under focus; other
+    decisions of a session the filter hides stay hidden, and an answered
+    request is not kept."""
+    from claude_launcher.timeline.projection import build_view
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    led.put_ref("sessions", "gone", {"status": "exited", "category": "exited",
+                                     "created_at": "2026-11-01T00:00:00Z",
+                                     "exited_at": "2026-11-02T00:00:00Z"})
+    old = "2026-11-02T00:00:00Z"
+    led.upsert_events([
+        {**_decision("kill:k1", "gone"), "source": "kill", "t": old},
+        {**_decision("restart:r1", "gone"), "source": "restart", "t": old},
+        {**_decision("kill:k2", "gone", state="closed"), "source": "kill"},
+        {**_decision("qa:q9", "gone"), "t": old},
+    ])
+    view = build_view(led, 24, {}, {}, focus=True)
+    keys = [d["key"] for d in view["decisions"]]
+    assert keys == ["kill:k1", "restart:r1"]
+    assert all(d["lane"] == "session:gone" for d in view["decisions"])
+    assert view["hidden"]["open_by_category"] == {"exited": 1}
+    assert {d["key"] for d in build_view(led, 24, {}, {}, focus=False)["decisions"]} >= {"kill:k1", "qa:q9"}
+
+
+def test_requests_the_daemon_stopped_listing_are_closed(tmp_path):
+    """The restart slot holds one request and empties once it is carried out;
+    the collector closes every open request the daemon no longer lists, so no
+    stale button is left to answer whichever request holds the slot now."""
+    from claude_launcher.timeline.collect import Collector
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    stub = _StubClient()
+    stub.answers["/api/daemon/restart-request"] = {"request": {"id": "r1", "status": "pending",
+                                                               "session": "lead"}}
+    stub.answers["/api/kill-requests"] = {"requests": [{"id": "k1", "status": "pending",
+                                                        "target": "w1", "session": "lead"}]}
+    col = Collector(stub, led)
+    asyncio.run(col.requests())
+    assert led.event("restart:r1")["state"] == "open"
+    stub.answers["/api/daemon/restart-request"] = {"request": {"id": "r2", "status": "pending"}}
+    stub.answers["/api/kill-requests"] = {"requests": []}
+    asyncio.run(col.requests())
+    assert led.event("restart:r1")["state"] == "other"
+    assert led.event("restart:r2")["state"] == "open"
+    assert led.event("kill:k1")["state"] == "other"
+    stub.answers["/api/daemon/restart-request"] = {"request": None}
+    asyncio.run(col.requests())
+    assert led.event("restart:r2")["state"] == "other"
+
+
+def test_a_lagging_source_read_does_not_reopen_an_answered_decision(tmp_path):
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    led.upsert_events([_decision("kill:k1")])
+    led.log_command("kill.answer", "w1", "kill:k1", {}, True, {})
+    led.upsert_events([{**_decision("kill:k1"), "body": "re-read before the answer landed"}])
+    row = led.event("kill:k1")
+    assert (row["state"], row["closer"]) == ("user", "타임라인에서 사용자가 응답")
+    assert row["t_close"], "the close time is kept too"

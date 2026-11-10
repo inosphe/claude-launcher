@@ -27,6 +27,11 @@ NO_ISSUE = "이슈 없는 세션"
 SYSTEM_LANE = "system"
 
 
+
+# Daemon approval requests (kill / spawn / restart): addressed to the user, not
+# to the session they name, so the focus filter keeps them on the line.
+ALWAYS_SHOWN = frozenset({"kill", "spawn", "restart"})
+
 def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -192,6 +197,10 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
     lanes_used: Dict[str, dict] = {}
     for r in rows:
         why = why_hidden(r["session"]) if focus else None
+        if why and r["kind"] == "decision" and r["state"] == "open" and r["source"] in ALWAYS_SHOWN:
+            # a daemon approval request waits on the user whatever the session
+            # it names; the focus filter never hides it (th-4c735a 2026-11-10)
+            why = None
         if why:
             hidden["events"] += 1
             if r["kind"] == "decision" and r["state"] == "open":
