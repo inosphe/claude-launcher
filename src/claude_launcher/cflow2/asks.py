@@ -583,6 +583,21 @@ def pending_for(session: str) -> List[Dict[str, Any]]:
     return out
 
 
+def run_is_passive(st: RunStore) -> bool:
+    """Whether the run in this slot leaves its driver nothing to do
+    (:func:`.ir.chart_is_passive` on its snapshot). Every nudge typed after
+    a person's command tells the driver to call flow_status; a passive
+    run's driver (a pi job session, gds-job-v2) has no cflow tools, so the
+    line would only spend a turn (gds6-676x.7, claunch-l0pak). An unreadable
+    snapshot is not passive: the nudge goes out as before."""
+    from . import ir
+
+    try:
+        return ir.chart_is_passive(st.load_chart())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def nudge_driver(message: str, *, cwd: Optional[str] = None,
                  scope: Optional[str] = None,
                  nudge_fn: Optional[NudgeFn] = None) -> Any:
@@ -595,6 +610,8 @@ def nudge_driver(message: str, *, cwd: Optional[str] = None,
         st = RunStore(cwd, scope)
         driver = _driver(st) or _session_of(st.scope)
         if not driver:
+            return None
+        if run_is_passive(st):
             return None
         return (nudge_fn or default_nudge)(driver, message, str(st.cwd)) or None
     except Exception:  # noqa: BLE001

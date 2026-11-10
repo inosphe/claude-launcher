@@ -638,3 +638,35 @@ def test_an_extend_picked_late_is_not_cut_by_the_gate_timer(tmp_path):
     _set(tmp_path, "pending", T0 + 6 + 1900)
     _tick(tmp_path, T0 + 6 + 1901, _busy)
     assert _waiting(_status(tmp_path, T0 + 6 + 1902)) == ["session-idle", "submission-result"]
+
+
+def test_a_person_command_types_no_nudge_into_a_passive_run(tmp_path):
+    """``claunch cflow2 select`` and a parent's flow_select on the child
+    wake the driver through ``asks.nudge_driver``: a job session's run is
+    passive, so nothing is typed; a run with driver work still is."""
+    from claude_launcher.cflow2 import asks
+
+    typed = []
+
+    def spy(driver, message, cwd):
+        typed.append(driver)
+        return [driver]
+
+    runtime.start(_chart(), cwd=str(tmp_path), scope=SCOPE, inputs={})
+    assert asks.nudge_driver("call flow_status", cwd=str(tmp_path), scope=SCOPE,
+                             nudge_fn=spy) is None
+    assert typed == []
+    other = tmp_path / "other"
+    other.mkdir()
+    chart = frontend.compile_text("""cflow: 2
+name: driven
+nodes:
+  a: {prompt: A}
+body: a
+""")
+    runtime.start(chart, cwd=str(other), scope=SCOPE, inputs={})
+    # the driver both runs name is the session that started them (here the
+    # test's CLAUNCH_SESSION); only the driven run is typed into.
+    assert asks.nudge_driver("call flow_status", cwd=str(other), scope=SCOPE,
+                             nudge_fn=spy)
+    assert len(typed) == 1

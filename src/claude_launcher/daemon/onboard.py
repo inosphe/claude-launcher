@@ -1190,38 +1190,20 @@ def _start_v2(plan: Plan, *, name: str, cwd: str) -> dict:
     }
 
 
-#: Node types that give the run's driver something to do: a task to report,
-#: an agent's choice to take, a group whose members are forked tasks.
-_DRIVER_NODE_TYPES = frozenset({"task", "choose", "group"})
-
-
 def chart_is_passive(chart) -> bool:
-    """Whether a v2 definition has nothing for its driver to do.
+    """Whether a v2 definition has nothing for its driver to do
+    (:func:`claude_launcher.cflow2.ir.chart_is_passive`).
 
-    Such a run (gds-job-v2: one wait inside a deadline, claunch-fvbz0) moves
-    and ends on the engine's own clock. Its opening must not send the agent
-    to flow_status: the session's harness may have no cflow tools at all
-    (pi), and an agent told to drive a run it cannot drive spends turns on
-    it instead of the opening task.
+    Such a run (gds-job-v2: one wait inside a deadline, claunch-fvbz0; its
+    budget gate is the user's, claunch-l0pak) moves and ends on the engine's
+    own clock. Its opening must not send the agent to flow_status: the
+    session's harness may have no cflow tools at all (pi), and an agent told
+    to drive a run it cannot drive spends turns on it instead of the opening
+    task.
     """
-    nodes = getattr(chart, "nodes", None)
-    if not nodes:
-        return False
-    return not any(_driver_node(n) for n in nodes.values())
+    from ..cflow2 import ir as cflow2_ir
 
-
-def _driver_node(node) -> bool:
-    """A node its driver has to act on. A ``choose`` whose chooser is the
-    user is a person's (or the parent's) gate: gds-job-v2's optional
-    "extend the submission budget" gate (claunch-l0pak) is taken from the
-    dashboard while the pi agent, which has no cflow tools, does nothing."""
-    kind = getattr(node, "type", None)
-    if kind not in _DRIVER_NODE_TYPES:
-        return False
-    if kind == "choose":
-        props = getattr(node, "props", None) or {}
-        return props.get("chooser", "agent") != "user"
-    return True
+    return cflow2_ir.chart_is_passive(chart)
 
 
 def open_with(session, block: str, *, before=None) -> None:

@@ -7697,12 +7697,14 @@ async def h_cflow2_select(request: web.Request) -> web.Response:
 
 def _cflow2_run_is_passive(cwd: str, scope: str) -> bool:
     """Whether the run in this slot is one whose driver has nothing to do
-    (``onboard.chart_is_passive`` on its snapshot). Unreadable is not."""
+    (``cflow2.asks.run_is_passive``). Unreadable is not."""
+    from ..cflow2 import asks as cflow2_asks
+
     try:
-        chart = cflow2_store.RunStore(cwd, scope).load_chart()
-    except Exception:  # noqa: BLE001 -- no snapshot: nudge as before
+        st = cflow2_store.RunStore(cwd, scope)
+    except Exception:  # noqa: BLE001 -- no slot: nudge as before
         return False
-    return onboard.chart_is_passive(chart)
+    return cflow2_asks.run_is_passive(st)
 
 
 NUDGE_CFLOW2_CALLED = (
