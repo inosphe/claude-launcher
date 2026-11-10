@@ -11,6 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from claude_launcher.cflow2 import frontend as cflow_frontend
 from claude_launcher.cflow2 import runtime as cflow_runtime
+from claude_launcher.cflow2 import store as cflow_store
 from claude_launcher.daemon import threads_api
 from claude_launcher.threads import store as S
 
@@ -1245,8 +1246,9 @@ def test_a_resend_after_its_notice_settled_still_gets_its_own_queue_slot(home, t
 
 # -- a cflow run gate posted into a thread (claunch-1kd6q) -------------------
 
-def _gate_run(tmp_path, body):
-    """A live v2 run in ``tmp_path`` (scope ``s1``) whose body is ``body``.
+def _gate_run(tmp_path, body, scope="s1"):
+    """A live v2 run in ``tmp_path`` (scope ``s1`` unless given) whose body is
+    ``body``.
 
     A ``choose`` node is a body item with its own id (as in a compiled chart),
     not a task key; ``askme`` is a task that parks on a person's ask."""
@@ -1254,7 +1256,7 @@ def _gate_run(tmp_path, body):
             "nodes": {"askme": {"ask": {"prompt": "approve?", "otherwise": "human"}}},
             "body": body}
     chart = cflow_frontend.compile_text(json.dumps(flow, ensure_ascii=False))
-    cflow_runtime.start(chart, caps={}, now=1_000.0, cwd=str(tmp_path), scope="s1")
+    cflow_runtime.start(chart, caps={}, now=1_000.0, cwd=str(tmp_path), scope=scope)
 
 
 #: A choice only the person can take.
@@ -1334,4 +1336,37 @@ def test_a_user_choice_gate_and_one_answered_elsewhere(tmp_path):
         assert out["error"]
         # nothing was recorded on the entry: the person's press never landed
         assert read["messages"][-1]["data"]["answer"] is None
+    run(tmp_path, scenario)
+
+
+def test_a_gate_spec_cannot_name_another_sessions_run(tmp_path):
+    """claunch-1kd6q.1: the object form of `gate` carries a `scope`, and that
+    scope must be one of the asking session's own slots. s2's ask posted into
+    s1's thread just because the body named s2 was the hole; the asking
+    session's own nested run stays allowed, so the rule is the session and not
+    the exact scope."""
+    _gate_run(tmp_path, ["askme"])                       # s1's own run
+    _gate_run(tmp_path, ["askme"], scope="s2")           # another session's
+    _gate_run(tmp_path, ["askme"], scope="s1~c1")        # s1's nested run
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Mine"}))["thread"]["id"]
+        (their_ask,) = cflow_runtime.status(cwd=str(tmp_path), scope="s2", tick=False)["asks"]
+
+        out = await req("POST", f"/api/threads/{tid}/asks",
+                        {"session": "s1", "gate": {"gate": their_ask["ask"], "cwd": str(tmp_path),
+                                                   "scope": "s2"}},
+                        status=400)
+        assert "own runs" in out["error"] and "s2@main" in out["error"]
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"] == []                                   # nothing posted
+
+        # the session's own slots, named explicitly, still pass
+        for scope in ("s1", "s1~c1"):
+            (ask,) = cflow_runtime.status(cwd=str(tmp_path), scope=scope, tick=False)["asks"]
+            posted = await req("POST", f"/api/threads/{tid}/asks",
+                               {"session": "s1", "gate": {"gate": ask["ask"], "cwd": str(tmp_path),
+                                                          "scope": scope}})
+            gate = posted["message"]["data"]["gate"]
+            assert gate["ask"] == ask["ask"] and gate["scope"] == cflow_store.normalize_scope(scope)
     run(tmp_path, scenario)

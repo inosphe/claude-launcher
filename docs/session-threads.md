@@ -131,7 +131,7 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 | 동작 | 경로 | 비고 |
 |---|---|---|
 | 게이트 게시 | MCP `thread_ask(thread_id, gate)` → `POST /api/threads/{id}/asks {session, gate, cwd}` | `gate`는 ask id(`ask2-…`) 또는 `chooser: user` choice의 instance. text/type/choices는 함께 줄 수 없다(400) |
-| 게이트 해석 | `src/claude_launcher/daemon/thread_gates.py` `resolve()` | `runtime.status(tick=False)`에서 게이트를 읽어 `data.gate`(run·cwd·scope·ask/instance·label·prompt·options·unavailable)를 만든다. 런이 살아 있지 않거나 그 게이트가 없으면 400 |
+| 게이트 해석 | `src/claude_launcher/daemon/thread_gates.py` `resolve()` | `runtime.status(tick=False)`에서 게이트를 읽어 `data.gate`(run·cwd·scope·ask/instance·label·prompt·options·unavailable)를 만든다. 런이 살아 있지 않거나 그 게이트가 없으면 400. `gate`를 `{gate, cwd, scope}` 객체로 줄 수 있고, 그 `scope`는 부른 세션 자신의 슬롯(`<세션>@<데몬>`, 그 side·nested 런)만 받는다 — 다른 세션의 런을 이름으로 지정하면 400이다(claunch-1kd6q.1) |
 | 답변 적용 | `POST /api/threads/{id}/asks/{seq}/answer {decision?, text?}` — 사용자만 | `thread_gates.apply()`가 ask면 `asks.human_approve`, choice면 `runtime.select(caller=USER)`를 호출한다. 런이 거절하면(이미 닫힘·이유 필요 등) 409이고 entry에는 아무것도 쓰지 않는다 |
 | 결과 기록 | `data.gate.result` | 답변 기록과 같은 쓰기에서 `{kind, decision, ask, run, run_status}`를 남긴다. `data.answer`는 기존과 같다 |
 | 현재성 | `GET /api/threads/{id}`의 `thread_gates.annotate()` | 게이트 entry마다 `data.gate.state`를 `open`/`closed`/`answered`로 응답 사본에 적는다. 런 패널에서 이미 답한 게이트는 버튼을 그리지 않는다(저장하지 않음) |

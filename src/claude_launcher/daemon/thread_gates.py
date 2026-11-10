@@ -94,7 +94,10 @@ def resolve(owner: str, spec: Any, *, cwd: Optional[str] = None) -> Dict[str, An
     ``spec`` is the gate id, or ``{"gate": id, "cwd": ..., "scope": ...}``. The
     run is the asking session's own: ``cwd`` defaults to the caller's working
     directory (the MCP tool sends it) and ``scope`` to ``owner`` (qualified by
-    this daemon), so an agent cannot post a gate of somebody else's run.
+    this daemon). A ``scope`` in the spec is accepted only while it is one of
+    the asking session's own slots -- its main run, a side run or a nested
+    delegation run under them -- so an agent cannot post a gate of somebody
+    else's run by naming it (claunch-1kd6q.1).
     """
     if isinstance(spec, dict):
         wanted = str(spec.get("gate") or spec.get("ask") or spec.get("choice") or "").strip()
@@ -108,8 +111,15 @@ def resolve(owner: str, spec: Any, *, cwd: Optional[str] = None) -> Dict[str, An
     cwd = cwd or os.getcwd()
     try:
         scope = cflow_store.normalize_scope(scope)
+        own = cflow_store.normalize_scope(owner)
     except cflow_store.StoreError as exc:
         raise _error(str(exc)) from None
+    # Every slot of the asking session counts as its own (``s1@main``,
+    # ``s1@main+stack``, ``s1@main~c2``); anything else is another session's
+    # run, or this daemon's name on another daemon's slot.
+    if cflow_store.session_of(scope) != cflow_store.session_of(own) or not cflow_store.is_own(scope):
+        raise _error(f"a thread posts a gate of its own runs only: {scope!r} is not a run "
+                     f"of {own!r}")
 
     payload = _run_status(cwd, scope)
     if payload.get("status") not in cflow_runtime.LIVE_STATUSES:
