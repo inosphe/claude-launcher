@@ -15748,7 +15748,18 @@ async def h_config_profile_token_get(request: web.Request) -> web.Response:
 
 
 async def h_config_profile_token_put(request: web.Request) -> web.Response:
-    """Store ``{"token"}`` as the profile's ``.launcher-token`` (credentials.save_token).
+    """Store ``{"token"}`` as the token this profile uses -- the same path as ``set-token``.
+
+    A profile without a key pool gets the value as its ``.launcher-token``
+    (credentials.save_token). A profile with a key pool rewrites
+    ``.launcher-token`` from the pool on every launch, so a value written
+    straight into that file would be gone by the next run; instead the
+    selected key's token is replaced inside the pool (profile_keys.replace),
+    as ``claunch set-token`` does (cli.py, claunch-wllke, claunch-gr62q.2).
+    Only that one key changes: the rest of the pool (``.launcher-keys.json``)
+    is not synchronised by this route. A token the pool already holds under
+    another key is 409; any other refusal of the pool (unreadable pool file,
+    empty pool) is 400.
 
     The answer does not repeat the value: ``{"profile", "has_token": true}``.
     """
@@ -15763,7 +15774,13 @@ async def h_config_profile_token_put(request: web.Request) -> web.Response:
     if not isinstance(token, str) or not token.strip():
         return json_error(400, "token must be a non-empty string")
     try:
-        credentials.save_token(prof, token)
+        if profile_keys.load(prof) is not None:
+            profile_keys.replace(prof, token)
+        else:
+            credentials.save_token(prof, token)
+    except profile_keys.KeysError as exc:
+        status = 409 if "already holds that key" in str(exc) else 400
+        return json_error(status, str(exc))
     except credentials.CredentialsError as exc:
         return json_error(400, str(exc))
     except OSError as exc:

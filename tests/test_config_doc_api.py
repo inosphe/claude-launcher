@@ -17,7 +17,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from claude_launcher import config_doc, credentials, profile, store
+from claude_launcher import config_doc, credentials, profile, profile_keys, store
 from claude_launcher.daemon import api
 
 TOKEN = "daemon-bearer-token"
@@ -292,6 +292,70 @@ def test_an_oauth_profile_is_400_for_both_get_and_put(home, caplog):
     assert SECRET not in repr(body)
     assert credentials.stored_token(profile.resolve("cx")) is None
     assert SECRET not in caplog.text
+
+
+def test_token_put_on_a_pooled_profile_replaces_the_selected_key(home):
+    # claunch-gr62q.2: a pooled profile rewrites .launcher-token from the pool
+    # at every launch, so the PUT replaces the selected key inside the pool
+    # (the set-token path) instead of writing a token the pool does not list.
+    prof = profile.create("work")
+    first = profile_keys.add(prof, "sk-pool-first", "first")
+    second = profile_keys.add(prof, "sk-pool-second", "second")  # selected
+    status, body = call("PUT", "/api/config/profiles/work/token", json={"token": SECRET})
+    assert status == 200
+    assert body == {"profile": "work", "has_token": True}
+    pool = profile_keys.load(prof)
+    assert [(k.id, k.token, k.label) for k in pool.keys] == [
+        (first.id, "sk-pool-first", "first"),
+        (second.id, SECRET, "second"),
+    ]
+    assert credentials.stored_token(prof) == SECRET
+
+
+def test_token_put_on_a_pooled_profile_survives_the_next_launch(home):
+    prof = profile.create("work")
+    profile_keys.add(prof, "sk-pool-only")
+    status, _ = call("PUT", "/api/config/profiles/work/token", json={"token": SECRET})
+    assert status == 200
+    selection = profile_keys.select_for_launch(prof)
+    assert selection is not None
+    assert credentials.stored_token(prof) == SECRET
+    assert [k.token for k in profile_keys.load(prof).keys] == [SECRET]
+
+
+def test_token_put_of_a_token_another_key_holds_is_409(home):
+    prof = profile.create("work")
+    profile_keys.add(prof, SECRET, "first")
+    profile_keys.add(prof, "sk-pool-second", "second")  # selected
+    status, body = call("PUT", "/api/config/profiles/work/token", json={"token": SECRET})
+    assert status == 409
+    assert SECRET not in repr(body)
+    assert [k.token for k in profile_keys.load(prof).keys] == [SECRET, "sk-pool-second"]
+    assert credentials.stored_token(prof) == "sk-pool-second"
+
+
+def test_token_put_on_an_empty_pool_is_400(home):
+    prof = profile.create("work")
+    profile_keys.save(prof, profile_keys.Pool())
+    status, _ = call("PUT", "/api/config/profiles/work/token", json={"token": SECRET})
+    assert status == 400
+    assert credentials.stored_token(prof) is None
+
+
+def test_token_put_on_an_unreadable_pool_is_400(home):
+    prof = profile.create("work")
+    profile_keys.path(prof).write_text("not json", encoding="utf-8")
+    status, _ = call("PUT", "/api/config/profiles/work/token", json={"token": SECRET})
+    assert status == 400
+    assert credentials.stored_token(prof) is None
+
+
+def test_token_put_without_a_pool_writes_the_token_file_and_makes_no_pool(home):
+    prof = profile.create("work")
+    status, _ = call("PUT", "/api/config/profiles/work/token", json={"token": SECRET})
+    assert status == 200
+    assert credentials.stored_token(prof) == SECRET
+    assert profile_keys.load(prof) is None
 
 
 def test_an_api_key_harness_profile_is_a_token_profile(home):
