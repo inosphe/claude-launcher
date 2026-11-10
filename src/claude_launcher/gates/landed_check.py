@@ -53,6 +53,18 @@ and stopped the round at a person's question even though git had the landing
 (gds6-zvwm.1, gds6-zvwm.3.1). Only when no such checkout can be found does the
 answer stay 2, and the sentence then says what was searched.
 
+``--tip`` asks the question about a commit the caller names rather than about
+this checkout's HEAD. It exists for the one place the workflow asks *an agent*
+whether a round already landed: ``improv-worker-v2``'s ``no-target`` branch,
+where nobody would take the landing request and the agent may report the
+round as ``landed`` only if the commit it names is already in the target
+(claunch-gukrf). Naming the commit is what makes that a machine answer
+instead of an agent's recollection: a tip this checkout does not have is
+``cannot tell`` (2), never ``not yet`` and never ``landed``. The rest of the
+question -- merge-parent scan, fast-forward reading, ``--target``/``--fetch``
+-- is unchanged, so the agent's answer and the workflow's own ``landed-wait``
+probe cannot disagree about what "landed" means.
+
 ``--target`` narrows the question to one branch and asks plain ancestry
 instead, which is what a nested worker wants (its target is the parent's
 branch, not master). Left off, the merge-parent scan runs over every other
@@ -323,6 +335,11 @@ WORKTREES_TIMEOUT = 10.0
 #: which commit it is about (that is this run's ``commit`` step's answer), so a
 #: probe searching another repository for the branch needs both.
 COMMIT_ENV = "CFLOW_DATA_COMMIT"
+#: ``--tip`` given without a value: read the run's commit record
+#: (:data:`COMMIT_ENV`). Same reason ``--landing`` has a bare form: a v2 probe
+#: carries the map as JSON in the environment instead of an argument no shell
+#: has to expand (cmd.exe does not read ``$VAR``).
+TIP_FROM_ENV = object()
 
 
 def _record_tip(rec: dict) -> str:
@@ -331,6 +348,13 @@ def _record_tip(rec: dict) -> str:
     tip = str(rec.get("tip") or "").strip()
     if tip:
         return tip
+    return commit_tip_from_env()
+
+
+def commit_tip_from_env() -> str:
+    """``data.commit.tip`` from :data:`COMMIT_ENV` (empty when absent or
+    unreadable). The workflow's probe environment carries the run's commit
+    step result there as JSON."""
     raw = (os.environ.get(COMMIT_ENV) or "").strip()
     if not raw or raw == "null":
         return ""
@@ -522,6 +546,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         ),
     )
     parser.add_argument(
+        "--tip",
+        nargs="?",
+        const=TIP_FROM_ENV,
+        default=None,
+        help=(
+            "ask about this commit instead of HEAD (claunch-gukrf: the agent's "
+            "answer to the workflow's no-target question names the commit it "
+            "claims landed). Given with no value it is read from the run's "
+            f"commit record in {COMMIT_ENV} -- the round's own tip, which is "
+            "what improv-worker-v2's recheck passes so no shell has to expand "
+            "a JSON map. A value this checkout does not hold is 'cannot tell' "
+            "(2), never 'not yet' and never 'landed'. Everything else -- "
+            "--target, --fetch, the merge-parent scan -- is unchanged."
+        ),
+    )
+    parser.add_argument(
         "--fetch",
         action="store_true",
         help=(
@@ -598,6 +638,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return CANNOT_TELL
     tip = tip_proc.stdout.strip()
+    head_tip = tip
+    if args.tip:
+        # claunch-gukrf: the agent names the commit it believes landed. The
+        # question is asked about that commit, not about HEAD -- and a value
+        # this checkout cannot resolve is "cannot tell", because a missing
+        # object would otherwise read as "not yet" (a verdict) from a fact
+        # that was never measured. ``--tip`` with no value reads the run's own
+        # commit record, which is the tip this round believes it produced; a
+        # run with no commit step has none to ask about.
+        named = args.tip if args.tip is not TIP_FROM_ENV else commit_tip_from_env()
+        if args.tip is TIP_FROM_ENV and not named:
+            print(
+                f"cannot tell: --tip was given without a value and {COMMIT_ENV} "
+                f"names no commit (the run has no commit step result), so "
+                f"there is nothing to ask about",
+                file=sys.stderr,
+            )
+            return CANNOT_TELL
+        resolved = _git(repo, "rev-parse", "--verify", "--quiet", f"{named}^{{commit}}")
+        if resolved.returncode != 0 or not resolved.stdout.strip():
+            print(
+                f"cannot tell: --tip {named!r} is not a commit in {repo} "
+                f"({how}), so whether it landed was not measured",
+                file=sys.stderr,
+            )
+            return CANNOT_TELL
+        tip = resolved.stdout.strip()
     mine = _own_branch(repo)
 
     # The question has no answer when this checkout IS the integration target:
@@ -609,7 +676,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     # looking for the fault in its own branch. Naming the real cause is worth
     # more here than either verdict.
     target_name = args.target or DEFAULT_TARGET
-    if mine is not None and mine == target_name:
+    # ``--tip`` naming a commit other than HEAD answers a question that does
+    # not depend on where this checkout stands (claunch-gukrf: the agent's
+    # own round tip, asked from whatever tree it is in), so the guard below
+    # does not apply to it -- a checkout ON the target can still be asked
+    # whether some *older* commit is in it.
+    if mine is not None and mine == target_name and tip == head_tip:
         print(
             f"cannot tell: this checkout ({repo}, {how}) is on {mine}, which "
             f"is the integration target itself -- 'did it land' has no answer "
@@ -647,6 +719,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not holders and _git(repo, "rev-parse", "--verify", "--quiet", DEFAULT_TARGET).returncode == 0:
         if _git(repo, "merge-base", "--is-ancestor", tip, DEFAULT_TARGET).returncode == 0:
+            # The reflog guard applies to a named tip too: a commit that is
+            # only in the target because it is where this branch was cut from
+            # is not a landing, whichever way it was named (claunch-gukrf).
             if mine is not None and _never_advanced(repo, mine, tip):
                 print(
                     f"cannot tell: {mine} has no commit of its own -- {tip[:12]} "

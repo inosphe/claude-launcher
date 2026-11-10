@@ -3655,6 +3655,14 @@ v2 워커의 착지 요청은 기본으로 pull request를 거친다. 로컬 착
   `pr`인데 `remote`·`base`가 없으면 판정 불가(2)다. 그 밖의 매체와 기록이 없을 때는
   로컬 질문(머지 부모 검사) 그대로다(claunch-yq80p.4). v1 `improv-worker-remote`는
   이 경로로 대체되었다.
+- 에이전트가 넘기는 커밋: `claunch gate landed-check --tip <commit>`은 같은 질문을
+  **이 체크아웃의 HEAD가 아니라** 그 커밋에 대해 묻는다(claunch-gukrf). 값 없이 주면
+  런의 커밋 기록(`data.commit.tip`, 프롬프트 환경변수 `CFLOW_DATA_COMMIT`)에서 읽어,
+  셸이 JSON을 전개하지 않고도 cmd.exe에서 같은 명령이 된다. 이 체크아웃에 없는
+  커밋이면 판정 불가(2)이고, 「아직」(1)도 「착지」(0)도 아니다 — 재지 못한 것을
+  판정으로 밀지 않는다는 이 게이트의 규칙이 그대로다. `improv-worker-v2`의 `land`는
+  「착지 요청을 받을 세션이 없다」(`no-target`) 갈래 첫 자리에서 이 명령으로
+  에이전트가 `landed`를 고른 근거를 다시 잰다(`already-merged-check`의 `verify`).
 - 웹 UI: 런 패널의 컬렉션 표는 값이 http(s) URL인 필드를 텍스트에서 빼고 새 탭
   링크로 보인다. `url`·`pr_url`이 `/pull/<N>` 형태면 링크 이름은 `PR #N`(번호는
   같은 행의 `number`·`pr_number`가 우선)이고, 그 밖의 URL은 필드 이름이다. 그래서

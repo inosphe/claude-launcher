@@ -709,3 +709,89 @@ def test_a_korean_subject_is_read_whole(tmp_path):
 
     assert proc.returncode == 0
     assert proc.stdout.strip() == "착지 게이트가 한글 제목을 읽는다"
+
+
+# --------------------------------------------------------------------------- #
+# --tip: an agent names the commit it believes landed (claunch-gukrf)
+# --------------------------------------------------------------------------- #
+def test_a_named_tip_already_in_the_target_is_landed(base):
+    """The workflow asks this question from a checkout that may have moved on
+    since the round committed (improv-worker-v2's ``no-target`` branch), so the
+    commit is named rather than read from HEAD."""
+    repo = base
+    tip = _git(repo, "rev-parse", "feature").strip()
+    _git(repo, "checkout", "master")
+    _git(repo, "merge", "--no-ff", "feature", "-m", "merge feature")
+    # HEAD is master here: a HEAD-relative question would answer about master
+    # itself, which is why --tip exists.
+    assert _run(repo, "--tip", tip) == 0
+
+
+def test_a_named_tip_nobody_merged_is_not_landed(base):
+    repo = base
+    tip = _git(repo, "rev-parse", "feature").strip()
+    assert _run(repo, "--tip", tip) == 1
+
+
+def test_a_named_tip_this_checkout_does_not_have_cannot_tell(base):
+    """A missing object is a fact nobody measured. Reading it as ``not yet``
+    would be a verdict about a commit this repository cannot see."""
+    assert _run(base, "--tip", "0" * 40) == landed_check.CANNOT_TELL
+
+
+def test_a_named_tip_wins_over_head(base):
+    """Naming a different commit changes the answer, so the value is read.
+
+    The branch carries a commit made after the merge, so the plain HEAD
+    question is "not yet" while the named, landed commit answers 0."""
+    repo = base
+    landed_tip = _git(repo, "rev-parse", "feature").strip()
+    _git(repo, "checkout", "master")
+    _git(repo, "merge", "--no-ff", "feature", "-m", "merge feature")
+    _git(repo, "checkout", "feature")
+    _commit(repo, "after-the-merge")
+    assert _run(repo) == 1
+    assert _run(repo, "--tip", landed_tip) == 0
+
+
+def test_a_named_tip_is_still_guarded_from_the_fast_forward_reading(base, capsys):
+    """The reflog guard is not weakened by naming the tip: a commit that is in
+    master only because this branch was cut from it is still ``cannot tell``."""
+    repo = base
+    cut_from = _git(repo, "rev-parse", "master").strip()
+    assert _run(repo, "--tip", cut_from) == landed_check.CANNOT_TELL
+    assert "has no commit of its own" in capsys.readouterr().err
+
+
+def test_a_bare_tip_reads_the_runs_commit_record(base, monkeypatch, capsys):
+    """``--tip`` with no value takes the run's ``data.commit.tip`` from the
+    probe environment -- the same way ``--landing`` takes its record, so no
+    shell has to expand a JSON map."""
+    import json
+
+    repo = base
+    tip = _git(repo, "rev-parse", "feature").strip()
+    _git(repo, "checkout", "master")
+    _git(repo, "merge", "--no-ff", "feature", "-m", "merge feature")
+    monkeypatch.setenv(landed_check.COMMIT_ENV,
+                       json.dumps({"commits": [tip], "tip": tip}))
+    assert _run(repo, "--tip") == 0
+
+
+def test_a_bare_tip_without_a_commit_record_cannot_tell(base, monkeypatch, capsys):
+    """A run whose commit step never answered has no commit to ask about. That
+    is ``cannot tell``, not ``not yet`` -- the same rule as a missing object."""
+    monkeypatch.delenv(landed_check.COMMIT_ENV, raising=False)
+    assert _run(base, "--tip") == landed_check.CANNOT_TELL
+    assert "CFLOW_DATA_COMMIT" in capsys.readouterr().err
+
+
+def test_the_tip_flag_does_not_change_the_head_question(base):
+    """Without ``--tip`` nothing about the old reading moved."""
+    repo = base
+    tip = _git(repo, "rev-parse", "feature").strip()
+    _git(repo, "checkout", "master")
+    _git(repo, "merge", "--no-ff", "feature", "-m", "merge feature")
+    _git(repo, "checkout", "feature")
+    assert _run(repo) == 0
+    assert _git(repo, "rev-parse", "HEAD").strip() == tip
