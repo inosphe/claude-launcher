@@ -9,10 +9,14 @@
                    profile swap (claunch-0af4e.1.1), and the grown chart adds
                    the height axis' maximum, the axis and the legend.
      read       -- /api/sessions/<name>/token-series is asked out of the batch,
-                   once per TTL and window; the overlay asks for window=cap
-                   and the detail chart for window=full.
+                   once per TTL; both charts read window=full, because the
+                   24-hour window below is cut in the page.
+     window     -- only the requests of the last 24 hours, counted back from
+                   now, are drawn; the totals are the kept points', and an
+                   empty window says so (gds6-zvwm.3).
      nothing    -- an unavailable answer or one without points draws nothing.
-     panel      -- the block is the small chart plus one `detail` button; the
+     panel      -- the block is the small chart plus one `detail` button
+                   (which style.css floats in the overlay's upper left); the
                    chart itself listens to no pointer event and carries no
                    hover title (gds6-zvwm).
      range      -- a dragged range sums the four billed parts, counts the
@@ -93,7 +97,7 @@ const ctx = {};
 new Function(
   "exports", "el", "document", "api", "renderTermTps", "fmtAge", "usageShort",
   "modelPrices",
-  '"use strict";\n' + consts + ["termSeriesRead", "termSeriesData", "termSeriesTotal", "termSeriesIndexAt", "termSeriesScale",
+  '"use strict";\n' + consts + ["termSeriesRead", "termSeriesData", "termSeriesWindow", "termSeriesTotal", "termSeriesIndexAt", "termSeriesScale",
     "termSeriesTicks", "termSeriesTick", "termSeriesTickLabelY", "termSeriesPrice",
     "termSeriesCostText", "termSeriesCostParts", "termSeriesCostBox", "termSeriesChart",
     "termSeriesRange", "termSeriesRangeText", "termSeriesPanel",
@@ -101,6 +105,7 @@ new Function(
     "cacheWriteRate", "readingCost", "usageCost"].map(slice).join("\n") + `
 exports.read = termSeriesRead;
 exports.data = termSeriesData;
+exports.window = termSeriesWindow;
 exports.chart = termSeriesChart;
 exports.scale = termSeriesScale;
 exports.tickLabelY = termSeriesTickLabelY;
@@ -332,10 +337,25 @@ const series = (win, start = 1000) => ({
     t: 1000 + i * 100, n: i + 1, count: 1, input: 1e5 * (i + 1), cache_read: 2e8 * (i + 1), cache_write: 3e3 })) }, true);
   check("a large axis is ticked at round values, none above the maximum",
         huge.kids[0].kids.filter((k) => k.attrs.class === "term-series-ytick").map((k) => k.textContent),
-        ["40M", "100M", "200M", "300M", "500M"]);
+        ["40M", "100M", "200M", "300M"]);
+  check("the tick whose label would land on the maximum's own label is not drawn "
+      + "(gds6-zvwm.3: 500M of a 600M axis sat on \"600M max\")",
+        huge.kids[0].kids.some((k) => k.attrs.class === "term-series-ytick" && k.textContent === "500M"), false);
   check("a small axis is ticked in round small values too",
         big.kids[0].kids.filter((k) => k.attrs.class === "term-series-ytick").map((k) => k.textContent),
-        ["2.5", "6", "11", "18", "29"]);
+        ["2.5", "6", "11", "18"]);
+  /* Every drawn tick label clears the maximum's label: the band is the one
+     the chart draws that label in (top rule + TERM_SERIES_YMAX_LABEL_DROP,
+     its box TERM_SERIES_YMAX_LABEL_HEIGHT tall). */
+  const maxBox = (() => {
+    const y = Number(big.kids[0].kids.find((k) => k.attrs.class === "term-series-ymax").attrs.y);
+    return [y - 11, y];
+  })();
+  check("no drawn tick label reaches into the maximum's label box",
+        big.kids[0].kids
+          .filter((k) => k.attrs.class === "term-series-ytick")
+          .every((k) => Number(k.attrs.y) - 11 >= maxBox[1] || Number(k.attrs.y) <= maxBox[0]),
+        true);
   check("the axis row names the first, the middle and the last request with their times",
         big.kids[1].kids.map((k) => k.textContent), ["#1 · 6m ago", "#3 · 3m ago", "#4 · 1m ago"]);
   const lone = ctx.chart({ ...series("cap"), points: [series("cap").points[0]], compactions: [], swaps: [] }, true);
@@ -403,32 +423,65 @@ const series = (win, start = 1000) => ({
   check("no price table at all draws no caption either",
         ctx.chart(costData, false, ctx.price({ context: { model: "deepseek-v4.1-flash" } })).kids.length, 1);
 
-  // Reading.
-  reply = answer(series("cap"));
-  check("nothing before the first answer", ctx.data("s1", "cap"), null);
-  check("asked out of the batch with the capped window",
-        calls.map(([p, o]) => [p, o.noBatch]), [["/api/sessions/s1/token-series?window=cap", true]]);
-  ctx.data("s1", "cap");
+  // Reading. Both charts read the whole conversation: the 24-hour window is
+  // cut in the page (see the window section below), and the capped window (the
+  // last 200 requests) can start inside it on a busy session.
+  const nowSec = Math.floor(Date.now() / 1000);
+  const recent = (win) => series(win, nowSec - 400);
+  reply = answer(recent("full"));
+  check("nothing before the first answer", ctx.data("s1"), null);
+  check("asked out of the batch with the whole conversation",
+        calls.map(([p, o]) => [p, o.noBatch]), [["/api/sessions/s1/token-series?window=full", true]]);
+  ctx.data("s1");
   check("a read in flight is not asked again", calls.length, 1);
   await settle(); await settle();
-  check("the capped series is drawn once it arrived", ctx.data("s1", "cap").window, "cap");
+  check("the series is drawn once it arrived", ctx.data("s1").window, "full");
   check("the answer repaints the overlay", renders >= 1, true);
-  reply = answer(series("full"));
-  check("the detail chart draws the capped series until the full one arrives",
-        ctx.data("s1", "full"), null);
-  check("and asks for the whole conversation",
-        calls.map(([p]) => p).slice(-1), ["/api/sessions/s1/token-series?window=full"]);
-  await settle(); await settle();
-  check("then draws the full one", ctx.data("s1", "full").window, "full");
   ctx.reads.full.at -= 60000;
-  ctx.data("s1", "full");
-  check("a stale full read is asked again", calls.length, 3);
+  ctx.data("s1");
+  check("a stale read is asked again", calls.length, 2);
 
   // Another session starts afresh; an unavailable answer draws nothing.
   reply = answer({ available: false, reason: "no transcript" });
-  ctx.data("s2", "cap");
+  ctx.data("s2");
   await settle(); await settle();
-  check("an unavailable answer draws nothing", ctx.data("s2", "cap"), null);
+  check("an unavailable answer draws nothing", ctx.data("s2"), null);
+
+  // ---- The 24-hour window (gds6-zvwm.3): counted back from now ----
+  const now = Date.now();
+  const at = (n, hoursAgo) => ({
+    t: now / 1000 - hoursAgo * 3600, n, count: 1, input: 1, cache_read: 0, cache_write: 0, output: 0,
+  });
+  const dayAgo = (h) => now / 1000 - h * 3600;
+  const win = ctx.window({
+    ...series("full"),
+    points: [at(1, 30), at(2, 20), at(3, 1)],
+    totals: { input: 99, cache_read: 99, cache_write: 99, output: 99 },
+    compactions: [dayAgo(30), dayAgo(2)],
+    swaps: [{ at: dayAgo(30), from: "a", to: "b" }, { at: dayAgo(2), from: "b", to: "c" }],
+  }, now);
+  check("only the requests of the last 24 hours stay", win.points.map((p) => p.n), [2, 3]);
+  check("the totals are the kept points', not the whole conversation's",
+        win.totals, { input: 2, cache_read: 0, cache_write: 0, output: 0 });
+  check("a swap older than the window is dropped", win.swaps.map((s) => s.from), ["b"]);
+  /* A compaction is a time, placed with termSeriesIndexAt, which clamps to the
+     ends: one left in from before the window is drawn at x=0, as if it had
+     happened just now (gds6-zvwm.3, caught in review). */
+  check("a compaction older than the window is dropped", win.compactions, [dayAgo(2)]);
+  check("the window starts 24 hours back", Math.round(now / 1000 - win.start), 24 * 3600);
+  check("a series wholly inside the window is kept as it came, exact totals and all",
+        ctx.window({ ...series("full"), points: [at(1, 1)], compactions: [], swaps: [] }, now)
+          .totals, series("full").totals);
+  check("an old compaction alone still cuts the series, so it is not kept as it came",
+        ctx.window({ ...series("full"), points: [at(1, 1)], compactions: [dayAgo(30)] }, now)
+          .compactions, []);
+  check("a series with every mark inside the window keeps the daemon's exact totals",
+        ctx.window({ ...series("full"), points: [at(1, 1)],
+                     compactions: [dayAgo(2)],
+                     swaps: [{ at: dayAgo(2), from: "b", to: "c" }] }, now).totals,
+        series("full").totals);
+  check("a day without a request leaves no points",
+        ctx.window({ ...series("full"), points: [at(1, 25)] }, now).points, []);
 
   // ---- The panel: the small chart and its detail button (gds6-zvwm) ----
   const panel = ctx.panel("s1", series("cap"), null);
@@ -440,6 +493,11 @@ const series = (win, start = 1000) => ({
         [panel.kids[0].kids[0].attrs.width, panel.kids[0].kids[0].attrs.height], ["120", "26"]);
   check("the chart itself has no hover handler any more",
         Object.keys(panel.kids[0].kids[0].handlers), []);
+  const quiet = ctx.panel("s1", { ...series("full"), points: [] }, null);
+  check("a window with no request says so in place of the plot",
+        quiet.kids.map((k) => k.className), ["term-series-empty", "term-series-detail"]);
+  check("and says which window it means", quiet.kids[0].textContent,
+        "no requests in the last 24 hours");
 
   // ---- A dragged range (gds6-zvwm) ----
   const pts4 = series("full").points;

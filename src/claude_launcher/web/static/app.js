@@ -10149,11 +10149,13 @@ function tpsSparkline(series) {
    fresh input, cache read and cache write stacked (GET
    /api/sessions/<name>/token-series), one value per request on an axis of
    request order (every request the same width; the time of a request is on
-   the axis of the grown chart). The overlay's chart shows the last 200
-   requests of the conversation (window=cap, claunch-bx7o2) and never reacts
-   to a hover: a `detail` button beside it opens the grown chart with the
-   whole conversation (window=full), where the pointer is used to drag a range
-   and the range's tokens and estimate are summed under it (gds6-zvwm). A
+   the axis of the grown chart). Both charts draw the last 24 hours, counted
+   back from now: they read `window=full` and cut it in the page
+   (termSeriesWindow), because the capped window (the last 200 requests) can
+   start inside those 24 hours on a busy session (gds6-zvwm.3). The overlay's
+   chart never reacts to a hover: a `detail` button floating in its upper
+   left opens the grown chart, where the pointer is used to drag a range and
+   the range's tokens and estimate are summed under it (gds6-zvwm). A
    compaction is a vertical mark where the context falls. The overlay takes no
    pointer events, so only the detail button switches them on. */
 const TERM_SERIES_TTL_MS = { cap: 30 * 1000, full: 15 * 1000 };
@@ -10199,6 +10201,21 @@ const TERM_SERIES_TICK_LABEL_HEIGHT = 11;
    a rule near the ceiling still leaves its text on the chart. */
 const TERM_SERIES_TICK_LABEL_LIFT = 2;
 const TERM_SERIES_TICK_LABEL_MIN = 8;
+/* The maximum's label on the height axis: its baseline this far under the top
+   rule, in a box this tall (the 10px .term-series-ymax text's measured box).
+   The top rule is at TERM_SERIES_PLOT_INSET - 1 for every window, because the
+   maximum is always the axis' top, so this box is a constant. The tick picker
+   keeps its own labels out of it -- without that the tick nearest the ceiling
+   (700k on a 1M window, baseline 13) was drawn over the maximum's label
+   (baseline 12), which is the "1M" over "max, context window" a reader saw
+   (gds6-zvwm.3). */
+const TERM_SERIES_YMAX_LABEL_DROP = 10;
+const TERM_SERIES_YMAX_LABEL_HEIGHT = 12;
+/* The window both charts draw: the last 24 hours counted back from now. That
+   anchor is the clock, not the newest request -- the user's choice
+   (gds6-zvwm.3), so a session idle for a day draws an explicit note instead
+   of showing an old day as if it were now. */
+const TERM_SERIES_WINDOW_SECONDS = 24 * 60 * 60;
 /* window -> {name, at, data, pending}; one session at a time. */
 const termSeriesReads = {};
 /* The range picked by dragging on the detail chart, as two fractions of the
@@ -10247,12 +10264,48 @@ function termSeriesRead(name, win, now = Date.now()) {
   return read.data;
 }
 
-/* The series a chart reads: the capped one that the overlay draws, or the
-   whole conversation that the detail chart draws. Null when the session has
-   no usage records (or until the read arrives). */
-function termSeriesData(name, window) {
+/* The series a chart reads. Both charts ask for `full`: the 24-hour window
+   below is cut here, in the page, and the capped window (the last 200
+   requests) can start inside the last 24 hours on a busy session, which would
+   drop requests the window is meant to hold. Past `points` requests the daemon
+   groups consecutive ones into a point, so `full` stays bounded. Null when the
+   session has no usage records (or until the read arrives). */
+function termSeriesData(name) {
   if (!name) return null;
-  return termSeriesRead(name, window === "full" ? "full" : "cap");
+  return termSeriesWindow(termSeriesRead(name, "full"));
+}
+
+/* The points of `data` inside the last 24 hours, and the totals of those
+   points, as the copy the charts draw. Returns `data` itself when nothing is
+   dropped — every point, swap and compaction is inside the window — so the
+   daemon's exact totals are kept; otherwise the totals are summed from the
+   drawn points (a grouped point carries the largest request of its group, so
+   the sum undercounts, and the caption's "≈" stands for that). A window with
+   no request comes back with no points: the charts say so rather than draw an
+   empty plot as if it were data.
+
+   Everything that is marked on the request-order axis is filtered, not just
+   the points: `swaps` (objects with `at`) and `compactions` (epoch seconds)
+   are placed with termSeriesIndexAt, which clamps to the ends, so an old mark
+   left in would be drawn at x=0 as if it had happened just now
+   (gds6-zvwm.3, caught in review). */
+function termSeriesWindow(data, now = Date.now()) {
+  if (!data || !Array.isArray(data.points) || !data.points.length) return data;
+  const until = now / 1000;
+  const since = until - TERM_SERIES_WINDOW_SECONDS;
+  const points = data.points.filter((p) => Number(p.t) >= since);
+  const swaps = (data.swaps || []).filter((m) => Number(m.at) >= since);
+  const compactions = (data.compactions || []).filter((m) => Number(m) >= since);
+  const kept =
+    points.length === data.points.length &&
+    swaps.length === (data.swaps || []).length &&
+    compactions.length === (data.compactions || []).length;
+  if (kept) return data;
+  const totals = { input: 0, cache_read: 0, cache_write: 0, output: 0 };
+  for (const p of points) {
+    for (const key of Object.keys(totals)) totals[key] += Number(p[key]) || 0;
+  }
+  return { ...data, points, totals, start: since, swaps, compactions };
 }
 
 function termSeriesTotal(p) {
@@ -10444,13 +10497,16 @@ function termSeriesCostBox(cost, parts) {
   return box;
 }
 
-function termSeriesChart(data, zoom, price) {
+function termSeriesChart(data, zoom, price, width) {
   const NS = "http://www.w3.org/2000/svg";
   /* The zoomed height comes from TERM_SERIES_ZOOM_HEIGHT because the tick
      picker derives its label-clearance floor from that height and the inset
      below (claunch-nw9ca.1). The detail chart is wider than the small one so
-     a range can be dragged precisely (gds6-zvwm). */
-  const w = zoom ? TERM_SERIES_DETAIL_WIDTH : 120, h = zoom ? TERM_SERIES_ZOOM_HEIGHT : 26;
+     a range can be dragged precisely (gds6-zvwm); its width is the dialog's
+     own when that is narrower, so the chart never spills into a horizontal
+     scrollbar (gds6-zvwm.3). */
+  const w = zoom ? (width > 0 ? width : TERM_SERIES_DETAIL_WIDTH) : 120,
+    h = zoom ? TERM_SERIES_ZOOM_HEIGHT : 26;
   const box = el("div", "term-series" + (zoom ? " zoom" : ""));
   const svg = document.createElementNS(NS, "svg");
   // setAttribute only: an SVG element's className is a read-only
@@ -10549,9 +10605,16 @@ function termSeriesChart(data, zoom, price) {
   if (zoom) {
     /* The height axis: a faint rule and its label at each round value below
        the top, except at the top itself, which the maximum's own rule and
-       label carry. */
+       label carry. The maximum's label sits just under the top rule, so a
+       tick whose own label would be drawn into that box is left out
+       altogether (not drawn with a label that would land on it) -- the tick
+       nearest the ceiling, which is where the two collided in gds6-zvwm.3. */
+    const maxBottom = TERM_SERIES_PLOT_INSET - 1 + TERM_SERIES_YMAX_LABEL_DROP;
+    const maxTop = maxBottom - TERM_SERIES_YMAX_LABEL_HEIGHT;
     for (const at of ticks) {
       if (at >= top) continue;
+      const labelY = termSeriesTickLabelY(top, at);
+      if (labelY > maxTop && labelY - TERM_SERIES_TICK_LABEL_HEIGHT < maxBottom) continue;
       const y = yAt(at);
       if (at > 0) {
         const tick = document.createElementNS(NS, "line");
@@ -10565,7 +10628,7 @@ function termSeriesChart(data, zoom, price) {
       const text = document.createElementNS(NS, "text");
       text.setAttribute("class", "term-series-ytick");
       text.setAttribute("x", "2");
-      text.setAttribute("y", String(termSeriesTickLabelY(top, at)));
+      text.setAttribute("y", String(labelY));
       text.textContent = termSeriesTick(at);
       svg.appendChild(text);
     }
@@ -10578,7 +10641,7 @@ function termSeriesChart(data, zoom, price) {
     const label = document.createElementNS(NS, "text");
     label.setAttribute("class", "term-series-ymax");
     label.setAttribute("x", "2");
-    label.setAttribute("y", String(yAt(top) + 10));
+    label.setAttribute("y", String(yAt(top) + TERM_SERIES_YMAX_LABEL_DROP));
     label.textContent = `${termSeriesTick(top)} max${fixed ? ", context window" : ""}`;
     svg.append(rule, label);
     for (const line of compact) {
@@ -10627,13 +10690,19 @@ function termSeriesChart(data, zoom, price) {
 }
 
 /* The overlay's chart and its one control: a `detail` button that opens the
-   grown chart. The chart never grows on a hover, and carries no hover
-   tooltip: the values are read in the modal, where the pointer is there to
-   drag (gds6-zvwm). The overlay is rebuilt every poll, so the button is
-   rebuilt with it; the modal it opens is not part of that repaint. */
+   grown chart. The button is not part of the chart's row -- style.css floats it
+   in the overlay's empty upper left and keeps a gutter for it there, so the
+   row under the numbers stays a chart (gds6-zvwm.3). The chart never grows on
+   a hover, and carries no hover tooltip: the values are read in the modal,
+   where the pointer is there to drag (gds6-zvwm). The overlay is rebuilt every
+   poll, so the button is rebuilt with it; the modal it opens is not part of
+   that repaint. A window with no request says so in place of the plot. */
 function termSeriesPanel(name, data, price) {
   const block = el("div", "term-series-block");
-  block.appendChild(termSeriesChart(data, false, price));
+  const points = data && Array.isArray(data.points) ? data.points : [];
+  block.appendChild(points.length
+    ? termSeriesChart(data, false, price)
+    : el("div", "term-series-empty", "no requests in the last 24 hours"));
   const button = el("button", "term-series-detail", "detail");
   button.type = "button";
   button.title = "open the context chart and drag to sum a range";
@@ -10679,10 +10748,11 @@ function termSeriesRangeText(range, price) {
     (range.grouped ? " (a grouped point carries its group's largest request)" : "");
 }
 
-/* The detail chart: the whole conversation, grown, with the range the user
-   drags on it summed under it. It reads `window=full` when it opens (the
-   request the hover view used to make) and repaints itself when that read
-   lands — termSeriesModalPaint is the hook termSeriesRead calls. */
+/* The detail chart: the last 24 hours of the conversation, grown, with the
+   range the user drags on it summed under it. It reads `window=full` and cuts
+   the window in the page, as the overlay's chart does, and repaints itself
+   when that read lands — termSeriesModalPaint is the hook termSeriesRead
+   calls. It is drawn at the dialog's own width (gds6-zvwm.3). */
 function openTermSeriesDetail(name, price) {
   const panel = el("div", "term-series-modal");
   const holder = el("div", "term-series-modal-chart");
@@ -10697,6 +10767,16 @@ function openTermSeriesDetail(name, price) {
   let data = null;
   let svg = null;
   let pts = null;
+  /* The width the chart is drawn at: the dialog's own when it is narrower
+     than the detail width, so the plot never spills into a horizontal
+     scrollbar (gds6-zvwm.3). Before the dialog is in the page the holder has
+     no width, and the detail width stands; the first frame repaints with the
+     measured one. */
+  let plotWidth = TERM_SERIES_DETAIL_WIDTH;
+  const detailWidth = () => {
+    const w = holder.clientWidth;
+    return w > 0 ? Math.min(TERM_SERIES_DETAIL_WIDTH, Math.max(120, w)) : TERM_SERIES_DETAIL_WIDTH;
+  };
 
   const picked = () => {
     const live = termSeriesDrag || termSeriesSelection;
@@ -10722,8 +10802,8 @@ function openTermSeriesDetail(name, price) {
       const step = range.lo / (pts.length - 1);
       const rect = document.createElementNS(TERM_SERIES_NS, "rect");
       rect.setAttribute("class", "term-series-selection");
-      rect.setAttribute("x", (step * TERM_SERIES_DETAIL_WIDTH).toFixed(1));
-      rect.setAttribute("width", (((range.hi - range.lo) / (pts.length - 1)) * TERM_SERIES_DETAIL_WIDTH).toFixed(1));
+      rect.setAttribute("x", (step * plotWidth).toFixed(1));
+      rect.setAttribute("width", (((range.hi - range.lo) / (pts.length - 1)) * plotWidth).toFixed(1));
       rect.setAttribute("y", "0");
       rect.setAttribute("height", String(TERM_SERIES_ZOOM_HEIGHT));
       svg.appendChild(rect);
@@ -10771,16 +10851,26 @@ function openTermSeriesDetail(name, price) {
   };
 
   const paint = () => {
-    data = termSeriesRead(name, "full") || termSeriesRead(name, "cap");
-    if (!data || !Array.isArray(data.points) || !data.points.length) {
+    /* The same 24-hour window the overlay draws, and the same source: `full`
+       with the window cut in the page (gds6-zvwm.3). */
+    data = termSeriesWindow(termSeriesRead(name, "full"));
+    if (!data) {
       holder.replaceChildren(el("div", "term-series-empty", "reading the series…"));
       svg = null;
       pts = null;
       paintSelection();
       return;
     }
+    if (!Array.isArray(data.points) || !data.points.length) {
+      holder.replaceChildren(el("div", "term-series-empty", "no requests in the last 24 hours"));
+      svg = null;
+      pts = null;
+      paintSelection();
+      return;
+    }
     pts = data.points;
-    const chart = termSeriesChart(data, true, price);
+    plotWidth = detailWidth();
+    const chart = termSeriesChart(data, true, price, plotWidth);
     holder.replaceChildren(chart);
     svg = chart.firstChild;
     attachDrag();
@@ -10794,9 +10884,16 @@ function openTermSeriesDetail(name, price) {
   });
   termSeriesModalPaint = paint;
   paint();
+  /* The first paint ran before the dialog was in the page, where the holder
+     has no width; one more on the next frame draws at the dialog's own width.
+     The drag hint lives in the summary under the chart, so the body keeps to
+     what the chart is (gds6-zvwm.3: it said the hint twice). */
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => { if (termSeriesModalPaint === paint) paint(); });
+  }
   Promise.resolve(showModal({
     title: `Context chart — ${name}`,
-    body: "The context size of each request, in request order. Drag across the chart to sum a range.",
+    body: "The context size of each request over the last 24 hours, in request order.",
     controls: panel,
     actions: [{ label: "close", value: null }],
   })).then(() => {
@@ -11029,7 +11126,7 @@ function renderTermTps() {
        Guarded like the other live-view helpers: the node harnesses slice
        this function alone. */
     const seriesData = parts && typeof termSeriesData === "function"
-      ? termSeriesData(currentName, "cap") : null;
+      ? termSeriesData(currentName) : null;
     /* The rates to price the charted requests at, from the session's model
        and provider (claunch-i6xl2). Recomputed every pass: the table is read
        once and can change under Settings → Model prices, and the key below
