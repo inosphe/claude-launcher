@@ -19049,15 +19049,34 @@ function syncSpawnProfileRow(f, parent) {
   const label = parent
     ? `(inherit the parent's profile${parent.profile ? `: ${parent.profile}` : ""})`
     : "";
+  if (parent) {
+    // What the inherit entry stands for, kept on the row: the tab that drops
+    // the parent has no parent to read it from, and it is the answer the row
+    // is currently holding (see the branch below).
+    sel._inheritProfile = parent.profile || "";
+  }
   if (parent && at >= 0) {
     sel.options[at].textContent = label;
   } else if (parent) {
     sel.insertBefore(new Option(label, ""), sel.options[0] || null);
     sel.value = "";
   } else if (at >= 0) {
+    // The row is on the inherit entry when its value is "". Read that BEFORE
+    // the removal: a <select> whose selected option goes away selects the
+    // first one itself, so afterwards the row always looks answered.
+    const wasInherit = !sel.value;
     sel.remove(at);
-    if (!sel.value) {
-      const first = [...sel.options].find((o) => !o.disabled);
+    if (wasInherit) {
+      // It has to name a profile of its own now, and it names X -- the one
+      // the inherit entry stood for. The row's answer does not change
+      // because the tab did, and the harness row below follows X as it did
+      // on the child tab. Taking the list's first entry instead made a
+      // parent on `nc` become `codex` (and its harness with it): a profile
+      // the person never picked, in a list sorted by name.
+      const held = baseProfileName(sel._inheritProfile || "");
+      const kept = held
+        && [...sel.options].find((o) => o.value === held && !o.disabled);
+      const first = kept || [...sel.options].find((o) => !o.disabled);
       sel.value = first ? first.value : "";
     }
   }
