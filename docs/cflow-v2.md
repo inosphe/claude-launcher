@@ -2395,6 +2395,68 @@ gates:
   부모 위임의 범위 밖이라는 경계가 모두 그대로다. 게이트가 선언을 갖지 않으면 지금과
   똑같이 사람만 답한다.
 
+#### 부모의 ask 직접 답: `flow_approve`와 카드 유지 (claunch-rbn72)
+
+앞의 세 절은 부모의 문을 세 곳에 놓았다 — `flow_select`(선택지 게이트),
+`flow_move`(이동·보고 요청), `flow_answer`(`from`에 `{role: parent}`를 선언한 ask).
+`call: ask-user`로 열리는 질문 중 `from`을 선언하지 않은 것 — `improv-worker-v2`의
+`end-decision`·`release-decision`이 그랬다 — 은 그 셋 중 어디에도 해당하지 않아
+`resolution: human`으로 곧바로 내려갔고, 부모에게는 문이 없었다. `claunch-7vf2z`가
+yaml 산문에 적은 「부모가 `flow_select`로 고른다」는 ask에 `choose` 인스턴스가
+없으므로 성립하지 않는 약속이었다.
+
+`runtime.approve`가 `caller: parent`를 받는다. 그러면 사람의 ask 게이트에 놓인 세
+문(`select`·`resolve_move`·`approve`)이 같은 손을 받는다.
+
+| 주체 | 경로 | 결과 |
+|---|---|---|
+| 사람 | `claunch cflow2 approve <instance> --option <선택지>`, 웹 UI | 지금과 같다 |
+| 부모 | MCP `flow_approve(node?, option, scope=<자식 런>)` | 저널 `ask_answered`의 `channel: parent`, `by: <부모 세션>` |
+| 부모 | `flow_answer`(그 ask가 `asked`로 라우팅된 경우) | 지금과 같다(`channel: parent`) |
+| 드라이버·형제 | 어느 문이든 | 거절: `may not answer this run's ask` |
+
+- **누가 부모인가**: `gate_authority`(`runtime.py`) 하나가 정한다. `driver_parent`에
+  기록된 세션만 통과하고, 드라이버와 형제는 거절한다. 부모가 없는 런에서 그 호출은
+  거절되고 질문은 사람 몫으로 남는다. 이 문은 정의의 선언과 무관하게 열려 있다 —
+  `from`을 선언하지 않은 ask도 부모가 답할 수 있다(사람이 방치한 질문을 부모가
+  회수하는 것이 이 변경의 목적이다, thread th-2b312a).
+- **허용 목록**: `delegate.allow`는 이 문에도 걸린다. 목록 밖 선택은 적용되지 않고
+  저널 `ask_delegated_refused`(`channel: parent`)로 남은 뒤 호출자에게
+  `FlowError`로 거절된다 — 질문은 그대로 사람에게 남는다(`resolution`이 바뀌지
+  않는다). `flow_answer`처럼 그 답을 추상으로 기록해 질문을 다음 후보로 넘기지
+  않는다: `approve`가 닿는 그룹은 사람 하나뿐이라 넘길 곳이 없기 때문이다.
+  이 거절은 `_mutate`가 저장을 마친 뒤에 던진다(안에서 던지면 저널 항목이 함께
+  롤백되어 거절 기록이 사라진다).
+- **기한**: `approve`는 기한을 스스로 두지 않는다. 바깥 `timeout` 노드
+  (`end-deadline`, 300초)가 창을 닫는 자리이고, 그 뒤에는 지금까지대로 `else` 갈래가
+  돈다. 질문이 `otherwise: self`로 내려온 경우의 `flow_approve`는 지금과 같다.
+- **사람의 카드는 유지된다**: 부모가 쥔 ask(`resolution: asked`)도
+  `daemon/cflow2_web.py`의 `owed`(`_owed_by_person`)와 `answers`(`_rail_answers`)에
+  실린다. 그 항목은 `held_by_parent: true`를 싣고, 부모가 답하면 사라진다. 이
+  판정은 런 상태만 읽는다(`runtime.parent_asked`) — 메시 명부를 보지 않으므로
+  데몬 없이도 선다.
+  - 이 보완이 없으면 부모에게 라우팅된 ask는 어느 목록에도 서지 않는다: `asked`는
+    `waiting_approval`을 세우지 않고(`_sync_waiting`은 `RES_HUMAN`만 올린다), 레일의
+    `owed`·`answers`도 `RES_HUMAN`만 보기 때문이다. 기한이 없는 질문이면 사람은
+    그 질문의 존재를 영영 모른다.
+  - 사람과 부모가 동시에 답하는 경우는 `RunStore.lock`이 직렬화한다. 두 번째 답은
+    `no choice is active right now`(또는 이미 닫힌 ask)로 거절되고, 적용은 한 번만
+    일어난다. 어느 쪽이 이기든 저널에는 그 손이 남는다.
+- **정의 쪽 선언**: `improv-worker-v2`의 `end-decision`·`release-decision`이
+  `from: [{role: parent}]`와 `delegate: {allow: [end, new-task]}`를 선언한다. 이
+  선언이 없어도 부모의 `flow_approve`는 열려 있다 — 문은 위계이지 선언이 아니다.
+  선언이 더하는 것은 라우팅된 길이다: 질문이 부모 터미널에 타이핑되고
+  `flow_answer`로도 답할 수 있으며, 부모가 쥐고 있는 동안 레일 카드가 그 사실을
+  표시한다. 선언이 없으면 질문은 곧바로 `resolution: human`으로 서고 부모는
+  `flow_approve` 한 문으로만 답한다.
+- **부모가 없는 런**: `from`이 부모뿐인 ask는 열리는 순간 사람에게 내려간다
+  (`_open_ask`의 `_ask_routable`). 라우팅 패스가 채울 수 없는 그룹을 기다리며
+  `resolution: routing`에 서면 그 ask는 `waiting_approval`이 아니라 사람의 카드가
+  서지 않으므로, 건너뛴 그룹을 `skipped`에 남기고 바로 `human`이 된다 — 선언이
+  없던 때와 같은 상태다. `_gate_routable`이 라우팅된 게이트에 대해 같은 판정을 한다.
+  `hold`·`self-improve`·`auto-release`는 사람 몫으로 남는다 — 보류·회고·정리는
+  보존 기간과 개선 범위에 관한 결정이다.
+
 ### 2.12 동적 호출: `calls`와 `flow_call` (claunch-z17c9)
 
 `call:`(2.2, 2.3)은 컴파일 시점에 프로시저를 호출 지점에 펼친다. 호출 여부·시점·
@@ -3084,7 +3146,7 @@ v1 툴과 이름이 겹치지 않도록 `flow_` 접두어를 쓴다.
 | `flow_call` | 활성 작업이 `calls`에 선언한 프로시저를 중첩 런으로 호출(`procedure`, `node`, `with`). 끝나면 같은 작업이 `call_result`와 함께 다시 활성이 된다(2.12) |
 | `flow_delegate` | 위임 노드의 브리프 조회와 결과 제출(`delegation`, `outcome`, `value`, `receipt_path`, `scope`, `cwd`) |
 | `flow_rule` | 규칙의 `text`·`why` 조회 |
-| `flow_approve` | `self` 단계로 넘어간 자기 런의 ask에 답함(`node`, `option`, `decline`, `reason`). 다른 단계에서는 거절 |
+| `flow_approve` | `self` 단계로 넘어간 자기 런의 ask에 답함(`node`, `option`, `decline`, `reason`). 다른 단계에서는 거절. 부모 세션은 자식 런을 `scope`로 지목해 그 런의 사람 ask에 답한다 — 허용 목록은 그대로 걸리고, 저널에 `channel: parent`로 남는다(claunch-rbn72, 2.11) |
 | `flow_extend` | 자기 런의 `loop_limit`을 한 회차 연다(`node`, `reason`). 반복이 `self_answer`를 선언했고 그 명령이 exit 0일 때만 — 0이 아니면 상한은 그대로 서고 사람만 답한다(4.2). 남의 런은 열 수 없다 |
 | `flow_answer` | 다른 세션의 런이 라우팅한 ask에 응답자로서 답함(`ask_id`, `decision`, `reason`). 응답자의 도구 목록에는 v1 `answer`도 함께 있으므로 계열은 id가 정한다: `ask2-…`는 이 도구가, `ask-…`는 v1 게이트가 받는다 — 어느 도구로 불러도 그 ask를 받은 세션만 답할 수 있다(claunch-c3vq4) |
 | `flow_asks` | 이 세션의 답을 기다리는 ask 목록 |

@@ -188,12 +188,15 @@ TOOLS = [
             "end 'new-task'/hold decision and its 'move to round' request are "
             "yours to answer here instead of waiting for the user. Answer a "
             "choice with flow_select(scope=<child run>), a request with "
-            "flow_move(scope=<child run>, decision approve|deny). Asks whose "
-            "resolution is 'human' are listed for information: those are a "
-            "person's, not the parent's. A child that is held counts as live: "
-            "hold stops its program, its run and its question stay open, and "
-            "your answer wakes it. A child with no live parent-answerable gate "
-            "does not appear."
+            "flow_move(scope=<child run>, decision approve|deny), and an ask "
+            "(end-decision, release-decision) with flow_approve(node, option, "
+            "scope=<child run>). An ask whose delegate.allow does not name the "
+            "option you pick is refused and stays with the person. A loop or "
+            "visit limit is a person's ('claunch cflow2 extend'); it is listed "
+            "so you know why the child is stuck. A child that is held counts as "
+            "live: hold stops its program, its run and its question stay open, "
+            "and your answer wakes it. A child with no live parent-answerable "
+            "gate does not appear."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -326,10 +329,14 @@ TOOLS = [
             "Answer an ask of your own run (flow_status 'asks') that fell through to "
             "'otherwise: self' -- every candidate group was tried and nobody could "
             "answer, and the workflow leaves the decision to you. Refused for any other "
-            "ask: those are answered by the responders they were routed to or by a "
-            "person ('claunch cflow2 approve'). For an approval give nothing (enter "
-            "the task) or decline=true (the task finishes with its on_decline "
-            "outcome); for an ask with options give 'option'. Say why in 'reason'."
+            "ask of your own run: those are answered by the responders they were routed "
+            "to or by a person ('claunch cflow2 approve'). As a child run's parent you "
+            "may also answer with scope=<child run> -- the same hand flow_select and "
+            "flow_move give -- when the ask is a person's (end-decision, "
+            "release-decision): an option outside the ask's delegate.allow is refused "
+            "there and goes nowhere. For an approval give nothing (enter the task) or "
+            "decline=true (the task finishes with its on_decline outcome); for an ask "
+            "with options give 'option'. Say why in 'reason'."
         ),
         "inputSchema": {
             "type": "object",
@@ -716,8 +723,11 @@ def _child_gates(session: str) -> Dict[str, Any]:
     return {"session": session or None, "children": children,
             "note": ("answer a choice with flow_select(node, option, reason, scope=<child>), "
                      "a move/report request with flow_move(decision approve|deny, "
-                     "scope=<child>, reason=...). An ask whose resolution is 'human' and a "
-                     "loop or visit limit are a person's: tell the user, no tool takes them")}
+                     "scope=<child>, reason=...), and an ask (end-decision, "
+                     "release-decision) with flow_approve(node, option, scope=<child>, "
+                     "reason=...). An option outside the ask's delegate.allow is refused "
+                     "and stays with the person. A loop or visit limit is a person's: "
+                     "tell the user, no tool takes it")}
 
 
 def _route(cwd: str, scope: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -967,12 +977,26 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
                                        args.get("receipt_path"), cwd=cwd, scope=scope,
                                        session=session, via=runtime.VIA_MCP)
     if name == "flow_approve":
-        cwd, scope = _where(args)
+        cwd, scope, authority = _where_gate(args)
+        parent = authority == runtime.CALLER_PARENT
         option = str(args.get("option") or "").strip() or None
-        return runtime.approve(
+        out = runtime.approve(
             str(args.get("node") or "").strip() or None, decision=option,
             decline=bool(args.get("decline")), reason=args.get("reason"),
-            caller=runtime.CALLER_AGENT, cwd=cwd, scope=scope)
+            caller=runtime.CALLER_PARENT if parent else runtime.CALLER_AGENT,
+            by=session if parent else None, cwd=cwd, scope=scope)
+        if parent and (out.get("answered") or {}).get("decision"):
+            from . import asks as asks_mod
+
+            answered = out.get("answered") or {}
+            # The ask id index is how a responder finds a question by id
+            # alone; this answer closes it, so the entry goes (`asks.
+            # human_approve` drops the same one for a person's answer).
+            if answered.get("ask"):
+                asks_mod._index_drop(str(answered["ask"]))
+            _wake_driver(cwd, scope, PARENT_PICKED.format(
+                parent=session or "its parent", what=str(answered.get("decision"))))
+        return out
     if name == "flow_extend":
         cwd, scope, authority = _where_gate(args)
         if authority != runtime.CALLER_AGENT:
