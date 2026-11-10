@@ -684,7 +684,7 @@ def _child_gates(session: str) -> Dict[str, Any]:
             continue
         choices = []
         for c in payload.get("choices") or []:
-            if (c.get("chooser") or ir.CHOOSER_AGENT) != ir.CHOOSER_USER:
+            if ir.CHOOSER_USER not in set(c.get("choosers") or [c.get("chooser")]):
                 continue
             unavailable = {str(u) for u in c.get("unavailable") or []}
             choices.append({

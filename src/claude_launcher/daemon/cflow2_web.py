@@ -507,7 +507,8 @@ def node_view(node: ir.Node, prompts: bool = False) -> dict:
             if node.get(key) is not None:
                 out[key] = node.get(key)
     elif t == ir.T_CHOOSE:
-        out["chooser"] = node.get("chooser") or ir.CHOOSER_AGENT
+        out["chooser"] = ir.chooser_name(node)
+        out["choosers"] = sorted(ir.chooser_set(node))
         out["options"] = [o.get("name") for o in node.get("options") or []]
     elif t in (ir.T_PAR, ir.T_GROUP):
         out["settle"] = node.get("settle")
@@ -971,7 +972,7 @@ def _owed_by_person(state: dict, chart, inst: Optional[dict] = None) -> tuple:
             node = chart.node(rec.get("node"))
         except Exception:  # noqa: BLE001
             continue
-        if (node.get("chooser") or ir.CHOOSER_AGENT) == ir.CHOOSER_USER:
+        if ir.CHOOSER_USER in ir.chooser_set(node):
             label = node.get("title") or node.label or node.id
             if runtime.optional_choice(inst, chart, iid):
                 optional.append(f"optional: {label}")
@@ -1379,7 +1380,7 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
                    "plan panel and the round goes on"),
         })
     for c in payload.get("choices") or []:
-        if c.get("chooser") != ir.CHOOSER_USER:
+        if ir.CHOOSER_USER not in set(c.get("choosers") or [c.get("chooser")]):
             continue
         out.append({
             "kind": "choose", "instance": c.get("instance"),

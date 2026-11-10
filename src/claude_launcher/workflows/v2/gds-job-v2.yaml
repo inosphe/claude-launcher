@@ -183,7 +183,9 @@ body:
                                   ask:
                                     id: budget-extend
                                     choose:
-                                      chooser: user
+                                      # 예산 연장·종료는 부모가 판단할 수 있다(부모 대행,
+                                      # claunch-rbn72.3). 사람은 언제나 답할 수 있다.
+                                      chooser: [user, parent]
                                       prompt: |
                                         제출 한도를 모두 써서 잡이 실패했다. 제출 예산을 늘리면 gds6 서버가
                                         한도를 올리고 에이전트에게 재개 지시를 보낸다. 1800초 안에 고르지

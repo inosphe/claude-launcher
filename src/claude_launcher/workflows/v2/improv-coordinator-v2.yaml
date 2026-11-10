@@ -414,7 +414,8 @@ body:
             - coordinate
             - id: stop-intake
               choose:
-                chooser: user
+                # 접수 종료는 부모(리더)가 대신 판단할 수 있다(claunch-rbn72.3).
+                chooser: [user, parent]
                 prompt: |
                   사용자의 접수 종료 요청을 확인한다. 현재 일감은 jobs 목록에서 확인한다.
                   1. 종료 준비: 새 접수를 멈추고 진행 중인 일감의 완료·승인된 보류를 기다린다.

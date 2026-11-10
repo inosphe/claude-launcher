@@ -1550,15 +1550,59 @@ def _b_cond(ctx, sc, node, value, m, line):
         raise ctx.err(sc.file, line, "cond needs at least one arm")
 
 
+def _choose_chooser(ctx, file: str, raw: Any, line: int) -> Any:
+    """``choose.chooser`` validated and kept in the spelling the definition
+    used: a name, or the sorted list of names (``[user, parent]``).
+
+    The list spelling is what claunch-rbn72.3 added: a gate both a person and
+    the driving session's parent may take had no way to say so, and the
+    parent's door was the engine's implicit habit on every ``chooser: user``.
+    ``[user]`` and ``[user, parent]`` mean the same thing today (``user``
+    carries the parent door -- :func:`ir.chooser_set`), so the list is
+    documentation for a reader; ``[agent, parent]`` is refused because a gate
+    the driver takes is not a gate at all, and ``[agent, user]`` because the
+    two are different kinds of door (the run page shows a person's choice and
+    never asks the driver for it).
+
+    Duplicates are dropped and the names sorted, so two definitions that say
+    the same thing store the same value and a chart diff shows only real
+    changes."""
+    if raw is None:
+        return ir.CHOOSER_AGENT
+    names = raw if isinstance(raw, (list, tuple)) else [raw]
+    parts: List[str] = []
+    for name in names:
+        if not isinstance(name, str):
+            raise ctx.err(file, line, "choose.chooser must be a name or a list of names "
+                                      f"({', '.join(ir.CHOOSER_PARTS)})")
+        part = name.strip().lower()
+        if part not in ir.CHOOSER_PARTS:
+            raise ctx.err(file, line, f"choose.chooser must name one of "
+                                      f"{', '.join(ir.CHOOSER_PARTS)} (got {name!r})")
+        if part not in parts:
+            parts.append(part)
+    if not parts:
+        raise ctx.err(file, line, f"choose.chooser is empty; name one of "
+                                  f"{', '.join(ir.CHOOSER_PARTS)}")
+    if len(parts) > 1 and ir.CHOOSER_AGENT in parts:
+        raise ctx.err(file, line, "choose.chooser: agent cannot be combined with another "
+                                  "answerer -- a choice the driver takes is not a gate")
+    if isinstance(raw, (list, tuple)):
+        # A list stays a list, even one member long: ``[user]`` is the person
+        # alone and the scalar ``user`` is the person *and* the parent
+        # (ir.chooser_set), so collapsing ``[user]`` to ``user`` would open a
+        # door the definition just closed.
+        return sorted(parts)
+    return parts[0]
+
+
 def _b_choose(ctx, sc, node, value, m, line):
     node.type = ir.T_CHOOSE
     spec = _need_map(ctx, sc.file, value, "choose", line)
     _check_keys(ctx, sc.file, spec, ("prompt", "chooser", "require_reason", "options",
                                      "from", "otherwise", "timeout", "delegate",
                                      "criteria", "quiet"), "choose")
-    chooser = spec.get("chooser", ir.CHOOSER_AGENT)
-    if chooser not in ir.CHOOSERS:
-        raise ctx.err(sc.file, line, f"choose.chooser must be one of {', '.join(ir.CHOOSERS)}")
+    chooser = _choose_chooser(ctx, sc.file, spec.get("chooser"), line)
     rr = spec.get("require_reason", False)
     if not isinstance(rr, bool):
         raise ctx.err(sc.file, line, "choose.require_reason must be true or false")
@@ -1574,7 +1618,8 @@ def _b_choose(ctx, sc, node, value, m, line):
     quiet = spec.get("quiet", False)
     if not isinstance(quiet, bool):
         raise ctx.err(sc.file, line, "choose.quiet must be true or false")
-    if quiet and chooser != ir.CHOOSER_AGENT:
+    parts = ir.chooser_set({"chooser": chooser})
+    if quiet and parts != {ir.CHOOSER_AGENT}:
         raise ctx.err(sc.file, line, "choose.quiet keeps an agent's choice from waking its "
                                      "driver; it needs chooser: agent")
     node.props = {"prompt": prompt, "chooser": chooser, "require_reason": rr,
@@ -1596,7 +1641,7 @@ def _b_choose(ctx, sc, node, value, m, line):
                  if opt.get("when") is not None else None)
         interval = None
         if opt.get("interval") is not None:
-            if chooser != ir.CHOOSER_AGENT:
+            if parts != {ir.CHOOSER_AGENT}:
                 raise ctx.err(sc.file, oline, f"choose option {name!r}: interval paces the "
                                               f"agent's choice; it needs chooser: agent")
             interval = _number(ctx, sc.file, opt["interval"], f"choose option {name!r} interval",
@@ -1691,9 +1736,10 @@ def _choose_gate(ctx, sc, spec: Dict[str, Any], options: List[Dict[str, Any]],
     declared = [k for k in GATE_KEYS if spec.get(k) is not None]
     if not declared:
         return {}
-    if chooser != ir.CHOOSER_USER:
+    parts = ir.chooser_set({"chooser": chooser})
+    if not (parts & {ir.CHOOSER_USER, ir.CHOOSER_PARENT}):
         raise ctx.err(sc.file, line, f"choose: {', '.join(declared)} delegates a person's gate; "
-                                     f"it needs chooser: user")
+                                     f"it needs chooser: user (or [user, parent])")
     from ..cflow import model as v1
 
     what = "choose"

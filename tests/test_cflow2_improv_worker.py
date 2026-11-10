@@ -1053,9 +1053,21 @@ def _asked(chart, wrapper):
 USER_CHOOSE_ALLOWED = frozenset({"test-skip-gate"})
 
 
+def _is_persons_choose(node):
+    """Whether a ``choose`` is a person's, however its chooser is spelled.
+
+    Read through ``ir.chooser_set``: the spelling may be the scalar ``user``
+    or the list ``[user, parent]`` (claunch-rbn72.3), and a raw string
+    comparison would read the list as "not a person's gate" and let an
+    unlisted one through."""
+    from claude_launcher.cflow2 import ir
+
+    return node.type == "choose" and ir.CHOOSER_USER in ir.chooser_set(node)
+
+
 def _unlisted_user_chooses(chart):
     return [n.label or n.id for n in chart.nodes.values()
-            if n.type == "choose" and n.get("chooser") == "user"
+            if _is_persons_choose(n)
             and (n.label or n.id) not in USER_CHOOSE_ALLOWED]
 
 
@@ -1063,8 +1075,8 @@ def test_no_user_choose_is_left():
     chart = _chart()
     assert _unlisted_user_chooses(chart) == []
     # the allowed one is really there (a rename must update the list)
-    assert [n.label for n in chart.nodes.values()
-            if n.type == "choose" and n.get("chooser") == "user"] == ["test-skip-gate"]
+    assert [n.label for n in chart.nodes.values() if _is_persons_choose(n)] == [
+        "test-skip-gate"]
 
 
 def test_a_user_choose_outside_the_allowed_list_is_still_refused():
@@ -3842,7 +3854,9 @@ def test_the_skip_gate_races_the_tests_loop():
     sends to test-skipped."""
     chart = _chart()
     gate = _skip_gate(chart)
-    assert gate.type == "choose" and gate.get("chooser") == "user"
+    from claude_launcher.cflow2 import ir
+
+    assert gate.type == "choose" and ir.CHOOSER_USER in ir.chooser_set(gate)
     assert gate.get("require_reason") is True
     race = chart.node(gate.parent)
     assert race.type == "par" and race.get("settle") == "race"

@@ -1117,7 +1117,9 @@ class Cflow2Clock:
         key = (cwd, scope)
         ready = set()
         for choice in payload.get("choices") or []:
-            if choice.get("chooser") != ir.CHOOSER_AGENT or choice.get("held"):
+            if ir.CHOOSER_AGENT not in set(choice.get("choosers")
+                                          or [choice.get("chooser")]) \
+                    or choice.get("held"):
                 continue
             iid = str(choice.get("instance") or choice.get("id") or "")
             for opt in choice.get("options") or []:
@@ -1712,8 +1714,8 @@ def _driver_choice(choice: Dict[str, Any]) -> bool:
     for a window, and not ``quiet`` -- a quiet choice (gds-job-v2's give-up,
     claunch-cb3kh) is a door the driver may take on its own; nothing is
     typed into its session for it."""
-    return (choice.get("chooser") == ir.CHOOSER_AGENT and not choice.get("held")
-            and not choice.get("quiet"))
+    return (ir.CHOOSER_AGENT in set(choice.get("choosers") or [choice.get("chooser")])
+            and not choice.get("held") and not choice.get("quiet"))
 
 
 def _waits_on_driver(payload: Dict[str, Any]) -> bool:

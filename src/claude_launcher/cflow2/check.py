@@ -774,7 +774,7 @@ def check(chart: ir.Chart) -> List[Finding]:
                                    t.id))
     out.extend(_question_checks(chart, tasks))
     for n in nodes:
-        if n.type == ir.T_CHOOSE and n.get("chooser") == ir.CHOOSER_USER:
+        if n.type == ir.T_CHOOSE and ir.CHOOSER_USER in ir.chooser_set(n):
             remote = _delegated_by(chart, n)
             if remote:
                 out.append(Finding(ERROR, "delegated-user-gate",
