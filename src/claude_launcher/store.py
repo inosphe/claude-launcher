@@ -664,6 +664,14 @@ DAEMON_DEFAULTS = {
     "beads_auto_issue": True,
     "beads_winddown": True,
     "beads_winddown_grace": 120.0,
+    # How long a browser login to the web UI lasts (daemon/api.py
+    # ``h_auth_session``): days as a number, and 0 or less means the login
+    # never expires (a browser-session cookie, which is what the daemon
+    # always did). The cookie carries the same lifetime as Max-Age, and the
+    # daemon enforces it on every request, so a daemon that outlives a week
+    # stops honouring a login it handed out a week ago. Read LIVE at each
+    # login and each request -- the Settings page edits it.
+    "web_login_lifetime_days": 0.0,
     # Thread pools behind asyncio.to_thread (daemon/pools.py, claunch-d18v8):
     # the loop's default executor takes work a request is waiting on, a second
     # pool takes clocks, sweeps and scans. 0 derives the size from the core

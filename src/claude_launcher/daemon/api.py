@@ -15,6 +15,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -125,6 +126,7 @@ from . import gate_registry
 from . import ws as ws_mod
 from . import shadow as shadow_mod
 from . import session_opening
+from . import login_sessions
 
 #: Prefix of the login cookie. The full name carries a digest of this
 #: daemon's token (``cookie_name``): browsers scope cookies by host, not by
@@ -145,6 +147,18 @@ def cookie_name(token: str) -> str:
     """
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
     return f"{COOKIE_PREFIX}_{digest}"
+
+
+def login_policy() -> dict:
+    """How long a login lasts right now (``daemon.web_login_lifetime_days``).
+
+    ``days`` 0 means a login never expires; ``max_age`` is the cookie's
+    ``Max-Age`` in seconds, or ``None`` for the browser-session cookie the
+    daemon has always sent. The login screen and the Settings card read the
+    same answer from ``/api/health``, which needs no credential -- a browser
+    that is about to log in has none.
+    """
+    return login_sessions.policy()
 
 _STATIC_DIR = Path(__file__).resolve().parent.parent / "web" / "static"
 
@@ -465,7 +479,7 @@ def _foreign_origin(request: web.Request) -> Optional[str]:
     return None
 
 
-def build_auth_middleware(token: str, cookie_sessions: set):
+def build_auth_middleware(token: str, cookie_sessions):
     cookie_key = cookie_name(token)
 
     @web.middleware
@@ -482,6 +496,10 @@ def build_auth_middleware(token: str, cookie_sessions: set):
             return await handler(request)
         cookie = request.cookies.get(cookie_key)
         if cookie and cookie in cookie_sessions:
+            # ``in`` is the lifetime check too (daemon/login_sessions.py): a
+            # cookie older than daemon.web_login_lifetime_days answers False
+            # here and drops into the refusal below like one this daemon
+            # never minted.
             # The browser attached the cookie; whether the dashboard sent the
             # request is a separate question. Under /vscode/ only what can
             # change something is asked: the editor's webviews load their
@@ -556,7 +574,7 @@ def build_app(
     goto_timeout: float = goto_gate.GATE_TIMEOUT,
     shared_read_max_age: float = 0.0,
 ) -> web.Application:
-    cookie_sessions: set = set()
+    cookie_sessions = login_sessions.LoginSessions()
     # Identifies this daemon *process*, and is handed out by /api/health (which
     # needs no auth), /api/daemon and every terminal socket's init frame. A
     # value a client has not seen before means the daemon it was talking to is
@@ -1078,6 +1096,11 @@ def build_app(
     r.add_get("/api/test-output-dir", h_test_output_dir)
     r.add_get("/api/delegate-setting", h_delegate_setting_get)
     r.add_put("/api/delegate-setting", h_delegate_setting_set)
+    # How long a browser login lasts (daemon/web_login_lifetime_days,
+    # claunch-vagw7). Read live; the login screen reads the same answer from
+    # /api/health, which needs no credential.
+    r.add_get("/api/login-lifetime", h_login_lifetime_get)
+    r.add_put("/api/login-lifetime", h_login_lifetime_set)
     r.add_get("/api/sweep-batch-setting", h_sweep_batch_setting_get)
     r.add_put("/api/sweep-batch-setting", h_sweep_batch_setting_set)
     # How many key switches one session may spend per usage-limit fault
@@ -1784,6 +1807,11 @@ async def h_health(request: web.Request) -> web.Response:
             # is serving" and "this daemon is done booting" are different
             # sentences, and a client that needs the second reads this.
             "boot": boot_status(request.app),
+            # How long a login minted now would last (claunch-vagw7). It is
+            # here rather than behind auth because the login screen is what
+            # shows it, and a browser that has not logged in yet holds no
+            # credential to read anything else with.
+            "login": login_policy(),
         },
         status=503 if stopping else 200,
     )
@@ -1796,10 +1824,17 @@ async def h_auth_session(request: web.Request) -> web.Response:
         return json_error(401, "bad token")
     session_id = secrets.token_urlsafe(32)
     request.app["cookie_sessions"].add(session_id)
-    resp = json_response({"ok": True})
+    # How long this login lasts is daemon.web_login_lifetime_days, read LIVE
+    # so the Settings page applies from the next login. 0 (the default) keeps
+    # the browser-session cookie this route always sent -- no Max-Age -- and
+    # the same answer rides on /api/health for the login screen to show
+    # before anyone has logged in (claunch-vagw7).
+    policy = login_policy()
+    resp = json_response({"ok": True, "login": policy})
     resp.set_cookie(
         request.app["cookie_name"], session_id,
         httponly=True, samesite="Strict", path="/",
+        **({"max_age": policy["max_age"]} if policy["max_age"] else {}),
     )
     return resp
 
@@ -5519,6 +5554,73 @@ async def h_delegate_setting_set(request: web.Request) -> web.Response:
         for field, value in writes.items():
             store.set_daemon_field(f"delegate_{field}", value)
         return json_response(_delegate_setting_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+#: The login lifetimes the Settings page offers, in days. 0 = never expires.
+LOGIN_LIFETIME_CHOICES = (0.0, 1.0, 7.0, 30.0, 90.0)
+
+
+def _login_lifetime_state() -> dict:
+    """``daemon.web_login_lifetime_days`` as saved, its built-in default, and
+    the choices the card offers (``choices`` carries the same 0 = no expiry
+    spelling, so the page never invents one of its own)."""
+    cfg = store.daemon_config()
+    days = login_sessions.lifetime_days(cfg)
+    return {
+        "days": days,
+        "default": store.DAEMON_DEFAULTS[login_sessions.LIFETIME_KEY],
+        "choices": list(LOGIN_LIFETIME_CHOICES),
+        "policy": login_sessions.policy(cfg),
+        "setting": login_sessions.LIFETIME_KEY,
+    }
+
+
+async def h_login_lifetime_get(request: web.Request) -> web.Response:
+    """How long a browser login lasts, for the Settings card
+    (claunch-vagw7). Read LIVE by the daemon at every login and every
+    request, so a saved value applies without a restart."""
+    try:
+        return json_response(_login_lifetime_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_login_lifetime_set(request: web.Request) -> web.Response:
+    """Set ``daemon.web_login_lifetime_days`` (``{"days": number}``, 0 =
+    never expires); ``null`` restores the built-in default.
+
+    The value is bounded: negative, non-finite and above
+    ``login_sessions.MAX_LIFETIME_DAYS`` are refused rather than quietly
+    read as "no expiry". A change applies from the next login; logins
+    already handed out keep the lifetime they were minted with only until
+    the new value is shorter than their age, at which point they expire --
+    the registry compares their age against the current setting."""
+    body = await _json_body(request)
+    if "days" not in body:
+        return json_error(400, "give 'days'")
+    raw = body["days"]
+    if raw is None:
+        try:
+            store.set_daemon_field(login_sessions.LIFETIME_KEY, None)
+            login_sessions.forget_memo()
+            return json_response(_login_lifetime_state())
+        except store.StoreError as exc:
+            return json_error(500, str(exc))
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return json_error(400, "'days' must be a number (0 = never expires)")
+    days = float(raw)
+    if not math.isfinite(days) or days < 0 or days > login_sessions.MAX_LIFETIME_DAYS:
+        return json_error(
+            400,
+            f"'days' must be between 0 and {login_sessions.MAX_LIFETIME_DAYS:g} "
+            "(0 = never expires)",
+        )
+    try:
+        store.set_daemon_field(login_sessions.LIFETIME_KEY, days)
+        login_sessions.forget_memo()
+        return json_response(_login_lifetime_state())
     except store.StoreError as exc:
         return json_error(500, str(exc))
 

@@ -5644,6 +5644,17 @@ per host name, so open both pages under the same name.
   `~/.claude-launcher/daemon/token` automatically; the browser asks once for
   `claunch daemon token` and stores an HttpOnly cookie. API clients send
   `Authorization: Bearer <token>`. Tokens never appear in URLs.
+- **How long a browser login lasts** is `daemon.web_login_lifetime_days`
+  (Settings ▸ Browser login lifetime, or `claunch daemon config
+  web_login_lifetime_days 7`). The default `0` is what the daemon always
+  did: a browser-session cookie with no `Max-Age`, valid until the browser
+  forgets it or the daemon restarts (logins live in the daemon's memory). A
+  positive number of days puts that `Max-Age` on the cookie and makes the
+  daemon refuse a login older than that on every request — a daemon that
+  stays up for weeks stops honouring a login it handed out weeks ago. The
+  value is read live, so it applies from the next login with no restart. The
+  login screen states the rule in force (read from `/api/health`, which needs
+  no credential).
 - **Binding** defaults to `127.0.0.1`. For LAN/phone access:
   `claunch daemon config host 0.0.0.0` then `claunch daemon restart` (the
   token is then the only barrier — prefer a TLS reverse proxy on hostile
@@ -5653,8 +5664,9 @@ REST endpoints (JSON, `Bearer` or cookie auth; `/api/health` is open):
 
 | Method | Path | Purpose |
 | ------ | ---- | ------- |
-| GET    | `/api/health`                  | liveness + `boot_id` (unauthenticated — a client whose login died in a restart can still tell "not back yet" from "back, log in again") |
-| POST   | `/api/auth/session`            | token → HttpOnly cookie (browser login) |
+| GET    | `/api/health`                  | liveness + `boot_id` (unauthenticated — a client whose login died in a restart can still tell "not back yet" from "back, log in again"); also `login` = the rule a login minted now would get (`{days, max_age, setting}`) |
+| POST   | `/api/auth/session`            | token → HttpOnly cookie (browser login); answers `login` with the same rule, and the cookie carries that `Max-Age` (none when 0) |
+| GET/PUT | `/api/login-lifetime`          | `daemon.web_login_lifetime_days` for the Settings card (`{days}`; `null` restores the default `0`; 0 = never expires) |
 | GET    | `/api/daemon`                  | version/`boot_id`/uptime/session count |
 | POST   | `/api/daemon/shutdown`         | graceful stop — operator only; an agent session has no authority to call it (nor `/api/daemon/restart`), see *Who may restart or stop the daemon* |
 | POST   | `/api/daemon/restart`          | stop and hand the port to a fresh daemon — operator only, same rule as `shutdown` |

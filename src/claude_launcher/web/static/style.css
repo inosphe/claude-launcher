@@ -6935,6 +6935,7 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 }
 /* The first field of a card follows its prose, so it needs no divider. */
 .sweep-batch-settings > .sweep-batch-field:first-of-type,
+.login-lifetime-settings .sweep-batch-row,
 .key-switch-settings .sweep-batch-row,
 .webdebug-settings > .sweep-batch-field:first-of-type {
   margin-top: 4px; padding-top: 0; border-top: none;
@@ -6949,6 +6950,13 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
   border: 1px solid #30363d; border-radius: 4px;
 }
 .sweep-batch-label input[type="checkbox"] { margin: 0; }
+/* The login-lifetime card's control is a select, not a number box; it takes
+   the label row's leftover width rather than the browser's value width. */
+.login-lifetime-settings .sweep-batch-label select {
+  min-width: 9rem; box-sizing: border-box; padding: 6px 8px; font-size: 13px;
+  color: #c9d1d9; background: #0d1117;
+  border: 1px solid #30363d; border-radius: 4px;
+}
 .sweep-batch-unit { color: #7d8590; }
 /* Reset is the row's only action; at the far right the values read straight
    down the card. */
@@ -6968,6 +6976,8 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
   .sim-defaults-settings .llm-settings-form { grid-template-columns: minmax(0, 1fr); }
   .delegate-field select { font-size: 16px; }
   .sweep-batch-label input[type="number"] { font-size: 16px; }
+  /* The select keeps the page's 16px floor on a phone (claunch-0a5nk.4). */
+  .login-lifetime-settings .sweep-batch-label select { font-size: 16px; }
   .sweep-batch-label .wf-btn { margin-left: 0; }
 }
 /* Settings > Providers (#/settings/providers): the installed list on top, the

@@ -22,6 +22,11 @@
     <button id="auth-submit">Sign in</button>
     <p class="auth-note">This browser remembers the token, so daemon restarts
       won't ask again (until <code>claunch daemon token --rotate</code>).</p>
+    <!-- How long the login lasts, from /api/health (no credential needed).
+         The daemon's setting is daemon.web_login_lifetime_days; the line
+         says what is in force right now, including the countdown to when a
+         current login ends (claunch-vagw7). -->
+    <p id="auth-expiry" class="auth-note"></p>
     <p id="auth-error" class="error hidden">Bad token.</p>
   </div>
 </div>

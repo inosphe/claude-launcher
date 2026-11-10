@@ -57,7 +57,8 @@ const CARDS = [
   "promptPresetCard", "prompterSettingsCard",
   "statusCheckCard", "ragCard", "ghCard", "relaySettingsCard", "wslRegStubCard", "ptyHostSettingCard",
   "testOutputDirCard",
-  "delegateSettingCard", "sweepBatchSettingCard", "keySwitchSettingCard",
+  "delegateSettingCard", "loginLifetimeCard", "sweepBatchSettingCard",
+  "keySwitchSettingCard",
   "webdebugSettingCard", "modelTiersCard",
   "providerAffinityCard",
   "wsAddCard", "projectsCard", "beadsBoardsCard",
@@ -162,7 +163,8 @@ const REFRESHERS = [
   "refreshVscode", "refreshWsGitSummary", "refreshWsUsage",
   "refreshRoleWorkflowSettings", "refreshWslRegStub", "refreshPtyHostSetting",
   "refreshTestOutputDir",
-  "refreshDelegateSetting", "refreshSweepBatchSetting", "refreshWebdebugSetting",
+  "refreshDelegateSetting", "refreshLoginLifetime", "refreshSweepBatchSetting",
+  "refreshWebdebugSetting",
   "refreshKeySwitchSetting",
   "refreshProviderAffinity", "refreshModelTiers",
 ];
@@ -203,6 +205,8 @@ assert.equal(called.includes("refreshRoleWorkflowSettings"), true,
              "General fetches the Role workflows card's data");
 assert.equal(called.includes("refreshPtyHostSetting"), true,
              "General fetches the PTY host card's data (claunch-xnnct.5)");
+assert.equal(called.includes("refreshLoginLifetime"), true,
+             "General fetches the browser login lifetime card's value (claunch-vagw7)");
 assert.equal(called.includes("refreshTestOutputDir"), true,
              "General fetches the test output dir card's data (claunch-pyv3d.1)");
 assert.equal(called.includes("refreshKeySwitchSetting"), true,

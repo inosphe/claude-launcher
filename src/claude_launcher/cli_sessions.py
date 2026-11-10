@@ -2940,6 +2940,9 @@ _LIVE_KEYS = (
     "reposync_pause_precard_s",
     # read by improv-worker-v2 at each delegation (claunch-yl0to)
     "delegate_profile", "delegate_model",
+    # read by the daemon at each browser login and each request
+    # (daemon/login_sessions.py, claunch-vagw7)
+    "web_login_lifetime_days",
 )
 
 

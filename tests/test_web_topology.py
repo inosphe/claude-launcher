@@ -524,6 +524,7 @@ CHECKS = [
         "ptyhostsetting_check.js",
         "testoutputdir_check.js",
         "delegatesetting_check.js",
+        "loginlifetime_check.js",
         "sweepbatchsetting_check.js",
         "webdebugsetting_check.js",
         "noticehistory_check.js",
