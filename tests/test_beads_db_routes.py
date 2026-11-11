@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from claude_launcher import beads_db, cli_beads, workspaces
+from claude_launcher.daemon import api as api_mod
 from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.mesh import MeshManager
@@ -376,6 +377,55 @@ def _unpinned():
     to exercise.
     """
     beads_db.clear_db(beads_db.DEFAULT_BOARD)
+
+
+def test_the_fallback_root_is_computed_once_at_startup_not_per_request(
+    tmp_path, ws, repo, monkeypatch
+):
+    """(d) The other half of the title: "computed **once**, at startup".
+
+    The three tests below all inject a root, so on their own they would stay
+    green if ``build_app`` stopped computing one at all -- measured: with the
+    default forced to ``None`` all fourteen tests passed. This one builds the
+    app the way the daemon does (no root given) and holds it to the claim in
+    two steps:
+
+    1. what the app fixed is what :func:`board_root_default` answers;
+    2. a request still sees that value after the function it used to call
+       would answer something else.
+    """
+    board = _board(FakeBr(), repo)
+    at_startup = tmp_path / "at-startup"
+    later = tmp_path / "later"
+    for d in (at_startup, later):
+        d.mkdir()
+
+    monkeypatch.setattr(cli_beads, "repo_root", lambda cwd: at_startup)
+
+    async def run():
+        client = await _serve(tmp_path, board)  # no board_root: the daemon's path
+        try:
+            app = client.server.app
+            assert app["beads_board_root"] == api_mod.board_root_default()
+            assert app["beads_board_root"] == at_startup
+
+            _unpinned()
+            # After startup the helper would answer a different root. A route
+            # that asked it again would draw the row from `later`.
+            monkeypatch.setattr(cli_beads, "repo_root", lambda cwd: later)
+            rows = {
+                r["board"]: r
+                for r in (await (
+                    await client.get("/api/beads/settings", headers=BEARER)
+                ).json())["boards"]
+            }
+            assert Path(rows[beads_db.DEFAULT_BOARD]["db"]) == (
+                at_startup / ".beads" / "beads.db"
+            )
+        finally:
+            await client.close()
+
+    _run(run)
 
 
 def test_reset_then_set_and_init_work_while_the_default_board_is_unpinned(
