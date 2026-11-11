@@ -97,9 +97,37 @@ root:                     # 그룹 노드
 | `DELETE /api/fleet/presets/{name}` | 사용자 프리셋 삭제 |
 | `POST /api/fleet/check` | 편집기의 실시간 검증. 읽을 수 없는 텍스트만 400 |
 | `POST /api/fleet/expand` | `{preset|yaml|doc, launch}` → work spec, 멤버, plan, 보드 |
-| `POST /api/fleet/launch` | 같은 입력으로 import. 에이전트 호출자는 403. 중간 정지는 409 + `log`, `resumable` |
+| `POST /api/fleet/launch` | 같은 입력으로 import. 에이전트 호출자는 기본값에서 403(`permissions.fleet.launch`). 중간 정지는 409 + `log`, `resumable` |
 
 launch 는 사람의 동작이다. 자식은 데몬 안에서 `api.spawn_child_as_person` 으로 만들어지고,
 `spawn.check(person_fields=True)` 로 사람이 고른 profile·model·effort 가 `spawn.allow_profile`
 설정과 무관하게 적용된다. 그 밖의 spawn 정책(args, 깊이 한도 등)은 그대로다. 에이전트가
 fleet 을 원하면 work spec 을 써서 사용자에게 import 를 요청한다.
+
+## 6. launch 권한 — `permissions` 표
+
+launch 가 agent 에게 거절되는지 여부는 코드에 박혀 있지 않고 설정 표가 정한다
+(`claude_launcher.permissions`, claunch-e6iew 2절). 같은 표가 spec import·workspace 등록도
+판정하므로, 입구 세 곳의 답이 한 자리에 있다.
+
+```yaml
+# ~/.claude-launcher/.claunch.yaml
+permissions:
+  fleet.launch: {agent: deny}     # 기본값. allow 로 바꾸면 agent 도 launch 할 수 있다
+```
+
+- 표에 없는 동작은 `deny` 다(`permissions.UNLISTED`).
+- 사람은 표와 무관하게 통과한다 — 판정 대상은 `agent` 축 하나다.
+- `permissions.fleet.launch.agent` 를 `allow` 로 두면 agent 호출자도 이 라우트를 지난다.
+  그때도 `spawn` 정책의 나머지 제한(깊이, args 등)은 그대로 적용된다.
+
+### 이건 보안이 아니라 정책이다
+
+**이 표는 보안 경계가 아니다.** actor 는 요청이 `X-Claunch-Actor` 헤더로 스스로 밝히는
+값이다(`daemon/actors.py:25-30` — "a declaration, not proof"). HTTP 계층은 토큰 하나를
+공유하므로 헤더를 `user` 로 적는 호출자는 사람으로 읽힌다.
+
+이 표가 막는 것은 **정직한 agent 의 실수**이고, 속이려는 호출자는 막지 못한다. 진짜
+차단(토큰 분리·호출자 인증)은 이 범위 밖이며 별도 이슈로 다룬다(claunch-e6iew 「범위
+(포함·제외)」). 이 문서는 그 문제를 푼다고 주장하지 않는다. `docs/work-spec.md` 6절에
+같은 구분과 표 전체가 있다.

@@ -93,8 +93,27 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _actor():
+    """Who is running this CLI: the managed session's shell, or a person.
+
+    The same reading the daemon does from the request header
+    (:func:`claude_launcher.daemon.actors.env_header`), applied to the CLI so
+    a managed session cannot walk around the ``permissions`` table by using
+    ``claunch spec import`` instead of the HTTP route (claunch-e6iew §2/§4).
+    """
+    from .daemon import actors
+    declared = actors.env_header()
+    parsed = actors.parse_header(declared) if declared else None
+    return parsed or {"kind": actors.USER, "via": actors.VIA_CLI}
+
+
 def _cmd_import(args: argparse.Namespace) -> int:
+    from . import permissions
     from .daemon_client import DaemonClientError, ensure_running
+    allowed, why = permissions.allows("spec.import", _actor())
+    if not allowed:
+        print(f"error: {why}", file=sys.stderr)
+        return 3
     try:
         doc = _load(args.file)
         workspec.plan(doc, args.leader or "")  # refuse before connecting

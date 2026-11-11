@@ -65,6 +65,15 @@ class FakeBackend(wi.Backend):
         self.issues[issue]["assignee"] = session
         self._w("assign", issue, session)
 
+    def assignee(self, issue):
+        return str(self.issues[issue].get("assignee") or "")
+
+    def issue_body(self, issue):
+        # The fake's issues carry their body under ``description`` (what
+        # ``create_issue`` receives), which is what br ``show`` returns.
+        return str(self.issues[issue].get("description")
+                   or self.issues[issue].get("body") or "")
+
     def get_mesh(self, mesh):
         m = self.meshes.get(mesh)
         if m is None:

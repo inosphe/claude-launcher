@@ -129,10 +129,13 @@ def test_the_board_is_a_registered_workspace_never_the_daemons_cwd(home, tmp_pat
         # No workspace in the spec or the body: refused, nothing built.
         stop = await post("import", {"yaml": bare, "leader": "shared:s29"}, 400)
         assert stop["workspace_error"] is True and built == []
-        # An unregistered name is refused the same way.
+        # An unregistered name is checked by the server (§4): the candidate
+        # directory does not exist here, so there is no card to draw and the
+        # answer names the directory it looked at. Nothing is built.
         stop = await post("import", {"yaml": bare, "leader": "shared:s29",
                                      "workspace": "nowhere"}, 400)
-        assert "no workspace named 'nowhere'" in stop["error"] and built == []
+        assert "no such directory" in stop["error"] and built == []
+        assert stop["workspace_check"]["ok"] is False
         # The body's workspace fills the gap: check shows it, the spawned
         # sessions get it and the backend writes the board there.
         out = await post("check", {"yaml": bare, "workspace": "night-ws"})

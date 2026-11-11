@@ -33,7 +33,8 @@ from typing import Callable, Optional
 
 from aiohttp import web
 
-from .. import workspec, workspec_import
+from .. import permissions, workspec, workspec_import
+from . import workspace_gate
 
 
 def _board(doc: dict) -> dict:
@@ -96,6 +97,10 @@ def install(app, backend: Optional[
     backend for a spec (tests pass a fake; the default writes through
     ``claunch beads`` in ``board_dir`` and this daemon's API)."""
     make_backend = backend or _default_backend
+    # The approval card an unregistered workspace waits behind. Installed
+    # here because the spec page is where that question is asked; a test that
+    # passes its own gate can look one up on the app afterwards.
+    workspace_gate.install(app)
 
     async def body_of(request) -> dict:
         try:
@@ -159,6 +164,12 @@ def install(app, backend: Optional[
             return None, fail(400, str(exc), leader_error=True)
 
     async def plan(request):
+        from . import actors
+        actor = actors.from_request(request)
+        allowed, why = permissions.allows("spec.plan", actor)
+        if not allowed:
+            return fail(403, why, permission_error=True,
+                        permission_action="spec.plan")
         body = await body_of(request)
         doc, bad = parse(body)
         if bad:
@@ -172,6 +183,12 @@ def install(app, backend: Optional[
         })
 
     async def run_import(request):
+        from . import actors
+        actor = actors.from_request(request)
+        allowed, why = permissions.allows("spec.import", actor)
+        if not allowed:
+            return fail(403, why, permission_error=True,
+                        permission_action="spec.import")
         body = await body_of(request)
         doc, bad = parse(body)
         if bad:
@@ -184,10 +201,16 @@ def install(app, backend: Optional[
             return fail(400, "'profile' must be a profile name")
         board = _board(doc)
         if board["board_error"]:
+            # An unregistered workspace is the one place the import stops
+            # for a question rather than an error: the person is shown the
+            # directory the server itself checked and can register it in one
+            # click (§4). An agent never gets the card — it cannot decide
+            # what a person is asked, so it is simply refused.
+            approval = await _unknown_workspace(request, doc, actor)
+            if approval is not None:
+                return approval
             return fail(400, board["board_error"], workspace_error=True)
 
-        from . import actors
-        actor = actors.from_request(request)
         person = None
         if backend is None and actor.get("kind") != actors.AGENT:
             person = {"app": request.app, "loop": asyncio.get_running_loop(),
@@ -210,6 +233,58 @@ def install(app, backend: Optional[
                         resumable=True)
         return web.json_response({"ok": True, "log": log,
                                   "spec": _summary(doc)})
+
+    async def _unknown_workspace(request, doc: dict, actor: dict):
+        """The approval card for a ``workspace:`` this machine does not know.
+
+        Returns a response when the import waits on a person, or None when
+        this is not that case (the caller then reports the ordinary error).
+        The three answers a person can give live on
+        ``/api/workspace-requests`` (:mod:`workspace_gate`); this route only
+        files the question.
+        """
+        import os
+        name = str(doc.get("workspace") or "").strip()
+        if not name:
+            return None
+        from .. import workspaces
+        if workspaces.get(name) is not None:
+            return None          # registered after all: the caller retries
+        candidate = workspace_gate.candidate_path(doc) \
+            or os.path.join(os.getcwd(), name)
+        check = workspace_gate.check_candidate(candidate)
+        if not check["ok"]:
+            return fail(400, check["why"], workspace_error=True,
+                        workspace_check=check)
+        if actor.get("kind") == "agent":
+            return fail(
+                403,
+                f"workspace {name!r} is not registered here. Registering one "
+                f"is a person's decision — an agent's import of an unknown "
+                f"workspace is refused without asking anyone to approve it. "
+                f"Ask the user to run 'claunch workspace add {candidate} "
+                f"--name {name}', or to import this spec from the dashboard.",
+                workspace_error=True, workspace_check=check)
+        gate = request.app.get("workspace_gate")
+        if gate is None:
+            return fail(400, f"workspace {name!r} is not registered and no "
+                             "approval gate is available",
+                        workspace_error=True, workspace_check=check)
+        try:
+            row = gate.submit(workspace=name, candidate=candidate,
+                              actor=actor)
+        except workspace_gate.GateError as exc:
+            return fail(400, str(exc), workspace_error=True,
+                        workspace_check=check)
+        return web.json_response({
+            "ok": False, "pending": True,
+            "request": row,
+            "error": (f"workspace {name!r} is not registered. Approve "
+                      f"registering {candidate} (the server checked it: a "
+                      "beads board is there) to continue the import, or "
+                      "reject it — rejection writes nothing."),
+            "workspace_error": True, "workspace_check": check,
+        }, status=202)
 
     async def template(_request):
         return web.json_response({"yaml": workspec.TEMPLATE})
