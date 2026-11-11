@@ -801,6 +801,7 @@ BROWSER_CHECKS = [
         "faultfirst_browser.cjs",
         "sessiontooltip_browser.cjs",
         "skipconfirm_browser.cjs",
+        "timelinecursor_browser.cjs",
 ]
 
 
