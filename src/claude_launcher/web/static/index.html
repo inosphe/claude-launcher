@@ -1538,6 +1538,33 @@
           <p id="new-issue-hint" class="hidden"></p>
         </fieldset>
 
+        <!-- The thread the session starts in (claunch-m21yg). The same two
+             answers the threads pane asks when a user opens a thread -- a
+             topic and a first message -- plus the guests, so a session can
+             arrive with its first conversation already standing instead of
+             being told its job in the terminal and asked its topic later.
+             All three are optional: an empty fence opens no thread, which is
+             what every session before this one did. The daemon checks them
+             before it builds anything (an unknown guest is a refused
+             request), opens the thread as the new session starts, and puts
+             the [claunch thread <id>] block at the end of the opening. -->
+        <fieldset id="new-thread">
+          <legend><span class="sess-spawn-step">9</span> First thread</legend>
+          <p class="sess-spawn-group-blurb">a conversation waiting for it when it starts — optional</p>
+          <label>Topic
+            <input name="thread_title" placeholder="topic (optional) — empty uses Thread #N"
+                   autocomplete="off">
+          </label>
+          <label>First message
+            <textarea name="thread_text" rows="3"
+              placeholder="the first message in that thread (optional) — it is typed into the session, so answer there"></textarea>
+          </label>
+          <label>Invite sessions
+            <input name="thread_guests" placeholder="s123, s456 — sessions to seat as guests (optional)"
+                   autocomplete="off">
+          </label>
+        </fieldset>
+
         <div id="new-session-footer">
           <div id="new-session-actions">
             <button type="submit">Create</button>

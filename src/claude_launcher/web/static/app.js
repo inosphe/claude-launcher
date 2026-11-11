@@ -17366,7 +17366,7 @@ function renderRuntimeSummary() {
    added never pushes the form down under the reader's scroll position. */
 const DECISION_SECTIONS = [
   "new-where", "new-identity", "new-runs-on", "new-onboard",
-  "new-runtime", "new-worktree", "new-task", "new-beads",
+  "new-runtime", "new-worktree", "new-task", "new-beads", "new-thread",
 ];
 const DECISION_ROW_PX = 24;  // .new-decision-row's height in style.css
 
@@ -17462,8 +17462,34 @@ function decisionSummary(id, f, opts = {}) {
       }
       break;
     }
+    case "new-thread": {
+      // The fence the session starts in (claunch-m21yg). An empty one opens
+      // no thread, so it says so rather than drawing a blank row.
+      const topic = decisionFirstLine(f.thread_title && f.thread_title.value);
+      const first = decisionFirstLine(f.thread_text && f.thread_text.value);
+      const guests = threadGuestNames(f.thread_guests && f.thread_guests.value);
+      if (!topic && !first && !guests.length) { add("no thread"); break; }
+      add(topic || "Thread #N");
+      if (guests.length) add(`+${guests.length} guest${guests.length === 1 ? "" : "s"}`);
+      break;
+    }
   }
   return bits.join(" · ");
+}
+
+/* The guest names one comma-separated row holds: trimmed, in order, each
+   once. The daemon checks the same list (daemon/api._initial_thread) and
+   refuses an unknown name, so this only shapes what the form sends. */
+function threadGuestNames(raw) {
+  const seen = new Set();
+  const out = [];
+  for (const part of String(raw || "").split(",")) {
+    const name = part.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
 }
 
 /* The group's own header: its legend, or the fold's summary. */
@@ -19882,6 +19908,17 @@ $("new-session").addEventListener("submit", async (e) => {
   // The context items beside the task (gds6-bfu7); blank rows are dropped.
   const contextItems = openingContextsPayload();
   if (contextItems.length) body.opening_contexts = contextItems;
+  // The thread the new session starts in (claunch-m21yg). Sent only when the
+  // fence holds something: an empty one is "no thread", and three empty
+  // strings would be the same answer spelled longer. Guests travel as the
+  // list the daemon checks (daemon/api._initial_thread), taken from the one
+  // comma-separated row.
+  if (f.thread_title && f.thread_title.value.trim()) body.thread_title = f.thread_title.value.trim();
+  if (f.thread_text && f.thread_text.value.trim()) body.thread_text = f.thread_text.value.trim();
+  if (f.thread_guests) {
+    const guests = threadGuestNames(f.thread_guests.value);
+    if (guests.length) body.thread_guests = guests;
+  }
   // The key the operator picked in the Runs-as block, when they picked one:
   // the choice there makes the profile's strategy manual with that key AND
   // pins this session to it, so the session runs on exactly that key from its
@@ -20009,6 +20046,12 @@ $("new-session").addEventListener("submit", async (e) => {
     // issue body, which is the one row of the board record nobody re-reads
     // before pressing Create (claunch-ke7ke).
     f.issue_text.value = "";
+    // The thread fence described THIS launch's first conversation
+    // (claunch-m21yg): the next session started from the same box has a
+    // different one, and a topic left standing becomes its thread's name.
+    if (f.thread_title) f.thread_title.value = "";
+    if (f.thread_text) f.thread_text.value = "";
+    if (f.thread_guests) f.thread_guests.value = "";
     // The opening's images and files went out with this launch, like its task.
     clearOpeningImages();
     clearOpeningFiles();
@@ -58531,17 +58574,22 @@ function sessionFormHeld() {
    (claunch-ke7ke). sessionModalClose steps over these when it puts the form
    back, which is what makes the clearing survive a launch made from the modal
    rather than from the #/new page. */
-const SESSION_FORM_SPENT = ["name", "note", "resume", "task", "context", "issue_text"];
+/* ...and the thread a session starts in (claunch-m21yg): it describes THAT
+   launch's first conversation, so carried past it the next Create opens the
+   new session in a thread named after the previous one's job. */
+const SESSION_FORM_SPENT = ["name", "note", "resume", "task", "context", "issue_text",
+  "thread_title", "thread_text", "thread_guests"];
 
 function sessionFormConfig(mode) {
   const sections = ["new-where", "new-identity", "new-runs-on", "new-onboard",
-    "new-runtime", "new-worktree", "new-task", "new-beads"];
+    "new-runtime", "new-worktree", "new-task", "new-beads", "new-thread"];
   const editable = ["project", "cwd", "name", "profile", "harness", "model", "effort",
     "mesh", "handle", "role", "workflow", "context", "borrow", "null_token",
     "resume", "fork", "skip_permissions", "auto_compact", "auto_compact_window",
     "codex_yolo", "codex_sandbox", "args",
     "worktree_mode", "worktree_name", "worktree_existing", "worktree_session",
     "worktree_rebase", "worktree_from", "task", "note", "score_goal", "beads", "issue_text", "issue_filter", "issue", "pi_tool_*",
+    "thread_title", "thread_text", "thread_guests",
     "subrole_*", "prompt_pack_*", "prompter_context_*", "daemon_prompt",
     // Asked on the face of the form on both tabs (claunch-d2t79). Without
     // the name here renderSessionForm greys the box and sessionFormPayload
@@ -58553,6 +58601,7 @@ function sessionFormConfig(mode) {
         "rebase_onto", "branch_from", "role", "subroles", "borrow", "null_token", "mesh", "handle", "workflow",
         "workflow_version", "cflow_inputs",
         "context", "task", "note", "opening_images", "opening_files", "opening_contexts", "score_goal", "beads", "issue", "issue_text", "prompt_packs",
+        "thread_title", "thread_text", "thread_guests",
         "daemon_prompt", "workspace_prompt", "prompter_contexts",
         "resume", "fork_session", "key_id", "auto_key_switch"] },
     spawn: { title: "Spawn child", submit: "Spawn child", sections,
@@ -58561,6 +58610,7 @@ function sessionFormConfig(mode) {
         "rebase_onto", "branch_from", "role", "subroles", "borrow", "null_token", "mesh", "handle", "workflow",
         "workflow_version", "cflow_inputs",
         "context", "task", "note", "opening_images", "opening_files", "opening_contexts", "score_goal", "beads", "issue", "issue_text", "prompt_packs",
+        "thread_title", "thread_text", "thread_guests",
         "daemon_prompt", "workspace_prompt", "prompter_contexts",
         "fork", "connect", "over_limit", "auto_compact", "auto_key_switch"] },
     fork: { title: "Quick fork", submit: "Fork", sections: ["new-quick-fork"],

@@ -60,8 +60,8 @@ const numbered = [...form.matchAll(
   /<(?:fieldset|details) id="([\w-]+)"[^>]*>\s*<(?:legend|summary)><span class="sess-spawn-step">(\d+)<\/span>/g,
 )].map((m) => ({ id: m[1], step: Number(m[2]) }));
 const SECTIONS = new Function(`${sliceConst("DECISION_SECTIONS")} return DECISION_SECTIONS;`)();
-check("the form numbers eight groups, 1 to 8 in order",
-      numbered.map((g) => g.step), [1, 2, 3, 4, 5, 6, 7, 8]);
+check("the form numbers nine groups, 1 to 9 in order",
+      numbered.map((g) => g.step), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
 check("DECISION_SECTIONS is every numbered group, in form order",
       SECTIONS, numbered.map((g) => g.id));
 

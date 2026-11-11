@@ -163,8 +163,13 @@ check("...and the name, the reuse pick and the rebase base stay out of it",
    retyped (claunch-ke7ke). */
 const SPENT = JSON.parse(
   (src.match(/const SESSION_FORM_SPENT = (\[[\s\S]*?\]);/) || [, "[]"])[1]);
+/* The three after it are the thread fence's (claunch-m21yg): they describe
+   THIS launch's first conversation, so a topic left standing names the next
+   session's thread after the previous one's job. */
 check("the issue body is spent by its launch, beside the task it belongs to",
-      SPENT, ["name", "note", "resume", "task", "context", "issue_text"]);
+      SPENT.slice(0, 6), ["name", "note", "resume", "task", "context", "issue_text"]);
+check("the first thread's rows are spent with the launch that used them",
+      SPENT.slice(-3), ["thread_title", "thread_text", "thread_guests"]);
 check("a created session clears its note on the form too (claunch-zy9yk)",
       /if \(f\.note\) f\.note\.value = "";/.test(submit), true);
 check("...and sends a written note with the launch",
