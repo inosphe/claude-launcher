@@ -683,6 +683,33 @@ def test_a_merge_on_the_remote_base_alone_reads_landed(tmp_path, capsys):
     assert "'master'" in captured.err and "behind" in captured.err
 
 
+def test_the_behind_ref_is_the_one_named_behind_not_the_one_that_has_it(
+        tmp_path, capsys):
+    """The stderr sentence names the *behind* ref as behind (claunch-ustcm.2.1).
+
+    ``master`` is the ref that lacks the merge; ``origin/master`` is the ref
+    that holds it. The sentence used to make ``origin/master`` the subject of
+    "is behind", which states the opposite of what was measured. It is a
+    message only -- the exit code (0) and the ``landed:`` line are unchanged
+    -- but a reader deciding what to do about a stale checkout is misled by
+    it.
+    """
+    worker, merge = _build_remote_only_landing(tmp_path)
+    rec = json.dumps({"medium": "local", "base": "origin/master", "merge": merge})
+    assert _run(worker, "--landing", rec) == 0
+    captured = capsys.readouterr()
+    sentence = captured.err
+    assert (
+        "the merge is not on 'master', which this checkout holds, "
+        "but on 'origin/master' -- 'master' is behind and the landing "
+        "happened through the ref that has it"
+    ) in sentence
+    # the ref that HAS the merge is not called behind: the only "is behind"
+    # in the sentence belongs to the first ref
+    assert "'origin/master' is behind" not in sentence
+    assert sentence.count("is behind") == 1
+
+
 def test_a_merge_nowhere_still_reads_not_yet(tmp_path, capsys):
     """The fallback must not turn "nowhere" into "landed": when neither the
     local branch nor the remote base holds the merge, the answer is 1, and

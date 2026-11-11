@@ -640,10 +640,13 @@ def _verdict_on_merge(repo: Path, how: str, merge: str,
         if _git(repo, "merge-base", "--is-ancestor", sha, ref).returncode == 0:
             print(f"landed: {ref} contains merge {sha[:12]}")
             if i > 0:
+                # claunch-ustcm.2.1: the ref that is behind is the first one --
+                # the merge was found on ``ref``, so saying ``ref`` "is behind"
+                # states the opposite of what was measured.
                 print(
                     f"the merge is not on {refs[0]!r}, which this checkout holds, "
-                    f"but on {ref!r} -- {ref!r} is behind and the landing happened "
-                    f"through the ref that has it",
+                    f"but on {ref!r} -- {refs[0]!r} is behind and the landing "
+                    f"happened through the ref that has it",
                     file=sys.stderr,
                 )
             elif len(refs) > 1:
