@@ -160,3 +160,39 @@ def test_resize_of_a_busy_session_changes_nothing(home, tmp_path, clock):
         finally:
             _close(s)
     asyncio.run(run())
+
+
+def test_spinner_through_the_viewer_resize_keeps_idle_running(home, tmp_path, clock):
+    """claude's idle screen redraws a spinner/clock row on every sample: its
+    classification as animated must survive the resize hold (review of
+    3bce9166)."""
+    async def run():
+        s = _session(tmp_path, "claude")
+        tick = [0]
+
+        def screen(rows, spin_row):
+            tick[0] += 1
+            h = list(_hashes(rows, 1))
+            h[spin_row] = 10**9 + tick[0]
+            return tuple(h)
+
+        def run_for(seconds, rows, spin_row):
+            end = clock[0] + seconds
+            while clock[0] < end:
+                clock[0] = min(end, clock[0] + session_mod.SAMPLE_INTERVAL)
+                s.tracker.sample(screen(rows, spin_row), clock[0])
+
+        try:
+            s._on_output(b"done.\r\n> ")
+            s.tracker.sample(screen(s.sdef.rows, s.sdef.rows - 1), clock[0])
+            run_for(700, s.sdef.rows, s.sdef.rows - 1)
+            assert s.status() == STATUS_IDLE
+            before = s.idle_since()
+            assert before == pytest.approx(700, abs=2)
+            s.resize(455, 81)
+            run_for(30, 81, 80)              # spinner now on the new last row
+            assert s.status() == STATUS_IDLE
+            assert s.idle_since() == pytest.approx(before + 30, abs=1)
+        finally:
+            _close(s)
+    asyncio.run(run())

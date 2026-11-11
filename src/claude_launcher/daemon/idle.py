@@ -75,7 +75,10 @@ class IdleTracker:
         For a resize a viewer caused while the session was idle
         (claunch-kv2gm): the grid changes shape and the program repaints, and
         neither is the session doing anything. Held samples replace the
-        reference hashes and the flap history, and leave
+        reference hashes and keep feeding the flap history (cleared once
+        when the row count changes, since it names rows of the old shape),
+        so a spinner is classified as animated again before the hold ends.
+        They leave
         :meth:`last_meaningful_change`, :meth:`last_change_at` and
         :meth:`moved_rows` where they were. The first sample after ``until``
         is compared against the last held one as usual.
@@ -88,7 +91,15 @@ class IdleTracker:
         if self._hold_until is not None and now > self._hold_until:
             self._hold_until = None
         if self._hold_until is not None and self._prev is not None:
-            self._changes.clear()
+            if len(hashes) != len(self._prev):
+                # The old history names rows of the old grid shape.
+                self._changes.clear()
+            else:
+                # Keep classifying: a spinner that flaps through the hold is
+                # still animated when the hold ends.
+                self._changes.append(
+                    {i for i, h in enumerate(hashes) if h != self._prev[i]}
+                )
             self._prev = hashes
             return
         if self._prev is None:

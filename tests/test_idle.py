@@ -79,6 +79,25 @@ def test_held_resize_and_repaint_keep_the_idle_baseline():
     assert t.idle_for(11.0) == 0.0
 
 
+def test_spinner_across_a_held_resize_stays_animated():
+    # claunch-kv2gm review: claude's idle screen has a row that changes on
+    # every sample. The hold must not drop its classification, or the first
+    # sample after the hold resets idle anyway.
+    t = IdleTracker(window=5, flap_threshold=3)
+    now, i = 0.0, 0
+    while now < 6.0:                        # idle, spinner on row 0
+        t.sample(make([100 + i, 2, 3]), now)
+        now, i = now + 0.4, i + 1
+    base = t.last_meaningful_change()
+    t.hold(now + 3.0)
+    while now < 20.0:                       # resized to 4 rows, spinner keeps going
+        t.sample(make([5, 100 + i, 6, 7]), now)  # spinner moved to row 1
+        assert t.last_meaningful_change() == base, now
+        now, i = now + 0.4, i + 1
+    t.sample(make([5, 100 + i, 99, 7]), now)  # real new content on row 2
+    assert t.idle_for(now) == 0.0
+
+
 def test_hold_only_extends():
     t = IdleTracker()
     t.sample(make([1]), 0.0)
