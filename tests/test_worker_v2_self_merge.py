@@ -28,8 +28,11 @@ the landing request, and ``confirm-landed`` (a daemon probe in the real file).
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import yaml
 
@@ -126,13 +129,60 @@ def _chart(tmp_path):
 PREPARED = {"target": "master", "target_tip": "t0", "tip": "b1", "reviewed_tip": "b0",
             "range_diff": "같음: = 1줄, reviewed b0 -> tip b1", "tests": "12 passed"}
 
+#: The board a reviewed round carries: one review pass at the tip that was
+#: reviewed.
+REVIEWED = "REVIEWED: pass @ b0c1d2e (s7091-rev, peer-review ask2-d474d665)"
 
-def _drive(tmp_path, monkeypatch, script: Dict[str, List[Any]]):
+
+def _review_runner(comments, calls: Optional[List[int]] = None):
+    """A ``verify_runner`` that answers ``self-merge-prepare``'s verify by
+    calling the packaged gate's own ``main`` with ``comments`` as the board.
+
+    The decision under test is the gate's, not a re-statement of it here: a
+    runner that recomputed the rule would keep passing after the gate changed
+    (``.claude`` memory: probe-must-replay-real-decision). ``main`` is called
+    in-process so no daemon and no board are needed; every other command the
+    run issues is passed through to the real runner, which is what the
+    stand-ins around this step expect.
+
+    ``runner.calls`` lists the exit codes the gate answered. A test reads it
+    to tell "the guard let this through" apart from "the guard was never
+    asked" -- which is the difference between the ok case and the step's
+    ``verify`` having been dropped from the definition.
+    """
+    from claude_launcher.gates import review_marker as gate
+
+    calls = calls if calls is not None else []
+
+    def runner(cmd, cwd, env, timeout):
+        command = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd)
+        if "gate review-marker" in command:
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                code = gate.main(["--comments", json.dumps(comments)])
+            calls.append(code)
+            return code, buf_out.getvalue() + buf_err.getvalue()
+        return runtime.default_verify_runner(cmd, cwd, env, timeout)
+
+    runner.calls = calls
+    return runner
+
+
+def _drive(tmp_path, monkeypatch, script: Dict[str, List[Any]], comments=None,
+           calls: Optional[List[int]] = None):
     """Run the chart. ``script`` maps a short label to the (outcome, value)
     answers it gives in turn; a label not in it answers ok with a stub value.
-    Returns the labels reached in order and the final status."""
+    Returns the labels reached in order and the final status.
+
+    ``self-merge-prepare`` now carries a ``verify`` (``claunch gate
+    review-marker``, claunch-mhydc), so every ok report of it runs a command
+    before it applies. ``comments`` is the issue's board as the gate reads it:
+    the runner below calls the gate's own ``main`` with that list, so the
+    decision under test is the packaged one and not a copy of it here.
+    """
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    runner = _review_runner(comments if comments is not None else [REVIEWED], calls=calls)
     st = runtime.start(_chart(tmp_path), caps={}, **kw)
     path: List[str] = []
     answers = {k: list(v) for k, v in script.items()}
@@ -154,7 +204,12 @@ def _drive(tmp_path, monkeypatch, script: Dict[str, List[Any]]):
             outcome, value = "ok", {"merge": "m1"}
         else:
             outcome, value = "ok", {}
-        st = runtime.report(task["instance"], outcome, value, **kw)
+        st = runtime.report(task["instance"], outcome, value, verify_runner=runner, **kw)
+        if st.get("verifying"):
+            runtime.verify_join(30)
+            st = runtime.status(**kw)
+        if st.get("tasks") and st["tasks"][0].get("last_verify"):
+            break  # the step's verify refused the report: nothing more to answer
     return path, runtime.status(**kw)
 
 
@@ -230,6 +285,66 @@ def test_a_dirty_target_checkout_is_blocked_and_not_retried(tmp_path, monkeypatc
 
 
 # --------------------------------------------------------------------------- #
+# the review-marker guard actually blocks (claunch-mhydc)
+#
+# ``self-merge-prepare`` step 1 is a guard: a branch with no standing review
+# pass must not reach ``self-merge-apply``. It was prose only, and in the round
+# that filed the issue the marker was already on the board, so the blocked
+# branch had never run -- nothing distinguished a guard that works from one
+# that does not answer. These three measure the blocked branch: the step's
+# verify is ``claunch gate review-marker``, and each case hands it a board.
+# --------------------------------------------------------------------------- #
+def _blocked_by_review(path, st, calls) -> str:
+    """The prepare task is still active with a failed verify, nothing merged.
+
+    ``calls`` must hold the gate's refusal: without it, this would read the
+    same either way -- a step whose ``verify`` was deleted and one whose guard
+    answered no both leave the task active. Asserting the gate ran (and
+    refused) is what makes the three cases measure the guard.
+    """
+    assert "self-merge-apply" not in path, path
+    assert st["tasks"], st
+    task = st["tasks"][0]
+    assert task["label"].rsplit("/", 1)[-1] == "self-merge-prepare", task["label"]
+    last = task.get("last_verify")
+    assert last and last["exit"] != 0, last
+    assert calls and calls[-1] == 1, calls
+    return str(last.get("tail") or "")
+
+
+def test_a_board_with_no_review_marker_blocks_the_self_merge(tmp_path, monkeypatch):
+    """No ``REVIEWED: pass`` at all: the guard answers blocked, so the round
+    neither applies its merge nor records one."""
+    calls: List[int] = []
+    path, st = _drive(tmp_path, monkeypatch, {}, comments=["SELF-QUEUED: from x-1"],
+                      calls=calls)
+    tail = _blocked_by_review(path, st, calls)
+    assert "blocked" in tail and "REVIEWED: pass" in tail, tail
+    assert "self-merge-record" not in path, path
+
+
+def test_a_change_request_after_the_pass_blocks_the_self_merge(tmp_path, monkeypatch):
+    """A pass, then a later ``CHANGES REQUESTED @``: the last marker is the
+    change request, so the review that passed does not stand."""
+    calls: List[int] = []
+    path, st = _drive(tmp_path, monkeypatch, {}, comments=[
+        REVIEWED, "CHANGES REQUESTED @ b0c1d2e: 이름을 고쳐라 (s7091-rev)"], calls=calls)
+    tail = _blocked_by_review(path, st, calls)
+    assert "CHANGES REQUESTED" in tail, tail
+
+
+def test_a_pass_alone_lets_the_self_merge_through(tmp_path, monkeypatch):
+    """The guard's ok branch: a standing pass, nothing after it. The gate is
+    asserted to have been asked and to have said yes -- a step that lost its
+    ``verify`` would land this branch with nothing having checked it."""
+    calls: List[int] = []
+    path, st = _drive(tmp_path, monkeypatch, {}, comments=[REVIEWED], calls=calls)
+    assert calls == [0], calls
+    assert path[:3] == ["peer-review", "self-merge-prepare", "self-merge-apply"], path
+    assert _land(st)["outcome"] == "landed", _land(st)
+
+
+# --------------------------------------------------------------------------- #
 # the landing record follows the rebase (gds6-zvwm.2)
 # --------------------------------------------------------------------------- #
 def _until_apply(tmp_path, monkeypatch, prepared: List[Dict[str, Any]],
@@ -239,6 +354,7 @@ def _until_apply(tmp_path, monkeypatch, prepared: List[Dict[str, Any]],
     kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
     st = runtime.start(_chart(tmp_path), caps={}, **kw)
     preps = list(prepared)
+    runner = _review_runner([REVIEWED])
     for _ in range(50):
         task = st["tasks"][0]
         label = task["label"].rsplit("/", 1)[-1]
@@ -249,7 +365,10 @@ def _until_apply(tmp_path, monkeypatch, prepared: List[Dict[str, Any]],
             st = runtime.report(task["instance"], "moved", {"reason": "moved"}, **kw)
             continue
         value = preps.pop(0) if label == "self-merge-prepare" else {}
-        st = runtime.report(task["instance"], "ok", value, **kw)
+        st = runtime.report(task["instance"], "ok", value, verify_runner=runner, **kw)
+        if st.get("verifying"):
+            runtime.verify_join(30)
+            st = runtime.status(**kw)
     raise AssertionError("never reached self-merge-apply")
 
 

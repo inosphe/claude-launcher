@@ -46,6 +46,13 @@ GATES = {
     # 0 clear, 1 still waiting, 2 cannot tell (also: the plan is another
     # run's or round's).
     "plan-waiting": "plan_waiting",
+    # Has this branch been through a review that still stands? Asked by
+    # improv-worker-v2's self-merge-prepare as its own verify, so a round
+    # whose issue carries no `REVIEWED: pass @ <tip>` -- or whose last marker
+    # is a `CHANGES REQUESTED` / `REVIEW SKIPPED` -- cannot report the step
+    # ok and merge itself (claunch-mhydc). 0 the last marker is a pass,
+    # 1 it is not, 2 could not tell.
+    "review-marker": "review_marker",
     # Has the run's session been idle for --for seconds (or exited)? Polled
     # by gds-job-v2's one wait, the only thing that ends that task-less run
     # besides its deadline (claunch-fvbz0). 0 idle long enough, 1 not yet,

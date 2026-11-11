@@ -5283,6 +5283,13 @@ nodes:
          outcome **blocked**(reason: 리뷰 없음, 찾은 마커). 그 tip을
          reviewed_tip으로, `git merge-base <reviewed_tip> <대상>`을
          reviewed_base로 적는다.
+         이 판정은 기계도 한다 — 이 스텝의 verify가
+         `claunch gate review-marker`이고, 같은 규칙(마지막 마커가 pass인가)을
+         보드 코멘트에서 읽는다(claunch-mhydc). 그래서 마커 없는 ok 보고는
+         거절되고 명령의 출력 꼬리가 거절 사유로 돌아온다: 그때는 마커를
+         찾아보라는 뜻이 아니라 **리뷰를 받으라**는 뜻이다. 게이트가 읽는
+         주소는 같은 보드이므로(`GET /api/beads/<id>`) 손으로 읽은 목록과
+         다를 수 있는 자리는 없다.
       2. 대상 고정: pr이면 `git fetch <원격> <기준>` 뒤 T =
          `git rev-parse <원격>/<기준>`, local이면 T = `git rev-parse <기준>`.
          읽지 못하면 outcome **blocked**. 이 시도의 모든 판정은 이 T 하나로
@@ -5328,6 +5335,14 @@ nodes:
       (`git merge-base --is-ancestor T HEAD`가 0), range-diff가 리뷰한 패치와
       같고, 새 tip의 표적 테스트 수치와 받을 세션 재확인의 종료 코드(1)가
       보고와 이슈의 SELF-MERGE 코멘트에 있다. 대상 브랜치는 움직이지 않았다.
+    # 리뷰 마커 판정의 기계 절반(claunch-mhydc). 이 스텝이 하는 일의 첫째가
+    # 「마지막 마커가 pass인가」인데, 그것이 프롬프트 산문에만 있으면 가드가
+    # blocked 를 내는지 아무 시험도 잴 수 없다 — 이 회차(0d3ih)에서는 마커가
+    # 이미 있어 가드가 막는 갈래가 한 번도 실행되지 않았다. 그래서 같은 질문을
+    # 게이트로 세우고 verify 로 건다: ok 보고는 명령이 0일 때만 적용된다.
+    # --issue 를 값 없이 두면 프롬프트 환경의 CFLOW_DATA_CLAIM(data.claim, JSON)
+    # 에서 이슈 id 를 읽는다 — cmd.exe 는 "$VAR" 를 전개하지 않는다.
+    verify: {run: "claunch gate review-marker", timeout: 120}
     executor: [inline]
     returns:
       ok: {target: str, target_tip: str, tip: str, reviewed_tip: str, range_diff: str,
