@@ -560,6 +560,49 @@ def _relay_unconfigured() -> dict:
     return unconfigured_state()
 
 
+class _Unset:
+    """A keyword default that means "nobody said", distinct from ``None``.
+
+    ``beads_board_root`` needs that: ``None`` is a real answer — the daemon
+    stands outside any repository, so there is no root for the default board
+    row — while omitting the argument must still compute one. An object()
+    sentinel would do the same job, but this one prints as itself in a
+    signature and in a test failure.
+    """
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return "<unset>"
+
+
+_UNSET = _Unset()
+
+
+def board_root_default() -> Optional[Path]:
+    """The root the board list draws ``claunch-default`` from, or ``None``.
+
+    ``None`` is an answer, not a failure: it is what
+    :func:`claude_launcher.cli_beads.repo_root` says for a directory no git
+    repository and no registered workspace claims, and
+    :func:`claude_launcher.beads_db.default_ref` then draws no row — there
+    is nowhere for that board to be. ``build_app`` calls this once and stores
+    the answer in ``app["beads_board_root"]``; nothing on a request path calls
+    it again (claunch-6d3ih).
+
+    The directory is the daemon's own: ``__main__`` moves there
+    (``daemon_client.daemon_cwd()``) before the app is built, so this reads
+    the same value a request-time ``os.getcwd()`` used to. A directory
+    removed from under the process makes ``os.getcwd()`` raise, and that is
+    answered as ``None`` rather than left to fail startup — a board list with
+    no fallback root is a page that offers no Create button, while an
+    exception here is a daemon that does not boot.
+    """
+    try:
+        here = os.getcwd()
+    except OSError:  # the directory was removed under the process
+        return None
+    return cli_beads.repo_root(here)
+
+
 def build_app(
     manager: SessionManager,
     token: str,
@@ -569,6 +612,7 @@ def build_app(
     relay_state=None,
     shell: "clipty.ShellPty | None" = None,
     beads: "beads_mod.Board | None" = None,
+    beads_board_root=_UNSET,
     rag: "rag_mod.RagService | None" = None,
     window: "window_mod.WindowManager | None" = None,
     gate_timeout: float = restart_gate.GATE_TIMEOUT,
@@ -710,6 +754,19 @@ def build_app(
     # the board, and a daemon shutdown (not an ending) does not.
     board = beads if beads is not None else beads_mod.Board()
     app["beads"] = board
+    # The root the board list draws ``claunch-default`` from while it is
+    # unpinned (claunch-6d3ih). Computed **once**, here, so every reader of
+    # the list agrees on it and none of them asks the process's directory at
+    # request time: the three Settings routes used to each call
+    # ``repo_root(os.getcwd())``, and a ``None`` from any of them dropped the
+    # row that reset and Create need. ``None`` is still the answer outside a
+    # repository, where there is no root to name; the row is then absent by
+    # design (beads_db.default_ref). It is *not* the pin: see
+    # ``beads_db.pick_default_root``, which requires a database that already
+    # exists and is left alone by this value.
+    app["beads_board_root"] = (
+        board_root_default() if beads_board_root is _UNSET else beads_board_root
+    )
     # Mesh audience selectors (``to: "@in_review"``) resolve against this
     # board; the mesh manager itself knows nothing about boards.
     app["mesh"].audience_resolver = functools.partial(
@@ -18273,7 +18330,7 @@ async def h_beads_settings(request: web.Request) -> web.Response:
     card can offer to finish a board that exists but was made before them.
     """
     rows = await asyncio.to_thread(
-        beads_db.listing, cli_beads.repo_root(os.getcwd())
+        beads_db.listing, request.app["beads_board_root"]
     )
     board = request.app["beads"]
     await asyncio.gather(*(_beads_fill_row(board, r) for r in rows))
@@ -18331,9 +18388,15 @@ async def _beads_issue_count(board, row: dict) -> Optional[int]:
 async def _beads_board_row(request: web.Request, name: str) -> Optional[dict]:
     """The settings row for one board name, or ``None`` if there is no such
     board. What the two writes below answer with, so a caller sees the state
-    it has just put the board in without a second request."""
+    it has just put the board in without a second request.
+
+    The listing is drawn from ``app["beads_board_root"]`` — the root fixed at
+    startup — and never from the process's directory at request time. That is
+    what keeps the row ``reset`` and ``init`` look for by name (claunch-6d3ih:
+    a ``None`` here made both answer as if no such board existed).
+    """
     rows = await asyncio.to_thread(
-        beads_db.listing, cli_beads.repo_root(os.getcwd())
+        beads_db.listing, request.app["beads_board_root"]
     )
     for row in rows:
         if row["board"] == name:
