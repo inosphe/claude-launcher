@@ -33,7 +33,7 @@ from .. import pytest_basetemp, wsl_reg_stub
 from . import compacting, keys as keys_mod, process_priority, progress, session_fault
 from . import paths, pty_backend
 from .harness import CLAUDE_HARNESS, SessionDef
-from .idle import IdleTracker
+from .idle import RESIZE_REPAINT_GRACE, IdleTracker
 from .activity import Detector as ActivityDetector
 from .screen import BACKGROUND_HISTORY, RenderBudget, ScreenFeeder, ScreenState
 
@@ -789,6 +789,10 @@ class Session:
         #: ``time.monotonic()`` of the last PTY chunk; the idle signal for a
         #: parked (attached-only, unattended) grid, see ``_heuristic_status``.
         self._last_output_mono = 0.0
+        #: ``time.monotonic()`` up to which PTY output is taken as the
+        #: program's repaint after a resize of an idle session, and does not
+        #: move :attr:`_last_output_mono` (claunch-kv2gm, :meth:`resize`).
+        self._repaint_until = 0.0
         self._focused_subscribers: Set[object] = set()
         self._focused_session_scheduling = focused_session_scheduling
         self._cpu_background: Optional[bool] = None
@@ -1399,7 +1403,9 @@ class Session:
             return
         self._saw_output = True
         self.last_output_at = _utcnow()
-        self._last_output_mono = time.monotonic()
+        now = time.monotonic()
+        if now > self._repaint_until:
+            self._last_output_mono = now
         # Queued, not rendered here: pyte is CPU-bound and this runs on the
         # event loop, where a flooding session used to stall accept() (see
         # ScreenFeeder). Logging and the viewer broadcast stay inline — both
@@ -2753,6 +2759,17 @@ class Session:
             # The web terminal re-asserts the size on focus regain, so this is
             # not a rare corner; keep the no-op a no-op.
             return
+        if self.status() == STATUS_IDLE:
+            # A viewer opening the session resizes it, and the program
+            # repaints in answer. Neither is the agent working, so an idle
+            # session stays idle from where it was: the grid change and the
+            # repaint bytes in the next RESIZE_REPAINT_GRACE seconds are taken
+            # as the new baseline (claunch-kv2gm -- each look at a gds-job-v2
+            # session used to restart its session-idle count). A busy session
+            # takes no grace: its output right after a resize is still work.
+            until = time.monotonic() + RESIZE_REPAINT_GRACE
+            self.tracker.hold(until)
+            self._repaint_until = max(self._repaint_until, until)
         if adopting:
             # Owed to the attach; the screen takes the size now, and
             # :meth:`adopt` keeps it when it swaps the built one in.
