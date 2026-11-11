@@ -182,6 +182,30 @@ def test_the_rail_row_says_unmeasured_for_a_slot_the_sweep_did_not_read(tmp_path
     assert row["definition_update"]["state"] == "unmeasured"
 
 
+def test_a_bare_session_name_and_the_qualified_scope_share_one_verdict(tmp_path, monkeypatch):
+    """A slot's verdict is keyed by the run layer's scope, not by whatever
+    spelling the caller used.
+
+    The sweep and the rail pass ``st.scope`` (``s1@main``); the update
+    endpoint passes the body's scope, which a page may send as the bare
+    session name (``s1``). Keyed raw, those are two entries -- the endpoint's
+    ``forget`` would leave the sweep's stale verdict standing, and the
+    re-check it returns would be invisible to every later rail read.
+    """
+    d = _project(tmp_path, monkeypatch)
+    _live_run(d)
+    (d / ".claunch" / "workflows" / "v2" / "live.yaml").write_text(EDITED, encoding="utf-8")
+    mgr = SimpleNamespace(list=lambda: [_fake_session("s1", d, "running")])
+    cflow2_definition.sweep(mgr)
+
+    assert cflow2_definition.verdict(str(d), "s1@main")["state"] == "differs"
+    assert cflow2_definition.verdict(str(d), "s1")["state"] == "differs"
+
+    cflow2_definition.forget(str(d), "s1")
+    assert cflow2_definition.verdict(str(d), "s1@main") is None
+    assert cflow2_definition.verdict(str(d), "s1") is None
+
+
 def test_a_finished_run_shows_nothing_in_the_header(tmp_path, monkeypatch):
     d = _project(tmp_path, monkeypatch)
     st = _live_run(d)

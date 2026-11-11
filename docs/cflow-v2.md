@@ -2950,6 +2950,9 @@ params(워크플로에서는 같은 이름의 시작 입력): `issue`(필수, �
 (`runtime.LIVE_STATUSES`)이 있는 세션뿐이다. 주기 폴링은 없다 — 정의는 드물게 바뀌고,
 폴링은 거의 항상 「변화 없음」인 사실을 위해 런마다 컴파일을 되풀이한다. 판정은 프로세스
 메모리에 남고, 측정하지 않은 슬롯은 `unmeasured`로 읽혀 아무것도 표시하지 않는다.
+판정의 키는 런 레이어가 쓰는 scope다(`store.normalize_scope`) — 스윕·레일은 `s15@main`을,
+HTTP 호출자는 `s15`를 줄 수 있으므로 원문으로 키를 잡으면 같은 슬롯이 두 항목이 되고,
+적용 뒤 `forget`이 스윕의 낡은 판정을 남긴다(`daemon/cflow2_definition._key`).
 
 표면은 셋이다: `GET /api/cflow2/definition-check`(판정), `POST
 /api/cflow2/definition-update`(적용, 거절은 409와 어긋난 프레임), 그리고 세션

@@ -47,6 +47,26 @@ _VERDICTS: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
 
 def _key(cwd: str, scope: str) -> Tuple[str, str]:
+    """The cache key for a slot, with the scope as the run layer names it.
+
+    Callers arrive with either spelling: the sweep and the rail pass the
+    store's own ``st.scope`` (``s15@main``), while an HTTP caller may post a
+    bare session name (``s15``), which the store qualifies on its way in. Keyed
+    raw, those two would be different entries -- the sweep's verdict would be
+    invisible to the page that asks for it, and an apply would leave the old
+    entry standing. Same slot, one key.
+    """
+    raw = str(scope)
+    from ..cflow2 import store as store_mod
+
+    try:
+        scope = store_mod.normalize_scope(raw)
+    except Exception:  # noqa: BLE001 - an unusable name still deserves a key
+        scope = raw
+    try:
+        cwd = str(store_mod.resolve_cwd(str(cwd)))
+    except Exception:  # noqa: BLE001
+        pass
     return (str(cwd), str(scope))
 
 
