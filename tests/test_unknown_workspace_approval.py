@@ -276,3 +276,49 @@ def test_board_dir_refuses_a_spec_with_no_workspace_instead_of_cwd(home,
     # the parameter no longer opens a fallback.
     with pytest.raises(workspec.SpecError):
         board_dir(doc, default=str(tmp_path))
+
+def test_the_cli_import_refuses_instead_of_importing_into_the_cwd(home,
+                                                                  tmp_path,
+                                                                  monkeypatch,
+                                                                  capsys):
+    """The CLI half of the same rule, at the level a person types.
+
+    ``board_dir`` refusing is not enough on its own: the question is whether
+    ``claunch spec import`` gets as far as writing, and the old shape of this
+    bug was that it *did* -- the web refused and the shell imported into
+    whatever directory it happened to stand in. So this stands in a directory
+    that would pass every check the fallback cared about (it is a directory
+    and it holds a board) and asserts two things: the import exits non-zero
+    with the way to say it, and the daemon was never asked to do anything.
+    """
+    import argparse
+
+    import yaml
+
+    from claude_launcher import cli_spec, workspec_import
+
+    # A plausible cwd: a real directory holding a real board. If any fallback
+    # survives, this is the directory it would silently import into.
+    standing = _board(tmp_path, "standing-in")
+    monkeypatch.chdir(standing)
+    # A person's shell: the permission table is not what refuses here.
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+
+    spec = tmp_path / "no-workspace.yaml"
+    doc = yaml.safe_load(_spec_text())
+    doc.pop("workspace", None)
+    spec.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    asked = []
+    monkeypatch.setattr(workspec_import, "DaemonBackend",
+                        lambda *a, **k: asked.append((a, k)))
+    args = argparse.Namespace(file=str(spec), leader="shared:s29",
+                              profile="", json=False)
+    assert cli_spec._cmd_import(args) == 2
+    err = capsys.readouterr().err
+    assert "names no workspace" in err
+    assert "claunch workspace add" in err
+    # Nothing was handed to the daemon, and the cwd was never adopted.
+    assert asked == []
+    assert str(standing) not in err
+
