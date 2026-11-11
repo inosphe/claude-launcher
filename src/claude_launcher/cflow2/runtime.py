@@ -2220,28 +2220,42 @@ def _delegation_verifies(r: Run, rec: Dict[str, Any]) -> List[ir.Node]:
 def brief(r: Run, did: str) -> Dict[str, Any]:
     """What a delegate gets: rendered prompts of the subtree's tasks in order,
     the return schema, the rules, the route plan -- and, for a subtree with
-    control structure, the nested run it drives."""
+    control structure, the nested run it drives.
+
+    A task of the subtree that has already entered reads the definition text
+    it entered under (:func:`_subtree_srcs`, claunch-kivuk): a definition
+    replaced while the delegation is open must not reword a task already under
+    way, which is the rule every other prompt path follows (claunch-f1og0).
+    A task not yet entered reads the definition as it stands now -- the point
+    of the replacement is that it reaches what has not started."""
     rec = r.state["delegations"][did]
     iid = rec["instance"]
     node = r.chart.node(rec["node"])
     env = r.env(iid) if iid in r.inst else r.env(None)
+    srcs = _subtree_srcs(r, iid if iid in r.inst else None)
     tasks = []
     rule_ids: List[str] = []
+    rule_bodies: Dict[str, Dict[str, Any]] = {}
     for n in _subtree(r.chart, node.id):
         if n.type != ir.T_TASK:
             continue
+        src = srcs.get(n.id)
         tasks.append({
             "node": n.id, "label": n.label or None, "title": n.get("title"),
-            "prompt": node_prompt(r, n, env), "done_when": n.get("done_when"),
+            "prompt": node_prompt(r, n, env, src), "done_when": n.get("done_when"),
             "verify": n.get("verify"), "returns": returns_of(n),
             "effects": n.get("effects") or [],
         })
+        frozen = _src_rules(src) if src is not None else None
         for rid in n.get("rules") or []:
             if rid not in rule_ids:
                 rule_ids.append(rid)
+            if frozen and rid in frozen and rid not in rule_bodies:
+                # the body the task's own prompt was rendered from
+                rule_bodies[rid] = frozen[rid]
     rules = []
     for rid in rule_ids:
-        body = r.chart.rules.get(rid) or {}
+        body = rule_bodies.get(rid) or r.chart.rules.get(rid) or {}
         if not rule_active(body, env):
             continue
         rules.append({"id": rid, "text": body.get("text")})
@@ -7658,6 +7672,39 @@ def _src_of(r: Run, iid: str) -> Optional[Dict[str, Any]]:
     state written before ``prompt_src`` existed."""
     src = (r.inst.get(iid) or {}).get("prompt_src")
     return src if isinstance(src, dict) else None
+
+
+def _subtree_srcs(r: Run, root_iid: Optional[str]) -> Dict[str, Dict[str, Any]]:
+    """The frozen definition text of the delegated subtree's instances that
+    have already entered, keyed by node id (claunch-kivuk).
+
+    :func:`brief` renders a delegate's task prompts, and a definition replaced
+    while the delegation is open must not reword a task that already entered
+    -- the rule the task row (:func:`_task_prompt`), the ask row
+    (:func:`_describe_ask`) and the choice row (:func:`_frozen_prompt`)
+    already follow (claunch-f1og0). The instance that matters in practice is
+    the delegation root itself: the delegating run enters it before the brief
+    is handed out, so its own ``prompt_src`` is the text it was started with.
+    Deeper instances are walked too -- a subtree re-entered inline after a
+    failed delegation leaves them behind.
+
+    A node with no instance is left out on purpose: a task not yet started
+    reads the definition as it stands now, which is the point of replacing
+    it. When one node has several instances the earliest wins; they entered
+    under the same definition unless a replacement landed between them, and
+    the brief cannot carry two prompts for one task."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if not root_iid or root_iid not in r.inst:
+        return out
+    queue = [root_iid]
+    while queue:
+        iid = queue.pop(0)
+        src = _src_of(r, iid)
+        node_id = r.inst[iid].get("node")
+        if src is not None and node_id and node_id not in out:
+            out[node_id] = src
+        queue.extend(r.children_of(iid))
+    return out
 
 
 def _frozen_prompt(r: Run, iid: str, node: ir.Node, env: Dict[str, Any]) -> str:
