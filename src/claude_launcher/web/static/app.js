@@ -30129,11 +30129,18 @@ $("term-wf").addEventListener("pointermove", (e) => {
   const dx = e.clientX - floatDrag.x;
   const dy = e.clientY - floatDrag.y;
   if (mode === "size") {
-    // The box grows from its corner while its right/bottom edges stay put.
-    const maxW = Math.max(FLOAT_MIN_W, box.main.width - box.right - FLOAT_EDGE);
-    const maxH = Math.max(FLOAT_MIN_H, box.main.height - box.bottom - FLOAT_EDGE);
-    floatDrag.live = { ...box, w: clampFloat(box.w + dx, FLOAT_MIN_W, maxW),
-                             h: clampFloat(box.h + dy, FLOAT_MIN_H, maxH) };
+    // The corner under the hand moves and the opposite one stays put
+    // (claunch-ymx0c). The box is placed by its right/bottom offsets, so
+    // shrinking those by exactly what the width/height gained is what holds
+    // the left/top edges still: the grip is on the bottom-right, and that is
+    // the edge the hand is dragging. Growth stops where the corner reaches
+    // #main's edge (its offset at 0) — past that the anchor cannot be kept.
+    const maxW = Math.max(FLOAT_MIN_W, box.w + box.right);
+    const maxH = Math.max(FLOAT_MIN_H, box.h + box.bottom);
+    const w = clampFloat(box.w + dx, FLOAT_MIN_W, maxW);
+    const h = clampFloat(box.h + dy, FLOAT_MIN_H, maxH);
+    floatDrag.live = { ...box, w, h,
+      right: box.right - (w - box.w), bottom: box.bottom - (h - box.h) };
   } else {
     // Moving right (or down) takes that much off the offset from the edge.
     floatDrag.live = { ...box,
