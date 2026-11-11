@@ -39,12 +39,15 @@ def ws(tmp_path, monkeypatch):
     return row
 
 
-async def _serve(tmp_path, board):
+async def _serve(tmp_path, board, board_root="unset"):
     from aiohttp.test_utils import TestClient, TestServer
 
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
     mm = MeshManager(mgr, root=tmp_path / "mesh")
-    app = build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=mm, beads=board)
+    extra = {} if board_root == "unset" else {"beads_board_root": board_root}
+    app = build_app(
+        mgr, "sekrit", started_at=time.monotonic(), mesh=mm, beads=board, **extra
+    )
     client = TestClient(TestServer(app))
     await client.start_server()
     return client
@@ -343,6 +346,188 @@ def test_a_relocated_board_is_created_and_moved_onto_its_path(tmp_path, ws, repo
             # needs one discoverable from the directory it runs in.
             assert (elsewhere / ".beads").is_dir()
             assert doc["board"]["exists"] is True
+        finally:
+            await client.close()
+
+    _run(run)
+
+
+# --------------------------------------------------------------------------- #
+# where the board list's fallback root comes from (claunch-6d3ih)
+# --------------------------------------------------------------------------- #
+#: The three routes below all draw the board list from one value fixed at
+#: startup: ``app["beads_board_root"]``. Before claunch-6d3ih each of them
+#: recomputed it per request as ``repo_root(os.getcwd())``, and when that
+#: answer was ``None`` the ``claunch-default`` row vanished from the list --
+#: so ``reset`` answered ``{"board": None}`` (a 200 with no board in it) and
+#: ``init`` answered 404, and the only path that brings the default board
+#: back after a reset was shut. These tests pin the two meanings of ``None``
+#: apart: no root at all (outside a repository -- the row is absent by
+#: design) versus a root whose database does not exist yet (the row must be
+#: there, with ``exists: False``, so Create can make the file).
+
+
+def _unpinned():
+    """The state after the Settings card's "reset" on the default board.
+
+    Called *after* the app is built, not before: :func:`build_app` pins
+    ``claunch-default`` at startup (:func:`beads_db.ensure_default`), so a
+    clear that ran first would be undone by the boot this test is supposed
+    to exercise.
+    """
+    beads_db.clear_db(beads_db.DEFAULT_BOARD)
+
+
+def test_reset_then_set_and_init_work_while_the_default_board_is_unpinned(
+    tmp_path, ws, repo
+):
+    """(a) Unpinned, and the fixed root names somewhere boardless.
+
+    The answer is judged on the `board` field of the two writes, not on
+    whether a row happens to be in the list: the defect this guards against
+    was exactly a 200 carrying ``{"board": None}``, so a test that only
+    counted rows would pass while the route's answer was still empty.
+    """
+    board = _board(FakeBr(), repo)
+    # A directory that is not a repository and holds no board: the row is
+    # drawn from the root alone, and drawn all the same.
+    bare = tmp_path / "bare"
+    bare.mkdir()
+
+    async def run():
+        client = await _serve(tmp_path, board, board_root=bare)
+        try:
+            _unpinned()
+            rows = {
+                r["board"]: r
+                for r in (await (
+                    await client.get("/api/beads/settings", headers=BEARER)
+                ).json())["boards"]
+            }
+            assert beads_db.DEFAULT_BOARD in rows
+            assert rows[beads_db.DEFAULT_BOARD]["exists"] is False
+
+            # reset
+            resp = await client.put(
+                f"/api/beads/settings/{beads_db.DEFAULT_BOARD}",
+                json={"db": None}, headers=BEARER,
+            )
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["board"] is not None, doc
+            assert doc["board"]["board"] == beads_db.DEFAULT_BOARD
+            assert Path(doc["board"]["db"]) == (
+                bare / ".beads" / "beads.db"
+            )
+
+            # Create
+            resp = await client.post(
+                f"/api/beads/settings/{beads_db.DEFAULT_BOARD}/init",
+                headers=BEARER,
+            )
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["board"] is not None, doc
+            assert doc["board"]["exists"] is True
+            assert (bare / ".beads" / "beads.db").is_file()
+        finally:
+            await client.close()
+
+    _run(run)
+
+
+def test_an_unpinned_default_board_is_absent_outside_any_repository(
+    tmp_path, ws, repo
+):
+    """(b) Unpinned and no root at all -- the row is absent **by design**.
+
+    ``repo_root`` answers ``None`` for a directory no git repository and no
+    registered workspace claims, and ``default_ref`` then draws no row:
+    there is nowhere for that board to be, so reset and Create have nothing
+    to act on. Both answering 404 is the correct behaviour here, and it is
+    what tells this case apart from (a) -- if the two were collapsed, a fix
+    for (a) would silently invent a board location.
+    """
+    board = _board(FakeBr(), repo)
+
+    async def run():
+        client = await _serve(tmp_path, board, board_root=None)
+        try:
+            _unpinned()
+            rows = {
+                r["board"]: r
+                for r in (await (
+                    await client.get("/api/beads/settings", headers=BEARER)
+                ).json())["boards"]
+            }
+            assert beads_db.DEFAULT_BOARD not in rows
+            # The registered workspace is still listed -- it does not depend
+            # on the fallback root at all.
+            assert "alpha" in rows
+
+            resp = await client.put(
+                f"/api/beads/settings/{beads_db.DEFAULT_BOARD}",
+                json={"db": None}, headers=BEARER,
+            )
+            assert resp.status == 404, await resp.text()
+
+            resp = await client.post(
+                f"/api/beads/settings/{beads_db.DEFAULT_BOARD}/init",
+                headers=BEARER,
+            )
+            assert resp.status == 404, await resp.text()
+        finally:
+            await client.close()
+
+    _run(run)
+
+
+def test_a_root_with_no_database_yet_gets_a_row_and_init_makes_the_file(
+    tmp_path, ws, repo
+):
+    """(c) The root exists as a directory; its board does not exist yet.
+
+    "Nowhere to put it" and "not there yet" are different answers, and this
+    is the second: the row must be drawn with ``exists: False`` so the card
+    can offer Create, and Create must make the database at that root.
+    ``pick_default_root`` deliberately says ``None`` for the same directory
+    -- pinning requires a database that already holds issues -- so this test
+    is also the place the two rules are seen not to have been merged.
+    """
+    br = FakeBr()
+    board = _board(br, repo)
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    # The pin rule, on the same directory, says no. Unchanged by 6d3ih.
+    assert beads_db.pick_default_root([fresh]) is None
+
+    async def run():
+        client = await _serve(tmp_path, board, board_root=fresh)
+        try:
+            _unpinned()
+            rows = {
+                r["board"]: r
+                for r in (await (
+                    await client.get("/api/beads/settings", headers=BEARER)
+                ).json())["boards"]
+            }
+            row = rows[beads_db.DEFAULT_BOARD]
+            assert row["exists"] is False
+            assert Path(row["db"]) == fresh / ".beads" / "beads.db"
+
+            resp = await client.post(
+                f"/api/beads/settings/{beads_db.DEFAULT_BOARD}/init",
+                headers=BEARER,
+            )
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["board"]["exists"] is True
+            # br ran in the root the row named, so nothing had to be moved.
+            assert [Path(i["cwd"]) for i in br.inits] == [fresh]
+            assert [i["prefix"] for i in br.inits] == [
+                beads_db.prefix_for(beads_db.DEFAULT_BOARD)
+            ]
+            assert (fresh / ".beads" / "beads.db").is_file()
         finally:
             await client.close()
 
