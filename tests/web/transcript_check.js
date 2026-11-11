@@ -982,7 +982,8 @@ env.set = (o) => {
   syncTermHeader();
 };`);
     run((id) => nodes[id],
-        { querySelectorAll: (sel) => (sel === 'input[name="term-view"]' ? radios : []) }, env);
+        { body: { classList: cls() },
+          querySelectorAll: (sel) => (sel === 'input[name="term-view"]' ? radios : []) }, env);
     const view = () => radios.find((r) => r.checked)?.value;
     return { nodes, attrs, env, view };
   }

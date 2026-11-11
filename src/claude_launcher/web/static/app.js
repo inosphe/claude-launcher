@@ -27962,6 +27962,10 @@ function syncTermHeader() {
   let bar = true;
   try { bar = transcriptBlockbar; } catch {}
   $("term-header")?.classList.toggle("hidden", !up);
+  // The canvas of floating windows starts under this head (floatCanvasTop),
+  // and a head that has just come up is taller than one that is hidden: the
+  // windows were measured against the old edge, so they are cut again.
+  if (document.body.classList.contains("split-float")) clampFloatWins();
   document.querySelectorAll('input[name="term-view"]').forEach((input) => {
     input.checked = input.value === (html ? "html" : "cli");
   });
@@ -28873,7 +28877,7 @@ function syncSplitPane() {
   if (float) {
     // The canvas starts under the session's head (floatCanvasTop): the
     // header stays pressable above every window.
-    $("main").style.setProperty("--float-top", `${floatCanvasTop($("main").getBoundingClientRect())}px`);
+    paintFloatTop();
     // The canvas: the session's window first, then a window per open kind.
     // Nothing is exclusive here — several panes are up at once, each with
     // its own poll, and closing one leaves the rest.
@@ -30007,7 +30011,10 @@ function openSplit(name, kind = "run", opts) {
       mode: kind, api, storageKey: threadsReadKey(), lead: frame.lead,
       onQaChange: () => refreshQaRail(),
       onThreadsChange: () => { refreshThreadsRail(); },
-      onMode: (m) => setPaneMode(name, kind, m),
+      // The record's kind, read when the tab is pressed: setPaneMode renames
+      // it in place, so the kind this pane was opened with is only the first
+      // answer (a captured `kind` turns the second tab press into a no-op).
+      onMode: (m) => setPaneMode(name, rec.kind, m),
     });
     return rec;
   }
@@ -30031,16 +30038,33 @@ function setPaneMode(name, from, to) {
   // The record is keyed by kind; a tab press renames it in place and moves
   // the pane itself, so its DOM, its composer and its scroll position stay.
   const rec = paneFor(from);
+  // The box the window has while it is still the old kind: a tab press moves
+  // the contents, not the window.
+  const keptBox = rec && rec.win ? lay.floats[from] : null;
   if (rec) {
     splitPanes.delete(from);
     rec.kind = to;
     splitPanes.set(to, rec);
     if (rec.frame && rec.frame.root) rec.frame.root.dataset.kind = to;
+    // A floating window's host is looked up by its kind — the head drag and
+    // the × both read it (writeWinBox, dropFloatWin). A stale key writes the
+    // box under the old kind and leaves the host behind when the window
+    // closes, so the map and the host's own key move with the record.
+    if (rec.win && rec.host && rec.host.dataset && floatWins.get(from) === rec.host) {
+      floatWins.delete(from);
+      floatWins.set(to, rec.host);
+      rec.host.dataset.kind = to;
+    }
   }
   globalThis.TalkPane?.setMode(to);
   if (lay.float) {
     const panes = (lay.floatPanes || []).map((k) => (k === from ? to : k));
-    setSessLayout(name, { floatPanes: [...new Set(panes)] });
+    const patch = { floatPanes: [...new Set(panes)] };
+    if (keptBox && keptBox.w != null) {
+      patch.floats = { ...lay.floats, [to]: keptBox,
+                       [from]: { w: null, h: null, right: null, bottom: null } };
+    }
+    setSessLayout(name, patch);
     return;
   }
   setSessLayout(name, { split: true, pane: to });
@@ -30184,7 +30208,12 @@ function floatPanesAfterPress(lay, pane) {
   const has = (k) => panes.includes(k);
   const isTalk = (k) => k === "qa" || k === "threads";
   if (isTalk(pane)) {
-    if (has("both")) return [pane === "qa" ? "threads" : "qa"];
+    // "both" is the two conversation columns in one window: pressing either
+    // button takes that column down and leaves the other, and the windows
+    // that are neither talk windows stay up.
+    if (has("both")) {
+      return [...panes.filter((k) => k !== "both"), pane === "qa" ? "threads" : "qa"];
+    }
     if (has(pane)) return panes.filter((k) => k !== pane);
     const other = pane === "qa" ? "threads" : "qa";
     if (has(other)) return [...panes.filter((k) => k !== other), "both"];
@@ -30214,6 +30243,13 @@ function showPaneChoice(name, pane) {
   const lay = sessLayoutFor(name);
   if (lay.float) {
     const panes = (lay.floatPanes || []).slice();
+    // Only a conversation pane is already shown by the "both" window; any
+    // other pane is its own window, so it opens beside whatever is up.
+    if (!isTalkPane(pane)) {
+      if (panes.includes(pane)) return;
+      setSessLayout(name, { floatPanes: [...panes, pane] });
+      return;
+    }
     if (panes.some((k) => talkShows(k, pane))) return;
     const other = pane === "qa" ? "threads" : "qa";
     const next = panes.includes(other)
@@ -30222,9 +30258,9 @@ function showPaneChoice(name, pane) {
     setSessLayout(name, { floatPanes: next });
     return;
   }
-  if (lay.split && talkShows(lay.pane, pane)) return;
+  if (isTalkPane(pane) && lay.split && talkShows(lay.pane, pane)) return;
   setSessLayout(name, { split: true,
-    pane: lay.split && lay.pane === "threads" ? "both" : pane });
+    pane: lay.split && lay.pane === "threads" && isTalkPane(pane) ? "both" : pane });
 }
 
 /* The bar between the two. The ratio is applied live while the hand moves
@@ -30304,20 +30340,37 @@ function floatFloor(main) {
 
 /* The canvas starts under the session's head, not at #main's top edge: the
    header is where the reader presses the buttons that open and close these
-   windows, and a session window filling the column must not cover it. The
-   answer is the docked terminal's top while it is still in the column (the
-   box the reader is floating), and the session head's bottom after that. */
+   windows, and a session window filling the column must not cover it. Two
+   edges say where that is — the head's bottom, and the docked terminal's top
+   (the box the reader is floating, which is where the column begins). The
+   lower of the two wins: the header's own padding overlaps the terminal's
+   first rows, and a window placed at the terminal's top would eat it. */
 function floatCanvasTop(main) {
-  const term = $("terminal");
-  const tr = term && term.parentNode === $("main")
-    && typeof term.getBoundingClientRect === "function"
-    ? term.getBoundingClientRect() : null;
-  if (tr && tr.height > 0) return Math.max(0, Math.round(tr.top - main.top));
-  const head = $("term-header");
-  const hr = head && typeof head.getBoundingClientRect === "function"
-    ? head.getBoundingClientRect() : null;
-  if (hr && hr.height > 0) return Math.max(0, Math.round(hr.bottom - main.top));
-  return 0;
+  const edge = (node, side, inMain) => {
+    const ok = node && typeof node.getBoundingClientRect === "function"
+      && (!inMain || node.parentNode === $("main"));
+    const r = ok ? node.getBoundingClientRect() : null;
+    if (!r || !r.height) return null;
+    return Math.round((side === "bottom" ? r.bottom : r.top) - main.top);
+  };
+  const head = edge($("term-header"), "bottom", false);
+  const term = edge($("terminal"), "top", true);
+  return Math.max(0, Math.max(head || 0, term || 0));
+}
+
+/* The canvas top as last painted on #main. The head's height settles after
+   the first paint (its title, its timer pills), so this is repainted whenever
+   the head's own size changes rather than measured once. */
+let floatTopPx = -1;
+
+function paintFloatTop() {
+  const main = $("main");
+  if (!main) return false;
+  const top = floatCanvasTop(main.getBoundingClientRect());
+  if (top === floatTopPx) return false;
+  floatTopPx = top;
+  main.style.setProperty("--float-top", `${top}px`);
+  return true;
 }
 
 function raiseFloatWin(host) {
@@ -30391,11 +30444,14 @@ function openSessionWindow(name) {
     win.classList.remove("hidden");
     floatWins.set(SESSION_WIN, win);
     raiseFloatWin(win);
-    // Remember the box it opened in. Otherwise the next reconcile (opening
-    // one more pane, say) would measure the terminal inside the window and
-    // fall back to a different default, resizing the session's window under
-    // the reader for no reason the reader asked for.
-    writeWinBox(win, box);
+    // Remember the box it opened in, once. Otherwise the next reconcile
+    // (opening one more pane, say) would measure the terminal inside the
+    // window and fall back to a different default, resizing the session's
+    // window under the reader for no reason the reader asked for. A box the
+    // reader already has is never rewritten: it may have been tightened to
+    // this viewport, and writing that down would make the shrink permanent.
+    const lay = name ? sessLayoutFor(name) : null;
+    if (!lay || lay.termRect.w == null) writeWinBox(win, box);
     refitSoon(60);
   }
   paintWinBox(win, box);
@@ -30422,8 +30478,11 @@ function winBox(name, key) {
   const saved = key === SESSION_WIN
     ? (lay && lay.termRect) || {}
     : ((lay && lay.floats && lay.floats[key]) || {});
+  // The canvas top: no window may stand above it, or it would cover the
+  // session's head — the buttons that open and close these windows.
+  const top = floatCanvasTop(main);
   const maxW = Math.max(FLOAT_MIN_W, Math.round(main.width - FLOAT_EDGE * 2));
-  const maxH = Math.max(FLOAT_MIN_H, Math.round(main.height - FLOAT_EDGE * 2));
+  const maxH = Math.max(FLOAT_MIN_H, Math.round(main.height - top - FLOAT_EDGE));
   const floor = floatFloor(main);
   let defW, defH, defRight, defBottom;
   if (key === SESSION_WIN) {
@@ -30443,7 +30502,7 @@ function winBox(name, key) {
       defBottom = Math.max(0, Math.round(main.bottom - tr.bottom));
     } else {
       defW = main.width - FLOAT_EDGE * 2;
-      defH = Math.max(FLOAT_MIN_H, main.height - floatCanvasTop(main) - floor - FLOAT_EDGE);
+      defH = Math.max(FLOAT_MIN_H, main.height - top - floor - FLOAT_EDGE);
       defRight = FLOAT_EDGE;
       defBottom = floor;
     }
@@ -30453,17 +30512,21 @@ function winBox(name, key) {
     const order = lay && lay.floatPanes ? lay.floatPanes.indexOf(key) : -1;
     const step = Math.min(FLOAT_STEP * 4, Math.max(0, order) * FLOAT_STEP);
     defW = main.width * 0.55;
-    defH = main.height * 0.5;
+    defH = Math.min(maxH, main.height * 0.5);
     defRight = FLOAT_EDGE + step;
     defBottom = floor + step;
   }
   const w = clampFloat(saved.w != null ? saved.w : defW, FLOAT_MIN_W, maxW);
-  const h = clampFloat(saved.h != null ? saved.h : defH, FLOAT_MIN_H, maxH);
+  let h = clampFloat(saved.h != null ? saved.h : defH, FLOAT_MIN_H, maxH);
   const right = clampFloat(saved.right != null ? saved.right : defRight,
                            0, Math.max(0, Math.round(main.width - w - FLOAT_EDGE)));
   const bottom = clampFloat(saved.bottom != null ? saved.bottom : defBottom,
                             0, Math.max(0, Math.round(main.height - h - FLOAT_EDGE)));
-  return { w, h, right, bottom, main };
+  // Cut to the canvas: the box grows from its bottom edge, so its top is
+  // what crosses the session head first.
+  const room = Math.max(FLOAT_MIN_H, Math.round(main.height - bottom - top));
+  if (h > room) h = room;
+  return { w, h, right, bottom, main, top };
 }
 
 function paintWinBox(host, box) {
@@ -30476,10 +30539,24 @@ function paintWinBox(host, box) {
 
 /* A window that shrinks must not leave any box outside #main. The remembered
    numbers are untouched — this only pulls the painted boxes back in, so each
-   window returns to where the reader left it when the window grows again. */
+   window returns to where the reader left it when the window grows again.
+   The canvas top is repainted here too: it is measured from the session's
+   head, and a resize moves that even when the layout did not change. */
 function clampFloatWins() {
   if (!document.body.classList.contains("split-float")) return;
+  paintFloatTop();
   for (const [key, host] of floatWins) paintWinBox(host, winBox(currentName, key));
+}
+
+/* The session head grows and shrinks on its own — a title arriving, a timer
+   pill ticking, the view radios folding into the overflow menu. The canvas
+   starts under it, so every such change moves the edge the windows are cut
+   to. Only a real change costs a repaint. */
+if (typeof ResizeObserver === "function" && $("term-header")) {
+  new ResizeObserver(() => {
+    if (!document.body.classList.contains("split-float") || !paintFloatTop()) return;
+    for (const [key, host] of floatWins) paintWinBox(host, winBox(currentName, key));
+  }).observe($("term-header"));
 }
 
 /* One write per gesture, at release: localStorage is not a place to stream
@@ -30545,6 +30622,9 @@ $("main").addEventListener("pointermove", (e) => {
   const { mode, box } = floatDrag;
   const dx = e.clientX - floatDrag.x;
   const dy = e.clientY - floatDrag.y;
+  // Neither gesture may take the window's top edge above the canvas top: the
+  // session's head is what opens and closes these windows (floatCanvasTop).
+  const top = Math.max(0, Math.round(box.top != null ? box.top : floatCanvasTop(box.main)));
   if (mode === "size") {
     // The corner under the hand moves and the opposite one stays put
     // (claunch-ymx0c). The box is placed by its right/bottom offsets, so
@@ -30564,7 +30644,7 @@ $("main").addEventListener("pointermove", (e) => {
       right: clampFloat(box.right - dx, 0,
                         Math.max(0, box.main.width - box.w - FLOAT_EDGE)),
       bottom: clampFloat(box.bottom - dy, 0,
-                         Math.max(0, box.main.height - box.h - FLOAT_EDGE)) };
+                         Math.max(0, box.main.height - box.h - top)) };
   }
   paintWinBox(floatDrag.host, floatDrag.live);
 });
@@ -30584,12 +30664,19 @@ $("main").addEventListener("focusin", (e) => {
   if (host) raiseFloatWin(host);
 });
 
-/* The session window's way out of the mode: back to the column, with no pane
-   open — the exclusive state floating mode was entered from. */
+/* The session window's way out of the mode: the terminal goes back into the
+   column and the windows close, leaving the exclusive state floating mode
+   was entered from. The session is not a split pane, so "that panel docked"
+   means the pane the reader had up in the canvas comes back with it — the
+   first window, which is the one the mode was entered from; with no windows
+   at all, the terminal alone is the exclusive state. */
 if ($("term-session-dock")) {
   $("term-session-dock").addEventListener("click", () => {
     if (!currentName) return;
-    setSessLayout(currentName, { float: false, floatPanes: [], split: false, max: false });
+    const lay = sessLayoutFor(currentName);
+    const pane = (lay.floatPanes || [])[0];
+    setSessLayout(currentName, { float: false, floatPanes: [],
+      split: !!pane, pane: pane || lay.pane, max: false });
   });
 }
 

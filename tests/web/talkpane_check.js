@@ -369,9 +369,11 @@ function harness() {
     assert.ok(at("talk-pane.js") > at("threads-pane.js") && at("talk-pane.js") > at("qa-pane.js"));
     assert.ok(at("talk-pane.js") < at("app.js"));
     assert.ok(/isTalkPane\(kind\)\)[\s\S]{0,400}TalkPane\?\.mount\(/.test(app), "openSplit mounts TalkPane");
-    assert.ok(/function setPaneMode\(name, from, to\)[\s\S]{0,400}splitPanes\.delete\(from\)[\s\S]{0,200}TalkPane\?\.setMode\(to\)/.test(app),
+    assert.ok(/function setPaneMode\(name, from, to\)[\s\S]{0,700}splitPanes\.delete\(from\)[\s\S]{0,1200}TalkPane\?\.setMode\(to\)/.test(app),
               "a tab change inside the pane does not reopen it");
-    assert.ok(app.includes('onMode: (m) => setPaneMode(name, kind, m)'));
+    // The record's kind, read at press time: the pane is renamed in place, so
+    // the kind it was opened with is only the first answer.
+    assert.ok(app.includes('onMode: (m) => setPaneMode(name, rec.kind, m)'));
     assert.ok(app.includes('const qaOn = floatChoice ? winShows(floatPanes, "qa") : (docked && talkShows(remembered.pane, "qa"));'));
     assert.ok(/const threadsOn = floatChoice \? winShows\(floatPanes, "threads"\)[\s\S]{0,90}docked && talkShows\(remembered\.pane, "threads"\)/.test(app));
     assert.ok(!/innerHTML/.test(src), "talk-pane.js never assigns HTML");

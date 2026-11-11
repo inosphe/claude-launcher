@@ -4332,8 +4332,14 @@ body.split-float #term-wf {
   box-shadow: 0 14px 40px rgba(0, 0, 0, .6);
 }
 /* The session's window is the panel the pane windows were cut from, so it
-   wears the same frame with a head of its own (its title and the way out). */
-#term-session { z-index: 0; }
+   wears the same frame with a head of its own (its title and the way out).
+   It is a child of #main, not of #term-wf, so its ceiling is the canvas and
+   not the whole column: --float-top is where #term-wf starts, and a window
+   taller than what is left would cover the session's head. */
+#term-session {
+  z-index: 0;
+  height: min(var(--float-h, 380px), calc(100% - var(--float-top, 0px) - 24px));
+}
 .float-win-head {
   flex: none; display: flex; align-items: center; gap: 8px;
   padding: 3px 6px 2px 10px; border-bottom: 1px solid #21262d;

@@ -268,6 +268,91 @@ const rect = (page, sel) => page.locator(sel).evaluate(n => {
               "docked again: the pane is under the bar, not over the terminal: "
               + JSON.stringify({barBack, paneBack}));
 
+    /* --- what a press may and may not take down (claunch-arhf5 review) ----
+       A window keeps its own key as its contents change tabs, a conversation
+       button over "both" leaves the other windows up, and no window reaches
+       above the canvas into the session's head. (The reader's own openings —
+       a new question, a plan decision — are measured in floatpane_check.) */
+    await page.locator("#term-wf .split-frame-floatbox").check();
+    await page.waitForFunction(() =>
+      document.body.classList.contains("split-float"));
+    await page.locator("#term-threadsbtn").click();
+    await page.waitForFunction(() =>
+      !!document.querySelector('#term-wf .float-win[data-kind="threads"]'));
+    // The talk window's tabs: both columns in the same window, same host.
+    const talkWin = page.locator('#term-wf .float-win[data-kind="threads"]');
+    const talkBoxBefore = await rect(page, '#term-wf .float-win[data-kind="threads"]');
+    await talkWin.locator('.talk-tab[data-mode="both"]').click();
+    await page.waitForFunction(() =>
+      !!document.querySelector('#term-wf .float-win[data-kind="both"]'));
+    assert.equal(await page.locator('#term-wf .float-win[data-kind="threads"]').count(), 0,
+                 "the tab press renames the window instead of opening a second one");
+    const talkBoxAfter = await rect(page, '#term-wf .float-win[data-kind="both"]');
+    assert.ok(Math.abs(talkBoxAfter.width - talkBoxBefore.width) < 1
+              && Math.abs(talkBoxAfter.height - talkBoxBefore.height) < 1,
+              "the tab press does not move or resize the window: "
+              + JSON.stringify({before: talkBoxBefore, after: talkBoxAfter}));
+    // Its head still drags it, and the box lands under the kind it has now.
+    // The head's left half is the tabs here (the conversation pane puts them
+    // there), so the grab is the strip between them and the head's controls.
+    const headRect = await rect(page, '#term-wf .float-win[data-kind="both"] .split-frame-head');
+    const tabsRect = await rect(page, '#term-wf .float-win[data-kind="both"] .talk-tabs');
+    const ctlRect = await rect(page, '#term-wf .float-win[data-kind="both"] .split-frame-ctl');
+    const grabX = tabsRect.right + 20;
+    assert.ok(grabX < ctlRect.left,
+              "the head has room to grab between the tabs and its controls: "
+              + JSON.stringify({tabs: tabsRect.right, ctl: ctlRect.left}));
+    await page.mouse.move(grabX, headRect.top + headRect.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(grabX - 180, headRect.top + headRect.height / 2 + 90, {steps: 6});
+    await page.mouse.up();
+    const talkBoxMoved = await rect(page, '#term-wf .float-win[data-kind="both"]');
+    assert.ok(Math.abs(talkBoxMoved.left - talkBoxAfter.left) > 100,
+              "the renamed window drags as itself: "
+              + JSON.stringify({before: talkBoxAfter, after: talkBoxMoved}));
+    const moved = await page.evaluate(() => JSON.parse(localStorage.getItem("claunch_sesslayout:/")).s1);
+    assert.ok(moved.floats.both && moved.floats.both.w > 0
+              && !(moved.floats.threads && moved.floats.threads.w > 0),
+              "the box is written under the window's new kind: " + JSON.stringify(moved.floats));
+    assert.deepEqual(moved.floatPanes.slice().sort(), ["both", "run"],
+                     "the layout's open windows moved with it too");
+
+    // Pressing ? questions over the "both" window takes that column down and
+    // leaves the run window — the others are not collateral.
+    await page.locator("#term-qabtn").click();
+    await page.waitForFunction(() =>
+      !!document.querySelector('#term-wf .float-win[data-kind="threads"]'));
+    assert.equal(await page.locator('#term-wf .float-win[data-kind="run"]').count(), 1,
+                 "a conversation button over 'both' leaves the other windows up");
+    const afterPress = await page.evaluate(() => JSON.parse(localStorage.getItem("claunch_sesslayout:/")).s1);
+    assert.deepEqual(afterPress.floatPanes.slice().sort(), ["run", "threads"],
+                     "one column of 'both' stays, as the other column's window");
+
+    // Nothing reaches above the canvas: a remembered box taller than the
+    // column is cut to the canvas, and the cut is not written back.
+    await page.evaluate(() => {
+      const all = JSON.parse(localStorage.getItem("claunch_sesslayout:/"));
+      all.s1.termRect = { w: 700, h: 5000, right: 12, bottom: 100 };
+      localStorage.setItem("claunch_sesslayout:/", JSON.stringify(all));
+    });
+    await page.reload();
+    await page.waitForFunction(() => document.body.classList.contains("split-float"));
+    await page.locator('#term-wf .float-win[data-kind="run"] .split-frame-body').waitFor();
+    const head = await rect(page, "#term-header");
+    const sessTall = await rect(page, "#term-session");
+    assert.ok(sessTall.top >= head.bottom - 1,
+              "a tall session window stops at its head: "
+              + JSON.stringify({head: head.bottom, win_top: sessTall.top}));
+    assert.ok(await page.evaluate(() => {
+      const b = document.getElementById("term-title").getBoundingClientRect();
+      const el = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+      return !!el && !!el.closest("#term-header");
+    }), "the session's header is still what the reader presses");
+    const keptTall = await page.evaluate(() => JSON.parse(localStorage.getItem("claunch_sesslayout:/")).s1);
+    assert.equal(keptTall.termRect.h, 5000,
+                 "the box was cut to the canvas, not written down at the cut: "
+                 + JSON.stringify(keptTall.termRect));
+
     assert.deepEqual(errors, []);
     console.log("session view browser checks passed");
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }

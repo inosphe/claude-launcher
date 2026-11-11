@@ -59,6 +59,12 @@ function check(name, cond, extra) {
   console.log(`FAIL ${name}${extra === undefined ? "" : ` — ${JSON.stringify(extra)}`}`);
 }
 
+/* The conversation pane's tab press: app.js hands the new mode to
+   TalkPane.setMode and nothing else in this sandbox mounts it, so the calls
+   are recorded here (setPaneMode's other half — the record rename — runs). */
+const talkModes = [];
+globalThis.TalkPane = { setMode: (m) => talkModes.push(m), unmount() {} };
+
 /* ---- stub DOM ---------------------------------------------------------- */
 const MAIN_BOX = { width: 900, height: 620, top: 40, left: 260, right: 1160, bottom: 660 };
 
@@ -124,6 +130,14 @@ function closeSplitKind(kind) {
 }
 function closeSplit() { for (const kind of paneKinds()) closeSplitKind(kind); }
 function applySplitRatio(r) { calls.ratios.push(r); }
+// The session head's own size changes are the observer's business (its title
+// and pills settle after the first paint); the recorded callback is fired by
+// the checks below.
+const resizeObservers = [];
+const ResizeObserver = class {
+  constructor(cb) { this.cb = cb; resizeObservers.push(this); }
+  observe() {} disconnect() {}
+};
 function isOperatorSession() { return false; }
 function operatorQa() { return false; }
 function threadsNews() { return false; }
@@ -135,9 +149,10 @@ const expose = `
 Object.assign(exports, {
   winBox, paintWinBox, clampFloatWins, writeWinBox, raiseFloatWin, winShows,
   sessLayoutFor, setSessLayout, syncSplitPane, toggleSplitPane, splitAfterPress,
-  floatPanesAfterPress, showPaneChoice,
+  floatPanesAfterPress, showPaneChoice, setPaneMode,
   openSessionWindow, closeSessionWindow, openSplit, closeSplitKind, closeSplit,
-  paneFor, paneKinds, splitPanes,
+  paneFor, paneKinds, splitPanes, floatWins,
+  resizeObservers, paintFloatTop,
   floatPanes: () => [...splitPanes.keys()],
   setName: (n) => { currentName = n; },
   setPage: (p) => { currentPage = p; },
@@ -153,7 +168,7 @@ function build(o = {}) {
   };
   const nodes = {};
   for (const id of ["main", "term-split", "term-wf", "term-session", "term-session-body",
-                    "term-session-dock", "terminal", "term-composer",
+                    "term-session-dock", "term-header", "terminal", "term-composer",
                     "term-splitbtn", "term-simsbtn", "term-categorybtn", "term-chartbtn",
                     "term-rebrief", "term-qabtn", "term-threadsbtn", "term-clibtn",
                     "term-vmbtn", "term-wrapupbtn", "term-planbtn", "term-subprocbtn"]) {
@@ -165,6 +180,10 @@ function build(o = {}) {
     ? { top: MAIN_BOX.bottom, bottom: MAIN_BOX.bottom, height: 0, left: MAIN_BOX.left, right: MAIN_BOX.right, width: MAIN_BOX.width }
     : { top: 560, bottom: 660, height: 100, left: MAIN_BOX.left, right: MAIN_BOX.right, width: MAIN_BOX.width };
   nodes["term-composer"].getBoundingClientRect = () => shelf;
+  // The session head above the column: once the terminal has moved into its
+  // own window, this is what the canvas top is measured from (floatCanvasTop).
+  nodes["term-header"].getBoundingClientRect = () =>
+    ({ top: 40, bottom: 120, height: 80, left: MAIN_BOX.left, right: MAIN_BOX.right, width: MAIN_BOX.width });
   // The markup's hidden classes: the bar, the pane slot and the session's
   // window come up only when the layout asks for them.
   for (const id of ["term-split", "term-wf", "term-session"]) nodes[id].classList.add("hidden");
@@ -196,6 +215,7 @@ function build(o = {}) {
     sliceFn("floatPanesAfterPress") +
     sliceFn("toggleSplitPane") +
     sliceFn("showPaneChoice") +
+    sliceFn("setPaneMode") +
     sliceTo("/* ---- floating windows (claunch-xkw8o, claunch-arhf5) ----",
             "/* ------------------------------------------------------------------ */\n/* the rail's width") +
     expose
@@ -371,6 +391,21 @@ function build(o = {}) {
   check("...and hides the window", w.nodes["term-session"].classes.has("hidden"));
 }
 {
+  // A remembered box that had to be tightened to fit this viewport is only
+  // painted that way: writing the fit back would make the shrink permanent,
+  // and the reader's box is what the window returns to on a wider screen.
+  const w = build({ stored: { s15: { float: true, floatPanes: [],
+                                     termRect: { w: 3000, h: 2000, right: 12, bottom: 100 } } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  check("a saved box is painted as it fits, never rewritten to the fit",
+        parseInt(w.nodes["term-session"].style.vars["--float-w"], 10)
+          === MAIN_BOX.width - 24
+        && w.ctx.sessLayoutFor("s15").termRect.w === 3000,
+        { painted: w.nodes["term-session"].style.vars["--float-w"],
+          saved: w.ctx.sessLayoutFor("s15").termRect });
+}
+{
   // Below the breakpoint nothing floats; the choice is kept for when the
   // screen comes back.
   const w = build({ stored: { s15: { float: true, floatPanes: ["run"] } }, narrow: true });
@@ -462,6 +497,131 @@ function build(o = {}) {
         && w.ctx.sessLayoutFor("s15").floats.run.right === 8000);
   w.ctx.clampFloatWins();
   check("clamping again is idempotent", host.style.vars["--float-w"] === style["--float-w"]);
+}
+{
+  // The canvas starts under the session's head; a remembered box taller than
+  // what is left of the column is cut to the canvas rather than drawn over
+  // the head (the buttons above it are how the reader closes these windows).
+  const w = build({ stored: { s15: { termRect: { w: 900, h: 6000, right: 0, bottom: 0 } } } });
+  const box = w.ctx.winBox("s15", "session");
+  check("a box taller than the canvas is cut to it",
+        box.h === MAIN_BOX.height - 80 - 12, box.h);
+  check("...so no window's top edge is above the canvas top",
+        MAIN_BOX.height - box.bottom - box.h >= 80,
+        { top_edge: MAIN_BOX.height - box.bottom - box.h });
+  check("...and the canvas top is the session head's bottom",
+        box.top === 120 - MAIN_BOX.top, box.top);
+}
+{
+  // The head grows after the first paint (its title, its timer pills): the
+  // canvas follows it, and the windows already up are cut again.
+  const w = build({ stored: { s15: { float: true, floatPanes: [],
+                                     termRect: { w: 700, h: 440, right: 12, bottom: 100 } } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  check("the head's size is watched", w.ctx.resizeObservers.length, 1);
+  const before = w.nodes["term-session"].style.vars["--float-h"];
+  w.nodes["term-header"].getBoundingClientRect = () =>
+    ({ top: 40, bottom: 160, height: 120, left: MAIN_BOX.left, right: MAIN_BOX.right, width: MAIN_BOX.width });
+  w.ctx.resizeObservers[0].cb();
+  check("a taller head moves the canvas top down",
+        w.nodes["main"].style.vars["--float-top"] === "120px",
+        w.nodes["main"].style.vars);
+  check("...and the session's window is cut to what is left of the column",
+        before === "440px" && w.nodes["term-session"].style.vars["--float-h"] === "400px",
+        { before, after: w.nodes["term-session"].style.vars["--float-h"] });
+}
+
+/* --- several panes at once, and what a press may not take down ---------- */
+{
+  // A conversation button over the "both" window takes its own column down;
+  // the windows that are neither talk windows stay up (claunch-arhf5 review).
+  const w = build({});
+  check("a conversation press on 'both' leaves the other windows up",
+        w.ctx.floatPanesAfterPress({ floatPanes: ["run", "both"] }, "qa"),
+        ["run", "threads"]);
+  check("...the same from the threads side",
+        w.ctx.floatPanesAfterPress({ floatPanes: ["both"] }, "threads"), ["qa"]);
+  check("a press on a window's own kind still closes only that window",
+        w.ctx.floatPanesAfterPress({ floatPanes: ["run", "sims"] }, "run"), ["sims"]);
+}
+{
+  // A plan, a wrap-up or a new question opens its pane beside what is up:
+  // the "both" window shows the conversation, so it does not already show
+  // them (the docked path skipped these requests outright).
+  const w = build({ stored: { s15: { split: true, pane: "both" } } });
+  w.ctx.showPaneChoice("s15", "plan");
+  check("a plan over an open conversation pane opens the plan",
+        w.ctx.sessLayoutFor("s15").pane, "plan");
+}
+{
+  const w = build({ stored: { s15: { float: true, floatPanes: ["qa"] } } });
+  w.ctx.showPaneChoice("s15", "wrapup");
+  check("floating, a wrap-up request is a window of its own",
+        w.ctx.sessLayoutFor("s15").floatPanes, ["qa", "wrapup"]);
+  w.ctx.showPaneChoice("s15", "threads");
+  check("...while a conversation request still merges into the talk window",
+        w.ctx.sessLayoutFor("s15").floatPanes, ["both", "wrapup"]);
+}
+
+/* --- the conversation window's tabs rename its window with it ----------- */
+{
+  const w = build({ stored: { s15: { float: true, floatPanes: ["run", "both"],
+                                     floats: { both: { w: 420, h: 300, right: 40, bottom: 30 } } } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  const host = w.ctx.paneFor("both").host;
+  w.ctx.setPaneMode("s15", "both", "qa");
+  check("the record moves to the new kind", !w.ctx.paneFor("both") && !!w.ctx.paneFor("qa"));
+  check("...with its window, still on the canvas",
+        w.ctx.paneFor("qa").host === host
+        && w.nodes["term-wf"].kids.includes(host));
+  check("...and the window's own key, which its box and its × are looked up by",
+        host.dataset.kind === "qa" && w.ctx.floatWins.get("qa") === host
+        && !w.ctx.floatWins.has("both"),
+        { kind: host.dataset.kind, keys: [...w.ctx.floatWins.keys()] });
+  check("the box the reader had moves with it, so the window does not jump",
+        w.ctx.winBox("s15", "qa").w === 420
+        && w.ctx.sessLayoutFor("s15").floats.qa.w === 420,
+        w.ctx.winBox("s15", "qa"));
+  // A second tab press carries the record's kind, not the kind it opened as.
+  const rec = w.ctx.paneFor("qa");
+  w.ctx.setPaneMode("s15", rec.kind, "threads");
+  check("a second tab press renames the same window again",
+        !w.ctx.paneFor("qa") && w.ctx.paneFor("threads").host === host
+        && host.dataset.kind === "threads"
+        && w.ctx.sessLayoutFor("s15").floatPanes.includes("threads"),
+        { kinds: w.ctx.paneKinds(), panes: w.ctx.sessLayoutFor("s15").floatPanes });
+  check("...and the pane itself is told, not reopened", talkModes.slice(-2), ["qa", "threads"]);
+  w.ctx.closeSplitKind("threads");
+  check("× takes the window off the canvas, leaving no empty host",
+        !w.nodes["term-wf"].kids.includes(host)
+        && ![...w.ctx.floatWins.values()].includes(host),
+        [...w.ctx.floatWins.keys()]);
+}
+
+/* --- the session window's way out leaves a pane, as the others do ------- */
+{
+  const w = build({ stored: { s15: { float: true, floatPanes: ["run", "sims"] } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  w.nodes["term-session-dock"].fire("click");
+  const lay = w.ctx.sessLayoutFor("s15");
+  check("docking the session window returns to one docked pane, not none",
+        lay.float === false && lay.floatPanes.length === 0
+        && lay.split === true && lay.pane === "run", lay);
+  check("...the one the canvas was entered from",
+        !!w.ctx.paneFor("run") && w.ctx.paneFor("run").win === false);
+}
+{
+  // With nothing but the session up there is no pane to bring back.
+  const w = build({ stored: { s15: { float: true, floatPanes: [] } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  w.nodes["term-session-dock"].fire("click");
+  const lay = w.ctx.sessLayoutFor("s15");
+  check("with no windows up the terminal alone is the exclusive state",
+        lay.float === false && lay.split === false && lay.floatPanes.length === 0, lay);
 }
 
 /* --- the drags ----------------------------------------------------------- */
@@ -555,6 +715,27 @@ function inWin(win, part) {
         { left: leftOf(lay.floats.run), top: topOf(lay.floats.run) });
 }
 {
+  // The session's grip grows the window from its bottom-right corner while
+  // the opposite corner holds still (claunch-ymx0c), so the top edge cannot
+  // move towards the session head however far the hand drags.
+  const w = build({ stored: { s15: { float: true, floatPanes: [],
+                                     termRect: { w: 600, h: 200, right: 12, bottom: 100 } } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  const main = w.nodes["main"];
+  const grip = inWin(w.nodes["term-session"], "grip");
+  main.fire("pointerdown", ev(grip, 800, 600));
+  main.fire("pointermove", ev(grip, 890, 1400));
+  main.fire("pointerup", ev(grip, 890, 1400));
+  const term = w.ctx.sessLayoutFor("s15").termRect;
+  check("sizing the session's window grows it and keeps its top edge still",
+        term.h === 300 && term.bottom === 0, term);
+  check("...which is the top edge it started with, below the canvas top",
+        MAIN_BOX.height - term.bottom - term.h === 320
+        && MAIN_BOX.height - term.bottom - term.h > 80,
+        MAIN_BOX.height - term.bottom - term.h);
+}
+{
   const w = build({ stored: { s15: { float: true, floatPanes: ["run"],
                                      termRect: { w: 600, h: 400, right: 12, bottom: 100 } } } });
   w.ctx.setName("s15");
@@ -626,8 +807,8 @@ check("the markup carries the session's window and its way out",
       && /id="term-session-dock"/.test(html));
 check("a shrinking window re-clamps every window, not one",
       /clampFloatWins\(\);/.test(app));
-check("the conversation pane moving modes renames its window in place",
-      /function setPaneMode\(name, from, to\)[\s\S]{0,400}splitPanes\.delete\(from\)/.test(app));
+check("the conversation pane's tab press hands over the record's kind",
+      /onMode: \(m\) => setPaneMode\(name, rec\.kind, m\)/.test(app));
 
 if (failures) { console.log(`${failures} check(s) failed`); process.exit(1); }
 console.log("all floating-mode checks passed");
