@@ -17,20 +17,41 @@ puts it in the push detail the run's journal keeps (claunch-0ka8c). The walk
 itself is unchanged by that: a leader that cannot take this repository is
 still no target, exactly as it is for an independent request.
 
-The mesh leader is a ``leader``-role member of a mesh the worker is in, taken
-only when it is one of the worker's direct ancestors or a sibling (the same
-parent; two sessions with no parent count as siblings) of the worker or of one
-of those ancestors -- so a leader beside a parent that cannot merge (a
-free-role root with no workflow) takes the request (claunch-g0ttr). Never a
-child, a cousin or a sibling's child. Not exactly one such leader that can
-merge is a skip.
+The mesh leader is found in two passes.
 
-A session *can merge* when it is live, holds the ``merger`` role in a mesh
-the worker is in (a ``leader`` is taken as holding it; roles are mesh
-membership, so that is where they are read -- claunch-lhgfx), and drives, in a
-checkout of the worker's own repository, a run that holds a landing queue. One
-whose queues are all in other repositories is skipped with those repositories
-named (claunch-u7nu3).
+First, a ``leader``-role member of a mesh the worker is in, taken only when it
+is one of the worker's direct ancestors or a sibling (the same parent; two
+sessions with no parent count as siblings) of the worker or of one of those
+ancestors -- so a leader beside a parent that cannot merge (a free-role root
+with no workflow) takes the request (claunch-g0ttr). Never a child, a cousin or
+a sibling's child.
+
+Second, when the first pass names nobody, **any** ``leader``-role member of
+this daemon that drives a landing queue in the worker's repository, read from
+every mesh this daemon holds -- the worker's own meshes included, so a mesh it
+is not a member of is not a blind spot (claunch-t9rj8). This pass exists
+because the ship and the roster do not always agree: a worker joined to one
+mesh and the leader that integrates its repository in another never meet under
+the first pass, and the request fell through to a person on every landing
+(measured on claunch-6d3ih: worker in ``gds6``, leader ``s29`` in ``claunch``
+holding that repository's queue). The sibling-or-ancestor rule above is the
+first pass's, and it is not applied here: what makes a wide candidate the right
+one is the queue it holds for this repository, not where it sits in the tree.
+Locality and the repository rule are applied to it unchanged, and two
+candidates are the same skip as two in the first pass -- a union that guessed
+would be worse than no answer.
+
+The repository rule is what keeps this from being a widening of the wrong
+kind: a leader of another repository (gds6's ``s15`` beside a claunch worker)
+is passed over by name in both passes.
+
+A session *can merge* when it is live, holds the ``merger`` role in a mesh the
+target's role was read in -- the worker's, for the first pass; the candidate's
+own, for the second (a ``leader`` is taken as holding it; roles are mesh
+membership, so that is where they are read -- claunch-lhgfx) -- and drives, in
+a checkout of the worker's own repository, a run that holds a landing queue.
+One whose queues are all in other repositories is skipped with those
+repositories named (claunch-u7nu3).
 With no mesh manager at all (a daemon or test without one) the role is not
 checked. When it drives
 several, one is picked without asking: a main run first, whatever its order,
@@ -112,10 +133,34 @@ class Target:
     #: the merging ancestor is the leader), else empty. Only set with a
     #: holder: a demotion that found nobody is the plain "no target".
     demoted: str = ""
+    #: The mesh the target's ``leader`` role was read in, when that mesh is
+    #: not one the worker is a member of; else empty. Only the wide pass sets
+    #: it (claunch-t9rj8), and it is here because that pass is the one
+    #: arrangement where the target's roster and the worker's are different
+    #: meshes -- a reader looking at ``owner='s29'`` beside a worker in
+    #: ``gds6`` alone otherwise has no way to see where that name came from.
+    #: ``docs/cflow-v2.md``'s "라우팅 명부" section is where the two rosters
+    #: are written down (claunch-eyz0s.1); this carries the one case that
+    #: difference decides.
+    found_in: str = ""
 
     def note(self) -> str:
-        """``"[<demoted>; ]<passed>; fell back to 'X' at <cwd>: "`` when the
-        request did not go to the parent or was demoted, else empty."""
+        """``"[found in mesh '<m>' (not one of the worker's own); ][<demoted>;
+        ]<passed>; fell back to 'X' at <cwd>: "`` when there is something to
+        say, else empty.
+
+        ``found_in`` is the first thing worth saying, not a decoration on a
+        detour someone else created (claunch-t9rj8): a target whose role was
+        read in a mesh the worker is not in **is** the detour, and the main
+        path that produces one -- ``independent``, with no parent and nothing
+        passed over -- has no other head to hang it on. Measured on this
+        repository's own arrangement: with ``head and self.found_in`` the
+        gate said ``found in mesh 'claunch'`` and the journal said nothing.
+
+        A target with no ``found_in`` and nothing passed over still leaves
+        this empty, which is the plain "no detour" note every earlier caller
+        reads.
+        """
         if self.holder is None:
             return ""
         head = ""
@@ -123,6 +168,9 @@ class Target:
             head = f"{'; '.join(self.passed)}; fell back to {self.owner!r} at {self.holder.cwd}"
         if self.demoted:
             head = f"{self.demoted}; {head}" if head else self.demoted
+        if self.found_in:
+            where = f"found in mesh {self.found_in!r} (not one of the worker's own)"
+            head = f"{where}; {head}" if head else where
         return f"{head}: " if head else ""
 
 
@@ -157,6 +205,31 @@ class Router:
             out.append(name)
             name = self.parent_of(name)
         return out
+
+    def _role_here(self, mname: str, name: str,
+                   blind: Optional[List[str]] = None) -> str:
+        """Why ``name`` holds no ``merger`` role in mesh ``mname`` itself, or
+        empty when it does. The wide pass's reading of the role: one named
+        mesh, not the worker's whole membership (see :meth:`merger`).
+
+        Same locality rule as :meth:`merger_role` -- a handle a mirrored mesh
+        carries for another machine's session of the same name speaks for
+        nobody.
+        """
+        if self.mesh is None:
+            return ""
+        try:
+            mesh = self.mesh.get(mname)
+        except Exception:
+            if blind is not None:
+                blind.append(f"mesh {mname!r} could not be read for {name!r}")
+            return f"holds a role in mesh {mname!r} that could not be read"
+        for m in mesh.members.values():
+            if m.session != name or not self.mesh.is_local_member(mesh, m):
+                continue
+            if MERGER in m.roles or LEADER in m.roles:
+                return ""
+        return f"holds no {MERGER!r} role in mesh {mname!r}"
 
     def merger_role(self, scope: str, name: str,
                     blind: Optional[List[str]] = None) -> str:
@@ -215,11 +288,20 @@ class Router:
         return False
 
     def merger(self, name: str, repo: Optional[str], scope: str = "",
-               blind: Optional[List[str]] = None) -> Tuple[Optional[Holder], str]:
+               blind: Optional[List[str]] = None,
+               role_in: Optional[str] = None) -> Tuple[Optional[Holder], str]:
         """(holder, why): the run of ``name`` the request goes on, or why
         ``name`` cannot merge. ``scope`` is the worker whose meshes the
         ``merger`` role is read in, and ``blind`` collects what could not be
-        read (see :meth:`merger_role`)."""
+        read (see :meth:`merger_role`).
+
+        ``role_in`` names the mesh the role is read in instead -- the wide
+        pass (:meth:`wide`) found its candidate as a member of a mesh the
+        worker may not be in, so asking :meth:`merger_role` (which reads the
+        worker's meshes) would pass over the very leader it just found.
+        Everything after the role is the same in both passes: a live
+        session, a queue run in this repository.
+        """
         session = self._session(name)
         if session is None:
             return None, "is not a session of this daemon"
@@ -230,7 +312,8 @@ class Router:
             # (claunch-5l35i). Refusing it routed a request away from an idle
             # leader as if it had ended (claunch-1brxe).
             return None, "has exited"
-        why = self.merger_role(scope, name, blind)
+        why = (self._role_here(role_in, name, blind) if role_in is not None
+               else self.merger_role(scope, name, blind))
         if why:
             return None, why
         try:
@@ -281,12 +364,13 @@ class Router:
                     demoted = demotion(name, f"{who} {name!r} is the mesh leader")
                 return Target(name, holder, passed=tuple(passed), demoted=demoted)
             passed.append(f"{'parent' if depth == 0 else 'ancestor'} {name!r} {why}")
-        owner, holder, why = self.leader(scope, chain, repo, tried=set(chain), blind=blind)
+        owner, holder, why, found_in = self.leader(scope, chain, repo,
+                                                   tried=set(chain), blind=blind)
         if holder is not None:
             reason = ("this session has no parent session" if not chain
                       else "no direct ancestor can take the landing")
             return Target(owner, holder, passed=tuple(passed),
-                          demoted=demotion(str(owner), reason))
+                          demoted=demotion(str(owner), reason), found_in=found_in)
         return Target(why="; ".join(passed + [f"mesh leader fallback: {why}"]),
                       passed=tuple(passed), undecidable=bool(blind))
 
@@ -298,32 +382,35 @@ class Router:
             self.parents[scope] = parent
         repo = cflow_landing.common_dir(cwd)
         blind: List[str] = []
-        owner, holder, why = self.leader(scope, self.ancestors(scope), repo, tried=set(),
-                                         blind=blind)
+        owner, holder, why, found_in = self.leader(scope, self.ancestors(scope), repo,
+                                                   tried=set(), blind=blind)
         if holder is None:
             return Target(why=f"mesh leader: {why}", undecidable=bool(blind))
-        return Target(owner, holder)
+        return Target(owner, holder, found_in=found_in)
 
     def leader(self, scope: str, chain: Sequence[str], repo: Optional[str], *,
                tried: set, blind: Optional[List[str]] = None,
-               ) -> Tuple[Optional[str], Optional[Holder], str]:
-        """(leader, holder, why) of the one mesh leader that takes the request.
+               ) -> Tuple[Optional[str], Optional[Holder], str, str]:
+        """(leader, holder, why, found_in) of the one mesh leader that takes
+        the request. ``found_in`` is the mesh the target was read in when
+        that is not one of the worker's own (:attr:`Target.found_in`), else
+        empty.
 
         Only a direct ancestor of ``scope`` (``chain``) or a sibling of
         ``scope`` or of one of those ancestors (a known session); one
-        already asked (``tried``) is not asked again. ``blind`` collects what
-        could not be read, as in :meth:`merger_role`.
+        already asked (``tried``) is not asked again. That is the first pass,
+        over the worker's own meshes. A walk that finds nobody there goes on
+        to :meth:`wide`. ``blind`` collects what could not be read, as in
+        :meth:`merger_role`.
         """
         if self.mesh is None:
-            return None, None, "no mesh to look for a leader in"
+            return None, None, "no mesh to look for a leader in", ""
         try:
             names = sorted({m["mesh"] for m in self.mesh.meshes_for_session(scope)})
         except Exception:
             if blind is not None:
                 blind.append(f"the worker's mesh membership could not be read ({scope!r})")
-            return None, None, "the worker's mesh membership could not be read"
-        if not names:
-            return None, None, "this session is in no mesh"
+            return None, None, "the worker's mesh membership could not be read", ""
         leaders: Dict[str, tuple] = {}
         for mname in names:
             try:
@@ -335,8 +422,6 @@ class Router:
             for _, m in sorted(mesh.members.items()):
                 if LEADER in m.roles and m.session != scope:
                     leaders.setdefault(m.session, (mesh, m))
-        if not leaders:
-            return None, None, f"no leader in mesh {', '.join(repr(n) for n in names)}"
         # The parent each lead may share to count as a sibling: the worker's,
         # and each known ancestor's -- a leader beside a parent that cannot
         # merge (a free-role root, claunch-g0ttr) takes the request too.
@@ -371,10 +456,90 @@ class Router:
                 continue
             eligible.append((lead, holder))
         if len(eligible) == 1:
-            return eligible[0][0], eligible[0][1], ""
+            return eligible[0][0], eligible[0][1], "", ""
         if len(eligible) > 1:
             return None, None, (
                 f"several leaders can merge ({', '.join(l for l, _ in eligible)}); "
                 "the target is ambiguous"
-            )
-        return None, None, "; ".join(refused)
+            ), ""
+        # The worker's own meshes have answered "nobody", and the relational
+        # rule above is theirs: a leader the worker shares no roster with has
+        # no sibling-or-ancestor question to answer, so the second pass does
+        # not ask it (claunch-t9rj8). Named as a fallback in the reason the
+        # callers already print, next to the first pass's refusals.
+        wide, wide_refused = self.wide(scope, names, repo, tried, blind)
+        why = quiet_join(refused)
+        if len(wide) == 1:
+            lead, holder, mname = wide[0]
+            return lead, holder, why, mname
+        if len(wide) > 1:
+            return None, None, quiet_join(refused + [
+                f"several leaders hold a landing queue for this repository "
+                f"({', '.join(l for l, _, _ in wide)}); the target is ambiguous"
+            ]), ""
+        if not refused and not wide_refused:
+            why = (f"no leader in mesh {', '.join(repr(n) for n in names)}" if names
+                   else "this session is in no mesh")
+        return None, None, quiet_join([why] + wide_refused), ""
+
+    def wide(self, scope: str, own: Sequence[str], repo: Optional[str],
+             tried: set, blind: Optional[List[str]] = None,
+             ) -> Tuple[List[Tuple[str, Holder, str]], List[str]]:
+        """([(leader, holder, mesh)], [why]) for the second pass.
+
+        Every ``leader`` in a mesh this daemon holds that the worker is not a
+        member of (``own``), when it is local, is a session of this daemon,
+        and drives a landing queue in ``repo``. The relational rule of the
+        first pass does not apply, for the reason :meth:`leader` gives.
+
+        A daemon or test whose mesh object cannot enumerate its meshes (no
+        ``list``) has no roster beyond the worker's own, so this pass finds
+        nothing -- never an error, as everywhere else here.
+        """
+        lister = getattr(self.mesh, "list", None)
+        if lister is None:
+            return [], []
+        try:
+            all_meshes = lister()
+        except Exception as exc:  # noqa: BLE001 - an unreadable registry
+            if blind is not None:
+                blind.append(f"this daemon's meshes could not be listed ({exc})")
+            return [], [f"other meshes could not be listed ({exc})"]
+        seen: Dict[str, Tuple[str, Holder, str]] = {}
+        refused: List[str] = []
+        for mesh in sorted(all_meshes, key=lambda m: getattr(m, "name", "")):
+            mname = str(getattr(mesh, "name", "") or "")
+            if mname in own:
+                continue
+            try:
+                members = sorted(mesh.members.items())
+            except Exception:
+                if blind is not None:
+                    blind.append(f"mesh {mname!r} could not be read for its leaders")
+                continue
+            for _, m in members:
+                lead = m.session
+                if LEADER not in m.roles or lead == scope or lead in seen:
+                    continue
+                if lead in tried:
+                    # Same session the first pass already asked and refused.
+                    continue
+                if not self.mesh.is_local_member(mesh, m):
+                    refused.append(f"leader {lead!r} in mesh {mname!r} is on another machine")
+                    continue
+                if self._session(lead) is None:
+                    refused.append(
+                        f"leader {lead!r} in mesh {mname!r} is not a session of this daemon")
+                    continue
+                holder, why = self.merger(lead, repo, scope, blind, role_in=mname)
+                if holder is None:
+                    refused.append(f"leader {lead!r} in mesh {mname!r} {why}")
+                    continue
+                seen[lead] = (lead, holder, mname)
+        return [seen[k] for k in sorted(seen)], refused
+
+
+def quiet_join(parts: Sequence[str]) -> str:
+    """``"; "``-joined, empty parts dropped -- the two passes each build a
+    fragment and either may be empty."""
+    return "; ".join(p for p in parts if p)
