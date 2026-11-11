@@ -50,11 +50,15 @@ def test_a_missing_binary_is_rechecked(monkeypatch):
         return answers.pop(0) if answers else "C:/bin/br.exe"
 
     monkeypatch.setattr(beads_mod.shutil, "which", stepping)
-    board = _board()
+    # Started well past the recheck window: the cache's "never checked"
+    # sentinel is 0.0, so a clock that begins at 0 would look like it had
+    # just checked and answer from the negative without walking PATH.
+    now = [100.0]
+    board = beads_mod.Board(None, clock=lambda: now[0])
     assert board.available() is False
-    board._which_checked = 0.0          # the recheck window elapsed
+    now[0] += 31.0                     # the recheck window elapsed
     assert board.available() is False
-    board._which_checked = 0.0
+    now[0] += 31.0
     assert board.available() is True
     assert len(calls) == 3
 

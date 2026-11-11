@@ -91,8 +91,13 @@ CONFIG_NAME = "config.yaml"
 #: ``--actor`` on every ``br`` write so the audit trail names the agent.
 SESSION_ENV = "CLAUNCH_SESSION"
 
-#: The binary. ``bd`` is the older Go implementation of the same tracker
-#: and reads the same files differently; it is never used here.
+#: The binary the local backend runs. ``bd`` is the older Go implementation
+#: of the same tracker and reads the same files differently, so a process
+#: never mixes the two: the :class:`claude_launcher.daemon.beads.BoardBackend`
+#: a board is given picks one implementation and only that one answers for
+#: it. This module's own command line is the local half of that split and
+#: only ever spells ``br`` here; a backend that reaches another host is the
+#: other half, and it speaks to whatever that host runs (claunch-6hhbz).
 BINARY = "br"
 
 
