@@ -526,6 +526,37 @@ def _apply_landing(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
+def _local_landing_target(repo: Path, record: dict, target: Optional[str]) -> Optional[str]:
+    """Which ref a *local* medium's merge landed on (claunch-ustcm).
+
+    ``remote-setup`` records ``base`` as the remote-tracking branch a PR would
+    target (``origin/master``), but a local medium never pushes: ``self-merge-
+    apply`` merges into the local branch of the same name. Comparing the merge
+    against ``origin/master`` there reads "not yet" forever -- measured on
+    s7091 (merge ``8c8762df6`` landed on ``master`` while ``origin/master`` was
+    14 commits behind). The branch is the one the record's base names under an
+    actual remote of this repository, and only when this checkout has it as a
+    local branch; anything else is left to the caller unchanged, so a base that
+    is not ``<remote>/<branch>`` (a stack branch, an explicit name) is asked
+    as written.
+
+    ``medium == "pr"`` is not this question: there ``_apply_landing`` has
+    already turned the record into ``<remote>/<base>`` plus a fetch, and the
+    merge really does land on the remote.
+    """
+    if record.get("medium") == "pr":
+        return None
+    if not target or "/" not in target:
+        return None
+    remotes = _git(repo, "remote").stdout.split()
+    remote, _, branch = target.partition("/")
+    if remote not in remotes or not branch:
+        return None
+    if _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
+        return None
+    return branch
+
+
 def _verdict_on_merge(repo: Path, how: str, merge: str, target: Optional[str]) -> int:
     """Did the merge commit the record names reach the target?
 
@@ -710,10 +741,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     # frozen tip -- a tip a rebase or a retip has since replaced still landed
     # if its merge is on the target (gds6-zvwm.3.1, spec 3). Asked after the
     # fetch: a PR landing's merge is on the remote base until then.
+    #
+    # The target is the ref that merge actually landed on, which for a local
+    # medium is the local branch even when the record's base names its remote
+    # -tracking namesake (claunch-ustcm). An explicit --target still wins --
+    # the caller named the ref it wanted measured. The sentence below names
+    # both refs: a reader who sees "master" in the verdict and "origin/master"
+    # in the record has to be told the substitution happened.
     if record and not args.tip:
         named_merge = str(record.get("merge") or "").strip()
         if named_merge:
             target = args.target or str(record.get("base") or "").strip() or None
+            if not args.target:
+                local = _local_landing_target(repo, record, target)
+                if local:
+                    print(
+                        f"the landing record's base is {target!r}, but a local "
+                        f"landing does not push: asking the local branch {local!r}",
+                        file=sys.stderr,
+                    )
+                    target = local
             return _verdict_on_merge(repo, how, named_merge, target)
 
     tip_proc = _git(repo, "rev-parse", "HEAD")

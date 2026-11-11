@@ -528,6 +528,109 @@ def test_without_a_merge_the_record_still_answers_by_tip(base):
 
 
 # --------------------------------------------------------------------------- #
+# a local landing lands on the local branch, not the remote-tracking name
+#
+# `remote-setup` records `base` as the branch a PR would target, which in a
+# repository with a remote is `origin/master`. A local medium never pushes:
+# self-merge-apply merges into refs/heads/master. Comparing the recorded merge
+# against `origin/master` therefore reads "not yet" for as long as the remote
+# is behind -- forever, in a local-only arrangement -- and the run's
+# landed-wait probe never goes green (claunch-ustcm, measured on s7091 where
+# the merge landed on `master` with origin/master 14 commits behind).
+# --------------------------------------------------------------------------- #
+def _build_local_landing(tmp_path: Path) -> Path:
+    """A clone whose local master is ahead of its remote and carries a
+    ``--no-ff`` merge -- the shape a local medium leaves behind."""
+    bare = tmp_path / "remote.git"
+    _git(tmp_path, "init", "--bare", "-b", "master", str(bare))
+    worker = tmp_path / "worker"
+    _git(tmp_path, "init", "-b", "master", str(worker))
+    _commit(worker, "base")
+    _git(worker, "remote", "add", "origin", str(bare))
+    _git(worker, "push", "-q", "origin", "master:refs/heads/master")
+    _commit(worker, "unpushed")
+    _git(worker, "checkout", "-q", "-b", "feature")
+    _commit(worker, "work")
+    _git(worker, "checkout", "-q", "master")
+    _git(worker, "fetch", "-q", "origin")
+    _merge_into(worker, "feature", "merge feature")
+    return worker
+
+
+def test_a_local_merge_is_found_on_the_local_branch_when_the_remote_is_behind(tmp_path, capsys):
+    worker = _build_local_landing(tmp_path)
+    merge = _git(worker, "rev-parse", "master").strip()
+    # the remote really is behind: the merge is not reachable from origin/master
+    assert _git(worker, "rev-list", "--count", "origin/master..master").strip() != "0"
+    rec = json.dumps({"medium": "local", "base": "origin/master", "merge": merge})
+    assert _run(worker, "--landing", rec) == 0
+    captured = capsys.readouterr()
+    assert f"landed: master contains merge {merge[:12]}" in captured.out
+    # and it says which ref it asked and what the record had named
+    assert "origin/master" in captured.err
+    assert "asking the local branch 'master'" in captured.err
+
+
+def test_an_explicit_target_still_wins_over_the_local_branch(tmp_path):
+    """--target is the caller naming the ref it wants measured: the
+    substitution is for the record's own base, not for that."""
+    worker = _build_local_landing(tmp_path)
+    merge = _git(worker, "rev-parse", "master").strip()
+    rec = json.dumps({"medium": "local", "base": "origin/master", "merge": merge})
+    assert _run(worker, "--landing", rec, "--target", "origin/master") == 1
+
+
+def test_a_base_that_is_not_a_remote_of_this_repository_is_asked_as_written(base, capsys):
+    """A stack branch is named `origin/s7073-stack` by remote-setup too, but
+    when the branch is not a local one here nothing is substituted -- the
+    answer stays "cannot tell" and names what was asked."""
+    _git(base, "checkout", "-q", "master")
+    merge = _merge_into(base, "feature", "merge feature")
+    rec = json.dumps({"medium": "local", "base": "origin/nope", "merge": merge})
+    assert _run(base, "--landing", rec) == landed_check.CANNOT_TELL
+    err = capsys.readouterr().err
+    assert "no branch 'origin/nope'" in err
+
+
+def test_a_remote_branch_with_no_local_namesake_is_asked_as_written(tmp_path, capsys):
+    """The stack shape: `origin/<parent>-stack` exists on the remote (the
+    parent pushed it) but this checkout has no local branch of that name.
+    Substituting would measure something that is not here; the recorded ref is
+    asked instead, and since a local landing never pushes, that is "not yet"."""
+    worker = _build_local_landing(tmp_path)
+    _git(worker, "push", "-q", "origin", "feature:refs/heads/s7073-stack")
+    _git(worker, "fetch", "-q", "origin")
+    # the remote-tracking ref is here, the local branch is not
+    assert _git(worker, "rev-parse", "--verify", "--quiet",
+                "refs/remotes/origin/s7073-stack").strip()
+    has_local = subprocess.run(
+        ["git", "-C", str(worker), "rev-parse", "--verify", "--quiet",
+         "refs/heads/s7073-stack"],
+        capture_output=True, text=True,
+    ).returncode
+    assert has_local != 0
+    merge = _git(worker, "rev-parse", "master").strip()
+    rec = json.dumps({"medium": "local", "base": "origin/s7073-stack", "merge": merge})
+    assert _run(worker, "--landing", rec) == 1
+    captured = capsys.readouterr()
+    assert "not yet: origin/s7073-stack does not contain merge" in captured.out
+    assert "asking the local branch" not in captured.err
+
+
+def test_the_local_branch_substitution_is_off_for_a_pr_record(tmp_path, capsys):
+    """A PR landing's merge is on the remote by construction; the local
+    branch of the same name must not be consulted for it."""
+    worker = _build_pr_landing(tmp_path)
+    leader_merge = _git(tmp_path / "leader", "rev-parse", "HEAD").strip()
+    rec = json.dumps({"medium": "pr", "remote": "ghe", "base": "master",
+                      "merge": leader_merge})
+    assert _run(worker, "--landing", rec) == 0
+    captured = capsys.readouterr()
+    assert "landed: ghe/master contains merge" in captured.out
+    assert "asking the local branch" not in captured.err
+
+
+# --------------------------------------------------------------------------- #
 # the frozen half, asked in the checkout the landing is measured in
 #
 # The probe used to be `claunch gate landed-check --landing && git diff --quiet
