@@ -631,6 +631,97 @@ def test_the_local_branch_substitution_is_off_for_a_pr_record(tmp_path, capsys):
 
 
 # --------------------------------------------------------------------------- #
+# the local comparison is one-way: a merge that is only on the remote base
+#
+# The local branch is the right question for the ordinary local landing (the
+# worker merged here and never pushed). It is the wrong *only* question when
+# the local branch is behind the remote the record names: another machine
+# landed the same work, or this checkout only fetched. Answering "not yet"
+# from the local ref alone reports "not here" as "nowhere" (claunch-ustcm.2).
+# --------------------------------------------------------------------------- #
+def _build_remote_only_landing(tmp_path: Path):
+    """A clone whose local ``master`` is behind ``origin/master``, and a
+    ``--no-ff`` merge that exists only on the remote -- landed by another
+    machine and fetched here, never merged into the local branch."""
+    bare = tmp_path / "remote.git"
+    _git(tmp_path, "init", "--bare", "-b", "master", str(bare))
+    worker = tmp_path / "worker"
+    _git(tmp_path, "init", "-b", "master", str(worker))
+    _commit(worker, "base")
+    _git(worker, "remote", "add", "origin", str(bare))
+    _git(worker, "push", "-q", "origin", "master:refs/heads/master")
+    _git(worker, "checkout", "-q", "-b", "feature")
+    _commit(worker, "work")
+    _git(worker, "push", "-q", "origin", "feature:refs/heads/feature")
+    # the other machine merges there and pushes; this clone only fetches
+    other = tmp_path / "other"
+    _git(tmp_path, "clone", "-q", str(bare), str(other))
+    _git(other, "merge", "-q", "--no-ff", "-m", "merge feature", "origin/feature")
+    _git(other, "push", "-q", "origin", "master:refs/heads/master")
+    _git(worker, "fetch", "-q", "origin")
+    _git(worker, "checkout", "-q", "master")
+    merge = _git(other, "rev-parse", "HEAD").strip()
+    return worker, merge
+
+
+def test_a_merge_on_the_remote_base_alone_reads_landed(tmp_path, capsys):
+    """The case the local-only comparison could not answer: local ``master``
+    never saw the merge, ``origin/master`` has it."""
+    worker, merge = _build_remote_only_landing(tmp_path)
+    # the local branch really is behind: the merge is not reachable from it
+    local_has = subprocess.run(
+        ["git", "-C", str(worker), "merge-base", "--is-ancestor", merge, "master"],
+        capture_output=True, text=True,
+    ).returncode
+    assert local_has != 0
+    rec = json.dumps({"medium": "local", "base": "origin/master", "merge": merge})
+    assert _run(worker, "--landing", rec) == 0
+    captured = capsys.readouterr()
+    # the verdict names the ref it actually found the merge on
+    assert f"landed: origin/master contains merge {merge[:12]}" in captured.out
+    # and says the local branch it asked first did not have it
+    assert "'master'" in captured.err and "behind" in captured.err
+
+
+def test_a_merge_nowhere_still_reads_not_yet(tmp_path, capsys):
+    """The fallback must not turn "nowhere" into "landed": when neither the
+    local branch nor the remote base holds the merge, the answer is 1, and
+    both refs that were asked are named."""
+    worker, _merge = _build_remote_only_landing(tmp_path)
+    _git(worker, "checkout", "-q", "-b", "unmerged")
+    _commit(worker, "not landed anywhere")
+    nowhere = _git(worker, "rev-parse", "HEAD").strip()
+    _git(worker, "checkout", "-q", "master")
+    rec = json.dumps({"medium": "local", "base": "origin/master", "merge": nowhere})
+    assert _run(worker, "--landing", rec) == 1
+    captured = capsys.readouterr()
+    assert f"not yet: master does not contain merge {nowhere[:12]}" in captured.out
+    assert "origin/master" in captured.err
+
+
+def test_an_explicit_target_is_the_only_ref_asked(tmp_path):
+    """--target is the caller naming one ref: the remote fallback is for the
+    record's own base, not a second guess at what the caller meant."""
+    worker, merge = _build_remote_only_landing(tmp_path)
+    rec = json.dumps({"medium": "local", "base": "origin/master", "merge": merge})
+    assert _run(worker, "--landing", rec, "--target", "master") == 1
+
+
+def test_a_remote_base_this_checkout_lacks_is_named_and_skipped(tmp_path, capsys):
+    """A record naming a remote-tracking ref this checkout never fetched: the
+    fallback was never asked, and the output says so instead of reading as
+    "the remote base does not have it"."""
+    worker, merge = _build_remote_only_landing(tmp_path)
+    # the object is here (it was fetched) but the ref is not
+    _git(worker, "update-ref", "-d", "refs/remotes/origin/master")
+    rec = json.dumps({"medium": "local", "base": "origin/master", "merge": merge})
+    assert _run(worker, "--landing", rec) == 1
+    captured = capsys.readouterr()
+    assert "not a ref" in captured.err and "origin/master" in captured.err
+
+
+
+# --------------------------------------------------------------------------- #
 # the frozen half, asked in the checkout the landing is measured in
 #
 # The probe used to be `claunch gate landed-check --landing && git diff --quiet
