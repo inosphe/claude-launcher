@@ -528,3 +528,58 @@ def test_board_capabilities_reports_the_intersection(tmp_path):
     got = asyncio.run(board.capabilities())
     assert got == {"issues.list", "issues.show"}
     assert "issues.sweep" not in got
+
+
+# --------------------------------------------------------------------------- #
+# the third door — a module that forks the tracker on its own
+# --------------------------------------------------------------------------- #
+def test_the_landing_helpers_third_entry_point_also_consults_the_policy(
+    tmp_path, monkeypatch
+):
+    """``cflow/landing.py`` forks ``br`` itself.
+
+    There are three ways this codebase reaches a board: ``Board.br``,
+    ``cli_beads.run``, and ``cflow.landing._board_rows``, which builds its
+    own argv and calls ``subprocess``. The first two consult the policy; the
+    third did not, so "the refusal is in one place" was true of two places.
+    Its callers pass a hard-coded ``list`` today, so nothing could go wrong
+    yet -- which is exactly the kind of gap that becomes real when someone
+    later widens the helper.
+
+    Measured, not asserted from the reading: the subprocess is replaced with
+    one that records, so a return of ``None`` alone would not prove anything
+    (the helper answers ``None`` for half a dozen reasons).
+    """
+    from claude_launcher.cflow import landing
+
+    forked = []
+
+    def counting(cmd, **kw):
+        forked.append(list(cmd))
+        class P:
+            returncode = 0
+            stdout = "[]"
+            stderr = ""
+        return P()
+
+    (tmp_path / ".beads").mkdir()
+    (tmp_path / ".beads" / "beads.db").write_bytes(b"")
+    monkeypatch.setattr(landing.subprocess, "run", counting)
+    monkeypatch.setattr(landing.shutil, "which", lambda name: "/usr/bin/br")
+
+    class Ref:
+        root = str(tmp_path)
+        db = str(tmp_path / ".beads" / "beads.db")
+        def exists(self):
+            return True
+
+    monkeypatch.setattr(cli_beads, "resolve", lambda repo: Ref())
+    monkeypatch.setattr(cli_beads, "ensure_policy", lambda d: False)
+
+    assert landing._board_rows(str(tmp_path), ["delete", "cl-a"]) is None
+    assert forked == [], f"the third door forked: {forked}"
+
+    # And the ordinary read it actually uses still goes through, so the
+    # check cannot be satisfied by refusing everything.
+    assert landing._board_rows(str(tmp_path), ["list", "--all", "--limit", "0"]) == []
+    assert len(forked) == 1
