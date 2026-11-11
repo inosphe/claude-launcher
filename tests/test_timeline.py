@@ -501,3 +501,32 @@ def test_the_page_defaults_to_the_session_view():
     js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
     assert 'group: "session"' in js
 
+
+def test_the_cursor_is_saved_and_the_keyboard_comes_back():
+    """The user's asks of 2026-11-12 (thread th-b8af04): the cursor is saved
+    where it was left, and an interaction leaves the keyboard on the timeline
+    again -- arrow and o keys stopped reaching the page when a control kept
+    focus. The session window is the exception."""
+    js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
+    # saved on every move of the cursor, not only on a click on the canvas
+    for fn in ("function selectCursor()", "function moveCursor(", "function gotoDecision("):
+        body = js[js.index(fn):]
+        body = body[:body.index("\n}\n")]
+        assert "saveCursor();" in body, fn
+    assert js.count("saveCursor();") >= 4
+    # the keyboard goes back to the canvas after a control, and not while a
+    # session window is over the page
+    assert "if (!force && st.win) return;" in js
+    assert 'svg.setAttribute("tabindex", "0");' in js
+    for hook in ('$("#group").onchange = (e) => { st.group = e.target.value; load(false).then(() => focusTimeline()); }',
+                 'focusTimeline(true);  // a click on the canvas leaves focus on the page itself',
+                 "focusTimeline(true);  // the window took the keyboard; give it back"):
+        assert hook in js, hook
+    # a text field the reader is typing in is never stolen from
+    assert 'a.closest("textarea,#thread-text,#input-text,#reason")' in js
+    # the cursor is drawn on the lane row as well as on the main line
+    css = (STATIC / "timeline" / "style.css").read_text(encoding="utf-8")
+    assert ".lane-cursor .lane-hit" in css and ".cursor-halo" in css
+    assert 'const cur = cursor && cursor.lane === l.id ? " lane-cursor" : "";' in js
+
+
