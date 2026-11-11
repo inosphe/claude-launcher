@@ -369,6 +369,71 @@ def test_the_global_flag_lists_match_what_br_itself_documents():
     }, "the bundle letters must be exactly br's documented shorts"
 
 
+def test_every_alias_br_documents_is_normalized():
+    """The third spelling axis, read off br rather than off memory.
+
+    ``config unset`` is ``config delete``; ``doctor --fix`` is
+    ``doctor --repair``. br documents both in its own ``--help``. Each was
+    found by someone trying it after the previous one was fixed -- a leading
+    global flag, then a bundled short, then an alias -- so this reads br's
+    list instead of trusting a hand-written one.
+
+    The test walks every subcommand that carries an ``[alias: …]`` line and
+    requires the policy's alias table to know it. A br upgrade that adds one
+    fails here rather than quietly reopening the hole.
+    """
+    import re
+    import shutil
+    import subprocess
+
+    if shutil.which("br") is None:
+        pytest.skip("br is not installed here; the shape tests still run")
+
+    # The subcommands whose aliases matter to this policy: the ones it
+    # refuses or narrows. Others' aliases cannot open a hole.
+    guarded = ("config", "doctor", "history", "sync", "delete", "memories")
+    documented = {}
+    for cmd in guarded:
+        proc = subprocess.run(["br", cmd, "--help"], capture_output=True, text=True)
+        if proc.returncode != 0:
+            continue
+        # One line at a time, and the alias may be a bare word (`unset`) or a
+        # long flag (`--fix`) -- so the dash is optional. Both mistakes were
+        # in the first version of this parse: `--?` required a dash and
+        # dropped `config unset`, and `\s+` crossed newlines and matched the
+        # word `skeletons` in `doctor --help`'s prose. A parser that finds
+        # the wrong answer is worse than none, so the found set is asserted
+        # non-empty below.
+        for line in proc.stdout.splitlines():
+            found = re.search(r"\[alias: (--?[\w-]+)\]", line)
+            if not found:
+                continue
+            word = line.strip().split()[0]
+            documented[(cmd, found.group(1))] = word
+
+    assert documented, "the alias parse found nothing; br's help changed shape"
+    known_words = {
+        (cmd, alias) for cmd, alias in documented
+        if not alias.startswith("--")
+    }
+    known_flags = {alias for _, alias in documented if alias.startswith("--")}
+
+    missing_words = known_words - set(cli_beads.BR_ALIASES)
+    assert not missing_words, (
+        "br documents word aliases the policy does not normalize: "
+        f"{sorted(missing_words)} -- add them to BR_ALIASES"
+    )
+    assert known_flags <= set(cli_beads.BR_FLAG_ALIASES), (
+        "br documents flag aliases the policy does not normalize: "
+        f"{sorted(known_flags - set(cli_beads.BR_FLAG_ALIASES))} -- add "
+        f"them to BR_FLAG_ALIASES"
+    )
+    # And the normalization actually reaches the refusal, both sides.
+    assert cli_beads.call_policy_reason(["config", "unset", "k"], "remote")
+    assert cli_beads.call_policy_reason(["doctor", "--fix"], "remote")
+    assert cli_beads.call_policy_reason(["config", "unset", "k"], "local") is None
+
+
 @pytest.mark.parametrize("args", LEADING_FLAG_SHAPES)
 def test_a_global_flag_in_front_does_not_smuggle_a_refused_command(args, tmp_path):
     """The bypass the reviewer found, pinned.
@@ -608,6 +673,45 @@ def test_sync_is_refused_by_flag_not_by_subcommand():
     assert cli_beads.call_policy_reason(["sync", "--flush-only"], "remote") is None
     assert cli_beads.call_policy_reason(["sync", "--status"], "remote") is None
     assert cli_beads.call_policy_reason(["sync", "--witness"], "remote") is None
+
+
+def test_sync_apply_is_refused_because_it_commits_the_plan():
+    """The reviewed modes are read-only UNTIL ``--apply``.
+
+    br's own help: "Apply a reviewed reconciliation or migration plan
+    transactionally ... Without this flag, reviewed migration/reconciliation
+    modes only print their dry-run plan." So the dry run is legitimate off
+    host and the apply is not -- the same split ``--import-only`` has, one
+    level further in.
+    """
+    for dry in (["sync", "--reconcile-additive"],
+                ["sync", "--reconcile"],
+                ["sync", "--migrate-source-repo-path", "/p"],
+                ["sync", "--reconcile", "--dry-run"]):
+        assert cli_beads.call_policy_reason(dry, "remote") is None, dry
+        assert cli_beads.call_policy_reason(dry, "local") is None, dry
+    for apply in (["sync", "--reconcile-additive", "--apply"],
+                  ["sync", "--reconcile", "--apply", "--expect-plan-sha256", "x"],
+                  ["sync", "--migrate-source-repo-path", "/p", "--apply"],
+                  ["sync", "--apply"]):
+        assert cli_beads.call_policy_reason(apply, "remote") is not None, apply
+        assert cli_beads.call_policy_reason(apply, "local") is None, apply
+
+
+def test_the_help_alias_is_refused_like_the_flag_it_aliases():
+    """``--fix`` is ``--repair``.
+
+    br documents it as ``[alias: --fix]`` right on the ``--repair`` option.
+    A rule keyed on ``--repair`` alone let the alias through -- which is the
+    fourth spelling of the same hole (global flag, bundled short, subcommand
+    alias, flag alias), so the normalization table closes all of them rather
+    than adding one more name to one more rule.
+    """
+    assert cli_beads.call_policy_reason(["doctor", "--fix"], "remote") is not None
+    assert cli_beads.call_policy_reason(["doctor", "--fix=true"], "remote") is not None
+    assert cli_beads.call_policy_reason(["doctor", "--repair"], "remote") is not None
+    # And --fix alone is still a plain word to a read.
+    assert cli_beads.call_policy_reason(["show", "--fix"], "remote") is None
 
 
 def test_the_narrow_rules_do_not_touch_the_ordinary_commands():

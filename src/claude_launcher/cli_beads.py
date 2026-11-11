@@ -317,6 +317,9 @@ BOARD_CALL_POLICY: Tuple[dict, ...] = (
         "argv": ("doctor",),
         "operation": "board.repair",
         "transport": "remote",
+        # ``--fix`` is not listed: it is an alias of ``--repair`` and
+        # :func:`normalized_for_policy` rewrites it before this tuple is
+        # consulted. Listing both would be two places to forget one.
         "flags": ("--repair", "--repair-indexes"),
         "subcommands": ("undo", "migrate-schema"),
         "why": "doctor's repair modes rebuild the board's database from the "
@@ -334,7 +337,13 @@ BOARD_CALL_POLICY: Tuple[dict, ...] = (
         "argv": ("sync",),
         "operation": "board.sync-rebuild",
         "transport": "remote",
-        "flags": ("--import-only", "--rebuild"),
+        # ``--apply`` belongs here with them: br's own help calls it "apply a
+        # reviewed reconciliation or migration plan transactionally", and
+        # ``--reconcile-additive`` / ``--migrate-source-repo-path`` are
+        # read-only until it is given. The names are spelled out rather than
+        # matched loosely on purpose -- see ``BR_ALIASES`` for the other
+        # axis of the same problem.
+        "flags": ("--import-only", "--rebuild", "--apply"),
         "why": "importing the JSONL over a remote board replaces entries the "
                "host's database has; that rebuild is the host's own act",
     },
@@ -344,6 +353,63 @@ BOARD_CALL_POLICY: Tuple[dict, ...] = (
 #: so every refusal says the same thing and a reader (or a test) can match on
 #: it without depending on how the caller phrased the request.
 CALL_POLICY_SITE = "cli_beads.BOARD_CALL_POLICY, at the board call entry point"
+
+
+#: Run-of-the-same-hole protection: br spells one command two ways.
+#:
+#: Three times now a refused command has walked past this policy under a
+#: second spelling -- a leading global flag (``--json delete``), a bundled
+#: short (``-vq delete``), and ``config unset`` for ``config delete``. Each
+#: was found by someone trying it, which is not a way to keep a policy
+#: closed. The first two are closed by normalizing the argv; this is the
+#: third, and the reason it is a table rather than a second name on each
+#: row: a per-row alias is exactly the shape that leaves the next alias out.
+#:
+#: Read from ``br <cmd> --help`` on 0.7.1, which writes an alias as
+#: ``[alias: name]`` or, for a long flag, ``[alias: --name]``. A word alias
+#: is rewritten to its canonical word; a long-flag alias is rewritten to its
+#: canonical flag. Both are applied by :func:`normalized_for_policy` before
+#: any rule is matched, so a rule never has to know an alias exists.
+#:
+#: Not folded into ``BR_GLOBAL_FLAGS``: those are dropped because they carry
+#: no meaning for the policy, while these must be REWRITTEN -- dropping
+#: ``unset`` would turn ``config unset k`` into ``config k``.
+BR_ALIASES = {
+    ("config", "unset"): ("config", "delete"),
+}
+
+#: Single flags br documents as an alias of another flag, rewritten in place.
+BR_FLAG_ALIASES = {
+    "--fix": "--repair",
+}
+
+
+def normalized_for_policy(words: Sequence[str]) -> Tuple[str, ...]:
+    """``words`` with br's aliases rewritten to the spelling the table uses.
+
+    Two passes, both positional rather than pattern-based:
+
+    - the leading words are checked against :data:`BR_ALIASES`, longest
+      first, so a two-word alias is tried before a one-word one;
+    - every later word is rewritten through :data:`BR_FLAG_ALIASES`, keeping
+      a ``--flag=value`` tail intact.
+
+    ``call_subcommand`` is applied FIRST, so a global option in front cannot
+    hide the alias behind it.
+    """
+    out = list(call_subcommand(words))
+    for alias in sorted(BR_ALIASES, key=len, reverse=True):
+        if tuple(out[: len(alias)]) == alias:
+            rest = out[len(alias):]
+            out = list(BR_ALIASES[alias]) + rest
+            break
+    rewritten = []
+    for word in out:
+        name, sep, value = word.partition("=")
+        if name in BR_FLAG_ALIASES:
+            word = BR_FLAG_ALIASES[name] + sep + value
+        rewritten.append(word)
+    return tuple(rewritten)
 
 
 #: ``br``'s global options -- the ones it accepts BEFORE the subcommand.
@@ -464,7 +530,7 @@ def call_policy_reason(args: Sequence[str],
     flag is matched as a word or as ``--flag=value``, the two spellings br
     accepts for one.
     """
-    words = call_subcommand(args)
+    words = normalized_for_policy(args)
     for rule in BOARD_CALL_POLICY:
         head = rule["argv"]
         if not head or words[: len(head)] != head:
