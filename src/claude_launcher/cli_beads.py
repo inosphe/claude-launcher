@@ -213,12 +213,23 @@ POLICY_NAME = "policy.yaml"
 #: raised" would stay green with this whole table deleted, because ``br``
 #: itself rejects a name it does not know.
 #:
-#: ``config.set`` is deliberately absent from ``argv``. Declaring the custom
-#: statuses is a legitimate ``config set`` — :func:`ensure_policy` writes the
-#: same declaration on every call — so refusing the argv would refuse
-#: claunch's own policy write. It is refused one layer down, at the transport
-#: (``Board._ensure_policy``), where "can this process reach the board's own
-#: config at all" is the question that separates the two cases.
+#: A third key, ``transport``, narrows an entry to one side of the network.
+#: It is absent on the three erasure entries: those are refused everywhere,
+#: because nothing about a board's location makes erasing it acceptable. It
+#: is present on the configuration entries, which are refused only where the
+#: board's own host is somewhere else. Writing a board's configuration is the
+#: board host's own housekeeping; a process that was told about the board
+#: over a network has no claim on it, and the host already has a policy.
+#: The value names the side the entry fires on, so ``"remote"`` means
+#: "refused when the transport is not local".
+#:
+#: The setup side of that exception is not argv at all: :func:`ensure_policy`
+#: writes ``policy.yaml`` itself (see :func:`policy_text`), it never runs
+#: ``br config set``. So refusing the argv cannot block claunch's own status
+#: declaration, and a local ``claunch beads config set`` keeps working. The
+#: daemon's second door (``Board._ensure_policy``) skips the backend's
+#: ``ensure`` on a remote transport as well, because a remote backend's
+#: implementation of ``ensure`` is exactly a ``bd config set`` over HTTP.
 BOARD_CALL_POLICY: Tuple[dict, ...] = (
     {
         "argv": ("sweep",),
@@ -237,14 +248,87 @@ BOARD_CALL_POLICY: Tuple[dict, ...] = (
         "why": "forget drops a memory entry irrevocably",
     },
     {
-        # argv is empty: the only ``config set`` claunch itself needs is the
-        # status declaration, so this entry fires on the remote transports
-        # only (``Board._ensure_policy``).
-        "argv": (),
+        # Refused on a remote transport only; a local board's own host may
+        # set its configuration (a person runs ``claunch beads config set``
+        # in the repository that owns the board). ``config get``/``list``/
+        # ``schema``/``path`` are reads and stay allowed everywhere --
+        # refusing them would hide from a remote caller the very
+        # configuration this rule is about.
+        "argv": ("config", "set"),
         "operation": "config.set",
+        "transport": "remote",
         "why": "the board's configuration belongs to the host that owns the "
                "board; a process reaching it over the network has no reason "
                "to write it",
+    },
+    {
+        "argv": ("config", "delete"),
+        "operation": "config.delete",
+        "transport": "remote",
+        "why": "the board's configuration belongs to the host that owns the "
+               "board; a process reaching it over the network has no reason "
+               "to remove from it",
+    },
+    {
+        # ``config edit`` opens the file in ``$EDITOR``; on a remote board
+        # there is no such file to open, and the edit would land wherever
+        # this process's config happens to live.
+        "argv": ("config", "edit"),
+        "operation": "config.edit",
+        "transport": "remote",
+        "why": "a remote board's configuration is not a file this process "
+               "can edit",
+    },
+    {
+        # ``history prune`` deletes the backups ``delete``'s tombstone story
+        # depends on. A ``--keep 0`` leaves nothing to restore from, which is
+        # erasure by another name and is refused everywhere for the same
+        # reason. Narrower prunes (``--older-than``) still erase, so the
+        # whole subcommand is refused: there is no pruning of the record of
+        # what was done that this policy is willing to call safe.
+        "argv": ("history", "prune"),
+        "operation": "history.prune",
+        "why": "prune removes the backups that are the only way back from a "
+               "delete; --keep 0 leaves none",
+    },
+    {
+        # ``history restore`` overwrites the live database from a backup. It
+        # is the read side of the same story and is how a mistaken delete is
+        # undone, so refusing it outright would refuse the recovery this
+        # policy exists to keep available. Refused on a remote transport
+        # only, on the same reasoning as the config entries: replacing a
+        # board's database is the host's own act.
+        "argv": ("history", "restore"),
+        "operation": "history.restore",
+        "transport": "remote",
+        "why": "restoring a backup replaces the board's database; that is "
+               "the board host's own act",
+    },
+    {
+        # ``doctor --repair`` rebuilds the database from the JSONL, discarding
+        # whatever the database had that the JSONL did not. claunch itself
+        # never runs it -- the one rebuild it does is ``sync --import-only``
+        # (:func:`create_board`'s path), which is why that one is not here.
+        "argv": ("doctor",),
+        "operation": "board.repair",
+        "transport": "remote",
+        "why": "doctor rebuilds the board's database from the JSONL; a "
+               "process across a network has no claim on the host's recovery",
+    },
+    {
+        # ``sync --import-only`` is what claunch itself runs to rebuild a
+        # board from its tracked JSONL, and refusing it would refuse
+        # :func:`create_board`'s own recovery. ``--rebuild`` is the same
+        # import with the JSONL treated as authoritative -- it removes
+        # database entries the JSONL does not have -- and that is the shape
+        # worth refusing off-host. Refused by FLAG rather than by
+        # subcommand, because the subcommand is legitimate.
+        "argv": ("sync",),
+        "operation": "board.sync-rebuild",
+        "transport": "remote",
+        "flags": ("--import-only", "--rebuild"),
+        "why": "importing the JSONL over a remote board replaces entries the "
+               "host's database has; that rebuild is the host's own act",
     },
 )
 
@@ -341,7 +425,8 @@ def call_subcommand(args: Sequence[str]) -> Tuple[str, ...]:
     return tuple(words[i:])
 
 
-def call_policy_reason(args: Sequence[str]) -> Optional[str]:
+def call_policy_reason(args: Sequence[str],
+                       transport: str = "local") -> Optional[str]:
     """Why :data:`BOARD_CALL_POLICY` refuses this argv, or ``None`` to allow it.
 
     ``args`` is the argv after ``br --db <path> [--actor <who>]`` — the list
@@ -350,11 +435,63 @@ def call_policy_reason(args: Sequence[str]) -> Optional[str]:
     front of the subcommand cannot walk a refused command past the table.
     The refusal is raised through :func:`call_policy_refusal`, so the message
     a caller sees and the message a test matches are the same one.
+
+    ``transport`` is the side the call would be made from, defaulting to
+    ``"local"`` -- the safe default here is the OPPOSITE of the one
+    :func:`_transport_of` enforces for a backend, and the difference is
+    deliberate. A caller that does not know its transport is a shell in a
+    checkout the person is standing in, so ``local`` lets its ``config set``
+    through, exactly as ``claunch beads config set`` has always worked. A
+    backend that does not say is a different case: nothing in this codebase
+    builds a remote backend yet, and the one that will is the one whose
+    omission must fail closed (see ``_transport_of``).
+
+    An entry with no ``transport`` key is refused everywhere. An entry that
+    names one is refused only on that side.
+
+    An entry with a ``flags`` key fires only when one of those options is
+    present after the subcommand. ``("sync",)`` alone would refuse the
+    import claunch itself runs to rebuild a board; ``("sync",)`` plus
+    ``flags: ("--rebuild",)`` refuses the variant that removes entries. A
+    flag is matched as a word or as ``--flag=value``, the two spellings br
+    accepts for one.
     """
     words = call_subcommand(args)
     for rule in BOARD_CALL_POLICY:
         head = rule["argv"]
-        if head and words[: len(head)] == head:
+        if not head or words[: len(head)] != head:
+            continue
+        side = rule.get("transport")
+        if side is not None and side != transport:
+            continue
+        wanted = rule.get("flags")
+        if wanted:
+            rest = words[len(head):]
+            names = {w.split("=", 1)[0] for w in rest}
+            if not names.intersection(wanted):
+                continue
+        return str(rule["why"])
+    return None
+
+
+def call_policy_operation_reason(operation: str) -> Optional[str]:
+    """Why :data:`BOARD_CALL_POLICY` refuses this tracker operation, or
+    ``None``.
+
+    The other half of the same table, and the half a remote backend needs:
+    a ``bd serve`` caller names what it is about to do (``issues.sweep``),
+    not an argv. :func:`exposed_capabilities` already reads this column to
+    decide what this daemon will advertise; this makes the same column bind
+    the call itself, so "the operation column is required" is a claim code
+    enforces rather than a comment.
+
+    Read by :func:`exposed_capabilities` for the advertisement and available
+    to a backend's guard. It is deliberately written over the same entries:
+    a rule that is refused by argv and advertised as a capability is exactly
+    the inconsistency the two columns exist to prevent.
+    """
+    for rule in BOARD_CALL_POLICY:
+        if rule["operation"] and rule["operation"] == operation:
             return str(rule["why"])
     return None
 
@@ -373,14 +510,16 @@ def call_policy_refusal(reason: str) -> BeadsError:
     )
 
 
-def check_call_policy(args: Sequence[str]) -> None:
+def check_call_policy(args: Sequence[str],
+                      transport: str = "local") -> None:
     """Refuse ``args`` in place if :data:`BOARD_CALL_POLICY` names it.
 
     The shell path's half of the check. It runs before anything is resolved
     or run, so a refused command forks no ``br`` at all — which is also what
-    makes it measurable: a test can count runner calls and see zero.
+    makes it measurable: a test can count runner calls and see zero. The
+    shell always passes the default ``local``: it is a person's own checkout.
     """
-    reason = call_policy_reason(args)
+    reason = call_policy_reason(args, transport)
     if reason is not None:
         raise call_policy_refusal(reason)
 

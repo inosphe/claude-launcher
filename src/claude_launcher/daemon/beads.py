@@ -80,6 +80,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
+    Any,
     Awaitable,
     Callable,
     Dict,
@@ -217,7 +218,7 @@ CALL_POLICY_SITE = cli_beads.CALL_POLICY_SITE
 #: ``beads.call_policy_refusal`` without knowing which layer owns the table.
 call_policy_reason = cli_beads.call_policy_reason
 call_policy_refusal = cli_beads.call_policy_refusal
-
+call_policy_operation_reason = cli_beads.call_policy_operation_reason
 
 #: What claunch will ADVERTISE as available on a board, regardless of what the
 #: tracker claims. A backend's ``capabilities`` is the tracker's own account
@@ -239,8 +240,54 @@ def exposed_capabilities(advertised: Set[str]) -> Set[str]:
     it can do is passed through unchanged -- this is a filter, not a second
     source of truth about the tracker.
     """
-    refused = {rule["operation"] for rule in BOARD_CALL_POLICY}
-    return {name for name in advertised if name not in refused}
+    return {
+        name for name in advertised
+        if cli_beads.call_policy_operation_reason(name) is None
+    }
+
+
+#: The one backend attribute :class:`Board` will not default.
+#:
+#: A backend that does not say which side of the network it is on is REFUSED,
+#: not read as local. The direction matters: what the value decides is
+#: whether this process may write the board's configuration, so guessing
+#: ``"local"`` means the first remote backend someone adds -- the one whose
+#: author had not yet read ``BoardBackend.transport`` -- silently writes
+#: another host's config. Failing at construction puts that omission where it
+#: is noticed and fixed, which is the whole reason the attribute exists.
+#:
+#: ``LocalBackend`` declares ``"local"``, so the one backend this codebase
+#: has needs no special case, and a test backend that forgets now fails
+#: loudly instead of taking the permissive branch.
+_TRANSPORTS = ("local", "remote")
+
+
+def _transport_of(backend: Any) -> str:
+    """``backend.transport``, or raise: a backend must say which side it is.
+
+    Reads the attribute two ways because :class:`BoardBackend` declares it as
+    a protocol member -- an instance attribute answers directly, a class
+    attribute answers through the type -- and either is a declaration.
+
+    An unrecognised value is refused too. A typo (``"Remote"``, ``"http"``)
+    would otherwise be neither local nor refused by the ``remote`` entries,
+    which is the same fail-open shape as omitting it.
+    """
+    said = getattr(backend, "transport", None)
+    if said is None:
+        raise cli_beads.BeadsError(
+            f"{type(backend).__name__} does not declare a 'transport' -- the "
+            f"board call policy needs to know whether this backend reaches "
+            f"the board's own host ({'|'.join(_TRANSPORTS)}), because that is "
+            f"what decides whether it may write the board's configuration"
+        )
+    said = str(said)
+    if said not in _TRANSPORTS:
+        raise cli_beads.BeadsError(
+            f"{type(backend).__name__}.transport is {said!r}, not one of "
+            f"{'|'.join(_TRANSPORTS)}"
+        )
+    return said
 
 
 #: The most issues an edge read will ask ``br dep list`` about in one pass.
@@ -1490,9 +1537,12 @@ class BoardBackend(Protocol):
     refuse.
     """
 
-    #: ``"local"`` when the backend's commands run on the board's own host.
-    #: Anything else is a remote transport.
-    transport: str = "local"
+    #: ``"local"`` or ``"remote"``. REQUIRED: :class:`Board` refuses a
+    #: backend that does not declare one (:func:`_transport_of`), because the
+    #: value decides whether this process may write the board's
+    #: configuration and a missing declaration must not read as permission.
+    #: ``LocalBackend`` declares ``"local"``.
+    transport: str
 
     async def run(
         self, argv: List[str], cwd: str
@@ -1634,6 +1684,11 @@ class Board:
         self._backend: BoardBackend = backend or LocalBackend(
             runner, clock=clock, deadline=deadline
         )
+        #: Which side of the network this board's backend reaches it from.
+        #: Read once, at construction, through :func:`_transport_of` -- which
+        #: REFUSES a backend that does not say. See that function for why an
+        #: omitted declaration must not be read as ``local``.
+        self.transport = _transport_of(self._backend)
         self._root_for = root_for or _board_root
         self._clock = clock
         self._roots: Dict[str, Optional[Path]] = {}
@@ -1903,7 +1958,7 @@ class Board:
         now = stamp()
         if self._policy_seen.get(key) == now:
             return
-        if getattr(self._backend, "transport", "local") != "local":
+        if self.transport != "local":
             # Stamped as looked at: this asks the same question every time
             # otherwise, and the answer cannot change while the backend is
             # the one it is.
@@ -1912,9 +1967,7 @@ class Board:
                 "over a transport that may not write its configuration "
                 "(%s)",
                 target, type(self._backend).__name__,
-                next(
-                    (r["why"] for r in BOARD_CALL_POLICY
-                     if r["operation"] == "config.set"), ""),
+                call_policy_operation_reason("config.set") or "",
             )
             self._policy_seen[key] = now
             return
@@ -1954,7 +2007,11 @@ class Board:
         # route because there are several ways in (this daemon's own sweep,
         # the dashboard's routes, a session's shell) and a check at any one
         # of them leaves the others open. See BOARD_CALL_POLICY.
-        refused = call_policy_reason(args)
+        #
+        # The backend's transport goes in because some entries are refused on
+        # one side only -- a remote caller does not write a board's
+        # configuration, a local one may (see the table).
+        refused = call_policy_reason(args, self.transport)
         if refused is not None:
             raise call_policy_refusal(refused)
         ref = ref or self.ref_for(root)

@@ -117,24 +117,47 @@ def _populated(root: Path) -> Path:
 def test_every_refused_entry_names_both_vocabularies():
     """Each entry says which argv it refuses AND which operation it refuses.
 
-    ``config.set`` is the documented exception on the argv side -- claunch's
-    own status declaration is a legitimate ``config set`` -- so its ``argv``
-    is empty on purpose. Every other entry must name both, because a rule
-    that names one cannot bite on the other path.
+    Two columns, and every row fills both. A row whose ``argv`` is empty
+    cannot be reached from a shell at all, and a row whose ``operation`` is
+    empty cannot be reached by a remote backend -- either shape is a rule
+    that silently does not bite on one of the two paths.
     """
     for rule in cli_beads.BOARD_CALL_POLICY:
         assert rule["operation"], rule
         assert rule["why"].strip(), rule
-        if rule["operation"] == "config.set":
-            assert rule["argv"] == (), (
-                "config.set must not be refused by argv: claunch's own "
-                "ensure_policy writes the same command"
+        assert rule["argv"], (
+            f"{rule['operation']} needs an argv prefix or it cannot be "
+            f"refused on the local path"
+        )
+
+
+def test_a_side_limited_entry_says_which_side():
+    """``transport`` is the third column, and it is what keeps the config
+    entries from breaking claunch's own board use.
+
+    Two facts are asserted together because either alone is a policy that
+    reads right and does the wrong thing: every off-host entry is limited to
+    the remote side (so a person in the board's own repository can still
+    configure and repair it), and no erasure entry is limited at all (so
+    moving a board behind a network cannot make erasing it acceptable).
+    """
+    erasure = {"issues.sweep", "issues.delete", "memories.forget",
+               "history.prune"}
+    off_host = {"config.set", "config.delete", "config.edit",
+                "history.restore", "board.repair", "board.sync-rebuild"}
+    for rule in cli_beads.BOARD_CALL_POLICY:
+        op = rule["operation"]
+        if op in erasure:
+            assert "transport" not in rule, (
+                f"{op} must be refused on BOTH sides; limiting it to "
+                f"{rule.get('transport')!r} lets the other side erase"
+            )
+        elif op in off_host:
+            assert rule.get("transport") == "remote", (
+                f"{op} is a host-side operation; refused only off-host"
             )
         else:
-            assert rule["argv"], (
-                f"{rule['operation']} needs an argv prefix or it cannot be "
-                f"refused on the local path"
-            )
+            pytest.fail(f"unclassified operation {op!r} -- say which side")
 
 
 def test_the_policy_is_shared_not_copied():
@@ -142,6 +165,10 @@ def test_the_policy_is_shared_not_copied():
     a second copy that can drift from the CLI's."""
     assert beads_mod.BOARD_CALL_POLICY is cli_beads.BOARD_CALL_POLICY
     assert beads_mod.call_policy_reason is cli_beads.call_policy_reason
+    assert (
+        beads_mod.call_policy_operation_reason
+        is cli_beads.call_policy_operation_reason
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -398,15 +425,162 @@ def test_a_value_taking_global_does_not_swallow_the_subcommand():
     assert cli_beads.call_subcommand(["--json", "delete"]) == ("delete",)
 
 
-def test_config_set_is_not_refused_by_argv():
-    """Declaring the statuses IS a ``config set``.
+def test_config_writes_pass_on_the_board_host_and_are_refused_off_it():
+    """The same argv, two sides, two answers -- the whole point of the
+    ``transport`` column.
 
-    ``ensure_policy`` writes the same command on every board call, so
-    refusing it by argv would refuse claunch's own housekeeping. The
-    exception is drawn by transport instead -- see the tests below.
+    A person running ``claunch beads config set`` in the checkout that owns
+    the board is the board's host configuring itself; that has always been
+    allowed and still is. The same call arriving with a remote transport is
+    the case the policy names. Both halves are asserted here because the
+    permissive half alone passes with the column deleted, and the refusing
+    half alone passes with a rule that breaks local use.
     """
-    assert cli_beads.call_policy_reason(["config", "set", "status.custom", "x"]) is None
-    assert cli_beads.call_policy_reason(["config", "get", "output.format"]) is None
+    argv = ["config", "set", "status.custom", "in_ready:active"]
+    assert cli_beads.call_policy_reason(argv, "local") is None
+    assert cli_beads.call_policy_reason(argv) is None, (
+        "the default must stay 'local': a shell is a person's own checkout"
+    )
+    refused = cli_beads.call_policy_reason(argv, "remote")
+    assert refused is not None and "configuration" in refused
+
+    for other in (["config", "delete", "status.custom"], ["config", "edit"]):
+        assert cli_beads.call_policy_reason(other, "local") is None, other
+        assert cli_beads.call_policy_reason(other, "remote") is not None, other
+
+    # Reads are not restricted anywhere: hiding a board's configuration from
+    # a remote caller would hide the very thing this rule is about.
+    for read in (["config", "get", "output.format"], ["config", "list"],
+                 ["config", "schema"], ["config", "path"]):
+        assert cli_beads.call_policy_reason(read, "remote") is None, read
+
+
+def test_an_erasure_entry_ignores_the_transport():
+    """``delete`` is not a configuration write.
+
+    A board behind a network is still a board, and erasing it is no more
+    acceptable from across the wire than from beside it. If the transport
+    column ever leaked into these rows, one side would start letting a
+    delete through.
+    """
+    for args in (["delete", "cl-a"], ["sweep"], ["memories", "forget", "k"]):
+        assert cli_beads.call_policy_reason(args, "local") is not None, args
+        assert cli_beads.call_policy_reason(args, "remote") is not None, args
+
+
+# --------------------------------------------------------------------------- #
+# the operation vocabulary — the column a remote backend calls
+# --------------------------------------------------------------------------- #
+def test_the_operation_column_actually_refuses():
+    """The table says it holds two vocabularies; this is the second one
+    biting.
+
+    Before this, ``operation`` was read only to filter the advertised
+    capability list, so a remote backend naming ``issues.sweep`` had no
+    function to call and the table's claim was true of one column only.
+    """
+    assert cli_beads.call_policy_operation_reason("issues.sweep")
+    assert cli_beads.call_policy_operation_reason("issues.delete")
+    assert cli_beads.call_policy_operation_reason("memories.forget")
+    assert cli_beads.call_policy_operation_reason("config.set")
+    assert cli_beads.call_policy_operation_reason("issues.list") is None
+    assert cli_beads.call_policy_operation_reason("comments.add") is None
+
+
+def test_the_two_columns_cannot_disagree():
+    """Every entry answers by operation and by argv, from the same row.
+
+    A row added with a name in one column only is a rule that bites on one
+    path; this fails on it rather than waiting for a remote backend to be
+    written and to find the hole.
+
+    A row that carries ``flags`` is measured with one of its flags attached,
+    because its argv prefix alone is a command the policy means to allow
+    (``br sync`` is how claunch rebuilds a board; only ``--rebuild`` is
+    refused).
+    """
+    for rule in cli_beads.BOARD_CALL_POLICY:
+        by_operation = cli_beads.call_policy_operation_reason(rule["operation"])
+        assert by_operation is not None, rule["operation"]
+        argv = list(rule["argv"]) + list(rule.get("flags") or ())
+        by_argv = cli_beads.call_policy_reason(argv, "remote")
+        assert by_argv is not None, (
+            f"{rule['operation']} names {rule['argv']} "
+            f"{'with ' + str(rule.get('flags')) if rule.get('flags') else ''}"
+            f" but argv does not refuse it"
+        )
+        # And the bare prefix on its own must NOT be refused when flags
+        # narrow the rule -- otherwise the narrow rule is really a broad one
+        # and the "legitimate sync" it exists to spare is blocked anyway.
+        if rule.get("flags"):
+            assert cli_beads.call_policy_reason(rule["argv"], "remote") is None, (
+                f"{rule['operation']} refuses its own bare prefix; "
+                f"claunch's rebuild of a board is blocked by it"
+            )
+
+
+# --------------------------------------------------------------------------- #
+# the destructive verbs beside the four -- measured, then scoped in or out
+# --------------------------------------------------------------------------- #
+def test_history_prune_is_refused_because_it_removes_the_way_back():
+    """``history prune --keep 0`` deletes every backup, and a backup is the
+    only thing ``delete``'s tombstone story has to restore from.
+
+    Measured on br 0.7.1: ``br history prune --keep 100`` is the default and
+    ``--keep 0`` is accepted, printing ``Pruned 1 backup(s)``. That is
+    erasure, so it is refused on BOTH sides like ``delete`` -- a board behind
+    a network is still a board.
+    """
+    for args in (["history", "prune"], ["history", "prune", "--keep", "0"],
+                 ["history", "prune", "--older-than", "0"]):
+        assert cli_beads.call_policy_reason(args, "local") is not None, args
+        assert cli_beads.call_policy_reason(args, "remote") is not None, args
+
+
+def test_history_restore_is_refused_off_host_and_allowed_on_it():
+    """The recovery side of the same story.
+
+    ``history restore`` overwrites the database from a backup -- exactly how
+    a mistaken delete is undone, so refusing it outright would refuse the
+    recovery. Off-host it is replacing the host's database, which is the
+    host's own act.
+    """
+    assert cli_beads.call_policy_reason(["history", "restore", "b1"], "local") is None
+    assert cli_beads.call_policy_reason(["history", "restore", "b1"], "remote") is not None
+    # Reads around it stay allowed everywhere.
+    for read in (["history", "list"], ["history", "diff", "b1"]):
+        assert cli_beads.call_policy_reason(read, "local") is None, read
+        assert cli_beads.call_policy_reason(read, "remote") is None, read
+
+
+def test_doctor_is_refused_off_host():
+    """``doctor --repair`` rebuilds the database from the JSONL, discarding
+    anything it did not have. claunch never runs it itself, so the whole
+    subcommand is refused off-host."""
+    assert cli_beads.call_policy_reason(["doctor"], "local") is None
+    assert cli_beads.call_policy_reason(["doctor", "--repair"], "remote") is not None
+
+
+def test_sync_is_refused_by_flag_not_by_subcommand():
+    """The narrowest of the four, and the one that had to be checked by hand.
+
+    claunch itself runs ``br sync --import-only`` to rebuild a board from its
+    tracked JSONL (:func:`cli_beads.create_board`, and ``init_board``'s
+    path). Refusing the subcommand would refuse the daemon's own recovery.
+    ``--rebuild`` is the variant that treats the JSONL as authoritative and
+    removes database entries the JSONL lacks, so the flag is what is refused.
+
+    Both spellings of the flag are matched because br accepts both.
+    """
+    assert cli_beads.call_policy_reason(["sync", "--import-only"], "local") is None
+    assert cli_beads.call_policy_reason(["sync", "--import-only"], "remote") is not None
+    assert cli_beads.call_policy_reason(["sync", "--rebuild"], "remote") is not None
+    assert cli_beads.call_policy_reason(
+        ["sync", "--import-only", "--skip-invalid-records"], "remote") is not None
+    # The bare subcommand and its export mode stay open: they are how a
+    # board is written out, not how it is replaced.
+    assert cli_beads.call_policy_reason(["sync", "--flush-only"], "remote") is None
+    assert cli_beads.call_policy_reason(["sync", "--status"], "remote") is None
 
 
 # --------------------------------------------------------------------------- #
@@ -448,6 +622,33 @@ def test_the_shell_path_refusal_names_the_same_site():
 # --------------------------------------------------------------------------- #
 # the transport exception — the daemon path
 # --------------------------------------------------------------------------- #
+def test_a_remote_board_never_receives_a_config_write(tmp_path):
+    """``config set`` on a remote board is refused BEFORE the backend runs.
+
+    This is the case the first version of this policy missed: skipping the
+    automatic ``ensure`` meant a *caller's* ``config set`` still reached the
+    tracker. Measured the only way that distinguishes the two implementations
+    -- the backend's ``run`` never sees the argv -- because a fake backend
+    would happily accept it.
+
+    The local control is in this test rather than in its own because the two
+    halves must hold at once: a rule that refuses centrally would break the
+    board host's own configuration.
+    """
+    for verb in (["config", "set", "status.custom", "x"],
+                 ["config", "delete", "status.custom"],
+                 ["config", "edit"]):
+        remote = FakeRemote()
+        with pytest.raises(cli_beads.BeadsError) as caught:
+            asyncio.run(_board(remote, _populated(tmp_path)).br(tmp_path, list(verb)))
+        assert "configuration" in str(caught.value) or "can edit" in str(caught.value)
+        assert remote.runs == [], f"{verb} reached the backend: {remote.runs}"
+
+        local = FakeLocal()
+        asyncio.run(_board(local, _populated(tmp_path)).br(tmp_path, list(verb)))
+        assert len(local.runs) == 1, f"{verb} was blocked on the board's own host"
+
+
 def test_a_remote_board_does_not_declare_statuses_but_still_reads(tmp_path):
     """The ``config.set`` exception, measured where it happens.
 
@@ -478,6 +679,84 @@ def test_a_local_board_does_declare_statuses(tmp_path):
     asyncio.run(board.br(tmp_path, ["list"]))
     assert len(local.ensures) == 1
     assert len(local.runs) == 1
+
+
+# --------------------------------------------------------------------------- #
+# a backend that does not say which side it is on
+# --------------------------------------------------------------------------- #
+class FakeSilent:
+    """A backend that forgot to declare ``transport``.
+
+    This is what step 3's ``RemoteBackend`` looks like on the day someone
+    writes it from the method list and misses the class attribute. The
+    question these tests answer is which way that omission falls.
+    """
+
+    def __init__(self):
+        self.runs: list = []
+        self.ensures: list = []
+
+    async def run(self, argv, cwd):
+        self.runs.append(list(argv))
+        return 0, "[]", ""
+
+    async def exists(self, ref):
+        return True
+
+    async def ensure(self, beads_dir):
+        self.ensures.append(Path(beads_dir))
+        return True
+
+    def available(self):
+        return True
+
+    async def capabilities(self):
+        return set()
+
+
+def test_a_backend_that_does_not_declare_its_transport_is_refused():
+    """Fail CLOSED, at construction, with a message that says what to add.
+
+    The permissive default would be ``"local"``, and what that means in
+    practice is that a remote backend someone forgot to annotate gets to
+    write another host's board configuration -- a policy whose whole purpose
+    is "not from across the network" failing open on exactly the backend it
+    was written for. Refusing puts the omission where its author sees it.
+    """
+    with pytest.raises(cli_beads.BeadsError) as caught:
+        _board(FakeSilent(), "/repo")
+    message = str(caught.value)
+    assert "transport" in message
+    assert "local" in message and "remote" in message
+    assert "FakeSilent" in message
+
+
+def test_a_transport_that_is_not_one_of_the_two_is_refused():
+    """A typo must not land in the permissive branch either.
+
+    ``"Remote"`` or ``"http"`` is neither ``"local"`` nor the value the
+    remote entries name, so a naive implementation would treat it as local
+    and let the write through -- the same fail-open shape, arrived at by a
+    different mistake.
+    """
+    class Misspelt(FakeSilent):
+        transport = "Remote"
+
+    with pytest.raises(cli_beads.BeadsError) as caught:
+        _board(Misspelt(), "/repo")
+    assert "Remote" in str(caught.value)
+
+
+def test_the_declared_transport_is_what_the_board_reads(tmp_path):
+    """The injected value is the one the policy consults -- measured through
+    behaviour (the ensure count), not through the attribute alone."""
+    silent = FakeSilent()
+    silent.transport = "remote"
+    board = _board(silent, _populated(tmp_path))
+    assert board.transport == "remote"
+    asyncio.run(board.br(tmp_path, ["list"]))
+    assert silent.ensures == [], "a declared-remote backend wrote the config"
+    assert len(silent.runs) == 1
 
 
 def test_a_remote_writes_are_not_blocked_by_the_skip(tmp_path):
