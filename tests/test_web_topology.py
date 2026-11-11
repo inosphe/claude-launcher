@@ -734,6 +734,7 @@ BROWSER_CHECKS = [
     "cflow2runinputs_browser.cjs",
     "cflow2throughput_browser.cjs",
     "cflow2gates_browser.cjs",
+    "cflow2def_browser.cjs",
     "glossary_browser.cjs",
     "retrospection_browser.cjs",
     "flows_browser.cjs",

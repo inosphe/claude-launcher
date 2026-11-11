@@ -8394,6 +8394,8 @@ async function refreshCflow2Rail() {
   if (typeof renderTermCflow === "function") renderTermCflow();
   // and so does the header's sub procedure chip (subprocs.js)
   globalThis.SubprocUi?.header();
+  // and the header's definition-update control (cflow2def.js, claunch-f1og0)
+  globalThis.DefinitionUpdateUi?.header();
 }
 
 /* Which WF_GLYPH shape a v2 run wears. `gated` comes from the server: a

@@ -79,6 +79,7 @@ from . import worktree_inventory
 from . import work_checkout
 from . import vscode as vscode_mod
 from . import cflow2_approve, cflow2_web
+from . import cflow2_definition
 from . import agent_timers
 from . import rail_superseded, session_timers, session_prs, session_procs
 from . import pr_actions, pr_stamps
@@ -819,6 +820,12 @@ def build_app(
     # ownership (released by an exit hook it adds), rounds, owner notices.
     from . import sim_api
     sim_api.install(app)
+    # Definition-drift checks for live cflow v2 runs (daemon/cflow2_definition.py,
+    # claunch-f1og0): one sweep per daemon start over the sessions that can
+    # still act on the answer, never a poll. Its verdicts feed the run page
+    # and the session header's update control.
+    from . import cflow2_definition
+    cflow2_definition.install(app)
     # Session QA (daemon/qa_api.py, claunch-l8vyi): questions a session puts
     # to the user, answered in its QA pane and typed back into it.
     from . import qa_api
@@ -1192,6 +1199,10 @@ def build_app(
     r.add_post("/api/cflow2/archive", h_cflow2_archive)
     r.add_post("/api/cflow2/report", h_cflow2_report)
     r.add_post("/api/cflow2/move", h_cflow2_move)
+    # A live run's definition moved on: read the verdict, then apply it while
+    # keeping the callstack (claunch-f1og0).
+    r.add_get("/api/cflow2/definition-check", h_cflow2_definition_check)
+    r.add_post("/api/cflow2/definition-update", h_cflow2_definition_update)
     r.add_post("/api/cflow2/step-out", h_cflow2_step_out)
     r.add_post("/api/cflow2/move/resolve", h_cflow2_move_resolve)
     r.add_get("/api/cflow2/asks", h_cflow2_asks)
@@ -7338,6 +7349,11 @@ NUDGE_CFLOW2_FORCED = (
     "cflow2: the user moved your run from the dashboard - what you were doing "
     "there is cancelled; call the flow_status tool and continue from its tasks"
 )
+NUDGE_CFLOW2_DEFINITION = (
+    "cflow2: the user applied an updated definition to your live run from the "
+    "dashboard - the workflow, its gates and its capabilities changed under you, "
+    "the run keeps its place; call the flow_status tool and continue from its tasks"
+)
 NUDGE_CFLOW2_MOVE_APPROVED = (
     "cflow2: the user approved your move request from the dashboard - the run "
     "moved where you asked; call the flow_status tool and continue from its tasks"
@@ -8128,6 +8144,52 @@ async def h_cflow2_step_out(request: web.Request) -> web.Response:
     )
     payload["nudge_scheduled_sessions"] = await _nudge_sessions(
         request.app["manager"], cwd, scope, NUDGE_CFLOW2_FORCED
+    )
+    return json_response(payload)
+
+
+async def h_cflow2_definition_check(request: web.Request) -> web.Response:
+    """Whether a live run's definition moved on (``?cwd=&scope=``).
+
+    Read-only: it reloads the definition by name and compares it with the
+    run's snapshot, then reports whether the live callstack has a seat in it
+    (claunch-f1og0). Nothing is written and nothing is applied -- the person
+    reads this, then presses update.
+    """
+    cwd, scope = _cflow2_slot(request)
+    found = await asyncio.to_thread(
+        cflow2_definition.check, cwd, scope)
+    return json_response(found)
+
+
+async def h_cflow2_definition_update(request: web.Request) -> web.Response:
+    """A person applies a live run's new definition, keeping its callstack.
+
+    Body: cwd, scope, optional run (the exact run id the page was showing --
+    a stale page is refused rather than applied to a later run). Refused with
+    the blocking frames when any live instance has no seat in the new
+    definition; the run keeps its old definition in that case.
+    """
+    resolved, err = await _cflow_action_cwd(request)
+    if err:
+        return err
+    cwd, scope, body = resolved
+    run = body.get("run")
+    try:
+        payload = await asyncio.to_thread(
+            cflow2_runtime.update_definition, cwd=cwd, scope=scope,
+            by=cflow2_runtime.CALLER_USER,
+            expected_run=str(run) if isinstance(run, str) and run else None,
+        )
+    except cflow2_runtime.FlowError as exc:
+        return json_error(409, str(exc))
+    # The sweep's verdict for this slot is now stale: the run runs the
+    # definition it was just given.
+    cflow2_definition.forget(cwd, scope)
+    payload["definition_update"] = await asyncio.to_thread(
+        cflow2_definition.check, cwd, scope)
+    payload["nudge_scheduled_sessions"] = await _nudge_sessions(
+        request.app["manager"], cwd, scope, NUDGE_CFLOW2_DEFINITION
     )
     return json_response(payload)
 

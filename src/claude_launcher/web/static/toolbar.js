@@ -33,7 +33,7 @@
     "term-chartbtn", "term-categorybtn", "term-wrapupbtn", "term-planbtn", "term-subprocbtn", "term-clibtn", "term-vmbtn", "term-splitbtn", "term-simsbtn",
     "term-qabtn", "term-threadsbtn", "term-brief", "term-details",
     "term-reminder", "term-hold", "term-link", "term-scroll", "term-size",
-    "term-tps", "term-note", "term-handle", "term-status",
+    "term-tps", "term-note", "term-handle", "term-status", "term-defupdate",
   ];
   // Controls that iconify but never leave the row: the goto button is how a
   // session is reached at all, so a narrow column keeps it as `⇱`.
@@ -58,7 +58,7 @@
     "term-kill": "×", "term-archive": "▣", "term-splitbtn": "⬒", "term-simsbtn": "◬",
     "term-chartbtn": "◇", "term-categorybtn": "⌘", "term-qabtn": "?", "term-threadsbtn": "🗪",
     "term-clibtn": "❯", "term-vmbtn": "🖥", "term-wrapupbtn": "✎", "term-planbtn": "☰", "term-subprocbtn": "⤷", "term-retro": "⟲", "term-procsbtn": "⚙", "term-size": "⤢",
-    "term-details": "ⓘ", "term-zoom-level": "A",
+    "term-details": "ⓘ", "term-zoom-level": "A", "term-defupdate": "⇧",
     // Already one character: described like the rest, but no glyph -- the
     // fixed glyph width would make them wider, not narrower.
     "term-zoom-out": null, "term-zoom-in": null,

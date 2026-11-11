@@ -254,6 +254,10 @@ class Run:
         self.after: List[Callable[[], Any]] = []
         #: Nested delegation runs to abort with this run's save.
         self.nested_aborts: List[Dict[str, Any]] = []
+        #: The chart this run's definition is being replaced with
+        #: (:func:`update_definition`, claunch-f1og0). ``save`` hands it to
+        #: the store's replacement door and clears it.
+        self.new_chart: Optional[ir.Chart] = None
 
     # -- persistence -----------------------------------------------------
     @classmethod
@@ -270,7 +274,8 @@ class Run:
         )
         # "updated" moves only with a change: a pass of the clock that changes
         # nothing writes no new checkpoint revision.
-        self.store.commit(self.state, self.events, touch="updated")
+        self.store.commit(self.state, self.events, touch="updated", chart=self.new_chart)
+        self.new_chart = None
         self.events = []
         for link in self.nested_aborts:
             _abort_nested(link)
@@ -766,6 +771,10 @@ def _new_instance(r: Run, node: ir.Node, parent: Optional[str], role: str,
     r.inst[iid] = {
         "id": iid, "node": node_id, "parent": parent, "role": role,
         "env": base, "frame": {}, "await": None,
+        # The definition text this instance entered under: a later
+        # definition update must not rewrite the prompt of a task already
+        # under way (claunch-f1og0, :func:`_prompt_src`).
+        "prompt_src": _prompt_src(node, r.chart),
         "entered": store_mod.utcnow(), "entered_at": r.now,
     }
     key = node_key(node)
@@ -5521,6 +5530,247 @@ def pending_move(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# replacing a live run's definition (claunch-f1og0)
+#
+# A run's chart was fixed at start: editing the definition changed nothing
+# until the next round (``_next_round_chart``). That is wrong for the changes
+# an operator needs to land mid-run -- a new permission gate, a new step, a
+# changed capability set -- which cannot wait for a round boundary that may be
+# hours away.
+#
+# The replacement keeps the live callstack. Matching is by node id plus the
+# parent chain plus the node type (the user's choice on claunch-f1og0): a task
+# node's id is its author name in ``nodes:`` (frontend._compile_task), so
+# editing a prompt, adding a gate or adding a step leaves it alone, while
+# renaming a task changes it -- and a rename is refused rather than guessed at.
+
+#: State key recording the last applied replacement: the definition the run
+#: now runs, so a second check does not offer the same update twice.
+DEFINITION_UPDATE = "definition_update"
+
+
+def chart_digest(chart: ir.Chart) -> str:
+    """Content digest of a chart, for "did the definition actually change?".
+
+    Two provenance fields are dropped first, because they move without the
+    definition changing and would otherwise report a change on every check:
+
+    - ``source`` is the file the chart was compiled from. The daemon pins the
+      package layer to ``<daemon dir>/cflow2-package/<name>.yaml`` and records
+      that path at start, while a reload by name resolves through the layers
+      to the live package directory -- different strings, same definition.
+    - ``src`` on every node is ``<basename>:<line>``, so any line inserted
+      anywhere in the file moves it.
+
+    What is left is what a person means by "the definition changed": the node
+    tree, its types, prompts, gates, capabilities and data.
+    """
+    import hashlib
+
+    data = chart.to_dict()
+    data.pop("source", None)
+    nodes = data.get("nodes")
+    if isinstance(nodes, dict):
+        for node in nodes.values():
+            if isinstance(node, dict):
+                node.pop("src", None)
+    text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _chart_parent(chart: ir.Chart, node_id: str) -> Optional[str]:
+    node = chart.nodes.get(node_id)
+    return node.parent if node is not None else None
+
+
+def match_instances(r: Run, chart: ir.Chart) -> List[Dict[str, Any]]:
+    """The live instances ``chart`` cannot carry, each with the axis that failed.
+
+    Three axes, all required (claunch-f1og0): the instance's node id exists in
+    the new chart; its node type is the same; and its parent chain is the same
+    sequence of node ids. An empty list means every live frame has a seat, so
+    the run's callstack survives the replacement.
+    """
+    problems: List[Dict[str, Any]] = []
+    for iid in sorted(r.inst):
+        inst = r.inst[iid]
+        node_id = str(inst.get("node") or "")
+        old = r.chart.nodes.get(node_id)
+        new = chart.nodes.get(node_id)
+        if new is None:
+            problems.append({"instance": iid, "node": node_id, "label": (old.label if old else None),
+                             "why": "no node with this id in the new definition"})
+            continue
+        if old is not None and old.type != new.type:
+            problems.append({"instance": iid, "node": node_id, "label": new.label or None,
+                             "why": f"node type changed: {old.type} -> {new.type}"})
+            continue
+        parent = inst.get("parent")
+        if parent is None:
+            if new.parent is not None:
+                problems.append({"instance": iid, "node": node_id, "label": new.label or None,
+                                 "why": "was the root frame; the new definition nests it under "
+                                        f"{new.parent!r}"})
+            continue
+        up = r.inst.get(parent)
+        if up is None:
+            problems.append({"instance": iid, "node": node_id, "label": new.label or None,
+                             "why": f"parent instance {parent!r} is not live"})
+            continue
+        want = str(up.get("node") or "")
+        if new.parent != want:
+            problems.append({"instance": iid, "node": node_id, "label": new.label or None,
+                             "why": f"parent chain changed: was under {want!r}, "
+                                    f"now under {new.parent!r}"})
+    return problems
+
+
+def _reseat_frames(r: Run, chart: ir.Chart) -> int:
+    """Point positional frames at the same child node in the new chart.
+
+    A ``seq`` keeps its place as an index into ``children`` and a ``cond`` as an
+    index into ``branches``. Matching by node id does not protect those two
+    indices: inserting a step *before* the live one shifts every later index,
+    and the run would then advance into the wrong sibling. This re-derives each
+    index from the live child's node id, so the callstack keeps its seat as
+    well as its identity. Returns how many frames were re-seated.
+    """
+    moved = 0
+    for iid, inst in r.inst.items():
+        node = chart.nodes.get(str(inst.get("node") or ""))
+        if node is None:
+            continue
+        kids = [c for c in r.children_of(iid) if r.inst[c].get("node")]
+        if not kids:
+            continue
+        child = str(r.inst[kids[0]]["node"])
+        frame = inst.setdefault("frame", {})
+        if node.type == ir.T_SEQ:
+            children = node.get("children") or []
+            if child in children and frame.get("idx") != children.index(child):
+                frame["idx"] = children.index(child)
+                moved += 1
+        elif node.type == ir.T_COND:
+            for i, br in enumerate(node.get("branches") or []):
+                if br.get("child") == child and frame.get("branch") != i:
+                    frame["branch"] = i
+                    moved += 1
+                    break
+    return moved
+
+
+def _definition_refs(state: Dict[str, Any]) -> List[str]:
+    refs = [str(state.get("workflow") or "")]
+    source = str(state.get("source") or "")
+    if source and source not in refs:
+        refs.append(source)
+    return [ref for ref in refs if ref]
+
+
+def current_chart(state: Dict[str, Any], cwd: Optional[str] = None) -> Tuple[Optional[ir.Chart], str]:
+    """The definition as the layers resolve it now, or ``(None, why)``."""
+    problems: List[str] = []
+    for ref in _definition_refs(state):
+        try:
+            return load_definition(ref, cwd), ""
+        except Exception as exc:  # noqa: BLE001 - the reason is reported, not raised
+            problems.append(f"{ref}: {exc}")
+    return None, "; ".join(problems) or "the run records no definition to reload"
+
+
+def definition_check(*, cwd: Optional[str] = None, scope: Optional[str] = None,
+                     now: Optional[float] = None, chart: Optional[ir.Chart] = None) -> Dict[str, Any]:
+    """Whether this run's definition moved on, and whether it can be applied.
+
+    ``state`` is one of:
+
+    - ``none``: no run in the slot.
+    - ``unreadable``: the definition could not be reloaded (``reason`` says why).
+    - ``same``: the run already runs the definition the layers resolve now.
+    - ``differs``: the definition changed and every live frame has a seat
+      (``problems`` is empty) -- the update can be applied.
+    - ``mismatch``: the definition changed but at least one live frame has no
+      seat; ``problems`` names each one.
+    """
+    st = RunStore(cwd, scope)
+    if not st.exists():
+        return {"state": "none", "scope": st.scope, "cwd": str(st.cwd)}
+    r = Run.load(st, now)
+    snapshot = r.chart
+    fresh = chart
+    if fresh is None:
+        fresh, why = current_chart(r.state, str(st.cwd))
+        if fresh is None:
+            return {"state": "unreadable", "reason": why, "workflow": r.state.get("workflow"),
+                    "scope": r.state.get("scope"), "snapshot": chart_digest(snapshot),
+                    "status": r.status, "run": r.state.get("run_id")}
+    if chart_digest(fresh) == chart_digest(snapshot):
+        return {"state": "same", "workflow": r.state.get("workflow"),
+                "scope": r.state.get("scope"), "snapshot": chart_digest(snapshot),
+                "status": r.status, "run": r.state.get("run_id")}
+    problems = match_instances(r, fresh)
+    return {
+        "state": "mismatch" if problems else "differs",
+        "workflow": r.state.get("workflow"), "scope": r.state.get("scope"),
+        "run": r.state.get("run_id"), "status": r.status,
+        "snapshot": chart_digest(snapshot), "current": chart_digest(fresh),
+        "source": fresh.source or None, "problems": problems,
+        "instances": len(r.inst),
+    }
+
+
+def update_definition(*, cwd: Optional[str] = None, scope: Optional[str] = None,
+                      now: Optional[float] = None, by: str = CALLER_USER,
+                      expected_run: Optional[str] = None) -> Dict[str, Any]:
+    """Replace a live run's definition with the one the layers resolve now.
+
+    Refused unless every live frame matches the new chart (see
+    :func:`match_instances`): a run that cannot keep its callstack keeps its
+    old definition and is told which frame blocked it. Prompt text changes do
+    not reach a task that is already running -- only the structure the run has
+    not entered yet, its gates and its capabilities change under it.
+    """
+    out: Dict[str, Any] = {}
+
+    def op(r: Run) -> None:
+        _require_progress(r)
+        if expected_run is not None and r.state.get("run_id") != expected_run:
+            raise FlowError("run changed; refresh the page")
+        fresh, why = current_chart(r.state, str(r.store.cwd))
+        if fresh is None:
+            raise FlowError(f"cannot reload the definition: {why}")
+        before = chart_digest(r.chart)
+        after = chart_digest(fresh)
+        if after == before:
+            out.update(applied=False, reason="the run already runs this definition",
+                       before=before, after=after)
+            return
+        problems = match_instances(r, fresh)
+        if problems:
+            raise FlowError(
+                "definition update refused: the live callstack has no seat in the new "
+                "definition -- " + "; ".join(
+                    f"{p['instance']} ({p['node']}): {p['why']}" for p in problems))
+        reseated = _reseat_frames(r, fresh)
+        r.chart = fresh
+        r.new_chart = fresh
+        r.state[DEFINITION_UPDATE] = {
+            "at": store_mod.utcnow(), "by": by, "before": before, "after": after,
+            "source": fresh.source or None, "instances": len(r.inst),
+            "reseated": reseated,
+        }
+        r.emit("definition_updated", before=before, after=after,
+               source=fresh.source or None, instances=len(r.inst), reseated=reseated, by=by)
+        out.update(applied=True, before=before, after=after, instances=len(r.inst),
+                   reseated=reseated, source=fresh.source or None)
+
+    _mutate(cwd, scope, now, op)
+    out.update(scope=scope or None, cwd=None)
+    return out
+
+
+
 def _opened_at(r: Run, iid: str, kind: str) -> Dict[str, Any]:
     """``{"opened_at": <epoch>}`` for the hold ``kind`` on instance ``iid``,
     or ``{}`` when the run carries no such hold.
@@ -6660,7 +6910,10 @@ def describe(r: Run) -> Dict[str, Any]:
                 "title": node.get("title"), "prompt": _task_prompt(r, iid, node, env),
                 "done_when": node.get("done_when"), "verify": node.get("verify"),
                 "returns": returns_of(node), "effects": node.get("effects") or [],
-                "rules": rules_view(r, node, env),
+                # the same frozen source the prompt above was rendered from:
+                # a rule row whose text disagrees with the prompt is a row
+                # the reader cannot trust (claunch-f1og0)
+                "rules": rules_view(r, node, env, _src_of(r, iid)),
                 "ask": node.get("ask"),
                 "item": env.get("item"),
             })
@@ -6704,7 +6957,9 @@ def describe(r: Run) -> Dict[str, Any]:
                 (avail if ok else unavail).append(entry if ok else {**entry, "when": opt.get("guard")})
             choices.append({
                 "instance": iid, "node": node.id, "label": shown_label(r.chart, node),
-                "prompt": render(node.get("prompt"), env),
+                # an entered choice keeps the text it was entered under, the
+                # same rule the task row follows (claunch-f1og0)
+                "prompt": _frozen_prompt(r, iid, node, env),
                 "chooser": ir.chooser_name(node),
                 "choosers": sorted(ir.chooser_set(node)),
                 "require_reason": bool(node.get("require_reason")),
@@ -7287,12 +7542,21 @@ def rule_active(rule: Dict[str, Any], env: Dict[str, Any]) -> bool:
         return True
 
 
-def rules_view(r: Run, node: ir.Node, env: Dict[str, Any]) -> List[Dict[str, Any]]:
+def rules_view(r: Run, node: ir.Node, env: Dict[str, Any],
+               src: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """The node's rules for a status payload: id, text and, for a
-    conditional rule, its ``when`` and whether it holds now."""
+    conditional rule, its ``when`` and whether it holds now.
+
+    ``src`` is the definition text the instance entered under
+    (:func:`_prompt_src`). The rules a task row shows must be the ones its
+    prompt was rendered from -- reading the live chart here while the prompt
+    came from ``src`` would report a rule text the prompt does not carry
+    (claunch-f1og0). ``when`` is still evaluated against ``env`` now, which
+    is the half that stays live (claunch-cetzf.1)."""
+    bodies = _src_rules(src) if src is not None else None
     out = []
     for rid in node.get("rules") or []:
-        body = (r.chart.rules or {}).get(rid) or {}
+        body = (bodies or {}).get(rid) or (r.chart.rules or {}).get(rid) or {}
         entry: Dict[str, Any] = {"id": rid, "text": body.get("text")}
         if body.get("when") is not None:
             entry["when"] = body["when"]
@@ -7301,16 +7565,39 @@ def rules_view(r: Run, node: ir.Node, env: Dict[str, Any]) -> List[Dict[str, Any
     return out
 
 
-def node_prompt(r: Run, node: ir.Node, env: Dict[str, Any]) -> str:
+def node_prompt(r: Run, node: ir.Node, env: Dict[str, Any],
+                src: Optional[Dict[str, Any]] = None) -> str:
     """The task's rendered prompt with the conditional rules that hold under
     ``env`` appended under the rules header. Unconditional rules were baked
     in at compile time (frontend); conditional ones are decided here, on
     every read, so a changed input shows up in the next status, brief and
-    reminder (claunch-cetzf.1)."""
-    text = render(node.get("prompt"), env)
+    reminder (claunch-cetzf.1).
+
+    ``src`` is the definition text this instance entered under
+    (:func:`_prompt_src`): a live run's definition can be replaced, and a task
+    already under way must keep reading the prompt it was started with
+    (claunch-f1og0). That covers the rule *bodies* too -- a rule's text is
+    appended to this prompt (docs 2.5), so a reworded rule would reword a
+    running task's prompt if it were read from the live chart. What stays
+    live is ``env``: the ``when`` of a conditional rule is evaluated on every
+    read, and the prompt template is rendered on every read, so a changed
+    input still shows up (claunch-cetzf.1). Without ``src`` (a call site that
+    has no instance, or a state written before this key existed) the chart's
+    current text is used."""
+    if src is None:
+        return _render_prompt(r, node.get("prompt"), list(node.get("rules") or []),
+                              env, r.chart)
+    return _render_prompt(r, src.get("prompt"), list(src.get("rules") or []),
+                          env, r.chart, _src_rules(src))
+
+
+def _render_prompt(r: Run, prompt: Any, rule_ids: List[str],
+                   env: Dict[str, Any], chart: ir.Chart,
+                   bodies: Optional[Dict[str, Dict[str, Any]]] = None) -> str:
+    text = render(prompt, env)
     extra = []
-    for rid in node.get("rules") or []:
-        body = (r.chart.rules or {}).get(rid) or {}
+    for rid in rule_ids:
+        body = (bodies or {}).get(rid) or (chart.rules or {}).get(rid) or {}
         if body.get("when") is not None and rule_active(body, env):
             extra.append(str(body.get("text") or "").strip())
     extra = [t for t in extra if t]
@@ -7322,12 +7609,66 @@ def node_prompt(r: Run, node: ir.Node, env: Dict[str, Any]) -> str:
             + "\n".join(extra) + "\n")
 
 
+def _prompt_src(node: ir.Node, chart: ir.Chart) -> Dict[str, Any]:
+    """The definition text an instance is entered under, stored on the instance.
+
+    A run's chart can be replaced while it is live (:func:`update_definition`),
+    and the task already under way keeps the prompt it was started with
+    (claunch-f1og0) -- the user's own constraint was that prompt changes need
+    not be carried back. Freezing the *definition text* rather than the
+    rendered string keeps the other rule intact: ``env`` is rendered on every
+    read, so an input written during the task still shows up
+    (claunch-cetzf.1).
+
+    The rules are frozen as bodies (``id``, ``text``, ``when``), not as ids:
+    a rule's text is appended to the prompt (docs 2.5), so freezing the id
+    alone would leave the text to be read from the live chart and a reworded
+    rule would still reword a running task. ``when`` is frozen with it and
+    evaluated against ``env`` on every read -- that is where liveness lives.
+    A rule id the chart does not define is kept with an empty body so a
+    reference does not silently disappear."""
+    rules = []
+    for rid in node.get("rules") or []:
+        body = (chart.rules or {}).get(rid) or {}
+        rules.append({"id": rid, "text": body.get("text"), "when": body.get("when")})
+    return {"prompt": node.get("prompt"), "rules": [r["id"] for r in rules],
+            "rule_bodies": rules}
+
+
+def _src_rules(src: Optional[Dict[str, Any]]) -> Optional[Dict[str, Dict[str, Any]]]:
+    """The frozen rule bodies of ``src`` keyed by id, or ``None`` when the
+    source predates them (then the live chart's rules are the only copy)."""
+    frozen = (src or {}).get("rule_bodies")
+    if not isinstance(frozen, list):
+        return None
+    return {str(b.get("id")): b for b in frozen if isinstance(b, dict)}
+
+
+
 def _task_prompt(r: Run, iid: str, node: ir.Node, env: Dict[str, Any]) -> str:
     """The task's rendered prompt (:func:`node_prompt`), plus the engine's
-    note when this visit is a re-ask (:func:`_ask_reframe`)."""
-    text = node_prompt(r, node, env)
+    note when this visit is a re-ask (:func:`_ask_note`)."""
+    text = node_prompt(r, node, env, _src_of(r, iid))
     retry = (r.inst.get(iid) or {}).get("frame", {}).get("ask_retry")
     return text + "\n\n" + _retry_note(retry) if retry else text
+
+
+def _src_of(r: Run, iid: str) -> Optional[Dict[str, Any]]:
+    """The definition text instance ``iid`` entered under, or ``None`` for a
+    state written before ``prompt_src`` existed."""
+    src = (r.inst.get(iid) or {}).get("prompt_src")
+    return src if isinstance(src, dict) else None
+
+
+def _frozen_prompt(r: Run, iid: str, node: ir.Node, env: Dict[str, Any]) -> str:
+    """A choice row's text under the definition the instance entered with.
+
+    The choice row never carried rules (unlike a task row), so this renders
+    the prompt alone -- but from the frozen source, so a live definition
+    replacement does not reword a choice a person is looking at
+    (claunch-f1og0)."""
+    src = _src_of(r, iid)
+    return render(src.get("prompt") if src else node.get("prompt"), env)
 
 
 def _retry_note(retry: Dict[str, Any]) -> str:
@@ -8042,10 +8383,16 @@ def _ask_how(iid: str, rec: Dict[str, Any]) -> str:
 
 def _describe_ask(r: Run, iid: str, node: ir.Node, rec: Dict[str, Any],
                   env: Dict[str, Any]) -> Dict[str, Any]:
+    # The ask belongs to a task already under way, so its prompt comes from
+    # the instance's frozen definition text (``_prompt_src``): a definition
+    # replacement must not reword the question a person is being asked
+    # (claunch-f1og0). The retry note stays out -- it is the task row's, not
+    # the question's.
     return {
         "instance": iid, "node": node.id, "label": shown_label(r.chart, node),
         "title": node.get("title"), "ask": rec["id"], "kind": rec.get("kind"),
-        "prompt": rec.get("prompt"), "task_prompt": node_prompt(r, node, env),
+        "prompt": rec.get("prompt"),
+        "task_prompt": node_prompt(r, node, env, _src_of(r, iid)),
         "options": [{"name": o["name"], "description": o.get("description") or ""}
                     for o in _ask_choices(rec)],
         "resolution": rec.get("resolution"), "urgent": bool(rec.get("urgent")),
