@@ -56,7 +56,11 @@ const sandbox = {
   console,
 };
 vm.createContext(sandbox);
+const kindsStart = src.indexOf("const FLOAT_PANE_KINDS = [");
+const kindsEnd = src.indexOf("];", kindsStart) + 2;
+if (kindsStart < 0) throw new Error("cannot locate FLOAT_PANE_KINDS");
 vm.runInContext(
+  src.slice(kindsStart, kindsEnd) + "\n" +
   src.slice(panesStart, panesEnd) + "\n" + slice("sessLayoutFor") + "\n" +
   slice("splitAfterPress") + "\nglobalThis.SPLIT_PANES = SPLIT_PANES;",
   sandbox,
@@ -81,8 +85,8 @@ check("pressing it again closes the pane",
       {split: false, max: false});
 check("mounting it is wired into openSplit",
       /kind === "cli"[^\n]*CliPane\?\.mount/.test(src), true);
-check("unmounting it is wired into closeSplit",
-      /splitKind === "cli"[^\n]*CliPane\?\.unmount/.test(src), true);
+check("unmounting it is wired into closeSplitKind",
+      /kind === "cli"[^\n]*CliPane\?\.unmount/.test(src), true);
 
 /* ---- 2. the CLI tab's sharing is rolled back --------------------------- */
 check("the CLI tab has no proposal strip", /id="cli-suggest"/.test(html), false);

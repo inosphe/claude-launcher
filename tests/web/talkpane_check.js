@@ -369,11 +369,11 @@ function harness() {
     assert.ok(at("talk-pane.js") > at("threads-pane.js") && at("talk-pane.js") > at("qa-pane.js"));
     assert.ok(at("talk-pane.js") < at("app.js"));
     assert.ok(/isTalkPane\(kind\)\)[\s\S]{0,400}TalkPane\?\.mount\(/.test(app), "openSplit mounts TalkPane");
-    assert.ok(/isTalkPane\(splitKind\) && isTalkPane\(kind\)[\s\S]{0,120}TalkPane\?\.setMode\(kind\)/.test(app),
+    assert.ok(/function setPaneMode\(name, from, to\)[\s\S]{0,400}splitPanes\.delete\(from\)[\s\S]{0,200}TalkPane\?\.setMode\(to\)/.test(app),
               "a tab change inside the pane does not reopen it");
-    assert.ok(app.includes('onMode: (m) => setSessLayout(name, { split: true, pane: m })'));
-    assert.ok(app.includes('const qaOn = !!lay && lay.split && talkShows(lay.pane, "qa");'));
-    assert.ok(app.includes('const threadsOn = !!lay && lay.split && talkShows(lay.pane, "threads");'));
+    assert.ok(app.includes('onMode: (m) => setPaneMode(name, kind, m)'));
+    assert.ok(app.includes('const qaOn = floatChoice ? winShows(floatPanes, "qa") : (docked && talkShows(remembered.pane, "qa"));'));
+    assert.ok(/const threadsOn = floatChoice \? winShows\(floatPanes, "threads"\)[\s\S]{0,90}docked && talkShows\(remembered\.pane, "threads"\)/.test(app));
     assert.ok(!/innerHTML/.test(src), "talk-pane.js never assigns HTML");
     // A header button that reads as on turns its pane off: in "both" only
     // its column goes, alone the split closes; an off button opens its pane.
@@ -392,7 +392,7 @@ function harness() {
     assert.deepEqual({...press(on("threads"), "qa")}, {split: true, pane: "qa"});
     assert.deepEqual({...press(on("both"), "chart")}, {split: true, pane: "chart"});
     assert.deepEqual({...press({split: false, pane: "both"}, "qa")}, {split: true, pane: "qa"});
-    assert.ok(app.includes("setSessLayout(currentName, splitAfterPress(sessLayoutFor(currentName), pane));"));
+    assert.ok(app.includes("setSessLayout(name, splitAfterPress(lay, pane));"));
     assert.ok(app.includes('"hide the questions column — the threads keep the pane"'));
     assert.ok(app.includes('"hide the threads column — the questions keep the pane"'));
   }
@@ -446,11 +446,10 @@ function harness() {
     const css = read("style.css");
     const src = read("talk-pane.js");
     assert.ok(!/"⤢"|talk-max|talk-close/.test(src), "the conversation pane draws no ⤢ or × of its own");
-    assert.ok(app.includes("onClose: () => setSessLayout(name, { split: false, max: false }),"));
-    assert.ok(app.includes("onMax: (on) => setSessLayout(name, { max: !!on }),"));
-    assert.ok(app.includes("const max = up && !float && lay.max;"),
+    assert.ok(app.includes("onClose: () => closePaneForLayout(name, rec.kind, rec.win),"));
+    assert.ok(app.includes("onMax: (on) => { if (!rec.win) setSessLayout(name, { max: !!on }); },"));
+    assert.ok(app.includes("const max = up && remembered.max;"),
               "every docked kind of pane enlarges (a floating one has no column)");
-    assert.ok(app.includes('globalThis.SplitFrame?.setMax($("term-wf"), max);'));
     assert.ok(app.includes('document.body.classList.toggle("split-max", max);'));
     assert.ok(/body\.split-max #terminal[^{]*\{ display: none; \}/.test(css), "enlarged, the terminal steps aside");
   }
@@ -493,39 +492,61 @@ function harness() {
       setInterval: () => 1, clearInterval: () => {},
       isTalkPane: (k) => k === "threads" || k === "qa" || k === "both",
       threadsReadKey: () => "k",
-      sessLayoutFor: () => ({max: false}),
+      sessLayoutFor: () => ({max: false, float: false, floatPanes: [], floats: {}}),
       setSessLayout: () => {}, refreshQaRail: () => {}, refreshThreadsRail: () => {},
       SPLIT_PANES: {},
       globalThis: {TalkPane: {mount: () => painted.push("talk"), unmount: () => {}, setMode: () => {}}},
     };
     vm.createContext(ctx);
     vm.runInContext(`
-      let splitFor = null, splitKind = null, splitCwd = null, splitScope = null;
-      let splitPollTimer = null, splitSelectedStep = null, splitLastData = null;
-      let splitDurable = null, splitGen = 0, splitBody = null;
+      const splitPanes = new Map();
+      let splitGen = 0;
+      function ensureFloatWin(kind) {
+        const host = new N("div");
+        host.className = "float-win";
+        host.dataset.kind = kind;
+        return host;
+      }
+      function dropFloatWin() {}
+      ${fn("paneFor")}
+      ${fn("paneKinds")}
+      ${fn("enterFloatMode")}
+      ${fn("leaveFloatMode")}
+      ${fn("closePaneForLayout")}
       ${fn("mountSplitFrame")}
       ${fn("openSplit")}
+      ${fn("setPaneMode")}
+      ${fn("closeSplitKind")}
       ${fn("closeSplit")}
       ${fn("refreshSplit")}
       this.openSplit = openSplit;
-      this.state = () => ({splitFor, splitKind});
+      this.closeSplit = closeSplit;
+      this.closeSplitKind = closeSplitKind;
+      this.state = () => ({session: (paneFor("run") || paneFor("threads") || {}).name,
+                           kinds: paneKinds().join()});
     `, ctx);
     ctx.openSplit("s1", "run");             // starts a meta read
     assert.equal(pending.length, 1);
-    ctx.openSplit("s1", "threads");         // same session, the pane moves on
+    // The docked switch closes the pane it leaves before opening the next
+    // (syncSplitPane's own order) — that close is what makes the read stale.
+    ctx.closeSplitKind("run");
+    ctx.openSplit("s1", "threads");
     assert.deepEqual(painted, ["talk"]);
     pending[0]({ok: true, json: async () => ({cflow: {cwd: "/w", scope: "s1"}})});
     await settle();
     // Had the stale read gone on, it would have asked for the run next.
     assert.equal(pending.length, 1, "the stale read stops after the meta reply");
     assert.deepEqual(painted, ["talk"], "the run is not painted over the threads pane");
-    assert.deepEqual({...ctx.state()}, {splitFor: "s1", splitKind: "threads"});
+    assert.deepEqual({...ctx.state()}, {session: "s1", kinds: "threads"},
+                     "the conversation pane is the one that stays up");
 
     // And the same after the run read: back on the run, then away again.
+    ctx.closeSplit();
     ctx.openSplit("s1", "run");
     pending[1]({ok: true, json: async () => ({cflow: {cwd: "/w", scope: "s1"}})});
     await settle();
     assert.equal(pending.length, 3, "a live read goes on to the run");
+    ctx.closeSplitKind("run");
     ctx.openSplit("s1", "qa");
     pending[2]({ok: true, json: async () => ({status: "running"})});
     await settle();

@@ -416,6 +416,15 @@ function q(over = {}) {
       localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) },
       sessLayoutFor: (n) => ({ split: false, pane: "run", ...(layouts[n] || {}) }),
       setSessLayout: (n, p) => { layouts[n] = { ...(layouts[n] || {}), ...p }; },
+      // The shared "show this pane" write (docked branch, which is all this
+      // harness exercises): a pane that already shows it is left alone, a
+      // threads pane gains the questions column as "both".
+      showPaneChoice: (n, pane) => {
+        const cur = layouts[n] || {};
+        if (cur.split && (cur.pane === pane || cur.pane === "both")) return;
+        layouts[n] = { ...cur, split: true,
+                       pane: cur.split && cur.pane === "threads" ? "both" : pane };
+      },
       // No session here is an operator's (sessionresources_check holds that
       // mark): this block is about the pane opening on a session's change.
       isOperatorSession: () => false,

@@ -122,87 +122,146 @@ const rect = (page, sel) => page.locator(sel).evaluate(n => {
     await page.waitForFunction(() =>
       JSON.parse(localStorage.getItem("claunch_sesslayout:/")).s1.view === "cli");
 
-    /* --- the float checkbox (claunch-xkw8o) -------------------------------
-       Floating takes the pane out of the terminal's column: the bar goes
-       away, the pane becomes a box over the canvas, and — the reason for it —
-       sizing that box no longer resizes the terminal. */
+    /* --- floating mode (claunch-xkw8o, claunch-arhf5) ---------------------
+       One pane floating means all of them do: the pane becomes a window on a
+       canvas, the session itself is one more window on the same canvas, and
+       another pane opens beside the first instead of replacing it. */
     const floatBox = page.locator("#term-wf .split-frame-floatbox");
     assert.ok(await floatBox.count() === 1, "the pane's head carries the float checkbox");
-    const termDocked = await rect(page, "#terminal");
-    const paneDocked = await box(page, "#term-wf");
     await floatBox.check();
     await page.waitForFunction(() =>
       document.body.classList.contains("split-float"));
     assert.ok(await page.locator("#term-split").evaluate(n => n.classList.contains("hidden")),
               "floating: the bar is gone (there is no boundary left to drag)");
-    assert.equal(await page.locator("#term-wf").evaluate(n => getComputedStyle(n).position),
+    const threadsWin = page.locator('#term-wf .float-win[data-kind="threads"]');
+    await threadsWin.waitFor();
+    assert.equal(await threadsWin.evaluate(n => getComputedStyle(n).position),
                  "absolute", "floating: the pane is a box over the canvas");
-    const termFloat = await rect(page, "#terminal");
-    const floatRect = await rect(page, "#term-wf");
+    // The session is a window too, and the terminal lives inside it.
+    await page.waitForFunction(() =>
+      document.getElementById("term-session")
+      && !document.getElementById("term-session").classList.contains("hidden"));
+    assert.ok(await page.evaluate(() =>
+      document.getElementById("terminal").parentElement.id === "term-session-body"),
+      "floating: the terminal moved into the session's own window");
     const composerFloat = await box(page, "#term-composer");
     const mainFloat = await box(page, "#main");
-    assert.ok(floatRect.top > 0 && floatRect.left > 0
-              && floatRect.bottom <= composerFloat.top + 1,
-              "the floating pane sits over the canvas and clears the input line: "
-              + JSON.stringify({termFloat, floatRect, composerFloat}));
-    // The card fills the column down to the session line (no strip of empty
-    // window under it), and the canvas takes the height the docked pane gave
-    // up, so the line lands on #main's bottom edge (claunch-xkw8o.1).
-    assert.ok(Math.abs(floatRect.bottom - composerFloat.top) < 1.5,
-              "the floating box's bottom stands on the session line's top edge: "
-              + JSON.stringify({box_bottom: floatRect.bottom, line_top: composerFloat.top}));
     assert.ok(Math.abs(composerFloat.bottom - mainFloat.bottom) < 1.5,
-              "the session line sits on the column's bottom edge: "
+              "the input line stays the column's bottom row: "
               + JSON.stringify({line_bottom: composerFloat.bottom, main_bottom: mainFloat.bottom}));
-    assert.ok(Math.abs(termFloat.bottom - composerFloat.top) < 1.5,
-              "the terminal fills the column above the session line: "
-              + JSON.stringify({term_bottom: termFloat.bottom, line_top: composerFloat.top}));
-    // The bar is inside the column while docked and gone while floating, so
-    // the canvas gains the pane and the bar together.
-    assert.ok(Math.abs(termFloat.height - (termDocked.height + paneDocked.height + bar.height)) < 2.5,
-              "floating hands the docked pane's height to the terminal: "
-              + JSON.stringify({docked: termDocked.height, floating: termFloat.height,
-                                pane: paneDocked.height, bar: bar.height}));
+    const threadsRect = await rect(page, '#term-wf .float-win[data-kind="threads"]');
+    assert.ok(threadsRect.bottom <= composerFloat.top + 1,
+              "a pane window opens clear of the input line: "
+              + JSON.stringify({win: threadsRect, line: composerFloat}));
 
-    // Drag the corner up and left (the grip sits near the window's edge):
-    // the box shrinks, and the terminal underneath does not move by a pixel
-    // (that is what the mode is for).
-    const grip = await rect(page, "#term-wf .split-frame-grip");
-    assert.ok(grip.width > 0 && grip.height > 0, "the grip is drawn while floating");
-    await page.mouse.move(grip.left + grip.width / 2, grip.top + grip.height / 2);
+    // A second pane opens beside the first — nothing is exclusive here.
+    await page.locator("#term-splitbtn").click();
+    await page.waitForFunction(() =>
+      document.querySelectorAll("#term-wf .float-win").length === 2);
+    const runWin = page.locator('#term-wf .float-win[data-kind="run"]');
+    await runWin.waitFor();
+    assert.ok(await page.locator("#term-splitbtn").evaluate(n => n.getAttribute("aria-pressed") === "true")
+              && await page.locator("#term-threadsbtn").evaluate(n => n.getAttribute("aria-pressed") === "true"),
+              "both open panes read pressed at once");
+    assert.ok(await threadsWin.count() === 1,
+              "opening a second pane does not replace the first");
+
+    // Pressing a window raises it above the others.
+    const runZ = await runWin.evaluate(n => Number(getComputedStyle(n).zIndex));
+    // Press a part of the lower window the upper one does not cover: the
+    // cascade leaves a strip along its right and bottom edges showing.
+    const under = await rect(page, '#term-wf .float-win[data-kind="threads"]');
+    await page.mouse.click(under.left + 40, under.bottom - 10);
+    const threadsZ = await threadsWin.evaluate(n => Number(getComputedStyle(n).zIndex));
+    assert.ok(threadsZ > runZ,
+              "pressing a window brings it to the front: "
+              + JSON.stringify({threads: threadsZ, run: runZ}));
+
+    // Press the run window's head — it is the upper-left one, so its head is
+    // clear — and it comes to the front for the sizing below. The threads
+    // window overlaps its bottom-right corner.
+    const runHead = await rect(page, '#term-wf .float-win[data-kind="run"] .split-frame-head');
+    await page.mouse.click(runHead.left + 30, runHead.top + 6);
+    assert.ok(await runWin.evaluate(n => Number(getComputedStyle(n).zIndex)) > threadsZ,
+              "pressing it again puts it back on top");
+    // Drag it in off the corner first: the Operator's floating button sits in
+    // the bottom-right of the viewport, over that window's grip.
+    await page.mouse.move(runHead.left + 30, runHead.top + 6);
     await page.mouse.down();
-    await page.mouse.move(grip.left + grip.width / 2 - 120,
-                          grip.top + grip.height / 2 - 80, {steps: 6});
+    await page.mouse.move(runHead.left - 400, runHead.top - 160, {steps: 6});
     await page.mouse.up();
-    const floatRect2 = await rect(page, "#term-wf");
-    const termAfter = await rect(page, "#terminal");
-    assert.ok(floatRect2.width < floatRect.width - 60
-              && floatRect2.height < floatRect.height - 40,
-              "the grip sizes the pane: " + JSON.stringify({before: floatRect, after: floatRect2}));
-    assert.ok(Math.abs(termAfter.width - termFloat.width) < 1
-              && Math.abs(termAfter.height - termFloat.height) < 1,
-              "sizing the floating pane leaves the terminal alone: "
-              + JSON.stringify({before: termFloat, after: termAfter}));
+
+    // Sizing a pane window does not touch the session's window.
+    const termWinBefore = await rect(page, "#term-session");
+    const runRectBefore = await rect(page, '#term-wf .float-win[data-kind="run"]');
+    const paneGrip = await rect(page, '#term-wf .float-win[data-kind="run"] .split-frame-grip');
+    await page.mouse.move(paneGrip.left + paneGrip.width / 2, paneGrip.top + paneGrip.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(paneGrip.left + paneGrip.width / 2 - 120,
+                          paneGrip.top + paneGrip.height / 2 - 80, {steps: 6});
+    await page.mouse.up();
+    const runRect2 = await rect(page, '#term-wf .float-win[data-kind="run"]');
+    const termWinAfter = await rect(page, "#term-session");
+    assert.ok(runRect2.width < runRectBefore.width - 60
+              && runRect2.height < runRectBefore.height - 40,
+              "the grip sizes the pane window: "
+              + JSON.stringify({before: runRectBefore, after: runRect2}));
+    assert.ok(Math.abs(termWinAfter.width - termWinBefore.width) < 1
+              && Math.abs(termWinAfter.height - termWinBefore.height) < 1,
+              "sizing a pane window leaves the session's window alone: "
+              + JSON.stringify({before: termWinBefore, after: termWinAfter}));
+
+    // Closing one window leaves the other up.
+    await page.locator('#term-wf .float-win[data-kind="threads"] .split-frame-close').click();
+    await page.waitForFunction(() =>
+      document.querySelectorAll("#term-wf .float-win").length === 1);
+    assert.ok(await page.locator('#term-wf .float-win[data-kind="run"]').count() === 1,
+              "the window that was not closed is still up");
+    assert.ok(await page.locator("#term-threadsbtn").evaluate(n => n.getAttribute("aria-pressed") === "false"),
+              "...and its button reads off");
+
+    // The session's own window has a grip of its own: sizing it resizes the
+    // terminal inside it (the point of the session being a window).
+    const sessGrip = await rect(page, "#term-session .split-frame-grip");
+    const termInnerBefore = await rect(page, "#terminal");
+    await page.mouse.move(sessGrip.left + sessGrip.width / 2, sessGrip.top + sessGrip.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(sessGrip.left + sessGrip.width / 2 - 160,
+                          sessGrip.top + sessGrip.height / 2 - 100, {steps: 6});
+    await page.mouse.up();
+    const termInnerAfter = await rect(page, "#terminal");
+    assert.ok(termInnerAfter.width < termInnerBefore.width - 80,
+              "the session's grip sizes it, and the terminal with it: "
+              + JSON.stringify({before: termInnerBefore, after: termInnerAfter}));
+
     const floated = await page.evaluate(() => JSON.parse(localStorage.getItem("claunch_sesslayout:/")).s1);
     assert.equal(floated.float, true);
-    assert.ok(floated.floatW > 0 && floated.floatH > 0, JSON.stringify(floated));
+    assert.deepEqual(floated.floatPanes, ["run"]);
+    assert.ok(floated.floats.run.w > 0 && floated.termRect.w > 0,
+              "both the pane's box and the session's are remembered: " + JSON.stringify(floated));
 
-    // The choice and the box survive a reload.
+    // The mode and the boxes survive a reload.
     await page.reload();
     await page.waitForFunction(() =>
       document.body.classList.contains("split-float"));
-    await page.locator("#term-wf .split-frame-body").waitFor();
-    const floatRect3 = await rect(page, "#term-wf");
-    assert.ok(Math.abs(floatRect3.width - floatRect2.width) < 2
-              && Math.abs(floatRect3.height - floatRect2.height) < 2,
-              "the floating box is remembered: " + JSON.stringify({before: floatRect2, after: floatRect3}));
+    await page.locator('#term-wf .float-win[data-kind="run"] .split-frame-body').waitFor();
+    assert.ok(await page.evaluate(() =>
+      document.getElementById("terminal").parentElement.id === "term-session-body"),
+      "the session is a window again after a reload");
+    const runRect3 = await rect(page, '#term-wf .float-win[data-kind="run"]');
+    assert.ok(Math.abs(runRect3.width - runRect2.width) < 2
+              && Math.abs(runRect3.height - runRect2.height) < 2,
+              "the pane window's box is remembered: " + JSON.stringify({before: runRect2, after: runRect3}));
 
-    // Undocking gives the column back and the bar returns.
-    await page.locator("#term-wf .split-frame-floatbox").uncheck();
+    // Unchecking the box on a window docks that pane and ends the mode.
+    await page.locator('#term-wf .float-win[data-kind="run"] .split-frame-floatbox').uncheck();
     await page.waitForFunction(() =>
       !document.body.classList.contains("split-float"));
     assert.ok(!await page.locator("#term-split").evaluate(n => n.classList.contains("hidden")),
               "docked again: the bar is back");
+    assert.ok(await page.evaluate(() =>
+      document.getElementById("terminal").parentElement.id !== "term-session-body"),
+      "docked again: the terminal is back in the column");
     const barBack = await box(page, "#term-split");
     const paneBack = await box(page, "#term-wf");
     assert.ok(barBack.bottom <= paneBack.top + 1,

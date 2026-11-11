@@ -70,15 +70,20 @@ function world() {
     },
     renderCflow2Into: (_into, doc) => drawn.push(["v2", doc]),
     renderWf: (doc) => drawn.push(["v1", doc]),
-    renderSplit: (doc) => drawn.push(["v1", doc]),
+    renderSplit: (_rec, doc) => drawn.push(["v1", doc]),
     renderSessRun: (_body, doc) => drawn.push(["v1", doc]),
     refreshCflow() {},
   };
   vm.createContext(ctx);
   vm.runInContext(`
     let wfCwd = "/repo", wfScope = "s1", wfRefreshRequest = 0, wfLastData = null;
-    let splitFor = "s1", splitKind = "run", splitCwd = "/repo", splitScope = "s1",
-        splitLastData = null, splitGen = 0, splitBody = { innerHTML: "", appendChild() {} };
+    // The run pane's own record (app.js keeps one per open pane kind): what
+    // refreshSplit reads its session, slot, body and last payload from.
+    const splitPanes = new Map();
+    const splitRec = { kind: "run", name: "s1", cwd: "/repo", scope: "s1",
+                       body: { innerHTML: "", appendChild() {} }, lastData: null };
+    splitPanes.set("run", splitRec);
+    function paneFor(kind) { return splitPanes.get(kind) || null; }
     let sessRunFold = fold;
     ${code}
     this.refreshWf = refreshWf;

@@ -134,13 +134,12 @@ const has = n => n.classList.contains("has-resource");
   assert.ok(!qa.classList.contains("hidden"), "a gds6 operator with QA draws ? qa");
   assert.ok(threads.classList.contains("hidden"), "...and still no 🗪 threads");
   assert.ok(has(qa) && !has(threads), "...and lights only the door it keeps");
-  // A new question opens the pane it keeps. sessLayoutFor/talkShows live
-  // outside this slice, so they are stubbed; setSessLayout is the stub that
-  // throws, replaced here to record instead (a QA-off operator must not call it).
+  // A new question opens the pane it keeps. showPaneChoice (the layout write
+  // that now decides docked vs floating) lives outside this slice, so it is
+  // stubbed to record the call; setSessLayout is the stub that throws, and
+  // it must not be reached through it (a QA-off operator calls neither).
   const opened = [];
-  ctx.sessLayoutFor = () => ({});
-  ctx.talkShows = () => false;
-  ctx.setSessLayout = (name, lay) => opened.push([name, lay]);
+  ctx.showPaneChoice = (name, pane) => opened.push([name, { split: true, pane }]);
   vm.runInContext('qaRailCache = {a: {unresolved: 1, agent_seq: 100}}', ctx);
   ctx.maybeOpenQaPane();
   // The layout is built inside the vm realm, so compare its fields, not its

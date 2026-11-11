@@ -10,10 +10,11 @@
 
    lead   the pane's name (the header button's label), or whatever the pane
           puts there instead -- the conversation pane's tabs
-   ☐ float  takes the pane out of the terminal's column and floats it over
-          the terminal instead, so sizing or closing it no longer resizes
-          what is underneath (claunch-xkw8o); it asks through onFloat, and
-          ⤢ has no meaning while it is on, so it is hidden
+   ☐ float  turns floating mode on (claunch-xkw8o/-arhf5): every open pane
+          becomes a window on a canvas over the session, the session itself
+          one of them, so sizing or closing one no longer resizes the
+          others; it asks through onFloat, and ⤢ has no meaning while it is
+          on, so it is hidden
    ⤢/⤡   enlarges the pane to the whole column and gives the terminal back
    ×      closes the pane
    grip   the floating pane's resize corner
@@ -60,8 +61,8 @@ globalThis.SplitFrame = (() => {
     if (opts.title) lead.append(node("span", "split-frame-title", opts.title));
     const ctl = node("div", "split-frame-ctl");
     const floatWrap = node("label", "split-frame-float");
-    floatWrap.title = "float this pane over the terminal — sizing it or closing it "
-      + "no longer resizes the terminal";
+    floatWrap.title = "float every pane on a canvas over the session — each "
+      + "window is moved and sized on its own, and the session becomes one too";
     const floatBox = node("input", "split-frame-floatbox");
     floatBox.type = "checkbox";
     floatWrap.append(floatBox, node("span", "split-frame-floattext", "float"));

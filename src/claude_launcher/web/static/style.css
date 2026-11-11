@@ -4300,43 +4300,68 @@ body.term-split #terminal { flex: var(--split-term, 0.6) 1 0; min-height: 80px; 
   content: ""; width: 44px; height: 2px; border-radius: 2px; background: #4d5566;
 }
 #term-split:hover::after, #term-split.dragging::after { background: #58a6ff; }
-/* ---- floating: the pane over the terminal instead of under it ----
-   body.split-float (syncSplitPane) takes the pane out of #main's column:
-   it keeps the box app.js paints (--float-w/-h/-right/-bottom, px from
-   #main's right and bottom edges). Sizing the pane, moving it or closing it
-   therefore no longer resizes the canvas underneath — the reason for the
-   mode (claunch-xkw8o). The bar between the two is gone with the boundary it
-   dragged. What the column gave the docked pane does not stay empty: with the
-   pane gone the canvas is the only growable item, and a flex factor below 1
-   only claims that fraction of the free space, leaving the rest of the
-   column blank under the session line (claunch-xkw8o.1). It takes all of it,
-   and the line stays its own row at the bottom. */
+/* ---- floating: the canvas of windows (claunch-xkw8o, claunch-arhf5) ----
+   body.split-float (syncSplitPane) turns #main's column into a canvas.
+   #term-wf becomes the layer the pane windows sit in — out of the column,
+   covering it, taking no pointer of its own — and the session is one more
+   window on the same canvas (#term-session, app.js moves #terminal into it).
+   Every window keeps the box app.js paints (--float-w/-h/-right/-bottom, px
+   from #main's right and bottom edges), so moving, sizing or closing one
+   never resizes another. The bar between the terminal and a docked pane is
+   gone with the boundary it dragged. The input line is not part of the
+   canvas: it stays the column's own bottom row, so the reader always types
+   in the same place. */
 body.split-float #term-split { display: none; }
-body.split-float #terminal,
-body.split-float[data-page="log"] #log-view { flex-grow: 1; }
+body.split-float #term-composer,
+body.split-float[data-page="log"] #term-composer { margin-top: auto; }
 body.split-float #term-wf {
-  position: absolute; z-index: 6; flex: none;
+  /* --float-top is the session head's bottom (app.js floatCanvasTop): the
+     header stays pressable above every window. */
+  position: absolute; top: var(--float-top, 0px); right: 0; bottom: 0; left: 0;
+  flex: none; overflow: visible;
+  pointer-events: none; background: none; border: 0; box-shadow: none;
+}
+.float-win {
+  position: absolute; pointer-events: auto; overflow: hidden;
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
   right: var(--float-right, 12px); bottom: var(--float-bottom, 12px);
   width: min(var(--float-w, 560px), calc(100% - 24px));
   height: min(var(--float-h, 380px), calc(100% - 24px));
-  min-height: 0;
   background: #0d1117;
   border: 1px solid #30363d; border-radius: 8px;
   box-shadow: 0 14px 40px rgba(0, 0, 0, .6);
 }
-/* The head drags the box; its own controls are presses, not a drag. */
-body.split-float #term-wf .split-frame-head { cursor: grab; }
-body.split-float #term-wf.float-dragging .split-frame-head { cursor: grabbing; }
-body.split-float #term-wf .split-frame-head,
-body.split-float #term-wf .split-frame-head * { user-select: none; }
-body.split-float #term-wf.float-dragging { box-shadow: 0 18px 52px rgba(0, 0, 0, .7); }
-body.split-float .split-frame-grip {
+/* The session's window is the panel the pane windows were cut from, so it
+   wears the same frame with a head of its own (its title and the way out). */
+#term-session { z-index: 0; }
+.float-win-head {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  padding: 3px 6px 2px 10px; border-bottom: 1px solid #21262d;
+  background: #11151b;
+}
+.float-win-head .split-frame-title { flex: 1 1 auto; }
+.float-win-body {
+  flex: 1 1 0; min-height: 0; display: flex; flex-direction: column;
+  overflow: hidden;
+}
+.float-win-body > #terminal { flex: 1 1 0; min-height: 0; }
+/* The head drags the window; its own controls are presses, not a drag. */
+.float-win .split-frame-head,
+.float-win .float-win-head { cursor: grab; }
+.float-win.float-dragging .split-frame-head,
+.float-win.float-dragging .float-win-head { cursor: grabbing; }
+.float-win .split-frame-head,
+.float-win .split-frame-head *,
+.float-win .float-win-head,
+.float-win .float-win-head * { user-select: none; }
+.float-win.float-dragging { box-shadow: 0 18px 52px rgba(0, 0, 0, .7); }
+.float-win .split-frame-grip {
   display: block; position: absolute; right: 0; bottom: 0;
   width: 16px; height: 16px; touch-action: none;
   cursor: nwse-resize; border-bottom-right-radius: 8px;
   background: linear-gradient(135deg, transparent 50%, #4d5566 50%);
 }
-body.split-float .split-frame-grip:hover {
+.float-win .split-frame-grip:hover {
   background: linear-gradient(135deg, transparent 50%, #58a6ff 50%);
 }
 /* session detail. One node, two homes: the page slot on a phone (these

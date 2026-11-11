@@ -8204,11 +8204,10 @@ function maybeOpenQaPane() {
   const seen = loadQaSeen()[name];
   if (seen === undefined && !row.unresolved) { markQaSeen(name); return; }
   if (seen !== undefined && row.agent_seq <= seen) return;
-  const lay = sessLayoutFor(name);
   markQaSeen(name);
-  // Over an open threads view it joins it (both) rather than replacing it.
-  if (!(lay.split && talkShows(lay.pane, "qa")))
-    setSessLayout(name, { split: true, pane: lay.split && lay.pane === "threads" ? "both" : "qa" });
+  // Over an open threads view it joins it (both) rather than replacing it;
+  // floating it is one more window beside the others (showPaneChoice).
+  showPaneChoice(name, "qa");
 }
 
 async function refreshQaRail() {
@@ -8228,7 +8227,9 @@ async function refreshQaRail() {
     qaNoticeSync(rows);
     if (typeof applyTalkRows === "function") applyTalkRows();
     syncSessionResourceButtons();
-    if (isTalkPane(splitKind)) globalThis.TalkPane?.refreshQa();
+    // The conversation pane is up (in the column or in its own window), so
+    // its questions view has to see the new row.
+    if (paneFor("qa") || paneFor("threads") || paneFor("both")) globalThis.TalkPane?.refreshQa();
   }
   maybeOpenQaPane();
 }
@@ -8306,10 +8307,7 @@ function talkRowState(name) {
    pane buttons and the notice cards use. */
 function openTalkFromRail(name, pane) {
   try {
-    const lay = sessLayoutFor(name);
-    if (!(lay.split && talkShows(lay.pane, pane)))
-      setSessLayout(name, { split: true,
-        pane: lay.split && lay.pane === "threads" ? "both" : pane });
+    showPaneChoice(name, pane);
   } catch { /* storage off: the session still opens */ }
   location.hash = "#/s/" + encodeURIComponent(name);
 }
@@ -26479,11 +26477,23 @@ const SESSLAYOUT_KEY = `claunch_sesslayout:${BASE}`;
 const SPLIT_DEFAULT = 0.6;   // the terminal's share of the column
 const SPLIT_MIN = 0.2;       // past either end the loser is too short to read
 const SPLIT_MAX = 0.8;
-/* The floating pane's box: small enough to stay a card over the terminal,
-   never so small that its content has nothing to show. */
+/* Floating windows' boxes: small enough to stay a card over the terminal,
+   never so small that their content has nothing to show. */
 const FLOAT_MIN_W = 260;
 const FLOAT_MIN_H = 160;
-const FLOAT_EDGE = 12;       // the pane never touches #main's edge
+const FLOAT_EDGE = 12;       // a window never touches #main's edge
+const FLOAT_STEP = 28;       // each further window opens offset from the last
+/* The window that holds the session itself while floating (claunch-arhf5).
+   A pane window is keyed by its kind; this one is not a pane and never
+   appears in SPLIT_PANES. */
+const SESSION_WIN = "session";
+/* Every kind that can have its own floating window, in the order a default
+   box cascades. Talk panes ("threads", "qa", "both") are one window with
+   three modes, so they are one kind too. */
+const FLOAT_PANE_KINDS = [
+  "run", "sims", "category", "chart", "packs", "subprocs", "cli",
+  "vm", "wrapup", "plan", "threads", "qa", "both",
+];
 
 /* The Details panel's sub-tabs: `all` draws every section in one column,
    grouped under the other five's names; each of the five draws its group
@@ -26615,31 +26625,61 @@ function sessLayoutFor(name) {
     const n = Number(x);
     return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
   };
+  // A window's box, field by field: a junk length reads as "not set" so the
+  // default follows the window rather than pinning the box to a corner.
+  const boxOf = (v) => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    const b = { w: pxLen(v.w), h: pxLen(v.h), right: pxLen(v.right), bottom: pxLen(v.bottom) };
+    return b.w == null && b.h == null && b.right == null && b.bottom == null ? null : b;
+  };
+  const pane = ["sims", "category", "chart", "packs", "subprocs", "cli", "vm", "wrapup", "plan", "qa", "threads", "both"].includes(raw.pane)
+    ? raw.pane : "run";
+  const rawFloats = raw.floats && typeof raw.floats === "object" && !Array.isArray(raw.floats)
+    ? raw.floats : null;
+  const floats = {};
+  for (const kind of FLOAT_PANE_KINDS) {
+    floats[kind] = boxOf(rawFloats && rawFloats[kind])
+      || { w: null, h: null, right: null, bottom: null };
+  }
+  // A box remembered by the single-pane version (claunch-xkw8o) belongs to
+  // the pane that version was showing; it is read, never written again.
+  if (!rawFloats) {
+    const legacy = boxOf({ w: raw.floatW, h: raw.floatH,
+                           right: raw.floatRight, bottom: raw.floatBottom });
+    if (legacy) floats[pane] = legacy;
+  }
+  // Which panes are open as floating windows (claunch-arhf5). `float` alone
+  // is the mode; the list is what is up in it, and more than one pane may be.
+  let floatPanes = Array.isArray(raw.floatPanes)
+    ? raw.floatPanes.filter((k) => FLOAT_PANE_KINDS.includes(k))
+    : (raw.float ? [pane] : []);
+  floatPanes = [...new Set(floatPanes)];
   return {
     rail: raw.rail === "wf" || raw.rail === "beads" ? raw.rail : "detail",
     sub: DETAIL_SUBTAB_IDS.has(raw.sub) ? raw.sub : "all",
     split: !!raw.split,
-    // What the split pane shows: the workflow run (⬒), the simulations (◬),
-    // a pi-durable session's event chart (◇), the session's own shell (❯),
-    // or the conversation pane (talk-pane.js) on the session's questions
-    // (?), its threads (🗪) or both side by side.
-    pane: ["sims", "category", "chart", "packs", "subprocs", "cli", "vm", "wrapup", "plan", "qa", "threads", "both"].includes(raw.pane)
-      ? raw.pane : "run",
+    // What the docked split pane shows: the workflow run (⬒), the
+    // simulations (◬), a pi-durable session's event chart (◇), the session's
+    // own shell (❯), or the conversation pane (talk-pane.js) on the session's
+    // questions (?), its threads (🗪) or both side by side. Floating mode
+    // keeps it as the pane the mode was entered from; a window of its own
+    // carries each open kind instead.
+    pane,
     ratio: clampSplitRatio(Number(raw.ratio)),
     // The conversation pane enlarged to the whole column (its ⤢ button,
     // claunch-qkvb1): the terminal and the bar step aside until it is
     // pressed again or the pane closes. Only a conversation pane enlarges.
     max: !!raw.max,
-    // Floats over the terminal instead of taking a share of the column
-    // (the frame's float checkbox, claunch-xkw8o): the pane is a box in
-    // #main's own corner, so sizing it or closing it never resizes what is
-    // underneath. The box is in px from #main's right/bottom edges; null
-    // means the reader has not moved or sized it yet.
+    // Floating mode (the frame's float checkbox, claunch-xkw8o/-arhf5). One
+    // pane floating means every pane floats: each open kind is a window on
+    // the same canvas as the session itself, so several can be up at once.
+    // Off, the pane is docked again and exclusive, as it always was. A
+    // window's box is in px from #main's right/bottom edges; null means the
+    // reader has not moved or sized that window yet.
     float: !!raw.float,
-    floatW: pxLen(raw.floatW),
-    floatH: pxLen(raw.floatH),
-    floatRight: pxLen(raw.floatRight),
-    floatBottom: pxLen(raw.floatBottom),
+    floatPanes,
+    floats,
+    termRect: boxOf(raw.termRect) || { w: null, h: null, right: null, bottom: null },
     // The session's view the reader last had up: its terminal (cli) or its
     // conversation page (html). route() writes it on every in-session page
     // and reads it back when a link brings the reader in from another
@@ -27618,7 +27658,7 @@ function refitSoon(delay = 150) {
 window.addEventListener("resize", () => {
   refitSoon();
   if (currentPage === "cli") cliRefit(150);
-  clampFloatPane();   // a shrinking window pulls the floating pane back in
+  clampFloatWins();   // a shrinking window pulls the floating windows back in
 });
 
 /* Another viewer (e.g. `claunch attach`) may have resized the session while
@@ -28720,15 +28760,23 @@ function syncDetailPanel() {
   detailWasUp = up;
 }
 
-/* Whether the run pane is halved into the terminal's column, and at what
-   ratio. Derived like the rest of the chrome — from (breakpoint, page,
-   session) plus the session's remembered choice — and never toggled from the
-   outside: the header's ⬒ button writes the choice down (setSessLayout) and
-   this reads it back, so a reload, a session switch and the button all take
-   the same path. Wide screens only: below the breakpoint the terminal is
-   already fighting a keyboard for rows, and half of that is no use to
-   anybody — the choice is kept, not honoured, until the screen comes back. */
+/* Whether the panes are up, and how: docked (one pane sharing the terminal's
+   column, at a remembered ratio) or floating (every open pane in a window of
+   its own on a canvas, the session included). Derived like the rest of the
+   chrome — from (breakpoint, page, session) plus the session's remembered
+   choice — and never toggled from the outside: the header's buttons and the
+   frames' float boxes write the choice down (setSessLayout), and this reads
+   it back, so a reload, a session switch and a press all take the same path.
+   Wide screens only: below the breakpoint the terminal is already fighting a
+   keyboard for rows, and half of that is no use to anybody — the choice is
+   kept, not honoured, until the screen comes back. */
 let splitWasCanvas = false, splitWasMax = false;
+
+/* Whether one window's kind shows a given column of the conversation pane:
+   "both" shows questions and threads side by side. */
+function winShows(panes, what) {
+  return panes.some((k) => talkShows(k, what));
+}
 
 function syncSplitPane() {
   if (typeof syncSessionResourceButtons === "function") syncSessionResourceButtons();
@@ -28737,54 +28785,81 @@ function syncSplitPane() {
   // conversation there, at the same remembered ratio.
   const name = sessionLineOnPage(currentPage) ? currentName : null;
   const remembered = name ? sessLayoutFor(name) : null;
-  // An operator session has neither a threads nor a session QA pane (see
+  // An operator session has neither a threads nor a session QA window (see
   // isOperatorSession); a layout remembered from before it became one is
   // not honoured, so the terminal takes the column back. A gds6 operator
   // whose record keeps session QA (operatorQa) keeps a qa-only pane —
   // anything that would show threads still goes.
-  const talkAway = !!remembered && isOperatorSession(name)
-    && (talkShows(remembered.pane, "threads")
-        || (talkShows(remembered.pane, "qa") && !operatorQa(name)));
-  const lay = talkAway ? null : remembered;
-  const up = !!lay && lay.split && !MOBILE_MQ.matches;
-  // Floating takes the pane out of the column: no bar to drag (the box is
-  // sized by its own grip), and the terminal keeps the whole height it had.
-  const float = up && lay.float;
-  $("term-split").classList.toggle("hidden", !up || float);
-  $("term-wf").classList.toggle("hidden", !up);
+  const away = (kind) => !!remembered && isOperatorSession(name)
+    && (talkShows(kind, "threads")
+        || (talkShows(kind, "qa") && !operatorQa(name)));
+  const wide = !MOBILE_MQ.matches;
+  const floatChoice = !!remembered && remembered.float;
+  // The open windows, less the ones this session may not show (an operator's
+  // talk panes). A kind is one window whatever its mode, so the dedupe keeps
+  // the first.
+  const floatPanes = remembered
+    ? [...new Set((remembered.floatPanes || []).filter((k) => !away(k)))]
+    : [];
+  // A remembered float whose only panes this session may not show (an
+  // operator's talk panes) is not a reason to float: there is nothing to
+  // put up, and the column the reader had is the honest answer. An empty
+  // list with no panes filtered is different — that is the session's own
+  // window alone, which is a state the mode allows.
+  const floatFiltered = floatChoice && floatPanes.length === 0
+    && (remembered.floatPanes || []).length > 0;
+  const float = floatChoice && !floatFiltered && wide;
+  const docked = !!remembered && remembered.split && !away(remembered.pane);
+  const up = docked && !float && wide;
+  $("term-split").classList.toggle("hidden", !up);
+  $("term-wf").classList.toggle("hidden", !(up || float));
   document.body.classList.toggle("term-split", up);
   document.body.classList.toggle("split-float", float);
   // Every kind of pane enlarges: ⤢ sits in the frame they all share. A
-  // floating pane is not in the column, so it has nothing to enlarge into.
-  const max = up && !float && lay.max;
+  // floating window is not in the column, so it has nothing to enlarge into.
+  const max = up && remembered.max;
   document.body.classList.toggle("split-max", max);
   // Pressed is the session's remembered choice, not what fits this screen:
   // the button must read "on" on a narrowed window too, or pressing it there
-  // would silently write the opposite of what it appears to do.
+  // would silently write the opposite of what it appears to do. Floating,
+  // every open window is on at once — that is the mode.
   for (const [pane, spec] of Object.entries(SPLIT_PANES)) {
     const btn = $(spec.btn);
     if (!btn) continue;
-    const on = !!lay && lay.split && lay.pane === pane;
+    const on = floatChoice ? floatPanes.includes(pane) : (docked && remembered.pane === pane);
     btn.setAttribute("aria-pressed", String(on));
-    btn.title = on ? spec.on : spec.off;
+    btn.title = on
+      ? (floatChoice ? `${spec.on.replace(/ — .*/, "")} — it is a floating window`
+                     : spec.on)
+      : (floatChoice ? `${spec.off.replace(/ under the terminal.*/, "")} — it opens as a floating window`
+                     : spec.off);
   }
   const qa = $("term-qabtn");
-  const qaOn = !!lay && lay.split && talkShows(lay.pane, "qa");
+  const qaOn = floatChoice ? winShows(floatPanes, "qa") : (docked && talkShows(remembered.pane, "qa"));
   qa.setAttribute("aria-pressed", String(qaOn));
   qa.title = qaOn
-    ? (lay.pane === "both"
-      ? "hide the questions column — the threads keep the pane"
-      : "close the questions pane — it opens again when the session changes a question")
+    ? (floatChoice
+      ? (floatPanes.includes("both")
+        ? "hide the questions column — the threads keep the window"
+        : "close the questions window — it opens again when the session changes a question")
+      : (remembered.pane === "both"
+        ? "hide the questions column — the threads keep the pane"
+        : "close the questions pane — it opens again when the session changes a question"))
     : "questions this session put to you — answer them here";
   // Showing it is seeing it: a pane open on the questions is caught up.
   if (qaOn && typeof markQaSeen === "function") markQaSeen(name);
   const threads = $("term-threadsbtn");
-  const threadsOn = !!lay && lay.split && talkShows(lay.pane, "threads");
+  const threadsOn = floatChoice ? winShows(floatPanes, "threads")
+                                : (docked && talkShows(remembered.pane, "threads"));
   threads.setAttribute("aria-pressed", String(threadsOn));
   threads.title = threadsOn
-    ? (lay.pane === "both"
-      ? "hide the threads column — the questions keep the pane"
-      : "close the threads pane — the terminal takes the column back")
+    ? (floatChoice
+      ? (floatPanes.includes("both")
+        ? "hide the threads column — the questions keep the window"
+        : "close the threads window — the terminal keeps the canvas")
+      : (remembered.pane === "both"
+        ? "hide the threads column — the questions keep the pane"
+        : "close the threads pane — the terminal takes the column back"))
     : "talk to this session in sub-topic threads, apart from the terminal" +
       (threadsNews(name) ? " — the session wrote in a thread since you last looked" : "");
   // Showing them is seeing them.
@@ -28795,24 +28870,64 @@ function syncSplitPane() {
   }
   // Either pane catching up can clear this session's pill on the rail rows.
   if ((qaOn || threadsOn) && typeof applyTalkRows === "function") applyTalkRows();
-  if (up) {
-    applySplitRatio(lay.ratio);
-    if (float) paintFloatBox(floatBox(name));
-    if (splitFor !== name || splitKind !== lay.pane) openSplit(name, lay.pane);
-  } else if (splitFor) {
-    closeSplit();
+  if (float) {
+    // The canvas starts under the session's head (floatCanvasTop): the
+    // header stays pressable above every window.
+    $("main").style.setProperty("--float-top", `${floatCanvasTop($("main").getBoundingClientRect())}px`);
+    // The canvas: the session's window first, then a window per open kind.
+    // Nothing is exclusive here — several panes are up at once, each with
+    // its own poll, and closing one leaves the rest.
+    for (const kind of paneKinds()) {
+      const rec = paneFor(kind);
+      if (!floatPanes.includes(kind) || rec.name !== name) closeSplitKind(kind);
+    }
+    // The session's window holds the terminal. On the session's HTML view
+    // there is no terminal on screen (the transcript is the page), so the
+    // canvas is the panes over that page and the terminal stays where the
+    // page keeps it.
+    if (currentPage === "terminal") openSessionWindow(name);
+    else closeSessionWindow();
+    for (const kind of floatPanes) {
+      // The pane that was docked when the box was ticked keeps its state:
+      // its frame moves into the window instead of being thrown away and
+      // mounted again (a half-typed message in the threads pane survives).
+      if (paneFor(kind) && !paneFor(kind).win) floatFromDocked(kind);
+      if (!paneFor(kind)) openSplit(name, kind, { win: true });
+      paintWinBox(paneFor(kind).host, winBox(name, kind));
+    }
+  } else if (up) {
+    applySplitRatio(remembered.ratio);
+    // One pane, in the column: any other window closes, and so does a pane
+    // of another session. The one pane that was already floating comes back
+    // into the column with its state rather than being mounted again.
+    for (const kind of paneKinds()) {
+      const rec = paneFor(kind);
+      if (rec.name !== name || kind !== remembered.pane) closeSplitKind(kind);
+    }
+    closeSessionWindow();
+    if (paneFor(remembered.pane) && paneFor(remembered.pane).win) dockFromFloat(remembered.pane);
+    if (!paneFor(remembered.pane)) openSplit(name, remembered.pane);
+    // ⤢ is drawn from the mount-time flag and the pane is not remounted for
+    // the press; hand the frame what the layout now says.
+    const dockedRec = paneFor(remembered.pane);
+    if (dockedRec && dockedRec.frame) {
+      if (dockedRec.frame.setFloat) dockedRec.frame.setFloat(false);
+      if (dockedRec.frame.setMax) dockedRec.frame.setMax(max);
+    }
+  } else {
+    for (const kind of paneKinds()) closeSplitKind(kind);
+    closeSessionWindow();
   }
   // The pane takes height off the terminal and gives it back, and no resize
   // event announces that — same deal as the detail rail docking beside it.
-  // A floating pane takes no height at all, so opening, closing, moving or
-  // sizing it leaves the terminal's box alone (that is the point): only a
-  // change in *docked* occupancy, or in ⤢, resizes the canvas.
-  const canvasShared = up && !float;
+  // Floating moves the terminal into a window of its own (openSessionWindow
+  // and closeSessionWindow refit for that); moving or sizing a window inside
+  // the canvas does not touch the terminal. Only a change in *docked*
+  // occupancy, or in ⤢, resizes the canvas.
+  const canvasShared = up;
   if (canvasShared !== splitWasCanvas || max !== splitWasMax) refitSoon(60);
   splitWasCanvas = canvasShared;
   splitWasMax = max;
-  globalThis.SplitFrame?.setMax($("term-wf"), max);
-  globalThis.SplitFrame?.setFloat($("term-wf"), float);
 }
 
 /* Which row's ⓘ is lit. Rebuilt rows get this from refreshSessions; this is
@@ -29754,151 +29869,219 @@ const wfPageUi = {
    drives it, so the run and the agent working it are read together. The
    pane owns its own slot, poll, selection and last payload — the page's
    globals above belong to the page, and the two must be able to differ. */
-let splitFor = null;           // the session the pane is showing (null = shut)
-let splitKind = null;          // "run", "sims", "category", "chart", "packs", "cli", "vm", "wrapup", "plan", "qa", "threads" or "both" (sessLayoutFor().pane)
-let splitCwd = null;           // its slot, resolved once from the meta endpoint
-let splitScope = null;
-let splitPollTimer = null;
-let splitSelectedStep = null;
-let splitLastData = null;
-let splitDurable = null;       // the chart pane's event flow (durable-flow.js)
-let splitBody = null;          // the split frame's body the pane draws into (split-frame.js)
-// Bumped by every open and close. A run read in flight carries the value it
-// started under and drops its reply when the pane has moved on since: the
-// session alone does not tell, because switching the same session's pane
-// from the run to its threads keeps splitFor and would let a late run reply
-// paint over the conversation pane (claunch-qkvb1).
+/* Every open pane, keyed by its kind (claunch-arhf5). Docked there is at
+   most one entry, mounted on #term-wf; floating there is one per open kind,
+   each in a window of its own — which is how several panes are up at once.
+   A record carries what that pane owns (its slot, its poll, its selection
+   and its last payload), so two kinds never share state: the run keeps
+   polling while the threads window is open beside it. */
+const splitPanes = new Map();
+// Bumped by every open and close. A run read in flight carries the record it
+// started on and drops its reply when that pane is gone: the session alone
+// does not tell, because switching the same session's pane from the run to
+// its threads keeps the session and would let a late run reply paint over
+// the conversation pane (claunch-qkvb1).
 let splitGen = 0;
+
+function paneFor(kind) { return splitPanes.get(kind) || null; }
+function paneKinds() { return [...splitPanes.keys()]; }
 
 const splitUi = {
   host: "split",
-  getStep: () => splitSelectedStep,
-  putStep: (s) => { splitSelectedStep = s; },
-  select(step) { this.putStep(step); if (splitLastData) renderSplit(splitLastData); },
-  refresh: () => refreshSplit(),
-  stillHere: (cwd) => splitCwd === cwd,
+  getStep: () => (paneFor("run") || {}).selectedStep ?? null,
+  putStep: (s) => { const rec = paneFor("run"); if (rec) rec.selectedStep = s; },
+  select(step) {
+    this.putStep(step);
+    const rec = paneFor("run");
+    if (rec && rec.lastData) renderSplit(rec, rec.lastData);
+  },
+  refresh: () => refreshSplit("run"),
+  stillHere: (cwd) => !!paneFor("run") && paneFor("run").cwd === cwd,
   fullLink: true,   // the way from the half to the whole page
   // cflowAction re-fetches the PAGE after an action; this pane it does not
   // know about, so the pane asks for itself.
-  actions: { after: () => refreshSplit() },
+  actions: { after: () => refreshSplit("run") },
 };
 
-function renderSplit(data) {
-  renderWfInto(splitBody, data, splitUi);
+function renderSplit(rec, data) {
+  renderWfInto(rec.body, data, splitUi);
 }
 
 /* The frame every kind of pane sits in (split-frame.js): the head row with
    the pane's name, the float checkbox and the ⤢ and × all of them share, and
    the body the pane draws into. The controls only ask; the session's layout
-   remembers their answers and syncSplitPane draws them back. */
-function mountSplitFrame(name, kind) {
-  const host = $("term-wf");
-  const lay = sessLayoutFor(name);
+   remembers their answers and syncSplitPane draws them back. `win` is the
+   floating window the frame is mounted on: there the float box reads
+   checked, ⤢ has no column to enlarge into, and unchecking the box is what
+   takes the whole screen back out of floating mode. */
+function mountSplitFrame(host, name, rec, win) {
+  // The kind is read when a control is pressed, not captured: the
+  // conversation pane's tabs rename its window in place, and its × and float
+  // box must then speak for the mode it moved to (setPaneMode).
   return globalThis.SplitFrame?.mount(host, {
-    kind, title: SPLIT_PANES[kind]?.title,
-    max: lay.max,
-    float: lay.float,
-    onMax: (on) => setSessLayout(name, { max: !!on }),
-    onFloat: (on) => setSessLayout(name, { float: !!on }),
-    onClose: () => setSessLayout(name, { split: false, max: false }),
+    kind: rec.kind, title: SPLIT_PANES[rec.kind]?.title,
+    max: win ? false : sessLayoutFor(name).max,
+    float: !!win,
+    // Where the frame is now, not where it was mounted: a pane floats when
+    // its frame moves into a window, and its controls must speak for the
+    // window then (a docked frame's × closes the split, a window's closes
+    // only that window).
+    onMax: (on) => { if (!rec.win) setSessLayout(name, { max: !!on }); },
+    onFloat: (on) => { if (on) enterFloatMode(name, rec.kind); else leaveFloatMode(name, rec.kind); },
+    onClose: () => closePaneForLayout(name, rec.kind, rec.win),
   }) || { body: host, lead: null };
 }
 
-/* Point the pane at a session. Everything else is the poll's: resolving the
+/* Floating is one switch for the whole session, not one per pane: checking
+   it on any pane turns every panel into a window, and unchecking it on any
+   window docks that pane back into the column and ends the mode for the
+   rest. Both are writes to the session's layout; syncSplitPane draws them. */
+function enterFloatMode(name, kind) {
+  const lay = sessLayoutFor(name);
+  const panes = [...new Set([...(lay.floatPanes || []), kind])];
+  setSessLayout(name, { float: true, split: false, max: false, floatPanes: panes });
+}
+
+function leaveFloatMode(name, kind) {
+  setSessLayout(name, { float: false, floatPanes: [], split: true,
+                        pane: kind, max: false });
+}
+
+/* A pane's × — in the column it closes the split; in a window it closes
+   only that window, and the other windows stay up. */
+function closePaneForLayout(name, kind, win) {
+  if (win) {
+    const lay = sessLayoutFor(name);
+    setSessLayout(name, { floatPanes: (lay.floatPanes || []).filter((k) => k !== kind) });
+    return;
+  }
+  setSessLayout(name, { split: false, max: false });
+}
+
+/* Point a pane at a session, in the column (#term-wf) or in a floating
+   window of its own (opts.win). Everything else is the poll's: resolving the
    slot is in there too, so an ask that fails on the first paint (the auth
    overlay is up, the daemon blinked) is simply asked again two seconds on,
    instead of leaving the pane on "loading…" for good. */
-function openSplit(name, kind = "run") {
-  // A tab of the conversation pane: the pane stays, only its view moves.
-  if (splitFor === name && isTalkPane(splitKind) && isTalkPane(kind)) {
-    splitKind = kind;
-    globalThis.TalkPane?.setMode(kind);
-    return;
-  }
-  closeSplit();
-  splitGen += 1;
-  splitFor = name;
-  splitKind = kind;
-  const frame = mountSplitFrame(name, kind);
-  splitBody = frame.body;
+function openSplit(name, kind = "run", opts) {
+  const win = !!(opts && opts.win);
+  // One window per kind: reopening replaces what was there.
+  if (splitPanes.has(kind)) closeSplitKind(kind);
+  const host = win ? ensureFloatWin(kind) : $("term-wf");
+  const rec = {
+    kind, name, host, win, frame: null, body: null,
+    gen: ++splitGen,
+    cwd: null, scope: null, pollTimer: null, selectedStep: null,
+    lastData: null, durable: null,
+  };
+  const frame = mountSplitFrame(host, name, rec, win);
+  rec.frame = frame;
+  rec.body = frame.body;
+  splitPanes.set(kind, rec);
+  const body = rec.body;
   // The simulations view keeps its own poll (sim-page.js).
-  if (kind === "sims") { globalThis.SimPane?.mount(splitBody, name); return; }
+  if (kind === "sims") { globalThis.SimPane?.mount(body, name); return rec; }
   // So does the category pane (category-page.js).
-  if (kind === "category") { globalThis.CategoryPane?.mount(splitBody, name); return; }
+  if (kind === "category") { globalThis.CategoryPane?.mount(body, name); return rec; }
   // And the briefing and prompt packs pane (packs-pane.js).
-  if (kind === "packs") { globalThis.PacksPane?.mount(splitBody, name); return; }
+  if (kind === "packs") { globalThis.PacksPane?.mount(body, name); return rec; }
   // And the sub procedure picker and pack editor (subprocs.js).
-  if (kind === "subprocs") { globalThis.SubprocPane?.mount(splitBody, name); return; }
+  if (kind === "subprocs") { globalThis.SubprocPane?.mount(body, name); return rec; }
   // And the session's own shell, with the input its agent proposes
   // (cli-pane.js): a second terminal over that session's shell socket.
-  if (kind === "cli") { globalThis.CliPane?.mount(splitBody, name); return; }
+  if (kind === "cli") { globalThis.CliPane?.mount(body, name); return rec; }
   // And the session's VMs (vm-session-pane.js): the VM page in a frame.
-  if (kind === "vm") { globalThis.VmSessionPane?.mount(splitBody, name); return; }
+  if (kind === "vm") { globalThis.VmSessionPane?.mount(body, name); return rec; }
   // And the session's wrap-up drafts (wrapup-pane.js). A write there moves
   // the header's light at once rather than at the next dashboard poll.
-  if (kind === "wrapup") { globalThis.WrapupPane?.mount(splitBody, name); return; }
+  if (kind === "wrapup") { globalThis.WrapupPane?.mount(body, name); return rec; }
   // And the session's plan (plan-pane.js); a decision there relights ☰ plan
   // at once.
-  if (kind === "plan") { globalThis.PlanPane?.mount(splitBody, name, { onChange: () => refreshPlanRail() }); return; }
+  if (kind === "plan") { globalThis.PlanPane?.mount(body, name, { onChange: () => refreshPlanRail() }); return rec; }
   // And the session's conversation (talk-pane.js): its threads, its
   // questions, or both. A save or a send moves the header's lights at once
   // rather than at the next dashboard poll; a tab press is written down as
   // the session's pane, and syncSplitPane hands it back through openSplit.
   if (isTalkPane(kind)) {
-    globalThis.TalkPane?.mount(splitBody, name, {
+    globalThis.TalkPane?.mount(body, name, {
       mode: kind, api, storageKey: threadsReadKey(), lead: frame.lead,
       onQaChange: () => refreshQaRail(),
       onThreadsChange: () => { refreshThreadsRail(); },
-      onMode: (m) => setSessLayout(name, { split: true, pane: m }),
+      onMode: (m) => setPaneMode(name, kind, m),
     });
-    return;
+    return rec;
   }
   // So does a pi-durable session's chart: its run is the event log it
   // writes, drawn as a flow diagram that updates in place.
   if (kind === "chart") {
-    splitDurable = globalThis.DurableFlow?.mount(splitBody, name, { api }) || null;
+    rec.durable = globalThis.DurableFlow?.mount(body, name, { api }) || null;
+    return rec;
+  }
+  body.innerHTML = "<p class='wf-note'>loading…</p>";
+  refreshSplit(kind);
+  rec.pollTimer = setInterval(visiblePoll(() => refreshSplit(kind), () => rec.pollTimer), 5000);
+  return rec;
+}
+
+/* The conversation pane's tabs move between threads, questions and both.
+   Docked that is the pane's kind; floating it is the window's — the same
+   kind, in the list of open windows. */
+function setPaneMode(name, from, to) {
+  const lay = sessLayoutFor(name);
+  // The record is keyed by kind; a tab press renames it in place and moves
+  // the pane itself, so its DOM, its composer and its scroll position stay.
+  const rec = paneFor(from);
+  if (rec) {
+    splitPanes.delete(from);
+    rec.kind = to;
+    splitPanes.set(to, rec);
+    if (rec.frame && rec.frame.root) rec.frame.root.dataset.kind = to;
+  }
+  globalThis.TalkPane?.setMode(to);
+  if (lay.float) {
+    const panes = (lay.floatPanes || []).map((k) => (k === from ? to : k));
+    setSessLayout(name, { floatPanes: [...new Set(panes)] });
     return;
   }
-  splitBody.innerHTML = "<p class='wf-note'>loading…</p>";
-  refreshSplit();
-  splitPollTimer = setInterval(visiblePoll(refreshSplit, () => splitPollTimer), 5000);
+  setSessLayout(name, { split: true, pane: to });
+}
+
+function closeSplitKind(kind) {
+  const rec = splitPanes.get(kind);
+  if (!rec) return;
+  splitPanes.delete(kind);
+  splitGen += 1;
+  if (rec.pollTimer) { clearInterval(rec.pollTimer); rec.pollTimer = null; }
+  if (kind === "sims") globalThis.SimPane?.unmount();
+  if (kind === "category") globalThis.CategoryPane?.unmount();
+  if (kind === "packs") globalThis.PacksPane?.unmount();
+  if (kind === "subprocs") globalThis.SubprocPane?.unmount();
+  if (kind === "cli") globalThis.CliPane?.unmount();
+  if (kind === "vm") globalThis.VmSessionPane?.unmount();
+  if (kind === "wrapup") globalThis.WrapupPane?.unmount();
+  if (kind === "plan") globalThis.PlanPane?.unmount();
+  if (isTalkPane(kind)) globalThis.TalkPane?.unmount();
+  if (rec.durable) { rec.durable.unmount(); rec.durable = null; }
+  if (globalThis.SplitFrame) globalThis.SplitFrame.unmount(rec.host);
+  else rec.host.innerHTML = "";
+  if (rec.win) dropFloatWin(kind);
 }
 
 function closeSplit() {
-  splitGen += 1;
-  if (splitPollTimer) { clearInterval(splitPollTimer); splitPollTimer = null; }
-  if (splitKind === "sims") globalThis.SimPane?.unmount();
-  if (splitKind === "category") globalThis.CategoryPane?.unmount();
-  if (splitKind === "packs") globalThis.PacksPane?.unmount();
-  if (splitKind === "subprocs") globalThis.SubprocPane?.unmount();
-  if (splitKind === "cli") globalThis.CliPane?.unmount();
-  if (splitKind === "vm") globalThis.VmSessionPane?.unmount();
-  if (splitKind === "wrapup") globalThis.WrapupPane?.unmount();
-  if (splitKind === "plan") globalThis.PlanPane?.unmount();
-  if (isTalkPane(splitKind)) globalThis.TalkPane?.unmount();
-  if (splitDurable) { splitDurable.unmount(); splitDurable = null; }
-  splitKind = null;
-  splitFor = null;
-  splitCwd = null;
-  splitScope = null;
-  splitSelectedStep = null;
-  splitLastData = null;
-  splitBody = null;
-  if (globalThis.SplitFrame) globalThis.SplitFrame.unmount($("term-wf"));
-  else $("term-wf").innerHTML = "";
+  for (const kind of paneKinds()) closeSplitKind(kind);
 }
 
-async function refreshSplit() {
-  const want = splitFor;
-  if (!want || splitKind !== "run") return;
-  const gen = splitGen;
-  const view = splitBody;
-  const stale = () => gen !== splitGen;
+async function refreshSplit(kind = "run") {
+  const rec = paneFor(kind);
+  if (!rec || rec.kind !== "run" || !rec.name) return;
+  const want = rec.name;
+  const view = rec.body;
+  const stale = () => paneFor(kind) !== rec;
   // A run is keyed by (cwd, scope) and the meta endpoint already answers
   // that resolution for a session — ask it rather than re-deriving the slot
   // rules here. null is "not asked yet"; "" is "asked, and there is none",
   // which unlike a failed ask is an answer, so the poll stops asking.
-  if (splitCwd === null) {
+  if (rec.cwd === null) {
     let flow;
     try {
       const resp = await api(`/api/sessions/${encodeURIComponent(want)}/meta`);
@@ -29910,7 +30093,7 @@ async function refreshSplit() {
     }
     if (stale()) return;   // repointed while the reply was in flight
     if (!flow || !flow.cwd) {
-      splitCwd = "";
+      rec.cwd = "";
       view.innerHTML = "";
       view.appendChild(el(
         "p", "wf-note",
@@ -29918,16 +30101,16 @@ async function refreshSplit() {
       ));
       return;
     }
-    splitCwd = flow.cwd;
-    splitScope = flow.scope || want;
+    rec.cwd = flow.cwd;
+    rec.scope = flow.scope || want;
   }
-  if (!splitCwd) return;   // resolved: this session has no slot
+  if (!rec.cwd) return;   // resolved: this session has no slot
   // Beside the v1 read, in the same batch, as on the run page (refreshWf).
   const v1Read = api(
-    `/api/cflow/run?cwd=${encodeURIComponent(splitCwd)}` +
-    `&scope=${encodeURIComponent(splitScope)}`
+    `/api/cflow/run?cwd=${encodeURIComponent(rec.cwd)}` +
+    `&scope=${encodeURIComponent(rec.scope)}`
   );
-  const v2Read = fetchCflow2Run(splitCwd, splitScope);
+  const v2Read = fetchCflow2Run(rec.cwd, rec.scope);
   let data;
   try {
     const resp = await v1Read;
@@ -29952,13 +30135,13 @@ async function refreshSplit() {
       view.appendChild(el("p", "wf-warning", v2.error));
       return;
     }
-    splitLastData = null;
+    rec.lastData = null;
     renderCflow2Into(view, v2,
-                     { after: () => refreshSplit(), host: "split", fullLink: true });
+                     { after: () => refreshSplit(kind), host: "split", fullLink: true });
     return;
   }
-  splitLastData = data;
-  renderSplit(data);
+  rec.lastData = data;
+  renderSplit(rec, data);
 }
 
 /* The ⬒ button: writes the choice down; syncSplitPane (via the setter) is
@@ -29980,8 +30163,8 @@ $("term-threadsbtn").addEventListener("click", () => toggleSplitPane("threads"))
 
 /* One pane, two contents: pressing the lit button closes it, pressing the
    other one switches what the open pane shows. */
-/* What a header button press turns the split into. A button that is on
-   turns its pane off: alone, the split closes; in the "both" columns only
+/* What a header button press turns the docked split into. A button that is
+   on turns its pane off: alone, the split closes; in the "both" columns only
    its column goes and the other stays (claunch-78dpm). */
 function splitAfterPress(lay, pane) {
   if (lay.split && lay.pane === pane) return { split: false, max: false };
@@ -29991,9 +30174,57 @@ function splitAfterPress(lay, pane) {
   return { split: true, pane };
 }
 
+/* What the same press turns the open windows into (claunch-arhf5). Nothing
+   is exclusive here: a button puts its pane up as one more window or takes
+   that window down, and the others stay. The two conversation buttons still
+   share one window — pressing the other while one is up merges them into
+   "both", and pressing a column of "both" takes only that column down. */
+function floatPanesAfterPress(lay, pane) {
+  const panes = (lay.floatPanes || []).slice();
+  const has = (k) => panes.includes(k);
+  const isTalk = (k) => k === "qa" || k === "threads";
+  if (isTalk(pane)) {
+    if (has("both")) return [pane === "qa" ? "threads" : "qa"];
+    if (has(pane)) return panes.filter((k) => k !== pane);
+    const other = pane === "qa" ? "threads" : "qa";
+    if (has(other)) return [...panes.filter((k) => k !== other), "both"];
+    return [...panes, pane];
+  }
+  return has(pane) ? panes.filter((k) => k !== pane) : [...panes, pane];
+}
+
 function toggleSplitPane(pane) {
-  if (!currentName) return;
-  setSessLayout(currentName, splitAfterPress(sessLayoutFor(currentName), pane));
+  const name = currentName;
+  if (!name) return;
+  const lay = sessLayoutFor(name);
+  if (lay.float) {
+    setSessLayout(name, { floatPanes: floatPanesAfterPress(lay, pane) });
+    return;
+  }
+  setSessLayout(name, splitAfterPress(lay, pane));
+}
+
+/* Put a pane up without taking another down. Floating that joins the open
+   windows (the conversation pane merging into "both" as a button press
+   does); docked that is simply the one pane. Used by the things that open a
+   pane for the reader rather than by their own press — a new question, a
+   wrap-up draft, a plan decision. */
+function showPaneChoice(name, pane) {
+  if (!name) return;
+  const lay = sessLayoutFor(name);
+  if (lay.float) {
+    const panes = (lay.floatPanes || []).slice();
+    if (panes.some((k) => talkShows(k, pane))) return;
+    const other = pane === "qa" ? "threads" : "qa";
+    const next = panes.includes(other)
+      ? [...panes.filter((k) => k !== other), "both"]
+      : [...panes, pane];
+    setSessLayout(name, { floatPanes: next });
+    return;
+  }
+  if (lay.split && talkShows(lay.pane, pane)) return;
+  setSessLayout(name, { split: true,
+    pane: lay.split && lay.pane === "threads" ? "both" : pane });
 }
 
 /* The bar between the two. The ratio is applied live while the hand moves
@@ -30037,24 +30268,32 @@ const endSplitDrag = () => {
 $("term-split").addEventListener("pointerup", endSplitDrag);
 $("term-split").addEventListener("pointercancel", endSplitDrag);
 
-/* ---- the floating pane's box (claunch-xkw8o) ----
-   body.split-float takes #term-wf out of #main's column (style.css), and
-   these four numbers say where it sits: px from #main's right and bottom
-   edges, and its own width and height. Read from the session's layout, with
-   a default that follows the window (about the share the docked pane would
-   have taken, as a card in the corner) until the reader moves or sizes it.
-   Everything is clamped to #main, so a window that shrinks under a remembered
-   box pulls it back in instead of leaving it half off screen. */
+/* ---- floating windows (claunch-xkw8o, claunch-arhf5) ----
+   body.split-float turns the terminal's column into a canvas: #term-wf is the
+   layer the pane windows sit in, and the session itself is one more window
+   on the same canvas (#term-session). Every window keeps four numbers — px
+   from #main's right and bottom edges, and its own width and height — read
+   from the session's layout, with a default that follows the window until
+   the reader moves or sizes that window. Everything is clamped to #main, so
+   a window that shrinks under a remembered box pulls it back in instead of
+   leaving it half off screen.
+
+   z-order follows interaction: a press or a focus anywhere in a window
+   raises it above the others (raiseFloatWin), so the window being read is
+   the one in front. The session's window is the panel the others were cut
+   from, so a fresh pane opens above it and the two below stay reachable
+   from their heads. */
+let floatZ = 10;               // last z handed out; higher is nearer the reader
+const floatWins = new Map();   // window key ("session" | pane kind) -> its host
+
 function clampFloat(v, lo, hi) {
   return Math.min(hi, Math.max(lo, Math.round(v)));
 }
 
-/* The default corner keeps a margin from #main's bottom — and, when the
-   session's input line is showing, it stops on that line's top edge: the card
-   fills the column down to where the reader types, and the terminal under it
-   keeps the whole rest (claunch-xkw8o.1). A gap of even FLOAT_EDGE there reads
-   as a strip of empty window between the two. With no input line the corner
-   keeps its margin from the edge, since nothing sits below it. */
+/* The session's input line is where the canvas stops: a window's box is
+   measured from #main's bottom edge, and the default for both the session
+   and a pane stops on the line's top edge so neither covers where the reader
+   types. With no input line the margin from the edge is the floor. */
 function floatFloor(main) {
   const shelf = $("term-composer");
   const r = shelf && typeof shelf.getBoundingClientRect === "function"
@@ -30063,67 +30302,240 @@ function floatFloor(main) {
   return Math.max(0, Math.round(main.bottom - r.top));
 }
 
-function floatBox(name) {
+/* The canvas starts under the session's head, not at #main's top edge: the
+   header is where the reader presses the buttons that open and close these
+   windows, and a session window filling the column must not cover it. The
+   answer is the docked terminal's top while it is still in the column (the
+   box the reader is floating), and the session head's bottom after that. */
+function floatCanvasTop(main) {
+  const term = $("terminal");
+  const tr = term && term.parentNode === $("main")
+    && typeof term.getBoundingClientRect === "function"
+    ? term.getBoundingClientRect() : null;
+  if (tr && tr.height > 0) return Math.max(0, Math.round(tr.top - main.top));
+  const head = $("term-header");
+  const hr = head && typeof head.getBoundingClientRect === "function"
+    ? head.getBoundingClientRect() : null;
+  if (hr && hr.height > 0) return Math.max(0, Math.round(hr.bottom - main.top));
+  return 0;
+}
+
+function raiseFloatWin(host) {
+  if (!host || !host.style) return;
+  host.style.zIndex = String(++floatZ);
+}
+
+/* The pane windows are made as their kinds open, and live in #term-wf (the
+   canvas layer while floating). The session window is #term-session, written
+   in the markup, because the terminal has to move into it. */
+function ensureFloatWin(kind) {
+  let host = floatWins.get(kind);
+  if (host) return host;
+  host = el("div", "float-win");
+  host.dataset.kind = kind;
+  $("term-wf").appendChild(host);
+  floatWins.set(kind, host);
+  paintWinBox(host, winBox(currentName, kind));
+  raiseFloatWin(host);
+  return host;
+}
+
+function dropFloatWin(kind) {
+  const host = floatWins.get(kind);
+  if (!host) return;
+  floatWins.delete(kind);
+  if (host.parentNode && typeof host.parentNode.removeChild === "function") {
+    host.parentNode.removeChild(host);
+  }
+}
+
+/* The docked pane and a pane window are the same frame, so crossing the
+   boundary moves its DOM instead of mounting the pane again: a half-typed
+   message, a scroll position and a poll in flight all survive the press. */
+function floatFromDocked(kind) {
+  const rec = paneFor(kind);
+  if (!rec || rec.win || !rec.frame || !rec.frame.root) return false;
+  const host = ensureFloatWin(kind);
+  host.appendChild(rec.frame.root);
+  rec.host = host;
+  rec.win = true;
+  rec.frame.setFloat(true);
+  return true;
+}
+
+function dockFromFloat(kind) {
+  const rec = paneFor(kind);
+  if (!rec || !rec.win || !rec.frame || !rec.frame.root) return false;
+  const host = $("term-wf");
+  host.appendChild(rec.frame.root);
+  rec.host = host;
+  rec.win = false;
+  rec.frame.setFloat(false);
+  dropFloatWin(kind);
+  return true;
+}
+
+/* The session's own window: #terminal moves inside it while the mode is on,
+   and back into the column when it is off. The composer stays where it is —
+   it is the line the reader types into, not part of the window. */
+function openSessionWindow(name) {
+  const win = $("term-session");
+  if (!win) return;
+  const body = $("term-session-body");
+  const term = $("terminal");
+  // Measured while the terminal is still in the column: the window opens in
+  // the box the docked column gave it, which is the box the reader knows.
+  const box = winBox(name, SESSION_WIN);
+  if (win.classList.contains("hidden")) {
+    if (body && term && term.parentNode !== body) body.appendChild(term);
+    win.classList.remove("hidden");
+    floatWins.set(SESSION_WIN, win);
+    raiseFloatWin(win);
+    refitSoon(60);
+  }
+  paintWinBox(win, box);
+}
+
+function closeSessionWindow() {
+  const win = $("term-session");
+  if (!win || win.classList.contains("hidden")) return;
+  const term = $("terminal");
+  const main = $("main");
+  const split = $("term-split");
+  if (term && main && term.parentNode !== main) {
+    if (split && split.parentNode === main) main.insertBefore(term, split);
+    else main.appendChild(term);
+  }
+  win.classList.add("hidden");
+  floatWins.delete(SESSION_WIN);
+  refitSoon(60);
+}
+
+function winBox(name, key) {
   const main = $("main").getBoundingClientRect();
   const lay = name ? sessLayoutFor(name) : null;
+  const saved = key === SESSION_WIN
+    ? (lay && lay.termRect) || {}
+    : ((lay && lay.floats && lay.floats[key]) || {});
   const maxW = Math.max(FLOAT_MIN_W, Math.round(main.width - FLOAT_EDGE * 2));
   const maxH = Math.max(FLOAT_MIN_H, Math.round(main.height - FLOAT_EDGE * 2));
-  const wantW = lay && lay.floatW != null ? lay.floatW : main.width * 0.55;
-  const wantH = lay && lay.floatH != null ? lay.floatH : main.height * 0.5;
-  const w = clampFloat(wantW, FLOAT_MIN_W, maxW);
-  const h = clampFloat(wantH, FLOAT_MIN_H, maxH);
-  const right = clampFloat(lay && lay.floatRight != null ? lay.floatRight : FLOAT_EDGE,
+  const floor = floatFloor(main);
+  let defW, defH, defRight, defBottom;
+  if (key === SESSION_WIN) {
+    // The session keeps the box the docked column gave it: the reader finds
+    // the terminal where it was, now with a frame around it. Read from the
+    // terminal itself while it is still in the column; after that the head
+    // below which the canvas starts and the input line above which it ends
+    // are the two edges left to measure from.
+    const term = $("terminal");
+    const tr = term && term.parentNode === $("main")
+      && typeof term.getBoundingClientRect === "function"
+      ? term.getBoundingClientRect() : null;
+    if (tr && tr.width > 0 && tr.height > 0) {
+      defW = tr.width;
+      defH = tr.height;
+      defRight = Math.max(0, Math.round(main.right - tr.right));
+      defBottom = Math.max(0, Math.round(main.bottom - tr.bottom));
+    } else {
+      defW = main.width - FLOAT_EDGE * 2;
+      defH = Math.max(FLOAT_MIN_H, main.height - floatCanvasTop(main) - floor - FLOAT_EDGE);
+      defRight = FLOAT_EDGE;
+      defBottom = floor;
+    }
+  } else {
+    // A pane opens as a card in the corner, each further window offset so
+    // the one under it still shows its head.
+    const order = lay && lay.floatPanes ? lay.floatPanes.indexOf(key) : -1;
+    const step = Math.min(FLOAT_STEP * 4, Math.max(0, order) * FLOAT_STEP);
+    defW = main.width * 0.55;
+    defH = main.height * 0.5;
+    defRight = FLOAT_EDGE + step;
+    defBottom = floor + step;
+  }
+  const w = clampFloat(saved.w != null ? saved.w : defW, FLOAT_MIN_W, maxW);
+  const h = clampFloat(saved.h != null ? saved.h : defH, FLOAT_MIN_H, maxH);
+  const right = clampFloat(saved.right != null ? saved.right : defRight,
                            0, Math.max(0, Math.round(main.width - w - FLOAT_EDGE)));
-  const bottom = clampFloat(lay && lay.floatBottom != null ? lay.floatBottom : floatFloor(main),
+  const bottom = clampFloat(saved.bottom != null ? saved.bottom : defBottom,
                             0, Math.max(0, Math.round(main.height - h - FLOAT_EDGE)));
   return { w, h, right, bottom, main };
 }
 
-function paintFloatBox(box) {
-  const host = $("term-wf");
+function paintWinBox(host, box) {
+  if (!host || !host.style) return;
   host.style.setProperty("--float-w", `${box.w}px`);
   host.style.setProperty("--float-h", `${box.h}px`);
   host.style.setProperty("--float-right", `${box.right}px`);
   host.style.setProperty("--float-bottom", `${box.bottom}px`);
 }
 
-/* A window that shrinks must not leave the box outside #main. The remembered
-   numbers are untouched — this only pulls the painted box back in, so the
-   pane returns to where the reader left it when the window grows again. */
-function clampFloatPane() {
-  if (!currentName || !document.body.classList.contains("split-float")) return;
-  paintFloatBox(floatBox(currentName));
+/* A window that shrinks must not leave any box outside #main. The remembered
+   numbers are untouched — this only pulls the painted boxes back in, so each
+   window returns to where the reader left it when the window grows again. */
+function clampFloatWins() {
+  if (!document.body.classList.contains("split-float")) return;
+  for (const [key, host] of floatWins) paintWinBox(host, winBox(currentName, key));
 }
 
-/* Dragging the head moves the box; dragging its corner sizes it. Both paint
-   live and write to the session's layout once at release — localStorage is
-   not a place to stream pointer events into. The head's own controls are
-   presses, not a drag of the pane. `box` is the box the drag started from and
-   stays put: every move is measured from there, so a burst of pointermoves
-   cannot compound on itself. */
+/* One write per gesture, at release: localStorage is not a place to stream
+   pointer events into. A pane window keeps its box under its kind; the
+   session window keeps its own. */
+function writeWinBox(host, box) {
+  const name = currentName;
+  if (!name || !host) return;
+  const key = host.dataset.kind;
+  if (key === SESSION_WIN) {
+    setSessLayout(name, {
+      termRect: { w: box.w, h: box.h, right: box.right, bottom: box.bottom },
+    });
+    return;
+  }
+  const lay = sessLayoutFor(name);
+  setSessLayout(name, {
+    floats: {
+      ...lay.floats,
+      [key]: { w: box.w, h: box.h, right: box.right, bottom: box.bottom },
+    },
+  });
+}
+
+/* Dragging a window's head moves its box; dragging its corner sizes it. Both
+   paint live and write once at release. The head's own controls are presses,
+   not a drag of the window. `box` is the box the drag started from and stays
+   put: every move is measured from there, so a burst of pointermoves cannot
+   compound on itself. Delegated from #main so one pair of listeners serves
+   the session window and every pane window. */
 let floatDrag = null;   // non-null only mid-drag
+
+function floatWinOf(e) {
+  const t = e.target;
+  return t && typeof t.closest === "function" ? t.closest(".float-win") : null;
+}
 
 function floatDragMode(e) {
   const t = e.target;
   if (!t || typeof t.closest !== "function") return null;
   if (t.closest(".split-frame-grip")) return "size";
-  if (!t.closest(".split-frame-head")) return null;
+  if (!t.closest(".split-frame-head, .float-win-head")) return null;
   if (t.closest("button, input, label, select, a")) return null;
   return "move";
 }
 
-$("term-wf").addEventListener("pointerdown", (e) => {
+$("main").addEventListener("pointerdown", (e) => {
+  const host = floatWinOf(e);
+  if (!host) return;
+  // The window under the hand comes to the front, whichever one it is.
+  raiseFloatWin(host);
   if (!currentName || !document.body.classList.contains("split-float")) return;
   const mode = floatDragMode(e);
   if (!mode) return;
-  const host = $("term-wf");
-  e.preventDefault();   // a drag must not start selecting the pane's text
-  host.setPointerCapture(e.pointerId);
+  e.preventDefault();   // a drag must not start selecting the window's text
+  if (typeof host.setPointerCapture === "function") host.setPointerCapture(e.pointerId);
   host.classList.add("float-dragging");
-  floatDrag = { mode, id: e.pointerId, x: e.clientX, y: e.clientY,
-                box: floatBox(currentName), live: null };
+  floatDrag = { host, mode, id: e.pointerId, x: e.clientX, y: e.clientY,
+                box: winBox(currentName, host.dataset.kind), live: null };
 });
-$("term-wf").addEventListener("pointermove", (e) => {
+$("main").addEventListener("pointermove", (e) => {
   if (!floatDrag || e.pointerId !== floatDrag.id) return;
   const { mode, box } = floatDrag;
   const dx = e.clientX - floatDrag.x;
@@ -30149,18 +30561,32 @@ $("term-wf").addEventListener("pointermove", (e) => {
       bottom: clampFloat(box.bottom - dy, 0,
                          Math.max(0, box.main.height - box.h - FLOAT_EDGE)) };
   }
-  paintFloatBox(floatDrag.live);
+  paintWinBox(floatDrag.host, floatDrag.live);
 });
 const endFloatDrag = (e) => {
   if (!floatDrag || (e && e.pointerId !== floatDrag.id)) return;
-  $("term-wf").classList.remove("float-dragging");
-  const { w, h, right, bottom } = floatDrag.live || floatDrag.box;
+  const { host, live, box } = floatDrag;
+  host.classList.remove("float-dragging");
   floatDrag = null;
-  if (currentName) setSessLayout(currentName, { floatW: w, floatH: h,
-                                               floatRight: right, floatBottom: bottom });
+  writeWinBox(host, live || box);
 };
-$("term-wf").addEventListener("pointerup", endFloatDrag);
-$("term-wf").addEventListener("pointercancel", endFloatDrag);
+$("main").addEventListener("pointerup", endFloatDrag);
+$("main").addEventListener("pointercancel", endFloatDrag);
+// Keyboard readers raise too: tabbing into a window means it is the one
+// being read.
+$("main").addEventListener("focusin", (e) => {
+  const host = floatWinOf(e);
+  if (host) raiseFloatWin(host);
+});
+
+/* The session window's way out of the mode: back to the column, with no pane
+   open — the exclusive state floating mode was entered from. */
+if ($("term-session-dock")) {
+  $("term-session-dock").addEventListener("click", () => {
+    if (!currentName) return;
+    setSessLayout(currentName, { float: false, floatPanes: [], split: false, max: false });
+  });
+}
 
 /* ------------------------------------------------------------------ */
 /* the rail's width: the bar between the sidebar and #main             */
@@ -30395,7 +30821,10 @@ function wfSplitBar(host, dia, side) {
     if (m) localStorage.setItem(wfDiaWKey(host), m[1]);
     // renderWfInto skipped every poll's rebuild while this bar held it (see
     // there) — replay the latest data now instead of waiting for the next one
-    if (host === "split") { if (splitLastData) renderSplit(splitLastData); }
+    if (host === "split") {
+      const run = paneFor("run");
+      if (run && run.lastData) renderSplit(run, run.lastData);
+    }
     else if (wfLastData) renderWf(wfLastData);
   };
   bar.addEventListener("pointerdown", (e) => {
@@ -68154,7 +68583,7 @@ const WRAPUP_NOTICED_KEY = "claunch.wrapupNoticed";
 let wrapupNoticed = null;
 
 function wrapupNoticeOpen(session) {
-  try { setSessLayout(session, { split: true, pane: "wrapup" }); } catch { /* storage off */ }
+  try { showPaneChoice(session, "wrapup"); } catch { /* storage off */ }
   location.hash = "#/s/" + encodeURIComponent(session);
 }
 
@@ -69728,7 +70157,7 @@ function runGateOpen(rec) {
    whichever session happened to be attached. */
 function runGateOpenPlan(rec) {
   try {
-    setSessLayout(rec.session, { split: true, pane: "plan" });
+    showPaneChoice(rec.session, "plan");
   } catch { /* storage off */ }
   runGateOpen(rec);
 }
