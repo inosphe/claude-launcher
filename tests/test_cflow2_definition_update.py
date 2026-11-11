@@ -128,6 +128,31 @@ body:
 """
 
 
+# `work` carries a conditional rule whose *text* is what the replacement
+# rewrites. The rule id is unchanged, so id matching gives the update a seat;
+# what must not move is the text appended to the running task's prompt
+# (docs 2.5, claunch-f1og0).
+RULED = """
+cflow: 2
+name: defupd
+inputs:
+  on: {type: bool, default: true, set_by: [user]}
+rules:
+  guard: {text: RULE-TEXT-ONE, when: "$data.inputs.on == true", deliver: [work, wrap]}
+nodes:
+  intake: {prompt: I}
+  work: {prompt: W}
+  wrap: {prompt: X}
+body:
+  seq:
+    - intake
+    - work
+    - wrap
+"""
+
+RULED_REWORDED = RULED.replace("RULE-TEXT-ONE", "RULE-TEXT-TWO")
+
+
 def _write_definition(cwd, text):
     target = cwd / ".claunch" / "workflows" / "v2"
     target.mkdir(parents=True, exist_ok=True)
@@ -487,3 +512,52 @@ def test_an_open_ask_keeps_the_question_it_was_raised_under(tmp_path):
     assert runtime.update_definition(**r.kw(), by="user")["applied"] is True
     assert [a["task_prompt"] for a in r.asks_detail()] == ["W"]
     assert [a["prompt"] for a in r.asks_detail()] == ["ask G?"]
+
+
+# -- a rule's text is part of the prompt it is appended to -------------------
+
+
+def test_a_rule_reworded_by_the_update_does_not_reach_a_running_task(tmp_path):
+    """A conditional rule's text is appended to the prompt (docs 2.5), so
+    freezing the prompt but reading rule bodies from the live chart leaves the
+    same hole one level down: the replacement rewords the running task.
+
+    Found by peer review on `737a98ba5` (`RULE-TEXT-ONE` -> `RULE-TEXT-TWO`),
+    after the prompt itself had already been frozen (claunch-f1og0).
+    """
+    r = R(tmp_path, RULED)
+    r.do("intake")                       # `work` is live, the rule holds
+    assert "RULE-TEXT-ONE" in r.tasks_detail()[0]["prompt"]
+    r.edit(RULED_REWORDED)
+    assert runtime.update_definition(**r.kw(), by="user")["applied"] is True
+    live = r.tasks_detail()[0]
+    assert "RULE-TEXT-ONE" in live["prompt"]
+    assert "RULE-TEXT-TWO" not in live["prompt"]
+    # The rules row must agree with the prompt beside it -- a row reporting the
+    # new text next to a prompt carrying the old one is a row nobody can trust.
+    assert [x["text"] for x in live["rules"]] == ["RULE-TEXT-ONE"]
+
+
+def test_a_task_entered_after_the_update_reads_the_new_rule_text(tmp_path):
+    """The other half: only the entered instance is frozen. The next task the
+    run enters picks up the reworded rule, so an edit is not lost for work
+    that has not started."""
+    r = R(tmp_path, RULED)
+    r.do("intake")
+    r.edit(RULED_REWORDED)
+    runtime.update_definition(**r.kw(), by="user")
+    r.do("work")
+    assert "RULE-TEXT-TWO" in r.tasks_detail()[0]["prompt"]
+
+
+def test_a_live_input_still_switches_a_frozen_rule_off(tmp_path):
+    """What is frozen is the rule *body*, not the decision to apply it. The
+    ``when`` is evaluated against ``env`` on every read, so an input written
+    during the task still turns the rule off (claunch-cetzf.1)."""
+    r = R(tmp_path, RULED)
+    r.do("intake")
+    assert "RULE-TEXT-ONE" in r.tasks_detail()[0]["prompt"]
+    runtime.set_input("on", False, caller=runtime.CALLER_USER, **r.kw())
+    live = r.tasks_detail()[0]
+    assert "RULE-TEXT-ONE" not in live["prompt"]
+    assert [x["active"] for x in live["rules"]] == [False]

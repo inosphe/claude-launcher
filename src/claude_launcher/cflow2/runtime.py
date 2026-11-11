@@ -774,7 +774,7 @@ def _new_instance(r: Run, node: ir.Node, parent: Optional[str], role: str,
         # The definition text this instance entered under: a later
         # definition update must not rewrite the prompt of a task already
         # under way (claunch-f1og0, :func:`_prompt_src`).
-        "prompt_src": _prompt_src(node),
+        "prompt_src": _prompt_src(node, r.chart),
         "entered": store_mod.utcnow(), "entered_at": r.now,
     }
     key = node_key(node)
@@ -6910,7 +6910,10 @@ def describe(r: Run) -> Dict[str, Any]:
                 "title": node.get("title"), "prompt": _task_prompt(r, iid, node, env),
                 "done_when": node.get("done_when"), "verify": node.get("verify"),
                 "returns": returns_of(node), "effects": node.get("effects") or [],
-                "rules": rules_view(r, node, env),
+                # the same frozen source the prompt above was rendered from:
+                # a rule row whose text disagrees with the prompt is a row
+                # the reader cannot trust (claunch-f1og0)
+                "rules": rules_view(r, node, env, _src_of(r, iid)),
                 "ask": node.get("ask"),
                 "item": env.get("item"),
             })
@@ -7539,12 +7542,21 @@ def rule_active(rule: Dict[str, Any], env: Dict[str, Any]) -> bool:
         return True
 
 
-def rules_view(r: Run, node: ir.Node, env: Dict[str, Any]) -> List[Dict[str, Any]]:
+def rules_view(r: Run, node: ir.Node, env: Dict[str, Any],
+               src: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """The node's rules for a status payload: id, text and, for a
-    conditional rule, its ``when`` and whether it holds now."""
+    conditional rule, its ``when`` and whether it holds now.
+
+    ``src`` is the definition text the instance entered under
+    (:func:`_prompt_src`). The rules a task row shows must be the ones its
+    prompt was rendered from -- reading the live chart here while the prompt
+    came from ``src`` would report a rule text the prompt does not carry
+    (claunch-f1og0). ``when`` is still evaluated against ``env`` now, which
+    is the half that stays live (claunch-cetzf.1)."""
+    bodies = _src_rules(src) if src is not None else None
     out = []
     for rid in node.get("rules") or []:
-        body = (r.chart.rules or {}).get(rid) or {}
+        body = (bodies or {}).get(rid) or (r.chart.rules or {}).get(rid) or {}
         entry: Dict[str, Any] = {"id": rid, "text": body.get("text")}
         if body.get("when") is not None:
             entry["when"] = body["when"]
@@ -7564,23 +7576,28 @@ def node_prompt(r: Run, node: ir.Node, env: Dict[str, Any],
     ``src`` is the definition text this instance entered under
     (:func:`_prompt_src`): a live run's definition can be replaced, and a task
     already under way must keep reading the prompt it was started with
-    (claunch-f1og0). What stays live is ``env`` -- an input written during the
-    task still changes what the resumed read renders, which is what cetzf.1
-    asks for. Without ``src`` (a call site that has no instance, or a state
-    written before this key existed) the chart's current text is used."""
+    (claunch-f1og0). That covers the rule *bodies* too -- a rule's text is
+    appended to this prompt (docs 2.5), so a reworded rule would reword a
+    running task's prompt if it were read from the live chart. What stays
+    live is ``env``: the ``when`` of a conditional rule is evaluated on every
+    read, and the prompt template is rendered on every read, so a changed
+    input still shows up (claunch-cetzf.1). Without ``src`` (a call site that
+    has no instance, or a state written before this key existed) the chart's
+    current text is used."""
     if src is None:
         return _render_prompt(r, node.get("prompt"), list(node.get("rules") or []),
                               env, r.chart)
     return _render_prompt(r, src.get("prompt"), list(src.get("rules") or []),
-                          env, r.chart)
+                          env, r.chart, _src_rules(src))
 
 
 def _render_prompt(r: Run, prompt: Any, rule_ids: List[str],
-                   env: Dict[str, Any], chart: ir.Chart) -> str:
+                   env: Dict[str, Any], chart: ir.Chart,
+                   bodies: Optional[Dict[str, Dict[str, Any]]] = None) -> str:
     text = render(prompt, env)
     extra = []
     for rid in rule_ids:
-        body = (chart.rules or {}).get(rid) or {}
+        body = (bodies or {}).get(rid) or (chart.rules or {}).get(rid) or {}
         if body.get("when") is not None and rule_active(body, env):
             extra.append(str(body.get("text") or "").strip())
     extra = [t for t in extra if t]
@@ -7592,7 +7609,7 @@ def _render_prompt(r: Run, prompt: Any, rule_ids: List[str],
             + "\n".join(extra) + "\n")
 
 
-def _prompt_src(node: ir.Node) -> Dict[str, Any]:
+def _prompt_src(node: ir.Node, chart: ir.Chart) -> Dict[str, Any]:
     """The definition text an instance is entered under, stored on the instance.
 
     A run's chart can be replaced while it is live (:func:`update_definition`),
@@ -7601,8 +7618,31 @@ def _prompt_src(node: ir.Node) -> Dict[str, Any]:
     not be carried back. Freezing the *definition text* rather than the
     rendered string keeps the other rule intact: ``env`` is rendered on every
     read, so an input written during the task still shows up
-    (claunch-cetzf.1)."""
-    return {"prompt": node.get("prompt"), "rules": list(node.get("rules") or [])}
+    (claunch-cetzf.1).
+
+    The rules are frozen as bodies (``id``, ``text``, ``when``), not as ids:
+    a rule's text is appended to the prompt (docs 2.5), so freezing the id
+    alone would leave the text to be read from the live chart and a reworded
+    rule would still reword a running task. ``when`` is frozen with it and
+    evaluated against ``env`` on every read -- that is where liveness lives.
+    A rule id the chart does not define is kept with an empty body so a
+    reference does not silently disappear."""
+    rules = []
+    for rid in node.get("rules") or []:
+        body = (chart.rules or {}).get(rid) or {}
+        rules.append({"id": rid, "text": body.get("text"), "when": body.get("when")})
+    return {"prompt": node.get("prompt"), "rules": [r["id"] for r in rules],
+            "rule_bodies": rules}
+
+
+def _src_rules(src: Optional[Dict[str, Any]]) -> Optional[Dict[str, Dict[str, Any]]]:
+    """The frozen rule bodies of ``src`` keyed by id, or ``None`` when the
+    source predates them (then the live chart's rules are the only copy)."""
+    frozen = (src or {}).get("rule_bodies")
+    if not isinstance(frozen, list):
+        return None
+    return {str(b.get("id")): b for b in frozen if isinstance(b, dict)}
+
 
 
 def _task_prompt(r: Run, iid: str, node: ir.Node, env: Dict[str, Any]) -> str:
