@@ -30391,6 +30391,11 @@ function openSessionWindow(name) {
     win.classList.remove("hidden");
     floatWins.set(SESSION_WIN, win);
     raiseFloatWin(win);
+    // Remember the box it opened in. Otherwise the next reconcile (opening
+    // one more pane, say) would measure the terminal inside the window and
+    // fall back to a different default, resizing the session's window under
+    // the reader for no reason the reader asked for.
+    writeWinBox(win, box);
     refitSoon(60);
   }
   paintWinBox(win, box);

@@ -349,6 +349,19 @@ function build(o = {}) {
         w.nodes["term-session"].style.vars["--float-w"] === "876px"
         && w.nodes["term-session"].style.vars["--float-h"] === "440px",
         w.nodes["term-session"].style.vars);
+  const sessionVars = { ...w.nodes["term-session"].style.vars };
+  w.ctx.toggleSplitPane("sims");
+  w.ctx.syncSplitPane();
+  check("opening another pane does not move or resize the session's window",
+        w.nodes["term-session"].style.vars["--float-w"] === sessionVars["--float-w"]
+        && w.nodes["term-session"].style.vars["--float-h"] === sessionVars["--float-h"]
+        && w.nodes["term-session"].style.vars["--float-right"] === sessionVars["--float-right"]
+        && w.nodes["term-session"].style.vars["--float-bottom"] === sessionVars["--float-bottom"],
+        { before: sessionVars, after: w.nodes["term-session"].style.vars });
+  check("...because the box it opened in is remembered",
+        w.ctx.sessLayoutFor("s15").termRect.h === 440,
+        w.ctx.sessLayoutFor("s15").termRect);
+  w.ctx.toggleSplitPane("sims");
   // Docking puts the terminal back where the markup had it.
   w.ctx.setSessLayout("s15", { float: false, floatPanes: [], split: false });
   check("docking returns the terminal to the column",
