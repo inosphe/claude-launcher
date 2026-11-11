@@ -80,6 +80,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
+    Any,
     Awaitable,
     Callable,
     Dict,
@@ -197,6 +198,97 @@ DEPS_TTL = 30.0
 #: The unassigned pool the Queues page draws folded (its ``BEADS_Q_CELL_CAP``):
 #: past this many cards a folded view answers the count and not the cards.
 QUEUES_POOL_CAP = 24
+
+#: The board's call policy lives in :mod:`claude_launcher.cli_beads`, which
+#: this module imports; see its ``BOARD_CALL_POLICY`` for the table and why
+#: it holds two vocabularies. It is defined there rather than here because
+#: BOTH entry points need it -- the daemon reaches a board through
+#: :meth:`Board.br`, and ``claunch beads`` in a session shells out from
+#: :func:`cli_beads.run` without ever building a ``Board`` -- and a table in
+#: this module would have the lower layer importing the higher one.
+BOARD_CALL_POLICY = cli_beads.BOARD_CALL_POLICY
+
+#: Where a refused call was stopped, for the error text. Named here so every
+#: refusal says the same thing and a reader (or a test) can match on it
+#: without depending on how the caller phrased the request.
+CALL_POLICY_SITE = cli_beads.CALL_POLICY_SITE
+
+#: ``call_policy_reason`` and ``call_policy_refusal`` are the policy's own
+#: words; re-exported so this module's callers (and its tests) say
+#: ``beads.call_policy_refusal`` without knowing which layer owns the table.
+call_policy_reason = cli_beads.call_policy_reason
+call_policy_refusal = cli_beads.call_policy_refusal
+call_policy_operation_reason = cli_beads.call_policy_operation_reason
+
+#: What claunch will ADVERTISE as available on a board, regardless of what the
+#: tracker claims. A backend's ``capabilities`` is the tracker's own account
+#: of what it can do; exposing that verbatim would make "this board can do X"
+#: mean "this daemon permits X", and the two are different claims. The
+#: intersection is what the daemon is willing to stand behind.
+#:
+#: The refused side is named in the tracker's operation vocabulary because
+#: that is what a capability list is about. A local ``br`` has no discovery
+#: endpoint and answers the empty set (``LocalBackend.capabilities``), so this
+#: filter is inert until a remote backend can speak -- but the exposure is
+#: computed through it from the first day, not bolted on later.
+def exposed_capabilities(advertised: Set[str]) -> Set[str]:
+    """What claunch will say a board can do, given what the tracker claims.
+
+    ``advertised`` minus everything the call policy refuses. Anything the
+    policy would reject is not a capability this daemon offers, so listing it
+    would be a claim the next call breaks. Everything else the tracker says
+    it can do is passed through unchanged -- this is a filter, not a second
+    source of truth about the tracker.
+    """
+    return {
+        name for name in advertised
+        if cli_beads.call_policy_operation_reason(name) is None
+    }
+
+
+#: The one backend attribute :class:`Board` will not default.
+#:
+#: A backend that does not say which side of the network it is on is REFUSED,
+#: not read as local. The direction matters: what the value decides is
+#: whether this process may write the board's configuration, so guessing
+#: ``"local"`` means the first remote backend someone adds -- the one whose
+#: author had not yet read ``BoardBackend.transport`` -- silently writes
+#: another host's config. Failing at construction puts that omission where it
+#: is noticed and fixed, which is the whole reason the attribute exists.
+#:
+#: ``LocalBackend`` declares ``"local"``, so the one backend this codebase
+#: has needs no special case, and a test backend that forgets now fails
+#: loudly instead of taking the permissive branch.
+_TRANSPORTS = ("local", "remote")
+
+
+def _transport_of(backend: Any) -> str:
+    """``backend.transport``, or raise: a backend must say which side it is.
+
+    Reads the attribute two ways because :class:`BoardBackend` declares it as
+    a protocol member -- an instance attribute answers directly, a class
+    attribute answers through the type -- and either is a declaration.
+
+    An unrecognised value is refused too. A typo (``"Remote"``, ``"http"``)
+    would otherwise be neither local nor refused by the ``remote`` entries,
+    which is the same fail-open shape as omitting it.
+    """
+    said = getattr(backend, "transport", None)
+    if said is None:
+        raise cli_beads.BeadsError(
+            f"{type(backend).__name__} does not declare a 'transport' -- the "
+            f"board call policy needs to know whether this backend reaches "
+            f"the board's own host ({'|'.join(_TRANSPORTS)}), because that is "
+            f"what decides whether it may write the board's configuration"
+        )
+    said = str(said)
+    if said not in _TRANSPORTS:
+        raise cli_beads.BeadsError(
+            f"{type(backend).__name__}.transport is {said!r}, not one of "
+            f"{'|'.join(_TRANSPORTS)}"
+        )
+    return said
+
 
 #: The most issues an edge read will ask ``br dep list`` about in one pass.
 #: The listing already says which issues have outgoing edges at all
@@ -1432,7 +1524,25 @@ class BoardBackend(Protocol):
     board is local; a backend that reaches another host has to be told
     which board there, and that is the later step's question, not this
     interface's.
+
+    ``transport`` is the one thing a caller asks a backend about itself
+    rather than about the board: whether its commands reach the board's
+    own host, or cross a network to another. The call policy needs it
+    because one command -- declaring the custom statuses -- is legitimate
+    on the host that owns the board and pointless from anywhere else
+    (:meth:`Board._ensure_policy`). Keying that on the ``transport`` keeps
+    the test where the fact lives. Keying it on "is the caller claunch's own
+    code" would not work: a worker daemon runs the same code, so that test
+    would open the exception to exactly the remote caller it is meant to
+    refuse.
     """
+
+    #: ``"local"`` or ``"remote"``. REQUIRED: :class:`Board` refuses a
+    #: backend that does not declare one (:func:`_transport_of`), because the
+    #: value decides whether this process may write the board's
+    #: configuration and a missing declaration must not read as permission.
+    #: ``LocalBackend`` declares ``"local"``.
+    transport: str
 
     async def run(
         self, argv: List[str], cwd: str
@@ -1469,6 +1579,9 @@ class LocalBackend:
     #: How long a "``br`` is not on PATH" answer is reused before PATH is
     #: walked again, so installing it mid-run is noticed without a restart.
     WHICH_MISS_TTL = 30.0
+
+    #: This backend forks the binary on the machine the board lives on.
+    transport = "local"
 
     def __init__(
         self,
@@ -1571,6 +1684,11 @@ class Board:
         self._backend: BoardBackend = backend or LocalBackend(
             runner, clock=clock, deadline=deadline
         )
+        #: Which side of the network this board's backend reaches it from.
+        #: Read once, at construction, through :func:`_transport_of` -- which
+        #: REFUSES a backend that does not say. See that function for why an
+        #: omitted declaration must not be read as ``local``.
+        self.transport = _transport_of(self._backend)
         self._root_for = root_for or _board_root
         self._clock = clock
         self._roots: Dict[str, Optional[Path]] = {}
@@ -1636,6 +1754,26 @@ class Board:
         ``winddown`` asks before it has resolved one.
         """
         return self._backend.available()
+
+    async def capabilities(self) -> Set[str]:
+        """What this daemon will stand behind on this board, not what the
+        tracker claims.
+
+        The backend answers with the tracker's own account of itself
+        (:meth:`BoardBackend.capabilities`). Publishing that verbatim would
+        make "this board can do X" mean "this daemon permits X", and those
+        are different claims: a tracker that advertises a bulk delete still
+        has that delete refused here (:data:`BOARD_CALL_POLICY`). So the
+        answer is filtered through :func:`exposed_capabilities` — the
+        tracker's set minus everything the call policy would reject.
+
+        A local ``br`` advertises nothing (no discovery endpoint), so this is
+        the empty set today. It is here now because step 3 of claunch-6hhbz
+        puts a remote backend behind it, and the filter must be in place
+        before there is anything to filter — a filter added afterwards is one
+        the first version already shipped without.
+        """
+        return exposed_capabilities(await self._backend.capabilities())
 
     async def root_for(self, cwd: str) -> Optional[Path]:
         """The repository root owning ``cwd``'s board, or ``None``."""
@@ -1787,6 +1925,26 @@ class Board:
         to learn the file is unchanged. What moves is the write itself, so a
         backend that declares statuses some other way (``bd config set
         status.custom``) answers the same call.
+
+        Declaring statuses is the one ``config.set`` the call policy allows,
+        and it is allowed because of WHERE it runs, not because of who calls
+        it: the board's own host owns the board's configuration, so writing
+        it there is the host doing its own housekeeping. A remote transport
+        has no such claim -- the host already has a policy, and a process
+        across a network writing it is exactly the case
+        :data:`BOARD_CALL_POLICY` names -- so a remote backend's ``ensure``
+        is never called at all. That is what "the call itself is refused"
+        means: no request to write the board's configuration is composed.
+
+        It must SKIP rather than raise, even though the policy refuses
+        ``config.set``. This method runs in front of EVERY :meth:`br` call,
+        both the read path and the write path, and its contract -- stated
+        above and kept -- is that a failure here is logged and the call it
+        sits in front of still runs. Raising would turn a preparation step
+        into a gate over every call, so one refused command would take every
+        ``list``, ``show`` and ``comments add`` down with it on a remote
+        board. A test measures the difference: the fake remote backend's
+        ``ensure`` is called zero times while its ``run`` is called once.
         """
         target = beads_dir / cli_beads.POLICY_NAME
 
@@ -1799,6 +1957,19 @@ class Board:
         key = str(beads_dir)
         now = stamp()
         if self._policy_seen.get(key) == now:
+            return
+        if self.transport != "local":
+            # Stamped as looked at: this asks the same question every time
+            # otherwise, and the answer cannot change while the backend is
+            # the one it is.
+            log.debug(
+                "beads: not declaring statuses in %s -- %s reaches the board "
+                "over a transport that may not write its configuration "
+                "(%s)",
+                target, type(self._backend).__name__,
+                call_policy_operation_reason("config.set") or "",
+            )
+            self._policy_seen[key] = now
             return
         try:
             await self._backend.ensure(beads_dir)
@@ -1832,6 +2003,17 @@ class Board:
             raise BeadsUnavailable(
                 f"'{cli_beads.BINARY}' is not installed on the daemon machine"
             )
+        # The one place a command is refused. It is here rather than at a
+        # route because there are several ways in (this daemon's own sweep,
+        # the dashboard's routes, a session's shell) and a check at any one
+        # of them leaves the others open. See BOARD_CALL_POLICY.
+        #
+        # The backend's transport goes in because some entries are refused on
+        # one side only -- a remote caller does not write a board's
+        # configuration, a local one may (see the table).
+        refused = call_policy_reason(args, self.transport)
+        if refused is not None:
+            raise call_policy_refusal(refused)
         ref = ref or self.ref_for(root)
         assert ref is not None  # root is not None here; ref_for only nulls on that
         beads_dir = Path(ref.root) / cli_beads.BEADS_DIR

@@ -105,6 +105,18 @@ def _board_rows(repo: str, args: Sequence[str]) -> Optional[List[dict]]:
     # while no issue is in it -- in_review_of's own `--status in_review` on a
     # board with nothing in review -- which would read here as "the board
     # could not answer" rather than "nothing". See cli_beads.CUSTOM_STATUSES.
+    #
+    # The board call policy is consulted here too. This is a THIRD way to
+    # reach a board -- it forks the tracker itself rather than going through
+    # `Board.br` or `cli_beads.run` -- and a policy checked at two of three
+    # doors is one a later change to what `args` this function takes walks
+    # around. Today every caller passes a hard-coded `list`, so nothing
+    # destructive can arrive; the check is here so that stays true by
+    # construction rather than by review.
+    try:
+        cli_beads.check_call_policy(args)
+    except cli_beads.BeadsError:
+        return None
     try:
         cli_beads.ensure_policy(Path(ref.root) / cli_beads.BEADS_DIR)
     except OSError:

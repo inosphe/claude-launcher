@@ -72,7 +72,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, NamedTuple, Optional
+from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import yaml
 
@@ -179,6 +179,482 @@ CUSTOM_STATUSES = tuple(s for s in PROTOCOL_STATUSES if s not in BR_BUILTIN_STAT
 #: own directory when that is a ``.beads/``, which is the default layout.
 #: ``br init`` does not write one and no ``br`` command edits it.
 POLICY_NAME = "policy.yaml"
+
+#: The commands claunch will not send to a board, and why.
+#:
+#: The board is shared: its cards are other sessions' work, and its database
+#: is the tracked record of what was done. Some commands erase that record
+#: instead of adding to it, and erasure does not come back. The policy names
+#: them once, here, because a check placed at any one entry point is a check
+#: some other entry point goes around — a board is reached two ways: the
+#: daemon's :meth:`claude_launcher.daemon.beads.Board.br`, and ``claunch
+#: beads`` in a session, which shells out with the caller's own words
+#: (:func:`run` passes ``argparse.REMAINDER`` straight through). Both consult
+#: this table.
+#:
+#: Each entry carries the two vocabularies a call can arrive in:
+#:
+#: ``argv``
+#:     A prefix of the argv after ``br --db <path> [--actor <who>]``. Matched
+#:     word by word, so ``("delete",)`` catches ``br delete <id>`` and leaves
+#:     ``br list`` alone.
+#: ``operation``
+#:     A ``bd serve`` HTTP operation name, matched against the name a remote
+#:     backend reports for the call it is about to make.
+#:
+#: Both spellings are needed and neither is optional. Measured on br 0.7.1
+#: (``br capabilities --format json``, 46 commands): ``sweep``, ``memories``,
+#: ``forget``, ``prune`` and ``purge`` are NOT br subcommands — ``br sweep``
+#: ends at ``error: unrecognized subcommand 'sweep'`` — while ``delete`` and
+#: ``config`` are. The first group exists only as the tracker's HTTP
+#: operations, which is what a remote backend will be calling in step 3 of
+#: claunch-6hhbz. A policy keyed on only one vocabulary would silently not
+#: bite on the other path, and a test that only asserted "an error was
+#: raised" would stay green with this whole table deleted, because ``br``
+#: itself rejects a name it does not know.
+#:
+#: A third key, ``transport``, narrows an entry to one side of the network.
+#: It is absent on the three erasure entries: those are refused everywhere,
+#: because nothing about a board's location makes erasing it acceptable. It
+#: is present on the configuration entries, which are refused only where the
+#: board's own host is somewhere else. Writing a board's configuration is the
+#: board host's own housekeeping; a process that was told about the board
+#: over a network has no claim on it, and the host already has a policy.
+#: The value names the side the entry fires on, so ``"remote"`` means
+#: "refused when the transport is not local".
+#:
+#: The setup side of that exception is not argv at all: :func:`ensure_policy`
+#: writes ``policy.yaml`` itself (see :func:`policy_text`), it never runs
+#: ``br config set``. So refusing the argv cannot block claunch's own status
+#: declaration, and a local ``claunch beads config set`` keeps working. The
+#: daemon's second door (``Board._ensure_policy``) skips the backend's
+#: ``ensure`` on a remote transport as well, because a remote backend's
+#: implementation of ``ensure`` is exactly a ``bd config set`` over HTTP.
+BOARD_CALL_POLICY: Tuple[dict, ...] = (
+    {
+        "argv": ("sweep",),
+        "operation": "issues.sweep",
+        "why": "sweep deletes every closed issue on the board; it cannot be "
+               "undone",
+    },
+    {
+        "argv": ("delete",),
+        "operation": "issues.delete",
+        "why": "delete removes an issue and leaves only a tombstone",
+    },
+    {
+        "argv": ("memories", "forget"),
+        "operation": "memories.forget",
+        "why": "forget drops a memory entry irrevocably",
+    },
+    {
+        # Refused on a remote transport only; a local board's own host may
+        # set its configuration (a person runs ``claunch beads config set``
+        # in the repository that owns the board). ``config get``/``list``/
+        # ``schema``/``path`` are reads and stay allowed everywhere --
+        # refusing them would hide from a remote caller the very
+        # configuration this rule is about.
+        "argv": ("config", "set"),
+        "operation": "config.set",
+        "transport": "remote",
+        "why": "the board's configuration belongs to the host that owns the "
+               "board; a process reaching it over the network has no reason "
+               "to write it",
+    },
+    {
+        "argv": ("config", "delete"),
+        "operation": "config.delete",
+        "transport": "remote",
+        "why": "the board's configuration belongs to the host that owns the "
+               "board; a process reaching it over the network has no reason "
+               "to remove from it",
+    },
+    {
+        # ``config edit`` opens the file in ``$EDITOR``; on a remote board
+        # there is no such file to open, and the edit would land wherever
+        # this process's config happens to live.
+        "argv": ("config", "edit"),
+        "operation": "config.edit",
+        "transport": "remote",
+        "why": "a remote board's configuration is not a file this process "
+               "can edit",
+    },
+    {
+        # ``history prune`` deletes the backups ``delete``'s tombstone story
+        # depends on. A ``--keep 0`` leaves nothing to restore from, which is
+        # erasure by another name and is refused everywhere for the same
+        # reason. Narrower prunes (``--older-than``) still erase, so the
+        # whole subcommand is refused: there is no pruning of the record of
+        # what was done that this policy is willing to call safe.
+        "argv": ("history", "prune"),
+        "operation": "history.prune",
+        "why": "prune removes the backups that are the only way back from a "
+               "delete; --keep 0 leaves none",
+    },
+    {
+        # ``history restore`` overwrites the live database from a backup. It
+        # is the read side of the same story and is how a mistaken delete is
+        # undone, so refusing it outright would refuse the recovery this
+        # policy exists to keep available. Refused on a remote transport
+        # only, on the same reasoning as the config entries: replacing a
+        # board's database is the host's own act.
+        "argv": ("history", "restore"),
+        "operation": "history.restore",
+        "transport": "remote",
+        "why": "restoring a backup replaces the board's database; that is "
+               "the board host's own act",
+    },
+    {
+        # ``br doctor`` is DIAGNOSTICS by default -- measured on 0.7.1: a
+        # bare ``br doctor`` and ``br doctor --json`` write nothing and exit
+        # 1 when they find something ("findings present; --repair not
+        # requested"). Only ``--repair``/``--repair-indexes`` (and the
+        # ``undo``/``migrate-schema`` subcommands) write, and ``undo`` is
+        # the way back from a repair. So this is a FLAG rule, like ``sync``:
+        # refusing the subcommand would take away a remote caller's ability
+        # to ask why its board is unhealthy, which is what leads to a bad
+        # write in the first place.
+        "argv": ("doctor",),
+        "operation": "board.repair",
+        "transport": "remote",
+        # ``--fix`` is not listed: it is an alias of ``--repair`` and
+        # :func:`normalized_for_policy` rewrites it before this tuple is
+        # consulted. Listing both would be two places to forget one.
+        "flags": ("--repair", "--repair-indexes"),
+        "subcommands": ("undo", "migrate-schema"),
+        "why": "doctor's repair modes rebuild the board's database from the "
+               "JSONL; a process across a network has no claim on the host's "
+               "recovery",
+    },
+    {
+        # ``sync --import-only`` is what claunch itself runs to rebuild a
+        # board from its tracked JSONL, and refusing it would refuse
+        # :func:`create_board`'s own recovery. ``--rebuild`` is the same
+        # import with the JSONL treated as authoritative -- it removes
+        # database entries the JSONL does not have -- and that is the shape
+        # worth refusing off-host. Refused by FLAG rather than by
+        # subcommand, because the subcommand is legitimate.
+        "argv": ("sync",),
+        "operation": "board.sync-rebuild",
+        "transport": "remote",
+        # ``--apply`` belongs here with them: br's own help calls it "apply a
+        # reviewed reconciliation or migration plan transactionally", and
+        # ``--reconcile-additive`` / ``--migrate-source-repo-path`` are
+        # read-only until it is given. The names are spelled out rather than
+        # matched loosely on purpose -- see ``BR_ALIASES`` for the other
+        # axis of the same problem.
+        "flags": ("--import-only", "--rebuild", "--apply"),
+        "why": "importing the JSONL over a remote board replaces entries the "
+               "host's database has; that rebuild is the host's own act",
+    },
+)
+
+#: Where a refused call was stopped, for the error text. Named in one place
+#: so every refusal says the same thing and a reader (or a test) can match on
+#: it without depending on how the caller phrased the request.
+CALL_POLICY_SITE = "cli_beads.BOARD_CALL_POLICY, at the board call entry point"
+
+
+#: Run-of-the-same-hole protection: br spells one command two ways.
+#:
+#: Three times now a refused command has walked past this policy under a
+#: second spelling -- a leading global flag (``--json delete``), a bundled
+#: short (``-vq delete``), and ``config unset`` for ``config delete``. Each
+#: was found by someone trying it, which is not a way to keep a policy
+#: closed. The first two are closed by normalizing the argv; this is the
+#: third, and the reason it is a table rather than a second name on each
+#: row: a per-row alias is exactly the shape that leaves the next alias out.
+#:
+#: Read from ``br <cmd> --help`` on 0.7.1, which writes an alias as
+#: ``[alias: name]`` or, for a long flag, ``[alias: --name]``. A word alias
+#: is rewritten to its canonical word; a long-flag alias is rewritten to its
+#: canonical flag. Both are applied by :func:`normalized_for_policy` before
+#: any rule is matched, so a rule never has to know an alias exists.
+#:
+#: Not folded into ``BR_GLOBAL_FLAGS``: those are dropped because they carry
+#: no meaning for the policy, while these must be REWRITTEN -- dropping
+#: ``unset`` would turn ``config unset k`` into ``config k``.
+BR_ALIASES = {
+    ("config", "unset"): ("config", "delete"),
+}
+
+#: Single flags br documents as an alias of another flag, rewritten in place.
+BR_FLAG_ALIASES = {
+    "--fix": "--repair",
+}
+
+
+def normalized_for_policy(words: Sequence[str]) -> Tuple[str, ...]:
+    """``words`` with br's global options dropped and its aliases rewritten.
+
+    Three passes, all positional rather than pattern-based:
+
+    - **every** global option is dropped, not only the leading run. This is
+      the eighth form of the same hole and the first one that is about
+      POSITION rather than spelling: br parses its global options on either
+      side of any word, so ``config --json set k v`` runs a ``config set``
+      exactly as ``config set k v`` does. ``call_subcommand`` only strips a
+      leading run, so it left ``('config', '--json', 'set')`` intact, no
+      two-word prefix matched, and the rule never fired. Measured on br
+      0.7.1: ``br config --json set k v`` exits 0 and writes the key.
+    - the leading words are then checked against :data:`BR_ALIASES`, longest
+      first, so a two-word alias is tried before a one-word one;
+    - every remaining word is rewritten through :data:`BR_FLAG_ALIASES`,
+      keeping a ``--flag=value`` tail intact.
+
+    Dropping the options everywhere is safe because the policy matches on
+    SUBCOMMAND words and options are never those. It is also the only
+    reading that survives ``--db``/``--actor`` being value-taking: those are
+    consumed with their value so a path is not mistaken for a word.
+
+    ``--`` still ends the option scan: what follows it is positional to br,
+    and a ``--status`` after it is a value rather than a global.
+    """
+    out = list(call_subcommand(words))
+    # Drop any option that appears AFTER the first word too. ``call_subcommand``
+    # already removed the leading run, so this walks what is left.
+    if out:
+        kept = [out[0]]
+        i = 1
+        while i < len(out):
+            word = out[i]
+            if word == "--":
+                kept.extend(out[i:])
+                break
+            name = word.split("=", 1)[0]
+            if name in BR_GLOBAL_VALUE_FLAGS:
+                i += 1 if "=" in word else 2
+                continue
+            if name in BR_GLOBAL_FLAGS or word in BR_GLOBAL_SHORT_BOOLEANS:
+                i += 1
+                continue
+            if (
+                word.startswith("-") and not word.startswith("--")
+                and len(word) > 1 and set(word[1:]) <= BR_GLOBAL_SHORT_LETTERS
+            ):
+                i += 1
+                continue
+            kept.append(word)
+            i += 1
+        out = kept
+    for alias in sorted(BR_ALIASES, key=len, reverse=True):
+        if tuple(out[: len(alias)]) == alias:
+            rest = out[len(alias):]
+            out = list(BR_ALIASES[alias]) + rest
+            break
+    rewritten = []
+    for word in out:
+        name, sep, value = word.partition("=")
+        if name in BR_FLAG_ALIASES:
+            word = BR_FLAG_ALIASES[name] + sep + value
+        rewritten.append(word)
+    return tuple(rewritten)
+
+
+#: ``br``'s global options -- the ones it accepts BEFORE the subcommand.
+#: Read from ``br --help`` on 0.7.1; the list is spelled out rather than
+#: imported because there is nothing to import it from.
+#:
+#: This is not cosmetic. ``br --json delete <id>`` runs a delete: br parses
+#: global options on either side of the subcommand, and ``plan`` appends the
+#: caller's argv to its own ``br --db <path>`` base without reordering it. A
+#: policy that matched only the first word would therefore let
+#: ``claunch beads --json delete <id>`` through, which is the same shape of
+#: hole as the two vocabularies above -- a rule that looks right and does not
+#: bite on the path callers actually take.
+BR_GLOBAL_FLAGS = (
+    "--db", "--actor", "--json", "--no-daemon", "--no-auto-flush",
+    "--no-auto-import", "--allow-stale", "--lock-timeout", "--no-db",
+    "--verbose", "--quiet", "--no-color", "--help", "--version",
+)
+
+#: The global options above that take a value in the NEXT word. Everything
+#: else is a boolean. Spelled out separately because getting one wrong moves
+#: the policy's reading of the argv by a word: treating ``--json`` as
+#: value-taking would swallow ``delete`` as its value.
+BR_GLOBAL_VALUE_FLAGS = ("--db", "--actor", "--lock-timeout")
+
+#: Short forms of the boolean globals. Any BUNDLE of these is also a global
+#: run of flags in br -- ``-vq``, ``-qvv``, ``-vqv`` all parse and all are
+#: accepted before a subcommand. Measured: ``br -vq delete <id>`` exited 0
+#: and left the issue a ``tombstone`` on a scratch board.
+BR_GLOBAL_SHORT_BOOLEANS = ("-q", "-v", "-h", "-V")
+
+#: The letters a bundled short global may be made of -- ``-vq`` is
+#: ``-v -q``, so a bundle is any word of two or more of these. Kept as a set
+#: rather than checking ``set(word[1:]) == {word[1]}``: that only caught a
+#: flag repeated (``-vv``) and let mixed bundles through, which is how
+#: ``claunch beads -vq delete <id>`` deleted an issue while the policy
+#: reported no reason to refuse it.
+BR_GLOBAL_SHORT_LETTERS = frozenset("qvhV")
+
+
+def call_subcommand(args: Sequence[str]) -> Tuple[str, ...]:
+    """``args`` with its leading global options removed.
+
+    The policy matches on a subcommand, and a subcommand is not always the
+    first word: ``br --json delete x`` and ``br delete x`` are the same
+    command. Both spellings occur -- a person typing ``claunch beads --json
+    delete <id>``, and a later argv normalizer -- so the reading has to
+    start where br starts reading.
+
+    Options are dropped only while they LEAD. Once a word that is not a
+    global option appears, that word is the subcommand and everything from
+    it on is returned untouched: a later ``--json`` belongs to the
+    subcommand and is not this function's business.
+
+    ``--`` ends the options explicitly, as it does everywhere; what follows
+    it is the subcommand.
+    """
+    words = list(args or ())
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word == "--":
+            return tuple(words[i + 1:])
+        # --opt=value carries its value inline, so it consumes one word.
+        name = word.split("=", 1)[0]
+        if name in BR_GLOBAL_VALUE_FLAGS:
+            i += 2 if "=" not in word else 1
+            continue
+        if name in BR_GLOBAL_FLAGS:
+            i += 1
+            continue
+        if word in BR_GLOBAL_SHORT_BOOLEANS:
+            i += 1
+            continue
+        # A bundle of short booleans: ``-vv``, ``-vq``, ``-qvv``, ``-vqv``.
+        # br accepts any run of these letters before a subcommand, so the
+        # test is on the letter SET, not on a repeated letter. The narrower
+        # test (every letter equal to the first) let mixed bundles through
+        # while still dropping ``-vv``, and ``br -vq delete`` deletes.
+        if (
+            word.startswith("-") and not word.startswith("--")
+            and len(word) > 1 and set(word[1:]) <= BR_GLOBAL_SHORT_LETTERS
+        ):
+            i += 1
+            continue
+        break
+    return tuple(words[i:])
+
+
+def call_policy_reason(args: Sequence[str],
+                       transport: str = "local") -> Optional[str]:
+    """Why :data:`BOARD_CALL_POLICY` refuses this argv, or ``None`` to allow it.
+
+    ``args`` is the argv after ``br --db <path> [--actor <who>]`` — the list
+    :func:`plan` composes the invocations from. The comparison is on
+    :func:`call_subcommand`, not on ``args`` directly, so a global option in
+    front of the subcommand cannot walk a refused command past the table.
+    The refusal is raised through :func:`call_policy_refusal`, so the message
+    a caller sees and the message a test matches are the same one.
+
+    ``transport`` is the side the call would be made from, defaulting to
+    ``"local"`` -- the safe default here is the OPPOSITE of the one
+    :func:`_transport_of` enforces for a backend, and the difference is
+    deliberate. A caller that does not know its transport is a shell in a
+    checkout the person is standing in, so ``local`` lets its ``config set``
+    through, exactly as ``claunch beads config set`` has always worked. A
+    backend that does not say is a different case: nothing in this codebase
+    builds a remote backend yet, and the one that will is the one whose
+    omission must fail closed (see ``_transport_of``).
+
+    An entry with no ``transport`` key is refused everywhere. An entry that
+    names one is refused only on that side.
+
+    An entry with a ``flags`` key fires only when one of those options is
+    present after the subcommand. ``("sync",)`` alone would refuse the
+    import claunch itself runs to rebuild a board; ``("sync",)`` plus
+    ``flags: ("--rebuild",)`` refuses the variant that removes entries. A
+    flag is matched as a word or as ``--flag=value``, the two spellings br
+    accepts for one.
+    """
+    words = normalized_for_policy(args)
+    for rule in BOARD_CALL_POLICY:
+        head = rule["argv"]
+        if not head or words[: len(head)] != head:
+            continue
+        side = rule.get("transport")
+        if side is not None and side != transport:
+            continue
+        # ``flags`` and ``subcommands`` are alternatives, not conditions that
+        # must all hold: an entry narrowed by both fires when EITHER shape is
+        # present. ``doctor`` is the case -- ``--repair`` is a flag on the
+        # bare command and ``undo`` is a subcommand of it, and each alone is
+        # the write this entry refuses.
+        narrowed = False
+        rest = words[len(head):]
+        wanted = rule.get("flags")
+        if wanted:
+            names = {w.split("=", 1)[0] for w in rest}
+            if names.intersection(wanted):
+                narrowed = True
+            elif not rule.get("subcommands"):
+                continue
+        subcommands = rule.get("subcommands")
+        if subcommands and not narrowed:
+            # Only the FIRST word after the prefix can be the subcommand of
+            # the command just matched -- but br takes global options there
+            # too (``br doctor --json undo`` runs undo), so the same
+            # normalization the outer match used is applied again to the
+            # rest. Matching anywhere would refuse ``doctor explain undo``,
+            # a read that merely names a subcommand; that is why this is
+            # separate from ``flags``.
+            inner = call_subcommand(rest)
+            if not (inner and inner[0] in subcommands):
+                continue
+        return str(rule["why"])
+    return None
+
+
+def call_policy_operation_reason(operation: str) -> Optional[str]:
+    """Why :data:`BOARD_CALL_POLICY` refuses this tracker operation, or
+    ``None``.
+
+    The other half of the same table, and the half a remote backend needs:
+    a ``bd serve`` caller names what it is about to do (``issues.sweep``),
+    not an argv. :func:`exposed_capabilities` already reads this column to
+    decide what this daemon will advertise; this makes the same column bind
+    the call itself, so "the operation column is required" is a claim code
+    enforces rather than a comment.
+
+    Read by :func:`exposed_capabilities` for the advertisement and available
+    to a backend's guard. It is deliberately written over the same entries:
+    a rule that is refused by argv and advertised as a capability is exactly
+    the inconsistency the two columns exist to prevent.
+    """
+    for rule in BOARD_CALL_POLICY:
+        if rule["operation"] and rule["operation"] == operation:
+            return str(rule["why"])
+    return None
+
+
+def call_policy_refusal(reason: str) -> BeadsError:
+    """The error a refused call raises: what was refused, why, and where.
+
+    All three go in one message on purpose. "Refused" alone leaves the caller
+    guessing whether the board was unreachable, the command misspelled or the
+    policy at fault; the site is there so whoever reads the log can find the
+    one place this decision is made instead of hunting each entry point.
+    """
+    return BeadsError(
+        f"refused by the board call policy: {reason} "
+        f"(stopped at {CALL_POLICY_SITE})"
+    )
+
+
+def check_call_policy(args: Sequence[str],
+                      transport: str = "local") -> None:
+    """Refuse ``args`` in place if :data:`BOARD_CALL_POLICY` names it.
+
+    The shell path's half of the check. It runs before anything is resolved
+    or run, so a refused command forks no ``br`` at all — which is also what
+    makes it measurable: a test can count runner calls and see zero. The
+    shell always passes the default ``local``: it is a person's own checkout.
+    """
+    reason = call_policy_reason(args, transport)
+    if reason is not None:
+        raise call_policy_refusal(reason)
 
 #: What a policy file this module creates opens with, so the reader of a
 #: repository that suddenly carries one knows who wrote it and why.
@@ -1184,6 +1660,7 @@ def run(args: List[str], cwd: Optional[str] = None) -> int:
     if wants_workspace_init(args):
         return init_workspace(list(args), cwd)
     _require_br()
+    check_call_policy(args)
     ref = resolve(cwd)
     if ref is None:
         raise BeadsError(
