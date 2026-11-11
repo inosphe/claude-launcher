@@ -123,8 +123,15 @@ def test_the_session_vm_pane_is_wired_into_the_dashboard_header():
     index = (STATIC / "index.html").read_text(encoding="utf-8")
     pane = (STATIC / "vm-session-pane.js").read_text(encoding="utf-8")
     assert 'id="term-vmbtn"' in index and "static/vm-session-pane.js" in index
-    assert 'btn: "term-vmbtn"' in app and '"packs", "cli", "vm"' in app
-    assert 'kind === "vm"' in app and 'splitKind === "vm"' in app and 'toggleSplitPane("vm")' in app
+    # The pane is one kind among the ones the column and the floating windows
+    # both carry (SPLIT_PANES / FLOAT_PANE_KINDS, claunch-arhf5 replaced the
+    # single `splitKind` with one record per kind).
+    kindlist = re.search(r"const FLOAT_PANE_KINDS = \[(.*?)\];", app, re.S)
+    assert 'btn: "term-vmbtn"' in app
+    assert kindlist and '"vm"' in kindlist.group(1) and '"cli"' in kindlist.group(1)
+    assert re.search(r'if \(kind === "vm"\) \{ globalThis\.VmSessionPane\?\.mount', app)
+    assert re.search(r'if \(kind === "vm"\) globalThis\.VmSessionPane\?\.unmount', app)
+    assert 'toggleSplitPane("vm")' in app
     # the pane is the VM page in session mode: no route of its own, nothing written with innerHTML
     assert "vm?embed=1&session=" in pane and "innerHTML" not in pane and "fetch(" not in pane
 
