@@ -449,25 +449,74 @@ def test_the_workers_own_mesh_is_asked_before_the_wide_pass(tmp_path, monkeypatc
     asyncio.run(run())
 
 
-def test_the_wide_pass_does_not_revive_a_refused_ancestor(tmp_path, monkeypatch):
-    """``tried`` is the set of ancestors the stacked walk already asked and
-    refused. The wide pass must not route back to one of them -- it would
-    undo the refusal it was called after."""
+def test_the_wide_pass_never_picks_a_leader_from_the_workers_own_mesh(
+    tmp_path, monkeypatch
+):
+    """The ``own`` skip, measured on the arrangement that only it decides.
+
+    A child of the worker that is a ``leader`` of the worker's *own* mesh,
+    holding a queue for the worker's repository, is refused by the first
+    pass for the relational reason ("neither a sibling nor a direct
+    ancestor"). The wide pass must not then pick it up: its whole premise is
+    a mesh the worker is **not** a member of, so a leader read in the
+    worker's own roster there would make :attr:`Target.found_in` claim the
+    worker's own mesh -- which its docstring says it never does.
+
+    This is why the test cannot go through a mesh the worker is absent from:
+    ``own`` is the only filter standing between the two answers. Delete
+    ``if mname in own: continue`` and this answer becomes ``owner='kid'``,
+    ``found_in='gds6'``.
+    """
     async def run():
-        mm = await _mesh(tmp_path, {"w1", "mid", "s29"}, [
+        mm = await _mesh(tmp_path, {"w1", "kid"}, [
             ("gds6", "w1", "w1", "worker"),
-            ("gds6", "mid", "mid", "leader"),
-            ("claunch", "s29", "s29", "leader"),
+            ("gds6", "kid", "kid", "leader"),
         ])
-        router = _router(mm, {"mid": [("/claunch", "/repo")],
-                              "s29": [("/claunch", "/repo")]},
-                         monkeypatch, {"/w": "/repo", "/claunch": "/repo"})
-        # the parent is a leader whose run holds a queue; the stacked walk
-        # takes it as the parent, so ask the leader walk directly with it
-        # already tried -- what stacked does on a second hop.
-        owner, holder, why, found_in = router.leader(
-            "w1", ["mid"], "/repo", tried={"mid"})
-        assert owner == "s29" and found_in == "claunch", why
+        router = _router(mm, {"kid": [("/k", "/repo")]}, monkeypatch,
+                         {"/w": "/repo", "/k": "/repo"})
+        # the leader is the worker's child, which is what makes the first
+        # pass refuse it on the relational rule rather than on role or queue
+        router.parents["kid"] = "w1"
+        found = router.independent("/w", "w1")
+        assert found.holder is None and found.owner is None, (
+            found.owner, found.found_in)
+        assert found.found_in == "", found.found_in
+        assert "neither a sibling nor a direct ancestor" in found.why, found.why
+        assert found.undecidable is False, found.why
+
+    asyncio.run(run())
+
+
+def test_the_wide_pass_does_not_revive_an_ancestor_it_already_refused(
+    tmp_path, monkeypatch
+):
+    """The ``tried`` skip, measured where it is the only thing holding.
+
+    ``tried`` is the set of ancestors the stacked walk already asked and
+    refused. The wide pass must not route back to one of them -- it would
+    undo the refusal it was called after.
+
+    The ancestor here must be a leader of a mesh the worker is **not** in.
+    An earlier version of this test put ``mid`` in the worker's own mesh,
+    where ``own`` refused it first: the arrangement read as coverage of
+    ``tried`` while deleting ``tried`` changed nothing (claunch-pxhe3). Only
+    an ancestor outside the worker's meshes reaches the ``tried`` check.
+    """
+    async def run():
+        mm = await _mesh(tmp_path, {"w1", "p1"}, [
+            ("gds6", "w1", "w1", "worker"),
+            ("claunch", "p1", "p1", "leader"),
+        ])
+        router = _router(mm, {"p1": [("/claunch", "/repo")]}, monkeypatch,
+                         {"/w": "/repo", "/claunch": "/repo"})
+        # the ancestor is the worker's parent, so ``stacked`` puts it in
+        # ``tried``; it is a leader elsewhere, so only ``tried`` can refuse it
+        router.parents["w1"] = "p1"
+        found = router.stacked("/w", "w1")
+        assert found.holder is None and found.owner is None, (
+            found.owner, found.found_in)
+        assert found.found_in == "", found.found_in
+        assert found.undecidable is False, found.why
 
     asyncio.run(run())
 
