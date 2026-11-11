@@ -38,6 +38,15 @@ master-only reading ``merge_ready.py`` was cured of.
 
 Exit code 0 = landed, 1 = not yet, 2 = could not tell.
 
+A *local* medium's merge is asked of the local branch the record's base names
+(``origin/master`` -> ``master``), because a local landing never pushes. That
+comparison is one-way, so the record's own base is kept as a second ref and
+asked when the first does not hold the merge: a checkout whose local branch is
+behind the remote (another machine landed the same work, or this clone only
+fetched) has the merge on ``origin/master`` and nothing on ``master``, and
+answering from the local ref alone reported "not here" as "nowhere"
+(claunch-ustcm.2). The verdict names the ref it found the merge on.
+
 ``--landing`` (the v2 run's ``data.landing``) also says *which repository*
 the question is about. When the checkout resolved here is a different one --
 its ``<remote>`` URL is not the record's ``repo``, or the record's ``tip`` is
@@ -557,8 +566,37 @@ def _local_landing_target(repo: Path, record: dict, target: Optional[str]) -> Op
     return branch
 
 
-def _verdict_on_merge(repo: Path, how: str, merge: str, target: Optional[str]) -> int:
-    """Did the merge commit the record names reach the target?
+def _merge_target_candidates(record: dict, target: Optional[str],
+                             explicit: bool) -> List[str]:
+    """The refs to ask about the recorded merge, in the order they are asked.
+
+    The first one is the ref the merge most plausibly landed on; anything
+    after it is a second place the same merge can be, asked only because this
+    checkout holds the ref. The verdict names whichever ref answered, so a
+    reader always sees the evidence it read (claunch-ustcm.2).
+
+    The second place exists because a local landing's comparison is one-way.
+    ``_local_landing_target`` moves the question to the local branch, which is
+    right for the ordinary shape (the worker merged locally and never
+    pushed). The local branch can still be *behind* the remote base -- another
+    machine landed the same work, or this checkout only fetched -- and then
+    the merge is on ``<remote>/<branch>`` while the local branch has never
+    seen it. Answering "not yet" from the local ref alone reports "not here"
+    as "nowhere". So the record's own base is kept as a fallback, and only
+    when the substitution actually happened: a caller's explicit ``--target``
+    is that caller naming the one ref it wants measured.
+    """
+    primary = target or DEFAULT_TARGET
+    refs = [primary]
+    raw = str(record.get("base") or "").strip()
+    if not explicit and raw and raw != primary and raw not in refs:
+        refs.append(raw)
+    return refs
+
+
+def _verdict_on_merge(repo: Path, how: str, merge: str,
+                      refs: List[str]) -> int:
+    """Did the merge commit the record names reach any of ``refs``?
 
     The frozen tip is a *proxy* for the landing: what the round needs to know
     is whether the merge that carried its work in is on the integration
@@ -567,6 +605,11 @@ def _verdict_on_merge(repo: Path, how: str, merge: str, target: Optional[str]) -
     answerable in the one case the proxy cannot answer, a tip a later rebase
     or retip has replaced (gds6-zvwm.3.1, spec 3). A merge this checkout does
     not hold is ``cannot tell`` (2), never "not yet": nothing was measured.
+
+    A ref this checkout lacks is skipped after the first one, with the skip
+    said out loud -- a fallback that was never asked must not read as one that
+    answered "no". The first ref having no such branch stays ``cannot tell``,
+    as it always was: there was nothing of the caller's own naming to measure.
     """
     resolved = _git(repo, "rev-parse", "--verify", "--quiet", f"{merge}^{{commit}}")
     if resolved.returncode != 0 or not resolved.stdout.strip():
@@ -577,18 +620,44 @@ def _verdict_on_merge(repo: Path, how: str, merge: str, target: Optional[str]) -
         )
         return CANNOT_TELL
     sha = resolved.stdout.strip()
-    branch = target or DEFAULT_TARGET
-    if _git(repo, "rev-parse", "--verify", "--quiet", branch).returncode != 0:
+    asked: List[str] = []
+    for i, ref in enumerate(refs):
+        if _git(repo, "rev-parse", "--verify", "--quiet", ref).returncode != 0:
+            if i == 0:
+                print(
+                    f"cannot tell: no branch {ref!r} in {repo} to compare the merge "
+                    f"{sha[:12]} against",
+                    file=sys.stderr,
+                )
+                return CANNOT_TELL
+            print(
+                f"{ref!r} is not a ref in {repo}, so it was not asked whether it "
+                f"holds merge {sha[:12]}",
+                file=sys.stderr,
+            )
+            continue
+        asked.append(ref)
+        if _git(repo, "merge-base", "--is-ancestor", sha, ref).returncode == 0:
+            print(f"landed: {ref} contains merge {sha[:12]}")
+            if i > 0:
+                print(
+                    f"the merge is not on {refs[0]!r}, which this checkout holds, "
+                    f"but on {ref!r} -- {ref!r} is behind and the landing happened "
+                    f"through the ref that has it",
+                    file=sys.stderr,
+                )
+            elif len(refs) > 1:
+                print(
+                    f"also asked {', '.join(refs[1:])}; the merge is on {ref!r}",
+                    file=sys.stderr,
+                )
+            return 0
+    print(f"not yet: {asked[0]} does not contain merge {sha[:12]}")
+    if len(asked) > 1:
         print(
-            f"cannot tell: no branch {branch!r} in {repo} to compare the merge "
-            f"{sha[:12]} against",
+            f"also asked {', '.join(asked[1:])}, which does not contain it either",
             file=sys.stderr,
         )
-        return CANNOT_TELL
-    if _git(repo, "merge-base", "--is-ancestor", sha, branch).returncode == 0:
-        print(f"landed: {branch} contains merge {sha[:12]}")
-        return 0
-    print(f"not yet: {branch} does not contain merge {sha[:12]}")
     return 1
 
 
@@ -761,7 +830,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         file=sys.stderr,
                     )
                     target = local
-            return _verdict_on_merge(repo, how, named_merge, target)
+            refs = _merge_target_candidates(record, target, bool(args.target))
+            return _verdict_on_merge(repo, how, named_merge, refs)
 
     tip_proc = _git(repo, "rev-parse", "HEAD")
     if tip_proc.returncode != 0:
