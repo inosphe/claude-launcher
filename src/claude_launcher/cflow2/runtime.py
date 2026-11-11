@@ -2220,28 +2220,42 @@ def _delegation_verifies(r: Run, rec: Dict[str, Any]) -> List[ir.Node]:
 def brief(r: Run, did: str) -> Dict[str, Any]:
     """What a delegate gets: rendered prompts of the subtree's tasks in order,
     the return schema, the rules, the route plan -- and, for a subtree with
-    control structure, the nested run it drives."""
+    control structure, the nested run it drives.
+
+    A task of the subtree that has already entered reads the definition text
+    it entered under (:func:`_subtree_srcs`, claunch-kivuk): a definition
+    replaced while the delegation is open must not reword a task already under
+    way, which is the rule every other prompt path follows (claunch-f1og0).
+    A task not yet entered reads the definition as it stands now -- the point
+    of the replacement is that it reaches what has not started."""
     rec = r.state["delegations"][did]
     iid = rec["instance"]
     node = r.chart.node(rec["node"])
     env = r.env(iid) if iid in r.inst else r.env(None)
+    srcs = _subtree_srcs(r, iid if iid in r.inst else None)
     tasks = []
     rule_ids: List[str] = []
+    rule_bodies: Dict[str, Dict[str, Any]] = {}
     for n in _subtree(r.chart, node.id):
         if n.type != ir.T_TASK:
             continue
+        src = srcs.get(n.id)
         tasks.append({
             "node": n.id, "label": n.label or None, "title": n.get("title"),
-            "prompt": node_prompt(r, n, env), "done_when": n.get("done_when"),
+            "prompt": node_prompt(r, n, env, src), "done_when": n.get("done_when"),
             "verify": n.get("verify"), "returns": returns_of(n),
             "effects": n.get("effects") or [],
         })
-        for rid in n.get("rules") or []:
+        frozen = _src_rules(src) if src is not None else None
+        for rid in _rule_ids(n, src):
             if rid not in rule_ids:
                 rule_ids.append(rid)
+            if frozen and rid in frozen and rid not in rule_bodies:
+                # the body the task's own prompt was rendered from
+                rule_bodies[rid] = frozen[rid]
     rules = []
     for rid in rule_ids:
-        body = r.chart.rules.get(rid) or {}
+        body = rule_bodies.get(rid) or r.chart.rules.get(rid) or {}
         if not rule_active(body, env):
             continue
         rules.append({"id": rid, "text": body.get("text")})
@@ -7542,6 +7556,27 @@ def rule_active(rule: Dict[str, Any], env: Dict[str, Any]) -> bool:
         return True
 
 
+def _rule_ids(node: ir.Node, src: Optional[Dict[str, Any]]) -> List[str]:
+    """The rule ids a task's prompt was rendered from (claunch-kivuk).
+
+    A definition replacement can add a rule to, or remove one from, a node
+    that is already under way. The *text* of a rule was frozen first
+    (claunch-f1og0), but the *list* is what decides which bodies get appended
+    to the prompt, so it has to come from the same place the text does: when
+    ``src`` carries the ids it entered under, those are the ids -- otherwise
+    the prompt would keep an old rule body while the row beside it listed a
+    rule the prompt never carried, or the other way round. ``when`` stays
+    live (claunch-cetzf.1) because the body carries it and it is re-evaluated
+    on every read.
+
+    Without ``src`` (a task not yet entered, or a state written before
+    ``prompt_src`` existed) the live chart is the only copy and is used."""
+    frozen = (src or {}).get("rules")
+    if isinstance(frozen, list):
+        return [str(rid) for rid in frozen]
+    return list(node.get("rules") or [])
+
+
 def rules_view(r: Run, node: ir.Node, env: Dict[str, Any],
                src: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """The node's rules for a status payload: id, text and, for a
@@ -7549,13 +7584,14 @@ def rules_view(r: Run, node: ir.Node, env: Dict[str, Any],
 
     ``src`` is the definition text the instance entered under
     (:func:`_prompt_src`). The rules a task row shows must be the ones its
-    prompt was rendered from -- reading the live chart here while the prompt
-    came from ``src`` would report a rule text the prompt does not carry
-    (claunch-f1og0). ``when`` is still evaluated against ``env`` now, which
-    is the half that stays live (claunch-cetzf.1)."""
+    prompt was rendered from -- the ids (:func:`_rule_ids`) and the bodies
+    (:func:`_src_rules`) both come from ``src``, so a rule added or removed
+    by a replacement does not appear beside a prompt that lacks it
+    (claunch-f1og0, claunch-kivuk). ``when`` is still evaluated against
+    ``env`` now, which is the half that stays live (claunch-cetzf.1)."""
     bodies = _src_rules(src) if src is not None else None
     out = []
-    for rid in node.get("rules") or []:
+    for rid in _rule_ids(node, src):
         body = (bodies or {}).get(rid) or (r.chart.rules or {}).get(rid) or {}
         entry: Dict[str, Any] = {"id": rid, "text": body.get("text")}
         if body.get("when") is not None:
@@ -7587,7 +7623,7 @@ def node_prompt(r: Run, node: ir.Node, env: Dict[str, Any],
     if src is None:
         return _render_prompt(r, node.get("prompt"), list(node.get("rules") or []),
                               env, r.chart)
-    return _render_prompt(r, src.get("prompt"), list(src.get("rules") or []),
+    return _render_prompt(r, src.get("prompt"), _rule_ids(node, src),
                           env, r.chart, _src_rules(src))
 
 
@@ -7620,13 +7656,19 @@ def _prompt_src(node: ir.Node, chart: ir.Chart) -> Dict[str, Any]:
     read, so an input written during the task still shows up
     (claunch-cetzf.1).
 
-    The rules are frozen as bodies (``id``, ``text``, ``when``), not as ids:
-    a rule's text is appended to the prompt (docs 2.5), so freezing the id
-    alone would leave the text to be read from the live chart and a reworded
+    The rules are frozen as bodies (``id``, ``text``, ``when``), not as ids
+    alone: a rule's text is appended to the prompt (docs 2.5), so freezing the
+    id alone would leave the text to be read from the live chart and a reworded
     rule would still reword a running task. ``when`` is frozen with it and
     evaluated against ``env`` on every read -- that is where liveness lives.
     A rule id the chart does not define is kept with an empty body so a
-    reference does not silently disappear."""
+    reference does not silently disappear.
+
+    The id *list* is frozen too (``rules``), and that is a separate half
+    (claunch-kivuk): a replacement can add a rule to the node or take one
+    away, and a row that listed the live ids beside a prompt rendered from
+    the frozen ones would describe a prompt the task never received.
+    :func:`_rule_ids` reads this list for both the prompt and the row."""
     rules = []
     for rid in node.get("rules") or []:
         body = (chart.rules or {}).get(rid) or {}
@@ -7658,6 +7700,39 @@ def _src_of(r: Run, iid: str) -> Optional[Dict[str, Any]]:
     state written before ``prompt_src`` existed."""
     src = (r.inst.get(iid) or {}).get("prompt_src")
     return src if isinstance(src, dict) else None
+
+
+def _subtree_srcs(r: Run, root_iid: Optional[str]) -> Dict[str, Dict[str, Any]]:
+    """The frozen definition text of the delegated subtree's instances that
+    have already entered, keyed by node id (claunch-kivuk).
+
+    :func:`brief` renders a delegate's task prompts, and a definition replaced
+    while the delegation is open must not reword a task that already entered
+    -- the rule the task row (:func:`_task_prompt`), the ask row
+    (:func:`_describe_ask`) and the choice row (:func:`_frozen_prompt`)
+    already follow (claunch-f1og0). The instance that matters in practice is
+    the delegation root itself: the delegating run enters it before the brief
+    is handed out, so its own ``prompt_src`` is the text it was started with.
+    Deeper instances are walked too -- a subtree re-entered inline after a
+    failed delegation leaves them behind.
+
+    A node with no instance is left out on purpose: a task not yet started
+    reads the definition as it stands now, which is the point of replacing
+    it. When one node has several instances the earliest wins; they entered
+    under the same definition unless a replacement landed between them, and
+    the brief cannot carry two prompts for one task."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if not root_iid or root_iid not in r.inst:
+        return out
+    queue = [root_iid]
+    while queue:
+        iid = queue.pop(0)
+        src = _src_of(r, iid)
+        node_id = r.inst[iid].get("node")
+        if src is not None and node_id and node_id not in out:
+            out[node_id] = src
+        queue.extend(r.children_of(iid))
+    return out
 
 
 def _frozen_prompt(r: Run, iid: str, node: ir.Node, env: Dict[str, Any]) -> str:

@@ -152,6 +152,93 @@ body:
 
 RULED_REWORDED = RULED.replace("RULE-TEXT-ONE", "RULE-TEXT-TWO")
 
+# The *set* of rules a node carries, changed by the replacement: one more rule
+# delivered to `work`, then no rule at all. Freezing the text of a rule is not
+# enough when the list itself moves -- the prompt is rendered from the ids that
+# were frozen at entry, so a row listing the live ids describes a prompt the
+# task never received (claunch-kivuk, found by peer review on `07a315d84`).
+RULED_PLUS_ONE = RULED.replace(
+    "  guard: {text: RULE-TEXT-ONE, when: \"$data.inputs.on == true\", deliver: [work, wrap]}",
+    "  guard: {text: RULE-TEXT-ONE, when: \"$data.inputs.on == true\", deliver: [work, wrap]}\n"
+    "  extra: {text: EXTRA-RULE-TEXT, when: \"$data.inputs.on == true\", deliver: [work]}")
+
+RULED_MINUS_ALL = """
+cflow: 2
+name: defupd
+inputs:
+  on: {type: bool, default: true, set_by: [user]}
+nodes:
+  intake: {prompt: I}
+  work: {prompt: W}
+  wrap: {prompt: X}
+body:
+  seq:
+    - intake
+    - work
+    - wrap
+"""
+
+
+# A flat delegation: `scan` is handed to a subagent, so its prompt reaches a
+# reader only through the delegation brief. The delegating run enters `scan`
+# before the brief is built, so its text is frozen at that moment -- a
+# definition replaced while the delegation is open must not reword it
+# (claunch-kivuk).
+DELEGATED = """
+cflow: 2
+name: defupd
+inputs:
+  on: {type: bool, default: true, set_by: [user]}
+rules:
+  guard: {text: BRIEF-RULE-ONE, when: "$data.inputs.on == true", deliver: [scan]}
+nodes:
+  intake: {prompt: I}
+  scan: {prompt: SCAN-ONE, returns: {ok: {hits: int}}, executor: [subagent, inline]}
+  after: {prompt: X}
+body:
+  seq:
+    - intake
+    - scan
+    - after
+"""
+
+DELEGATED_REWORDED = (DELEGATED.replace("SCAN-ONE", "SCAN-TWO")
+                             .replace("BRIEF-RULE-ONE", "BRIEF-RULE-TWO"))
+
+# A replacement that adds a rule to `scan` instead of rewording the one it has.
+# The brief's `rules` row has to list the rules the delegated task's *prompt*
+# carries, so the added id must not appear beside a frozen prompt
+# (claunch-kivuk).
+DELEGATED_PLUS_ONE = DELEGATED.replace(
+    "  guard: {text: BRIEF-RULE-ONE, when: \"$data.inputs.on == true\", deliver: [scan]}",
+    "  guard: {text: BRIEF-RULE-ONE, when: \"$data.inputs.on == true\", deliver: [scan]}\n"
+    "  extra: {text: BRIEF-EXTRA, when: \"$data.inputs.on == true\", deliver: [scan]}")
+
+
+# A delegation over a `seq` of two tasks. Neither task has an instance of its
+# own in the delegating run -- they exist only in the brief -- so a
+# replacement does reach them: the whole point of updating is that work not
+# yet started reads the new definition (claunch-kivuk).
+DELEGATED_SEQ = """
+cflow: 2
+name: defupd
+nodes:
+  intake: {prompt: I}
+  a: {prompt: A-ONE}
+  b: {prompt: B-ONE}
+  after: {prompt: X}
+body:
+  seq:
+    - intake
+    - {seq: [a, b], executor: [subagent, inline], id: pair}
+    - after
+"""
+
+DELEGATED_SEQ_REWORDED = (DELEGATED_SEQ.replace("A-ONE", "A-TWO")
+                                       .replace("B-ONE", "B-TWO"))
+
+SUBAGENT_CAPS = {"subagent.spawn": True, "mcp.claunch": True}
+
 
 def _write_definition(cwd, text):
     target = cwd / ".claunch" / "workflows" / "v2"
@@ -170,14 +257,14 @@ def _no_session(monkeypatch):
 class R:
     """A live run started from ``BASE``, with the project layer in ``cwd``."""
 
-    def __init__(self, tmp_path, src=BASE):
+    def __init__(self, tmp_path, src=BASE, caps=None):
         self.cwd = tmp_path
         self.cwd_s = str(tmp_path)
         self.scope = "t"
         _write_definition(tmp_path, src)
         self.chart = frontend.compile_text(textwrap.dedent(src))
         self.st = runtime.start(self.chart, cwd=self.cwd_s, scope=self.scope,
-                                caps={}, now=T0)
+                                caps=caps if caps is not None else {}, now=T0)
 
     def kw(self):
         return {"cwd": self.cwd_s, "scope": self.scope, "now": T0}
@@ -197,6 +284,15 @@ class R:
         """The open asks as ``runtime.status`` renders them -- the other path
         that carries a task's prompt."""
         return runtime.status(**self.kw(), tick=False)["asks"]
+
+    def brief(self, delegation=None):
+        """An open delegation's brief as ``runtime.status`` renders it -- the
+        path a delegate reads its prompts through (claunch-kivuk)."""
+        dels = runtime.status(**self.kw(), tick=False)["delegations"]
+        if delegation is None:
+            assert len(dels) == 1, dels
+            return dels[0]["brief"]
+        return [d["brief"] for d in dels if d["id"] == delegation][0]
 
     def do(self, label):
         hit = [t["instance"] for t in self.st["tasks"] if t["label"] == label]
@@ -561,3 +657,110 @@ def test_a_live_input_still_switches_a_frozen_rule_off(tmp_path):
     live = r.tasks_detail()[0]
     assert "RULE-TEXT-ONE" not in live["prompt"]
     assert [x["active"] for x in live["rules"]] == [False]
+
+
+def test_a_rule_added_by_the_update_does_not_reach_a_running_task(tmp_path):
+    """The id *list* is frozen with the bodies, not just their text.
+
+    A replacement can add a rule to a node already under way. The prompt is
+    rendered from the ids frozen at entry, so a row listing the live ids would
+    name a rule the prompt never carried -- the prompt and the row beside it
+    would describe two different tasks. Found by peer review on `07a315d84`
+    (claunch-kivuk), which had frozen the text but still walked the node's
+    current rule list."""
+    r = R(tmp_path, RULED)
+    r.do("intake")                       # `work` is live
+    assert [x["id"] for x in r.tasks_detail()[0]["rules"]] == ["guard"]
+    r.edit(RULED_PLUS_ONE)
+    assert runtime.update_definition(**r.kw(), by="user")["applied"] is True
+    live = r.tasks_detail()[0]
+    assert "EXTRA-RULE-TEXT" not in live["prompt"]
+    assert [x["text"] for x in live["rules"]] == ["RULE-TEXT-ONE"]
+
+
+def test_a_rule_removed_by_the_update_still_reaches_the_row_of_a_running_task(tmp_path):
+    """The other direction: the replacement drops the rule entirely. The task
+    keeps the prompt it was started with, so its row must keep the rule that
+    prompt carries rather than going empty -- an empty row beside a prompt
+    that still says `RULE-TEXT-ONE` is the same disagreement mirrored."""
+    r = R(tmp_path, RULED)
+    r.do("intake")
+    assert [x["text"] for x in r.tasks_detail()[0]["rules"]] == ["RULE-TEXT-ONE"]
+    r.edit(RULED_MINUS_ALL)
+    assert runtime.update_definition(**r.kw(), by="user")["applied"] is True
+    live = r.tasks_detail()[0]
+    assert "RULE-TEXT-ONE" in live["prompt"]
+    assert [x["text"] for x in live["rules"]] == ["RULE-TEXT-ONE"]
+
+
+# -- the delegation brief (claunch-kivuk) ------------------------------------
+
+
+def test_a_delegated_task_entered_before_the_update_keeps_its_prompt(tmp_path):
+    """The brief is the fourth path that renders a task prompt, and it was the
+    one path still reading the live chart (claunch-kivuk).
+
+    `scan` carries `executor: [subagent, ...]`, so the delegating run enters it
+    and hands the subtree out as a brief. Its prompt and its rule body are
+    frozen on the instance at that moment; a replacement while the delegation
+    is open must leave both alone -- otherwise a delegate is told to run a
+    task the engine started under different text (claunch-f1og0's rule, applied
+    to the path that was left out)."""
+    r = R(tmp_path, DELEGATED, caps=SUBAGENT_CAPS)
+    r.do("intake")
+    dl = r.brief()
+    assert "SCAN-ONE" in dl["tasks"][0]["prompt"]
+    assert "BRIEF-RULE-ONE" in dl["tasks"][0]["prompt"]
+    r.edit(DELEGATED_REWORDED)
+    assert runtime.update_definition(**r.kw(), by="user")["applied"] is True
+    after = r.brief()
+    assert "SCAN-ONE" in after["tasks"][0]["prompt"]
+    assert "SCAN-TWO" not in after["tasks"][0]["prompt"]
+    # The rules row must agree with the prompt beside it, the way the task row
+    # already does: a row reporting the new text next to a prompt carrying the
+    # old one is a row nobody can trust.
+    assert [x["text"] for x in after["rules"]] == ["BRIEF-RULE-ONE"]
+
+
+def test_a_delegated_task_not_yet_entered_reads_the_new_prompt(tmp_path):
+    """The other half of the rule, and the reason `brief` must not freeze the
+    whole subtree: a task with no instance has not started, so the replacement
+    is exactly what it should read. Freezing the subtree wholesale would make
+    the update useless for delegated work."""
+    r = R(tmp_path, DELEGATED_SEQ, caps=SUBAGENT_CAPS)
+    r.do("intake")
+    assert [t["prompt"] for t in r.brief()["tasks"]] == ["A-ONE", "B-ONE"]
+    r.edit(DELEGATED_SEQ_REWORDED)
+    assert runtime.update_definition(**r.kw(), by="user")["applied"] is True
+    assert [t["prompt"] for t in r.brief()["tasks"]] == ["A-TWO", "B-TWO"]
+
+
+def test_a_live_input_still_switches_a_frozen_brief_rule_off(tmp_path):
+    """What the brief freezes is the rule *body*, not the decision to apply
+    it. The ``when`` is evaluated against ``env`` on every read, so an input
+    written during the task still turns the rule off -- the half that stays
+    live everywhere else (claunch-cetzf.1)."""
+    r = R(tmp_path, DELEGATED, caps=SUBAGENT_CAPS)
+    r.do("intake")
+    assert "BRIEF-RULE-ONE" in r.brief()["tasks"][0]["prompt"]
+    runtime.set_input("on", False, caller=runtime.CALLER_USER, **r.kw())
+    after = r.brief()
+    assert "BRIEF-RULE-ONE" not in after["tasks"][0]["prompt"]
+    assert after["rules"] == []
+
+
+def test_a_rule_added_by_the_update_does_not_join_a_delegated_brief(tmp_path):
+    """The brief's `rules` row collects ids from the same place each task's
+    prompt was rendered from. When a replacement adds a rule to a delegated
+    task that already entered, the added id must not appear in the row: the
+    prompt beside it was frozen before the rule existed (claunch-kivuk, the
+    brief-side half of the finding on `07a315d84`)."""
+    r = R(tmp_path, DELEGATED, caps=SUBAGENT_CAPS)
+    r.do("intake")
+    assert [x["id"] for x in r.brief()["rules"]] == ["guard"]
+    r.edit(DELEGATED_PLUS_ONE)
+    assert runtime.update_definition(**r.kw(), by="user")["applied"] is True
+    after = r.brief()
+    assert "BRIEF-EXTRA" not in after["tasks"][0]["prompt"]
+    assert [x["id"] for x in after["rules"]] == ["guard"]
+    assert [x["text"] for x in after["rules"]] == ["BRIEF-RULE-ONE"]
