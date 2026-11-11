@@ -79,7 +79,17 @@ import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import (
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 from .. import (
     beads_db, beads_meta, cli_beads, reports as reports_mod, store, workspaces,
@@ -1404,6 +1414,136 @@ async def _run_with_deadline(
     )
 
 
+class BoardBackend(Protocol):
+    """How a :class:`Board` reaches one tracker implementation.
+
+    Phase 1 has exactly one implementation, :class:`LocalBackend`, which
+    forks ``br`` in the board's own directory. The interface exists so a
+    second one -- a ``bd serve`` over HTTP on another host, in a later step
+    of claunch-6hhbz -- can be put in its place without :class:`Board`'s
+    callers learning about it.
+
+    A backend never mixes implementations: whichever one is injected answers
+    every call for that board, so a process reads one tracker's encoding
+    throughout (see the note above ``cli_beads.BINARY``).
+
+    ``board_id`` is what the board is identified by. In phase 1 it is the
+    board's :class:`beads_db.BoardRef` / its local directory, because every
+    board is local; a backend that reaches another host has to be told
+    which board there, and that is the later step's question, not this
+    interface's.
+    """
+
+    async def run(
+        self, argv: List[str], cwd: str
+    ) -> Tuple[int, str, str]:
+        """Run one composed command and answer ``(code, stdout, stderr)``."""
+        ...
+
+    async def exists(self, ref: beads_db.BoardRef) -> bool:
+        """Whether the board's database is there yet."""
+        ...
+
+    async def ensure(self, beads_dir: Path) -> bool:
+        """Declare the board's custom statuses; whether anything was written."""
+        ...
+
+    def available(self) -> bool:
+        """Whether this backend can read the board at all."""
+        ...
+
+    async def capabilities(self) -> Set[str]:
+        """What this backend advertises beyond the base command contract."""
+        ...
+
+
+class LocalBackend:
+    """The ``br`` binary on this machine, run as a subprocess.
+
+    ``runner`` runs a ``br`` argv in a directory and answers ``(code,
+    stdout, stderr)``; the default forks the real binary, tests hand in a
+    fake. ``clock`` is injected so a test can step over the PATH-recheck
+    window instead of reaching into the cache.
+    """
+
+    #: How long a "``br`` is not on PATH" answer is reused before PATH is
+    #: walked again, so installing it mid-run is noticed without a restart.
+    WHICH_MISS_TTL = 30.0
+
+    def __init__(
+        self,
+        runner: Optional[Runner] = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        deadline: float = BR_DEADLINE,
+    ) -> None:
+        self._runner = runner
+        self._clock = clock
+        self._deadline = deadline
+        #: ``br`` was found on PATH (sticky), and when PATH was last walked.
+        self._which_found = False
+        self._which_checked = 0.0
+
+    async def run(self, argv: List[str], cwd: str) -> Tuple[int, str, str]:
+        """Run ``argv`` and answer ``(code, stdout, stderr)``, or raise
+        :class:`cli_beads.BeadsError` once it has run past the deadline --
+        so the caller's board lock is released (claunch-9urxl)."""
+        try:
+            if self._runner is not None:
+                return await asyncio.wait_for(self._runner(argv, cwd), self._deadline)
+            return await _run_with_deadline(argv, cwd, self._deadline)
+        except asyncio.TimeoutError:
+            raise cli_beads.BeadsError(
+                f"br {' '.join(argv[3:])[:80]} did not finish in "
+                f"{self._deadline:.0f}s"
+            ) from None
+
+    async def exists(self, ref: beads_db.BoardRef) -> bool:
+        return ref.exists()
+
+    async def ensure(self, beads_dir: Path) -> bool:
+        return cli_beads.ensure_policy(beads_dir)
+
+    def available(self) -> bool:
+        """Whether ``br`` can be run at all (a fake runner counts).
+
+        Cached, because this is asked on every board view, every session view
+        and every session list, and the detail panel polls one of those every
+        five seconds per open card. ``shutil.which`` stats each PATH entry
+        once per ``PATHEXT`` suffix on Windows, so one answer is dozens of
+        filesystem calls on the event loop. A hit is kept for the life of the
+        daemon; a miss for :data:`WHICH_MISS_TTL` seconds.
+
+        The two halves are deliberately not symmetric. A hit is permanent
+        because the failure mode of caching it is nothing: the binary is
+        there, and if it later starts failing that surfaces as a
+        ``BeadsError`` from the call itself rather than as a board that
+        silently looks absent. A miss is re-walked because a daemon that
+        started before ``br`` was installed has to notice it without a
+        restart.
+        """
+        if self._runner is not None:
+            return True
+        if self._which_found:
+            return True
+        now = self._clock()
+        if now - self._which_checked < self.WHICH_MISS_TTL:
+            return False
+        self._which_checked = now
+        self._which_found = shutil.which(cli_beads.BINARY) is not None
+        return self._which_found
+
+    async def capabilities(self) -> Set[str]:
+        """Nothing advertised beyond the base command contract.
+
+        Local ``br`` has no discovery endpoint, so there is nothing to read.
+        The vocabulary this set will hold is the whitelist step's to define
+        (claunch-6hhbz step 2); until then an empty set means "no extra
+        claims", not "nothing works" -- :meth:`available` answers that.
+        """
+        return set()
+
+
 class Board:
     """One daemon's access to every repository board its sessions live in.
 
@@ -1411,7 +1551,12 @@ class Board:
     stderr)``; the default forks the real binary, tests hand in a fake.
     ``root_for`` resolves a session directory to the repository that owns the
     board (git's common dir, so worktrees share one) and is likewise
-    injectable.
+    injectable. ``backend`` replaces the composed :class:`LocalBackend`
+    outright.
+
+    The board itself owns the caches, the locks, the listing and everything
+    that reads one; the backend owns only how a command is run and whether
+    the tracker is reachable at all.
     """
 
     def __init__(
@@ -1421,9 +1566,11 @@ class Board:
         root_for: Optional[Callable[[str], Optional[Path]]] = None,
         clock: Callable[[], float] = time.monotonic,
         deadline: float = BR_DEADLINE,
+        backend: Optional[BoardBackend] = None,
     ) -> None:
-        self._runner = runner
-        self._deadline = deadline
+        self._backend: BoardBackend = backend or LocalBackend(
+            runner, clock=clock, deadline=deadline
+        )
         self._root_for = root_for or _board_root
         self._clock = clock
         self._roots: Dict[str, Optional[Path]] = {}
@@ -1472,37 +1619,23 @@ class Board:
         #: persist happens to come next -- a restart before that one would
         #: sweep the same ending again (claunch-fh8u1.2).
         self.swept_hooks: List[Callable[[], None]] = []
-        #: ``br`` was found on PATH (sticky), and when PATH was last walked.
-        self._which_found = False
-        self._which_checked = 0.0
         #: Per board directory, how its ``policy.yaml`` looked when the custom
         #: statuses were last made sure of (:meth:`_ensure_policy`).
         self._policy_seen: Dict[str, tuple] = {}
 
     # ---- availability -------------------------------------------------- #
-    #: How long a "``br`` is not on PATH" answer is reused before PATH is
-    #: walked again, so installing it mid-run is noticed without a restart.
-    WHICH_MISS_TTL = 30.0
-
     def available(self) -> bool:
-        """Whether ``br`` can be run at all (a fake runner counts).
+        """Whether this board's backend can be run at all (a fake runner
+        counts).
 
-        Cached, because this is asked on every board view, every session view
-        and every session list, and the detail panel polls one of those every
-        five seconds per open card. ``shutil.which`` stats each PATH entry
-        once per ``PATHEXT`` suffix on Windows, so one answer is dozens of
-        filesystem calls on the event loop. A hit is kept for the life of the
-        daemon; a miss for :data:`WHICH_MISS_TTL` seconds.
+        The caching and the PATH walk are the backend's business now
+        (:meth:`LocalBackend.available`); this answers for every one of the
+        call sites that ask a board whether the tracker is there, and keeps
+        its no-argument signature because several of them do not have a
+        board to name -- ``session_view`` starts from ``"root": None`` and
+        ``winddown`` asks before it has resolved one.
         """
-        if self._runner is not None:
-            return True
-        if self._which_found:
-            return True
-        if time.monotonic() - self._which_checked < self.WHICH_MISS_TTL:
-            return False
-        self._which_checked = time.monotonic()
-        self._which_found = shutil.which(cli_beads.BINARY) is not None
-        return self._which_found
+        return self._backend.available()
 
     async def root_for(self, cwd: str) -> Optional[Path]:
         """The repository root owning ``cwd``'s board, or ``None``."""
@@ -1579,18 +1712,11 @@ class Board:
 
     # ---- running br ----------------------------------------------------- #
     async def _run(self, argv: List[str], cwd: str) -> Tuple[int, str, str]:
-        """Run ``argv`` and answer ``(code, stdout, stderr)``, or raise
-        :class:`cli_beads.BeadsError` once it has run past the deadline --
-        so the caller's board lock is released (claunch-9urxl)."""
-        try:
-            if self._runner is not None:
-                return await asyncio.wait_for(self._runner(argv, cwd), self._deadline)
-            return await _run_with_deadline(argv, cwd, self._deadline)
-        except asyncio.TimeoutError:
-            raise cli_beads.BeadsError(
-                f"br {' '.join(argv[3:])[:80]} did not finish in "
-                f"{self._deadline:.0f}s"
-            ) from None
+        """Run ``argv`` through the backend and answer ``(code, stdout,
+        stderr)``, or raise :class:`cli_beads.BeadsError` once it has run
+        past the deadline -- so the caller's board lock is released
+        (claunch-9urxl)."""
+        return await self._backend.run(argv, cwd)
 
     async def create_board(self, ref: beads_db.BoardRef) -> None:
         """Bring ``ref``'s database into being — the daemon's side of
@@ -1646,14 +1772,21 @@ class Board:
         self.invalidate(root)
         return result
 
-    def _ensure_policy(self, beads_dir: Path) -> None:
+    async def _ensure_policy(self, beads_dir: Path) -> None:
         """Make sure ``beads_dir``'s policy declares the custom statuses.
 
-        :func:`cli_beads.ensure_policy`, looked at again only when the file or
+        :meth:`BoardBackend.ensure`, looked at again only when the file or
         the directory changed since the last look -- every ``br`` call comes
         through here and the dashboard makes one every two seconds. A write
         that fails is logged, not raised: the call it sits in front of still
         runs, and a status filter it breaks answers with ``br``'s own words.
+
+        The "look before writing" stamp stays here rather than moving with
+        the backend: what it costs is a ``stat`` in this process, and moving
+        it behind the backend would make every ``br`` pay a round trip just
+        to learn the file is unchanged. What moves is the write itself, so a
+        backend that declares statuses some other way (``bd config set
+        status.custom``) answers the same call.
         """
         target = beads_dir / cli_beads.POLICY_NAME
 
@@ -1668,7 +1801,7 @@ class Board:
         if self._policy_seen.get(key) == now:
             return
         try:
-            cli_beads.ensure_policy(beads_dir)
+            await self._backend.ensure(beads_dir)
         except OSError as exc:
             log.warning("beads: could not declare statuses in %s: %s", target, exc)
         self._policy_seen[key] = stamp()
@@ -1703,8 +1836,8 @@ class Board:
         assert ref is not None  # root is not None here; ref_for only nulls on that
         beads_dir = Path(ref.root) / cli_beads.BEADS_DIR
         key = str(root)
-        if args and _reads_only(args) and ref.exists():
-            self._ensure_policy(beads_dir)
+        if args and _reads_only(args) and await self._backend.exists(ref):
+            await self._ensure_policy(beads_dir)
             out = await self._run_planned(ref, root, args, actor)
         else:
             lock = self._locks.setdefault(key, asyncio.Lock())
@@ -1713,13 +1846,13 @@ class Board:
                 # creating the board is a step of its own, and two callers
                 # that each read "missing" outside the lock would both run it.
                 if (
-                    not ref.exists()
+                    not await self._backend.exists(ref)
                     and not (beads_dir / cli_beads.JSONL_NAME).is_file()
                     and cli_beads.autocreatable(ref)
                     and args[:1] != ["init"]
                 ):
                     await self.create_board(ref)
-                self._ensure_policy(beads_dir)
+                await self._ensure_policy(beads_dir)
                 out = await self._run_planned(ref, root, args, actor)
         if args and not _reads_only(args):
             self.invalidate(root)
