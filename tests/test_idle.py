@@ -62,6 +62,32 @@ def test_resize_counts_as_activity():
     assert t.idle_for(6.0) == 0.0
 
 
+def test_held_resize_and_repaint_keep_the_idle_baseline():
+    # claunch-kv2gm: a viewer's resize of an idle session, then its repaint.
+    t = IdleTracker()
+    t.sample(make([1, 2, 3]), 0.0)
+    t.sample(make([1, 2, 3]), 5.0)
+    t.hold(9.0)
+    t.sample(make([4, 5]), 6.0)            # row count changed
+    t.sample(make([6, 7]), 6.4)            # the repaint
+    assert t.idle_for(7.0) == 7.0
+    assert t.last_change_at(0) == 0.0
+    assert t.moved_rows(7.0) == 0
+    t.sample(make([6, 7]), 10.0)           # past the hold, same screen
+    assert t.idle_for(10.0) == 10.0
+    t.sample(make([8, 7]), 11.0)           # real new content
+    assert t.idle_for(11.0) == 0.0
+
+
+def test_hold_only_extends():
+    t = IdleTracker()
+    t.sample(make([1]), 0.0)
+    t.hold(9.0)
+    t.hold(4.0)
+    t.sample(make([2]), 8.0)
+    assert t.idle_for(8.0) == 8.0
+
+
 # ---- moved_rows: how much the screen moved in the last minute ------------
 
 

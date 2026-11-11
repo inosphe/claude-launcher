@@ -28,6 +28,11 @@ MOVED_WINDOW = 60.0
 #: animated, and dropping them would rank the busiest screen as the quietest.
 ANIMATION_ROWS = 3
 
+#: Seconds after a viewer's resize during which screen changes are taken as
+#: the program's repaint, not as work (see :meth:`IdleTracker.hold`). A TUI
+#: answers SIGWINCH within a frame or two; the margin covers a loaded host.
+RESIZE_REPAINT_GRACE = 3.0
+
 
 class IdleTracker:
     """Feed periodic ``line_hashes`` samples; ask when content last changed.
@@ -54,6 +59,8 @@ class IdleTracker:
         #: caller can ask how MUCH the screen moved lately, not only when it
         #: last did.
         self._moved: Deque[Tuple[float, int]] = deque()
+        #: Monotonic time up to which samples only re-baseline (:meth:`hold`).
+        self._hold_until: Optional[float] = None
 
     def _animated_rows(self) -> Set[int]:
         counts: dict = {}
@@ -62,8 +69,28 @@ class IdleTracker:
                 counts[row] = counts.get(row, 0) + 1
         return {row for row, n in counts.items() if n >= self._flap_threshold}
 
+    def hold(self, until: float) -> None:
+        """Take samples up to ``until`` as the new baseline, not as activity.
+
+        For a resize a viewer caused while the session was idle
+        (claunch-kv2gm): the grid changes shape and the program repaints, and
+        neither is the session doing anything. Held samples replace the
+        reference hashes and the flap history, and leave
+        :meth:`last_meaningful_change`, :meth:`last_change_at` and
+        :meth:`moved_rows` where they were. The first sample after ``until``
+        is compared against the last held one as usual.
+        """
+        if self._hold_until is None or until > self._hold_until:
+            self._hold_until = until
+
     def sample(self, hashes: Tuple[int, ...], now: float) -> None:
         """Record one screen sample taken at time ``now`` (monotonic seconds)."""
+        if self._hold_until is not None and now > self._hold_until:
+            self._hold_until = None
+        if self._hold_until is not None and self._prev is not None:
+            self._changes.clear()
+            self._prev = hashes
+            return
         if self._prev is None:
             # First observation: everything is new content.
             self._prev = hashes
