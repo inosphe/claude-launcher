@@ -385,19 +385,58 @@ BR_FLAG_ALIASES = {
 
 
 def normalized_for_policy(words: Sequence[str]) -> Tuple[str, ...]:
-    """``words`` with br's aliases rewritten to the spelling the table uses.
+    """``words`` with br's global options dropped and its aliases rewritten.
 
-    Two passes, both positional rather than pattern-based:
+    Three passes, all positional rather than pattern-based:
 
-    - the leading words are checked against :data:`BR_ALIASES`, longest
+    - **every** global option is dropped, not only the leading run. This is
+      the eighth form of the same hole and the first one that is about
+      POSITION rather than spelling: br parses its global options on either
+      side of any word, so ``config --json set k v`` runs a ``config set``
+      exactly as ``config set k v`` does. ``call_subcommand`` only strips a
+      leading run, so it left ``('config', '--json', 'set')`` intact, no
+      two-word prefix matched, and the rule never fired. Measured on br
+      0.7.1: ``br config --json set k v`` exits 0 and writes the key.
+    - the leading words are then checked against :data:`BR_ALIASES`, longest
       first, so a two-word alias is tried before a one-word one;
-    - every later word is rewritten through :data:`BR_FLAG_ALIASES`, keeping
-      a ``--flag=value`` tail intact.
+    - every remaining word is rewritten through :data:`BR_FLAG_ALIASES`,
+      keeping a ``--flag=value`` tail intact.
 
-    ``call_subcommand`` is applied FIRST, so a global option in front cannot
-    hide the alias behind it.
+    Dropping the options everywhere is safe because the policy matches on
+    SUBCOMMAND words and options are never those. It is also the only
+    reading that survives ``--db``/``--actor`` being value-taking: those are
+    consumed with their value so a path is not mistaken for a word.
+
+    ``--`` still ends the option scan: what follows it is positional to br,
+    and a ``--status`` after it is a value rather than a global.
     """
     out = list(call_subcommand(words))
+    # Drop any option that appears AFTER the first word too. ``call_subcommand``
+    # already removed the leading run, so this walks what is left.
+    if out:
+        kept = [out[0]]
+        i = 1
+        while i < len(out):
+            word = out[i]
+            if word == "--":
+                kept.extend(out[i:])
+                break
+            name = word.split("=", 1)[0]
+            if name in BR_GLOBAL_VALUE_FLAGS:
+                i += 1 if "=" in word else 2
+                continue
+            if name in BR_GLOBAL_FLAGS or word in BR_GLOBAL_SHORT_BOOLEANS:
+                i += 1
+                continue
+            if (
+                word.startswith("-") and not word.startswith("--")
+                and len(word) > 1 and set(word[1:]) <= BR_GLOBAL_SHORT_LETTERS
+            ):
+                i += 1
+                continue
+            kept.append(word)
+            i += 1
+        out = kept
     for alias in sorted(BR_ALIASES, key=len, reverse=True):
         if tuple(out[: len(alias)]) == alias:
             rest = out[len(alias):]

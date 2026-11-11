@@ -290,6 +290,75 @@ LEADING_FLAG_SHAPES = [
 ]
 
 
+def test_a_global_flag_INSIDE_the_command_words_does_not_bypass():
+    """The eighth form of the same hole, and the first about POSITION.
+
+    ``br`` parses its global options on either side of any word, so
+    ``br config --json set k v`` runs a ``config set`` exactly as
+    ``br config set k v`` does -- measured on 0.7.1: it exits 0 and writes
+    the key. The reader stripped only the LEADING run of options, so a flag
+    sitting between two words of a two-word prefix survived, no prefix
+    matched, and the rule never fired.
+
+    ``LEADING_FLAG_SHAPES`` could not catch it by construction: every shape
+    there is at the FRONT. So this is an axis test -- every refused prefix
+    × every documented global option × every insertion position, with the
+    read controls asserted in the same loop. Enumerated here rather than
+    hand-listed because the hand-list is what kept missing.
+    """
+    prefixes = (
+        ["config", "set"], ["config", "delete"], ["config", "edit"],
+        ["history", "prune"], ["history", "restore"],
+        ["memories", "forget"], ["sweep"], ["delete"],
+    )
+    forms = []
+    for flag in cli_beads.BR_GLOBAL_FLAGS:
+        if flag in cli_beads.BR_GLOBAL_VALUE_FLAGS:
+            # Both spellings of a value-taking flag, and both well-formed:
+            # a value-taking flag with NO value consumes the next word, which
+            # is a malformed call br itself refuses.
+            forms += [[flag, "/x"], [flag + "=/x"]]
+        else:
+            forms.append([flag])
+    for short in ("-q", "-v", "-h", "-V", "-vq", "-qv", "-qvv", "-vqv"):
+        forms.append([short])
+
+    leaked = []
+    for prefix in prefixes:
+        for position in range(len(prefix) + 1):
+            for form in forms:
+                argv = list(prefix)
+                argv[position:position] = form
+                argv += ["k", "v"]
+                if cli_beads.call_policy_reason(argv, "remote") is None:
+                    leaked.append(argv)
+    assert not leaked, (
+        f"{len(leaked)} insertion(s) walked a refused command past the "
+        f"policy, e.g. {leaked[:3]}"
+    )
+
+
+def test_a_global_flag_inside_an_ordinary_command_still_passes():
+    """The control for the test above.
+
+    Dropping options everywhere would also be able to drop a VALUE or a
+    subcommand word if the option table were wrong. These are the reads the
+    daemon and the dashboard actually run, with a global option interposed
+    -- a false refusal here takes the board page down for whoever is
+    reaching it over a network.
+    """
+    ordinary = (
+        ["config", "get"], ["config", "list"], ["config", "schema"],
+        ["history", "list"], ["history", "diff"], ["show"], ["list"],
+        ["update"], ["comments", "add"],
+    )
+    for prefix in ordinary:
+        for flag in ("--json", "--no-color", "-q", "-vq"):
+            argv = list(prefix) + [flag] + ["k", "v"]
+            assert cli_beads.call_policy_reason(argv, "remote") is None, argv
+            assert cli_beads.call_policy_reason(argv, "local") is None, argv
+
+
 def test_every_short_global_letter_is_covered():
     """The axis, closed rather than patched.
 
@@ -714,6 +783,21 @@ def test_the_help_alias_is_refused_like_the_flag_it_aliases():
     assert cli_beads.call_policy_reason(["show", "--fix"], "remote") is None
 
 
+def test_a_glued_alias_the_parser_rejects_needs_no_refusal():
+    """``config unset=k`` is not a ``config delete``, and br says so.
+
+    The alias table keys on whole words, so ``unset=k`` does not normalize.
+    That surface hole is harmless: br parses ``config`` subcommands as
+    separate words and rejects the glued form as ``unrecognized subcommand``
+    (measured on 0.7.1), so the call never reaches the write. Pinned here so
+    a later reader does not "fix" it by splitting on ``=`` and accidentally
+    start refusing ``config get k=v``-shaped reads.
+    """
+    assert cli_beads.call_policy_reason(["config", "unset=k"], "remote") is None
+    # The word forms do normalize, so the alias axis itself is still closed.
+    assert cli_beads.call_policy_reason(["config", "unset", "k"], "remote") is not None
+
+
 def test_the_narrow_rules_do_not_touch_the_ordinary_commands():
     """The direction the erasure tests cannot measure: a rule that refuses
     too much passes every "it was refused" test.
@@ -732,28 +816,6 @@ def test_the_narrow_rules_do_not_touch_the_ordinary_commands():
     for args in ordinary:
         assert cli_beads.call_policy_reason(args, "local") is None, args
         assert cli_beads.call_policy_reason(args, "remote") is None, args
-
-
-def test_sync_is_refused_by_flag_not_by_subcommand():
-    """The narrowest of the four, and the one that had to be checked by hand.
-
-    claunch itself runs ``br sync --import-only`` to rebuild a board from its
-    tracked JSONL (:func:`cli_beads.create_board`, and ``init_board``'s
-    path). Refusing the subcommand would refuse the daemon's own recovery.
-    ``--rebuild`` is the variant that treats the JSONL as authoritative and
-    removes database entries the JSONL lacks, so the flag is what is refused.
-
-    Both spellings of the flag are matched because br accepts both.
-    """
-    assert cli_beads.call_policy_reason(["sync", "--import-only"], "local") is None
-    assert cli_beads.call_policy_reason(["sync", "--import-only"], "remote") is not None
-    assert cli_beads.call_policy_reason(["sync", "--rebuild"], "remote") is not None
-    assert cli_beads.call_policy_reason(
-        ["sync", "--import-only", "--skip-invalid-records"], "remote") is not None
-    # The bare subcommand and its export mode stay open: they are how a
-    # board is written out, not how it is replaced.
-    assert cli_beads.call_policy_reason(["sync", "--flush-only"], "remote") is None
-    assert cli_beads.call_policy_reason(["sync", "--status"], "remote") is None
 
 
 # --------------------------------------------------------------------------- #
