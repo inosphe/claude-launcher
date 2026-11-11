@@ -44,6 +44,17 @@ class Driver:
         self.refresh()
         return self.st
 
+    def tick(self, now):
+        """Advance the run's clock to ``now`` and apply what is due there.
+
+        ``probe_runner`` is left out on purpose: only time-based moves (a
+        ``timeout`` node's deadline) fire, which is what these tests measure.
+        """
+        self.kw["now"] = now
+        self.st = runtime.wait_tick(cwd=self.cwd, scope=self.kw["scope"], now=now)
+        self.refresh()
+        return self.st
+
     def choose(self, label, option, issue=None, caller="agent"):
         iid = self.find("choices", label, issue)
         self.st = runtime.select(iid, option, "test evidence", caller=caller, **self.kw)
@@ -154,6 +165,54 @@ def test_user_gate_and_group_join_hold_shutdown(d):
     assert not [t for t in d.refresh()["tasks"] if t["label"] == "summary"]
     with pytest.raises(runtime.FlowError, match="joining"):
         d.fork("job-B")
+    d.choose("issue-action", "complete", "job-A")
+    d.report("review-result", "job-A")
+    d.report("closed", "job-A")
+    assert d.find("tasks", "summary")
+
+
+def test_stop_intake_gate_continues_after_five_minutes_unanswered(d):
+    """The intake-stop gate has a 300s window (claunch-o059g): unanswered it
+    takes the `continue` path -- a new intake round -- instead of holding the
+    run on a person who left the terminal."""
+    d.fork("job-A")
+    d.report("register", "job-A")
+    d.report("coordinate", value={"stop_request": "user asked to stop"})
+    opened = [c for c in d.refresh()["choices"] if c["label"] == "stop-intake"]
+    assert len(opened) == 1
+    # the window is the enclosing timeout node's, not the gate's own routing
+    # timeout (that one is the responder groups' deadline)
+    assert opened[0].get("gate", {}).get("timeout") is None
+    assert d.refresh()["waits"] == []
+    # 299s later the question still stands
+    d.tick(1000 + 299)
+    assert [c["label"] for c in d.st["choices"] if c["label"] == "stop-intake"] == ["stop-intake"]
+    # at the deadline the gate closes with no pick and the loop takes another
+    # round: the coordinate task is active again, nothing drained
+    d.tick(1000 + 300)
+    assert not [c for c in d.st["choices"] if c["label"] == "stop-intake"]
+    assert [t["label"] for t in d.st["tasks"]].count("coordinate") == 1
+    assert not [t for t in d.st["tasks"] if t["label"] in ("summary", "final-check")]
+    # the next round reaches the gate again -- one expiry does not drain it
+    d.report("coordinate", value={"stop_request": "still asking"})
+    assert [c["label"] for c in d.refresh()["choices"] if c["label"] == "stop-intake"] == [
+        "stop-intake"]
+
+
+def test_stop_intake_gate_answered_inside_the_window_still_drains(d):
+    """A person who answers within the 300s window keeps the old behaviour:
+    `drain` leaves the loop for the settlement, and the expired default never
+    runs."""
+    d.fork("job-A")
+    d.report("register", "job-A")
+    d.report("coordinate", value={"stop_request": "user asked to stop"})
+    d.tick(1000 + 60)
+    d.choose("stop-intake", "drain", caller="user")
+    d.tick(1000 + 400)  # past the deadline: nothing of the gate is left to fire
+    assert not [c for c in d.st["choices"] if c["label"] == "stop-intake"]
+    # the loop was left for the settlement: no intake round is running and the
+    # job member has not joined yet, so `summary` is still ahead
+    assert not [t for t in d.st["tasks"] if t["label"] == "coordinate"]
     d.choose("issue-action", "complete", "job-A")
     d.report("review-result", "job-A")
     d.report("closed", "job-A")
