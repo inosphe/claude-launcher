@@ -771,6 +771,10 @@ def _new_instance(r: Run, node: ir.Node, parent: Optional[str], role: str,
     r.inst[iid] = {
         "id": iid, "node": node_id, "parent": parent, "role": role,
         "env": base, "frame": {}, "await": None,
+        # The definition text this instance entered under: a later
+        # definition update must not rewrite the prompt of a task already
+        # under way (claunch-f1og0, :func:`_prompt_src`).
+        "prompt_src": _prompt_src(node),
         "entered": store_mod.utcnow(), "entered_at": r.now,
     }
     key = node_key(node)
@@ -6950,7 +6954,9 @@ def describe(r: Run) -> Dict[str, Any]:
                 (avail if ok else unavail).append(entry if ok else {**entry, "when": opt.get("guard")})
             choices.append({
                 "instance": iid, "node": node.id, "label": shown_label(r.chart, node),
-                "prompt": render(node.get("prompt"), env),
+                # an entered choice keeps the text it was entered under, the
+                # same rule the task row follows (claunch-f1og0)
+                "prompt": _frozen_prompt(r, iid, node, env),
                 "chooser": ir.chooser_name(node),
                 "choosers": sorted(ir.chooser_set(node)),
                 "require_reason": bool(node.get("require_reason")),
@@ -7547,16 +7553,34 @@ def rules_view(r: Run, node: ir.Node, env: Dict[str, Any]) -> List[Dict[str, Any
     return out
 
 
-def node_prompt(r: Run, node: ir.Node, env: Dict[str, Any]) -> str:
+def node_prompt(r: Run, node: ir.Node, env: Dict[str, Any],
+                src: Optional[Dict[str, Any]] = None) -> str:
     """The task's rendered prompt with the conditional rules that hold under
     ``env`` appended under the rules header. Unconditional rules were baked
     in at compile time (frontend); conditional ones are decided here, on
     every read, so a changed input shows up in the next status, brief and
-    reminder (claunch-cetzf.1)."""
-    text = render(node.get("prompt"), env)
+    reminder (claunch-cetzf.1).
+
+    ``src`` is the definition text this instance entered under
+    (:func:`_prompt_src`): a live run's definition can be replaced, and a task
+    already under way must keep reading the prompt it was started with
+    (claunch-f1og0). What stays live is ``env`` -- an input written during the
+    task still changes what the resumed read renders, which is what cetzf.1
+    asks for. Without ``src`` (a call site that has no instance, or a state
+    written before this key existed) the chart's current text is used."""
+    if src is None:
+        return _render_prompt(r, node.get("prompt"), list(node.get("rules") or []),
+                              env, r.chart)
+    return _render_prompt(r, src.get("prompt"), list(src.get("rules") or []),
+                          env, r.chart)
+
+
+def _render_prompt(r: Run, prompt: Any, rule_ids: List[str],
+                   env: Dict[str, Any], chart: ir.Chart) -> str:
+    text = render(prompt, env)
     extra = []
-    for rid in node.get("rules") or []:
-        body = (r.chart.rules or {}).get(rid) or {}
+    for rid in rule_ids:
+        body = (chart.rules or {}).get(rid) or {}
         if body.get("when") is not None and rule_active(body, env):
             extra.append(str(body.get("text") or "").strip())
     extra = [t for t in extra if t]
@@ -7568,12 +7592,43 @@ def node_prompt(r: Run, node: ir.Node, env: Dict[str, Any]) -> str:
             + "\n".join(extra) + "\n")
 
 
+def _prompt_src(node: ir.Node) -> Dict[str, Any]:
+    """The definition text an instance is entered under, stored on the instance.
+
+    A run's chart can be replaced while it is live (:func:`update_definition`),
+    and the task already under way keeps the prompt it was started with
+    (claunch-f1og0) -- the user's own constraint was that prompt changes need
+    not be carried back. Freezing the *definition text* rather than the
+    rendered string keeps the other rule intact: ``env`` is rendered on every
+    read, so an input written during the task still shows up
+    (claunch-cetzf.1)."""
+    return {"prompt": node.get("prompt"), "rules": list(node.get("rules") or [])}
+
+
 def _task_prompt(r: Run, iid: str, node: ir.Node, env: Dict[str, Any]) -> str:
     """The task's rendered prompt (:func:`node_prompt`), plus the engine's
-    note when this visit is a re-ask (:func:`_ask_reframe`)."""
-    text = node_prompt(r, node, env)
+    note when this visit is a re-ask (:func:`_ask_note`)."""
+    text = node_prompt(r, node, env, _src_of(r, iid))
     retry = (r.inst.get(iid) or {}).get("frame", {}).get("ask_retry")
     return text + "\n\n" + _retry_note(retry) if retry else text
+
+
+def _src_of(r: Run, iid: str) -> Optional[Dict[str, Any]]:
+    """The definition text instance ``iid`` entered under, or ``None`` for a
+    state written before ``prompt_src`` existed."""
+    src = (r.inst.get(iid) or {}).get("prompt_src")
+    return src if isinstance(src, dict) else None
+
+
+def _frozen_prompt(r: Run, iid: str, node: ir.Node, env: Dict[str, Any]) -> str:
+    """A choice row's text under the definition the instance entered with.
+
+    The choice row never carried rules (unlike a task row), so this renders
+    the prompt alone -- but from the frozen source, so a live definition
+    replacement does not reword a choice a person is looking at
+    (claunch-f1og0)."""
+    src = _src_of(r, iid)
+    return render(src.get("prompt") if src else node.get("prompt"), env)
 
 
 def _retry_note(retry: Dict[str, Any]) -> str:
@@ -8288,10 +8343,16 @@ def _ask_how(iid: str, rec: Dict[str, Any]) -> str:
 
 def _describe_ask(r: Run, iid: str, node: ir.Node, rec: Dict[str, Any],
                   env: Dict[str, Any]) -> Dict[str, Any]:
+    # The ask belongs to a task already under way, so its prompt comes from
+    # the instance's frozen definition text (``_prompt_src``): a definition
+    # replacement must not reword the question a person is being asked
+    # (claunch-f1og0). The retry note stays out -- it is the task row's, not
+    # the question's.
     return {
         "instance": iid, "node": node.id, "label": shown_label(r.chart, node),
         "title": node.get("title"), "ask": rec["id"], "kind": rec.get("kind"),
-        "prompt": rec.get("prompt"), "task_prompt": node_prompt(r, node, env),
+        "prompt": rec.get("prompt"),
+        "task_prompt": node_prompt(r, node, env, _src_of(r, iid)),
         "options": [{"name": o["name"], "description": o.get("description") or ""}
                     for o in _ask_choices(rec)],
         "resolution": rec.get("resolution"), "urgent": bool(rec.get("urgent")),

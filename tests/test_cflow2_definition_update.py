@@ -62,6 +62,23 @@ body:
     - wrap
 """
 
+# Every prompt rewritten, ids and structure untouched. A task already under
+# way must keep the text it was started with; the one entered after the
+# replacement reads the new text (claunch-f1og0).
+REWORDED = """
+cflow: 2
+name: defupd
+nodes:
+  intake: {prompt: I2}
+  work: {prompt: W2}
+  wrap: {prompt: X2}
+body:
+  seq:
+    - intake
+    - work
+    - wrap
+"""
+
 # `work` renamed `labour`: its node id changes, so the live frame has no seat.
 RENAMED = """
 cflow: 2
@@ -74,6 +91,39 @@ body:
   seq:
     - intake
     - labour
+    - wrap
+"""
+
+
+# `work` asks and therefore never shows in ``status["tasks"]`` -- its prompt
+# reaches the reader only through the ask row, the second path `_describe_ask`
+# renders (claunch-f1og0).
+GATED = """
+cflow: 2
+name: defupd
+nodes:
+  intake: {prompt: I}
+  work: {prompt: W, ask: {prompt: "ask G?"}}
+  wrap: {prompt: X}
+body:
+  seq:
+    - intake
+    - work
+    - wrap
+"""
+
+# The same shape with every piece of text rewritten, asking task included.
+GATED_REWORDED = """
+cflow: 2
+name: defupd
+nodes:
+  intake: {prompt: I2}
+  work: {prompt: W2, ask: {prompt: "ask G2?"}}
+  wrap: {prompt: X2}
+body:
+  seq:
+    - intake
+    - work
     - wrap
 """
 
@@ -112,6 +162,16 @@ class R:
 
     def tasks(self):
         return [t["label"] for t in self.st.get("tasks", [])]
+
+    def tasks_detail(self):
+        """The live tasks as ``runtime.status`` renders them now -- the path
+        the driver and the dashboard actually read a prompt through."""
+        return runtime.status(**self.kw(), tick=False)["tasks"]
+
+    def asks_detail(self):
+        """The open asks as ``runtime.status`` renders them -- the other path
+        that carries a task's prompt."""
+        return runtime.status(**self.kw(), tick=False)["asks"]
 
     def do(self, label):
         hit = [t["instance"] for t in self.st["tasks"] if t["label"] == label]
@@ -380,3 +440,50 @@ def test_an_ordinary_save_still_refuses_a_changed_chart(tmp_path):
     checkpoint.commit(st.checkpoint_path, state, other.to_json(), [],
                       legacy=[], receipts={}, replace_chart=True)
     assert st.load_chart().name == "different"
+
+
+# -- prompt text does not reach a task already under way ---------------------
+
+
+def test_a_running_task_keeps_the_prompt_it_was_started_with(tmp_path):
+    """The replacement changes the definition, not the text of a task that is
+    already running.
+
+    ``status`` rendered the prompt from ``r.chart`` on every read, so a
+    replacement silently rewrote the prompt of the live task -- the opposite
+    of the constraint this feature was asked for ("프롬프트 변경까지 소급해서
+    전달할 필요는 없다", claunch-f1og0). Found by peer review on f78c592ef.
+    """
+    r = R(tmp_path)
+    r.do("intake")
+    assert [t["prompt"] for t in r.tasks_detail()] == ["W"]
+    r.edit(REWORDED)
+    assert runtime.update_definition(**r.kw(), by="user")["applied"] is True
+    assert [t["prompt"] for t in r.tasks_detail()] == ["W"]
+
+
+def test_a_task_entered_after_the_update_reads_the_new_prompt(tmp_path):
+    """The other half: only the entered instance is frozen. The next task the
+    run enters reads the definition it now holds, so an edited prompt is not
+    lost for the work that has not started."""
+    r = R(tmp_path)
+    r.do("intake")
+    r.edit(REWORDED)
+    runtime.update_definition(**r.kw(), by="user")
+    r.do("work")
+    assert [t["prompt"] for t in r.tasks_detail()] == ["X2"]
+
+
+def test_an_open_ask_keeps_the_question_it_was_raised_under(tmp_path):
+    """``status`` renders the asking task's prompt on two paths -- the task
+    row and the ask row. Both must read the frozen source: a person is being
+    asked a question, and a definition replacement has no business rewording
+    it while they read. Found by checking the surfaces the fix had to reach,
+    not by a failing test (claunch-f1og0)."""
+    r = R(tmp_path, GATED)
+    r.do("intake")                       # `work` enters and asks
+    assert [a["task_prompt"] for a in r.asks_detail()] == ["W"]
+    r.edit(GATED_REWORDED)
+    assert runtime.update_definition(**r.kw(), by="user")["applied"] is True
+    assert [a["task_prompt"] for a in r.asks_detail()] == ["W"]
+    assert [a["prompt"] for a in r.asks_detail()] == ["ask G?"]

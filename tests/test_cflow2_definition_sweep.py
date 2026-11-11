@@ -288,3 +288,53 @@ def test_the_update_endpoint_refuses_a_mismatch_with_its_frames(tmp_path, monkey
     assert status == 409
     assert "definition update refused" in text and "two" in text
     assert "third" not in RunStore(str(d), "s1").load_chart().nodes
+
+
+# -- the startup glue -------------------------------------------------------
+
+
+def test_start_sweep_waits_for_the_fleet_restore_before_reading_it(tmp_path, monkeypatch):
+    """The handler must not measure an empty manager.
+
+    ``on_startup`` handlers run BEFORE ``__main__`` restores the fleet, so a
+    sweep that did not wait would see no sessions and report nothing -- and
+    because the verdict is memory-only, "reported nothing" is indistinguishable
+    from "nothing to report". ``sim_api.start_sweep`` waits the same way for
+    the same reason (claunch-qg3x9, claunch-esmr3).
+    """
+    d = _project(tmp_path, monkeypatch)
+    _live_run(d)
+    (d / ".claunch" / "workflows" / "v2" / "live.yaml").write_text(EDITED, encoding="utf-8")
+    boot = {"phase": "restoring"}
+    manager = SimpleNamespace(list=lambda: [_fake_session("s1", d, "running")])
+    app = {"boot": boot, "manager": manager}
+
+    async def go():
+        monkeypatch.setattr(cflow2_definition, "BOOT_WAIT_S", 10.0)
+        await cflow2_definition.start_sweep(app)
+        task = app["cflow2_definition_sweep"]
+        await asyncio.sleep(0.5)
+        # Still restoring: the rule must not have run yet.
+        assert cflow2_definition.verdict(str(d), "s1@main") is None
+        boot["phase"] = "ready"
+        await asyncio.wait_for(task, timeout=10)
+
+    asyncio.run(go())
+    assert cflow2_definition.verdict(str(d), "s1@main")["state"] == "differs"
+
+
+def test_start_sweep_gives_up_instead_of_waiting_forever(tmp_path, monkeypatch):
+    """A restore that never reports ready costs one skipped sweep, not the
+    startup path: the task returns and leaves no verdict."""
+    d = _project(tmp_path, monkeypatch)
+    _live_run(d)
+    manager = SimpleNamespace(list=lambda: [_fake_session("s1", d, "running")])
+    app = {"boot": {"phase": "restoring"}, "manager": manager}
+
+    async def go():
+        monkeypatch.setattr(cflow2_definition, "BOOT_WAIT_S", 0.3)
+        await cflow2_definition.start_sweep(app)
+        await asyncio.wait_for(app["cflow2_definition_sweep"], timeout=10)
+
+    asyncio.run(go())
+    assert cflow2_definition.verdict(str(d), "s1@main") is None
