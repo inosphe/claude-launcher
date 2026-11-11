@@ -72,7 +72,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, NamedTuple, Optional
+from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import yaml
 
@@ -179,6 +179,210 @@ CUSTOM_STATUSES = tuple(s for s in PROTOCOL_STATUSES if s not in BR_BUILTIN_STAT
 #: own directory when that is a ``.beads/``, which is the default layout.
 #: ``br init`` does not write one and no ``br`` command edits it.
 POLICY_NAME = "policy.yaml"
+
+#: The commands claunch will not send to a board, and why.
+#:
+#: The board is shared: its cards are other sessions' work, and its database
+#: is the tracked record of what was done. Some commands erase that record
+#: instead of adding to it, and erasure does not come back. The policy names
+#: them once, here, because a check placed at any one entry point is a check
+#: some other entry point goes around — a board is reached two ways: the
+#: daemon's :meth:`claude_launcher.daemon.beads.Board.br`, and ``claunch
+#: beads`` in a session, which shells out with the caller's own words
+#: (:func:`run` passes ``argparse.REMAINDER`` straight through). Both consult
+#: this table.
+#:
+#: Each entry carries the two vocabularies a call can arrive in:
+#:
+#: ``argv``
+#:     A prefix of the argv after ``br --db <path> [--actor <who>]``. Matched
+#:     word by word, so ``("delete",)`` catches ``br delete <id>`` and leaves
+#:     ``br list`` alone.
+#: ``operation``
+#:     A ``bd serve`` HTTP operation name, matched against the name a remote
+#:     backend reports for the call it is about to make.
+#:
+#: Both spellings are needed and neither is optional. Measured on br 0.7.1
+#: (``br capabilities --format json``, 46 commands): ``sweep``, ``memories``,
+#: ``forget``, ``prune`` and ``purge`` are NOT br subcommands — ``br sweep``
+#: ends at ``error: unrecognized subcommand 'sweep'`` — while ``delete`` and
+#: ``config`` are. The first group exists only as the tracker's HTTP
+#: operations, which is what a remote backend will be calling in step 3 of
+#: claunch-6hhbz. A policy keyed on only one vocabulary would silently not
+#: bite on the other path, and a test that only asserted "an error was
+#: raised" would stay green with this whole table deleted, because ``br``
+#: itself rejects a name it does not know.
+#:
+#: ``config.set`` is deliberately absent from ``argv``. Declaring the custom
+#: statuses is a legitimate ``config set`` — :func:`ensure_policy` writes the
+#: same declaration on every call — so refusing the argv would refuse
+#: claunch's own policy write. It is refused one layer down, at the transport
+#: (``Board._ensure_policy``), where "can this process reach the board's own
+#: config at all" is the question that separates the two cases.
+BOARD_CALL_POLICY: Tuple[dict, ...] = (
+    {
+        "argv": ("sweep",),
+        "operation": "issues.sweep",
+        "why": "sweep deletes every closed issue on the board; it cannot be "
+               "undone",
+    },
+    {
+        "argv": ("delete",),
+        "operation": "issues.delete",
+        "why": "delete removes an issue and leaves only a tombstone",
+    },
+    {
+        "argv": ("memories", "forget"),
+        "operation": "memories.forget",
+        "why": "forget drops a memory entry irrevocably",
+    },
+    {
+        # argv is empty: the only ``config set`` claunch itself needs is the
+        # status declaration, so this entry fires on the remote transports
+        # only (``Board._ensure_policy``).
+        "argv": (),
+        "operation": "config.set",
+        "why": "the board's configuration belongs to the host that owns the "
+               "board; a process reaching it over the network has no reason "
+               "to write it",
+    },
+)
+
+#: Where a refused call was stopped, for the error text. Named in one place
+#: so every refusal says the same thing and a reader (or a test) can match on
+#: it without depending on how the caller phrased the request.
+CALL_POLICY_SITE = "cli_beads.BOARD_CALL_POLICY, at the board call entry point"
+
+
+#: ``br``'s global options -- the ones it accepts BEFORE the subcommand.
+#: Read from ``br --help`` on 0.7.1; the list is spelled out rather than
+#: imported because there is nothing to import it from.
+#:
+#: This is not cosmetic. ``br --json delete <id>`` runs a delete: br parses
+#: global options on either side of the subcommand, and ``plan`` appends the
+#: caller's argv to its own ``br --db <path>`` base without reordering it. A
+#: policy that matched only the first word would therefore let
+#: ``claunch beads --json delete <id>`` through, which is the same shape of
+#: hole as the two vocabularies above -- a rule that looks right and does not
+#: bite on the path callers actually take.
+BR_GLOBAL_FLAGS = (
+    "--db", "--actor", "--json", "--no-daemon", "--no-auto-flush",
+    "--no-auto-import", "--allow-stale", "--lock-timeout", "--no-db",
+    "--verbose", "--quiet", "--no-color", "--help", "--version",
+)
+
+#: The global options above that take a value in the NEXT word. Everything
+#: else is a boolean. Spelled out separately because getting one wrong moves
+#: the policy's reading of the argv by a word: treating ``--json`` as
+#: value-taking would swallow ``delete`` as its value.
+BR_GLOBAL_VALUE_FLAGS = ("--db", "--actor", "--lock-timeout")
+
+#: Short forms of the boolean globals. Any BUNDLE of these is also a global
+#: run of flags in br -- ``-vq``, ``-qvv``, ``-vqv`` all parse and all are
+#: accepted before a subcommand. Measured: ``br -vq delete <id>`` exited 0
+#: and left the issue a ``tombstone`` on a scratch board.
+BR_GLOBAL_SHORT_BOOLEANS = ("-q", "-v", "-h", "-V")
+
+#: The letters a bundled short global may be made of -- ``-vq`` is
+#: ``-v -q``, so a bundle is any word of two or more of these. Kept as a set
+#: rather than checking ``set(word[1:]) == {word[1]}``: that only caught a
+#: flag repeated (``-vv``) and let mixed bundles through, which is how
+#: ``claunch beads -vq delete <id>`` deleted an issue while the policy
+#: reported no reason to refuse it.
+BR_GLOBAL_SHORT_LETTERS = frozenset("qvhV")
+
+
+def call_subcommand(args: Sequence[str]) -> Tuple[str, ...]:
+    """``args`` with its leading global options removed.
+
+    The policy matches on a subcommand, and a subcommand is not always the
+    first word: ``br --json delete x`` and ``br delete x`` are the same
+    command. Both spellings occur -- a person typing ``claunch beads --json
+    delete <id>``, and a later argv normalizer -- so the reading has to
+    start where br starts reading.
+
+    Options are dropped only while they LEAD. Once a word that is not a
+    global option appears, that word is the subcommand and everything from
+    it on is returned untouched: a later ``--json`` belongs to the
+    subcommand and is not this function's business.
+
+    ``--`` ends the options explicitly, as it does everywhere; what follows
+    it is the subcommand.
+    """
+    words = list(args or ())
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word == "--":
+            return tuple(words[i + 1:])
+        # --opt=value carries its value inline, so it consumes one word.
+        name = word.split("=", 1)[0]
+        if name in BR_GLOBAL_VALUE_FLAGS:
+            i += 2 if "=" not in word else 1
+            continue
+        if name in BR_GLOBAL_FLAGS:
+            i += 1
+            continue
+        if word in BR_GLOBAL_SHORT_BOOLEANS:
+            i += 1
+            continue
+        # A bundle of short booleans: ``-vv``, ``-vq``, ``-qvv``, ``-vqv``.
+        # br accepts any run of these letters before a subcommand, so the
+        # test is on the letter SET, not on a repeated letter. The narrower
+        # test (every letter equal to the first) let mixed bundles through
+        # while still dropping ``-vv``, and ``br -vq delete`` deletes.
+        if (
+            word.startswith("-") and not word.startswith("--")
+            and len(word) > 1 and set(word[1:]) <= BR_GLOBAL_SHORT_LETTERS
+        ):
+            i += 1
+            continue
+        break
+    return tuple(words[i:])
+
+
+def call_policy_reason(args: Sequence[str]) -> Optional[str]:
+    """Why :data:`BOARD_CALL_POLICY` refuses this argv, or ``None`` to allow it.
+
+    ``args`` is the argv after ``br --db <path> [--actor <who>]`` — the list
+    :func:`plan` composes the invocations from. The comparison is on
+    :func:`call_subcommand`, not on ``args`` directly, so a global option in
+    front of the subcommand cannot walk a refused command past the table.
+    The refusal is raised through :func:`call_policy_refusal`, so the message
+    a caller sees and the message a test matches are the same one.
+    """
+    words = call_subcommand(args)
+    for rule in BOARD_CALL_POLICY:
+        head = rule["argv"]
+        if head and words[: len(head)] == head:
+            return str(rule["why"])
+    return None
+
+
+def call_policy_refusal(reason: str) -> BeadsError:
+    """The error a refused call raises: what was refused, why, and where.
+
+    All three go in one message on purpose. "Refused" alone leaves the caller
+    guessing whether the board was unreachable, the command misspelled or the
+    policy at fault; the site is there so whoever reads the log can find the
+    one place this decision is made instead of hunting each entry point.
+    """
+    return BeadsError(
+        f"refused by the board call policy: {reason} "
+        f"(stopped at {CALL_POLICY_SITE})"
+    )
+
+
+def check_call_policy(args: Sequence[str]) -> None:
+    """Refuse ``args`` in place if :data:`BOARD_CALL_POLICY` names it.
+
+    The shell path's half of the check. It runs before anything is resolved
+    or run, so a refused command forks no ``br`` at all — which is also what
+    makes it measurable: a test can count runner calls and see zero.
+    """
+    reason = call_policy_reason(args)
+    if reason is not None:
+        raise call_policy_refusal(reason)
 
 #: What a policy file this module creates opens with, so the reader of a
 #: repository that suddenly carries one knows who wrote it and why.
@@ -1184,6 +1388,7 @@ def run(args: List[str], cwd: Optional[str] = None) -> int:
     if wants_workspace_init(args):
         return init_workspace(list(args), cwd)
     _require_br()
+    check_call_policy(args)
     ref = resolve(cwd)
     if ref is None:
         raise BeadsError(
