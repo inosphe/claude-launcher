@@ -353,6 +353,38 @@ const rect = (page, sel) => page.locator(sel).evaluate(n => {
                  "the box was cut to the canvas, not written down at the cut: "
                  + JSON.stringify(keptTall.termRect));
 
+    // A window parked at the canvas top on a taller screen keeps a large
+    // bottom offset; the same numbers on a shorter one would carry it up over
+    // the head, so the canvas bounds the offset as well as the height.
+    await page.evaluate(() => {
+      const all = JSON.parse(localStorage.getItem("claunch_sesslayout:/"));
+      all.s1.floats = {...all.s1.floats, run: {w: 400, h: 160, right: 40, bottom: 600}};
+      localStorage.setItem("claunch_sesslayout:/", JSON.stringify(all));
+    });
+    await page.setViewportSize({width: 1100, height: 600});
+    await page.reload();
+    await page.waitForFunction(() => document.body.classList.contains("split-float"));
+    await page.locator('#term-wf .float-win[data-kind="run"]').waitFor();
+    const shortHead = await rect(page, "#term-header");
+    const shortRun = await rect(page, '#term-wf .float-win[data-kind="run"]');
+    assert.ok(shortRun.top >= shortHead.bottom - 1,
+              "a window kept at the canvas top stays under it on a shorter screen: "
+              + JSON.stringify({head: shortHead.bottom, win_top: shortRun.top}));
+    const covered = await page.evaluate(() => {
+      // Buttons the toolbar folded away have no box; a point taken from one
+      // would be (0, 0) and say nothing about what the head can be pressed on.
+      const btns = [...document.querySelectorAll("#term-header button")]
+        .filter((b) => b.getBoundingClientRect().width > 0);
+      return btns.map((b) => {
+        const r = b.getBoundingClientRect();
+        const el = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        const on = el ? (el.closest(".float-win") ? "win"
+                        : (el.closest("#term-header") ? "head" : String(el.className))) : "none";
+        return {id: b.id || b.textContent.trim().slice(0, 12), hit: on};
+      }).filter((x) => x.hit !== "head");
+    });
+    assert.deepEqual(covered, [], "no window covers a button of the session's header");
+
     assert.deepEqual(errors, []);
     console.log("session view browser checks passed");
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }

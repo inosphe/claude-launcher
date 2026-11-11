@@ -513,6 +513,25 @@ function build(o = {}) {
         box.top === 120 - MAIN_BOX.top, box.top);
 }
 {
+  // A box parked at the canvas top on a taller viewport keeps a large
+  // `bottom` offset; on the shorter one that number alone would carry the
+  // window up over the session head, so the canvas bounds the offset too.
+  const w = build({ stored: { s15: { floatPanes: ["run"],
+                                     floats: { run: { w: 400, h: 160, right: 40, bottom: 600 } } } } });
+  const box = w.ctx.winBox("s15", "run");
+  check("a box parked at the canvas top stays under it on a shorter viewport",
+        MAIN_BOX.height - box.bottom - box.h === 80, box);
+  check("...by moving the offset out of the head, not by squeezing the window",
+        box.h === 160 && box.bottom === 380, box);
+}
+{
+  const w = build({ stored: { s15: { floatPanes: ["run"],
+                                     termRect: { w: 700, h: 160, right: 12, bottom: 600 } } } });
+  const box = w.ctx.winBox("s15", "session");
+  check("the session's window is bounded the same way",
+        MAIN_BOX.height - box.bottom - box.h >= 80, box);
+}
+{
   // The head grows after the first paint (its title, its timer pills): the
   // canvas follows it, and the windows already up are cut again.
   const w = build({ stored: { s15: { float: true, floatPanes: [],

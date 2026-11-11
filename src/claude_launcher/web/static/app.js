@@ -30520,12 +30520,18 @@ function winBox(name, key) {
   let h = clampFloat(saved.h != null ? saved.h : defH, FLOAT_MIN_H, maxH);
   const right = clampFloat(saved.right != null ? saved.right : defRight,
                            0, Math.max(0, Math.round(main.width - w - FLOAT_EDGE)));
+  // The offsets are measured from the bottom edge, so a box parked near the
+  // canvas top has a large `bottom`: on a shorter viewport that number alone
+  // would push the window up over the head. The canvas is what bounds it —
+  // `bottom` leaves room for the window's own height, and at least the
+  // minimum height below the canvas top.
   const bottom = clampFloat(saved.bottom != null ? saved.bottom : defBottom,
-                            0, Math.max(0, Math.round(main.height - h - FLOAT_EDGE)));
+    0, Math.max(0, Math.min(Math.round(main.height - h - FLOAT_EDGE),
+                            Math.round(main.height - top - FLOAT_MIN_H))));
   // Cut to the canvas: the box grows from its bottom edge, so its top is
   // what crosses the session head first.
-  const room = Math.max(FLOAT_MIN_H, Math.round(main.height - bottom - top));
-  if (h > room) h = room;
+  const room = Math.round(main.height - bottom - top);
+  if (h > room) h = Math.max(1, room);
   return { w, h, right, bottom, main, top };
 }
 
@@ -30632,6 +30638,9 @@ $("main").addEventListener("pointermove", (e) => {
     // the left/top edges still: the grip is on the bottom-right, and that is
     // the edge the hand is dragging. Growth stops where the corner reaches
     // #main's edge (its offset at 0) — past that the anchor cannot be kept.
+    // The top edge does not move at all, so the height needs no separate cap
+    // against the canvas (claunch-arhf5): the box it started from was already
+    // cut to it, and the grip keeps it there.
     const maxW = Math.max(FLOAT_MIN_W, box.w + box.right);
     const maxH = Math.max(FLOAT_MIN_H, box.h + box.bottom);
     const w = clampFloat(box.w + dx, FLOAT_MIN_W, maxW);
@@ -30640,11 +30649,13 @@ $("main").addEventListener("pointermove", (e) => {
       right: box.right - (w - box.w), bottom: box.bottom - (h - box.h) };
   } else {
     // Moving right (or down) takes that much off the offset from the edge.
+    // Upward it stops where the window's top meets the canvas top.
     floatDrag.live = { ...box,
       right: clampFloat(box.right - dx, 0,
                         Math.max(0, box.main.width - box.w - FLOAT_EDGE)),
       bottom: clampFloat(box.bottom - dy, 0,
-                         Math.max(0, box.main.height - box.h - top)) };
+        Math.max(0, Math.min(box.main.height - box.h - top,
+                             box.main.height - top - FLOAT_MIN_H))) };
   }
   paintWinBox(floatDrag.host, floatDrag.live);
 });
