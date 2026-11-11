@@ -154,7 +154,9 @@ class TimelineService:
         hours = _num(q.get("hours"), 24.0, 0.5, 24 * 14)
         active = _num(q.get("active"), 24.0, 0.0, 24 * 365)
         focus = q.get("focus", "1") != "0"
-        group = "cat" if q.get("group") == "cat" else "pm"
+        # session: lanes are sessions in spawn order, bands are category nodes
+        # (the page's default since th-b8af04); pm/cat keep the issue tree.
+        group = q.get("group") if q.get("group") in ("session", "pm", "cat") else "session"
         meta = {"relay": {}, "dashboard": "../", "static": static_hash(), "boot": self.boot}
         data = await asyncio.to_thread(build_view, self.ledger, hours, self.collect_status(),
                                        meta, focus, active, group)

@@ -289,7 +289,11 @@ def test_timeline_page_focus_and_time_scrollbar():
     html = (STATIC / "timeline" / "index.html").read_text(encoding="utf-8")
     assert '<div id="hscroll"' in html and '<div id="hthumb">' in html
     js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
-    assert "if (entry && !st.selected && !st.selectedLane) focusOnEntry();" in js
+    assert "if (entry && !st.selected && !st.selectedLane) { if (!restoreCursor()) focusOnEntry(); }" in js
+    # th-b8af04 2026-11-12: the cursor is reopened where the reader left it
+    assert 'const CURSOR_KEY = "claunch.timeline.cursor";' in js
+    assert "localStorage.setItem(CURSOR_KEY" in js
+    assert "if (!restoreCursor()) focusOnEntry();" in js
     # th-4c735a 14:40: a refresh moves the window by the elapsed time only
     assert "st.t0 += d; st.t1 += d;" in js
     assert "w * 0.04; st.t0 = st.t1 - w;" not in js
@@ -418,3 +422,82 @@ def test_a_closed_decision_points_at_what_its_session_waits_on_now():
     assert "사용자 아닌 주체" not in (STATIC / "timeline" / "index.html").read_text(encoding="utf-8")
     # a decision folded past the cap is unfolded before it is selected
     assert "if (!st.layout.decisions.some((x) => x.key === key)) {" in js
+
+
+def _session(parent=None, **kw):
+    from datetime import datetime, timedelta, timezone
+    at = (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"status": "running", "category": "running", "created_at": at, "project": "p",
+            "parent": parent, "last_activity_at": at, **kw}
+
+
+def test_session_lanes_follow_the_spawn_tree_and_band_by_category(tmp_path):
+    """The user's ask of 2026-11-12 (thread th-b8af04): the timeline was
+    ordered by the work item (the beads issue tree). In ``group="session"`` a
+    lane is the session itself -- even when it works on an issue -- the lanes
+    of a band are ordered so a child session sits under the session that
+    spawned it, and the band is the category node. A session with no category
+    of its own takes the category of an issue it works on; one with neither
+    sits in 미분류, which sorts after every categorized band."""
+    from claude_launcher.timeline.projection import build_view
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    led.put_ref("sessions", "lead", _session(None, issue="x-1"))
+    led.put_ref("sessions", "w1", _session("lead", issue="x-2"))
+    led.put_ref("sessions", "w2", _session("lead", issue="x-3"))
+    led.put_ref("sessions", "solo", _session(None))
+    led.put_ref("refs", "issues", {
+        "x-1": {"id": "x-1", "title": "leader issue", "parent": None},
+        "x-2": {"id": "x-2", "title": "worker issue", "parent": None},
+        "x-3": {"id": "x-3", "title": "other worker issue", "parent": None},
+    })
+    led.put_ref("refs", "meshes", [])
+    led.put_ref("refs", "categories", {
+        "session:lead": {"label": "gates", "path": ["cflow-v2", "gates"]},
+        "issue:x-2": {"label": "gates", "path": ["cflow-v2", "gates"]},
+        "issue:x-3": {"label": "gates", "path": ["cflow-v2", "gates"]},
+    })
+    led.upsert_events([_decision("qa:q1", "w2")])
+
+    view = build_view(led, 24, {}, {}, focus=False, group="session")
+    bands = {b["name"]: b for b in view["bands"]}
+    assert list(bands)[-1] == "미분류", "the catch-all band sorts last"
+    gates = bands["cflow-v2 / gates"]["lanes"]
+    ids = [l["id"] for l in gates]
+    assert ids[0] == "session:lead", "the spawning session sits above its children"
+    assert ids.index("session:w1") > ids.index("session:lead")
+    assert ids.index("session:w2") > ids.index("session:lead")
+    depth = {l["id"]: l["depth"] for l in gates}
+    assert depth["session:lead"] == 0 and depth["session:w1"] == depth["session:w2"] == 1
+    # a session that works on an issue is still its own lane
+    assert "session:w1" in ids and all(not i.startswith("issue:") for i in ids)
+    # w1 was banded by its issue's category; solo has neither and is 미분류
+    assert [l["id"] for l in bands["미분류"]["lanes"]] == ["session:solo"]
+    # the decision of w2 hangs on that session's lane
+    assert [d["lane"] for d in view["decisions"]] == ["session:w2"]
+
+
+def test_the_issue_tree_modes_keep_the_issue_lane(tmp_path):
+    """``pm`` and ``cat`` are unchanged: the lane is the beads issue, not the
+    session, so a caller that asks for the old view still gets it."""
+    from claude_launcher.timeline.projection import build_view
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    led.put_ref("sessions", "w1", _session(None, issue="x-2"))
+    led.put_ref("refs", "issues", {"x-2": {"id": "x-2", "title": "worker issue", "parent": None}})
+    led.put_ref("refs", "issue_sessions", {"x-2": ["w1"]})
+    led.put_ref("refs", "meshes", [])
+    led.upsert_events([_decision("qa:q1", "w1")])
+
+    for group in ("pm", "cat"):
+        view = build_view(led, 24, {}, {}, focus=False, group=group)
+        assert [d["lane"] for d in view["decisions"]] == ["issue:x-2"], group
+        assert [l["id"] for b in view["bands"] for l in b["lanes"]] == ["issue:x-2"]
+
+
+def test_the_page_defaults_to_the_session_view():
+    html = (STATIC / "timeline" / "index.html").read_text(encoding="utf-8")
+    assert '<option value="session" selected>세션 위상 · 카테고리</option>' in html
+    js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
+    assert 'group: "session"' in js
+

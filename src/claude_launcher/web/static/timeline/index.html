@@ -23,8 +23,8 @@
       </select>
     </label>
     <label class="tog" title="running · hold · paused 세션과 워크플로가 도는 세션만 봅니다"><input type="checkbox" id="focus" checked> 내가 볼 세션만</label>
-    <label title="레인을 묶는 기준. project·mesh는 묶음 안에서 부모(beads parent, 세션을 띄운 세션)가 자식보다 위에 오도록 위상 정렬합니다">묶음
-      <select id="group"><option value="pm" selected>project · mesh</option><option value="cat">카테고리</option></select>
+    <label title="레인을 묶는 기준. 세션 위상은 세션을 레인으로 두고 spawn 부모가 자식보다 위에 오도록(부모-자식 트리) 정렬하며, 밴드는 카테고리 노드입니다. project·mesh와 이슈 카테고리는 레인을 beads 이슈로 두고 이슈 트리를 위상 정렬합니다">묶음
+      <select id="group"><option value="session" selected>세션 위상 · 카테고리</option><option value="pm">이슈 · project · mesh</option><option value="cat">이슈 · 카테고리</option></select>
     </label>
     <label title="마지막 활동(출력·입력·종료) 시각이 이 범위 안인 세션만 봅니다">최근 활동
       <select id="active"><option value="1">1시간</option><option value="6">6시간</option><option value="24" selected>24시간</option><option value="72">3일</option><option value="0">제한 없음</option></select>

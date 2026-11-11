@@ -1,14 +1,23 @@
 """Projection: ledger -> the view the page draws (read only).
 
-Lanes (Y) follow claunch-al7b9 D2:
+Lanes (Y) follow claunch-al7b9 D2, in one of two lane modes. ``group``
+picks it; ``group="session"`` is the page's default (the user's ask
+2026-11-12, thread th-b8af04: "세션 위상으로 정렬해줘").
 
-* a lane is a beads issue; a session with no issue is its own lane;
-* L1 -- parent-child issues form the lane tree (a child lane sits under its
-  parent, indented);
-* L2 -- the category node of the tree's root (or of any issue in it) is the
-  band the tree sits in; trees with no node sit in the 「미분류」 band;
-* project and mesh are overlays: segments of (lane, session span), drawn over
-  the lanes and used only as the last tie-break among siblings.
+* ``session`` mode -- a lane is a session; the spawn tree orders the lanes
+  inside a band (a child session's lane sits under the session that spawned
+  it, indented), and the band is the category node of the session (its own
+  item, else the category of an issue it works on; 「미분류」 otherwise).
+* ``pm`` / ``cat`` modes (the issue tree) -- a lane is a beads issue; a
+  session with no issue is its own lane;
+  * L1 -- parent-child issues form the lane tree (a child lane sits under its
+    parent, indented);
+  * L2 -- the band is the (project, mesh) pair (``pm``) or the category node
+    of the tree's root (or of any issue in it) (``cat``); trees with no node
+    sit in the 「미분류」 band;
+* project and mesh are overlays in every mode: segments of (lane, session
+  span), drawn over the lanes and used only as the last tie-break among
+  siblings.
 
 The main timeline's x positions (D1: occurrence time, collisions pushed right
 by a screen-space gap) depend on zoom, so the page computes them; this module
@@ -96,6 +105,7 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
     now = datetime.now(timezone.utc)
     t_from = _iso(now - timedelta(hours=hours))
     now_s = _iso(now)
+    lane_mode = "session" if group == "session" else "issue"
     sessions = ledger.refs("sessions")
     issues = ledger.refs("issues")
     cats = ledger.ref("categories", {}) or {}
@@ -153,18 +163,19 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
             parent_uf[max(ra, rb)] = min(ra, rb)
 
     primary: Dict[str, str] = {}
-    for name, doc in sessions.items():
-        if focus and not watched(name):
-            continue
-        mine = set(issues_of.get(name, set()))
-        if doc.get("issue"):
-            mine.add(doc["issue"])
-        if not mine:
-            continue
-        primary[name] = doc.get("issue") or sorted(mine)[0]
-        first = sorted(mine)[0]
-        for iid in mine:
-            union(first, iid)
+    if lane_mode == "issue":
+        for name, doc in sessions.items():
+            if focus and not watched(name):
+                continue
+            mine = set(issues_of.get(name, set()))
+            if doc.get("issue"):
+                mine.add(doc["issue"])
+            if not mine:
+                continue
+            primary[name] = doc.get("issue") or sorted(mine)[0]
+            first = sorted(mine)[0]
+            for iid in mine:
+                union(first, iid)
     groups: Dict[str, List[str]] = {}
     for iid in list(parent_uf):
         groups.setdefault(find(iid), []).append(iid)
@@ -185,6 +196,10 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
         group_members.setdefault(rep, []).append(iid)
 
     def lane_of_session(name: str) -> str:
+        if lane_mode == "session":
+            # a session is its own lane whatever issue it works on: the Y
+            # order is the spawn tree, not the board (user, 2026-11-12)
+            return f"session:{name}" if name else SYSTEM_LANE
         if name in primary:
             return f"issue:{rep_of.get(primary[name], primary[name])}"
         s = sessions.get(name) or {}
@@ -321,6 +336,27 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
             stack.extend(lanes[lid]["children"])
         return None
 
+    def category_of_session(name: str) -> Optional[dict]:
+        """The category node a session's lane is banded by.
+
+        The session's own item first; a session is rarely filed itself, but
+        the issues it works on are, so an issue's node (the session's own
+        ``issue``, then its fleet links, lowest id first) is the fallback.
+        Nothing filed: ``None`` -- the lane sits in 「미분류」.
+        """
+        hit = cats.get(f"session:{name}")
+        if hit:
+            return hit
+        mine = set(issues_of.get(name, set()))
+        doc = sessions.get(name) or {}
+        if doc.get("issue"):
+            mine.add(doc["issue"])
+        for iid in sorted(mine):
+            hit = cats.get(f"issue:{iid}")
+            if hit:
+                return hit
+        return None
+
     def project_of(lid: str) -> str:
         for name in lanes[lid]["sessions"]:
             p = (sessions.get(name) or {}).get("project")
@@ -343,16 +379,21 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
     # -- bands (L2) ----------------------------------------------------------
     roots = [lid for lid, l in lanes.items() if not l["parent"] or l["parent"] not in lanes]
     bands: Dict[str, dict] = {}
+    band_of: Dict[str, tuple] = {}
     for root in roots:
-        cat = category_of_tree(root)
+        if lane_mode == "session" and root.startswith("session:"):
+            cat = category_of_session(root[8:])
+        else:
+            cat = category_of_tree(root)
         if cat:
             name = " / ".join(cat.get("path") or [cat.get("label")])
         elif root.startswith("issue:"):
             name = UNCATEGORIZED
         elif root.startswith("session:"):
-            name = NO_ISSUE
+            name = UNCATEGORIZED if lane_mode == "session" else NO_ISSUE
         else:
             name = "기타"
+        band_of[root] = (name, bool(cat))
         b = bands.setdefault(name, {"name": name, "roots": [], "open": 0, "last": t_from,
                                     "first_open": None, "categorized": bool(cat)})
         b["roots"].append(root)
@@ -380,10 +421,13 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
         return (st["first"], project_of(lid), lid)
 
     ordered: List[dict] = []
-    if group == "pm":
+    if lane_mode == "session":
+        ordered = _session_bands(lanes, stat, label, project_of, sessions, mesh_of,
+                                 mesh_member, events, band_of)
+    elif group == "pm":
         ordered = _pm_bands(lanes, stat, label, project_of, sessions, mesh_of, mesh_member,
                             lane_of_session, watched if focus else (lambda n: True), events)
-    for b in (sorted(bands.values(), key=band_key) if group != "pm" else []):
+    for b in (sorted(bands.values(), key=band_key) if not ordered else []):
         b_lanes = []
 
         def walk(lid: str, depth: int) -> None:
@@ -549,6 +593,89 @@ def _pm_bands(lanes, stat, label, project_of, sessions, mesh_of, mesh_member,
         out.append({"name": f"{k[0]} · {k[1]}", "project": k[0], "mesh": k[1],
                     "categorized": k[0] != NO_PROJECT, "open": n_open, "lanes": b_lanes,
                     "_key": (k[0] == NO_PROJECT, fo is None, fo or "", _neg(last))})
+    out.sort(key=lambda b: b.pop("_key"))
+    return out
+
+
+def _session_bands(lanes, stat, label, project_of, sessions, mesh_of, mesh_member,
+                   events, band_of) -> List[dict]:
+    """Bands by category node; lanes are sessions in spawn-topology order.
+
+    Edges point parent -> child: the session that spawned the other
+    (``sessions[name].parent``) and its mesh parent (the tree the mesh roster
+    draws). Only edges inside one band order anything; an edge across bands
+    does not move a lane. Among lanes free to go next (Kahn), a child of the
+    most recently placed lane goes first, so a subtree stays contiguous; then
+    the mesh role (leader, merger, worker, free-role, reviewer); then the
+    earliest open decision; then the earliest activity. A cycle is broken by
+    taking the lane with the fewest unplaced parents. Indent depth is the
+    longest path from a source inside the band, capped at 4.
+    """
+    def role_rank(lid: str) -> int:
+        return min((ROLE_RANK.get((mesh_member.get((m, n)) or {}).get("role"), 5)
+                    for n in lanes[lid]["sessions"] for m in mesh_of.get(n, [])[:1]), default=5)
+
+    edges = set()
+    for name, doc in sessions.items():
+        lid = f"session:{name}"
+        if lid not in lanes:
+            continue
+        pars = [doc.get("parent")] + [(mesh_member.get((m, name)) or {}).get("parent")
+                                      for m in mesh_of.get(name, [])[:1]]
+        for par in pars:
+            if not par or par not in sessions:
+                continue
+            a = f"session:{par}"
+            if a in lanes and a != lid:
+                edges.add((a, lid))
+
+    first_open: Dict[str, str] = {}
+    for ev in events:
+        if ev["kind"] == "decision" and ev["state"] == "open" and ev["lane"] in lanes:
+            first_open[ev["lane"]] = min(first_open.get(ev["lane"], ev["t"]), ev["t"])
+
+    def prio(lid: str):
+        fo = first_open.get(lid)
+        return (role_rank(lid), fo is None, fo or "", stat(lid)["first"], lid)
+
+    groups: Dict[str, List[str]] = {}
+    for lid in lanes:
+        groups.setdefault(band_of.get(lid, (UNCATEGORIZED, False))[0], []).append(lid)
+    out = []
+    for name, members in groups.items():
+        mset = set(members)
+        inc = {lid: set() for lid in members}
+        for a, b in edges:
+            if a in mset and b in mset:
+                inc[b].add(a)
+        order: List[str] = []
+        depth: Dict[str, int] = {}
+        left = set(members)
+        placed_at: Dict[str, int] = {}
+        while left:
+            free = [x for x in left if not (inc[x] & left)]
+            if not free:  # cycle: take the lane with the fewest unplaced parents
+                free = [min(left, key=lambda x: (len(inc[x] & left), prio(x)))]
+            nxt = min(free, key=lambda x: (-max((placed_at.get(p, -1) for p in inc[x]),
+                                                 default=-1), prio(x)))
+            placed_at[nxt] = len(order)
+            depth[nxt] = min(4, max((depth.get(p, -1) + 1 for p in inc[nxt] if p in depth),
+                                    default=0))
+            order.append(nxt)
+            left.discard(nxt)
+        b_lanes = []
+        for lid in order:
+            l = lanes[lid]
+            ps = [p for p in inc[lid] if p in depth]
+            b_lanes.append({"id": lid, "depth": depth[lid], "parent": ps[0] if ps else None,
+                            "sessions": l["sessions"], "open": stat(lid)["open"],
+                            "project": project_of(lid), **label(l)})
+        n_open = sum(stat(x)["open"] for x in members)
+        fo = min((first_open[x] for x in members if x in first_open), default=None)
+        last = max(stat(x)["last"] for x in members)
+        cat = any(band_of.get(x, (name, False))[1] for x in members)
+        out.append({"name": name, "categorized": cat, "open": n_open, "lanes": b_lanes,
+                    "_key": (not cat, fo is None, fo or "", _neg(last))})
     out.sort(key=lambda b: b.pop("_key"))
     return out
 

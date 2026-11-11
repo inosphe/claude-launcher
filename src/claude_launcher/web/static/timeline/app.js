@@ -1,8 +1,11 @@
 /* Decision timeline (claunch-al7b9).
 
-   X = time (left -> right). Y = topic lanes (beads issue tree, grouped in
-   category bands; D2). On top, one serialized main timeline of the user's
-   decisions (D1):
+   X = time (left -> right). Y = topic lanes. The default 묶음 is 세션 위상 ·
+   카테고리: a lane is a session, ordered inside its band by the spawn tree
+   (a child under the session that spawned it), and the band is the session's
+   category node (미분류 when nothing is filed). The 이슈 · project · mesh and
+   이슈 · 카테고리 options keep the beads issue tree as lanes instead (D2).
+   On top, one serialized main timeline of the user's decisions (D1):
 
    - a decision sits at x = its occurrence time;
    - a decision closer than DELTA px to the previous one is pushed right to
@@ -58,13 +61,61 @@ const STATE_LABEL = { open: "대기", user: "사용자가 처리", other: "다�
 const $ = (s) => document.querySelector(s);
 const svg = $("#canvas");
 const tip = $("#tip");
+/* The cursor is reopened where the reader left it (user, th-b8af04
+   2026-11-12: "항상 마지막 커서 위치를 local-storage 에 저장해줘"). The key of
+   the selected decision (or the lane when no decision was picked), saved on
+   every move; a key no longer in the view falls through to entry focus. */
+const CURSOR_KEY = "claunch.timeline.cursor";
+function saveCursor() {
+  try {
+    localStorage.setItem(CURSOR_KEY, JSON.stringify(
+      { key: st.selected, lane: st.selectedLane, idx: st.cursorIdx, at: Date.now() }));
+  } catch { /* storage blocked or full: the page still works, it just forgets */ }
+}
+function restoreCursor() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(CURSOR_KEY) || "null"); } catch { saved = null; }
+  if (!saved || typeof saved !== "object") return false;
+  if (saved.key) {
+    const d = (st.layout.decisions || []).find((x) => x.key === saved.key)
+      || (st.view.events || []).find((x) => x.key === saved.key);
+    if (d) {
+      const oi = st.layout.open.findIndex((x) => x.key === saved.key);
+      if (oi >= 0) st.cursorIdx = oi;
+      st.selected = saved.key;
+      st.selectedLane = d.lane;
+      renderPanel(); render();
+      return true;
+    }
+  }
+  if (saved.lane && laneLabel(saved.lane)) {
+    st.selected = null; st.selectedLane = saved.lane;
+    renderPanel(); render();
+    return true;
+  }
+  return false;
+}
+/* Where keyboard focus belongs after an interaction (user, th-b8af04
+   2026-11-12): a click on a control left it on a <select>/<button> or in the
+   panel, and the arrow and o keys stopped reaching the page. The session
+   window (st.win) is the exception -- it is a dialog over the page. */
+function focusTimeline(force = false) {
+  if (!force && st.win) return;
+  const a = document.activeElement;
+  if (!force && a && a.closest && a.closest("textarea,#thread-text,#input-text,#reason")) return;
+  try { svg.focus({ preventScroll: true }); } catch { /* older engine */ }
+}
 const st = {
   view: null, hours: 24, t0: 0, t1: 0, scrollY: 0, width: 0, height: 0,
   selected: null, selectedLane: null, expanded: new Set(), cursorIdx: 0,
   ov: { project: true, mesh: false, reports: true }, version: -1, staticHash: null,
-  focus: true, active: 24, group: "pm", cap: 40, showFolded: false,
+  focus: true, active: 24, group: "session", cap: 40, showFolded: false,
   layout: null, drag: null,
 };
+// focusable: the keyboard shortcuts are on window, but a click that leaves
+// the caret in no control still reads as "the page has focus" (see
+// focusTimeline)
+svg.setAttribute("tabindex", "0");
 
 /* ---------- data ---------- */
 // The page is /timeline/ on the daemon; its API is the dashboard's /api/ gate
@@ -130,7 +181,7 @@ async function load(fit) {
   renderStatus();
   render();
   // the entry focus moves the lanes; a refresh after entry never does
-  if (entry && !st.selected && !st.selectedLane) focusOnEntry();
+  if (entry && !st.selected && !st.selectedLane) { if (!restoreCursor()) focusOnEntry(); }
   else if (st.panelFor !== `${st.selected}|${st.selectedLane}|${st.view.version}`) renderPanel();
 }
 
@@ -322,6 +373,10 @@ function render() {
   const nowMs = Date.parse(v.now);
   const fromMs = Date.parse(v.from);
   const parts = [];
+  // the cursor is the leftmost waiting decision; it is drawn twice -- the
+  // main-line ring and the lane row it belongs to (user, th-b8af04
+  // 2026-11-12: make the current cursor easier to see)
+  const cursor = st.layout.open[st.cursorIdx] || null;
 
   parts.push(`<defs><clipPath id="clip-lanes"><rect x="0" y="${lanesTop}" width="${W}" height="${viewH}"/></clipPath>
     <clipPath id="clip-draw"><rect x="${GUTTER}" y="0" width="${W - GUTTER}" height="${H}"/></clipPath></defs>`);
@@ -433,8 +488,9 @@ function render() {
       const y = Y(r.y);
       const ix = 10 + l.depth * 14;
       const sel = st.selectedLane === l.id ? " lane-sel" : "";
+      const cur = cursor && cursor.lane === l.id ? " lane-cursor" : "";
       const id = l.kind === "issue" ? l.ref : l.kind === "session" ? l.ref : "";
-      G.push(`<g class="lane-row${sel} hit" data-lane="${esc(l.id)}"><rect class="lane-hit" x="0" y="${y}" width="${GUTTER}" height="${LANE_H}"/>`);
+      G.push(`<g class="lane-row${sel}${cur} hit" data-lane="${esc(l.id)}"><rect class="lane-hit" x="0" y="${y}" width="${GUTTER}" height="${LANE_H}"/>`);
       if (l.depth > 0) G.push(`<path class="lane-tree" d="M${ix - 8} ${y - 4}V${y + LANE_H / 2}H${ix - 2}"/>`);
       G.push(`<text class="lane-id" x="${ix}" y="${y + 17}">${esc(trunc(id, 22))}</text>`);
       const tx = ix + Math.min(150, 7 * Math.min(22, id.length) + 8);
@@ -469,7 +525,6 @@ function render() {
 
   const pos = mainPositions();
   st.mainPos = pos;
-  const cursor = st.layout.open[st.cursorIdx];
   const P = [];   // projection lines (drawn above lanes, below main glyphs)
   for (const p of pos) {
     if (p.kind === "backlog") {
@@ -490,6 +545,7 @@ function render() {
       continue;
     }
     const d = p.d;
+    if (cursor && cursor.key === d.key) M.push(`<circle class="cursor-halo" cx="${p.x}" cy="${my}" r="12"/>`);
     M.push(glyph(d, p.x, my, 8, `data-dec="${esc(d.key)}"`));
     const ly = laneY[d.lane];
     const showProj = d.state === "open" || st.selected === d.key;
@@ -501,14 +557,14 @@ function render() {
     }
     if (st.selected === d.key) M.push(`<circle class="sel-ring" cx="${p.x}" cy="${my}" r="13"/>`);
     if (cursor && cursor.key === d.key) {
-      M.push(`<circle class="cursor-ring" cx="${p.x}" cy="${my}" r="15"/>`);
-      M.push(`<text class="cursor-text" x="${p.x}" y="${my - 20}" text-anchor="middle">다음 결정</text>`);
+      M.push(`<circle class="cursor-ring" cx="${p.x}" cy="${my}" r="16"/>`);
+      M.push(`<text class="cursor-text" x="${p.x}" y="${my - 22}" text-anchor="middle">다음 결정</text>`);
     }
   }
   // the bundle holding the cursor gets the ring too
   if (cursor) for (const p of pos) if ((p.kind === "bundle" || p.kind === "backlog") && p.items.some((d) => d.key === cursor.key)) {
     M.push(`<rect class="cursor-ring" x="${p.x - 4}" y="${my - 15}" width="${p.w + 8}" height="30" rx="8"/>`);
-    M.push(`<text class="cursor-text" x="${p.x + p.w / 2}" y="${my - 20}" text-anchor="middle">다음 결정</text>`);
+    M.push(`<text class="cursor-text" x="${p.x + p.w / 2}" y="${my - 22}" text-anchor="middle">다음 결정</text>`);
   }
   // the folded block: lower-priority decisions the cap left out, counted, at the right edge
   const fl = st.layout.folded;
@@ -658,6 +714,7 @@ function selectCursor() {
   st.selectedLane = c ? c.lane : null;
   renderPanel();
   render();
+  saveCursor();
 }
 
 /* Arrow keys (th-4c735a 2026-11-10 11:20):
@@ -686,6 +743,7 @@ function moveCursor(delta, openOnly = false) {
   st.selectedLane = d.lane;
   renderPanel();
   render();
+  saveCursor();
   revealSelected();
 }
 
@@ -763,6 +821,7 @@ function gotoDecision(key) {
   st.selectedLane = d.lane;
   renderPanel();
   render();
+  saveCursor();
   revealSelected();
 }
 document.addEventListener("click", (e) => {
@@ -1047,11 +1106,12 @@ function confirmBox(target, what, run) {
   const box = $(target);
   box.innerHTML = `<div class="confirm"><b>이 내용을 보냅니다</b><div class="what">${esc(what)}</div>
     <div class="row"><button class="primary" id="c-go">보내기</button><button id="c-cancel">취소</button></div></div>`;
-  $("#c-cancel").onclick = () => { box.innerHTML = ""; };
+  $("#c-cancel").onclick = () => { box.innerHTML = ""; focusTimeline(); };
   $("#c-go").onclick = async () => {
     $("#c-go").disabled = true;
     const res = await run();
     box.innerHTML = "";
+    focusTimeline();
     const r = $("#result") || box;
     if (res.ok) {
       r.className = "result ok";
@@ -1178,6 +1238,8 @@ svg.addEventListener("click", (e) => {
     st.selected = null; st.selectedLane = g.dataset.lane;
   }
   renderPanel(); render();
+  saveCursor();
+  focusTimeline(true);  // a click on the canvas leaves focus on the page itself
 });
 
 svg.addEventListener("mousemove", (e) => {
@@ -1258,16 +1320,16 @@ svg.addEventListener("wheel", (e) => { st.glideTok = (st.glideTok || 0) + 1;
 }, { passive: false });
 
 // the ◀ ▶ buttons are the waiting-decision walk (Shift+←/→)
-$("#prev").onclick = () => moveCursor(-1, true);
-$("#next").onclick = () => moveCursor(1, true);
-$("#chip-open").onclick = () => { st.cursorIdx = 0; selectCursor(); revealSelected(); };
-$("#fit").onclick = () => { fitWindow(); render(); };
-$("#hours").onchange = (e) => { st.hours = Number(e.target.value); load(true); };
-$("#focus").onchange = (e) => { st.focus = e.target.checked; $("#active").disabled = !st.focus; load(false); };
-$("#group").onchange = (e) => { st.group = e.target.value; load(false); };
-$("#active").onchange = (e) => { st.active = Number(e.target.value); load(false); };
-$("#cap").onchange = (e) => { const v = e.target.value; st.showFolded = v === "all"; if (v !== "all") st.cap = Number(v); computeLayout(); renderStatus(); render(); };
-for (const k of ["project", "mesh", "reports"]) $(`#ov-${k}`).onchange = (e) => { st.ov[k] = e.target.checked; render(); };
+$("#prev").onclick = () => { moveCursor(-1, true); focusTimeline(); };
+$("#next").onclick = () => { moveCursor(1, true); focusTimeline(); };
+$("#chip-open").onclick = () => { st.cursorIdx = 0; selectCursor(); revealSelected(); focusTimeline(); };
+$("#fit").onclick = () => { fitWindow(); render(); focusTimeline(); };
+$("#hours").onchange = (e) => { st.hours = Number(e.target.value); load(true).then(() => focusTimeline()); };
+$("#focus").onchange = (e) => { st.focus = e.target.checked; $("#active").disabled = !st.focus; load(false).then(() => focusTimeline()); };
+$("#group").onchange = (e) => { st.group = e.target.value; load(false).then(() => focusTimeline()); };
+$("#active").onchange = (e) => { st.active = Number(e.target.value); load(false).then(() => focusTimeline()); };
+$("#cap").onchange = (e) => { const v = e.target.value; st.showFolded = v === "all"; if (v !== "all") st.cap = Number(v); computeLayout(); renderStatus(); render(); focusTimeline(); };
+for (const k of ["project", "mesh", "reports"]) $(`#ov-${k}`).onchange = (e) => { st.ov[k] = e.target.checked; render(); focusTimeline(); };
 window.addEventListener("resize", () => render());
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && st.win) { closeWin(); return; }
@@ -1510,6 +1572,7 @@ function closeWin() {
   }
   restoreDash(r);
   st.win = null;
+  focusTimeline(true);  // the window took the keyboard; give it back
 }
 document.addEventListener("click", (e) => {
   const b = e.target.closest && e.target.closest("[data-win]");

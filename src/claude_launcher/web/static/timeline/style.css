@@ -97,9 +97,14 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 .d-other { fill: var(--surface); stroke: var(--other); stroke-width: 2; }
 .proj { stroke: var(--open); stroke-width: 1.2; fill: none; opacity: .55; }
 .proj-sel { stroke: var(--sel); stroke-width: 2; opacity: .9; }
-.cursor-ring { fill: none; stroke: var(--sel); stroke-width: 2.5; }
+.cursor-ring { fill: none; stroke: var(--sel); stroke-width: 3; filter: drop-shadow(0 0 4px var(--sel)); }
+/* the disc behind the cursor glyph: the ring alone was hard to find on a
+   cluster of open diamonds (user, th-b8af04 2026-11-12) */
+.cursor-halo { fill: color-mix(in srgb, var(--sel) 26%, transparent); stroke: none; }
 .cursor-text { fill: var(--sel); font-size: 11px; font-weight: 700; }
 .sel-ring { fill: none; stroke: var(--sel); stroke-width: 2; stroke-dasharray: 3 2; }
+.lane-cursor .lane-hit { fill: color-mix(in srgb, var(--sel) 16%, transparent); }
+.lane-cursor .lane-id, .lane-cursor .lane-text { fill: var(--sel); font-weight: 700; }
 .bundle { fill: var(--open-soft); stroke: var(--open); stroke-width: 1.5; }
 .bundle-done { fill: var(--surface-2); stroke: var(--other); stroke-width: 1.5; }
 .bundle-text { fill: var(--text); font-size: 11px; font-weight: 600; }
