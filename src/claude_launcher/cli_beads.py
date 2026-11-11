@@ -305,15 +305,23 @@ BOARD_CALL_POLICY: Tuple[dict, ...] = (
                "the board host's own act",
     },
     {
-        # ``doctor --repair`` rebuilds the database from the JSONL, discarding
-        # whatever the database had that the JSONL did not. claunch itself
-        # never runs it -- the one rebuild it does is ``sync --import-only``
-        # (:func:`create_board`'s path), which is why that one is not here.
+        # ``br doctor`` is DIAGNOSTICS by default -- measured on 0.7.1: a
+        # bare ``br doctor`` and ``br doctor --json`` write nothing and exit
+        # 1 when they find something ("findings present; --repair not
+        # requested"). Only ``--repair``/``--repair-indexes`` (and the
+        # ``undo``/``migrate-schema`` subcommands) write, and ``undo`` is
+        # the way back from a repair. So this is a FLAG rule, like ``sync``:
+        # refusing the subcommand would take away a remote caller's ability
+        # to ask why its board is unhealthy, which is what leads to a bad
+        # write in the first place.
         "argv": ("doctor",),
         "operation": "board.repair",
         "transport": "remote",
-        "why": "doctor rebuilds the board's database from the JSONL; a "
-               "process across a network has no claim on the host's recovery",
+        "flags": ("--repair", "--repair-indexes"),
+        "subcommands": ("undo", "migrate-schema"),
+        "why": "doctor's repair modes rebuild the board's database from the "
+               "JSONL; a process across a network has no claim on the host's "
+               "recovery",
     },
     {
         # ``sync --import-only`` is what claunch itself runs to rebuild a
@@ -464,11 +472,31 @@ def call_policy_reason(args: Sequence[str],
         side = rule.get("transport")
         if side is not None and side != transport:
             continue
+        # ``flags`` and ``subcommands`` are alternatives, not conditions that
+        # must all hold: an entry narrowed by both fires when EITHER shape is
+        # present. ``doctor`` is the case -- ``--repair`` is a flag on the
+        # bare command and ``undo`` is a subcommand of it, and each alone is
+        # the write this entry refuses.
+        narrowed = False
+        rest = words[len(head):]
         wanted = rule.get("flags")
         if wanted:
-            rest = words[len(head):]
             names = {w.split("=", 1)[0] for w in rest}
-            if not names.intersection(wanted):
+            if names.intersection(wanted):
+                narrowed = True
+            elif not rule.get("subcommands"):
+                continue
+        subcommands = rule.get("subcommands")
+        if subcommands and not narrowed:
+            # Only the FIRST word after the prefix can be the subcommand of
+            # the command just matched -- but br takes global options there
+            # too (``br doctor --json undo`` runs undo), so the same
+            # normalization the outer match used is applied again to the
+            # rest. Matching anywhere would refuse ``doctor explain undo``,
+            # a read that merely names a subcommand; that is why this is
+            # separate from ``flags``.
+            inner = call_subcommand(rest)
+            if not (inner and inner[0] in subcommands):
                 continue
         return str(rule["why"])
     return None

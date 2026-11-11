@@ -553,12 +553,81 @@ def test_history_restore_is_refused_off_host_and_allowed_on_it():
         assert cli_beads.call_policy_reason(read, "remote") is None, read
 
 
-def test_doctor_is_refused_off_host():
-    """``doctor --repair`` rebuilds the database from the JSONL, discarding
-    anything it did not have. claunch never runs it itself, so the whole
-    subcommand is refused off-host."""
-    assert cli_beads.call_policy_reason(["doctor"], "local") is None
-    assert cli_beads.call_policy_reason(["doctor", "--repair"], "remote") is not None
+def test_doctor_repair_is_refused_off_host_but_diagnosis_is_not():
+    """``br doctor`` is DIAGNOSTICS; only its repair modes write.
+
+    Measured on br 0.7.1: a bare ``br doctor`` and ``br doctor --json``
+    write nothing and exit 1 for "findings present; --repair not
+    requested". Refusing the whole subcommand off-host -- the first version
+    of this rule -- took away a remote caller's ability to ask why its board
+    is unhealthy, which is the question that precedes a bad write rather
+    than following one. So the rule narrows to the writing shapes, like
+    ``sync``.
+
+    ``undo`` is a subcommand rather than a flag, and ``doctor explain undo``
+    is a read that merely NAMES it -- both facts are asserted here because
+    matching a subcommand anywhere in the argv would refuse that read.
+    """
+    reads = (["doctor"], ["doctor", "--json"], ["doctor", "health"],
+             ["doctor", "capabilities"], ["doctor", "ls"],
+             ["doctor", "explain", "x"], ["doctor", "explain", "undo"],
+             ["doctor", "robot-docs"])
+    for read in reads:
+        assert cli_beads.call_policy_reason(read, "local") is None, read
+        assert cli_beads.call_policy_reason(read, "remote") is None, read
+
+    writes = (["doctor", "--repair"], ["doctor", "--repair=true"],
+              ["doctor", "-v", "--repair"], ["doctor", "--repair-indexes"],
+              ["doctor", "undo"], ["doctor", "undo", "latest"],
+              ["doctor", "--json", "undo"], ["doctor", "migrate-schema"])
+    for write in writes:
+        # Allowed on the board's own host (a person repairing their board),
+        # refused across the network.
+        assert cli_beads.call_policy_reason(write, "local") is None, write
+        assert cli_beads.call_policy_reason(write, "remote") is not None, write
+
+
+def test_sync_is_refused_by_flag_not_by_subcommand():
+    """The narrowest of the four, and the one that had to be checked by hand.
+
+    claunch itself runs ``br sync --import-only`` to rebuild a board from its
+    tracked JSONL (:func:`cli_beads.create_board`, and ``init_board``'s
+    path). Refusing the subcommand would refuse the daemon's own recovery.
+    ``--rebuild`` is the variant that treats the JSONL as authoritative and
+    removes database entries the JSONL lacks, so the flag is what is refused.
+
+    Both spellings of the flag are matched because br accepts both.
+    """
+    assert cli_beads.call_policy_reason(["sync", "--import-only"], "local") is None
+    assert cli_beads.call_policy_reason(["sync", "--import-only"], "remote") is not None
+    assert cli_beads.call_policy_reason(["sync", "--rebuild"], "remote") is not None
+    assert cli_beads.call_policy_reason(
+        ["sync", "--import-only", "--skip-invalid-records"], "remote") is not None
+    # The bare subcommand and its export/read modes stay open: they are how
+    # a board is written out, not how it is replaced.
+    assert cli_beads.call_policy_reason(["sync", "--flush-only"], "remote") is None
+    assert cli_beads.call_policy_reason(["sync", "--status"], "remote") is None
+    assert cli_beads.call_policy_reason(["sync", "--witness"], "remote") is None
+
+
+def test_the_narrow_rules_do_not_touch_the_ordinary_commands():
+    """The direction the erasure tests cannot measure: a rule that refuses
+    too much passes every "it was refused" test.
+
+    Every command the daemon and the dashboard actually run, on the remote
+    side where the narrow rules are live. A false refusal here would take
+    the board page down for whoever is reaching it over a network.
+    """
+    ordinary = (
+        ["list"], ["show", "x"], ["comments", "add", "x", "-m", "y"],
+        ["update", "x", "--status", "open"], ["close", "x"],
+        ["dep", "add", "a", "b"], ["dep", "list", "x"], ["create", "--title", "t"],
+        ["config", "get", "k"], ["config", "list"], ["config", "schema"],
+        ["config", "path"], ["history", "list"], ["history", "diff", "b"],
+    )
+    for args in ordinary:
+        assert cli_beads.call_policy_reason(args, "local") is None, args
+        assert cli_beads.call_policy_reason(args, "remote") is None, args
 
 
 def test_sync_is_refused_by_flag_not_by_subcommand():
