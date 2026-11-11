@@ -85,15 +85,26 @@ function restoreCursor() {
       st.selected = saved.key;
       st.selectedLane = d.lane;
       renderPanel(); render();
+      revealLane(d.lane);
       return true;
     }
   }
   if (saved.lane && laneLabel(saved.lane)) {
     st.selected = null; st.selectedLane = saved.lane;
     renderPanel(); render();
+    revealLane(saved.lane);
     return true;
   }
   return false;
+}
+/* Bring a lane into sight by scrolling the lane area only: reopening the page
+   must not undo the fresh time window with a glide to an old decision. */
+function revealLane(lane) {
+  const ly = st.layout.laneY[lane];
+  if (ly === undefined || ly === null) return;
+  const viewH = st.height - AXIS_H - MAIN_H;
+  st.scrollY = Math.max(0, Math.min(ly - viewH * 0.4, Math.max(0, st.layout.total - viewH + 40)));
+  render();
 }
 /* Where keyboard focus belongs after an interaction (user, th-b8af04
    2026-11-12): a click on a control left it on a <select>/<button> or in the
@@ -488,9 +499,8 @@ function render() {
       const y = Y(r.y);
       const ix = 10 + l.depth * 14;
       const sel = st.selectedLane === l.id ? " lane-sel" : "";
-      const cur = cursor && cursor.lane === l.id ? " lane-cursor" : "";
       const id = l.kind === "issue" ? l.ref : l.kind === "session" ? l.ref : "";
-      G.push(`<g class="lane-row${sel}${cur} hit" data-lane="${esc(l.id)}"><rect class="lane-hit" x="0" y="${y}" width="${GUTTER}" height="${LANE_H}"/>`);
+      G.push(`<g class="lane-row${sel} hit" data-lane="${esc(l.id)}"><rect class="lane-hit" x="0" y="${y}" width="${GUTTER}" height="${LANE_H}"/>`);
       if (l.depth > 0) G.push(`<path class="lane-tree" d="M${ix - 8} ${y - 4}V${y + LANE_H / 2}H${ix - 2}"/>`);
       G.push(`<text class="lane-id" x="${ix}" y="${y + 17}">${esc(trunc(id, 22))}</text>`);
       const tx = ix + Math.min(150, 7 * Math.min(22, id.length) + 8);
@@ -546,6 +556,7 @@ function render() {
     }
     const d = p.d;
     if (cursor && cursor.key === d.key) M.push(`<circle class="cursor-halo" cx="${p.x}" cy="${my}" r="12"/>`);
+    else if (st.selected === d.key) M.push(`<circle class="sel-halo" cx="${p.x}" cy="${my}" r="11"/>`);
     M.push(glyph(d, p.x, my, 8, `data-dec="${esc(d.key)}"`));
     const ly = laneY[d.lane];
     const showProj = d.state === "open" || st.selected === d.key;

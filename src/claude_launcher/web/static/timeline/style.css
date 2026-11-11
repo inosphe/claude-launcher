@@ -76,7 +76,8 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 .lane-id { fill: var(--muted); font-size: 11px; font-family: ui-monospace, monospace; }
 .lane-row:hover .lane-hit { fill: color-mix(in srgb, var(--sel) 7%, transparent); }
 .lane-hit { fill: transparent; }
-.lane-sel .lane-hit { fill: color-mix(in srgb, var(--sel) 12%, transparent); }
+.lane-sel .lane-hit { fill: color-mix(in srgb, var(--sel) 16%, transparent); }
+.lane-sel .lane-id, .lane-sel .lane-text { fill: var(--sel); font-weight: 700; }
 .lane-tree { stroke: var(--line); fill: none; }
 .gutter-bg { fill: var(--surface); }
 .gutter-edge { stroke: var(--line); }
@@ -101,10 +102,11 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 /* the disc behind the cursor glyph: the ring alone was hard to find on a
    cluster of open diamonds (user, th-b8af04 2026-11-12) */
 .cursor-halo { fill: color-mix(in srgb, var(--sel) 26%, transparent); stroke: none; }
+/* the selected decision when it is not the next waiting one (a closed item
+   reopened from storage): the ring alone was easy to lose among the glyphs */
+.sel-halo { fill: color-mix(in srgb, var(--sel) 20%, transparent); stroke: none; }
 .cursor-text { fill: var(--sel); font-size: 11px; font-weight: 700; }
 .sel-ring { fill: none; stroke: var(--sel); stroke-width: 2; stroke-dasharray: 3 2; }
-.lane-cursor .lane-hit { fill: color-mix(in srgb, var(--sel) 16%, transparent); }
-.lane-cursor .lane-id, .lane-cursor .lane-text { fill: var(--sel); font-weight: 700; }
 .bundle { fill: var(--open-soft); stroke: var(--open); stroke-width: 1.5; }
 .bundle-done { fill: var(--surface-2); stroke: var(--other); stroke-width: 1.5; }
 .bundle-text { fill: var(--text); font-size: 11px; font-weight: 600; }

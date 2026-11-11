@@ -526,7 +526,8 @@ def test_the_cursor_is_saved_and_the_keyboard_comes_back():
     assert 'a.closest("textarea,#thread-text,#input-text,#reason")' in js
     # the cursor is drawn on the lane row as well as on the main line
     css = (STATIC / "timeline" / "style.css").read_text(encoding="utf-8")
-    assert ".lane-cursor .lane-hit" in css and ".cursor-halo" in css
-    assert 'const cur = cursor && cursor.lane === l.id ? " lane-cursor" : "";' in js
+    assert ".lane-sel .lane-id, .lane-sel .lane-text" in css
+    assert ".cursor-halo" in css and ".sel-halo" in css
+    assert 'const sel = st.selectedLane === l.id ? " lane-sel" : "";' in js
 
 
