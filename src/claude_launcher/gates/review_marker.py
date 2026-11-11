@@ -9,7 +9,9 @@ there, and nothing distinguished "it was right not to" from "it does not
 answer". This gate is the same rule as a machine check, so the step's ``ok``
 report is refused when the marker is not there.
 
-Three marker kinds are read, and the last one in comment order decides:
+Three marker kinds are read, and the last one decides -- last across the
+comments, and last within a comment (comment order plus line order is the
+order the reviewer wrote them):
 
 * ``REVIEWED: pass @ <tip>`` -- a review passed on that tip. The last marker
   being this one is the only shape that answers 0.
@@ -84,22 +86,47 @@ _SKIP_RE = re.compile(_MARK + r"REVIEW\s+SKIPPED\b", re.M)
 _TIP_RE = re.compile(_MARK + r"REVIEWED:\s*pass\s*@\s*([0-9a-fA-F]{7,40})\b", re.M)
 
 
-def kind(text: str) -> Optional[str]:
-    """Which marker this comment carries: ``pass`` / ``changes`` / ``skip`` /
-    None. A comment may be several lines and may carry more than one marker;
-    the one that comes first in the text decides, because the markers are read
-    as a sequence -- ``CHANGES REQUESTED`` quoting a later ``REVIEWED: pass``
-    is a request for changes with a citation in it."""
-    best: Optional[Tuple[int, str]] = None
+def markers(text: str) -> List[Tuple[int, str]]:
+    """Every marker in one comment, as ``(offset, kind)`` in text order.
+
+    A comment is a sequence of lines and may carry more than one marker: a
+    reviewer can state a pass and then withdraw it, or quote the pass it is
+    overruling. Each marker's offset is where its line starts, so sorting the
+    list (and the comments around it) gives the order the review happened in
+    -- which is what the markers are read as (claunch-mhydc.1).
+    """
+    found: List[Tuple[int, str]] = []
     for name, rx in (("pass", _PASS_RE), ("changes", _CHANGES_RE), ("skip", _SKIP_RE)):
         for m in rx.finditer(text):
-            if best is None or m.start() < best[0]:
-                best = (m.start(), name)
-    return best[1] if best else None
+            found.append((m.start(), name))
+    found.sort()
+    return found
 
 
-def _tip_of(text: str) -> str:
-    m = _TIP_RE.search(text)
+def last_marker(text: str) -> Optional[Tuple[int, str]]:
+    """``(offset, kind)`` of the marker this comment ends on, or None.
+
+    The **last** marker answers, for the same reason the last comment does:
+    the markers are a sequence of rulings, and a later one supersedes the
+    earlier. Reading the first marker instead (as this did before
+    claunch-mhydc.1) split the board's answer on a formatting choice -- one
+    comment holding ``REVIEWED: pass @ <tip>`` above ``CHANGES REQUESTED @
+    <tip>`` answered 0, while the same two lines as two comments answered 1.
+    """
+    found = markers(text)
+    return found[-1] if found else None
+
+
+def kind(text: str) -> Optional[str]:
+    """Which marker this comment ends on: ``pass`` / ``changes`` / ``skip`` /
+    None."""
+    last = last_marker(text)
+    return last[1] if last else None
+
+
+def _tip_of(text: str, at: int = 0) -> str:
+    """The tip named by the first pass marker at or after ``at``."""
+    m = _TIP_RE.search(text, at)
     return m.group(1) if m else ""
 
 
@@ -124,17 +151,17 @@ def judge(comments: Iterable[Any], tip: str = "",
     repository at all.
     """
     rows = [_text(c) for c in comments]
-    last: Optional[Tuple[str, str]] = None            # (kind, text)
+    last: Optional[Tuple[str, str, int]] = None       # (kind, text, offset)
     for text in rows:
-        k = kind(text)
-        if k:
-            last = (k, text)
+        found = last_marker(text)
+        if found:
+            last = (found[1], text, found[0])
     if last is None:
         return BLOCKED, (
             f"no review marker in the issue's {len(rows)} comment(s): the last "
             f"`REVIEWED: pass @ <tip>` is missing, so this branch has not been "
             f"reviewed")
-    k, text = last
+    k, text, at = last
     if k == "changes":
         return BLOCKED, (
             f"the last review marker is `CHANGES REQUESTED` and no later "
@@ -143,7 +170,7 @@ def judge(comments: Iterable[Any], tip: str = "",
         return BLOCKED, (
             f"the last review marker is `REVIEW SKIPPED` (the round went on "
             f"without review): {text.strip()[:200]}")
-    marked = _tip_of(text)
+    marked = _tip_of(text, at)
     if tip:
         if not marked:
             return BLOCKED, (

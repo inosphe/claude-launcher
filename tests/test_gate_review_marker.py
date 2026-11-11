@@ -75,6 +75,64 @@ def test_a_change_request_that_quotes_a_later_pass_is_still_a_change_request():
     assert gate.kind(text) == "changes"
 
 
+# --------------------------------------------------------------------------- #
+# the order inside one comment (claunch-mhydc.1)
+# --------------------------------------------------------------------------- #
+def test_a_pass_above_a_change_request_in_one_comment_is_blocked():
+    """Two lines in one comment carry the same ruling as two comments.
+
+    The gate read the *first* marker of each comment, so a reviewer stating a
+    pass and withdrawing it in the same comment answered 0 while the same two
+    lines as two comments answered 1 -- the board's answer turned on a
+    formatting choice. Comment order plus line order is the order the reviewer
+    wrote the rulings in.
+    """
+    one = (f"{PASS}\n"
+           "CHANGES REQUESTED @ b0: 위 pass 는 무효로 한다 -- 이름을 고쳐라")
+    assert gate.judge([one])[0] == gate.BLOCKED
+    assert gate.judge(one.split("\n"))[0] == gate.BLOCKED
+
+
+def test_a_change_request_above_a_pass_in_one_comment_is_ok():
+    """The other direction: the reviewer amends their own change request."""
+    one = ("CHANGES REQUESTED @ b0: 이름을 고쳐라\n"
+           "REVIEWED: pass @ b0c1d2e")
+    assert gate.judge([one])[0] == gate.PASS
+    assert gate.judge(one.split("\n"))[0] == gate.PASS
+
+
+def test_the_two_shapes_of_one_ruling_agree():
+    """Whatever a board does with line breaks, the answer is the same."""
+    lines = [PASS, "REVIEW SKIPPED: 리뷰어가 없다"]
+    assert gate.judge(["\n".join(lines)])[0] == gate.judge(lines)[0] == gate.BLOCKED
+    assert gate.judge(["\n\n".join(lines)])[0] == gate.BLOCKED
+
+
+def test_the_tip_is_read_from_the_marker_that_decided():
+    """A comment that names a tip above and again below must report the one
+    the deciding marker carries, not the first ``@ <hex>`` in the text."""
+    one = ("REVIEWED: pass @ aaaa111\n"
+           "REVIEWED: pass @ bbbb222\n")
+    code, why = gate.judge([one])
+    assert code == gate.PASS
+    at = gate.last_marker(one)[0]
+    assert gate._tip_of(one, at) == "bbbb222"
+    assert "bbbb222" in why, why
+
+
+def test_markers_are_enumerated_in_text_order():
+    """``markers()`` is the primitive the ordering rule rests on: it must
+    report every marker with the offset of its line, in the order written."""
+    text = ("CHANGES REQUESTED @ b0: 고쳐라\n"
+            "REVIEWED: pass @ b0c1d2e\n"
+            "- REVIEW SKIPPED: 리뷰어가 없다\n")
+    got = gate.markers(text)
+    assert [k for _, k in got] == ["changes", "pass", "skip"], got
+    offsets = [off for off, _ in got]
+    assert offsets == sorted(offsets), offsets
+    assert text[offsets[1]:].startswith("REVIEWED: pass @ b0c1d2e")
+
+
 def test_a_pass_marker_inside_a_change_request_line_does_not_pass():
     code, why = gate.judge(["CHANGES REQUESTED @ b0: REVIEWED: pass @ b1a2c3d 는 못 본다"])
     assert code == gate.BLOCKED, why
