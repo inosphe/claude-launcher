@@ -312,18 +312,26 @@ def metrics_snapshot(path: Path, *, limit: int, byte_limit: int) -> dict:
 
 
 def commit(path: Path, state: str, chart: str, events: list, *, legacy: list,
-           receipts: dict):
+           receipts: dict, replace_chart: bool = False):
     """Commit the complete state and its events together, before publishing JSON.
 
     The caller holds the run lock. ``chart`` may be None for an existing
     checkpoint (its committed definition is kept). The first import commits in a private DB
     before publishing it. Until publication the legacy files remain authoritative.
     Once published, a broken checkpoint must never fall back to those files.
+
+    ``replace_chart`` is the one door through which a live run's definition may
+    change (claunch-f1og0). The chart stays fixed against every other write:
+    a caller that did not ask for a replacement, and passes a chart text whose
+    digest differs from the committed one, is still refused. The replacement is
+    recorded in the journal by the caller (``definition_updated``), not here --
+    this function only lets the write through.
     """
     creating = not path.exists()
     if not creating:
         return _commit(path, state, chart, events, legacy=legacy,
-                       receipts=receipts, creating=False)
+                       receipts=receipts, creating=False,
+                       replace_chart=replace_chart)
     with atomic.scratch(path) as tmp:
         try:
             revision = _commit(tmp, state, chart, events, legacy=legacy,
@@ -351,7 +359,7 @@ def _publish(tmp: Path, path: Path) -> None:
 
 
 def _commit(path: Path, state: str, chart: str, events: list, *, legacy: list,
-            receipts: dict, creating: bool):
+            receipts: dict, creating: bool, replace_chart: bool = False):
     with connect(path, create=creating) as conn:
         conn.execute("BEGIN IMMEDIATE")
         if creating:
@@ -361,7 +369,11 @@ def _commit(path: Path, state: str, chart: str, events: list, *, legacy: list,
         else:
             previous = _snapshot(conn)
             if chart is not None and previous["chart_sha"] != digest(chart):
-                raise CheckpointError("chart changed within a run; preserve and recover the slot")
+                if not replace_chart:
+                    raise CheckpointError(
+                        "chart changed within a run; preserve and recover the slot")
+                conn.execute("UPDATE definition SET body=?, sha=? WHERE id=1",
+                             (chart, digest(chart)))
             revision = previous["revision"] + 1
         for event in (legacy if creating else []) + events:
             body = json.dumps(event, ensure_ascii=False, default=str)

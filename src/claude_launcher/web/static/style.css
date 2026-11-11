@@ -12574,6 +12574,21 @@ body[data-page="timeline"] #notices { display: none; }
   overflow: hidden; text-overflow: ellipsis;
 }
 .term-subproc.fallback { background: #3a2f0b; color: #e3b341; border-color: #6b5313; }
+/* The header's definition-update control (cflow2def.js, claunch-f1og0): the
+   live run's workflow definition moved on. Blue when the new definition has a
+   seat for every live frame (press applies it); amber when it does not (press
+   reports which frame, applies nothing), the same amber the sub procedure
+   chip uses for a fallback. */
+.term-btn.defupdate-chip {
+  font-size: 11px; padding: 2px 8px; border-radius: 10px;
+  background: #10202e; color: #79c0ff; border: 1px solid #1f3a52;
+  white-space: nowrap; font-weight: 600;
+}
+.term-btn.defupdate-chip:hover { background: #16324a; }
+.term-btn.defupdate-chip.defupdate-blocked {
+  background: #3a2f0b; color: #e3b341; border-color: #6b5313;
+}
+.term-btn.defupdate-chip.busy { opacity: 0.6; cursor: progress; }
 .subproc-host { padding: 8px 12px; overflow: auto; height: 100%; box-sizing: border-box; }
 .subproc-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 12px; }
 .subproc-task { font-weight: 600; }

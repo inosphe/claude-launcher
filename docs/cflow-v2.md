@@ -2903,6 +2903,60 @@ params(워크플로에서는 같은 이름의 시작 입력): `issue`(필수, �
 내보내지 않는다. 검사는 `tests/test_cflow2_relay_demo.py`가 한다. 구조 검사는 세 정의
 모두에 돌고, 팩은 임시 프로젝트에 설치한 뒤 실제로 호출해 본문의 첫 작업까지 확인한다.
 
+### 2.16 실행 중인 런의 정의 갱신 (claunch-f1og0)
+
+런의 차트는 시작할 때 고정된다(`chart.json`). 그래서 정의를 고쳐도 이미 도는 런에는
+닿지 않고, 회차 경계(`recur`, 2.1)에 이르러야 적용된다. 권한 게이트·단계·capability
+처럼 실행 구조에 관계되는 변경은 그 경계가 몇 시간 뒤일 수 있어 기다릴 수 없다.
+사람이 그 갱신을 지금 적용한다.
+
+**적용 조건 — 살아 있는 callstack이 자리를 지킬 때만.** 갱신은 살아 있는 인스턴스를
+새 차트의 노드에 다시 붙이는 일이다. 판정은 세 축을 모두 만족해야 하고, 하나라도
+어긋나면 거절한다(`runtime.match_instances`).
+
+| 축 | 조건 | 어긋날 때 |
+|---|---|---|
+| 노드 id | 인스턴스의 `node`가 새 차트에 있다 | `no node with this id` |
+| 타입 | 같은 id의 노드 타입이 같다 | `node type changed` |
+| 부모 체인 | 새 차트의 `parent`가 살아 있는 부모 인스턴스의 노드와 같다 | `parent chain changed` |
+
+태스크 노드 id는 `nodes:` 아래 이름이다(`frontend._compile_task`). 프롬프트·게이트를
+고치거나 단계를 더해도 그 id는 그대로이므로, 가장 흔한 변경은 통과한다. 태스크 이름을
+바꾸면 id가 바뀌어 거절된다 — 그때는 거절이 안전한 실패이고, 어긋난 프레임이 근거로
+보고된다.
+
+**자리 옮김(재배치).** id 매칭은 `seq`의 `frame['idx']`와 `cond`의 `frame['branch']`를
+지켜 주지 않는다. 살아 있는 단계 앞에 단계를 끼우면 그 뒤 인덱스가 전부 밀려, 런이
+다음에 엉뚱한 형제로 진행한다. 그래서 적용은 각 프레임의 인덱스를 살아 있는 자식의
+노드 id에서 다시 계산한다(`runtime._reseat_frames`). 저널의 `definition_updated.reseated`가
+그 수다.
+
+**적용하지 않는 것.** 이미 실행 중인 태스크의 프롬프트는 다시 띄우지 않는다. 바뀌는
+것은 런이 아직 들어가지 않은 구조, 그 게이트, capability다. 근거는 요청 자체다:
+「프롬프트 변경까지 소급해서 전달할 필요는 없고, 권한 게이트 등이 새로 반영되는게 급해」.
+
+**차트 고정의 나머지는 그대로.** `checkpoint._commit`은 이제 `replace_chart=True`를
+받은 커밋에만 다른 차트 텍스트를 통과시킨다. 그 밖의 모든 쓰기는 이전처럼
+`chart changed within a run`으로 거절한다. `chart.json`은 체크포인트의 사본이므로
+교체 시 함께 다시 쓴다(`store.commit`).
+
+**판정과 표면.** `runtime.definition_check`가 read-only로 `none`·`same`·`differs`·
+`mismatch`·`unreadable`을 낸다. 비교는 차트의 내용이고, `source`(컴파일한 파일 경로)와
+`src`(파일:줄)는 빼고 센다 — 데몬이 패키지를 `<데몬 디렉터리>/cflow2-package`로
+고정하므로 그 두 값은 정의가 그대로여도 달라진다(`runtime.chart_digest`).
+
+데몬은 기동할 때 한 번만 검사한다(`daemon/cflow2_definition.py`). 대상은
+`session_category`가 running·hold·paused이고 그 슬롯에 살아 있는 런
+(`runtime.LIVE_STATUSES`)이 있는 세션뿐이다. 주기 폴링은 없다 — 정의는 드물게 바뀌고,
+폴링은 거의 항상 「변화 없음」인 사실을 위해 런마다 컴파일을 되풀이한다. 판정은 프로세스
+메모리에 남고, 측정하지 않은 슬롯은 `unmeasured`로 읽혀 아무것도 표시하지 않는다.
+
+표면은 셋이다: `GET /api/cflow2/definition-check`(판정), `POST
+/api/cflow2/definition-update`(적용, 거절은 409와 어긋난 프레임), 그리고 세션
+헤더바의 `⇧` 컨트롤(`web/static/cflow2def.js`)이다. 헤더바는 `/api/cflow2/rail`
+행의 `definition_update`만 읽고, 적용할 것이 없으면 그리지 않는다. 자리가 없는
+프레임이 있으면 누른 색이 호박색이고, 눌러도 서버가 409로 어긋난 프레임을 돌려준다.
+
 ## 3. IR
 
 IR은 JSON으로 직렬화되는 statechart다. 버전은 `ir_version`(현재 1)으로 표시한다.
@@ -2966,7 +3020,7 @@ wait 노드에는 `undecided_max`가 붙는다.
 
 | 파일 | 내용 |
 |---|---|
-| `chart.json` | 시작 시점의 IR 스냅샷 사본. 시작 입력(2.6)은 스냅샷 전에 차트에 반영된다 |
+| `chart.json` | 시작 시점의 IR 스냅샷 사본. 시작 입력(2.6)은 스냅샷 전에 차트에 반영된다. 사람이 정의 갱신을 적용하면(`runtime.update_definition`, 2.15) 새 차트로 다시 쓰인다 |
 | `state.json` | 활성 구성(active configuration), 데이터 모델, 노드별 방문 수, 위임 실행 단위, 드라이버 세션(`driver`), 중첩 위임 런이면 상위 런 위치(`parent`) |
 | `journal.jsonl` | 추가만 하는 이벤트 로그 |
 | `receipts/` | 위임 실행 단위의 영수증 |

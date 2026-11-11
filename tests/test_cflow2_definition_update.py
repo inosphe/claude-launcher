@@ -1,0 +1,382 @@
+"""Replacing a live v2 run's definition without losing its callstack
+(claunch-f1og0).
+
+A run's chart is a snapshot taken at start, so a definition edited on disk
+never reached a run already in flight -- only the next round did. An operator
+who adds a permission gate or a step should not have to wait for a boundary
+that may be hours away, so a person can apply the new definition to a live run.
+
+The constraint the user set: the live callstack is kept, and the update is
+refused when it cannot be kept. Matching is by node id, parent chain and node
+type -- a task's id is its author name, so editing prompts, adding a gate or
+adding a step leaves the ids alone, while renaming a task changes them.
+
+    match_instances   the three axes, and which one failed
+    definition_check  differs / same / mismatch / unreadable, read-only
+    update_definition apply, keeping every frame's seat
+"""
+
+from __future__ import annotations
+
+import textwrap
+
+import pytest
+
+from claude_launcher.cflow2 import frontend, runtime
+from claude_launcher.cflow2.store import RunStore
+
+T0 = 1_000_000.0
+
+# A small shape with two steps under a seq. `gate` is added mid-run by the
+# tests to stand for a permission gate arriving in a definition edit.
+BASE = """
+cflow: 2
+name: defupd
+nodes:
+  intake: {prompt: I}
+  work: {prompt: W}
+  wrap: {prompt: X}
+body:
+  seq:
+    - intake
+    - work
+    - wrap
+"""
+
+# The same shape with a step inserted BEFORE `work`. Every task id survives;
+# only the seq's positional index moves. This is the case id matching alone
+# does not protect (claunch-f1og0).
+WITH_GATE = """
+cflow: 2
+name: defupd
+nodes:
+  intake: {prompt: I}
+  gate: {prompt: G, ask: {prompt: "allow this?"}}
+  work: {prompt: W}
+  wrap: {prompt: X}
+body:
+  seq:
+    - intake
+    - gate
+    - work
+    - wrap
+"""
+
+# `work` renamed `labour`: its node id changes, so the live frame has no seat.
+RENAMED = """
+cflow: 2
+name: defupd
+nodes:
+  intake: {prompt: I}
+  labour: {prompt: W}
+  wrap: {prompt: X}
+body:
+  seq:
+    - intake
+    - labour
+    - wrap
+"""
+
+
+def _write_definition(cwd, text):
+    target = cwd / ".claunch" / "workflows" / "v2"
+    target.mkdir(parents=True, exist_ok=True)
+    path = target / "defupd.yaml"
+    path.write_text(textwrap.dedent(text), encoding="utf-8")
+    return path
+
+
+@pytest.fixture(autouse=True)
+def _no_session(monkeypatch):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    monkeypatch.delenv("CLAUNCH_SCRATCH", raising=False)
+
+
+class R:
+    """A live run started from ``BASE``, with the project layer in ``cwd``."""
+
+    def __init__(self, tmp_path, src=BASE):
+        self.cwd = tmp_path
+        self.cwd_s = str(tmp_path)
+        self.scope = "t"
+        _write_definition(tmp_path, src)
+        self.chart = frontend.compile_text(textwrap.dedent(src))
+        self.st = runtime.start(self.chart, cwd=self.cwd_s, scope=self.scope,
+                                caps={}, now=T0)
+
+    def kw(self):
+        return {"cwd": self.cwd_s, "scope": self.scope, "now": T0}
+
+    def edit(self, src):
+        _write_definition(self.cwd, src)
+
+    def tasks(self):
+        return [t["label"] for t in self.st.get("tasks", [])]
+
+    def do(self, label):
+        hit = [t["instance"] for t in self.st["tasks"] if t["label"] == label]
+        self.st = runtime.report(hit[0], "ok", None, **self.kw())
+
+    def state(self):
+        return RunStore(self.cwd_s, self.scope).load_state()
+
+    def chart_now(self):
+        return RunStore(self.cwd_s, self.scope).load_chart()
+
+
+# -- the three matching axes -------------------------------------------------
+
+
+def test_a_matching_definition_is_applied_and_the_callstack_kept(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")                       # live frame: `work`, under the seq
+    assert r.tasks() == ["work"]
+    r.edit(WITH_GATE)
+    out = runtime.update_definition(**r.kw(), by="user")
+    assert out["applied"] is True and out["before"] != out["after"]
+    # The frame is still `work` -- not restarted, not moved.
+    assert r.tasks() == ["work"]
+    state = r.state()
+    inst = {v["node"] for v in state["inst"].values() if v.get("await") or v["node"] == "work"}
+    assert inst == {"work"}
+    # The committed definition is the new one, on disk too.
+    assert "gate" in r.chart_now().nodes
+    assert "gate" in RunStore(r.cwd_s, r.scope).load_chart().nodes
+
+
+def test_the_definition_update_is_journaled_with_both_digests(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    r.edit(WITH_GATE)
+    out = runtime.update_definition(**r.kw(), by="user")
+    ev = [e for e in runtime.journal(cwd=r.cwd_s, scope=r.scope)
+          if e["event"] == "definition_updated"][-1]
+    assert ev["before"] == out["before"] and ev["after"] == out["after"]
+    assert ev["by"] == "user" and ev["source"].endswith("defupd.yaml")
+
+
+def test_a_renamed_task_has_no_seat_and_the_update_is_refused(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    r.edit(RENAMED)
+    with pytest.raises(runtime.FlowError, match="definition update refused"):
+        runtime.update_definition(**r.kw(), by="user")
+    # Nothing was written: the run still holds the old definition and place.
+    assert r.tasks() == ["work"]
+    assert "labour" not in r.chart_now().nodes
+    assert not [e for e in runtime.journal(cwd=r.cwd_s, scope=r.scope)
+                if e["event"] == "definition_updated"]
+
+
+def test_a_changed_node_type_has_no_seat(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    # `work` becomes a choose: same id, different type. A combinator's `id:`
+    # is written beside the combinator key, not inside its spec.
+    r.edit("""
+    cflow: 2
+    name: defupd
+    nodes:
+      intake: {prompt: I}
+      wrap: {prompt: X}
+    body:
+      seq:
+        - intake
+        - id: work
+          choose:
+            chooser: agent
+            options:
+              a: {then: []}
+        - wrap
+    """)
+    with pytest.raises(runtime.FlowError, match="node type changed"):
+        runtime.update_definition(**r.kw(), by="user")
+
+
+def test_a_changed_parent_chain_has_no_seat(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    # `work` moves out of the seq into a nested list: same id, same type,
+    # different parent chain (the seq is now `body.1`).
+    r.edit("""
+    cflow: 2
+    name: defupd
+    nodes:
+      intake: {prompt: I}
+      work: {prompt: W}
+      wrap: {prompt: X}
+    body:
+      seq:
+        - intake
+        - seq:
+            - work
+        - wrap
+    """)
+    with pytest.raises(runtime.FlowError, match="parent chain changed"):
+        runtime.update_definition(**r.kw(), by="user")
+
+
+def test_a_removed_node_has_no_seat(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    r.edit("""
+    cflow: 2
+    name: defupd
+    nodes:
+      intake: {prompt: I}
+      wrap: {prompt: X}
+    body:
+      seq:
+        - intake
+        - wrap
+    """)
+    with pytest.raises(runtime.FlowError, match="no node with this id"):
+        runtime.update_definition(**r.kw(), by="user")
+
+
+# -- what the check reports ------------------------------------------------
+
+
+def test_the_check_reports_same_before_any_edit(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    found = runtime.definition_check(**r.kw())
+    assert found["state"] == "same" and found["workflow"] == "defupd"
+
+
+def test_the_check_reports_differs_and_names_no_problems(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    r.edit(WITH_GATE)
+    found = runtime.definition_check(**r.kw())
+    assert found["state"] == "differs" and found["problems"] == []
+    assert found["snapshot"] != found["current"]
+
+
+def test_the_check_reports_mismatch_with_the_blocking_frame(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    r.edit(RENAMED)
+    found = runtime.definition_check(**r.kw())
+    assert found["state"] == "mismatch"
+    assert [p["node"] for p in found["problems"]] == ["work"]
+    assert "no node with this id" in found["problems"][0]["why"]
+
+
+def test_the_check_is_read_only(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    before = r.state()
+    r.edit(WITH_GATE)
+    runtime.definition_check(**r.kw())
+    assert r.state() == before
+    assert "gate" not in r.chart_now().nodes
+
+
+def test_a_missing_definition_is_unreadable_not_a_crash(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    (tmp_path / ".claunch" / "workflows" / "v2" / "defupd.yaml").unlink()
+    found = runtime.definition_check(**r.kw())
+    assert found["state"] == "unreadable" and found["reason"]
+
+
+def test_the_check_on_an_empty_slot_says_none(tmp_path):
+    found = runtime.definition_check(cwd=str(tmp_path), scope="nobody", now=T0)
+    assert found["state"] == "none"
+
+
+# -- applying it ------------------------------------------------------------
+
+
+def test_applying_twice_reports_already_current(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    r.edit(WITH_GATE)
+    assert runtime.update_definition(**r.kw(), by="user")["applied"] is True
+    again = runtime.update_definition(**r.kw(), by="user")
+    assert again["applied"] is False and "already runs" in again["reason"]
+
+
+def test_a_stale_page_is_refused_by_run_id(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    r.edit(WITH_GATE)
+    with pytest.raises(runtime.FlowError, match="run changed"):
+        runtime.update_definition(**r.kw(), expected_run="1-other", by="user")
+
+
+def test_a_finished_run_cannot_take_an_update(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    r.do("work")
+    r.do("wrap")
+    r.edit(WITH_GATE)
+    with pytest.raises(runtime.FlowError, match="start a new one"):
+        runtime.update_definition(**r.kw(), by="user")
+
+
+def test_the_seq_index_follows_the_live_child_after_an_insertion(tmp_path):
+    """A step inserted BEFORE the live one shifts every later index.
+
+    Id matching says nothing about a seq's ``frame['idx']``, so without the
+    re-seat the run would advance from `work` into `gate` -- the wrong
+    sibling. This is what `_reseat_frames` exists for.
+    """
+    r = R(tmp_path)
+    r.do("intake")                       # seq is at idx 1 (`work`)
+    r.edit(WITH_GATE)                    # `work` is now idx 2
+    out = runtime.update_definition(**r.kw(), by="user")
+    assert out["applied"] is True and out["reseated"] == 1
+    r.do("work")
+    # After the live step, the run must go to `wrap`, not back to `gate`.
+    assert r.tasks() == ["wrap"]
+
+
+def test_a_frame_with_no_child_entry_needs_no_reseat(tmp_path):
+    r = R(tmp_path)
+    r.do("intake")
+    r.edit(BASE.replace("prompt: W", "prompt: W2"))
+    out = runtime.update_definition(**r.kw(), by="user")
+    assert out["applied"] is True and out["reseated"] == 0
+
+
+def test_the_chart_json_projection_follows_the_replacement(tmp_path):
+    """`chart.json` is a projection of the checkpoint; a replacement that left
+    it stale would make recovery report a difference and hand a checkpoint-less
+    reader the old definition."""
+    r = R(tmp_path)
+    r.do("intake")
+    r.edit(WITH_GATE)
+    runtime.update_definition(**r.kw(), by="user")
+    text = (tmp_path / ".cflow2" / "runs" / "t@main" / "chart.json")
+    if not text.exists():
+        text = RunStore(r.cwd_s, r.scope).chart_path
+    assert "gate" in text.read_text(encoding="utf-8")
+
+
+def test_an_ordinary_save_still_refuses_a_changed_chart(tmp_path):
+    """The replacement door is the ONLY door, and it has to be asked for.
+
+    ``checkpoint.commit`` keeps refusing different chart text unless the
+    caller passes ``replace_chart=True`` -- so the fixity guarantee is not
+    weakened for any other writer, and a bug that started passing a new chart
+    to a normal commit would still be caught here.
+    """
+    from claude_launcher.cflow2 import checkpoint
+    from claude_launcher.cflow2 import ir
+
+    r = R(tmp_path)
+    r.do("intake")
+    st = RunStore(r.cwd_s, r.scope)
+    committed = st.load_chart()
+    other = ir.Chart.from_json(committed.to_json())
+    other.name = "different"
+    state = checkpoint.encode(st.load_state())
+    with pytest.raises(checkpoint.CheckpointError, match="chart changed within a run"):
+        checkpoint.commit(st.checkpoint_path, state, other.to_json(), [],
+                          legacy=[], receipts={})
+    # ...and the same commit with the door asked for goes through.
+    checkpoint.commit(st.checkpoint_path, state, other.to_json(), [],
+                      legacy=[], receipts={}, replace_chart=True)
+    assert st.load_chart().name == "different"

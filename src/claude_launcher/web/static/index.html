@@ -495,6 +495,16 @@
            title. A click opens the sub procedure pane. Rendered by
            SubprocUi.header() (subprocs.js) from the /api/cflow2/rail row. -->
       <span id="term-subproc" class="term-subproc hidden" role="button" tabindex="0"></span>
+      <!-- The run's workflow definition moved on and the live run can take it
+           without losing its place (claunch-f1og0). A button, not a chip: the
+           header is where the reader is when they notice, and applying it is
+           one press. Hidden unless this daemon start's sweep measured a
+           difference for this session's run (the rail row's
+           `definition_update`). Amber when the new definition has no seat for
+           some live frame -- the press then reports which frame, and applies
+           nothing. Owned by DefinitionUpdateUi.header() (cflow2def.js). -->
+      <button id="term-defupdate" class="term-btn defupdate-chip hidden" type="button"
+              title="apply the updated workflow definition to this live run"></button>
       <!-- The name, and beside it the way back to that name in the rail. The
            list is a monitor of twenty-odd sessions in a 260px column: the row
            for the one you are typing in is as likely to be scrolled out of
@@ -1960,6 +1970,7 @@
 <script src="static/category-page.js"></script>
 <script src="static/packs-pane.js"></script>
 <script src="static/subprocs.js"></script>
+<script src="static/cflow2def.js"></script>
 <script src="static/durable-flow.js"></script>
 <script src="static/qa-pane.js"></script>
 <script src="static/threads-pane.js"></script>

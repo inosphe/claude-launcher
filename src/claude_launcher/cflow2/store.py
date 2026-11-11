@@ -366,7 +366,8 @@ class RunStore:
         self.commit(state, [])
 
     def commit(self, state: Dict[str, Any], events: List[Dict[str, Any]], *,
-               touch: Optional[str] = None) -> None:
+               touch: Optional[str] = None,
+               chart: Optional[ir.Chart] = None) -> None:
         """One durable state/event transaction. Caller holds the run lock.
 
         ``touch`` names a timestamp key set to now only when the commit
@@ -374,12 +375,19 @@ class RunStore:
         save that would only move that stamp writes nothing, and ``state``
         keeps the committed stamp.
 
+        ``chart`` is the definition-update door (claunch-f1og0): passing a
+        Chart makes this commit replace the run's committed definition and
+        re-project ``chart.json``. Without it the definition stays fixed
+        against the write, as it always has. The caller has already checked
+        that every live instance matches the new chart.
+
         Existing JSON-only runs migrate on their first successful write. A
         corrupt legacy file is never silently imported or replaced.
         """
         self.dir.mkdir(parents=True, exist_ok=True)
         creating = not self.checkpoint_path.exists()
-        if touch and not creating and not events:
+        replace = chart is not None and not creating
+        if touch and not creating and not events and not replace:
             previous = self._read(checkpoint.read_state, self.checkpoint_path)
             stamp = previous.get(touch)
             if stamp is not None:
@@ -393,6 +401,7 @@ class RunStore:
         if touch:
             state[touch] = utcnow()
         text = checkpoint.encode(state)
+        chart_text = chart.to_json() if chart is not None else None
         legacy = []
         receipts = {}
         try:
@@ -410,19 +419,28 @@ class RunStore:
                 receipts = {p.name: p.read_text(encoding="utf-8")
                             for p in self.receipts_dir.glob("*") if p.is_file()}
             else:
-                chart = None  # kept; checkpoint.commit verifies it under the write lock
+                if not replace:
+                    chart = None  # kept; checkpoint.commit verifies it under the write lock
+                elif chart_text is not None:
+                    chart = chart_text
                 if (self._read(checkpoint.read_state_text, self.checkpoint_path) == text
-                        and not events):
+                        and not events and not replace):
                     return
             stamped = [dict(ev, ts=ev.get("ts", utcnow())) for ev in events]
             checkpoint.commit(self.checkpoint_path, text, chart, stamped,
-                              legacy=legacy, receipts=receipts)
+                              legacy=legacy, receipts=receipts,
+                              replace_chart=replace)
         except (checkpoint.CheckpointError, OSError, ValueError) as exc:
             raise StoreError(f"cannot commit run {self.scope}: {exc}") from exc
         # The database has committed. Projection failure must not turn a
         # successful operation into a retry (and repeat its external effects).
         try:
             _atomic_write(self.state_path, text)
+            if replace and chart_text is not None:
+                # chart.json is a projection of the checkpoint; a replacement
+                # that left it stale would make recovery report a difference
+                # (and a reader without the checkpoint would run the old chart).
+                _atomic_write(self.chart_path, chart_text)
             self._append_json(stamped)
         except OSError:
             log.exception("committed cflow2 checkpoint; JSON export failed in %s; "

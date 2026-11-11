@@ -179,6 +179,46 @@ def _with_drift(entries: List[dict], cwd: str) -> List[dict]:
     return out
 
 
+#: What a run with no measured definition verdict reports. ``state`` is the
+#: vocabulary ``runtime.definition_check`` uses; ``unmeasured`` means this
+#: daemon start's sweep did not look at this slot (it watches the running,
+#: hold and paused sessions only, claunch-f1og0).
+DEFINITION_UNMEASURED = "unmeasured"
+
+
+def definition_update_view(cwd: str, scope: str, state: Optional[dict] = None) -> dict:
+    """The run page's and the session header's definition-update fact.
+
+    Three sources, in order: the verdict this daemon start's sweep measured
+    (:mod:`..daemon.cflow2_definition`), the one the page's own check wrote,
+    and -- when neither exists -- ``unmeasured``. A finished run reports
+    ``none``: nothing can be applied to it, so the header shows nothing.
+
+    ``state`` from ``runtime.definition_check`` is what every surface reads:
+    ``same`` needs no update, ``differs`` can be applied and keeps the
+    callstack, ``mismatch`` names the frames that have no seat, and
+    ``unreadable`` means the definition could not be reloaded.
+    """
+    from . import cflow2_definition
+    from ..cflow2 import runtime
+
+    try:
+        st = store2.RunStore(cwd, scope)
+        if not st.exists():
+            return {"state": "none"}
+        run_state = state if isinstance(state, dict) else st.load_state()
+    except Exception as exc:  # noqa: BLE001 - shown, not raised
+        return {"state": "unreadable", "reason": str(exc)}
+    if run_state.get("status") not in runtime.LIVE_STATUSES:
+        return {"state": "none"}
+    found = cflow2_definition.verdict(str(st.cwd), st.scope)
+    out = dict(found) if found else {"state": DEFINITION_UNMEASURED}
+    recorded = run_state.get(runtime.DEFINITION_UPDATE)
+    if isinstance(recorded, dict):
+        out["last_update"] = recorded
+    return out
+
+
 def v2_names(cwd: str) -> List[str]:
     return [e["name"] for e in startable(cwd) if not e.get("error")]
 
@@ -768,6 +808,10 @@ def run_detail(cwd: str, scope: str, prompts: bool = False,
         # The package files behind this workflow changed on disk after the
         # daemon pinned them; the daemon keeps serving its copy (claunch-nzrdb).
         "package_drift": drift_view(str(state.get("workflow") or ""), str(st.cwd)),
+        # The definition itself moved on and this live run can -- or cannot --
+        # take it while keeping its callstack (claunch-f1og0). The sweep's
+        # verdict when it has one, and the run's own answer otherwise.
+        "definition_update": definition_update_view(str(st.cwd), st.scope, state),
         "throughput": cflow2_metrics.observations(st),
         # Which nodes have a live instance (the active configuration and its
         # ancestors), and which of those wait on the outside.
@@ -1081,6 +1125,7 @@ def rail_entry(cwd: str, scope: str) -> Optional[dict]:
                 "workflow": None, "current": [], "owed": [], "optional": [],
                 "gated": False, "blocking": False,
                 "answers": [], "urgent_asks": [], "subprocs": [],
+                "definition_update": {"state": "unreadable", "reason": str(exc)},
                 "started": None, "updated": None,
                 "entered_at": None, "round": None, "round_now": None}
     inst = state.get("inst") or {}
@@ -1142,6 +1187,12 @@ def rail_entry(cwd: str, scope: str) -> Optional[dict]:
         # the same under "inputs"). "Spawn same setup" seeds a child's spawn
         # form from this row, so the workflow's variables come over with it.
         "inputs": (state.get("data") or {}).get("inputs"),
+        # Whether the definition this run started from has moved on, and
+        # whether the live callstack can take it (claunch-f1og0). The session
+        # header raises its update control from this field alone; it is the
+        # sweep's verdict, so a run the sweep did not measure reads
+        # ``unmeasured`` and shows nothing.
+        "definition_update": definition_update_view(str(st.cwd), st.scope, state),
     }
 
 

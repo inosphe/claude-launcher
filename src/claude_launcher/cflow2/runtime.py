@@ -254,6 +254,10 @@ class Run:
         self.after: List[Callable[[], Any]] = []
         #: Nested delegation runs to abort with this run's save.
         self.nested_aborts: List[Dict[str, Any]] = []
+        #: The chart this run's definition is being replaced with
+        #: (:func:`update_definition`, claunch-f1og0). ``save`` hands it to
+        #: the store's replacement door and clears it.
+        self.new_chart: Optional[ir.Chart] = None
 
     # -- persistence -----------------------------------------------------
     @classmethod
@@ -270,7 +274,8 @@ class Run:
         )
         # "updated" moves only with a change: a pass of the clock that changes
         # nothing writes no new checkpoint revision.
-        self.store.commit(self.state, self.events, touch="updated")
+        self.store.commit(self.state, self.events, touch="updated", chart=self.new_chart)
+        self.new_chart = None
         self.events = []
         for link in self.nested_aborts:
             _abort_nested(link)
@@ -5519,6 +5524,247 @@ def pending_move(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if isinstance(req, dict) and not req.get("decision"):
         return req
     return None
+
+
+# ---------------------------------------------------------------------------
+# replacing a live run's definition (claunch-f1og0)
+#
+# A run's chart was fixed at start: editing the definition changed nothing
+# until the next round (``_next_round_chart``). That is wrong for the changes
+# an operator needs to land mid-run -- a new permission gate, a new step, a
+# changed capability set -- which cannot wait for a round boundary that may be
+# hours away.
+#
+# The replacement keeps the live callstack. Matching is by node id plus the
+# parent chain plus the node type (the user's choice on claunch-f1og0): a task
+# node's id is its author name in ``nodes:`` (frontend._compile_task), so
+# editing a prompt, adding a gate or adding a step leaves it alone, while
+# renaming a task changes it -- and a rename is refused rather than guessed at.
+
+#: State key recording the last applied replacement: the definition the run
+#: now runs, so a second check does not offer the same update twice.
+DEFINITION_UPDATE = "definition_update"
+
+
+def chart_digest(chart: ir.Chart) -> str:
+    """Content digest of a chart, for "did the definition actually change?".
+
+    Two provenance fields are dropped first, because they move without the
+    definition changing and would otherwise report a change on every check:
+
+    - ``source`` is the file the chart was compiled from. The daemon pins the
+      package layer to ``<daemon dir>/cflow2-package/<name>.yaml`` and records
+      that path at start, while a reload by name resolves through the layers
+      to the live package directory -- different strings, same definition.
+    - ``src`` on every node is ``<basename>:<line>``, so any line inserted
+      anywhere in the file moves it.
+
+    What is left is what a person means by "the definition changed": the node
+    tree, its types, prompts, gates, capabilities and data.
+    """
+    import hashlib
+
+    data = chart.to_dict()
+    data.pop("source", None)
+    nodes = data.get("nodes")
+    if isinstance(nodes, dict):
+        for node in nodes.values():
+            if isinstance(node, dict):
+                node.pop("src", None)
+    text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _chart_parent(chart: ir.Chart, node_id: str) -> Optional[str]:
+    node = chart.nodes.get(node_id)
+    return node.parent if node is not None else None
+
+
+def match_instances(r: Run, chart: ir.Chart) -> List[Dict[str, Any]]:
+    """The live instances ``chart`` cannot carry, each with the axis that failed.
+
+    Three axes, all required (claunch-f1og0): the instance's node id exists in
+    the new chart; its node type is the same; and its parent chain is the same
+    sequence of node ids. An empty list means every live frame has a seat, so
+    the run's callstack survives the replacement.
+    """
+    problems: List[Dict[str, Any]] = []
+    for iid in sorted(r.inst):
+        inst = r.inst[iid]
+        node_id = str(inst.get("node") or "")
+        old = r.chart.nodes.get(node_id)
+        new = chart.nodes.get(node_id)
+        if new is None:
+            problems.append({"instance": iid, "node": node_id, "label": (old.label if old else None),
+                             "why": "no node with this id in the new definition"})
+            continue
+        if old is not None and old.type != new.type:
+            problems.append({"instance": iid, "node": node_id, "label": new.label or None,
+                             "why": f"node type changed: {old.type} -> {new.type}"})
+            continue
+        parent = inst.get("parent")
+        if parent is None:
+            if new.parent is not None:
+                problems.append({"instance": iid, "node": node_id, "label": new.label or None,
+                                 "why": "was the root frame; the new definition nests it under "
+                                        f"{new.parent!r}"})
+            continue
+        up = r.inst.get(parent)
+        if up is None:
+            problems.append({"instance": iid, "node": node_id, "label": new.label or None,
+                             "why": f"parent instance {parent!r} is not live"})
+            continue
+        want = str(up.get("node") or "")
+        if new.parent != want:
+            problems.append({"instance": iid, "node": node_id, "label": new.label or None,
+                             "why": f"parent chain changed: was under {want!r}, "
+                                    f"now under {new.parent!r}"})
+    return problems
+
+
+def _reseat_frames(r: Run, chart: ir.Chart) -> int:
+    """Point positional frames at the same child node in the new chart.
+
+    A ``seq`` keeps its place as an index into ``children`` and a ``cond`` as an
+    index into ``branches``. Matching by node id does not protect those two
+    indices: inserting a step *before* the live one shifts every later index,
+    and the run would then advance into the wrong sibling. This re-derives each
+    index from the live child's node id, so the callstack keeps its seat as
+    well as its identity. Returns how many frames were re-seated.
+    """
+    moved = 0
+    for iid, inst in r.inst.items():
+        node = chart.nodes.get(str(inst.get("node") or ""))
+        if node is None:
+            continue
+        kids = [c for c in r.children_of(iid) if r.inst[c].get("node")]
+        if not kids:
+            continue
+        child = str(r.inst[kids[0]]["node"])
+        frame = inst.setdefault("frame", {})
+        if node.type == ir.T_SEQ:
+            children = node.get("children") or []
+            if child in children and frame.get("idx") != children.index(child):
+                frame["idx"] = children.index(child)
+                moved += 1
+        elif node.type == ir.T_COND:
+            for i, br in enumerate(node.get("branches") or []):
+                if br.get("child") == child and frame.get("branch") != i:
+                    frame["branch"] = i
+                    moved += 1
+                    break
+    return moved
+
+
+def _definition_refs(state: Dict[str, Any]) -> List[str]:
+    refs = [str(state.get("workflow") or "")]
+    source = str(state.get("source") or "")
+    if source and source not in refs:
+        refs.append(source)
+    return [ref for ref in refs if ref]
+
+
+def current_chart(state: Dict[str, Any], cwd: Optional[str] = None) -> Tuple[Optional[ir.Chart], str]:
+    """The definition as the layers resolve it now, or ``(None, why)``."""
+    problems: List[str] = []
+    for ref in _definition_refs(state):
+        try:
+            return load_definition(ref, cwd), ""
+        except Exception as exc:  # noqa: BLE001 - the reason is reported, not raised
+            problems.append(f"{ref}: {exc}")
+    return None, "; ".join(problems) or "the run records no definition to reload"
+
+
+def definition_check(*, cwd: Optional[str] = None, scope: Optional[str] = None,
+                     now: Optional[float] = None, chart: Optional[ir.Chart] = None) -> Dict[str, Any]:
+    """Whether this run's definition moved on, and whether it can be applied.
+
+    ``state`` is one of:
+
+    - ``none``: no run in the slot.
+    - ``unreadable``: the definition could not be reloaded (``reason`` says why).
+    - ``same``: the run already runs the definition the layers resolve now.
+    - ``differs``: the definition changed and every live frame has a seat
+      (``problems`` is empty) -- the update can be applied.
+    - ``mismatch``: the definition changed but at least one live frame has no
+      seat; ``problems`` names each one.
+    """
+    st = RunStore(cwd, scope)
+    if not st.exists():
+        return {"state": "none", "scope": st.scope, "cwd": str(st.cwd)}
+    r = Run.load(st, now)
+    snapshot = r.chart
+    fresh = chart
+    if fresh is None:
+        fresh, why = current_chart(r.state, str(st.cwd))
+        if fresh is None:
+            return {"state": "unreadable", "reason": why, "workflow": r.state.get("workflow"),
+                    "scope": r.state.get("scope"), "snapshot": chart_digest(snapshot),
+                    "status": r.status, "run": r.state.get("run_id")}
+    if chart_digest(fresh) == chart_digest(snapshot):
+        return {"state": "same", "workflow": r.state.get("workflow"),
+                "scope": r.state.get("scope"), "snapshot": chart_digest(snapshot),
+                "status": r.status, "run": r.state.get("run_id")}
+    problems = match_instances(r, fresh)
+    return {
+        "state": "mismatch" if problems else "differs",
+        "workflow": r.state.get("workflow"), "scope": r.state.get("scope"),
+        "run": r.state.get("run_id"), "status": r.status,
+        "snapshot": chart_digest(snapshot), "current": chart_digest(fresh),
+        "source": fresh.source or None, "problems": problems,
+        "instances": len(r.inst),
+    }
+
+
+def update_definition(*, cwd: Optional[str] = None, scope: Optional[str] = None,
+                      now: Optional[float] = None, by: str = CALLER_USER,
+                      expected_run: Optional[str] = None) -> Dict[str, Any]:
+    """Replace a live run's definition with the one the layers resolve now.
+
+    Refused unless every live frame matches the new chart (see
+    :func:`match_instances`): a run that cannot keep its callstack keeps its
+    old definition and is told which frame blocked it. Prompt text changes do
+    not reach a task that is already running -- only the structure the run has
+    not entered yet, its gates and its capabilities change under it.
+    """
+    out: Dict[str, Any] = {}
+
+    def op(r: Run) -> None:
+        _require_progress(r)
+        if expected_run is not None and r.state.get("run_id") != expected_run:
+            raise FlowError("run changed; refresh the page")
+        fresh, why = current_chart(r.state, str(r.store.cwd))
+        if fresh is None:
+            raise FlowError(f"cannot reload the definition: {why}")
+        before = chart_digest(r.chart)
+        after = chart_digest(fresh)
+        if after == before:
+            out.update(applied=False, reason="the run already runs this definition",
+                       before=before, after=after)
+            return
+        problems = match_instances(r, fresh)
+        if problems:
+            raise FlowError(
+                "definition update refused: the live callstack has no seat in the new "
+                "definition -- " + "; ".join(
+                    f"{p['instance']} ({p['node']}): {p['why']}" for p in problems))
+        reseated = _reseat_frames(r, fresh)
+        r.chart = fresh
+        r.new_chart = fresh
+        r.state[DEFINITION_UPDATE] = {
+            "at": store_mod.utcnow(), "by": by, "before": before, "after": after,
+            "source": fresh.source or None, "instances": len(r.inst),
+            "reseated": reseated,
+        }
+        r.emit("definition_updated", before=before, after=after,
+               source=fresh.source or None, instances=len(r.inst), reseated=reseated, by=by)
+        out.update(applied=True, before=before, after=after, instances=len(r.inst),
+                   reseated=reseated, source=fresh.source or None)
+
+    _mutate(cwd, scope, now, op)
+    out.update(scope=scope or None, cwd=None)
+    return out
+
 
 
 def _opened_at(r: Run, iid: str, kind: str) -> Dict[str, Any]:
