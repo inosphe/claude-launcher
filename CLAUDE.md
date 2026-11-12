@@ -224,6 +224,16 @@
   - 영수증이 그 사실을 스스로 싣는다: `tail_excluded`(이번 실행이 꼬리를
     뺐는가)와 `tail_counts`(선택 안의 꼬리 건수, 수집만 해서 센다). `tail_counts`
     가 `null` 이면 **모름**이고 0 과 다르다 — `r[...]`를 0 으로 접지 않는다.
+  - `tail_reason` 은 **어느 문으로 들어왔는가**를 적는다: `"full"` / `"--with-tail"`
+    / `"harness"` / `null`(뺐다). 손으로 켠 실행과 게이트가 승격한 실행을 나중에
+    구분할 수 없으면 `tail_excluded: false` 만으로는 「누가 결정했는가」가 사라진다.
+    네 갈래는 `changed_tests.tail_reason_for` 한 곳에 있고 `full` > `--with-tail` >
+    `harness` > `null` 순서다.
+  - 계수기는 `<repo>` 안에서 pytest 를 띄우므로 **그 트리를 건드리지 않는다**:
+    `PYTHONDONTWRITEBYTECODE=1` 을 세운다. collection 이 모듈을 import 하면
+    `__pycache__` 가 생기고, `.gitignore` 가 그것을 가리지 않는 저장소에서는
+    **영수증 키의 트리 해시가 계측 중에 움직인다**(실측: 영수증은 `94b92b1d` 로
+    접혔는데 계측 뒤 트리는 `fc46dde0` — 시험 37건이 빨개져 드러났다).
   - 표적 영수증 키가 꼬리 축을 갖는다: partial `""`, partial+tail `"tail"`,
     `full` `"full"`(꼬리를 내포하므로 안 움직인다), sampling `"sampling:0.3"`,
     sampling+tail `"tail"`(승격된 표본 실행은 표본이 아니다 — `run_sampled`를
