@@ -66264,13 +66264,19 @@ function noticeLoad(key, fallback) {
   }
 }
 
+/* True when the value reached the store. Most callers ignore it — a page
+   that cannot persist keeps working from memory — but a pass that has to
+   report on its own work reads it: a report that cannot tell a stored write
+   from a swallowed one is a report about nothing (claunch-vdjds.1). */
 function noticeSave(key, value) {
   const store = noticeStore();
-  if (!store) return;
+  if (!store) return false;
   try {
     store.setItem(key, JSON.stringify(value));
+    return true;
   } catch {
     /* full or blocked: the page keeps working from memory */
+    return false;
   }
 }
 
@@ -66766,7 +66772,7 @@ const gateRemindIds = new Map(
 );
 
 function gateRemindSave() {
-  noticeSave(NOTICE_REMIND_KEY, Object.fromEntries(gateRemindIds));
+  return noticeSave(NOTICE_REMIND_KEY, Object.fromEntries(gateRemindIds));
 }
 
 /* --- the two closing questions are quiet, and their old rows go ---------
@@ -66827,26 +66833,40 @@ function noticeQuietDecisionsPurge() {
     if (e.gate && noticeQuietName(e.title)) { gone.add(`${e.gate.type}:${e.gate.rid}`); continue; }
     keep.push(e);
   }
-  // What this pass removed, kept where the reader can check it: a purge with
-  // no record of its own work cannot be told from one that never ran
-  // (claunch-vdjds review, s6535-rev). Written only after the stores below
-  // are settled, so the number is the completed pass.
   const report = { removed: before - keep.length, kept: keep.length, at: Date.now() };
-  noticeSave(NOTICE_QUIET_REPORT_KEY, report);
-  if (!gone.size) { noticeSave(NOTICE_QUIET_KEY, 1); return; }
-  noticeHistory.length = 0;
-  noticeHistory.push(...keep);
-  noticeSave(NOTICE_HISTORY_KEY, noticeHistory);
-  for (const [key, ids] of [[NOTICE_HIDDEN_KEY, gateHiddenIds],
-                            [NOTICE_READ_KEY, gateReadIds]]) {
-    const before = ids.size;
-    for (const id of [...ids]) if (gone.has(id)) ids.delete(id);
-    if (ids.size !== before) noticeSave(key, [...ids]);
+  // Every store the pass touches, and whether it took the write. The report
+  // and the "already done" marker below are written only after all of these
+  // have been attempted, so the numbers describe the pass that finished
+  // rather than the one that was about to start (claunch-vdjds.1).
+  let settled = true;
+  if (gone.size) {
+    noticeHistory.length = 0;
+    noticeHistory.push(...keep);
+    settled = noticeSave(NOTICE_HISTORY_KEY, noticeHistory) && settled;
+    for (const [key, ids] of [[NOTICE_HIDDEN_KEY, gateHiddenIds],
+                              [NOTICE_READ_KEY, gateReadIds]]) {
+      const idsBefore = ids.size;
+      for (const id of [...ids]) if (gone.has(id)) ids.delete(id);
+      if (ids.size !== idsBefore) settled = noticeSave(key, [...ids]) && settled;
+    }
+    let changed = false;
+    for (const id of gone) if (gateRemindIds.delete(id)) changed = true;
+    if (changed) settled = gateRemindSave() && settled;
   }
-  let changed = false;
-  for (const id of gone) if (gateRemindIds.delete(id)) changed = true;
-  if (changed) gateRemindSave();
-  noticeSave(NOTICE_QUIET_KEY, 1);
+  // The report is the pass's own record: a purge with no record of its work
+  // cannot be told from one that never ran. It goes down only when the
+  // stores above are settled — a number written over a failed write would
+  // claim rows this page still shows (claunch-vdjds review, s6535-rev).
+  if (settled) noticeSave(NOTICE_QUIET_REPORT_KEY, report);
+  // The marker is what stops a second pass, and it follows the CLEANUP, not
+  // the report. A cleanup that did not land must be retried, so no marker.
+  // A cleanup that landed needs nothing more: if only the report's own write
+  // failed, the rows are gone either way and there is nothing to retry — a
+  // later pass would find nothing to drop and record `removed: 0`, which is
+  // a true statement about that later pass and a misleading one about this
+  // one. An absent report is the honest record of a report that could not
+  // be stored.
+  if (settled) noticeSave(NOTICE_QUIET_KEY, 1);
 }
 
 noticeQuietDecisionsPurge();
