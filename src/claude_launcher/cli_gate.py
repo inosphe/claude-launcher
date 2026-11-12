@@ -43,8 +43,8 @@ GATES = {
     # plan-seed and before the coding-approval gate and work), so the run
     # stops for the plan panel's decisions before it reaches the gate
     # (claunch-rzepk, claunch-r3j1o.2), and by its settle closure waits.
-    # 0 clear, 1 still waiting, 2 cannot tell (also: the plan is another
-    # run's or round's).
+    # 0 clear, 1 still waiting, 2 cannot tell, 3 this round's plan has not
+    # been opened yet (the run's own session opens it, claunch-cmiw7).
     "plan-waiting": "plan_waiting",
     # Has this branch been through a review that still stands? Asked by
     # improv-worker-v2's self-merge-prepare as its own verify, so a round

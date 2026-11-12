@@ -123,10 +123,10 @@ plan 패널의 답이 곧 게이트의 답이 되게 하는 안이다. 두 가�
 | 지점 | 파일 | 내용 |
 |---|---|---|
 | 1 | `src/claude_launcher/workflows/v2/improv-worker-v2.yaml` (`coding-plan`) | `returns.ok.plan_waiting`(`int?`)에 `summary.waiting`을 싣는다. 읽지 못하면 -1과 사유 |
-| 2 | 같은 파일 (`plan-wait`) | `coding-plan`(또는 `plan-seed`) 뒤·게이트 앞의 `wait`. probe는 `claunch gate plan-waiting`(0 통과, 1 계속 대기, 그 밖은 판정 불가), `poll: 30`, `undecided_max: 3`, `seconds` 없음(상한 없음) |
+| 2 | 같은 파일 (`plan-wait`) | `coding-plan`(또는 `plan-seed`) 뒤·게이트 앞의 `wait`. probe는 `claunch gate plan-waiting`(0 통과, 1 계속 대기, 2 판정 불가, 3 이 회차 plan이 아직 없다), `poll: 30`, `undecided_max: 3`, `seconds` 없음(상한 없음) |
 | 3 | 같은 파일 (`coding-approval-check`) | 조건은 그대로. 대기가 앞에 서므로 게이트는 미결정이 풀린 뒤에만 선다 |
 | 4 | 같은 파일 (`plan-seed`) | `coding-plan`을 건너뛰는 갈래(`approve-always` 이후, 자동 경로)에서 계획을 먼저 확보한다. 대기는 2번과 같은 `plan-wait` 하나를 지난다(9절) |
-| 5 | `src/claude_launcher/gates/plan_waiting.py` | plan 저장소(`daemon_dir()/plan.sqlite3`)를 읽기 전용으로 열어 `waiting`을 판정한다. plan 없음·읽기 실패·값 없음은 모두 2 |
+| 5 | `src/claude_launcher/gates/plan_waiting.py` | plan 저장소(`daemon_dir()/plan.sqlite3`)를 읽기 전용으로 열어 `waiting`을 판정한다. 읽기 실패·값 없음은 2, 이 회차 plan이 아직 없으면 3(claunch-cmiw7) |
 | 6 | `src/claude_launcher/daemon/cflow2_web.py`, `src/claude_launcher/web/static/app.js` | rail의 `answers`에 `plan-wait`를 싣고(probe가 `plan-waiting` 게이트인 `wait`), 알림 카드는 그 세션의 plan 패널을 연다. 카드에는 누를 버튼이 없다 |
 
 게이트는 `claunch gate plan-waiting`으로 어떤 저장소에서도 실행되며
@@ -175,6 +175,7 @@ id·같은 문구의 다음 회차 결정으로 이어지고, 회차별 기록�
 | 넘어오는 항목 | 앞 회차 closure 가운데 `summary.blockers`에 있는 항목(확인하지 않았거나 실패한 verify, 처분하지 않았거나 처분 뒤 끝내지 않은 followup)이 `from: {run, round}`와 함께 넘어온다. note와 보류한 verify는 막는 항목이 아니므로 넘어오지 않는다. 판정은 `summarize`와 같은 함수(`closure_blocker`)에서 나온다 | `store.closure_blocker` |
 | 거절 모드 | `leftover=require_disposed`면 넘어올 항목이 있을 때 409로 거절하고 아무것도 봉인하지 않는다. 기본은 `carry` | `store.new_round` |
 | 트리거 | `intake`에 들어가는 순간 데몬이 `plan-round` 트리거로 회차를 연다. 규칙 `plan-panel`은 plan을 쓰는 노드에 plan_get의 run·round가 이 회차가 아니면 `plan_new_round`를 먼저 부르게 한다 | `src/claude_launcher/daemon/cflow2_triggers.py`, `improv-worker-v2.yaml` |
-| 작업 시작 대기 | 2·4번의 두 대기를 `plan-wait` 하나로 모았다. 계획 단계(`plan-step`: `coding-plan` 또는 `plan-seed`) 뒤, 승인 게이트 앞이다. probe는 `--scope start --notify`이고, `CFLOW2_RUN`·`CFLOW2_ROUND`와 plan의 run·round가 다르면 2(판정 불가)다. 두 축(어느 회차의 plan인가, 무엇을 기다리는가)은 서로 독립이다 | `improv-worker-v2.yaml`, `gates/plan_waiting.py` |
+| 작업 시작 대기 | 2·4번의 두 대기를 `plan-wait` 하나로 모았다. 계획 단계(`plan-step`: `coding-plan` 또는 `plan-seed`) 뒤, 승인 게이트 앞이다. probe는 `--scope start --notify`이고, `CFLOW2_RUN`·`CFLOW2_ROUND`와 plan의 run·round가 다르면 3(이 회차 plan이 아직 없다)이다. 두 축(어느 회차의 plan인가, 무엇을 기다리는가)은 서로 독립이다 | `improv-worker-v2.yaml`, `gates/plan_waiting.py` |
+| 회차가 열리지 않았을 때 | exit 3은 사람이 아니라 세션이 푼다(claunch-cmiw7). 게이트가 `이 회차 plan이 아직 열리지 않았다`를 2와 구분해 내면 `plan-wait`의 `undecidable` 갈래가 exit으로 갈린다 — 3이면 `plan-round-open`이 `plan_new_round`로 이 회차 plan을 열고 계획부터 다시 돌고, 그 밖(2·빌드 결함·데몬 무응답)은 규칙 1대로 `plan-wait-unclear`의 사람 ask로 간다. 없는 계획에는 고를 결정이 없으므로 사람이 쥔 것이 없다. 이 구분이 없던 동안 s6559는 exit 2를 세 번 받아 기한 없는 ask에서 211,487초를 섰다 | `gates/plan_waiting.py` (`ROUND_NOT_OPEN`, `read_plan`), `improv-worker-v2.yaml` (`plan-wait.on.undecidable`, `plan-round-open`) |
 | 지난 회차 보기 | 패널 상단의 회차 줄에서 고른 지난 회차를 읽기 전용으로 그린다(결정·처분·참고 버튼 없음). 넘어온 항목에는 출처 회차 칩이 붙는다 | `src/claude_launcher/web/static/plan-pane.js` |
 | 표면 | API `POST /api/plan/round`, `GET /api/plan/rounds`, `GET /api/plan?round=`, MCP `plan_new_round`·`plan_rounds`·`plan_get round=`. CLI는 두지 않는다(사용자 결정 d-cli) | `daemon/plan_api.py`, `plan_mcp.py` |

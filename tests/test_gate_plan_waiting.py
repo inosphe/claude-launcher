@@ -168,10 +168,16 @@ def _round_plan(run, rnd, session="s1"):
 
 
 def test_the_previous_rounds_empty_plan_does_not_clear_this_round():
+    """`read_summary` answers the pair (no summary, why). The verdict for it
+    is 2 at this level; `main` raises that to 3 when the miss is "this
+    round's plan is not open yet" (claunch-cmiw7, see
+    tests/test_plan_wait_round_not_open.py)."""
     _round_plan("r1", 1)
     summary, why = gate.read_summary(gate.db_path(), "s1", run="r1", round=2)
     assert summary is None and "not open yet" in why
     assert gate.verdict(summary) == gate.CANNOT_TELL
+    _, _, not_open = gate.read_plan(gate.db_path(), "s1", run="r1", round=2)
+    assert not_open is True
     summary, why = gate.read_summary(gate.db_path(), "s1", run="r0", round=1)
     assert summary is None
 
@@ -195,17 +201,21 @@ def test_main_takes_the_round_from_the_probe_environment(monkeypatch, capsys):
     _round_plan("r1", 1)
     monkeypatch.setenv("CFLOW2_RUN", "r1")
     monkeypatch.setenv("CFLOW2_ROUND", "2")
-    assert gate.main(["--session", "s1"]) == gate.CANNOT_TELL
-    assert "not open yet" in capsys.readouterr().err
+    # A round whose plan is not open yet answers 3 (open it), not 2
+    # (claunch-cmiw7): the round trigger has not opened it, and nobody is
+    # holding a plan that does not exist. See tests/test_plan_wait_round_not_open.py.
+    assert gate.main(["--session", "s1"]) == gate.ROUND_NOT_OPEN
+    assert "not open yet" in capsys.readouterr().out
     monkeypatch.setenv("CFLOW2_ROUND", "1")
     assert gate.main(["--session", "s1"]) == gate.CLEAR
-    assert gate.main(["--session", "s1", "--round", "3"]) == gate.CANNOT_TELL
+    assert gate.main(["--session", "s1", "--round", "3"]) == gate.ROUND_NOT_OPEN
 
 
 def test_the_start_scope_and_the_round_are_read_together(monkeypatch, capsys):
     """``--scope start`` and the round are two axes of one probe: a carried
     unchecked verify waits on the user at settle but not at start, and a
-    probe of a round not open yet cannot tell under either scope."""
+    probe of a round not open yet answers 3 under either scope (the round has
+    no plan for a scope to read, claunch-cmiw7)."""
     store = plan_store.PlanStore(paths.daemon_dir() / gate.DB_NAME)
     store.new_round("s1", "s1", run="r1", round=1)
     plan = store.get("s1")
@@ -218,5 +228,5 @@ def test_the_start_scope_and_the_round_are_read_together(monkeypatch, capsys):
     assert gate.main(["--session", "s1", "--scope", "start"]) == gate.CLEAR
     assert gate.main(["--session", "s1", "--scope", "settle"]) == gate.WAITING
     for scope in ("start", "settle"):
-        assert gate.main(["--session", "s1", "--scope", scope, "--round", "3"]) == gate.CANNOT_TELL
+        assert gate.main(["--session", "s1", "--scope", scope, "--round", "3"]) == gate.ROUND_NOT_OPEN
     capsys.readouterr()

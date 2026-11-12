@@ -6,7 +6,8 @@ this repository's own gates (and ``claunch gate`` itself when it runs inside a
 claude-launcher checkout) reach the copy in the tree being checked rather than
 the installed one -- the rule ``tests/test_gates_run_this_checkout.py`` holds
 every gate under ``tools/`` to. Same flags and exit codes: 0 the plan is
-clear, 1 the user still owes it something, 2 could not tell.
+clear, 1 the user still owes it something, 2 could not tell, 3 this round's
+plan has not been opened yet (the round opens it, claunch-cmiw7).
 """
 
 from __future__ import annotations
