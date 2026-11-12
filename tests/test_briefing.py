@@ -2372,6 +2372,9 @@ def test_the_rail_row_carries_the_earlier_one_lines_for_its_search(home, tmp_pat
             await client.close()
 
     asyncio.run(run())
+
+
+def test_past_one_lines_carry_a_sessions_earlier_summaries(home):
     """The rail's search must keep finding a session by the words it used to
     describe itself (claunch-pnwwn): the digest carries only the current
     one-line, so the earlier ones come from the briefing archive.
