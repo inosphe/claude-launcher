@@ -66743,6 +66743,8 @@ function noticeStripTop() {
   if (typeof document === "undefined" || !document.querySelectorAll) return NOTICE_TOP;
   const bars = [];
   document.querySelectorAll(NOTICE_BARS).forEach((bar) => {
+    // A stub page (leak_check's document) has nodes but no layout methods.
+    if (typeof bar.getClientRects !== "function") return;
     // A bar on another page (.hidden, display: none) has no box to read.
     if (!bar.getClientRects().length) return;
     const box = bar.getBoundingClientRect();
@@ -66779,6 +66781,7 @@ function noticeStripRight(top) {
   const width = window.innerWidth || document.documentElement.clientWidth || 0;
   let left = Infinity;
   document.querySelectorAll(NOTICE_RAILS).forEach((rail) => {
+    if (typeof rail.getClientRects !== "function") return;
     if (!rail.getClientRects().length) return;
     const box = rail.getBoundingClientRect();
     // A rail counts only where the strip is: one that ends above the
@@ -66950,13 +66953,17 @@ function noticeMuted() {
 function noticeHeadCount() {
   const host = $("notices");
   if (!host) return 0;
-  if (typeof host.querySelectorAll === "function") {
-    // Cards raised while muted wait in #notice-muted, outside the strip, so
-    // they are already not counted here: the badge says what the reader is
-    // shown.
-    return host.querySelectorAll(":scope > .notice").length;
+  if (typeof host.getClientRects !== "function" || typeof host.children !== "object" || !host.children) {
+    return typeof host.children === "object" && host.children ? host.children.length : 0;
   }
-  return typeof host.children === "object" && host.children ? host.children.length : 0;
+  // A strip that is not drawn at all (display: none — the history panel is
+  // open, the timeline page) has no box, and a header over it would cover
+  // whatever is there for cards nobody can see: the observer page's operator
+  // row was covered that way. Once the strip is drawn, every card in it
+  // counts, including the ones the stack rules cut off the screen — the
+  // number says how much is waiting, not how much fits.
+  if (!host.getClientRects().length) return 0;
+  return host.children.length;
 }
 
 /* Draws the header's three pieces of state. Called whenever a card comes or

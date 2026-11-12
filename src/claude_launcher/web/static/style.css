@@ -12528,7 +12528,8 @@ a.category-ref:hover { text-decoration: underline; }
 /* The floating notice cards are the decisions the timeline already lists,
    and on this page they covered its detail panel and took its clicks
    (measured on the live daemon, th-4c735a 2026-11-10). */
-body[data-page="timeline"] #notices,
+body[data-page="timeline"] #notices { display: none; }
+/* The strip's header goes with the strip it anchors on the same page. */
 body[data-page="timeline"] #notice-head { display: none; }
 #hive-view { flex: 1; display: flex; flex-direction: column; overflow: hidden; padding: 18px 22px 12px; min-height: 0; }
 #hive-view .wf-head { display: flex; align-items: baseline; gap: 12px; flex: none; }
