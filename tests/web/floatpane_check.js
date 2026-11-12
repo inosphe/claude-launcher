@@ -303,6 +303,16 @@ function partOf(name) {
         && lay.floatW === 400 && lay.floatH === 300, lay);
   check("...and the drag is over", !wf.classes.has("float-dragging"));
 }
+/* The grip sits on the bottom-right corner, so THAT is the corner the hand
+   moves and the left/top edges hold still (claunch-ymx0c). The box is placed
+   by right/bottom offsets, so holding the left/top still means shrinking
+   those offsets by exactly what the width/height gained — growing the box
+   alone would push the left/top edges away instead, which is the bug this
+   correcting assertion had locked in (`right === 40 && bottom === 30`, the
+   symptom's own numbers). left/top are derived here from #main and the box,
+   the same way the stylesheet places it. */
+const leftOf = (lay) => MAIN_BOX.width - lay.floatRight - lay.floatW;
+const topOf = (lay) => MAIN_BOX.height - lay.floatBottom - lay.floatH;
 {
   const w = build({ stored: { s15: { split: true, float: true, floatW: 400, floatH: 300,
                                      floatRight: 40, floatBottom: 30 } } });
@@ -310,6 +320,8 @@ function partOf(name) {
   w.ctx.syncSplitPane();
   const wf = w.nodes["term-wf"];
   const grip = partOf("split-frame-grip");
+  const before = w.ctx.sessLayoutFor("s15");
+  const left0 = leftOf(before), top0 = topOf(before);
   wf.fire("pointerdown", ev(grip, 800, 600));
   // Several moves: each is measured from where the drag started, so a burst
   // must land on the last pointer's delta, not on their sum.
@@ -317,9 +329,67 @@ function partOf(name) {
   wf.fire("pointermove", ev(grip, 830, 620));
   wf.fire("pointerup", ev(grip, 830, 620));
   const lay = w.ctx.sessLayoutFor("s15");
-  check("the grip sizes the box without moving it",
+  check("the grip grows the box and holds its left/top edges still",
         lay.floatW === 430 && lay.floatH === 320
-        && lay.floatRight === 40 && lay.floatBottom === 30, lay);
+        && leftOf(lay) === left0 && topOf(lay) === top0, lay);
+  check("...which it does by taking the growth off the right/bottom offsets",
+        lay.floatRight === 10 && lay.floatBottom === 10, lay);
+}
+{
+  // Shrinking moves the corner the other way: the box loses size and the
+  // offsets grow, so the left/top edges stay where they were.
+  const w = build({ stored: { s15: { split: true, float: true, floatW: 400, floatH: 300,
+                                     floatRight: 40, floatBottom: 30 } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  const wf = w.nodes["term-wf"];
+  const grip = partOf("split-frame-grip");
+  const before = w.ctx.sessLayoutFor("s15");
+  const left0 = leftOf(before), top0 = topOf(before);
+  wf.fire("pointerdown", ev(grip, 800, 600));
+  wf.fire("pointermove", ev(grip, 750, 560));
+  wf.fire("pointerup", ev(grip, 750, 560));
+  const lay = w.ctx.sessLayoutFor("s15");
+  check("dragging back in shrinks the box about the same anchor",
+        lay.floatW === 350 && lay.floatH === 260
+        && lay.floatRight === 90 && lay.floatBottom === 70
+        && leftOf(lay) === left0 && topOf(lay) === top0, lay);
+}
+{
+  // Growing past #main's edge cannot keep the anchor: the box stops where
+  // its right/bottom offset reaches 0, which is as far as the edge allows.
+  const w = build({ stored: { s15: { split: true, float: true, floatW: 400, floatH: 300,
+                                     floatRight: 40, floatBottom: 30 } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  const wf = w.nodes["term-wf"];
+  const grip = partOf("split-frame-grip");
+  wf.fire("pointerdown", ev(grip, 800, 600));
+  wf.fire("pointermove", ev(grip, 1300, 1100));
+  wf.fire("pointerup", ev(grip, 1300, 1100));
+  const lay = w.ctx.sessLayoutFor("s15");
+  check("the box stops at #main's right/bottom edge",
+        lay.floatW === 440 && lay.floatH === 330
+        && lay.floatRight === 0 && lay.floatBottom === 0, lay);
+}
+{
+  // And it stops at the minimum size, keeping the anchor there too.
+  const w = build({ stored: { s15: { split: true, float: true, floatW: 400, floatH: 300,
+                                     floatRight: 40, floatBottom: 30 } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  const wf = w.nodes["term-wf"];
+  const grip = partOf("split-frame-grip");
+  const before = w.ctx.sessLayoutFor("s15");
+  const left0 = leftOf(before), top0 = topOf(before);
+  wf.fire("pointerdown", ev(grip, 800, 600));
+  wf.fire("pointermove", ev(grip, 100, 50));
+  wf.fire("pointerup", ev(grip, 100, 50));
+  const lay = w.ctx.sessLayoutFor("s15");
+  check("a shrink below the minimum grows the offsets, not the anchor",
+        lay.floatW === w.ctx.FLOAT_MIN_W && lay.floatH === w.ctx.FLOAT_MIN_H
+        && lay.floatRight === 180 && lay.floatBottom === 170
+        && leftOf(lay) === left0 && topOf(lay) === top0, lay);
 }
 {
   // A move drag likewise does not compound: right/down offsets follow the
