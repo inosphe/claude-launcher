@@ -745,6 +745,7 @@ BROWSER_CHECKS = [
         "sessionform_browser.cjs",
         "scoregoal_browser.cjs",
         "sessiontabs_browser.cjs",
+        "desktoptabs_browser.cjs",
         "toolbar_browser.cjs",
         "toolbaroverflow_browser.cjs",
         "toolbarrefit_browser.cjs",
