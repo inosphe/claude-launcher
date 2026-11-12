@@ -2987,6 +2987,17 @@ params(워크플로에서는 같은 이름의 시작 입력): `issue`(필수, �
 `prompt_src`가 없는 인스턴스(그 키가 생기기 전에 쓰인 상태), 또는 `rule_bodies`가 없는
 옛 `prompt_src`는 지금 차트의 문구로 읽는다.
 
+**새로 선언된 입력(claunch-31aee).** `data.inputs`는 시작할 때 그 정의의 입력 선언으로
+채워진다(2.6). 그래서 갱신이 입력을 새로 선언하면 런에는 그 키가 없고, 그 입력을 읽는
+프롬프트의 `${data.inputs.<이름>}`은 해결되지 않은 채 렌더되며 `when`은 `null`로
+평가된다. 적용은 새 정의가 선언했지만 `data.inputs`에 없는 키에만 값을 쓴다. 값은
+시작 때와 같은 규칙(`inputs.initial`: `default`가 있으면 그 값, 없으면 타입의 빈 값)을
+따르고, 그 결과로 성립하는 `lock`을 새 키에 적용한다. 각 키는 저널에
+`input_set {by: definition-update}`로 남고, `definition_updated.inputs_added`와 적용
+결과의 `inputs_added`가 그 이름 목록이다. 이미 있는 키(시작 값, 사람이 쓴 값)는 그대로
+두고, 새 정의가 바꾼 기본값을 진행 중인 런에 소급하지 않으며, 새 정의가 더는 선언하지
+않는 키도 지우지 않는다.
+
 **차트 고정의 나머지는 그대로.** `checkpoint._commit`은 이제 `replace_chart=True`를
 받은 커밋에만 다른 차트 텍스트를 통과시킨다. 그 밖의 모든 쓰기는 이전처럼
 `chart changed within a run`으로 거절한다. `chart.json`은 체크포인트의 사본이므로

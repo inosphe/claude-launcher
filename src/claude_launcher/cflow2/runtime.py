@@ -5812,19 +5812,62 @@ def update_definition(*, cwd: Optional[str] = None, scope: Optional[str] = None,
         reseated = _reseat_frames(r, fresh)
         r.chart = fresh
         r.new_chart = fresh
+        filled = _fill_new_inputs(r, fresh)
         r.state[DEFINITION_UPDATE] = {
             "at": store_mod.utcnow(), "by": by, "before": before, "after": after,
             "source": fresh.source or None, "instances": len(r.inst),
-            "reseated": reseated,
+            "reseated": reseated, "inputs_added": sorted(filled),
         }
         r.emit("definition_updated", before=before, after=after,
-               source=fresh.source or None, instances=len(r.inst), reseated=reseated, by=by)
+               source=fresh.source or None, instances=len(r.inst), reseated=reseated, by=by,
+               inputs_added=sorted(filled))
         out.update(applied=True, before=before, after=after, instances=len(r.inst),
-                   reseated=reseated, source=fresh.source or None)
+                   reseated=reseated, source=fresh.source or None,
+                   inputs_added=sorted(filled))
 
     _mutate(cwd, scope, now, op)
     out.update(scope=scope or None, cwd=None)
     return out
+
+
+#: ``by`` of the ``input_set`` a definition update writes for an input the
+#: new definition declares and the live run did not hold (claunch-31aee).
+BY_DEFINITION_UPDATE = "definition-update"
+
+
+def _fill_new_inputs(r: Run, chart: ir.Chart) -> Dict[str, Any]:
+    """Give the live run a value for every input ``chart`` declares that its
+    ``data.inputs`` does not hold yet: the declared default, else the type's
+    empty value (:func:`.inputs.initial`), then a lock that holds for the
+    result. Returns name -> value written.
+
+    A run's ``data.inputs`` is filled at start from the definition it started
+    with, so an input a later definition adds has no key there and every
+    ``${data.inputs.<name>}`` in a prompt renders unresolved (claunch-31aee).
+    Only absent keys are written: an input the run already holds -- a start
+    value, a person's write -- keeps it, and a default changed by the new
+    definition does not reach back into a running run. An input the new
+    definition no longer declares is left where it is."""
+    from . import inputs as inputs_mod
+
+    decls = (chart.meta or {}).get("inputs") or {}
+    data = r.state.setdefault("data", {})
+    current = dict(data.get("inputs") or {})
+    added = {name: inputs_mod.initial(decl) for name, decl in decls.items()
+             if name not in current}
+    if not added:
+        return {}
+    merged = {**current, **added}
+    # a lock on a new input holds it at its value; held-over inputs are not
+    # re-locked here -- that is a write of their ``by`` input's business
+    for name, value in inputs_mod.forced(decls, merged).items():
+        if name in added:
+            merged[name] = added[name] = value
+    data["inputs"] = merged
+    for name, value in added.items():
+        r.emit("input_set", name=name, value=value, by=BY_DEFINITION_UPDATE)
+        r.events[-1]["was"] = None
+    return added
 
 
 

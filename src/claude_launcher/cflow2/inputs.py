@@ -539,6 +539,16 @@ def _empty(decl: Dict[str, Any]) -> Any:
     return None
 
 
+def initial(decl: Dict[str, Any]) -> Any:
+    """The value an input holds when nobody gave one: its ``default``, else
+    the type's empty value -- what :func:`normalize` writes for an absent
+    input at a start. Also what a definition update writes for an input the
+    new definition declares and the live run does not hold yet."""
+    if decl.get("default") is not None:
+        return copy.deepcopy(decl["default"])
+    return _empty(decl)
+
+
 def _is_empty(value: Any) -> bool:
     return value is None or (isinstance(value, str) and not value.strip()) \
         or (isinstance(value, (list, dict)) and not value)
@@ -765,8 +775,7 @@ def normalize(schema_: Dict[str, Dict[str, Any]], raw: Optional[Dict[str, Any]],
                 errors[name] = f"{decl['label']} {err}"
                 continue
         if _is_empty(value):
-            value = copy.deepcopy(decl["default"]) if decl["default"] is not None \
-                else _empty(decl)
+            value = initial(decl)
         if decl["required"] and _is_empty(value):
             errors[name] = f"{decl['label']} is required"
             continue
