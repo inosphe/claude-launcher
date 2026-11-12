@@ -966,61 +966,34 @@ def test_the_harness_node_diff_separates_the_three_kinds_of_id():
     )
 
 
-def test_the_prose_that_opens_the_gate_selects_what_it_says():
-    """CLAUDE.md says how to open the gate above (claunch-odk2w).
+def test_the_browser_harness_keyword_selects_every_harness():
+    """``-k browser_harness`` selects one node per harness, and no harness twice.
 
-    ``tools/changed_tests.py`` selects no test for a markdown file, so nothing
-    else notices the document drifting from the code it describes. Two ways it
-    can drift, and both leave the printed command green:
+    ``-k`` is a substring match, so the selection is not the same thing as
+    ``BROWSER_CHECKS``. Rename the parametrized ``test_browser_harness`` and
+    the keyword still reaches ``test_browser_harnesses_strip_the_real_boot_call``
+    — whose name starts with the same words — so it collects one node, runs
+    no harness, and reports pass. Browser harnesses skip by default in this
+    repository, so no other gate sees that: a whole suite can stop running
+    silently. That happened (claunch-1bhp2.1): four harnesses were red while
+    every gate stayed green.
 
-    * ``-k browser_harness`` is a substring match, so it reaches
-      ``test_browser_harnesses_strip_the_real_boot_call`` whether or not the
-      parametrized ``test_browser_harness`` still exists. Rename that one and
-      the selection collects 1 node instead of 58, runs no harness, and
-      reports pass.
-    * the section states how many harnesses there are. Add one and the number
-      it prints is wrong while every harness still passes.
-
-    A third way has no source-level tell at all (claunch-qx1rp): the list the
+    A second way has no source-level tell at all (claunch-qx1rp): the list the
     parametrize receives can be cut down — ``BROWSER_CHECKS[:3]`` reads as
-    ``BROWSER_CHECKS`` to the checks below, leaves ``len(BROWSER_CHECKS)`` at
-    its full value and leaves the document's count correct, while the printed
-    command collects four nodes instead of fifty-eight. So the last assertion
-    runs that command against this module and counts what it collects.
+    ``BROWSER_CHECKS`` to a source check, and leaves ``len(BROWSER_CHECKS)`` at
+    its full value — while the keyword collects four nodes instead of
+    eighty-seven.
 
-    So the assertions are about the selection, not only about the prose.
+    So this test does not read the source: it runs the selection and counts
+    what it collects. It reads no document either. An earlier revision of this
+    test asserted that ``CLAUDE.md`` spelled the harness count correctly; that
+    went away (claunch-fy8ju, user decision) because a string match goes red
+    when the prose is rewritten, not when the behaviour changes, and the count
+    appears nowhere in the command the section prints.
     """
-    doc = (WEB.parents[1] / "CLAUDE.md").read_text(encoding="utf-8")
-    source = Path(__file__).read_text(encoding="utf-8")
-    assert "tests/test_web_topology.py" in doc, (
-        "CLAUDE.md no longer names this module in the section that opens the "
-        "browser-harness gate"
-    )
-    assert "-k browser_harness" in doc
-    assert "NODE_PATH" in doc
-    lines = source.splitlines()
-    selecting = [line[len("def "):].split("(")[0] for line in lines
-                 if line.startswith("def ") and "browser_harness" in line]
-    assert "test_browser_harness" in selecting, (
-        f"'-k browser_harness' would collect only {selecting} from this module "
-        f"({len(BROWSER_CHECKS)} harnesses would go uncollected), so the "
-        "document's command would report green having run none of them"
-    )
-    # the count the keyword collects comes from BROWSER_CHECKS: one node per
-    # entry, plus the boot-strip check the substring also matches
-    at = lines.index("def test_browser_harness(script):")
-    assert "parametrize(" in lines[at - 1] and "BROWSER_CHECKS" in lines[at - 1], (
-        f"test_browser_harness is no longer parametrized over BROWSER_CHECKS: "
-        f"{lines[at - 1].strip()}"
-    )
     assert len(BROWSER_CHECKS) > 1, f"only {len(BROWSER_CHECKS)} browser harness(es)"
-    assert f"{len(BROWSER_CHECKS)}개" in doc, (
-        f"CLAUDE.md states a harness count that is not {len(BROWSER_CHECKS)}"
-    )
-    # The source checks above cannot see a cut-down list, and the document's
-    # count cannot either. So run the documented selection and count its
-    # nodes. `--collect-only` executes no test body, so this cannot recurse
-    # into itself; the child inherits this run's window grant rather than
+    # `--collect-only` executes no test body, so this cannot recurse into
+    # itself; the child inherits this run's window grant rather than
     # acquiring a second one (tests/conftest.py's `inherited_grant`).
     here = Path(__file__).resolve()
     proc = subprocess.run(
@@ -1030,8 +1003,8 @@ def test_the_prose_that_opens_the_gate_selects_what_it_says():
         cwd=str(here.parents[1]),
     )
     assert proc.returncode == 0, (
-        "the document's `-k browser_harness` selection does not run cleanly "
-        f"against this module:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
+        "`-k browser_harness` does not run cleanly against this module:\n"
+        f"{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
     )
     nodes = proc.stdout.splitlines()
     missing, extra, boot_copies, duplicates = _harness_node_diff(nodes, BROWSER_CHECKS)
@@ -1042,10 +1015,10 @@ def test_the_prose_that_opens_the_gate_selects_what_it_says():
         f"  collected more than once: {duplicates or 'none'}\n"
         f"  collected but not expected: {extra or 'none'}\n"
         "A sliced or filtered parametrize list drops entries; a test whose "
-        "name starts with the same words is run by the document's command "
+        "name starts with the same words is run by that selection "
         "without being one of the harnesses."
     )
     assert boot_copies == 1, (
         f"`-k browser_harness` collects {boot_copies} copies of "
-        f"{BOOT_STRIP_NODE}; the document counts it once"
+        f"{BOOT_STRIP_NODE}; it should be collected exactly once"
     )
