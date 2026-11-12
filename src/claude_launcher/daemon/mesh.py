@@ -4230,7 +4230,10 @@ class MeshManager:
         do: change ``member_edges``, file or grant a wire request, take a
         list or ``*`` or a selector, or read any caller-supplied
         ``external`` claim — authority comes from ``sender``, the caller's
-        own session, and that member's role in mesh ``name``.
+        own session, and that member's role in mesh ``name``. ``sender`` is
+        resolved as a SESSION NAME first (:meth:`_sender_member`), so a
+        session whose name matches another member's handle is not handed
+        that member's authority (claunch-6xfdv).
 
         ``sender`` empty means the human operator (the CLI sends no session
         outside a claunch session); an agent sender must hold ``leader`` in
@@ -4268,7 +4271,20 @@ class MeshManager:
         if not text:
             raise MeshError("empty message body")
         if sender:
-            member = self.resolve_sender(name, sender)
+            # Session name first: ``sender`` is the caller's OWN session, not
+            # a peer the caller named (claunch-6xfdv). ``resolve_sender``
+            # tries the token as a handle first, so a session whose name
+            # equals another member's handle was resolved AS that member —
+            # and this branch then checks ``holds("leader")`` on the wrong
+            # member. That is an authority grant, not a misattribution.
+            # ``_sender_member`` is the one place the rule lives; the
+            # ``session_first`` judgement is this door's, because urgent's
+            # authority question ("operator or leader act") is its own.
+            # Its handle fallback stays: no caller of this endpoint names a
+            # handle (cli_mesh._cmd_urgent, mesh_mcp, h_mesh_urgent all pass
+            # a session), but keeping it leaves the old reading reachable
+            # when the token is no session of this daemon.
+            member = self._sender_member(home, sender, session_first=True)
             if member is None or not self._is_local(home, member):
                 raise MeshError(
                     f"{sender!r} is not a local member of mesh {name!r}: an "
