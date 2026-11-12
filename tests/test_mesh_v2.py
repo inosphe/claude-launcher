@@ -697,6 +697,156 @@ def test_primary_fanout_backoff_and_drain(home, tmp_path):
     asyncio.run(run())
 
 
+def _counting(mm: MeshManager, machines: dict) -> list:
+    """Rewire ``mm`` to the others and record each peer path it calls."""
+    calls = []
+
+    async def call(machine, path, body):
+        calls.append((path, len(body.get("messages") or [])))
+        return _dispatch_peer(machines[machine], path, body)
+
+    mm.peer_transport = call
+    mm.relay_connected = lambda: True
+    return calls
+
+
+def test_sync_tail_goes_in_batches(home, tmp_path, monkeypatch):
+    """claunch-n10kx: a reconnecting peer gets its backlog in bounded
+    batches, in order, until it is caught up -- not one request carrying the
+    whole tail (17 MB for one real peer against a 30 s relay timeout)."""
+    _register_py_harness()
+    from claude_launcher.daemon import mesh as mesh_mod
+
+    monkeypatch.setattr(mesh_mod, "SYNC_BATCH_MAX", 3)
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path)
+        mesh_a, mesh_b = mm_a.get("m"), mm_b.get("m")
+        await mm_a._flush_guest(mesh_a, "pcB")
+
+        _break_transport(mm_a)
+        bodies = [f"m{i}" for i in range(7)]
+        for body in bodies:
+            await mm_a.send("m", "alice", "bob", body)
+        await mm_a._flush_guest(mesh_a, "pcB")
+        assert mesh_a.peer_status["pcB"]["ok"] is False
+
+        calls = _counting(mm_a, {"pcA": mm_a, "pcB": mm_b})
+        mesh_a.peer_status["pcB"]["retry_at"] = 0.0
+        assert await mm_a._flush_guest(mesh_a, "pcB") is True
+        syncs = [n for path, n in calls if path == "/peer/mesh/sync"]
+        assert syncs == [3, 3, 1]
+        assert [m["body"] for m in mesh_b.pending("bob")] == bodies
+        assert mesh_a.link_cursors["pcB"] == len(mesh_b.messages)
+        assert "down_since" not in mesh_a.peer_status["pcB"]
+
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_sync_batch_byte_cap_still_moves_an_oversized_message(monkeypatch):
+    from claude_launcher.daemon import mesh as mesh_mod
+
+    monkeypatch.setattr(mesh_mod, "SYNC_BATCH_BYTES", 50)
+    msgs = [{"id": "a", "body": "x" * 200}, {"id": "b", "body": "y"}]
+    assert [m["id"] for m in MeshManager._sync_batch(msgs, 0)] == ["a"]
+    assert [m["id"] for m in MeshManager._sync_batch(msgs, 1)] == ["b"]
+    assert MeshManager._sync_batch(msgs, 2) == []
+
+
+def test_unreachable_peer_backlog_is_written_off(home, tmp_path):
+    """claunch-n10kx: after PEER_GIVEUP_SECS unreachable, the messages a peer
+    owed its members are marked failed, each sender is told once, and the
+    peer's position jumps to the log end -- the reconnect sends only what
+    came after, and the peer daemon needs no change to take it."""
+    _register_py_harness()
+    from claude_launcher.daemon import mesh as mesh_mod
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, sessions=("sa", "sb", "sc"))
+        await mm_a.join("m", "sc", handle="carol")
+        mesh_a, mesh_b = mm_a.get("m"), mm_b.get("m")
+        await mm_a._flush_guest(mesh_a, "pcB")
+        guest_len = len(mesh_b.messages)
+
+        _break_transport(mm_a)
+        to_bob = [await mm_a.send("m", "alice", "bob", f"b{i}") for i in range(2)]
+        for i in range(3):
+            await mm_a.send("m", "alice", "carol", f"c{i}")
+        await mm_a._flush_guest(mesh_a, "pcB")
+
+        # queued = what bob is owed; lag = the whole tail (replication)
+        row = mm_a.mesh_info(mesh_a)["peers"][1]
+        assert row["machine"] == "pcB"
+        assert row["queued"] == 2
+        assert row["lag"] == len(mesh_a.messages) - guest_len
+        assert row["failed"] is None
+
+        # still inside the window: retried, not written off
+        mesh_a.peer_status["pcB"]["retry_at"] = 0.0
+        await mm_a._flush_guest(mesh_a, "pcB")
+        assert mesh_a.link_skips.get("pcB", 0) == 0
+
+        # past the window: written off
+        tail = len(mesh_a.messages) - guest_len
+        status = mesh_a.peer_status["pcB"]
+        status["down_since"] -= mesh_mod.PEER_GIVEUP_SECS + 1
+        status["retry_at"] = 0.0
+        await mm_a._flush_guest(mesh_a, "pcB")
+        failed = mesh_a.peer_failed["pcB"]
+        assert failed["failed"] == 2 and failed["skipped"] == tail
+        assert mesh_a.link_cursors["pcB"] == guest_len
+
+        # alice is told once, naming bob and both ids; carol hears nothing
+        notices = [
+            m for m in mesh_a.messages
+            if m.get("from") == mesh_policy.POLICY_SENDER and m.get("to") == ["alice"]
+        ]
+        assert len(notices) == 1
+        assert "bob" in notices[0]["body"]
+        assert all(sent["id"] in notices[0]["body"] for sent in to_bob)
+        assert not any(
+            mesh_a.addressed_to(m, "carol") for m in mesh_a.messages
+            if m.get("from") == mesh_policy.POLICY_SENDER
+        )
+
+        row = mm_a.mesh_info(mesh_a)["peers"][1]
+        assert row["queued"] == 0
+        assert row["failed"]["failed"] == 2
+
+        # the write-off survives a reload of the authority's state
+        mm_a2 = MeshManager(mgr, settle=0.05, root=tmp_path / "meshA")
+        mm_a2.load_all()
+        mesh_a2 = mm_a2.get("m")
+        assert mesh_a2.link_skips["pcB"] == tail
+        assert mesh_a2.peer_failed["pcB"]["failed"] == 2
+
+        # reconnect: only what came after the write-off reaches pcB, and the
+        # guest's log stays in step with our cursor
+        _wire({"pcA": mm_a, "pcB": mm_b})
+        mesh_a.peer_status["pcB"]["retry_at"] = 0.0
+        after = await mm_a.send("m", "alice", "bob", "after")
+        assert await mm_a._flush_guest(mesh_a, "pcB") is True
+        got = [m["body"] for m in mesh_b.pending("bob")]
+        assert got == ["after"], got
+        assert not any(m["id"] == to_bob[0]["id"] for m in mesh_b.messages)
+        assert mesh_a.link_cursors["pcB"] == len(mesh_b.messages)
+        assert mesh_b.messages[-1]["id"] == after["id"]
+
+        # a member joining from pcB now starts at pcB's own log end
+        joined = mm_a.peer_join_accept(
+            "m", "pcB", mesh_a.links["pcB"]["token_in"], "sd", "dave", "worker"
+        )
+        assert joined["cursor"] == len(mesh_b.messages)
+
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 # --------------------------------------------------------------------------- #
 # E. policy
 # --------------------------------------------------------------------------- #
