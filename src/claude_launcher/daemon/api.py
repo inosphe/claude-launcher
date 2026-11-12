@@ -9369,6 +9369,13 @@ async def h_mesh_send(request: web.Request) -> web.Response:
             reply_to=str(body.get("reply_to") or "") or None,
             sections=sections if isinstance(sections, dict) else None,
             ref=ref if isinstance(ref, dict) else None,
+            # Which NAMESPACE the caller meant: a handle or a session name.
+            # Both can be live at once on one daemon, and the token alone
+            # does not say which (claunch-k1a10). Callers that typed a
+            # handle (the dashboard's sender picker) say so; the CLI's
+            # default (`$CLAUNCH_SESSION`) does not, and is read as a
+            # session name.
+            sender_is_handle=bool(body.get("sender_is_handle")),
         )
         if request_id:
             spool_drain.seen_ids(request.app).add(request_id)

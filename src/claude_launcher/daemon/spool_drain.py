@@ -92,12 +92,19 @@ async def _apply(app: web.Application, doc: dict) -> dict:
     ref = dict(body["ref"]) if isinstance(body.get("ref"), dict) else {}
     ref["spooled"] = {"request_id": doc.get("id"), "queued_at": doc.get("queued_at")}
     sections = body.get("sections")
+    # A replayed request must be the one the caller made. ``sender_is_handle``
+    # is the caller saying WHICH NAMESPACE ``from`` names (claunch-k1a10); a
+    # mesh send queued while the daemon was down and replayed here would
+    # otherwise fall to the session-first rule and record ``--from <handle>``
+    # as whoever wears that string as a session name — the same
+    # misattribution the flag exists to prevent, on the door that runs later.
     return await app["mesh"].send(
         m.group("mesh"),
         sender,
         to,
         text,
         external=bool(body.get("external")),
+        sender_is_handle=bool(body.get("sender_is_handle")),
         type=str(body.get("type") or "say"),
         reply_to=str(body.get("reply_to") or "") or None,
         sections=sections if isinstance(sections, dict) else None,
