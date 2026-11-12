@@ -281,10 +281,13 @@
 
 ## 브라우저 하네스는 기본으로 skip된다 — 켜는 방법은 `NODE_PATH`
 
-- `tests/web/*_browser.cjs` 94개(`tests/test_web_topology.py`의 `BROWSER_CHECKS`)는
-  `test_browser_harness`가 `node -e "require.resolve('playwright')"`로 게이트를 열 때만
-  실행된다. 이 저장소에는 `package.json`도 `node_modules`도 없으므로 기본 실행에서 그
-  94건은 전부 `pytest.skip`이고, 그 실행의 초록에는 94건의 결과가 들어 있지 않다.
+- `tests/web/*_browser.cjs` 하네스(`tests/test_web_topology.py`의 `BROWSER_CHECKS`가
+  선언하는 것)는 `test_browser_harness`가 `node -e "require.resolve('playwright')"`로
+  게이트를 열 때만 실행된다. 이 저장소에는 `package.json`도 `node_modules`도 없으므로
+  기본 실행에서 그 하네스는 전부 `pytest.skip`이고, 그 실행의 초록에는 그 결과가
+  들어 있지 않다.
+  **개수를 여기 적지 않는다** — 하네스를 더할 때마다 바뀌고, 그 값을 재는 게이트가
+  없어 낡은 채로 남는다. 세려면 `BROWSER_CHECKS`를 직접 센다.
 - 켜는 방법은 환경변수 하나다. playwright가 설치된 `node_modules`를 `NODE_PATH`에 두고
   같은 선별을 돌린다. `_run_node`는 `subprocess.run(argv, **kwargs)`로 호출되어
   `env=`를 넘기지 않으므로, 셸의 값이 게이트 검사와 하네스 양쪽에 그대로 상속된다.
@@ -313,11 +316,14 @@
 - 켠 상태에서 빨간 하네스는 실제 회귀다. skip은 그 실패를 게이트에 보이지 않게 한다
   (claunch-1bhp2.1: 부트 호출을 스트립하는 정규식이 깨져 네 하네스가 빨갰고, 하네스가
   skip되는 동안 아무 게이트도 그것을 보고하지 않았다).
-- 선별 `-k browser_harness`가 모으는 것은 **96건**이다 — 하네스 94건과
-  `test_browser_harnesses_strip_the_real_boot_call`·`test_the_browser_harness_keyword_selects_every_harness`
-  2건이다(그 키워드는 이름의 부분 문자열로 걸리므로 세 테스트를 함께 고른다). 이 절을 쓴 시점의 실측(2026-10-28,
-  `8c13c594`, 당시 하네스 57건·선별 58건): **57 passed / 1 failed** — 실패 1건은 하네스
-  `spawngate_browser.cjs`(`claunch-odk2w.1`)이고, 나머지 하네스 56건과 부트 스트립
+- 선별 `-k browser_harness`가 모으는 것은 하네스 전부에, 이름에 같은 글자가 든
+  `test_browser_harnesses_strip_the_real_boot_call`과
+  `test_the_browser_harness_keyword_selects_every_harness`를 더한 만큼이다(그 키워드는
+  이름의 부분 문자열로 걸리므로 세 테스트를 함께 고른다). **이 수치도 여기 적지
+  않는다** — 하네스를 더할 때와 테스트 이름을 바꿀 때 함께 움직인다.
+  이 절을 쓴 시점의 실측(2026-10-28, `8c13c594`, 당시 하네스 57건·선별 58건):
+  **57 passed / 1 failed** — 실패 1건은 하네스 `spawngate_browser.cjs`
+  (`claunch-odk2w.1`)이고, 나머지 하네스 56건과 부트 스트립
   검사가 통과했다. 그러므로 이 수치는 「하네스 57건 중 1건 실패」가 아니다.
 - 하네스가 알림 카드를 **손으로 놓는** 경우(`notify(...)` 직접 호출)에는 `booted` 가 선 뒤에
   놓는다. 로딩 중에 올린 알림은 기록 행으로만 가고 카드는 서지 않는다
