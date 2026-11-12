@@ -2335,3 +2335,26 @@ def test_deleting_a_legacy_collection_the_direct_config_reads_is_refused(tmp_pat
             await server.close()
 
     asyncio.run(run())
+
+
+def test_a_cold_session_event_cache_is_read_off_the_event_loop(tmp_path):
+    """After a restart every session's event file is uncached; reading them
+    one by one on the loop stalled it 18.5s over 2742 sessions
+    (claunch-1o4bz.1). The first read of each session happens on a worker."""
+    corpus, sessions = _world(tmp_path)
+    first = {}
+
+    def rows(session):
+        first.setdefault(session.sdef.name, threading.get_ident())
+        return [{"id": "e1", "kind": "action", "text": "acted", "at": "3"}]
+
+    corpus.observer.session_events = SimpleNamespace(rows=rows)
+
+    async def run():
+        loop_thread = threading.get_ident()
+        await corpus.docs()
+        return loop_thread
+
+    loop_thread = asyncio.run(run())
+    assert set(first) == {s.sdef.name for s in sessions}
+    assert loop_thread not in set(first.values())
