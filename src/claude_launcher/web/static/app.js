@@ -2518,9 +2518,20 @@ let ragConfigured = false;
 let sessionSearch = { q: "", hits: null, pending: false, error: "", index: null };
 
 function sessionSearchText(s) {
+  const past = s.briefing && s.briefing.past;
   return [
     s.name, s.identity, s.role, s.issue, s.branch, s.task, s.note,
     s.briefing && s.briefing.one_line,
+    // The one-lines this session showed before its current one: the rail
+    // keeps the session findable by the words it used to describe itself,
+    // so a query that matched an hour ago does not stop matching just
+    // because the summariser rewrote the line since (claunch-pnwwn). The
+    // past lines join into the same single string as everything else here,
+    // so `sessionMatchesSearch`'s per-word `includes` can take one word from
+    // one past line and another from the next — the same thing it already
+    // does across a name and a task, and `join` keeps it from splitting a
+    // word across two lines.
+    Array.isArray(past) ? past.join(" ") : past,
   ].filter(Boolean).join(" ").toLowerCase();
 }
 

@@ -296,6 +296,88 @@ def test_session_doc_carries_the_readers_own_note():
     assert "note:" not in bare.chunks[0]
 
 
+def test_session_doc_carries_the_earlier_one_lines_for_search():
+    """A session whose summary was rewritten has to stay findable by the words
+    it used to describe itself. The rail's substring search reads those earlier
+    one-lines (claunch-pnwwn); this semantic corpus is the other place a reader
+    looks for a session, so the same words have to reach it.
+
+    ``briefing.past_one_lines`` does the bounding and deduplication, so this
+    only pins that the document carries what it is handed.
+    """
+    doc = rag.session_doc(
+        {"name": "s9", "identity": "worker w1",
+         "past_one_lines": ["relay uplink 재연결과 backoff 조정", "kanban lane 정리"]},
+        {"one-line-job-description": "지금 하는 일"},
+    )
+    chunk = doc.chunks[0]
+    assert "earlier-one-lines:" in chunk
+    # Joined, not one labelled line each: a phrase spanning two earlier
+    # summaries still appears as contiguous text.
+    assert "relay uplink 재연결과 backoff 조정\nkanban lane 정리" in chunk
+    # The current summary is still the document's one_line; the earlier ones
+    # are not passed off as it.
+    assert doc.meta["one_line"] == "지금 하는 일"
+
+
+def test_session_doc_without_past_one_lines_is_unchanged():
+    """A session that never changed its summary gets exactly the document it
+    got before this field existed -- no empty block, no stray label."""
+    bare = rag.session_doc({"name": "s9", "identity": "worker w1"},
+                           {"one-line-job-description": "building widget"})
+    assert "earlier-one-lines" not in bare.chunks[0]
+    empty = rag.session_doc({"name": "s9", "identity": "worker w1", "past_one_lines": []},
+                            {"one-line-job-description": "building widget"})
+    assert empty.hash == bare.hash
+
+
+def test_the_fleet_corpus_gives_each_session_its_earlier_one_lines(tmp_path):
+    """The caller has to pass them through, not just the document builder.
+
+    ``session_doc`` carrying the field is half the change: the fleet corpus is
+    built by a caller that reads the archive once for the whole list, and that
+    read is what turns a session whose summary was rewritten into one still
+    findable by its old words. A test that only calls ``session_doc`` cannot
+    see the caller drop the read.
+    """
+    from claude_launcher.daemon import briefing, search_records
+
+    class Sess:
+        def __init__(self, name):
+            self.sdef = type("Sdef", (), {})()
+            self.sdef.name = name
+            self.sdef.task = "current work"
+            self.sdef.identity = "worker w1"
+            self.sdef.role = self.sdef.issue = None
+            self.sdef.cwd = "/r"
+
+        def status(self):
+            return "idle"
+
+    class Manager:
+        def __init__(self):
+            self.sessions = [Sess("s1")]
+
+        def list(self):
+            return list(self.sessions)
+
+    search_records.capture("s1", "briefing",
+                           {"one-line-job-description": "relay uplink 재연결과 backoff 조정"},
+                           "2026-09-20T00:00:00+00:00")
+
+    async def run():
+        svc = rag.RagService(manager=Manager(), config=lambda: dict(store.RAG_DEFAULTS),
+                             root_dir=tmp_path / "rag", briefing_for=lambda name: None)
+        try:
+            docs = await svc._docs("sessions", None)
+        finally:
+            await svc.shutdown()
+        session = next(d for d in docs if d.id == "s1")
+        assert "relay uplink 재연결과 backoff 조정" in "\n".join(session.chunks)
+
+    asyncio.run(run())
+
+
 def test_vector_index_round_trips_and_diffs(tmp_path):
     path = tmp_path / "idx.zvec"
     index = rag.VectorIndex(path, model="m", dims=0)

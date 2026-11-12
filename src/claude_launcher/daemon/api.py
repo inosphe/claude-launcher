@@ -12395,6 +12395,19 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 if stale and rail_view and not s.exited:
                     need_storage.append(info.get("name") or "")
             out.append(info)
+        # The one-lines each session showed before its current one, in this
+        # same worker (one SQLite read for the whole list, not one per row):
+        # the rail's search box must keep finding a session by the words it
+        # used to describe itself, or advancing a session silently removes
+        # keywords that were searchable a minute ago (claunch-pnwwn). Only
+        # the rail reads the rows; the detail panel has its own request.
+        if rail_view:
+            past = briefing.past_one_lines(i.get("name") or "" for i in out)
+            for info in out:
+                lines = past.get(info.get("name") or "")
+                if lines:
+                    info["briefing"] = {**(info.get("briefing") or {}),
+                                        "past": list(lines)}
         return out
 
     # Collected in the worker, walked after it: names whose measurement the

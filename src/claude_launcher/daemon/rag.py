@@ -499,7 +499,13 @@ def session_doc(info: dict, briefing: Optional[dict] = None) -> Doc:
     """A session as a document: what it was asked to do, who it is, what the
     reader called it, what the briefing says it is doing. ``info`` is the
     session's definition fields; ``briefing`` the cached briefing dict when
-    one exists."""
+    one exists.
+
+    ``info["past_one_lines"]`` -- the one-lines this session showed before
+    the current one -- is also part of its searchable text. The rail's
+    substring search reads them (claunch-pnwwn); a session whose summary was
+    rewritten has to stay findable by the words it used to describe itself,
+    and Enter's semantic search is the other way people look for it."""
     name = str(info.get("name") or "")
     task = str(info.get("task") or "").strip()
     identity = str(info.get("identity") or info.get("role") or "").strip()
@@ -533,6 +539,15 @@ def session_doc(info: dict, briefing: Optional[dict] = None) -> Doc:
         value = str(brief.get(key) or "").strip()
         if value:
             body_parts.append(f"{key}: {value}")
+    # Earlier one-lines, newest first. They go in as one labelled block rather
+    # than one entry each: a reader searching for a phrase that spans two of
+    # them is not served by splitting the text, and the label keeps the block
+    # from being read as the session's current summary. The list is already
+    # bounded and deduplicated by ``briefing.past_one_lines``.
+    past = [str(line or "").strip() for line in (info.get("past_one_lines") or [])]
+    past = [line for line in past if line]
+    if past:
+        body_parts.append("earlier-one-lines:\n" + "\n".join(past))
     body = "\n\n".join(body_parts)
     head = "\n".join(lines)
     return Doc(
@@ -1677,12 +1692,12 @@ class RagService:
         if kind == "sessions":
             if self.manager is None:
                 return []
-            docs = []
+            infos = []
             for session in self.manager.list():
                 sdef = getattr(session, "sdef", None)
                 if sdef is None:
                     continue
-                info = {
+                infos.append({
                     "name": getattr(sdef, "name", ""),
                     "task": getattr(sdef, "task", None),
                     "identity": getattr(sdef, "identity", None),
@@ -1691,7 +1706,21 @@ class RagService:
                     "issue": getattr(sdef, "issue", None),
                     "cwd": getattr(sdef, "cwd", None),
                     "status": _status_of(session),
-                }
+                })
+            # One batched read of the archive for the whole list, not one read
+            # per session, and off the event loop: it opens SQLite and walks a
+            # few hundred rows, and ``_docs`` runs on the loop. It answers {}
+            # when the archive cannot be read (its own guard), which leaves
+            # every document exactly as it was before this field existed.
+            # Imported here for the same reason ``_cached_briefing`` below does
+            # it: this module is loaded early and briefing is the heavy one.
+            from . import briefing
+
+            history = await asyncio.to_thread(
+                briefing.past_one_lines, [info["name"] for info in infos])
+            docs = []
+            for info in infos:
+                info["past_one_lines"] = history.get(info["name"]) or []
                 docs.append(session_doc(info, self._briefing_for(info["name"])))
             return docs
         raise ValueError(f"unknown corpus {kind!r}")

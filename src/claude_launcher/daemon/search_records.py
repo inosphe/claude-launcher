@@ -138,6 +138,51 @@ def find(session, event_id):
     return json.loads(row[0]) if row else None
 
 
+#: The record kind :func:`briefing_one_lines` reads. ``briefing.capture``
+#: writes one row per composition, with the summariser's answer as the
+#: evidence, so a session's rows are the history of the one-line it showed.
+BRIEFING_KIND = "briefing"
+
+
+def briefing_one_lines(names, cap=6):
+    """Each named session's newest briefing one-lines, newest first.
+
+    ``{session: (line, ...)}`` with at most ``cap`` distinct lines per
+    session, empty/whitespace entries skipped, and the workspace's own
+    rewriting of a repeat folded out (two rows written from the same phrasing
+    would otherwise both ride the rail). A session with no briefing row is
+    absent, not an empty tuple.
+
+    Read here rather than off the live cache because the cache keeps only
+    the last composition: the earlier ones are what makes a session still
+    findable by the words it used to describe itself (claunch-pnwwn). The
+    whole fleet is asked in one connection -- one query per name, against
+    the ``(session, id)`` key -- and the caller batches its names, so this
+    is a per-poll-at-most read of a few hundred rows, not per row.
+    """
+    found = {}
+    wanted = [n for n in dict.fromkeys(names or []) if n]
+    if not wanted:
+        return found
+    sql = (
+        "SELECT json_extract(payload,'$.evidence.\"one-line-job-description\"') "
+        "FROM records WHERE session=? AND id>=? AND id<? "
+        "ORDER BY at DESC,rowid DESC"
+    )
+    with database() as db:
+        for name in wanted:
+            lines = []
+            for (line,) in db.execute(sql, (name, BRIEFING_KIND + "-", BRIEFING_KIND + ".")):
+                text = " ".join(str(line or "").split())
+                if text and text not in lines:
+                    lines.append(text)
+                if len(lines) >= cap:
+                    break
+            if lines:
+                found[name] = tuple(lines)
+    return found
+
+
 def kinds_present(pairs):
     """Which ``(session, kind)`` pairs already have a record.
 
