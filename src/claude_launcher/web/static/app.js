@@ -15047,6 +15047,25 @@ let rolesByName = {};
 let rolesDefault = "";   // the role a handle naming none resolves to
 let rolesRequest = 0;
 
+/* A read of the vocabulary that failed is retried on its own (claunch-nejiu).
+   The list comes from the daemon, and a daemon that is restarting answers the
+   first read with an error or with nothing at all. Left alone, that one read
+   painted "(no roles available)" on the form and the list stayed gone until
+   the modal was closed and reopened: the boot that runs after a restart does
+   re-read it, but the form is often already open and the operator only sees a
+   dead row. The waits double, so an outage of a few seconds is covered without
+   polling; the chain stops after the last one rather than retrying forever,
+   and the reload button beside the row reads the list again on demand. */
+const ROLES_RETRY_MS = [500, 1000, 2000, 4000, 8000];
+let rolesRetryAt = 0;          // how many of ROLES_RETRY_MS are spent
+let rolesRetryTimer = null;
+
+/* The role the row should end up holding once a list arrives. A rebuild drops
+   a pick it cannot find, and the retry lands after the caller's own pick was
+   applied to a list that was not there yet, so the answer is kept here and put
+   back by the read that finally succeeds. */
+let rolesPending = "";
+
 /* Signature of the workspace list currently rendered. The registry changes
    from the CLI (`claunch workspace add`), so it IS polled — but rebuilding
    the <select> on every poll would slam shut a dropdown the user has open,
@@ -16295,13 +16314,37 @@ async function refreshWorkspaces(opts) {
   if (select.value !== previous) applySessionCwdChange();
 }
 
-async function refreshRoles(meshName = "") {
+/* Read the vocabulary and paint the Role row. `meshName` is the mesh the form
+   will join; a remote pick (mesh@machine, or an attach) has no vocabulary here
+   until its grant lands, so the packaged one is the preview until then.
+   Every call starts a new chain of attempts — a stale answer, or a stale
+   retry, is dropped by the request id. */
+async function refreshRoles(
+  // Called with no argument — as the boot that follows a restart and the
+  // refresh-all button do — it reads for the mesh the picker holds, so
+  // neither replaces a mesh's own list with the packaged one.
+  meshName = (document.querySelector("#new-session select[name=mesh]") || {}).value || ""
+) {
   const select = document.querySelector("#new-session select[name=role]");
-  const previous = select.value;
+  const wanted = (select && select.value) || rolesPending;
+  if (wanted) rolesPending = wanted;
   const request = ++rolesRequest;
+  stopRoleRetry();
+  await readRoles(meshName, request, wanted);
+}
+
+function stopRoleRetry() {
+  if (rolesRetryTimer) clearTimeout(rolesRetryTimer);
+  rolesRetryTimer = null;
+  rolesRetryAt = 0;
+}
+
+/* One read. A failure schedules the next one instead of leaving the row dead;
+   the placeholder says which state the row is in, so an operator can tell a
+   daemon that is not answering from a mesh that really offers no roles. */
+async function readRoles(meshName, request, wanted) {
+  const select = document.querySelector("#new-session select[name=role]");
   try {
-    // A remote pick (mesh@machine, or an attach) has no vocabulary here
-    // until its grant lands; the packaged one is the preview until then.
     const local = meshName && !meshName.includes("@") ? meshName : "";
     const resp = await api(local
       ? `/api/mesh/${encodeURIComponent(local)}/roles`
@@ -16320,19 +16363,67 @@ async function refreshRoles(meshName = "") {
         : role.name;
       select.appendChild(new Option(label, role.name));
     }
-    select.value = [...select.options].some((o) => o.value === previous)
-      ? previous : "";
+    const keep = wanted || rolesPending;
+    select.value = [...select.options].some((o) => o.value === keep)
+      ? keep : "";
+    rolesRetryAt = 0;
     renderRoleStance();
+    renderRoleReload("");
   } catch {
     if (request !== rolesRequest) return;
     rolesByName = {};
     rolesDefault = "";
+    const spent = rolesRetryAt >= ROLES_RETRY_MS.length;
     select.innerHTML = "";
-    select.appendChild(new Option("(no roles available)", ""));
+    select.appendChild(new Option(spent
+      ? "(no roles available — press reload to read them again)"
+      : "(roles unavailable — the daemon is not answering, retrying)", ""));
     select.value = "";
     renderRoleStance();
+    renderRoleReload(spent
+      ? "the daemon did not answer — press reload to read the role list again"
+      : "the daemon is not answering — reading the role list again shortly");
+    if (spent) return;
+    const wait = ROLES_RETRY_MS[rolesRetryAt++];
+    rolesRetryTimer = setTimeout(() => {
+      rolesRetryTimer = null;
+      if (request !== rolesRequest) return;
+      readRoles(meshName, request, wanted);
+    }, wait);
   }
 }
+
+/* The reload button beside the Role picker and the line that explains a
+   failed read (claunch-nejiu). The button is always there: even a list that
+   came back is worth re-reading after a restart, and the same press is the
+   way back from a chain of retries that gave up. */
+function renderRoleReload(note = "") {
+  const button = $("new-role-reload");
+  if (button) {
+    button.classList.toggle("failing", !!note);
+    button.title = note
+      || "read the role list again now — the daemon may have restarted";
+  }
+  const line = $("new-role-note");
+  if (line) {
+    line.textContent = note;
+    line.classList.toggle("hidden", !note);
+  }
+}
+
+/* The row keeps its pick while no list is on screen, so the read that finally
+   answers puts it back (see rolesPending). Only a list that arrived can say a
+   row is blank on purpose, which is why the option count gates this. */
+function rememberRolePick() {
+  const select = document.querySelector("#new-session select[name=role]");
+  if (select && select.options.length > 1) rolesPending = select.value;
+}
+
+$("new-role-reload")?.addEventListener("click", () => {
+  const form = $("new-session");
+  if (!form || !form.role) return;
+  refreshRoles(form.mesh ? form.mesh.value || "" : "");
+});
 
 /* The stance the selected mesh will place in the common opening briefing.
    Shown in full because it binds every harness and is later recalled by its
@@ -16343,6 +16434,7 @@ function renderRoleStance() {
   const role = rolesByName[select.value];
   box.textContent = role ? (role.stance || "(this role declares no stance)") : "";
   box.classList.toggle("hidden", !role);
+  rememberRolePick();
   renderSubroles();
 }
 
