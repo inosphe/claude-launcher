@@ -58,6 +58,46 @@ const SOURCE_LABEL = {
 };
 const STATE_LABEL = { open: "대기", user: "사용자가 처리", other: "다른 경로로 닫힘" };
 
+/* ---------- landing queue + test window (claunch-mlarx) ----------
+   Two lane marks the person asked for on 2026-11-12:
+   · a leader's landing-queue transition (요청 → 대기 → 큐 → 완료/거절), one
+     glyph per transition on the leader's lane, coloured by status;
+   · every session's wait for, and hold of, the machine's test window, drawn
+     as a band across that session's lane (wait = hatched, hold = solid).
+   Both are lane-only marks: nobody answers them, so they never touch the
+   main decision line. Each can be switched off from the header toggles. */
+const LANDING_LABEL = {
+  requested: "요청", waiting: "대기", deferred: "보류", landed: "완료", rejected: "거절",
+  removed: "철회",
+};
+const LANDING_COLOR = {
+  requested: "var(--land-req, #1971c2)", waiting: "var(--land-wait, #d9480f)",
+  deferred: "var(--land-defer, #8a93a3)", landed: "var(--land-done, #2b8a3e)",
+  rejected: "var(--land-rej, #c92a2a)", removed: "var(--land-defer, #8a93a3)",
+};
+function landingMark(e, x, y) {
+  const st = (e.payload || {}).status || "requested";
+  const fill = LANDING_COLOR[st] || "var(--other)";
+  const title = `착지 ${LANDING_LABEL[st] || st}: ${(e.payload || {}).issue || ""}`
+    + `${(e.payload || {}).branch ? `\n브랜치 ${(e.payload || {}).branch}` : ""}`
+    + `${(e.payload || {}).pr_number ? `\nPR #${(e.payload || {}).pr_number}` : ""}`
+    + `${(e.payload || {}).note ? `\n${(e.payload || {}).note}` : ""}`
+    + `\n${fmtTime(Date.parse(e.t), true)}`;
+  // a small square whose border carries the status colour: legible at lane
+  // height, and distinct from the round decision glyphs
+  return `<rect class="landing-mark hit" data-land="${esc(e.key)}" x="${x - 4}" y="${y - 4}" width="8" height="8" rx="1.5" style="stroke:${fill};fill:${st === "landed" ? fill : "var(--surface)"}" opacity="${st === "landed" || st === "rejected" ? .55 : 1}"><title>${esc(title)}</title></rect>`;
+}
+function spanBand(s, x0, x1, y) {
+  const p = s.payload || {};
+  const cls = p.phase === "hold" ? "span-hold" : "span-wait";
+  const open = s.state === "open";
+  const title = `${p.cls || ""} 창 ${p.phase === "hold" ? "점유" : (p.queued ? "대기열" : "대기")}`
+    + ` · ${fmtDur(x1 - x0)}${open ? " (진행 중)" : ""}`
+    + `\n${(s.body || "").slice(0, 160)}\n${fmtTime(Date.parse(s.t), true)} ~ ${open ? "지금" : fmtTime(Date.parse(s.t_close), true)}`;
+  const cls2 = `${cls}${open ? " span-open" : ""}${p.gave_up ? " span-gave-up" : ""}`;
+  return `<rect class="${cls2} hit" data-span="${esc(s.key)}" x="${x0}" y="${y - 3}" width="${Math.max(2, x1 - x0)}" height="6" rx="2"><title>${esc(title)}</title></rect>`;
+}
+
 const $ = (s) => document.querySelector(s);
 const svg = $("#canvas");
 const tip = $("#tip");
@@ -119,7 +159,7 @@ function focusTimeline(force = false) {
 const st = {
   view: null, hours: 24, t0: 0, t1: 0, scrollY: 0, width: 0, height: 0,
   selected: null, selectedLane: null, expanded: new Set(), cursorIdx: 0,
-  ov: { project: true, mesh: false, reports: true }, version: -1, staticHash: null,
+  ov: { project: true, mesh: false, reports: true, window: true, landing: true }, version: -1, staticHash: null,
   focus: true, active: 24, group: "session", cap: 40, showFolded: false,
   layout: null, drag: null,
 };
@@ -250,6 +290,10 @@ function computeLayout() {
   const keep = new Set();
   for (const d of decisions) keep.add(d.lane);
   for (const e of v.events) keep.add(e.lane);
+  // a landing mark or a window span can be the only thing on its lane: keep
+  // those lanes too, or the mark has nowhere to be drawn (claunch-mlarx)
+  for (const e of v.landings || []) keep.add(e.lane);
+  for (const e of v.spans || []) keep.add(e.lane);
   const parentOf = {};
   for (const b of v.bands) for (const l of b.lanes) parentOf[l.id] = l.parent;
   for (const id of [...keep]) { let p = parentOf[id]; let n = 0; while (p && n++ < 12) { keep.add(p); p = parentOf[p]; } }
@@ -471,6 +515,20 @@ function render() {
       L.push(`<path class="seg-cap hit" ${at} d="M${x} ${y - 6}V${y + 6}${end ? `M${x - 4} ${y}H${x}` : `M${x} ${y}H${x + 4}`}"/>`);
     }
   }
+  // test-window bands first (under the decisions of the same lane), then the
+  // landing marks: a span is a background interval, a transition is a point.
+  if (st.ov.window) for (const s of v.spans || []) {
+    const ly = laneY[s.lane];
+    if (ly === undefined || !vis(ly)) continue;
+    const startMs = Date.parse(s.t);
+    const endMs = s.state === "open" || !s.t_close ? nowMs : Date.parse(s.t_close);
+    // the whole interval left of the view: nothing of it is on screen
+    if (endMs < st.t0) continue;
+    const x0 = Math.max(GUTTER, xOf(startMs));
+    const x1 = Math.min(W, xOf(endMs));
+    if (x1 <= GUTTER || x0 > W) continue;
+    L.push(spanBand(s, x0, Math.max(x0 + 2, x1), Y(ly)));
+  }
   // decisions in lanes: diamond at occurrence + wait bar
   for (const d of st.layout.decisions) {
     const ly = laneY[d.lane];
@@ -482,6 +540,14 @@ function render() {
     if (xe > x + 1) L.push(`<line class="${d.state === "open" ? "wait-open" : "wait-closed"}" x1="${x}" x2="${Math.min(W, xe)}" y1="${y}" y2="${y}"/>`);
     L.push(glyph(d, x, y, 6, `data-dec="${esc(d.key)}"`));
     if (st.selected === d.key) L.push(`<circle class="sel-ring" cx="${x}" cy="${y}" r="11"/>`);
+  }
+  // landing-queue transitions: one mark per status change on the leader lane
+  if (st.ov.landing) for (const e of v.landings || []) {
+    const ly = laneY[e.lane];
+    if (ly === undefined || !vis(ly)) continue;
+    const x = Math.max(GUTTER + 2, xOf(Date.parse(e.t)));
+    if (x > W) continue;
+    L.push(landingMark(e, x, Y(ly)));
   }
   parts.push(`<g clip-path="url(#clip-lanes)"><g clip-path="url(#clip-draw)">${L.join("")}</g>`);
 
@@ -502,9 +568,15 @@ function render() {
       const id = l.kind === "issue" ? l.ref : l.kind === "session" ? l.ref : "";
       G.push(`<g class="lane-row${sel} hit" data-lane="${esc(l.id)}"><rect class="lane-hit" x="0" y="${y}" width="${GUTTER}" height="${LANE_H}"/>`);
       if (l.depth > 0) G.push(`<path class="lane-tree" d="M${ix - 8} ${y - 4}V${y + LANE_H / 2}H${ix - 2}"/>`);
+      const isLeader = l.kind === "session" && (v.leaders || []).includes(l.ref);
       G.push(`<text class="lane-id" x="${ix}" y="${y + 17}">${esc(trunc(id, 22))}</text>`);
+      // A leader lane says so in its label: the landing queue the header
+      // toggle draws lives on this lane, and the person must find it
+      // (claunch-mlarx, leader-role is what the ask named first).
+      if (isLeader) G.push(`<text class="lane-leader" x="${ix + Math.min(150, 7 * Math.min(22, id.length) + 8)}" y="${y + 17}">leader</text>`);
       const tx = ix + Math.min(150, 7 * Math.min(22, id.length) + 8);
-      G.push(`<text class="lane-text" x="${tx}" y="${y + 17}">${esc(fitPx((l.members && l.members.length ? `+${l.members.length} ` : "") + l.title, GUTTER - tx - (l.open ? 42 : 10)))}<title>${esc(l.title)}${l.members && l.members.length ? `\n함께 묶인 이슈 ${l.members.length}개: ${esc(l.members.map((m) => m.id).join(", "))}` : ""}${l.status ? ` (${esc(l.status)})` : ""}\n세션: ${esc(l.sessions.join(", "))}</title></text>`);
+      if (isLeader) G.push(`<text class="lane-leader" x="${tx}" y="${y + 17}">leader</text>`);
+      G.push(`<text class="lane-text" x="${tx + (isLeader ? 40 : 0)}" y="${y + 17}">${esc(fitPx((l.members && l.members.length ? `+${l.members.length} ` : "") + l.title, GUTTER - tx - (isLeader ? 40 : 0) - (l.open ? 42 : 10)))}<title>${esc(l.title)}${l.members && l.members.length ? `\n함께 묶인 이슈 ${l.members.length}개: ${esc(l.members.map((m) => m.id).join(", "))}` : ""}${l.status ? ` (${esc(l.status)})` : ""}\n세션: ${esc(l.sessions.join(", "))}</title></text>`);
       if (l.open) G.push(`<text class="band-sub" x="${GUTTER - 8}" y="${y + 17}" text-anchor="end" style="fill:var(--open);font-weight:700">◇${l.open}</text>`);
       G.push(`</g>`);
     }
@@ -883,6 +955,11 @@ function renderPanel() {
   if (d) { paint(() => decisionCard(d), () => wireDecision(d), () => { loadFeed(d.session); loadContext(d.session); if (threadRef(d)) loadThreadCtx(d); else loadBody(d); }); return; }
   const ev = st.view.events.find((x) => x.key === st.selected);
   if (ev) { paint(() => eventCard(ev), () => wireSession(ev.session, ev), () => { loadFeed(ev.session); loadContext(ev.session); if (threadRef(ev)) loadThreadCtx(ev); }); return; }
+  // a landing transition or a test-window span: same card shape as a report,
+  // filled from its own record (claunch-mlarx)
+  const mark = (st.view.landings || []).find((x) => x.key === st.selected)
+    || (st.view.spans || []).find((x) => x.key === st.selected);
+  if (mark) { paint(() => markCard(mark), () => wireSession(mark.session), () => { loadFeed(mark.session); loadContext(mark.session); }); return; }
   if (st.selectedLane) { const l = laneLabel(st.selectedLane); const sname = l && l.sessions[l.sessions.length - 1]; paint(() => laneCard(st.selectedLane), () => { if (sname) wireSession(sname); }, () => { if (sname) { loadFeed(sname); loadContext(sname); } }); return; }
   paint(() => `<div class="empty">대기 중인 결정이 없습니다. 캔버스에서 사건이나 레인을 누르면 여기에 표시됩니다.</div>`, () => {});
 }
@@ -954,6 +1031,30 @@ function eventCard(ev) {
     <dl class="facts"><dt>세션</dt><dd>${esc(ev.session)} ${winBtn(ev.session)} ${panelBtn(ev)}</dd><dt>시각</dt><dd>${fmtTime(t, true)}</dd></dl>
     ${threadRef(ev) ? threadCtxBox(ev.key, ev.excerpt) : `<div class="body" id="ev-body">${mdLite(ev.excerpt)}</div>`}<div id="result"></div>
     ${sessionTools(ev.session, ev.key.startsWith("tmsg:") || ev.key.startsWith("umsg:") ? { thread: ev.key.split(":")[1], title: ev.title } : null)}`;
+}
+
+function markCard(e) {
+  const p = e.payload || {};
+  const t = Date.parse(e.t);
+  const isSpan = e.kind === "span";
+  const end = isSpan ? (e.state === "open" || !e.t_close ? Date.parse(st.view.now) : Date.parse(e.t_close)) : null;
+  const head = isSpan
+    ? `${esc(p.cls || "")} 테스트 창 ${p.phase === "hold" ? "점유" : (p.queued ? "대기열" : "대기")}`
+    : `착지 ${esc(LANDING_LABEL[p.status] || p.status || "")}`;
+  return `<div class="card-head"><span class="badge">${isSpan ? "테스트 창" : "leader 착지 큐"}</span>${isSpan && e.state === "open" ? `<span class="badge badge-open">진행 중</span>` : ""}</div>
+    <div class="title">${head} · ${esc(isSpan ? (e.session || "(세션 없음)") : (p.issue || ""))}</div>
+    <dl class="facts">
+      <dt>세션</dt><dd>${esc(e.session || "–")} ${winBtn(e.session)}</dd>
+      <dt>${isSpan ? "구간" : "시각"}</dt><dd>${fmtTime(t, true)}${isSpan ? ` ~ ${e.state === "open" || !e.t_close ? "지금" : fmtTime(end, true)} · ${fmtDur(end - t)}` : ""}</dd>
+      ${isSpan && p.workers ? `<dt>워커</dt><dd>${p.workers}</dd>` : ""}
+      ${isSpan && p.result ? `<dt>결과</dt><dd>${esc(p.result)}</dd>` : ""}
+      ${!isSpan && p.branch ? `<dt>브랜치</dt><dd>${esc(p.branch)}</dd>` : ""}
+      ${!isSpan && p.pr_number ? `<dt>PR</dt><dd>${esc(String(p.pr_number))}${p.pr_url ? ` · <a href="${esc(p.pr_url)}" target="_blank" rel="noopener">링크 ↗</a>` : ""}</dd>` : ""}
+      ${!isSpan && p.by ? `<dt>기록</dt><dd>${esc(p.by)}${p.principal ? ` (${esc(p.principal)})` : ""}</dd>` : ""}
+      ${!isSpan && p.run ? `<dt>런</dt><dd>${esc(p.workflow || "")} · ${esc(p.scope || "")}</dd>` : ""}
+    </dl>
+    <div class="body">${mdLite(e.body || e.title || "")}</div><div id="result"></div>
+    ${sessionTools(e.session)}`;
 }
 
 function laneCard(laneId) {
@@ -1224,7 +1325,7 @@ async function loadCmdLog() {
 
 /* ---------- interaction ---------- */
 function eventAt(target) {
-  const g = target.closest("[data-dec],[data-ev],[data-bundle],[data-backlog],[data-folded],[data-lane]");
+  const g = target.closest("[data-dec],[data-ev],[data-bundle],[data-backlog],[data-folded],[data-lane],[data-land],[data-span]");
   return g;
 }
 
@@ -1245,6 +1346,16 @@ svg.addEventListener("click", (e) => {
     st.selected = g.dataset.ev;
     const ev = st.view.events.find((x) => x.key === st.selected);
     st.selectedLane = ev && ev.lane;
+  } else if (g.dataset.land) {
+    // a landing transition and a window span are not decisions: selecting one
+    // shows its lane's detail, the way a report does
+    st.selected = g.dataset.land;
+    const e = (st.view.landings || []).find((x) => x.key === st.selected);
+    st.selectedLane = e && e.lane;
+  } else if (g.dataset.span) {
+    st.selected = g.dataset.span;
+    const e = (st.view.spans || []).find((x) => x.key === st.selected);
+    st.selectedLane = e && e.lane;
   } else if (g.dataset.lane) {
     st.selected = null; st.selectedLane = g.dataset.lane;
   }
@@ -1274,6 +1385,26 @@ svg.addEventListener("mousemove", (e) => {
   } else if (g.dataset.ev) {
     const ev = st.view.events.find((x) => x.key === g.dataset.ev);
     if (ev) html = `<b>${esc(SOURCE_LABEL[ev.source] || ev.source)}</b> · ${esc(ev.session)} · ${fmtTime(Date.parse(ev.t), true)}\n${esc(trunc(ev.excerpt || ev.title, 260))}`;
+  } else if (g.dataset.land) {
+    const e = (st.view.landings || []).find((x) => x.key === g.dataset.land);
+    if (e) {
+      const p = e.payload || {};
+      html = `<b>착지 ${esc(LANDING_LABEL[p.status] || p.status || "")}</b> · ${esc(p.issue || "")} · ${fmtTime(Date.parse(e.t), true)}`
+        + `${p.branch ? `\n브랜치 ${esc(p.branch)}` : ""}${p.pr_number ? ` · PR #${p.pr_number}` : ""}`
+        + `${p.note ? `\n${esc(trunc(p.note, 200))}` : ""}`
+        + `\n세션 ${esc(e.session)}${p.by ? ` · 기록 ${esc(p.by)}` : ""}`;
+    }
+  } else if (g.dataset.span) {
+    const s = (st.view.spans || []).find((x) => x.key === g.dataset.span);
+    if (s) {
+      const p = s.payload || {};
+      const end = s.state === "open" || !s.t_close ? Date.parse(st.view.now) : Date.parse(s.t_close);
+      html = `<b>${esc(p.cls || "")} 테스트 창 ${p.phase === "hold" ? "점유" : (p.queued ? "대기열" : "대기")}</b>`
+        + `${s.state === "open" ? " · 진행 중" : ""}${p.gave_up ? " · 포기" : ""}\n`
+        + `${esc(trunc(s.body || "", 160))}\n`
+        + `세션 ${esc(s.session || "(세션 없음)")} · ${fmtTime(Date.parse(s.t), true)} ~ ${s.state === "open" || !s.t_close ? "지금" : fmtTime(end, true)}\n`
+        + `${fmtDur(end - Date.parse(s.t))}${p.workers ? ` · 워커 ${p.workers}` : ""}${p.result ? ` · 결과 ${esc(p.result)}` : ""}`;
+    }
   } else if (g.dataset.folded) {
     const fl = st.layout.folded;
     const rules = [...new Set(fl.map((d) => d.tier_rule).filter(Boolean))];
@@ -1340,7 +1471,7 @@ $("#focus").onchange = (e) => { st.focus = e.target.checked; $("#active").disabl
 $("#group").onchange = (e) => { st.group = e.target.value; load(false).then(() => focusTimeline()); };
 $("#active").onchange = (e) => { st.active = Number(e.target.value); load(false).then(() => focusTimeline()); };
 $("#cap").onchange = (e) => { const v = e.target.value; st.showFolded = v === "all"; if (v !== "all") st.cap = Number(v); computeLayout(); renderStatus(); render(); focusTimeline(); };
-for (const k of ["project", "mesh", "reports"]) $(`#ov-${k}`).onchange = (e) => { st.ov[k] = e.target.checked; render(); focusTimeline(); };
+for (const k of ["project", "mesh", "reports", "window", "landing"]) { const el = $(`#ov-${k}`); if (el) el.onchange = (e) => { st.ov[k] = e.target.checked; render(); focusTimeline(); }; }
 window.addEventListener("resize", () => render());
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && st.win) { closeWin(); return; }

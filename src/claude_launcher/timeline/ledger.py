@@ -13,6 +13,11 @@ An event is one thing that happened in one session at one time:
     ``report`` -- what an agent told the user (an assistant text block in its
     transcript, a thread message). Lane only.
     ``life`` -- a session started or ended. Lane only.
+    ``landing`` -- a leader's landing-queue record changed status (requested,
+    waiting, deferred, landed, rejected). Lane only; nobody answers it.
+    ``span`` -- an interval: one session waiting for, or holding, the
+    machine's test window. ``t``..``t_close``; ``t_close`` NULL while the
+    interval is still open. Lane only.
 
 ``state`` (decisions)
     ``open`` -- waiting on a person.
@@ -167,7 +172,11 @@ class Ledger:
     def events_since(self, t_from: str) -> List[sqlite3.Row]:
         with self.lock:
             return self.db.execute(
-                "SELECT * FROM events WHERE t >= ? OR (kind='decision' AND state='open')"
+                "SELECT * FROM events WHERE t >= ?"
+                " OR (kind='decision' AND state='open')"
+                # an interval that started before the range and is still going
+                # (a test window held across the boundary) is in the view too
+                " OR (kind='span' AND t_close IS NULL)"
                 " ORDER BY t, key", (t_from,)).fetchall()
 
     def event(self, key: str) -> Optional[sqlite3.Row]:

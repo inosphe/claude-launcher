@@ -23,7 +23,14 @@ thread message     report    tmsg:<thread>:<seq>   (agent) / user (user's)
 transcript text    report    say:<session>:<seq>
 flow nudge         report    nudge:<id>
 session start/end  life      life:<session>:start|end
+landing transition landing   land:<run>:<issue>:<status>:<ts>
+test window span   span      win:<grant>:<wait|hold>
 =================  ========  ===============================================
+
+``landing`` and ``span`` are the two kinds added for claunch-mlarx: a
+leader's landing-queue state transition, and one session's wait for or hold
+of the machine's test window. Both are lane marks, not decisions -- nobody
+answers them.
 """
 from __future__ import annotations
 
@@ -44,6 +51,13 @@ SESSION_HORIZON = timedelta(days=14)
 TRANSCRIPT_PAGE = 120
 #: Sessions whose transcript is read in one cycle (the rest wait a cycle).
 TRANSCRIPTS_PER_CYCLE = 6
+#: Leader runs whose journal is read for landing transitions per cycle. A
+#: leader's journal is large; the slow pass already bounds how often.
+LANDING_RUNS_PER_CYCLE = 6
+#: The window history kept by the daemon (``window.HISTORY_RETENTION_DAYS``).
+WINDOW_DAYS = 7
+#: Rows of the window history read per cycle (newest first).
+WINDOW_HISTORY_LIMIT = 400
 
 
 def now_iso() -> str:
@@ -634,12 +648,236 @@ class Collector:
         self.l.put_ref("refs", "projects", [p.get("name") for p in projects.get("projects") or []])
         return len(out)
 
+    # -- landing queue (leader merges) ---------------------------------------
+    def leader_sessions(self) -> set:
+        """The sessions a mesh roster gives the ``leader`` role.
+
+        Read from the ledger's roster the ``meshes`` collector wrote, so this
+        collector does not poll ``/api/mesh`` itself. Empty when the roster has
+        not been read yet -- :meth:`landing` then falls back to the run's
+        workflow name.
+        """
+        out = set()
+        for m in self.l.ref("meshes", []) or []:
+            for mem in m.get("members") or []:
+                if mem.get("role") == "leader" and mem.get("session"):
+                    out.add(mem["session"])
+        return out
+
+    async def landing(self) -> int:
+        """The leader's landing queue as state transitions (claunch-mlarx).
+
+        A leader's ``landing:`` collection is where a worker's merge request
+        waits (``improv-common.yaml`` ``landing-queue``). The queue's current
+        records say what is waiting *now*; what the page must draw is *when*
+        each record entered each status, and only the run journal keeps that
+        (``collection_pushed`` / ``collection_set`` / ``collection_removed``,
+        each stamped with the run's own clock). So this reads the journal of
+        the leader runs, one record per transition.
+
+        Which runs are read: the active ones driven by a session the mesh
+        roster calls ``leader``. When the roster is empty (the ``meshes``
+        collector has not run yet) a run whose workflow names a leader is
+        read instead -- the fallback is the workflow, not a guess at a role.
+
+        The record key is ``land:<run>:<issue>:<status>:<ts>``, so two
+        records of one issue (waiting then landed) are two events and one
+        issue's history is one prefix. ``session`` is the leader's, so the
+        marks land on the leader's lane.
+        """
+        runs = (await self.c.get("/api/cflow2/runs")).get("runs") or []
+        leaders = self.leader_sessions()
+        todo = []
+        for r in runs:
+            if not r.get("session"):
+                continue
+            if leaders:
+                if r["session"] not in leaders:
+                    continue
+            elif "leader" not in str(r.get("workflow") or ""):
+                continue
+            # A leader's run can be ``done`` and still hold a landing queue
+            # (it finished a round, not the session): its waiting merges are
+            # exactly what the person asked to see, so the run's status is not
+            # a filter here -- the queue's records are.
+            todo.append(r)
+        rows = []
+        for r in todo[:LANDING_RUNS_PER_CYCLE]:
+            try:
+                doc = await self.c.get("/api/cflow2/run", cwd=r.get("cwd"), scope=r.get("scope"))
+            except DaemonError:
+                continue
+            items = ((doc.get("collections") or {}).get("landing") or {}).get("items") or []
+            journal = [e for e in doc.get("journal") or []
+                       if e.get("collection") == "landing"
+                       and e.get("event") in ("collection_pushed", "collection_set",
+                                              "collection_removed")]
+            for e in journal:
+                ts = norm_t(e.get("ts"))
+                issue = e.get("key")
+                if not ts or not issue:
+                    continue
+                ev = e.get("event")
+                rec = e.get("item") if ev == "collection_pushed" else (e.get("before") or {})
+                fields = e.get("fields") or {}
+                # The key must be stable across reads: the journal tail slides,
+                # so an ordinal would re-key the same transition every cycle
+                # and duplicate it. The writer's own epoch stamp is what the
+                # collection records carry (``at``; microsecond resolution),
+                # and it survives the tail moving.
+                stamp = e.get("at")
+                if stamp is None:
+                    stamp = rec.get("at")
+                stamp_s = (f"{float(stamp):.6f}" if isinstance(stamp, (int, float))
+                           else (str(stamp) if stamp else ts))
+                if ev == "collection_pushed":
+                    status = str((e.get("item") or {}).get("status") or "requested")
+                elif ev == "collection_set":
+                    status = str(fields.get("status") or "")
+                    if not status:
+                        continue
+                else:
+                    status = "removed"
+                note = fields.get("note")
+                if note is None and ev == "collection_pushed":
+                    note = (e.get("item") or {}).get("note")
+                pr = (e.get("item") or {}).get("pr_number") or fields.get("pr_number")
+                body = " · ".join(str(x) for x in (
+                    f"PR #{pr}" if pr else "", note or "") if x)
+                rows.append({
+                    "key": f"land:{r.get('run') or r.get('scope')}:{issue}:{status}:{stamp_s}",
+                    "kind": "landing", "source": "landing", "session": r["session"],
+                    "t": ts, "title": f"착지 {status}: {issue}", "body": body,
+                    "payload": {"issue": issue, "status": status, "by": e.get("by"),
+                                "principal": e.get("principal"), "run": r.get("run"),
+                                "scope": r.get("scope"), "workflow": r.get("workflow"),
+                                "branch": (rec.get("branch")),
+                                "tip": (rec.get("tip") or fields.get("tip")),
+                                "pr_url": (rec.get("pr_url") or fields.get("pr_url")),
+                                "pr_number": pr, "note": note},
+                })
+            # A record whose only trace is its current status (the journal
+            # tail rolled past it) still gets one mark, at its ``since``.
+            seen = {x["payload"]["issue"] for x in rows if x["session"] == r["session"]}
+            for rec in items:
+                issue = rec.get("issue")
+                status = rec.get("status")
+                since = norm_t(rec.get("since"))
+                if not issue or not status or not since or issue in seen:
+                    continue
+                rows.append({
+                    "key": f"land:{r.get('run') or r.get('scope')}:{issue}:{status}:{since}:cur",
+                    "kind": "landing", "source": "landing", "session": r["session"],
+                    "t": since, "title": f"착지 {status}: {issue}",
+                    "body": str(rec.get("note") or ""),
+                    "payload": {"issue": issue, "status": status, "by": rec.get("by"),
+                                "run": r.get("run"), "scope": r.get("scope"),
+                                "workflow": r.get("workflow"), "branch": rec.get("branch"),
+                                "tip": rec.get("tip"), "pr_url": rec.get("pr_url"),
+                                "pr_number": rec.get("pr_number"), "note": rec.get("note"),
+                                "from_record": True},
+                })
+        return self.l.upsert_events(rows)
+
+    # -- the machine's test window -------------------------------------------
+    async def window(self) -> int:
+        """Every session's test-run wait and hold as spans (claunch-mlarx).
+
+        ``daemon/window.py`` arbitrates one machine-wide window: a run
+        requests it, waits, then holds it while pytest runs. Two intervals
+        per run are what the page must show -- the wait
+        (``requested_at`` -> ``acquired_at``) and the hold
+        (``acquired_at`` -> ``ended_at``) -- so each becomes one ``span``
+        event, open (no ``t_close``) while it is still going.
+
+        Both live state and the kept log are read: ``/api/window`` is the
+        holders and the queue *now* (their ends are not written yet), and
+        ``/api/window/history`` is every finished run of the last 7 days.
+        The history is the record; the live read keeps the spans of runs in
+        flight visible while they are still open.
+
+        Lane: the run's ``session`` when it names one, else its
+        ``requested_by`` -- a delayed sweep carries no session but is the
+        leader's, and attributing it to nothing would hide exactly the waits
+        that block everyone else.
+        """
+        live = await self.c.get("/api/window")
+        hist = await self.c.get("/api/window/history", days=WINDOW_DAYS,
+                                limit=WINDOW_HISTORY_LIMIT)
+        rows = []
+        for h in hist.get("entries") or []:
+            gid = h.get("grant_id")
+            who = h.get("session") or h.get("requested_by") or ""
+            req = norm_t(h.get("requested_at"))
+            acq = norm_t(h.get("acquired_at"))
+            end = norm_t(h.get("ended_at"))
+            label = str(h.get("label") or "")
+            cls = h.get("cls")
+            if req and acq:
+                rows.append({
+                    "key": f"win:{gid}:wait", "kind": "span", "source": "window",
+                    "session": who, "t": req, "t_close": acq, "state": "done",
+                    "title": f"{cls} 창 대기", "body": label,
+                    "payload": {"phase": "wait", "cls": cls, "grant": gid,
+                                "workers": h.get("workers"), "end": h.get("end")},
+                })
+            elif req and not acq:  # gave up waiting
+                rows.append({
+                    "key": f"win:{gid}:wait", "kind": "span", "source": "window",
+                    "session": who, "t": req, "t_close": end or req, "state": "done",
+                    "title": f"{cls} 창 대기 포기", "body": label,
+                    "payload": {"phase": "wait", "cls": cls, "grant": gid,
+                                "gave_up": True, "end": h.get("end")},
+                })
+            if acq:
+                rows.append({
+                    "key": f"win:{gid}:hold", "kind": "span", "source": "window",
+                    "session": who, "t": acq, "t_close": end, "state": "done" if end else "open",
+                    "title": f"{cls} 창 점유", "body": label,
+                    "payload": {"phase": "hold", "cls": cls, "grant": gid,
+                                "workers": h.get("workers"), "end": h.get("end"),
+                                "result": (h.get("result") or {}).get("outcome")},
+                })
+        for holder in live.get("holders") or []:
+            gid = holder.get("grant_id")
+            who = holder.get("session") or holder.get("requested_by") or ""
+            req = norm_t(holder.get("requested_at"))
+            acq = norm_t(holder.get("acquired_at"))
+            label = str(holder.get("label") or "")
+            cls = holder.get("cls")
+            if req and acq and req != acq:
+                rows.append({"key": f"win:{gid}:wait", "kind": "span", "source": "window",
+                             "session": who, "t": req, "t_close": acq, "state": "done",
+                             "title": f"{cls} 창 대기", "body": label,
+                             "payload": {"phase": "wait", "cls": cls, "grant": gid,
+                                         "workers": holder.get("workers"), "live": True}})
+            if acq:
+                rows.append({"key": f"win:{gid}:hold", "kind": "span", "source": "window",
+                             "session": who, "t": acq, "t_close": None, "state": "open",
+                             "title": f"{cls} 창 점유 (진행 중)", "body": label,
+                             "payload": {"phase": "hold", "cls": cls, "grant": gid,
+                                         "workers": holder.get("workers"), "live": True}})
+        for q in live.get("queue") or []:
+            gid = q.get("grant_id")
+            who = q.get("session") or q.get("requested_by") or ""
+            enq = norm_t(q.get("enqueued_at"))
+            label = str(q.get("label") or "")
+            cls = q.get("cls")
+            if enq:
+                rows.append({"key": f"win:{gid}:wait", "kind": "span", "source": "window",
+                             "session": who, "t": enq, "t_close": None, "state": "open",
+                             "title": f"{cls} 창 대기열", "body": label,
+                             "payload": {"phase": "wait", "cls": cls, "grant": gid,
+                                         "workers": q.get("requested"), "queued": True}})
+        return self.l.upsert_events(rows)
+
     # -- loops ---------------------------------------------------------------
     async def run(self) -> None:
         fast = [("sessions", self.sessions), ("gates", self.gates), ("requests", self.requests),
                 ("qa", self.qa), ("threads", self.threads), ("transcripts", self.transcripts)]
         slow = [("plan_wrapup", self.plan_wrapup), ("issue_links", self.issue_links), ("board", self.board),
-                ("meshes", self.meshes), ("categories", self.categories)]
+                ("meshes", self.meshes), ("categories", self.categories),
+                ("landing", self.landing), ("window", self.window)]
         last_slow = 0.0
         while True:
             for name, fn in fast:

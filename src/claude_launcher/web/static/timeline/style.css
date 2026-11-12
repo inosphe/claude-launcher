@@ -90,6 +90,20 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 .rep-nudge { fill: none; stroke: var(--open); stroke-width: 1.5; }
 .wait-open { stroke: var(--open); stroke-width: 2; stroke-dasharray: 3 3; }
 .wait-closed { stroke: var(--other); stroke-width: 1.5; opacity: .6; }
+/* landing-queue transitions and test-window spans (claunch-mlarx).
+   A span is a band across its lane: waiting is hatched (the session owns
+   nothing yet), holding is solid (it owns the machine's window right now),
+   and an open interval keeps a brighter edge so "still going" reads apart
+   from "ended at the right edge of the view". */
+.span-wait { fill: var(--win-wait, #d9480f); fill-opacity: .18; stroke: var(--win-wait, #d9480f); stroke-opacity: .55; stroke-width: .8; }
+.span-hold { fill: var(--win-hold, #1971c2); fill-opacity: .38; stroke: var(--win-hold, #1971c2); stroke-opacity: .8; stroke-width: .8; }
+.span-open { stroke-width: 1.6; fill-opacity: .5; }
+.span-gave-up { stroke-dasharray: 2 2; fill-opacity: .10; }
+.landing-mark { stroke-width: 2; }
+.lane-leader { fill: var(--land-req, #1971c2); font-size: 10px; font-weight: 700; }
+.g-land { border: 2px solid var(--land-req, #1971c2); border-radius: 2px; }
+.g-span { background: var(--win-wait, #d9480f); opacity: .35; height: 6px; }
+.g-hold { background: var(--win-hold, #1971c2); opacity: .7; height: 6px; }
 .fork { stroke: var(--fork); stroke-width: 1.5; fill: none; opacity: .75; }
 .join { stroke: var(--fork); stroke-width: 1.5; fill: none; opacity: .75; stroke-dasharray: 4 2; }
 .d-open { fill: var(--open-soft); stroke: var(--open); stroke-width: 2; }

@@ -531,3 +531,163 @@ def test_the_cursor_is_saved_and_the_keyboard_comes_back():
     assert 'const sel = st.selectedLane === l.id ? " lane-sel" : "";' in js
 
 
+
+
+# -- leader landing queue + test window (claunch-mlarx) ----------------------
+
+def _landing_run(**kw):
+    return {"run": "r-lead", "session": "s29", "scope": "s29@main", "cwd": "/w",
+            "workflow": "improv-leader-v2", "status": "running", **kw}
+
+
+def test_the_landing_queue_is_collected_as_status_transitions(tmp_path):
+    """The user's ask of 2026-11-12: a leader's landing queue (요청 → 대기 →
+    큐 → 완료/거절) on the timeline. The queue's records say what waits now;
+    only the run journal says when each record entered each status, so the
+    collector reads the journal and keeps one mark per transition -- two
+    transitions in one second are still two marks."""
+    from claude_launcher.timeline.collect import Collector
+    from claude_launcher.timeline.projection import build_view
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    led.put_ref("refs", "meshes", [{"name": "m", "members": [
+        {"session": "s29", "role": "leader"}, {"session": "w1", "role": "worker"}]}])
+    stub = _StubClient()
+    stub.answers["/api/cflow2/runs"] = {"runs": [
+        _landing_run(),
+        {"run": "r-w", "session": "w1", "scope": "w1@main", "cwd": "/w",
+         "workflow": "improv-worker-v2", "status": "running"}]}
+    journal = [
+        {"ts": "2026-11-12T11:00:00+00:00", "event": "collection_pushed", "collection": "landing",
+         "at": 1794481200.123456, "by": "s7203", "principal": "child", "key": "claunch-a",
+         "item": {"issue": "claunch-a", "branch": "w-a", "status": "requested",
+                  "pr_number": 7, "note": "r1"}},
+        {"ts": "2026-11-12T11:01:00+00:00", "event": "collection_set", "collection": "landing",
+         "at": 1794481260.5, "by": "s29", "principal": "driver", "key": "claunch-a",
+         "fields": {"status": "waiting"}},
+        # a batch moves two issues in the same second: two marks, not one
+        {"ts": "2026-11-12T11:02:00+00:00", "event": "collection_set", "collection": "landing",
+         "at": 1794481320.111, "by": "s29", "principal": "driver", "key": "claunch-b",
+         "fields": {"status": "waiting"}},
+        {"ts": "2026-11-12T11:02:00+00:00", "event": "collection_set", "collection": "landing",
+         "at": 1794481320.999, "by": "daemon", "principal": "daemon", "key": "claunch-b",
+         "fields": {"status": "landed"}},
+    ]
+    stub.answers["/api/cflow2/run"] = {
+        "collections": {"landing": {"kind": "queue", "items": [
+            {"issue": "claunch-a", "branch": "w-a", "status": "landed", "since": 1794481000.0}]}},
+        "journal": journal}
+    asyncio.run(Collector(stub, led).landing())
+
+    rows = [dict(r) for r in led.db.execute("SELECT key,session,title,payload FROM events ORDER BY t,key")]
+    assert len(rows) == 4, "one mark per transition, and the same-second pair kept apart: " \
+                           + str([r["key"] for r in rows])
+    assert {r["session"] for r in rows} == {"s29"}, "a mark sits on the leader's lane"
+    assert any("착지 waiting" in r["title"] for r in rows), \
+        "a collection_set's status is the mark's title"
+    # the journal tail is read for the leader only, never for the worker's run
+    reads = [c for c in stub.calls if c[1] == "/api/cflow2/run"]
+    assert reads == [("GET", "/api/cflow2/run", {"cwd": "/w", "scope": "s29@main"})]
+    # The journal tail slides: a later read that sees the same events in a
+    # different order must key them identically, or every cycle duplicates them.
+    first = {r["key"] for r in rows}
+    stub.answers["/api/cflow2/run"] = {"collections": {"landing": {"items": []}},
+                                       "journal": list(reversed(journal))}
+    asyncio.run(Collector(stub, led).landing())
+    again = {r[0] for r in led.db.execute("SELECT key FROM events")}
+    assert again == first, f"re-reading the same journal must not re-key: {again ^ first}"
+
+    view = build_view(led, 24, {}, {}, focus=False)
+    assert [e["lane"] for e in view["landings"]] == ["session:s29"] * 4
+    assert view["leaders"] == ["s29"]
+    assert not [e for e in view["events"] if e["kind"] == "landing"], \
+        "a landing mark is drawn once: it is not also a report event"
+
+
+def test_a_landing_record_with_no_journal_trace_still_gets_one_mark(tmp_path):
+    """The journal tail is bounded (200 events); a record whose only trace is
+    its current status is still drawn, at its ``since``."""
+    from claude_launcher.timeline.collect import Collector
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    led.put_ref("refs", "meshes", [{"name": "m", "members": [{"session": "s29", "role": "leader"}]}])
+    stub = _StubClient()
+    stub.answers["/api/cflow2/runs"] = {"runs": [_landing_run()]}
+    stub.answers["/api/cflow2/run"] = {
+        "collections": {"landing": {"items": [
+            {"issue": "claunch-z", "status": "waiting", "since": 1794481000.0, "branch": "b-z"}]}},
+        "journal": []}
+    asyncio.run(Collector(stub, led).landing())
+    row = led.event("land:r-lead:claunch-z:waiting:2026-11-12T10:56:40Z:cur")
+    assert row is not None, "the record's own status is still a mark"
+    assert row["session"] == "s29"
+
+
+def test_the_test_window_is_collected_as_wait_and_hold_spans(tmp_path):
+    """The user's ask of 2026-11-12: every session's test-run waiting window,
+    leader-role included. One run yields two intervals -- the wait
+    (requested -> acquired) and the hold (acquired -> ended) -- and an
+    interval still going has no close time."""
+    from claude_launcher.timeline.collect import Collector
+    from claude_launcher.timeline.projection import build_view
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    stub = _StubClient()
+    stub.answers["/api/window"] = {
+        "holders": [{"grant_id": "g-live", "cls": "sweep", "session": None,
+                     "requested_by": "s29", "requested_at": "2026-11-12T11:00:00+00:00",
+                     "acquired_at": "2026-11-12T11:05:00+00:00", "label": "sweep.py run"}],
+        "queue": [{"grant_id": "g-wait", "cls": "targeted", "session": "w9",
+                   "enqueued_at": "2026-11-12T11:06:00+00:00",
+                   "label": "changed_tests.py sampling"}]}
+    stub.answers["/api/window/history"] = {"entries": [
+        {"grant_id": "g-done", "cls": "targeted", "session": "w1",
+         "requested_at": "2026-11-12T10:00:00+00:00", "acquired_at": "2026-11-12T10:02:00+00:00",
+         "ended_at": "2026-11-12T10:04:00+00:00", "held_seconds": 120.0,
+         "label": "pytest tests/test_x.py", "workers": 2, "end": "released",
+         "result": {"outcome": "passed"}},
+        {"grant_id": "g-gaveup", "cls": "targeted", "session": "w2",
+         "requested_at": "2026-11-12T10:10:00+00:00", "acquired_at": None,
+         "ended_at": "2026-11-12T10:12:00+00:00", "end": "gave up", "label": "pytest"}]}
+    asyncio.run(Collector(stub, led).window())
+
+    def ev(key):
+        return led.event(key)
+
+    assert (ev("win:g-done:wait")["t"], ev("win:g-done:wait")["t_close"]) == \
+        ("2026-11-12T10:00:00Z", "2026-11-12T10:02:00Z")
+    assert (ev("win:g-done:hold")["t"], ev("win:g-done:hold")["t_close"]) == \
+        ("2026-11-12T10:02:00Z", "2026-11-12T10:04:00Z")
+    assert ev("win:g-done:hold")["session"] == "w1"
+    # a run still holding has no end: the page draws it up to "now"
+    assert ev("win:g-live:hold")["t_close"] is None
+    assert ev("win:g-live:hold")["session"] == "s29", \
+        "a sweep names no session; it is attributed to the session that asked for it"
+    assert ev("win:g-wait:wait")["t_close"] is None, "a queued request is still waiting"
+    assert ev("win:g-wait:wait")["session"] == "w9"
+    assert ev("win:g-gaveup:wait")["t_close"] == "2026-11-12T10:12:00Z"
+
+    view = build_view(led, 24, {}, {}, focus=False)
+    by = {s["key"]: s for s in view["spans"]}
+    assert by["win:g-done:wait"]["payload"]["phase"] == "wait"
+    assert by["win:g-done:hold"]["payload"]["phase"] == "hold"
+    assert by["win:g-done:hold"]["payload"]["result"] == "passed"
+    assert by["win:g-live:hold"]["state"] == "open"
+    assert not [e for e in view["events"] if e["kind"] == "span"]
+
+
+def test_the_page_draws_the_landing_queue_and_the_window():
+    """Both marks are on the canvas and both can be switched off: the person
+    asked for them, and a lane that has both plus reports must stay readable."""
+    js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
+    html = (STATIC / "timeline" / "index.html").read_text(encoding="utf-8")
+    css = (STATIC / "timeline" / "style.css").read_text(encoding="utf-8")
+    assert 'id="ov-window"' in html and 'id="ov-landing"' in html
+    assert "for (const k of [\"project\", \"mesh\", \"reports\", \"window\", \"landing\"])" in js
+    for needle in ("st.ov.window", "v.spans", "st.ov.landing", "v.landings",
+                   "spanBand(", "landingMark(", "LANDING_LABEL", "leader"):
+        assert needle in js, needle
+    assert ".span-wait" in css and ".span-hold" in css and ".landing-mark" in css
+    assert "g-land" in html and "g-span" in html
+    # a lane kept only by a mark is still drawn
+    assert "for (const e of v.landings || []) keep.add(e.lane);" in js
