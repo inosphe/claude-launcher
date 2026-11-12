@@ -4371,6 +4371,17 @@ body.term-split #terminal { flex: var(--split-term, 0.6) 1 0; min-height: 80px; 
   font: inherit; font-size: 14px; line-height: 1; padding: 2px 7px; cursor: pointer; }
 .split-frame-btn:hover { color: #e6edf3; background: #161b22; border-color: #30363d; }
 .split-frame-max[aria-pressed="true"] { color: #58a6ff; }
+/* The panel's own layout scale (claunch-arhf5.1.1, A− n% A+): each floating
+   window lays its body out at its own density, like a DPI of its own. A
+   docked pane has the column's density, so the control is drawn only while
+   the frame is a window. */
+.split-frame-scale { display: none; align-items: center; gap: 1px; }
+.split-frame.floating .split-frame-scale { display: inline-flex; }
+.split-frame-scalebtn { font-size: 11px; padding: 2px 4px; }
+.split-frame-scalebtn:disabled { color: #484f58; background: transparent; border-color: transparent; cursor: default; }
+.split-frame-scaleval { color: #6e7681; font-size: 10px; line-height: 1; padding: 2px 4px; min-width: 34px; text-align: center; }
+.split-frame-scaleval:hover:not(:disabled) { color: #e6edf3; background: #161b22; border-color: #30363d; }
+.split-frame-scaleval:disabled { color: #6e7681; background: transparent; border-color: transparent; cursor: default; }
 /* The floating pane's resize corner; only drawn while the pane floats. */
 .split-frame-grip { display: none; }
 .split-frame-body {

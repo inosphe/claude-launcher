@@ -30,6 +30,7 @@ const read = (f) => fs.readFileSync(path.join(STATIC, f), "utf8").replace(/\r\n/
 const app = read("app.js");
 const css = read("style.css");
 const html = read("index.html");
+const frameSrc = read("split-frame.js");
 
 function sliceTo(from, to) {
   const a = app.indexOf(from);
@@ -843,6 +844,30 @@ check("a drag's live refit keeps the PTY out of it",
       /function sendOwnSize\(\{ cols, rows \}\) \{[\s\S]{0,300}floatFitQuiet\) return;/.test(app));
 check("the conversation pane's tab press hands over the record's kind",
       /onMode: \(m\) => setPaneMode\(name, rec\.kind, m\)/.test(app));
+// Each floating panel's own layout scale (claunch-arhf5.1.1). The session
+// window is the exception the reader named -- it already has the grip, the
+// size ownership and the terminal's own zoom -- so the control lives in the
+// frame the panes share, and the scale is written on that frame's body only.
+// floatscale_browser.cjs measures what a press does in a real browser; this
+// holds the wiring for the runs without playwright.
+check("a pane's head carries its own layout scale",
+      /ctl\.append\(scaleWrap, floatWrap, big, shut\);/.test(frameSrc)
+      && /scaleWrap\.append\(scaleDown, scaleVal, scaleUp\);/.test(frameSrc));
+check("...drawn only while the pane is a window",
+      /\.split-frame-scale \{ display: none;/.test(css)
+      && /\.split-frame\.floating \.split-frame-scale \{ display: inline-flex; \}/.test(css));
+check("...laying the body out at another density, not resizing the window",
+      /body\.style\.zoom = float && scale !== 1 \? String\(scale\) : "";/.test(frameSrc)
+      && !/style\.zoom/.test(app));
+check("...remembered per session and per pane kind",
+      /scale: sessLayoutFor\(name\)\.scales\[rec\.kind\],/.test(app)
+      && /onScale: \(z\) => \{\s*const lay = sessLayoutFor\(name\);\s*setSessLayout\(name, \{ scales: \{ \.\.\.lay\.scales, \[rec\.kind\]: z \} \}\);/.test(app));
+check("...and read back from the session's layout",
+      /const rawScales = raw\.scales && typeof raw\.scales === "object"/.test(app)
+      && /scales\[kind\] = n;/.test(app));
+check("the session's window is not one of the frames the control rides on",
+      (app.match(/scale: sessLayoutFor\(/g) || []).length === 1
+      && !/SplitFrame.*term-session|term-session.*SplitFrame/.test(app));
 
 if (failures) { console.log(`${failures} check(s) failed`); process.exit(1); }
 console.log("all floating-mode checks passed");

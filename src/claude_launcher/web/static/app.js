@@ -26775,6 +26775,21 @@ function sessLayoutFor(name) {
     ? raw.floatPanes.filter((k) => FLOAT_PANE_KINDS.includes(k))
     : (raw.float ? [pane] : []);
   floatPanes = [...new Set(floatPanes)];
+  // Each floating window's own layout scale (claunch-arhf5.1.1): the pane is
+  // laid out at this density inside the box it keeps, like a DPI of its own.
+  // A kind with no usable number is absent, which the frame reads as 1. The
+  // ends and the step belong to split-frame.js; this only keeps junk out of
+  // the number, so a hand-edited key cannot put a pane at a scale no press
+  // could reach.
+  const rawScales = raw.scales && typeof raw.scales === "object" && !Array.isArray(raw.scales)
+    ? raw.scales : null;
+  const scales = {};
+  for (const kind of FLOAT_PANE_KINDS) {
+    const v = rawScales ? rawScales[kind] : null;
+    const n = typeof v === "number" || (typeof v === "string" && v.trim() !== "")
+      ? Number(v) : NaN;
+    if (Number.isFinite(n) && n > 0) scales[kind] = n;
+  }
   return {
     rail: raw.rail === "wf" || raw.rail === "beads" ? raw.rail : "detail",
     sub: DETAIL_SUBTAB_IDS.has(raw.sub) ? raw.sub : "all",
@@ -26800,6 +26815,9 @@ function sessLayoutFor(name) {
     float: !!raw.float,
     floatPanes,
     floats,
+    // Each pane window's own layout density, per kind. A docked pane has the
+    // column's density only, so the frame applies these while it is a window.
+    scales,
     termRect: boxOf(raw.termRect) || { w: null, h: null, right: null, bottom: null },
     // The session's view the reader last had up: its terminal (cli) or its
     // conversation page (html). route() writes it on every in-session page
@@ -30390,6 +30408,15 @@ function mountSplitFrame(host, name, rec, win) {
     // already has the terminal's whole box and no canvas to float on.
     onMax: (on) => { if (!rec.win) setSessLayout(name, { max: !!on }); },
     onFloat: (on) => { if (on) enterFloatMode(name, rec.kind); else leaveFloatMode(name, rec.kind); },
+    // This panel's own layout scale (claunch-arhf5.1.1), remembered per
+    // session and per kind like its box. The frame has already drawn the new
+    // density, so this only writes the number down; the kind is read now
+    // because the conversation pane's tabs rename its window in place.
+    scale: sessLayoutFor(name).scales[rec.kind],
+    onScale: (z) => {
+      const lay = sessLayoutFor(name);
+      setSessLayout(name, { scales: { ...lay.scales, [rec.kind]: z } });
+    },
     onClose: () => closePaneForLayout(name, rec.kind, rec.win),
   }) || { body: host, lead: null };
 }

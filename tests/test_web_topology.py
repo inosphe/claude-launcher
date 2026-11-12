@@ -761,6 +761,7 @@ BROWSER_CHECKS = [
         "railchildline_browser.cjs",
         "termfit_browser.cjs",
         "floatrefit_browser.cjs",
+        "floatscale_browser.cjs",
         "railreveal_browser.cjs",
         "railorphan_browser.cjs",
     "quietpoll_browser.cjs",
