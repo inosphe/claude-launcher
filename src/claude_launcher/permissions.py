@@ -85,27 +85,59 @@ def _block(doc: Optional[dict] = None) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
-def _entry(block: dict, action: str) -> Optional[str]:
-    """The ``agent`` value the block gives ``action``, or None when it does
-    not name it (or gives something that is not ``allow``/``deny``)."""
+#: What :func:`_entry` answers for a row the config wrote but that cannot be
+#: read as an answer. Distinct from ``None`` (the action is not named at all)
+#: because the two must judge differently: a missing row falls back to the
+#: action's documented default, while a *malformed* row is a typo and reads as
+#: deny whatever that default is. Collapsing them was a real defect
+#: (claunch-8v7or): with ``spec.plan: {agent: alow}`` the typo inherited the
+#: ``allow`` default and the agent was let through.
+MALFORMED = "malformed"
+
+UNSET = "unset"
+
+
+def _entry(block: dict, action: str) -> str:
+    """How the block answers for ``action``: a value from :data:`VALUES`,
+    :data:`MALFORMED`, or :data:`UNSET`.
+
+    ``UNSET`` means the block does not name the action at all — the shipped
+    default decides. ``MALFORMED`` means the block named it but the row cannot
+    be read as an ``allow``/``deny`` answer (it is not a mapping, it gives no
+    ``agent`` value, that value is not a string, or it is a string that is
+    neither of the two). A typo is a person trying to write something and
+    failing, so it takes the closed direction rather than whatever the action
+    happened to default to.
+    """
+    if action not in block:
+        return UNSET
     row = block.get(action)
     if not isinstance(row, dict):
-        return None
+        return MALFORMED
     value = row.get(AXIS)
     if not isinstance(value, str):
-        return None
+        return MALFORMED
     value = value.strip().lower()
-    return value if value in VALUES else None
+    return value if value in VALUES else MALFORMED
 
 
 def table(doc: Optional[dict] = None) -> Dict[str, str]:
-    """Every action mapped to the value in force: the config's own value
-    where it has a usable one, else :data:`DEFAULTS`, else :data:`UNLISTED`
-    for an action this module does not know (reported by :func:`problems`)."""
+    """Every action mapped to the value in force.
+
+    The config's own value where it has a usable one; :data:`DEFAULTS` where
+    the block does not name the action; and ``deny`` where it names it with
+    something :func:`problems` will report. An action outside :data:`ACTIONS`
+    is never a key here.
+    """
     block = _block(doc)
     out: Dict[str, str] = {}
     for action in ACTIONS:
-        out[action] = _entry(block, action) or DEFAULTS[action]
+        value = _entry(block, action)
+        if value == UNSET:
+            value = DEFAULTS[action]
+        elif value == MALFORMED:
+            value = "deny"
+        out[action] = value
     return out
 
 
@@ -122,15 +154,22 @@ def allows(action: str, actor: Optional[dict],
         return True, ""
     block = _block(doc)
     value = _entry(block, action)
-    if value is None:
-        if action in ACTIONS:
-            value = DEFAULTS[action]
-        else:
+    if value == UNSET:
+        if action not in ACTIONS:
             return False, (
                 f"{action!r} is not in the permissions table; an action the "
                 f"table does not name is denied to an agent (permissions."
                 f"{action}: {{agent: allow}} to open it)"
             )
+        value = DEFAULTS[action]
+    elif value == MALFORMED:
+        return False, (
+            f"permissions.{action}.agent is not one of "
+            f"{', '.join(VALUES)}, so it reads as deny — an unreadable entry "
+            f"must not open anything (fix the value in "
+            "~/.claude-launcher/.claunch.yaml, or set "
+            f"'permissions.{action}: {{agent: allow}}' on purpose)"
+        )
     if value == "allow":
         return True, ""
     return False, (

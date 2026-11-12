@@ -100,18 +100,71 @@ def test_the_defaults_are_narrower_than_the_behaviour_they_replace():
     assert permissions.table({}) == permissions.DEFAULTS
 
 
-def test_a_malformed_entry_reads_as_deny_and_is_reported():
-    """A typo must not open anything (allow is the dangerous direction) and
-    :func:`problems` must be able to name it."""
-    doc = _doc(**{"spec.import": {"agent": "maybe"}})
-    allowed, _ = permissions.allows("spec.import", AGENT, doc)
-    assert allowed is False
-    assert any("spec.import.agent" in p for p in permissions.problems(doc))
-    # A block that is not a mapping at all is not a crash either.
+MALFORMED_ROWS = {
+    # every shape :func:`permissions.problems` reports, one per key
+    "value is not one of allow/deny": {"agent": "alow"},
+    "value is not a string": {"agent": True},
+    "value is null": {"agent": None},
+    "the row is not a mapping": "deny",
+    "the axis name is a typo": {"agents": "deny"},
+}
+
+
+def _allow_defaulted():
+    """The actions whose *shipped* default is ``allow``.
+
+    The cell below is only measured on these: an action that defaults to
+    ``deny`` answers ``False`` for a malformed row whichever way the code
+    decides, so a test written against one cannot tell the two apart. That is
+    exactly how the defect (claunch-8v7or) stayed green — the old test used
+    ``spec.import``.
+    """
+    return sorted(a for a, v in permissions.DEFAULTS.items() if v == "allow")
+
+
+def test_a_malformed_entry_reads_as_deny_whatever_the_action_defaults_to():
+    """A typo must not open anything, and the answer must not depend on what
+    the action would have defaulted to.
+
+    Loops over :data:`permissions.DEFAULTS` rather than naming one action, so
+    the cell stays measured if a default is later flipped to ``allow`` — the
+    assertion is about *malformed*, and which actions ship open is a separate
+    decision this test should survive.
+    """
+    open_by_default = _allow_defaulted()
+    assert open_by_default, (
+        "no action defaults to allow, so this test would pass vacuously; "
+        "either the defaults changed or this cell needs another witness")
+
+    for action in open_by_default:
+        # The unmarked case first, so a failure reads as "the default opened"
+        # rather than "the malformed row was ignored".
+        allowed, why = permissions.allows(action, AGENT, _doc())
+        assert allowed is True, (action, why)
+
+        for label, row in MALFORMED_ROWS.items():
+            doc = _doc(**{action: row})
+            allowed, why = permissions.allows(action, AGENT, doc)
+            assert allowed is False, (action, label, why)
+            # The refusal says why, so an operator reading the log knows it is
+            # their typo rather than a deliberate deny.
+            assert "not one of allow, deny" in why or "not one of" in why, why
+            # ...and the two conclusions agree: what refuses is what reports.
+            assert permissions.problems(doc), (action, label)
+            # ``table()`` is the other reader of the same block and must not
+            # disagree with ``allows`` — this is the second site the defect
+            # had (claunch-8v7or).
+            assert permissions.table(doc)[action] == "deny", (action, label)
+
+
+def test_a_malformed_block_is_not_a_crash_and_not_a_deny_everywhere():
+    """A block that is not a mapping at all is not a crash either, and an
+    absent block still answers the shipped defaults."""
     allowed, _ = permissions.allows(
         "spec.import", AGENT, {"permissions": "nope"})
     assert allowed is False
     assert permissions.problems({"permissions": "nope"}) == []
+    assert permissions.table({"permissions": "nope"}) == permissions.DEFAULTS
 
 
 # --------------------------------------------------------------------------- #
