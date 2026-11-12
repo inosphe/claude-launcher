@@ -7,7 +7,9 @@
    - every control the header shows (button, role=button, radio) is in the
      menu, except the ones that already have a mirror on the bar or in the
      menu, and those mirrors exist;
-   - a control the header hides is not in the menu;
+   - a control the header hides is not in the menu, nor is ⇱ card (no rail
+     on a phone); the eleven split-pane buttons are in it only while
+     PHONE_PANE_OVERLAY (claunch-8czp7.7) says the phone can show the pane;
    - each menu item's press reaches the header control it stands for (the
      desktop's handler), and the press closes the menu;
    - the split-pane buttons are under 패널, the lifecycle pill under 종료,
@@ -103,12 +105,10 @@ const menuItems = (page) => page.evaluate(() =>
     await page.waitForTimeout(600);
 
     assert.equal(await page.locator("#term-header").isVisible(), false, "the header is down on a phone");
-    // The switch for the controls that do nothing on a phone is one of three
-    // modes; the shipped value is whichever the user decided. The checks
-    // below run each mode in turn, starting from include (all listed).
-    const shipped = await page.evaluate(() => MOBILE_HEADER_PHONE_INOPERATIVE.mode);
-    assert.ok(["include", "exclude", "route"].includes(shipped), `shipped mode ${shipped}`);
-    await page.evaluate(() => { MOBILE_HEADER_PHONE_INOPERATIVE.mode = "include"; });
+    // The split-pane buttons are listed only once the phone can show their
+    // pane (claunch-8czp7.7 raises PHONE_PANE_OVERLAY). Most checks run with
+    // the flag up; the flag-down case is checked after them.
+    await page.evaluate(() => { globalThis.PHONE_PANE_OVERLAY = true; });
     const more = page.locator("#m-more");
     await more.click();
     assert.equal(await page.locator("#m-more-menu").isVisible(), true, "⋯ opens the menu");
@@ -118,7 +118,9 @@ const menuItems = (page) => page.evaluate(() =>
     const srcs = new Set(items.map((i) => i.src));
     assert.ok(controls.length >= 20, `the header shows ${controls.length} controls`);
     for (const id of controls) {
-      if (MIRRORS[id]) {
+      if (id === "term-goto") {
+        assert.equal(srcs.has(id), false, "⇱ card has no target on a phone and is not in the menu");
+      } else if (MIRRORS[id]) {
         assert.equal(await page.locator(`#${MIRRORS[id]}`).count(), 1, `#${id} has its mirror #${MIRRORS[id]}`);
         assert.equal(srcs.has(id), false, `#${id} is not repeated in the menu`);
       } else {
@@ -137,7 +139,7 @@ const menuItems = (page) => page.evaluate(() =>
                       "term-wrapupbtn", "term-splitbtn", "term-rebrief", "term-details"]) {
       assert.equal(groupOf[id], "panel", `${id} is under 패널`);
     }
-    for (const id of ["term-pin", "term-retro", "term-goto", "term-webdebug"]) {
+    for (const id of ["term-pin", "term-retro", "term-webdebug"]) {
       assert.equal(groupOf[id], "session", `${id} is under 세션 조작`);
     }
     assert.equal(groupOf["term-idle-hold"], "end", "hold is under 종료");
@@ -195,29 +197,18 @@ const menuItems = (page) => page.evaluate(() =>
       assert.equal(await page.locator("#m-more-menu").isVisible(), false, `${src}: a pick closes the menu`);
     }
 
-    // exclude: the inoperative ones are gone, the rest stay.
-    const inop = await page.evaluate(() => [...MOBILE_HEADER_PHONE_INOPERATIVE.ids]);
-    assert.equal(inop.length, 12);
-    await page.evaluate(() => { MOBILE_HEADER_PHONE_INOPERATIVE.mode = "exclude"; });
+    // Without the overlay flag the eleven pane buttons are left out and the
+    // rest stay.
+    const panes = await page.evaluate(() => [...MOBILE_HEADER_PANE_BUTTONS]);
+    assert.equal(panes.length, 11);
+    for (const id of panes) assert.ok(srcs.has(id), `with the flag: ${id} is in`);
+    await page.evaluate(() => { delete globalThis.PHONE_PANE_OVERLAY; });
     await more.click();
-    let now = new Set((await menuItems(page)).map((i) => i.src));
-    for (const id of inop) assert.equal(now.has(id), false, `exclude: ${id} is out`);
-    for (const src of srcs) if (!inop.includes(src)) assert.ok(now.has(src), `exclude: ${src} stays`);
+    const now = new Set((await menuItems(page)).map((i) => i.src));
+    for (const id of panes) assert.equal(now.has(id), false, `without the flag: ${id} is out`);
+    for (const src of srcs) if (!panes.includes(src)) assert.ok(now.has(src), `without the flag: ${src} stays`);
     await page.keyboard.press("Escape");
-    // route: threads and plan go to their phone pages; the other ten are out.
-    await page.evaluate(() => { MOBILE_HEADER_PHONE_INOPERATIVE.mode = "route"; });
-    await more.click();
-    now = new Set((await menuItems(page)).map((i) => i.src));
-    assert.deepEqual(inop.filter((id) => now.has(id)).sort(), ["term-planbtn", "term-threadsbtn"]);
-    const threads = page.locator('#m-more-menu .m-proxy[data-m-src="term-threadsbtn"]');
-    await threads.scrollIntoViewIfNeeded();
-    await threads.click();
-    await page.waitForTimeout(300);
-    assert.equal(await page.evaluate(() => location.hash), "#/threads", "route: threads opens #/threads");
-    assert.equal(await page.evaluate(() => window.__hits["term-threadsbtn"] || 0), 1,
-      "route: the header button is not pressed (count unchanged from the include pass)");
-    await page.evaluate(() => { location.hash = "#/s/s101"; MOBILE_HEADER_PHONE_INOPERATIVE.mode = "include"; });
-    await page.waitForTimeout(400);
+    await page.evaluate(() => { globalThis.PHONE_PANE_OVERLAY = true; });
 
     // A control added to the header later is in the menu, with its own handler.
     await page.evaluate(() => {

@@ -29692,25 +29692,22 @@ const MOBILE_HEADER_PANELS = new Set([
   "term-details", "term-brief", "term-blockbar", "term-procsbtn", "term-subproc",
 ]);
 const MOBILE_HEADER_LIT = ["has-news", "has-resource"];
-// Header controls that do nothing visible on a phone (claunch-8czp7.2,
-// PHONE-INOPERATIVE): the split-pane buttons, because syncSplitPane() puts
-// the pane up only on a wide screen (`up = docked && !float && wide`), and
-// ⇱ card, which scrolls a rail the phone's session page does not show.
-// What the menu does with them is the one switch below:
-//   include — list them like the rest (the press is still recorded: the
-//             pane opens the next time the session is read on a desktop);
-//   exclude — leave them out;
-//   route   — leave them out, except the ones with a page of their own on a
-//             phone, which go to that page instead.
-const MOBILE_HEADER_PHONE_INOPERATIVE = {
-  mode: "include",
-  ids: new Set([
-    "term-splitbtn", "term-simsbtn", "term-categorybtn", "term-clibtn",
-    "term-wrapupbtn", "term-planbtn", "term-subprocbtn", "term-vmbtn",
-    "term-qabtn", "term-threadsbtn", "term-rebrief", "term-goto",
-  ]),
-  routes: { "term-threadsbtn": "#/threads", "term-planbtn": "#/plan" },
-};
+// Header controls that show nothing on a phone today (claunch-8czp7.2,
+// PHONE-INOPERATIVE; user DECISION in comment 34424):
+// - the split-pane buttons: syncSplitPane() puts the pane up only on a wide
+//   screen (`up = docked && !float && wide`). claunch-8czp7.7 shows them as
+//   an overlay on a phone and sets `globalThis.PHONE_PANE_OVERLAY = true`
+//   where it does; until that flag is up these buttons stay out of the menu,
+//   since a press would only be recorded for the next desktop visit.
+// - ⇱ card: it scrolls the rail to the session's card, and the phone's
+//   session page has no rail. Always out.
+const MOBILE_HEADER_PANE_BUTTONS = new Set([
+  "term-splitbtn", "term-simsbtn", "term-categorybtn", "term-clibtn",
+  "term-wrapupbtn", "term-planbtn", "term-subprocbtn", "term-vmbtn",
+  "term-qabtn", "term-threadsbtn", "term-rebrief",
+]);
+const MOBILE_HEADER_NO_TARGET = new Set(["term-goto"]);
+const phonePaneOverlay = () => globalThis.PHONE_PANE_OVERLAY === true;
 
 function mobileHeaderGroupOf(el) {
   if (el.closest("#term-life")) return "end";
@@ -29759,10 +29756,8 @@ function syncMobileHeaderMenu() {
     'button, [role="button"], input[type="radio"]') : [];
   for (const src of sources) {
     if (MOBILE_HEADER_MIRRORED.has(src.id) || mobileHeaderHides(src, header)) continue;
-    const inop = MOBILE_HEADER_PHONE_INOPERATIVE;
-    const route = inop.ids.has(src.id) && inop.mode !== "include"
-      ? (inop.mode === "route" && inop.routes[src.id]) || null : undefined;
-    if (route === null) continue;
+    if (MOBILE_HEADER_NO_TARGET.has(src.id)) continue;
+    if (MOBILE_HEADER_PANE_BUTTONS.has(src.id) && !phonePaneOverlay()) continue;
     const proxy = document.createElement("button");
     proxy.type = "button";
     proxy.className = "m-act m-proxy";
@@ -29775,12 +29770,7 @@ function syncMobileHeaderMenu() {
     else if (src.getAttribute("role") === "radio") proxy.setAttribute("aria-pressed", src.getAttribute("aria-checked") || "false");
     else if (src.hasAttribute("aria-pressed")) proxy.setAttribute("aria-pressed", src.getAttribute("aria-pressed"));
     proxy.disabled = !!src.disabled;
-    if (route) {
-      proxy.dataset.mRoute = route;
-      proxy.addEventListener("click", () => { location.hash = route; });
-    } else {
-      proxy.addEventListener("click", () => src.click());
-    }
+    proxy.addEventListener("click", () => src.click());
     (gens[mobileHeaderGroupOf(src)] || gens.session)?.append(proxy);
   }
   // A group with nothing to press does not show its heading.
