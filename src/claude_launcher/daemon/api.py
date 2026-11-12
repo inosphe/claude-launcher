@@ -9276,10 +9276,17 @@ async def h_mesh_get(request: web.Request) -> web.Response:
     state = str(request.query.get("state") or mesh_mod.DEFAULT_MEMBER_STATE)
     if not mesh_mod.valid_member_state(state):
         return json_error(400, f"invalid member state: {state!r}")
-    return json_response(
-        {**mm.mesh_info(mesh, session=session, state=state),
-         "relay": request.app["relay_state"]()}
-    )
+    info = mm.mesh_info(mesh, session=session, state=state, defer_links=True)
+    build_links = info.pop("member_links")
+    head = _dumps({**info, "relay": request.app["relay_state"]()})
+    # Every member pair, built and encoded on a worker thread: on a roster of
+    # thousands that is millions of rows, and on the loop it stalled every
+    # terminal for 4.9s to 12.9s (claunch-1o4bz.1.1). The builder reads only
+    # copies taken above, on the loop. The rest of the answer is encoded
+    # here, since it shares objects with live state; the two are joined as
+    # text, so member_links is simply the last key.
+    links = await asyncio.to_thread(lambda: _dumps(build_links()))
+    return json_text_response(head[:-1] + ', "member_links": ' + links + "}")
 
 
 async def h_mesh_delete(request: web.Request) -> web.Response:
