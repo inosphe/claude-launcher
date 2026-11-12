@@ -18114,6 +18114,11 @@ function newUsageWindowLine(window) {
   accent.className = `new-usage-pct ${level}`.trim();
   accent.textContent = parts.value;
   li.append(label, accent);
+  // A window that reports a sentence instead of a percentage ("13.8k req ·
+  // in 316.4M · cache …") has no bar to fill and no columns to keep: the
+  // sentence runs across the rest of the row rather than wrapping six times
+  // inside the 90px percentage column (claunch-zkknn).
+  if (String((window && window.detail) || "")) li.classList.add("new-usage-window-detail");
   li.appendChild(Number.isFinite(parts.pct)
     ? newUsageBar(parts.pct, level)
     : newUsageBarSlot());
@@ -32524,6 +32529,21 @@ function cflowInputControl(field) {
   } else if (t === "list" || CFLOW_INPUT_CHECK_TYPES.includes(t)) {
     const rows = el("div", "cf2-input-rows");
     const check = CFLOW_INPUT_CHECK_TYPES.includes(t);
+    // The `+ add` button rides in the LAST row's trailing slot instead of
+    // taking a line of its own under the rows (claunch-zkknn). Every row
+    // carries the same slot with the same button, hidden except on the last
+    // row: hiding it rather than omitting it is what keeps the slot the same
+    // width down the list, so the remove buttons and the text fields do not
+    // shift from row to row — the alignment rule the whole box follows.
+    const blank = (b) => { b.classList.add("cf2-input-add-hidden"); b.tabIndex = -1; };
+    const placeAdd = () => {
+      for (const b of rows.querySelectorAll(".cf2-input-add")) blank(b);
+      const last = rows.children[rows.children.length - 1];
+      const b = last && last.querySelector(".cf2-input-add");
+      if (!b) return;
+      b.classList.remove("cf2-input-add-hidden");
+      b.tabIndex = 0;
+    };
     const addRow = (item) => {
       const row = el("div", "cf2-input-row");
       row.appendChild(text("cf2-input-text", check ? (item || {}).text : item,
@@ -32535,16 +32555,27 @@ function cflowInputControl(field) {
       const rm = el("button", "wf-btn cf2-input-remove", "×");
       rm.type = "button";
       rm.title = "remove this row";
-      rm.addEventListener("click", () => row.remove());
-      row.appendChild(rm);
+      rm.addEventListener("click", () => {
+        row.remove();
+        // A list with no rows left still needs a row to type the first item
+        // into, and a place for the button that adds the next one.
+        if (!rows.children.length) addRow(null);
+        placeAdd();
+      });
+      const add = el("button", "wf-btn cf2-input-add", "+ add");
+      add.type = "button";
+      add.title = "add another row";
+      add.addEventListener("click", () => addRow(null));
+      blank(add);
+      const slot = el("span", "cf2-input-addslot");
+      slot.appendChild(add);
+      row.append(rm, slot);
       rows.appendChild(row);
+      placeAdd();
     };
     for (const item of field.default || []) addRow(item);
     if (!(field.default || []).length) addRow(null);
-    const add = el("button", "wf-btn cf2-input-add", "+ add");
-    add.type = "button";
-    add.addEventListener("click", () => addRow(null));
-    wrap.append(rows, add);
+    wrap.appendChild(rows);
   } else if (field.options) {
     // A combobox (claunch-iq1xc): the list is the daemon's, refilled from
     // each POST /api/cflow2/inputs/check answer (cflowInputsOptions), so a
@@ -32656,16 +32687,46 @@ function cflowInputBlocks(fields) {
   return blocks;
 }
 
-/* A `group` block: a heading and its own two-column grid. The grid is what
-   puts the rows of one group in the same line block -- a row of the next
-   group starts a new grid instead of sharing one (style.css, .cf2-input-group). */
-function cflowInputGroup(box, group) {
-  const section = el("section", "cf2-input-group");
+/* The section element of one `group`: a heading and its own grid. The grid is
+   what puts the rows of one group in the same line block -- a row of the next
+   group starts a new grid instead of sharing one (style.css, .cf2-input-group).
+   The caller decides where the section goes. */
+function cflowInputGroupSection(group, compact) {
+  const section = el("section",
+    "cf2-input-group" + (compact ? " cf2-input-group-compact" : ""));
   section.setAttribute("aria-label", group);
   section.appendChild(el("h5", "cf2-input-group-title", group));
-  const grid = el("div", "cf2-input-group-fields");
-  section.appendChild(grid);
+  section.appendChild(el("div", "cf2-input-group-fields"));
+  return section;
+}
+
+/* A `group` block: its section appended to `box`. */
+function cflowInputGroup(box, group) {
+  const section = cflowInputGroupSection(group, false);
   box.appendChild(section);
+  return section.querySelector(".cf2-input-group-fields");
+}
+
+/* A group that is a SINGLE one-line switch: it is drawn as a compact card,
+   and consecutive such cards share one two-column row instead of taking a
+   full-width block each (claunch-zkknn). improv-worker-v2 declares four of
+   them (코딩 승인·착지 승인·작업 위치·종료 정산); as blocks they cost four rows
+   of the form to say four yes/no answers.
+   The rule is the fields' shape, not their names: one member, a `bool`, not
+   `wide`. A group of two or more switches stays a block — it already pairs
+   its own rows inside a block, and turning it into a card would change the
+   meaning of `wide` rows that govern the rest of it. */
+function cflowInputGroupCompact(fields) {
+  return (fields || []).length === 1
+    && (fields[0].type || "string") === "bool" && !fields[0].wide;
+}
+
+/* The grid a run of compact group cards is paired in. It is its own grid so
+   the cards pair with each other rather than with whatever ungrouped row
+   happens to sit before them in the box's grid. */
+function cflowInputSwitchGrid(box) {
+  const grid = el("div", "cf2-input-switchgrid");
+  box.appendChild(grid);
   return grid;
 }
 
@@ -32782,7 +32843,19 @@ function cflowInputLocks(box, fields) {
 function cflowInputsForm(box, fields, constraints, seeded) {
   box.appendChild(el("h4", "cf2-inputs-title", "Workflow variables"));
   box.appendChild(el("p", "wf-note", "Start inputs of this workflow (* = required)"));
+  // Compact switch cards pair with each other: the run of them collects into
+  // one grid, and a non-compact block (or an ungrouped row) ends the run.
+  let switchGrid = null;
   for (const block of cflowInputBlocks(fields)) {
+    if (block.group && cflowInputGroupCompact(block.fields)) {
+      if (!switchGrid) switchGrid = cflowInputSwitchGrid(box);
+      const section = cflowInputGroupSection(block.group, true);
+      switchGrid.appendChild(section);
+      const grid = section.querySelector(".cf2-input-group-fields");
+      for (const field of block.fields) grid.appendChild(cflowInputRow(field, seeded));
+      continue;
+    }
+    switchGrid = null;
     // A group's rows go into its own grid; ungrouped rows stay direct
     // children of the box and pair with each other as before.
     const target = block.group ? cflowInputGroup(box, block.group) : box;

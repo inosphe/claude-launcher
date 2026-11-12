@@ -2762,6 +2762,19 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
   display: grid; align-items: center; gap: 8px; padding: 1px 0;
   grid-template-columns: 46px 90px minmax(40px, 150px) minmax(0, 1fr);
 }
+/* A window that reports a sentence rather than a percentage: the sentence
+   takes the rest of the row, so it reads as one line instead of wrapping six
+   times inside the percentage column (claunch-zkknn). */
+.new-usage-window-detail {
+  grid-template-columns: 46px minmax(0, 1fr);
+  row-gap: 0;
+}
+.new-usage-window-detail > .new-usage-pct {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.new-usage-window-detail > .new-usage-bar,
+.new-usage-window-detail > .new-usage-bar-slot { display: none; }
+.new-usage-window-detail > .new-usage-window-reset { grid-column: 2; justify-self: start; }
 .new-usage-window-label { color: #6e7681; }
 .new-usage-window-reset {
   color: #6e7681; font-size: 11px; font-variant-numeric: tabular-nums;
@@ -10927,6 +10940,13 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
   margin: 6px 0; min-width: 0;
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
   column-gap: 18px; row-gap: 3px; align-items: start;
+  /* The box is its own container as well as the form's. It is drawn in three
+     hosts of very different widths — the new-session form (1006px), the run
+     page's start panel (652px) and the quick-fork modal (492px) — and only
+     the first sits inside a `session-form`. Without this, the wide caption
+     track came out of the same 224px a narrow host gives a whole row, and
+     the control beside it had nothing left (claunch-zkknn). */
+  container-type: inline-size; container-name: cf2-inputs;
 }
 .cf2-inputs-title { margin: 0 0 2px; font-size: 14px; color: #d8dbe0; }
 .cf2-inputs > :is(.cf2-inputs-title, .wf-note, .cf2-constraints) { grid-column: 1 / -1; }
@@ -10938,11 +10958,35 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
    carried an `options` line. */
 .cf2-inputs > .cf2-input-group { grid-column: 1 / -1; min-width: 0; }
 .cf2-input-group {
-  margin: 4px 0 1px; padding-top: 6px; border-top: 1px solid #30363d;
+  margin: 12px 0 2px; padding: 9px 12px 11px;
+  border: 1px solid #30363d; border-radius: 7px; background: #0d1117;
 }
 .cf2-input-group-title {
-  margin: 0 0 2px; font-size: 12px; font-weight: 600; color: #9da5b0;
+  margin: 0 0 6px; font-size: 11px; font-weight: 600; letter-spacing: .05em;
+  text-transform: uppercase; color: #8b949e;
 }
+/* A run of one-line switch cards (claunch-zkknn): the grid pairs them two to
+   a row, so four yes/no answers cost two rows instead of four full-width
+   blocks. `align-items: stretch` keeps a pair the same height even when one
+   card's heading wraps. */
+.cf2-input-switchgrid {
+  grid-column: 1 / -1; min-width: 0;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 18px; row-gap: 2px; align-items: stretch;
+}
+.cf2-input-switchgrid > .cf2-input-group {
+  margin: 8px 0 0; padding: 7px 12px 8px;
+  display: flex; flex-direction: column; min-width: 0;
+}
+.cf2-input-switchgrid > .cf2-input-group > .cf2-input-group-fields {
+  grid-template-columns: minmax(0, 1fr); flex: 1 1 auto;
+}
+/* Inside a card the caption track is the same one every other row uses, so a
+   switch's box lines up with the controls of the rows above and below it —
+   the alignment rule the box keeps everywhere. Only the control is pulled to
+   the start of its column, so a checkbox sits right after its caption's
+   column instead of being stretched across the card. */
+.cf2-input-switchgrid .cf2-input > .cf2-input-control { justify-self: start; }
 .cf2-input-group-fields {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
   column-gap: 18px; row-gap: 3px; align-items: start; min-width: 0;
@@ -10950,9 +10994,20 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 /* Every row is its own grid, so the caption and the "?" get fixed tracks:
    that is what lines the controls up from row to row, whether or not a row
    has help to unfold. A caption longer than its track wraps rather than
-   pushing its control right. */
+   pushing its control right.
+   The caption track is wide enough for the longest caption in the fixtures
+   this box is tested with, so no row wraps and every control in a column
+   starts on the same x (claunch-zkknn). The two numbers that set it, both
+   measured at the label's 12px/600 face: improv-worker-v2's longest real
+   caption, 「PR 금지(force not to make PR)」, is 199px, and the browser
+   harness's longest English stand-in, 'Difficulty-based session routing',
+   is 215px. A track narrower than the widest of those made eight of the
+   workflow's 27 rows two lines tall while the rest stayed at one, which is
+   what broke the rhythm the caption column exists to keep. A caption longer
+   than the track still wraps — a fixed track is what keeps the columns
+   aligned across rows, and each row is its own grid. */
 .cf2-input {
-  display: grid; grid-template-columns: 128px 18px minmax(0, 1fr);
+  display: grid; grid-template-columns: 216px 18px minmax(0, 1fr);
   column-gap: 6px; align-items: center; min-width: 0;
   margin: 0; padding: 1px 0;
 }
@@ -11006,7 +11061,15 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .cf2-input-options:empty { display: none; }
 #new-session .cf2-input-row input { margin-top: 0; }
 #new-session .cf2-input-row button { margin-top: 0; flex: 0 0 auto; align-self: stretch; }
-#new-session .cf2-input-add { margin-top: 6px; }
+/* The trailing slot of a list row: it holds `+ add` on the last row and is
+   reserved (same width) on every row, so the remove buttons and the text
+   fields keep one width down the list (claunch-zkknn). A row without the
+   button keeps an empty slot rather than closing the gap. */
+.cf2-input-addslot { flex: 0 0 auto; display: flex; align-items: stretch; min-width: 0; }
+.cf2-input-addslot > .cf2-input-add { margin-top: 0; }
+/* `visibility` rather than `display`: the slot has to keep its width on every
+   row but the last, which is what holds the columns still. */
+.cf2-input-add-hidden { visibility: hidden; }
 #new-session .cf2-precheck-again { margin-top: 0; flex: 0 0 auto; }
 .cf2-input-label { display: block; font-weight: 600; }
 .cf2-input-control textarea, .cf2-input-control input[type=text],
@@ -11021,15 +11084,38 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 @container session-form (max-width: 640px) {
   .cf2-inputs { grid-template-columns: minmax(0, 1fr); }
   .cf2-input-group-fields { grid-template-columns: minmax(0, 1fr); }
+  /* The switch cards stack here, so their card chrome is pure height: a
+     narrower border/padding pair keeps the phone form close to the height it
+     had before the cards existed (claunch-zkknn). */
+  .cf2-input-switchgrid { grid-template-columns: minmax(0, 1fr); row-gap: 0; }
+  .cf2-input-switchgrid > .cf2-input-group { margin: 4px 0 0; padding: 5px 9px 5px; }
+  .cf2-input-group { margin: 8px 0 2px; padding: 6px 9px 8px; }
   .cf2-input { grid-template-columns: minmax(0, 1fr) 18px; }
   .cf2-input > .cf2-input-label { grid-column: 1; grid-row: 1; }
   .cf2-input > .cf2-input-help-toggle { grid-column: 2; grid-row: 1; justify-self: end; }
   .cf2-input > .cf2-input-control { grid-column: 1 / -1; grid-row: 2; }
   .cf2-input > .cf2-input-options { grid-column: 1 / -1; }
 }
-
-/* Start inputs: a readiness check beside an input (precheck: gh) and the
-   cross-input rules under the fields (docs/cflow-v2.md 2.6). */
+/* The box's per-ROW rules, keyed on the box itself (its own container, set
+   above). The query above follows the form, and only one of the box's three
+   hosts has a form around it: the quick-fork modal and the run page's start
+   panel draw the box bare, and there a row kept its wide caption track and
+   its "?" beside a control that had no room left — measured at the modal's
+   492px box, the caption track took 200 of the 224px a row had
+   (claunch-zkknn). A container query cannot restyle its own container, so
+   the column count stays with the rule above; everything below is a
+   descendant and applies. */
+@container cf2-inputs (max-width: 700px) {
+  .cf2-input-group-fields { grid-template-columns: minmax(0, 1fr); }
+  .cf2-input-switchgrid { grid-template-columns: minmax(0, 1fr); row-gap: 0; }
+  .cf2-input-switchgrid > .cf2-input-group { margin: 4px 0 0; padding: 5px 9px 5px; }
+  .cf2-input-group { margin: 8px 0 2px; padding: 6px 9px 8px; }
+  .cf2-input { grid-template-columns: minmax(0, 1fr) 18px; }
+  .cf2-input > .cf2-input-label { grid-column: 1; grid-row: 1; }
+  .cf2-input > .cf2-input-help-toggle { grid-column: 2; grid-row: 1; justify-self: end; }
+  .cf2-input > .cf2-input-control { grid-column: 1 / -1; grid-row: 2; }
+  .cf2-input > .cf2-input-options { grid-column: 1 / -1; }
+}
 .cf2-precheck { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
   font-size: 12px; margin-top: 4px; color: #8b949e; }
 .cf2-precheck.ok .cf2-precheck-text { color: #3fb950; }

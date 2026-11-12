@@ -205,7 +205,10 @@ console.log("cflow2inputs_check: ok");
      ${slice("cflowLockHolds")}
      ${slice("cflowInputLocks")}
      ${slice("cflowInputBlocks")}
+     ${slice("cflowInputGroupSection")}
      ${slice("cflowInputGroup")}
+     ${slice("cflowInputGroupCompact")}
+     ${slice("cflowInputSwitchGrid")}
      ${slice("cflowInputRow")}
      ${slice("cflowInputControl")}
      ${slice("cflowInputHelpToggle")}
@@ -327,7 +330,10 @@ console.log("cflow2inputs_check: ok");
      ${slice("cflowLockHolds")}
      ${slice("cflowInputLocks")}
      ${slice("cflowInputBlocks")}
+     ${slice("cflowInputGroupSection")}
      ${slice("cflowInputGroup")}
+     ${slice("cflowInputGroupCompact")}
+     ${slice("cflowInputSwitchGrid")}
      ${slice("cflowInputRow")}
      ${slice("cflowInputControl")}
      ${slice("cflowInputHelpToggle")}
@@ -370,4 +376,221 @@ console.log("cflow2inputs_check: ok");
   assert.equal(blocks.length, 1, "an interleaved group is drawn as one block");
   assert.deepStrictEqual(byClass(mixed, ".cf2-input").map((r) => r.dataset.input),
     ["a", "c", "b"], "the block sits where the group first appears");
+}
+
+// Groups whose only member is a switch are compact cards, and consecutive
+// ones share one two-column grid (claunch-zkknn). improver-worker-v2 declares
+// four of them; as full-width blocks they cost four rows of the form to say
+// four yes/no answers. The rule reads the fields' shape, so a group of two or
+// more stays a block, and so does a `wide` switch.
+{
+  function classList4() {
+    const set = new Set();
+    return { add: (c) => set.add(c), remove: (c) => set.delete(c),
+             contains: (c) => set.has(c),
+             toggle: (c, on) => { if (on === undefined ? !set.has(c) : on) set.add(c); else set.delete(c); } };
+  }
+  function byClass4(root, q) {
+    const cls = q.replace(/^\./, "");
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.children || []) {
+        if ((c.className || "").split(/\s+/).includes(cls)) out.push(c);
+        walk(c);
+      }
+    };
+    return (walk(root), out);
+  }
+  function elem4(tag) {
+    const e = {
+      tag, children: [], dataset: {}, className: "", textContent: "",
+      value: "", checked: false, type: "", rows: 0, placeholder: "", title: "",
+      options: [],
+      appendChild(c) { e.children.push(c); return c; },
+      append(...cs) { for (const c of cs) e.children.push(c); },
+      addEventListener() {}, setAttribute() {},
+      querySelector(q) { return byClass4(e, q)[0] || null; },
+      querySelectorAll(q) { return byClass4(e, q); },
+    };
+    e.classList = classList4();
+    return e;
+  }
+  const fctx4 = { document: { createElement: (t) => elem4(t) } };
+  fctx4.Option = function (label, value) {
+    this.text = label; this.value = value === undefined ? label : value;
+  };
+  new Function("ctx", "document", "Option",
+    `const CFLOW_INPUT_CHECK_TYPES = ["invariants", "acceptance"];
+     function el(tag, cls, text) {
+       const n = document.createElement(tag);
+       if (cls) n.className = cls;
+       if (text !== undefined) n.textContent = text;
+       return n;
+     }
+     ${slice("cflowInputsValues")}
+     ${slice("cflowInputsForm")}
+     ${slice("cflowInputLocks")}
+     ${slice("cflowInputBlocks")}
+     ${slice("cflowInputGroupSection")}
+     ${slice("cflowInputGroup")}
+     ${slice("cflowInputGroupCompact")}
+     ${slice("cflowInputSwitchGrid")}
+     ${slice("cflowInputRow")}
+     ${slice("cflowInputControl")}
+     ${slice("cflowInputHelpToggle")}
+     ctx.cflowInputsForm = cflowInputsForm;
+     ctx.cflowInputsValues = cflowInputsValues;`)(fctx4, fctx4.document, fctx4.Option);
+
+  const box = elem4("div");
+  fctx4.cflowInputsForm(box, [
+    { name: "rounds", type: "int" },
+    { name: "approve", type: "bool", group: "Approval" },
+    { name: "merge", type: "bool", group: "Merge" },
+    { name: "main", type: "bool", group: "Main" },
+    { name: "pair_a", type: "bool", group: "Pair" },
+    { name: "pair_b", type: "bool", group: "Pair" },
+    { name: "routing", type: "bool", wide: true, group: "Routing" },
+  ], [], null);
+
+  // The three single-switch groups sit next to each other, so they share one
+  // grid; the multi-input block after them ends that run.
+  const grids = byClass4(box, ".cf2-input-switchgrid");
+  assert.equal(grids.length, 1, "consecutive switch cards share one grid, a block ends the run");
+  assert.deepStrictEqual(grids[0].querySelectorAll(".cf2-input-group").map((s) => s.children[0].textContent),
+    ["Approval", "Merge", "Main"], "every consecutive single-switch group joins the run");
+  assert.deepStrictEqual(byClass4(box, ".cf2-input-group-compact").map((s) => s.children[0].textContent),
+    ["Approval", "Merge", "Main"], "only the one-switch groups are compact");
+  // A switch card that comes after a block starts a grid of its own.
+  const after = elem4("div");
+  fctx4.cflowInputsForm(after, [
+    { name: "pair_a", type: "bool", group: "Pair" },
+    { name: "pair_b", type: "bool", group: "Pair" },
+    { name: "solo", type: "bool", group: "Solo" },
+  ], [], null);
+  assert.equal(byClass4(after, ".cf2-input-switchgrid").length, 1,
+    "a switch card after a block opens a grid of its own");
+  // A group of two switches keeps the block treatment: `wide` inside it
+  // governs the pair, and a card has no second column to share.
+  const pair = byClass4(box, ".cf2-input-group")
+    .find((s) => s.children[0].textContent === "Pair");
+  assert.ok(!pair.classList.contains("cf2-input-group-compact"),
+    "a group of two switches stays a block");
+  const routing = byClass4(box, ".cf2-input-group")
+    .find((s) => s.children[0].textContent === "Routing");
+  assert.ok(!routing.classList.contains("cf2-input-group-compact"),
+    "a `wide` switch stays a block even when it is alone in its group");
+  // The rows still land inside their group, compact or not, and in the
+  // order the declaration puts their group in.
+  assert.deepStrictEqual(byClass4(box, ".cf2-input").map((r) => r.dataset.input),
+    ["rounds", "approve", "merge", "main", "pair_a", "pair_b", "routing"],
+    "every row is drawn once, and a compact card sits where its group is declared");
+}
+
+// The `+ add` button of a list input rides in the last row's trailing slot
+// instead of taking a line of its own under the rows (claunch-zkknn). Every
+// row carries the slot; only the last row's button is visible.
+{
+  function classList5() {
+    const set = new Set();
+    return { add: (c) => set.add(c), remove: (c) => set.delete(c),
+             contains: (c) => set.has(c),
+             toggle: (c, on) => { if (on === undefined ? !set.has(c) : on) set.add(c); else set.delete(c); } };
+  }
+  function byClass5(root, q) {
+    const cls = q.replace(/^\./, "");
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.children || []) {
+        if ((c.className || "").split(/\s+/).includes(cls)) out.push(c);
+        walk(c);
+      }
+    };
+    return (walk(root), out);
+  }
+  function elem5(tag) {
+    const e = {
+      tag, children: [], dataset: {}, className: "", textContent: "",
+      value: "", checked: false, type: "", rows: 0, placeholder: "", title: "",
+      options: [], tabIndex: 0,
+      appendChild(c) { e.children.push(c); return c; },
+      append(...cs) { for (const c of cs) e.children.push(c); },
+      addEventListener(name, fn) { (e.handlers || (e.handlers = {}))[name] = fn; },
+      setAttribute() {},
+      querySelector(q) { return byClass5(e, q)[0] || null; },
+      querySelectorAll(q) { return byClass5(e, q); },
+      remove() {
+        const p = e.parent;
+        if (p) p.children = p.children.filter((c) => c !== e);
+      },
+    };
+    e.classList = classList5();
+    return e;
+  }
+  const fctx5 = { document: { createElement: (t) => elem5(t) } };
+  fctx5.Option = function (label, value) {
+    this.text = label; this.value = value === undefined ? label : value;
+  };
+  // appendChild as the stub's parent pointer, so remove() can find its list.
+  const realCreate = fctx5.document.createElement;
+  fctx5.document.createElement = (t) => {
+    const e = realCreate(t);
+    const append = e.appendChild;
+    e.appendChild = (c) => { c.parent = e; return append.call(e, c); };
+    return e;
+  };
+  new Function("ctx", "document", "Option",
+    `const CFLOW_INPUT_CHECK_TYPES = ["invariants", "acceptance"];
+     function el(tag, cls, text) {
+       const n = document.createElement(tag);
+       if (cls) n.className = cls;
+       if (text !== undefined) n.textContent = text;
+       return n;
+     }
+     ${slice("cflowInputsValues")}
+     ${slice("cflowInputsForm")}
+     ${slice("cflowInputLocks")}
+     ${slice("cflowInputBlocks")}
+     ${slice("cflowInputGroupSection")}
+     ${slice("cflowInputGroup")}
+     ${slice("cflowInputGroupCompact")}
+     ${slice("cflowInputSwitchGrid")}
+     ${slice("cflowInputRow")}
+     ${slice("cflowInputControl")}
+     ${slice("cflowInputHelpToggle")}
+     ctx.cflowInputsForm = cflowInputsForm;
+     ctx.cflowInputsValues = cflowInputsValues;`)(fctx5, fctx5.document, fctx5.Option);
+
+  const box = elem5("div");
+  fctx5.cflowInputsForm(box, [
+    { name: "scope", type: "list", default: [] },
+  ], [], null);
+  const row = byClass5(box, ".cf2-input[data-input='scope']")[0]
+    || byClass5(box, ".cf2-input").find((r) => r.dataset.input === "scope");
+  const listRows = byClass5(row, ".cf2-input-row");
+  assert.equal(listRows.length, 1, "an empty list still draws one row to type into");
+  const visible = (b) => !b.classList.contains("cf2-input-add-hidden");
+  const addsIn = (r) => r.querySelectorAll(".cf2-input-add");
+  assert.equal(addsIn(listRows[0]).length, 1, "the row carries the add button in its slot");
+  assert.ok(visible(addsIn(listRows[0])[0]), "the only row's button is the visible one");
+  assert.ok(byClass5(listRows[0], ".cf2-input-addslot").length === 1,
+    "the button sits in the row's trailing slot");
+
+  // Adding a row moves the visible button to the new last row and leaves the
+  // old one in place but hidden — the slot keeps its width on every row.
+  const add = addsIn(listRows[0])[0];
+  add.handlers.click();
+  const rows2 = byClass5(row, ".cf2-input-row");
+  assert.equal(rows2.length, 2, "pressing add draws another row");
+  assert.equal(addsIn(rows2[0]).length, 1, "the first row keeps its slot filled");
+  assert.equal(visible(addsIn(rows2[0])[0]), false,
+    "the first row's button is hidden once it is not the last row");
+  assert.equal(visible(addsIn(rows2[1])[0]), true, "the new last row carries the visible button");
+
+  // Removing the last row moves the button back up rather than leaving an
+  // empty list with nothing to press.
+  const rm = byClass5(rows2[1], ".cf2-input-remove")[0];
+  rm.handlers.click();
+  const rows3 = byClass5(row, ".cf2-input-row");
+  assert.equal(rows3.length, 1, "removing the last row leaves the one before it");
+  assert.equal(visible(addsIn(rows3[0])[0]), true, "the remaining row carries the button again");
 }
