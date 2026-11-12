@@ -65794,6 +65794,15 @@ const NOTICE_SOURCES = [
   { id: "daemon", label: "daemon connection" },
   { id: "reviewer", label: "reviewers ended by a workflow" },
   { id: "page", label: "this page's own results (copies, refused answers, failures)" },
+  /* An import whose spec names a `workspace:` this machine has not
+     registered stops and files a request (daemon/workspace_gate.py): the
+     server checks the directory itself and the person says yes or no. Until
+     this kind existed the routes were open and nothing on the page could
+     reach them — a person had to curl the approve route (claunch-q72iy). */
+  { id: "workspace", label: "work spec imports waiting on a workspace approval",
+    gate: true,
+    deadline: "expires as a refusal at its deadline unless extended",
+    refresh: () => refreshWorkspaceGate(), row: noticeRowWorkspace },
 ];
 const NOTICE_SOURCE = new Map(NOTICE_SOURCES.map((s) => [s.id, s]));
 for (const s of NOTICE_SOURCES) {
@@ -67427,6 +67436,25 @@ function noticeRowKill(row, head, actions, rec) {
       refreshKillGate();
     }
   ));
+}
+
+/* The panel's row for a workspace approval. Same body and same three verbs
+   as the strip's card — one request, one answer, whichever surface the
+   person is reading. */
+function noticeRowWorkspace(row, head, actions, rec) {
+  head.appendChild(el("span", "notice-title", workspaceGateTitle(rec)));
+  row.appendChild(head);
+  row.appendChild(workspaceGateBody(rec));
+  for (const [label, verb, cls, title] of [
+    ["Approve", "approve", "approve", WORKSPACE_GATE_APPROVE_TITLE],
+    ["Reject", "reject", "clear", WORKSPACE_GATE_REJECT_TITLE],
+    ["+15 min", "extend", "", WORKSPACE_GATE_EXTEND_TITLE],
+  ]) {
+    actions.appendChild(noticePanelButton(label, cls, title, async (btn) => {
+      await workspaceGatePost(rec, verb, btn);
+      refreshWorkspaceGate();
+    }));
+  }
 }
 
 function noticeRowMeshJoin(row, head, actions, rec) {
@@ -69554,6 +69582,153 @@ async function refreshKillGate() {
     if (key.startsWith(KILL_GATE_PREFIX) && !seen.has(key)) {
       dismissNotice(key);
     }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* workspace approvals: an import that needs a person to register     */
+/* ------------------------------------------------------------------ */
+/* A spec whose `workspace:` this machine does not know stops before
+   writing anything and asks: the server reads the directory itself, and if
+   there is a beads board in it, files a request and answers the import 202
+   `{pending: true, request}` (daemon/spec_api.py, daemon/workspace_gate.py).
+   The person answers here — Approve registers the directory and lets the
+   caller retry the import, Reject settles it with nothing registered and
+   nothing written, and +15 min moves the deadline that would otherwise
+   expire it as a refusal (GATE_TIMEOUT is 900s).
+
+   The card shows what the SERVER found (`request.check`), never the spec's
+   `workspace_path`: the whole point of this gate is that the directory is
+   read here rather than taken from a document the import author wrote. A
+   card that echoed the YAML would hand the person the author's claim to
+   approve instead of the machine's answer. */
+const WORKSPACE_GATE_PREFIX = "workspace-gate-";
+const WORKSPACE_GATE_WAIT =
+  "expires as a refusal at its deadline unless extended (+15 min)";
+const WORKSPACE_GATE_APPROVE_TITLE =
+  "register the candidate directory under the spec's workspace name, then " +
+  "let the import continue; the button re-checks the directory first";
+const WORKSPACE_GATE_REJECT_TITLE =
+  "register nothing and write nothing; the import fails";
+const WORKSPACE_GATE_EXTEND_TITLE =
+  "give the decision another 15 minutes before it expires as a refusal";
+
+function workspaceGateTitle(rec) {
+  return `register workspace '${rec.workspace || "?"}'?`;
+}
+
+/* The server's reading of the candidate, in words. `check` is
+   workspace_gate.check_candidate's answer: `ok`, `board`, and `why`. The
+   name is repeated here because the panel's row draws this body without the
+   strip's title line, and a row that says only the path would not say which
+   workspace the person is being asked to register. */
+function workspaceGateSub(rec) {
+  const check = rec.check || {};
+  const verdict = check.ok
+    ? (check.board ? "a beads board is there" : "no beads board there")
+    : (check.why || "the server could not check it");
+  return el("div", "notice-sub",
+    `workspace '${rec.workspace || "?"}' → ${rec.candidate || "?"} — ` +
+    `the server checked: ${verdict}`);
+}
+
+/* The body the strip's card and the panel's row both draw. Kept in one
+   place so the two cannot say different things about the same request. */
+function workspaceGateBody(rec) {
+  const body = el("div");
+  body.appendChild(workspaceGateSub(rec));
+  body.appendChild(el("div", "notice-sub", "workspace_path in the spec is " +
+    "not used for this: the directory above is what the daemon read."));
+  body.appendChild(el("div", "notice-sub gate-clock", WORKSPACE_GATE_WAIT));
+  return body;
+}
+
+async function workspaceGatePost(rec, verb, btn) {
+  btn.disabled = true;
+  let resp;
+  let doc = {};
+  try {
+    resp = await api(
+      `/api/workspace-requests/${encodeURIComponent(rec.id)}/${verb}`,
+      { method: "POST", headers: { "Content-Type": "application/json" },
+        body: "{}" }
+    );
+    doc = await resp.json().catch(() => ({}));
+  } catch {
+    btn.disabled = false;
+    return false;
+  }
+  const settled = doc.request || {};
+  if (!resp.ok) {
+    btn.disabled = false;
+    notify(`workspace request ${rec.id}: ${verb} refused`,
+      doc.error || `HTTP ${resp.status}`, { source: "page", kind: "warn" });
+    return false;
+  }
+  if (verb === "approve" && settled.status !== "approved") {
+    // The click re-checks the directory. A board that went away between the
+    // card and the click settles the request as a refusal, and saying so is
+    // the difference between "nothing happened" and "the directory is gone".
+    notify(`workspace '${rec.workspace}' not registered`,
+      settled.reason || "the directory no longer passes the check",
+      { source: "page", kind: "warn" });
+  }
+  return true;
+}
+
+async function refreshWorkspaceGate() {
+  const host = $("notices");
+  if (!host) return;
+  let body;
+  try {
+    body = await (await api("/api/workspace-requests")).json();
+  } catch {
+    return;
+  }
+  // Every row this route returns is pending: workspace_gate.pending()
+  // filters on the status, so there is no settled tail to carry.
+  const pending = (body && body.requests ? body.requests : []);
+  gateHistorySync("workspace", pending, pending);
+  const seen = new Set();
+  for (const rec of pending) {
+    const key = WORKSPACE_GATE_PREFIX + rec.id;
+    gateHistoryOpen("workspace", String(rec.id),
+      workspaceGateTitle(rec), workspaceGateSub(rec).textContent, {});
+    if (gateCardAside("workspace", rec.id)) continue;
+    seen.add(key);
+    const card = notices.get(key);
+    if (card && card.node.isConnected) continue;   // nothing on it changes
+    dismissNotice(key);
+    const node = el("div", "notice warn gate");
+    node.appendChild(el("div", "notice-title", workspaceGateTitle(rec)));
+    node.appendChild(workspaceGateBody(rec));
+    const actions = el("div", "gate-actions");
+    for (const [label, verb, cls, title] of [
+      ["Approve", "approve", "approve", WORKSPACE_GATE_APPROVE_TITLE],
+      ["Reject", "reject", "clear", WORKSPACE_GATE_REJECT_TITLE],
+      ["+15 min", "extend", "", WORKSPACE_GATE_EXTEND_TITLE],
+    ]) {
+      const btn = el("button", `wf-btn ${cls}`.trim(), label);
+      btn.title = title;
+      btn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        // Extend leaves the request pending, so its card stays up.
+        if (await workspaceGatePost(rec, verb, btn)) {
+          if (verb === "extend") btn.disabled = false;
+          else dismissNotice(key);
+        }
+      });
+      actions.appendChild(btn);
+    }
+    actions.appendChild(gateAsideActions("workspace", rec.id, key,
+      "close this card only — the request stays open until its deadline; " +
+      "the bell keeps it in the notification history"));
+    node.appendChild(actions);
+    noticeCardAdd(host, node, gateSeenAt("workspace", rec.id));
+    notices.set(key, { node, timer: null });
+  }
+  for (const key of [...notices.keys()]) {
+    if (key.startsWith(WORKSPACE_GATE_PREFIX) && !seen.has(key)) dismissNotice(key);
   }
 }
 
