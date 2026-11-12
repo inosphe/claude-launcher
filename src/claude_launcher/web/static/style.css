@@ -3211,7 +3211,6 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
    max-width: 820px keeps its own rule. */
 @media (min-width: 821px) {
   #session-tabs > .session-tab:not(.active):not(.revealed):not(.keyfocus) > button { display: none; }
-  #session-tabs > .session-tab:not(.active):not(.revealed):not(.keyfocus) > .session-tab-open > .session-tab-project { display: none; }
   /* the buttons' min-height (28px) set the row's height; a tab without them
      keeps the same height, so a row does not change height on hover */
   #session-tabs > .session-tab > .session-tab-open { min-height: 28px; }

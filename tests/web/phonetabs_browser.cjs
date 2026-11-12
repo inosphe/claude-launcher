@@ -157,6 +157,19 @@ async function measure(page) {
                  "desktop bar wraps");
     assert.equal(m.bar.scrollWidth, m.bar.clientWidth, "desktop bar does not scroll");
     for (const t of m.tabs) assert.equal(t.shown, t.active ? 3 : 0, `${t.name}: desktop buttons only on the active tab`);
+    // With the buttons hidden 17 short names may fit one 1440px row, so widen
+    // every tab until the row cannot hold them and measure that the tabs
+    // really sit on more than one row (not cut, not overlapping, no scroll).
+    const wide = await page.addStyleTag({ content: "#session-tabs > .session-tab { min-width: 150px; }" });
+    await page.waitForTimeout(100);
+    m = await measure(page);
+    const rows = new Set(m.tabs.map((t) => Math.round(t.top)));
+    assert(rows.size > 1, `desktop tabs wrap onto more than one row (tops: ${[...rows].join(",")})`);
+    assert.equal(m.bar.scrollWidth, m.bar.clientWidth, "the wrapped desktop bar does not scroll");
+    for (const t of m.tabs) {
+      assert(t.left >= m.bar.left - 1 && t.right <= m.bar.right + 1, `${t.name} lies inside the bar (${t.left}..${t.right})`);
+    }
+    await wide.evaluate((el) => el.remove());
 
     assert.deepEqual(errors, []);
     console.log("phonetabs browser checks passed");
