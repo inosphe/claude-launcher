@@ -170,6 +170,28 @@ def test_confirm_writes_each_kind_into_its_store(home, tmp_path):
     run(tmp_path, scenario)
 
 
+def test_an_auto_category_draft_is_written_without_the_user(home, tmp_path):
+    """claunch-vgzxn: improv-worker-v2's category-tag step files its placement
+    with auto, so the tree takes it at once with settled_by=auto; a second
+    call that keeps the same placement does not re-confirm it."""
+    async def scenario(call, mgr):
+        d = (await call("/api/wrapup", {"session": "s1", "kind": "category", "auto": True,
+                                        "payload": {"new": {"label": "워크플로"}},
+                                        "reason": "코딩 전 배치"}))["draft"]
+        assert d["status"] == "confirmed" and d["settled_by"] == W.AUTO
+        assert d["applied"]["workspace"] == "alpha"
+        assert category.where(ws(), "session", "s1")["node"]["label"] == "워크플로"
+        assert mgr.get("s1").delivered == []          # its own request: nothing typed back
+        assert (await call("/api/wrapup?session=s1"))["unresolved"] == 0
+
+        same = (await call("/api/wrapup?session=s1&settled=1"))["drafts"]
+        confirmed = [x for x in same if x["kind"] == "category" and x["status"] == "confirmed"]
+        assert len(confirmed) == 1                     # one confirm, not one per call
+        await call("/api/wrapup", {"session": "s1", "kind": "knowledge", "auto": True,
+                                   "payload": {"kind": "decision", "title": "t", "body": "b"}}, status=400)
+    run(tmp_path, scenario)
+
+
 def test_a_store_refusal_leaves_the_draft_failed_and_editable(home, tmp_path):
     glossary.create(workspaces.add(str(tmp_path), "alpha"), {"term": "taken", "definition": "x"})
 

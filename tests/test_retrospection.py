@@ -70,10 +70,15 @@ def test_records_are_listed_newest_first_filtered_and_searched(home):
 
 # -- the wrap-up kind --------------------------------------------------------
 
-def test_auto_is_only_for_retrospection_and_only_the_daemon_claims_with_it(tmp_path):
+def test_auto_is_only_for_category_and_retrospection_and_only_the_daemon_claims_with_it(tmp_path):
+    """claunch-vgzxn: a category placement takes auto too (improv-worker-v2
+    files it twice and the second call must not re-confirm the same
+    placement). Glossary and knowledge stay the user's call (claunch-ar8jn)."""
     st = W.WrapupStore(tmp_path / "w.sqlite3")
-    with pytest.raises(W.WrapupError, match="only retrospection"):
-        st.draft("s1", kind="glossary", payload={"term": "a", "definition": "b"}, workspace="alpha", auto=True)
+    for kind, payload in (("glossary", {"term": "a", "definition": "b"}),
+                          ("knowledge", {"kind": "decision", "title": "t", "body": "b"})):
+        with pytest.raises(W.WrapupError, match="only category, retrospection"):
+            st.draft("s1", kind=kind, payload=payload, workspace="alpha", auto=True)
     with pytest.raises(W.WrapupError, match="retrospection"):
         st.draft("s1", kind="retrospection", payload={"title": "x"}, workspace="alpha")
     with pytest.raises(W.Forbidden):
@@ -88,6 +93,19 @@ def test_auto_is_only_for_retrospection_and_only_the_daemon_claims_with_it(tmp_p
     with pytest.raises(W.Forbidden):
         st.claim("s1", r["id"], edited["revision"])     # a session still cannot confirm
     assert st.list("s1")["counts"] == {"glossary": 1, "category": 0, "knowledge": 0, "retrospection": 1}
+
+
+def test_an_auto_category_draft_is_confirmed_at_once_and_an_edited_one_is_not(tmp_path):
+    """The revision-1 rule the retrospection path already had applies to the
+    new kind: a category draft rewritten before its confirm waits for the user."""
+    st = W.WrapupStore(tmp_path / "w.sqlite3")
+    c = st.draft("s1", kind="category", payload={"node_id": "n1"}, workspace="alpha", auto=True)
+    claimed = st.claim(W.AUTO, c["id"], c["revision"])
+    assert claimed["status"] == "applying" and claimed["kind"] == "category"
+    edited = st.draft("s1", kind="category", payload={"node_id": "n2"}, workspace="alpha", auto=True)
+    st.update(W.USER, edited["id"], 1, payload={"node_id": "n3"})
+    with pytest.raises(W.Forbidden):
+        st.claim(W.AUTO, edited["id"], 2)
 
 
 def _v1_db(path: Path) -> None:

@@ -4,8 +4,9 @@ Thin clients of the daemon's ``/api/wrapup`` routes. A session files a
 glossary term, a category placement, a knowledge record or a retrospective
 as a draft; the user edits, discards or confirms it in the session's wrap-up
 pane, and only a confirm writes it into the workspace store. A session
-cannot confirm -- except that a retrospective filed with ``auto`` is
-confirmed by the daemon at once (claunch-lmnlv).
+cannot confirm -- except that a category placement or a retrospective filed
+with ``auto`` is confirmed by the daemon at once (claunch-lmnlv,
+claunch-vgzxn).
 """
 
 from __future__ import annotations
@@ -34,7 +35,8 @@ TOOLS = [
      "description": "File a wrap-up draft for the user to confirm: a glossary term, a category placement, "
                     "a knowledge record or a session retrospective. Nothing reaches the workspace store until "
                     "the user confirms it in your wrap-up pane; what the user does to it (edit, delete, "
-                    "confirm) arrives as a \"[claunch wrapup]\" block. A retrospection filed with auto=true "
+                    "confirm) arrives as a \"[claunch wrapup]\" block. A category placement or a "
+                    "retrospection filed with auto=true "
                     "is confirmed by the daemon at once, without the user (the reply's draft.status says "
                     "confirmed, or failed and why). Returns the draft (id, revision, status).",
      "inputSchema": {"type": "object", "properties": {
@@ -42,9 +44,10 @@ TOOLS = [
          "payload": _PAYLOAD,
          "reason": {"type": "string", "description": "one line for the user: why this entry"},
          "auto": {"type": "boolean",
-                  "description": "retrospection only: confirm it at once, without the user (default false). "
-                                 "Give the value your instructions name (a run's retrospection_auto_record, "
-                                 "a sent block's 'auto record:' line); refused for the other kinds"},
+                  "description": "category and retrospection only: confirm it at once, without the user "
+                                 "(default false). Give the value your instructions name (a run's "
+                                 "retrospection_auto_record, the category-tag step of improv-worker-v2); "
+                                 "refused for glossary and knowledge"},
      }, "required": ["kind", "payload"]}},
     {"name": "wrapup_update",
      "description": "Rewrite one of your drafts while it waits on the user (draft or failed). "

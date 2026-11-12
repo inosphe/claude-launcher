@@ -10,7 +10,8 @@
    again. A draft's unsaved edits are kept per draft id across polls, and a
    confirm with unsaved edits saves them first.
 
-   A retrospective (claunch-lmnlv) filed with auto is confirmed by the daemon
+   A draft filed with auto (a retrospection, claunch-lmnlv; a category
+   placement, claunch-vgzxn) is confirmed by the daemon
    at once: it shows here only among the settled rows, marked 자동 기록, with
    a link to its record on the Retrospection page. */
 

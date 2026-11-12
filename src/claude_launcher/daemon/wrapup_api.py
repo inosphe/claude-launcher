@@ -22,11 +22,14 @@ in when it filed the draft. A store that refuses it (a label already taken,
 a node that moved) leaves the draft ``failed`` with the store's message;
 the user edits it and confirms again.
 
-``auto`` (retrospection drafts only, claunch-lmnlv): the filing itself is
+``auto`` (category and retrospection drafts, claunch-lmnlv, claunch-vgzxn):
+the filing itself is
 followed by the daemon's confirm, as ``auto`` rather than the user, so the
 record is written with no one at the pane. The session gets the result in
 the filing's reply (``draft.status`` confirmed or failed), not as a typed
 block: it is its own request. A failed one waits on the user as usual.
+Glossary and knowledge drafts take no ``auto`` — claunch-ar8jn keeps what
+reaches those shared stores the user's call.
 
 What the user does to a draft is typed into the owning session as a
 ``[claunch wrapup]`` block while it runs, so the agent does not file the
