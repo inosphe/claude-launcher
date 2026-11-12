@@ -239,6 +239,15 @@ const ask = (id) => ({
     // (the reader's answer on the plan's defer-scope decision).
     assert.equal(await page.evaluate(() => localStorage.getItem("claunch.noticeDeferred")), null,
       "no storage key is written for the order");
+    // A card that goes away takes its order with it: a request that comes
+    // back (Show card, a fired Remind) must not land below every card
+    // because of a press made on the card that used to be here.
+    const askKey = await page.evaluate(() => [...notices.keys()]
+      .find((k) => k.endsWith("ask-3")));
+    assert.equal(askKey !== undefined, true, "the sent-back card is still on the strip");
+    await page.evaluate((k) => dismissNotice(k), askKey);
+    assert.equal(await page.evaluate((k) => noticeDeferredAt.has(k), askKey), false,
+      "dismissing a card drops its send-to-back stamp");
 
     // ---- dragging a card down puts it away (user, 2026-11-12) ---------
     // The drag is the × press, not a fourth state: the card goes, the
