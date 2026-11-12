@@ -393,3 +393,46 @@ def test_main_resolves_the_pr_remote_and_passes_the_flags(repos, capsys):
     rep = json.loads(capsys.readouterr().out)
     assert (rep["remote"], rep["action"], rep["remotes"]) == ("upstream", "ahead", "pr")
     assert "rebased" in rep
+
+
+# claunch-286d5: a repository with no remote configured has nothing to sync.
+
+@pytest.fixture
+def lonely(tmp_path):
+    repo = tmp_path / "lonely"
+    subprocess.run(["git", "init", "-q", "-b", "master", str(repo)], check=True)
+    commit(repo, "base.txt")
+    return repo
+
+
+@pytest.mark.parametrize("remotes", ["pr", "all"])
+@pytest.mark.parametrize("flags", [dict(rebase=True), dict(push=True, rebase=True),
+                                   dict(push_only=True)])
+def test_a_repository_without_the_remote_reports_no_remote(lonely, remotes, flags):
+    before = git(lonely, "rev-parse", "master")
+
+    def boom(_repo):
+        raise AssertionError("policy looked up with no remote")
+
+    code, rep = slm.sync(str(lonely), policy=boom, remotes=remotes, **flags)
+    assert (code, rep["action"], rep["configured"]) == (0, "no-remote", [])
+    assert "mirrors" not in rep
+    assert git(lonely, "rev-parse", "master") == before
+
+
+def test_a_remote_by_another_name_is_still_no_remote(lonely, tmp_path):
+    mirror = tmp_path / "mirror.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "master", str(mirror)], check=True)
+    git(lonely, "remote", "add", "mirror", str(mirror))
+    code, rep = slm.sync(str(lonely), remote="origin", policy=lambda _r: False,
+                         remotes="all", push=True)
+    assert (code, rep["action"], rep["configured"]) == (0, "no-remote", ["mirror"])
+    assert "mirrors" not in rep
+    assert subprocess.run(["git", "-C", str(mirror), "rev-parse", "--verify", "-q", "master"],
+                          capture_output=True).returncode != 0  # nothing was pushed
+
+
+def test_a_configured_but_unreachable_remote_is_still_a_git_failure(lonely, tmp_path):
+    git(lonely, "remote", "add", "origin", str(tmp_path / "missing.git"))
+    code, rep = slm.sync(str(lonely), policy=lambda _r: False, rebase=True)
+    assert (code, rep["action"]) == (slm.EXIT_GIT, "error")
