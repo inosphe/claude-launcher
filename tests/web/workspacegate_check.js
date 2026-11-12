@@ -156,6 +156,148 @@ function record(over) {
 check("the card body is its own function (workspaceGateBody)",
       /function workspaceGateBody\s*\(/.test(src));
 
+/* ---- the refresh that actually puts the card up ------------------------ */
+
+/* The remaining checks drive a REAL refreshWorkspaceGate, not a stub.
+   Before this section existed the harness replaced it with `() => {}` and
+   then never called it, so `return;` on its first line — a card that never
+   appears, which is the original defect — stayed green
+   (claunch-gate-card-harness-one-callsite-4b6zr's trap exactly: the function
+   that draws was the one thing not measured). */
+
+let drawn = [];       // what noticeCardAdd received
+let syncs = [];       // what gateHistorySync received
+let opens = [];       // what gateHistoryOpen received
+let dismissed = [];   // what dismissNotice received
+let answered = null;  // the workspace-requests payload the fake api serves
+
+const noticesMap = new Map();
+const host = el("div", "notices");
+
+function refreshCtx() {
+  return {
+    console, Math, Date, JSON, Set, Map, Array, Object, String, Number,
+    el,
+    WORKSPACE_GATE_PREFIX: "workspace-gate-",
+    WORKSPACE_GATE_WAIT: "expires in 15m unless extended",
+    WORKSPACE_GATE_APPROVE_TITLE: "register it and let the import continue",
+    WORKSPACE_GATE_REJECT_TITLE: "leave it unregistered; the import fails",
+    WORKSPACE_GATE_EXTEND_TITLE: "keep the request waiting",
+    notices: noticesMap,
+    $: (id) => (id === "notices" ? host : null),
+    api: (url) => {
+      if (url !== "/api/workspace-requests") throw new Error(`unexpected url ${url}`);
+      return Promise.resolve({
+        ok: true, status: 200,
+        json: () => Promise.resolve(answered || { requests: [] }),
+      });
+    },
+    gateHistorySync: (type, pending, all) => { syncs.push({ type, pending, all }); },
+    gateHistoryOpen: (type, rid, title, sub) => { opens.push({ type, rid, title, sub }); },
+    gateCardAside: () => false,
+    gateSeenAt: () => null,
+    noticeCardAdd: (h, node) => { drawn.push(node); if (h && h.appendChild) h.appendChild(node); },
+    dismissNotice: (key) => { dismissed.push(key); },
+    workspaceGatePost: () => Promise.resolve(true),
+    gateAsideActions: (type, rid, key, title) => {
+      const box = el("span", "gate-aside");
+      box.appendChild(el("button", "", "Hide"));
+      box.dataset = { type, rid, key, title };
+      return box;
+    },
+    notify: () => {},
+  };
+}
+
+/* The three collaborators the refresh reaches for that live outside the
+   slice: the body builders (already sliced below), and the aside group. */
+const refreshCtxObj = refreshCtx();
+vm.createContext(refreshCtxObj);
+vm.runInContext([
+  (() => { try { return slice("workspaceGateTitle"); } catch { return ""; } })(),
+  (() => { try { return slice("workspaceGateSub"); } catch { return ""; } })(),
+  (() => { try { return slice("workspaceGateBody"); } catch { return ""; } })(),
+  (() => { try { return slice("refreshWorkspaceGate"); } catch { return ""; } })(),
+].join("\n"), refreshCtxObj);
+
+check("refreshWorkspaceGate can be compiled out of app.js",
+      typeof refreshCtxObj.refreshWorkspaceGate === "function");
+
+/* Counters only. The notices registry is the refresh's own memory of what
+   it has drawn — clearing it here would erase the very state the dismissal
+   check below reads (the card drawn by the previous answer). */
+function reset() { drawn = []; syncs = []; opens = []; dismissed = []; }
+
+async function runRefresh(payload) {
+  reset();
+  answered = payload;
+  await refreshCtxObj.refreshWorkspaceGate();
+  return drawn;
+}
+
+(async () => {
+  /* THE check this section exists for: a pending request becomes a card.
+     A `return;` on the refresh's first line leaves `drawn` empty here. */
+  const one = [record()];
+  const cards = await runRefresh({ requests: one });
+  check("the refresh draws a card for a pending request",
+        cards.length === 1, `drawn ${cards.length}`);
+  const card = cards[0] || el("div");
+  const cardText = card.text ? card.text() : "";
+  check("the drawn card carries the workspace name", cardText.includes("unregistered-ws"),
+        cardText.slice(0, 200));
+  check("the drawn card carries the server's board verdict",
+        cardText.includes("a beads board is there"), cardText.slice(0, 200));
+
+  /* gateHistorySync is what puts the request in the panel and the bell. A
+     card in the strip alone would leave the count at zero. */
+  check("the refresh hands the pending list to gateHistorySync",
+        syncs.length === 1 && syncs[0].type === "workspace" &&
+        Array.isArray(syncs[0].pending) && syncs[0].pending.length === 1,
+        JSON.stringify(syncs.map((s) => ({ type: s.type }))));
+  check("the refresh opens a history row keyed by the request id",
+        opens.length === 1 && opens[0].rid === "wr-abc123", JSON.stringify(opens));
+
+  /* Every request has to reach the aside group — that is where Hide and the
+     reminder waits live, and a card without it cannot be dismissed. The
+     aside sits inside the card's `.gate-actions` group, so this walks the
+     subtree rather than the top level. */
+  const flatCard = card.flat ? card.flat() : [];
+  check("the refresh gives the card its aside group",
+        flatCard.some((c) => c.className === "gate-aside"),
+        flatCard.map((c) => c.className).filter(Boolean).join(","));
+  check("the aside group is hung under the card's action row",
+        flatCard.some((c) => c.className === "gate-actions" &&
+                                (c.children || []).some((g) => g.className === "gate-aside")),
+        flatCard.map((c) => c.className).filter(Boolean).join(","));
+
+  /* An empty answer reconciles the card away: a settled request must not
+     leave a card behind. */
+  const gone = await runRefresh({ requests: [] });
+  check("an empty answer draws no card", gone.length === 0, `drawn ${gone.length}`);
+  check("an empty answer dismisses the card it drew before",
+        dismissed.includes("workspace-gate-wr-abc123"), JSON.stringify(dismissed));
+
+  done("refresh");
+})();
+
+/* Three async sections run and each reports exactly once: the refresh and
+   registry checks above, the panel row's buttons, and the strip's buttons
+   with the spec page. One terminal report, printed only when all three have
+   finished — otherwise whichever races ahead prints "ok" while the others
+   still have failures to add. Keys are used rather than a count so a section
+   that reports twice cannot stand in for one that never reported. */
+const sectionsSeen = new Set();
+function done(which) {
+  sectionsSeen.add(which || `anonymous-${sectionsSeen.size}`);
+  if (sectionsSeen.size < 3) return;
+  if (failures) {
+    console.log(`\n${failures} check(s) failed`);
+    process.exit(1);
+  }
+  console.log("workspace gate: ok");
+}
+
 const ctx = {
   console, Math, Date, JSON, Set, Map, Array, Object, String, Number,
   el,
@@ -232,20 +374,66 @@ const uncheckedText = unchecked.text ? unchecked.text() : "";
 check("a record the server could not check says why",
       uncheckedText.includes("no such directory"), uncheckedText.slice(0, 300));
 
+/* The `apply` callback runImport hands to the page's run(). Sliced out of the
+   real source so the checks above drive the shipped branch rather than a
+   paraphrase of it. `scope` is the object whose `pending`/`error`/`notice`
+   the callback assigns — the page's own state, reduced to the three fields
+   this file reads. */
+const scope = { pending: null, error: "", notice: "" };
+function importCallback() {
+  const lead = 'run("import", { leader: choice, profile: profile.trim() }, ';
+  const at = specSrc.indexOf(lead);
+  if (at < 0) return null;
+  const cbStart = at + lead.length;
+  // Walk the callback in three pieces rather than counting braces from the
+  // start: the parameter list's own parens would close the depth counter
+  // before the arrow, so `({x}) => {...}` sliced to `({x})` — lost.
+  if (specSrc[cbStart] !== "(") return null;
+  let j = cbStart, depth = 0;
+  for (; j < specSrc.length; j++) {            // 1. the parameter list
+    if (specSrc[j] === "(") depth++;
+    else if (specSrc[j] === ")") { depth--; if (!depth) { j++; break; } }
+  }
+  const arrow = specSrc.slice(j);
+  if (!arrow.startsWith(" => ")) return null;
+  j += 4;                                       // 2. the arrow
+  if (specSrc[j] !== "{") return null;
+  let d2 = 0;
+  for (; j < specSrc.length; j++) {            // 3. the block
+    if (specSrc[j] === "{") d2++;
+    else if (specSrc[j] === "}") { d2--; if (!d2) { j++; break; } }
+  }
+  const body = specSrc.slice(cbStart, j);
+  /* Each call starts from `scope`'s CURRENT fields and writes them back.
+     Declaring them once outside the wrapper would freeze the first call's
+     values, so resetting scope.pending between calls would not reset what
+     the callback sees — and the 403 checks would inherit the previous
+     202's pending. */
+  const fn = new Function("scope", "console",
+    "return (...a) => {" +
+    " let pending = scope.pending, error = scope.error, notice = scope.notice, log = [];" +
+    ' const leaderError = "";' +
+    " const f = " + body + ";" +
+    " f(...a);" +
+    " scope.pending = pending; scope.error = error; scope.notice = notice; };");
+  void fn;                                  // the body must be built per call
+  return (...args) => fn(scope, console)(...args);
+}
+
 /* ---- the buttons ------------------------------------------------------- */
 
 /* Every button the card offers, with the request it makes. The verbs are the
    routes workspace_gate.install opens: approve, reject, extend. */
 const posts = [];
+let postAnswer = () => ({ ok: true, status: 200,
+  json: () => Promise.resolve({ request: { status: "approved" } }) });
 ctx.api = (url, options) => {
   posts.push({ url, options });
-  return Promise.resolve({
-    ok: true, status: 200,
-    json: () => Promise.resolve({ request: { status: "approved" } }),
-  });
+  return Promise.resolve(postAnswer());
 };
+const notified = [];
 ctx.dismissNotice = () => {};
-ctx.notify = () => {};
+ctx.notify = (...args) => { notified.push(args); };
 ctx.refreshWorkspaceGate = () => {};
 
 /* The post helper is what the buttons call. It is `async`, so it is compiled
@@ -259,20 +447,83 @@ try {
   check("the card's request helper is its own function (workspaceGatePost)",
         false, String(e.message));
 }
-check("the card's request helper is its own function (workspaceGatePost)",
-      gatePost !== null);
+/* ---- the panel row's own buttons ------------------------------------- */
 
-function finish() {
-  if (failures) {
-    console.log(`\n${failures} check(s) failed`);
-    process.exit(1);
-  }
-  console.log("workspace gate: ok");
-}
+/* The strip's card and the panel's row are two surfaces for one request.
+   Checking only the strip left the row free to lose its buttons — the
+   surface a person reading the notifications panel actually clicks.
 
-if (!gatePost) finish();
+   This section gets its OWN context. Stubbing `api` and `noticePanelButton`
+   on the shared `ctx` would reach into the card section below, whose
+   resolution happens later: it would then post through this section's
+   recorder and fail checks it has nothing to do with. */
+(() => {
+  const rowPosts = [];
+  const rowButtons = [];
+  const rowCtx = {
+    console, Math, Date, JSON, Set, Map, Array, Object, String, Number,
+    el,
+    WORKSPACE_GATE_APPROVE_TITLE: "register it and let the import continue",
+    WORKSPACE_GATE_REJECT_TITLE: "leave it unregistered; the import fails",
+    WORKSPACE_GATE_EXTEND_TITLE: "keep the request waiting",
+    WORKSPACE_GATE_PREFIX: "workspace-gate-",
+    WORKSPACE_GATE_WAIT: "expires in 15m unless extended",
+    api: (url, options) => { rowPosts.push({ url, options });
+      return Promise.resolve({ ok: true, status: 200,
+        json: () => Promise.resolve({ request: { status: "approved" } }) }); },
+    notify: () => {},
+    refreshWorkspaceGate: () => {},
+    /* Mirrors the real noticePanelButton (app.js:67188): it attaches the
+       handler with addEventListener, not .onclick. A stub that wired .onclick
+       would let a row whose buttons used either style pass, and would break
+       the moment the section drove the handler the real one installs. */
+    noticePanelButton: (label, cls, title, onClick) => {
+      const btn = el("button", cls || "", label);
+      btn.title = title || "";
+      btn.addEventListener("click", (ev) => {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        onClick(btn);
+      });
+      rowButtons.push(btn);
+      return btn;
+    },
+    gateAsideActions: () => el("span", "gate-aside"),
+  };
+  vm.createContext(rowCtx);
+  vm.runInContext([
+    (() => { try { return slice("workspaceGateTitle"); } catch { return ""; } })(),
+    (() => { try { return slice("workspaceGateSub"); } catch { return ""; } })(),
+    (() => { try { return slice("workspaceGateBody"); } catch { return ""; } })(),
+    (() => { try { return slice("workspaceGatePost"); } catch { return ""; } })(),
+    (() => { try { return slice("noticeRowWorkspace"); } catch { return ""; } })(),
+  ].join("\n"), rowCtx);
+  check("the panel row is its own function (noticeRowWorkspace)",
+        typeof rowCtx.noticeRowWorkspace === "function");
+  if (typeof rowCtx.noticeRowWorkspace !== "function") { done("panel"); return; }
+
+  rowCtx.noticeRowWorkspace(el("div"), el("div", "head"), el("div", "gate-actions"),
+                            record());
+  check("the panel row offers all three verbs",
+        rowButtons.map((b) => b.textContent).join(",") === "Approve,Reject,+15 min",
+        rowButtons.map((b) => b.textContent).join(","));
+
+  /* Each row button must make its own request — a row whose buttons were
+     drawn but wired to nothing would pass the label check above. */
+  Promise.all(rowButtons.map((b) => b.handlers.click({ stopPropagation() {} }))).then(() => {
+    const urls = rowPosts.map((p) => p.url);
+    check("the row's Approve POSTs to approve",
+          urls.includes("/api/workspace-requests/wr-abc123/approve"), urls.join(" "));
+    check("the row's Reject POSTs to reject",
+          urls.includes("/api/workspace-requests/wr-abc123/reject"), urls.join(" "));
+    check("the row's +15 min POSTs to extend",
+          urls.includes("/api/workspace-requests/wr-abc123/extend"), urls.join(" "));
+    done("panel");
+  }).catch((e) => { check("the panel row's checks ran", false, String(e && e.message)); done("panel"); });
+})();
+
+if (!gatePost) done("card");
 else {
-  gatePost.then((post) => {
+  gatePost.then(async (post) => {
     for (const verb of ["approve", "reject", "extend"]) {
       posts.length = 0;
       const btn = el("button", "", verb);
@@ -286,31 +537,111 @@ else {
         call && call.options ? call.options.method : "(none)");
     }
 
+    /* ---- approve that did not register -------------------------------
+       The click re-checks the directory (workspace_gate.approve). A board
+       that went away between the card and the click settles the request as
+       a refusal while the HTTP status is still 200 — so the card must say
+       "not registered" instead of vanishing as though it had worked. This
+       branch had no check, and deleting it left the harness green. */
+    notified.length = 0;
+    postAnswer = () => ({ ok: true, status: 200,
+      json: () => Promise.resolve({ request: { status: "refused",
+        reason: "the directory has no beads board" } }) });
+    // `post` is the helper this .then received: the buttons' own entry point.
+    const helper = post;
+    await helper(record(), "approve", el("button", "", "Approve"));
+    check("an approve that did not register warns instead of going quiet",
+      notified.length === 1 &&
+      String(notified[0][0] || "").includes("not registered"),
+      JSON.stringify(notified.map((a) => String(a[0]))));
+    check("the warning names the reason the server gave",
+      notified.length === 1 && String(notified[0][1] || "").includes("beads board"),
+      JSON.stringify(notified.map((a) => String(a[1]))));
+
+    /* The happy path stays quiet: a real approval must not warn, or the
+       warning would mean nothing. */
+    notified.length = 0;
+    postAnswer = () => ({ ok: true, status: 200,
+      json: () => Promise.resolve({ request: { status: "approved" } }) });
+    await helper(record(), "approve", el("button", "", "Approve"));
+    check("a successful approve raises no warning", notified.length === 0,
+      JSON.stringify(notified.map((a) => String(a[0]))));
+
     /* ---- the spec page ------------------------------------------------- */
 
     /* runImport must read the 202 as "waiting", not as an error. Before this
        the page set `error = body.error` and stopped, so the person saw "not
-       registered" with no way forward and had to curl the approve route. */
-    check("runImport reads the 202 pending answer",
-          /status\s*===\s*202[\s\S]{0,200}?body\.pending/.test(specSrc),
-          (specSrc.match(/status === 202[\s\S]{0,200}/) || [""])[0]);
-    check("runImport keeps the request it is waiting on",
-          /pending\s*=\s*body\.request/.test(specSrc));
-    check("the spec page shows a pending block",
+       registered" with no way forward and had to curl the approve route.
+
+       Nothing here matches the source text. A regex over the condition
+       (`status === 202 && body.pending`) goes red when a reformat changes the
+       spacing while the behaviour is intact — measured: `if (  202 === status
+       && body.pending  &&  body.request )` turned the old check red with the
+       page behaving identically. The behaviour is what is held below.
+
+       The rendering side (that a pending block exists and reads check.board)
+       is still a source check, because the block is drawn by a render pass
+       this file does not stand up. It is kept narrow and named as such. */
+    check("the spec page has a pending block wired into its render",
           /function pendingBlock\s*\(/.test(specSrc) &&
-          /parts\.push\(pendingBlock\(\)\)/.test(specSrc));
+          /parts\.push\(pendingBlock\(\)\)/.test(specSrc),
+          "source-text check: the render pass is not exercised here");
     check("the pending block reports check.board, not the YAML path",
-          /check\.board/.test(specSrc));
+          /check\.board/.test(specSrc),
+          "source-text check: the render pass is not exercised here");
     /* The permission refusal is also a `workspace_error`. If the pending
        branch swallowed it the agent case would read as "waiting" and a
-       person would be sent to look for a card that was never filed. */
-    check("the pending branch is gated on 202, so a 403 stays an error",
-          /if \(status === 202 && body\.pending && body\.request\)/.test(specSrc),
-          (specSrc.match(/if \(status === 202[^\n]*/) || [""])[0]);
+       person would be sent to look for a card that was never filed.
 
-    finish();
+       This is driven by BEHAVIOUR, not by matching the source text. The
+       earlier version of this check was a regex over spec-page.js's literal
+       condition, which goes red when the wording changes while the behaviour
+       is intact and stays green when the branch is reordered around it. The
+       three real payloads are fed to the real callback below. */
+    const apply = importCallback();
+    check("runImport's answer callback can be lifted out of spec-page.js",
+          typeof apply === "function");
+
+    if (typeof apply === "function") {
+      const state = () => ({ pending: scope.pending, error: scope.error,
+                             notice: scope.notice });
+
+      /* 202 + pending + request: the import is waiting on a person. */
+      scope.pending = null; scope.error = "stale"; scope.notice = "stale";
+      apply({ ok: false, status: 202, body: { pending: true,
+        request: { id: "wr-1" }, error: "not registered",
+        workspace_error: true, log: [] } });
+      check("a 202 pending answer is read as waiting, not as an error",
+            scope.pending && scope.pending.id === "wr-1" && !scope.error,
+            JSON.stringify(state()));
+
+      /* 403, unregistered workspace: carries workspace_error but no pending
+         and no request. It must stay an error. */
+      scope.pending = null; scope.error = ""; scope.notice = "";
+      apply({ ok: false, status: 403, body: { error: "an agent's import of an unknown workspace is refused",
+        workspace_error: true, log: [] } });
+      check("a 403 unregistered refusal stays an error and files no pending",
+            !scope.pending && String(scope.error).includes("unknown workspace"),
+            JSON.stringify(state()));
+
+      /* 403, permission: no workspace_error at all. */
+      scope.pending = null; scope.error = ""; scope.notice = "";
+      apply({ ok: false, status: 403, body: { error: "not allowed", log: [] } });
+      check("a plain 403 stays an error and files no pending",
+            !scope.pending && String(scope.error).includes("not allowed"),
+            JSON.stringify(state()));
+
+      /* A 202 that carries no request is not a waiting answer either — a
+         pending with nothing to show would put up an empty approval card. */
+      scope.pending = null; scope.error = ""; scope.notice = "";
+      apply({ ok: false, status: 202, body: { pending: true, error: "x", log: [] } });
+      check("a 202 with no request does not open a waiting card",
+            !scope.pending && !!scope.error, JSON.stringify(state()));
+    }
+
+    done("card");
   }).catch((e) => {
     check("the button checks ran", false, String(e && e.message));
-    finish();
+    done("card");
   });
 }

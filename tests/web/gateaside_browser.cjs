@@ -55,6 +55,13 @@ const RECORDS = {
   // folded into that card and never drawn as one of its own.
   nudge: () => ({ id: 'n1', session: 'op2', items: ['decide the gate'],
     message: 'the round is waiting', status: 'pending' }),
+  // A workspace whose spec named a `workspace:` this machine has not
+  // registered (claunch-q72iy). `check` is what workspace_gate.check_candidate
+  // found by reading the directory itself — the card shows that, never the
+  // spec's own `workspace_path`.
+  workspace: () => ({ id: 'w1', workspace: 'alpha', candidate: '/repo/alpha',
+    check: { ok: true, board: true, why: '' }, status: 'pending',
+    created_at: asked(), deadline: soon() }),
 };
 
 // The endpoint each kind's own poll reads, and the payload it answers with.
@@ -67,6 +74,7 @@ const FETCHED_BY = {
   kill: '/api/kill-requests',
   meshjoin: '/api/mesh-join-requests',
   nudge: '/api/flow-nudges',
+  workspace: '/api/workspace-requests',
 };
 const payloadFor = (kind) => (kind === 'restart'
   ? { request: RECORDS.restart() }
@@ -83,6 +91,7 @@ const SAYS = {
   meshjoin: 'asks to join mesh other',
   ask: 'waits on your pick: next step',
   nudge: 'needs you: decide the gate',
+  workspace: "register workspace 'alpha'?",
 };
 
 // What the aside group is, in the order every builder draws it: Hide, then
@@ -123,7 +132,7 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
       await page.evaluate(async () => {
         for (const refresh of [refreshRestartGate, refreshGotoGate, refreshReposyncGate,
           refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshMeshJoinGate,
-          refreshNudgeGate]) await refresh();
+          refreshNudgeGate, refreshWorkspaceGate]) await refresh();
         applyRunGate([], []);
       });
       await page.waitForFunction(() => document.querySelectorAll('.notice.gate').length === 0);
@@ -136,7 +145,8 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
         if (kind === 'ask') return applyRunGate([record], []);
         const refresh = { restart: refreshRestartGate, goto: refreshGotoGate,
           reposync: refreshReposyncGate, spawn: refreshSpawnGate, resume: refreshResumeGate,
-          kill: refreshKillGate, meshjoin: refreshMeshJoinGate, nudge: refreshNudgeGate };
+          kill: refreshKillGate, meshjoin: refreshMeshJoinGate, nudge: refreshNudgeGate,
+          workspace: refreshWorkspaceGate };
         await refresh[kind]();
       }, { kind, record: RECORDS[kind]() });
       const card = page.locator('.notice.gate');
