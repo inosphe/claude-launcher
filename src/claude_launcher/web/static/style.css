@@ -2656,6 +2656,22 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
 #new-session input:disabled, #new-session select:disabled {
   opacity: 0.45; cursor: not-allowed;
 }
+/* The Role picker and its reload button (claunch-nejiu). The list is read
+   from the daemon, and a restart can leave it empty until the form is
+   reopened, so the way to read it again sits on the row itself. The button
+   stays quiet until a read fails (app.js renderRoleReload), then takes the
+   warning colour so the row itself says why the list is missing. */
+#new-session .new-role-row {
+  display: flex; align-items: center; gap: 6px;
+}
+#new-session .new-role-row select { flex: 1 1 auto; min-width: 0; }
+#new-session #new-role-reload {
+  flex: none; margin-top: 6px; padding: 6px 10px; font-size: 12px;
+  white-space: nowrap; background: #14161a; color: #6e7681;
+  border: 1px solid #30363d; border-radius: 4px; cursor: pointer;
+}
+#new-session #new-role-reload:hover { color: #e6edf3; border-color: #8b949e; }
+#new-session #new-role-reload.failing { color: #d29922; border-color: #d29922; }
 #cwd-hint {
   margin: -2px 0 8px; font-size: 11px; line-height: 1.45; color: #d29922;
 }

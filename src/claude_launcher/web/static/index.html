@@ -1343,7 +1343,21 @@
                a member of another daemon). The boxes are generated from the
                mesh poll, so the markup carries only the frame. -->
           <div id="new-connect-row" class="hidden"></div>
-          <label>Role <select name="role"></select></label>
+          <!-- The role list is read from the daemon, and a daemon that is
+               restarting answers the first read with nothing. The read is
+               retried on its own (app.js refreshRoles); this button is the
+               operator's own answer to the same problem — it re-reads the
+               list now, without closing the form or reloading the page
+               (claunch-nejiu). The line under the row says why the list is
+               missing while a read is failing. -->
+          <label>Role
+            <span class="new-role-row">
+              <select name="role"></select>
+              <button type="button" id="new-role-reload"
+                title="read the role list again now — the daemon may have restarted">reload</button>
+            </span>
+          </label>
+          <p id="new-role-note" class="wf-note hidden"></p>
           <p id="role-stance" class="hidden"></p>
           <!-- Roles held beside the primary one, and the prompt packs: the
                ones the session's workspace has installed (Settings > Install),
