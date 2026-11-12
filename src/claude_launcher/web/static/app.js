@@ -8508,6 +8508,29 @@ function applyCflow2Badges() {
     linkLabel.className = "sess-cflow-link";
     linkLabel.textContent = "Run ↗";
     const bits = [mark, tag];
+    /* The definition-update verdict, as one glyph (claunch-f1og0.1). The
+       header's own control (cflow2def.js) already draws this for the
+       attached session; the rail did not, so a person scanning twenty rows
+       could not see which runs are waiting on a press. The verdict is the
+       header's too — stateOf() is read, not re-derived, so the two surfaces
+       cannot disagree about the same run.
+
+       Nothing is drawn for same/unreadable/unmeasured/none: an icon on
+       every row is a row of noise, and "no update" is the normal case.
+
+       This is a MARK, not a button. The whole row is already an <a> to the
+       run page; a press here would have to swallow that click, and the
+       scope of this round leaves the press where it is (the header chip). */
+    if (typeof globalThis.DefinitionUpdateUi?.stateOf === "function") {
+      const defupd = globalThis.DefinitionUpdateUi.stateOf(r);
+      if (defupd) {
+        const glyph = document.createElement("span");
+        glyph.className = `sess-cflow2-defupd sess-cflow2-defupd-${defupd.kind}`;
+        glyph.textContent = "⇧";
+        glyph.title = globalThis.DefinitionUpdateUi.label(defupd);
+        bits.push(glyph);
+      }
+    }
     if (yours.length) {
       const badge = document.createElement("span");
       badge.className = "sess-cflow2-you";

@@ -153,5 +153,11 @@
   globalThis.DefinitionUpdateUi = {
     header: () => { bind(); draw(); },
     draw,
+    /* The one verdict, for every surface that draws it (claunch-f1og0.1).
+       The rail row's icon (app.js applyCflow2Badges) reads THIS rather than
+       repeating the state mapping: two copies of "differs means ready" is
+       how the header and the list start disagreeing about the same run. */
+    stateOf,
+    label,
   };
 })();

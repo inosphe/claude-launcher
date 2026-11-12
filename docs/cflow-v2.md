@@ -3006,11 +3006,18 @@ params(워크플로에서는 같은 이름의 시작 입력): `issue`(필수, �
 HTTP 호출자는 `s15`를 줄 수 있으므로 원문으로 키를 잡으면 같은 슬롯이 두 항목이 되고,
 적용 뒤 `forget`이 스윕의 낡은 판정을 남긴다(`daemon/cflow2_definition._key`).
 
-표면은 셋이다: `GET /api/cflow2/definition-check`(판정), `POST
-/api/cflow2/definition-update`(적용, 거절은 409와 어긋난 프레임), 그리고 세션
-헤더바의 `⇧` 컨트롤(`web/static/cflow2def.js`)이다. 헤더바는 `/api/cflow2/rail`
-행의 `definition_update`만 읽고, 적용할 것이 없으면 그리지 않는다. 자리가 없는
-프레임이 있으면 누른 색이 호박색이고, 눌러도 서버가 409로 어긋난 프레임을 돌려준다.
+표면은 넷이다: `GET /api/cflow2/definition-check`(판정), `POST
+/api/cflow2/definition-update`(적용, 거절은 409와 어긋난 프레임), 세션 헤더바의
+`⇧` 컨트롤(`web/static/cflow2def.js`), 그리고 왼쪽 세션 목록 카드의 `⇧` 마크
+(`web/static/app.js`의 `applyCflow2Badges`, claunch-f1og0.1)다. 뒤의 둘은 같은
+`/api/cflow2/rail` 행의 `definition_update`를 읽고, 적용할 것이 없으면 그리지
+않는다. 판정 자체는 `DefinitionUpdateUi.stateOf` 한 곳에서 나오므로 두 표면이 같은
+런에 대해 다른 답을 그릴 수 없다. 자리가 없는 프레임이 있으면 헤더에서 누른 색이
+호박색이고, 눌러도 서버가 409로 어긋난 프레임을 돌려준다.
+
+레일의 마크는 **버튼이 아니라 표시**다. 카드 전체가 이미 그 런의 페이지로 가는
+링크이므로, 그 위에 누를 것을 얹으면 링크 클릭을 삼켜야 한다. 적용은 헤더의
+컨트롤이 맡고, 레일은 「어느 런이 누름을 기다리는가」만 훑어보게 한다.
 
 ## 3. IR
 
