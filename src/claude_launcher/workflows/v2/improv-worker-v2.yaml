@@ -891,6 +891,11 @@ rules:
 # wrap-up pane에서 수정·삭제·확정하고, 확정할 때 데몬이 그 인자로 category_assign과
 # 같은 연산을 실행한다. 겹치는 라벨은 그 확정에서 409로 거절되고 임시본은 failed로
 # 남는다.
+# 카테고리만 auto로 확정한다(사용자 결정 2026-11-12, claunch-vgzxn): 임시본을
+# 남기는 즉시 트리에 반영되고, 회차가 두 번(category-tag → category-refresh)
+# 부르므로 두 번째는 첫 배치가 그대로면 아무것도 남기지 않는다 — 그래야
+# 「카테고리에 두 번 접근」이 같은 배치를 두 번 확정하는 일이 되지 않는다.
+# 지식 기록·용어집은 사용자 확정 그대로다(claunch-ar8jn이 그 둘에는 남는다).
   # 조사 회차의 마감(claunch-5h24e, plan 결정 d-inv-close). round_kind가 회차마다
   # 바뀌므로 조건부 규칙이다 — 작업 회차의 wrapup·round-report에는 붙지 않는다.
   investigation-round:
@@ -918,13 +923,15 @@ rules:
 fragments:
   category-tag: |
     이 세션과 그 이슈를 워크스페이스 카테고리 트리의 어디에 둘지 정해
-    **임시본으로 남긴다**. 트리는 사용자가 확정할 때만 바뀐다(claunch-ar8jn,
-    사용자 결정 — 사용자 확인 없이 공유 트리를 바꾸지 않는다). 아래에서
-    `category_assign {...}`이라고 적은 호출은 직접 부르지 않는다: 그 인자를
-    그대로 MCP `wrapup_draft {kind: category, payload: <그 인자>, reason}`으로
-    남긴다. 사용자가 세션의 wrap-up pane(Category 탭)에서 그 임시본을 고치거나
-    지우거나 확정한다. `category_assign`을 직접 부르는 것과 `proposal`을 주는
-    것은 이 절차에 없다.
+    **임시본으로 남긴다**. 카테고리 임시본은 `auto: true`로 남겨 데몬이 즉시
+    확정한다(claunch-vgzxn, 사용자 결정): 남기는 즉시 트리에 반영되고,
+    `settled_by`가 `auto`로 남아 사람이 확정하지 않은 기록임이 보인다.
+    지식 기록과 용어집은 이 결정의 대상이 아니다 — 그 둘은 지금처럼
+    사용자가 wrap-up pane에서 확정한다(claunch-ar8jn).
+    아래에서 `category_assign {...}`이라고 적은 호출은 직접 부르지 않는다:
+    그 인자를 그대로 MCP `wrapup_draft {kind: category, payload: <그 인자>,
+    reason, auto: true}`로 남긴다. `category_assign`을 직접 부르는 것과
+    `proposal`을 주는 것은 이 절차에 없다.
     1. MCP `category_tree`로 이 워크스페이스의 트리와 어휘를 읽는다.
        필요하면 `category_search`로 후보를 찾고, `category_items`로 그 노드에
        이미 무엇이 있는지 본다.
@@ -969,17 +976,27 @@ fragments:
        `category_search`로 먼저 본다 — 겹치면 새 이름을 짓지 말고 그 노드에
        배치하는 `{node_id}` 임시본을 남긴다.
     4. 임시본은 하나다(2b의 group 뒤에 F 아래 새 노드가 필요한 경우만 둘이다).
-       먼저 `wrapup_list`로 이 세션의 category 임시본을 본다: 아직 확정되지
-       않은 것(draft·failed)이 있으면 새로 남기지 않고 `wrapup_update {id,
-       revision, payload}`로 그것을 고친다 — 같은 배치를 두 번 묻지 않는다.
+       먼저 `wrapup_list {settled: true}`로 이 세션의 category 임시본을 본다.
+       세 경우로 갈린다.
+       · 아직 확정되지 않은 것(draft·failed)이 있다 — 새로 남기지 않고
+         `wrapup_update {id, revision, payload}`로 그것을 고친다. 같은 배치를
+         두 번 묻지 않는다.
+       · 앞 호출이 남긴 것이 이미 확정됐다(`confirmed`, `settled_by: auto`;
+         이 회차 앞의 `category-tag`가 auto로 남긴 것이다) — 고칠 수 없다
+         (`wrapup/store.py`의 `OPEN = ("draft", "failed")`). **정한 배치가
+         그 배치와 같으면 아무것도 남기지 않고 그 판단을 보고의 note에 적는다**
+         — 같은 배치를 두 번 확정하지 않는 것이 이 갈래의 전부다. 배치가
+         바뀌었으면 바뀐 이유를 reason에 적고 새 임시본을 하나 남긴다.
+       · 그 밖(확정된 것이 없다) — 새로 남긴다.
        `items`를 생략하면 남기는 시점의 이 세션과 그 이슈가 대상이 된다.
        이번 회차에 만든 인수인계 이슈도 같은 주제면 `items`에 함께 넣는다.
-    5. 보고에 결과를 적는다: 임시본 id와 확정되면 배치될 경로, 새로 만들
-       라벨(있으면), 도구를 쓸 수 없었으면 그 사유. `assigned`는 임시본을
-       남겼거나 고쳤으면 true다(트리 반영은 사용자의 확정이 한다). 카테고리는
-       회차를 막지 않는다 — 도구가 없거나(「unknown tool」, 「not
-       configured」) 데몬에 닿지 않으면 한 줄로 사유를 적고 assigned=false로
-       보고한 뒤 다음 단계로 간다.
+    5. 보고에 결과를 적는다: 임시본 id(또는 「새로 남기지 않음」과 그 이유),
+       확정된 배치 경로, 새로 만들 라벨(있으면), 도구를 쓸 수 없었으면 그
+       사유. `assigned`는 임시본을 남겼거나 고쳤으면 true이고, 앞 호출의
+       확정이 그대로라 새로 남기지 않았으면 false다(그래도 트리에는 그 배치가
+       들어가 있다). 카테고리는 회차를 막지 않는다 — 도구가 없거나(「unknown
+       tool」, 「not configured」) 데몬에 닿지 않으면 한 줄로 사유를 적고
+       assigned=false로 보고한 뒤 다음 단계로 간다.
 
   # 회차가 거듭될 때 앞 회차가 남긴 임시본을 소급해 고치는 절차(claunch-oqn6t).
   # category-refresh·knowledge-record·glossary-draft가 함께 전개한다 — 문구를
@@ -4359,16 +4376,22 @@ nodes:
     effects: [fs.read]
 
   # ── 카테고리 갱신(claunch-06fwj) ─────────────────────────────────────
+  # 두 번 부른다 — 코딩 전(category-tag)과 회차 마감 뒤(category-refresh).
+  # 카테고리는 `auto: true`로 남겨 즉시 확정되므로(claunch-vgzxn), 두 번째
+  # 호출은 **이미 확정된 배치를 다시 확정하지 않는다**: 배치가 그대로면
+  # 아무것도 남기지 않고 note에 적는다. 이 판정은 조각(fragments.category-tag)
+  # 4번 항목이 한 곳에서 정한다 — 여기에 다시 적지 않는다.
   category-tag:
     title: 카테고리 배치 (코딩 전)
     prompt: |
       ${frag:category-tag}
       이 호출은 회차 앞이다: intake(일감 귀속)가 끝났고 아직 코딩을 시작하지
-      않았다. 이번 회차의 목표가 트리에 드러나게 배치한다.
+      않았다. 이번 회차의 목표가 트리에 드러나게 배치한다 — 이 호출의 임시본은
+      `auto: true`라 나중에 사람이 확정하지 않아도 트리에 들어간다.
     done_when: |
-      category 임시본(`wrapup_draft kind=category`)을 남겼거나 고쳤고(또는 쓸 수
-      없었다는 사유를 적었고) 임시본 id·배치될 경로·새 라벨·사유 가운데 해당하는
-      값이 보고에 있다.
+      category 임시본(`wrapup_draft kind=category`, `auto: true`)을 남겼거나
+      고쳤고(또는 쓸 수 없었다는 사유를 적었고) 임시본 id·배치된 경로·새
+      라벨·사유 가운데 해당하는 값이 보고에 있다.
     returns:
       ok: {assigned: bool, path: "str?", created: "str?", note: str}
     # 카테고리 트리는 저장소 밖의 워크스페이스 상태다 — 배치가 그것을 쓴다.
@@ -4380,16 +4403,17 @@ nodes:
       ${frag:category-tag}
       이 호출은 회차 마감 뒤다: wrapup이 정리·마감 코멘트·인수인계 이슈를 남긴
       뒤이므로 이번 회차가 실제로 무엇이었는지가 가장 정확히 드러나는 시점이다.
-      트리와 `wrapup_list`를 다시 읽고, 이번 회차의 작업이 앞(category-tag)에서
-      고른 노드와 다른 주제가 되었으면 그 배치를 바꾼다: 앞의 임시본이 아직
-      확정되지 않았으면 `wrapup_update`로 고치고, 사용자가 이미 확정했으면 옮기는
-      임시본을 새로 남긴다. 같은 노드가 여전히 맞으면 아무것도 남기지 않고 그
-      판단을 note에 적는다. 배치를 정한 뒤에는 이 세션의 다른 임시본까지 소급해
-      점검한다.
+      이 회차의 앞 호출(category-tag)이 이미 `auto`로 확정한 배치가 있다 —
+      조각 4번의 둘째 갈래를 그 자리에서 적용한다: 트리와 `wrapup_list {settled:
+      true}`를 다시 읽고, 이번 회차의 작업이 그 노드와 여전히 맞으면 **아무것도
+      남기지 않고** 그 판단을 note에 적는다. 다른 주제가 되었으면 바뀐 이유를
+      reason에 적고 그 배치를 새 임시본으로 남긴다(`auto: true`). 배치를 정한
+      뒤에는 이 세션의 다른 임시본까지 소급해 점검한다.
       ${frag:retro-fix}
     done_when: |
-      트리와 임시본을 다시 읽은 뒤의 배치될 경로(바꿨으면 새 경로와 임시본 id)와,
-      바꾸지 않은 이유 또는 도구를 쓸 수 없었던 사유가 보고에 있다.
+      트리와 임시본을 다시 읽은 뒤의 결과가 보고에 있다 — 배치가 그대로여서
+      새로 남기지 않았다는 판단과 그 경로, 또는 바꾼 새 경로와 임시본 id, 또는
+      도구를 쓸 수 없었던 사유.
     returns:
       ok: {assigned: bool, path: "str?", created: "str?", note: str}
     # 카테고리 트리는 저장소 밖의 워크스페이스 상태다 — 배치가 그것을 쓴다.

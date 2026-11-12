@@ -83,6 +83,29 @@ def test_wrapup_nodes_draft_instead_of_writing_the_stores():
     assert sch["glossary_draft"]["default"] is True and sch["glossary_draft"]["set_by"] == ["user"]
 
 
+def test_category_drafts_are_confirmed_automatically_and_the_second_call_skips_a_same_placement():
+    """claunch-vgzxn: a category placement is filed with auto, so a round that
+    calls the fragment twice (category-tag, then category-refresh) writes the
+    tree once. The second call must not re-confirm an identical placement --
+    that is what '카테고리에 두번 access' was. Knowledge and glossary keep
+    waiting on the user (claunch-ar8jn)."""
+    doc = _doc()
+    frag = doc["fragments"]["category-tag"]
+    for phrase in ("auto: true", "wrapup_list {settled: true}",
+                   "아무것도 남기지 않고", "settled_by: auto",
+                   'OPEN = ("draft", "failed")'):
+        assert phrase in frag, phrase
+    # The knowledge and glossary nodes must still send the user to the pane.
+    for name in ("knowledge-record", "glossary-draft"):
+        prompt = doc["nodes"][name]["prompt"]
+        assert "auto: true" not in prompt, name
+        assert "사용자가" in prompt and "확정" in prompt, name
+    # Both category nodes read the one fragment, so the rule has one home.
+    for name in ("category-tag", "category-refresh"):
+        assert "${frag:category-tag}" in doc["nodes"][name]["prompt"], name
+    assert "auto: true" in doc["nodes"]["category-tag"]["prompt"]
+
+
 def test_rounds_retroactively_fix_the_drafts_earlier_rounds_left():
     """claunch-oqn6t: the three draft nodes carry one shared retro-fix
     procedure, so a later round corrects or withdraws an earlier round's

@@ -25,13 +25,15 @@ Status:
              confirm tries again
   discarded  the user deleted it, or the session withdrew it
 
-Automatic confirm. A retrospection draft may be filed with ``auto``: the
-daemon confirms it at once as :data:`AUTO` instead of waiting on the user
-(the run input ``retrospection_auto_record``, claunch-lmnlv). The row goes
-through the same ``applying`` -> ``confirmed``/``failed`` steps and keeps
-``settled_by = 'auto'``, so the pane shows it was written without a person;
-a store refusal leaves it ``failed`` for the user like any other. The other
-kinds take no ``auto``: what reaches the shared glossary, category tree and
+Automatic confirm. A draft of an :data:`AUTO_KINDS` kind (a retrospection,
+claunch-lmnlv; a category placement, claunch-vgzxn) may be filed with
+``auto``: the daemon confirms it at once as :data:`AUTO` instead of waiting
+on the user (the run input ``retrospection_auto_record``, and the
+improv-worker-v2 ``category-tag`` step). The row goes through the same
+``applying`` -> ``confirmed``/``failed`` steps and keeps ``settled_by =
+'auto'``, so the pane shows it was written without a person; a store
+refusal leaves it ``failed`` for the user like any other. Glossary and
+knowledge drafts take no ``auto``: what reaches the shared glossary and
 knowledge records is the user's call (claunch-ar8jn).
 
 ``draft`` and ``failed`` are unresolved: they light the pane's button and,
@@ -60,7 +62,14 @@ from typing import Iterator, Optional
 USER = "user"
 AUTO = "auto"
 KINDS = ("glossary", "category", "knowledge", "retrospection")
-AUTO_KINDS = ("retrospection",)  # the kinds a draft may be filed with ``auto``
+# The kinds a draft may be filed with ``auto``. A category placement is the
+# worker's own bookkeeping of where its session sits in the tree, and the
+# improv-worker-v2 round files it twice (before coding, and again after
+# wrapup) — leaving both to a person made the second one re-confirm the same
+# placement (user decision, claunch-vgzxn). Knowledge records and glossary
+# terms stay the user's call: they are shared reference text, not a receipt
+# of where a session sits (claunch-ar8jn).
+AUTO_KINDS = ("category", "retrospection")
 UNRESOLVED = ("draft", "failed")
 OPEN = ("draft", "failed")  # the statuses an edit, discard or confirm accepts
 SCHEMA_VERSION = 2
@@ -376,9 +385,9 @@ class WrapupStore:
 
     def draft(self, actor: str, *, kind: str, payload, workspace: str, reason=None,
               auto: bool = False) -> dict:
-        """File a draft. ``auto`` (retrospection only) says the daemon will
-        confirm it at once (:meth:`claim` as :data:`AUTO`); it is refused for
-        the other kinds here, before a row exists."""
+        """File a draft. ``auto`` (category and retrospection) says the daemon
+        will confirm it at once (:meth:`claim` as :data:`AUTO`); it is refused
+        for the other kinds here, before a row exists."""
         if not actor or actor in (USER, AUTO):
             raise Forbidden("drafts are filed by a session")
         if not isinstance(auto, bool):
