@@ -3014,6 +3014,19 @@ params(워크플로에서는 같은 이름의 시작 입력): `issue`(필수, �
 두고, 새 정의가 바꾼 기본값을 진행 중인 런에 소급하지 않으며, 새 정의가 더는 선언하지
 않는 키도 지우지 않는다.
 
+**시작 입력의 재적용(claunch-31aee.1).** 런의 스냅숏은 시작 입력을 접어 넣은 차트다
+(`inputs.apply`: `input-invariant-<n>` 규칙과 그 `probe` 모니터, `spec.acceptance`와
+`RULE_ACCEPTANCE` 규칙, `data.inputs`). 다시 읽은 정의는 접기 전의 차트이므로, 그대로
+비교하면 입력을 가진 런은 정의를 고치지 않아도 늘 `differs`로 판정되고, 그대로 넣으면
+갱신 뒤에 들어간 태스크의 프롬프트에서 사용자 불변식과 완료 기준이 빠지고 프로브
+모니터도 사라진다. 그래서 두 경로 모두 다시 읽은 정의를 먼저 접는다
+(`runtime._fold_inputs`). 비교(`definition_check`, `update_definition`의 「이미 같음」
+판정)는 스냅숏에 접혀 있는 값으로 접는다 — 시작 뒤 사람이 `set_input`으로 바꾼 값은
+정의 변경이 아니므로 `same`이다. 적용은 런이 지금 가진 `data.inputs`(새로 채운 키 포함)로
+접는다. 검사 타입(`invariants`·`acceptance`)은 `set_by`를 받지 않아 시작 뒤에 바뀌지
+않으므로(2.6), 실제로 접히는 검사 값은 시작 값과 같다. 이미 들어간 태스크는 위의 고정 규칙대로 옛 문구를
+유지한다. 적용 결과의 `after` 다이제스트는 접은 차트의 것이다.
+
 **차트 고정의 나머지는 그대로.** `checkpoint._commit`은 이제 `replace_chart=True`를
 받은 커밋에만 다른 차트 텍스트를 통과시킨다. 그 밖의 모든 쓰기는 이전처럼
 `chart changed within a run`으로 거절한다. `chart.json`은 체크포인트의 사본이므로
