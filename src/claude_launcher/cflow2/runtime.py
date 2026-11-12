@@ -1365,6 +1365,49 @@ def optional_choice(inst: Dict[str, Dict[str, Any]], chart, iid: str) -> bool:
     return False
 
 
+def enclosing_deadline(inst: Dict[str, Dict[str, Any]], chart, iid: str) -> Optional[float]:
+    """When the window a gate sits in closes: the nearest enclosing
+    ``timeout`` still in its ``body`` phase.
+
+    A person's gate carries no time of its own -- ``choose``'s
+    ``timeout``/``otherwise`` is the routing group's clock, and an ask's
+    ``deadline`` reads ``None`` once it falls to a person (``_ask_fall``).
+    The five-minute window a card promises is the enclosing ``timeout``
+    node's: :func:`_en_timeout` stamps ``frame["deadline"]`` and the time
+    transition cancels the body when it passes (claunch-pgsuo case).
+    Nothing carried that value to a card, so a gate that was about to
+    vanish read as one that waits forever.
+
+    Nested timeouts: the **earliest** deadline wins, because that is the
+    window that fires first -- an inner timeout entered late can outlive
+    the outer one. A timeout past its deadline, or one in ``else``, no
+    longer bounds anything and the walk continues outward.
+
+    Takes the instance map (``Run.inst``, or the ``inst`` document of a
+    saved state) and the chart, as :func:`optional_choice` does, so the
+    daemon's rail answers from the saved state.
+    """
+    seen = set()
+    found: List[float] = []
+    cur = (inst.get(iid) or {}).get("parent")
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        rec = inst.get(cur)
+        if not rec:
+            break
+        try:
+            node = chart.node(rec.get("node"))
+        except ir.IRError:
+            break
+        frame = rec.get("frame") or {}
+        if node.type == ir.T_TIMEOUT and frame.get("phase") == "body":
+            at = frame.get("deadline")
+            if isinstance(at, (int, float)) and not isinstance(at, bool):
+                found.append(float(at))
+        cur = rec.get("parent")
+    return min(found) if found else None
+
+
 def _group_child_done(r: Run, iid: str, child: str, role: str, outcome: str, value: Any) -> None:
     frame = r.inst[iid]["frame"]
     if role == "do":
@@ -6992,6 +7035,12 @@ def describe(r: Run) -> Dict[str, Any]:
                 # structure cannot prove that, so a stopping gate is never
                 # drawn as a choice.
                 "optional": optional_choice(r.inst, r.chart, iid),
+                # when the window this choice sits in closes -- the enclosing
+                # ``timeout`` node's deadline, not the choice's own (a
+                # ``choose`` has none for a person). Same value the ask branch
+                # carries, so one card can read one clock (claunch-pgsuo.1).
+                **({"closes_at": _iso(d)} if (d := enclosing_deadline(
+                    r.inst, r.chart, iid)) is not None else {}),
             })
             if node.get("quiet"):
                 # the driver may take it but is never sent to it (claunch-cb3kh)
@@ -8463,6 +8512,7 @@ def _describe_ask(r: Run, iid: str, node: ir.Node, rec: Dict[str, Any],
     # replacement must not reword the question a person is being asked
     # (claunch-f1og0). The retry note stays out -- it is the task row's, not
     # the question's.
+    closes_at = enclosing_deadline(r.inst, r.chart, iid)
     return {
         "instance": iid, "node": node.id, "label": shown_label(r.chart, node),
         "title": node.get("title"), "ask": rec["id"], "kind": rec.get("kind"),
@@ -8474,6 +8524,12 @@ def _describe_ask(r: Run, iid: str, node: ir.Node, rec: Dict[str, Any],
         "criteria": [str(c) for c in (rec.get("criteria") or [])],
         "asked": [e.get("handle") for e in rec.get("asked") or []],
         "deadline": rec.get("deadline"),
+        # When the window around this gate closes: the enclosing ``timeout``
+        # node's deadline (claunch-pgsuo.1). A *different* event from
+        # ``deadline`` above, which is the routing group's clock and reads
+        # ``None`` once the ask falls to a person -- so the two are never
+        # merged under one name. Absent when no enclosing timeout bounds it.
+        **({"closes_at": _iso(closes_at)} if closes_at is not None else {}),
         # Which options a delegated answerer -- the driver's parent -- may
         # take (claunch-vjp4y.2). Present only when the definition declared
         # ``ask.delegate``; it is shown with the question so the parent's
