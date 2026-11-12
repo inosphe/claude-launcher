@@ -3179,6 +3179,23 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
 .session-tab-observe[aria-pressed="true"] { filter: none; }
 .session-tab button:hover, .session-tab-open:hover { color: #f0f6fc; background: #21262d; }
 .session-tab :focus-visible { outline: 2px solid #58a6ff; outline-offset: -2px; border-radius: 4px; }
+/* Compact width: the bar is one row that scrolls sideways instead of
+   wrapping (claunch-8czp7.1 — 17 tabs wrapped to 9 rows and took ~40% of a
+   phone's height). renderSessionTabs keeps the scroll position across
+   rebuilds and brings the active tab into view. Only the active tab carries
+   📌 · 👁 · ✕; the others are the anchor alone, so more of them fit. */
+@media (max-width: 820px) {
+  #session-tabs {
+    flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden;
+    overscroll-behavior-x: contain; scrollbar-width: none;
+  }
+  #session-tabs::-webkit-scrollbar { display: none; }
+  #session-tabs > .session-tab { flex: none; max-width: none; }
+  #session-tabs > .session-tab:not(.active) > button { display: none; }
+  /* the buttons' min-height (28px) set the row's height; without them an
+     inactive tab would sit 4px shorter than the active one */
+  #session-tabs > .session-tab > .session-tab-open { min-height: 28px; }
+}
 #term-header {
   position: relative;
   /* The right padding reserves the lane #term-details floats in (absolute,
