@@ -30628,8 +30628,9 @@ $("main").addEventListener("pointermove", (e) => {
   const { mode, box } = floatDrag;
   const dx = e.clientX - floatDrag.x;
   const dy = e.clientY - floatDrag.y;
-  // Neither gesture may take the window's top edge above the canvas top: the
-  // session's head is what opens and closes these windows (floatCanvasTop).
+  // A move stops where the window's top edge meets the canvas top: the
+  // session's head above it is what opens and closes these windows
+  // (floatCanvasTop). The grip leaves that edge where it is by design.
   const top = Math.max(0, Math.round(box.top != null ? box.top : floatCanvasTop(box.main)));
   if (mode === "size") {
     // The corner under the hand moves and the opposite one stays put
