@@ -125,9 +125,19 @@ def _admit(ld, code=0):
     ld.tick(lambda cmd, cwd: (code, "check-batch"))
 
 
+def _level(ld):
+    """integrate-preflight is preceded by ahead-check (claunch-0qg16); a level
+    repository passes straight through."""
+    assert ld.tasks() == ["ahead-check"]
+    ld.report("ahead-check", "ok", {"state": "level",
+                                    "report": '{"action": "none", "ahead": 0, "behind": 0}'})
+    ld.status()
+
+
 def _preflight(ld):
     ld.report("intake")
     ld.select("integrate")
+    _level(ld)
     ld.report("integrate-preflight", "ok", {"batch": [{"issue": "x"}], "repo": "/repo"})
     _admit(ld)
     assert ld.tasks() == ["integrate"]
@@ -169,7 +179,7 @@ def test_disabled_restart_finishes_without_waiting_for_sweep_or_deployment(tmp_p
     assert ld.st["held"]["opens_at"] == T0 + 400
     ld.now = T0 + 400
     ld.tick()
-    assert ld.tasks() == ["integrate-preflight"]
+    assert ld.tasks() == ["ahead-check"]
 
 
 @pytest.mark.parametrize("restart_live", [None, True])
@@ -198,6 +208,7 @@ def test_disabled_restart_hides_pending_reflection_and_persists_in_next_round(tm
     ld.report("intake")
     assert "reflect-pending" not in {o["name"] for o in ld.st["choices"][0]["options"]}
     ld.select("integrate")
+    _level(ld)
     ld.report("integrate-preflight", "ok", {"batch": [{"issue": "x"}], "repo": "/repo"})
     _admit(ld)
     _merged(ld)
@@ -215,6 +226,7 @@ def test_paused_repository_can_reflect_existing_merges_without_admitting_new_mer
     ld = Leader(tmp_path, restart_live=True)
     ld.report("intake")
     ld.select("integrate")
+    _level(ld)
     ld.report("integrate-preflight", "ok", {"batch": [{"issue": "x"}], "repo": "/repo"})
     _admit(ld, 2)
     ld.select("reflect-pending")
@@ -333,6 +345,7 @@ def test_a_pause_between_preflight_and_merge_returns_to_standby(tmp_path):
     ld = Leader(tmp_path)
     ld.report("intake")
     ld.select("integrate")
+    _level(ld)
     ld.report("integrate-preflight", "ok", {"batch": [{"issue": "x"}], "repo": "/repo"})
     _admit(ld, 2)
     assert [c["label"] for c in ld.st["choices"]] == ["standby"]
@@ -375,10 +388,12 @@ def test_an_empty_preflight_or_dropped_batch_returns_to_standby(tmp_path):
     ld = Leader(tmp_path)
     ld.report("intake")
     ld.select("integrate")
+    _level(ld)
     ld.report("integrate-preflight", "empty", {"reason": "all candidates paused"})
     assert [c["label"] for c in ld.st["choices"]] == ["standby"]
     ld.now += 300
     ld.select("integrate")
+    _level(ld)
     ld.report("integrate-preflight", "ok", {"batch": [{"issue": "x"}], "repo": "/repo"})
     _admit(ld)
     ld.report("integrate", "empty", {"reason": "head changed"})
@@ -479,6 +494,144 @@ def test_pr_candidates_follow_the_measured_merge_procedure():
                        "PR-REVIEW", "ff-only가 거절되면", "baseRefName이 master가"):
             assert needle in prompt, (label, needle)
     assert "git.push" in by_label["integrate"].get("effects")
+
+
+AHEAD = {"state": "ahead", "report": '{"action": "ahead", "ahead": 3, "behind": 0}'}
+
+
+def _flat(text):
+    return " ".join(text.split())
+
+
+def _reach_ahead_gate(ld, now=None):
+    ld.report("intake")
+    ld.select("integrate")
+    assert ld.tasks() == ["ahead-check"]
+    ld.report("ahead-check", "ok", AHEAD)
+    ld.status()
+    gate = [c for c in ld.st["choices"] if c["label"] == "ahead-approval"]
+    assert len(gate) == 1
+    return gate[0]
+
+
+def test_ahead_master_stands_a_timed_approval_gate_not_a_free_question():
+    # claunch-0qg16: 22 unlanded local commits held a batch ~9 hours behind a user
+    # question. The gate has a 300 s window whose expiry approves.
+    chart = _chart()
+    by_label = {n.label: n for n in chart.nodes.values() if n.label}
+    check = _flat(by_label["ahead-check"].get("prompt"))
+    for needle in ("tools/sync_local_master.py --repo <대상 저장소> --check",
+                   "이 명령은 push하지 않는다", "`emergency_nudge`를 한 번 부른다",
+                   "체크아웃을 전환·stash·reset하지 않는다"):
+        assert needle in check, needle
+    push = _flat(by_label["ahead-push"].get("prompt"))
+    for needle in ("--push", "git push <remote> master:refs/heads/master",
+                   "`--force`는 쓰지 않는다", "AHEAD-PUSH:", "Claunch-Session",
+                   "다시 알리지 않는다", "강제하지 않는다"):
+        assert needle in push, needle
+    assert "git.push" in by_label["ahead-push"].get("effects")
+    assert "git.push" not in by_label["ahead-check"].get("effects")
+    gate = _flat([n for n in chart.nodes.values() if n.label == "ahead-approval"][0].get("prompt"))
+    for needle in ("300초", "승인한 것으로 처리되어", "flow_nudge를 한 번 부른다",
+                   "갱신 반복은 하지 않는다"):
+        assert needle in gate, needle
+    timeout = [n for n in chart.nodes.values() if n.label == "ahead-approval-deadline"][0]
+    assert timeout.get("seconds") == 300
+    assert chart.node("standby").get("options")  # description names the gate
+    opts = {o["name"]: o for o in chart.node("standby").get("options")}
+    assert "승인 게이트" in opts["integrate"]["description"]
+
+
+def test_ahead_gate_is_for_people_and_the_agent_cannot_approve_its_own_push(tmp_path):
+    ld = Leader(tmp_path)
+    gate = _reach_ahead_gate(ld)
+    assert gate["choosers"] == ["parent", "user"]
+    with pytest.raises(runtime.FlowError):
+        runtime.select(gate["instance"], "approve", "r", caller="agent", **ld.kw())
+
+
+def test_unanswered_gate_expires_into_approval_and_pushes_before_preflight(tmp_path):
+    ld = Leader(tmp_path)
+    _reach_ahead_gate(ld)
+    ld.now += 299
+    ld.tick()
+    assert [c["label"] for c in ld.st["choices"]] == ["ahead-approval"]
+    ld.now += 1
+    ld.tick()
+    assert ld.tasks() == ["ahead-push"]
+    ld.report("ahead-push", "ok", {"report": '{"action": "pushed"}'})
+    ld.status()
+    assert ld.tasks() == ["integrate-preflight"]
+
+
+def test_approval_inside_the_window_pushes_and_the_expiry_never_fires(tmp_path):
+    ld = Leader(tmp_path)
+    gate = _reach_ahead_gate(ld)
+    ld.now += 30
+    runtime.select(gate["instance"], "approve", "ok", caller="user", **ld.kw())
+    ld.status()
+    assert ld.tasks() == ["ahead-push"]
+    ld.now += 600
+    ld.tick()
+    assert ld.tasks() == ["ahead-push"]  # one push task, not a second from the deadline
+    ld.report("ahead-push", "ok", {"report": "{}"})
+    ld.status()
+    assert ld.tasks() == ["integrate-preflight"]
+
+
+def test_rejecting_the_gate_pushes_nothing_and_returns_to_standby(tmp_path):
+    ld = Leader(tmp_path)
+    gate = _reach_ahead_gate(ld)
+    runtime.select(gate["instance"], "reject", "no", caller="user", **ld.kw())
+    ld.status()
+    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+    assert not [e for e in runtime.journal(cwd=ld.cwd, scope="lead")
+                if e.get("node") in ("ahead-push", "integrate-preflight")
+                and e["event"] in ("task_reported", "entered")]
+
+
+def test_a_hold_outcome_pushes_nothing_and_never_stands_the_gate(tmp_path):
+    # diverged, PR-only managed, unreadable policy and git failure are not
+    # timeout-approved: the leader tells the person and the batch waits
+    ld = Leader(tmp_path)
+    ld.report("intake")
+    ld.select("integrate")
+    ld.report("ahead-check", "hold", {"report": '{"action": "diverged"}',
+                                      "reason": "diverged 1 ahead 1 behind"})
+    ld.status()
+    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+    assert not [e for e in runtime.journal(cwd=ld.cwd, scope="lead")
+                if e.get("node") in ("ahead-approval", "ahead-push")
+                and e["event"] in ("entered", "task_reported")]
+
+
+def test_a_refused_push_stops_the_batch_without_forcing(tmp_path):
+    ld = Leader(tmp_path)
+    gate = _reach_ahead_gate(ld)
+    runtime.select(gate["instance"], "approve", "ok", caller="user", **ld.kw())
+    ld.status()
+    ld.report("ahead-push", "stopped", {"report": '{"action": "push-rejected"}',
+                                        "reason": "non-fast-forward"})
+    ld.status()
+    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+    assert "integrate-preflight" not in ld.tasks()
+
+
+def test_a_level_repository_goes_straight_to_preflight(tmp_path):
+    ld = Leader(tmp_path)
+    ld.report("intake")
+    ld.select("integrate")
+    _level(ld)
+    assert ld.tasks() == ["integrate-preflight"]
+
+
+def test_the_policy_precedence_and_the_preflight_note_stay_in_the_text():
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    prompt = _flat(by_label["integrate-preflight"].get("prompt"))
+    # PR-only policy still wins over any direct push
+    assert "이 판정이 ahead-base-push의 push보다 우선한다" in prompt
+    assert "갈라짐(`N M`)·PR-only 관리 대상·정책 조회 실패·git 실패는 타임아웃 승인 대상이 아니다" in prompt
+    assert "이 단계에서 같은 질문을 다시 사용자에게 묻지 않는다" in prompt
 
 
 def test_standby_ends_the_turn_instead_of_polling():

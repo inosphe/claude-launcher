@@ -4259,6 +4259,39 @@ PR은 닫고 브랜치는 지웠다.
 | 5 | `improv-worker-v2` 정의, v1 deprecated 표시 |
 
 
+### 리더의 로컬 master 앞섬 처리 (`improv-leader-v2`, claunch-0qg16)
+
+다른 세션이 착지 요청 없이 로컬 master에 커밋하면 `master...origin/master`가
+`N 0`(로컬만 앞섬)이 된다. 2026-11-12 라운드 704에서 이 상태(22커밋)가 착지 3건을 약
+9시간 보류시켰다. 이제 `standby`의 `integrate`를 고르면 `integrate-preflight` 앞에서
+다음이 돈다.
+
+| 단계 | 내용 |
+|---|---|
+| `ahead-check` | `tools/sync_local_master.py --check`가 fetch 뒤 `master...<remote>/master`를 잰다. push하지 않는다. `0 0`은 무동작, `0 M`은 `git fetch <remote> master:master`로 로컬 master만 따라간다(체크아웃 전환 없음). 결과 state는 `level` 또는 `ahead` |
+| `ahead-approval` | `ahead`일 때만 선다. `chooser: [user, parent]`, 감싸는 `timeout`(300초). 게이트가 서면 리더가 `flow_nudge`를 1회 보낸다. 300초 안에 응답이 없으면 승인으로 간주한다 |
+| `ahead-push` | `--push`가 다시 재고 `git push <remote> master:refs/heads/master`를 fast-forward만 실행한다(`--force` 금지). 앞선 커밋 목록과 `Claunch-Session`별 건수를 첫 후보 이슈에 `AHEAD-PUSH:` 코멘트로 남긴다 |
+
+- 승인 후에는 같은 회차에서 `integrate-preflight`가 이어진다. `reject`를 고르면 push하지
+  않고 관제 대기로 돌아간다.
+- 갈라짐(`N M`), PR-only 관리 대상(`pr_only=true`), 정책 조회 실패, git 실패는 타임아웃
+  승인 대상이 아니다. 스크립트가 push 없이 종료 코드 1·2·3으로 끝나고 `ahead-check`가
+  결과 `hold`로 보고하며 리더가 `emergency_nudge`로 사용자에게 알린다. PR-only 정책이 직접
+  push보다 우선한다.
+- push가 거절되면(`push-rejected`) `ahead-push`는 결과 `stopped`로 끝난다. 강제하지
+  않고 사용자에게 알린다.
+- 기한 300초는 정의의 `timeout.seconds` 상수 하나다(improv-coordinator-v2의 접수 종료
+  게이트와 같은 배치, 2.13). 입력으로 바꾸는 경로는 없다.
+- 스크립트 출력은 JSON 한 줄이다: `action`(`none`, `ahead`, `pushed`, `updated`,
+  `diverged`, `managed`, `policy-unknown`, `push-rejected`, `error`), `ahead`, `behind`,
+  `commits`(해시·작성자·제목, 최대 50건과 `truncated`), `sessions`(트레일러 없는 커밋은
+  `(no trailer)`).
+- 검사 범위의 한계: 엔진에는 옵션 조건으로 외부 명령을 실행하는 경로가 없다
+  (`choose.options.*.when`은 데이터 식이다). 그래서 갈라진 상태를 `integrate` 옵션의
+  `unavailable` 사유로 노출하지 못하고, 갈라짐은 `integrate`를 고른 뒤 `ahead-check`가
+  `hold`로 가린다. 심사하지 않은 커밋이 origin에 올라간다는 위험은 사용자가 이 처리를
+  선택했으므로 허용 범위다(th-7397df, th-b6e126).
+
 ### 리더의 단계별 사후 검증 (claunch-61xvf)
 
 `improv-leader-v2`는 각 성공한 PR/로컬 머지 직후 그 누적 결과를
