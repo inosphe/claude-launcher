@@ -66894,6 +66894,16 @@ function noticeDragClamp(x, y) {
   const host = $("notices");
   const head = $("notice-head");
   if (!host || typeof host.getBoundingClientRect !== "function") return { x, y };
+  // An empty strip has not been placed yet: its corner comes from the
+  // measurement that runs when the first card arrives, and until then its
+  // box sits at the page's left edge. Clamping a saved offset against that
+  // box truncated a revisit's position to that edge (measured: a saved
+  // x=-140 came back as -6 whenever the page reopened with no cards). The
+  // offsets are clamped again, against the placed corner, as soon as a card
+  // puts the strip where it belongs.
+  if (typeof host.children !== "object" || !host.children || host.children.length === 0) {
+    return { x, y };
+  }
   const cur = noticeDragOff || { x: 0, y: 0 };
   const box = host.getBoundingClientRect();
   let left = box.left - cur.x;
@@ -67234,14 +67244,12 @@ function notify(title, sub, opts) {
   if (noticePanelOpen()) return null;
   // A hidden kind is recorded and puts up no card.
   if (!noticeSourceShown(source)) return null;
-  // Muted (claunch-lseul): the history row was written above, and no card
-  // goes up. This is checked after every other hold so the row is still
-  // recorded, and before placement so a muted notice does not move the
-  // strip for a card nobody will see.
-  if (typeof noticeMuted === "function" && noticeMuted()) {
-    if (typeof noticeHeadSync === "function") noticeHeadSync();
-    return null;
-  }
+  // Muted (claunch-lseul): the card is built and dealt like any other and
+  // noticeCardPlace sends it to the waiting box instead of the strip, so
+  // unmute brings it back. Dropping it here would have left only the
+  // history row behind, and every other hold above means "no card for what
+  // is already known", not "hold this one until the reader asks". The row
+  // is written above, before any of the holds, so the bell keeps counting.
   // Where the card lands is measured every time one is about to appear
   // (claunch-lolft): the page it is drawn on is the one the bars belong to.
   placeNoticeStrip();

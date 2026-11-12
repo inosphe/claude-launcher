@@ -159,11 +159,64 @@ const ask = (id) => ({
     assert.ok(drag && Math.abs(drag.x + 140) <= 2 && Math.abs(drag.y - 60) <= 2,
       `the drag offset is written at release: ${JSON.stringify(drag)}`);
 
-    // A card put away takes the count down with it.
-    await page.locator("#notices > .notice").first().locator(".gate-hide").click();
+    // A card put away takes the count down with it. A strip holding more
+    // than one card collapses each of them to two rows and puts the
+    // secondary presses away (master's fold-two-row rule), so the card is
+    // opened first — the same two presses a reader makes, in that order.
+    const firstCard = page.locator("#notices > .notice").first();
+    const foldToggle = firstCard.locator(".notice-fold-toggle");
+    if (await foldToggle.count()) await foldToggle.click();
+    await settle();
+    await firstCard.locator(".gate-hide").click();
     await settle();
     h = await head();
     assert.equal(h.count, "3", `the badge follows a dismiss: ${JSON.stringify(h)}`);
+
+    // --- the next visit: the drag comes back with the page ----------------
+    // Writing the offset down is only worth doing if a reload reads it back.
+    // Without this case the `noticeDragLoad()` call could be replaced by a
+    // constant and every assertion above still passed (s6535-rev's review
+    // measured exactly that), so the restore is asserted against the corner
+    // measured before the drag, not against the stored value it wrote.
+    await page.reload();
+    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.evaluate(() => { window.runGateFeed = () => {}; });
+    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3"].map(ask));
+    await settle();
+    let visit = await head();
+    assert.equal(visit.hidden, false, `the header is back with the page: ${JSON.stringify(visit)}`);
+    assert.ok(Math.abs((visit.at.left - before.at.left) + 140) <= 2,
+      `the saved drag is restored on the next visit: ${JSON.stringify({ before, visit })}`);
+    assert.ok(Math.abs((visit.at.top - before.at.top) - 60) <= 2,
+      `and down the same distance: ${JSON.stringify({ before, visit })}`);
+    assert.ok(Math.abs((visit.strip.left - before.strip.left) + 140) <= 2,
+      `the strip comes back where the header left it: ${JSON.stringify({ before, visit })}`);
+
+    // --- the next visit: mute comes back too ------------------------------
+    await page.locator("#notice-head-mute").click();
+    await settle();
+    await page.reload();
+    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.evaluate(() => { window.runGateFeed = () => {}; });
+    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3"].map(ask));
+    await settle();
+    visit = await head();
+    assert.equal(visit.pressed, "true",
+      `the mute choice comes back with the page: ${JSON.stringify(visit)}`);
+    assert.equal(visit.muted, true, "the header takes the muted class after a reload");
+    assert.equal(visit.cards, 0,
+      `a card raised on a muted visit stays out of the strip: ${JSON.stringify(visit)}`);
+    assert.equal(visit.waiting, 3,
+      `it waits where unmute can bring it back: ${JSON.stringify(visit)}`);
+    assert.equal(visit.count, "0", "the badge counts the empty strip");
+    assert.equal(visit.hidden, false,
+      "the header stays so mute can be undone from this corner");
+    await page.locator("#notice-head-mute").click();
+    await settle();
+    visit = await head();
+    assert.equal(visit.cards, 3,
+      `unmuting on the visit brings the cards back: ${JSON.stringify(visit)}`);
+    assert.equal(visit.waiting, 0, "the waiting box is empty again");
 
     assert.deepEqual(errors, [], `no page errors: ${errors.join(" | ")}`);
     console.log("noticehead_browser: ok");
