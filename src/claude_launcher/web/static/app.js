@@ -34151,12 +34151,31 @@ function daemonCard() {
   // successor adopts them; without it they are relaunched as always.
   // "full": the PTY host goes down with its sessions too, and they are
   // relaunched on a new one -- for when the host's own code changed.
-  const restartButton = (label, mode, sessionsLine) => {
+  // Profiled restarts (claunch-1owdq): the successor is spawned under
+  // py-spy, so the capture sees the boot from its first instruction --
+  // an outside `py-spy dump` cannot, because ptrace_scope refuses a
+  // stranger. `available` is the daemon's own pre-flight answer; a host
+  // that cannot run it says why on the button instead of restarting into
+  // a capture that never starts.
+  const prof = (daemonCache && daemonCache.profiling) || {};
+  if (prof.active) {
+    card.appendChild(el(
+      "p", "home-sub profiling-line",
+      `this boot runs under py-spy — capture: ${prof.output || "(path unknown)"}`
+    ));
+  }
+  const restartButton = (label, mode, sessionsLine, profiling) => {
     const btn = el("button", "wf-btn force", label);
     btn.title = "planned restart of a daemon that is answering - a daemon " +
       "that has stopped answering cannot be restarted from here " +
       "(claunch daemon restart --force)";
-    btn.addEventListener("click", () => restartClicked(btn, label, mode, sessionsLine));
+    if (profiling && prof.available !== true) {
+      btn.disabled = true;
+      btn.title = `${label} is not available here: ` +
+        (prof.reason || "this daemon did not report py-spy support");
+    }
+    btn.addEventListener("click", () =>
+      restartClicked(btn, label, mode, sessionsLine, !!profiling));
     return btn;
   };
   card.appendChild(restartButton(
@@ -34173,10 +34192,19 @@ function daemonCard() {
       "a new host. Use it when the PTY host's own code changed; without the " +
       "pty_host setting this is the same as Restart daemon."
   ));
+  card.appendChild(restartButton(
+    "Restart with profiling", "keep",
+    "The successor runs under py-spy for ten minutes, sampling from its " +
+      "first instruction, and writes a capture under " +
+      "~/.claude-launcher/daemon/profiles (Linux only). The daemon " +
+      "restarts exactly as Restart daemon does; the profiler only " +
+      "watches it.",
+    true
+  ));
   return card;
 }
 
-async function restartClicked(btn, label, mode, sessionsLine) {
+async function restartClicked(btn, label, mode, sessionsLine, profiling) {
   if (!confirm(
     `${label}?\n\n` + sessionsLine + " Attached terminals and this " +
     "page reconnect on their own — and the page will ask for the token " +
@@ -34193,8 +34221,9 @@ async function restartClicked(btn, label, mode, sessionsLine) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+  const body = profiling ? { mode, profiling: true } : { mode };
   try {
-    let resp = await post({ mode });
+    let resp = await post(body);
     // A keep restart that would leave the PTY host on older code is refused
     // (claunch-xnnct.3); the person who clicked decides whether to keep it.
     if (resp.status === 409) {
@@ -34204,14 +34233,20 @@ async function restartClicked(btn, label, mode, sessionsLine) {
         "OK keeps the sessions on the old host anyway. Cancel, then " +
         "Restart with PTY host, replaces the host (the sessions are relaunched)."
       )) {
-        resp = await post({ mode, keep_stale: true });
+        resp = await post({ ...body, keep_stale: true });
       } else {
+        // A profiled restart on a host that cannot run one (claunch-1owdq):
+        // the daemon refuses before anything moves, and the reason is the
+        // whole answer this click needs.
+        if (refused.profiling && refused.error) alert(refused.error);
         btn.disabled = false;
         btn.textContent = label;
         return;
       }
     }
     if (!resp.ok) {
+      const refused = await resp.json().catch(() => ({}));
+      if (refused.profiling && refused.error) alert(refused.error);
       btn.disabled = false;
       btn.textContent = label;
       return;
@@ -70808,6 +70843,11 @@ function threadNoticeSync(rows) {
    it is the whole basis for the click. */
 const NOTICE_GATE = "restart-gate";
 let restartGateRid = null;   // the request the card is about, as of the last poll
+/* Can this host run a profiled restart (claunch-1owdq), as of the last
+   gate read (`GET /api/daemon/restart-request` carries it). Null until that
+   read answers; the profile button then stays enabled and the daemon's own
+   409 is the answer. */
+let restartGateHostProfile = null;
 
 function gateCountdown(deadlineIso) {
   const dead = new Date(deadlineIso).getTime();
@@ -70862,6 +70902,9 @@ async function restartGateApprove(btn, body) {
       refreshRestartGate();
       return "stale";
     }
+    // A host that cannot run the profiler (claunch-1owdq): nothing settled,
+    // the request is still pending, and the reason is the answer.
+    if (refused.profiling && refused.error) alert(refused.error);
   }
   return "failed";
 }
@@ -70880,9 +70923,14 @@ function restartStaleText(stale) {
 }
 
 function restartModeText(rec) {
-  return rec && rec.pty_host === "full"
+  const mode = rec && rec.pty_host === "full"
     ? "PTY host: restarted too — sessions end and are relaunched (--with-pty-host)"
     : "PTY host: kept — with pty_host on, sessions keep running and are taken over";
+  // Profiling is the approver's addition (claunch-1owdq); an older record
+  // has no field and asks for none.
+  return mode + (rec && rec.profiling
+    ? " · profiling: the successor runs under py-spy"
+    : "");
 }
 
 /* A daemon restart ends every restart request: the gate is held in the old
@@ -70930,6 +70978,7 @@ async function refreshRestartGate() {
     return; // daemon down or auth up — pollOnce's own channels own both
   }
   const rec = body && body.request ? body.request : null;
+  restartGateHostProfile = (body && body.profiling) || null;
   const pending = rec && rec.status === "pending";
   // The record has no id on an older daemon; its filing time stands in.
   const rid = rec ? String(rec.id || rec.requested_at || "restart") : null;
@@ -70965,6 +71014,19 @@ async function refreshRestartGate() {
     const staleLine = el("div", "notice-sub gate-stale hidden");
     const actions = el("div", "gate-actions");
     const approve = el("button", "wf-btn approve gate-approve", "Approve");
+    // Approve, with profiling (claunch-1owdq): the same approval, plus a
+    // py-spy capture of the boot. Offered next to Approve rather than
+    // replacing it -- the asker's request says nothing about profiling, and
+    // the person approving is the one who decides whether this restart is
+    // the one worth recording.
+    const approveProfile = el(
+      "button", "wf-btn approve gate-approve-profile", "Approve, with profiling"
+    );
+    approveProfile.title =
+      "approve and restart with the successor under py-spy for ten " +
+      "minutes (Linux only; the capture is written under " +
+      "~/.claude-launcher/daemon/profiles) — everything Approve does, " +
+      "plus a stack capture of the boot";
     // The two answers to a stale refusal (claunch-xnnct.3), shown only then.
     const replaceHost = el("button", "wf-btn approve gate-stale-full hidden",
       "Restart with PTY host");
@@ -71001,6 +71063,9 @@ async function refreshRestartGate() {
       }
     };
     approve.addEventListener("click", approveWith(approve, {}));
+    approveProfile.addEventListener("click", approveWith(
+      approveProfile, { profiling: true }
+    ));
     replaceHost.addEventListener("click", approveWith(replaceHost, { pty_host: "full" }));
     keepStale.addEventListener("click", approveWith(keepStale, { keep_stale: true }));
     reject.addEventListener("click", async (ev) => {
@@ -71016,6 +71081,7 @@ async function refreshRestartGate() {
       await gatePost("/api/daemon/restart-request/extend", extend);
     });
     actions.appendChild(approve);
+    actions.appendChild(approveProfile);
     actions.appendChild(replaceHost);
     actions.appendChild(keepStale);
     actions.appendChild(extend);
@@ -71071,6 +71137,21 @@ async function refreshRestartGate() {
   }
   const approveBtn = card.node.querySelector(".gate-approve");
   if (approveBtn) approveBtn.classList.toggle("hidden", !!stale);
+  // "Approve, with profiling" follows the daemon's own pre-flight answer:
+  // disabled with the reason when this host cannot run py-spy, and hidden
+  // while the stale-host answers replace the ordinary ones.
+  const profileBtn = card.node.querySelector(".gate-approve-profile");
+  if (profileBtn) {
+    const prof = restartGateHostProfile || {};
+    profileBtn.classList.toggle("hidden", !!stale);
+    // Unknown (a daemon older than the field) stays enabled: pressing it
+    // is how that daemon is asked, and its refusal is the answer.
+    profileBtn.disabled = prof.available === false;
+    if (prof.available === false) {
+      profileBtn.title = "profiled restart is not available here: " +
+        (prof.reason || "this daemon cannot run py-spy");
+    }
+  }
   // Extend has no limit (claunch-mm8zv); a click in flight disables it until
   // the post returns, and the repaint here re-enables it.
   const extendBtn = card.node.querySelector(".gate-extend");

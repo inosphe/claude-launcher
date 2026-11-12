@@ -113,7 +113,7 @@ def _drive_main(monkeypatch, code: int, *, bound_port: int = 0) -> list:
     """
     spawned = []
 
-    async def fake_serve(host, port, cfg, bound=None):
+    async def fake_serve(host, port, cfg, bound=None, plan=None):
         if bound is not None and bound_port:
             bound["port"] = bound_port
         return code
@@ -175,7 +175,7 @@ def test_the_successor_binds_the_handed_port_and_keeps_it_from_its_sessions(
     monkeypatch.setenv(daemon_main.SUCCESSOR_PORT_ENV, "45671")
     seen = {}
 
-    async def fake_serve(host, port, cfg, bound=None):
+    async def fake_serve(host, port, cfg, bound=None, plan=None):
         seen["port"] = port
         seen["env"] = dict(os.environ)
         return 0
@@ -238,7 +238,7 @@ def test_the_lock_is_released_while_an_executor_thread_is_still_blocked(
     unblock = threading.Event()
     spawned: list = []
 
-    async def fake_serve(host, port, cfg, bound=None):
+    async def fake_serve(host, port, cfg, bound=None, plan=None):
         loop = asyncio.get_running_loop()
         # Fire-and-forget into the default executor, exactly like a clock
         # tick that asyncio.to_thread()'d a subprocess.run() and was then

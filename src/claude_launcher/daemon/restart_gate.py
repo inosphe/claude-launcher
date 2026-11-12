@@ -193,7 +193,8 @@ class RestartGate:
     # the ask
     # ------------------------------------------------------------------ #
     def submit(self, *, session: str, via: str = "cli", reason: str = "",
-               pty_host: str = "keep", keep_stale: bool = False) -> dict:
+               pty_host: str = "keep", keep_stale: bool = False,
+               profiling: bool = False) -> dict:
         """Open a gate for one session's restart request.
 
         ``pty_host`` is the restart's mode (claunch-xnnct.1): ``"keep"``
@@ -204,6 +205,9 @@ class RestartGate:
         exception is a stale PTY host found at approval (claunch-xnnct.3):
         the approver then picks full or keep-anyway, see :meth:`approve`.
         ``keep_stale`` is the asker's ``--keep-stale-host``.
+        ``profiling`` asks for the successor to be spawned under py-spy
+        (claunch-1owdq); it is the asker's preference and the approver may
+        turn it on from the card even when the asker did not.
 
         Refuses only while one is *pending*: a settled request (rejected — or
         approved, in the instant before the daemon goes down) no longer holds
@@ -228,6 +232,7 @@ class RestartGate:
             "extensions": 0,
             "pty_host": pty_host if pty_host in PTY_HOST_MODES else "keep",
             "keep_stale": bool(keep_stale),
+            "profiling": bool(profiling),
         }
         self._timer = asyncio.get_running_loop().call_later(
             self.timeout, self._on_timeout, self.record["id"]
@@ -274,7 +279,8 @@ class RestartGate:
         return dict(record)
 
     def approve(self, *, decided_by: str = "web", pty_host: Optional[str] = None,
-                keep_stale: bool = False) -> Optional[dict]:
+                keep_stale: bool = False,
+                profiling: Optional[bool] = None) -> Optional[dict]:
         """Approve and restart. No-op (None) when nothing is pending.
 
         Otherwise this is exactly the web button's restart — record first so
@@ -286,6 +292,13 @@ class RestartGate:
         A keep restart onto a stale PTY host (claunch-xnnct.3) raises
         :class:`StaleHost` and leaves the request pending; the approver
         answers again with ``pty_host="full"`` or ``keep_stale=True``.
+
+        ``profiling`` is the approver's own answer (the card's "Approve,
+        with profiling", claunch-1owdq): True turns it on for this restart,
+        None leaves whatever the asker asked for, and False is not offered
+        -- the card cannot strip a profiling the asker requested. The
+        timeout approval reads the same record, so an unanswered profiling
+        request stays a profiling request.
         """
         record = self.record
         if record is not None and record["status"] == "pending":
@@ -298,6 +311,8 @@ class RestartGate:
                 record["pty_host"] = pty_host
             if keep_stale:
                 record["keep_stale"] = True
+            if profiling:
+                record["profiling"] = True
             check = _stale_check(record)
             if check is not None:
                 from . import host_code
@@ -315,6 +330,7 @@ class RestartGate:
         )
         self.app["restart_requested"] = True
         self.app["restart_mode"] = record.get("pty_host") or "keep"
+        self.app["restart_profiling"] = bool(record.get("profiling"))
         loop = asyncio.get_running_loop()
         loop.call_later(0.1, self.app["shutdown_event"].set)
         return dict(record)
