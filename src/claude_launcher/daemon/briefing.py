@@ -64,7 +64,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 import aiohttp
 
@@ -1837,4 +1837,63 @@ def digest(name: str) -> Optional[dict]:
         out["stale"] = True
     if failed:
         out["failed"] = failed
+    return out
+
+
+#: How many earlier one-lines a session's rail row carries. One rail line
+#: shows the current one; the earlier ones ride beside it so the session
+#: stays findable by the words it used to describe itself (claunch-pnwwn).
+#: Six is a bound, not a measurement of what is useful: the median session
+#: on this machine has 4 distinct one-lines and the busiest 64, and six
+#: keeps the fleet's addition around 126 KiB of UTF-8 JSON for ~285
+#: sessions that have any (measured 2026-11-12).
+PAST_ONE_LINE_CHARS = DIGEST_FIELD_CHARS
+PAST_ONE_LINE_CAP = 6
+
+
+def past_one_lines(names: Iterable[str], cap: int = PAST_ONE_LINE_CAP) -> Dict[str, List[str]]:
+    """The one-lines each named session showed before the current one.
+
+    ``{session: [line, ...]}``, newest first, at most ``cap`` per session,
+    each clipped like the digest's ``one_line``. The source is the search
+    record archive (``search_records.BRIEFING_KIND``), which keeps every
+    composition; the live cache keeps only the last, so this is the only
+    place an earlier phrasing survives (claunch-pnwwn).
+
+    The line the digest is showing now is left out -- it is already in the
+    row's ``one_line`` and would be searched twice -- and so is any line the
+    current one already contains, which is what a summariser that only
+    appends a sentence to its previous answer produces. A read that fails
+    answers ``{}``: the archive is an index of the briefings, not their
+    record, and an unreadable one must not cost the session list.
+    """
+    from . import search_records
+
+    wanted = [str(n or "") for n in names if n]
+    if not wanted:
+        return {}
+    try:
+        found = search_records.briefing_one_lines(wanted, cap=cap + 1)
+    except (OSError, sqlite3.Error):
+        log.exception("briefing: could not read the one-line history")
+        return {}
+    out: Dict[str, List[str]] = {}
+    for name, lines in found.items():
+        current = _clip(str((digest(name) or {}).get("one_line") or ""), PAST_ONE_LINE_CHARS)
+        past: List[str] = []
+        for line in lines:
+            clipped = _clip(line, PAST_ONE_LINE_CHARS)
+            if not clipped or clipped == current:
+                continue
+            if current and clipped in current:
+                continue
+            # A later (more recent) line that this earlier one's text already
+            # covers adds nothing to search: keep the shortest phrasing once.
+            if any(clipped in seen for seen in past):
+                continue
+            past.append(clipped)
+            if len(past) >= cap:
+                break
+        if past:
+            out[name] = past
     return out

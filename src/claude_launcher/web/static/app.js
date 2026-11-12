@@ -2518,9 +2518,16 @@ let ragConfigured = false;
 let sessionSearch = { q: "", hits: null, pending: false, error: "", index: null };
 
 function sessionSearchText(s) {
+  const past = s.briefing && s.briefing.past;
   return [
     s.name, s.identity, s.role, s.issue, s.branch, s.task, s.note,
     s.briefing && s.briefing.one_line,
+    // The one-lines this session showed before its current one: the rail
+    // keeps the session findable by the words it used to describe itself,
+    // so a query that matched an hour ago does not stop matching just
+    // because the summariser rewrote the line since (claunch-pnwwn). Joined
+    // as one string, so a two-word query cannot match across two past lines.
+    Array.isArray(past) ? past.join(" ") : past,
   ].filter(Boolean).join(" ").toLowerCase();
 }
 

@@ -2330,6 +2330,107 @@ def test_sessions_list_attaches_the_cached_briefing_digest(home, tmp_path):
     asyncio.run(run())
 
 
+def test_the_rail_row_carries_the_earlier_one_lines_for_its_search(home, tmp_path):
+    """``view=rail`` is the poll the dashboard's search box narrows, so that
+    is the answer that must carry a session's earlier one-lines
+    (claunch-pnwwn). The detail panel's answer is left alone: it has its own
+    briefing request and no search over it."""
+    from claude_launcher.daemon import search_records
+
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        client = await _serve(mgr)
+        try:
+            cwd = str(tmp_path / "work")
+            (tmp_path / "work").mkdir()
+            mgr.create(SessionDef(name="s1", harness="py", cwd=cwd, task="레일 검색"))
+            search_records.capture(
+                "s1", "briefing",
+                {"one-line-job-description": "relay uplink 재연결"}, "2026-11-12T01:00:00+00:00")
+            briefing._cache["s1"] = (
+                ("key",),
+                {"session": "s1", "briefing": {
+                    "state": "working", "one-line-job-description": "kanban lane 정리",
+                }},
+            )
+
+            resp = await client.get("/api/sessions?view=rail&state=current", headers=BEARER)
+            row = (await resp.json())["sessions"][0]
+            assert row["briefing"] == {
+                "one_line": "kanban lane 정리", "state": "working",
+                "past": ["relay uplink 재연결"],
+            }
+
+            resp = await client.get("/api/sessions", headers=BEARER)
+            row = (await resp.json())["sessions"][0]
+            assert "past" not in row["briefing"]
+
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    """The rail's search must keep finding a session by the words it used to
+    describe itself (claunch-pnwwn): the digest carries only the current
+    one-line, so the earlier ones come from the briefing archive.
+
+    The current line is left out (it is in ``one_line`` already), a repeat of
+    it is folded out, and nothing is carried twice: the current line that
+    merely contains an older phrasing keeps the older one out, and an older
+    line whose text a newer one already contains is dropped too."""
+    from claude_launcher.daemon import search_records
+
+    for at, line in (
+        ("2026-11-12T01:00:00+00:00", "relay uplink 재연결"),
+        ("2026-11-12T02:00:00+00:00", "relay uplink 재연결과 backoff 조정"),
+        ("2026-11-12T03:00:00+00:00", "kanban lane 정리"),
+    ):
+        search_records.capture("s1", "briefing", {"one-line-job-description": line}, at)
+    briefing._cache["s1"] = (
+        ("key",),
+        {"briefing": {"state": "working", "one-line-job-description": "kanban lane 정리"}},
+    )
+
+    # the fuller older line is carried; the phrase it contains is not a
+    # second search term
+    assert briefing.past_one_lines(["s1"]) == {
+        "s1": ["relay uplink 재연결과 backoff 조정"],
+    }
+    assert briefing.past_one_lines(["s1", "nope"]) == briefing.past_one_lines(["s1"])
+
+    # a past line that is not covered by the current one survives beside it
+    briefing._cache["s1"] = (
+        ("key",),
+        {"briefing": {"state": "working", "one-line-job-description": "지금 하는 일"}},
+    )
+    assert briefing.past_one_lines(["s1"]) == {
+        "s1": ["kanban lane 정리", "relay uplink 재연결과 backoff 조정"],
+    }
+
+
+def test_past_one_lines_is_bounded_and_never_empty(home):
+    """A line that differs from the current one only by the summariser's
+    hedging is not a second search term, and the count is capped so one
+    session's long history cannot grow the rail poll without bound."""
+    from claude_launcher.daemon import search_records
+
+    for i in range(12):
+        search_records.capture(
+            "s1", "briefing", {"one-line-job-description": f"작업 {i}"},
+            f"2026-11-12T{i:02d}:00:00+00:00",
+        )
+    briefing._cache["s1"] = (
+        ("key",),
+        {"briefing": {"state": "working", "one-line-job-description": "지금"}},
+    )
+    got = briefing.past_one_lines(["s1"])
+    assert list(got["s1"]) == [f"작업 {i}" for i in range(11, 11 - briefing.PAST_ONE_LINE_CAP, -1)]
+    assert briefing.past_one_lines([]) == {}
+    assert briefing.past_one_lines(["never"]) == {}
+
+
 # --------------------------------------------------------------------------- #
 # the settings endpoint the web dashboard's Briefing model card edits
 # --------------------------------------------------------------------------- #

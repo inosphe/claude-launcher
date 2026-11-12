@@ -104,6 +104,21 @@ check("...the branch and the briefing, case-insensitively",
 check("...the identity", fleet.map((s) => rail.matches(s, sub("w2"))), [false, true, false]);
 check("every word must land (AND)",
       fleet.map((s) => rail.matches(s, sub("relay kanban"))), [false, false, false]);
+/* A session that advanced keeps its earlier one-lines searchable: the poll
+   carries them beside `one_line`, and the box reads both (claunch-pnwwn). */
+const advanced = { name: "s4", task: "레일 검색",
+                   briefing: { one_line: "kanban lane 정리",
+                               past: ["relay uplink 재연결", "ECS 자동 재장전"] } };
+check("an earlier one-line still matches the session that wrote it",
+      [rail.matches(advanced, sub("재연결")), rail.matches(advanced, sub("자동 재장전"))],
+      [true, true]);
+check("...and the current one still does",
+      rail.matches(advanced, sub("kanban")), true);
+check("...and a word in neither does not",
+      rail.matches(advanced, sub("graphql")), false);
+check("a row without past lines reads exactly as before",
+      rail.matches({ name: "s5", briefing: { one_line: "kanban lane 정리" } }, sub("relay")),
+      false);
 const sem = { q: "who is on the relay", hits: new Map([["s3", 0.9]]), pending: false,
               error: "", index: { indexed: 3, total: 3 } };
 check("a semantic answer shows only the sessions it named, whatever the words",
