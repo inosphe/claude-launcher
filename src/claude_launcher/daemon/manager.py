@@ -1919,6 +1919,19 @@ class SessionManager:
             "depth": self.depth(child),
         }
 
+    def session_parent(self, name: str) -> Optional[str]:
+        """The parent of session ``name`` when both are sessions here --
+        exactly the half of :meth:`direct_kin` that one session answers, so
+        a roster's kin pairs can be read in one pass (MeshManager._kin_keys).
+        """
+        session = self._sessions.get(name)
+        if session is None:
+            return None
+        parent = session.sdef.parent
+        if not parent or parent not in self._sessions:
+            return None
+        return parent
+
     def direct_kin(self, a: str, b: str) -> bool:
         """Whether sessions ``a`` and ``b`` are a direct parent/child pair,
         either way round (claunch-mz09h).
@@ -3941,7 +3954,7 @@ class SessionManager:
         """
         self._restore_failed = []
         try:
-            entries = self._store.load_all()
+            entries = self._store.load_all(remember=True)
         except sqlite3.Error:
             log.exception("failed to read the session registry")
             return

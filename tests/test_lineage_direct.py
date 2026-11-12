@@ -205,3 +205,47 @@ def test_the_detach_tool_sends_the_caller_as_the_actor(home, monkeypatch):
     assert posted == [("/api/sessions/w1/detach", {"actor": "lead"})]
     with pytest.raises(mesh_mcp.MeshMcpError):
         mesh_mcp.call_tool("detach", {})
+
+
+def test_the_edge_table_reads_kin_once_and_agrees_with_connected(home, tmp_path):
+    """``member_edge_table`` asks about every pair; asking the session tree
+    once per pair held the loop 15s over 2742 members (claunch-1o4bz.1)."""
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        try:
+            _live(mgr, tmp_path, ("lead", None), ("w1", "lead"), ("w1a", "w1"),
+                  ("w2", None))
+            mm.create("team")
+            for name in ("lead", "w1", "w1a", "w2"):
+                await mm.join("team", name, handle=name)
+            for a, b in (("lead", "w1"), ("lead", "w2"), ("w1", "w1a"),
+                         ("lead", "w1a")):
+                await mm.set_member_link("team", a, b, enabled=False)
+            mesh = mm.get("team")
+            want = {
+                (a, b): mesh.connected(a, b)
+                for i, a in enumerate(sorted(mesh.members))
+                for b in sorted(mesh.members)[i + 1:]
+            }
+            asked = []
+            real = mgr.direct_kin
+            mgr.direct_kin = lambda a, b: asked.append((a, b)) or real(a, b)
+            table = mesh.member_edge_table()
+            assert asked == []
+            assert {(r["a"], r["b"]): r["enabled"] for r in table} == want
+            assert want[("lead", "w1")] and want[("w1", "w1a")]  # kin over a cut
+            assert not want[("lead", "w1a")]  # a grandchild is not kin
+            assert not want[("lead", "w2")]
+            narrowed = mesh.member_edge_table(["lead", "w1"])
+            assert narrowed == [{"a": "lead", "b": "w1", "enabled": True}]
+
+            mgr.detach("w1")
+            rows = {(r["a"], r["b"]): r["enabled"] for r in mesh.member_edge_table()}
+            assert not rows[("lead", "w1")] and rows[("w1", "w1a")]
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())

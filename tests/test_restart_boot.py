@@ -128,7 +128,7 @@ def test_restore_all_async_yields_between_records(home, monkeypatch):
     # `was_running` is what the boot's total counts: the records it has to
     # bring back (the rest are kept as exited records in the same pass).
     entries = [{"name": f"s{i}", "was_running": True} for i in range(4)]
-    monkeypatch.setattr(mgr._store, "load_all", lambda: entries)
+    monkeypatch.setattr(mgr._store, "load_all", lambda **_: entries)
     handled = []
     monkeypatch.setattr(mgr, "_restore_entry", lambda *a: handled.append(a[0]["name"]))
     monkeypatch.setattr(mgr, "persist", lambda: None)
@@ -172,7 +172,7 @@ def test_progress_counts_only_the_records_a_boot_brings_back(home, monkeypatch):
         + [{"name": f"live{i}", "was_running": True} for i in range(3)]
         + [{"name": "delayed0", "delayed_at": "2026-10-21T00:00:00Z"}]
     )
-    monkeypatch.setattr(mgr._store, "load_all", lambda: entries)
+    monkeypatch.setattr(mgr._store, "load_all", lambda **_: entries)
     monkeypatch.setattr(mgr, "_restore_entry", lambda *a: None)
     monkeypatch.setattr(mgr, "persist", lambda: None)
 
@@ -208,7 +208,7 @@ class _Work:
 def _adopting_manager(monkeypatch, names):
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
     entries = [{"name": n, "was_running": True} for n in names]
-    monkeypatch.setattr(mgr._store, "load_all", lambda: entries)
+    monkeypatch.setattr(mgr._store, "load_all", lambda **_: entries)
     monkeypatch.setattr(mgr, "_restore_entry", lambda entry, *a: _Work(entry["name"]))
     finished = []
 
@@ -279,7 +279,7 @@ def test_the_restore_log_names_the_loop_turns(home, monkeypatch, caplog):
 
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
     entries = [{"name": f"s{i}", "was_running": True} for i in range(2)]
-    monkeypatch.setattr(mgr._store, "load_all", lambda: entries)
+    monkeypatch.setattr(mgr._store, "load_all", lambda **_: entries)
     monkeypatch.setattr(mgr, "_restore_entry", lambda *a: None)
     monkeypatch.setattr(mgr, "persist", lambda: None)
     with caplog.at_level(logging.INFO, logger="claude_launcher.daemon.manager"):
@@ -291,7 +291,7 @@ def test_the_restore_log_names_the_loop_turns(home, monkeypatch, caplog):
 
 def test_restore_all_still_runs_synchronously(home, monkeypatch):
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
-    monkeypatch.setattr(mgr._store, "load_all", lambda: [])
+    monkeypatch.setattr(mgr._store, "load_all", lambda **_: [])
     monkeypatch.setattr(mgr, "persist", lambda: None)
     assert mgr.restore_all() == []
 
@@ -306,7 +306,7 @@ def test_both_restore_entry_points_start_from_a_clean_failure_list(home, monkeyp
     claunch-9akgh, claunch-9akgh.1).
     """
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
-    monkeypatch.setattr(mgr._store, "load_all", lambda: [])
+    monkeypatch.setattr(mgr._store, "load_all", lambda **_: [])
     monkeypatch.setattr(mgr, "persist", lambda: None)
 
     mgr._restore_failed = ["stale-from-an-earlier-sync-pass"]

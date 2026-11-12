@@ -62,6 +62,16 @@ class Corpus:
         # the loop's, and the build below runs on a worker thread. Each event
         # is copied one level deep so a record the loop updates in place is
         # not serialised half-changed.
+        session_events = getattr(self.observer, "session_events", None)
+        if session_events is not None:
+            # Read the event files a cold cache does not hold yet on a worker
+            # first (claunch-1o4bz.1): after a restart the cache is empty, and
+            # the loop below read one file per session -- 2742 of them, an
+            # 18.5s stall of the event loop. ``rows`` caches under its own
+            # lock, so the loop's reads below are then cache hits.
+            await asyncio.to_thread(
+                lambda: [session_events.rows(s) for s in sessions]
+            )
         snaps = []
         for session, root in zip(sessions, session_roots):
             name = session.sdef.name

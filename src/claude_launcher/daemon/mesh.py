@@ -1106,6 +1106,14 @@ class Mesh:
         #: registers the mesh (:meth:`MeshManager._kin_pair`); None for a
         #: bare Mesh. Never persisted -- the tree is the session records'.
         self.kin: Optional[Callable[[str, str], bool]] = None
+        #: ``handles -> {member_key}``: every kin pair (see :attr:`kin`) among
+        #: ``handles``, answered once for a whole roster. Bound next to
+        #: :attr:`kin` (:meth:`MeshManager._kin_keys`); None -- or a None
+        #: answer -- means "ask :attr:`kin` pair by pair". It exists for
+        #: :meth:`member_edge_table`, which asks about every pair: a per-pair
+        #: lineage lookup over 2742 members held the event loop 15s per
+        #: dashboard poll (claunch-1o4bz.1).
+        self.kin_pairs: Optional[Callable[[Iterable[str]], Optional[Set[str]]]] = None
         #: Authority side: daemons this mesh was offered to, machine ->
         #: {token, created_at}. The token lets that machine attach without
         #: approval; it lives until the offer is cancelled or redeemed.
@@ -1360,11 +1368,34 @@ class Mesh:
         the eight running ones are 28 pairs (mesh-0826, 2026-09-20).
         """
         handles = sorted(self.members if only is None else set(only) & set(self.members))
-        return [
-            {"a": a, "b": b, "enabled": self.connected(a, b)}
-            for i, a in enumerate(handles)
-            for b in handles[i + 1:]
-        ]
+        kin_keys = self.kin_pairs(handles) if self.kin_pairs is not None else None
+        if kin_keys is None:
+            return [
+                {"a": a, "b": b, "enabled": self.connected(a, b)}
+                for i, a in enumerate(handles)
+                for b in handles[i + 1:]
+            ]
+        # :meth:`connected`, with the kin answer read from one set instead of
+        # the session tree once per pair (claunch-1o4bz.1). Every handle here
+        # is a member, so the "not a member" default does not arise, and
+        # ``handles`` is sorted, so ``a|b`` is already :meth:`member_key`.
+        edges = self.member_edges
+        wired = {h: self.members[h].wired for h in handles}
+        out = []
+        for i, a in enumerate(handles):
+            wired_a = wired[a]
+            for b in handles[i + 1:]:
+                key = a + "|" + b
+                if key in kin_keys:
+                    enabled = True
+                else:
+                    recorded = edges.get(key)
+                    enabled = (
+                        bool(recorded) if recorded is not None
+                        else not (wired_a or wired[b])
+                    )
+                out.append({"a": a, "b": b, "enabled": enabled})
+        return out
 
     def isolate(self, handle: str, *, keep: Iterable[str] = ()) -> List[str]:
         """Cut ``handle`` off from every current member except ``keep``.
@@ -1745,6 +1776,37 @@ class MeshManager:
     def _bind_kin(self, mesh: Mesh) -> None:
         """Give ``mesh`` its view of the session tree (:attr:`Mesh.kin`)."""
         mesh.kin = lambda a, b, _mesh=mesh: self._kin_pair(_mesh, a, b)
+        mesh.kin_pairs = lambda handles, _mesh=mesh: self._kin_keys(_mesh, handles)
+
+    def _kin_keys(self, mesh: Mesh, handles: Iterable[str]) -> Optional[Set[str]]:
+        """Every pair among ``handles`` that :meth:`_kin_pair` answers True
+        for, as :meth:`Mesh.member_key` strings -- one pass over the roster
+        instead of one lineage lookup per pair (claunch-1o4bz.1).
+
+        None for a manager that cannot name a session's parent (a test
+        double): the caller then asks :meth:`_kin_pair` pair by pair.
+        """
+        parent_of = getattr(self.manager, "session_parent", None)
+        if parent_of is None:
+            return None
+        by_session: Dict[str, List[str]] = {}
+        for handle in handles:
+            member = mesh.members.get(handle)
+            if member is None or not member.session:
+                continue
+            if not self._is_local(mesh, member):
+                continue
+            by_session.setdefault(member.session, []).append(handle)
+        keys: Set[str] = set()
+        for session, kids in by_session.items():
+            parent = parent_of(session)
+            if not parent or parent == session:
+                continue
+            for up in by_session.get(parent, ()):
+                for kid in kids:
+                    if kid != up:
+                        keys.add(Mesh.member_key(kid, up))
+        return keys
 
     def _kin_pair(self, mesh: Mesh, a: str, b: str) -> bool:
         """Whether members ``a`` and ``b`` run sessions that are a direct
