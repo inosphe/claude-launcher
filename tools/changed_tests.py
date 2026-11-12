@@ -1879,10 +1879,41 @@ def _at_base(cmd: List[str], repo: Path) -> List[str]:
     this gate already vetted while the working directory -- and so pytest's
     rootdir and its ``pythonpath = src`` -- is the base tree. Same pytest,
     other source: the one difference the comparison is about.
+
+    ``--project`` names this checkout, and its editable install points at
+    this checkout's ``src``. That reaches the pytest process (whose ini
+    ``pythonpath`` wins over the ``.pth``) and nothing else, so the
+    subprocesses a test spawns are corrected by
+    :func:`_base_environment`, not here.
     """
     if cmd[:3] == ["uv", "run", "--no-sync"]:
         return cmd[:3] + ["--project", str(repo)] + cmd[3:]
     return list(cmd)
+
+
+def _base_environment(environment: Optional[dict], where: Path) -> dict:
+    """``environment`` with the base worktree's ``src`` first on ``PYTHONPATH``.
+
+    Without this the comparison measured two trees at once. ``pyproject.toml``
+    sets ``pythonpath = ["src"]``, which pytest applies to its own
+    ``sys.path`` against the rootdir it was started in -- the base worktree.
+    A test that spawns ``sys.executable`` gets none of that: the child reads
+    the venv's editable install, which names THIS checkout. So the parent
+    failed or passed on the base tree while its children imported the
+    branch, and a branch-caused failure in any such test was filed as
+    ``preexisting`` (claunch-3er6i.1).
+
+    Prepended, not appended: the editable install is already on the child's
+    path, and the comparison is only about the base if the base comes first.
+    ``tests/test_tree_isolation.py`` states the same idiom for tests that
+    spawn children of their own.
+    """
+    env = dict(os.environ if environment is None else environment)
+    prior = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(where / "src") + (
+        os.pathsep + prior if prior else ""
+    )
+    return env
 
 
 def interpreter_tag() -> str:
@@ -1916,9 +1947,17 @@ def base_receipt_path(
     # field among several (``@full``, ``@sampling:0.3``). Same fact, spelled
     # where each name has room for it.
     tail = "-tail" if with_tail else ""
+    # ``-srcpath`` marks a run made after the base environment started
+    # carrying the base worktree's ``src`` (:func:`_base_environment`).
+    # Receipts written before that measured two trees at once -- the parent
+    # on the base, its children on this checkout -- so their verdict is not
+    # evidence about this one. Kept in the name rather than overwritten:
+    # the old files stay as what those runs actually measured
+    # (claunch-3er6i.1).
+    src = "-srcpath"
     return receipts_dir(repo, override) / (
         f"base-{commit}-{selection_key(files, deselect)}"
-        f"{tail}-{interpreter_tag()}.json"
+        f"{tail}{src}-{interpreter_tag()}.json"
     )
 
 
@@ -1966,6 +2005,12 @@ def base_failures(
     would double the cost of exactly the rounds that are already red.
     Modules that do not exist at ``commit`` are left out -- they are this
     branch's own, so nothing in them can be preexisting.
+
+    The run's environment is :func:`_base_environment`: this gate's own
+    variables, with the base worktree's ``src`` first on ``PYTHONPATH`` so
+    that subprocesses the tests spawn read the base tree too. Receipts from
+    before that carry a different name (:func:`base_receipt_path`), so a
+    verdict measured across two trees is not read back as this one's.
 
     None means the comparison could not be made (no worktree, a run that
     ended with something other than pass/fail). The caller then treats
@@ -2038,7 +2083,7 @@ def base_failures(
                 stderr=subprocess.STDOUT,
                 text=True,
                 errors="replace",
-                env=environment,
+                env=_base_environment(environment, where),
             )
         finally:
             try:
