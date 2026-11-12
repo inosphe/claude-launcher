@@ -2172,6 +2172,58 @@ def test_an_unnamed_child_gets_a_worktree_named_after_both_sessions(home, tmp_pa
     asyncio.run(run())
 
 
+def test_a_child_named_after_a_leader_parent_does_not_inherit_the_leader_role(
+    home, tmp_path
+):
+    """A child's auto name is the parent's plus a suffix (claunch-yz8ns), so its
+    LEADING WORD is the parent's: ``lead-a`` reads as "a lead" to the handle
+    inference and was refused as a second exclusive leader of the parent's own
+    mesh. The name was the daemon's, not the caller's, so it must not claim a
+    role — the second child of ``lead`` has to be created, not refused.
+
+    A role the request DOES name still wins, and that is asserted beside it so
+    the fix cannot be "ignore every role on a spawn".
+    """
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+            names = []
+            for _ in range(2):
+                resp = await client.post(
+                    "/api/sessions/lead/children",
+                    json={"worktree": False},
+                    headers=BEARER,
+                )
+                assert resp.status == 201, await resp.text()
+                body = await resp.json()
+                names.append(body["session"]["name"])
+                assert body["mesh"]["role"] == "free-role", body["mesh"]
+
+            # Named after the parent, and each a level below it.
+            assert all(n.startswith("lead-") for n in names), names
+            assert len(set(names)) == 2, names
+
+            # An explicit role is still the caller's to choose.
+            explicit = await client.post(
+                "/api/sessions/lead/children",
+                json={"worktree": False, "role": "worker"},
+                headers=BEARER,
+            )
+            assert explicit.status == 201, await explicit.text()
+            assert (await explicit.json())["mesh"]["role"] == "worker"
+
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 
 
 def test_children_stay_in_creation_order_when_the_clock_steps_back(home, tmp_path, monkeypatch):

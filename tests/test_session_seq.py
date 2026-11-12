@@ -263,6 +263,12 @@ def test_a_child_that_named_no_child_still_spends_its_number(home, tmp_path):
 
     ``stage_child`` therefore passes ``auto`` explicitly. This test drives it
     through a real spawn so the flag cannot silently go missing again.
+
+    Since claunch-yz8ns the name a child without one gets is its parent's
+    (``boss-a``) rather than the root sequence's ``s0``, and the counter it
+    spends is the parent's. The flag matters just as much there: read as "the
+    caller chose", a child would leave its parent's counter behind and the next
+    child would be named over the first one's directory.
     """
     _register_py_harness()
     # A spawned child inherits its parent's profile by default; letting the
@@ -276,17 +282,21 @@ def test_a_child_that_named_no_child_still_spends_its_number(home, tmp_path):
         mgr = _manager()
         parent = mgr.stage(SessionDef(name="boss", harness="py", cwd=str(tmp_path)))
         child = mgr.stage_child("boss", {"profile": "py", "cwd": str(tmp_path)})
-        assert child.sdef.name == "s0", child.sdef.name
-        # The number was spent, not merely used for a directory: the file must
-        # say so (``_seq`` would answer 1 either way, by recovery).
+        assert child.sdef.name == "boss-a", child.sdef.name
+        # The suffix was spent, not merely used for a directory: the file must
+        # say so (the directories alone would answer the same after a loss).
         assert session_seq.file().exists(), "the child's stage wrote no counter"
-        assert _filed_seq() == 1
+        document = json.loads(session_seq.file().read_text())
+        assert document[session_seq.CHILDREN] == {"boss": 1}
+        assert document[session_seq.NEXT] == 0, (
+            "a child allocation moved the root counter"
+        )
 
-        # And the next auto assignment is consecutive, not s2.
-        assert mgr.auto_name() == "s1"
-        assert _take(mgr) == "s1"
+        # And the next child of the same parent is consecutive, not boss-a.
+        assert mgr.auto_child_name("boss") == "boss-b"
+        assert _child(mgr, "boss") == "boss-b"
 
-        for name in ("boss", "s0", "s1"):
+        for name in ("boss", "boss-a", "boss-b"):
             mgr.discard(name)
 
     asyncio.run(run())
@@ -569,3 +579,211 @@ def test_clear_sessions_does_not_free_a_number(home):
     assert not paths.session_dir("s0").is_dir()
 
     assert mgr.auto_name() == "s1"
+
+
+# --------------------------------------------------------------------------- #
+# Child names (claunch-yz8ns): a spawn is named after its parent
+#
+# ``<parent>-a`` for a root's children, ``<parent>-1`` for theirs, and so on.
+# The user's rule names the shape by level, so these tests hold the level and
+# the counter separately: a wrong suffix for a level and a recycled suffix both
+# look like "a plausible name" from outside.
+# --------------------------------------------------------------------------- #
+
+def _child(mgr: SessionManager, parent: str) -> str:
+    """The next child name, reserved -- what ``stage_child`` ends up doing."""
+    return mgr._reserve(
+        mgr.auto_child_name(parent), auto=True, parent=parent
+    )
+
+
+def test_a_roots_child_is_named_with_a_letter(home, tmp_path):
+    """Level 2 of the user's rule: ``s1234-a``, then ``s1234-b``."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        root = mgr.stage(SessionDef(name="", harness="py", cwd=str(tmp_path)))
+        assert root.sdef.name == "s0"
+
+        first = mgr.stage_child(root.sdef.name, {})
+        assert first.sdef.name.startswith("s0-"), first.sdef.name
+        assert first.sdef.parent == "s0"
+        assert mgr.depth(first.sdef.name) == 1
+
+        second = mgr.stage_child(root.sdef.name, {})
+        assert second.sdef.name != first.sdef.name
+        assert second.sdef.name[len("s0-"):].isalpha(), second.sdef.name
+
+        for name in (root.sdef.name, first.sdef.name, second.sdef.name):
+            mgr.discard(name)
+
+    asyncio.run(run())
+
+
+def test_a_grandchild_is_named_with_a_number(home, tmp_path):
+    """Levels 3 and below: ``s0-a-1``, then ``s0-a-1-1``."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        root = mgr.stage(SessionDef(name="", harness="py", cwd=str(tmp_path)))
+        child = mgr.stage_child(root.sdef.name, {})
+        grandchild = mgr.stage_child(child.sdef.name, {})
+        suffix = grandchild.sdef.name[len(child.sdef.name) + 1:]
+        assert grandchild.sdef.name.startswith(child.sdef.name + "-")
+        assert suffix.isdigit(), grandchild.sdef.name
+
+        great = mgr.stage_child(grandchild.sdef.name, {})
+        assert great.sdef.name.startswith(grandchild.sdef.name + "-")
+        assert great.sdef.name[len(grandchild.sdef.name) + 1:].isdigit()
+
+        for name in (root.sdef.name, child.sdef.name, grandchild.sdef.name,
+                     great.sdef.name):
+            mgr.discard(name)
+
+    asyncio.run(run())
+
+
+def test_the_suffix_shape_comes_from_the_level_not_from_siblings(home):
+    """``child_suffix`` is the whole rule in one place, so it is held there.
+
+    Every child of a root counts in letters — including the 27th, which the
+    ``z`` boundary has to widen — and every level below counts in numbers from
+    one. Read off a sibling count instead, level 3 would start at ``a`` too.
+    """
+    assert [session_seq.child_suffix(i, 0) for i in range(3)] == ["a", "b", "c"]
+    assert session_seq.child_suffix(25, 0) == "z"
+    assert session_seq.child_suffix(26, 0) == "aa"
+    assert [session_seq.child_suffix(i, 1) for i in range(3)] == ["1", "2", "3"]
+    assert [session_seq.child_suffix(i, 4) for i in range(2)] == ["1", "2"]
+
+
+def test_each_parent_counts_its_children_separately(home):
+    """Two roots' children must not share a counter: the second root's first
+    child has to be ``-a`` even after the first root has spent several."""
+    first, second = _manager(), _manager()
+    paths.session_dir("s0").mkdir(parents=True)
+    paths.session_dir("s1").mkdir(parents=True)
+
+    assert _child(first, "s0") == "s0-a"
+    assert _child(first, "s0") == "s0-b"
+    assert _child(first, "s1") == "s1-a"
+    assert _child(second, "s0") == "s0-c"
+
+
+def test_a_child_suffix_is_not_handed_out_again_after_clear_sessions(home):
+    """The reason a child counter exists at all (the user's own question).
+
+    ``clear-sessions --logs`` deletes the directory and drops the record. A
+    suffix recomputed from the directories would then start again at ``-a``,
+    and two sessions would share one output log, report directory and worktree
+    name — exactly what the root counter was built to stop.
+    """
+    first = _manager()
+    assert _child(first, "s0") == "s0-a"
+    assert _child(first, "s0") == "s0-b"
+
+    second = _manager()
+    _record(second, "s0-a")
+    _record(second, "s0-b")
+    assert second.clear(logs=True) == ["s0-a", "s0-b"]
+    assert not paths.session_dir("s0-a").is_dir()
+
+    assert _child(second, "s0") == "s0-c"
+
+
+def test_a_child_counter_survives_the_file_being_deleted(home):
+    """The counter is rebuilt from the directories, as the root one is: a home
+    whose ``session-seq.json`` was lost must not restart at ``-a``."""
+    mgr = _manager()
+    assert _child(mgr, "s0") == "s0-a"
+    assert _child(mgr, "s0") == "s0-b"
+
+    session_seq.file().unlink()
+    assert _child(_manager(), "s0") == "s0-c"
+
+
+def test_a_document_without_a_children_table_still_allocates_children(home):
+    """Every counter file written before this change has one key. Reading it
+    must not raise, and the children it has already made on disk are counted —
+    the table is only an accelerator over the directories, not the truth."""
+    paths.session_dir("s0").mkdir(parents=True)
+    paths.session_dir("s0-a").mkdir(parents=True)
+    session_seq.file().parent.mkdir(parents=True, exist_ok=True)
+    session_seq.file().write_text('{"next": 1}')
+
+    mgr = _manager()
+    assert mgr.auto_child_name("s0") == "s0-b"
+    assert _child(mgr, "s0") == "s0-b"
+    document = json.loads(session_seq.file().read_text())
+    assert document[session_seq.NEXT] == 1, "a child allocation moved the root counter"
+    assert document[session_seq.CHILDREN] == {"s0": 2}
+    # The next root is still the root sequence's, untouched by the child.
+    assert _take(mgr) == "s1"
+
+
+def test_the_reservation_is_the_directory_not_the_counter(home):
+    """A child name the filesystem already holds is stepped over, and the
+    counter only moves for the name that was actually taken."""
+    paths.session_dir("s0").mkdir(parents=True)
+    paths.session_dir("s0-a").mkdir(parents=True)
+
+    mgr = _manager()
+    assert mgr.auto_child_name("s0") == "s0-b"
+    assert _child(mgr, "s0") == "s0-b"
+    assert paths.session_dir("s0-b").is_dir()
+
+
+def test_a_persons_child_name_gets_no_suffix_rule(home, tmp_path):
+    """A name a person typed is used as it is, whatever its shape — the rule
+    applies to auto-assigned names only."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        root = mgr.stage(SessionDef(name="boss", harness="py", cwd=str(tmp_path)))
+        assert root.sdef.name == "boss"
+        child = mgr.stage_child("boss", {"name": "mine"})
+        assert child.sdef.name == "mine"
+        mgr.discard("mine")
+        mgr.discard("boss")
+
+    asyncio.run(run())
+
+
+def test_a_child_of_a_person_named_session_extends_that_name(home):
+    """The rule reads off the parent's name, so a hand-named parent's children
+    are still named after it — ``mine-a``, not an ``sN``."""
+    paths.session_dir("mine").mkdir(parents=True)
+    mgr = _manager()
+    assert mgr.auto_child_name("mine") == "mine-a"
+
+
+def test_a_child_allocation_spends_the_child_counter_and_not_the_root_one(home):
+    """The two counters are separate facts, and the file keeps both: a root
+    allocation must not disturb a parent's next suffix, and the reverse."""
+    mgr = _manager()
+    assert _take(mgr) == "s0"
+    assert _child(mgr, "s0") == "s0-a"
+    assert _take(mgr) == "s1"
+    assert _child(mgr, "s0") == "s0-b"
+    document = json.loads(session_seq.file().read_text())
+    assert document[session_seq.NEXT] == 2
+    assert document[session_seq.CHILDREN] == {"s0": 2}
+
+
+def test_a_persons_long_suffix_does_not_move_the_child_counter(home):
+    """A child name a person typed is not a step of the sequence.
+
+    ``s29-urgentmsg`` has the parent-and-a-suffix SHAPE, and decoding its
+    ``urgentmsg`` as a base-26 letter index would put the next child of ``s29``
+    hundreds of letters past ``z``. The auto shape is short (``a``..``zz``), and
+    anything longer in a parent's namespace is somebody's own name.
+    """
+    paths.session_dir("s29").mkdir(parents=True)
+    paths.session_dir("s29-urgentmsg").mkdir(parents=True)
+    paths.session_dir("s29-brdsc").mkdir(parents=True)
+
+    assert session_seq.child_names("s29") == ("s29", 0)
+    assert _manager().auto_child_name("s29") == "s29-a"

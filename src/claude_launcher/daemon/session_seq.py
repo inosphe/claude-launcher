@@ -14,6 +14,18 @@ beside the state it names. The counter only moves forward: assigning gives out
 ``N`` and stores ``N + 1``, and nothing here ever walks it back. Deleting a
 directory therefore frees no number.
 
+A session created by a **spawn** is named after its parent instead of from the
+root sequence (claunch-yz8ns): ``<parent>-a`` for a root's children, then
+``<parent>-1`` for theirs, and so on (``s12`` -> ``s12-a`` -> ``s12-a-1`` ->
+``s12-a-1-1``). The shape is chosen by the parent's depth, not by how many
+children it already has: the second level counts in letters and every level
+below it in numbers, as the user asked. Those suffixes need a counter of their
+own for the reason above — an index recomputed from the directories would go
+backwards after ``clear-sessions --logs`` and hand one name to two sessions.
+So the same file carries a per-parent ``children`` table,
+``{"next": N, "children": {"s12": 2}}``. Both tables only move forward, and a
+file written before this table existed reads as one with no children yet.
+
 Two rules the callers keep, because each is about ordering or intent this
 module cannot see (:meth:`SessionManager.settle_name`,
 :meth:`SessionManager._reserve`):
@@ -58,12 +70,162 @@ log = logging.getLogger(__name__)
 #: reading ``5`` and both writing ``6``.
 _lock = threading.Lock()
 
-#: The document's only key, kept to one number so the file stays something a
+#: The root sequence's key. Kept to one number so the file stays something a
 #: person can read, correct by hand and diff.
 NEXT = "next"
 
-#: What a name in the auto sequence looks like.
+#: The per-parent table of child suffixes: ``{parent_name: next_index}``.
+#: Absent — which is every file written before claunch-yz8ns — reads as an
+#: empty table, so an existing counter keeps working untouched.
+CHILDREN = "children"
+
+#: What a name in the root sequence looks like.
 NUMBER_RE = re.compile(r"^s(\d+)$")
+
+
+def child_suffix(index: int, depth: int) -> str:
+    """The ``index``-th (0-based) suffix a child of ``depth``'s parent carries.
+
+    ``depth`` is the PARENT's depth, root = 0: a root's children count in
+    letters (``a``, ``b``, ... ``z``, ``aa``, ``ab``) and everything below them
+    in numbers (``1``, ``2``, ...). The user's rule names both levels that way
+    (claunch-yz8ns): ``s1234-a`` then ``s1234-a-1``.
+    """
+    if index < 0:
+        raise ValueError(f"child index is not a count: {index!r}")
+    if depth > 0:
+        return str(index + 1)
+    return _letters(index)
+
+
+def _letters(index: int) -> str:
+    """Bidirectional base-26 (``a``..``z``, ``aa``, ``ab``, …) for ``index``."""
+    out = ""
+    n = index + 1
+    while n > 0:
+        n, rest = divmod(n - 1, 26)
+        out = chr(ord("a") + rest) + out
+    return out
+
+
+def child_base(parent: str) -> str:
+    """The name ``parent``'s children extend: the parent's own name.
+
+    A session created by a *person* is outside the child table: ``s1305-rev``
+    is somebody's own name, and its children are named like any other
+    session's — ``s1305-rev-a``, whose own children are
+    ``s1305-rev-a-1``. That is the same rule, read off the name instead of the
+    table, because the table is keyed by the parent exactly as it was given.
+    """
+    return str(parent or "")
+
+
+def child_names(parent: str) -> Tuple[str, int]:
+    """``(base, index)``: where ``parent``'s children start and how far they got.
+
+    ``index`` comes from the file's ``children`` table when it has the entry,
+    and otherwise from the directories on disk — the table is only written
+    once a child is actually reserved, so a fresh parent has no entry and its
+    first child is the first free suffix. Reading the disk here is what keeps
+    a home whose counter file predates this table from restarting at ``a``
+    over children that already exist.
+    """
+    base = child_base(parent)
+    document, _ = _read_document()
+    counted = _child_entry(document, base)
+    if counted is not None:
+        return base, counted
+    return base, _children_on_disk(base)
+
+
+def _child_entry(document: dict, base: str) -> int:
+    """``base``'s next index from the table, or ``None`` when it has no entry."""
+    table = document.get(CHILDREN)
+    if not isinstance(table, dict):
+        return None
+    value = table.get(base)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _children_on_disk(base: str) -> int:
+    """How many suffixes the directories under ``base`` already spell out.
+
+    ``base-a-1`` counts for ``base`` even though the ``-1`` was ``base-a``'s
+    child: the levels are named a level at a time, and the only question here
+    is where the *next* one goes. ``base-a`` and ``base-a-1`` both mean
+    ``base`` has seen index 0, so the answer is one past the highest index any
+    existing directory reached — which is a strict superset of what the
+    per-level count would give, and never hands out a name somebody has.
+
+    Only a *short* suffix counts, and that bound is load-bearing: a person's
+    ``s29-urgentmsg`` would otherwise decode as a base-26 letter index in the
+    hundreds, and the next child of ``s29`` would be named far past ``z`` for
+    no reason anyone could see. A head longer than the auto shape can produce
+    is a name somebody typed, and it says nothing about this counter.
+    """
+    prefix = base + "-"
+    highest = -1
+    for name in dirs():
+        if not name.startswith(prefix):
+            continue
+        head = name[len(prefix):].split("-", 1)[0]
+        if not head:
+            continue
+        index = _letter_index(head)
+        if index is None:
+            index = _number_index(head)
+        if index is not None:
+            highest = max(highest, index)
+    return highest + 1
+
+
+def _letter_index(text: str) -> "int|None":
+    """``text`` as a root-child suffix index, or ``None`` when it is not one.
+
+    At most two letters (``a``..``zz``), and lower-case ASCII: the sequence is
+    ``a``..``z`` then ``aa``.., and anything else in the parent's namespace is
+    a name a person typed.
+    """
+    if not text or len(text) > 2 or not text.isascii() or not text.isalpha() \
+            or not text.islower():
+        return None
+    n = 0
+    for ch in text:
+        n = n * 26 + (ord(ch) - ord("a") + 1)
+    return n - 1
+
+
+def _number_index(text: str) -> "int|None":
+    """``text`` as a below-root suffix index, or ``None`` when it is not one.
+
+    At most two digits: ``s1234-a-2026`` is a year somebody put in a name, not
+    the 2026th child.
+    """
+    if not text.isdigit() or len(text) > 2:
+        return None
+    return int(text) - 1
+
+
+def _read_document() -> Tuple[object, str]:
+    """``(document, source)``: the parsed file, or ``({}, reason)`` when there
+    is none to read. The whole document, because :func:`child_names` needs the
+    ``children`` table and :func:`read` needs ``next`` from the same bytes."""
+    path = file()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, "recovered: no counter file"
+    except (OSError, UnicodeError) as exc:
+        return {}, f"recovered: unreadable ({exc})"
+    try:
+        document = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        return {}, f"recovered: unusable document ({exc})"
+    if not isinstance(document, dict):
+        return {}, f"recovered: unusable document ({type(document).__name__})"
+    return document, "file"
 
 
 def file() -> Path:
@@ -139,15 +301,12 @@ def read(
     gone is still counted.
     """
     path = file()
+    document, source = _read_document()
+    if source != "file":
+        return max(0, fallback()), source
     try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return max(0, fallback()), "recovered: no counter file"
-    except (OSError, UnicodeError) as exc:
-        return max(0, fallback()), f"recovered: unreadable ({exc})"
-    try:
-        value = json.loads(raw)[NEXT]
-    except (ValueError, TypeError, KeyError) as exc:
+        value = document[NEXT]
+    except (TypeError, KeyError) as exc:
         return max(0, fallback()), f"recovered: unusable document ({exc})"
     # ``bool`` is an ``int`` here and a negative count is not a count: both are
     # a document this code did not write, so they read as damage rather than
@@ -157,18 +316,34 @@ def read(
     return value, "file"
 
 
-def commit(number: int) -> int:
-    """Record that ``number`` has been handed out; answer the new ``next``.
+def _write_document(next_number: "int|None", child: "Tuple[str,int]|None") -> int:
+    """Merge one allocation into the file and answer the new ``next``.
 
-    Stores ``max(current, number + 1)``, so the counter never moves backwards
-    even when something else advanced it first. Callers reach this *after* the
-    session directory exists (see the module docstring): a failure to write
-    spends nothing, because the next recovery reads the directory.
+    Both tables are written from a read of the file that just happened, so the
+    key this call does not touch (``children`` for a root allocation, ``next``
+    for a child one) keeps whatever another writer put there. ``max`` on both
+    sides is what makes the merge safe when two daemons advance the same table:
+    nothing here ever walks a count back.
     """
-    current, source = read(lambda: 0)
-    log_source(source, number)
-    nxt = max(current, number + 1)
     path = file()
+    document, _ = _read_document()
+    if not isinstance(document, dict):
+        document = {}
+    stored = document.get(NEXT)
+    current = stored if isinstance(stored, int) and not isinstance(stored, bool) else 0
+    nxt = current if next_number is None else max(current, next_number + 1)
+    document[NEXT] = nxt
+
+    if child is not None:
+        base, index = child
+        table = document.get(CHILDREN)
+        if not isinstance(table, dict):
+            table = {}
+        held = table.get(base)
+        previous = held if isinstance(held, int) and not isinstance(held, bool) else 0
+        table[base] = max(previous, index + 1)
+        document[CHILDREN] = table
+
     path.parent.mkdir(parents=True, exist_ok=True)
     with atomic.scratch(path) as tmp:
         # ``write_text``, not ``write_bytes``: ``tests/test_delivery_contract``
@@ -182,17 +357,42 @@ def commit(number: int) -> int:
         # The module docstring promises something a person can correct by hand
         # and diff, and a Windows ``\\r\\n`` would show as a whole-file diff
         # against a line someone fixed there.
-        tmp.write_text(json.dumps({NEXT: nxt}, ensure_ascii=False) + "\n",
+        tmp.write_text(json.dumps(document, ensure_ascii=False, sort_keys=True) + "\n",
                        encoding="utf-8", newline="\n")
         atomic.replace(tmp, path)
     return nxt
+
+
+def commit(number: int) -> int:
+    """Record that a root ``number`` has been handed out; answer the new ``next``.
+
+    Stores ``max(current, number + 1)``, so the counter never moves backwards
+    even when something else advanced it first. Callers reach this *after* the
+    session directory exists (see the module docstring): a failure to write
+    spends nothing, because the next recovery reads the directory.
+
+    The ``children`` table is carried over untouched: a root allocation says
+    nothing about any parent's next suffix.
+    """
+    current, source = read(lambda: 0)
+    log_source(source, number)
+    return _write_document(number, None)
+
+
+def commit_child(base: str, index: int) -> int:
+    """Record that ``index`` of ``base``'s children has been handed out.
+
+    Same shape as :func:`commit` and for the same reason: only forward, and
+    only after the directory that reserves the name exists.
+    """
+    return _write_document(None, (base, index))
 
 
 def next_name(
     taken: Callable[[str], bool] = lambda name: False,
     records: Iterable[str] = (),
 ) -> str:
-    """The name the next allocation would take, **without taking it**.
+    """The root name the next allocation would take, **without taking it**.
 
     No directory is made and the counter does not move. Callers use this where
     they must name something after the session before knowing the request will
@@ -212,11 +412,31 @@ def next_name(
     return f"s{number}"
 
 
+def next_child_name(
+    parent: str,
+    depth: int,
+    taken: Callable[[str], bool] = lambda name: False,
+) -> str:
+    """The child name ``parent`` would next hand out, **without taking it**.
+
+    A proposal, exactly like :func:`next_name` — nothing is written, and
+    :func:`claim_child` is what makes it real. ``depth`` is ``parent``'s own
+    depth (root = 0), because the suffix's shape comes from the level and not
+    from how many siblings came before (see :func:`child_suffix`).
+    """
+    base, index = child_names(parent)
+    while True:
+        name = f"{base}-{child_suffix(index, depth)}"
+        if not taken(name) and not paths.session_dir(name).is_dir():
+            return name
+        index += 1
+
+
 def claim(
     name: str,
     taken: Callable[[str], bool] = lambda name: False,
 ) -> bool:
-    """Reserve ``name``: make its directory and move the counter past it.
+    """Reserve a root ``name``: make its directory and move the counter.
 
     ``False`` means the name is not available — either this process's registry
     holds it (``taken``) or its directory already exists, which is how a name
@@ -241,11 +461,43 @@ def claim(
     return True
 
 
+def claim_child(
+    name: str,
+    base: str,
+    depth: int,
+    taken: Callable[[str], bool] = lambda name: False,
+) -> bool:
+    """Reserve a child ``name`` of ``base``.
+
+    The child counterpart of :func:`claim`, and the same ordering: the
+    directory is made first and is the reservation, the counter moves only
+    after it exists. The index to record is read back off ``name`` against
+    ``base`` and ``depth`` — the suffix only has to be decoded, which is what
+    keeps the reservation in one place instead of trusting a caller to pass a
+    pair that agrees with the name.
+    """
+    if not name or not name.startswith(base + "-") or taken(name):
+        return False
+    suffix = name[len(base) + 1:]
+    index = _letter_index(suffix)
+    if index is None:
+        index = _number_index(suffix)
+    if index is None:
+        return False
+    try:
+        with _lock:
+            paths.session_dir(name).mkdir(parents=True, exist_ok=False)
+            commit_child(base, index)
+    except FileExistsError:
+        return False
+    return True
+
+
 def allocate(
     taken: Callable[[str], bool] = lambda name: False,
     records: Iterable[str] = (),
 ) -> str:
-    """Hand out the next ``sN`` and reserve it; answer its name.
+    """Hand out the next root ``sN`` and reserve it; answer its name.
 
     :func:`next_name` plus :func:`claim`, retried when the candidate turns out
     to be taken. Callers that can still refuse the request afterwards should
@@ -254,6 +506,23 @@ def allocate(
     while True:
         name = next_name(taken, records)
         if claim(name, taken):
+            return name
+
+
+def allocate_child(
+    parent: str,
+    depth: int,
+    taken: Callable[[str], bool] = lambda name: False,
+) -> str:
+    """Hand out ``parent``'s next child name and reserve it; answer its name.
+
+    :func:`next_child_name` plus :func:`claim_child`, retried when the
+    candidate turns out to be taken — the same pair, for the same reason.
+    """
+    base, _ = child_names(parent)
+    while True:
+        name = next_child_name(parent, depth, taken)
+        if claim_child(name, base, depth, taken):
             return name
 
 
