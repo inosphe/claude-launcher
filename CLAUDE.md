@@ -35,7 +35,7 @@
   사라진다. 반대로 jsonl에만 있고 DB에 없는 이슈가 생기면 export의 stale 가드가
   걸려 그 저장소의 flush가 전부 멈춘다. Edit·Write·`sed -i`·리다이렉션 어느
   것으로도 그 파일에 쓰지 않는다. 이 저장소는 그 파일을 git에 추적하지 않는다
-  (`.beads/.gitignore`, claunch-hjwvb) — 디스크의 사본은 데몬과 세션이 보드를 쓸
+  (`.beads/.gitignore`) — 디스크의 사본은 데몬과 세션이 보드를 쓸
   때마다 갱신되는 로컬 내보내기이고, `git add -f`로 다시 추적에 올리지 않는다.
 - 누가 만들고 누가 상태를 옮기는지는 워크플로 정본(improv-worker/leader/mid의
   intake에 있는 「beads(br) 규칙 — 공통」 절)이 말한다. 여기에 다시 적지 않는다 —
@@ -64,7 +64,7 @@
   못했다는 뜻이다.
   기존 이슈를 고르는 답에서 이슈를 비워 두면(웹 폼·위저드의 Existing issue에
   선택 없음, `--issue-pending`, spawn의 `issue_pending`, 바디 `beads:
-  "existing-pending"`) 세 번째 무생성 답이다(ISSUE_PENDING, claunch-5p2j4):
+  "existing-pending"`) 세 번째 무생성 답이다(ISSUE_PENDING):
   아무것도 만들거나 배정하지 않고 v2 런의 `inputs.issue`는 비워 두며, 오프닝에
   `start issue pending:`으로 시작하는 줄을 붙인다 — 세션은 사용자나 부모가 id를
   알려 줄 때까지 기다렸다가 `flow_input`으로 시작 입력을 채우고 그 이슈를 잡는다.
@@ -84,7 +84,7 @@
   세션이 in_progress로 쥐고 있던 이슈는 `SESSION ENDED` 코멘트와 함께 open으로
   돌아가고, 데몬이 만들었는데 손도 안 댄 자리표시 이슈는 닫힌다. hold·pause·
   실패(failed)로 끝난 프로세스는 예외다 — 이슈는 in_progress로 남고, 그
-  기록이 kill·archive·remove로 종료될 때 같은 정리가 돈다(claunch-ijot0).
+  기록이 kill·archive·remove로 종료될 때 같은 정리가 돈다.
   데몬 재기동은 exit가 아니라서 아무것도 쓸지 않는다. 설정 키는 `daemon.beads_auto_issue` /
   `beads_winddown` / `beads_winddown_grace`(store.DAEMON_DEFAULTS). 웹 UI의
   Beads 탭과 세션 레일의 Beads 블록이 이 매치(링크·assignee·created_by·task의
@@ -148,9 +148,9 @@
     미커밋 변경을 근거로 삼는 판정(preflight·스윕 대조군)을 오염시킨다.
   - 스윕이 도는 동안(`claunch window` 상태가 sweep 보유) 스윕의 basetemp
     (`<런처 홈>/basetemp/<세션>-<job>w`)와 다른 세션의 basetemp를 지우지 않는다.
-    정리는 스윕이 비어 있는 구간에, 사용자 승인 범위(claunch-zrpa4)에서만 한다.
+    정리는 스윕이 비어 있는 구간에, 사용자 승인 범위에서만 한다.
     pytest는 explicit basetemp 안의 테스트 디렉터리가 사라지면 `FileNotFoundError`로
-    실패한다(claunch-zbu54.1: 스윕 job ca5e348e 원인 미상, 삭제 주체 미기록).
+    실패한다(스윕 job ca5e348e 원인 미상, 삭제 주체 미기록).
   - **이미 `/tmp`를 왕복시킨 측정이 있으면 다시 잰다.** 값이 맞았는지가 아니라
     근거가 섰는지가 문제다.
   - 손으로 친 재현 스크립트는 `uv run --no-sync python tools/isolated_home.py --
@@ -158,7 +158,7 @@
     `$CLAUNCH_SCRATCH` 아래 임시 디렉터리로 돌리고 데몬 인스턴스 변수 여섯 개를
     지우며 `CLAUNCH_TEST_REAL_HOMES`를 세우므로, 실제 홈이나 설정 파일로
     해석되는 순간 `config.RealHomeInTest`로 멈춘다 — `store.save()`를 부르는
-    재현이 실제 `~/.claude-launcher/.claunch.yaml`을 덮은 사고(claunch-wo1zj)가
+    재현이 실제 `~/.claude-launcher/.claunch.yaml`을 덮은 사고가
     그 자리였다. pytest 안의 같은 격리는 `tests/conftest.py`의 autouse `home`
     픽스처가 맡는다.
 
@@ -178,7 +178,7 @@
   | `browser` | 57 | `test_web_topology.py::test_browser_harness` (`BROWSER_CHECKS`) | 신규 마커. Playwright가 없으면 모두 skip |
 
   합계 204건이고 나머지 10,873건이 T0·T1 대상이다. 소요 시간 근거는 아직 없다.
-  `--durations` 데이터(claunch-ov4zr의 형제 작업 s29qf3-tc1)가 도착하기 전까지
+  `--durations` 데이터(형제 작업 s29qf3-tc1)가 도착하기 전까지
   위 세 마커 이외의 느린 테스트는 후보로만 두며 마커를 붙이지 않았다.
 - `tests/test_test_tiers.py`는 `SOURCE_MARKERS`를 위 표의 세 마커
   (`worktree`, `slow_shim`, `browser`)에 고정한다. 마커를 더하거나 빼려면 이 표와
@@ -233,8 +233,6 @@
 - 테스트 트리 선언: `tests/test_tree.yaml`(형식: `src/claude_launcher/test_tree.py`).
   지금 선언은 게이트 자신의 테스트(`test_changed_tests.py` 등)를 `critical`로 둔다.
 - 마커 목록과 `-m` 표현식의 정본: `src/claude_launcher/test_tiers.py`.
-- 이 정책의 근거: `claunch-ce872`(실행 모드), `claunch-ov4zr`(테스트 계층). 팩에는
-  이슈 id를 싣지 않는다 — 다른 워크스페이스에 배포되므로 그쪽에 없는 링크가 된다.
 
 ## 브라우저 하네스는 기본으로 skip된다 — 켜는 방법은 `NODE_PATH`
 
@@ -275,7 +273,7 @@
   브라우저 바이너리를 받지 않으므로 재현성이 늘지 않고, 파이썬 스위트가 node 툴체인에
   의존하게 된다.
 - 켠 상태에서 빨간 하네스는 실제 회귀다. skip은 그 실패를 게이트에 보이지 않게 한다
-  (claunch-1bhp2.1: 부트 호출을 스트립하는 정규식을 깨져 네 하네스가 빨갰고, 하네스가
+  (부트 호출을 스트립하는 정규식을 깨져 네 하네스가 빨갰고, 하네스가
   skip되는 동안 아무 게이트도 그것을 보고하지 않았다).
 - 선별 `-k browser_harness`가 모으는 것은 하네스 전부에, 이름에 같은 글자가 든
   `test_browser_harnesses_strip_the_real_boot_call`과
@@ -283,14 +281,14 @@
   이름의 부분 문자열로 걸리므로 세 테스트를 함께 고른다). **이 수치도 여기 적지
   않는다** — 하네스를 더할 때와 테스트 이름을 바꿀 때 함께 움직인다.
   이 절을 쓴 시점의 실측(2026-10-28, `8c13c594`, 당시 하네스 57건·선별 58건):
-  **57 passed / 1 failed** — 실패 1건은 하네스 `spawngate_browser.cjs`
-  (`claunch-odk2w.1`)이고, 나머지 하네스 56건과 부트 스트립
+  **57 passed / 1 failed** — 실패 1건은 하네스 `spawngate_browser.cjs`이고,
+  나머지 하네스 56건과 부트 스트립
   검사가 통과했다. 그러므로 이 수치는 「하네스 57건 중 1건 실패」가 아니다.
 - 하네스가 알림 카드를 **손으로 놓는** 경우(`notify(...)` 직접 호출)에는 `booted` 가 선 뒤에
   놓는다. 로딩 중에 올린 알림은 기록 행으로만 가고 카드는 서지 않는다
-  (claunch-0a5nk.1.1). 종전 `noticeplace_browser.cjs` 는 첫 세션 행을 기다렸는데 그 행은
+  종전 `noticeplace_browser.cjs` 는 첫 세션 행을 기다렸는데 그 행은
   `boot()` 완료 전에 그려져 로딩 창에 걸렸고, 배치가 올바른 페이지에서도 8회 중 3회
-  실패했다(`0a7d5cac4`, claunch-0a5nk.1.1.1 이 고침). 그 간헐 실패가 회차 변경과 무관한
+  실패했다(`0a7d5cac4` 이 고침). 그 간헐 실패가 회차 변경과 무관한
   `PREEXISTING FAILURES` 로 관측된 기록이 gds6-51pq 다. 로딩 중 알림 자체를 재는
   `noticeload_browser.cjs` 는 그 규칙을 재는 하네스이므로 이 절의 대상이 아니다.
 
