@@ -956,7 +956,10 @@ def build_app(
         )
     except (TypeError, ValueError):
         lag_threshold = loop_lag_mod.LOG_THRESHOLD
-    app["loop_lag"] = loop_lag_mod.LoopLag(log_threshold=lag_threshold)
+    app["loop_lag"] = loop_lag_mod.LoopLag(
+        log_threshold=lag_threshold,
+        sample_stalls=bool(store.daemon_config().get("loop_lag_sample", True)),
+    )
     app.on_startup.append(_start_loop_lag)
     app.on_shutdown.append(_stop_loop_lag)
     # The profile registry and the borrow verdicts derived from it, read once
