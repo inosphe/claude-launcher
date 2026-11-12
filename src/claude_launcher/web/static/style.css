@@ -12045,6 +12045,10 @@ a.category-ref:hover { text-decoration: underline; }
 .plan-decision-box, .plan-pane:not(.plan-page) .ptree-closure > .plan-note, .plan-pane:not(.plan-page) .ptree-closure > .plan-actions,
 .plan-pane:not(.plan-page) .ptree-closure > .plan-result, .plan-pane:not(.plan-page) .ptree-closure > .plan-told { margin-left: 8px; }
 .plan-decision-box .plan-note { max-width: 440px; }
+/* The store's own choice under a decision's options (claunch-fiv0g): the
+   user cannot pick any of them. */
+.plan-rediscuss { margin-top: 6px; }
+.plan-rediscuss-note { display: block; margin-top: 2px; color: var(--plan-muted); font-size: 12px; max-width: 440px; }
 
 /* ---- Briefing and prompt packs pane (packs-pane.js, ↻ rebrief, claunch-6esft.1) ---- */
 .packs-host {

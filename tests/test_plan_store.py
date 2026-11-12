@@ -125,6 +125,62 @@ def test_validation(store):
     assert minted["steps"][0]["id"].startswith("n-")
 
 
+def test_the_rediscuss_choice_settles_nothing_and_the_session_reworks_it(store):
+    """claunch-fiv0g: every decision carries the store's own 「결정 불가 -
+    재논의 요망」. It is not a pick: no result, so the decision stays open and
+    waiting on the user, and the session's rewrite is what asks again."""
+    plan(store)
+    res = store.decide(P.USER, "s1", "d1", 1, choice=P.REDISCUSS, note="both look wrong")
+    assert res["rediscuss"] == {"note": "both look wrong", "at": res["rediscuss"]["at"]}
+    node = res["node"]
+    assert node["result"] is None and node["rediscussed"]["note"] == "both look wrong"
+    s = res["plan"]["summary"]
+    assert s["waiting_decisions"] == 1 and s["decisions"] == 1
+    assert {b["id"] for b in s["blockers"]} >= {"d1"}
+    # a session write that only says the same thing keeps the request (see the
+    # default test below); rewording what the user reads is the answer -- the
+    # request clears and the user is asked on the new text
+    reworded = store.patch("s1", "s1", "d1", detail="where to keep it")["node"]
+    assert "rediscussed" not in reworded and reworded["rev"] == 2
+    after = store.patch("s1", "s1", "d1", options=[{"label": "A", "effect": "e", "risk": "r"},
+                                                   {"label": "B", "effect": "e2", "risk": "r2"}])["node"]
+    assert "rediscussed" not in after and after["result"] is None
+    assert store.decide(P.USER, "s1", "d1", after["rev"], choice="B")["node"]["result"]["choice"] == "B"
+
+
+def test_rediscuss_sets_aside_a_choice_the_session_already_took(store):
+    """The user's re-discussion also withdraws the session's default pick:
+    the decision goes back to waiting on the user (claunch-fiv0g)."""
+    with_default = [{**OPTS[0], "default": True}, OPTS[1]]
+    plan(store, steps=[{"id": "d1", "kind": "decision", "title": "storage", "options": with_default}])
+    assert store.get("s1")["steps"][0]["result"]["by"] == "agent"
+    res = store.decide(P.USER, "s1", "d1", 1, choice=P.REDISCUSS)
+    assert res["node"]["result"] is None and res["previous"]["by"] == "agent"
+    assert res["plan"]["summary"]["waiting_decisions"] == 1
+    assert res["plan"]["summary"]["auto"] == 0
+    # a whole-plan rewrite with the same text does not quietly take the default
+    # again: the request stands until the session actually reworks it
+    again = store.set("s1", "s1", res["plan"]["revision"], title="t", steps=[
+        {"id": "d1", "kind": "decision", "title": "storage", "options": with_default}])
+    assert again["steps"][0]["result"] is None and again["steps"][0]["rediscussed"]["at"]
+    assert again["summary"]["waiting_decisions"] == 1
+    # ... and a reworded decision does not take the default before the user
+    # sees it either: their re-discussion is answered by asking them again
+    reworded = store.patch("s1", "s1", "d1", detail="two storages")["plan"]
+    assert reworded["steps"][0]["result"] is None and reworded["summary"]["waiting_decisions"] == 1
+
+
+def test_the_rediscuss_label_is_reserved_for_the_store(store):
+    with pytest.raises(P.PlanError) as exc:
+        store.set("s1", "s1", 0, title="t", steps=[
+            {"id": "d1", "kind": "decision", "title": "x",
+             "options": [{"label": P.REDISCUSS, "effect": "e", "risk": "r"}, OPTS[0]]}])
+    assert P.REDISCUSS in str(exc.value) and "reserved" in str(exc.value)
+    plan(store)
+    with pytest.raises(P.PlanError):
+        store.patch("s1", "s1", "d1", options=[{"label": P.REDISCUSS, "effect": "e", "risk": "r"}, OPTS[0]])
+
+
 def test_clear_and_feedback(store):
     plan(store)
     fb = store.feedback(P.USER, "s1", text="too big", node="s2")

@@ -113,6 +113,39 @@ def test_conflicts_carry_the_current_plan(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_the_rediscuss_choice_is_offered_and_settles_nothing(tmp_path):
+    """claunch-fiv0g: a decision carries the store's 「결정 불가 - 재논의 요망」
+    next to the session's options. Picking it leaves the decision waiting on
+    the user and types a rework request into the session."""
+    async def scenario(req, mgr):
+        await req("POST", "/api/plan", PLAN)
+        listed = (await req("GET", "/api/plan?session=s1"))["plan"]
+        assert listed["steps"][0]["rediscuss"]["label"] == P.REDISCUSS
+        assert listed["steps"][0]["rediscuss"]["description"]
+
+        res = await req("POST", "/api/plan/node/d1/decide",
+                        {"session": "s1", "rev": 1, "choice": P.REDISCUSS, "note": "both look wrong"})
+        assert res["delivered"] is True
+        assert res["node"]["result"] is None and res["node"]["rediscussed"]["note"] == "both look wrong"
+        block = mgr.sessions["s1"].delivered[-1]
+        assert block.startswith(plan_api.PREFIX) and "could NOT decide" in block
+        assert P.REDISCUSS in block and "> both look wrong" in block and "stays open" in block
+        # the session is told how to answer: rewrite it, and do not pick one itself
+        assert "Rework it with plan_set" in block and "do not pick one yourself" in block
+        current = (await req("GET", "/api/plan?session=s1"))["plan"]
+        assert current["steps"][0]["rediscussed"]["note"] == "both look wrong"
+        assert current["summary"]["waiting_decisions"] == 1
+
+        # the session's rewrite clears the request and asks the user again
+        await req("POST", "/api/plan/node/d1", {
+            "session": "s1", "by": "s1",
+            "options": [{"label": "A", "effect": "fast", "risk": "untested", "recommended": True},
+                        {"label": "C", "effect": "compromise", "risk": "more work"}]})
+        after = (await req("GET", "/api/plan?session=s1"))["plan"]["steps"][0]
+        assert "rediscussed" not in after and after["rev"] == 2
+    run(tmp_path, scenario)
+
+
 def test_feedback_is_typed_into_the_session(tmp_path):
     async def scenario(req, mgr):
         await req("POST", "/api/plan", PLAN)

@@ -17,6 +17,11 @@ plan pane, and the decisions the user takes there.
   POST /api/plan/feedback                feedback  {session, text, node?}                       (the user)
   POST /api/plan/node/{id}/deliver       deliver the waiting notification now {session}        (the user)
 
+Every decision the user reads carries one choice the session did not write:
+``plan_store.REDISCUSS``, 「결정 불가 - 재논의 요망」 (claunch-fiv0g). Picking
+it settles nothing -- the decision stays unchosen and waits on the user -- and
+the session is told (``rediscuss_text``) to rework the decision.
+
 Who is calling follows qa_api, with one difference: every plan route names
 the plan's ``session``, so the caller is told by ``by`` -- the plan_* MCP
 tools send ``by: $CLAUNCH_SESSION``; a body without ``by`` is the user (the
@@ -169,6 +174,31 @@ def decided_text(session: str, node: dict, previous: Optional[dict]) -> str:
         before = previous.get("verdict") or previous.get("action") or previous
         lines.append(f"(this replaces an earlier result: {before})")
     lines.append(then)
+    return "\n".join(lines)
+
+
+def rediscuss_text(session: str, node: dict, previous: Optional[dict], rediscuss: dict) -> str:
+    """The block for the user's 「결정 불가 - 재논의 요망」 (claunch-fiv0g):
+    they could not pick among the session's options, so the decision was not
+    taken and the session reworks it."""
+    lines = [f"{PREFIX} The user could NOT decide on your plan's decision {node['id']}: they chose "
+             f"\"{plan_store.REDISCUSS}\" -- discuss it again and make it decidable.", *_what(node)]
+    labels = [o["label"] for o in node.get("options") or []]
+    if labels:
+        lines.append("  options they saw: " + ", ".join(f'"{label}"' for label in labels))
+    if previous:
+        was = previous.get("choice") or previous.get("verdict") or previous.get("action") or ""
+        if was:
+            lines.append(f"  (this sets aside an earlier choice: \"{was}\")")
+    if rediscuss.get("note"):
+        lines += ["their note:", _quote(rediscuss["note"])]
+    lines.append(
+        "Do not start or continue work on any branch of it, and do not pick one yourself: the decision "
+        "stays open and waits on the user. Rework it with plan_set (keep the node ids) or plan_node "
+        "options= -- split it into decisions that can be answered one at a time, state each option's "
+        "expected effect and risk more plainly, add a `default` when the trade-off is obvious, or drop "
+        "an option the session cannot really take. If what is missing is information only the user has, "
+        "ask in a thread (thread_open) instead of guessing. The user decides again once you write it.")
     return "\n".join(lines)
 
 
@@ -365,6 +395,10 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
         if plan is None:
             return None
         for node in [*plan_store.walk(plan.get("steps") or []), *(plan.get("closure") or [])]:
+            if node.get("kind") == "decision":
+                # the store's own choice, so the pane (and plan_get) reads the
+                # label from one place instead of retyping it (claunch-fiv0g)
+                node["rediscuss"] = dict(plan_store.REDISCUSS_CHOICE)
             view = outbox.view(f"{plan['session']}:{node['id']}")
             if view:
                 node["delivery"] = view
@@ -405,6 +439,10 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
                 item["choice"] = res["choice"]
                 if res.get("by") == "agent":
                     item["auto"] = True
+            if n["kind"] == "decision":
+                item["rediscuss"] = dict(plan_store.REDISCUSS_CHOICE)
+                if n.get("rediscussed"):
+                    item["rediscussed"] = n["rediscussed"]
             item["children"] = step_tree(n.get("children") or [])
             out.append(item)
         return out
@@ -564,7 +602,8 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
         if err:
             return err
         node = res["node"]
-        text = decided_text(session, node, res["previous"])
+        text = (rediscuss_text(session, node, res["previous"], res["rediscuss"]) if res.get("rediscuss")
+                else decided_text(session, node, res["previous"]))
         key = f"{session}:{node['id']}"
         if _paused_in_plan_gate(outbox, session):
             # pause(라운드 막바지 plan 게이트, claunch-umf88.1): 사용자가 이 세션을

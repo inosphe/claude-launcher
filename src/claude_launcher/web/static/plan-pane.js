@@ -48,6 +48,10 @@ const PLAN_ACTIONS = [
   {id: "drop", label: "버림"},
 ];
 const NOTE_ACTIONS = ["here", "issue"];   // a note's optional picks (claunch-i0whx)
+/* The store's own choice on every decision (claunch-fiv0g, plan/store.py
+   REDISCUSS). It settles nothing: the pane sends it, the decision stays
+   unchosen, and the session reworks it. */
+const PLAN_REDISCUSS = "결정 불가 - 재논의 요망";
 const PLAN_ACTION_LABEL =Object.fromEntries(PLAN_ACTIONS.map(a => [a.id, a.label]));
 const PLAN_VIA = {spawn: "자식 세션", same: "같은 이슈", issue: "하위 이슈"};
 
@@ -61,7 +65,12 @@ function planNode(tag, text, cls) {
 /* One line saying what the user decided on a node, or null. */
 function planResultText(n) {
   const r = n.result;
-  if (!r) return n.kind === "followup" && n.status === "done" ? "세션이 처리함" : null;
+  if (!r) {
+    if (n.kind === "decision" && n.rediscussed) {
+      return "재논의 요망 — 세션이 이 결정을 다시 설계하는 중입니다" + (n.rediscussed.note ? ` — ${n.rediscussed.note}` : "");
+    }
+    return n.kind === "followup" && n.status === "done" ? "세션이 처리함" : null;
+  }
   if (n.kind === "decision") return `선택: ${r.choice}` + (r.by === "agent" ? " (자동 선택됨 · 다른 안을 고르면 세션에 전달됩니다)" : "");
   if (n.kind === "verify") return `확인: ${PLAN_VERDICT[r.verdict] || r.verdict}`;
   if (!r.action) return null;
@@ -311,7 +320,8 @@ function makePlanPane({root, session, request, onChange, nested}) {
     const state = isDecision ? (n.result ? "ptree-decided" : "ptree-undecided") : `ptree-st-${n.status || "todo"}`;
     const li = node("li", null, `ptree-node ptree-${n.kind} ${state} plan-item plan-${n.kind}` + (inactive ? " ptree-inactive" : ""));
     li.append(isDecision
-      ? label("◆", n.result ? (auto ? "자동 선택됨" : "결정됨") : inactive ? "대기 (상위 안 미선택)" : "결정 필요", n.title, n.id)
+      ? label("◆", n.result ? (auto ? "자동 선택됨" : "결정됨")
+              : inactive ? "대기 (상위 안 미선택)" : n.rediscussed ? "재논의 요청됨" : "결정 필요", n.title, n.id)
       : label(STEP_MARK[n.status] || STEP_MARK.todo, PLAN_STEP_STATUS[n.status] || n.status || "예정", n.title, n.id));
     if (n.detail) li.append(node("p", n.detail, "plan-detail"));
     if (isDecision) {
@@ -320,6 +330,19 @@ function makePlanPane({root, session, request, onChange, nested}) {
       li.append(opts);
       if (!inactive) {
         const box = node("div", null, "plan-decision-box");
+        // The user cannot pick any branch: the store's own choice, which
+        // settles nothing and asks the session to rework the decision
+        // (claunch-fiv0g). Hidden once sent, until the session rewrites it.
+        const rd = n.rediscuss || {};
+        if (!readOnly && !n.rediscussed) {
+          const row = node("div", null, "plan-rediscuss");
+          row.append(button(rd.label || PLAN_REDISCUSS,
+            () => act(n.id, {rev: n.rev, choice: rd.label || PLAN_REDISCUSS},
+                      "재논의를 세션에 전달했습니다 — 결정은 열린 채로 남습니다"),
+            "plan-rediscuss-btn", `rediscuss:${n.id}`));
+          if (rd.description) row.append(node("span", rd.description, "plan-rediscuss-note"));
+          box.append(row);
+        }
         if (!readOnly) box.append(noteBox(n, "선택에 붙일 메모 (선택 사항)"));
         tail(n, box);
         li.append(box);

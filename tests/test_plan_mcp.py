@@ -54,6 +54,17 @@ def test_writing_tools_ask_for_korean_text():
     assert "Korean" in plan_mcp.LANGUAGE
 
 
+def test_the_tool_text_names_the_stores_rediscuss_choice():
+    """claunch-fiv0g: a session reading plan_get/plan_set knows the reserved
+    「결정 불가 - 재논의 요망」 choice is the store's and how to answer it."""
+    by_name = {t["name"]: t for t in plan_mcp.TOOLS}
+    from claude_launcher.plan import store as P
+    assert P.REDISCUSS in by_name["plan_set"]["description"]
+    assert P.REDISCUSS in by_name["plan_get"]["description"]
+    assert P.REDISCUSS in by_name["plan_node"]["description"]
+    assert "reserved" in by_name["plan_set"]["description"]
+
+
 def test_round_tools_call_the_round_routes(monkeypatch):
     """claunch-r3j1o.1: opening a round, listing the sealed ones, reading one."""
     client = Client()

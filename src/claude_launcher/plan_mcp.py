@@ -89,7 +89,10 @@ TOOLS = [
                     "user picks: give each option its expected effect and risk, and mark your recommendation. "
                     "Closure: the verify items a person must test by hand and the followup candidates -- what "
                     "keeps the session open; the pane says when it may close. Only hand the user a choice "
-                    "that is theirs; notes carry what is merely worth knowing. The user's choices arrive as "
+                    "that is theirs; notes carry what is merely worth knowing. Every decision also carries "
+                    "one choice the store adds -- '결정 불가 - 재논의 요망': the user could not pick and asks you "
+                    "to rework the decision, which stays open until you rewrite it. Do not list that label "
+                    "as an option (it is reserved). The user's choices arrive as "
                     "'[claunch plan]' blocks. revision: the plan's revision as you last read it (0 for the "
                     "first plan); a refusal carries the current plan -- the user may have just decided. " + LANGUAGE,
      "inputSchema": {"type": "object", "properties": {
@@ -104,7 +107,9 @@ TOOLS = [
      "description": "Change one node of your plan: a step's status as you work (no revision needed), or its "
                     "title, detail or options. Changing what the user decides on (title, detail, options) "
                     "asks the user again: a decision made on the old text, or a failed or unchecked check, is "
-                    "set aside. A settled closure item -- a passed or deferred verify item, a disposed "
+                    "set aside. That is also how you answer the user's 「결정 불가 - 재논의 요망」 on a "
+                    "decision: rewrite its options (keeping the node id) and it waits on the user again. "
+                    "A settled closure item -- a passed or deferred verify item, a disposed "
                     "followup -- keeps its result when you only reword it; when what was checked actually "
                     "changed (you edited the code it checked, the procedure changed), give reopen with the "
                     "reason and the user is asked again. " + LANGUAGE,
@@ -119,7 +124,10 @@ TOOLS = [
     {"name": "plan_get",
      "description": "Read a plan: yours (default) or another session's (a leader reading a worker's). It "
                     "carries the revision, every node with its rev and the user's result, and the summary "
-                    "(waiting on the user, closable, and the blockers that keep it from closing). joint: the "
+                    "(waiting on the user, closable, and the blockers that keep it from closing). A decision "
+                    "carries 'rediscuss' -- the store's own 「결정 불가 - 재논의 요망」 choice -- and "
+                    "'rediscussed' once the user picked it: the decision is still open and yours to rework. "
+                    "joint: the "
                     "related sessions' summaries instead -- spawn parent and children, and the sessions on its "
                     "issue's parent, child or same issue -- as one tree.",
      "inputSchema": {"type": "object", "properties": {
