@@ -1367,35 +1367,63 @@ class Mesh:
         filtered answer small -- 251 members is 31375 pairs and 1.6MB, and
         the eight running ones are 28 pairs (mesh-0826, 2026-09-20).
         """
+        return self.member_edge_snapshot(only)()
+
+    def member_edge_snapshot(
+        self, only: Optional[Iterable[str]] = None
+    ) -> Callable[[], List[dict]]:
+        """:meth:`member_edge_table`, split at the point it stops reading state.
+
+        Everything the table depends on -- the handles, the kin pairs, the
+        recorded edges and each member's ``wired`` flag -- is read here, on
+        the caller's thread. The pair loop is left to the returned function,
+        which touches nothing but those copies, so a caller can run it on a
+        worker thread while the event loop keeps mutating the mesh.
+
+        That loop is the quadratic part. On the claunch mesh (2785 members,
+        577,749 recorded edges) a ``?state=all`` answer is 3,876,720 pairs:
+        3.9s to build and 0.9s to encode on a test run, and 4.9s to 12.9s
+        of event-loop stall on the live daemon (claunch-1o4bz.1.1).
+        """
         handles = sorted(self.members if only is None else set(only) & set(self.members))
         kin_keys = self.kin_pairs(handles) if self.kin_pairs is not None else None
         if kin_keys is None:
-            return [
+            # No kin index bound (a bare Mesh in a test): :meth:`connected`
+            # reads live state, so answer now rather than later.
+            rows = [
                 {"a": a, "b": b, "enabled": self.connected(a, b)}
                 for i, a in enumerate(handles)
                 for b in handles[i + 1:]
             ]
+            return lambda: rows
         # :meth:`connected`, with the kin answer read from one set instead of
         # the session tree once per pair (claunch-1o4bz.1). Every handle here
         # is a member, so the "not a member" default does not arise, and
         # ``handles`` is sorted, so ``a|b`` is already :meth:`member_key`.
-        edges = self.member_edges
+        # The recorded edges are copied: the loop may run while the event
+        # loop writes a new edge, and a dict read during a resize is not
+        # something to rely on without the GIL.
+        edges = dict(self.member_edges)
         wired = {h: self.members[h].wired for h in handles}
-        out = []
-        for i, a in enumerate(handles):
-            wired_a = wired[a]
-            for b in handles[i + 1:]:
-                key = a + "|" + b
-                if key in kin_keys:
-                    enabled = True
-                else:
-                    recorded = edges.get(key)
-                    enabled = (
-                        bool(recorded) if recorded is not None
-                        else not (wired_a or wired[b])
-                    )
-                out.append({"a": a, "b": b, "enabled": enabled})
-        return out
+
+        def build() -> List[dict]:
+            out = []
+            for i, a in enumerate(handles):
+                wired_a = wired[a]
+                for b in handles[i + 1:]:
+                    key = a + "|" + b
+                    if key in kin_keys:
+                        enabled = True
+                    else:
+                        recorded = edges.get(key)
+                        enabled = (
+                            bool(recorded) if recorded is not None
+                            else not (wired_a or wired[b])
+                        )
+                    out.append({"a": a, "b": b, "enabled": enabled})
+            return out
+
+        return build
 
     def isolate(self, handle: str, *, keep: Iterable[str] = ()) -> List[str]:
         """Cut ``handle`` off from every current member except ``keep``.
@@ -9775,8 +9803,14 @@ class MeshManager:
     def mesh_info(
         self, mesh: Mesh, *, session: str = "",
         state: str = DEFAULT_MEMBER_STATE,
+        defer_links: bool = False,
     ) -> dict:
         """One mesh in full. ``state`` selects which members get a record.
+
+        ``defer_links`` leaves ``member_links`` as the builder
+        :meth:`Mesh.member_edge_snapshot` returns instead of the table, for a
+        caller that runs the quadratic pair loop off the event loop
+        (``api.h_mesh_get``, claunch-1o4bz.1.1). The caller must call it.
 
         The roster is the expensive half of this answer, and almost all of it
         is usually hidden: the page's default filter shows running and remote
@@ -9964,9 +9998,9 @@ class MeshManager:
             # The member graph, one layer up from `links`: who may message
             # whom. Every pair is listed with its state — see
             # Mesh.member_edge_table on why the cut set alone is not enough.
-            "member_links": mesh.member_edge_table(
-                None if state == "all" else [m["handle"] for m in members]
-            ),
+            "member_links": (
+                mesh.member_edge_snapshot if defer_links else mesh.member_edge_table
+            )(None if state == "all" else [m["handle"] for m in members]),
             "requests": requests,
             # Who may discover it: owner side only (a mirror publishes
             # nothing — discovery is one hop from the owner).
