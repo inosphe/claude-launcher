@@ -689,5 +689,8 @@ def test_the_page_draws_the_landing_queue_and_the_window():
         assert needle in js, needle
     assert ".span-wait" in css and ".span-hold" in css and ".landing-mark" in css
     assert "g-land" in html and "g-span" in html
+    # the session detail feed reads every kind of that session's events, so
+    # the two sources need a label there too (otherwise the raw key shows)
+    assert 'landing: "착지 큐"' in js and 'window: "테스트 창"' in js
     # a lane kept only by a mark is still drawn
     assert "for (const e of v.landings || []) keep.add(e.lane);" in js
