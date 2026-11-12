@@ -519,6 +519,7 @@ CHECKS = [
         "leaderfault_check.js",
         "faultreset_check.js",
         "restartgate_check.js",
+        "workspacegate_check.js",
         "ptyhostbadge_check.js",
         "statusline_check.js",
         "ptyhostsetting_check.js",

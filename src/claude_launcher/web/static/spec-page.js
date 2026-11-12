@@ -30,6 +30,12 @@ globalThis.SpecPage = (() => {
   let text = "", spec = null, errors = [], lines = [], shown = null, plan = null, log = null;
   let leaderKind = "", leaderSession = "", profile = "", workspace = "";
   let notice = "", error = "", leaderError = "", busy = false;
+  // pending: the approval the import is waiting behind. A spec whose
+  // `workspace:` this machine does not know answers 202 with `pending: true`
+  // and the request it filed (daemon/spec_api.py, workspace_gate); the
+  // request is shown here and answered on the notification panel, which is
+  // where the card and its Approve/Reject buttons live.
+  let pending = null;
   let sequence = 0;
   // importing: an import is in flight. It is not cancelled by an edit the
   // way a check or plan is: its answer is the log of what it already did,
@@ -68,7 +74,7 @@ globalThis.SpecPage = (() => {
     if (busy) return;
     const seq = ++sequence;
     importing = verb === "import";
-    busy = true; error = ""; leaderError = ""; notice = ""; render();
+    busy = true; error = ""; leaderError = ""; notice = ""; pending = null; render();
     try {
       const answer = await post(verb, extra);
       if (seq !== sequence) return;
@@ -114,6 +120,18 @@ globalThis.SpecPage = (() => {
       log = body.log || [];
       if (ok) { notice = `import 완료 — ${log.length}개 action`; return; }
       if (body.leader_error) { leaderError = body.error; return; }
+      // 202 `pending: true` is not a failure: the import stopped to ask a
+      // person whether to register the spec's workspace. It carries the
+      // request the server filed, whose `check` is the server's own reading
+      // of the directory — that is what the card shows, not the YAML.
+      if (status === 202 && body.pending && body.request) {
+        pending = body.request;
+        // The import-permission refusal is also a `workspace_error` and must
+        // keep reading as an error; only the card case takes this branch.
+        notice = "";
+        error = "";
+        return;
+      }
       if (body.workspace_error) { error = body.error; return; }
       error = body.error || `HTTP ${status}`;
       if (body.resumable) notice = "그 전에 실행된 action은 남아 있다. 원인을 고친 뒤 같은 버튼으로 다시 실행하면 이어서 진행된다.";
@@ -131,6 +149,7 @@ globalThis.SpecPage = (() => {
     sequence++; busy = false;
     workspace = ""; spec = null; errors = []; lines = []; shown = null;
     plan = null; log = null; notice = ""; error = "";
+    pending = null;
     schedule();
     render();
   }
@@ -368,6 +387,33 @@ globalThis.SpecPage = (() => {
     return { root, file, templateButton, editor, checkButton, status, body };
   }
 
+  /* The import is waiting on a person to say whether this machine may
+     register the spec's workspace. The card itself — with Approve, Reject
+     and +15 min — is on the notification panel (app.js's `workspace` gate
+     kind); this block says which request it is and what the server found, so
+     the reader can match the card to the import they just ran. The path and
+     the verdict are `request.check`, the server's own reading of the
+     directory, because trusting the YAML's `workspace_path` is exactly what
+     that gate refuses to do. */
+  function pendingBlock() {
+    const box = node("div", "spec-leader");
+    box.appendChild(node("h3", null, "workspace 승인 대기"));
+    box.appendChild(node("p", "spec-row",
+      `워크스페이스 '${pending.workspace}' 은(는) 이 머신에 등록되어 있지 않다. ` +
+      "알림 패널의 카드에서 승인하면 등록한 뒤 import 를 계속하고, " +
+      "거부하면 아무것도 등록하거나 쓰지 않는다."));
+    const check = pending.check || {};
+    box.appendChild(table(["항목", "값"], [
+      ["워크스페이스", pending.workspace || "?"],
+      ["후보 경로", pending.candidate || "?"],
+      ["서버 확인", check.ok
+        ? (check.board ? "beads 보드 있음" : "beads 보드 없음")
+        : (check.why || "확인 실패")],
+      ["요청 id", pending.id || "?"],
+    ]));
+    return box;
+  }
+
   function render() {
     const root = view();
     if (!root) return;
@@ -383,6 +429,7 @@ globalThis.SpecPage = (() => {
 
     const parts = [];
     if (error) parts.push(node("p", "wt-error", error));
+    if (pending) parts.push(pendingBlock());
     if (errors.length) {
       parts.push(node("h3", null, `오류 ${errors.length}건`));
       parts.push(errorList());
