@@ -3958,6 +3958,37 @@ class MeshManager:
                 return m
         return None
 
+    def _sender_member(
+        self, mesh: Mesh, sender: str, *, session_first: bool
+    ) -> Optional[Member]:
+        """The member a send speaks as — session name first, or handle first.
+
+        The one RULE, in one place, for the two doors a locally issued send
+        can arrive at (:meth:`_send_core` on the authority,
+        :meth:`_send_from_mirror` on a mirror). Both used
+        :meth:`resolve_sender` alone, which tries the token as a handle
+        first; ``claunch mesh send`` supplies ``$CLAUNCH_SESSION``, a session
+        NAME, so a session whose name equals a *different* member's handle
+        was recorded and authorized as that member (claunch-k1a10). The send
+        succeeded, so the sender had no reason to notice.
+
+        ``session_first`` is the CALLER's judgement, not this function's:
+        what counts as a locally issued send differs at the two doors
+        (:meth:`_send_core` decides from ``external``/``sender_machine``, a
+        mirror-side send never carries a wire sender at all), and folding
+        that into here would erase the difference between them. ``False``
+        keeps :meth:`resolve_sender` untouched — which is what
+        ``external=True`` (the operator/policy voice) and ``sender_machine``
+        (a peer's handle) require. ``--from <handle>`` still resolves as a
+        handle through the fallback, the documented capability of ``send``
+        that must survive this fix.
+        """
+        if not session_first:
+            return self.resolve_sender(mesh.name, sender)
+        return self.member_for_session(mesh, sender) or self.resolve_sender(
+            mesh.name, sender
+        )
+
     # ------------------------------------------------------------------ #
     # messaging
     # ------------------------------------------------------------------ #
@@ -4352,8 +4383,17 @@ class MeshManager:
         ``msg_id`` preserves a guest-generated id (dedupe makes upstream
         retries idempotent); ``sender_machine`` pins which guest the sender
         must belong to when the send arrived over the wire.
+
+        A LOCALLY issued send (``external=False`` with no ``sender_machine``)
+        resolves ``sender`` as a session name first (claunch-k1a10): that is
+        what ``claunch mesh send`` supplies (``$CLAUNCH_SESSION``, see
+        :mod:`claude_launcher.cli_mesh`) and what its contract says the token
+        means. See :meth:`_sender_member` for the rule and why the wire and
+        internal paths keep :meth:`resolve_sender`.
         """
-        member = self.resolve_sender(mesh.name, sender)
+        member = self._sender_member(
+            mesh, sender, session_first=not external and sender_machine is None,
+        )
         if member is None and not external:
             raise MeshError(
                 f"{sender!r} is neither a handle nor a member session in mesh "
@@ -4576,8 +4616,17 @@ class MeshManager:
         Validation that can fail fast happens here against the mirror's
         converged roster; the primary re-validates authoritatively. Only a
         *transport* failure queues — an application rejection surfaces.
+
+        ``sender`` is resolved by :meth:`_sender_member` — session name first
+        for a local send — for the same reason as :meth:`_send_core`
+        (claunch-k1a10). This door has no ``sender_machine``: nothing that
+        arrived over the wire reaches it (a peer's send is sequenced on the
+        authority, through :meth:`peer_send_accept`), so ``external`` is the
+        only carve-out here. The locality judgement that follows
+        (``member.machine != self.machine``) is this door's own and is
+        unchanged — the helper does not decide it.
         """
-        member = self.resolve_sender(mesh.name, sender)
+        member = self._sender_member(mesh, sender, session_first=not external)
         if member is None and not external:
             raise MeshError(
                 f"{sender!r} is neither a handle nor a member session in mesh "

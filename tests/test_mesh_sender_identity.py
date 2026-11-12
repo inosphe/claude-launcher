@@ -1,0 +1,423 @@
+"""Who a send is FROM — the session's own member, not a handle of that name.
+
+claunch-k1a10: ``claunch mesh send`` supplies ``$CLAUNCH_SESSION`` (a
+session NAME, see ``cli_mesh._cmd_send``), and ``_send_core`` resolved it
+through ``resolve_sender``, which tries the token as a HANDLE first. A
+session whose name equals a *different* member's handle was therefore
+recorded — and authorized — as that member, silently: the send succeeds, so
+the sender has no reason to look.
+
+The rule pinned here (option (a) of the issue): a **locally issued** send
+resolves the token as a session name first and falls back to the handle
+reading. Two doors issue one — ``_send_core`` (the authority) and
+``_send_from_mirror`` (a mirror) — and each decides for itself what "local"
+means, because the two differ. ``resolve_sender`` itself is untouched, so
+the wire path (a peer daemon's handle) and the daemon's own
+``POLICY_SENDER`` voice keep the handle-first rule they need.
+
+The axes, each named in its test:
+  * 충돌 재현 — a colliding session name resolves to the session's member
+    (authority door, the public ``send`` path, and the mirror door);
+  * ``--from`` 핸들 유지 — a handle is still resolved as a handle;
+  * 와이어 불변 — a send that arrived over the wire resolves as before;
+  * 미러 와이어 불변 — the mirror door's one carve-out is its own;
+  * 내부 발행 불변 — the policy engine's voice is unchanged.
+
+The collision cannot be built by accident outside a test — it needs one
+daemon whose session name matches another member's handle — so every test
+here constructs it explicitly rather than relying on a live roster.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from claude_launcher.daemon import mesh as mesh_mod
+from claude_launcher.daemon import mesh_policy
+from claude_launcher.daemon.mesh import MeshError
+
+from test_mesh_wire import _Manager, _connect, _member, _mesh, _sent
+
+
+def _colliding_mesh():
+    """A review session named ``sX`` beside a worker whose HANDLE is ``sX``.
+
+    The shape measured on the gds6 daemon (issue comment, s7110-rev): the
+    reviewer's session is ``sX`` and the worker wears ``sX`` as its handle.
+    A third member ``peer`` is the recipient, connected to both.
+    """
+    mgr = _Manager()
+    for session in ("sX", "s-worker", "s-peer"):
+        mgr.add(session)
+    mm, mesh = _mesh(mgr)
+    # the worker: handle 'sX', session 's-worker' — the collision source
+    _member(mesh, "sX", "s-worker", role="worker")
+    # the reviewer: session 'sX', handle 'sX-rev'
+    _member(mesh, "sX-rev", "sX", role="reviewer")
+    _member(mesh, "peer", "s-peer", role="worker")
+    _connect(mesh, "sX-rev", "peer")
+    _connect(mesh, "sX", "peer")
+    return mm, mesh
+
+
+def _from_of(mesh, msg_id):
+    return next(m["from"] for m in mesh.messages if m["id"] == msg_id)
+
+
+# --------------------------------------------------------------------------- #
+# axis 1: 충돌 재현 — the session name wins for a local send
+# --------------------------------------------------------------------------- #
+def test_colliding_local_send_resolves_the_session_not_the_handle(home):
+    """``$CLAUNCH_SESSION = sX`` must be recorded as the reviewer, not the worker.
+
+    Before the fix the recorded ``from`` was ``sX`` — the worker's handle —
+    which is the whole defect: a verdict attributed to a member that did not
+    write it. Assert the member's session AND handle, never the role: a fix
+    that landed on the right role but the wrong member would pass a role
+    assertion (issue comment, s7110-rev).
+    """
+    mm, mesh = _colliding_mesh()
+
+    result = mm._send_core(mesh, "sX", "peer", "verdict: changes requested")
+
+    assert _from_of(mesh, result["id"]) == "sX-rev"
+    sender = mesh.members[result["from"]]
+    assert sender.session == "sX"
+    assert sender.handle == "sX-rev"
+
+
+def test_the_public_send_path_resolves_the_session_too(home):
+    """``mm.send`` — the path ``POST /api/mesh/{mesh}/messages`` takes — too.
+
+    The CLI endpoint calls the public ``send``, not ``_send_core``; a fix made
+    only on the inner function would be right here for the wrong reason, so
+    this runs the outer one.
+    """
+    import asyncio
+
+    mm, mesh = _colliding_mesh()
+
+    async def run():
+        result = await mm.send("m", "sX", "peer", "verdict: approved")
+        await mm.shutdown()
+        return result
+
+    result = asyncio.run(run())
+    assert result["from"] == "sX-rev"
+
+
+def test_a_session_name_that_is_no_handle_still_resolves(home):
+    """The ordinary case: a session name nobody wears as a handle.
+
+    This is the common path (``s7073``, ``s7103``) and the reason the defect
+    stayed invisible — both spellings land on the same member. It must keep
+    working, and it exercises the fallback rather than the new first attempt.
+    """
+    mgr = _Manager()
+    for session in ("s-worker", "s-peer"):
+        mgr.add(session)
+    mm, mesh = _mesh(mgr)
+    _member(mesh, "worker", "s-worker", role="worker")
+    _member(mesh, "peer", "s-peer", role="worker")
+    _connect(mesh, "worker", "peer")
+
+    result = mm._send_core(mesh, "s-worker", "peer", "hello")
+    assert result["from"] == "worker"
+
+
+# --------------------------------------------------------------------------- #
+# axis 1b: the mirror door resolves the session too
+# --------------------------------------------------------------------------- #
+def _mirror_with_collision(tmp_path, *, local="pcB", authority="pcA"):
+    """A mirror daemon (``local``) whose roster holds the collision.
+
+    The worker wears handle ``sX``, the reviewer is session ``sX``; both live
+    on this mirror. ``peer`` is the recipient. The authority is
+    ``authority``, so ``mesh.primary`` is truthy and :meth:`send` takes the
+    mirror door.
+    """
+    mgr = _Manager()
+    for session in ("sX", "s-worker", "s-peer"):
+        mgr.add(session)
+    mm = mesh_mod.MeshManager(mgr, settle=0.01, root=tmp_path / "mesh")
+    mm.machine = local
+    mesh = mm.create("m")
+    mesh.me = local
+    mesh.peers = [authority]
+    mesh.members["sX"] = mesh_mod.Member(
+        "sX", "s-worker", role="worker", wired=False, machine=local,
+    )
+    mesh.members["sX-rev"] = mesh_mod.Member(
+        "sX-rev", "sX", role="reviewer", wired=False, machine=local,
+    )
+    mesh.members["peer"] = mesh_mod.Member(
+        "peer", "s-peer", role="worker", wired=False, machine=local,
+    )
+    _connect(mesh, "sX-rev", "peer")
+    _connect(mesh, "sX", "peer")
+    return mm, mesh
+
+
+def _unreachable_authority(mm):
+    """Make the mirror queue into its outbox instead of calling the peer."""
+    from claude_launcher.daemon.mesh import PeerUnreachable
+
+    async def broken(machine, path, body):
+        raise PeerUnreachable("relay down")
+
+    mm.peer_transport = broken
+    mm.relay_connected = lambda: False
+
+
+def test_a_mirror_side_send_resolves_the_session_not_the_handle(home, tmp_path):
+    """축 「충돌 재현 · 미러 세션 우선」 — the same collision at the mirror door.
+
+    :meth:`MeshManager.send` forwards through :meth:`_send_from_mirror` when
+    this daemon does not hold authority, and that door resolved the token
+    handle-first too. The measured symptom on gds6 was exactly this refusal
+    ("'sX' has no connection to ..."), correct for the worker whose handle
+    the reviewer's session name spelled. The entry must be queued as the
+    reviewer.
+    """
+    import asyncio
+
+    mm, mesh = _mirror_with_collision(tmp_path)
+    _unreachable_authority(mm)
+
+    async def run():
+        return await mm._send_from_mirror(
+            mesh, "sX", "peer", "verdict: changes requested",
+            external=False, type="say", reply_to=None, sections=None,
+        )
+
+    result = asyncio.run(run())
+
+    assert result["queued"] is True
+    assert mesh.outbox[-1]["from"] == "sX-rev"
+    assert mesh.members[mesh.outbox[-1]["from"]].session == "sX"
+
+
+def test_a_mirror_side_send_public_path_resolves_the_session(home, tmp_path):
+    """The outer :meth:`send` on a mirror, not only the inner door."""
+    import asyncio
+
+    mm, mesh = _mirror_with_collision(tmp_path)
+    _unreachable_authority(mm)
+
+    async def run():
+        return await mm.send("m", "sX", "peer", "verdict: approved")
+
+    result = asyncio.run(run())
+    assert result.get("from", mesh.outbox[-1]["from"]) == "sX-rev"
+
+
+def test_a_mirror_side_external_send_is_not_a_session_lookup(home, tmp_path):
+    """축 「미러 와이어 불변」 — the mirror door's own carve-out.
+
+    ``external`` is the only thing this door may carve out: nothing that
+    arrived over the wire reaches it (a peer's send is sequenced on the
+    authority through :meth:`peer_send_accept`), so the token under
+    ``external=True`` is an operator/policy voice and is resolved by
+    :meth:`resolve_sender` exactly as before — even when a session is named
+    exactly that.
+
+    The assertion is EQUALITY with ``resolve_sender``, not a fixed string.
+    That matters here: ``resolve_sender`` itself falls back to a session
+    name, so with a member whose session is ``policy`` it answers that
+    member, and a hardcoded ``"policy"`` would be asserting the wrong thing
+    about a function this change must not touch. A leak of the session-first
+    branch into this path would show up as a mismatch only if the two rules
+    can disagree — and they do not, because both end up at the same member
+    here. So the pin is on WHICH rule was used, via the helper's contract,
+    and the next test supplies a case where the two rules disagree.
+    """
+    import asyncio
+
+    mm, mesh = _mirror_with_collision(tmp_path)
+    _unreachable_authority(mm)
+    # a session named exactly the policy sender's token, and NO handle by it
+    mesh.members["engine"] = mesh_mod.Member(
+        "engine", "policy", role="worker", wired=False, machine="pcB",
+    )
+
+    async def run():
+        return await mm._send_from_mirror(
+            mesh, "policy", "peer", "a policy notice",
+            external=True, type="fyi", reply_to=None, sections=None,
+        )
+
+    asyncio.run(run())
+    expected = mm.resolve_sender(mesh.name, "policy")
+    assert mesh.outbox[-1]["from"] == (
+        expected.handle if expected is not None else "policy"
+    )
+    assert mesh.outbox[-1]["from"] == "engine"
+
+
+def test_a_mirror_side_external_send_prefers_the_handle_over_a_session(home, tmp_path):
+    """축 「미러 와이어 불변」 — where the two rules disagree, the wire rule wins.
+
+    ``sX`` is BOTH the worker's handle and the reviewer's session name. Under
+    ``external=True`` the handle reading must win (as it does on the
+    authority), so the mirror door's carve-out is doing real work rather than
+    merely agreeing with the other branch by coincidence. Without the
+    carve-out the entry would be queued from ``sX-rev``.
+    """
+    import asyncio
+
+    mm, mesh = _mirror_with_collision(tmp_path)
+    _unreachable_authority(mm)
+
+    async def run():
+        return await mm._send_from_mirror(
+            mesh, "sX", "peer", "an operator says this",
+            external=True, type="fyi", reply_to=None, sections=None,
+        )
+
+    asyncio.run(run())
+    assert mesh.outbox[-1]["from"] == "sX"
+    assert mesh.members[mesh.outbox[-1]["from"]].session == "s-worker"
+
+
+# --------------------------------------------------------------------------- #
+# axis 2: --from 핸들 유지 — a handle is still a handle
+# --------------------------------------------------------------------------- #
+def test_from_handle_still_resolves_to_that_handle(home):
+    """``--from <handle>`` keeps a documented capability of ``send``.
+
+    It must stay after the fix — removing it to make the collision test pass
+    would break callers that deliberately declare their identity
+    (``mesh.py`` send docstring: "a member handle or a local session name").
+    """
+    mm, mesh = _colliding_mesh()
+
+    # 'sX-rev' is a handle and no session is named that
+    result = mm._send_core(mesh, "sX-rev", "peer", "from my handle")
+    assert result["from"] == "sX-rev"
+
+    # a handle that also spells another member's session name is no longer
+    # reachable by that spelling from a local send — the session reading wins
+    # (axis 1). The handle is still reachable for a session whose name it is
+    # not, which the next test pins.
+    result = mm._send_core(mesh, "sX", "peer", "the session spelling")
+    assert result["from"] == "sX-rev"
+
+
+def test_the_handle_reading_is_reached_when_no_session_wears_the_token(home):
+    """A handle whose string is nobody's session name resolves as a handle."""
+    mgr = _Manager()
+    for session in ("s1", "s2"):
+        mgr.add(session)
+    mm, mesh = _mesh(mgr)
+    _member(mesh, "alpha", "s1", role="worker")
+    _member(mesh, "beta", "s2", role="worker")
+    _connect(mesh, "alpha", "beta")
+
+    result = mm._send_core(mesh, "alpha", "beta", "handle spelling")
+    assert result["from"] == "alpha"
+
+
+# --------------------------------------------------------------------------- #
+# axis 3: 와이어 불변 — a send that arrived over the wire
+# --------------------------------------------------------------------------- #
+def test_a_peer_forwarded_send_still_resolves_handle_first(home):
+    """``sender_machine`` pins a peer send to that peer's member of that handle.
+
+    If the session-first rule leaked onto the wire, the token ``sX`` would
+    resolve to the local reviewer (machine "") and the sender_machine check
+    would refuse the message — or worse, admit it as the wrong member. The
+    wire carries the peer daemon's handle, which is exactly why that path
+    keeps ``resolve_sender``.
+    """
+    mgr = _Manager()
+    for session in ("sX", "s-remote", "s-peer"):
+        mgr.add(session)
+    mm, mesh = _mesh(mgr)
+    # the remote worker: handle 'sX' on pcB
+    _member(mesh, "sX", "s-remote", role="worker", machine="pcB")
+    # a local session that happens to bear the same string
+    _member(mesh, "reviewer", "sX", role="reviewer")
+    _member(mesh, "peer", "s-peer", role="worker")
+    _connect(mesh, "sX", "peer")
+
+    result = mm._send_core(
+        mesh, "sX", "peer", "forwarded by pcB", sender_machine="pcB",
+    )
+
+    assert result["from"] == "sX"
+    assert mesh.members[result["from"]].machine == "pcB"
+
+
+def test_an_external_send_is_not_read_as_a_session_name(home):
+    """``external=True`` is the operator/policy voice, never a session lookup.
+
+    A non-member sender keeps its token verbatim; this is the same branch the
+    ``sender_machine`` test above takes.
+    """
+    mgr = _Manager()
+    mgr.add("s-peer")
+    mm, mesh = _mesh(mgr)
+    _member(mesh, "peer", "s-peer", role="worker")
+    _connect(mesh, "operator", "peer")  # unknown handle: connected to all
+
+    result = mm._send_core(mesh, "operator", "peer", "a person typed this", external=True)
+    assert result["from"] == "operator"
+
+
+# --------------------------------------------------------------------------- #
+# axis 4: 내부 발행 불변 — the policy engine's voice
+# --------------------------------------------------------------------------- #
+def test_the_policy_sender_keeps_resolve_sender(home):
+    """축 「내부 발행 불변」 — the daemon's voice resolves as ``resolve_sender`` does.
+
+    ``mesh_policy`` and the stall/stranded notices call ``_send_core`` with
+    ``external=True``. That carve-out is what keeps the fix off the internal
+    path: the assertion is EQUALITY with the untouched function, not a
+    constant, so a later change that let the session-first rule reach the
+    policy voice goes red here even if its own expected value moved.
+
+    The roster is built so the two rules DISAGREE — a member wears ``policy``
+    as its HANDLE while a different session is named ``policy``. Equality
+    with ``resolve_sender`` is only evidence when the alternative answer
+    differs; with a session-only roster both rules land on the same member
+    and the assertion would pass whichever rule ran.
+    """
+    mgr = _Manager()
+    for session in ("policy", "s-engine", "s-peer"):
+        mgr.add(session)
+    mm, mesh = _mesh(mgr)
+    # handle 'policy' -> session 's-engine'; session 'policy' -> handle 'engine'
+    _member(mesh, "policy", "s-engine", role="worker")
+    _member(mesh, "engine", "policy", role="worker")
+    _member(mesh, "peer", "s-peer", role="leader")
+    _connect(mesh, "policy", "peer")
+    _connect(mesh, "engine", "peer")
+
+    result = mm._send_core(
+        mesh, mesh_policy.POLICY_SENDER, ["peer"], "stall warning",
+        external=True, type="fyi",
+    )
+
+    expected = mm.resolve_sender(mesh.name, mesh_policy.POLICY_SENDER)
+    assert expected is not None and expected.handle == "policy"
+    assert result["from"] == "policy"
+    assert mesh.members[result["from"]].session == "s-engine"
+    # the session-first reading, which the fix must NOT apply here
+    assert mm.member_for_session(mesh, mesh_policy.POLICY_SENDER).handle == "engine"
+
+
+def test_the_policy_voice_is_no_member_when_nobody_wears_the_name(home):
+    """The ordinary case: ``policy`` is not a handle and not a session name."""
+    mgr = _Manager()
+    for session in ("s-peer", "s-lead"):
+        mgr.add(session)
+    mm, mesh = _mesh(mgr)
+    _member(mesh, "peer", "s-peer", role="worker")
+    _member(mesh, "lead", "s-lead", role="leader")
+    _connect(mesh, "lead", "peer")
+
+    result = mm._send_core(
+        mesh, mesh_policy.POLICY_SENDER, ["peer"], "stall warning",
+        external=True, type="fyi",
+    )
+    assert result["from"] == "policy"
