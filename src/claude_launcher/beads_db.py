@@ -75,6 +75,15 @@ SUFFIX = ".db"
 #: Where the overrides live in ``~/.claude-launcher/.claunch.yaml``.
 SECTION = "beads"
 BOARDS_KEY = "boards"
+#: board -> the relay machine that hosts it, under the same section.
+#:
+#: A board is either LOCAL (this daemon runs ``br`` against it) or REMOTE (a
+#: linked daemon hosts it and this one reaches it through ``/peer/beads``).
+#: The registry above says WHERE a board's database is; this one says WHOSE
+#: it is, and it is the only thing that turns a board remote — a board with
+#: no entry here is local, because that is what every board was before this
+#: setting existed (claunch-mfovj).
+REMOTE_KEY = "remote"
 
 
 class BoardPathError(Exception):
@@ -151,6 +160,75 @@ def all_configured(doc: Optional[dict] = None) -> Dict[str, str]:
 def configured(name: str, doc: Optional[dict] = None) -> Optional[str]:
     """The database explicitly set for board ``name``, or ``None``."""
     return _section(doc).get(str(name or "").strip()) or None
+
+
+def _remote_section(doc: Optional[dict] = None) -> Dict[str, str]:
+    doc = store.load() if doc is None else doc
+    block = doc.get(SECTION)
+    if not isinstance(block, dict):
+        return {}
+    rows = block.get(REMOTE_KEY)
+    if not isinstance(rows, dict):
+        return {}
+    return {
+        str(k): str(v)
+        for k, v in rows.items()
+        if isinstance(v, str) and v.strip()
+    }
+
+
+def all_remote(doc: Optional[dict] = None) -> Dict[str, str]:
+    """Every board this daemon reaches through a peer, board name -> machine."""
+    return dict(_remote_section(doc))
+
+
+def remote_host(name: str, doc: Optional[dict] = None) -> Optional[str]:
+    """The relay machine hosting board ``name``, or ``None`` when it is local.
+
+    ``None`` is the default and means LOCAL: a board with no entry in this
+    registry is one this daemon runs ``br`` against, which is every board
+    that existed before remote access did. An entry naming a machine is what
+    makes a board remote — the machine is a relay backend name, the same one
+    ``claunch mesh`` and ``/peer/*`` address.
+    """
+    return _remote_section(doc).get(str(name or "").strip()) or None
+
+
+def set_remote(name: str, machine: str) -> str:
+    """Declare board ``name`` as hosted by ``machine``; returns the machine.
+
+    An empty ``machine`` drops the entry, which makes the board local again —
+    the same shape :func:`clear_db` has for the database override.
+    """
+    board = str(name or "").strip()
+    if not board:
+        raise BoardPathError("a board needs a name")
+    host = str(machine or "").strip()
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get(SECTION)
+        if not isinstance(block, dict):
+            if not host:
+                return
+            block = {}
+            doc[SECTION] = block
+        rows = block.get(REMOTE_KEY)
+        if not isinstance(rows, dict):
+            if not host:
+                return
+            rows = {}
+            block[REMOTE_KEY] = rows
+        if host:
+            rows[board] = host
+        else:
+            rows.pop(board, None)
+            if not rows:
+                block.pop(REMOTE_KEY, None)
+        if not block:
+            doc.pop(SECTION, None)
+
+    store.update(_mutate)
+    return host
 
 
 def check_path(raw: str) -> str:

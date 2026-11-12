@@ -6694,6 +6694,59 @@ class MeshManager:
         """One authenticated request from this peer up to the authority."""
         return await self._peer_call(mesh, mesh.authority, path, body)
 
+    def _mesh_linking(self, machine: str) -> Mesh:
+        """The one local mesh holding a link to ``machine``.
+
+        The outbound counterpart of :meth:`_inbound`: a call whose target is
+        a MACHINE rather than a member has no handle to resolve first, so the
+        link table is what says which mesh's token to present. Two meshes
+        linking the same machine is ambiguous — they would present different
+        tokens to the same daemon — so it is refused rather than guessed.
+        """
+        linked = [m for m in self._meshes.values() if machine in m.links]
+        if not linked:
+            raise MeshError(
+                f"no relay link to {machine!r} — this daemon holds no mesh "
+                f"edge to that machine"
+            )
+        if len(linked) > 1:
+            raise MeshError(
+                f"{len(linked)} meshes link {machine!r} "
+                f"({', '.join(sorted(m.name for m in linked))}) — say which"
+            )
+        return linked[0]
+
+    async def peer_http_json(self, machine: str, path: str, body: dict) -> dict:
+        """One peer JSON call addressed to a MACHINE, not to a member.
+
+        ``/peer/beads/<board>`` is a board call: the caller knows which host
+        owns the board and nothing about who is on it, so there is no member
+        to resolve and :meth:`_peer_call`'s mesh-first shape does not fit.
+        Everything after the mesh is chosen is the same: the token is that
+        edge's ``token_out`` and the answer is parsed JSON.
+
+        A machine whose name more than one relay carries is REFUSED here
+        rather than called (claunch-mfovj contract (다)): ``peer_list`` pins
+        the route to whichever relay answered first, so a board call against
+        that name would sometimes cross relay A and sometimes not, and the
+        failure would read as "the link is up but the board 404s" with no
+        visible cause. Messages tolerate a retry across relays; a board read
+        has no way to tell a retry from a board that genuinely has no route.
+        """
+        dupes = getattr(self.peer_lister, "duplicate_peers", None)
+        if dupes is not None:
+            names = dupes()
+            if machine in names:
+                raise MeshError(
+                    f"{machine!r} is registered on "
+                    f"{len(names[machine])} relays "
+                    f"({', '.join(names[machine])}) — a board relay needs one "
+                    f"name on exactly one relay, because which relay answers "
+                    f"first decides the route"
+                )
+        mesh = self._mesh_linking(machine)
+        return await self._peer_call(mesh, machine, path, body)
+
     def invite(self, name: str) -> dict:
         """Mint a pre-approval invite ticket (primary-only).
 
@@ -8438,6 +8491,41 @@ class MeshManager:
                 f"{holder!r} is not a member from daemon {machine!r}"
             )
         return self._lease_apply(mesh, op, key, holder, ttl, note)
+
+    async def peer_beads_accept(
+        self, name: str, machine: str, token: str, board: str, op: str,
+        payload: Optional[dict] = None,
+    ) -> dict:
+        """A peer reads ONE of this daemon's boards, named by board name.
+
+        Authentication is the same two checks every ``/peer/ops/*`` call
+        makes: ``_inbound`` picks the mesh by the link the token names, and
+        ``_check_link_token`` refuses a token that is not this edge's. It is
+        deliberately NOT the ``/peer/sessions`` pattern (``api.py``'s
+        ``h_peer_sessions`` has no body check, no link token and no
+        membership check, so any backend registered on a shared relay could
+        call it); the relay below holds ``bd serve``'s own bearer token, so
+        this check is what stops that token from being the only gate.
+
+        The SCOPE is the board name, not a session. ``_peer_ops_session`` is
+        not reused here: it is a session-cwd sandbox, and a board lives
+        outside the session directories (``data/workspaces/<name>/.beads``)
+        and outlives every session's mesh membership. ``beads_db.configured``
+        is the axis that already exists for it, and an unknown name is a 400
+        rather than a fallback to the daemon's own board.
+        """
+        from . import beads_relay
+
+        mesh = self._inbound(name, machine, token)
+        self._check_link_token(mesh, machine, token)
+        try:
+            route = beads_relay.route_for(board)
+        except beads_relay.BoardRouteUnknown as exc:
+            raise MeshError(str(exc)) from None
+        try:
+            return await beads_relay.call(route, op, payload)
+        except beads_relay.RelayError as exc:
+            raise MeshError(str(exc)) from None
 
     # -- remote-shadow sessions (daemon/shadow.py) ---------------------- #
     # Another daemon's operator may LOOK at this daemon's mesh members: a

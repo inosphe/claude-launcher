@@ -1,0 +1,876 @@
+"""The board relay and its remote backend (claunch-mfovj, claunch-6hhbz step 3).
+
+A daemon on another machine reaches this one's board through
+``/peer/beads/<board>``. Three things decide what such a call may touch, and
+each is measured apart from the others here:
+
+- the LINK (``_inbound`` + ``_check_link_token``, the ``/peer/ops/file``
+  precedent -- NOT ``/peer/sessions``, which has no check at all);
+- the BOARD (a name from ``beads.boards``, never a path, never a session);
+- the OPERATION (a whitelist that refuses the call policy's entries in front
+  of the request, so bd serve's own bearer token is never the only gate).
+
+Every test here states the refusal AND that no request was composed. A test
+that only asserted "an error was raised" would pass with the whole check
+deleted, because a peer call to a dead port raises anyway.
+"""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+
+import pytest
+
+from claude_launcher import beads_db, cli_beads
+from claude_launcher.daemon import beads as beads_mod
+from claude_launcher.daemon import beads_relay, mesh as mesh_mod
+
+
+# --------------------------------------------------------------------------- #
+# a fake bd serve: real HTTP, so Host/Bearer/actor are actually on the wire
+# --------------------------------------------------------------------------- #
+class _BDHandler(BaseHTTPRequestHandler):
+    """Answers like ``bd serve`` for the routes these tests exercise."""
+
+    #: Set by :class:`FakeBDServe` before the server starts.
+    server_version = "bd-fake"
+    seen: list = []
+
+    def log_message(self, *args):  # silence the test log
+        pass
+
+    def _record(self, body: bytes) -> None:
+        _BDHandler.seen.append(
+            {
+                "method": self.command,
+                "path": self.path,
+                "host": self.headers.get("Host"),
+                "authorization": self.headers.get("Authorization"),
+                "body": json.loads(body.decode()) if body else None,
+            }
+        )
+
+    def _answer(self, code: int, doc: dict, *, raw: bytes = None) -> None:
+        if raw is None:
+            raw = json.dumps(doc).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        self._record(b"")
+        self._dispatch()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        self._record(self.rfile.read(length) if length else b"")
+        self._dispatch()
+
+    def _dispatch(self):
+        # The DNS-rebinding check, reproduced: bd only answers loopback
+        # spellings and the address it bound. A relay bridge passes the
+        # caller's Host through, and a machine name is a 400 here.
+        host = str(self.headers.get("Host") or "")
+        if not host.startswith(("127.0.0.1", "localhost", "[::1]")):
+            self._answer(400, {"detail": "Host header is not one this "
+                                         "server answers to"})
+            return
+        if self.headers.get("Authorization") != "Bearer secret-token":
+            self._answer(401, {"detail": "authentication required"})
+            return
+        if self.path.startswith("/v0/beads/ready"):
+            self._answer(200, {"has_more": False, "items": []})
+            return
+        if self.path.startswith("/v0/beads/context"):
+            self._answer(200, {"capabilities": ["issues.list", "issues.sweep"]})
+            return
+        if self.command == "POST" and self.path.startswith("/v0/beads/issues"):
+            self._answer(200, {"id": "x-new", "title": "t"})
+            return
+        if self.path.startswith("/v0/beads/issues"):
+            self._answer(200, {"has_more": False,
+                               "items": [{"id": "x-1", "title": "one"}]})
+            return
+        self._answer(404, {"detail": "no such route on this server"})
+
+
+class FakeBDServe:
+    """A real loopback HTTP server standing in for ``bd serve``."""
+
+    def __init__(self) -> None:
+        _BDHandler.seen = []
+        self.httpd = HTTPServer(("127.0.0.1", 0), _BDHandler)
+        self.port = self.httpd.server_address[1]
+        self.thread = Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self) -> "FakeBDServe":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    @property
+    def addr(self) -> str:
+        return f"127.0.0.1:{self.port}"
+
+    @property
+    def seen(self) -> list:
+        return _BDHandler.seen
+
+
+@pytest.fixture()
+def bd(monkeypatch, tmp_path):
+    """A fake ``bd serve`` wired to a board registered in the settings."""
+    token = tmp_path / "token.txt"
+    token.write_text("secret-token\n", encoding="utf-8")
+    dbdir = tmp_path / "ws" / ".beads"
+    dbdir.mkdir(parents=True)
+    (dbdir / "beads.db").write_bytes(b"")
+    monkeypatch.setattr(beads_db, "configured",
+                        lambda name, doc=None: str(dbdir / "beads.db")
+                        if name == "shelter-zero" else None)
+    monkeypatch.setattr(
+        beads_db, "all_configured",
+        lambda doc=None: {"shelter-zero": str(dbdir / "beads.db")},
+    )
+    with FakeBDServe() as serve:
+        monkeypatch.setenv(beads_relay.ADDR_ENV, serve.addr)
+        monkeypatch.setenv(beads_relay.TOKEN_ENV, str(token))
+        yield serve
+
+
+def _route() -> beads_relay.BoardRoute:
+    return beads_relay.route_for("shelter-zero")
+
+
+# --------------------------------------------------------------------------- #
+# contract (다) the six lines, one test each
+# --------------------------------------------------------------------------- #
+def test_host_is_a_loopback_spelling_bd_answers(bd):
+    """Line 1: the relay says a Host bd knows.
+
+    The relay bridge forwards the caller's Host unchanged and bd answers only
+    loopback spellings and its bind address, so a machine name is a 400 on
+    every request. This measures the header that actually went on the wire.
+    """
+    route = _route()
+    assert route.request("ready", {"limit": 1}) == {"has_more": False, "items": []}
+    assert bd.seen, "no request reached bd"
+    assert bd.seen[-1]["host"] == f"127.0.0.1:{bd.port}"
+
+
+def test_a_machine_name_host_is_refused_by_bd(bd, monkeypatch):
+    """The regression this guards: prove bd WOULD 400 the forwarded name.
+
+    Without this, the loopback Host above could be satisfied by accident and
+    nothing would show that saying the machine name is the broken choice.
+    """
+    route = _route()
+    # Point the request at the host a bridge would forward, by lying about
+    # the address bd answers to: the same URL, an unacceptable Host.
+    original = beads_relay.LOOPBACK_HOST
+    monkeypatch.setattr(beads_relay, "LOOPBACK_HOST", "yusanghyun-D09")
+    with pytest.raises(beads_relay.RelayError) as caught:
+        route.request("ready", {"limit": 1})
+    assert caught.value.reason == "refused"
+    assert "Host header is not one this server answers to" in str(caught.value)
+    monkeypatch.setattr(beads_relay, "LOOPBACK_HOST", original)
+
+
+def test_every_write_carries_an_actor(bd):
+    """Line 2: bd's HTTP surface requires ``actor`` on a write.
+
+    The CLI fills it from git config; HTTP does not fill it at all. Measured
+    on the wire, because a body assembled with the key missing is exactly the
+    shape bd answers 400 to.
+
+    The write itself is carried by the relay's table rather than by a
+    ``RemoteBackend`` argv mapping (that is step 4), so this adds the route
+    to the table on the test's own copy and checks the body that reaches bd.
+    """
+    route = _route()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(beads_relay, "OPERATIONS",
+                   {**beads_relay.OPERATIONS,
+                    "create": ("POST", "/v0/beads/issues")})
+        body = route.request("create", {"title": "t", "actor": "s7227"})
+    assert body is not None
+    assert bd.seen[-1]["method"] == "POST"
+    assert bd.seen[-1]["body"]["actor"] == "s7227"
+
+
+def test_the_bearer_token_is_sent_and_is_not_the_relay_token(bd):
+    """Line 3: ``Authorization: Bearer`` from the token FILE, per call.
+
+    A separate secret from the relay backend token: that one registers a
+    backend, this one authorizes a tracker operation. Read per call so bd's
+    own rotation (it re-reads the file) is followed instead of outrun.
+    """
+    route = _route()
+    route.request("ready", {"limit": 1})
+    assert bd.seen[-1]["authorization"] == "Bearer secret-token"
+
+
+def test_readiness_uses_the_real_query_not_healthz(bd):
+    """Line 4: readiness is ``/v0/beads/ready?limit=1``.
+
+    ``/healthz`` is liveness only -- it answers from the process and never
+    touches the database, so it stays green while the board is unreachable.
+    """
+    route = _route()
+    assert route.ready() is True
+    assert bd.seen[-1]["path"].startswith("/v0/beads/ready")
+    assert "limit=1" in bd.seen[-1]["path"]
+
+
+def test_sweep_is_refused_before_a_request_is_composed(bd, monkeypatch):
+    """Line 5: the call policy's entries never reach bd.
+
+    The pool of refused operations is :data:`cli_beads.BOARD_CALL_POLICY`, and
+    the relay reads it -- one policy, not a second list that can drift.
+
+    ``sweep`` is registered in the relay's operation table for this test, so
+    the ONLY thing that can refuse it is the policy check. Without that, the
+    refusal would come from the table not carrying the name, and deleting the
+    policy check would leave this green -- a test passing for the wrong
+    reason (measured: it did exactly that before this line was added).
+    """
+    route = _route()
+    monkeypatch.setattr(
+        beads_relay, "OPERATIONS",
+        {**beads_relay.OPERATIONS, "issues.sweep": ("POST", "/v0/beads/issues:sweep")},
+    )
+    with pytest.raises(beads_relay.RelayError) as caught:
+        route.request("issues.sweep", {"actor": "s7227"})
+    assert caught.value.reason == "refused"
+    assert bd.seen == [], "a refused operation still reached the tracker"
+
+
+def test_the_loopback_bound_assumption_is_the_default(monkeypatch):
+    """Line 6: the default address is loopback, not a routable interface.
+
+    ``bd serve`` has no TLS; the relay terminates wss outside and this hop
+    must not leave the machine. A non-loopback default would put plaintext
+    issue bodies on the network.
+    """
+    monkeypatch.delenv(beads_relay.ADDR_ENV, raising=False)
+    host, port = beads_relay.serve_addr()
+    assert host == "127.0.0.1"
+    assert isinstance(port, int) and port > 0
+
+
+# --------------------------------------------------------------------------- #
+# contract (나) board scope: a name from the registry, never a session
+# --------------------------------------------------------------------------- #
+def test_an_unregistered_board_name_is_refused(monkeypatch):
+    """An unknown name is a 400-shaped refusal, not a fallback to our own board."""
+    monkeypatch.setattr(beads_db, "configured", lambda n, doc=None: None)
+    monkeypatch.setattr(beads_db, "all_configured", lambda doc=None: {})
+    with pytest.raises(beads_relay.BoardRouteUnknown) as caught:
+        beads_relay.route_for("no-such-board")
+    assert caught.value.reason == "unknown_board"
+    assert "no-such-board" in str(caught.value)
+
+
+def test_the_board_route_is_read_per_call_not_cached(bd, monkeypatch):
+    """The registry is a setting the operator edits while the daemon runs.
+
+    A cached route would keep serving a board that was pointed elsewhere, and
+    the failure would look like a board that silently went stale.
+    """
+    route = _route()
+    assert route.db.endswith("beads.db")
+    moved = "other.db"
+    monkeypatch.setattr(beads_db, "configured",
+                        lambda n, doc=None: str(Path("/x") / moved))
+    assert beads_relay.route_for("shelter-zero").db == str(Path("/x") / moved)
+
+
+def test_board_scope_does_not_depend_on_mesh_membership(bd):
+    """The same board is the same board whatever mesh the caller is on.
+
+    ``_peer_ops_session`` is a session-cwd sandbox keyed on membership; a
+    board exists whether or not its reader shares a mesh with its owner, so
+    the route resolves from the registry alone.
+    """
+    assert beads_relay.route_for("shelter-zero").board == "shelter-zero"
+    assert beads_relay.route_for("shelter-zero").db.endswith("beads.db")
+
+
+# --------------------------------------------------------------------------- #
+# contract (가) link token + membership, the /peer/ops/file precedent
+# --------------------------------------------------------------------------- #
+class _FakeMesh:
+    def __init__(self, name="gds6", links=None, wire_name=None):
+        self.name = name
+        self.wire_name = wire_name or name
+        self.links = links or {}
+        self.members = {}
+        self.primary = False
+        self.origin = ""
+
+
+def _manager(mesh):
+    manager = mesh_mod.MeshManager.__new__(mesh_mod.MeshManager)
+    manager._meshes = {mesh.name: mesh}
+    manager.peer_transport = None
+    return manager
+
+
+def test_a_missing_link_token_is_refused_and_no_request_is_made(bd, monkeypatch):
+    """No token at all: the handler refuses before the relay runs.
+
+    The caller here is a peer with no link; if this passed, the same relay
+    would be open to every backend on a shared relay -- which is what
+    ``/peer/sessions`` does and what this route must not copy.
+    """
+    mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
+                                               "token_out": "out"}})
+    manager = _manager(mesh)
+    calls = []
+
+    async def accept():
+        return await manager.peer_beads_accept(
+            "gds6", "yusanghyun-D09", "", "shelter-zero", "ready",
+            {"limit": 1},
+        )
+
+    with pytest.raises(mesh_mod.MeshError):
+        import asyncio
+        asyncio.run(accept())
+    assert bd.seen == [], "an unauthenticated call reached the tracker"
+
+
+def test_a_wrong_link_token_is_refused(bd):
+    """A token that is not this edge's is refused, with bd untouched."""
+    mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
+                                               "token_out": "out"}})
+    manager = _manager(mesh)
+
+    async def accept():
+        return await manager.peer_beads_accept(
+            "gds6", "yusanghyun-D09", "wrong", "shelter-zero", "ready",
+            {"limit": 1},
+        )
+
+    with pytest.raises(mesh_mod.MeshError) as caught:
+        import asyncio
+        asyncio.run(accept())
+    assert "bad mesh peer token" in str(caught.value)
+    assert bd.seen == []
+
+
+def test_the_right_token_admits_the_call(bd):
+    """The control: same everything, only the token differs.
+
+    Without this, the two refusals above would pass with the check deleted
+    and every call refused for some unrelated reason.
+    """
+    mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
+                                               "token_out": "out"}})
+    manager = _manager(mesh)
+
+    async def accept():
+        return await manager.peer_beads_accept(
+            "gds6", "yusanghyun-D09", "right", "shelter-zero", "ready",
+            {"limit": 1},
+        )
+
+    import asyncio
+    assert asyncio.run(accept()) == {"has_more": False, "items": []}
+    assert bd.seen, "the admitted call never reached bd"
+
+
+# --------------------------------------------------------------------------- #
+# contract (마) five failure reasons, kept apart
+# --------------------------------------------------------------------------- #
+def test_the_five_reasons_do_not_collapse_into_one_false():
+    """``available()`` is a bool; the REASON is what an operator acts on.
+
+    "br is not installed", "no link", "no board route", "not ready" and
+    "unauthorized" are five different fixes. Folding them into one ``False``
+    -- which is what a bare bool does -- is what leaves a vanished remote
+    board with no cause in the view.
+    """
+    local = beads_relay.reason_text("local_missing")
+    assert local.startswith("local: ")
+    for reason in ("no_link", "no_route", "not_ready", "unauthorized"):
+        line = beads_relay.reason_text(reason, machine="m", board="b")
+        assert line.startswith("remote: "), reason
+    assert len({
+        beads_relay.reason_text("local_missing"),
+        beads_relay.reason_text("no_link", machine="m"),
+        beads_relay.reason_text("no_route", machine="m"),
+        beads_relay.reason_text("not_ready", machine="m"),
+        beads_relay.reason_text("unauthorized", machine="m"),
+    }) == 5
+
+
+def test_a_404_from_bd_is_a_no_route_failure(bd, monkeypatch):
+    """A board host with no such route is its own reason, not "not ready"."""
+    route = _route()
+    monkeypatch.setattr(beads_relay, "OPERATIONS",
+                        {**beads_relay.OPERATIONS,
+                         "missing": ("GET", "/v0/beads/no-such-thing")})
+    with pytest.raises(beads_relay.RelayError) as caught:
+        route.request("missing", {})
+    assert caught.value.reason == "no_route"
+
+
+def test_a_401_from_bd_is_unauthorized(bd, monkeypatch):
+    """A missing/unreadable token file is ``unauthorized``, not unreachable."""
+    route = _route()
+    monkeypatch.setenv(beads_relay.TOKEN_ENV, "/nonexistent/token-file")
+    with pytest.raises(beads_relay.RelayError) as caught:
+        route.request("ready", {"limit": 1})
+    assert caught.value.reason == "unauthorized"
+
+
+def test_an_unreachable_port_is_its_own_reason(monkeypatch, tmp_path):
+    """Nothing listening is "unreachable", which sends an operator to the
+    host, not to its configuration."""
+    monkeypatch.setenv(beads_relay.ADDR_ENV, "127.0.0.1:9")  # discard port
+    monkeypatch.delenv(beads_relay.TOKEN_ENV, raising=False)
+    route = beads_relay.BoardRoute(board="b", db=str(tmp_path / "x.db"))
+    with pytest.raises(beads_relay.RelayError) as caught:
+        route.request("ready", {"limit": 1})
+    assert caught.value.reason == "unreachable"
+
+
+# --------------------------------------------------------------------------- #
+# the RemoteBackend: what it carries, and what it refuses instead of faking
+# --------------------------------------------------------------------------- #
+class FakeLink:
+    """Records what the backend asked the link for."""
+
+    def __init__(self, answer=None, raises=None):
+        self.calls = []
+        self.answer = answer or {"has_more": False, "items": []}
+        self.raises = raises
+
+    async def __call__(self, machine, path, body):
+        self.calls.append((machine, path, body))
+        if self.raises is not None:
+            raise self.raises
+        return self.answer
+
+
+def test_the_backend_declares_remote_transport():
+    """A backend that does not say which side it is on is refused by Board;
+    and ``remote`` is what makes config writes refuse."""
+    backend = beads_mod.RemoteBackend("host", "board")
+    assert backend.transport == "remote"
+
+
+def test_an_unmapped_argv_is_refused_not_answered_empty():
+    """The whole point: an empty board and a failed call must not look alike.
+
+    ``Board.issues`` caches whatever it gets, so an empty answer for an
+    unmappable command would paint a board with nothing on it -- the exact
+    failure this epic exists to remove.
+    """
+    backend = beads_mod.RemoteBackend("host", "board")
+    with pytest.raises(beads_mod.RemoteUnsupported) as caught:
+        backend._operation(["br", "--db", "/x/beads.db", "close", "x-1"])
+    assert "step 4" in str(caught.value)
+    assert "claunch-6hhbz" in str(caught.value)
+
+
+def test_list_is_mapped_onto_bds_query_vocabulary():
+    """``sort=updated_at`` has no bd equivalent, so it is DROPPED, not guessed.
+
+    Substituting ``priority`` would assert an ordering nobody asked for. The
+    rest of the query still maps, so the page comes back -- in bd's default
+    order, which is an approximation step 4 closes.
+    """
+    backend = beads_mod.RemoteBackend("host", "board")
+    op, payload = backend._operation(
+        ["br", "--db", "/x/beads.db", "list", "--all", "--limit", "5",
+         "--sort", "updated_at", "--status", "open"]
+    )
+    assert op == "list"
+    assert payload["all"] is True
+    assert payload["limit"] == 5
+    assert "sort" not in payload, "an unmappable sort must not be substituted"
+    assert payload["status"] == "open"
+
+
+def test_a_sort_name_bd_knows_is_carried():
+    """The control: a mappable sort still travels."""
+    backend = beads_mod.RemoteBackend("host", "board")
+    _, payload = backend._operation(["br", "list", "--sort", "created_at"])
+    assert payload["sort"] == "created"
+
+
+def test_show_is_mapped_to_a_single_issue_get():
+    backend = beads_mod.RemoteBackend("host", "board")
+    assert backend._operation(["br", "show", "x-1"]) == ("get", {"id": "x-1"})
+
+
+def test_a_run_carries_the_board_in_the_path_and_returns_json_text():
+    """The reply is JSON text so ``Board.br``'s parsing is unchanged."""
+    link = FakeLink(answer={"items": [{"id": "x-1"}]})
+    backend = beads_mod.RemoteBackend("host", "board", transport=link)
+
+    import asyncio
+    code, out, err = asyncio.run(backend.run(["br", "list", "--all"], "/x"))
+    assert code == 0 and err == ""
+    assert json.loads(out) == {"items": [{"id": "x-1"}]}
+    machine, path, body = link.calls[0]
+    assert machine == "host"
+    assert path == "/peer/beads/board"
+    assert body["op"] == "list"
+
+
+def test_the_remote_backend_never_declares_statuses():
+    """``ensure`` is a ``config.set``; the board host owns its configuration."""
+    backend = beads_mod.RemoteBackend("host", "board")
+
+    import asyncio
+    assert asyncio.run(backend.ensure(Path("/x/.beads"))) is False
+
+
+def test_exists_asks_the_link_not_the_local_disk():
+    """``ref.exists()`` is an ``is_file`` here, and the board is elsewhere.
+
+    ``available()`` on this backend means "the link is wired" (it must not
+    probe: twelve call sites ask it synchronously on the event loop), so the
+    answer here is about the wiring, not about a file under ``/nowhere``.
+    """
+    link = FakeLink(answer={"has_more": False, "items": []})
+    backend = beads_mod.RemoteBackend("host", "board", transport=link)
+    ref = beads_db.BoardRef(name="board", root="/nowhere",
+                            db="/nowhere/beads.db")
+
+    import asyncio
+    assert asyncio.run(backend.exists(ref)) is True
+    assert backend.available() is True
+    assert not link.calls, "exists() must not make a round trip on a bool"
+
+
+def test_an_unwired_backend_answers_false_without_a_probe():
+    """No link wired: ``available()`` is False and nothing was called."""
+    backend = beads_mod.RemoteBackend("host", "board")
+    assert backend.available() is False
+    assert backend.unavailable_reason() is None  # nothing failed yet
+
+
+def test_a_broken_link_sets_a_reason_on_the_failing_call():
+    """The reason is learned from the CALL, and rides beside the message.
+
+    ``available()`` is a wiring check; reachability is reported where it is
+    actually discovered. A view that showed only a bool would fold five
+    different fixes into one False.
+    """
+    link = FakeLink(raises=RuntimeError("no relay link to host"))
+    backend = beads_mod.RemoteBackend("host", "board", transport=link)
+
+    import asyncio
+    with pytest.raises(beads_mod.RemoteUnavailable) as caught:
+        asyncio.run(backend._call("ready", {"limit": 1}))
+    assert "no relay link" in str(caught.value)
+    assert backend.unavailable_reason() is not None
+    assert "no relay link" in backend.unavailable_reason()
+
+
+def test_a_successful_call_clears_the_reason():
+    """A link that comes back stops reporting the old failure."""
+    link = FakeLink(answer={"has_more": False, "items": []})
+    backend = beads_mod.RemoteBackend("host", "board", transport=link)
+    backend._reason = "remote: bd serve unreachable — stale"
+
+    import asyncio
+    asyncio.run(backend._call("ready", {"limit": 1}))
+    assert backend.unavailable_reason() is None
+
+
+# --------------------------------------------------------------------------- #
+# contract (다) relay name duplication
+# --------------------------------------------------------------------------- #
+def test_a_name_on_two_relays_is_recorded_not_silently_pinned():
+    """``peer_list`` keeps the first relay that answered for a name.
+
+    For a message that is only a retry; for a board call it is the "the link
+    is up but br 404s" symptom with no visible cause. The pool records the
+    duplication so the board route can refuse it explicitly.
+    """
+    from claude_launcher.daemon.relay_uplink import RelayPool
+
+    class Uplink:
+        def __init__(self, ident, names):
+            self.id = ident
+            self.url = f"wss://{ident}/"
+            self.connected = True
+            self.peering = True
+            self.listing = True
+            self._names = names
+
+        async def peer_list(self, timeout=10.0):
+            return self._names
+
+    pool = RelayPool([Uplink("relay-a", ["box", "shared"]),
+                      Uplink("relay-b", ["shared"])])
+
+    import asyncio
+    names = asyncio.run(pool.peer_list())
+    assert "shared" in names          # still listed once
+    dupes = pool.duplicate_peers()
+    assert list(dupes) == ["shared"]
+    assert sorted(dupes["shared"]) == ["relay-a", "relay-b"]
+
+
+def test_a_board_call_to_a_duplicated_name_is_refused():
+    """The refusal itself, in front of the call."""
+    class Lister:
+        def duplicate_peers(self):
+            return {"box": ["relay-a", "relay-b"]}
+
+    manager = mesh_mod.MeshManager.__new__(mesh_mod.MeshManager)
+    manager.peer_lister = Lister()
+    mesh = _FakeMesh(name="gds6", links={"box": {"token_in": "t",
+                                                 "token_out": "o"}})
+    manager._meshes = {"gds6": mesh}
+
+    import asyncio
+    with pytest.raises(mesh_mod.MeshError) as caught:
+        asyncio.run(manager.peer_http_json("box", "/peer/beads/b", {}))
+    assert "2 relays" in str(caught.value)
+    assert "which relay answers first decides the route" in str(caught.value)
+
+
+# --------------------------------------------------------------------------- #
+# the Board, wired for remote boards (fleet_view, per-board transport)
+# --------------------------------------------------------------------------- #
+def _wired_board(tmp_path, machine="host", link=None, registry=None):
+    """A Board whose board ``shelter-zero`` is declared remote."""
+    registry = registry or {"shelter-zero": "host"}
+    return beads_mod.Board(
+        None,
+        root_for=lambda cwd: tmp_path if cwd else None,
+        backend=_LocalStub(),
+        remote_for=lambda name: registry.get(name),
+        remote_transport=link,
+    )
+
+
+class _LocalStub:
+    """A local backend that reports the binary present and records nothing."""
+
+    transport = "local"
+
+    def __init__(self):
+        self.calls = []
+
+    async def run(self, argv, cwd):
+        self.calls.append(list(argv))
+        return 0, "[]", ""
+
+    async def exists(self, ref):
+        return False
+
+    async def ensure(self, beads_dir):
+        return False
+
+    def available(self):
+        return True
+
+    async def capabilities(self):
+        return set()
+
+
+def test_the_board_hands_a_remote_board_to_the_remote_backend(tmp_path, monkeypatch):
+    """A board named in ``beads.remote`` does not go to local ``br``."""
+    monkeypatch.setattr(beads_db, "configured",
+                        lambda n, doc=None: str(tmp_path / "x" / ".beads" / "beads.db"))
+    link = FakeLink(answer={"has_more": False, "items": []})
+    local = _LocalStub()
+    board = beads_mod.Board(
+        None, root_for=lambda cwd: tmp_path if cwd else None,
+        backend=local, remote_for=lambda name: "host", remote_transport=link,
+    )
+    # ref_for resolves the board's name through the registry the monkeypatch
+    # answers; force that resolution to the name the remote registry knows.
+    monkeypatch.setattr(board, "_remote_for", lambda name: "host")
+    backend = board.backend_for(tmp_path)
+    assert isinstance(backend, beads_mod.RemoteBackend)
+    assert board.transport_for(tmp_path) == "remote"
+
+
+def test_a_board_not_in_the_remote_registry_stays_local(tmp_path):
+    """The absent case must stay permissive: that is every board today."""
+    local = _LocalStub()
+    board = beads_mod.Board(
+        None, root_for=lambda cwd: tmp_path if cwd else None,
+        backend=local, remote_for=lambda name: None,
+    )
+    assert board.backend_for(tmp_path) is local
+    assert board.transport_for(tmp_path) == "local"
+
+
+def test_fleet_view_does_not_bail_when_local_br_is_missing_but_a_board_is_remote(
+        tmp_path, monkeypatch):
+    """The step's completion evidence: a daemon with no ``br`` shows the
+    remote board instead of returning "br is not installed" immediately.
+
+    This is the failure the epic measured on the worker host -- local
+    ``available()`` was False, so the remote board was never even attempted.
+    """
+    class NoBr(_LocalStub):
+        def available(self):
+            return False
+
+    link = FakeLink(answer={"has_more": False, "items": [{"id": "x-1"}]})
+    board = beads_mod.Board(
+        None, root_for=lambda cwd: tmp_path if cwd else None,
+        backend=NoBr(), remote_for=lambda name: "host",
+        remote_transport=link,
+    )
+    monkeypatch.setattr(beads_db, "all_remote", lambda doc=None: {"b": "host"})
+    monkeypatch.setattr(board, "_remote_for", lambda name: "host")
+    monkeypatch.setattr(
+        beads_db, "configured",
+        lambda n, doc=None: str(tmp_path / ".beads" / "beads.db"),
+    )
+    (tmp_path / ".beads").mkdir(exist_ok=True)
+    view = asyncio_run(board.fleet_view([]))
+    assert "error" not in view, "fleet_view bailed on local br being missing"
+    assert view["boards"], "the remote board was not drawn"
+
+
+def test_the_daemon_wires_no_link_when_the_mesh_cannot_cross(tmp_path, monkeypatch):
+    """``build_app`` with a mesh that has no peer link wires ``None``.
+
+    ``getattr(..., "peer_http_json", None)`` at the call site is what keeps
+    ``build_app`` from raising for a test double that only records messages
+    (``tests/test_daemon_window.py``'s ``_MessageSink``). This measures the
+    CONTRACT that ``None`` leaves behind rather than the absence of the
+    crash: every remote board answers "no relay link to <machine>", which is
+    what an operator on a daemon with no relay would see -- not a board that
+    silently looks empty and not an AttributeError.
+    """
+    from claude_launcher.daemon import api as api_mod
+    from claude_launcher.daemon.manager import SessionManager
+
+    class NoLinkMesh:
+        """A mesh double shaped like the one ``build_app`` receives."""
+
+        def list(self):
+            return []
+
+        async def send(self, *args, **kwargs):
+            return None
+
+    async def run():
+        manager = SessionManager(
+            idle_threshold=0.5, scrollback=100, restore_default=False
+        )
+        board = beads_mod.Board(
+            None, root_for=lambda cwd: tmp_path if cwd else None,
+            backend=_LocalStub(), remote_for=lambda name: "host",
+        )
+        app = api_mod.build_app(
+            manager, "secret", started_at=0.0, mesh=NoLinkMesh(), beads=board,
+        )
+        try:
+            # What the daemon did with the mesh it was given.
+            assert app["beads"]._remote_transport is None
+            monkeypatch.setattr(board, "_remote_for", lambda name: "host")
+            monkeypatch.setattr(
+                beads_db, "configured",
+                lambda n, doc=None: str(tmp_path / ".beads" / "beads.db"),
+            )
+            backend = board.backend_for(tmp_path)
+            assert isinstance(backend, beads_mod.RemoteBackend)
+            with pytest.raises(beads_mod.RemoteUnavailable) as caught:
+                await backend._call("ready", {"limit": 1})
+            assert "remote: no relay link to host" in str(caught.value)
+            assert backend.unavailable_reason() == "remote: no relay link to host"
+        finally:
+            await manager.shutdown_all()
+
+    asyncio_run(run())
+
+
+def test_fleet_view_names_the_layer_that_failed(tmp_path, monkeypatch):
+    """The five reasons reach the view, not just the bool."""
+    class BrokenLink:
+        async def __call__(self, machine, path, body):
+            raise RuntimeError("no relay link to host")
+
+    board = beads_mod.Board(
+        None, root_for=lambda cwd: tmp_path if cwd else None,
+        backend=_LocalStub(), remote_for=lambda name: "host",
+        remote_transport=BrokenLink(),
+    )
+    monkeypatch.setattr(beads_db, "all_remote", lambda doc=None: {"b": "host"})
+    monkeypatch.setattr(board, "_remote_for", lambda name: "host")
+    monkeypatch.setattr(
+        beads_db, "configured",
+        lambda n, doc=None: str(tmp_path / ".beads" / "beads.db"),
+    )
+    (tmp_path / ".beads").mkdir(exist_ok=True)
+    view = asyncio_run(board.fleet_view([]))
+    entry = view["boards"][0]
+    assert entry["error"], "a broken link produced no error"
+    assert entry.get("reason"), "the failure layer was not carried"
+    assert entry["reason"].startswith("remote: ")
+
+
+def asyncio_run(coro):
+    import asyncio
+    return asyncio.run(coro)
+
+
+# --------------------------------------------------------------------------- #
+# the registry that makes a board remote (``beads.remote``)
+# --------------------------------------------------------------------------- #
+def test_a_board_with_no_entry_is_local(home):
+    """Absence is the permissive answer: every board today has no entry.
+
+    If this ever defaulted to a machine, every board on every daemon would
+    start trying to cross a link it never had.
+    """
+    assert beads_db.remote_host("shelter-zero") is None
+    assert beads_db.all_remote() == {}
+
+
+def test_setting_a_host_makes_the_board_remote_and_dropping_it_makes_it_local(home):
+    assert beads_db.set_remote("shelter-zero", "yusanghyun-D09") == "yusanghyun-D09"
+    assert beads_db.remote_host("shelter-zero") == "yusanghyun-D09"
+    assert beads_db.all_remote() == {"shelter-zero": "yusanghyun-D09"}
+    # The database registry it sits beside is untouched by this one: where a
+    # board's file is and whose it is are separate questions.
+    assert beads_db.configured("shelter-zero") is None
+
+    beads_db.set_remote("shelter-zero", "")
+    assert beads_db.remote_host("shelter-zero") is None
+    assert beads_db.all_remote() == {}
+
+
+def test_dropping_the_last_entry_takes_the_section_with_it(home):
+    """An empty ``beads.remote`` block must not be left behind.
+
+    A block with nothing in it reads as "remote access is configured" to
+    anything that checks for the key, which is a different claim from "no
+    board is remote".
+    """
+    from claude_launcher import store
+
+    beads_db.set_remote("shelter-zero", "host")
+    beads_db.set_remote("shelter-zero", "")
+    doc = store.load()
+    block = doc.get(beads_db.SECTION) or {}
+    assert beads_db.REMOTE_KEY not in block
+
+
+def test_a_board_name_is_required(home):
+    with pytest.raises(beads_db.BoardPathError):
+        beads_db.set_remote("  ", "host")

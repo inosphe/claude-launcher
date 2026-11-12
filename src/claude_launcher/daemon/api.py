@@ -760,6 +760,13 @@ def build_app(
     # the board, and a daemon shutdown (not an ending) does not.
     board = beads if beads is not None else beads_mod.Board()
     app["beads"] = board
+    # Boards another daemon hosts (claunch-mfovj). The link lives on the mesh
+    # manager, which is built above, so the board is handed its transport now
+    # that both exist. A mesh double that is only a message sink has no link,
+    # and a daemon whose mesh cannot cross to a peer genuinely cannot reach a
+    # remote board -- ``None`` makes every such board answer "no relay link",
+    # which is what the operator would see on a daemon with no mesh at all.
+    board.bind_remote(getattr(app["mesh"], "peer_http_json", None))
     # The root the board list draws ``claunch-default`` from while it is
     # unpinned (claunch-6d3ih). Computed **once**, here, so every reader of
     # the list agrees on it and none of them asks the process's directory at
@@ -1438,6 +1445,12 @@ def build_app(
     r.add_post("/peer/ops/file", h_peer_ops_file)
     r.add_post("/peer/ops/git", h_peer_ops_git)
     r.add_post("/peer/ops/lease", h_peer_ops_lease)
+    # The board relay (claunch-mfovj): a linked peer reads ONE of this
+    # daemon's boards, named in the path by its board name. Link-token
+    # authenticated like /peer/ops/*, NOT like /peer/sessions below -- the
+    # relay holds bd serve's own bearer token, so this check is the only
+    # gate in front of it. An unregistered board name is a 400.
+    r.add_post("/peer/beads/{board}", h_peer_beads)
     # Same trust as /peer/sessions (any backend on a relay this daemon is
     # registered with): workspace names, remote address KEYS (never URLs, so
     # no credentials) and branch tips. Read-only; nothing is fetched.
@@ -11647,6 +11660,28 @@ async def h_mesh_lease(request: web.Request) -> web.Response:
     result = await _mesh_mgr(request).lease(
         request.match_info["mesh"], actor, op, key,
         ttl=body.get("ttl"), note=str(body.get("note") or ""),
+    )
+    return json_response(result)
+
+
+async def h_peer_beads(request: web.Request) -> web.Response:
+    """One board operation for a linked peer (claunch-mfovj).
+
+    ``{board}`` is a board NAME from this daemon's ``beads.boards`` settings,
+    never a path: the scope of a remote board call is the board, and a name
+    that is not configured is a 400. ``op`` and ``payload`` name one
+    operation the relay carries (``daemon/beads_relay.OPERATIONS``); the
+    relay decides the URL, so a peer cannot reach an endpoint the table does
+    not name.
+    """
+    body = await _json_body(request)
+    result = await _mesh_mgr(request).peer_beads_accept(
+        str(body.get("mesh") or ""),
+        str(body.get("machine") or ""),
+        str(body.get("token") or ""),
+        request.match_info["board"],
+        str(body.get("op") or ""),
+        body.get("payload") or {},
     )
     return json_response(result)
 
