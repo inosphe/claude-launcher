@@ -8480,11 +8480,54 @@ body.embed #main { width: 100%; }
 /* rail's left edge (--notices-right) instead of covering its head.    */
 /* ------------------------------------------------------------------ */
 #notices {
-  position: fixed; top: var(--notices-top, 12px); right: var(--notices-right, 14px); z-index: 30;
+  /* The header may stand in the measured corner, so the strip starts below
+     it when it is up (--notices-shift, written by placeNoticeStrip). */
+  position: fixed; top: calc(var(--notices-top, 12px) + var(--notices-shift, 0px));
+  right: var(--notices-right, 14px); z-index: 30;
   display: flex; flex-direction: column; gap: 8px;
   width: min(340px, calc(100vw - var(--notices-right, 14px) - 14px));
   pointer-events: none;
+  /* The reader's nudge from the header (claunch-lseul). A translate rather
+     than a left/top write keeps the measured corner above authoritative:
+     the bars still place the strip, and this rides on top of it. */
+  transform: translate(var(--notice-drag-x, 0px), var(--notice-drag-y, 0px));
 }
+/* The strip's anchor header: a grab bar just above the newest card, with
+   the mute switch and the count of what is standing. It takes the measured
+   corner itself (app.js writes --notices-top and --notices-right onto it
+   too), and the strip is pushed under it by its measured height
+   (--notices-shift) — a header drawn above a strip pinned to the page's top
+   edge would otherwise sit outside the window. */
+#notice-head {
+  position: fixed; top: var(--notices-top, 12px); right: var(--notices-right, 14px); z-index: 31;
+  width: min(340px, calc(100vw - var(--notices-right, 14px) - 14px));
+  display: flex; align-items: center; gap: 7px;
+  box-sizing: border-box; padding: 5px 9px;
+  background: #161a20; border: 1px solid #2a2e36; border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+  pointer-events: auto; cursor: grab; touch-action: none;
+  font-size: 11.5px; color: #8b949e;
+  transform: translate(var(--notice-drag-x, 0px), var(--notice-drag-y, 0px));
+}
+#notice-head.hidden, #notice-head.panel-open { display: none; }
+#notice-head.dragging { cursor: grabbing; }
+#notice-head-grip { color: #6e7681; font-size: 12px; }
+#notice-head-title { color: #c9d1d9; }
+#notice-head.muted #notice-head-title { color: #6e7681; }
+/* The count badge: how many cards the strip is holding. Blue while there is
+   something waiting, quiet at zero. */
+#notice-head-count {
+  margin-left: auto; min-width: 18px; padding: 0 5px; border-radius: 9px;
+  background: #1f6feb; color: #ffffff; font-size: 10.5px; line-height: 17px;
+  text-align: center; font-variant-numeric: tabular-nums;
+}
+#notice-head-count[data-count="0"] { background: #21262d; color: #8b949e; }
+#notice-head-mute {
+  padding: 0 3px; background: none; border: none; cursor: pointer;
+  color: #c9d1d9; font-size: 13px; line-height: 1;
+}
+#notice-head-mute:hover { color: #e6edf3; }
+#notice-head-mute[aria-pressed="true"] { color: #d29922; }
 .notice {
   pointer-events: auto; cursor: pointer;
   background: #1b1e24; border: 1px solid #2a2e36; border-left: 3px solid #58a6ff;
@@ -8844,7 +8887,9 @@ body.embed #main { width: 100%; }
    and "under" is measured (--notices-top, claunch-lolft), because the
    status line's own buttons are in that bar. */
 @media (max-width: 820px) {
-  #notices { top: var(--notices-top, 8px); right: 8px; left: 8px; width: auto; }
+  #notices { top: calc(var(--notices-top, 8px) + var(--notices-shift, 0px)); right: 8px; left: 8px; width: auto; }
+  /* The header spans the same width the phone's strip does. */
+  #notice-head { top: var(--notices-top, 8px); right: 8px; left: 8px; width: auto; }
 }
 /* The phone's strip is one card high (claunch-0a5nk.1.1): four cards at
    390px used to cover the whole screen. The newest card is drawn whole and
@@ -12484,6 +12529,8 @@ a.category-ref:hover { text-decoration: underline; }
    and on this page they covered its detail panel and took its clicks
    (measured on the live daemon, th-4c735a 2026-11-10). */
 body[data-page="timeline"] #notices { display: none; }
+/* The strip's header goes with the strip it anchors on the same page. */
+body[data-page="timeline"] #notice-head { display: none; }
 #hive-view { flex: 1; display: flex; flex-direction: column; overflow: hidden; padding: 18px 22px 12px; min-height: 0; }
 #hive-view .wf-head { display: flex; align-items: baseline; gap: 12px; flex: none; }
 .hive-muted { color: #8b949e; font-size: 12px; }

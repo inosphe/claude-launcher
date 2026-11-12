@@ -225,15 +225,25 @@ const server = http.createServer((req, res) => {
       "the strip comes back up when the rows go away "
       + `(strip ${backUp}, was ${under.notices.top} with the rows up)`);
     const headerBottom = m.bars.find(b => b.sel === "#term-header").bottom;
+    // The strip has its own anchor header above it now (claunch-lseul), so
+    // "back in the page header's neighbourhood" is measured from the lowest
+    // thing the strip hangs under: its header while that is up, the page
+    // header otherwise.
+    const noticeHeadBottom = await page.evaluate(() => {
+      const h = document.getElementById("notice-head");
+      if (!h || getComputedStyle(h).display === "none") return null;
+      return Math.round(h.getBoundingClientRect().bottom);
+    });
     // Back in the header's neighbourhood, not still hanging where the cflow
     // line was. A window rather than the exact gap: the register the strip
     // keeps under the last bar is app.js's to choose, and a test that pins
     // the number fails on a legitimate change to it.
-    assert(backUp <= headerBottom + 24,
+    const underBy = noticeHeadBottom == null ? headerBottom : noticeHeadBottom;
+    assert(backUp <= underBy + 24,
       "with the rows gone the strip sits back under the header "
-      + `(strip ${backUp}, header bottom ${headerBottom})`);
+      + `(strip ${backUp}, header bottom ${headerBottom}, notice head bottom ${noticeHeadBottom})`);
     console.log(`rows gone again: strip ${backUp} (was ${under.notices.top}), `
-      + `header ${headerBottom}`);
+      + `header ${headerBottom}, notice head ${noticeHeadBottom}`);
 
     // --- the session detail docked on the right (claunch-chwt1) ----------
     // On a wide screen the detail is the right-hand column of the layout,

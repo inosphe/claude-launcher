@@ -66887,6 +66887,8 @@ function noticeStripTop() {
   if (typeof document === "undefined" || !document.querySelectorAll) return NOTICE_TOP;
   const bars = [];
   document.querySelectorAll(NOTICE_BARS).forEach((bar) => {
+    // A stub page (leak_check's document) has nodes but no layout methods.
+    if (typeof bar.getClientRects !== "function") return;
     // A bar on another page (.hidden, display: none) has no box to read.
     if (!bar.getClientRects().length) return;
     const box = bar.getBoundingClientRect();
@@ -66923,6 +66925,7 @@ function noticeStripRight(top) {
   const width = window.innerWidth || document.documentElement.clientWidth || 0;
   let left = Infinity;
   document.querySelectorAll(NOTICE_RAILS).forEach((rail) => {
+    if (typeof rail.getClientRects !== "function") return;
     if (!rail.getClientRects().length) return;
     const box = rail.getBoundingClientRect();
     // A rail counts only where the strip is: one that ends above the
@@ -66939,8 +66942,35 @@ function placeNoticeStrip() {
   // and the gate checks slice this block); there is nothing to place there.
   if (!host || !host.style || typeof host.style.setProperty !== "function") return;
   const top = noticeStripTop();
+  const right = noticeStripRight(top);
   host.style.setProperty("--notices-top", `${Math.round(top)}px`);
-  host.style.setProperty("--notices-right", `${Math.round(noticeStripRight(top))}px`);
+  host.style.setProperty("--notices-right", `${Math.round(right)}px`);
+  // The strip's header reads the same two measurements (claunch-lseul): it
+  // is a sibling pinned to the strip's top edge, not a child, so it needs
+  // its own copy of the values the strip was placed with.
+  const head = $("notice-head");
+  if (head && head.style && typeof head.style.setProperty === "function") {
+    head.style.setProperty("--notices-top", `${Math.round(top)}px`);
+    head.style.setProperty("--notices-right", `${Math.round(right)}px`);
+  }
+  // With the header up it stands in the measured corner, and the strip
+  // starts under it — otherwise a header above a strip pinned at the page's
+  // top edge would be drawn outside the window. Measured, not typed: the
+  // header's height follows its own font and line box.
+  let shift = 0;
+  if (head && head.classList && !head.classList.contains("hidden")
+      && typeof head.getBoundingClientRect === "function") {
+    const hb = head.getBoundingClientRect();
+    if (hb.height > 0) shift = Math.round(hb.height + 6);
+  }
+  host.style.setProperty("--notices-shift", `${shift}px`);
+  // A window that shrank can leave a dragged strip outside it: the saved
+  // offset is re-clamped against the current viewport here, with the same
+  // code the drag itself ends through. Skipped while the strip is on the
+  // measured corner — that is the common path, and it would only measure
+  // two boxes to conclude the offset is 0,0.
+  if (typeof noticeDragOff !== "undefined" && (noticeDragOff.x || noticeDragOff.y)
+      && typeof noticeDragSettle === "function") noticeDragSettle(false);
 }
 
 /* The bars move without telling anyone — the tabs row wraps as sessions
@@ -66960,6 +66990,240 @@ function watchNoticeStrip() {
   window.addEventListener("resize", placeNoticeStrip);
   placeNoticeStrip();
 }
+
+/* ------------------------------------------------------------------ */
+/* the strip's header: anchor, drag, mute, count (claunch-lseul)       */
+/* ------------------------------------------------------------------ */
+/* The corner strip had no handle: it was pinned where the page's bars
+   left it, and the only way to deal with a card was to answer or dismiss
+   it. The header above it gives the strip a grip — dragging it moves the
+   whole stack like a floating window moves by its own head — and two
+   pieces of state the reader asked for: a mute switch and the number of
+   cards currently standing.
+
+   It is a sibling of #notices rather than its first child because the
+   stack's own rules count .notice children by position (`nth-child(n+2)`
+   is the edge under the newest card). A header among them would shift
+   every card by one and change the stack's shape.
+
+   The drag is a translate offset on both elements. #notices is placed by
+   measured top/right (lolft, chwt1), and a drag must not fight that: the
+   offsets compose with the measured corner, so the bars moving the strip
+   still works while the reader's nudge stays on top of it. Positions are
+   written once, at release — localStorage is not a place to stream pointer
+   events into (the floating windows write their box the same way). */
+const NOTICE_DRAG_KEY = "claunch.noticeDrag";
+const NOTICE_MUTE_KEY = "claunch.noticeMute";
+
+function noticeDragLoad() {
+  try {
+    if (typeof localStorage === "undefined") return { x: 0, y: 0 };
+    const saved = JSON.parse(localStorage.getItem(NOTICE_DRAG_KEY) || "null");
+    if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+      return { x: saved.x, y: saved.y };
+    }
+  } catch (e) { /* a browser without storage keeps the default corner */ }
+  return { x: 0, y: 0 };
+}
+
+let noticeDragOff = noticeDragLoad();   // the offset currently painted
+let noticeDragNow = null;               // non-null only mid-drag
+
+/* Keeps the whole stack in the window: the offset may not carry the
+   header's top or the strip's bottom past the viewport edges, and the
+   left/right edges are held the same way. Measured from the base box (the
+   placed corner without the current offset), so a gesture that started
+   from a saved position keeps working against the true geometry. */
+function noticeDragClamp(x, y) {
+  const host = $("notices");
+  const head = $("notice-head");
+  if (!host || typeof host.getBoundingClientRect !== "function") return { x, y };
+  // An empty strip has not been placed yet: its corner comes from the
+  // measurement that runs when the first card arrives, and until then its
+  // box sits at the page's left edge. Clamping a saved offset against that
+  // box truncated a revisit's position to that edge (measured: a saved
+  // x=-140 came back as -6 whenever the page reopened with no cards). The
+  // offsets are clamped again, against the placed corner, as soon as a card
+  // puts the strip where it belongs.
+  if (typeof host.children !== "object" || !host.children || host.children.length === 0) {
+    return { x, y };
+  }
+  const cur = noticeDragOff || { x: 0, y: 0 };
+  const box = host.getBoundingClientRect();
+  let left = box.left - cur.x;
+  let right = box.right - cur.x;
+  let top = box.top - cur.y;
+  let bottom = box.bottom - cur.y;
+  if (head && typeof head.getBoundingClientRect === "function"
+      && !head.classList.contains("hidden")) {
+    const hb = head.getBoundingClientRect();
+    left = Math.min(left, hb.left - cur.x);
+    right = Math.max(right, hb.right - cur.x);
+    top = Math.min(top, hb.top - cur.y);
+    bottom = Math.max(bottom, hb.bottom - cur.y);
+  }
+  const view = (typeof window !== "undefined" && window.innerWidth)
+    ? { w: window.innerWidth, h: window.innerHeight }
+    : { w: 0, h: 0 };
+  const edge = 8;
+  const minX = view.w ? edge - left : x;
+  const maxX = view.w ? view.w - edge - right : x;
+  const minY = view.h ? edge - top : y;
+  const maxY = view.h ? view.h - edge - bottom : y;
+  const fit = (v, lo, hi) => (lo > hi ? (lo + hi) / 2 : Math.min(hi, Math.max(lo, v)));
+  return { x: fit(x, minX, maxX), y: fit(y, minY, maxY) };
+}
+
+function noticeDragApply(off) {
+  noticeDragOff = { x: Math.round(off.x), y: Math.round(off.y) };
+  if (typeof document === "undefined" || !document.documentElement) return;
+  document.documentElement.style.setProperty("--notice-drag-x", `${noticeDragOff.x}px`);
+  document.documentElement.style.setProperty("--notice-drag-y", `${noticeDragOff.y}px`);
+}
+
+/* Ends a gesture (or re-checks the saved one after a resize), clamping what
+   is painted and, when a gesture just ended, writing it down. */
+function noticeDragSettle(persist) {
+  const fit = noticeDragClamp(noticeDragOff.x, noticeDragOff.y);
+  noticeDragApply(fit);
+  if (!persist) return;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(NOTICE_DRAG_KEY, JSON.stringify({ x: noticeDragOff.x, y: noticeDragOff.y }));
+    }
+  } catch (e) { /* the page keeps the position for this visit */ }
+}
+
+function noticeMuted() {
+  try {
+    return typeof localStorage !== "undefined"
+      && localStorage.getItem(NOTICE_MUTE_KEY) === "1";
+  } catch (e) { return false; }
+}
+
+/* How many cards stand in the strip. The edge cards a phone or a full
+   desktop hides are still notices the reader has, so they count: the
+   number says how much is waiting, not how much fits on screen. */
+function noticeHeadCount() {
+  const host = $("notices");
+  if (!host) return 0;
+  if (typeof host.getClientRects !== "function" || typeof host.children !== "object" || !host.children) {
+    return typeof host.children === "object" && host.children ? host.children.length : 0;
+  }
+  // A strip that is not drawn at all (display: none — the history panel is
+  // open, the timeline page) has no box, and a header over it would cover
+  // whatever is there for cards nobody can see: the observer page's operator
+  // row was covered that way. Once the strip is drawn, every card in it
+  // counts, including the ones the stack rules cut off the screen — the
+  // number says how much is waiting, not how much fits.
+  if (!host.getClientRects().length) return 0;
+  return host.children.length;
+}
+
+/* Draws the header's three pieces of state. Called whenever a card comes or
+   goes, when mute is pressed, and when the panel opens or closes. The header
+   is up while there is something to count, and also while the reader has
+   muted the cards — otherwise muting an empty strip would leave no way to
+   unmute it from this corner. */
+function noticeHeadSync() {
+  const head = $("notice-head");
+  if (!head || !head.classList) return;
+  const count = noticeHeadCount();
+  const muted = noticeMuted();
+  head.classList.toggle("hidden", count === 0 && !muted);
+  head.classList.toggle("muted", muted);
+  const badge = $("notice-head-count");
+  if (badge) {
+    const text = String(count);
+    if (badge.textContent !== text) badge.textContent = text;
+    if (badge.dataset) badge.dataset.count = text;
+  }
+  const btn = $("notice-head-mute");
+  if (btn) {
+    btn.setAttribute("aria-pressed", muted ? "true" : "false");
+    btn.title = muted ? "unmute notification cards" : "mute notification cards";
+    btn.setAttribute("aria-label", btn.title);
+    const glyph = muted ? "🔕" : "🔔";
+    if (btn.textContent !== glyph) btn.textContent = glyph;
+  }
+  // The strip's top is pushed down by the header's height while the header
+  // is up, so the two measurements are taken again when the header comes or
+  // goes (placeNoticeStrip is the one place that knows the corner).
+  if (typeof placeNoticeStrip === "function") placeNoticeStrip();
+}
+
+function noticeSetMuted(on) {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(NOTICE_MUTE_KEY, on ? "1" : "0");
+  } catch (e) { /* the choice holds for this page only */ }
+  // Unmuting brings back the cards raised while muted, in the order their
+  // own stamps gave them; the poll refreshes their countdowns on its next
+  // pass. Their history rows and bell counts never stopped (claunch-lseul).
+  if (!on) noticeMutedUnhide();
+  noticeHeadSync();
+}
+
+function noticeMutedUnhide() {
+  const host = $("notices");
+  const box = $("notice-muted");
+  if (!host || !box || typeof box.children !== "object" || !box.children) return;
+  // Copy first: re-placing each node moves it out of the box, and a live
+  // HTMLCollection would shorten under the loop.
+  for (const node of [...box.children]) {
+    if (node.__noticeDropped) { if (node.parentNode) node.parentNode.removeChild(node); continue; }
+    noticeCardPlace(host, node, node.__noticeAt, node.__noticeOpts);
+  }
+}
+
+/* The header's wiring: the mute press and the drag. A press on the mute
+   button is not a drag of the strip, so the gesture skips any press inside
+   a button. Pointer capture keeps the strip under the hand when the pointer
+   leaves the thin header. */
+function noticeHeadWire() {
+  const head = $("notice-head");
+  if (!head || typeof head.addEventListener !== "function") return;
+  noticeDragApply(noticeDragOff);
+  const mute = $("notice-head-mute");
+  if (mute && typeof mute.addEventListener === "function") {
+    mute.addEventListener("click", (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      noticeSetMuted(!noticeMuted());
+    });
+  }
+  head.addEventListener("pointerdown", (ev) => {
+    const t = ev.target;
+    if (t && typeof t.closest === "function" && t.closest("button")) return;
+    if (ev.button != null && ev.button !== 0) return;
+    noticeDragNow = { id: ev.pointerId, x: ev.clientX, y: ev.clientY,
+                      start: { x: noticeDragOff.x, y: noticeDragOff.y } };
+    head.classList.add("dragging");
+    if (typeof head.setPointerCapture === "function") {
+      try { head.setPointerCapture(ev.pointerId); } catch (e) { /* no capture */ }
+    }
+    if (ev.preventDefault) ev.preventDefault();
+  });
+  head.addEventListener("pointermove", (ev) => {
+    if (!noticeDragNow || ev.pointerId !== noticeDragNow.id) return;
+    noticeDragApply(noticeDragClamp(
+      noticeDragNow.start.x + ev.clientX - noticeDragNow.x,
+      noticeDragNow.start.y + ev.clientY - noticeDragNow.y));
+  });
+  const end = (ev) => {
+    if (!noticeDragNow || (ev && ev.pointerId !== noticeDragNow.id)) return;
+    noticeDragNow = null;
+    head.classList.remove("dragging");
+    noticeDragSettle(true);
+  };
+  head.addEventListener("pointerup", end);
+  head.addEventListener("pointercancel", end);
+  noticeHeadSync();
+}
+
+if (typeof document !== "undefined" && document.addEventListener) {
+  // app.js is loaded at the end of the body, so these nodes are parsed.
+  noticeHeadWire();
+}
+
 
 /* Local wall-clock, which is what "when did it happen" means to the person
    reading it: the daemon's own uptime is a duration, and a duration read off
@@ -67124,6 +67388,12 @@ function notify(title, sub, opts) {
   if (noticePanelOpen()) return null;
   // A hidden kind is recorded and puts up no card.
   if (!noticeSourceShown(source)) return null;
+  // Muted (claunch-lseul): the card is built and dealt like any other and
+  // noticeCardPlace sends it to the waiting box instead of the strip, so
+  // unmute brings it back. Dropping it here would have left only the
+  // history row behind, and every other hold above means "no card for what
+  // is already known", not "hold this one until the reader asks". The row
+  // is written above, before any of the holds, so the bell keeps counting.
   // Where the card lands is measured every time one is about to appear
   // (claunch-lolft): the page it is drawn on is the one the bars belong to.
   placeNoticeStrip();
@@ -67169,6 +67439,9 @@ function notify(title, sub, opts) {
     ? null
     : setTimeout(() => dismissNotice(key), o.ms || (o.routine ? ROUTINE_MS : NOTICE_MS));
   notices.set(key, { node, timer, sync: o.sync || "", title, sub: sub || "", at: rec.at, source });
+  // The header counts what is standing (claunch-lseul). Guarded: harnesses
+  // slice notify without the header block.
+  if (typeof noticeHeadSync === "function") noticeHeadSync();
   return node;
 }
 
@@ -67187,6 +67460,7 @@ function dismissNotice(key) {
   // one that was put away while it waited (claunch-zrf3n).
   if (rec.node) rec.node.__noticeDropped = true;
   if (rec.node && rec.node.parentNode) rec.node.parentNode.removeChild(rec.node);
+  if (typeof noticeHeadSync === "function") noticeHeadSync();
 }
 
 /* What a session name's hover tooltip adds on top of the surface's own
@@ -68054,11 +68328,47 @@ function noticeDragSwallowClick() {
   }, true);
 }
 
+/* Where a card raised while muted waits (claunch-lseul). It is a real,
+   connected node — the gate paints keep their bookkeeping on the node
+   (`isConnected`, the `notices` map) and rebuild a card that never entered
+   the document — but it is not a child of #notices, so the strip's own
+   `nth-child` stack rules do not count it and the badge does not see it.
+   Unmuting moves the waiting cards back into the strip. */
+function noticeMutedHost() {
+  if (typeof document === "undefined" || !document.body) return null;
+  let box = $("notice-muted");
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "notice-muted";
+    box.hidden = true;
+    document.body.appendChild(box);
+  }
+  return box;
+}
+
 /* Puts one card up, in the place its stamp gives it (see noticeCardAdd). */
 function noticeCardPlace(host, node, at, opts) {
   const stamp = Number.isFinite(at) ? at : Date.now();
   node.__noticeAt = stamp;
-  node.appendChild(noticeAgeLine(stamp, opts && opts.optionalAge));
+  node.__noticeOpts = opts;
+  // Once per node: unmuting re-places the cards that waited outside the
+  // strip, and a second age line would be appended on that pass.
+  if (!node.__noticeAged) {
+    node.appendChild(noticeAgeLine(stamp, opts && opts.optionalAge));
+    node.__noticeAged = true;
+  }
+  // Mute (claunch-lseul): a card raised while muted goes to the waiting box
+  // instead of the strip. It is not refused — the record and the bell keep
+  // counting it — and it is not dropped: unmute brings it back. A card that
+  // was already standing when mute was pressed stays where it is (the
+  // recommended answer to the mute scope decision).
+  const muted = typeof noticeMuted === "function" && noticeMuted();
+  const box = muted ? noticeMutedHost() : null;
+  if (box) {
+    box.appendChild(node);
+    if (typeof noticeHeadSync === "function") noticeHeadSync();
+    return;
+  }
   const tops = noticeFlipRead(host);
   let ref = null;
   for (const child of host.children) {
@@ -68096,6 +68406,7 @@ function noticeCardPlace(host, node, at, opts) {
   }
   noticeFoldClassify(node);
   noticeDragArm(node);
+  if (typeof noticeHeadSync === "function") noticeHeadSync();
 }
 
 /* The first frame is up: the held cards go on screen, in the order they
@@ -69235,6 +69546,10 @@ function noticePanelToggle(force) {
   // they were read, so closing it does not bring them back.
   const strip = $("notices");
   if (strip) strip.classList.toggle("panel-open", open);
+  // The header goes with the strip it anchors (claunch-lseul): the panel is
+  // listing everything the strip would have shown.
+  const head = $("notice-head");
+  if (head && head.classList) head.classList.toggle("panel-open", open);
   if (open) gateShownInPanel.clear();
   // Nothing rebuilds the body while the panel is hidden, so what it holds on
   // the way back may be from before the close: opening always draws. The
