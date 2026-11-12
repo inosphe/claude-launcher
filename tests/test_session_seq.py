@@ -787,3 +787,82 @@ def test_a_persons_long_suffix_does_not_move_the_child_counter(home):
 
     assert session_seq.child_names("s29") == ("s29", 0)
     assert _manager().auto_child_name("s29") == "s29-a"
+
+
+def test_the_suffix_the_generator_makes_is_the_suffix_it_reads_back(home):
+    """A name ``child_suffix`` writes must decode to the index it came from.
+
+    This is the property the two decoders and the generator must share, at
+    every level and *past the lengths a person's name defence would reject*:
+    index 26 is ``aa`` at the root's children and ``27`` below it, index 99 is
+    ``cv`` and ``100``, index 702 is ``zz`` and ``aaa``. Both of the last two
+    are the boundary the rework was about (claunch-yz8ns, reported by
+    s6551-rev): ``claim_child`` read them back as ``None``, so
+    ``allocate_child`` proposed a name it could never reserve and looped.
+    """
+    for depth in (0, 1, 3):
+        for index in (0, 1, 25, 26, 27, 98, 99, 100, 700, 701, 702, 703):
+            suffix = session_seq.child_suffix(index, depth)
+            assert session_seq._suffix_index(suffix, depth) == index, (
+                f"depth {depth} index {index} wrote {suffix!r}, which reads "
+                f"back as {session_seq._suffix_index(suffix, depth)!r}"
+            )
+
+
+def test_the_hundredth_child_of_a_parent_below_the_root_is_named(home):
+    """The 100th child reserves and terminates instead of looping.
+
+    ``s0-a``'s children count in numbers, so its 100th is ``s0-a-100`` — a
+    three-character suffix. Before the rework the decoder refused it, so every
+    reservation answered ``False`` and ``allocate_child`` retried the same
+    candidate forever; this test fails by hanging, not by asserting, which is
+    why it is bounded rather than left to pytest's own timeout.
+    """
+    paths.session_dir("s0").mkdir(parents=True)
+    paths.session_dir("s0-a").mkdir(parents=True)
+    session_seq.commit_child("s0-a", 98)  # 99 children taken, the next is the 100th
+
+    import threading
+
+    answer = {}
+
+    def allocate():
+        answer["name"] = session_seq.allocate_child("s0-a", 1)
+
+    worker = threading.Thread(target=allocate, daemon=True)
+    worker.start()
+    worker.join(20)
+    assert not worker.is_alive(), "allocate_child did not terminate within 20s"
+    assert answer["name"] == "s0-a-100"
+    assert paths.session_dir("s0-a-100").is_dir()
+    assert json.loads(session_seq.file().read_text())[session_seq.CHILDREN]["s0-a"] == 100
+
+
+def test_the_seven_hundred_and_third_child_of_a_root_is_named(home):
+    """``zz`` is index 701; the next root child is ``aaa`` and must reserve.
+
+    Same defect, seen at the letter level: a two-letter bound reads ``aaa`` as
+    ``None``. The bound still applies where it was meant — a person's
+    ``s0-urgentmsg`` does not move the counter (held by
+    ``test_a_persons_long_suffix_does_not_move_the_child_counter``) — because
+    it now lives in the directory scan and not in the decoder.
+    """
+    paths.session_dir("s0").mkdir(parents=True)
+    # ``commit_child(base, i)`` records that index ``i`` was handed out, so the
+    # table holds ``i + 1`` as the NEXT index. Recording 701 makes 702 — the
+    # ``aaa`` level — the next one to hand out.
+    session_seq.commit_child("s0", 701)
+
+    import threading
+
+    answer = {}
+
+    def allocate():
+        answer["name"] = session_seq.allocate_child("s0", 0)
+
+    worker = threading.Thread(target=allocate, daemon=True)
+    worker.start()
+    worker.join(20)
+    assert not worker.is_alive(), "allocate_child did not terminate within 20s"
+    assert answer["name"] == "s0-aaa"
+    assert paths.session_dir("s0-aaa").is_dir()

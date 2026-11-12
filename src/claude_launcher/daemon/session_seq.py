@@ -82,6 +82,14 @@ CHILDREN = "children"
 #: What a name in the root sequence looks like.
 NUMBER_RE = re.compile(r"^s(\d+)$")
 
+#: The longest suffix the auto shape is trusted to have spelled, per level, when
+#: recovering a count from the directories: two letters (``a``..``zz``) at the
+#: root's children, two digits below. This is a bound on what counts as a
+#: machine-written name, not on what :func:`child_suffix` may produce — see
+#: :func:`_children_on_disk` for why the two must not be the same number.
+_DISK_LETTER_LIMIT = 2
+_DISK_NUMBER_LIMIT = 2
+
 
 def child_suffix(index: int, depth: int) -> str:
     """The ``index``-th (0-based) suffix a child of ``depth``'s parent carries.
@@ -162,8 +170,16 @@ def _children_on_disk(base: str) -> int:
     Only a *short* suffix counts, and that bound is load-bearing: a person's
     ``s29-urgentmsg`` would otherwise decode as a base-26 letter index in the
     hundreds, and the next child of ``s29`` would be named far past ``z`` for
-    no reason anyone could see. A head longer than the auto shape can produce
-    is a name somebody typed, and it says nothing about this counter.
+    no reason anyone could see. A head longer than the auto shape produces *in
+    practice* is a name somebody typed, and it says nothing about this counter.
+
+    The bound lives HERE and not in the decoders (claunch-yz8ns rework): the
+    decoders are also what :func:`claim_child` uses to read back a name
+    :func:`child_suffix` just made, and a shared bound made that read fail at
+    index 702 (``aaa``) and index 99 (``100``) — the generator and its inverse
+    disagreeing, which is an unbounded loop in :func:`allocate_child`. This one
+    caller is a scan of somebody else's namespace, so this one caller is where
+    "is that a name a machine wrote?" belongs.
     """
     prefix = base + "-"
     highest = -1
@@ -173,8 +189,10 @@ def _children_on_disk(base: str) -> int:
         head = name[len(prefix):].split("-", 1)[0]
         if not head:
             continue
-        index = _letter_index(head)
-        if index is None:
+        index = None
+        if len(head) <= _DISK_LETTER_LIMIT:
+            index = _letter_index(head)
+        if index is None and len(head) <= _DISK_NUMBER_LIMIT:
             index = _number_index(head)
         if index is not None:
             highest = max(highest, index)
@@ -184,12 +202,21 @@ def _children_on_disk(base: str) -> int:
 def _letter_index(text: str) -> "int|None":
     """``text`` as a root-child suffix index, or ``None`` when it is not one.
 
-    At most two letters (``a``..``zz``), and lower-case ASCII: the sequence is
-    ``a``..``z`` then ``aa``.., and anything else in the parent's namespace is
-    a name a person typed.
+    ``a``..``z`` then ``aa``, ``ab``, … — bijective base-26, the inverse of
+    :func:`_letters`. **No length bound here**, and that is deliberate
+    (claunch-yz8ns rework, found by s6551-rev): this function is asked two
+    different questions — "what index does this name spell?" (:func:`claim_child`,
+    which is the only place a name :func:`child_suffix` wrote is read back) and
+    "is this short enough to be a name the counter produced rather than one a
+    person typed?" (:func:`_children_on_disk`). A length bound answers the
+    second and breaks the first: :func:`_letters`
+    makes ``aaa`` at index 702, so a bound of two makes the decoder refuse a
+    name its own generator produces, and :func:`claim_child` then answers
+    ``False`` for a name :func:`next_child_name` keeps proposing — an
+    unbounded loop. The bound belongs at the scan, which is the only caller
+    that needs it.
     """
-    if not text or len(text) > 2 or not text.isascii() or not text.isalpha() \
-            or not text.islower():
+    if not text or not text.isascii() or not text.isalpha() or not text.islower():
         return None
     n = 0
     for ch in text:
@@ -200,12 +227,29 @@ def _letter_index(text: str) -> "int|None":
 def _number_index(text: str) -> "int|None":
     """``text`` as a below-root suffix index, or ``None`` when it is not one.
 
-    At most two digits: ``s1234-a-2026`` is a year somebody put in a name, not
-    the 2026th child.
+    ``1`` is index 0 and so on — the inverse of ``child_suffix``'s below-root
+    shape. No length bound, for the reason :func:`_letter_index` gives: the
+    bound would reject ``100`` — the suffix :func:`child_suffix` makes at index
+    99 — and leave :func:`claim_child` unable to reserve what the generator
+    proposed. :func:`_children_on_disk` applies its own bound instead.
     """
-    if not text.isdigit() or len(text) > 2:
+    if not text.isdigit():
         return None
     return int(text) - 1
+
+
+def _suffix_index(text: str, depth: int) -> "int|None":
+    """``text`` as a child suffix index for a parent of ``depth``, or ``None``.
+
+    ``depth`` is the PARENT's depth, exactly as :func:`child_suffix` reads it,
+    so the decoder asks the generator's own question: a root's children are
+    letters and everything below them is numbers. Reading either shape at
+    either level would let ``s0-1`` and ``s0-a`` name the same index, and would
+    make :func:`claim_child` accept a suffix :func:`child_suffix` never writes.
+    """
+    if depth > 0:
+        return _number_index(text)
+    return _letter_index(text)
 
 
 def _read_document() -> Tuple[object, str]:
@@ -475,13 +519,19 @@ def claim_child(
     ``base`` and ``depth`` — the suffix only has to be decoded, which is what
     keeps the reservation in one place instead of trusting a caller to pass a
     pair that agrees with the name.
+
+    ``depth`` must be the one :func:`child_suffix` was called with, because it
+    decides which shape the suffix has (:func:`_suffix_index`). Decoding both
+    shapes regardless — what this did before the rework — also accepted names
+    the generator never writes, but that was not the failure; the failure was
+    the length bound the decoders used to carry, which made ``-100`` and
+    ``-aaa`` unreadable and left :func:`allocate_child` proposing them forever
+    (claunch-yz8ns, reported by s6551-rev).
     """
     if not name or not name.startswith(base + "-") or taken(name):
         return False
     suffix = name[len(base) + 1:]
-    index = _letter_index(suffix)
-    if index is None:
-        index = _number_index(suffix)
+    index = _suffix_index(suffix, depth)
     if index is None:
         return False
     try:
