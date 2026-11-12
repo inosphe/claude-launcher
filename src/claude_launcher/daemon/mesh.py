@@ -1697,6 +1697,28 @@ class Mesh:
         return index
 
 
+def _duplicate_peers_of(lister) -> Optional[Callable[[], Dict[str, list]]]:
+    """The duplicate-name answer for whatever ``peer_lister`` was bound to.
+
+    ``daemon/__main__.py`` binds a BOUND METHOD (``uplink.peer_list``), not
+    the pool, so looking for ``duplicate_peers`` on the lister itself finds
+    nothing and silently skipped the whole check (measured: a name on two
+    relays reached the transport). The pool is reachable through the method's
+    ``__self__`` — that is the object that owns :meth:`RelayPool.duplicate_peers`.
+
+    A lister that is a plain function, or a pool without the method, answers
+    ``None``: "cannot tell" keeps the call working exactly as it did before
+    this contract existed, which is what an older daemon deserves.
+    """
+    for owner in (lister, getattr(lister, "__self__", None)):
+        if owner is None:
+            continue
+        finder = getattr(owner, "duplicate_peers", None)
+        if callable(finder):
+            return finder
+    return None
+
+
 class MeshManager:
     """Registry of meshes plus their delivery workers. Event-loop only."""
 
@@ -6733,7 +6755,7 @@ class MeshManager:
         visible cause. Messages tolerate a retry across relays; a board read
         has no way to tell a retry from a board that genuinely has no route.
         """
-        dupes = getattr(self.peer_lister, "duplicate_peers", None)
+        dupes = _duplicate_peers_of(self.peer_lister)
         if dupes is not None:
             names = dupes()
             if machine in names:
@@ -8525,7 +8547,11 @@ class MeshManager:
         try:
             return await beads_relay.call(route, op, payload)
         except beads_relay.RelayError as exc:
-            raise MeshError(str(exc)) from None
+            # ``str(exc)`` alone would drop the reason and leave the caller to
+            # re-guess the layer from prose -- measured: 401, 503 and 404 all
+            # came back as "no board route". The token keeps it machine-
+            # readable across two text-only hops (see beads_relay.wire_reason).
+            raise MeshError(beads_relay.wire_reason(exc)) from None
 
     # -- remote-shadow sessions (daemon/shadow.py) ---------------------- #
     # Another daemon's operator may LOOK at this daemon's mesh members: a

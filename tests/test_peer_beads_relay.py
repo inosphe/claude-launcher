@@ -97,6 +97,14 @@ class _BDHandler(BaseHTTPRequestHandler):
             self._answer(200, {"has_more": False,
                                "items": [{"id": "x-1", "title": "one"}]})
             return
+        if self.path.startswith("/v0/beads/forged"):
+            # A body that SPELLS the relay's reason token -- what an echo of
+            # a caller's payload looks like. bd 1.3.4 does echo request
+            # content in some error bodies, so this is a body shape and not
+            # an attack shape.
+            self._answer(503, {"detail": "upstream said "
+                                         "[[beads-reason:unauthorized]] sorry"})
+            return
         self._answer(404, {"detail": "no such route on this server"})
 
 
@@ -628,7 +636,7 @@ def test_a_name_on_two_relays_is_recorded_not_silently_pinned():
 
 
 def test_a_board_call_to_a_duplicated_name_is_refused():
-    """The refusal itself, in front of the call."""
+    """The refusal itself, in front of the call, with a lister that OWNS it."""
     class Lister:
         def duplicate_peers(self):
             return {"box": ["relay-a", "relay-b"]}
@@ -644,6 +652,197 @@ def test_a_board_call_to_a_duplicated_name_is_refused():
         asyncio.run(manager.peer_http_json("box", "/peer/beads/b", {}))
     assert "2 relays" in str(caught.value)
     assert "which relay answers first decides the route" in str(caught.value)
+
+
+def test_a_bound_pool_method_still_refuses_a_duplicated_name():
+    """The shape the DAEMON actually binds: a bound method, not the pool.
+
+    ``daemon/__main__.py:1008`` binds ``uplink.peer_list`` -- a bound method
+    of :class:`RelayPool`. ``duplicate_peers`` is on the POOL, so reading it
+    off the bound method finds nothing and the whole check was skipped
+    (measured: the transport was called for a name on two relays). This is
+    the regression test for that; the test above passes with the broken
+    build because it binds an object that owns the method.
+    """
+    from claude_launcher.daemon.relay_uplink import RelayPool
+
+    class Uplink:
+        def __init__(self, ident, names):
+            self.id = ident
+            self.url = f"wss://{ident}/"
+            self.connected = True
+            self.peering = True
+            self.listing = True
+            self._names = names
+
+        async def peer_list(self, timeout=10.0):
+            return self._names
+
+    pool = RelayPool([Uplink("relay-a", ["box"]), Uplink("relay-b", ["box"])])
+    import asyncio
+    asyncio.run(pool.peer_list())
+
+    called = []
+
+    async def transport(machine, path, body):
+        called.append(machine)
+        return {}
+
+    manager = mesh_mod.MeshManager.__new__(mesh_mod.MeshManager)
+    # Exactly what __main__ does: the bound method, not the pool.
+    manager.peer_lister = pool.peer_list
+    manager.peer_transport = transport
+    manager._meshes = {"gds6": _FakeMesh(
+        name="gds6", links={"box": {"token_in": "t", "token_out": "o"}})}
+    # The private attribute, because the property setter walks every mesh's
+    # identity and :class:`_FakeMesh` carries only what these tests ask of it.
+    manager._machine = "me"
+
+    with pytest.raises(mesh_mod.MeshError) as caught:
+        asyncio.run(manager.peer_http_json("box", "/peer/beads/b", {}))
+    assert "2 relays" in str(caught.value)
+    assert not called, "a duplicated name reached the transport"
+
+
+# --------------------------------------------------------------------------- #
+# contract (마) the reason survives the trip back to the caller
+# --------------------------------------------------------------------------- #
+def test_the_board_host_puts_the_reason_on_the_wire(bd, monkeypatch):
+    """The HOP is what this pins, and it is the hop that was losing it.
+
+    Driven through the real ``peer_beads_accept``: bd answers 404, and what
+    the caller receives must still say ``no_route``. Without this test the
+    token could be dropped at the hop (``MeshError(str(exc))``) and every
+    other test in this file would stay green -- measured: reverting the hop
+    left all eight reason tests passing.
+    """
+    monkeypatch.setattr(beads_relay, "OPERATIONS",
+                        {**beads_relay.OPERATIONS,
+                         "forged": ("GET", "/v0/beads/no-such-route")})
+    mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
+                                               "token_out": "out"}})
+    manager = _manager(mesh)
+
+    async def accept():
+        return await manager.peer_beads_accept(
+            "gds6", "yusanghyun-D09", "right", "shelter-zero", "forged", {})
+
+    import asyncio
+    with pytest.raises(mesh_mod.MeshError) as caught:
+        asyncio.run(accept())
+    assert beads_relay.reason_of(str(caught.value)) == "no_route", str(caught.value)
+    # ...and the caller's side reads it back as the same layer, not a guess.
+    error = beads_mod._remote_error(caught.value, "host", "shelter-zero")
+    assert str(error).startswith(
+        beads_relay.reason_text("no_route", machine="host",
+                                board="shelter-zero")), str(error)
+
+
+def test_the_reason_survives_the_text_only_hop_home():
+    """401, 503 and 404 must not collapse into one label.
+
+    The board host's refusal crosses two hops that carry only text: it
+    becomes ``MeshError(str(exc))`` here and an exception message at the
+    worker's transport. Re-guessing the layer from that prose mapped all
+    three onto ``no_route`` (the reviewer measured it). The token keeps the
+    reason readable.
+    """
+    mapping = {
+        "unauthorized": beads_relay.RelayError(
+            "unauthorized", "bd serve answered 401: bad token"),
+        "not_ready": beads_relay.RelayError(
+            "not_ready", "bd serve answered 503"),
+        "no_route": beads_relay.RelayError(
+            "no_route", "bd serve answered 404: no such route"),
+    }
+    seen = set()
+    for expected, exc in mapping.items():
+        wire = beads_relay.wire_reason(exc)
+        # What the worker's transport hands back is only this string.
+        assert beads_relay.reason_of(wire) == expected
+        error = beads_mod._remote_error(RuntimeError(wire), "host", "board")
+        line = str(error)
+        assert line.startswith(beads_relay.REASONS[expected].format(
+            machine="host", board="board")), line
+        seen.add(line.split(" —")[0])
+    assert len(seen) == 3, f"the three layers collapsed: {seen}"
+
+
+def test_a_refusal_without_the_token_still_falls_back_to_prose():
+    """An older board host sends no token; the prose path still answers.
+
+    ``_mesh_linking`` and ``peer_http_json`` refuse on the CALLER's daemon,
+    before a relay is crossed, so their messages can never carry the token.
+    The review measured this one: "no relay link to <machine>" fell through
+    the default and the view blamed a board route that was never asked for.
+    """
+    assert beads_relay.reason_of("MeshError: something else entirely") is None
+    error = beads_mod._remote_error(
+        RuntimeError("no relay link to 'host' — this daemon holds no mesh "
+                     "edge to that machine"), "host", "board")
+    assert str(error).startswith("remote: no relay link to host"), str(error)
+
+    duped = beads_mod._remote_error(
+        RuntimeError("'host' is registered on 2 relays (relay-a, relay-b) — "
+                     "a board relay needs one name on exactly one relay"),
+        "host", "board")
+    assert str(duped).startswith(
+        "remote: host is registered on more than one relay"), str(duped)
+
+
+def test_the_reason_is_read_through_the_prose_a_hop_adds_in_front():
+    """The token does NOT arrive at position zero in production.
+
+    ``_wire_federation``'s ``peer_call`` raises
+    ``MeshError(f"peer {machine!r} rejected {path}: {detail}")``, so a real
+    refusal reaches ``_remote_error`` with the token in the middle. A
+    ``startswith`` test -- the narrowest reading -- would fall back to prose
+    guessing on every real call, which is the collapse the token exists to
+    stop.
+    """
+    wire = beads_relay.wire_reason(
+        beads_relay.RelayError("unauthorized", "bd serve answered 401"))
+    hop = f"peer 'host' rejected /peer/beads/b: {wire}"
+    assert beads_relay.reason_of(hop) == "unauthorized"
+    assert str(beads_mod._remote_error(RuntimeError(hop), "host", "b")).startswith(
+        beads_relay.reason_text("unauthorized", machine="host", board="b"))
+
+
+def test_a_tracker_error_body_cannot_write_the_reason_token(bd, monkeypatch):
+    """A body that spells the token must not be read as the layer.
+
+    ``bd serve`` echoes request content in some error bodies, so a string a
+    caller sent can come back inside one. The token is transport this code
+    writes, and a body is not allowed to write it. Driven through the REAL
+    HTTP path (a 503 whose body spells the token), and the answer must stay
+    ``not_ready`` -- the status -- rather than becoming ``unauthorized``.
+    """
+    route = _route()
+    monkeypatch.setattr(beads_relay, "OPERATIONS",
+                        {**beads_relay.OPERATIONS,
+                         "forged": ("GET", "/v0/beads/forged")})
+    with pytest.raises(beads_relay.RelayError) as caught:
+        route.request("forged", {})
+    assert caught.value.reason == "not_ready", caught.value.reason
+    assert beads_relay.WIRE_PREFIX not in caught.value.detail
+    assert beads_relay.reason_of(caught.value.detail) is None
+
+
+def test_the_error_detail_helper_cuts_the_token_out_of_the_body():
+    """The narrow unit, so a refactor of the 503 route keeps the guard."""
+    forged = beads_relay.WIRE_PREFIX + "unauthorized" + beads_relay.WIRE_SUFFIX
+    import urllib.error
+    body = json.dumps({"detail": f"upstream said {forged} sorry"}).encode()
+
+    class _Err(urllib.error.HTTPError):
+        def read(self, *a):
+            return body
+
+    detail = beads_relay._error_detail(
+        _Err("http://x/", 503, "Service Unavailable", {}, None))
+    assert beads_relay.WIRE_PREFIX not in detail, detail
+    assert beads_relay.reason_of(detail) is None
+    assert "503" in detail
 
 
 # --------------------------------------------------------------------------- #
@@ -821,7 +1020,59 @@ def test_fleet_view_names_the_layer_that_failed(tmp_path, monkeypatch):
     entry = view["boards"][0]
     assert entry["error"], "a broken link produced no error"
     assert entry.get("reason"), "the failure layer was not carried"
-    assert entry["reason"].startswith("remote: ")
+    # Pinned to the LAYER, not the prefix: `startswith("remote: ")` is true
+    # for every one of the five reasons, so it cannot see them collapse -- and
+    # the review measured exactly that collapse (401, 404 and no-link all
+    # arriving as "no board route"). `reason` carries the layer line and then
+    # the detail, so the layer is what is compared here.
+    assert entry["reason"].startswith("remote: no relay link to host"), \
+        entry["reason"]
+
+
+def test_fleet_view_separates_the_reasons_the_review_found_collapsed(
+        tmp_path, monkeypatch):
+    """The three answers the review measured as one line, on the VIEW.
+
+    The message and the layer are different things: a page shows the layer
+    and an operator reads the detail from the log. ``startswith("remote: ")``
+    would pass with every one of these replaced by the same sentence, so the
+    comparison here is equality against each layer's own spelling.
+    """
+    cases = {
+        "unauthorized": beads_relay.wire_reason(
+            beads_relay.RelayError("unauthorized", "bd serve answered 401")),
+        "not_ready": beads_relay.wire_reason(
+            beads_relay.RelayError("not_ready", "bd serve answered 503")),
+        "no_route": beads_relay.wire_reason(
+            beads_relay.RelayError("no_route", "bd serve answered 404")),
+    }
+    seen = []
+    for reason, message in cases.items():
+        class Broken:
+            async def __call__(self, machine, path, body, _m=message):
+                raise RuntimeError(_m)
+
+        board = beads_mod.Board(
+            None, root_for=lambda cwd: tmp_path if cwd else None,
+            backend=_LocalStub(), remote_for=lambda name: "host",
+            remote_transport=Broken(),
+        )
+        monkeypatch.setattr(beads_db, "all_remote", lambda doc=None: {"b": "host"})
+        monkeypatch.setattr(board, "_remote_for", lambda name: "host")
+        monkeypatch.setattr(
+            beads_db, "configured",
+            lambda n, doc=None: str(tmp_path / ".beads" / "beads.db"),
+        )
+        (tmp_path / ".beads").mkdir(exist_ok=True)
+        view = asyncio_run(board.fleet_view([]))
+        seen.append(view["boards"][0]["reason"])
+    assert len(set(seen)) == 3, f"the three layers collapsed: {seen}"
+    for line, reason in zip(seen, ("unauthorized", "not_ready", "no_route")):
+        assert line.startswith(
+            beads_relay.reason_text(reason, machine="host", board="b")), line
+        # The token is transport. An operator reads this line to decide what
+        # to fix, so the encoding must not leak into it.
+        assert beads_relay.WIRE_PREFIX not in line, line
 
 
 def asyncio_run(coro):

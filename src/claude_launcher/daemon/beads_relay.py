@@ -124,6 +124,7 @@ class BoardRouteUnknown(RelayError):
 REASONS = {
     "local_missing": "local: br is not installed",
     "no_link": "remote: no relay link to {machine}",
+    "duplicate": "remote: {machine} is registered on more than one relay",
     "no_route": "remote: {machine} has no board route",
     "not_ready": "remote: bd serve not ready",
     "unauthorized": "remote: unauthorized",
@@ -142,6 +143,78 @@ def reason_text(reason: str, **fields) -> str:
         return template.format(**fields)
     except KeyError:
         return template
+
+
+#: How :class:`RelayError`'s reason survives the trip back to the caller.
+#:
+#: The answer crosses two hops that only carry TEXT: the board host turns the
+#: error into ``MeshError(str(exc))`` and the worker's transport turns it into
+#: an exception whose message is all it has. Without a marker the caller has
+#: to re-guess the layer from prose, and guessing collapsed 401, 503 and 404
+#: into one label (unauthorized / not_ready / no_route all read as "no board
+#: route", measured). So the reason rides in the message as this token and
+#: :func:`reason_of` reads it back.
+#:
+#: A token rather than a new error field because the hop that loses structure
+#: is ours and the hop after it is HTTP: a field on the exception would not
+#: survive either, and JSON-enveloping every peer error is a wider change than
+#: this contract needs.
+WIRE_PREFIX = "[[beads-reason:"
+WIRE_SUFFIX = "]]"
+
+
+def wire_reason(exc: "RelayError") -> str:
+    """``exc``'s message with its reason made machine-readable for the peer."""
+    detail = exc.detail or exc.reason
+    return f"{WIRE_PREFIX}{exc.reason}{WIRE_SUFFIX} {detail}"
+
+
+def reason_of(text: str) -> Optional[str]:
+    """The FIRST reason token in ``text``, or ``None``.
+
+    Not ``text.startswith``: measured, the hop that carries the refusal home
+    wraps it. ``_wire_federation``'s ``peer_call`` raises
+    ``MeshError(f"peer {machine!r} rejected {path}: {detail}")``, so the text
+    that arrives at :func:`beads._remote_error` has prose in front of the
+    token already. A prefix test would fall back to prose guessing on every
+    real refusal -- the collapse this token exists to stop.
+
+    First rather than last, deliberately: every hop only ADDS text in front
+    of ours, so the earliest token in the message is the one this daemon's
+    board host wrote. Anything later came from further down (a tracker error
+    body) and is not authoritative. :func:`strip_wire` cuts it out of a body
+    before it can get that far anyway.
+    """
+    start = text.find(WIRE_PREFIX)
+    if start < 0:
+        return None
+    end = text.find(WIRE_SUFFIX, start + len(WIRE_PREFIX))
+    if end < 0:
+        return None
+    return text[start + len(WIRE_PREFIX):end] or None
+
+
+def strip_wire(text: str) -> str:
+    """``text`` with every :func:`wire_reason` token cut out.
+
+    The token is transport, and the view shows the message: leaving
+    ``[[beads-reason:unauthorized]]`` in an error an operator reads would be
+    an encoding detail leaking into what they act on.
+    """
+    out = []
+    rest = text
+    while True:
+        start = rest.find(WIRE_PREFIX)
+        if start < 0:
+            out.append(rest)
+            break
+        end = rest.find(WIRE_SUFFIX, start + len(WIRE_PREFIX))
+        if end < 0:
+            out.append(rest)
+            break
+        out.append(rest[:start])
+        rest = rest[end + len(WIRE_SUFFIX):]
+    return "".join(out).strip()
 
 
 def serve_addr() -> tuple:
@@ -326,7 +399,15 @@ def _compose(operation: str, payload: dict) -> tuple:
 
 
 def _error_detail(exc: "urllib.error.HTTPError") -> str:
-    """bd's own words for a refusal."""
+    """bd's own words for a refusal, with any reason token cut out.
+
+    ``bd serve`` echoes request payloads in some error bodies, so a string a
+    caller sent can come back inside one. Left alone it would travel home
+    inside :func:`wire_reason`'s message, and a daemon on the far side of an
+    older hop -- one that sends no token of its own -- would read it as the
+    reason. Nothing here is trusted: the token is a transport marker this
+    code writes, and a body must not be able to write it.
+    """
     try:
         raw = exc.read()
         doc = json.loads(raw.decode("utf-8")) if raw else {}
@@ -335,7 +416,9 @@ def _error_detail(exc: "urllib.error.HTTPError") -> str:
     if isinstance(doc, dict):
         detail = doc.get("detail") or doc.get("reason") or doc.get("title")
         if detail:
-            return f"bd serve answered {exc.code}: {detail}"
+            said = strip_wire(str(detail))
+            if said:
+                return f"bd serve answered {exc.code}: {said}"
     return f"bd serve answered {exc.code}"
 
 

@@ -1671,10 +1671,6 @@ class RemoteUnsupported(cli_beads.BeadsError):
     """
 
 
-class RemoteUnavailable(cli_beads.BeadsError):
-    """The board could not be reached at all, naming the layer that failed."""
-
-
 class RemoteBackend:
     """A board another daemon hosts, reached through ``/peer/beads/<board>``.
 
@@ -1926,22 +1922,42 @@ def _sort_name(value: str) -> Optional[str]:
 
 
 def _remote_error(exc: BaseException, machine: str, board: str) -> cli_beads.BeadsError:
-    """Turn a link failure into a message naming the layer that failed."""
+    """Turn a link failure into a message naming the layer that failed.
+
+    The layer is READ, not guessed: the board host puts
+    :func:`beads_relay.wire_reason`'s token in its refusal and the token
+    survives both text-only hops. Prose matching stays as the fallback for a
+    refusal that predates the token, but it is a fallback -- measured before
+    it: 401, 503 and 404 all arrived as "no board route" when the layer had
+    to be re-guessed from the message.
+    """
     text = str(exc)
     lowered = text.lower()
-    reason = "no_route"
-    if "bad mesh peer token" in text or "unauthorized" in lowered:
-        reason = "unauthorized"
-    elif "no mesh named" in text or "not connected" in lowered:
-        reason = "no_link"
-    elif "unreachable" in lowered or "timeout" in lowered:
-        reason = "no_link"
-    elif "no board named" in text or "unknown_board" in text:
-        reason = "unknown_board"
-    elif "not ready" in lowered:
-        reason = "not_ready"
+    reason = beads_relay.reason_of(text)
+    if reason is None:
+        reason = "no_route"
+        if "bad mesh peer token" in text or "unauthorized" in lowered:
+            reason = "unauthorized"
+        elif "no mesh named" in text or "not connected" in lowered:
+            reason = "no_link"
+        # ``_mesh_linking`` and ``peer_http_json`` refuse LOCALLY on the
+        # caller's daemon, before any relay is crossed, so their messages can
+        # never carry a token. They are read here by their own words -- the
+        # review measured this: "no relay link to <machine>" used to fall
+        # through to the no_route default and report a board route the caller
+        # never asked for.
+        elif "no relay link to" in lowered:
+            reason = "no_link"
+        elif "relays (" in lowered and "registered on" in lowered:
+            reason = "duplicate"
+        elif "unreachable" in lowered or "timeout" in lowered:
+            reason = "no_link"
+        elif "no board named" in text or "unknown_board" in text:
+            reason = "unknown_board"
+        elif "not ready" in lowered:
+            reason = "not_ready"
     line = beads_relay.reason_text(reason, machine=machine, board=board)
-    return RemoteUnavailable(f"{line} — {text}")
+    return RemoteUnavailable(f"{line} — {beads_relay.strip_wire(text)}")
 
 
 class Board:
