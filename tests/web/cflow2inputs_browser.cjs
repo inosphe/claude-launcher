@@ -23,9 +23,13 @@ const FIELDS = [
   { name: 'issue', type: 'string', label: 'Issue', default: '' },
   { name: 'max_rounds', type: 'int', label: 'Max rounds',
     help: 'How many rounds this run may take.' },
+  { name: 'scope', type: 'list', label: 'Scope' },
   { name: 'require_coding_approval', type: 'bool', label: 'Coding approval',
     group: 'Coding approval',
     help: 'Ask the operator to approve the plan before each implementation.' },
+  { name: 'require_merge_approval', type: 'bool', label: 'Merge approval',
+    group: 'Merge approval',
+    help: 'Ask the operator before the landing request goes up.' },
   { name: 'force_pr', type: 'bool', label: 'PR only', group: 'PR',
     help: 'Land only as a pull request.' },
   { name: 'force_no_pr', type: 'bool', label: 'No pull request', group: 'PR',
@@ -145,6 +149,7 @@ const OPTIONS = {
           forcePr: rect(row('force_pr')),
           forceNoPr: rect(row('force_no_pr')),
           forcePrLabel: rect(row('force_pr').querySelector('.cf2-input-label')),
+          relationRow: rect(row('relation')),
           relationLabel: rect(row('relation').querySelector('.cf2-input-label')),
           relationControl: rect(row('relation').querySelector('.cf2-input-control')),
           routing: rect(row('session_routing')),
@@ -155,8 +160,30 @@ const OPTIONS = {
             rect(s),
             { title: s.querySelector('.cf2-input-group-title').textContent,
               fields: [...s.querySelectorAll('.cf2-input')].map((r) => r.dataset.input),
+              compact: s.classList.contains('cf2-input-group-compact'),
               columns: getComputedStyle(s.querySelector('.cf2-input-group-fields'))
                 .gridTemplateColumns.split(/\s+/).filter(Boolean).length })),
+          // The compact switch cards, in the order they are drawn.
+          compactGroups: [...box.querySelectorAll('.cf2-input-group-compact')].map(rect),
+          wrappedCaptions: [...box.querySelectorAll('.cf2-input')]
+            .filter((r) => r.querySelector('.cf2-input-label')
+              && r.querySelector('.cf2-input-label').getBoundingClientRect().height > 20)
+            .map((r) => r.dataset.input),
+          scopeRow: rect(row('scope')),
+          scopeRows: [...row('scope').querySelectorAll('.cf2-input-row')].map(rect),
+          scopeAdd: (() => {
+            const b = row('scope').querySelector('.cf2-input-add');
+            if (!b) return null;
+            return Object.assign(rect(b), {
+              hidden: b.classList.contains('cf2-input-add-hidden'),
+              inLastRow: !!b.closest('.cf2-input-row')
+                && b.closest('.cf2-input-row') === row('scope').querySelector('.cf2-input-row:last-of-type'),
+            });
+          })(),
+          scopeRemove: (() => {
+            const r = row('scope').querySelector('.cf2-input-remove');
+            return r ? rect(r) : null;
+          })(),
           profileRow: rect(row('reviewer_profile')),
           harnessRow: rect(row('reviewer_harness')),
           profileLabel: rect(row('reviewer_profile').querySelector('.cf2-input-label')),
@@ -194,28 +221,81 @@ const OPTIONS = {
       'neighbouring inputs without a group share a row');
     assert.equal(wide.overflow, false, 'the box does not overflow its container');
 
-    // ---- groups: coding approval, reviewer, routing and PR are blocks ---
+    // ---- one line per row: no caption wraps ----------------------------
+    // The caption track has to be as wide as the longest caption the workflow
+    // declares, or a few long rows go two lines tall while the rest stay at
+    // one and the control column stops being a column (claunch-zkknn). The
+    // fixture's longest label is 'Difficulty-based session routing' (133px),
+    // which the old 128px track wrapped; `wrappedCaptions` is measured from
+    // the rendered rows, not from the declaration list.
+    assert.deepEqual(wide.wrappedCaptions, [],
+      `no caption wraps to a second line (${wide.wrappedCaptions.join(', ')})`);
+
+    // ---- a list input's `+ add` rides in the last row (claunch-zkknn) ----
+    // It used to take a line of its own under the rows, which cost the box a
+    // full row per list input. Now it sits in the last row's trailing slot:
+    // inside that row's vertical span, and to the right of the remove button.
+    assert.equal(wide.scopeRows.length, 1, 'an empty list draws one row to type into');
+    assert.ok(wide.scopeAdd, 'the list carries its add button');
+    assert.equal(wide.scopeAdd.hidden, false, 'the last row\u2019s button is the visible one');
+    assert.ok(wide.scopeAdd.inLastRow, 'the button lives inside the last row, not under it');
+    assert.ok(wide.scopeAdd.y >= wide.scopeRows[0].y - 1
+              && wide.scopeAdd.bottom <= wide.scopeRows[0].bottom + 1,
+      `the button stays inside its row (${wide.scopeAdd.y}-${wide.scopeAdd.bottom} vs row ${wide.scopeRows[0].y}-${wide.scopeRows[0].bottom})`);
+    assert.ok(wide.scopeRemove && wide.scopeAdd.x > wide.scopeRemove.right,
+      'the button sits to the right of the row\u2019s remove button');
+    assert.ok(wide.scopeRow.h < wide.scopeRows[0].h + 24,
+      `the row costs no second line (row ${wide.scopeRow.h}px, list ${wide.scopeRows[0].h}px)`);
+
+    // ---- groups: the single-switch groups are cards, the rest are blocks --
     assert.deepEqual(wide.groups.map((g) => g.title),
-      ['Coding approval', 'PR', 'Reviewer', 'Routing'],
+      ['Coding approval', 'Merge approval', 'PR', 'Reviewer', 'Routing'],
       'each declared group gets one block, in declaration order');
     assert.deepEqual(wide.groups.map((g) => g.fields),
-      [['require_coding_approval'], ['force_pr', 'force_no_pr'],
+      [['require_coding_approval'], ['require_merge_approval'],
+       ['force_pr', 'force_no_pr'],
        ['reviewer_profile', 'reviewer_harness'],
        ['session_routing', 'delegate_profile', 'delegate_model']],
       'every member of a group is drawn inside that group');
-    // A block of one is still a block: the switch is drawn under its own
-    // heading, on a line of its own, instead of pairing with the round limit
-    // declared above it (claunch-kzun2).
+    // A group of ONE switch is a compact card, not a full-width block
+    // (claunch-zkknn): four of them cost four rows of the form to say four
+    // yes/no answers. The card keeps its own heading and its own grid, and it
+    // shares one two-column row with the next such card.
+    assert.deepEqual(wide.groups.filter((g) => g.compact).map((g) => g.title),
+      ['Coding approval', 'Merge approval'],
+      'a group of one switch is a compact card, a multi-input group is not');
+    assert.equal(wide.compactGroups.length, 2,
+      'two single-switch groups make two cards');
+    assert.ok(Math.abs(wide.compactGroups[0].y - wide.compactGroups[1].y) < 1,
+      'two consecutive switch cards share one row');
+    assert.ok(wide.compactGroups[1].x > wide.compactGroups[0].right,
+      'the second switch card is to the right of the first');
+    assert.ok(wide.compactGroups[0].w < wide.boxWidth / 2 + 20,
+      'a switch card takes one column of the box, not the whole box');
+    // The card starts on the box column and keeps the box's caption/control
+    // columns inside it, so every checkbox in a card sits on the same x as
+    // every other row's control (the card's own padding aside).
+    assert.ok(Math.abs(wide.compactGroups[0].x - wide.issue.x) < 2,
+      'a switch card starts on the box column, like the rows above it');
+    // The pair uses the box's own two columns: the second card starts where
+    // the box's second column starts, so the two grids are the same grid.
+    assert.equal(wide.columns, 2, 'the box has two columns to pair in');
+    assert.ok(wide.compactGroups[1].x > wide.compactGroups[0].right,
+      'the second switch card is in the box\'s second column');
     assert.ok(wide.codingApproval.y >= wide.maxRounds.bottom - 1,
-      'the approval block starts below the round limit instead of sharing its row');
-    assert.ok(wide.codingApproval.x < wide.issue.x + 2,
-      'the approval row starts on the box column, like the rows above it');
-    // The block starts at the box's own content edge and spans it, so its
-    // caption/control columns sit on the same x as the rows above it.
-    assert.ok(Math.abs(wide.groups[0].x - wide.issue.x) < 2,
-      'a group block starts on the box column, like the rows above it');
-    assert.ok(wide.groups[0].w > wide.boxWidth - 40,
-      'a group block spans the box');
+      'the switch cards start below the rows before them');
+    // A card's row is inset by the card's own border+padding, and by nothing
+    // else: it keeps the same caption/control grid as every other row.
+    assert.ok(wide.codingApproval.x - wide.compactGroups[0].x >= 8
+              && wide.codingApproval.x - wide.compactGroups[0].x <= 20,
+      `a card insets its row by its padding (${wide.codingApproval.x - wide.compactGroups[0].x}px)`);
+    assert.equal(wide.compactGroups[0].right - wide.codingApproval.right,
+      wide.codingApproval.x - wide.compactGroups[0].x,
+      'the inset is symmetric, so the card adds no width skew');
+    // A group of two or more switches stays a full-width block: it already
+    // pairs its own rows, and a `wide` row inside it governs the rest.
+    assert.ok(wide.groups[2].w > wide.boxWidth - 40,
+      'a block of several inputs spans the box');
     assert.ok(wide.groups[0].y >= wide.maxRounds.bottom - 1,
       'a group starts below the rows before it');
     // The block is what pairs the rows of one concern: without it a field
@@ -228,7 +308,9 @@ const OPTIONS = {
       'the delegate rows line up with each other');
     assert.ok(wide.routing.bottom <= wide.delegateProfile.y + 1,
       'a `wide` row takes the line above the pair it governs');
-    assert.ok(Math.abs(wide.routingControl.right - wide.groups[3].right) < 2
+    // The block now carries its own padding (claunch-zkknn), so the row's
+    // right edge — not the block's border box — is what a `wide` row spans.
+    assert.ok(Math.abs(wide.routingControl.right - wide.routing.right) < 2
               && wide.routingControl.w > wide.delegateProfile.w,
       'a `wide` row spans both columns of its block');
 
@@ -239,13 +321,20 @@ const OPTIONS = {
     assert.ok(wide.profileControl.x > wide.profileLabel.right,
       'the control starts after its caption');
     // A checkbox keeps the same rule as the combobox rows: caption in the
-    // caption column, box in the control column (claunch-ngfo3). Both rows
-    // measured here sit in the same box column, so their columns must align.
-    assert.ok(Math.abs(wide.forcePrLabel.x - wide.relationLabel.x) < 2,
+    // caption column, box in the control column (claunch-ngfo3). The two rows
+    // compared here sit in different containers — one inside a group card,
+    // one loose in the box — and a card carries its own padding, so the
+    // comparison is of each row's OWN column offsets: the caption starts at
+    // the row's left edge and the control at the same offset in both.
+    const inset = (label, row) => Math.round(label.x - row.x);
+    const ctlInset = (ctl, row) => Math.round(ctl.x - row.x);
+    assert.equal(inset(wide.forcePrLabel, wide.forcePr), 0,
       'a checkbox row keeps its caption in the caption column');
+    assert.equal(inset(wide.relationLabel, wide.relationRow), 0,
+      '...as the combobox rows do');
     assert.ok(wide.checkbox.x > wide.forcePrLabel.right,
       'the checkbox sits to the right of its caption');
-    assert.ok(Math.abs(wide.checkbox.x - wide.relationControl.x) < 2,
+    assert.equal(ctlInset(wide.checkbox, wide.forcePr), ctlInset(wide.relationControl, wide.relationRow),
       'the checkbox aligns with the controls of the neighbouring rows');
 
     // ---- help is folded until asked for ---------------------------------
@@ -282,7 +371,12 @@ const OPTIONS = {
     // The layout the box replaced stacked every input, help and all: ten
     // inputs measured ~1150px at this width. A block layout would cross this
     // bound again without failing anything else here.
-    assert.ok(folded < 600, `the folded box stays short (${folded}px)`);
+    //
+    // Measured on THIS fixture (claunch-zkknn): 705px as shipped, 721px with
+    // `cflowInputGroupCompact` forced to false — same tree, same browser, the
+    // pairing rule off. 710 sits between the two, so this goes red when a
+    // single-switch group stops being drawn as a paired card.
+    assert.ok(folded < 710, `the folded box stays short (${folded}px)`);
     await page.evaluate(() => {
       for (const row of document.querySelectorAll('#new-inputs .cf2-input')) {
         row.classList.remove('help-open');
@@ -307,8 +401,9 @@ const OPTIONS = {
       await page.setViewportSize({ width, height: 900 });
       const narrow = await measure();
       assert.equal(narrow.columns, 1, `${width}: one input to a row`);
-      assert.deepEqual(narrow.groups.map((g) => g.columns), [1, 1, 1, 1],
-        `${width}: a group block is one column too`);
+      assert.deepEqual(narrow.groups.map((g) => g.columns),
+        narrow.groups.map(() => 1),
+        `${width}: every group block (and switch card) is one column too`);
       assert.ok(narrow.delegateModel.y > narrow.delegateProfile.bottom - 1,
         `${width}: the rows of a group stack`);
       assert.equal(narrow.overflow, false, `${width}: no horizontal overflow`);
@@ -343,6 +438,54 @@ const OPTIONS = {
         `${formWidth}px of form width is ${columns} column(s), measured on ${got.formWidth}px`);
     }
     await page.evaluate(() => { document.getElementById('new-session').style.width = ''; });
+
+    // ---- the box's other two hosts (claunch-zkknn) ----------------------
+    // This box is drawn in three places: the new-session form, the run page's
+    // "Start a workflow" panel (.wf-start, 720px max) and the quick-fork
+    // modal (much narrower). Only the first sits inside a `session-form`
+    // container, so a rule keyed on that container protects one host and
+    // leaves the other two with a 200px caption track inside a 224px row
+    // and a control of no width at all. Measured on master: the modal gave
+    // every control 66px; with the caption track widened and the guard keyed
+    // on the form, the same modal gave 0-13px. So the host is checked here,
+    // at its narrowest, by drawing the same box outside any form.
+    for (const [hostWidth, label] of [[720, 'start panel'], [560, 'quick-fork modal']]) {
+      const host = await page.evaluate(([fields, width]) => {
+        const wrap = document.createElement('div');
+        wrap.className = 'wf-start';
+        wrap.style.maxWidth = `${width}px`;
+        const box = document.createElement('div');
+        box.className = 'cf2-inputs';
+        wrap.appendChild(box);
+        document.body.appendChild(wrap);
+        cflowInputsForm(box, fields, [], null);
+        const rows = [...box.querySelectorAll('.cf2-input')];
+        const rect = (e) => { const r = e.getBoundingClientRect();
+          return { x: r.x, y: r.y, w: r.width, h: r.height, right: r.right, bottom: r.bottom }; };
+        const out = {
+          box: rect(box),
+          overflow: box.scrollWidth > box.clientWidth + 1,
+          columns: getComputedStyle(box).gridTemplateColumns.split(/\s+/).filter(Boolean).length,
+          wrappedCaptions: rows
+            .filter((r) => r.querySelector('.cf2-input-label').getBoundingClientRect().height > 20)
+            .map((r) => r.dataset.input),
+          // A control with no room left is the failure this guards: it is not
+          // an overflow (the grid squeezes rather than spills).
+          squeezed: rows
+            .filter((r) => r.dataset.type !== 'bool')
+            .map((r) => ({ name: r.dataset.input,
+                           w: r.querySelector('.cf2-input-control').getBoundingClientRect().width }))
+            .filter((c) => c.w < 80),
+        };
+        wrap.remove();
+        return out;
+      }, [FIELDS, hostWidth]);
+      assert.equal(host.wrappedCaptions.length, 0,
+        `${label}: no caption wraps to a second line (${host.wrappedCaptions.join(', ')})`);
+      assert.deepEqual(host.squeezed, [],
+        `${label}: every control keeps a usable width (${JSON.stringify(host.squeezed)})`);
+      assert.equal(host.overflow, false, `${label}: the box does not overflow`);
+    }
 
     assert.deepEqual(errors, [], `the page ran without errors: ${errors.join('; ')}`);
     console.log('cflow2inputs_browser: ok');
