@@ -113,3 +113,71 @@ def test_the_route_builds_member_links_off_the_loop(home, tmp_path, monkeypatch)
             await client.close()
 
     asyncio.run(run())
+
+
+def test_the_mesh_list_builds_every_member_links_off_the_loop(home, tmp_path, monkeypatch):
+    """``GET /api/mesh`` carries every mesh's table and builds each off the loop.
+
+    The full list answer is ``mesh_info`` once per mesh, so it was the same
+    stall as /api/mesh/<name>, repeated (claunch-qfjsn). The rail view, which
+    carries no table, is unchanged.
+    """
+    from claude_launcher.daemon.manager import SessionManager
+
+    _register_py_harness()
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    threads = []
+    real = mesh_mod.Mesh.member_edge_snapshot
+
+    def spy(self, only=None):
+        build = real(self, only)
+
+        def wrapped():
+            threads.append(threading.get_ident())
+            return build()
+
+        return wrapped
+
+    monkeypatch.setattr(mesh_mod.Mesh, "member_edge_snapshot", spy)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        loop_thread = threading.get_ident()
+        try:
+            team = await _team(mgr, mm, proj)
+            team.member_edges[team.member_key("a", "c")] = False
+            mm.create("empty")
+            for query in ("", "?state=all"):
+                threads.clear()
+                resp = await client.get(f"/api/mesh{query}", headers=BEARER)
+                assert resp.status == 200, await resp.text()
+                doc = await resp.json()
+                seen = list(threads)
+                by_name = {m["name"]: m for m in doc["meshes"]}
+                assert set(by_name) == {"team", "empty"}
+                assert "outgoing" in doc and "relay" in doc
+                got = by_name["team"]
+                assert {"a", "b", "c"} <= {m["handle"] for m in got["members"]}
+                expect = team.member_edge_table(
+                    None if query else [m["handle"] for m in got["members"]]
+                )
+                assert got["member_links"] == expect
+                assert {(e["a"], e["b"]): e["enabled"] for e in expect}[("a", "c")] is False
+                assert by_name["empty"]["member_links"] == []
+                assert len(seen) == 2 and loop_thread not in seen, (
+                    "a mesh's pair loop ran on the event loop's thread"
+                )
+            # The rail view still leaves the table out and builds none.
+            threads.clear()
+            resp = await client.get("/api/mesh?view=rail", headers=BEARER)
+            assert resp.status == 200
+            doc = await resp.json()
+            assert all("member_links" not in m for m in doc["meshes"])
+            assert threads == []
+        finally:
+            await client.close()
+
+    asyncio.run(run())

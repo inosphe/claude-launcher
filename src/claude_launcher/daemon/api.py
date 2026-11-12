@@ -9312,25 +9312,34 @@ async def h_mesh_list(request: web.Request) -> web.Response:
     state = str(request.query.get("state") or mesh_mod.DEFAULT_MEMBER_STATE)
     if not rail_view and not mesh_mod.valid_member_state(state):
         return json_error(400, f"invalid member state: {state!r}")
-    return json_response(
-        {
-            # The rail view is what the sidebar polls: names, local members
-            # and counts. The member graph (every pair of every member, with
-            # its state) was 480KB of the 525KB full answer on a nine-mesh
-            # daemon, and only the mesh page and the flow view draw it -- they
-            # fetch /api/mesh/<name>, which still carries it.
-            "meshes": [
-                mm.mesh_rail_info(m) if rail_view else mm.mesh_info(m, state=state)
-                for m in mm.list()
-                if projects.matches(m.project, project_filter)
-            ],
+    meshes = [m for m in mm.list() if projects.matches(m.project, project_filter)]
+    if rail_view:
+        # The rail view is what the sidebar polls: names, local members and
+        # counts. The member graph (every pair of every member, with its
+        # state) was 480KB of the 525KB full answer on a nine-mesh daemon,
+        # and only the mesh page and the flow view draw it -- they fetch
+        # /api/mesh/<name>, which still carries it.
+        return json_response({
+            "meshes": [mm.mesh_rail_info(m) for m in meshes],
             "outgoing": mm.outgoing_list(),
-            "relay": (
-                _relay_rail(request.app["relay_state"]())
-                if rail_view else request.app["relay_state"]()
-            ),
-        }
+            "relay": _relay_rail(request.app["relay_state"]()),
+        })
+    # The full answer carries every mesh's member graph. Built on the loop it
+    # is the same multi-second stall /api/mesh/<name> had (claunch-qfjsn,
+    # claunch-1o4bz.1.1), once per mesh. As there: the rest of each mesh is
+    # encoded here, since it shares objects with live state, and each mesh's
+    # pair table is built
+    # and encoded on a worker thread from copies taken on the loop, then
+    # joined in as that mesh's last key.
+    infos = [mm.mesh_info(m, state=state, defer_links=True) for m in meshes]
+    builders = [info.pop("member_links") for info in infos]
+    heads = [_dumps(info) for info in infos]
+    tail = _dumps({"outgoing": mm.outgoing_list(), "relay": request.app["relay_state"]()})
+    links = await asyncio.to_thread(lambda: [_dumps(build()) for build in builders])
+    body = ", ".join(
+        head[:-1] + ', "member_links": ' + link + "}" for head, link in zip(heads, links)
     )
+    return json_text_response('{"meshes": [' + body + "], " + tail[1:])
 
 
 #: The relay round-trip readings (relay_uplink.RelayUplink.latency). They
