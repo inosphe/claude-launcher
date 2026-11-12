@@ -452,18 +452,27 @@ def test_every_land_starts_unarmed():
 
 
 def test_the_gate_answer_arms_the_round():
-    """The gate returns ok only for merge-by-agent (every other answer ends
-    land), so the node after the call is that answer's."""
+    """Two answers come back ``ok`` now: ``merge-by-agent`` and ``retry``
+    (claunch-304cj). Only the first is a self landing, so the node after the
+    call reads the gate's ``self_merge`` value instead of assuming the ok
+    answer was merge-by-agent."""
     doc = _doc()
     tree = _find(doc["procedures"]["land"]["body"], "id", "landing-target")
     miss = _find(tree, "id", "landing-target-reroute")["cond"][-1]["else"]
     ids = [n.get("id") for n in miss]
     assert ids == ["landing-target-ask", "landing-target-arm"], ids
-    assert miss[1]["with"]["armed"] is True and miss[1]["bind"] == "self_merge"
+    assert miss[1]["with"]["armed"] == "$data.landing_route.self_merge", miss[1]
+    assert miss[1]["bind"] == "self_merge", miss[1]
     gate = doc["procedures"]["landing-target-gate"]
-    ok_returns = [c for c in _find(gate["body"], "call", "ask-user")["cases"].values()
-                  if c.get("return") == "ok"]
-    assert [c["value"]["decision"] for c in ok_returns] == ["merge-by-agent"]
+    cases = _find(gate["body"], "call", "ask-user")["cases"]
+    # merge-by-agent's ok carries the mark; retry's ok is inside its own tree
+    # and clears it, because a round with a receiver lands through the request
+    assert cases["merge-by-agent"]["value"]["decision"] == "merge-by-agent"
+    assert cases["merge-by-agent"]["value"]["self_merge"] is True, cases["merge-by-agent"]
+    nested = [branch for node in cases["retry"] if "cond" in node
+              for branch in node["cond"] if (branch.get("then") or {}).get("return") == "ok"]
+    assert len(nested) == 1, nested
+    assert nested[0]["then"]["value"]["self_merge"] is False, nested[0]
 
 
 def test_the_record_step_marks_the_unrun_sweep_and_tells_the_leader():
