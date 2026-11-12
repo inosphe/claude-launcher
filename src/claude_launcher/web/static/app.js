@@ -66906,6 +66906,11 @@ function dismissNotice(key) {
   const rec = notices.get(key);
   if (!rec) return;
   notices.delete(key);
+  // A card that is gone has no order left to keep: drop the send-to-back
+  // stamp with it, so a request that comes back (Show card, a reminder
+  // fired) lands where its own arrival says rather than below every card
+  // because of a press made on the card that used to be here.
+  noticeDeferredAt.delete(key);
   if (rec.timer) clearTimeout(rec.timer);
   // Marked, not only removed: a card still held by noticeCardAdd is not on
   // the page yet, and the release that puts held cards up must not revive
