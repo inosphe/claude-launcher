@@ -95,7 +95,7 @@ from typing import (
 from .. import (
     beads_db, beads_meta, cli_beads, reports as reports_mod, store, workspaces,
 )
-from . import actors
+from . import actors, beads_relay
 from .session import (
     CATEGORY_DELAYED, CATEGORY_FAILED, CATEGORY_HOLD, CATEGORY_PAUSED, CATEGORY_RUNNING,
     STATUS_BUSY, STATUS_IDLE, Session,
@@ -1657,6 +1657,309 @@ class LocalBackend:
         return set()
 
 
+class RemoteUnavailable(cli_beads.BeadsError):
+    """The board could not be reached at all, naming the layer that failed."""
+
+
+class RemoteUnsupported(cli_beads.BeadsError):
+    """A ``br`` argv this backend cannot map onto the peer's HTTP surface.
+
+    Raised rather than answered with an empty result: an empty board and a
+    call that failed must not look the same, because :meth:`Board.issues`
+    caches whatever it gets and every view then paints a board with nothing
+    on it. Mapping the remaining argv shapes is step 4 of claunch-6hhbz.
+    """
+
+
+class RemoteBackend:
+    """A board another daemon hosts, reached through ``/peer/beads/<board>``.
+
+    ``machine`` is the relay backend name of the hosting daemon
+    (``beads.remote.<board>`` in the settings); ``board`` is that board's own
+    name in the host's ``beads.boards`` registry.
+
+    Two boundaries are load-bearing, and both refuse instead of guessing:
+
+    **What a call may be.** Only argv shapes this class can map onto a
+    ``bd serve`` operation are carried. ``bd serve``'s HTTP surface is not
+    ``br``'s argv surface -- measured on bd 1.3.4: there is no
+    ``issues:list``, ``sort`` accepts ``created``/``priority`` and refuses
+    ``updated_at``, and a write is a ``PATCH`` carrying a ``patch`` object
+    rather than the flags ``br`` spells. Reconciling those is step 4 of this
+    epic, so an unmapped argv raises :class:`RemoteUnsupported`.
+
+    **What a failure means.** :meth:`available` keeps the ``bool`` signature
+    twelve call sites depend on, and :meth:`unavailable_reason` carries the
+    layer that failed (see :mod:`daemon.beads_relay` for the five reasons).
+    """
+
+    #: This backend crosses a network to another host. REQUIRED: :class:`Board`
+    #: reads it at construction and REFUSES a backend that does not declare
+    #: one, because the value decides whether this process may write the
+    #: board's configuration. Declaring ``"remote"`` is what makes
+    #: ``config set``/``delete``/``edit`` and ``ensure`` refused.
+    transport = "remote"
+
+    def __init__(
+        self,
+        machine: str,
+        board: str,
+        *,
+        transport: Optional[Callable] = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.machine = machine
+        self.board = board
+        #: ``(machine, path, body) -> dict``, set by the daemon
+        #: (:meth:`MeshManager.peer_http_json`). A test hands in a fake.
+        self._transport = transport
+        self._clock = clock
+        #: Why the last failed call failed, as the view prints it.
+        self._reason: Optional[str] = None
+
+    def bind(self, transport: Callable) -> None:
+        """Give this backend its way across the link.
+
+        Separate from ``__init__`` because :class:`Board` is built before the
+        mesh manager is (``api.build_app``), and the mesh manager is what
+        holds the link.
+        """
+        self._transport = transport
+
+    # ---- the BoardBackend protocol -------------------------------------- #
+    async def run(self, argv: List[str], cwd: str) -> Tuple[int, str, str]:
+        """Run one composed command and answer ``(code, stdout, stderr)``.
+
+        The answer is JSON text, exactly as ``br`` would have printed it, so
+        :meth:`Board.br`'s parsing is the same for both backends.
+        """
+        op, payload = self._operation(argv)
+        doc = await self._call(op, payload)
+        return 0, json.dumps(doc, ensure_ascii=False), ""
+
+    async def exists(self, ref: beads_db.BoardRef) -> bool:
+        """Whether the board is there: a readiness probe.
+
+        ``ref.exists()`` is an ``is_file`` on THIS machine's disk, which is
+        the wrong disk for a board on another host and would answer ``False``
+        for every remote board.
+        """
+        return self.available()
+
+    async def ensure(self, beads_dir: Path) -> bool:
+        """Never writes a remote board's configuration (claunch-6hhbz step 2).
+
+        Declaring the custom statuses is a ``config.set``, and a board's
+        configuration belongs to the host that owns it. That host has already
+        declared them, so ``False`` -- "nothing was written" -- is both the
+        truthful answer and the one :meth:`Board._ensure_policy` expects.
+        """
+        return False
+
+    def available(self) -> bool:
+        """Whether this backend is WIRED to reach its board.
+
+        Deliberately not a network probe. Twelve call sites ask this
+        synchronously -- on the daemon's event loop, once per board view and
+        once per session list -- and a round trip there would hold the loop
+        for the timeout of a dead link. What they are asking is "is there a
+        backend that can answer for this board", and for a remote board the
+        answer is "yes, the link" as soon as the daemon wired one.
+
+        Reachability is reported where it is actually learned: the call
+        itself raises :class:`RemoteUnavailable` naming the layer
+        (:meth:`_classify`), and :meth:`Board.unavailable_reason` carries
+        that into the view. A bool that also meant "reachable" would have to
+        be wrong somewhere -- it cannot be both cheap and current -- and
+        being wrong in the "the board is not there" direction is the failure
+        this epic exists to remove.
+        """
+        return self._transport is not None
+
+    def unavailable_reason(self) -> Optional[str]:
+        """The layer the last failed call named, or ``None``.
+
+        Set when a call fails and cleared when one succeeds; this is what
+        fills the Beads page's ``error`` field, so the five failure layers
+        stay distinguishable instead of collapsing into one ``False``.
+        """
+        return self._reason
+
+    async def capabilities(self) -> Set[str]:
+        """What the board host's tracker says it can do.
+
+        Read through the relay, so the set is the host's own account.
+        :meth:`Board.capabilities` filters it through the call policy after
+        this returns -- this answers "what can the tracker do", not "what
+        will this daemon allow".
+        """
+        try:
+            doc = await self._call("context", {})
+        except cli_beads.BeadsError:
+            return set()
+        caps = doc.get("capabilities") if isinstance(doc, dict) else None
+        return {str(c) for c in (caps or []) if isinstance(c, str)}
+
+    # ---- internals ------------------------------------------------------ #
+    async def _call(self, op: str, payload: dict) -> dict:
+        if self._transport is None:
+            self._reason = beads_relay.reason_text("no_link",
+                                                   machine=self.machine)
+            raise RemoteUnavailable(self._reason)
+        try:
+            doc = await self._transport(
+                self.machine, f"/peer/beads/{self.board}",
+                {"op": op, "payload": payload},
+            )
+        except Exception as exc:  # noqa: BLE001 -- PeerError, MeshError, a 4xx
+            error = _remote_error(exc, self.machine, self.board)
+            self._reason = str(error)
+            raise error from None
+        self._reason = None
+        return doc if isinstance(doc, dict) else {}
+
+    def _operation(self, argv: List[str]) -> Tuple[str, dict]:
+        """Map one ``br`` argv onto ``(operation, payload)``, or refuse.
+
+        ``Board._run_planned`` hands over the full ``br`` invocation
+        (``["br", "--db", <path>, "--actor", <who>, ...]``), so the global
+        options come first and their values must be skipped as pairs before
+        the subcommand is read.
+        """
+        words = list(argv)
+        if words and words[0] == cli_beads.BINARY:
+            words = words[1:]
+        cleaned: List[str] = []
+        skip = False
+        for word in words:
+            if skip:
+                skip = False
+                continue
+            if word in ("--db", "--actor"):
+                skip = True
+                continue
+            if word == "--json":
+                continue
+            cleaned.append(word)
+        if not cleaned:
+            raise RemoteUnsupported(
+                f"board {self.board!r}: an empty br command has no remote form"
+            )
+        head, rest = cleaned[0], cleaned[1:]
+        if head == "list":
+            return "list", _list_payload(rest)
+        if head == "show" and rest:
+            return "get", {"id": rest[0]}
+        if head in ("stats", "status"):
+            return "stats", {}
+        raise RemoteUnsupported(
+            f"board {self.board!r}: `br {' '.join(cleaned)[:60]}` has no "
+            f"remote form yet — mapping br's argv onto bd serve's HTTP "
+            f"surface is step 4 of claunch-6hhbz, and until then it is "
+            f"refused rather than answered empty, because a board that looks "
+            f"empty and a call that failed must not be the same answer"
+        )
+
+
+def _list_payload(args: List[str]) -> dict:
+    """The query ``br list``'s flags become, in ``bd serve``'s vocabulary.
+
+    Only the flags both surfaces agree on are carried. ``--offset`` is
+    deliberately absent: it does not exist on bd's server mode (the epic's
+    measurement table), and ``sort`` is renamed to the value bd accepts
+    (``created``, not ``created_at``).
+    """
+    payload: dict = {}
+    words = list(args)
+    i = 0
+    while i < len(words):
+        word = words[i]
+        value = None
+        if word.startswith("--") and "=" in word:
+            word, value = word.split("=", 1)
+        if word == "--all":
+            payload["all"] = True
+        elif word in ("--limit", "--status", "--assignee", "--priority",
+                      "--sort", "--reverse"):
+            if value is None:
+                i += 1
+                value = words[i] if i < len(words) else ""
+            if word == "--limit":
+                payload["limit"] = int(value) if value.isdigit() else 0
+            elif word == "--sort":
+                mapped = _sort_name(value)
+                if mapped is not None:
+                    payload["sort"] = mapped
+            elif word == "--reverse":
+                payload["direction"] = "asc"
+            elif word == "--priority":
+                payload["priority"] = int(value) if value.lstrip("-").isdigit() else value
+            else:
+                payload[word[2:]] = value
+        i += 1
+    return payload
+
+
+#: ``br``'s sort names to ``bd serve``'s. The two surfaces disagree on
+#: ``created_at``/``created``; ``updated_at`` has no bd equivalent at all
+#: (measured: ``"updated_at" is not one of created, priority``).
+#:
+#: An unmappable name is DROPPED rather than substituted. Substituting
+#: ``priority`` would assert an ordering nobody asked for, which is a wrong
+#: answer stated confidently; dropping it leaves bd's own default order,
+#: which is at least the order the tracker chose. Both are approximations and
+#: step 4 owns closing the gap -- dropping is the one that does not invent a
+#: claim.
+SORT_NAMES = {
+    "created": "created",
+    "created_at": "created",
+    "priority": "priority",
+}
+
+
+def _sort_name(value: str) -> Optional[str]:
+    return SORT_NAMES.get(str(value or "").strip())
+
+
+def _remote_error(exc: BaseException, machine: str, board: str) -> cli_beads.BeadsError:
+    """Turn a link failure into a message naming the layer that failed.
+
+    The layer is READ, not guessed: the board host puts
+    :func:`beads_relay.wire_reason`'s token in its refusal and the token
+    survives both text-only hops. Prose matching stays as the fallback for a
+    refusal that predates the token, but it is a fallback -- measured before
+    it: 401, 503 and 404 all arrived as "no board route" when the layer had
+    to be re-guessed from the message.
+    """
+    text = str(exc)
+    lowered = text.lower()
+    reason = beads_relay.reason_of(text)
+    if reason is None:
+        reason = "no_route"
+        if "bad mesh peer token" in text or "unauthorized" in lowered:
+            reason = "unauthorized"
+        elif "no mesh named" in text or "not connected" in lowered:
+            reason = "no_link"
+        # ``_mesh_linking`` and ``peer_http_json`` refuse LOCALLY on the
+        # caller's daemon, before any relay is crossed, so their messages can
+        # never carry a token. They are read here by their own words -- the
+        # review measured this: "no relay link to <machine>" used to fall
+        # through to the no_route default and report a board route the caller
+        # never asked for.
+        elif "no relay link to" in lowered:
+            reason = "no_link"
+        elif "relays (" in lowered and "registered on" in lowered:
+            reason = "duplicate"
+        elif "unreachable" in lowered or "timeout" in lowered:
+            reason = "no_link"
+        elif "no board named" in text or "unknown_board" in text:
+            reason = "unknown_board"
+        elif "not ready" in lowered:
+            reason = "not_ready"
+    line = beads_relay.reason_text(reason, machine=machine, board=board)
+    return RemoteUnavailable(f"{line} — {beads_relay.strip_wire(text)}")
+
+
 class Board:
     """One daemon's access to every repository board its sessions live in.
 
@@ -1680,14 +1983,32 @@ class Board:
         clock: Callable[[], float] = time.monotonic,
         deadline: float = BR_DEADLINE,
         backend: Optional[BoardBackend] = None,
+        remote_for: Optional[Callable[[str], Optional[str]]] = None,
+        remote_transport: Optional[Callable] = None,
     ) -> None:
         self._backend: BoardBackend = backend or LocalBackend(
             runner, clock=clock, deadline=deadline
         )
-        #: Which side of the network this board's backend reaches it from.
-        #: Read once, at construction, through :func:`_transport_of` -- which
-        #: REFUSES a backend that does not say. See that function for why an
-        #: omitted declaration must not be read as ``local``.
+        #: ``board name -> the relay machine hosting it``, or ``None`` when
+        #: this daemon hosts every board it knows. A board with no entry is
+        #: LOCAL: that is what every board was before remote access existed,
+        #: so absence must keep meaning "this daemon runs br itself".
+        self._remote_for = remote_for or beads_db.remote_host
+        #: ``(machine, path, body) -> dict`` for remote boards, set by the
+        #: daemon once the mesh manager exists (:meth:`bind_remote`).
+        self._remote_transport = remote_transport
+        #: Backends for remote boards, by board name. Built on first use and
+        #: kept, because each holds its own availability cache.
+        self._remotes: Dict[str, RemoteBackend] = {}
+        #: Which side of the network the DEFAULT backend reaches a board
+        #: from. Read once, at construction, through :func:`_transport_of`
+        #: -- which REFUSES a backend that does not say. See that function
+        #: for why an omitted declaration must not be read as ``local``.
+        #:
+        #: Per-board transport is :meth:`transport_for`. This value stays the
+        #: default backend's own declaration so the twelve existing call
+        #: sites keep their meaning; a caller asking about a specific board
+        #: asks :meth:`transport_for` instead.
         self.transport = _transport_of(self._backend)
         self._root_for = root_for or _board_root
         self._clock = clock
@@ -1742,18 +2063,103 @@ class Board:
         self._policy_seen: Dict[str, tuple] = {}
 
     # ---- availability -------------------------------------------------- #
+    def backend_for(self, root: Optional[Path]) -> BoardBackend:
+        """The backend that answers for ``root``'s board.
+
+        LOCAL unless ``beads.remote.<board>`` names a machine
+        (:func:`beads_db.remote_host`). The lookup is per CALL rather than
+        per daemon because the registry is a setting the operator edits while
+        the daemon runs, and a cached answer would keep sending a board's
+        calls to the host it was moved off.
+        """
+        ref = self.ref_for(root) if root is not None else None
+        if ref is None:
+            return self._backend
+        machine = self._remote_for(ref.name)
+        if not machine:
+            return self._backend
+        backend = self._remotes.get(ref.name)
+        if backend is None or backend.machine != machine:
+            backend = RemoteBackend(
+                machine, ref.name, transport=self._remote_transport,
+                clock=self._clock,
+            )
+            self._remotes[ref.name] = backend
+        elif self._remote_transport is not None and backend._transport is None:
+            backend.bind(self._remote_transport)
+        return backend
+
+    def transport_for(self, root: Optional[Path]) -> str:
+        """Which side of the network ``root``'s board is reached from.
+
+        The call policy reads this: an entry that names ``"remote"`` is
+        refused only there, and the difference between a local board and a
+        remote one is exactly what decides whether this daemon may write a
+        board's configuration.
+        """
+        return self.backend_for(root).transport
+
+    def bind_remote(self, transport: Optional[Callable]) -> None:
+        """Give every remote backend (and any made later) its link.
+
+        Called by the daemon once the mesh manager exists, which is after
+        this object is built (``api.build_app``).
+
+        ``None`` is a real answer: a mesh that cannot cross to a peer (a
+        daemon with no relay, or a test's message-sink double) leaves every
+        remote board unwired, and each then reports "no relay link to
+        <machine>" instead of raising on a missing attribute.
+        """
+        self._remote_transport = transport
+        for backend in self._remotes.values():
+            backend.bind(transport)
+
     def available(self) -> bool:
         """Whether this board's backend can be run at all (a fake runner
         counts).
 
         The caching and the PATH walk are the backend's business now
-        (:meth:`LocalBackend.available`); this answers for every one of the
-        call sites that ask a board whether the tracker is there, and keeps
-        its no-argument signature because several of them do not have a
-        board to name -- ``session_view`` starts from ``"root": None`` and
-        ``winddown`` asks before it has resolved one.
+        (:meth:`LocalBackend.available`); this answers for the call sites
+        that ask before they have a board in hand, and keeps its
+        no-argument signature because several of them do not have one --
+        ``session_view`` starts from ``"root": None`` and ``winddown`` asks
+        before it has resolved a board.
+
+        :meth:`available_for` is the per-board question; this one is the
+        default backend's answer.
         """
         return self._backend.available()
+
+    def available_for(self, root: Optional[Path]) -> bool:
+        """Whether ``root``'s board can be reached, whichever side it is on."""
+        return self.backend_for(root).available()
+
+    def unavailable_reason(self, root: Optional[Path] = None) -> Optional[str]:
+        """Why the backend for ``root`` says it cannot reach the board.
+
+        ``None`` when it can (or when the backend has no opinion -- a local
+        ``br`` that is missing is named by the caller, not here). This is
+        what fills the Beads page's ``error`` field, so the five failure
+        layers stay distinguishable instead of collapsing into one False.
+        """
+        backend = self.backend_for(root)
+        reason = getattr(backend, "unavailable_reason", None)
+        if reason is None:
+            return None
+        return reason()
+
+    def _local_missing_reason(self) -> str:
+        """The ``br`` absent from this machine, in the relay's own words.
+
+        Spelled through :func:`beads_relay.reason_text` rather than inline so
+        the local case and the four remote ones read as one family; an
+        operator matching on ``local: `` finds both.
+        """
+        return beads_relay.reason_text("local_missing")
+
+    async def capabilities_for(self, root: Optional[Path]) -> Set[str]:
+        """What this daemon will stand behind for ``root``'s board."""
+        return exposed_capabilities(await self.backend_for(root).capabilities())
 
     async def capabilities(self) -> Set[str]:
         """What this daemon will stand behind on this board, not what the
@@ -1842,6 +2248,11 @@ class Board:
         ref = self.ref_for(root)
         if ref is None:
             return False
+        if self._remote_for(ref.name):
+            # A remote board is declared, not found: its database is on
+            # another machine's disk, so every local existence test here
+            # would answer about the wrong disk and say no.
+            return True
         if ref.exists():
             return True
         if (Path(ref.root) / cli_beads.BEADS_DIR / cli_beads.JSONL_NAME).is_file():
@@ -1849,12 +2260,21 @@ class Board:
         return cli_beads.autocreatable(ref)
 
     # ---- running br ----------------------------------------------------- #
-    async def _run(self, argv: List[str], cwd: str) -> Tuple[int, str, str]:
-        """Run ``argv`` through the backend and answer ``(code, stdout,
-        stderr)``, or raise :class:`cli_beads.BeadsError` once it has run
-        past the deadline -- so the caller's board lock is released
-        (claunch-9urxl)."""
-        return await self._backend.run(argv, cwd)
+    async def _run(self, argv: List[str], cwd: str,
+                   root: Optional[Path] = None) -> Tuple[int, str, str]:
+        """Run ``argv`` through the backend for ``root`` and answer ``(code,
+        stdout, stderr)``, or raise :class:`cli_beads.BeadsError` once it has
+        run past the deadline -- so the caller's board lock is released
+        (claunch-9urxl).
+
+        ``root`` names the board, which is what decides whether the command
+        runs locally or travels to the host that owns it. A caller without a
+        board in hand (``create_board``/``init_board``'s thread-side runner)
+        gets the default backend, which is the local one.
+        """
+        if root is None:
+            return await self._backend.run(argv, cwd)
+        return await self.backend_for(root).run(argv, cwd)
 
     async def create_board(self, ref: beads_db.BoardRef) -> None:
         """Bring ``ref``'s database into being — the daemon's side of
@@ -1865,6 +2285,14 @@ class Board:
         running of it differs, because this one must not block the event
         loop. Called with the board's lock already held.
         """
+        if self._remote_for(ref.name):
+            # Creating a board is the host's own act -- `br init` writes where
+            # it stands, and a remote board's database lives on another
+            # machine's disk. Nothing here could create it.
+            raise BeadsUnavailable(
+                f"board {ref.name!r} is hosted by {self._remote_for(ref.name)} "
+                f"— create it on that daemon, not here"
+            )
         if not self.available():
             raise BeadsUnavailable(
                 f"'{cli_beads.BINARY}' is not installed on the daemon machine"
@@ -1890,6 +2318,14 @@ class Board:
         Taken under the board's lock, so it cannot race the first ``br``
         call that would create the same database on its own.
         """
+        if self._remote_for(ref.name):
+            # Same reasoning as create_board: setting a board up writes its
+            # database, its policy and its .gitignore on the host that owns
+            # it, and that is not this machine.
+            raise BeadsUnavailable(
+                f"board {ref.name!r} is hosted by {self._remote_for(ref.name)} "
+                f"— set it up on that daemon, not here"
+            )
         if not self.available():
             raise BeadsUnavailable(
                 f"'{cli_beads.BINARY}' is not installed on the daemon machine"
@@ -1910,7 +2346,8 @@ class Board:
         self.invalidate(root)
         return result
 
-    async def _ensure_policy(self, beads_dir: Path) -> None:
+    async def _ensure_policy(self, beads_dir: Path,
+                             root: Optional[Path] = None) -> None:
         """Make sure ``beads_dir``'s policy declares the custom statuses.
 
         :meth:`BoardBackend.ensure`, looked at again only when the file or
@@ -1958,7 +2395,8 @@ class Board:
         now = stamp()
         if self._policy_seen.get(key) == now:
             return
-        if self.transport != "local":
+        backend = self.backend_for(root) if root is not None else self._backend
+        if backend.transport != "local":
             # Stamped as looked at: this asks the same question every time
             # otherwise, and the answer cannot change while the backend is
             # the one it is.
@@ -1966,13 +2404,13 @@ class Board:
                 "beads: not declaring statuses in %s -- %s reaches the board "
                 "over a transport that may not write its configuration "
                 "(%s)",
-                target, type(self._backend).__name__,
+                target, type(backend).__name__,
                 call_policy_operation_reason("config.set") or "",
             )
             self._policy_seen[key] = now
             return
         try:
-            await self._backend.ensure(beads_dir)
+            await backend.ensure(beads_dir)
         except OSError as exc:
             log.warning("beads: could not declare statuses in %s: %s", target, exc)
         self._policy_seen[key] = stamp()
@@ -1999,9 +2437,12 @@ class Board:
         the database: a write, a read of a board whose database is gone
         (``br`` rebuilds it from the tracked JSONL), and ``init``.
         """
-        if not self.available():
+        backend = self.backend_for(root)
+        if not backend.available():
+            reason = self.unavailable_reason(root)
             raise BeadsUnavailable(
-                f"'{cli_beads.BINARY}' is not installed on the daemon machine"
+                reason or f"'{cli_beads.BINARY}' is not installed on the "
+                           f"daemon machine"
             )
         # The one place a command is refused. It is here rather than at a
         # route because there are several ways in (this daemon's own sweep,
@@ -2010,16 +2451,19 @@ class Board:
         #
         # The backend's transport goes in because some entries are refused on
         # one side only -- a remote caller does not write a board's
-        # configuration, a local one may (see the table).
-        refused = call_policy_reason(args, self.transport)
+        # configuration, a local one may (see the table). It is the transport
+        # of THIS board's backend, read per call: a fleet can reach one board
+        # locally and another across a network, and the policy's question is
+        # about the board the command is for.
+        refused = call_policy_reason(args, backend.transport)
         if refused is not None:
             raise call_policy_refusal(refused)
         ref = ref or self.ref_for(root)
         assert ref is not None  # root is not None here; ref_for only nulls on that
         beads_dir = Path(ref.root) / cli_beads.BEADS_DIR
         key = str(root)
-        if args and _reads_only(args) and await self._backend.exists(ref):
-            await self._ensure_policy(beads_dir)
+        if args and _reads_only(args) and await backend.exists(ref):
+            await self._ensure_policy(beads_dir, root)
             out = await self._run_planned(ref, root, args, actor)
         else:
             lock = self._locks.setdefault(key, asyncio.Lock())
@@ -2028,13 +2472,13 @@ class Board:
                 # creating the board is a step of its own, and two callers
                 # that each read "missing" outside the lock would both run it.
                 if (
-                    not await self._backend.exists(ref)
+                    not await backend.exists(ref)
                     and not (beads_dir / cli_beads.JSONL_NAME).is_file()
                     and cli_beads.autocreatable(ref)
                     and args[:1] != ["init"]
                 ):
                     await self.create_board(ref)
-                await self._ensure_policy(beads_dir)
+                await self._ensure_policy(beads_dir, root)
                 out = await self._run_planned(ref, root, args, actor)
         if args and not _reads_only(args):
             self.invalidate(root)
@@ -2067,7 +2511,26 @@ class Board:
     ) -> str:
         """The ``br`` invocations :func:`cli_beads.plan` composes for ``args``,
         run in order; the last command's stdout. Shared by :meth:`br`'s locked
-        and lock-free paths."""
+        and lock-free paths.
+
+        A REMOTE board skips :func:`cli_beads.plan` entirely. That function
+        answers three local-disk questions -- is the database a file here, is
+        there a JSONL to rebuild from, is it autocreatable -- all of which are
+        about the wrong disk for a board on another host, and its refusal
+        ("no board at …") would arrive before the backend was ever reached.
+        The remote backend composes the command it can carry itself, and
+        refuses what it cannot.
+        """
+        backend = self.backend_for(root)
+        if backend.transport == "remote":
+            one = list(args) + (["--json"] if "--json" not in args else [])
+            code, out, err = await backend.run(one, str(root))
+            if code != 0:
+                detail = (err or out).strip()
+                raise cli_beads.BeadsError(
+                    f"br {' '.join(one)[:80]} failed ({code}): {detail}"
+                )
+            return out
         beads_dir = Path(ref.root) / cli_beads.BEADS_DIR
         commands = cli_beads.plan(
             list(args) + (["--json"] if "--json" not in args else []),
@@ -2079,7 +2542,7 @@ class Board:
         )
         out = ""
         for cmd in commands:
-            code, out, err = await self._run(cmd, str(root))
+            code, out, err = await self._run(cmd, str(root), root)
             if code != 0:
                 detail = (err or out).strip()
                 raise cli_beads.BeadsError(
@@ -2671,7 +3134,14 @@ class Board:
     ) -> Tuple[Dict[str, List], List[Path]]:
         """The fleet by board: ``{root: [sessions]}`` and the roots in first-seen
         order (``extra_roots`` last, sessionless). Shared by the two fleet-wide
-        views so they cannot disagree about which board a session is on."""
+        views so they cannot disagree about which board a session is on.
+
+        Boards registered under ``beads.remote`` are added even when no
+        session sits in their directory: a remote board exists on the fleet
+        because the operator declared it, and it is exactly the board a worker
+        host has no checkout for. Their root comes from the database path in
+        ``beads.boards``, the same rule :func:`beads_db.root_of_db` applies.
+        """
         await self._resolve_roots(
             [s.sdef.cwd for s in sessions] + list(extra_roots)
         )
@@ -2697,14 +3167,32 @@ class Board:
             if self.has_board(root) and str(root) not in by_root:
                 by_root[str(root)] = []
                 order.append(root)
+        for name, db in sorted(beads_db.all_remote().items()):
+            declared = beads_db.configured(name)
+            if not declared:
+                # A remote board with no database path in the registry cannot
+                # be placed on the fleet: this daemon has no way to say which
+                # directory it would draw under. It is refused in the settings
+                # rather than guessed at here.
+                log.debug("beads: remote board %s has no db path; skipped", name)
+                continue
+            root = beads_db.root_of_db(Path(declared))
+            if str(root) not in by_root:
+                by_root[str(root)] = []
+                order.append(root)
         return by_root, order
 
     async def fleet_view(self, sessions: Sequence, extra_roots: Sequence[str] = ()) -> dict:
         """Every board the fleet touches, each issue tagged with the sessions
         it belongs to — for the Beads page."""
         result = {"available": self.available(), "boards": []}
-        if not result["available"]:
-            result["error"] = f"'{cli_beads.BINARY}' is not installed on the daemon machine"
+        # A remote board is reachable even when this daemon has no ``br`` at
+        # all: that is the entire point of remote access, and returning here
+        # on `local br is missing` would mean a worker host with no tracker
+        # installed can never show the board it is here to read
+        # (claunch-6hhbz's completion evidence asks for exactly this daemon).
+        if not result["available"] and not beads_db.all_remote():
+            result["error"] = self._local_missing_reason()
             return result
         # Resolve every directory's board first, all at once. root_for shells
         # out to `git rev-parse` for a cwd it has not seen, and the fleet is
@@ -2729,6 +3217,13 @@ class Board:
                 rows = await self.issues(root)
             except cli_beads.BeadsError as exc:
                 entry["error"] = str(exc)
+                # The five layers, said apart. `str(exc)` alone leaves the
+                # page unable to tell a missing local binary from a link that
+                # is down from a board route that was never added, and that
+                # distinction is the one thing an operator needs here.
+                reason = self.unavailable_reason(root)
+                if reason:
+                    entry["reason"] = reason
                 result["boards"].append(entry)
                 continue
             owners: Dict[str, List[dict]] = {}

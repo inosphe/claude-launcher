@@ -1,0 +1,455 @@
+"""The board host's side of remote board access: a ``bd serve`` over loopback.
+
+A daemon on another machine cannot reach this one's board. The relay link it
+holds carries HTTP to *this daemon's own routes* and nowhere else (the uplink
+dials its own port, and the peer surface has no pass-through proxy), so the
+board host has to answer on its own behalf: the ``/peer/beads/*`` route in
+``daemon/mesh.py`` authenticates the caller, and this module does the reaching.
+
+What it reaches is ``bd serve``, bound to loopback on the board's own host.
+That is the whole topology, and it is why there is no TLS story here: the
+relay terminates ``wss://`` on the outside and the hop from this daemon to
+``bd serve`` never leaves the machine.
+
+Three things decide what a call may touch, and each answers a different
+question:
+
+- **which board** — the board NAME from the route, resolved through
+  :func:`beads_db.configured`, the same registry the Settings page edits. An
+  unknown name is refused; it is not looked up in the filesystem and not
+  defaulted to the daemon's own board. The scope is the board, not a session
+  and not mesh membership: membership is already the axis the caller was
+  admitted on (one layer up, ``_check_link_token`` plus ``_inbound``), and a
+  board exists whether or not its owner shares a mesh with the caller.
+- **which operation** — a whitelist. The operations the call policy refuses
+  (``issues.sweep`` and friends) are refused HERE, in front of the request,
+  so the tracker's own token is never the only thing between a remote caller
+  and an unrecoverable delete. The check reads
+  :func:`cli_beads.call_policy_operation_reason`, so there is one policy and
+  not two.
+- **what host header** — ``bd serve``'s DNS-rebinding check answers only to
+  loopback spellings and the address it bound. The relay bridge passes
+  ``Host`` through unchanged and its default is a machine name, so bd would
+  400 every call; the relay says :data:`LOOPBACK_HOST` instead.
+
+Nothing here is a general HTTP proxy. Every call is one named operation on
+one named board, composed from typed fields.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+from urllib.parse import quote, urlencode
+
+from .. import beads_db, cli_beads
+
+log = logging.getLogger(__name__)
+
+#: The ``Host`` a loopback ``bd serve`` accepts. Measured on bd 1.3.4: the
+#: accepted spellings are the loopback names and the bind address, and the
+#: port is part of the spelling it matches.
+LOOPBACK_HOST = "127.0.0.1"
+
+#: Where the board host runs ``bd serve``. Operator-set: the port is theirs.
+ADDR_ENV = "CLAUNCH_BEADS_SERVE_ADDR"
+DEFAULT_ADDR = "127.0.0.1:47305"
+
+#: The bearer token ``bd serve`` was started with (``--auth-token-file``).
+#:
+#: A SEPARATE secret from the relay's backend token: that one registers a
+#: backend with the relay, this one authorizes a tracker operation. Read from
+#: the file on every call rather than cached, because bd re-reads its own copy
+#: while it runs (that is how its rotation works) and a daemon holding a stale
+#: line would start answering 401 after a rotation it could have followed.
+TOKEN_ENV = "CLAUNCH_BEADS_SERVE_TOKEN_FILE"
+
+#: How long one tracker call may take. The caller is a peer request on a
+#: bridged stream with its own timeout; this bounds the inner hop so a hung bd
+#: answers as an error instead of holding the bridge open.
+CALL_TIMEOUT = 20.0
+
+#: Readiness probe. ``/healthz`` is LIVENESS only -- it answers from the
+#: process and never touches the database, so it stays green while the board
+#: is unreachable. This is the operation that answers "is the board readable".
+READY_PATH = "/v0/beads/ready?limit=1"
+
+
+class RelayError(Exception):
+    """A board call the relay refused or could not complete.
+
+    Carries a :attr:`reason` from :data:`REASONS` so a view can say WHICH
+    layer failed. That distinction is the point: :meth:`Board.available` is a
+    bool (twelve callers depend on the shape and none of them asked to change
+    it), so "br is not installed", "no relay link", "the board host has no
+    such route", "bd serve is not ready" and "unauthorized" would otherwise
+    all arrive as the same ``False`` -- and the one thing an operator needs
+    when a remote board vanishes is which of those it is.
+    """
+
+    def __init__(self, reason: str, detail: str = ""):
+        self.reason = reason
+        self.detail = detail
+        super().__init__(detail or reason)
+
+
+class BoardRouteUnknown(RelayError):
+    """The named board is not in this daemon's registry.
+
+    A 400 at the route: the request names a board this host does not have,
+    which is a malformed request (a typo, or a name from another host's
+    settings), not a permission the caller could be granted.
+    """
+
+    def __init__(self, board: str):
+        self.board = board
+        known = ", ".join(sorted(beads_db.all_configured())) or "none"
+        super().__init__(
+            "unknown_board",
+            f"no board named {board!r} on this daemon — boards are the "
+            f"'beads.boards.<name>' settings this host configured ({known})",
+        )
+
+
+#: Every reason, spelled as the view prints it. The spelling is part of the
+#: contract: an operator greps for these to tell a missing binary from a dead
+#: link from a board route that was never added.
+REASONS = {
+    "local_missing": "local: br is not installed",
+    "no_link": "remote: no relay link to {machine}",
+    "duplicate": "remote: {machine} is registered on more than one relay",
+    "no_route": "remote: {machine} has no board route",
+    "not_ready": "remote: bd serve not ready",
+    "unauthorized": "remote: unauthorized",
+    "unreachable": "remote: bd serve unreachable",
+    "unknown_board": "remote: unknown board {board}",
+    "refused": "remote: refused by policy",
+}
+
+
+def reason_text(reason: str, **fields) -> str:
+    """One reason's line for a view, or the reason name when it has no line."""
+    template = REASONS.get(reason)
+    if template is None:
+        return reason
+    try:
+        return template.format(**fields)
+    except KeyError:
+        return template
+
+
+#: How :class:`RelayError`'s reason survives the trip back to the caller.
+#:
+#: The answer crosses two hops that only carry TEXT: the board host turns the
+#: error into ``MeshError(str(exc))`` and the worker's transport turns it into
+#: an exception whose message is all it has. Without a marker the caller has
+#: to re-guess the layer from prose, and guessing collapsed 401, 503 and 404
+#: into one label (unauthorized / not_ready / no_route all read as "no board
+#: route", measured). So the reason rides in the message as this token and
+#: :func:`reason_of` reads it back.
+#:
+#: A token rather than a new error field because the hop that loses structure
+#: is ours and the hop after it is HTTP: a field on the exception would not
+#: survive either, and JSON-enveloping every peer error is a wider change than
+#: this contract needs.
+WIRE_PREFIX = "[[beads-reason:"
+WIRE_SUFFIX = "]]"
+
+
+def wire_reason(exc: "RelayError") -> str:
+    """``exc``'s message with its reason made machine-readable for the peer."""
+    detail = exc.detail or exc.reason
+    return f"{WIRE_PREFIX}{exc.reason}{WIRE_SUFFIX} {detail}"
+
+
+def reason_of(text: str) -> Optional[str]:
+    """The FIRST reason token in ``text``, or ``None``.
+
+    Not ``text.startswith``: measured, the hop that carries the refusal home
+    wraps it. ``_wire_federation``'s ``peer_call`` raises
+    ``MeshError(f"peer {machine!r} rejected {path}: {detail}")``, so the text
+    that arrives at :func:`beads._remote_error` has prose in front of the
+    token already. A prefix test would fall back to prose guessing on every
+    real refusal -- the collapse this token exists to stop.
+
+    First rather than last, deliberately: every hop only ADDS text in front
+    of ours, so the earliest token in the message is the one this daemon's
+    board host wrote. Anything later came from further down (a tracker error
+    body) and is not authoritative. :func:`strip_wire` cuts it out of a body
+    before it can get that far anyway.
+    """
+    start = text.find(WIRE_PREFIX)
+    if start < 0:
+        return None
+    end = text.find(WIRE_SUFFIX, start + len(WIRE_PREFIX))
+    if end < 0:
+        return None
+    return text[start + len(WIRE_PREFIX):end] or None
+
+
+def strip_wire(text: str) -> str:
+    """``text`` with every :func:`wire_reason` token cut out.
+
+    The token is transport, and the view shows the message: leaving
+    ``[[beads-reason:unauthorized]]`` in an error an operator reads would be
+    an encoding detail leaking into what they act on.
+    """
+    out = []
+    rest = text
+    while True:
+        start = rest.find(WIRE_PREFIX)
+        if start < 0:
+            out.append(rest)
+            break
+        end = rest.find(WIRE_SUFFIX, start + len(WIRE_PREFIX))
+        if end < 0:
+            out.append(rest)
+            break
+        out.append(rest[:start])
+        rest = rest[end + len(WIRE_SUFFIX):]
+    return "".join(out).strip()
+
+
+def serve_addr() -> tuple:
+    """``(host, port)`` where ``bd serve`` listens on this host.
+
+    Read per call rather than at import: the operator sets it in the
+    environment, and a test overrides it in the same process.
+    """
+    raw = (os.environ.get(ADDR_ENV) or DEFAULT_ADDR).strip()
+    host, _, port = raw.rpartition(":")
+    if not host or not port.isdigit():
+        raise RelayError("unreachable", f"{ADDR_ENV}={raw!r} is not '<host>:<port>'")
+    return host, int(port)
+
+
+def token_value() -> Optional[str]:
+    """The bearer token from the token file, or ``None`` when none is set.
+
+    ``None`` means ``bd serve`` was started on loopback with authentication
+    off -- the configuration bd's own docs call the loopback trust model. It
+    is not an error, and the header is simply omitted.
+    """
+    path = (os.environ.get(TOKEN_ENV) or "").strip()
+    if not path:
+        return None
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8")
+    except OSError as exc:
+        # A configured-but-unreadable token file is an authentication
+        # failure, not "no token": letting it fall through to an anonymous
+        # request would turn a broken secret mount into a silent 401 at bd.
+        raise RelayError(
+            "unauthorized", f"{TOKEN_ENV}={path}: {exc.strerror or exc}"
+        ) from None
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            # bd accepts one token per line and every line is valid -- that is
+            # its rotation mechanism. Sending more than one is not part of the
+            # protocol, so the first non-empty line is what this holds.
+            return line
+    raise RelayError("unauthorized", f"{TOKEN_ENV}={path} holds no token")
+
+
+#: Operations the relay carries, and the request each becomes.
+#:
+#: ``name -> (method, path template)``. A template with ``{id}`` takes an
+#: issue id from the request. A table rather than a path pass-through: the
+#: caller names an OPERATION and the relay decides the URL, so an endpoint
+#: this table does not name is unreachable from a peer, and the whitelist
+#: above has one list to check instead of a URL grammar to reason about.
+#:
+#: Only read operations are here on purpose. The write shapes bd's HTTP
+#: surface expects differ from what ``br``'s argv means (``PATCH
+#: /v0/beads/issues/<id>`` takes a ``patch`` object, ``issues:list`` does not
+#: exist, ``sort`` names ``created``/``priority`` rather than
+#: ``updated_at``), and reconciling those is step 4 of claunch-6hhbz --
+#: ``RemoteBackend`` refuses what it cannot map in argv terms, and this table
+#: grows when that step lands. The operations here map one-to-one today.
+OPERATIONS = {
+    "ready": ("GET", "/v0/beads/ready"),
+    "context": ("GET", "/v0/beads/context"),
+    "list": ("GET", "/v0/beads/issues"),
+    "get": ("GET", "/v0/beads/issues/{id}"),
+    "stats": ("GET", "/v0/beads/stats"),
+    "query": ("GET", "/v0/beads/issues:query"),
+}
+
+
+@dataclass(frozen=True)
+class BoardRoute:
+    """One named board, as this host configured it."""
+
+    board: str
+    db: str
+
+    @property
+    def workspace(self) -> Path:
+        """The directory ``bd serve`` runs against.
+
+        ``bd serve`` is given a WORKSPACE (a directory holding ``.beads``),
+        not a ``.db`` file, and this registry stores the database path --
+        ``br``'s unit. Two levels up from the file is that workspace. It is
+        recorded here because step 4's CLI relay will need it; this module
+        itself talks HTTP to a server started against it.
+        """
+        return Path(self.db).parent.parent
+
+    def request(self, operation: str, payload: Optional[dict] = None) -> dict:
+        """One tracker operation, answered by ``bd serve``.
+
+        Blocking (``urllib``): callers on the event loop hand this to a
+        thread -- see :func:`call`.
+        """
+        # The whitelist runs before a socket is opened: a refused operation
+        # must not reach the tracker at all, or the refusal is only a claim
+        # about our own code path while bd's token is what actually decides.
+        refused = cli_beads.call_policy_operation_reason(operation)
+        if refused is not None:
+            raise RelayError("refused", f"{operation}: {refused}")
+        return self._send(operation, payload or {})
+
+    def ready(self) -> bool:
+        """Whether the board is actually readable right now."""
+        try:
+            self._send("ready", {"limit": 1})
+        except RelayError:
+            return False
+        return True
+
+    def _send(self, operation: str, payload: dict) -> dict:
+        method, path = _compose(operation, payload)
+        host, port = serve_addr()
+        url = f"http://{host}:{port}{path}"
+        data = None
+        headers = {
+            # bd's DNS-rebinding check accepts loopback spellings and the bind
+            # address only, and the relay bridge passes Host through.
+            "Host": f"{LOOPBACK_HOST}:{port}",
+            "Accept": "application/json",
+        }
+        if method != "GET":
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        token = token_value()
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url, data=data, headers=headers,
+                                     method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=CALL_TIMEOUT) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = _error_detail(exc)
+            if exc.code == 401:
+                raise RelayError("unauthorized", detail) from None
+            if exc.code == 404:
+                raise RelayError("no_route", detail) from None
+            if exc.code == 503:
+                raise RelayError("not_ready", detail) from None
+            raise RelayError("refused", detail) from None
+        except (urllib.error.URLError, OSError) as exc:
+            raise RelayError("unreachable", str(exc)) from None
+        if not raw:
+            return {}
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise RelayError(
+                "unreachable", f"bd serve answered non-JSON for {operation}"
+            ) from None
+        return doc if isinstance(doc, dict) else {"items": doc}
+
+
+def _compose(operation: str, payload: dict) -> tuple:
+    """``(method, path)`` for one named operation, or a refusal."""
+    entry = OPERATIONS.get(operation)
+    if entry is None:
+        raise RelayError(
+            "refused",
+            f"the board relay does not carry the {operation!r} operation "
+            f"(it carries: {', '.join(sorted(OPERATIONS))})",
+        )
+    method, template = entry
+    if "{id}" in template:
+        issue = str(payload.get("id") or "").strip()
+        if not issue:
+            raise RelayError("refused", f"{operation} needs an issue 'id'")
+        # One path segment: an id is a name, and a slash inside it must not
+        # reach another endpoint.
+        return method, template.replace("{id}", quote(issue, safe=""))
+    if method == "GET" and payload:
+        # A GET takes its arguments in the query string, so no free-form body
+        # reaches bd on a read.
+        args = {
+            k: (("true" if v else "false") if isinstance(v, bool) else v)
+            for k, v in payload.items() if v is not None
+        }
+        if args:
+            return method, f"{template}?{urlencode(args)}"
+    return method, template
+
+
+def _error_detail(exc: "urllib.error.HTTPError") -> str:
+    """bd's own words for a refusal, with any reason token cut out.
+
+    ``bd serve`` echoes request payloads in some error bodies, so a string a
+    caller sent can come back inside one. Left alone it would travel home
+    inside :func:`wire_reason`'s message, and a daemon on the far side of an
+    older hop -- one that sends no token of its own -- would read it as the
+    reason. Nothing here is trusted: the token is a transport marker this
+    code writes, and a body must not be able to write it.
+    """
+    try:
+        raw = exc.read()
+        doc = json.loads(raw.decode("utf-8")) if raw else {}
+    except (ValueError, UnicodeDecodeError, OSError):
+        return f"bd serve answered {exc.code}"
+    if isinstance(doc, dict):
+        detail = doc.get("detail") or doc.get("reason") or doc.get("title")
+        if detail:
+            said = strip_wire(str(detail))
+            if said:
+                return f"bd serve answered {exc.code}: {said}"
+    return f"bd serve answered {exc.code}"
+
+
+async def call(route: BoardRoute, operation: str,
+               payload: Optional[dict] = None) -> dict:
+    """``route.request`` off the event loop.
+
+    The hop is a blocking socket read of up to :data:`CALL_TIMEOUT` seconds
+    and the caller is a peer request the daemon must keep serving other work
+    during, so it runs in a thread.
+    """
+    return await asyncio.to_thread(route.request, operation, payload)
+
+
+def route_for(board: str) -> BoardRoute:
+    """The route for ``board``, or :class:`BoardRouteUnknown`.
+
+    The registry is read fresh: it is a setting the operator edits while the
+    daemon runs, and a cached answer would keep serving a board that was
+    pointed somewhere else or removed.
+    """
+    name = str(board or "").strip()
+    db = beads_db.configured(name) if name else None
+    if not db:
+        raise BoardRouteUnknown(name)
+    return BoardRoute(board=name, db=db)
+
+
+def routes() -> list:
+    """Every board this host will answer for, by name."""
+    return [
+        BoardRoute(board=name, db=db)
+        for name, db in sorted(beads_db.all_configured().items())
+    ]

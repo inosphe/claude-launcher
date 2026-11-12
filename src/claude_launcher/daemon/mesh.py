@@ -1697,6 +1697,46 @@ class Mesh:
         return index
 
 
+def _duplicate_finder(lister) -> Optional[object]:
+    """The object that can answer "is this name on more than one relay".
+
+    ``daemon/__main__.py`` binds a BOUND METHOD (``uplink.peer_list``), not
+    the pool, so looking for ``duplicate_peers`` on the lister itself finds
+    nothing and silently skipped the whole check (measured: a name on two
+    relays reached the transport). The pool is reachable through the method's
+    ``__self__`` — that is the object that owns :meth:`RelayPool.duplicate_peers`.
+
+    The OWNER is returned rather than the bound method so the caller can also
+    ask whether its answer is settled yet (see :meth:`RelayPool.peers_listed`)
+    — a pool that never listed reports "no duplicates" for a name two relays
+    both carry, which is the check passing on an empty cache.
+
+    A lister that is a plain function, or a pool without the method, answers
+    ``None``: "cannot tell" keeps the call working exactly as it did before
+    this contract existed, which is what an older daemon deserves.
+    """
+    for owner in (lister, getattr(lister, "__self__", None)):
+        if owner is None:
+            continue
+        if callable(getattr(owner, "duplicate_peers", None)):
+            return owner
+    return None
+
+
+def _peers_are_settled(owner) -> bool:
+    """Whether ``owner``'s duplicate answer was ever computed.
+
+    ``True`` when the owner cannot say (a test double, an older pool): the
+    caller then uses the answer it has instead of spending a listing call to
+    learn nothing new. Only :class:`RelayPool` answers this, and only ``False``
+    while it has never completed a listing.
+    """
+    settled = getattr(owner, "peers_listed", None)
+    if not callable(settled):
+        return True
+    return bool(settled())
+
+
 class MeshManager:
     """Registry of meshes plus their delivery workers. Event-loop only."""
 
@@ -6694,6 +6734,88 @@ class MeshManager:
         """One authenticated request from this peer up to the authority."""
         return await self._peer_call(mesh, mesh.authority, path, body)
 
+    def _mesh_linking(self, machine: str) -> Mesh:
+        """The one local mesh holding a link to ``machine``.
+
+        The outbound counterpart of :meth:`_inbound`: a call whose target is
+        a MACHINE rather than a member has no handle to resolve first, so the
+        link table is what says which mesh's token to present. Two meshes
+        linking the same machine is ambiguous — they would present different
+        tokens to the same daemon — so it is refused rather than guessed.
+        """
+        linked = [m for m in self._meshes.values() if machine in m.links]
+        if not linked:
+            raise MeshError(
+                f"no relay link to {machine!r} — this daemon holds no mesh "
+                f"edge to that machine"
+            )
+        if len(linked) > 1:
+            raise MeshError(
+                f"{len(linked)} meshes link {machine!r} "
+                f"({', '.join(sorted(m.name for m in linked))}) — say which"
+            )
+        return linked[0]
+
+    async def peer_http_json(self, machine: str, path: str, body: dict) -> dict:
+        """One peer JSON call addressed to a MACHINE, not to a member.
+
+        ``/peer/beads/<board>`` is a board call: the caller knows which host
+        owns the board and nothing about who is on it, so there is no member
+        to resolve and :meth:`_peer_call`'s mesh-first shape does not fit.
+        Everything after the mesh is chosen is the same: the token is that
+        edge's ``token_out`` and the answer is parsed JSON.
+
+        A machine whose name more than one relay carries is REFUSED here
+        rather than called (claunch-mfovj contract (다)): ``peer_list`` pins
+        the route to whichever relay answered first, so a board call against
+        that name would sometimes cross relay A and sometimes not, and the
+        failure would read as "the link is up but the board 404s" with no
+        visible cause. Messages tolerate a retry across relays; a board read
+        has no way to tell a retry from a board that genuinely has no route.
+
+        The answer is only as fresh as the pool's last ``peer_list``, and that
+        call is ON DEMAND: a daemon that has just booted has never listed, so
+        ``duplicate_peers()`` is empty for a name two relays both carry and
+        the first board call would cross whichever relay answered first --
+        exactly the symptom contract (다) is about, reached one call before
+        the check could refuse it (reviewer measured this on a fresh pool).
+        So an unsettled pool is ASKED once here, before the verdict -- and a
+        listing that FAILS refuses the call rather than falling through: an
+        empty ``duplicate_peers()`` after a failed listing still means "not
+        known", and proceeding on it would reopen the same window one layer
+        down.
+        """
+        owner = _duplicate_finder(self.peer_lister)
+        if owner is not None:
+            if not _peers_are_settled(owner) and self.peer_lister is not None:
+                # Fills ``duplicate_peers``. A failure here is REFUSED, not
+                # swallowed: "no relay answered, so I could not tell" is not
+                # "no name is on two relays", and reading the two alike is
+                # exactly the ambiguity contract (다) is about. The call would
+                # fail anyway with every relay down; this makes the reason
+                # the caller sees be the true one.
+                try:
+                    await self.peer_lister()
+                except Exception as exc:  # noqa: BLE001 -- reported below
+                    raise MeshError(
+                        f"cannot rule out a duplicated relay name for "
+                        f"{machine!r}: listing this daemon's relays failed "
+                        f"({exc}) — a board call needs the name on exactly one "
+                        f"relay, because which relay answers first decides "
+                        f"the route"
+                    ) from None
+            names = owner.duplicate_peers()
+            if machine in names:
+                raise MeshError(
+                    f"{machine!r} is registered on "
+                    f"{len(names[machine])} relays "
+                    f"({', '.join(names[machine])}) — a board relay needs one "
+                    f"name on exactly one relay, because which relay answers "
+                    f"first decides the route"
+                )
+        mesh = self._mesh_linking(machine)
+        return await self._peer_call(mesh, machine, path, body)
+
     def invite(self, name: str) -> dict:
         """Mint a pre-approval invite ticket (primary-only).
 
@@ -8438,6 +8560,45 @@ class MeshManager:
                 f"{holder!r} is not a member from daemon {machine!r}"
             )
         return self._lease_apply(mesh, op, key, holder, ttl, note)
+
+    async def peer_beads_accept(
+        self, name: str, machine: str, token: str, board: str, op: str,
+        payload: Optional[dict] = None,
+    ) -> dict:
+        """A peer reads ONE of this daemon's boards, named by board name.
+
+        Authentication is the same two checks every ``/peer/ops/*`` call
+        makes: ``_inbound`` picks the mesh by the link the token names, and
+        ``_check_link_token`` refuses a token that is not this edge's. It is
+        deliberately NOT the ``/peer/sessions`` pattern (``api.py``'s
+        ``h_peer_sessions`` has no body check, no link token and no
+        membership check, so any backend registered on a shared relay could
+        call it); the relay below holds ``bd serve``'s own bearer token, so
+        this check is what stops that token from being the only gate.
+
+        The SCOPE is the board name, not a session. ``_peer_ops_session`` is
+        not reused here: it is a session-cwd sandbox, and a board lives
+        outside the session directories (``data/workspaces/<name>/.beads``)
+        and outlives every session's mesh membership. ``beads_db.configured``
+        is the axis that already exists for it, and an unknown name is a 400
+        rather than a fallback to the daemon's own board.
+        """
+        from . import beads_relay
+
+        mesh = self._inbound(name, machine, token)
+        self._check_link_token(mesh, machine, token)
+        try:
+            route = beads_relay.route_for(board)
+        except beads_relay.BoardRouteUnknown as exc:
+            raise MeshError(str(exc)) from None
+        try:
+            return await beads_relay.call(route, op, payload)
+        except beads_relay.RelayError as exc:
+            # ``str(exc)`` alone would drop the reason and leave the caller to
+            # re-guess the layer from prose -- measured: 401, 503 and 404 all
+            # came back as "no board route". The token keeps it machine-
+            # readable across two text-only hops (see beads_relay.wire_reason).
+            raise MeshError(beads_relay.wire_reason(exc)) from None
 
     # -- remote-shadow sessions (daemon/shadow.py) ---------------------- #
     # Another daemon's operator may LOOK at this daemon's mesh members: a
