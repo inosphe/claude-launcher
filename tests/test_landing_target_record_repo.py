@@ -283,3 +283,85 @@ def test_an_undecidable_record_keeps_the_old_answer(repos, monkeypatch):
     _patch_state(monkeypatch, _record(land, ""))
     assert cflow2_triggers.landing_checkout("/session", "w1") == str(land)
     assert api._measured_checkout("/session", "w1") == str(land)
+
+
+# --------------------------------------------------------------------------- #
+# A record without a ``worktree`` reads the branch-setup one (gds6-bjqm.1).
+#
+# ``data.landing.worktree`` is written by a workflow step that a run whose IR
+# was snapshotted earlier never executes: its record has ``repo`` and no
+# ``worktree``. ``landing_checkout`` then answered "" and the routing fell
+# back to the session's own checkout -- the very mis-measurement the record
+# was introduced to stop -- and called a branch that was never pushed
+# "already contained in master". ``result['branch-setup']`` is the run's
+# other statement of where the branch lives, and is read only when the
+# record's own ``worktree`` cannot be.
+# --------------------------------------------------------------------------- #
+
+
+def _setup_state(repo="", landing_worktree=None, setup_worktree=None):
+    """A run state with a landing record and/or a ``branch-setup`` result."""
+    landing = {}
+    if landing_worktree is not None:
+        landing["worktree"] = str(landing_worktree)
+    if repo:
+        landing["repo"] = repo
+    state = {"data": {"landing": landing}}
+    if setup_worktree is not None:
+        state["result"] = {"branch-setup": {
+            "outcome": "ok",
+            "value": {"worktree": str(setup_worktree), "branch": "w1-gist"}}}
+    return state
+
+
+def test_a_record_without_a_worktree_reads_the_branch_setup_checkout(repos, monkeypatch):
+    """The shape of gds6-bjqm.1: the record names the repository but not the
+    checkout, so both consumers read the worktree ``branch-setup`` reported
+    instead of the session's own directory."""
+    _session, land = repos
+    _remote(land, "git@github.ncsoft.com:RnIAgentDev/claunch.git")
+    _patch_state(monkeypatch, _setup_state(repo=CLAUDE_REPO,
+                                           setup_worktree=land))
+
+    assert cflow2_triggers.landing_checkout("/session", "w1") == str(land)
+    assert api._measured_checkout("/session", "w1") == str(land)
+
+
+def test_the_branch_setup_checkout_is_held_to_the_records_repository(repos, monkeypatch):
+    """The fallback is not a way around the two-field check: a branch-setup
+    worktree of another repository is discarded, as the record's own would
+    be, and the old answer stands."""
+    _session, land = repos
+    _remote(land, "git@github.ncsoft.com:RnIAgentDev/gds6.git")
+    _patch_state(monkeypatch, _setup_state(repo=CLAUDE_REPO,
+                                           setup_worktree=land))
+
+    assert cflow2_triggers.landing_checkout("/session", "w1") == ""
+    assert api._measured_checkout("/session", "w1") == "/session"
+
+
+def test_a_recorded_worktree_still_wins_over_the_branch_setup_one(repos, tmp_path, monkeypatch):
+    """The same-repository path is unchanged: when the record carries its own
+    usable ``worktree``, the branch-setup value is not consulted, even if it
+    names a different (also usable) checkout."""
+    _session, land = repos
+    other = tmp_path / "other"
+    other.mkdir()
+    _remote(land, "git@github.ncsoft.com:RnIAgentDev/claunch.git")
+    _patch_state(monkeypatch, _setup_state(repo="",
+                                           landing_worktree=land,
+                                           setup_worktree=other))
+
+    assert cflow2_triggers.landing_checkout("/session", "w1") == str(land)
+
+
+def test_a_removed_recorded_worktree_falls_back_to_branch_setup(repos, tmp_path, monkeypatch):
+    """A record whose worktree is gone is not a dead end when the run still
+    says where ``branch-setup`` cut it; only a run with neither keeps the
+    slot's directory."""
+    _session, land = repos
+    _patch_state(monkeypatch, _setup_state(repo="",
+                                           landing_worktree=tmp_path / "gone",
+                                           setup_worktree=land))
+
+    assert cflow2_triggers.landing_checkout("/session", "w1") == str(land)
