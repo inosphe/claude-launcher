@@ -8972,23 +8972,19 @@ procedures:
                       # 남는다(daemon/cflow2_web.py의 owed).
                       from: [{role: parent}]
                       delegate: {allow: [end, new-task]}
-                      # 종료 질문은 회차가 끝난 뒤에 서는 질문이라 답이 늦어도 잃는
-                      # 것이 없다 — 알림이 `deferrable`을 선언해 창의 접힌 목록에서
-                      # 빠진다(스레드 th-3b3470, 2026-10-30 사용자 결정).
-                      criteria: [deferrable]
-                      # 질문이 사람 앞에 서는 순간을 대시보드에 올린다(claunch-q4cqy.4):
-                      # 드라이버가 부르지 않으면 5분 기한이 도는 것도 사용자에게 닿지
-                      # 않아, 답이 없어 auto-release로 넘어간 사실을 나중에야 알게 된다.
-                      nudge: |
-                        이 질문은 사람의 답을 기다리고, 5분 안에 답이 없으면
-                        auto-release로 넘어간다. 질문 brief를 쓴 뒤, 턴을 끝내기 전에
-                        MCP `flow_nudge(message)`를 **한 번** 부른다. 메시지는 한두
-                        줄로 무엇을 정해야 하는지와 답하는 명령
-                        (`claunch cflow2 approve <instance> --option <선택지>`)을 담는다.
-                        답이 오지 않으면 다시 부르지 않는다 — 5분 안 재호출은 같은
-                        카드이고(daemon/flow_nudge.py의 REPEAT_AFTER), 데몬이 owed
-                        목록을 직접 읽어 카드 내용을 채운다(daemon/cflow2_web.py의
-                        rail_entry).
+                      # 종료 질문은 회차가 끝난 뒤에 서고, 답이 늦어도 잃는 것이 없다 —
+                      # 그래서 대시보드 알림을 만들지 않는다(사용자 지시, 2026-11-12):
+                      # `silent`는 코너 카드·알림 기록·알림 창의 대기 목록·종 배지
+                      # 어디에도 서지 않는다는 선언이다(docs/cflow-v2.md의 criteria 절).
+                      # 질문 자체는 조용히 열린 채 남고, 런 페이지(#/flows)와 터미널
+                      # 스트립에서 그대로 답한다. `deferrable`은 표시되는 알림을 창에서
+                      # 접는 말이라 여기서는 함께 두지 않는다 — 보이는 것이 없으면 접을
+                      # 것도 없다. 5분 기한과 auto-release는 그대로다.
+                      # 이 선언은 이 스코프의 `with:`에 실려 공유 프로시저
+                      # (ask-common의 `ask-pose`)에 `${params.criteria}`로 전달되고,
+                      # 브리프 질문 경로(frontend._ask_brief → runtime._brief_ask)가
+                      # 그것을 레일 레코드의 `criteria`로 옮긴다(claunch-vdjds).
+                      criteria: [silent]
                       topic: |
                         이 워커의 회차가 끝났다(정리·최종 보고·HTML 회차 보고서까지).
                         5분 안에 답이 없으면 auto-release로 넘어가 정리한 뒤, 이
@@ -9088,34 +9084,30 @@ procedures:
                       from: [{role: parent}]
                       delegate: {allow: [end, new-task]}
                       # 이 질문은 회차가 이미 끝난 뒤에 서고, 답이 늦어도 잃는 것이
-                      # 없다(런은 이 자리에서 기다린다). 그래서 알림에 `deferrable`을
-                      # 선언한다 — 대시보드는 이 말을 읽어 창의 「Waiting on you」가
-                      # 접혀 있을 때 이 질문을 접는다(스레드 th-3b3470, 2026-10-30
-                      # 사용자 결정). 순위가 아니라 선언이므로 다른 워크플로의 게이트는
-                      # 영향받지 않는다.
-                      # `history-only`: 릴리스 질문은 급하지 않으므로 floating
-                      # notification card를 띄우지 않고 notification history에만
-                      # 남긴다(사용자 지시, 2026-11-09 thread th-795435).
-                      criteria: [deferrable, history-only]
-                      # 같은 이유(claunch-q4cqy.4): 이 질문은 기한이 없어 사용자가 자리를
-                      # 비우면 무한정 선다. 드라이버가 알림을 올려야 사용자가 안다.
-                      # $CLAUNCH_SESSION을 그대로 싣기 위해 lit로 감싼다 — 맨 문자열의 $는
-                      # 식으로 읽힌다(claunch-llfac TRIED).
+                      # 없다(런은 이 자리에서 기다린다). 그래서 대시보드 알림을 만들지
+                      # 않는다(사용자 지시, 2026-11-12): `silent`는 코너 카드·알림
+                      # 기록·알림 창의 대기 목록·종 배지 어디에도 서지 않는다는
+                      # 선언이다(docs/cflow-v2.md의 criteria 절). 질문은 조용히 열린
+                      # 채 남고, 런 페이지(#/flows)와 터미널 스트립에서 그대로 답한다.
+                      # 여기서 `deferrable`·`history-only`를 뺀다 — 앞의 둘은 보이는
+                      # 알림을 창에서 접거나 기록에만 남기는 말이고, 보이는 것이 없으면
+                      # 접을 것도 남길 행도 없다. 이 말은 공유 프로시저(ask-common의
+                      # `ask-pose`)에 `${params.criteria}`로 전달되어 브리프 질문
+                      # 경로가 레일 레코드의 `criteria`로 옮긴다(claunch-vdjds).
+                      criteria: [silent]
+                      # 알림을 만들지 않으므로 `flow_nudge`를 부르지 않는다. 대신 답이
+                      # 오지 않으면 질문이 열린 채로 남는다는 것과, hold로 다시 선
+                      # 질문일 때 세션을 실제로 내리는 절차를 여기 남긴다 — 이 지시가
+                      # 실릴 자리는 ask-pose의 프롬프트뿐이다(claunch-llfac).
                       nudge:
                         lit: |
                           이 질문은 사람의 답을 기다리고, 기한이 없다 — 답이 없으면 질문은
-                          열린 채로 남는다. 질문 brief를 쓴 뒤, 턴을 끝내기 전에 MCP
-                          `flow_nudge(message)`를 **한 번** 부른다. 메시지는 한두 줄로
-                          무엇을 정해야 하는지와 답하는 명령
-                          (`claunch cflow2 approve <instance> --option <선택지>`)을 담는다.
-                          **앞의 auto-release를 end-decision의 5분 무응답 때문에 지나왔다면
-                          그 사실을 메시지에 담는다** — 사람이 자리를 비운 사이 자동으로
-                          진행됐다는 기록이 알림에 남는다. 답이 오지 않으면 다시 부르지
-                          않는다(5분 안 재호출은 같은 카드, daemon/flow_nudge.py의
-                          REPEAT_AFTER).
+                          열린 채로 남는다. **MCP `flow_nudge`를 부르지 않는다** — 이 게이트는
+                          대시보드 알림을 만들지 않기로 선언했다(`criteria: [silent]`). 답은 런
+                          페이지와 터미널 스트립에서 받는다.
                           **이 질문 바로 앞에서 end-hold를 보고했으면**(hold 답으로 다시
-                          선 질문이다, claunch-llfac) `flow_nudge` 뒤 그 턴의 **마지막
-                          동작으로** `claunch hold $CLAUNCH_SESSION`을 실행한다(세션 인자는 생략할 수
+                          선 질문이다, claunch-llfac) 그 턴의 **마지막 동작으로**
+                          `claunch hold $CLAUNCH_SESSION`을 실행한다(세션 인자는 생략할 수
                           없다 — 인자 없는 `claunch hold`는 `error: no session given`으로 끝난다). hold는
                           그 즉시 프로그램을 내리므로 그 뒤에 글을 쓰지 않는다 — 대화는
                           보존되고, 답이 오면 깨어나 이 질문의 결과부터 이어 간다. 바로

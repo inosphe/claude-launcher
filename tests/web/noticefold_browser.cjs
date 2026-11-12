@@ -8,6 +8,12 @@
    (claunch-qf41a.1, thread th-e3d6db), and the notification history
    window's rows fold the same way.
 
+   The fixture's step is `closure-choice`: it is the same shape of question
+   (a plan gate at the round's end, ask-user with a long brief) and it still
+   raises a card. The two closing questions this harness was reported about
+   (`end-decision`, `release-decision`) stopped raising one on 2026-11-12,
+   so a fixture on either of them would measure nothing here.
+
    Pinned here, measured in a real browser against the shipped stylesheet
    and app.js:
    1. a decision card with a report-length markdown body is foldable and
@@ -58,8 +64,8 @@ const ANSWERS = ["end", "hold", "new-task"];
    page of markdown — long enough that the unfolded card is taller than the
    NOTICE_FOLD_MAX_PX classification threshold. */
 const LONG_ASK = {
-  id: "ask-fold-1", session: "s6261", label: "settle/release-decision/ask-pose",
-  node: "settle/release-decision/ask-pose", workflow: "improv-worker-v2",
+  id: "ask-fold-1", session: "s6261", label: "settle/closure-choice/ask-pose",
+  node: "settle/closure-choice/ask-pose", workflow: "improv-worker-v2",
   prompt_md: [
     "## 문제", "",
     "회차 정리가 끝났다. 이 세션을 끝낼지, 살려 둘지, 새 작업을 맡길지 정한다.",
@@ -72,8 +78,8 @@ const LONG_ASK = {
   presses: ANSWERS.map(press),
 };
 const SHORT_ASK = {
-  id: "ask-fold-2", session: "s6261", label: "settle/end-decision/ask-pose",
-  node: "settle/end-decision/ask-pose", workflow: "improv-worker-v2",
+  id: "ask-fold-2", session: "s6261", label: "settle/closure-choice/ask-pose",
+  node: "settle/closure-choice/ask-pose", workflow: "improv-worker-v2",
   prompt: "문제: 이 세션을 끝낼지 정한다.",
   presses: ANSWERS.map(press),
 };

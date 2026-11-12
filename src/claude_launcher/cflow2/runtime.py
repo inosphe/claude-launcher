@@ -7322,11 +7322,40 @@ def _ask_spec(node: ir.Node) -> Dict[str, Any]:
         "urgent": raw.get("urgent") is True,
         # What the step says about its own notice besides ``urgent``: keywords
         # the dashboard reads, never a rank (frontend.ASK_CRITERIA). Charts
-        # compiled before this key was normalised simply carry none.
+        # compiled before this key was normalised simply carry none. A brief
+        # ask may name them through ``${params.<p>}`` instead, resolved in
+        # ``_brief_ask`` when the ask opens.
         "criteria": [str(c) for c in (raw.get("criteria") or [])
                      if isinstance(c, str)],
+        "criteria_param": raw.get("criteria_param"),
         "options": list(options) if options else None,
     }
+
+
+def _ask_criteria_value(raw: Any, errors: List[str]) -> List[str]:
+    """``ask.criteria`` given as a value at open time (a ``${params.<p>}``
+    reference on a brief ask), checked against the same vocabulary the
+    frontend validates literals with (``frontend.ASK_CRITERIA``, imported here
+    because the frontend already builds on this module's neighbours and the
+    words are one list, not two).
+
+    Wrong shapes are reported through ``errors`` -- the caller finishes the
+    ask task the same way it does for a bad brief -- rather than silently
+    dropping the words, which is what the brief path did before the key was
+    carried at all (claunch-vdjds)."""
+    from .frontend import ASK_CRITERIA
+
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
+        errors.append(f"criteria must be a list of names, got {raw!r}")
+        return []
+    for one in raw:
+        if one not in ASK_CRITERIA:
+            errors.append(f"criteria names {one!r}; the criteria are "
+                          + ", ".join(ASK_CRITERIA))
+            return []
+    return list(dict.fromkeys(raw))
 
 
 def _ask_delegate(raw: Any) -> Optional[Dict[str, Any]]:
@@ -7442,6 +7471,15 @@ def _brief_ask(r: Run, iid: str, node: ir.Node, spec: Dict[str, Any]) -> Optiona
             else:
                 if timeout_v <= 0:
                     errors.append(f"timeout: must be greater than 0, got {raw_t!r}")
+    crit: List[str] = list(spec.get("criteria") or [])
+    if spec.get("criteria_param") and not errors:
+        # A shared procedure passes its caller's words through a param, so the
+        # definition that opens the question owns them. The words are checked
+        # here against the same vocabulary the frontend uses, because a list
+        # given this way cannot be checked before the value exists
+        # (claunch-vdjds).
+        raw_c = param(spec["criteria_param"])
+        crit = _ask_criteria_value(raw_c, errors)
     if dg and decl is not None and brief is not None and not errors:
         # The allow list names options of *this* brief, which only exists now:
         # a shared procedure passes its caller's list through a param, so a
@@ -7466,7 +7504,7 @@ def _brief_ask(r: Run, iid: str, node: ir.Node, spec: Dict[str, Any]) -> Optiona
         return None
     return {"format": fmt, "brief": norm, "options": q_mod.ask_options(norm, decl),
             "from": cands, "question_text": q_mod.render_text(norm, decl),
-            "delegate": dg, "timeout": timeout_v,
+            "delegate": dg, "timeout": timeout_v, "criteria": crit,
             "require_reason": bool(param(spec.get("require_reason")))}
 
 
@@ -7766,6 +7804,7 @@ def _open_ask(r: Run, iid: str, node: ir.Node) -> None:
             return
         spec["options"], spec["from"] = brief["options"], brief["from"]
         spec["delegate"] = brief.get("delegate") or spec.get("delegate")
+        spec["criteria"] = brief.get("criteria") or spec.get("criteria") or []
         if brief.get("timeout") is not None:
             spec["timeout"] = brief["timeout"]
     aid = f"ask2-{secrets.token_hex(4)}"
