@@ -772,6 +772,7 @@ BROWSER_CHECKS = [
         "vmsession_browser.cjs",
         "vmoff_browser.cjs",
         "terminputlayout_browser.cjs",
+        "composerphone_browser.cjs",
         "mobiletop_browser.cjs",
         "mobileheadermenu_browser.cjs",
         "mobiletabs_browser.cjs",

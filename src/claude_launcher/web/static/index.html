@@ -949,7 +949,33 @@
          ordinary line is the bar exactly as it was. -->
     <div id="term-image-staged" class="hidden" role="group"
          aria-label="images attached to the next line"></div>
+    <!-- The phone's ＋ sheet (claunch-8czp7.5). Below the compact breakpoint
+         the composer is one row — [＋][field][send] — and the preset strip,
+         the prompter row and the bar's tools are moved into these slots
+         (placeTermPlusTools), so ＋ shows them grouped. The sheet is drawn
+         over the terminal (style.css): opening it changes no box in the
+         column, so the terminal keeps its rows and columns and the session
+         is not resized. Above the breakpoint the tools are back where the
+         markup puts them and the sheet stays hidden. -->
+    <div id="term-plus-sheet" class="hidden" role="group" aria-label="입력 도구">
+      <div class="term-plus-group" data-group="prompts">
+        <span class="term-plus-label">프롬프트</span>
+        <div class="term-plus-slot"></div>
+      </div>
+      <div class="term-plus-group" data-group="line">
+        <span class="term-plus-label">입력줄</span>
+        <div class="term-plus-slot"></div>
+      </div>
+      <div class="term-plus-group" data-group="attach">
+        <span class="term-plus-label">첨부·참조</span>
+        <div class="term-plus-slot"></div>
+      </div>
+    </div>
     <form id="term-input" class="hidden" autocomplete="off">
+      <button id="term-plus" class="term-btn" type="button"
+              aria-expanded="false" aria-controls="term-plus-sheet"
+              title="프롬프트·Clipboard·Sync·용어집·첨부"
+              aria-label="입력 도구 열기">＋</button>
       <button id="term-clipboard-toggle" class="term-btn" type="button"
               aria-expanded="false" aria-controls="term-clipboard-menu">Clipboard</button>
       <section id="term-clipboard-menu" class="hidden" role="dialog" aria-label="Host clipboard history">

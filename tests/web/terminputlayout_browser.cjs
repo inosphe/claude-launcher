@@ -105,10 +105,13 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
         assert.ok(Math.abs(m.note.h - row) < 1 && Math.abs(m.note.bottom - m.field.bottom) < 1,
           `${width}px: note ${JSON.stringify(m.note)} off the row`);
       } else {
-        // a phone puts the note on its own row under the bar's controls
-        assert.ok(m.note.bottom - m.note.h >= m.field.bottom - 1, `${width}px: note not under the field`);
+        // a phone's bar is one row (claunch-8czp7.5): the note is drawn over
+        // the terminal above it, and the field has the bar to itself between
+        // ＋ and send (composerphone_browser.cjs measures the rest)
+        assert.ok(m.note.bottom <= m.barTop + 1, `${width}px: note not above the bar`);
         assert.ok(m.note.w >= m.bar.client - 30, `${width}px: note row only ${m.note.w}px wide`);
-        assert.ok(m.field.w >= 40, `${width}px: field squeezed to ${m.field.w}px`);
+        assert.deepEqual(m.buttons.map(b => b.id), ['term-plus', 'term-input-send'], `${width}px: bar buttons`);
+        assert.ok(m.field.w >= 200, `${width}px: field squeezed to ${m.field.w}px`);
       }
     }
 
@@ -269,10 +272,12 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
     await type(Array.from({ length: 40 }, (_, i) => `line ${i}`).join('\n'));
     await page.focus('#terminal');
 
-    // A narrow viewport still leaves both snippet rows and send reachable.
+    // A narrow viewport still leaves both snippet rows and send reachable:
+    // the snippet rows through the ＋ sheet (claunch-8czp7.5).
     for (const width of [760, 520, 380]) {
       await page.setViewportSize({ width, height: 600 });
       await page.focus('#term-input-field');
+      await page.evaluate(() => setTermPlusOpen(true));
       const narrow = await measure();
       assert.ok(narrow.field.h <= 181, `${width}px: draft exceeded 30vh`);
       assert.ok(narrow.bar.scroll <= narrow.bar.client, `${width}px: expanded bar overflows`);
@@ -285,6 +290,7 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
         assert.equal((await measure()).field.h, narrow.field.h, `${width}px: tool focus collapsed draft`);
       }
       await page.focus('#terminal');
+      await page.evaluate(() => setTermPlusOpen(false));
       const closed = await measure();
       assert.ok(Math.abs(closed.field.h - closed.buttons[0].h) < 1, `${width}px: leaving did not collapse`);
     }
