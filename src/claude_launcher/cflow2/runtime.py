@@ -5736,6 +5736,35 @@ def current_chart(state: Dict[str, Any], cwd: Optional[str] = None) -> Tuple[Opt
     return None, "; ".join(problems) or "the run records no definition to reload"
 
 
+def _fold_inputs(chart: ir.Chart, values: Optional[Dict[str, Any]]) -> ir.Chart:
+    """``chart`` (as :func:`load_definition` returns it) with ``values``
+    folded in the way :func:`start` folds them -- invariant rules, their
+    monitors, acceptance checks, ``data.inputs`` (claunch-31aee.1).
+
+    A run's snapshot is the folded chart, so a reloaded definition is folded
+    the same way before it is compared with the snapshot or put in its place:
+    compared raw, every run with inputs reads as changed, and put in raw, the
+    tasks entered after the update lose the user's invariants and acceptance
+    checks. A chart that declares no inputs and gets no values is returned
+    as is, as :func:`_apply_inputs` does at start."""
+    if (chart.meta or {}).get("inputs_applied"):
+        return chart
+    if not ((chart.meta or {}).get("inputs") or {}) and not values:
+        return chart
+    from . import inputs as inputs_mod
+    try:
+        return inputs_mod.apply(chart, dict(values or {}))
+    except ValueError as exc:
+        raise FlowError(str(exc))
+
+
+def _snapshot_inputs(chart: ir.Chart) -> Optional[Dict[str, Any]]:
+    """The input values folded into a run's snapshot, ``None`` if none were."""
+    if not (chart.meta or {}).get("inputs_applied"):
+        return None
+    return (chart.data or {}).get("inputs") or {}
+
+
 def definition_check(*, cwd: Optional[str] = None, scope: Optional[str] = None,
                      now: Optional[float] = None, chart: Optional[ir.Chart] = None) -> Dict[str, Any]:
     """Whether this run's definition moved on, and whether it can be applied.
@@ -5762,6 +5791,7 @@ def definition_check(*, cwd: Optional[str] = None, scope: Optional[str] = None,
             return {"state": "unreadable", "reason": why, "workflow": r.state.get("workflow"),
                     "scope": r.state.get("scope"), "snapshot": chart_digest(snapshot),
                     "status": r.status, "run": r.state.get("run_id")}
+    fresh = _fold_inputs(fresh, _snapshot_inputs(snapshot))
     if chart_digest(fresh) == chart_digest(snapshot):
         return {"state": "same", "workflow": r.state.get("workflow"),
                 "scope": r.state.get("scope"), "snapshot": chart_digest(snapshot),
@@ -5798,10 +5828,11 @@ def update_definition(*, cwd: Optional[str] = None, scope: Optional[str] = None,
         if fresh is None:
             raise FlowError(f"cannot reload the definition: {why}")
         before = chart_digest(r.chart)
-        after = chart_digest(fresh)
-        if after == before:
+        # compared folded with the snapshot's own values: a person's input
+        # write since start is not a definition change
+        if chart_digest(_fold_inputs(fresh, _snapshot_inputs(r.chart))) == before:
             out.update(applied=False, reason="the run already runs this definition",
-                       before=before, after=after)
+                       before=before, after=before)
             return
         problems = match_instances(r, fresh)
         if problems:
@@ -5810,9 +5841,13 @@ def update_definition(*, cwd: Optional[str] = None, scope: Optional[str] = None,
                 "definition -- " + "; ".join(
                     f"{p['instance']} ({p['node']}): {p['why']}" for p in problems))
         reseated = _reseat_frames(r, fresh)
+        filled = _fill_new_inputs(r, fresh)
+        # the run's values with the keys just filled; the check types take
+        # no ``set_by``, so their values here are still the start values
+        fresh = _fold_inputs(fresh, (r.state.get("data") or {}).get("inputs"))
+        after = chart_digest(fresh)
         r.chart = fresh
         r.new_chart = fresh
-        filled = _fill_new_inputs(r, fresh)
         r.state[DEFINITION_UPDATE] = {
             "at": store_mod.utcnow(), "by": by, "before": before, "after": after,
             "source": fresh.source or None, "instances": len(r.inst),

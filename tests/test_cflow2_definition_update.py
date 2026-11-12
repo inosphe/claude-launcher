@@ -257,14 +257,15 @@ def _no_session(monkeypatch):
 class R:
     """A live run started from ``BASE``, with the project layer in ``cwd``."""
 
-    def __init__(self, tmp_path, src=BASE, caps=None):
+    def __init__(self, tmp_path, src=BASE, caps=None, inputs=None):
         self.cwd = tmp_path
         self.cwd_s = str(tmp_path)
         self.scope = "t"
         _write_definition(tmp_path, src)
         self.chart = frontend.compile_text(textwrap.dedent(src))
         self.st = runtime.start(self.chart, cwd=self.cwd_s, scope=self.scope,
-                                caps=caps if caps is not None else {}, now=T0)
+                                caps=caps if caps is not None else {}, now=T0,
+                                inputs=inputs)
 
     def kw(self):
         return {"cwd": self.cwd_s, "scope": self.scope, "now": T0}
@@ -872,3 +873,66 @@ def test_an_update_that_adds_no_input_writes_none(tmp_path):
     assert out["applied"] is True and out["inputs_added"] == []
     assert not [e for e in runtime.journal(cwd=r.cwd_s, scope=r.scope)
                 if e["event"] == "input_set"]
+
+
+# A run started with the user's check inputs: an invariant with a probe and
+# an acceptance item. ``start`` folds them into the snapshot (rules, a
+# monitor, ``spec.acceptance``); the definition on disk carries none of them
+# (claunch-31aee.1).
+CHECKS = """
+cflow: 2
+name: defupd
+inputs:
+  invariants: {type: invariants}
+  acceptance: {type: acceptance}
+nodes:
+  intake: {prompt: I}
+  work: {prompt: W}
+  wrap: {prompt: X}
+body:
+  seq:
+    - intake
+    - work
+    - wrap
+"""
+
+CHECK_VALUES = {"invariants": [{"text": "NEVER-TOUCH-X", "probe": "true"}],
+                "acceptance": ["DONE-MEANS-Y"]}
+
+
+def _checks_run(tmp_path):
+    r = R(tmp_path, CHECKS, inputs=CHECK_VALUES)
+    [intake] = r.tasks_detail()
+    assert "NEVER-TOUCH-X" in intake["prompt"] and "DONE-MEANS-Y" in intake["prompt"]
+    return r
+
+
+def test_an_unedited_definition_with_inputs_reads_same(tmp_path):
+    """The snapshot is the folded chart; the reloaded one is folded the same
+    way before the digests are compared."""
+    r = _checks_run(tmp_path)
+    assert runtime.definition_check(cwd=r.cwd_s, scope=r.scope, now=T0)["state"] == "same"
+    out = runtime.update_definition(**r.kw(), by="user")
+    assert out["applied"] is False
+
+
+def test_an_update_keeps_the_start_checks_for_the_tasks_entered_after_it(tmp_path):
+    r = _checks_run(tmp_path)
+    r.edit(CHECKS.replace("prompt: W}", "prompt: W2}"))
+    assert runtime.definition_check(cwd=r.cwd_s, scope=r.scope, now=T0)["state"] == "differs"
+    out = runtime.update_definition(**r.kw(), by="user")
+    assert out["applied"] is True
+    # the running task keeps the text it started with
+    [intake] = r.tasks_detail()
+    assert "NEVER-TOUCH-X" in intake["prompt"]
+    r.do("intake")
+    [work] = r.tasks_detail()
+    assert work["prompt"].startswith("W2")
+    assert "NEVER-TOUCH-X" in work["prompt"] and "DONE-MEANS-Y" in work["prompt"]
+    chart = r.chart_now()
+    assert [a["text"] for a in chart.spec["acceptance"]] == ["DONE-MEANS-Y"]
+    assert list(chart.spec["monitors"]) == ["input-invariant-1"]
+    # applied once: the next check reads same, and a second update is a no-op
+    assert runtime.definition_check(cwd=r.cwd_s, scope=r.scope, now=T0)["state"] == "same"
+    assert runtime.update_definition(**r.kw(), by="user")["applied"] is False
+
