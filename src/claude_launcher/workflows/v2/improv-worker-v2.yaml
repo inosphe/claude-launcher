@@ -2806,6 +2806,11 @@ nodes:
       저장소의 표적 명령: `${params.verify}` — 비어 있으면 저장소의 표적 선택
       도구를 쓴다(이 저장소는 `uv run --no-sync python tools/changed_tests.py`).
 
+      ── 테스트 정책 ──
+      계층(T0/T1/T2)·느린 꼬리 마커·실행 모드·표본 규칙은 프롬프트 팩
+      `test-policy`가 정한다. 오프닝에 없으면 `prompt_pack`으로 읽는다. 저장소
+      고유 수치와 이력은 그 저장소의 `CLAUDE.md`/`AGENTS.md`에 있다.
+
       ── 기존 실패와 새 실패 (claunch-wuaup) ──
       실패에는 출처가 둘이다: 이 변경이 만든 실패(새 실패)와, 기준 커밋
       (branch-setup의 base_hash, 이 브랜치의 merge-base)에서도 이미 실패하는

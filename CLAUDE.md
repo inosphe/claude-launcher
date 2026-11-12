@@ -164,22 +164,11 @@
 
 ## 테스트 계층 — T0·T1은 느린 꼬리를 제외하고 T2는 전부 실행한다
 
-- 세 계층의 정의(claunch-ov4zr):
+**정책 전문은 prompt pack `test-policy`에 있다.** 계층 정의, 느린 꼬리 마커 규칙,
+실행 모드, 표본 비율, 브라우저 하네스의 기본 skip 성질이 그 팩에 있고, 이 절은
+이 저장소에만 해당하는 수치와 상태를 남긴다. 팩이 오프닝에 없으면 `prompt_pack`으로
+읽는다.
 
-  | 계층 | 시점 | 명령 | 느린 꼬리 |
-  |---|---|---|---|
-  | T0 | 작업 중 | `tools/changed_tests.py` (변경 표적) | 제외 |
-  | T1 | 머지 전 프리뷰 | `tools/preview_land.py`가 병합 트리에서 실행하는 `tools/changed_tests.py` | 제외 |
-  | T2 | 머지 후 | `tools/sweep.py`의 `pytest tests` (`-m` 없음) | 포함 |
-
-  T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 허브 영역(변경 파일과 무관하게
-  T1에 더할 모듈)은 아직 정의하지 않았다. `--include`로 더하는 기존 경로만 있다.
-- 느린 꼬리는 마커 하나로 정의한다: `slow_tail`. 테스트에 직접 쓰지 않는다.
-  `tests/conftest.py`의 `pytest_collection_modifyitems`가 원천 마커
-  `worktree`, `slow_shim`, `browser` 중 하나를 가진 테스트에 `slow_tail`을 붙인다.
-  마커 목록과 `-m` 표현식은 `src/claude_launcher/test_tiers.py`가 한 곳에서 정한다.
-  T0·T1의 차이는 `-m "not slow_tail"` 한 줄이며, 필요하면
-  `tools/changed_tests.py --with-tail`로 꼬리를 포함해 실행한다.
 - 꼬리에 들어가는 테스트(`821da79b` 기준, 전체 수집 11,077건):
 
   | 원천 마커 | 건수 | 위치 | 상태 |
@@ -191,17 +180,6 @@
   합계 204건이고 나머지 10,873건이 T0·T1 대상이다. 소요 시간 근거는 아직 없다.
   `--durations` 데이터(claunch-ov4zr의 형제 작업 s29qf3-tc1)가 도착하기 전까지
   위 세 마커 이외의 느린 테스트는 후보로만 두며 마커를 붙이지 않았다.
-- 누락이 없다는 확인은 `tests/test_test_tiers.py`가 한다: 수집된 모든 테스트가
-  `slow_tail`과 `not slow_tail` 중 정확히 하나에 속하고, 원천 마커를 가진 테스트는
-  모두 꼬리에 있고, `tools/sweep.py`의 명령에 `-m`이 없다. 그러므로 T2는 T0·T1에서
-  제외한 테스트를 포함해 전체를 실행한다.
-- 선택된 모듈의 테스트가 모두 꼬리여서 pytest가 exit 5(수집된 테스트 없음)를
-  내면 `changed_tests.py`는 이를 통과로 기록한다. 통과로 바꾸기 전에 같은 선택(경로와
-  `--deselect`)을 `-m` 없이 `--collect-only`로 한 번 더 수집하고, 1건 이상 수집될 때만
-  바꾼다(`selection_is_all_tail`). 꼬리를 포함해도 0건이면(삭제된 모듈, `--deselect`로
-  전부 빠진 선택) 이전처럼 실패로 기록한다. 영수증의 `command`에 `-m`이 있어
-  꼬리를 제외한 실행임을 확인할 수 있다. `--with-tail` 실행은 기존 영수증을
-  재사용하지 않는다.
 - `tests/test_test_tiers.py`는 `SOURCE_MARKERS`를 위 표의 세 마커
   (`worktree`, `slow_shim`, `browser`)에 고정한다. 마커를 더하거나 빼려면 이 표와
   테스트를 함께 바꾼다.
@@ -248,38 +226,19 @@
 
 ## T0·T1의 실행 모드 — sampling | partial | full
 
-- `tools/changed_tests.py`(T0, 그리고 T1에서 `preview_land.py`가 실행하는 같은 도구)는
-  세 모드 중 하나로 실행한다(claunch-ce872). T2(`tools/sweep.py`)는 이 모드를 읽지
-  않으며 계속 전체를 실행한다.
+**정책 전문은 prompt pack `test-policy`에 있다** — 모드 셋의 실행 범위, 모드를 정하는
+순서(`명령줄 인자` → `CLAUNCH_TEST_MODE` → `CI` → 기본 `sampling`), 표본 비율과 시드,
+영수증 키의 모드 축. 이 절은 이 저장소의 선언 파일만 가리킨다.
 
-  | 모드 | 인자 | 실행 범위 |
-  |---|---|---|
-  | `sampling` | `--sampling` | 선택된 모듈마다 대표 테스트와 중요도별 비율의 표본. 실패가 있으면 실패한 노드의 모듈 전체, 그 하위 노드, 그 노드에 의존하는 노드를 2단계로 실행한다 |
-  | `partial` | `--no-sampling` | 선택된 모듈의 테스트 전체(이전 동작) |
-  | `full` | `--full` | `pytest tests` 전체, 느린 꼬리 포함. 측정 창은 sweep 클래스로 잡는다 |
-
-  `--mode sampling|partial|full`도 같은 뜻이다. `preview_land.py`는 `--test-mode`로 넘긴다.
-- 모드를 정하는 순서: 명령줄 인자 → 환경변수 `CLAUNCH_TEST_MODE` → 환경변수 `CI`가
-  참 값이면 `full` → 그 밖(로컬 데몬 세션)은 `sampling`. `CLAUNCH_TEST_MODE`가 모드
-  이름이 아니면 실행하지 않고 exit 2로 끝난다. 실행 출력의 `mode    :` 줄이 고른
-  모드와 그 근거를 적는다.
-- 테스트 트리는 `tests/test_tree.yaml`에 선언한다(형식: `src/claude_launcher/test_tree.py`).
-  노드는 모듈 패턴, 중요도(`critical`·`high`·`normal`·`low`), 대표 테스트(`smoke`),
-  `depends`, 하위 노드를 가진다. 선언에 없는 모듈은 파일 이름 접두사로 노드를 만든다
-  (`tests/test_mesh_wire.py` → `mesh`, `normal`). 표본 비율은 `--sample-rate`(기본 0.25)에
-  중요도 배수를 곱한 값이다: `critical` 전부, `high` 2배, `normal` 1배, `low` 0.5배.
-  모듈마다 최소 1건(대표 테스트)은 실행한다. 지금 선언은 게이트 자신의 테스트
-  (`test_changed_tests.py` 등)를 `critical`로 둔다.
-- 표본의 시드는 기본으로 작업 트리 해시다. 같은 트리에서는 같은 표본이 나오고, 편집할
-  때마다 표본이 바뀐다. `--seed`로 고정할 수 있다.
-- 영수증 키에 모드가 들어간다(`selection_key`의 `variant`). sampling으로 얻은 green은
-  partial·full 실행의 판정으로 재사용되지 않는다. partial의 키는 이전과 같다.
-  `--with-tail`은 sampling을 끄고 partial로 실행한다.
-- sampling의 2단계 영수증은 선택의 sampling 키에 기록되고 `first_pass_failures`,
-  `expanded_nodes`, `expanded_modules`를 싣는다. 1단계의 빨간 영수증은 그 옆에 보존된다.
-- `--list`는 sampling에서 수집만 해서 1단계가 실행할 건수를 모듈별로 출력한다.
+- 테스트 트리 선언: `tests/test_tree.yaml`(형식: `src/claude_launcher/test_tree.py`).
+  지금 선언은 게이트 자신의 테스트(`test_changed_tests.py` 등)를 `critical`로 둔다.
+- 마커 목록과 `-m` 표현식의 정본: `src/claude_launcher/test_tiers.py`.
 
 ## 브라우저 하네스는 기본으로 skip된다 — 켜는 방법은 `NODE_PATH`
+
+**정책 전문은 prompt pack `test-policy`에 있다** — 왜 skip이 게이트를 눈멀게 하는지,
+`NODE_PATH`로 여는 방법, `CLAUNCH_PLAYWRIGHT`만으로는 게이트가 열리지 않는 이유.
+이 절은 이 저장소의 실측 이력만 남긴다.
 
 - `tests/web/*_browser.cjs` 하네스(`tests/test_web_topology.py`의 `BROWSER_CHECKS`가
   선언하는 것)는 `test_browser_harness`가 `node -e "require.resolve('playwright')"`로
@@ -314,7 +273,7 @@
   브라우저 바이너리를 받지 않으므로 재현성이 늘지 않고, 파이썬 스위트가 node 툴체인에
   의존하게 된다.
 - 켠 상태에서 빨간 하네스는 실제 회귀다. skip은 그 실패를 게이트에 보이지 않게 한다
-  (claunch-1bhp2.1: 부트 호출을 스트립하는 정규식이 깨져 네 하네스가 빨갰고, 하네스가
+  (claunch-1bhp2.1: 부트 호출을 스트립하는 정규식을 깨져 네 하네스가 빨갰고, 하네스가
   skip되는 동안 아무 게이트도 그것을 보고하지 않았다).
 - 선별 `-k browser_harness`가 모으는 것은 하네스 전부에, 이름에 같은 글자가 든
   `test_browser_harnesses_strip_the_real_boot_call`과
@@ -332,7 +291,6 @@
   실패했다(`0a7d5cac4`, claunch-0a5nk.1.1.1 이 고침). 그 간헐 실패가 회차 변경과 무관한
   `PREEXISTING FAILURES` 로 관측된 기록이 gds6-51pq 다. 로딩 중 알림 자체를 재는
   `noticeload_browser.cjs` 는 그 규칙을 재는 하네스이므로 이 절의 대상이 아니다.
-
 
 --- 
 Claude Code가 인간처럼 말하도록 만드는 인스트럭션
