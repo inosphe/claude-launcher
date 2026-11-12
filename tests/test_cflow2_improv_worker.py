@@ -152,12 +152,15 @@ V2_INSTEAD_BATCH = """상한 10개에 닿으면) 배치의 이슈 전부를 in_r
 #: in DIVERGENCES, and a re-introduced difference is a test failure, not a
 #: silently allowed one.
 
-#: claunch-e179c (user decision 2026-11-07) made v2's settle-stall the
-#: worker's mechanical judgement; claunch-7s4sr (user instruction 2026-11-09)
-#: put the person's proceed|keep-waiting question back after the 30-minute
-#: budget, so the block no longer diverges from v1's wording here.
-V1_ONLY_CADENCE = """타이머가 여섯 번 깨우는 동안에도 안 서면"""
-V2_INSTEAD_CADENCE = """타이머가 3분 간격으로 열 번 깨우는 동안에도 안 서면"""
+#: claunch-7s4sr (user instruction 2026-11-09) set v2's recheck budget to
+#: 3 minutes x 10; claunch-2wneb (user decision 2026-11-12, th-776237) made
+#: v2's settle-stall the worker's judgement again, with the person's
+#: disposition moved to the end decision. v1 still asks the person here.
+V1_ONLY_CADENCE = """타이머가 여섯 번 깨우는 동안에도 안 서면
+settle-stall로 사람이 처분한다."""
+V2_INSTEAD_CADENCE = """타이머가 3분 간격으로 열 번 깨우는 동안에도 안 서면
+settle-stall에서 워커가 끝나도 되는지 판정하고, 남은 항목의 처분은
+종료 결정에서 사람이 한다."""
 
 #: Every declared v2 divergence from the v1 block, as (v1 text, v2 text).
 DIVERGENCES = [(V1_ONLY, V2_INSTEAD), (V1_ONLY_BATCH, V2_INSTEAD_BATCH),
@@ -2509,39 +2512,59 @@ def test_settle_check_ends_only_on_every_issue_closed_or_a_leader_hold():
     assert "in_progress인 항목에는 queue-recheck의 done 규칙(unqueue)을 적용하지 않는다" in words
 
 
-def test_settle_stall_asks_the_person_after_the_budget():
-    """claunch-7s4sr (2026-11-09, user): the 30-minute recheck budget ends at
-    the person's proceed|keep-waiting question -- the agent may not keep
-    waiting on its own past it. The brief carries what claunch-e179c built
-    (who holds each remaining issue, what blocks it), because "no material to
-    decide on" was that decision's reason for taking the question away."""
+def test_settle_stall_is_the_workers_judgement_after_the_budget():
+    """claunch-2wneb (2026-11-12, user decision th-776237): the 30-minute
+    recheck budget (claunch-7s4sr) ends at the worker's own judgement, not a
+    person's proceed|keep-waiting question. Of 30 such questions in the run
+    journals, 15 were answered and one carried a reason; 6 of 8 keep-waiting
+    answers came back to the same question 30 minutes later. The judgement's
+    conditions are board facts, and proceed still meets a person at the end
+    decision, so the person's disposition is carried there instead."""
     chart = _chart()
     stall = next(n for n in chart.nodes.values() if n.label == "settle-stall")
-    call = chart.node(stall.id + ".call")
-    assert call.type == "scope" and call.get("proc") == "ask-user"
-    # the call's choices are the two answers (a `cases` call fixes them)
-    assert stall.get("cases") == ["proceed", "keep-waiting"]
-    with_ = call.get("with_") or {}
-    assert {"lit": True} == with_.get("require_reason")
-    # a card in the open list, not the folded history: the session is held here
-    # until this question is answered (qa-80084390, 2026-11-10)
-    assert "criteria" not in with_
-    words = _words(f"{with_.get('topic', {}).get('lit', '')}\n"
-                   f"{with_.get('context', {}).get('lit', '')}")
-    # the two answers, and the material the person decides on
-    assert "proceed" in words and "keep-waiting" in words
-    assert "실제로 막고 있는 지점" in words
+    # an agent choice, not a call into ask-user
+    assert stall.type == "choose"
+    assert stall.get("chooser") == "agent"
+    assert stall.get("require_reason") is True
+    assert not any(n.get("proc") == "ask-user" for n in chart.nodes.values()
+                   if n.id.startswith(stall.id + "."))
+    # no option lets the worker wait of its own accord: the cost 7s4sr stopped
+    options = [o["name"] for o in stall.get("options")]
+    assert options == ["proceed", "act"]
+    words = _words(str(stall.get("prompt")))
+    # the material: who can move each remaining item, and the person's gate
+    assert "옮길 수 있는 주체" in words
+    assert "사람의 게이트" in words
     assert "`sides.stack.live`" in words
     assert "loop_limit" in words
-    # keep-waiting goes back to the rechecks; proceed leaves settle
-    cases = chart.node(stall.id + ".cases")
-    targets = {b["guard"].split("'")[-2]: chart.node(b["child"]).get("op")
-               for b in cases.get("branches")}
-    assert targets == {"proceed": "break", "keep-waiting": "continue"}
-    # the end-decision brief still carries the stall's findings
+    assert "할 일 없이 act를 고르지 않는다" in words
+    # proceed leaves settle; act goes back to the rechecks
+    targets = {o["name"]: (chart.node(o["child"]).get("op"),
+                           chart.node(o["child"]).get("target"))
+               for o in stall.get("options")}
+    assert targets == {"proceed": ("break", "settle/settle-watch"),
+                       "act": ("continue", "settle/settle-watch")}
+    # the end-decision brief carries the stall's reason: the person's one view
     end = [n for n in chart.nodes.values()
            if "settle-stall" in str(n.get("with_")) and "proceed" in str(n.get("with_"))]
     assert [n.id for n in end] and all("end-decision" in n.id for n in end)
+    for n in end:
+        lits = " ".join(str(v.get("lit", "")) for v in (n.get("with_") or {}).values()
+                        if isinstance(v, dict))
+        assert "사람이 보는 자리는 여기 하나다" in _words(lits), n.id
+
+
+def test_settle_check_does_not_count_doc_issues():
+    """claunch-2wneb / claunch-taq8f: a doc issue is a record, never assigned
+    or closed by a round, so counting it made the session unable to settle
+    (a measurement record turned doc still held s7073's settle open)."""
+    chart = _chart()
+    prompts = [_words(str(n.props.get("prompt") or "")) for n in chart.nodes.values()
+               if n.type == "choose"]
+    check = [p for p in prompts if "목록이 비어야 완료다" in p]
+    assert len(check) == 1
+    assert "and i.get('issue_type') != 'doc']" in check[0]
+    assert "`doc` 타입은 세지 않는다" in check[0]
 
 
 def test_a_held_round_issue_is_not_taken_for_a_next_round():
