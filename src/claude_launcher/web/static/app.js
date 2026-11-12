@@ -28891,12 +28891,14 @@ function winShows(panes, what) {
    (sessLayout is per browser and shared by both widths), and a pane the
    session opens for the reader (showPaneChoice: a new question, a wrap-up
    draft, a plan decision) is not laid over a phone's terminal unasked.
-   { name, kind } while a pane is up, null otherwise. One pane at a time.
+   { name, kind, token } while a pane is up, null otherwise. One pane at a
+   time. token names the history entry the pane's opening pushed.
 
    The ⋯ menu of the phone header (claunch-8czp7.2) offers the pane buttons
    only when this path exists; PHONE_PANE_OVERLAY is how it knows. */
 globalThis.PHONE_PANE_OVERLAY = true;
 let phonePane = null;
+let phonePaneSeq = 0;
 
 /* The phone's stand-in for the session's layout: what syncSplitPane reads in
    place of sessLayoutFor below the breakpoint. Docked-shaped (one pane, no
@@ -28914,17 +28916,24 @@ function phonePaneShown() {
 /* A press on a phone: the pane comes up over the terminal, the same press
    takes it down, and a press on another pane swaps it. Opening from nothing
    pushes one history entry, so the phone's Back closes the pane rather than
-   leaving the session. */
+   leaving the session.
+   Each opening's entry carries its own token. A pane ended another way (a
+   route change, a wide screen) leaves its entry behind, and Back can land
+   on it later; only the open pane's own token keeps the pane up, so an old
+   entry reached by Back closes the pane like any other (claunch-8czp7.7
+   review: a plain true marker kept the pane open there). */
 function togglePhonePane(name, kind) {
   if (!name) return;
   if (phonePane && phonePane.name === name && phonePane.kind === kind) {
     closePhonePane();
     return;
   }
-  const opening = !phonePane;
-  phonePane = { name, kind };
-  if (opening) {
-    try { history.pushState({ ...(history.state || {}), phonePane: true }, "", location.href); }
+  if (phonePane) {
+    phonePane = { ...phonePane, name, kind };
+  } else {
+    const token = ++phonePaneSeq;
+    phonePane = { name, kind, token };
+    try { history.pushState({ ...(history.state || {}), phonePane: token }, "", location.href); }
     catch { /* no history in this frame */ }
   }
   syncSplitPane();
@@ -28932,18 +28941,19 @@ function togglePhonePane(name, kind) {
 
 function closePhonePane() {
   if (!phonePane) return;
+  const { token } = phonePane;
   phonePane = null;
   syncSplitPane();
   // Our history entry goes with the pane, so a later Back leaves the session
   // in one press. The popstate it raises finds nothing open.
-  if (history.state && history.state.phonePane) {
+  if (history.state && history.state.phonePane === token) {
     try { history.back(); } catch { /* no history in this frame */ }
   }
 }
 
 window.addEventListener("popstate", (e) => {
   if (!phonePane) return;
-  if (e.state && e.state.phonePane) return;
+  if (e.state && e.state.phonePane === phonePane.token) return;
   phonePane = null;
   syncSplitPane();
 });
@@ -30460,7 +30470,7 @@ function setPaneMode(name, from, to) {
   globalThis.TalkPane?.setMode(to);
   // On a phone the tab press moves the overlay's own kind, not the layout.
   if (typeof phonePaneShown === "function" && phonePaneShown() && MOBILE_MQ.matches) {
-    phonePane = { name, kind: to };
+    phonePane = { ...phonePane, name, kind: to };
     syncSplitPane();
     return;
   }

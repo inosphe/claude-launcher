@@ -187,6 +187,48 @@ const CLOSERS = ["button", "x", "back"];
     assert.equal(await page.evaluate(() => document.body.dataset.page), "terminal");
     same(rest, m, "swapping panes");
 
+    // A pane ended by something other than its closers leaves its history
+    // entry behind. Back can land on that entry later, and the next pane must
+    // still close in one Back there (claunch-8czp7.7 review, s7160-rev):
+    // (C) open, leave the session's route, come back by Back; (A) open,
+    // widen past the breakpoint, narrow again.
+    const backCloses = async (what) => {
+      await press("term-planbtn");
+      await settle();
+      let r = await measure();
+      assert.equal(r.phone, true, `${what}: the pane did not open`);
+      assert.equal(r.kind, "plan");
+      await page.goBack();
+      await settle();
+      r = await measure();
+      assert.equal(r.phone, false, `${what}: one Back did not close the pane`);
+      assert.equal(r.wfShown, false, `${what}: #term-wf still shown after Back`);
+      assert.equal(await pressed("term-planbtn"), "false", `${what}: plan still pressed after Back`);
+      assert.equal(await page.evaluate(() => document.body.dataset.page), "terminal",
+        `${what}: Back left the terminal page`);
+    };
+    await press("term-splitbtn");
+    await settle();
+    await page.evaluate(() => { location.hash = "#/"; });
+    await page.waitForFunction(() => document.body.dataset.page !== "terminal", null, { timeout: 5000 });
+    await settle();
+    await page.goBack();
+    await page.waitForFunction(() => document.body.dataset.page === "terminal", null, { timeout: 5000 });
+    await settle();
+    assert.equal((await measure()).phone, false, "(C) the pane came back with the session");
+    await backCloses("(C) after a route round trip");
+
+    await press("term-splitbtn");
+    await settle();
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.waitForTimeout(500);
+    assert.equal((await measure()).phone, false, "(A) the overlay stayed up at 1280px");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(500);
+    assert.equal((await measure()).phone, false, "(A) the pane came back at 390px");
+    await backCloses("(A) after a width round trip");
+    assert.equal((await measure()).layout, rest.layout, "(A) the width round trip wrote the layout");
+
     // 1280px: the docked split as before, and remembered.
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.waitForTimeout(500);
