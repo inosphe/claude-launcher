@@ -62156,6 +62156,20 @@ function svg(tag, attrs, text) {
    we are not an endpoint of); reachability is per NODE and only observable
    for edges we terminate — nobody can report on a link between two other
    machines, so those draw plain. */
+/* What a peers row says about the backlog toward that daemon (claunch-n10kx):
+   `queued` = messages addressed to members it hosts, `lag` = how far its copy
+   of the log is behind (replication nobody waits on), `failed` = the last
+   write-off after it stayed unreachable. */
+function peerBacklogMarks(p) {
+  const out = [];
+  if (p.queued) out.push(`${p.queued} queued`);
+  if (p.lag) out.push(`log ${p.lag} behind`);
+  if (p.failed && p.failed.skipped) {
+    out.push(`${p.failed.failed || 0} failed at ${p.failed.at || "?"}`);
+  }
+  return out;
+}
+
 function edgeClass(edge, byName) {
   if (!edge.enabled) return "cut";
   const pa = byName[edge.a] || {}, pb = byName[edge.b] || {};
@@ -62639,7 +62653,7 @@ function renderTopology(info) {
       marks.push(`rank ${rank}`, rank === 0 ? "authority" : "peer");
       if (c.peer.self) marks.push("this daemon");
       if (c.peer.ok === false) marks.push(`unreachable: ${c.peer.error}`);
-      if (c.peer.queued) marks.push(`${c.peer.queued} queued`);
+      marks.push(...peerBacklogMarks(c.peer));
     }
     marks.push(`${c.members.length} agent${c.members.length === 1 ? "" : "s"}`);
     g.appendChild(svg("title", {}, `${label} — ${marks.join(" · ")}`));
@@ -63565,7 +63579,7 @@ function renderMesh(info, history, force, owed, historyPage) {
       row.appendChild(el("span", `dot ${ok ? "idle" : (p.ok === false ? "exited" : "starting")}`));
       row.appendChild(el("span", "mesh-handle mono", p.machine));
       row.appendChild(el("span", "mesh-role", `rank ${p.rank} · ${p.role || ""}`));
-      row.appendChild(el("span", "meta", state + (p.queued ? ` · ${p.queued} queued` : "")));
+      row.appendChild(el("span", "meta", [state, ...peerBacklogMarks(p)].join(" · ")));
       row.appendChild(renamePeerButton(info, p.machine));
       if (!isMirror) {
         const revoke = el("button", "mesh-kick", "×");

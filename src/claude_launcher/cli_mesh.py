@@ -458,6 +458,27 @@ def _cmd_add(args: argparse.Namespace) -> int:
     return 0
 
 
+def _peer_backlog_marks(p: dict) -> list:
+    """What a peers row says about the backlog toward that daemon.
+
+    ``queued`` counts the messages addressed to members that daemon hosts;
+    ``lag`` is how far its copy of the log is behind (replication, waited on
+    by nobody); ``failed`` is the last write-off after the daemon stayed
+    unreachable (claunch-n10kx).
+    """
+    out = []
+    if p.get("queued"):
+        out.append(f"{p['queued']} queued")
+    if p.get("lag"):
+        out.append(f"log {p['lag']} behind")
+    failed = p.get("failed")
+    if isinstance(failed, dict) and failed.get("skipped"):
+        out.append(
+            f"{failed.get('failed', 0)} failed at {failed.get('at', '?')}"
+        )
+    return out
+
+
 def _cmd_peers(args: argparse.Namespace) -> int:
     client = daemon_client.ensure_running()
     if not getattr(args, "mesh", None):
@@ -482,8 +503,7 @@ def _cmd_peers(args: argparse.Namespace) -> int:
             marks.append("this daemon")
         if p.get("ok") is False:
             marks.append(f"unreachable ({p.get('error')})")
-        if p.get("queued"):
-            marks.append(f"{p['queued']} queued")
+        marks.extend(_peer_backlog_marks(p))
         if p.get("linked") and not p.get("enabled"):
             marks.append("cut")
         print(
@@ -996,7 +1016,8 @@ def _cmd_members(args: argparse.Namespace) -> int:
             state = "ok"
         else:
             state = "linked (no traffic yet)"
-        queued = f" -- {p['queued']} message(s) queued" if p.get("queued") else ""
+        backlog = _peer_backlog_marks(p)
+        queued = f" -- {'; '.join(backlog)}" if backlog else ""
         label = (
             "authority daemon" if p.get("role") in ("authority", "primary")
             else "peer daemon"
