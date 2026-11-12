@@ -489,6 +489,17 @@ nodes:
          해시는 둘째 줄 이하에 `tip: <hash>`로 적는다.
          deferred는 거절이 아니다 — 사유를 note에 적고 다음 창에서 다시 본다.
          이 코멘트를 남기지 않는 deferred가 워커를 세우지 않는 이유가 그것이다.
+         ── 제외 사유는 이번 회차의 측정으로만 적는다 (claunch-b3160) ──
+         deferred·rejected의 사유(note와 보고의 「뺀 후보」)는 **이번 회차에 실행한
+         `merge_ready`(또는 `delayed-sweep admit`) 출력의 첫 줄과 그때의 master 짧은
+         sha**로만 적는다. 큐 행의 이전 note를 사유로 옮겨 적지 않는다 — r715~r717에서
+         claunch-swoah가 r714의 「프리뷰 재측정 r715」를 세 회차 동안 그대로 옮겨 배치에서
+         빠졌고, 그 회차에는 `merge_ready`가 실행되지 않았다. 이번 회차에 실행하지 못한
+         후보의 사유는 `미심사`와 실행하지 못한 이유다.
+         **제외한 requested 행은 같은 회차에 note를 갱신한다**: flow_collection set으로
+         note를 `r<회차>: <merge_ready 첫 줄> @ master <짧은 sha>` 꼴로 덮는다. 요청자가
+         새 측정값을 메시지로만 알렸어도 행의 note는 그대로이므로, 다음 회차는 note가
+         아니라 그 회차의 `merge_ready`를 다시 실행해 판단한다.
       4. PR 후보(pr_url이 있음)는 아래 PR 절차의 1–2(상태·mergeable·head 일치)까지
          여기서 확인한다. base가 master가 아닌 항목은 deferred.
       ${frag:ahead-base-push}
@@ -582,6 +593,8 @@ nodes:
       ${frag:subagent-runs}
       ${frag:remote-mesh}
     returns:
+      # merges의 각 행 키는 {issue, tip, merge_sha}다. `sha`로 적으면 checkpoint-check가
+      # invalid로 판정한다(r717, claunch-b3160).
       ok: {merges: list, master: str, repo: str}
       empty: {reason: str}
       fail: {reason: str, merges: list, repo: str}
