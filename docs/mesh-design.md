@@ -244,12 +244,25 @@ Forwarding rules:
 - Each message carries an `origin` machine; only the originating daemon
   forwards it to peers, so broadcasts never echo between daemons.
 - The per-peer cursor (`cursors.json` `peers`) marks what a peer has
-  acknowledged; a failed flush backs off (5s doubling to 60s) and retries —
-  relay down simply means messages queue durably until reconnect, and the
-  sender is told `queued_remote` immediately.
+  acknowledged; a failed flush backs off (5s doubling to 60s) and retries,
+  and the sender is told `queued_remote` immediately. Retrying is bounded
+  (claunch-n10kx): once a peer has been unreachable for
+  `PEER_GIVEUP_SECS` (30 minutes) the authority writes off the stretch it
+  still owed that peer — it adds the stretch to that peer's
+  `link_skips` (`cursors.json` `link_skips`), records `peer_failed`
+  `{at, failed, skipped, error}`, and sends each sender of a message
+  addressed to that peer's members one fyi naming the recipients and
+  message ids. The peer's own cursor is untouched, so the peer daemon
+  needs no change: on reconnect the authority syncs from
+  `cursor + skip` with `base = cursor`. A sync goes in batches of at most
+  `SYNC_BATCH_MAX` (500) messages and `SYNC_BATCH_BYTES` (2 MB).
 - Remote members surface as `remote-connected` / `remote-disconnected`
-  reachability depending on the live uplink state; linked peers (with queue
-  depth and last error) appear in mesh views, the CLI and the web panel.
+  reachability depending on the live uplink state; linked peers appear in
+  mesh views, the CLI and the web panel with three counts: `queued`
+  (messages still owed that are addressed to the peer's members), `lag`
+  (log entries the peer is behind) and `failed` (the last write-off).
+  Before claunch-n10kx `queued` was the log lag, so an idle peer with no
+  members showed tens of thousands of "queued" messages.
 
 ## Federation v2: primary/mirror (phase 5 — implemented)
 
