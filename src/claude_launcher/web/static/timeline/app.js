@@ -55,6 +55,10 @@ const SOURCE_LABEL = {
   gate: "cflow 게이트", qa: "QA 질문", ask: "thread 질문", kill: "kill 승인 요청",
   spawn: "spawn 승인 요청", restart: "데몬 재기동 승인", plan: "plan 결정", wrapup: "wrapup 검토",
   transcript: "에이전트 보고", thread: "thread 메시지", session: "세션", nudge: "응답 재촉",
+  // The two lane-mark kinds also reach the session detail feed
+  // (`/api/timeline/session/<name>` reads every kind of that session), so
+  // they are labelled there instead of showing the raw source key.
+  landing: "착지 큐", window: "테스트 창",
 };
 const STATE_LABEL = { open: "대기", user: "사용자가 처리", other: "다른 경로로 닫힘" };
 
