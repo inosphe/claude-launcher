@@ -47,6 +47,14 @@ def _run_child(code: str, tmp_path: Path) -> dict:
     below: the child lowers its own soft limit first. Copied at call time
     because an env built from scratch would drop conftest's isolation
     variables (.claunch/prompts/test-isolation.md rule 3).
+
+    ``PYTHONPATH`` carries the tree this run imported into the child, the same
+    idiom ``tests/test_tree_isolation.py`` pins. ``pythonpath = ["src"]`` in
+    ``pyproject.toml`` only edits *this* process's ``sys.path``; a bare
+    ``sys.executable`` falls back to the venv's editable install, which is the
+    main checkout. Without this the child measured the branch while the gate's
+    base comparison ran the test at a base commit -- and reported the branch's
+    ``TypeError`` as a failure that was already there (claunch-3er6i).
     """
     script = tmp_path / "probe.py"
     script.write_text(code, encoding="utf-8")
@@ -55,6 +63,11 @@ def _run_child(code: str, tmp_path: Path) -> dict:
     child["CLAUNCH_INSTANCE_BASE"] = ""
     child["CLAUNCH_INSTANCE"] = ""
     child["CLAUNCH_DAEMON"] = ""
+    child["PYTHONPATH"] = (
+        str(Path(config.__file__).resolve().parents[1])
+        + os.pathsep
+        + child.get("PYTHONPATH", "")
+    )
     done = subprocess.run(
         [sys.executable, str(script)],
         capture_output=True,
@@ -288,7 +301,7 @@ def test_the_daemon_comes_up_holding_the_hard_limit(tmp_path):
     _write_config(tmp_path / "home")
     got = _run_child(
         f"""
-import json, resource
+import json, inspect, resource
 from claude_launcher.daemon import __main__ as daemon_main
 
 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -297,8 +310,19 @@ started = resource.getrlimit(resource.RLIMIT_NOFILE)
 
 seen = {{}}
 
-async def fake_serve(host, port, cfg, bound):
+# What this test measures is the limit inside the serving coroutine, not the
+# coroutine's parameter list: naming the four parameters ``_serve`` had in
+# 2026-10 left this test red on master for a whole round once ``_serve`` grew
+# a fifth (``plan``, claunch-3er6i). So the stub takes whatever it is called
+# with and then checks that call against the *real* signature it replaced —
+# a mismatch between ``main`` and ``_serve`` still fails, an added parameter
+# with a default does not.
+real_signature = inspect.signature(daemon_main._serve)
+
+async def fake_serve(*args, **kwargs):
+    bound = real_signature.bind(*args, **kwargs)
     seen["serving"] = resource.getrlimit(resource.RLIMIT_NOFILE)
+    seen["bound"] = sorted(bound.arguments)
     return 0
 
 daemon_main._serve = fake_serve
@@ -306,6 +330,7 @@ code = daemon_main.main([])
 print(json.dumps({{
     "started": list(started),
     "serving": list(seen.get("serving") or ()),
+    "bound": seen.get("bound") or [],
     "final": list(resource.getrlimit(resource.RLIMIT_NOFILE)),
     "code": code,
 }}))
@@ -321,6 +346,10 @@ print(json.dumps({{
     assert hard > STARTING_SOFT
     assert got["serving"] == [hard, hard]
     assert got["final"] == [hard, hard]
+    # ``main`` really called the coroutine, and with arguments its signature
+    # accepts (the stub binds them before this point, so a mismatch would have
+    # failed the child instead).
+    assert {"bound", "cfg", "host", "port"} <= set(got["bound"])
 
 
 def test_the_module_is_reachable_from_the_startup_path():
