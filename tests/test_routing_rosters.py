@@ -487,6 +487,59 @@ def test_the_wide_pass_never_picks_a_leader_from_the_workers_own_mesh(
     asyncio.run(run())
 
 
+def test_the_first_pass_does_not_ask_a_leader_it_already_refused(
+    tmp_path, monkeypatch
+):
+    """``leader()``'s own ``tried`` skip -- the guard the wide pass cannot
+    stand in for (claunch-vghu3).
+
+    ``leader()`` is the first pass: it looks over the leaders of the meshes
+    the worker is *in*, and skips one already asked and refused. ``wide()``
+    has a ``tried`` skip of its own, but it is a different guard on a
+    different pass -- the test above pins that one, and deleting this one
+    left it green.
+
+    The arrangement has to leave ``tried`` as the only thing that can refuse
+    the leader, or the test measures something else instead:
+
+    * ``p1`` is a leader of ``gds6``, the worker's own mesh, so it reaches
+      ``leader()``'s candidate set at all -- a leader of a mesh the worker is
+      not in never gets this far, and ``wide()`` is what would find it.
+    * ``p1`` is ``w1``'s parent, so passing it in ``chain`` makes it a direct
+      ancestor: the relation check that refuses everything else here accepts
+      it, and only the ``tried`` skip is left.
+
+    Both directions are asserted in one test on purpose. With only the
+    refusal asserted, a test that stopped reaching ``:435`` at all -- because
+    something earlier began refusing ``p1`` for another reason -- would stay
+    green; here the same arrangement with ``tried`` empty must still find it.
+    """
+    async def run():
+        mm = await _mesh(tmp_path, {"w1", "p1"}, [
+            ("gds6", "w1", "w1", "worker"),
+            ("gds6", "p1", "p1", "leader"),
+        ])
+        router = _router(mm, {"p1": [("/g", "/repo")]}, monkeypatch,
+                         {"/w": "/repo", "/g": "/repo"})
+        router.parents["w1"] = "p1"
+
+        # Not tried: the direct ancestor takes it. Nothing else refuses it,
+        # so an empty refusal here is the arrangement still reaching the skip.
+        found, holder, why, found_in = router.leader(
+            "w1", ["p1"], "/repo", tried=set())
+        assert found == "p1", (found, why)
+        assert holder is not None, why
+
+        # Tried: this same leader is refused, and for the tried reason.
+        found, holder, why, found_in = router.leader(
+            "w1", ["p1"], "/repo", tried={"p1"})
+        assert found is None, (found, why)
+        assert holder is None, why
+        assert why, "the refusal must say why"
+
+    asyncio.run(run())
+
+
 def test_the_wide_pass_does_not_revive_an_ancestor_it_already_refused(
     tmp_path, monkeypatch
 ):
