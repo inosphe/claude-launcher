@@ -30,7 +30,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shlex
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -1901,3 +1904,197 @@ def test_the_selection_rules_failing_to_load_re_measures(tmp_path, capsys, monke
     code, out = _advance_verdict(repo, capsys)
     assert code == merge_ready.REMEASURE, out
     assert "the selection rules could not run (no changed_tests)" in out
+
+
+# --------------------------------------------------------------------------- #
+# the exit code in the output: a pipe throws ``$?`` away
+#
+# Board ``claunch-gate-exit-code-masked-by-pipe-a4ny``. The gate is read
+# through a pipe as often as not -- ``uv run`` prints a warning to stderr and
+# the natural way to drop it is ``| grep -v '^warning:'`` -- and ``$?`` after
+# a pipeline is the *last* command's status. Measured three times in one day,
+# once with the verdict reversed: ``0`` read through a pipe where the gate had
+# answered ``1`` and was refusing the landing. ``$?`` stays the contract; the
+# gate now writes the same number as its last output line so ``tail -1``
+# carries it through the pipe.
+#
+# These measure the shell, so they read the code two ways on purpose: through
+# the pipe (where it must arrive in the text) and without one (where ``$?``
+# must still be the gate's own value). Neither reads ``$?`` *after* a pipe --
+# that is the defect this whole section is about.
+# --------------------------------------------------------------------------- #
+BASH = shutil.which("bash")
+
+needs_shell = pytest.mark.skipif(
+    BASH is None, reason="no POSIX shell on this machine to build the pipe with"
+)
+
+
+def _gate_command(repo, *argv) -> str:
+    """The gate as a shell would type it, with every path quoted."""
+    return shlex.join([sys.executable, str(GATE), "--repo", str(repo), *argv])
+
+
+def _shell(script: str):
+    return subprocess.run(
+        [BASH, "-c", script],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+
+
+def _gate(repo, *argv):
+    """The gate as a caller without a shell runs it: the code is ``$?``."""
+    return subprocess.run(
+        [sys.executable, str(GATE), "--repo", str(repo), *argv],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+
+
+def _last_line(text: str) -> str:
+    return text.strip().splitlines()[-1]
+
+
+@pytest.mark.parametrize(
+    "branch, target, code",
+    [
+        ("aligned-branch", "aligned-target", merge_ready.READY),
+        ("clean-branch", "clean-target", merge_ready.REMEASURE),
+        ("conflict-branch", "conflict-target", merge_ready.REBASE),
+        ("clean-branch", "no-such-target", merge_ready.CANNOT_TELL),
+    ],
+    ids=["ready-0", "re-measure-1", "rebase-3", "cannot-tell-2"],
+)
+def test_every_verdict_writes_its_own_number_as_the_last_line(repo, branch, target, code):
+    """The meaning of each code is untouched; the text now carries it too.
+
+    Four of the six codes, each together with the exit status a caller reads
+    without a pipe. Sameness between the returncode and the printed number is
+    the whole property: a line that disagreed with ``$?`` would be worse than
+    no line at all, because it would be believed.
+
+    ``CANNOT_TELL`` is the case where stdout holds *only* the number -- the
+    gate writes its reason to stderr, because there the exit code is what
+    distinguishes the verdict (:func:`_checkout_note` says why stdout and
+    stderr are split that way). So "the number is last on stdout" is the
+    property, and "a verdict line precedes it" only holds where the gate
+    wrote one; asserting the stronger form failed here and taught the
+    difference.
+    """
+    done = _gate(repo, "--branch", branch, "--target", target)
+    assert done.returncode == code, done.stdout + done.stderr
+    assert _last_line(done.stdout) == f"exit: {code}", done.stdout
+    if len(done.stdout.strip().splitlines()) > 1:
+        assert done.stdout.strip().splitlines()[0] != f"exit: {code}", (
+            "the number belongs at the end: a reader takes the first line as "
+            "the verdict and the last as its code\n" + done.stdout
+        )
+
+
+@needs_shell
+def test_the_code_survives_the_pipe_that_would_have_hidden_it(repo):
+    """The measured case, at the code the round actually had.
+
+    ``clean-branch`` against ``clean-target`` is ``1``: the merge is clean and
+    the numbers are stale, which is a refusal to merge. Through a filter that
+    succeeds, ``$?`` says ``0`` -- the filter's status -- and the gate's own
+    word for the same run is the last line.
+    """
+    command = _gate_command(repo, "--branch", "clean-branch", "--target", "clean-target")
+    done = _shell(f"{command} 2>&1 | tail -1")
+    assert done.stdout.strip() == f"exit: {merge_ready.REMEASURE}", (
+        f"the last line through a pipe was {done.stdout!r}, not the gate's code\n"
+        f"stderr: {done.stderr}"
+    )
+
+
+@needs_shell
+def test_the_pipe_really_does_report_the_filter(repo):
+    """The premise of the change, measured rather than asserted.
+
+    Without this the test above could pass for the wrong reason -- a shell
+    that propagated the left side's status would make ``tail -1`` unnecessary,
+    and the line would be a fact with no defect behind it.
+    """
+    command = _gate_command(repo, "--branch", "clean-branch", "--target", "clean-target")
+    done = _shell(f"{command} 2>&1 | tail -1 > /dev/null; echo $?")
+    assert done.stdout.strip() == "0", (
+        "the pipeline did not report the filter's status, so this machine's "
+        f"shell does not lose the gate's code and the premise is wrong: {done.stdout!r}"
+    )
+
+
+@needs_shell
+def test_a_filter_that_drops_the_warning_line_keeps_the_code(repo):
+    """The shape the issue names: ``| grep -v`` to silence ``uv run``.
+
+    Reproduced with a line the gate actually writes rather than a warning, so
+    the test needs no ``uv`` -- the property is about where the status comes
+    from, not about which program printed the line that was dropped.
+    """
+    command = _gate_command(repo, "--branch", "clean-branch", "--target", "clean-target")
+    done = _shell(f'{command} 2>&1 | grep -v "^  " | tail -1')
+    assert done.stdout.strip() == f"exit: {merge_ready.REMEASURE}", done.stdout + done.stderr
+
+
+@needs_shell
+def test_the_code_without_a_pipe_is_the_gates_own(repo):
+    """The old contract, unchanged -- and read the way the issue says to.
+
+    ``out=$(cmd); rc=$?`` keeps the gate's status because the command
+    substitution's status IS the command's; a trailing pipe would not. The
+    two answers have to agree, or a caller has to know which one to trust.
+    """
+    command = _gate_command(repo, "--branch", "clean-branch", "--target", "clean-target")
+    done = _shell(f'out=$({command}); rc=$?; echo "rc=$rc last=$(printf %s "$out" | tail -1)"')
+    assert done.stdout.strip() == f"rc={merge_ready.REMEASURE} last=exit: {merge_ready.REMEASURE}", (
+        done.stdout + done.stderr
+    )
+
+
+def test_argparse_help_also_ends_with_a_number(repo):
+    """``--help`` never reaches the verdict, and still leaves a last line.
+
+    A reader that has learned to take ``tail -1`` would otherwise read the
+    usage text's final sentence as the code, which is the same class of error
+    as reading a filter's status: the text stops being the answer while still
+    looking like one.
+    """
+    done = _gate(repo, "--help")
+    assert done.returncode == 0, done.stderr
+    assert _last_line(done.stdout) == "exit: 0", done.stdout[-400:]
+
+
+def test_a_usage_error_ends_with_a_number_too(repo):
+    """argparse's ``2`` for a bad flag, printed by the same wrapper.
+
+    It shares a number with ``CANNOT_TELL`` and that is fine -- both mean
+    "no verdict about the branch", which is what a caller acts on.
+    """
+    done = _gate(repo, "--no-such-flag")
+    assert done.returncode == 2, done.stderr
+    assert _last_line(done.stdout) == "exit: 2", done.stdout[-400:]
+
+
+def test_the_line_is_written_by_main_and_not_by_the_verdict(repo, capsys):
+    """``_answer`` keeps returning the code; ``main`` writes the line once.
+
+    In-process callers (this suite, any script that imports the gate) read the
+    return value, and a second print inside the verdict paths would put the
+    line somewhere a reader of ``out.splitlines()[0]`` could mistake for it.
+    """
+    code = merge_ready.main(["--repo", str(repo), "--branch", "clean-branch",
+                             "--target", "clean-target"])
+    out = capsys.readouterr()
+    assert code == merge_ready.REMEASURE, out.out + out.err
+    assert _last_line(out.out) == f"exit: {code}"
+    assert out.out.count("exit: ") == 1, out.out

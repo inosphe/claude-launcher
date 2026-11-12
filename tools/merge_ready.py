@@ -142,6 +142,17 @@ from stale to conflicted would flip nothing and the daemon would say nothing.
 alike, and ``4`` is new rather than a reuse so that no existing caller's
 reading of ``0``/``1``/``2``/``3`` changes.
 
+The same number is written into the output as its **last line** (``exit: 1``),
+because a gate is read through a pipe more often than not and a pipe throws
+the exit code away: ``cmd | grep -v "^warning:"; echo $?`` reports
+``grep``'s status. Measured three times in one day on the board this change
+comes from (``claunch-gate-exit-code-masked-by-pipe-a4ny``), once with the
+verdict reversed -- ``0`` read through a pipe where the gate had answered
+``1`` and was refusing the landing. ``$?`` is unchanged and remains the
+contract; the last line is the second copy, for ``tail -1``. ``2>&1 |
+tail -1`` gets it as well, because stdout is block-buffered when piped and
+flushed at interpreter exit, after every stderr line the run wrote.
+
 What the output has to carry, per the board's convention on quiet empty
 answers (``claunch-peyn``): an empty answer prints its denominator ("0 of 12
 files the merge writes"), an input that cannot be read is refused rather than
@@ -1284,6 +1295,30 @@ def _recipe(branch: str, target: str, ref: str) -> str:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """``_answer``'s verdict, with its own number repeated as the last line.
+
+    The exit code is the contract and stays it; this line is a second copy for
+    the readers a pipe hands the wrong ``$?`` to (the module docstring's
+    paragraph on ``exit:`` says which and why). A caller that reads the return
+    value is unaffected -- the print is a side effect of ``main`` only, so
+    every test that already asserted the code and the output keeps both.
+
+    The ``--help`` and usage-error paths exit through argparse's ``SystemExit``
+    rather than returning, and they get the line too: a reader that pipes the
+    gate's output must find a number on every path, or it learns to treat the
+    absence as a verdict.
+    """
+    try:
+        code = _answer(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        print(f"exit: {code}")
+        raise
+    print(f"exit: {code}")
+    return code
+
+
+def _answer(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Is this branch ready to be merged, or does it need a rebase "
