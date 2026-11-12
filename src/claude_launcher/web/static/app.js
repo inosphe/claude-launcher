@@ -64487,13 +64487,9 @@ function renderMesh(info, history, force, owed, historyPage) {
       const resp = await api(`/api/mesh/${encodeURIComponent(info.name)}/messages`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          from: from.value || "operator",
-          to: to.value === "*" ? "*" : to.value,
-          body,
-          external,
-          type: intent.value,
-        }),
+        body: JSON.stringify(meshSendPayload({
+          from: from.value, to: to.value, body, type: intent.value,
+        })),
       });
       const doc = await resp.json().catch(() => ({}));
       if (!resp.ok) {
@@ -64526,6 +64522,27 @@ function renderMesh(info, history, force, owed, historyPage) {
 
   view.appendChild(meshFold("log", "Messages",
     () => renderMeshMessageLog(info, history, historyPage)));
+}
+
+/* The send box's request body, as one function so a harness can drive it.
+
+   `from` is a HANDLE when the operator picked a member, and empty when they
+   speak as themselves (`operator`). Those are two different namespaces and
+   one daemon can hold a handle and a session name of the same string — so
+   the body says which was meant instead of leaving the daemon to guess
+   (claunch-k1a10). Setting `sender_is_handle` unconditionally would make the
+   operator's own sends handle-first; never setting it would lose the
+   member's identity. Do not fold this into the caller. */
+function meshSendPayload({ from, to, body, type }) {
+  const picked = String(from || "");
+  return {
+    from: picked || "operator",
+    to: to === "*" ? "*" : to,
+    body,
+    external: !picked,
+    ...(picked ? { sender_is_handle: true } : {}),
+    type,
+  };
 }
 
 function renderMeshMessageLog(info, history, page) {

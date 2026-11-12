@@ -3959,7 +3959,12 @@ class MeshManager:
         return None
 
     def _sender_member(
-        self, mesh: Mesh, sender: str, *, session_first: bool
+        self,
+        mesh: Mesh,
+        sender: str,
+        *,
+        session_first: bool,
+        sender_is_handle: bool = False,
     ) -> Optional[Member]:
         """The member a send speaks as — session name first, or handle first.
 
@@ -3979,11 +3984,18 @@ class MeshManager:
         that into here would erase the difference between them. ``False``
         keeps :meth:`resolve_sender` untouched — which is what
         ``external=True`` (the operator/policy voice) and ``sender_machine``
-        (a peer's handle) require. ``--from <handle>`` still resolves as a
-        handle through the fallback, the documented capability of ``send``
-        that must survive this fix.
+        (a peer's handle) require.
+
+        ``session_first`` is also how a caller that NAMED A HANDLE gets the
+        handle reading. Without that distinction the fix would trade one
+        silent misattribution for another: a caller who typed a handle would
+        be recorded as the member whose *session* bears that string.
+        :paramref:`sender_is_handle` is the caller saying which namespace it
+        meant (``claunch mesh send --from <handle>``, the dashboard's sender
+        picker, a kin reroute — each of them names a handle). Absent, the
+        class of send decides.
         """
-        if not session_first:
+        if sender_is_handle or not session_first:
             return self.resolve_sender(mesh.name, sender)
         return self.member_for_session(mesh, sender) or self.resolve_sender(
             mesh.name, sender
@@ -4004,6 +4016,7 @@ class MeshManager:
         reply_to: Optional[str] = None,
         sections: Optional[dict] = None,
         ref: Optional[dict] = None,
+        sender_is_handle: bool = False,
     ) -> dict:
         """Send a message into the mesh.
 
@@ -4030,20 +4043,26 @@ class MeshManager:
         mesh = self.get(name)
         to, kin_sent = await self._send_to_kin_elsewhere(
             mesh, sender, to, body, type=type, ref=ref, sections=sections,
+            external=external, sender_is_handle=sender_is_handle,
         )
         if to is None:
             first = dict(kin_sent[0]["result"])
             return {**first, "rerouted": kin_sent}
-        to, unreached = await self._resolve_audience(mesh, sender, to)
+        to, unreached = await self._resolve_audience(
+            mesh, sender, to, external=external,
+            sender_is_handle=sender_is_handle,
+        )
         if mesh.primary:
             result = await self._send_from_mirror(
                 mesh, sender, to, body, external=external, type=type,
                 reply_to=reply_to, sections=sections, ref=ref,
+                sender_is_handle=sender_is_handle,
             )
         else:
             result = self._send_core(
                 mesh, sender, to, body, external=external, type=type,
                 reply_to=reply_to, sections=sections, ref=ref,
+                sender_is_handle=sender_is_handle,
             )
             self._flush_guests_soon(mesh)
         if unreached:
@@ -4068,6 +4087,8 @@ class MeshManager:
         type: str,
         ref: Optional[dict],
         sections: Optional[dict],
+        external: bool = False,
+        sender_is_handle: bool = False,
     ) -> Tuple[Optional[Union[str, List[str]]], List[dict]]:
         """Deliver to a direct parent or child that is not a member here.
 
@@ -4085,7 +4106,10 @@ class MeshManager:
         """
         if to == "*" or (isinstance(to, str) and to.startswith("@")):
             return to, []
-        member = self.resolve_sender(mesh.name, sender)
+        member = self._sender_member(
+            mesh, sender, session_first=not external,
+            sender_is_handle=sender_is_handle,
+        )
         if member is None or not member.session or not self._is_local(mesh, member):
             return to, []
         me = member.session
@@ -4111,6 +4135,10 @@ class MeshManager:
             their_handle = route["parent_handle"] if mine else route["child_handle"]
             result = await self.send(
                 route["mesh"], mine_handle, their_handle, body, type=type, ref=ref,
+                # ``mine_handle`` comes from the pair channel and is a HANDLE
+                # this daemon just minted, not a session name
+                # (claunch-k1a10).
+                sender_is_handle=True,
             )
             sent.append({"session": other, "mesh": route["mesh"], "result": result})
         rest = [t for t in targets if t not in set(kin)]
@@ -4315,7 +4343,13 @@ class MeshManager:
         return {**result, "urgent": record, "audited_in": audited}
 
     async def _resolve_audience(
-        self, mesh: Mesh, sender: str, to: Union[str, List[str]]
+        self,
+        mesh: Mesh,
+        sender: str,
+        to: Union[str, List[str]],
+        *,
+        external: bool = False,
+        sender_is_handle: bool = False,
     ) -> Tuple[Union[str, List[str]], List[str]]:
         """Expand an audience selector in ``to`` into the handles it names.
 
@@ -4340,7 +4374,10 @@ class MeshManager:
                 f"audience selector {to!r} needs the board, and this daemon "
                 "has none wired — name the handles instead"
             )
-        member = self.resolve_sender(mesh.name, sender)
+        member = self._sender_member(
+            mesh, sender, session_first=not external,
+            sender_is_handle=sender_is_handle,
+        )
         from_handle = member.handle if member is not None else sender
         session = member.session if member is not None else sender
         sessions = set(await self.audience_resolver(session, status))
@@ -4377,6 +4414,7 @@ class MeshManager:
         msg_id: Optional[str] = None,
         sender_machine: Optional[str] = None,
         ts: Optional[str] = None,
+        sender_is_handle: bool = False,
     ) -> dict:
         """The authoritative append path — primary/owned meshes only.
 
@@ -4393,6 +4431,7 @@ class MeshManager:
         """
         member = self._sender_member(
             mesh, sender, session_first=not external and sender_machine is None,
+            sender_is_handle=sender_is_handle,
         )
         if member is None and not external:
             raise MeshError(
@@ -4610,6 +4649,7 @@ class MeshManager:
         reply_to: Optional[str],
         sections: Optional[dict],
         ref: Optional[dict] = None,
+        sender_is_handle: bool = False,
     ) -> dict:
         """Forward a mirror-side send to the primary (or queue it durably).
 
@@ -4626,7 +4666,10 @@ class MeshManager:
         (``member.machine != self.machine``) is this door's own and is
         unchanged — the helper does not decide it.
         """
-        member = self._sender_member(mesh, sender, session_first=not external)
+        member = self._sender_member(
+            mesh, sender, session_first=not external,
+            sender_is_handle=sender_is_handle,
+        )
         if member is None and not external:
             raise MeshError(
                 f"{sender!r} is neither a handle nor a member session in mesh "

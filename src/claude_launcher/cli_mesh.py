@@ -265,6 +265,15 @@ def _cmd_send(args: argparse.Namespace) -> int:
         "external": bool(args.external),
         "type": args.type,
     }
+    # ``--from`` NAMES A HANDLE; the default (``$CLAUNCH_SESSION``) names a
+    # session. The two namespaces can collide on one daemon, and the daemon
+    # cannot tell which one the caller meant from the string alone — so the
+    # caller says so (claunch-k1a10). Without this, a session whose name
+    # equals another member's handle would be recorded as that member when it
+    # used the default, and a caller who typed a handle would be recorded as
+    # whoever holds that string as a session name.
+    if args.sender:
+        payload["sender_is_handle"] = True
     if args.reply_to:
         payload["reply_to"] = args.reply_to
     if sections:

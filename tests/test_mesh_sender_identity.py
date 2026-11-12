@@ -283,24 +283,36 @@ def test_a_mirror_side_external_send_prefers_the_handle_over_a_session(home, tmp
 # axis 2: --from 핸들 유지 — a handle is still a handle
 # --------------------------------------------------------------------------- #
 def test_from_handle_still_resolves_to_that_handle(home):
-    """``--from <handle>`` keeps a documented capability of ``send``.
+    """축 「--from 핸들 유지」 — ``--from`` NAMES A HANDLE and is read as one.
 
-    It must stay after the fix — removing it to make the collision test pass
-    would break callers that deliberately declare their identity
-    (``mesh.py`` send docstring: "a member handle or a local session name").
+    This is the documented capability of ``send`` that must survive the fix
+    (``mesh.py`` send docstring: "a member handle or a local session name"),
+    and it is the second half of the acceptance criteria: the default
+    invocation must become correct WITHOUT the handle spelling breaking.
+
+    The handle here is ``sX`` — the same string as another member's session
+    name. Under the default (session-first) reading that token means the
+    reviewer; under ``--from`` it means the worker. The caller says which by
+    passing ``sender_is_handle`` (the CLI sets it whenever ``--from`` was
+    given, ``cli_mesh._cmd_send``).
     """
     mm, mesh = _colliding_mesh()
 
-    # 'sX-rev' is a handle and no session is named that
+    # 'sX-rev' is a handle and no session is named that — resolves either way
     result = mm._send_core(mesh, "sX-rev", "peer", "from my handle")
     assert result["from"] == "sX-rev"
 
-    # a handle that also spells another member's session name is no longer
-    # reachable by that spelling from a local send — the session reading wins
-    # (axis 1). The handle is still reachable for a session whose name it is
-    # not, which the next test pins.
+    # the colliding token, NAMED AS A HANDLE: the worker, not the reviewer
+    result = mm._send_core(
+        mesh, "sX", "peer", "from my handle", sender_is_handle=True,
+    )
+    assert result["from"] == "sX"
+    assert mesh.members[result["from"]].session == "s-worker"
+
+    # the same token under the DEFAULT reading is the reviewer (axis 1)
     result = mm._send_core(mesh, "sX", "peer", "the session spelling")
     assert result["from"] == "sX-rev"
+    assert mesh.members[result["from"]].session == "sX"
 
 
 def test_the_handle_reading_is_reached_when_no_session_wears_the_token(home):
@@ -315,6 +327,95 @@ def test_the_handle_reading_is_reached_when_no_session_wears_the_token(home):
 
     result = mm._send_core(mesh, "alpha", "beta", "handle spelling")
     assert result["from"] == "alpha"
+
+
+def test_the_api_payload_carries_the_namespace(home):
+    """`POST /api/mesh/{mesh}/messages` forwards ``sender_is_handle``.
+
+    Behavioural, not a source-text check: the route is driven with a manager
+    that records what it was called with. A route that DROPS the flag
+    re-introduces the misattribution for the one caller that always names a
+    handle (the dashboard) — so the assertion is on the argument the manager
+    received, and it fails if the route forgets to pass it.
+    """
+    import asyncio
+
+    from aiohttp.test_utils import make_mocked_request
+
+    from claude_launcher.daemon import api
+
+    seen = {}
+
+    class _Mgr:
+        async def send(self, mesh, sender, to, body, **kw):
+            seen.update({"mesh": mesh, "sender": sender, "kw": kw})
+            return {"id": "msg-x", "recipients": [], "queued": False}
+
+    async def run(flag):
+        doc = {
+            "from": "w1", "to": "w2", "body": "hi",
+            **({"sender_is_handle": True} if flag else {}),
+        }
+
+        async def _body(_request):
+            return doc
+
+        request = make_mocked_request("POST", "/api/mesh/m/messages")
+        request.match_info["mesh"] = "m"
+        request.app["mesh"] = _Mgr()
+        request.app["relay_state"] = lambda: {}
+        original = api._json_body
+        api._json_body = _body
+        try:
+            return await api.h_mesh_send(request)
+        finally:
+            api._json_body = original
+
+    asyncio.run(run(True))
+    assert seen["kw"].get("sender_is_handle") is True
+
+    seen.clear()
+    asyncio.run(run(False))
+    assert seen["kw"].get("sender_is_handle") is False
+
+
+def test_the_cli_names_a_handle_only_when_from_was_given(home, monkeypatch):
+    """``--from`` sets the hint; the ``$CLAUNCH_SESSION`` default does not.
+
+    This is the line that keeps the fix's two halves from collapsing into
+    each other: the CLI's default token IS a session name, and ``--from`` IS
+    a handle. A hint set unconditionally would make the default path
+    handle-first again (the exact defect); a hint never set would make
+    ``--from``  session-first, breaking acceptance criterion 2.
+
+    Driven through the real parser and ``_cmd_send``, against a recording
+    client — not a source-text match, so a rewrite that keeps the behaviour
+    stays green and one that drops it goes red.
+    """
+    from claude_launcher import cli, cli_mesh
+
+    payloads = []
+
+    class _Client:
+        def post(self, path, payload):
+            payloads.append(payload)
+            return {"id": "msg-x", "recipients": [], "queued": False}
+
+    monkeypatch.setattr(
+        cli_mesh.daemon_client, "ensure_running", lambda *a, **k: _Client()
+    )
+
+    monkeypatch.setenv("CLAUNCH_SESSION", "sX")
+    assert cli.main(["mesh", "send", "m", "w2", "hello"]) == 0
+    assert payloads[-1]["from"] == "sX"
+    assert not payloads[-1].get("sender_is_handle"), (
+        "the $CLAUNCH_SESSION default is a SESSION NAME and must not be "
+        "marked as a handle"
+    )
+
+    assert cli.main(["mesh", "send", "m", "w2", "hello", "--from", "w1"]) == 0
+    assert payloads[-1]["from"] == "w1"
+    assert payloads[-1]["sender_is_handle"] is True
 
 
 # --------------------------------------------------------------------------- #
