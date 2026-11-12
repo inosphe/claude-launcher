@@ -714,3 +714,25 @@ def test_the_span_tooltip_reads_a_duration_not_a_pixel_width():
         capture_output=True, text=True, encoding="utf-8", timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_a_gutter_row_is_built_so_the_canvas_draws_lanes():
+    """render() throws on its first lane if the row builder breaks, and then
+    the canvas draws no lanes at all. When the duplicate `lane-leader` badge
+    was deleted the `tx` its title line reads went with it, and the page went
+    blank while every test stayed green (claunch-mlarx review, s6535-rev).
+
+    tests/timeline_lanerow.test.mjs runs the page's own laneRowHtml, lifted
+    from app.js. The browser harness that catches this end to end
+    (tests/web/timelinecursor_browser.cjs) is in BROWSER_CHECKS, which
+    test_browser_harness skips unless NODE_PATH reaches a Playwright install
+    -- so without this test the regression is invisible to the targeted gate.
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    result = subprocess.run(
+        [node, "--test", str(Path(__file__).with_name("timeline_lanerow.test.mjs"))],
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

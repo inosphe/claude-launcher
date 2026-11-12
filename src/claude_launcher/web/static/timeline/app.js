@@ -111,6 +111,37 @@ function spanBand(s, x0, x1, y) {
   return `<rect class="${cls2} hit" data-span="${esc(s.key)}" x="${x0}" y="${y - 3}" width="${Math.max(2, x1 - x0)}" height="6" rx="2"><title>${esc(title)}</title></rect>`;
 }
 
+// One gutter row: the hit area, the id, the leader badge, the title.
+//
+// Kept as a function of (lane, y) alone so it can run with no DOM, no layout
+// and no fetch -- tests/timeline_lanerow.test.mjs lifts it out of this file
+// and asserts what it emits. It used to be inlined in render(), and when a
+// duplicate leader badge was deleted there the `tx` the title reads went with
+// it: render() threw on the first row and the canvas drew no lanes at all,
+// while every test stayed green because nothing executed this code
+// (claunch-mlarx review, s6535-rev).
+function laneRowHtml(l, y, sel, isLeader) {
+  const G = [];
+  const ix = 10 + l.depth * 14;
+  const id = l.kind === "issue" ? l.ref : l.kind === "session" ? l.ref : "";
+  // Where the title starts: past the id, and past the leader badge when this
+  // lane has one. The title line below reads it unconditionally, so removing
+  // this declaration takes the whole canvas down rather than one label.
+  const tx = ix + Math.min(150, 7 * Math.min(22, id.length) + 8);
+  G.push(`<g class="lane-row${sel} hit" data-lane="${esc(l.id)}"><rect class="lane-hit" x="0" y="${y}" width="${GUTTER}" height="${LANE_H}"/>`);
+  if (l.depth > 0) G.push(`<path class="lane-tree" d="M${ix - 8} ${y - 4}V${y + LANE_H / 2}H${ix - 2}"/>`);
+  G.push(`<text class="lane-id" x="${ix}" y="${y + 17}">${esc(trunc(id, 22))}</text>`);
+  // A leader lane says so in its label: the landing queue the header toggle
+  // draws lives on this lane, and the person must find it
+  // (claunch-mlarx, leader-role is what the ask named first). Exactly one
+  // badge per lane -- it used to be pushed twice at the same x.
+  if (isLeader) G.push(`<text class="lane-leader" x="${tx}" y="${y + 17}">leader</text>`);
+  G.push(`<text class="lane-text" x="${tx + (isLeader ? 40 : 0)}" y="${y + 17}">${esc(fitPx((l.members && l.members.length ? `+${l.members.length} ` : "") + l.title, GUTTER - tx - (isLeader ? 40 : 0) - (l.open ? 42 : 10)))}<title>${esc(l.title)}${l.members && l.members.length ? `\n함께 묶인 이슈 ${l.members.length}개: ${esc(l.members.map((m) => m.id).join(", "))}` : ""}${l.status ? ` (${esc(l.status)})` : ""}\n세션: ${esc(l.sessions.join(", "))}</title></text>`);
+  if (l.open) G.push(`<text class="band-sub" x="${GUTTER - 8}" y="${y + 17}" text-anchor="end" style="fill:var(--open);font-weight:700">◇${l.open}</text>`);
+  G.push(`</g>`);
+  return G.join("");
+}
+
 const $ = (s) => document.querySelector(s);
 const svg = $("#canvas");
 const tip = $("#tip");
@@ -575,21 +606,9 @@ function render() {
       G.push(`<text class="band-sub" x="${GUTTER - 8}" y="${Y(r.y) + 16}" text-anchor="end">${b.lanes.length}레인${b.open ? ` · 대기 ${b.open}` : ""}${b.categorized ? "" : ""}</text>`);
     } else {
       const l = r.lane;
-      const y = Y(r.y);
-      const ix = 10 + l.depth * 14;
-      const sel = st.selectedLane === l.id ? " lane-sel" : "";
-      const id = l.kind === "issue" ? l.ref : l.kind === "session" ? l.ref : "";
-      G.push(`<g class="lane-row${sel} hit" data-lane="${esc(l.id)}"><rect class="lane-hit" x="0" y="${y}" width="${GUTTER}" height="${LANE_H}"/>`);
-      if (l.depth > 0) G.push(`<path class="lane-tree" d="M${ix - 8} ${y - 4}V${y + LANE_H / 2}H${ix - 2}"/>`);
       const isLeader = l.kind === "session" && (v.leaders || []).includes(l.ref);
-      G.push(`<text class="lane-id" x="${ix}" y="${y + 17}">${esc(trunc(id, 22))}</text>`);
-      // A leader lane says so in its label: the landing queue the header
-      // toggle draws lives on this lane, and the person must find it
-      // (claunch-mlarx, leader-role is what the ask named first).
-      if (isLeader) G.push(`<text class="lane-leader" x="${ix + Math.min(150, 7 * Math.min(22, id.length) + 8)}" y="${y + 17}">leader</text>`);
-      G.push(`<text class="lane-text" x="${tx + (isLeader ? 40 : 0)}" y="${y + 17}">${esc(fitPx((l.members && l.members.length ? `+${l.members.length} ` : "") + l.title, GUTTER - tx - (isLeader ? 40 : 0) - (l.open ? 42 : 10)))}<title>${esc(l.title)}${l.members && l.members.length ? `\n함께 묶인 이슈 ${l.members.length}개: ${esc(l.members.map((m) => m.id).join(", "))}` : ""}${l.status ? ` (${esc(l.status)})` : ""}\n세션: ${esc(l.sessions.join(", "))}</title></text>`);
-      if (l.open) G.push(`<text class="band-sub" x="${GUTTER - 8}" y="${y + 17}" text-anchor="end" style="fill:var(--open);font-weight:700">◇${l.open}</text>`);
-      G.push(`</g>`);
+      const sel = st.selectedLane === l.id ? " lane-sel" : "";
+      G.push(laneRowHtml(l, Y(r.y), sel, isLeader));
     }
   }
   G.push(`<line class="gutter-edge" x1="${GUTTER}" x2="${GUTTER}" y1="${lanesTop}" y2="${H}"/>`);
