@@ -23,7 +23,7 @@ from . import basetemp_reaper
 from . import host_watch
 from . import pr_stamps
 from . import cflow2_clock as cflow2_clock_mod
-from . import cflow_clock, paths, pools, restart_notice, resume, runtime_state, window as window_mod
+from . import cflow_clock, paths, pools, profiling, restart_notice, resume, runtime_state, window as window_mod
 from . import harness as harness_mod
 from . import fault_pause, hold as hold_mod, instance_manifest, open_files, operator_keepalive, restore_queue, session_procs, session_reminder
 from .api import build_app, close_websockets, notify_shutdown
@@ -224,7 +224,10 @@ def _close_pty_host(client, mode: str) -> None:
         client.close()
 
 
-async def _serve(host: str, port: int, cfg: dict, bound: Optional[dict] = None) -> int:
+async def _serve(
+    host: str, port: int, cfg: dict, bound: Optional[dict] = None,
+    plan: Optional[dict] = None,
+) -> int:
     _quiet_reset_errors(asyncio.get_running_loop())
     pool_sizes = pools.install(asyncio.get_running_loop(), cfg)
     log.info("thread pools: %s", pool_sizes)
@@ -722,6 +725,12 @@ async def _serve(host: str, port: int, cfg: dict, bound: Optional[dict] = None) 
         await teardown.step("http runner", runner.cleanup())
         teardown.report()
     pools.shutdown()
+    # What the successor must carry beyond "restart me": today the profiled
+    # boot (claunch-1owdq). ``plan`` is main's own dict -- a value read here
+    # and handed to the spawn after the lock is released and the loop is
+    # gone, which is later than any app attribute survives.
+    if plan is not None:
+        plan["profiling"] = bool(app.get("restart_profiling"))
     return RESTART_CODE if app["restart_requested"] else 0
 
 
@@ -1042,6 +1051,14 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     # Out of the environment before anything can inherit it.
     successor_port = os.environ.pop(SUCCESSOR_PORT_ENV, "")
+    # The profiled-restart marker (daemon/profiling.py): present only when
+    # this process was spawned under py-spy, and popped here so no session
+    # this daemon starts ever sees it. What it says is only "a capture is
+    # running, and here is its file" -- nothing in the boot depends on it.
+    profile_output = os.environ.pop(profiling.ENV_OUTPUT, "")
+    if profile_output:
+        profiling.note_boot(profile_output)
+        log.info("profiled boot: py-spy capture -> %s", profile_output)
     # First thing, before this process opens a file: every live session costs
     # the daemon at least a PTY pair, so its descriptor count grows with the
     # sessions it hosts. A daemon hosting 103 sessions held 705 descriptors
@@ -1121,6 +1138,10 @@ def main(argv=None) -> int:
         )
         log.info("daemon instance %r (state: %s)", paths.instance(), paths.daemon_dir())
     bound: dict = {}
+    # What _serve decided the successor must carry beyond "restart me"
+    # (today: a profiled boot, claunch-1owdq). Filled by _serve itself, read
+    # after the app and the loop are gone.
+    plan: dict = {}
     # asyncio.run() would release nothing until its close() has joined the
     # default executor's threads — and one of those may be sitting in a
     # subprocess.run() that cannot end until a *successor* daemon answers
@@ -1135,7 +1156,7 @@ def main(argv=None) -> int:
     asyncio.set_event_loop(loop)
     try:
         try:
-            code = loop.run_until_complete(_serve(host, port, cfg, bound))
+            code = loop.run_until_complete(_serve(host, port, cfg, bound, plan))
         except KeyboardInterrupt:
             code = 0
         finally:
@@ -1143,7 +1164,8 @@ def main(argv=None) -> int:
         if code == RESTART_CODE:
             log.info("spawning successor daemon")
             daemon_client.spawn_daemon(
-                _successor_env(bound.get("port")), reason="successor after restart"
+                _successor_env(bound.get("port")), reason="successor after restart",
+                profiling=bool(plan.get("profiling")),
             )
             code = 0
     finally:

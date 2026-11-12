@@ -115,7 +115,7 @@ from . import kill_gate
 from . import flow_nudge
 from . import spawn_gate
 from . import reposync_agent, reposync_pause
-from . import host_code, restart_gate
+from . import host_code, profiling, restart_gate
 from . import restart_notice
 from .harness import PI_HARNESS, HarnessError, SessionDef, carries_opening, check_kind
 from . import score_goal
@@ -682,6 +682,11 @@ def build_app(
     #: at teardown. "stop" until a request says otherwise -- a shutdown
     #: nobody named (a signal) ends everything, as without a host.
     app["restart_mode"] = "stop"
+    #: Whether the successor this shutdown spawns runs under py-spy
+    #: (claunch-1owdq). Set by the web UI's profiling buttons, on the
+    #: immediate door and on the gate's approval; ``__main__`` reads it into
+    #: its spawn plan. Off unless a person asked for it.
+    app["restart_profiling"] = False
     #: The approval gate the agent path waits behind; see restart_gate.
     app["restart_gate"] = restart_gate.RestartGate(app, timeout=gate_timeout)
     #: The approval gate a leader's child-run goto waits behind; see
@@ -2834,6 +2839,9 @@ async def h_daemon_info(request: web.Request) -> web.Response:
             # What this boot has left to do; "ready" on a serving daemon
             # (claunch-9akgh).
             "boot": boot_status(request.app),
+            # Profiled restarts (claunch-1owdq): whether this host can run
+            # one, and whether this very process is the profiled one.
+            "profiling": profiling.info(),
         }
     )
 
@@ -2863,6 +2871,34 @@ def _stale_keep_refusal(body: dict) -> Optional[web.Response]:
         return None
     return web.json_response(
         {"error": host_code.refusal(check), "stale": check, "hint": host_code.HINT},
+        status=409,
+    )
+
+
+def _wants_profiling(body: dict) -> bool:
+    """Whether this body asks for a profiled restart (claunch-1owdq).
+
+    Strictly JSON ``true``: a string, a number or a missing field is not a
+    request for it. The flag turns the successor's parent into py-spy, so it
+    must be something the caller sent on purpose, never something guessed
+    from a truthy value.
+    """
+    return body.get("profiling") is True
+
+
+def _profiling_refusal() -> Optional[web.Response]:
+    """The 409 for a profiled restart this host cannot run, or None.
+
+    Asked before the intent is marked, so a refusal leaves the daemon
+    serving: a person who pressed the button gets the reason (Linux only --
+    the user's decision on claunch-1owdq -- or py-spy missing) instead of a
+    restart whose capture never happens.
+    """
+    ok, reason = profiling.availability()
+    if ok:
+        return None
+    return web.json_response(
+        {"error": reason, "profiling": {"available": False, "reason": reason}},
         status=409,
     )
 
@@ -2923,23 +2959,40 @@ async def h_daemon_restart(request: web.Request) -> web.Response:
     missing = config_mod.missing_config_error()
     if missing is not None:
         return json_error(409, missing)
+    # A profiled boot (claunch-1owdq) is checked the same way and for the
+    # same reason: a host that cannot run py-spy refuses now rather than
+    # restarting into a capture that never starts.
+    profiled = _wants_profiling(body)
+    if profiled:
+        refused = _profiling_refusal()
+        if refused is not None:
+            return refused
     if mode == "keep":
         refused = _stale_keep_refusal(body)
         if refused is not None:
             return refused
     request.app["restart_requested"] = True
     request.app["restart_mode"] = mode
+    request.app["restart_profiling"] = profiled
     restart_notice.record_request(via="api")
     loop = asyncio.get_running_loop()
     loop.call_later(0.1, request.app["shutdown_event"].set)
-    return json_response({"ok": True, "restarting": True, "mode": mode})
+    return json_response(
+        {"ok": True, "restarting": True, "mode": mode, "profiling": profiled}
+    )
 
 
 async def h_restart_request_get(request: web.Request) -> web.Response:
     """The gate's current state: the pending request, the last settled one,
     or nothing. Polled by the web UI's notification card and by the asking
     CLI, whose two readers are exactly the two parties of the gate."""
-    return json_response({"request": request.app["restart_gate"].get()})
+    return json_response({
+        "request": request.app["restart_gate"].get(),
+        # The host's own answer to "can this restart be profiled"
+        # (claunch-1owdq), so the card can disable its button with the
+        # reason instead of finding out by pressing it.
+        "profiling": profiling.info(),
+    })
 
 
 async def h_restart_request_submit(request: web.Request) -> web.Response:
@@ -2965,6 +3018,7 @@ async def h_restart_request_submit(request: web.Request) -> web.Response:
     record = request.app["restart_gate"].submit(
         session=session, reason=reason or "", pty_host=pty_host,
         keep_stale=body.get("keep_stale") is True,
+        profiling=_wants_profiling(body),
     )
     return json_response({"ok": True, "request": record})
 
@@ -2978,10 +3032,19 @@ async def h_restart_request_approve(request: web.Request) -> web.Response:
     pty_host = body.get("pty_host")
     if pty_host is not None and pty_host not in restart_gate.PTY_HOST_MODES:
         return json_error(400, "pty_host must be keep or full")
+    # "Approve, with profiling" (claunch-1owdq): the approver's own choice,
+    # checked before anything settles so a host without py-spy answers the
+    # card with the reason and leaves the request pending.
+    profiled = _wants_profiling(body)
+    if profiled:
+        refused = _profiling_refusal()
+        if refused is not None:
+            return refused
     gate = request.app["restart_gate"]
     try:
         record = gate.approve(decided_by="web", pty_host=pty_host,
-                              keep_stale=body.get("keep_stale") is True)
+                              keep_stale=body.get("keep_stale") is True,
+                              profiling=True if profiled else None)
     except restart_gate.ConfigMissing as exc:
         return json_error(409, str(exc))
     except restart_gate.StaleHost as exc:

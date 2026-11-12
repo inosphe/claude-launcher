@@ -263,7 +263,7 @@ def test_a_daemon_started_from_a_session_binds_its_manifests_port(
 
     seen = {}
 
-    async def fake_serve(host, port, cfg, bound=None):
+    async def fake_serve(host, port, cfg, bound=None, plan=None):
         seen["port"] = port
         return 0
 

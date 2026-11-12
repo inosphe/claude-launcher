@@ -470,7 +470,8 @@ def daemon_cwd(start: Optional[str] = None) -> str:
 
 
 def spawn_daemon(
-    env: Optional[dict] = None, *, reason: str = "unspecified"
+    env: Optional[dict] = None, *, reason: str = "unspecified",
+    profiling: bool = False,
 ) -> Optional[subprocess.Popen]:
     """Start the daemon as a fully detached background process.
 
@@ -480,11 +481,36 @@ def spawn_daemon(
     ``os.environ`` here — a spawn must not leave its caller's environment
     changed behind it.
 
+    ``profiling`` puts the daemon under ``py-spy record`` instead of running
+    it directly (claunch-1owdq): the profiler becomes the parent, samples
+    from the daemon's first instruction, and writes
+    :func:`daemon.profiling.output_path` — the one way to see what the event
+    loop is doing during a boot, where an outside ``py-spy dump`` is refused
+    by ``ptrace_scope=1``. The child is then py-spy's child, which is
+    exactly the relation that permission allows. Raises
+    ``FileNotFoundError`` when py-spy is missing, before anything is
+    spawned: callers check :func:`daemon.profiling.availability` first.
+
     Returns the child handle so :func:`ensure_running` can tell a daemon that
     is still booting from one that is gone. Nothing waits on it: the daemon
-    outlives every CLI that starts it.
+    outlives every CLI that starts it. With ``profiling`` this is the
+    profiler's handle, which ends before the daemon does (bounded
+    ``--duration``) — nothing may treat it as the daemon's own liveness.
     """
     paths.daemon_dir().mkdir(parents=True, exist_ok=True)
+    argv = [sys.executable, "-m", "claude_launcher.daemon"]
+    if profiling:
+        from .daemon import profiling as profiling_mod
+
+        output = profiling_mod.output_path()
+        # py-spy writes the capture when its window ends, minutes after this
+        # spawn -- so the directory has to exist now, not then: a profiler
+        # that cannot write its file has recorded nothing the person can
+        # read.
+        os.makedirs(os.path.dirname(output), exist_ok=True)
+        argv = profiling_mod.command(argv, output)
+        env = dict(os.environ if env is None else env)
+        env[profiling_mod.ENV_OUTPUT] = output
     # The daemon acts for every session, so it must not carry any one
     # session's identity. Spawned from a session's shell (an
     # ensure_running there, or a successor of a daemon that was), it would
@@ -517,7 +543,7 @@ def spawn_daemon(
         kwargs["start_new_session"] = True
     try:
         return subprocess.Popen(
-            [sys.executable, "-m", "claude_launcher.daemon"],
+            argv,
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=log,
