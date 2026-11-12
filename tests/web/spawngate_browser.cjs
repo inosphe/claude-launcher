@@ -132,16 +132,17 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
     await page.evaluate(() => { window.batchable = () => false; });
     // This harness reads four cards' semantics at once (answers, aside
     // group, fact rows), not the strip's layout — noticestack_browser.cjs
-    // pins that a desktop strip with three or more cards draws only the top
-    // one whole (claunch-y0qry). Pin the old one-after-another shape here so
-    // every card stays readable and the assertions below can address it.
+    // pins that a desktop strip with two or more cards draws only the top
+    // one whole (user, 2026-11-12; claunch-y0qry had drawn it from the third
+    // card on). Pin the one-after-another shape here so every card stays
+    // readable and the assertions below can address it.
     await page.addStyleTag({
-      content: '#notices:has(> .notice:nth-child(3)) > .notice:nth-child(n+2) '
+      content: '#notices:has(> .notice:nth-child(2)) > .notice:nth-child(n+2) '
         + '{ height:auto; padding:8px 11px; margin:0; overflow:visible; '
         + 'pointer-events:auto; border-top:1px solid #2a2e36; border-radius:6px; }'
-        + '#notices:has(> .notice:nth-child(3)) > .notice:nth-child(n+2) > * '
+        + '#notices:has(> .notice:nth-child(2)) > .notice:nth-child(n+2) > * '
         + '{ visibility:visible; }'
-        + '#notices:has(> .notice:nth-child(3)) > .notice:nth-child(n+4) { display:block; }',
+        + '#notices:has(> .notice:nth-child(2)) > .notice:nth-child(n+4) { display:block; }',
     });
     // boot() is cut out, so this read would be the kind's first answer, and
     // the requests it lists would be kept quiet as waiting before the page

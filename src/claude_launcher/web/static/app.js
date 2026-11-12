@@ -67400,15 +67400,23 @@ function noticeFoldMaxPx() {
   return noticeFoldPhone() ? NOTICE_FOLD_PHONE_PX : NOTICE_FOLD_MAX_PX;
 }
 
-/* On a phone a corner card folds to two rows whatever its height
-   (claunch-8czp7.4): row one is the title on one line, row two the answer
-   presses and the toggle. The body, +5 min, Hide, Remind and the age line
-   come back with the toggle (style.css, the 600px step). So a strip card on
-   a phone folds as soon as it carries anything beyond its title and its
-   answers; a history panel row keeps the height threshold. */
+/* A corner card folds to two rows whatever its height, on a phone
+   (claunch-8czp7.4) and — since the reader asked for the floating card to
+   open collapsed the way the notification window's rows do (user,
+   2026-11-12) — on a desktop strip too: row one is the title on one line,
+   row two the answer presses, the send-to-back press and the toggle. The
+   body, +5 min, Hide, Remind and the age line come back with the toggle
+   (style.css, one block for both widths). A history panel row keeps the
+   height threshold: the panel is a list the reader scrolls, and a row that
+   collapsed there would hide the request it names.
+
+   This REPLACES the height threshold for a strip card rather than stacking
+   on it. Two folds in one card would put a five-line preview inside a
+   two-row card, and the reader would press twice to read anything; the
+   request was one collapsed mode, so the strip has one. The threshold
+   (noticeFoldMaxPx) now decides panel rows only. */
 function noticeFoldTwoRow(node) {
-  return noticeFoldPhone() && !!node.parentNode
-    && node.parentNode.id === "notices";
+  return !!node.parentNode && node.parentNode.id === "notices";
 }
 
 /* Whether a card's title would be cut if it were held to one line — the
@@ -67467,9 +67475,13 @@ function noticeFoldClassify(node) {
       .test(child.className || "");
   const actions = [...node.children].find((c) =>
     /(?:^|\s)gate-actions(?:\s|$)/.test(c.className || ""));
-  // The presses a folded phone card puts away with the body.
+  // The presses a folded strip card puts away with the body: the aside
+  // group (Hide, Remind) and the send-to-back press. `cls:none` for a plain
+  // notice below, whose back press is a top-level child and folds with the
+  // body by the keep list above.
   const secondary = twoRow && !!actions && !!actions.querySelector(
-    ":scope > .gate-extend, :scope > .gate-aside, :scope > .gate-remind");
+    ":scope > .gate-extend, :scope > .gate-aside, :scope > .gate-remind,"
+    + " :scope > .notice-back-box");
   const fold = el("div", "notice-fold");
   for (const child of [...node.children]) {
     if (!keep(child)) fold.appendChild(child);
@@ -67492,11 +67504,15 @@ function noticeFoldClassify(node) {
     /(?:^|\s)gate-aside(?:\s|$)/.test(c.className || ""));
   // The toggle rides the actions row in a display:contents box — the row's
   // own convention is that a direct `> button` child is an answer press
-  // (spawngate_browser pins that list), and the toggle answers nothing.
+  // (spawngate_browser pins that list), and the toggle answers nothing. It
+  // goes before the send-to-back box, so a folded card reads
+  // "answers … ▸ more ▾ back".
   if (actions) {
     const box = el("span", "notice-fold-toggle-box");
     box.appendChild(toggle);
-    actions.insertBefore(box, aside || null);
+    const back = [...actions.children].find((c) =>
+      /(?:^|\s)notice-back-box(?:\s|$)/.test(c.className || ""));
+    actions.insertBefore(box, back || aside || null);
   } else {
     node.insertBefore(toggle, fold);
   }
@@ -67550,6 +67566,219 @@ function noticeCardAdd(host, node, at, opts) {
 let noticeCardsHeld = false;
 const noticeCardsHeldQueue = [];
 
+/* ---- sending a card to the back of the strip -------------------------
+   (user, 2026-11-12: 「맨뒤로 넘기기 버튼」.)
+
+   A THIRD state, beside Hide and Mark read, and none of the three is
+   another:
+
+     Hide       the card goes; the request stays open, the panel keeps a row
+                with Show card. One way, kept in localStorage.
+     Mark read  the card stays; it leaves the bell's count and the panel's
+                "Waiting on you", and Mark unread puts it back. Stored too.
+     Back       the card stays, still counted, still asking; only its PLACE
+                in the strip changes, so the card behind it can be read.
+
+   So this touches neither NOTICE_HIDDEN_KEY nor NOTICE_READ_KEY: a card
+   sent back is still a request waiting on the reader, and marking it hidden
+   or read would say the opposite. Its own map holds the order stamp it was
+   pushed to.
+
+   Page-session only, which is the reader's answer on the plan's
+   `defer-scope` decision (2026-11-12, 「이번 페이지 세션 동안만」): a reload
+   restores the arrival order, and no storage key is written. What that
+   costs is written where the reader can see it — the press is a way to read
+   the card behind this one now, and a reload brings the arrival order back.
+
+   The stamp, not the DOM, is what the order is: noticeCardPlace inserts by
+   stamp, so pushing a card back is a smaller stamp and the next card to
+   arrive places itself above both. It is kept apart from `__noticeAt`
+   because that stamp also draws the age line (noticeAgeLine) and seeds the
+   FLIP move — rewriting it would make a card that waited an hour read
+   "0s ago" and animate against a place it never held. */
+const noticeDeferredAt = new Map();   // card key -> the sort stamp it was pushed to
+
+/* Which key the card node is held under, or undefined for a node the map
+   does not know (a stub world's card). Read live rather than stamped onto
+   the node: a builder calls noticeCardAdd before it calls notices.set, so a
+   stamp taken at placement would be empty on the first card. */
+function noticeKeyOf(node) {
+  for (const [key, card] of notices) if (card && card.node === node) return key;
+  return undefined;
+}
+
+/* The stamp a card sorts by: the place it was pushed to if the reader sent
+   it back, otherwise the one it arrived with. */
+function noticeOrderStamp(child) {
+  const key = noticeKeyOf(child);
+  const pushed = key === undefined ? undefined : noticeDeferredAt.get(key);
+  if (Number.isFinite(pushed)) return pushed;
+  return Number.isFinite(child.__noticeAt) ? child.__noticeAt : -Infinity;
+}
+
+/* Sends one card to the back: a stamp below every card on the strip, then
+   the same slide every other move gets (noticeFlipMove). A second press on
+   another card puts that one behind this one, so the order the presses were
+   made in is the order they stack. */
+function noticeCardDefer(key) {
+  const card = notices.get(key);
+  const node = card && card.node;
+  const host = node && node.parentNode;
+  if (!host || host.id !== "notices") return;
+  let lowest = Infinity;
+  for (const child of host.children) lowest = Math.min(lowest, noticeOrderStamp(child));
+  noticeDeferredAt.set(key, Number.isFinite(lowest) ? lowest - 1 : -Number.MAX_SAFE_INTEGER);
+  const tops = noticeFlipRead(host);
+  // insertBefore(node, null) rather than appendChild: this MOVES a card
+  // already on the strip, and the strip's one rule is that a card reaches it
+  // through noticeCardAdd (tests/web/noticehistory_check.js pins that no
+  // other line in this section appends a card).
+  host.insertBefore(node, null);
+  noticeFlipMove(tops);
+}
+
+/* ---- dragging a card down puts it away -------------------------------
+   (user, 2026-11-12: 「드래그로 card dismiss(hide) 추가」.)
+
+   A drag is not a fourth state: it presses the card's own dismissal press
+   (noticeDragDismiss) — Hide on a gate card, × on a plain notice. So the
+   history row stays, the daemon's `dismissed` is set, the hidden set
+   records it for a gate, and the other tabs hear about it on the
+   BroadcastChannel path that press takes (claunch-j6lg0). Whatever a
+   dismissal means elsewhere, it means here; a drag that wrote its own state
+   would be a second meaning for the same act.
+
+   Pointer events, so a mouse and a finger are one path. A drag only starts
+   on the card's own body: a press that lands on a button, a link or the ×
+   is that press, because every one of them is inside the card the drag
+   would otherwise carry away. Below NOTICE_DRAG_START_PX the pointer is
+   just moving over a card, and below NOTICE_DRAG_PX on release the card
+   slides back, so a small wobble on a phone does not dismiss anything.
+
+   On a touch screen the gesture is only ours where the CSS says so: the
+   title carries `touch-action: none` (style.css), because with the default
+   the browser claims a vertical swipe for scrolling and sends
+   `pointercancel` a few pixels in. Measured: pointermove at dy=20, then
+   pointercancel, card unchanged.
+
+   The click a drag ends with is swallowed (noticeDragSwallowClick): the
+   card's own click means "go where this points and put the card away"
+   (claunch-x76l8), and a drag that navigated would be a surprise the reader
+   cannot undo. */
+const NOTICE_DRAG_START_PX = 6;
+const NOTICE_DRAG_PX = 60;
+
+/* Puts a dragged card away the way the card's own dismissal does. A gate
+   card's dismissal is Hide — the press in its aside group — because that is
+   what "this card is dealt with, keep the request" means for a request: the
+   hidden set records it, the panel keeps a row with Show card, and the
+   daemon is not told anything was answered. A plain notice's is ×. Pressing
+   the card's own button rather than reproducing either path is what keeps
+   the two in step: whatever Hide comes to mean, a drag means it too (the
+   reader's words were 「드래그로 card dismiss(hide)」). */
+function noticeDragDismiss(node) {
+  // The card's own press is raised here, so the swallow-the-next-click guard
+  // must not be waiting for it: the guard is for the synthetic click the
+  // pointerup raises, and this call is the drag's own decision.
+  noticeDraggedAt = 0;
+  const press = (sel) => {
+    const btn = node.querySelector(sel);
+    if (!btn || typeof btn.click !== "function") return false;
+    btn.click();
+    return true;
+  };
+  if (press(".gate-hide")) return;
+  const key = noticeKeyOf(node);
+  if (key === undefined) return;
+  noticeSyncDismiss(key);
+  dismissNotice(key);
+}
+
+function noticeDragArm(node) {
+  if (!node || node.__noticeDragArmed) return;
+  if (typeof node.addEventListener !== "function") return;
+  node.__noticeDragArmed = true;
+  let id = null, y0 = 0, moved = false;
+  const setStyle = (k, v) => { if (node.style) node.style[k] = v; };
+  node.addEventListener("pointerdown", (ev) => {
+    const t = ev.target;
+    // A press on anything inside the card that answers something is not a
+    // drag handle; the card's own text and padding are.
+    if (t && typeof t.closest === "function"
+        && t.closest("button, a, input, select, textarea, [role=link]")) return;
+    if (id !== null) return;
+    id = ev.pointerId;
+    y0 = ev.clientY;
+    moved = false;
+    if (typeof node.setPointerCapture === "function") {
+      try { node.setPointerCapture(id); } catch (e) { /* no capture: still tracked here */ }
+    }
+  });
+  node.addEventListener("pointermove", (ev) => {
+    if (id === null || ev.pointerId !== id) return;
+    const dy = ev.clientY - y0;
+    if (!moved && dy < NOTICE_DRAG_START_PX) return;
+    moved = true;
+    setStyle("transition", "none");
+    setStyle("transform", `translateY(${Math.round(dy)}px)`);
+    setStyle("opacity", String(Math.max(0.35, 1 - dy / 240)));
+    if (node.classList) node.classList.add("notice-drag");
+  });
+  const end = (ev) => {
+    if (id === null || (ev && ev.pointerId !== undefined && ev.pointerId !== id)) return;
+    const dy = ev && typeof ev.clientY === "number" ? ev.clientY - y0 : 0;
+    const wasMoved = moved;
+    const dropped = wasMoved && dy >= NOTICE_DRAG_PX;
+    id = null;
+    if (node.classList) node.classList.remove("notice-drag");
+    if (typeof node.releasePointerCapture === "function") {
+      try { node.releasePointerCapture(ev && ev.pointerId); } catch (e) { /* never captured */ }
+    }
+    // A gesture that moved at all ends with a click the reader did not make:
+    // a card's own click means "go where this points and put the card away",
+    // and a wobble that navigated would be as much a surprise as a drag that
+    // did. Swallowed whether or not the card was dropped.
+    if (wasMoved) noticeDragSwallowClick();
+    moved = false;
+    if (!dropped) {
+      setStyle("transition", "");
+      setStyle("transform", "");
+      setStyle("opacity", "");
+      return;
+    }
+    noticeDragDismiss(node);
+  };
+  node.addEventListener("pointerup", end);
+  node.addEventListener("pointercancel", end);
+}
+
+/* The click that ends a drag is swallowed, and so is the one that follows a
+   wobble that did not dismiss anything: the card's own click means "go where
+   this points and put the card away" (claunch-x76l8), and a drag that
+   navigated would be a surprise the reader cannot undo.
+
+   The guard is capture on the DOCUMENT, not a listener on the card: each
+   card's own click is a listener on the card node, and at the target both
+   capture and bubble listeners run in the order they were added — so a
+   guard added beside them could run after the navigation it is meant to
+   stop. The document's capture phase is strictly earlier, whatever order
+   the builders ran in. */
+let noticeDraggedAt = 0;
+let noticeDragGuardArmed = false;
+
+function noticeDragSwallowClick() {
+  noticeDraggedAt = Date.now();
+  if (noticeDragGuardArmed) return;
+  noticeDragGuardArmed = true;
+  document.addEventListener("click", (ev) => {
+    if (!noticeDraggedAt || Date.now() - noticeDraggedAt > 600) return;
+    noticeDraggedAt = 0;     // one drag swallows exactly one click
+    if (ev.stopPropagation) ev.stopPropagation();
+    if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+    if (ev.preventDefault) ev.preventDefault();
+  }, true);
+}
+
 /* Puts one card up, in the place its stamp gives it (see noticeCardAdd). */
 function noticeCardPlace(host, node, at, opts) {
   const stamp = Number.isFinite(at) ? at : Date.now();
@@ -67559,7 +67788,7 @@ function noticeCardPlace(host, node, at, opts) {
   let ref = null;
   for (const child of host.children) {
     if (child === node) continue;
-    const other = Number.isFinite(child.__noticeAt) ? child.__noticeAt : -Infinity;
+    const other = noticeOrderStamp(child);
     // The same comparator the panel's History sorts by, read as a place:
     // go before the first child this card is not older than. `>= 0` (not
     // `> 0`) so two notices stamped in the same millisecond keep arrival
@@ -67570,7 +67799,28 @@ function noticeCardPlace(host, node, at, opts) {
   if (ref) host.insertBefore(node, ref);
   else host.appendChild(node);
   noticeFlipMove(tops);
+  // Every card gets the send-to-back press, wherever it is built from: it
+  // rides the actions row when the card has one (so the row stays one line
+  // of presses) and is a line of its own on a plain notice, which has no
+  // presses at all. Added before the fold classification so the toggle
+  // lands after it; the folded rule in style.css puts the box away with the
+  // other secondary presses.
+  const row = [...node.children].find((c) =>
+    /(?:^|\s)gate-actions(?:\s|$)/.test(c.className || ""));
+  if (row) {
+    const aside = [...row.children].find((c) =>
+      /(?:^|\s)gate-aside(?:\s|$)/.test(c.className || ""));
+    row.insertBefore(noticeBackBox(node), aside || null);
+  } else {
+    // Before the age line, which stays the card's last child — the pair the
+    // card ends with is its arrival and its age (noticeAgeLine, and
+    // tests/web/noticehistory_check.js pins it).
+    const when = [...node.children].find((c) =>
+      /(?:^|\s)notice-when(?:\s|$)/.test(c.className || ""));
+    node.insertBefore(noticeBackBox(node), when || null);
+  }
   noticeFoldClassify(node);
+  noticeDragArm(node);
 }
 
 /* The first frame is up: the held cards go on screen, in the order they
@@ -68565,6 +68815,36 @@ function gateRemindChoices(type, rid, onPick) {
    Hide and Remind are one decision ("what do I do with this card while I
    think"), and a kind that got one without the other would be a gap nothing
    catches. */
+/* Sends the card holding a node to the back of the strip. Its own box, not
+   inside `.gate-aside`: the two are different answers — Hide and Remind take
+   the card off the strip, this one keeps it there and moves it — and a
+   harness reads the aside group as "Hide plus the waits"
+   (tests/web/spawngate_browser.cjs). The box rides the actions row the way
+   the fold toggle does (display:contents), so the row's `> button` children
+   stay the answer presses.
+
+   The press resolves its key from the node at click time (noticeKeyOf)
+   rather than taking one now: noticeCardPlace arms it while the card is
+   being placed, and a builder calls notices.set only after noticeCardAdd,
+   so a key captured here would be empty on every card's first placement and
+   the press would do nothing. */
+function noticeBackBox(node) {
+  const box = el("span", "notice-back-box");
+  const btn = el("button", "wf-btn notice-back", "▾ back");
+  btn.type = "button";
+  btn.title =
+    "send this card to the back of the strip — nothing is answered and " +
+    "nothing is hidden; the request stays waiting and still counts. The " +
+    "order lasts until the page is reloaded";
+  btn.addEventListener("click", (ev) => {
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    const key = noticeKeyOf(node);
+    if (key !== undefined) noticeCardDefer(key);
+  });
+  box.appendChild(btn);
+  return box;
+}
+
 function gateAsideActions(type, rid, key, hideTitle) {
   const box = el("span", "gate-aside");
   box.appendChild(gateHideButton(type, rid, key, hideTitle));

@@ -2,11 +2,17 @@
    (claunch-qf41a): the reader's screenshot was an end-decision card whose
    decision brief filled the corner for as long as the run waited. What such
    a card still answers while folded — which request it is, and the presses
-   that settle it — must stay up; the body comes back with a toggle. The
-   fold no longer hides the body outright: it stays up as a five-line
-   preview so the reader can tell what the notice is about
-   (claunch-qf41a.1, thread th-e3d6db), and the notification history
-   window's rows fold the same way.
+   that settle it — must stay up; the body comes back with a toggle.
+
+   Since 2026-11-12 a STRIP card opens collapsed whatever its size (user:
+   「floating card 도 notification window 처럼 collapsed(expandable) 모드로」),
+   so the size rule in this file now decides the notification history
+   window's rows and any other non-strip surface. A strip card's own
+   collapsed mode — one row of title, one of answers, the rest behind the
+   toggle, on a phone and on a desktop alike — is what
+   tests/web/noticephonefold_browser.cjs measures. What is pinned here is
+   what the two share: a folded card still names its request and still draws
+   every answer press, and its toggle expands it and folds it again.
 
    The fixture's step is `closure-choice`: it is the same shape of question
    (a plan gate at the round's end, ask-user with a long brief) and it still
@@ -16,20 +22,19 @@
 
    Pinned here, measured in a real browser against the shipped stylesheet
    and app.js:
-   1. a decision card with a report-length markdown body is foldable and
-      folded by default; folded, its body shows as a clamped five-line
-      preview, its title and every answer press are still drawn, and the
-      folded card is no taller than the threshold the classification
-      measured it against;
+   1. a decision card with a report-length markdown body folds by default,
+      its title and every answer press stay drawn, and its toggle offers
+      more;
    2. the toggle expands the card (body back, label flipped) and folds it
       again on a second press;
-   3. a one-question card stays unfolded — the threshold is a size, not a
-      kind: small cards are untouched;
+   3. a one-question card folds the same way — the strip's collapsed mode is
+      every card's, not a size (the pre-2026-11-12 rule left small cards
+      unfolded, and that rule now belongs to the panel's rows);
    4. a card born while the history panel hid the strip (measured 0 there)
       is classified when the panel closes and the strip shows it;
-   5. a long row of the notification history window is foldable and folded
-      by default: the head stays up, the body is a clamped preview, and the
-      row's toggle expands it. */
+   5. a long row of the notification history window is still folded by
+      default BY SIZE: the head stays up, the body is a clamped five-line
+      preview, and the row's toggle expands it. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -142,22 +147,26 @@ const SHORT_ASK = {
     assert(c, "the long card is drawn");
     assert(/(?:^|\s)foldable(?:\s|$)/.test(c.classes), `foldable by default: ${c.classes}`);
     assert(/(?:^|\s)folded(?:\s|$)/.test(c.classes), `folded by default: ${c.classes}`);
-    assert(c.foldPresent && c.foldShown, "folded: a five-line preview of the body stays up");
-    assert(c.foldScrollH > c.foldClientH + 1,
-      `folded: the preview is clamped (shows ${c.foldClientH}px of ${c.foldScrollH}px)`);
+    assert(/(?:^|\s)fold-two-row(?:\s|$)/.test(c.classes),
+      `the strip's collapsed mode, not the size fold: ${c.classes}`);
+    // The strip card's fold is the two-row one: the body is a `.notice-fold`
+    // box, and the two-row rule in style.css takes it out of the picture
+    // while folded. The body is NOT a five-line preview here — a strip card
+    // has one fold, and putting the size fold under the collapsed mode would
+    // make the reader press twice to read anything.
+    assert(c.foldPresent, "folded: the body is in a fold box");
+    assert(!c.foldShown, "folded: the body is put away, not previewed");
     assert(c.titleShown, "folded: the title stays up");
     assert(c.actionsShown, "folded: the actions row stays up");
     for (const want of ANSWERS) {
       assert(c.presses.includes(want), `folded: the answer ${want} is drawn`);
     }
     assert(c.toggle === "▸ more", `folded: the toggle offers more (${c.toggle})`);
-    assert(c.presses.length === ANSWERS.length + 2,
-      `folded: only the answers, Hide and the toggle are up (${c.presses})`);
-    // Folded, the card is chrome (title, buttons, age) plus the five-line
-    // preview — not necessarily back under NOTICE_FOLD_MAX_PX, which measures
-    // the unfolded card. The promise is the clamped preview above plus a
-    // bound a reader can scan at a glance.
-    assert(c.height <= 320, `folded: chrome plus a five-line preview (${c.height})`);
+    assert.deepEqual(c.presses, [...ANSWERS, "▸ more"],
+      `folded: the answers and the toggle only — Hide, Remind and the back press are behind it (${c.presses})`);
+    // Two rows: the title line, the answers row, the card's own padding and
+    // borders, and the actions row's top margin.
+    assert(c.height <= 90, `folded: two rows tall (${c.height})`);
 
     await page.click("#notices .run-gate .notice-fold-toggle");
     await settle();
@@ -169,22 +178,31 @@ const SHORT_ASK = {
       assert(c.presses.includes(want), `open: the answer ${want} is still drawn`);
     }
     const openHeight = c.height;
-    assert(openHeight > 260, `open: the unfolded card is what crossed the threshold (${openHeight})`);
+    assert(openHeight > 260, `open: the unfolded card is taller than the collapsed one (${openHeight})`);
 
     await page.click("#notices .run-gate .notice-fold-toggle");
     await settle();
     c = await card();
     assert(/(?:^|\s)folded(?:\s|$)/.test(c.classes), "second press: the card folds again");
 
-    // 3. a short question is a size decision, not a kind: no folding.
+    // 3. a short strip card folds the same way: the collapsed mode is the
+    //    strip's, not a size. The size rule this file was written for now
+    //    decides the panel's rows (pinned below at 5).
     await load();
     await page.evaluate(rec => applyRunGate([rec], []), SHORT_ASK);
     await settle();
     c = await card();
     assert(c, "the short card is drawn");
-    assert(!/(?:^|\s)foldable(?:\s|$)/.test(c.classes),
-      `short card stays unfolded: ${c.classes}`);
-    assert(!c.foldPresent, "short card: no fold box");
+    assert(/(?:^|\s)fold-two-row(?:\s|$)/.test(c.classes),
+      `short card takes the strip's collapsed mode: ${c.classes}`);
+    assert(/(?:^|\s)folded(?:\s|$)/.test(c.classes),
+      `short card opens collapsed: ${c.classes}`);
+    assert(c.toggle === "▸ more", `short card folded: the toggle offers more (${c.toggle})`);
+    assert(c.titleShown, "short card folded: the title is up");
+    assert(!c.foldShown, "short card folded: the body is put away");
+    for (const want of ANSWERS) {
+      assert(c.presses.includes(want), `short card folded: the answer ${want} is drawn`);
+    }
 
     // 4. born hidden: the panel was open when the request arrived, and its
     //    card was put back with "Show card" — folded when the strip shows it.

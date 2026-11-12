@@ -138,6 +138,17 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
       await page.waitForFunction(() => document.querySelectorAll('.notice.gate').length === 0);
     };
 
+    // A corner card opens collapsed on every width now (user, 2026-11-12):
+    // one row of title, one of answers, and Hide / Remind / the back press
+    // behind the fold. Expand it before reading what it carries.
+    const expand = async (card) => {
+      await card.evaluate((node) => {
+        const t = node.querySelector(".notice-fold-toggle");
+        if (t) t.click();
+      });
+      await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    };
+
     for (const kind of Object.keys(RECORDS)) {
       await clearAll();
       active = kind;
@@ -152,12 +163,10 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
       const card = page.locator('.notice.gate');
       await card.waitFor();
       assert.equal(await page.locator('.notice.gate').count(), 1, `${kind}: one card`);
-      // A card above the fold threshold opens folded, and the reason sits in
-      // the brief behind the toggle (claunch-qf41a).
-      await page.evaluate(() => new Promise(done => {
-        for (const t of document.querySelectorAll('.notice .notice-fold-toggle')) t.click();
-        requestAnimationFrame(() => requestAnimationFrame(done));
-      }));
+      // A corner card opens collapsed, and the reason sits in the brief
+      // behind the toggle (claunch-qf41a, and the collapsed mode of
+      // 2026-11-12).
+      await expand(card);
       const text = await card.innerText();
       assert.ok(text.includes(SAYS[kind]),
         `${kind}: the card on screen is this kind — looked for ${JSON.stringify(SAYS[kind])} ` +
@@ -185,6 +194,7 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
     await page.evaluate(async () => refreshResumeGate());
     const resumeCard = page.locator('.notice.gate');
     await resumeCard.waitFor();
+    await expand(resumeCard);
     await resumeCard.getByRole('button', { name: '1h', exact: true }).click();
     await resumeCard.waitFor({ state: 'detached' });
     assert.equal(await page.evaluate(() => (gateRemindIds.get('resume:s1') || {}).after), 3600000,
