@@ -236,3 +236,73 @@ def test_the_router_reads_mesh_membership_by_session_name(home, monkeypatch, rel
     doc = asyncio.run(run())
     assert asked and set(asked) == {"s7051"}, asked
     assert "no mesh" not in doc["why"], doc["why"]
+
+
+def test_the_widened_walk_names_the_mesh_it_found_the_leader_in(home, monkeypatch):
+    """``found_in`` reaches the probe's answer (claunch-t9rj8). The gate and
+    the push share this Router, so the one thing a person reading the gate's
+    output needs when the target is not in the worker's roster is this
+    field; leaving it out of the payload would mean the widening is correct
+    and still unexplainable."""
+    from claude_launcher.daemon.api import _landing_target
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(landing_route.cflow_landing, "common_dir", lambda c: "/repo")
+
+    class Member:
+        def __init__(self, session):
+            self.session = session
+            self.roles = ["leader"]
+
+    class Mesh:
+        def __init__(self, name, members):
+            self.name = name
+            self.members = {m: Member(m) for m in members}
+
+    class MeshManager:
+        machine = ""
+
+        def __init__(self):
+            self._m = {"gds6": Mesh("gds6", ["s7104"]),
+                       "claunch": Mesh("claunch", ["s29"])}
+
+        def meshes_for_session(self, name):
+            return [{"mesh": m} for m, mesh in self._m.items() if name in mesh.members]
+
+        def list(self):
+            return list(self._m.values())
+
+        def get(self, name):
+            return self._m[name]
+
+        def is_local_member(self, mesh, member):
+            return True
+
+    from claude_launcher.daemon import cflow2_triggers
+
+    def fake_landing_holders(manager, cwds):
+        def holders(session, repo):
+            return [landing_route.Holder("/claunch", "main", True, "v2")] \
+                if session == "s29" else []
+        return holders
+
+    monkeypatch.setattr(cflow2_triggers, "landing_holders", fake_landing_holders)
+
+    async def run():
+        mgr = _manager()
+        try:
+            mgr.get = lambda name: SimpleNamespace(
+                exited=False, held_at=None, sdef=None) if name == "s29" else \
+                (_ for _ in ()).throw(KeyError(name))
+            return await asyncio.to_thread(
+                _landing_target, mgr, MeshManager(), ["/w"], "/w",
+                "s7104@main", "independent")
+        finally:
+            await mgr.shutdown_all()
+
+    doc = asyncio.run(run())
+    assert doc["owner"] == "s29", doc
+    assert doc["found_in"] == "claunch", doc
+    from claude_launcher.gates import landing_target as gate
+    assert gate.verdict(doc) == gate.TARGET == 0
+    assert "found in mesh 'claunch'" in gate._render(doc, gate.TARGET)

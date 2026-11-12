@@ -104,6 +104,20 @@ def test_the_target_line_names_who_was_passed_over():
     assert "passed over" in line
 
 
+def test_the_target_line_says_which_mesh_it_was_read_in():
+    """claunch-t9rj8: the wide pass can route a worker to a name its own
+    rosters do not carry. The one line names that mesh, or a reader sees
+    ``s29`` beside a ``gds6`` worker and has no way to tell where it came
+    from -- the trap the coordinator fell into once already."""
+    doc = _target(found_in="claunch")
+    line = gate._render(doc, gate.TARGET)
+    assert "found in mesh 'claunch'" in line
+    assert "not one of the worker's own" in line
+    assert gate.verdict(doc) == gate.TARGET
+    # a first-pass target says nothing extra
+    assert "found in mesh" not in gate._render(_target(), gate.TARGET)
+
+
 def test_the_target_line_says_a_stacked_request_was_demoted():
     """claunch-0ka8c: the one-line verdict names the demotion, so the round
     that reads it knows its stacked request is going to the leader's queue."""

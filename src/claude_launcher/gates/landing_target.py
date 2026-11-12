@@ -144,8 +144,11 @@ def _render(doc: Optional[Dict[str, Any]], code: int, why: str = "") -> str:
         h = doc.get("holder") or {}
         where = f"{h.get('cwd')} {h.get('run') or 'main'} ({h.get('version')})"
         note = ""
+        if doc.get("found_in"):
+            note = (f" -- found in mesh {doc['found_in']!r}, not one of the "
+                    f"worker's own")
         if doc.get("demoted"):
-            note = f" -- {doc['demoted']}"
+            note += f" -- {doc['demoted']}"
         if doc.get("passed"):
             note += f" -- passed over: {'; '.join(doc['passed'])}"
         return f"target: {doc.get('owner')!r} at {where}{note}"
