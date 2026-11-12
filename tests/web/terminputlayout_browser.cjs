@@ -82,6 +82,10 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
 
     for (const width of [1280, 900, 760, 520, 380]) {
       await page.setViewportSize({ width, height: 600 });
+      // The breakpoint's change event (which moves the tools into the ＋
+      // sheet) fires in the next rendering step, after the new width's CSS
+      // already applies to a forced layout; wait one frame for it.
+      await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
       await page.evaluate(() => autogrowTermInput(document.getElementById('term-input-field')));
       // TERMINPUT_SHOT=<dir> keeps a picture of the bar at each width
       if (process.env.TERMINPUT_SHOT) {
