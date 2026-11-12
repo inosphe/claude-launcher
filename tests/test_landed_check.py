@@ -948,6 +948,132 @@ def test_when_no_checkout_of_it_is_known_the_answer_stays_cannot_tell(base, tmp_
 
 
 # --------------------------------------------------------------------------- #
+# the record's tip is older than the branch it names (gds6-bjqm)
+# --------------------------------------------------------------------------- #
+# ``data.landing.tip`` is written when the pull request opens. A review rework
+# pushes another commit onto the same branch and the record is never rewritten
+# (measured on gds6-9wwj: the record froze 8d36c113, the merge carried
+# 50b973460, and the wait probe answered "no checkout carrying the record's
+# tip is known here" -- exit 2, a person's question, although the landing had
+# happened). The recorded tip is an ancestor of what was pushed, so a checkout
+# whose HEAD descends from it is still the branch that lands.
+def test_a_commit_after_the_record_froze_is_what_the_check_measures(
+        base, tmp_path, monkeypatch, capsys):
+    """(a) A rework on the same branch is measured, not the tip the record
+    froze: the branch's head is the commit the merge has to carry."""
+    from claude_launcher.gates import landed_check as impl
+
+    other = _other_repo(tmp_path, landed=True)
+    frozen = _git(other, "rev-parse", "feature").strip()
+    _commit(other, "rework")
+    merged = _git(other, "rev-parse", "feature").strip()
+    _git(other, "checkout", "-q", "master")
+    _git(other, "merge", "-q", "--no-ff", "-m", "land rework", "feature")
+    _git(other, "checkout", "-q", "feature")
+
+    monkeypatch.setattr(impl, "_record_worktrees", lambda: (_inventory(other), ""))
+    assert _run(base, "--landing", _record(other, tip=frozen)) == 0
+    out = capsys.readouterr().out
+    assert merged[:12] in out
+    assert frozen[:12] not in out
+
+
+def test_a_stale_tip_does_not_read_landed_for_a_commit_nobody_merged(
+        base, tmp_path, monkeypatch, capsys):
+    """(b) The other half of the same fact. The stale tip was merged at some
+    point and a preview checkout still sits on it, while the branch's head --
+    the commit the landing is about -- was never merged. Read off the exact
+    tip that is a false "landed"; the branch's head is asked first."""
+    from claude_launcher.gates import landed_check as impl
+
+    other = _other_repo(tmp_path, landed=True)
+    frozen = _git(other, "rev-parse", "feature").strip()
+    _commit(other, "rework")                    # pushed, never merged
+    head = _git(other, "rev-parse", "feature").strip()
+    stale = tmp_path / "stale"
+    _git(other, "worktree", "add", "-q", "--detach", str(stale), frozen)
+
+    rows = [{"root": str(other), "path": str(stale), "head": frozen[:12],
+             "branch": "", "sessions": []}] + _inventory(other)
+    monkeypatch.setattr(impl, "_record_worktrees", lambda: (rows, ""))
+    assert _run(base, "--landing", _record(other, tip=frozen)) == 1
+    out = capsys.readouterr().out
+    assert "landed" not in out
+    assert head[:12] in out
+
+
+def test_a_merged_child_of_the_tip_listed_first_is_not_the_landing(
+        base, tmp_path, monkeypatch, capsys):
+    """Descending from the tip is not the same as being the branch.
+
+    A child cut from the frozen tip and merged into master is also a
+    descendant of it. When the inventory lists that child's worktree before
+    the branch's, an undivided "descendants first" reads the child's head as
+    the landing -- "landed" for a commit nobody merged, while the branch's own
+    head is still unmerged. Measured by the peer reviewer of the first cut
+    (s6535-rev): the same rows in the other order answered "not yet", so the
+    answer depended on the daemon's row order.
+    """
+    from claude_launcher.gates import landed_check as impl
+
+    other = _other_repo(tmp_path, landed=True)
+    frozen = _git(other, "rev-parse", "feature").strip()
+    _commit(other, "rework")                    # the branch's head, unmerged
+    head = _git(other, "rev-parse", "feature").strip()
+    _git(other, "checkout", "-q", "-b", "child", frozen)
+    _commit(other, "child-work")
+    child = _git(other, "rev-parse", "child").strip()
+    _git(other, "checkout", "-q", "master")
+    _git(other, "merge", "-q", "--no-ff", "-m", "land child", "child")
+    child_wt = tmp_path / "child-wt"
+    _git(other, "worktree", "add", "-q", str(child_wt), "child")
+    _git(other, "checkout", "-q", "feature")    # the branch's working copy
+
+    rows = [{"root": str(other), "path": str(child_wt), "head": child[:12],
+             "branch": "child", "sessions": []}] + _inventory(other)
+    monkeypatch.setattr(impl, "_record_worktrees", lambda: (rows, ""))
+    assert _run(base, "--landing", _record(other, tip=frozen)) == 1
+    out = capsys.readouterr().out
+    assert "landed" not in out
+    assert head[:12] in out
+
+
+def test_rows_of_another_repository_are_never_probed(
+        base, tmp_path, monkeypatch, capsys):
+    """The inventory is fleet-wide; a row that is not the record's repository
+    cannot change the answer, so it costs no ``git`` call (s6535-rev: 603 rows
+    x merge-base was 2.48s in a probe the workflow polls every 60 seconds)."""
+    from claude_launcher.gates import landed_check as impl
+
+    other = _other_repo(tmp_path, landed=False)
+    bystander = tmp_path / "bystander"
+    bystander.mkdir()
+    _git(bystander, "init", "-q", "-b", "master")
+    _commit(bystander, "base")
+    _git(bystander, "checkout", "-q", "-b", "feature")
+    # A commit of its own: identical content would hash to the record's own
+    # commit, and the row would be read as an exact-tip copy without a probe.
+    _commit(bystander, "only-here")
+
+    rows = _inventory(bystander) + _inventory(other)
+    monkeypatch.setattr(impl, "_record_worktrees", lambda: (rows, ""))
+
+    probed = []
+    real = impl._git
+
+    def spy(repo, *args):
+        if args and args[0] == "merge-base":
+            probed.append(str(repo))
+        return real(repo, *args)
+
+    monkeypatch.setattr(impl, "_git", spy)
+    assert _run(base, "--landing", _record(other)) == 1
+    assert capsys.readouterr().err == ""
+    assert probed, "the record's own repository must still be probed"
+    assert all(str(bystander) not in path for path in probed)
+
+
+# --------------------------------------------------------------------------- #
 # which repository has the branch (the gate that is told a branch, not a record)
 # --------------------------------------------------------------------------- #
 # ``landed_check`` reads the branch out of a landing record; ``merge_ready`` is

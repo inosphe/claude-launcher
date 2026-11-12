@@ -412,17 +412,60 @@ def _record_worktrees() -> Tuple[List[dict], str]:
     return rows, ""
 
 
+def _target_refs(rec: dict) -> List[str]:
+    """The refs that would hold this record's landing, most likely first."""
+    base = str(rec.get("base") or "").strip()
+    remote = str(rec.get("remote") or "").strip()
+    refs: List[str] = []
+    if remote and base:
+        refs.append(f"{remote}/{base}")
+    if base and base not in refs:
+        refs.append(base)
+    if DEFAULT_TARGET not in refs:
+        refs.append(DEFAULT_TARGET)
+    return refs
+
+
 def _checkout_for_record(rec: dict) -> Tuple[Optional[Path], str]:
     """A checkout of the repository the landing record names, or ``(None, why)``.
 
     The order is evidence first: the record's own ``worktree`` when a run
-    recorded one, then the worktree whose HEAD *is* the frozen tip (the branch
-    this round froze is checked out where it was committed), then the worktree
-    this session stands in among that repository's -- the same session that
-    filed the landing is the one asking. A candidate has to be a checkout of
-    the record's repository (one of its remote URLs spells the record's
-    ``repo``) and to hold the record's tip, so a name collision cannot move
-    the question into an unrelated tree.
+    recorded one, then a worktree whose HEAD *carries* the frozen tip (the
+    branch this round froze is checked out where it was committed, and after a
+    rework its head is a descendant of that tip), then the worktree this
+    session stands in among that repository's -- the same session that filed
+    the landing is the one asking. A candidate has to be a checkout of the
+    record's repository (one of its remote URLs spells the record's ``repo``)
+    and to hold the record's tip, so a name collision cannot move the question
+    into an unrelated tree.
+
+    A head that *descends* from the tip outranks a head that equals it
+    (gds6-bjqm). ``data.landing.tip`` is written when the pull request opens;
+    a review rework pushes another commit onto the same branch and never
+    rewrites the record, so the stale tip is an ancestor of what was actually
+    pushed. Matching only the exact tip missed the branch's own worktree and
+    answered "no checkout carrying the tip is known here" (exit 2, a person's
+    question) although the landing had happened.
+
+    Descendants are split by whether the integration target already holds
+    them, and the ones it does *not* hold are asked first (s6535-rev's review
+    of the first cut). Descending from the tip is not the same as being the
+    branch: a child cut from the frozen tip and merged into master is also a
+    descendant, and if the inventory lists its worktree first an undivided
+    "descendants first" read that child's head as the landing -- "landed" for
+    a commit nobody merged, while the branch's own head was still unmerged.
+    The answer must not depend on the order the daemon happens to list
+    worktrees in. A descendant the target already holds is still preferred
+    over an exact-tip copy (a preview checkout left at the old commit would
+    otherwise read "landed" for a commit nobody merged), and the exact tip
+    stays last among the holders of the tip.
+
+    Only rows of the record's own repository are probed: the inventory is a
+    fleet-wide list (hundreds of worktrees across repositories), and a
+    ``git merge-base`` per row for repositories the record is not about is
+    work that cannot change the answer -- 2.48s of it on a live fleet, in a
+    probe the workflow polls every 60 seconds. Rows sharing a ``root`` are
+    classified once per repository, by the remotes that root carries.
     """
     want = str(rec.get("repo") or "").strip().strip("/").lower()
     tip = _record_tip(rec)
@@ -442,16 +485,59 @@ def _checkout_for_record(rec: dict) -> Tuple[Optional[Path], str]:
     rows, why = _record_worktrees()
     if not rows:
         return None, why
-    by_tip = [r for r in rows
-              if tip and str(r.get("head") or "").startswith(tip[:12])]
-    mine = [r for r in rows
-            if session and any(isinstance(s, dict) and s.get("name") == session
-                               for s in (r.get("sessions") or []))]
-    for group in (by_tip, mine):
-        for row in group:
-            path = Path(str(row.get("path") or ""))
-            if usable(path):
-                return path, "the daemon's worktree inventory"
+
+    root_ok: dict = {}
+
+    def in_record_repo(row: dict) -> bool:
+        if not want:
+            return True
+        root = str(row.get("root") or "")
+        if root not in root_ok:
+            path = Path(root)
+            root_ok[root] = path.is_dir() and _is_record_repo(path, want)
+        return root_ok[root]
+
+    target_refs: List[str] = []
+
+    def held_by_target(path: Path, head: str) -> bool:
+        if not target_refs:
+            target_refs.extend(
+                ref for ref in _target_refs(rec)
+                if _git(path, "rev-parse", "--verify", "--quiet",
+                        ref).returncode == 0)
+        return any(
+            _git(path, "merge-base", "--is-ancestor", head, ref).returncode == 0
+            for ref in target_refs)
+
+    def stands(row: dict) -> str:
+        """``'unlanded'``/``'landed'``/``'exact'`` -- how this HEAD holds the
+        tip -- or ``''`` when it does not hold it at all."""
+        head = str(row.get("head") or "").strip()
+        if not tip or not head:
+            return ""
+        if head.startswith(tip[:12]):
+            return "exact"
+        path = Path(str(row.get("path") or ""))
+        if not path.is_dir() or not in_record_repo(row):
+            return ""
+        if _git(path, "merge-base", "--is-ancestor",
+                tip, head).returncode != 0:
+            return ""
+        return "landed" if held_by_target(path, head) else "unlanded"
+
+    groups: dict = {"unlanded": [], "landed": [], "exact": []}
+    mine: List[dict] = []
+    for row in rows:
+        if session and any(isinstance(s, dict) and s.get("name") == session
+                           for s in (row.get("sessions") or [])):
+            mine.append(row)
+        relation = stands(row)
+        if relation:
+            groups[relation].append(row)
+    for row in (groups["unlanded"] + groups["landed"] + groups["exact"] + mine):
+        path = Path(str(row.get("path") or ""))
+        if usable(path):
+            return path, "the daemon's worktree inventory"
     label = want or "the record's repository"
     return None, (
         f"no checkout of {label} carrying the record's tip "
