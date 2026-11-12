@@ -11,6 +11,17 @@ The measure is the standard one: a task asks to wake every ``interval``
 seconds and records how far past the deadline it actually woke. Nothing can
 run on the loop while another callback holds it, so the overshoot is the
 longest stall that ended in that interval.
+
+That number says *that* the loop stalled, not *what* held it. The holder is
+on the loop thread's stack while the stall lasts, and nothing on the loop can
+look at it then. :class:`StallSampler` is a plain thread that watches the
+wake-ups from outside: once the loop is ``threshold`` seconds past a wake-up
+it reads the loop thread's frame (``sys._current_frames``) every
+``SAMPLE_INTERVAL`` seconds until the next wake-up, and then writes the
+stacks it saw, most frequent first, to daemon.log (claunch-1o4bz: stalls of
+up to 17s on a free-threaded daemon, the loop thread at 100% CPU throughout,
+and no external profiler able to attach -- ``ptrace_scope=1``, no root).
+It costs one clock read per ``SAMPLE_INTERVAL`` while the loop is healthy.
 """
 
 from __future__ import annotations
@@ -19,8 +30,11 @@ import asyncio
 import collections
 import contextlib
 import logging
+import os
+import sys
+import threading
 import time
-from typing import Callable, Deque, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 #: Seconds between wake-ups. Short enough to catch a stall a person notices
 #: (100 ms), cheap enough to be nothing (ten timer callbacks a second).
@@ -36,7 +50,162 @@ WINDOW = 30.0
 #: with nothing recorded).
 LOG_THRESHOLD = 1.0
 
+#: Seconds between two reads of the loop thread's stack during a stall. A
+#: stall worth sampling is at least ``LOG_THRESHOLD`` long, so 20 reads a
+#: second gives 20+ samples per stall, enough to tell the hot frame from a
+#: passing one.
+SAMPLE_INTERVAL = 0.05
+#: Innermost frames kept per sample. The hot function and the handler that
+#: called it are near the top; the asyncio/aiohttp machinery below them is
+#: the same for every stall.
+STACK_DEPTH = 14
+#: Distinct stacks written per stall report.
+TOP_STACKS = 3
+#: Fraction of ``threshold`` at which sampling starts. A stall is only known
+#: to be reportable once it reaches the threshold, but by then the samples
+#: taken before it are lost; starting at half and dropping the ones that end
+#: short doubles the samples of a stall just over the threshold.
+SAMPLE_FROM = 0.5
+#: Samples kept per stall at most (a stall of minutes would otherwise grow
+#: the counter for its whole length); the duration is still measured.
+MAX_SAMPLES = 2000
+#: Stall reports kept in memory for :meth:`StallSampler.recent`.
+RECENT = 20
+
 log = logging.getLogger("claunch.daemon.loop_lag")
+
+_PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _where(filename: str) -> str:
+    """A frame's file, short: relative to the package's parent for our own
+    code, from ``site-packages/`` on for a dependency, else the base name."""
+    if filename.startswith(_PKG_ROOT):
+        return os.path.relpath(filename, os.path.dirname(_PKG_ROOT))
+    mark = "site-packages" + os.sep
+    if mark in filename:
+        return filename.split(mark, 1)[1]
+    return os.path.basename(filename)
+
+
+def frame_stack(frame, depth: int = STACK_DEPTH) -> Tuple[str, ...]:
+    """``file:line func`` for the ``depth`` innermost frames, innermost first."""
+    out: List[str] = []
+    while frame is not None and len(out) < depth:
+        code = frame.f_code
+        out.append(f"{_where(code.co_filename)}:{frame.f_lineno} {code.co_name}")
+        frame = frame.f_back
+    return tuple(out)
+
+
+class StallSampler:
+    """Read the loop thread's stack while the loop is stalled.
+
+    ``beat()`` is called on the loop at every wake-up; a background thread
+    compares the time since the last one with ``threshold``. Its reads never
+    run on the loop, so they are exactly as available during a stall as the
+    stall is long.
+    """
+
+    def __init__(
+        self,
+        *,
+        threshold: float,
+        interval: float,
+        sample_interval: float = SAMPLE_INTERVAL,
+        clock: Callable[[], float] = time.monotonic,
+        frames: Callable[[], Dict[int, object]] = sys._current_frames,
+    ) -> None:
+        self.threshold = threshold
+        #: The wake-up interval of the loop task; a beat is due this long
+        #: after the previous one, and only the overshoot counts as stall.
+        self.interval = interval
+        self.sample_interval = sample_interval
+        self._clock = clock
+        self._frames = frames
+        self._beat = clock()
+        self._loop_ident: Optional[int] = None
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._recent: Deque[dict] = collections.deque(maxlen=RECENT)
+
+    def beat(self) -> None:
+        self._beat = self._clock()
+
+    def start(self, loop_ident: int) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._loop_ident = loop_ident
+        self._beat = self._clock()
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="loop-stall-sampler", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.join(timeout=2.0)
+
+    def recent(self) -> List[dict]:
+        return list(self._recent)
+
+    def _late(self, beat: float) -> float:
+        return self._clock() - beat - self.interval
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.sample_interval):
+            beat = self._beat
+            if self._late(beat) < self.threshold * SAMPLE_FROM:
+                continue
+            self._sample_stall(beat)
+
+    def _sample_stall(self, beat: float) -> None:
+        counts: "collections.Counter[Tuple[str, ...]]" = collections.Counter()
+        samples = 0
+        while self._beat == beat and not self._stop.is_set():
+            if samples < MAX_SAMPLES:
+                frame = self._frames().get(self._loop_ident)
+                if frame is not None:
+                    counts[frame_stack(frame)] += 1
+                    samples += 1
+                del frame
+            self._stop.wait(self.sample_interval)
+        if self._stop.is_set() and self._beat == beat:
+            return
+        # The wake-up that ended the stall is the true end; reading the clock
+        # here is at most one sample_interval later.
+        stalled = self._beat - beat - self.interval
+        if stalled < self.threshold:
+            return  # sampled from half the threshold, ended short of it
+        self.report(stalled, samples, counts)
+
+    def report(
+        self,
+        stalled: float,
+        samples: int,
+        counts: "collections.Counter[Tuple[str, ...]]",
+    ) -> dict:
+        top = counts.most_common(TOP_STACKS)
+        entry = {
+            "at": time.strftime("%H:%M:%S"),
+            "stalled_s": round(stalled, 3),
+            "samples": samples,
+            "stacks": [{"count": n, "frames": list(st)} for st, n in top],
+        }
+        self._recent.append(entry)
+        lines = [
+            "event loop stall stacks: %.3fs, %d sample(s) of the loop thread, "
+            "%d distinct" % (stalled, samples, len(counts))
+        ]
+        for st, n in top:
+            share = 100.0 * n / samples if samples else 0.0
+            lines.append("  %d/%d (%.0f%%), innermost first:" % (n, samples, share))
+            lines.extend("    " + f for f in st)
+        log.warning("\n".join(lines))
+        return entry
 
 
 class LoopLag:
@@ -47,8 +216,16 @@ class LoopLag:
         window: float = WINDOW,
         clock: Callable[[], float] = time.monotonic,
         log_threshold: float = LOG_THRESHOLD,
+        sample_stalls: bool = True,
     ) -> None:
         self.log_threshold = log_threshold
+        #: Reads the loop thread's stack during a stall the log will report;
+        #: off with the log (threshold 0) or ``sample_stalls=False``.
+        self.sampler: Optional[StallSampler] = (
+            StallSampler(threshold=log_threshold, interval=interval)
+            if sample_stalls and log_threshold > 0
+            else None
+        )
         self.interval = interval
         self.window = window
         self._clock = clock
@@ -61,8 +238,12 @@ class LoopLag:
             self._task = asyncio.get_running_loop().create_task(
                 self._run(), name="loop-lag"
             )
+            if self.sampler is not None:
+                self.sampler.start(threading.get_ident())
 
     async def stop(self) -> None:
+        if self.sampler is not None:
+            self.sampler.stop()
         task, self._task = self._task, None
         if task is not None:
             task.cancel()
@@ -74,6 +255,8 @@ class LoopLag:
             due = self._clock() + self.interval
             await asyncio.sleep(self.interval)
             now = self._clock()
+            if self.sampler is not None:
+                self.sampler.beat()
             self.record(now, max(0.0, now - due))
 
     def record(self, now: float, late: float) -> None:
