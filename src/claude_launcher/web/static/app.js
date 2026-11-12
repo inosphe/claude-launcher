@@ -3183,13 +3183,25 @@ function renderSessionTabs() {
   const scrolled = bar.scrollLeft || 0;
   bar.replaceChildren();
   bar.classList.toggle("hidden", !names.length);
+  // names() puts the pinned group first; the rule between the two groups is
+  // drawn only when both have a tab (style.css shows it at desktop width).
+  let pinnedRun = false;
   for (const name of names) {
     const pinned = isSessionPinned(name);
+    if (pinned) pinnedRun = true;
+    else if (pinnedRun) {
+      pinnedRun = false;
+      const sep = document.createElement("span");
+      sep.className = "session-tabs-sep";
+      sep.setAttribute("role", "separator");
+      sep.setAttribute("aria-orientation", "vertical");
+      bar.append(sep);
+    }
     const rec = records.get(name);
     const elsewhere = sessionTabOtherProject(rec);
     const tab = document.createElement("span");
     tab.className = "session-tab" + (pinned ? " pinned" : "") + (name === active ? " active" : "")
-      + (elsewhere ? " other-project" : "");
+      + (elsewhere ? " other-project" : "") + (name === bar._revealed_tab ? " revealed" : "") + (name === bar._keyfocus_tab ? " keyfocus" : "");
     tab.dataset.name = name;
     const open = document.createElement("a");
     open.className = "session-tab-open";
@@ -3280,6 +3292,7 @@ function renderSessionTabs() {
   const revealKey = active && at >= 0 ? `${active}@${at}` : "";
   revealActiveSessionTab(bar, scrolled, revealKey !== bar._revealed);
   bar._revealed = revealKey;
+  wireSessionTabReveal(bar);
   if (focused) {
     const controls = [...bar.querySelectorAll("a, button, input")];
     const target = controls.find(el => el.dataset.name === focusName && el.dataset.action === focusAction)
@@ -3305,6 +3318,56 @@ function revealActiveSessionTab(bar, scrolled, reveal = true) {
   const box = bar.getBoundingClientRect(), r = tab.getBoundingClientRect();
   if (r.left < box.left) bar.scrollLeft -= box.left - r.left;
   else if (r.right > box.right) bar.scrollLeft += Math.min(r.right - box.right, r.left - box.left);
+}
+
+/* At desktop width a tab draws 📌 · 👁 · ✕ only while it is active, focused
+   or `.revealed` (style.css, claunch-8czp7.9). `.revealed` stands in for
+   :hover because the buttons widen the tab: a tab at the end of a row that
+   widens under the pointer can wrap to the next row, which takes it out from
+   under the pointer, which ends :hover, which narrows it back into the row —
+   it flickered between the two rows for as long as the pointer stayed. So
+   the revealed tab is the one the pointer last entered, and it stays revealed
+   until the pointer enters another tab or leaves the bar; a pointer left over
+   the empty end of a row keeps it. Within one row the widening needs no
+   guard: the tab the pointer leaves narrows by what the entered one widens,
+   so the entered tab still sits under the pointer.
+   `.keyfocus` stands in for :focus-within, for two reasons. A mouse press
+   leaves focus on the pressed button; if that kept its tab wide, the next
+   press on another tab would blur it, narrow it, and slide the button being
+   pressed out from under the pointer between pointerdown and pointerup, so
+   the click landed on the bar. And :has(:focus-visible) loses Tab: moving
+   from a tab's anchor to its 📌 blurs the anchor first, the buttons go back
+   to display: none, and focus falls to the body. So the class goes on when
+   focus arrives by keyboard (the target matches :focus-visible) and comes
+   off only when focus leaves that tab. Both names ride the bar so a rebuild
+   (renderSessionTabs) keeps the classes. Wired once per bar. */
+function wireSessionTabReveal(bar) {
+  if (bar._revealWired) return;
+  bar._revealWired = true;
+  const mark = (key, cls, name) => {
+    if ((bar[key] || null) === name) return;
+    bar[key] = name;
+    for (const tab of bar.querySelectorAll(".session-tab")) {
+      tab.classList.toggle(cls, !!name && tab.dataset.name === name);
+    }
+  };
+  const tabOf = (el) => el instanceof Element ? el.closest(".session-tab") : null;
+  bar.addEventListener("pointerover", (ev) => {
+    const tab = tabOf(ev.target);
+    if (tab && tab.dataset.name) mark("_revealed_tab", "revealed", tab.dataset.name);
+  });
+  bar.addEventListener("pointerleave", () => mark("_revealed_tab", "revealed", null));
+  bar.addEventListener("focusin", (ev) => {
+    const tab = tabOf(ev.target);
+    let keyed = false;
+    try { keyed = ev.target.matches(":focus-visible"); } catch {}
+    if (tab && tab.dataset.name && keyed) mark("_keyfocus_tab", "keyfocus", tab.dataset.name);
+    else if (!tab || tab.dataset.name !== bar._keyfocus_tab) mark("_keyfocus_tab", "keyfocus", null);
+  });
+  bar.addEventListener("focusout", (ev) => {
+    const from = tabOf(ev.target), to = tabOf(ev.relatedTarget);
+    if (!to || to !== from) mark("_keyfocus_tab", "keyfocus", null);
+  });
 }
 
 // Refit the terminal when tab wrapping or mobile rail visibility changes.

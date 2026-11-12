@@ -291,6 +291,11 @@ const server = http.createServer((req, res) => {
     // The bars move after the card is drawn, which is why the placement is
     // watched rather than computed once at show time: a narrower column
     // wraps the tabs while the card stays where it was put.
+    // At desktop width an inactive tab no longer carries 📌 · 👁 · ✕
+    // (claunch-8czp7.9), so six two-letter tabs fit one row at 850px; a
+    // minimum tab width stands in for the wider tabs a real bar has, and is
+    // taken off once the wrap has been measured.
+    const wide = await page.addStyleTag({ content: "#session-tabs > .session-tab { min-width: 150px; }" });
     await page.setViewportSize({ width: 850, height: 900 });
     for (const name of ["s2", "s3", "s4", "s5", "s6", "s7"]) await visit(name);
     m = await measure();
@@ -300,6 +305,7 @@ const server = http.createServer((req, res) => {
     m = await assertClear("wrapped tabs");
     assert(m.notices.top >= m.bars.find(b => b.sel === "#session-tabs").bottom,
       "the strip follows the tab bar down when it wraps");
+    await wide.evaluate((el) => el.remove());
 
     // --- a page with no header: the strip keeps its corner ----------------
     await page.setViewportSize({ width: 1440, height: 900 });

@@ -3196,6 +3196,34 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
      inactive tab would sit 4px shorter than the active one */
   #session-tabs > .session-tab > .session-tab-open { min-height: 28px; }
 }
+/* The rule between the pinned group and the recent tabs (renderSessionTabs
+   draws it only when both groups have a tab). Desktop width only: the phone
+   bar (claunch-8czp7.1) is one scrolling row and draws no rule. */
+.session-tabs-sep { display: none; }
+/* Desktop width (claunch-8czp7.9 — 17 tabs took two rows because every tab
+   carried 📌 · 👁 · ✕). The three buttons are drawn only on the tab that is
+   active, under the pointer (.revealed, set by app.js wireSessionTabReveal — not
+   :hover, see there), or holding keyboard focus (.keyfocus, set by the same
+   function — not :focus-within, see there); elsewhere they are
+   display: none and take no width. A pinned tab says so with a small 📌 mark
+   while its buttons are hidden, and is narrower — its name is cut shorter —
+   so the pinned group on the left stays compact. The compact block at
+   max-width: 820px keeps its own rule. */
+@media (min-width: 821px) {
+  #session-tabs > .session-tab:not(.active):not(.revealed):not(.keyfocus) > button { display: none; }
+  /* the buttons' min-height (28px) set the row's height; a tab without them
+     keeps the same height, so a row does not change height on hover */
+  #session-tabs > .session-tab > .session-tab-open { min-height: 28px; }
+  #session-tabs > .session-tab.pinned:not(.active):not(.revealed):not(.keyfocus) > .session-tab-open::after {
+    content: "📌" / ""; font-size: 9px; margin-left: -1px;
+  }
+  #session-tabs > .session-tab.pinned > .session-tab-open { gap: 4px; padding-inline: 6px 5px; }
+  #session-tabs > .session-tab.pinned .session-tab-name { max-width: 72px; }
+  #session-tabs > .session-tabs-sep {
+    display: block; flex: none; align-self: stretch; width: 1px; margin: 3px 4px;
+    background: #484f58;
+  }
+}
 #term-header {
   position: relative;
   /* The right padding reserves the lane #term-details floats in (absolute,
