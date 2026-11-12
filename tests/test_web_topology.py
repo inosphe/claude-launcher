@@ -474,6 +474,7 @@ CHECKS = [
         "wfrecent_check.js",
         "wheel_check.js",
         "transcript_check.js",
+        "chatmode_check.js",
         "sesslayout_check.js",
         "sessview_check.js",
         "sessfold_check.js",
