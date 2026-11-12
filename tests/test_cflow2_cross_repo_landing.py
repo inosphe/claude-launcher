@@ -20,11 +20,12 @@ run slot keyed to the gds6 tree, branch living in a claunch worktree):
 
 from __future__ import annotations
 
+import textwrap
 import types
 
 import pytest
 
-from claude_launcher.cflow2 import runtime
+from claude_launcher.cflow2 import frontend, runtime
 from claude_launcher.daemon import api
 
 AUTH = {"Authorization": "Bearer sekrit"}
@@ -164,3 +165,85 @@ def test_a_changed_answer_is_a_new_line():
     runtime._note_waiting(r, "w@1", NODE, frame, 1, "not yet: repository B")
     assert [e["output"] for e in r.events] == [
         "not yet: repository A", "not yet: repository B"]
+
+
+# ── the call site: a real run, a real probe answer, a real journal ──────────
+#
+# The three tests above pin ``_note_waiting`` in isolation. That is not the
+# defect's shape: the defect was that the *caller* -- the tick that runs a
+# probe -- never called it, so the journal of a run that polled for 15 hours
+# held nothing after ``waiting``. Deleting the call line from ``_tick_time``
+# left those three tests green. This test drives a compiled chart through
+# ``runtime.wait_tick`` and reads the run's own journal and status.
+
+T0 = 1_000_000.0
+
+WAIT_CHART = """
+cflow: 2
+name: silence
+nodes:
+  a: {prompt: A}
+body:
+  seq:
+    - wait: {probe: "check-it", poll: 10}
+    - a
+"""
+
+
+def _a_waiting_run(tmp_path, monkeypatch):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    monkeypatch.delenv("CLAUNCH_SCRATCH", raising=False)
+    chart = frontend.compile_text(WAIT_CHART)
+    cwd = str(tmp_path)
+    st = runtime.start(chart, cwd=cwd, scope="t", now=T0)
+    assert st["waits"] and st["waits"][0]["kind"] == "wait"
+    return cwd
+
+
+def _tick(cwd, at, answers, calls):
+    def runner(probe, _cwd):
+        calls.append(probe)
+        return answers.pop(0)
+
+    return runtime.wait_tick(at, runner, cwd=cwd, scope="t")
+
+
+def _probe_waiting(cwd):
+    return [e for e in runtime.journal(cwd=cwd, scope="t")
+            if e["event"] == "probe_waiting"]
+
+
+def test_a_run_whose_probe_answers_not_yet_journals_the_poll(tmp_path, monkeypatch):
+    """gds6-4f38: the landed-wait polled 122 times over 15 hours and the
+    journal held nothing. The same chart, ticked with an exit-1 probe, must
+    now leave the answer in the journal and in the status the dashboard
+    reads -- measured through the tick, not through the helper."""
+    cwd = _a_waiting_run(tmp_path, monkeypatch)
+    calls = []
+    st = _tick(cwd, T0 + 1,
+               [(1, "not yet: origin/master does not contain 0b27d7f8e")], calls)
+
+    assert calls == ["check-it"]
+    lines = _probe_waiting(cwd)
+    assert len(lines) == 1, lines
+    assert lines[0]["exit"] == 1 and lines[0]["polls"] == 1
+    assert "does not contain" in lines[0]["output"]
+    # the same answer, without opening the journal
+    assert st["waits"][0]["last_output"] == \
+        "not yet: origin/master does not contain 0b27d7f8e"
+
+
+def test_the_tick_journals_a_change_and_keeps_a_repeat_quiet(tmp_path, monkeypatch):
+    """The caller passes the same isolation rule the helper holds: one line
+    per answer change, and a repeat within the heartbeat window is silent."""
+    cwd = _a_waiting_run(tmp_path, monkeypatch)
+    calls = []
+    first = "not yet: repository A"
+    _tick(cwd, T0 + 1, [(1, first)], calls)
+    _tick(cwd, T0 + 12, [(1, first)], calls)          # same answer, polls=2
+    st = _tick(cwd, T0 + 23, [(1, "not yet: repository B")], calls)
+
+    assert calls == ["check-it", "check-it", "check-it"]
+    assert [e["output"] for e in _probe_waiting(cwd)] == [
+        first, "not yet: repository B"]
+    assert st["waits"][0]["last_output"] == "not yet: repository B"
