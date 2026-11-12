@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="static/observer.css">
 <link rel="stylesheet" href="static/operator_fab.css">
 <link rel="stylesheet" href="static/chat.css">
+<link rel="stylesheet" href="static/chat-mode.css">
 <!-- After the sheets: it rewrites their colours for the light theme before
      the first paint (theme.js). -->
 <script src="static/theme.js"></script>
@@ -775,6 +776,12 @@
            lit while one waits on you. -->
       <button id="term-planbtn" class="term-btn split-btn" type="button" aria-pressed="false"
               title="this session's plan and the decisions it waits on">☰ plan</button>
+      <!-- Chat mode (chat-mode.js, SPLIT_PANES.chat, claunch-w4264): the
+           session's conversation as chat beside its terminal, read off the
+           agent's own stream through its provider strategy
+           (daemon/chat_stream.py); a message typed there goes to the session. -->
+      <button id="term-chatbtn" class="term-btn split-btn" type="button" aria-pressed="false"
+              title="this session's conversation as chat beside the terminal">💬 chat</button>
       <!-- The sub procedures this session's v2 run can call (subprocs.js,
            SPLIT_PANES.subprocs, claunch-8t5r0.4/.5): every one listed, the
            ones that cannot run now disabled with the reason on hover, and
@@ -1782,6 +1789,11 @@
         <legend class="sr-only">Transcript format</legend>
         <label><input type="radio" name="log-format" value="raw" checked><span>Raw text</span></label>
         <label><input type="radio" name="log-format" value="markdown"><span>Markdown</span></label>
+        <!-- The filter (claunch-w4264): show or hide thinking and tool
+             traffic. Same rule as the chat pane's (ChatFilter in
+             chat-mode.js); remembered per browser (applyTranscriptFilter). -->
+        <label class="log-filter" title="show the assistant's thinking blocks"><input type="checkbox" id="log-show-thinking" checked><span>thinking</span></label>
+        <label class="log-filter" title="show tool calls and their results"><input type="checkbox" id="log-show-tools" checked><span>tool calls</span></label>
         <!-- What the minimap's colours stand for, in the same colours. -->
         <span id="log-legend" aria-hidden="true">
           <span class="log-key" data-kind="user">user</span>
@@ -2071,6 +2083,7 @@
 <script src="static/glossary-composer.js"></script>
 <script src="static/operator_fab.js"></script>
 <script src="static/chat.js"></script>
+<script src="static/chat-mode.js"></script>
 <script src="static/session-tabs.js"></script>
 <script src="static/session-grid.js"></script>
 <script src="static/profile-usage.js"></script>

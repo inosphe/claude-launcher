@@ -26588,7 +26588,7 @@ const SESSION_WIN = "session";
    three modes, so they are one kind too. */
 const FLOAT_PANE_KINDS = [
   "run", "sims", "category", "chart", "packs", "subprocs", "cli",
-  "vm", "wrapup", "plan", "threads", "qa", "both",
+  "vm", "wrapup", "plan", "chat", "threads", "qa", "both",
 ];
 
 /* The Details panel's sub-tabs: `all` draws every section in one column,
@@ -26698,6 +26698,14 @@ const SPLIT_PANES = {
     on: "close the plan pane — the terminal takes the column back",
     off: "this session's plan — pick its branches, check its items by hand, and see whether it may close",
   },
+  // Chat mode (chat-mode.js, daemon/chat_stream.py, claunch-w4264): the
+  // conversation as chat, read off the agent's stream by its provider
+  // strategy; a message typed there is delivered to the session.
+  chat: {
+    btn: "term-chatbtn", title: "💬 chat",
+    on: "close the chat pane — the terminal takes the column back",
+    off: "this session's conversation as chat beside the terminal — filter thinking and tool calls, and send a message",
+  },
   // The sub procedures this session's v2 run could call (subprocs.js,
   // docs/cflow-v2.md 2.12.3, claunch-8t5r0.4/.5): every one listed, the ones
   // that cannot run now greyed out with the reason, a call made here as the
@@ -26728,7 +26736,7 @@ function sessLayoutFor(name) {
     const b = { w: pxLen(v.w), h: pxLen(v.h), right: pxLen(v.right), bottom: pxLen(v.bottom) };
     return b.w == null && b.h == null && b.right == null && b.bottom == null ? null : b;
   };
-  const pane = ["sims", "category", "chart", "packs", "subprocs", "cli", "vm", "wrapup", "plan", "qa", "threads", "both"].includes(raw.pane)
+  const pane = ["sims", "category", "chart", "packs", "subprocs", "cli", "vm", "wrapup", "plan", "chat", "qa", "threads", "both"].includes(raw.pane)
     ? raw.pane : "run";
   const rawFloats = raw.floats && typeof raw.floats === "object" && !Array.isArray(raw.floats)
     ? raw.floats : null;
@@ -27900,6 +27908,32 @@ document.querySelectorAll('input[name="log-format"]').forEach((input) =>
   }));
 setTranscriptFormat(transcriptFormat, false);
 
+/* The HTML view's filter (claunch-w4264): show or hide thinking and tool
+   traffic, by the same rule as the chat pane (ChatFilter, chat-mode.js).
+   Hiding is a class on the pane and CSS (chat-mode.css), so a switch needs
+   no redraw and no refetch; the records stay in the page, find-in-page
+   aside. Remembered per browser, apart from the chat pane's choice. */
+let transcriptFilter = globalThis.ChatFilter ? globalThis.ChatFilter.load("html") : { thinking: true, tools: true };
+
+function applyTranscriptFilter(next, remember = true) {
+  if (next) transcriptFilter = { ...transcriptFilter, ...next };
+  if (remember) globalThis.ChatFilter?.save("html", transcriptFilter);
+  const think = $("log-show-thinking"), tools = $("log-show-tools");
+  if (think) think.checked = transcriptFilter.thinking !== false;
+  if (tools) tools.checked = transcriptFilter.tools !== false;
+  const pane = $("term-log-pane");
+  if (!pane) return;
+  pane.classList.toggle("log-hide-thinking", transcriptFilter.thinking === false);
+  pane.classList.toggle("log-hide-tools", transcriptFilter.tools === false);
+  // Hidden blocks have no height; the timeline's marks follow.
+  scheduleTranscriptMinimap();
+}
+$("log-show-thinking")?.addEventListener("change", (ev) =>
+  applyTranscriptFilter({ thinking: ev.target.checked }));
+$("log-show-tools")?.addEventListener("change", (ev) =>
+  applyTranscriptFilter({ tools: ev.target.checked }));
+applyTranscriptFilter(null, false);
+
 /* Whether the HTML view shows its line block header (#log-format: the
    format radios and the timeline legend). Remembered per browser; only the
    HTML view under the session header honours it, since the button that
@@ -28401,11 +28435,16 @@ function transcriptMinimapSegments(pane) {
   const total = pane ? pane.scrollHeight : 0;
   if (!total) return [];
   const out = [];
+  // A kind the filter hides has no mark (applyTranscriptFilter).
+  const hideThink = pane.classList.contains("log-hide-thinking");
+  const hideTools = pane.classList.contains("log-hide-tools");
+  const filtered = (kind) => (hideThink && kind === "thinking")
+    || (hideTools && (kind === "tool" || kind === "result" || kind === "error"));
   for (const rec of pane.children) {
     if (!rec.classList.contains("log-rec")) continue;
     for (const node of rec.children) {
       const kind = node.dataset && node.dataset.kind;
-      if (!kind) continue;
+      if (!kind || filtered(kind)) continue;
       const top = rec.offsetTop + node.offsetTop;
       const height = node.offsetHeight || 0;
       const prev = out[out.length - 1];
@@ -28512,6 +28551,10 @@ function renderTranscriptRecord(r) {
   const box = el("div", `log-rec log-${asst ? "asst" : "user"}`);
   box.dataset.seq = String(r.seq);
   box.transcriptRecord = r;   // so a format switch can redraw without a refetch
+  // What the record holds besides prose, so the filter can hide a record
+  // whose every block it hides (applyTranscriptFilter, chat-mode.css).
+  const only = globalThis.ChatFilter?.onlyOf((r.blocks || []).map((b) => b.type)) || "";
+  if (only) box.dataset.only = only;
   const head = el("div", "log-head");
   head.appendChild(el("span", "log-role", asst ? "assistant" : r.role));
   if (r.ts) {
@@ -29855,7 +29898,7 @@ const MOBILE_HEADER_LIT = ["has-news", "has-resource"];
 const MOBILE_HEADER_PANE_BUTTONS = new Set([
   "term-splitbtn", "term-simsbtn", "term-categorybtn", "term-clibtn",
   "term-wrapupbtn", "term-planbtn", "term-subprocbtn", "term-vmbtn",
-  "term-qabtn", "term-threadsbtn", "term-rebrief",
+  "term-qabtn", "term-threadsbtn", "term-rebrief", "term-chatbtn",
 ]);
 const MOBILE_HEADER_NO_TARGET = new Set(["term-goto"]);
 const phonePaneOverlay = () => globalThis.PHONE_PANE_OVERLAY === true;
@@ -30413,6 +30456,8 @@ function openSplit(name, kind = "run", opts) {
   // And the session's plan (plan-pane.js); a decision there relights ☰ plan
   // at once.
   if (kind === "plan") { globalThis.PlanPane?.mount(body, name, { onChange: () => refreshPlanRail() }); return rec; }
+  // And chat mode (chat-mode.js): its own poll of /api/sessions/<name>/chat.
+  if (kind === "chat") { globalThis.ChatMode?.mount(body, name); return rec; }
   // And the session's conversation (talk-pane.js): its threads, its
   // questions, or both. A save or a send moves the header's lights at once
   // rather than at the next dashboard poll; a tab press is written down as
@@ -30501,6 +30546,7 @@ function closeSplitKind(kind) {
   if (kind === "vm") globalThis.VmSessionPane?.unmount();
   if (kind === "wrapup") globalThis.WrapupPane?.unmount();
   if (kind === "plan") globalThis.PlanPane?.unmount();
+  if (kind === "chat") globalThis.ChatMode?.unmount();
   if (isTalkPane(kind)) globalThis.TalkPane?.unmount();
   if (rec.durable) { rec.durable.unmount(); rec.durable = null; }
   if (globalThis.SplitFrame) globalThis.SplitFrame.unmount(rec.host);
@@ -30599,6 +30645,7 @@ $("term-clibtn").addEventListener("click", () => toggleSplitPane("cli"));
 $("term-vmbtn").addEventListener("click", () => toggleSplitPane("vm"));
 $("term-wrapupbtn").addEventListener("click", () => toggleSplitPane("wrapup"));
 $("term-planbtn").addEventListener("click", () => toggleSplitPane("plan"));
+$("term-chatbtn").addEventListener("click", () => toggleSplitPane("chat"));
 $("term-qabtn").addEventListener("click", () => toggleSplitPane("qa"));
 $("term-threadsbtn").addEventListener("click", () => toggleSplitPane("threads"));
 

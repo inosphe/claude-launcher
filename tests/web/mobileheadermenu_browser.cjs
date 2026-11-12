@@ -8,7 +8,7 @@
      menu, except the ones that already have a mirror on the bar or in the
      menu, and those mirrors exist;
    - a control the header hides is not in the menu, nor is ⇱ card (no rail
-     on a phone); the eleven split-pane buttons are in it only while
+     on a phone); the twelve split-pane buttons are in it only while
      PHONE_PANE_OVERLAY (claunch-8czp7.7) says the phone can show the pane;
    - each menu item's press reaches the header control it stands for (the
      desktop's handler), and the press closes the menu;
@@ -197,10 +197,10 @@ const menuItems = (page) => page.evaluate(() =>
       assert.equal(await page.locator("#m-more-menu").isVisible(), false, `${src}: a pick closes the menu`);
     }
 
-    // Without the overlay flag the eleven pane buttons are left out and the
+    // Without the overlay flag the twelve pane buttons are left out and the
     // rest stay.
     const panes = await page.evaluate(() => [...MOBILE_HEADER_PANE_BUTTONS]);
-    assert.equal(panes.length, 11);
+    assert.equal(panes.length, 12);
     for (const id of panes) assert.ok(srcs.has(id), `with the flag: ${id} is in`);
     await page.evaluate(() => { delete globalThis.PHONE_PANE_OVERLAY; });
     await more.click();

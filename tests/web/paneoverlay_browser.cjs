@@ -7,7 +7,7 @@
 
    - globalThis.PHONE_PANE_OVERLAY is true (the contract the phone header's
      ⋯ menu reads, claunch-8czp7.2 CONTRACT comment);
-   - at 390px each of the eleven pane buttons opens its pane in #term-wf,
+   - at 390px each of the twelve pane buttons opens its pane in #term-wf,
      laid over the terminal's own box, and the pane closes again by the same
      button, by the frame's ×, and by the browser's Back — rotating through
      the three;
@@ -61,7 +61,7 @@ const PANES = [
   ["term-splitbtn", "run"], ["term-simsbtn", "sims"], ["term-categorybtn", "category"],
   ["term-clibtn", "cli"], ["term-wrapupbtn", "wrapup"], ["term-planbtn", "plan"],
   ["term-subprocbtn", "subprocs"], ["term-vmbtn", "vm"], ["term-qabtn", "qa"],
-  ["term-threadsbtn", "threads"], ["term-rebrief", "packs"],
+  ["term-threadsbtn", "threads"], ["term-rebrief", "packs"], ["term-chatbtn", "chat"],
 ];
 const CLOSERS = ["button", "x", "back"];
 

@@ -98,6 +98,7 @@ from . import sessionstats, statsboard, statscompare, statsworker
 from . import tokenusage
 from . import exited_rows
 from . import transcript_view
+from . import chat_stream
 from . import window as window_mod
 from .. import cli_beads
 from ..cli_beads import BeadsError
@@ -1620,6 +1621,7 @@ def build_app(
     r.add_get("/api/sessions/{name}/transcript", h_session_transcript)
     r.add_get("/api/sessions/{name}/transcript/info", h_session_transcript_info)
     r.add_get("/api/sessions/{name}/transcript/search", h_session_transcript_search)
+    r.add_get("/api/sessions/{name}/chat", h_session_chat)
     r.add_get("/api/sessions/{name}/wait", h_session_wait)
     r.add_post("/api/sessions/{name}/resize", h_session_resize)
     r.add_get("/api/sessions/{name}/ws", ws_mod.terminal_ws)
@@ -18253,6 +18255,33 @@ async def h_session_transcript(request: web.Request) -> web.Response:
         limit=limit,
     )
     return json_response(page)
+
+
+async def h_session_chat(request: web.Request) -> web.Response:
+    """The tail of the session's conversation as chat messages -- the chat
+    pane beside the terminal (web/static/chat-mode.js).
+
+    The same transcript the HTML view pages, interpreted by the session's
+    provider strategy and assembled into turns
+    (:mod:`~claude_launcher.daemon.chat_stream`). ``limit`` is records read
+    from the end; ``known_total`` lets a poll learn that nothing was written
+    without reading anything. A harness with no strategy yet answers
+    ``supported: false`` rather than an error, so the pane can say so.
+    """
+    session = _session(request)
+    try:
+        limit = int(request.query.get("limit", chat_stream.RECORDS_DEFAULT))
+    except ValueError:
+        return json_error(400, "'limit' must be an integer")
+    known_raw = request.query.get("known_total")
+    try:
+        known = int(known_raw) if known_raw not in (None, "") else None
+    except ValueError:
+        return json_error(400, "'known_total' must be an integer")
+    doc = await asyncio.to_thread(
+        chat_stream.chat, session.sdef.name, session.sdef,
+        limit=limit, known_total=known)
+    return json_response(doc)
 
 
 async def h_session_transcript_info(request: web.Request) -> web.Response:

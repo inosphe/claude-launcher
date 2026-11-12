@@ -1,0 +1,61 @@
+/* Chat mode pane (chat-mode.js, SPLIT_PANES.chat, claunch-w4264). */
+.chatm-host {
+  --chatm-border: #303843; --chatm-muted: #8b93a1; --chatm-user: #1d2b3d;
+  --chatm-asst: #1b2028; --chatm-tool: #c99a3b; --chatm-err: #d05a5a; --chatm-pre: #12161c;
+  height: 100%; box-sizing: border-box;
+}
+html[data-theme="light"] .chatm-host {
+  --chatm-border: #d0d7de; --chatm-muted: #57606a; --chatm-user: #ddeafa;
+  --chatm-asst: #f3f5f8; --chatm-tool: #9a6b12; --chatm-err: #b42318; --chatm-pre: #f6f8fa;
+}
+.chatm-pane { display: flex; flex-direction: column; height: 100%; font-size: 13px; line-height: 1.5; }
+.chatm-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+  padding: 6px 12px; border-bottom: 1px solid var(--chatm-border);
+}
+.chatm-filter { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer; }
+.chatm-status { flex: 1 1 auto; color: var(--chatm-muted); font-size: 12px; text-align: right; }
+.chatm-status.chatm-error { color: var(--chatm-err); }
+.chatm-list { flex: 1 1 auto; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
+.chatm-empty { color: var(--chatm-muted); }
+.chatm-msg {
+  max-width: 92%; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--chatm-border);
+  overflow-wrap: anywhere;
+}
+.chatm-user { align-self: flex-end; background: var(--chatm-user); }
+.chatm-asst { align-self: flex-start; background: var(--chatm-asst); }
+.chatm-side { border-style: dashed; }
+.chatm-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 2px; }
+.chatm-role { font-weight: 600; font-size: 12px; }
+.chatm-ts { color: var(--chatm-muted); font-size: 11px; }
+.chatm-text { white-space: pre-wrap; }
+.chatm-md { overflow-wrap: anywhere; }
+.chatm-md .md-pre { white-space: pre-wrap; }
+.chatm-think, .chatm-tool { margin: 4px 0; }
+.chatm-think > summary, .chatm-tool > summary { cursor: pointer; color: var(--chatm-muted); font-size: 12px; }
+.chatm-think > .chatm-text { color: var(--chatm-muted); padding-left: 10px; border-left: 2px solid var(--chatm-border); }
+.chatm-tool > summary { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.chatm-tool-name { color: var(--chatm-tool); font-weight: 600; flex: 0 0 auto; }
+.chatm-tool-arg { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; }
+.chatm-tool-state { flex: 0 0 auto; font-size: 11px; }
+.chatm-tool-error .chatm-tool-state { color: var(--chatm-err); }
+.chatm-kind { font-size: 11px; color: var(--chatm-muted); margin-top: 4px; }
+.chatm-pre {
+  margin: 2px 0; padding: 6px 8px; background: var(--chatm-pre); border-radius: 4px;
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; font-size: 12px;
+}
+.chatm-compose { display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--chatm-border); }
+.chatm-input { flex: 1 1 auto; resize: vertical; min-height: 36px; font: inherit; }
+.chatm-send { align-self: flex-end; }
+
+/* The HTML view's filter checkboxes (#log-format .log-filter, app.js
+   applyTranscriptFilter): a hidden group's blocks are not drawn, and a record
+   holding nothing else (data-only, ChatFilter.onlyOf) goes with them. */
+.log-filter { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer; }
+#term-log-pane.log-hide-thinking [data-kind="thinking"],
+#term-log-pane.log-hide-tools [data-kind="tool"],
+#term-log-pane.log-hide-tools [data-kind="result"],
+#term-log-pane.log-hide-tools [data-kind="error"],
+#term-log-pane.log-hide-thinking .log-rec[data-only="thinking"],
+#term-log-pane.log-hide-tools .log-rec[data-only="tools"],
+#term-log-pane.log-hide-thinking.log-hide-tools .log-rec[data-only="quiet"] { display: none; }
