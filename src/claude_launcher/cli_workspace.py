@@ -15,6 +15,20 @@ from . import workspaces
 
 
 def _cmd_add(args: argparse.Namespace) -> int:
+    # Registering a directory is vouching for it, which is the person's call.
+    # The same table the spec import and the fleet launch consult
+    # (``permissions.workspace.register``) decides whether a managed session
+    # may do it on its own. A person's own shell (no ``CLAUNCH_SESSION``) is
+    # always allowed.
+    from . import permissions
+    from .daemon import actors
+    declared = actors.env_header()
+    actor = (actors.parse_header(declared) if declared
+             else {"kind": actors.USER, "via": actors.VIA_CLI})
+    allowed, why = permissions.allows("workspace.register", actor)
+    if not allowed:
+        print(f"error: {why}", file=sys.stderr)
+        return 1
     before = {w.name for w in workspaces.list_all()}
     ws = workspaces.add(args.path or os.getcwd(), name=args.name)
     verb = "added" if ws.name not in before else "workspace"

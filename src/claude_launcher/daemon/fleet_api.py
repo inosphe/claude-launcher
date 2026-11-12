@@ -16,8 +16,12 @@ and what each group's ``tier`` resolves to today (``model_tiers``).
 Launch is a person's action. Its children are created with the profile and
 model the person picked for each member (:func:`api.spawn_child_as_person`),
 which the spawn policy refuses an agent unless ``spawn.allow_profile`` is
-set. So the route refuses an agent caller outright: an agent that wants a
-fleet writes a work spec and asks the person to import it.
+set. So the route asks the ``permissions`` table (``fleet.launch``), whose
+default refuses an agent: an agent that wants a fleet writes a work spec and
+asks the person to import it. The other entry points of the same kind —
+``spec.import``, ``spec.plan``, ``workspace.register`` — are decided in the
+same table (:mod:`claude_launcher.permissions`), so one axis is not answered
+in two places.
 """
 from __future__ import annotations
 
@@ -27,7 +31,7 @@ from typing import Callable, Optional
 import yaml
 from aiohttp import web
 
-from .. import fleet, workspec, workspec_import
+from .. import fleet, permissions, workspec, workspec_import
 from . import actors
 
 
@@ -240,10 +244,13 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
 
     async def launch(request):
         actor = actors.from_request(request)
-        if actor.get("kind") == actors.AGENT:
-            return fail(403, "a fleet launch is a person's: it creates children on "
-                             "the profiles the person picked. Write a work spec and "
-                             "ask the user to import it")
+        allowed, why = permissions.allows("fleet.launch", actor)
+        if not allowed:
+            return fail(403, why + ". A fleet launch creates children on the "
+                                 "profiles the person picked; write a work "
+                                 "spec and ask the user to import it",
+                        permission_error=True,
+                        permission_action="fleet.launch")
         body = await body_of(request)
         _doc, out, bad = expanded(request, body)
         if bad:

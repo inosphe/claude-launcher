@@ -74,11 +74,16 @@ WORK_CONTRACT_KEYS = (
 MAX_DEPTH = 3
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 _KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+#: A beads id as br mints them: a project prefix, a dash, a short base36
+#: suffix, and optionally dotted children (``gds6-sdf2.1``, ``claunch-7r1qr``).
+#: Deliberately tighter than "any string": a typo'd id must fail here, where
+#: the error names the key, rather than at the board write.
+_BEAD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 _TOP = {
-    "spec", "name", "title", "source", "workspace", "project", "mesh", "leader",
-    "roles", "subroles", "agents", "references", "contracts", "issues",
-    "decisions", "human_steps",
+    "spec", "name", "title", "source", "workspace", "workspace_path",
+    "project", "mesh", "leader", "roles", "subroles", "agents", "references",
+    "contracts", "issues", "decisions", "human_steps",
 }
 _AGENT = {
     "id", "kind", "parent", "handle", "role", "subroles", "workflow",
@@ -89,6 +94,12 @@ _ISSUE = {
     "key", "type", "title", "priority", "parent", "goal", "scope",
     "done_when", "blocked_by", "assignee", "review", "labels", "refs",
     "contracts", "contract", "rule_ids", "changes", "size",
+    # ``beads``: adopt an existing issue instead of creating one — an id,
+    # not a list, because one spec key stands for one board issue.
+    "beads",
+    # ``todos``: structure the import hands the session — plain strings,
+    # with no ``prev``/``status`` sub-structure.
+    "todos",
 }
 
 
@@ -169,7 +180,8 @@ _TOP_LISTS = ("agents", "references", "contracts", "issues", "decisions",
 _STR_LISTS = {
     "agents": ("subroles", "connect"),
     "contracts": ("parties", "refs"),
-    "issues": ("blocked_by", "refs", "contracts", "labels", "rule_ids"),
+    "issues": ("blocked_by", "refs", "contracts", "labels", "rule_ids",
+               "todos"),
     "decisions": ("gates",),
 }
 #: Scalar fields the validator compares, hashes or formats. A list or mapping
@@ -177,7 +189,7 @@ _STR_LISTS = {
 #: TypeError; it is reported here instead. ``priority`` alone is an integer
 #: (bool excluded -- ``True`` is an int to Python, not a priority).
 _STR_TOP = {"name": "name", "title": "title", "workspace": "workspace",
-            "project": "project"}
+            "project": "project", "workspace_path": "workspace_path"}
 _STR_NESTED = {
     "mesh": ("mode", "name"),
     "leader": ("mode",),
@@ -190,7 +202,7 @@ _STR_ITEMS = {
     "references": ("id", "kind", "file", "url", "text", "issue"),
     "contracts": ("id", "kind", "title", "text"),
     "issues": ("key", "type", "title", "parent", "assignee", "review",
-               "goal", "size"),
+               "goal", "size", "beads"),
     "decisions": ("key", "question", "owner", "recommended"),
 }
 
@@ -280,6 +292,53 @@ def _shape(doc: dict) -> List[str]:
     return errs
 
 
+def _workspace_path_mismatch(doc: dict) -> Optional[str]:
+    """The error line for a ``workspace_path`` that contradicts the registry,
+    or None when the two agree or there is nothing to compare.
+
+    Two branches, and they are deliberately different (claunch-e6iew §1):
+
+    * **The name is registered** — the registry is the record, so the spec's
+      ``workspace_path`` must agree with it. A different directory is a
+      contradiction: one of the two is a mistake, and importing would write a
+      board into whichever the code happened to prefer.
+    * **The name is not registered** — there is nothing to compare against.
+      ``workspace_path`` is then only a *candidate* for the approval card
+      (§4), and the server checks the directory itself at that point; a spec
+      must not fail validation merely for naming a directory this machine has
+      not been told about yet. Reading it as "unregistered means invalid"
+      would refuse every first import from another machine.
+
+    A spec with no ``workspace_path`` never fails on this axis: there is no
+    claim to check, and §4 falls back to the name.
+    """
+    raw = doc.get("workspace_path")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    name = str(doc.get("workspace") or "").strip()
+    if not name:
+        # A path with no name says where, not what: the import has no
+        # workspace to write under, and board_dir() refuses on its own.
+        return None
+    from . import workspaces
+    try:
+        found = workspaces.get(name)
+    except Exception:  # an unreadable registry is "not registered"
+        found = None
+    if found is None:
+        return None
+    from pathlib import Path
+    try:
+        claimed = workspaces.normalize_path(raw)
+    except workspaces.WorkspaceError:
+        return f"workspace_path: unusable path {raw!r}"
+    if not workspaces._same_path(found.path, claimed):
+        return (f"workspace_path: the spec says {claimed}, but workspace "
+                f"{name!r} is registered at {found.path} — the registry is "
+                "the record; drop workspace_path or fix it")
+    return None
+
+
 def validate(doc: dict) -> List[str]:
     """Every problem in ``doc``; an empty list means it can be planned."""
     if not isinstance(doc, dict):
@@ -292,6 +351,9 @@ def validate(doc: dict) -> List[str]:
         errs.append(f"spec: version must be {SPEC_VERSION}")
     if not _SLUG.match(str(doc.get("name") or "")):
         errs.append("name: lowercase slug [a-z0-9-] required")
+    mismatch = _workspace_path_mismatch(doc)
+    if mismatch:
+        errs.append(mismatch)
 
     mesh = doc.get("mesh") or {}
     if mesh.get("mode", "new") not in MESH_MODES:
@@ -449,6 +511,20 @@ def validate(doc: dict) -> List[str]:
             errs.append(f"{where}.type: one of {', '.join(ISSUE_TYPES)}")
         if not str(it.get("title") or "").strip():
             errs.append(f"{where}.title: required")
+        bead = it.get("beads")
+        if bead is not None:
+            # One id, not a list: a spec key stands for one board issue, and
+            # a list would leave the importer guessing which one it adopts.
+            if not isinstance(bead, str):
+                errs.append(f"{where}.beads: one beads id (a string), not "
+                            f"{type(bead).__name__}")
+            elif not _BEAD_ID.match(bead):
+                errs.append(f"{where}.beads: not a beads id: {bead!r}")
+        todos = it.get("todos")
+        if todos is not None and not (
+            isinstance(todos, list) and all(isinstance(t, str) for t in todos)
+        ):
+            errs.append(f"{where}.todos: must be a list of strings")
         prio = it.get("priority", 2)
         if not isinstance(prio, int) or not 0 <= prio <= 4:
             errs.append(f"{where}.priority: integer 0-4")
@@ -871,6 +947,18 @@ def plan(doc: dict, leader_choice: str = "") -> List[dict]:
     issues = _list(doc, "issues")
     epics_first = sorted(issues, key=lambda i: i.get("type") != "epic")
     for it in epics_first:
+        if it.get("beads"):
+            # An issue the spec adopts: one `beads: <id>` tag says "this
+            # already exists on the board", so the plan carries the id and
+            # none of the creation fields — an executor that read
+            # `external_ref` off this action would stamp a ref onto an issue
+            # whose owner minted its own (claunch-e6iew §5; br keeps refs
+            # unique per issue, claunch-7r1qr.1).
+            acts.append({"do": "issue", "key": it["key"],
+                         "type": it.get("type", "task"),
+                         "beads": str(it["beads"]),
+                         "parent": it.get("parent")})
+            continue
         acts.append({
             "do": "issue", "key": it["key"], "type": it.get("type", "task"),
             "priority": it.get("priority", 2), "parent": it.get("parent"),
@@ -879,6 +967,10 @@ def plan(doc: dict, leader_choice: str = "") -> List[dict]:
                        *(["human"] if it.get("assignee") == "human" else [])],
         })
     for it in issues:
+        if it.get("beads"):
+            # Deps on an adopted issue are its owner's, like everything else
+            # about it: the import writes the assignee and stops.
+            continue
         for b in it.get("blocked_by") or []:
             acts.append({"do": "dep", "issue": it["key"], "blocked_by": b})
     for d in _list(doc, "decisions"):

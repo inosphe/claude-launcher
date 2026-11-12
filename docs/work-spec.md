@@ -54,6 +54,7 @@ name: <slug>            # 메시 이름·외부 참조의 접두사
 title: <한 줄>
 source: {...}           # 출처 기록(generator, workspace, frame, scan, origin_board) — 동작에 영향 없음
 workspace: <이름>       # 세션 cwd·보드가 있는 등록 워크스페이스
+workspace_path: <경로>  # workspace 가 미등록일 때만 쓰이는 후보 경로 (아래 「workspace_path」)
 project: <이름>         # 최상위 세션(own 리더, parent: none 에이전트)의 프로젝트
 mesh: {mode, name}
 leader: {mode, own, shared}
@@ -71,6 +72,24 @@ human_steps: [...]
 값의 형태(매핑이어야 할 자리, 문자열 목록이어야 할 자리)는 다른 검사보다 먼저 확인되고,
 틀리면 그 오류만 돌려준다. 생성기가 만든 입력에 형식 오류가 있어도 검증기는 예외로 끝나지
 않고 오류 목록을 돌려준다.
+
+### workspace_path
+
+`workspace:` 이름이 이 머신에 **등록돼 있는지**에 따라 두 갈래로 다르게 판정한다.
+이 구분은 claunch-e6iew 1절의 결정이며, 두 번째 갈래를 「미등록이면 검증 실패」로 잘못
+읽지 않도록 시험(`tests/test_workspec_workspace_path.py`)으로 고정한다.
+
+| `workspace:` | 판정 |
+|---|---|
+| 등록된 이름 | 등록된 경로와 `workspace_path` 를 비교해 **다르면 검증 실패**. 등록 기록이 정본이다. 오류 줄에 두 경로가 함께 나온다 |
+| 등록되지 않은 이름 | 비교할 대상이 없다. `workspace_path` 는 **허가 카드에 보여 줄 후보일 뿐**이고, 검증은 통과한다. 존재·보드 유무는 서버가 6절 4항으로 직접 확인한다 |
+| `workspace_path` 없음 | 이 축에서는 실패하지 않는다. 후보는 `workspace:` 이름이 가리키는 디렉터리로 잡힌다 |
+
+**서버는 YAML 을 믿지 않는다.** `workspace_path` 는 명세를 쓴 쪽이 넣은 값이고, 명세는
+다른 곳에서 온 문서다(gds6 가 export 한다). 그래서 「그 안에 보드가 있다」는 판정은 YAML
+이 그렇게 적었는지가 아니라 **서버가 그 디렉터리를 직접 열어 본 결과**다
+(`daemon/workspace_gate.check_candidate`: 디렉터리 존재 + `.beads/` 아래 `beads.db` 또는
+`issues.jsonl`). 보드가 없으면 허가 카드를 띄우지 않는다.
 
 ## 3. 블록별 의미
 
@@ -170,6 +189,39 @@ import 는 계약마다 `--type doc` beads 이슈를 하나씩 만든다. 정본
 | `review` | 리뷰어 에이전트 id |
 | `refs`, `contracts` | references·contracts id |
 | `contract`, `changes`, `rule_ids`, `size` | gds6 출력 그대로 |
+| `beads` | 기존 beads 이슈 id 하나(`gds6-sdf2.1` 형태). 새로 만들지 않고 그 이슈를 채택한다 — 아래 「이슈 채택」 |
+| `todos` | 문자열 목록. 구조 만들기 요구를 세션에 넘긴다(하위 구조 없음) — 아래 「todos」 |
+
+#### 이슈 채택(`beads:`)
+
+`beads:` 가 있는 이슈는 import 가 **새로 만들지 않는다**. 그 id 가 `self.ids[key]` 가 되어
+뒤따르는 담당자 배정이 그 이슈를 가리킨다. 채택한 이슈의 **주인은 그 이슈를 쓴 쪽**이다
+(gds6 라면 issue-gen). 그래서 import 는 그 이슈에 다음을 **쓰지 않는다**:
+
+- **`external_ref`** — br 은 ref 를 이슈별로 유일하게 유지하고(claunch-7r1qr.1), `spec:<name>:<key>`
+  로 덮으면 주인의 원장 조회가 끊긴다. 채택은 ref 문자열을 맞추는 일이 아니라 id 로 가리키는
+  일이다.
+- **본문** — `todos` 요구가 본문에 실려 있어야 한다면 그것은 주인이 미리 넣어 둔 것이어야
+  한다. 없으면 import 는 경고만 남기고 본문을 고치지 않는다.
+- **`dep`** — `blocked_by` 로 막아 둔 이슈가 있어도 채택 이슈에는 의존 행을 만들지 않는다.
+  의존 그래프도 주인의 것이다.
+
+import 가 채택 이슈에 쓰는 것은 **담당자와 메시**뿐이다. 담당자도 재실행에서 다시 쓰지
+않는다 — `_do_assign` 이 `self.ids` 를 기준으로 그 이슈의 현재 담당자를 읽어 같은 세션이면
+아무것도 쓰지 않는다. 그 조회를 `spec:<name>:<key>` 로 다시 하면 채택 이슈는 그 ref 가
+없어 매번 못 찾고, 사람이 바꿔 둔 담당자를 덮는다.
+
+#### todos
+
+`todos` 는 문자열 목록이다(`prev`/`status` 같은 하위 구조 없음). 쓰는 자리가 둘로 갈린다:
+
+| 이슈 | import 가 하는 일 |
+|---|---|
+| 새로 만드는 이슈 | 본문의 `## 할 일` 절에 싣는다(`workspec_import.issue_body`) |
+| 채택한 이슈(`beads:`) | **쓰지 않는다.** 본문에 그 값이 있는지 읽어서 확인만 하고, 없으면 경고를 로그에 남긴다 |
+
+시험은 채택 이슈에 `todos` 를 실은 명세로 import 를 두 번 돌려도 본문이 바뀌지 않고
+코멘트가 늘지 않는지 잰다(`tests/test_workspec_adopt.py`).
 
 epic 은 sub-lead 만 가질 수 있다. sub-lead 는 epic 을 주 이슈로 잡고 자식 결과를 stack
 브랜치로 모은다. doc 은 배정하지 않는다.
@@ -261,7 +313,8 @@ shared 를 고를 때 감수하는 충돌은 다음과 같다.
 2. **references** — `file` 은 존재를 확인하고, `text`/`url` 은 epic 본문의 참고 절에 싣는다.
 3. **계약 doc 이슈** — `contracts[]` 마다 `type: doc` 하나.
 4. **이슈** — epic 이 먼저 생성되고, 그 뒤 나머지 이슈가 생성된다. 각 이슈는
-   `--external-ref spec:<name>:<key>` 를 갖는다.
+   `--external-ref spec:<name>:<key>` 를 갖는다. `beads: <id>` 가 있는 이슈는 이 단계를
+   건너뛰고 그 id 를 채택한다(위 「이슈 채택」).
 5. **의존** — `blocked_by` 마다 `br dep add`. claunch API 에 의존 생성이 없으므로
    `claunch beads dep add` 로 실행한다.
 6. **메시** — `mode: new` 면 `POST /api/mesh`. 이어서 `roles` 와 서브롤 역할을
@@ -298,8 +351,9 @@ claunch spec import <file> --leader own --profile <p>
 쓰고, 명세의 값과 다르면 거절한다. check·plan 의 `spec` 에는 import 가 쓸 보드 디렉터리
 (`board_dir`)나 그것이 없는 이유(`board_error`)와 등록 워크스페이스 목록(`workspaces`)이 실린다.
 검증 오류는 400 과 `errors` 목록으로, 리더 선택 오류는 400 과 `leader_error: true` 로, 보드를
-정할 수 없는 import(명세와 바디 어디에도 `workspace` 가 없거나 등록되지 않은 이름)는 400 과
-`workspace_error: true` 로 답하며 아무것도 쓰지 않는다.
+정할 수 없는 import(명세와 바디 어디에도 `workspace` 가 없거나, 이름이 미등록이고 후보
+디렉터리가 서버 검사를 통과하지 못함)는 400 과 `workspace_error: true` 로 답하며 아무것도
+쓰지 않는다.
 import 가 중간에 멈추면 409 에 그때까지의 `log` 와 `resumable: true` 를 싣는다.
 check 는 오류마다 그 오류가 가리키는 YAML 줄(`lines`, `errors` 와 같은 순서, 모르면 null,
 `workspec.locate`)을, 통과한 명세에는 세션·작업 미리보기(`preview`, `workspec.preview`)를
@@ -314,13 +368,93 @@ spawn 정책을 따른다.
 
 | 항목 | 동작 |
 |---|---|
-| 보드 위치 | 명세의 `workspace`(등록 워크스페이스 이름)가 가리키는 디렉터리. CLI 는 없으면 현재 디렉터리를 쓴다. 웹 경로는 바디의 `workspace` 를 쓰고, 둘 다 없으면 거절한다(데몬의 현재 디렉터리는 데몬을 띄운 셸이 속한 저장소의 메인 체크아웃, 저장소 밖이면 홈 디렉터리이고(`daemon_client.daemon_cwd`, claunch-2yiij.1) 데몬은 모든 프로젝트를 다루므로 기본값으로 쓰지 않는다). `file` 참고 자료도 이 디렉터리 기준이다. 웹 경로에서 고른 `workspace` 는 spawn 되는 세션의 워크스페이스로도 쓰인다 |
+| 보드 위치 | 명세의 `workspace`(등록 워크스페이스 이름)가 가리키는 디렉터리. **둘 다 없으면 CLI 도 거절한다** — 예전에는 CLI 가 `os.getcwd()` 로 떨어졌고, 웹만 400 으로 막혀 CLI 가 새는 길이었다(claunch-e6iew 4절). `file` 참고 자료도 이 디렉터리 기준이다. 웹 경로에서 고른 `workspace` 는 spawn 되는 세션의 워크스페이스로도 쓰인다 |
 | 보드 쓰기 | `claunch beads create/dep add/comments add/update` 를 하위 프로세스로 실행한다 |
 | 이슈 본문 | `## 목표 / ## 범위 / ## 완료 증거 기준` 뒤에 참고 자료(epic 은 전부), 계약 doc 이슈 id, gds6 필드(`rule_ids`·`size`·`changes`·`contract`), 사람 몫, 미결 결정, `## 출처` 를 붙인다 |
 | own 리더 | `POST /api/sessions` 로 만드는 최상위 세션이다. 세션에는 profile 이 필요하므로 `--profile` 이 없으면 거절한다. 리더 세션에는 이슈를 만들지 않는다(`beads: false`) |
 | 에이전트 spawn | `POST /api/sessions/{부모}/children`. reviewer 가 아닌 에이전트는 각자 worktree `spec-<name>-<id>` 를 받는다(`worktree` 로 바꿀 수 있다). 워크플로가 비어 있는 에이전트(reviewer)는 `-` 로 보내 부모 런의 기본 자식 워크플로를 받지 않게 한다. 큐가 빈 에이전트는 바디 `beads: false` 로 보내 이슈를 만들지 않는다(MCP spawn 툴의 `no_issue` 는 API 에 닿기 전에 이 값으로 바뀐다, `mesh_mcp._SPAWN_RENAMED`) |
 | 역할 업로드 | 메시의 현재 사용자 정의 역할 문서에 명세의 `roles` 와 서브롤(`stance` = prompt)을 덮어 `PUT /api/mesh/{m}/roles` 로 올린다 |
 | 중단 | `leader-check` 실패, 없는 `file` 참고 자료, 데몬 오류에서 멈춘다. 그 전에 실행된 action 은 남고, 재실행이 이어서 진행한다 |
+
+### workspace 가 등록되어 있지 않을 때 — 사람만 허가한다
+
+`workspace:` 이름이 이 머신에 등록되어 있지 않으면 import 는 **묻고 멈춘다**
+(claunch-e6iew 4절, 사용자가 2026-11-11 에 「spec import 시에 확인하고 생성하는 경로를
+두기로 했던 것도 잊지마」로 이름을 댄 항목이다). 절차는 다섯 가지다.
+
+1. **서버가 후보를 직접 확인한다.** 후보는 명세의 `workspace_path`, 없으면
+   `<데몬 cwd>/<workspace 이름>`. `daemon/workspace_gate.check_candidate` 가 디렉터리
+   존재와 `.beads/` 아래 보드를 직접 본다. **YAML 이 「보드 있음」이라고 적은 것은 근거가
+   아니다.**
+2. **보드가 없으면 카드를 띄우지 않는다.** 없는 경로·디렉터리가 아닌 경로·보드 없는
+   디렉터리는 400 `workspace_error` 로 끝나고, 사람에게 승인 버튼을 보이지 않는다.
+3. **사람이 승인하면 등록하고 import 를 계속한다.** 카드는 이름과 서버가 확인한 보드
+   경로를 함께 보여 준다. 승인은 그 디렉터리를 `workspaces.add` 로 명세의 이름에
+   등록하고(`permissions.workspace.register` 를 지난다), 호출자는 같은 import 를 다시
+   실행해 이름이 처음부터 알려져 있었던 것과 똑같이 진행한다.
+4. **승인 버튼을 누르는 순간 경로를 한 번 더 확인한다.** 카드를 띄운 뒤 디렉터리가
+   움직였거나 보드가 사라졌으면 등록하지 않고 요청을 `rejected` 로 정산하며, 사유에
+   무엇이 달라졌는지 적는다. 카드의 약속은 그때의 디렉터리에 대한 것이고, 쓰기는 지금의
+   디렉터리에 대한 것이다.
+5. **거부하면 아무것도 쓰지 않는다** — 등록 없음, 보드 쓰기 0건, 세션 0개. 요청은
+   `rejected` 로 남는다.
+
+**agent 가 부르면 카드 없이 즉시 실패한다.** 카드는 사람에게 하는 질문이고, agent 가
+카드를 만들 수 있으면 사람이 무엇을 보게 될지를 agent 가 고르는 셈이다. agent 의 미등록
+워크스페이스 import 는 403 이고 `workspace_requests` 에 아무것도 남지 않는다.
+
+대기 중인 요청은 `GET /api/workspace-requests` 에 보이고(`pending` 목록),
+`POST /api/workspace-requests/{id}/approve|reject|extend` 로 답한다. 상태는
+`<데몬 디렉터리>/workspace-requests.json` 에 남아 데몬 재기동에도 살아 있고, 무응답은
+`rejected` 로 만료된다 — spawn 게이트의 무응답 승인과 다르다. 여기서 승인은 디렉터리를
+등록하는 일이라, 자리에 없는 사람이 승인한 것이 되면 안 된다.
+
+### `permissions` — 입구 권한 표 (config)
+
+claunch 의 작업 실행 입구 세 곳(spec import · fleet launch · workspace 등록)은 원래
+**사람의 동작**이다. 그런데 agent 도 같은 HTTP 라우트에 닿을 수 있고, 그 결정이 라우트마다
+따로 있었다(`daemon/fleet_api.py` 는 agent 를 403 으로 거절하고, `daemon/spec_api.py` 는
+그대로 실행했다). 같은 축을 두 곳에서 답하면 갈린다. 그래서 한 표로 모았다
+(`claude_launcher.permissions`).
+
+```yaml
+# ~/.claude-launcher/.claunch.yaml
+permissions:
+  spec.import:        {agent: deny}
+  spec.plan:          {agent: allow}   # dry-run 은 쓰기가 없으므로 agent 도
+  fleet.launch:       {agent: deny}
+  workspace.register: {agent: deny}
+```
+
+| 동작 | 기본값 | 뜻 |
+|---|---|---|
+| `spec.import` | deny | 보드·메시·세션을 만든다 |
+| `spec.plan` | allow | 쓰기 없는 dry-run |
+| `fleet.launch` | deny | 사람이 고른 프로필로 자식을 만든다 |
+| `workspace.register` | deny | 디렉터리를 보증한다 |
+
+**표에 없는 동작의 기본값은 `deny` 다**(`permissions.UNLISTED`). 표는 배포가 연 예외의
+목록이므로, 나중에 붙는 입구는 닫힌 채로 시작하고 사람이 일부러 연다. 반대 기본값이면
+새 입구가 누가 알아채기 전까지 열려 있다. `permissions.problems()` 가 오타와 모르는 키를
+보고하고, 형식이 틀린 값은 `deny` 로 읽힌다(설정 오타가 500 이 되지 않게).
+
+**사람은 표와 무관하게 통과한다.** 표가 판정하는 축은 `agent` 하나다. 사람(헤더 없는
+요청, 대시보드의 쿠키)의 클릭은 agent 의 요청이 올라가는 대상이지 표의 피고가 아니다.
+
+### 이건 보안이 아니라 정책이다
+
+**이 표는 보안 경계가 아니다.** actor 는 요청이 헤더(`X-Claunch-Actor`)로 **스스로 밝히는
+값**이다(`daemon/actors.py:25-30`, 코드 주석 그대로 "a declaration, not proof"). HTTP 계층은
+토큰 하나를 공유하므로, 헤더를 `user` 로 적는 호출자는 사람으로 읽힌다.
+
+그래서 이 표가 막는 것은 **정직한 agent 의 실수**다 — 워크플로의 라우트가 원래 가지 말아야
+할 입구에 닿는 경우. **속이려는 호출자는 막지 못한다.** 진짜 차단(토큰 분리·호출자 인증)은
+이 범위 밖이고 별도 이슈로 다룬다(claunch-e6iew 「범위(포함·제외)」 절). 이 문서는 그 문제를
+푼다고 주장하지 않는다. `docs/fleet.md` 3절에 같은 구분이 있다.
+
+**CLI 도 같은 표를 지난다.** 관리 세션의 셸은 `CLAUNCH_SESSION` 을 갖고
+(`actors.env_header`), `claunch spec import` 와 `claunch workspace add` 가 그 값으로
+agent 판정을 한다. 웹만 막히고 CLI 로 새는 길을 남기지 않는다.
 
 ## 7. 구현 범위
 

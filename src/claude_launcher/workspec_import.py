@@ -36,6 +36,9 @@ CREATED = "created"
 EXISTS = "exists"
 DONE = "done"
 SKIPPED = "skipped"
+#: An issue the spec adopted (``beads:``) rather than created: nothing on
+#: the board was written for it here beyond the assignment that follows.
+ADOPTED = "adopted"
 
 
 class SpecImportError(Exception):
@@ -67,6 +70,15 @@ class Backend:
         raise NotImplementedError
 
     def comments(self, issue: str) -> List[str]:
+        raise NotImplementedError
+
+    def issue_body(self, issue: str) -> str:
+        """The issue's description text, as the board holds it. Read only —
+        an adopted issue's body is not the import's to write."""
+        raise NotImplementedError
+
+    def assignee(self, issue: str) -> str:
+        """Who the board currently has on ``issue`` (``""`` for nobody)."""
         raise NotImplementedError
 
     def assign(self, issue: str, session: str) -> None:
@@ -163,6 +175,20 @@ class DaemonBackend(Backend):
         rows = self._beads(["comments", issue]) or []
         return [str(r.get("text") or "") for r in rows if isinstance(r, dict)]
 
+    def issue_body(self, issue):
+        data = self._beads(["show", issue])
+        if isinstance(data, list) and data:
+            data = data[0]
+        return str((data or {}).get("description") or "") \
+            if isinstance(data, dict) else ""
+
+    def assignee(self, issue):
+        data = self._beads(["show", issue])
+        if isinstance(data, list) and data:
+            data = data[0]
+        return str((data or {}).get("assignee") or "") \
+            if isinstance(data, dict) else ""
+
     def assign(self, issue, session):
         self._beads(["update", issue, "--assignee", session])
 
@@ -231,7 +257,13 @@ def _ref_line(ref: dict) -> str:
 
 def issue_body(doc: dict, it: dict, ids: Dict[str, str]) -> str:
     """An issue's description: the board's headings, then what the spec
-    attaches to it (references, contracts, gds6 fields)."""
+    attaches to it (references, contracts, gds6 fields).
+
+    ``todos`` is written here — as the ``## 할 일`` section — because this
+    function composes the body of an issue the import *creates*. An adopted
+    issue (``beads:``) never reaches it: its body belongs to whoever wrote
+    the board issue, so the import leaves it alone and only checks the todos
+    are already in it (:meth:`Importer._do_issue`)."""
     refs = {r["id"]: r for r in workspec._list(doc, "references")}
     out = [f"## 목표\n{_lines(it.get('goal')) or it['title']}"]
     if it.get("scope"):
@@ -239,6 +271,8 @@ def issue_body(doc: dict, it: dict, ids: Dict[str, str]) -> str:
     done = it.get("done_when") or (it.get("contract") or {}).get("done_when")
     if done:
         out.append(f"## 완료 증거 기준\n{_lines(done)}")
+    if it.get("todos"):
+        out.append("## 할 일\n" + _lines(it["todos"]))
     # The epic carries every reference; an issue the ones it names.
     names = list(refs) if it.get("type") == "epic" else it.get("refs") or []
     if names:
@@ -304,6 +338,10 @@ class Importer:
         self.issues = {i["key"]: i for i in workspec._list(doc, "issues")}
         self._existing: Optional[Dict[str, dict]] = None
         self._members: Dict[str, Dict[str, dict]] = {}
+        #: Spec keys the import adopted (``beads:``) rather than created.
+        #: What may still be written on those is the assignee, and nothing
+        #: else — bodies, refs and dependency edges stay their owner's.
+        self._adopted: set = set()
 
     # -- helpers --------------------------------------------------------- #
 
@@ -375,6 +413,11 @@ class Importer:
         return self._existing
 
     def _do_issue(self, act):
+        if act.get("beads"):
+            # The plan already carries the id an adopted issue is (the spec
+            # said so); there is nothing to look up or create.
+            self._adopt(act, self.issues[act["key"]], str(act["beads"]))
+            return
         found = self._existing_issues().get(act["external_ref"])
         if found:
             self.ids[act["key"]] = str(found["id"])
@@ -397,8 +440,51 @@ class Importer:
         self.ids[act["key"]] = iid
         self._note(act, CREATED, iid)
 
+    def _adopt(self, act: dict, it: dict, bead: str) -> None:
+        """Take an existing board issue instead of creating one.
+
+        The issue's owner is whoever wrote it on that board (gds6's
+        issue-gen, in the case this exists for), so the import writes
+        *nothing* about it here: not its body, not its external ref (br keeps
+        the ref unique per issue — claunch-7r1qr.1 — and overwriting it
+        breaks the owner's ledger lookup), not a dependency edge, and not
+        its ``todos``. What it does write is the assignee, later, and only
+        because a session has to be pointed at the work
+        (:meth:`_do_assign`).
+
+        ``todos`` is still checked: the spec asked for structure to reach the
+        session, and on an adopted issue the only honest way for that to
+        happen is that the owner already put it in the body. Missing, it is
+        a warning — the import does not rewrite a body it does not own.
+        """
+        self.ids[act["key"]] = bead
+        self._adopted.add(act["key"])
+        todos = it.get("todos") or []
+        if todos:
+            try:
+                body = self.b.issue_body(bead)
+            except (SpecImportError, NotImplementedError):
+                body = ""
+            missing = [t for t in todos if t not in (body or "")]
+            if missing:
+                self._note(
+                    act, ADOPTED,
+                    f"{bead}: todos not in the adopted issue's body "
+                    f"({len(missing)} of {len(todos)}) — not written; the "
+                    "import does not own that body")
+                return
+        self._note(act, ADOPTED, bead)
+
     def _do_dep(self, act):
         iid, dep = self.ids[act["issue"]], self.ids[act["blocked_by"]]
+        if act["issue"] in self._adopted:
+            # The dependency graph of an adopted issue is its owner's
+            # (gds6's issue-gen, in the case this exists for). Writing a
+            # `br dep add` here would add an edge the owner does not know
+            # about, on an issue whose ledger lookup the import must not
+            # disturb at all.
+            self._note(act, SKIPPED, "adopted issue: its deps are its owner's")
+            return
         if dep in self.b.blockers(iid):
             self._note(act, EXISTS)
             return
@@ -616,9 +702,19 @@ class Importer:
         return out
 
     def _do_assign(self, act):
+        """Point a session at an issue it holds but did not start with.
+
+        The issue is read from ``self.ids`` — the map every earlier action
+        filled — rather than looked up again by ``<tag>:<key>``. The lookup
+        came up empty for an adopted issue (it has no ``spec:`` external ref,
+        by design), and the fallback then rewrote the assignee on every
+        rerun, overwriting whatever a person had set in between. Going
+        through ``self.ids`` makes creation, adoption and resume the same
+        path, and the ``assignee == session`` check below keeps a rerun from
+        writing at all.
+        """
         iid, session = self.ids[act["issue"]], self.sessions[act["agent"]]
-        found = self._existing_issues().get(f"{self.tag}:{act['issue']}")
-        if found and found.get("assignee") == session:
+        if str(self.b.assignee(iid) or "") == session:
             self._note(act, EXISTS)
             return
         self.b.assign(iid, session)
@@ -646,14 +742,30 @@ def _what(act: dict) -> str:
 
 def board_dir(doc: dict, default: str = "") -> str:
     """Where the board lives and ``file`` references resolve: the spec's
-    registered workspace, else ``default`` (the current directory)."""
-    if doc.get("workspace"):
-        from .spawn import SpawnDenied, resolve_workspace
-        try:
-            return resolve_workspace(str(doc["workspace"]))
-        except SpawnDenied as exc:
-            raise workspec.SpecError(str(exc)) from None
-    return default or os.getcwd()
+    registered workspace, or why there is none.
+
+    There is no fallback to the current directory (claunch-e6iew §4). The CLI
+    import used to fall through to ``os.getcwd()`` when a spec named no
+    workspace, and the web route had already refused the same spec with a 400
+    — so the web was closed and the CLI was the way in. A spec has to say
+    which workspace it writes to; when it does not, this raises with the two
+    ways to say it, and neither surface can drift from the other.
+
+    ``default`` is kept as a parameter only so callers that already resolved
+    a directory (the daemon route, after the approval gate registered one)
+    can pass it through; a spec with no workspace still refuses without one.
+    """
+    if not doc.get("workspace"):
+        raise workspec.SpecError(
+            "this spec names no workspace: register one with "
+            "'claunch workspace add DIR' (name it in the spec's "
+            "'workspace:') or import it from the dashboard's #/spec page, "
+            "where an unregistered name can be approved and registered")
+    from .spawn import SpawnDenied, resolve_workspace
+    try:
+        return resolve_workspace(str(doc["workspace"]))
+    except SpawnDenied as exc:
+        raise workspec.SpecError(str(exc)) from None
 
 
 def describe(act: dict) -> str:
