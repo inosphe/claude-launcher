@@ -1,14 +1,21 @@
-/* The phone's notification strip is one card high (claunch-0a5nk.1.1).
-   The reader's screenshot was a 390px screen covered from top to bottom by
-   four waiting-request cards. At 600px and below:
+/* The notification strip folds into a stack, on a phone from its second card
+   and on a desktop from its third (claunch-0a5nk.1.1, claunch-y0qry).
+
+   The phone's rule came first: the reader's screenshot was a 390px screen
+   covered from top to bottom by four waiting-request cards. At 600px and
+   below:
 
    - the newest card is drawn whole, and a long body is folded to a short
      preview (a lower fold height than the desktop's), so the card leaves
      most of the screen to the page;
    - the next two cards show as edges under it, the rest are not drawn, and
      the edges take no taps;
-   - putting the top card away brings the next one up whole;
-   - at 820px the strip is as before: every card drawn whole. */
+   - putting the top card away brings the next one up whole.
+
+   A desktop strip takes the same shape from its third card on (the newest
+   whole, two edges under it, the rest not drawn): three whole cards in the
+   corner covered the rail and the controls behind them. Two cards are still
+   drawn whole there — they fit, and each one is readable. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -98,11 +105,44 @@ const ask = (id) => ({
     assert.ok(s[0].h > 60, `and drawn whole: ${JSON.stringify(s[0])}`);
     assert.ok(s[1].h <= 10, "the one after it is an edge");
 
-    // 820px: the strip as before, every card whole.
-    await page.setViewportSize({ width: 820, height: 1000 });
+    // A desktop strip stacks from its third card too (claunch-y0qry): the
+    // shape the phone gives from its second, so three waiting cards in the
+    // corner stop covering the rail behind them. Three are up here (ask-3
+    // whole, ask-2 and ask-1 edges).
+    await page.setViewportSize({ width: 1280, height: 900 });
     await settle();
     s = await strip();
-    for (const c of s) assert.ok(c.shown && c.h > 60, `820px draws every card whole: ${JSON.stringify(c)}`);
+    assert.equal(s.length, 3, `three cards at 1280: ${JSON.stringify(s)}`);
+    assert.equal(s[0].id, "ask-3", "the newest card is on top at 1280");
+    assert.ok(s[0].shown && s[0].h > 60, `the top desktop card is whole: ${JSON.stringify(s[0])}`);
+    for (const e of s.slice(1)) {
+      assert.ok(e.shown && e.h > 0 && e.h <= 10, `a desktop edge under the top card: ${JSON.stringify(e)}`);
+      assert.equal(e.taps, "none", "a desktop edge takes no taps");
+    }
+    assert.ok(s[1].w < s[0].w && s[2].w < s[1].w, `the desktop edges narrow down: ${JSON.stringify(s)}`);
+
+    // Four cards at desktop: the fourth is not drawn, the same as on a phone.
+    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-5", "ask-6", "ask-7", "ask-8"].map(ask));
+    await settle();
+    s = await strip();
+    assert.equal(s.length, 4, `four cards at 1280: ${JSON.stringify(s)}`);
+    assert.ok(s[0].shown && s[0].h > 60, `a fourth card leaves the top one whole: ${JSON.stringify(s[0])}`);
+    for (const e of s.slice(1, 3)) assert.ok(e.h <= 10, `edges under it: ${JSON.stringify(e)}`);
+    assert.equal(s[3].shown, false, "a fourth desktop card is not drawn");
+
+    // Two cards are drawn as the desktop always drew them: both whole. The
+    // rule reads the strip's own children, so putting cards away brings the
+    // plain shape back with no state to reset.
+    for (let i = 0; i < 2; i += 1) {
+      await page.locator("#notices > .notice").first().locator(".gate-hide").click();
+      await settle();
+    }
+    s = await strip();
+    assert.equal(s.length, 2, `two cards left: ${JSON.stringify(s)}`);
+    for (const c of s) {
+      assert.ok(c.shown && c.h > 60, `two cards are drawn whole at 1280: ${JSON.stringify(c)}`);
+      assert.equal(c.taps, "auto", `a whole desktop card takes taps: ${JSON.stringify(c)}`);
+    }
 
     assert.deepEqual(errors, [], `no page errors: ${errors.join(" | ")}`);
     console.log("noticestack_browser: ok");
