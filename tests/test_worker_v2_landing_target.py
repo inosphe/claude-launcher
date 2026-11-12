@@ -16,9 +16,13 @@ What this module pins is the shape of the fix, in the workflow itself:
   ``escalate``, whose question goes to the session above, which in this
   arrangement is the very session that cannot merge;
 * its ``2`` goes to ``escalate``: "could not tell" is not "nobody";
-* the person's three answers map onto ``land``'s existing outcomes, so the
+* the person's five answers map onto ``land``'s existing outcomes, so the
   procedure's returns do not grow (``tests/test_cflow2_improv_worker.py``
-  pins ``{"landed", "held", "rework", "blocked"}``);
+  pins ``{"landed", "held", "rework", "blocked"}``): three end the round,
+  and two (``merge-by-agent``, ``retry``) come back ``ok`` and keep it going;
+* ``retry`` (claunch-304cj) re-measures the gate in the same round for the
+  person who knows the receiver came back, so that answer does not cost a
+  round;
 * the ``1`` is not acted on at once (claunch-sp0ut.1): the branch re-measures
   it three times, a minute apart, before it asks a person, and a target that
   appears in between takes the normal landing path instead;
@@ -42,7 +46,7 @@ from typing import Any, Dict, List
 import yaml
 
 import claude_launcher
-from claude_launcher.cflow2 import check, layers
+from claude_launcher.cflow2 import check, frontend, layers, runtime
 
 V2 = Path(claude_launcher.__file__).parent / "workflows" / "v2" / "improv-worker-v2.yaml"
 
@@ -193,13 +197,14 @@ def test_no_target_asks_the_person_and_does_not_route_upward():
 # --------------------------------------------------------------------------- #
 # the person's gate
 # --------------------------------------------------------------------------- #
-def test_the_person_gets_four_named_choices():
+def test_the_person_gets_five_named_choices():
     """Named here rather than left to the prompt: the ``cases`` keys are the
     answers, so these words are the interface a person answers through.
-    claunch-yzwut added the fourth, ``merge-by-agent``."""
+    claunch-yzwut added the fourth, ``merge-by-agent``; claunch-304cj added
+    ``retry``, the answer for "the receiver came back after all"."""
     choices = {key for n in _gate_subtree() for key in (n.get("cases") or [])}
     assert choices == {"rebase-and-repost", "merge-by-person", "freeze-and-close",
-                       "merge-by-agent"}
+                       "merge-by-agent", "retry"}
 
 
 def test_the_three_choices_map_onto_lands_declared_outcomes():
@@ -274,14 +279,22 @@ def test_every_answer_records_its_decision_its_place_and_the_tip_it_was_answered
     cases = _the_ask().get("cases") or {}
     assert cases, "the gate has no cases"
     for name, case in cases.items():
-        value = case["value"]
-        assert value["decision"] == name, (name, value)
-        assert value["tip"] == "$data.commit.tip", (name, value)
-        assert value["repo"] == "$data.landing.repo", (name, value)
-        assert value["relation"] == "$params.relation", (name, value)
-        assert value["owner"] == "$result['landing-target-evidence'].value.owner", (
-            name, value)
-        assert value["issue"] == "$data.claim.issue", (name, value)
+        if name == "retry":
+            # claunch-304cj: retry is a tree, not a single return -- its two
+            # answers are inside the cond. Both are still answers, so both
+            # carry the same record.
+            values = [(br.get("then") or br["else"])["value"]
+                      for br in case[1]["cond"]]
+        else:
+            values = [case["value"]]
+        for value in values:
+            assert value["decision"] == name, (name, value)
+            assert value["tip"] == "$data.commit.tip", (name, value)
+            assert value["repo"] == "$data.landing.repo", (name, value)
+            assert value["relation"] == "$params.relation", (name, value)
+            assert value["owner"] == "$result['landing-target-evidence'].value.owner", (
+                name, value)
+            assert value["issue"] == "$data.claim.issue", (name, value)
 
 
 def test_rebase_and_repost_ends_the_round_instead_of_reworking():
@@ -296,6 +309,154 @@ def test_rebase_and_repost_ends_the_round_instead_of_reworking():
     assert case["return"] == "blocked", case
     assert "rework" not in case["value"], case["value"]
     assert "다음 회차가 새 명부로 다시 잰다" in case["value"]["reason"]
+
+
+# --------------------------------------------------------------------------- #
+# retry: the receiver came back (claunch-304cj)
+# --------------------------------------------------------------------------- #
+def _retry_case() -> List[dict]:
+    """The ``retry`` answer: a probe and the route under it."""
+    case = (_the_ask().get("cases") or {})["retry"]
+    assert isinstance(case, list) and len(case) == 2, case
+    return case
+
+
+def test_retry_re_measures_the_gate_at_the_persons_word():
+    """The measured failure (claunch-304cj, s7208 2026-11-12): the gate said
+    ``1``, the person answered ``reframe`` with "s29 is back", the re-framed
+    question already carried ``exit 0 / owner s29`` -- and the only names on
+    offer were the four, so the person picked ``rebase-and-repost``, whose
+    case ends the round as ``blocked``. The round was spent on a premise that
+    had stopped being true (the same cost claunch-cb3kh's retro 제안 3
+    measured: round end -> blocked-wait 1800s -> a full second round with no
+    changes).
+
+    So ``retry`` measures the sixth check's own command again: the same
+    command, or the re-measurement answers a different question than the
+    verdict did."""
+    probe = _retry_case()[0]
+    assert "wait" in probe, probe
+    wait = probe["wait"]
+    assert wait["probe"] == ["claunch", "gate", "landing-target", "--json"], wait
+    assert wait["poll"] == 60, wait
+    assert wait["undecided_max"] == 3, wait
+    # t=0/60/120, the clock runs out at 180 -- pinned as arithmetic
+    assert wait["seconds"] == 3 * wait["poll"], wait
+    # timeout/undecidable do not escape the seq: the cond below judges them,
+    # exactly as landing-target-retry does before the question opens
+    node = _chart().nodes["round/land/landing-target-ask/landing-target-retry-now-probe"]
+    assert set(node.on) == {"timeout", "undecidable"}, node.on
+    for handler in node.on.values():
+        assert not _chart().nodes[handler].get("children"), handler
+
+
+def test_only_a_zero_among_the_retries_keeps_the_round():
+    """One ``0`` ends the gate with ``ok`` and land carries on to ``submit``;
+    three misses end it as ``blocked`` with a sentence, so the round is not
+    left without a reason and the question is not re-opened (the loop
+    ``rework`` was banned for)."""
+    route = _retry_case()[1]
+    [hit, miss] = route["cond"]
+    assert hit["if"] == "$result['landing-target-retry-now-probe'].outcome == 'ok'", hit
+    assert hit["then"]["return"] == "ok", hit
+    assert "if" not in miss, miss
+    assert miss["else"]["return"] == "blocked", miss
+    assert "재측정" in miss["else"]["value"]["reason"], miss
+
+
+def test_only_merge_by_agent_arms_the_self_landing():
+    """``claunch-yzwut`` made ``ok`` mean "this round lands itself". Retry
+    returns ``ok`` too, but a round with a receiver must not reach the
+    self-merge loop -- it lands through the request. The gate therefore says
+    which ok answer it is with ``self_merge``, and the arm node reads that
+    value instead of comparing the choice name by hand (a hand-written
+    comparison is what ``test_cflow2_improv_worker`` bans)."""
+    cases = _the_ask()["cases"]
+    assert cases["merge-by-agent"]["value"]["self_merge"] is True, cases["merge-by-agent"]
+    assert _retry_case()[1]["cond"][0]["then"]["value"]["self_merge"] is False
+    gate = _doc()["procedures"]["landing-target-gate"]
+    assert "self_merge" in gate["returns"]["ok"], gate["returns"]["ok"]
+    arm = _find(_doc()["procedures"]["land"]["body"], "id", "landing-target-arm")
+    assert arm is not None, "land no longer arms the self-merge after the gate"
+    assert arm["call"] == "self-merge-arm", arm
+    assert arm["with"]["armed"] == "$data.landing_route.self_merge", arm
+
+
+def _retry_drive(tmp_path, monkeypatch, exit_code: int) -> Dict[str, Any]:
+    """Drive the packaged ``retry`` tree as a procedure body.
+
+    The tree is the packaged one, wrapped in the smallest chart that has the
+    shape it lives in: the evidence task before it (it reads the measured
+    receiver from there) and a step after it (which is reached only when the
+    answer is ``ok``). ``after`` running is the assertion that the round was
+    kept."""
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    case = _the_ask()["cases"]["retry"]
+    # a bare ``on:`` loads as True under YAML 1.1; put the key back for the dump
+    case = [{("on" if key is True else key): value for key, value in node.items()}
+            if isinstance(node, dict) else node for node in case]
+
+    def stub(title: str, returns: Dict[str, Any]) -> Dict[str, Any]:
+        return {"title": title, "prompt": title, "done_when": title,
+                "returns": returns, "effects": []}
+
+    flow = {
+        "cflow": 2, "name": "gate-retry-drive",
+        "inputs": {"relation": {"type": "string", "default": "stacked"}},
+        "data": {"commit": {"tip": "abc1234"},
+                 "landing": {"repo": "/w/repo"},
+                 "claim": {"issue": "claunch-1"},
+                 "landing_route": {"self_merge": None}},
+        "nodes": {"landing-target-evidence": stub(
+                      "evidence", {"ok": {"owner": "str?", "why": "str?"}}),
+                  "after": stub("after", {"ok": {}})},
+        "procedures": {"gate-retry": {
+            "params": {"relation": {"type": "str", "default": "stacked"}},
+            "returns": {"ok": {"reason": "str", "decision": "str", "self_merge": "bool?"},
+                        "blocked": {"reason": "str", "decision": "str?"}},
+            "body": case,
+        }},
+        "body": ["landing-target-evidence",
+                 {"call": "gate-retry", "with": {"relation": "stacked"}, "bind": "route"},
+                 "after"],
+    }
+    chart = frontend.compile_text(
+        yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
+        resolve_include=layers.resolver(str(tmp_path)))
+    kw = {"cwd": str(tmp_path), "scope": "r"}
+    started = runtime.start(chart, caps={}, now=1.0, **kw)
+    [evidence] = started["tasks"]
+    runtime.report(evidence["instance"], "ok", {"owner": "s29", "why": "w"}, now=2.0, **kw)
+    for at in (3.0, 63.0, 123.0, 183.0):
+        runtime.wait_tick(at, probe_runner=lambda *a, **k: (exit_code, ""), **kw)
+    return runtime.status(**kw)
+
+
+def test_a_zero_on_retry_keeps_the_round_and_does_not_arm_the_merge(
+        tmp_path, monkeypatch):
+    """The person's answer, driven: one ``0`` and the run goes on to the step
+    after the gate -- and ``self_merge`` is false, so a round with a receiver
+    lands through the request instead of the agent's own merge."""
+    state = _retry_drive(tmp_path, monkeypatch, 0)
+    assert state["status"] == "running", state
+    assert [t["label"] for t in state["tasks"]] == ["after"], state["tasks"]
+    route = (state.get("data") or {}).get("route") or {}
+    assert route.get("decision") == "retry", route
+    assert route.get("self_merge") is False, route
+
+
+def test_a_retry_that_never_sees_a_target_ends_the_round_blocked(
+        tmp_path, monkeypatch):
+    """``timeout`` (three 1s) and ``undecidable`` (three 2s) both end the gate
+    as ``blocked`` with a sentence -- the round ends, and no second question
+    is opened."""
+    for code in (1, 2):
+        where = tmp_path / str(code)
+        where.mkdir()
+        state = _retry_drive(where, monkeypatch, code)
+        assert state["status"] == "failed", (code, state)
+        assert state["outcome"] == "blocked", (code, state)
+        assert "재측정" in state["value"]["reason"], (code, state["value"])
 
 
 def _land_no_target() -> dict:
@@ -333,7 +494,8 @@ def test_the_same_question_is_not_asked_twice_for_the_same_place():
     cases = replay["cases"]
     # every answer the gate can give has a case, and the unanswered key asks
     assert set(cases) == {"merge-by-person", "rebase-and-repost",
-                          "freeze-and-close", "merge-by-agent", "ask-again"}, cases
+                          "freeze-and-close", "merge-by-agent", "retry",
+                          "ask-again"}, cases
     # claunch-yzwut: a replayed merge-by-agent does not end the round; it marks
     # the round as a self-landing and the seq goes on (re-measure, then on)
     arm = cases["merge-by-agent"]
