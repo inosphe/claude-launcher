@@ -11371,10 +11371,20 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
    pane's whole width instead of a 220px column beside an empty half. */
 .th-solo .th-side { flex: 1 1 auto; max-width: none; }
 .th-solo .th-main { display: none; }
-.th-convo-head { display: flex; align-items: baseline; gap: 8px; padding-bottom: 4px;
-  border-bottom: 1px solid #21262d; }
-.th-convo-title { font-size: 14px; margin: 0; flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere;
+/* The row wraps (claunch-tcofp): the four action buttons are `nowrap` items,
+   so in one unwrappable row they held their full width and the title, which
+   may break anywhere, was the only item left to shrink — it collapsed to a
+   one-character column and the buttons ran past the pane's right edge. The
+   row breaks instead, and the buttons move to their own line, right-aligned. */
+.th-convo-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px;
+  padding-bottom: 4px; border-bottom: 1px solid #21262d; }
+.th-convo-title { font-size: 14px; margin: 0; flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere;
   cursor: text; }
+/* The head's action buttons as one group: they keep their row together, sit
+   at the right end of it, and wrap among themselves when even that is wider
+   than the pane. */
+.th-convo-acts { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center;
+  gap: 6px; margin-left: auto; max-width: 100%; }
 /* Renaming in place (claunch-6st9p): ✎ beside the title, and the box that
    takes the title's place while it is edited. */
 .th-convo-title:hover { text-decoration: underline dotted #7d8590; }
@@ -11597,8 +11607,6 @@ body.split-max #term-wf { flex: 1 1 0; }
 .qa-card.qa-flash { box-shadow: 0 0 0 2px #58a6ff; transition: box-shadow 0.3s; }
 .th-chip { white-space: nowrap; flex-shrink: 0; }
 .th-convo-head .th-meta { white-space: nowrap; }
-/* In two columns the thread head is narrow: its buttons go under the title. */
-.talk-body[data-mode="both"] .th-convo-head { flex-wrap: wrap; }
 
 /* System performance page (sysperf-page.js, claunch-zuk0b). One axis per
    chart; series colours validated against the dark surface (read #388bfd,

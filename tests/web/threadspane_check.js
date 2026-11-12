@@ -535,6 +535,17 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   await settle();
   assert.ok(calls.some((c) => c[0] === "POST" && c[1] === "/api/threads/th-1/close"));
 
+  // The head's four actions are one group and its row wraps (claunch-tcofp).
+  // Without the wrap the title was the only shrinkable item in the row and
+  // collapsed to a one-character column (threadshead_browser.cjs measures
+  // that in a real browser).
+  const acts = host.querySelector(".th-convo-head .th-convo-acts");
+  assert.ok(acts, "the head's actions are one group");
+  assert.deepEqual([...acts.querySelectorAll(".term-btn")].map((b) => b.textContent),
+    ["닫기", "QA로 정리 요청", "게스트 초대", "재전송"]);
+  assert.match(css, /\.th-convo-head \{[^}]*flex-wrap: wrap/, "the head row wraps");
+  assert.match(css, /\.th-convo-acts \{[^}]*margin-left: auto/, "the group sits at the right end");
+
   // new thread: + opens the form, 시작 posts {to, title, text}; a failed delivery is said
   host.querySelector(".th-new").fire("click");
   await settle();
