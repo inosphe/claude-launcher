@@ -3157,6 +3157,128 @@ function gotoRec(rec) {
     check("and does not overwrite the report of the pass that did run",
           !!keptReport && keptReport.removed === 2, keptReport);
   }
+  /* --- the purge's report describes the pass that finished --------------
+     (claunch-vdjds.1)
+
+     The report is the pass's own record, so its numbers have to be the
+     cleanup's numbers. The block above only reads the values, and a pass
+     that wrote the report before touching the stores leaves those values
+     correct: the defect shows up only when a write fails, or when the order
+     is read. So this block observes the writes themselves.
+
+     `noticeSave` swallows a failed `setItem` — that is deliberate, a page
+     that cannot persist keeps working from memory — so a report written
+     regardless of whether the stores took their writes claims rows this
+     page still shows. Both halves are checked: the order on the two paths
+     (rows to drop, and nothing to drop), and what happens when a write is
+     refused. */
+  {
+    const row = (id, title, rid) => ({
+      id, at: BASE, title, sub: "", kind: "warn", read: true,
+      gate: { type: "ask", rid }, status: "pending",
+    });
+    // A storage that records the order of `setItem` calls and can refuse the
+    // ones a test names. Refusal is armed after seeding, so the fixtures
+    // themselves always land.
+    const watched = () => {
+      const inner = memoryStorage();
+      const writes = [];
+      const w = {
+        data: inner.data, writes, refuse: null,
+        getItem: inner.getItem, removeItem: inner.removeItem,
+        setItem: (k, v) => {
+          if (w.refuse && w.refuse(k)) { writes.push([k, "refused"]); throw new Error("QuotaExceededError"); }
+          writes.push([k, "stored"]);
+          inner.setItem(k, v);
+        },
+      };
+      return w;
+    };
+    const seed = (storage) => {
+      storage.setItem("claunch.noticeHistory", JSON.stringify([
+        row("h-end", "s1 waits on your answer: settle/end-decision/ask-pose", "ask2-e"),
+        row("h-rev", "s3 waits on your answer: landing-review", "ask2-v"),
+      ]));
+      storage.setItem("claunch.noticeRead", JSON.stringify(["ask:ask2-e"]));
+      storage.setItem("claunch.noticeRemind", JSON.stringify(
+        { "ask:ask2-e": { type: "ask", rid: "ask2-e", since: BASE, after: 3600000,
+                          due: BASE + 3600000 } }));
+      // the seeding itself is not part of the pass under test
+      storage.writes.length = 0;
+      return storage;
+    };
+    const REPORT = "claunch.noticeQuietDecisionsPurge";
+    const order = (writes, keys) =>
+      keys.map((k) => writes.findIndex(([k2]) => k2 === k));
+
+    // 1) The cleanup path: the report is written after every store it counts.
+    const cleanup = seed(watched());
+    build({ storage: cleanup });
+    const reportAt = order(cleanup.writes, [REPORT])[0];
+    const stores = order(cleanup.writes, ["claunch.noticeHistory", "claunch.noticeRead", "claunch.noticeRemind"]);
+    check("the purge writes the report at all", reportAt >= 0, cleanup.writes);
+    check("all three stores it cleans are written before the report",
+          stores.every((at) => at >= 0 && at < reportAt), { stores, reportAt, writes: cleanup.writes });
+    check("and the report says what the cleanup did",
+          JSON.parse(cleanup.getItem(REPORT) || "null")?.removed === 1,
+          cleanup.getItem(REPORT));
+
+    // 2) The empty path: nothing to drop, so no store is cleaned — the report
+    //    still goes down, and it still comes before the marker that stops a
+    //    second pass (otherwise a failed report would never be retried).
+    const empty = watched();
+    empty.setItem("claunch.noticeHistory", JSON.stringify([row("h-rev", "s3 waits on your answer: landing-review", "ask2-v")]));
+    empty.writes.length = 0;
+    build({ storage: empty });
+    const emptyReportAt = order(empty.writes, [REPORT])[0];
+    check("with nothing to drop the pass still records that it ran", emptyReportAt >= 0, empty.writes);
+    check("and reports zero removed, one kept",
+          JSON.parse(empty.getItem(REPORT) || "null")?.removed === 0, empty.getItem(REPORT));
+    check("the done marker is written only after the report",
+          order(empty.writes, ["claunch.noticeQuietDecisions"])[0] > emptyReportAt, empty.writes);
+
+    // 3) A refused history write: the rows are still there, so the report
+    //    must not claim they are gone, and the marker must not be written —
+    //    a marker here would leave the rows up with nothing retrying.
+    const refused = seed(watched());
+    refused.refuse = (k) => k === "claunch.noticeHistory";
+    const wr = build({ storage: refused });
+    check("a refused history write leaves the rows in the store",
+          /end-decision/.test(refused.getItem("claunch.noticeHistory") || ""),
+          refused.getItem("claunch.noticeHistory"));
+    check("no report is written over a cleanup that did not land",
+          refused.getItem(REPORT) === null, refused.getItem(REPORT));
+    check("and no done marker either, so the next load tries again",
+          refused.getItem("claunch.noticeQuietDecisions") === null,
+          refused.getItem("claunch.noticeQuietDecisions"));
+    check("the page still drops the row from memory, not just from storage",
+          !wr.api.noticeHistory.some((e) => /end-decision/.test(e.title)),
+          wr.api.noticeHistory.map((e) => e.title));
+    // ...and with the quota free again, the next load completes the pass.
+    refused.refuse = null;
+    build({ storage: refused });
+    check("a later load with room finishes the pass it could not finish",
+          JSON.parse(refused.getItem(REPORT) || "null")?.removed === 1 &&
+            !!refused.getItem("claunch.noticeQuietDecisions"),
+          refused.getItem(REPORT));
+
+    // 4) A refused report write: the cleanup landed, so the marker still goes
+    //    down (the rows are gone and nothing needs retrying), and no report
+    //    claims a pass. The other order — marker first — leaves a stored
+    //    report that no cleanup ever backed.
+    const noReport = seed(watched());
+    noReport.refuse = (k) => k === REPORT;
+    build({ storage: noReport });
+    check("a refused report write still marks the cleanup done",
+          !!noReport.getItem("claunch.noticeQuietDecisions"),
+          noReport.getItem("claunch.noticeQuietDecisions"));
+    check("and no report lands",
+          noReport.getItem("claunch.noticeQuietDecisionsPurge") === null,
+          noReport.getItem("claunch.noticeQuietDecisionsPurge"));
+    check("the rows are gone from the store regardless",
+          !/end-decision/.test(noReport.getItem("claunch.noticeHistory") || ""),
+          noReport.getItem("claunch.noticeHistory"));
+  }
   /* --- the panel's sub tabs (claunch-slab3) ----------------------------
 
      The reader asked for "Waiting on you" and History as sub tabs in place
