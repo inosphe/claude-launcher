@@ -212,7 +212,14 @@ function readBar() {
           .filter((el) => !el.classList.contains("active")).map((el) => el.dataset.name);
       });
       for (const name of ends) {
-        const box = await tab(name).boundingBox();
+        // A poll's rebuild empties and refills the bar; between the two the
+        // tab has no box (boundingBox() is null), so read it again.
+        let box = null;
+        for (let k = 0; k < 25 && !box; k++) {
+          box = await tab(name).boundingBox();
+          if (!box) await page.waitForTimeout(20);
+        }
+        assert(box, `${name} has a box at width ${width}`);
         // A tab past the viewport's right edge (the page scrolls sideways at
         // the narrowest widths) has no point a pointer can rest on.
         if (box.x + box.width - 3 >= width) continue;
