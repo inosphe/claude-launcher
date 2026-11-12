@@ -86,7 +86,9 @@ const ask = (id) => ({
     assert.equal(s.length, 4, `four cards in the strip: ${JSON.stringify(s)}`);
     const [top, e1, e2, e3] = s;
     assert.equal(top.id, "ask-4", "the newest card is on top");
-    assert.ok(top.h > 60 && top.h <= 844 / 2, `the top card is whole and at most half the screen: ${JSON.stringify(top)}`);
+    // A phone card folds to two rows — its title, then its answers and the
+    // fold toggle (claunch-8czp7.4) — so "whole" here is both rows drawn.
+    assert.ok(top.h > 40 && top.h <= 844 / 2, `the top card is whole and at most half the screen: ${JSON.stringify(top)}`);
     for (const e of [e1, e2]) {
       assert.ok(e.shown && e.h > 0 && e.h <= 10, `an edge under the top card: ${JSON.stringify(e)}`);
       assert.equal(e.taps, "none", "an edge takes no taps");
@@ -100,12 +102,15 @@ const ask = (id) => ({
     });
     assert.deepEqual(folded, { folded: true, toggle: true }, "the long top card is folded, with more/less");
 
-    // Put the top card away: the next one comes up whole.
-    await page.locator("#notices > .notice").first().locator(".gate-hide").click();   // Hide puts it away
+    // Put the top card away: the next one comes up whole. A folded phone card
+    // keeps Hide behind its toggle (claunch-8czp7.4), so the card is opened first.
+    const first = page.locator("#notices > .notice").first();
+    await first.locator(".notice-fold-toggle").click();
+    await first.locator(".gate-hide").click();   // Hide puts it away
     await settle();
     s = await strip();
     assert.equal(s[0].id, "ask-3", "the next card is on top");
-    assert.ok(s[0].h > 60, `and drawn whole: ${JSON.stringify(s[0])}`);
+    assert.ok(s[0].h > 40, `and drawn whole: ${JSON.stringify(s[0])}`);
     assert.ok(s[1].h <= 10, "the one after it is an edge");
 
     // A desktop strip stacks from its third card too (claunch-y0qry): the

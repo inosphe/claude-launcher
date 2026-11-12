@@ -1,0 +1,261 @@
+/* On a phone a folded corner card is two rows (claunch-8czp7.4): row one is
+   the title on one line (cut with an ellipsis), row two the answer presses
+   and the fold toggle. The body, +5 min, Hide, Remind and the age line are
+   put away with the fold and the toggle brings every one of them back. The
+   reader's screenshot was a daemon restart card that took about half of a
+   390px screen: title, session line, a four-line reason, two PTY host lines,
+   the buttons, the Remind row and the age line.
+
+   Pinned here, in a real browser against the shipped stylesheet and app.js,
+   at 390×844 unless said otherwise:
+   1. the restart card (long reason, +5 min, Hide, Remind) opens folded to two
+      rows: only the title and the actions row are drawn, the title is one
+      line, the actions row shows Approve and Reject and the toggle on one
+      line, and the card is no taller than two rows;
+   2. the toggle opens it: the reason, +5 min, Hide, the three waits and the
+      age line are all drawn; a second press folds it back to two rows;
+   3. a card with many answers and a long title stays two rows: the answers
+      do not wrap (they scroll sideways), the title is cut with an ellipsis,
+      and the toggle stays inside the card;
+   4. a short card (no body) still folds its aside presses away;
+   5. a plain notice (title and sub, no actions row) folds to its title and
+      the toggle;
+   6. at 1440px nothing of this applies: the long card keeps the five-line
+      preview fold of claunch-qf41a.1 and the short card is not folded.
+   Cards are dealt after `booted` (CLAUDE.md, browser harness section): a
+   card raised while the page loads goes to the history only. */
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+const { chromium } = require("playwright");
+const { safeListen } = require("./safe_listen.cjs");
+const root = path.join(__dirname, "../../src/claude_launcher/web/static");
+
+// The restart request is served only once the page stands: the first answer
+// of the kind lists nothing, so the record is a new arrival and gets a card.
+let restartOn = false;
+const REASON = [
+  "apply the new build of the daemon so that the fix for the notice strip",
+  "reaches every browser attached to this machine; the PTY host keeps running",
+  "its older code unless the restart replaces it, and the sessions that are",
+  "attached now will be relaunched once the successor is up and listening.",
+].join("\n");
+const restartRecord = () => ({
+  id: "r1", session: "s7149", reason: REASON, status: "pending",
+  deadline: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+  extensions: 0, requested_at: new Date(Date.now() - 30 * 1000).toISOString(),
+});
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://fixture");
+  if (url.pathname.startsWith("/api/")) {
+    res.setHeader("Content-Type", "application/json");
+    if (url.pathname === "/api/batch") { res.statusCode = 404; return res.end("{}"); }
+    let data = {};
+    if (url.pathname === "/api/daemon") data = { version: "fixture", boot_id: "test" };
+    else if (url.pathname === "/api/sessions") data = { sessions: [], llm_configured: false };
+    else if (url.pathname === "/api/daemon/restart-request") {
+      data = restartOn ? { request: restartRecord() } : { request: null };
+    } else if (/^\/api\/(profiles|workspaces|mesh|cflow|harnesses|roles)$/.test(url.pathname)) data = [];
+    res.end(JSON.stringify(data));
+    return;
+  }
+  const file = path.join(root, url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/static\//, ""));
+  try {
+    res.setHeader("Content-Type", file.endsWith(".js") ? "text/javascript"
+      : file.endsWith(".css") ? "text/css" : "text/html");
+    res.end(fs.readFileSync(file));
+  } catch { res.statusCode = 404; res.end(); }
+});
+
+const press = (label) => ({ label, path: `/api/cflow2/answer/${label}`, body: { option: label } });
+const MANY = ["end", "auto-release", "hold", "new-task", "self-improve", "continue", "split"];
+const MANY_ASK = {
+  id: "ask-phone-1", session: "s7153",
+  label: "settle/closure-choice/ask-pose-with-a-label-longer-than-a-phone-card",
+  node: "settle/closure-choice/ask-pose-with-a-label-longer-than-a-phone-card", workflow: "improv-worker-v2",
+  prompt_md: ["## 문제", "", "회차 정리가 끝났다. " + "근거 문장. ".repeat(30)].join("\n"),
+  presses: MANY.map(press),
+};
+const SHORT_ASK = {
+  id: "ask-phone-2", session: "s7153", label: "next step",
+  node: "next step", workflow: "improv-worker-v2",
+  presses: ["end", "hold"].map(press),
+};
+
+(async () => {
+  await safeListen(server);
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const errors = [];
+    let page;
+    const load = async (width, height) => {
+      if (page) await page.context().close();
+      restartOn = false;
+      const ctx = await browser.newContext({ viewport: { width, height } });
+      page = await ctx.newPage();
+      page.on("pageerror", e => errors.push(String(e)));
+      await page.addInitScript(() => localStorage.setItem("claunch_token:/", "fixture-token"));
+      await page.goto(`http://127.0.0.1:${server.address().port}`);
+      await page.waitForFunction(() => typeof applyRunGate === "function" && !!document.getElementById("notices"));
+      await page.waitForFunction(() => booted === true);
+      await page.evaluate(() => { window.runGateFeed = () => {}; });
+    };
+    const settle = () => page.evaluate(() => new Promise(done => {
+      let n = 3; const step = () => (--n ? requestAnimationFrame(step) : done());
+      requestAnimationFrame(step);
+    }));
+    // What a card draws, read off its layout: which top-level children are on
+    // screen, how many lines the title and the actions row take, and which
+    // presses can be seen.
+    const measure = (sel) => page.evaluate((sel) => {
+      const node = document.querySelector(sel);
+      if (!node) return null;
+      const shown = (el) => !!el && el.getClientRects().length > 0
+        && getComputedStyle(el).visibility !== "hidden";
+      const box = node.getBoundingClientRect();
+      const title = node.querySelector(":scope > .notice-title");
+      const actions = node.querySelector(":scope > .gate-actions");
+      const toggle = node.querySelector(".notice-fold-toggle");
+      const lineH = title ? parseFloat(getComputedStyle(title).lineHeight)
+        || parseFloat(getComputedStyle(title).fontSize) * 1.3 : 0;
+      const visibleButtons = actions ? [...actions.querySelectorAll("button")].filter(shown) : [];
+      const tops = new Set(visibleButtons.map(b => Math.round(b.getBoundingClientRect().top)));
+      const tRect = toggle && shown(toggle) ? toggle.getBoundingClientRect() : null;
+      return {
+        classes: node.className,
+        height: box.height,
+        shownChildren: [...node.children].filter(shown).map(c => c.className.split(" ")[0]),
+        titleH: title ? title.getBoundingClientRect().height : 0,
+        titleLineH: lineH,
+        titleCut: title ? title.scrollWidth > title.clientWidth : false,
+        actionsH: actions && shown(actions) ? actions.getBoundingClientRect().height : 0,
+        buttonH: visibleButtons.length ? Math.max(...visibleButtons.map(b => b.getBoundingClientRect().height)) : 0,
+        buttonRows: tops.size,
+        presses: visibleButtons.filter(b => !b.classList.contains("notice-fold-toggle"))
+          .map(b => b.textContent.trim()),
+        toggle: tRect ? toggle.textContent.trim() : null,
+        toggleInside: tRect ? tRect.left >= box.left - 1 && tRect.right <= box.right + 1 : false,
+        text: node.innerText,
+        whenShown: shown(node.querySelector(":scope > .notice-when")),
+      };
+    }, sel);
+    // Two rows: the title line and one row of buttons, plus the card's own
+    // padding and borders and the actions row's top margin.
+    const twoRowsMax = (m) => m.titleLineH * 1.5 + m.buttonH + 6 + 2 * 8 + 2 + 4;
+    const clickToggle = async (sel) => {
+      await page.evaluate((sel) => document.querySelector(`${sel} .notice-fold-toggle`).click(), sel);
+      await settle();
+    };
+
+    // 1. the restart card, folded to two rows.
+    await load(390, 844);
+    // The kind's first answer lists nothing, so the request that follows is
+    // a new arrival (claunch-0a5nk.1.1: the first answer is kept quiet).
+    await page.evaluate(() => refreshRestartGate());
+    restartOn = true;
+    await page.evaluate(() => refreshRestartGate());
+    await page.waitForSelector("#notices > .notice.gate");
+    await settle();
+    const R = "#notices > .notice.gate";
+    let m = await measure(R);
+    assert.match(m.classes, /\bfold-two-row\b/, `restart: marked two-row (${m.classes})`);
+    assert.match(m.classes, /\bfolded\b/, "restart: folded by default");
+    assert.deepEqual(m.shownChildren, ["notice-title", "gate-actions"],
+      "restart folded: only the title and the actions row are drawn");
+    assert.ok(m.titleH <= m.titleLineH * 1.5, `restart folded: the title is one line (${m.titleH} vs ${m.titleLineH})`);
+    assert.equal(m.buttonRows, 1, "restart folded: the presses are one row");
+    assert.deepEqual(m.presses, ["Approve", "Reject"], "restart folded: the answers only");
+    assert.equal(m.toggle, "▸ more", "restart folded: the toggle is on the row");
+    assert.ok(m.toggleInside, "restart folded: the toggle is inside the card");
+    assert.ok(m.height <= twoRowsMax(m), `restart folded: two rows tall (${m.height} <= ${twoRowsMax(m)})`);
+    assert.ok(!m.whenShown, "restart folded: the age line is put away");
+    assert.ok(!m.text.includes("reason:"), "restart folded: the reason is put away");
+
+    // 2. the toggle opens the card and folds it back.
+    await clickToggle(R);
+    m = await measure(R);
+    assert.ok(!/\bfolded\b/.test(m.classes), "restart open: not folded");
+    assert.ok(m.text.includes("reason: apply the new build"), "restart open: the reason is drawn");
+    assert.ok(m.text.includes("auto-approves in"), "restart open: the session line is drawn");
+    for (const label of ["Approve", "+5 min", "Reject", "Hide", "1h", "6h", "24h"]) {
+      assert.ok(m.presses.includes(label), `restart open: ${label} is drawn (${m.presses})`);
+    }
+    assert.ok(m.whenShown, "restart open: the age line is drawn");
+    assert.equal(m.toggle, "▾ less", "restart open: the toggle reads less");
+    await clickToggle(R);
+    m = await measure(R);
+    assert.match(m.classes, /\bfolded\b/, "restart: folded again by a second press");
+    assert.ok(m.height <= twoRowsMax(m), `restart refolded: two rows tall (${m.height})`);
+
+    // 3. many answers and a long title: still two rows.
+    await load(390, 844);
+    await page.evaluate(rec => applyRunGate([rec], []), MANY_ASK);
+    await settle();
+    const G = "#notices > .run-gate";
+    m = await measure(G);
+    assert.match(m.classes, /\bfold-two-row\b/, `many: marked two-row (${m.classes})`);
+    assert.match(m.classes, /\bfolded\b/, `many: folded (${m.classes})`);
+    assert.deepEqual(m.shownChildren, ["notice-title", "gate-actions"], "many folded: title and actions only");
+    assert.ok(m.titleH <= m.titleLineH * 1.5, `many folded: the title is one line (${m.titleH})`);
+    assert.ok(m.titleCut, "many folded: the long title is cut");
+    assert.equal(m.buttonRows, 1, "many folded: the seven answers do not wrap");
+    assert.ok(m.toggleInside, "many folded: the toggle stays inside the card");
+    assert.ok(m.height <= twoRowsMax(m), `many folded: two rows tall (${m.height} <= ${twoRowsMax(m)})`);
+    await clickToggle(G);
+    m = await measure(G);
+    assert.ok(m.text.includes("회차 정리가 끝났다"), "many open: the body is drawn");
+    for (const label of ["Hide", "1h", "6h", "24h"]) {
+      assert.ok(m.presses.includes(label), `many open: ${label} is drawn`);
+    }
+
+    // 4. a short card still folds its aside presses away.
+    await load(390, 844);
+    await page.evaluate(rec => applyRunGate([rec], []), SHORT_ASK);
+    await settle();
+    m = await measure(G);
+    assert.match(m.classes, /\bfolded\b/, `short: folded (${m.classes})`);
+    assert.deepEqual(m.presses, ["end", "hold"], "short folded: the answers only");
+    assert.ok(m.height <= twoRowsMax(m), `short folded: two rows tall (${m.height})`);
+    await clickToggle(G);
+    m = await measure(G);
+    assert.ok(m.presses.includes("Hide"), "short open: Hide is drawn");
+
+    // 5. a plain notice: title, then the toggle.
+    await load(390, 844);
+    await page.evaluate(() => notify("a long notice title that does not fit on one line of a phone card",
+      "first line of the sub\nsecond line of the sub\nthird line", { sticky: true, key: "plain" }));
+    await settle();
+    const P = "#notices > .notice";
+    m = await measure(P);
+    assert.match(m.classes, /\bfolded\b/, `plain: folded (${m.classes})`);
+    assert.ok(!m.text.includes("first line of the sub"), "plain folded: the sub is put away");
+    assert.ok(m.titleH <= m.titleLineH * 1.5, "plain folded: the title is one line");
+    assert.ok(m.height <= m.titleLineH * 1.5 + 30 + 2 * 8 + 4, `plain folded: two rows tall (${m.height})`);
+    await clickToggle(P);
+    m = await measure(P);
+    assert.ok(m.text.includes("first line of the sub"), "plain open: the sub is drawn");
+
+    // 6. desktop is untouched.
+    await load(1440, 900);
+    await page.evaluate(rec => applyRunGate([rec], []), MANY_ASK);
+    await settle();
+    m = await measure(G);
+    assert.ok(!/\bfold-two-row\b/.test(m.classes), `desktop: not two-row (${m.classes})`);
+    assert.match(m.classes, /\bfolded\b/, "desktop: the long card keeps the preview fold");
+    assert.ok(m.shownChildren.includes("notice-fold"), "desktop folded: the five-line preview is drawn");
+    assert.ok(m.presses.includes("Hide"), "desktop folded: Hide stays on the card");
+    await page.evaluate(() => applyRunGate([], []));
+    await page.evaluate(rec => applyRunGate([rec], []), SHORT_ASK);
+    await settle();
+    m = await measure(G);
+    assert.ok(!/\bfolded\b/.test(m.classes), `desktop: a short card is not folded (${m.classes})`);
+
+    assert.deepEqual(errors, [], "no page errors");
+    console.log("noticephonefold_browser: ok");
+  } finally {
+    await browser.close();
+    server.close();
+  }
+})().catch((e) => { console.error(e); process.exit(1); });

@@ -66546,10 +66546,24 @@ const NOTICE_FOLD_MAX_PX = 260;
    page under it. */
 const NOTICE_FOLD_PHONE_PX = 150;
 
-function noticeFoldMaxPx() {
-  const phone = typeof matchMedia === "function"
+function noticeFoldPhone() {
+  return typeof matchMedia === "function"
     && matchMedia("(max-width: 600px)").matches;
-  return phone ? NOTICE_FOLD_PHONE_PX : NOTICE_FOLD_MAX_PX;
+}
+
+function noticeFoldMaxPx() {
+  return noticeFoldPhone() ? NOTICE_FOLD_PHONE_PX : NOTICE_FOLD_MAX_PX;
+}
+
+/* On a phone a corner card folds to two rows whatever its height
+   (claunch-8czp7.4): row one is the title on one line, row two the answer
+   presses and the toggle. The body, +5 min, Hide, Remind and the age line
+   come back with the toggle (style.css, the 600px step). So a strip card on
+   a phone folds as soon as it carries anything beyond its title and its
+   answers; a history panel row keeps the height threshold. */
+function noticeFoldTwoRow(node) {
+  return noticeFoldPhone() && !!node.parentNode
+    && node.parentNode.id === "notices";
 }
 
 function noticeFoldSet(node, toggle, flip) {
@@ -66559,7 +66573,9 @@ function noticeFoldSet(node, toggle, flip) {
   toggle.textContent = folded ? "▸ more" : "▾ less";
   toggle.title = folded
     ? "show the rest of this notice"
-    : "fold this notice back to a five-line preview";
+    : node.classList.contains("fold-two-row")
+      ? "fold this notice back to its title and answers"
+      : "fold this notice back to a five-line preview";
 }
 
 /* Classify a strip card or an open panel's row once, after it is laid out:
@@ -66580,17 +66596,24 @@ function noticeFoldClassify(node) {
   const height = node.getBoundingClientRect().height;
   if (!height) return;             // hidden surface: measured again when shown
   node.__noticeFoldClassified = true;
-  if (height <= noticeFoldMaxPx()) return;
+  const twoRow = noticeFoldTwoRow(node);
+  if (!twoRow && height <= noticeFoldMaxPx()) return;
   const keep = (child) =>
     /(?:^|\s)(?:notice-title|notice-row-head|gate-actions|notice-when|notice-close)(?:\s|$)/
       .test(child.className || "");
+  const actions = [...node.children].find((c) =>
+    /(?:^|\s)gate-actions(?:\s|$)/.test(c.className || ""));
+  // The presses a folded phone card puts away with the body.
+  const secondary = twoRow && !!actions && !!actions.querySelector(
+    ":scope > .gate-extend, :scope > .gate-aside, :scope > .gate-remind");
   const fold = el("div", "notice-fold");
   for (const child of [...node.children]) {
     if (!keep(child)) fold.appendChild(child);
   }
-  if (!fold.childNodes.length) return;   // nothing but chrome: nothing to fold
-  const actions = [...node.children].find((c) =>
-    /(?:^|\s)gate-actions(?:\s|$)/.test(c.className || ""));
+  // Nothing but chrome: nothing to fold (a phone card still folds its
+  // secondary presses away).
+  if (!fold.childNodes.length && !secondary) return;
+  if (twoRow) node.classList.add("fold-two-row");
   node.insertBefore(fold, actions || null);
   const toggle = el("button", "wf-btn notice-fold-toggle", "▸ more");
   toggle.type = "button";
