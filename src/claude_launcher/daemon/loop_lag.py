@@ -16,12 +16,24 @@ That number says *that* the loop stalled, not *what* held it. The holder is
 on the loop thread's stack while the stall lasts, and nothing on the loop can
 look at it then. :class:`StallSampler` is a plain thread that watches the
 wake-ups from outside: once the loop is ``threshold`` seconds past a wake-up
-it reads the loop thread's frame (``sys._current_frames``) every
-``SAMPLE_INTERVAL`` seconds until the next wake-up, and then writes the
-stacks it saw, most frequent first, to daemon.log (claunch-1o4bz: stalls of
-up to 17s on a free-threaded daemon, the loop thread at 100% CPU throughout,
-and no external profiler able to attach -- ``ptrace_scope=1``, no root).
-It costs one clock read per ``SAMPLE_INTERVAL`` while the loop is healthy.
+it sends the loop thread ``SIGPROF`` every ``SAMPLE_INTERVAL`` seconds until
+the next wake-up, and then writes the stacks it saw, most frequent first, to
+daemon.log (claunch-1o4bz: stalls of up to 17s on a free-threaded daemon, the
+loop thread at 100% CPU throughout, and no external profiler able to attach
+-- ``ptrace_scope=1``, no root). It costs one clock read per
+``SAMPLE_INTERVAL`` while the loop is healthy.
+
+The stack is read by the loop thread itself, in the signal handler, which
+Python runs on the main thread between bytecodes; the sampler thread never
+touches another thread's frames. Reading them from outside
+(``sys._current_frames()`` and then ``f_back``) killed the daemon with
+SIGSEGV in CPython's ``frame_back_get`` (claunch-1o4bz.2: pid 777252,
+2026-11-12; reproduced in a few seconds against an asyncio workload on
+3.14.7, with the GIL on and off). Two consequences of the handler route:
+the loop must run on the main thread (it does, ``daemon/__main__.py``), and
+signals sent while the loop is inside one long C call are delivered when
+that call returns -- the stack is still the Python caller of that call, but
+the samples of that stretch arrive together and may coalesce.
 """
 
 from __future__ import annotations
@@ -31,10 +43,10 @@ import collections
 import contextlib
 import logging
 import os
-import sys
+import signal
 import threading
 import time
-from typing import Callable, Deque, Dict, List, Optional, Tuple
+from typing import Callable, Deque, List, Optional, Tuple
 
 #: Seconds between wake-ups. Short enough to catch a stall a person notices
 #: (100 ms), cheap enough to be nothing (ten timer callbacks a second).
@@ -98,13 +110,35 @@ def frame_stack(frame, depth: int = STACK_DEPTH) -> Tuple[str, ...]:
     return tuple(out)
 
 
+#: The signal the sampler sends the loop thread. SIGPROF: nothing in the
+#: daemon uses it, and a process that is not profiling ignores nothing by it.
+SAMPLE_SIGNAL = getattr(signal, "SIGPROF", None)
+
+
+def can_sample() -> Optional[str]:
+    """None when this process can sample a stall, else why it cannot.
+
+    Sampling needs the handler route (see the module docstring): a signal to
+    send, a way to aim it at one thread, and the loop on the main thread --
+    Python runs signal handlers only there."""
+    if SAMPLE_SIGNAL is None or not hasattr(signal, "pthread_kill"):
+        return "this platform has no SIGPROF/pthread_kill"
+    if threading.current_thread() is not threading.main_thread():
+        return "the event loop is not on the main thread"
+    return None
+
+
 class StallSampler:
     """Read the loop thread's stack while the loop is stalled.
 
     ``beat()`` is called on the loop at every wake-up; a background thread
-    compares the time since the last one with ``threshold``. Its reads never
-    run on the loop, so they are exactly as available during a stall as the
-    stall is long.
+    compares the time since the last one with ``threshold``. During a stall
+    it signals the loop thread, whose handler records its own stack into
+    ``_pending``; the thread drains that when the stall ends. The background
+    thread never reads a frame (claunch-1o4bz.2).
+
+    ``start``/``stop`` install and restore the handler, so they must run on
+    the main thread (the loop calls them).
     """
 
     def __init__(
@@ -114,7 +148,7 @@ class StallSampler:
         interval: float,
         sample_interval: float = SAMPLE_INTERVAL,
         clock: Callable[[], float] = time.monotonic,
-        frames: Callable[[], Dict[int, object]] = sys._current_frames,
+        poke: Optional[Callable[[], None]] = None,
     ) -> None:
         self.threshold = threshold
         #: The wake-up interval of the loop task; a beat is due this long
@@ -122,19 +156,43 @@ class StallSampler:
         self.interval = interval
         self.sample_interval = sample_interval
         self._clock = clock
-        self._frames = frames
+        #: Asks the loop thread for one sample; tests replace it.
+        self._poke = poke if poke is not None else self._signal_loop
         self._beat = clock()
         self._loop_ident: Optional[int] = None
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._recent: Deque[dict] = collections.deque(maxlen=RECENT)
+        #: Stacks the handler recorded, waiting for the sampler thread.
+        self._pending: Deque[Tuple[str, ...]] = collections.deque()
+        #: Set by the sampler thread for the length of one stall; a signal
+        #: that lands after it (sent just before the loop woke) is dropped.
+        self._collecting = False
+        self._previous_handler: object = None
+        self._installed = False
 
     def beat(self) -> None:
         self._beat = self._clock()
 
+    def _on_signal(self, signum, frame) -> None:
+        # Runs on the loop thread: the frame is this thread's own, so walking
+        # it is the same as any traceback. No logging, no locks -- the handler
+        # interrupts arbitrary code.
+        if self._collecting and frame is not None:
+            self._pending.append(frame_stack(frame))
+
+    def _signal_loop(self) -> None:
+        signal.pthread_kill(self._loop_ident, SAMPLE_SIGNAL)
+
     def start(self, loop_ident: int) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
+        if not self._installed:
+            self._previous_handler = signal.signal(SAMPLE_SIGNAL, self._on_signal)
+            # SA_RESTART: a system call the signal lands in resumes instead of
+            # failing with EINTR (Python retries most anyway, PEP 475).
+            signal.siginterrupt(SAMPLE_SIGNAL, False)
+            self._installed = True
         self._loop_ident = loop_ident
         self._beat = self._clock()
         self._stop.clear()
@@ -148,6 +206,11 @@ class StallSampler:
         thread, self._thread = self._thread, None
         if thread is not None:
             thread.join(timeout=2.0)
+        self._collecting = False
+        if self._installed:
+            self._installed = False
+            with contextlib.suppress(ValueError, TypeError, OSError):
+                signal.signal(SAMPLE_SIGNAL, self._previous_handler)
 
     def recent(self) -> List[dict]:
         return list(self._recent)
@@ -164,15 +227,28 @@ class StallSampler:
 
     def _sample_stall(self, beat: float) -> None:
         counts: "collections.Counter[Tuple[str, ...]]" = collections.Counter()
+        self._pending.clear()
+        self._collecting = True
+        pokes = 0
+        try:
+            while self._beat == beat and not self._stop.is_set():
+                if pokes < MAX_SAMPLES:
+                    self._poke()
+                    pokes += 1
+                self._stop.wait(self.sample_interval)
+        finally:
+            self._collecting = False
+        # popleft, not iteration: a handler that read _collecting just before
+        # it went False may still append, and iterating a deque that grows
+        # raises.
         samples = 0
-        while self._beat == beat and not self._stop.is_set():
-            if samples < MAX_SAMPLES:
-                frame = self._frames().get(self._loop_ident)
-                if frame is not None:
-                    counts[frame_stack(frame)] += 1
-                    samples += 1
-                del frame
-            self._stop.wait(self.sample_interval)
+        while True:
+            try:
+                stack = self._pending.popleft()
+            except IndexError:
+                break
+            counts[stack] += 1
+            samples += 1
         if self._stop.is_set() and self._beat == beat:
             return
         # The wake-up that ended the stall is the true end; reading the clock
@@ -239,7 +315,12 @@ class LoopLag:
                 self._run(), name="loop-lag"
             )
             if self.sampler is not None:
-                self.sampler.start(threading.get_ident())
+                why_not = can_sample()
+                if why_not is not None:
+                    log.info("event loop stall sampler off: %s", why_not)
+                    self.sampler = None
+                else:
+                    self.sampler.start(threading.get_ident())
 
     async def stop(self) -> None:
         if self.sampler is not None:

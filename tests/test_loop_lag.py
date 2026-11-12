@@ -95,13 +95,12 @@ def test_a_stall_is_reported_with_the_function_that_held_the_loop(caplog):
 def test_a_healthy_loop_is_never_sampled():
     calls = []
 
-    def frames():
+    def poke():
         calls.append(1)
-        return {}
 
     async def go():
         lag = LoopLag(interval=0.01, log_threshold=0.2)
-        lag.sampler._frames = frames
+        lag.sampler._poke = poke
         lag.sampler.sample_interval = 0.01
         lag.start()
         try:
@@ -159,3 +158,87 @@ def test_a_stall_sampled_from_half_the_threshold_but_ending_short_is_dropped():
     lag.sampler.sample_interval = 0.02
     asyncio.run(go(lag))
     assert lag.sampler.recent() == []
+
+
+# --- the stack is read by the loop thread itself (claunch-1o4bz.2) ---------
+#
+# Reading the loop thread's frames from the sampler thread
+# (sys._current_frames() then f_back) killed the live daemon with SIGSEGV in
+# CPython's frame_back_get. The sampler now signals the loop thread and the
+# handler walks its own stack; these pin that no other thread walks a frame.
+# The pin is structural on purpose: the crash reproduces on the free-threaded
+# build (python3.14t, 4/5 runs of 20s) and not on the GIL build this suite
+# runs on (0/3), so a stress run here would pass against the old code.
+
+import signal
+import sys
+import threading
+
+from claude_launcher.daemon import loop_lag as loop_lag_mod
+
+
+def test_every_stack_is_read_on_the_loop_thread(monkeypatch):
+    readers = []
+    real = loop_lag_mod.frame_stack
+
+    def recording(frame, *a, **kw):
+        readers.append(threading.get_ident())
+        return real(frame, *a, **kw)
+
+    def no_cross_thread_reads():
+        raise AssertionError("the sampler read another thread's frames")
+
+    monkeypatch.setattr(loop_lag_mod, "frame_stack", recording)
+    monkeypatch.setattr(sys, "_current_frames", no_cross_thread_reads)
+
+    async def go(lag):
+        lag.start()
+        try:
+            await asyncio.sleep(0.1)
+            _hold_the_loop_for_test(0.6)
+            await asyncio.sleep(0.2)
+        finally:
+            await lag.stop()
+
+    lag = LoopLag(interval=0.02, log_threshold=0.2)
+    lag.sampler.sample_interval = 0.02
+    asyncio.run(go(lag))
+    assert readers, "no stack was sampled"
+    assert set(readers) == {threading.main_thread().ident}
+    assert lag.sampler.recent()[0]["samples"] == len(readers)
+
+
+def test_stop_puts_back_the_signal_handler_it_found():
+    def mine(signum, frame):
+        pass
+
+    before = signal.signal(loop_lag_mod.SAMPLE_SIGNAL, mine)
+    try:
+        async def go():
+            lag = LoopLag(interval=0.02, log_threshold=0.2)
+            lag.start()
+            assert signal.getsignal(loop_lag_mod.SAMPLE_SIGNAL) == lag.sampler._on_signal
+            await lag.stop()
+
+        asyncio.run(go())
+        assert signal.getsignal(loop_lag_mod.SAMPLE_SIGNAL) is mine
+    finally:
+        signal.signal(loop_lag_mod.SAMPLE_SIGNAL, before)
+
+
+def test_a_loop_off_the_main_thread_runs_without_the_sampler(caplog):
+    out = {}
+
+    async def go():
+        lag = LoopLag(interval=0.02, log_threshold=0.2)
+        lag.start()
+        out["sampler"] = lag.sampler
+        await lag.stop()
+
+    with caplog.at_level("INFO", logger="claunch.daemon.loop_lag"):
+        t = threading.Thread(target=lambda: asyncio.run(go()))
+        t.start()
+        t.join()
+    assert out["sampler"] is None
+    assert "not on the main thread" in caplog.text
+
