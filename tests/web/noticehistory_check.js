@@ -1196,7 +1196,7 @@ function gotoRec(rec) {
     const w = build();
     const recs = [
       { id: "v2|r1|round/end|choose", session: "s7", cwd: "/w/s7", scope: "s7", version: 2,
-        kind: "choose", label: "end-decision", prompt: "end or continue?",
+        kind: "choose", label: "round-end-choice", prompt: "end or continue?",
         presses: [{ label: "end", path: "/api/cflow2/select",
                     body: { cwd: "/w/s7", scope: "s7", node: "round/end", option: "end", reason: "" } }] },
       { id: "move|mv-1", session: "s8", cwd: "/w/s8", scope: "s8", version: 2,
@@ -1222,7 +1222,7 @@ function gotoRec(rec) {
     check("every kind of gate draws a card", w.strip().length === 5 && w.badge() === "5",
           [w.said(), w.badge()]);
     check("each card says what it waits on",
-          /waits on your pick: end-decision/.test(w.said()) &&
+          /waits on your pick: round-end-choice/.test(w.said()) &&
             /asks you to move its run: rebase/.test(w.said()) &&
             /reached a loop limit: loop/.test(w.said()) &&
             /waits on your approval: gate/.test(w.said()) &&
@@ -2987,20 +2987,25 @@ function gotoRec(rec) {
 
      Two more criteria say where a gate's notice belongs at all:
      `history-only` keeps the row in the notification history but raises no
-     corner card (the run's release question), and `silent` puts it nowhere
-     on the dashboard (the targeted-test skip door) — not in the strip, not
-     in the history, not in the panel, not in the bell's count. The run page
-     and the terminal strip still answer both; only this page's notices
-     stop. A gate that declares neither behaves as every gate did before. */
+     corner card, and `silent` puts it nowhere on the dashboard (the
+     targeted-test skip door) — not in the strip, not in the history, not in
+     the panel, not in the bell's count. The run page and the terminal strip
+     still answer both; only this page's notices stop. A gate that declares
+     neither behaves as every gate did before.
+
+     Both fixtures name a step that nothing else matches by name: the two
+     closing questions of improv-worker-v2 are quiet by name as well
+     (checked further down), and a fixture using one of them here would test
+     that match instead of the criteria. */
   {
     const w = build();
     const rec = (id, label, criteria) => ({
       id, session: "s1", cwd: "/w/s1", scope: "s1", version: 2, kind: "ask",
       label, prompt: `${label}?`, criteria, presses: [],
     });
-    // The release question is a v2 ask; the skip door is a v2 choose.
+    // The history-only gate is a v2 ask; the silent door is a v2 choose.
     const loud = rec("ask2-loud", "landing-review", []);
-    const quiet = rec("ask2-quiet", "release-decision", ["history-only"]);
+    const quiet = rec("ask2-quiet", "landing-decision", ["history-only"]);
     const mute = { ...rec("v2-skip", "test-skip-gate", ["silent"]), kind: "choose" };
     w.api.runGateSync([loud, quiet, mute], []);
     const hasRow = (rid) => w.api.noticeHistory.some(
@@ -3016,11 +3021,11 @@ function gotoRec(rec) {
     check("silent writes no history row",
           !hasRow("v2-skip"), w.api.noticeHistory);
     // The bell counts the ordinary gate and the history-only one — the
-    // release question still waits on a person and is still listed — and
+    // history-only gate still waits on a person and is still listed — and
     // not the silent one, which this page shows nowhere.
     check("silent is counted by no bell badge", w.badge() === "2", w.badge());
     w.api.noticePanelToggle(true);
-    check("the panel lists the history-only request", /release-decision/.test(w.panel()),
+    check("the panel lists the history-only request", /landing-decision/.test(w.panel()),
           w.panel());
     check("the panel lists no row for the silent gate",
           !/test-skip-gate/.test(w.panel()), w.panel());
@@ -3029,9 +3034,12 @@ function gotoRec(rec) {
     // A card raised by an earlier poll comes down when the step turns
     // history-only, rather than standing because nothing swept it. A fresh
     // world: opening the panel puts every card away for good (claunch-paqfs).
+    // The label is a step that declares nothing by name — the two closing
+    // questions are matched by name below, so using one here would test that
+    // match instead of the criteria being checked.
     const w = build();
     const quiet = { id: "ask2-quiet", session: "s1", cwd: "/w/s1", scope: "s1",
-      version: 2, kind: "ask", label: "release-decision", prompt: "end or hold?",
+      version: 2, kind: "ask", label: "landing-review", prompt: "land it?",
       presses: [] };
     w.api.runGateSync([quiet], []);
     check("a gate that declares nothing raises its card",
@@ -3039,6 +3047,105 @@ function gotoRec(rec) {
     w.api.runGateSync([{ ...quiet, criteria: ["history-only"] }], []);
     check("and loses it when the step declares history-only",
           !w.api.cards.includes("run-gate-ask2-quiet"), w.api.cards);
+  }
+  /* --- the two closing questions raise no notification at all ----------
+     (user, 2026-11-12: `release-decision`·`end-decision` must not become a
+     notification, and the ones already made go too)
+
+     The workflow file now declares `criteria: [silent]` on both steps, which
+     the block above already proves is quiet. But a run's chart is fixed when
+     it starts (docs/cflow-v2.md 2.16): a run already standing on one of these
+     steps carries the criteria it was compiled with and would keep raising
+     cards. So the page also matches the step by name, within this workflow.
+     Checked here: that match quietens a record carrying the OLD criteria
+     (`deferrable`, `deferrable`+`history-only`), keeps a same-named step in
+     another workflow untouched, and that the one-time purge drops the rows
+     those old records wrote — and only those. */
+  {
+    const w = build();
+    const rec = (id, label, criteria, workflow) => ({
+      id, session: "s1", cwd: "/w/s1", scope: "s1", version: 2, kind: "ask",
+      label, workflow: workflow === undefined ? "improv-worker-v2" : workflow,
+      prompt: `${label}?`, criteria, presses: [],
+    });
+    // Exactly what an old chart put in the record: no `silent` anywhere.
+    const ending = rec("ask2-end", "settle/end-decision/ask-pose", ["deferrable"]);
+    const releasing = rec("ask2-rel", "settle/release-decision/ask-pose",
+                          ["deferrable", "history-only"]);
+    const other = rec("ask2-review", "landing-review", []);
+    const namesake = rec("ask2-other", "settle/end-decision/ask-pose", [], "another-workflow");
+    w.api.runGateSync([ending, releasing, other, namesake], []);
+    const hasRow = (rid) => w.api.noticeHistory.some(
+      (e) => e.gate && String(e.gate.rid) === rid);
+    check("an old-chart end-decision record raises no card",
+          !w.api.cards.includes("run-gate-ask2-end"), w.api.cards);
+    check("an old-chart release-decision record raises no card",
+          !w.api.cards.includes("run-gate-ask2-rel"), w.api.cards);
+    check("neither writes a history row",
+          !hasRow("ask2-end") && !hasRow("ask2-rel"), w.api.noticeHistory);
+    check("an ordinary gate still raises its card",
+          w.api.cards.includes("run-gate-ask2-review"), w.api.cards);
+    check("a same-named step in another workflow is untouched",
+          w.api.cards.includes("run-gate-ask2-other"), w.api.cards);
+    // A record with no workflow at all (an older daemon, a harness fixture)
+    // is not this workflow's either. Read alone, in a fresh world: the block
+    // above shares one world, and a missing card there would not say which
+    // check let it through.
+    const lone = build();
+    lone.api.runGateSync([{ id: "ask2-anon", session: "s5", cwd: "/w/s5", scope: "s5",
+      version: 2, kind: "ask", label: "settle/end-decision/ask-pose", prompt: "end?",
+      criteria: ["deferrable"], presses: [] }], []);
+    check("the name match needs the workflow's name beside it",
+          lone.api.cards.includes("run-gate-ask2-anon"), lone.api.cards);
+    check("the bell counts only those two", w.badge() === "2", w.badge());
+  }
+  {
+    // The one-time purge: rows an old chart already wrote are dropped, the
+    // rows of other steps stay, and the marks keyed by the dropped ids go
+    // with them. A second build over the same storage drops nothing more.
+    const storage = memoryStorage();
+    const row = (id, title, rid) => ({
+      id, at: BASE, title, sub: "", kind: "warn", read: true,
+      gate: { type: "ask", rid }, status: "pending",
+    });
+    storage.setItem("claunch.noticeHistory", JSON.stringify([
+      row("h-end", "s1 waits on your answer: settle/end-decision/ask-pose", "ask2-e"),
+      row("h-rel", "s2 waits on your answer: settle/release-decision/ask-pose", "ask2-r"),
+      row("h-rev", "s3 waits on your answer: landing-review", "ask2-v"),
+      { id: "h-plain", at: BASE, title: "daemon back", sub: "", kind: "" },
+    ]));
+    storage.setItem("claunch.noticeRead", JSON.stringify(
+      ["ask:ask2-e", "ask:ask2-v"]));
+    storage.setItem("claunch.noticeHidden", JSON.stringify(
+      ["ask:ask2-r", "ask:ask2-v"]));
+    storage.setItem("claunch.noticeRemind", JSON.stringify(
+      { "ask:ask2-e": { type: "ask", rid: "ask2-e", since: BASE, after: 3600000,
+                        due: BASE + 3600000 } }));
+    const w = build({ storage });
+    const titles = w.api.noticeHistory.map((e) => e.title);
+    check("the closing questions' old rows are gone",
+          !titles.some((t) => /end-decision/.test(t) || /release-decision/.test(t)), titles);
+    check("other rows stay", titles.length === 2 &&
+          titles.some((t) => /landing-review/.test(t)) &&
+          titles.some((t) => /daemon back/.test(t)), titles);
+    check("the dropped rows' read marks go with them",
+          storage.getItem("claunch.noticeRead") === JSON.stringify(["ask:ask2-v"]),
+          storage.getItem("claunch.noticeRead"));
+    check("the dropped rows' hidden marks go with them",
+          storage.getItem("claunch.noticeHidden") === JSON.stringify(["ask:ask2-v"]),
+          storage.getItem("claunch.noticeHidden"));
+    check("the dropped rows' reminders go with them",
+          storage.getItem("claunch.noticeRemind") === JSON.stringify({}),
+          storage.getItem("claunch.noticeRemind"));
+    check("the purge is marked done", !!storage.getItem("claunch.noticeQuietDecisions"),
+          storage.getItem("claunch.noticeQuietDecisions"));
+    // A row written after the purge is not swept by it: the marker holds.
+    storage.setItem("claunch.noticeHistory", JSON.stringify([
+      row("h-keep", "s4 waits on your answer: settle/end-decision/ask-pose", "ask2-x"),
+    ]));
+    const w2 = build({ storage });
+    check("a later build does not purge again",
+          w2.api.noticeHistory.length === 1, w2.api.noticeHistory);
   }
   /* --- the panel's sub tabs (claunch-slab3) ----------------------------
 

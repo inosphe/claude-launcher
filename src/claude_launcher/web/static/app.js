@@ -66149,6 +66149,7 @@ const noticeHistory = (() => {
   for (const e of rows) if (typeof e.read !== "boolean") e.read = (e.at || 0) <= seen;
   return rows;
 })();
+
 /* "<type>:<request id>" of gate cards put away by hand. */
 const gateHiddenIds = new Set(
   (() => {
@@ -66225,6 +66226,74 @@ const gateRemindIds = new Map(
 function gateRemindSave() {
   noticeSave(NOTICE_REMIND_KEY, Object.fromEntries(gateRemindIds));
 }
+
+/* --- the two closing questions are quiet, and their old rows go ---------
+   (user, 2026-11-12: `release-decision`·`end-decision` must not raise a
+   notification; the ones already made go too.)
+
+   WHICH STEP IS QUIET, BY NAME. A run's chart is fixed when it starts
+   (docs/cflow-v2.md 2.16), so a run already standing on one of these two
+   steps keeps the criteria its chart was compiled with — `deferrable`, or
+   `deferrable` + `history-only` — and would go on raising cards until it
+   ends. The steps themselves now declare `silent` (the workflow file), and
+   that covers every run started after the change; this list covers the runs
+   already standing, without a definition update per run or a restart.
+   The match reads the label the rail carries (`runtime.shown_label`, e.g.
+   `settle/end-decision/ask-pose`) and the run's workflow, so a same-named
+   step in another workflow is untouched. It may go once the gate registry
+   holds no open row for either step: after that no run predates the change.
+
+   `noticeQuietName` takes the text a rail record or a stored history row
+   names the step in: the record's `label` (`settle/end-decision/ask-pose`)
+   or the row's title (`<session> <the run's words>: <label>`). Both carry
+   the same `…/<step>/…` shape, so one match serves the live list and the
+   purge of rows written before it. */
+const QUIET_DECISION_STEPS = ["end-decision", "release-decision"];
+const QUIET_DECISION_WORKFLOW = "improv-worker-v2";
+const NOTICE_QUIET_KEY = "claunch.noticeQuietDecisions";
+
+function noticeQuietName(text) {
+  const label = String(text || "");
+  return QUIET_DECISION_STEPS.some((step) =>
+    label === step || label.includes("/" + step + "/"));
+}
+
+function noticeGateQuietStep(rec) {
+  if (!rec || rec.workflow !== QUIET_DECISION_WORKFLOW) return false;
+  return noticeQuietName(rec.label);
+}
+
+/* One pass per browser, marked by its own key: rows it drops cannot come
+   back (a quiet gate writes no row), so a second pass would only walk the
+   history. The ids of the dropped rows go out of the three stores keyed by
+   them — a read mark for a row that no longer exists would otherwise still
+   count in the panel's "Read, still open", and a reminder would come back
+   as a card for a request this page shows nowhere. */
+function noticeQuietDecisionsPurge() {
+  if (noticeLoad(NOTICE_QUIET_KEY, 0)) return;
+  const keep = [];
+  const gone = new Set();
+  for (const e of noticeHistory) {
+    if (e.gate && noticeQuietName(e.title)) { gone.add(`${e.gate.type}:${e.gate.rid}`); continue; }
+    keep.push(e);
+  }
+  if (!gone.size) { noticeSave(NOTICE_QUIET_KEY, 1); return; }
+  noticeHistory.length = 0;
+  noticeHistory.push(...keep);
+  noticeSave(NOTICE_HISTORY_KEY, noticeHistory);
+  for (const [key, ids] of [[NOTICE_HIDDEN_KEY, gateHiddenIds],
+                            [NOTICE_READ_KEY, gateReadIds]]) {
+    const before = ids.size;
+    for (const id of [...ids]) if (gone.has(id)) ids.delete(id);
+    if (ids.size !== before) noticeSave(key, [...ids]);
+  }
+  let changed = false;
+  for (const id of gone) if (gateRemindIds.delete(id)) changed = true;
+  if (changed) gateRemindSave();
+  noticeSave(NOTICE_QUIET_KEY, 1);
+}
+
+noticeQuietDecisionsPurge();
 
 function gateRemindOf(type, rid) {
   return gateRemindIds.get(`${type}:${rid}`) || null;
@@ -69842,10 +69911,15 @@ function runGateShortfall(rec) {
    that keeps its history row and panel presence but raises no corner card,
    and null for the ordinary gate that does both. The words are the same
    vocabulary noticeCriteriaOf reads; a step that declares neither behaves
-   exactly as every gate did before them. */
+   exactly as every gate did before them.
+
+   `noticeGateQuietStep` is the second door into "silent" and exists because
+   the first one cannot reach every record — see its comment, beside the
+   purge that removes the rows those records already wrote. */
 function noticeGatePlacement(rec) {
   const words = Array.isArray(rec && rec.criteria) ? rec.criteria : [];
   if (words.includes("silent")) return "silent";
+  if (noticeGateQuietStep(rec)) return "silent";
   if (words.includes("history-only")) return "history";
   return null;
 }

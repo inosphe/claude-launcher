@@ -30,14 +30,17 @@ const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 // when the page opens. Every run on today's board is a v2 run.
 const WAITING = ["s6934", "s6929", "s6912", "s6931", "worker-3x2wa"];
 
+// `closure-choice` is the fixture's step: a round-end plan gate that still
+// raises a card. The two closing questions (end-decision, release-decision)
+// went quiet on 2026-11-12 and no longer draw one.
 function railRow(session) {
   return {
     session, scope: session, cwd: "/w", workflow: "improv-worker-v2",
     gated: true, status: "waiting_approval",
     answers: [{
       kind: "ask", ask: `ask-${session}`,
-      instance: "settle/release-decision/ask-pose",
-      label: "settle/release-decision/ask-pose",
+      instance: "settle/closure-choice/ask-pose",
+      label: "settle/closure-choice/ask-pose",
       prompt: `문제: ${session} 회차 정리까지 끝났다. 이 세션을 끝낼지 정한다.`,
       prompt_md: `문제: ${session} 회차 정리까지 끝났다. 이 세션을 끝낼지 정한다.`,
       criteria: [], presses: [{ label: "end" }, { label: "hold" }],
@@ -182,8 +185,8 @@ const server = http.createServer((req, res) => {
           gated: true, status: "waiting_approval",
           answers: [{
             kind: "ask", ask: `ask-${session}`,
-            instance: "settle/release-decision/ask-pose",
-            label: "settle/release-decision/ask-pose",
+            instance: "settle/closure-choice/ask-pose",
+            label: "settle/closure-choice/ask-pose",
             prompt: `문제: ${session} 이 세션을 끝낼지 정한다.`,
             presses: [{ label: "end" }, { label: "hold" }],
             opened_at: Math.floor(Date.now() / 1000),

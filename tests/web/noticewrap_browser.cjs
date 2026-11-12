@@ -41,12 +41,15 @@ const server = http.createServer((req, res) => {
   } catch { res.statusCode = 404; res.end(); }
 });
 
-// The question of the reported screenshot: an end decision with five
+// The question of the reported screenshot: a round-end decision with five
 // answers a card can press and one that needs a reason (left to the session).
+// The step is `closure-choice` — the same shape of question and still one
+// that raises a card; the two closing questions (end-decision,
+// release-decision) went quiet on 2026-11-12 and draw none.
 const press = (label) => ({ label, path: `/api/cflow2/answer/${label}`, body: { option: label } });
 const ASK = {
-  id: "ask-wrap-1", session: "s5986", label: "settle/end-decision/ask-pose",
-  node: "settle/end-decision/ask-pose", workflow: "improv-worker-v2",
+  id: "ask-wrap-1", session: "s5986", label: "settle/closure-choice/ask-pose",
+  node: "settle/closure-choice/ask-pose", workflow: "improv-worker-v2",
   prompt: "문제: 이 세션을 끝낼지 정한다. 선택지: end (권장), auto-release, hold, new-task, self-improve.",
   presses: ["end", "auto-release", "hold", "new-task", "self-improve"].map(press)
     .concat([{ label: "reframe", path: "/api/cflow2/answer/reframe", reasonRequired: true }]),

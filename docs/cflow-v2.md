@@ -372,7 +372,11 @@ ask:
   - `history-only`: 코너의 floating 카드를 띄우지 않고 알림 기록에만 남긴다.
   - `silent`: 대시보드 어디에도 띄우지 않는다 — 카드도, 알림 기록도, 알림 창의
     대기 목록도, 종 배지의 수효도 아니다. 런 페이지와 터미널 스트립에서는 그대로
-    답할 수 있다(사용자 지시, 2026-11-09 thread th-795435).
+    답할 수 있다(사용자 지시, 2026-11-09 thread th-795435). 게이트는 조용히 열린
+    채로 남으므로, 답이 오지 않으면 그 요청은 열린 채로 서 있다 — 그 사실을
+    대시보드로 알리려면 `silent`를 쓰지 않는다. 스텝이 `silent`를 선언했으면
+    드라이버의 `flow_nudge`도 함께 끈다: 도구가 만드는 요청은 기준과 무관하게
+    카드로 그려지기 때문이다.
   나머지 말은 대시보드가 알림 자체에서
   유도한다 — `fatal`(리더가 멈춰 프로젝트가 서 있음), `blocking`(게이트 종류),
   `urgent`(`urgent: true`), `expiring`(기한이 30분 안). `deferrable`은 `urgent`나
@@ -393,8 +397,9 @@ ask:
   `boot()` 목록에 없어 첫 `pollTick`에서 처음 도는데, 그 첫 답도 같은 규칙으로
   행만 남긴다.
   `/api/cflow2/rail`의 `answers[]`와 `flow_status`의 `asks`·`choices` 항목이
-  `criteria`를 싣는다. 예: `improv-worker-v2`의 `release-decision`·`end-decision`
-  (`deferrable`, release-decision은 `history-only`도)과 `test-skip-gate`(`silent`).
+  `criteria`를 싣는다. 예: `improv-worker-v2`의 `release-decision`·`end-decision`과
+  `test-skip-gate`가 모두 `silent`다(두 종료 질문은 2026-11-12 사용자 지시로
+  조용해졌다 — 그 전에는 `deferrable`과 `deferrable`+`history-only`였다).
   `opened_at`(epoch 초)이 실린다 — 런이 그 요청으로 사람을 기다리기 시작한 시각이다.
   ask는 `asks` 기록의 `opened`(열 때 `utcnow()`)에서, `choose`는 인스턴스의
   `entered_at`에서, move는 요청의 `at`에서, 루프·방문 한도와 halt·acceptance는

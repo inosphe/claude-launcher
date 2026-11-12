@@ -38,9 +38,12 @@ const server = http.createServer((req, res) => {
 
 const press = (label) => ({ label, path: `/api/cflow2/answer/${label}`, body: { option: label } });
 const LONG = Array.from({ length: 14 }, (_, i) => `- 선택지 ${i + 1}: 세션을 어떻게 할지 정하는 긴 설명 줄이다.`).join("\n");
+// `closure-choice` is the fixture's step: a round-end plan gate that still
+// raises a card. The two closing questions (end-decision, release-decision)
+// went quiet on 2026-11-12 and no longer draw one.
 const ask = (id) => ({
-  id, session: "s" + id.replace(/\D/g, ""), label: "settle/release-decision/ask-pose",
-  node: "settle/release-decision/ask-pose", workflow: "improv-worker-v2",
+  id, session: "s" + id.replace(/\D/g, ""), label: "settle/closure-choice/ask-pose",
+  node: "settle/closure-choice/ask-pose", workflow: "improv-worker-v2",
   prompt: `문제: ${id} — 이 세션을 어떻게 할지 고른다.\n\n${LONG}`,
   presses: ["end", "hold", "new-task"].map(press),
 });
