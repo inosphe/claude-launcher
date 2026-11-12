@@ -760,6 +760,7 @@ BROWSER_CHECKS = [
         "sessiongridlineage_browser.cjs",
         "railchildline_browser.cjs",
         "termfit_browser.cjs",
+        "floatrefit_browser.cjs",
         "railreveal_browser.cjs",
         "railorphan_browser.cjs",
     "quietpoll_browser.cjs",

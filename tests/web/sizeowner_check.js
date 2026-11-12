@@ -41,8 +41,13 @@ function check(name, cond, extra) {
 function slice(name) {
   const start = src.indexOf(`function ${name}(`);
   if (start < 0) throw new Error(`cannot locate ${name} in app.js`);
+  // From the end of the parameter list, not the first `{` after the name: a
+  // destructured parameter (`function sendOwnSize({ cols, rows })`) would
+  // otherwise close the count on its own brace.
+  const open = src.indexOf(") {", start);
+  if (open < 0) throw new Error(`cannot locate ${name}'s body in app.js`);
   let depth = 0;
-  for (let j = src.indexOf("{", start); j < src.length; j++) {
+  for (let j = open + 2; j < src.length; j++) {
     if (src[j] === "{") depth++;
     else if (src[j] === "}") { depth--; if (!depth) return src.slice(start, j + 1); }
   }
@@ -137,8 +142,13 @@ function build(o) {
 
 /* --- xterm's resize event is gated on the size ------------------------- */
 {
+  // freshAttach wires this handler up; the rules it keeps now live in one
+  // function so the floating drag's settle sends through the same gate
+  // (claunch-arhf5.1). Assert them where they are written.
   const body = slice("freshAttach");
-  const hook = body.slice(body.indexOf("term.onResize("));
+  check("freshAttach wires xterm's resize event to the owner gate",
+    /term\.onResize\(sendOwnSize\);/.test(body));
+  const hook = slice("sendOwnSize");
   check("xterm's own resize reaches the daemon only from the owner",
     /if \(applyingRemoteResize\) return;[\s\S]*?if \(!sizeOwner\) return;[\s\S]*?ws\.send/.test(hook));
 }

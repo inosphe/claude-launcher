@@ -26511,6 +26511,23 @@ function requestSize() {
   ws.send(JSON.stringify({ type: "resize", cols: p.cols, rows: p.rows }));
 }
 
+/* What this viewer tells the PTY when its own grid changed size. Wired once
+   per terminal (freshAttach) and called by the floating drag's settle, so the
+   rules live in one place: a resize we applied from a server broadcast is not
+   echoed back, or two viewers (or a stale echo over a high-latency relay)
+   ping-pong forever; a drag's live refit keeps the PTY out of it, because one
+   resize per pointermove reflows the session's TUI dozens of times per drag
+   (claunch-arhf5.1); and only the size owner sizes the session (see
+   localFit). */
+function sendOwnSize({ cols, rows }) {
+  if (applyingRemoteResize) return;
+  if (floatFitQuiet) return;
+  if (!sizeOwner) return;
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "resize", cols, rows }));
+  }
+}
+
 /* The header's `take size` button: up only while another viewer holds the
    size, so this terminal mirrors a grid it did not choose. */
 function renderSizeChip() {
@@ -27666,16 +27683,7 @@ function freshAttach(name) {
   if (typeof installHostCopyRelay === "function") installHostCopyRelay(term);
   if (typeof installTerminalCommandCopy === "function") installTerminalCommandCopy(term);
   watchComposer(term);
-  term.onResize(({ cols, rows }) => {
-    // A resize we applied from a server broadcast must not be echoed back, or
-    // two viewers (or a stale echo over a high-latency relay) ping-pong forever.
-    if (applyingRemoteResize) return;
-    // Only the size owner sizes the session (see localFit).
-    if (!sizeOwner) return;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "resize", cols, rows }));
-    }
-  });
+  term.onResize(sendOwnSize);
 
   // The wheel handler belongs to this Terminal instance — freshAttach()
   // builds a new one every time, and the parked copy it replaced keeps its
@@ -31031,6 +31039,30 @@ if (typeof ResizeObserver === "function" && $("term-header")) {
   }).observe($("term-header"));
 }
 
+/* ---- the grid follows the window it is drawn in (claunch-arhf5.1) ----
+   The session's window is sized by CSS variables app.js paints, and #terminal
+   is flex-sized from it. None of that raises the page's `resize` event, so a
+   grown window left the grid at its old size in the corner and a shrunk one
+   drew the session past #terminal's edge, where `overflow: hidden` cut it —
+   the canvas never matched its box. Watch the box the grid has to fill and
+   refit when it moves, which covers every way it can: the grip, clampFloatWins
+   pulling a window back in when the page shrinks, the terminal moving into
+   and out of the window, and the column's own split. The refit is debounced
+   like every other one, and the guard keeps an observer pass that reports the
+   same box from costing a second one. */
+let termBoxW = -1;
+let termBoxH = -1;
+if (typeof ResizeObserver === "function" && $("terminal")) {
+  new ResizeObserver(() => {
+    const box = $("terminal");
+    if (!box) return;
+    if (box.clientWidth === termBoxW && box.clientHeight === termBoxH) return;
+    termBoxW = box.clientWidth;
+    termBoxH = box.clientHeight;
+    refitSoon(60);
+  }).observe($("terminal"));
+}
+
 /* One write per gesture, at release: localStorage is not a place to stream
    pointer events into. A pane window keeps its box under its kind; the
    session window keeps its own. */
@@ -31060,6 +31092,63 @@ function writeWinBox(host, box) {
    compound on itself. Delegated from #main so one pair of listeners serves
    the session window and every pane window. */
 let floatDrag = null;   // non-null only mid-drag
+let floatFitQuiet = false;      // a size drag's live refit must not reach the PTY
+
+/* Sizing a window repaints its box many times a second, and the grid is
+   flex-sized from that box. Waiting for the debounced refit would leave the
+   session drawn at the size the hand started from for the whole drag — cut
+   off when the window shrinks, short of the frame when it grows. So the grid
+   is refit once per animation frame while a size drag runs.
+
+   The PTY stays out of it (floatFitQuiet): one resize per pointermove reflows
+   the session's TUI dozens of times per drag, over the relay. The release
+   sends this viewer's size once, at the box the window came to rest in —
+   unconditionally, because the live refits may already have left the grid at
+   that size and a no-change fit would send nothing (floatFitSettle). A viewer
+   that does not own the size never fit()s here; it keeps mirroring the
+   owner's grid and only shortens its own glyphs (fitView). */
+let floatFitFrame = 0;
+
+function floatFitQuietly(fn) {
+  const was = floatFitQuiet;
+  floatFitQuiet = true;
+  try { fn(); } finally { floatFitQuiet = was; }
+}
+
+function floatFitLive() {
+  if (floatFitFrame) return;
+  const schedule = typeof requestAnimationFrame === "function"
+    ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
+  floatFitFrame = schedule(() => {
+    floatFitFrame = 0;
+    if (!canFit()) return;
+    floatFitQuietly(() => {
+      if (!sizeOwner) { fitView(); return; }
+      setRenderFont(fontSize);
+      fitAddon.fit();
+    });
+  });
+}
+
+/* The end of a size drag: land the grid on the final box, then tell the PTY
+   the size this viewer settled on — one frame per manipulation, not zero
+   (the live refits swallowed theirs) and not one per pointermove. The send is
+   made here rather than left to the fit's own resize event because the live
+   refit may already have left the grid at that size, and a no-change fit
+   fires nothing. */
+function floatFitSettle() {
+  if (floatFitFrame) {
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(floatFitFrame);
+    floatFitFrame = 0;
+  }
+  if (!canFit()) return;
+  floatFitQuietly(() => {
+    if (!sizeOwner) { if (!sizeHeld) requestSize(); fitView(); return; }
+    setRenderFont(fontSize);
+    fitAddon.fit();
+  });
+  if (sizeOwner && term) sendOwnSize({ cols: term.cols, rows: term.rows });
+}
 
 function floatWinOf(e) {
   const t = e.target;
@@ -31125,13 +31214,17 @@ $("main").addEventListener("pointermove", (e) => {
                              box.main.height - top - FLOAT_MIN_H))) };
   }
   paintWinBox(floatDrag.host, floatDrag.live);
+  // Only the session's window holds the grid; sizing a pane window leaves the
+  // terminal's box alone and needs no refit.
+  if (mode === "size" && floatDrag.host.dataset.kind === SESSION_WIN) floatFitLive();
 });
 const endFloatDrag = (e) => {
   if (!floatDrag || (e && e.pointerId !== floatDrag.id)) return;
-  const { host, live, box } = floatDrag;
+  const { host, mode, live, box } = floatDrag;
   host.classList.remove("float-dragging");
   floatDrag = null;
   writeWinBox(host, live || box);
+  if (mode === "size" && host.dataset.kind === SESSION_WIN) floatFitSettle();
 };
 $("main").addEventListener("pointerup", endFloatDrag);
 $("main").addEventListener("pointercancel", endFloatDrag);

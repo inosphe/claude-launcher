@@ -202,6 +202,7 @@ function build(o = {}) {
   const ctx = {};
   new Function(
     "exports", "$", "document", "BASE", "localStorage", "MOBILE_MQ", "refitSoon",
+    "canFit",
     "refreshQaRail", "refreshThreadsRail", "refreshPlanRail", "calls", "el",
     prelude +
     sliceTo("const SESSLAYOUT_KEY =", "/* Bind the terminal to a session") +
@@ -221,6 +222,9 @@ function build(o = {}) {
     expose
   )(ctx, (id) => nodes[id], { body }, "/", storage,
     { matches: !!o.narrow }, () => calls.refits++,
+    // No grid in this stub: the refit these checks assert is wired (the calls
+    // it makes) is measured for real in floatrefit_browser.cjs.
+    () => false,
     () => calls.panels++, () => calls.panels++, () => calls.panels++, calls,
     (tag, cls, text) => {
       const n = node(tag);
@@ -826,6 +830,17 @@ check("the markup carries the session's window and its way out",
       && /id="term-session-dock"/.test(html));
 check("a shrinking window re-clamps every window, not one",
       /clampFloatWins\(\);/.test(app));
+// The grid is drawn in the window's box, and that box is painted with CSS
+// variables no `resize` event follows (claunch-arhf5.1). floatrefit_browser.cjs
+// measures what that costs and what the fix owes; this only holds the wiring
+// in place for the runs that have no playwright.
+check("the grid is refit when the box it is drawn in changes",
+      /new ResizeObserver\(\(\) => \{[\s\S]{0,700}refitSoon\(60\);[\s\S]{0,80}\)\.observe\(\$\("terminal"\)\)/.test(app));
+check("...and while a size drag is still moving",
+      /mode === "size" && floatDrag\.host\.dataset\.kind === SESSION_WIN\) floatFitLive\(\);/.test(app)
+      && /mode === "size" && host\.dataset\.kind === SESSION_WIN\) floatFitSettle\(\);/.test(app));
+check("a drag's live refit keeps the PTY out of it",
+      /function sendOwnSize\(\{ cols, rows \}\) \{[\s\S]{0,300}floatFitQuiet\) return;/.test(app));
 check("the conversation pane's tab press hands over the record's kind",
       /onMode: \(m\) => setPaneMode\(name, rec\.kind, m\)/.test(app));
 
