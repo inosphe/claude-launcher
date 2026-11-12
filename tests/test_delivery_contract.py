@@ -54,6 +54,7 @@ RAW_WRITER_ALLOWLIST = {
     ("daemon/ws.py", "_pump_from_client"): "raw keyboard passthrough over WebSocket (terminal_ws receive loop)",
     ("daemon/ws.py", "_shell_ws"): "raw keystroke passthrough to a raw shell pty — the CLI tab's (cli_ws) or a session's own (session_shell_ws)",
     ("daemon/vm_api.py", "_materialize"): "Path.write_bytes of a decoded screenshot into the VM shots directory -- a file, not a pty",
+    ("daemon/clipty.py", "write_bytes"): "SessionShell.write_bytes overrides ShellPty.write_bytes to count the pane's keystrokes as shell activity (claunch-2v5cp) and passes them on via super() -- the same unmanaged shell pty, not an agent message",
     ("daemon/clipty.py", "accept"): "the user accepted a proposed line into a session's own shell — a keystroke-equivalent on an unmanaged pty, not an agent message; there is no Session.deliver here",
 }
 

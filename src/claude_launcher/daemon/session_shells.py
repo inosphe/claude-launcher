@@ -31,7 +31,8 @@ import asyncio
 import logging
 from typing import Callable, Dict, Optional
 
-from . import clipty
+from .. import store
+from . import clipty, shell_nudge
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +49,8 @@ class SessionShells:
         self._manager = manager
         self._factory = factory or self._spawn
         self._shells: Dict[str, clipty.SessionShell] = {}
+        #: Each shell's automatic-nudge schedule (claunch-2v5cp), by name.
+        self._nudgers: Dict[str, shell_nudge.ActivityNudger] = {}
 
     def _spawn(self, name: str) -> clipty.SessionShell:
         """A shell for ``name``, in that session's working directory."""
@@ -70,7 +73,45 @@ class SessionShells:
         if shell is None:
             shell = self._factory(name)
             self._shells[name] = shell
+            self._attach_nudger(name, shell)
         return shell
+
+    # ------------------------------------------------------------------ #
+    # automatic nudges from shell activity (claunch-2v5cp)
+    # ------------------------------------------------------------------ #
+    def _attach_nudger(self, name: str, shell) -> None:
+        if not hasattr(shell, "on_activity"):
+            return
+        nudger = shell_nudge.ActivityNudger(
+            lambda counts: self._send_activity_nudge(name, shell, counts),
+            cooldown=_config_cooldown,
+        )
+        self._nudgers[name] = nudger
+        shell.on_activity = nudger.event
+
+    def nudger(self, name: str) -> Optional[shell_nudge.ActivityNudger]:
+        return self._nudgers.get(name)
+
+    def _send_activity_nudge(self, name: str, shell, counts: dict) -> bool:
+        """Hand the nudge to ``name``'s terminal; ``False`` if nothing went.
+
+        The block is a factory, rendered again when the terminal is free
+        (``Session.queue_delivery``): the unread count it names is the one
+        at delivery, and an empty render (the session read everything
+        while it waited) cancels the send.
+        """
+        if not _config_enabled():
+            return False
+        if not shell.activity_nudge_text(counts):
+            return False
+        try:
+            session = self._manager.get(name)
+        except Exception:  # noqa: BLE001 -- the session is gone
+            return False
+        queue = getattr(session, "queue_delivery", None)
+        if session is None or queue is None or getattr(session, "exited", False):
+            return False
+        return bool(queue(lambda: shell.activity_nudge_text(counts)))
 
     def drop(self, name: str) -> None:
         """Forget ``name``'s shell and shut its child down.
@@ -79,6 +120,9 @@ class SessionShells:
         is scheduled on the loop, which is where ``ShellPty.shutdown``
         belongs anyway (it awaits the child's exit).
         """
+        nudger = self._nudgers.pop(name, None)
+        if nudger is not None:
+            nudger.close()
         shell = self._shells.pop(name, None)
         if shell is None:
             return
@@ -97,7 +141,26 @@ class SessionShells:
         """Drop every shell — the daemon is going away."""
         shells = list(self._shells.values())
         self._shells.clear()
+        for nudger in self._nudgers.values():
+            nudger.close()
+        self._nudgers.clear()
         await asyncio.gather(*(s.shutdown() for s in shells), return_exceptions=True)
+
+
+def _config_enabled() -> bool:
+    try:
+        return bool(store.daemon_config().get("shell_activity_nudge", True))
+    except Exception:  # noqa: BLE001 -- an unreadable config keeps the default
+        return True
+
+
+def _config_cooldown() -> float:
+    try:
+        return store.daemon_config().get(
+            "shell_activity_nudge_cooldown", shell_nudge.DEFAULT_COOLDOWN
+        )
+    except Exception:  # noqa: BLE001
+        return shell_nudge.DEFAULT_COOLDOWN
 
 
 async def _close_session_shells(app) -> None:
