@@ -150,7 +150,7 @@
     (`<런처 홈>/basetemp/<세션>-<job>w`)와 다른 세션의 basetemp를 지우지 않는다.
     정리는 스윕이 비어 있는 구간에, 사용자 승인 범위에서만 한다.
     pytest는 explicit basetemp 안의 테스트 디렉터리가 사라지면 `FileNotFoundError`로
-    실패한다(스윕 job ca5e348e 원인 미상, 삭제 주체 미기록).
+    실패한다(원인 미상, 삭제 주체 미기록).
   - **이미 `/tmp`를 왕복시킨 측정이 있으면 다시 잰다.** 값이 맞았는지가 아니라
     근거가 섰는지가 문제다.
   - 손으로 친 재현 스크립트는 `uv run --no-sync python tools/isolated_home.py --
@@ -169,6 +169,10 @@
 이 저장소에만 해당하는 수치와 상태를 남긴다. 팩이 오프닝에 없으면 `prompt_pack`으로
 읽는다.
 
+테스트 규칙은 그 팩 하나가 아니다 — 격리는 `test-isolation`(이 저장소에서는 오프닝에
+늘 실린다), pytest가 아닌 명령은 `non-pytest-project`, 산출물 경로는 `common`이
+정한다. `test-policy`의 「이 팩이 정하지 않는 것」 절이 그 구분을 담는다.
+
 - 꼬리에 들어가는 테스트(`821da79b` 기준, 전체 수집 11,077건):
 
   | 원천 마커 | 건수 | 위치 | 상태 |
@@ -178,7 +182,7 @@
   | `browser` | 57 | `test_web_topology.py::test_browser_harness` (`BROWSER_CHECKS`) | 신규 마커. Playwright가 없으면 모두 skip |
 
   합계 204건이고 나머지 10,873건이 T0·T1 대상이다. 소요 시간 근거는 아직 없다.
-  `--durations` 데이터(형제 작업 s29qf3-tc1)가 도착하기 전까지
+  `--durations` 데이터가 도착하기 전까지
   위 세 마커 이외의 느린 테스트는 후보로만 두며 마커를 붙이지 않았다.
 - `tests/test_test_tiers.py`는 `SOURCE_MARKERS`를 위 표의 세 마커
   (`worktree`, `slow_shim`, `browser`)에 고정한다. 마커를 더하거나 빼려면 이 표와
@@ -289,7 +293,7 @@
   종전 `noticeplace_browser.cjs` 는 첫 세션 행을 기다렸는데 그 행은
   `boot()` 완료 전에 그려져 로딩 창에 걸렸고, 배치가 올바른 페이지에서도 8회 중 3회
   실패했다(`0a7d5cac4` 이 고침). 그 간헐 실패가 회차 변경과 무관한
-  `PREEXISTING FAILURES` 로 관측된 기록이 gds6-51pq 다. 로딩 중 알림 자체를 재는
+  `PREEXISTING FAILURES` 로 관측된 기록이 있다. 로딩 중 알림 자체를 재는
   `noticeload_browser.cjs` 는 그 규칙을 재는 하네스이므로 이 절의 대상이 아니다.
 
 --- 
