@@ -106,9 +106,26 @@
            changed rarely, so on the bar it sits in ⋯ (observer page only,
            observer.css). -->
       <label id="observer-mobile-scope" class="m-act" title="켜면 observe-pin 한 세션만 관찰합니다"><input type="checkbox" id="observer-mobile-scope-pinned"> 고정만</label>
-      <button id="m-pause" class="m-act hidden" type="button" role="menuitem">pause</button>
-      <button id="m-kill" class="m-act hidden" type="button" role="menuitem">kill</button>
-      <button id="m-archive" class="m-act hidden" type="button" role="menuitem">archive</button>
+      <!-- The session header (#term-header) goes down on a phone with all of
+           its controls (claunch-8czp7.2). These three groups hold them,
+           rebuilt from the header each time ⋯ opens (syncMobileHeaderMenu),
+           so a control added to the header later shows up here too. Each
+           item is a proxy that clicks the header's own control. -->
+      <div class="m-group" data-m-group="panel" role="group" aria-label="패널">
+        <div class="m-group-head" aria-hidden="true">패널</div>
+        <div class="m-gen"></div>
+      </div>
+      <div class="m-group" data-m-group="session" role="group" aria-label="세션 조작">
+        <div class="m-group-head" aria-hidden="true">세션 조작</div>
+        <div class="m-gen"></div>
+      </div>
+      <div class="m-group" data-m-group="end" role="group" aria-label="종료">
+        <div class="m-group-head" aria-hidden="true">종료</div>
+        <div class="m-gen"></div>
+        <button id="m-pause" class="m-act hidden" type="button" role="menuitem">pause</button>
+        <button id="m-kill" class="m-act hidden" type="button" role="menuitem">kill</button>
+        <button id="m-archive" class="m-act hidden" type="button" role="menuitem">archive</button>
+      </div>
     </div>
   </div>
 

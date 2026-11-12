@@ -773,6 +773,7 @@ BROWSER_CHECKS = [
         "vmoff_browser.cjs",
         "terminputlayout_browser.cjs",
         "mobiletop_browser.cjs",
+        "mobileheadermenu_browser.cjs",
         "mobiletabs_browser.cjs",
         "mobiletokens_browser.cjs",
         "mobiledetail_browser.cjs",
