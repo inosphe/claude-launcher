@@ -4310,6 +4310,58 @@ PR은 닫고 브랜치는 지웠다.
   `hold`로 가린다. 심사하지 않은 커밋이 origin에 올라간다는 위험은 사용자가 이 처리를
   선택했으므로 허용 범위다(th-7397df, th-b6e126).
 
+### 리더의 원격 동기화 입력 `remote_sync` (`improv-leader-v2`, claunch-z4yqk)
+
+리더가 로컬 master와 원격을 맞추는 범위는 입력 하나로 정한다. `set_by: [user]`라서
+런 도중에 사람이 바꾼다(런 페이지 inputs 편집기, `claunch cflow2 input remote_sync
+<값> --user`, `POST /api/cflow2/input`). 에이전트(`flow_input`)는 바꾸지 못한다.
+
+```yaml
+remote_sync: {type: enum, choices: [off, pr, all], default: pr, set_by: [user]}
+```
+
+| 값 | 스크립트 옵션 | 동작 |
+|---|---|---|
+| `off` | 없음 | 위 절(claunch-0qg16)의 측정·승인 게이트·ff-only push만 돈다. 회차 시작 pull, 갈라짐 재생, 배치 뒤 push는 하지 않는다 |
+| `pr` | `--rebase --remotes pr` | PR 대상 원격(`--remote`를 주지 않으면 `claunch cflow2 pr-preflight`의 `remote`, 읽지 못하면 origin)과 맞춘다 |
+| `all` | `--rebase --remotes all` | `pr`에 더해 나머지 원격(미러)도 fast-forward 관계일 때만 맞춘다 |
+
+그래프는 바뀌지 않는다. 값을 읽는 노드는 `intake`, `ahead-check`, `ahead-push`,
+`integrate`이고(`claunch cflow2 validate`의 입력 의존 표), 값이 바뀐 뒤 렌더링되는
+프롬프트가 새 값을 따른다.
+
+| 자리 | 명령 | 비고 |
+|---|---|---|
+| 회차 시작(`intake`) | `--check <옵션>` | PR 원격에 push하지 않는다. 앞선 커밋은 다음 통합 창의 승인 게이트가 push한다 |
+| 통합 창 앞(`ahead-check`) | `--check <옵션>` | 갈라짐은 재생한 뒤 `ahead`면 기존 게이트로 간다 |
+| 승인 뒤(`ahead-push`) | `--push <옵션>` | |
+| 배치 뒤(`integrate`) | `--push-only --remotes <pr\|all>` | 리더가 심사한 머지만 push하므로 게이트가 없다. 당겨 오거나 다시 쓰지 않는다. 원격이 그사이 움직였으면 `remote-moved`로 멈추고 알린다 |
+
+- 재생(`--rebase`)은 `git pull --rebase=merges`에 해당한다. `git rebase
+  --rebase-merges`는 --no-ff로 착지한 워커 커밋까지 다시 만들어 착지 tip이 master의
+  조상에서 빠진다(`tests/test_sync_local_master.py::test_git_rebase_merges_would_drop_the_landed_tip`).
+  그러면 착지 큐의 landed 판정과 워커의 `merged <hash>` 근거가 성립하지 않는다.
+  스크립트는 임시 detached 워크트리에서 `<remote>/master` 위에 first-parent 줄을
+  차례로 적용한다. 머지는 같은 둘째 부모로 `--no-ff` 머지(원래 메시지·작성자)하고
+  일반 커밋은 cherry-pick한다. master는 그 뒤에 `update-ref <new> <old>`로, master가
+  체크아웃된 워크트리가 있으면 깨끗한 트리에서만 `reset --keep`으로 옮긴다.
+- 재생을 거절하는 경우(종료 코드 1, 아무것도 옮기지 않음): 다시 쓸 커밋이 지연 스윕에
+  기록된 머지(`refs/heads/delayed-sweep/*`, 큐와 pause가 그 SHA로 묶인다)이면
+  `recorded`, 적용이 충돌하면 `replay-conflict`, 머지된 tip이 빠지면 `tips-lost`.
+  PR-only 관리 대상과 정책 조회 실패는 다시 쓰지 않는다(`managed`·`policy-unknown`,
+  종료 코드 2).
+- 미러(`all`): 로컬보다 fast-forward로 앞선 미러는 로컬로 당겨 온다. 그 커밋은 PR
+  원격에 대해 앞섬으로 세어져 승인 게이트를 지난다. 뒤처진 미러에는 PR 원격이 공개한
+  tip만 push한다. 갈라진 미러와 master가 없는 미러는 건너뛰고 출력의 `mirrors`
+  (`remote`, `action`: `none`·`pulled`·`pushed`·`diverged`·`no-base`·`skipped`·
+  `push-rejected`·`error`)에 남긴다. 미러는 종료 코드를 바꾸지 않는다.
+- PR 동작과의 관계: PR 후보의 머지는 원격에서 일어나고 로컬 master는 PR 머지 절차
+  6의 ff-only로 따라간다. 동기화는 그 ff를 대신하지 않고, 배치 전에 로컬과 원격을
+  같게 만들어 둔다. 재생과 push는 master만 다루며 워커의 PR 브랜치와 head를 바꾸지
+  않는다.
+- 출력 JSON에 더해지는 키: `remotes`, `mode`(`check`·`push`·`push-only`),
+  `rebased`(`from`, `onto`, `to`, `replayed`, `tips`), `mirrors`.
+
 ### 리더의 단계별 사후 검증 (claunch-61xvf)
 
 `improv-leader-v2`는 각 성공한 PR/로컬 머지 직후 그 누적 결과를

@@ -193,11 +193,203 @@ def test_a_rejected_push_is_reported_not_forced(repos, monkeypatch):
 def test_main_prints_one_json_object_and_returns_the_exit_code(repos, capsys):
     _, leader, _ = repos
     commit(leader, "a.txt", "s7083")
-    assert slm.main(["--repo", str(leader), "--check"], policy=lambda _r: False) == 0
+    assert slm.main(["--repo", str(leader), "--check"], policy=lambda _r: False,
+                    target=lambda _r: None) == 0
     rep = json.loads(capsys.readouterr().out)
     assert rep["action"] == "ahead" and rep["mode"] == "check"
+    assert rep["remote"] == "origin"  # no PR remote readable: origin
 
 
 def test_main_requires_a_mode(repos):
     with pytest.raises(SystemExit):
         slm.main(["--repo", "."])
+
+
+# ---------------------------------------------------------------- claunch-z4yqk
+# remote_sync: --rebase replays diverged local-only commits keeping merged tips,
+# --push-only pushes after a batch, --remotes all adds mirrors.
+
+
+def diverge_with_a_landed_worker(leader, other):
+    """origin moves (other) while local master holds a --no-ff landing of a worker
+    branch plus a direct commit: the shape a leader's master has between batches."""
+    git(leader, "checkout", "-q", "-b", "worker")
+    commit(leader, "w.txt", "s9001")
+    tip = git(leader, "rev-parse", "HEAD")
+    git(leader, "checkout", "-q", "master")
+    git(leader, "merge", "-q", "--no-ff", "-m", "Merge worker", "worker")
+    commit(leader, "direct.txt", "s9002")
+    commit(other, "theirs.txt")
+    git(other, "push", "-q", "origin", "master")
+    return tip
+
+
+def test_git_rebase_merges_would_drop_the_landed_tip(repos):
+    # the reason for the replay: plain --rebase-merges re-creates the worker commit
+    origin, leader, other = repos
+    tip = diverge_with_a_landed_worker(leader, other)
+    git(leader, "fetch", "-q", "origin")
+    git(leader, "rebase", "-q", "--rebase-merges", "origin/master")
+    assert subprocess.run(["git", "-C", str(leader), "merge-base", "--is-ancestor", tip,
+                           "master"]).returncode != 0
+
+
+@pytest.mark.parametrize("on_master", [True, False])
+def test_rebase_replays_on_the_remote_and_keeps_the_landed_tip(repos, on_master):
+    origin, leader, other = repos
+    tip = diverge_with_a_landed_worker(leader, other)
+    old = git(leader, "rev-parse", "master")
+    if not on_master:
+        git(leader, "checkout", "-q", "-b", "feature")
+    before = origin_tip(origin)
+    code, rep = slm.sync(str(leader), policy=lambda _r: False, rebase=True)
+    assert (code, rep["action"], rep["ahead"], rep["behind"]) == (0, "ahead", 3, 1)
+    assert rep["rebased"]["from"] == old and rep["rebased"]["onto"] == before
+    assert rep["rebased"]["tips"] == [tip] and rep["rebased"]["replayed"] == 2
+    new = git(leader, "rev-parse", "master")
+    assert git(leader, "merge-base", "master", "origin/master") == before
+    assert subprocess.run(["git", "-C", str(leader), "merge-base", "--is-ancestor", tip,
+                           new]).returncode == 0
+    # the merge keeps its shape and message; the trailers survive
+    assert git(leader, "log", "-1", "--format=%P", "master~1").split()[1] == tip
+    assert "Claunch-Session: s9002" in git(leader, "log", "-1", "--format=%B", "master")
+    assert origin_tip(origin) == before  # --check never pushes
+    assert git(leader, "worktree", "list").count("\n") == 0  # temp worktree removed
+    head = "master" if on_master else "feature"
+    assert git(leader, "rev-parse", "--abbrev-ref", "HEAD") == head
+    if on_master:
+        assert (leader / "direct.txt").exists() and (leader / "theirs.txt").exists()
+    code, rep = slm.sync(str(leader), policy=lambda _r: False, rebase=True, push=True)
+    assert (code, rep["action"]) == (0, "pushed")
+    assert origin_tip(origin) == new
+
+
+def test_rebase_refuses_to_rewrite_a_recorded_delayed_sweep_merge(repos):
+    origin, leader, other = repos
+    diverge_with_a_landed_worker(leader, other)
+    merge = git(leader, "rev-parse", "master~1")
+    git(leader, "update-ref", f"refs/heads/delayed-sweep/s29/{merge}", merge)
+    old = git(leader, "rev-parse", "master")
+    code, rep = slm.sync(str(leader), policy=lambda _r: False, rebase=True)
+    assert (code, rep["action"], rep["recorded"]) == (1, "recorded", [merge])
+    assert git(leader, "rev-parse", "master") == old
+
+
+def test_a_replay_conflict_moves_nothing(repos):
+    origin, leader, other = repos
+    (other / "base.txt").write_text("theirs")
+    git(other, "commit", "-qam", "theirs")
+    git(other, "push", "-q", "origin", "master")
+    (leader / "base.txt").write_text("mine")
+    git(leader, "commit", "-qam", "mine")
+    old = git(leader, "rev-parse", "master")
+    code, rep = slm.sync(str(leader), policy=lambda _r: False, rebase=True)
+    assert (code, rep["action"], rep["at"]) == (1, "replay-conflict", old)
+    assert git(leader, "rev-parse", "master") == old
+    assert (leader / "base.txt").read_text() == "mine"
+    assert git(leader, "worktree", "list").count("\n") == 0
+
+
+def test_rebase_on_a_dirty_master_checkout_moves_nothing(repos):
+    origin, leader, other = repos
+    diverge_with_a_landed_worker(leader, other)
+    old = git(leader, "rev-parse", "master")
+    (leader / "base.txt").write_text("dirty")
+    code, rep = slm.sync(str(leader), policy=lambda _r: False, rebase=True)
+    assert (code, rep["action"]) == (3, "error")
+    assert git(leader, "rev-parse", "master") == old
+    assert (leader / "base.txt").read_text() == "dirty"
+
+
+@pytest.mark.parametrize("pr_only, action", [(True, "managed"), (None, "policy-unknown")])
+def test_a_pr_only_or_unknown_repository_is_not_rewritten(repos, pr_only, action):
+    origin, leader, other = repos
+    diverge_with_a_landed_worker(leader, other)
+    old = git(leader, "rev-parse", "master")
+    code, rep = slm.sync(str(leader), policy=lambda _r: pr_only, rebase=True)
+    assert (code, rep["action"]) == (2, action)
+    assert git(leader, "rev-parse", "master") == old
+
+
+def test_push_only_pushes_the_batch_and_stops_when_the_remote_moved(repos):
+    origin, leader, other = repos
+    commit(leader, "merged.txt", "s29")
+    code, rep = slm.sync(str(leader), policy=lambda _r: False, push_only=True)
+    assert (code, rep["action"], rep["mode"]) == (0, "pushed", "push-only")
+    assert origin_tip(origin) == git(leader, "rev-parse", "master")
+    commit(other, "x.txt")
+    git(other, "pull", "-q", "--no-rebase", "origin", "master")
+    git(other, "push", "-q", "origin", "master")
+    commit(leader, "next.txt", "s29")
+    old = git(leader, "rev-parse", "master")
+    code, rep = slm.sync(str(leader), policy=lambda _r: False, push_only=True)
+    assert (code, rep["action"]) == (1, "remote-moved")
+    assert git(leader, "rev-parse", "master") == old  # no pull, no rewrite
+
+
+@pytest.fixture
+def mirrored(repos, tmp_path):
+    origin, leader, other = repos
+    mirrors = {}
+    for name in ("behind", "ahead", "split", "empty"):
+        bare = tmp_path / f"{name}.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "master", str(bare)], check=True)
+        if name != "empty":
+            git(leader, "push", "-q", str(bare), "master")
+        git(leader, "remote", "add", name, str(bare))
+        mirrors[name] = bare
+    commit(leader, "local.txt")  # what origin and every mirror lacks
+    git(leader, "push", "-q", "origin", "master")
+    # ahead: one more commit on top of origin; split: a commit on the old base
+    clone = tmp_path / "mirror-work"
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True,
+                   capture_output=True)
+    commit(clone, "mirror-only.txt")
+    git(clone, "push", "-q", str(mirrors["ahead"]), "HEAD:refs/heads/master", "--force")
+    split = tmp_path / "split-work"
+    subprocess.run(["git", "clone", "-q", str(mirrors["split"]), str(split)], check=True,
+                   capture_output=True)
+    commit(split, "split-only.txt")
+    git(split, "push", "-q", "origin", "HEAD:refs/heads/master")
+    return origin, leader, mirrors
+
+
+def test_all_remotes_pull_a_fast_forward_mirror_and_push_the_published_tip(mirrored):
+    origin, leader, mirrors = mirrored
+    published = origin_tip(origin)
+    code, rep = slm.sync(str(leader), policy=lambda _r: False, rebase=True, remotes="all")
+    rows = {r["remote"]: r for r in rep["mirrors"]}
+    assert code == 0 and rep["action"] == "ahead"  # the mirror's commit waits for the gate
+    assert rows["ahead"]["action"] == "pulled"
+    assert rows["behind"]["action"] == "pushed" and rows["behind"]["to"] == published
+    assert git(mirrors["behind"], "rev-parse", "master") == published
+    assert rows["split"]["action"] == "diverged"
+    assert rows["empty"]["action"] == "no-base"
+    assert origin_tip(origin) == published
+    code, rep = slm.sync(str(leader), policy=lambda _r: False, rebase=True, remotes="all",
+                         push=True)
+    rows = {r["remote"]: r for r in rep["mirrors"]}
+    assert (code, rep["action"]) == (0, "pushed")
+    tip = git(leader, "rev-parse", "master")
+    assert origin_tip(origin) == tip
+    assert git(mirrors["behind"], "rev-parse", "master") == tip
+    assert rows["split"]["action"] == "diverged"  # never forced
+
+
+def test_pr_remotes_leave_mirrors_alone(mirrored):
+    origin, leader, mirrors = mirrored
+    before = git(mirrors["behind"], "rev-parse", "master")
+    code, rep = slm.sync(str(leader), policy=lambda _r: False, rebase=True)
+    assert code == 0 and "mirrors" not in rep
+    assert git(mirrors["behind"], "rev-parse", "master") == before
+
+
+def test_main_resolves_the_pr_remote_and_passes_the_flags(repos, capsys):
+    origin, leader, other = repos
+    git(leader, "remote", "rename", "origin", "upstream")
+    diverge_with_a_landed_worker(leader, other)
+    args = ["--repo", str(leader), "--check", "--rebase", "--remotes", "pr"]
+    assert slm.main(args, policy=lambda _r: False, target=lambda _r: "upstream") == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert (rep["remote"], rep["action"], rep["remotes"]) == ("upstream", "ahead", "pr")
+    assert "rebased" in rep

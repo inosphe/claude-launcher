@@ -522,7 +522,7 @@ def test_ahead_master_stands_a_timed_approval_gate_not_a_free_question():
     check = _flat(by_label["ahead-check"].get("prompt"))
     for needle in ("tools/sync_local_master.py --repo <대상 저장소> --check",
                    "이 명령은 push하지 않는다", "`emergency_nudge`를 한 번 부른다",
-                   "체크아웃을 전환·stash·reset하지 않는다"):
+                   "체크아웃을 전환·stash하지 않는다", "깨끗한 트리에서만 `reset --keep`"):
         assert needle in check, needle
     push = _flat(by_label["ahead-push"].get("prompt"))
     for needle in ("--push", "git push <remote> master:refs/heads/master",
@@ -839,3 +839,58 @@ def test_leader_wrapup_names_cover_the_sweep_basetemp():
     # tools/sweep.py's default command is where `<세션>w` comes from
     sweep = _load_sweep()
     assert '--basetemp="{root}/{session}w"' in sweep.DEFAULT_COMMAND
+
+
+# ---------------------------------------------------------------- claunch-z4yqk
+# remote_sync: the leader's local/remote sync is one runtime input a person may
+# change mid-run; the graph is unchanged, the prompts read the value.
+
+
+def test_remote_sync_is_a_person_owned_three_way_input():
+    spec = _chart().meta["inputs"]["remote_sync"]
+    assert spec["type"] == "enum" and spec["choices"] == ["off", "pr", "all"]
+    assert spec["default"] == "pr"
+    assert spec["set_by"] == ["user"]  # an agent cannot switch the sync off for itself
+
+
+def test_remote_sync_is_read_where_the_leader_pulls_and_pushes():
+    from claude_launcher.cflow2 import inputs
+    deps = inputs.dependencies(_chart())["remote_sync"]
+    assert set(deps["nodes"]) == {"intake", "ahead-check", "ahead-push", "integrate"}
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    for label in ("intake", "ahead-check", "ahead-push", "integrate"):
+        prompt = _flat(by_label[label].get("prompt"))
+        assert "${data.inputs.remote_sync}" in prompt, label
+        assert "--rebase --remotes all" in prompt, label  # the sync section
+        assert "refs/heads/delayed-sweep/*" in prompt, label
+        assert "git rebase --rebase-merges" in prompt, label  # why it is not used
+    assert "--push-only --remotes <pr|all>" in _flat(by_label["integrate"].get("prompt"))
+    check_prompt = _flat(by_label["ahead-check"].get("prompt"))
+    for needle in ("--check <동기화 옵션>", "`recorded`", "`replay-conflict`", "`tips-lost`"):
+        assert needle in check_prompt, needle
+
+
+def _rendered(ld, label):
+    return _flat(next(t["prompt"] for t in ld.st["tasks"]
+                      if t["label"].rsplit("/", 1)[-1] == label))
+
+
+def test_a_person_changes_remote_sync_mid_run_and_the_next_prompt_reads_it(tmp_path):
+    ld = Leader(tmp_path)
+    assert "remote_sync=pr" in _rendered(ld, "intake")
+    with pytest.raises(runtime.FlowError):
+        runtime.set_input("remote_sync", "off", caller="agent", **ld.kw())
+    ld.st = runtime.set_input("remote_sync", "all", caller="user", **ld.kw())
+    assert "remote_sync=all" in _rendered(ld, "intake")
+    ld.report("intake")
+    ld.select("integrate")
+    assert "remote_sync=all" in _rendered(ld, "ahead-check")
+    with pytest.raises(Exception):
+        runtime.set_input("remote_sync", "mirror", caller="user", **ld.kw())
+    ld.st = runtime.set_input("remote_sync", "off", caller="user", **ld.kw())
+    ld.status()
+    assert "remote_sync=off" in _rendered(ld, "ahead-check")
+    # off keeps the claunch-0qg16 path: the same gate stands on an ahead master
+    ld.report("ahead-check", "ok", AHEAD)
+    ld.status()
+    assert [c["label"] for c in ld.st["choices"]] == ["ahead-approval"]
