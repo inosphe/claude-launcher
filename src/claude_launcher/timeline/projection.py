@@ -208,6 +208,12 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
         return f"session:{name}" if name else SYSTEM_LANE
 
     rows = ledger.events_since(t_from)
+    # Which sessions the mesh roster calls ``leader``: the landing marks and
+    # the test-window spans are drawn on their session's lane and the page
+    # labels that lane (claunch-mlarx, the user's ask 2026-11-12).
+    leader_names = {mem.get("session") for m in meshes
+                    for mem in (m.get("members") or []) if mem.get("role") == "leader"
+                    and mem.get("session")}
     events = []
     lanes_used: Dict[str, dict] = {}
     for r in rows:
@@ -239,6 +245,11 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
             elif isinstance(card, dict):  # the panel needs the options, not the card's prose twice
                 ev["payload"]["card"] = {k: v for k, v in card.items() if k not in ("prompt", "prompt_md")}
             ev.update(decision_words(ev, now))
+        elif r["kind"] in ("landing", "span"):
+            # A landing transition or a test-window interval: a lane mark with
+            # its own payload, and an interval's other end for the band.
+            ev["payload"] = json.loads(r["payload"] or "{}")
+            ev["excerpt"] = (r["body"] or "")[:240]
         else:
             ev["excerpt"] = (r["body"] or "")[:240]
         events.append(ev)
@@ -470,10 +481,18 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
                                   "session": name})
 
     decisions = sorted((e for e in events if e["kind"] == "decision"), key=lambda e: (e["t"], e["key"]))
+    landings = sorted((e for e in events if e["kind"] == "landing"), key=lambda e: (e["t"], e["key"]))
+    spans = sorted((e for e in events if e["kind"] == "span"), key=lambda e: (e["t"], e["key"]))
     return {
         "now": now_s, "from": t_from, "hours": hours, "version": ledger.version,
-        "bands": ordered, "events": [e for e in events if e["kind"] != "decision"],
+        "bands": ordered, "events": [e for e in events if e["kind"] not in ("decision", "landing", "span")],
         "decisions": decisions, "segments": segments, "edges": edges,
+        # A leader's landing-queue transitions, and every session's test-window
+        # intervals (wait / hold, ``t_close`` NULL while still open). Both are
+        # lane marks the page draws over the lanes (claunch-mlarx); they are
+        # kept out of ``events`` so one mark is drawn once.
+        "landings": landings, "spans": spans,
+        "leaders": sorted(leader_names),
         "sessions": {n: {k: s.get(k) for k in ("status", "category", "run", "project", "issue", "role", "task", "parent")}
                      for n, s in sessions.items() if lane_of_session(n) in lanes},
         "focus": focus, "active_hours": active_hours, "group": group,

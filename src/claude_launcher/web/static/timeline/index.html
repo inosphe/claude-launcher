@@ -35,6 +35,8 @@
     <label class="tog"><input type="checkbox" id="ov-project" checked> project 띠</label>
     <label class="tog"><input type="checkbox" id="ov-mesh"> mesh 경계</label>
     <label class="tog"><input type="checkbox" id="ov-reports" checked> 보고 표시</label>
+    <label class="tog" title="각 세션이 기계의 테스트 측정 창을 기다린 구간(빗금)과 점유한 구간(실선)을 그 레인 위에 띠로 그립니다. leader-role을 포함한 모든 세션입니다"><input type="checkbox" id="ov-window" checked> 테스트 대기 창</label>
+    <label class="tog" title="leader-role 에이전트의 착지 큐 상태 전이(요청·대기·보류·완료·거절)를 그 레인 위에 표시합니다"><input type="checkbox" id="ov-landing" checked> leader 착지 큐</label>
     <button id="fit" title="표시 구간 전체를 화면에 맞춥니다">전체 보기</button>
   </div>
   <div class="status"><span id="hidden-note"></span> · <span id="status" title="수집기 상태">…</span></div>
@@ -49,6 +51,9 @@
       <span><i class="g g-user"></i>사용자가 처리</span>
       <span><i class="g g-other"></i>다른 경로로 닫힘</span>
       <span><i class="g g-ext"></i>대시보드에서 처리</span>
+      <span><i class="g g-land"></i>착지 상태</span>
+      <span><i class="g g-span"></i>테스트 창 대기</span>
+      <span><i class="g g-hold"></i>창 점유</span>
       <span class="hint">←/→: 모든 결정(완료 포함) · Shift+←/→: 대기 결정만 · o: 패널 · 휠: 레인 스크롤 · Shift+휠/드래그/아래 스크롤바: 시간 이동 · Ctrl+휠: 확대</span>
     </div>
   </section>

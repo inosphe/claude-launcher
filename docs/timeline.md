@@ -55,3 +55,33 @@
 | `claunch-al7b9.1` | 폴링을 이벤트 구독으로 바꾸기 |
 | `claunch-al7b9.2` | 남은 승인(reposync, mesh join/wire)을 타임라인에서 처리하기 |
 | `claunch-al7b9.4` | 범위가 제한된 토큰 |
+
+## leader 착지 큐와 테스트 대기 창 (claunch-mlarx)
+
+사용자 요청(2026-11-12): 각 leader-role 에이전트의 머지 요청/대기/큐/완료 이벤트와, leader-role을 포함해 모든 세션의
+테스트 수행 waiting window를 타임라인에 표기한다.
+
+- **착지 큐 사건**(`collect.landing`, 사건 kind `landing`, key `land:<run>:<issue>:<status>:<stamp>`)
+  - 출처는 cflow v2 런의 `landing` 컬렉션이다. 현재 레코드(`/api/cflow2/run`의 `collections.landing.items`)는
+    「지금 무엇이 기다리는가」만 말하고, 「언제 그 상태로 들어갔는가」는 런 저널의
+    `collection_pushed`/`collection_set`/`collection_removed`에만 있다. 그래서 저널을 읽어 전이마다 사건 하나를 만든다.
+  - key의 `<stamp>`는 컬렉션 레코드가 싣는 기록자의 epoch(`at`, 마이크로초)이다. 저널 꼬리는 흘러가므로
+    배열 순번을 key에 넣으면 같은 전이가 매 주기 새 key가 되어 중복된다(실측: 순번 key로 4건이 13건이 됨).
+  - 읽는 런: 메시 로스터(`meshes` 수집기가 원장에 쓴 것)가 `role: leader`로 부르는 세션의 런. 로스터가 아직 비었으면
+    워크플로 이름에 `leader`가 든 런으로 대신한다. **런 상태(`done`)는 거르지 않는다** — 라운드가 끝난 리더 런도
+    착지 큐를 쥐고 있고, 그 대기 항목이 사용자가 보려는 것이다.
+  - 저널 꼬리(200건)가 이미 흘러간 레코드는 현재 레코드의 `since`로 표시 하나만 남긴다(`from_record`).
+  - `session`은 리더의 세션이라 표시가 리더 레인에 놓인다. 프로젝션은 `leaders`(메시 로스터의 leader 세션 목록)를
+    함께 내보내고, 페이지가 그 레인 라벨에 `leader`를 적는다.
+- **테스트 창 구간**(`collect.window`, 사건 kind `span`, key `win:<grant>:<wait|hold>`)
+  - `/api/window`(지금의 holders·queue)와 `/api/window/history`(7일 보관)를 함께 읽는다. history가 기록이고,
+    현재 상태는 아직 끝나지 않은 구간을 열린 채로 보이게 한다.
+  - 실행 하나가 구간 둘을 만든다: 대기(`requested_at`→`acquired_at`)와 점유(`acquired_at`→`ended_at`).
+    끝나지 않은 구간은 `t_close`가 NULL이고 페이지가 「지금」까지 그린다. 대기하다 포기한 실행은
+    `gave_up`으로 표시한다.
+  - 레인은 실행의 `session`, 없으면 `requested_by`다. 지연 스윕은 세션이 없지만 리더의 실행이고,
+    그 대기가 다른 모든 세션을 막는 바로 그 구간이라 아무 레인에도 두지 않으면 안 보인다.
+- **그리기**: 대기 구간은 빗금, 점유 구간은 실선 띠로 그 세션 레인 위에 그린다. 착지 전이는 상태색 사각 글리프다
+  (`LANDING_LABEL`: requested 요청, waiting 대기, deferred 보류, landed 완료, rejected 거절). 둘 다 결정이 아니라
+  레인 표시이므로 메인 결정 줄에 올라가지 않는다. 헤더의 「테스트 대기 창」·「leader 착지 큐」 토글로 끌 수 있다.
+- 두 사건 종류는 `events`가 아니라 `landings`·`spans`로 따로 실린다 — 한 표시가 두 번 그려지지 않게 한다.
