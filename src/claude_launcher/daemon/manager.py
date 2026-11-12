@@ -3954,7 +3954,7 @@ class SessionManager:
         """
         self._restore_failed = []
         try:
-            entries = self._store.load_all()
+            entries = self._store.load_all(remember=True)
         except sqlite3.Error:
             log.exception("failed to read the session registry")
             return

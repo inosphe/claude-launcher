@@ -119,12 +119,16 @@ class SessionStore:
 
     # -- reads --------------------------------------------------------- #
 
-    def load_all(self) -> List[dict]:
+    def load_all(self, *, remember: bool = False) -> List[dict]:
         """Every session record, oldest row first (insertion order).
 
-        Also what :meth:`save` compares against when nothing has been saved
-        yet: the rows read here are what is on disk under the writer token
-        read with them, so they seed :attr:`_written` (claunch-1o4bz.1).
+        With ``remember`` -- the store that will go on to :meth:`save` these
+        records, i.e. the daemon's restore -- the rows read here also become
+        what :meth:`save` compares against when nothing has been saved yet:
+        they are what is on disk under the writer token read with them, so
+        they seed :attr:`_written` (claunch-1o4bz.1). A read-only caller
+        (the routing auth fallback) leaves it off and does not pay the second
+        parse the seed costs.
         Without that, the first save after a restart found nothing remembered
         and rewrote every row -- the whole 60MB registry, serialised and
         committed on the event loop by the first session created after the
@@ -150,11 +154,13 @@ class SessionStore:
                     continue
                 if isinstance(entry, dict):
                     out.append(entry)
+                    if not remember:
+                        continue
                     # A second parse, not the caller's object: the caller may
                     # change what it was handed, and the seed must stay what
                     # the row says.
                     seed[name] = json.loads(data)
-            if self._token is None and token_row is not None:
+            if remember and self._token is None and token_row is not None:
                 self._written = seed
                 self._token = token_row[0]
         return out
