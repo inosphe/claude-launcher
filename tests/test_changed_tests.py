@@ -3575,6 +3575,95 @@ def test_the_base_run_keeps_this_trees_environment(tmp_path):
     assert cmd[5:] == ["pytest", "tests/test_a.py"]
 
 
+def test_the_base_environment_puts_the_base_tree_first(tmp_path):
+    """``pythonpath = src`` reaches pytest only; a child needs it on ``PYTHONPATH``.
+
+    Prepended, so the base wins over the venv's editable install -- that
+    install names this checkout, which is the tree the comparison is not
+    about (claunch-3er6i.1).
+    """
+    where = tmp_path / "base worktree"
+    env = changed_tests._base_environment(
+        {"PYTHONPATH": "/elsewhere/src", "KEEP": "1"}, where
+    )
+    assert env["PYTHONPATH"].split(os.pathsep) == [
+        str(where / "src"), "/elsewhere/src",
+    ]
+    assert env["KEEP"] == "1", "the rest of the environment is passed through"
+
+
+def test_a_base_environment_without_an_empty_pythonpath_has_no_separator(
+    tmp_path,
+):
+    env = changed_tests._base_environment({"PYTHONPATH": ""}, tmp_path)
+    assert env["PYTHONPATH"] == str(tmp_path / "src")
+
+
+def test_the_base_environment_is_a_copy_of_this_one_when_none_is_given(
+    tmp_path, monkeypatch
+):
+    """``environment=None`` means ``os.environ``; the base run must not edit it."""
+    monkeypatch.setenv("PYTHONPATH", "/prior/src")
+    monkeypatch.setenv("BASE_ENV_MARKER", "kept")
+    env = changed_tests._base_environment(None, tmp_path)
+    assert env["PYTHONPATH"] == (
+        str(tmp_path / "src") + os.pathsep + "/prior/src"
+    )
+    assert env["BASE_ENV_MARKER"] == "kept"
+    assert os.environ["PYTHONPATH"] == "/prior/src", "no write-through"
+
+
+_CHILD_IMPORT_STUB = """\
+import pathlib, subprocess, sys
+here = pathlib.Path.cwd().resolve()
+probe = subprocess.run(
+    [sys.executable, "-c",
+     "import pkg.mesh, sys; sys.stdout.write(pkg.mesh.__file__)"],
+    capture_output=True, text=True,
+)
+seen = pathlib.Path(probe.stdout or "").resolve()
+if probe.returncode == 0 and seen.is_relative_to(here):
+    print("1 passed")
+    raise SystemExit(0)
+last = (probe.stderr.strip().splitlines() or [""])[-1]
+print("FAILED tests/test_mesh.py::test_child - AssertionError: " + last)
+print("1 failed")
+raise SystemExit(1)
+"""
+"""What a test that spawns ``sys.executable`` does, reduced to one question.
+
+It passes only if the child imported the package from the directory the
+outer pytest stands in -- which is the base worktree during a base run.
+"""
+
+
+def test_the_base_run_hands_a_spawned_child_the_base_tree(
+    repo, tmp_path, monkeypatch
+):
+    """The measurement the base comparison claims to make, measured.
+
+    Before ``_base_environment`` the pytest process read the base tree while
+    the children it spawned read this checkout's editable install. A test
+    like this one then failed at the base for a reason the branch caused,
+    and the gate filed it as ``preexisting`` (claunch-3er6i.1).
+    """
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path / "scratch"))
+    monkeypatch.setattr(
+        changed_tests,
+        "build_command",
+        lambda files, **_kwargs: [sys.executable, "-c", _CHILD_IMPORT_STUB],
+    )
+    base = _git(repo, "rev-parse", "master").strip()
+
+    result = changed_tests.base_failures(
+        repo, base, ["tests/test_mesh.py"], override=tmp_path / "receipts",
+    )
+
+    assert result is not None, "the base run must be measurable here"
+    assert result["failed"] == [], result.get("command")
+    assert result["exit_code"] == 0
+
+
 @pytest.mark.parametrize(
     "line, nodeid",
     [
