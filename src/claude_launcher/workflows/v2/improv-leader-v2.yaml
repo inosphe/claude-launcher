@@ -306,9 +306,10 @@ nodes:
       - 원격 동기화: remote_sync=${data.inputs.remote_sync}. off가 아니면 아래 원격
         동기화 절의 회차 시작 pull(`uv run --no-sync python tools/sync_local_master.py
         --repo <저장소> --check <동기화 옵션>`)을 한 번 실행하고 출력 JSON 한 줄을 보고에
-        옮긴다. action이 `none`·`updated`·`ahead`가 아니면(hold) `emergency_nudge`를 한 번
-        부르고(message: 상태와 권고 한두 줄) 회차는 계속한다. off이면 「원격 동기화 off」를
-        적는다.
+        옮긴다. action이 `none`·`updated`·`ahead`·`no-remote`가 아니면(hold) `emergency_nudge`를
+        한 번 부르고(message: 상태와 권고 한두 줄) 회차는 계속한다. `no-remote`는 hold가
+        아니다 — 원격 없는 저장소이므로 알리지 않고 「원격 없음(no-remote)」을 적는다
+        (claunch-286d5). off이면 「원격 동기화 off」를 적는다.
       ${frag:remote-sync}
       ${frag:remote-mesh}
       ${frag:beads-common}
@@ -332,8 +333,9 @@ nodes:
          `--rebase`가 있을 때만 재생하고(출력의 rebased), 그 뒤 앞선 커밋이 남으면 `ahead`다.
          체크아웃을 전환·stash하지 않는다(재생은 임시 워크트리에서 하고, master가
          체크아웃이면 깨끗한 트리에서만 `reset --keep`으로 옮긴다).
-      3. 보고: state는 출력의 action이 `none`·`updated`이면 `level`, `ahead`이면
-         `ahead`다. 그 밖(`diverged`, `recorded`, `replay-conflict`, `tips-lost`,
+      3. 보고: state는 출력의 action이 `none`·`updated`·`no-remote`이면 `level`, `ahead`이면
+         `ahead`다(`no-remote`는 원격 없는 저장소다 — 맞출 대상이 없으므로 배치를 막지 않고
+         알리지 않는다, claunch-286d5). 그 밖(`diverged`, `recorded`, `replay-conflict`, `tips-lost`,
          `managed`, `policy-unknown`, `error`)은 결과 hold로 보고한다. report에는 출력
          JSON 한 줄을 그대로 옮긴다.
       4. hold이면 사용자에게 알린다: 런이 사람을 기다리는 상태가 아니므로 flow_nudge는
@@ -364,7 +366,7 @@ nodes:
          `AHEAD-PUSH: master <N>커밋, 세션별 <세션>=<건수>...`과 커밋 목록, 그리고 「심사하지
          않은 커밋이 origin에 올랐다」. 후보 이슈가 없으면 보고의 report에 둔다.
          action이 `none`이면(그사이 원격과 같아졌다) 기록은 없다.
-      3. 보고: report에 출력 JSON 한 줄을 옮긴다. action이 `pushed`·`none`이면 ok,
+      3. 보고: report에 출력 JSON 한 줄을 옮긴다. action이 `pushed`·`none`·`no-remote`이면 ok,
          `push-rejected`·`diverged`·`recorded`·`replay-conflict`·`tips-lost`·`managed`·
          `policy-unknown`·`error`이면 결과 stopped다
          (강제하지 않는다). stopped이면 사용자에게 `emergency_nudge`를 한 번 부른다(런이 사람을
@@ -503,7 +505,8 @@ nodes:
       tools/sync_local_master.py --repo <대상 저장소> --push-only --remotes <pr|all>`로
       한다 — 원격이 없는 편성이어도 PR 대상 원격(all이면 미러도)을 맞춘다. 출력 JSON
       한 줄을 보고에 옮기고, `remote-moved` 등으로 멈췄으면 강제하지 않고 결과에 적은 뒤
-      `emergency_nudge`를 한 번 부른다(원격 동기화 절).
+      `emergency_nudge`를 한 번 부른다(원격 동기화 절). `no-remote`(원격 없는 저장소)는
+      멈춤이 아니다 — 알리지 않고 그 사실만 적는다(claunch-286d5).
       결과: 하나 이상 머지했으면 ok이고, `repo`에 master를 옮긴 저장소의
       절대경로(`git -C <대상 저장소> rev-parse --show-toplevel`의 출력)를,
       `master`에 그 저장소에서 되확인한 머지 뒤 tip의 전체 sha(40자, `git -C

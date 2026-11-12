@@ -894,3 +894,20 @@ def test_a_person_changes_remote_sync_mid_run_and_the_next_prompt_reads_it(tmp_p
     ld.report("ahead-check", "ok", AHEAD)
     ld.status()
     assert [c["label"] for c in ld.st["choices"]] == ["ahead-approval"]
+
+
+def test_no_remote_is_classified_as_level_wherever_the_leader_reads_the_sync(  # claunch-286d5
+):
+    """sync_local_master answers no-remote (exit 0) in a repository without the
+    PR remote. Each node that reads the output must list it with the
+    outcomes that do not hold or nudge -- otherwise the prompt says two things
+    and a remote-less repository is held and nudged every round."""
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    expected = {
+        "intake": "`none`·`updated`·`ahead`·`no-remote`가 아니면(hold)",
+        "ahead-check": "`none`·`updated`·`no-remote`이면 `level`",
+        "ahead-push": "`pushed`·`none`·`no-remote`이면 ok",
+        "integrate": "`no-remote`(원격 없는 저장소)는 멈춤이 아니다",
+    }
+    for label, needle in expected.items():
+        assert needle in _flat(by_label[label].get("prompt")), label

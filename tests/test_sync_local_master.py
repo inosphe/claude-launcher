@@ -436,3 +436,12 @@ def test_a_configured_but_unreachable_remote_is_still_a_git_failure(lonely, tmp_
     git(lonely, "remote", "add", "origin", str(tmp_path / "missing.git"))
     code, rep = slm.sync(str(lonely), policy=lambda _r: False, rebase=True)
     assert (code, rep["action"]) == (slm.EXIT_GIT, "error")
+
+
+def test_no_remote_reason_names_the_flag_when_another_remote_exists(lonely, tmp_path):
+    code, rep = slm.sync(str(lonely), remote="origin", policy=lambda _r: False)
+    assert "--remote <name>" not in rep["reason"]
+    git(lonely, "remote", "add", "upstream", str(tmp_path / "up.git"))
+    code, rep = slm.sync(str(lonely), remote="origin", policy=lambda _r: False)
+    assert (code, rep["action"]) == (0, "no-remote")
+    assert "--remote <name>" in rep["reason"]

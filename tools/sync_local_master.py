@@ -181,7 +181,9 @@ def sync(repo: str, remote: str = "origin", base: str = "master",
             report.update(action="no-remote", configured=configured,
                           reason=f"remote {remote!r} is not configured in this repository "
                                  f"({', '.join(configured) or 'no remotes'}): there is "
-                                 f"nothing to sync, nothing was fetched, pushed or moved")
+                                 f"nothing to sync, nothing was fetched, pushed or moved"
+                                 + ("; if the PR remote has another name here, pass "
+                                    "--remote <name>" if configured else ""))
             return EXIT_OK, report
         _git(repo, "fetch", remote)
         ahead, behind = _counts(repo, base, f"{remote}/{base}")
