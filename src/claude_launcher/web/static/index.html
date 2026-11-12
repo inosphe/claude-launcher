@@ -51,6 +51,20 @@
      a token prompt nobody could explain. Above the auth overlay (z-index) on
      purpose: that prompt is the restart's most confusing symptom, so the
      sentence explaining it has to be readable over the top of it. -->
+<!-- The strip's anchor header (claunch-lseul). It sits just above #notices,
+     moves the whole strip when dragged, and carries the mute toggle and the
+     count of what is in the strip. A separate element rather than a first
+     child of #notices: the strip's own CSS counts .notice children by
+     position (2nd card as an edge, and so on), so a header inside it would
+     shift every card by one. app.js's noticeHeadSync shows it while there is
+     a card to count or while the reader has muted the cards. -->
+<div id="notice-head" class="hidden">
+  <span id="notice-head-grip" aria-hidden="true">⠿</span>
+  <span id="notice-head-title">Notifications</span>
+  <span id="notice-head-count" class="notice-head-count">0</span>
+  <button id="notice-head-mute" type="button" aria-pressed="false"
+          aria-label="mute notification cards" title="mute notification cards">🔔</button>
+</div>
 <div id="notices" aria-live="polite" aria-atomic="false"></div>
 <div id="layout">
   <!-- Mobile only: the status line that stands in for the rail while a page
