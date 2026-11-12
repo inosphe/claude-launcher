@@ -60086,6 +60086,15 @@ async function openSessionModal(opts = {}) {
     return;
   }
   if (opts.mesh) pendingNewMesh = opts.mesh;
+  // An opening made FOR a request starts every row the request does not name
+  // on the form's own default instead of on the browser's last answer
+  // (claunch-130zs): what the boot restore put on the rows is taken back off.
+  // This runs BEFORE the tab is drawn, because drawing it is where the
+  // Profile row takes the asker's profile (the hold, gds6-k3r4.1) — run
+  // after, it wrote the page-load value (the list's first entry, `codex`)
+  // straight back over that answer, and the Manual's first screen showed a
+  // profile the request never named (gds6-k3r4.1).
+  if (opts.spawnRequest) restoreNewFormPristine();
   // The rows the poll no longer keeps up behind a closed form
   // (claunch-p3i0n.1) are read here, on the way in.
   refreshResumeChoices();
@@ -60098,13 +60107,7 @@ async function openSessionModal(opts = {}) {
   // what a spawn request's Manual does — left every row the seed did not
   // name on whatever the page already held, so the request's own values
   // showed up as the browser's last ones.
-  // An opening made FOR a request is the exception (claunch-130zs): the
-  // request is the whole subject of that form, so a row it did not name
-  // starts on the form's own default instead of on the browser's last
-  // answer. The draft is not consulted, and what the boot restore put on the
-  // rows is taken back off first.
-  if (opts.spawnRequest) restoreNewFormPristine();
-  else applySessionModalRecall(f);
+  if (!opts.spawnRequest) applySessionModalRecall(f);
   if (opts.seed) applySessionModalSeed(f, opts.seed);
   refreshScoreGoalDefault(f);
   // The worktree list is not waited for. /api/git runs four git processes
