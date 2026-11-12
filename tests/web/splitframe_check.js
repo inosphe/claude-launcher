@@ -36,6 +36,9 @@ class N {
     this.innerHTML = "";
     this.checked = false;
     this.hidden = false;
+    // The frame writes its layout scale on the body's own style
+    // (claunch-arhf5.1.1); a browser element has one, this stand-in needs it.
+    this.style = {};
     this.classList = {
       add: (...cs) => { this.className = [...new Set([...this.className.split(/\s+/), ...cs])].join(" "); },
       remove: (...cs) => { this.className = this.className.split(/\s+/).filter((c) => !cs.includes(c)).join(" "); },
@@ -169,7 +172,7 @@ function frameModule() {
     renderSplit() {}, renderCflow2Into() {},
     visiblePoll: (f) => f, setInterval: () => 1, clearInterval: () => {},
     threadsReadKey: () => "k",
-    sessLayoutFor: () => ({max: false, float: false, floatPanes: [], floats: {}}),
+    sessLayoutFor: () => ({max: false, float: false, floatPanes: [], floats: {}, scales: {}}),
     setSessLayout: (name, patch) => layouts.push([name, {...patch}]),
     refreshQaRail() {}, refreshThreadsRail() {},
     globalThis: {

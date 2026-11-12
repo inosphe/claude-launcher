@@ -807,6 +807,12 @@
               title="talk to this session in sub-topic threads">🗪 threads</button>
       <button id="term-details" class="term-btn" type="button" aria-pressed="false"
               title="this session's metadata and workflow">ⓘ details</button>
+      <!-- The details panel as a window over the terminal (claunch-arhf5.2).
+           Its own toggle: the panel is the reader's reference column, not one
+           of the panes, so it floats and docks independently of them
+           (syncDetailPanel owns the pressed state). -->
+      <button id="term-detailfloat" class="term-btn" type="button" aria-pressed="false"
+              title="float this session's details as a window over the terminal — its own toggle, apart from the panels">⇗ float</button>
     </div>
     <!-- Deliveries the daemon has accepted for this session but not yet
          typed into it — most often held by the reader's own focus (their
@@ -911,6 +917,21 @@
         </div>
       </div>
       <div id="term-session-body" class="float-win-body"></div>
+      <div class="split-frame-grip"></div>
+    </div>
+    <!-- The details panel's window (claunch-arhf5.2): the rail itself, moved
+         in here while the ⇗ float toggle is on. A child of #main like the
+         session's window, so it floats over the terminal whatever the panes
+         are doing — its toggle and the panes' floating mode are separate. -->
+    <div id="detail-win" class="float-win hidden" data-kind="detail">
+      <div class="float-win-head">
+        <span class="split-frame-title">detail</span>
+        <div class="split-frame-ctl">
+          <button id="detail-win-dock" class="split-frame-btn" type="button"
+                  title="put the details back in the rail">⤡ dock</button>
+        </div>
+      </div>
+      <div id="detail-win-body" class="float-win-body"></div>
       <div class="split-frame-grip"></div>
     </div>
     <!-- The composer: the preset strip, the prompter row and the input bar

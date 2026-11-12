@@ -217,6 +217,11 @@ function linkDown() {}
 function sendInput() {}
 function watchComposer() {}   // the typing marks belong to typing_check.js
 function handleWheel() {}
+/* The pty size this viewer sends when its grid changes; the rules inside it
+   (who may size the session, and a floating drag's quiet refit) are
+   sizeowner_check's subject, and this harness pins what an attach keeps
+   alive, not what it sends. */
+function sendOwnSize() {}
 /* Whether a person is looking at the session, told to the daemon per socket.
    The real setTerminalFocus is sliced in below (it is what suspendActive
    calls when it parks a terminal, and the fake socket records the frame);

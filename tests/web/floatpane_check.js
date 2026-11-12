@@ -30,6 +30,7 @@ const read = (f) => fs.readFileSync(path.join(STATIC, f), "utf8").replace(/\r\n/
 const app = read("app.js");
 const css = read("style.css");
 const html = read("index.html");
+const frameSrc = read("split-frame.js");
 
 function sliceTo(from, to) {
   const a = app.indexOf(from);
@@ -202,6 +203,7 @@ function build(o = {}) {
   const ctx = {};
   new Function(
     "exports", "$", "document", "BASE", "localStorage", "MOBILE_MQ", "refitSoon",
+    "canFit",
     "refreshQaRail", "refreshThreadsRail", "refreshPlanRail", "calls", "el",
     prelude +
     sliceTo("const SESSLAYOUT_KEY =", "/* Bind the terminal to a session") +
@@ -221,6 +223,9 @@ function build(o = {}) {
     expose
   )(ctx, (id) => nodes[id], { body }, "/", storage,
     { matches: !!o.narrow }, () => calls.refits++,
+    // No grid in this stub: the refit these checks assert is wired (the calls
+    // it makes) is measured for real in floatrefit_browser.cjs.
+    () => false,
     () => calls.panels++, () => calls.panels++, () => calls.panels++, calls,
     (tag, cls, text) => {
       const n = node(tag);
@@ -826,8 +831,73 @@ check("the markup carries the session's window and its way out",
       && /id="term-session-dock"/.test(html));
 check("a shrinking window re-clamps every window, not one",
       /clampFloatWins\(\);/.test(app));
+// The grid is drawn in the window's box, and that box is painted with CSS
+// variables no `resize` event follows (claunch-arhf5.1). floatrefit_browser.cjs
+// measures what that costs and what the fix owes; this only holds the wiring
+// in place for the runs that have no playwright.
+check("the grid is refit when the box it is drawn in changes",
+      /new ResizeObserver\(\(\) => \{[\s\S]{0,700}refitSoon\(60\);[\s\S]{0,80}\)\.observe\(\$\("terminal"\)\)/.test(app));
+check("...and while a size drag is still moving",
+      /mode === "size" && floatDrag\.host\.dataset\.kind === SESSION_WIN\) floatFitLive\(\);/.test(app)
+      && /mode === "size" && host\.dataset\.kind === SESSION_WIN\) floatFitSettle\(\);/.test(app));
+check("a drag's live refit keeps the PTY out of it",
+      /function sendOwnSize\(\{ cols, rows \}\) \{[\s\S]{0,300}floatFitQuiet\) return;/.test(app));
 check("the conversation pane's tab press hands over the record's kind",
       /onMode: \(m\) => setPaneMode\(name, rec\.kind, m\)/.test(app));
+// Each floating panel's own layout scale (claunch-arhf5.1.1). The session
+// window is the exception the reader named -- it already has the grip, the
+// size ownership and the terminal's own zoom -- so the control lives in the
+// frame the panes share, and the scale is written on that frame's body only.
+// floatscale_browser.cjs measures what a press does in a real browser; this
+// holds the wiring for the runs without playwright.
+check("a pane's head carries its own layout scale",
+      /ctl\.append\(scaleWrap, floatWrap, big, shut\);/.test(frameSrc)
+      && /scaleWrap\.append\(scaleDown, scaleVal, scaleUp\);/.test(frameSrc));
+check("...drawn only while the pane is a window",
+      /\.split-frame-scale \{ display: none;/.test(css)
+      && /\.split-frame\.floating \.split-frame-scale \{ display: inline-flex; \}/.test(css));
+check("...laying the body out at another density, not resizing the window",
+      /body\.style\.zoom = float && scale !== 1 \? String\(scale\) : "";/.test(frameSrc)
+      && !/style\.zoom/.test(app));
+check("...remembered per session and per pane kind",
+      /scale: sessLayoutFor\(name\)\.scales\[rec\.kind\],/.test(app)
+      && /onScale: \(z\) => \{\s*const lay = sessLayoutFor\(name\);\s*setSessLayout\(name, \{ scales: \{ \.\.\.lay\.scales, \[rec\.kind\]: z \} \}\);/.test(app));
+check("...and read back from the session's layout",
+      /const rawScales = raw\.scales && typeof raw\.scales === "object"/.test(app)
+      && /scales\[kind\] = n;/.test(app));
+check("...carried to the kind the pane becomes when its tabs rename it",
+      /const scales = \{ \.\.\.lay\.scales \};[\s\S]{0,120}delete scales\[from\];/.test(app)
+      && /const patch = \{ floatPanes: \[\.\.\.new Set\(panes\)\], scales \};/.test(app)
+      && /setSessLayout\(name, \{ split: true, pane: to, scales \}\)/.test(app));
+// The details panel's own window (claunch-arhf5.2). It is not one of the
+// panes and not the session: the panel is the reader's reference column, so
+// it has a toggle of its own and the panes' mode neither opens nor closes it.
+// detailfloat_browser.cjs measures the behaviour; these hold the wiring.
+check("the session head carries the details panel's own float toggle",
+      /id="term-detailfloat"/.test(html) && /id="term-details"/.test(html)
+      && html.indexOf('id="term-detailfloat"') > html.indexOf('id="term-details"'));
+check("...and the markup carries its window, a child of #main like the session's",
+      /id="detail-win" class="float-win hidden" data-kind="detail"/.test(html)
+      && /id="detail-win-body"/.test(html) && /id="detail-win-dock"/.test(html));
+check("the toggle is its own switch, read from the session's layout",
+      /function detailFloatOn\(name\) \{[\s\S]{0,160}sessLayoutFor\(name\)\.detailFloat/.test(app)
+      && /const floatDetail = !narrow && detailFloatOn\(sessName\);/.test(app));
+check("...writing nothing but that flag",
+      /setSessLayout\(name, \{ detailFloat: !!on \}\);/.test(app));
+check("the panel moves into the window instead of being mounted twice",
+      /function openDetailWindow\(name\) \{[\s\S]{0,700}body\.appendChild\(view\)/.test(app)
+      && /function closeDetailWindow\(\) \{[\s\S]{0,300}floatWins\.delete\(DETAIL_WIN\)/.test(app));
+check("the window keeps a box of its own, read and written the way the panes' are",
+      /key === DETAIL_WIN[\s\S]{0,120}lay\.detailRect/.test(app)
+      && /if \(key === DETAIL_WIN\) \{[\s\S]{0,160}detailRect: \{ w: box\.w/.test(app));
+check("a borrowed panel is left with the page that borrowed it",
+      /if \(guest\) \{[\s\S]{0,900}closeDetailWindow\(\);/.test(app)
+      && /chip\.disabled = true;/.test(app));
+check("the window is cut to the canvas like the session's",
+      /#detail-win \{[\s\S]{0,200}--float-top/.test(css));
+check("the session's window is not one of the frames the control rides on",
+      (app.match(/scale: sessLayoutFor\(/g) || []).length === 1
+      && !/SplitFrame.*term-session|term-session.*SplitFrame/.test(app));
 
 if (failures) { console.log(`${failures} check(s) failed`); process.exit(1); }
 console.log("all floating-mode checks passed");
