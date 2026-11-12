@@ -113,8 +113,31 @@ exports.setRows = (rows) => { cflow2RailCache = rows; };
    document, location, {}, g);
 
 let failures = 0;
+
+/* A stub DOM node is circular (`children[0].parent` points back), so
+   `JSON.stringify(node)` throws `TypeError: Converting circular structure to
+   JSON`. Every check whose "got" is a node -- and every check whose "got"
+   SHOULD be null but isn't, which is exactly the case a red is made of --
+   died there instead of printing FAIL, so the gate stayed red without saying
+   what was wrong (claunch-oxbjf (3)).
+
+   `describe` renders a node as the thing a person reads off the screen:
+   `[span .sess-cflow2-defupd-ready "⇧"]`. Everything else keeps the JSON
+   form the checks were written against, so a passing comparison is unchanged
+   and the existing expectations did not have to move. */
+function describe(v) {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(describe).join(", ")}]`;
+  if (v.tag) {
+    const cls = v.className ? `.${String(v.className).split(" ").join(".")}` : "";
+    const name = v.dataset && v.dataset.name ? `[${v.dataset.name}]` : "";
+    return `[${v.tag}${cls}${name}]`;
+  }
+  return JSON.stringify(v);
+}
+
 function check(what, got, want) {
-  const gg = JSON.stringify(got), w = JSON.stringify(want);
+  const gg = describe(got), w = describe(want);
   if (gg !== w) {
     console.error(`FAIL ${what}\n  got  ${gg}\n  want ${w}`);
     failures++;
@@ -208,19 +231,36 @@ check("the stylesheet paints the ready verdict", Boolean(readyColour), true);
 check("the stylesheet paints the blocked verdict", Boolean(blockedColour), true);
 check("the two verdicts are not the same colour",
       readyColour === blockedColour, false);
+check("the ready verdict is the blue the header presses in",
+      readyColour, "#79c0ff");
 check("the blocked verdict is the amber the header refuses in",
-      blockedColour, "#d29922");
+      blockedColour, "#e3b341");
+
+/* The header chip and the rail mark must be the same two colours: the whole
+   point of one glyph on two surfaces is that a person learns one colour pair.
+   Read them out of the chip's own rules rather than trusting the comment. */
+const chipRule = css.slice(css.indexOf(".term-btn.defupdate-chip {"));
+const chipBody = chipRule.slice(0, chipRule.indexOf("}"));
+const chipColour = (chipBody.match(/color:\s*(#[0-9a-f]{6})/i) || [])[1];
+const chipBlockedRule = css.slice(css.indexOf(".term-btn.defupdate-chip.defupdate-blocked"));
+const chipBlockedColour = (chipBlockedRule.match(/color:\s*(#[0-9a-f]{6})/i) || [])[1];
+check("the ready mark is the header chip's own colour", readyColour, chipColour);
+check("the blocked mark is the header chip's own blocked colour",
+      blockedColour, chipBlockedColour);
 
 /* 7. The rail is narrow, and the mark is one more thing competing for the
    line. Two properties keep it from squeezing the workflow name:
    `flex: none` (it never shrinks) and a glyph + padding budget well under
    the 200px the rail is measured at.
 
-   A real pixel measurement needs a browser and this repository ships no
-   `node_modules` (CLAUDE.md: "브라우저 하네스는 기본으로 skip된다"), so what
-   is pinned here is the LAYOUT CONTRACT, not a rendered width. The rendered
-   check is the user's `v-rail-icon` verify on a live dashboard — say so
-   rather than letting this stand in for it. */
+   This pins the LAYOUT CONTRACT only. The rendered width is measured by
+   `raildefupdwidth_browser.cjs`, which opens a real page under playwright
+   and reads getBoundingClientRect off the drawn mark — that harness is the
+   one that can tell a contract from a real box, and it is registered in
+   BROWSER_CHECKS. (Playwright is available on this machine; CLAUDE.md's
+   browser-harness section names the NODE_PATH. A previous revision of this
+   comment claimed it was absent, which was wrong and cost the round a real
+   measurement — claunch-oxbjf.) */
 const markRule = css.slice(css.indexOf("#session-list .sess-cflow2-defupd {"));
 const markBody = markRule.slice(0, markRule.indexOf("}"));
 check("the mark never shrinks (flex: none)", /flex:\s*none/.test(markBody), true);

@@ -755,6 +755,7 @@ BROWSER_CHECKS = [
         "sessiongridtip_browser.cjs",
         "railcards_browser.cjs",
         "railmeta_browser.cjs",
+        "raildefupdwidth_browser.cjs",
         "sessiongridlineage_browser.cjs",
         "railchildline_browser.cjs",
         "termfit_browser.cjs",
