@@ -7681,6 +7681,23 @@ body.embed #main { width: 100%; }
     background: #2b313b; color: #d8dbe0; border: 1px solid #3a414d;
   }
   #mobile-top #m-more-menu #m-kill { background: #8b2e2e; color: #fff; border-color: #8b2e2e; }
+  /* With the header's controls in it (claunch-8czp7.2) the menu is taller
+     than a phone: it scrolls inside the space under the bar. */
+  #m-more-menu {
+    max-height: calc(var(--app-h, 100dvh) - 64px);
+    overflow-y: auto; overscroll-behavior: contain;
+  }
+  #m-more-menu .m-group { display: flex; flex-direction: column; gap: 6px; }
+  #m-more-menu .m-group.hidden { display: none; }
+  #m-more-menu .m-gen { display: contents; }
+  #m-more-menu .m-group-head {
+    padding: 6px 2px 0; font-size: 11px; color: #8b949e;
+    border-top: 1px solid #30363d;
+  }
+  #mobile-top #m-more-menu .m-proxy[aria-pressed="true"] { border-color: #58a6ff; color: #fff; }
+  #mobile-top #m-more-menu .m-proxy.has-news { border-color: #d29922; color: #e3b341; }
+  #mobile-top #m-more-menu .m-proxy.has-resource { background: #10203a; color: #58a6ff; border-color: #1f6feb; }
+  #mobile-top #m-more-menu .m-proxy:disabled { opacity: 0.45; }
   /* Stacked, #main's automatic minimum size is its content's height, and a
      terminal full of rows is content: without this it refuses to shrink when
      the keyboard takes half the screen, and the prompt ends up behind the

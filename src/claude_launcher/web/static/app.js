@@ -29667,9 +29667,119 @@ $("m-resume").addEventListener("click", () => $("term-resume").click());
 function setMobileMore(open) {
   const btn = $("m-more"), menu = $("m-more-menu");
   if (!btn || !menu) return;
+  if (open) syncMobileHeaderMenu();
   menu.classList.toggle("hidden", !open);
   btn.setAttribute("aria-expanded", open ? "true" : "false");
 }
+/* The session header's controls under ⋯ (claunch-8czp7.2). On a phone
+   #term-header is display:none, and with it went threads, plan, QA, the
+   split panes, details, briefing, rebrief, fork, merge, hold and the rest.
+   The menu does not list them by hand: each time it opens, every control
+   the header holds right now is read and put in as a proxy whose press is
+   the header control's own click(), so the handler is the desktop's and a
+   control added to the header later appears here without a change to this
+   function. What the header hides (a fork button on a session with no
+   conversation, the chart on a non-durable session) is left out for the
+   same reason the header leaves it out. Controls that already have a
+   mirror on the bar or in this menu (MOBILE_HEADER_MIRRORED) are not
+   repeated. Groups: the lifecycle pill is 종료, the split-pane buttons and
+   the panes the header opens are 패널, the rest is 세션 조작. */
+const MOBILE_HEADER_MIRRORED = new Set([
+  "term-conn", "term-link", "term-size", "term-zoom-out", "term-zoom-in",
+  "term-resume", "term-pause", "term-kill", "term-archive", "term-more",
+]);
+const MOBILE_HEADER_PANELS = new Set([
+  "term-details", "term-brief", "term-blockbar", "term-procsbtn", "term-subproc",
+]);
+const MOBILE_HEADER_LIT = ["has-news", "has-resource"];
+// Header controls that show nothing on a phone today (claunch-8czp7.2,
+// PHONE-INOPERATIVE; user DECISION in comment 34424):
+// - the split-pane buttons: syncSplitPane() puts the pane up only on a wide
+//   screen (`up = docked && !float && wide`). claunch-8czp7.7 shows them as
+//   an overlay on a phone and sets `globalThis.PHONE_PANE_OVERLAY = true`
+//   where it does; until that flag is up these buttons stay out of the menu,
+//   since a press would only be recorded for the next desktop visit.
+// - ⇱ card: it scrolls the rail to the session's card, and the phone's
+//   session page has no rail. Always out.
+const MOBILE_HEADER_PANE_BUTTONS = new Set([
+  "term-splitbtn", "term-simsbtn", "term-categorybtn", "term-clibtn",
+  "term-wrapupbtn", "term-planbtn", "term-subprocbtn", "term-vmbtn",
+  "term-qabtn", "term-threadsbtn", "term-rebrief",
+]);
+const MOBILE_HEADER_NO_TARGET = new Set(["term-goto"]);
+const phonePaneOverlay = () => globalThis.PHONE_PANE_OVERLAY === true;
+
+function mobileHeaderGroupOf(el) {
+  if (el.closest("#term-life")) return "end";
+  if (el.classList.contains("split-btn") || MOBILE_HEADER_PANELS.has(el.id)) return "panel";
+  return "session";
+}
+
+// Hidden in the header itself: the element or an ancestor below the header
+// carries `.hidden` or `hidden`. The header's own `.hidden` (no session open)
+// is not counted here; the caller checks it once.
+function mobileHeaderHides(el, header) {
+  for (let n = el; n && n !== header; n = n.parentElement) {
+    if (n.classList.contains("hidden") || n.hidden) return true;
+  }
+  return false;
+}
+
+function mobileHeaderLabel(el) {
+  if (el.matches('input[type="radio"]')) {
+    const legend = el.closest("fieldset")?.querySelector("legend")?.textContent.trim();
+    const own = el.closest("label")?.textContent.trim() || el.value;
+    return legend ? `${legend}: ${own}` : own;
+  }
+  const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+  const name = el.getAttribute("aria-label") || el.title || "";
+  // A glyph or a number alone ("📌", "13px") says nothing in a list: the
+  // control's name goes with it, once.
+  if (!/\p{L}/u.test(text) || /^\d/.test(text)) {
+    if (name && name.includes(text)) return name;
+    return [text, name].filter(Boolean).join(" ");
+  }
+  return text;
+}
+
+function syncMobileHeaderMenu() {
+  const header = $("term-header"), menu = $("m-more-menu");
+  if (!header || !menu) return;
+  const gens = {};
+  for (const g of menu.querySelectorAll(".m-group")) {
+    const gen = g.querySelector(".m-gen");
+    gen.replaceChildren();
+    gens[g.dataset.mGroup] = gen;
+  }
+  const live = !header.classList.contains("hidden");
+  const sources = live ? header.querySelectorAll(
+    'button, [role="button"], input[type="radio"]') : [];
+  for (const src of sources) {
+    if (MOBILE_HEADER_MIRRORED.has(src.id) || mobileHeaderHides(src, header)) continue;
+    if (MOBILE_HEADER_NO_TARGET.has(src.id)) continue;
+    if (MOBILE_HEADER_PANE_BUTTONS.has(src.id) && !phonePaneOverlay()) continue;
+    const proxy = document.createElement("button");
+    proxy.type = "button";
+    proxy.className = "m-act m-proxy";
+    proxy.setAttribute("role", "menuitem");
+    proxy.dataset.mSrc = src.id || `${src.name}:${src.value}`;
+    proxy.textContent = mobileHeaderLabel(src);
+    if (src.title) proxy.title = src.title;
+    for (const cls of MOBILE_HEADER_LIT) if (src.classList.contains(cls)) proxy.classList.add(cls);
+    if (src.matches('input[type="radio"]')) proxy.setAttribute("aria-pressed", String(src.checked));
+    else if (src.getAttribute("role") === "radio") proxy.setAttribute("aria-pressed", src.getAttribute("aria-checked") || "false");
+    else if (src.hasAttribute("aria-pressed")) proxy.setAttribute("aria-pressed", src.getAttribute("aria-pressed"));
+    proxy.disabled = !!src.disabled;
+    proxy.addEventListener("click", () => src.click());
+    (gens[mobileHeaderGroupOf(src)] || gens.session)?.append(proxy);
+  }
+  // A group with nothing to press does not show its heading.
+  for (const g of menu.querySelectorAll(".m-group")) {
+    const any = [...g.querySelectorAll(".m-act")].some((b) => !b.classList.contains("hidden"));
+    g.classList.toggle("hidden", !any);
+  }
+}
+
 if ($("m-more")) {
   $("m-more").addEventListener("click", (e) => {
     e.stopPropagation();
