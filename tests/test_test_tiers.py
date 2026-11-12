@@ -78,10 +78,64 @@ def test_the_targeted_tiers_pass_the_core_expression_and_the_flag_lifts_it():
 
 
 def test_browser_harness_nodes_are_all_in_the_tail(request):
+    """The marker axis: a harness is slow, so the tail holds it.
+
+    This used to be the only statement about harnesses, and it is still true --
+    ``SOURCE_MARKERS`` did not move. What changed is that it is no longer the
+    whole story: a round that edits a harness promotes the tail into the run
+    itself (``test_a_harness_change_promotes_the_tail``), so "the harnesses
+    are in the tail" and "the harnesses did not run" stopped being the same
+    sentence. Both are pinned, apart, so neither can be mistaken for the other
+    (claunch-swoah).
+    """
     harnesses = [i for i in request.session.items if "::test_browser_harness[" in i.nodeid]
     assert all(test_tiers.is_tail(_names(i)) for i in harnesses)
     if harnesses:
         assert len(harnesses) == len(list((ROOT / "tests" / "web").glob("*_browser.cjs")))
+
+
+def test_a_harness_change_promotes_the_tail():
+    """The selection axis: the tail is lifted, and only for a harness change.
+
+    The exceptions to "the tail is left to the sweep" come from the change, not
+    from the markers -- which is why they are asserted here rather than by
+    touching ``SOURCE_MARKERS``. A round that edited no harness must not pay
+    the 86-test tail, and a round that edited one must not pass without it.
+    """
+    assert test_tiers.promotes_tail(["tests/web/gateaside_browser.cjs"])
+    assert test_tiers.promotes_tail(["tests/test_web_topology.py"])
+    assert test_tiers.promotes_tail(
+        ["src/claude_launcher/web/static/app.js"]
+    ), "the harnesses boot the static assets; editing them reaches the tail"
+    # A run in which some other file came first is still promoted.
+    assert test_tiers.promotes_tail(
+        ["src/claude_launcher/daemon/api.py", "tests/web/x_check.js"]
+    )
+    assert not test_tiers.promotes_tail([])
+    assert not test_tiers.promotes_tail(["tools/changed_tests.py"])
+    assert not test_tiers.promotes_tail(
+        ["tests/test_web_topology_helpers.py"]
+    ), "a prefix of the module name is not the module"
+    assert not test_tiers.promotes_tail(
+        ["docs/web/harness-notes.md"]
+    ), "the word in a path is not the path"
+
+
+def test_the_tail_variant_says_what_the_name_cannot():
+    """The receipt key holds the mode and the tail as two fields, not one.
+
+    ``full`` and ``sampling`` are answers about *how much* ran; the tail is an
+    answer about *what*. Overwriting one with the other would let a whole-suite
+    run and a ``--with-tail`` partial run share a key -- a sampled green
+    answering for a run of everything, which is the failure ``selection_key``
+    exists to prevent (claunch-ce872).
+    """
+    ct = _load("changed_tests")
+    core = ct.selection_key(["tests/test_a.py"])
+    tailed = ct.selection_key(["tests/test_a.py"], variant=test_tiers.TAIL_VARIANT)
+    full = ct.selection_key(["tests/test_a.py"], variant="full")
+    sampled = ct.selection_key(["tests/test_a.py"], variant="sampling:0.3")
+    assert len({core, tailed, full, sampled}) == 4
 
 
 def test_the_source_markers_are_exactly_the_documented_three():
@@ -92,13 +146,22 @@ def test_the_source_markers_are_exactly_the_documented_three():
 
 
 def test_the_collection_command_keeps_the_selection_and_lifts_the_filter():
+    """What ``collect_without_core_filter`` hands pytest, not what reads it.
+
+    Its only caller (``selection_is_all_tail``) reads the exit status, so this
+    pins the properties that decide *what is collected*: the same paths, the
+    same ``--deselect``, no ``-m`` core expression and no xdist width. The
+    trailing ``--collect-only`` is here because pytest needs it; its position
+    and the doubled ``-q`` are not part of any consumer's contract and are not
+    asserted.
+    """
     ct = _load("changed_tests")
     cmd = ct.build_command(
         ["tests/test_a.py", "tests/test_b.py"], basetemp="b", deselect=("tests/test_a.py::t",)
     )
     out = ct.collect_without_core_filter(cmd)
     assert "-m" not in out and test_tiers.CORE_EXPR not in out and "-n" not in out
-    assert out[-2:] == ["--collect-only", "-q"]
+    assert "--collect-only" in out
     assert {"tests/test_a.py", "tests/test_b.py", "--deselect", "tests/test_a.py::t"} <= set(out)
 
 

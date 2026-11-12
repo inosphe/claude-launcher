@@ -209,6 +209,28 @@
   테스트 모듈이 대부분 꼬리여서 T0에서 거의 아무것도 실행하지 않는다.
   이 경우 `--with-tail`로 실행하거나 T2 결과를 기다려야 한다. 직접 대응하는
   테스트 모듈을 변경한 경우 꼬리를 유지할지는 정책 결정이 필요하다.
+- **하네스를 건드린 회차는 그 실행이 꼬리를 스스로 켠다**(claunch-swoah). 변경
+  파일이 `tests/web/`, `src/claude_launcher/web/static/`,
+  `tests/test_web_topology.py` 가운데 하나를 지나면 `test_tiers.promotes_tail`이
+  참이 되고, `changed_tests.py`가 그 실행을 `--with-tail` 로 돌린다. 조건 목록은
+  `test_tiers.HARNESS_PATHS` 한 곳에 있고 `EXPLICIT_GUARDS`의 웹 항목과 같은 쌍을
+  반대에서 읽은 것이다.
+  - 예외는 **마커가 아니라 선택 규칙**이 만든다. `SOURCE_MARKERS`는 그대로이고
+    `browser`는 여전히 꼬리다. 회차 2(claunch-q72iy)가 그 실측이다: 표적 1123
+    green 인데 손댄 하네스는 빨갰고, 그 회차는 `NODE_PATH`를 세워 손으로 메꿨다.
+  - 비용은 `-m`이 전역이라 선택 전체의 꼬리다. 한 모듈 선택이면 86건,
+    `app.js`가 끄는 27개 모듈이면 91건(하네스 86 + 다른 모듈의 느린 시험 5).
+    웹 표면을 안 건드린 회차는 0건이다.
+  - 영수증이 그 사실을 스스로 싣는다: `tail_excluded`(이번 실행이 꼬리를
+    뺐는가)와 `tail_counts`(선택 안의 꼬리 건수, 수집만 해서 센다). `tail_counts`
+    가 `null` 이면 **모름**이고 0 과 다르다 — `r[...]`를 0 으로 접지 않는다.
+  - 표적 영수증 키가 꼬리 축을 갖는다: partial `""`, partial+tail `"tail"`,
+    `full` `"full"`(꼬리를 내포하므로 안 움직인다), sampling `"sampling:0.3"`,
+    sampling+tail `"tail"`(승격된 표본 실행은 표본이 아니다 — `run_sampled`를
+    타지 않고 선택 전체를 돈다). 규칙은 `changed_tests.receipt_variant` 한 곳이다.
+  - `count_tail_tests`의 수집 명령에 `-q`를 **두 번 넣지 않는다**. pytest는
+    `-q`가 둘이면 `tests/test_x.py: 86` 형식으로 바꾸고 `collected` 낱말이 없어
+    파싱이 「모름」이 된다. 그리고 `86/382 tests collected`의 꼬리는 앞 숫자다.
 
 ## T0·T1의 실행 모드 — sampling | partial | full
 
