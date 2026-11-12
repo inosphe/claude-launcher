@@ -416,13 +416,26 @@ def _checkout_for_record(rec: dict) -> Tuple[Optional[Path], str]:
     """A checkout of the repository the landing record names, or ``(None, why)``.
 
     The order is evidence first: the record's own ``worktree`` when a run
-    recorded one, then the worktree whose HEAD *is* the frozen tip (the branch
-    this round froze is checked out where it was committed), then the worktree
-    this session stands in among that repository's -- the same session that
-    filed the landing is the one asking. A candidate has to be a checkout of
-    the record's repository (one of its remote URLs spells the record's
-    ``repo``) and to hold the record's tip, so a name collision cannot move
-    the question into an unrelated tree.
+    recorded one, then a worktree whose HEAD *carries* the frozen tip (the
+    branch this round froze is checked out where it was committed, and after a
+    rework its head is a descendant of that tip), then the worktree this
+    session stands in among that repository's -- the same session that filed
+    the landing is the one asking. A candidate has to be a checkout of the
+    record's repository (one of its remote URLs spells the record's ``repo``)
+    and to hold the record's tip, so a name collision cannot move the question
+    into an unrelated tree.
+
+    A head that *descends* from the tip outranks a head that equals it
+    (gds6-bjqm). ``data.landing.tip`` is written when the pull request opens;
+    a review rework pushes another commit onto the same branch and never
+    rewrites the record, so the stale tip is an ancestor of what was actually
+    pushed. Matching only the exact tip missed the branch's own worktree and
+    answered "no checkout carrying the tip is known here" (exit 2, a person's
+    question) although the landing had happened. The descendant is asked
+    first for the other half of the same fact: an exact-tip worktree that is
+    only a copy (a preview checkout left at the old commit) would read
+    "landed" for a commit nobody merged, while the branch's head is the
+    commit the merge had to carry.
     """
     want = str(rec.get("repo") or "").strip().strip("/").lower()
     tip = _record_tip(rec)
@@ -436,18 +449,30 @@ def _checkout_for_record(rec: dict) -> Tuple[Optional[Path], str]:
         return not tip or _git(
             path, "cat-file", "-e", f"{tip}^{{commit}}").returncode == 0
 
+    def past_tip(row: dict) -> bool:
+        """Is this row's HEAD a descendant of the recorded tip?"""
+        head = str(row.get("head") or "").strip()
+        if not tip or not head or head.startswith(tip[:12]):
+            return False
+        path = Path(str(row.get("path") or ""))
+        if not path.is_dir():
+            return False
+        return _git(path, "merge-base", "--is-ancestor",
+                    tip, head).returncode == 0
+
     named = str(rec.get("worktree") or "").strip()
     if named and usable(Path(named)):
         return Path(named), "the landing record's worktree"
     rows, why = _record_worktrees()
     if not rows:
         return None, why
+    ahead = [r for r in rows if past_tip(r)]
     by_tip = [r for r in rows
               if tip and str(r.get("head") or "").startswith(tip[:12])]
     mine = [r for r in rows
             if session and any(isinstance(s, dict) and s.get("name") == session
                                for s in (r.get("sessions") or []))]
-    for group in (by_tip, mine):
+    for group in (ahead, by_tip, mine):
         for row in group:
             path = Path(str(row.get("path") or ""))
             if usable(path):

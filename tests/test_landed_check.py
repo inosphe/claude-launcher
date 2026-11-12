@@ -948,6 +948,61 @@ def test_when_no_checkout_of_it_is_known_the_answer_stays_cannot_tell(base, tmp_
 
 
 # --------------------------------------------------------------------------- #
+# the record's tip is older than the branch it names (gds6-bjqm)
+# --------------------------------------------------------------------------- #
+# ``data.landing.tip`` is written when the pull request opens. A review rework
+# pushes another commit onto the same branch and the record is never rewritten
+# (measured on gds6-9wwj: the record froze 8d36c113, the merge carried
+# 50b973460, and the wait probe answered "no checkout carrying the record's
+# tip is known here" -- exit 2, a person's question, although the landing had
+# happened). The recorded tip is an ancestor of what was pushed, so a checkout
+# whose HEAD descends from it is still the branch that lands.
+def test_a_commit_after_the_record_froze_is_what_the_check_measures(
+        base, tmp_path, monkeypatch, capsys):
+    """(a) A rework on the same branch is measured, not the tip the record
+    froze: the branch's head is the commit the merge has to carry."""
+    from claude_launcher.gates import landed_check as impl
+
+    other = _other_repo(tmp_path, landed=True)
+    frozen = _git(other, "rev-parse", "feature").strip()
+    _commit(other, "rework")
+    merged = _git(other, "rev-parse", "feature").strip()
+    _git(other, "checkout", "-q", "master")
+    _git(other, "merge", "-q", "--no-ff", "-m", "land rework", "feature")
+    _git(other, "checkout", "-q", "feature")
+
+    monkeypatch.setattr(impl, "_record_worktrees", lambda: (_inventory(other), ""))
+    assert _run(base, "--landing", _record(other, tip=frozen)) == 0
+    out = capsys.readouterr().out
+    assert merged[:12] in out
+    assert frozen[:12] not in out
+
+
+def test_a_stale_tip_does_not_read_landed_for_a_commit_nobody_merged(
+        base, tmp_path, monkeypatch, capsys):
+    """(b) The other half of the same fact. The stale tip was merged at some
+    point and a preview checkout still sits on it, while the branch's head --
+    the commit the landing is about -- was never merged. Read off the exact
+    tip that is a false "landed"; the branch's head is asked first."""
+    from claude_launcher.gates import landed_check as impl
+
+    other = _other_repo(tmp_path, landed=True)
+    frozen = _git(other, "rev-parse", "feature").strip()
+    _commit(other, "rework")                    # pushed, never merged
+    head = _git(other, "rev-parse", "feature").strip()
+    stale = tmp_path / "stale"
+    _git(other, "worktree", "add", "-q", "--detach", str(stale), frozen)
+
+    rows = [{"root": str(other), "path": str(stale), "head": frozen[:12],
+             "branch": "", "sessions": []}] + _inventory(other)
+    monkeypatch.setattr(impl, "_record_worktrees", lambda: (rows, ""))
+    assert _run(base, "--landing", _record(other, tip=frozen)) == 1
+    out = capsys.readouterr().out
+    assert "landed" not in out
+    assert head[:12] in out
+
+
+# --------------------------------------------------------------------------- #
 # which repository has the branch (the gate that is told a branch, not a record)
 # --------------------------------------------------------------------------- #
 # ``landed_check`` reads the branch out of a landing record; ``merge_ready`` is
