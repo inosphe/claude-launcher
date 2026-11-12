@@ -8956,6 +8956,10 @@ procedures:
                       # 스트립에서 그대로 답한다. `deferrable`은 표시되는 알림을 창에서
                       # 접는 말이라 여기서는 함께 두지 않는다 — 보이는 것이 없으면 접을
                       # 것도 없다. 5분 기한과 auto-release는 그대로다.
+                      # 이 선언은 이 스코프의 `with:`에 실려 공유 프로시저
+                      # (ask-common의 `ask-pose`)에 `${params.criteria}`로 전달되고,
+                      # 브리프 질문 경로(frontend._ask_brief → runtime._brief_ask)가
+                      # 그것을 레일 레코드의 `criteria`로 옮긴다(claunch-vdjds).
                       criteria: [silent]
                       topic: |
                         이 워커의 회차가 끝났다(정리·최종 보고·HTML 회차 보고서까지).
@@ -9063,7 +9067,9 @@ procedures:
                       # 채 남고, 런 페이지(#/flows)와 터미널 스트립에서 그대로 답한다.
                       # 여기서 `deferrable`·`history-only`를 뺀다 — 앞의 둘은 보이는
                       # 알림을 창에서 접거나 기록에만 남기는 말이고, 보이는 것이 없으면
-                      # 접을 것도 남길 행도 없다.
+                      # 접을 것도 남길 행도 없다. 이 말은 공유 프로시저(ask-common의
+                      # `ask-pose`)에 `${params.criteria}`로 전달되어 브리프 질문
+                      # 경로가 레일 레코드의 `criteria`로 옮긴다(claunch-vdjds).
                       criteria: [silent]
                       # 알림을 만들지 않으므로 `flow_nudge`를 부르지 않는다. 대신 답이
                       # 오지 않으면 질문이 열린 채로 남는다는 것과, hold로 다시 선

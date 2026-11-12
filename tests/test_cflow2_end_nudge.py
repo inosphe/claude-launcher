@@ -77,6 +77,39 @@ def test_the_end_questions_declare_themselves_silent():
         assert "deferrable" not in text and "history-only" not in text, site
 
 
+def test_the_declaration_reaches_the_record_that_decides_the_notice():
+    """Reading the definition's text is not enough (claunch-vdjds): the two
+    steps pose their question through a shared procedure, whose ``ask-pose``
+    is a BRIEF ask. The brief path dropped ``criteria`` in the frontend, so
+    this declaration compiled away in silence and the only thing keeping the
+    gates quiet was a name match in app.js.
+
+    So this test walks the path the dashboard reads: the scope's ``with:``
+    value must survive into the ask node's normalised spec as the param it is
+    passed to, and the value must be one ``runtime._ask_criteria_value``
+    accepts."""
+    chart = _chart()
+    scopes = _scopes(chart)
+    for site in END_SITES:
+        pose = chart.nodes.get(site + "/ask-pose")
+        assert pose is not None, f"{site}/ask-pose is not a node any more"
+        spec = runtime._ask_spec(pose)
+        # The ask poses the question for its caller, so the words arrive as a
+        # param; a spec that dropped the key entirely is the defect.
+        assert spec.get("criteria_param") == "$params.criteria", site
+        errors: list = []
+        assert runtime._ask_criteria_value(_criteria(scopes, site), errors) == ["silent"], site
+        assert not errors, site
+
+
+def test_a_brief_ask_whose_criteria_word_is_unknown_fails_loudly():
+    """A wrong word must not be dropped: a gate that says nothing is a gate
+    that goes back on the dashboard, and nothing would say so."""
+    errors: list = []
+    assert runtime._ask_criteria_value(["someday"], errors) == []
+    assert errors and "someday" in errors[0]
+
+
 def test_the_end_questions_do_not_ask_the_driver_for_a_nudge():
     """A nudge the step no longer wants would still raise a card: the tool
     writes a request the dashboard draws as one, whatever the criteria say."""

@@ -3139,6 +3139,12 @@ function gotoRec(rec) {
           storage.getItem("claunch.noticeRemind"));
     check("the purge is marked done", !!storage.getItem("claunch.noticeQuietDecisions"),
           storage.getItem("claunch.noticeQuietDecisions"));
+    // The pass says what it did: a purge with no record of its own work
+    // cannot be told from one that never ran (claunch-vdjds review).
+    const report = JSON.parse(storage.getItem("claunch.noticeQuietDecisionsPurge") || "null");
+    check("the purge reports how many rows it removed, and how many it kept",
+          !!report && report.removed === 2 && report.kept === 2, report);
+    check("the report carries when the pass ran", !!report && report.at > 0, report);
     // A row written after the purge is not swept by it: the marker holds.
     storage.setItem("claunch.noticeHistory", JSON.stringify([
       row("h-keep", "s4 waits on your answer: settle/end-decision/ask-pose", "ask2-x"),
@@ -3146,6 +3152,10 @@ function gotoRec(rec) {
     const w2 = build({ storage });
     check("a later build does not purge again",
           w2.api.noticeHistory.length === 1, w2.api.noticeHistory);
+    const keptReport = JSON.parse(
+      storage.getItem("claunch.noticeQuietDecisionsPurge") || "null");
+    check("and does not overwrite the report of the pass that did run",
+          !!keptReport && keptReport.removed === 2, keptReport);
   }
   /* --- the panel's sub tabs (claunch-slab3) ----------------------------
 

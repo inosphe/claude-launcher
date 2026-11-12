@@ -2365,6 +2365,18 @@ def _ask_brief(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int)
     timeout_param = param_or(raw.get("timeout"), "timeout")
     if timeout_param is not None:
         raw.pop("timeout")
+    # ``ask.criteria`` on a brief ask: a literal list is checked here, and one
+    # given as ``${params.<p>}`` is checked against ASK_CRITERIA when the ask
+    # opens (``runtime._brief_ask``), because a shared procedure's caller owns
+    # the words. Before this key was carried at all the brief path dropped it,
+    # so ``criteria`` on such an ask compiled away in silence
+    # (claunch-vdjds, reviewer s6535-rev): the step said ``silent`` and the
+    # record it raised carried none.
+    criteria_param = param_or(raw.get("criteria"), "criteria")
+    if criteria_param is not None:
+        raw.pop("criteria")
+    criteria_v = _ask_criteria(ctx, file, name, raw, aline)
+    raw.pop("criteria", None)
     for key in ("brief", "format", "choices", "prompt", "require_reason", "urgent"):
         raw.pop(key, None)
     try:
@@ -2401,6 +2413,11 @@ def _ask_brief(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int)
         "on_decline": None,
         "on_unroutable": _ask_unroutable(ctx, file, name, ask, aline),
         "urgent": _ask_urgent(ctx, file, name, ask, aline),
+        # A shared procedure passes its caller's words through a param, so a
+        # literal list is the unusual case here; both end up on the record
+        # through ``runtime._open_ask``.
+        "criteria": criteria_v,
+        "criteria_param": criteria_param,
         "options": None,
     }
 

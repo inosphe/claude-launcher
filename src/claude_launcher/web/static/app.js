@@ -66231,17 +66231,21 @@ function gateRemindSave() {
    (user, 2026-11-12: `release-decision`·`end-decision` must not raise a
    notification; the ones already made go too.)
 
-   WHICH STEP IS QUIET, BY NAME. A run's chart is fixed when it starts
-   (docs/cflow-v2.md 2.16), so a run already standing on one of these two
-   steps keeps the criteria its chart was compiled with — `deferrable`, or
+   TWO SOURCES KEEP IT QUIET, AND BOTH STAY.
+
+   The first is the steps' own `criteria: [silent]` (the workflow file), which
+   reaches the rail record through the brief ask path (`frontend._ask_brief`
+   carries the key, `runtime._brief_ask` resolves a `${params.<p>}` value) and
+   so covers every run started after the change.
+
+   The second is this name match, and it is PERMANENT for these two steps —
+   not a retirement shim. A run's chart is fixed when it starts
+   (docs/cflow-v2.md 2.16), so a run already standing on one of these steps
+   keeps the criteria its chart was compiled with — `deferrable`, or
    `deferrable` + `history-only` — and would go on raising cards until it
-   ends. The steps themselves now declare `silent` (the workflow file), and
-   that covers every run started after the change; this list covers the runs
-   already standing, without a definition update per run or a restart.
-   The match reads the label the rail carries (`runtime.shown_label`, e.g.
+   ends. It reads the label the rail carries (`runtime.shown_label`, e.g.
    `settle/end-decision/ask-pose`) and the run's workflow, so a same-named
-   step in another workflow is untouched. It may go once the gate registry
-   holds no open row for either step: after that no run predates the change.
+   step in another workflow is untouched.
 
    `noticeQuietName` takes the text a rail record or a stored history row
    names the step in: the record's `label` (`settle/end-decision/ask-pose`)
@@ -66251,6 +66255,9 @@ function gateRemindSave() {
 const QUIET_DECISION_STEPS = ["end-decision", "release-decision"];
 const QUIET_DECISION_WORKFLOW = "improv-worker-v2";
 const NOTICE_QUIET_KEY = "claunch.noticeQuietDecisions";
+/* What the one-time purge removed: `{removed, kept, at}`. Read by the
+   migration checklist and by anyone checking the removal actually ran. */
+const NOTICE_QUIET_REPORT_KEY = "claunch.noticeQuietDecisionsPurge";
 
 function noticeQuietName(text) {
   const label = String(text || "");
@@ -66271,12 +66278,19 @@ function noticeGateQuietStep(rec) {
    as a card for a request this page shows nowhere. */
 function noticeQuietDecisionsPurge() {
   if (noticeLoad(NOTICE_QUIET_KEY, 0)) return;
+  const before = noticeHistory.length;
   const keep = [];
   const gone = new Set();
   for (const e of noticeHistory) {
     if (e.gate && noticeQuietName(e.title)) { gone.add(`${e.gate.type}:${e.gate.rid}`); continue; }
     keep.push(e);
   }
+  // What this pass removed, kept where the reader can check it: a purge with
+  // no record of its own work cannot be told from one that never ran
+  // (claunch-vdjds review, s6535-rev). Written only after the stores below
+  // are settled, so the number is the completed pass.
+  const report = { removed: before - keep.length, kept: keep.length, at: Date.now() };
+  noticeSave(NOTICE_QUIET_REPORT_KEY, report);
   if (!gone.size) { noticeSave(NOTICE_QUIET_KEY, 1); return; }
   noticeHistory.length = 0;
   noticeHistory.push(...keep);

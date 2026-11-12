@@ -400,6 +400,10 @@ ask:
   `criteria`를 싣는다. 예: `improv-worker-v2`의 `release-decision`·`end-decision`과
   `test-skip-gate`가 모두 `silent`다(두 종료 질문은 2026-11-12 사용자 지시로
   조용해졌다 — 그 전에는 `deferrable`과 `deferrable`+`history-only`였다).
+  `ask.criteria`는 브리프 질문(`ask.brief`를 쓰는 `ask-common`의 `ask-pose` 같은 것)에도
+  실린다: 값을 `${params.<p>}`로 받는 자리에서는 정의를 여는 쪽이 그 말을 소유하므로
+  어휘 검사가 질문이 열릴 때 `runtime._brief_ask`에서 일어나고, 어휘에 없는 말이면
+  브리프가 깨졌을 때와 같이 그 태스크가 `fail`로 끝난다(조용히 버리지 않는다).
   `opened_at`(epoch 초)이 실린다 — 런이 그 요청으로 사람을 기다리기 시작한 시각이다.
   ask는 `asks` 기록의 `opened`(열 때 `utcnow()`)에서, `choose`는 인스턴스의
   `entered_at`에서, move는 요청의 `at`에서, 루프·방문 한도와 halt·acceptance는
