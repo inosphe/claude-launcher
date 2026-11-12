@@ -47,13 +47,15 @@ TAIL_VARIANT = "tail"
 #: "which module covers this file"; this answers "does this change make the
 #: tail a part of the answer".
 #:
-#: Measured 2026-11-12 at ``5ae9c711c`` + this branch, one module selected:
-#: ``tests/web/*.cjs`` -> 88 tail tests, all of them ``test_browser_harness``.
-#: Widest case, ``src/.../static/app.js`` -> 30 modules, 93 tail tests: the 88
-#: harnesses plus 5 slow tests in other modules that the global ``-m`` drags
-#: in. So promoting costs what the selection costs, and the condition only
-#: decides whether it is paid. The counts follow ``BROWSER_CHECKS``: a round
-#: that adds a harness moves them.
+#: Cost: promoting costs what the selection costs, and the condition only
+#: decides whether it is paid. The counts are **not** written here because they
+#: follow ``BROWSER_CHECKS`` -- a round that adds a harness moves them, and a
+#: number parked in a comment goes stale silently. Within this one round master
+#: added two harnesses (86 -> 89), and a receipt's ``tail_counts`` is the place
+#: that measures the run instead of this prose. What holds regardless: the
+#: topology module alone holds one tail test per harness (all
+#: ``test_browser_harness``), and the widest selection (``app.js``, 30 modules)
+#: is that plus 5 slow tests in other modules that the global ``-m`` drags in.
 HARNESS_PATHS = (
     "tests/web/",
     "src/claude_launcher/web/static/",

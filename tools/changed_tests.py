@@ -2220,14 +2220,14 @@ def count_tail_tests(
 
     The receipt records this because the tier's central fact -- "these tests
     did not run" -- used to be visible only to whoever read the ``-m`` in the
-    command. Measured rather than assumed (2026-11-12 at ``5ae9c711c``): at one
-    module the topology file has 88 tail tests, and the widest selection (30
-    modules, what ``app.js`` reaches) has 93 (claunch-swoah).
+    command. The receipt is the measurement; no count is parked here, because
+    the tail grows with ``BROWSER_CHECKS`` and this round watched master add
+    two harnesses (86 -> 89) while such a number sat in this docstring.
 
     Counted over ``files``, which is the receipt's own ``selection``, and
     **not** over the run's argv. The two differ for a sampled run, whose argv
     is an ``@argsfile`` of core node ids: counting that answers 0 for a
-    selection holding 88 harnesses, and a reader pairing ``tail_excluded:
+    selection holding only harnesses, and a reader pairing ``tail_excluded:
     true`` with ``tail_counts: 0`` would conclude nothing was skipped.
 
     None when the collection could not tell -- the receipt then says nothing
@@ -3152,10 +3152,12 @@ def main(argv: Optional[list] = None) -> int:
     # This is a property of the change, not of the markers: ``browser`` still
     # means "slow", the tail is still what the sweep owns, and a round that
     # touched no harness pays nothing. ``-m`` is global, so lifting it lifts
-    # every tail test in the selection -- measured (2026-11-12 at 5ae9c711c) at
-    # 88 when the selection is the topology module alone, 93 when it is the 30
-    # modules ``app.js`` reaches. Explicit ``--with-tail`` says the same thing
-    # by hand.
+    # every tail test in the selection -- one per harness when the selection is
+    # the topology module alone, plus the handful of slow tests in other
+    # modules that the global ``-m`` drags in when it is the 30 modules
+    # ``app.js`` reaches. The receipt's ``tail_counts`` carries the number for
+    # the run; none is parked here. Explicit ``--with-tail`` says the same
+    # thing by hand.
     promoted = with_tail
     # Whether this run lifts the tail is one decision; *how* it came to be
     # lifted is a second. They are asked separately so the label cannot be
