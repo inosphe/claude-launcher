@@ -91,12 +91,21 @@ function landingMark(e, x, y) {
   // height, and distinct from the round decision glyphs
   return `<rect class="landing-mark hit" data-land="${esc(e.key)}" x="${x - 4}" y="${y - 4}" width="8" height="8" rx="1.5" style="stroke:${fill};fill:${st === "landed" ? fill : "var(--surface)"}" opacity="${st === "landed" || st === "rejected" ? .55 : 1}"><title>${esc(title)}</title></rect>`;
 }
+// How long a span lasted, in ms. The band's pixel width is a drawing
+// length, not a duration -- 5 minutes at a 24-hour zoom is 4px, and the
+// tooltip read it as "0분" (claunch-mlarx review). Kept as its own
+// function so a test can pin the value rather than the markup.
+function spanMs(s, nowMs) {
+  const t = Date.parse(s.t);
+  const end = s.state === "open" || !s.t_close ? nowMs : Date.parse(s.t_close);
+  return end - t;
+}
 function spanBand(s, x0, x1, y) {
   const p = s.payload || {};
   const cls = p.phase === "hold" ? "span-hold" : "span-wait";
   const open = s.state === "open";
   const title = `${p.cls || ""} 창 ${p.phase === "hold" ? "점유" : (p.queued ? "대기열" : "대기")}`
-    + ` · ${fmtDur(x1 - x0)}${open ? " (진행 중)" : ""}`
+    + ` · ${fmtDur(spanMs(s, Date.now()))}${open ? " (진행 중)" : ""}`
     + `\n${(s.body || "").slice(0, 160)}\n${fmtTime(Date.parse(s.t), true)} ~ ${open ? "지금" : fmtTime(Date.parse(s.t_close), true)}`;
   const cls2 = `${cls}${open ? " span-open" : ""}${p.gave_up ? " span-gave-up" : ""}`;
   return `<rect class="${cls2} hit" data-span="${esc(s.key)}" x="${x0}" y="${y - 3}" width="${Math.max(2, x1 - x0)}" height="6" rx="2"><title>${esc(title)}</title></rect>`;
@@ -578,8 +587,6 @@ function render() {
       // toggle draws lives on this lane, and the person must find it
       // (claunch-mlarx, leader-role is what the ask named first).
       if (isLeader) G.push(`<text class="lane-leader" x="${ix + Math.min(150, 7 * Math.min(22, id.length) + 8)}" y="${y + 17}">leader</text>`);
-      const tx = ix + Math.min(150, 7 * Math.min(22, id.length) + 8);
-      if (isLeader) G.push(`<text class="lane-leader" x="${tx}" y="${y + 17}">leader</text>`);
       G.push(`<text class="lane-text" x="${tx + (isLeader ? 40 : 0)}" y="${y + 17}">${esc(fitPx((l.members && l.members.length ? `+${l.members.length} ` : "") + l.title, GUTTER - tx - (isLeader ? 40 : 0) - (l.open ? 42 : 10)))}<title>${esc(l.title)}${l.members && l.members.length ? `\n함께 묶인 이슈 ${l.members.length}개: ${esc(l.members.map((m) => m.id).join(", "))}` : ""}${l.status ? ` (${esc(l.status)})` : ""}\n세션: ${esc(l.sessions.join(", "))}</title></text>`);
       if (l.open) G.push(`<text class="band-sub" x="${GUTTER - 8}" y="${y + 17}" text-anchor="end" style="fill:var(--open);font-weight:700">◇${l.open}</text>`);
       G.push(`</g>`);

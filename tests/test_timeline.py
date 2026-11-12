@@ -15,8 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shutil
+import subprocess
 import time
 from pathlib import Path
+
+import pytest
 
 from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.manager import SessionManager
@@ -694,3 +698,19 @@ def test_the_page_draws_the_landing_queue_and_the_window():
     assert 'landing: "착지 큐"' in js and 'window: "테스트 창"' in js
     # a lane kept only by a mark is still drawn
     assert "for (const e of v.landings || []) keep.add(e.lane);" in js
+
+
+def test_the_span_tooltip_reads_a_duration_not_a_pixel_width():
+    """A band's width is a drawing length: 5 minutes at a 24-hour zoom is
+    4px, and the tooltip said "0분" for it. tests/timeline_spanms.test.mjs
+    runs the page's own spanMs and fmtDur against that, lifted from app.js
+    (a classic script that touches the DOM at load, so it cannot be
+    imported here). claunch-mlarx review pointed at the pixel width."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    result = subprocess.run(
+        [node, "--test", str(Path(__file__).with_name("timeline_spanms.test.mjs"))],
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
