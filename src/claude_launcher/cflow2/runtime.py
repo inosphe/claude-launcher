@@ -6368,6 +6368,40 @@ def _checks_verdict(items: List[Dict[str, Any]]) -> Tuple[str, Any]:
     return PROBE_NOT_YET, None
 
 
+#: How often a probed wait that is still not satisfied repeats its journal
+#: line when the probe's answer has not changed. The first poll and every
+#: change of answer are always written; this keeps a long window whose probe
+#: keeps saying the same thing visible without one line per poll.
+PROBE_WAITING_EVERY = 30
+
+
+def _note_waiting(r: Run, iid: str, node: ir.Node, frame: Dict[str, Any],
+                  code: Any, output: Any) -> None:
+    """Journal that a probed wait ran and is still not satisfied.
+
+    A probe that answers "not yet" (exit 1) used to leave no trace at all:
+    the clock polled it every ``poll`` seconds for the whole ``seconds``
+    window -- measured as 122 polls over 15 hours on run
+    ``20261109-092719-40e846`` -- and the journal, the dashboard and
+    ``flow_status`` all showed a run that was simply waiting, with no line
+    saying what the probe had answered (gds6-4f38). The verdict that stops
+    the wait (``probe_undecided``, ``checks_passed``) is journaled elsewhere;
+    this is its missing opposite.
+
+    The line is written on the first poll, whenever the answer changes (a
+    different sentence, a different checkout), and every
+    :data:`PROBE_WAITING_EVERY`-th poll, so a silent window stays readable in
+    the journal without a line per poll.
+    """
+    text = _tail(output if isinstance(output, str) else "")
+    polls = int(frame.get("polls") or 0)
+    if text == frame.get("waiting_output") and polls % PROBE_WAITING_EVERY:
+        return
+    frame["waiting_output"] = text
+    r.emit("probe_waiting", node=node.id, instance=iid, exit=code,
+           polls=polls, output=text)
+
+
 def _probe_due(r: Run, iid: str) -> bool:
     inst = r.inst[iid]
     node = r.chart.node(inst["node"])
@@ -6483,6 +6517,7 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                                 break
                         else:
                             frame["undecided"] = 0
+                            _note_waiting(r, iid, node, frame, code, output)
             if inst.get("await") == AW_PAUSE and r.now >= float(frame.get("resume_at") or 0):
                 inst["await"] = None
                 _loop_iterate(r, iid)
@@ -7141,6 +7176,9 @@ def describe(r: Run) -> Dict[str, Any]:
                 "describe": node.get("describe"), "probe": node.get("probe"),
                 "poll": node.get("poll"), "seconds": node.get("seconds"),
                 "due": inst["frame"].get("due"), "polls": inst["frame"].get("polls", 0),
+                # what the probe last answered while the wait went on
+                # (gds6-4f38): a wait that has been polled for hours says why
+                "last_output": inst["frame"].get("waiting_output"),
             })
             if node.get("checks"):
                 measured = {c.get("id"): c for c in inst["frame"].get("checks") or []}
