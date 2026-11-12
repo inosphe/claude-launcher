@@ -175,6 +175,11 @@ check("the HTML view has both filter checkboxes",
   html.includes('id="log-show-thinking"') && html.includes('id="log-show-tools"'));
 check("records carry what they hold for the filter", /box\.dataset\.only = only/.test(appSrc));
 check("the toolbar knows the button", toolbar.includes('"term-chatbtn"'));
+/* The phone ⋯ menu (claunch-8czp7.2) leaves the split-pane buttons out until a
+   phone overlay can show them; chat is a split pane, so it is one of them
+   (claunch-w4264.1). */
+check("the phone menu treats chat as a split-pane button",
+  /const MOBILE_HEADER_PANE_BUTTONS = new Set\(\[[^\]]*"term-chatbtn"[^\]]*\]\)/.test(appSrc));
 check("css hides a tools-only record", css.includes('.log-hide-tools .log-rec[data-only="tools"]'));
 
 console.log(`${ran - failures}/${ran} checks passed`);

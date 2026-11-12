@@ -29898,7 +29898,7 @@ const MOBILE_HEADER_LIT = ["has-news", "has-resource"];
 const MOBILE_HEADER_PANE_BUTTONS = new Set([
   "term-splitbtn", "term-simsbtn", "term-categorybtn", "term-clibtn",
   "term-wrapupbtn", "term-planbtn", "term-subprocbtn", "term-vmbtn",
-  "term-qabtn", "term-threadsbtn", "term-rebrief",
+  "term-qabtn", "term-threadsbtn", "term-rebrief", "term-chatbtn",
 ]);
 const MOBILE_HEADER_NO_TARGET = new Set(["term-goto"]);
 const phonePaneOverlay = () => globalThis.PHONE_PANE_OVERLAY === true;
