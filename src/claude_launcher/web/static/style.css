@@ -4413,6 +4413,21 @@ body.term-split #terminal { flex: var(--split-term, 0.6) 1 0; min-height: 80px; 
    gone with the boundary it dragged. The input line is not part of the
    canvas: it stays the column's own bottom row, so the reader always types
    in the same place. */
+/* ---- the phone's pane overlay (claunch-8czp7.7) ----
+   body.split-phone (syncSplitPane, below the breakpoint): the one open pane
+   is laid over the terminal's own box — --phone-pane-top/-bottom are the
+   terminal's edges in #main (app.js paintPhoneOverlay) — so the header and
+   the input line stay put and the terminal keeps its height, its grid and
+   its PTY size. The frame's float box and ⤢ have nothing to act on here. */
+body.split-phone #term-wf {
+  position: absolute; left: 0; right: 0;
+  top: var(--phone-pane-top, 0px); bottom: var(--phone-pane-bottom, 0px);
+  z-index: 6; flex: none;
+  background: #0d1117; border-top: 1px solid #30363d;
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, .5);
+}
+body.split-phone #term-wf .split-frame-float,
+body.split-phone #term-wf .split-frame-max { display: none; }
 body.split-float #term-split { display: none; }
 body.split-float #term-composer,
 body.split-float[data-page="log"] #term-composer { margin-top: auto; }

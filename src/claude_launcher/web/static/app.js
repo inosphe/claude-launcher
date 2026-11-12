@@ -28878,13 +28878,116 @@ function winShows(panes, what) {
   return panes.some((k) => talkShows(k, what));
 }
 
+/* ---- the phone's pane overlay (claunch-8czp7.7) ----
+
+   Below the breakpoint the column has no room to share, so a header pane
+   button puts its pane over the terminal instead: #term-wf is laid over the
+   terminal's own box (style.css, body.split-phone), and the terminal keeps
+   its height, its grid and its PTY size while the pane opens and closes —
+   nothing here takes height off it, so nothing refits.
+
+   The phone's pane is this tab's own state, not the session's remembered
+   layout: a press on a phone must not decide what the desktop opens next
+   (sessLayout is per browser and shared by both widths), and a pane the
+   session opens for the reader (showPaneChoice: a new question, a wrap-up
+   draft, a plan decision) is not laid over a phone's terminal unasked.
+   { name, kind, token } while a pane is up, null otherwise. One pane at a
+   time. token names the history entry the pane's opening pushed.
+
+   The ⋯ menu of the phone header (claunch-8czp7.2) offers the pane buttons
+   only when this path exists; PHONE_PANE_OVERLAY is how it knows. */
+globalThis.PHONE_PANE_OVERLAY = true;
+let phonePane = null;
+let phonePaneSeq = 0;
+
+/* The phone's stand-in for the session's layout: what syncSplitPane reads in
+   place of sessLayoutFor below the breakpoint. Docked-shaped (one pane, no
+   floating, no ⤢), so the button states come out of the same code. */
+function phoneLayoutFor(name) {
+  const kind = phonePane && phonePane.name === name ? phonePane.kind : null;
+  return { split: !!kind, pane: kind || "run", ratio: 0.6, max: false,
+           float: false, floatPanes: [], floats: {} };
+}
+
+function phonePaneShown() {
+  return typeof phonePane !== "undefined" && !!phonePane;
+}
+
+/* A press on a phone: the pane comes up over the terminal, the same press
+   takes it down, and a press on another pane swaps it. Opening from nothing
+   pushes one history entry, so the phone's Back closes the pane rather than
+   leaving the session.
+   Each opening's entry carries its own token. A pane ended another way (a
+   route change, a wide screen) leaves its entry behind, and Back can land
+   on it later; only the open pane's own token keeps the pane up, so an old
+   entry reached by Back closes the pane like any other (claunch-8czp7.7
+   review: a plain true marker kept the pane open there). */
+function togglePhonePane(name, kind) {
+  if (!name) return;
+  if (phonePane && phonePane.name === name && phonePane.kind === kind) {
+    closePhonePane();
+    return;
+  }
+  if (phonePane) {
+    phonePane = { ...phonePane, name, kind };
+  } else {
+    const token = ++phonePaneSeq;
+    phonePane = { name, kind, token };
+    try { history.pushState({ ...(history.state || {}), phonePane: token }, "", location.href); }
+    catch { /* no history in this frame */ }
+  }
+  syncSplitPane();
+}
+
+function closePhonePane() {
+  if (!phonePane) return;
+  const { token } = phonePane;
+  phonePane = null;
+  syncSplitPane();
+  // Our history entry goes with the pane, so a later Back leaves the session
+  // in one press. The popstate it raises finds nothing open.
+  if (history.state && history.state.phonePane === token) {
+    try { history.back(); } catch { /* no history in this frame */ }
+  }
+}
+
+window.addEventListener("popstate", (e) => {
+  if (!phonePane) return;
+  if (e.state && e.state.phonePane === phonePane.token) return;
+  phonePane = null;
+  syncSplitPane();
+});
+
+/* The overlay's box: exactly the terminal's (or, on the session's HTML view,
+   the conversation's), measured against #main, so the header above and the
+   input line below stay where the reader's thumb expects them. */
+function paintPhoneOverlay() {
+  const main = $("main");
+  const upper = splitUpperPane();
+  if (!main || !upper) return;
+  const m = main.getBoundingClientRect();
+  const u = upper.getBoundingClientRect();
+  if (!u.height) return;
+  main.style.setProperty("--phone-pane-top", `${Math.max(0, Math.round(u.top - m.top))}px`);
+  main.style.setProperty("--phone-pane-bottom", `${Math.max(0, Math.round(m.bottom - u.bottom))}px`);
+}
+window.addEventListener("resize", () => { if (phonePaneShown()) paintPhoneOverlay(); });
+
 function syncSplitPane() {
   if (typeof syncSessionResourceButtons === "function") syncSessionResourceButtons();
   // Under either of the session's views: the terminal, or its own
   // conversation page (sessionLineOnPage) — the pane goes under the
   // conversation there, at the same remembered ratio.
   const name = sessionLineOnPage(currentPage) ? currentName : null;
-  const remembered = name ? sessLayoutFor(name) : null;
+  const narrow = MOBILE_MQ.matches;
+  // The phone's overlay (above). Read through typeof: the node harnesses
+  // slice this function out of the file without the overlay's helpers, and
+  // without them a narrow screen keeps what it did before — no pane.
+  const phoneMode = typeof phoneLayoutFor === "function";
+  // The phone's pane belongs to the session it was opened on and to the
+  // phone's width: another session, another page or a wide screen ends it.
+  if (phoneMode && phonePaneShown() && (!narrow || phonePane.name !== name)) phonePane = null;
+  const remembered = name ? (narrow && phoneMode ? phoneLayoutFor(name) : sessLayoutFor(name)) : null;
   // An operator session has neither a threads nor a session QA window (see
   // isOperatorSession); a layout remembered from before it became one is
   // not honoured, so the terminal takes the column back. A gds6 operator
@@ -28911,10 +29014,13 @@ function syncSplitPane() {
   const float = floatChoice && !floatFiltered && wide;
   const docked = !!remembered && remembered.split && !away(remembered.pane);
   const up = docked && !float && wide;
+  // Below the breakpoint the one pane is laid over the terminal instead.
+  const phone = phoneMode && docked && !wide;
   $("term-split").classList.toggle("hidden", !up);
-  $("term-wf").classList.toggle("hidden", !(up || float));
+  $("term-wf").classList.toggle("hidden", !(up || float || phone));
   document.body.classList.toggle("term-split", up);
   document.body.classList.toggle("split-float", float);
+  document.body.classList.toggle("split-phone", phone);
   // Every kind of pane enlarges: ⤢ sits in the frame they all share. A
   // floating window is not in the column, so it has nothing to enlarge into.
   const max = up && remembered.max;
@@ -29014,6 +29120,21 @@ function syncSplitPane() {
       if (dockedRec.frame.setFloat) dockedRec.frame.setFloat(false);
       if (dockedRec.frame.setMax) dockedRec.frame.setMax(max);
     }
+  } else if (phone) {
+    // One pane over the terminal. The terminal stays in the column at its
+    // own size; a window left from a wide screen's floating mode closes.
+    for (const kind of paneKinds()) {
+      const rec = paneFor(kind);
+      if (rec.name !== name || kind !== remembered.pane || rec.win) closeSplitKind(kind);
+    }
+    closeSessionWindow();
+    if (!paneFor(remembered.pane)) openSplit(name, remembered.pane);
+    const phoneRec = paneFor(remembered.pane);
+    if (phoneRec && phoneRec.frame) {
+      if (phoneRec.frame.setFloat) phoneRec.frame.setFloat(false);
+      if (phoneRec.frame.setMax) phoneRec.frame.setMax(false);
+    }
+    paintPhoneOverlay();
   } else {
     for (const kind of paneKinds()) closeSplitKind(kind);
     closeSessionWindow();
@@ -30214,6 +30335,8 @@ function mountSplitFrame(host, name, rec, win) {
     // its frame moves into a window, and its controls must speak for the
     // window then (a docked frame's × closes the split, a window's closes
     // only that window).
+    // On a phone neither is drawn (style.css, body.split-phone): the overlay
+    // already has the terminal's whole box and no canvas to float on.
     onMax: (on) => { if (!rec.win) setSessLayout(name, { max: !!on }); },
     onFloat: (on) => { if (on) enterFloatMode(name, rec.kind); else leaveFloatMode(name, rec.kind); },
     onClose: () => closePaneForLayout(name, rec.kind, rec.win),
@@ -30238,6 +30361,10 @@ function leaveFloatMode(name, kind) {
 /* A pane's × — in the column it closes the split; in a window it closes
    only that window, and the other windows stay up. */
 function closePaneForLayout(name, kind, win) {
+  if (typeof phonePaneShown === "function" && phonePaneShown() && MOBILE_MQ.matches) {
+    closePhonePane();
+    return;
+  }
   if (win) {
     const lay = sessLayoutFor(name);
     setSessLayout(name, { floatPanes: (lay.floatPanes || []).filter((k) => k !== kind) });
@@ -30341,6 +30468,12 @@ function setPaneMode(name, from, to) {
     }
   }
   globalThis.TalkPane?.setMode(to);
+  // On a phone the tab press moves the overlay's own kind, not the layout.
+  if (typeof phonePaneShown === "function" && phonePaneShown() && MOBILE_MQ.matches) {
+    phonePane = { ...phonePane, name, kind: to };
+    syncSplitPane();
+    return;
+  }
   if (lay.float) {
     const panes = (lay.floatPanes || []).map((k) => (k === from ? to : k));
     const patch = { floatPanes: [...new Set(panes)] };
@@ -30509,6 +30642,8 @@ function floatPanesAfterPress(lay, pane) {
 function toggleSplitPane(pane) {
   const name = currentName;
   if (!name) return;
+  // A phone lays the pane over the terminal and remembers nothing.
+  if (MOBILE_MQ.matches && typeof togglePhonePane === "function") { togglePhonePane(name, pane); return; }
   const lay = sessLayoutFor(name);
   if (lay.float) {
     setSessLayout(name, { floatPanes: floatPanesAfterPress(lay, pane) });
