@@ -738,6 +738,100 @@ def test_the_board_host_puts_the_reason_on_the_wire(bd, monkeypatch):
                                 board="shelter-zero")), str(error)
 
 
+def test_the_first_board_call_refuses_without_a_prior_listing():
+    """A fresh daemon has never listed, and the FIRST call must still refuse.
+
+    ``peer_list`` runs on demand and never at boot, so ``duplicate_peers()``
+    is empty on a just-started daemon -- and an empty answer there means
+    "nobody has looked", not "no name is on two relays". Read as the latter,
+    the first board call crossed whichever relay answered first, which is the
+    "link is up but the board 404s" symptom contract (다) exists to refuse.
+    The reviewer measured exactly this on a pool that had never listed.
+
+    The listing below is left UNSETTLED on purpose: no ``peer_list`` call
+    before the board call.
+    """
+    from claude_launcher.daemon.relay_uplink import RelayPool
+
+    class Uplink:
+        def __init__(self, ident):
+            self.id = ident
+            self.url = f"wss://{ident}/"
+            self.connected = True
+            self.peering = True
+            self.listing = True
+
+        async def peer_list(self, timeout=10.0):
+            return ["box"]
+
+    pool = RelayPool([Uplink("relay-a"), Uplink("relay-b")])
+    assert pool.duplicate_peers() == {}          # nothing has looked yet
+    assert pool.peers_listed() is False
+
+    called = []
+
+    async def transport(machine, path, body):
+        called.append(machine)
+        return {}
+
+    manager = mesh_mod.MeshManager.__new__(mesh_mod.MeshManager)
+    manager.peer_lister = pool.peer_list
+    manager.peer_transport = transport
+    manager._meshes = {"gds6": _FakeMesh(
+        name="gds6", links={"box": {"token_in": "t", "token_out": "o"}})}
+    manager._machine = "me"
+
+    import asyncio
+    with pytest.raises(mesh_mod.MeshError) as caught:
+        asyncio.run(manager.peer_http_json("box", "/peer/beads/b", {}))
+    assert "2 relays" in str(caught.value)
+    assert not called, "the first board call crossed a duplicated route"
+    assert pool.peers_listed() is True
+
+
+def test_a_listing_that_fails_refuses_instead_of_passing():
+    """"Could not tell" is not "not duplicated".
+
+    Every relay down leaves ``duplicate_peers()`` empty. Reading that as
+    safety would let the board call cross an ambiguous route -- the same
+    window the cold-start test covers, one layer down. The refusal names the
+    reason (the listing failed), so an operator sees the relay problem.
+    """
+    from claude_launcher.daemon.relay_uplink import RelayPool
+
+    class Dead:
+        def __init__(self):
+            self.id = "relay-a"
+            self.url = "wss://relay-a/"
+            self.connected = True
+            self.peering = True
+            self.listing = True
+
+        async def peer_list(self, timeout=10.0):
+            raise RuntimeError("relay-a: no route to host")
+
+    pool = RelayPool([Dead()])
+    called = []
+
+    async def transport(machine, path, body):
+        called.append(machine)
+        return {}
+
+    manager = mesh_mod.MeshManager.__new__(mesh_mod.MeshManager)
+    manager.peer_lister = pool.peer_list
+    manager.peer_transport = transport
+    manager._meshes = {"gds6": _FakeMesh(
+        name="gds6", links={"box": {"token_in": "t", "token_out": "o"}})}
+    manager._machine = "me"
+
+    import asyncio
+    with pytest.raises(mesh_mod.MeshError) as caught:
+        asyncio.run(manager.peer_http_json("box", "/peer/beads/b", {}))
+    assert "cannot rule out a duplicated relay name" in str(caught.value)
+    assert not called
+    assert pool.peers_listed() is False
+
+
 def test_the_reason_survives_the_text_only_hop_home():
     """401, 503 and 404 must not collapse into one label.
 

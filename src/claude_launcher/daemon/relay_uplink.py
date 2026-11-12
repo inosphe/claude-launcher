@@ -779,6 +779,12 @@ class RelayPool:
         #: answered first, which is fine for a message and not fine for a
         #: board call (see :meth:`duplicate_peers`).
         self._duplicates: Dict[str, list] = {}
+        #: Whether a listing ever COMPLETED. ``duplicate_peers`` cannot tell
+        #: "no name is on two relays" from "nobody has looked yet", and for a
+        #: board call those must not read the same: the empty answer would let
+        #: the first call cross an ambiguous route, which is the symptom
+        #: contract (다) exists to refuse (claunch-mfovj).
+        self._listed = False
 
     # --------------------------------------------------------------------- #
     @property
@@ -904,6 +910,10 @@ class RelayPool:
         }
         if not answered:
             raise PeerError("; ".join(errors) or "no relay answered PEER_LIST")
+        # Set AFTER the refusal: a listing where no relay answered learned
+        # nothing, and calling that settled would let the next board call
+        # trust an empty duplicate set that means "unknown".
+        self._listed = True
         return names
 
     def duplicate_peers(self) -> Dict[str, list]:
@@ -917,6 +927,25 @@ class RelayPool:
         listed here turns that into an explicit error instead.
         """
         return dict(getattr(self, "_duplicates", {}))
+
+    def peers_listed(self) -> bool:
+        """Whether a listing ever COMPLETED, so :meth:`duplicate_peers` is an
+        answer rather than a blank.
+
+        This is not freshness. A listing that completed once leaves an answer
+        that goes stale as relays change, and a name that becomes duplicated
+        AFTER that listing is not in it. What this separates is the two things
+        an empty set can mean: "every relay answered and no name is on two of
+        them" (``True``) versus "no relay was ever asked" (``False``). Only
+        the second is a window a caller can close by asking; the first is a
+        cache the route itself is pinned to.
+
+        ``_listed`` is set after the "no relay answered" refusal in
+        :meth:`peer_list`, so a failed listing leaves it ``False``: a caller
+        that must decide from it asks, fails, and reports the failure rather
+        than reading an empty set as safety.
+        """
+        return bool(getattr(self, "_listed", False))
 
     async def peer_http(self, peer: str, request: bytes, *,
                         timeout: float = 30.0) -> bytes:

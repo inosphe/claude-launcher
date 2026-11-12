@@ -1697,14 +1697,19 @@ class Mesh:
         return index
 
 
-def _duplicate_peers_of(lister) -> Optional[Callable[[], Dict[str, list]]]:
-    """The duplicate-name answer for whatever ``peer_lister`` was bound to.
+def _duplicate_finder(lister) -> Optional[object]:
+    """The object that can answer "is this name on more than one relay".
 
     ``daemon/__main__.py`` binds a BOUND METHOD (``uplink.peer_list``), not
     the pool, so looking for ``duplicate_peers`` on the lister itself finds
     nothing and silently skipped the whole check (measured: a name on two
     relays reached the transport). The pool is reachable through the method's
     ``__self__`` — that is the object that owns :meth:`RelayPool.duplicate_peers`.
+
+    The OWNER is returned rather than the bound method so the caller can also
+    ask whether its answer is settled yet (see :meth:`RelayPool.peers_listed`)
+    — a pool that never listed reports "no duplicates" for a name two relays
+    both carry, which is the check passing on an empty cache.
 
     A lister that is a plain function, or a pool without the method, answers
     ``None``: "cannot tell" keeps the call working exactly as it did before
@@ -1713,10 +1718,23 @@ def _duplicate_peers_of(lister) -> Optional[Callable[[], Dict[str, list]]]:
     for owner in (lister, getattr(lister, "__self__", None)):
         if owner is None:
             continue
-        finder = getattr(owner, "duplicate_peers", None)
-        if callable(finder):
-            return finder
+        if callable(getattr(owner, "duplicate_peers", None)):
+            return owner
     return None
+
+
+def _peers_are_settled(owner) -> bool:
+    """Whether ``owner``'s duplicate answer was ever computed.
+
+    ``True`` when the owner cannot say (a test double, an older pool): the
+    caller then uses the answer it has instead of spending a listing call to
+    learn nothing new. Only :class:`RelayPool` answers this, and only ``False``
+    while it has never completed a listing.
+    """
+    settled = getattr(owner, "peers_listed", None)
+    if not callable(settled):
+        return True
+    return bool(settled())
 
 
 class MeshManager:
@@ -6754,10 +6772,39 @@ class MeshManager:
         failure would read as "the link is up but the board 404s" with no
         visible cause. Messages tolerate a retry across relays; a board read
         has no way to tell a retry from a board that genuinely has no route.
+
+        The answer is only as fresh as the pool's last ``peer_list``, and that
+        call is ON DEMAND: a daemon that has just booted has never listed, so
+        ``duplicate_peers()`` is empty for a name two relays both carry and
+        the first board call would cross whichever relay answered first --
+        exactly the symptom contract (다) is about, reached one call before
+        the check could refuse it (reviewer measured this on a fresh pool).
+        So an unsettled pool is ASKED once here, before the verdict -- and a
+        listing that FAILS refuses the call rather than falling through: an
+        empty ``duplicate_peers()`` after a failed listing still means "not
+        known", and proceeding on it would reopen the same window one layer
+        down.
         """
-        dupes = _duplicate_peers_of(self.peer_lister)
-        if dupes is not None:
-            names = dupes()
+        owner = _duplicate_finder(self.peer_lister)
+        if owner is not None:
+            if not _peers_are_settled(owner) and self.peer_lister is not None:
+                # Fills ``duplicate_peers``. A failure here is REFUSED, not
+                # swallowed: "no relay answered, so I could not tell" is not
+                # "no name is on two relays", and reading the two alike is
+                # exactly the ambiguity contract (다) is about. The call would
+                # fail anyway with every relay down; this makes the reason
+                # the caller sees be the true one.
+                try:
+                    await self.peer_lister()
+                except Exception as exc:  # noqa: BLE001 -- reported below
+                    raise MeshError(
+                        f"cannot rule out a duplicated relay name for "
+                        f"{machine!r}: listing this daemon's relays failed "
+                        f"({exc}) — a board call needs the name on exactly one "
+                        f"relay, because which relay answers first decides "
+                        f"the route"
+                    ) from None
+            names = owner.duplicate_peers()
             if machine in names:
                 raise MeshError(
                     f"{machine!r} is registered on "
