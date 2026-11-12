@@ -753,7 +753,7 @@ body:
   | 종료 코드 | 판정 | 다음 |
   |---|---|---|
   | 0 | 조건이 성립함 | 결과 `ok`로 끝남 |
-  | 1 | 아직 아님 | 다음 poll까지 대기. 연속 판정 불가 횟수를 0으로 되돌림 |
+  | 1 | 아직 아님 | 다음 poll까지 대기. 연속 판정 불가 횟수를 0으로 되돌림. 저널 `probe_waiting`(종료 코드, poll 횟수, 출력 끝부분)을 첫 poll·판정 문장이 바뀔 때·30 poll마다 남긴다 |
   | 그 밖(2, 124, 127, 128 등) | 판정 불가 | 연속 판정 불가 횟수를 1 늘림(저널 `probe_undecided`). `undecided_max`(기본 3)에 닿으면 결과 `undecidable`로 끝남 |
 
 - `probe`와 `seconds`를 함께 쓰면 `seconds`는 상한이다. 그 안에 0이 나오지 않으면
@@ -3261,6 +3261,7 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
 `delegate_held`, `nested_started`, `call_started`, `call_returned`, `fallback`(원인과 경로), `group_fork`,
 `group_settled`, `monitor_violation`, `waiting`, `done`, `aborted`, `verify_started`,
 `verify_passed`, `verify_failed`(종료 코드, 출력 끝부분, `lost`), `probe_undecided`(종료 코드, 횟수, 출력 끝부분),
+`probe_waiting`(종료 코드, poll 횟수, 출력 끝부분 — 아직 아님 판정의 흔적),
 `ask_routed`(그룹, 응답자), `ask_answered`(결정, 답한 쪽, 경로), `ask_timeout`,
 `ask_deferred`, `ask_undelivered`, `ask_withdrawn`, `acceptance_checking`,
 `acceptance_passed`, `acceptance_failed`, `acceptance_waived`, `round_requested`,

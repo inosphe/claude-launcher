@@ -8352,7 +8352,8 @@ async def _landing_target_answer(request: web.Request) -> Tuple[str, str, dict]:
     cwd, scope = _cflow2_slot(request)
     relation = (request.query.get("relation") or "").strip()
     if not relation:
-        relation = await asyncio.to_thread(_run_relation, cwd, scope)
+        relation = await asyncio.to_thread(
+            _run_relation, cwd, scope, request.app.get("manager"))
     # The run's landing record names the checkout the round actually lands
     # from: a worker whose round lives in another repository's worktree is
     # measured there, not in the slot's own directory (gds6-zvwm.3.3.1.1).
@@ -8460,16 +8461,49 @@ def _measured_checkout(cwd: str, scope: str) -> str:
     return cflow2_triggers.landing_checkout(cwd, scope) or cwd
 
 
-def _run_relation(cwd: str, scope: str) -> str:
+def _run_relation(cwd: str, scope: str, manager: Any = None) -> str:
     """The run's ``inputs.relation``, or "" when it cannot be read. An
     unreadable run is not an error here: the probe reports the "" as a
-    verdict it could not form rather than as "stacked"."""
-    try:
-        state = cflow2_store.RunStore(cwd, scope).load_state()
-    except Exception:  # noqa: BLE001 - no run, unreadable run: no relation
-        return ""
-    relation = ((state.get("data") or {}).get("inputs") or {}).get("relation")
-    return str(relation or "").strip()
+    verdict it could not form rather than as "stacked".
+
+    The run is looked for in the caller's directory first and then in the
+    directory the daemon spawned its driver into. A probe run from another
+    repository's checkout -- a round whose code lives in a clone the session
+    works in, its run slot keyed to the session's own tree -- could not read
+    the run at all, and the empty relation came back to the gate as exit 2
+    while the run's inputs plainly said ``stacked`` (gds6-msg4). The slot,
+    not the caller's directory, is what names the run."""
+    for where in _run_dirs(cwd, scope, manager):
+        store = cflow2_store.RunStore(where, scope)
+        try:
+            if not store.exists():
+                continue
+            state = store.load_state()
+        except Exception:  # noqa: BLE001 - no run, unreadable run: try the next
+            continue
+        relation = ((state.get("data") or {}).get("inputs") or {}).get("relation")
+        return str(relation or "").strip()
+    return ""
+
+
+def _run_dirs(cwd: str, scope: str, manager: Any = None) -> List[str]:
+    """The directories a slot's run may live in, in the order to look: the
+    caller's, then the driver session's spawn directory (as the daemon
+    records it). ``manager`` None (a caller outside the daemon) leaves the
+    list at the caller's directory."""
+    out: List[str] = []
+    if cwd:
+        out.append(str(cwd))
+    if manager is not None:
+        name = cflow2_store.session_of(cflow2_store.normalize_scope(scope))
+        try:
+            session = manager.get(name)
+        except Exception:  # noqa: BLE001 - unknown session: nothing to add
+            session = None
+        where = str(getattr(getattr(session, "sdef", None), "cwd", "") or "")
+        if where and where not in out:
+            out.append(where)
+    return out
 
 
 def _landing_target(manager: Any, mesh: Any, cwds: Sequence[str], cwd: str,
