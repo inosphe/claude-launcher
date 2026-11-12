@@ -199,7 +199,7 @@ def test_join_sends_this_session_as_the_member(as_s1, monkeypatch):
     mesh_mcp.call_tool("join", {"mesh": "m", "role": "worker"})
 
     path, body = fake.posts[0]
-    assert path == "/api/mesh/m/join"
+    assert path == "/api/mesh/m/members"
     assert body["session"] == "s1" and body["role"] == "worker"
 
 

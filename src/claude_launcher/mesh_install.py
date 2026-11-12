@@ -60,6 +60,12 @@ Run `claunch mesh members MESH`.
 - Otherwise join: `claunch mesh join MESH [--as HANDLE]`. HANDLE defaults to
   your session name and its leading word picks your role (see *Your role*
   below); `--role NAME` sets it outright.
+- **A handle you choose may not look like a session name** — `s` followed by
+  a digit (`s7111`, `s7110-rev`) is refused unless it is your own session
+  name, because everyone reading `s7111` takes it for session `s7111`. Start
+  the handle with the role or topic instead (`reviewer-s7193`, `worker-auth`,
+  `qa-1`), or omit it. A refused join or spawn says so in its error and names
+  a handle to retry with: retry once with that, do not loop on the old one.
 - If MESH is not on this daemon it lives on another machine: join it by
   address, `claunch mesh join MESH@MACHINE` (add `--code TICKET` if the user
   gave you one). Without a ticket the mesh's owner must approve you — the
@@ -230,7 +236,9 @@ yours to carry out, with `spawn`.
   you try: how many are left, how deep you are, which fields you may choose,
   and the **workspaces** you may send a child to.
 - **Spawn**: MCP `spawn` with `handle`, `role` and a `task`, or
-  `claunch spawn --as HANDLE --role ROLE --task "..."`. The child inherits
+  `claunch spawn --as HANDLE --role ROLE --task "..."`. The handle follows
+  the rule above: never `s<digit>...` (`s7193-rev` is refused — use
+  `reviewer-s7193`). The child inherits
   your harness, profile and working directory — you choose WHO it is, not
   what it runs. Give it a `role` from this mesh's vocabulary (`claunch mesh
   roles MESH`) and a `task` that says what it is for; a child that has to ask

@@ -187,6 +187,9 @@ All under the existing auth (Bearer token / web cookie):
   on a 1559-member mesh)
 - `DELETE /api/mesh/{mesh}`
 - `POST /api/mesh/{mesh}/members` `{session, handle?, role?}` — join
+  (400 when a given handle has the session-name shape — `s` and a digit —
+  and is not that session's own name; the error says what to retry with,
+  claunch-ef6m4)
 - `DELETE /api/mesh/{mesh}/members/{handle}` — leave
 - `POST /api/mesh/{mesh}/messages` `{from, to, body}` — send (`from` is a
   handle or a session name; the CLI passes `$CLAUNCH_SESSION`)

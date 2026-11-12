@@ -672,6 +672,49 @@ class MeshConflict(MeshError):
     """Raised when a mesh or handle already exists (HTTP 409)."""
 
 
+#: The shape of a session name: ``s`` and a digit (``s7111``, and what is
+#: derived from one -- ``s6709-qf1``, ``s7110-rev``). A handle of that shape
+#: on a *different* session reads as that other session wherever a handle and
+#: a session name share a field (claunch-ef6m4: handle ``s7111`` was session
+#: ``s7104`` while session ``s7111`` was handle ``s7110-rev``). A word that
+#: merely starts with ``s`` (``specialist``, ``sync-integrator``) is a role
+#: name, not a session name, and stays legal.
+SESSION_LIKE_HANDLE_RE = re.compile(r"^[sS][0-9]")
+
+
+def handle_problem(handle: str, session: str = "") -> str:
+    """Why ``handle`` cannot be a mesh handle for ``session``, or "".
+
+    The text is what an agent reads when its join or spawn is refused, so it
+    says what is wrong and what to send instead -- the caller retries from it
+    without having to look anything up.
+    """
+    if not _NAME_RE.match(handle):
+        return (
+            f"invalid handle {handle!r}: use letters, digits, '.', '_' or '-'"
+        )
+    if SESSION_LIKE_HANDLE_RE.match(handle) and handle != session:
+        own = f" ({session!r})" if session else ""
+        return (
+            f"invalid handle {handle!r}: a handle may not look like a session "
+            f"name ('s' followed by a digit) unless it is the session's own "
+            f"name{own} -- it would be read as that other session. Retry with "
+            f"a handle that starts with the role or topic, e.g. "
+            f"'reviewer-<your session>', 'worker-<topic>', 'qa-1', or omit "
+            f"the handle to use the session name"
+        )
+    return ""
+
+
+def check_handle(handle: str, session: str = "") -> str:
+    """``handle or session``, stripped, or :class:`MeshError` with why not."""
+    handle = (handle or session).strip()
+    problem = handle_problem(handle, session)
+    if problem:
+        raise MeshError(problem)
+    return handle
+
+
 class MeshBusy(MeshError):
     """Every recipient of a send is too far behind to accept it (HTTP 429).
 
@@ -2660,11 +2703,7 @@ class MeshManager:
             ) from None
         if live.exited:
             raise MeshError(f"session {session!r} has exited — respawn it first")
-        handle = (handle or session).strip()
-        if not _NAME_RE.match(handle):
-            raise MeshError(
-                f"invalid handle {handle!r}: use letters, digits, '.', '_' or '-'"
-            )
+        handle = check_handle(handle, session)
         # The mirror this join builds is filed where the session is.
         project = self._session_project(session)
         reply_token = secrets.token_urlsafe(18)
@@ -3309,11 +3348,7 @@ class MeshManager:
             raise MeshError(f"no session named {session!r} on this daemon") from None
         if live.exited:
             raise MeshError(f"session {session!r} has exited — respawn it first")
-        handle = (handle or session).strip()
-        if not _NAME_RE.match(handle):
-            raise MeshError(
-                f"invalid handle {handle!r}: use letters, digits, '.', '_' or '-'"
-            )
+        handle = check_handle(handle, session)
         if handle in mesh.members:
             raise MeshConflict(f"handle {handle!r} is already taken in mesh {name!r}")
         for m in mesh.members.values():
@@ -6654,11 +6689,7 @@ class MeshManager:
         for m in mesh.members.values():
             if m.machine == machine and m.session == session:
                 return m, False
-        handle = (handle or session).strip()
-        if not _NAME_RE.match(handle):
-            raise MeshError(
-                f"invalid handle {handle!r}: use letters, digits, '.', '_' or '-'"
-            )
+        handle = check_handle(handle, session)
         if handle in mesh.members:
             raise MeshConflict(
                 f"handle {handle!r} is already taken in mesh {mesh.name!r}"
@@ -6967,11 +6998,7 @@ class MeshManager:
                 "granted": True,
                 "grant": self._grant_payload(mesh, machine, member),
             }
-        handle = (handle or session).strip()
-        if not _NAME_RE.match(handle):
-            raise MeshError(
-                f"invalid handle {handle!r}: use letters, digits, '.', '_' or '-'"
-            )
+        handle = check_handle(handle, session)
         if handle in mesh.members:
             raise MeshConflict(
                 f"handle {handle!r} is already taken in mesh {name!r}"
@@ -7883,11 +7910,7 @@ class MeshManager:
         mesh = self._inbound(name, machine, token)
         self._require_authority(mesh, "membership")
         self._check_link_token(mesh, machine, token)
-        handle = (handle or session).strip()
-        if not _NAME_RE.match(handle):
-            raise MeshError(
-                f"invalid handle {handle!r}: use letters, digits, '.', '_' or '-'"
-            )
+        handle = check_handle(handle, session)
         if handle in mesh.members:
             raise MeshConflict(
                 f"handle {handle!r} is already taken in mesh {name!r}"
