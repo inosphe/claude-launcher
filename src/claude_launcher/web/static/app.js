@@ -3272,7 +3272,14 @@ function renderSessionTabs() {
     tab.append(open, pin, observe, close);
     bar.append(tab);
   }
-  revealActiveSessionTab(bar, scrolled);
+  // Scroll to the active tab only when it is a different tab or sits in a
+  // different place than at the last rebuild (opened, moved to the end,
+  // pinned). A rebuild for another session's state keeps the position the
+  // user swiped to.
+  const at = active ? names.indexOf(active) : -1;
+  const revealKey = active && at >= 0 ? `${active}@${at}` : "";
+  revealActiveSessionTab(bar, scrolled, revealKey !== bar._revealed);
+  bar._revealed = revealKey;
   if (focused) {
     const controls = [...bar.querySelectorAll("a, button, input")];
     const target = controls.find(el => el.dataset.name === focusName && el.dataset.action === focusAction)
@@ -3284,13 +3291,15 @@ function renderSessionTabs() {
 }
 
 /* The one-row bar (style.css, max-width: 820px) scrolls sideways: put the
-   position back where it was before the rebuild, then scroll just enough to
-   show the active tab whole. A wrapping bar (desktop) never overflows, so
-   both steps are no-ops there. Only the bar's own scrollLeft moves —
-   scrollIntoView would scroll the page and the terminal column too. */
-function revealActiveSessionTab(bar, scrolled) {
+   position back where it was before the rebuild, then, when `reveal` is set,
+   scroll just enough to show the active tab whole. A wrapping bar (desktop)
+   never overflows, so both steps are no-ops there. Only the bar's own
+   scrollLeft moves — scrollIntoView would scroll the page and the terminal
+   column too. */
+function revealActiveSessionTab(bar, scrolled, reveal = true) {
   if (!(bar.scrollWidth > bar.clientWidth)) return;
   bar.scrollLeft = scrolled || 0;
+  if (!reveal) return;
   const tab = bar.querySelector(".session-tab.active");
   if (!tab || typeof tab.getBoundingClientRect !== "function") return;
   const box = bar.getBoundingClientRect(), r = tab.getBoundingClientRect();

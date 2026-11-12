@@ -126,6 +126,24 @@ async function measure(page) {
     await visit(hidden.name);
     m = await measure(page);
     assert(inView(m, hidden.name), `${hidden.name}, scrolled out before, is inside the bar once active`);
+    // The user swipes the bar so the active tab is off screen; a rebuild for
+    // another session's state (the poll) must not scroll back to it.
+    const swiped = await page.evaluate((n) => {
+      const bar = document.getElementById("session-tabs");
+      bar.scrollLeft = 0;
+      const rec = sessionsCache.find((s) => s.name === n);
+      rec.status = rec.status === "busy" ? "exited" : "busy";
+      const before = bar._signature;
+      renderSessionTabs();
+      return { rebuilt: bar._signature !== before, left: bar.scrollLeft };
+    }, names[3]);
+    assert(swiped.rebuilt, "the status change rebuilt the bar");
+    await page.waitForFunction(() => !document.getAnimations().some((a) =>
+      a.effect?.target?.closest?.("#session-tabs")));
+    m = await measure(page);
+    assert.equal(m.bar.scrollLeft, 0,
+                 `a rebuild that leaves the active tab where it was keeps the swiped position (${swiped.left})`);
+    assert(!inView(m, hidden.name), "the active tab stays off screen after an unrelated rebuild");
 
     // ---- desktop width: unchanged (wraps, every tab has its buttons) ----
     await page.setViewportSize({ width: 1440, height: 900 });
