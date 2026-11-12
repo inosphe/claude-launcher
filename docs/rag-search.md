@@ -309,7 +309,15 @@ write-up matches on any part.
 
 1. **Corpus → documents.** `issue_doc` (title + `[labels]` head on every
    chunk, description chunked) and `session_doc` (name, identity, issue,
-   directory, task, and the cached briefing's one-line/goal/now/progress).
+   directory, task, the cached briefing's one-line/goal/now/progress, and the
+   earlier one-lines the session showed before its current one — at most 6,
+   read in one batched pass over the briefing record archive, so a session
+   whose summary was rewritten stays findable by the words it used to
+   describe itself; the rail's substring search reads the same field).
+   The earlier one-lines go into the *session* document only. The unified
+   corpus already reaches them through the archived briefing record, which
+   `_build` turns into a document of its own; putting them in its session
+   document as well would answer one match twice.
    Each document carries a content hash of the text it was built from; a
    status or assignee change refreshes the stored metadata without a new
    embedding.
