@@ -74,7 +74,16 @@ const CLOSERS = ["button", "x", "back"];
     });
     const errors = [];
     page.on("pageerror", (e) => errors.push(String(e)));
-    await page.addInitScript(() => localStorage.setItem("claunch_token:/", "fixture-token"));
+    await page.addInitScript(() => {
+      localStorage.setItem("claunch_token:/", "fixture-token");
+      // Requests in flight, so the harness can wait for the page to settle.
+      window.__inflight = 0;
+      const f = window.fetch;
+      window.fetch = (...a) => {
+        window.__inflight += 1;
+        return f(...a).finally(() => { window.__inflight -= 1; });
+      };
+    });
     const origin = `http://127.0.0.1:${server.address().port}`;
     await page.goto(origin + "/#/s/s101");
     await page.waitForFunction(() => typeof term !== "undefined" && term && term.cols > 0
@@ -91,8 +100,19 @@ const CLOSERS = ["button", "x", "back"];
         if (String(frame).includes('"resize"')) window.__frames += 1;
       } };
       const fit = window.localFit;
-      window.localFit = (...a) => { window.__fits += 1; return fit(...a); };
+      window.localFit = (...a) => { window.__fits += 1; window.__lastFit = performance.now(); return fit(...a); };
+      const soon = window.refitSoon;
+      window.refitSoon = (...a) => { window.__lastFit = performance.now(); return soon(...a); };
+      window.__lastFit = performance.now();
     });
+    // The terminal's own strips (queued, window, timers, procs) refit once
+    // when their first fetch lands. Under load that is after the wait above
+    // and would be counted against the first press. Let the page go quiet
+    // (no request in flight, no fit or refit asked for 1s), then count from
+    // zero.
+    await page.waitForFunction(() => window.__inflight === 0
+      && performance.now() - window.__lastFit > 1000, null, { timeout: 20000, polling: 100 });
+    await page.evaluate(() => { window.__grid = 0; window.__frames = 0; window.__fits = 0; });
 
     const measure = () => page.evaluate(() => {
       const box = (id) => document.getElementById(id).getBoundingClientRect();
