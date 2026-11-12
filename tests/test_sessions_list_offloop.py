@@ -1,0 +1,119 @@
+"""``GET /api/sessions`` encodes its answer off the event loop (claunch-4p0st).
+
+After the mesh tables moved to a worker (claunch-qfjsn), the stall sampler's
+remaining frames on the loop were this route's tail: the rail's field cut,
+``_rail_slim_rows``, one ``_dumps`` per row and the row digests, or the whole
+list's ``_dumps`` for the non-rail answer. That tail now runs in
+``asyncio.to_thread``. These tests pin that both answers are built on a
+thread that is not the loop's, that what they carry is unchanged, and that a
+worker that trips over a value changing under it costs one slow poll on the
+loop rather than a 500.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+
+from claude_launcher.daemon import api as api_mod
+from claude_launcher.daemon.harness import SessionDef
+from claude_launcher.daemon.manager import SessionManager
+from claude_launcher.daemon.mesh import MeshManager
+
+from test_api_wire import BEARER, _register_py_harness, _serve
+
+RAIL = "/api/sessions?view=rail&state=current"
+
+
+def _spy(monkeypatch):
+    """Record the thread every rail cut and every whole-list encode ran on."""
+    seen = {"rail": [], "whole": []}
+    real_slim = api_mod._rail_slim_rows
+    real_dumps = api_mod._dumps
+
+    def slim(rows):
+        seen["rail"].append(threading.get_ident())
+        return real_slim(rows)
+
+    def dumps(obj, *args, **kwargs):
+        if isinstance(obj, dict) and "sessions" in obj and "llm_configured" in obj:
+            seen["whole"].append(threading.get_ident())
+        return real_dumps(obj, *args, **kwargs)
+
+    monkeypatch.setattr(api_mod, "_rail_slim_rows", slim)
+    monkeypatch.setattr(api_mod, "_dumps", dumps)
+    return seen
+
+
+def test_both_session_lists_are_encoded_off_the_loop(home, tmp_path, monkeypatch):
+    _register_py_harness()
+    seen = _spy(monkeypatch)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        loop_thread = threading.get_ident()
+        try:
+            for name in ("a1", "a2"):
+                mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+
+            resp = await client.get(RAIL, headers=BEARER)
+            assert resp.status == 200, await resp.text()
+            rail = await resp.json()
+            assert sorted(r["name"] for r in rail["sessions"]) == ["a1", "a2"]
+            assert "llm_configured" in rail and "rag_configured" in rail
+            # Only the rail's fields: the detail-only keys stay out.
+            assert all(set(r) <= api_mod.RAIL_FIELDS for r in rail["sessions"])
+            assert seen["rail"] and loop_thread not in seen["rail"], (
+                "the rail cut ran on the event loop's thread"
+            )
+
+            resp = await client.get("/api/sessions", headers=BEARER)
+            assert resp.status == 200, await resp.text()
+            whole = await resp.json()
+            assert sorted(r["name"] for r in whole["sessions"]) == ["a1", "a2"]
+            assert list(whole)[0] == "sessions"
+            assert seen["whole"] and loop_thread not in seen["whole"], (
+                "the whole list was encoded on the event loop's thread"
+            )
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_worker_that_trips_falls_back_to_the_loop(home, tmp_path, monkeypatch):
+    """A ``RuntimeError`` in the worker (a shared value changed size while it
+    was walked) is encoded again on the loop: the poll still answers."""
+    _register_py_harness()
+    real_slim = api_mod._rail_slim_rows
+    calls = []
+
+    def slim(rows):
+        calls.append(threading.get_ident())
+        if len(calls) == 1:
+            raise RuntimeError("dictionary changed size during iteration")
+        return real_slim(rows)
+
+    monkeypatch.setattr(api_mod, "_rail_slim_rows", slim)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        loop_thread = threading.get_ident()
+        try:
+            mgr.create(SessionDef(name="a1", harness="py", cwd=str(tmp_path)))
+            resp = await client.get(RAIL, headers=BEARER)
+            assert resp.status == 200, await resp.text()
+            rail = await resp.json()
+            assert [r["name"] for r in rail["sessions"]] == ["a1"]
+            assert len(calls) == 2
+            assert calls[0] != loop_thread and calls[1] == loop_thread
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())

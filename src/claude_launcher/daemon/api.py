@@ -12745,8 +12745,22 @@ async def _sessions_list(request: web.Request) -> web.Response:
         prog = published.get(info.get("name") or "")
         if prog:
             info["progress"] = prog
-    check_defs: dict = {}
-    if rail_view:
+    body = {"llm_configured": llm_ok, "rag_configured": rag_ok}
+    if queue_status:
+        body["restore_queue"] = queue_status
+
+    def encode() -> tuple:
+        """Cut the rows to the rail's fields and encode them (claunch-4p0st).
+
+        Runs on a worker thread: with a few thousand sessions the rail cut,
+        the per-row ``_dumps`` and the digests were the loop-side tail of
+        this route that the stall sampler kept catching (0.5s to 2.5s per
+        poll). It reads ``attached`` (rows this poll built, most of them in
+        the ``collect`` worker already) and ``body``, and writes only rows it
+        builds itself, so nothing on the loop sees a half-made answer.
+        """
+        if not rail_view:
+            return _dumps({"sessions": attached, **body}), None
         # The dashboard reads this resource repeatedly. The detail panel has
         # its own /meta request, so an opening task and environment do not
         # belong in every rail response.
@@ -12756,38 +12770,44 @@ async def _sessions_list(request: web.Request) -> web.Response:
         # boot's queue read as sessions that failed to come back
         # (claunch-v4uyt).
         rail_fields = RAIL_FIELDS
-        attached = [
+        rows = [
             {key: value for key, value in info.items() if key in rail_fields}
             for info in attached
         ]
         # The tps reading's ``age_s`` grows by the poll interval on every
         # answer, so no two rail answers were the same bytes; the rail draws
         # the age from ``ts`` itself (claunch-4thlk.1).
-        for row in attached:
+        for row in rows:
             tps = row.get("tps")
             if isinstance(tps, dict) and "age_s" in tps:
                 row["tps"] = {k: v for k, v in tps.items() if k != "age_s"}
-        check_defs = _rail_slim_rows(attached)
-    body = {"llm_configured": llm_ok, "rag_configured": rag_ok}
-    if queue_status:
-        body["restore_queue"] = queue_status
-    if rail_view and check_defs:
-        body["status_check_defs"] = check_defs
-    if not rail_view:
-        return json_response({"sessions": attached, **body})
-    # Each rail row encoded on its own and joined, so the same texts serve a
-    # page that asks for only the rows it does not hold (h_sessions_list).
-    # Kept on the response for that cut; a shared read keeps them with the
-    # stored answer (shared_reads._Stored.extra).
-    texts = [_dumps(row) for row in attached]
-    response = json_text_response(
-        _with_member(body, "sessions", "[" + ", ".join(texts) + "]"))
-    response["rail_rows"] = {
-        "head": body,
-        "names": [row.get("name") for row in attached],
-        "digests": [_row_digest(text) for text in texts],
-        "texts": texts,
-    }
+        check_defs = _rail_slim_rows(rows)
+        head = dict(body)
+        if check_defs:
+            head["status_check_defs"] = check_defs
+        # Each rail row encoded on its own and joined, so the same texts
+        # serve a page that asks for only the rows it does not hold
+        # (h_sessions_list). Kept on the response for that cut; a shared read
+        # keeps them with the stored answer (shared_reads._Stored.extra).
+        texts = [_dumps(row) for row in rows]
+        text = _with_member(head, "sessions", "[" + ", ".join(texts) + "]")
+        return text, {
+            "head": head,
+            "names": [row.get("name") for row in rows],
+            "digests": [_row_digest(t) for t in texts],
+            "texts": texts,
+        }
+
+    try:
+        text, rail_rows = await asyncio.to_thread(encode)
+    except RuntimeError:
+        # A nested value the rows share with live state changed while the
+        # worker walked it ("changed size during iteration"). Encode again on
+        # the loop, where nothing else runs: one slow poll, not a 500.
+        text, rail_rows = encode()
+    response = json_text_response(text)
+    if rail_rows is not None:
+        response["rail_rows"] = rail_rows
     return response
 
 
