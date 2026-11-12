@@ -81,8 +81,9 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
 - 표본의 시드는 기본으로 **작업 트리 해시**다. 같은 트리에서는 같은 표본이 나오고,
   편집할 때마다 표본이 바뀐다. `--seed`로 고정할 수 있다.
 - 영수증 키에 모드가 들어간다(`selection_key`의 `variant`). sampling으로 얻은 green은
-  partial·full 실행의 판정으로 재사용되지 않는다. `--with-tail`은 sampling을 끄고
-  partial로 실행한다.
+  partial·full 실행의 판정으로 재사용되지 않는다. **`partial`의 키는 이전과 같다** —
+  partial은 모드를 도입하기 전의 실행과 같은 판정이므로 그 영수증을 그대로 쓴다.
+  `--with-tail`은 sampling을 끄고 partial로 실행한다.
 - sampling의 2단계 영수증은 선택의 sampling 키에 기록되고 `first_pass_failures`,
   `expanded_nodes`, `expanded_modules`를 싣는다. 1단계의 빨간 영수증은 그 옆에 보존된다.
 - `--list`는 sampling에서 수집만 해서 1단계가 실행할 건수를 모듈별로 출력한다.

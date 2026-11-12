@@ -233,6 +233,8 @@
 - 테스트 트리 선언: `tests/test_tree.yaml`(형식: `src/claude_launcher/test_tree.py`).
   지금 선언은 게이트 자신의 테스트(`test_changed_tests.py` 등)를 `critical`로 둔다.
 - 마커 목록과 `-m` 표현식의 정본: `src/claude_launcher/test_tiers.py`.
+- 이 정책의 근거: `claunch-ce872`(실행 모드), `claunch-ov4zr`(테스트 계층). 팩에는
+  이슈 id를 싣지 않는다 — 다른 워크스페이스에 배포되므로 그쪽에 없는 링크가 된다.
 
 ## 브라우저 하네스는 기본으로 skip된다 — 켜는 방법은 `NODE_PATH`
 
