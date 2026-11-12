@@ -882,6 +882,77 @@ def test_fork_mode_opens_the_thread_in_a_copy_and_seats_the_origin_as_guest(tmp_
     run(tmp_path, scenario, names=("s1",))
 
 
+def test_fork_mode_can_keep_the_thread_with_the_origin_and_seat_the_copy_as_guest(tmp_path, monkeypatch):
+    """``fork_owner: "origin"`` (claunch-x0q1f): the origin keeps the thread
+    and does the work, the quick-fork sits in it as a guest to investigate and
+    review. The first message is typed into the origin, with a line naming the
+    copy; the copy's opening is a guest's brief; the answer says which side
+    owns it so the pane stays put."""
+    from claude_launcher import spawn as spawn_mod
+    from claude_launcher.daemon import api as api_mod
+
+    monkeypatch.setattr(spawn_mod, "can_fork", lambda definition: True)
+    seen = {}
+
+    async def scenario(req, mgr):
+        async def fake_stage(request, parent, body, **kw):
+            seen.update(body)
+            mgr.sessions[body["name"]] = FakeSession(body["name"])
+            return {"session": {"name": body["name"]}, "origin": parent}
+
+        monkeypatch.setattr(api_mod, "stage_quick_fork", fake_stage)
+        res = await req("POST", "/api/threads",
+                        {"to": "s1", "title": "Review", "text": "is the cache right?",
+                         "fork": True, "fork_owner": "origin"})
+        tid = res["thread"]["id"]
+        assert seen["name"] == "s1-qf1"
+        assert res["thread"]["session"] == "s1"
+        assert [g["session"] for g in res["thread"]["guests"]] == ["s1-qf1"]
+        assert res["fork"] == {**res["fork"], "session": "s1-qf1", "origin": "s1", "thread": tid,
+                               "owner": "origin"}
+        # The copy is briefed as a guest: read, advise, do not do the work.
+        assert f"You are a guest in thread {tid}, which s1 owns" in seen["task"]
+        assert "thread_read" in seen["task"] and "no edits, commits" in seen["task"]
+        # The origin is typed into, and told who sits beside it.
+        assert res["delivered"] is True
+        typed = mgr.sessions["s1"].delivered[-1]
+        assert "is the cache right?" in typed and "s1-qf1, a copy of your conversation" in typed
+        assert mgr.sessions["s1-qf1"].delivered == []
+        origin = await req("GET", "/api/threads?session=s1")
+        assert [t["id"] for t in origin["threads"]] == [tid]
+        copy = await req("GET", "/api/threads?session=s1-qf1")
+        assert copy["threads"] == [] and [t["id"] for t in copy["guest_threads"]] == [tid]
+    run(tmp_path, scenario, names=("s1",))
+
+
+def test_fork_owner_is_checked_and_needs_fork_mode(tmp_path, monkeypatch):
+    """An unknown ``fork_owner`` and one sent without ``fork`` are refused with
+    the reason, not dropped; nothing is written. Leaving it out keeps the copy
+    as the owner (claunch-uaxp8's behaviour)."""
+    from claude_launcher import spawn as spawn_mod
+    from claude_launcher.daemon import api as api_mod
+
+    monkeypatch.setattr(spawn_mod, "can_fork", lambda definition: True)
+    staged = []
+
+    async def scenario(req, mgr):
+        async def fake_stage(request, parent, body, **kw):
+            staged.append(body["name"])
+            mgr.sessions[body["name"]] = FakeSession(body["name"])
+            return {"session": {"name": body["name"]}, "origin": parent}
+
+        monkeypatch.setattr(api_mod, "stage_quick_fork", fake_stage)
+        out = await req("POST", "/api/threads",
+                        {"to": "s1", "title": "x", "fork": True, "fork_owner": "both"}, status=400)
+        assert "fork_owner must be one of copy, origin" in out["error"]
+        out = await req("POST", "/api/threads", {"to": "s1", "title": "x", "fork_owner": "origin"}, status=400)
+        assert "needs fork: true" in out["error"]
+        assert staged == [] and (await req("GET", "/api/threads?session=s1"))["threads"] == []
+        res = await req("POST", "/api/threads", {"to": "s1", "title": "x", "fork": True, "fork_owner": "copy"})
+        assert res["thread"]["session"] == "s1-qf1" and res["fork"]["owner"] == "copy"
+    run(tmp_path, scenario, names=("s1",))
+
+
 def test_fork_mode_refuses_a_thread_about_a_qa_question(tmp_path, monkeypatch):
     """A QA question belongs to the origin and the thread will belong to the
     copy, so the two cannot be the same thread -- refused, nothing written."""

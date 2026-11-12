@@ -4,7 +4,7 @@ user and a session, held in the session's threads pane.
   GET  /api/threads?session=<name>[&closed=0]    one session's threads
   GET  /api/threads/rail                         per session: open, agent_seq, replies
   GET  /api/threads/forkable?session=<name>      can a thread be started in a fork? {ok, why}
-  POST /api/threads                              open    {session | to, title?, text?, qa?, fork?}
+  POST /api/threads                              open    {session | to, title?, text?, qa?, fork?, fork_owner?}
   GET  /api/threads/{id}[?after=&limit=&reader=] the thread and its messages
   POST /api/threads/{id}/messages                post    {session?, text, ask_qa?}
   POST /api/threads/{id}/asks                    ask     {session, text, type?, choices? | gate, cwd?} (thread_ask)
@@ -105,6 +105,15 @@ thread for itself has ``deep_think`` -- and it refuses a ``qa`` link: the
 question belongs to the origin and the thread will belong to the copy. The
 pane redirects to the copy, which is where the conversation now lives; its
 checkbox is drawn from ``GET /api/threads/forkable``.
+
+Which side owns a forked thread is the user's pick (claunch-x0q1f),
+``fork_owner`` on the open: ``"copy"`` (the default, the behaviour above) or
+``"origin"`` -- the origin keeps the thread and does the work, and the copy
+is seated as its guest to investigate and review in the same context. Then
+the first message is typed into the origin (with a line naming the copy),
+the copy's opening task is the guest's brief (read the thread, advise, do
+not do the work), and the pane stays where it is. ``fork.owner`` in the
+answer says which it was.
 
 Asks (claunch-etw0s). The agent's ``thread_ask`` MCP tool posts a simple
 question into one of its threads -- kind 'ask', type 'approve' | 'choice' |
@@ -275,6 +284,43 @@ def _body_lines(message: dict) -> str:
     if message["body"] or not (message.get("images") or message.get("files")):
         return _quote(message["body"])
     return "  > (images only)" if not message.get("files") else "  > (attachments only)"
+
+
+#: Who owns a thread opened in fork mode (claunch-x0q1f): the copy, with the
+#: origin as its guest (the default, claunch-uaxp8), or the origin, with the
+#: copy as its guest.
+FORK_OWNER_COPY = "copy"
+FORK_OWNER_ORIGIN = "origin"
+FORK_OWNERS = (FORK_OWNER_COPY, FORK_OWNER_ORIGIN)
+
+
+def fork_task(tid: str, origin: str, copy_owns: bool) -> str:
+    """The quick-fork's opening task for a thread opened in fork mode: which
+    seat of thread ``tid`` the copy holds (claunch-uaxp8, claunch-x0q1f)."""
+    if copy_owns:
+        return (
+            f"You own thread {tid}: it was opened in fork mode, so this session is a copy of "
+            f"{origin}'s conversation made for it. The user's messages arrive as "
+            f"'[claunch thread {tid}]' blocks -- answer them with thread_reply. "
+            f"{origin} is a guest in this thread."
+        )
+    return (
+        f"You are a guest in thread {tid}, which {origin} owns: it was opened in fork mode with the "
+        f"origin keeping the thread, so this session is a copy of {origin}'s conversation made to "
+        f"investigate and review it with the same context. Read it now with thread_read(thread_id=\"{tid}\") "
+        f"and answer with thread_reply(thread_id=\"{tid}\", text=...), naming @{origin} (or @user when the "
+        f"answer is for the user alone). Messages that name nobody are typed into {origin} only: "
+        f"thread_list's guest_threads row says when there is something new to read. "
+        + _guest_role(tid, origin)
+    )
+
+
+def fork_origin_note(copy: str) -> str:
+    """The line the origin's opening block carries when it keeps a forked
+    thread and the copy sits in it as a guest (claunch-x0q1f)."""
+    return (f"This thread was opened in fork mode with you keeping it: {copy}, a copy of your conversation, "
+            f"sits in it as a guest to investigate and review. The work stays yours; name @{copy} to ask it "
+            "something.")
 
 
 def _guest_role(tid: str, owner: str) -> str:
@@ -836,9 +882,14 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         blocked = list(report.get("blocked_by") or [])
         return "; ".join(blocked)
 
-    async def open_forked(request, target: str, body: dict, images, files):
-        """Open a thread owned by a quick-fork of ``target``, with ``target``
-        as its guest (claunch-uaxp8). ``(res, error_response)``.
+    async def open_forked(request, target: str, body: dict, images, files, owner_side: str = FORK_OWNER_COPY):
+        """Open a thread in fork mode (claunch-uaxp8). ``(res, error_response)``.
+
+        ``owner_side`` is which of the two owns it (claunch-x0q1f): the copy,
+        with ``target`` as its guest (``"copy"``, the default), or ``target``
+        itself, with the copy as its guest (``"origin"``). Either way the two
+        rows are written in one transaction and the copy's opening task says
+        which seat it holds.
 
         The thread is written FIRST, under the name the fork will carry: the
         owner must exist in the store before the session does, because the
@@ -851,17 +902,14 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         from . import api as api_mod, handoff as handoff_mod
 
         name = handoff_mod.fork_name(target, {s.sdef.name for s in manager.list()})
-        res, err = await call(threads.open, thread_store.USER, name, body.get("title"), body.get("text"),
-                              images=images, files=files, guest=target)
+        copy_owns = owner_side == FORK_OWNER_COPY
+        owner, guest = (name, target) if copy_owns else (target, name)
+        res, err = await call(threads.open, thread_store.USER, owner, body.get("title"), body.get("text"),
+                              images=images, files=files, guest=guest)
         if err:
             return None, err
         tid = res["thread"]["id"]
-        task = (
-            f"You own thread {tid}: it was opened in fork mode, so this session is a copy of "
-            f"{target}'s conversation made for it. The user's messages arrive as "
-            f"'[claunch thread {tid}]' blocks -- answer them with thread_reply. "
-            f"{target} is a guest in this thread."
-        )
+        task = fork_task(tid, target, copy_owns)
         try:
             forked = await api_mod.stage_quick_fork(request, target, {"name": name, "task": task})
         except api_mod.QuickForkError as exc:
@@ -874,7 +922,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             # half-staged copy is not this route's decision to make.
             await asyncio.to_thread(threads.delete_thread, tid)
             raise
-        res["fork"] = {"session": name, "origin": target, "thread": tid,
+        res["fork"] = {"session": name, "origin": target, "thread": tid, "owner": owner_side,
                        "marker": forked.get("marker"), "forked_at": forked.get("forked_at")}
         if forked.get("warnings"):
             res["fork"]["warnings"] = forked["warnings"]
@@ -889,6 +937,13 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if not known(target):
             return web.json_response({"error": f"no session {target!r} on this daemon"}, status=404)
         forking = body.get("fork") in (True, "true", "1", 1)
+        owner_side = str(body.get("fork_owner") or FORK_OWNER_COPY).strip()
+        if owner_side not in FORK_OWNERS:
+            return web.json_response(
+                {"error": f"fork_owner must be one of {', '.join(FORK_OWNERS)}, not {owner_side!r}"}, status=400)
+        if body.get("fork_owner") not in (None, "") and not forking:
+            return web.json_response(
+                {"error": "fork_owner says who owns a forked thread; it needs fork: true"}, status=400)
         qid = body.get("qa")
         if forking:
             # A fork hands the thread to a session that does not exist yet.
@@ -925,20 +980,25 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if err:
             return err
         if forking:
-            res, err = await open_forked(request, target, body, images, files)
+            res, err = await open_forked(request, target, body, images, files, owner_side)
         else:
             res, err = await call(threads.open, actor, target, body.get("title"), body.get("text"), qa=qid,
                                   images=images, files=files)
         if err:
             await unkeep_attachments(images, files)
             return err
-        # A forked thread's owner is the copy, not the session the request
-        # named: the link and the typed block follow the owner.
-        owner = (res.get("fork") or {}).get("session") or target
+        # A forked thread's owner is whichever side the user picked -- the
+        # copy by default, not the session the request named: the link and
+        # the typed block follow the owner.
+        owner = res["thread"]["session"]
         await asyncio.to_thread(link, [res["thread"]], owner)
         if actor == thread_store.USER and res["message"]:
             mentions = await asyncio.to_thread(mentions_in, res["thread"], res["message"])
-            tell(res, owner, user_wrote_text(res["thread"], res["message"], opened=True, mentions=mentions),
+            fork = res.get("fork") or {}
+            note = (fork_origin_note(fork["session"])
+                    if fork.get("owner") == FORK_OWNER_ORIGIN else "")
+            tell(res, owner, user_wrote_text(res["thread"], res["message"], opened=True, mentions=mentions,
+                                             note=note),
                  notice=notice_id(res["thread"], res["message"]), thread=res["thread"]["id"])
         return web.json_response(res)
 
