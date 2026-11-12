@@ -1,7 +1,7 @@
 /* claunch-8czp7.1: at compact width (<= 820px) #session-tabs is one row that
    scrolls sideways, the active tab is scrolled into view, and only the
    active tab carries the 📌 · 👁 · ✕ buttons. At desktop width the bar still
-   wraps and every tab keeps its buttons. Full shipped UI against a local
+   wraps; its buttons follow claunch-8czp7.9 (desktoptabs_browser.cjs). Full shipped UI against a local
    fixture daemon; no real session is controlled. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -145,13 +145,18 @@ async function measure(page) {
                  `a rebuild that leaves the active tab where it was keeps the swiped position (${swiped.left})`);
     assert(!inView(m, hidden.name), "the active tab stays off screen after an unrelated rebuild");
 
-    // ---- desktop width: unchanged (wraps, every tab has its buttons) ----
+    // ---- desktop width: the bar wraps instead of scrolling. Which tabs
+    // carry their buttons there is claunch-8czp7.9's rule (the active one,
+    // the one under the pointer, the keyboard-focused one), measured by
+    // desktoptabs_browser.cjs; the pointer is off the bar here. ----
     await page.setViewportSize({ width: 1440, height: 900 });
+    await page.mouse.move(5, 890);
     await page.waitForTimeout(100);
     m = await measure(page);
-    assert(new Set(m.tabs.map((t) => Math.round(t.top))).size > 1, "desktop bar still wraps");
+    assert.equal(await page.locator("#session-tabs").evaluate((el) => getComputedStyle(el).flexWrap), "wrap",
+                 "desktop bar wraps");
     assert.equal(m.bar.scrollWidth, m.bar.clientWidth, "desktop bar does not scroll");
-    for (const t of m.tabs) assert.equal(t.shown, 3, `${t.name}: desktop tab keeps its 3 buttons`);
+    for (const t of m.tabs) assert.equal(t.shown, t.active ? 3 : 0, `${t.name}: desktop buttons only on the active tab`);
 
     assert.deepEqual(errors, []);
     console.log("phonetabs browser checks passed");
