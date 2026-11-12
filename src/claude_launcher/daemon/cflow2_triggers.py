@@ -295,6 +295,34 @@ def _names_record_repo(where: str, want: str) -> bool:
     return not slugs or want in slugs
 
 
+def _candidate_checkouts(record: Dict[str, Any], state: Dict[str, Any]) -> List[str]:
+    """The checkouts a landing record can name, most authoritative first.
+
+    ``data.landing.worktree`` is where the workflow's landing step writes it,
+    but a run whose IR snapshot predates that write never gets the field: the
+    record then has ``repo`` and no ``worktree``, and the routing fell back to
+    the session's own directory (gds6-bjqm.1). ``result['branch-setup']`` is
+    the run's other, older statement of the same fact -- ``branch-setup``
+    reports the worktree it cut, and every workflow that writes the landing
+    record has run it -- so it is the fallback.
+
+    Order matters: an explicit ``worktree`` is the later, narrower statement,
+    and is used whenever it is usable; the branch-setup checkout is only read
+    when that one cannot be. Duplicates are dropped so a run that writes both
+    the same path is tried once."""
+    found: List[str] = []
+    own = str(record.get("worktree") or "").strip()
+    if own:
+        found.append(own)
+    setup = (((state.get("result") or {}).get("branch-setup") or {}).get("value")
+             or {})
+    if isinstance(setup, dict):
+        cut = str(setup.get("worktree") or "").strip()
+        if cut and cut not in found:
+            found.append(cut)
+    return found
+
+
 def landing_checkout(cwd: str, scope: str) -> str:
     """The checkout the run's own landing record names, or "" (gds6-zvwm.3.3.1.1).
 
@@ -314,6 +342,12 @@ def landing_checkout(cwd: str, scope: str) -> str:
     it; a record that cannot decide the question (no ``repo``, a worktree
     whose remotes name no repository) keeps the old answer, the path.
 
+    A record without a usable ``worktree`` -- the common case for a run
+    started before the landing step wrote one -- falls back to the worktree
+    ``branch-setup`` reported (:func:`_candidate_checkouts`, gds6-bjqm.1);
+    without the fallback the routing measured the session's own checkout and
+    called a branch that was never pushed "already contained in master".
+
     Empty for a run with no record (or a worktree since removed, or one that
     belongs to another repository): the caller then keeps the checkout it
     would have measured."""
@@ -324,15 +358,16 @@ def landing_checkout(cwd: str, scope: str) -> str:
     record = ((state.get("data") or {}).get("landing") or {})
     if not isinstance(record, dict):
         return ""
-    where = str(record.get("worktree") or "").strip()
-    if not where or not Path(where).is_dir():
-        return ""
     want = str(record.get("repo") or "").strip().strip("/").lower()
-    if want and not _names_record_repo(where, want):
-        log.info("landing record %s names %s, but its worktree %s is another "
-                 "repository: ignored", scope, want, where)
-        return ""
-    return where
+    for where in _candidate_checkouts(record, state):
+        if not Path(where).is_dir():
+            continue
+        if want and not _names_record_repo(where, want):
+            log.info("landing record %s names %s, but its worktree %s is "
+                     "another repository: ignored", scope, want, where)
+            continue
+        return where
+    return ""
 
 
 def facts_in(where: str, facts: Dict[str, Any], session: str) -> Dict[str, Any]:
