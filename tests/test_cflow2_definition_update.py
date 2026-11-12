@@ -764,3 +764,111 @@ def test_a_rule_added_by_the_update_does_not_join_a_delegated_brief(tmp_path):
     assert "BRIEF-EXTRA" not in after["tasks"][0]["prompt"]
     assert [x["id"] for x in after["rules"]] == ["guard"]
     assert [x["text"] for x in after["rules"]] == ["BRIEF-RULE-ONE"]
+
+
+# -- inputs a later definition declares (claunch-31aee) ----------------------
+
+# A run started before the definition declared ``mode``: its ``data.inputs``
+# has no key for it. ``wrap`` reads the input in its prompt and a rule's
+# ``when`` -- the two places an unresolved reference shows.
+INPUTS_OLD = """
+cflow: 2
+name: defupd
+inputs:
+  goal: {type: string, default: "G0", set_by: [user]}
+nodes:
+  intake: {prompt: I}
+  work: {prompt: W}
+  wrap: {prompt: "X goal=${data.inputs.goal}"}
+body:
+  seq:
+    - intake
+    - work
+    - wrap
+"""
+
+INPUTS_NEW = """
+cflow: 2
+name: defupd
+inputs:
+  goal: {type: string, default: "G1", set_by: [user]}
+  mode: {type: enum, default: "pr", choices: ["off", pr, all], set_by: [user]}
+  flag: {type: bool, set_by: [user]}
+  picks: {type: list, set_by: [user]}
+  held: {type: string, default: "free", set_by: [user],
+         lock: {by: mode, in: [pr], value: "locked"}}
+rules:
+  modal: {text: MODE-RULE, when: "$data.inputs.mode == 'pr'", deliver: [wrap]}
+nodes:
+  intake: {prompt: I}
+  work: {prompt: W}
+  wrap: {prompt: "X goal=${data.inputs.goal} mode=${data.inputs.mode}"}
+body:
+  seq:
+    - intake
+    - work
+    - wrap
+"""
+
+
+def test_an_input_the_new_definition_declares_takes_its_default(tmp_path):
+    r = R(tmp_path, INPUTS_OLD)
+    r.do("intake")
+    assert "mode" not in r.state()["data"]["inputs"]
+    r.edit(INPUTS_NEW)
+    out = runtime.update_definition(**r.kw(), by="user")
+    assert out["applied"] is True
+    got = r.state()["data"]["inputs"]
+    # default, else the type's empty value; a lock that holds on the result
+    assert got["mode"] == "pr"
+    assert got["flag"] is False and got["picks"] == []
+    assert got["held"] == "locked"
+    assert out["inputs_added"] == ["flag", "held", "mode", "picks"]
+
+
+def test_an_input_the_run_already_holds_keeps_its_value(tmp_path):
+    """Only absent keys are filled: a changed default does not reach back
+    into a running run, and a person's write survives the update."""
+    r = R(tmp_path, INPUTS_OLD)
+    runtime.set_input("goal", "MINE", caller=runtime.CALLER_USER, **r.kw())
+    r.do("intake")
+    r.edit(INPUTS_NEW)
+    runtime.update_definition(**r.kw(), by="user")
+    assert r.state()["data"]["inputs"]["goal"] == "MINE"
+
+
+def test_a_task_entered_after_the_update_renders_the_new_input(tmp_path):
+    r = R(tmp_path, INPUTS_OLD)
+    r.do("intake")
+    r.edit(INPUTS_NEW)
+    runtime.update_definition(**r.kw(), by="user")
+    r.do("work")
+    [wrap] = r.tasks_detail()
+    assert "mode=pr" in wrap["prompt"] and "${data.inputs" not in wrap["prompt"]
+    assert "MODE-RULE" in wrap["prompt"]
+
+
+def test_the_filled_inputs_are_journaled_and_writable_afterwards(tmp_path):
+    r = R(tmp_path, INPUTS_OLD)
+    r.do("intake")
+    r.edit(INPUTS_NEW)
+    runtime.update_definition(**r.kw(), by="user")
+    sets = [e for e in runtime.journal(cwd=r.cwd_s, scope=r.scope)
+            if e["event"] == "input_set" and e.get("by") == runtime.BY_DEFINITION_UPDATE]
+    assert {e["name"]: e["value"] for e in sets}["mode"] == "pr"
+    upd = [e for e in runtime.journal(cwd=r.cwd_s, scope=r.scope)
+           if e["event"] == "definition_updated"][-1]
+    assert upd["inputs_added"] == ["flag", "held", "mode", "picks"]
+    # the runtime knob the input exists for: a person changes it mid-run
+    runtime.set_input("mode", "off", caller=runtime.CALLER_USER, **r.kw())
+    assert r.state()["data"]["inputs"]["mode"] == "off"
+
+
+def test_an_update_that_adds_no_input_writes_none(tmp_path):
+    r = R(tmp_path, INPUTS_OLD)
+    r.do("intake")
+    r.edit(INPUTS_OLD.replace("prompt: W}", "prompt: W2}"))
+    out = runtime.update_definition(**r.kw(), by="user")
+    assert out["applied"] is True and out["inputs_added"] == []
+    assert not [e for e in runtime.journal(cwd=r.cwd_s, scope=r.scope)
+                if e["event"] == "input_set"]
