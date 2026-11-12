@@ -112,6 +112,19 @@ const ASK = {
     }, sel);
 
     const check = async (where, sel, { remind = true } = {}) => {
+      // The corner card opens collapsed (user, 2026-11-12), with Hide and the
+      // Remind group behind its fold. What this file measures is where a
+      // card's presses land when the card is open, so open it first; the
+      // collapsed row is what noticestack_browser and noticefold measure.
+      if (/^#notices/.test(sel)) {
+        await page.evaluate((sel) => {
+          const row = document.querySelector(sel);
+          const card = row && row.closest(".notice");
+          const t = card && card.querySelector(".notice-fold-toggle");
+          if (t) t.click();
+        }, sel);
+        await settle();
+      }
       const m = await measure(sel);
       assert(m, `${where}: the actions row is drawn`);
       const answers = m.presses.filter(p => !p.remind);

@@ -8608,6 +8608,31 @@ body.embed #main { width: 100%; }
    the answer presses. */
 .notice-fold-toggle { padding: 3px 7px; font-size: 11px; white-space: nowrap; }
 .notice-fold-toggle-box { display: contents; }
+/* The send-to-back press (user, 2026-11-12): the card stays, the order
+   changes. The box is display:contents for the same reason the fold
+   toggle's is — a `> button` child of .gate-actions is an answer press, and
+   this press answers nothing. A card with no actions row (a plain notice,
+   a leader fault) gets the box as a line of its own, so it is right-aligned
+   there and quiet; on an actions row it takes the row's own sizing. */
+.notice-back-box { display: contents; }
+.notice > .notice-back-box {
+  display: block; margin-top: 4px; text-align: right;
+}
+.notice-back { padding: 2px 7px; font-size: 11px; white-space: nowrap; }
+/* A card being dragged down and away (noticeDragArm): the move is set from
+   app.js as a transform, so this only says the card is being carried.
+   `touch-action: none` on the TITLE is what makes the gesture ours on a
+   phone — with the default (or `pan-y`) the browser claims a vertical swipe
+   for scroll and sends `pointercancel` a few pixels in, so the drag never
+   happens (measured: pointermove at dy=20, then pointercancel). The title is
+   the card's name and the one place a swipe means "move this card"; the
+   body under it keeps its own touch behaviour, so the page can still be
+   scrolled by swiping a card's text. Scoped to the strip: the panel's rows
+   carry `notice-title` too, and their text stays selectable. */
+#notices > .notice > .notice-title {
+  touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.notice.notice-drag { cursor: grabbing; user-select: none; }
 /* A session named on a gate card opens that session. Marked as a press the
    way the run list marks its own session line, so it reads as one before it
    is hovered: the card is read once and answered, and a link nobody can see
@@ -8845,51 +8870,64 @@ body.embed #main { width: 100%; }
   #notices > .notice:nth-child(3) { margin: 0 20px; }
   #notices > .notice:nth-child(n+4) { display: none; }
   .notice.folded .notice-fold { max-height: calc(3 * 1.55 * 1em); }
-  /* A folded corner card on a phone is two rows (claunch-8czp7.4): the
-     title on one line, cut with an ellipsis, then the answer presses with
-     the toggle at the row's right end. The body, +5 min, Hide, Remind and
-     the age line are put away with the fold; the toggle brings them all
-     back. app.js (noticeFoldTwoRow) marks the strip cards this applies to,
-     so the history panel's rows keep the three-line preview above. A row of
-     answers wider than the card scrolls sideways instead of wrapping into a
-     third row, and the toggle stays in view at its end. */
-  #notices > .notice.fold-two-row.folded > .notice-title {
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
-  #notices > .notice.fold-two-row.folded > .notice-fold,
-  #notices > .notice.fold-two-row.folded > .notice-when,
-  #notices > .notice.fold-two-row.folded > .gate-actions > .gate-extend,
-  #notices > .notice.fold-two-row.folded > .gate-actions > .gate-aside,
-  #notices > .notice.fold-two-row.folded > .gate-actions > .gate-remind {
-    display: none;
-  }
-  #notices > .notice.fold-two-row.folded > .gate-actions {
-    flex-wrap: nowrap; overflow-x: auto; margin-top: 6px;
-    scrollbar-width: none;
-  }
-  #notices > .notice.fold-two-row.folded > .gate-actions > .wf-btn { flex: none; }
-  #notices > .notice.fold-two-row.folded .notice-fold-toggle {
-    position: sticky; right: 0; margin-left: auto; flex: none;
-    background: #1b1e24;
-  }
 }
-/* A desktop strip that has grown past two cards takes the phone's shape
-   (claunch-y0qry): the newest card whole, the next two as narrower edges
-   under it, the rest not drawn. Three whole cards in the corner covered the
-   session rail and the controls under it, which is what the reader asked
-   about — from the third card on, the strip reads as "three or more waiting"
-   rather than as a list. Two cards are left as they were: they still fit,
-   and each one is readable.
+/* A corner card folds to two rows on EVERY width (claunch-8czp7.4 for the
+   phone, and the reader's request of 2026-11-12 for the desktop strip:
+   「floating card 도 notification window 처럼 collapsed(expandable) 모드로」).
+   Row one is the title on one line, cut with an ellipsis, then the answer
+   presses with the toggle at the row's right end. The body, +5 min, Hide,
+   Remind, the send-to-back press and the age line are put away with the
+   fold; the toggle brings them all back. The age line goes with them for
+   the reason the phone rule put it there: the card is held to two rows, and
+   the notification window's own fold does the same with a row's age line.
 
-   The declarations repeat the phone block above because the two conditions
-   differ by one card (the phone stacks from the second, a desktop strip from
-   the third) and CSS cannot share a declaration block between a media query
-   and `:has()`. The two blocks move together: a geometry change belongs in
-   both, and tests/web/noticestack_browser.cjs pins each shape.
+   app.js (noticeFoldTwoRow) marks the strip cards this applies to — a
+   neighbouring history panel row keeps the height threshold, because a row
+   that collapsed there would hide the request it names.
+
+   These declarations sit OUTSIDE the 600px step (the phone's own copy of
+   them was folded into this one block): the strip's collapsed mode is the
+   desktop's now as well, and a second copy inside the media query would be
+   the same rule written twice and drift apart. A row of answers wider than
+   the card scrolls sideways instead of wrapping into a third row, and the
+   toggle stays in view at its end. */
+#notices > .notice.fold-two-row.folded > .notice-title {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#notices > .notice.fold-two-row.folded > .notice-fold,
+#notices > .notice.fold-two-row.folded > .notice-when,
+#notices > .notice.fold-two-row.folded > .gate-actions > .gate-extend,
+#notices > .notice.fold-two-row.folded > .gate-actions > .gate-aside,
+#notices > .notice.fold-two-row.folded > .gate-actions > .gate-remind,
+#notices > .notice.fold-two-row.folded > .gate-actions > .notice-back-box {
+  display: none;
+}
+#notices > .notice.fold-two-row.folded > .gate-actions {
+  flex-wrap: nowrap; overflow-x: auto; margin-top: 6px;
+  scrollbar-width: none;
+}
+#notices > .notice.fold-two-row.folded > .gate-actions > .wf-btn { flex: none; }
+#notices > .notice.fold-two-row.folded .notice-fold-toggle {
+  position: sticky; right: 0; margin-left: auto; flex: none;
+  background: #1b1e24;
+}
+/* What the strip has grown past ONE card becomes a stack
+   (user, 2026-11-12 — claunch-y0qry drew it from the third card on): the
+   newest card whole, the next two as narrower edges under it, the rest not
+   drawn. Two whole cards in the corner still cost the reader the rail
+   behind them, and the reader asked for the stack from the second card:
+   「그냥 두개 이상이면 stack 되게 해줘」. A lone card is left whole — it has
+   nothing to be stacked against.
+
+   The declarations repeat the phone block above because CSS cannot share a
+   declaration block between a media query and `:has()`, and the phone block
+   also carries the screen-height cap the desktop has no use for. The two
+   blocks move together: a geometry change belongs in both, and
+   tests/web/noticestack_browser.cjs pins each shape.
 
    `:has()` reads the strip's own children, so a card going away (×, an
-   answer, a click, the poll retiring it) brings the stack down to two cards
-   and the strip back to two whole cards by itself — no state in app.js to
+   answer, a click, the poll retiring it) brings the stack down to one card
+   and the strip back to a whole card by itself — no state in app.js to
    keep in step with the DOM.
 
    Scoped above the phone step so the phone block stays the only rule that
@@ -8897,15 +8935,15 @@ body.embed #main { width: 100%; }
    (`:has()` contributes its argument's specificity), and an unscoped copy
    would silently outrank that block the next time the two drift. */
 @media (min-width: 601px) {
-  #notices:has(> .notice:nth-child(3)) { gap: 0; }
-  #notices:has(> .notice:nth-child(3)) > .notice:nth-child(n+2) {
+  #notices:has(> .notice:nth-child(2)) { gap: 0; }
+  #notices:has(> .notice:nth-child(2)) > .notice:nth-child(n+2) {
     height: 7px; padding: 0; overflow: hidden; pointer-events: none;
     margin: 0 10px; border-top: none; border-radius: 0 0 6px 6px;
     box-shadow: 0 3px 8px rgba(0, 0, 0, 0.45);
   }
-  #notices:has(> .notice:nth-child(3)) > .notice:nth-child(n+2) > * { visibility: hidden; }
-  #notices:has(> .notice:nth-child(3)) > .notice:nth-child(3) { margin: 0 20px; }
-  #notices:has(> .notice:nth-child(3)) > .notice:nth-child(n+4) { display: none; }
+  #notices:has(> .notice:nth-child(2)) > .notice:nth-child(n+2) > * { visibility: hidden; }
+  #notices:has(> .notice:nth-child(2)) > .notice:nth-child(3) { margin: 0 20px; }
+  #notices:has(> .notice:nth-child(2)) > .notice:nth-child(n+4) { display: none; }
 }
 @media (max-width: 820px) {
   #notice-panel {

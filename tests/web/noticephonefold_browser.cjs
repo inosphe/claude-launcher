@@ -269,36 +269,70 @@ const SHORT_ASK = {
     m = await measure(P);
     assert.match(m.classes, /\bfolded\b/, "title-only: folded again by a second press");
 
-    // 8. a title-only notice that fits one line is left as it is.
+    // 8. a title-only notice that fits one line folds too (user,
+    //    2026-11-12: the floating card opens collapsed, whatever its
+    //    content). What it still shows while folded is its title and its
+    //    toggle, and the age line comes back with the toggle. Before that
+    //    request the phone rule left such a card unfolded, because there was
+    //    nothing too tall to fold.
     await load(390, 844);
     await page.evaluate(() => notify("round landed", "", { sticky: true, key: "titleshort" }));
     await settle();
     m = await measure(P);
-    assert.ok(!/\bfolded\b/.test(m.classes), `short title-only: not folded (${m.classes})`);
-    assert.equal(m.toggle, null, "short title-only: no toggle");
-    assert.ok(m.titleH <= m.titleLineH * 1.5, "short title-only: the title is one line");
-    assert.ok(m.whenShown, "short title-only: the age line is drawn");
-    assert.ok(m.height <= m.titleLineH * 1.5 + 30 + 2 * 8 + 4, `short title-only: two rows tall (${m.height})`);
+    assert.match(m.classes, /\bfolded\b/, `short title-only: folded (${m.classes})`);
+    assert.equal(m.toggle, "▸ more", "short title-only: the toggle is drawn");
+    assert.ok(m.titleH <= m.titleLineH * 1.5, "short title-only folded: the title is one line");
+    assert.ok(!m.whenShown, "short title-only folded: the age line is put away");
+    // Two rows: the title and the toggle, which on a card with no actions
+    // row is a press of its own under the title.
+    assert.ok(m.height <= m.titleLineH * 1.5 + m.buttonH + 2 * 8 + 2 + 12,
+      `short title-only folded: two rows tall (${m.height})`);
+    await clickToggle(P);
+    m = await measure(P);
+    assert.ok(!/\bfolded\b/.test(m.classes), "short title-only open: not folded");
+    assert.ok(m.whenShown, "short title-only open: the age line is drawn");
+    assert.ok(m.titleH <= m.titleLineH * 1.5, "short title-only open: the title is still one line");
 
-    // 6. desktop is untouched.
+    // 6. desktop takes the same collapsed mode (user, 2026-11-12: the
+    //    floating card opens collapsed the way the notification window's
+    //    rows do). The rule that used to stop at 600px now holds at 1440px
+    //    too, and the height-threshold fold (claunch-qf41a's five-line
+    //    preview) does not stack under it: a strip card has ONE fold.
     await load(1440, 900);
     await page.evaluate(t => notify(t, "", { sticky: true, key: "titleonly" }), LONG_TITLE);
     await settle();
     m = await measure(P);
-    assert.ok(!/\bfolded\b/.test(m.classes), `desktop: a title-only notice is not folded (${m.classes})`);
+    assert.match(m.classes, /\bfold-two-row\b/, `desktop: marked two-row (${m.classes})`);
+    assert.match(m.classes, /\bfolded\b/, `desktop: a title-only notice opens collapsed (${m.classes})`);
+    assert.ok(m.titleCut, "desktop collapsed: the long title is cut");
+    assert.equal(m.toggle, "▸ more", "desktop collapsed: the toggle is drawn");
     await page.evaluate(() => dismissNotice("titleonly"));
     await page.evaluate(rec => applyRunGate([rec], []), MANY_ASK);
     await settle();
     m = await measure(G);
-    assert.ok(!/\bfold-two-row\b/.test(m.classes), `desktop: not two-row (${m.classes})`);
-    assert.match(m.classes, /\bfolded\b/, "desktop: the long card keeps the preview fold");
-    assert.ok(m.shownChildren.includes("notice-fold"), "desktop folded: the five-line preview is drawn");
-    assert.ok(m.presses.includes("Hide"), "desktop folded: Hide stays on the card");
+    assert.match(m.classes, /\bfold-two-row\b/, `desktop: two-row (${m.classes})`);
+    assert.match(m.classes, /\bfolded\b/, `desktop: the long card opens collapsed (${m.classes})`);
+    assert.ok(!m.shownChildren.includes("notice-fold"),
+      `desktop collapsed: no five-line preview — the strip has one fold, not two (${m.shownChildren})`);
+    assert.ok(!m.presses.includes("Hide") && !m.presses.includes("1h"),
+      `desktop collapsed: Hide and the waits are behind the fold (${m.presses})`);
+    for (const want of ["end", "hold"]) {
+      assert.ok(m.presses.includes(want), `desktop collapsed: the answer ${want} is drawn`);
+    }
+    await clickToggle(G);
+    m = await measure(G);
+    assert.ok(m.presses.includes("Hide"), "desktop open: Hide is drawn");
+    assert.ok(m.text.includes("회차 정리가 끝났다"), "desktop open: the body is drawn");
+    await clickToggle(G);
+    await settle();
+    m = await measure(G);
+    assert.match(m.classes, /\bfolded\b/, "desktop: folded again by a second press");
     await page.evaluate(() => applyRunGate([], []));
     await page.evaluate(rec => applyRunGate([rec], []), SHORT_ASK);
     await settle();
     m = await measure(G);
-    assert.ok(!/\bfolded\b/.test(m.classes), `desktop: a short card is not folded (${m.classes})`);
+    assert.match(m.classes, /\bfolded\b/, `desktop: a short card opens collapsed too (${m.classes})`);
+    assert.ok(m.height <= twoRowsMax(m), `desktop collapsed: two rows tall (${m.height})`);
 
     assert.deepEqual(errors, [], "no page errors");
     console.log("noticephonefold_browser: ok");
