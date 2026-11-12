@@ -59626,6 +59626,12 @@ function restoreNewFormPristine() {
   pendingWorktreeMode = "";
   newWfPicked = false;
   newSubroleTicks = new Set();
+  // The Role row parks its pick the same way, and a spawn REQUEST must not
+  // inherit the browser's last role through it (gds6-k3r4.1): the read that
+  // follows this reset would put the parked answer back on an emptied row.
+  // The retry chain goes with it — its next attempt carries that answer too.
+  rolesPending = "";
+  stopRoleRetry();
 }
 
 /* Once per page load, before the first route: the form is still the page's

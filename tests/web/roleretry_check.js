@@ -129,7 +129,7 @@ function makeSetting() {
     "new-role-note": makeNode(),
     "new-role-reload": button,
   };
-  const form = { mesh: { value: "" }, role: select };
+  const form = { mesh: { value: "" }, role: select, contains: () => true };
   const document_ = {
     querySelector: (sel) =>
       sel === "#new-session select[name=role]" ? select : null,
@@ -172,12 +172,20 @@ function build(setting, clock, read) {
     "let rolesRetryAt = 0;",
     "let rolesRetryTimer = null;",
     "let rolesPending = '';",
+    // The form's own reset parks and clears picks the same way (see
+    // restoreNewFormPristine); these are the four it already cleared.
+    "let newFormPristine = null;",
+    "let pendingNewMesh = '';",
+    "let pendingWorktreeMode = '';",
+    "let newWfPicked = false;",
+    "let newSubroleTicks = new Set();",
     slice("refreshRoles"),
     slice("stopRoleRetry"),
     slice("readRoles"),
     slice("renderRoleReload"),
     slice("rememberRolePick"),
     slice("renderRoleStance"),
+    slice("restoreNewFormPristine"),
     RELOAD_HANDLER,
   ].join("\n");
   const factory = new Function(
@@ -185,7 +193,10 @@ function build(setting, clock, read) {
     "renderSubroles", "encodeURIComponent", "read",
     `${body}
      return {
-       refreshRoles, readRoles,
+       refreshRoles, readRoles, restoreNewFormPristine,
+       // The page's pristine snapshot for one control: a spawn REQUEST puts
+       // the form back on the page's own answers before it is drawn.
+       setPristine: (control, value) => { newFormPristine = new Map([[control, value]]); },
        state: () => ({ retryAt: rolesRetryAt, pending: rolesPending,
                        byName: rolesByName, request: rolesRequest }),
      };`
@@ -330,11 +341,52 @@ async function testSupersededReadsAreDropped() {
         setting.select.options.map((o) => o.value), ["", "worker"]);
 }
 
+/* ---- 5. a spawn REQUEST does not inherit the parked pick -------------- */
+/* The row parks its answer so a retry can put it back. A spawn REQUEST is the
+   one opening that must NOT have it: restoreNewFormPristine puts every row
+   the request does not name back on the page's own answer (claunch-130zs,
+   gds6-k3r4.1), and a parked role would be written back by the read that
+   follows the reset — the request's form would carry the browser's last role
+   into a session nobody named it for. */
+async function testSpawnRequestDoesNotInheritThePick() {
+  const setting = makeSetting();
+  const clock = makeClock();
+  let down = false;
+  const row = build(setting, clock, () => down ? DOWN()
+    : Promise.resolve(rolesResponse("worker", "leader")));
+
+  await row.refreshRoles("claunch");
+  setting.select.value = "leader";
+  await row.refreshRoles("claunch");
+  check("a later read parks the row's pick", row.state().pending, "leader");
+
+  // The daemon is mid-restart when the request opens the form.
+  down = true;
+  await row.refreshRoles("claunch");
+  check("the failed read left a retry pending", clock.live().length, 1);
+
+  // The request's opening: the form goes back to the page's own answers.
+  row.setPristine(setting.select, "");
+  row.restoreNewFormPristine();
+  check("the reset drops the parked answer", row.state().pending, "");
+  check("...and the retry chain with it", clock.live().length, 0);
+
+  // The read the form makes on the way in fills the emptied row.
+  down = false;
+  await row.refreshRoles("");
+  check("the request's row stays empty",
+        setting.select.options.map((o) => o.value), ["", "worker", "leader"]);
+  check("...on no role at all",
+        setting.select.value, "");
+  check("...and parks nothing either", row.state().pending, "");
+}
+
 (async () => {
   await testRetryRestoresThePick();
   await testChainGivesUp();
   await testReloadButton();
   await testSupersededReadsAreDropped();
+  await testSpawnRequestDoesNotInheritThePick();
   if (failures) {
     console.error(`${failures} check(s) failed`);
     process.exit(1);
