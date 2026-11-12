@@ -8660,6 +8660,33 @@ body.embed #main { width: 100%; }
   #notices > .notice:nth-child(3) { margin: 0 20px; }
   #notices > .notice:nth-child(n+4) { display: none; }
   .notice.folded .notice-fold { max-height: calc(3 * 1.55 * 1em); }
+  /* A folded corner card on a phone is two rows (claunch-8czp7.4): the
+     title on one line, cut with an ellipsis, then the answer presses with
+     the toggle at the row's right end. The body, +5 min, Hide, Remind and
+     the age line are put away with the fold; the toggle brings them all
+     back. app.js (noticeFoldTwoRow) marks the strip cards this applies to,
+     so the history panel's rows keep the three-line preview above. A row of
+     answers wider than the card scrolls sideways instead of wrapping into a
+     third row, and the toggle stays in view at its end. */
+  #notices > .notice.fold-two-row.folded > .notice-title {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #notices > .notice.fold-two-row.folded > .notice-fold,
+  #notices > .notice.fold-two-row.folded > .notice-when,
+  #notices > .notice.fold-two-row.folded > .gate-actions > .gate-extend,
+  #notices > .notice.fold-two-row.folded > .gate-actions > .gate-aside,
+  #notices > .notice.fold-two-row.folded > .gate-actions > .gate-remind {
+    display: none;
+  }
+  #notices > .notice.fold-two-row.folded > .gate-actions {
+    flex-wrap: nowrap; overflow-x: auto; margin-top: 6px;
+    scrollbar-width: none;
+  }
+  #notices > .notice.fold-two-row.folded > .gate-actions > .wf-btn { flex: none; }
+  #notices > .notice.fold-two-row.folded .notice-fold-toggle {
+    position: sticky; right: 0; margin-left: auto; flex: none;
+    background: #1b1e24;
+  }
 }
 /* A desktop strip that has grown past two cards takes the phone's shape
    (claunch-y0qry): the newest card whole, the next two as narrower edges

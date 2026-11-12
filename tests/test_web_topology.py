@@ -800,6 +800,7 @@ BROWSER_CHECKS = [
         "noticefold_browser.cjs",
         "noticeload_browser.cjs",
         "noticestack_browser.cjs",
+        "noticephonefold_browser.cjs",
         "askprime_browser.cjs",
         "faultfirst_browser.cjs",
         "sessiontooltip_browser.cjs",
