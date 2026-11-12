@@ -11,12 +11,12 @@ gate asked about a plan the panel was still waiting on (claunch-rzepk).
 This is the answer that puts the two in order: it reads the plan summary the
 store already computes (``plan.summary.waiting``, "what the user can act on
 now": an unchosen decision, an unchecked verify, an undisposed followup) and
-turns it into the three-valued verdict a ``wait`` probe consumes:
+turns it into the four-valued verdict a ``wait`` probe consumes:
 
     0  nothing is waiting -- go on to the gate
     1  the user still owes this plan a decision -- keep waiting
-    2  the question could not be answered (no daemon state, no plan for the
-       session, an unreadable row)
+    2  the question could not be answered (no daemon state, an unreadable row)
+    3  this round's plan has not been opened yet
 
 The middle value is the point of the gate. ``wait`` polls it every ``poll``
 seconds and only 0 lets the run through, so 1 is "not yet" and nothing else.
@@ -25,6 +25,18 @@ show its plan has not shown that the user owes it nothing, and the workflow's
 confirmed rule reads an unknown value as "stop" (docs/plan-coding-approval.md
 규칙 1). Three undecidable polls end the wait as ``undecidable`` and send the
 round to a person instead of guessing.
+
+3 is the exception that keeps 규칙 1 intact (claunch-cmiw7). "This round's
+plan has not been opened yet" is not a value the gate failed to read: it is a
+fact about the plan store, and the round's plan is the session's own to open
+(``plan_new_round``) -- a person is not holding anything, because a plan that
+does not exist holds no decision. So it is answered apart from 2, and the
+workflow's holder opens the round and asks again instead of stopping for a
+person. Until claunch-cmiw7 it was folded into 2, and the round stopped in
+``plan-wait-unclear`` -- an ask with no deadline -- for as long as the person
+took: s6559 sat there for 211,487 seconds (about 2.4 days) with nothing on
+the user. 2 keeps its meaning for everything genuinely unknown: no plan
+database at all, a probe without a round to compare, an unreadable row.
 
 Two gates read it, and they wait on different things (claunch-jw1v2).
 ``--scope settle`` (the default, and what the probe always answered) counts
@@ -57,10 +69,14 @@ change what the user is looking at.
 Rounds (claunch-r3j1o.1). A plan opened by ``new_round`` carries the run and
 round it belongs to. When the probe is given the run's own (``CFLOW2_RUN``,
 ``CFLOW2_ROUND``; ``--run``/``--round``) and the plan names another, the plan
-is the previous round's -- the round trigger has not opened this one yet --
-and its emptiness says nothing about this round: the verdict is 2, not 0. A
-plan without a run (written before rounds, or outside a run) and a probe
-without one are read as before.
+is the previous round's -- the round trigger has not opened this one yet.
+Since claunch-cmiw7 that answers 3 (open it and ask again), not 2: the round
+carries no decision yet, so nobody is holding it. A plan without a run
+(written before rounds, or outside a run) and a probe without one are read as
+before. With no row for the session at all the answer is 3 when the probe
+names a run -- that run's round is simply not open -- and 2 only when the
+probe names no run at all (nothing says which round is due) or the store
+itself cannot be read.
 """
 
 from __future__ import annotations
@@ -79,6 +95,11 @@ CLEAR = 0
 WAITING = 1
 #: The question could not be answered. Never folded into CLEAR.
 CANNOT_TELL = 2
+#: This round's plan has not been opened yet (claunch-cmiw7). No decision can
+#: be waiting on a plan that does not exist; the round's own session opens it
+#: (``plan_new_round``) and asks again. Kept apart from :data:`CANNOT_TELL`,
+#: which stays reserved for what genuinely cannot be read.
+ROUND_NOT_OPEN = 3
 
 #: Where the daemon keeps the plan document and its computed summary.
 DB_NAME = "plan.sqlite3"
@@ -110,33 +131,54 @@ def read_summary(path: str, session: str, *, run: str = "",
     every ``poll`` seconds next to the daemon's own writers, and it must
     never be the one that changes the row. With ``run`` (and ``round``), a
     plan that names another run or round has no summary for this one."""
+    summary, why, _not_open = read_plan(path, session, run=run, round=round)
+    return summary, why
+
+
+def read_plan(path: str, session: str, *, run: str = "",
+              round: Optional[int] = None) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+    """``read_summary`` plus the third answer ``main`` needs: whether the
+    miss means *this round's plan has not been opened yet* (claunch-cmiw7).
+
+    That is the one miss a person does not owe: the round's own session opens
+    its plan (``plan_new_round``), so the gate answers 3 and the workflow
+    opens it instead of stopping for the user. Everything else -- no plan
+    database, no session, a probe that names no run, an unreadable row --
+    stays a genuine "cannot tell" (2). A plan that carries no run at all is
+    read as before (claunch-r3j1o.1): only a plan that *names* another round,
+    or no plan row where the probe asked about a run, is not-open."""
     try:
         uri = "file:{}?mode=ro".format(path.replace("?", "%3f").replace("#", "%23"))
         db = sqlite3.connect(uri, uri=True, timeout=5.0)
     except sqlite3.Error as exc:
-        return None, f"cannot open {path} ({exc})"
+        return None, f"cannot open {path} ({exc})", False
     try:
         row = db.execute(
             "SELECT summary, json_extract(doc, '$.run'), json_extract(doc, '$.round') "
             "FROM plans WHERE session = ?", (session,)).fetchone()
     except sqlite3.Error as exc:
-        return None, f"cannot read the plans table ({exc})"
+        return None, f"cannot read the plans table ({exc})", False
     finally:
         db.close()
     if row is None:
-        return None, f"session {session!r} has no plan"
+        # A probe that names the round it is in, against a store with no row
+        # for the session: the round trigger has not opened it (or the row was
+        # cleared). That is openable, not unknowable -- but only when the
+        # probe names a run, since otherwise nothing says which round is due.
+        return (None, f"session {session!r} has no plan",
+                bool(run))
     plan_run, plan_round = row[1], row[2]
     if run and plan_run:
         if plan_run != run or (round is not None and plan_round != round):
             return None, (f"the plan of {session!r} is round {plan_run}/{plan_round}, not "
-                          f"{run}/{round if round is not None else '?'}: this round's plan is not open yet")
+                          f"{run}/{round if round is not None else '?'}: this round's plan is not open yet"), True
     try:
         summary = json.loads(row[0] or "{}")
     except (TypeError, ValueError) as exc:
-        return None, f"the stored summary is not JSON ({exc})"
+        return None, f"the stored summary is not JSON ({exc})", False
     if not isinstance(summary, dict) or "waiting" not in summary:
-        return None, "the stored summary has no waiting count"
-    return summary, ""
+        return None, "the stored summary has no waiting count", False
+    return summary, "", False
 
 
 def _on_user(summary: Dict[str, Any], scope: str) -> List[Dict[str, Any]]:
@@ -190,6 +232,12 @@ def _what_waits(summary: Dict[str, Any], scope: str = "settle") -> List[str]:
 
 def _render(summary: Optional[Dict[str, Any]], code: int, why: str = "", scope: str = "settle") -> str:
     """One line a reader (and the journal) can act on."""
+    if code == ROUND_NOT_OPEN:
+        # why already ends "this round's plan is not open yet" for the round
+        # case; the no-row case gets the words here.
+        detail = why or "the plan store has no row for this round"
+        return (f"round not open: {detail} -- the round opens it with "
+                f"plan_new_round and asks again")
     if summary is None:
         return f"cannot tell: {why or 'the plan could not be read'}"
     if code == CANNOT_TELL:
@@ -246,7 +294,10 @@ def notify_stall(session: str, summary: Optional[Dict[str, Any]], code: int, sco
         state = {}
     if not isinstance(state, dict):
         state = {}
-    if code == CLEAR:
+    if code == CLEAR or code == ROUND_NOT_OPEN:
+        # Nothing is on the user either way -- a round whose plan is not open
+        # yet cannot hold a decision -- so a stop told before is forgotten and
+        # the next real one is told again.
         if state.get(scope):
             state.pop(scope, None)
             _write_state(path, state)
@@ -335,8 +386,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return CANNOT_TELL
 
     # Two independent axes: which round the plan must belong to (a plan of
-    # another round answers nothing about this one -> 2) and what the gate
-    # waits on (--scope). A plan of the right round is judged by the scope.
+    # another round answers nothing about this one) and what the gate waits on
+    # (--scope). A plan of the right round is judged by the scope. A round
+    # whose plan is not open yet is 3, not 2 (claunch-cmiw7): nobody is
+    # holding it, the round's own session opens it.
     run = (args.run if args.run is not None else os.environ.get("CFLOW2_RUN") or "").strip()
     rnd = args.round
     if rnd is None:
@@ -344,8 +397,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             rnd = int(os.environ.get("CFLOW2_ROUND") or "")
         except ValueError:
             rnd = None
-    summary, why = read_summary(path, session, run=run, round=rnd)
-    code = verdict(summary, args.scope)
+    summary, why, not_open = read_plan(path, session, run=run, round=rnd)
+    code = ROUND_NOT_OPEN if not_open else verdict(summary, args.scope)
     if args.notify:
         notify_stall(session, summary, code, args.scope)
     if args.json:
