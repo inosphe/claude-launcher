@@ -26600,6 +26600,12 @@ const FLOAT_STEP = 28;       // each further window opens offset from the last
    A pane window is keyed by its kind; this one is not a pane and never
    appears in SPLIT_PANES. */
 const SESSION_WIN = "session";
+/* The details panel's window (claunch-arhf5.2). It is a window like the
+   others — moved by its head, sized by its grip, raised by a press — but it
+   is not one of the panes and not the session: the panel is the reader's
+   reference column, so it has a toggle of its own and the panes' floating
+   mode neither opens nor closes it. */
+const DETAIL_WIN = "detail";
 /* Every kind that can have its own floating window, in the order a default
    box cascades. Talk panes ("threads", "qa", "both") are one window with
    three modes, so they are one kind too. */
@@ -26818,6 +26824,11 @@ function sessLayoutFor(name) {
     // Each pane window's own layout density, per kind. A docked pane has the
     // column's density only, so the frame applies these while it is a window.
     scales,
+    // The details panel as a window (claunch-arhf5.2), on its own toggle: the
+    // panel floats while every pane stays docked, and the other way round.
+    // Its box is in the same px from #main's right/bottom edges as the rest.
+    detailFloat: !!raw.detailFloat,
+    detailRect: boxOf(raw.detailRect) || { w: null, h: null, right: null, bottom: null },
     termRect: boxOf(raw.termRect) || { w: null, h: null, right: null, bottom: null },
     // The session's view the reader last had up: its terminal (cli) or its
     // conversation page (html). route() writes it on every in-session page
@@ -28889,44 +28900,83 @@ function releaseSessDetail() {
   syncDetailPanel();
 }
 
+/* Whether the details panel is a window (claunch-arhf5.2), read from the
+   layout of the session the rail describes. Its own switch: the panes'
+   floating mode neither opens nor closes this one, and this one leaves the
+   panes where they are. */
+function detailFloatOn(name) {
+  if (!name) return false;
+  return !!sessLayoutFor(name).detailFloat;
+}
+
 function syncDetailPanel() {
   const view = $("sess-view");
   const split = $("detail-split");
   const narrow = MOBILE_MQ.matches;
   const guest = typeof detailGuest === "function" ? detailGuest() : null;
+  const chip = $("term-detailfloat");
   if (guest) {
     // Borrowed by a page column: it is that column's content, so neither
-    // docked nor hidden, and the rail's drag bar has nothing to resize.
+    // docked nor hidden, and the rail's drag bar has nothing to resize. A
+    // window would take the node away from the page that borrowed it, so the
+    // panel's own toggle waits until the borrow ends.
     if (view.parentNode !== guest.slot) guest.slot.appendChild(view);
-    view.classList.remove("docked", "hidden");
+    view.classList.remove("docked", "hidden", "float-body");
     split.classList.add("hidden");
+    closeDetailWindow();
     if (!narrow && detailWasUp) refitSoon(60);
     detailWasUp = false;
+    document.body.classList.remove("detail-float");
+    if (chip) { chip.setAttribute("aria-pressed", "false"); chip.disabled = true; }
     return;
   }
-  const host = narrow ? $("main") : $("layout");
-  if (view.parentNode !== host) {
-    // Last in #layout is the mobile bottom bar (display:none up here), so the
-    // rail goes before it: #main keeps the middle, this takes the right edge.
-    if (narrow) host.appendChild(view);
-    else host.insertBefore(view, $("mobile-bottom"));
-    // The resize handle goes with it, as the pair's left half — the same
-    // reason it is declared beside the rail in the markup: the two nodes
-    // must never be split across homes, or one docks while the other page.
-    host.insertBefore(split, view);
-  }
-  view.classList.toggle("docked", !narrow);
+  // Its own toggle (claunch-arhf5.2), read from the layout of the session the
+  // rail describes. The panes' floating mode is a different switch entirely:
+  // it neither opens nor closes this window.
+  const floatDetail = !narrow && detailFloatOn(sessName);
+  document.body.classList.toggle("detail-float", floatDetail);
   const up = !!sessName && (!narrow || currentPage === "session");
-  view.classList.toggle("hidden", !up);
-  // The handle is the docked rail's, so it is only up while the rail is the
-  // right column: a phone never shows it even when the detail page does.
-  split.classList.toggle("hidden", !(up && !narrow));
+  if (floatDetail && up) {
+    // The window is the panel: no rail, no drag bar, and the terminal gets the
+    // width back (the refit below is what hands it over).
+    split.classList.add("hidden");
+    paintFloatTop();
+    openDetailWindow(sessName);
+    view.classList.remove("hidden");
+  } else {
+    closeDetailWindow();
+    const host = narrow ? $("main") : $("layout");
+    if (view.parentNode !== host) {
+      // Last in #layout is the mobile bottom bar (display:none up here), so the
+      // rail goes before it: #main keeps the middle, this takes the right edge.
+      if (narrow) host.appendChild(view);
+      else host.insertBefore(view, $("mobile-bottom"));
+      // The resize handle goes with it, as the pair's left half — the same
+      // reason it is declared beside the rail in the markup: the two nodes
+      // must never be split across homes, or one docks while the other page.
+      host.insertBefore(split, view);
+    }
+    view.classList.toggle("docked", !narrow);
+    view.classList.toggle("hidden", !up);
+    // The handle is the docked rail's, so it is only up while the rail is the
+    // right column: a phone never shows it even when the detail page does.
+    split.classList.toggle("hidden", !(up && !narrow));
+  }
+  if (chip) {
+    chip.setAttribute("aria-pressed", String(floatDetail));
+    chip.disabled = false;
+    chip.title = floatDetail
+      ? "put the details back in the rail"
+      : "float this session's details as a window over the terminal — its own toggle, apart from the panels";
+  }
   // Docking and undocking take width off #main and give it back, and no
   // resize event announces that — a sibling changing width is not a viewport
   // change. Without this the terminal keeps the columns it had and the
-  // session wraps its output against a width that is no longer there.
-  if (!narrow && up !== detailWasUp) refitSoon(60);
-  detailWasUp = up;
+  // session wraps its output against a width that is no longer there. The
+  // window takes the rail's width too, so it is part of the same question.
+  const squeezes = !narrow && up && !floatDetail;
+  if (squeezes !== detailWasUp) refitSoon(60);
+  detailWasUp = squeezes;
 }
 
 /* Whether the panes are up, and how: docked (one pane sharing the terminal's
@@ -30821,7 +30871,21 @@ $("term-split").addEventListener("pointercancel", endSplitDrag);
    from, so a fresh pane opens above it and the two below stay reachable
    from their heads. */
 let floatZ = 10;               // last z handed out; higher is nearer the reader
-const floatWins = new Map();   // window key ("session" | pane kind) -> its host
+const floatWins = new Map();   // window key ("session" | "detail" | pane kind) -> its host
+
+/* Whether a window may be moved here at all: the panes' floating mode, or the
+   details panel's own one (claunch-arhf5.2). Either way the reader is looking
+   at a window, so pressing its head drags it. */
+function floatCanvasOn() {
+  return document.body.classList.contains("split-float")
+    || document.body.classList.contains("detail-float");
+}
+
+/* Whose layout a window's box belongs to: the details panel describes the
+   session the rail points at, the other windows the one on screen. */
+function floatWinOwner(host) {
+  return host && host.dataset && host.dataset.kind === DETAIL_WIN ? sessName : currentName;
+}
 
 function clampFloat(v, lo, hi) {
   return Math.min(hi, Math.max(lo, Math.round(v)));
@@ -30973,12 +31037,53 @@ function closeSessionWindow() {
   refitSoon(60);
 }
 
+/* The details panel as a window (claunch-arhf5.2): the same node, moved out of
+   the rail and into #detail-win, so the panel is never mounted twice and its
+   scroll position and open folds survive the crossing. Its toggle is the
+   header's ⇗ float and it is apart from the panes' mode: the panel can float
+   while every pane stays docked, and the other way round. */
+function openDetailWindow(name) {
+  const win = $("detail-win");
+  const view = $("sess-view");
+  const body = $("detail-win-body");
+  if (!win || !view || !body) return;
+  const box = winBox(name, DETAIL_WIN);
+  if (win.classList.contains("hidden")) {
+    if (view.parentNode !== body) body.appendChild(view);
+    win.classList.remove("hidden");
+    floatWins.set(DETAIL_WIN, win);
+    raiseFloatWin(win);
+    // The box it opened in is written once, for the same reason the session's
+    // is (openSessionWindow): the next reconcile would measure the panel
+    // inside the window and fall back to a default, moving it under the
+    // reader. A box already remembered is kept as it is.
+    const lay = name ? sessLayoutFor(name) : null;
+    if (!lay || lay.detailRect.w == null) writeWinBox(win, box);
+    refitSoon(60);
+  }
+  paintWinBox(win, box);
+  view.classList.remove("docked");
+  view.classList.add("float-body");
+}
+
+function closeDetailWindow() {
+  const win = $("detail-win");
+  if (!win || win.classList.contains("hidden")) return;
+  win.classList.add("hidden");
+  floatWins.delete(DETAIL_WIN);
+  const view = $("sess-view");
+  if (view) view.classList.remove("float-body");
+  refitSoon(60);
+}
+
 function winBox(name, key) {
   const main = $("main").getBoundingClientRect();
   const lay = name ? sessLayoutFor(name) : null;
   const saved = key === SESSION_WIN
     ? (lay && lay.termRect) || {}
-    : ((lay && lay.floats && lay.floats[key]) || {});
+    : key === DETAIL_WIN
+      ? (lay && lay.detailRect) || {}
+      : ((lay && lay.floats && lay.floats[key]) || {});
   // The canvas top: no window may stand above it, or it would cover the
   // session's head — the buttons that open and close these windows.
   const top = floatCanvasTop(main);
@@ -30986,7 +31091,21 @@ function winBox(name, key) {
   const maxH = Math.max(FLOAT_MIN_H, Math.round(main.height - top - FLOAT_EDGE));
   const floor = floatFloor(main);
   let defW, defH, defRight, defBottom;
-  if (key === SESSION_WIN) {
+  if (key === DETAIL_WIN) {
+    // The rail the reader already knows: the window opens at the width the
+    // panel had as a column, on the terminal's right edge, tall enough to
+    // read a card without covering the canvas. Measured while the panel is
+    // still docked; afterwards the opening box is remembered (openDetailWindow)
+    // so a later reconcile cannot re-measure something else.
+    const view = $("sess-view");
+    const vr = view && view.parentNode === $("layout")
+      && typeof view.getBoundingClientRect === "function"
+      ? view.getBoundingClientRect() : null;
+    defW = vr && vr.width > 0 ? vr.width : 360;
+    defH = Math.min(maxH, Math.round(main.height * 0.7));
+    defRight = FLOAT_EDGE;
+    defBottom = floor;
+  } else if (key === SESSION_WIN) {
     // The session keeps the box the docked column gave it: the reader finds
     // the terminal where it was, now with a frame around it. Read from the
     // terminal itself while it is still in the column; after that the head
@@ -31050,9 +31169,11 @@ function paintWinBox(host, box) {
    The canvas top is repainted here too: it is measured from the session's
    head, and a resize moves that even when the layout did not change. */
 function clampFloatWins() {
-  if (!document.body.classList.contains("split-float")) return;
+  if (!floatCanvasOn()) return;
   paintFloatTop();
-  for (const [key, host] of floatWins) paintWinBox(host, winBox(currentName, key));
+  for (const [key, host] of floatWins) {
+    paintWinBox(host, winBox(floatWinOwner(host), key));
+  }
 }
 
 /* The session head grows and shrinks on its own — a title arriving, a timer
@@ -31061,8 +31182,8 @@ function clampFloatWins() {
    to. Only a real change costs a repaint. */
 if (typeof ResizeObserver === "function" && $("term-header")) {
   new ResizeObserver(() => {
-    if (!document.body.classList.contains("split-float") || !paintFloatTop()) return;
-    for (const [key, host] of floatWins) paintWinBox(host, winBox(currentName, key));
+    if (!floatCanvasOn() || !paintFloatTop()) return;
+    for (const [key, host] of floatWins) paintWinBox(host, winBox(floatWinOwner(host), key));
   }).observe($("term-header"));
 }
 
@@ -31094,12 +31215,18 @@ if (typeof ResizeObserver === "function" && $("terminal")) {
    pointer events into. A pane window keeps its box under its kind; the
    session window keeps its own. */
 function writeWinBox(host, box) {
-  const name = currentName;
+  const name = floatWinOwner(host);
   if (!name || !host) return;
   const key = host.dataset.kind;
   if (key === SESSION_WIN) {
     setSessLayout(name, {
       termRect: { w: box.w, h: box.h, right: box.right, bottom: box.bottom },
+    });
+    return;
+  }
+  if (key === DETAIL_WIN) {
+    setSessLayout(name, {
+      detailRect: { w: box.w, h: box.h, right: box.right, bottom: box.bottom },
     });
     return;
   }
@@ -31196,14 +31323,17 @@ $("main").addEventListener("pointerdown", (e) => {
   if (!host) return;
   // The window under the hand comes to the front, whichever one it is.
   raiseFloatWin(host);
-  if (!currentName || !document.body.classList.contains("split-float")) return;
+  // The panes' floating mode moves their windows; the details panel's own
+  // toggle (claunch-arhf5.2) moves its one. Either makes a window draggable.
+  const owner = floatWinOwner(host);
+  if (!owner || !floatCanvasOn()) return;
   const mode = floatDragMode(e);
   if (!mode) return;
   e.preventDefault();   // a drag must not start selecting the window's text
   if (typeof host.setPointerCapture === "function") host.setPointerCapture(e.pointerId);
   host.classList.add("float-dragging");
   floatDrag = { host, mode, id: e.pointerId, x: e.clientX, y: e.clientY,
-                box: winBox(currentName, host.dataset.kind), live: null };
+                box: winBox(owner, host.dataset.kind), live: null };
 });
 $("main").addEventListener("pointermove", (e) => {
   if (!floatDrag || e.pointerId !== floatDrag.id) return;
@@ -31276,6 +31406,31 @@ if ($("term-session-dock")) {
     setSessLayout(currentName, { float: false, floatPanes: [],
       split: !!pane, pane: pane || lay.pane, max: false });
   });
+}
+
+/* ⇗ float and the window's own `dock`: the details panel's floating toggle
+   (claunch-arhf5.2). It writes the session's layout and lets
+   syncDetailPanel draw the answer. The panes' floating mode is not part of
+   it — pressing this closes no pane window, and a pane's float leaves the
+   panel where it is. The panel is the window, so turning the toggle on while
+   the panel is closed opens the panel first; turning it off leaves the panel
+   up, back in the rail. */
+function setDetailFloat(on) {
+  const name = sessName || currentName;
+  if (!name) return;
+  setSessLayout(name, { detailFloat: !!on });
+  if (on && !sessName) { openDetail(name); return; }
+  syncDetailPanel();
+}
+if ($("term-detailfloat")) {
+  $("term-detailfloat").addEventListener("click", () => {
+    const name = sessName || currentName;
+    if (!name) return;
+    setDetailFloat(!sessLayoutFor(name).detailFloat);
+  });
+}
+if ($("detail-win-dock")) {
+  $("detail-win-dock").addEventListener("click", () => setDetailFloat(false));
 }
 
 /* ------------------------------------------------------------------ */

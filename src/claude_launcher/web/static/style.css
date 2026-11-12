@@ -4468,6 +4468,20 @@ body.split-float #term-wf {
   z-index: 0;
   height: min(var(--float-h, 380px), calc(100% - var(--float-top, 0px) - 24px));
 }
+/* The details panel as a window (claunch-arhf5.2): a child of #main like the
+   session's, so it floats over the terminal whatever the panes are doing —
+   the panel's toggle is its own. --float-top is the session head's bottom, so
+   the head above it stays pressable. */
+#detail-win {
+  z-index: 4;
+  height: min(var(--float-h, 380px), calc(100% - var(--float-top, 0px) - 24px));
+}
+/* The panel keeps its own scroll inside the window, and drops the rail's
+   column skin: the window owns the border and the background there. */
+#sess-view.float-body {
+  padding: 0 16px 14px; overflow-y: auto; overscroll-behavior: contain;
+  background: transparent; border-left: 0; width: auto; flex: 1 1 auto;
+}
 .float-win-head {
   flex: none; display: flex; align-items: center; gap: 8px;
   padding: 3px 6px 2px 10px; border-bottom: 1px solid #21262d;

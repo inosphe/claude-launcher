@@ -74,7 +74,10 @@ ids.layout.appendChild(ids["mobile-bottom"]);
 ids.main.appendChild(ids["detail-split"]);
 ids.main.appendChild(ids["sess-view"]);
 const $ = (id) => ids[id] || (ids[id] = node(id));
-const document = { querySelectorAll: () => [] };
+// The page's <body> wears the mode classes the details panel turns on and
+// off (detail-float, claunch-arhf5.2); the stub keeps the same surface the
+// real node has for that.
+const document = { querySelectorAll: () => [], body: node("body") };
 
 let narrow = false;
 const MOBILE_MQ = { get matches() { return narrow; } };
@@ -96,6 +99,14 @@ let currentPage = "terminal", currentName = "coder2";
 let sessName = null, sessPollTimer = null, sessStartBox = null, sessSendBox = null;
 let sessRunFold = null, sessRunStops = 0;
 function stopSessRun() { sessRunStops++; }
+// The panel's own floating window (claunch-arhf5.2) is floatpane_check's and
+// detailfloat_browser.cjs's subject; here it only has to answer whether the
+// panel is a window, which syncDetailPanel reads back to decide where the
+// node goes.
+let floatDetailOn = false;
+function detailFloatOn() { return floatDetailOn; }
+function openDetailWindow() { floatDetailOn = true; }
+function closeDetailWindow() { floatDetailOn = false; }
 // The role panels' own state and poll: their content is rolepanel_check's,
 // but dropping/repointing the panel has to take them down with it, so the
 // hooks have to exist here too.

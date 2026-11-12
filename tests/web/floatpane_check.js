@@ -865,6 +865,32 @@ check("...remembered per session and per pane kind",
 check("...and read back from the session's layout",
       /const rawScales = raw\.scales && typeof raw\.scales === "object"/.test(app)
       && /scales\[kind\] = n;/.test(app));
+// The details panel's own window (claunch-arhf5.2). It is not one of the
+// panes and not the session: the panel is the reader's reference column, so
+// it has a toggle of its own and the panes' mode neither opens nor closes it.
+// detailfloat_browser.cjs measures the behaviour; these hold the wiring.
+check("the session head carries the details panel's own float toggle",
+      /id="term-detailfloat"/.test(html) && /id="term-details"/.test(html)
+      && html.indexOf('id="term-detailfloat"') > html.indexOf('id="term-details"'));
+check("...and the markup carries its window, a child of #main like the session's",
+      /id="detail-win" class="float-win hidden" data-kind="detail"/.test(html)
+      && /id="detail-win-body"/.test(html) && /id="detail-win-dock"/.test(html));
+check("the toggle is its own switch, read from the session's layout",
+      /function detailFloatOn\(name\) \{[\s\S]{0,160}sessLayoutFor\(name\)\.detailFloat/.test(app)
+      && /const floatDetail = !narrow && detailFloatOn\(sessName\);/.test(app));
+check("...writing nothing but that flag",
+      /setSessLayout\(name, \{ detailFloat: !!on \}\);/.test(app));
+check("the panel moves into the window instead of being mounted twice",
+      /function openDetailWindow\(name\) \{[\s\S]{0,700}body\.appendChild\(view\)/.test(app)
+      && /function closeDetailWindow\(\) \{[\s\S]{0,300}floatWins\.delete\(DETAIL_WIN\)/.test(app));
+check("the window keeps a box of its own, read and written the way the panes' are",
+      /key === DETAIL_WIN[\s\S]{0,120}lay\.detailRect/.test(app)
+      && /if \(key === DETAIL_WIN\) \{[\s\S]{0,160}detailRect: \{ w: box\.w/.test(app));
+check("a borrowed panel is left with the page that borrowed it",
+      /if \(guest\) \{[\s\S]{0,900}closeDetailWindow\(\);/.test(app)
+      && /chip\.disabled = true;/.test(app));
+check("the window is cut to the canvas like the session's",
+      /#detail-win \{[\s\S]{0,200}--float-top/.test(css));
 check("the session's window is not one of the frames the control rides on",
       (app.match(/scale: sessLayoutFor\(/g) || []).length === 1
       && !/SplitFrame.*term-session|term-session.*SplitFrame/.test(app));

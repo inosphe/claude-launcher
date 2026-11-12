@@ -158,7 +158,10 @@ const header = html.slice(html.indexOf('<div id="term-header"'), html.indexOf(' 
     // sub procedure button (`term-subprocbtn`, claunch-8t5r0.3) then shipped
     // without a place in MINIMIZE_ORDER itself, so it never iconified or
     // left for the menu; it sits after `term-planbtn`, as in the header
-    // (claunch-jc99t.1).
+    // (claunch-jc99t.1). The details panel's own float toggle
+    // (`term-detailfloat`, claunch-arhf5.2) sits just before `term-details`,
+    // which it belongs beside: it gives up the row one step earlier than the
+    // `details` chip, which never leaves its lane.
     // Every width must be one position on it: the controls that are glyphs
     // or in the menu are a prefix of it (controls that never iconify, their
     // glyph being no narrower than their label, left out), and the controls
@@ -169,7 +172,7 @@ const header = html.slice(html.indexOf('<div id="term-header"'), html.indexOf(' 
       "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-conn",
       "term-zoom", "term-view", "term-life",
       "term-chartbtn", "term-categorybtn", "term-wrapupbtn", "term-planbtn", "term-chatbtn", "term-subprocbtn", "term-clibtn", "term-vmbtn", "term-splitbtn", "term-simsbtn",
-      "term-qabtn", "term-threadsbtn", "term-brief", "term-details",
+      "term-qabtn", "term-threadsbtn", "term-brief", "term-detailfloat", "term-details",
       "term-reminder", "term-hold", "term-link", "term-scroll", "term-size",
       "term-tps", "term-note", "term-handle", "term-status",
     ];

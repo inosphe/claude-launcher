@@ -31,7 +31,7 @@
     "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-conn",
     "term-zoom", "term-view", "term-life",
     "term-chartbtn", "term-categorybtn", "term-wrapupbtn", "term-planbtn", "term-chatbtn", "term-subprocbtn", "term-clibtn", "term-vmbtn", "term-splitbtn", "term-simsbtn",
-    "term-qabtn", "term-threadsbtn", "term-brief", "term-details",
+    "term-qabtn", "term-threadsbtn", "term-brief", "term-detailfloat", "term-details",
     "term-reminder", "term-hold", "term-link", "term-scroll", "term-size",
     "term-tps", "term-note", "term-handle", "term-status", "term-defupdate",
   ];
@@ -52,7 +52,7 @@
     "term-handle": "@", "term-tps": "↯", "term-timer": "◷",
     "term-note": "note",
     "term-timer-skip": "⏭", "term-hold": "⇥", "term-link": "↻", "term-conn": "⇄",
-    "term-scroll": "↥", "term-resume": "▶", "term-brief": "▤",
+    "term-scroll": "↥", "term-resume": "▶", "term-brief": "▤", "term-detailfloat": "⇗",
     "term-observer": "◉", "term-webdebug": "⧉", "term-blockbar": "☰", "term-rebrief": "↻",
     "term-fork": "⑂", "term-merge": "↩", "term-idle-hold": "☾", "term-pause": "Ⅱ",
     "term-kill": "×", "term-archive": "▣", "term-splitbtn": "⬒", "term-simsbtn": "◬",
