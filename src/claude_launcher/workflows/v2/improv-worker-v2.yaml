@@ -6668,9 +6668,20 @@ procedures:
                     then:
                       return: ok
                       value: {reason: "사람이 retry를 골랐고 재측정에서 착지 요청을 받을 세션이 생겼다 — 이 회차를 끝내지 않고 평소 착지 절차를 잇는다", decision: retry, self_merge: false, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
-                  - else:
+                  # exit 1(세 번 다 「받을 세션 없음」)과 그 밖의 exit(판정
+                  # 불가)은 다른 사실이다. 후자는 「받을 세션이 없다」가 아니라
+                  # 「이번 회차에는 재지 못했다」이고, 둘을 한 사유로 적으면
+                  # 대상이 있는데도 없는 것처럼 읽힌다 — 이 모듈의 헤더가
+                  # 이미 못박은 구분(could not tell is not nobody)이고,
+                  # claunch-sp0ut.1이 재측정 갈래를 만들며 남긴 규칙이기도
+                  # 하다. 사람이 고칠 곳을 가리키려면 사유가 갈려 있어야 한다.
+                  - if: "$result['landing-target-retry-now-probe'].outcome == 'timeout'"
+                    then:
                       return: blocked
                       value: {reason: "사람이 retry를 골랐지만 재측정 세 번에서도 착지 요청을 받을 세션이 서지 않았다 — 다음 회차나 사람이 착지 경로를 다시 정한다", decision: retry, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
+                  - else:
+                      return: blocked
+                      value: {reason: "사람이 retry를 골랐지만 착지 대상을 재지 못했다(판정 불가) — 받을 세션이 없다는 뜻이 아니므로 데몬·명부를 확인한 뒤 사람이 착지 경로를 정한다", decision: retry, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
         catch:
           # 선택지가 문제에 맞지 않는다는 답(reframe). 다시 물을 선택지가 이
           # 프로시저에 없으므로 사람이 경로를 정하겠다는 뜻으로 읽고

@@ -354,14 +354,24 @@ def test_only_a_zero_among_the_retries_keeps_the_round():
     """One ``0`` ends the gate with ``ok`` and land carries on to ``submit``;
     three misses end it as ``blocked`` with a sentence, so the round is not
     left without a reason and the question is not re-opened (the loop
-    ``rework`` was banned for)."""
+    ``rework`` was banned for).
+
+    The two misses are not the same fact and do not share a sentence: exit 1
+    on all three probes is 「no receiver」, while any other exit is
+    「could not measure」 -- the distinction this module's header already pins
+    ("could not tell" is not "nobody") and the one claunch-sp0ut.1 set when it
+    built the pre-question re-measurement."""
     route = _retry_case()[1]
-    [hit, miss] = route["cond"]
+    [hit, missed, blind] = route["cond"]
     assert hit["if"] == "$result['landing-target-retry-now-probe'].outcome == 'ok'", hit
     assert hit["then"]["return"] == "ok", hit
-    assert "if" not in miss, miss
-    assert miss["else"]["return"] == "blocked", miss
-    assert "재측정" in miss["else"]["value"]["reason"], miss
+    assert missed["if"] == "$result['landing-target-retry-now-probe'].outcome == 'timeout'", missed
+    assert missed["then"]["return"] == "blocked", missed
+    assert "착지 요청을 받을 세션이 서지 않았다" in missed["then"]["value"]["reason"], missed
+    assert "if" not in blind, blind
+    assert blind["else"]["return"] == "blocked", blind
+    reason = blind["else"]["value"]["reason"]
+    assert "재지 못했다" in reason and "받을 세션이 없다는 뜻이 아니" in reason, blind
 
 
 def test_only_merge_by_agent_arms_the_self_landing():
@@ -448,15 +458,21 @@ def test_a_zero_on_retry_keeps_the_round_and_does_not_arm_the_merge(
 def test_a_retry_that_never_sees_a_target_ends_the_round_blocked(
         tmp_path, monkeypatch):
     """``timeout`` (three 1s) and ``undecidable`` (three 2s) both end the gate
-    as ``blocked`` with a sentence -- the round ends, and no second question
-    is opened."""
-    for code in (1, 2):
+    as ``blocked`` -- the round ends, and no second question is opened.
+
+    The sentences differ, and the test holds each to its own fact: a ``1`` on
+    every probe is 「no receiver」, a ``2`` is 「could not measure」."""
+    expected = {
+        1: "착지 요청을 받을 세션이 서지 않았다",
+        2: "재지 못했다",
+    }
+    for code, needle in expected.items():
         where = tmp_path / str(code)
         where.mkdir()
         state = _retry_drive(where, monkeypatch, code)
         assert state["status"] == "failed", (code, state)
         assert state["outcome"] == "blocked", (code, state)
-        assert "재측정" in state["value"]["reason"], (code, state["value"])
+        assert needle in state["value"]["reason"], (code, state["value"])
 
 
 def _land_no_target() -> dict:
