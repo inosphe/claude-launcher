@@ -522,3 +522,69 @@ def test_the_policy_voice_is_no_member_when_nobody_wears_the_name(home):
         external=True, type="fyi",
     )
     assert result["from"] == "policy"
+
+
+# --------------------------------------------------------------------------- #
+# axis 5: 스풀 재생 — a send queued while the daemon was down keeps its namespace
+# --------------------------------------------------------------------------- #
+def _spool_apply(tmp_path, body: dict, session: str = "sX"):
+    """Queue one mesh-send request on disk and let the drain replay it.
+
+    This is the door that runs LATER: ``daemon_client`` writes the request
+    body verbatim to ``request_spool`` when no daemon answers, and
+    ``spool_drain._apply`` rebuilds the ``send()`` call from that dict. A
+    field the replay forgets is a field the original call had — so a fix
+    that only covers the live route leaves ``--from`` misattributed exactly
+    when the daemon was down (found by the round-2 reviewer,
+    ``CHANGES REQUESTED @ 9164640e``).
+    """
+    import asyncio
+
+    from claude_launcher import request_spool
+    from claude_launcher.daemon import spool_drain
+
+    mm, mesh = _colliding_mesh()
+    rid = request_spool.new_request_id()
+    request_spool.put(
+        session, "POST", "/api/mesh/m/messages", dict(body, **{}), rid,
+    )
+    app = {
+        "mesh": mm, "manager": None,
+        "spool_seen": request_spool.SeenIds(), "spool_inflight": set(),
+    }
+    assert asyncio.run(spool_drain.drain_once(app)) == 1
+    return mesh, mesh.messages[-1]
+
+
+def test_a_spooled_from_handle_replay_keeps_the_handle(home, tmp_path):
+    """축 「스풀 재생 핸들 유지」 — ``--from <handle>`` replayed late is the handle.
+
+    The daemon was down, so the CLI wrote its body to the spool. Replaying
+    it must resolve ``from`` exactly as the live call would have: the token
+    ``sX`` is the WORKER's handle, and the worker is who gets recorded. The
+    pre-fix replay fell to the session-first rule and recorded the reviewer
+    — the same defect, arriving through the door that runs after the caller
+    has moved on.
+    """
+    mesh, message = _spool_apply(tmp_path, {
+        "from": "sX", "to": "peer", "body": "replayed from my handle",
+        "sender_is_handle": True,
+    })
+    assert message["from"] == "sX"
+    assert mesh.members[message["from"]].session == "s-worker"
+
+
+def test_a_spooled_default_send_replays_as_the_session(home, tmp_path):
+    """The other half of the axis: no flag means the SESSION reading.
+
+    ``$CLAUNCH_SESSION`` is a session name, so a spooled default send must
+    still land on the reviewer. Writing the flag unconditionally would turn
+    every replay into a handle lookup and re-break the default path — this
+    test is what makes the first one meaningful rather than satisfied by a
+    blanket ``sender_is_handle=True``.
+    """
+    mesh, message = _spool_apply(tmp_path, {
+        "from": "sX", "to": "peer", "body": "replayed default spelling",
+    })
+    assert message["from"] == "sX-rev"
+    assert mesh.members[message["from"]].session == "sX"
