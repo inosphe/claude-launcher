@@ -90,7 +90,7 @@ winW = 1400;
 check("renderWfInto skips its rebuild while this pane's bar is held",
       /if \(wfColDragHost === ui\.host\) return;/.test(src));
 check("the drag release replays the data the skipped poll(s) held",
-      /onUp = \(\) => \{[\s\S]{0,600}renderSplit\(splitLastData\)[\s\S]{0,200}renderWf\(wfLastData\)/.test(src));
+      /onUp = \(\) => \{[\s\S]{0,700}run\.lastData[\s\S]{0,120}renderSplit\(run, run\.lastData\)[\s\S]{0,200}renderWf\(wfLastData\)/.test(src));
 check("release writes the width down under a host-scoped key",
       /onUp = \(\) => \{[\s\S]{0,400}localStorage\.setItem\(wfDiaWKey\(host\)/.test(src));
 check("double-click resets and forgets the stored width",

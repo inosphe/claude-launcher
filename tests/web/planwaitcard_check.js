@@ -59,6 +59,13 @@ function world(opts) {
       if (o.layoutThrows) throw new Error("storage off");
       layout.push([name, patch]);
     },
+    // The plan card opens its pane through the shared "show this pane"
+    // write (the same one the QA and wrap-up cards use), with the same
+    // storage-off behaviour setSessLayout has.
+    showPaneChoice: (name, pane) => {
+      if (o.layoutThrows) throw new Error("storage off");
+      layout.push([name, { split: true, pane }]);
+    },
     sessCflowRun: () => null,
     sessCflowGated: () => false,
     sessionLineOnPage: () => true,

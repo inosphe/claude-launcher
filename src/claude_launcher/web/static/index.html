@@ -872,6 +872,23 @@
          under #log-view, which takes the terminal's share. -->
     <div id="term-split" class="hidden"></div>
     <div id="term-wf" class="hidden"></div>
+    <!-- Floating mode's session window (claunch-arhf5). While any pane
+         floats, every panel is a window on the same canvas — this one holds
+         the terminal itself, and the input line stays below the canvas.
+         app.js moves #terminal into the body while the mode is on and back
+         into the column when it is off; the head drags the window, the
+         corner sizes it, and `dock` ends the mode. -->
+    <div id="term-session" class="float-win hidden" data-kind="session">
+      <div class="float-win-head">
+        <span class="split-frame-title">session</span>
+        <div class="split-frame-ctl">
+          <button id="term-session-dock" class="split-frame-btn" type="button"
+                  title="put the session back in the column and leave floating mode">⤡ dock</button>
+        </div>
+      </div>
+      <div id="term-session-body" class="float-win-body"></div>
+      <div class="split-frame-grip"></div>
+    </div>
     <!-- The composer: the preset strip, the prompter row and the input bar
          as one focus region. Focus moving between them is internal, so the
          field's expanded state follows the group rather than each element

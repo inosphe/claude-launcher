@@ -169,7 +169,7 @@ function frameModule() {
     renderSplit() {}, renderCflow2Into() {},
     visiblePoll: (f) => f, setInterval: () => 1, clearInterval: () => {},
     threadsReadKey: () => "k",
-    sessLayoutFor: () => ({max: false}),
+    sessLayoutFor: () => ({max: false, float: false, floatPanes: [], floats: {}}),
     setSessLayout: (name, patch) => layouts.push([name, {...patch}]),
     refreshQaRail() {}, refreshThreadsRail() {},
     globalThis: {
@@ -181,13 +181,26 @@ function frameModule() {
   };
   vm.createContext(ctx);
   vm.runInContext(`
-    let splitFor = null, splitKind = null, splitCwd = null, splitScope = null;
-    let splitPollTimer = null, splitSelectedStep = null, splitLastData = null;
-    let splitDurable = null, splitGen = 0, splitBody = null;
+    const splitPanes = new Map();
+    let splitGen = 0;
+    function ensureFloatWin(kind) {
+      const host = new N("div");
+      host.className = "float-win";
+      host.dataset.kind = kind;
+      return host;
+    }
+    function dropFloatWin() {}
     ${fn("isTalkPane")}
     ${constant("SPLIT_PANES")}
+    ${fn("paneFor")}
+    ${fn("paneKinds")}
+    ${fn("enterFloatMode")}
+    ${fn("leaveFloatMode")}
+    ${fn("closePaneForLayout")}
     ${fn("mountSplitFrame")}
     ${fn("openSplit")}
+    ${fn("setPaneMode")}
+    ${fn("closeSplitKind")}
     ${fn("closeSplit")}
     ${fn("refreshSplit")}
     this.openSplit = openSplit;

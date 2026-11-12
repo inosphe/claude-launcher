@@ -83,8 +83,6 @@ function el(tag, cls, text) {
    then do to the network. currentPage/currentName live here too, mutable, so
    a scenario can walk between pages the way the router does. */
 const prelude = `
-let splitFor = null;
-let splitKind = null;
 let currentPage = "terminal";
 let currentName = "s15";
 // The transcript page's state (sessionLineOnPage reads it): which session's
@@ -92,8 +90,28 @@ let currentName = "s15";
 let transcriptName = null;
 let transcriptMachine = null;
 function applySplitRatio(r) { calls.ratios.push(r); }
-function openSplit(name, kind) { splitFor = name; splitKind = kind; calls.opened.push(name); calls.kinds.push(kind); }
-function closeSplit() { splitFor = null; splitKind = null; calls.closed++; }
+// The split section's pane records, stubbed to the parts syncSplitPane asks
+// about: which kinds are mounted, on which session, in the column or a
+// window. openSplit/closeSplitKind are where the section's effects land.
+const splitPanes = new Map();
+function paneFor(kind) { return splitPanes.get(kind) || null; }
+function paneKinds() { return [...splitPanes.keys()]; }
+function openSplit(name, kind, opts = {}) {
+  const rec = { kind, name, win: !!opts.win, host: {}, frame: null };
+  splitPanes.set(kind, rec);
+  calls.opened.push(name); calls.kinds.push(kind);
+  return rec;
+}
+function closeSplitKind(kind) { if (splitPanes.delete(kind)) calls.closed++; }
+function closeSplit() { for (const k of paneKinds()) closeSplitKind(k); }
+function floatFromDocked(kind) { calls.adopted.push(kind); const r = paneFor(kind); if (r) r.win = true; return true; }
+function dockFromFloat(kind) { calls.docked.push(kind); const r = paneFor(kind); if (r) r.win = false; return true; }
+function ensureFloatWin() { return {}; }
+function dropFloatWin() {}
+function paintWinBox() {}
+function winBox() { return {}; }
+function openSessionWindow() { calls.session.win = true; }
+function closeSessionWindow() { calls.session.win = false; }
 // Which sessions are operator v2's (app.js isOperatorSession; that predicate
 // itself is exercised in sessionresources_check). This file only needs what
 // syncSplitPane asks of it.
@@ -113,7 +131,7 @@ const expose = `
 Object.assign(exports, {
   clampSplitRatio, sessLayoutFor, setSessLayout, syncSplitPane, sessRailTabs,
   SPLIT_DEFAULT, SPLIT_MIN, SPLIT_MAX,
-  splitFor: () => splitFor,
+  paneKinds: () => paneKinds(),
   setPage: (p) => { currentPage = p; },
   setName: (n) => { currentName = n; },
   setOperator: (n, on) => { if (on) operatorSessions.add(n); else operatorSessions.delete(n); },
@@ -131,7 +149,8 @@ function build(o = {}) {
   const nodes = {};
   for (const id of ["main", "term-split", "term-wf", "term-splitbtn", "term-simsbtn", "term-categorybtn", "term-chartbtn", "term-rebrief", "term-qabtn", "term-threadsbtn", "term-clibtn", "term-vmbtn", "term-wrapupbtn", "term-planbtn"]) nodes[id] = node(id);
   const body = node("body");
-  const calls = { opened: [], kinds: [], closed: 0, ratios: [], refits: 0, refreshed: 0, seen: [], cleared: [] };
+  const calls = { opened: [], kinds: [], closed: 0, ratios: [], refits: 0, refreshed: 0, seen: [], cleared: [],
+                  adopted: [], docked: [], session: { win: false } };
   const ctx = {};
   new Function(
     "exports", "$", "document", "BASE", "localStorage", "MOBILE_MQ",
@@ -139,6 +158,7 @@ function build(o = {}) {
     prelude +
     sliceTo("const SESSLAYOUT_KEY =", "/* Bind the terminal to a session") +
     sliceLine("let splitWasCanvas") +
+    sliceFn("winShows") + "\n" +
     sliceFn("sessionLineOnPage") + "\n" +
     sliceFn("syncSplitPane") + "\n" + sliceFn("sessRailTabs") +
     expose
@@ -228,7 +248,7 @@ check("the key carries the base path",
   check("...the remembered ratio is applied", w.calls.ratios.includes(0.7),
         w.calls.ratios);
   check("...and the pane is pointed at the session",
-        w.calls.opened.join() === "s15" && w.ctx.splitFor() === "s15");
+        w.calls.opened.join() === "s15" && w.ctx.paneKinds().join() === "run");
   check("...with a refit for the height the terminal lost",
         w.calls.refits === 1, w.calls.refits);
   w.ctx.syncSplitPane();

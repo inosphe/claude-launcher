@@ -166,7 +166,11 @@ const PAGE_POLLS = [
 for (const fn of PAGE_POLLS) {
   const bare = new RegExp(`setInterval\\(\\s*${fn}\\b`);
   check(`${fn} is not polled bare`, !bare.test(src));
-  const wrapped = new RegExp(`setInterval\\(\\s*visiblePoll\\(${fn},`);
+  // refreshSplit takes its pane's kind, so the dashboard's one run poll is
+  // wrapped through a closure (each open window polls itself).
+  const wrapped = fn === "refreshSplit"
+    ? /setInterval\(\s*visiblePoll\(\(\) => refreshSplit\(/
+    : new RegExp(`setInterval\\(\\s*visiblePoll\\(${fn},`);
   check(`${fn} is polled through visiblePoll`, wrapped.test(src));
 }
 
