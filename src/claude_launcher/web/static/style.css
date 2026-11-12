@@ -1485,10 +1485,10 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
   border-radius: 5px; border: 1px solid transparent;
 }
 #session-list .sess-cflow2-defupd-ready {
-  color: #58a6ff; border-color: #1f6feb; background: #0d2a4a;
+  color: #79c0ff; border-color: #1f3a52; background: #10202e;
 }
 #session-list .sess-cflow2-defupd-blocked {
-  color: #d29922; border-color: #9e6a03; background: #2b2100;
+  color: #e3b341; border-color: #6b5313; background: #3a2f0b;
 }
 #session-list :is(a.sess-cflow, a.sess-cflow2) {
   text-decoration: none; cursor: pointer;
