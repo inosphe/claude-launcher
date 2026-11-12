@@ -21,7 +21,14 @@
    5. a plain notice (title and sub, no actions row) folds to its title and
       the toggle;
    6. at 1440px nothing of this applies: the long card keeps the five-line
-      preview fold of claunch-qf41a.1 and the short card is not folded.
+      preview fold of claunch-qf41a.1, the short card is not folded, and a
+      title-only notice with a long title is not folded;
+   7. a title-only notice (no sub, no actions row) whose title does not fit
+      one line folds to the title on one line and the toggle — two rows; the
+      toggle shows the whole title and the age line (claunch-8czp7.8: it was
+      three rows, the title wrapped and the age line under it);
+   8. a title-only notice whose title fits one line is not folded and stays
+      within two rows (the title and the age line).
    Cards are dealt after `booted` (CLAUDE.md, browser harness section): a
    card raised while the page loads goes to the history only. */
 const assert = require("node:assert/strict");
@@ -237,8 +244,49 @@ const SHORT_ASK = {
     m = await measure(P);
     assert.ok(m.text.includes("first line of the sub"), "plain open: the sub is drawn");
 
+    // 7. a title-only notice with a long title folds to two rows.
+    const LONG_TITLE = "session s7149 finished its round and asks for the landing of claunch-8czp7.8";
+    await load(390, 844);
+    await page.evaluate(t => notify(t, "", { sticky: true, key: "titleonly" }), LONG_TITLE);
+    await settle();
+    m = await measure(P);
+    assert.match(m.classes, /\bfold-two-row\b/, `title-only: marked two-row (${m.classes})`);
+    assert.match(m.classes, /\bfolded\b/, `title-only: folded (${m.classes})`);
+    assert.ok(m.titleH <= m.titleLineH * 1.5, `title-only folded: the title is one line (${m.titleH} vs ${m.titleLineH})`);
+    assert.ok(m.titleCut, "title-only folded: the long title is cut");
+    assert.ok(!m.whenShown, "title-only folded: the age line is put away");
+    assert.equal(m.toggle, "▸ more", "title-only folded: the toggle is drawn");
+    assert.ok(m.toggleInside, "title-only folded: the toggle is inside the card");
+    assert.ok(m.height <= m.titleLineH * 1.5 + 30 + 2 * 8 + 4, `title-only folded: two rows tall (${m.height})`);
+    await clickToggle(P);
+    m = await measure(P);
+    assert.ok(!/\bfolded\b/.test(m.classes), "title-only open: not folded");
+    assert.ok(!m.titleCut, "title-only open: the title is not cut");
+    assert.ok(m.text.includes(LONG_TITLE), "title-only open: the whole title is drawn");
+    assert.ok(m.whenShown, "title-only open: the age line is drawn");
+    assert.equal(m.toggle, "▾ less", "title-only open: the toggle reads less");
+    await clickToggle(P);
+    m = await measure(P);
+    assert.match(m.classes, /\bfolded\b/, "title-only: folded again by a second press");
+
+    // 8. a title-only notice that fits one line is left as it is.
+    await load(390, 844);
+    await page.evaluate(() => notify("round landed", "", { sticky: true, key: "titleshort" }));
+    await settle();
+    m = await measure(P);
+    assert.ok(!/\bfolded\b/.test(m.classes), `short title-only: not folded (${m.classes})`);
+    assert.equal(m.toggle, null, "short title-only: no toggle");
+    assert.ok(m.titleH <= m.titleLineH * 1.5, "short title-only: the title is one line");
+    assert.ok(m.whenShown, "short title-only: the age line is drawn");
+    assert.ok(m.height <= m.titleLineH * 1.5 + 30 + 2 * 8 + 4, `short title-only: two rows tall (${m.height})`);
+
     // 6. desktop is untouched.
     await load(1440, 900);
+    await page.evaluate(t => notify(t, "", { sticky: true, key: "titleonly" }), LONG_TITLE);
+    await settle();
+    m = await measure(P);
+    assert.ok(!/\bfolded\b/.test(m.classes), `desktop: a title-only notice is not folded (${m.classes})`);
+    await page.evaluate(() => dismissNotice("titleonly"));
     await page.evaluate(rec => applyRunGate([rec], []), MANY_ASK);
     await settle();
     m = await measure(G);
