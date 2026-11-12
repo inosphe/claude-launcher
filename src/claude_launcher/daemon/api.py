@@ -1271,6 +1271,9 @@ def build_app(
     # can merge this" is answered by the code that decides it rather than by
     # a second reading.
     r.add_get("/api/cflow2/landing-target", h_cflow2_landing_target)
+    # ... and the message channel to that receiver, opened by the daemon
+    # because a worker may not wire itself (claunch-4ec0k).
+    r.add_post("/api/cflow2/landing-target/connect", h_cflow2_landing_target_connect)
     r.add_post("/api/cflow2/collection", h_cflow2_collection)
     r.add_post("/api/cflow2/inputs/check", h_cflow2_inputs_check)
     # Watching another session's cflow run (claunch-ijg51.1): read + subscribe.
@@ -8336,6 +8339,14 @@ async def h_cflow2_landing_target(request: web.Request) -> web.Response:
     the one the ``NOT queued`` -> ``landing-nudge`` path already handles,
     and it is why the push keeps its own routing rather than trusting this.
     """
+    _cwd, _scope, data = await _landing_target_answer(request)
+    return json_response(data)
+
+
+async def _landing_target_answer(request: web.Request) -> Tuple[str, str, dict]:
+    """``(cwd, scope, answer)`` of :func:`h_cflow2_landing_target`, shared
+    with :func:`h_cflow2_landing_target_connect` so the edge that one opens
+    goes to exactly the session this one names."""
     cwd, scope = _cflow2_slot(request)
     relation = (request.query.get("relation") or "").strip()
     if not relation:
@@ -8354,7 +8365,77 @@ async def h_cflow2_landing_target(request: web.Request) -> web.Response:
         _landing_target, request.app["manager"], mesh, cwds, measured, scope, relation
     )
     data["measured"] = measured
+    return cwd, scope, data
+
+
+async def h_cflow2_landing_target_connect(request: web.Request) -> web.Response:
+    """Open the message channel between a run's session and the session its
+    landing request goes to (claunch-4ec0k), then answer as
+    :func:`h_cflow2_landing_target` does plus ``channel``.
+
+    improv-worker-v2's ``landing-channel`` check measured that edge and, when
+    it was missing, stopped the round at a person's gate. It was missing
+    every time a worker's request went somewhere other than its parent --
+    the stacked child of an improv-coordinator-v2 parent demoted to the
+    leader's queue, a child spawned before the spawn wired its receiver, a
+    child whose receiver changed after a reparent -- because the spawn only
+    joins a child to its parent and a worker may not wire itself.
+
+    The edge opened here is not the caller's choice: it is the pair (the
+    run's own session, the ``owner`` the Router just named), in the run's
+    mesh (``state.mesh``), so a session cannot use this to reach anybody
+    else. That is why it is made without an ``actor``, as
+    :func:`.cflow.responders.wire` makes the edge to an ask's routed
+    responder. ``channel`` is ``{connected, opened, mesh, handle,
+    owner_handle, why}``: ``connected`` false says why no edge exists
+    (no receiver, the run names no mesh, a party with no member in it).
+    """
+    cwd, scope, data = await _landing_target_answer(request)
+    data["channel"] = await _open_landing_channel(
+        request.app.get("mesh"), cwd, scope, data.get("owner"))
     return json_response(data)
+
+
+async def _open_landing_channel(mesh_mgr: Any, cwd: str, scope: str,
+                                owner: Optional[str]) -> dict:
+    """The edge :func:`h_cflow2_landing_target_connect` opens. Never raises."""
+    if not owner:
+        return {"connected": False, "opened": False,
+                "why": "no landing receiver was named, so no channel can be opened"}
+    if mesh_mgr is None:
+        return {"connected": False, "opened": False, "why": "this daemon runs no mesh"}
+    session = cflow2_store.session_of(cflow2_store.normalize_scope(scope))
+    mesh_name = await asyncio.to_thread(_run_mesh_name, cwd, scope)
+    if not mesh_name:
+        return {"connected": False, "opened": False,
+                "why": "the run names no mesh, so the channel has nowhere to be"}
+    out: dict = {"connected": False, "opened": False, "mesh": mesh_name}
+    try:
+        mesh = mesh_mgr.get(mesh_name)
+        me = mesh_mgr.member_for_session(mesh, session)
+        them = mesh_mgr.member_for_session(mesh, owner)
+    except MeshError as exc:
+        return {**out, "why": str(exc)}
+    if me is None or them is None:
+        who = session if me is None else owner
+        return {**out, "why": f"{who!r} has no member in mesh {mesh_name!r}"}
+    out.update(handle=me.handle, owner_handle=them.handle)
+    if me.handle == them.handle or mesh.connected(me.handle, them.handle):
+        return {**out, "connected": True}
+    try:
+        await mesh_mgr.set_member_link(mesh_name, me.handle, them.handle, enabled=True)
+    except MeshError as exc:
+        return {**out, "why": str(exc)}
+    return {**out, "connected": True, "opened": True}
+
+
+def _run_mesh_name(cwd: str, scope: str) -> str:
+    """The run's ``state.mesh``, or "" when the run is unreadable or names none."""
+    try:
+        state = cflow2_store.RunStore(cwd, scope).load_state()
+    except Exception:  # noqa: BLE001 - no run: no mesh
+        return ""
+    return str(state.get("mesh") or "").strip()
 
 
 def _measured_checkout(cwd: str, scope: str) -> str:

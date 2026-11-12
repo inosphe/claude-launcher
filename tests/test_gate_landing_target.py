@@ -129,6 +129,47 @@ def test_the_target_line_says_a_stacked_request_was_demoted():
     assert gate.verdict(_target(demoted=demoted)) == gate.TARGET
 
 
+def test_the_target_line_says_whether_the_channel_was_opened():
+    """claunch-4ec0k: ``--connect`` puts the channel on the same line."""
+    opened = _target(channel={"connected": True, "opened": True, "mesh": "claunch",
+                              "handle": "w-h", "owner_handle": "s29"})
+    line = gate._render(opened, gate.TARGET)
+    assert "channel: connected (opened) in mesh 'claunch': w-h <-> s29" in line
+    there = _target(channel={"connected": True, "opened": False, "mesh": "claunch",
+                             "handle": "w-h", "owner_handle": "s29"})
+    assert "connected (already there)" in gate._render(there, gate.TARGET)
+    missing = _target(channel={"connected": False, "opened": False,
+                               "why": "'s29' has no member in mesh 'x'"})
+    assert "channel: missing ('s29' has no member in mesh 'x')" in gate._render(
+        missing, gate.TARGET)
+    assert "channel" not in gate._render(_target(), gate.TARGET)
+
+
+def test_connect_posts_to_the_connect_route(monkeypatch):
+    """The routing question is a GET; opening the channel is a POST on its
+    own route, so an older daemon's 404 names the route that is missing."""
+    from claude_launcher import daemon_client
+
+    calls = []
+
+    class Client:
+        def get(self, path, **kw):
+            calls.append(("GET", path))
+            return _target()
+
+        def post(self, path, body=None, **kw):
+            calls.append(("POST", path))
+            return _target(channel={"connected": True})
+
+    monkeypatch.setattr(daemon_client, "connect", lambda *a, **k: Client())
+    doc, _ = gate.ask("/w", "w@main", connect=True)
+    assert calls == [("POST", f"{gate.CONNECT_PATH}?cwd=%2Fw&scope=w%40main")]
+    assert doc["channel"] == {"connected": True}
+    calls.clear()
+    gate.ask("/w", "w@main")
+    assert calls and calls[0][0] == "GET" and calls[0][1].startswith(gate.PATH + "?")
+
+
 # --------------------------------------------------------------------------- #
 # the wiring: the workflow's command is this gate
 # --------------------------------------------------------------------------- #

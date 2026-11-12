@@ -2019,6 +2019,19 @@ Finding이다.
 wrapup으로)와 `landing-channel-gate`(land의 `landing-channel`이 `no-channel` —
 `integration-request`·`await-landing` 바로 앞; 거절은 `no-channel-declined` → land가
 `blocked`로 끝나고 보드는 `in_review`로 가지 않는다).
+
+착지 채널은 두 시점에 데몬이 연결한다(claunch-4ec0k). (1) 생성: v2 워커 자식은
+`relation`이 `stacked`든 `independent`든 `onboard._join`이 `landing_route.Router`로
+착지 수신자를 계산해 자식과 그 수신자 사이에 메시 링크를 만든다 — stacked는
+`Router.stacked`(병합하는 조상, 없으면 leader로 강등), independent는
+`Router.independent`(leader)다. 수신자가 병합하는 부모면 부모 링크가 이미 있으므로
+새 링크는 생기지 않는다. 수신자가 자식의 메시에 없으면 링크를 만들지 않고 spawn
+응답의 `why`에 그 사유를 적는다. (2) 착지: `landing-channel`은 먼저
+`claunch gate landing-target --connect --json`(`POST /api/cflow2/landing-target/connect`)을
+실행하고, 데몬은 라우팅 판정과 함께 런의 메시에서 워커와 수신자를 연결해
+`channel`(`connected`, `opened`, `mesh`, `why`)로 답한다. 판정 종료 코드는 연결 결과와
+무관하게 라우팅 판정이다. improv-coordinator-v2의 `assign`은 spawn 뒤
+`claunch mesh members`로 `<자식> <-> <수신자>` 쌍을 확인한다.
 `landing-review`·`peer-review`의 ask는 사용자가 아니라 다른 세션에 묻는 것이라
 대상이 아니다. `improv-leader-v2`(claunch-yq80p.6)의 교대 종료 승인도 같은 방식으로
 바꿨다(`wind-down-decision`: `call: ask-user`, choices `[end-shift, keep]`).

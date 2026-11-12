@@ -306,3 +306,101 @@ def test_the_widened_walk_names_the_mesh_it_found_the_leader_in(home, monkeypatc
     from claude_launcher.gates import landing_target as gate
     assert gate.verdict(doc) == gate.TARGET == 0
     assert "found in mesh 'claunch'" in gate._render(doc, gate.TARGET)
+
+
+# --------------------------------------------------------------------------- #
+# POST /api/cflow2/landing-target/connect (claunch-4ec0k)
+# --------------------------------------------------------------------------- #
+class _Member:
+    def __init__(self, handle, session):
+        self.handle, self.session = handle, session
+
+
+class _ChanMesh:
+    def __init__(self, members, edges=()):
+        self.members = {h: _Member(h, s) for h, s in members.items()}
+        self.edges = {frozenset(e) for e in edges}
+
+    def connected(self, a, b):
+        return frozenset((a, b)) in self.edges
+
+
+class _ChanMgr:
+    def __init__(self, mesh):
+        self.mesh = mesh
+        self.links = []
+
+    def get(self, name):
+        return self.mesh
+
+    def member_for_session(self, mesh, session):
+        return next((m for m in mesh.members.values() if m.session == session), None)
+
+    async def set_member_link(self, name, a, b, *, enabled, actor="", by=""):
+        assert actor == ""  # the daemon's own edge, not the worker's
+        self.links.append((name, a, b, enabled))
+        self.mesh.edges.add(frozenset((a, b)))
+
+
+def _channel(monkeypatch, mgr, owner, mesh_name="claunch", scope="s7154@main"):
+    from claude_launcher.daemon import api
+
+    monkeypatch.setattr(api, "_run_mesh_name", lambda cwd, sc: mesh_name)
+    return asyncio.run(api._open_landing_channel(mgr, "/w", scope, owner))
+
+
+def test_connect_opens_the_edge_to_the_receiver_the_router_named(monkeypatch):
+    """The s7154 case: a coordinator's stacked child demoted to s29's queue,
+    with only its parent edge."""
+    mgr = _ChanMgr(_ChanMesh({"worker-mdock": "s7154", "s29": "s29", "s7149": "s7149"},
+                             edges=[("worker-mdock", "s7149")]))
+    out = _channel(monkeypatch, mgr, "s29")
+    assert out == {"connected": True, "opened": True, "mesh": "claunch",
+                   "handle": "worker-mdock", "owner_handle": "s29"}
+    assert mgr.links == [("claunch", "worker-mdock", "s29", True)]
+
+
+def test_connect_leaves_an_existing_edge_alone(monkeypatch):
+    mgr = _ChanMgr(_ChanMesh({"w": "s7154", "p": "s7149"}, edges=[("w", "p")]))
+    out = _channel(monkeypatch, mgr, "s7149")
+    assert out["connected"] is True and out["opened"] is False
+    assert mgr.links == []
+
+
+@pytest.mark.parametrize("owner, mesh_name, members, needle", [
+    (None, "claunch", {"w": "s7154"}, "no landing receiver"),
+    ("s29", "", {"w": "s7154"}, "names no mesh"),
+    ("s29", "claunch", {"w": "s7154"}, "'s29' has no member in mesh 'claunch'"),
+    ("s29", "claunch", {"lead": "s29"}, "'s7154' has no member in mesh 'claunch'"),
+])
+def test_connect_says_why_no_edge_was_opened(monkeypatch, owner, mesh_name, members, needle):
+    mgr = _ChanMgr(_ChanMesh(members))
+    out = _channel(monkeypatch, mgr, owner, mesh_name=mesh_name)
+    assert out["connected"] is False and needle in out["why"], out
+    assert mgr.links == []
+
+
+def test_the_connect_route_answers_with_the_probe_and_a_channel(home, monkeypatch):
+    """Over HTTP, with no mesh in this app: the routing answer is the GET's,
+    and ``channel`` says why nothing was opened."""
+    _patch_holders(monkeypatch)
+
+    async def run():
+        mgr = _manager()
+        app = build_app(mgr, "sekrit", started_at=time.monotonic())
+        client = _client(app)
+        await client.start_server()
+        try:
+            resp = await client.post(
+                "/api/cflow2/landing-target/connect?cwd=/repo&scope=w1&relation=stacked",
+                headers=AUTH,
+            )
+            assert resp.status == 200
+            doc = await resp.json()
+            assert {"owner", "holder", "why", "relation", "channel"} <= set(doc)
+            assert doc["channel"]["connected"] is False
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())

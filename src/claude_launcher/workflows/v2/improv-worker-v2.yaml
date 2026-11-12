@@ -5468,7 +5468,9 @@ nodes:
         단계(await-landing) 바로 앞에 있다. 워커가 착지 요청 수신자와의 메시지
         채널을 점검했고, 채널이 없다고 판정했다. 수신자, 런의 메시, 점검 명령의
         출력은 앞 선택 landing-channel의 reason에 있다(`claunch cflow2 journal
-        -n 3`).
+        -n 3`). 워커는 그 전에 데몬에게 간선을 열게 했고(`claunch gate
+        landing-target --connect`), 열지 못한 이유(`channel.why` — 수신자가 런의
+        메시에 없음, 런이 메시를 정하지 않음 등)도 그 reason에 있다.
 
         채널이 없으면 await-landing의 재촉(landing-nudge)과 상위의 착지 통지가
         이 세션과 수신자 사이에 오가지 못한다. 그 상태로 대기에 들어가면 대기
@@ -5494,8 +5496,9 @@ nodes:
       on_decline: no-channel-declined
     prompt: |
       사용자가 착지 요청과 대기로 가는 것을 승인했다. 채널을 다시 점검한다 —
-      landing-channel과 같은 명령이다(수신자: `claunch gate landing-target
-      --json`의 owner — 세션 이름이다. 핸들: `claunch mesh members <런의 메시>`
+      landing-channel과 같은 명령이다(먼저 `claunch gate landing-target --connect
+      --json` — 사용자가 수신자를 메시에 넣었으면 이번에는 데몬이 간선을 연다.
+      수신자: `claunch gate landing-target --json`의 owner — 세션 이름이다. 핸들: `claunch mesh members <런의 메시>`
       명부의 셋째 열 `<데몬>/<세션>`이 그 세션인 줄의 첫 열, 이 세션도 같다.
       간선: 같은 출력의 connected pairs에서 `<내 핸들> <-> <수신자 핸들>` 또는
       `<수신자 핸들> <-> <내 핸들>` 줄. pairs는 핸들로 적히므로 세션 이름으로
@@ -7664,6 +7667,9 @@ procedures:
             # 남긴 뒤 곧바로 await-landing으로 넘어가는 한 번짜리 스텝이므로, 이
             # 점검은 그 앞에 둔다 — 거절이 보드에 요청을 남기지 않게 하기 위해서다.
             # rebase·remeasure로 submit이 다시 돌면 다시 잰다.
+            # 재기 전에 `claunch gate landing-target --connect`로 데몬이 수신자와의
+            # 간선을 연다(claunch-4ec0k) — merger 없는 부모의 stacked 자식이 리더로
+            # 강등되면 간선이 없어 매 착지마다 사람 게이트에 섰다.
             - id: landing-channel
               choose:
                 chooser: agent
@@ -7672,11 +7678,22 @@ procedures:
                   착지 요청을 올리고 상위의 답을 기다리기(await-landing) 직전이다.
                   그 대기에서 오가는 것(재촉 landing-nudge, 상위의 착지·rebase·거절
                   통지)은 전부 메시 메시지다. 이 세션과 착지 요청 수신자 사이에
-                  메시지 채널이 있는지 명령의 출력으로 판정한다:
+                  메시지 채널이 있는지 명령의 출력으로 판정한다. 먼저 데몬에게 채널을
+                  열게 한다(claunch-4ec0k): `claunch gate landing-target --connect --json`.
+                  수신자가 부모가 아니면(merger가 없는 부모 — improv-coordinator-v2,
+                  스택이 없는 워커 — 의 stacked 자식이 리더로 강등된 경우, 생성 뒤
+                  수신자가 바뀐 경우) 생성 때 간선이 없을 수 있고, 워커는 스스로
+                  간선을 만들 수 없다. 이 명령은 아래 1의 수신자와 이 세션을 런의
+                  메시에서 데몬이 잇고 그 결과를 `channel`에 싣는다
+                  (`connected`·`opened`·`mesh`·`handle`·`owner_handle`·`why`).
+                  `channel.connected`가 false면 `why`를 reason에 옮긴다. 데몬이 이
+                  경로를 모르면(404 — 재기동 전 데몬) `--connect` 없이 아래를 잰다.
+                  그 뒤 아래 넷으로 판정한다 — 연결 요청의 응답이 아니라 명부가
+                  판정의 근거다:
                   1. 수신자: `claunch gate landing-target --json`의 `owner`
                      (relation ${data.inputs.relation} — independent면 리더, stacked면
-                     부모 워커부터). 종료 코드 0이 아니면 수신자를 정하지 못한
-                     것이다.
+                     부모 워커부터, 받을 조상이 없으면 리더로 강등). 종료 코드 0이
+                     아니면 수신자를 정하지 못한 것이다.
                   2. 런의 메시: `claunch cflow2 status --json`의 `mesh`.
                   3. 핸들: 1의 owner와 이 세션(`$CLAUNCH_SESSION`)은 **세션
                      이름**이고, `claunch mesh members <런의 메시>`의 첫 열과
@@ -7694,7 +7711,8 @@ procedures:
                   넷이 다 섰는데 「그래도 물어보는 편이 안전하다」로 no-channel을
                   고르지 않는다. 세션 이름을 그대로 pairs에서 찾지 않는다 — 핸들이
                   다르면 간선이 있어도 0줄이 나온다. 실행한 명령과 수신자(세션·
-                  핸들)·메시·간선 줄(또는 없음)을 reason에 적는다.
+                  핸들)·메시·간선 줄(또는 없음), `--connect`의 `channel`(opened
+                  여부, 또는 why)을 reason에 적는다.
                 options:
                   connected:
                     description: 수신자와 같은 메시에 간선이 있다 — 사람을 세우지 않고 착지 요청과 대기로 간다
