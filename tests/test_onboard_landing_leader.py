@@ -1,4 +1,9 @@
-"""An independent child is wired to the leader its landing goes to (claunch-u7nu3).
+"""A v2 worker child is wired to the session its landing goes to.
+
+claunch-u7nu3 wired an independent child to its leader; claunch-4ec0k does
+the same for a stacked child whose request leaves its parent (the parent has
+no landing queue -- improv-coordinator-v2 -- and the request is demoted to
+the leader, or the merging ancestor is higher up).
 
 The default ``auto_link`` joins a spawned child to its parent and nothing
 else, so a ``relation: independent`` worker under another worker could not
@@ -156,15 +161,112 @@ def test_the_join_wires_an_independent_child_and_lists_the_leader(monkeypatch):
     assert out["connected_to"] == ["lead-h"]
 
 
-def test_the_join_leaves_a_stacked_child_to_its_parent(monkeypatch):
+def test_the_relation_names_only_a_v2_landing_run():
+    assert _plan().relation == "independent"
+    assert _plan("stacked").relation == "stacked"
+    assert _plan(version=1).relation == ""
+    assert _plan("sideways").relation == ""
+    assert onboard.Plan(workflow_version=2).relation == ""
+
+
+def test_a_stacked_child_asks_for_its_receiver_with_its_relation(monkeypatch):
+    """claunch-4ec0k: the stacked child of a parent with no landing queue
+    (improv-coordinator-v2) is demoted to the leader's queue; the join used
+    to leave it wired to its parent alone."""
+    asked = []
+    mm = _JoinMgr(_mesh_neighbours(_Mesh({"lead-h": ("s29", ["leader"])})))
+    monkeypatch.setattr(onboard, "_landing_target",
+                        lambda *a: asked.append(a) or ("s29", "demoted"))
+    out = asyncio.run(onboard._join(_plan("stacked"), "w", mesh_mgr=mm, cwd="/w",
+                                    manager=object()))
+    assert [a[-1] for a in asked] == ["stacked"]
+    assert out["landing_leader"] == {"connected": True, "session": "s29",
+                                     "handle": "lead-h", "why": "demoted"}
+    assert out["connected_to"] == ["lead-h"]
+
+
+def test_a_stacked_child_whose_parent_merges_gets_no_new_edge(monkeypatch):
+    mesh = _mesh_neighbours(_Mesh({"p-h": ("p", ["worker", "merger"]),
+                                   "lead-h": ("s29", ["leader"])}))
+    mm = _JoinMgr(mesh)
+    # The join's parent edge is the spawn's ensure_parent_channel; stand it in.
+    mesh.edges.add(frozenset(("w-h", "p-h")))
+    monkeypatch.setattr(onboard, "_landing_target", lambda *a: ("p", ""))
+    out = asyncio.run(onboard._join(_plan("stacked"), "w", mesh_mgr=mm, cwd="/w",
+                                    manager=object()))
+    assert out["landing_leader"] == {"connected": True, "session": "p", "handle": "p-h"}
+    assert mm.links == []
+
+
+def test_a_receiver_outside_the_childs_mesh_is_reported(monkeypatch):
+    mm = _MeshMgr(_Mesh({"w-h": ("w", ["worker"])}))
+    out = _run(_plan("stacked"), mm, monkeypatch,
+               ("s29", "found in mesh 'other', not the child's own"))
+    assert out["connected"] is False and out["session"] == "s29"
+    assert "has no member in mesh 'claunch'" in out["why"]
+    assert "found in mesh 'other'" in out["why"]
+    assert mm.links == []
+
+
+def test_a_workflow_with_no_landing_relation_asks_nobody(monkeypatch):
     mm = _JoinMgr(_mesh_neighbours(_Mesh({"lead-h": ("s29", ["leader"])})))
     monkeypatch.setattr(onboard, "_landing_target",
                         lambda *a: (_ for _ in ()).throw(AssertionError("asked")))
-    out = asyncio.run(onboard._join(_plan("stacked"), "w", mesh_mgr=mm, cwd="/w",
-                                    manager=object()))
+    plan = onboard.Plan(mesh="claunch", parent="p", workflow="sweep-job-v2",
+                        workflow_version=2, cflow_inputs={"goal": "x"})
+    out = asyncio.run(onboard._join(plan, "w", mesh_mgr=mm, cwd="/w", manager=object()))
     assert "landing_leader" not in out and mm.links == []
+
+
+def _nested(monkeypatch, *, parent_merges, parent_root=False):
+    """leader ``lead`` -> worker ``p`` -> child ``w``, all in mesh claunch.
+    ``p`` drives a landing queue (a stack) only when ``parent_merges``."""
+    sessions = {n: SimpleNamespace(exited=False,
+                                   sdef=SessionDef(name=n, cwd=f"/{n}", parent=par))
+                for n, par in {"lead": None, "p": None if parent_root else "lead",
+                               "w": None}.items()}
+    manager = SimpleNamespace(get=lambda n: sessions[n])
+    roles = {"w": ["worker"], "p": ["worker"] + (["merger"] if parent_merges else []),
+             "lead": ["leader"]}
+    members = {h: SimpleNamespace(session=h, roles=r) for h, r in roles.items()}
+    mesh = SimpleNamespace(
+        members=members,
+        meshes_for_session=lambda s: [{"mesh": "claunch"}],
+        get=lambda n: mesh,
+        is_local_member=lambda m, mem: True,
+    )
+    queues = {"lead"} | ({"p"} if parent_merges else set())
+    holders = lambda name, repo: (  # noqa: E731
+        [landing_route.Holder(f"/{name}", None, True)] if name in queues else [])
+    monkeypatch.setattr(landing_route.cflow_landing, "common_dir", lambda c: "/repo")
+    monkeypatch.setattr(onboard, "_landing_target_router",
+                        lambda manager_, mesh_mgr: landing_route.Router(manager, mesh, holders))
+    return manager, mesh
+
+
+def test_nested_receivers_follow_the_relation(monkeypatch):
+    """th-3f57d9: under a nested worker, an independent child lands on the
+    leader and a stacked one on the worker's stack; with no stack the stacked
+    child is demoted to the leader."""
+    manager, mesh = _nested(monkeypatch, parent_merges=True)
+    assert onboard._landing_target(manager, mesh, "/w", "w", "p", "independent")[0] == "lead"
+    assert onboard._landing_target(manager, mesh, "/w", "w", "p", "stacked") == ("p", "")
+    manager, mesh = _nested(monkeypatch, parent_merges=False)
+    owner, why = onboard._landing_target(manager, mesh, "/w", "w", "p", "stacked")
+    # The leader is p's parent, so the ancestor walk reaches it as the
+    # merging ancestor; the receiver is still the leader's queue.
+    assert owner == "lead" and "stacked demoted to independent" in why
 
 
 def test_a_checkout_with_no_git_wires_nobody(tmp_path):
     owner, why = onboard._landing_target(object(), object(), str(tmp_path), "w", "p")
     assert owner is None and "no git readable" in why
+
+
+def test_a_coordinators_stacked_child_is_routed_to_the_root_leader(monkeypatch):
+    """The s7154 shape: the parent is a root session with no landing queue
+    (improv-coordinator-v2) beside the root leader, and the stacked child's
+    request is demoted to that leader."""
+    manager, mesh = _nested(monkeypatch, parent_merges=False, parent_root=True)
+    owner, why = onboard._landing_target(manager, mesh, "/w", "w", "p", "stacked")
+    assert owner == "lead" and "no direct ancestor can take the landing" in why

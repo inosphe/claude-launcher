@@ -81,6 +81,9 @@ log = logging.getLogger(__name__)
 #: The ``relation`` start input of a v2 worker whose landing request goes to
 #: the mesh leader (``leader:landing``) rather than its parent.
 INDEPENDENT = "independent"
+#: The other one: the request goes to the nearest ancestor that merges, and
+#: is demoted to the mesh leader when no ancestor can (claunch-0ka8c).
+STACKED = "stacked"
 
 #: Decline the inherited team mesh while keeping the parent channel.
 #: Omission means inherit, so opting out requires an explicit token.
@@ -184,8 +187,18 @@ class Plan:
     def independent(self) -> bool:
         """A v2 run whose start input ``relation`` is ``independent``: its
         landing goes to the mesh leader's queue, not its parent's."""
-        return (self.workflow_version == 2
-                and str((self.cflow_inputs or {}).get("relation") or "") == INDEPENDENT)
+        return self.relation == INDEPENDENT
+
+    @property
+    def relation(self) -> str:
+        """The v2 run's landing ``relation`` (``stacked`` or ``independent``),
+        or empty when the child starts no v2 run that files a landing request.
+        The inputs are normalised against the chart before the plan is built,
+        so a worker spawned without naming one carries its default here."""
+        if self.workflow_version != 2:
+            return ""
+        relation = str((self.cflow_inputs or {}).get("relation") or "")
+        return relation if relation in (STACKED, INDEPENDENT) else ""
 
 
 async def inherit_mesh(
@@ -853,39 +866,75 @@ def compose_cflow_declined_note(*, workflow: str = "") -> str:
     )
 
 
-def _landing_target(manager, mesh_mgr, cwd: str, name: str, parent: str):
-    """(leader session, why) for an independent child's landing request.
-    Blocking (git reads); call it in a thread."""
-    from ..cflow import landing as cflow_landing
+def _landing_target_router(manager, mesh_mgr):
+    """The Router a spawn reads its child's receiver with: the push's own
+    holders closure over every session's directory."""
     from . import cflow2_triggers as v2
     from .landing_route import Router
+
+    return Router(manager, mesh_mgr, v2.landing_holders(manager, v2.session_cwds(manager)))
+
+
+def _landing_target(manager, mesh_mgr, cwd: str, name: str, parent: str,
+                    relation: str = INDEPENDENT):
+    """(receiver session, why) for a child's landing request, read with the
+    same :class:`.landing_route.Router` call the push makes for ``relation``:
+    the leader for an independent child; for a stacked one the nearest
+    ancestor that merges, else the leader it is demoted to (claunch-4ec0k).
+    Blocking (git reads); call it in a thread."""
+    from ..cflow import landing as cflow_landing
 
     if cflow_landing.common_dir(cwd) is None:
         # The route would then take a queue in any repository; wiring a
         # leader of another one is what this edge must never do.
         return None, f"no git readable in {cwd}, so its repository's leader cannot be told"
-    router = Router(manager, mesh_mgr, v2.landing_holders(manager, v2.session_cwds(manager)))
-    found = router.independent(cwd, name, parent=parent)
-    return found.owner, found.why
+    router = _landing_target_router(manager, mesh_mgr)
+    if relation == STACKED:
+        # The child's record may not carry its parent yet at the join; the
+        # stated one is what the ancestor walk starts from.
+        if parent is not None:
+            router.parents[name] = parent
+        found = router.stacked(cwd, name)
+    else:
+        found = router.independent(cwd, name, parent=parent)
+    if not found.owner:
+        return None, found.why
+    notes = [found.demoted] if found.demoted else []
+    if found.found_in:
+        notes.append(f"found in mesh {found.found_in!r}, not the child's own")
+    return found.owner, "; ".join(notes)
 
 
 async def _landing_leader(plan: Plan, name: str, handle: str, *, cwd: str,
                           mesh_mgr, manager) -> dict:
-    """Connect an independent child to its landing leader. Never raises: the
-    report says who was connected, or why nobody was."""
+    """Connect a v2 worker child to the session its landing request will go
+    to, when that is not its parent (whom the join already wires). Never
+    raises: the report says who was connected, or why nobody was.
+
+    For an independent child that is the leader (claunch-u7nu3). For a
+    stacked one it is the nearest ancestor that merges -- usually the parent,
+    and then nothing new is opened -- or, when no ancestor can (a parent
+    driving improv-coordinator-v2, a worker with no stack, no parent at
+    all), the leader the request is demoted to (claunch-4ec0k). Without the
+    edge, the run's landing-channel check found no channel and stopped at a
+    person's gate before every landing."""
+    relation = plan.relation or INDEPENDENT
     try:
         owner, why = await asyncio.to_thread(
-            _landing_target, manager, mesh_mgr, cwd, name, plan.parent)
+            _landing_target, manager, mesh_mgr, cwd, name, plan.parent, relation)
     except Exception as exc:  # noqa: BLE001 - the spawn goes on without it
-        return {"connected": False, "why": f"the landing leader could not be read ({exc})"}
+        return {"connected": False, "why": f"the landing receiver could not be read ({exc})"}
     if not owner:
         return {"connected": False, "why": why}
     mesh = mesh_mgr.get(plan.mesh)
     lead = mesh_mgr.member_for_session(mesh, owner)
     if lead is None:
+        missing = f"{owner!r} has no member in mesh {plan.mesh!r}"
         return {"connected": False, "session": owner,
-                "why": f"{owner!r} has no member in mesh {plan.mesh!r}"}
+                "why": f"{missing}; {why}" if why else missing}
     out = {"connected": True, "session": owner, "handle": lead.handle}
+    if why:
+        out["why"] = why
     if lead.handle == handle or mesh.connected(handle, lead.handle):
         return out
     try:
@@ -907,9 +956,9 @@ async def arrange(plan: Plan, *, name: str, cwd: str, mesh_mgr,
     directly.
 
     The caller owns the session that follows. If it fails to start, undo this
-    with :func:`unwind`. ``manager`` lets the join find an independent
-    child's landing leader (:func:`_landing_leader`); without one that edge
-    is not made.
+    with :func:`unwind`. ``manager`` lets the join find a v2 worker
+    child's landing receiver (:func:`_landing_leader`); without one that
+    edge is not made.
     """
     result: dict = {}
     sections: list = []
@@ -1085,13 +1134,16 @@ async def _join(plan: Plan, name: str, *, mesh_mgr, cwd: str = "", manager=None)
     they are the caller's decision about this one child, not a property of the
     mesh's shape.
 
-    An independent child (:attr:`Plan.independent`) is also connected to the
-    leader its landing request will go to (claunch-u7nu3): its landing-nudge
-    and settle asks message that leader, and no ``auto_link`` rule joins a
-    child to anybody but its parent. The leader is the one
-    :meth:`.landing_route.Router.independent` names -- a live leader beside
-    or above the child that drives a landing queue in the child's own
-    repository -- so a leader of another repository is never wired.
+    A v2 worker child (:attr:`Plan.relation`) is also connected to the
+    session its landing request will go to (:func:`_landing_leader`): its
+    landing-nudge and settle asks message that session, and no ``auto_link``
+    rule joins a child to anybody but its parent. An independent child's is
+    the leader :meth:`.landing_route.Router.independent` names
+    (claunch-u7nu3); a stacked child's is the ancestor
+    :meth:`.landing_route.Router.stacked` names, or the leader it is demoted
+    to when no ancestor merges (claunch-4ec0k). Both only name a session
+    that drives a landing queue in the child's own repository, so a leader
+    of another repository is never wired.
     """
     try:
         # The briefing is held back so it can go out inside the opening block
@@ -1124,7 +1176,7 @@ async def _join(plan: Plan, name: str, *, mesh_mgr, cwd: str = "", manager=None)
             )
         except MeshError as exc:
             out.setdefault("connect_errors", {})[peer] = str(exc)
-    if plan.independent and manager is not None:
+    if plan.relation and manager is not None:
         out["landing_leader"] = await _landing_leader(
             plan, name, member.handle, cwd=cwd, mesh_mgr=mesh_mgr, manager=manager)
     out["connected_to"] = mesh.neighbours(member.handle)

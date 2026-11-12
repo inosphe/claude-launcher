@@ -68,6 +68,9 @@ CANNOT_TELL = 2
 
 #: The path the daemon serves the answer on.
 PATH = "/api/cflow2/landing-target"
+#: The same answer, after the daemon opens the message channel between the
+#: run's session and the receiver it names (``--connect``, claunch-4ec0k).
+CONNECT_PATH = PATH + "/connect"
 
 #: How long the daemon call may take. A gate sits on the way out of a step,
 #: so this is the ceiling on what it may add; the Router walk itself is
@@ -83,7 +86,8 @@ def _session_from_env() -> str:
 
 
 def ask(cwd: str, scope: str, relation: str = "",
-        timeout: float = TIMEOUT) -> Tuple[Optional[Dict[str, Any]], str]:
+        timeout: float = TIMEOUT, connect: bool = False,
+        ) -> Tuple[Optional[Dict[str, Any]], str]:
     """(the daemon's answer, why there is none). A None answer is never an
     empty one: it says the question did not reach the place that answers it,
     which the caller reports as :data:`CANNOT_TELL`.
@@ -94,6 +98,9 @@ def ask(cwd: str, scope: str, relation: str = "",
     -- the workflow came from a newer package than the process serving it --
     and no amount of retrying will change that. Both are ``2`` here; the
     difference is in the sentence, and in what the reader has to do.
+
+    ``connect`` asks the daemon to open the channel too (POST
+    :data:`CONNECT_PATH`); the answer then carries ``channel``.
     """
     from .. import daemon_client
 
@@ -103,12 +110,16 @@ def ask(cwd: str, scope: str, relation: str = "",
     query = f"cwd={_quote(cwd)}&scope={_quote(scope)}"
     if relation:
         query += f"&relation={_quote(relation)}"
+    path = CONNECT_PATH if connect else PATH
     try:
-        doc = client.get(f"{PATH}?{query}", timeout=timeout)
+        if connect:
+            doc = client.post(f"{path}?{query}", timeout=timeout)
+        else:
+            doc = client.get(f"{path}?{query}", timeout=timeout)
     except daemon_client.DaemonClientError as exc:
         if getattr(exc, "status", None) == 404:
             return None, (
-                f"this daemon has no {PATH} route -- it is running a build older "
+                f"this daemon has no {path} route -- it is running a build older "
                 f"than the workflow asking, so the routing cannot be measured "
                 f"until a daemon running this code serves it (a person restarts "
                 f"it; a session may not)"
@@ -151,10 +162,22 @@ def _render(doc: Optional[Dict[str, Any]], code: int, why: str = "") -> str:
             note += f" -- {doc['demoted']}"
         if doc.get("passed"):
             note += f" -- passed over: {'; '.join(doc['passed'])}"
-        return f"target: {doc.get('owner')!r} at {where}{note}"
+        return f"target: {doc.get('owner')!r} at {where}{note}{_channel(doc)}"
     if code == CANNOT_TELL:
         return f"cannot tell: {doc.get('why') or 'the walk could not be read'}"
     return f"no target: {doc.get('why') or 'nobody can merge this request'}"
+
+
+def _channel(doc: Dict[str, Any]) -> str:
+    """The ``--connect`` part of the line, or nothing without one."""
+    ch = doc.get("channel")
+    if not isinstance(ch, dict):
+        return ""
+    if ch.get("connected"):
+        how = "opened" if ch.get("opened") else "already there"
+        return (f" -- channel: connected ({how}) in mesh {ch.get('mesh')!r}: "
+                f"{ch.get('handle')} <-> {ch.get('owner_handle')}")
+    return f" -- channel: missing ({ch.get('why') or 'not opened'})"
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -184,13 +207,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="print the daemon's whole answer (owner, holder, why, passed, "
              "refused, undecidable, demoted) instead of the one-line verdict",
     )
+    parser.add_argument(
+        "--connect", action="store_true",
+        help="also have the daemon open the message channel between this "
+             "run's session and the receiver it names, in the run's mesh "
+             "(the answer gains 'channel'; the exit code is still the "
+             "routing verdict)",
+    )
     parser.add_argument("--timeout", type=float, default=TIMEOUT,
                         help=f"how long the daemon call may take (default {TIMEOUT:g}s)")
     args = parser.parse_args(argv)
 
     cwd = args.repo or _own_checkout()
     scope = args.scope or _session_from_env()
-    doc, why = ask(cwd, scope, (args.relation or "").strip(), args.timeout)
+    doc, why = ask(cwd, scope, (args.relation or "").strip(), args.timeout,
+                   connect=args.connect)
     code = verdict(doc)
     if args.json:
         print(json.dumps(doc if doc is not None else {"error": why}, ensure_ascii=False))
