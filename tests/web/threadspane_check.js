@@ -36,7 +36,10 @@
                   sends {fork: true} and renames 시작 to 포크하고 시작, and a
                   fork answer (res.fork.session) hands the thread to app.js's
                   claunchOpenThread instead of selecting it here
-                  (claunch-uaxp8).
+                  (claunch-uaxp8); ticked, it unfolds two cards for who owns
+                  the fork -- A the copy (default, the pane follows it), B
+                  this session with the copy as guest (the pane stays) -- and
+                  the post carries fork_owner (claunch-x0q1f).
      guests    -- the threads this session is a guest in are listed apart
                   under 초대된 쓰레드 with their owner; a guest's message
                   shows under its name; with two or more guests each one's
@@ -621,9 +624,48 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   host.querySelector(".th-newform .th-send").fire("click");
   await settle();
   assert.deepEqual(calls.filter((c) => c[1] === "/api/threads").pop(),
-                   ["POST", "/api/threads", {to: "s1", title: "Side topic", fork: true}]);
+                   ["POST", "/api/threads", {to: "s1", title: "Side topic", fork: true, fork_owner: "copy"}]);
   assert.deepEqual(opened, [["s1-qf1", "th-f"]], "the pane follows the copy that owns the thread");
   assert.ok(!host.querySelector(".th-newform"), "the form closes on success");
+  forkReply = null;
+
+  // claunch-x0q1f: who owns the fork is picked on two cards that unfold with
+  // the box. A (copy) is the default; B (origin) keeps the thread here with
+  // the copy as its guest, and the pane stays instead of following the copy.
+  host.querySelector(".th-new").fire("click");
+  await settle();
+  let owners = host.querySelector(".th-newform .th-fork-owners");
+  assert.ok(owners && owners.classList.contains("th-fork-folded"), "the cards stay folded until the box is ticked");
+  fbox = host.querySelector(".th-newform .th-fork-box");
+  fbox.checked = true;
+  fbox.fire("change");
+  await settle();
+  owners = host.querySelector(".th-newform .th-fork-owners");
+  assert.ok(!owners.classList.contains("th-fork-folded"), "ticking unfolds the two cards");
+  let cards = host.querySelectorAll(".th-newform .th-fork-owner");
+  assert.deepEqual(cards.map((c) => c.dataset.side), ["copy", "origin"]);
+  assert.deepEqual(cards.map((c) => c.classList.contains("on")), [true, false], "A is picked by default");
+  assert.match(cards[0].text(), /사본 세션 화면으로 이동/, "A says the pane follows the copy");
+  assert.match(cards[1].text(), /패널은 이 세션에 머무릅니다/, "B says the pane stays");
+  assert.match(cards[1].text(), /조사·리뷰/, "B says what the copy is for");
+  assert.ok(cards.every((c) => c.querySelector(".th-fork-effects-cap")), "each card heads its list 기대 효과");
+  assert.match(css, /\.th-fork-owner\.on \{/, "the picked card is styled");
+  cards[1].fire("click");
+  cards = host.querySelectorAll(".th-newform .th-fork-owner");
+  assert.deepEqual(cards.map((c) => c.classList.contains("on")), [false, true], "a click picks B in place");
+  assert.equal(cards[1].attrs["aria-checked"], "true");
+  assert.equal(host.querySelector(".th-newform .th-send").textContent, "사본을 게스트로 두고 시작",
+               "the button names what B starts");
+  forkReply = {thread: {id: "th-b", session: "s1"}, delivered: true,
+               fork: {session: "s1-qf2", origin: "s1", thread: "th-b", owner: "origin"}};
+  opened.length = 0;
+  host.querySelector(".th-newform .th-send").fire("click");
+  await settle();
+  assert.deepEqual(calls.filter((c) => c[1] === "/api/threads").pop()[2],
+                   {to: "s1", title: "", fork: true, fork_owner: "origin"}, "the post carries B");
+  assert.deepEqual(opened, [], "B does not leave the pane");
+  assert.ok(!host.querySelector(".th-newform"), "the form closes on success");
+  assert.match(host.text(), /사본 s1-qf2이\(가\) 이 쓰레드에 게스트로 합류했습니다/, "and says who joined");
   forkReply = null;
 
   // a session that cannot be copied says why, and the box is off

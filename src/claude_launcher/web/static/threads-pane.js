@@ -97,6 +97,7 @@ globalThis.ThreadsPane = (() => {
   let focusCompose = false;  // a thread was just opened: its composer takes the focus
   let forkCap = null;        // {ok, why}: can a new thread be started in a fork? null = asking
   let forkOn = false;        // the new-thread form's fork checkbox (claunch-uaxp8)
+  let forkOwner = "copy";    // who owns a forked thread: "copy" (A) or "origin" (B), claunch-x0q1f
   let forkTurn = 0;          // the latest fork-capability question (a stale answer is dropped)
   const drafts = new Map();  // thread id ("" = new thread) -> text
   const inflight = new Set(); // thread ids ("" = new thread) with a post still out
@@ -687,7 +688,10 @@ globalThis.ThreadsPane = (() => {
       const body = {to: name, title};
       if (text) body.text = text;
       if (composeQa) body.qa = composeQa.id;
-      if (forking) body.fork = true;
+      if (forking) {
+        body.fork = true;
+        body.fork_owner = forkOwner;
+      }
       await stageAll("", body);
       const res = await request("/api/threads", body);
       dropAttached("");
@@ -696,7 +700,8 @@ globalThis.ThreadsPane = (() => {
       composing = false;
       composeQa = null;
       forkOn = false;
-      if (res.fork && res.fork.session) {
+      forkOwner = "copy";
+      if (res.fork && res.fork.session && res.fork.owner !== "origin") {
         // The thread belongs to the copy now: follow it there.
         openFork(res.fork.session, res.thread.id);
         return;
@@ -704,6 +709,11 @@ globalThis.ThreadsPane = (() => {
       current = res.thread.id;
       focusCompose = true;
       notice = deliveryNotice(res);
+      if (res.fork && res.fork.session) {
+        // B (claunch-x0q1f): this session keeps the thread, so the pane stays;
+        // say who joined it.
+        notice = `사본 ${res.fork.session}이(가) 이 쓰레드에 게스트로 합류했습니다. 조사·리뷰 의견은 쓰레드에 올라옵니다. ${notice || ""}`.trim();
+      }
     }));
     // A refused post leaves the form up (composing is cleared only on
     // success) and the button off, and the render() that would put it back
@@ -1138,13 +1148,34 @@ globalThis.ThreadsPane = (() => {
   }
 
   /* The form's fork mode row (claunch-uaxp8): the thread is started in a
-     copy of this session's conversation, the copy owns it, and this session
-     joins as its guest. Enabled only where a quick-fork is possible -- the
-     answer comes from /api/threads/forkable (loadForkCap) -- and never for a
-     thread tied to a QA question, which belongs to this session and cannot
-     move to the copy. A disabled box says why instead of disappearing. */
+     copy of this session's conversation. Enabled only where a quick-fork is
+     possible -- the answer comes from /api/threads/forkable (loadForkCap) --
+     and never for a thread tied to a QA question, which belongs to this
+     session and cannot move to the copy. A disabled box says why instead of
+     disappearing.
+
+     Ticked, it unfolds the two ways to seat the pair (claunch-x0q1f), each
+     card saying who works, who advises and where the pane goes, so the
+     choice is read off its effect rather than off the words owner/guest:
+       A (copy)   -- the copy owns the thread and does its work, this session
+                     sits in it as a guest; the pane follows the copy.
+       B (origin) -- this session keeps the thread and the work, the copy sits
+                     in it as a guest to investigate and review; the pane
+                     stays here. */
+  const FORK_OWNERS = [
+    {side: "copy", mark: "A", title: "사본이 맡음",
+     seats: [["작업", "사본"], ["게스트", "이 세션"]],
+     effects: ["이 주제의 작업·커밋을 사본이 맡습니다", "이 세션의 대화에는 이 주제가 쌓이지 않습니다",
+               "이 세션은 게스트로 검토·조언합니다", "시작하면 사본 세션 화면으로 이동합니다"]},
+    {side: "origin", mark: "B", title: "원본이 맡음",
+     seats: [["작업", "이 세션"], ["게스트", "사본"]],
+     effects: ["작업은 이 세션이 계속 맡습니다", "사본이 같은 맥락으로 조사·리뷰 의견을 냅니다",
+               "사본은 수정·커밋을 하지 않습니다", "패널은 이 세션에 머무릅니다"]},
+  ];
+
   function forkRow() {
-    const row = node("label", "th-fork");
+    const row = node("div", "th-fork");
+    const toggle = node("label", "th-fork-toggle");
     const box = node("input", "th-fork-box");
     box.type = "checkbox";
     box.addEventListener("change", () => {
@@ -1152,15 +1183,41 @@ globalThis.ThreadsPane = (() => {
       syncForkRow();
       render();
     });
-    row.append(box, node("span", "th-fork-label", "포크 모드 — 대화 사본을 만들어 그 세션이 이 쓰레드를 맡습니다"));
+    toggle.append(box, node("span", "th-fork-label", "포크 모드 — 이 세션의 대화 사본을 만들어 이 쓰레드에 함께 앉힙니다"));
+    const owners = node("div", "th-fork-owners");
+    owners.setAttribute("role", "radiogroup");
+    owners.setAttribute("aria-label", "쓰레드를 누가 맡을지");
+    for (const o of FORK_OWNERS) {
+      const card = node("button", "th-fork-owner");
+      card.type = "button";
+      card.dataset.side = o.side;
+      card.setAttribute("role", "radio");
+      const head = node("span", "th-fork-owner-head");
+      head.append(node("span", "th-fork-owner-mark", o.mark), node("span", "th-fork-owner-title", o.title));
+      const seats = node("span", "th-fork-seats");
+      for (const [role, who] of o.seats) {
+        const seat = node("span", "th-fork-seat");
+        seat.append(node("span", "th-fork-seat-role", role), node("span", "th-fork-seat-who", who));
+        seats.append(seat);
+      }
+      const effects = node("ul", "th-fork-effects");
+      for (const e of o.effects) effects.append(node("li", null, e));
+      card.append(head, seats, node("span", "th-fork-effects-cap", "기대 효과"), effects);
+      card.addEventListener("click", () => {
+        forkOwner = o.side;
+        syncForkRow();
+      });
+      owners.append(card);
+    }
+    row.append(toggle, owners);
     fillForkRow(row);
     return row;
   }
 
-  /* The row's state from forkCap/forkOn, written onto a row already in the
-     document: the first draw and a repaint read the same facts here, so the
-     two cannot drift. Only attributes and text are touched -- the box is an
-     INPUT somebody may be sitting on. */
+  /* The row's state from forkCap/forkOn/forkOwner, written onto a row
+     already in the document: the first draw and a repaint read the same
+     facts here, so the two cannot drift. Only attributes and text are
+     touched -- the box is an INPUT somebody may be sitting on. */
   function fillForkRow(row) {
     const qaBound = !!composeQa;
     const can = !qaBound && !!(forkCap && forkCap.ok);
@@ -1168,6 +1225,15 @@ globalThis.ThreadsPane = (() => {
     if (box) {
       box.disabled = !can;
       box.checked = can && forkOn;
+    }
+    row.classList.toggle("th-fork-off", !can);
+    const owners = row.querySelector(".th-fork-owners");
+    if (owners) owners.classList.toggle("th-fork-folded", !(can && forkOn));
+    for (const card of row.querySelectorAll(".th-fork-owner")) {
+      const on = card.dataset.side === forkOwner;
+      card.classList.toggle("on", on);
+      card.setAttribute("aria-checked", on ? "true" : "false");
+      card.disabled = !(can && forkOn);
     }
     const why = qaBound ? "QA 질문에 연결된 쓰레드는 포크할 수 없습니다."
                         : (forkCap && !forkCap.ok ? forkCap.why : "");
@@ -1178,7 +1244,8 @@ globalThis.ThreadsPane = (() => {
     } else if (hint) {
       hint.textContent = text;
     } else {
-      row.append(node("span", "th-fork-why", text));
+      // Between the toggle and the cards: the reason belongs to the box.
+      row.insertBefore(node("span", "th-fork-why", text), owners);
     }
   }
 
@@ -1189,7 +1256,8 @@ globalThis.ThreadsPane = (() => {
      the button off. */
   function startButton() {
     const busy = inflight.has("");
-    return {label: busy ? "여는 중…" : (forkOn ? "포크하고 시작" : "시작"), disabled: busy};
+    const label = !forkOn ? "시작" : (forkOwner === "origin" ? "사본을 게스트로 두고 시작" : "포크하고 시작");
+    return {label: busy ? "여는 중…" : label, disabled: busy};
   }
 
   /* The one place that writes the start button's state, whichever copy of the
@@ -1224,6 +1292,7 @@ globalThis.ThreadsPane = (() => {
       composing = !composing;
       composeQa = null;
       forkOn = false;
+      forkOwner = "copy";
       if (composing) loadForkCap();
       render();
     });
@@ -1608,7 +1677,7 @@ globalThis.ThreadsPane = (() => {
     // to the bottom nor rebuilds what they are typing in.
     const read = loadRead();
     const sideSig = JSON.stringify([threads, (list && list.guest_threads) || [], current, composing, composeQa, [...unseen(allThreads(list), read)], inflight.has(""),
-                                    (attached.get("") || []).length, forkOn, forkCap]);
+                                    (attached.get("") || []).length, forkOn, forkOwner, forkCap]);
     if (!typingIn(side) && (sideSig !== drawn.side || !side.firstChild)) {
       drawn.side = sideSig;
       renderList(side, threads, read);
@@ -1691,6 +1760,7 @@ globalThis.ThreadsPane = (() => {
     focusCompose = false;
     forkCap = null;
     forkOn = false;
+    forkOwner = "copy";
     inflight.clear();
     pending.clear();
     for (const key of [...attached.keys()]) dropAttached(key);
