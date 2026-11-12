@@ -56,7 +56,7 @@ const CARDS = [
   "llmSettingsCard", "modelPricesCard", "simDefaultsCard", "qaNudgeCard", "megaThreadCard", "faqCard",
   "promptPresetCard", "prompterSettingsCard",
   "statusCheckCard", "ragCard", "ghCard", "relaySettingsCard", "wslRegStubCard", "ptyHostSettingCard",
-  "testOutputDirCard",
+  "testOutputDirCard", "loopLagSettingCard",
   "delegateSettingCard", "loginLifetimeCard", "sweepBatchSettingCard",
   "keySwitchSettingCard",
   "webdebugSettingCard", "modelTiersCard",
@@ -162,7 +162,7 @@ const REFRESHERS = [
   "refreshProjects", "refreshProfileSettings", "refreshInstallOverview",
   "refreshVscode", "refreshWsGitSummary", "refreshWsUsage",
   "refreshRoleWorkflowSettings", "refreshWslRegStub", "refreshPtyHostSetting",
-  "refreshTestOutputDir",
+  "refreshTestOutputDir", "refreshLoopLagSetting",
   "refreshDelegateSetting", "refreshLoginLifetime", "refreshSweepBatchSetting",
   "refreshWebdebugSetting",
   "refreshKeySwitchSetting",
@@ -209,6 +209,8 @@ assert.equal(called.includes("refreshLoginLifetime"), true,
              "General fetches the browser login lifetime card's value (claunch-vagw7)");
 assert.equal(called.includes("refreshTestOutputDir"), true,
              "General fetches the test output dir card's data (claunch-pyv3d.1)");
+assert.equal(called.includes("refreshLoopLagSetting"), true,
+             "General fetches the event loop stall log card's data (claunch-1o4bz.4)");
 assert.equal(called.includes("refreshKeySwitchSetting"), true,
              "General fetches the automatic key switch card's retry cap (claunch-d2t79)");
 assert.equal(called.includes("refreshRagDisk"), true,

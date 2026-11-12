@@ -1162,6 +1162,8 @@ def build_app(
     r.add_get("/api/pty-host-setting", h_pty_host_setting_get)
     r.add_put("/api/pty-host-setting", h_pty_host_setting_set)
     r.add_get("/api/test-output-dir", h_test_output_dir)
+    r.add_get("/api/loop-lag-setting", h_loop_lag_setting_get)
+    r.add_put("/api/loop-lag-setting", h_loop_lag_setting_set)
     r.add_get("/api/delegate-setting", h_delegate_setting_get)
     r.add_put("/api/delegate-setting", h_delegate_setting_set)
     # How long a browser login lasts (daemon/web_login_lifetime_days,
@@ -5565,6 +5567,86 @@ async def h_test_output_dir(request: web.Request) -> web.Response:
     operator edits ``~/.claude-launcher/.claunch.yaml``."""
     try:
         return json_response(_test_output_dir_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+def _loop_lag_setting_state(app: web.Application) -> dict:
+    """``daemon.loop_lag_log_s`` / ``loop_lag_sample`` as saved, their
+    defaults, and what this daemon's LoopLag started with."""
+    cfg = store.daemon_config()
+    default_log = float(store.DAEMON_DEFAULTS["loop_lag_log_s"])
+    try:
+        log_s = float(cfg.get("loop_lag_log_s", default_log))
+    except (TypeError, ValueError):
+        log_s = default_log
+    lag = app.get("loop_lag")
+    running = None
+    if lag is not None:
+        running = {
+            "log_s": float(lag.log_threshold),
+            "sample": lag.sampler is not None,
+        }
+    return {
+        "log_s": log_s,
+        "sample": bool(cfg.get("loop_lag_sample", True)),
+        "defaults": {
+            "log_s": default_log,
+            "sample": bool(store.DAEMON_DEFAULTS["loop_lag_sample"]),
+        },
+        "running": running,
+    }
+
+
+async def h_loop_lag_setting_get(request: web.Request) -> web.Response:
+    """``daemon.loop_lag_log_s`` and ``daemon.loop_lag_sample``
+    (claunch-1o4bz.4): the seconds of event-loop lateness the daemon logs
+    as a stall (0 = off) and whether it samples the loop thread's stack
+    during one. ``running`` is what this daemon started with; the two read
+    the config only at start, so a saved change waits for the next
+    restart."""
+    try:
+        return json_response(_loop_lag_setting_state(request.app))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_loop_lag_setting_set(request: web.Request) -> web.Response:
+    """Set either field (``{"log_s": number >= 0, "sample": bool}``).
+
+    Only the config file changes; the running LoopLag keeps the values it
+    started with until the user restarts the daemon. This handler never
+    restarts anything."""
+    body = await _json_body(request)
+    fields = {}
+    if "log_s" in body:
+        log_s = body.get("log_s")
+        if (
+            isinstance(log_s, bool)
+            or not isinstance(log_s, (int, float))
+            or not math.isfinite(log_s)
+            or log_s < 0
+        ):
+            return json_error(400, "'log_s' must be a number of seconds >= 0")
+        fields["loop_lag_log_s"] = float(log_s)
+    if "sample" in body:
+        sample = body.get("sample")
+        if not isinstance(sample, bool):
+            return json_error(400, "'sample' must be true or false")
+        fields["loop_lag_sample"] = sample
+    if not fields:
+        return json_error(400, "give 'log_s' or 'sample'")
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
+        block.update(fields)
+
+    try:
+        store.update(_mutate)
+        return json_response(_loop_lag_setting_state(request.app))
     except store.StoreError as exc:
         return json_error(500, str(exc))
 
