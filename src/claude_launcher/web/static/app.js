@@ -34260,6 +34260,7 @@ function openSettings(section) {
   refreshWslRegStub();
   refreshPtyHostSetting();
   refreshTestOutputDir();
+  refreshLoopLagSetting();
   refreshDelegateSetting();
   refreshLoginLifetime();
   refreshSweepBatchSetting();
@@ -41893,6 +41894,7 @@ function renderWorkspaces() {
   view.appendChild(wslRegStubCard());
   view.appendChild(ptyHostSettingCard());
   view.appendChild(testOutputDirCard());
+  view.appendChild(loopLagSettingCard());
   view.appendChild(delegateSettingCard());
   view.appendChild(loginLifetimeCard());
   view.appendChild(sweepBatchSettingCard());
@@ -44602,6 +44604,148 @@ function testOutputDirCard() {
       ? `daemon.test_output_dir: ${st.configured}`
       : "daemon.test_output_dir: (not set — the built-in default root)"));
   card.appendChild(el("p", "wf-note", `Root now: ${st.resolved}`));
+  return card;
+}
+
+/* Event loop stall log (claunch-1o4bz.4) -- daemon.loop_lag_log_s and
+   daemon.loop_lag_sample, read and written with GET/PUT
+   /api/loop-lag-setting. The daemon writes an "event loop stalled" line to
+   daemon.log when its loop runs this many seconds late (0 = off), and while
+   such a stall lasts the stall sampler reads the loop thread's stack and
+   logs the most frequent stacks when it ends. Both are read when the daemon
+   starts, so a change applies from the next restart; running is what this
+   daemon started with. It never restarts anything itself. */
+let loopLagSetting = {
+  logS: 1, sample: true, defaults: null, running: null,
+  draft: null, loaded: false, error: "", busy: false,
+};
+
+function takeLoopLagSetting(data) {
+  Object.assign(loopLagSetting, {
+    logS: Number(data.log_s), sample: !!data.sample,
+    defaults: data.defaults || null, running: data.running || null,
+    draft: null, loaded: true, error: "",
+  });
+}
+
+async function refreshLoopLagSetting() {
+  try {
+    const resp = await api("/api/loop-lag-setting");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeLoopLagSetting(data);
+  } catch (err) {
+    loopLagSetting.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function saveLoopLagSetting(body) {
+  loopLagSetting.busy = true;
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/loop-lag-setting", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeLoopLagSetting(data);
+  } catch (err) {
+    loopLagSetting.error = String(err);
+  }
+  loopLagSetting.busy = false;
+  renderWorkspaces();
+}
+
+/* The threshold field's text: a number of seconds >= 0, or null. */
+function loopLagParse(text) {
+  const t = String(text ?? "").trim();
+  if (t === "") return null;
+  const n = Number(t);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function loopLagNowLine(run) {
+  if (!run) return "Now: unknown.";
+  if (!(run.log_s > 0)) return "Now: stall log off (threshold 0); the stall sampler is off with it.";
+  return `Now: stalls of ${run.log_s}s or longer are logged; stall sampler ` +
+    (run.sample ? "on." : "off.");
+}
+
+/* "" when the saved values are what this daemon started with. */
+function loopLagPendingLine(st) {
+  const run = st.running;
+  if (!run) return "";
+  const savedSample = st.sample && st.logS > 0;
+  if (run.log_s === st.logS && run.sample === savedSample) return "";
+  return "Saved. Applies at the next daemon restart (either restart button on " +
+    "the home page's Daemon card).";
+}
+
+function loopLagSettingCard() {
+  const st = loopLagSetting;
+  const card = el("section", "ws-add loop-lag-settings");
+  card.appendChild(el("h3", null, "Event loop stall log"));
+  card.appendChild(el("p", "wf-note",
+    "The daemon writes an \"event loop stalled\" line to daemon.log when its " +
+    "event loop runs at least this many seconds late; 0 turns the log off. " +
+    "With the stall sampler on, it also reads the loop thread's stack during " +
+    "a stall and logs the most frequent stacks (\"event loop stall stacks\") " +
+    "when the stall ends. Same settings as daemon.loop_lag_log_s and " +
+    "daemon.loop_lag_sample; read when the daemon starts."));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", "reading…"));
+    return card;
+  }
+  const row = el("div", "ws-add-row");
+  const label = el("label", null, "Log stalls of at least (seconds) ");
+  const input = document.createElement("input");
+  input.type = "number";
+  input.id = "loop-lag-log-s";
+  input.min = "0";
+  input.step = "0.1";
+  input.value = st.draft !== null ? st.draft : String(st.logS);
+  input.disabled = st.busy;
+  input.addEventListener("input", () => { st.draft = input.value; });
+  label.appendChild(input);
+  row.appendChild(label);
+  const save = el("button", null, "Save");
+  save.type = "button";
+  save.disabled = st.busy;
+  save.addEventListener("click", () => {
+    const n = loopLagParse(input.value);
+    if (n === null) {
+      st.error = "The threshold must be a number of seconds >= 0.";
+      renderWorkspaces();
+      return;
+    }
+    st.error = "";
+    saveLoopLagSetting({ log_s: n });
+  });
+  row.appendChild(save);
+  card.appendChild(row);
+  const toggle = el("label", "qa-nudge-toggle");
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.id = "loop-lag-sample";
+  box.checked = st.sample;
+  box.disabled = st.busy;
+  box.addEventListener("change", () => saveLoopLagSetting({ sample: box.checked }));
+  toggle.append(box, " Sample the loop thread's stack during a stall");
+  card.appendChild(toggle);
+  if (st.sample && !(st.logS > 0)) {
+    card.appendChild(el("p", "wf-note", "The sampler runs only while the stall log is on (threshold above 0)."));
+  }
+  if (st.defaults) {
+    card.appendChild(el("p", "wf-note",
+      `Defaults: ${st.defaults.log_s}s, sampler ${st.defaults.sample ? "on" : "off"}.`));
+  }
+  card.appendChild(el("p", "wf-note", loopLagNowLine(st.running)));
+  const pending = loopLagPendingLine(st);
+  if (pending) card.appendChild(el("p", "wf-note", pending));
   return card;
 }
 
