@@ -195,8 +195,11 @@ check("...the workflow text survives", parts.includes("sess-cflow2-text"), true)
 check("...the run link survives", parts.includes("sess-cflow-link"), true);
 check("...and the line is still a native link", line(rows.s1).tag, "a");
 
-/* 6. The stylesheet gives the two verdicts different colours, and neither
-   one promises a press (`cursor` is not set to pointer here). */
+/* 6. The stylesheet gives the two verdicts different colours. The mark's own
+   rule sets no `cursor`: it inherits the pointer from `.sess-cflow2`, which
+   is a link to the run page. That pointer is honest -- pressing the row opens
+   the run, it does not apply the definition -- so nothing here tries to take
+   it away. */
 const readyRule = css.slice(css.indexOf("#session-list .sess-cflow2-defupd-ready"));
 const blockedRule = css.slice(css.indexOf("#session-list .sess-cflow2-defupd-blocked"));
 const readyColour = (readyRule.match(/color:\s*(#[0-9a-f]{6})/i) || [])[1];
