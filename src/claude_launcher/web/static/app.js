@@ -66804,6 +66804,25 @@ function noticeFoldTwoRow(node) {
     && node.parentNode.id === "notices";
 }
 
+/* Whether a card's title would be cut if it were held to one line — the
+   way the folded two-row rule in style.css draws it (nowrap, ellipsis).
+   A phone card with only a title and its age line used to stay unfolded,
+   and a title that wrapped made it three rows (claunch-8czp7.8): such a
+   card folds when its title is cut, and the toggle shows the whole title.
+   Measured under the same overflow the fold applies, so the × floated
+   beside the title narrows the line here as it does there. */
+function noticeFoldTitleCut(node) {
+  const title = [...node.children].find((c) =>
+    /(?:^|\s)notice-title(?:\s|$)/.test(c.className || ""));
+  if (!title || !title.style) return false;
+  const was = [title.style.whiteSpace, title.style.overflow];
+  title.style.whiteSpace = "nowrap";
+  title.style.overflow = "hidden";
+  const cut = title.scrollWidth > title.clientWidth;
+  [title.style.whiteSpace, title.style.overflow] = was;
+  return cut;
+}
+
 function noticeFoldSet(node, toggle, flip) {
   const folded = flip ? !node.classList.contains("folded") : true;
   node.classList.toggle("folded", folded);
@@ -66849,8 +66868,10 @@ function noticeFoldClassify(node) {
     if (!keep(child)) fold.appendChild(child);
   }
   // Nothing but chrome: nothing to fold (a phone card still folds its
-  // secondary presses away).
-  if (!fold.childNodes.length && !secondary) return;
+  // secondary presses away, and a title-only phone card whose title does
+  // not fit one line still folds to it — claunch-8czp7.8).
+  if (!fold.childNodes.length && !secondary
+      && !(twoRow && noticeFoldTitleCut(node))) return;
   if (twoRow) node.classList.add("fold-two-row");
   node.insertBefore(fold, actions || null);
   const toggle = el("button", "wf-btn notice-fold-toggle", "▸ more");
