@@ -73,6 +73,17 @@ def norm_t(value: Any) -> Optional[str]:
         return None
 
 
+def _gate_deadline(card: dict) -> Dict[str, Any]:
+    """``{"deadline": <ISO>}`` from a v2 gate card's ``closes_at``, else ``{}``.
+
+    The rail writes ``closes_at`` in epoch seconds; ``projection``
+    ``decision_words`` parses ISO, so it is normalized here rather than
+    handed on raw (claunch-pgsuo.1). A card without the key -- every card a
+    kind other than a v2 gate writes -- adds nothing to the payload."""
+    iso = norm_t(card.get("closes_at")) if isinstance(card, dict) else None
+    return {} if iso is None else {"deadline": iso}
+
+
 def session_category(s: dict) -> str:
     """The daemon's seven partitions (daemon/session.py session_category), from the API row."""
     if s.get("archived_at"):
@@ -256,7 +267,15 @@ class Collector:
                 "body": card.get("prompt_md") or card.get("prompt") or card.get("question") or "",
                 "payload": {"gate_kind": g.get("kind"), "card": card, "cwd": g.get("cwd"),
                             "scope": g.get("scope"), "workflow": g.get("workflow"),
-                            "item": g.get("item"), "run_id": g.get("run_id")},
+                            "item": g.get("item"), "run_id": g.get("run_id"),
+                            # when the window this gate sits in closes
+                            # (claunch-pgsuo.1). ``projection.decision_words``
+                            # raises ``expiring`` from this top-level key, so
+                            # a v2 person gate can finally read as about to
+                            # close instead of as one that waits forever.
+                            # ``card.closes_at`` is epoch seconds from the
+                            # rail; the projection parses ISO, so convert.
+                            **_gate_deadline(card)},
             })
         return self.l.upsert_events(rows)
 

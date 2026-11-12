@@ -1449,6 +1449,7 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
             "options": [{"name": o.get("name"), "description": o.get("description") or ""}
                         for o in c.get("options") or []],
             **_rail_opened(c.get("opened_at")),
+            **_rail_closes(c.get("closes_at")),
         })
     # An ask a routed group holds for the driver's parent (claunch-rbn72)
     # carries a card too. ``owed`` lists it (``runtime.parent_asked``), so the
@@ -1483,6 +1484,7 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
                 {"name": runtime.ASK_DECLINE, "description": "the task finishes declined"}],
             "recommended": q.get("recommended") if isinstance(q, dict) else None,
             **_rail_opened(a.get("opened_at")),
+            **_rail_closes(a.get("closes_at")),
         })
     for lim in payload.get("loop_limits") or []:
         out.append({"kind": runtime.HOLD_LOOP, "instance": lim.get("instance"),
@@ -1520,6 +1522,20 @@ def _rail_opened(value: Any) -> Dict[str, Any]:
     the daemon's."""
     at = _epoch(value)
     return {} if at is None else {"opened_at": at}
+
+
+def _rail_closes(value: Any) -> Dict[str, Any]:
+    """``{"closes_at": <epoch>}`` when the gate sits inside a ``timeout``
+    window, else ``{}``.
+
+    This is the enclosing ``timeout`` node's deadline, not the gate's own:
+    a person's ``choose`` has no clock, and an ask's ``deadline`` is the
+    routing group's and is cleared once it falls to a person
+    (claunch-pgsuo.1). A run with no enclosing window leaves the key out
+    entirely, so an older card reader sees exactly the payload it saw
+    before."""
+    at = _epoch(value)
+    return {} if at is None else {"closes_at": at}
 
 
 #: ``(cwd, scope) -> (stamp, entry)``. The rail polls every few seconds for
@@ -1750,8 +1766,16 @@ def run_timers(payload: dict, scope: str) -> List[dict]:
     for a in payload.get("asks") or []:
         label = a.get("label") or a.get("node") or "ask"
         asked = ", ".join(h for h in a.get("asked") or [] if h)
+        # The ask's own ``deadline`` is the routing group's clock and is
+        # cleared when it falls to a person (``_ask_fall``); ``closes_at`` is
+        # the enclosing ``timeout`` window, which is what actually cancels a
+        # person's card. Prefer whichever fires first (claunch-pgsuo.1).
+        due = a.get("deadline")
+        closes = _epoch(a.get("closes_at"))
+        if closes is not None and (not isinstance(due, (int, float)) or closes < due):
+            due = closes
         out.append(st.timer(
-            "cflow2", "ask", f"{scope}:{a.get('instance')}", f"{label} · ask", a.get("deadline"),
+            "cflow2", "ask", f"{scope}:{a.get('instance')}", f"{label} · ask", due,
             state=st.STATE_WAITING, scope=scope,
             detail=f"ask of {label} moves on past its deadline"
                    + (f" (asked: {asked})" if asked else "")))

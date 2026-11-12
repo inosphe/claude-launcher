@@ -440,6 +440,21 @@ ask:
   판정을 쓴다(claunch-hbmhk.1.1): `activity()`의 대기 판정과 `actionCount()`의
   빚진 것 수는 `gated`이면서 `blocking !== false`인 런만 세므로, 선택만 열려 있는
   세션은 「응답·작업 대기」가 아니라 「유휴」로 남고 좌측 배지 수에 더해지지 않는다.
+- 사람 게이트의 창이 닫히는 시각(claunch-pgsuo.1): `/api/cflow2/rail`의 `answers[]`
+  항목과 `flow_status`의 `asks`·`choices` 항목은 감싸는 `timeout` 노드의 기한을
+  `closes_at`(ISO)으로 싣는다. `deadline`과 다른 필드다 — `deadline`은 응답자
+  라우팅 그룹의 기한이고 사람에게 내려오면 `_ask_fall`이 `None`으로 지우는 반면,
+  `closes_at`은 그 게이트를 감싼 창이 닫히는 시각이다. `choose`는 사람에게 자기
+  기한이 없으므로 이 값만 갖는다. 인스턴스의 부모 사슬을 올라 `ir.T_TIMEOUT`이고
+  `frame["phase"] == "body"`인 인스턴스의 `frame["deadline"]` 가운데 **최솟값**을
+  쓴다(중첩이면 먼저 닫히는 창이 답이다. 이미 `else`로 간 창은 더 이상 경계가
+  아니다). 값을 내는 곳은 `runtime.enclosing_deadline`이고, 레일 답변에서는
+  `cflow2_web._rail_closes`가 epoch 초로 바꿔 싣는다. 감싸는 창이 없는 런은 키를
+  아예 넣지 않는다(이 필드가 생기기 전의 payload와 같은 모양). 타임라인의 게이트
+  행은 카드의 `closes_at`을 payload 최상위 `deadline`(ISO)으로 옮겨 실어
+  `projection.decision_words`의 `expiring`(30분 이내)이 v2 사람 게이트에도 서게
+  한다(`timeline/collect._gate_deadline`). 화면에 남은 시간을 그리는 일은
+  `claunch-al7b9.6`이 맡는다 — 여기까지가 그쪽이 읽을 값의 출처다.
 - 질문 본문의 markdown(claunch-ns4kd): `/api/cflow2/rail`의 `answers[]` 항목은
   `prompt`(한 줄로 접고 400자에서 자른 값 — 터미널 스트립과 상태 줄이 읽는다)와
   `prompt_md`(ask가 쓴 그대로의 줄바꿈을 보존하고 1600자에서 자른 값)를 함께 싣는다.
@@ -4264,7 +4279,7 @@ PR은 닫고 브랜치는 지웠다.
 | 값 | 대기 | 만료·판정 불가 |
 |---|---|---|
 | true | `closure-wait`, `seconds` 없음 | 판정 불가 세 번이면 `plan-wait-unclear`(사람이 계속 기다림·진행을 고른다) |
-| false | `closure-wait-timed`, `seconds: 180` | `timeout`·`undecidable` 모두 정산으로 진행한다(저널에 wait 결과가 남는다) |
+| false | `closure-wait-timed`, `seconds: 60` | `timeout`·`undecidable` 모두 정산으로 진행한다(저널에 wait 결과가 남는다) |
 
 ## 11. 단계
 
