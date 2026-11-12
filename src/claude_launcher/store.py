@@ -565,6 +565,14 @@ DAEMON_DEFAULTS = {
     # qa_nudge_cooldown seconds have passed. The key is never a config value:
     # it is the 0600 file the settings page writes (<daemon dir>/jev.key) or
     # the environment variable jev_api_key_env names. Read LIVE every tick.
+    # Automatic nudges from a session's shell (daemon/shell_nudge.py,
+    # claunch-2v5cp): input typed into, or output from, the session's cli
+    # pane shell types a [claunch nudge] block into that session's terminal.
+    # At most one per shell_activity_nudge_cooldown seconds; events inside
+    # the cooldown are held and sent as one nudge when it ends. Output before
+    # a shell's first input (its prompt) does not count. Read live.
+    "shell_activity_nudge": True,
+    "shell_activity_nudge_cooldown": 15.0,
     "qa_nudge": False,
     "qa_nudge_min_confidence": 0.6,
     "qa_nudge_cooldown": 300.0,

@@ -2920,6 +2920,8 @@ _LIVE_KEYS = (
     "model_price_currency",
     "cflow_events", "prompter_url",
     "qa_nudge", "qa_nudge_min_confidence", "qa_nudge_cooldown",
+    # read by daemon/session_shells.py at each shell activity nudge
+    "shell_activity_nudge", "shell_activity_nudge_cooldown",
     "qa_nudge_max_chars", "jev_model", "jev_base_url", "jev_api_key_env",
     # read by the mega-thread router on every routing (claunch-v5nhp)
     "jev_model_megathread", "jev_model_qa_nudge",
