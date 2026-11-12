@@ -13331,6 +13331,14 @@ async def h_session_spawn(request: web.Request) -> web.Response:
     if root and actor.get("kind") != actors.AGENT:
         return json_error(400, "'root' is an agent's request for a top-level session; "
                           "a person creates one with the New session form")
+    # A handle the join will refuse is refused now, before the approval card:
+    # behind the card the agent only hears of it after a person approved a
+    # child that then comes up outside its mesh (claunch-ef6m4).
+    handle = str(body.get("handle") or "").strip()
+    if handle:
+        problem = mesh_mod.handle_problem(handle, str(body.get("name") or "").strip())
+        if problem:
+            return json_error(400, problem)
     # An agent's spawn waits behind the person's approval (claunch-iw5i8.16)
     # -- except a reviewer, which a workflow stands up at every landing and
     # the user chose to keep off the card.

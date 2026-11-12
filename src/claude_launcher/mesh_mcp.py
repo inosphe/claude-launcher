@@ -389,7 +389,11 @@ TOOLS = [
                     "description": (
                         "the child's handle in that mesh (default: its "
                         "session name). Its leading word picks the role "
-                        "unless 'role' is given"
+                        "unless 'role' is given. Must not look like a "
+                        "session name: 's' followed by a digit ('s7111', "
+                        "'s7193-rev') is refused with a 400 whose error "
+                        "names a handle to retry with -- start with the "
+                        "role or topic instead ('reviewer-s7193', 'worker-auth')"
                     ),
                 },
                 "role": {
@@ -1145,7 +1149,10 @@ TOOLS = [
         "description": (
             "Join this session to a mesh as a member. A session on this "
             "daemon joins at once; the handle defaults to the session name "
-            "and the role to the handle's leading word. Joining a mesh that "
+            "and the role to the handle's leading word. A handle you give "
+            "must not look like another session's name ('s' followed by a "
+            "digit, e.g. 's7111'): it is refused, and the error says which "
+            "handle to retry with. Joining a mesh that "
             "lives on another machine (a 'name@machine' address) without a "
             "'code' waits for that mesh's owner to approve — the answer then "
             "says so and carries the request id. Join first: 'connect_request' "
@@ -1423,7 +1430,7 @@ def call_tool(name: str, args: dict) -> dict:
         )
     if name == "join":
         return _client().post(
-            f"/api/mesh/{mesh}/join",
+            f"/api/mesh/{mesh}/members",
             {
                 "session": _session(),
                 "handle": str(args.get("handle") or ""),

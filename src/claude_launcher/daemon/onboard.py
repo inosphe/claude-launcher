@@ -73,7 +73,7 @@ from ..cflow.model import WorkflowError
 from . import cflow2_web
 from . import harness as harness_mod, mcp_ready, mesh_roles, spawn_events
 from .harness import CLAUDE_HARNESS
-from .mesh import LEADER_IMPLIES, LEADER_ROLE, MeshError
+from .mesh import LEADER_IMPLIES, LEADER_ROLE, MeshError, handle_problem
 from .session import delivery_wake
 
 log = logging.getLogger(__name__)
@@ -535,6 +535,13 @@ def preflight(
     connect = tuple(
         str(h).strip() for h in (body.get("connect") or []) if str(h).strip()
     )
+    if handle:
+        # Refused before the session exists: the join would refuse the same
+        # handle, but by then the child is a terminal outside its mesh
+        # (claunch-ef6m4). Same words as the join, so an agent retries once.
+        problem = handle_problem(handle, session_name)
+        if problem:
+            raise OnboardError(problem)
 
     local_mesh = None
     if mesh:

@@ -1465,7 +1465,9 @@ def register(sub) -> None:
                    help="a local mesh, or 'mesh@machine' to join the mesh "
                         "owned by that machine's daemon (relay name)")
     p.add_argument("--as", dest="handle", metavar="HANDLE",
-                   help="handle inside the mesh (default: the session name)")
+                   help="handle inside the mesh (default: the session name); "
+                        "'s' + digit (s7111) is refused unless it is the "
+                        "session's own name")
     p.add_argument("--role", help="member role (default: inferred from the handle)")
     p.add_argument(
         "--subrole", dest="subroles", action="append", metavar="ROLE",
@@ -1575,7 +1577,9 @@ def register(sub) -> None:
     p.add_argument("session", nargs="?",
                    help="session on that daemon (omit to pick from a list)")
     p.add_argument("--as", dest="handle", metavar="HANDLE", default=None,
-                   help="handle inside the mesh (default: the session name)")
+                   help="handle inside the mesh (default: the session name); "
+                        "'s' + digit (s7111) is refused unless it is the "
+                        "session's own name")
     p.add_argument("--role", help="member role (default: inferred from the handle)")
     p.add_argument(
         "--subrole", dest="subroles", action="append", metavar="ROLE",

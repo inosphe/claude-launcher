@@ -54,6 +54,13 @@ description: 실제 일감을 맡길 에이전트는 claunch MCP spawn으로 만
    `role`을 비우면 handle의 **첫 단어**로 역할이 추론된다(`worker_2`→worker,
    `qa-1`→reviewer, `moderator`→leader). 어느 역할도 가리키지 않는 handle만
    `free-role`로 떨어지고, handle을 세션 이름(`s1234`) 그대로 두면 그 경우다.
+
+   handle은 세션 이름처럼 보이면 안 된다. `s` 다음에 숫자가 오는 handle
+   (`s7111`, `s7193-rev`)은 그 세션 자신의 이름이 아니면 데몬이 거절한다.
+   읽는 쪽이 그것을 그 이름의 다른 세션으로 읽기 때문이다(claunch-ef6m4).
+   역할이나 주제로 시작하는 handle을 쓴다(`reviewer-s7193`, `worker-auth`,
+   `qa-1`). 거절되면 `spawn`·`join`이 실패하고, 오류 문구가 이유와 다시 쓸
+   handle의 형태를 적는다. 그 문구대로 handle을 바꿔 한 번 다시 요청한다.
    메시가 하나도 없어서 자식을 위해 새로 열리는 경우에도 그 mesh 요청과
    무관하게 `free-role`로 들어간다(그때는 팀이 없어 자리를 받을 곳이 없고,
    그 사실이 나에게 경고로 온다).
