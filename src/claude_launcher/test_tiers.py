@@ -47,11 +47,13 @@ TAIL_VARIANT = "tail"
 #: "which module covers this file"; this answers "does this change make the
 #: tail a part of the answer".
 #:
-#: Measured, one module selected: ``tests/web/*.cjs`` -> 86 tail tests, all of
-#: them ``test_browser_harness``. Widest case, ``src/.../static/app.js`` ->
-#: 27 modules, 91 tail tests: the 86 harnesses plus 5 slow tests in other
-#: modules that the global ``-m`` drags in. So promoting costs what the
-#: selection costs, and the condition only decides whether it is paid.
+#: Measured 2026-11-12 at ``ea21f73a7`` + this branch, one module selected:
+#: ``tests/web/*.cjs`` -> 87 tail tests, all of them ``test_browser_harness``.
+#: Widest case, ``src/.../static/app.js`` -> 30 modules, 92 tail tests: the 87
+#: harnesses plus 5 slow tests in other modules that the global ``-m`` drags
+#: in. So promoting costs what the selection costs, and the condition only
+#: decides whether it is paid. The counts follow ``BROWSER_CHECKS``: a round
+#: that adds a harness moves them.
 HARNESS_PATHS = (
     "tests/web/",
     "src/claude_launcher/web/static/",

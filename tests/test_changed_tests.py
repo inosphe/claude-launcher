@@ -3937,9 +3937,9 @@ def test_the_tail_count_counts_the_receipts_own_selection(repo, tail_gate, monke
 
     Measured on a real sampled run: the argv is an ``@argsfile`` of core node
     ids, so counting it answered 0 for a 16-module selection whose topology
-    module alone holds 86 harnesses. The receipt then said ``tail_excluded:
-    true, tail_counts: 0`` -- two true-looking fields that together read as
-    "nothing was skipped".
+    module alone holds every browser harness. The receipt then said
+    ``tail_excluded: true, tail_counts: 0`` -- two true-looking fields that
+    together read as "nothing was skipped".
     """
     _write(repo, "src/pkg/mesh.py", "x = 2\n")
     seen = _stub_collection(monkeypatch)
