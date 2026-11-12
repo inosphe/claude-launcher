@@ -1081,12 +1081,18 @@ class Mesh:
         #: Authority side: per-peer fanout cursor — the PEER's log length as
         #: far as we know, i.e. the ``base`` of the next sync.
         self.link_cursors: Dict[str, int] = {}
-        #: Authority side: messages of ours each peer will never receive
-        #: because its backlog was written off (``PEER_GIVEUP_SECS``). Our
-        #: index of the peer's next message is ``link_cursors + link_skips``;
-        #: the peer's own log simply has no copy of the skipped stretch, so a
-        #: peer daemon needs no change to accept it. Absent = 0.
-        self.link_skips: Dict[str, int] = {}
+        #: Authority side: stretches of our log each peer will never receive
+        #: because its backlog was written off (``PEER_GIVEUP_SECS``), as
+        #: ``[anchor, length]`` pairs sorted by anchor. ``anchor`` is in the
+        #: PEER's log coordinates (its log length when the stretch was cut),
+        #: so our index for a peer log of length ``n`` is ``n`` plus every
+        #: length whose anchor is <= ``n`` (``_our_index``). Anchoring in the
+        #: peer's coordinates keeps the mapping right when a resync lowers
+        #: the cursor (the peer lost log): the stretch before the anchor is
+        #: sent again, the written-off stretch stays skipped. The peer's own
+        #: log simply has no copy of a skipped stretch, so a peer daemon
+        #: needs no change to accept it. Absent = nothing skipped.
+        self.link_skips: Dict[str, List[List[int]]] = {}
         #: Authority side: the last backlog write-off per peer, machine ->
         #: {at, failed, skipped, error} — what the peers row reports.
         self.peer_failed: Dict[str, dict] = {}
@@ -7906,7 +7912,7 @@ class MeshManager:
             # In the guest's own log index: a stretch written off for this
             # peer (link_skips) is not in its log, so our length would point
             # past everything it will ever receive.
-            "cursor": max(0, len(mesh.messages) - mesh.link_skips.get(machine, 0)),
+            "cursor": max(0, len(mesh.messages) - self._skipped_total(mesh, machine)),
             "member_edges": dict(mesh.member_edges),
         }
 
@@ -8814,7 +8820,26 @@ class MeshManager:
 
     def _link_pos(self, mesh: Mesh, machine: str) -> int:
         """Our index of the next message ``machine`` has not been sent."""
-        return mesh.link_cursors.get(machine, 0) + mesh.link_skips.get(machine, 0)
+        return self._our_index(mesh, machine, mesh.link_cursors.get(machine, 0))
+
+    @staticmethod
+    def _our_index(mesh: Mesh, machine: str, peer_len: int) -> int:
+        """Our log index that follows a peer log of ``peer_len`` messages:
+        ``peer_len`` plus every written-off stretch anchored at or below it."""
+        return peer_len + sum(
+            k for a, k in mesh.link_skips.get(machine, ()) if a <= peer_len
+        )
+
+    @staticmethod
+    def _skipped_total(mesh: Mesh, machine: str) -> int:
+        return sum(k for _a, k in mesh.link_skips.get(machine, ()))
+
+    @staticmethod
+    def _next_anchor(mesh: Mesh, machine: str, peer_len: int) -> Optional[int]:
+        """The first skip anchor above ``peer_len`` — a sync batch must stop
+        there, because our next message after it is past the skipped stretch."""
+        later = [a for a, _k in mesh.link_skips.get(machine, ()) if a > peer_len]
+        return min(later) if later else None
 
     def _hosted_by(self, mesh: Mesh, machine: str) -> List[str]:
         """Handles of the members ``machine`` hosts (blank = the authority)."""
@@ -8860,7 +8885,15 @@ class MeshManager:
         skipped = len(mesh.messages) - pos
         if skipped <= 0:
             return
-        mesh.link_skips[machine] = mesh.link_skips.get(machine, 0) + skipped
+        # One stretch from the peer's current length to our log end. A stretch
+        # anchored above that length lies inside the new one (the peer lost
+        # log, then went dark again), so it is folded in rather than counted
+        # twice; one anchored exactly there is extended.
+        cursor = mesh.link_cursors.get(machine, 0)
+        kept = [[a, k] for a, k in mesh.link_skips.get(machine, ()) if a < cursor]
+        before = sum(k for _a, k in kept)
+        kept.append([cursor, len(mesh.messages) - cursor - before])
+        mesh.link_skips[machine] = kept
         mesh.peer_failed[machine] = {
             "at": utcnow(),
             "failed": len(failed),
@@ -8979,6 +9012,11 @@ class MeshManager:
         now = time.monotonic()
         cursor = mesh.link_cursors.get(machine, 0)
         msgs = self._sync_batch(mesh.messages, self._link_pos(mesh, machine))
+        anchor = self._next_anchor(mesh, machine, cursor)
+        if anchor is not None:
+            # Our log is contiguous only up to the next written-off stretch;
+            # the batch after it starts past the stretch (_link_pos).
+            msgs = msgs[:anchor - cursor]
         nudges = mesh.pending_nudges.pop(machine, []) if first else []
         policy_on = any(
             bool(sec.get("enabled"))
@@ -9055,8 +9093,9 @@ class MeshManager:
         if "resync" in resp:
             # Our cursor was stale (state loss on either side): adopt the
             # guest's true position; the next flush sends the real tail. A
-            # written-off stretch stays skipped — the peer's length moved,
-            # not what it was owed.
+            # written-off stretch stays skipped: it is anchored in the peer's
+            # log coordinates, so a lower position re-sends what came before
+            # the anchor and still steps over the stretch (_our_index).
             try:
                 mesh.link_cursors[machine] = max(0, int(resp["resync"]))
             except (TypeError, ValueError):
@@ -10347,8 +10386,9 @@ class MeshManager:
                         if isinstance(v, list)
                     }
                     mesh.link_skips = {
-                        str(k): int(v)
+                        str(k): sorted([int(a), int(n)] for a, n in v)
                         for k, v in (raw.get("link_skips") or {}).items()
+                        if isinstance(v, list)
                     }
                     mesh.peer_failed = {
                         str(k): dict(v)
@@ -10447,7 +10487,7 @@ class MeshManager:
             doc = {"members": mesh.cursors, "links": mesh.link_cursors}
             # Absent until a peer's backlog is first written off, like the
             # keys below: an older daemon reading the file sees no new key.
-            skips = {m: n for m, n in mesh.link_skips.items() if n}
+            skips = {m: v for m, v in mesh.link_skips.items() if v}
             if skips:
                 doc["link_skips"] = skips
             if mesh.peer_failed:

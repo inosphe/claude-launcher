@@ -788,7 +788,7 @@ def test_unreachable_peer_backlog_is_written_off(home, tmp_path):
         # still inside the window: retried, not written off
         mesh_a.peer_status["pcB"]["retry_at"] = 0.0
         await mm_a._flush_guest(mesh_a, "pcB")
-        assert mesh_a.link_skips.get("pcB", 0) == 0
+        assert not mesh_a.link_skips.get("pcB")
 
         # past the window: written off
         tail = len(mesh_a.messages) - guest_len
@@ -821,7 +821,7 @@ def test_unreachable_peer_backlog_is_written_off(home, tmp_path):
         mm_a2 = MeshManager(mgr, settle=0.05, root=tmp_path / "meshA")
         mm_a2.load_all()
         mesh_a2 = mm_a2.get("m")
-        assert mesh_a2.link_skips["pcB"] == tail
+        assert mesh_a2.link_skips["pcB"] == [[guest_len, tail]]
         assert mesh_a2.peer_failed["pcB"]["failed"] == 2
 
         # reconnect: only what came after the write-off reaches pcB, and the
@@ -845,6 +845,80 @@ def test_unreachable_peer_backlog_is_written_off(home, tmp_path):
         await mgr.shutdown_all()
 
     asyncio.run(run())
+
+
+def test_written_off_peer_that_lost_log_gets_the_delivered_prefix_again(
+    home, tmp_path
+):
+    """claunch-n10kx review (s6535-rev): a resync that LOWERS the cursor (the
+    peer lost log after a write-off) re-sends what came before the written-off
+    stretch and still steps over the stretch. With the skip kept as one offset
+    added to the cursor, the next sync started ``skipped`` messages too late:
+    the lost prefix never came back and the flush reported the peer in step."""
+    _register_py_harness()
+    from claude_launcher.daemon import mesh as mesh_mod
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path)
+        mesh_a, mesh_b = mm_a.get("m"), mm_b.get("m")
+        pre = [await mm_a.send("m", "alice", "bob", f"pre{i}") for i in range(2)]
+        assert await mm_a._flush_guest(mesh_a, "pcB") is True
+        guest_len = len(mesh_b.messages)
+        assert [m["id"] for m in mesh_b.messages[-2:]] == [p["id"] for p in pre]
+
+        _break_transport(mm_a)
+        to_bob = [await mm_a.send("m", "alice", "bob", f"b{i}") for i in range(3)]
+        await mm_a._flush_guest(mesh_a, "pcB")
+        status = mesh_a.peer_status["pcB"]
+        status["down_since"] -= mesh_mod.PEER_GIVEUP_SECS + 1
+        status["retry_at"] = 0.0
+        await mm_a._flush_guest(mesh_a, "pcB")
+        tail = mesh_a.peer_failed["pcB"]["skipped"]
+        assert mesh_a.link_skips["pcB"] == [[guest_len, tail]]
+
+        # the peer loses the last two messages of its log (pre0, pre1), as a
+        # restored older state would: its seen-id set goes with them
+        for lost in mesh_b.messages[guest_len - 2:]:
+            mesh_b.seen_ids.discard(lost["id"])
+        del mesh_b.messages[guest_len - 2:]
+
+        _wire({"pcA": mm_a, "pcB": mm_b})
+        mesh_a.peer_status["pcB"]["retry_at"] = 0.0
+        after = await mm_a.send("m", "alice", "bob", "after")
+        # first call answers resync (cursor lowered), the next one catches up
+        await mm_a._flush_guest(mesh_a, "pcB")
+        mesh_a.peer_status["pcB"]["retry_at"] = 0.0
+        assert await mm_a._flush_guest(mesh_a, "pcB") is True
+
+        ids = [m["id"] for m in mesh_b.messages]
+        assert ids[guest_len - 2:guest_len] == [p["id"] for p in pre]
+        assert not any(sent["id"] in ids for sent in to_bob)
+        assert ids[-1] == after["id"]
+        assert mesh_a.link_cursors["pcB"] == len(mesh_b.messages)
+        assert mm_a._link_pos(mesh_a, "pcB") == len(mesh_a.messages)
+        # the stretch stays where it was cut: no second write-off happened
+        assert mesh_a.link_skips["pcB"] == [[guest_len, tail]]
+
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_skip_stretches_map_peer_length_to_our_index():
+    """The mapping the sync rides on: a peer log of length n follows our
+    index n + every stretch anchored at or below n; a batch stops at the
+    next anchor above n; a new write-off below an older anchor folds it in."""
+    from types import SimpleNamespace
+
+    mesh = SimpleNamespace(link_skips={"p": [[4, 10], [6, 3]]})
+    idx = MeshManager._our_index
+    assert [idx(mesh, "p", n) for n in (0, 3, 4, 5, 6, 7)] == [0, 3, 14, 15, 19, 20]
+    assert MeshManager._next_anchor(mesh, "p", 3) == 4
+    assert MeshManager._next_anchor(mesh, "p", 4) == 6
+    assert MeshManager._next_anchor(mesh, "p", 6) is None
+    assert MeshManager._skipped_total(mesh, "p") == 13
+    assert idx(mesh, "q", 5) == 5
 
 
 # --------------------------------------------------------------------------- #
