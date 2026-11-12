@@ -1908,6 +1908,13 @@ def base_receipt_path(
     # The tail changes which tests ran, so it is part of the key: a
     # ``--with-tail`` round must not read a receipt a core-only run left
     # behind (claunch-yydhs.1.1).
+    #
+    # Spelled ``-tail`` here and ``@tail`` on the targeted key
+    # (:func:`selection_key`). The two names are not interchangeable because
+    # the schemes are not: this one appends a positional suffix before the
+    # interpreter tag, while the targeted name carries the variant as one
+    # field among several (``@full``, ``@sampling:0.3``). Same fact, spelled
+    # where each name has room for it.
     tail = "-tail" if with_tail else ""
     return receipts_dir(repo, override) / (
         f"base-{commit}-{selection_key(files, deselect)}"
@@ -2173,6 +2180,19 @@ def collect_without_core_filter(cmd: List[str]) -> List[str]:
     Drops the ``-m`` core expression and the xdist width (collection needs no
     workers) and keeps everything else -- paths and ``--deselect`` -- so what
     it collects is what the tier would have run had it not left the tail out.
+
+    Only the exit status is read here, so the doubled ``-q`` a command from
+    :func:`build_command` ends up with is harmless: two of them change the
+    summary line, and nothing on this path parses it. :func:`count_tail_tests`
+    does parse a summary, which is why it builds its own command with exactly
+    one (claunch-swoah).
+
+    **The doubled ``-q`` is still here and was not fixed in this round.** It
+    is harmless for today's only caller (:func:`selection_is_all_tail` reads
+    the exit status and nothing else), and leaving it keeps the round's
+    change small. Whoever adds a caller that parses this output hits the same
+    trap that made ``tail_counts`` report ``None`` on every real run -- fix it
+    then, and do not assume this round already did.
     """
     out: List[str] = []
     skip = 0
@@ -2187,6 +2207,74 @@ def collect_without_core_filter(cmd: List[str]) -> List[str]:
         else:
             out.append(arg)
     return [*out, "--collect-only", "-q"]
+
+
+def count_tail_tests(
+    repo: Path,
+    files: List[str],
+    *,
+    deselect: tuple = (),
+    environment: Optional[dict[str, str]] = None,
+) -> Optional[int]:
+    """How many tests in ``files`` sit in the tail, by collection only.
+
+    The receipt records this because the tier's central fact -- "these tests
+    did not run" -- used to be visible only to whoever read the ``-m`` in the
+    command. The receipt is the measurement; no count is parked here, because
+    the tail grows with ``BROWSER_CHECKS`` and this round watched master add
+    two harnesses (86 -> 89) while such a number sat in this docstring.
+
+    Counted over ``files``, which is the receipt's own ``selection``, and
+    **not** over the run's argv. The two differ for a sampled run, whose argv
+    is an ``@argsfile`` of core node ids: counting that answers 0 for a
+    selection holding only harnesses, and a reader pairing ``tail_excluded:
+    true`` with ``tail_counts: 0`` would conclude nothing was skipped.
+
+    None when the collection could not tell -- the receipt then says nothing
+    about the tail rather than zero, and the two are not the same statement.
+
+    The command is built here rather than taken from the run. ``build_command``
+    is a seam the tests replace with a stand-in, and a counter that went
+    through it spawned the stand-in a second time -- which showed up as a run
+    count nobody wrote (claunch-swoah, 36 tests). This is a counting run, so it
+    states its own command: the modules, one ``-q``, the tail selector, no
+    basetemp, no xdist.
+
+    It also **does not write to the tree it is measuring**. Collecting imports
+    the modules, and pytest drops ``__pycache__`` beside them; on this
+    repository ``.gitignore`` hides that from ``worktree_tree``, and on a
+    repository without one the tree moves under the run's own feet (measured:
+    a receipt filed under ``94b92b1d`` while the tree read ``fc46dde0`` by the
+    time the test looked). The receipt is keyed by the tree as it was before
+    the count, so a counter that changes it is measuring something else.
+    """
+    if not files:
+        return None
+    collect = [
+        "uv", "run", "--no-sync", "pytest", *files, "-q",
+        "-m", test_tiers.TAIL_MARKER, "--collect-only", "-p", "no:cacheprovider",
+    ]
+    for nodeid in deselect:
+        collect += ["--deselect", nodeid]
+    counting_env = dict(os.environ if environment is None else environment)
+    counting_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        done = subprocess.run(
+            collect, cwd=str(repo), capture_output=True, text=True,
+            errors="replace", env=counting_env,
+        )
+    except OSError:
+        return None
+    if done.returncode not in (0, _PYTEST_NO_TESTS):
+        return None
+    # ``86/382 tests collected``: the count is the *first* number. The slash
+    # group has to bind without a space, or the pattern skips ``86/`` and
+    # answers 382 -- the whole selection, which would report the tail as
+    # everything (measured: this read 382 for a real 86).
+    found = re.search(r"(\d+)(?:/\d+)?\s+tests?\s+collected", done.stdout)
+    if found is not None:
+        return int(found.group(1))
+    return 0 if "no tests ran" in done.stdout or done.returncode == _PYTEST_NO_TESTS else None
 
 
 def selection_is_all_tail(
@@ -2336,6 +2424,15 @@ def run_and_record(
         REUSE_FIELD: reuse,
         # The run mode when it is not partial; part of the key (selection_key).
         "variant": variant,
+        # Did this run leave the tail to the sweep, and how much did that
+        # leave out. The command in this same file says so to anyone who reads
+        # the ``-m``, but a reader came to the receipt to learn what the green
+        # covers, and "nothing was left out" is the whole difference between a
+        # harness edit answered and a harness edit skipped (claunch-swoah).
+        "tail_excluded": tail_excluded,
+        "tail_counts": count_tail_tests(
+            repo, files, deselect=deselect, environment=environment
+        ),
     }
     if extra:
         receipt.update(extra)
@@ -2494,6 +2591,54 @@ def collect_nodeids(
     ]
 
 
+def tail_reason_for(mode: str, *, forced: bool, promotes: bool) -> Optional[str]:
+    """Which door this run came in through, as the receipt spells it.
+
+    ``None`` means the tail was left out, which is the default and the only
+    answer that is not an exception. The three others name their door so a
+    reader cannot mistake a hand-forced run for one this gate promoted
+    (``claunch-swoah``).
+
+    Ordered: ``full`` runs with the tail because the whole suite is every
+    test, and it does so whether or not ``--with-tail`` was typed, so it is
+    asked first. ``--with-tail`` is a person's instruction and outranks the
+    gate's own judgement -- both lift the same tail, but the receipt must say
+    which one asked.
+    """
+    if mode == test_tree.FULL:
+        return test_tree.FULL
+    if forced:
+        return "--with-tail"
+    if promotes:
+        return "harness"
+    return None
+
+
+def receipt_variant(mode: str, mode_variant: str, with_tail: bool) -> str:
+    """The receipt key's variant: the run mode and the tail, as two axes.
+
+    They used to be one field, and the tail was not in it at all. A run that
+    lifted the tail therefore filed its green under the same name as the
+    core-only run it exists to be the exception to, and each silently answered
+    for the other (``claunch-swoah``).
+
+    ``full`` already implies the tail (``with_tail = args.with_tail or mode ==
+    FULL``), so it keeps its own spelling -- appending ``+tail`` there would
+    move every full run's key to say something the name already says.
+
+    ``sampling`` collapses rather than composes: a promoted sampling run is not
+    a sample. ``run_sampled`` is skipped when the tail is lifted and the whole
+    selection runs, so keeping the rate in the name would assert "this green
+    covers 30% of the selection" about a run that covered all of it
+    (``claunch-ce872``).
+    """
+    if not with_tail or mode == test_tree.FULL:
+        return mode_variant
+    if mode == test_tree.SAMPLING or not mode_variant:
+        return test_tiers.TAIL_VARIANT
+    return f"{mode_variant}+{test_tiers.TAIL_VARIANT}"
+
+
 def sampling_variant(rate: float, seed: Optional[str]) -> str:
     """The receipt-key variant of a sampled run (see :func:`selection_key`).
 
@@ -2544,6 +2689,7 @@ def run_sampled(
     reuse: Optional[dict],
     rate: float,
     seed: Optional[str],
+    tail_reason: Optional[str] = None,
 ) -> int:
     """The ``sampling`` mode: a sampled pass, then the failed nodes in full.
 
@@ -2579,7 +2725,7 @@ def run_sampled(
             environment=environment, window=grant.receipt(), deselect=deselect,
             included=included, known_failures=known_failures,
             compare_at=compare_at, reuse=reuse, variant=variant,
-            extra={"mode": test_tree.SAMPLING, "sample": None},
+            extra={"mode": test_tree.SAMPLING, "sample": None, "tail_reason": tail_reason},
         )
 
     sample_record = {
@@ -2605,7 +2751,8 @@ def run_sampled(
             # Red pass 1 is answered by pass 2, not by a base run of the
             # whole selection; pass 2 makes the comparison.
             compare_at=None, reuse=reuse, variant=variant,
-            extra={"mode": test_tree.SAMPLING, "pass": 1, "sample": sample_record},
+            extra={"mode": test_tree.SAMPLING, "pass": 1, "sample": sample_record,
+                   "tail_reason": tail_reason},
             output_lines=lines,
         )
     finally:
@@ -2648,7 +2795,7 @@ def run_sampled(
         extra={
             "mode": test_tree.SAMPLING, "pass": 2, "sample": sample_record,
             "first_pass_failures": failed, "expanded_nodes": nodes,
-            "expanded_modules": modules,
+            "expanded_modules": modules, "tail_reason": tail_reason,
         },
     )
 
@@ -2850,12 +2997,15 @@ def main(argv: Optional[list] = None) -> int:
         print(f"cannot tell: --sample-rate {args.sample_rate} is outside 0..1")
         return CANNOT_TELL
     with_tail = args.with_tail or mode == test_tree.FULL
+    # The mode's own identity, kept apart from the tail because they are two
+    # axes of one receipt key (claunch-ce872): a sampled green must not answer
+    # for a run of all the modules. Spelled as it always was, so no receipt
+    # already on disk moves.
+    mode_variant = ""
     if mode == test_tree.SAMPLING and not with_tail:
-        variant = sampling_variant(args.sample_rate, args.seed)
+        mode_variant = sampling_variant(args.sample_rate, args.seed)
     elif mode == test_tree.FULL:
-        variant = test_tree.FULL
-    else:
-        variant = ""
+        mode_variant = test_tree.FULL
 
     repo, how_repo = _resolve_repo(args.repo)
     # Printed before anything is measured, because every number below is
@@ -2993,6 +3143,52 @@ def main(argv: Optional[list] = None) -> int:
         )
         files, included = ["tests"], []
 
+    # A change that reached a browser harness lifts the tail for this run
+    # (claunch-swoah). Without it the tier answers a harness edit with a green
+    # about the 296 tests left after the 86 that matter were removed -- which
+    # is exactly what happened on claunch-q72iy's round (T0 1123 green, the
+    # edited harness red).
+    #
+    # This is a property of the change, not of the markers: ``browser`` still
+    # means "slow", the tail is still what the sweep owns, and a round that
+    # touched no harness pays nothing. ``-m`` is global, so lifting it lifts
+    # every tail test in the selection -- one per harness when the selection is
+    # the topology module alone, plus the handful of slow tests in other
+    # modules that the global ``-m`` drags in when it is the 30 modules
+    # ``app.js`` reaches. The receipt's ``tail_counts`` carries the number for
+    # the run; none is parked here. Explicit ``--with-tail`` says the same
+    # thing by hand.
+    promoted = with_tail
+    # Whether this run lifts the tail is one decision; *how* it came to be
+    # lifted is a second. They are asked separately so the label cannot be
+    # the thing that makes the promotion happen -- coupling them meant that
+    # changing what the receipt says about the harness door also silently
+    # stopped the harness door from promoting (measured: a mutation of the
+    # label alone reddened four tests, three of them about the promotion).
+    if mode != test_tree.FULL and not args.with_tail and test_tiers.promotes_tail(paths):
+        promoted = True
+        print(
+            "promoted: this change reaches the browser harnesses "
+            f"({', '.join(p for p in test_tiers.HARNESS_PATHS)}), so this run "
+            "lifts the slow tail instead of leaving it to the sweep "
+            "(claunch-swoah)."
+        )
+    # How the tail came to be lifted, spelled for the receipt: a later reader
+    # must not mistake a hand-forced run for one this gate decided to promote
+    # (claunch-swoah). None when the tail was left out, which is the default.
+    #
+    # Decided by :func:`tail_reason_for` rather than inline so all four doors
+    # are reachable from a unit test: a real ``full`` run needs a sweep-class
+    # window this suite cannot grant, so an inline ``full`` branch had no test
+    # at all (found by mutating it to ``None``: 213 still passed).
+    tail_reason = tail_reason_for(
+        mode, forced=args.with_tail, promotes=test_tiers.promotes_tail(paths)
+    )
+    # Everything below reads the tail from this one name: the command, the
+    # base comparison that must measure the same set (claunch-yydhs.1.1), the
+    # all-tail exit-5 answer, and the receipt key.
+    with_tail = promoted
+
     if not files:
         print(
             f"no test modules map to this change ({len(paths)} path(s) touched "
@@ -3001,9 +3197,13 @@ def main(argv: Optional[list] = None) -> int:
         )
         return 0                          # a pass, for --check too: see below
 
+    # The key has two axes here and they used to be one field; see
+    # :func:`receipt_variant` for the table and the reasons behind it.
+    variant = receipt_variant(mode, mode_variant, promoted)
+
     units = MAX_WORKERS if mode == test_tree.FULL else None
     cmd = build_command(
-        files, basetemp=args.basetemp, deselect=deselect, with_tail=with_tail,
+        files, basetemp=args.basetemp, deselect=deselect, with_tail=promoted,
         units=units,
     )
     print(
@@ -3039,12 +3239,14 @@ def main(argv: Optional[list] = None) -> int:
             file=sys.stderr,
         )
 
-    # A receipt does not record whether the tail ran, so --with-tail never
-    # stands on one: a green without the tail must not answer for a run that
-    # asks for it.
+    # A receipt filed before the tail was part of the key carries no record of
+    # whether the tail ran, so a run that lifts it never stands on one: a green
+    # without the tail must not answer for a run that asks for it. The key now
+    # says which it was, so the lookup uses the same variant the run will file
+    # under.
     found = (
         find_receipt(repo, tree, files, args.receipts, deselect, variant)
-        if tree is not None and not args.with_tail
+        if tree is not None
         else None
     )
 
@@ -3281,7 +3483,7 @@ def main(argv: Optional[list] = None) -> int:
                     if args.known_failures is not None else None
                 ),
                 compare_at=compare_at, reuse=reuse,
-                rate=args.sample_rate, seed=args.seed,
+                rate=args.sample_rate, seed=args.seed, tail_reason=tail_reason,
             )
         finally:
             grant.release()
@@ -3312,7 +3514,7 @@ def main(argv: Optional[list] = None) -> int:
             reuse=reuse,
             with_tail=with_tail,
             variant=variant,
-            extra={"mode": mode},
+            extra={"mode": mode, "tail_reason": tail_reason},
         )
     finally:
         grant.release()
