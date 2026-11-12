@@ -67573,8 +67573,11 @@ function gateRemindSave() {
 const QUIET_DECISION_STEPS = ["end-decision", "release-decision"];
 const QUIET_DECISION_WORKFLOW = "improv-worker-v2";
 const NOTICE_QUIET_KEY = "claunch.noticeQuietDecisions";
-/* What the one-time purge removed: `{removed, kept, at}`. Read by the
-   migration checklist and by anyone checking the removal actually ran. */
+/* What the one-time purge removed: `{removed, kept, passes, at}`. Read by the
+   migration checklist and by anyone checking the removal actually ran.
+   `removed` is the sum over every pass that managed to record itself, so a
+   pass repeated because the marker's own write failed does not erase the
+   count of the pass that did the work (claunch-x60fz). */
 const NOTICE_QUIET_REPORT_KEY = "claunch.noticeQuietDecisionsPurge";
 
 function noticeQuietName(text) {
@@ -67603,7 +67606,19 @@ function noticeQuietDecisionsPurge() {
     if (e.gate && noticeQuietName(e.title)) { gone.add(`${e.gate.type}:${e.gate.rid}`); continue; }
     keep.push(e);
   }
-  const report = { removed: before - keep.length, kept: keep.length, at: Date.now() };
+  // The report ACCUMULATES. The marker below can fail on its own, and when it
+  // does this pass runs again on the next load; that second pass has nothing
+  // left to drop, so a report holding only its own numbers would overwrite
+  // `removed: N` with `removed: 0` — a failed write turning into a stored
+  // record of success (claunch-x60fz). Summing keeps the earlier pass's count,
+  // and `passes` says how many recorded passes made up the sum.
+  const prior = noticeLoad(NOTICE_QUIET_REPORT_KEY, null) || {};
+  const report = {
+    removed: (Number(prior.removed) || 0) + (before - keep.length),
+    kept: keep.length,
+    passes: (Number(prior.passes) || 0) + 1,
+    at: Date.now(),
+  };
   // Every store the pass touches, and whether it took the write. The report
   // and the "already done" marker below are written only after all of these
   // have been attempted, so the numbers describe the pass that finished
@@ -67631,11 +67646,13 @@ function noticeQuietDecisionsPurge() {
   // The marker is what stops a second pass, and it follows the CLEANUP, not
   // the report. A cleanup that did not land must be retried, so no marker.
   // A cleanup that landed needs nothing more: if only the report's own write
-  // failed, the rows are gone either way and there is nothing to retry — a
-  // later pass would find nothing to drop and record `removed: 0`, which is
-  // a true statement about that later pass and a misleading one about this
-  // one. An absent report is the honest record of a report that could not
-  // be stored.
+  // failed, the rows are gone either way and there is nothing to retry. An
+  // absent report is the honest record of a report that could not be stored.
+  //
+  // The marker's own write can fail too, and then the next load runs this
+  // again. That is why the report accumulates: the retry finds nothing to
+  // drop, and summing keeps the first pass's `removed: N` instead of
+  // replacing it with `removed: 0` (claunch-x60fz).
   if (settled) noticeSave(NOTICE_QUIET_KEY, 1);
 }
 

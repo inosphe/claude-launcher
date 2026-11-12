@@ -3278,6 +3278,31 @@ function gotoRec(rec) {
     check("the rows are gone from the store regardless",
           !/end-decision/.test(noReport.getItem("claunch.noticeHistory") || ""),
           noReport.getItem("claunch.noticeHistory"));
+
+    // 5) A refused MARKER write (claunch-x60fz): the cleanup and the report
+    //    both landed, but the marker did not, so the next load runs the pass
+    //    again and finds nothing to drop. That second pass must not replace
+    //    the first pass's `removed: 1` with `removed: 0` — a failed write
+    //    would then be stored as a record that nothing was ever removed.
+    const noMarker = seed(watched());
+    noMarker.refuse = (k) => k === "claunch.noticeQuietDecisions";
+    build({ storage: noMarker });
+    check("a refused marker write leaves the cleanup and its report in place",
+          JSON.parse(noMarker.getItem(REPORT) || "null")?.removed === 1 &&
+            noMarker.getItem("claunch.noticeQuietDecisions") === null,
+          { report: noMarker.getItem(REPORT),
+            marker: noMarker.getItem("claunch.noticeQuietDecisions") });
+    // ...the next load retries the marker, and the report keeps the count of
+    // the pass that did the work.
+    noMarker.refuse = null;
+    build({ storage: noMarker });
+    const afterRetry = JSON.parse(noMarker.getItem(REPORT) || "null");
+    check("a later load finishes the marker without erasing the first report",
+          !!noMarker.getItem("claunch.noticeQuietDecisions") &&
+            !!afterRetry && afterRetry.removed === 1,
+          { report: afterRetry, marker: noMarker.getItem("claunch.noticeQuietDecisions") });
+    check("and the report says how many passes its count came from",
+          !!afterRetry && afterRetry.passes === 2, afterRetry);
   }
   /* --- the panel's sub tabs (claunch-slab3) ----------------------------
 
