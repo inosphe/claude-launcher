@@ -30597,6 +30597,17 @@ function setPaneMode(name, from, to) {
       rec.host.dataset.kind = to;
     }
   }
+  // The pane's own layout scale is remembered by kind like its box, and the
+  // frame keeps drawing the density it was set to — but a window is mounted
+  // from that stored number (mountSplitFrame), so a scale left under the old
+  // kind would be on screen now and gone after the next load. It travels with
+  // the pane, in the column as well: a docked pane carries its density back
+  // with it when it floats again.
+  const scales = { ...lay.scales };
+  if (scales[from] != null) {
+    scales[to] = scales[from];
+    delete scales[from];
+  }
   globalThis.TalkPane?.setMode(to);
   // On a phone the tab press moves the overlay's own kind, not the layout.
   if (typeof phonePaneShown === "function" && phonePaneShown() && MOBILE_MQ.matches) {
@@ -30606,7 +30617,7 @@ function setPaneMode(name, from, to) {
   }
   if (lay.float) {
     const panes = (lay.floatPanes || []).map((k) => (k === from ? to : k));
-    const patch = { floatPanes: [...new Set(panes)] };
+    const patch = { floatPanes: [...new Set(panes)], scales };
     if (keptBox && keptBox.w != null) {
       patch.floats = { ...lay.floats, [to]: keptBox,
                        [from]: { w: null, h: null, right: null, bottom: null } };
@@ -30614,7 +30625,7 @@ function setPaneMode(name, from, to) {
     setSessLayout(name, patch);
     return;
   }
-  setSessLayout(name, { split: true, pane: to });
+  setSessLayout(name, { split: true, pane: to, scales });
 }
 
 function closeSplitKind(kind) {

@@ -15,6 +15,9 @@
      docked  -- a pane back in the column has the column's density again (the
                 scale is a property of the window), and the control is not
                 drawn there;
+     switch  -- the conversation pane's tabs rename its window in place, and
+                the scale moves to the kind it became, so the next load mounts
+                it at the same density;
      excluded-- the session window carries no scale control.
 
    syncSplitPane is stubbed out: it opens panes from the daemon's answers, and
@@ -252,6 +255,86 @@ const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
     assert.deepEqual(reset.win, base.win, "the reset resized the window");
     assert.equal(scalesOf(reset.stored).run, 1, `the reset was not written down (${JSON.stringify(reset.stored)})`);
     assert.equal(scalesOf(reset.stored).plan, 0.6, "the reset cleared another panel's scale");
+
+    // ---- a tab press carries the pane's scale to the kind it becomes ----
+    // The conversation pane's tabs rename its window in place, and the frame
+    // goes on drawing the density, so the screen looks right either way. What
+    // this measures is the next load: a window is mounted from the number the
+    // session's layout holds (mountSplitFrame), and a scale left under the
+    // old kind would be gone there (claunch-arhf5.1.1, peer review).
+    const switched = await page.evaluate(() => {
+      const read = () => {
+        try {
+          const key = Object.keys(localStorage).find((k) => k.startsWith("claunch_sesslayout:"));
+          return key ? JSON.parse(localStorage.getItem(key) || "{}")["scale"] : null;
+        } catch { return null; }
+      };
+      setSessLayout("scale", { float: true, floatPanes: ["threads"], pane: "threads" });
+      const rec = openSplit("scale", "threads", { win: true });
+      const up = () => rec.frame.root.querySelector(".split-frame-scalebtn:last-of-type").click();
+      up(); up(); up();
+      const before = { scale: rec.frame.scale(), stored: read() };
+      setPaneMode("scale", "threads", "both");
+      const after = {
+        scale: rec.frame.scale(),
+        zoom: getComputedStyle(rec.frame.body).zoom,
+        stored: read(),
+        kind: rec.kind,
+        panes: (sessLayoutFor("scale").floatPanes || []).slice(),
+      };
+      // What coming back to the page does: the window mounted from the layout.
+      const fresh = openSplit("scale", "both", { win: true });
+      const probe = document.createElement("div");
+      probe.className = "probe-switch";
+      probe.style.cssText = "width:200px;height:100px;flex:none";
+      fresh.frame.body.appendChild(probe);
+      const reloaded = {
+        scale: fresh.frame.scale(),
+        zoom: getComputedStyle(fresh.body).zoom,
+        probe: Math.round(fresh.body.querySelector(".probe-switch").getBoundingClientRect().width),
+      };
+      return { before, after, reloaded };
+    });
+    assert.equal(scalesOf(switched.before.stored).threads, 1.3,
+                 `the conversation pane's scale was not written under its kind (${JSON.stringify(switched.before.stored)})`);
+    assert.equal(switched.after.kind, "both", `the tab press left the record as ${switched.after.kind}`);
+    assert.equal(switched.after.zoom, "1.3", `the pane on screen is not still at 1.3 (zoom ${switched.after.zoom})`);
+    assert.equal(scalesOf(switched.after.stored).both, 1.3,
+                 `the scale did not move to the kind the pane became (${JSON.stringify(switched.after.stored)})`);
+    assert.equal(scalesOf(switched.after.stored).threads, undefined,
+                 `the scale was left behind under the old kind (${JSON.stringify(switched.after.stored)})`);
+    assert.ok(switched.after.panes.includes("both") && !switched.after.panes.includes("threads"),
+              `the open windows did not follow the tab press: ${JSON.stringify(switched.after.panes)}`);
+    assert.equal(switched.reloaded.scale, 1.3,
+                 `a reload after the tab press came back at ${switched.reloaded.scale}`);
+    assert.equal(switched.reloaded.zoom, "1.3",
+                 `the reloaded window is laid out at ${switched.reloaded.zoom}`);
+    assert.ok(Math.abs(switched.reloaded.probe - 260) <= 3,
+              `a 200px probe draws at ${switched.reloaded.probe} after the reload, not 260`);
+
+    // ---- the same in the column, where the density is only remembered ----
+    // A docked pane is drawn at the column's density, but the number is still
+    // per kind: it is what the pane floats back at, so the tab press has to
+    // carry it there too.
+    const columnSwitch = await page.evaluate(() => {
+      setSessLayout("scale", { float: false, split: true, pane: "threads",
+                               floatPanes: [], scales: { threads: 1.2 } });
+      const rec = openSplit("scale", "threads", { win: false });
+      const scale = rec.frame.scale();
+      setPaneMode("scale", "threads", "both");
+      let stored = null;
+      try {
+        const key = Object.keys(localStorage).find((k) => k.startsWith("claunch_sesslayout:"));
+        stored = key ? JSON.parse(localStorage.getItem(key) || "{}")["scale"] : null;
+      } catch { /* storage off */ }
+      return { scale, stored };
+    });
+    assert.equal(columnSwitch.scale, 1.2,
+                 `the docked pane did not come back at its remembered density (${columnSwitch.scale})`);
+    assert.equal(scalesOf(columnSwitch.stored).both, 1.2,
+                 `a docked pane's scale did not follow its tab press (${JSON.stringify(columnSwitch.stored)})`);
+    assert.equal(scalesOf(columnSwitch.stored).threads, undefined,
+                 `the docked pane's scale was left under the old kind (${JSON.stringify(columnSwitch.stored)})`);
 
     console.log("ok: per-panel floating layout scale");
   } finally {

@@ -865,6 +865,10 @@ check("...remembered per session and per pane kind",
 check("...and read back from the session's layout",
       /const rawScales = raw\.scales && typeof raw\.scales === "object"/.test(app)
       && /scales\[kind\] = n;/.test(app));
+check("...carried to the kind the pane becomes when its tabs rename it",
+      /const scales = \{ \.\.\.lay\.scales \};[\s\S]{0,120}delete scales\[from\];/.test(app)
+      && /const patch = \{ floatPanes: \[\.\.\.new Set\(panes\)\], scales \};/.test(app)
+      && /setSessLayout\(name, \{ split: true, pane: to, scales \}\)/.test(app));
 // The details panel's own window (claunch-arhf5.2). It is not one of the
 // panes and not the session: the panel is the reader's reference column, so
 // it has a toggle of its own and the panes' mode neither opens nor closes it.
