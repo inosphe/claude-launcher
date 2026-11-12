@@ -1052,13 +1052,26 @@ def main(argv=None) -> int:
     # Out of the environment before anything can inherit it.
     successor_port = os.environ.pop(SUCCESSOR_PORT_ENV, "")
     # The profiled-restart marker (daemon/profiling.py): present only when
-    # this process was spawned under py-spy, and popped here so no session
-    # this daemon starts ever sees it. What it says is only "a capture is
-    # running, and here is its file" -- nothing in the boot depends on it.
+    # this process was asked to profile itself, and popped here so no session
+    # this daemon starts ever sees it. The capture is attached now, by pid:
+    # a daemon launched *under* py-spy dies when the capture window ends
+    # (py-spy kills the command it started, whatever it does about signals),
+    # so the profiler attaches to this running process instead.
     profile_output = os.environ.pop(profiling.ENV_OUTPUT, "")
+    profile_state = {"active": False, "output": None, "reason": ""}
     if profile_output:
-        profiling.note_boot(profile_output)
-        log.info("profiled boot: py-spy capture -> %s", profile_output)
+        profile_state = profiling.start_capture(profile_output)
+    if profile_state["active"]:
+        log.info(
+            "profiled boot: py-spy (pid %s) sampling this daemon -> %s",
+            profile_state["tracer"],
+            profile_state["output"],
+        )
+    elif profile_output:
+        log.warning(
+            "profiled boot: capture did not start (%s); the daemon runs unprofiled",
+            profile_state["reason"],
+        )
     # First thing, before this process opens a file: every live session costs
     # the daemon at least a PTY pair, so its descriptor count grows with the
     # sessions it hosts. A daemon hosting 103 sessions held 705 descriptors

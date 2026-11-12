@@ -4274,21 +4274,26 @@ are not relaunched, and the daemon log says so.
 **A profiled restart.** The web UI's daemon card has a third button,
 *Restart with profiling*, and a session's gated restart request offers
 *Approve, with profiling* beside Approve. Either one restarts exactly as its
-plain counterpart does, with one difference: the successor is spawned under
-`py-spy record` instead of directly (Linux only; py-spy must be on PATH or in
-`~/.local/bin`). The profiler is the daemon's *parent*, which is the only
-relation that works under `ptrace_scope=1` — an outside `py-spy dump` cannot
-attach to the daemon, and that is why the 2026-11-12 restart investigation
-could not see what stalled the event loop. The capture samples from the
-daemon's first instruction at 100 Hz for ten minutes and is written to
+plain counterpart does, with one difference: the successor attaches
+`py-spy record` to itself by pid once it is up (Linux only; py-spy must be on
+PATH or in `~/.local/bin`). The daemon is not launched *under* the profiler:
+py-spy kills a command it started when the capture window ends, so a daemon
+spawned that way would die ten minutes after the restart and take every
+session's PTY with it. Instead the daemon allows a tracer with
+`prctl(PR_SET_PTRACER)` — the `ptrace_scope=1` gate is about who may attach,
+and a process may name its own tracer, which an outside `py-spy dump` cannot
+do (that is why the 2026-11-12 restart investigation could not see what
+stalled the event loop) — starts the profiler as its own child, and narrows
+the allowance to that pid once the profiler is past its first second. The
+capture runs at 100 Hz for ten minutes and is written to
 `~/.claude-launcher/daemon/profiles/daemon-<UTC minute>.raw` (py-spy's raw
-format; render it with `py-spy record` conventions, `flamegraph.pl`, or a
-speedscope import); `GET /api/daemon` reports whether this boot is the
-profiled one (`profiling.active` and its path). The profiler detaches when
-its window ends and the daemon keeps running. The PTY host is untouched by
-profiling — `keep`/`full` still decide its fate — and a host that cannot run
-py-spy disables the button and answers a request with the reason (409)
-instead of restarting into a capture that never starts.
+format; render it with `flamegraph.pl` or a speedscope import), with py-spy's
+own output beside it as `<capture>.log`. `GET /api/daemon` reports whether
+this boot is the profiled one (`profiling.active` and its path). The profiler
+exits when its window ends and the daemon keeps running. The PTY host is
+untouched by profiling — `keep`/`full` still decide its fate — and a host that
+cannot run py-spy disables the button and answers a request with the reason
+(409) instead of restarting into a capture that never starts.
 
 **The port answers while the fleet is restored.** A new daemon binds its port
 before it takes sessions over, and reports what it is doing on `GET

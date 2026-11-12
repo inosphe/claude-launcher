@@ -481,34 +481,38 @@ def spawn_daemon(
     ``os.environ`` here — a spawn must not leave its caller's environment
     changed behind it.
 
-    ``profiling`` puts the daemon under ``py-spy record`` instead of running
-    it directly (claunch-1owdq): the profiler becomes the parent, samples
-    from the daemon's first instruction, and writes
+    ``profiling`` marks the child as the daemon to profile (claunch-1owdq):
+    the child starts normally and, once it is up, attaches ``py-spy record
+    --pid`` to itself (:func:`daemon.profiling.start_capture`) and writes
     :func:`daemon.profiling.output_path` — the one way to see what the event
     loop is doing during a boot, where an outside ``py-spy dump`` is refused
-    by ``ptrace_scope=1``. The child is then py-spy's child, which is
-    exactly the relation that permission allows. Raises
-    ``FileNotFoundError`` when py-spy is missing, before anything is
+    by ``ptrace_scope=1``. The daemon is not launched *under* the profiler:
+    py-spy kills a command it started when the capture window ends, and this
+    child has to outlive its own capture. Here that is only the marker in
+    the child's environment; nothing about how it is launched changes.
+    Raises ``FileNotFoundError`` when py-spy is missing, before anything is
     spawned: callers check :func:`daemon.profiling.availability` first.
 
     Returns the child handle so :func:`ensure_running` can tell a daemon that
     is still booting from one that is gone. Nothing waits on it: the daemon
-    outlives every CLI that starts it. With ``profiling`` this is the
-    profiler's handle, which ends before the daemon does (bounded
-    ``--duration``) — nothing may treat it as the daemon's own liveness.
+    outlives every CLI that starts it.
     """
     paths.daemon_dir().mkdir(parents=True, exist_ok=True)
     argv = [sys.executable, "-m", "claude_launcher.daemon"]
     if profiling:
         from .daemon import profiling as profiling_mod
 
+        ok, why = profiling_mod.availability()
+        if not ok:
+            raise FileNotFoundError(why)
+        if profiling_mod.find_py_spy() is None:
+            raise FileNotFoundError("py-spy is not installed")
         output = profiling_mod.output_path()
         # py-spy writes the capture when its window ends, minutes after this
         # spawn -- so the directory has to exist now, not then: a profiler
         # that cannot write its file has recorded nothing the person can
         # read.
         os.makedirs(os.path.dirname(output), exist_ok=True)
-        argv = profiling_mod.command(argv, output)
         env = dict(os.environ if env is None else env)
         env[profiling_mod.ENV_OUTPUT] = output
     # The daemon acts for every session, so it must not carry any one

@@ -1,19 +1,25 @@
 """Profiled daemon restarts (claunch-1owdq).
 
 A restart the web UI asks for can put the successor under ``py-spy record``:
-the profiler becomes the daemon's parent, which is the only way to trace it
+the profiler attaches to the daemon by pid, which is the only way to trace it
 under ``ptrace_scope=1`` (an outside ``py-spy dump`` is refused, which is why
 the 2026-11-12 restart investigation could not see what stalled the loop).
+The attach, not a wrapper launch: py-spy kills a command it started when the
+capture window ends, so the daemon must not be its child.
 The button and the gate card both offer it; what is asserted here is the
 contract under them:
 
-- the launcher is built from the daemon's own argv, with a bounded duration
+- the profiler is told to attach to this process, with a bounded duration
   and the capture path the successor reports;
+- the ptrace allowance is widened for the launch and narrowed to the
+  profiler afterwards, and dropped entirely when no capture started;
 - a host that cannot run it refuses *before* anything settles -- the request
   stays pending and the daemon keeps serving -- and says why;
 - the gate's record carries the choice, so an approval by the clock profiles
   exactly as a person's approval would;
-- the starting daemon pops the marker so no session it launches inherits it.
+- the starting daemon pops the marker so no session it launches inherits it;
+- with the real py-spy on this host, a sampled process is still running
+  after the capture window ends (the defect the review caught).
 """
 
 from __future__ import annotations
@@ -90,23 +96,31 @@ def test_find_py_spy_falls_back_to_the_pip_user_bin(home, monkeypatch, tmp_path)
     assert profiling.find_py_spy() == str(local)
 
 
-def test_the_launcher_puts_the_daemon_under_py_spy(monkeypatch):
+def test_the_launcher_attaches_by_pid_instead_of_wrapping_the_daemon(monkeypatch):
+    """``--pid``, never ``-- <command>``.
+
+    py-spy kills a command it started when the capture window ends (measured
+    with 0.4.2: a child that ignores SIGINT, SIGTERM and SIGHUP still dies at
+    ``-d`` expiry), so a daemon launched that way would die 600s after a
+    profiled restart and take every session's PTY with it. The profiler
+    attaches to the running daemon instead.
+    """
     monkeypatch.setattr(profiling, "find_py_spy", lambda: "/opt/py-spy")
-    daemon_argv = ["/usr/bin/python3", "-m", "claude_launcher.daemon"]
-    argv = profiling.command(daemon_argv, "/tmp/boot.raw")
+    argv = profiling.attach_command(4321, "/captures/boot.raw")
     assert argv[0] == "/opt/py-spy"
     assert argv[1] == "record"
-    assert argv[argv.index("-o") + 1] == "/tmp/boot.raw"
+    assert argv[argv.index("--pid") + 1] == "4321"
+    assert argv[argv.index("-o") + 1] == "/captures/boot.raw"
     assert argv[argv.index("-f") + 1] == profiling.FORMAT
+    assert argv[argv.index("-r") + 1] == str(profiling.RATE)
     assert argv[argv.index("-d") + 1] == str(profiling.DURATION)
-    # Everything after "--" is the daemon's own command, unchanged.
-    assert argv[argv.index("--") + 1:] == daemon_argv
+    assert "--" not in argv
 
 
 def test_a_launcher_without_py_spy_is_an_error(monkeypatch):
     monkeypatch.setattr(profiling, "find_py_spy", lambda: None)
     with pytest.raises(FileNotFoundError):
-        profiling.command(["/usr/bin/python3"], "/tmp/x.raw")
+        profiling.attach_command(1, "/tmp/x.raw")
 
 
 def test_the_capture_lives_under_the_daemon_dir(home):
@@ -153,17 +167,18 @@ def _record_spawn(monkeypatch):
     return recorded
 
 
-def test_a_profiled_spawn_wraps_the_daemon(home, monkeypatch):
+def test_a_profiled_spawn_marks_the_child_and_leaves_its_argv_alone(home, monkeypatch):
+    """The child starts exactly as usual; only the marker tells it to profile.
+
+    Wrapping the child in the profiler is what has to be absent here: the
+    launch relationship is what decides whether the daemon survives the end
+    of its own capture.
+    """
     monkeypatch.setattr(profiling, "find_py_spy", lambda: "/opt/py-spy")
     recorded = _record_spawn(monkeypatch)
     daemon_client.spawn_daemon(reason="test", profiling=True)
-    argv = recorded["argv"]
-    assert argv[0] == "/opt/py-spy"
-    assert argv[argv.index("--") + 1:] == [
-        sys.executable, "-m", "claude_launcher.daemon"
-    ]
+    assert recorded["argv"] == [sys.executable, "-m", "claude_launcher.daemon"]
     output = recorded["env"][profiling.ENV_OUTPUT]
-    assert output == argv[argv.index("-o") + 1]
     assert output.startswith(str(paths.daemon_dir() / "profiles"))
     # The profiler writes minutes later; the directory exists from the spawn.
     assert os.path.isdir(os.path.dirname(output))
@@ -183,6 +198,150 @@ def test_a_profiled_spawn_still_scrubs_the_session_identity(home, monkeypatch):
     daemon_client.spawn_daemon(reason="test", profiling=True)
     assert "CLAUNCH_SESSION" not in recorded["env"]
     assert profiling.ENV_OUTPUT in recorded["env"]
+
+
+# --------------------------------------------------------------------------- #
+# the attach: allowed here, narrowed to the profiler, and the daemon outlives it
+# --------------------------------------------------------------------------- #
+class _FakeLibc:
+    def __init__(self, rc=0, record=None):
+        self.rc = rc
+        self.record = record if record is not None else []
+
+    def prctl(self, option, arg, *rest):
+        self.record.append((option, arg.value if hasattr(arg, "value") else arg))
+        return self.rc
+
+
+def test_the_ptrace_allowance_is_wider_then_narrowed(monkeypatch, tmp_path):
+    """Everyone may attach for the moment the profiler is launched; after it
+    has attached only that pid may -- the allowance is not left open for the
+    life of a daemon that may run for days."""
+    monkeypatch.setattr(profiling, "supported", lambda: True)
+    monkeypatch.setattr(profiling, "find_py_spy", lambda: "/opt/py-spy")
+    calls = []
+    fake = _FakeLibc(record=calls)
+    monkeypatch.setattr(profiling.ctypes, "CDLL", lambda *a, **k: fake)
+    started = []
+
+    class FakePopen:
+        pid = 909
+
+        def __init__(self, argv, **kw):
+            started.append((argv, kw))
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(profiling.subprocess, "Popen", FakePopen)
+
+    out = str(tmp_path / "profiles" / "daemon-x.raw")
+    state = profiling.start_capture(out, duration=30, rate=50, wait=2.0, grace=0.05)
+
+    assert state["active"] is True and state["tracer"] == 909
+    assert profiling.info()["output"] == out
+    argv = started[0][0]
+    assert argv[argv.index("--pid") + 1] == str(os.getpid())
+    assert argv[argv.index("-d") + 1] == "30"
+    # Wide first (None -> ANY), then exactly the profiler's pid.
+    assert calls[0][0] == profiling._PR_SET_PTRACER
+    assert calls[0][1] == profiling._PR_SET_PTRACER_ANY
+    assert calls[-1][1] == 909
+
+
+def test_a_profiler_that_never_attaches_leaves_no_allowance(monkeypatch, tmp_path):
+    """A capture that did not start must not leave the process traceable."""
+    monkeypatch.setattr(profiling, "supported", lambda: True)
+    monkeypatch.setattr(profiling, "find_py_spy", lambda: "/opt/py-spy")
+    calls = []
+    monkeypatch.setattr(profiling.ctypes, "CDLL", lambda *a, **k: _FakeLibc(record=calls))
+
+    class FakePopen:
+        pid = 910
+
+        def __init__(self, argv, **kw):
+            pass
+
+        def poll(self):
+            return 1                     # py-spy gave up
+
+    monkeypatch.setattr(profiling.subprocess, "Popen", FakePopen)
+
+    state = profiling.start_capture(str(tmp_path / "p" / "x.raw"), wait=0.5, grace=0.05)
+    assert state["active"] is False
+    assert "exited with 1" in state["reason"]
+    assert profiling.info()["active"] is False
+    assert calls[-1][1] == 0             # allowance dropped
+
+
+def test_the_allowance_is_refused_off_linux(monkeypatch):
+    monkeypatch.setattr(profiling, "supported", lambda: False)
+    assert profiling.allow_trace(None) is False
+
+
+def test_a_prctl_that_fails_is_reported(monkeypatch, tmp_path):
+    monkeypatch.setattr(profiling, "supported", lambda: True)
+    monkeypatch.setattr(profiling, "find_py_spy", lambda: "/opt/py-spy")
+    monkeypatch.setattr(profiling.ctypes, "CDLL", lambda *a, **k: _FakeLibc(rc=-1))
+    state = profiling.start_capture(str(tmp_path / "p" / "x.raw"), wait=0.1)
+    assert state["active"] is False
+    assert "PR_SET_PTRACER" in state["reason"]
+
+
+#: A child that lets the profiler attach to itself and then keeps counting.
+#: Run as a separate process because the allowance and the capture are both
+#: properties of the process being sampled, and the point under test is that
+#: this process is still running after py-spy's window ends.
+_CHILD = """
+import sys, time
+from claude_launcher.daemon import profiling
+
+output = sys.argv[1]
+state = profiling.start_capture(output, duration=5, rate=100, wait=10.0)
+print("state", state["active"], state["reason"], flush=True)
+# Burn CPU so the profiler actually collects stacks: an idle target is
+# sampled almost never, and an empty raw file would pass for a capture.
+end = time.time() + 7
+while time.time() < end:
+    _ = sum(range(20000))
+print("survived", flush=True)
+"""
+
+
+@pytest.mark.skipif(
+    not profiling.supported() or profiling.find_py_spy() is None,
+    reason="needs Linux and py-spy",
+)
+def test_a_profiled_process_outlives_the_capture_window(home, tmp_path):
+    """The end-to-end fact the review asked for: ``-d`` expiry does not kill
+    the sampled process (claunch-1owdq, CHANGES REQUESTED @ 902597b0).
+
+    A daemon launched *under* py-spy dies when the window ends; this asserts
+    the attach path does not have that property, with the real py-spy.
+    """
+    script = tmp_path / "child.py"
+    script.write_text(_CHILD, encoding="utf-8")
+    output = tmp_path / "profiles" / "child.raw"
+    child = subprocess.Popen(
+        [sys.executable, str(script), str(output)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        first = child.stdout.readline()
+        assert "state True" in first, first
+        time.sleep(2.5)                       # inside the 5s window
+        assert child.poll() is None, "the sampled process died with the capture"
+    finally:
+        try:
+            child.wait(timeout=30)
+        except subprocess.TimeoutExpired:     # pragma: no cover - hung child
+            child.kill()
+            raise
+    rest = child.stdout.read()
+    assert "survived" in rest, rest
+    assert os.path.getsize(output) > 0
 
 
 # --------------------------------------------------------------------------- #

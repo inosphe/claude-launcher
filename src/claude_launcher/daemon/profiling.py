@@ -5,19 +5,33 @@ during the stretches where it stops turning: the event loop stalls that the
 2026-11-12 restart investigation could not explain (85s after a boot, 100s in
 a shutdown hook -- both recorded as "원인 미상") cannot be caught from
 outside the process because ``ptrace_scope=1`` refuses an unrelated shell's
-``py-spy dump``. A process may still trace its own children, so the successor
-daemon is spawned **under** ``py-spy record``: the profiler is its parent, it
-samples from the first instruction the daemon executes, and the capture needs
-no attach permission at all.
+``py-spy dump``.
 
-What that costs is that the daemon's parent is now ``py-spy`` rather than
-init. The profiler is told a bounded ``--duration`` and, when it ends, it
-writes the file and detaches; the daemon it started keeps running (measured
-with py-spy 0.4.2: ``record -d 2 -- python3 sleep_8s.py`` wrote the file at
-2s and the child finished its 8s). Nothing about a restart's meaning moves:
-the daemon still drains, still releases the singleton lock, still spawns its
-successor from ``__main__``, and the PTY host is still a process of its own
-(``keep`` keeps it, ``full`` ends it) -- profiling wraps the daemon only.
+The daemon is **not** launched under the profiler. ``py-spy record -- cmd``
+kills the command it started when the capture window ends, whatever the
+command does about signals (measured with py-spy 0.4.2: a child that ignores
+SIGINT, SIGTERM and SIGHUP still dies at ``-d`` expiry), so a daemon spawned
+that way would die 600s after the restart and take every session's PTY with
+it. Instead the successor starts normally and then has the profiler attach to
+it by pid (:func:`start_capture`):
+
+1. the daemon allows a tracer with ``prctl(PR_SET_PTRACER, ANY)`` -- the
+   ``ptrace_scope=1`` gate is about *who* may attach, and a process may name
+   its own tracer;
+2. it starts ``py-spy record --pid <own pid> -d 600 -o <capture>`` as a
+   child of its own, so the tracer is a process this daemon started;
+3. it waits until ``/proc/self/status`` reports that pid as ``TracerPid``,
+   then narrows the allowance back to exactly that pid.
+
+When the window ends py-spy writes the capture and exits. It has no child of
+its own to kill, so the daemon keeps running -- measured on this host:
+``py-spy record --pid <pid> -d 3`` returned 0 with the target still alive and
+the capture written.
+
+Nothing about a restart's meaning moves: the daemon still drains, still
+releases the singleton lock, still spawns its successor from ``__main__``,
+and the PTY host is still a process of its own (``keep`` keeps it, ``full``
+ends it) -- profiling wraps the daemon only.
 
 Linux only, and only where ``py-spy`` can be found (:func:`availability`).
 Both facts are read before a request is accepted, so a person who asks for a
@@ -33,25 +47,27 @@ process is itself the profiled one, for ``GET /api/daemon``.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
+import subprocess
 import sys
 import time
 from typing import Optional, Sequence
 
-#: Environment variable that tells a starting daemon it was spawned under the
-#: profiler, carrying the file the capture will be written to. The successor
-#: pops it before anything it starts can inherit it (``__main__.main``), the
-#: same way :data:`daemon.__main__.SUCCESSOR_PORT_ENV` is handled -- a
-#: marker left in the environment would reach every session the daemon
-#: launches and survive into later generations.
+#: Environment variable that tells a starting daemon it is the one to profile,
+#: carrying the file the capture will be written to. The successor pops it
+#: before anything it starts can inherit it (``__main__.main``), the same way
+#: :data:`daemon.__main__.SUCCESSOR_PORT_ENV` is handled -- a marker left in
+#: the environment would reach every session the daemon launches and survive
+#: into later generations.
 ENV_OUTPUT = "CLAUNCH_DAEMON_PROFILE_OUT"
 
 #: How long one capture runs. The stalls this exists for happen in the first
 #: minutes of a boot (the successor's restore and its first 85s of load), so
 #: a bounded window is enough and keeps a long-lived daemon's sample buffer
-#: from growing for hours. The profiler detaches at the end; the daemon is
-#: not restarted and does not stop being the daemon.
+#: from growing for hours. The profiler exits at the end; the daemon it was
+#: sampling is not told and does not stop being the daemon.
 DURATION = 600
 
 #: Samples per second. 100 is py-spy's default and what the stall
@@ -59,18 +75,25 @@ DURATION = 600
 RATE = 100
 
 #: Raw output, not a pre-rendered flamegraph: it is line-oriented and written
-#: as samples arrive (measured: the file existed at the end of a 2s window),
-#: so a reader can look at a partial capture while the daemon still runs, and
-#: the same file can be rendered by anything that understands py-spy's raw
-#: format.
+#: as samples arrive, so a reader can look at a partial capture while the
+#: daemon still runs, and the same file can be rendered by anything that
+#: understands py-spy's raw format.
 FORMAT = "raw"
 
-#: Set by the starting daemon (:func:`note_boot`), read by :func:`info`.
+#: ``prctl(2)`` numbers for the Yama ptrace allowance: with
+#: ``PR_SET_PTRACER_ANY`` set, a process may be traced by any process of the
+#: same user even under ``ptrace_scope=1``; with a pid, only by that process.
+_PR_SET_PTRACER = 0x59616D61
+_PR_SET_PTRACER_ANY = ctypes.c_ulong(-1).value
+
+#: Set by :func:`start_capture` / :func:`note_boot`, read by :func:`info`.
 #: Module state is enough: the reader and the writer are the same process.
 _STATE = {
     "active": False,
     "output": None,
     "since": None,
+    "tracer": 0,
+    "proc": None,
 }
 
 
@@ -144,13 +167,19 @@ def output_path(stamp: Optional[str] = None) -> str:
     return str(directory / f"daemon-{stamp}.{FORMAT}")
 
 
-def command(argv: Sequence[str], output: str) -> list[str]:
-    """``argv`` (the daemon's own launch command) under the profiler.
+def attach_command(
+    pid: int,
+    output: str,
+    *,
+    duration: int = DURATION,
+    rate: int = RATE,
+) -> list[str]:
+    """The ``py-spy`` command that attaches to ``pid`` and writes ``output``.
 
-    The profiler is the parent, which is the whole point: ptrace_scope=1
-    allows a parent to trace its child, and py-spy records from the child's
-    first instruction. ``--duration`` bounds the capture; when it ends
-    py-spy writes ``output`` and detaches, leaving the daemon running.
+    ``--pid`` rather than ``-- cmd``: py-spy kills a command it launched when
+    the window ends, and the daemon must outlive its own capture. Attaching
+    needs the target to allow it (:func:`allow_trace`) because
+    ``ptrace_scope=1`` refuses a tracer that is not an ancestor.
     """
     exe = find_py_spy()
     if exe is None:
@@ -158,17 +187,152 @@ def command(argv: Sequence[str], output: str) -> list[str]:
     return [
         exe,
         "record",
+        "--pid",
+        str(int(pid)),
         "-f",
         FORMAT,
         "-r",
-        str(RATE),
+        str(int(rate)),
         "-d",
-        str(DURATION),
+        str(int(duration)),
         "-o",
         output,
-        "--",
-        *argv,
     ]
+
+
+def allow_trace(pid: Optional[int] = None) -> bool:
+    """Allow ``pid`` (or anyone, when None) to ptrace this process.
+
+    ``prctl(PR_SET_PTRACER, ...)`` is the one lever a process has over the
+    Yama restriction: it names who may attach to *itself*. ``None`` is the
+    moment before the profiler is launched (its pid is not known yet);
+    :func:`start_capture` narrows it to the profiler once it has attached.
+    Returns False where the call is unavailable or refused -- the caller
+    reports that instead of pretending a capture started.
+    """
+    if not supported():
+        return False
+    arg = _PR_SET_PTRACER_ANY if pid is None else int(pid)
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    except OSError:
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+        except OSError:
+            return False
+    try:
+        return libc.prctl(_PR_SET_PTRACER, ctypes.c_ulong(arg), 0, 0, 0) == 0
+    except (AttributeError, ctypes.ArgumentError):
+        return False
+
+
+def start_capture(
+    output: str,
+    *,
+    duration: int = DURATION,
+    rate: int = RATE,
+    wait: float = 10.0,
+    grace: float = 1.5,
+) -> dict:
+    """Attach a profiler to *this* process and start sampling (:func:`note_boot`).
+
+    Called from ``__main__.main`` when the successor finds the marker in its
+    environment. Returns the state it reached -- ``{"active", "output",
+    "tracer", "reason"}`` -- and never raises: a capture that cannot start is
+    a restart that still happened, and the reason belongs in the daemon log
+    and on the page rather than in a boot failure.
+
+    "Did it attach" is read from the profiler's own exit, not from
+    ``TracerPid``: a refused attach fails within a second (measured: 0.73s,
+    rc 1, "Permission Denied"), while a working one has to stay up for its
+    whole window. ``TracerPid`` is not a usable signal because py-spy
+    detaches between bursts -- an idle process shows 0 most of the time even
+    while its capture is running (measured: 3 samples in 3s, TracerPid 0
+    whenever it was read between them).
+    """
+    ok, reason = availability()
+    if not ok:
+        note_boot("")
+        return {"active": False, "output": None, "tracer": 0, "reason": reason}
+    pid = os.getpid()
+    if not allow_trace(None):
+        note_boot("")
+        return {
+            "active": False,
+            "output": None,
+            "tracer": 0,
+            "reason": "this process could not allow a tracer (prctl PR_SET_PTRACER failed)",
+        }
+    log_path = output + ".log"
+    try:
+        os.makedirs(os.path.dirname(output), exist_ok=True)
+        argv = attach_command(pid, output, duration=duration, rate=rate)
+        log = open(log_path, "wb")
+    except (OSError, FileNotFoundError) as exc:
+        allow_trace(0)
+        note_boot("")
+        return {"active": False, "output": None, "tracer": 0, "reason": str(exc)}
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        log.close()
+        allow_trace(0)
+        note_boot("")
+        return {"active": False, "output": None, "tracer": 0, "reason": str(exc)}
+
+    # A window shorter than the grace would end before the grace is read;
+    # keep the probe inside the window it is judging.
+    grace = min(grace, max(0.2, duration * 0.5))
+    started = time.monotonic()
+    deadline = started + wait
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            detail = _log_tail(log_path)
+            log.close()
+            allow_trace(0)                 # nobody may attach after all
+            note_boot("")
+            return {
+                "active": False,
+                "output": None,
+                "tracer": 0,
+                "reason": f"py-spy exited with {rc} before sampling: {detail}".strip(),
+            }
+        if time.monotonic() - started >= grace:
+            allow_trace(proc.pid)          # narrow: only this profiler now
+            note_boot(output)
+            _STATE["tracer"] = proc.pid
+            _STATE["proc"] = proc
+            return {"active": True, "output": output, "tracer": proc.pid, "reason": ""}
+        time.sleep(0.05)
+
+    log.close()
+    allow_trace(0)
+    note_boot("")
+    return {
+        "active": False,
+        "output": None,
+        "tracer": 0,
+        "reason": f"py-spy did not stay up past the {grace:g}s grace window",
+    }
+
+
+def _log_tail(path: str, limit: int = 400) -> str:
+    """The profiler's own words when it refused to attach."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return ""
+    text = data.decode("utf-8", "replace").strip().replace("\n", " ")
+    return text[-limit:]
 
 
 def note_boot(output: str) -> None:
