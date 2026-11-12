@@ -59,6 +59,12 @@ then counts as ahead of the PR remote and goes through the gate), a mirror
 behind is pushed the PR remote's published tip, a diverged or missing mirror is
 reported in ``mirrors`` and skipped. A mirror never makes the exit code worse.
 
+A repository with no such remote configured (``git init`` without ``remote
+add``; with ``--remotes all`` the same applies, since mirrors are only visited
+after the PR remote) reports ``no-remote`` with exit 0 and touches nothing:
+there is nothing to keep level. A remote that is configured but unreachable
+(network, authentication, a bad URL) is still exit 3.
+
 Exit 3 means git itself failed (fetch, a missing branch). The checkout and its
 uncommitted changes are never switched or stashed: every path above works on
 refs, a temporary worktree, or a clean checkout of the branch itself.
@@ -170,6 +176,15 @@ def sync(repo: str, remote: str = "origin", base: str = "master",
         return cache["v"]
 
     try:
+        configured = _git(repo, "remote").stdout.split()
+        if remote not in configured:
+            report.update(action="no-remote", configured=configured,
+                          reason=f"remote {remote!r} is not configured in this repository "
+                                 f"({', '.join(configured) or 'no remotes'}): there is "
+                                 f"nothing to sync, nothing was fetched, pushed or moved"
+                                 + ("; if the PR remote has another name here, pass "
+                                    "--remote <name>" if configured else ""))
+            return EXIT_OK, report
         _git(repo, "fetch", remote)
         ahead, behind = _counts(repo, base, f"{remote}/{base}")
         report.update(ahead=ahead, behind=behind)

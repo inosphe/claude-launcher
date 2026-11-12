@@ -4359,6 +4359,9 @@ remote_sync: {type: enum, choices: [off, pr, all], default: pr, set_by: [user]}
 | 승인 뒤(`ahead-push`) | `--push <옵션>` | |
 | 배치 뒤(`integrate`) | `--push-only --remotes <pr\|all>` | 리더가 심사한 머지만 push하므로 게이트가 없다. 당겨 오거나 다시 쓰지 않는다. 원격이 그사이 움직였으면 `remote-moved`로 멈추고 알린다 |
 
+- PR 원격이 `git remote`에 없는 저장소(원격 없는 로컬 저장소)는 네 자리 모두
+  `no-remote`, 종료 코드 0이다. fetch·push를 하지 않고 미러도 보지 않는다(claunch-286d5).
+  설정된 원격에 닿지 못하는 경우는 종료 코드 3이다.
 - 재생(`--rebase`)은 `git pull --rebase=merges`에 해당한다. `git rebase
   --rebase-merges`는 --no-ff로 착지한 워커 커밋까지 다시 만들어 착지 tip이 master의
   조상에서 빠진다(`tests/test_sync_local_master.py::test_git_rebase_merges_would_drop_the_landed_tip`).
