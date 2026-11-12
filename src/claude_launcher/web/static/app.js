@@ -24293,10 +24293,12 @@ if ($("term-input-field")) {
     composer.addEventListener("focusout", ev => autogrowTermInput($("term-input-field"), ev.relatedTarget));
   }
   if (typeof ResizeObserver === "function") {
+    // The composer box as a whole: it is what the terminal gives room to.
+    // On a phone the preset and prompter rows live in the ＋ sheet, drawn
+    // over the terminal, so their size changes while the composer's does
+    // not -- and must not refit the terminal (claunch-8czp7.5).
     const watch = new ResizeObserver(() => localFit());
-    for (const id of ["term-input", "term-preset-buttons", "term-prompter-row"]) {
-      if ($(id)) watch.observe($(id));
-    }
+    if (composer) watch.observe(composer);
   }
   $("term-input-field").addEventListener("input", (ev) => {
     autogrowTermInput(ev.currentTarget || ev.target);
@@ -29872,6 +29874,84 @@ MOBILE_MQ.addEventListener("change", () => {
   syncLayout();
   refitSoon();
 });
+
+/* ---- the phone's ＋ sheet (claunch-8czp7.5) ----
+   Below the compact breakpoint the composer is one row: ＋, the field and
+   send. Everything else the composer holds — the preset strip, the prompter
+   row, Clipboard, Sync (with its read-only local line), the glossary and the
+   two attach buttons — is moved into the sheet's group slots, and ＋ shows
+   them. The sheet is positioned over the terminal (style.css), so opening it
+   moves no box in the column and the session is not resized. The nodes keep
+   their ids and listeners; a comment marker left at each one's place in the
+   markup is where it goes back to above the breakpoint. */
+const TERM_PLUS_GROUPS = {
+  prompts: ["term-preset-buttons", "term-prompter-row"],
+  line: ["term-clipboard-toggle", "term-sync-toggle", "term-local-keep"],
+  attach: ["term-glossary-open", "term-image-pick", "term-file-pick"],
+};
+const termPlusHome = new Map();   // tool node -> its marker in the markup
+
+function placeTermPlusTools(phone = MOBILE_MQ.matches) {
+  const sheet = $("term-plus-sheet");
+  if (!sheet) return;
+  for (const [group, ids] of Object.entries(TERM_PLUS_GROUPS)) {
+    const slot = sheet.querySelector(`[data-group="${group}"] .term-plus-slot`);
+    for (const id of ids) {
+      const node = $(id);
+      if (!node || !slot) continue;
+      if (phone) {
+        // the marker is left the first time the node leaves its place
+        if (!termPlusHome.has(node)) {
+          const mark = document.createComment(` ${id} `);
+          node.before(mark);
+          termPlusHome.set(node, mark);
+        }
+        if (node.parentNode !== slot) slot.append(node);
+      } else {
+        const mark = termPlusHome.get(node);
+        if (mark && mark.nextSibling !== node) mark.after(node);
+      }
+    }
+  }
+  if (!phone) setTermPlusOpen(false);
+}
+
+function termPlusOpen() {
+  const sheet = $("term-plus-sheet");
+  return !!sheet && !sheet.classList.contains("hidden");
+}
+
+function setTermPlusOpen(open) {
+  const sheet = $("term-plus-sheet");
+  if (!sheet) return;
+  sheet.classList.toggle("hidden", !open);
+  $("term-plus")?.setAttribute("aria-expanded", open ? "true" : "false");
+  $("term-composer")?.classList.toggle("plus-open", open);
+}
+
+if ($("term-plus")) {
+  $("term-plus").addEventListener("click", () => setTermPlusOpen(!termPlusOpen()));
+  // A tool used from the sheet closes it, after the tool's own listener has
+  // run: Clipboard and the glossary open their own panels where the sheet
+  // was, and a preset is placed in the field the reader goes back to. The
+  // prompter row's More/Less only changes the sheet, so it keeps it open.
+  $("term-plus-sheet")?.addEventListener("click", (ev) => {
+    const btn = ev.target?.closest?.("button");
+    if (!btn || btn.classList.contains("term-prompter-toggle")) return;
+    setTermPlusOpen(false);
+  });
+  $("term-composer")?.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape" || !termPlusOpen()) return;
+    ev.preventDefault();
+    setTermPlusOpen(false);
+    $("term-plus").focus();
+  });
+  document.addEventListener("pointerdown", (ev) => {
+    if (termPlusOpen() && !$("term-composer")?.contains(ev.target)) setTermPlusOpen(false);
+  });
+  MOBILE_MQ.addEventListener("change", () => placeTermPlusTools());
+  placeTermPlusTools();
+}
 
 /* ------------------------------------------------------------------ */
 /* workflow detail page (#/wf/<cwd>) — diagram, reports, actions      */
