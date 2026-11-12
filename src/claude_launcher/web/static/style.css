@@ -1469,6 +1469,27 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
   padding: 0 5px; border-radius: 7px; line-height: 14px;
   color: #161b22; background: #f0b429; text-transform: uppercase;
 }
+/* The definition-update verdict on the rail row (claunch-f1og0.1): the same
+   `⇧` the session header's chip wears, in the same two colours, so one glyph
+   means one thing wherever it is drawn. `ready` (the definition moved and
+   every live frame has a seat in it) is the blue of the header's pressable
+   chip; `blocked` (a frame has no seat — the definition cannot be applied)
+   is the amber the header turns when the press will be refused.
+
+   A mark, not a button: `cursor` stays the row's own, and nothing here is
+   focusable or pressable. The row is an <a> to the run page and the press
+   lives in the header, so making this look pressable would promise a
+   behaviour it does not have. */
+#session-list .sess-cflow2-defupd {
+  flex: none; font-size: 11px; line-height: 1; padding: 0 3px;
+  border-radius: 5px; border: 1px solid transparent;
+}
+#session-list .sess-cflow2-defupd-ready {
+  color: #58a6ff; border-color: #1f6feb; background: #0d2a4a;
+}
+#session-list .sess-cflow2-defupd-blocked {
+  color: #d29922; border-color: #9e6a03; background: #2b2100;
+}
 #session-list :is(a.sess-cflow, a.sess-cflow2) {
   text-decoration: none; cursor: pointer;
 }
