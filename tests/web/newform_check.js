@@ -122,7 +122,7 @@ check("...and it is not in the fold any more",
       named(fold.text).includes("cwd"), false);
 check("the decision blocks are numbered in reading order",
       [...form.text.matchAll(/class="sess-spawn-step">(\d+)</g)].map((m) => m[1]),
-      ["1", "2", "3", "4", "5", "6", "7", "8"]);
+      ["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
 
 /* The reading order: where it works, who it is, whose credentials it holds,
    what it joins, how it runs (folded), what it is told first. */
@@ -160,6 +160,9 @@ check("the form's controls read in the new order", named(form.text), [
   // where that job is written down — four radios sharing one name, then
   // the rows each of which only one of them opens
   "beads", "beads", "beads", "beads", "issue_text", "issue_filter", "issue",
+  // the conversation it arrives in (claunch-m21yg): the topic, the first
+  // message, then the sessions seated as guests
+  "thread_title", "thread_text", "thread_guests",
 ]);
 
 check("the arrangement is asked before the machinery",
@@ -189,8 +192,12 @@ check("the provider recommendation sits under the rows that decide it",
          runsOn.text.indexOf('id="new-usage"')],
       [true, true, true]);
 const BOARD_ROWS = ["beads", "issue_text", "issue_filter", "issue"];
-check("the opening task is the last thing asked before the board",
-      named(form.text).filter((n) => !BOARD_ROWS.includes(n)).slice(-1),
+/* The two fences after the opening task: the board answer (two of its three
+   shapes are read off the task) and the first thread (claunch-m21yg, which
+   names the conversation the task is answered in). */
+const AFTER_TASK = [...BOARD_ROWS, "thread_title", "thread_text", "thread_guests"];
+check("the opening task is the last thing asked before the board and the thread",
+      named(form.text).filter((n) => !AFTER_TASK.includes(n)).slice(-1),
       ["task"]);
 check("...and it is not inside the fold",
       named(fold.text).includes("task"), false);
@@ -435,6 +442,26 @@ check("the automatic key switch is editable on both tabs",
 check("...and its tick survives the payload filter on both tabs",
       ["new", "spawn"].map((m) => formPayload(m, { auto_key_switch: true }).auto_key_switch),
       [true, true]);
+
+/* The first thread's three rows (claunch-m21yg) have the same shape of
+   failure: named in neither `editable` nor `payload`, they are drawn, typed
+   into, and arrive as nothing — a session created without the conversation
+   the form asked for, and no error anywhere. */
+const THREAD_KEYS = ["thread_title", "thread_text", "thread_guests"];
+check("the first thread's rows are editable on both tabs",
+      ["new", "spawn"].map((m) => THREAD_KEYS.every((k) => formConfig(m).editable.includes(k))),
+      [true, true]);
+check("...and they survive the payload filter on both tabs",
+      ["new", "spawn"].map((m) => {
+        const out = formPayload(m, { thread_title: "t", thread_text: "hi", thread_guests: ["s2"] });
+        return THREAD_KEYS.every((k) => out[k] !== undefined);
+      }),
+      [true, true]);
+check("...and the guests are sent as a list, not the comma row",
+      /body\.thread_guests = guests/.test(submit) && /threadGuestNames\(/.test(src), true);
+const SPENT = new Function(`${sliceConst("SESSION_FORM_SPENT")}; return SESSION_FORM_SPENT;`)();
+check("...and the rows are spent with the launch that used them",
+      THREAD_KEYS.every((k) => SPENT.includes(k)), true);
 
 /* The board's own rule, read out of the submit handler: "new" is the absence
    of both keys. A request that says nothing gets an issue minted from its

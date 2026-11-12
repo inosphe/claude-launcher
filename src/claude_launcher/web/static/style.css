@@ -2593,7 +2593,7 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
    aligns it against the label text everywhere it appears on this form. */
 #new-where legend, #new-identity legend, #new-runs-on legend,
 #new-onboard legend, #new-worktree legend, #new-task legend,
-#new-beads legend, #new-runtime > summary {
+#new-beads legend, #new-thread legend, #new-runtime > summary {
   display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
 }
 #new-session input, #new-session select {
@@ -2920,6 +2920,16 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
   border: 1px solid #2a2e36; border-radius: 6px;
 }
 #new-beads legend {
+  padding: 0 6px; font-size: 11px; text-transform: uppercase; color: #7d8590;
+}
+/* The thread the session starts in (claunch-m21yg), fenced like the two
+   above it: it is the third half of the same answer — what this session is
+   for, where that is written down, and the conversation it arrives in. */
+#new-thread {
+  margin: 4px 0; padding: 10px 12px 4px;
+  border: 1px solid #2a2e36; border-radius: 6px;
+}
+#new-thread legend {
   padding: 0 6px; font-size: 11px; text-transform: uppercase; color: #7d8590;
 }
 /* What picking the selected issue would DO. Amber like #cwd-hint, and for

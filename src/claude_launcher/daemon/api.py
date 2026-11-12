@@ -12633,6 +12633,11 @@ async def _create_session(request: web.Request, body: dict) -> Tuple[int, dict]:
     # The context items go to their own files (daemon/opening_contexts.py);
     # the definition is the restart record and does not carry their text.
     definition.pop("opening_contexts", None)
+    # Nor the initial thread's (claunch-m21yg): it was opened once, at start,
+    # and a restart record that carried it would be a second thread nothing
+    # opens.
+    for _key in INITIAL_THREAD_KEYS:
+        definition.pop(_key, None)
     definition.pop("prompt_packs", None)
     # v2 start inputs belong to the run (chart.json), not to the session.
     definition.pop("cflow_inputs", None)
@@ -12817,6 +12822,11 @@ async def _onboard_and_launch(
         image_ids = _opening_image_ids(body, session.sdef.harness)
         file_ids = _opening_file_ids(body)
         context_items = _opening_contexts(body)
+        # The thread this session starts in (claunch-m21yg), checked here with
+        # everything else a request can get wrong: a guest that does not exist
+        # is a refused request, not a session that comes up with a thread
+        # missing the person it was meant to talk to.
+        initial_thread = _initial_thread(body, name, manager)
         # The operator's explicit "no workflow" on a session they create
         # (claunch-val3l.1): the CLI's --no-workflow, the form's cleared
         # role default. Taken out before preflight, which reads '-' as a
@@ -13091,6 +13101,21 @@ async def _onboard_and_launch(
         opening = (opening + "\n\n" if opening else "") + uploads.block(files)
         report["opening_files"] = [str(f.path) for f in files]
     images = opening_images.claim(image_ids, name)
+    # The session starts in its own thread (claunch-m21yg): opened here, ahead
+    # of the opening's record, so the [claunch thread <id>] block is part of
+    # what the session is first told — the pane's "re-inject" then hands over
+    # the same text. A thread that cannot be opened is a refused request, not
+    # a session that comes up without the conversation it was asked for.
+    thread = None
+    if initial_thread is not None:
+        try:
+            thread = _open_initial_thread(request, initial_thread, name)
+        except Exception:
+            manager.discard(name)
+            await onboard.unwind(report, name=name, cwd=cwd, mesh_mgr=_mesh_mgr(request))
+            raise
+        opening = (opening + "\n\n" if opening else "") + thread.pop("block")
+        report["thread"] = thread
     # Keep the block before it goes out: the panel's "re-inject" hands over
     # exactly this text when a start did not land (daemon/session_opening.py),
     # and a copy made after the launch could miss a create that died mid-way.
@@ -13109,6 +13134,10 @@ async def _onboard_and_launch(
         # submitted on its own before any image could join it.
         await manager.launch_async(session, opening="" if images else opening)
     except Exception:
+        if thread is not None:
+            # The thread belongs to a session that never started: leaving it
+            # behind puts a conversation in a pane whose owner does not exist.
+            _drop_initial_thread(request, thread.get("id") or "")
         manager.discard(name)
         await onboard.unwind(report, name=name, cwd=cwd, mesh_mgr=_mesh_mgr(request))
         raise
@@ -16625,6 +16654,122 @@ def _opening_contexts(body: dict) -> List["opening_contexts.Item"]:
         return opening_contexts.check(body.get("opening_contexts"))
     except opening_contexts.ContextError as exc:
         raise onboard.OnboardError(str(exc)) from None
+
+
+#: The keys a create or spawn request carries for the thread the new session
+#: starts in (claunch-m21yg). All three empty is the ordinary case: no thread.
+INITIAL_THREAD_KEYS = ("thread_title", "thread_text", "thread_guests")
+
+
+def _initial_thread(body: dict, name: str, manager) -> Optional[dict]:
+    """``{"title", "text", "guests"}`` for the thread the new session starts
+    in, or None when the request asked for none.
+
+    Checked before anything is built, like the board answer and the context
+    items: an unknown guest, an over-long title or a guest that is the
+    session itself is a refused request, never a session that comes up with
+    half the arrangement. The limits are the thread store's own, so the
+    create path cannot accept something ``POST /api/threads`` would refuse.
+    """
+    from ..threads import store as thread_store
+
+    def text(key: str) -> str:
+        raw = body.get(key)
+        if raw is None:
+            return ""
+        if not isinstance(raw, str):
+            raise onboard.OnboardError(f"'{key}' must be text")
+        return raw.strip()
+
+    title = text("thread_title")
+    first = text("thread_text")
+    raw_guests = body.get("thread_guests")
+    if raw_guests is None:
+        guests: List[str] = []
+    elif isinstance(raw_guests, str):
+        guests = [g.strip() for g in raw_guests.split(",")]
+    elif isinstance(raw_guests, (list, tuple)):
+        guests = [g.strip() for g in raw_guests if isinstance(g, str)]
+        if len(guests) != len(raw_guests):
+            raise onboard.OnboardError("'thread_guests' must be session names")
+    else:
+        raise onboard.OnboardError("'thread_guests' must be a list of session names")
+    # Kept in the order they were written, each once: a session invited twice
+    # in one line is one guest, and the store would refuse the second row.
+    seen: set = set()
+    ordered: List[str] = []
+    for guest in guests:
+        if guest and guest not in seen:
+            seen.add(guest)
+            ordered.append(guest)
+    if len(title) > thread_store.MAX_TITLE:
+        raise onboard.OnboardError(f"a thread title is at most {thread_store.MAX_TITLE} characters")
+    if len(first) > thread_store.MAX_BODY:
+        raise onboard.OnboardError(f"a thread's first message is at most {thread_store.MAX_BODY} characters")
+    if len(ordered) > thread_store.MAX_GUESTS:
+        raise onboard.OnboardError(f"at most {thread_store.MAX_GUESTS} guests can be invited to the thread")
+    for guest in ordered:
+        if guest == name:
+            raise onboard.OnboardError(f"{guest} owns the new thread; it cannot be its guest")
+        try:
+            manager.get(guest)
+        except Exception:  # noqa: BLE001 -- no such session on this daemon
+            raise onboard.OnboardError(f"no session {guest!r} on this daemon") from None
+    if not (title or first or ordered):
+        return None
+    return {"title": title, "text": first, "guests": ordered}
+
+
+def _open_initial_thread(request: web.Request, spec: dict, name: str) -> dict:
+    """Open the new session's own thread, invite its guests, and return what
+    reports it: ``{"id", "title", "guests", "block"}``.
+
+    The store call is the route's (``threads.store.ThreadStore.open``) with
+    the dashboard as the actor, because a thread opened for a session that
+    does not exist yet is the person's, exactly as one opened from the pane
+    is. ``block`` is the ``[claunch thread <id>]`` text the session is first
+    told — the same block a user-written opening message produces, so a
+    session opened this way answers in its thread rather than in its
+    terminal."""
+    from ..threads import store as thread_store
+    from . import threads_api
+
+    threads = request.app.get("threads") or thread_store.ThreadStore(paths.threads_db())
+    user = thread_store.USER
+    res = threads.open(user, name, spec["title"], spec["text"] or None)
+    tid = res["thread"]["id"]
+    invited: List[str] = []
+    try:
+        for guest in spec["guests"]:
+            threads.invite(user, tid, guest)
+            invited.append(guest)
+    except Exception:
+        # Half a guest list is a refusal, not a partial thread: drop what was
+        # written so a retry does not find a thread nobody asked for.
+        threads.delete_thread(tid)
+        raise
+    thread = threads.get(tid)
+    block = (
+        threads_api.user_wrote_text(thread, res["message"], opened=True)
+        if res.get("message")
+        else f'{threads_api.PREFIX} {tid} "{thread["title"]}"] The user opened this thread '
+             f'for you as this session started. Answer in the thread, not the terminal: '
+             f'thread_reply(thread_id="{tid}", text=...), the text in markdown.'
+    )
+    return {"id": tid, "title": thread["title"], "guests": invited, "block": block}
+
+
+def _drop_initial_thread(request, tid: str) -> None:
+    """Remove a thread whose session never started. Best effort: the launch
+    failure is the error worth raising, not this cleanup."""
+    if not tid:
+        return
+    try:
+        from ..threads import store as thread_store
+        threads = request.app.get("threads") or thread_store.ThreadStore(paths.threads_db())
+        threads.delete_thread(tid)
+    except Exception:  # noqa: BLE001 -- see the docstring
+        log.warning("could not drop the initial thread %s", tid, exc_info=True)
 
 
 def _opening_file_ids(body: dict) -> List[str]:
