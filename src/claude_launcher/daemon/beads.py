@@ -567,6 +567,59 @@ def done_count(issues: Sequence[dict], name: str) -> int:
     )
 
 
+class LaneIndex:
+    """:func:`queue_of`, :func:`created_of` and :func:`done_count` for every
+    session of one board, from a single pass over its listing.
+
+    :meth:`Board.queues_view` draws a lane per session and asked the three
+    functions once per lane, each walking the whole listing again -- sessions
+    x issues x 3 comparisons per response, on the event loop (claunch-ziti5:
+    about a fifth of the loop stalls the StallSampler logged were that
+    handler). This walks ``rows`` once and buckets it by ``assignee`` and
+    ``created_by``; each lookup then reads one bucket.
+
+    The answers are the three functions' answers, row for row: a bucket keeps
+    the listing's order and is sorted with the same stable :func:`_queue_rank`
+    sort, so ties fall the same way. Only string values are bucketed -- the
+    lane names are strings, and the functions' ``==`` never matches anything
+    else against one.
+    """
+
+    def __init__(self, rows: Sequence[dict]) -> None:
+        self._assigned: Dict[str, List[dict]] = {}
+        self._created: Dict[str, List[dict]] = {}
+        self._done: Dict[str, int] = {}
+        for i in rows:
+            status = i.get("status")
+            assignee = i.get("assignee")
+            if status == "closed":
+                if isinstance(assignee, str):
+                    self._done[assignee] = self._done.get(assignee, 0) + 1
+                continue
+            if status not in ACTIVE_STATUSES:
+                continue
+            if isinstance(assignee, str):
+                self._assigned.setdefault(assignee, []).append(i)
+            creator = i.get("created_by")
+            if isinstance(creator, str):
+                self._created.setdefault(creator, []).append(i)
+
+    def queue(self, name: str) -> List[dict]:
+        """:func:`queue_of` over the indexed rows."""
+        mine = sorted(self._assigned.get(name, ()), key=_queue_rank)
+        return [dict(i) for i in mine]
+
+    def created(self, name: str) -> List[dict]:
+        """:func:`created_of` over the indexed rows."""
+        mine = [i for i in self._created.get(name, ()) if i.get("assignee") != name]
+        mine.sort(key=_queue_rank)
+        return [dict(i) for i in mine]
+
+    def done(self, name: str) -> int:
+        """:func:`done_count` over the indexed rows."""
+        return self._done.get(name, 0)
+
+
 def preview_row(row: dict) -> dict:
     """``row`` with its description cut to :data:`PREVIEW_CHARS`.
 
@@ -3459,10 +3512,12 @@ class Board:
                 if r.get("assignee") and str(r.get("assignee")) not in names
             })
             by_name = {s.sdef.name: s for s in members}
+            # One pass over the listing for every lane (claunch-ziti5).
+            index = LaneIndex(rows)
             for name in names + others:
                 s = by_name.get(name)
-                queue = queue_of(active, name)
-                created = created_of(active, name)
+                queue = index.queue(name)
+                created = index.created(name)
                 category = session_category(s) if s is not None else None
                 if (s is not None and s.status() == "exited"
                         and category not in (CATEGORY_PAUSED, CATEGORY_HOLD,
@@ -3482,7 +3537,7 @@ class Board:
                     "issues": preview_rows(queue),
                     "created": preview_rows(created),
                     "summary": {**queue_summary(queue),
-                                "done": done_count(rows, name)},
+                                "done": index.done(name)},
                 }
                 if s is not None and cflow_for is not None:
                     try:
