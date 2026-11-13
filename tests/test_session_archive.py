@@ -471,3 +471,61 @@ def test_a_directory_that_cannot_be_moved_stays_and_reads_not_cleaned(
     assert taken.is_dir()
     event = [e for e in mgr.events.rows(record) if e["kind"] == "archive"]
     assert event and event[-1]["details"]["cleaned"] is False
+
+
+def test_the_boot_sweep_removes_trees_an_earlier_daemon_left_in_the_trash(home):
+    # A daemon that ends before the worker deletes a moved tree leaves it in
+    # sessions-trash, and nothing else removes it (claunch-4p0st.1.1.1.1).
+    # The boot sweep removes what other processes moved there and skips the
+    # entries this process moved: their deletion is still running.
+    import os
+
+    from claude_launcher.daemon.manager import sweep_sessions_trash
+
+    root = paths.sessions_trash_root()
+    left = root / "gone.dot.ted.4242.17"
+    (left / "scratch").mkdir(parents=True)
+    (left / "scratch" / "a.txt").write_text("x", encoding="utf-8")
+    odd = root / "not-a-moved-name"
+    odd.mkdir()
+    stray = root / "stray.txt"
+    stray.write_text("x", encoding="utf-8")
+    mine = root / f"busy.{os.getpid()}.99"
+    (mine / "scratch").mkdir(parents=True)
+
+    removed = sweep_sessions_trash()
+
+    assert sorted(p.name for p in removed) == sorted(
+        [left.name, odd.name, stray.name]
+    )
+    assert not left.exists() and not odd.exists() and not stray.exists()
+    assert mine.is_dir(), "a tree this process is still deleting was swept"
+
+
+def test_the_boot_sweep_answers_a_missing_trash_with_nothing(home):
+    from claude_launcher.daemon.manager import sweep_sessions_trash
+
+    assert not paths.sessions_trash_root().exists()
+    assert sweep_sessions_trash() == []
+
+
+def test_the_boot_runs_the_trash_sweep_off_the_event_loop(home, monkeypatch):
+    import threading
+
+    from claude_launcher.daemon import __main__ as main_mod
+    from claude_launcher.daemon import manager as manager_mod
+
+    seen: list = []
+    monkeypatch.setattr(
+        manager_mod, "sweep_sessions_trash",
+        lambda: seen.append(threading.get_ident()) or [],
+    )
+
+    async def run():
+        loop_thread = threading.get_ident()
+        await main_mod._start_trash_sweep()
+        return loop_thread
+
+    loop_thread = asyncio.run(run())
+    assert seen, "the boot never swept the trash"
+    assert seen[0] != loop_thread, "the trash was swept on the event loop's thread"

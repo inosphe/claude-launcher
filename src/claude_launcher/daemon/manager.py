@@ -123,6 +123,42 @@ def _remove_tree(path: Path) -> None:
         )
 
 
+def sweep_sessions_trash(pid: Optional[int] = None) -> list[Path]:
+    """Delete what earlier daemons left in :func:`paths.sessions_trash_root`.
+
+    Archive moves a session's directory there and deletes it on a worker
+    thread (:func:`_take_session_dir`); a daemon that ends before that
+    deletion finishes leaves the moved tree behind, and nothing else ever
+    removes it (claunch-4p0st.1.1.1.1). The boot calls this on a worker
+    thread. Entries this process moved (``<name>.<pid>.<ns>`` with ``pid``,
+    default this process) are skipped: their deletion is still running.
+    Returns the entries it removed.
+    """
+    own = str(os.getpid() if pid is None else pid)
+    root = paths.sessions_trash_root()
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+    removed: list[Path] = []
+    for entry in entries:
+        parts = entry.name.rsplit(".", 2)
+        if len(parts) == 3 and parts[1] == own:
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            _remove_tree(entry)
+        else:
+            try:
+                entry.unlink()
+            except OSError:
+                log.warning("archive: could not remove %s from the trash", entry)
+        if not entry.exists():
+            removed.append(entry)
+    if removed:
+        log.info("archive: removed %d tree(s) left in %s", len(removed), root)
+    return removed
+
+
 def _take_session_dir(name: str, taken: Path) -> bool:
     """Remove an archived session's directory. Returns whether it is gone.
 
