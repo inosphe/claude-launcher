@@ -49,9 +49,11 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import time
 from typing import Optional, Sequence
 
@@ -70,14 +72,34 @@ ENV_OUTPUT = "CLAUNCH_DAEMON_PROFILE_OUT"
 #: sampling is not told and does not stop being the daemon.
 DURATION = 600
 
-#: Samples per second. 100 is py-spy's default and what the stall
-#: investigations in this repository used, so the captures are comparable.
-RATE = 100
+#: Samples per second. Not py-spy's default of 100: the first profiled
+#: restart (2026-11-13, a daemon of 109 threads and 4.1GB) could not keep up
+#: at 100 -- py-spy fell 489s behind its own clock and its 600s window took
+#: 18 minutes (claunch-tjpx5). 20 still gives 12,000 samples per window.
+RATE = 20
 
-#: Raw output, not a pre-rendered flamegraph: it is line-oriented and written
-#: as samples arrive, so a reader can look at a partial capture while the
-#: daemon still runs, and the same file can be rendered by anything that
-#: understands py-spy's raw format.
+#: Sample without stopping the daemon. By default py-spy pauses the target
+#: for every sample; at that size each pause outlasted the sampling interval,
+#: the process was seen in state ``t`` (traced, stopped) on every read, and
+#: the event loop stood still for 502s of a 12-minute window -- the
+#: profiling made the stall it was there to explain (claunch-tjpx5). A
+#: nonblocking sample can catch a stack mid-update; that costs a few odd
+#: samples, not the daemon.
+NONBLOCKING = True
+
+#: The last py-spy release measured to read nothing from a free-threaded
+#: (``Py_GIL_DISABLED``) CPython 3.14: 0.4.2 fails a launched or attached
+#: free-threaded 3.14.7 with "failed to get gil_thread_id", and against the
+#: running daemon it recorded 230,216 samples with an empty stack each
+#: (claunch-tjpx5). A free-threaded daemon refuses a profiled restart with
+#: this or an older py-spy; a newer one is let through to the stack probe in
+#: :func:`start_capture`, which decides on what it actually reads.
+FREE_THREADED_BROKEN_THROUGH = (0, 4, 2)
+
+#: Raw output, not a pre-rendered flamegraph: it is line-oriented and can be
+#: rendered by anything that understands py-spy's raw format. py-spy writes it
+#: once, when the window ends (0.4.2: the file appeared only then); until
+#: then only its progress log, ``<output>.log``, exists.
 FORMAT = "raw"
 
 #: ``prctl(2)`` numbers for the Yama ptrace allowance: with
@@ -94,7 +116,12 @@ _STATE = {
     "since": None,
     "tracer": 0,
     "proc": None,
+    "failure": None,
 }
+
+#: ``py-spy --version`` answers by executable path; :func:`availability` runs
+#: on every ``GET /api/daemon``, so the version is not asked for each time.
+_VERSIONS: dict = {}
 
 
 def supported() -> bool:
@@ -130,6 +157,33 @@ def find_py_spy() -> Optional[str]:
     return None
 
 
+def free_threaded() -> bool:
+    """Whether this interpreter is a free-threaded (no-GIL) build.
+
+    The build, not whether the GIL happens to be on at run time: what py-spy
+    cannot read is the interpreter's memory layout, which the build fixes."""
+    return bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+
+
+def py_spy_version(exe: str) -> Optional[tuple]:
+    """``(major, minor, patch)`` of the py-spy at ``exe``, or None when it
+    does not say."""
+    if exe in _VERSIONS:
+        return _VERSIONS[exe]
+    version = None
+    try:
+        out = subprocess.run(
+            [exe, "--version"], capture_output=True, text=True, timeout=5
+        ).stdout
+        match = re.search(r"(\d+)\.(\d+)\.(\d+)", out or "")
+        if match:
+            version = tuple(int(part) for part in match.groups())
+    except (OSError, subprocess.SubprocessError):
+        version = None
+    _VERSIONS[exe] = version
+    return version
+
+
 def availability() -> tuple[bool, str]:
     """Whether a profiled restart can run here, and why not when it cannot.
 
@@ -149,6 +203,19 @@ def availability() -> tuple[bool, str]:
             "py-spy was not found (looked on PATH and in ~/.local/bin); "
             "install it with 'pip install py-spy' or 'cargo install py-spy'",
         )
+    if free_threaded():
+        exe = find_py_spy()
+        version = py_spy_version(exe)
+        if version is None or version <= FREE_THREADED_BROKEN_THROUGH:
+            shown = ".".join(map(str, version)) if version else "of unknown version"
+            limit = ".".join(map(str, FREE_THREADED_BROKEN_THROUGH))
+            return (
+                False,
+                f"this daemon runs a free-threaded Python ({sys.version.split()[0]}) "
+                f"and py-spy {shown} cannot read its stacks (py-spy {limit} and "
+                "older record empty stacks or fail with 'failed to get "
+                "gil_thread_id'); a newer py-spy is needed",
+            )
     return True, ""
 
 
@@ -184,7 +251,7 @@ def attach_command(
     exe = find_py_spy()
     if exe is None:
         raise FileNotFoundError("py-spy is not installed")
-    return [
+    argv = [
         exe,
         "record",
         "--pid",
@@ -198,6 +265,43 @@ def attach_command(
         "-o",
         output,
     ]
+    if NONBLOCKING:
+        argv.append("--nonblocking")
+    return argv
+
+
+#: A frame as ``py-spy dump`` prints it: ``    func (path/file.py:123)``.
+_FRAME = re.compile(r"\(\S+\.py:\d+\)")
+
+
+def probe_stacks(pid: int, *, timeout: float = 15.0) -> str:
+    """Whether py-spy reads Python frames from ``pid``: ``""`` when it does,
+    otherwise why not.
+
+    One ``py-spy dump`` before the window opens. The calling thread is itself
+    inside :func:`start_capture` while it waits, so a py-spy that can read
+    this interpreter prints at least that frame; one that cannot fails or
+    prints threads with no frames -- the capture it would make is 600s of
+    empty stacks, paid for by the daemon (claunch-tjpx5)."""
+    exe = find_py_spy()
+    if exe is None:
+        return "py-spy is not installed"
+    argv = [exe, "dump", "--pid", str(int(pid))]
+    if NONBLOCKING:
+        argv.append("--nonblocking")
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return f"py-spy dump did not answer within {timeout:g}s"
+    except OSError as exc:
+        return str(exc)
+    text = ((done.stdout or "") + (done.stderr or "")).strip()
+    if done.returncode != 0:
+        tail = text.replace("\n", " ")[-300:]
+        return f"py-spy dump exited with {done.returncode}: {tail}".strip()
+    if not _FRAME.search(done.stdout or ""):
+        return "py-spy read no Python frames from this daemon (every stack empty)"
+    return ""
 
 
 def allow_trace(pid: Optional[int] = None) -> bool:
@@ -226,7 +330,28 @@ def allow_trace(pid: Optional[int] = None) -> bool:
         return False
 
 
+def _failed(reason: str) -> dict:
+    return {"active": False, "output": None, "tracer": 0, "reason": reason}
+
+
 def start_capture(
+    output: str,
+    *,
+    duration: int = DURATION,
+    rate: int = RATE,
+    wait: float = 10.0,
+    grace: float = 1.5,
+) -> dict:
+    """:func:`_start_capture`, and the reason it did not start kept for
+    :func:`info`: a profiled restart whose capture never ran is otherwise
+    told only to ``daemon.log``, and the person who pressed the button reads
+    the page (claunch-tjpx5)."""
+    state = _start_capture(output, duration=duration, rate=rate, wait=wait, grace=grace)
+    _STATE["failure"] = None if state["active"] else (state.get("reason") or "unknown")
+    return state
+
+
+def _start_capture(
     output: str,
     *,
     duration: int = DURATION,
@@ -263,6 +388,11 @@ def start_capture(
             "tracer": 0,
             "reason": "this process could not allow a tracer (prctl PR_SET_PTRACER failed)",
         }
+    unreadable = probe_stacks(pid)
+    if unreadable:
+        allow_trace(0)
+        note_boot("")
+        return _failed(f"capture not started: {unreadable}")
     log_path = output + ".log"
     try:
         os.makedirs(os.path.dirname(output), exist_ok=True)
@@ -362,6 +492,10 @@ def info() -> dict:
         "active": bool(_STATE["active"]),
         "output": _STATE["output"],
         "since": _STATE["since"],
+        # Why this boot was asked to profile itself and is not: None unless
+        # a capture was requested and did not start.
+        "failure": _STATE["failure"],
         "duration": DURATION,
         "rate": RATE,
+        "nonblocking": NONBLOCKING,
     }
