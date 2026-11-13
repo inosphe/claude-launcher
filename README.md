@@ -4284,8 +4284,15 @@ session's PTY with it. Instead the daemon allows a tracer with
 and a process may name its own tracer, which an outside `py-spy dump` cannot
 do (that is why the 2026-11-12 restart investigation could not see what
 stalled the event loop) — starts the profiler as its own child, and narrows
-the allowance to that pid once the profiler is past its first second. The
-capture runs at 100 Hz for ten minutes and is written to
+the allowance to that pid once the profiler is past its first second. Before
+the capture starts, a `py-spy dump --nonblocking` probe checks that py-spy can
+read this interpreter's stacks; when it reads no Python frame, no capture
+starts and the reason goes to the daemon log, to `profiling.failure` on
+`GET /api/daemon` and to the daemon card (claunch-tjpx5: py-spy 0.4.2 records
+only empty stacks from a free-threaded 3.14 daemon). The capture runs with
+`--nonblocking` at 20 Hz for ten minutes — blocking sampling stops the daemon
+for every sample, and at 100 Hz it held a 109-thread daemon stopped for 502s
+of 12 minutes — and is written to
 `~/.claude-launcher/daemon/profiles/daemon-<UTC minute>.raw` (py-spy's raw
 format; render it with `flamegraph.pl` or a speedscope import), with py-spy's
 own output beside it as `<capture>.log`. `GET /api/daemon` reports whether
@@ -4293,7 +4300,9 @@ this boot is the profiled one (`profiling.active` and its path). The profiler
 exits when its window ends and the daemon keeps running. The PTY host is
 untouched by profiling — `keep`/`full` still decide its fate — and a host that
 cannot run py-spy disables the button and answers a request with the reason
-(409) instead of restarting into a capture that never starts.
+(409) instead of restarting into a capture that never starts. A free-threaded
+daemon (`Py_GIL_DISABLED`) counts as such a host while its py-spy is 0.4.2 or
+older, or reports no version.
 
 **The port answers while the fleet is restored.** A new daemon binds its port
 before it takes sessions over, and reports what it is doing on `GET
