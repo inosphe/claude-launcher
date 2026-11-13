@@ -4057,7 +4057,13 @@ class SessionManager:
     def _write_snapshot(self, seq: int, entries: List[dict], prune: bool,
                         allow_empty: bool) -> bool:
         """Commit snapshot ``seq`` unless a newer one is already on disk.
-        Returns whether it was written."""
+
+        Returns ``False`` only when it was skipped for that newer one, whose
+        own write runs the change hooks. A save that failed with an sqlite
+        error is logged and returns ``True``: the in-memory change the hooks
+        announce happened either way, and the synchronous path (and the
+        write before claunch-4p0st.4) ran them after a failed save too
+        (claunch-4p0st.4.1)."""
         with self._persist_lock:
             if seq <= self._persist_written_seq:
                 return False
@@ -4067,17 +4073,17 @@ class SessionManager:
                 self._store.save(entries, prune=prune, allow_empty=allow_empty)
             except sqlite3.Error:
                 log.exception("failed to persist the session registry")
-                return False
+                return True
             self._persist_written_seq = seq
             return True
 
     def _write_snapshot_then_notify(self, loop, seq, entries, prune, allow_empty) -> None:
         try:
-            written = self._write_snapshot(seq, entries, prune, allow_empty)
+            owed = self._write_snapshot(seq, entries, prune, allow_empty)
         except Exception:
             log.exception("failed to persist the session registry")
             return
-        if not written:
+        if not owed:
             return
         try:
             loop.call_soon_threadsafe(self._run_change_hooks)

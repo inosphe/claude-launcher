@@ -112,3 +112,50 @@ def test_the_shutdown_persist_is_on_disk_when_it_returns(home):
 
     assert asyncio.run(run()) == "2026-11-13T02:00:00+00:00"
     assert mgr._persist_executor is None
+
+
+def test_a_failed_worker_write_still_runs_the_change_hooks_on_the_loop(home, monkeypatch):
+    # The hooks announce the in-memory change, which happened whether or not
+    # the save did: the synchronous path, and the write before the worker,
+    # ran them after a failed save too (claunch-4p0st.4.1).
+    import sqlite3
+
+    mgr = _manager_with(["a"])
+
+    def broken(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(mgr._store, "save", broken)
+    hooks_on = []
+    mgr.change_hooks.append(lambda: hooks_on.append(threading.get_ident()))
+
+    async def run():
+        mgr._sessions["a"].archived_at = "2026-11-13T03:00:00+00:00"
+        mgr.persist()
+        await asyncio.to_thread(mgr.flush_persist)
+        await asyncio.sleep(0)  # the hooks are called back onto the loop
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(run())
+    assert hooks_on == [loop_thread]
+    assert _archived_on_disk("a") is None
+
+
+def test_a_snapshot_skipped_for_a_newer_one_leaves_the_hooks_to_that_one(home):
+    mgr = _manager_with(["a"])
+    hooks = []
+    mgr.change_hooks.append(lambda: hooks.append(1))
+
+    async def run():
+        mgr.persist()
+        await asyncio.to_thread(mgr.flush_persist)
+        await asyncio.sleep(0)
+        assert hooks == [1]
+        # A worker-side snapshot already on disk is newer than this one.
+        mgr._persist_written_seq = mgr._persist_seq + 1
+        mgr.persist()
+        await asyncio.to_thread(mgr.flush_persist)
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert hooks == [1]
