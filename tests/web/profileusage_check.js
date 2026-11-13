@@ -330,6 +330,18 @@ const body = {
   assert.ok(!shown.includes('did not break its spend down'), 'the card does not deny the split');
   assert.ok(shown.includes("All 1 key in this profile's pool"), 'the card draws the pool rows');
 
+  T.state.profileSeries = { currency: '$', profiles: { fw: { points: [
+    { day: '2026-10-21', input: 10, cache_read: 20, cache_write: 3, output: 4,
+      cost: 0.5, priced_tokens: 37, unpriced_tokens: 0 },
+    { day: '2026-10-22', input: 5, cache_read: 0, cache_write: 0, output: 2,
+      cost: 0, priced_tokens: 0, unpriced_tokens: 7 },
+  ] } } };
+  const recorded = texts(T.card({ ...cardRow, supported: false })).join('\n');
+  assert.ok(recorded.includes('read: 15'));
+  assert.ok(recorded.includes('cached read: 20'));
+  assert.ok(recorded.includes('unpriced tokens: 7'));
+  assert.ok(recorded.includes('$0.50'));
+
   // Sizes.
   assert.deepStrictEqual([T.sizeText(512), T.sizeText(2048), T.sizeText(3 * 1024 ** 2)],
     ['512 B', '2.0 KB', '3.0 MB']);

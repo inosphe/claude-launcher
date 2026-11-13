@@ -439,6 +439,7 @@ class Ledger:
             # requests]. The per-day map cannot answer finer than a day, and
             # the Chart page's series needs a shape over time (claunch-x15q5).
             "bins": {},
+            "priced_bins": {},
         })
         bucket = row["days"].setdefault(day, {}).setdefault(provider, {
             "input": 0, "cache_read": 0, "cache_write": 0, "output": 0,
@@ -468,6 +469,12 @@ class Ledger:
         for i, value in enumerate(parts):
             slot[i] += value
         slot[4] += 1
+        priced = row["priced_bins"].setdefault(
+            int(at // SERIES_BIN_S) * SERIES_BIN_S, {}).setdefault(
+                (provider, model), [0, 0, 0, 0, 0])
+        for i, value in enumerate(parts):
+            priced[i] += value
+        priced[4] += 1
         # One provider's changes are one deque: the order inside it is the
         # order they happened in (a file is append-only), while the order
         # *between* deques is not known until the times are sorted. Only a
@@ -494,6 +501,8 @@ class Ledger:
                 del days[day]
             for b in [b for b in (row.get("bins") or {}) if b < cutoff]:
                 del row["bins"][b]
+            for b in [b for b in row.get("priced_bins", {}) if b < cutoff]:
+                del row["priced_bins"][b]
             for provider, tail in list((row.get("tail") or {}).items()):
                 kept = [e for e in (tail.get("changes") or []) if e[0] >= cutoff]
                 last = tail.get("last")
@@ -845,6 +854,95 @@ class Ledger:
             "partial": partial,
             "ledger_since": self.earliest_day(),
         }
+
+
+def profile_series(ledger: Ledger, sessions: Iterable[dict], transcripts: TranscriptBins,
+                   prices, currency: str = "$", now: Optional[float] = None) -> dict:
+    """Daily token and estimated-cost history attributed to credential profiles.
+
+    Ledger entries retain the answering model. Transcript bins have no model
+    identity, so their newest model is an explicitly approximate price basis.
+    """
+    now = time.time() if now is None else now
+    profiles: Dict[str, dict] = {}
+    partial = False
+    spend = transcripts.budget()
+    try:
+        for item in sessions:
+            name = str(item.get("name") or "")
+            own = str(item.get("profile") or "").split(":")[0]
+            if not name or not own:
+                continue
+            changes = sorted(item.get("profile_switches") or [],
+                             key=lambda v: v.get("at_epoch", 0))
+            current = str(item.get("borrow") or "").split(":")[0] or own
+            initial = changes[0].get("from", "own") if changes else current
+
+            def profile_at(at):
+                selected = initial
+                for change in changes:
+                    if change.get("at_epoch", 0) > at:
+                        break
+                    selected = change.get("to", "own")
+                return own if selected == "own" else str(selected).split(":")[0]
+
+            row = ledger.sessions.get(name)
+            entries = []
+            source = "ledger"
+            if row is not None:
+                for at, groups in row.get("priced_bins", {}).items():
+                    entries.extend((at, provider, model, values)
+                                   for (provider, model), values in groups.items())
+            else:
+                sdef = item.get("sdef")
+                if sdef is None:
+                    continue
+                got = transcripts.bins(sdef, spend)
+                if got is None:
+                    continue
+                bins, behind = got
+                partial = partial or behind
+                if not bins:
+                    continue
+                source = "transcript"
+                try:
+                    model = _last_model(sdef)
+                except Exception:  # noqa: BLE001 - unreadable model is unpriced
+                    model = ""
+                entries.extend((at, "", model, values) for at, values in bins.items())
+            transcript_providers = {}
+            for at, provider, model, values in entries:
+                profile = profile_at(at)
+                if profile == "null":
+                    continue
+                if source == "transcript":
+                    if profile not in transcript_providers:
+                        transcript_providers[profile] = declared_provider(profile)
+                    provider = transcript_providers[profile]
+                days = profiles.setdefault(profile, {"days": {}, "sources": set()})
+                days["sources"].add(source)
+                day = day_key(at, ledger.zone)
+                point = days["days"].setdefault(day, {
+                    "day": day, "input": 0, "cache_read": 0,
+                    "cache_write": 0, "output": 0, "cost": 0.0,
+                    "priced_tokens": 0, "unpriced_tokens": 0})
+                parts = dict(zip(("input", "cache_read", "cache_write", "output"), values))
+                for key, value in parts.items():
+                    point[key] += value
+                total = sum(parts.values())
+                cost = estimate_cost(prices, provider, model, parts)
+                if cost is None:
+                    point["unpriced_tokens"] += total
+                else:
+                    point["cost"] += cost
+                    point["priced_tokens"] += total
+    finally:
+        spend.release()
+    return {"profiles": {name: {"points": sorted(data["days"].values(), key=lambda p: p["day"]),
+                                "sources": sorted(data["sources"])}
+                         for name, data in profiles.items()},
+            "partial": partial, "currency": currency,
+            "ledger_since": ledger.earliest_day()}
 
 
 def window_start_epoch(since_day: str, zone: tzinfo) -> float:

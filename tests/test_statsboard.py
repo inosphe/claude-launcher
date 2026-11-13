@@ -117,6 +117,39 @@ def test_an_unknown_window_is_refused():
         statsboard.window_bounds("year", NOW, KST)
 
 
+def test_profile_series_attributes_switch_and_keeps_unpriced_tokens(ledger, tmp_path):
+    write_ledger(ledger.directory, [record(day=21, hour=10, fresh=10, cached=2),
+                                    record(day=21, hour=11, model="unknown", fresh=7, cached=0)])
+    ledger.refresh(NOW)
+    class NoTranscripts:
+        def budget(self):
+            return SimpleNamespace(release=lambda: None)
+    item = meta("s1", profile="own:claude", borrow="other")
+    item["profile_switches"] = [{"at_epoch": datetime(2026, 10, 21, 10, 30, tzinfo=KST).timestamp(),
+                                 "from": "own", "to": "other"}]
+    result = statsboard.profile_series(ledger, [item], NoTranscripts(), {}, now=NOW)
+    assert result["profiles"]["own"]["points"][0]["input"] == 10
+    assert result["profiles"]["own"]["points"][0]["cache_read"] == 2
+    assert result["profiles"]["other"]["points"][0]["unpriced_tokens"] == 12
+
+
+def test_profile_series_uses_transcript_when_ledger_missing(ledger, monkeypatch):
+    monkeypatch.setattr(statsboard, "_last_model", lambda sdef: "m1")
+    monkeypatch.setattr(statsboard, "declared_provider", lambda *args: "fireworks")
+    class Transcripts:
+        def budget(self):
+            return SimpleNamespace(release=lambda: None)
+        def bins(self, sdef, spend):
+            return ({NOW: [10, 20, 3, 4, 1]}, True)
+    item = meta("oauth", profile="work:claude")
+    item["sdef"] = object()
+    result = statsboard.profile_series(ledger, [item], Transcripts(), {}, now=NOW)
+    point = result["profiles"]["work"]["points"][0]
+    assert (point["input"], point["cache_read"], point["cache_write"], point["output"]) == (10, 20, 3, 4)
+    assert point["unpriced_tokens"] == 37
+    assert result["partial"] is True
+
+
 # --------------------------------------------------------------------------- #
 # one record's components
 # --------------------------------------------------------------------------- #
