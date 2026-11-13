@@ -125,12 +125,20 @@ class BoardRouteUnknown(RelayError):
 class BoardRouteNotAllowed(RelayError):
     """The board exists here, but no relay row is configured to hand it out.
 
-    A 403 at the route, not a 400: nothing about the request is malformed and
-    the board is real — the operator simply has not opted this machine in to
-    serving it (``daemon.relays[].allow_boards``, claunch-6hhbz.2 contract ②).
-    The reason is ``refused`` ("remote: refused by policy"), the same word the
-    call policy uses for a refused operation, because from the caller's side
-    the two are one answer: this host will not do it.
+    A 400 at the route, like every other ``MeshError``: the board is real and
+    nothing about the request is malformed — the operator simply has not
+    opted this machine in to serving it (``daemon.relays[].allow_boards``,
+    claunch-6hhbz.2 contract ②) — but the refusal travels as a
+    ``MeshError`` (``mesh.peer_beads_accept``) and the route's central arm
+    maps that to 400 (``api.error_middleware``). The caller tells this apart
+    from an unknown board by the STATUS-INDEPENDENT wire reason
+    ``refused`` ("remote: refused by policy"): the same word the call policy
+    uses for a refused operation, because from the caller's side the two are
+    one answer — this host will not do it.
+
+    Measured, not assumed: ``tests/test_peer_beads_relay.py``'s
+    ``test_the_route_answers_400_and_the_refused_wire_reason`` drives the
+    real handler through ``TestClient`` and reads the status off the wire.
     """
 
     def __init__(self, board: str, relay: Optional[str] = None):

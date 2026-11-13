@@ -674,6 +674,73 @@ def test_the_right_token_admits_the_call(bd):
     assert bd.seen, "the admitted call never reached bd"
 
 
+def test_the_route_answers_400_and_the_refused_wire_reason(bd, tmp_path):
+    """The STATUS this route actually sends, read off the wire.
+
+    Every other test in this file calls ``peer_beads_accept`` directly and so
+    can only see the exception; none could see the HTTP status, and that gap
+    is what let the handler's docstring claim 403 while the route answers
+    400 (peer review of claunch-6hhbz.2). The translation that decides it is
+    two hops away from here — ``peer_beads_accept`` raises ``MeshError`` and
+    ``api.error_middleware``'s central arm maps that family to 400 — so a
+    test at the exception level cannot reach it by construction.
+
+    Both refusals are measured side by side, because the point is that the
+    status does NOT separate them: an unknown board and a board the gate
+    turns off both answer 400. What separates them on the caller's side is
+    the wire reason, and only the gate's refusal carries one — the unknown
+    board's arm predates this work and reports plain prose
+    (``mesh.peer_beads_accept``'s ``BoardRouteUnknown`` arm, unchanged here).
+    """
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon import api as api_mod
+    from claude_launcher.daemon.manager import SessionManager
+
+    store.set_allow_boards("relay1", [])
+    mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
+                                               "token_out": "out"}})
+
+    async def run():
+        manager = SessionManager(
+            idle_threshold=0.5, scrollback=100, restore_default=False
+        )
+        app = api_mod.build_app(
+            manager, "secret", started_at=0.0, mesh=_manager(mesh),
+            beads=beads_mod.Board(
+                None, root_for=lambda cwd: tmp_path if cwd else None,
+                backend=_LocalStub(),
+            ),
+            beads_board_root=Path("/nonexistent-root"),
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            body = {"mesh": "gds6", "machine": "yusanghyun-D09",
+                    "token": "right", "op": "ready", "payload": {"limit": 1}}
+            refused = await client.post("/peer/beads/shelter-zero", json=body)
+            assert refused.status == 400, (
+                "the gate's refusal is a 400 on the wire; the docstring said "
+                f"403 and the route said {refused.status}"
+            )
+            text = (await refused.json())["error"]
+            assert beads_relay.WIRE_PREFIX + "refused" + beads_relay.WIRE_SUFFIX in text
+
+            unknown = await client.post("/peer/beads/no-such-board", json=body)
+            assert unknown.status == 400, unknown.status
+            # Same status, and the gate's case is the one that carries the
+            # machine-readable reason. Both being 400 is exactly why the
+            # status cannot be the contract.
+            assert beads_relay.reason_of(text) == "refused"
+            other = (await unknown.json())["error"]
+            assert "no board named 'no-such-board'" in other
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    asyncio_run(run())
+
+
 # --------------------------------------------------------------------------- #
 # the read-only probe (step 3)
 # --------------------------------------------------------------------------- #
@@ -699,7 +766,7 @@ def test_the_probe_lists_the_boards_the_gate_names(bd):
 
 
 def test_the_probe_does_not_report_a_board_the_gate_refuses(bd):
-    """A board the host would 403 is not advertised as available."""
+    """A board the host would refuse is not advertised as available."""
     import asyncio
 
     store.set_allow_boards("relay1", [])
