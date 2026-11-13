@@ -187,6 +187,11 @@ check("css hides a tools-only record", css.includes('.log-hide-tools .log-rec[da
 check("no light-only colour rule for theme.js to invert back",
   !/data-theme="light"\][^{]*\{[^}]*(#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\()/.test(
     css.replace(/\/\*[\s\S]*?\*\//g, "")));
+/* theme.js caps accent text and darkens grey text only for a literal under
+   color:; through a custom property the same literal is plainly inverted
+   (the tool name fell to contrast 1.98 in light). */
+check("text colours are literals under color:, not custom properties",
+  !/(^|[;{\s])color:\s*var\(--chatm-/.test(css.replace(/\/\*[\s\S]*?\*\//g, "")));
 
 console.log(`${ran - failures}/${ran} checks passed`);
 process.exit(failures ? 1 : 0);

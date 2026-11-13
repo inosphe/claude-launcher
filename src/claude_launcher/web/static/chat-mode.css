@@ -3,10 +3,15 @@
    by theme.js, which rewrites every colour literal in this sheet in place.
    A html[data-theme="light"] rule with its own light literals would be
    rewritten too -- inverted back to near-black (claunch-w4264.1.1: the
-   light bubble #ddeafa came out as #061629) -- so there is none. */
+   light bubble #ddeafa came out as #061629) -- so there is none.
+   theme.js picks its rule by the property a literal sits in: text colours get
+   the accent cap / grey curve only under color:, while a custom property is
+   plainly inverted. So the custom properties hold surfaces and borders, and
+   every text colour is a literal under color: (claunch-w4264.1.1: the tool
+   name through var(--chatm-tool) fell to contrast 1.98 in light). */
 .chatm-host {
-  --chatm-border: #303843; --chatm-muted: #8b93a1; --chatm-user: #1d2b3d;
-  --chatm-asst: #1b2028; --chatm-tool: #c99a3b; --chatm-err: #d05a5a; --chatm-pre: #12161c;
+  --chatm-border: #303843; --chatm-user: #1d2b3d;
+  --chatm-asst: #1b2028; --chatm-pre: #12161c;
   height: 100%; box-sizing: border-box;
 }
 .chatm-pane { display: flex; flex-direction: column; height: 100%; font-size: 13px; line-height: 1.5; }
@@ -15,10 +20,10 @@
   padding: 6px 12px; border-bottom: 1px solid var(--chatm-border);
 }
 .chatm-filter { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer; }
-.chatm-status { flex: 1 1 auto; color: var(--chatm-muted); font-size: 12px; text-align: right; }
-.chatm-status.chatm-error { color: var(--chatm-err); }
+.chatm-status { flex: 1 1 auto; color: #8b93a1; font-size: 12px; text-align: right; }
+.chatm-status.chatm-error { color: #d05a5a; }
 .chatm-list { flex: 1 1 auto; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
-.chatm-empty { color: var(--chatm-muted); }
+.chatm-empty { color: #8b93a1; }
 .chatm-msg {
   max-width: 92%; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--chatm-border);
   overflow-wrap: anywhere;
@@ -28,19 +33,23 @@
 .chatm-side { border-style: dashed; }
 .chatm-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 2px; }
 .chatm-role { font-weight: 600; font-size: 12px; }
-.chatm-ts { color: var(--chatm-muted); font-size: 11px; }
+.chatm-ts { color: #8b93a1; font-size: 11px; }
 .chatm-text { white-space: pre-wrap; }
 .chatm-md { overflow-wrap: anywhere; }
 .chatm-md .md-pre { white-space: pre-wrap; }
 .chatm-think, .chatm-tool { margin: 4px 0; }
-.chatm-think > summary, .chatm-tool > summary { cursor: pointer; color: var(--chatm-muted); font-size: 12px; }
-.chatm-think > .chatm-text { color: var(--chatm-muted); padding-left: 10px; border-left: 2px solid var(--chatm-border); }
+.chatm-think > summary, .chatm-tool > summary { cursor: pointer; color: #8b93a1; font-size: 12px; }
+.chatm-think > .chatm-text { color: #8b93a1; padding-left: 10px; border-left: 2px solid var(--chatm-border); }
 .chatm-tool > summary { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
-.chatm-tool-name { color: var(--chatm-tool); font-weight: 600; flex: 0 0 auto; }
+/* A muted tan, saturation 0.26: theme.js caps saturated (> 0.30) text at
+   lightness 0.40, and an amber at 0.40 still has contrast below 3 on the light
+   bubble (#c99a3b measured 2.87); a low-saturation colour takes the grey-text
+   curve instead (light 5.17, dark 5.44, claunch-w4264.1.1). */
+.chatm-tool-name { color: #a8926a; font-weight: 600; flex: 0 0 auto; }
 .chatm-tool-arg { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; }
 .chatm-tool-state { flex: 0 0 auto; font-size: 11px; }
-.chatm-tool-error .chatm-tool-state { color: var(--chatm-err); }
-.chatm-kind { font-size: 11px; color: var(--chatm-muted); margin-top: 4px; }
+.chatm-tool-error .chatm-tool-state { color: #d05a5a; }
+.chatm-kind { font-size: 11px; color: #8b93a1; margin-top: 4px; }
 .chatm-pre {
   margin: 2px 0; padding: 6px 8px; background: var(--chatm-pre); border-radius: 4px;
   white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; font-size: 12px;
