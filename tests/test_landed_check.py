@@ -1235,3 +1235,93 @@ def test_the_tip_flag_does_not_change_the_head_question(base):
     _git(repo, "checkout", "feature")
     assert _run(repo) == 0
     assert _git(repo, "rev-parse", "HEAD").strip() == tip
+
+
+# --------------------------------------------------------------------------- #
+# the record names another worktree of this same repository (claunch-rr6ij)
+# --------------------------------------------------------------------------- #
+# The cflow2 self-extend loop polls the landed-wait probe from the run's store
+# directory without CLAUNCH_SESSION, so the checkout resolves to the run's cwd
+# -- a parent worktree of the same repository. Both worktrees share objects,
+# so the record's tip is a commit there and nothing looked wrong: the gate
+# read the parent branch's HEAD and answered "not yet ee14317311d5" (exit 1)
+# for a branch that had landed as a7ecab387776 (measured on s7175-qf2).
+def _parent_and_child(tmp_path_factory, label):
+    """``master`` at the root; ``parent`` (unlanded) and ``child`` (merged
+    into master with --no-ff) each in a linked worktree."""
+    root = tmp_path_factory.mktemp(label)
+    _git(root, "init", "-b", "master")
+    _commit(root, "base")
+    parent = root.parent / (root.name + "-parent")
+    _git(root, "worktree", "add", "-b", "parent", str(parent))
+    _commit(parent, "parent-work")
+    child = root.parent / (root.name + "-child")
+    _git(root, "worktree", "add", "-b", "child", str(child), "master")
+    _commit(child, "child-work")
+    _git(root, "merge", "--no-ff", "-m", "Merge branch 'child'", "child")
+    return root, parent, child
+
+
+def _from_run_cwd(monkeypatch, where: Path):
+    monkeypatch.setattr(
+        checkout, "own_checkout", lambda *a, **k: (str(where), checkout.RUN_CWD))
+    monkeypatch.chdir(where)
+
+
+def test_a_record_naming_a_sibling_worktree_is_asked_there(
+        tmp_path_factory, monkeypatch, capsys):
+    _, parent, child = _parent_and_child(tmp_path_factory, "rr6ij-named")
+    _from_run_cwd(monkeypatch, parent)
+    tip = _git(child, "rev-parse", "HEAD").strip()
+    rec = json.dumps({"medium": "local", "tip": tip, "worktree": str(child)})
+    assert landed_check.main(["--landing", rec]) == 0
+    captured = capsys.readouterr()
+    assert "landed" in captured.out
+    assert str(child) in captured.err
+
+
+def test_a_record_tip_the_cwd_head_does_not_carry_is_asked_where_it_lives(
+        tmp_path_factory, monkeypatch, capsys):
+    """No ``worktree`` in the record: the tip alone says the cwd's HEAD is
+    not the branch, and the inventory names the checkout that carries it."""
+    from claude_launcher.gates import landed_check as impl
+
+    _, parent, child = _parent_and_child(tmp_path_factory, "rr6ij-tip")
+    _from_run_cwd(monkeypatch, parent)
+    monkeypatch.setattr(impl, "_record_worktrees",
+                        lambda: (_inventory(parent, child), ""))
+    tip = _git(child, "rev-parse", "HEAD").strip()
+    rec = json.dumps({"medium": "local", "tip": tip})
+    assert landed_check.main(["--landing", rec]) == 0
+    assert "landed" in capsys.readouterr().out
+
+
+def test_an_explicit_repo_is_not_moved_to_the_record_s_worktree(
+        tmp_path_factory, capsys):
+    _, parent, child = _parent_and_child(tmp_path_factory, "rr6ij-explicit")
+    tip = _git(child, "rev-parse", "HEAD").strip()
+    rec = json.dumps({"medium": "local", "tip": tip, "worktree": str(child)})
+    assert _run(parent, "--landing", rec) == 1
+    assert str(child) not in capsys.readouterr().err
+
+
+def test_no_checkout_carrying_the_tip_leaves_the_question_where_it_was(
+        tmp_path_factory, monkeypatch, capsys):
+    """A rebase leaves the record's tip off the branch; with nowhere better
+    to ask, the resolved checkout still answers (here: not landed)."""
+    _, parent, child = _parent_and_child(tmp_path_factory, "rr6ij-none")
+    _from_run_cwd(monkeypatch, parent)
+    tip = _git(child, "rev-parse", "HEAD").strip()
+    rec = json.dumps({"medium": "local", "tip": tip})
+    assert landed_check.main(["--landing", rec]) == 1
+    assert "asking in" not in capsys.readouterr().err
+
+
+def test_the_record_s_own_worktree_is_not_a_move(
+        tmp_path_factory, monkeypatch, capsys):
+    _, _, child = _parent_and_child(tmp_path_factory, "rr6ij-same")
+    _from_run_cwd(monkeypatch, child)
+    tip = _git(child, "rev-parse", "HEAD").strip()
+    rec = json.dumps({"medium": "local", "tip": tip, "worktree": str(child)})
+    assert landed_check.main(["--landing", rec]) == 0
+    assert "asking in" not in capsys.readouterr().err

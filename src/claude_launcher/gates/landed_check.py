@@ -545,6 +545,59 @@ def _checkout_for_record(rec: dict) -> Tuple[Optional[Path], str]:
         f"({len(rows)} worktree(s) searched)")
 
 
+#: The ``how`` :func:`_resolve_repo` reports for an explicit ``--repo``
+#: (``checkout.NAMED``). A named checkout is the caller's answer and is never
+#: moved.
+NAMED_HOW = "named"
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return False
+
+
+def _record_checkout_elsewhere(repo: Path, rec: dict) -> Optional[Tuple[Path, str, str]]:
+    """``(checkout, how, why)`` when the record is about this repository but
+    another checkout of it, else None (claunch-rr6ij).
+
+    :func:`_landing_mismatch` only catches a record about another
+    *repository*. Two worktrees of one repository share their objects, so the
+    record's tip is a commit in both and nothing contradicts the record --
+    and the question was then asked about the resolved checkout's HEAD. That
+    checkout is the run's directory whenever the probe runs without the
+    session in its environment (the cflow2 self-extend loop polls from the
+    run's store directory, a parent worktree): measured on s7175-qf2, the
+    probe read the parent's branch and answered "not yet ee14317311d5"
+    (exit 1) for a branch that had landed as a7ecab387776.
+
+    The record says which checkout: its ``worktree`` names it, and its tip
+    (or the run's ``data.commit.tip``) is a commit the right HEAD carries.
+    So the question moves when the record names a different worktree, or
+    when this HEAD neither is nor descends from the tip; it moves only to a
+    checkout :func:`_checkout_for_record` vouches for (same repository,
+    holds the tip), else it stays where it was.
+    """
+    named = str(rec.get("worktree") or "").strip()
+    elsewhere = bool(named) and not _same_path(Path(named), repo)
+    tip = _record_tip(rec)
+    if not elsewhere and tip:
+        head = _git(repo, "rev-parse", "--verify", "--quiet", "HEAD")
+        if head.returncode == 0 and head.stdout.strip():
+            elsewhere = _git(repo, "merge-base", "--is-ancestor", tip,
+                             head.stdout.strip()).returncode != 0
+    if not elsewhere:
+        return None
+    other, how_other = _checkout_for_record(rec)
+    if other is None or _same_path(other, repo):
+        return None
+    why = (f"the landing record names worktree {named}" if named and
+           not _same_path(Path(named), repo) else
+           f"HEAD of {repo} does not carry the record's tip {tip[:12]}")
+    return other, how_other, why
+
+
 def _is_record_repo(path: Path, want: str) -> bool:
     """Does ``path`` fetch from the repository ``want`` names?"""
     remotes = _git(path, "remote")
@@ -861,6 +914,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 return CANNOT_TELL
             repo, how = other, how_other
+        elif rec and how != NAMED_HOW:
+            moved = _record_checkout_elsewhere(repo, rec)
+            if moved is not None:
+                print(f"asking in {moved[0]} ({moved[1]}): {moved[2]}",
+                      file=sys.stderr)
+                repo, how = moved[0], moved[1]
     if args.require_clean:
         # The frozen half of the landed-wait probe. It belongs in this
         # checkout, not in the shell's directory: the probe's `git diff
