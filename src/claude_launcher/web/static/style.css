@@ -9090,6 +9090,25 @@ body.embed #main { width: 100%; }
   position: sticky; right: 0; margin-left: auto; flex: none;
   background: #1b1e24;
 }
+/* On the phone the restart card's three answers and the toggle are wider
+   than the folded row (claunch-8czp7.11, measured on 3b76eab57: the row
+   overflowed by 8px at 390, 23px at 375 and 38px at 360, and the sticky
+   toggle covered Reject by 15px and 30px). The folded profiled approval
+   draws "+ profiling" there instead of its whole label (the reader's
+   choice, th-b54b81). Only the face changes: the text node, the
+   aria-label and the title keep the sentence, the press still approves
+   with profiling, and the open card and the desktop strip draw the whole
+   label. The face is generated content so the label has one source in
+   app.js; font-size 0 puts the text node away and the ::after takes the
+   press's own size back. */
+@media (max-width: 600px) {
+  #notices > .notice.fold-two-row.folded > .gate-actions > .gate-approve-profile {
+    font-size: 0;
+  }
+  #notices > .notice.fold-two-row.folded > .gate-actions > .gate-approve-profile::after {
+    content: "+ profiling"; font-size: 11px;
+  }
+}
 /* What the strip has grown past ONE card becomes a stack
    (user, 2026-11-12 — claunch-y0qry drew it from the third card on): the
    newest card whole, the next two as narrower edges under it, the rest not
