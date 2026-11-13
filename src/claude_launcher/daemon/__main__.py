@@ -479,6 +479,7 @@ async def _serve(
         app["gate_backfill"] = asyncio.create_task(
             asyncio.to_thread(gate_registry.backfill, gates, list(manager.list()))
         )
+    app["trash_sweep"] = _start_trash_sweep()
     # Report timers an agent set for itself (daemon/agent_timers.py). The
     # clock outlives the session's turns; the pause across this daemon's own
     # downtime is accounted for inside start(). A session's real ending drops
@@ -734,6 +735,16 @@ async def _serve(
     if plan is not None:
         plan["profiling"] = bool(app.get("restart_profiling"))
     return RESTART_CODE if app["restart_requested"] else 0
+
+
+def _start_trash_sweep() -> asyncio.Task:
+    """Delete the trees an earlier daemon moved aside for archive and did not
+    get to delete (claunch-4p0st.1.1.1.1), on a worker thread: the walk is
+    the same one that held the loop for 6.768s when archive ran it inline.
+    Called on the running loop; the task is kept so it is not collected."""
+    from .manager import sweep_sessions_trash
+
+    return asyncio.create_task(asyncio.to_thread(sweep_sessions_trash))
 
 
 async def _stop_clock(task) -> None:

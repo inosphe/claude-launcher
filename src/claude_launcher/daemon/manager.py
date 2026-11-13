@@ -123,6 +123,42 @@ def _remove_tree(path: Path) -> None:
         )
 
 
+def sweep_sessions_trash(pid: Optional[int] = None) -> list[Path]:
+    """Delete what earlier daemons left in :func:`paths.sessions_trash_root`.
+
+    Archive moves a session's directory there and deletes it on a worker
+    thread (:func:`_take_session_dir`); a daemon that ends before that
+    deletion finishes leaves the moved tree behind, and nothing else ever
+    removes it (claunch-4p0st.1.1.1.1). The boot calls this on a worker
+    thread. Entries this process moved (``<name>.<pid>.<ns>`` with ``pid``,
+    default this process) are skipped: their deletion is still running.
+    Returns the entries it removed.
+    """
+    own = str(os.getpid() if pid is None else pid)
+    root = paths.sessions_trash_root()
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+    removed: list[Path] = []
+    for entry in entries:
+        parts = entry.name.rsplit(".", 2)
+        if len(parts) == 3 and parts[1] == own:
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            _remove_tree(entry)
+        else:
+            try:
+                entry.unlink()
+            except OSError:
+                log.warning("archive: could not remove %s from the trash", entry)
+        if not entry.exists():
+            removed.append(entry)
+    if removed:
+        log.info("archive: removed %d tree(s) left in %s", len(removed), root)
+    return removed
+
+
 def _take_session_dir(name: str, taken: Path) -> bool:
     """Remove an archived session's directory. Returns whether it is gone.
 
@@ -925,7 +961,14 @@ class SessionManager:
             self.events.record(session, "hold", "유휴 세션 hold: 프로세스 종료",
                                exit_code=session.exit_code,
                                **_known(ended_by=getattr(session, "ended_by", None)))
-            self.persist()
+            # Coalesced (claunch-4p0st.2): an idle sweep holds sessions in a
+            # batch and their exits arrive together, each one a full registry
+            # rebuild on the loop when written at once (a 42-session pass
+            # stalled the loop 12.9s). What a crash inside the window leaves
+            # is a held record read as running, which the next boot
+            # relaunches -- an idle session resumable by construction
+            # (hold() refuses any other), so nothing is lost.
+            self.persist_soon()
             return
         if self._failed_on_its_own(session):
             # Nobody asked for this ending (claunch-0j6gb.1): the program
@@ -2215,7 +2258,10 @@ class SessionManager:
         session.hold(force=force)
         self.events.record(session, "hold", "세션 hold 요청", force=force,
                            reason=reason, **_known(by=by))
-        self.persist()
+        # One write per sweep pass, not per held session (claunch-4p0st.2):
+        # see the held branch of _session_exited for what a crash meanwhile
+        # leaves behind.
+        self.persist_soon()
         return session
 
     def unhold(self, name: str, *, by: Optional[dict] = None) -> bool:
@@ -4016,7 +4062,20 @@ class SessionManager:
         tries to bring back; the rest are kept as exited records, which is
         cheap and happens in the same pass.
         """
-        steps = self._restore_steps(progress=progress)
+        # The registry is read and parsed on a worker thread (claunch-4p0st.3):
+        # a few thousand JSON rows held the loop 1.6-2.9s at every boot. The
+        # loading guard goes up first -- the port is already bound, and a
+        # persist landing before the restore has filled the set must not
+        # prune the records still being read.
+        self._loading = True
+        try:
+            entries = await asyncio.to_thread(self._store.load_all, remember=True)
+        except sqlite3.Error:
+            log.exception("failed to read the session registry")
+            self._loading = False
+            self._restore_failed = []
+            return self._restore_failed
+        steps = self._restore_steps(progress=progress, entries=entries)
         for work in steps:
             if work is not None:
                 # An adoption's screen, built on a worker thread while the
@@ -4029,7 +4088,7 @@ class SessionManager:
                 self._restore_clock["yield"] += _perf_counter() - t0
         return self._restore_failed
 
-    def _restore_steps(self, progress=None):
+    def _restore_steps(self, progress=None, entries=None):
         """The body of :meth:`restore_all`, yielding after every entry.
 
         A generator rather than a plain loop because the two callers differ
@@ -4044,13 +4103,17 @@ class SessionManager:
         restores twice must not carry the first pass's names into the second,
         and one reset in the shared body is the only place both entry points
         pass through (claunch-9akgh.1).
+
+        ``entries`` is the registry already read -- the asynchronous caller
+        reads it on a worker thread; without it the rows are read here.
         """
         self._restore_failed = []
-        try:
-            entries = self._store.load_all(remember=True)
-        except sqlite3.Error:
-            log.exception("failed to read the session registry")
-            return
+        if entries is None:
+            try:
+                entries = self._store.load_all(remember=True)
+            except sqlite3.Error:
+                log.exception("failed to read the session registry")
+                return
         failed: List[str] = self._restore_failed
         host = pty_backend.current_host()
         stranded = pty_backend.stranded_host() if host is None else None
