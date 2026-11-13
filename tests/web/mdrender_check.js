@@ -66,6 +66,8 @@ new Function("document", "exports", `
   ${sliceTo("const MD_FENCE", ";")}
   ${sliceTo("const MD_BLOCK_START", ";")}
   ${sliceTo("const MD_SAFE_HREF", ";")}
+  ${sliceTo("const MD_SAFE_SRC", ";")}
+  ${sliceTo("const MD_URL", ";")}
   ${sliceTo("const MD_BEADS_ID =", ";")}
   ${sliceTo("const MD_INTERNAL_ID_PREFIXES = new Set([", "]);")}
   ${sliceTo("let beadsIdPrefixes", ";")}
@@ -74,6 +76,9 @@ new Function("document", "exports", `
   ${sliceTo("const mdCells =", ";")}
   ${slice("mdWrap")}
   ${slice("mdLink")}
+  ${slice("mdImage")}
+  ${slice("mdUrl")}
+  ${slice("mdUrlEnd")}
   ${slice("mdInline")}
   ${slice("mdList")}
   ${slice("mdTable")}
@@ -253,6 +258,79 @@ const inline = (s) => mdBlocks(s)[0];
      "a javascript: url never becomes a link");
   ok(textOf(p).includes("click"),
      "…but its text is still shown, so nothing is silently dropped");
+}
+
+/* ---- 5c. images, bare URLs, task lists (claunch-ok72g) ------------------- */
+{
+  const [p] = mdBlocks("![스크린샷](/api/threads/th-1/images/a.png)");
+  const img = walk(p).find((k) => k.tag === "img");
+  ok(img, "![alt](src) is an <img>");
+  eq(img.getAttribute("src"), "/api/threads/th-1/images/a.png", "…with its src");
+  eq(img.getAttribute("alt"), "스크린샷", "…showing the alt text as the description");
+  eq(img.getAttribute("referrerpolicy"), "no-referrer",
+     "…and carrying no referrer to the host it fetches from");
+  eq(walk(p).filter((k) => k.tag === "a").length, 0,
+     "…and is not also drawn as a link labelled '!'");
+}
+{
+  const [p] = mdBlocks("![x](javascript:alert(1))");
+  eq(walk(p).filter((k) => k.tag === "img").length, 0,
+     "a src with an unfetchable scheme is never an <img>");
+  ok(textOf(p).includes("x"), "…its alt text is shown instead, not dropped");
+}
+{
+  const [p] = mdBlocks("![badge](https://example.test/b.svg)");
+  eq(walk(p).find((k) => k.tag === "img").getAttribute("src"),
+     "https://example.test/b.svg", "an https image is allowed");
+}
+{
+  const p = inline("see https://example.test/run and go");
+  const a = walk(p).find((k) => k.tag === "a");
+  ok(a, "a URL written as itself is a link");
+  eq(a.getAttribute("href"), "https://example.test/run", "…to the URL as written");
+  eq(a.getAttribute("rel"), "noreferrer noopener", "…opened without a referrer");
+  eq(textOf(p), "see https://example.test/run and go", "…and the text reads as typed");
+}
+{
+  const p = inline("read https://example.test/run.");
+  const a = walk(p).find((k) => k.tag === "a");
+  eq(a.getAttribute("href"), "https://example.test/run",
+     "a sentence's full stop is not part of the URL");
+  eq(textOf(p), "read https://example.test/run.", "…and it stays in the text");
+}
+{
+  const p = inline("(see https://example.test/run)");
+  eq(walk(p).find((k) => k.tag === "a").getAttribute("href"),
+     "https://example.test/run", "a bracket the URL did not open is not part of it");
+}
+{
+  eq(walk(inline("`https://example.test/x`")).filter((k) => k.tag === "a").length, 0,
+     "a URL inside a code span stays code");
+  eq(walk(inline("[https://example.test/x](https://other.test/)")).filter((k) => k.tag === "a").length, 1,
+     "a URL inside a link's label does not add a second link");
+  eq(walk(inline("xhttps://example.test/x")).filter((k) => k.tag === "a").length, 0,
+     "a URL glued to a word is one token and stays text");
+}
+{
+  const [ul] = mdBlocks("- [ ] 미완\n- [x] 완료");
+  const boxes = walk(ul).filter((k) => k.tag === "input");
+  eq(boxes.length, 2, "each task item draws a checkbox");
+  eq(boxes.map((b) => b.checked), [false, true], "…checked from its marker");
+  eq(boxes.map((b) => b.getAttribute("type")), ["checkbox", "checkbox"],
+     "…of the checkbox type");
+  eq(boxes.map((b) => b.getAttribute("disabled")), ["", ""],
+     "…and disabled: the renderer takes no input");
+  ok(textOf(ul).includes("미완") && textOf(ul).includes("완료"),
+     "…with the words kept");
+  ok(!textOf(ul).includes("[ ]") && !textOf(ul).includes("[x]"),
+     "…and the markers gone");
+}
+{
+  // A bullet that only looks like a task keeps its brackets.
+  const [ul] = mdBlocks("- [draft] note");
+  eq(walk(ul).filter((k) => k.tag === "input").length, 0,
+     "a bracketed word that is not [ ]/[x] draws no checkbox");
+  ok(textOf(ul).includes("[draft] note"), "…and reads as typed");
 }
 
 /* ---- 5b. beads issue ids: a mention is a link to its board page ---------- */
