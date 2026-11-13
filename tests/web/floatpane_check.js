@@ -30,6 +30,9 @@ const read = (f) => fs.readFileSync(path.join(STATIC, f), "utf8").replace(/\r\n/
 const app = read("app.js");
 const css = read("style.css");
 const html = read("index.html");
+// The toolbar keeps its own order and glyph lists; the panel's toggle left
+// both when it left the row (claunch-arhf5.1.2).
+const toolbar = read("toolbar.js");
 const frameSrc = read("split-frame.js");
 
 function sliceTo(from, to) {
@@ -873,9 +876,28 @@ check("...carried to the kind the pane becomes when its tabs rename it",
 // panes and not the session: the panel is the reader's reference column, so
 // it has a toggle of its own and the panes' mode neither opens nor closes it.
 // detailfloat_browser.cjs measures the behaviour; these hold the wiring.
-check("the session head carries the details panel's own float toggle",
-      /id="term-detailfloat"/.test(html) && /id="term-details"/.test(html)
-      && html.indexOf('id="term-detailfloat"') > html.indexOf('id="term-details"'));
+// The toggle moved out of the terminal toolbar and into the panel's own head
+// (claunch-arhf5.1.2): a control that moves the panel belongs on the panel,
+// and the head is the one part of it the poll does not rebuild.
+check("the panel's own head carries the float toggle",
+      /function sessFloatButton\(name\)/.test(app)
+      && /btn\.id = "sess-detailfloat";/.test(app)
+      && /const float = sessFloatButton\(s\.name\);/.test(app)
+      && /head\.appendChild\(float\);/.test(app));
+check("...and the terminal toolbar no longer has one",
+      !/term-detailfloat/.test(html) && !/term-detailfloat/.test(app)
+      && !/term-detailfloat/.test(toolbar));
+check("the panel is drawn as a head the poll leaves alone and a body it rebuilds",
+      /const SESS_HEAD_LAYER = "sess-head-layer";/.test(app)
+      && /const SESS_BODY_LAYER = "sess-body-layer";/.test(app)
+      && /if \(head\.dataset\.sig !== sig\) \{[\s\S]{0,160}syncSessHead\(head, s\)/.test(app)
+      && /const before = body\.childNodes \? \[\.\.\.body\.childNodes\] : \[\];/.test(app)
+      && /if \(morph\) morphPanel\(body, view, before\);/.test(app)
+      && /#sess-view > \.sess-head-layer,\n#sess-view > \.sess-body-layer \{ display: contents; \}/.test(css));
+check("...and the head's varying values are written in place",
+      /function syncSessHead\(layer, s\)/.test(app)
+      && /\[data-sess-part="\$\{what\}"\]/.test(app)
+      && /if \(status\.textContent !== text\) status\.textContent = text;/.test(app));
 check("...and the markup carries its window, a child of #main like the session's",
       /id="detail-win" class="float-win hidden" data-kind="detail"/.test(html)
       && /id="detail-win-body"/.test(html) && /id="detail-win-dock"/.test(html));
@@ -892,7 +914,7 @@ check("the window keeps a box of its own, read and written the way the panes' ar
       && /if \(key === DETAIL_WIN\) \{[\s\S]{0,160}detailRect: \{ w: box\.w/.test(app));
 check("a borrowed panel is left with the page that borrowed it",
       /if \(guest\) \{[\s\S]{0,900}closeDetailWindow\(\);/.test(app)
-      && /chip\.disabled = true;/.test(app));
+      && /btn\.disabled = !!guest \|\| narrow;/.test(app));
 check("the window is cut to the canvas like the session's",
       /#detail-win \{[\s\S]{0,200}--float-top/.test(css));
 check("the session's window is not one of the frames the control rides on",

@@ -2,8 +2,10 @@
 
    The panel is the reader's reference column, not one of the panes, so it has
    a toggle apart from them: it floats while every pane stays docked, and the
-   panes float while it stays in the rail. This drives the shipped app.js in a
-   real browser and checks
+   panes float while it stays in the rail. The toggle stands in the panel's own
+   head (claunch-arhf5.1.2), which is also what makes it survive the poll: the
+   head is drawn once and the body is what gets rebuilt. This drives the
+   shipped app.js in a real browser and checks
 
      toggle   -- ⇗ float takes the panel out of the rail into #detail-win and
                  puts it back; the rail's drag bar goes with it either way,
@@ -18,7 +20,10 @@
                  while the borrow lasts, and the window never takes the node
                  away from that page;
      per-name -- the switch belongs to the session the rail describes, so
-                 walking to a session that never floated it docks it again.
+                 walking to a session that never floated it docks it again;
+     poll     -- renderSession leaves the head's nodes where they are and
+                 rebuilds only the body, so the toggle is still the same
+                 element after a poll and a press still lands on it.
 
    syncSplitPane's own subject is floatpane_check.js; here it is stubbed to
    null so only the details panel's placement is under this harness's eyes.
@@ -55,20 +60,29 @@ const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
       currentName = "d1";
       currentPage = "terminal";
       sessName = "d1";
-      $("sess-view").innerHTML = "<p class='wf-note'>details</p>";
+      // The panel's own draw, head and body: the toggle is built with the
+      // head, so the harness gets it the way the dashboard does rather than
+      // by writing markup the shipped code would never produce.
+      renderSession({ session: { name: "d1", status: "running", cwd: "/w",
+                                 cols: 80, rows: 24 } });
       // The head is up in a live session; this harness is only about the
-      // panel, so it shows the bar and keeps the toggle out of the overflow
-      // lane instead of driving a whole attach.
+      // panel, so it shows the bar.
       $("term-header").classList.remove("hidden");
-      $("term-detailfloat").classList.remove("toolbar-overflow");
       syncDetailPanel();
+      const sw = $("sess-view");
       return {
-        chip: !!$("term-detailfloat"),
+        chip: !!$("sess-detailfloat"),
+        chipInPanel: !!$("sess-detailfloat") && sw.contains($("sess-detailfloat")),
         win: !!$("detail-win"),
-        parent: $("sess-view").parentNode && $("sess-view").parentNode.id,
+        parent: sw.parentNode && sw.parentNode.id,
+        toolbarChip: !!$("term-detailfloat"),
+        layers: [!!sw.querySelector(".sess-head-layer"), !!sw.querySelector(".sess-body-layer")],
       };
     });
-    assert.equal(setup.chip, true, "the session head has no float toggle for the details");
+    assert.equal(setup.chip, true, "the panel's head has no float toggle");
+    assert.equal(setup.chipInPanel, true, "the float toggle is not inside the panel");
+    assert.equal(setup.toolbarChip, false, "the terminal toolbar still carries the panel's toggle");
+    assert.deepEqual(setup.layers, [true, true], "the panel is not drawn as a head and a body");
     assert.equal(setup.win, true, "the markup has no details window");
     assert.equal(setup.parent, "layout", `the panel did not start in the rail (${setup.parent})`);
 
@@ -91,8 +105,8 @@ const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
         win: { left: Math.round(wr.left), top: Math.round(wr.top),
                w: Math.round(wr.width), h: Math.round(wr.height) },
         view: { right: Math.round(vr.right), bottom: Math.round(vr.bottom) },
-        chip: $("term-detailfloat").getAttribute("aria-pressed"),
-        chipDisabled: !!$("term-detailfloat").disabled,
+        chip: $("sess-detailfloat") ? $("sess-detailfloat").getAttribute("aria-pressed") : null,
+        chipDisabled: $("sess-detailfloat") ? !!$("sess-detailfloat").disabled : null,
         splitBar: !$("detail-split").classList.contains("hidden"),
       };
     });
@@ -104,11 +118,9 @@ const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
     assert.equal(docked.chip, "false", "the toggle reads pressed before it is");
     assert.equal(docked.splitBar, true, "the rail's drag bar is not up");
 
-    // Driven through the element: whether the head keeps this control on the
-    // row at a given width is toolbar.js's own subject (toolbar_check.js,
-    // where it now leaves just before `details` does). What is measured here
-    // is what the press does.
-    await page.evaluate(() => $("term-detailfloat").click());
+    // Driven through the element: the toggle stands in the panel's head, so
+    // what is measured here is what the press does.
+    await page.evaluate(() => $("sess-detailfloat").click());
     const floating = await snap();
     assert.equal(floating.parent, "detail-win-body",
                  `the panel did not move into its window (${floating.parent})`);
@@ -185,7 +197,7 @@ const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
       return {
         parent: view.parentNode && (view.parentNode.id || view.parentNode.className),
         winHidden: $("detail-win").classList.contains("hidden"),
-        chipDisabled: !!$("term-detailfloat").disabled,
+        chipDisabled: !!$("sess-detailfloat").disabled,
       };
     });
     assert.equal(borrowed.parent, "borrow-slot", "the borrow lost the panel to the window");
@@ -194,9 +206,12 @@ const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
     await page.evaluate(() => {
       releaseSessDetail();
       // releaseSessDetail hands the panel's subject back to what the address
-      // names, and this harness's address names nothing: put the subject
-      // back by hand, the way walking into a terminal would.
+      // names, and this harness's address names nothing: put the subject back
+      // by hand, the way walking into a terminal would — which also draws the
+      // panel again, head and all (the toggle is in that head now).
       sessName = "d1";
+      renderSession({ session: { name: "d1", status: "running", cwd: "/w",
+                                 cols: 80, rows: 24 } });
       syncDetailPanel();
     });
 
@@ -235,6 +250,47 @@ const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
     assert.equal(other.first.parent, "detail-win-body", "the toggle did not reopen the window");
     assert.equal(other.second.parent, "layout", "another session's panel stayed a window");
     assert.equal(other.second.winHidden, true, "another session's window stayed up");
+
+    // ---- poll: the head keeps its nodes, the values in it still move ----
+    // This is the half of claunch-arhf5.1.2 the toggle rides on: a press is
+    // bound when the head is built, so a head rebuilt every two seconds would
+    // drop the press that was in flight. Three polls, one of them carrying a
+    // value that changed, and the toggle is still the element it was.
+    const polled = await page.evaluate(() => {
+      setSessLayout("d1", { detailFloat: false });
+      sessName = "d1";
+      syncDetailPanel();
+      const view = $("sess-view");
+      const head = view.querySelector(".sess-head-layer");
+      const chip = $("sess-detailfloat");
+      const data = { session: { name: "d1", status: "running", cwd: "/w",
+                                cols: 80, rows: 24 } };
+      renderSession(data);
+      renderSession(data);
+      const quiet = view.querySelector(".sess-head-layer") === head
+        && $("sess-detailfloat") === chip;
+      renderSession({ session: { ...data.session, status: "idle" } });
+      const badge = head && head.querySelector('[data-sess-part="status"]');
+      return {
+        quiet,
+        headSame: view.querySelector(".sess-head-layer") === head,
+        chipSame: $("sess-detailfloat") === chip,
+        chipInHead: !!head && head.contains($("sess-detailfloat")),
+        status: badge ? badge.textContent : null,
+        body: !!view.querySelector(".sess-body-layer"),
+      };
+    });
+    assert.equal(polled.quiet, true, "a quiet poll replaced the head's nodes");
+    assert.equal(polled.headSame, true, "a poll that changed the status replaced the head");
+    assert.equal(polled.chipSame, true, "the float toggle was replaced by the poll");
+    assert.equal(polled.chipInHead, true, "the float toggle left the panel's head");
+    assert.equal(polled.status, "idle", "the status in the head did not follow the poll");
+    assert.equal(polled.body, true, "the panel lost its body layer");
+    await page.evaluate(() => $("sess-detailfloat").click());
+    const afterPoll = await snap();
+    assert.equal(afterPoll.parent, "detail-win-body",
+                 "the toggle that survived the poll stopped moving the panel");
+    assert.equal(afterPoll.chip, "true", "the surviving toggle did not read pressed");
 
     console.log("ok: the details panel floats on its own toggle");
   } finally {

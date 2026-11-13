@@ -479,6 +479,7 @@ CHECKS = [
         "sesslayout_check.js",
         "sessview_check.js",
         "sessfold_check.js",
+        "sesshead_static_check.js",
         "sessionresources_check.js",
         "railtalk_check.js",
         "rolepanel_check.js",

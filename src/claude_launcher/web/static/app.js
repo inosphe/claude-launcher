@@ -29114,7 +29114,7 @@ function syncDetailPanel() {
   const split = $("detail-split");
   const narrow = MOBILE_MQ.matches;
   const guest = typeof detailGuest === "function" ? detailGuest() : null;
-  const chip = $("term-detailfloat");
+  const chip = $("sess-detailfloat");
   if (guest) {
     // Borrowed by a page column: it is that column's content, so neither
     // docked nor hidden, and the rail's drag bar has nothing to resize. A
@@ -29127,7 +29127,7 @@ function syncDetailPanel() {
     if (!narrow && detailWasUp) refitSoon(60);
     detailWasUp = false;
     document.body.classList.remove("detail-float");
-    if (chip) { chip.setAttribute("aria-pressed", "false"); chip.disabled = true; }
+    paintDetailFloat(chip, sessName);
     return;
   }
   // Its own toggle (claunch-arhf5.2), read from the layout of the session the
@@ -29162,13 +29162,10 @@ function syncDetailPanel() {
     // right column: a phone never shows it even when the detail page does.
     split.classList.toggle("hidden", !(up && !narrow));
   }
-  if (chip) {
-    chip.setAttribute("aria-pressed", String(floatDetail));
-    chip.disabled = false;
-    chip.title = floatDetail
-      ? "put the details back in the rail"
-      : "float this session's details as a window over the terminal — its own toggle, apart from the panels";
-  }
+  // The toggle lives in the panel's own head now (sessFloatButton), so it is
+  // there only while the panel is; one painter serves both this call and the
+  // head's builder, so a head built after the panel moved reads the same.
+  paintDetailFloat(chip, sessName);
   // Docking and undocking take width off #main and give it back, and no
   // resize event announces that — a sibling changing width is not a viewport
   // change. Without this the terminal keeps the columns it had and the
@@ -31620,12 +31617,12 @@ if ($("term-session-dock")) {
 }
 
 /* ⇗ float and the window's own `dock`: the details panel's floating toggle
-   (claunch-arhf5.2). It writes the session's layout and lets
-   syncDetailPanel draw the answer. The panes' floating mode is not part of
-   it — pressing this closes no pane window, and a pane's float leaves the
-   panel where it is. The panel is the window, so turning the toggle on while
-   the panel is closed opens the panel first; turning it off leaves the panel
-   up, back in the rail. */
+   (claunch-arhf5.2), which now stands in the panel's head rather than in the
+   terminal toolbar (claunch-arhf5.1.2). It writes the session's layout and
+   lets syncDetailPanel draw the answer. The panes' floating mode is not part
+   of it — pressing this closes no pane window, and a pane's float leaves the
+   panel where it is. The panel is the window, so the toggle travels into
+   #detail-win-body with the panel and reads pressed there. */
 function setDetailFloat(on) {
   const name = sessName || currentName;
   if (!name) return;
@@ -31633,12 +31630,44 @@ function setDetailFloat(on) {
   if (on && !sessName) { openDetail(name); return; }
   syncDetailPanel();
 }
-if ($("term-detailfloat")) {
-  $("term-detailfloat").addEventListener("click", () => {
-    const name = sessName || currentName;
-    if (!name) return;
-    setDetailFloat(!sessLayoutFor(name).detailFloat);
+/* The head's copy of that toggle. It is built with the head and never again,
+   so the press is bound once: the head is not redrawn by the poll. */
+function sessFloatButton(name) {
+  const btn = el("button", "wf-btn sess-float", "⇗ float");
+  btn.type = "button";
+  btn.id = "sess-detailfloat";
+  btn.dataset.sessPart = "float";
+  paintDetailFloat(btn, name);
+  btn.addEventListener("click", () => {
+    // The panel's subject, else the name this head was built for: the head is
+    // rebuilt when the subject changes, but a press must never write another
+    // session's layout even if one is somehow reused.
+    const at = sessName || name || currentName;
+    if (!at) return;
+    setDetailFloat(!sessLayoutFor(at).detailFloat);
   });
+  return btn;
+}
+/* What that button reads while the panel is where it is: pressed when the
+   panel is a window, refused while a page has borrowed the panel (a window
+   would take the node away from that page) and on a phone, where the panel is
+   the page. The head's builder and syncDetailPanel both come through here, so
+   a head built after the panel moved says the same thing the panel said when
+   it moved. */
+function paintDetailFloat(btn, name) {
+  if (!btn) return;
+  const guest = typeof detailGuest === "function" ? detailGuest() : null;
+  const narrow = MOBILE_MQ.matches;
+  const on = !guest && !narrow && detailFloatOn(name || sessName);
+  btn.setAttribute("aria-pressed", String(!!on));
+  btn.disabled = !!guest || narrow;
+  btn.title = guest
+    ? "a page is showing this panel; the toggle waits until the borrow ends"
+    : narrow
+    ? "a phone shows the panel as its page, so there is no rail to float it out of"
+    : on
+    ? "put the details back in the rail"
+    : "float this session's details as a window over the terminal — its own toggle, apart from the panels";
 }
 if ($("detail-win-dock")) {
   $("detail-win-dock").addEventListener("click", () => setDetailFloat(false));
@@ -54749,7 +54778,7 @@ function dropDetail() {
   sessRunFold = null;
   sessNoteBox = null;
   sessReminderNoteBox = null;
-  $("sess-view").innerHTML = "";
+  clearSessView();
   markDetailRow();
   // The row the panel described is no longer the panel's subject, so it goes
   // back to its own density (railCardMode).
@@ -54794,7 +54823,7 @@ function repointDetail(name) {
   sessReminderNoteBox = null;
   const kept = sessMetaKept.get(name);
   if (kept) renderSession(kept);
-  else $("sess-view").innerHTML = "<p class='wf-note'>loading…</p>";
+  else sessLoadingNote();
   markDetailRow();
   // The panel's subject is one of the cards the rail expands (railCardMode),
   // so the row it now describes has to change density with it.
@@ -54828,8 +54857,11 @@ async function refreshSession() {
     const resp = await api(`/api/sessions/${encodeURIComponent(want)}/meta`);
     data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      $("sess-view").innerHTML = "";
-      $("sess-view").appendChild(el(
+      // The body only: the head says which session this is, and that reading
+      // is the one thing an error does not make wrong.
+      const body = sessBodyNode($("sess-view"));
+      body.innerHTML = "";
+      body.appendChild(el(
         "p", "wf-warning",
         // A daemon older than these assets serves the static files from disk
         // but runs the Python it started with, so this route may not exist
@@ -54871,6 +54903,24 @@ function metaRow(dl, label, value, title) {
    keeps them and needs them: the panel aimed at another row's session (that
    button travels), a page covering the terminal (it brings it back), and the
    phone, where this panel IS the page. */
+/* The two head buttons whose words depend on the session's state. They live
+   here rather than inside the builder because the head is not rebuilt by the
+   poll any more: syncSessHead writes these same strings into the buttons that
+   are already standing (claunch-arhf5.1.2). */
+function sameSetupTitle(s) {
+  return s.status === "exited"
+    ? "the new session wizard, filled with the role, mesh, workflow, task, "
+      + "worktree and prompt packs this session was created with"
+    : "the session wizard filled with the role, mesh, workflow, task, "
+      + "worktree and prompt packs this session was created with -- as a "
+      + "child of this session or as a new top-level session";
+}
+function spawnTitle(s) {
+  return s.status === "exited"
+    ? "an exited session cannot spawn children"
+    : "the spawn wizard, with this session as the parent";
+}
+
 function sessHead(s) {
   const head = el("div", "wf-head sess-head");
   head.appendChild(el("h2", null, s.name || "session"));
@@ -54886,7 +54936,11 @@ function sessHead(s) {
     chip.title = hTag.title;
     head.appendChild(chip);
   }
-  head.appendChild(el("span", `badge ${s.status || ""}`, s.status || "?"));
+  // Marked for syncSessHead, which writes the values that move between polls
+  // into the head the poll no longer rebuilds (claunch-arhf5.1.2).
+  const badge = el("span", `badge ${s.status || ""}`, s.status || "?");
+  badge.dataset.sessPart = "status";
+  head.appendChild(badge);
   const mine = !!s.name && s.name === currentName;
   // Opening another row's ⓘ is a legitimate thing to do — read one session
   // while watching another — but then every line under this head, the
@@ -54905,13 +54959,22 @@ function sessHead(s) {
   // is the full path, and it is not on the Workflow tab at all). Appended
   // before the early return below because it belongs to every arrangement
   // of this head, not only the ones that keep the buttons; the stylesheet
-  // orders it last so it is the head's own bottom line.
-  head.appendChild(cwdLine(s, "sess-cwd"));
+  // orders it last so it is the head's own bottom line. Its branch moves
+  // while a session works, so it is marked for syncSessHead.
+  const cwd = cwdLine(s, "sess-cwd");
+  cwd.dataset.sessPart = "cwd";
+  head.appendChild(cwd);
   // The × goes on last in every arrangement (margin-left: auto puts it in the
   // corner), so it is built here and appended at each return.
   const close = el("button", "sess-close", "×");
   close.title = "close details";
   close.addEventListener("click", closeDetail);
+  // In the panel's own head, beside the ×, the panel's way in and out of a
+  // window (claunch-arhf5.1.2). It used to be the terminal toolbar's
+  // `⇗ float`; the panel is the reader's reference column and the control
+  // belongs with the thing it moves, so it travels with the panel — inside
+  // #detail-win-body while the panel is a window, where it reads pressed.
+  const float = sessFloatButton(s.name);
   // "Spawn same setup": the session wizard filled with what this session was
   // itself created with (spawnSameSeed). It opens on the Child session tab
   // under this session and keeps the New session tab beside it, so the same
@@ -54919,12 +54982,7 @@ function sessHead(s) {
   // exited session cannot be a parent, so it opens on the New session tab
   // alone instead of being greyed.
   const same = el("button", "wf-btn", "Spawn same setup");
-  same.title = s.status === "exited"
-    ? "the new session wizard, filled with the role, mesh, workflow, task, "
-      + "worktree and prompt packs this session was created with"
-    : "the session wizard filled with the role, mesh, workflow, task, "
-      + "worktree and prompt packs this session was created with -- as a "
-      + "child of this session or as a new top-level session";
+  same.title = sameSetupTitle(s);
   same.addEventListener("click", () => openSpawnSame(s));
   // Docked beside its own terminal the head drops the verbs reachable from
   // elsewhere (the rail row's + is the plain Spawn; Open terminal would open
@@ -54933,9 +54991,12 @@ function sessHead(s) {
   // VS Code rides beside it, in every arrangement, for the same reason: the
   // head is its only way in (claunch-rvly4).
   const code = sessVscodeButton(s);
+  code.dataset.sessPart = "code";
+  same.dataset.sessPart = "same";
   if (mine && terminalOnScreen() && !MOBILE_MQ.matches) {
     head.appendChild(same);
     head.appendChild(code);
+    head.appendChild(float);
     head.appendChild(close);
     return head;
   }
@@ -54944,9 +55005,8 @@ function sessHead(s) {
   // fleet under whatever this session is. An exited session has nothing to
   // spawn from, so its button is the one head action that state denies.
   const spawn = el("button", "wf-btn approve", "Spawn");
-  spawn.title = s.status === "exited"
-    ? "an exited session cannot spawn children"
-    : "the spawn wizard, with this session as the parent";
+  spawn.dataset.sessPart = "spawn";
+  spawn.title = spawnTitle(s);
   if (s.status === "exited") spawn.disabled = true;
   spawn.addEventListener("click", () => openSpawnModal(s.name));
   head.appendChild(spawn);
@@ -54980,6 +55040,7 @@ function sessHead(s) {
   open.addEventListener("click", () => go("#/s/" + encodeURIComponent(s.name)));
   head.appendChild(open);
   head.appendChild(sessHeadMoreButton(head, extra, s.name));
+  head.appendChild(float);
   head.appendChild(close);
   return head;
 }
@@ -56213,10 +56274,127 @@ function morphPanel(live, fresh, before) {
   }
 }
 
+/* The panel is two layers (claunch-arhf5.1.2).
+
+   Until this split every poll rebuilt the whole of #sess-view -- head, radio
+   and all -- and morphPanel compared the new nodes against the old to decide
+   what to keep. Everything under the head serializes to the same bytes on a
+   quiet poll and was kept; the head, whose status chip and branch line move,
+   differed and was swapped for a freshly built node. That swap is what took
+   the ⋯ menu's open box, the hover under the pointer and the button the
+   reader was pressing with it, every two seconds. So the panel is cut in two
+   here: `.sess-head-layer` is built once -- when the panel opens, and when
+   its subject or its radio changes -- and afterwards only the values that
+   move between polls are written into it (syncSessHead); `.sess-body-layer`
+   is what the poll rebuilds, with morphPanel as before.
+
+   Both layers are found by class rather than held in a variable: anything
+   that empties the panel (dropDetail, the router) takes them with it, and the
+   next draw makes new ones instead of writing into nodes that are no longer
+   on the page. They carry no box of their own (display: contents,
+   style.css), so the head's sticky rule and the panel's padding keep working
+   as though the sections were still direct children of #sess-view. */
+const SESS_HEAD_LAYER = "sess-head-layer";
+const SESS_BODY_LAYER = "sess-body-layer";
+
+function sessLayer(view, cls, first) {
+  if (view && view.childNodes) {
+    for (const child of view.childNodes) {
+      if (child.nodeType === 1 && child.classList && child.classList.contains(cls)) return child;
+    }
+  }
+  const node = el("div", cls);
+  if (!view) return node;
+  // The head goes first and the body last, so a body made before its head
+  // (the "loading…" note) still leaves the head above it.
+  if (first && view.firstChild && typeof view.insertBefore === "function") {
+    view.insertBefore(node, view.firstChild);
+  } else {
+    view.appendChild(node);
+  }
+  return node;
+}
+function sessHeadNode(view) { return sessLayer(view, SESS_HEAD_LAYER, true); }
+function sessBodyNode(view) { return sessLayer(view, SESS_BODY_LAYER, false); }
+
+/* What the head is BUILT from: everything about the poll that changes its
+   structure, as opposed to the values inside it. A poll that leaves this
+   string alone leaves the head's nodes alone. */
+function sessHeadSig(s, name) {
+  const at = name || s.name || "";
+  const mine = !!s.name && s.name === currentName;
+  const dock = mine && terminalOnScreen() && !MOBILE_MQ.matches;
+  const elsewhere = !!(currentName && s.name && !mine && terminalOnScreen());
+  const tag = handleTag(at);
+  return [
+    at,
+    sessLayoutFor(at).rail || "",
+    dock ? "dock" : "wide",
+    elsewhere ? "elsewhere" : "",
+    tag ? tag.text : "",
+  ].join("|");
+}
+
+/* The values that DO move between polls, written where they stand. No node
+   here is replaced except the branch line, and that one only when its
+   serialization changed: keeping the head's nodes is the whole point. */
+function syncSessHead(layer, s) {
+  if (!layer || typeof layer.querySelector !== "function") return;
+  const part = (what) => layer.querySelector(`[data-sess-part="${what}"]`);
+  const status = part("status");
+  if (status) {
+    const cls = `badge ${s.status || ""}`.trim();
+    if (status.className !== cls) status.className = cls;
+    const text = s.status || "?";
+    if (status.textContent !== text) status.textContent = text;
+  }
+  const cwd = part("cwd");
+  if (cwd) {
+    const fresh = cwdLine(s, "sess-cwd");
+    fresh.dataset.sessPart = "cwd";
+    if (typeof cwd.outerHTML !== "string" || cwd.outerHTML !== fresh.outerHTML) {
+      cwd.replaceWith(fresh);
+    }
+  }
+  const spawn = part("spawn");
+  if (spawn) {
+    spawn.disabled = s.status === "exited";
+    spawn.title = spawnTitle(s);
+  }
+  const same = part("same");
+  if (same) same.title = sameSetupTitle(s);
+  // Only the sessions that never had a directory turn this off; the editor's
+  // own state (vscodeButton) owns the rest of the button's disabledness.
+  const code = part("code");
+  if (code && !s.cwd) {
+    code.disabled = true;
+    code.title = "this session has no directory";
+  }
+  paintDetailFloat(part("float"), s.name || sessName);
+}
+
+/* The panel closed: both layers go with it, which is how "the head is drawn
+   when the panel opens" is kept -- there is nothing left to reuse. */
+function clearSessView(view) {
+  const node = view || $("sess-view");
+  if (node) node.innerHTML = "";
+}
+
+/* Waiting on another subject's meta: the head belonged to the session we left,
+   so it goes too, and the body says what we are waiting for. */
+function sessLoadingNote() {
+  const view = $("sess-view");
+  if (!view) return;
+  clearSessView(view);
+  const body = sessBodyNode(view);
+  body.innerHTML = "";
+  body.appendChild(el("p", "wf-note", "loading…"));
+}
+
 function renderSession(data) {
   const page = $("sess-view");
   const s = data.session || {};
-  // The 2s poll rebuilds this panel from scratch, and a rebuild detaches
+  // The 2s poll rebuilds the panel's body from scratch, and a rebuild detaches
   // whatever the user is typing in — which takes the caret with it. Keeping
   // the live node across polls (sessSendBox, sessStartBox) saves the text but
   // not the focus, so while a field in here has it, the poll waits. Same rule
@@ -56227,21 +56405,36 @@ function renderSession(data) {
   // copying a line has on this panel. It needs saying separately because the
   // lines worth copying here are not fields and never take focus.
   if (selectionInUse(page)) return;
+  // The head first, and never again on a quiet poll: it is the layer this
+  // function used to rebuild with everything else (see the note above).
+  const name = s.name || sessName;
+  const head = sessHeadNode(page);
+  const sig = sessHeadSig(s, name);
+  if (head.dataset.sig !== sig) {
+    head.dataset.sig = sig;
+    head.innerHTML = "";
+    head.appendChild(sessHead(s));
+    head.appendChild(sessRailTabs(name));
+  } else {
+    syncSessHead(head, s);
+  }
   // `#sess-view` is the scroll container, so emptying it collapses its
   // content to nothing and the browser clamps scrollTop to 0. Every poll
   // therefore threw the reader back to the top of the panel, which put
   // everything below the fold — the input journal among it — out of reach for
   // longer than five seconds at a time. Read before the wipe, written after
-  // the rebuild.
+  // the rebuild. The head stays where it is; what is read and written here is
+  // the scroll of the container both layers live in.
+  const body = sessBodyNode(page);
   const previousTop = page.scrollTop;
-  const before = page.childNodes ? [...page.childNodes] : [];
+  const before = body.childNodes ? [...body.childNodes] : [];
   // Drawn off the page and morphed on (morphPanel), where the DOM can say
   // what a section serializes to; the reduced harnesses' stub DOMs cannot,
   // and keep the wipe-and-redraw this panel always had.
   const morph = typeof morphPanel === "function" &&
-    typeof page.outerHTML === "string" && typeof page.insertBefore === "function";
-  const view = morph ? document.createElement("div") : page;
-  if (!morph) page.innerHTML = "";
+    typeof page.outerHTML === "string" && typeof body.insertBefore === "function";
+  const view = morph ? document.createElement("div") : body;
+  if (!morph) body.innerHTML = "";
   panelStaging = morph;
   // Called at each of this function's three exits. Assigning past the new
   // content's height is clamped by the browser rather than refused, so a
@@ -56249,17 +56442,13 @@ function renderSession(data) {
   // a stub DOM with no scrollTop reads undefined and writes nothing.
   const keepScroll = () => {
     panelStaging = false;
-    if (morph) morphPanel(page, view, before);
+    if (morph) morphPanel(body, view, before);
     if (previousTop && page.scrollTop !== previousTop) page.scrollTop = previousTop;
   };
-
-  view.appendChild(sessHead(s));
 
   // The workflow used to be the last section of this panel; now it is the
   // radio's other panel, with the column to itself. Everything below the
   // branch is the Details panel only.
-  const name = s.name || sessName;
-  view.appendChild(sessRailTabs(name));
   if (sessLayoutFor(name).rail === "wf") {
     view.appendChild(sessWorkflow(data));
     keepScroll();

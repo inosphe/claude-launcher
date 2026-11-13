@@ -102,6 +102,14 @@ function sessLayoutFor() { return { rail: "details" }; }
 function stopSessRun() {}
 function sessHead() { return el("div", "sess-head"); }
 function sessRailTabs() { return el("div", "sess-rail-tabs"); }
+/* The panel's two layers (claunch-arhf5.1.2). This stub DOM has no children
+   to find them among, and what this harness reads is the rows the BODY
+   builds — sesshead_static_check is what holds the split itself. Both layers
+   are the panel here, so the sections land where they always did. */
+function sessHeadNode(view) { return view; }
+function sessBodyNode(view) { return view; }
+function sessHeadSig() { return "stub"; }
+function syncSessHead() {}
 /* The Details sub-tabs and their group heads — sesslayout_check and
    sesssubtabs_check are their harnesses; here they only have to resolve. */
 function sessDetailTabs() { return el("div", "sess-subtabs"); }
