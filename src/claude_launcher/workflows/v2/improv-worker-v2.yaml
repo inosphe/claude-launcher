@@ -3466,6 +3466,9 @@ nodes:
       2 cannot tell, 3 rebase, 5 landed(`--landed-exit` 편성). 손으로 친 명령은
       착지 상태를 `ready: landed -- ...`, exit 0으로 답한다 — 출력 첫 줄이 그
       문구면 code를 5로 반환한다. 게이트를 `|| true`로 통과시키지 않는다.
+      게이트 출력을 파이프로 자르지 마라 — `| tail -1` 은 종료 코드를 필터의
+      값으로 바꾼다(파이프 뒤 `$?` 는 tail 의 0 이다). 잘라야 하면 마지막 줄의
+      `exit: N` 을 읽어라. 이 게이트(`merge_ready.py`)는 자기 종료 코드를 출력 마지막 줄에 적는다.
     done_when: |
       tools/merge_ready.py의 종료 코드와 출력 첫 줄, 쓴 대상 브랜치가 보고에 있다.
     # 드라이버가 직접 한다(claunch-onbdf). 읽기 전용 headless 위임에서는 쓰기
