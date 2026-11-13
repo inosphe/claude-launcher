@@ -16,6 +16,24 @@
   const SVG = "http://www.w3.org/2000/svg";
   const page = { open: false, history: [], max: 720, info: null, error: "" };
   let badgeTimer = null;
+  // The last pointer position, in viewport coordinates. A render rebuilds
+  // every chart (`replaceChildren`), which drops the crosshair and the tip
+  // under a pointer that has not moved: a new sample arrives every poll and
+  // the tooltip vanished every few seconds until the mouse was moved again.
+  // Each chart restores itself from this after a render (claunch-arhf5.3.1).
+  const pointer = { x: null, y: null };
+  document.addEventListener("pointermove", (event) => {
+    pointer.x = event.clientX;
+    pointer.y = event.clientY;
+  }, true);
+  // Leaving the document (not each element it crosses) means the pointer is
+  // no longer over anything: there is nothing to put back.
+  document.documentElement.addEventListener("pointerleave", () => {
+    pointer.x = null;
+    pointer.y = null;
+  });
+  // Filled by the line charts of the last render; run once at its end.
+  const restoreHover = [];
 
   const node = (tag, cls, text) => {
     const value = document.createElement(tag);
@@ -261,9 +279,9 @@
       tip.classList.add("hidden");
     };
     hit.addEventListener("pointerleave", hide);
-    hit.addEventListener("pointermove", (event) => {
+    const showAt = (clientX, clientY) => {
       const box = root.getBoundingClientRect();
-      const px = viewX(event.clientX, box, W, H);
+      const px = viewX(clientX, box, W, H);
       const ts = t0 + ((px - L) / (W - L - R)) * span;
       let best = points[0];
       for (const p of points) if (Math.abs(p.ts - ts) < Math.abs(best.ts - ts)) best = p;
@@ -287,6 +305,17 @@
       tip.classList.remove("hidden");
       const left = (bx / W) * box.width;
       tip.style.left = `${Math.min(Math.max(left + 10, 0), Math.max(box.width - tip.offsetWidth, 0))}px`;
+    };
+    hit.addEventListener("pointermove", (event) => showAt(event.clientX, event.clientY));
+    // A render that replaces this card puts the crosshair and tip back under
+    // a pointer that is still over the plot (claunch-arhf5.3.1).
+    restoreHover.push(() => {
+      if (pointer.x == null) return;
+      const box = hit.getBoundingClientRect();
+      if (pointer.x >= box.left && pointer.x <= box.right
+          && pointer.y >= box.top && pointer.y <= box.bottom) {
+        showAt(pointer.x, pointer.y);
+      }
     });
     return card;
   }
@@ -378,6 +407,7 @@
   function render() {
     const view = document.getElementById("sysperf-view");
     if (!view || !page.open) return;
+    restoreHover.length = 0;
     view.replaceChildren();
     const header = node("div", "stats-controls");
     header.append(node("h2", "", "System performance"));
@@ -453,6 +483,8 @@
       card.append(p);
       view.append(card);
     }
+    // Last, so the crosshair stands on charts this render just built.
+    for (const restore of restoreHover) restore();
   }
 
   async function open() {

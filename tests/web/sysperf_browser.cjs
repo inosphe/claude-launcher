@@ -174,6 +174,26 @@ const server = http.createServer((req, res) => {
       assert.ok(Math.abs(line.x + line.width / 2 - px) < 3,
         `hairline at ${line.x + line.width / 2}, cursor at ${px}`);
     }
+    // A redraw nobody asked for must put a standing pointer back. Every new
+    // sample rebuilds all four charts (`render()` replaces the view's
+    // children), so without that the crosshair and tooltip vanished under a
+    // pointer that had not moved. Under load the redraw landed between the
+    // move above and the box read, and `hair.boundingBox()` came back null
+    // (claunch-arhf5.3.1). The pointer still sits on this plot.
+    await page.evaluate(() => globalThis.SysPerfPage.open());
+    const redrawn = await page.evaluate(() => {
+      const card = document.querySelectorAll("#sysperf-view .sysperf-card")[2];
+      const hair = card.querySelector("line.sysperf-hair");
+      const tip = card.querySelector(".sysperf-tip");
+      return {
+        hairHidden: hair.classList.contains("hidden"),
+        x1: hair.getAttribute("x1"),
+        tipHidden: tip.classList.contains("hidden"),
+      };
+    });
+    assert.equal(redrawn.hairHidden, false, "the crosshair stands again after a redraw");
+    assert.ok(redrawn.x1 != null, "the crosshair is placed where the pointer is");
+    assert.equal(redrawn.tipHidden, false, "the tooltip stands again after a redraw");
     // Read the sessions tip atomically: dispatch the hit rect's pointermove
     // and read the tip it populates in the same task. A real-mouse hover
     // raced the chart redraw, which wiped the tip between hover and read
