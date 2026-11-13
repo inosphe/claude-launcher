@@ -141,7 +141,10 @@ model_tiers:
 - 저장은 `~/.claude.yaml`의 최상위 `model_tiers:` 블록. `store.update(mutator)`로 원자적 갱신.
 - 정제(sanitize)는 읽기와 쓰기 양쪽에서 같은 정제 함수(`_clean`)를 지나게 하는 `daemon/status_checks.py` `_clean_presets` 패턴을 따른다.
 - API: `GET /api/model-tiers`(정제 후 상태 + 편집기 select용 카탈로그), `PUT /api/model-tiers`(전체 교체, 검증 후 저장, 저장된 상태 반환). 행 단위 엔드포인트는 없다.
-- 설정 페이지: General 탭에 카드 하나(`modelTiersCard`). delegate 카드의 즉시 저장 + status-checks 카드의 행 편집 패턴 조합.
+  - GET은 `diagnostics`(티어별·엔트리별 `valid`·`error`·실제 `harness`·`model`·`resolved` = 실행 시 모델 id와 출처 `provider`/`alias`/`named`/`harness-default`), `references`(티어 id별 사용처 목록, 행은 `{kind, name, where, label}` — 지금은 `kind: fleet-preset`, 라우팅 slot이 같은 목록에 kind를 더한다), `yaml`(내보내기용 블록)을 함께 싣는다(claunch-jih5f.1).
+  - `save()`는 이미 저장된 엔트리를 그대로 둔 경우 무효여도 통과시킨다(`validate(tolerate=...)`). 프로필 삭제 등으로 무효가 된 엔트리 하나 때문에 블록 전체 PUT이 400이 되어 카드 편집이 막히던 상태를 없앤다. 새로 넣거나 고친 엔트리는 그대로 검사한다.
+  - `PUT /api/model-tiers/yaml`(`{"yaml": <text>}`): `model_tiers:` 블록(또는 블록 자체)을 가져온다. `save()`를 그대로 지나므로 거절 사유가 편집 PUT과 같다.
+- 설정 페이지: General 탭에 카드 하나(`modelTiersCard`). delegate 카드의 즉시 저장 + status-checks 카드의 행 편집 패턴 조합. 티어 이름 변경(active 키 이전)·삭제(마지막 티어는 막음)·복제·순서 변경, 엔트리 순서 변경(active가 엔트리를 따라감), 무효 엔트리와 사유 표시, 모델 목록이 빈 경우 Model select 비활성과 사유 표시, 엔트리별 실제 모델 표시, 사용처 표시와 이름 변경·삭제 경고, YAML 내보내기·가져오기를 제공한다.
 
 ### 5.5 해석 함수
 

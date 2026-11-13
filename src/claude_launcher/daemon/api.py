@@ -1191,6 +1191,7 @@ def build_app(
     r.add_put("/api/key-switch-setting", h_key_switch_setting_set)
     r.add_get("/api/model-tiers", h_model_tiers_get)
     r.add_put("/api/model-tiers", h_model_tiers_put)
+    r.add_put("/api/model-tiers/yaml", h_model_tiers_yaml_put)
     r.add_get("/api/provider-affinity", h_provider_affinity_get)
     r.add_put("/api/provider-affinity", h_provider_affinity_set)
     r.add_get("/api/prompter/prompts", h_prompter_prompts)
@@ -5989,8 +5990,18 @@ def _model_tiers_state() -> dict:
         for harness in harnesses_by_profile.get(name) or []:
             per[harness] = catalog.models_for(name, harness) or []
         models_by_harness[name] = per
+    doc = store.load()
+    block = model_tiers.load(doc)
     return {
-        "block": model_tiers.load(),
+        "block": block,
+        # Per tier, per entry: valid / why not / the model id it launches
+        # with -- a stale entry is shown, not a reason to refuse the card
+        # (claunch-jih5f.1).
+        "diagnostics": model_tiers.diagnose(block, doc),
+        # Who uses each tier id (fleet preset groups today; a list per tier
+        # so other kinds add rows, not shapes).
+        "references": model_tiers.references(doc),
+        "yaml": model_tiers.to_yaml(block),
         "profiles": profiles,
         "harnesses": harnesses_by_profile,
         "models": models_by_profile,
@@ -6020,6 +6031,25 @@ async def h_model_tiers_put(request: web.Request) -> web.Response:
         return json_error(400, "the body must be a model_tiers block with 'tiers'")
     try:
         model_tiers.save(body)
+        return json_response(_model_tiers_state())
+    except model_tiers.TierError as exc:
+        return json_error(400, str(exc))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_model_tiers_yaml_put(request: web.Request) -> web.Response:
+    """Import a ``model_tiers:`` block from YAML text (``{"yaml": "..."}``).
+
+    Parsed by :func:`model_tiers.from_yaml`, then stored through
+    :func:`model_tiers.save` -- the same validation the editor's PUT runs, so
+    an import is refused with the same field and reason (claunch-jih5f.1).
+    """
+    body = await _json_body(request)
+    if not isinstance(body, dict) or not isinstance(body.get("yaml"), str):
+        return json_error(400, "the body must be {'yaml': <text>}")
+    try:
+        model_tiers.save(model_tiers.from_yaml(body["yaml"]))
         return json_response(_model_tiers_state())
     except model_tiers.TierError as exc:
         return json_error(400, str(exc))

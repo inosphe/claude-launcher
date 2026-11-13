@@ -80,11 +80,16 @@ const ctx = vm.createContext({
   },
   modelTiersTierDraft: "",
   modelTiersAddError: "",
+  modelTiersRename: { id: "", draft: "", error: "" },
+  modelTiersYaml: { mode: "", draft: "", error: "" },
   MODEL_TIER_ID_RE: /^[a-z0-9][a-z0-9-]{0,31}$/,
 });
 vm.runInContext(
   ["el", "modelTierEntrySelect", "modelTiersEntryModelChoices",
-   "modelTiersEntryHarnessChoices", "modelTierSection", "modelTiersCard"]
+   "modelTiersModelListEmpty", "modelTiersEntryHarnessChoices",
+   "modelTiersRefsFor", "modelTiersRefLabel", "modelTiersEntryInfo",
+   "modelTierSmallButton", "modelTierSection", "modelTiersYamlPanel",
+   "modelTiersCard"]
     .map(slice).join("\n") + "\nthis.card = modelTiersCard();",
   ctx);
 const card = ctx.card;
@@ -126,7 +131,7 @@ assert.deepEqual(columnRows[0].children.map((c) => c.className),
 const rows = byClass(misc.children, "model-tier-row");
 assert.equal(rows.length, 2, "the column header is not one of the entry rows");
 for (const row of rows) {
-  assert.equal(row.children.length, 5, "radio, three selects, delete");
+  assert.equal(row.children.length, 5, "radio, three selects, the actions cell");
   assert.equal(row.children[0].tagName, "INPUT");
   assert.equal(row.children[0].type, "radio");
   assert.ok(row.children[0].attrs["aria-label"],
@@ -140,8 +145,12 @@ for (const row of rows) {
     assert.equal(sel.attrs["aria-label"], label,
       `${label}'s select carries its column name`);
   });
-  const del = row.children[4];
+  const actions = row.children[4];
+  assert.equal(actions.className, "model-tier-actions",
+    "move and delete share the last column, so the grid keeps five cells");
+  const del = actions.children[actions.children.length - 1];
   assert.equal(del.tagName, "BUTTON");
+  assert.equal(del.textContent, "Delete");
   assert.ok(del.className.includes("wf-btn"),
     "Delete keeps the shared button face rather than the browser's");
 }
@@ -162,7 +171,7 @@ assert.deepEqual(primary.map((b) => b.textContent), ["Add tier"],
   "Add tier is the card's only green button; Add entry is secondary");
 assert.ok(all.some((b) => b.textContent === "Add entry"),
   "the per-tier add action is still there, as a secondary button");
-for (const del of all.filter((b) => b.textContent === "Delete")) {
+for (const del of all.filter((b) => /^Delete/.test(b.textContent))) {
   assert.ok(!/\bapprove\b/.test(del.className), "Delete is never a primary button");
 }
 
