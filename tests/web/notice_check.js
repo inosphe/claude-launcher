@@ -404,7 +404,15 @@ check("and it sits outside #layout, so no page owns it",
 check("the strip is fixed and above BOTH overlays — the token prompt a " +
       "restart raises is the thing the card has to explain",
       /#notices\s*\{[^}]*position:\s*fixed/.test(css)
-      && /#notices\s*\{[^}]*z-index:\s*30/.test(css));
+      && /#notices\s*\{[^}]*z-index:\s*80/.test(css));
+check("and it stands above every floating surface, under the full-screen " +
+      "modals (claunch-lseul.4)",
+      /#notice-head\s*\{[^}]*z-index:\s*81/.test(css));
+// The two scrims a reader opens and then has to press keep their buttons:
+// a card ranked over them intercepted real clicks (megathread_browser.cjs).
+check("the surfaces a reader opened stay above the cards (claunch-lseul.4)",
+      /#modal-overlay\s*\{[^}]*z-index:\s*90/.test(css)
+      && /\.mt-create-overlay\s*\{[^}]*z-index:\s*90/.test(css));
 check("an empty strip cannot swallow the corner it floats over",
       /#notices\s*\{[^}]*pointer-events:\s*none/.test(css)
       && /\.notice\s*\{[^}]*pointer-events:\s*auto/.test(css));

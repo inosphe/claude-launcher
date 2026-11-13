@@ -220,16 +220,19 @@ const ask = (id) => ({
     assert.equal(visit.waiting, 0, "the waiting box is empty again");
 
 
-    // --- the front press, and the rank the windows may not pass (claunch-lseul.2)
-    // Two surfaces out-rank the strip on the shipped page, and both were
-    // measured before either was changed:
-    //   · a run's node pane (.cf2-pane) is z-index 40 and is the top element
-    //     at every point it and the strip share;
-    //   · a floating pane window (#term-wf .float-win) takes its rank from a
-    //     counter that started at 10 and rose once per press, so after
-    //     enough presses it crossed the strip's 30 and stayed there. That is
-    //     the reader's report (「floating notification 이 항상 floating 세션
-    //     패널 뒤로 그려지는데」), and the header press is the way back.
+    // --- the stack stands above every floating surface (claunch-lseul.4)
+    // The reader first reported the session float window painting over the
+    // cards, and then that the run and thread panes do the same
+    // (「notification+헤더는 항상 최상단에 배치하도록 하는게 깔끔하겠어」).
+    // So the strip and its header now carry a rank above every floating
+    // surface instead of a press that lifts them. The ranks they clear, read
+    // off style.css: the float windows (10~26), the run/thread pane
+    // `.cf2-pane` (40), the glossary composer (45), `#fab-dock` (50), the
+    // chat toasts and the create overlay (60). The full-screen modals stay at
+    // 1000, above the cards — a modal is a state the reader opened on
+    // purpose. Every number below is measured, not assumed: the pane and the
+    // window are built here, and `elementFromPoint` is the measurement a
+    // reader's eyes make.
     const paneIn = () => page.evaluate(() => {
       if (document.getElementById("probe-pane")) return;
       const box = document.createElement("div");
@@ -248,12 +251,13 @@ const ask = (id) => ({
       if (box) box.remove();
     });
     // What is drawn at a point two boxes share, and with which rank.
-    // `elementFromPoint` is the measurement the reader's eyes make.
     const zorder = () => page.evaluate(() => {
       const strip = document.getElementById("notices");
       const head = document.getElementById("notice-head");
       const pane = document.getElementById("probe-pane");
       const win = document.getElementById("probe-win");
+      const modal = document.getElementById("probe-modal")
+        || document.getElementById("modal-overlay");
       const at = (a, b) => {
         if (!a || !b) return null;
         const ar = a.getBoundingClientRect(), br = b.getBoundingClientRect();
@@ -261,71 +265,32 @@ const ask = (id) => ({
         const y0 = Math.max(ar.top, br.top), y1 = Math.min(ar.bottom, br.bottom);
         if (!(x1 - x0 > 2 && y1 - y0 > 2)) return null;
         const n = document.elementFromPoint(Math.round((x0 + x1) / 2), Math.round((y0 + y1) / 2));
+        const inside = (sel) => !!(n && n.closest && n.closest(sel));
         return {
-          inStrip: !!(n && n.closest && n.closest("#notices")),
-          inHead: !!(n && n.closest && n.closest("#notice-head")),
-          inPane: !!(n && n.closest && n.closest("#probe-pane")),
-          inWin: !!(n && n.closest && n.closest("#probe-win")),
+          inStrip: inside("#notices"), inHead: inside("#notice-head"),
+          inPane: inside("#probe-pane"), inWin: inside("#probe-win"),
+          inModal: inside("#probe-modal") || inside("#modal-overlay"),
+          // what the press actually reached, so a failed assertion says where
+          // it landed instead of only what it did not land on.
+          hit: n ? `${n.tagName}#${n.id || ""}.${typeof n.className === "string" ? n.className : ""}` : null,
         };
       };
       const rank = (node) => (node ? getComputedStyle(node).zIndex : null);
+      const toasts = document.querySelector(".chat-toasts");
       return {
         card: at(strip, pane), head: at(head, pane), winCard: at(strip, win),
+        modalCard: at(strip, modal),
         stripZ: rank(strip), headZ: rank(head), paneZ: rank(pane), winZ: rank(win),
-        stripFront: strip.classList.contains("in-front"),
-        headFront: head.classList.contains("in-front"),
-        // the surfaces that must stay above the raised stack, by rank
+        modalZ: rank(modal),
         fabZ: rank(document.getElementById("fab-dock")),
+        toastsZ: toasts ? getComputedStyle(toasts).zIndex : null,
       };
     });
-    const press = async (where) => {
-      await page.mouse.move(where.at.left + 60, where.at.top + 8);
-      await page.mouse.down();
-      await page.mouse.up();
-      await settle();
-    };
 
-    // (a) the pane covers the strip and the header on the shipped page.
+    // (a) with a run pane standing and a float window raised, the strip and
+    //     the header are the top element where they share a point — with no
+    //     press, because there is no press to make any more.
     await paneIn();
-    await settle();
-    let z = await zorder();
-    assert.ok(z.card && z.card.inPane && !z.card.inStrip,
-      `before the press the pane is on top of the cards: ${JSON.stringify(z)}`);
-    assert.ok(z.head && z.head.inPane,
-      `and on top of the header: ${JSON.stringify(z)}`);
-    assert.equal(z.stripZ, "30", `the strip's rank is the shipped one: ${JSON.stringify(z)}`);
-    assert.equal(z.paneZ, "40", `the pane's rank is the one measured on the page: ${JSON.stringify(z)}`);
-    await paneOut();
-    await settle();
-
-    // (b) a press with no drag brings the stack in front, and does not move it.
-    const still = await head();
-    await press(still);
-    z = await zorder();
-    const raised = await head();
-    assert.ok(z.stripFront && z.headFront,
-      `the press marks the stack as in front: ${JSON.stringify(z)}`);
-    assert.equal(z.stripZ, "41", `the strip out-ranks the pane: ${JSON.stringify(z)}`);
-    assert.equal(z.headZ, "42", `the header stays above the strip: ${JSON.stringify(z)}`);
-    assert.ok(Math.abs(raised.at.left - still.at.left) <= 2
-      && Math.abs(raised.at.top - still.at.top) <= 2,
-      `the front press does not move the strip: ${JSON.stringify({ still, raised })}`);
-    assert.equal(await page.evaluate(() => localStorage.getItem("claunch.noticeFront")), "1",
-      "the raise is kept per browser");
-
-    // (c) with the stack in front, the pane is under it at the shared point.
-    await paneIn();
-    await settle();
-    z = await zorder();
-    assert.ok(z.card && z.card.inStrip && !z.card.inPane,
-      `after the press a card is the top element where the two share a point: ${JSON.stringify(z)}`);
-    assert.ok(z.head && z.head.inHead,
-      `and so is the header: ${JSON.stringify(z)}`);
-    await paneOut();
-    await settle();
-
-    // (d) the floating windows may not pass the strip's rank however often
-    //     one is pressed: the counter walks its band and renumbers instead.
     await page.evaluate(() => {
       document.body.classList.add("split-float");
       const wf = document.getElementById("term-wf");
@@ -335,17 +300,69 @@ const ask = (id) => ({
       win.id = "probe-win";
       win.style.cssText = "top:0; right:0; width:360px; height:220px;";
       wf.appendChild(win);
-      // the same call a press on a window makes, forty times over
+      // forty presses: the counter that used to run unbounded
       for (let i = 0; i < 40; i += 1) raiseFloatWin(win);
     });
     await settle();
-    z = await zorder();
-    assert.ok(Number(z.winZ) < Number(z.stripZ),
-      `forty raises leave the window under the strip: ${JSON.stringify(z)}`);
+    let z = await zorder();
+    assert.ok(z.card && z.card.inStrip && !z.card.inPane,
+      `a card is the top element where the run pane covers it: ${JSON.stringify(z)}`);
+    assert.ok(z.head && z.head.inHead && !z.head.inPane,
+      `so is the header: ${JSON.stringify(z)}`);
     assert.ok(z.winCard && z.winCard.inStrip && !z.winCard.inWin,
-      `a card is the top element where the window and the strip share a point: ${JSON.stringify(z)}`);
-    // Renumbering keeps the order the reader left the windows in: a second
-    // window pressed once still lands above the forty-times-pressed one.
+      `a card is the top element where a raised float window covers it: ${JSON.stringify(z)}`);
+
+    // (b) the ranks themselves: the strip and header clear every floating
+    //     surface, and the floating windows clear nothing of theirs.
+    assert.equal(z.stripZ, "80", `the strip's rank: ${JSON.stringify(z)}`);
+    assert.equal(z.headZ, "81", `the header's rank, above its own strip: ${JSON.stringify(z)}`);
+    assert.equal(z.paneZ, "40", `the pane's rank is the one measured on the page: ${JSON.stringify(z)}`);
+    assert.ok(Number(z.winZ) < Number(z.stripZ),
+      `forty raises still leave the window under the strip: ${JSON.stringify(z)}`);
+    assert.ok(z.fabZ !== null && parseInt(z.fabZ, 10) < parseInt(z.stripZ, 10),
+      `the operator's dock is under the stack: ${JSON.stringify(z)}`);
+    assert.ok(z.toastsZ !== null && parseInt(z.toastsZ, 10) < parseInt(z.stripZ, 10),
+      `the chat toasts are under the stack: ${JSON.stringify(z)}`);
+
+    // (c) the dialog the reader opened and then has to press stays above
+    //     the cards (claunch-lseul.4). This is the page's own overlay, not a
+    //     probe: a card ranked over it swallowed a real button —
+    //     megathread_browser.cjs timed out clicking `.mt-create-close`
+    //     because "a notice card intercepts pointer events", and the
+    //     megathread create overlay is the same kind of scrim. Rank 90 is
+    //     that answer, so it is measured here rather than assumed.
+    await page.evaluate(() => {
+      document.getElementById("modal-overlay").classList.remove("hidden");
+    });
+    await settle();
+    z = await zorder();
+    assert.equal(z.modalZ, "90", `the dialog ranks above the stack: ${JSON.stringify(z)}`);
+    assert.ok(z.modalCard && z.modalCard.inModal && !z.modalCard.inStrip,
+      `the dialog's buttons are the ones a press reaches: ${JSON.stringify(z)}`);
+    await page.evaluate(() => {
+      document.getElementById("modal-overlay").classList.add("hidden");
+    });
+    await settle();
+
+    // (d) a press on the header no longer changes any rank: the order is the
+    //     stylesheet's, not a stored choice.
+    const still = await head();
+    await page.mouse.move(still.at.left + 60, still.at.top + 8);
+    await page.mouse.down();
+    await page.mouse.up();
+    await settle();
+    const pressed = await head();
+    z = await zorder();
+    assert.equal(z.stripZ, "80", `a press leaves the strip's rank alone: ${JSON.stringify(z)}`);
+    assert.equal(z.headZ, "81", `and the header's: ${JSON.stringify(z)}`);
+    assert.ok(Math.abs(pressed.at.left - still.at.left) <= 2
+      && Math.abs(pressed.at.top - still.at.top) <= 2,
+      `a press with no drag does not move the strip: ${JSON.stringify({ still, pressed })}`);
+    assert.equal(await page.evaluate(() => localStorage.getItem("claunch.noticeFront")), null,
+      "the retired front choice is no longer written");
+
+    // (e) the float windows still keep their own order across a renumber: a
+    //     second window pressed once lands above the forty-times-pressed one.
     const order = await page.evaluate(() => {
       const host = document.getElementById("term-wf");
       const other = document.createElement("div");
@@ -358,14 +375,12 @@ const ask = (id) => ({
       const before = { first: rank("probe-win"), second: rank("probe-win2") };
       for (let i = 0; i < 30; i += 1) raiseFloatWin(document.getElementById("probe-win"));
       const after = { first: rank("probe-win"), second: rank("probe-win2") };
-      return { before, after, ceiling: 30 };
+      return { before, after };
     });
     assert.ok(order.before.second > order.before.first,
       `a press puts the newest window in front: ${JSON.stringify(order)}`);
     assert.ok(order.after.first > order.after.second,
       `pressing the other window brings it back in front across a renumber: ${JSON.stringify(order)}`);
-    assert.ok(order.after.first < order.ceiling,
-      `and the band still ends under the strip: ${JSON.stringify(order)}`);
     await page.evaluate(() => {
       document.body.classList.remove("split-float");
       for (const id of ["probe-win", "probe-win2"]) {
@@ -373,23 +388,11 @@ const ask = (id) => ({
         if (n) n.remove();
       }
     });
+    await paneOut();
     await settle();
 
-    // (e) the raise is a place between the pane and the surfaces that must
-    //     stay on top of everything: the operator's dock was above the strip
-    //     before this change and is above it still.
-    z = await zorder();
-    assert.ok(z.fabZ !== null && parseInt(z.fabZ, 10) > parseInt(z.stripZ, 10),
-      `the operator's dock still ranks above the raised stack: ${JSON.stringify(z)}`);
-    const toastsZ = await page.evaluate(() => {
-      const t = document.querySelector(".chat-toasts");
-      return t ? getComputedStyle(t).zIndex : null;
-    });
-    assert.ok(toastsZ !== null && parseInt(toastsZ, 10) > parseInt(z.stripZ, 10),
-      `the chat toasts still rank above the raised stack: ${toastsZ}`);
-
-    // (f) the next visit: the raise comes back with the page, for the same
-    //     reason the drag does — the pane it cleared is opened again.
+    // (f) the next visit: the ranks come from the stylesheet, so a reload
+    //     puts the stack above the pane without anything being restored.
     await page.reload();
     await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
     await page.evaluate(() => { window.runGateFeed = () => {}; });
@@ -397,29 +400,11 @@ const ask = (id) => ({
     await paneIn();
     await settle();
     z = await zorder();
-    assert.ok(z.stripFront && z.headFront,
-      `the raise comes back with the page: ${JSON.stringify(z)}`);
+    assert.equal(z.stripZ, "80", `the strip's rank comes back from the stylesheet: ${JSON.stringify(z)}`);
     assert.ok(z.card && z.card.inStrip,
-      `and the cards come back in front of the pane: ${JSON.stringify(z)}`);
-
-    // (g) a second press puts it back — the reader is not left stuck in front.
+      `and a card is in front of the pane again: ${JSON.stringify(z)}`);
     await paneOut();
     await settle();
-    await press(await head());
-    z = await zorder();
-    assert.ok(!z.stripFront && !z.headFront,
-      `a second press sends the stack back: ${JSON.stringify(z)}`);
-    assert.equal(z.stripZ, "30", `the strip is on its shipped rank again: ${JSON.stringify(z)}`);
-    assert.equal(await page.evaluate(() => localStorage.getItem("claunch.noticeFront")), "0",
-      "the choice to sit behind is kept too");
-    await paneIn();
-    await settle();
-    z = await zorder();
-    assert.ok(z.card && z.card.inPane,
-      `and the pane is on top again: ${JSON.stringify(z)}`);
-    await paneOut();
-    await settle();
-
 
     // --- the folded/expanded default (claunch-lseul.3) ---------------------
     // The reader asked for a switch on the header that decides whether a

@@ -6944,9 +6944,12 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
   background: #14161a; color: #d8dbe0; border: 1px solid #30363d; border-radius: 4px; }
 
 /* The confirm/report dialog (showModal). Same chrome as the auth box, above
-   it in z so a session expiring mid-question does not bury the question. */
+   it in z so a session expiring mid-question does not bury the question.
+   Rank 90 also keeps it above the notice stack (80/81): a dialog is a state
+   the reader opened and then has to press, and a card that ranked over it
+   would swallow its buttons (claunch-lseul.4). */
 #modal-overlay {
-  position: fixed; inset: 0; background: rgba(10, 12, 15, 0.72); z-index: 20;
+  position: fixed; inset: 0; background: rgba(10, 12, 15, 0.72); z-index: 90;
   display: flex; align-items: center; justify-content: center;
 }
 .modal-box {
@@ -8460,12 +8463,20 @@ body.embed #main { width: 100%; }
 /* ------------------------------------------------------------------ */
 /* notices — the strip the page announces itself in                    */
 /*                                                                    */
-/* Fixed to the top-right corner and z-indexed above BOTH overlays     */
-/* (auth 10, modal 20): the one thing it exists to report — the daemon */
-/* restarted — is also what raises the token prompt, and a notice      */
-/* hidden behind that prompt would explain nothing. The strip itself   */
-/* never eats clicks (pointer-events: none); each card takes its own   */
-/* back, so an empty strip cannot swallow a corner of the page.        */
+/* Fixed to the top-right corner. Rank 80/81 stands above every        */
+/* floating surface — the session float windows (10~26), the run and   */
+/* thread panes (40), the terminal sheets (43~46), the glossary        */
+/* composer (45), the operator dock (50) and the chat toasts (60) —   */
+/* and above the token prompt (auth 10), whose reason the restart      */
+/* card exists to explain (claunch-lseul.4).                           */
+/* What it does NOT cover is a surface the reader opened on purpose    */
+/* and then has to press: the confirm/report dialog (modal-overlay 90) */
+/* and the megathread create overlay (90). Cards take pointer events   */
+/* (each card takes its own back), so a card above those overlays      */
+/* would sit on their buttons — measured, not assumed: the megathread  */
+/* harness timed out clicking `.mt-create-close` because a notice card */
+/* intercepted it. The strip itself never eats clicks                */
+/* (pointer-events: none), so an empty strip cannot swallow a corner.  */
 /*                                                                    */
 /* The top edge is measured, not typed (claunch-lolft): the corner is  */
 /* also where the page's own bars end — the session tabs wrap across   */
@@ -8483,7 +8494,7 @@ body.embed #main { width: 100%; }
   /* The header may stand in the measured corner, so the strip starts below
      it when it is up (--notices-shift, written by placeNoticeStrip). */
   position: fixed; top: calc(var(--notices-top, 12px) + var(--notices-shift, 0px));
-  right: var(--notices-right, 14px); z-index: 30;
+  right: var(--notices-right, 14px); z-index: 80;
   display: flex; flex-direction: column; gap: 8px;
   width: min(340px, calc(100vw - var(--notices-right, 14px) - 14px));
   pointer-events: none;
@@ -8499,7 +8510,7 @@ body.embed #main { width: 100%; }
    (--notices-shift) — a header drawn above a strip pinned to the page's top
    edge would otherwise sit outside the window. */
 #notice-head {
-  position: fixed; top: var(--notices-top, 12px); right: var(--notices-right, 14px); z-index: 31;
+  position: fixed; top: var(--notices-top, 12px); right: var(--notices-right, 14px); z-index: 81;
   width: min(340px, calc(100vw - var(--notices-right, 14px) - 14px));
   display: flex; align-items: center; gap: 7px;
   box-sizing: border-box; padding: 5px 9px;
@@ -8538,18 +8549,17 @@ body.embed #main { width: 100%; }
 }
 #notice-head-fold:hover { color: #e6edf3; }
 #notice-head-fold[aria-pressed="true"] { color: #58a6ff; }
-/* The reader's front press (claunch-lseul.2): a floating panel out-ranks the
-   strip. Measured on the shipped page (2026-11-13) — `.cf2-pane`, the node
-   pane a run opens on the view's right edge, is z-index 40 and was the top
-   element at every point it and the strip share, so a card raised under it
-   could not be read. A press on the header puts the stack above that pane
-   and a second press puts it back; the reader asked for exactly that
-   (「헤더 클릭 시 세션 앞으로 오는 방식」). The ranks between 40 and the top
-   of the page are left alone on purpose: the operator's dock (50), the chat
-   toasts (60) and the connection panel (1000) must stay above both, and a
-   raise to the very top would have put the cards over them too. */
-#notices.in-front { z-index: 41; }
-#notice-head.in-front { z-index: 42; }
+/* The stack and its header sit above every floating surface (claunch-lseul.4).
+   The ranks they have to clear, read off this file: the session float windows
+   (10~26), the run/thread pane `.cf2-pane` and the right rail (40), the
+   glossary composer (45), `#fab-dock` (50), the chat toasts and the create
+   overlay (60). 80/81 clears all of them, and staying under 1000 keeps the
+   modal overlays above the cards — a modal is a state the reader opened on
+   purpose, and a notice drawn over it would cover the controls behind it.
+   81 on the header keeps it above its own strip, the order the two had at
+   30/31: the header is the grab bar and must stay reachable. The user asked
+   for this after seeing the run and thread panels paint over the cards
+   (「notification+헤더는 항상 최상단에 배치하도록」, 2026-11-13). */
 .notice {
   pointer-events: auto; cursor: pointer;
   background: #1b1e24; border: 1px solid #2a2e36; border-left: 3px solid #58a6ff;
@@ -12289,7 +12299,7 @@ a.category-ref:hover { text-decoration: underline; }
 
 /* The panel itself: a dialog over the page, sized to the viewport rather than
    to the aside, with the list scrolling between two fixed rails. */
-.mt-create-overlay { position: fixed; inset: 0; z-index: 60; background: rgba(1, 4, 9, 0.72);
+.mt-create-overlay { position: fixed; inset: 0; z-index: 90; background: rgba(1, 4, 9, 0.72);
   display: flex; align-items: center; justify-content: center; padding: 24px; }
 .mt-create-card { display: flex; flex-direction: column; gap: 10px; width: min(980px, 96vw);
   height: min(86vh, 900px); background: #0d1117; border: 1px solid #30363d; border-radius: 10px;

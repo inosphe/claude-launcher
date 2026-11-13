@@ -67098,7 +67098,6 @@ function watchNoticeStrip() {
    events into (the floating windows write their box the same way). */
 const NOTICE_DRAG_KEY = "claunch.noticeDrag";
 const NOTICE_MUTE_KEY = "claunch.noticeMute";
-const NOTICE_FRONT_KEY = "claunch.noticeFront";
 const NOTICE_FOLD_DEFAULT_KEY = "claunch.noticeFoldDefault";
 
 function noticeDragLoad() {
@@ -67187,51 +67186,6 @@ function noticeMuted() {
   } catch (e) { return false; }
 }
 
-/* Whether the reader has brought the stack in front of the floating panels
-   (claunch-lseul.2). A run's node pane is z-index 40 and paints over the
-   strip wherever the two share a point, so a card can stand under it and be
-   unreadable; a press on the header lifts the stack above that pane (the
-   `in-front` rule in style.css) and a second press puts it back.
-
-   The choice is read back on the next visit for the same reason the drag
-   offset is: the pane that had to be cleared is opened again by the same
-   routine, and a raise that forgot itself would put the cards back under it
-   with nothing on screen saying why. */
-function noticeFronted() {
-  try {
-    return typeof localStorage !== "undefined"
-      && localStorage.getItem(NOTICE_FRONT_KEY) === "1";
-  } catch (e) { return false; }
-}
-
-function noticeFrontApply(on) {
-  for (const id of ["notices", "notice-head"]) {
-    const node = $(id);
-    if (node && node.classList) node.classList.toggle("in-front", !!on);
-  }
-  // The head says what the next press does: its bare click is the only thing
-  // on it that leaves no other trace on screen.
-  const head = $("notice-head");
-  if (head) {
-    const title = on
-      ? "click: send the cards back behind floating panels (drag moves them)"
-      : "click: bring the cards in front of floating panels (drag moves them)";
-    if (head.title !== title) {
-      head.title = title;
-      head.setAttribute("aria-label", title);
-    }
-  }
-}
-
-function noticeFrontSet(on) {
-  noticeFrontApply(on);
-  try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(NOTICE_FRONT_KEY, on ? "1" : "0");
-    }
-  } catch (e) { /* the choice holds for this page only */ }
-}
-
 /* How many cards stand in the strip. The edge cards a phone or a full
    desktop hides are still notices the reader has, so they count: the
    number says how much is waiting, not how much fits on screen. */
@@ -67310,20 +67264,20 @@ function noticeMutedUnhide() {
   }
 }
 
-/* The header's wiring: the mute press, the drag, and the front press. A press
-   on the mute button is not a drag of the strip, so the gesture skips any
-   press inside a button. Pointer capture keeps the strip under the hand when
-   the pointer leaves the thin header. A press that moves less than
-   NOTICE_FRONT_SLOP is not a drag: it is the reader asking for the front
-   (claunch-lseul.2), and the pixels the gesture applied on its way in are put
-   back before the rank flips. */
-const NOTICE_FRONT_SLOP = 4;
+/* The header's wiring: the mute press, the fold-default press and the drag.
+   A press on a button is not a drag of the strip, so the gesture skips any
+   press inside one. Pointer capture keeps the strip under the hand when the
+   pointer leaves the thin header. A press that moves less than NOTICE_DRAG_SLOP
+   is not a drag — the pixels the gesture applied on its way in are put back
+   and nothing is written down. The stack and the header stand above every
+   floating surface on their own (style.css, claunch-lseul.4), so a press
+   carries no rank change to make. */
+const NOTICE_DRAG_SLOP = 4;
 
 function noticeHeadWire() {
   const head = $("notice-head");
   if (!head || typeof head.addEventListener !== "function") return;
   noticeDragApply(noticeDragOff);
-  noticeFrontApply(noticeFronted());
   const mute = $("notice-head-mute");
   if (mute && typeof mute.addEventListener === "function") {
     mute.addEventListener("click", (ev) => {
@@ -67357,7 +67311,7 @@ function noticeHeadWire() {
     if (!noticeDragNow || ev.pointerId !== noticeDragNow.id) return;
     const dx = ev.clientX - noticeDragNow.x;
     const dy = ev.clientY - noticeDragNow.y;
-    if (!noticeDragNow.moved && Math.abs(dx) + Math.abs(dy) > NOTICE_FRONT_SLOP) {
+    if (!noticeDragNow.moved && Math.abs(dx) + Math.abs(dy) > NOTICE_DRAG_SLOP) {
       noticeDragNow.moved = true;
     }
     noticeDragApply(noticeDragClamp(
@@ -67370,11 +67324,9 @@ function noticeHeadWire() {
     noticeDragNow = null;
     head.classList.remove("dragging");
     if (!gesture.moved) {
-      // A press that did not move is the front press, not a drag: no new
-      // position to keep, and a gesture the browser cancelled says nothing
-      // about the reader's rank.
+      // A press that did not move is not a drag: put the pixels the gesture
+      // applied on its way in back, and write no position.
       noticeDragApply(gesture.start);
-      if (!cancelled) noticeFrontSet(!noticeFronted());
       return;
     }
     noticeDragSettle(true);
