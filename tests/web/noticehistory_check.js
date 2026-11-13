@@ -1289,6 +1289,48 @@ function gotoRec(rec) {
             b.decision === "deny" && b.reason === "not now"), w.apiBodies);
   }
   {
+    // Deletion removes the notification, with no answer or session open.
+    const storage = memoryStorage();
+    const w = build({ storage });
+    const rec = { id: "ask2-delete", session: "killed-session", cwd: "/w/gone", scope: "gone",
+      version: 2, kind: "ask", label: "coding-approval", prompt: "start?",
+      presses: ["approve", "decline"].map(label => ({ label, path: "/api/cflow2/approve",
+        body: { decision: label } })) };
+    w.api.runGateSync([rec], []);
+    const close = w.nodes.notices.querySelector(".notice-close");
+    check("a gate card has a Delete notification button", !!close &&
+      close.ariaLabel === "Delete notification", w.said());
+    let stopped = false;
+    if (close) close.click({ stopPropagation() { stopped = true; } });
+    check("Delete stops the card's open click", stopped, stopped);
+    check("Delete removes the card, history row and badge", w.strip().length === 0 &&
+      !w.api.noticeHistory.some(e => e.gate && e.gate.rid === rec.id) && w.badge() === "",
+      [w.said(), w.api.noticeHistory, w.badge()]);
+    check("Delete neither posts an answer nor opens the session",
+      w.apiBodies.length === 0 && !w.loc.hash, [w.apiBodies, w.loc.hash]);
+    w.api.runGateSync([rec], []);
+    w.api.noticePanelToggle(true);
+    check("a repeated feed cannot restore a deleted waiting row", w.waitingBadge() === 0 &&
+      !w.panelRows().some(r => /killed-session/.test(r.text())), w.panel());
+    const reloaded = build({ storage });
+    reloaded.api.runGateSync([rec], []);
+    check("deletion survives a reload", reloaded.strip().length === 0 && reloaded.badge() === "" &&
+      !reloaded.api.noticeHistory.some(e => e.gate && e.gate.rid === rec.id), reloaded.said());
+    // Transient absence and reappearance must not erase the deletion.
+    reloaded.api.runGateSync([], []);
+    reloaded.api.runGateSync([rec, { ...rec, id: "ask2-new" }], []);
+    check("only the deleted request is excluded", reloaded.strip().length === 1 &&
+      reloaded.badge() === "1", [reloaded.said(), reloaded.badge()]);
+    reloaded.api.noticePanelToggle(true);
+    const row = reloaded.panelRows().find(r => /killed-session/.test(r.text()));
+    const del = row && reloaded.press(row, "Delete");
+    check("the panel offers Delete for a waiting notification", !!del, reloaded.panel());
+    if (del) del.click();
+    check("panel Delete removes the request without a response", reloaded.waitingBadge() === 0 &&
+      reloaded.badge() === "" && reloaded.apiBodies.length === 0 && !reloaded.loc.hash,
+      [reloaded.panel(), reloaded.apiBodies, reloaded.loc.hash]);
+  }
+  {
     // an ask whose reframe needs text: the others are offered, reframe is not
     const w = build();
     const p = (name, extra) => ({ label: name, path: "/api/cflow2/approve",
@@ -1618,6 +1660,21 @@ function gotoRec(rec) {
     check("Mark all read in one tab reads every row in the other",
           b.api.noticeHistory.every((e) => e.read === true), b.api.noticeHistory);
     check("opening the panel put the other tab's cards away too", b.strip().length === 0, b.said());
+
+    // A deleted gate notification disappears from both tabs and stays gone.
+    [a, b] = tabs();
+    for (const w of [a, b]) { w.gate.goto = [gotoRec()]; await w.api.refreshGotoGate(); }
+    a.nodes.notices.querySelector(".notice-close").click();
+    await hub.flush();
+    check("Delete propagates to the other tab's card, history and count",
+      b.strip().length === 0 && b.badge() === "" &&
+      !b.api.noticeHistory.some(e => e.gate && e.gate.rid === "g1"),
+      [b.said(), b.badge(), b.api.noticeHistory]);
+    await b.api.refreshGotoGate();
+    check("a deleted notification stays absent on the other tab's next poll",
+      b.strip().length === 0 && b.badge() === "", b.said());
+    check("neither tab answered a deleted gate", !a.apiBodies.length && !b.apiBodies.length,
+      [a.apiBodies, b.apiBodies]);
 
     // A gate card hidden in one tab, then shown again.
     [a, b] = tabs();
