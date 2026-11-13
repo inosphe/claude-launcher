@@ -10,10 +10,14 @@
    at 390×844 unless said otherwise:
    1. the restart card (long reason, +5 min, Hide, Remind) opens folded to two
       rows: only the title and the actions row are drawn, the title is one
-      line, the actions row shows Approve and Reject and the toggle on one
-      line, and the card is no taller than two rows;
-   2. the toggle opens it: the reason, +5 min, Hide, the three waits and the
-      age line are all drawn; a second press folds it back to two rows;
+      line, the actions row shows Approve, "+ profiling" and Reject and the
+      toggle on one line, and the card is no taller than two rows. The
+      profiled approval draws the short "+ profiling" only here — folded on
+      the phone — and keeps "Approve, with profiling" as its name
+      (claunch-8czp7.11); at 390, 375 and 360 the row does not overflow and
+      the toggle covers no answer;
+   2. the toggle opens it: the reason, +5 min, Hide, the three waits, the
+      whole "Approve, with profiling" label and the age line are all drawn; a second press folds it back to two rows;
    3. a card with many answers and a long title stays two rows: the answers
       do not wrap (they scroll sideways), the title is cut with an ellipsis,
       and the toggle stays inside the card;
@@ -22,7 +26,8 @@
       the toggle;
    6. at 1440px nothing of this applies: the long card keeps the five-line
       preview fold of claunch-qf41a.1, the short card is not folded, and a
-      title-only notice with a long title is not folded;
+      title-only notice with a long title is not folded; the collapsed
+      restart card keeps the whole profiled-approval label;
    7. a title-only notice (no sub, no actions row) whose title does not fit
       one line folds to the title on one line and the toggle — two rows; the
       toggle shows the whole title and the age line (claunch-8czp7.8: it was
@@ -128,6 +133,17 @@ const SHORT_ASK = {
       const lineH = title ? parseFloat(getComputedStyle(title).lineHeight)
         || parseFloat(getComputedStyle(title).fontSize) * 1.3 : 0;
       const visibleButtons = actions ? [...actions.querySelectorAll("button")].filter(shown) : [];
+      // The label a press draws: a press whose face is the stylesheet's
+      // shorter one (the profiled approval on a folded phone card,
+      // claunch-8czp7.11) draws its ::after text, and every other press
+      // draws its own text.
+      const drawn = (b) => {
+        const after = getComputedStyle(b, "::after").content;
+        return /^".*"$/.test(after) ? after.slice(1, -1) : b.textContent.trim();
+      };
+      const presses = visibleButtons.filter(b => !b.classList.contains("notice-fold-toggle"));
+      const aRect = actions && shown(actions) ? actions.getBoundingClientRect() : null;
+      const pRects = presses.map(b => b.getBoundingClientRect());
       const tops = new Set(visibleButtons.map(b => Math.round(b.getBoundingClientRect().top)));
       const tRect = toggle && shown(toggle) ? toggle.getBoundingClientRect() : null;
       // The strip's own clamp (style.css, the fold-two-row block): a folded
@@ -146,8 +162,15 @@ const SHORT_ASK = {
         actionsH: actions && shown(actions) ? actions.getBoundingClientRect().height : 0,
         buttonH: visibleButtons.length ? Math.max(...visibleButtons.map(b => b.getBoundingClientRect().height)) : 0,
         buttonRows: tops.size,
-        presses: visibleButtons.filter(b => !b.classList.contains("notice-fold-toggle"))
-          .map(b => b.textContent.trim()),
+        presses: presses.map(drawn),
+        pressNames: presses.map(b => b.getAttribute("aria-label") || b.textContent.trim()),
+        // Whether the row fits: what it would scroll sideways by, any press
+        // cut by the row's right edge, and any press the sticky toggle sits
+        // on (claunch-8czp7.11: at 375 and 360 it covered Reject).
+        rowOverflow: aRect ? actions.scrollWidth - actions.clientWidth : 0,
+        pressesInside: aRect ? pRects.every(r => r.right <= aRect.right + 0.5) : false,
+        toggleCovers: tRect ? pRects.filter(r => r.right > tRect.left + 0.5
+          && r.left < tRect.right - 0.5).length : 0,
         toggle: tRect ? toggle.textContent.trim() : null,
         toggleInside: tRect ? tRect.left >= box.left - 1 && tRect.right <= box.right + 1 : false,
         text: node.innerText,
@@ -190,8 +213,13 @@ const SHORT_ASK = {
     // The answers only: the profiling approval is an answer too (claunch-1owdq
     // added it to this card after this harness was written, and the ordinary
     // and profiled approvals both draw). Hide, the waits and Remind do not.
-    assert.deepEqual(m.presses, ["Approve", "Approve, with profiling", "Reject"],
+    // On the phone the folded profiled approval draws "+ profiling"
+    // (claunch-8czp7.11, th-b54b81) so the three answers and the toggle fit
+    // one row; its name stays the whole sentence.
+    assert.deepEqual(m.presses, ["Approve", "+ profiling", "Reject"],
       `restart folded: the answers only (${m.presses})`);
+    assert.deepEqual(m.pressNames, ["Approve", "Approve, with profiling", "Reject"],
+      `restart folded: the presses keep their names (${m.pressNames})`);
     assert.equal(m.toggle, "▸ more", "restart folded: the toggle is on the row");
     assert.ok(m.toggleInside, "restart folded: the toggle is inside the card");
     assert.ok(m.foldShown, "restart folded: the reason is previewed, not put away");
@@ -202,13 +230,32 @@ const SHORT_ASK = {
     assert.ok(m.height <= collapsedMax(m), `restart folded: two rows and the preview (${m.height} <= ${collapsedMax(m)})`);
     assert.ok(!m.whenShown, "restart folded: the age line is put away");
 
+    // 1a. the folded row fits the phone widths (claunch-8czp7.11): the three
+    //     answers and the toggle on one row, nothing scrolled out of the row,
+    //     and the toggle on none of the answers.
+    for (const width of [390, 375, 360]) {
+      await page.setViewportSize({ width, height: 844 });
+      await settle();
+      const f = await measure(R);
+      assert.match(f.classes, /\bfolded\b/, `restart at ${width}: folded`);
+      assert.deepEqual(f.presses, ["Approve", "+ profiling", "Reject"],
+        `restart at ${width}: the three answers are drawn (${f.presses})`);
+      assert.equal(f.buttonRows, 1, `restart at ${width}: the presses are one row`);
+      assert.ok(f.rowOverflow <= 0, `restart at ${width}: the row does not overflow (${f.rowOverflow}px)`);
+      assert.ok(f.pressesInside, `restart at ${width}: every answer is inside the row`);
+      assert.equal(f.toggleCovers, 0, `restart at ${width}: the toggle covers no answer`);
+      assert.ok(f.toggleInside, `restart at ${width}: the toggle is inside the card`);
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+    await settle();
+
     // 2. the toggle opens the card and folds it back.
     await clickToggle(R);
     m = await measure(R);
     assert.ok(!/\bfolded\b/.test(m.classes), "restart open: not folded");
     assert.ok(m.text.includes("reason: apply the new build"), "restart open: the reason is drawn");
     assert.ok(m.text.includes("auto-approves in"), "restart open: the session line is drawn");
-    for (const label of ["Approve", "+5 min", "Reject", "Hide", "1h", "6h", "24h"]) {
+    for (const label of ["Approve", "Approve, with profiling", "+5 min", "Reject", "Hide", "1h", "6h", "24h"]) {
       assert.ok(m.presses.includes(label), `restart open: ${label} is drawn (${m.presses})`);
     }
     assert.ok(m.whenShown, "restart open: the age line is drawn");
@@ -368,6 +415,18 @@ const SHORT_ASK = {
     m = await measure(G);
     assert.match(m.classes, /\bfolded\b/, `desktop: a short card opens collapsed too (${m.classes})`);
     assert.ok(m.height <= collapsedMax(m), `desktop collapsed: two rows and the preview (${m.height})`);
+    // The short face is the phone's: the desktop's collapsed restart card
+    // keeps the whole label (claunch-8czp7.11).
+    await page.evaluate(() => applyRunGate([], []));
+    await page.evaluate(() => refreshRestartGate());
+    restartOn = true;
+    await page.evaluate(() => refreshRestartGate());
+    await page.waitForSelector(R);
+    await settle();
+    m = await measure(R);
+    assert.match(m.classes, /\bfolded\b/, `desktop: the restart card opens collapsed (${m.classes})`);
+    assert.deepEqual(m.presses, ["Approve", "Approve, with profiling", "Reject"],
+      `desktop collapsed: the profiled approval keeps its label (${m.presses})`);
 
     assert.deepEqual(errors, [], "no page errors");
     console.log("noticephonefold_browser: ok");

@@ -71880,6 +71880,12 @@ async function refreshRestartGate() {
       "minutes (Linux only; the capture is written under " +
       "~/.claude-launcher/daemon/profiles) — everything Approve does, " +
       "plus a stack capture of the boot";
+    // Its name is the whole sentence on every width. A folded phone card
+    // draws the shorter "+ profiling" in its place (style.css, the
+    // fold-two-row block; claunch-8czp7.11) so the three answers and the
+    // fold toggle fit one row; the text node stays the full label, so the
+    // name below and every reader of textContent see the same words.
+    approveProfile.ariaLabel = "Approve, with profiling";
     // The two answers to a stale refusal (claunch-xnnct.3), shown only then.
     const replaceHost = el("button", "wf-btn approve gate-stale-full hidden",
       "Restart with PTY host");
