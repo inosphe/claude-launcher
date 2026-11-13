@@ -925,7 +925,14 @@ class SessionManager:
             self.events.record(session, "hold", "유휴 세션 hold: 프로세스 종료",
                                exit_code=session.exit_code,
                                **_known(ended_by=getattr(session, "ended_by", None)))
-            self.persist()
+            # Coalesced (claunch-4p0st.2): an idle sweep holds sessions in a
+            # batch and their exits arrive together, each one a full registry
+            # rebuild on the loop when written at once (a 42-session pass
+            # stalled the loop 12.9s). What a crash inside the window leaves
+            # is a held record read as running, which the next boot
+            # relaunches -- an idle session resumable by construction
+            # (hold() refuses any other), so nothing is lost.
+            self.persist_soon()
             return
         if self._failed_on_its_own(session):
             # Nobody asked for this ending (claunch-0j6gb.1): the program
@@ -2215,7 +2222,10 @@ class SessionManager:
         session.hold(force=force)
         self.events.record(session, "hold", "세션 hold 요청", force=force,
                            reason=reason, **_known(by=by))
-        self.persist()
+        # One write per sweep pass, not per held session (claunch-4p0st.2):
+        # see the held branch of _session_exited for what a crash meanwhile
+        # leaves behind.
+        self.persist_soon()
         return session
 
     def unhold(self, name: str, *, by: Optional[dict] = None) -> bool:

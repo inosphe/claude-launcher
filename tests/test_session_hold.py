@@ -994,3 +994,50 @@ def test_a_person_s_message_joining_a_notice_s_wake_keeps_the_session(
         assert "sleepy" not in mgr._wake_message_people
 
     asyncio.run(run())
+
+
+def test_a_sweep_pass_writes_the_registry_once(home, tmp_path, monkeypatch):
+    """claunch-4p0st.2: an idle sweep holds its sessions in one pass and
+    their exits arrive together. Each hold and each exit used to persist at
+    once -- a full registry rebuild on the loop apiece, 12.9s for a
+    42-session pass on the live daemon. They now share one coalesced write,
+    and that write files every record held and not running."""
+    from claude_launcher.daemon import db
+    from claude_launcher.daemon.manager import SessionManager
+
+    _register_py_harness()
+    monkeypatch.setattr(SessionManager, "PERSIST_COALESCE_SECONDS", 1.0)
+    writes = []
+    real = SessionManager.persist
+    monkeypatch.setattr(SessionManager, "persist",
+                        lambda self: writes.append(1) or real(self))
+
+    async def run():
+        mgr = _manager()
+        names = ("h0", "h1", "h2")
+        for name in names:
+            s = mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+            await _wait_screen(s, "READY")
+        mgr.resumable = lambda s: True
+        mgr.list = lambda: [mgr.get(n) for n in names]
+        for name in names:
+            mgr.get(name).quiet_for = lambda now=None: 7200.0
+            mgr.get(name).status = lambda: STATUS_IDLE
+        writes.clear()
+
+        assert sorted(hold_mod.sweep(mgr, 3600.0)) == list(names)
+        for name in names:
+            await mgr.get(name).wait_for("exited", timeout=10.0, threshold=0.5)
+        assert writes == [], "a hold or a held exit persisted at once"
+        for _ in range(100):
+            if writes:
+                break
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)
+        assert writes == [1]
+        entries = {e["def"]["name"]: e for e in db.open_default().load_all()}
+        for name in names:
+            assert entries[name]["held_at"]
+            assert not entries[name]["was_running"]
+
+    asyncio.run(run())
