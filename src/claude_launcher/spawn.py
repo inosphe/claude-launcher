@@ -509,8 +509,9 @@ def check(
             child[key] = str(value)
 
     # ``:HARNESS`` keeps the parent's profile and changes only the harness
-    # (claunch-gqgcz): a caller that knows which program it wants -- a
-    # workflow's reviewer_harness -- need not know which profile it runs on.
+    # (claunch-gqgcz): a caller that knows which program it wants need not
+    # know which profile it runs on. (improv-worker-v2's reviewer_harness input
+    # used it; its reviewer_route now always names a profile, claunch-cvife.1.)
     # It rode the allow_profile gate above like any other selector.
     requested = str(request.get("profile") or "").strip()
     if requested.startswith(":"):
