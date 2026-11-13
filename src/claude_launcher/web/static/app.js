@@ -68685,12 +68685,9 @@ function placeNoticeStrip() {
     if (hb.height > 0) shift = Math.round(hb.height + 6);
   }
   host.style.setProperty("--notices-shift", `${shift}px`);
-  // A window that shrank can leave a dragged strip outside it: the saved
-  // offset is re-clamped against the current viewport here, with the same
-  // code the drag itself ends through. Skipped while the strip is on the
-  // measured corner — that is the common path, and it would only measure
-  // two boxes to conclude the offset is 0,0.
-  if (typeof noticeDragOff !== "undefined" && (noticeDragOff.x || noticeDragOff.y)
+  // Recheck even at offset 0: the measured corner itself can leave the
+  // header outside a short viewport after the page's bars wrap or resize.
+  if (typeof noticeDragOff !== "undefined"
       && typeof noticeDragSettle === "function") noticeDragSettle(false);
 }
 
@@ -68751,39 +68748,35 @@ function noticeDragLoad() {
 let noticeDragOff = noticeDragLoad();   // the offset currently painted
 let noticeDragNow = null;               // non-null only mid-drag
 
-/* Keeps the whole stack in the window: the offset may not carry the
-   header's top or the strip's bottom past the viewport edges, and the
-   left/right edges are held the same way. Measured from the base box (the
+/* Keeps the header in the window independently of the cards' height.
+   Content can extend below the viewport without moving the header.
+   Measured from the base box (the
    placed corner without the current offset), so a gesture that started
    from a saved position keeps working against the true geometry. */
 function noticeDragClamp(x, y) {
   const host = $("notices");
   const head = $("notice-head");
   if (!host || typeof host.getBoundingClientRect !== "function") return { x, y };
-  // An empty strip has not been placed yet: its corner comes from the
+  const hasHead = head && typeof head.getBoundingClientRect === "function"
+    && !head.classList.contains("hidden")
+    && (typeof head.getClientRects !== "function" || head.getClientRects().length > 0);
+  // An empty strip without a visible header has not been placed yet:
+  // its corner comes from the
   // measurement that runs when the first card arrives, and until then its
   // box sits at the page's left edge. Clamping a saved offset against that
   // box truncated a revisit's position to that edge (measured: a saved
   // x=-140 came back as -6 whenever the page reopened with no cards). The
   // offsets are clamped again, against the placed corner, as soon as a card
   // puts the strip where it belongs.
-  if (typeof host.children !== "object" || !host.children || host.children.length === 0) {
+  if (!hasHead && (typeof host.children !== "object" || !host.children || host.children.length === 0)) {
     return { x, y };
   }
   const cur = noticeDragOff || { x: 0, y: 0 };
-  const box = host.getBoundingClientRect();
-  let left = box.left - cur.x;
-  let right = box.right - cur.x;
-  let top = box.top - cur.y;
-  let bottom = box.bottom - cur.y;
-  if (head && typeof head.getBoundingClientRect === "function"
-      && !head.classList.contains("hidden")) {
-    const hb = head.getBoundingClientRect();
-    left = Math.min(left, hb.left - cur.x);
-    right = Math.max(right, hb.right - cur.x);
-    top = Math.min(top, hb.top - cur.y);
-    bottom = Math.max(bottom, hb.bottom - cur.y);
-  }
+  const box = (hasHead ? head : host).getBoundingClientRect();
+  const left = box.left - cur.x;
+  const right = box.right - cur.x;
+  const top = box.top - cur.y;
+  const bottom = box.bottom - cur.y;
   const view = (typeof window !== "undefined" && window.innerWidth)
     ? { w: window.innerWidth, h: window.innerHeight }
     : { w: 0, h: 0 };
@@ -68792,7 +68785,7 @@ function noticeDragClamp(x, y) {
   const maxX = view.w ? view.w - edge - right : x;
   const minY = view.h ? edge - top : y;
   const maxY = view.h ? view.h - edge - bottom : y;
-  const fit = (v, lo, hi) => (lo > hi ? (lo + hi) / 2 : Math.min(hi, Math.max(lo, v)));
+  const fit = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   return { x: fit(x, minX, maxX), y: fit(y, minY, maxY) };
 }
 

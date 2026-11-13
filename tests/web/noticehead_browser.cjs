@@ -480,6 +480,87 @@ const ask = (id) => ({
       `a card arriving after the second press opens folded: ${JSON.stringify(f)}`);
 
 
+    // A tall card must grow down from the header without moving it
+    // (claunch-i1er8), including when a saved drag is already applied.
+    await page.evaluate(() => {
+      localStorage.removeItem("claunch.noticeDrag");
+      localStorage.setItem("claunch.noticeFoldDefault", "folded");
+    });
+    await page.reload();
+    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.evaluate(() => { window.runGateFeed = () => {}; });
+    const tallAsk = { ...ask("ask-90"), prompt: Array.from({ length: 150 },
+      (_, i) => `긴 알림 본문 ${i + 1}`).join("\n\n") };
+    await page.evaluate((rec) => applyRunGate([rec], []), tallAsk);
+    await settle();
+    await page.evaluate(() => { noticeDragApply({ x: -100, y: 60 }); placeNoticeStrip(); });
+    const foldedHead = await head();
+    await page.locator("#notices > .notice .notice-fold-toggle").click();
+    // Re-placement also happens on the next poll or a page bar resize.
+    await page.evaluate(() => placeNoticeStrip());
+    await settle();
+    let tallHead = await head();
+    assert.ok(tallHead.strip.bottom > 900, `the card extends below the viewport: ${JSON.stringify(tallHead)}`);
+    assert.deepEqual(tallHead.at, foldedHead.at,
+      `expanding long content keeps the header fixed: ${JSON.stringify({ foldedHead, tallHead })}`);
+
+    // Moving the header past each vertical edge clamps its own box,
+    // independently of the expanded body below it.
+    await page.mouse.move(tallHead.at.left + 60, tallHead.at.top + 8);
+    await page.mouse.down();
+    await page.mouse.move(tallHead.at.left + 60, -500, { steps: 4 });
+    await page.mouse.up();
+    await settle();
+    tallHead = await head();
+    assert.ok(tallHead.at.top >= 8 && tallHead.at.top <= 9,
+      `the header clamps to the top edge: ${JSON.stringify(tallHead)}`);
+    await page.mouse.move(tallHead.at.left + 60, tallHead.at.top + 8);
+    await page.mouse.down();
+    await page.mouse.move(tallHead.at.left + 60, 1400, { steps: 4 });
+    await page.mouse.up();
+    await settle();
+    tallHead = await head();
+    assert.ok(tallHead.at.bottom <= 892 && tallHead.at.bottom >= 891,
+      `the header clamps to the bottom edge: ${JSON.stringify(tallHead)}`);
+    await page.setViewportSize({ width: 600, height: 350 });
+    await settle();
+    tallHead = await head();
+    assert.ok(tallHead.at.top >= 8 && tallHead.at.bottom <= 342
+      && tallHead.at.left >= 8 && tallHead.at.right <= 592,
+    `shrinking the viewport keeps the header inside: ${JSON.stringify(tallHead)}`);
+
+    // The persisted offset was saved at the larger viewport's bottom.
+    await page.reload();
+    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.evaluate(() => { window.runGateFeed = () => {}; });
+    await page.evaluate((rec) => applyRunGate([rec], []), tallAsk);
+    await settle();
+    tallHead = await head();
+    assert.ok(tallHead.at.top >= 8 && tallHead.at.bottom <= 342,
+      `a restored position is clamped to the smaller viewport: ${JSON.stringify(tallHead)}`);
+
+    // Even the unshifted corner needs clamping when page bars consume the
+    // viewport, and a muted empty strip still has an operable header.
+    await page.evaluate(() => {
+      noticeDragApply({ x: 0, y: 0 });
+      const bar = document.createElement("div");
+      bar.className = "page-head";
+      bar.style.cssText = "position:fixed;top:0;left:0;width:100%;height:500px;pointer-events:none";
+      document.body.appendChild(bar);
+      placeNoticeStrip();
+    });
+    await settle();
+    tallHead = await head();
+    assert.ok(tallHead.at.top >= 8 && tallHead.at.bottom <= 342,
+      `a zero offset also clamps the measured corner: ${JSON.stringify(tallHead)}`);
+    await page.evaluate(() => { applyRunGate([], []); noticeSetMuted(true); });
+    await settle();
+    tallHead = await head();
+    assert.equal(tallHead.cards, 0);
+    assert.equal(tallHead.hidden, false);
+    assert.ok(tallHead.at.top >= 8 && tallHead.at.bottom <= 342,
+      `the muted empty header stays reachable: ${JSON.stringify(tallHead)}`);
+
     assert.deepEqual(errors, [], `no page errors: ${errors.join(" | ")}`);
     console.log("noticehead_browser: ok");
   } finally {
