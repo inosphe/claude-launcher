@@ -334,7 +334,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
     card.append(head,
       planInline(node("p", "기대 효과: ", "plan-effect"), o.effect),
       planInline(node("p", "리스크: ", "plan-risk"), o.risk));
-    if (o.rejected) card.append(node("p", "배제 이유: " + o.rejected, "plan-rejected"));
+    if (o.rejected) card.append(planInline(node("p", "배제 이유: ", "plan-rejected"), o.rejected));
     else if (!chosen && !inactive && !readOnly) card.append(button("이 안 선택", () => act(n.id, {rev: n.rev, choice: o.label}, `「${o.label}」을 선택해 세션에 전달했습니다`), null, `opt:${n.id}:${o.label}`));
     li.append(card);
     const sub = (n.children || []).filter(c => c.under === o.label);
