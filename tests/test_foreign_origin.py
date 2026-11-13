@@ -96,7 +96,7 @@ def test_a_cross_site_image_is_served(home):
 
 def test_a_cross_site_frame_load_is_served(home):
     status, _ = call("GET", headers=login(**{
-        "Sec-Fetch-Site": "same-site",
+        "Sec-Fetch-Site": "cross-site",
         "Sec-Fetch-Mode": "navigate",
         "Sec-Fetch-Dest": "iframe",
     }))
@@ -193,6 +193,24 @@ def test_a_cross_site_fetch_is_refused(home):
         "Sec-Fetch-Dest": "empty",
     }))
     assert status == 403
+
+
+def test_a_cross_site_cors_read_of_a_document_is_refused(home):
+    """A shown destination is not enough: ``mode: cors`` reads the response.
+
+    ``Sec-Fetch-Dest: document`` is in ``_SHOWN_DESTS``, so this request is
+    let through unless ``_shown_not_fetched`` also refuses
+    ``Sec-Fetch-Mode: cors``. The gate exists to stop what the initiating page
+    can read, and a CORS request hands it the body; without that line this
+    request is a 200 (claunch-17ewk.1).
+    """
+    status, body = call("GET", headers=login(**{
+        "Sec-Fetch-Site": "cross-site",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "document",
+    }))
+    assert status == 403
+    assert "cross-origin request refused" in body
 
 
 def test_a_cross_site_script_subresource_is_refused(home):
