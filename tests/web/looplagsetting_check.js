@@ -65,7 +65,7 @@ function build(answers) {
     return { ok: next.status === 200, status: next.status, json: async () => next.body };
   };
   const code = slice("/* Event loop stall log (claunch-1o4bz.4)",
-                     "/* Delegated child session (claunch-yl0to)");
+                     "/* Browser login lifetime (claunch-vagw7)");  // the delegate card was removed in claunch-cvife.1
   const w = new Function(
     "el", "document", "api", "renderWorkspaces", "wsOpen",
     code + "\nreturn { loopLagSetting, loopLagSettingCard, refreshLoopLagSetting, saveLoopLagSetting };")(

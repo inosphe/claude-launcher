@@ -51,7 +51,7 @@ function build(answers) {
     return { ok: next.status === 200, status: next.status, json: async () => next.body };
   };
   const code = slice("/* Test output directory (claunch-pyv3d.1)",
-                     "/* Delegated child session (claunch-yl0to)");
+                     "/* Browser login lifetime (claunch-vagw7)");  // the delegate card was removed in claunch-cvife.1
   const w = new Function(
     "el", "document", "api", "renderWorkspaces", "wsOpen",
     code + "\nreturn { testOutputDir, testOutputDirCard, refreshTestOutputDir };")(
