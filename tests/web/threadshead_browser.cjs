@@ -3,7 +3,7 @@
    stylesheet; only the daemon is a fixture.
 
    What happened without this rule: `.th-convo-title` breaks anywhere
-   (`overflow-wrap: anywhere`, `min-width: 0`) while the four action buttons
+   (`overflow-wrap: anywhere`, `min-width: 0`) while the five action buttons
    are `white-space: nowrap` items whose minimum size is their whole label.
    In one unwrappable row the title was therefore the only item left to shrink,
    and once the pane's right half was narrower than the meta and the buttons
@@ -14,7 +14,7 @@
      1. the title keeps a readable box (it is not a sliver: width >= 100px and
         its height stays a few lines, not the head's whole height);
      2. nothing in the head is laid out past the pane's right edge;
-     3. the four actions are one group (`.th-convo-acts`), right-aligned at
+     3. the five actions are one group (`.th-convo-acts`), right-aligned at
         the head's right end, so they read as the head's top-right controls
         whether they share the title's row or take their own;
      4. at a wide width they stay on the title's row (the group does not
@@ -115,8 +115,8 @@ async function measure(page, width) {
 
     // Wide: the actions stay beside the title, on its row.
     const wide = await measure(page, 1200);
-    assert.equal(wide.buttonCount, 4, "the head carries its four actions");
-    assert.ok(wide.acts, "the four actions are one group");
+    assert.equal(wide.buttonCount, 5, "the head carries its five actions");
+    assert.ok(wide.acts, "the five actions are one group");
     assert.ok(wide.title.width >= 300, `the title keeps its room: ${wide.title.width}px`);
     assert.equal(wide.buttonRows, 1, "with room, the actions stay on one row");
     assert.ok(Math.abs(wide.acts.top - wide.title.top) < 20,
@@ -135,7 +135,7 @@ async function measure(page, width) {
         `at ${width}px the action group ends inside the pane`);
       assert.ok(Math.abs(m.acts.right - m.pane.right) <= 2,
         `at ${width}px the action group is right-aligned: ${m.acts.right} vs ${m.pane.right}`);
-      assert.equal(m.buttonCount, 4, `at ${width}px all four actions are still there`);
+      assert.equal(m.buttonCount, 5, `at ${width}px all five actions are still there`);
       assert.ok(m.head.height <= 220, `at ${width}px the head is not a column: ${m.head.height}px`);
     }
 

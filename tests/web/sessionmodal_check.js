@@ -400,6 +400,22 @@ function apiAnswer(url) {
 
 /* ---- the borrow: open, and the round trip ----------------------------- */
 async function main() {
+  const guestCalls = [];
+  const openGuest = new Function("openSessionModal",
+    `${slice("openThreadChildGuest")}; return openThreadChildGuest;`)(
+      async (opts) => guestCalls.push(opts));
+  await openGuest({id: "th-review", session: "owner"});
+  check("thread child uses the owner and server hook", guestCalls[0], {
+    tab: "spawn", parent: "owner",
+    seed: { role: "", subroles: [], handle: "", workflow: "", task: "리뷰 업무 실행" },
+    onCreated: { thread_guest: "th-review" },
+  });
+  const guestPayload = new Function(
+    `${slice("sessionFormConfig")}; ${slice("sessionFormPayload")}; return sessionFormPayload;`)();
+  check("creation hook survives spawn payload filtering",
+    guestPayload("spawn", {on_created: {thread_guest: "th-review"}}),
+    {on_created: {thread_guest: "th-review"}});
+
   await ctx.page();
   check("New session remains on the page without a modal",
         [ctx.modal(), ids["modal-overlay"].classes.has("hidden"),

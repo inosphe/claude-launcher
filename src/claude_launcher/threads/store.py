@@ -648,26 +648,43 @@ class ThreadStore:
             row = self._row(db, tid)
             return {"thread": self._view(db, row)}
 
-    def invite(self, actor: str, tid: str, guest) -> dict:
-        """Make session ``guest`` a guest of thread ``tid``: the user or the
-        owner may. ``added`` is false when it already was one."""
-        guest = str(guest or "").strip()
+    def _check_invite(self, db, row, actor: str, guest: str) -> bool:
+        tid = row["id"]
         if not guest:
             raise ThreadError("guest is required: the session to invite")
         if guest.startswith(OPERATOR_PREFIX):
             raise ThreadError("an operator cannot be a thread's guest")
+        if str(row["session"]).startswith(OPERATOR_PREFIX):
+            raise ThreadError(f"thread {tid} is an operator's conversation; it takes no guests")
+        self._may(row, actor)
+        if guest == row["session"]:
+            raise ThreadError(f"{guest} owns thread {tid}; it cannot be its guest")
+        added = self._guest_row(db, tid, guest) is None
+        if added:
+            n = db.execute("SELECT COUNT(*) FROM guests WHERE thread = ?", (tid,)).fetchone()[0]
+            if n >= MAX_GUESTS:
+                raise Conflict(f"thread {tid} already has {n} guests; remove one first")
+        return added
+
+    def check_invite(self, actor: str, tid: str, guest: str) -> dict:
+        """Validate a future guest before creating its session; write nothing.
+
+        invite rechecks this in its write transaction, since the guest cap or
+        the thread may change while a session is being launched.
+        """
+        with self._connect() as db:
+            row = self._row(db, tid)
+            self._check_invite(db, row, actor, guest)
+            return self._view(db, row)
+
+    def invite(self, actor: str, tid: str, guest) -> dict:
+        """Make session ``guest`` a guest of thread ``tid``: the user or the
+        owner may. ``added`` is false when it already was one."""
+        guest = str(guest or "").strip()
         with self._write() as db:
             row = self._row(db, tid)
-            if str(row["session"]).startswith(OPERATOR_PREFIX):
-                raise ThreadError(f"thread {tid} is an operator's conversation; it takes no guests")
-            self._may(row, actor)
-            if guest == row["session"]:
-                raise ThreadError(f"{guest} owns thread {tid}; it cannot be its guest")
-            added = self._guest_row(db, tid, guest) is None
+            added = self._check_invite(db, row, actor, guest)
             if added:
-                n = db.execute("SELECT COUNT(*) FROM guests WHERE thread = ?", (tid,)).fetchone()[0]
-                if n >= MAX_GUESTS:
-                    raise Conflict(f"thread {tid} already has {n} guests; remove one first")
                 db.execute("INSERT INTO guests (thread, session, invited_by, invited_at) VALUES (?,?,?,?)",
                            (tid, guest, _author(actor) if actor == USER else actor, _now()))
             return {"thread": self._view(db, row), "guest": guest, "added": added}

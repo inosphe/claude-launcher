@@ -12995,6 +12995,8 @@ async def _create_session(request: web.Request, body: dict) -> Tuple[int, dict]:
     # below while beads creates that record, but must not enter the temporary
     # session-definition copy (or a future SessionDef field could retain the
     # specification in the daemon's restart record).
+    # Creation hooks are consumed once; respawn never repeats them.
+    definition.pop("on_created", None)
     definition.pop("issue_text", None)
     # The context items go to their own files (daemon/opening_contexts.py);
     # the definition is the restart record and does not carry their text.
@@ -13193,6 +13195,7 @@ async def _onboard_and_launch(
         # is a refused request, not a session that comes up with a thread
         # missing the person it was meant to talk to.
         initial_thread = _initial_thread(body, name, manager)
+        created_hook = await asyncio.to_thread(_checked_on_created, request, body, name)
         # The operator's explicit "no workflow" on a session they create
         # (claunch-val3l.1): the CLI's --no-workflow, the form's cleared
         # role default. Taken out before preflight, which reads '-' as a
@@ -13454,6 +13457,17 @@ async def _onboard_and_launch(
         opening = score_goal.prompt(session.sdef) + (
             "\n\n" + opening if opening else ""
         )
+    if created_hook is not None:
+        from . import threads_api
+        tid, actor, target_thread = created_hook
+        guest_block = threads_api.guest_invited_text(target_thread, actor)
+        # Instructions belong in the first prompt, before the review task
+        # can run. Registration itself is only attempted after launch.
+        guest_block = guest_block.replace("You are invited", "You are to be invited", 1)
+        guest_block += (" The daemon registers this invitation after launch; wait for its "
+                        "invitation notice before using this thread. If registration fails, "
+                        "the creation result reports it; do not perform review work elsewhere.")
+        opening = (opening + "\n\n" if opening else "") + guest_block
     contexts = opening_contexts.store(name, context_items)
     if contexts:
         # After the task they belong to and ahead of uploaded files: each item
@@ -13507,6 +13521,17 @@ async def _onboard_and_launch(
         manager.discard(name)
         await onboard.unwind(report, name=name, cwd=cwd, mesh_mgr=_mesh_mgr(request))
         raise
+    if created_hook is not None:
+        # The session now exists. A failed hook must not turn a successful
+        # launch into an HTTP error that invites a duplicate-session retry.
+        tid, actor, _ = created_hook
+        try:
+            invited = await request.app["thread_invite"](actor, tid, name)
+            report["on_created"] = {"thread_guest": tid, "ok": True,
+                                    "added": invited["added"]}
+        except Exception as exc:
+            log.exception("session %s created, but thread guest hook failed", name)
+            report["on_created"] = {"thread_guest": tid, "ok": False, "error": str(exc)}
     if images:
         report["opening_images"] = [str(img.path) for img in images]
         step, text = _opening_image_step(session, images, opening)
@@ -17033,6 +17058,30 @@ def _opening_contexts(body: dict) -> List["opening_contexts.Item"]:
 #: The keys a create or spawn request carries for the thread the new session
 #: starts in (claunch-m21yg). All three empty is the ordinary case: no thread.
 INITIAL_THREAD_KEYS = ("thread_title", "thread_text", "thread_guests")
+
+
+def _checked_on_created(request, body: dict, name: str):
+    """A declarative creation hook, never executable code or a browser callback.
+
+    Kept in the spawn request's spec across approval and daemon restore;
+    consumed only by the common create/spawn path, never by session respawn.
+    """
+    from ..threads import store as thread_store
+
+    hook = body.get("on_created")
+    if hook is None:
+        return None
+    if (not isinstance(hook, dict) or set(hook) != {"thread_guest"}
+            or not isinstance(hook["thread_guest"], str) or not hook["thread_guest"].strip()):
+        raise onboard.OnboardError("'on_created' must be {thread_guest: <thread id>}")
+    tid = hook["thread_guest"].strip()
+    by = getattr(request, "gate_actor", None) or actors.from_request(request)
+    actor = thread_store.USER if by.get("kind") == actors.USER else by.get("name") or ""
+    try:
+        thread = request.app["threads"].check_invite(actor, tid, name)
+    except thread_store.ThreadError as exc:
+        raise onboard.OnboardError(str(exc)) from None
+    return tid, actor, thread
 
 
 def _initial_thread(body: dict, name: str, manager) -> Optional[dict]:

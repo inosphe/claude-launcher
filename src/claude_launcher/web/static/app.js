@@ -20155,6 +20155,12 @@ $("new-session").addEventListener("submit", async (e) => {
     // user again and a mesh leader sees why it runs none (claunch-val3l.1).
     body.workflow = "-";
   }
+  if (sessionModal && sessionModal.onCreated) {
+    body.on_created = sessionModal.onCreated;
+    // The empty picker is an explicit refusal for this guest, including
+    // while the parent's workflow-pair report is still loading.
+    if (!f.workflow.value) body.workflow = "-";
+  }
   if (f.task.value.trim()) body.task = f.task.value.trim();
   // The context items beside the task (gds6-bfu7); blank rows are dropped.
   const contextItems = openingContextsPayload();
@@ -20344,6 +20350,10 @@ $("new-session").addEventListener("submit", async (e) => {
     // The spawn endpoint wraps the child (it also reports the parent and what
     // the onboarding did); the create one answers with the session itself.
     const made = info.session || info;
+    if (info.on_created && info.on_created.ok === false) {
+      notify("세션 생성 완료 · 게스트 초대 실패",
+        `${made.name}: ${info.on_created.error}`, { source: "page", kind: "warn", sticky: true });
+    }
     // A Manual answer to an agent's spawn request (claunch-iw5i8.15/.16):
     // the request learns which session the person made from it, top-level
     // or child — the tab it was created from, which need not be the scope
@@ -60635,7 +60645,7 @@ function sessionFormConfig(mode) {
         "rebase_onto", "branch_from", "role", "subroles", "borrow", "null_token", "mesh", "handle", "workflow",
         "workflow_version", "cflow_inputs",
         "context", "task", "note", "opening_images", "opening_files", "opening_contexts", "score_goal", "beads", "issue", "issue_text", "prompt_packs",
-        "thread_title", "thread_text", "thread_guests",
+        "thread_title", "thread_text", "thread_guests", "on_created",
         "daemon_prompt", "workspace_prompt", "prompter_contexts",
         "resume", "fork_session", "key_id", "auto_key_switch"] },
     spawn: { title: "Spawn child", submit: "Spawn child", sections,
@@ -60644,7 +60654,7 @@ function sessionFormConfig(mode) {
         "rebase_onto", "branch_from", "role", "subroles", "borrow", "null_token", "mesh", "handle", "workflow",
         "workflow_version", "cflow_inputs",
         "context", "task", "note", "opening_images", "opening_files", "opening_contexts", "score_goal", "beads", "issue", "issue_text", "prompt_packs",
-        "thread_title", "thread_text", "thread_guests",
+        "thread_title", "thread_text", "thread_guests", "on_created",
         "daemon_prompt", "workspace_prompt", "prompter_contexts",
         "fork", "connect", "over_limit", "auto_compact", "auto_key_switch"] },
     fork: { title: "Quick fork", submit: "Fork", sections: ["new-quick-fork"],
@@ -60789,6 +60799,9 @@ function applySessionModalSeed(f, seed, options) {
       f.mesh.value = pendingNewMesh;
       pendingNewMesh = "";
     }
+  }
+  if (seed.handle !== undefined && f.handle && !answered(f.handle)) {
+    f.handle.value = seed.handle || "";
   }
   if (seed.role !== undefined && !answered(f.role)) {
     ensureOption(f.role, seed.role);
@@ -61286,7 +61299,8 @@ async function openSessionModal(opts = {}) {
   const previousFields = Array.from(f.querySelectorAll("input[name], select[name], textarea[name]"))
     .map((control) => ({ control, value: control.value, checked: control.checked }));
   const st = { busy: false, previousView, previousFields,
-               spawnRequest: opts.spawnRequest || null };
+               spawnRequest: opts.spawnRequest || null,
+               onCreated: opts.onCreated || (opts.seed && opts.seed.on_created) || null };
   f._sessionView = createSessionFormView(tab, "dialog", {
     parent, source: opts.source, newSeed: opts.newSeed,
     seed: opts.seed || null,
@@ -61464,6 +61478,16 @@ async function openSpawnModal(parentName, opts = {}) {
   await openSessionModal({ tab: "spawn", parent: parentName,
                            seed: (opts || {}).seed || null });
 }
+
+/* The target rides the create request; the browser never follows a
+   successful spawn with a second invite request. */
+async function openThreadChildGuest(thread) {
+  if (!thread || !thread.id || !thread.session) return;
+  await openSessionModal({ tab: "spawn", parent: thread.session,
+    seed: { role: "", subroles: [], handle: "", workflow: "", task: "리뷰 업무 실행" },
+    onCreated: { thread_guest: thread.id } });
+}
+globalThis.openThreadChildGuest = openThreadChildGuest;
 
 /* "Spawn same setup": the wizard with both tabs offered. The Child session
    tab is pinned to `s`; the New session tab is the same seed plus the
@@ -72164,6 +72188,10 @@ async function spawnGatePost(rec, verb, btn, body) {
   }
   const settled = doc.request || {};
   noticeTabsGates();
+  if (settled.on_created && settled.on_created.ok === false) {
+    notify("세션 생성 완료 · 게스트 초대 실패", settled.on_created.error || "unknown error",
+      { source: "page", kind: "warn", sticky: true });
+  }
   if (settled.status === "failed") {
     notify(rec.kind === "resume" ? `resume of ${rec.target} failed` : "session create failed",
       settled.error || "unknown error", { source: "page", kind: "warn", sticky: true });
@@ -72228,6 +72256,7 @@ function spawnRequestSeed(spec, rec) {
   // last session's answer, which is what the form would otherwise carry.
   seed.name = spec.name || "";
   seed.task = spec.task || "";
+  if (spec.on_created) seed.on_created = spec.on_created;
   if (Array.isArray(spec.opening_contexts) && spec.opening_contexts.length) {
     seed.opening_contexts = spec.opening_contexts;
   }

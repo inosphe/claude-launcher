@@ -129,12 +129,14 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   const rendered = [];   // [class of the bubble, text] for each mdInto call
   const mdInto = (n, text) => { rendered.push(text); n.textContent = text; return n; };
   const winKeys = [];    // [type, listener, capture] mounted on the window
+  const childGuests = [];
   const opened = [];   // [session, thread] the fork path asked app.js to open
   const ctx = vm.createContext({
     addEventListener: (type, fn, capture) => winKeys.push([type, fn, capture]),
     // app.js's hook (app.js claunchOpenThread): refresh the rail, then route
     // to the session with its threads pane on the thread.
     claunchOpenThread: (session, tid) => { opened.push([session, tid]); return Promise.resolve(); },
+    openThreadChildGuest: (thread) => childGuests.push(thread),
     document, localStorage, console, JSON, Date, Map, Set, Error, Promise, mdInto,
     setInterval: (fn, ms) => { timers.push(fn); return timers.length; },
     clearInterval: (id) => { timers[id - 1] = null; },
@@ -535,14 +537,14 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   await settle();
   assert.ok(calls.some((c) => c[0] === "POST" && c[1] === "/api/threads/th-1/close"));
 
-  // The head's four actions are one group and its row wraps (claunch-tcofp).
+  // The head's actions are one group and its row wraps (claunch-tcofp).
   // Without the wrap the title was the only shrinkable item in the row and
   // collapsed to a one-character column (threadshead_browser.cjs measures
   // that in a real browser).
   const acts = host.querySelector(".th-convo-head .th-convo-acts");
   assert.ok(acts, "the head's actions are one group");
   assert.deepEqual([...acts.querySelectorAll(".term-btn")].map((b) => b.textContent),
-    ["닫기", "QA로 정리 요청", "게스트 초대", "재전송"]);
+    ["닫기", "QA로 정리 요청", "게스트 초대", "child guest 생성", "재전송"]);
   assert.match(css, /\.th-convo-head \{[^}]*flex-wrap: wrap/, "the head row wraps");
   assert.match(css, /\.th-convo-acts \{[^}]*margin-left: auto/, "the group sits at the right end");
 
@@ -1074,6 +1076,11 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.deepEqual(whos, ["s1", "s2 (게스트)"], "the owner and the guest under their own names");
     assert.ok(gh.querySelector(".th-guest"), "a guest bubble has its own class");
     assert.ok(gh.querySelector(".th-guest-role").textContent.includes("s1의 쓰레드"));
+    const childGuest = gh.querySelector(".th-child-guest");
+    assert.ok(childGuest && !childGuest.disabled);
+    childGuest.fire("click");
+    assert.equal(childGuests.at(-1).id, "th-g");
+    assert.equal(childGuests.at(-1).session, "s1", "spawn under the thread owner even in a guest pane");
     gh.querySelector(".th-invite").fire("click");
     const ibox = gh.querySelector(".th-invite-input");
     assert.ok(ibox, "게스트 초대 opens a box");
