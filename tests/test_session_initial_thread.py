@@ -241,3 +241,94 @@ def test_a_spawn_carries_the_fence_too(home, tmp_path, monkeypatch):
         assert f"[claunch thread {tid} \"child thread\"]" in openings["c1"]
 
     _run(body, names=("s2",))
+
+
+@pytest.mark.parametrize("mode", ["new", "child", "approved-child"])
+def test_on_created_invites_into_existing_thread_without_browser(home, tmp_path, monkeypatch, mode):
+    openings = _openings(monkeypatch)
+
+    async def body(client, mgr, app):
+        threads = _threads(app)
+        tid = threads.open(thread_store.USER, "p1", "review", "review this change")["thread"]["id"]
+        spec = {"name": "guest1", "beads": False, "task": "review",
+                "workflow": "-", "on_created": {"thread_guest": tid}}
+        if mode == "new":
+            spec.update(profile="py", cwd=str(tmp_path))
+            resp = await client.post("/api/sessions", headers=BEARER, json=spec)
+            status, doc = resp.status, await resp.json()
+        elif mode == "child":
+            resp = await client.post("/api/sessions/p1/children", headers=BEARER, json=spec)
+            status, doc = resp.status, await resp.json()
+        else:
+            # The gate stores the entire spec and creates on approval with no
+            # browser callback. The asker owns the target thread.
+            gate = app["spawn_gate"]
+            rec = gate.submit_spawn(session="p1", spec=spec, reason="thread review", scope="child")
+            assert threads.get(tid)["guests"] == []
+            settled = await gate.approve(rec["id"])
+            assert settled["status"] == "approved", settled
+            status, doc = 201, settled
+        assert status == 201, doc
+        assert doc["on_created"] == {"thread_guest": tid, "ok": True, "added": True}
+        t = threads.get(tid)
+        assert [g["session"] for g in t["guests"]] == ["guest1"]
+        assert threads.list("guest1")["guest_threads"][0]["id"] == tid
+        assert f"[claunch thread {tid}" in openings["guest1"]
+        assert "as a guest" in openings["guest1"]
+        assert not hasattr(mgr.get("guest1").sdef, "on_created")
+
+    _run(body, names=("p1",))
+
+
+@pytest.mark.parametrize("hook", [{}, "bad", {"other": "x"}, {"thread_guest": 5},
+                                  {"thread_guest": "missing"}])
+def test_wrong_creation_hook_leaves_no_session(home, tmp_path, hook):
+    async def body(client, mgr, app):
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "guest1", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "on_created": hook})
+        assert resp.status == 400, await resp.text()
+        assert "guest1" not in {s.sdef.name for s in mgr.list()}
+    _run(body)
+
+
+def test_hook_failure_reports_created_session_without_retrying_launch(home, tmp_path):
+    async def body(client, mgr, app):
+        tid = _threads(app).open(thread_store.USER, "p1", "review")["thread"]["id"]
+        async def fail(*args):
+            raise thread_store.Conflict("thread filled during launch")
+        app["thread_invite"] = fail
+        resp = await client.post("/api/sessions", headers=BEARER, json={
+            "name": "guest1", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "on_created": {"thread_guest": tid}})
+        doc = await resp.json()
+        assert resp.status == 201, doc
+        assert mgr.get("guest1")
+        assert doc["on_created"]["ok"] is False
+        assert "thread filled" in doc["on_created"]["error"]
+    _run(body, names=("p1",))
+
+
+@pytest.mark.parametrize("problem", ["forbidden", "full", "operator", "launch"])
+def test_creation_hook_refusals_and_failed_launch_never_invite(home, tmp_path, monkeypatch, problem):
+    async def body(client, mgr, app):
+        threads = _threads(app)
+        owner = "operator:one" if problem == "operator" else "p1"
+        tid = threads.open(thread_store.USER, owner, "review")["thread"]["id"]
+        if problem == "full":
+            for i in range(thread_store.MAX_GUESTS):
+                threads.invite(thread_store.USER, tid, f"existing{i}")
+        headers = dict(BEARER)
+        if problem == "forbidden":
+            headers["X-Claunch-Actor"] = "agent:someone-else"
+        if problem == "launch":
+            async def fail(*args, **kwargs):
+                raise ValueError("launch refused")
+            monkeypatch.setattr(mgr, "launch_async", fail)
+        resp = await client.post("/api/sessions", headers=headers, json={
+            "name": "guest1", "profile": "py", "cwd": str(tmp_path), "beads": False,
+            "on_created": {"thread_guest": tid}})
+        assert resp.status == (500 if problem == "launch" else 400), await resp.text()
+        assert "guest1" not in {s.sdef.name for s in mgr.list()}
+        assert "guest1" not in [g["session"] for g in threads.get(tid)["guests"]]
+    _run(body, names=("p1",))

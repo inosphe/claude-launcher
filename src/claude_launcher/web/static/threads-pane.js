@@ -1487,11 +1487,16 @@ globalThis.ThreadsPane = (() => {
     again.title = "마지막 사용자 메시지를 세션에 다시 전달합니다 — daemon에 도착했으나 하네스에 전달되지 못해 유실된 경우에 쓰세요.";
     again.disabled = !lastUserMsg || inflight.has(`resend:${t.id}:${lastUserMsg.seq}`);
     again.addEventListener("click", () => lastUserMsg && resendMessage(t.id, lastUserMsg.seq));
-    // The four actions are one group (claunch-tcofp): the head wraps as a
+    // The actions are one group (claunch-tcofp): the head wraps as a
     // whole at a narrow width, and a group wraps and right-aligns as a unit
     // instead of each button finding its own line.
     const acts = node("div", "th-convo-acts");
-    acts.append(toggle, askQa, inv, again);
+    const child = node("button", "term-btn th-child-guest", "child guest 생성");
+    child.type = "button";
+    child.title = "Spawn child 폼에서 자식을 생성하고 이 쓰레드에 게스트로 초대합니다.";
+    child.disabled = typeof globalThis.openThreadChildGuest !== "function";
+    child.addEventListener("click", () => globalThis.openThreadChildGuest(t));
+    acts.append(toggle, askQa, inv, child, again);
     head.append(acts);
 
     let guests = null;

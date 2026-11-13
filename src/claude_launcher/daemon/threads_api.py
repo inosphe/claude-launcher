@@ -1286,6 +1286,19 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
         return web.json_response(res)
 
+    async def invite_guest(actor: str, tid: str, guest: str) -> dict:
+        """Shared by the HTTP invite and session creation's on_created hook."""
+        res = await asyncio.to_thread(threads.invite, actor, tid, guest)
+        t = res["thread"]
+        await asyncio.to_thread(link, [t], t["session"])
+        if res["added"]:
+            tell(res, guest, guest_invited_text(t, actor))
+            if actor == thread_store.USER:
+                res["owner_delivered"] = deliver(t["session"], owner_invited_text(t, guest))
+        return res
+
+    app["thread_invite"] = invite_guest
+
     async def h_invite(request):
         body = await body_of(request)
         actor = actor_of(body)
@@ -1296,15 +1309,10 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         guest = str(body.get("guest") or "").strip()
         if guest and not known(guest):
             return web.json_response({"error": f"no session {guest!r} on this daemon"}, status=404)
-        res, err = await call(threads.invite, actor, tid, guest)
-        if err:
-            return err
-        t = res["thread"]
-        await asyncio.to_thread(link, [t], t["session"])
-        if res["added"]:
-            tell(res, guest, guest_invited_text(t, actor))
-            if actor == thread_store.USER:
-                res["owner_delivered"] = deliver(t["session"], owner_invited_text(t, guest))
+        try:
+            res = await invite_guest(actor, tid, guest)
+        except thread_store.ThreadError as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
         return web.json_response(res)
 
     async def h_uninvite(request):

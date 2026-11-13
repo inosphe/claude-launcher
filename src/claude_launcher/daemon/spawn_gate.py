@@ -396,6 +396,9 @@ def outcome_message(record: dict) -> str:
         body = f"approved, but the create failed: {record.get('error') or 'unknown error'}"
     else:
         body = f"{status}"
+    hook = record.get("on_created") or {}
+    if hook.get("ok") is False:
+        body += f" Thread guest invitation failed: {hook.get('error') or 'unknown error'}."
     return f"{head} {body}"
 
 
@@ -730,6 +733,8 @@ class SpawnGate:
         if 200 <= status < 300 and payload.get("name"):
             self._mark(row, APPROVED, decided_by)
             row["created"] = payload["name"]
+            if "on_created" in payload:
+                row["on_created"] = payload["on_created"]
         else:
             self._mark(row, FAILED, decided_by)
             row["error"] = str(payload.get("error") or f"HTTP {status}")
