@@ -12,9 +12,9 @@
                 the range, and the body has nothing to scroll sideways;
      kept    -- a press writes the number into the session's layout, the way
                 the box is remembered, and a second pane keeps its own;
-     docked  -- a pane back in the column has the column's density again (the
-                scale is a property of the window), and the control is not
-                drawn there;
+     docked  -- a pane back in the column keeps the panel's own density
+                (claunch-arhf5.4: the scale belongs to the panel, not to the
+                window) and the control stays drawn there;
      switch  -- the conversation pane's tabs rename its window in place, and
                 the scale moves to the kind it became, so the next load mounts
                 it at the same density;
@@ -200,7 +200,7 @@ const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
     assert.equal(scalesOf(two.stored).plan, 0.6, "the plan pane's scale was not written down");
     assert.equal(scalesOf(two.stored).run, 1.6, "the plan pane's presses changed the run pane's scale");
 
-    // ---- docked: the column's density, and no control to change it ----
+    // ---- docked: the same panel, the same density (claunch-arhf5.4) ----
     const docked = await page.evaluate(() => {
       const win = document.getElementById("win-run");
       const frame = SplitFrame.of(win);
@@ -215,11 +215,10 @@ const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
         scale: frame.scale(),
       };
     });
-    assert.ok(docked.zoom === "" || docked.zoom === "1" || docked.zoom === "normal",
-              `a docked pane is still laid out at ${docked.zoom}`);
-    assert.ok(docked.probe.w === 200 && docked.probe.h === 100,
-              `a docked pane is not at the column's density: ${JSON.stringify(docked.probe)}`);
-    assert.equal(docked.shown, false, "the scale control is drawn on a docked pane");
+    assert.equal(docked.zoom, "1.6", `a docked pane lost its density (zoom ${docked.zoom})`);
+    assert.ok(Math.abs(docked.probe.w - 320) <= 2,
+              `a docked pane is not laid out at its scale: ${JSON.stringify(docked.probe)}`);
+    assert.equal(docked.shown, true, "the scale control is not drawn on a docked pane");
     assert.equal(docked.scale, 1.6, `docking forgot the panel's scale (${docked.scale})`);
 
     // ---- and back to a window: the remembered density returns ----
