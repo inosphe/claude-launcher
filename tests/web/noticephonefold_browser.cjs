@@ -130,6 +130,12 @@ const SHORT_ASK = {
       const visibleButtons = actions ? [...actions.querySelectorAll("button")].filter(shown) : [];
       const tops = new Set(visibleButtons.map(b => Math.round(b.getBoundingClientRect().top)));
       const tRect = toggle && shown(toggle) ? toggle.getBoundingClientRect() : null;
+      // The strip's own clamp (style.css, the fold-two-row block): a folded
+      // card keeps up to two lines of its body, measured in the box's own
+      // em so the number is lines whatever the browser's default leading is.
+      const fold = node.querySelector(":scope > .notice-fold");
+      const foldShown = shown(fold);
+      const foldLineH = fold ? parseFloat(getComputedStyle(fold).fontSize) * 1.55 : 0;
       return {
         classes: node.className,
         height: box.height,
@@ -146,11 +152,19 @@ const SHORT_ASK = {
         toggleInside: tRect ? tRect.left >= box.left - 1 && tRect.right <= box.right + 1 : false,
         text: node.innerText,
         whenShown: shown(node.querySelector(":scope > .notice-when")),
+        foldShown,
+        foldLineH,
+        foldH: foldShown ? fold.getBoundingClientRect().height : 0,
+        foldLines: foldShown && foldLineH ? fold.getBoundingClientRect().height / foldLineH : 0,
+        foldScrollH: fold ? fold.scrollHeight : 0,
       };
     }, sel);
     // Two rows: the title line and one row of buttons, plus the card's own
     // padding and borders and the actions row's top margin.
     const twoRowsMax = (m) => m.titleLineH * 1.5 + m.buttonH + 6 + 2 * 8 + 2 + 4;
+    // The collapsed card is those two rows plus the body preview it keeps
+    // (none when the card has no body to preview).
+    const collapsedMax = (m) => twoRowsMax(m) + (m.foldShown ? m.foldLineH * 2 + 1 : 0);
     const clickToggle = async (sel) => {
       await page.evaluate((sel) => document.querySelector(`${sel} .notice-fold-toggle`).click(), sel);
       await settle();
@@ -169,16 +183,24 @@ const SHORT_ASK = {
     let m = await measure(R);
     assert.match(m.classes, /\bfold-two-row\b/, `restart: marked two-row (${m.classes})`);
     assert.match(m.classes, /\bfolded\b/, "restart: folded by default");
-    assert.deepEqual(m.shownChildren, ["notice-title", "gate-actions"],
-      "restart folded: only the title and the actions row are drawn");
+    assert.deepEqual(m.shownChildren, ["notice-title", "notice-fold", "gate-actions"],
+      "restart folded: the title, the body preview and the actions row are drawn");
     assert.ok(m.titleH <= m.titleLineH * 1.5, `restart folded: the title is one line (${m.titleH} vs ${m.titleLineH})`);
     assert.equal(m.buttonRows, 1, "restart folded: the presses are one row");
-    assert.deepEqual(m.presses, ["Approve", "Reject"], "restart folded: the answers only");
+    // The answers only: the profiling approval is an answer too (claunch-1owdq
+    // added it to this card after this harness was written, and the ordinary
+    // and profiled approvals both draw). Hide, the waits and Remind do not.
+    assert.deepEqual(m.presses, ["Approve", "Approve, with profiling", "Reject"],
+      `restart folded: the answers only (${m.presses})`);
     assert.equal(m.toggle, "▸ more", "restart folded: the toggle is on the row");
     assert.ok(m.toggleInside, "restart folded: the toggle is inside the card");
-    assert.ok(m.height <= twoRowsMax(m), `restart folded: two rows tall (${m.height} <= ${twoRowsMax(m)})`);
+    assert.ok(m.foldShown, "restart folded: the reason is previewed, not put away");
+    assert.ok(m.foldLines > 1.5 && m.foldLines <= 2.05,
+      `restart folded: the preview is two lines (${m.foldLines})`);
+    assert.ok(m.foldScrollH > m.foldH,
+      `restart folded: the rest of the reason waits behind the toggle (${m.foldH} of ${m.foldScrollH})`);
+    assert.ok(m.height <= collapsedMax(m), `restart folded: two rows and the preview (${m.height} <= ${collapsedMax(m)})`);
     assert.ok(!m.whenShown, "restart folded: the age line is put away");
-    assert.ok(!m.text.includes("reason:"), "restart folded: the reason is put away");
 
     // 2. the toggle opens the card and folds it back.
     await clickToggle(R);
@@ -194,7 +216,7 @@ const SHORT_ASK = {
     await clickToggle(R);
     m = await measure(R);
     assert.match(m.classes, /\bfolded\b/, "restart: folded again by a second press");
-    assert.ok(m.height <= twoRowsMax(m), `restart refolded: two rows tall (${m.height})`);
+    assert.ok(m.height <= collapsedMax(m), `restart refolded: two rows and the preview (${m.height})`);
 
     // 3. many answers and a long title: still two rows.
     await load(390, 844);
@@ -204,12 +226,15 @@ const SHORT_ASK = {
     m = await measure(G);
     assert.match(m.classes, /\bfold-two-row\b/, `many: marked two-row (${m.classes})`);
     assert.match(m.classes, /\bfolded\b/, `many: folded (${m.classes})`);
-    assert.deepEqual(m.shownChildren, ["notice-title", "gate-actions"], "many folded: title and actions only");
+    assert.deepEqual(m.shownChildren, ["notice-title", "notice-fold", "gate-actions"],
+      "many folded: title, preview and actions");
     assert.ok(m.titleH <= m.titleLineH * 1.5, `many folded: the title is one line (${m.titleH})`);
     assert.ok(m.titleCut, "many folded: the long title is cut");
     assert.equal(m.buttonRows, 1, "many folded: the seven answers do not wrap");
     assert.ok(m.toggleInside, "many folded: the toggle stays inside the card");
-    assert.ok(m.height <= twoRowsMax(m), `many folded: two rows tall (${m.height} <= ${twoRowsMax(m)})`);
+    assert.ok(m.foldLines > 1.5 && m.foldLines <= 2.05,
+      `many folded: the preview is two lines (${m.foldLines})`);
+    assert.ok(m.height <= collapsedMax(m), `many folded: two rows and the preview (${m.height} <= ${collapsedMax(m)})`);
     await clickToggle(G);
     m = await measure(G);
     assert.ok(m.text.includes("회차 정리가 끝났다"), "many open: the body is drawn");
@@ -224,7 +249,10 @@ const SHORT_ASK = {
     m = await measure(G);
     assert.match(m.classes, /\bfolded\b/, `short: folded (${m.classes})`);
     assert.deepEqual(m.presses, ["end", "hold"], "short folded: the answers only");
-    assert.ok(m.height <= twoRowsMax(m), `short folded: two rows tall (${m.height})`);
+    // Its body is one line, so the preview is one line and still clamped.
+    assert.ok(m.foldShown && m.foldLines <= 2.05,
+      `short folded: its one-line body is previewed (${m.foldLines})`);
+    assert.ok(m.height <= collapsedMax(m), `short folded: two rows and the preview (${m.height})`);
     await clickToggle(G);
     m = await measure(G);
     assert.ok(m.presses.includes("Hide"), "short open: Hide is drawn");
@@ -237,9 +265,16 @@ const SHORT_ASK = {
     const P = "#notices > .notice";
     m = await measure(P);
     assert.match(m.classes, /\bfolded\b/, `plain: folded (${m.classes})`);
-    assert.ok(!m.text.includes("first line of the sub"), "plain folded: the sub is put away");
+    // A plain notice's sub is its body, so the fold keeps two lines of it.
+    // A plain notice's sub is its body, so the fold keeps it — the sub is
+    // smaller text than a card's markdown body, so it is measured against the
+    // clamp (two lines of the box's own em), not against the sub's own lines.
+    assert.ok(m.foldShown && m.foldH <= m.foldLineH * 2 + 1,
+      `plain folded: the sub is previewed inside the two-line clamp (${m.foldH})`);
+    assert.ok(m.text.includes("first line of the sub"), "plain folded: the preview is the sub itself");
     assert.ok(m.titleH <= m.titleLineH * 1.5, "plain folded: the title is one line");
-    assert.ok(m.height <= m.titleLineH * 1.5 + 30 + 2 * 8 + 4, `plain folded: two rows tall (${m.height})`);
+    assert.ok(m.height <= m.titleLineH * 1.5 + 30 + 2 * 8 + 4 + m.foldLineH * 2 + 1,
+      `plain folded: title, toggle and the preview (${m.height})`);
     await clickToggle(P);
     m = await measure(P);
     assert.ok(m.text.includes("first line of the sub"), "plain open: the sub is drawn");
@@ -312,13 +347,13 @@ const SHORT_ASK = {
     m = await measure(G);
     assert.match(m.classes, /\bfold-two-row\b/, `desktop: two-row (${m.classes})`);
     assert.match(m.classes, /\bfolded\b/, `desktop: the long card opens collapsed (${m.classes})`);
-    assert.ok(!m.shownChildren.includes("notice-fold"),
-      `desktop collapsed: no five-line preview — the strip has one fold, not two (${m.shownChildren})`);
     assert.ok(!m.presses.includes("Hide") && !m.presses.includes("1h"),
       `desktop collapsed: Hide and the waits are behind the fold (${m.presses})`);
     for (const want of ["end", "hold"]) {
       assert.ok(m.presses.includes(want), `desktop collapsed: the answer ${want} is drawn`);
     }
+    assert.ok(m.foldShown && m.foldLines > 1.5 && m.foldLines <= 2.05,
+      `desktop collapsed: the body is previewed in two lines (${m.foldLines})`);
     await clickToggle(G);
     m = await measure(G);
     assert.ok(m.presses.includes("Hide"), "desktop open: Hide is drawn");
@@ -332,7 +367,7 @@ const SHORT_ASK = {
     await settle();
     m = await measure(G);
     assert.match(m.classes, /\bfolded\b/, `desktop: a short card opens collapsed too (${m.classes})`);
-    assert.ok(m.height <= twoRowsMax(m), `desktop collapsed: two rows tall (${m.height})`);
+    assert.ok(m.height <= collapsedMax(m), `desktop collapsed: two rows and the preview (${m.height})`);
 
     assert.deepEqual(errors, [], "no page errors");
     console.log("noticephonefold_browser: ok");

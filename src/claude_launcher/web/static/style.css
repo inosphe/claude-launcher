@@ -7002,9 +7002,12 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
   background: #14161a; color: #d8dbe0; border: 1px solid #30363d; border-radius: 4px; }
 
 /* The confirm/report dialog (showModal). Same chrome as the auth box, above
-   it in z so a session expiring mid-question does not bury the question. */
+   it in z so a session expiring mid-question does not bury the question.
+   Rank 90 also keeps it above the notice stack (80/81): a dialog is a state
+   the reader opened and then has to press, and a card that ranked over it
+   would swallow its buttons (claunch-lseul.4). */
 #modal-overlay {
-  position: fixed; inset: 0; background: rgba(10, 12, 15, 0.72); z-index: 20;
+  position: fixed; inset: 0; background: rgba(10, 12, 15, 0.72); z-index: 90;
   display: flex; align-items: center; justify-content: center;
 }
 .modal-box {
@@ -8521,12 +8524,20 @@ body.embed #main { width: 100%; }
 /* ------------------------------------------------------------------ */
 /* notices — the strip the page announces itself in                    */
 /*                                                                    */
-/* Fixed to the top-right corner and z-indexed above BOTH overlays     */
-/* (auth 10, modal 20): the one thing it exists to report — the daemon */
-/* restarted — is also what raises the token prompt, and a notice      */
-/* hidden behind that prompt would explain nothing. The strip itself   */
-/* never eats clicks (pointer-events: none); each card takes its own   */
-/* back, so an empty strip cannot swallow a corner of the page.        */
+/* Fixed to the top-right corner. Rank 80/81 stands above every        */
+/* floating surface — the session float windows (10~26), the run and   */
+/* thread panes (40), the terminal sheets (43~46), the glossary        */
+/* composer (45), the operator dock (50) and the chat toasts (60) —   */
+/* and above the token prompt (auth 10), whose reason the restart      */
+/* card exists to explain (claunch-lseul.4).                           */
+/* What it does NOT cover is a surface the reader opened on purpose    */
+/* and then has to press: the confirm/report dialog (modal-overlay 90) */
+/* and the megathread create overlay (90). Cards take pointer events   */
+/* (each card takes its own back), so a card above those overlays      */
+/* would sit on their buttons — measured, not assumed: the megathread  */
+/* harness timed out clicking `.mt-create-close` because a notice card */
+/* intercepted it. The strip itself never eats clicks                */
+/* (pointer-events: none), so an empty strip cannot swallow a corner.  */
 /*                                                                    */
 /* The top edge is measured, not typed (claunch-lolft): the corner is  */
 /* also where the page's own bars end — the session tabs wrap across   */
@@ -8544,7 +8555,7 @@ body.embed #main { width: 100%; }
   /* The header may stand in the measured corner, so the strip starts below
      it when it is up (--notices-shift, written by placeNoticeStrip). */
   position: fixed; top: calc(var(--notices-top, 12px) + var(--notices-shift, 0px));
-  right: var(--notices-right, 14px); z-index: 30;
+  right: var(--notices-right, 14px); z-index: 80;
   display: flex; flex-direction: column; gap: 8px;
   width: min(340px, calc(100vw - var(--notices-right, 14px) - 14px));
   pointer-events: none;
@@ -8560,7 +8571,7 @@ body.embed #main { width: 100%; }
    (--notices-shift) — a header drawn above a strip pinned to the page's top
    edge would otherwise sit outside the window. */
 #notice-head {
-  position: fixed; top: var(--notices-top, 12px); right: var(--notices-right, 14px); z-index: 31;
+  position: fixed; top: var(--notices-top, 12px); right: var(--notices-right, 14px); z-index: 81;
   width: min(340px, calc(100vw - var(--notices-right, 14px) - 14px));
   display: flex; align-items: center; gap: 7px;
   box-sizing: border-box; padding: 5px 9px;
@@ -8589,6 +8600,27 @@ body.embed #main { width: 100%; }
 }
 #notice-head-mute:hover { color: #e6edf3; }
 #notice-head-mute[aria-pressed="true"] { color: #d29922; }
+/* The folded/expanded default (claunch-lseul.3): the reader's answer to "do
+   cards open collapsed or whole". It wears the same quiet button as mute,
+   and reads in the glyph what the next press will do — ▾ while cards open
+   folded (the state until someone says otherwise), ▸ while they open whole. */
+#notice-head-fold {
+  padding: 0 3px; background: none; border: none; cursor: pointer;
+  color: #c9d1d9; font-size: 12px; line-height: 1;
+}
+#notice-head-fold:hover { color: #e6edf3; }
+#notice-head-fold[aria-pressed="true"] { color: #58a6ff; }
+/* The stack and its header sit above every floating surface (claunch-lseul.4).
+   The ranks they have to clear, read off this file: the session float windows
+   (10~26), the run/thread pane `.cf2-pane` and the right rail (40), the
+   glossary composer (45), `#fab-dock` (50), the chat toasts and the create
+   overlay (60). 80/81 clears all of them, and staying under 1000 keeps the
+   modal overlays above the cards — a modal is a state the reader opened on
+   purpose, and a notice drawn over it would cover the controls behind it.
+   81 on the header keeps it above its own strip, the order the two had at
+   30/31: the header is the grab bar and must stay reachable. The user asked
+   for this after seeing the run and thread panels paint over the cards
+   (「notification+헤더는 항상 최상단에 배치하도록」, 2026-11-13). */
 .notice {
   pointer-events: auto; cursor: pointer;
   background: #1b1e24; border: 1px solid #2a2e36; border-left: 3px solid #58a6ff;
@@ -8977,15 +9009,23 @@ body.embed #main { width: 100%; }
   #notices > .notice:nth-child(n+4) { display: none; }
   .notice.folded .notice-fold { max-height: calc(3 * 1.55 * 1em); }
 }
-/* A corner card folds to two rows on EVERY width (claunch-8czp7.4 for the
-   phone, and the reader's request of 2026-11-12 for the desktop strip:
-   「floating card 도 notification window 처럼 collapsed(expandable) 모드로」).
-   Row one is the title on one line, cut with an ellipsis, then the answer
-   presses with the toggle at the row's right end. The body, +5 min, Hide,
-   Remind, the send-to-back press and the age line are put away with the
-   fold; the toggle brings them all back. The age line goes with them for
-   the reason the phone rule put it there: the card is held to two rows, and
-   the notification window's own fold does the same with a row's age line.
+/* A corner card folds to a short collapsed shape on EVERY width
+   (claunch-8czp7.4 for the phone, and the reader's request of 2026-11-12
+   for the desktop strip: 「floating card 도 notification window 처럼
+   collapsed(expandable) 모드로」). Row one is the title on one line, cut
+   with an ellipsis; then up to two lines of the body (the reader's request
+   of 2026-11-13: 「이 상태(collapsed) 에서도 본문 몇문장정도는 출력되도록
+   해줘」 — it used to be put away entirely, so a folded card said nothing
+   about what it was about); then the answer presses with the toggle at the
+   row's right end. The rest of the body, +5 min, Hide, Remind, the
+   send-to-back press and the age line are put away with the fold; the
+   toggle brings them all back. The age line goes with them for the reason
+   the phone rule put it there: the card is held short, and the notification
+   window's own fold does the same with a row's age line.
+
+   The two-line preview is the strip's own clamp, not the five-line one the
+   panel rows take below: a strip card sits in a stack, so every line it
+   keeps is a line the cards under it lose. The fade says the body goes on.
 
    app.js (noticeFoldTwoRow) marks the strip cards this applies to — a
    neighbouring history panel row keeps the height threshold, because a row
@@ -8994,18 +9034,25 @@ body.embed #main { width: 100%; }
    These declarations sit OUTSIDE the 600px step (the phone's own copy of
    them was folded into this one block): the strip's collapsed mode is the
    desktop's now as well, and a second copy inside the media query would be
-   the same rule written twice and drift apart. A row of answers wider than
-   the card scrolls sideways instead of wrapping into a third row, and the
-   toggle stays in view at its end. */
+   the same rule written twice and drift apart. The 600px step's three-line
+   preview does not reach a strip card for the same reason — the preview
+   here is two lines on every width. A row of answers wider than the card
+   scrolls sideways instead of wrapping into a third row, and the toggle
+   stays in view at its end. */
 #notices > .notice.fold-two-row.folded > .notice-title {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-#notices > .notice.fold-two-row.folded > .notice-fold,
+#notices > .notice.fold-two-row.folded > .notice-fold {
+  max-height: calc(2 * 1.55 * 1em);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 62%, transparent);
+  mask-image: linear-gradient(to bottom, #000 62%, transparent);
+}
 #notices > .notice.fold-two-row.folded > .notice-when,
+#notices > .notice.fold-two-row.folded .notice-back-box,
 #notices > .notice.fold-two-row.folded > .gate-actions > .gate-extend,
 #notices > .notice.fold-two-row.folded > .gate-actions > .gate-aside,
-#notices > .notice.fold-two-row.folded > .gate-actions > .gate-remind,
-#notices > .notice.fold-two-row.folded > .gate-actions > .notice-back-box {
+#notices > .notice.fold-two-row.folded > .gate-actions > .gate-remind {
   display: none;
 }
 #notices > .notice.fold-two-row.folded > .gate-actions {
@@ -12316,7 +12363,7 @@ a.category-ref:hover { text-decoration: underline; }
 
 /* The panel itself: a dialog over the page, sized to the viewport rather than
    to the aside, with the list scrolling between two fixed rails. */
-.mt-create-overlay { position: fixed; inset: 0; z-index: 60; background: rgba(1, 4, 9, 0.72);
+.mt-create-overlay { position: fixed; inset: 0; z-index: 90; background: rgba(1, 4, 9, 0.72);
   display: flex; align-items: center; justify-content: center; padding: 24px; }
 .mt-create-card { display: flex; flex-direction: column; gap: 10px; width: min(980px, 96vw);
   height: min(86vh, 900px); background: #0d1117; border: 1px solid #30363d; border-radius: 10px;

@@ -31079,6 +31079,17 @@ $("term-split").addEventListener("pointercancel", endSplitDrag);
    from, so a fresh pane opens above it and the two below stay reachable
    from their heads. */
 let floatZ = 10;               // last z handed out; higher is nearer the reader
+/* The band the windows' ranks live in. It ends below the notice strip's
+   (style.css: #notices 30, #notice-head 31): a run's question is the last
+   thing a reader should lose behind a window, and the reader's own report of
+   2026-11-13 (「floating notification 이 항상 floating 세션 패널 뒤로
+   그려지는데」) was this counter walking past that rank — it started at 10 and
+   rose once per press, so after enough presses every card was behind the
+   floating session panel. The band is walked by interaction and renumbered
+   in the windows' current order when it reaches the top, instead of being
+   walked past (claunch-lseul.2). */
+const FLOAT_Z_MIN = 10;        // where a fresh canvas starts its band
+const FLOAT_Z_MAX = 26;        // renumber before a press would reach this
 const floatWins = new Map();   // window key ("session" | "detail" | pane kind) -> its host
 
 /* Whether a window may be moved here at all: the panes' floating mode, or the
@@ -31148,7 +31159,45 @@ function paintFloatTop() {
 
 function raiseFloatWin(host) {
   if (!host || !host.style) return;
+  if (floatZ >= FLOAT_Z_MAX) renumberFloatWins();
   host.style.zIndex = String(++floatZ);
+}
+
+/* Every window on the canvas, whatever map it lives in: the panes are made as
+   their kinds open (#term-wf), the session's and the details' are markup. */
+function floatWinNodes() {
+  const out = [];
+  if (floatWins && typeof floatWins.forEach === "function") {
+    floatWins.forEach((node) => { if (node) out.push(node); });
+  }
+  for (const id of ["term-session", "detail-win"]) {
+    const node = $(id);
+    if (node && out.indexOf(node) < 0) out.push(node);
+  }
+  return out;
+}
+
+/* Puts the windows back on the band in the order the reader last left them:
+   the rank each one paints at now decides where it lands, so a window that
+   was in front stays in front — only the numbers change, never the order.
+   The band is walked from FLOAT_Z_MIN, so the next press has room again. */
+function renumberFloatWins() {
+  const nodes = floatWinNodes();
+  const rank = (node) => {
+    let z = 0;
+    try {
+      if (typeof getComputedStyle === "function") {
+        const v = parseInt(getComputedStyle(node).zIndex, 10);
+        if (Number.isFinite(v)) z = v;
+      }
+    } catch (e) { z = 0; }
+    return z;
+  };
+  nodes.sort((a, b) => rank(a) - rank(b));
+  nodes.forEach((node, i) => {
+    if (node.style) node.style.zIndex = String(FLOAT_Z_MIN + i);
+  });
+  floatZ = FLOAT_Z_MIN + nodes.length;
 }
 
 /* The pane windows are made as their kinds open, and live in #term-wf (the
@@ -67359,6 +67408,7 @@ function watchNoticeStrip() {
    events into (the floating windows write their box the same way). */
 const NOTICE_DRAG_KEY = "claunch.noticeDrag";
 const NOTICE_MUTE_KEY = "claunch.noticeMute";
+const NOTICE_FOLD_DEFAULT_KEY = "claunch.noticeFoldDefault";
 
 function noticeDragLoad() {
   try {
@@ -67491,6 +67541,10 @@ function noticeHeadSync() {
     const glyph = muted ? "🔕" : "🔔";
     if (btn.textContent !== glyph) btn.textContent = glyph;
   }
+  // The fold-default button reads the stored choice; only the button is
+  // repainted here (noticeFoldDefaultApply would also fold back a card the
+  // reader had opened by hand).
+  noticeFoldDefaultPaint(noticeFoldDefaultExpanded());
   // The strip's top is pushed down by the header's height while the header
   // is up, so the two measurements are taken again when the header comes or
   // goes (placeNoticeStrip is the one place that knows the corner).
@@ -67520,10 +67574,16 @@ function noticeMutedUnhide() {
   }
 }
 
-/* The header's wiring: the mute press and the drag. A press on the mute
-   button is not a drag of the strip, so the gesture skips any press inside
-   a button. Pointer capture keeps the strip under the hand when the pointer
-   leaves the thin header. */
+/* The header's wiring: the mute press, the fold-default press and the drag.
+   A press on a button is not a drag of the strip, so the gesture skips any
+   press inside one. Pointer capture keeps the strip under the hand when the
+   pointer leaves the thin header. A press that moves less than NOTICE_DRAG_SLOP
+   is not a drag — the pixels the gesture applied on its way in are put back
+   and nothing is written down. The stack and the header stand above every
+   floating surface on their own (style.css, claunch-lseul.4), so a press
+   carries no rank change to make. */
+const NOTICE_DRAG_SLOP = 4;
+
 function noticeHeadWire() {
   const head = $("notice-head");
   if (!head || typeof head.addEventListener !== "function") return;
@@ -67535,11 +67595,21 @@ function noticeHeadWire() {
       noticeSetMuted(!noticeMuted());
     });
   }
+  // The folded/expanded default (claunch-lseul.3). Its press is a press on a
+  // button, so the drag below skips it the way it skips mute.
+  const foldBtn = $("notice-head-fold");
+  if (foldBtn && typeof foldBtn.addEventListener === "function") {
+    foldBtn.addEventListener("click", (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      noticeFoldDefaultSet(!noticeFoldDefaultExpanded());
+      if (typeof noticeFoldScan === "function") noticeFoldScan();
+    });
+  }
   head.addEventListener("pointerdown", (ev) => {
     const t = ev.target;
     if (t && typeof t.closest === "function" && t.closest("button")) return;
     if (ev.button != null && ev.button !== 0) return;
-    noticeDragNow = { id: ev.pointerId, x: ev.clientX, y: ev.clientY,
+    noticeDragNow = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, moved: false,
                       start: { x: noticeDragOff.x, y: noticeDragOff.y } };
     head.classList.add("dragging");
     if (typeof head.setPointerCapture === "function") {
@@ -67549,18 +67619,30 @@ function noticeHeadWire() {
   });
   head.addEventListener("pointermove", (ev) => {
     if (!noticeDragNow || ev.pointerId !== noticeDragNow.id) return;
+    const dx = ev.clientX - noticeDragNow.x;
+    const dy = ev.clientY - noticeDragNow.y;
+    if (!noticeDragNow.moved && Math.abs(dx) + Math.abs(dy) > NOTICE_DRAG_SLOP) {
+      noticeDragNow.moved = true;
+    }
     noticeDragApply(noticeDragClamp(
-      noticeDragNow.start.x + ev.clientX - noticeDragNow.x,
-      noticeDragNow.start.y + ev.clientY - noticeDragNow.y));
+      noticeDragNow.start.x + dx,
+      noticeDragNow.start.y + dy));
   });
-  const end = (ev) => {
+  const end = (ev, cancelled) => {
     if (!noticeDragNow || (ev && ev.pointerId !== noticeDragNow.id)) return;
+    const gesture = noticeDragNow;
     noticeDragNow = null;
     head.classList.remove("dragging");
+    if (!gesture.moved) {
+      // A press that did not move is not a drag: put the pixels the gesture
+      // applied on its way in back, and write no position.
+      noticeDragApply(gesture.start);
+      return;
+    }
     noticeDragSettle(true);
   };
-  head.addEventListener("pointerup", end);
-  head.addEventListener("pointercancel", end);
+  head.addEventListener("pointerup", (ev) => end(ev, false));
+  head.addEventListener("pointercancel", (ev) => end(ev, true));
   noticeHeadSync();
 }
 
@@ -68333,15 +68415,80 @@ function noticeFoldTitleCut(node) {
 }
 
 function noticeFoldSet(node, toggle, flip) {
-  const folded = flip ? !node.classList.contains("folded") : true;
-  node.classList.toggle("folded", folded);
+  noticeFoldPaint(node, toggle, flip ? !node.classList.contains("folded") : true);
+}
+
+/* Draws one card's fold state and the toggle's label together. The label
+   says what the next press does, so both surfaces (a strip card's two-row
+   fold and a panel row's five-line one) name themselves from the same
+   place — the strip card adds what its fold leaves up (title, preview,
+   answers), the panel row what its preview is. */
+function noticeFoldPaint(node, toggle, folded) {
+  node.classList.toggle("folded", !!folded);
   if (!toggle) return;
   toggle.textContent = folded ? "▸ more" : "▾ less";
   toggle.title = folded
     ? "show the rest of this notice"
     : node.classList.contains("fold-two-row")
-      ? "fold this notice back to its title and answers"
+      ? "fold this notice back to its title, preview and answers"
       : "fold this notice back to a five-line preview";
+}
+
+/* Whether a card that arrives now opens whole rather than folded
+   (claunch-lseul.3). The reader asked for the strip's own switch — the
+   notification window's rows fold by size, and every corner card folds to
+   the strip's two rows, so a reader who wants the whole body on arrival had
+   no way to say so. Folded stays the default: it is what the corner has
+   always done, and a strip of open cards fills a phone's screen.
+
+   Kept per browser like the drag offset, the mute switch and the front
+   press, and read back on the next visit for the same reason: the choice
+   describes the reader, not the visit. */
+function noticeFoldDefaultExpanded() {
+  try {
+    return typeof localStorage !== "undefined"
+      && localStorage.getItem(NOTICE_FOLD_DEFAULT_KEY) === "expanded";
+  } catch (e) { return false; }
+}
+
+/* Applies the choice to the cards standing right now as well as to the ones
+   still to come: a press that changed nothing on screen until the next card
+   arrived would read as a press that did nothing. */
+function noticeFoldDefaultApply(expanded) {
+  noticeFoldDefaultPaint(expanded);
+  const strip = $("notices");
+  if (strip && typeof strip.children === "object" && strip.children) {
+    for (const node of strip.children) {
+      if (!node.classList || !node.classList.contains("foldable")) continue;
+      noticeFoldPaint(node, node.querySelector(".notice-fold-toggle"), !expanded);
+    }
+  }
+}
+
+/* The header's own half of the choice: the glyph says which way the next
+   press goes, the pressed state which way the cards open now. Kept apart
+   from the cards because noticeHeadSync runs whenever a card comes or goes —
+   repainting the cards there would fold a card the reader had just opened by
+   hand. */
+function noticeFoldDefaultPaint(expanded) {
+  const btn = $("notice-head-fold");
+  if (!btn) return;
+  btn.setAttribute("aria-pressed", expanded ? "true" : "false");
+  btn.title = expanded
+    ? "cards open expanded — click to open them folded"
+    : "cards open folded — click to open them expanded";
+  btn.setAttribute("aria-label", btn.title);
+  const glyph = expanded ? "▸" : "▾";
+  if (btn.textContent !== glyph) btn.textContent = glyph;
+}
+
+function noticeFoldDefaultSet(expanded) {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(NOTICE_FOLD_DEFAULT_KEY, expanded ? "expanded" : "folded");
+    }
+  } catch (e) { /* the choice holds for this page only */ }
+  noticeFoldDefaultApply(expanded);
 }
 
 /* Classify a strip card or an open panel's row once, after it is laid out:
@@ -68411,7 +68558,10 @@ function noticeFoldClassify(node) {
     node.insertBefore(toggle, fold);
   }
   node.classList.add("foldable");
-  noticeFoldSet(node, toggle, false);
+  // Folded unless the reader has asked for cards to open whole
+  // (claunch-lseul.3); the toggle is drawn either way, so the choice can be
+  // reversed on the card itself.
+  noticeFoldPaint(node, toggle, !noticeFoldDefaultExpanded());
 }
 
 /* Measures every strip card that is not classified yet. Called when the

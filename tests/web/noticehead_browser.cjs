@@ -159,6 +159,7 @@ const ask = (id) => ({
     assert.ok(drag && Math.abs(drag.x + 140) <= 2 && Math.abs(drag.y - 60) <= 2,
       `the drag offset is written at release: ${JSON.stringify(drag)}`);
 
+
     // A card put away takes the count down with it. A strip holding more
     // than one card collapses each of them to two rows and puts the
     // secondary presses away (master's fold-two-row rule), so the card is
@@ -217,6 +218,267 @@ const ask = (id) => ({
     assert.equal(visit.cards, 3,
       `unmuting on the visit brings the cards back: ${JSON.stringify(visit)}`);
     assert.equal(visit.waiting, 0, "the waiting box is empty again");
+
+
+    // --- the stack stands above every floating surface (claunch-lseul.4)
+    // The reader first reported the session float window painting over the
+    // cards, and then that the run and thread panes do the same
+    // (「notification+헤더는 항상 최상단에 배치하도록 하는게 깔끔하겠어」).
+    // So the strip and its header now carry a rank above every floating
+    // surface instead of a press that lifts them. The ranks they clear, read
+    // off style.css: the float windows (10~26), the run/thread pane
+    // `.cf2-pane` (40), the glossary composer (45), `#fab-dock` (50), the
+    // chat toasts and the create overlay (60). The full-screen modals stay at
+    // 1000, above the cards — a modal is a state the reader opened on
+    // purpose. Every number below is measured, not assumed: the pane and the
+    // window are built here, and `elementFromPoint` is the measurement a
+    // reader's eyes make.
+    const paneIn = () => page.evaluate(() => {
+      if (document.getElementById("probe-pane")) return;
+      const box = document.createElement("div");
+      box.id = "probe-pane-box";
+      document.getElementById("main").appendChild(box);
+      const cf2 = document.createElement("div");
+      cf2.className = "cf2 cf2-host-page";
+      box.appendChild(cf2);
+      const pane = document.createElement("aside");
+      pane.className = "cf2-pane";
+      pane.id = "probe-pane";
+      cf2.appendChild(pane);
+    });
+    const paneOut = () => page.evaluate(() => {
+      const box = document.getElementById("probe-pane-box");
+      if (box) box.remove();
+    });
+    // What is drawn at a point two boxes share, and with which rank.
+    const zorder = () => page.evaluate(() => {
+      const strip = document.getElementById("notices");
+      const head = document.getElementById("notice-head");
+      const pane = document.getElementById("probe-pane");
+      const win = document.getElementById("probe-win");
+      const modal = document.getElementById("probe-modal")
+        || document.getElementById("modal-overlay");
+      const at = (a, b) => {
+        if (!a || !b) return null;
+        const ar = a.getBoundingClientRect(), br = b.getBoundingClientRect();
+        const x0 = Math.max(ar.left, br.left), x1 = Math.min(ar.right, br.right);
+        const y0 = Math.max(ar.top, br.top), y1 = Math.min(ar.bottom, br.bottom);
+        if (!(x1 - x0 > 2 && y1 - y0 > 2)) return null;
+        const n = document.elementFromPoint(Math.round((x0 + x1) / 2), Math.round((y0 + y1) / 2));
+        const inside = (sel) => !!(n && n.closest && n.closest(sel));
+        return {
+          inStrip: inside("#notices"), inHead: inside("#notice-head"),
+          inPane: inside("#probe-pane"), inWin: inside("#probe-win"),
+          inModal: inside("#probe-modal") || inside("#modal-overlay"),
+          // what the press actually reached, so a failed assertion says where
+          // it landed instead of only what it did not land on.
+          hit: n ? `${n.tagName}#${n.id || ""}.${typeof n.className === "string" ? n.className : ""}` : null,
+        };
+      };
+      const rank = (node) => (node ? getComputedStyle(node).zIndex : null);
+      const toasts = document.querySelector(".chat-toasts");
+      return {
+        card: at(strip, pane), head: at(head, pane), winCard: at(strip, win),
+        modalCard: at(strip, modal),
+        stripZ: rank(strip), headZ: rank(head), paneZ: rank(pane), winZ: rank(win),
+        modalZ: rank(modal),
+        fabZ: rank(document.getElementById("fab-dock")),
+        toastsZ: toasts ? getComputedStyle(toasts).zIndex : null,
+      };
+    });
+
+    // (a) with a run pane standing and a float window raised, the strip and
+    //     the header are the top element where they share a point — with no
+    //     press, because there is no press to make any more.
+    await paneIn();
+    await page.evaluate(() => {
+      document.body.classList.add("split-float");
+      const wf = document.getElementById("term-wf");
+      wf.classList.remove("hidden");
+      const win = document.createElement("div");
+      win.className = "float-win";
+      win.id = "probe-win";
+      win.style.cssText = "top:0; right:0; width:360px; height:220px;";
+      wf.appendChild(win);
+      // forty presses: the counter that used to run unbounded
+      for (let i = 0; i < 40; i += 1) raiseFloatWin(win);
+    });
+    await settle();
+    let z = await zorder();
+    assert.ok(z.card && z.card.inStrip && !z.card.inPane,
+      `a card is the top element where the run pane covers it: ${JSON.stringify(z)}`);
+    assert.ok(z.head && z.head.inHead && !z.head.inPane,
+      `so is the header: ${JSON.stringify(z)}`);
+    assert.ok(z.winCard && z.winCard.inStrip && !z.winCard.inWin,
+      `a card is the top element where a raised float window covers it: ${JSON.stringify(z)}`);
+
+    // (b) the ranks themselves: the strip and header clear every floating
+    //     surface, and the floating windows clear nothing of theirs.
+    assert.equal(z.stripZ, "80", `the strip's rank: ${JSON.stringify(z)}`);
+    assert.equal(z.headZ, "81", `the header's rank, above its own strip: ${JSON.stringify(z)}`);
+    assert.equal(z.paneZ, "40", `the pane's rank is the one measured on the page: ${JSON.stringify(z)}`);
+    assert.ok(Number(z.winZ) < Number(z.stripZ),
+      `forty raises still leave the window under the strip: ${JSON.stringify(z)}`);
+    assert.ok(z.fabZ !== null && parseInt(z.fabZ, 10) < parseInt(z.stripZ, 10),
+      `the operator's dock is under the stack: ${JSON.stringify(z)}`);
+    assert.ok(z.toastsZ !== null && parseInt(z.toastsZ, 10) < parseInt(z.stripZ, 10),
+      `the chat toasts are under the stack: ${JSON.stringify(z)}`);
+
+    // (c) the dialog the reader opened and then has to press stays above
+    //     the cards (claunch-lseul.4). This is the page's own overlay, not a
+    //     probe: a card ranked over it swallowed a real button —
+    //     megathread_browser.cjs timed out clicking `.mt-create-close`
+    //     because "a notice card intercepts pointer events", and the
+    //     megathread create overlay is the same kind of scrim. Rank 90 is
+    //     that answer, so it is measured here rather than assumed.
+    await page.evaluate(() => {
+      document.getElementById("modal-overlay").classList.remove("hidden");
+    });
+    await settle();
+    z = await zorder();
+    assert.equal(z.modalZ, "90", `the dialog ranks above the stack: ${JSON.stringify(z)}`);
+    assert.ok(z.modalCard && z.modalCard.inModal && !z.modalCard.inStrip,
+      `the dialog's buttons are the ones a press reaches: ${JSON.stringify(z)}`);
+    await page.evaluate(() => {
+      document.getElementById("modal-overlay").classList.add("hidden");
+    });
+    await settle();
+
+    // (d) a press on the header no longer changes any rank: the order is the
+    //     stylesheet's, not a stored choice.
+    const still = await head();
+    await page.mouse.move(still.at.left + 60, still.at.top + 8);
+    await page.mouse.down();
+    await page.mouse.up();
+    await settle();
+    const pressed = await head();
+    z = await zorder();
+    assert.equal(z.stripZ, "80", `a press leaves the strip's rank alone: ${JSON.stringify(z)}`);
+    assert.equal(z.headZ, "81", `and the header's: ${JSON.stringify(z)}`);
+    assert.ok(Math.abs(pressed.at.left - still.at.left) <= 2
+      && Math.abs(pressed.at.top - still.at.top) <= 2,
+      `a press with no drag does not move the strip: ${JSON.stringify({ still, pressed })}`);
+    assert.equal(await page.evaluate(() => localStorage.getItem("claunch.noticeFront")), null,
+      "the retired front choice is no longer written");
+
+    // (e) the float windows still keep their own order across a renumber: a
+    //     second window pressed once lands above the forty-times-pressed one.
+    const order = await page.evaluate(() => {
+      const host = document.getElementById("term-wf");
+      const other = document.createElement("div");
+      other.className = "float-win";
+      other.id = "probe-win2";
+      other.style.cssText = "top:0; right:0; width:360px; height:220px;";
+      host.appendChild(other);
+      raiseFloatWin(other);
+      const rank = (id) => Number(getComputedStyle(document.getElementById(id)).zIndex);
+      const before = { first: rank("probe-win"), second: rank("probe-win2") };
+      for (let i = 0; i < 30; i += 1) raiseFloatWin(document.getElementById("probe-win"));
+      const after = { first: rank("probe-win"), second: rank("probe-win2") };
+      return { before, after };
+    });
+    assert.ok(order.before.second > order.before.first,
+      `a press puts the newest window in front: ${JSON.stringify(order)}`);
+    assert.ok(order.after.first > order.after.second,
+      `pressing the other window brings it back in front across a renumber: ${JSON.stringify(order)}`);
+    await page.evaluate(() => {
+      document.body.classList.remove("split-float");
+      for (const id of ["probe-win", "probe-win2"]) {
+        const n = document.getElementById(id);
+        if (n) n.remove();
+      }
+    });
+    await paneOut();
+    await settle();
+
+    // (f) the next visit: the ranks come from the stylesheet, so a reload
+    //     puts the stack above the pane without anything being restored.
+    await page.reload();
+    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.evaluate(() => { window.runGateFeed = () => {}; });
+    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3"].map(ask));
+    await paneIn();
+    await settle();
+    z = await zorder();
+    assert.equal(z.stripZ, "80", `the strip's rank comes back from the stylesheet: ${JSON.stringify(z)}`);
+    assert.ok(z.card && z.card.inStrip,
+      `and a card is in front of the pane again: ${JSON.stringify(z)}`);
+    await paneOut();
+    await settle();
+
+    // --- the folded/expanded default (claunch-lseul.3) ---------------------
+    // The reader asked for a switch on the header that decides whether a
+    // card arrives collapsed or whole (「notification header 에도 foldable
+    // 구조를 기본 folded/expanded 중 어떤 상태로 둘지 토글할 수 있도록 버튼을
+    // 추가해줘」). Folded stays the default — it is what the corner has always
+    // done — and the choice is kept per browser like the drag, the mute
+    // switch and the front press.
+    const folds = () => page.evaluate(() => {
+      const btn = document.getElementById("notice-head-fold");
+      return {
+        pressed: btn ? btn.getAttribute("aria-pressed") : null,
+        glyph: btn ? btn.textContent.trim() : null,
+        stored: localStorage.getItem("claunch.noticeFoldDefault"),
+        cards: [...document.querySelectorAll("#notices > .notice")].map((n) => ({
+          foldable: n.classList.contains("foldable"),
+          folded: n.classList.contains("folded"),
+          toggle: (n.querySelector(".notice-fold-toggle") || {}).textContent || null,
+        })),
+      };
+    });
+
+    let f = await folds();
+    assert.equal(f.pressed, "false", `the button starts on the folded default: ${JSON.stringify(f)}`);
+    assert.equal(f.glyph, "▾", `and says so in its glyph: ${JSON.stringify(f)}`);
+    assert.equal(f.stored, null, `nothing stored until the reader chooses: ${JSON.stringify(f)}`);
+    assert.ok(f.cards.length > 0 && f.cards.every((c) => c.foldable && c.folded),
+      `the cards standing start folded: ${JSON.stringify(f)}`);
+
+    // A press on the switch: the cards standing open, and the choice is kept.
+    await page.locator("#notice-head-fold").click();
+    await settle();
+    f = await folds();
+    assert.equal(f.pressed, "true", `the press reports the expanded default: ${JSON.stringify(f)}`);
+    assert.equal(f.glyph, "▸", `the glyph flips to what the next press does: ${JSON.stringify(f)}`);
+    assert.equal(f.stored, "expanded", `the choice is kept per browser: ${JSON.stringify(f)}`);
+    assert.ok(f.cards.every((c) => !c.folded && c.toggle === "▾ less"),
+      `the cards standing open with the press: ${JSON.stringify(f)}`);
+
+    // A card raised after the choice arrives whole.
+    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3", "ask-4"].map(ask));
+    await settle();
+    f = await folds();
+    assert.equal(f.cards.length, 4, `the new card is drawn: ${JSON.stringify(f)}`);
+    assert.equal(f.cards[0].folded, false,
+      `a card arriving now opens expanded: ${JSON.stringify(f)}`);
+
+    // The next visit: the choice comes back, and so does what it decides.
+    await page.reload();
+    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.evaluate(() => { window.runGateFeed = () => {}; });
+    f = await folds();
+    assert.equal(f.pressed, "true",
+      `the expanded default comes back with the page: ${JSON.stringify(f)}`);
+    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2"].map(ask));
+    await settle();
+    f = await folds();
+    assert.ok(f.cards.length > 0 && f.cards.every((c) => !c.folded),
+      `on the visit cards still open expanded: ${JSON.stringify(f)}`);
+
+    // A second press puts the default back to folded, cards and all.
+    await page.locator("#notice-head-fold").click();
+    await settle();
+    f = await folds();
+    assert.equal(f.pressed, "false", `the second press is back to folded: ${JSON.stringify(f)}`);
+    assert.equal(f.stored, "folded", `and the choice is kept: ${JSON.stringify(f)}`);
+    assert.ok(f.cards.every((c) => c.folded && c.toggle === "▸ more"),
+      `the cards standing fold with the press: ${JSON.stringify(f)}`);
+    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3"].map(ask));
+    await settle();
+    f = await folds();
+    assert.equal(f.cards[0].folded, true,
+      `a card arriving after the second press opens folded: ${JSON.stringify(f)}`);
+
 
     assert.deepEqual(errors, [], `no page errors: ${errors.join(" | ")}`);
     console.log("noticehead_browser: ok");

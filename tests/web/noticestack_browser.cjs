@@ -158,6 +158,47 @@ const ask = (id) => ({
     for (const e of s.slice(1, 3)) assert.ok(e.h <= 10, `edges under it: ${JSON.stringify(e)}`);
     assert.equal(s[3].shown, false, "a fourth desktop card is not drawn");
 
+    // A folded card keeps a preview of its body (user, 2026-11-13: 「이
+    // 상태(collapsed) 에서도 본문 몇문장정도는 출력되도록 해줘」 — the body
+    // used to be put away whole, so a stack of folded cards said only what
+    // each request was called). The title, up to two lines of the body, the
+    // answer row and ▸ more stand in one card; ▾ less brings the rest back.
+    const preview = () => page.evaluate(() => {
+      const n = document.querySelector("#notices > .notice");
+      const fold = n.querySelector(":scope > .notice-fold");
+      const cs = getComputedStyle(fold);
+      const line = parseFloat(cs.fontSize) * 1.55;
+      return {
+        folded: n.classList.contains("folded"),
+        shown: !!fold && fold.getClientRects().length > 0,
+        h: fold.getBoundingClientRect().height,
+        scrollH: fold.scrollHeight,
+        line,
+        toggle: (n.querySelector(".notice-fold-toggle") || {}).textContent || "",
+        when: getComputedStyle(n.querySelector(":scope > .notice-when")).display,
+      };
+    });
+    let p = await preview();
+    assert.equal(p.folded, true, "the top card is collapsed");
+    assert.equal(p.shown, true, `a collapsed card still draws its body: ${JSON.stringify(p)}`);
+    assert.ok(p.h > p.line && p.h <= p.line * 2 + 1,
+      `a collapsed card previews two lines: ${JSON.stringify(p)}`);
+    assert.ok(p.scrollH > p.h, `the rest waits behind the toggle: ${JSON.stringify(p)}`);
+    assert.equal(p.toggle, "▸ more", "and it offers the rest");
+    assert.equal(p.when, "none", "the age line still stays behind the fold");
+    await page.locator("#notices > .notice").first().locator(".notice-fold-toggle").click();
+    await settle();
+    p = await preview();
+    assert.equal(p.folded, false, "▾ less opens the card");
+    assert.ok(p.h > p.line * 2 + 1, `the whole body is back: ${JSON.stringify(p)}`);
+    assert.equal(p.toggle, "▾ less", "the toggle flips");
+    assert.notEqual(p.when, "none", "the age line comes back with it");
+    await page.locator("#notices > .notice").first().locator(".notice-fold-toggle").click();
+    await settle();
+    p = await preview();
+    assert.equal(p.folded, true, "and folds again");
+    assert.ok(p.h <= p.line * 2 + 1, `back to the two-line preview: ${JSON.stringify(p)}`);
+
     // Two cards at desktop STACK (user, 2026-11-12: 「그냥 두개 이상이면
     // stack 되게 해줘」): the rule used to leave two cards side by side down
     // the corner, and the reader asked for the stack from the second. The
