@@ -353,6 +353,32 @@ const body = {
   assert.ok(labels.includes('$0.50'), 'cost axis is labelled in currency');
   assert.ok(texts(combined).join('\n').includes('estimated cost ($)'), 'cost legend names its unit');
 
+  // Billing history and recorded usage share the SVG, the calendar axis and
+  // the same dollar scale, even when provider spend is much larger.
+  const spendAt = Date.parse('2026-10-21T00:00:00Z') / 1000;
+  T.state.spendHistories.set(cardRow.key, { data: { samples: [
+    { at: spendAt, windows: [{ name: 'monthly_spend', used_dollars: 100 }] },
+    { at: spendAt + 900, windows: [{ name: 'monthly_spend', used_dollars: 200 }] },
+  ] } });
+  const all = descendants(T.card(cardRow));
+  const allCharts = all.filter((el) => el.tag === 'svg');
+  assert.strictEqual(allCharts.length, 1, 'three series share one chart');
+  const lines = all.filter((el) => el.tag === 'polyline');
+  assert.strictEqual(lines.length, 2, 'estimated and provider costs are separate lines');
+  assert.ok(texts(T.card(cardRow)).join('\n').includes('provider month spend ($)'));
+  assert.ok(all.filter((el) => el.tag === 'text').some((el) => el.textContent === '$200.00'));
+  const estimated = lines.find((el) => el.attrs.stroke === '#e34c62');
+  const spendLine = lines.find((el) => el.attrs.stroke === '#db6d28');
+  assert.ok(estimated && spendLine);
+  const estimatedY = Number(estimated.attrs.points.split(' ')[0].split(',')[1]);
+  const spendY = Number(spendLine.attrs.points.split(' ')[1].split(',')[1]);
+  assert.ok(estimatedY > 190 && spendY === 25, 'both cost lines use the same dollar axis');
+  T.state.profileSeries = { currency: '$', profiles: {} };
+  const billingOnly = descendants(T.card(cardRow));
+  assert.strictEqual(billingOnly.filter((el) => el.tag === 'svg').length, 1,
+    'provider spend remains visible without recorded tokens');
+  assert.ok(texts(T.card(cardRow)).join('\n').includes('estimated cost: unavailable'));
+
   // Sizes.
   assert.deepStrictEqual([T.sizeText(512), T.sizeText(2048), T.sizeText(3 * 1024 ** 2)],
     ['512 B', '2.0 KB', '3.0 MB']);
