@@ -3266,6 +3266,48 @@ def test_done_count_is_the_closed_issues_the_board_assigns_to_the_session():
     assert beads_mod.done_count(rows, "nobody") == 0
 
 
+@pytest.mark.parametrize("seed", range(20))
+def test_the_lane_index_answers_what_the_three_lane_functions_answer(seed):
+    """``LaneIndex`` (claunch-ziti5) replaces a walk of the whole listing per
+    lane with one pass per board; every lane must still read exactly what
+    ``queue_of``/``created_of``/``done_count`` read -- same rows, same order,
+    same count. The listings are random and deliberately dirty: ties on
+    rank (the stable sort must break them by listing order), priorities that
+    are missing or not numbers, timestamps missing, assignees and creators
+    that are ``None``, empty, absent or not strings, statuses outside the
+    known set."""
+    import random
+
+    rnd = random.Random(seed)
+    names = ["s1", "s2", "s3", "", "human"]
+    values = names + [None, 7, "nobody-else"]
+    statuses = list(beads_mod.ACTIVE_STATUSES) + ["closed", "closed", "weird", None]
+    rows = []
+    for n in range(rnd.randint(0, 120)):
+        row = {"id": f"x-{n}", "status": rnd.choice(statuses)}
+        if rnd.random() < 0.9:
+            row["assignee"] = rnd.choice(values)
+        if rnd.random() < 0.8:
+            row["created_by"] = rnd.choice(values)
+        row["priority"] = rnd.choice([0, 1, 2, 2, 2, None, "x", "3"])
+        if rnd.random() < 0.7:
+            row["created_at"] = rnd.choice([
+                "2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z", "bad", None,
+            ])
+        rows.append(row)
+    # queues_view hands the per-lane functions the active slice, done_count
+    # the whole listing; the index is built from the whole listing.
+    active = [r for r in rows if r.get("status") in beads_mod.ACTIVE_STATUSES]
+    index = beads_mod.LaneIndex(rows)
+    for name in names + ["absent"]:
+        assert index.queue(name) == beads_mod.queue_of(active, name), name
+        assert index.created(name) == beads_mod.created_of(active, name), name
+        assert index.done(name) == beads_mod.done_count(rows, name), name
+        # Copies, as the functions return: a lane's rows are not the listing's.
+        listed = {id(r) for r in rows}
+        assert not any(id(g) in listed for g in index.queue(name) + index.created(name))
+
+
 def test_the_assignment_comment_names_both_ends_of_the_move():
     assert beads_mod.assign_note("a", "s2", "s1") == "QUEUED by dashboard: assigned to s2 (was s1)"
     assert beads_mod.assign_note("a", "s2", "") == "QUEUED by dashboard: assigned to s2"
