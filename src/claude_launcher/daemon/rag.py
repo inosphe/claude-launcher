@@ -151,6 +151,37 @@ WRITE_BATCH = 1000
 #: The name every collection carries inside its own directory.
 COLLECTION = "index"
 
+#: How many segment directories a collection may carry before a pass merges
+#: them.
+#:
+#: zvec writes into one segment at a time and only merges segments when
+#: ``Collection.optimize`` asks it to; the daemon never asked, so the live
+#: indexes had grown to 122 (sessions), 104 (unified), 62 and 24 segments on
+#: 2026-11-12 while the sessions corpus held 3,426 documents (claunch-4rie4).
+#: Every segment reserves its vector files at a fixed size, so the count is
+#: what an open, a close and a backup actually pay for: that sessions
+#: collection measured 4.7 GB apparent / 2.3 GB on disk and merged to 2
+#: segments / 38 MB in 3.9 s. A merge starts only past this many segments so
+#: a small corpus never pays for one.
+COMPACT_AT_SEGMENTS = 24
+
+#: How long shutdown lets a cancelled pass, an in-flight open and a
+#: collection close finish before it abandons them.
+#:
+#: Each of the three can sit in disk I/O, and on 2026-11-12 one restart spent
+#: 121.3 s in this hook while the disk was 100% busy (claunch-4rie4). The
+#: successor is spawned only after the hook returns, so the wait is the
+#: restart's outage; the budgets bound it. Anything abandoned is logged with
+#: the stage that took the time, and the process exits anyway -- a lock a
+#: close did not release is released when the process ends.
+SHUTDOWN_TASK_WAIT = 5.0
+SHUTDOWN_OPEN_WAIT = 10.0
+SHUTDOWN_CLOSE_WAIT = 15.0
+
+#: A shutdown at least this long is named in the log with each stage's time.
+#: Without it the hook's 121.3 s was one line and the stage stayed unknown.
+SHUTDOWN_LOG_AT = 1.0
+
 
 def _zvec():
     """The zvec module, or a RagError naming what is missing.
@@ -599,6 +630,23 @@ def _writing(fn):
     return run
 
 
+async def _await_bounded(tasks: List["asyncio.Task"], budget: float) -> int:
+    """Wait up to ``budget`` seconds for ``tasks``; return how many did not end.
+
+    A task still running is cancelled and left alone: the work behind it (a
+    zvec write, a collection open, a close flushing to disk) cannot be stopped
+    from here, and waiting for it without a bound is what a shutdown must not
+    do -- one restart spent 121.3 s in this hook (claunch-4rie4).
+    """
+    pending = [task for task in tasks if task is not None and not task.done()]
+    if not pending:
+        return 0
+    _done, pending = await asyncio.wait(pending, timeout=budget)
+    for task in pending:
+        task.cancel()
+    return len(pending)
+
+
 def _collection_dims(col) -> int:
     """The vector width the collection itself was created with, or 0.
 
@@ -978,6 +1026,52 @@ class VectorIndex:
             await asyncio.to_thread(self.save)
 
     # -- maintenance ---------------------------------------------------- #
+    def segment_count(self) -> int:
+        """How many segment directories the collection carries.
+
+        Counted from the directory rather than read from zvec: the engine
+        exposes no count, and these directories are what an open, a close and
+        a merge walk. Every other child of a collection is ``idmap.0`` or a
+        ``manifest.*``/``del.*``/``LOCK`` file.
+        """
+        try:
+            return sum(1 for child in self.path.iterdir()
+                       if child.is_dir() and child.name.isdigit())
+        except OSError:
+            return 0
+
+    @_writing
+    def compact(self, threshold: int = COMPACT_AT_SEGMENTS) -> bool:
+        """Merge the collection's segments when it carries ``threshold`` or more.
+
+        ``threshold`` <= 0 merges regardless -- the manual ``claunch rag
+        compact`` path. The merge is zvec's own ``optimize``: it rewrites the
+        live documents into a few segments and drops the rest. Returns whether
+        a merge ran.
+
+        A failure is logged and reported as no merge: compaction is
+        maintenance, and an index that cannot be merged this pass serves
+        exactly as it did before.
+        """
+        if self._closed:
+            return False
+        before = self.segment_count()
+        if threshold > 0 and before < threshold:
+            return False
+        col = self._open(create=False)
+        if col is None:
+            return False
+        began = time.monotonic()
+        try:
+            col.optimize(_zvec().OptimizeOption())
+        except Exception as exc:  # noqa: BLE001 -- maintenance never fails a pass
+            log.warning("rag: compaction of %s failed: %s", self.path.name, exc)
+            return False
+        after = self.segment_count()
+        log.info("rag: compacted %s: %d segments -> %d in %.1fs",
+                 self.path.name, before, after, time.monotonic() - began)
+        return True
+
     def diff(self, docs: List[Doc]) -> Tuple[List[Doc], List[str]]:
         """What a sync must do: documents to (re)embed, ids to drop."""
         wanted = {d.id: d for d in docs if d.id}
@@ -1666,6 +1760,10 @@ class RagService:
                 # cannot open it until this one lets go.
                 old.close()
             fresh.load()
+            # Opening is where a corpus that has been synced for days meets
+            # its segment pile: merge before the index starts answering, in
+            # this worker thread (see ``VectorIndex.compact``).
+            fresh.compact()
 
         await asyncio.to_thread(work)
         if self._closed:
@@ -1794,6 +1892,7 @@ class RagService:
             prog.indexed = prog.total - prog.pending
             if not stale:
                 await index.save_soon()
+                await self._compact_if_due(index)
                 return
             client = self._client(cfg)
             batch = max(1, int(cfg.get("batch") or 1))
@@ -1820,6 +1919,7 @@ class RagService:
             if group and not prog.cancel_requested:
                 await self._embed_group(client, index, group, prog, limit)
             await index.save_soon()
+            await self._compact_if_due(index)
         except RagError as exc:
             prog.error = str(exc)
             index = self._indexes.get(self._key(kind, root))
@@ -1858,6 +1958,38 @@ class RagService:
                 if store.rag_configured(cfg_now):
                     prog.task = asyncio.create_task(
                         self._sync(kind, root, cfg_now, prog, True))
+
+    async def _compact_if_due(self, index: VectorIndex) -> None:
+        """Merge an index whose segments have piled up, on the background pool.
+
+        The check is a directory listing on the loop; the merge is zvec's
+        ``optimize`` in a worker thread -- 3.9 s and several GB rewritten on
+        the live sessions collection (claunch-4rie4).
+        """
+        if index.segment_count() < COMPACT_AT_SEGMENTS:
+            return
+        await pools.background(index.compact)
+
+    async def compact(self, *, force: bool = False) -> List[Dict[str, Any]]:
+        """Merge the segments of every open index; what each one looked like.
+
+        ``force`` merges regardless of the threshold -- the manual path behind
+        ``POST /api/rag/compact`` and ``claunch rag compact``. Each merge runs
+        in a worker thread, one index at a time: a collection's own merge is
+        I/O-bound, and a daemon that merges three at once would starve the
+        loop's disk for the rest of its work.
+        """
+        results: List[Dict[str, Any]] = []
+        for key, index in list(self._indexes.items()):
+            before = index.segment_count()
+            merged = await pools.background(index.compact, 0 if force else COMPACT_AT_SEGMENTS)
+            results.append({
+                "key": key,
+                "segments_before": before,
+                "segments_after": index.segment_count(),
+                "compacted": merged,
+            })
+        return results
 
     @staticmethod
     def _reconcile(index: VectorIndex, docs: List[Doc], force: bool, dims: int) -> List[Doc]:
@@ -1970,7 +2102,11 @@ class RagService:
         resolved to, the ones a search or a producer named."""
         roots: Dict[str, Path] = dict(self._watched)
         if self.board is not None:
-            for root in getattr(self.board, "_roots", {}).values():
+            # A copy: the board resolves roots from other threads (a session's
+            # directory, a search), and iterating the live table raised
+            # "dictionary changed size during iteration" out of the watcher
+            # tick (claunch-4rie4: 19:53:57, one tick skipped).
+            for root in dict(getattr(self.board, "_roots", {})).values():
                 if root is not None and self.board.has_board(root):
                     roots.setdefault(str(root), root)
         for key, root in self._roots.items():
@@ -2017,11 +2153,21 @@ class RagService:
             self._watcher = asyncio.get_running_loop().create_task(self._watch_loop())
 
     async def shutdown(self) -> None:
-        """Cancel the watcher, the consumer and any sync in flight.
+        """Cancel the watcher, the consumer and any sync in flight, then close.
 
         A cancelled pass writes what it embedded before it re-raises, so the
         next daemon resumes from there rather than embedding it again.
+
+        Every wait is bounded (claunch-4rie4). A pass writing through a
+        cancelled worker, an open that cannot be stopped, and a collection
+        close that flushes to disk all sit in I/O; on 2026-11-12 the disk was
+        100% busy at every slow restart and this hook held one of them for
+        121.3 s. The successor is spawned only after this returns, so that
+        wait was the whole outage. What a budget abandons is named in the log
+        with its stage, and the process ends anyway -- a collection lock a
+        close did not release goes with the process.
         """
+        began = time.monotonic()
         self._closed = True
         tasks = [self._watcher, self._consumer]
         self._watcher = self._consumer = None
@@ -2029,26 +2175,44 @@ class RagService:
         for task in tasks:
             if task is not None and not task.done():
                 task.cancel()
-        for task in tasks:
-            if task is not None:
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+        task_left = await _await_bounded([t for t in tasks if t is not None],
+                                         SHUTDOWN_TASK_WAIT)
+        tasks_took = time.monotonic() - began
+
         # An open in a worker thread cannot be stopped, and cancelling the
         # task waiting on it would leave the collection it opens unclosed.
         # Seeing ``_closed``, it closes that collection itself.
-        for task in list(self._loading.values()):
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+        open_began = time.monotonic()
+        open_left = await _await_bounded(list(self._loading.values()), SHUTDOWN_OPEN_WAIT)
+        open_took = time.monotonic() - open_began
+
         self._pending.clear()
         while not self._queue.empty():
             self._queue.get_nowait()
         # Each collection holds an exclusive lock on its directory, and the
         # lock outlives the process only if the handle is never released. A
         # daemon restart starts the next process while this one is still
-        # unwinding, so the indexes let go here rather than at exit.
-        for index in self._indexes.values():
-            index.close()
+        # unwinding, so the indexes let go here rather than at exit. They let
+        # go concurrently and off the loop: a close flushes to disk, and
+        # running that on the loop starved the very tasks this shutdown had
+        # just cancelled (the ``_stop_loop_lag`` hook once reported the
+        # 100.7 s the loop spent blocked here, claunch-4rie4).
+        close_began = time.monotonic()
+        indexes = list(self._indexes.values())
         self._indexes.clear()
+        closers = [asyncio.ensure_future(asyncio.to_thread(index.close))
+                   for index in indexes]
+        close_left = await _await_bounded(closers, SHUTDOWN_CLOSE_WAIT)
+        close_took = time.monotonic() - close_began
+
+        took = time.monotonic() - began
+        if took >= SHUTDOWN_LOG_AT:
+            log.info(
+                "rag shutdown took %.1fs; tasks %.1fs%s, opens %.1fs%s, closes %.1fs%s",
+                took, tasks_took, f" ({task_left} abandoned)" if task_left else "",
+                open_took, f" ({open_left} abandoned)" if open_left else "",
+                close_took, f" ({close_left} abandoned)" if close_left else "",
+            )
 
     def _ensure_consumer(self) -> None:
         if self._consumer is None or self._consumer.done():

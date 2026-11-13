@@ -978,6 +978,47 @@ def test_reindex_returns_whether_it_started_and_cancel_is_a_route(tmp_path, repo
     asyncio.run(run())
 
 
+def test_compact_route_merges_an_open_index(tmp_path, repo, monkeypatch):
+    """``/api/rag/compact`` is the manual merge behind ``claunch rag compact``.
+
+    zvec keeps the segment a write batch landed in and reserves its files;
+    the daemon now merges past a threshold, and this route is what a corpus
+    that grew before that can be merged with now (claunch-4rie4).
+    """
+    ep = Endpoint()
+    br = FakeBr(_issues())
+    monkeypatch.chdir(repo)
+
+    async def run():
+        server = await _start_endpoint(ep)
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
+        board = _board(br, repo)
+        service = rag.RagService(board=board, manager=mgr, config=lambda: _cfg(server),
+                                 root_dir=tmp_path / "rag")
+        client = await _serve(mgr, board, service)
+        try:
+            # A pass builds the collection and teaches it its width; an
+            # index that never embedded anything has no directory yet.
+            service.ensure_sync("beads", repo)
+            await service.drain(30)
+            index = await service._index("beads", repo, _cfg(server))
+            assert index.segment_count() >= 1
+            resp = await client.post("/api/rag/compact", json={}, headers=BEARER)
+            assert resp.status == 200
+            body = await resp.json()
+            row = next(row for row in body["indexes"]
+                       if row["key"] == service._key("beads", repo))
+            assert row["compacted"] is True
+            assert row["segments_after"] >= 1
+            assert body["compacted"] >= 1
+        finally:
+            await client.close()
+            await server.close()
+            await service.shutdown()
+
+    asyncio.run(run())
+
+
 def test_status_rows_name_the_collection_db_and_whether_the_path_is_legacy(tmp_path, repo):
     """The two screens judged different evidence (claunch-i2i95).
 

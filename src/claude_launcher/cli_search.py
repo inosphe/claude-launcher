@@ -182,6 +182,27 @@ def _cmd_rag_reindex(args) -> int:
     return 0
 
 
+def _cmd_rag_compact(args) -> int:
+    client = _client()
+    if client is None:
+        return 2
+    try:
+        view = client.post("/api/rag/compact", {"force": True})
+    except daemon_client.DaemonClientError as exc:
+        print(f"rag: {exc}", file=sys.stderr)
+        return 1
+    rows = view.get("indexes") or []
+    if not rows:
+        print("rag: no index is open in the daemon — a search or a sync opens "
+              "one, and a pass merges on its own once the segments pile up")
+        return 0
+    for row in rows:
+        state = "merged" if row.get("compacted") else "unchanged"
+        print(f"  {row.get('key')}: {row.get('segments_before')} -> "
+              f"{row.get('segments_after')} segments ({state})")
+    return 0
+
+
 def register(sub) -> None:
     p = sub.add_parser(
         "search",
@@ -231,3 +252,13 @@ def register(sub) -> None:
     pr.add_argument("--force", action="store_true", help="re-embed every document")
     pr.add_argument("-C", "--cwd", help="a directory inside the repository whose board to index")
     pr.set_defaults(func=_cmd_rag_reindex)
+    pc = rsub.add_parser(
+        "compact",
+        help="merge the segments of every open index",
+        description=(
+            "zvec keeps the segment each write landed in until something "
+            "merges it, and every segment reserves disk. A scan merges on its "
+            "own past a threshold; this merges the open indexes now."
+        ),
+    )
+    pc.set_defaults(func=_cmd_rag_compact)
