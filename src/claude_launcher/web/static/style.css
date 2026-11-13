@@ -6263,6 +6263,16 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 /* A link the page will not follow (javascript:, data:) still shows its text
    — dropping it silently would hide that the report said something. */
 .md-link-inert { color: #9da5b0; text-decoration: underline dotted; }
+/* An image in a body (claunch-ok72g): never wider than the text column, and
+   never taller than the pane it is in — a screenshot is evidence, not a
+   full-screen takeover. */
+.md-img {
+  display: block; margin: 6px 0; max-width: 100%; height: auto;
+  border: 1px solid #2a2e36; border-radius: 5px;
+}
+/* A task list's box (- [ ] item). Disabled: the renderer draws the state the
+   text declares and takes no input. */
+.md-check { margin: 0 6px 0 0; vertical-align: -1px; accent-color: #58a6ff; }
 .wf-journal { margin-top: 18px; color: #7d8590; font-size: 12px; }
 .wf-journal summary { cursor: pointer; margin-bottom: 6px; }
 .wf-journal-line { padding: 1px 0; color: #6e7681; }
@@ -11700,6 +11710,9 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-msg-body > :last-child { margin-bottom: 0; }
 .th-msg-body .md-pre { max-width: 100%; overflow-x: auto; }
 .th-msg-body .md-table { display: block; max-width: 100%; overflow-x: auto; }
+/* A picture in a bubble is evidence, not the page: it keeps its aspect ratio
+   inside the bubble and a tall screenshot scrolls the thread, not the pane. */
+.th-msg-body .md-img { max-height: 320px; width: auto; object-fit: contain; }
 .th-msg.th-user .md-code, .th-msg.th-user .md-pre { background: #0b1a33; }
 .th-msg.th-user .md-link { color: #79c0ff; }
 /* An agent's ask (thread_ask, claunch-etw0s): the bubble is framed like a

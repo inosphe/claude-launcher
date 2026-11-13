@@ -33666,6 +33666,18 @@ const MD_BLOCK_START = /^\s{0,3}(#{1,6}\s|>|```|~~~)/;
 // Only what a dashboard link may point at. Anything else (javascript:, data:)
 // renders as the link's own text — visible, inert, and not silently dropped.
 const MD_SAFE_HREF = /^(https?:\/\/|mailto:|#|\/)/i;
+/* An image `![alt](src)` is fetched by every browser that shows the body, so
+   the src is held to the same rule as a link's href: http(s), root-absolute
+   and hash addresses only, and a relative path is allowed because it cannot
+   leave this origin. A scheme we do not know (javascript:, data:, blob:) is
+   never fetched; the alt text is shown inert in its place, the way an
+   unfollowable link shows its label (claunch-ok72g). */
+const MD_SAFE_SRC = /^[a-z][a-z0-9+.-]*:/i;
+/* A URL written as itself, as opposed to `[label](url)`. Agents paste these
+   into reports and thread messages constantly and they used to be dead
+   text. The match stops at whitespace, quotes and brackets; trailing
+   sentence punctuation is given back to the text. */
+const MD_URL = /^https?:\/\/[^\s<>"'`]+/i;
 
 /* Beads issue ids, as minted by `br`: a slug prefix, a dash, a base36
    suffix, and an optional `.N` comment ordinal (gds6-bfu7.1). The mention
@@ -33711,6 +33723,9 @@ const MD_INLINE = [
   [/^~~([\s\S]+?)~~/, (m) => mdWrap("s", "md-strike", m[1])],
   [/^\*([^*\n]+)\*/, (m) => mdWrap("em", "md-em", m[1])],
   [/^_([^_\n]+)_(?!\w)/, (m) => mdWrap("em", "md-em", m[1])],
+  // Before the link rule: `![alt](src)` must not be read as the text "!"
+  // followed by a link labelled `alt`.
+  [/^!\[([^\]\n]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/, (m) => mdImage(m[1], m[2])],
   [/^\[([^\]\n]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/, (m) => mdLink(m[1], m[2])],
 ];
 
@@ -33738,6 +33753,51 @@ function mdLink(text, href) {
   return a;
 }
 
+/* An image node, or — for a src the page will not fetch — the alt text as
+   inert text, the same shape an unfollowable link takes. The label is plain
+   text here: a URL run through mdWrap would let `_`/`*` inside it render as
+   emphasis. `referrerpolicy` keeps the embedding page's address out of the
+   request the image makes. */
+function mdImage(alt, src) {
+  if (MD_SAFE_SRC.test(src) && !/^https?:\/\//i.test(src)) {
+    return mdWrap("span", "md-link-inert", alt || src);
+  }
+  const img = el("img", "md-img");
+  img.setAttribute("src", src);
+  img.setAttribute("alt", alt || "");
+  img.setAttribute("loading", "lazy");
+  img.setAttribute("decoding", "async");
+  img.setAttribute("referrerpolicy", "no-referrer");
+  return img;
+}
+
+/* A URL written as itself -> an anchor whose label is the URL, unparsed. */
+function mdUrl(url) {
+  const a = el("a", "md-link", url);
+  a.setAttribute("href", url);
+  a.setAttribute("target", "_blank");
+  a.setAttribute("rel", "noreferrer noopener");
+  return a;
+}
+
+/* Where a self-standing URL ends: trailing `.`/`,`/`;`/`!`/`?` belong to the
+   sentence, and a closing bracket belongs to the URL only when the URL
+   opened one (Wikipedia-style ".../Foo_(bar)"). */
+function mdUrlEnd(url) {
+  let out = url;
+  for (;;) {
+    const last = out[out.length - 1];
+    if (!last) return out;
+    if (".,;:!?".includes(last)) { out = out.slice(0, -1); continue; }
+    if (last === ")" && (out.split(")").length > out.split("(").length)) {
+      out = out.slice(0, -1);
+      continue;
+    }
+    if (last === "]" ) { out = out.slice(0, -1); continue; }
+    return out;
+  }
+}
+
 /* One line of inline markdown -> a list of nodes. */
 function mdInline(src) {
   const text = String(src == null ? "" : src);
@@ -33756,6 +33816,24 @@ function mdInline(src) {
     }
     // A mid-word underscore is part of the word: test_web_topology.py
     if (c === "_" && i > 0 && /\w/.test(text[i - 1])) { plain += c; i++; continue; }
+    // A URL written as itself is a link (claunch-ok72g). Only where nothing
+    // glues it to a word or a path ("xhttps://…" is one token), and never
+    // inside a link's own label. A URL inside a code span is consumed by the
+    // code-span match before the walk ever reaches its "h".
+    if (!mdLinkDepth && (c === "h" || c === "H") &&
+        !(i > 0 && /[\w/@.=-]/.test(text[i - 1]))) {
+      const m = MD_URL.exec(text.slice(i));
+      if (m) {
+        const url = mdUrlEnd(m[0]);
+        // "https://" alone is not an address; leave it as text.
+        if (url.length > 8) {
+          flush();
+          out.push(mdUrl(url));
+          i += url.length;
+          continue;
+        }
+      }
+    }
     // A beads issue id mentioned in prose links to its board page. Guarded
     // from link labels (mdLinkDepth), mid-word/mid-path positions, ids
     // that carry no digit unless their prefix is a known board's — plain
@@ -33791,7 +33869,7 @@ function mdInline(src) {
       }
     }
     let hit = null;
-    if ("`*_~[".includes(c)) {
+    if ("`*_~[!".includes(c)) {
       for (const [re, make] of MD_INLINE) {
         const m = re.exec(text.slice(i));
         if (m) { hit = [m, make]; break; }
@@ -33835,7 +33913,21 @@ function mdList(lines, start) {
     if (m && m[1].length < indent) break;
     if (m && m[1].length <= indent + 1) {
       item = el("li", "md-item");
-      for (const n of mdInline(m[3])) item.appendChild(n);
+      // `- [ ] thing` / `- [x] thing` is a task item (claunch-ok72g). The box
+      // is a disabled checkbox, not an interactive control: the renderer
+      // draws text, it does not own a checklist anybody can tick here.
+      const task = /^\[([ xX])\]\s+([\s\S]*)$/.exec(m[3]);
+      if (task) {
+        item.classList.add("md-task");
+        const box = el("input", "md-check");
+        box.setAttribute("type", "checkbox");
+        box.setAttribute("disabled", "");
+        box.checked = task[1] !== " ";
+        item.appendChild(box);
+        for (const n of mdInline(task[2])) item.appendChild(n);
+      } else {
+        for (const n of mdInline(m[3])) item.appendChild(n);
+      }
       list.appendChild(item);
       i++;
       continue;
