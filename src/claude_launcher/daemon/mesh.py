@@ -1697,6 +1697,20 @@ class Mesh:
         return index
 
 
+def _beads_strip(text: str) -> str:
+    """``text`` without a board relay's wire reason token.
+
+    A refusal that crossed hops carries ``[[beads-reason:...]]``
+    (``beads_relay.wire_reason``); that is transport, and a message a
+    settings row shows must not contain it. Imported lazily because
+    ``beads_relay`` imports nothing from here but the module graph is wide
+    and this helper is only reached on a failure path.
+    """
+    from . import beads_relay
+
+    return beads_relay.strip_wire(text)
+
+
 def _duplicate_finder(lister) -> Optional[object]:
     """The object that can answer "is this name on more than one relay".
 
@@ -8561,6 +8575,97 @@ class MeshManager:
             )
         return self._lease_apply(mesh, op, key, holder, ttl, note)
 
+    async def probe_remote_boards(self, machine: str) -> dict:
+        """What ``machine`` says it serves, asked over the link (read-only).
+
+        The OUTBOUND half of :meth:`peer_beads_probe`: ``POST /peer/beads``
+        with no board, so nothing on the far side is written. Returns the
+        shape the setter judges — ``reachable`` says whether an answer came
+        back at all (only that may refuse a save), ``serves`` is the per-board
+        readiness map, and ``boards`` is the names that are ready.
+
+        ``reachable: False`` carries a ``beads_relay.REASONS`` word so the
+        caller can tell "no link" from "the call failed": the same vocabulary
+        the call path uses (there is no second one).
+        """
+        try:
+            answer = await self.peer_http_json(machine, "/peer/beads", {})
+        except MeshError as exc:
+            text = str(exc)
+            reason = "duplicate" if "registered on" in text else "no_link"
+            if self.peer_transport is None:
+                reason = "no_link"
+            return {"reachable": False, "reason": reason, "boards": [],
+                    "serves": {}, "served": [], "detail": _beads_strip(text)}
+        except Exception as exc:      # noqa: BLE001 -- "could not ask"
+            return {"reachable": False, "reason": "unreachable", "boards": [],
+                    "serves": {}, "served": [], "detail": _beads_strip(str(exc))}
+        rows = answer.get("boards") if isinstance(answer, dict) else None
+        serves: Optional[dict] = {}
+        ready: List[str] = []
+        #: Every board the host will HAND OUT, ready or not. The setter judges
+        #: "does the host have a route for this name", and a board that is
+        #: merely not ready right now still has one — refusing the save on
+        #: ``boards`` (ready-only) would make a transient bd outage look like
+        #: the wrong board name.
+        served: List[str] = []
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                board = str(row.get("board") or "")
+                if not board:
+                    continue
+                serves[board] = bool(row.get("ready"))
+                served.append(board)
+                if row.get("ready"):
+                    ready.append(board)
+        else:
+            # An answer with no boards list is not an answer this can judge.
+            return {"reachable": False, "reason": "unreachable", "boards": [],
+                    "serves": {}, "served": [],
+                    "detail": "the peer's probe answer had no 'boards' list"}
+        return {"reachable": True, "reason": "", "boards": ready,
+                "serves": serves, "served": served, "detail": ""}
+
+    async def peer_beads_probe(
+        self, name: str, machine: str, token: str,
+    ) -> dict:
+        """Which of this host's boards it will actually hand out, right now.
+
+        The READ-ONLY counterpart of :meth:`peer_beads_accept`
+        (claunch-6hhbz.2 step 3). The settings screen needs to ask "would this
+        host serve board X" BEFORE pointing a board here, and the only other
+        question available was ``RemoteBackend.available()``, which answers
+        whether a link is wired — not whether a board would answer.
+
+        ``available()`` being insufficient is the whole reason this does a
+        round trip: each board's ``ready`` operation is actually made, and the
+        answer is the ``beads_relay.REASONS`` layer that failed, so the caller
+        gets "not_ready" rather than a bare ``False``. Nothing is written: the
+        operation list is a read whitelist (``OPERATIONS``) and ``ready`` is
+        the same probe ``BoardRoute.ready`` uses.
+
+        The shape is ``{relay: "beads", boards: [{board, ready, reason}]}``,
+        and only the boards the GATE names appear — a board the host would
+        refuse with 403 is not reported as available.
+        """
+        from . import beads_relay
+
+        mesh = self._inbound(name, machine, token)
+        self._check_link_token(mesh, machine, token)
+        rows = []
+        for route in beads_relay.routes():
+            entry = {"board": route.board, "ready": False, "reason": ""}
+            try:
+                await beads_relay.call(route, "ready", {"limit": 1})
+                entry["ready"] = True
+            except beads_relay.RelayError as exc:
+                entry["reason"] = exc.reason
+                entry["detail"] = beads_relay.strip_wire(str(exc))
+            rows.append(entry)
+        return {"relay": "beads", "boards": rows}
+
     async def peer_beads_accept(
         self, name: str, machine: str, token: str, board: str, op: str,
         payload: Optional[dict] = None,
@@ -8591,6 +8696,12 @@ class MeshManager:
             route = beads_relay.route_for(board)
         except beads_relay.BoardRouteUnknown as exc:
             raise MeshError(str(exc)) from None
+        except beads_relay.BoardRouteNotAllowed as exc:
+            # The board is real but no relay row hands it out
+            # (``daemon.relays[].allow_boards``, off by default). Carried with
+            # the same wire token as any other refusal so the caller sees
+            # ``refused`` rather than re-guessing it from prose.
+            raise MeshError(beads_relay.wire_reason(exc)) from None
         try:
             return await beads_relay.call(route, op, payload)
         except beads_relay.RelayError as exc:

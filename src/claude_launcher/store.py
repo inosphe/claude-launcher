@@ -85,6 +85,7 @@ from __future__ import annotations
 
 import copy
 import datetime
+import logging
 import re
 import time
 from pathlib import Path
@@ -95,6 +96,8 @@ import yaml
 from urllib.parse import urlsplit
 
 from . import atomic, config
+
+log = logging.getLogger(__name__)
 
 #: Schema version this build writes. 1: providers carry a Claude ``env``;
 #: 2: providers carry the harness-neutral spec (see ``migrate_config``).
@@ -677,6 +680,14 @@ DAEMON_DEFAULTS = {
     "beads_auto_issue": True,
     "beads_winddown": True,
     "beads_winddown_grace": 120.0,
+    # The one-time `claunch-default` allow_boards backfill
+    # (claunch-6hhbz.2). A marker, NOT a setting: the value written when the
+    # migration ran, and its presence is what stops it running again. The
+    # default is the EMPTY STRING, never None: a YAML ``null`` reads back as
+    # None, and a check comparing against ``str(None)`` would disagree with a
+    # file that holds a bare ``null`` -- re-running would re-enable a board an
+    # operator had turned off. Any non-empty value means "already ran".
+    "beads_allow_migrated": "",
     # How long a browser login to the web UI lasts (daemon/api.py
     # ``h_auth_session``): days as a number, and 0 or less means the login
     # never expires (a browser-session cookie, which is what the daemon
@@ -984,6 +995,38 @@ def daemon_config(doc: Optional[dict] = None) -> dict:
     return merged
 
 
+#: The relay entry key naming the boards that relay may be handed
+#: (claunch-6hhbz.2 step 1). A list of board NAMES.
+#:
+#: ABSENT MEANS NONE, and that is the contract: before this key existed the
+#: only thing deciding what went out was whether a board had a
+#: ``beads.boards`` override, and widening that answer without a gate would
+#: have put every workspace board on every connected machine in one commit.
+#: An old config file has no such key, so an upgrade changes nothing.
+ALLOW_BOARDS_KEY = "allow_boards"
+
+
+def _normalize_allow_boards(raw) -> List[str]:
+    """The board names a relay may hand out, stripped of anything unusable.
+
+    Same narrowing ``beads_db._remote_section`` applies to ``beads.remote``: a
+    non-string is DROPPED rather than stringified, because ``str(123)`` would
+    turn a typo into a board called ``"123"`` and a caller would then be
+    refused for a name nobody meant. An empty result means the relay hands
+    out nothing, which is the default.
+    """
+    if not isinstance(raw, (list, tuple)):
+        return []
+    seen: List[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if name and name not in seen:
+            seen.append(name)
+    return seen
+
+
 def _normalize_relay(entry: dict, index: int) -> dict:
     """One relay entry with its local handle (``id``) filled in.
 
@@ -992,10 +1035,22 @@ def _normalize_relay(entry: dict, index: int) -> dict:
     legitimately register this daemon under the same name, so the name cannot
     identify a config row. An entry that does not carry one gets ``relay1``,
     ``relay2`` ... by position.
+
+    ``allow_boards`` is normalized to a list of board names WHEN PRESENT, so
+    every reader sees one shape and the narrowing rule lives in one place. An
+    entry that does not carry the key is left without it: an absent key and
+    ``[]`` mean the same thing to every reader (``store.allow_boards`` and
+    ``store.allowed_boards`` answer ``[]`` for both), and injecting the empty
+    key here would write it into the file on the next relay save — a shape
+    change for a key the operator never set (D5).
     """
     out = dict(entry)
     ident = str(out.get("id") or "").strip()
     out["id"] = ident or f"relay{index + 1}"
+    if ALLOW_BOARDS_KEY in out:
+        out[ALLOW_BOARDS_KEY] = _normalize_allow_boards(
+            out.get(ALLOW_BOARDS_KEY)
+        )
     return out
 
 
@@ -1173,6 +1228,234 @@ def remove_relay(relay: str) -> bool:
 
     update(_mutate)
     return removed
+
+
+def _relay_rows_raw(doc: dict) -> List[dict]:
+    """The relay row dicts of ``doc`` as the FILE holds them.
+
+    No copy, no normalization and — the point — no migration: a caller that
+    only wants to change one key of one row must not silently turn a legacy
+    ``daemon.relay`` block into ``daemon.relays: [...]``, because that is a
+    storage-shape change the operator never asked for (claunch-6hhbz.2 D5).
+    """
+    daemon = doc.get("daemon")
+    if not isinstance(daemon, dict):
+        return []
+    rows = daemon.get("relays")
+    if isinstance(rows, list):
+        return [r for r in rows if isinstance(r, dict)]
+    legacy = daemon.get("relay")
+    if isinstance(legacy, dict) and legacy:
+        return [legacy]
+    return []
+
+
+def _find_relay_raw(doc: dict, relay: str) -> Optional[dict]:
+    """The raw row ``relay`` addresses, by ``id`` else by position."""
+    for i, row in enumerate(_relay_rows_raw(doc)):
+        ident = str(row.get("id") or "").strip() or f"relay{i + 1}"
+        if ident == relay:
+            return row
+    return None
+
+
+def allow_boards(relay: str, doc: Optional[dict] = None) -> List[str]:
+    """The boards relay row ``relay`` may hand out; ``[]`` when it may not.
+
+    The gate's read side. An unknown handle and a row with no
+    ``allow_boards`` answer the same empty list on purpose: "this relay is not
+    configured to hand out boards" is one state, and a caller has nothing
+    different to do with the two.
+    """
+    ident = str(relay or "").strip()
+    if not ident:
+        return []
+    for row in relays_config(doc):
+        if row["id"] == ident:
+            return list(row.get(ALLOW_BOARDS_KEY) or [])
+    return []
+
+
+def allowed_boards(doc: Optional[dict] = None) -> List[str]:
+    """Every board ANY configured relay may hand out, in config order.
+
+    This is what the inbound board route consults. The relay a peer call
+    arrived on cannot be told from the request: a relay bridge delivers plain
+    HTTP to this daemon's own port and carries no uplink identity
+    (``peer_client.build_request`` writes none, and the relay ingress does not
+    add one), so the per-relay choice cannot be enforced per call yet. The
+    UNION keeps the gate's contract intact — a board goes out only if some
+    row names it, so an operator who turns every row off closes the route —
+    and it is deliberately the narrow answer rather than "everything".
+
+    When an inbound request does learn its relay, ``beads_relay.routes`` takes
+    the handle and this function stops being the only answer.
+    """
+    seen: List[str] = []
+    for row in relays_config(doc):
+        for name in row.get(ALLOW_BOARDS_KEY) or []:
+            if name not in seen:
+                seen.append(name)
+    return seen
+
+
+def set_allow_boards(relay: str, boards) -> List[str]:
+    """Set which boards relay row ``relay`` may hand out; returns the stored
+    list.
+
+    Writes ONE key through :func:`update`, so ``token``, ``url``,
+    ``verify_tls`` and the row's ``id`` survive the round trip — replacing the
+    whole row (what a "save the relay settings" form would do) is how a
+    secret gets dropped by a screen that never showed it.
+
+    An empty ``boards`` REMOVES the key instead of storing ``[]``: an absent
+    key and an empty list mean the same thing by the contract above, and
+    writing the empty form keeps a config file that never used this feature
+    from growing a line for it.
+    """
+    ident = str(relay or "").strip()
+    if not ident:
+        raise ValueError("a relay handle is required")
+    names = _normalize_allow_boards(list(boards or []))
+
+    def _mutate(doc: dict) -> None:
+        target = _find_relay_raw(doc, ident)
+        if target is None:
+            # Refused rather than created: an allow list on a relay that does
+            # not exist would be silently inert, and the caller would read a
+            # successful save as "the gate is set".
+            raise ValueError(f"relay {ident!r} is not configured")
+        if names:
+            target[ALLOW_BOARDS_KEY] = list(names)
+        else:
+            target.pop(ALLOW_BOARDS_KEY, None)
+
+    update(_mutate)
+    return names
+
+
+def drop_board_settings(board: str) -> None:
+    """Forget every per-board setting for ``board``, across all three places.
+
+    Called when a workspace is removed (claunch-6hhbz.2's defect 3). The
+    directory is going away from the registry, so its override
+    (``beads.boards``), its remote declaration (``beads.remote``) and its
+    entries in every relay's ``allow_boards`` are all stale — and the third is
+    the dangerous one: re-registering the same name later would put it back on
+    the wire with nobody re-deciding that.
+    """
+    name = str(board or "").strip()
+    if not name:
+        return
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("beads")
+        if isinstance(block, dict):
+            for key in ("boards", "remote"):
+                rows = block.get(key)
+                if isinstance(rows, dict):
+                    rows.pop(name, None)
+                    if not rows:
+                        block.pop(key, None)
+            if not block:
+                doc.pop("beads", None)
+        daemon = doc.get("daemon")
+        if not isinstance(daemon, dict):
+            return
+        # Both shapes: a file still on the legacy single block has the same
+        # key, and looking only at the list would leave it behind.
+        candidates = []
+        rows = daemon.get("relays")
+        if isinstance(rows, list):
+            candidates.extend(r for r in rows if isinstance(r, dict))
+        legacy = daemon.get("relay")
+        if isinstance(legacy, dict):
+            candidates.append(legacy)
+        for row in candidates:
+            names = row.get(ALLOW_BOARDS_KEY)
+            if not isinstance(names, list):
+                continue
+            kept = [n for n in names if n != name]
+            if kept:
+                row[ALLOW_BOARDS_KEY] = kept
+            else:
+                row.pop(ALLOW_BOARDS_KEY, None)
+
+    update(_mutate)
+
+
+def migrate_default_board_allow() -> dict:
+    """Turn ``claunch-default`` on for the relays that can carry it — ONCE.
+
+    The rationale (claunch-6hhbz.2, D6=A): before ``allow_boards`` existed the
+    one board that actually went out was :data:`beads_db.DEFAULT_BOARD`, because
+    it had a ``beads.boards`` override and ``routes()`` served overrides only.
+    A gate whose default is OFF cuts that — and the side that gets cut is the
+    one that BREAKS, while the cost of leaving it on is "what already went out
+    keeps going out", which nobody notices because it was already happening.
+    So exactly this one board is moved to explicitly enabled.
+
+    A relay with no editable row (an environment-only uplink) has nowhere to
+    write ``allow_boards``. It is SKIPPED, and the skip is RECORDED rather
+    than passed over: the result carries
+    ``skipped: [{relay, reason: "no_row"}]`` and a log line names it. D6=A:
+    that shape gets no widened storage, and no widened storage means the
+    operator has to be told which relay is silently out of the feature.
+
+    Returns ``{"ran": bool, "marker": str, "enabled": [...],
+    "skipped": [...]}``. ``ran`` is False when the marker was already there —
+    the second run CHANGES NOTHING, which is the point: a board the operator
+    turned off afterwards must stay off.
+    """
+    from . import beads_db
+
+    #: The value written when the pass ran. A timestamp so a config read by
+    #: hand says WHEN, and any non-empty string means "already ran" -- the
+    #: check below never compares against a default that YAML could read back
+    #: as None.
+    marker = datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    result = {"ran": False, "marker": marker, "enabled": [], "skipped": []}
+    doc = load()
+    daemon = daemon_config(doc)
+    if str(daemon.get("beads_allow_migrated") or "").strip():
+        return result
+
+    result["ran"] = True
+    # Every row the FILE can be written back through. ``relays_config`` also
+    # reports environment-only uplinks, and those have no row — matching on
+    # the raw rows is what tells the two apart.
+    raw_rows = _relay_rows_raw(doc)
+    writable = set()
+    for i, row in enumerate(raw_rows):
+        ident = str(row.get("id") or "").strip() or f"relay{i + 1}"
+        writable.add(ident)
+
+    for row in relays_config(doc):
+        ident = row["id"]
+        if ident not in writable:
+            result["skipped"].append({"relay": ident, "reason": "no_row"})
+            log.info(
+                "beads allow_boards backfill: skipping relay %r "
+                "(name=%r url=%r) — reason no_row: it is declared by the "
+                "environment and has no config row to hold the key",
+                ident, row.get("name", ""), row.get("url", ""),
+            )
+            continue
+        existing = list(row.get(ALLOW_BOARDS_KEY) or [])
+        if beads_db.DEFAULT_BOARD in existing:
+            continue
+        set_allow_boards(ident, existing + [beads_db.DEFAULT_BOARD])
+        result["enabled"].append(ident)
+
+    set_daemon_field("beads_allow_migrated", marker)
+    if result["enabled"]:
+        log.info(
+            "beads allow_boards backfill: %s now hand out %r",
+            ", ".join(result["enabled"]), beads_db.DEFAULT_BOARD,
+        )
+    return result
 
 
 def set_daemon_field(key: str, value) -> None:

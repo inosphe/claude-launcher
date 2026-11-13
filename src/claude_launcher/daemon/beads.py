@@ -623,6 +623,23 @@ def workspace_for(cwd: Optional[str]) -> str:
     return found.name if found else ""
 
 
+def _workspace_db(name: str) -> Optional[str]:
+    """The database a registered workspace's board lives at, or ``None``.
+
+    The board registry's default rule, asked by name
+    (:func:`beads_db.workspace_ref`). Needed where a board must be placed but
+    only ``beads.remote`` names it: a remote board is declared by name alone,
+    and a workspace that never set ``beads.boards.<name>`` still has a board.
+    """
+    try:
+        for ws in workspaces.list_all():
+            if ws.name == name:
+                return beads_db.workspace_ref(ws).db
+    except Exception:            # an unreadable config is not a reason to crash
+        return None
+    return None
+
+
 #: The headings a board issue's description is written under, in order.
 #: The workflows' intake reads these exact strings and ``br lint`` expects
 #: them, so they are a contract with something outside this file rather than
@@ -2148,6 +2165,22 @@ class Board:
             return None
         return reason()
 
+    def unavailable_reason_for(self, name: str) -> Optional[str]:
+        """The layer the last failed call for board ``name`` named, by NAME.
+
+        The same answer :meth:`unavailable_reason` gives for a root, asked by
+        board name — which is what a settings row has. It reads the cached
+        :class:`RemoteBackend` for that board rather than resolving a
+        directory, so a row can show its chip without a filesystem probe.
+        ``None`` when the board is local or no such backend has been made
+        (nothing has called it yet, so nothing has failed yet).
+        """
+        backend = self._remotes.get(str(name or "").strip())
+        if backend is None:
+            return None
+        reason = getattr(backend, "unavailable_reason", None)
+        return reason() if reason is not None else None
+
     def _local_missing_reason(self) -> str:
         """The ``br`` absent from this machine, in the relay's own words.
 
@@ -3168,13 +3201,20 @@ class Board:
                 by_root[str(root)] = []
                 order.append(root)
         for name, db in sorted(beads_db.all_remote().items()):
-            declared = beads_db.configured(name)
+            # The root comes from whichever answer the settings have: an
+            # override names the database outright, and a board without one
+            # is a registered workspace whose thread lives at its default
+            # path. Reading ``configured()`` alone skipped the second case
+            # with a debug line, so declaring a default-path workspace remote
+            # sent the CALLS to that machine while the FLEET page showed
+            # nothing (claunch-6hhbz.2 defect 1).
+            declared = beads_db.configured(name) or _workspace_db(name)
             if not declared:
-                # A remote board with no database path in the registry cannot
-                # be placed on the fleet: this daemon has no way to say which
-                # directory it would draw under. It is refused in the settings
-                # rather than guessed at here.
-                log.debug("beads: remote board %s has no db path; skipped", name)
+                # Neither an override nor a registered workspace: this daemon
+                # has no way to say which directory the board would draw
+                # under. Refused in the settings rather than guessed at here.
+                log.debug("beads: remote board %s is neither an override nor "
+                          "a workspace; skipped", name)
                 continue
             root = beads_db.root_of_db(Path(declared))
             if str(root) not in by_root:

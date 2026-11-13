@@ -219,10 +219,31 @@ def derive_name(path: str, taken: Optional[Dict[str, str]] = None) -> str:
 
 
 def check_name(name: str) -> str:
+    """A workspace name as it will be stored, or :class:`WorkspaceError`.
+
+    ``beads_db.DEFAULT_BOARD`` is refused as a NEW name (claunch-6hhbz.2
+    defect 4). It is a reserved board name, not a workspace: ``listing()``
+    splits the two by ``kind`` and draws two rows, but ``/peer/beads/{board}``
+    takes ONE name, so a workspace carrying it makes two boards answer to one
+    route as soon as the route is widened past the override registry.
+
+    Only registration goes through here; an existing entry is found by
+    :func:`find` before this runs (``add`` returns it, a rename keeps it), so
+    a workspace that already carries the name is left exactly as it is.
+    """
     canon = str(name or "").strip()
     if not _NAME_RE.match(canon):
         raise WorkspaceError(
             f"invalid workspace name {name!r}: use letters, digits, '.', '_' or '-'"
+        )
+    # Imported here, not at module scope: ``beads_db`` imports this module,
+    # and the one constant is not worth a cycle.
+    from . import beads_db
+
+    if canon == beads_db.DEFAULT_BOARD:
+        raise WorkspaceError(
+            f"{canon!r} is reserved for the board a directory with no "
+            f"workspace files on — pick another --name"
         )
     return canon
 
@@ -272,7 +293,17 @@ def add(raw_path: str, name: Optional[str] = None) -> Workspace:
 
 
 def remove(name_or_path: str) -> Workspace:
-    """Drop one workspace (by name or by path). The directory is untouched."""
+    """Drop one workspace (by name or by path). The directory is untouched.
+
+    Three per-board settings go with it (claunch-6hhbz.2 defect 3): the
+    ``beads.boards`` override, the ``beads.remote`` declaration and this
+    board's entries in every relay's ``allow_boards``. The registry entry is
+    what made them apply, so leaving them behind is not "keeping a setting
+    for later" — re-registering the same NAME later resurrects all three, and
+    the third puts the board back on the wire with nobody re-deciding that.
+    ``store.drop_board_settings`` is the one place that does it, so a caller
+    that removes a workspace any other way can reach the same cleanup.
+    """
     found = find(name_or_path)
     if found is None:
         known = ", ".join(w.name for w in list_all()) or "none registered"
@@ -288,4 +319,5 @@ def remove(name_or_path: str) -> Workspace:
                 doc.pop("workspaces", None)
 
     store.update(_mutate)
+    store.drop_board_settings(found.name)
     return found

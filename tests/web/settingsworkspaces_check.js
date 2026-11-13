@@ -61,9 +61,12 @@ const CARDS = [
   "keySwitchSettingCard",
   "webdebugSettingCard", "modelTiersCard",
   "providerAffinityCard",
-  "wsAddCard", "projectsCard", "beadsBoardsCard",
+  "wsAddCard", "projectsCard", "beadsBoardsPointer",
 ];
-const WORKSPACE_CARDS = ["wsAddCard", "projectsCard", "beadsBoardsCard"];
+/* claunch-6hhbz.2: the board EDITOR moved to Settings ▸ Beads. The Workspaces
+   page keeps a pointer card (a count and a link), and that is what this list
+   now names. */
+const WORKSPACE_CARDS = ["wsAddCard", "projectsCard", "beadsBoardsPointer"];
 const settingsView = el("div", "ws-view");
 const pageView = el("div", "workspaces-view");
 let view = settingsView;
@@ -105,7 +108,7 @@ for (const name of WORKSPACE_CARDS) {
 // Nothing else moved: General keeps every machine setting, and the
 // Workspaces tab carries only the registry's cards.
 assert.deepEqual(general, CARDS.filter((c) => !WORKSPACE_CARDS.includes(c)));
-assert.deepEqual(workspaces, ["wsAddCard", "projectsCard", "beadsBoardsCard"]);
+assert.deepEqual(workspaces, ["wsAddCard", "projectsCard", "beadsBoardsPointer"]);
 // The registry list itself went with them, and is drawn into the page's own
 // view: Settings' view is left as it was.
 drawn("workspaces");
@@ -120,7 +123,7 @@ assert.equal(settingsView.children.some((c) => c.cls === "ws-list"), false,
              "the Registered list left General");
 // Settings' tab strip no longer offers a Workspaces tab.
 const tabs = settingsView.children.find((c) => c.cls.includes("settings-tabs"));
-assert.deepEqual(tabs.children.map((t) => t.text), ["General", "Profiles", "Providers", "Install", "VS Code"]);
+assert.deepEqual(tabs.children.map((t) => t.text), ["General", "Profiles", "Providers", "Beads", "Install", "VS Code"]);
 assert.deepEqual(tabs.children.filter((t) => t.cls.includes("on")).map((t) => t.text),
                  ["General"]);
 // An open Sync panel is drawn right under its workspace's row, and only that one.
@@ -158,7 +161,7 @@ const REFRESHERS = [
   "refreshHarnesses", "refreshLlmSettings", "refreshModelPrices", "refreshSimDefaults", "refreshQaNudge",
   "refreshMegaThread", "refreshFaq", "refreshPromptPresets",
   "refreshPrompterSettings", "refreshStatusChecks", "refreshRagStatus", "refreshRagDisk",
-  "refreshGhStatus", "refreshRelaySettings", "refreshBeadsBoards",
+  "refreshGhStatus", "refreshRelaySettings", "refreshBeadsBoards", "refreshBeadsConnection",
   "refreshProjects", "refreshProfileSettings", "refreshInstallOverview",
   "refreshVscode", "refreshWsGitSummary", "refreshWsUsage",
   "refreshRoleWorkflowSettings", "refreshWslRegStub", "refreshPtyHostSetting",
@@ -191,6 +194,17 @@ assert.deepEqual([...called].sort(),
 called.length = 0;
 octx.openSettings("vscode");
 assert.deepEqual(called, ["refreshVscode"], "the VS Code tab fetches its own state only");
+
+// Settings ▸ Beads (claunch-6hhbz.2) draws from its own joined answer, so it
+// fetches the connection view and not the relay card's state — that answer
+// already carries the gates, and two sources for one screen is the defect
+// the tab exists to close.
+called.length = 0;
+octx.openSettings("beads");
+assert.deepEqual(called, ["refreshBeadsConnection"],
+  "the Beads tab fetches its connection view only");
+assert.equal(called.includes("refreshRelaySettings"), false,
+  "the Beads tab does not fetch the relay card's separate state");
 
 called.length = 0;
 octx.openSettings("");

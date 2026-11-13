@@ -77,13 +77,45 @@ class RelaySettings:
                 "connected": bool(up and up.connected),
                 "effective_url": up.url if up else None,
                 "effective_name": up.name if up else None,
+                # The boards this relay may be handed (claunch-6hhbz.2).
+                # Reported on every row, including one this daemon cannot
+                # connect: the gate is a setting, not a liveness fact.
+                "allow_boards": list(row.get("allow_boards") or []),
             })
         # An environment-only connection has no editable config row.
         for up in live.values():
             result.append({"id": up.id, "url": up.url, "name": up.name,
                            "verify_tls": up.verify_tls, "token_set": True,
-                           "connected": up.connected, "environment_only": True})
+                           "connected": up.connected, "environment_only": True,
+                           # Nowhere to store the key, so it can never be set
+                           # (D6): the row says so instead of showing a
+                           # toggle that would refuse every save.
+                           "allow_boards": [],
+                           "allow_boards_editable": False})
         return {"relays": result, "relay": self.pool.state()}
+
+    async def save_allow_boards(self, ident: str, boards):
+        """Set which boards relay row ``ident`` may hand out (claunch-6hhbz.2).
+
+        Deliberately NOT ``save``: that one takes the whole row (url, token,
+        name) and a screen showing only a board checkbox list would blank the
+        fields it never rendered. This writes one key through
+        ``store.set_allow_boards``, and every other field survives.
+
+        The candidate validation ``save`` does is skipped on purpose: the
+        gate changes no connection parameter, so re-applying the pool here
+        would restart uplinks for a checkbox.
+        """
+        if not isinstance(ident, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ident):
+            raise ValueError("Relay ID must contain 1–64 letters, digits, underscores or hyphens")
+        if boards is not None and not isinstance(boards, (list, tuple)):
+            raise ValueError("allow_boards must be a list of board names")
+        async with self.lock:
+            try:
+                names = store.set_allow_boards(ident, boards or [])
+            except ValueError as exc:
+                raise ValueError(str(exc)) from None
+        return {"id": ident, "allow_boards": names}
 
     async def save(self, body):
         ident = body.get("id")

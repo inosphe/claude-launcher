@@ -185,3 +185,77 @@ def test_routes_require_auth_and_do_not_return_tokens():
             finally:
                 await service.close()
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# the allow_boards gate (claunch-6hhbz.2)
+# --------------------------------------------------------------------------- #
+def test_allow_boards_is_reported_per_row_and_saved_alone():
+    """The gate is on the row's state, and a save touches ONE key.
+
+    ``state()`` must carry it on every row — including one that is not
+    connected — because it is a setting rather than a liveness fact. And the
+    save must not go through ``save`` (which takes the whole row): a screen
+    showing only checkboxes would blank the url and the secret it never
+    rendered.
+    """
+    async def run():
+        service = RelaySettings(9876, lambda pool: None)
+        try:
+            await service.save(payload("work"))
+            assert service.state()["relays"][0]["allow_boards"] == []
+
+            got = await service.save_allow_boards("work", ["alpha", "beta"])
+            assert got == {"id": "work", "allow_boards": ["alpha", "beta"]}
+
+            row = service.state()["relays"][0]
+            assert row["allow_boards"] == ["alpha", "beta"]
+            # The secret and the url survived a screen that showed neither.
+            assert row["token_set"] is True
+            assert row["url"] == "wss://work.example"
+            assert row["name"] == "my-pc"
+
+            # An empty list is how a row is turned OFF, and the key goes away.
+            assert await service.save_allow_boards("work", []) == {
+                "id": "work", "allow_boards": []}
+            assert "allow_boards" not in store.relays_config()[0]
+        finally:
+            await service.close()
+    asyncio.run(run())
+
+
+def test_allow_boards_refuses_an_unknown_relay_and_a_bad_shape():
+    async def run():
+        service = RelaySettings(9876, lambda pool: None)
+        try:
+            with pytest.raises(ValueError):
+                await service.save_allow_boards("ghost", ["alpha"])
+            await service.save(payload("work"))
+            with pytest.raises(ValueError):
+                await service.save_allow_boards("work", "alpha")
+        finally:
+            await service.close()
+    asyncio.run(run())
+
+
+def test_an_environment_only_relay_says_it_cannot_hold_the_key():
+    """D6=A: nowhere to store the key, so the row SAYS so.
+
+    A toggle that refuses every save is worse than a row that names the
+    reason, so the state carries ``allow_boards_editable: False`` and an
+    empty list.
+    """
+    async def run():
+        service = RelaySettings(9876, lambda pool: None)
+        # An uplink the pool holds and the file has no row for.
+        up = relay_uplink.config_from_env_and_dict(
+            {"url": "wss://env.example", "name": "env", "token": "t"},
+            local_host="127.0.0.1", local_port=1,
+        )
+        service.pool.uplinks = [up]
+        rows = service.state()["relays"]
+        env = [r for r in rows if r.get("environment_only")]
+        assert env, rows
+        assert env[0]["allow_boards_editable"] is False
+        assert env[0]["allow_boards"] == []
+    asyncio.run(run())

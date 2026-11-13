@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import quote, urlencode
 
-from .. import beads_db, cli_beads
+from .. import beads_db, cli_beads, store, workspaces
 
 log = logging.getLogger(__name__)
 
@@ -110,11 +110,39 @@ class BoardRouteUnknown(RelayError):
 
     def __init__(self, board: str):
         self.board = board
-        known = ", ".join(sorted(beads_db.all_configured())) or "none"
+        known = ", ".join(
+            sorted(beads_db.all_configured().keys()
+                   | {ws.name for ws in workspaces.list_all()})
+        ) or "none"
         super().__init__(
             "unknown_board",
             f"no board named {board!r} on this daemon — boards are the "
-            f"'beads.boards.<name>' settings this host configured ({known})",
+            f"registered workspaces and the 'beads.boards.<name>' settings "
+            f"this host configured ({known})",
+        )
+
+
+class BoardRouteNotAllowed(RelayError):
+    """The board exists here, but no relay row is configured to hand it out.
+
+    A 403 at the route, not a 400: nothing about the request is malformed and
+    the board is real — the operator simply has not opted this machine in to
+    serving it (``daemon.relays[].allow_boards``, claunch-6hhbz.2 contract ②).
+    The reason is ``refused`` ("remote: refused by policy"), the same word the
+    call policy uses for a refused operation, because from the caller's side
+    the two are one answer: this host will not do it.
+    """
+
+    def __init__(self, board: str, relay: Optional[str] = None):
+        self.board = board
+        self.relay = relay
+        where = f"relay {relay!r}" if relay else "no configured relay"
+        super().__init__(
+            "refused",
+            f"board {board!r} exists on this host, but no relay may hand it "
+            f"out ({where} does not name it) — a board goes out only when "
+            f"'daemon.relays[].allow_boards' names it (the key is off by "
+            f"default)",
         )
 
 
@@ -433,23 +461,88 @@ async def call(route: BoardRoute, operation: str,
     return await asyncio.to_thread(route.request, operation, payload)
 
 
-def route_for(board: str) -> BoardRoute:
+def _workspace_board(name: str, doc: Optional[dict] = None) -> Optional[BoardRoute]:
+    """The route for a board that is a REGISTERED WORKSPACE, or ``None``.
+
+    The override registry (``beads_db.configured``) is not the whole answer:
+    a workspace that never set ``beads.boards.<name>`` still has a board at
+    its default path, and refusing those made the board host unable to hand
+    out the one thing every other surface already shows
+    (:func:`beads_db.listing` draws them, ``Board._group_by_root`` puts them
+    on the fleet). Widening it here is step 2 of claunch-6hhbz.2, and it is
+    only safe together with the ``allow_boards`` gate — without the gate this
+    one line would put EVERY workspace board on every connected machine.
+    """
+    for ws in workspaces.list_all(doc):
+        if ws.name == name:
+            ref = beads_db.workspace_ref(ws, doc)
+            return BoardRoute(board=ref.name, db=ref.db)
+    return None
+
+
+def _route_for_name(name: str, doc: Optional[dict] = None) -> Optional[BoardRoute]:
+    """The route ``name`` resolves to on this host, gate aside.
+
+    An override wins (that is the path the operator chose), then a registered
+    workspace's default board. A name that is neither is not this host's
+    board.
+    """
+    db = beads_db.configured(name) if name else None
+    if db:
+        return BoardRoute(board=name, db=db)
+    if not name:
+        return None
+    return _workspace_board(name, doc)
+
+
+def route_for(board: str, relay: Optional[str] = None) -> BoardRoute:
     """The route for ``board``, or :class:`BoardRouteUnknown`.
 
     The registry is read fresh: it is a setting the operator edits while the
     daemon runs, and a cached answer would keep serving a board that was
     pointed somewhere else or removed.
+
+    ``relay`` is the relay row the CALL arrived on, and the board must be in
+    that row's ``allow_boards`` (``store.allow_boards``). ``None`` means the
+    caller cannot tell which relay it is — the inbound ``/peer/beads`` route
+    is in exactly that position, because a relay bridge delivers plain HTTP
+    to this daemon's own port and carries no uplink identity — and then the
+    union across every row decides (:func:`store.allowed_boards`). Both
+    answers keep the contract's default: a row with no ``allow_boards`` hands
+    out nothing, so the gate being unset closes the route.
     """
     name = str(board or "").strip()
-    db = beads_db.configured(name) if name else None
-    if not db:
+    doc = store.load()
+    route = _route_for_name(name, doc)
+    if route is None:
         raise BoardRouteUnknown(name)
-    return BoardRoute(board=name, db=db)
+    permitted = (
+        store.allow_boards(relay, doc) if relay is not None
+        else store.allowed_boards(doc)
+    )
+    if name not in permitted:
+        raise BoardRouteNotAllowed(name, relay)
+    return route
 
 
-def routes() -> list:
-    """Every board this host will answer for, by name."""
-    return [
-        BoardRoute(board=name, db=db)
-        for name, db in sorted(beads_db.all_configured().items())
-    ]
+def routes(relay: Optional[str] = None) -> list:
+    """Every board this host will answer for ``relay``, by name.
+
+    ``relay`` is REQUIRED IN SPIRIT: the argument-less form means "the union
+    across every configured row", which is what an inbound call that cannot
+    name its relay uses. Leaving an argument-less overload that answers "every
+    board" would keep exactly the door the gate exists to close, so this
+    function has no such mode — ``None`` is the union of the GATES, not the
+    absence of one.
+    """
+    doc = store.load()
+    permitted = (
+        store.allow_boards(relay, doc) if relay is not None
+        else store.allowed_boards(doc)
+    )
+    out = []
+    for name in sorted(permitted):
+        route = _route_for_name(name, doc)
+        if route is not None:
+            out.append(route)
+    return out
