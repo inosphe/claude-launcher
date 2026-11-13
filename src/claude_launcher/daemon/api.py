@@ -19212,6 +19212,11 @@ async def h_beads_issue(request: web.Request) -> web.Response:
     except Exception:  # a family is drawn beside an issue that already answered
         log.exception("beads: family read failed for %s", issue_id)
         family = {"ancestors": [], "children": []}
+    # One listdir per session that ever wrote a report, plus a head read per
+    # hit: on the live fleet (819 report directories) that walk held
+    # the loop for 2.1s (claunch-4p0st.1), so it runs on a worker thread.
+    # It reads only the filesystem, nothing the loop mutates.
+    reports = await asyncio.to_thread(reports_mod.for_issue, issue_id)
     return json_response({
         # The board this issue is on, by name as well as by root: an issue id
         # is unique on its own board and nowhere else, so the panel says which
@@ -19225,7 +19230,7 @@ async def h_beads_issue(request: web.Request) -> web.Response:
         # there (claunch-3hubh).
         "hierarchy": family,
         "sessions": linked,
-        "reports": reports_mod.for_issue(issue_id),
+        "reports": reports,
         # Derived here rather than re-parsed in the page: the front matter's
         # spelling is the daemon's (beads_meta), and a second reader of it in
         # JavaScript is a second place for it to drift.

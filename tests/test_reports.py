@@ -706,6 +706,42 @@ def test_an_issue_hands_back_the_rounds_written_for_it(home):
     asyncio.run(run())
 
 
+def test_an_issue_reads_its_reports_off_the_event_loop(home, monkeypatch):
+    """The walk is one listdir per session that ever wrote a report; on the
+    live fleet it held the loop for 2.1s (claunch-4p0st.1). It runs on a
+    worker thread, and the answer is the same rows."""
+    import threading
+
+    write(reports.dir_for("s121", create=True) / "20260826T051322Z-claunch-j31.html")
+    write(reports.dir_for("s99", create=True) / "20260825T090000Z-claunch-j31.html")
+    threads = []
+    real = reports.for_issue
+
+    def spy(issue):
+        threads.append(threading.get_ident())
+        return real(issue)
+
+    monkeypatch.setattr(reports, "for_issue", spy)
+
+    async def run():
+        client = await _client()
+        loop_thread = threading.get_ident()
+        try:
+            _stub_board(client, {"id": "claunch-j31", "title": "t", "comments": []})
+            resp = await client.get("/api/beads/claunch-j31", headers=BEARER)
+            assert resp.status == 200, await resp.text()
+            doc = await resp.json()
+            assert [r["session"] for r in doc["reports"]] == ["s121", "s99"]
+            assert doc["reports"] == real("claunch-j31")
+            assert threads and loop_thread not in threads, (
+                "reports.for_issue ran on the event loop's thread"
+            )
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_an_issue_nobody_wrote_up_carries_an_empty_list(home):
     async def run():
         client = await _client()
