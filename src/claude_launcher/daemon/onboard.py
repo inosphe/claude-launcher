@@ -543,6 +543,17 @@ def preflight(
     mesh = str(body.get("mesh") or "").strip()
     handle = str(body.get("handle") or "").strip()
     role = str(body.get("role") or "").strip()
+    if (mesh and not role and not handle and parent
+            and not str(body.get("name") or "").strip()
+            and session_name.startswith(parent + "-")):
+        # A child's auto name is the parent's plus a suffix (claunch-yz8ns), so
+        # its leading word is the PARENT's: `lead-b` reads as "a lead" to the
+        # handle inference and would be refused as a second exclusive leader of
+        # the parent's own mesh. That shape now means "named after the parent",
+        # not "the parent's role", so it claims no role — a child named none is
+        # the free role, exactly as an unnameable handle is. A role the request
+        # DOES name (or a handle that says one) is honoured just below.
+        role = FREE_ROLE
     subroles = _subroles(body.get("subroles"))
     workflow = str(body.get("workflow") or "").strip()
     connect = tuple(

@@ -12931,7 +12931,10 @@ async def _create_session(request: web.Request, body: dict) -> Tuple[int, dict]:
             # once the name is on the definition.
             settled_auto = not str(body.get("name") or "").strip()
             try:
-                body["name"] = manager.settle_name(str(body.get("name") or ""))
+                body["name"] = manager.settle_name(
+                    str(body.get("name") or ""),
+                    parent=str(body.get("parent") or "").strip() or None,
+                )
             except ManagerError as exc:
                 return 409 if "already exists" in str(exc) else 400, {"error": str(exc)}
             choice = worktree_mod.default_name(token=body["name"])

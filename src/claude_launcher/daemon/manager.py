@@ -541,6 +541,7 @@ class SessionManager:
         last_input_at: Optional[str] = None,
         delivery_hold: bool = False,
         auto: Optional[bool] = None,
+        parent: Optional[str] = None,
     ) -> Session:
         """Register a session without starting it.
 
@@ -578,6 +579,13 @@ class SessionManager:
         that builds a definition itself — means "read it off the name": empty
         is an auto assignment, filled in is a choice. Only an auto name moves
         the counter.
+
+        ``parent`` is the session this one is being created as a child of, when
+        the definition alone cannot say so — it is the same value
+        :meth:`stage_child` passes to :meth:`settle_name`, and it only matters
+        for an auto name (it decides which counter the name spends). The
+        definition's own ``parent`` is used when this is ``None``, so a
+        caller that only fills the field is still named as a child.
         """
         # The name is reserved here, and only here: every check that could
         # refuse this request has already passed, so a number is spent only on
@@ -587,7 +595,10 @@ class SessionManager:
         requested = str(sdef.name or "")
         if auto is None:
             auto = not requested.strip()
-        name = self._reserve(self.settle_name(requested), auto=auto)
+        holder = parent if parent is not None else (sdef.parent or None)
+        name = self._reserve(
+            self.settle_name(requested, parent=holder), auto=auto, parent=holder
+        )
         sdef = self._resolve_resume(
             SessionDef.from_dict({**sdef.to_dict(), "name": name})
         )
@@ -1594,7 +1605,7 @@ class SessionManager:
         # whether this candidate came from the counter, because a definition
         # with the name already filled in cannot say so on its own.
         requested = str(request.get("name") or "")
-        name = self.settle_name(requested)
+        name = self.settle_name(requested, parent=parent)
         # After the policy and before the record: a checkout is a thing on
         # disk, so it is made only once nothing left can refuse the request.
         child = spawn_mod.make_worktree(child, request, parent=parent, name=name)
@@ -1648,6 +1659,10 @@ class SessionManager:
             # is the only place that still knows it: by now ``name`` is on the
             # definition, where nothing distinguishes it from a person's.
             auto=not requested.strip(),
+            # Which counter that name spends: the child one of the session it
+            # was built from (``parent``, not ``place_under`` -- a quick-fork's
+            # sibling is recorded elsewhere but named off the parent it copied).
+            parent=parent,
         )
 
     def spawn_capabilities(self, parent: str) -> dict:
@@ -1662,13 +1677,15 @@ class SessionManager:
             parent=session.sdef.to_dict() if session else None,
         )
 
-    def settle_name(self, name: str = "") -> str:
+    def settle_name(self, name: str = "", *, parent: Optional[str] = None) -> str:
         """The name a session about to be created will have, checked now.
 
         For a caller that must name something after the session before its
         record exists -- the worktree cut for it -- so a name already taken is
-        refused there rather than later. Empty means the next number the
-        counter would hand out (:meth:`auto_name`).
+        refused there rather than later. Empty means the next name the counter
+        would hand out: ``sN`` for a root (:meth:`auto_name`), and
+        ``<parent>-a`` / ``<parent>-1`` for a child of ``parent``
+        (:meth:`auto_child_name`, claunch-yz8ns).
 
         **Nothing is written here, and no number is spent.** A caller reaches
         this while its request can still be refused (``POST /api/sessions``
@@ -1683,9 +1700,11 @@ class SessionManager:
         misnamed directory, not a lost identity, and it is much cheaper than
         wrecking the naming invariant for every refused request.
         """
-        name = (name or "").strip() or self.auto_name()
-        self._check_name(name)
-        return name
+        given = (name or "").strip()
+        if not given:
+            given = self.auto_child_name(parent) if parent else self.auto_name()
+        self._check_name(given)
+        return given
 
     def auto_name(self) -> str:
         """The next ``sN`` the counter would hand out -- without taking it.
@@ -1703,7 +1722,24 @@ class SessionManager:
             lambda name: name in self._sessions, records=list(self._sessions)
         )
 
-    def _reserve(self, name: str, *, auto: bool) -> str:
+    def auto_child_name(self, parent: str) -> str:
+        """The next name a child of ``parent`` would get -- without taking it.
+
+        The suffix's shape comes from ``parent``'s own depth (root = 0), not
+        from anything about the child: a root's children count in letters
+        (``s12-a``) and everything below in numbers (``s12-a-1``), which is the
+        rule the user asked for (claunch-yz8ns). Its own counter
+        (:func:`session_seq.child_names`) is a high-water mark for the same
+        reason the root one is: ``clear-sessions --logs`` must not hand a
+        child's suffix to a second session.
+        """
+        return session_seq.next_child_name(
+            parent,
+            self.depth(parent),
+            lambda name: name in self._sessions,
+        )
+
+    def _reserve(self, name: str, *, auto: bool, parent: Optional[str] = None) -> str:
         """Make ``name`` real: its directory exists and no other session holds it.
 
         The one place a name becomes a session's. Called from :meth:`stage`,
@@ -1719,6 +1755,12 @@ class SessionManager:
         counter existed) a directory left behind by a cleared session does not
         stop a person from reusing their own name.
 
+        ``parent`` is the session this one is a child of, when the request said
+        so. It decides *which* counter an auto candidate spends: a child's
+        (``session_seq.claim_child``) or the root's (``session_seq.claim``).
+        Read off the name instead it would be a guess — ``s12-a`` is a child's
+        name and also a name a person may type.
+
         An ``auto`` candidate that the filesystem or another record took since
         it was computed is replaced by the next one.
         """
@@ -1726,15 +1768,19 @@ class SessionManager:
             raise ManagerError(f"session {name!r} already exists")
         if not auto:
             return name
-        if session_seq.claim(name, lambda n: n in self._sessions):
+        taken = lambda n: n in self._sessions
+        if parent:
+            base = session_seq.child_base(parent)
+            if session_seq.claim_child(name, base, self.depth(parent), taken):
+                return name
+            return session_seq.allocate_child(parent, self.depth(parent), taken)
+        if session_seq.claim(name, taken):
             return name
         # The candidate was taken between settling and reserving it -- by
         # another process's request, or by a record this check does not see.
         # Ask the counter again rather than failing a request that is otherwise
         # ready to run.
-        return session_seq.allocate(
-            lambda n: n in self._sessions, records=list(self._sessions)
-        )
+        return session_seq.allocate(taken, records=list(self._sessions))
 
     def get(self, name: str) -> AnySession:
         self._recover_claims()
