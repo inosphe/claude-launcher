@@ -26731,10 +26731,36 @@ function fitView() {
   let size = fontSize;
   setRenderFont(size);
   let p = fitAddon.proposeDimensions();
+  if (!p || (p.cols >= term.cols && p.rows >= term.rows)) return;
+  /* One step per pixel of font is a font change and a measurement each, and
+     a measurement is a style recalculation and a layout of the whole page. A
+     foreign grid (another viewer claimed the size) can be a dozen pixels
+     away, so the loop below ran that many times inside one websocket frame —
+     seven rounds of five recalcs, 657 ms of the renderer's main thread in the
+     2026-11-14 trace (claunch-xi94z). The grid a font size renders is
+     inversely proportional to it (the cell pitch is), so one measurement
+     says where the fit lands: `size * cols / term.cols` and
+     `size * rows / term.rows` are the two ceilings and the lower one is the
+     answer. The loop then settles the cell rounding, and a pixel the
+     estimate left behind is given back — never above the reader's size. */
+  const want = Math.min(size * p.cols / term.cols, size * p.rows / term.rows);
+  const target = Math.max(VIEW_FONT_MIN, Math.min(size - 1, Math.floor(want)));
+  if (target < size) {
+    size = target;
+    setRenderFont(size);
+    p = fitAddon.proposeDimensions();
+  }
   while (p && size > VIEW_FONT_MIN && (p.cols < term.cols || p.rows < term.rows)) {
     size -= 1;
     setRenderFont(size);
     p = fitAddon.proposeDimensions();
+  }
+  while (p && size < fontSize && size < Math.ceil(want)) {
+    setRenderFont(size + 1);
+    const up = fitAddon.proposeDimensions();
+    if (!up || up.cols < term.cols || up.rows < term.rows) { setRenderFont(size); break; }
+    size += 1;
+    p = up;
   }
 }
 

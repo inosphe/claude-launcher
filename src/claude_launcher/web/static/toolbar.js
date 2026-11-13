@@ -222,10 +222,17 @@
     header.style.setProperty("--tb-pad", `${PAD[0] - (PAD[0] - PAD[1]) * t}px`);
   }
   // The right padding follows `details` as it is now (squeezed, a glyph),
-  // so its lane shrinks with it instead of in one step.
-  function reserve(details) {
-    const width = details ? details.getBoundingClientRect().width : 0;
-    const value = `${width ? Math.ceil(width + DETAILS_INSET) : 14}px`;
+  // so its lane shrinks with it instead of in one step. The value is
+  // computed from the lane's own width and written once, at the end of a fit
+  // (`reserveAt`): writing it inside the measuring pass below made every pass
+  // two style recalcs and two layouts of the page — the write invalidated,
+  // the read after it re-solved, and the computed padding read after that
+  // re-solved again (claunch-xi94z).
+  function reserveWidth(laneWidth) {
+    return laneWidth ? Math.ceil(laneWidth + DETAILS_INSET) : 14;
+  }
+  function reserveAt(laneWidth) {
+    const value = `${reserveWidth(laneWidth)}px`;
     if (header.style.getPropertyValue("--tb-reserve") !== value) header.style.setProperty("--tb-reserve", value);
   }
   // `⋯` lit as the most urgent lit control it holds (news over a resource).
@@ -255,61 +262,124 @@
       .filter(el => el !== more && el.id !== "term-details" && shown(el));
     const details = document.getElementById("term-details");
     const lane = shown(details) ? details : null;
-    const fits = () => {
-      reserve(lane);
+    // What the row has left over at the squeeze it is in now, and every
+    // visible item's width there, in one read. The pass this replaces wrote
+    // `--tb-reserve` and then read the header's padding back on every call,
+    // and each of those write/read pairs cost the page a style recalculation
+    // and a layout of the whole document; a fit made a dozen of them
+    // (claunch-xi94z). `last` is what the final state is written from.
+    let last = null;
+    // The iconified/overflowed row's widths, when the fit took that path.
+    let settled = null;
+    // The lane's width as the fit left it — the reserve is written from this
+    // once, so it has to follow the lane into its glyph.
+    let laneNow = 0;
+    const measure = () => {
       const style = getComputedStyle(header);
-      const available = header.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      const laneWidth = lane ? lane.getBoundingClientRect().width : 0;
+      const available = header.clientWidth - parseFloat(style.paddingLeft) - reserveWidth(laneWidth);
+      const gap = parseFloat(style.columnGap);
       const visible = items.filter(el => !el.classList.contains("toolbar-overflow"));
       if (!more.classList.contains("hidden")) visible.push(more);
-      const needed = visible.reduce((sum, el) => sum + el.getBoundingClientRect().width, 0)
-        + Math.max(0, visible.length - 1) * parseFloat(style.columnGap);
-      return needed <= available + 0.5;
+      let needed = Math.max(0, visible.length - 1) * gap;
+      const seen = new Map();
+      for (const el of visible) {
+        const width = el.getBoundingClientRect().width;
+        seen.set(el, width);
+        needed += width;
+      }
+      laneNow = laneWidth;
+      last = { room: available - needed, available, needed, gap, widths: seen, laneWidth };
+      return last;
     };
+    const fits = () => measure().room >= -0.5;
     const rank = (el) => MINIMIZE_ORDER.indexOf(key(el));
     const byRank = (list) => [...list.filter(el => rank(el) < 0).reverse(),
       ...list.filter(el => rank(el) >= 0).sort((a, b) => rank(a) - rank(b))];
     const movable = items.filter(el => el.id !== "term-title");
     const glyphOrder = byRank(lane ? [...movable, lane] : movable);
     const leaveOrder = byRank(movable.filter(el => !ROW_PINNED.has(el.id)));
-    if (!fits()) {
-      // 1. Squeeze. The tightest spacing either fits or it does not; when it
-      // does, the least squeeze that fits is found by bisection (the slack
-      // is monotonic in it), so each pixel of column is a step of spacing.
+    const slack = measure().room;
+    if (slack < -0.5) {
+      // 1. Squeeze. The row's room is linear in the squeeze — the column gap,
+      // every control's side padding and the lane's reserve all shrink in
+      // step with it — so its widest and its tightest state describe every
+      // state between them, and the least squeeze that fits is arithmetic.
+      // The bisection this replaces measured twelve more times for the same
+      // answer (claunch-xi94z: each of those was a style recalculation and a
+      // layout of the whole page, and a fit's cost was mostly that).
       setSqueeze(1);
-      if (fits()) {
-        let lo = 0;
-        let hi = 1;
-        for (let i = 0; i < 12; i++) {
-          const mid = (lo + hi) / 2;
-          setSqueeze(mid);
-          if (fits()) hi = mid; else lo = mid;
+      const tight = measure();
+      if (tight.room >= -0.5) {
+        // room(t) = slack + (tight - slack) * t. Solve for half a pixel of
+        // room: the test the row must pass allows the row half a pixel over
+        // (it is a subpixel of rounding), and aiming at that boundary makes
+        // every fit land on the wrong side of it by whichever way the cell
+        // rounding went — that fallback cost the whole saving.
+        setSqueeze(Math.max(0, Math.min(1, (0.5 - slack) / (tight.room - slack))));
+        if (!fits()) {
+          // The lane's reserve is a ceil(), so the model can land up to a
+          // pixel short. Settle the remainder the old way — this path is the
+          // exception, not the cost.
+          let lo = squeeze;
+          let hi = 1;
+          for (let i = 0; i < 12; i++) {
+            const mid = (lo + hi) / 2;
+            setSqueeze(mid);
+            if (fits()) hi = mid; else lo = mid;
+          }
+          setSqueeze(hi);
+          measure();   // the state the row is left in, for `widths` below
         }
-        setSqueeze(hi);
       } else {
         // 2. Iconify, one control at a time. A control whose glyph is no
         // narrower than its label (a label that is already one character)
-        // keeps its label: the glyph would cost width, not save it.
+        // keeps its label: the glyph would cost width, not save it. What is
+        // left over is tracked here rather than measured again: the old code
+        // measured every visible control after every glyph and every menu
+        // move, and each of those passes is a style recalculation and a
+        // layout of the page (claunch-xi94z). Only a control's own two reads
+        // stay.
+        const now = new Map(tight.widths);
+        let avail = tight.available;
+        const room = () => {
+          let sum = 0;
+          let n = 0;
+          for (const [el, width] of now) {
+            if (el.classList.contains("toolbar-overflow")) continue;
+            sum += width;
+            n++;
+          }
+          return avail - (sum + Math.max(0, n - 1) * tight.gap);
+        };
         let done = false;
         for (const el of glyphOrder) {
           const before = el.getBoundingClientRect().width;
           el.setAttribute("data-toolbar-glyph", "");
-          if (el.getBoundingClientRect().width >= before - 0.5) { el.removeAttribute("data-toolbar-glyph"); continue; }
+          const after = el.getBoundingClientRect().width;
+          if (after >= before - 0.5) { el.removeAttribute("data-toolbar-glyph"); continue; }
           iconified++;
-          if (fits()) { done = true; break; }
+          // The lane is not one of `items` — it is what the reserve is taken
+          // from — so it moves `avail` and not the row's sum.
+          if (el === lane) { avail += reserveWidth(before) - reserveWidth(after); laneNow = after; }
+          else now.set(el, after);
+          if (room() >= -0.5) { done = true; break; }
         }
         // 3. Overflow, in the same order, only once nothing is left to
         // iconify. No put-back pass: what is in the menu is always a prefix
         // of the order, so the menu's contents follow the column width alone.
         if (!done) {
           more.classList.remove("hidden");
+          now.set(more, more.getBoundingClientRect().width);
           for (const el of leaveOrder) {
-            if (fits()) break;
+            if (room() >= -0.5) break;
             el.classList.add("toolbar-overflow");
             overflow.push(el);
           }
           // The menu lists them in row order.
           overflow.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
         }
+        settled = now;
       }
     }
     if (menu.matches(":popover-open")) {
@@ -320,7 +390,20 @@
     // stop on the row.
     syncLifeTabstop();
     syncLit();
-    widths = new Map(items.map(el => [el, el.getBoundingClientRect().width]));
+    // The widths this fit left the row with, reused rather than read a second
+    // time: the last measurement (or the iconify/overflow tracking) already
+    // holds them. A control that went into the menu is a `display: none`
+    // zero, as the read found it.
+    widths = new Map(items.map((el) => {
+      if (el.classList.contains("toolbar-overflow")) return [el, 0];
+      if (settled && settled.has(el)) return [el, settled.get(el)];
+      if (last && last.widths.has(el)) return [el, last.widths.get(el)];
+      return [el, el.getBoundingClientRect().width];
+    }));
+    // The right padding the lane needs, written once at the state the row was
+    // left in — after every read of this fit, so it costs no second style
+    // recalculation (claunch-xi94z).
+    reserveAt(laneNow);
     texts = new Map(items.map(el => [el, el.textContent]));
     // Every item's settled size, to keep a width-neutral proof honest: if one
     // of them does move, the next layout says so without anyone reading a

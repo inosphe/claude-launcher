@@ -133,9 +133,14 @@ const header = html.slice(html.indexOf('<div id="term-header"'), html.indexOf(' 
         `a countdown cannot change what fits at ${width}px`);
     }
 
-    /* The two ways the text CAN matter, and both must still re-fit. */
+    /* The two ways the text CAN matter, and both must still re-fit. The count
+       is the fit's measuring pass — one read per item on the row — so the bar
+       is "it measured", not a number of reads: a fit that solved the squeeze
+       arithmetically (claunch-xi94z) measures the row once where the old
+       bisection measured it a dozen times, and a count pinned to the old cost
+       would fail a cheaper row for being cheaper. */
     const grew = await repaint(1280, ["Ⅱ role reminder in 9:59", "Ⅱ role reminder in 10:00"]);
-    assert.ok(grew.reads[1] > 10,
+    assert.ok(grew.reads[1] > 0,
       `a countdown that gains a digit must re-fit (${grew.reads.join(",")} rect reads)`);
     const relabelled = await page.evaluate(async () => {
       const proto = Element.prototype;
@@ -153,7 +158,7 @@ const header = html.slice(html.indexOf('<div id="term-header"'), html.indexOf(' 
       proto.getBoundingClientRect = orig;
       return rects;
     });
-    assert.ok(relabelled > 10,
+    assert.ok(relabelled > 0,
       `a text change that is not a digit swap must re-fit (${relabelled} rect reads)`);
 
     /* To the other state that reaches sameWidths: a row that fits, where no
@@ -186,7 +191,7 @@ const header = html.slice(html.indexOf('<div id="term-header"'), html.indexOf(' 
     assert.deepEqual(fitted.after, { cls: fitted.cls, overflow: fitted.overflow },
       "a countdown cannot change what fits on a row that fits");
     const refitted = await repaint(1920, ["Ⅱ role reminder in 7:10", "Ⅱ role reminder at 7:10"]);
-    assert.ok(refitted.reads[1] > 10,
+    assert.ok(refitted.reads[1] > 0,
       `a relabel on a row that fits must re-fit (${refitted.reads.join(",")} rect reads)`);
 
     console.log(`toolbarrefit_browser: ok (${COUNTDOWN.length} countdown ticks, ` +
