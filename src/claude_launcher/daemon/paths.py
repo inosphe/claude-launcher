@@ -242,6 +242,18 @@ def session_dir(name: str) -> Path:
     return sessions_root() / name
 
 
+def sessions_trash_root() -> Path:
+    """Where an archived session's directory is moved before it is deleted.
+
+    Archive renames ``sessions/<name>`` here on the event loop (one rename on
+    the same file system) and deletes the moved tree on a worker thread
+    (claunch-4p0st.1.1.1). It sits beside :func:`sessions_root` rather than
+    inside it, so the readers that walk that root do not take a moved tree
+    for a session.
+    """
+    return daemon_dir() / "sessions-trash"
+
+
 def session_log(name: str) -> Path:
     """Append-only raw PTY output log for a session."""
     return session_dir(name) / "output.log"
