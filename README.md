@@ -2968,6 +2968,12 @@ daemon:
       token: <home backend_token>
 ```
 
+A relay row also carries `allow_boards`, the list of beads boards it may hand
+out; absent or empty, it hands out none. It is the gate
+[Settings ▸ Beads](#handing-a-board-out-over-a-relay--off-by-default) writes,
+and it is not edited through `claunch daemon relay` — that command owns the
+uplink, not what travels over it.
+
 With several relays the bare `CLAUNCH_RELAY_URL` / `_TOKEN` / `_NAME` names are
 ambiguous — one value cannot mean three uplinks — so they are read only when a
 single relay is configured. Use the per-relay form instead, which always wins:
@@ -3573,8 +3579,53 @@ A workspace has **one issue board**, and the board is a SQLite file:
 That is the default, and it is the file `br` and `claunch beads` were already
 using for a workspace that is a git checkout — nothing moves when you upgrade.
 What is new is that the choice is per workspace and can be changed:
-**Settings ▸ Workspaces ▸ Beads boards** lists one row per registered workspace and lets you
+**Settings ▸ Beads** (`#/settings/beads`) lists one row per registered workspace and lets you
 point any of them at a different database.
+
+That tab is the one place a board's identity is set up and checked. A board's
+identity is three separate keys, and the tab reads and writes all three
+together: which file it is (`beads.boards.<name>`), which machine holds it
+(`beads.remote.<name>`), and which relays on this daemon may hand it out
+(`daemon.relays[].allow_boards`). A collapsed row is the board's name and one
+state chip (`local default`, `path set`, `remote @machine`, `problem`); an
+expanded row carries the location, the host, a **Check connection** probe and
+the per-relay hand-out boxes. A **only what differs from the default** box hides
+the rows that are where they would be anyway. The `bd serve` block at the
+bottom is read-only and says so: its address and token file are environment
+variables (`CLAUNCH_BEADS_SERVE_ADDR`, `CLAUNCH_BEADS_SERVE_TOKEN_FILE`) and
+the token is never returned to the page — only whether one is set. The
+[Workspaces page](#workspaces-where-a-session-may-be-spawned) keeps a one-line
+pointer and a link, so the two pages cannot answer the same question
+differently.
+
+#### Handing a board out over a relay — off by default
+
+`allow_boards` on a relay row is the whole gate. A relay row with no
+`allow_boards`, or an empty one, hands out **nothing**; the key is absent from
+every existing configuration and nothing leaves the machine until an operator
+ticks a board. Widening the route table to registered workspaces (a board with
+no `beads.boards` override used to be refused) and this gate land together,
+because a widening that ran ahead of the gate would publish every workspace
+board to every machine.
+
+One limit is by construction, not by omission: an inbound `/peer/beads` call
+does not carry which relay it arrived on — the relay bridge delivers plain
+HTTP with no uplink identity — so the daemon can only ask whether *some* row
+allows a board. Turning a board off on one relay while another still ticks it
+therefore keeps it going out; to stop it leaving the machine, untick it
+everywhere. The tab's copy says this beside the boxes.
+
+A board name given to a remote host is checked when it is declared, and the
+three outcomes are distinct. The host answers and does not serve that board:
+the save is refused (`400`), because storing it would make every later call
+refuse. The host cannot be reached: the declaration is stored and the row
+shows an **unverified** chip. The host serves it: the declaration is stored and
+that chip is absent. The test is whether the host *has* the board (its route
+table names it), not whether the board answers right now, so a momentary `bd`
+outage does not read as a wrong name. If the host changes afterwards, the chip
+carries the reason the daemon's own vocabulary has (`not_ready`, `unreachable`,
+`unknown_board`, `refused`, and the rest of
+:data:`claude_launcher.daemon.beads_relay.REASONS`).
 
 The field names **the `.db` file itself**, not a directory holding it. A
 directory would leave the filename inside it to be guessed, and a wrong guess
@@ -5382,11 +5433,14 @@ itself is never touched, and sessions already in it keep running. The list
 refreshes in place, so a `claunch workspace add` in a terminal shows up here
 too, and `(daemon cwd)` is always available in the picker.
 
-The Workspaces page also carries the two things keyed by the registry,
-projects and each workspace's beads board, and each row's **Sync** panel
+The Workspaces page also carries one of the two things keyed by the registry,
+projects, and each row's **Sync** panel
 ([repository sync](#syncing-a-repository-across-machines-claunch-reposync)).
+The other one, each workspace's beads board, is set up on
+[Settings ▸ Beads](#each-workspaces-issue-board); the page keeps a one-line
+pointer to it rather than a second editor.
 
-The Settings page has four sections. **General** is the machine's own
+The Settings page has six sections. **General** is the machine's own
 settings.
 **Profiles** (`#/settings/profiles`) is the profile manager: one row per
 profile with its harness, provider, reasoning effort, config directory and
