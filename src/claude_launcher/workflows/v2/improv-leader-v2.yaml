@@ -410,6 +410,9 @@ nodes:
          심사 명령에는 `--allow-target-advance`를 붙인다: 미리보기가 이전 master에서
          만들어졌고 그 뒤 master가 움직였어도, 두 변경이 서로 다른 경로를 바꾸고
          patch id가 같으면 재측정 없이 통과시킨다.
+         게이트 출력을 파이프로 자르지 마라 — `| tail -1` 은 종료 코드를 필터의
+         값으로 바꾼다(파이프 뒤 `$?` 는 tail 의 0 이다). 잘라야 하면 마지막 줄의
+         `exit: N` 을 읽어라. 이 게이트(`merge_ready.py`)는 자기 종료 코드를 출력 마지막 줄에 적는다.
       2a. 후보가 둘 이상이고 증거가 찬 상태이면 미리보기를 겹쳐서 만든다. 첫
          후보를 머지하기 전의 master를 기준으로 나머지 후보의 미리보기를
          `uv run --no-sync python tools/preview_land.py --branch <브랜치> --base master`로
