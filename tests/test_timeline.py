@@ -539,12 +539,27 @@ def test_the_cursor_is_saved_and_the_keyboard_comes_back():
 
 # -- leader landing queue + test window (claunch-mlarx) ----------------------
 
+def _freeze_view_clock(monkeypatch, iso="2026-11-12T12:00:00+00:00"):
+    """Pin the clock ``build_view`` reads so the fixed 2026-11-12 events stay
+    inside its 24-hour view on any day the suite runs (claunch-jih5f.1.1)."""
+    from datetime import datetime as _dt
+    from claude_launcher.timeline import projection
+
+    class _Frozen(_dt):
+        @classmethod
+        def now(cls, tz=None):
+            at = _dt.fromisoformat(iso)
+            return at.astimezone(tz) if tz else at.replace(tzinfo=None)
+
+    monkeypatch.setattr(projection, "datetime", _Frozen)
+
+
 def _landing_run(**kw):
     return {"run": "r-lead", "session": "s29", "scope": "s29@main", "cwd": "/w",
             "workflow": "improv-leader-v2", "status": "running", **kw}
 
 
-def test_the_landing_queue_is_collected_as_status_transitions(tmp_path):
+def test_the_landing_queue_is_collected_as_status_transitions(tmp_path, monkeypatch):
     """The user's ask of 2026-11-12: a leader's landing queue (요청 → 대기 →
     큐 → 완료/거절) on the timeline. The queue's records say what waits now;
     only the run journal says when each record entered each status, so the
@@ -553,6 +568,7 @@ def test_the_landing_queue_is_collected_as_status_transitions(tmp_path):
     from claude_launcher.timeline.collect import Collector
     from claude_launcher.timeline.projection import build_view
 
+    _freeze_view_clock(monkeypatch)
     led = Ledger(tmp_path / "ledger.sqlite3")
     led.put_ref("refs", "meshes", [{"name": "m", "members": [
         {"session": "s29", "role": "leader"}, {"session": "w1", "role": "worker"}]}])
@@ -627,7 +643,7 @@ def test_a_landing_record_with_no_journal_trace_still_gets_one_mark(tmp_path):
     assert row["session"] == "s29"
 
 
-def test_the_test_window_is_collected_as_wait_and_hold_spans(tmp_path):
+def test_the_test_window_is_collected_as_wait_and_hold_spans(tmp_path, monkeypatch):
     """The user's ask of 2026-11-12: every session's test-run waiting window,
     leader-role included. One run yields two intervals -- the wait
     (requested -> acquired) and the hold (acquired -> ended) -- and an
@@ -635,6 +651,7 @@ def test_the_test_window_is_collected_as_wait_and_hold_spans(tmp_path):
     from claude_launcher.timeline.collect import Collector
     from claude_launcher.timeline.projection import build_view
 
+    _freeze_view_clock(monkeypatch)
     led = Ledger(tmp_path / "ledger.sqlite3")
     stub = _StubClient()
     stub.answers["/api/window"] = {
