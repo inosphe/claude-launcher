@@ -1689,6 +1689,7 @@ def build_app(
     r.add_get("/api/rag/status", h_rag_status)
     r.add_post("/api/rag/reindex", h_rag_reindex)
     r.add_post("/api/rag/cancel", h_rag_cancel)
+    r.add_post("/api/rag/compact", h_rag_compact)
     # The GitHub CLI as the daemon sees it (ghcli.py): installed, signed in
     # to each host the registered repositories push to, and what to run when
     # not -- the Settings card behind improv-worker-remote's remote-setup.
@@ -19569,6 +19570,34 @@ async def h_rag_cancel(request: web.Request) -> web.Response:
         {"kind": kind, "root": str(root) if root else None, **result},
         status=200 if result.get("running") else 409,
     )
+
+
+async def h_rag_compact(request: web.Request) -> web.Response:
+    """Merge every open index's segments (zvec's ``optimize``).
+
+    zvec keeps the segment a write batch landed in until something merges it,
+    and each segment reserves its vector files; the live indexes reached 122
+    segments / 4.7 GB for 3,426 documents before the daemon ever asked
+    (claunch-4rie4). A pass now merges on its own past
+    ``rag.COMPACT_AT_SEGMENTS``, and this is the manual path behind
+    ``claunch rag compact``. Body: ``force`` (default true) merges regardless
+    of the threshold. Answers each open index's segment count before and
+    after; merges run one at a time on a worker thread.
+    """
+    service: rag_mod.RagService = request.app["rag"]
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    if not service.configured():
+        return json_error(400, "rag: block not configured (base_url, api_key, embedding_model)")
+    indexes = await service.compact(force=bool(body.get("force", True)))
+    return json_response({
+        "indexes": indexes,
+        "compacted": sum(1 for row in indexes if row.get("compacted")),
+    })
 
 
 async def h_session_beads(request: web.Request) -> web.Response:

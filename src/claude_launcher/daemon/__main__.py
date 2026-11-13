@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import faulthandler
 import logging
 import os
 import sys
 import sysconfig
+import threading
 import time
 from typing import Optional
 
@@ -1236,5 +1238,66 @@ def _successor_env(actual_port: Optional[int]) -> Optional[dict]:
     return {**os.environ, SUCCESSOR_PORT_ENV: str(actual_port)}
 
 
+#: Seconds the exiting daemon gives a background worker before it ends the
+#: process itself.
+#:
+#: ``_close_loop`` deliberately does not join the default executor, but the
+#: interpreter's own exit joins every non-daemon executor thread -- and a
+#: ``pools.background`` worker still inside a zvec/RocksDB call in disk I/O
+#: holds that join. On 2026-11-12 the outgoing daemon was still alive five
+#: minutes after its teardown line, its successor already serving, with one
+#: ``background_3`` thread in D state and the main thread waiting
+#: (claunch-4rie4; the same symptom as claunch-daemon-restart-leftover-
+#: process-6n18k).
+EXIT_GRACE = 15.0
+
+#: Thread-name prefixes whose work can outlive the teardown. The pools prefix
+#: their workers (``background_…``); idle executor threads everywhere else
+#: end promptly once the interpreter sends them their sentinel, so only these
+#: are waited for.
+EXIT_WAIT_PREFIXES = ("background",)
+
+
+def _lingering_threads() -> list:
+    """Non-daemon pool threads still running after the teardown."""
+    return [
+        thread for thread in threading.enumerate()
+        if thread is not threading.main_thread()
+        and not thread.daemon
+        and thread.name.startswith(EXIT_WAIT_PREFIXES)
+    ]
+
+
+def finish_process(code: int, *, grace: float = EXIT_GRACE) -> None:
+    """End the process once the teardown is done, without joining executors.
+
+    Only the real entrypoint calls this: tests run :func:`main` in-process and
+    must keep their interpreter. Waiting here is bounded because unbounded is
+    what this exists to stop; when the grace runs out the threads that
+    outlasted it are named in the log with their stacks (the stacks are what
+    says which call held them -- py-spy needs a privilege this daemon does not
+    have), the logging handlers are flushed, and the process ends itself.
+    Nothing that matters is skipped: the singleton lock is already released,
+    ``daemon.json`` removed and the successor spawned before ``main`` returns.
+    """
+    linger = _lingering_threads()
+    if linger:
+        deadline = time.monotonic() + grace
+        while linger and (remaining := deadline - time.monotonic()) > 0:
+            linger[0].join(min(0.5, remaining))
+            linger = _lingering_threads()
+    if linger:
+        log.warning(
+            "exit: %d thread(s) still running after teardown (%s); ending the process",
+            len(linger), ", ".join(sorted({thread.name for thread in linger})),
+        )
+        try:
+            faulthandler.dump_traceback(all_threads=True)
+        except Exception:  # noqa: BLE001 -- a dump must never block the exit
+            pass
+    logging.shutdown()
+    os._exit(code)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    finish_process(main())
