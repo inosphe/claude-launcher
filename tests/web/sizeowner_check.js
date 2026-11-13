@@ -166,6 +166,61 @@ function build(o) {
     /\$\("m-size"\)\.addEventListener\("click", stealSize\)/.test(src));
 }
 
+/* --- shrinking the glyphs to fit a grid that is not this box's ---------- */
+{
+  /* fitView steps the font down until a foreign grid fits this box. Each step
+     sets the option (xterm re-measures) and proposes dimensions (which
+     measures again), and each measurement is a style recalculation and a
+     layout of the page — the 2026-11-14 trace caught seven rounds of five of
+     them inside one websocket frame, 657 ms (claunch-xi94z). The grid a font
+     size renders is inversely proportional to it, so one measurement says
+     where to land; these hold both halves: the size it lands on is the one
+     the step-by-step search found, and it gets there in a few measurements.
+
+     The cell pitch is modelled as `k / size`, which is what xterm's own
+     measurement approximates (the cell is the glyph's advance, and the glyph
+     scales with the font). */
+  function buildFit({ cols: termCols, rows: termRows, font, kCols, kRows }) {
+    let size = font;
+    const calls = [];
+    const grid = (s) => ({ cols: Math.floor(kCols / s), rows: Math.floor(kRows / s) });
+    const term = { cols: termCols, rows: termRows, options: { fontSize: font } };
+    const fitAddon = {
+      proposeDimensions: () => { calls.push(term.options.fontSize); return grid(term.options.fontSize); },
+    };
+    const api = new Function(
+      "term", "fitAddon", "fontSize", "VIEW_FONT_MIN", "terminalOnScreen",
+      `let setRenderFont = ${slice("setRenderFont")};\n${slice("fitView")}\nreturn fitView;`
+    )(term, fitAddon, font, 4, () => true);
+    api();
+    return { size: term.options.fontSize, calls, grid };
+  }
+  // What the step-by-step loop found: the largest size at or below `font`
+  // whose grid covers the session's.
+  const stepped = (o) => {
+    let s = o.font;
+    while (s > 4 && (Math.floor(o.kCols / s) < o.cols || Math.floor(o.kRows / s) < o.rows)) s -= 1;
+    return s;
+  };
+  for (const c of [
+    { cols: 200, rows: 30, font: 13, kCols: 1300, kRows: 300 },   // 8 steps below the reader's size
+    { cols: 90, rows: 60, font: 13, kCols: 900, kRows: 800 },     // rows bind, not columns
+    { cols: 40, rows: 20, font: 13, kCols: 1300, kRows: 300 },    // already fits: no shrink
+    { cols: 400, rows: 30, font: 13, kCols: 540, kRows: 300 },    // floor: the grid never fits
+  ]) {
+    const got = buildFit(c);
+    const want = stepped(c);
+    check(`fitView lands on the size the step-by-step search found (${JSON.stringify(c)})`,
+      got.size === want, { got: got.size, want, sizes: got.calls });
+    check(`and it does not measure the page once per pixel of font (${JSON.stringify(c)})`,
+      got.calls.length <= 4, { calls: got.calls.length, sizes: got.calls });
+    check(`never above the reader's size (${JSON.stringify(c)})`, got.size <= c.font);
+    check(`and the grid it lands on covers the session's (${JSON.stringify(c)})`,
+      got.size === 4 || (got.grid(got.size).cols >= c.cols && got.grid(got.size).rows >= c.rows),
+      got.grid(got.size));
+  }
+}
+
 if (failures) {
   console.log(`${failures} size-owner check(s) failed`);
   process.exit(1);
