@@ -181,6 +181,27 @@ def test_the_rediscuss_label_is_reserved_for_the_store(store):
         store.patch("s1", "s1", "d1", options=[{"label": P.REDISCUSS, "effect": "e", "risk": "r"}, OPTS[0]])
 
 
+def test_a_choice_answers_the_rediscuss_request_and_clears_it(store):
+    """claunch-ruk2x: the user's re-discussion can be answered by the user
+    themselves -- picking one of the options the session offered. The request
+    settles then; left standing, the pane keeps the node marked 「재논의
+    요청됨」 with its re-discuss button hidden, and a rewrite that says the
+    same thing carries the flag forward again (carry copies it)."""
+    with_default = [{**OPTS[0], "default": True}, OPTS[1]]
+    steps = [{"id": "d1", "kind": "decision", "title": "storage", "options": with_default}]
+    plan(store, steps=steps)
+    asked = store.decide(P.USER, "s1", "d1", 1, choice=P.REDISCUSS)
+    assert asked["node"]["rediscussed"]["at"]
+    chosen = store.decide(P.USER, "s1", "d1", asked["node"]["rev"], choice="B")
+    assert "rediscussed" not in chosen["node"] and chosen["node"]["result"]["choice"] == "B"
+    assert chosen["plan"]["summary"]["waiting_decisions"] == 0
+    # a rewrite that says the same thing keeps the user's choice and does not
+    # resurrect the request with it
+    again = store.set("s1", "s1", chosen["plan"]["revision"], title="Ship X", steps=steps)
+    node = again["steps"][0]
+    assert "rediscussed" not in node and node["result"]["choice"] == "B"
+
+
 def test_clear_and_feedback(store):
     plan(store)
     fb = store.feedback(P.USER, "s1", text="too big", node="s2")

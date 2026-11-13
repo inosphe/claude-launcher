@@ -1006,6 +1006,11 @@ class PlanStore:
                 if node_id not in {n["id"] for n in walk_active(doc.get("steps") or [])}:
                     raise PlanError(f"{node_id} sits under an option that is not the path taken; decide on "
                                     "the decision above it first")
+                # A choice answers a re-discussion request too (claunch-ruk2x):
+                # the user picked among the options the session offered, so the
+                # flag has done its work. Left standing it would keep the next
+                # rewrite from taking a default and hide the re-discuss button.
+                node.pop("rediscussed", None)
                 result = {"choice": choice, "by": USER}
             elif kind == "verify":
                 if verdict not in VERDICTS:
