@@ -1014,8 +1014,7 @@ inputs:
 
 improv-worker-v2는 `코딩 승인`(require_coding_approval), `착지 승인`
 (require_merge_approval — 착지 요청 직전 사용자 승인 게이트, claunch-boxug),
-`리뷰어`(reviewer_profile·reviewer_harness), `라우팅`(session_routing·delegate_profile·
-delegate_model), `PR`(force_pr·force_no_pr·auto_merge) 다섯 블록을 두고, `session_routing`이
+`리뷰어`(reviewer_route), `라우팅`(session_routing·delegate_route), `PR`(force_pr·force_no_pr·auto_merge) 다섯 블록을 두고, `session_routing`이
 `wide`다. 블록의 입력이 하나여도 그 입력은 자기 블록을 갖는다 — 종전에는
 무그룹이던 `require_coding_approval`이 회차 상한(`max_rounds`)과 한 블록에
 짝지어 섰다(claunch-kzun2).
@@ -1066,7 +1065,7 @@ delegate_model), `PR`(force_pr·force_no_pr·auto_merge) 다섯 블록을 두고
   improv-worker-v2의 `require_coding_approval`과 `max_rounds`가 그 예다: 일감마다
   `coding-approval-check`가, 회차마다 회차 루프의 `while`이 그 값을 다시 읽으므로,
   사람이 런 도중에 승인 게이트를 켜면 다음 일감부터 승인을 기다린다.
-  `reviewer_profile`·`reviewer_harness`도 같다(10b). required 입력은 빈 값으로
+  `reviewer_route`도 같다(10b). required 입력은 빈 값으로
   비울 수 없다 — `' , '`처럼 빈 항목만 준 list도 비우는 값으로 본다.
 
 ```yaml
@@ -1212,23 +1211,25 @@ input_constraints:
 목록은 이 머신의 런처 설정에서 읽는다.
 
 ```yaml
-reviewer_profile:  {type: string, default: "", options: {from: profiles, empty: session}}
-reviewer_harness:  {type: string, default: "", options: {from: harnesses, of: reviewer_profile}}
-delegate_profile:  {type: string, default: "", options: {from: profiles, empty: delegate}}
-delegate_model:    {type: string, default: "", options: {from: models, of: delegate_profile}}
+review_profile:  {type: string, default: "", options: {from: profiles, empty: session}}
+review_harness:  {type: string, default: "", options: {from: harnesses, of: review_profile}}
+review_model:    {type: string, default: "", options: {from: models, of: review_profile}}
+reviewer_route:  {type: string, default: "", options: {from: routes}}
 ```
 
 | `from` | 목록 |
 |---|---|
 | `profiles` | profile 이름(`claunch ls`). `NAME:HARNESS` selector는 목록에 없다 |
 | `harnesses` | 그 profile에서 harness 정책(`harness_policy`)이 허용하는 harness. spawn의 `PROFILE:HARNESS` selector가 통과하는 것과 같다 |
+| `routes` | 전역 티어 `tier:<id>`(`model_tiers:`)와 profile 이름. 값은 목록과 대조하지 않고 `tier:<id>` 또는 `PROFILE[:HARNESS][@MODEL]`로 파싱해, 티어가 있는지 또는 그 조합을 실제로 띄울 수 있는지(`model_tiers._check_entry`) 검사한다(`daemon/routing_slots.selection_error`, claunch-cvife.1). `of`·`empty`는 쓰지 않는다 |
 | `models` | 그 profile의 harness가 spawn의 `model`로 받는 값. claude는 preset 다섯(`default`, `small`, `large`, `xlarge`, `subagent`) 전부와 harness의 모델 선택지, codex는 profile의 provider가 모델을 선언한 preset과 harness의 모델 선택지다. 그 밖의 harness는 codex와 같은 규칙이다(`input_options.claude_models`/`codex_models`/`declared_models`) |
 
 - `of`: `harnesses`·`models` 목록이 어느 profile의 것인지를 정하는 상위 입력.
   `from: profiles`인 입력만 쓸 수 있고, 아니면 컴파일 오류다.
-- `empty`: `profiles` 입력이 비었을 때 무엇을 뜻하는지. `session`(기본)은 런을
-  돌리는 세션의 profile, `delegate`는 데몬 설정 `delegate_profile`(없으면 내장
-  기본값)이다. `of`가 없거나 상위 입력이 비면 하위 목록은 이 값의 profile을 쓴다.
+- `empty`: `profiles` 입력이 비었을 때 무엇을 뜻하는지. 값은 `session`(기본, 런을
+  돌리는 세션의 profile) 하나다. 종전의 `delegate`(데몬 설정 `delegate_profile`)는
+  그 설정과 함께 없어졌다(claunch-cvife.1). `of`가 없거나 상위 입력이 비면 하위
+  목록은 이 값의 profile을 쓴다.
 - 검사: 목록 밖의 값은 `enum`과 같이 거절된다. 시작(`inputs.normalize`)과 시작 뒤
   변경(`inputs.settle`) 모두 같다. 시작 뒤에 상위 입력을 바꿔 하위 입력의 값이 새
   목록 밖이 되면 그 변경을 거절한다. 하위 값을 먼저 바꾸거나 비운다.
@@ -4212,20 +4213,24 @@ PR은 닫고 브랜치는 지웠다.
   보드의 `LANDING MEDIUM: local (PR 불가: <사유>)` 코멘트는 `remote-setup`이 그대로
   남긴다.
 
-## 10b. 리뷰어의 profile·harness (improv-worker-v2, claunch-gqgcz)
+## 10b. 리뷰어의 profile·harness (improv-worker-v2, claunch-gqgcz → claunch-cvife.1)
 
 `reviewer-ensure`가 세우는 자식 리뷰어는 기본으로 워커 세션의 profile과 harness를
-물려받는다. 시작 입력 두 개가 그것을 바꾼다.
+물려받는다. 라우팅 slot `improv-worker-v2/reviewer`(10f)가 그것을 바꾼다. 순서는
+시작 입력 → 설정 페이지 slot 설정 → 내장 기본값(워커의 profile)이다.
 
 | 입력 | 값 | 비었을 때 |
 |---|---|---|
-| `reviewer_profile` | profile 이름(`claunch ls`) | 워커의 profile |
-| `reviewer_harness` | harness 이름(`claunch harnesses`) | 리뷰어 profile의 기본 harness |
+| `reviewer_route` | `tier:<id>` 또는 `PROFILE[:HARNESS][@MODEL]` | slot 설정, 그것도 없으면 워커의 profile |
 
-- 전달: 워커는 두 값을 spawn의 `profile` selector 하나로 합친다 — 둘 다 있으면
-  `PROFILE:HARNESS`, profile만 있으면 `PROFILE`, harness만 있으면 `:HARNESS`, 둘 다
-  비었으면 `profile`을 보내지 않는다. `:HARNESS`는 데몬(`spawn.check`)이 부모
-  세션의 profile 이름에 붙여 푼다. 부모에게 profile이 없으면 거절한다.
+- 옛 입력 `reviewer_profile`·`reviewer_harness`는 claunch-cvife.1에서 이 입력 하나로
+  바뀌었다. 옛 이름을 주면 시작·변경 모두 `input 'reviewer_profile' was replaced by
+  'reviewer_route' ...`로 거절된다(`cflow2/inputs.RETIRED_INPUTS`). 별칭은 두지 않는다.
+- 전달: 워커는 `claunch route-slot resolve improv-worker-v2/reviewer --input
+  "${data.inputs.reviewer_route}" --json`의 `selector`를 spawn의 `profile`에, `model`을
+  `model`에 넣는다. `selector`가 비면(기본값) `profile`을 보내지 않는다. 종료 코드 1
+  (쓸 수 있는 엔트리 없음)이면 리뷰어를 세우지 않고 이슈에 `REVIEWER ROUTE FAILED:
+  <사유>`를 남긴다. 종료 코드 2(선언 없음)나 명령이 없으면 profile 없이 세운다.
 - 게이트: selector는 모두 `spawn.allow_profile`의 몫이다(`:HARNESS` 포함). 꺼져
   있으면 spawn이 403으로 거절하고, 워커는 profile 없이 다시 세우지 않는다 —
   이슈에 `REVIEWER PROFILE REFUSED: <selector> — <거절 문구>`를 남기고 넘어가며
@@ -4234,9 +4239,9 @@ PR은 닫고 브랜치는 지웠다.
 - 기존 리뷰어: 응답자 판정이 0이어도 자식 리뷰어 그룹이 비었고 두 입력 중 하나가
   있으면 자식 리뷰어를 세운다. 형제·조상 리뷰어는 사람이 고른 profile로 서 있지
   않고, peer-review는 자식 리뷰어를 먼저 묻는다.
-- 시작 뒤 변경: 두 입력은 `set_by: [user]`다(claunch-gqgcz.1). 사람이 런 도중에
+- 시작 뒤 변경: 이 입력은 `set_by: [user]`다(claunch-gqgcz.1). 사람이 런 도중에
   `claunch cflow2 input --user` 또는 웹 런 페이지의 inputs 편집기로 바꾼다(2.6).
-  에이전트는 쓰지 못한다. `reviewer-ensure`가 회차마다 `${data.inputs.reviewer_*}`를
+  에이전트는 쓰지 못한다. `reviewer-ensure`가 회차마다 `${data.inputs.reviewer_route}`와 slot 설정을
   읽으므로 새 값은 그 뒤에 세우는 리뷰어부터 적용된다. 이미 살아 있는 자식
   리뷰어는 응답자 판정이 0으로 닿아 그대로 다시 쓰이고, 다른 profile로 바꿔
   세우지 않는다.
@@ -4260,8 +4265,7 @@ PR은 닫고 브랜치는 지웠다.
 | 입력 | 값 | 비었을 때 |
 |---|---|---|
 | `session_routing` | true/false | false |
-| `delegate_profile` | profile 이름 | 데몬 설정 `delegate_profile`, 그다음 내장값 `ds4` |
-| `delegate_model` | 모델 프리셋(`default`/`small`/`large`/`xlarge`/`subagent`) 또는 모델 이름 | 데몬 설정 `delegate_model`, 그다음 내장값 `small` |
+| `delegate_route` | `tier:<id>` 또는 `PROFILE[:HARNESS][@MODEL]`(MODEL은 모델 프리셋 `default`/`small`/`large`/`xlarge`/`subagent` 또는 모델 이름) | 라우팅 slot `improv-worker-v2/delegate`의 설정, 그것도 없으면 내장값 `ds4@small` |
 
 - 판정: `session_routing`이 켜지면 `coding-plan`은 `require_coding_approval`과 무관하게
   돌고 `difficulty`(easy/hard), `recommend`(direct/delegate), `why`를 반환한다.
@@ -4283,9 +4287,14 @@ PR은 닫고 브랜치는 지웠다.
   재작업을 요구했을 때 열리고 `rework-direct`/`rework-delegate`/`reject`를 묻는다.
   `reject`는 `coding-plan`으로 돌아간다. `rework-direct` 뒤에는 경로가 direct가 되어
   같은 일감에서 이 게이트가 다시 열리지 않는다.
-- 데몬 설정: `claunch daemon config delegate_profile|delegate_model`, 또는 웹
-  Settings의 "Delegated child session" 카드(`GET/PUT /api/delegate-setting`). 카드는
-  존재하는 profile과 모델 프리셋만 받는다.
+- 해석: `route-delegate`가 `claunch route-slot resolve improv-worker-v2/delegate --input
+  "${data.inputs.delegate_route}" --json`을 부른다(10f). 종료 코드 0이면 그 `selector`와
+  `model`로 위임하고, 1·2이거나 명령이 없으면 `ROUTED: ... → direct — 위임 slot 해석
+  실패`를 남기고 직접 구현한다.
+- 옛 입력 `delegate_profile`·`delegate_model`과 데몬 설정 `daemon.delegate_profile`·
+  `daemon.delegate_model`(`claunch daemon config`, Settings의 "Delegated child session"
+  카드, `GET/PUT /api/delegate-setting`)은 claunch-cvife.1에서 없어졌다. 옛 입력 이름은
+  `delegate_route`를 가리키는 문구로 거절된다. 저장된 옛 설정값의 이전은 10f를 본다.
 - 모델 프리셋 해석(`spawn._resolve_model_preset`, 자식 profile 기준):
   - claude: `default`는 `--model`을 붙이지 않는다(profile의 `ANTHROPIC_MODEL`).
     `small`/`large`/`xlarge`는 `haiku`/`opus`/`fable` 별칭이 되어 profile 환경변수로
@@ -4359,6 +4368,69 @@ PR은 닫고 브랜치는 지웠다.
 |---|---|---|
 | true | `closure-wait`, `seconds` 없음 | 판정 불가 세 번이면 `plan-wait-unclear`(사람이 계속 기다림·진행을 고른다) |
 | false | `closure-wait-timed`, `seconds: 60` | `timeout`·`undecidable` 모두 정산으로 진행한다(저널에 wait 결과가 남는다) |
+
+## 10f. 라우팅 slot (claunch-cvife.1)
+
+워크플로가 자식 세션을 세우는 자리를 최상위 `routing_slots:`에 선언하면, 그 자리의
+profile을 설정 페이지에서 정하고 런 시작 입력으로 덮을 수 있다. slot id는
+`<workflow>/<slot>`이다. 첫 세 slot:
+
+| slot | 사용처 | 시작 입력 | 내장 기본값 |
+|---|---|---|---|
+| `improv-worker-v2/delegate` | `route-delegate` → `delegate-work` 위임 fork | `delegate_route` | `ds4@small` |
+| `improv-worker-v2/reviewer` | `reviewer-ensure`의 자식 리뷰어 | `reviewer_route` | 워커의 profile |
+| `improv-leader-v2/sweep-watch` | 지연 스윕의 작업 감시 세션(`daemon/delayed_sweep.watch_route`) | 없음 | 리더의 profile |
+
+선언(`cflow2/frontend._routing_slots`):
+
+```yaml
+routing_slots:
+  delegate:
+    label: 위임 자식            # 필수
+    help: ...                   # 선택
+    input: delegate_route       # 선택. 선언된 string 입력이어야 한다
+    model: true                 # 선택(기본 true). false면 카드의 profile 모드에 모델 칸이 없다
+    default: {profile: ds4, model: small}   # 'session'(기본) 또는 {profile, model?, harness?}
+```
+
+- 순서: 런 시작 입력 → 설정 페이지 slot 설정 → 선언의 `default`. `default: session`은
+  profile을 넘기지 않는다(세우는 세션의 profile).
+- 설정(최상위 `routing_slots:` 블록, `{version, slots, cursors}`)의 모드:
+  - `profile`: 엔트리 하나(`{profile, model?, harness?}`).
+  - `tier`(수동 티어): slot이 자기 엔트리 목록과 `active`, 전략을 갖는다.
+  - `inherit`(티어 상속): 전역 `model_tiers`의 티어 id 하나와 전략만 갖는다. 엔트리와
+    `active`는 그 티어의 것을 읽으므로 전역 티어를 고치면 slot이 따라간다.
+- 전략: `manual`(active 엔트리), `rotation`(커서부터 차례로, 커서는 `cursors`에
+  `<slot>` 또는 `<slot>|tier:<id>` 키로 저장), `random`. usage-min·usage-max는 없다.
+- 필터: 모든 전략이 먼저 쓸 수 없는 엔트리를 뺀다. 쓸 수 없는 엔트리는 (1)
+  `model_tiers._check_entry`가 거절하는 엔트리, (2) quota 리더가 있고
+  `profile_usage.peek`(캐시만 읽는다, provider 호출 없음)의 마지막 측정에 소진된
+  창(`usage._window_spent`: 100% 이상, 소진 상태, 남은 금액 0 이하)이 있는 엔트리다.
+  `resets_at`이 이미 지난 창은 소진으로 보지 않는다. quota를 읽을 수 없는 엔트리는
+  쓸 수 있는 것으로 본다. `manual`에서 active 엔트리가 쓸 수 없으면 실패한다(다른
+  엔트리로 넘어가지 않는다). 남은 엔트리가 없으면 실패하고 엔트리별 사유를 `skipped`와
+  `error`에 남긴다.
+- 시작 입력 `tier:<id>`는 그 전역 티어를 slot 설정의 전략으로(설정이 없거나 profile
+  모드면 `manual`) 고른다. `PROFILE[:HARNESS][@MODEL]`은 그 조합 하나이고, 띄울 수
+  있는지만 검사한다. profile 모드도 같다(고를 엔트리가 하나라 quota 필터를 쓰지 않는다).
+- 티어 이름 변경: 모델 티어 카드의 PUT이 `renames: {old: new}`를 싣고
+  `model_tiers.save(renames=)`가 같은 저장에서 inherit slot의 티어와 커서 키를 옮긴다.
+  `model_tiers.references()`는 inherit slot마다 `{kind: 'slot', name: <slot id>, where:
+  <전략>}` 행을 더하고, 카드는 이름 변경에 "따라간다", 삭제에 "아무것도 풀리지 않는다"고
+  경고한다.
+- API·UI: `GET /api/routing-slots`(선언된 slot마다 설정과 지금 해석 결과 `preview`,
+  선언이 없어진 설정은 `undeclared: true`로), `PUT /api/routing-slots`(`{slots: {id:
+  setting|null}}`, 전체 교체, 거절은 400과 slot·사유). Settings의 Routing slots 카드가
+  이것을 쓴다.
+- CLI: `claunch route-slot list [--json]`, `claunch route-slot resolve SLOT [--input V]
+  [--json] [--dry-run]`. resolve의 종료 코드는 0(해석됨), 1(쓸 엔트리 없음·잘못된 값),
+  2(선언되지 않은 slot)다. `--dry-run`은 rotation 커서를 옮기지 않는다.
+- 옛 설정의 이전: `daemon.delegate_profile`·`daemon.delegate_model`이 저장 파일에
+  남아 있으면 `GET /api/routing-slots`나 `claunch route-slot`이 처음 읽을 때 한 번
+  (`routing_slots.migrate_once`) `improv-worker-v2/delegate`의 profile 모드 설정으로
+  옮기고 옛 키를 지운다. model만 있으면 profile은 `ds4`로 채운다. slot에 이미 설정이
+  있으면 그 설정을 두고 옛 키만 지운다. 값은 검증 없이 옮기므로, 없어진 profile은
+  카드의 preview 오류로 보인다.
 
 ## 11. 단계
 

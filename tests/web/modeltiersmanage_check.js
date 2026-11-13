@@ -74,6 +74,7 @@ function fresh(overrides = {}) {
     MODEL_TIER_ID_RE: /^[a-z0-9][a-z0-9-]{0,31}$/,
     modelTiersTierDraft: "", modelTiersAddError: "",
     modelTiersRename: { id: "", draft: "", error: "" },
+    modelTiersRenames: {},
     modelTiersYaml: { mode: "", draft: "", error: "" },
     modelTiers: Object.assign({
       block: {
@@ -141,6 +142,29 @@ const last = (ctx) => host(ctx.saves[ctx.saves.length - 1]);
     "the active key moves with the tier; left behind, the server would drop it");
   assert.equal(ctx.asked.length, 0, "an unreferenced tier renames without a question");
   assert.equal(run(ctx, "modelTiersRename.id"), "", "rename mode ends on save");
+  // The save carries the move, so inheriting routing slots follow it
+  // (claunch-cvife.1); a second rename of the same tier is one move.
+  assert.deepEqual(host(run(ctx, "modelTiersRenames")), { economy: "cheap" });
+  run(ctx, `modelTiersStartRename(modelTiers.block.tiers[0]);
+            modelTiersRename.draft = "cheaper";
+            modelTiersCommitRename(modelTiers.block.tiers[0]);`);
+  assert.deepEqual(host(run(ctx, "modelTiersRenames")), { economy: "cheaper" });
+}
+{
+  // A tier a routing slot inherits: the slot follows a rename; a delete
+  // leaves it resolving to nothing (claunch-cvife.1).
+  const ctx = fresh({ references: {
+    heavy: [{ kind: "slot", name: "improv-worker-v2/delegate", where: "rotation",
+              label: "improv-worker-v2/delegate" }],
+  } });
+  run(ctx, `modelTiersStartRename(modelTiers.block.tiers[1]);
+            modelTiersRename.draft = "big";
+            modelTiersCommitRename(modelTiers.block.tiers[1]);`);
+  assert.match(ctx.asked[0], /routing slot improv-worker-v2\/delegate \(rotation\) inherits 'heavy' and will follow the rename/);
+  assert.doesNotMatch(ctx.asked[0], /will not follow/);
+  const del = fresh({ references: ctx.modelTiers.references });
+  run(del, "modelTiersDeleteTier(modelTiers.block.tiers[1])");
+  assert.match(del.asked[0], /resolves to nothing/);
 }
 {
   const ctx = fresh();

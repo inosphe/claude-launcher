@@ -703,13 +703,10 @@ DAEMON_DEFAULTS = {
     # Read once at daemon start.
     "thread_pool_interactive": 0,
     "thread_pool_background": 0,
-    # Where improv-worker-v2's session routing sends an easy task
-    # (claunch-yl0to): the fork child's profile and model preset (one of
-    # provider_spec.MODEL_ROLES, or a model name). The run's start inputs
-    # delegate_profile/delegate_model override these; the web Settings page
-    # edits them. Read by the workflow at each delegation, so LIVE.
-    "delegate_profile": "ds4",
-    "delegate_model": "small",
+    # (delegate_profile / delegate_model lived here until claunch-cvife.1:
+    # the delegated child's profile is now the improv-worker-v2/delegate
+    # routing slot, top-level routing_slots: -- daemon/routing_slots.py moves
+    # a stored value there once.)
     # Post-merge sweeps (delayed_sweep, claunch-yfkt2). Background sweeps are
     # grouped: delayed_sweep_batch_size merges (0 = every merge alone) or the
     # oldest queued merge having waited delayed_sweep_batch_settle seconds.

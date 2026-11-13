@@ -619,13 +619,22 @@ def _finish_skip(st, kw):
     return st
 
 
-def test_routing_declares_three_human_inputs_off_by_default():
-    sch = _chart().meta["inputs"]
+def test_routing_declares_two_human_inputs_off_by_default():
+    chart = _chart()
+    sch = chart.meta["inputs"]
     assert sch["session_routing"]["type"] == "bool"
     assert sch["session_routing"]["default"] is False
-    for name in ("session_routing", "delegate_profile", "delegate_model"):
+    for name in ("session_routing", "delegate_route"):
         assert sch[name]["set_by"] == ["user"], name
-    assert sch["delegate_profile"]["default"] == "" == sch["delegate_model"]["default"]
+    assert sch["delegate_route"]["default"] == ""
+    # claunch-cvife.1: the delegate slot, its input and its built-in default
+    slot = chart.meta["routing_slots"]["delegate"]
+    assert slot["input"] == "delegate_route"
+    assert slot["default"] == {"profile": "ds4", "model": "small"}
+    [prompt] = [n.get("prompt") for nid, n in chart.nodes.items()
+                if nid.rsplit("/", 1)[-1] == "route-delegate"]
+    assert ('claunch route-slot resolve improv-worker-v2/delegate '
+            '--input "${data.inputs.delegate_route}" --json') in prompt
 
 
 def test_routing_without_a_gate_follows_the_plans_recommendation(tmp_path, monkeypatch):

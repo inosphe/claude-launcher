@@ -45,13 +45,16 @@ A ``string`` input may declare ``options: {from, of, empty}``: its value is
 picked from a list the host fills at run time instead of a fixed ``choices``
 (the form draws a combobox, docs/cflow-v2.md 2.6). ``from`` names the list:
 ``profiles`` (the launcher's profiles), ``harnesses`` (the harnesses a
-profile may run) or ``models`` (the model presets and model choices a
-profile's harness takes). ``harnesses`` and ``models`` depend on a profile:
-``of`` names the ``profiles`` input that holds it; without ``of``, or while
-that input is empty, the profile is what an empty value of it means.
-``empty`` on a ``profiles`` input says what that is: ``session`` (default,
-the run's own session's profile) or ``delegate`` (the daemon's
-``delegate_profile`` setting). The lists come from a *catalog* the caller
+profile may run), ``models`` (the model presets and model choices a
+profile's harness takes) or ``routes`` (a routing slot selection,
+claunch-cvife.1: ``tier:<id>`` or ``PROFILE[:HARNESS][@MODEL]`` -- the
+combobox offers the tiers and the profiles, and a value is checked by
+parsing it rather than by list membership, so a typed ``:HARNESS`` /
+``@MODEL`` suffix is accepted when it launches). ``harnesses`` and
+``models`` depend on a profile: ``of`` names the ``profiles`` input that
+holds it; without ``of``, or while that input is empty, the profile is what
+an empty value of it means. ``empty`` on a ``profiles`` input says what
+that is: ``session`` (the run's own session's profile, the only meaning). The lists come from a *catalog* the caller
 hands :func:`normalize` and :func:`settle` (``claude_launcher.input_options``
 builds one); without a catalog the engine does not check them -- the
 engine has no launcher config of its own. A value outside its list is
@@ -127,14 +130,33 @@ LOCK_KEYS = ("by", "in", "value")
 OPT_PROFILES = "profiles"
 OPT_HARNESSES = "harnesses"
 OPT_MODELS = "models"
-OPTION_SOURCES = (OPT_PROFILES, OPT_HARNESSES, OPT_MODELS)
+OPT_ROUTES = "routes"
+OPTION_SOURCES = (OPT_PROFILES, OPT_HARNESSES, OPT_MODELS, OPT_ROUTES)
 #: Lists that are a profile's, and so take ``of``.
 OPTION_DEPENDENT = (OPT_HARNESSES, OPT_MODELS)
 OPTION_KEYS = ("from", "of", "empty")
 #: What an empty ``profiles`` input stands for (``options.empty``).
 EMPTY_SESSION = "session"
-EMPTY_DELEGATE = "delegate"
-EMPTY_MEANINGS = (EMPTY_SESSION, EMPTY_DELEGATE)
+EMPTY_MEANINGS = (EMPTY_SESSION,)
+#: Start inputs retired with a replacement (claunch-cvife.1): naming one is
+#: refused with the new name, never silently accepted -- no alias. Used only
+#: when the schema declares the replacement.
+RETIRED_INPUTS = {
+    "delegate_profile": "delegate_route",
+    "delegate_model": "delegate_route",
+    "reviewer_profile": "reviewer_route",
+    "reviewer_harness": "reviewer_route",
+}
+
+
+def _unknown_input(name: str, schema_: Dict[str, Any]) -> str:
+    """Why ``name`` is not an input of ``schema_``: a retired name points at
+    its replacement."""
+    new = RETIRED_INPUTS.get(str(name))
+    if new and new in (schema_ or {}):
+        return (f"input {name!r} was replaced by {new!r} (claunch-cvife.1): give "
+                f"{new}: 'tier:<id>' or 'PROFILE[:HARNESS][@MODEL]'")
+    return f"unknown input {name!r} (declared: {', '.join(schema_ or {}) or 'none'})"
 #: What ``precheck:`` may name: a readiness check the start form runs before
 #: the user may turn the input on (``gh``: GET /api/tools/gh?cwd= says the
 #: client is installed and signed in to the repository's host). Advisory --
@@ -652,6 +674,9 @@ def _coerce(decl: Dict[str, Any], value: Any, strict: bool = False) -> Tuple[Any
 #: - ``models(profile) -> list | None``
 #: - ``empty_profile(meaning) -> str | None`` -- what an empty ``profiles``
 #:   input stands for (:data:`EMPTY_MEANINGS`); ``None`` when unknown.
+#: - ``routes() -> list`` and ``route_error(value) -> str | None`` -- a
+#:   ``routes`` input's combobox and its check (optional: a catalog without
+#:   them does not check ``routes`` inputs).
 Catalog = Any
 
 
@@ -678,6 +703,9 @@ def option_items(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any], nam
     src = opts.get("from")
     if src == OPT_PROFILES:
         return list(catalog.profiles())
+    if src == OPT_ROUTES:
+        routes = getattr(catalog, "routes", None)
+        return list(routes()) if routes else None
     if src not in OPTION_DEPENDENT:
         return None
     profile = option_profile(schema_, values, name, catalog)
@@ -693,6 +721,10 @@ def _option_error(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any], na
     value = (values or {}).get(name)
     if not decl.get("options") or _is_empty(value):
         return None
+    if decl["options"]["from"] == OPT_ROUTES:
+        check = getattr(catalog, "route_error", None)
+        err = check(value) if check else None
+        return f"{decl['label']} {value!r}: {err}" if err else None
     items = option_items(schema_, values, name, catalog)
     if items is None or value in items:
         return None
@@ -765,7 +797,8 @@ def normalize(schema_: Dict[str, Dict[str, Any]], raw: Optional[Dict[str, Any]],
         return {}, {"_": "inputs must be an object of name -> value"}
     for key in raw:
         if key not in schema_:
-            errors[str(key)] = ("unknown input (declared: "
+            errors[str(key)] = _unknown_input(str(key), schema_) if str(key) in RETIRED_INPUTS \
+                else ("unknown input (declared: "
                                 f"{', '.join(schema_) or 'none'})")
     for name, decl in schema_.items():
         value = raw.get(name)
@@ -829,7 +862,7 @@ def settle(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any], name: str
     list -- the dependent is changed or cleared first."""
     decl = (schema_ or {}).get(name)
     if decl is None:
-        raise InputsError(f"unknown input {name!r} (declared: {', '.join(schema_ or {}) or 'none'})")
+        raise InputsError(_unknown_input(name, schema_))
     if setter not in (decl.get("set_by") or []):
         raise InputsError(f"input {name!r} is fixed when the run starts; its declaration has "
                           f"no set_by: [{setter}]")

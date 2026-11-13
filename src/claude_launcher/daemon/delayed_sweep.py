@@ -136,6 +136,40 @@ def batch_policy(cfg=None):
     return (size, max(0.0, settle)) if size > 0 else None
 
 
+
+#: The routing slot whose setting picks the watcher's profile (claunch-cvife.1):
+#: declared by improv-leader-v2 (``routing_slots.sweep-watch``), set on the
+#: settings page's Routing slots card.
+WATCH_SLOT = "improv-leader-v2/sweep-watch"
+
+
+def watch_route() -> dict:
+    """The ``profile``/``model`` fields of a watcher spawn, from
+    :data:`WATCH_SLOT`; ``{}`` -- the leader's own profile -- when the slot
+    has no setting, is not declared, or resolves to nothing usable. A
+    failure is logged, never raised: the sweep runs whether or not it is
+    watched, and a watcher on the leader's profile beats none."""
+    from . import routing_slots
+
+    try:
+        decl = routing_slots.declaration(WATCH_SLOT)
+        if decl is None:
+            return {}
+        result = routing_slots.resolve(WATCH_SLOT, decl=decl)
+    except Exception as exc:  # noqa: BLE001 - routing must not stop a sweep
+        log.warning("sweep watcher routing: %s", exc)
+        return {}
+    if not result["ok"]:
+        log.warning("sweep watcher routing: %s -- spawning on the leader's profile",
+                    result["error"])
+        return {}
+    out = {}
+    if result["selector"]:
+        out["profile"] = result["selector"]
+    if result["model"]:
+        out["model"] = result["model"]
+    return out
+
 class Clock:
     def __init__(self, manager, queue=None, poll=15, window=None, batch=False, spawn=None, policy=None):
         self.manager = manager
@@ -315,7 +349,8 @@ class Clock:
                 # handle's default.
                 "role": WATCH_ROLE,
                 "cflow_inputs": {"job": job["id"], "database": str(queue.database)},
-                "beads": False}
+                "beads": False,
+                **watch_route()}
 
     async def attend(self, queue, policy):
         """Form batches, then give each unwatched batch tip a child session.

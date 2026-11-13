@@ -258,6 +258,32 @@ def _pooled(profile) -> bool:
         return False
 
 
+def peek(selector: str) -> Optional[dict]:
+    """The newest cached reading for ``selector``, never reaching the provider.
+
+    For a caller that must not cost an account call -- a routing decision
+    (claunch-cvife.1, ``daemon/routing_slots.py``). ``None`` when the profile
+    has no quota reader, no reading was ever taken, the last read failed, or
+    the reading describes another credential than the one the profile holds
+    now. Outside the daemon the in-memory cache is empty, so this answers from
+    the newest history sample (:func:`_entry`), which is the last successful
+    read either way.
+    """
+    try:
+        selected, _provider, key, reader = _resolve(selector)
+    except _ERRORS:
+        return None
+    credential = _credential(selected, reader)
+    with _guard:
+        entry = _entry(key)
+        if entry is None or entry.payload is None:
+            return None
+        if credential is not None and entry.credential is not None \
+                and credential != entry.credential:
+            return None
+        return dict(entry.payload)
+
+
 def fetch(selector: str, *, manual: bool = False) -> tuple[dict, bool, float]:
     """Return normalized usage, throttling automatic reads per account.
 

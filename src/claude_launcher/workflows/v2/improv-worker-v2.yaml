@@ -46,6 +46,22 @@ max_visits: 0
 sides:
   stack: stack-v2
 
+# 이 워크플로가 세션을 세우는 라우팅 자리(claunch-cvife.1, docs/model-routing-tiers.md
+# 6절). 설정 페이지 Routing slots가 이 목록을 읽어 slot마다 profile / 티어(manual) /
+# 티어(상속)을 고르게 한다. 우선순위: 시작 입력(input) → 설정 → default.
+routing_slots:
+  delegate:
+    label: 위임 자식 (session_routing)
+    help: route-delegate가 쉬운 일감을 맡기는 fork 자식의 profile·모델
+    input: delegate_route
+    default: {profile: ds4, model: small}
+  reviewer:
+    label: 자식 리뷰어
+    help: reviewer-ensure가 세우는 자식 리뷰어. 기본값은 이 세션의 profile을 물려받는다
+    input: reviewer_route
+    model: false
+    default: session
+
 # ── v1 스텝 → v2 노드 대응표 ─────────────────────────────────────────────
 # v1 improv-worker.yaml의 41 스텝이 각각 어느 v2 노드(작업 이름, 또는 조합자
 # id)에 실렸는가. tests/test_cflow2_improv_worker.py가 같은 표를 들고 v1
@@ -355,40 +371,27 @@ inputs:
       착지 요청을 부모에게 낸다(부모 착지에 실린다, PR이면 base = 부모 스택 브랜치).
       independent — 대상 브랜치(master) 위에서 작업하고 리더 착지 큐에 직접 요청한다
       (부모는 상태만 본다). 아직 master에 없는 부모 쪽 코드가 필요하면 stacked다
-  # reviewer-ensure가 자식 리뷰어를 세울 때 쓰는 profile/harness(claunch-gqgcz).
-  # 둘 다 비우면 지금처럼 리뷰어가 이 세션의 profile과 harness를 물려받는다.
-  # spawn의 profile selector(PROFILE[:HARNESS], harness만이면 :HARNESS)로
-  # 합쳐 넘기므로 데몬의 spawn.allow_profile 게이트가 그대로 적용된다.
-  # options:는 값을 데몬이 채우는 목록에서 고르게 한다(claunch-iq1xc, docs 2.6):
-  # 폼은 combobox로 그리고, 목록 밖의 값은 시작에서도 런 도중 변경에서도 거절된다.
-  reviewer_profile:
+  # reviewer-ensure가 세우는 자식 리뷰어의 라우팅(claunch-gqgcz → claunch-cvife.1).
+  # 비우면 설정 페이지 Routing slots의 improv-worker-v2/reviewer 설정, 그것도
+  # 없으면 지금처럼 리뷰어가 이 세션의 profile과 harness를 물려받는다.
+  # 옛 입력 reviewer_profile·reviewer_harness는 이 입력으로 바뀌었고 거절된다.
+  # options: routes — 폼은 티어(tier:<id>)와 profile을 combobox로 보이고, 값은
+  # 「PROFILE[:HARNESS][@MODEL]」로 파싱해 실제로 띄울 수 있는지 검사한다.
+  reviewer_route:
     type: string
-    label: 리뷰어 profile
+    label: 리뷰어 라우팅
     group: 리뷰어
     help: >-
-      reviewer-ensure가 세우는 자식 리뷰어의 profile(claunch ls의 이름). 비우면 이 세션의
-      profile을 물려받는다. 다른 profile로 세우려면 ~/.claude-launcher/.claunch.yaml의 spawn.allow_profile이
-      켜져 있어야 한다
-    placeholder: 예) work
+      reviewer-ensure가 세우는 자식 리뷰어의 profile 또는 티어. 'tier:<id>'면 그 전역 티어에서
+      설정 페이지 slot의 전략으로 엔트리를 고르고, 'PROFILE[:HARNESS][@MODEL]'이면 그 조합 하나다.
+      비우면 설정 페이지 Routing slots의 improv-worker-v2/reviewer 설정, 그것도 없으면 이 세션의
+      profile을 물려받는다. 다른 profile로 세우려면 ~/.claude-launcher/.claunch.yaml의
+      spawn.allow_profile이 켜져 있어야 한다
+    placeholder: 예) tier:standard, work:codex
     default: ""
-    options: {from: profiles, empty: session}
+    options: {from: routes}
     # reviewer-ensure가 회차마다 읽으므로, 사람이 런 도중에 바꾸면 그 뒤에 세우는
     # 리뷰어부터 적용된다(claunch-gqgcz.1). 이미 살아 있는 리뷰어는 그대로 쓴다.
-    set_by: [user]
-  reviewer_harness:
-    type: string
-    label: 리뷰어 harness
-    group: 리뷰어
-    help: >-
-      자식 리뷰어의 harness(claunch harnesses의 이름). 비우면 리뷰어 profile의 기본
-      harness다. profile만 비우고 이것만 주면 이 세션의 profile에서 harness만 바꾼다.
-      그 profile이 허용하는 harness여야 한다(목록은 리뷰어 profile, 비었으면 이 세션의
-      profile에서 harness 정책이 허용하는 것이다)
-    placeholder: 예) codex
-    default: ""
-    # 리뷰어 profile을 바꿔 이 값이 그 profile에서 허용되지 않게 되면 그 변경은
-    # 거절된다 — 이 값을 먼저 바꾸거나 비운다.
-    options: {from: harnesses, of: reviewer_profile}
     set_by: [user]
   # 난이도 기반 세션 라우팅(claunch-yl0to). 켜면 coding-plan이 일감마다 난이도와
   # 위임 권장을 내고, 쉬운 일감은 이 세션의 대화를 fork한 자식이 하위 설정으로
@@ -424,35 +427,24 @@ inputs:
       그 조각을 직접 한다. 끄면 기존처럼 이 세션이 혼자 구현한다
     # item이 일감마다 읽으므로 사람이 런 도중에 켜면 다음 일감부터 적용된다.
     set_by: [user]
-  # 위임 자식의 profile과 model preset. 비우면 데몬 설정(웹 Settings의
-  # daemon.delegate_profile / daemon.delegate_model), 그것도 비면 내장
-  # 기본값(store.DAEMON_DEFAULTS)이다. route-delegate가 그 순서로 정한다.
-  delegate_profile:
+  # 위임 자식의 라우팅(claunch-yl0to → claunch-cvife.1). 비우면 설정 페이지
+  # Routing slots의 improv-worker-v2/delegate 설정, 그것도 없으면 내장 기본값
+  # (아래 routing_slots.delegate.default, ds4/small)이다. route-delegate가
+  # `claunch route-slot resolve`로 그 순서를 푼다. 옛 입력 delegate_profile·
+  # delegate_model은 이 입력으로 바뀌었고 거절된다.
+  delegate_route:
     type: string
-    label: 위임 자식 profile
+    label: 위임 자식 라우팅
     group: 라우팅
     help: >-
-      session_routing으로 위임할 때 자식 세션의 profile(claunch ls의 이름). 비우면 데몬
-      설정 delegate_profile(웹 Settings)을 쓴다. 이 세션과 다른 profile이면
-      ~/.claude-launcher/.claunch.yaml의 spawn.allow_profile이 켜져 있어야 한다
-    placeholder: 예) ds4
+      session_routing으로 위임할 때 자식 세션의 profile 또는 티어. 'tier:<id>'면 그 전역 티어에서
+      설정 페이지 slot의 전략으로 엔트리를 고르고, 'PROFILE[:HARNESS][@MODEL]'이면 그 조합 하나다
+      (MODEL은 preset 이름 default·small·large·xlarge·subagent 또는 harness의 모델 선택지).
+      비우면 설정 페이지 Routing slots의 improv-worker-v2/delegate 설정, 그것도 없으면 ds4@small.
+      이 세션과 다른 profile이면 ~/.claude-launcher/.claunch.yaml의 spawn.allow_profile이 켜져 있어야 한다
+    placeholder: 예) tier:economy, ds4@small
     default: ""
-    options: {from: profiles, empty: delegate}
-    set_by: [user]
-  delegate_model:
-    type: string
-    label: 위임 자식 model preset
-    group: 라우팅
-    help: >-
-      위임 자식의 모델. 위임 자식 profile(비었으면 데몬 설정 delegate_profile)의 harness가
-      받는 값만 고를 수 있다. preset 이름(default, small, large, xlarge, subagent)이면 자식
-      profile에서 그 자리의 모델로 바뀐다 — claude는 preset 다섯이 모두 되고, codex와 그 밖의
-      harness는 profile의 provider가 그 role의 모델을 선언한 preset만 된다. 그 harness의 모델
-      선택지(claude의 haiku·sonnet·opus·fable, codex의 luna·sol 등)도 고를 수 있다(preset이
-      아닌 값은 spawn.allow_args 필요). 비우면 데몬 설정 delegate_model(웹 Settings)을 쓴다
-    placeholder: 예) small
-    default: ""
-    options: {from: models, of: delegate_profile}
+    options: {from: routes}
     set_by: [user]
   # 회차의 시뮬레이션 강도(claunch-qrh0a). off가 아니면 full 회차마다 한 번,
   # 착지 매체를 정한 뒤·코딩 전에 sim-check가 sim-run을 동적 호출로 부른다.
@@ -2416,14 +2408,24 @@ nodes:
     title: 구현 주체 확정 (하위 설정 자식)
     prompt: |
       이번 일감은 이 세션의 대화를 fork한 자식이 하위 설정으로 구현한다.
-      자식의 profile과 model을 이 순서로 정한다 — 앞이 비었을 때만 뒤로 간다:
-      1. 시작 입력: delegate_profile 「${data.inputs.delegate_profile}」,
-         delegate_model 「${data.inputs.delegate_model}」
-      2. 데몬 설정(웹 Settings의 위임 카드): `claunch daemon config
-         delegate_profile`, `claunch daemon config delegate_model` — 값이
-         없으면 내장 기본값(ds4 / small)이 출력된다. 명령이 `unknown daemon
-         setting`으로 거절되면(설치본이 이 키를 모르는 버전) 내장 기본값을
-         쓰고 그 사실을 보고에 적는다.
+      자식의 profile과 model은 라우팅 slot `improv-worker-v2/delegate`가 정한다
+      (claunch-cvife.1) — 시작 입력 delegate_route 「${data.inputs.delegate_route}」,
+      그것이 비면 설정 페이지 Routing slots의 그 slot 설정(profile / 티어 manual /
+      티어 상속과 전략), 그것도 없으면 내장 기본값 ds4/small 순서다. 직접 고르지
+      않고 이 명령의 답을 쓴다:
+
+          claunch route-slot resolve improv-worker-v2/delegate --input "${data.inputs.delegate_route}" --json
+
+      종료 코드 0이면 JSON의 `selector`(profile[:harness])가 profile, `model`이
+      model이다(비었으면 model을 넘기지 않는다 — 그 profile의 기본 모델).
+      rotation 전략이면 이 호출이 커서를 한 칸 옮기므로 한 일감에 한 번만 부른다.
+      `skipped`가 있으면(사용 불가로 거른 엔트리) 그 이유를 아래 ROUTED 줄의 근거에
+      덧붙인다. 종료 코드 1이면 쓸 엔트리가 없다(전부 사용 불가, manual이 고른
+      엔트리가 사용 불가, 없는 티어) — 위임하지 않고 route-direct처럼 이 세션이
+      구현한다: 이슈에 `ROUTED: <difficulty 또는 -> → direct — 위임 slot 해석 실패:
+      <error와 skipped 이유>`를 남기고 mode를 direct로 보고한다. 종료 코드 2(이
+      설치본의 워크플로가 slot을 선언하지 않음)나 명령이 없으면 그 출력을 보고에
+      적고 같은 방식으로 direct다.
       model이 preset 이름(default, small, large, xlarge, subagent)이면 그대로
       둔다 — spawn이 자식 profile의 그 자리 모델로 바꾼다(harness마다 다르다:
       claude는 profile이 선언한 그 role의 모델 id, 없으면 그 자리의 별칭
@@ -2433,9 +2435,10 @@ nodes:
       comments add <이슈 id> "ROUTED: <difficulty 또는 -> → <profile>:<model>
       — <근거>"`. mode는 delegate다.
     done_when: |
-      이슈에 `ROUTED: … → <profile>:<model>` 코멘트가 있고 profile·model이 보고에 있다.
+      이슈에 `ROUTED: … → <profile>:<model>`(slot 해석 실패면 `→ direct`) 코멘트가
+      있고 mode와, delegate면 profile·model이 보고에 있다.
     returns:
-      ok: {mode: str, profile: str, model: str, difficulty: "str?"}
+      ok: {mode: str, profile: "str?", model: "str?", difficulty: "str?"}
     effects: [fs.read, board.write]
 
   delegate-work:
@@ -3643,10 +3646,18 @@ nodes:
       · 0 — 할 일이 없다. 출력(어느 그룹이 누구에게 닿는지와 그 관계)을
         보고에 옮기고 넘어간다. 이 런이 앞 회차에 세운 자식 리뷰어가
         살아 있으면 여기서 0이 나오고, 그 리뷰어를 그대로 다시 쓴다.
-        예외: 시작 입력 reviewer_profile·reviewer_harness 중 하나라도
-        있는데 0이 형제·조상 리뷰어로만 닿으면(자식 리뷰어 그룹이 비어
-        있으면) 그 리뷰어는 사람이 고른 profile로 서 있지 않다 — 1과 같이
-        자식 리뷰어를 세운다. peer-review는 자식 리뷰어를 먼저 묻는다.
+        예외: 리뷰어 slot이 profile을 정해 두었는데 0이 형제·조상 리뷰어로만
+        닿으면(자식 리뷰어 그룹이 비어 있으면) 그 리뷰어는 사람이 고른
+        profile로 서 있지 않다 — 1과 같이 자식 리뷰어를 세운다. peer-review는
+        자식 리뷰어를 먼저 묻는다. 「profile을 정해 두었는가」는 커서를
+        옮기지 않는 판정으로 잰다:
+
+            claunch route-slot resolve improv-worker-v2/reviewer --input "${data.inputs.reviewer_route}" --json --dry-run
+
+        답의 `selector`가 비어 있지 않으면 정해 둔 것이다. 이 판정에서
+        `--dry-run`을 빼지 않는다 — rotation 전략이면 커서를 옮기는 resolve가
+        아래 1의 profile 항목에서 한 번 더 불려, 스폰 한 번에 커서가 두 칸
+        움직이고 엔트리가 둘인 티어에서는 늘 같은 엔트리가 고정된다.
       · 1 — 자식 리뷰어를 세운다. `children`으로 남은 슬롯을 본 뒤
         MCP `spawn`(또는 `claunch spawn`)에:
           handle: reviewer-<내 세션>  (이미 있으면 reviewer-<내 세션>-2처럼
@@ -3659,15 +3670,25 @@ nodes:
                           만들지 않는 세션이다)
           fork 없음, worktree 없음 (내 대화를 물려받은 리뷰어는 독립된
                           눈이 아니다; 읽기만 하므로 체크아웃도 필요 없다)
-          profile: 시작 입력 두 개로 정한다 — reviewer_profile
-                   「${data.inputs.reviewer_profile}」, reviewer_harness
-                   「${data.inputs.reviewer_harness}」(claunch-gqgcz).
-                   둘 다 있으면 `<profile>:<harness>`, profile만 있으면
-                   `<profile>`, harness만 있으면 `:<harness>`(데몬이 내
-                   profile에 그 harness를 붙인다), 둘 다 비었으면 이 필드를
-                   넣지 않는다(내 profile·harness를 물려받는다). 그 밖의
-                   이유로 profile을 고르지 않는다. `harness` 필드는 쓰지
-                   않는다 — 데몬이 거절한다.
+          profile: 라우팅 slot `improv-worker-v2/reviewer`로 정한다
+                   (claunch-cvife.1) — 시작 입력 reviewer_route
+                   「${data.inputs.reviewer_route}」, 비면 설정 페이지 Routing
+                   slots의 그 slot 설정, 그것도 없으면 이 세션의 profile:
+
+                       claunch route-slot resolve improv-worker-v2/reviewer --input "${data.inputs.reviewer_route}" --json
+
+                   rotation 전략이면 이 호출이 커서를 한 칸 옮기므로 스폰
+                   한 번에 한 번만 부른다(위 0의 예외 판정은 `--dry-run`이다).
+                   종료 코드 0이고 `selector`가 있으면 이 필드에 그 값을
+                   넣고, `model`이 있으면 `model` 필드에도 넣는다. `selector`가
+                   비었으면 이 필드를 넣지 않는다(내 profile·harness를
+                   물려받는다). 종료 코드 1이면(쓸 엔트리 없음) 리뷰어를
+                   세우지 않고 이슈에 `REVIEWER ROUTE FAILED: <error와 skipped
+                   이유>`를 남긴 뒤 스폰 거절과 같이 넘어간다 — 내 profile로
+                   대신 세우지 않는다(사람이 고른 라우팅을 바꾸는 것은 사람의
+                   몫이다). 종료 코드 2나 명령이 없으면 출력을 보고에 적고 이
+                   필드 없이 세운다. 그 밖의 이유로 profile을 고르지 않는다.
+                   `harness` 필드는 쓰지 않는다 — 데몬이 거절한다.
           task: 아래 문안
         task 문안(그대로 쓰되 <> 안을 채운다):
           너는 <내 세션>의 리뷰어다 — 이 세션이 너를 세운 이유는 리뷰
@@ -3687,11 +3708,11 @@ nodes:
         (`spawn.<키>`) 재시도하지 않는다 — 거절 문구를 보고에 옮기고
         넘어간다: peer-review는 리더에게 가거나 리뷰 없이 통과한다.
         profile을 넣은 스폰이 `spawn.allow_profile`로 거절됐을 때도
-        같다: profile 없이 다시 세우지 않는다(시작 입력은 사람이 고른
+        같다: profile 없이 다시 세우지 않는다(slot의 답은 사람이 고른
         리뷰어다 — 다른 리뷰어로 바꾸는 것은 사람의 몫이다). 이슈에
         `REVIEWER PROFILE REFUSED: <selector> — <거절 문구>`를 남기고,
         보고에 그 문구와 「~/.claude-launcher/.claunch.yaml의 spawn.allow_profile을 켜거나
-        시작 입력을 비우면 선다」를 적는다. profile·harness 이름이 틀려
+        시작 입력·slot 설정을 비우면 선다」를 적는다. profile·harness 이름이 틀려
         400으로 거절되면 그 문구도 같은 방식으로 남긴다.
         스폰한 리뷰어의 profile·harness(`children` 출력의 그 행)를 보고에
         적는다 — 시작 입력이 실제로 적용됐는지 되짚을 근거다.
@@ -3736,7 +3757,7 @@ nodes:
       `claunch cflow2 responders peer-review --role reviewer`의 출력과 종료
       코드가 보고에 있다. 1이었으면 스폰한 자식 리뷰어의 세션·핸들과
       스폰 뒤 다시 잰 출력(0)이, 또는 스폰 거절 문구가 함께 있다.
-      시작 입력 reviewer_profile·reviewer_harness가 있었으면 넘긴 selector와
+      리뷰어 slot이 profile을 정했으면 resolve 출력(source·selector·model)과 넘긴 selector와
       스폰된 리뷰어의 profile·harness(또는 거절 문구)가 있다.
     returns:
       ok: {code: int, reviewer: "str?", profile: "str?"}

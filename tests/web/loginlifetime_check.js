@@ -288,7 +288,7 @@ function build(opts = {}) {
   assert.ok(/\.login-lifetime-settings \.sweep-batch-row,[\s\S]*?border-top: none/
               .test(css), "the first row follows the prose without a divider");
   const narrowAt = css.indexOf("@media (max-width: 820px)",
-                               css.indexOf(".delegate-settings {"));
+                               css.indexOf(".routing-slots {"));
   let depth = 0, narrowEnd = narrowAt;
   for (let i = css.indexOf("{", narrowAt); i < css.length; i++) {
     if (css[i] === "{") depth++;

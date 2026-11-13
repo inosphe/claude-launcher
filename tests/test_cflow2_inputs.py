@@ -175,8 +175,8 @@ def test_worker_v2_groups_the_approval_reviewer_routing_and_pr_inputs():
         # claunch-boxug: the merge approval switch is a concern of its own —
         # it gates the landing request, not the coding start.
         "require_merge_approval": "착지 승인",
-        "reviewer_profile": "리뷰어", "reviewer_harness": "리뷰어",
-        "session_routing": "라우팅", "delegate_profile": "라우팅", "delegate_model": "라우팅",
+        "reviewer_route": "리뷰어",
+        "session_routing": "라우팅", "delegate_route": "라우팅",
         "parallel_fork": "병렬 작업",
         "force_pr": "PR", "force_no_pr": "PR",
         # claunch-ijkge: the auto-merge switch belongs with the two PR
@@ -272,22 +272,25 @@ def test_a_constraint_without_fields_reports_under_the_general_key():
     assert inputs.normalize({}, {}, cons)[1] == {inputs.CONSTRAINT_ERROR_KEY: "never"}
 
 
-def test_worker_v2_declares_the_reviewers_profile_and_harness():
-    """claunch-gqgcz: reviewer-ensure spawns its reviewer with these; empty
-    means the reviewer inherits the worker's profile and harness."""
+def test_worker_v2_routes_its_reviewer_through_the_reviewer_slot():
+    """claunch-gqgcz -> claunch-cvife.1: reviewer-ensure asks the routing slot
+    improv-worker-v2/reviewer, with the start input reviewer_route first;
+    empty means the slot's setting, then the worker's own profile."""
     chart = layers.load("improv-worker-v2")
     sch = chart.meta["inputs"]
-    for name in ("reviewer_profile", "reviewer_harness"):
-        assert sch[name]["type"] == "string" and sch[name]["default"] == ""
-        assert sch[name]["set_by"] == ["user"]  # claunch-gqgcz.1
-    values, errors = inputs.normalize(sch, {"reviewer_harness": "codex"},
-                                      chart.meta["input_constraints"])
-    assert errors == {} and values["reviewer_profile"] == ""
+    assert sch["reviewer_route"]["type"] == "string" and sch["reviewer_route"]["default"] == ""
+    assert sch["reviewer_route"]["set_by"] == ["user"]  # claunch-gqgcz.1
+    assert chart.meta["routing_slots"]["reviewer"]["input"] == "reviewer_route"
+    assert chart.meta["routing_slots"]["reviewer"]["default"] == "session"
     [prompt] = [n.get("prompt") for nid, n in chart.nodes.items()
                 if nid.rsplit("/", 1)[-1] == "reviewer-ensure"]
-    assert "${data.inputs.reviewer_profile}" in prompt
-    assert "${data.inputs.reviewer_harness}" in prompt
-    assert "`:<harness>`" in prompt
+    assert ('claunch route-slot resolve improv-worker-v2/reviewer '
+            '--input "${data.inputs.reviewer_route}" --json') in prompt
+    # The case-0 exception check must not move a rotation cursor: only the
+    # spawn's resolve commits, once per spawn (claunch-cvife.1 review).
+    assert ('claunch route-slot resolve improv-worker-v2/reviewer '
+            '--input "${data.inputs.reviewer_route}" --json --dry-run') in prompt
+    assert "스폰 한 번에 한 번만 부른다" in " ".join(prompt.split())
 
 
 def test_worker_v2_refuses_force_pr_with_force_no_pr():
