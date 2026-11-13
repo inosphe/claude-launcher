@@ -341,6 +341,17 @@ const body = {
   assert.ok(recorded.includes('cached read: 20'));
   assert.ok(recorded.includes('unpriced tokens: 7'));
   assert.ok(recorded.includes('$0.50'));
+  const combined = T.card({ ...cardRow, supported: false });
+  const descendants = (el) => [el].concat(...el.children.map(descendants));
+  const elements = descendants(combined);
+  const charts = elements.filter((el) => el.tag === 'svg');
+  assert.strictEqual(charts.length, 1, 'tokens and cost use the same chart');
+  assert.strictEqual(elements.filter((el) => el.tag === 'polyline').length, 1);
+  const labels = elements.filter((el) => el.tag === 'text').map((el) => el.textContent);
+  assert.ok(labels.includes('Tokens') && labels.includes('Cost ($)'));
+  assert.ok(labels.includes('2026-10-21') && labels.includes('2026-10-22'));
+  assert.ok(labels.includes('$0.50'), 'cost axis is labelled in currency');
+  assert.ok(texts(combined).join('\n').includes('estimated cost ($)'), 'cost legend names its unit');
 
   // Sizes.
   assert.deepStrictEqual([T.sizeText(512), T.sizeText(2048), T.sizeText(3 * 1024 ** 2)],
