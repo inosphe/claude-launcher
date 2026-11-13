@@ -31053,6 +31053,17 @@ $("term-split").addEventListener("pointercancel", endSplitDrag);
    from, so a fresh pane opens above it and the two below stay reachable
    from their heads. */
 let floatZ = 10;               // last z handed out; higher is nearer the reader
+/* The band the windows' ranks live in. It ends below the notice strip's
+   (style.css: #notices 30, #notice-head 31): a run's question is the last
+   thing a reader should lose behind a window, and the reader's own report of
+   2026-11-13 (「floating notification 이 항상 floating 세션 패널 뒤로
+   그려지는데」) was this counter walking past that rank — it started at 10 and
+   rose once per press, so after enough presses every card was behind the
+   floating session panel. The band is walked by interaction and renumbered
+   in the windows' current order when it reaches the top, instead of being
+   walked past (claunch-lseul.2). */
+const FLOAT_Z_MIN = 10;        // where a fresh canvas starts its band
+const FLOAT_Z_MAX = 26;        // renumber before a press would reach this
 const floatWins = new Map();   // window key ("session" | "detail" | pane kind) -> its host
 
 /* Whether a window may be moved here at all: the panes' floating mode, or the
@@ -31122,7 +31133,45 @@ function paintFloatTop() {
 
 function raiseFloatWin(host) {
   if (!host || !host.style) return;
+  if (floatZ >= FLOAT_Z_MAX) renumberFloatWins();
   host.style.zIndex = String(++floatZ);
+}
+
+/* Every window on the canvas, whatever map it lives in: the panes are made as
+   their kinds open (#term-wf), the session's and the details' are markup. */
+function floatWinNodes() {
+  const out = [];
+  if (floatWins && typeof floatWins.forEach === "function") {
+    floatWins.forEach((node) => { if (node) out.push(node); });
+  }
+  for (const id of ["term-session", "detail-win"]) {
+    const node = $(id);
+    if (node && out.indexOf(node) < 0) out.push(node);
+  }
+  return out;
+}
+
+/* Puts the windows back on the band in the order the reader last left them:
+   the rank each one paints at now decides where it lands, so a window that
+   was in front stays in front — only the numbers change, never the order.
+   The band is walked from FLOAT_Z_MIN, so the next press has room again. */
+function renumberFloatWins() {
+  const nodes = floatWinNodes();
+  const rank = (node) => {
+    let z = 0;
+    try {
+      if (typeof getComputedStyle === "function") {
+        const v = parseInt(getComputedStyle(node).zIndex, 10);
+        if (Number.isFinite(v)) z = v;
+      }
+    } catch (e) { z = 0; }
+    return z;
+  };
+  nodes.sort((a, b) => rank(a) - rank(b));
+  nodes.forEach((node, i) => {
+    if (node.style) node.style.zIndex = String(FLOAT_Z_MIN + i);
+  });
+  floatZ = FLOAT_Z_MIN + nodes.length;
 }
 
 /* The pane windows are made as their kinds open, and live in #term-wf (the
@@ -67049,6 +67098,7 @@ function watchNoticeStrip() {
    events into (the floating windows write their box the same way). */
 const NOTICE_DRAG_KEY = "claunch.noticeDrag";
 const NOTICE_MUTE_KEY = "claunch.noticeMute";
+const NOTICE_FRONT_KEY = "claunch.noticeFront";
 
 function noticeDragLoad() {
   try {
@@ -67136,6 +67186,51 @@ function noticeMuted() {
   } catch (e) { return false; }
 }
 
+/* Whether the reader has brought the stack in front of the floating panels
+   (claunch-lseul.2). A run's node pane is z-index 40 and paints over the
+   strip wherever the two share a point, so a card can stand under it and be
+   unreadable; a press on the header lifts the stack above that pane (the
+   `in-front` rule in style.css) and a second press puts it back.
+
+   The choice is read back on the next visit for the same reason the drag
+   offset is: the pane that had to be cleared is opened again by the same
+   routine, and a raise that forgot itself would put the cards back under it
+   with nothing on screen saying why. */
+function noticeFronted() {
+  try {
+    return typeof localStorage !== "undefined"
+      && localStorage.getItem(NOTICE_FRONT_KEY) === "1";
+  } catch (e) { return false; }
+}
+
+function noticeFrontApply(on) {
+  for (const id of ["notices", "notice-head"]) {
+    const node = $(id);
+    if (node && node.classList) node.classList.toggle("in-front", !!on);
+  }
+  // The head says what the next press does: its bare click is the only thing
+  // on it that leaves no other trace on screen.
+  const head = $("notice-head");
+  if (head) {
+    const title = on
+      ? "click: send the cards back behind floating panels (drag moves them)"
+      : "click: bring the cards in front of floating panels (drag moves them)";
+    if (head.title !== title) {
+      head.title = title;
+      head.setAttribute("aria-label", title);
+    }
+  }
+}
+
+function noticeFrontSet(on) {
+  noticeFrontApply(on);
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(NOTICE_FRONT_KEY, on ? "1" : "0");
+    }
+  } catch (e) { /* the choice holds for this page only */ }
+}
+
 /* How many cards stand in the strip. The edge cards a phone or a full
    desktop hides are still notices the reader has, so they count: the
    number says how much is waiting, not how much fits on screen. */
@@ -67210,14 +67305,20 @@ function noticeMutedUnhide() {
   }
 }
 
-/* The header's wiring: the mute press and the drag. A press on the mute
-   button is not a drag of the strip, so the gesture skips any press inside
-   a button. Pointer capture keeps the strip under the hand when the pointer
-   leaves the thin header. */
+/* The header's wiring: the mute press, the drag, and the front press. A press
+   on the mute button is not a drag of the strip, so the gesture skips any
+   press inside a button. Pointer capture keeps the strip under the hand when
+   the pointer leaves the thin header. A press that moves less than
+   NOTICE_FRONT_SLOP is not a drag: it is the reader asking for the front
+   (claunch-lseul.2), and the pixels the gesture applied on its way in are put
+   back before the rank flips. */
+const NOTICE_FRONT_SLOP = 4;
+
 function noticeHeadWire() {
   const head = $("notice-head");
   if (!head || typeof head.addEventListener !== "function") return;
   noticeDragApply(noticeDragOff);
+  noticeFrontApply(noticeFronted());
   const mute = $("notice-head-mute");
   if (mute && typeof mute.addEventListener === "function") {
     mute.addEventListener("click", (ev) => {
@@ -67229,7 +67330,7 @@ function noticeHeadWire() {
     const t = ev.target;
     if (t && typeof t.closest === "function" && t.closest("button")) return;
     if (ev.button != null && ev.button !== 0) return;
-    noticeDragNow = { id: ev.pointerId, x: ev.clientX, y: ev.clientY,
+    noticeDragNow = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, moved: false,
                       start: { x: noticeDragOff.x, y: noticeDragOff.y } };
     head.classList.add("dragging");
     if (typeof head.setPointerCapture === "function") {
@@ -67239,18 +67340,32 @@ function noticeHeadWire() {
   });
   head.addEventListener("pointermove", (ev) => {
     if (!noticeDragNow || ev.pointerId !== noticeDragNow.id) return;
+    const dx = ev.clientX - noticeDragNow.x;
+    const dy = ev.clientY - noticeDragNow.y;
+    if (!noticeDragNow.moved && Math.abs(dx) + Math.abs(dy) > NOTICE_FRONT_SLOP) {
+      noticeDragNow.moved = true;
+    }
     noticeDragApply(noticeDragClamp(
-      noticeDragNow.start.x + ev.clientX - noticeDragNow.x,
-      noticeDragNow.start.y + ev.clientY - noticeDragNow.y));
+      noticeDragNow.start.x + dx,
+      noticeDragNow.start.y + dy));
   });
-  const end = (ev) => {
+  const end = (ev, cancelled) => {
     if (!noticeDragNow || (ev && ev.pointerId !== noticeDragNow.id)) return;
+    const gesture = noticeDragNow;
     noticeDragNow = null;
     head.classList.remove("dragging");
+    if (!gesture.moved) {
+      // A press that did not move is the front press, not a drag: no new
+      // position to keep, and a gesture the browser cancelled says nothing
+      // about the reader's rank.
+      noticeDragApply(gesture.start);
+      if (!cancelled) noticeFrontSet(!noticeFronted());
+      return;
+    }
     noticeDragSettle(true);
   };
-  head.addEventListener("pointerup", end);
-  head.addEventListener("pointercancel", end);
+  head.addEventListener("pointerup", (ev) => end(ev, false));
+  head.addEventListener("pointercancel", (ev) => end(ev, true));
   noticeHeadSync();
 }
 

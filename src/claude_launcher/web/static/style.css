@@ -8528,6 +8528,18 @@ body.embed #main { width: 100%; }
 }
 #notice-head-mute:hover { color: #e6edf3; }
 #notice-head-mute[aria-pressed="true"] { color: #d29922; }
+/* The reader's front press (claunch-lseul.2): a floating panel out-ranks the
+   strip. Measured on the shipped page (2026-11-13) — `.cf2-pane`, the node
+   pane a run opens on the view's right edge, is z-index 40 and was the top
+   element at every point it and the strip share, so a card raised under it
+   could not be read. A press on the header puts the stack above that pane
+   and a second press puts it back; the reader asked for exactly that
+   (「헤더 클릭 시 세션 앞으로 오는 방식」). The ranks between 40 and the top
+   of the page are left alone on purpose: the operator's dock (50), the chat
+   toasts (60) and the connection panel (1000) must stay above both, and a
+   raise to the very top would have put the cards over them too. */
+#notices.in-front { z-index: 41; }
+#notice-head.in-front { z-index: 42; }
 .notice {
   pointer-events: auto; cursor: pointer;
   background: #1b1e24; border: 1px solid #2a2e36; border-left: 3px solid #58a6ff;
