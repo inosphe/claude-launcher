@@ -319,6 +319,144 @@ def test_board_scope_does_not_depend_on_mesh_membership(bd):
 
 
 # --------------------------------------------------------------------------- #
+# a board DECLARED REMOTE is not this host's to hand out (claunch-jydvt ①)
+#
+# ``beads.remote.<board>`` names another machine as the host. Before this
+# guard, ``route_for`` answered with the LOCAL path anyway: the declaration
+# changed where the CALLS went (``Board.backend_for``) while the relay kept
+# offering the same board from this daemon's own file. An operator opening
+# ``allow_boards`` for that board then exposed a file the operator had said
+# was not the board.
+# --------------------------------------------------------------------------- #
+def _declare_remote_board(tmp_path, monkeypatch, name, machine="wsl-host",
+                          *, with_override=False):
+    """A workspace named ``name`` at a real path, declared remote."""
+    root = tmp_path / "ws" / name
+    (root / ".beads").mkdir(parents=True)
+    (root / ".beads" / "beads.db").write_bytes(b"")
+    ws = workspaces.Workspace(name=name, path=str(root))
+    monkeypatch.setattr(workspaces, "list_all", lambda doc=None: [ws])
+    monkeypatch.setattr(
+        beads_db, "configured",
+        lambda n, doc=None: (
+            str(root / ".beads" / "other.db") if (with_override and n == name)
+            else None
+        ),
+    )
+    monkeypatch.setattr(beads_db, "all_configured", lambda doc=None: {})
+    beads_db.set_remote(name, machine)
+    store.add_relay("relay1", url="wss://relay.example/", name="host")
+    store.set_allow_boards("relay1", [name])
+    return root
+
+
+def test_a_remote_declared_workspace_is_not_routed_from_its_local_file(
+    tmp_path, monkeypatch
+):
+    """The declaration wins over both the default path and the override.
+
+    Measured before this guard: ``set_remote('alpha', 'wsl-host')`` left
+    ``route_for('alpha').db`` at ``<ws.path>/.beads/beads.db`` — and with a
+    ``beads.boards.alpha`` override in place the override won first, so a
+    guard inside the workspace branch alone would have missed that half.
+
+    The gate names the board and is still refused: this is not a permission
+    answer, it is the absence of a local route.
+    """
+    _declare_remote_board(tmp_path, monkeypatch, "alpha")
+    with pytest.raises(beads_relay.BoardRouteRemote) as caught:
+        beads_relay.route_for("alpha")
+    assert caught.value.reason == "remote_board"
+    assert caught.value.machine == "wsl-host"
+    assert caught.value.board == "alpha"
+    # The message names the host, because that is what an operator acts on.
+    assert "wsl-host" in str(caught.value)
+
+
+def test_a_remote_declaration_beats_a_configured_override(tmp_path, monkeypatch):
+    """The branch ORDER is the guard: an override used to resolve first.
+
+    A workspace with both ``beads.boards.alpha`` and ``beads.remote.alpha``
+    resolved to the override's path. Whichever the operator meant, this
+    daemon may not answer for a board it declared hosted elsewhere — so the
+    declaration is checked before either path branch is tried.
+    """
+    _declare_remote_board(tmp_path, monkeypatch, "alpha", with_override=True)
+    # The override itself is untouched — it is still what THIS daemon would
+    # point at if the declaration were dropped.
+    assert beads_db.configured("alpha") is not None
+    with pytest.raises(beads_relay.BoardRouteRemote):
+        beads_relay.route_for("alpha")
+    beads_db.set_remote("alpha", "")
+    assert beads_relay.route_for("alpha").db.endswith("other.db")
+
+
+def test_a_remote_declared_board_is_left_out_of_routes(tmp_path, monkeypatch):
+    """``routes()`` lists what it will SERVES, so the declaration removes it.
+
+    ``peer_beads_probe`` answers from this list; a board in it is one the
+    caller is told is available here and every call for would then refuse.
+    """
+    _declare_remote_board(tmp_path, monkeypatch, "alpha")
+    assert beads_relay.routes() == []
+    beads_db.set_remote("alpha", "")
+    assert [r.board for r in beads_relay.routes()] == ["alpha"]
+
+
+def test_dropping_the_declaration_brings_the_local_route_back(tmp_path, monkeypatch):
+    """The other half: this is a setting, not a tombstone.
+
+    Clearing ``beads.remote.<board>`` makes the board local again
+    (``beads_db.set_remote``'s documented behaviour), and the route follows
+    the setting on the NEXT call — nothing is cached across it.
+    """
+    root = _declare_remote_board(tmp_path, monkeypatch, "alpha")
+    with pytest.raises(beads_relay.BoardRouteRemote):
+        beads_relay.route_for("alpha")
+    beads_db.set_remote("alpha", "")
+    route = beads_relay.route_for("alpha")
+    assert route.board == "alpha"
+    assert route.db == str(root / ".beads" / "beads.db")
+
+
+def test_the_remote_refusal_reaches_the_caller_as_its_own_wire_reason(
+    tmp_path, monkeypatch
+):
+    """``remote_board``, not ``unknown_board`` — two different fixes.
+
+    ``unknown_board`` sends an operator to check their spelling; the board
+    they asked for exists and lives on ``wsl-host``. The token crosses the
+    same two text-only hops every other refusal does, so it is read the same
+    way (``beads_relay.reason_of``) and printed by the same table.
+    """
+    _declare_remote_board(tmp_path, monkeypatch, "alpha")
+    mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
+                                               "token_out": "out"}})
+    manager = _manager(mesh)
+
+    import asyncio
+
+    async def accept():
+        return await manager.peer_beads_accept(
+            "gds6", "yusanghyun-D09", "right", "alpha", "ready", {"limit": 1},
+        )
+
+    with pytest.raises(Exception) as caught:
+        asyncio.run(accept())
+    text = str(caught.value)
+    assert beads_relay.reason_of(text) == "remote_board"
+    assert beads_relay.reason_of(text) != "unknown_board"
+    # The view prints this line, and it names the host so the operator knows
+    # which machine to ask.
+    line = beads_relay.reason_text("remote_board", board="alpha",
+                                   machine="wsl-host")
+    assert line == "remote: board alpha is hosted by wsl-host"
+    # And it is NOT the unknown-board line: the two send an operator to
+    # different places ("check your spelling" vs "ask that host").
+    assert line != beads_relay.reason_text("unknown_board", board="alpha")
+
+
+# --------------------------------------------------------------------------- #
 # the gate (claunch-6hhbz.2 steps 1+2, one commit)
 #
 # These MUST be in the same commit as the routes() widening above. Step 2

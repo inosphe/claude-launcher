@@ -3628,6 +3628,21 @@ carries the reason the daemon's own vocabulary has (`not_ready`, `unreachable`,
 `unknown_board`, `refused`, and the rest of
 :data:`claude_launcher.daemon.beads_relay.REASONS`).
 
+Two rules decide what a declaration does to the daemon that holds it
+(claunch-jydvt). A board declared remote is **not handed out** by this
+daemon's relay: its files are on the other machine, so the local path the
+registry would otherwise compute is the one the declaration said to stop
+using. The route is refused with the wire reason `remote_board` — not
+`unknown_board`, which would send an operator to check their spelling rather
+than to the host that has the board — and the board is left out of the list
+the connection probe answers with. Declaring it again as local (an empty
+`remote`) brings the route back; nothing is cached across the setting.
+Separately, **`claunch-default` cannot be declared remote**: it is the board of
+whatever directory belongs to no workspace, and every machine has its own, so
+`PUT /api/beads/settings/claunch-default {"remote": "..."}` answers `400`.
+Clearing a `remote` that is already stored on it is still allowed — that is how
+a declaration made by an older build is undone.
+
 The field names **the `.db` file itself**, not a directory holding it. A
 directory would leave the filename inside it to be guessed, and a wrong guess
 is silent — what you would see is an empty board rather than an error. So a

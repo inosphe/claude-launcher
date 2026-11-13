@@ -703,6 +703,74 @@ def test_clearing_the_host_makes_the_board_local_again(tmp_path, ws, repo):
     _run(run)
 
 
+def test_the_default_board_cannot_be_declared_remote(tmp_path, ws, repo):
+    """The gate is on the ROUTE, not the tab's hidden input (claunch-jydvt ②).
+
+    Measured before this guard, with this fixture: the same PUT answered
+    **200** and wrote ``beads.remote``. The tab hides the input for the
+    default row (``app.js``'s ``b.kind !== "default"``), and a hidden input
+    is not a contract — curl, a script and this test all reach the route.
+
+    Clearing it stays allowed: that is how a declaration stored by an older
+    build is undone, and the second half measures it, so a guard that
+    refused every ``remote`` write on this name would go red here.
+    """
+    board = _board(FakeBr(), repo)
+
+    async def run():
+        client = await _serve(tmp_path, board)
+        try:
+            default = beads_db.DEFAULT_BOARD
+            resp = await client.put(
+                f"/api/beads/settings/{default}",
+                json={"remote": "wsl-host"}, headers=BEARER,
+            )
+            doc = await resp.json()
+            assert resp.status == 400, doc
+            # The message says WHY, so the operator is not left guessing that
+            # the tab's absence of an input meant something else.
+            assert "workspace" in doc["error"], doc
+            assert beads_db.remote_host(default) is None
+            assert beads_db.all_remote() == {}
+
+            # A declaration that already exists (written by an older build)
+            # can still be cleared through the same route.
+            beads_db.set_remote(default, "wsl-host")
+            cleared = await client.put(
+                f"/api/beads/settings/{default}",
+                json={"remote": None}, headers=BEARER,
+            )
+            assert cleared.status == 200, await cleared.text()
+            assert beads_db.remote_host(default) is None
+        finally:
+            await client.close()
+
+    _run(run)
+
+
+def test_a_workspace_board_is_still_declarable_remote(tmp_path, ws, repo):
+    """The control: the guard is about the NAME, not about ``remote`` writes.
+
+    Without this, a guard that refused every declaration would pass the test
+    above while breaking the feature the whole tab exists for.
+    """
+    board = _board(FakeBr(), repo)
+
+    async def run():
+        client = await _serve(tmp_path, board)
+        try:
+            resp = await client.put(
+                "/api/beads/settings/alpha",
+                json={"remote": "wsl-host"}, headers=BEARER,
+            )
+            assert resp.status == 200, await resp.text()
+            assert beads_db.remote_host("alpha") == "wsl-host"
+        finally:
+            await client.close()
+
+    _run(run)
+
+
 def test_the_connection_view_joins_boards_serve_and_gates(tmp_path, ws, repo):
     """One answer for the tab: every board's transport, bd serve, and gates.
 

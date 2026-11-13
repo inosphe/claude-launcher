@@ -8801,6 +8801,13 @@ class MeshManager:
             route = beads_relay.route_for(board)
         except beads_relay.BoardRouteUnknown as exc:
             raise MeshError(str(exc)) from None
+        except beads_relay.BoardRouteRemote as exc:
+            # The board IS this daemon's name and it declared another machine
+            # as its host (claunch-jydvt ①). Carried with the wire token so
+            # the caller reads ``remote_board`` and sends the operator to the
+            # right host, instead of ``unknown_board`` sending them to check
+            # their spelling.
+            raise MeshError(beads_relay.wire_reason(exc)) from None
         except beads_relay.BoardRouteNotAllowed as exc:
             # The board is real but no relay row hands it out
             # (``daemon.relays[].allow_boards``, off by default). Carried with

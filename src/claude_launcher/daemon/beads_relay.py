@@ -122,6 +122,38 @@ class BoardRouteUnknown(RelayError):
         )
 
 
+class BoardRouteRemote(RelayError):
+    """The board is DECLARED REMOTE here, so this daemon does not host it.
+
+    ``beads.remote.<board>`` names another machine as the board's host
+    (claunch-jydvt ①). This daemon therefore has no route to hand out for it:
+    the files are over there, and the local path the registry would otherwise
+    compute is the one the declaration said to stop using.
+
+    Refused rather than silently routed onward. Handing the caller a hop to
+    the peer would make one relay call into two, and the peer's answer (its
+    own gate, its own link) is not this daemon's to promise. The operator
+    who wants the board served from the other machine points the CALLER at
+    that machine; a host that forwards would hide which link was actually
+    broken.
+
+    Carried to the caller as the wire reason ``remote_board`` — a different
+    word from ``unknown_board`` on purpose: "nobody here has that name" and
+    "we know that name and it lives elsewhere" send an operator to two
+    different places.
+    """
+
+    def __init__(self, board: str, machine: str):
+        self.board = board
+        self.machine = machine
+        super().__init__(
+            "remote_board",
+            f"board {board!r} is hosted by {machine!r} according to this "
+            f"daemon's 'beads.remote' settings — ask {machine!r} for it, not "
+            f"this daemon",
+        )
+
+
 class BoardRouteNotAllowed(RelayError):
     """The board exists here, but no relay row is configured to hand it out.
 
@@ -166,6 +198,7 @@ REASONS = {
     "unauthorized": "remote: unauthorized",
     "unreachable": "remote: bd serve unreachable",
     "unknown_board": "remote: unknown board {board}",
+    "remote_board": "remote: board {board} is hosted by {machine}",
     "refused": "remote: refused by policy",
 }
 
@@ -480,6 +513,10 @@ def _workspace_board(name: str, doc: Optional[dict] = None) -> Optional[BoardRou
     on the fleet). Widening it here is step 2 of claunch-6hhbz.2, and it is
     only safe together with the ``allow_boards`` gate — without the gate this
     one line would put EVERY workspace board on every connected machine.
+
+    A workspace the operator declared REMOTE is ``None`` all the same, and
+    that refusal happens in :func:`_route_for_name` before either branch --
+    see there for why it cannot be a branch here.
     """
     for ws in workspaces.list_all(doc):
         if ws.name == name:
@@ -491,15 +528,39 @@ def _workspace_board(name: str, doc: Optional[dict] = None) -> Optional[BoardRou
 def _route_for_name(name: str, doc: Optional[dict] = None) -> Optional[BoardRoute]:
     """The route ``name`` resolves to on this host, gate aside.
 
-    An override wins (that is the path the operator chose), then a registered
-    workspace's default board. A name that is neither is not this host's
-    board.
+    A REMOTE DECLARATION IS CHECKED FIRST and ends the question
+    (claunch-jydvt ①). ``beads.remote.<name>`` says the board's files live
+    on another machine, and this daemon must not answer for them from a path
+    of its own: the operator declared the board hosted elsewhere, and the
+    local ``<ws.path>/.beads/beads.db`` is the file the DECLARATION said to
+    stop using. Measured before this guard: with ``set_remote('alpha',
+    'wsl-host')`` in place, ``route_for('alpha')`` handed out
+    ``<ws.path>/.beads/beads.db`` — a daemon claiming to hold a board that
+    another machine holds.
+
+    It has to be here rather than inside :func:`_workspace_board` because the
+    ``beads.boards`` override branch below wins first: a workspace with both
+    an override and a remote declaration resolved to the override's path and
+    made the same wrong claim. And it has to be here rather than in
+    :func:`beads_db.workspace_ref`, because that function answers a QUESTION
+    THE HOST STILL ASKS about itself — ``listing`` draws the row and
+    ``Board._group_by_root`` finds the directory a remote board draws under
+    (clamon-6hhbz.2 defect 1). 'Which path is this board's' and 'what does
+    the relay hand out' are two questions, and only the second one turns
+    remote.
+
+    Then: an override wins (that is the path the operator chose), then a
+    registered workspace's default board. A name that is neither is not this
+    host's board.
     """
-    db = beads_db.configured(name) if name else None
-    if db:
-        return BoardRoute(board=name, db=db)
     if not name:
         return None
+    machine = beads_db.remote_host(name, doc)
+    if machine:
+        raise BoardRouteRemote(name, machine)
+    db = beads_db.configured(name, doc)
+    if db:
+        return BoardRoute(board=name, db=db)
     return _workspace_board(name, doc)
 
 
@@ -509,6 +570,11 @@ def route_for(board: str, relay: Optional[str] = None) -> BoardRoute:
     The registry is read fresh: it is a setting the operator edits while the
     daemon runs, and a cached answer would keep serving a board that was
     pointed somewhere else or removed.
+
+    A board this daemon declared REMOTE raises :class:`BoardRouteRemote`
+    before the gate is even consulted — it is refused for every caller,
+    permitted or not, because there is no local route to hand out
+    (:func:`_route_for_name`).
 
     ``relay`` is the relay row the CALL arrived on, and the board must be in
     that row's ``allow_boards`` (``store.allow_boards``). ``None`` means the
@@ -550,7 +616,14 @@ def routes(relay: Optional[str] = None) -> list:
     )
     out = []
     for name in sorted(permitted):
-        route = _route_for_name(name, doc)
+        try:
+            route = _route_for_name(name, doc)
+        except BoardRouteRemote:
+            # Gated in but DECLARED REMOTE: this daemon has no local route to
+            # hand out, so the board is simply not in the list it serves.
+            # Listing it would put a board on the probe's answer that every
+            # call for would then refuse (claunch-jydvt ①).
+            continue
         if route is not None:
             out.append(route)
     return out
