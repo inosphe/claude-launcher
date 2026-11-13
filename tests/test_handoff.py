@@ -237,6 +237,7 @@ def test_codex_quick_fork_pins_new_rollout_restores_and_merges(home, tmp_path, t
             assert child.sdef.quick_fork_of == "cx"
             assert "--- forked from here ---" in child.sdef.task
             assert origin.sdef.conversation_id == source_id
+            mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
             saved = {row["def"]["name"]: row["def"] for row in db.open_default().load_all()}
             assert saved["cx-qf1"]["conversation_id"] == copy_id
             argv, _, _ = harness.build_command(child.sdef, restoring=True)
@@ -521,6 +522,7 @@ def test_merge_moves_the_forks_live_children_under_the_merge_target(
             assert mgr.get("c2").sdef.parent == "a"
             assert sorted(mgr.children("a")) == ["a-qf1", "c1", "c2"]
             # the daemon's next restart reads the same tree
+            mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
             saved = {
                 e["def"]["name"]: e["def"]["parent"]
                 for e in db.open_default().load_all()

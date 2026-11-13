@@ -22,7 +22,9 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 # Bound apart from the module: tests stand a stub in for `time` (monotonic
 # only), and the restore timings must not depend on what that stub carries.
@@ -558,6 +560,20 @@ class SessionManager:
         #: The write :meth:`persist_soon` scheduled and has not run yet;
         #: any :meth:`persist` takes its place.
         self._persist_handle: Optional[asyncio.TimerHandle] = None
+        #: The one thread a loop-side :meth:`persist` hands its registry write
+        #: to (claunch-4p0st.4), made on the first such write. One worker, so
+        #: the writes run in the order they were made.
+        self._persist_executor: Optional[ThreadPoolExecutor] = None
+        #: Each snapshot's number, taken when it is built, and the number of
+        #: the last one written: a write whose snapshot is older than what is
+        #: already on disk is skipped, so the last state built is the one
+        #: that stays (claunch-dgnv.1.1) whichever thread writes it.
+        self._persist_seq = 0
+        self._persist_written_seq = 0
+        #: Held across a write; the counter has its own lock so the loop never
+        #: waits on a write to number its snapshot.
+        self._persist_lock = threading.Lock()
+        self._persist_seq_lock = threading.Lock()
 
     @property
     def _pending_codex_claims(self) -> Dict[str, "_PendingClaim"]:
@@ -3981,6 +3997,19 @@ class SessionManager:
         }
 
     def persist(self) -> None:
+        """Write the session registry.
+
+        The snapshot -- every session's record, and whether this write may
+        prune -- is built here, on the caller's thread. On the event loop the
+        write itself (the diff, ``json.dumps`` and the sqlite commit of a
+        registry that reached 40MB, 0.3-1.5s a call) then runs on
+        :attr:`_persist_executor`'s one thread, and the change hooks run back
+        on the loop once it is on disk (claunch-4p0st.4). Without a running
+        loop (the CLI, the model-reconcile worker) and while the daemon is
+        shutting down it is written before this returns: ``shutdown_all``'s
+        write is what the next boot restores from, and nothing waits for a
+        worker after it.
+        """
         handle = self._persist_handle
         if handle is not None and _on_running_loop():
             # This write covers what the pending one was scheduled for. Not
@@ -3997,21 +4026,73 @@ class SessionManager:
         except Exception:
             log.warning("model reconciliation failed; persisting as-is", exc_info=True)
         entries = [self._registry_entry(session) for session in self._sessions.values()]
+        # Prune only in steady state: while a restore is still filling the
+        # set, deleting the records not loaded yet would be the very clobber
+        # this store exists to prevent. `allow_empty` lets clear/remove empty
+        # it on purpose; every other empty write is refused by the store's
+        # own guard. Both are read now, with the snapshot they belong to.
+        prune = not self._loading
+        allow_empty = self._allow_empty_persist
+        self._allow_empty_persist = False
+        with self._persist_seq_lock:
+            self._persist_seq += 1
+            seq = self._persist_seq
         try:
-            # Prune only in steady state: while a restore is still filling the
-            # set, deleting the records not loaded yet would be the very clobber
-            # this store exists to prevent. `allow_empty` lets clear/remove
-            # empty it on purpose; every other empty write is refused by the
-            # store's own guard.
-            self._store.save(
-                entries,
-                prune=not self._loading,
-                allow_empty=self._allow_empty_persist,
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None or self.shutting_down:
+            self._write_snapshot(seq, entries, prune, allow_empty)
+            if not self.shutting_down:
+                self._run_change_hooks()
+            return
+        if self._persist_executor is None:
+            self._persist_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="claunch-persist"
             )
-        except sqlite3.Error:
+        self._persist_executor.submit(
+            self._write_snapshot_then_notify, loop, seq, entries, prune, allow_empty
+        )
+
+    def _write_snapshot(self, seq: int, entries: List[dict], prune: bool,
+                        allow_empty: bool) -> bool:
+        """Commit snapshot ``seq`` unless a newer one is already on disk.
+        Returns whether it was written."""
+        with self._persist_lock:
+            if seq <= self._persist_written_seq:
+                return False
+            # Held across the save: a newer snapshot written by another
+            # thread in between would otherwise be overwritten by this one.
+            try:
+                self._store.save(entries, prune=prune, allow_empty=allow_empty)
+            except sqlite3.Error:
+                log.exception("failed to persist the session registry")
+                return False
+            self._persist_written_seq = seq
+            return True
+
+    def _write_snapshot_then_notify(self, loop, seq, entries, prune, allow_empty) -> None:
+        try:
+            written = self._write_snapshot(seq, entries, prune, allow_empty)
+        except Exception:
             log.exception("failed to persist the session registry")
-        finally:
-            self._allow_empty_persist = False
+            return
+        if not written:
+            return
+        try:
+            loop.call_soon_threadsafe(self._run_change_hooks)
+        except RuntimeError:  # the loop closed while the write ran
+            pass
+
+    def flush_persist(self) -> None:
+        """Block until every registry write handed to the worker has run.
+        For a caller that reads the store right after a loop-side
+        :meth:`persist` (a test, a shutdown that must not leave one behind)."""
+        executor = self._persist_executor
+        if executor is not None:
+            executor.submit(lambda: None).result()
+
+    def _run_change_hooks(self) -> None:
         if self.shutting_down:
             return
         for hook in list(self.change_hooks):

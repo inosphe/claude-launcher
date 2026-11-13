@@ -293,6 +293,7 @@ def test_stamps_are_persisted_and_restored(home, tmp_path):
             visited, typed = s.last_visited_at, s.last_input_at
             mgr.persist()
 
+            mgr.flush_persist()  # the registry write runs off the loop
             entry = db.open_default().load_all()[0]
             assert entry["last_visited_at"] == visited
             assert entry["last_input_at"] == typed

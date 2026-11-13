@@ -234,6 +234,57 @@ def test_a_request_that_cannot_be_applied_is_kept_in_failed():
     assert _spooled() == []
 
 
+def test_the_drain_reads_and_clears_the_spool_off_the_loop(monkeypatch):
+    # Listing the spool is a stat per session directory and a read per file;
+    # on a busy disk that held the loop for 3.4s (claunch-4p0st.5). Every
+    # file touch of a drain -- the listing, the drop of a copy already
+    # applied, the move of one that failed, the removal of one delivered --
+    # runs on a worker thread.
+    import threading
+    from pathlib import Path
+
+    mm, home = _mesh()
+    _queue("delivered")
+    dropped = _queue("dropped")
+    request_spool.SeenIds().add(dropped)
+    request_spool.put("s1", "POST", "/api/mesh/nosuch/messages",
+                      {"from": "s1", "to": "lead", "body": "x"},
+                      request_spool.new_request_id())
+    app = {"mesh": mm, "manager": None, "spool_seen": request_spool.SeenIds(),
+           "spool_inflight": set()}
+    touched = []
+    real_pending, real_fail, real_unlink = request_spool.pending, request_spool.fail, Path.unlink
+
+    def pending():
+        touched.append(("pending", threading.get_ident()))
+        return real_pending()
+
+    def fail(*args, **kwargs):
+        touched.append(("fail", threading.get_ident()))
+        return real_fail(*args, **kwargs)
+
+    def unlink(self, *args, **kwargs):
+        if self.name.startswith("rq-"):
+            touched.append(("unlink", threading.get_ident()))
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(request_spool, "pending", pending)
+    monkeypatch.setattr(request_spool, "fail", fail)
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+    async def run():
+        return threading.get_ident(), await spool_drain.drain_once(app)
+
+    loop_thread, applied = asyncio.run(run())
+    assert applied == 1
+    kinds = sorted(k for k, _ in touched)
+    # fail() unlinks the original itself, so three unlinks: dropped, failed, delivered
+    assert kinds == ["fail", "pending", "unlink", "unlink", "unlink"], kinds
+    assert all(t != loop_thread for _, t in touched), touched
+    assert _spooled() == []
+    assert [m for m in home.messages if "delivered" in str(m.get("body"))]
+
+
 def test_seen_ids_expire_and_survive_reload(monkeypatch):
     seen = request_spool.SeenIds()
     seen.add("rq-a")

@@ -165,6 +165,7 @@ def test_a_restored_session_keeps_its_original_creation_time(home):
         assert mgr.restore_all() == []
         assert mgr.get("s5").created_at == made
         # and it is written back out, so the next restart reads the same thing
+        mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
         entries = db.open_default().load_all()
         assert entries[0]["created_at"] == made
 

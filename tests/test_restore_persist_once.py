@@ -83,6 +83,7 @@ def test_restore_persists_once_for_the_whole_fleet(home, monkeypatch):
         assert mgr.restore_all() == []
         assert mgr.persists == 1
         # The one persist still writes every record, relaunched and exited.
+        mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
         names = {e["def"]["name"] for e in db.open_default().load_all()}
         assert names == {"s1", "s2", "s3", "old1", "old2"}
 
@@ -106,6 +107,7 @@ def test_a_relaunch_outside_a_restore_still_persists(home, monkeypatch):
         assert mgr.persists == 0
         await asyncio.sleep(0.2)
         assert mgr.persists == 1
+        mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
         names = {e["def"]["name"] for e in db.open_default().load_all()}
         assert names == {"s7", "s8", "s9"}
 
@@ -132,6 +134,7 @@ def test_any_persist_takes_the_place_of_a_pending_one(home, monkeypatch):
         assert mgr.persists == 1
         await asyncio.sleep(0.2)
         assert mgr.persists == 1
+        mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
         assert [e["def"]["name"] for e in db.open_default().load_all()] == ["s9"]
 
     asyncio.run(run())
@@ -154,6 +157,7 @@ def test_a_pending_persist_keeps_the_restore_guard(home, monkeypatch):
         finally:
             mgr._loading = False
         assert mgr.persists == 1
+        mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
         names = {e["def"]["name"] for e in db.open_default().load_all()}
         assert names == {"s1", "old1"}
 

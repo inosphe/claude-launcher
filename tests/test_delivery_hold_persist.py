@@ -89,6 +89,7 @@ def test_the_hold_is_written_to_the_session_record(home, tmp_path):
         try:
             s = mgr.create(SessionDef(name="pinned", harness="py", cwd=str(tmp_path)))
             mgr.persist()
+            mgr.flush_persist()  # the registry write runs off the loop
             # The absence is written too, not left out: a reader of the record
             # must not have to tell "open" apart from "an older daemon wrote
             # this file" by the shape of the key.
@@ -96,6 +97,7 @@ def test_the_hold_is_written_to_the_session_record(home, tmp_path):
 
             s.set_delivery_hold(True)
             mgr.persist()
+            mgr.flush_persist()
             assert _record("pinned")["delivery_hold"] is True
         finally:
             await mgr.shutdown_all()
@@ -155,7 +157,9 @@ def test_the_hold_is_saved_when_it_is_set_not_at_the_next_shutdown(home, tmp_pat
             )
             assert resp.status == 200
             assert (await resp.json())["hold"] is True
-            # No shutdown between the press and this read.
+            # No shutdown between the press and this read (only the wait for
+            # the registry write, which runs off the loop).
+            mgr.flush_persist()
             assert _record("s1")["delivery_hold"] is True
 
             # And releasing is saved on the same terms — a stale `true` left
@@ -163,6 +167,7 @@ def test_the_hold_is_saved_when_it_is_set_not_at_the_next_shutdown(home, tmp_pat
             await client.post(
                 "/api/sessions/s1/queued/hold", json={"hold": False}, headers=BEARER,
             )
+            mgr.flush_persist()
             assert _record("s1")["delivery_hold"] is False
         finally:
             await client.close()
