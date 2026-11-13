@@ -23,7 +23,7 @@
     // Keys whose history is open, and key -> {range, data, error, loading}.
     expanded: new Set(), histories: new Map(),
     // What the whole history directory weighs ({bytes, files, dir}).
-    disk: null, ticker: null,
+    disk: null, ticker: null, profileSeries: null, seriesError: "", seriesTimer: null,
   };
   const SVG = "http://www.w3.org/2000/svg";
   const node = (tag, cls, text) => {
@@ -648,6 +648,91 @@
     return box;
   }
 
+  function cumulativeChart(row) {
+    const box = node("div", "profile-usage-history");
+    box.append(node("h4", "", "Recorded token usage and estimated cost"));
+    if (state.seriesError) {
+      box.append(node("p", "wf-warning", state.seriesError));
+      return box;
+    }
+    const payload = state.profileSeries;
+    if (!payload) {
+      box.append(node("p", "wf-note", "Loading recorded usage…"));
+      return box;
+    }
+    const data = (payload.profiles || {})[row.profile];
+    if (!data || !data.points || !data.points.length) {
+      box.append(node("p", "wf-note", "No recorded usage available for this profile."));
+      return box;
+    }
+    const keys = [["input", "read", "#388bfd"], ["cache_read", "cached read", "#1f9e89"],
+      ["cache_write", "cache write", "#db6d28"], ["output", "write", "#a371f7"]];
+    const sums = [0, 0, 0, 0];
+    let cost = 0, priced = 0, unpriced = 0;
+    const points = data.points.map((p) => {
+      keys.forEach(([key], i) => { sums[i] += Number(p[key]) || 0; });
+      cost += Number(p.cost) || 0;
+      priced += Number(p.priced_tokens) || 0;
+      unpriced += Number(p.unpriced_tokens) || 0;
+      return { day: p.day, sums: sums.slice(), cost };
+    });
+    const svg = document.createElementNS(SVG, "svg");
+    svg.setAttribute("viewBox", "0 0 600 180");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "Cumulative recorded tokens by type");
+    svg.style.width = "100%";
+    const max = Math.max(1, ...points.map((p) => p.sums.reduce((a, b) => a + b, 0)));
+    const width = 580 / points.length;
+    points.forEach((p, i) => {
+      let bottom = 160;
+      p.sums.forEach((value, part) => {
+        const height = value / max * 145;
+        const rect = document.createElementNS(SVG, "rect");
+        rect.setAttribute("x", String(10 + i * width));
+        rect.setAttribute("y", String(bottom - height));
+        rect.setAttribute("width", String(Math.max(0.2, width - 1)));
+        rect.setAttribute("height", String(height));
+        rect.setAttribute("fill", keys[part][2]);
+        const title = document.createElementNS(SVG, "title");
+        title.textContent = `${p.day} · ${keys[part][1]} ${value.toLocaleString()} · estimated ${payload.currency || "$"}${p.cost.toFixed(2)}`;
+        rect.append(title); svg.append(rect); bottom -= height;
+      });
+    });
+    box.append(svg);
+    if (priced) {
+      const costSvg = document.createElementNS(SVG, "svg");
+      costSvg.setAttribute("viewBox", "0 0 600 100");
+      costSvg.setAttribute("role", "img");
+      costSvg.setAttribute("aria-label", "Cumulative estimated cost");
+      costSvg.style.width = "100%";
+      const line = document.createElementNS(SVG, "polyline");
+      const maximum = Math.max(cost, 0.000001);
+      line.setAttribute("points", points.map((p, i) =>
+        `${10 + (points.length === 1 ? 0 : i * 580 / (points.length - 1))},${90 - p.cost / maximum * 80}`).join(" "));
+      line.setAttribute("fill", "none");
+      line.setAttribute("stroke", "#db6d28");
+      line.setAttribute("stroke-width", "2");
+      costSvg.append(line);
+      if (points.length === 1) {
+        const dot = document.createElementNS(SVG, "circle");
+        dot.setAttribute("cx", "10"); dot.setAttribute("cy", "10");
+        dot.setAttribute("r", "3"); dot.setAttribute("fill", "#db6d28");
+        costSvg.append(dot);
+      }
+      box.append(costSvg);
+    }
+    const legend = node("p", "wf-note");
+    keys.forEach(([_, label, color], i) => {
+      const part = node("span", "", `■ ${label}: ${sums[i].toLocaleString()}  `);
+      part.style.color = color;
+      legend.append(part);
+    });
+    box.append(legend);
+    box.append(node("p", "wf-note", `${points[0].day} – ${points[points.length - 1].day} · estimated cost: ${priced ? (payload.currency || "$") + cost.toFixed(2) : "unavailable"} · unpriced tokens: ${unpriced.toLocaleString()}`));
+    box.append(node("p", "wf-note", `Recorded sessions; ledger history is limited to 31 days. A session with ledger records uses the ledger only; transcript cost uses the latest observed model. Profile changes are resolved on five-minute intervals. ${payload.partial ? "Some transcript data is still unavailable or loading." : ""}`));
+    return box;
+  }
+
   function card(row) {
     const busy = state.busy.has(row.key);
     const section = node("section", "window-section stats-section profile-usage-card");
@@ -658,6 +743,13 @@
     title.append(node("span", "profile-usage-chip muted", `via ${row.harness}`));
     const sessions = state.active.get(row.profile) || 0;
     if (sessions) title.append(node("span", "profile-usage-chip live", `${sessions} running`));
+    if (row.supported === false) {
+      title.append(node("span", "profile-usage-chip muted", "No usage API"));
+      section.append(title);
+      if (row.reason) section.append(node("p", "wf-note", row.reason));
+      section.append(cumulativeChart(row));
+      return section;
+    }
     const countdown = node("span", "profile-usage-chip muted profile-usage-next",
       countdownText(state.nextAt.get(row.key), Date.now()));
     countdown.title = `The daemon reads every account once per ${Math.round(state.period / 60)} minutes; Refresh reads now and restarts this timer.`;
@@ -704,6 +796,7 @@
     // A multi-key profile lists every key of its pool under the reading
     // above, whatever that reading answered (claunch-feb3f).
     if (row.pooled) section.append(keyPoolRows(state.keyPools.get(row.key), busy));
+    section.append(cumulativeChart(row));
     if (open) section.append(historyBlock(row));
     return section;
   }
@@ -735,21 +828,20 @@
     }
     if (!supported.length) view.append(node("p", "wf-note", "No profile has a provider whose usage can be read."));
     for (const row of supported) view.append(card(row));
-    const other = state.targets.filter((row) => !row.supported);
-    if (other.length) {
-      const details = node("details", "profile-usage-other");
-      details.append(node("summary", "", `${other.length} profile(s) without a usage reader`));
-      const list = node("ul");
-      for (const row of other) {
-        const item = node("li");
-        item.append(node("strong", "", row.profile));
-        if (row.provider) item.append(node("span", "profile-usage-chip", `provider ${row.provider}`));
-        item.append(node("small", "", row.reason || ""));
-        list.append(item);
+    for (const row of state.targets.filter((item) => !item.supported)) view.append(card(row));
+  }
+
+  async function readProfileSeries() {
+    try {
+      const response = await globalThis.api("/api/usage/profile-series");
+      if (!response.ok) throw new Error("Could not load recorded usage.");
+      state.profileSeries = await response.json();
+      state.seriesError = "";
+      if (state.open && state.profileSeries.partial) {
+        state.seriesTimer = setTimeout(readProfileSeries, 5000);
       }
-      details.append(list);
-      view.append(details);
-    }
+    } catch (error) { state.seriesError = error.message; }
+    if (state.open) render();
   }
 
   async function open() {
@@ -786,6 +878,7 @@
       // Every account, automatic: the daemon's clock keeps them all in its
       // cache, so this costs a provider call only for one it has not read.
       readAll(state.targets.filter((row) => row.supported), false);
+      readProfileSeries();
       if (!state.ticker) state.ticker = setInterval(tick, 1000);
     } catch (error) {
       state.error = error.message || String(error);
@@ -796,6 +889,7 @@
   function stop() {
     state.open = false;
     if (state.ticker) { clearInterval(state.ticker); state.ticker = null; }
+    if (state.seriesTimer) { clearTimeout(state.seriesTimer); state.seriesTimer = null; }
   }
   globalThis.ProfileUsagePage = {
     open, stop,

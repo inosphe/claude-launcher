@@ -1123,6 +1123,7 @@ def build_app(
     r.add_get("/api/usage", h_usage)
     r.add_get("/api/usage/targets", h_usage_targets)
     r.add_get("/api/usage/history", h_usage_history)
+    r.add_get("/api/usage/profile-series", h_usage_profile_series)
     # What the create form's Runs-as section shows for the selected profile
     # (claunch-yx2bd): its usage, its key pool with each key's own usage, and
     # the key the next launch would take.
@@ -14590,6 +14591,30 @@ async def h_stats_llm_usage(request: web.Request) -> web.Response:
         log.warning("stats llm usage: %s", exc, exc_info=True)
         return json_error(500, f"reading the daemon LLM ledger failed: {exc}")
     return json_response(payload)
+
+
+async def h_usage_profile_series(request: web.Request) -> web.Response:
+    """Locally recorded daily token counts and estimated costs by profile."""
+    manager = request.app["manager"]
+    ledger = request.app.get("stats_ledger") or statsboard.Ledger()
+    transcripts = request.app.get("stats_transcript_bins") or statsboard.TranscriptBins()
+    events = getattr(manager, "events", None)
+
+    def build():
+        metas = [statsboard.session_meta(s, events) for s in manager.list()]
+        ledger.labels = dict(statsboard.provider_labels())
+        ledger.refresh()
+        try:
+            table = _model_prices()
+        except Exception:  # noqa: BLE001 - missing prices leave tokens unpriced
+            table = {"prices": {}, "currency": "$"}
+        return statsboard.profile_series(ledger, metas, transcripts,
+                                         table["prices"], table["currency"])
+    try:
+        return json_response(await asyncio.to_thread(build))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("profile usage series: %s", exc, exc_info=True)
+        return json_error(500, f"reading profile usage failed: {exc}")
 
 
 async def h_stats_series(request: web.Request) -> web.Response:
