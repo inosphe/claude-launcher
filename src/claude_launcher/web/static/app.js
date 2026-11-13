@@ -3337,11 +3337,17 @@ function revealActiveSessionTab(bar, scrolled, reveal = true) {
    widens under the pointer can wrap to the next row, which takes it out from
    under the pointer, which ends :hover, which narrows it back into the row —
    it flickered between the two rows for as long as the pointer stayed. So
-   the revealed tab is the one the pointer last entered, and it stays revealed
-   until the pointer enters another tab or leaves the bar; a pointer left over
-   the empty end of a row keeps it. Within one row the widening needs no
-   guard: the tab the pointer leaves narrows by what the entered one widens,
-   so the entered tab still sits under the pointer.
+   the revealed tab is the one the pointer entered, and it stays revealed
+   while the pointer is on it or on its home -- the box it had when the
+   pointer entered it, before it widened. The pointer anywhere else drops it,
+   at once: another tab, the bar's gaps between tabs and rows, its padding,
+   the rule after the pinned group, the empty end of a row, or off the bar
+   (claunch-8czp7.10 -- until then only another tab or leaving the bar did,
+   and a pointer resting in a gap kept the last tab wide). The home is what
+   keeps a wrapped tab still: the pointer is left on the place the tab moved
+   away from, which is its home. Within one row the home lies inside the
+   widened tab (same left edge, or shifted by exactly what a tab before it
+   gave back), so there it changes nothing.
    `.keyfocus` stands in for :focus-within, for two reasons. A mouse press
    leaves focus on the pressed button; if that kept its tab wide, the next
    press on another tab would blur it, narrow it, and slide the button being
@@ -3363,11 +3369,27 @@ function wireSessionTabReveal(bar) {
     }
   };
   const tabOf = (el) => el instanceof Element ? el.closest(".session-tab") : null;
-  bar.addEventListener("pointerover", (ev) => {
+  let home = null;
+  const track = (ev) => {
     const tab = tabOf(ev.target);
-    if (tab && tab.dataset.name) mark("_revealed_tab", "revealed", tab.dataset.name);
-  });
-  bar.addEventListener("pointerleave", () => mark("_revealed_tab", "revealed", null));
+    if (tab && tab.dataset.name) {
+      // The box is read before mark() widens it: that is the home.
+      if (tab.dataset.name !== bar._revealed_tab) home = tab.getBoundingClientRect();
+      mark("_revealed_tab", "revealed", tab.dataset.name);
+      return;
+    }
+    if (!bar._revealed_tab) return;
+    const x = ev.clientX, y = ev.clientY;
+    if (home && x >= home.left && x < home.right && y >= home.top && y < home.bottom) return;
+    home = null;
+    mark("_revealed_tab", "revealed", null);
+  };
+  // pointerover sees the pointer cross onto a tab, the rule or the bar
+  // itself; pointermove sees it travel across the bar's own empty space,
+  // which is one target from the gap after a tab to the end of the row.
+  bar.addEventListener("pointerover", track);
+  bar.addEventListener("pointermove", track);
+  bar.addEventListener("pointerleave", () => { home = null; mark("_revealed_tab", "revealed", null); });
   bar.addEventListener("focusin", (ev) => {
     const tab = tabOf(ev.target);
     let keyed = false;
