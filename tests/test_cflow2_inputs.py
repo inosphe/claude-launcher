@@ -286,6 +286,11 @@ def test_worker_v2_routes_its_reviewer_through_the_reviewer_slot():
                 if nid.rsplit("/", 1)[-1] == "reviewer-ensure"]
     assert ('claunch route-slot resolve improv-worker-v2/reviewer '
             '--input "${data.inputs.reviewer_route}" --json') in prompt
+    # The case-0 exception check must not move a rotation cursor: only the
+    # spawn's resolve commits, once per spawn (claunch-cvife.1 review).
+    assert ('claunch route-slot resolve improv-worker-v2/reviewer '
+            '--input "${data.inputs.reviewer_route}" --json --dry-run') in prompt
+    assert "스폰 한 번에 한 번만 부른다" in " ".join(prompt.split())
 
 
 def test_worker_v2_refuses_force_pr_with_force_no_pr():

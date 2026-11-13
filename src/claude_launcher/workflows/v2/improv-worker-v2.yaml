@@ -3646,11 +3646,18 @@ nodes:
       · 0 — 할 일이 없다. 출력(어느 그룹이 누구에게 닿는지와 그 관계)을
         보고에 옮기고 넘어간다. 이 런이 앞 회차에 세운 자식 리뷰어가
         살아 있으면 여기서 0이 나오고, 그 리뷰어를 그대로 다시 쓴다.
-        예외: 리뷰어 slot이 profile을 정해 두었는데(아래 profile 항목의
-        resolve 답에서 `selector`가 비어 있지 않다) 0이 형제·조상 리뷰어로만
+        예외: 리뷰어 slot이 profile을 정해 두었는데 0이 형제·조상 리뷰어로만
         닿으면(자식 리뷰어 그룹이 비어 있으면) 그 리뷰어는 사람이 고른
         profile로 서 있지 않다 — 1과 같이 자식 리뷰어를 세운다. peer-review는
-        자식 리뷰어를 먼저 묻는다.
+        자식 리뷰어를 먼저 묻는다. 「profile을 정해 두었는가」는 커서를
+        옮기지 않는 판정으로 잰다:
+
+            claunch route-slot resolve improv-worker-v2/reviewer --input "${data.inputs.reviewer_route}" --json --dry-run
+
+        답의 `selector`가 비어 있지 않으면 정해 둔 것이다. 이 판정에서
+        `--dry-run`을 빼지 않는다 — rotation 전략이면 커서를 옮기는 resolve가
+        아래 1의 profile 항목에서 한 번 더 불려, 스폰 한 번에 커서가 두 칸
+        움직이고 엔트리가 둘인 티어에서는 늘 같은 엔트리가 고정된다.
       · 1 — 자식 리뷰어를 세운다. `children`으로 남은 슬롯을 본 뒤
         MCP `spawn`(또는 `claunch spawn`)에:
           handle: reviewer-<내 세션>  (이미 있으면 reviewer-<내 세션>-2처럼
@@ -3670,6 +3677,8 @@ nodes:
 
                        claunch route-slot resolve improv-worker-v2/reviewer --input "${data.inputs.reviewer_route}" --json
 
+                   rotation 전략이면 이 호출이 커서를 한 칸 옮기므로 스폰
+                   한 번에 한 번만 부른다(위 0의 예외 판정은 `--dry-run`이다).
                    종료 코드 0이고 `selector`가 있으면 이 필드에 그 값을
                    넣고, `model`이 있으면 `model` 필드에도 넣는다. `selector`가
                    비었으면 이 필드를 넣지 않는다(내 profile·harness를
