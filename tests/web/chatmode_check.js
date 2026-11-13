@@ -181,6 +181,12 @@ check("the toolbar knows the button", toolbar.includes('"term-chatbtn"'));
 check("the phone menu treats chat as a split-pane button",
   /const MOBILE_HEADER_PANE_BUTTONS = new Set\(\[[^\]]*"term-chatbtn"[^\]]*\]\)/.test(appSrc));
 check("css hides a tools-only record", css.includes('.log-hide-tools .log-rec[data-only="tools"]'));
+/* theme.js derives the light theme by rewriting every colour literal in this
+   sheet; a light-only rule's literals are rewritten as well and come out
+   dark (claunch-w4264.1.1). The sheet carries the dark palette only. */
+check("no light-only colour rule for theme.js to invert back",
+  !/data-theme="light"\][^{]*\{[^}]*(#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\()/.test(
+    css.replace(/\/\*[\s\S]*?\*\//g, "")));
 
 console.log(`${ran - failures}/${ran} checks passed`);
 process.exit(failures ? 1 : 0);

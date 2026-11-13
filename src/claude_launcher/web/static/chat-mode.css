@@ -1,12 +1,13 @@
-/* Chat mode pane (chat-mode.js, SPLIT_PANES.chat, claunch-w4264). */
+/* Chat mode pane (chat-mode.js, SPLIT_PANES.chat, claunch-w4264).
+   Only the dark palette is written here. The light theme is derived from it
+   by theme.js, which rewrites every colour literal in this sheet in place.
+   A html[data-theme="light"] rule with its own light literals would be
+   rewritten too -- inverted back to near-black (claunch-w4264.1.1: the
+   light bubble #ddeafa came out as #061629) -- so there is none. */
 .chatm-host {
   --chatm-border: #303843; --chatm-muted: #8b93a1; --chatm-user: #1d2b3d;
   --chatm-asst: #1b2028; --chatm-tool: #c99a3b; --chatm-err: #d05a5a; --chatm-pre: #12161c;
   height: 100%; box-sizing: border-box;
-}
-html[data-theme="light"] .chatm-host {
-  --chatm-border: #d0d7de; --chatm-muted: #57606a; --chatm-user: #ddeafa;
-  --chatm-asst: #f3f5f8; --chatm-tool: #9a6b12; --chatm-err: #b42318; --chatm-pre: #f6f8fa;
 }
 .chatm-pane { display: flex; flex-direction: column; height: 100%; font-size: 13px; line-height: 1.5; }
 .chatm-bar {
