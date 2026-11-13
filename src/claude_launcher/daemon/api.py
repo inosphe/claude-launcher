@@ -455,6 +455,59 @@ async def record_middleware(request: web.Request, handler):
 #: bookmarked (none).
 _OWN_FETCH_SITES = frozenset({"same-origin", "none"})
 
+#: Sec-Fetch-Dest values of a request whose response the browser draws and the
+#: **initiating page never gets to read**: a document navigation (a report
+#: opened in its own tab, a download), and the media a document or a page embeds
+#: (``<img>``, a frame). See ``_shown_not_fetched``.
+_SHOWN_DESTS = frozenset({"document", "image", "frame", "iframe"})
+
+
+def _shown_not_fetched(request: web.Request) -> bool:
+    """Whether the browser shows this response and hands no byte of it to a page.
+
+    A cross-site page cannot read what it makes the browser **display**: a
+    navigation replaces the top-level document (or fills a frame the page
+    cannot read back), and a ``no-cors`` subresource is opaque to its
+    script -- an image taints the canvas it is drawn into. So the login
+    cookie riding on such a GET reaches only the person looking at the page,
+    which is what the cookie is for. What the gate exists to stop stays
+    stopped: a write, a WebSocket, and every fetch whose response the page
+    could read if the daemon let it (``Sec-Fetch-Dest: empty``, ``script``).
+
+    This is the same reading as the ``/vscode/`` branch below -- ask only
+    what can change something -- applied to what the browser *renders*.
+    It is what makes a report or an opening image open at all when the
+    reader reached it from another origin: a relay tunnel puts the dashboard
+    under one origin and a pasted link can be followed from anywhere, and
+    either way the browser labels the request cross-site (claunch-17ewk).
+
+    Sec-Fetch-Dest is sent by every browser that sends Sec-Fetch-Site, so a
+    request without it falls through to the gate rather than past it.
+    """
+    if request.method not in ("GET", "HEAD"):
+        return False
+    if (request.headers.get("Sec-Fetch-Mode") or "").lower() == "cors":
+        return False
+    return (request.headers.get("Sec-Fetch-Dest") or "").lower() in _SHOWN_DESTS
+
+
+def _initiator_hint(request: web.Request) -> str:
+    """The headers that name where a refused request came from, for the log.
+
+    ``Sec-Fetch-Site`` alone says "another page", not which one. Neither the
+    refusal record (daemon/connections.py) nor this line kept the two values
+    that would answer it, so a report page refused at 2026-11-13 23:58 left
+    its initiator unknown (claunch-17ewk). Written only when present.
+    """
+    parts = []
+    dest = request.headers.get("Sec-Fetch-Dest")
+    if dest:
+        parts.append(f"dest={dest}")
+    referer = request.headers.get("Referer")
+    if referer:
+        parts.append(f"referer={referer}")
+    return ("; " + "; ".join(parts)) if parts else ""
+
 
 def _foreign_origin(request: web.Request) -> Optional[str]:
     """Why a cookie-carrying request came from a page other than the dashboard, or None.
@@ -506,7 +559,12 @@ def build_auth_middleware(token: str, cookie_sessions):
             # request is a separate question. Under /vscode/ only what can
             # change something is asked: the editor's webviews load their
             # resources from sandboxed frames, which count as another site.
-            checked = path.startswith("/api/") or (
+            # Under /api/ the same question is asked of the browser's own
+            # description: a request the browser shows rather than hands to a
+            # page (a report in its tab, an image) leaks nothing to the
+            # initiating page and is let through (claunch-17ewk, see
+            # ``_shown_not_fetched``).
+            checked = (path.startswith("/api/") and not _shown_not_fetched(request)) or (
                 request.method not in ("GET", "HEAD", "OPTIONS")
                 or request.headers.get("Upgrade", "").lower() == "websocket"
             )
@@ -514,8 +572,8 @@ def build_auth_middleware(token: str, cookie_sessions):
             if foreign:
                 try:
                     connections.install(request.app).refused(request, "foreign origin")
-                    log.info("refused %s %s: cookie from another page (%s)",
-                             request.method, path, foreign)
+                    log.info("refused %s %s: cookie from another page (%s%s)",
+                             request.method, path, foreign, _initiator_hint(request))
                 except Exception:  # noqa: BLE001 -- diagnosis must not fail a request
                     log.debug("could not record a refusal", exc_info=True)
                 return json_error(403, "cross-origin request refused: the login cookie "
