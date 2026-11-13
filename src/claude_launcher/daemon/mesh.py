@@ -756,7 +756,70 @@ class PeerUnreachable(MeshError):
         self.status = status
 
 
+class _Roster(dict):
+    """A dict that counts its own changes in one process-wide epoch.
+
+    Used for :attr:`Mesh.members` and :attr:`MeshManager._meshes`, together
+    with :attr:`Member.session`: every change that can move a session from
+    one roster row to another bumps :attr:`epoch`, so
+    :meth:`MeshManager.meshes_for_session` rebuilds its session index only
+    when one happened (claunch-rdhhq). Reads are plain dict reads.
+
+    The epoch is shared by every roster in the process (several managers in
+    one test process included): a change anywhere invalidates every index,
+    which costs a rebuild and never a stale answer.
+    """
+
+    epoch: int = 0
+
+    @classmethod
+    def bump(cls) -> None:
+        cls.epoch += 1
+
+    def __setitem__(self, key, value) -> None:
+        super().__setitem__(key, value)
+        _Roster.epoch += 1
+
+    def __delitem__(self, key) -> None:
+        super().__delitem__(key)
+        _Roster.epoch += 1
+
+    def pop(self, *args):
+        _Roster.epoch += 1
+        return super().pop(*args)
+
+    def popitem(self):
+        _Roster.epoch += 1
+        return super().popitem()
+
+    def clear(self) -> None:
+        _Roster.epoch += 1
+        super().clear()
+
+    def update(self, *args, **kwargs) -> None:
+        _Roster.epoch += 1
+        super().update(*args, **kwargs)
+
+    def setdefault(self, key, default=None):
+        _Roster.epoch += 1
+        return super().setdefault(key, default)
+
+    def __ior__(self, other):
+        _Roster.epoch += 1
+        return super().__ior__(other)
+
+
 class Member:
+    @property
+    def session(self) -> str:
+        return self._session
+
+    @session.setter
+    def session(self, value: str) -> None:
+        # The session index keys rows by this value (claunch-rdhhq).
+        self._session = value
+        _Roster.bump()
+
     def __init__(
         self,
         handle: str,
@@ -976,6 +1039,17 @@ class Mesh:
         See docs/mesh-design.md "Mesh addresses"."""
         return f"{self.wire_name}@{self.origin}" if self.origin else self.wire_name
 
+    @property
+    def members(self) -> Dict[str, Member]:
+        """handle -> :class:`Member`. A :class:`_Roster`: assigning a new
+        dict copies it into one, so every change bumps the roster epoch."""
+        return self._members
+
+    @members.setter
+    def members(self, value) -> None:
+        self._members = _Roster(value)
+        _Roster.bump()
+
     def __init__(
         self, name: str, *, created_at: str = "", me: str = "", project: str = "",
         origin: str = "",
@@ -992,7 +1066,7 @@ class Mesh:
         #: which is what every mesh.json written before the field existed
         #: reads as — nothing on disk moves.
         self.project: str = "" if projects.normalize(project) == projects.DEFAULT else projects.normalize(project)
-        self.members: Dict[str, Member] = {}
+        self.members = {}  # handle -> Member; a _Roster (see the property)
         self.messages: List[dict] = []  # in-memory mirror of log.jsonl
         self._log_index = _LogIndex()  # see _indexed()
         self.cursors: Dict[str, int] = {}  # handle -> delivered log index
@@ -1754,7 +1828,14 @@ class MeshManager:
         # Storage root override (tests run several daemons in one process);
         # None = the daemon's global mesh directory.
         self._root = root
-        self._meshes: Dict[str, Mesh] = {}
+        #: A :class:`_Roster`, so a mesh created, dropped or renamed bumps the
+        #: epoch :meth:`meshes_for_session`'s index is keyed by.
+        self._meshes: Dict[str, Mesh] = _Roster()
+        #: session -> [(mesh, member)] over every registered mesh, in
+        #: (mesh key, handle) order, with the :attr:`_Roster.epoch` it was
+        #: built at (claunch-rdhhq).
+        self._session_rows: Dict[str, List[Tuple[Mesh, Member]]] = {}
+        self._session_rows_epoch: int = -1
         #: urgent-send rate limits (monotonic stamps); a daemon restart resets them.
         self._urgent_sent: Dict[str, List[float]] = {}
         self._urgent_pair: Dict[Tuple[str, str], float] = {}
@@ -1941,28 +2022,52 @@ class MeshManager:
         The roster is keyed by handle, and a handle on a mirrored mesh may
         name a session on another machine — so locality is decided by
         :meth:`_is_local`, not by the session name alone.
+
+        Rows come from :meth:`_session_index`, rebuilt only after a roster
+        change; locality and every field are read live, so a member's
+        machine, role or a mesh's rank moving needs no invalidation. Callers
+        ask this for every session in the registry (the observer snapshot:
+        ~4k sessions over 62 meshes and ~3.8k members): scanning every
+        sorted roster per call held the event loop 1-14s (claunch-rdhhq).
         """
         out: List[dict] = []
-        for mesh in self.list():
-            for handle in sorted(mesh.members):
-                member = mesh.members[handle]
-                if member.session == session and self._is_local(mesh, member):
-                    out.append(
-                        {
-                            "mesh": mesh.name,
-                            "handle": member.handle,
-                            "role": member.role,
-                            "subroles": list(member.subroles),
-                            "roles": member.roles,
-                            "auto_subroles": dict(member.auto_subroles),
-                            "declined": list(member.declined),
-                            "joined_at": member.joined_at,
-                            "members": len(mesh.members),
-                            **({"parent_channel": list(mesh.parent_channel)}
-                               if mesh.parent_channel else {}),
-                        }
-                    )
+        for mesh, member in self._session_index().get(session, ()):
+            if self._is_local(mesh, member):
+                out.append(
+                    {
+                        "mesh": mesh.name,
+                        "handle": member.handle,
+                        "role": member.role,
+                        "subroles": list(member.subroles),
+                        "roles": member.roles,
+                        "auto_subroles": dict(member.auto_subroles),
+                        "declined": list(member.declined),
+                        "joined_at": member.joined_at,
+                        "members": len(mesh.members),
+                        **({"parent_channel": list(mesh.parent_channel)}
+                           if mesh.parent_channel else {}),
+                    }
+                )
         return out
+
+    def _session_index(self) -> Dict[str, List[Tuple[Mesh, Member]]]:
+        """session -> [(mesh, member)] for every roster row, in the order
+        :meth:`meshes_for_session` has always answered in (meshes by key,
+        then handles sorted). Rebuilt when :attr:`_Roster.epoch` moved since
+        the last build: a join, leave, rename, roster adoption, a member's
+        session changing, or a mesh created or dropped. Locality is not
+        part of it -- the caller decides that per row, live."""
+        epoch = _Roster.epoch
+        if self._session_rows_epoch != epoch:
+            rows: Dict[str, List[Tuple[Mesh, Member]]] = {}
+            for mesh in self.list():
+                members = mesh.members
+                for handle in sorted(members):
+                    member = members[handle]
+                    rows.setdefault(member.session, []).append((mesh, member))
+            self._session_rows = rows
+            self._session_rows_epoch = epoch
+        return self._session_rows
 
     # ------------------------------------------------------------------ #
     # backpressure
