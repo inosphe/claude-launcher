@@ -19,7 +19,9 @@
      stream  -- the session's window is the one with a stream: suspending it
                 closes the link, resuming it opens one again;
      asleep  -- a session that is held or paused is not drawing, so its
-                windows cost no slot: they are all suspended;
+                windows cost no slot: they are all suspended. Both directions
+                are driven by the session poll (refreshSessions), because that
+                is the only place the state arrives on its own;
      press2  -- the budget's own two presses move it (five to four suspends
                 one more window) and the number is written per session;
      zoom    -- the session's text-size pill is in the session window's head
@@ -35,6 +37,10 @@ const path = require("node:path");
 const assert = require("node:assert/strict");
 
 const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
+// The session poll's answer, moved by the test: the asleep/wake section goes
+// through refreshSessions, because that poll is what carries a session's
+// state into the page.
+let rail = { sessions: [] };
 
 (async () => {
   const browser = await chromium.launch({ headless: true });
@@ -43,6 +49,7 @@ const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
     await page.addInitScript(() => { window.setInterval = () => 0; });
     await page.route("http://budget.test/**", async (route) => {
       const url = new URL(route.request().url());
+      if (url.pathname === "/api/sessions") return route.fulfill({ json: rail });
       if (url.pathname.startsWith("/api/")) return route.fulfill({ json: {} });
       const name = url.pathname === "/" ? "index.html"
         : url.pathname.replace(/^\/static\//, "").replace(/^\//, "");
@@ -168,18 +175,40 @@ const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
     assert.equal(resumed.suspended, false, "the session window stayed suspended after the resume");
 
     // ---- a session that is not drawing costs no slot ----
-    const asleep = await page.evaluate(() => {
-      sessionsCache = [{ name: "budget", status: "exited", held_at: "2026-11-13T00:00:00Z" }];
-      syncRenderBudget();
+    // Driven through the poll, not by calling syncRenderBudget here: the
+    // question is whether a state change that arrives on /api/sessions reaches
+    // the budget on its own (claunch-arhf5.3 review). Every other trigger is a
+    // window or a press, so a hand call would measure the wrong door.
+    rail = { sessions: [{ name: "budget", status: "exited", held_at: "2026-11-13T00:00:00Z" }] };
+    const asleep = await page.evaluate(async () => {
+      await refreshSessions({ direct: true });
       return {
         notDrawing: sessionNotDrawing("budget"),
         suspended: [...document.querySelectorAll(".float-win")]
           .filter((n) => !n.classList.contains("hidden"))
           .every((n) => n.classList.contains("win-suspended")),
+        closed: window.__calls.close,
       };
     });
     assert.equal(asleep.notDrawing, true, "a held session was read as drawing");
-    assert.equal(asleep.suspended, true, "a held session's windows kept drawing");
+    assert.equal(asleep.suspended, true,
+                 "a held session's windows kept drawing until a window was touched");
+
+    // ---- and the wake direction: the same poll brings them back ----
+    rail = { sessions: [{ name: "budget", status: "running" }] };
+    const woke = await page.evaluate(async () => {
+      await refreshSessions({ direct: true });
+      const wins = [...document.querySelectorAll(".float-win")]
+        .filter((n) => !n.classList.contains("hidden"));
+      return {
+        notDrawing: sessionNotDrawing("budget"),
+        live: wins.filter((n) => !n.classList.contains("win-suspended")).length,
+        opened: window.__calls.open,
+      };
+    });
+    assert.equal(woke.notDrawing, false, "the waking session was still read as asleep");
+    assert.ok(woke.live > 0,
+              "a waking session's windows stayed suspended until a window was touched");
 
     // ---- the budget's own presses, and the number is the session's ----
     const budget = await page.evaluate(() => {
@@ -231,6 +260,34 @@ const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
                      `floating again the pill is ${JSON.stringify(zoom.again)}`);
     assert.notEqual(zoom.after, zoom.before,
                     `the pill's press did not change the size (${zoom.before} -> ${zoom.after})`);
+
+    // ---- the briefing's press says what it just did ----
+    // The button owns the briefing's window while the panels float, so its
+    // ▸/▾ and aria-pressed have to follow the press itself; reading them from
+    // the state before the press left the closed window's button still saying
+    // it was open (claunch-arhf5.3 review).
+    const brief = await page.evaluate(() => {
+      // The header button takes the window branch only while the session is
+      // laid out as floating, which is what the body class draws here.
+      setSessLayout("budget", { float: true });
+      applyBriefingTop();
+      const btn = document.getElementById("term-brief");
+      const read = () => ({
+        text: btn.textContent.trim(), pressed: btn.getAttribute("aria-pressed"),
+        open: (sessLayoutFor("budget").floatPanes || []).includes("briefing"),
+      });
+      btn.click();
+      const opened = read();
+      btn.click();
+      const closed = read();
+      return { opened, closed };
+    });
+    assert.equal(brief.opened.open, true, "the briefing button did not open a window");
+    assert.deepEqual([brief.opened.pressed, brief.opened.text], ["true", "▾ briefing"],
+                     `opened, the button reads ${JSON.stringify(brief.opened)}`);
+    assert.equal(brief.closed.open, false, "the second press did not close the briefing window");
+    assert.deepEqual([brief.closed.pressed, brief.closed.text], ["false", "▸ briefing"],
+                     `closed, the button reads ${JSON.stringify(brief.closed)}`);
 
     console.log("renderbudget_browser.cjs: ok");
   } finally {

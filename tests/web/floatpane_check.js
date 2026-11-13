@@ -956,6 +956,12 @@ check("...a press or a focus is what resumes it",
 check("...and nothing promotes one on its own",
       /A suspended window is never resumed here/.test(app.replace(/\s+/g, " "))
       || /never resumed here/.test(app));
+// A session's state arrives on the poll: hold, pause and wake are answered
+// here and nowhere else, so the budget has to be re-read where the cache is
+// replaced. Every other trigger is a window or a press, which never fires for
+// a session that went to sleep on its own (claunch-arhf5.3 review).
+check("...and the session poll re-reads the budget",
+      /sessionsCache = \[\s*\.\.\.incoming,[\s\S]{0,600}?if \(typeof syncRenderBudget === "function"\) syncRenderBudget\(\);/.test(app));
 check("the markup carries the budget's readout in the session window's head",
       /id="term-budget-level"/.test(html)
       && /id="term-session"[\s\S]{0,900}term-budget-level/.test(html));

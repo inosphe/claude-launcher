@@ -6364,6 +6364,13 @@ async function refreshSessions(options) {
       ...sessionsCache.filter((s) =>
         !incomingNames.has(s.name) && !matchesPollState(s)),
     ];
+    // The poll is where a session's state arrives — a hold, a pause, a wake —
+    // and the render budget reads exactly that state (sessionNotDrawing).
+    // Without this line a session that went to sleep kept its windows live,
+    // and the ones it woke with stayed badged, until the reader touched a
+    // window: every other caller of syncRenderBudget is a window or a press
+    // (claunch-arhf5.3 review).
+    if (typeof syncRenderBudget === "function") syncRenderBudget();
     // Reduced embedded consumers execute this poll in isolation.  Keep that
     // contract while the full page reconciles the kill controls here.
     if (typeof reconcileKillUiState === "function") reconcileKillUiState(sessionsCache);
@@ -21140,7 +21147,15 @@ $("term-resume").addEventListener("click", async () => {
    are never up at once — the strip belongs to the column it was cut for. */
 $("term-brief").addEventListener("click", () => {
   if (!currentName) return;
-  if (sessLayoutFor(currentName).float) { toggleSplitPane("briefing"); return; }
+  if (sessLayoutFor(currentName).float) {
+    toggleSplitPane("briefing");
+    // The button says whether the window is up, and the toggle is what moved
+    // it: without the repaint it kept the ▾ and aria-pressed of the state
+    // before the press until some other event repainted the header
+    // (claunch-arhf5.3 review).
+    applyBriefingTop();
+    return;
+  }
   toggleBriefing(currentName);
 });
 
@@ -31599,9 +31614,14 @@ function paintBudgetReadout() {
   const budget = renderBudgetFor(name);
   const keys = floatCanvasOn() ? openFloatWinKeys() : [];
   const live = keys.filter((k) => !suspendedWins.has(k)).length;
-  level.textContent = `${live}/${budget}`;
-  level.title = `at most ${budget} window${budget === 1 ? "" : "s"} draw at a time — `
+  // The session poll runs this too now, so write only what changed: the
+  // numbers hold still between polls and rewriting them each time would
+  // rebuild a node the reader may be looking at.
+  const text = `${live}/${budget}`;
+  if (level.textContent !== text) level.textContent = text;
+  const title = `at most ${budget} window${budget === 1 ? "" : "s"} draw at a time — `
     + `${live} live now, ${Math.max(0, keys.length - live)} paused`;
+  if (level.title !== title) level.title = title;
   level.disabled = false;
   const out = $("term-budget-out");
   const inBtn = $("term-budget-in");
