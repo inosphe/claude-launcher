@@ -170,7 +170,129 @@ def test_compact_reports_every_open_index(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_a_pass_does_not_start_a_merge_once_shutdown_began(tmp_path, monkeypatch):
+    """A merge started during shutdown holds the write lock the cancelled
+    pass's ``save()`` needs, and that wait lands on the event loop
+    (claunch-4rie4 review)."""
+    _install_zvec(monkeypatch)
+
+    async def run():
+        service = _service(tmp_path)
+        service._closed = True
+        index = _index(tmp_path, segments=rag.COMPACT_AT_SEGMENTS)
+        await service._compact_if_due(index)
+        assert index._col.optimized == 0, "no merge starts under a shutdown"
+
+    asyncio.run(run())
+
+
+def test_the_swap_merges_the_index_it_just_opened(tmp_path, monkeypatch):
+    """The call site, not the method: deleting ``fresh.compact()`` from
+    ``_swap_index`` must show up here."""
+    _install_zvec(monkeypatch)
+
+    async def run():
+        service = _service(tmp_path)
+        fresh = _index(tmp_path, segments=rag.COMPACT_AT_SEGMENTS)
+        await service._swap_index("beads", None, fresh)
+        assert fresh._col.optimized == 1, "an opened corpus meets its pile"
+        assert service._indexes["beads"] is fresh
+
+    asyncio.run(run())
+
+
+def test_the_end_of_a_pass_merges_an_index_that_is_due(tmp_path, monkeypatch):
+    """The ``_sync`` call site: a pass that found nothing stale still merges
+    an index whose segments piled up."""
+    _install_zvec(monkeypatch)
+
+    async def run():
+        service = _service(tmp_path)
+        index = _index(tmp_path, segments=rag.COMPACT_AT_SEGMENTS)
+
+        async def fake_index(kind, root, cfg):
+            return index
+
+        async def fake_docs(kind, root):
+            return []
+
+        def fake_reconcile(*_args):
+            return []
+
+        monkeypatch.setattr(service, "_index", fake_index)
+        monkeypatch.setattr(service, "_docs", fake_docs)
+        monkeypatch.setattr(service, "_reconcile", fake_reconcile)
+        await service._sync("beads", None, {}, rag.Progress(), False)
+        assert index._col.optimized == 1
+
+    asyncio.run(run())
+
+
 # -- shutdown: bounded, off the loop, and it says where the time went ------ #
+
+
+def test_a_cancelled_pass_does_not_block_the_loop_on_the_write_lock(tmp_path, monkeypatch):
+    """A cancelled pass writes what it embedded under the index's write lock.
+
+    During shutdown a merge started by the same pass may still hold that lock
+    in a worker thread. Waiting for it on the loop stops the loop, and the
+    budgets ``shutdown`` just set never fire: measured 28.7 s of a 5 s budget
+    with one loop tick (claunch-4rie4 review).
+    """
+    monkeypatch.setattr(rag, "SHUTDOWN_TASK_WAIT", 0.2)
+    held = threading.Event()
+
+    class HeldIndex:
+        def save(self):
+            held.wait(5)
+
+    async def run():
+        service = _service(tmp_path)
+        service._closed = True
+        index = HeldIndex()
+        service._indexes[service._key("beads", None)] = index
+
+        async def fake_index(kind, root, cfg):
+            return index
+
+        async def fake_docs(kind, root):
+            return []
+
+        def fake_reconcile(*_args):
+            held.wait(5)  # the worker the cancellation lands on
+            return []
+
+        monkeypatch.setattr(service, "_index", fake_index)
+        monkeypatch.setattr(service, "_docs", fake_docs)
+        monkeypatch.setattr(service, "_reconcile", fake_reconcile)
+        task = asyncio.ensure_future(
+            service._sync("beads", None, {}, rag.Progress(), False))
+        for _ in range(5):
+            await asyncio.sleep(0.01)
+        assert not task.done(), "the pass is inside its worker"
+
+        ticks = 0
+
+        async def ticker():
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        ticking = asyncio.ensure_future(ticker())
+        began = time.monotonic()
+        task.cancel()
+        try:
+            await asyncio.wait_for(task, 2)
+        except asyncio.CancelledError:
+            pass
+        took = time.monotonic() - began
+        ticking.cancel()
+        held.set()
+        assert took < 1.5, f"the save held the shutdown for {took:.1f}s"
+        assert ticks > 3, "the loop ran while the save waited for the lock"
+
+    asyncio.run(run())
 
 
 def test_shutdown_bounds_a_stuck_open(tmp_path, monkeypatch, caplog):
@@ -285,8 +407,8 @@ def test_the_cli_compact_command_asks_and_prints_the_counts(capsys, monkeypatch)
         def __init__(self):
             self.paths = []
 
-        def post(self, path, body):
-            self.paths.append((path, body))
+        def post(self, path, body, **kw):
+            self.paths.append((path, body, kw))
             return {"indexes": [{
                 "key": "sessions", "segments_before": 122,
                 "segments_after": 2, "compacted": True,
@@ -298,6 +420,10 @@ def test_the_cli_compact_command_asks_and_prints_the_counts(capsys, monkeypatch)
     cli_search.register(parser.add_subparsers(dest="cmd"))
     args = parser.parse_args(["rag", "compact"])
     assert args.func(args) == 0
-    assert client.paths == [("/api/rag/compact", {"force": True})]
+    assert client.paths == [
+        ("/api/rag/compact", {"force": True},
+         {"timeout": cli_search.RAG_COMPACT_TIMEOUT}),
+    ], "a merge takes longer than the client's 30 s default"
+    assert cli_search.RAG_COMPACT_TIMEOUT > 30
     out = capsys.readouterr().out
     assert "sessions: 122 -> 2 segments (merged)" in out

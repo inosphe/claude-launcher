@@ -28,6 +28,12 @@ import urllib.parse
 
 from . import daemon_client
 
+#: How long ``rag compact`` waits for the daemon's merges. The route merges
+#: inside the request and a merge is disk-bound (3.9 s on the live sessions
+#: collection; minutes when the disk is saturated), so the 30 s default would
+#: report a failure while the merge kept running.
+RAG_COMPACT_TIMEOUT = 900.0
+
 
 def _client():
     client, report = daemon_client.connect_with_diagnosis()
@@ -187,7 +193,14 @@ def _cmd_rag_compact(args) -> int:
     if client is None:
         return 2
     try:
-        view = client.post("/api/rag/compact", {"force": True})
+        # The daemon merges inside this request, one index at a time, and a
+        # merge is disk-bound: 3.9 s on the live sessions collection, and
+        # longer on the loaded disk where this command is needed. The
+        # 30 s default would report a failure while the daemon keeps
+        # merging, so the wait is long enough to cover the merge itself
+        # (claunch-4rie4 review).
+        view = client.post("/api/rag/compact", {"force": True},
+                           timeout=RAG_COMPACT_TIMEOUT)
     except daemon_client.DaemonClientError as exc:
         print(f"rag: {exc}", file=sys.stderr)
         return 1

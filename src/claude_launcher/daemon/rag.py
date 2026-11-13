@@ -1926,16 +1926,25 @@ class RagService:
             if index is not None:
                 await index.save_soon()
         except asyncio.CancelledError:
-            # Shutdown is the only caller that cancels a pass. Written here
-            # rather than handed to a thread: a cancelled coroutine cannot
-            # wait for one, and an embedding pass costs minutes of endpoint
-            # calls that would otherwise be repeated by the next daemon.
-            # The loop has nothing left to serve at this point. A worker still
-            # inside put() cannot be stopped; save() and close() take the
-            # index's write lock and so wait for that one document.
+            # Shutdown is the only caller that cancels a pass. What was
+            # embedded is written here rather than left to the next daemon:
+            # an embedding pass costs minutes of endpoint calls that would
+            # otherwise be repeated.
             index = self._indexes.get(self._key(kind, root))
             if index is not None:
-                index.save()
+                if self._closed:
+                    # A merge this pass started may still hold the index's
+                    # write lock in a worker thread, and ``save()`` waits for
+                    # that lock. Waiting here stops the loop, and with it the
+                    # budgets ``shutdown`` just set: measured 28.7 s of a 5 s
+                    # budget with one loop tick when the merge was gated
+                    # (claunch-4rie4 review). The save gets the pass's own
+                    # budget, off the loop -- what it does not get is the
+                    # right to delay the successor.
+                    saves = [asyncio.ensure_future(asyncio.to_thread(index.save))]
+                    await _await_bounded(saves, SHUTDOWN_TASK_WAIT)
+                else:
+                    index.save()
             raise
         except Exception as exc:  # a corpus read failed; say so, keep the daemon
             prog.error = f"{type(exc).__name__}: {exc}"
@@ -1965,8 +1974,12 @@ class RagService:
         The check is a directory listing on the loop; the merge is zvec's
         ``optimize`` in a worker thread -- 3.9 s and several GB rewritten on
         the live sessions collection (claunch-4rie4).
+
+        No merge starts once shutdown has begun: a cancelled pass writes what
+        it embedded under the index's write lock, and a merge holding that
+        lock would keep the shutdown waiting on it (claunch-4rie4 review).
         """
-        if index.segment_count() < COMPACT_AT_SEGMENTS:
+        if self._closed or index.segment_count() < COMPACT_AT_SEGMENTS:
             return
         await pools.background(index.compact)
 
