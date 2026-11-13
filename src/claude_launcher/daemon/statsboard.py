@@ -902,6 +902,8 @@ def profile_series(ledger: Ledger, sessions: Iterable[dict], transcripts: Transc
                     continue
                 bins, behind = got
                 partial = partial or behind
+                if not bins:
+                    continue
                 source = "transcript"
                 try:
                     model = _last_model(sdef)
