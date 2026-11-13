@@ -677,59 +677,86 @@
       return { day: p.day, sums: sums.slice(), cost };
     });
     const svg = document.createElementNS(SVG, "svg");
-    svg.setAttribute("viewBox", "0 0 600 180");
+    svg.setAttribute("viewBox", "0 0 640 240");
     svg.setAttribute("role", "img");
-    svg.setAttribute("aria-label", "Cumulative recorded tokens by type");
+    svg.setAttribute("aria-label", "Cumulative tokens by type and estimated cost");
     svg.style.width = "100%";
+    svg.style.maxHeight = "280px";
     const max = Math.max(1, ...points.map((p) => p.sums.reduce((a, b) => a + b, 0)));
+    const left = 70, right = 570, top = 25, bottom = 195, height = bottom - top;
+    const costMax = Math.max(cost, 0.000001);
+    const label = (x, y, text, anchor = "start") => {
+      const el = document.createElementNS(SVG, "text");
+      el.setAttribute("x", String(x)); el.setAttribute("y", String(y));
+      el.setAttribute("text-anchor", anchor); el.setAttribute("fill", "currentColor");
+      el.setAttribute("font-size", "10"); el.textContent = text; svg.append(el);
+    };
+    const compact = (n) => {
+      for (const [scale, suffix] of [[1e9, "B"], [1e6, "M"], [1e3, "K"]]) {
+        if (n >= scale) return `${Number((n / scale).toFixed(1))}${suffix}`;
+      }
+      return String(Math.round(n));
+    };
+    label(left, 12, "Tokens", "middle");
+    if (priced) label(right, 12, `Cost (${payload.currency || "$"})`, "middle");
+    for (const fraction of [0, 0.5, 1]) {
+      const y = bottom - fraction * height;
+      const grid = document.createElementNS(SVG, "line");
+      grid.setAttribute("x1", String(left)); grid.setAttribute("x2", String(right));
+      grid.setAttribute("y1", String(y)); grid.setAttribute("y2", String(y));
+      grid.setAttribute("stroke", "currentColor"); grid.setAttribute("opacity", "0.2");
+      svg.append(grid);
+      label(left - 8, y + 3, compact(max * fraction), "end");
+      if (priced) label(right + 8, y + 3, `${payload.currency || "$"}${(cost * fraction).toFixed(2)}`);
+    }
     const days = points.map((p) => Date.parse(`${p.day}T00:00:00Z`) / 86400000);
     const spanDays = Math.max(1, days[days.length - 1] - days[0] + 1);
+    const plotWidth = right - left;
     points.forEach((p, i) => {
-      let bottom = 160;
-      const x = 10 + (days[i] - days[0]) / spanDays * 580;
-      const width = ((days[i + 1] ?? (days[i] + 1)) - days[i]) / spanDays * 580;
+      let stackBottom = bottom;
+      const x = left + (days[i] - days[0]) / spanDays * plotWidth;
+      const width = ((days[i + 1] ?? (days[i] + 1)) - days[i]) / spanDays * plotWidth;
       p.sums.forEach((value, part) => {
-        const height = value / max * 145;
+        const partHeight = value / max * height;
         const rect = document.createElementNS(SVG, "rect");
         rect.setAttribute("x", String(x));
-        rect.setAttribute("y", String(bottom - height));
+        rect.setAttribute("y", String(stackBottom - partHeight));
         rect.setAttribute("width", String(Math.max(0.2, width - 1)));
-        rect.setAttribute("height", String(height));
+        rect.setAttribute("height", String(partHeight));
         rect.setAttribute("fill", keys[part][2]);
         const title = document.createElementNS(SVG, "title");
         title.textContent = `${p.day} · ${keys[part][1]} ${value.toLocaleString()} · estimated ${payload.currency || "$"}${p.cost.toFixed(2)}`;
-        rect.append(title); svg.append(rect); bottom -= height;
+        rect.append(title); svg.append(rect); stackBottom -= partHeight;
       });
     });
-    box.append(svg);
     if (priced) {
-      const costSvg = document.createElementNS(SVG, "svg");
-      costSvg.setAttribute("viewBox", "0 0 600 100");
-      costSvg.setAttribute("role", "img");
-      costSvg.setAttribute("aria-label", "Cumulative estimated cost");
-      costSvg.style.width = "100%";
       const line = document.createElementNS(SVG, "polyline");
-      const maximum = Math.max(cost, 0.000001);
       line.setAttribute("points", points.map((p, i) =>
-        `${10 + (days[i] - days[0]) / spanDays * 580},${90 - p.cost / maximum * 80}`).join(" "));
+        `${left + (days[i] - days[0]) / spanDays * plotWidth},${bottom - p.cost / costMax * height}`).join(" "));
       line.setAttribute("fill", "none");
-      line.setAttribute("stroke", "#db6d28");
+      line.setAttribute("stroke", "#e34c62");
       line.setAttribute("stroke-width", "2");
-      costSvg.append(line);
+      svg.append(line);
       if (points.length === 1) {
         const dot = document.createElementNS(SVG, "circle");
-        dot.setAttribute("cx", "10"); dot.setAttribute("cy", "10");
-        dot.setAttribute("r", "3"); dot.setAttribute("fill", "#db6d28");
-        costSvg.append(dot);
+        dot.setAttribute("cx", String(left)); dot.setAttribute("cy", String(bottom - cost / costMax * height));
+        dot.setAttribute("r", "3"); dot.setAttribute("fill", "#e34c62");
+        svg.append(dot);
       }
-      box.append(costSvg);
     }
+    label(left, 212, points[0].day);
+    if (points.length > 1) label(right, 212, points[points.length - 1].day, "end");
+    box.append(svg);
     const legend = node("p", "wf-note");
     keys.forEach(([_, label, color], i) => {
       const part = node("span", "", `■ ${label}: ${sums[i].toLocaleString()}  `);
       part.style.color = color;
       legend.append(part);
     });
+    if (priced) {
+      const part = node("span", "", `━ estimated cost (${payload.currency || "$"})`);
+      part.style.color = "#e34c62"; legend.append(part);
+    }
     box.append(legend);
     box.append(node("p", "wf-note", `${points[0].day} – ${points[points.length - 1].day} · estimated cost: ${priced ? (payload.currency || "$") + cost.toFixed(2) : "unavailable"} · unpriced tokens: ${unpriced.toLocaleString()}`));
     box.append(node("p", "wf-note", `Recorded sessions; ledger history is limited to 31 days. A session with ledger records uses the ledger only; transcript cost uses the latest observed model. Profile changes are resolved on five-minute intervals. ${payload.partial ? "Some transcript data is still unavailable or loading." : ""}`));
