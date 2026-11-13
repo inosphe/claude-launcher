@@ -67099,6 +67099,7 @@ function watchNoticeStrip() {
 const NOTICE_DRAG_KEY = "claunch.noticeDrag";
 const NOTICE_MUTE_KEY = "claunch.noticeMute";
 const NOTICE_FRONT_KEY = "claunch.noticeFront";
+const NOTICE_FOLD_DEFAULT_KEY = "claunch.noticeFoldDefault";
 
 function noticeDragLoad() {
   try {
@@ -67276,6 +67277,10 @@ function noticeHeadSync() {
     const glyph = muted ? "🔕" : "🔔";
     if (btn.textContent !== glyph) btn.textContent = glyph;
   }
+  // The fold-default button reads the stored choice; only the button is
+  // repainted here (noticeFoldDefaultApply would also fold back a card the
+  // reader had opened by hand).
+  noticeFoldDefaultPaint(noticeFoldDefaultExpanded());
   // The strip's top is pushed down by the header's height while the header
   // is up, so the two measurements are taken again when the header comes or
   // goes (placeNoticeStrip is the one place that knows the corner).
@@ -67324,6 +67329,16 @@ function noticeHeadWire() {
     mute.addEventListener("click", (ev) => {
       if (ev && ev.stopPropagation) ev.stopPropagation();
       noticeSetMuted(!noticeMuted());
+    });
+  }
+  // The folded/expanded default (claunch-lseul.3). Its press is a press on a
+  // button, so the drag below skips it the way it skips mute.
+  const foldBtn = $("notice-head-fold");
+  if (foldBtn && typeof foldBtn.addEventListener === "function") {
+    foldBtn.addEventListener("click", (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      noticeFoldDefaultSet(!noticeFoldDefaultExpanded());
+      if (typeof noticeFoldScan === "function") noticeFoldScan();
     });
   }
   head.addEventListener("pointerdown", (ev) => {
@@ -68138,8 +68153,16 @@ function noticeFoldTitleCut(node) {
 }
 
 function noticeFoldSet(node, toggle, flip) {
-  const folded = flip ? !node.classList.contains("folded") : true;
-  node.classList.toggle("folded", folded);
+  noticeFoldPaint(node, toggle, flip ? !node.classList.contains("folded") : true);
+}
+
+/* Draws one card's fold state and the toggle's label together. The label
+   says what the next press does, so both surfaces (a strip card's two-row
+   fold and a panel row's five-line one) name themselves from the same
+   place — the strip card adds what its fold leaves up (title, preview,
+   answers), the panel row what its preview is. */
+function noticeFoldPaint(node, toggle, folded) {
+  node.classList.toggle("folded", !!folded);
   if (!toggle) return;
   toggle.textContent = folded ? "▸ more" : "▾ less";
   toggle.title = folded
@@ -68147,6 +68170,63 @@ function noticeFoldSet(node, toggle, flip) {
     : node.classList.contains("fold-two-row")
       ? "fold this notice back to its title, preview and answers"
       : "fold this notice back to a five-line preview";
+}
+
+/* Whether a card that arrives now opens whole rather than folded
+   (claunch-lseul.3). The reader asked for the strip's own switch — the
+   notification window's rows fold by size, and every corner card folds to
+   the strip's two rows, so a reader who wants the whole body on arrival had
+   no way to say so. Folded stays the default: it is what the corner has
+   always done, and a strip of open cards fills a phone's screen.
+
+   Kept per browser like the drag offset, the mute switch and the front
+   press, and read back on the next visit for the same reason: the choice
+   describes the reader, not the visit. */
+function noticeFoldDefaultExpanded() {
+  try {
+    return typeof localStorage !== "undefined"
+      && localStorage.getItem(NOTICE_FOLD_DEFAULT_KEY) === "expanded";
+  } catch (e) { return false; }
+}
+
+/* Applies the choice to the cards standing right now as well as to the ones
+   still to come: a press that changed nothing on screen until the next card
+   arrived would read as a press that did nothing. */
+function noticeFoldDefaultApply(expanded) {
+  noticeFoldDefaultPaint(expanded);
+  const strip = $("notices");
+  if (strip && typeof strip.children === "object" && strip.children) {
+    for (const node of strip.children) {
+      if (!node.classList || !node.classList.contains("foldable")) continue;
+      noticeFoldPaint(node, node.querySelector(".notice-fold-toggle"), !expanded);
+    }
+  }
+}
+
+/* The header's own half of the choice: the glyph says which way the next
+   press goes, the pressed state which way the cards open now. Kept apart
+   from the cards because noticeHeadSync runs whenever a card comes or goes —
+   repainting the cards there would fold a card the reader had just opened by
+   hand. */
+function noticeFoldDefaultPaint(expanded) {
+  const btn = $("notice-head-fold");
+  if (!btn) return;
+  btn.setAttribute("aria-pressed", expanded ? "true" : "false");
+  btn.title = expanded
+    ? "cards open expanded — click to open them folded"
+    : "cards open folded — click to open them expanded";
+  btn.setAttribute("aria-label", btn.title);
+  const glyph = expanded ? "▸" : "▾";
+  if (btn.textContent !== glyph) btn.textContent = glyph;
+}
+
+function noticeFoldDefaultSet(expanded) {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(NOTICE_FOLD_DEFAULT_KEY, expanded ? "expanded" : "folded");
+    }
+  } catch (e) { /* the choice holds for this page only */ }
+  noticeFoldDefaultApply(expanded);
 }
 
 /* Classify a strip card or an open panel's row once, after it is laid out:
@@ -68216,7 +68296,10 @@ function noticeFoldClassify(node) {
     node.insertBefore(toggle, fold);
   }
   node.classList.add("foldable");
-  noticeFoldSet(node, toggle, false);
+  // Folded unless the reader has asked for cards to open whole
+  // (claunch-lseul.3); the toggle is drawn either way, so the choice can be
+  // reversed on the card itself.
+  noticeFoldPaint(node, toggle, !noticeFoldDefaultExpanded());
 }
 
 /* Measures every strip card that is not classified yet. Called when the

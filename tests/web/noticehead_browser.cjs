@@ -421,6 +421,80 @@ const ask = (id) => ({
     await settle();
 
 
+    // --- the folded/expanded default (claunch-lseul.3) ---------------------
+    // The reader asked for a switch on the header that decides whether a
+    // card arrives collapsed or whole (「notification header 에도 foldable
+    // 구조를 기본 folded/expanded 중 어떤 상태로 둘지 토글할 수 있도록 버튼을
+    // 추가해줘」). Folded stays the default — it is what the corner has always
+    // done — and the choice is kept per browser like the drag, the mute
+    // switch and the front press.
+    const folds = () => page.evaluate(() => {
+      const btn = document.getElementById("notice-head-fold");
+      return {
+        pressed: btn ? btn.getAttribute("aria-pressed") : null,
+        glyph: btn ? btn.textContent.trim() : null,
+        stored: localStorage.getItem("claunch.noticeFoldDefault"),
+        cards: [...document.querySelectorAll("#notices > .notice")].map((n) => ({
+          foldable: n.classList.contains("foldable"),
+          folded: n.classList.contains("folded"),
+          toggle: (n.querySelector(".notice-fold-toggle") || {}).textContent || null,
+        })),
+      };
+    });
+
+    let f = await folds();
+    assert.equal(f.pressed, "false", `the button starts on the folded default: ${JSON.stringify(f)}`);
+    assert.equal(f.glyph, "▾", `and says so in its glyph: ${JSON.stringify(f)}`);
+    assert.equal(f.stored, null, `nothing stored until the reader chooses: ${JSON.stringify(f)}`);
+    assert.ok(f.cards.length > 0 && f.cards.every((c) => c.foldable && c.folded),
+      `the cards standing start folded: ${JSON.stringify(f)}`);
+
+    // A press on the switch: the cards standing open, and the choice is kept.
+    await page.locator("#notice-head-fold").click();
+    await settle();
+    f = await folds();
+    assert.equal(f.pressed, "true", `the press reports the expanded default: ${JSON.stringify(f)}`);
+    assert.equal(f.glyph, "▸", `the glyph flips to what the next press does: ${JSON.stringify(f)}`);
+    assert.equal(f.stored, "expanded", `the choice is kept per browser: ${JSON.stringify(f)}`);
+    assert.ok(f.cards.every((c) => !c.folded && c.toggle === "▾ less"),
+      `the cards standing open with the press: ${JSON.stringify(f)}`);
+
+    // A card raised after the choice arrives whole.
+    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3", "ask-4"].map(ask));
+    await settle();
+    f = await folds();
+    assert.equal(f.cards.length, 4, `the new card is drawn: ${JSON.stringify(f)}`);
+    assert.equal(f.cards[0].folded, false,
+      `a card arriving now opens expanded: ${JSON.stringify(f)}`);
+
+    // The next visit: the choice comes back, and so does what it decides.
+    await page.reload();
+    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.evaluate(() => { window.runGateFeed = () => {}; });
+    f = await folds();
+    assert.equal(f.pressed, "true",
+      `the expanded default comes back with the page: ${JSON.stringify(f)}`);
+    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2"].map(ask));
+    await settle();
+    f = await folds();
+    assert.ok(f.cards.length > 0 && f.cards.every((c) => !c.folded),
+      `on the visit cards still open expanded: ${JSON.stringify(f)}`);
+
+    // A second press puts the default back to folded, cards and all.
+    await page.locator("#notice-head-fold").click();
+    await settle();
+    f = await folds();
+    assert.equal(f.pressed, "false", `the second press is back to folded: ${JSON.stringify(f)}`);
+    assert.equal(f.stored, "folded", `and the choice is kept: ${JSON.stringify(f)}`);
+    assert.ok(f.cards.every((c) => c.folded && c.toggle === "▸ more"),
+      `the cards standing fold with the press: ${JSON.stringify(f)}`);
+    await page.evaluate((recs) => applyRunGate(recs, []), ["ask-1", "ask-2", "ask-3"].map(ask));
+    await settle();
+    f = await folds();
+    assert.equal(f.cards[0].folded, true,
+      `a card arriving after the second press opens folded: ${JSON.stringify(f)}`);
+
+
     assert.deepEqual(errors, [], `no page errors: ${errors.join(" | ")}`);
     console.log("noticehead_browser: ok");
   } finally {

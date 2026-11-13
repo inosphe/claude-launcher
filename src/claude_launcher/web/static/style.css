@@ -8528,6 +8528,16 @@ body.embed #main { width: 100%; }
 }
 #notice-head-mute:hover { color: #e6edf3; }
 #notice-head-mute[aria-pressed="true"] { color: #d29922; }
+/* The folded/expanded default (claunch-lseul.3): the reader's answer to "do
+   cards open collapsed or whole". It wears the same quiet button as mute,
+   and reads in the glyph what the next press will do — ▾ while cards open
+   folded (the state until someone says otherwise), ▸ while they open whole. */
+#notice-head-fold {
+  padding: 0 3px; background: none; border: none; cursor: pointer;
+  color: #c9d1d9; font-size: 12px; line-height: 1;
+}
+#notice-head-fold:hover { color: #e6edf3; }
+#notice-head-fold[aria-pressed="true"] { color: #58a6ff; }
 /* The reader's front press (claunch-lseul.2): a floating panel out-ranks the
    strip. Measured on the shipped page (2026-11-13) — `.cf2-pane`, the node
    pane a run opens on the view's right edge, is z-index 40 and was the top
