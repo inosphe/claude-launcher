@@ -68430,6 +68430,7 @@ function refreshGateSessionStates() {
    taken from storage — every poll reads them from the daemon. */
 const NOTICE_HISTORY_KEY = "claunch.noticeHistory";
 const NOTICE_HIDDEN_KEY = "claunch.noticeHidden";
+const NOTICE_DELETED_KEY = "claunch.noticeDeleted";
 /* A request put aside until a chosen time comes back (claunch-6scxn). Its
    own key, not NOTICE_HIDDEN_KEY: Hide means "I have dealt with this", a
    reminder means "bring this back to me at 1h", and a set that mixes them
@@ -68610,6 +68611,7 @@ function noticeSourceShown(id) {
 }
 
 function noticeEntryShown(entry) {
+  if (entry.gate && gateIsDeleted(entry.gate.type, entry.gate.rid)) return false;
   return noticeSourceShown(noticeSourceOf(entry));
 }
 
@@ -68983,6 +68985,21 @@ function noticeFoldScan() {
    a notice card at all, and is treated as the oldest thing there — the new
    card goes above it, which is the order the strip always drew. */
 function noticeCardAdd(host, node, at, opts) {
+  // Delete stays reachable when the card's secondary actions are folded.
+  const hide = typeof node.querySelector === "function" && node.querySelector(".gate-hide");
+  if (hide && hide.__noticeGate && !node.querySelector(".notice-close")) {
+    node.__noticeGate = hide.__noticeGate;
+    const close = el("button", "notice-close", "×");
+    close.type = "button";
+    close.ariaLabel = "Delete notification";
+    close.title = "delete this notification — nothing is approved or declined";
+    close.addEventListener("click", (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      const { type, rid } = node.__noticeGate;
+      gateDelete(type, String(typeof rid === "function" ? rid() : rid));
+    });
+    node.insertBefore(close, node.firstChild);
+  }
   if (noticeCardsHeld) {
     noticeCardsHeldQueue.push({ host, node, at, opts });
     return;
@@ -69335,6 +69352,45 @@ const gateHiddenIds = new Set(
     return Array.isArray(saved) ? saved.filter((k) => typeof k === "string") : [];
   })()
 );
+/* Deleted notifications stay deleted even if a stale feed returns them.
+   The gate itself, including its deadline, remains on the daemon. */
+const gateDeletedIds = new Set((() => {
+  const saved = noticeLoad(NOTICE_DELETED_KEY, []);
+  return Array.isArray(saved) ? saved.filter((k) => typeof k === "string") : [];
+})());
+
+function gateIsDeleted(type, rid) {
+  return gateDeletedIds.has(`${type}:${rid}`);
+}
+
+function gateDelete(type, rid) {
+  rid = String(rid);
+  const saved = noticeLoad(NOTICE_DELETED_KEY, []);
+  if (Array.isArray(saved)) {
+    for (const key of saved) if (typeof key === "string") gateDeletedIds.add(key);
+  }
+  gateDeletedIds.add(`${type}:${rid}`);
+  noticeSave(NOTICE_DELETED_KEY, [...gateDeletedIds]);
+  gateRemindClear(type, rid);
+  for (const [ids, key] of [[gateHiddenIds, NOTICE_HIDDEN_KEY], [gateReadIds, NOTICE_READ_KEY]]) {
+    if (ids.delete(`${type}:${rid}`)) noticeSave(key, [...ids]);
+  }
+  gateShownInPanel.delete(`${type}:${rid}`);
+  for (let i = noticeHistory.length - 1; i >= 0; i -= 1) {
+    const gate = noticeHistory[i].gate;
+    if (gate && gateIsDeleted(gate.type, gate.rid)) noticeHistory.splice(i, 1);
+  }
+  noticeHistorySave();
+  for (const [key, card] of [...notices]) {
+    const gate = card.node.__noticeGate;
+    if (!gate) continue;
+    const id = String(typeof gate.rid === "function" ? gate.rid() : gate.rid);
+    if (gateIsDeleted(gate.type, id)) dismissNotice(key);
+  }
+  noticeTabsPost({ t: "gate-delete", type, rid });
+  noticeBellPaint();
+  noticePanelPaint();
+}
 /* "<type>:<request id>" of waiting requests marked read in the panel
    (claunch-qqy2i), in the same form as the hidden ids. Kept per browser,
    like the hidden set: what a request waits on lives on the daemon, what
@@ -69902,6 +69958,8 @@ function noticeTabsApply(msg) {
         noticeBellPaint();
         noticePanelPaint();
       }
+    } else if (msg.t === "gate-delete" && msg.type && typeof msg.rid === "string") {
+      gateDelete(msg.type, msg.rid);
     } else if (msg.t === "gate-hide" && msg.type) {
       if (!gateIsHidden(msg.type, msg.rid)) {
         gateHide(msg.type, String(msg.rid));
@@ -69976,6 +70034,7 @@ function gateSeenAt(type, rid) {
 
 /* One history row per request, written the first time a poll sees it. */
 function gateHistoryOpen(type, rid, title, sub, extra) {
+  if (gateIsDeleted(type, rid)) return;
   if (gateHistoryEntry(type, rid)) return;
   // Read from the start: the bell counts it as waiting while it is pending,
   // and a request just answered should not come back as unread. `extra`
@@ -70084,7 +70143,7 @@ function gateIsHidden(type, rid) {
    chip, because a reminded request is not hidden — the reader asked for it
    back, and the row says when. */
 function gateCardAside(type, rid) {
-  return gateIsHidden(type, rid) || gateRemindDown(type, rid)
+  return gateIsDeleted(type, rid) || gateIsHidden(type, rid) || gateRemindDown(type, rid)
     || gateFirstLoadQuiet.has(`${type}:${rid}`);
 }
 
@@ -70206,6 +70265,7 @@ function gateHide(type, rid) {
 }
 
 function gateUnhide(type, rid) {
+  if (gateIsDeleted(type, rid)) return;
   gateHiddenIds.delete(`${type}:${rid}`);
   // Show card on a request kept quiet at load puts its card up as well.
   gateFirstLoadQuiet.delete(`${type}:${rid}`);
@@ -70251,6 +70311,7 @@ function gateMarkRead(type, rid, read) {
    single card key). */
 function gateHideButton(type, rid, key, title) {
   const btn = el("button", "wf-btn gate-hide", "Hide");
+  btn.__noticeGate = { type, rid };
   btn.title = title;
   btn.addEventListener("click", (ev) => {
     if (ev && ev.stopPropagation) ev.stopPropagation();
@@ -70348,7 +70409,7 @@ function noticeGatePoll() {
 function gatePendingCount() {
   let n = 0;
   for (const [type, recs] of Object.entries(gatePending)) {
-    if (noticeSourceShown(type)) n += recs.filter((r) => noticeGatePlacement(r) !== "silent").length;
+    if (noticeSourceShown(type)) n += recs.filter((r) => !gateIsDeleted(type, r.id) && noticeGatePlacement(r) !== "silent").length;
   }
   return n;
 }
@@ -70356,7 +70417,7 @@ function gatePendingCount() {
 function gateHiddenKindCount() {
   let n = 0;
   for (const [type, recs] of Object.entries(gatePending)) {
-    if (!noticeSourceShown(type)) n += recs.filter((r) => noticeGatePlacement(r) !== "silent").length;
+    if (!noticeSourceShown(type)) n += recs.filter((r) => !gateIsDeleted(type, r.id) && noticeGatePlacement(r) !== "silent").length;
   }
   return n;
 }
@@ -70369,6 +70430,7 @@ function gateWaitingCount() {
   for (const [type, recs] of Object.entries(gatePending)) {
     if (!noticeSourceShown(type)) continue;
     for (const rec of recs) {
+      if (gateIsDeleted(type, rec.id)) continue;
       if (noticeGatePlacement(rec) === "silent") continue;
       if (!gateIsRead(type, String(rec.id))) n += 1;
     }
@@ -70557,6 +70619,10 @@ function noticePanelGateRow(type, rec) {
   const head = el("div", "notice-row-head");
   const actions = el("div", "gate-actions");
   NOTICE_SOURCE.get(type).row(row, head, actions, rec);
+  head.appendChild(noticePanelButton(
+    "Delete", "notice-delete", "delete this notification without answering its gate",
+    () => gateDelete(type, rid)
+  ));
   if (hidden) {
     head.appendChild(el("span", "notice-chip", "hidden"));
     actions.appendChild(noticePanelButton(
@@ -70901,6 +70967,10 @@ function noticePanelHistoryRow(entry) {
   ));
   head.appendChild(el("span", "notice-title", entry.title || ""));
   if (entry.gate) {
+    head.appendChild(noticePanelButton(
+      "Delete", "notice-delete", "delete this gate notification",
+      () => gateDelete(entry.gate.type, entry.gate.rid)
+    ));
     head.appendChild(el(
       "span", "notice-chip" + (entry.status === "pending" ? " live" : ""),
       entry.status || "pending"
@@ -71074,6 +71144,7 @@ function noticePanelState() {
     noticeHistory,
     [...gateHiddenIds],
     [...gateReadIds],
+    [...gateDeletedIds],
     // The reminders are part of what the panel draws (claunch-6scxn): a row
     // says which step it is waiting on, and a reminder that fires changes
     // that without any other field moving.
@@ -71128,6 +71199,7 @@ function noticePanelPaint() {
     // A silent gate gets no row here either (claunch-o1ubj): the panel is
     // the dashboard's other surface for the same notice.
     for (const rec of recs) {
+      if (gateIsDeleted(type, rec.id)) continue;
       if (noticeGatePlacement(rec) === "silent") continue;
       waiting.push([type, rec]);
     }

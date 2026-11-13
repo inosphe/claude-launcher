@@ -204,12 +204,35 @@ const SHORT_ASK = {
       `short card opens collapsed: ${c.classes}`);
     assert(c.toggle === "▸ more", `short card folded: the toggle offers more (${c.toggle})`);
     assert(c.titleShown, "short card folded: the title is up");
+    assert(await page.locator("#notices .run-gate > .notice-close").isVisible(),
+      "Delete remains visible on the folded gate card");
     // One line of body: still a preview, and still clamped to at most two.
     assert(c.foldShown, "short card folded: its one-line body is previewed too");
     assert(c.foldClientH <= 50, `short card folded: at most two lines (${c.foldClientH})`);
     for (const want of ANSWERS) {
       assert(c.presses.includes(want), `short card folded: the answer ${want} is drawn`);
     }
+
+    const beforeHash = await page.evaluate(() => location.hash);
+    const answers = [];
+    const answered = req => {
+      if (req.method() === "POST" && /\/api\/(?:cflow2\/approve|sessions\/)/.test(req.url())) {
+        answers.push(req.url());
+      }
+    };
+    page.on("request", answered);
+    await page.getByRole("button", { name: "Delete notification", exact: true }).focus();
+    await page.keyboard.press("Enter");
+    await settle();
+    assert.equal(await card(), null, "Delete removes the folded card");
+    await page.evaluate(rec => applyRunGate([rec], []), SHORT_ASK);
+    assert.equal(await card(), null, "the feed does not restore a deleted card");
+    assert.equal(await page.evaluate(() => location.hash), beforeHash,
+      "Delete does not open the session");
+    assert.deepEqual(answers, [], "Delete posts no gate answer or session action");
+    assert.equal(await page.evaluate(() => gateWaitingCount()), 0,
+      "Delete removes the waiting count");
+    page.off("request", answered);
 
     // 4. born hidden: the panel was open when the request arrived, and its
     //    card was put back with "Show card" — folded when the strip shows it.
