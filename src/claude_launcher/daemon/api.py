@@ -19394,6 +19394,11 @@ async def h_beads_settings_set(request: web.Request) -> web.Response:
     A declaration made earlier that the host has since stopped serving is NOT
     touched here: the row's chip carries the ``beads_relay.REASONS`` value, and
     that chip is the only durable channel for this fact.
+
+    :data:`beads_db.DEFAULT_BOARD` is the ONE name this cannot point elsewhere
+    (claunch-jydvt ②): a ``remote`` naming a machine for it answers **400**.
+    Clearing it (``null``) is still allowed — that is how an operator undoes a
+    declaration stored by an older build.
     """
     name = request.match_info["board"]
     if await _beads_board_row(request, name) is None:
@@ -19431,10 +19436,28 @@ async def _beads_set_remote(
     Split out of :func:`h_beads_settings_set` because the verification step is
     the part with the three-way outcome, and reading it beside the path branch
     hides which refusal belongs to which.
+
+    :data:`beads_db.DEFAULT_BOARD` cannot be declared remote (claunch-jydvt
+    ②). It is the board of a directory that belongs to no workspace, and
+    ``daemon.beads.Board._group_by_root`` places every remote board under the
+    directory its local board would have — a default board has that directory
+    by definition on whichever machine is asking, so "hosted elsewhere" is a
+    statement about a board that has no single home to move. Measured before
+    this arm: ``PUT /api/beads/settings/claunch-default {"remote":
+    "wsl-host"}`` answered **200** and wrote the entry. The tab hid the input
+    (``app.js``'s ``b.kind !== "default"``), and a hidden input is not a
+    contract — the TEST-SUITE-side caller and any curl reach the route.
     """
     if raw is not None and not isinstance(raw, str):
         return json_error(400, "'remote' must be a machine name, or null")
     machine = str(raw or "").strip()
+    if machine and name == beads_db.DEFAULT_BOARD:
+        return json_error(
+            400,
+            f"{name!r} cannot be hosted by another machine — it is the board "
+            f"of whatever directory belongs to no workspace, and every "
+            f"machine has its own. Declare a workspace board remote instead.",
+        )
     verified = False
     if machine:
         # The DECLARATION is checked against the machine before it is stored.
