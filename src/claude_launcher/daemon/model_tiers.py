@@ -213,6 +213,13 @@ def validate(
     stale entry does not refuse every other edit of the block -- the editor
     shows it as invalid (:func:`diagnose`) until it is fixed or removed
     (claunch-jih5f.1). A new or edited entry is always checked.
+
+    The set is keyed by the entry alone, not by its tier or position: a
+    stored stale entry also passes after it is moved to another tier,
+    duplicated with its tier, or brought back by a YAML import of the
+    exported block. That is intended -- those edits do not make the entry
+    any less launchable than it already was, and the editor keeps marking
+    it invalid wherever it lands.
     """
     doc = store.load() if doc is None else doc
     tolerate = tolerate or set()
@@ -271,8 +278,13 @@ def resolved_model(profile: str, harness: str, model: str, doc: dict) -> Dict[st
     ``models:`` table declares an id for the role word), ``alias`` (a claude
     entry with no declared id: Claude Code's own tier alias), or
     ``harness-default`` (no id anywhere: the harness's own default model).
-    The same order :func:`claude_launcher.spawn._resolve_model_preset` and
-    the claude environment apply.
+
+    A declared id comes first because that is what the launch ends up on:
+    spawn passes claude a role alias (or no ``--model``) and the provider's
+    environment maps it to the declared id. With nothing declared the order
+    is :func:`claude_launcher.spawn._resolve_model_preset`'s: claude with
+    ``default`` passes no ``--model`` (harness default), any other role word
+    passes Claude Code's alias.
     """
     if model not in provider_spec.MODEL_ROLES:
         return {"model": model, "source": "named"}
@@ -284,7 +296,7 @@ def resolved_model(profile: str, harness: str, model: str, doc: dict) -> Dict[st
         declared = None
     if declared:
         return {"model": declared, "source": "provider"}
-    if harness == harnesses.CLAUDE_HARNESS:
+    if harness == harnesses.CLAUDE_HARNESS and model != "default":
         role = model if model in _CLAUDE_ROLE_ALIASES else provider_spec.ROLE_FALLBACKS.get(model, "")
         if role in _CLAUDE_ROLE_ALIASES:
             return {"model": _CLAUDE_ROLE_ALIASES[role], "source": "alias"}

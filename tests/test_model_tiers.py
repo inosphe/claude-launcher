@@ -284,6 +284,20 @@ def test_resolved_model_without_any_declared_id(home):
     assert none["source"] in ("provider", "harness-default")
 
 
+def test_resolved_model_matches_spawn_for_claude_default_without_a_declared_id(home):
+    """claude + ``default`` with no declared id launches with no ``--model``
+    (spawn._resolve_model_preset), so the preview says harness default, not
+    Claude Code's sonnet alias (claunch-jih5f.1 review)."""
+    from claude_launcher import spawn
+    create_profile("bare")
+    doc = store.load()
+    assert model_tiers.resolved_model("bare", "claude", "default", doc) == {
+        "model": None, "source": "harness-default"}
+    child = {"harness": "claude", "model": "default", "profile": "bare"}
+    spawn._resolve_model_preset(child)
+    assert child["model"] is None
+
+
 def test_references_list_fleet_preset_groups_by_tier(home):
     from claude_launcher import fleet
     fleet.save_preset(
