@@ -7121,12 +7121,38 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 .model-tier-add-tier-field { display: flex; align-items: center; gap: 6px;
   flex: 0 1 380px; min-width: 0; }
 .model-tier-add-tier .wf-btn { margin: 0; }
+/* Management controls (claunch-jih5f.1): tier tools in the head, entry
+   move/delete in the last column, the per-entry info line, the YAML panel. */
+.model-tier-tools { display: flex; gap: 4px; margin-left: auto; flex-wrap: wrap; }
+.model-tier-mini { margin: 0; padding: 2px 8px; font-size: 11px; }
+.model-tier-actions { display: flex; gap: 4px; justify-self: end; align-items: center; }
+.model-tier-rename {
+  padding: 3px 6px; font-size: 13px; color: #c9d1d9; background: #0d1117;
+  border: 1px solid #30363d; border-radius: 4px; width: 200px;
+}
+.model-tier-refs { margin: 0 0 6px; font-size: 12px; }
+.model-tier-row[data-invalid] select { border-color: #f85149; }
+.model-tier-entry-error { margin: 0 0 4px 64px; color: #f85149; font-size: 12px; }
+.model-tier-entry-resolved { margin: 0 0 4px 64px; color: #7d8590; font-size: 12px; }
+.model-tier-entry-nomodels { margin: 0 0 4px 64px; font-size: 12px; }
+.model-tier-dangling { color: #d29922; }
+.model-tier-yaml { margin-top: 12px; }
+.model-tier-yaml-bar { display: flex; gap: 6px; }
+.model-tier-yaml-bar .wf-btn, .model-tier-yaml-import { margin: 0; }
+.model-tier-yaml-text {
+  display: block; width: 100%; min-height: 160px; margin: 8px 0; box-sizing: border-box;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  color: #c9d1d9; background: #0d1117; border: 1px solid #30363d; border-radius: 4px;
+}
 @media (max-width: 820px) {
   .model-tier-row { display: flex; flex-wrap: wrap; gap: 6px; }
   .model-tier-row-head { display: none; }
   .model-tier-row:not(.model-tier-row-head) + .model-tier-row { border-top: none; }
   .model-tier-row select { flex: 1 1 130px; width: auto; }
   .model-tier-del { margin-left: auto; }
+  .model-tier-actions { margin-left: auto; }
+  .model-tier-entry-error, .model-tier-entry-resolved,
+  .model-tier-entry-nomodels { margin-left: 0; }
   .model-tier-add-field { flex: 1 1 180px; }
   .model-tier-add-tier-field { flex: 1 1 200px; }
 }

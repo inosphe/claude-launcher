@@ -205,3 +205,114 @@ def test_save_replaces_the_whole_block(home):
     assert model_tiers.tier_ids() == ["two"]
     doc = store.load()
     assert "model_tiers" in doc
+
+
+# --- stale entries, diagnosis, preview (claunch-jih5f.1) ----------------------
+
+def _drop_profile(name: str) -> None:
+    import shutil
+    from claude_launcher import config
+    shutil.rmtree(config.profiles_dir() / name)
+
+
+def test_a_stored_stale_entry_does_not_refuse_other_edits(home):
+    """A deleted profile used to make every PUT 400: the whole block was
+    validated, so the card could not even remove the broken entry's
+    neighbours. An untouched stored entry is tolerated now."""
+    _profiles("a", "b")
+    model_tiers.save(_block(_tier("t", _entry("a"), _entry("b")),
+                            _tier("u", _entry("b"))))
+    _drop_profile("a")
+    # Editing tier u (and renaming t) still lands with the stale entry kept.
+    block = model_tiers.save(_block(_tier("t2", _entry("a"), _entry("b")),
+                                    _tier("u", _entry("b", "small"))))
+    assert [t["id"] for t in block["tiers"]] == ["t2", "u"]
+    assert block["tiers"][0]["entries"][0] == {"profile": "a"}
+
+
+def test_a_new_or_edited_invalid_entry_is_still_refused(home):
+    _profiles("a")
+    model_tiers.save(_block(_tier("t", _entry("a"))))
+    with pytest.raises(model_tiers.TierError, match="entry 2"):
+        model_tiers.save(_block(_tier("t", _entry("a"), _entry("ghost"))))
+    _drop_profile("a")
+    # The stale entry edited (a model added) is a new combination: checked.
+    with pytest.raises(model_tiers.TierError, match="entry 1"):
+        model_tiers.save(_block(_tier("t", _entry("a", "small"))))
+
+
+def test_validate_without_tolerance_still_refuses_a_stale_entry(home):
+    _profiles("a")
+    model_tiers.save(_block(_tier("t", _entry("a"))))
+    _drop_profile("a")
+    with pytest.raises(model_tiers.TierError, match="entry 1"):
+        model_tiers.validate(model_tiers.load())
+
+
+def test_diagnose_marks_each_entry_and_names_the_reason(home):
+    _profiles("a")
+    model_tiers.save(_block(_tier("t", _entry("a"), _entry("a", "small"))))
+    _profiles("b")
+    model_tiers.save(_block(_tier("t", _entry("a"), _entry("b", "large"))))
+    _drop_profile("b")
+    got = model_tiers.diagnose(model_tiers.load())
+    first, second = got["t"]
+    assert first["valid"] is True and first["error"] == ""
+    assert first["harness"] == "claude" and first["model"] == "default"
+    assert second["valid"] is False
+    assert "b" in second["error"] and second["resolved"] is None
+
+
+def test_resolved_model_follows_the_provider_table_then_aliases(home):
+    _profiles("a")  # provider models: default ds4, small ds4, large ds4-pro
+    doc = store.load()
+    assert model_tiers.resolved_model("a", "claude", "large", doc) == {
+        "model": "ds4-pro", "source": "provider"}
+    assert model_tiers.resolved_model("a", "claude", "my-model", doc) == {
+        "model": "my-model", "source": "named"}
+    # No declared xlarge (falls back to large in the spec), so still provider.
+    assert model_tiers.resolved_model("a", "claude", "xlarge", doc)["model"] == "ds4-pro"
+
+
+def test_resolved_model_without_any_declared_id(home):
+    create_profile("bare")
+    doc = store.load()
+    got = model_tiers.resolved_model("bare", "claude", "small", doc)
+    assert got["source"] in ("provider", "alias")
+    assert got["model"]
+    none = model_tiers.resolved_model("bare", "codex", "default", doc)
+    assert none["source"] in ("provider", "harness-default")
+
+
+def test_references_list_fleet_preset_groups_by_tier(home):
+    from claude_launcher import fleet
+    fleet.save_preset(
+        "fleet: 1\nname: tiered\nroot:\n  id: coord\n  kind: coordinator\n"
+        "  tier: heavy\n  children:\n    - id: w\n      kind: worker\n"
+        "      label: 워커\n      tier: economy\n")
+    refs = model_tiers.references()
+    assert refs["heavy"] == [{"kind": "fleet-preset", "name": "tiered",
+                              "where": "coord", "label": "coord"}]
+    assert refs["economy"][0]["label"] == "워커"
+    assert all(r["kind"] for rows in refs.values() for r in rows)
+
+
+def test_yaml_round_trips_and_accepts_the_bare_block(home):
+    _profiles("a")
+    block = model_tiers.save(_block(_tier("t", _entry("a", "small")), active={"t": 0}))
+    text = model_tiers.to_yaml(block)
+    assert text.startswith("model_tiers:")
+    assert model_tiers.validate(model_tiers.from_yaml(text)) == block
+    bare = "tiers:\n  - id: t\n    entries:\n      - {profile: a}\n"
+    assert model_tiers.from_yaml(bare)["tiers"][0]["id"] == "t"
+
+
+@pytest.mark.parametrize("text, reason", [
+    ("tiers: [", "not valid YAML"),
+    ("- a\n- b\n", "model_tiers block"),
+    ("model_tiers: {active: {}}\n", "model_tiers block"),
+    ("tiers: nope\n", "must be a list"),
+])
+def test_yaml_import_refuses_a_bad_shape(home, text, reason):
+    with pytest.raises(model_tiers.TierError, match=reason):
+        model_tiers.from_yaml(text)

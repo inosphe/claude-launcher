@@ -45488,15 +45488,31 @@ function webdebugSettingCard() {
    the tier resolves to. An entry without model/harness takes the "default"
    role model / the profile's effective harness. The PUT replaces the whole
    block, so every mutation below rewrites it from the local copy; a refused
-   PUT shows the server's reason and re-GETs to restore stored state. */
+   PUT shows the server's reason and re-GETs to restore stored state.
+
+   Management (claunch-jih5f.1): a tier can be renamed, duplicated, deleted
+   and moved; an entry can be moved (the active pointer follows its entry).
+   The GET carries per-entry diagnostics -- whether the entry still launches,
+   why not, and the model id it resolves to -- so an entry whose profile was
+   deleted is drawn as invalid with its reason instead of making every save
+   fail (the server tolerates a stored entry left as it is). It also carries
+   each tier's references (who uses the tier id: fleet preset groups, a list
+   that other kinds of user add rows to), which rename/delete warn about, and
+   the block as YAML for export; an import goes through PUT
+   /api/model-tiers/yaml, the same validation as an edit. */
 let modelTiers = {
   block: { version: 1, tiers: [], active: {} },
   profiles: [], harnesses: {}, models: {}, models_by_harness: {},
   presets: [], max_tiers: 5,
+  diagnostics: {}, references: {}, yaml: "",
   loaded: false, error: "", busy: false,
 };
 let modelTiersTierDraft = "";
 let modelTiersAddError = "";
+// The tier whose name is being edited, the draft and its refusal.
+let modelTiersRename = { id: "", draft: "", error: "" };
+// The YAML panel: "" (closed), "export" or "import"; the import draft.
+let modelTiersYaml = { mode: "", draft: "", error: "" };
 
 const MODEL_TIER_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
@@ -45509,6 +45525,9 @@ function takeModelTiers(data) {
     models_by_harness: data.models_by_harness || {},
     presets: data.presets || [],
     max_tiers: data.max_tiers || 5,
+    diagnostics: data.diagnostics || {},
+    references: data.references || {},
+    yaml: data.yaml || "",
     loaded: true, error: "",
   });
 }
@@ -45570,12 +45589,25 @@ function modelTiersEntryModelChoices(profile, harness) {
   // when the entry names none), so the list is per (profile, harness): a
   // codex-default profile still offers claude's presets to a claude entry, and
   // never offers codex-only names to it (claunch-61vj3 review). Presets are
-  // the fallback only when the server could not list the profile.
+  // the fallback only when the server could not list the profile. A list the
+  // server did send and that is empty stays empty: modelTiersModelListEmpty
+  // tells the row to say so (claunch-fsda8).
   const perProfile = (modelTiers.models_by_harness || {})[profile] || {};
   const listed = perProfile[harness || ""];
-  if (listed) return listed;
+  if (Array.isArray(listed)) return listed;
   const fallback = modelTiers.models[profile] || [];
   return fallback.length ? fallback : modelTiers.presets;
+}
+
+/* The server listed this (profile, harness) and the list is empty: there is
+   no model to pick, which is different from "not listed" (the catalog has no
+   row for the profile -- the presets stand in). The row disables the Model
+   select and says why instead of drawing a select with nothing in it
+   (claunch-fsda8). */
+function modelTiersModelListEmpty(profile, harness) {
+  const perProfile = (modelTiers.models_by_harness || {})[profile] || {};
+  const listed = perProfile[harness || ""];
+  return Array.isArray(listed) && listed.length === 0;
 }
 
 function modelTiersEntryHarnessChoices(profile) {
@@ -45617,16 +45649,156 @@ function modelTiersAddEntry(tier, profile) {
   saveModelTiers();
 }
 
-function modelTiersAddTier() {
-  const id = modelTiersTierDraft.trim();
-  modelTiersAddError = "";
-  if (!MODEL_TIER_ID_RE.test(id)) {
-    modelTiersAddError = `tier id '${id}' must match ${MODEL_TIER_ID_RE}`;
+/* Move entry `index` of `tier` by `delta` (-1 up, +1 down). The active
+   pointer is an index, so it follows the entry it pointed at: the moved one,
+   or the neighbour it swapped places with. Returns false (nothing saved)
+   when the move would leave the list. */
+function modelTiersMoveEntry(tier, index, delta) {
+  const to = index + delta;
+  if (to < 0 || to >= tier.entries.length) return false;
+  const entries = tier.entries;
+  [entries[index], entries[to]] = [entries[to], entries[index]];
+  const active = modelTiers.block.active[tier.id] || 0;
+  if (active === index) modelTiers.block.active[tier.id] = to;
+  else if (active === to) modelTiers.block.active[tier.id] = index;
+  saveModelTiers();
+  return true;
+}
+
+/* Move a tier in the list. The order is the order the card and the tier
+   pickers list them in; active pointers are keyed by id and stay put. */
+function modelTiersMoveTier(index, delta) {
+  const tiers = modelTiers.block.tiers;
+  const to = index + delta;
+  if (to < 0 || to >= tiers.length) return false;
+  [tiers[index], tiers[to]] = [tiers[to], tiers[index]];
+  saveModelTiers();
+  return true;
+}
+
+/* Who uses tier `id`: rows of {kind, name, where, label}. A list, so a kind
+   other than fleet presets (the routing slots of claunch-cvife.1) adds rows
+   without the card changing shape. */
+function modelTiersRefsFor(id) {
+  return (modelTiers.references || {})[id] || [];
+}
+
+function modelTiersRefLabel(ref) {
+  const kind = ref.kind === "fleet-preset" ? "fleet preset" : ref.kind;
+  const where = ref.label || ref.where;
+  return where ? `${kind} ${ref.name} › ${where}` : `${kind} ${ref.name}`;
+}
+
+/* The question a rename or delete of a referenced tier asks first: the
+   references name the tier by id and do not follow it. */
+function modelTiersRefWarning(id, action) {
+  const refs = modelTiersRefsFor(id);
+  if (!refs.length) return "";
+  return `Tier '${id}' is used by ${refs.map(modelTiersRefLabel).join(", ")}. ` +
+    `Those references name the tier by id and will not follow the ${action}: ` +
+    `they will point at a tier that no longer exists.`;
+}
+
+/* A new tier id's refusal, or "" when `id` may name a tier. `except` is the
+   tier being renamed (keeping its own id is not a duplicate). */
+function modelTiersIdError(id, except) {
+  if (!MODEL_TIER_ID_RE.test(id)) return `tier id '${id}' must match ${MODEL_TIER_ID_RE}`;
+  if (id !== except && modelTiers.block.tiers.some((t) => t.id === id)) {
+    return `tier '${id}' already exists`;
+  }
+  return "";
+}
+
+function modelTiersStartRename(tier) {
+  modelTiersRename = { id: tier.id, draft: tier.id, error: "" };
+  renderWorkspaces();
+}
+
+function modelTiersCancelRename() {
+  modelTiersRename = { id: "", draft: "", error: "" };
+  renderWorkspaces();
+}
+
+/* Rename `tier` to the draft. The active pointer is keyed by tier id: it
+   moves with the tier, or the server's clean step would drop the old key and
+   the tier would fall back to its first entry. */
+function modelTiersCommitRename(tier) {
+  const id = modelTiersRename.draft.trim();
+  if (id === tier.id) { modelTiersCancelRename(); return; }
+  const error = modelTiersIdError(id, tier.id);
+  if (error) {
+    modelTiersRename.error = error;
     renderWorkspaces();
     return;
   }
-  if (modelTiers.block.tiers.some((t) => t.id === id)) {
-    modelTiersAddError = `tier '${id}' already exists`;
+  const warning = modelTiersRefWarning(tier.id, "rename");
+  if (warning && !confirm(`${warning}\n\nRename '${tier.id}' to '${id}' anyway?`)) return;
+  const active = modelTiers.block.active;
+  if (Object.prototype.hasOwnProperty.call(active, tier.id)) {
+    active[id] = active[tier.id];
+    delete active[tier.id];
+  }
+  tier.id = id;
+  modelTiersRename = { id: "", draft: "", error: "" };
+  saveModelTiers();
+}
+
+function modelTiersDeleteTier(tier) {
+  if (modelTiers.block.tiers.length <= 1) {
+    // validate() keeps at least one tier; say so instead of a refused PUT.
+    modelTiers.error = `tier '${tier.id}' is the last tier -- at least one tier is required`;
+    renderWorkspaces();
+    return;
+  }
+  const warning = modelTiersRefWarning(tier.id, "delete");
+  const question = `Delete tier '${tier.id}' and its ${tier.entries.length} ` +
+    `entr${tier.entries.length === 1 ? "y" : "ies"}?`;
+  if (!confirm(warning ? `${warning}\n\n${question}` : question)) return;
+  const index = modelTiers.block.tiers.indexOf(tier);
+  if (index < 0) return;
+  modelTiers.block.tiers.splice(index, 1);
+  delete modelTiers.block.active[tier.id];
+  saveModelTiers();
+}
+
+/* The id a duplicate of `id` gets: `<id>-copy`, then `<id>-copy-2`...,
+   shortened from the front of `id` so the result still fits the 32
+   characters MODEL_TIER_ID_RE allows. */
+function modelTiersCopyId(id) {
+  const taken = new Set(modelTiers.block.tiers.map((t) => t.id));
+  for (let n = 1; n < 100; n++) {
+    const suffix = n === 1 ? "-copy" : `-copy-${n}`;
+    const candidate = id.slice(0, 32 - suffix.length).replace(/-+$/, "") + suffix;
+    if (!taken.has(candidate) && MODEL_TIER_ID_RE.test(candidate)) return candidate;
+  }
+  return "";
+}
+
+function modelTiersDuplicateTier(tier) {
+  if (modelTiers.block.tiers.length >= modelTiers.max_tiers) {
+    modelTiers.error = `at most ${modelTiers.max_tiers} tiers -- delete one before duplicating`;
+    renderWorkspaces();
+    return;
+  }
+  const id = modelTiersCopyId(tier.id);
+  if (!id) {
+    modelTiers.error = `no free id for a copy of '${tier.id}'`;
+    renderWorkspaces();
+    return;
+  }
+  const copy = { id, entries: tier.entries.map((e) => ({ ...e })) };
+  const index = modelTiers.block.tiers.indexOf(tier);
+  modelTiers.block.tiers.splice(index + 1, 0, copy);
+  if (Object.prototype.hasOwnProperty.call(modelTiers.block.active, tier.id)) {
+    modelTiers.block.active[id] = modelTiers.block.active[tier.id];
+  }
+  saveModelTiers();
+}
+
+function modelTiersAddTier() {
+  const id = modelTiersTierDraft.trim();
+  modelTiersAddError = modelTiersIdError(id, null);
+  if (modelTiersAddError) {
     renderWorkspaces();
     return;
   }
@@ -45640,6 +45812,71 @@ function modelTiersAddTier() {
   saveModelTiers();
 }
 
+/* Import a whole block from YAML. The server parses it and stores it through
+   the same validation as an edit; a refusal keeps the draft and shows the
+   reason under it. */
+async function modelTiersImportYaml() {
+  const text = modelTiersYaml.draft;
+  if (!text.trim()) {
+    modelTiersYaml.error = "paste a model_tiers block first";
+    renderWorkspaces();
+    return;
+  }
+  if (!confirm("Importing replaces every tier with the pasted block. Continue?")) return;
+  modelTiers.busy = true;
+  modelTiersYaml.error = "";
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/model-tiers/yaml", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ yaml: text }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeModelTiers(data);
+    modelTiersYaml = { mode: "", draft: "", error: "" };
+  } catch (err) {
+    modelTiersYaml.error = String(err);
+  }
+  modelTiers.busy = false;
+  renderWorkspaces();
+}
+
+function modelTiersToggleYaml(mode) {
+  modelTiersYaml.mode = modelTiersYaml.mode === mode ? "" : mode;
+  modelTiersYaml.error = "";
+  renderWorkspaces();
+}
+
+/* The line under an entry row: why the entry does not launch (invalid), or
+   the concrete model it launches with -- the role word resolved through the
+   profile's provider models table, Claude Code's own alias, or the harness
+   default when nothing names one. Empty when the server sent no diagnosis
+   for the entry (an edit not saved yet). */
+function modelTiersEntryInfo(diag) {
+  if (!diag) return null;
+  if (!diag.valid) {
+    return el("p", "model-tier-entry-error", `Invalid: ${diag.error}`);
+  }
+  const r = diag.resolved || {};
+  const what = r.source === "provider" ? `${r.model} (provider models)`
+    : r.source === "alias" ? `${r.model} (Claude Code alias)`
+    : r.source === "named" ? r.model
+    : "the harness default model";
+  return el("p", "model-tier-entry-resolved", `Launches ${diag.harness} with ${what}`);
+}
+
+function modelTierSmallButton(text, label, onClick, disabled) {
+  const btn = el("button", "wf-btn clear model-tier-mini", text);
+  btn.type = "button";
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  btn.disabled = modelTiers.busy || !!disabled;
+  btn.addEventListener("click", onClick);
+  return btn;
+}
+
 /* One tier is a panel: its name and entry count in the head, a column header
    over the entry rows, and its own "Add entry" control at the foot. The three
    field names are drawn once in that header rather than beside every select,
@@ -45647,13 +45884,59 @@ function modelTiersAddTier() {
    down one of them. The column labels are the selects' accessible names
    (aria-label), since the visible copy of each lives in the header row and is
    not adjacent to the control (claunch-61vj3.1). */
-function modelTierSection(tier) {
+function modelTierSection(tier, tierIndex) {
   const wrap = el("div", "model-tier");
+  const tierCount = modelTiers.block.tiers.length;
   const head = el("div", "model-tier-head");
-  head.appendChild(el("h4", "model-tier-name", tier.id));
-  head.appendChild(el("span", "model-tier-meta",
-    tier.entries.length === 1 ? "1 entry" : `${tier.entries.length} entries`));
+  const renaming = modelTiersRename.id === tier.id;
+  if (renaming) {
+    const input = document.createElement("input");
+    input.className = "model-tier-rename";
+    input.value = modelTiersRename.draft;
+    input.disabled = modelTiers.busy;
+    input.setAttribute("aria-label", `New name for tier ${tier.id}`);
+    input.addEventListener("input", () => { modelTiersRename.draft = input.value; });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); modelTiersCommitRename(tier); }
+      if (e.key === "Escape") modelTiersCancelRename();
+    });
+    head.appendChild(input);
+    const save = el("button", "wf-btn model-tier-mini", "Save");
+    save.type = "button";
+    save.disabled = modelTiers.busy;
+    save.addEventListener("click", () => modelTiersCommitRename(tier));
+    const cancel = el("button", "wf-btn clear model-tier-mini", "Cancel");
+    cancel.type = "button";
+    cancel.addEventListener("click", modelTiersCancelRename);
+    head.append(save, cancel);
+  } else {
+    head.appendChild(el("h4", "model-tier-name", tier.id));
+    head.appendChild(el("span", "model-tier-meta",
+      tier.entries.length === 1 ? "1 entry" : `${tier.entries.length} entries`));
+  }
+  const tools = el("div", "model-tier-tools");
+  tools.append(
+    modelTierSmallButton("↑", `Move tier ${tier.id} up`,
+      () => modelTiersMoveTier(tierIndex, -1), tierIndex <= 0),
+    modelTierSmallButton("↓", `Move tier ${tier.id} down`,
+      () => modelTiersMoveTier(tierIndex, 1), tierIndex >= tierCount - 1),
+    modelTierSmallButton("Rename", `Rename tier ${tier.id}`,
+      () => modelTiersStartRename(tier), renaming),
+    modelTierSmallButton("Duplicate", `Duplicate tier ${tier.id}`,
+      () => modelTiersDuplicateTier(tier), tierCount >= modelTiers.max_tiers),
+    modelTierSmallButton("Delete tier", `Delete tier ${tier.id}`,
+      () => modelTiersDeleteTier(tier), tierCount <= 1),
+  );
+  head.appendChild(tools);
   wrap.appendChild(head);
+  if (renaming && modelTiersRename.error) {
+    wrap.appendChild(el("p", "error model-tier-rename-error", modelTiersRename.error));
+  }
+  const refs = modelTiersRefsFor(tier.id);
+  if (refs.length) {
+    wrap.appendChild(el("p", "wf-note model-tier-refs",
+      `Used by: ${refs.map(modelTiersRefLabel).join(", ")}`));
+  }
   if (!tier.entries.length) {
     wrap.appendChild(el("p", "wf-note model-tier-empty", "No entries yet -- add one below."));
   }
@@ -45665,8 +45948,11 @@ function modelTierSection(tier) {
     }
     wrap.appendChild(columns);
   }
+  const diags = (modelTiers.diagnostics || {})[tier.id] || [];
   tier.entries.forEach((entry, index) => {
+    const diag = diags[index];
     const row = el("div", "model-tier-row");
+    if (diag && !diag.valid) row.setAttribute("data-invalid", "true");
     const radio = document.createElement("input");
     radio.type = "radio";
     radio.className = "model-tier-radio";
@@ -45692,12 +45978,32 @@ function modelTierSection(tier) {
       (v) => modelTiersSetEntry(tier, index, "model", v)
     );
     model.setAttribute("aria-label", "Model");
+    const noModels = modelTiersModelListEmpty(entry.profile, entry.harness || "");
+    if (noModels && !entry.model) {
+      model.disabled = true;
+      model.title = "No models listed for this profile and harness";
+    }
+    const actions = el("div", "model-tier-actions");
+    actions.append(
+      modelTierSmallButton("↑", `Move entry ${index + 1} of tier ${tier.id} up`,
+        () => modelTiersMoveEntry(tier, index, -1), index <= 0),
+      modelTierSmallButton("↓", `Move entry ${index + 1} of tier ${tier.id} down`,
+        () => modelTiersMoveEntry(tier, index, 1), index >= tier.entries.length - 1),
+    );
     const remove = el("button", "wf-btn clear model-tier-del", "Delete");
     remove.type = "button";
     remove.disabled = modelTiers.busy;
     remove.addEventListener("click", () => modelTiersRemoveEntry(tier, index));
-    row.append(radio, profile, harness, model, remove);
+    actions.appendChild(remove);
+    row.append(radio, profile, harness, model, actions);
     wrap.appendChild(row);
+    if (noModels) {
+      wrap.appendChild(el("p", "wf-note model-tier-entry-nomodels",
+        `The server listed no models for profile ${entry.profile} with harness ` +
+        `${entry.harness || "(profile default)"}: the entry runs the harness default model.`));
+    }
+    const info = modelTiersEntryInfo(diag);
+    if (info) wrap.appendChild(info);
   });
   const addRow = el("div", "model-tier-add");
   const addField = el("label", "model-tier-add-field");
@@ -45712,6 +46018,52 @@ function modelTierSection(tier) {
   add.addEventListener("click", () => modelTiersAddEntry(tier, addProfile.value));
   addRow.append(addField, add);
   wrap.appendChild(addRow);
+  return wrap;
+}
+
+/* Export / import of the whole block as YAML. Export shows the stored block
+   (what the server last answered) read-only; import takes a pasted block --
+   `model_tiers: {...}` or the block itself -- and replaces every tier. */
+function modelTiersYamlPanel() {
+  const st = modelTiers;
+  const wrap = el("div", "model-tier-yaml");
+  const bar = el("div", "model-tier-yaml-bar");
+  const exp = el("button", "wf-btn clear", st.block.tiers.length ? "Export YAML" : "Export YAML (empty)");
+  exp.type = "button";
+  exp.setAttribute("aria-pressed", String(modelTiersYaml.mode === "export"));
+  exp.addEventListener("click", () => modelTiersToggleYaml("export"));
+  const imp = el("button", "wf-btn clear", "Import YAML");
+  imp.type = "button";
+  imp.disabled = st.busy;
+  imp.setAttribute("aria-pressed", String(modelTiersYaml.mode === "import"));
+  imp.addEventListener("click", () => modelTiersToggleYaml("import"));
+  bar.append(exp, imp);
+  wrap.appendChild(bar);
+  if (modelTiersYaml.mode === "export") {
+    const area = document.createElement("textarea");
+    area.className = "model-tier-yaml-text";
+    area.readOnly = true;
+    area.value = st.yaml;
+    area.setAttribute("aria-label", "Model tiers as YAML");
+    wrap.appendChild(area);
+  } else if (modelTiersYaml.mode === "import") {
+    wrap.appendChild(el("p", "wf-note",
+      "Paste a model_tiers block. It replaces every tier and is checked like an edit."));
+    const area = document.createElement("textarea");
+    area.className = "model-tier-yaml-text";
+    area.value = modelTiersYaml.draft;
+    area.disabled = st.busy;
+    area.placeholder = "model_tiers:\n  tiers:\n    - id: economy\n      entries:\n        - {profile: ...}";
+    area.setAttribute("aria-label", "YAML to import");
+    area.addEventListener("input", () => { modelTiersYaml.draft = area.value; });
+    wrap.appendChild(area);
+    const go = el("button", "wf-btn model-tier-yaml-import", "Import");
+    go.type = "button";
+    go.disabled = st.busy;
+    go.addEventListener("click", modelTiersImportYaml);
+    wrap.appendChild(go);
+    if (modelTiersYaml.error) wrap.appendChild(el("p", "error", modelTiersYaml.error));
+  }
   return wrap;
 }
 
@@ -45735,7 +46087,15 @@ function modelTiersCard() {
     return card;
   }
   if (!st.block.tiers.length) card.appendChild(el("p", "wf-note", "No tiers defined."));
-  for (const tier of st.block.tiers) card.appendChild(modelTierSection(tier));
+  st.block.tiers.forEach((tier, index) => card.appendChild(modelTierSection(tier, index)));
+  // References to tier ids no stored tier has: a preset that will resolve nothing.
+  const ids = new Set(st.block.tiers.map((t) => t.id));
+  const dangling = Object.keys(st.references || {}).filter((id) => !ids.has(id)).sort();
+  if (dangling.length) {
+    card.appendChild(el("p", "wf-note model-tier-dangling",
+      "References to missing tiers: " + dangling.map((id) =>
+        `${id} (${modelTiersRefsFor(id).map(modelTiersRefLabel).join(", ")})`).join("; ")));
+  }
   const form = el("form", "model-tier-add-tier");
   const idField = el("label", "model-tier-add-tier-field");
   idField.appendChild(el("span", "model-tier-add-tier-label", "New tier"));
@@ -45756,6 +46116,7 @@ function modelTiersCard() {
     addTier.disabled = true;
     card.appendChild(el("p", "wf-note", `At most ${st.max_tiers} tiers.`));
   }
+  card.appendChild(modelTiersYamlPanel());
   return card;
 }
 
