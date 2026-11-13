@@ -847,20 +847,22 @@ check("a drag's live refit keeps the PTY out of it",
       /function sendOwnSize\(\{ cols, rows \}\) \{[\s\S]{0,300}floatFitQuiet\) return;/.test(app));
 check("the conversation pane's tab press hands over the record's kind",
       /onMode: \(m\) => setPaneMode\(name, rec\.kind, m\)/.test(app));
-// Each floating panel's own layout scale (claunch-arhf5.1.1). The session
-// window is the exception the reader named -- it already has the grip, the
-// size ownership and the terminal's own zoom -- so the control lives in the
-// frame the panes share, and the scale is written on that frame's body only.
-// floatscale_browser.cjs measures what a press does in a real browser; this
-// holds the wiring for the runs without playwright.
+// Each panel's own layout scale (claunch-arhf5.1.1, in the column too since
+// claunch-arhf5.4). The session window is the exception the reader named --
+// it already has the grip, the size ownership and the terminal's own zoom --
+// so the control lives in the frame the panes share. The scale is a property
+// of the panel and not of the window, so it is drawn and applied whether the
+// panel is docked or a window. floatscale_browser.cjs measures what a press
+// does in a real browser; this holds the wiring for the runs without
+// playwright.
 check("a pane's head carries its own layout scale",
       /ctl\.append\(scaleWrap, floatWrap, big, shut\);/.test(frameSrc)
       && /scaleWrap\.append\(scaleDown, scaleVal, scaleUp\);/.test(frameSrc));
-check("...drawn only while the pane is a window",
-      /\.split-frame-scale \{ display: none;/.test(css)
-      && /\.split-frame\.floating \.split-frame-scale \{ display: inline-flex; \}/.test(css));
+check("...drawn in the column as well as in a window",
+      /\.split-frame-scale \{ display: inline-flex;/.test(css)
+      && !/\.split-frame\.floating \.split-frame-scale \{ display: inline-flex; \}/.test(css));
 check("...laying the body out at another density, not resizing the window",
-      /body\.style\.zoom = float && scale !== 1 \? String\(scale\) : "";/.test(frameSrc)
+      /body\.style\.zoom = scale !== 1 \? String\(scale\) : "";/.test(frameSrc)
       && !/style\.zoom/.test(app));
 check("...remembered per session and per pane kind",
       /scale: sessLayoutFor\(name\)\.scales\[rec\.kind\],/.test(app)
@@ -920,6 +922,53 @@ check("the window is cut to the canvas like the session's",
 check("the session's window is not one of the frames the control rides on",
       (app.match(/scale: sessLayoutFor\(/g) || []).length === 1
       && !/SplitFrame.*term-session|term-session.*SplitFrame/.test(app));
+// The canvas's render budget (claunch-arhf5.3): N windows draw, the rest keep
+// the frame they had and stop working, and a press is what brings one back.
+// renderbudget_browser.cjs measures the behaviour in Chromium; this holds the
+// wiring, and the one number that cannot be left to drift -- the budget never
+// asks for more streams than one control socket carries.
+const channelSrc = fs.readFileSync(
+  path.join(__dirname, "../../src/claude_launcher/daemon/channel.py"), "utf8");
+const maxChannels = Number((channelSrc.match(/^MAX_CHANNELS = (\d+)$/m) || [])[1]);
+const budgetMax = Number((app.match(/^const RENDER_BUDGET_MAX = (\d+);$/m) || [])[1]);
+const budgetDefault = Number((app.match(/^const RENDER_BUDGET_DEFAULT = (\d+);$/m) || [])[1]);
+check("the budget's ceiling stays under the socket's channel limit",
+      Number.isFinite(maxChannels) && Number.isFinite(budgetMax) && budgetMax <= maxChannels,
+      { maxChannels, budgetMax });
+check("...five by default, and the reader can move it",
+      budgetDefault === 5 && /id="term-budget-out"/.test(html) && /id="term-budget-in"/.test(html)
+      && /setSessLayout\(name, \{ budget: clampBudget\(n\) \}\)/.test(app));
+check("...counting windows, not channels",
+      /function openFloatWinKeys\(\)/.test(app)
+      && /function sessionNotDrawing\(name\)/.test(app)
+      && /const budget = sleeping \? 0 : renderBudgetFor\(name\);/.test(app));
+check("a suspended window keeps its frame and says so",
+      /classList\.add\(WIN_SUSPENDED\)/.test(app)
+      && /function paintWinPause\(node, on\)/.test(app)
+      && /\.float-win \.win-pause \{/.test(css)
+      && /\.float-win\.win-suspended \{/.test(css));
+check("...and the session's window gives up its stream, not its screen",
+      /if \(key === SESSION_WIN\) \{\s*if \(typeof closeLink === "function" && ws\) closeLink\(\);/.test(app)
+      && /if \(currentName && !ws && typeof openSocket === "function"\) openSocket\(currentName\);/.test(app));
+check("...a press or a focus is what resumes it",
+      /if \(suspendedWins\.has\(key\)\) resumeFloatWin\(key\);/.test(app)
+      && /badge\.addEventListener|fresh\.addEventListener\("click"/.test(app));
+check("...and nothing promotes one on its own",
+      /A suspended window is never resumed here/.test(app.replace(/\s+/g, " "))
+      || /never resumed here/.test(app));
+check("the markup carries the budget's readout in the session window's head",
+      /id="term-budget-level"/.test(html)
+      && /id="term-session"[\s\S]{0,900}term-budget-level/.test(html));
+// The session's text-size pill rides with the session (claunch-arhf5.4): up to
+// the window's head while it floats, back into the header's own row when it
+// docks. The pane frames' A− / A+ is not this control and never was.
+check("the session's text-size pill moves into its window",
+      /function moveTermZoomInto\(win\)/.test(app)
+      && /moveTermZoomInto\(win\);/.test(app)
+      && /moveTermZoomBack\(\);/.test(app));
+check("...moved, not rebuilt, and put back where it was",
+      /head\.insertBefore\(pill, head\.firstChild \|\| null\)/.test(app)
+      && /termZoomHome = \{ parent: pill\.parentNode, next: pill\.nextSibling \}/.test(app));
 
 if (failures) { console.log(`${failures} check(s) failed`); process.exit(1); }
 console.log("all floating-mode checks passed");

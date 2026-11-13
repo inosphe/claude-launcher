@@ -15,12 +15,11 @@
           one of them, so sizing or closing one no longer resizes the
           others; it asks through onFloat, and ⤢ has no meaning while it is
           on, so it is hidden
-   A− n% A+  the panel's own layout scale (claunch-arhf5.1.1), shown only
-          while floating: like a per-panel DPI, it lays the body out at
-          another density inside the same window box. The page remembers the
-          number per session and per kind and passes it back as `scale`; the
-          buttons ask through onScale. A docked pane has one density -- the
-          column's -- so the control is not drawn there.
+   A− n% A+  the panel's own layout scale (claunch-arhf5.1.1, and in the
+          column too since claunch-arhf5.4): like a per-panel DPI, it lays the
+          body out at another density inside the same box. The page remembers
+          the number per session and per kind and passes it back as `scale`;
+          the buttons ask through onScale.
    ⤢/⤡   enlarges the pane to the whole column and gives the terminal back
    ×      closes the pane
    grip   the floating pane's resize corner
@@ -120,14 +119,16 @@ globalThis.SplitFrame = (() => {
     let float = !!opts.float;
     let scale = normScale(opts.scale);
 
-    /* The scale is a property of the window, so it is written on the body
-       only while the frame is one. `zoom` rather than `transform: scale`:
-       the latter draws the old layout bigger and leaves the element's own
-       box un-reflowed, so the pane overflowed its window (measured in
-       Chromium, claunch-arhf5.1.1); zoom lays the content out again at the
-       other density, which is what "a DPI of its own" means. */
+    /* The scale is a property of the panel, so it is written on the body in
+       the column as well as in a window (claunch-arhf5.4): a docked pane and
+       its window are the same panel, and a reader who set a density keeps it
+       when the panel docks. `zoom` rather than `transform: scale`: the latter
+       draws the old layout bigger and leaves the element's own box
+       un-reflowed, so the pane overflowed its window (measured in Chromium,
+       claunch-arhf5.1.1); zoom lays the content out again at the other
+       density, which is what "a DPI of its own" means. */
     function applyScale() {
-      body.style.zoom = float && scale !== 1 ? String(scale) : "";
+      body.style.zoom = scale !== 1 ? String(scale) : "";
     }
 
     function drawScale() {

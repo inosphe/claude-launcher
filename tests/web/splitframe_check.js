@@ -250,10 +250,20 @@ function frameModule() {
     assert.ok(new RegExp(`"${id}": "[^"]+"`).test(toolbar), `${id} has a compact-header glyph (toolbar.js)`);
   }
   for (const [kind, spec] of Object.entries(ctx.SPLIT_PANES)) {
+    // The briefing card is a pane with no button of its own (claunch-arhf5.5):
+    // floating, the header's ▸ briefing opens its window, and in the column
+    // the strip under the header is still the shape it has there. Every other
+    // kind is toggled by a button in that list.
+    if (kind === "briefing") {
+      assert.ok(!spec.btn, "briefing has no header toggle of its own");
+      continue;
+    }
     assert.ok(toggles.includes(spec.btn), `${kind}: ${spec.btn} is a split toggle`);
     assert.ok(html.includes(`>${spec.title}</button>`), `${kind}: the head reads like its button`);
     assert.ok(spec.on && spec.off, kind);
   }
+  assert.ok(/\$\("term-brief"\)\.addEventListener\("click",[\s\S]{0,240}toggleSplitPane\("briefing"\)/.test(app),
+            "the briefing button opens its window while the panels float");
   assert.ok(/\.term-btn\.split-btn\[aria-pressed="true"\] \{/.test(css), "pressed is styled by class");
   assert.ok(/\.term-btn\.split-btn\.has-resource \{/.test(css), "lit is styled by class");
   assert.ok(!/#term-(splitbtn|simsbtn|chartbtn|qabtn)\[aria-pressed/.test(css), "no id list left to fall behind");

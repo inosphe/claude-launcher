@@ -1,0 +1,242 @@
+/* The floating canvas draws only part of what is up on it (claunch-arhf5.3).
+
+   Several windows can be open at once (claunch-arhf5). Each live one keeps
+   drawing — the session's window owns a live terminal stream, a pane window
+   polls and rebuilds itself — and the daemon carries sixteen streams on one
+   control socket (daemon/channel.py MAX_CHANNELS). The page therefore keeps a
+   budget: at most N windows draw at a time (five unless the reader sets
+   another number per session), the rest are suspended, and a suspended window
+   is the last frame it drew plus the press that brings it back.
+
+   What this measures, on the shipped app.js in Chromium:
+
+     default -- five windows draw; a sixth, opened last, is born suspended and
+                shows the badge, while the five that were up keep drawing;
+     frame   -- a suspended window keeps what it had drawn (its content is
+                still there, unchanged) and the badge sits over its body;
+     press   -- pressing a suspended window makes it live and gives up the
+                slot of the window touched longest ago, never the pressed one;
+     stream  -- the session's window is the one with a stream: suspending it
+                closes the link, resuming it opens one again;
+     asleep  -- a session that is held or paused is not drawing, so its
+                windows cost no slot: they are all suspended;
+     press2  -- the budget's own two presses move it (five to four suspends
+                one more window) and the number is written per session;
+     zoom    -- the session's text-size pill is in the session window's head
+                while the session floats and back in the header when it docks
+                (claunch-arhf5.4).
+
+   boot() is stripped and every /api read is answered with {}, so nothing here
+   talks to a daemon; the windows are opened through the shipped paths
+   (openSessionWindow, ensureFloatWin) and the budget is the shipped code. */
+const { chromium } = require("playwright");
+const fs = require("node:fs");
+const path = require("node:path");
+const assert = require("node:assert/strict");
+
+const root = path.resolve(__dirname, "../../src/claude_launcher/web/static");
+
+(async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await page.addInitScript(() => { window.setInterval = () => 0; });
+    await page.route("http://budget.test/**", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname.startsWith("/api/")) return route.fulfill({ json: {} });
+      const name = url.pathname === "/" ? "index.html"
+        : url.pathname.replace(/^\/static\//, "").replace(/^\//, "");
+      let body;
+      try { body = fs.readFileSync(path.join(root, name)); }
+      catch { return route.fulfill({ status: 404, body: "" }); }
+      if (name === "app.js") body = body.toString().replace(/^boot\(\);$/m, '');
+      const type = name.endsWith(".js") ? "text/javascript"
+        : name.endsWith(".css") ? "text/css" : "text/html";
+      return route.fulfill({ body, contentType: type });
+    });
+    await page.goto("http://budget.test/");
+
+    const setup = await page.evaluate(() => {
+      window.__errors = [];
+      try { localStorage.clear(); } catch { /* storage off */ }
+      syncSplitPane = () => {};              // the reconcile is this harness's
+      currentName = "budget";
+      document.getElementById("term-wf").classList.remove("hidden");
+      document.body.classList.add("split-float");
+      paintFloatTop();
+      // The stream the session window spends: counted instead of opened.
+      window.__calls = { close: 0, open: 0 };
+      ws = { readyState: 1 };
+      closeLink = () => { window.__calls.close += 1; ws = null; };
+      openSocket = () => { window.__calls.open += 1; ws = { readyState: 1 }; };
+      // The session's window, then four pane windows: five live.
+      openSessionWindow("budget");
+      for (const kind of ["run", "sims", "category", "chart"]) ensureFloatWin(kind);
+      syncRenderBudget();
+      return { budget: renderBudgetFor("budget"), live: [...document.querySelectorAll(".float-win")].length };
+    });
+    assert.equal(setup.budget, 5, `the default budget is ${setup.budget}, not 5`);
+
+    const snap = () => page.evaluate(() => {
+      const winKey = (n) => (n.id === "term-session" ? "session" : n.dataset.kind);
+      const wins = [...document.querySelectorAll(".float-win")].filter((n) => !n.classList.contains("hidden"));
+      const out = {};
+      for (const n of wins) {
+        const badge = n.querySelector(":scope > .win-pause");
+        out[winKey(n)] = {
+          suspended: n.classList.contains("win-suspended"),
+          badge: !!(badge && badge.getClientRects().length),
+          badgeText: badge ? badge.textContent.trim() : null,
+          hasBody: !!n.querySelector(".float-win-body, .split-frame-body"),
+          z: parseInt(getComputedStyle(n).zIndex, 10) || 0,
+        };
+      }
+      let budget = null;
+      try {
+        const key = Object.keys(localStorage).find((k) => k.startsWith("claunch_sesslayout:"));
+        const all = key ? JSON.parse(localStorage.getItem(key) || "{}") : {};
+        budget = (all.budget || {}).budget ?? null;
+      } catch { /* storage off */ }
+      return {
+        wins: out,
+        level: (document.getElementById("term-budget-level") || {}).textContent || "",
+        calls: { ...window.__calls },
+        budget,
+        errors: window.__errors,
+      };
+    });
+
+    // ---- default: five draw, the sixth is born suspended ----
+    const five = await snap();
+    assert.deepEqual(Object.keys(five.wins).sort(),
+                     ["category", "chart", "run", "session", "sims"],
+                     `the canvas holds ${JSON.stringify(Object.keys(five.wins))}`);
+    assert.equal(Object.values(five.wins).filter((w) => w.suspended).length, 0,
+                 "a window was suspended while the budget had room");
+    assert.equal(five.level, "5/5", `the readout says ${five.level}, not 5/5`);
+
+    await page.evaluate(() => { ensureFloatWin("plan"); syncRenderBudget(); });
+    const six = await snap();
+    const live = Object.entries(six.wins).filter(([, w]) => !w.suspended).map(([k]) => k);
+    const paused = Object.entries(six.wins).filter(([, w]) => w.suspended).map(([k]) => k);
+    assert.equal(live.length, 5, `six windows left ${live.length} drawing: ${JSON.stringify(live)}`);
+    assert.deepEqual(paused, ["session"],
+                   `the window given up was ${JSON.stringify(paused)}, not the one touched longest ago`);
+    assert.equal(six.wins.session.badge, true, "a suspended window shows no badge");
+    assert.equal(six.wins.session.badgeText, "paused — press to resume",
+                 `the badge reads ${JSON.stringify(six.wins.session.badgeText)}`);
+    assert.equal(six.wins.session.hasBody, true, "a suspended window lost the frame it drew");
+    assert.equal(six.level, "5/5", `the readout says ${six.level}, not 5/5 with one window paused`);
+
+    // ---- press: the pressed window draws, the longest-untouched gives up ----
+    await page.evaluate(() => {
+      const win = document.getElementById("term-session");
+      win.querySelector(":scope > .win-pause").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const pressed = await snap();
+    assert.equal(pressed.wins.session.suspended, false, "the pressed window stayed suspended");
+    assert.equal(pressed.wins.session.badge, false, "the badge stayed after the resume");
+    assert.equal(pressed.wins.run.suspended, true,
+                 `the slot came from ${JSON.stringify(Object.entries(pressed.wins).filter(([, w]) => w.suspended).map(([k]) => k))}, not the run window touched first`);
+
+    // A window touched again is the newest, so the next press takes another.
+    await page.evaluate(() => { raiseFloatWin(document.querySelector('.float-win[data-kind="run"]')); });
+    const raised = await snap();
+    assert.equal(raised.wins.run.suspended, false, "raising a suspended window did not resume it");
+    assert.equal(raised.wins.sims.suspended, true, "the raised window did not take a slot from another");
+
+    // ---- the session window is the one with a stream ----
+    const streams = await snap();
+    assert.equal(streams.calls.close, 1,
+                 `suspending the session window closed the link ${streams.calls.close} time(s)`);
+    await page.evaluate(() => {
+      const win = document.getElementById("term-session");
+      if (win.classList.contains("win-suspended")) {
+        win.querySelector(":scope > .win-pause").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      } else {
+        suspendFloatWin("session");
+        window.__calls.closeBefore = window.__calls.close;
+      }
+    });
+    const resumed = await page.evaluate(() => {
+      suspendFloatWin("session");
+      const closed = window.__calls.close;
+      resumeFloatWin("session");
+      return { closed, opened: window.__calls.open, suspended: winSuspended("session") };
+    });
+    assert.ok(resumed.opened >= 1, "resuming the session window did not open a link");
+    assert.equal(resumed.suspended, false, "the session window stayed suspended after the resume");
+
+    // ---- a session that is not drawing costs no slot ----
+    const asleep = await page.evaluate(() => {
+      sessionsCache = [{ name: "budget", status: "exited", held_at: "2026-11-13T00:00:00Z" }];
+      syncRenderBudget();
+      return {
+        notDrawing: sessionNotDrawing("budget"),
+        suspended: [...document.querySelectorAll(".float-win")]
+          .filter((n) => !n.classList.contains("hidden"))
+          .every((n) => n.classList.contains("win-suspended")),
+      };
+    });
+    assert.equal(asleep.notDrawing, true, "a held session was read as drawing");
+    assert.equal(asleep.suspended, true, "a held session's windows kept drawing");
+
+    // ---- the budget's own presses, and the number is the session's ----
+    const budget = await page.evaluate(() => {
+      sessionsCache = [];
+      syncRenderBudget();
+      document.getElementById("term-budget-out").click();
+      const four = [renderBudgetFor("budget"), document.getElementById("term-budget-level").textContent];
+      for (let i = 0; i < 12; i++) document.getElementById("term-budget-out").click();
+      const floor = renderBudgetFor("budget");
+      for (let i = 0; i < 20; i++) document.getElementById("term-budget-in").click();
+      const ceiling = renderBudgetFor("budget");
+      let stored = null;
+      try {
+        const key = Object.keys(localStorage).find((k) => k.startsWith("claunch_sesslayout:"));
+        stored = key ? (JSON.parse(localStorage.getItem(key) || "{}").budget || {}).budget : null;
+      } catch { /* storage off */ }
+      return { four, floor, ceiling, stored };
+    });
+    assert.equal(budget.four[0], 4, `the − press left the budget at ${budget.four[0]}`);
+    assert.equal(budget.four[1], "4/4", `the readout says ${budget.four[1]} after −`);
+    assert.equal(budget.floor, 1, `the smallest budget is ${budget.floor}, not 1`);
+    assert.equal(budget.ceiling, 16, `the largest budget is ${budget.ceiling}, not 16`);
+    assert.equal(budget.stored, 16, `the budget was not written to the session's layout (${budget.stored})`);
+
+    // ---- the session's text-size pill rides with the window ----
+    const zoom = await page.evaluate(() => {
+      const pill = () => document.querySelector(".term-zoom");
+      const inWin = () => !!document.querySelector("#term-session .float-win-head .term-zoom");
+      const inHead = () => !!document.querySelector("#term-header > .term-zoom");
+      // openSessionWindow ran in the setup; the pill must already be up there.
+      const floated = { win: inWin(), head: inHead() };
+      closeSessionWindow();
+      const docked = { win: inWin(), head: inHead() };
+      openSessionWindow("budget");
+      const again = { win: inWin(), head: inHead() };
+      // The pill is moved, not rebuilt: its presses still reach it.
+      const before = document.getElementById("term-zoom-level").textContent;
+      document.querySelector("#term-session .float-win-head #term-zoom-in").click();
+      const after = document.getElementById("term-zoom-level").textContent;
+      return { floated, docked, again, before, after, count: document.querySelectorAll(".term-zoom").length,
+               pill: !!pill() };
+    });
+    assert.equal(zoom.count, 1, `the page carries ${zoom.count} text-size pills`);
+    assert.deepEqual(zoom.floated, { win: true, head: false },
+                     `while floating the pill is ${JSON.stringify(zoom.floated)}`);
+    assert.deepEqual(zoom.docked, { win: false, head: true },
+                     `docked the pill is ${JSON.stringify(zoom.docked)}`);
+    assert.deepEqual(zoom.again, { win: true, head: false },
+                     `floating again the pill is ${JSON.stringify(zoom.again)}`);
+    assert.notEqual(zoom.after, zoom.before,
+                    `the pill's press did not change the size (${zoom.before} -> ${zoom.after})`);
+
+    console.log("renderbudget_browser.cjs: ok");
+  } finally {
+    await browser.close();
+  }
+})().catch((exc) => {
+  console.error(exc && exc.stack ? exc.stack : String(exc));
+  process.exit(1);
+});

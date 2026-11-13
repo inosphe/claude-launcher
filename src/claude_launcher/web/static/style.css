@@ -4455,12 +4455,12 @@ body.term-split #terminal { flex: var(--split-term, 0.6) 1 0; min-height: 80px; 
   font: inherit; font-size: 14px; line-height: 1; padding: 2px 7px; cursor: pointer; }
 .split-frame-btn:hover { color: #e6edf3; background: #161b22; border-color: #30363d; }
 .split-frame-max[aria-pressed="true"] { color: #58a6ff; }
-/* The panel's own layout scale (claunch-arhf5.1.1, A− n% A+): each floating
-   window lays its body out at its own density, like a DPI of its own. A
-   docked pane has the column's density, so the control is drawn only while
-   the frame is a window. */
-.split-frame-scale { display: none; align-items: center; gap: 1px; }
-.split-frame.floating .split-frame-scale { display: inline-flex; }
+/* The panel's own layout scale (claunch-arhf5.1.1, A− n% A+): each pane lays
+   its body out at its own density, like a DPI of its own. It is a property of
+   the panel and not of the window, so it is drawn in the column too
+   (claunch-arhf5.4): a pane docked and its window are the same panel at the
+   same density, and a press on either says the same thing. */
+.split-frame-scale { display: inline-flex; align-items: center; gap: 1px; }
 .split-frame-scalebtn { font-size: 11px; padding: 2px 4px; }
 .split-frame-scalebtn:disabled { color: #484f58; background: transparent; border-color: transparent; cursor: default; }
 .split-frame-scaleval { color: #6e7681; font-size: 10px; line-height: 1; padding: 2px 4px; min-width: 34px; text-align: center; }
@@ -4572,6 +4572,10 @@ body.split-float #term-wf {
   background: #11151b;
 }
 .float-win-head .split-frame-title { flex: 1 1 auto; }
+/* The session's text-size pill rides up here while the session is a window
+   (claunch-arhf5.4, app.js moveTermZoomInto): it is the same three buttons,
+   moved rather than rebuilt, so they keep their presses and their readout. */
+.float-win-head .term-zoom { flex: none; }
 .float-win-body {
   flex: 1 1 0; min-height: 0; display: flex; flex-direction: column;
   overflow: hidden;
@@ -4595,6 +4599,36 @@ body.split-float #term-wf {
 }
 .float-win .split-frame-grip:hover {
   background: linear-gradient(135deg, transparent 50%, #58a6ff 50%);
+}
+/* A suspended window (claunch-arhf5.3): it keeps the frame it last drew and
+   stops drawing, so the badge says that the picture behind it is old and that
+   the press under it is the way back. The badge covers the window's body —
+   the whole of a paused body is a resume button — and stops under the head so
+   the head keeps dragging and its controls keep working without a resume. */
+.float-win.win-suspended {
+  border-color: #3d444d;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .45);
+}
+.float-win .win-pause {
+  position: absolute; left: 0; right: 0; bottom: 0; top: 24px; z-index: 3;
+  display: flex; align-items: flex-start; justify-content: center;
+  padding-top: 8px; cursor: pointer;
+  background: rgba(13, 17, 23, .38);
+}
+.float-win .win-pause-text {
+  padding: 3px 10px; border-radius: 999px;
+  background: #1b222c; border: 1px solid #3d444d; color: #e3b341;
+  font-size: 11px; line-height: 1.6; white-space: nowrap;
+}
+/* The live-window budget in the session window's head (claunch-arhf5.3):
+   live count over the budget, and the two presses that move it. */
+.term-budget { display: inline-flex; align-items: center; gap: 1px; }
+.term-budget-level {
+  color: #6e7681; font-size: 10px; line-height: 1;
+  padding: 2px 4px; min-width: 34px; text-align: center;
+}
+.term-budget-level:hover:not(:disabled) {
+  color: #e6edf3; background: #161b22; border-color: #30363d;
 }
 /* session detail. One node, two homes: the page slot on a phone (these
    rules) and the right-hand rail on a wide screen (.docked, further down),

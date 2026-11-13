@@ -13056,6 +13056,25 @@ function applyBriefingCards() {
   }
   // And the current session's top-bar button + pane, now the rail exists.
   applyBriefingTop();
+  // The same card may be up as a window of its own (claunch-arhf5.5). Read
+  // through `typeof`: the harness that slices this function out carries no
+  // pane registry.
+  if (typeof paintBriefingPanes === "function") paintBriefingPanes();
+}
+
+/* The briefing's own window (claunch-arhf5.5): the pane is mounted once and
+   its body is redrawn from the cache whenever a briefing lands, so the card
+   the header's strip shows and the card this window shows are one reading —
+   the ⟳ in either is the same refresh. There is at most one such pane (a
+   window is opened per kind), and a closed window has no record to find. */
+function paintBriefingPanes() {
+  for (const kind of paneKinds()) {
+    if (kind !== "briefing") continue;
+    const rec = paneFor(kind);
+    const body = rec && rec.body;
+    if (!body || typeof body.replaceChildren !== "function") continue;
+    body.replaceChildren(renderBriefingCard(rec.name, briefingCache.get(rec.name)));
+  }
 }
 
 /* The top header's briefing control: the same feature the row ▸ carries,
@@ -13068,18 +13087,28 @@ function applyBriefingCards() {
 function applyBriefingTop() {
   const btn = $("term-brief");
   if (!btn) return;
-  const open = briefingLLM && currentName && briefingOpen.has(currentName);
-  btn.disabled = !briefingLLM || !currentName;
+  // Floating, this button owns the briefing's window instead of the strip
+  // (claunch-arhf5.5): the strip is part of the column, and there is no
+  // column while the panels float. Read through `typeof` because the harness
+  // that slices this function out has no layout store.
+  const lay = currentName && typeof sessLayoutFor === "function" ? sessLayoutFor(currentName) : null;
+  const floating = !!(lay && lay.float);
+  const open = floating
+    ? (lay.floatPanes || []).includes("briefing")
+    : (briefingLLM && currentName && briefingOpen.has(currentName));
+  btn.disabled = floating ? !currentName : (!briefingLLM || !currentName);
   btn.setAttribute("aria-pressed", open ? "true" : "false");
-  btn.title = briefingLLM
-    ? "briefing: goal, current work, state — summarised"
-    : BRIEFING_OFF_HINT;
+  btn.title = floating
+    ? "briefing: this session's summary as a window of its own"
+    : (briefingLLM
+      ? "briefing: goal, current work, state — summarised"
+      : BRIEFING_OFF_HINT);
   btn.textContent = (open ? "▾ " : "▸ ") + "briefing";
   const pane = $("term-brief-pane");
   if (!pane) return;
   pane.innerHTML = "";
-  if (open) pane.appendChild(renderBriefingCard(currentName, briefingCache.get(currentName)));
-  pane.classList.toggle("hidden", !open);
+  if (open && !floating) pane.appendChild(renderBriefingCard(currentName, briefingCache.get(currentName)));
+  pane.classList.toggle("hidden", !open || floating);
   // The card and the terminal share one flex column, so opening it, closing
   // it, or its text arriving from the summariser all change the height the
   // grid has to draw into. Without a refit the session keeps the rows it had
@@ -21105,9 +21134,14 @@ $("term-resume").addEventListener("click", async () => {
 
 /* The top briefing button: fold open (or shut) the current session's summary
    card in the pane under the header. Same ownership as the row ▸, so the two
-   stay in step — opening from the header also opens it on the row. */
+   stay in step — opening from the header also opens it on the row.
+   Floating, the card is a window like the other panels (claunch-arhf5.5):
+   the same press opens and closes that window, and the two ways of showing it
+   are never up at once — the strip belongs to the column it was cut for. */
 $("term-brief").addEventListener("click", () => {
-  if (currentName) toggleBriefing(currentName);
+  if (!currentName) return;
+  if (sessLayoutFor(currentName).float) { toggleSplitPane("briefing"); return; }
+  toggleBriefing(currentName);
 });
 
 $("term-observer").addEventListener("click", () => {
@@ -26811,7 +26845,7 @@ const DETAIL_WIN = "detail";
    three modes, so they are one kind too. */
 const FLOAT_PANE_KINDS = [
   "run", "sims", "category", "chart", "packs", "subprocs", "cli",
-  "vm", "wrapup", "plan", "chat", "threads", "qa", "both",
+  "vm", "wrapup", "plan", "chat", "threads", "qa", "both", "briefing",
 ];
 
 /* The Details panel's sub-tabs: `all` draws every section in one column,
@@ -26933,6 +26967,17 @@ const SPLIT_PANES = {
   // docs/cflow-v2.md 2.12.3, claunch-8t5r0.4/.5): every one listed, the ones
   // that cannot run now greyed out with the reason, a call made here as the
   // user, and the procedure packs with their role filter.
+  // The briefing card as a pane of its own (claunch-arhf5.5). It has no header
+  // button of its own: floating, the header's ▸ briefing opens this window
+  // instead of the strip under the header (the handler on #term-brief), and
+  // in the column the strip is still the shape it had. The card, its state,
+  // its age and its ⟳ are renderBriefingCard's, so the two surfaces cannot
+  // say different things.
+  briefing: {
+    title: "▤ briefing",
+    on: "close the briefing window",
+    off: "this session's briefing as a window of its own",
+  },
   subprocs: {
     btn: "term-subprocbtn", title: "⤷ sub",
     on: "close the sub procedure pane — the terminal takes the column back",
@@ -27035,6 +27080,12 @@ function sessLayoutFor(name) {
     // and reads it back when a link brings the reader in from another
     // session, so the links themselves all keep saying #/s/<name>.
     view: raw.view === "html" ? "html" : "cli",
+    // How many of this session's floating windows draw at once
+    // (claunch-arhf5.3). Null means the reader never set one, which is what
+    // makes the default follow RENDER_BUDGET_DEFAULT rather than a number
+    // written down once and left behind when that default moves.
+    budget: typeof raw.budget === "number" || (typeof raw.budget === "string" && raw.budget.trim() !== "")
+      ? (Number.isFinite(Number(raw.budget)) ? Number(raw.budget) : null) : null,
   };
 }
 
@@ -29417,6 +29468,10 @@ function syncSplitPane() {
       if (!paneFor(kind)) openSplit(name, kind, { win: true });
       paintWinBox(paneFor(kind).host, winBox(name, kind));
     }
+    // Whatever went up, the budget has the last word on what actually draws
+    // (claunch-arhf5.3): every reconcile — a window opened, one closed, the
+    // session changed under the canvas — passes through here.
+    syncRenderBudget();
   } else if (up) {
     applySplitRatio(remembered.ratio);
     // One pane, in the column: any other window closes, and so does a pane
@@ -30719,6 +30774,14 @@ function openSplit(name, kind = "run", opts) {
   rec.body = frame.body;
   splitPanes.set(kind, rec);
   const body = rec.body;
+  // The briefing card (claunch-arhf5.5): the surface the header's ▸ draws as
+  // a strip in the column is a pane here, so floating gives it a window. Its
+  // text comes from the same cache, so the ⟳ on either surface moves both.
+  if (kind === "briefing") {
+    if (!briefingCache.has(name)) fetchBriefing(name, false);
+    paintBriefingPanes();
+    return rec;
+  }
   // The simulations view keeps its own poll (sim-page.js).
   if (kind === "sims") { globalThis.SimPane?.mount(body, name); return rec; }
   // So does the category pane (category-page.js).
@@ -30766,6 +30829,27 @@ function openSplit(name, kind = "run", opts) {
   refreshSplit(kind);
   rec.pollTimer = setInterval(visiblePoll(() => refreshSplit(kind), () => rec.pollTimer), 5000);
   return rec;
+}
+
+/* The poll a pane window gives up while it is suspended and gets back on the
+   press (claunch-arhf5.3). Only the kinds this file polls have one; a pane
+   that polls inside its own module keeps its own timer, which is that
+   module's to stop. The interval is the one openSplit started, said again
+   for the resume — the same period, the same visible-gate, the same one-read-
+   in-flight rule. */
+function startPanePoll(rec) {
+  if (!rec || rec.pollTimer || rec.paused) return;
+  rec.pollTimer = setInterval(
+    visiblePoll(() => refreshSplit(rec.kind), () => rec.pollTimer), 5000);
+}
+
+function stopPanePoll(kind) {
+  const rec = paneFor(kind);
+  if (!rec || !rec.pollTimer) return false;
+  clearInterval(rec.pollTimer);
+  rec.pollTimer = null;
+  rec.paused = true;
+  return true;
 }
 
 /* The conversation pane's tabs move between threads, questions and both.
@@ -31159,8 +31243,17 @@ function paintFloatTop() {
 
 function raiseFloatWin(host) {
   if (!host || !host.style) return;
+  const key = floatWinKeyOf(host);
+  // A press is what brings a window to the front and, when it was suspended,
+  // what puts it back to work: the budget is spent by the reader's attention,
+  // so touching a window is the one thing that moves it (claunch-arhf5.3).
+  if (key) {
+    touchFloatWin(key);
+    if (suspendedWins.has(key)) resumeFloatWin(key);
+  }
   if (floatZ >= FLOAT_Z_MAX) renumberFloatWins();
   host.style.zIndex = String(++floatZ);
+  if (key) syncRenderBudget();
 }
 
 /* Every window on the canvas, whatever map it lives in: the panes are made as
@@ -31205,23 +31298,27 @@ function renumberFloatWins() {
    in the markup, because the terminal has to move into it. */
 function ensureFloatWin(kind) {
   let host = floatWins.get(kind);
-  if (host) return host;
+  if (host) { touchFloatWin(kind); return host; }
   host = el("div", "float-win");
   host.dataset.kind = kind;
   $("term-wf").appendChild(host);
   floatWins.set(kind, host);
   paintWinBox(host, winBox(currentName, kind));
   raiseFloatWin(host);
+  touchFloatWin(kind);
+  syncRenderBudget();
   return host;
 }
 
 function dropFloatWin(kind) {
   const host = floatWins.get(kind);
-  if (!host) return;
+  suspendedWins.delete(kind);
+  if (!host) { syncRenderBudget(); return; }
   floatWins.delete(kind);
   if (host.parentNode && typeof host.parentNode.removeChild === "function") {
     host.parentNode.removeChild(host);
   }
+  syncRenderBudget();
 }
 
 /* The docked pane and a pane window are the same frame, so crossing the
@@ -31250,6 +31347,310 @@ function dockFromFloat(kind) {
   return true;
 }
 
+/* ---- the canvas's render budget (claunch-arhf5.3) ----
+
+   Several windows can be up at once (claunch-arhf5), and each one that is
+   live keeps drawing: the session's window holds a live terminal stream with
+   a channel of its own, a pane window polls and rebuilds its DOM. The daemon
+   can carry sixteen such streams on one control socket and no more
+   (daemon/channel.py MAX_CHANNELS), and nothing told the page how many of
+   its windows it should actually keep drawing.
+
+   So a window is either LIVE or SUSPENDED, and at most N of them are live.
+   N is five unless the reader changes it per session.
+
+   A suspended window is not closed and not hidden: its content stays exactly
+   as it was drawn — the last frame — and the work behind it is stopped where
+   this file can stop it. The session's window releases its stream (the
+   channel is the thing the budget is really spending) and keeps the screen
+   it had; its press reopens the stream and the daemon repaints it. A pane
+   window stops the poll this file owns and restarts it on the press. The
+   badge says which of the two the window is.
+
+   What resumes one is the reader: a press or a focus on a suspended window,
+   never a timer. A window nobody is looking at must not take a slot back on
+   its own, or the set of live windows would drift while the reader sits
+   still. fitting under the budget again after a window closes does not
+   promote a suspended one either — only the next window that opens takes
+   the free slot.
+
+   A session that is held, paused or waiting to come back is not drawing
+   anything, so its windows cost no slot: they are suspended and the budget
+   is left to the sessions that are actually on screen. */
+const RENDER_BUDGET_DEFAULT = 5;
+const RENDER_BUDGET_MIN = 1;
+/* A budget is a window count, not a channel one, but a page cannot carry
+   more live terminal streams than one socket allows: above this the
+   seventeenth attach falls back to a socket of its own (claunch-gh4f). The
+   guard keeps a hand-edited layout or a widened control from writing down a
+   number the transport cannot keep. */
+const RENDER_BUDGET_MAX = 16;
+const WIN_SUSPENDED = "win-suspended";
+const WIN_PAUSE_TEXT = "paused — press to resume";
+
+/* Window keys, most recently used first. Only keys that are open are kept;
+   syncRenderBudget prunes the rest. */
+const winOrder = [];
+/* The keys that are suspended right now. A window is live when it is open
+   and not in here — there is no third state, so a bug cannot leave one that
+   is neither counted nor marked. */
+const suspendedWins = new Set();
+/* The subset that a sleeping session took down: they are resumed by the
+   session drawing again, not by a press (applyRenderBudget). */
+const sleepSuspended = new Set();
+
+function clampBudget(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return RENDER_BUDGET_DEFAULT;
+  return Math.min(RENDER_BUDGET_MAX, Math.max(RENDER_BUDGET_MIN, Math.round(v)));
+}
+
+function renderBudgetFor(name) {
+  const lay = name ? sessLayoutFor(name) : null;
+  return clampBudget(lay && lay.budget != null ? lay.budget : RENDER_BUDGET_DEFAULT);
+}
+
+/* A session that is not drawing: `hold`, `paused` and `delayed` all mean the
+   process is not running (sessionCategory reads the rail's own record), so
+   its windows are excluded from the budget rather than counted at their
+   expense. */
+function sessionNotDrawing(name) {
+  if (typeof sessionsCache === "undefined" || !Array.isArray(sessionsCache)) return false;
+  const rec = sessionsCache.find((s) => s && s.name === name);
+  if (!rec) return false;
+  const cat = typeof sessionCategory === "function" ? sessionCategory(rec) : "";
+  return cat === "hold" || cat === "paused" || cat === "delayed";
+}
+
+function floatWinKeyOf(node) {
+  if (!node) return null;
+  if (node.id === "term-session") return SESSION_WIN;
+  if (node.dataset && node.dataset.kind) return node.dataset.kind;
+  return null;
+}
+
+function winNodeByKey(key) {
+  if (!key) return null;
+  if (key === SESSION_WIN) return $("term-session");
+  const host = floatWins.get(key);
+  if (host) return host;
+  return $("detail-win") && $("detail-win").dataset && $("detail-win").dataset.kind === key
+    ? $("detail-win") : null;
+}
+
+/* The windows the budget counts: up on the canvas, not hidden. */
+function openFloatWinKeys() {
+  const out = [];
+  for (const node of floatWinNodes()) {
+    if (!node || (node.classList && node.classList.contains("hidden"))) continue;
+    const key = floatWinKeyOf(node);
+    if (key && out.indexOf(key) < 0) out.push(key);
+  }
+  return out;
+}
+
+function touchFloatWin(key) {
+  if (!key) return;
+  const at = winOrder.indexOf(key);
+  if (at > 0) winOrder.splice(at, 1);
+  if (at !== 0) winOrder.unshift(key);
+}
+
+/* The badge a suspended window shows. One node per window, made on demand and
+   kept with it, so a window resumed and suspended again does not stack them.
+   Read through `typeof` because the harnesses slice these functions out of
+   the file with a stub DOM that has no selector engine. */
+function winSelector(node, sel) {
+  return node && typeof node.querySelector === "function" ? node.querySelector(sel) : null;
+}
+
+function paintWinPause(node, on) {
+  if (!node || typeof node.appendChild !== "function") return;
+  const badge = winSelector(node, ":scope > .win-pause");
+  if (!on) {
+    if (badge && badge.parentNode && badge.parentNode.removeChild) badge.parentNode.removeChild(badge);
+    return;
+  }
+  if (badge) {
+    if (badge.parentNode !== node) node.appendChild(badge);
+    return;
+  }
+  const fresh = el("div", "win-pause");
+  fresh.appendChild(el("span", "win-pause-text", WIN_PAUSE_TEXT));
+  if (typeof fresh.addEventListener === "function") {
+    fresh.addEventListener("click", () => {
+      const key = floatWinKeyOf(node);
+      if (key) resumeFloatWin(key);
+    });
+  }
+  node.appendChild(fresh);
+}
+
+function winSuspended(key) {
+  return suspendedWins.has(key);
+}
+
+/* Stop what keeps the window drawing. The session's window is the one with a
+   stream of its own: closing the link leaves the terminal — and so the last
+   frame — exactly where it was, and the daemon repaints on the next socket
+   (openSocket). A pane window's poll is this file's for the kinds it polls
+   itself; a pane that polls inside its own module keeps polling (that is its
+   module's timer, not this one's) and only loses the slot.
+   The details window polls nothing of its own — it is the rail, redrawn by
+   the session poll — so it is marked and nothing else. */
+function suspendFloatWin(key) {
+  const node = winNodeByKey(key);
+  if (!node || suspendedWins.has(key)) return false;
+  suspendedWins.add(key);
+  node.classList.add(WIN_SUSPENDED);
+  node.setAttribute("aria-busy", "false");
+  paintWinPause(node, true);
+  if (key === SESSION_WIN) {
+    if (typeof closeLink === "function" && ws) closeLink();
+  } else {
+    stopPanePoll(key);
+  }
+  return true;
+}
+
+function resumeFloatWin(key) {
+  const node = winNodeByKey(key);
+  if (!node || !suspendedWins.has(key)) return false;
+  suspendedWins.delete(key);
+  sleepSuspended.delete(key);
+  node.classList.remove(WIN_SUSPENDED);
+  node.removeAttribute("aria-busy");
+  paintWinPause(node, false);
+  touchFloatWin(key);
+  if (key === SESSION_WIN) {
+    if (currentName && !ws && typeof openSocket === "function") openSocket(currentName);
+    if (typeof refitSoon === "function") refitSoon(60);
+  } else {
+    const rec = paneFor(key);
+    if (rec) {
+      rec.paused = false;
+      if (typeof refreshSplit === "function") refreshSplit(key);
+      startPanePoll(rec);
+    }
+  }
+  // The window is drawing again, so the budget has one more claimant than it
+  // had a moment ago: someone else gives up the slot (syncRenderBudget takes
+  // the window touched longest ago, and the one just resumed is the newest).
+  syncRenderBudget();
+  return true;
+}
+
+/* Put the whole canvas in line with the budget: prune the order, then
+   suspend what must give up its slot and leave the rest alone. A window the
+   reader suspended by ignoring it is never resumed here — a press is the only
+   thing that brings one back. The exception is the windows a sleeping session
+   took down with it: those were suspended because the session was not
+   drawing, so they come back when it is (closing the reason closes them). */
+let budgetSyncing = false;
+
+function syncRenderBudget() {
+  if (budgetSyncing) return;
+  budgetSyncing = true;
+  try { applyRenderBudget(); } finally { budgetSyncing = false; }
+}
+
+function applyRenderBudget() {
+  const keys = floatCanvasOn() ? openFloatWinKeys() : [];
+  const open = new Set(keys);
+  for (const key of [...suspendedWins]) if (!open.has(key)) suspendedWins.delete(key);
+  for (const key of [...sleepSuspended]) if (!open.has(key)) sleepSuspended.delete(key);
+  for (let i = winOrder.length - 1; i >= 0; i--) if (!open.has(winOrder[i])) winOrder.splice(i, 1);
+  for (const key of keys) if (winOrder.indexOf(key) < 0) winOrder.push(key);
+
+  if (!floatCanvasOn()) return;
+  const name = currentName;
+  const sleeping = sessionNotDrawing(name);
+  if (!sleeping) {
+    for (const key of [...sleepSuspended]) {
+      sleepSuspended.delete(key);
+      resumeFloatWin(key);
+    }
+  }
+  const budget = sleeping ? 0 : renderBudgetFor(name);
+  // An open window with no slot that is not yet suspended is either a window
+  // that just opened or one whose session just went to sleep: it draws while
+  // there is room and gives up when there is not. What gives up its slot is
+  // the window the reader touched longest ago — never the one they just
+  // pressed, which is at the front of the order.
+  let live = keys.filter((k) => !suspendedWins.has(k)).length;
+  for (const key of [...winOrder].reverse()) {
+    if (live <= budget) break;
+    if (suspendedWins.has(key)) continue;
+    if (suspendFloatWin(key)) {
+      live -= 1;
+      if (sleeping) sleepSuspended.add(key);
+    }
+  }
+  paintBudgetReadout();
+}
+
+/* The session window's budget pill: live count over the budget, and the two
+   presses that move it. Its numbers are read from the canvas, so it says
+   what is true even when a window closed on its own. */
+function paintBudgetReadout() {
+  const level = $("term-budget-level");
+  if (!level) return;
+  const name = currentName;
+  const budget = renderBudgetFor(name);
+  const keys = floatCanvasOn() ? openFloatWinKeys() : [];
+  const live = keys.filter((k) => !suspendedWins.has(k)).length;
+  level.textContent = `${live}/${budget}`;
+  level.title = `at most ${budget} window${budget === 1 ? "" : "s"} draw at a time — `
+    + `${live} live now, ${Math.max(0, keys.length - live)} paused`;
+  level.disabled = false;
+  const out = $("term-budget-out");
+  const inBtn = $("term-budget-in");
+  if (out) out.disabled = budget <= RENDER_BUDGET_MIN;
+  if (inBtn) inBtn.disabled = budget >= RENDER_BUDGET_MAX;
+}
+
+function setRenderBudget(name, n) {
+  if (!name) return;
+  setSessLayout(name, { budget: clampBudget(n) });
+  syncRenderBudget();
+}
+
+/* The session's text-size pill (claunch-arhf5.4): in the column it belongs to
+   the session's header, and while the session is a floating window it goes up
+   to that window's head — the same question ("how big is this session's text")
+   is asked of the same window the reader is looking at, and the header is
+   behind every window on the canvas. The pill is moved, never rebuilt, so its
+   presses and its readout keep working across the crossing. Where it came
+   from is remembered once so docking puts it back in its own place in the
+   header's row rather than at the end of it. */
+let termZoomHome = null;
+
+function moveTermZoomInto(win) {
+  const pill = winSelector($("term-header"), ".term-zoom");
+  const head = winSelector(win, ".float-win-head .split-frame-ctl");
+  if (!pill || !head || typeof head.insertBefore !== "function") return false;
+  if (pill.parentNode === head) return false;
+  if (!termZoomHome) termZoomHome = { parent: pill.parentNode, next: pill.nextSibling };
+  head.insertBefore(pill, head.firstChild || null);
+  return true;
+}
+
+function moveTermZoomBack() {
+  const pill = winSelector($("term-session"), ".term-zoom");
+  if (!pill) return false;
+  const home = termZoomHome && termZoomHome.parent && termZoomHome.parent.isConnected !== false
+    ? termZoomHome : { parent: $("term-header"), next: null };
+  if (!home.parent || typeof home.parent.insertBefore !== "function") return false;
+  if (home.next && home.next.parentNode === home.parent) home.parent.insertBefore(pill, home.next);
+  else if (typeof home.parent.appendChild === "function") home.parent.appendChild(pill);
+  else return false;
+  return true;
+}
+
+$("term-budget-out")?.addEventListener("click", () => setRenderBudget(currentName, renderBudgetFor(currentName) - 1));
+$("term-budget-in")?.addEventListener("click", () => setRenderBudget(currentName, renderBudgetFor(currentName) + 1));
+$("term-budget-level")?.addEventListener("click", () => setRenderBudget(currentName, RENDER_BUDGET_DEFAULT));
+
 /* The session's own window: #terminal moves inside it while the mode is on,
    and back into the column when it is off. The composer stays where it is —
    it is the line the reader types into, not part of the window. */
@@ -31265,7 +31666,13 @@ function openSessionWindow(name) {
     if (body && term && term.parentNode !== body) body.appendChild(term);
     win.classList.remove("hidden");
     floatWins.set(SESSION_WIN, win);
+    touchFloatWin(SESSION_WIN);
     raiseFloatWin(win);
+    // The session's window came back: it is the one the reader is working in,
+    // so it is live unless the budget's press says otherwise (syncRenderBudget
+    // has the final word, and a window that was suspended stays that way when
+    // the mode is re-entered — the press is what resumes it).
+    moveTermZoomInto(win);
     // Remember the box it opened in, once. Otherwise the next reconcile
     // (opening one more pane, say) would measure the terminal inside the
     // window and fall back to a different default, resizing the session's
@@ -31277,6 +31684,7 @@ function openSessionWindow(name) {
     refitSoon(60);
   }
   paintWinBox(win, box);
+  syncRenderBudget();
 }
 
 function closeSessionWindow() {
@@ -31291,7 +31699,12 @@ function closeSessionWindow() {
   }
   win.classList.add("hidden");
   floatWins.delete(SESSION_WIN);
+  suspendedWins.delete(SESSION_WIN);
+  paintWinPause(win, false);
+  win.classList.remove(WIN_SUSPENDED);
+  moveTermZoomBack();
   refitSoon(60);
+  syncRenderBudget();
 }
 
 /* The details panel as a window (claunch-arhf5.2): the same node, moved out of
@@ -31321,6 +31734,7 @@ function openDetailWindow(name) {
   paintWinBox(win, box);
   view.classList.remove("docked");
   view.classList.add("float-body");
+  syncRenderBudget();
 }
 
 function closeDetailWindow() {
@@ -31328,9 +31742,13 @@ function closeDetailWindow() {
   if (!win || win.classList.contains("hidden")) return;
   win.classList.add("hidden");
   floatWins.delete(DETAIL_WIN);
+  suspendedWins.delete(DETAIL_WIN);
+  paintWinPause(win, false);
+  win.classList.remove(WIN_SUSPENDED);
   const view = $("sess-view");
   if (view) view.classList.remove("float-body");
   refitSoon(60);
+  syncRenderBudget();
 }
 
 function winBox(name, key) {

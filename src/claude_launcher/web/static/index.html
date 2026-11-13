@@ -922,6 +922,19 @@
       <div class="float-win-head">
         <span class="split-frame-title">session</span>
         <div class="split-frame-ctl">
+          <!-- How many of this session's floating windows draw at once
+               (claunch-arhf5.3): the live count over the budget, and the two
+               presses that move it, remembered per session like the boxes.
+               app.js paints it (paintBudgetReadout) from what is actually up,
+               so it stays true when a window closes on its own. -->
+          <span class="term-budget" role="group" aria-label="windows drawn at once">
+            <button id="term-budget-out" class="split-frame-btn" type="button"
+                    title="let one fewer window draw at a time">&minus;</button>
+            <button id="term-budget-level" class="split-frame-btn term-budget-level" type="button"
+                    title="at most five windows draw at a time"></button>
+            <button id="term-budget-in" class="split-frame-btn" type="button"
+                    title="let one more window draw at a time">+</button>
+          </span>
           <button id="term-session-dock" class="split-frame-btn" type="button"
                   title="put the session back in the column and leave floating mode">⤡ dock</button>
         </div>
