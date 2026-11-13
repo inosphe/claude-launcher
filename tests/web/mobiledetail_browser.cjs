@@ -153,13 +153,16 @@ const MENU = ["Spawn same setup", "VS Code", "Open PR"];
     await page.waitForTimeout(400);
     assert.equal((await chrome()).zoom, true, "the size knob is up on the terminal page");
 
-    // 820px: the head as before.
+    // 820px: the head as before, plus the panel's own float toggle — it left
+    // the terminal toolbar for the panel's head (claunch-arhf5.1.2), and a
+    // phone is the one place it is not drawn at all.
     await page.setViewportSize({ width: 820, height: 1000 });
     await page.evaluate((h) => { location.hash = h; }, DETAIL);
     await page.waitForTimeout(600);
     m = await headButtons(page);
-    assert.deepEqual(shownLabels(m), ["Spawn", "Spawn same setup", "VS Code", "Open PR", "Open terminal"],
-      `820px keeps the five verbs: ${JSON.stringify(m)}`);
+    assert.deepEqual(shownLabels(m),
+      ["Spawn", "Spawn same setup", "VS Code", "Open PR", "Open terminal", "⇗ float"],
+      `820px keeps the five verbs and the panel's toggle: ${JSON.stringify(m)}`);
 
     assert.deepEqual(errors.filter((e) => /sessHead|SessHeadMore|sess-head/.test(e)), []);
     console.log("mobiledetail_browser: ok");

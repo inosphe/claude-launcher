@@ -147,6 +147,12 @@ function terminalOnScreen() { return termUp; }
 const MOBILE_MQ = { get matches() { return narrow; } };
 function openSpawnModal() {}
 function sessVscodeButton() { return el("button", "wf-btn", "VS Code"); }
+/* The head's float toggle and the two state-dependent button titles
+   (claunch-arhf5.1.2) are the panel's own subject; here they only have to
+   resolve so the real sessHead draws its directory line. */
+function sessFloatButton() { return el("button", "wf-btn sess-float", "⇗ float"); }
+function sameSetupTitle() { return "spawn same setup"; }
+function spawnTitle() { return "spawn"; }
 function go() {}
 function closeDetail() {}
 `;

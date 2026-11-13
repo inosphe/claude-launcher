@@ -31,7 +31,7 @@ function node(tag) {
   const n = {
     tag, kids: [], text: "", classes: new Set(), handlers: {}, attributes: {},
     value: undefined, checked: false, disabled: false, hidden: false, rows: 0,
-    title: "", href: "", onclick: null,
+    title: "", href: "", onclick: null, dataset: {},
     classList: {
       add(c) { n.classes.add(c); },
       remove(c) { n.classes.delete(c); },
@@ -110,6 +110,11 @@ let currentName = null;
 function terminalOnScreen() { return false; }
 function handleTag() { return null; }
 function cwdLine() { return el("div", "sess-cwd"); }
+/* The head's float toggle (claunch-arhf5.1.2) is floatpane_check's and
+   detailfloat_browser.cjs's subject; here it only has to resolve. */
+function sessFloatButton() { return el("button", "wf-btn sess-float", "⇗ float"); }
+function sameSetupTitle() { return "spawn same setup"; }
+function spawnTitle() { return "spawn"; }
 function closeDetail() {}
 function go() {}
 function openSpawnModal() {}
@@ -169,7 +174,8 @@ async function main() {
   const prBtn = buttons(head).find((b) => b.text === "Open PR");
   check("the detail head has an Open PR button", !!prBtn);
   check("...between Spawn and Open terminal", buttons(head).map((b) => b.text).join(",")
-    === "Spawn,Spawn same setup,VS Code,Open PR,Open terminal,⋯,×", buttons(head).map((b) => b.text));
+    === "Spawn,Spawn same setup,VS Code,Open PR,Open terminal,⋯,⇗ float,×",
+    buttons(head).map((b) => b.text));
   const exitedHead = ctx.sessHead({ name: "s1", status: "exited", cwd: "C:/repo" });
   const exitedPr = buttons(exitedHead).find((b) => b.text === "Open PR");
   check("an exited session still has a directory to push", exitedPr && !exitedPr.disabled);

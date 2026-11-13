@@ -4574,6 +4574,13 @@ body.split-float #term-wf {
    where there is room for a second column beside the terminal. The JS moves
    it between them; both rulesets dress the same markup. */
 #sess-view { flex: 1; overflow-y: auto; padding: 18px 26px; min-height: 0; }
+/* The panel's two layers (claunch-arhf5.1.2): a head the poll leaves alone and
+   a body it rebuilds. They are wrappers for the poll's sake, not boxes for
+   the layout's — `display: contents` keeps the head's sticky rule (`.docked
+   .wf-head`) and the panel's own padding working as though the sections were
+   still direct children of #sess-view. */
+#sess-view > .sess-head-layer,
+#sess-view > .sess-body-layer { display: contents; }
 #session-list .sess-info {
   flex: none; background: none; border: none; color: #6e7681;
   font-size: 13px; line-height: 1; padding: 2px 4px; cursor: pointer;
@@ -4682,6 +4689,20 @@ body.split-float #term-wf {
   border: none; color: #7d8590; font-size: 17px; line-height: 1; padding: 0 4px;
 }
 .sess-close:hover { color: #ff7b72; }
+/* The panel's own float toggle, in its head beside the × (claunch-arhf5.1.2).
+   It takes the auto margin the × used to carry, so the pair sits together at
+   the head's far edge in every arrangement; pressed means the panel is the
+   window the reader is looking at. The × keeps its own auto margin where the
+   toggle is not drawn (a phone, style.css's 600px block): there it is still
+   the head's corner control. */
+.sess-head .sess-float { margin-left: auto; }
+@media (min-width: 601px) {
+  .sess-head .sess-float + .sess-close { margin-left: 8px; }
+}
+.sess-head .sess-float[aria-pressed="true"] {
+  background: #172947; color: #58a6ff; box-shadow: inset 0 0 0 1px #1f6feb;
+}
+.sess-head .sess-float[aria-pressed="true"]:hover { background: #1f3357; }
 /* The head's ⋯ and its box (sessHeadMoreButton, claunch-0a5nk.5): wider
    than a phone the box is not a box and the ⋯ is not there. */
 .sess-head-extra { display: contents; }
@@ -8121,6 +8142,9 @@ body.embed #main { width: 100%; }
   }
   .sess-head.more-open .sess-head-extra { display: flex; }
   .sess-head-extra > button { width: 100%; margin: 0; text-align: left; }
+  /* The panel's float toggle has nothing to do here: on a phone the detail IS
+     the page, with no rail to float it out of (claunch-arhf5.1.2). */
+  .sess-head .sess-float { display: none; }
 }
 
 /* ---- the session modal's two tabs ----------------------------------- */

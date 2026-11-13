@@ -112,6 +112,14 @@ function ctxSentence() { return ""; }
 function ctxBreakdown() { return ""; }
 function sessHead() { return el("div", "sess-head"); }
 function sessRailTabs() { return el("div", "sess-rail-tabs"); }
+/* The panel's two layers (claunch-arhf5.1.2). This stub DOM has no children
+   to find them among, and what this harness measures is the scroll and the
+   selection of the ONE container both layers live in, so both are the panel
+   here. sesshead_static_check holds the split. */
+function sessHeadNode(view) { return view; }
+function sessBodyNode(view) { return view; }
+function sessHeadSig() { return "stub"; }
+function syncSessHead() {}
 /* The Details sub-tabs and their group heads — sesslayout_check and
    sesssubtabs_check are their harnesses; here they only have to resolve. */
 function sessDetailTabs() { return el("div", "sess-subtabs"); }
