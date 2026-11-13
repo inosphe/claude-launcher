@@ -113,6 +113,52 @@ def _on_running_loop() -> bool:
     return True
 
 
+def _remove_tree(path: Path) -> None:
+    """Delete ``path`` and everything under it, ignoring what will not go."""
+    shutil.rmtree(path, ignore_errors=True)
+    if path.exists():
+        log.warning(
+            "archive: part of %s stayed in place after removal (open file or "
+            "permissions)", path,
+        )
+
+
+def _take_session_dir(name: str, taken: Path) -> bool:
+    """Remove an archived session's directory. Returns whether it is gone.
+
+    Deleting a session directory walks every file it holds, and the auto
+    archive clock files a batch of them per tick: on the event loop that
+    walk held the daemon for 6.768s at a time (claunch-4p0st.1.1.1). On a
+    running loop the directory is therefore renamed into
+    :func:`paths.sessions_trash_root` -- one rename on the same file system --
+    and the moved tree is deleted on a worker thread. The rename is what
+    keeps a respawn safe while that deletion runs: the session constructor
+    makes a new ``sessions/<name>`` that the worker never sees.
+
+    A rename that fails (a file still open on Windows, permissions) leaves
+    the directory where it was and reports it not cleaned, so a later archive
+    tries again, as before. Without a running loop (the CLI, plain tests)
+    the deletion runs inline: there is no loop to hold.
+    """
+    if not taken.exists():
+        return True
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _remove_tree(taken)
+        return not taken.exists()
+    trash_root = paths.sessions_trash_root()
+    moved = trash_root / f"{name}.{os.getpid()}.{time.monotonic_ns()}"
+    try:
+        trash_root.mkdir(parents=True, exist_ok=True)
+        os.replace(taken, moved)
+    except OSError as exc:
+        log.warning("archive: could not move %s aside for removal: %s", taken, exc)
+        return False
+    loop.run_in_executor(None, _remove_tree, moved)
+    return True
+
+
 def _now_iso() -> str:
     """The lifecycle-marker timestamp format (``archived_at`` and the rest)."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -3028,9 +3074,10 @@ class SessionManager:
         # every call, not only the first: a second archive takes what an open
         # file or an older daemon left behind, and doing it here is what makes
         # stop_and_archive and the auto archive clock clean on the same terms.
+        # On the daemon's loop the tree is moved aside and deleted on a worker
+        # thread (claunch-4p0st.1.1.1, :func:`_take_session_dir`).
         taken = paths.session_dir(name)
-        shutil.rmtree(taken, ignore_errors=True)
-        cleaned = not taken.exists()
+        cleaned = _take_session_dir(name, taken)
         if not cleaned:
             log.warning(
                 "archive of %s left part of %s in place (open file or "
