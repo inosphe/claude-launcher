@@ -563,6 +563,7 @@ def test_the_conversation_endpoint_repins_and_persists(home, tmp_path):
             assert mgr.get("s1").sdef.conversation_id == "new-id"
             from claude_launcher.daemon import db
 
+            mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
             entries = db.open_default().load_all()
             assert entries[0]["def"]["conversation_id"] == "new-id"
         finally:

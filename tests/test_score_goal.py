@@ -234,6 +234,7 @@ def test_keys_carry_one_feedback_point_when_the_send_lands(home, tmp_path):
             assert mgr.get("plain").sdef.user_reward == 0
 
             # The counts persist with the session definition.
+            mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
             saved = next(
                 row["def"] for row in mgr._store.load_all()
                 if row["def"]["name"] == "rated"

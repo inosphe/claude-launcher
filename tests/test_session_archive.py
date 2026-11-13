@@ -224,6 +224,7 @@ def test_stop_and_archive_ends_a_running_session_in_the_same_call(
     assert archived.archived_at
     assert archived is live
 
+    mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
     saved = {row["def"]["name"]: row for row in db.open_default().load_all()}
     assert saved["busy"]["archived_at"] == live.archived_at
     assert saved["busy"]["was_running"] is False

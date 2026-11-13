@@ -2413,6 +2413,7 @@ def test_issue_text_files_the_spec_and_sends_the_session_to_read_it(
             # must retain the issue id and opening task without duplicating
             # the specification outside the board.
             mgr.persist()
+            mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
             saved = json.dumps(db.open_default().load_all())
             assert "Rail must answer the board" not in saved
             assert "every row, one call" not in saved

@@ -1035,6 +1035,7 @@ def test_a_sweep_pass_writes_the_registry_once(home, tmp_path, monkeypatch):
             await asyncio.sleep(0.05)
         await asyncio.sleep(0.3)
         assert writes == [1]
+        mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
         entries = {e["def"]["name"]: e for e in db.open_default().load_all()}
         for name in names:
             assert entries[name]["held_at"]
