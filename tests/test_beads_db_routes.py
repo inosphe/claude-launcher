@@ -582,3 +582,162 @@ def test_a_root_with_no_database_yet_gets_a_row_and_init_makes_the_file(
             await client.close()
 
     _run(run)
+
+
+# --------------------------------------------------------------------------- #
+# the remote declaration and the one read model (claunch-6hhbz.2)
+# --------------------------------------------------------------------------- #
+def test_declaring_a_host_the_daemon_cannot_ask_still_stores(tmp_path, ws, repo):
+    """``reachable: False`` → store, and say it is not confirmed.
+
+    A host that is down for a minute must not make the setting unwritable;
+    the row's chip is what reports it until the host answers. The daemon has
+    no transport here, so the probe answers ``no_link``.
+    """
+    board = _board(FakeBr(), repo)
+
+    async def run():
+        client = await _serve(tmp_path, board)
+        try:
+            resp = await client.put(
+                "/api/beads/settings/alpha",
+                json={"remote": "wsl-host"}, headers=BEARER,
+            )
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert beads_db.remote_host("alpha") == "wsl-host"
+            assert doc["board"]["transport"] == "remote"
+            assert doc["board"]["host"] == "wsl-host"
+            # Not confirmed: the host could not be asked.
+            assert doc["remote_verified"] is False
+        finally:
+            await client.close()
+
+    _run(run)
+
+
+def test_declaring_a_host_that_answers_and_lacks_the_board_refuses(tmp_path, ws, repo):
+    """``reachable: True`` and the host does not serve it → 400, nothing stored.
+
+    This is the case the three-state contract exists for: stored, the setting
+    would look right and refuse every call forever. The refusal names what
+    the host DOES serve, so the typo is visible.
+    """
+    board = _board(FakeBr(), repo)
+
+    async def run():
+        client = await _serve(tmp_path, board)
+        original = api_mod._beads_probe_machine
+
+        async def probe(request, machine):
+            return {"reachable": True, "reason": "", "boards": ["other"],
+                    "served": ["other"], "serves": {"other": True}, "detail": ""}
+
+        api_mod._beads_probe_machine = probe
+        try:
+            resp = await client.put(
+                "/api/beads/settings/alpha",
+                json={"remote": "wsl-host"}, headers=BEARER,
+            )
+            doc = await resp.json()
+            assert resp.status == 400, doc
+            assert "other" in doc["error"]
+            assert beads_db.remote_host("alpha") is None
+        finally:
+            api_mod._beads_probe_machine = original
+            await client.close()
+
+    _run(run)
+
+
+def test_a_board_that_is_not_ready_on_the_host_is_still_declarable(tmp_path, ws, repo):
+    """``served`` decides, not ``boards``.
+
+    A board the host has a route for but cannot answer for right now is a
+    bd outage, not a wrong name. Refusing on readiness would read the outage
+    as a typo.
+    """
+    board = _board(FakeBr(), repo)
+
+    async def run():
+        client = await _serve(tmp_path, board)
+        original = api_mod._beads_probe_machine
+
+        async def probe(request, machine):
+            return {"reachable": True, "reason": "", "boards": [],
+                    "served": ["alpha"], "serves": {"alpha": False}, "detail": ""}
+
+        api_mod._beads_probe_machine = probe
+        try:
+            resp = await client.put(
+                "/api/beads/settings/alpha",
+                json={"remote": "wsl-host"}, headers=BEARER,
+            )
+            assert resp.status == 200, await resp.json()
+            assert beads_db.remote_host("alpha") == "wsl-host"
+        finally:
+            api_mod._beads_probe_machine = original
+            await client.close()
+
+    _run(run)
+
+
+def test_clearing_the_host_makes_the_board_local_again(tmp_path, ws, repo):
+    board = _board(FakeBr(), repo)
+    beads_db.set_remote("alpha", "wsl-host")
+
+    async def run():
+        client = await _serve(tmp_path, board)
+        try:
+            resp = await client.put(
+                "/api/beads/settings/alpha", json={"remote": None},
+                headers=BEARER,
+            )
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert beads_db.remote_host("alpha") is None
+            assert doc["board"]["transport"] == "local"
+        finally:
+            await client.close()
+
+    _run(run)
+
+
+def test_the_connection_view_joins_boards_serve_and_gates(tmp_path, ws, repo):
+    """One answer for the tab: every board's transport, bd serve, and gates.
+
+    The tab must not have to join /api/beads/settings with /api/relays — a
+    join in the view is how two screens come to disagree. ``relays`` carries
+    the gates, and a board with a host appears even when it has no local
+    override.
+    """
+    from claude_launcher import store
+
+    board = _board(FakeBr(), repo)
+    store.add_relay("relay1", url="wss://relay.example/", name="host")
+    store.set_allow_boards("relay1", [beads_db.DEFAULT_BOARD])
+    beads_db.set_remote("stray", "wsl-host")
+
+    async def run():
+        client = await _serve(tmp_path, board)
+        try:
+            resp = await client.get("/api/beads/connection", headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            rows = {r["board"]: r for r in doc["boards"]}
+            # A remote board nobody registered locally is still a row.
+            assert rows["stray"]["transport"] == "remote"
+            assert rows["stray"]["host"] == "wsl-host"
+            # The registered workspace is local.
+            assert rows["alpha"]["transport"] == "local"
+            # bd serve is reported, and the token's VALUE never is.
+            assert "addr" in doc["serve"]
+            assert "token" not in doc["serve"]
+            # The gates ride along: one row per configured relay.
+            gates = {r["id"]: r for r in doc["relays"]}
+            assert gates["relay1"]["allow_boards"] == [beads_db.DEFAULT_BOARD]
+            assert gates["relay1"]["editable"] is True
+        finally:
+            await client.close()
+
+    _run(run)

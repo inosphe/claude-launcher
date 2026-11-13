@@ -25,7 +25,7 @@ from threading import Thread
 
 import pytest
 
-from claude_launcher import beads_db, cli_beads
+from claude_launcher import beads_db, cli_beads, store, workspaces
 from claude_launcher.daemon import beads as beads_mod
 from claude_launcher.daemon import beads_relay, mesh as mesh_mod
 
@@ -149,6 +149,11 @@ def bd(monkeypatch, tmp_path):
         beads_db, "all_configured",
         lambda doc=None: {"shelter-zero": str(dbdir / "beads.db")},
     )
+    # The gate (claunch-6hhbz.2): a board goes out only when a relay row names
+    # it. These tests measure the ROUTE, so the fixture opts the board in;
+    # ``test_allow_boards_*`` below measure the gate itself.
+    store.add_relay("relay1", url="wss://relay.example/", name="host")
+    store.set_allow_boards("relay1", ["shelter-zero"])
     with FakeBDServe() as serve:
         monkeypatch.setenv(beads_relay.ADDR_ENV, serve.addr)
         monkeypatch.setenv(beads_relay.TOKEN_ENV, str(token))
@@ -314,6 +319,278 @@ def test_board_scope_does_not_depend_on_mesh_membership(bd):
 
 
 # --------------------------------------------------------------------------- #
+# the gate (claunch-6hhbz.2 steps 1+2, one commit)
+#
+# These MUST be in the same commit as the routes() widening above. Step 2
+# alone puts every workspace board on every connected machine: before it,
+# ``route_for`` answered only for boards with a ``beads.boards`` override, so
+# the narrowness was an accident of the registry. The gate is what makes the
+# widening safe, and deleting it here is exactly what these tests catch.
+# --------------------------------------------------------------------------- #
+def test_a_relay_with_no_allow_boards_hands_out_nothing(bd):
+    """Step 1's default, measured on step 2's widening.
+
+    ``shelter-zero`` IS this host's board (the fixture registers it) and its
+    route resolves — so the refusal can only come from the gate.
+    """
+    store.set_allow_boards("relay1", [])
+    assert store.allow_boards("relay1") == []
+    with pytest.raises(beads_relay.BoardRouteNotAllowed) as caught:
+        beads_relay.route_for("shelter-zero")
+    assert caught.value.reason == "refused"
+    assert beads_relay.routes() == []
+
+
+def test_only_the_allowed_boards_are_handed_out(tmp_path, monkeypatch):
+    """Step 2's second half: the widening reaches the boards the gate names.
+
+    A workspace with NO ``beads.boards`` override is the case that used to be
+    a 400 — its board lives at the default path, which ``configured()`` does
+    not know. With the gate open it must resolve, and only it.
+    """
+    root = tmp_path / "plain"
+    root.mkdir()
+    (root / ".beads").mkdir()
+    (root / ".beads" / "beads.db").write_bytes(b"")
+    ws = workspaces.Workspace(name="plain", path=str(root))
+    monkeypatch.setattr(workspaces, "list_all", lambda doc=None: [ws])
+    monkeypatch.setattr(beads_db, "configured", lambda n, doc=None: None)
+    monkeypatch.setattr(beads_db, "all_configured", lambda doc=None: {})
+
+    store.add_relay("relay1", url="wss://relay.example/", name="host")
+    store.set_allow_boards("relay1", ["plain"])
+
+    route = beads_relay.route_for("plain")
+    assert route.board == "plain"
+    assert route.db == str(root / ".beads" / "beads.db")
+    assert [r.board for r in beads_relay.routes()] == ["plain"]
+
+    # The same route under a DIFFERENT relay row that does not name it.
+    with pytest.raises(beads_relay.BoardRouteNotAllowed):
+        beads_relay.route_for("plain", relay="relay2")
+
+
+def test_a_per_call_relay_is_its_own_gate():
+    """``route_for`` takes the relay, and the argument is honoured.
+
+    The inbound route passes ``None`` (a relay bridge carries no uplink
+    identity — see ``beads_relay.route_for``'s docstring), so ``None`` is the
+    UNION of the rows. Naming a row narrows it to that row, which is what a
+    caller that does learn its relay will pass.
+    """
+    store.add_relay("relay1", url="wss://relay.example/", name="a")
+    store.add_relay("relay2", url="wss://relay.example/", name="b")
+    store.set_allow_boards("relay1", ["one"])
+    store.set_allow_boards("relay2", ["two"])
+
+    assert store.allow_boards("relay1") == ["one"]
+    assert store.allow_boards("relay2") == ["two"]
+    # ``None`` was already covered by the two tests above; the union answer is
+    # what keeps the inbound route from silently reading as "everything".
+    assert sorted(store.allowed_boards()) == ["one", "two"]
+
+
+def test_turning_a_board_off_on_one_relay_does_not_close_it(bd):
+    """The union's limit, PINNED rather than left to be discovered.
+
+    The tab's copy used to promise per-row enforcement ("allowed to serve the
+    boards ticked beside it"), which the inbound route cannot deliver: an
+    arrived call carries no uplink identity, so the gate is the union across
+    rows (claunch-6hhbz.2 review ①). This test measures that ``relay=None``
+    still admits a board that ONE row ticks and ANOTHER does not — so the day
+    per-row enforcement lands, this goes red and the copy is revisited with
+    it.
+
+    To stop a board leaving entirely, every row must drop it; the second half
+    measures that too, so the copy's advice is not a guess.
+    """
+    # The ``bd`` fixture already opened ``relay1`` for this board; start from
+    # every row closed so the union is exactly the two rows this test owns.
+    store.set_allow_boards("relay1", [])
+    store.add_relay("relayA", url="wss://a.example/", name="a")
+    store.add_relay("relayB", url="wss://b.example/", name="b")
+    store.set_allow_boards("relayA", ["shelter-zero"])
+    store.set_allow_boards("relayB", [])
+
+    # A ticks it, B does not. The inbound gate (relay=None) still admits it,
+    # and naming B refuses it — that difference IS the documented limit.
+    assert beads_relay.route_for("shelter-zero").board == "shelter-zero"
+    with pytest.raises(beads_relay.BoardRouteNotAllowed):
+        beads_relay.route_for("shelter-zero", relay="relayB")
+
+    # Unticking it on every row closes it.
+    store.set_allow_boards("relayA", [])
+    with pytest.raises(beads_relay.BoardRouteNotAllowed):
+        beads_relay.route_for("shelter-zero")
+
+
+def test_allow_boards_narrows_to_strings_and_keeps_the_other_keys():
+    """The narrowing rule, and the one-key write.
+
+    ``beads.remote`` already drops a non-string rather than stringifying it
+    (``beads_db._remote_section``); a Number here would become a board named
+    ``"5"`` and a caller would be refused for a name nobody meant. And the
+    write must not round-trip the row: a screen that never showed ``token``
+    would drop it.
+    """
+    store.add_relay("relay1", url="wss://relay.example/", name="host",
+                    token="secret", verify_tls=False)
+    store.set_allow_boards("relay1", ["ok", 5, " ok ", None, "two"])
+    rows = store.relays_config()
+    assert rows[0]["allow_boards"] == ["ok", "two"]
+    assert rows[0]["token"] == "secret"
+    assert rows[0]["verify_tls"] is False
+
+    # An empty list REMOVES the key rather than storing []: the two mean the
+    # same thing, and a config that never used this feature does not grow a
+    # line for it.
+    store.set_allow_boards("relay1", [])
+    assert "allow_boards" not in store.relays_config()[0]
+
+
+def test_allow_boards_on_a_relay_that_is_not_configured_is_refused():
+    """A save that would be silently inert is refused instead.
+
+    "The gate is set" is what the caller reads a successful save as, so
+    accepting the write onto a row that does not exist would be a lie the
+    operator only finds out about when a board keeps refusing.
+    """
+    with pytest.raises(ValueError):
+        store.set_allow_boards("no-such-relay", ["one"])
+    assert store.allow_boards("no-such-relay") == []
+
+
+def test_an_allow_list_does_not_migrate_a_legacy_relay_block():
+    """D5: the storage shape is untouched, so a one-key write stays one key.
+
+    A file on the legacy ``daemon.relay`` block must not be rewritten into
+    ``daemon.relays: [...]`` by a gate toggle — that is a storage migration
+    the operator asked for neither explicitly nor implicitly.
+    """
+    store.save({"daemon": {"relay": {"url": "wss://relay.example/",
+                                     "name": "solo", "token": "t"}}})
+    store.set_allow_boards("relay1", ["one"])
+    doc = store.load()
+    assert "relay" in doc["daemon"]
+    assert "relays" not in doc["daemon"]
+    assert doc["daemon"]["relay"]["allow_boards"] == ["one"]
+    assert store.allow_boards("relay1") == ["one"]
+
+
+def test_removing_a_workspace_drops_its_board_settings():
+    """Defect 3 of the issue: the third cleanup site is the dangerous one.
+
+    ``workspaces.remove`` used to drop the registry entry only, so
+    re-registering the same name later resurrected the old override AND the
+    old remote declaration — and, worst, put the board back on the wire
+    without anyone re-deciding it.
+    """
+    store.add_relay("relay1", url="wss://relay.example/", name="host")
+    store.set_allow_boards("relay1", ["gone", "stays"])
+    beads_db.set_db("gone", str(Path("/tmp/gone.db")))
+    beads_db.set_remote("gone", "some-machine")
+    beads_db.set_db("stays", str(Path("/tmp/stays.db")))
+
+    store.drop_board_settings("gone")
+
+    assert store.allow_boards("relay1") == ["stays"]
+    assert beads_db.configured("gone") is None
+    assert beads_db.remote_host("gone") is None
+    assert beads_db.configured("stays") is not None
+
+
+# --------------------------------------------------------------------------- #
+# the one-time `claunch-default` backfill (step 4, D6=A)
+# --------------------------------------------------------------------------- #
+def test_the_backfill_enables_the_default_board_once():
+    """The board that was already going out keeps going out — and only once.
+
+    Before the gate, ``routes()`` served ``beads.boards`` overrides, so the
+    board actually leaving this daemon was ``claunch-default``. Turning the
+    gate off without this would cut the one live route; running this twice
+    would undo an operator who switched it off afterwards.
+    """
+    store.add_relay("relay1", url="wss://relay.example/", name="host")
+    assert store.allow_boards("relay1") == []
+
+    first = store.migrate_default_board_allow()
+    assert first["ran"] is True
+    assert first["enabled"] == ["relay1"]
+    assert first["skipped"] == []
+    assert store.allow_boards("relay1") == [beads_db.DEFAULT_BOARD]
+
+    # The operator turns it back off...
+    store.set_allow_boards("relay1", [])
+    # ...and a restart must NOT turn it on again.
+    second = store.migrate_default_board_allow()
+    assert second["ran"] is False
+    assert store.allow_boards("relay1") == []
+    # The marker is a non-empty value in the file, NOT the empty/none default:
+    # a YAML ``null`` reads back as None and a bare equality check would
+    # disagree with it, re-running the pass.
+    assert str(store.daemon_config().get("beads_allow_migrated") or "").strip()
+
+
+def test_the_backfill_records_a_relay_with_no_row(monkeypatch):
+    """D6=A's whole obligation: skip it, and SAY so.
+
+    An environment-only uplink has no config row, so there is nowhere to put
+    ``allow_boards``. Widening the storage for that shape was refused (D6),
+    which leaves exactly one duty — the operator must be able to find out
+    which relay is out of the feature. The result carries
+    ``skipped: [{relay, reason: "no_row"}]``.
+    """
+    store.add_relay("relay1", url="wss://relay.example/", name="host")
+    # An environment-declared uplink is one ``relays_config`` reports and the
+    # FILE has no row for. Standing one up here would need a live pool, so
+    # the read is widened to two — the same mismatch the environment case
+    # produces.
+    real = store.relays_config
+
+    def both(doc=None):
+        return real(doc) + [{
+            "id": "from-env", "url": "wss://env.example/", "name": "env",
+            "allow_boards": [],
+        }]
+
+    monkeypatch.setattr(store, "relays_config", both)
+    result = store.migrate_default_board_allow()
+
+    assert result["ran"] is True
+    assert result["enabled"] == ["relay1"]
+    assert result["skipped"] == [{"relay": "from-env", "reason": "no_row"}]
+    # And nothing was written for the row that does not exist.
+    assert store.allow_boards("from-env") == []
+
+
+# --------------------------------------------------------------------------- #
+# the listing carries remote boards (the surface that saw only half the fleet)
+# --------------------------------------------------------------------------- #
+def test_the_listing_carries_a_remote_board_and_its_host():
+    """A board the fleet draws and the settings page did not.
+
+    ``stray`` is neither ``claunch-default`` nor a registered workspace, so
+    before this the only surface that knew about it was
+    ``Board._group_by_root`` — which reads ``beads.remote`` directly. A gate
+    an operator cannot see a board on is a gate they cannot turn on for it.
+    """
+    beads_db.set_remote("stray", "wsl-host")
+    # A fallback root makes the DEFAULT board row exist at all (it is derived
+    # from one while the setting is unpinned).
+    rows = {row["board"]: row for row in beads_db.listing(Path("/tmp/root"))}
+    assert "stray" in rows
+    assert rows["stray"]["transport"] == "remote"
+    assert rows["stray"]["host"] == "wsl-host"
+    # A local board carries the other value, and the field is on every row so
+    # the card has one shape to render.
+    default_row = rows[beads_db.DEFAULT_BOARD]
+    assert default_row["transport"] == "local"
+    assert default_row["host"] == ""
+
+
+
+
+# --------------------------------------------------------------------------- #
 # contract (가) link token + membership, the /peer/ops/file precedent
 # --------------------------------------------------------------------------- #
 class _FakeMesh:
@@ -395,6 +672,170 @@ def test_the_right_token_admits_the_call(bd):
     import asyncio
     assert asyncio.run(accept()) == {"has_more": False, "items": []}
     assert bd.seen, "the admitted call never reached bd"
+
+
+def test_the_route_answers_400_and_the_refused_wire_reason(bd, tmp_path):
+    """The STATUS this route actually sends, read off the wire.
+
+    Every other test in this file calls ``peer_beads_accept`` directly and so
+    can only see the exception; none could see the HTTP status, and that gap
+    is what let the handler's docstring claim 403 while the route answers
+    400 (peer review of claunch-6hhbz.2). The translation that decides it is
+    two hops away from here — ``peer_beads_accept`` raises ``MeshError`` and
+    ``api.error_middleware``'s central arm maps that family to 400 — so a
+    test at the exception level cannot reach it by construction.
+
+    Both refusals are measured side by side, because the point is that the
+    status does NOT separate them: an unknown board and a board the gate
+    turns off both answer 400. What separates them on the caller's side is
+    the wire reason, and only the gate's refusal carries one — the unknown
+    board's arm predates this work and reports plain prose
+    (``mesh.peer_beads_accept``'s ``BoardRouteUnknown`` arm, unchanged here).
+    """
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon import api as api_mod
+    from claude_launcher.daemon.manager import SessionManager
+
+    store.set_allow_boards("relay1", [])
+    mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
+                                               "token_out": "out"}})
+
+    async def run():
+        manager = SessionManager(
+            idle_threshold=0.5, scrollback=100, restore_default=False
+        )
+        app = api_mod.build_app(
+            manager, "secret", started_at=0.0, mesh=_manager(mesh),
+            beads=beads_mod.Board(
+                None, root_for=lambda cwd: tmp_path if cwd else None,
+                backend=_LocalStub(),
+            ),
+            beads_board_root=Path("/nonexistent-root"),
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            body = {"mesh": "gds6", "machine": "yusanghyun-D09",
+                    "token": "right", "op": "ready", "payload": {"limit": 1}}
+            refused = await client.post("/peer/beads/shelter-zero", json=body)
+            assert refused.status == 400, (
+                "the gate's refusal is a 400 on the wire; the docstring said "
+                f"403 and the route said {refused.status}"
+            )
+            text = (await refused.json())["error"]
+            assert beads_relay.WIRE_PREFIX + "refused" + beads_relay.WIRE_SUFFIX in text
+
+            unknown = await client.post("/peer/beads/no-such-board", json=body)
+            assert unknown.status == 400, unknown.status
+            # Same status, and the gate's case is the one that carries the
+            # machine-readable reason. Both being 400 is exactly why the
+            # status cannot be the contract.
+            assert beads_relay.reason_of(text) == "refused"
+            other = (await unknown.json())["error"]
+            assert "no board named 'no-such-board'" in other
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    asyncio_run(run())
+
+
+# --------------------------------------------------------------------------- #
+# the read-only probe (step 3)
+# --------------------------------------------------------------------------- #
+def test_the_probe_lists_the_boards_the_gate_names(bd):
+    """The host answers "what would I hand out" without a board in the path.
+
+    ``ready`` is a REAL round trip, not ``available()``: that one only says a
+    link is wired, and the whole point of asking before declaring a board
+    remote is the layer that failed. The fixture's fake bd answers ready.
+    """
+    import asyncio
+
+    mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
+                                               "token_out": "out"}})
+    manager = _manager(mesh)
+    answer = asyncio.run(
+        manager.peer_beads_probe("gds6", "yusanghyun-D09", "right")
+    )
+    assert answer["relay"] == "beads"
+    assert [r["board"] for r in answer["boards"]] == ["shelter-zero"]
+    assert answer["boards"][0]["ready"] is True
+    assert bd.seen, "the probe never reached bd — 'ready' was not measured"
+
+
+def test_the_probe_does_not_report_a_board_the_gate_refuses(bd):
+    """A board the host would refuse is not advertised as available."""
+    import asyncio
+
+    store.set_allow_boards("relay1", [])
+    mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
+                                               "token_out": "out"}})
+    manager = _manager(mesh)
+    answer = asyncio.run(
+        manager.peer_beads_probe("gds6", "yusanghyun-D09", "right")
+    )
+    assert answer["boards"] == []
+    assert bd.seen == [], "a refused board still reached bd"
+
+
+def test_the_probe_carries_the_reason_a_board_is_not_ready(bd, monkeypatch):
+    """A failure is the ``beads_relay.REASONS`` word, not a bare False."""
+    import asyncio
+
+    def refuse(*a, **k):
+        raise beads_relay.RelayError("not_ready", "bd serve answered 503")
+
+    monkeypatch.setattr(beads_relay, "call", refuse)
+    mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
+                                               "token_out": "out"}})
+    manager = _manager(mesh)
+    answer = asyncio.run(
+        manager.peer_beads_probe("gds6", "yusanghyun-D09", "right")
+    )
+    assert answer["boards"][0]["ready"] is False
+    assert answer["boards"][0]["reason"] == "not_ready"
+
+
+def test_the_outbound_probe_tells_could_not_ask_from_refused():
+    """``reachable`` is the setter's whole decision.
+
+    ``reachable: False`` means "a save must go through anyway" (a host that
+    is down for a minute is not a reason to make a setting unwritable), and
+    ``reachable: True`` with the board missing is what refuses one. Folding
+    the two would either refuse every save during an outage or store a
+    declaration that refuses forever.
+    """
+    import asyncio
+
+    class Manager(mesh_mod.MeshManager):
+        pass
+
+    manager = mesh_mod.MeshManager.__new__(mesh_mod.MeshManager)
+    manager.peer_transport = None
+
+    async def side(*a, **k):
+        raise mesh_mod.MeshError("no mesh named 'gds6'")
+
+    manager.peer_http_json = side
+    answer = asyncio.run(manager.probe_remote_boards("wsl-host"))
+    assert answer["reachable"] is False
+    assert answer["reason"] == "no_link"
+    assert answer["boards"] == []
+
+    async def good(*a, **k):
+        return {"relay": "beads", "boards": [
+            {"board": "one", "ready": True, "reason": ""},
+            {"board": "two", "ready": False, "reason": "not_ready"},
+        ]}
+
+    manager.peer_http_json = good
+    answer = asyncio.run(manager.probe_remote_boards("wsl-host"))
+    assert answer["reachable"] is True
+    assert answer["boards"] == ["one"]          # ready right now
+    assert answer["served"] == ["one", "two"]    # has a route, ready or not
+    assert answer["serves"] == {"one": True, "two": False}
 
 
 # --------------------------------------------------------------------------- #

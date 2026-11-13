@@ -834,6 +834,11 @@ def build_app(
         ]))
     except Exception:  # an unwritable config must not stop the daemon
         log.exception("beads: could not pin the %s board", beads_db.DEFAULT_BOARD)
+    # The one-time `claunch-default` allow_boards backfill (claunch-6hhbz.2,
+    # D6=A) used to run here. It is in `daemon/__main__.py`'s startup now:
+    # `build_app` is called by every test, and a migration that writes the
+    # operator's config must not fire from a test harness. See
+    # `store.migrate_default_board_allow` and `_migrate_beads_allow` there.
     # Pending merge/handoff requests (daemon/handoff.py): one per daemon, and
     # runtime-only like the board's wind-downs. An exit of any kind makes a
     # pending request on that session moot, so it rides the same hook.
@@ -1357,6 +1362,11 @@ def build_app(
     r.add_post("/api/mesh/{mesh}/leases", h_mesh_lease)
     r.add_get("/api/relays", h_relay_settings)
     r.add_post("/api/relays", h_relay_save)
+    # The boards one relay may be handed (claunch-6hhbz.2). Its own route,
+    # not a field of POST /api/relays: that one takes the whole row, and the
+    # Settings screen's gate is a checkbox list that shows none of the row's
+    # other fields — a full-row save from it would blank them.
+    r.add_put("/api/relays/{relay}/allow-boards", h_relay_allow_boards)
     r.add_get("/api/relay/peers", h_relay_peers)
     r.add_get("/api/relay/peers/{machine}/sessions", h_relay_peer_sessions)
     # Repository sync across machines (reposync, claunch-dh73y): what a peer's
@@ -1452,6 +1462,11 @@ def build_app(
     # authenticated like /peer/ops/*, NOT like /peer/sessions below -- the
     # relay holds bd serve's own bearer token, so this check is the only
     # gate in front of it. An unregistered board name is a 400.
+    # The bare form (claunch-6hhbz.2 step 3) is the READ-ONLY PROBE: it
+    # answers which boards this host will hand out, so an operator can ask
+    # before pointing a board here. Registered BEFORE the {board} pattern,
+    # which would otherwise read "probe" as a board name.
+    r.add_post("/peer/beads", h_peer_beads_probe)
     r.add_post("/peer/beads/{board}", h_peer_beads)
     # Same trust as /peer/sessions (any backend on a relay this daemon is
     # registered with): workspace names, remote address KEYS (never URLs, so
@@ -1669,6 +1684,15 @@ def build_app(
     r.add_get("/api/beads/settings", h_beads_settings)
     r.add_put("/api/beads/settings/{board}", h_beads_settings_set)
     r.add_post("/api/beads/settings/{board}/init", h_beads_settings_init)
+    # The Settings ▸ Beads tab's one read model (claunch-6hhbz.2 step A): a
+    # board per row with its transport, host, the bd serve settings this
+    # daemon runs under, and the relay gates. Assembled so the tab draws from
+    # ONE answer instead of joining /api/beads/settings and /api/relays in
+    # JavaScript — a join in the view is how two screens come to disagree.
+    r.add_get("/api/beads/connection", h_beads_connection)
+    # "Check connection": a read-only probe of one machine, asked from the
+    # tab. The daemon holds the link; the browser does not.
+    r.add_post("/api/beads/connection/probe", h_beads_connection_probe)
     # Before the {id} route, which would otherwise swallow it: aiohttp matches
     # in registration order and "candidates" is a perfectly good issue id as
     # far as that pattern is concerned.
@@ -9938,6 +9962,30 @@ async def h_relay_save(request: web.Request) -> web.Response:
     return json_response(result)
 
 
+async def h_relay_allow_boards(request: web.Request) -> web.Response:
+    """Set the boards ONE relay may hand out (claunch-6hhbz.2).
+
+    Body: ``{"boards": ["<board>", ...]}``. ``[]`` turns the relay off as a
+    board host — the key's absent state and an empty list mean the same thing,
+    so the empty form removes the key rather than storing ``[]``.
+
+    The key is off by default, and this route is the only way to set it: it
+    touches nothing else on the row, so a relay's token and url cannot be lost
+    by a screen that never showed them.
+    """
+    service = request.app.get("relay_settings")
+    if service is None:
+        return json_error(503, "Relay settings are not available yet")
+    body = await _json_body(request)
+    try:
+        result = await service.save_allow_boards(
+            request.match_info["relay"], body.get("boards"),
+        )
+    except ValueError as exc:
+        return json_error(400, str(exc))
+    return json_response(result)
+
+
 async def h_relay_peers(request: web.Request) -> web.Response:
     mm = _mesh_mgr(request)
     if mm.peer_lister is None:
@@ -11692,6 +11740,28 @@ async def h_mesh_lease(request: web.Request) -> web.Response:
     result = await _mesh_mgr(request).lease(
         request.match_info["mesh"], actor, op, key,
         ttl=body.get("ttl"), note=str(body.get("note") or ""),
+    )
+    return json_response(result)
+
+
+async def h_peer_beads_probe(request: web.Request) -> web.Response:
+    """Which boards this host will hand out, READ-ONLY (claunch-6hhbz.2).
+
+    The bare form of ``/peer/beads`` — no board in the path. Answers
+    ``{relay: "beads", boards: [{board, ready, reason}]}`` for every board the
+    ``allow_boards`` gate names, with a real ``ready`` round trip behind each
+    ``ready`` flag. Nothing is written and nothing that is not already gated
+    in is revealed.
+
+    A separate handler from :func:`h_peer_beads` rather than a branch inside
+    it: the existing route is the actual CALL path and its behaviour is not
+    changed by this one (the issue's step 3 says exactly that).
+    """
+    body = await _json_body(request)
+    result = await _mesh_mgr(request).peer_beads_probe(
+        str(body.get("mesh") or ""),
+        str(body.get("machine") or ""),
+        str(body.get("token") or ""),
     )
     return json_response(result)
 
@@ -18962,6 +19032,235 @@ async def h_beads_boards(request: web.Request) -> web.Response:
     })
 
 
+async def h_beads_connection(request: web.Request) -> web.Response:
+    """One row per board: where it lives, whose it is, and who may take it.
+
+    The Settings ▸ Beads tab's read model (claunch-6hhbz.2). ``/api/beads/
+    settings`` answers the DATABASE side and ``/api/relays`` the relay side;
+    this answer is the join, done here rather than in the browser so the tab
+    cannot disagree with either source.
+
+    Every row carries the listing's own keys plus:
+
+    ``transport`` / ``host``
+        ``"local"`` or ``"remote"`` and the machine for a remote board.
+    ``host_known`` / ``host_duplicate``
+        Whether the machine is a relay the daemon can reach, and whether more
+        than one relay carries it — a name on two relays is refused by
+        ``peer_http_json``, and that refusal is otherwise invisible until a
+        board call fails.
+    ``error``
+        The ``beads_relay.REASONS`` word for a remote board that is not
+        currently answerable, if one is known. ``None`` when this daemon has
+        not learned one (it never probes here: a probe per row on a page
+        that polls would be a network call every two seconds).
+
+    ``serve`` and ``relays`` carry the host side: the two environment
+    variables ``bd serve`` is configured by (D3 keeps them there — this
+    reports them, it does not offer to edit them, and it never echoes the
+    token's value), and the gates that decide what leaves this machine.
+    """
+    rows = await asyncio.to_thread(
+        beads_db.listing, request.app["beads_board_root"]
+    )
+    board = request.app["beads"]
+    await asyncio.gather(*(_beads_fill_row(board, r) for r in rows))
+
+    mm = _mesh_mgr(request)
+    known_hosts = await _beads_known_hosts(mm)
+    duplicates = await _beads_duplicate_hosts(mm)
+
+    for row in rows:
+        host = row.get("host") or ""
+        row["host_known"] = bool(host) and host in known_hosts
+        row["host_duplicate"] = bool(host) and host in duplicates
+        # The last failure's layer, when one has been learned. This does NOT
+        # probe: a chip that made a network call on every board-list poll
+        # would be a round trip every two seconds per tab.
+        row["error"] = (
+            _beads_remote_reason(board, row["board"]) if host else None
+        )
+
+    serve = {
+        # D3: these stay environment variables. The screen SHOWS them.
+        "addr": beads_relay_serve_addr(),
+        "addr_set": bool((os.environ.get("CLAUNCH_BEADS_SERVE_ADDR") or "").strip()),
+        "token_set": bool(
+            (os.environ.get("CLAUNCH_BEADS_SERVE_TOKEN_FILE") or "").strip()
+        ),
+        # A value the daemon would actually dial, or the default's own words —
+        # ``serve_addr`` raises on a malformed value, and a screen must show
+        # the breakage rather than a 500.
+        "ready": None,
+        "default_addr": "127.0.0.1:47305",
+    }
+    try:
+        serve["ready"] = bool(beads_relay_ready())
+    except Exception:      # noqa: BLE001 -- Unsupported on the whole hop
+        serve["ready"] = False
+
+    return json_response({
+        "boards": rows,
+        "default_board": beads_db.DEFAULT_BOARD,
+        "available": board.available(),
+        "serve": serve,
+        "relays": _beads_gate_rows(request.app),
+    })
+
+
+async def h_beads_connection_probe(request: web.Request) -> web.Response:
+    """Read-only "check connection" for one machine (claunch-6hhbz.2 step C).
+
+    Body: ``{"machine": "<relay backend name>"}``. Answers
+    ``{machine, reachable, reason, boards: [{board, ready, reason}]}`` — the
+    daemon asks the peer's ``POST /peer/beads`` probe, which round-trips a
+    ``ready`` per board rather than reporting whether a link is wired
+    (``RemoteBackend.available()`` answers only the latter, and that
+    distinction is the reason this route exists).
+
+    Nothing here writes: the probe on the far side reads, and this route does
+    not touch the settings.
+    """
+    body = await _json_body(request)
+    machine = str(body.get("machine") or "").strip()
+    if not machine:
+        return json_error(400, "'machine' is required")
+    answer = await _beads_probe_machine(request, machine)
+    return json_response({"machine": machine, **answer})
+
+
+def beads_relay_serve_addr() -> str:
+    """The ``bd serve`` address this daemon dials, or the default's words."""
+    from . import beads_relay
+
+    try:
+        host, port = beads_relay.serve_addr()
+    except beads_relay.RelayError:
+        return (os.environ.get(beads_relay.ADDR_ENV) or beads_relay.DEFAULT_ADDR)
+    return f"{host}:{port}"
+
+
+def beads_relay_ready() -> bool:
+    """Whether this host's own ``bd serve`` answers right now.
+
+    Asked ONLY when the tab asks for the connection view, so a loopback HTTP
+    call does not run on the polling board view.
+    """
+    from . import beads_relay
+
+    db = beads_db.configured(beads_db.DEFAULT_BOARD)
+    if not db:
+        return False
+    return beads_relay.BoardRoute(
+        board=beads_db.DEFAULT_BOARD, db=db
+    ).ready()
+
+
+def _beads_gate_rows(app=None) -> list:
+    """Each relay row and the boards it may hand out, for the tab's toggles.
+
+    Assembled from the FILE (``store.relays_config``) rather than the live
+    pool, because the gate is a setting and must be visible on a row whose
+    uplink happens to be down. A row in the file is editable.
+
+    An ENVIRONMENT-ONLY uplink is appended with ``editable: False`` — D6's
+    third duty, and it was unreachable until this read model carried it
+    (claunch-6hhbz.2 review ③). ``store.relays_config`` walks the file and an
+    environment-only uplink has no file row by definition, so the very relay
+    ``store.migrate_default_board_allow`` RECORDS as skipped never appeared
+    here; ``editable`` was the literal ``True`` and the tab's "declared by the
+    environment" branch could never run. The list to merge is the live one
+    (``RelaySettings.state``), which already reports these as
+    ``environment_only``.
+
+    ``reason`` carries the same word the backfill wrote into its own record
+    (``"no_row"``), so the line the operator reads and the line in the log are
+    the same fact said once.
+    """
+    rows = []
+    file_ids = set()
+    for row in store.relays_config():
+        file_ids.add(row["id"])
+        rows.append({
+            "id": row["id"],
+            "name": row.get("name", ""),
+            "url": row.get("url", ""),
+            "allow_boards": list(row.get("allow_boards") or []),
+            "editable": True,
+            "environment_only": False,
+            "reason": "",
+        })
+    service = app.get("relay_settings") if app is not None else None
+    if service is None:
+        return rows
+    try:
+        state = service.state() or {}
+    except Exception:      # noqa: BLE001 -- a read model, not a gate
+        return rows
+    for row in state.get("relays") or []:
+        if not row.get("environment_only"):
+            continue
+        if row.get("id") in file_ids:
+            continue
+        rows.append({
+            "id": row.get("id", ""),
+            "name": row.get("name", ""),
+            "url": row.get("url", ""),
+            # Nowhere to store the key (D6=A): the row reports nothing, and
+            # says why instead of offering a toggle that would refuse a save.
+            "allow_boards": [],
+            "editable": False,
+            "environment_only": True,
+            "reason": "no_row",
+        })
+    return rows
+
+
+async def _beads_known_hosts(mm) -> set:
+    """The relay names this daemon can see, or an empty set when it cannot ask."""
+    lister = getattr(mm, "peer_lister", None)
+    if lister is None:
+        return set()
+    try:
+        return set(await lister())
+    except Exception:      # noqa: BLE001 -- "cannot tell" is a real answer
+        return set()
+
+
+async def _beads_duplicate_hosts(mm) -> set:
+    """Relay names more than one relay carries (``peer_http_json`` refuses them)."""
+    lister = getattr(mm, "peer_lister", None)
+    if lister is None:
+        return set()
+    owner = mesh_mod_duplicate_finder(lister)
+    if owner is None:
+        return set()
+    try:
+        return set(owner.duplicate_peers())
+    except Exception:      # noqa: BLE001
+        return set()
+
+
+def mesh_mod_duplicate_finder(lister):
+    """``mesh._duplicate_finder``, imported where it is used.
+
+    ``mesh`` is a heavy import for this one call, and the two callers (this
+    module and the settings page) are not on a hot path.
+    """
+    from .mesh import _duplicate_finder
+
+    return _duplicate_finder(lister)
+
+
+def _beads_remote_reason(board, name: str):
+    """The layer a remote board's last failure named, or ``None``."""
+    try:
+        reason = board.unavailable_reason_for(name)
+    except Exception:      # noqa: BLE001 -- an older board has no such call
+        return None
+    return reason or None
+
+
 async def h_beads_settings(request: web.Request) -> web.Response:
     """Which database every board is — the Settings page's Beads boards card.
 
@@ -18992,7 +19291,17 @@ async def h_beads_settings(request: web.Request) -> web.Response:
 
 
 async def _beads_fill_row(board, row: dict) -> None:
-    """Add what the card shows beyond the listing: ``issues`` and ``setup``."""
+    """Add what the card shows beyond the listing: ``issues`` and ``setup``.
+
+    A REMOTE row is filled with ``None`` for both: its files are on another
+    machine, so ``setup_state`` would read whatever ``Path("")`` names on
+    THIS one (the daemon's own directory) and report it as the host's. The
+    row already says ``transport: "remote"`` and names the host.
+    """
+    if row.get("transport") == "remote" or not row.get("root"):
+        row["issues"] = None
+        row["setup"] = None
+        return
     row["issues"] = await _beads_issue_count(board, row)
     row["setup"] = await asyncio.to_thread(
         cli_beads.setup_state, _beads_row_ref(row)
@@ -19069,6 +19378,22 @@ async def h_beads_settings_set(request: web.Request) -> web.Response:
 
     404 for a name that is neither ``claunch-default`` nor a registered
     workspace, 400 for a path that cannot be stored.
+
+    ``remote`` (claunch-6hhbz.2 step 4) declares the board hosted by a
+    MACHINE — a relay backend name — and ``null``/``""`` makes it local
+    again. The declaration is VERIFIED AT THE MOMENT IT IS MADE, and the three
+    outcomes are deliberately different:
+
+    * the host answered and does not serve the board → **refused (400)**. Stored,
+      it would look like a working setting and refuse every call forever.
+    * the host could not be reached → **stored**, with ``remote_verified:
+      false``. A host that is down for a minute must not make the setting
+      unwritable, and the row's chip reports it until the host answers.
+    * the host answered and serves it → stored, ``remote_verified: true``.
+
+    A declaration made earlier that the host has since stopped serving is NOT
+    touched here: the row's chip carries the ``beads_relay.REASONS`` value, and
+    that chip is the only durable channel for this fact.
     """
     name = request.match_info["board"]
     if await _beads_board_row(request, name) is None:
@@ -19078,6 +19403,8 @@ async def h_beads_settings_set(request: web.Request) -> web.Response:
             f"plus {beads_db.DEFAULT_BOARD!r}",
         )
     body = await _json_body(request)
+    if "remote" in body:
+        return await _beads_set_remote(request, name, body.get("remote"))
     raw = body.get("db")
     if raw is not None and not isinstance(raw, str):
         return json_error(400, "'db' must be a path to a .db file, or null")
@@ -19094,6 +19421,80 @@ async def h_beads_settings_set(request: web.Request) -> web.Response:
     # different file, so nothing resolved against the old one survives.
     request.app["beads"].forget_paths()
     return json_response({"board": await _beads_board_row(request, name)})
+
+
+async def _beads_set_remote(
+    request: web.Request, name: str, raw
+) -> web.Response:
+    """Store (or clear) one board's remote declaration, verified if possible.
+
+    Split out of :func:`h_beads_settings_set` because the verification step is
+    the part with the three-way outcome, and reading it beside the path branch
+    hides which refusal belongs to which.
+    """
+    if raw is not None and not isinstance(raw, str):
+        return json_error(400, "'remote' must be a machine name, or null")
+    machine = str(raw or "").strip()
+    verified = False
+    if machine:
+        # The DECLARATION is checked against the machine before it is stored.
+        # ``no_link`` / ``unreachable`` are the "could not ask" answers and
+        # store anyway; anything else that is not a served board refuses.
+        #
+        # "Served" is ``served`` (the host has a route), NOT ``boards`` (the
+        # host is ready right now): a board that is temporarily not ready
+        # still has a route, and refusing on that would read a bd outage as
+        # "wrong board name".
+        answer = await _beads_probe_machine(request, machine)
+        if answer["reachable"] and name not in answer.get("served", []):
+            served = answer.get("served", [])
+            return json_error(
+                400,
+                f"{machine!r} does not serve a board named {name!r} — it "
+                f"serves {', '.join(served) or 'nothing'}. Storing this "
+                f"would make every call refuse; open the board on its host "
+                f"first.",
+            )
+        verified = bool(answer["serves"].get(name))
+    try:
+        await asyncio.to_thread(beads_db.set_remote, name, machine)
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+    request.app["beads"].forget_paths()
+    row = await _beads_board_row(request, name)
+    # ``remote_verified`` is the CHIP's first value: False means "stored but
+    # not confirmed", which the row shows as a 미확인 badge rather than as an
+    # error. A later change on the host is not reflected here — the row's
+    # chip re-reads it on every board list.
+    return json_response({"board": row, "remote_verified": verified})
+
+
+async def _beads_probe_machine(request: web.Request, machine: str) -> dict:
+    """What ``machine`` serves right now, in the shape the setter judges.
+
+    ``reachable`` distinguishes "asked and got an answer" from "could not
+    ask": only the first may refuse a save. ``serves`` is the per-board
+    readiness map from ``/peer/beads``'s probe, so a caller can say WHICH
+    layer failed (``beads_relay.REASONS``).
+
+    A daemon with no link to ``machine`` answers ``reachable: False`` with the
+    reason ``no_link`` — the same word the call path uses — rather than a bare
+    exception, because the caller's decision depends only on whether it could
+    ask.
+    """
+    mm = _mesh_mgr(request)
+    probe = getattr(mm, "probe_remote_boards", None)
+    if probe is not None:
+        try:
+            return await probe(machine)
+        except Exception as exc:      # noqa: BLE001 -- "could not ask"
+            return {"reachable": False, "reason": "unreachable",
+                    "boards": [], "serves": {}, "detail": str(exc)}
+    # An older manager (or a test double) has no probe: report "could not ask"
+    # rather than refusing a save on an answer nobody made.
+    return {"reachable": False, "reason": "unreachable", "boards": [],
+            "serves": {}, "detail": "this daemon has no board probe"}
+
 
 
 async def h_beads_settings_init(request: web.Request) -> web.Response:

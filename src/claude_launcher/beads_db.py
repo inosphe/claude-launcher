@@ -523,7 +523,7 @@ def prefix_for(name: str) -> str:
 # --------------------------------------------------------------------------- #
 def listing(fallback_root: Optional[Path] = None) -> List[dict]:
     """Every board the operator can point somewhere: one per registered
-    workspace, plus :data:`DEFAULT_BOARD`.
+    workspace, plus :data:`DEFAULT_BOARD`, plus every REMOTE declaration.
 
     Each row carries the effective database, whether it came from a setting
     or from the default rule, whether the file is there, and the default the
@@ -532,9 +532,20 @@ def listing(fallback_root: Optional[Path] = None) -> List[dict]:
     boards resolving to the same file, which is expected for
     :data:`DEFAULT_BOARD` (it is pinned to a workspace's board) and a mistake
     anywhere else.
+
+    ``transport`` is ``"local"`` or ``"remote"`` and ``host`` names the
+    machine for a remote row (``beads.remote.<board>``). A remote board is a
+    row here even when its name is not a registered workspace: the fleet view
+    already draws it (:func:`daemon.beads.Board._group_by_root`), and a board
+    that shows up on one surface and not on the settings page is the defect
+    this listing exists to close (claunch-6hhbz.2). Its files are on ANOTHER
+    machine, so ``exists``/``path_exists`` are never probed here — they answer
+    ``False`` for a fact this daemon cannot see, and ``host`` is what the view
+    says instead.
     """
     doc = store.load()
     rows: List[dict] = []
+    remote = _remote_section(doc)
     default = default_ref(fallback_root, doc)
     if default is not None:
         rows.append({
@@ -555,11 +566,37 @@ def listing(fallback_root: Optional[Path] = None) -> List[dict]:
             "default_db": str(default_db_for(Path(ws.path))),
             "suggestions": suggestions(Path(ws.path)),
         })
+
+    # Remote declarations with no row of their own. A name that IS a
+    # workspace is already listed above and only needs its transport, which
+    # the loop below fills in.
+    known = {row["board"] for row in rows}
+    for name, machine in sorted(remote.items()):
+        if name in known:
+            continue
+        rows.append({
+            "board": name, "db": "", "root": "", "workspace": name,
+            "configured": False, "exists": False, "kind": "workspace",
+            "path": "", "path_exists": False, "default_db": "",
+            "suggestions": [], "unresolved": True,
+        })
+
+    for row in rows:
+        machine = remote.get(row["board"])
+        row["transport"] = "remote" if machine else "local"
+        row["host"] = machine or ""
+        if machine:
+            # A remote board's configuration belongs to its host; this daemon
+            # neither writes it nor can see its files.
+            row["exists"] = False
+            row["path_exists"] = False
+
     by_db: Dict[str, List[str]] = {}
     for row in rows:
-        by_db.setdefault(os.path.normcase(row["db"]), []).append(row["board"])
+        if row["db"]:
+            by_db.setdefault(os.path.normcase(row["db"]), []).append(row["board"])
     for row in rows:
-        peers = by_db.get(os.path.normcase(row["db"]), [])
+        peers = by_db.get(os.path.normcase(row["db"]), []) if row["db"] else []
         row["shared_with"] = [p for p in peers if p != row["board"]]
     return rows
 

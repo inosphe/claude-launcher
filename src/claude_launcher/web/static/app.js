@@ -34587,6 +34587,13 @@ function openSettings(section) {
     refreshVscode();
     return;
   }
+  if (wsSection === "beads") {
+    // Settings ▸ Beads (claunch-6hhbz.2): ONE screen for the three settings
+    // that used to be scattered — beads.boards, beads.remote and
+    // relays[].allow_boards — plus the bd serve variables it only reads.
+    refreshBeadsConnection();
+    return;
+  }
   if (wsSection === "workspaces") {
     // The registry itself came with openWorkspaces above; these are the two
     // cards keyed by it, and the VS Code buttons on its rows.
@@ -40985,6 +40992,7 @@ function settingsTabs() {
     ["", "General", "#/settings"],
     ["profiles", "Profiles", "#/settings/profiles"],
     ["providers", "Providers", "#/settings/providers"],
+    ["beads", "Beads", "#/settings/beads"],
     ["install", "Install", "#/settings/install"],
     ["vscode", "VS Code", "#/settings/vscode"],
   ]) {
@@ -42220,6 +42228,11 @@ function renderWorkspaces() {
     refocusSettingsField(focused, sel);
     return;
   }
+  if (wsSection === "beads") {
+    beadsConnectionPanel(view);
+    refocusSettingsField(focused, sel);
+    return;
+  }
 
   view.appendChild(keyHelpCard());
   view.appendChild(scoreGoalSettingsCard());
@@ -42619,7 +42632,10 @@ function workspacesPanel(view) {
   view.appendChild(list);
 
   view.appendChild(projectsCard());
-  view.appendChild(beadsBoardsCard());
+  // The board editors live in Settings ▸ Beads now (claunch-6hhbz.2). Two
+  // editors for one setting is how two screens come to answer differently,
+  // so this page keeps a pointer and a count, not a second form.
+  view.appendChild(beadsBoardsPointer());
 }
 
 /* A re-render replaces every input, so the one that had focus gets it back,
@@ -47291,7 +47307,12 @@ async function refreshBeadsBoards() {
     beadsBoardsError = String(err);
   }
   beadsBoardsLoaded = true;
-  if (wsOpen) renderWorkspaces();
+  // A write made from the Beads tab (a path, a host, a gate) must redraw the
+  // tab it was made on, not only the Workspaces pointer. The two read from
+  // different answers, so both are refreshed here — refreshing one and
+  // drawing the other is how a saved change looks like it was dropped.
+  if (wsOpen && wsSection === "beads") await refreshBeadsConnection();
+  else if (wsOpen) renderWorkspaces();
 }
 
 /* The browser's half of the path check. Deliberately the same four refusals
@@ -47567,6 +47588,481 @@ async function beadsBoardInit(b) {
   beadsBoardsNotice = beadsBoardInitNotice(b, doc);
   renderWorkspaces();
 }
+
+/* ------------------------------------------------------------------ */
+/* Settings ▸ Beads (#/settings/beads) — claunch-6hhbz.2               */
+/* ------------------------------------------------------------------ */
+/* One screen for the three places a board's identity lives — the database
+   (beads.boards), the host machine (beads.remote) and which relays may hand
+   it out (daemon.relays[].allow_boards) — plus the two bd serve variables
+   this screen only READS (D3: the token does not move into the config file).
+
+   The daemon assembles all of it in one answer (/api/beads/connection) so
+   the tab cannot disagree with /api/beads/settings or /api/relays; joining
+   two endpoints in the view is how two screens come to say different
+   things. */
+let beadsConn = null;          // the last /api/beads/connection answer
+let beadsConnError = "";
+let beadsConnBusy = "";        // board name or "probe:<machine>" in flight
+let beadsConnShowAll = false;  // the "hide the defaults" filter, inverted
+//: Boards whose row is OPEN (claunch-6hhbz.2 review ④). A collapsed row is
+//: the name and its state chip alone; the location, the host, the probe and
+//: the buttons appear when the row is opened. Kept per board so a re-render
+//: (every Save, every probe) does not close what the operator just opened.
+let beadsConnExpanded = new Set();
+//: machine -> {reachable, reason, boards: [{board, ready, reason}]} — what
+//: the last "check connection" said, keyed so a re-render keeps the answer.
+let beadsProbes = {};
+
+async function refreshBeadsConnection() {
+  try {
+    const resp = await api("/api/beads/connection");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    beadsConn = data;
+    beadsConnError = "";
+  } catch (err) {
+    beadsConnError = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+function beadsConnectionPanel(view) {
+  view.appendChild(el(
+    "p", "wf-note",
+    "Where each board lives, whose machine hosts it, and which relays may " +
+    "hand it out. A board goes out only when a relay below names it — that " +
+    "key is off by default. '" + beadsDefaultBoardName + "' is the board a " +
+    "directory with no workspace files on; it cannot be moved to another " +
+    "machine, but it can be handed out."
+  ));
+  if (beadsConnError) view.appendChild(el("p", "error", beadsConnError));
+  // The path/host write helpers keep their refusals in `beadsBoardsError`
+  // (they predate this tab and the Workspaces pointer still reads it), so the
+  // tab shows it too — one screen, one place a daemon refusal appears.
+  if (beadsBoardsError) view.appendChild(el("p", "error", beadsBoardsError));
+  if (!beadsConn) {
+    view.appendChild(el("p", "wf-note", "loading boards…"));
+  } else {
+    view.appendChild(beadsConnectionFilterBar());
+    const rows = beadsConn.boards || [];
+    const shown = beadsConnShowAll ? rows : rows.filter(beadsBoardIsNotable);
+    if (!shown.length) {
+      view.appendChild(el(
+        "p", "wf-note",
+        beadsConnShowAll
+          ? "no boards yet — register a directory on the Workspaces page."
+          : "every board is on its default path, local. Uncheck the filter " +
+            "to see them all."
+      ));
+    }
+    for (const b of shown) view.appendChild(beadsConnectionRow(b));
+  }
+  view.appendChild(beadsServeCard());
+  view.appendChild(beadsGateCard());
+}
+
+/* "Only what is not the default" — the filter the operator asked for. A board
+   worth looking at is one whose answer differs from "local, default path,
+   no problem": a set path, a remote host, or an error. */
+function beadsBoardIsNotable(b) {
+  return b.kind === "default" || b.configured || b.transport === "remote"
+    || !!b.error || b.path_exists === false || !!b.host_duplicate;
+}
+
+function beadsConnectionFilterBar() {
+  const bar = el("div", "beads-conn-filter");
+  const box = el("input");
+  box.type = "checkbox";
+  box.id = "beads-conn-showall";
+  box.checked = beadsConnShowAll;
+  box.addEventListener("change", () => {
+    beadsConnShowAll = box.checked;
+    renderWorkspaces();
+  });
+  const label = el("label", "wf-note");
+  label.htmlFor = box.id;
+  label.textContent = " show every board, not only the ones that differ";
+  bar.appendChild(box);
+  bar.appendChild(label);
+  return bar;
+}
+
+/* The state chip, one word per row: the operator reads the list by its chips.
+   Deliberately the same vocabulary everywhere (`local default`, `path set`,
+   `remote @machine`, `problem`) so the filter's promise holds. */
+function beadsBoardChip(b) {
+  if (b.error) {
+    const chip = el("span", "badge exited", "problem");
+    chip.title = b.error;
+    return chip;
+  }
+  if (b.transport === "remote") {
+    const chip = el("span", "badge busy", `remote @${b.host || "?"}`);
+    chip.title = b.host_duplicate
+      ? `${b.host} is registered on more than one relay — a board call is ` +
+        "refused in that state"
+      : b.host_known ? `${b.host} is a relay this daemon can see`
+        : `${b.host} is not a relay this daemon can see right now`;
+    return chip;
+  }
+  if (b.configured) {
+    const chip = el("span", "badge idle", "path set");
+    chip.title = b.db || "";
+    return chip;
+  }
+  const chip = el("span", "badge idle", "local default");
+  chip.title = b.default_db || "";
+  return chip;
+}
+
+function beadsConnectionRow(b) {
+  const row = el("div", "beads-board-row beads-conn-row");
+  const expanded = beadsConnExpanded.has(b.board);
+  const head = el("div", "beads-board-row-head");
+  // The head IS the toggle: the name and the chip are the collapsed row, and
+  // clicking them opens the controls (review ④ — the README described this
+  // before the code did it).
+  head.setAttribute("role", "button");
+  head.setAttribute("tabindex", "0");
+  head.setAttribute("aria-expanded", expanded ? "true" : "false");
+  head.title = expanded ? "collapse" : "open the location, host and probe";
+  const caret = el("span", "beads-conn-caret", expanded ? "▾" : "▸");
+  head.appendChild(caret);
+  const toggle = () => {
+    if (beadsConnExpanded.has(b.board)) beadsConnExpanded.delete(b.board);
+    else beadsConnExpanded.add(b.board);
+    renderWorkspaces();
+  };
+  head.addEventListener("click", toggle);
+  head.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      toggle();
+    }
+  });
+  head.appendChild(el("span", "ws-name", b.board));
+  head.appendChild(beadsBoardChip(b));
+  if (b.unresolved) {
+    const note = el(
+      "span", "badge exited", "no database on this machine"
+    );
+    note.title = "declared remote with no local override: its files are " +
+      "on the host, so this daemon cannot check them";
+    head.appendChild(note);
+  }
+  row.appendChild(head);
+  if (!expanded) return row;
+
+  // Location: the .db field (local boards only — the host owns a remote
+  // board's path) and the machine the board is hosted by.
+  const controls = el("div", "beads-board-row-controls");
+  if (b.transport !== "remote") {
+    const current = beadsBoardsDraft[b.board];
+    const field = el("input", "mono beads-board-db-input");
+    field.id = `beads-db-${b.board}`;
+    field.value = current === undefined ? (b.db || "") : current;
+    field.placeholder = b.default_db || "path to the .db file";
+    field.autocomplete = "off";
+    field.spellcheck = false;
+    field.disabled = beadsConnBusy === b.board;
+    field.addEventListener("input", () => {
+      beadsBoardsDraft[b.board] = field.value;
+    });
+    const save = el("button", "wf-btn approve", "Save");
+    save.type = "button";
+    save.disabled = beadsConnBusy === b.board;
+    save.addEventListener("click", () => beadsBoardSet(b, field.value));
+    controls.appendChild(field);
+    controls.appendChild(save);
+    // Create/Set up is LOCAL only: RemoteBackend.ensure() always answers
+    // False, so a button on a remote row would always fail (defect 2).
+    if (!b.exists || beadsBoardSetupMissing(b).length) {
+      const make = el("button", "wf-btn clear",
+        b.exists ? "Set up" : "Create");
+      make.type = "button";
+      make.disabled = beadsConnBusy === b.board;
+      make.addEventListener("click", () => beadsBoardInit(b));
+      controls.appendChild(make);
+    }
+  }
+
+  if (b.kind !== "default") {
+    // Moving a board to another machine. The default board has no such
+    // button: it is the board a directory without a workspace files on, so
+    // there is no other machine that could host it.
+    const host = el("input", "mono beads-board-host-input");
+    host.id = `beads-host-${b.board}`;
+    host.value = b.host || "";
+    host.placeholder = "local (no machine)";
+    host.autocomplete = "off";
+    host.spellcheck = false;
+    host.disabled = beadsConnBusy === b.board;
+    const apply = el("button", "wf-btn clear", "Set host");
+    apply.type = "button";
+    apply.disabled = beadsConnBusy === b.board;
+    apply.addEventListener("click", () =>
+      beadsBoardSetRemote(b, host.value.trim()));
+    const check = el("button", "wf-btn clear", "Check connection");
+    check.type = "button";
+    check.disabled = beadsConnBusy === `probe:${b.host}` || !b.host;
+    check.title = b.host
+      ? `ask ${b.host} which boards it serves right now (read-only)`
+      : "set a host first";
+    check.addEventListener("click", () => beadsCheckMachine(b.host));
+    controls.appendChild(host);
+    controls.appendChild(apply);
+    controls.appendChild(check);
+  }
+  row.appendChild(controls);
+
+  if (b.transport === "remote" || b.host) {
+    const probe = beadsProbes[b.host];
+    if (probe) row.appendChild(beadsProbeLine(probe, b.board));
+    const unverified = (b.transport === "remote") && !probe;
+    if (unverified) {
+      const note = el("p", "wf-note",
+        `stored but not confirmed — press Check connection to ask ${b.host}.`);
+      row.appendChild(note);
+    }
+  }
+  return row;
+}
+
+/* What one probe answer says, in one line. The reason words are the
+   daemon's own (`beads_relay.REASONS`); this must not invent a second
+   vocabulary for them. */
+function beadsProbeLine(probe, board) {
+  if (!probe.reachable) {
+    const p = el("p", "error beads-probe-line",
+      `could not ask ${probe.machine}: ${probe.reason || "unreachable"}` +
+      (probe.detail ? ` — ${probe.detail}` : ""));
+    return p;
+  }
+  const mine = (probe.boards || []).find((r) => r.board === board);
+  if (!mine) {
+    return el("p", "error beads-probe-line",
+      `${probe.machine} does not serve '${board}' right now`);
+  }
+  if (mine.ready) {
+    return el("p", "wf-note beads-probe-line",
+      `${probe.machine} serves '${board}' — ready`);
+  }
+  return el("p", "error beads-probe-line",
+    `${probe.machine} has '${board}' but it is not ready: ` +
+    (mine.reason || "not_ready"));
+}
+
+async function beadsCheckMachine(machine) {
+  if (!machine) return;
+  beadsConnBusy = `probe:${machine}`;
+  beadsConnError = "";
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/beads/connection/probe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ machine }),
+    });
+    const doc = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(doc.error || `HTTP ${resp.status}`);
+    beadsProbes[machine] = doc;
+  } catch (err) {
+    beadsConnError = String(err);
+  } finally {
+    beadsConnBusy = "";
+    renderWorkspaces();
+  }
+}
+
+async function beadsBoardSetRemote(b, machine) {
+  beadsConnBusy = b.board;
+  beadsConnError = "";
+  renderWorkspaces();
+  try {
+    const resp = await api(`/api/beads/settings/${encodeURIComponent(b.board)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ remote: machine || null }),
+    });
+    const doc = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      // The daemon refuses a declaration the host does not serve — its
+      // sentence says which machine and what it does serve.
+      beadsConnError = doc.error || `HTTP ${resp.status}`;
+    }
+  } catch (err) {
+    beadsConnError = String(err);
+  } finally {
+    beadsConnBusy = "";
+    await refreshBeadsConnection();
+  }
+}
+
+/* The bd serve block: read-only, by the user's decision (D3). The token is
+   NEVER shown — only whether a token file is configured. */
+function beadsServeCard() {
+  const card = el("section", "ws-add beads-serve-card");
+  card.appendChild(el("h3", null, "bd serve (this machine)"));
+  const serve = (beadsConn && beadsConn.serve) || {};
+  card.appendChild(el(
+    "p", "wf-note",
+    "Read-only: these are environment variables on the host that runs " +
+    "bd serve. claunch reports them and does not store them — a bearer " +
+    "token in a settings file is a secret in a place settings get copied " +
+    "out of."
+  ));
+  const rows = [
+    ["address", serve.addr || "(default)",
+      serve.addr_set ? "set by CLAUNCH_BEADS_SERVE_ADDR" : "default"],
+    ["token file", serve.token_set ? "configured" : "not configured",
+      "the value is never shown"],
+    ["ready", serve.ready === true ? "answering" : serve.ready === false
+      ? "not answering" : "unknown",
+      serve.ready === false
+        ? "bd serve is not answering on this machine right now"
+        : ""],
+  ];
+  for (const [label, value, note] of rows) {
+    const line = el("p", "beads-serve-line");
+    line.appendChild(el("span", "ws-name", label));
+    line.appendChild(document.createTextNode(" "));
+    const v = el("span", "mono", value);
+    if (note) v.title = note;
+    line.appendChild(v);
+    line.appendChild(document.createTextNode(` — ${note}`));
+    card.appendChild(line);
+  }
+  return card;
+}
+
+/* Which relays may hand out which boards. One row per relay: its name and
+   url, then a checkbox per board. A relay with no config row (declared by
+   the environment) has nowhere to store the key, so its row says that
+   instead of offering a toggle that would refuse every save (D6=A). */
+function beadsGateCard() {
+  const card = el("section", "ws-add beads-gate-card");
+  card.appendChild(el("h3", null, "Hand a board out"));
+  card.appendChild(el(
+    "p", "wf-note",
+    "A board goes out to a relay only when SOME relay on this list has it " +
+    "ticked — that is the check the daemon makes, and it is the union, not " +
+    "each row on its own. Nothing is ticked by default: before this setting " +
+    "existed a board went out only if its path was set, and every other " +
+    "workspace's board stayed home. A board nobody ticks is refused with " +
+    "'refused by policy'."
+  ));
+  // The one thing the union cannot do (claunch-6hhbz.2 review ①). Said here
+  // rather than left for the operator to discover: a caller arrives over a
+  // relay bridge, which carries no uplink identity, so the daemon cannot tell
+  // WHICH row the call came in on.
+  card.appendChild(el(
+    "p", "wf-note",
+    "Turning a board off on ONE relay is not enforced yet: the daemon cannot " +
+    "tell which relay a call arrived on, so it goes out if any row still " +
+    "ticks it. To stop a board leaving this machine entirely, untick it on " +
+    "every relay."
+  ));
+  const relays = (beadsConn && beadsConn.relays) || [];
+  if (!relays.length) {
+    card.appendChild(el("p", "wf-note", "no relay uplink is configured."));
+    return card;
+  }
+  const boards = (beadsConn && beadsConn.boards) || [];
+  for (const relay of relays) {
+    const row = el("div", "beads-gate-row");
+    const head = el("div", "beads-board-row-head");
+    head.appendChild(el("span", "ws-name", relay.id));
+    if (relay.name) head.appendChild(el("span", "ws-path mono", relay.name));
+    if (relay.url) head.appendChild(el("span", "ws-path mono", relay.url));
+    row.appendChild(head);
+    if (relay.editable === false) {
+      // D6's third duty, and the branch that could not run until the read
+      // model carried environment-only uplinks (review ③). The word is the
+      // backfill record's own (`no_row`), so the screen and the log agree.
+      row.appendChild(el(
+        "p", "wf-note beads-gate-env",
+        `declared by the environment (${relay.reason || "no_row"}), so it ` +
+        "has no settings row to hold this key — this relay cannot hand out " +
+        "boards. Give it a row on the relay settings card first."));
+      card.appendChild(row);
+      continue;
+    }
+    const boxes = el("div", "beads-gate-boards");
+    for (const b of boards) {
+      const box = el("input");
+      box.type = "checkbox";
+      box.id = `beads-gate-${relay.id}-${b.board}`;
+      box.checked = (relay.allow_boards || []).includes(b.board);
+      box.disabled = beadsConnBusy === `gate:${relay.id}`;
+      const label = el("label", "wf-note");
+      label.htmlFor = box.id;
+      label.textContent = b.board;
+      const wrap = el("span", "beads-gate-board");
+      wrap.appendChild(box);
+      wrap.appendChild(label);
+      boxes.appendChild(wrap);
+    }
+    row.appendChild(boxes);
+    const save = el("button", "wf-btn approve", "Save");
+    save.type = "button";
+    save.disabled = beadsConnBusy === `gate:${relay.id}`;
+    save.addEventListener("click", () => beadsSaveGate(relay, boxes));
+    row.appendChild(save);
+    card.appendChild(row);
+  }
+  return card;
+}
+
+async function beadsSaveGate(relay, boxes) {
+  const picked = [];
+  for (const box of boxes.querySelectorAll("input[type=checkbox]")) {
+    if (box.checked) {
+      // The label's text is the board name; the id is `beads-gate-<relay>-<b>`
+      // and a board name may contain '-' too, so read the label not the id.
+      const label = boxes.querySelector(`label[for="${CSS.escape(box.id)}"]`);
+      if (label) picked.push(label.textContent);
+    }
+  }
+  beadsConnBusy = `gate:${relay.id}`;
+  beadsConnError = "";
+  renderWorkspaces();
+  try {
+    const resp = await api(
+      `/api/relays/${encodeURIComponent(relay.id)}/allow-boards`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ boards: picked }),
+      });
+    const doc = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(doc.error || `HTTP ${resp.status}`);
+  } catch (err) {
+    beadsConnError = String(err);
+  } finally {
+    beadsConnBusy = "";
+    await refreshBeadsConnection();
+  }
+}
+
+/* The pointer the Workspaces page keeps in place of the old editor. */
+function beadsBoardsPointer() {
+  const card = el("section", "ws-add beads-boards-pointer");
+  card.appendChild(el("h3", null, "Beads boards"));
+  const count = beadsBoardsLoaded
+    ? `${beadsBoardsCache.length} board${beadsBoardsCache.length === 1 ? "" : "s"}`
+    : "boards";
+  const line = el("p", "wf-note");
+  line.appendChild(document.createTextNode(
+    `Each workspace's board lives at <workspace>/.beads/beads.db unless it ` +
+    `is pointed elsewhere; ${count} are configured. `));
+  const link = el("a", "wf-btn clear", "Open Settings ▸ Beads");
+  link.href = "#/settings/beads";
+  line.appendChild(link);
+  card.appendChild(line);
+  return card;
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Workspaces · row badges (claunch-gax44)                             */

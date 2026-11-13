@@ -1466,7 +1466,7 @@ def autocreatable(ref: beads_db.BoardRef) -> bool:
     operator saying a board belongs there, so the first command that needs
     one may build it.
 
-    Two kinds of root are left out. A plain repository root is wherever the
+    Three kinds of root are left out. A plain repository root is wherever the
     caller happened to be standing, and a typo there must not grow a board
     of its own — that refusal is the one :func:`plan` has always given.
     :data:`claude_launcher.beads_db.DEFAULT_BOARD` is left out for the same
@@ -1474,8 +1474,40 @@ def autocreatable(ref: beads_db.BoardRef) -> bool:
     creating it on the spot would mean any such directory mints issues into
     a board the operator has not asked for. When its database is genuinely
     missing, the Settings page's own Create button builds it.
+
+    A REMOTE board is left out, and so is any row with no resolved root
+    (claunch-6hhbz.2 review ①). ``listing()`` draws a remote declaration with
+    ``root: ""`` and carries the board's NAME in ``workspace``, so the old
+    ``bool(ref.workspace)`` answered True for it; ``create_board`` then ran
+    with ``Path("")`` as its root, which is ``Path(".")`` — the board was
+    built in whatever directory the caller stood in, and the following
+    ``move_db(..., "")`` died with ``FileNotFoundError``. Measured on the
+    reviewed tip: 14 entries under ``<caller>/.beads``. A remote board's
+    files belong to its host, which is the guard
+    :meth:`daemon.beads.Board.init_board` already applies on the HTTP path —
+    the command line had no such guard.
     """
-    return bool(ref.workspace)
+    if not ref.workspace or not ref.root or not ref.db:
+        return False
+    return beads_db.remote_host(ref.name) is None
+
+
+def remote_board_error(ref: beads_db.BoardRef) -> Optional[str]:
+    """Why ``ref`` cannot be set up on THIS machine, or ``None`` when it can.
+
+    The command line's half of the guard
+    :meth:`daemon.beads.Board.init_board` applies for the Settings button
+    (claunch-6hhbz.2 review ①): setting a board up writes its database, its
+    policy and its ``.gitignore`` on the host that owns it, and for a remote
+    declaration that host is another machine.
+    """
+    machine = beads_db.remote_host(ref.name)
+    if machine:
+        return (
+            f"board {ref.name!r} is hosted by {machine} — set it up on that "
+            f"daemon, not here"
+        )
+    return None
 
 
 def issue_prefix(beads_dir: Path, root: Path) -> str:
@@ -1626,6 +1658,9 @@ def init_workspace(args: List[str], cwd: Optional[str] = None) -> int:
             f"({', '.join(names) or 'none yet'}); register a directory with "
             "'claunch workspace add <dir>'"
         )
+    refusal = remote_board_error(ref)
+    if refusal:
+        raise BeadsError(refusal)
     result = init_board(ref, _subprocess_runner)
     if ns.json:
         print(json.dumps({"board": ref.to_dict(), **result}, ensure_ascii=False))

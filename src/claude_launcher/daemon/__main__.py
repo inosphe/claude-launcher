@@ -400,6 +400,19 @@ async def _serve(
 
     relay_settings = RelaySettings(actual_port, lambda pool: _wire_federation(mesh_manager, pool))
     await relay_settings.start()
+    # The one-time `claunch-default` allow_boards backfill (claunch-6hhbz.2,
+    # D6=A): the board that was already leaving this daemon keeps leaving it,
+    # once. Here rather than in `build_app`, because `build_app` is what every
+    # test calls and a migration may not write the operator's config from a
+    # harness. It runs AFTER `relay_settings.start()` because it reads the
+    # relay rows this daemon actually has, and AFTER the default board is
+    # pinned (inside `build_app`).
+    try:
+        outcome = store.migrate_default_board_allow()
+        if outcome["ran"]:
+            log.info("beads allow_boards backfill: %s", outcome)
+    except Exception:  # an unwritable config must not stop the daemon
+        log.exception("beads: allow_boards backfill did not run")
     relay_state["uplink"] = relay_settings.pool
     app["relay_settings"] = relay_settings
     p2p_hub = _start_p2p(cfg, actual_port, token)
