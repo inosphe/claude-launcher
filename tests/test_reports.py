@@ -742,6 +742,61 @@ def test_an_issue_reads_its_reports_off_the_event_loop(home, monkeypatch):
     asyncio.run(run())
 
 
+def test_the_index_and_a_session_listing_walk_off_the_event_loop(home, monkeypatch):
+    """``GET /api/reports`` walks every report directory and reads each file's
+    head: 1564 reports took 1.41s with a cold page cache (claunch-4p0st.1.1).
+    That walk, and the one-session listing beside it, run on a worker thread;
+    the answers are the same rows."""
+    import threading
+
+    write(reports.dir_for("s121", create=True) / "20260826T051322Z-claunch-tak.html")
+    write(reports.dir_for("s99", create=True) / "20260825T090000Z-claunch-j31.html")
+    seen = {"index": [], "listing": []}
+    real_index, real_listing = reports.index, reports.listing
+
+    def index_spy():
+        seen["index"].append(threading.get_ident())
+        return real_index()
+
+    def listing_spy(session):
+        seen["listing"].append(threading.get_ident())
+        return real_listing(session)
+
+    monkeypatch.setattr(reports, "index", index_spy)
+    monkeypatch.setattr(reports, "listing", listing_spy)
+
+    async def run():
+        client = await _client()
+        loop_thread = threading.get_ident()
+        try:
+            resp = await client.get("/api/reports", headers=BEARER)
+            assert resp.status == 200, await resp.text()
+            rows = (await resp.json())["reports"]
+            # Read before the expected rows below: index() calls the patched
+            # listing(), and the expectation runs on this (the loop's) thread.
+            ran = list(seen["index"]) + list(seen["listing"])
+            assert [r["session"] for r in rows] == ["s121", "s99"]
+            assert [{k: v for k, v in r.items() if k != "session_status"}
+                    for r in rows] == real_index()
+            assert seen["index"] and loop_thread not in ran, (
+                "reports.index ran on the event loop's thread"
+            )
+
+            seen["listing"].clear()
+            resp = await client.get("/api/sessions/s99/reports", headers=BEARER)
+            assert resp.status == 200, await resp.text()
+            body = await resp.json()
+            ran = list(seen["listing"])
+            assert body == {"session": "s99", "reports": real_listing("s99")}
+            assert ran and loop_thread not in ran, (
+                "reports.listing ran on the event loop's thread"
+            )
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_an_issue_nobody_wrote_up_carries_an_empty_list(home):
     async def run():
         client = await _client()

@@ -19645,7 +19645,10 @@ async def h_session_reports(request: web.Request) -> web.Response:
         reports_mod.check_session(name)
     except reports_mod.ReportError as exc:
         return json_error(400, str(exc))
-    return json_response({"session": name, "reports": reports_mod.listing(name)})
+    # One listdir plus a head read per report file, on a worker thread like
+    # the other report walks (claunch-4p0st.1.1). It reads only the disk.
+    listed = await asyncio.to_thread(reports_mod.listing, name)
+    return json_response({"session": name, "reports": listed})
 
 
 async def h_reports_index(request: web.Request) -> web.Response:
@@ -19665,9 +19668,14 @@ async def h_reports_index(request: web.Request) -> web.Response:
     """
     manager: SessionManager = request.app["manager"]
     known = {s.sdef.name: s.status() for s in manager.list()}
+    # The walk is a listdir per session that ever wrote a report plus a head
+    # read per file: 1564 reports took 1.41s with a cold page cache
+    # (claunch-4p0st.1.1), so it runs on a worker thread. It reads only the
+    # disk; the registry lookup above stays on the loop, which owns it.
+    found = await asyncio.to_thread(reports_mod.index)
     rows = [
         {**row, "session_status": known.get(row["session"])}
-        for row in reports_mod.index()
+        for row in found
     ]
     return json_response({"reports": rows})
 
