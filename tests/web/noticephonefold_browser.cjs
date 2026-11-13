@@ -100,7 +100,7 @@ const SHORT_ASK = {
     const load = async (width, height) => {
       if (page) await page.context().close();
       restartOn = false;
-      const ctx = await browser.newContext({ viewport: { width, height } });
+      const ctx = await browser.newContext({ viewport: { width, height }, hasTouch: width <= 600 });
       page = await ctx.newPage();
       page.on("pageerror", e => errors.push(String(e)));
       await page.addInitScript(() => localStorage.setItem("claunch_token:/", "fixture-token"));
@@ -130,6 +130,8 @@ const SHORT_ASK = {
       const visibleButtons = actions ? [...actions.querySelectorAll("button")].filter(shown) : [];
       const tops = new Set(visibleButtons.map(b => Math.round(b.getBoundingClientRect().top)));
       const tRect = toggle && shown(toggle) ? toggle.getBoundingClientRect() : null;
+      const close = node.querySelector(":scope > .notice-close");
+      const closeRect = close && shown(close) ? close.getBoundingClientRect() : null;
       // The strip's own clamp (style.css, the fold-two-row block): a folded
       // card keeps up to two lines of its body, measured in the box's own
       // em so the number is lines whatever the browser's default leading is.
@@ -150,6 +152,8 @@ const SHORT_ASK = {
           .map(b => b.textContent.trim()),
         toggle: tRect ? toggle.textContent.trim() : null,
         toggleInside: tRect ? tRect.left >= box.left - 1 && tRect.right <= box.right + 1 : false,
+        closeInside: closeRect ? closeRect.left >= box.left - 1
+          && closeRect.right <= box.right + 1 && closeRect.top >= box.top - 1 : false,
         text: node.innerText,
         whenShown: shown(node.querySelector(":scope > .notice-when")),
         foldShown,
@@ -183,8 +187,9 @@ const SHORT_ASK = {
     let m = await measure(R);
     assert.match(m.classes, /\bfold-two-row\b/, `restart: marked two-row (${m.classes})`);
     assert.match(m.classes, /\bfolded\b/, "restart: folded by default");
-    assert.deepEqual(m.shownChildren, ["notice-title", "notice-fold", "gate-actions"],
-      "restart folded: the title, the body preview and the actions row are drawn");
+    assert.deepEqual(m.shownChildren, ["notice-close", "notice-title", "notice-fold", "gate-actions"],
+      "restart folded: Delete, the title, the body preview and the actions row are drawn");
+    assert.ok(m.closeInside, "restart folded: Delete is reachable inside the card");
     assert.ok(m.titleH <= m.titleLineH * 1.5, `restart folded: the title is one line (${m.titleH} vs ${m.titleLineH})`);
     assert.equal(m.buttonRows, 1, "restart folded: the presses are one row");
     // The answers only: the profiling approval is an answer too (claunch-1owdq
@@ -226,8 +231,9 @@ const SHORT_ASK = {
     m = await measure(G);
     assert.match(m.classes, /\bfold-two-row\b/, `many: marked two-row (${m.classes})`);
     assert.match(m.classes, /\bfolded\b/, `many: folded (${m.classes})`);
-    assert.deepEqual(m.shownChildren, ["notice-title", "notice-fold", "gate-actions"],
-      "many folded: title, preview and actions");
+    assert.deepEqual(m.shownChildren, ["notice-close", "notice-title", "notice-fold", "gate-actions"],
+      "many folded: Delete, title, preview and actions");
+    assert.ok(m.closeInside, "many folded: Delete is reachable inside the card");
     assert.ok(m.titleH <= m.titleLineH * 1.5, `many folded: the title is one line (${m.titleH})`);
     assert.ok(m.titleCut, "many folded: the long title is cut");
     assert.equal(m.buttonRows, 1, "many folded: the seven answers do not wrap");
@@ -256,6 +262,22 @@ const SHORT_ASK = {
     await clickToggle(G);
     m = await measure(G);
     assert.ok(m.presses.includes("Hide"), "short open: Hide is drawn");
+    await clickToggle(G);
+    const beforeDelete = page.url();
+    const answers = [];
+    const onRequest = req => {
+      if (req.method() === "POST" && /\/api\/(?:cflow2\/approve|sessions\/)/.test(req.url())) {
+        answers.push(req.url());
+      }
+    };
+    page.on("request", onRequest);
+    await page.getByRole("button", { name: "Delete notification", exact: true }).tap();
+    await settle();
+    assert.equal(await measure(G), null, "a phone tap deletes the folded gate card");
+    assert.equal(page.url(), beforeDelete, "Delete does not open the session on a phone");
+    assert.deepEqual(answers, [], "Delete posts no gate answer or session action on a phone");
+    assert.equal(await page.evaluate(() => gateWaitingCount()), 0, "Delete removes its waiting count");
+    page.off("request", onRequest);
 
     // 5. a plain notice: title, then the toggle.
     await load(390, 844);
