@@ -25,6 +25,11 @@ const row = {
 };
 const posts = [];
 let refusal = null;
+/* How many times the rail was fetched. The session-switch check below asserts
+   this does NOT move: the defect it covers lives in the window where the rail
+   answer is unchanged, so a check that refetched would be measuring a
+   different code path (claunch-wlk4s). */
+let railHits = 0;
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://fixture');
   if (url.pathname.startsWith('/api/')) {
@@ -44,7 +49,7 @@ const server = http.createServer(async (req, res) => {
     let data = {};
     if (url.pathname === '/api/daemon') data = { version: 'fixture', boot_id: 'defupd' };
     if (url.pathname === '/api/sessions') data = { sessions: [] };
-    if (url.pathname === '/api/cflow2/rail') data = { rows: { demo: row } };
+    if (url.pathname === '/api/cflow2/rail') { railHits += 1; data = { rows: { demo: row, quiet: quietRow } }; }
     if (url.pathname === '/api/observer') data = { sessions: [], enabled: false };
     return res.end(JSON.stringify(data));
   }
@@ -54,6 +59,13 @@ const server = http.createServer(async (req, res) => {
     res.end(fs.readFileSync(file));
   } catch { res.statusCode = 404; res.end(); }
 });
+
+/* The second session the switch check moves to: a live run with no
+   definition verdict, so nothing is drawn for it (claunch-wlk4s). */
+const quietRow = {
+  cwd: '/repo', scope: 'quiet', run: 'quiet-run', workflow: 'improv-worker-v2',
+  status: 'running', gated: false, owed: [], answers: [], current: ['work'],
+};
 
 const chip = (page) => page.locator('#term-defupdate');
 
@@ -125,6 +137,36 @@ async function paint(page) {
       await paint(page);
       assert.equal(await chip(page).isVisible(), false, `${state} shows no control`);
     }
+
+    /* 5. Switching sessions redraws the chip, even when the rail answer has
+       not moved (claunch-wlk4s).
+
+       The rail poll returns early when its answer is unchanged
+       (`sig === cflow2RailSig`), and the header's chips used to be painted
+       only after that guard. A reader who switched sessions between two polls
+       therefore kept the previous session's chip while the rail rows beside it
+       were already correct. Each of the three attach paths calls
+       `renderTermNote`, so that is what this switches with — no rail request,
+       no poll, exactly the window the defect lives in. */
+    row.definition_update = { state: 'differs', workflow: 'improv-worker-v2', problems: [] };
+    await paint(page);
+    assert.equal(await chip(page).isVisible(), true, 'demo shows the control before the switch');
+    const railRequestsBefore = railHits;
+    await page.evaluate(async () => {
+      // A second session with no verdict, and a switch to it. `cflow2RailCache`
+      // is already holding both rows; nothing here refetches.
+      currentName = 'quiet';
+      renderTermNote();
+    });
+    assert.equal(railHits, railRequestsBefore, 'the switch did not refetch the rail');
+    assert.equal(await chip(page).isVisible(), false,
+      'switching to a session with no verdict hides the previous one\'s chip');
+    await page.evaluate(() => {
+      currentName = 'demo';
+      renderTermNote();
+    });
+    assert.equal(await chip(page).isVisible(), true,
+      'switching back shows the verdict again');
 
     assert.deepEqual(errors, []);
     console.log('cflow2def_browser: differs/mismatch/same states, press, POST and refusal passed');

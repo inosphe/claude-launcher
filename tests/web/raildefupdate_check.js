@@ -248,6 +248,32 @@ check("the ready mark is the header chip's own colour", readyColour, chipColour)
 check("the blocked mark is the header chip's own blocked colour",
       blockedColour, chipBlockedColour);
 
+/* 6b. Colour is the SECONDARY signal now (claunch-wlk4s): the blocked verdict
+   also wears a diagonal strike, so a reader who has not learned the colour
+   pair can still tell "the definition cannot come in" from "press to apply".
+   The strike is a `::after` on the mark, and the rail and the header draw the
+   same one — one glyph means one thing on both surfaces.
+
+   Pinned as a LAYOUT CONTRACT only: that a strike rule exists on both
+   selectors, that it is a line in `currentColor`, that it is angled, and that
+   it does not add a box to the rail line (a `::after` with `position:
+   absolute` contributes no width). The painted box is measured for real by
+   `raildefupdwidth_browser.cjs`, which reads the resolved `::after` off a
+   live page — a rule the browser never applies still reads fine as text. */
+const strikeBlock = css.slice(css.indexOf("#session-list .sess-cflow2-defupd-blocked::after"));
+const strikeBody = strikeBlock.slice(0, strikeBlock.indexOf("}"));
+check("the rail's blocked mark declares a strike", Boolean(strikeBody), true);
+check("...as a drawn line in the mark's own colour",
+      [/border-top:\s*1px\s+solid\s+currentColor/.test(strikeBody)], [true]);
+check("...angled across the glyph", /transform:\s*rotate\(/.test(strikeBody), true);
+check("...absolutely placed, so it adds no width to the rail line",
+      /position:\s*absolute/.test(strikeBody), true);
+check("...and it cannot eat the row's click (the row is the link)",
+      /pointer-events:\s*none/.test(strikeBody), true);
+const chipStrike = css.slice(css.indexOf(".term-btn.defupdate-chip.defupdate-blocked::after"));
+check("the header chip draws the same strike",
+      /position:\s*absolute/.test(chipStrike.slice(0, chipStrike.indexOf("}"))), true);
+
 /* 7. The rail is narrow, and the mark is one more thing competing for the
    line. Two properties keep it from squeezing the workflow name:
    `flex: none` (it never shrinks) and a glyph + padding budget well under

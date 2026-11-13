@@ -140,6 +140,17 @@ async function chipColours(page) {
           const b = mark.getBoundingClientRect();
           const lb = line.getBoundingClientRect();
           const cs = getComputedStyle(mark);
+          /* The strike that tells a refusal apart from an offer without
+             colour (claunch-wlk4s). Read off the pseudo-element's COMPUTED
+             style, not the stylesheet text: what a reader sees is the box
+             the browser lays out, and a rule that never applies (a typo in
+             the selector) still reads fine as text. */
+          const after = getComputedStyle(mark, "::after");
+          const strike = after.content && after.content !== "none"
+            ? { borderTopWidth: after.borderTopWidth, borderTopStyle: after.borderTopStyle,
+                colour: after.borderTopColor, transform: after.transform,
+                width: after.width }
+            : null;
           out[name] = {
             present: true,
             text: mark.textContent,
@@ -150,6 +161,7 @@ async function chipColours(page) {
             contained: b.width > 0 && b.height > 0
               && b.left >= lb.left - 0.5 && b.right <= lb.right + 0.5,
             colour: cs.color,
+            strike,
             lineAvailable: line.clientWidth,
             lineNeeded: line.scrollWidth,
             railMode: li.dataset.railMode,
@@ -195,6 +207,26 @@ async function chipColours(page) {
 
       assert.ok(ready.title.includes("press to apply"), ready.title);
       assert.ok(blocked.title.includes("1 live frame has no seat"), blocked.title);
+
+      /* The refusal is readable WITHOUT colour (claunch-wlk4s): `blocked`
+         carries a painted strike, `ready` does not. This is checked here and
+         not only in the contract harness because a `::after` only exists once
+         the browser has resolved and laid it out — the text of a stylesheet
+         cannot say whether that happened, and a selector that matches nothing
+         still reads as a rule. */
+      assert.ok(blocked.strike,
+        `${theme} ${width}px: the blocked mark paints a strike (::after resolved)`);
+      assert.equal(blocked.strike.borderTopStyle, "solid",
+        `${theme} ${width}px: the strike is a drawn line, not a blank box`);
+      assert.ok(parseFloat(blocked.strike.borderTopWidth) > 0,
+        `${theme} ${width}px: the strike has a visible thickness `
+        + `(${blocked.strike.borderTopWidth})`);
+      assert.equal(blocked.strike.colour, blocked.colour,
+        `${theme} ${width}px: the strike is the mark's own colour, not a second palette`);
+      assert.notEqual(blocked.strike.transform, "none",
+        `${theme} ${width}px: the strike is angled, so it crosses the glyph`);
+      assert.equal(ready.strike, null,
+        `${theme} ${width}px: the ready mark is not struck through — only a refusal is`);
 
       await page.close();
     }

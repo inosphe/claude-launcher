@@ -338,3 +338,116 @@ def test_start_sweep_gives_up_instead_of_waiting_forever(tmp_path, monkeypatch):
 
     asyncio.run(go())
     assert cflow2_definition.verdict(str(d), "s1@main") is None
+
+
+# -- the verdict goes stale when a round starts (claunch-wlk4s) -------------
+#
+# `start_next_round` reloads the definition by name, so the NEXT round runs
+# whatever the layers resolve now -- while the sweep's verdict, measured
+# against the previous round's snapshot, still says `differs`. The card then
+# keeps saying "press to apply" for a run that already has it, and the press
+# answers "already runs this definition". The fix drops the cached verdict at
+# that one boundary.
+#
+# The other round boundary does NOT reload: a `rounds: true` loop iterates
+# over the SAME chart (`runtime._loop_iterate`), so its verdict stays true and
+# must stay cached -- forgetting it there would hide a real pending update.
+# Both halves are pinned here, because "forget on every round" is the wrong
+# fix that a one-sided test would accept.
+
+RECUR = """\
+cflow: 2
+name: recur
+recur: {auto: true}
+nodes:
+  one: {prompt: ONE}
+body:
+  one
+"""
+
+
+def _recur_run(cwd, scope="s1"):
+    """A live `recur: auto` run that has finished its only round, so the
+    clock's next tick starts round 2."""
+    chart = layers.load("recur", str(cwd))
+    st = runtime.start(chart, cwd=str(cwd), scope=scope, caps={}, now=T0)
+    runtime.report(st["tasks"][0]["instance"], "ok", None,
+                   cwd=str(cwd), scope=scope, now=T0)
+    return st
+
+
+def _recur_project(tmp_path, monkeypatch):
+    d = _project(tmp_path, monkeypatch, src=RECUR)
+    (d / ".claunch" / "workflows" / "v2" / "recur.yaml").write_text(RECUR, encoding="utf-8")
+    return d
+
+
+def test_a_reloaded_round_forgets_the_stale_verdict(tmp_path, monkeypatch):
+    d = _recur_project(tmp_path, monkeypatch)
+    _recur_run(d)
+    # The definition moved on disk: the sweep measures `differs` and the header
+    # now offers the press.
+    (d / ".claunch" / "workflows" / "v2" / "recur.yaml").write_text(
+        RECUR.replace("{prompt: ONE}", "{prompt: ONE, ask: {prompt: go}}"),
+        encoding="utf-8")
+    cflow2_definition.check(str(d), "s1")
+    assert cflow2_definition.verdict(str(d), "s1")["state"] == "differs"
+
+    started = runtime.start_next_round(str(d), "s1", T0 + 1000)
+    assert started and started["round"] == 2, started
+    assert cflow2_definition.verdict(str(d), "s1") is None, (
+        "the new round already runs the reloaded definition; the cached verdict "
+        "would offer a press that can only answer 'already runs this definition'")
+    # What every surface draws: no verdict -> `unmeasured` -> nothing drawn.
+    assert cflow2_web.definition_update_view(str(d), "s1")["state"] == "unmeasured"
+
+
+def test_a_round_that_fell_back_to_the_snapshot_keeps_the_verdict(tmp_path, monkeypatch):
+    """`reloaded` false means the definition could not be read and the run kept
+    its snapshot -- the verdict measured against that snapshot is still true,
+    so it must survive. Forgetting it here would hide a real pending update."""
+    d = _recur_project(tmp_path, monkeypatch)
+    _recur_run(d)
+    (d / ".claunch" / "workflows" / "v2" / "recur.yaml").write_text(
+        RECUR.replace("{prompt: ONE}", "{prompt: ONE, ask: {prompt: go}}"),
+        encoding="utf-8")
+    cflow2_definition.check(str(d), "s1")
+    assert cflow2_definition.verdict(str(d), "s1")["state"] == "differs"
+    # Force the fallback: every ref fails to load, so the snapshot is used.
+    real = runtime._next_round_chart
+
+    def snapshot_only(store, state):
+        return real(store, {**state, "workflow": "no-such-workflow", "source": ""})
+    monkeypatch.setattr(runtime, "_next_round_chart", snapshot_only)
+    started = runtime.start_next_round(str(d), "s1", T0 + 1000)
+    assert started and started["round"] == 2, started
+    assert cflow2_definition.verdict(str(d), "s1")["state"] == "differs", (
+        "a round that never reloaded did not change the definition under the run")
+
+
+def test_a_rounds_loop_iteration_keeps_the_verdict(tmp_path, monkeypatch):
+    """`rounds: true` counts rounds as LOOP ITERATIONS over one chart: nothing
+    is reloaded, so the verdict stays true and must stay cached. Forgetting it
+    here would hide a pending update the run genuinely still needs."""
+    rounds = """\
+cflow: 2
+name: live
+nodes:
+  one: {prompt: ONE}
+body:
+  loop: {while: "true", max: 3, do: one, rounds: true}
+"""
+    moved = rounds.replace("{prompt: ONE}", "{prompt: ONE, ask: {prompt: go}}")
+    d = _project(tmp_path, monkeypatch, src=rounds)
+    chart = layers.load("live", str(d))
+    st = runtime.start(chart, cwd=str(d), scope="s1", caps={}, now=T0)
+    runtime.report(st["tasks"][0]["instance"], "ok", None,
+                   cwd=str(d), scope="s1", now=T0)
+    (d / ".claunch" / "workflows" / "v2" / "live.yaml").write_text(moved, encoding="utf-8")
+    cflow2_definition.check(str(d), "s1")
+    assert cflow2_definition.verdict(str(d), "s1")["state"] == "differs"
+    # The loop's next iteration is round 2 of the same, unchanged chart.
+    st2 = runtime.report("one", "ok", None, cwd=str(d), scope="s1", now=T0)
+    assert st2["round_now"] and st2["round_now"] > 1, st2  # a later round
+    assert cflow2_definition.verdict(str(d), "s1")["state"] == "differs", (
+        "a rounds loop keeps its chart, so the pending update is still pending")

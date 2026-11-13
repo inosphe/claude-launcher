@@ -1490,6 +1490,33 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
 #session-list .sess-cflow2-defupd-blocked {
   color: #e3b341; border-color: #6b5313; background: #3a2f0b;
 }
+/* `blocked` (the definition cannot be applied) also wears a diagonal strike
+   across its glyph, on both surfaces that draw it (claunch-wlk4s). Colour
+   alone was the only difference from `ready`, and a person who has not
+   learned the pair cannot read it: the strike is the primary signal, the
+   colours above stay as the secondary one.
+
+   A `::after` rather than a child node on purpose. The rail mark is laid out
+   inline in a 200px line and `tests/web/raildefupdate_check.js` pins its
+   width budget (`font-size + padding*2 < 20`); a pseudo-element adds no box
+   to that line, so the measured widths do not move. `currentColor` is the
+   amber from the rule above, so the strike cannot drift from the colour it
+   sits on. `1px` keeps it a hairline at 11px; a thicker line swallowed the
+   glyph at this size.
+
+   The header chip's identical strike lives beside the chip's own rules,
+   further down this file, NOT here: a harness that slices the stylesheet
+   from the chip's class name must land on the chip's rule, not on this one.
+   (For the same reason the chip's selector is not spelled out in this
+   comment — a slice-by-text harness would find the mention first.) */
+#session-list .sess-cflow2-defupd-blocked {
+  position: relative;
+}
+#session-list .sess-cflow2-defupd-blocked::after {
+  content: ""; position: absolute; left: 1px; right: 1px; top: 50%;
+  border-top: 1px solid currentColor; transform: rotate(-24deg);
+  pointer-events: none;
+}
 #session-list :is(a.sess-cflow, a.sess-cflow2) {
   text-decoration: none; cursor: pointer;
 }
@@ -13090,6 +13117,17 @@ body[data-page="timeline"] #notice-head { display: none; }
 .term-btn.defupdate-chip:hover { background: #16324a; }
 .term-btn.defupdate-chip.defupdate-blocked {
   background: #3a2f0b; color: #e3b341; border-color: #6b5313;
+  position: relative;
+}
+/* The same strike the rail mark wears (claunch-wlk4s): the refusal is read as
+   a shape, not only as a colour, and both surfaces carry it so one glyph keeps
+   meaning one thing. Its own rule rather than shared with the rail selector:
+   the contract harness slices the stylesheet from this class name and must
+   land on the chip's own colours. */
+.term-btn.defupdate-chip.defupdate-blocked::after {
+  content: ""; position: absolute; left: 2px; right: 2px; top: 50%;
+  border-top: 1px solid currentColor; transform: rotate(-24deg);
+  pointer-events: none;
 }
 .term-btn.defupdate-chip.busy { opacity: 0.6; cursor: progress; }
 .subproc-host { padding: 8px 12px; overflow: auto; height: 100%; box-sizing: border-box; }
