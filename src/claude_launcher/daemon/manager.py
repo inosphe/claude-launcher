@@ -4026,7 +4026,20 @@ class SessionManager:
         tries to bring back; the rest are kept as exited records, which is
         cheap and happens in the same pass.
         """
-        steps = self._restore_steps(progress=progress)
+        # The registry is read and parsed on a worker thread (claunch-4p0st.3):
+        # a few thousand JSON rows held the loop 1.6-2.9s at every boot. The
+        # loading guard goes up first -- the port is already bound, and a
+        # persist landing before the restore has filled the set must not
+        # prune the records still being read.
+        self._loading = True
+        try:
+            entries = await asyncio.to_thread(self._store.load_all, remember=True)
+        except sqlite3.Error:
+            log.exception("failed to read the session registry")
+            self._loading = False
+            self._restore_failed = []
+            return self._restore_failed
+        steps = self._restore_steps(progress=progress, entries=entries)
         for work in steps:
             if work is not None:
                 # An adoption's screen, built on a worker thread while the
@@ -4039,7 +4052,7 @@ class SessionManager:
                 self._restore_clock["yield"] += _perf_counter() - t0
         return self._restore_failed
 
-    def _restore_steps(self, progress=None):
+    def _restore_steps(self, progress=None, entries=None):
         """The body of :meth:`restore_all`, yielding after every entry.
 
         A generator rather than a plain loop because the two callers differ
@@ -4054,13 +4067,17 @@ class SessionManager:
         restores twice must not carry the first pass's names into the second,
         and one reset in the shared body is the only place both entry points
         pass through (claunch-9akgh.1).
+
+        ``entries`` is the registry already read -- the asynchronous caller
+        reads it on a worker thread; without it the rows are read here.
         """
         self._restore_failed = []
-        try:
-            entries = self._store.load_all(remember=True)
-        except sqlite3.Error:
-            log.exception("failed to read the session registry")
-            return
+        if entries is None:
+            try:
+                entries = self._store.load_all(remember=True)
+            except sqlite3.Error:
+                log.exception("failed to read the session registry")
+                return
         failed: List[str] = self._restore_failed
         host = pty_backend.current_host()
         stranded = pty_backend.stranded_host() if host is None else None

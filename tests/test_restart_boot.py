@@ -402,3 +402,78 @@ def test_health_and_daemon_carry_the_boot_phase(home):
             await mgr.shutdown_all()
 
     asyncio.run(run())
+
+
+def test_the_boot_reads_the_registry_off_the_loop(home, monkeypatch):
+    """claunch-4p0st.3: the boot's restore parsed every registry row on the
+    loop thread -- a few thousand JSON rows held the daemon 1.6-2.9s right
+    after each restart. The asynchronous restore reads them on a worker
+    thread; the synchronous one still reads them where it runs."""
+    import threading
+
+    mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
+    seen = []
+
+    def load_all(**_):
+        seen.append(threading.current_thread() is threading.main_thread())
+        return [{"name": "s0", "was_running": True}]
+
+    monkeypatch.setattr(mgr._store, "load_all", load_all)
+    handled = []
+    monkeypatch.setattr(mgr, "_restore_entry", lambda *a: handled.append(a[0]["name"]))
+    monkeypatch.setattr(mgr, "persist", lambda: None)
+
+    assert asyncio.run(mgr.restore_all_async()) == []
+    assert seen == [False], "the boot parsed the registry on the loop thread"
+    assert handled == ["s0"]
+
+    seen.clear()
+    assert mgr.restore_all() == []
+    assert seen == [True]
+
+
+def test_a_persist_while_the_registry_is_read_does_not_prune(home, monkeypatch):
+    """The port is bound before the restore: while the worker thread is still
+    reading, a persist from a request must not prune the rows not loaded
+    yet -- the loading guard is up before the read, not after it."""
+    import threading
+
+    mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
+    reading = threading.Event()
+    release = threading.Event()
+    prunes = []
+
+    def load_all(**_):
+        reading.set()
+        release.wait(5)
+        return []
+
+    monkeypatch.setattr(mgr._store, "load_all", load_all)
+    monkeypatch.setattr(mgr._store, "save",
+                        lambda entries, prune=True, allow_empty=False: prunes.append(prune))
+
+    async def run():
+        task = asyncio.create_task(mgr.restore_all_async())
+        while not reading.is_set():
+            await asyncio.sleep(0.01)
+        mgr.persist()
+        release.set()
+        return await task
+
+    assert asyncio.run(run()) == []
+    assert prunes[0] is False, "a persist during the read pruned the registry"
+    assert mgr._loading is False
+
+
+def test_a_registry_that_cannot_be_read_ends_the_boot_restore_cleanly(home, monkeypatch):
+    import sqlite3
+
+    mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
+
+    def broken(**_):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(mgr._store, "load_all", broken)
+    mgr._restore_failed = ["stale"]
+    assert asyncio.run(mgr.restore_all_async()) == []
+    assert mgr._loading is False
