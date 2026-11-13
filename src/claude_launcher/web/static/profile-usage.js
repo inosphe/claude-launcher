@@ -682,13 +682,16 @@
     svg.setAttribute("aria-label", "Cumulative recorded tokens by type");
     svg.style.width = "100%";
     const max = Math.max(1, ...points.map((p) => p.sums.reduce((a, b) => a + b, 0)));
-    const width = 580 / points.length;
+    const days = points.map((p) => Date.parse(`${p.day}T00:00:00Z`) / 86400000);
+    const spanDays = Math.max(1, days[days.length - 1] - days[0] + 1);
     points.forEach((p, i) => {
       let bottom = 160;
+      const x = 10 + (days[i] - days[0]) / spanDays * 580;
+      const width = ((days[i + 1] ?? (days[i] + 1)) - days[i]) / spanDays * 580;
       p.sums.forEach((value, part) => {
         const height = value / max * 145;
         const rect = document.createElementNS(SVG, "rect");
-        rect.setAttribute("x", String(10 + i * width));
+        rect.setAttribute("x", String(x));
         rect.setAttribute("y", String(bottom - height));
         rect.setAttribute("width", String(Math.max(0.2, width - 1)));
         rect.setAttribute("height", String(height));
@@ -708,7 +711,7 @@
       const line = document.createElementNS(SVG, "polyline");
       const maximum = Math.max(cost, 0.000001);
       line.setAttribute("points", points.map((p, i) =>
-        `${10 + (points.length === 1 ? 0 : i * 580 / (points.length - 1))},${90 - p.cost / maximum * 80}`).join(" "));
+        `${10 + (days[i] - days[0]) / spanDays * 580},${90 - p.cost / maximum * 80}`).join(" "));
       line.setAttribute("fill", "none");
       line.setAttribute("stroke", "#db6d28");
       line.setAttribute("stroke-width", "2");
