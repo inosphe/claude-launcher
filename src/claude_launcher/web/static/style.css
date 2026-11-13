@@ -8916,15 +8916,23 @@ body.embed #main { width: 100%; }
   #notices > .notice:nth-child(n+4) { display: none; }
   .notice.folded .notice-fold { max-height: calc(3 * 1.55 * 1em); }
 }
-/* A corner card folds to two rows on EVERY width (claunch-8czp7.4 for the
-   phone, and the reader's request of 2026-11-12 for the desktop strip:
-   「floating card 도 notification window 처럼 collapsed(expandable) 모드로」).
-   Row one is the title on one line, cut with an ellipsis, then the answer
-   presses with the toggle at the row's right end. The body, +5 min, Hide,
-   Remind, the send-to-back press and the age line are put away with the
-   fold; the toggle brings them all back. The age line goes with them for
-   the reason the phone rule put it there: the card is held to two rows, and
-   the notification window's own fold does the same with a row's age line.
+/* A corner card folds to a short collapsed shape on EVERY width
+   (claunch-8czp7.4 for the phone, and the reader's request of 2026-11-12
+   for the desktop strip: 「floating card 도 notification window 처럼
+   collapsed(expandable) 모드로」). Row one is the title on one line, cut
+   with an ellipsis; then up to two lines of the body (the reader's request
+   of 2026-11-13: 「이 상태(collapsed) 에서도 본문 몇문장정도는 출력되도록
+   해줘」 — it used to be put away entirely, so a folded card said nothing
+   about what it was about); then the answer presses with the toggle at the
+   row's right end. The rest of the body, +5 min, Hide, Remind, the
+   send-to-back press and the age line are put away with the fold; the
+   toggle brings them all back. The age line goes with them for the reason
+   the phone rule put it there: the card is held short, and the notification
+   window's own fold does the same with a row's age line.
+
+   The two-line preview is the strip's own clamp, not the five-line one the
+   panel rows take below: a strip card sits in a stack, so every line it
+   keeps is a line the cards under it lose. The fade says the body goes on.
 
    app.js (noticeFoldTwoRow) marks the strip cards this applies to — a
    neighbouring history panel row keeps the height threshold, because a row
@@ -8933,18 +8941,25 @@ body.embed #main { width: 100%; }
    These declarations sit OUTSIDE the 600px step (the phone's own copy of
    them was folded into this one block): the strip's collapsed mode is the
    desktop's now as well, and a second copy inside the media query would be
-   the same rule written twice and drift apart. A row of answers wider than
-   the card scrolls sideways instead of wrapping into a third row, and the
-   toggle stays in view at its end. */
+   the same rule written twice and drift apart. The 600px step's three-line
+   preview does not reach a strip card for the same reason — the preview
+   here is two lines on every width. A row of answers wider than the card
+   scrolls sideways instead of wrapping into a third row, and the toggle
+   stays in view at its end. */
 #notices > .notice.fold-two-row.folded > .notice-title {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-#notices > .notice.fold-two-row.folded > .notice-fold,
+#notices > .notice.fold-two-row.folded > .notice-fold {
+  max-height: calc(2 * 1.55 * 1em);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 62%, transparent);
+  mask-image: linear-gradient(to bottom, #000 62%, transparent);
+}
 #notices > .notice.fold-two-row.folded > .notice-when,
+#notices > .notice.fold-two-row.folded .notice-back-box,
 #notices > .notice.fold-two-row.folded > .gate-actions > .gate-extend,
 #notices > .notice.fold-two-row.folded > .gate-actions > .gate-aside,
-#notices > .notice.fold-two-row.folded > .gate-actions > .gate-remind,
-#notices > .notice.fold-two-row.folded > .gate-actions > .notice-back-box {
+#notices > .notice.fold-two-row.folded > .gate-actions > .gate-remind {
   display: none;
 }
 #notices > .notice.fold-two-row.folded > .gate-actions {

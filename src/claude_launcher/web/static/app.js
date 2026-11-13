@@ -68030,7 +68030,7 @@ function noticeFoldSet(node, toggle, flip) {
   toggle.title = folded
     ? "show the rest of this notice"
     : node.classList.contains("fold-two-row")
-      ? "fold this notice back to its title and answers"
+      ? "fold this notice back to its title, preview and answers"
       : "fold this notice back to a five-line preview";
 }
 

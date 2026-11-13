@@ -8,11 +8,12 @@
    「floating card 도 notification window 처럼 collapsed(expandable) 모드로」),
    so the size rule in this file now decides the notification history
    window's rows and any other non-strip surface. A strip card's own
-   collapsed mode — one row of title, one of answers, the rest behind the
-   toggle, on a phone and on a desktop alike — is what
-   tests/web/noticephonefold_browser.cjs measures. What is pinned here is
-   what the two share: a folded card still names its request and still draws
-   every answer press, and its toggle expands it and folds it again.
+   collapsed mode — one row of title, up to two lines of body, one of
+   answers, the rest behind the toggle, on a phone and on a desktop alike —
+   is what tests/web/noticephonefold_browser.cjs measures. What is pinned
+   here is what the two share: a folded card still names its request,
+   previews its body and still draws every answer press, and its toggle
+   expands it and folds it again.
 
    The fixture's step is `closure-choice`: it is the same shape of question
    (a plan gate at the round's end, ask-user with a long brief) and it still
@@ -149,13 +150,17 @@ const SHORT_ASK = {
     assert(/(?:^|\s)folded(?:\s|$)/.test(c.classes), `folded by default: ${c.classes}`);
     assert(/(?:^|\s)fold-two-row(?:\s|$)/.test(c.classes),
       `the strip's collapsed mode, not the size fold: ${c.classes}`);
-    // The strip card's fold is the two-row one: the body is a `.notice-fold`
-    // box, and the two-row rule in style.css takes it out of the picture
-    // while folded. The body is NOT a five-line preview here — a strip card
-    // has one fold, and putting the size fold under the collapsed mode would
-    // make the reader press twice to read anything.
+    // The strip card's fold is the strip's own: the body is a `.notice-fold`
+    // box that the two-row rule in style.css clamps to a two-line preview
+    // while folded (the reader's request of 2026-11-13: 「이 상태(collapsed)
+    // 에서도 본문 몇문장정도는 출력되도록 해줘」 — it used to be put away
+    // whole). It is NOT the five-line preview the panel rows take: a strip
+    // card sits in a stack, so every line it keeps hides the cards under it.
     assert(c.foldPresent, "folded: the body is in a fold box");
-    assert(!c.foldShown, "folded: the body is put away, not previewed");
+    assert(c.foldShown, "folded: the body is previewed, not put away");
+    assert(c.foldClientH > 20 && c.foldClientH <= 50,
+      `folded: the preview is at most two lines (${c.foldClientH})`);
+    assert(c.foldScrollH > c.foldClientH, "folded: the preview is cut, the rest waits behind the toggle");
     assert(c.titleShown, "folded: the title stays up");
     assert(c.actionsShown, "folded: the actions row stays up");
     for (const want of ANSWERS) {
@@ -164,9 +169,9 @@ const SHORT_ASK = {
     assert(c.toggle === "▸ more", `folded: the toggle offers more (${c.toggle})`);
     assert.deepEqual(c.presses, [...ANSWERS, "▸ more"],
       `folded: the answers and the toggle only — Hide, Remind and the back press are behind it (${c.presses})`);
-    // Two rows: the title line, the answers row, the card's own padding and
-    // borders, and the actions row's top margin.
-    assert(c.height <= 90, `folded: two rows tall (${c.height})`);
+    // The title line, the two-line preview, the answers row, the card's own
+    // padding and borders, and the actions row's top margin.
+    assert(c.height <= 150, `folded: title and answers plus the two-line preview (${c.height})`);
 
     await page.click("#notices .run-gate .notice-fold-toggle");
     await settle();
@@ -199,7 +204,9 @@ const SHORT_ASK = {
       `short card opens collapsed: ${c.classes}`);
     assert(c.toggle === "▸ more", `short card folded: the toggle offers more (${c.toggle})`);
     assert(c.titleShown, "short card folded: the title is up");
-    assert(!c.foldShown, "short card folded: the body is put away");
+    // One line of body: still a preview, and still clamped to at most two.
+    assert(c.foldShown, "short card folded: its one-line body is previewed too");
+    assert(c.foldClientH <= 50, `short card folded: at most two lines (${c.foldClientH})`);
     for (const want of ANSWERS) {
       assert(c.presses.includes(want), `short card folded: the answer ${want} is drawn`);
     }
