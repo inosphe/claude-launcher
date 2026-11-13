@@ -34363,6 +34363,14 @@ function daemonCard() {
       `this boot runs under py-spy — capture: ${prof.output || "(path unknown)"}`
     ));
   }
+  if (prof.failure) {
+    // A profiled restart whose capture never started (claunch-tjpx5): the
+    // reason was only in daemon.log, and this card is where it was asked for.
+    card.appendChild(el(
+      "p", "home-sub profiling-line",
+      `this boot was asked to run under py-spy, but the capture did not start: ${prof.failure}`
+    ));
+  }
   const restartButton = (label, mode, sessionsLine, profiling) => {
     const btn = el("button", "wf-btn force", label);
     btn.title = "planned restart of a daemon that is answering - a daemon " +

@@ -51,8 +51,12 @@ def _clean_profiling_state():
     previous test's.
     """
     profiling.note_boot("")
+    profiling._STATE["failure"] = None
+    profiling._VERSIONS.clear()
     yield
     profiling.note_boot("")
+    profiling._STATE["failure"] = None
+    profiling._VERSIONS.clear()
 
 
 def _manager() -> SessionManager:
@@ -115,6 +119,8 @@ def test_the_launcher_attaches_by_pid_instead_of_wrapping_the_daemon(monkeypatch
     assert argv[argv.index("-r") + 1] == str(profiling.RATE)
     assert argv[argv.index("-d") + 1] == str(profiling.DURATION)
     assert "--" not in argv
+    # Sampling does not stop the daemon (claunch-tjpx5).
+    assert "--nonblocking" in argv
 
 
 def test_a_launcher_without_py_spy_is_an_error(monkeypatch):
@@ -222,6 +228,7 @@ def test_the_ptrace_allowance_is_wider_then_narrowed(monkeypatch, tmp_path):
     calls = []
     fake = _FakeLibc(record=calls)
     monkeypatch.setattr(profiling.ctypes, "CDLL", lambda *a, **k: fake)
+    monkeypatch.setattr(profiling, "probe_stacks", lambda pid: "")
     started = []
 
     class FakePopen:
@@ -255,6 +262,7 @@ def test_a_profiler_that_never_attaches_leaves_no_allowance(monkeypatch, tmp_pat
     monkeypatch.setattr(profiling, "find_py_spy", lambda: "/opt/py-spy")
     calls = []
     monkeypatch.setattr(profiling.ctypes, "CDLL", lambda *a, **k: _FakeLibc(record=calls))
+    monkeypatch.setattr(profiling, "probe_stacks", lambda pid: "")
 
     class FakePopen:
         pid = 910
@@ -272,6 +280,135 @@ def test_a_profiler_that_never_attaches_leaves_no_allowance(monkeypatch, tmp_pat
     assert "exited with 1" in state["reason"]
     assert profiling.info()["active"] is False
     assert calls[-1][1] == 0             # allowance dropped
+
+
+# --------------------------------------------------------------------------- #
+# a py-spy that cannot read this interpreter (claunch-tjpx5)
+# --------------------------------------------------------------------------- #
+def _gil_host(monkeypatch, version="0.4.2"):
+    monkeypatch.setattr(profiling, "supported", lambda: True)
+    monkeypatch.setattr(profiling, "find_py_spy", lambda: "/opt/py-spy")
+    profiling._VERSIONS["/opt/py-spy"] = (
+        tuple(int(p) for p in version.split(".")) if version else None
+    )
+
+
+def test_a_free_threaded_daemon_refuses_a_py_spy_that_cannot_read_it(monkeypatch):
+    """py-spy 0.4.2 records empty stacks from a free-threaded 3.14 (230,216
+    of them at the 2026-11-13 profiled restart): refused before the restart,
+    with the reason the button shows."""
+    _gil_host(monkeypatch, "0.4.2")
+    monkeypatch.setattr(profiling, "free_threaded", lambda: True)
+    ok, reason = profiling.availability()
+    assert not ok
+    assert "free-threaded" in reason and "0.4.2" in reason
+    assert profiling.info()["available"] is False
+
+
+def test_an_unknown_py_spy_version_is_refused_on_a_free_threaded_daemon(monkeypatch):
+    _gil_host(monkeypatch, None)
+    monkeypatch.setattr(profiling, "free_threaded", lambda: True)
+    ok, reason = profiling.availability()
+    assert not ok and "unknown version" in reason
+
+
+def test_a_newer_py_spy_or_a_gil_build_is_let_through(monkeypatch):
+    _gil_host(monkeypatch, "0.4.3")
+    monkeypatch.setattr(profiling, "free_threaded", lambda: True)
+    assert profiling.availability() == (True, "")
+    _gil_host(monkeypatch, "0.4.2")
+    monkeypatch.setattr(profiling, "free_threaded", lambda: False)
+    assert profiling.availability() == (True, "")
+
+
+def test_the_version_is_read_once_per_executable(monkeypatch):
+    runs = []
+
+    def fake_run(argv, **kw):
+        runs.append(argv)
+        return types.SimpleNamespace(stdout="py-spy 0.4.2\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(profiling.subprocess, "run", fake_run)
+    assert profiling.py_spy_version("/opt/py-spy") == (0, 4, 2)
+    assert profiling.py_spy_version("/opt/py-spy") == (0, 4, 2)
+    assert runs == [["/opt/py-spy", "--version"]]
+
+
+@pytest.mark.parametrize(
+    "stdout, rc, expect",
+    [
+        ("Thread 1 (idle)\n    start_capture (profiling.py:300)\n", 0, ""),
+        ("Thread 1 (active)\nThread 2 (idle)\n", 0, "no Python frames"),
+        ("", 1, "exited with 1"),
+    ],
+)
+def test_the_stack_probe_reads_what_py_spy_printed(monkeypatch, stdout, rc, expect):
+    monkeypatch.setattr(profiling, "find_py_spy", lambda: "/opt/py-spy")
+    seen = []
+
+    def fake_run(argv, **kw):
+        seen.append(argv)
+        return types.SimpleNamespace(
+            stdout=stdout, stderr="Error: failed to get gil_thread_id" if rc else "",
+            returncode=rc,
+        )
+
+    monkeypatch.setattr(profiling.subprocess, "run", fake_run)
+    answer = profiling.probe_stacks(4321)
+    if expect:
+        assert expect in answer
+    else:
+        assert answer == ""
+    assert seen[0][:4] == ["/opt/py-spy", "dump", "--pid", "4321"]
+    assert "--nonblocking" in seen[0]
+
+
+def test_an_unreadable_interpreter_starts_no_capture_and_says_so(monkeypatch, tmp_path):
+    """The probe fails: no ``record`` is launched (it would stop the daemon
+    for 600s of empty stacks), the allowance is dropped, and :func:`info`
+    carries the reason for the page."""
+    monkeypatch.setattr(profiling, "supported", lambda: True)
+    monkeypatch.setattr(profiling, "find_py_spy", lambda: "/opt/py-spy")
+    calls = []
+    monkeypatch.setattr(profiling.ctypes, "CDLL", lambda *a, **k: _FakeLibc(record=calls))
+    monkeypatch.setattr(
+        profiling, "probe_stacks",
+        lambda pid: "py-spy read no Python frames from this daemon (every stack empty)",
+    )
+    launched = []
+    monkeypatch.setattr(
+        profiling.subprocess, "Popen", lambda *a, **k: launched.append(a) or None
+    )
+    state = profiling.start_capture(str(tmp_path / "p" / "x.raw"), wait=0.5, grace=0.05)
+    assert state["active"] is False
+    assert "no Python frames" in state["reason"]
+    assert launched == []
+    assert calls[-1][1] == 0
+    info = profiling.info()
+    assert info["active"] is False
+    assert "no Python frames" in info["failure"]
+
+
+def test_a_capture_that_starts_clears_an_earlier_failure(monkeypatch, tmp_path):
+    profiling._STATE["failure"] = "earlier"
+    monkeypatch.setattr(profiling, "supported", lambda: True)
+    monkeypatch.setattr(profiling, "find_py_spy", lambda: "/opt/py-spy")
+    monkeypatch.setattr(profiling.ctypes, "CDLL", lambda *a, **k: _FakeLibc())
+    monkeypatch.setattr(profiling, "probe_stacks", lambda pid: "")
+
+    class FakePopen:
+        pid = 911
+
+        def __init__(self, argv, **kw):
+            pass
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(profiling.subprocess, "Popen", FakePopen)
+    state = profiling.start_capture(str(tmp_path / "p" / "x.raw"), wait=2.0, grace=0.05)
+    assert state["active"] is True
+    assert profiling.info()["failure"] is None
 
 
 def test_the_allowance_is_refused_off_linux(monkeypatch):
