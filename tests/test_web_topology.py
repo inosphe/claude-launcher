@@ -695,6 +695,7 @@ CHECKS = [
         "talkpane_check.js",
         "wrapuppane_check.js",
         "planpane_check.js",
+        "planmd_check.js",
         "planpage_check.js",
         "globalscope_check.js",
         "splitframe_check.js",

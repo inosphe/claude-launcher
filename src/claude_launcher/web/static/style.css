@@ -12167,6 +12167,13 @@ a.category-ref:hover { text-decoration: underline; }
 .plan-chip { font-size: 11px; padding: 0 6px; border: 1px solid var(--plan-border); border-radius: 10px; color: var(--plan-muted); white-space: nowrap; }
 .plan-id { font-size: 11px; color: var(--plan-muted); font-family: var(--mono, monospace); white-space: nowrap; user-select: all; }
 .plan-detail { margin: 2px 0 0 4px; color: var(--plan-muted); white-space: pre-wrap; font-size: 12px; }
+/* A goal or a detail line drawn as markdown (claunch-ok72g.2): `.md-p` and
+   `.md-list` keep the report's 8px bottom margin, which is too much inside a
+   step's branch, so the pane's bodies tighten them. The renderer's own
+   `.md > :last-child { margin-bottom: 0 }` still settles the last block. */
+.plan-goal .md-p, .plan-detail .md-p { margin-bottom: 4px; }
+.plan-goal .md-list, .plan-detail .md-list { margin-bottom: 4px; padding-left: 18px; }
+.plan-goal .md-pre, .plan-detail .md-pre { margin-bottom: 4px; font-size: 0.95em; }
 .plan-option-head { display: flex; gap: 6px; align-items: baseline; }
 .plan-effect { color: #9fd8a8; }
 .plan-risk { color: #f0b37e; }

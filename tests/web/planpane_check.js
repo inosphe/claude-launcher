@@ -137,17 +137,26 @@ const ctx = vm.createContext({
 const runTimers = () => { for (const fn of timers.splice(0)) fn(); };
 vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/plan-pane.js'), 'utf8'), ctx);
 
-const all = (node) => [node, ...node.children.flatMap(c => typeof c === 'object' ? all(c) : [])];
-const text = (host) => all(host).map(n => n.textContent).join('\n');
-const buttons = (host, label) => all(host).filter(n => n.tag === 'button' && n.textContent === label);
-const input = (host, label) => all(host).filter(n => n.attributes['aria-label'] === label);
+/* A plain string where a browser makes a text node: the pane's markdown
+   fallback appends its body text that way (claunch-ok72g.2), so the walk
+   carries strings instead of dropping them. */
+const all = (node) => typeof node === 'string' ? [node]
+  : [node, ...(node.children || []).flatMap(c => all(c))];
+const text = (host) => all(host).map(n => typeof n === 'string' ? n : n.textContent).join('\n');
+/* The same with the separator folded: a line the pane draws in two nodes (an
+   option's label, then the value the renderer would have drawn) is one line
+   to the reader. */
+const flatText = (host) => text(host).replace(/\s+/g, ' ');
+const elements = (host) => all(host).filter(n => typeof n === 'object');
+const buttons = (host, label) => elements(host).filter(n => n.tag === 'button' && n.textContent === label);
+const input = (host, label) => elements(host).filter(n => n.attributes['aria-label'] === label);
 async function settle() { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)); }
 const posts = () => JSON.parse(JSON.stringify(calls.filter(c => c.method === 'POST')));
 
 (async () => {
   const host = new Element('div');
   ctx.PlanPane.mount(host, 's1', {request, onChange: () => { changes++; }}); await settle();
-  const t = text(host);
+  const t = flatText(host);
   for (const want of ['Ship X', 'X in one round', '단계 1/2 완료 · 지금: write store', '닫을 수 없음: 내 결정 대기 1건 · 세션 작업 남음 1건',
                       '결정 필요', '기대 효과: fast', '리스크: untested', '권장', '진행 중', '사람 확인', '후속 후보', '종료 조건'])
     assert(t.includes(want), `missing ${want}`);
