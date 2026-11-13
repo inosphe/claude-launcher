@@ -206,11 +206,25 @@ def derive_name(path: str, taken: Optional[Dict[str, str]] = None) -> str:
     name they will recognise in the picker. Anything the alphabet rejects
     becomes '-'; a collision with a *different* directory gets a numeric
     suffix rather than silently taking the name over.
+
+    ``beads_db.DEFAULT_BOARD`` counts as taken even when no workspace carries
+    it (claunch-6hhbz.2 defect 4). The derived name is the one path that never
+    passes :func:`check_name` — ``add`` calls that only for a name the caller
+    supplied — so a directory merely NAMED ``claunch-default`` used to register
+    a workspace under the reserved board name. ``listing()`` then drew two rows
+    with one name (``kind=default`` and ``kind=workspace``) and
+    ``/peer/beads/claunch-default`` answered for whichever resolved first.
+    Refusing the directory instead would be worse: the operator never chose the
+    name, and the directory is otherwise perfectly registrable. It gets the
+    same numeric suffix a clash would earn.
     """
+    # Imported here for the same cycle reason as check_name below.
+    from . import beads_db
+
     base = Path(path).name or Path(path).drive.rstrip(":\\/ ") or _FALLBACK_NAME
     candidate = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-") or _FALLBACK_NAME
     entries = _section() if taken is None else taken
-    if candidate not in entries:
+    if candidate != beads_db.DEFAULT_BOARD and candidate not in entries:
         return candidate
     n = 2
     while f"{candidate}-{n}" in entries:

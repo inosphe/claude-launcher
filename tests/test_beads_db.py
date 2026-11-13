@@ -393,6 +393,58 @@ def test_only_a_vouched_board_may_be_created(ws, tmp_path, monkeypatch):
     assert cli_beads.autocreatable(beads_db.default_ref(None)) is False
 
 
+def test_a_remote_board_is_never_created_on_this_machine(ws, tmp_path, monkeypatch):
+    """A remote declaration is not a root this daemon may write under (review ①).
+
+    ``listing()`` draws a remote-only declaration with ``root: ""`` and puts
+    the board's NAME in ``workspace``. ``autocreatable`` used to answer
+    ``bool(ref.workspace)``, so that row said YES; ``create_board`` then ran
+    with ``Path("")`` — which is ``Path(".")`` — and built ``.beads/`` in
+    whatever directory the caller stood in, before ``move_db(..., "")`` died
+    with ``FileNotFoundError``. Measured on the reviewed tip: 14 entries.
+
+    The HTTP path was already safe (``Board.init_board`` refuses a remote
+    name first); this is the command line's half.
+    """
+    monkeypatch.setattr(cli_beads, "repo_root", lambda cwd=None: None)
+    beads_db.set_remote("stray", "wsl-host")
+    rows = {r["board"]: r for r in beads_db.listing(None)}
+    assert rows["stray"]["transport"] == "remote"
+    ref = beads_db.BoardRef(
+        name="stray", db=rows["stray"]["db"], root=rows["stray"]["root"],
+        workspace=rows["stray"]["workspace"],
+    )
+    assert ref.root == "" and ref.db == ""
+    assert cli_beads.autocreatable(ref) is False
+    refusal = cli_beads.remote_board_error(ref)
+    assert refusal and "wsl-host" in refusal
+
+
+def test_setting_up_a_remote_board_is_refused_before_anything_is_written(
+    ws, tmp_path, monkeypatch,
+):
+    """The whole command, not only the predicate.
+
+    A matching predicate with ``init_workspace`` still calling ``init_board``
+    would keep the damage. This drives the real entry point with the caller
+    standing in a fresh directory and checks that directory afterwards.
+    """
+    monkeypatch.setattr(cli_beads, "repo_root", lambda cwd=None: None)
+    beads_db.set_remote("stray", "wsl-host")
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.chdir(caller)
+
+    def never(*a, **k):  # pragma: no cover -- reaching this is the failure
+        raise AssertionError("the runner was asked to build a remote board")
+
+    monkeypatch.setattr(cli_beads, "_subprocess_runner", never)
+    with pytest.raises(cli_beads.BeadsError) as caught:
+        cli_beads.init_workspace(["init", "--workspace", "stray"], str(caller))
+    assert "wsl-host" in str(caught.value)
+    assert not (caller / ".beads").exists(), "the caller's directory was polluted"
+
+
 # --------------------------------------------------------------------------- #
 # setting a board up in full: claunch beads init --workspace / the Settings button
 # --------------------------------------------------------------------------- #

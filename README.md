@@ -3587,9 +3587,10 @@ identity is three separate keys, and the tab reads and writes all three
 together: which file it is (`beads.boards.<name>`), which machine holds it
 (`beads.remote.<name>`), and which relays on this daemon may hand it out
 (`daemon.relays[].allow_boards`). A collapsed row is the board's name and one
-state chip (`local default`, `path set`, `remote @machine`, `problem`); an
-expanded row carries the location, the host, a **Check connection** probe and
-the per-relay hand-out boxes. A **only what differs from the default** box hides
+state chip (`local default`, `path set`, `remote @machine`, `problem`); clicking
+it (or pressing Enter on it) opens the row, which then carries the location, the
+host, a **Check connection** probe and the per-relay hand-out boxes. A **only
+what differs from the default** box hides
 the rows that are where they would be anyway. The `bd serve` block at the
 bottom is read-only and says so: its address and token file are environment
 variables (`CLAUNCH_BEADS_SERVE_ADDR`, `CLAUNCH_BEADS_SERVE_TOKEN_FILE`) and

@@ -19000,7 +19000,7 @@ async def h_beads_connection(request: web.Request) -> web.Response:
         "default_board": beads_db.DEFAULT_BOARD,
         "available": board.available(),
         "serve": serve,
-        "relays": _beads_gate_rows(),
+        "relays": _beads_gate_rows(request.app),
     })
 
 
@@ -19052,23 +19052,62 @@ def beads_relay_ready() -> bool:
     ).ready()
 
 
-def _beads_gate_rows() -> list:
+def _beads_gate_rows(app=None) -> list:
     """Each relay row and the boards it may hand out, for the tab's toggles.
 
     Assembled from the FILE (``store.relays_config``) rather than the live
     pool, because the gate is a setting and must be visible on a row whose
-    uplink happens to be down. An environment-only uplink appears with
-    ``editable: False`` — D6: it has nowhere to store the key, so the tab
-    says that instead of offering a toggle that would refuse every save.
+    uplink happens to be down. A row in the file is editable.
+
+    An ENVIRONMENT-ONLY uplink is appended with ``editable: False`` — D6's
+    third duty, and it was unreachable until this read model carried it
+    (claunch-6hhbz.2 review ③). ``store.relays_config`` walks the file and an
+    environment-only uplink has no file row by definition, so the very relay
+    ``store.migrate_default_board_allow`` RECORDS as skipped never appeared
+    here; ``editable`` was the literal ``True`` and the tab's "declared by the
+    environment" branch could never run. The list to merge is the live one
+    (``RelaySettings.state``), which already reports these as
+    ``environment_only``.
+
+    ``reason`` carries the same word the backfill wrote into its own record
+    (``"no_row"``), so the line the operator reads and the line in the log are
+    the same fact said once.
     """
     rows = []
+    file_ids = set()
     for row in store.relays_config():
+        file_ids.add(row["id"])
         rows.append({
             "id": row["id"],
             "name": row.get("name", ""),
             "url": row.get("url", ""),
             "allow_boards": list(row.get("allow_boards") or []),
             "editable": True,
+            "environment_only": False,
+            "reason": "",
+        })
+    service = app.get("relay_settings") if app is not None else None
+    if service is None:
+        return rows
+    try:
+        state = service.state() or {}
+    except Exception:      # noqa: BLE001 -- a read model, not a gate
+        return rows
+    for row in state.get("relays") or []:
+        if not row.get("environment_only"):
+            continue
+        if row.get("id") in file_ids:
+            continue
+        rows.append({
+            "id": row.get("id", ""),
+            "name": row.get("name", ""),
+            "url": row.get("url", ""),
+            # Nowhere to store the key (D6=A): the row reports nothing, and
+            # says why instead of offering a toggle that would refuse a save.
+            "allow_boards": [],
+            "editable": False,
+            "environment_only": True,
+            "reason": "no_row",
         })
     return rows
 

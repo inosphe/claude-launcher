@@ -47226,6 +47226,11 @@ let beadsConn = null;          // the last /api/beads/connection answer
 let beadsConnError = "";
 let beadsConnBusy = "";        // board name or "probe:<machine>" in flight
 let beadsConnShowAll = false;  // the "hide the defaults" filter, inverted
+//: Boards whose row is OPEN (claunch-6hhbz.2 review ④). A collapsed row is
+//: the name and its state chip alone; the location, the host, the probe and
+//: the buttons appear when the row is opened. Kept per board so a re-render
+//: (every Save, every probe) does not close what the operator just opened.
+let beadsConnExpanded = new Set();
 //: machine -> {reachable, reason, boards: [{board, ready, reason}]} — what
 //: the last "check connection" said, keyed so a re-render keeps the answer.
 let beadsProbes = {};
@@ -47334,7 +47339,29 @@ function beadsBoardChip(b) {
 
 function beadsConnectionRow(b) {
   const row = el("div", "beads-board-row beads-conn-row");
+  const expanded = beadsConnExpanded.has(b.board);
   const head = el("div", "beads-board-row-head");
+  // The head IS the toggle: the name and the chip are the collapsed row, and
+  // clicking them opens the controls (review ④ — the README described this
+  // before the code did it).
+  head.setAttribute("role", "button");
+  head.setAttribute("tabindex", "0");
+  head.setAttribute("aria-expanded", expanded ? "true" : "false");
+  head.title = expanded ? "collapse" : "open the location, host and probe";
+  const caret = el("span", "beads-conn-caret", expanded ? "▾" : "▸");
+  head.appendChild(caret);
+  const toggle = () => {
+    if (beadsConnExpanded.has(b.board)) beadsConnExpanded.delete(b.board);
+    else beadsConnExpanded.add(b.board);
+    renderWorkspaces();
+  };
+  head.addEventListener("click", toggle);
+  head.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      toggle();
+    }
+  });
   head.appendChild(el("span", "ws-name", b.board));
   head.appendChild(beadsBoardChip(b));
   if (b.unresolved) {
@@ -47346,6 +47373,7 @@ function beadsConnectionRow(b) {
     head.appendChild(note);
   }
   row.appendChild(head);
+  if (!expanded) return row;
 
   // Location: the .db field (local boards only — the host owns a remote
   // board's path) and the machine the board is hosted by.
@@ -47570,11 +47598,14 @@ function beadsGateCard() {
     if (relay.url) head.appendChild(el("span", "ws-path mono", relay.url));
     row.appendChild(head);
     if (relay.editable === false) {
+      // D6's third duty, and the branch that could not run until the read
+      // model carried environment-only uplinks (review ③). The word is the
+      // backfill record's own (`no_row`), so the screen and the log agree.
       row.appendChild(el(
-        "p", "wf-note",
-        "declared by the environment, so it has no settings row to hold " +
-        "this key — this relay cannot hand out boards. Give it a row on " +
-        "the relay settings card first."));
+        "p", "wf-note beads-gate-env",
+        `declared by the environment (${relay.reason || "no_row"}), so it ` +
+        "has no settings row to hold this key — this relay cannot hand out " +
+        "boards. Give it a row on the relay settings card first."));
       card.appendChild(row);
       continue;
     }

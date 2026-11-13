@@ -187,6 +187,37 @@ def test_the_default_board_name_is_not_a_workspace_name(home, tmp_path):
     assert workspaces.find(f"{beads_db.DEFAULT_BOARD}-2") is not None
 
 
+def test_a_directory_named_after_the_reserved_board_gets_a_suffix(home, tmp_path):
+    """The OTHER door into the reserved name: the derived one (review ②).
+
+    ``add`` calls ``check_name`` only for a name the CALLER supplied. Without
+    ``--name`` it derives one from the directory's basename, so a directory
+    merely named ``claunch-default`` registered a workspace under the reserved
+    board name — measured on the reviewed tip: ``ADDED: claunch-default``.
+    ``listing()`` then drew two rows with one name and
+    ``route_for('claunch-default')`` answered for the default board, not the
+    workspace's.
+
+    The directory is not at fault and must stay registrable, so this is the
+    same numeric suffix a name clash earns, not a refusal.
+    """
+    from claude_launcher import beads_db
+
+    d = tmp_path / beads_db.DEFAULT_BOARD
+    d.mkdir()
+    ws = workspaces.add(str(d))
+    assert ws.name == f"{beads_db.DEFAULT_BOARD}-2", ws.name
+    assert ws.path == workspaces.normalize_path(str(d))
+    # And no WORKSPACE row carries the reserved name any more (a default row
+    # needs a pinned root, so this checks the axis the leak was on).
+    named = [
+        r for r in beads_db.listing(None) if r["board"] == beads_db.DEFAULT_BOARD
+    ]
+    assert [r["kind"] for r in named if r["kind"] == "workspace"] == [], [
+        (r["kind"], r["root"]) for r in named
+    ]
+
+
 def test_an_existing_entry_carrying_the_reserved_name_is_left_alone(home, tmp_path):
     """The rule guards REGISTRATION; a file that already holds the name works.
 

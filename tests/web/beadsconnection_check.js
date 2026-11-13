@@ -1,0 +1,211 @@
+/* Settings ▸ Beads, run against the real functions from app.js.
+
+   The tab merges three keys per board — which file it is, which machine holds
+   it, which relays may hand it out — and the peer review of claunch-6hhbz.2
+   found that no harness reached any of it. `settingsworkspaces_check.js` only
+   asserted the tab exists in the strip and what the section fetches, so a
+   wrong chip word, a save that posts the wrong payload, or a collapse that
+   never collapses all stayed green.
+
+   What this measures:
+     1. the collapsed row is the name and ONE state chip, and the controls are
+        absent until it is opened (review ④: the README described this and the
+        code did not do it);
+     2. the chip vocabulary is the one the filter's promise rests on;
+     3. the gate card's Save PUTs exactly the ticked board names to that
+        relay's route, and nothing else;
+     4. an environment-only relay row says WHY it cannot hold the key and is
+        given no checkbox at all (D6 / review ③).
+*/
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const assert = require("node:assert/strict");
+const src = fs.readFileSync(
+  path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static",
+            "app.js"),
+  "utf8"
+);
+
+function slice(name) {
+  // `beadsSaveGate` is async; slicing from `function` would drop the keyword
+  // and the vm would refuse its `await`.
+  let start = src.indexOf(`async function ${name}(`);
+  if (start < 0) start = src.indexOf(`function ${name}(`);
+  if (start < 0) throw new Error(`cannot locate ${name} in app.js`);
+  let depth = 0;
+  for (let j = src.indexOf("{", start); j < src.length; j++) {
+    if (src[j] === "{") depth++;
+    else if (src[j] === "}") { depth--; if (!depth) return src.slice(start, j + 1); }
+  }
+  throw new Error(`unbalanced ${name}`);
+}
+
+/* ---- a DOM just rich enough for these builders ------------------------- */
+function el(tag, cls, text) {
+  return {
+    tag, cls: cls || "", text: text === undefined ? "" : String(text),
+    children: [], handlers: {}, attrs: {}, title: "", value: "",
+    appendChild(c) { this.children.push(c); return c; },
+    addEventListener(ev, fn) { (this.handlers[ev] = this.handlers[ev] || []).push(fn); },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    querySelectorAll(sel) { return all(this).filter((n) => n.tag === "input"
+      && (n.type || "") === "checkbox"); },
+    querySelector(sel) {
+      const m = /^label\[for="(.+)"\]$/.exec(sel);
+      if (!m) return null;
+      return all(this).find((n) => n.tag === "label" && n.htmlFor === m[1]) || null;
+    },
+  };
+}
+function all(node, out) {
+  out = out || [];
+  for (const c of node.children || []) { out.push(c); all(c, out); }
+  return out;
+}
+const textOf = (n) => [n.text, ...(n.children || []).map(textOf)].join(" ").trim();
+
+const sent = [];
+const ctx = {
+  el,
+  document: { activeElement: null },
+  CSS: { escape: (s) => String(s) },
+  beadsConn: null,
+  beadsConnError: "",
+  beadsConnBusy: "",
+  beadsConnShowAll: false,
+  beadsConnExpanded: new Set(),
+  beadsProbes: {},
+  beadsBoardsDraft: {},
+  beadsBoardSetupMissing: () => [],
+  beadsDefaultBoardName: "claunch-default",
+  renderWorkspaces: () => {},
+  refreshBeadsConnection: async () => {},
+  api: async (url, opts) => {
+    sent.push({ url, opts });
+    return { ok: true, status: 200, json: async () => ({}) };
+  },
+  globalThis: {},
+};
+vm.createContext(ctx);
+vm.runInContext(
+  ["beadsConnectionRow", "beadsBoardChip", "beadsConnectionFilterBar",
+   "beadsBoardIsNotable", "beadsGateCard", "beadsSaveGate", "beadsProbeLine"]
+    .map(slice).join("\n"),
+  ctx);
+
+/* ---- 1. collapsed vs expanded ----------------------------------------- */
+const local = {
+  board: "alpha", kind: "workspace", db: "/w/alpha/.beads/beads.db",
+  root: "/w/alpha", default_db: "/w/alpha/.beads/beads.db",
+  path_exists: true, transport: "local", host: "", exists: true,
+  configured: false,
+};
+const collapsed = ctx.beadsConnectionRow(local);
+// The row's own children: a head, and nothing else.
+assert.deepEqual(collapsed.children.map((c) => c.cls),
+  ["beads-board-row-head"],
+  "a collapsed row drew more than its name and chip");
+const head = collapsed.children[0];
+assert.equal(head.attrs["aria-expanded"], "false");
+assert.ok(textOf(head).includes("alpha"), "the collapsed row lost the board's name");
+assert.equal(head.children.filter((c) => c.cls.startsWith("badge")).length, 1,
+  "a collapsed row must carry exactly one state chip");
+
+// Opening it draws the controls.
+ctx.beadsConnExpanded.add("alpha");
+const opened = ctx.beadsConnectionRow(local);
+assert.ok(opened.children.length > 1, "the opened row drew no controls");
+assert.ok(opened.children.some((c) => c.cls === "beads-board-row-controls"),
+  "the opened row has no controls block");
+assert.equal(opened.children[0].attrs["aria-expanded"], "true");
+
+// The head is the toggle, and it flips the set the re-render reads.
+ctx.beadsConnExpanded.delete("alpha");
+const toggleRow = ctx.beadsConnectionRow(local);
+const handlers = toggleRow.children[0].handlers.click || [];
+assert.equal(handlers.length, 1, "the head is not clickable");
+handlers[0]();
+assert.equal(ctx.beadsConnExpanded.has("alpha"), true, "clicking the head did not open it");
+handlers[0]();
+assert.equal(ctx.beadsConnExpanded.has("alpha"), false, "clicking again did not close it");
+
+/* ---- 2. the chip vocabulary ------------------------------------------- */
+/* The filter's promise ("only what differs") is read off these words, so each
+   state must have its own and the README's four must all exist. */
+const chipWords = (b) => textOf(ctx.beadsBoardChip(b));
+assert.equal(chipWords(local), "local default");
+assert.equal(chipWords({ ...local, configured: true }), "path set");
+assert.equal(chipWords({ ...local, transport: "remote", host: "wsl-host" }),
+  "remote @wsl-host");
+assert.equal(chipWords({ ...local, error: "remote: refused" }), "problem");
+// A remote board is never "local default" and a problem is never silent.
+assert.notEqual(chipWords({ ...local, transport: "remote", host: "h" }), "local default");
+// The default board is always worth seeing: it is the one every directory
+// without a workspace files on, so it is never "the same as the default".
+assert.equal(ctx.beadsBoardIsNotable({ ...local, kind: "default" }), true,
+  "the default board is always notable");
+assert.equal(
+  ctx.beadsBoardIsNotable({ ...local, kind: "workspace", configured: false,
+                            transport: "local", error: null, path_exists: true }),
+  false, "a plain local board must be hidden by the default filter");
+
+/* ---- 3. the gate's Save posts exactly the ticked names ----------------- */
+ctx.beadsConn = {
+  boards: [local, { ...local, board: "beta" }],
+  relays: [{ id: "relay1", name: "host", url: "wss://r.example",
+             allow_boards: ["alpha"], editable: true, environment_only: false,
+             reason: "" }],
+};
+const gate = ctx.beadsGateCard();
+const boxes = all(gate).filter((n) => n.tag === "input");
+assert.equal(boxes.length, 2, `the gate drew ${boxes.length} boxes, not one per board`);
+assert.equal(boxes[0].checked, true, "a board already allowed is not ticked");
+assert.equal(boxes[1].checked, false);
+
+// Untick alpha, tick beta, press Save.
+boxes[0].checked = false;
+boxes[1].checked = true;
+const save = all(gate).find((n) => n.tag === "button" && n.text === "Save");
+assert.ok(save, "the gate row has no Save");
+
+(async () => {
+  await save.handlers.click[0]();
+  assert.equal(sent.length, 1, "Save issued no request");
+  assert.equal(sent[0].url, "/api/relays/relay1/allow-boards");
+  assert.equal(sent[0].opts.method, "PUT");
+  assert.deepEqual(JSON.parse(sent[0].opts.body), { boards: ["beta"] },
+    "the save posted something other than the ticked board names");
+
+/* ---- 4. an environment-only relay names its reason -------------------- */
+ctx.beadsConn = {
+  boards: [local],
+  relays: [
+    { id: "relay1", name: "host", url: "wss://r.example", allow_boards: [],
+      editable: true, environment_only: false, reason: "" },
+    { id: "envonly", name: "env", url: "wss://env.example", allow_boards: [],
+      editable: false, environment_only: true, reason: "no_row" },
+  ],
+};
+const gate2 = ctx.beadsGateCard();
+const envRow = all(gate2).find((n) => n.cls === "beads-gate-row"
+  && textOf(n).includes("envonly"));
+assert.ok(envRow, "the environment-only relay was not drawn at all");
+assert.ok(textOf(envRow).includes("no_row"),
+  "the row does not say WHY it cannot hold the key");
+assert.ok(/environment/.test(textOf(envRow)), "the row does not say where it is declared");
+// ...and it offers no checkbox: a toggle that would refuse every save is
+// worse than a line that names the reason.
+assert.equal(all(envRow).filter((n) => n.tag === "input").length, 0,
+  "the environment-only row offered a toggle it can never save");
+// The editable row beside it still does.
+const fileRow = all(gate2).find((n) => n.cls === "beads-gate-row"
+  && textOf(n).includes("relay1"));
+assert.ok(all(fileRow).filter((n) => n.tag === "input").length > 0,
+  "the editable row lost its boxes");
+
+console.log("beadsconnection_check: ok");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
