@@ -3046,6 +3046,23 @@ params(워크플로에서는 같은 이름의 시작 입력): `issue`(필수, �
 HTTP 호출자는 `s15`를 줄 수 있으므로 원문으로 키를 잡으면 같은 슬롯이 두 항목이 되고,
 적용 뒤 `forget`이 스윕의 낡은 판정을 남긴다(`daemon/cflow2_definition._key`).
 
+판정을 버리는 자리는 셋이고, 셋 다 「그 런이 이제 무엇을 실행하는가」가 바뀌는 순간이다
+(claunch-wlk4s):
+
+1. **사람이 적용했을 때** (`POST /api/cflow2/definition-update`, `daemon/api.py`) — 적용
+   직후 같은 슬롯을 다시 재어 응답에 싣는다.
+2. **회차가 정의를 다시 읽었을 때** (`runtime.start_next_round`) — `recur: {auto: true}`
+   슬롯의 다음 회차는 `_next_round_chart`가 디스크에서 정의를 다시 읽어 시작하므로, 그
+   런은 이미 새 정의로 돈다. `reloaded`가 참일 때만 버린다: 정의를 못 읽어 스냅숏으로
+   떨어진 회차(`reloaded` 거짓)는 이전 판정이 여전히 참이다.
+3. **`rounds: true` 루프의 회차 반복은 버리지 않는다.** 그 루프는 차트를 바꾸지 않고
+   입력만 되돌리므로(`runtime._loop_iterate`), 판정이 재는 대상이 그대로다 — 여기서
+   버리면 진짜 갱신 필요가 화면에서 사라진다.
+
+2를 빠뜨리면 기동 스윕이 `differs`로 잰 런이 다음 회차에서 자연히 새 정의로 옮겨간
+뒤에도 카드가 계속 「누르세요」라고 말하고, 눌러도 `applied=false`(「already runs this
+definition」)만 돌아온다.
+
 표면은 넷이다: `GET /api/cflow2/definition-check`(판정), `POST
 /api/cflow2/definition-update`(적용, 거절은 409와 어긋난 프레임), 세션 헤더바의
 `⇧` 컨트롤(`web/static/cflow2def.js`), 그리고 왼쪽 세션 목록 카드의 `⇧` 마크
@@ -3054,6 +3071,20 @@ HTTP 호출자는 `s15`를 줄 수 있으므로 원문으로 키를 잡으면 �
 않는다. 판정 자체는 `DefinitionUpdateUi.stateOf` 한 곳에서 나오므로 두 표면이 같은
 런에 대해 다른 답을 그릴 수 없다. 자리가 없는 프레임이 있으면 헤더에서 누른 색이
 호박색이고, 눌러도 서버가 409로 어긋난 프레임을 돌려준다.
+
+**색은 보조 신호이고, 형태가 1차 신호다** (claunch-wlk4s). `differs`(적용 가능)와
+`mismatch`(적용 불가)는 같은 `⇧` 글리프를 쓰므로, 색만으로는 그 둘을 배운 사람에게만
+구별된다. 적용 불가 쪽에 사선 한 획을 `::after`로 얹는다 — rail 마크와 헤더 칩이 같은
+획을 쓰고(`style.css`), `position: absolute`라 레일 줄의 렌더 폭을 바꾸지 않는다. 획은
+`currentColor`이므로 자기 색에서 벗어나지 않고, `pointer-events: none`이라 링크 클릭을
+먹지 않는다.
+
+두 표면은 **부착된 세션이 바뀔 때** 다시 그려진다. 레일 행은 목록을 다시 만들 때
+`applyCflow2Badges`가 행마다 값을 읽어 맞지만, 헤더의 칩은 `app.js`의
+`renderTermNote()`가 그린다 — 세 attach 경로(`freshAttach`·`restoreTerminal`·
+`snapshotAttach`)와 매 폴링이 이 함수를 부르므로, rail 응답이 그대로인 채 세션만
+바뀌어도 칩이 따라온다(`refreshCflow2Rail()`의 시그니처 조기반환은 이 자리를 덮지
+않는다).
 
 레일의 마크는 **버튼이 아니라 표시**다. 카드 전체가 이미 그 런의 페이지로 가는
 링크이므로, 그 위에 누를 것을 얹으면 링크 클릭을 삼켜야 한다. 적용은 헤더의
