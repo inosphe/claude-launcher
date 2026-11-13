@@ -249,7 +249,7 @@ function makePlanPage({root, request}) {
       card.append(head,
                   inlineLine("p", "기대 효과: ", o.effect, "plan-effect"),
                   inlineLine("p", "리스크: ", o.risk, "plan-risk"));
-      if (o.rejected) card.append(node("p", "배제 이유: " + o.rejected, "plan-rejected"));
+      if (o.rejected) card.append(inlineLine("p", "배제 이유: ", o.rejected, "plan-rejected"));
       opt.append(card);
       const mine = children.filter(c => c.under === o.label);
       if (mine.length) {
