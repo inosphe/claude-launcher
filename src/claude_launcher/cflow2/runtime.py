@@ -1817,6 +1817,24 @@ def start_next_round(cwd: Optional[str] = None, scope: Optional[str] = None,
         return None  # a start won the race, or the slot changed meanwhile
     note("round_auto_started", cwd=str(st.cwd), scope=st.scope, round=nxt.get("round"),
          previous=state.get("run_id"), reloaded=reloaded)
+    if reloaded:
+        # The slot now runs whatever the layers resolve NOW, so a definition
+        # verdict measured against the previous round's snapshot is stale:
+        # it would keep offering an update the run already has, and a press
+        # would answer "already runs this definition" (claunch-wlk4s).
+        # This is the ONLY place a definition is replaced outside a person's
+        # press -- the ``rounds: true`` loop (`_loop_iterate`) keeps its chart
+        # and so keeps its verdict valid. A fallback to the snapshot
+        # (`reloaded` false) also keeps it. The import stays inside the
+        # branch, the way this module's other daemon reaches do
+        # (``run_probe`` just below): importing it at module scope would make
+        # every ``cflow2`` user pay for a daemon module it never touches.
+        try:
+            from ..daemon import cflow2_definition
+
+            cflow2_definition.forget(str(st.cwd), st.scope)
+        except Exception:  # noqa: BLE001 - a stale verdict is not worth a start
+            pass
     return {"workflow": payload.get("workflow"), "run": payload.get("run"),
             "round": nxt.get("round"), "driver": driver_of(state) or None,
             "previous": state.get("run_id")}

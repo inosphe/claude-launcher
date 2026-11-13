@@ -7868,9 +7868,16 @@ function renderTermHandle() {
    so a write that says what it already said buys a re-measure of the whole
    bar five seconds at a time for nothing. */
 function renderTermNote() {
-  // The sub procedure chip beside it follows the same session switches and
-  // polls (subprocs.js); it writes only when what it shows changed.
+  // The two chips beside it follow the same session switches and polls, and
+  // each writes only when what it shows changed. They are painted HERE
+  // rather than only from refreshCflow2Rail(), because that one returns
+  // early when the rail's answer has not moved (`sig === cflow2RailSig`) --
+  // so a reader who switches sessions between two polls used to keep the
+  // previous session's chips while the rail rows beside them were already
+  // right (claunch-wlk4s). This function is called by all three attach
+  // paths (freshAttach, restoreTerminal, snapshotAttach) and on every poll.
   globalThis.SubprocUi?.header();
+  globalThis.DefinitionUpdateUi?.header();
   const chip = $("term-note");
   if (!chip) return;
   const s = currentName
