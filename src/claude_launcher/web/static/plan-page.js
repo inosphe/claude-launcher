@@ -205,7 +205,8 @@ function makePlanPage({root, request}) {
     const label = node("div", null, "ptree-label");
     if (n.detail) label.setAttribute("title", n.detail);
     if (n.kind === "decision") {
-      const chip = decided ? (n.auto ? "자동 선택됨" : "결정됨") : inactive ? "대기 (상위 안 미선택)" : "결정 필요";
+      const chip = decided ? (n.auto ? "자동 선택됨" : "결정됨")
+        : inactive ? "대기 (상위 안 미선택)" : n.rediscussed ? "재논의 요청됨" : "결정 필요";
       label.append(node("span", "◆", "ptree-mark"), node("span", n.title, "plan-title"),
                    node("span", chip, "plan-chip" + (decided && n.auto ? " plan-chip-auto" : "")));
     } else {

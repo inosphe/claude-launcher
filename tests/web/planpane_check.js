@@ -110,10 +110,16 @@ async function request(raw, method = 'GET', body) {
     const doc = body.session === 's2' ? plan2 : plan;
     const node = [...doc.steps, ...doc.closure].find(n => n.id === m[1]);
     if (conflictOn === node.id) {
-      conflictOn = null; node.rev += 1; node.title = 'storage, reworded';
+      conflictOn = null; node.rev += 1; node.title = 'storage, reworded'; delete node.rediscussed;
       throw Object.assign(Error(`node ${node.id} is at rev ${node.rev}`), {status: 409, body: {current: plan}});
     }
     assert.strictEqual(body.rev, node.rev, `stale rev for ${node.id}`);
+    if (body.choice === '결정 불가 - 재논의 요망') {
+      // the store's own choice (claunch-fiv0g): no result, the decision stays
+      // open and waiting, and the request rides the node
+      node.result = null; node.rediscussed = {note: body.note, at: 'x'};
+      return {node};
+    }
     node.result = {choice: body.choice, verdict: body.verdict, action: body.action, note: body.note};
     return {node};
   }
@@ -174,6 +180,27 @@ const posts = () => JSON.parse(JSON.stringify(calls.filter(c => c.method === 'PO
   assert.deepStrictEqual(optionClasses(), ['ptree-node ptree-option ptree-unchosen ptree-recommended',
                                            'ptree-node ptree-option ptree-chosen']);
   assert(text(host).includes('선택됨'));
+
+  // The store's 「결정 불가 - 재논의 요망」 (claunch-fiv0g): a button under the
+  // options, offering the choice even after a pick (it sets that pick aside).
+  // The plan here carries no server descriptor, so the pane's own label is drawn.
+  assert.strictEqual(buttons(host, '결정 불가 - 재논의 요망').length, 1);
+  buttons(host, '결정 불가 - 재논의 요망')[0].onclick(); await settle();
+  assert.deepStrictEqual(posts().slice(-1)[0], {path: '/api/plan/node/d1/decide', method: 'POST',
+    body: {session: 's1', note: '', rev: 2, choice: '결정 불가 - 재논의 요망'}});
+  assert(text(host).includes('재논의 요망 — 세션이 이 결정을 다시 설계하는 중입니다'));
+  assert(text(host).includes('재논의 요청됨'));
+  assert.strictEqual(buttons(host, '결정 불가 - 재논의 요망').length, 0, 'one request at a time');
+  assert.deepStrictEqual(optionClasses(), ['ptree-node ptree-option ptree-recommended', 'ptree-node ptree-option'],
+    'the pick was set aside with the request');
+  // The session's rewrite brings the button back; a server-supplied label and
+  // description are used as sent (the request itself is dropped, as a rewrite does).
+  delete plan.steps[1].rediscussed;
+  plan.steps[1].rediscuss = {label: '다시 논의해 주세요', description: '서버가 준 설명'};
+  ctx.PlanPane._view().open(); await settle();
+  assert.strictEqual(buttons(host, '다시 논의해 주세요').length, 1);
+  assert(text(host).includes('서버가 준 설명'));
+  delete plan.steps[1].rediscuss;
 
   // A 409: the session reworded the node; the pane reloads and says so.
   plan.steps[1].result = null;

@@ -157,6 +157,10 @@ async function settle() { for (let i = 0; i < 10; i++) await new Promise(resolve
                {label: 'C', effect: 'cheap', risk: 'brittle', rejected: 'no backup path'}],
      children: [{id: 'h2', kind: 'decision', title: 'migrate on B', under: 'B', options: [{label: 'X', effect: 'x', risk: 'x'}], children: []},
                 {id: 'h3', kind: 'step', title: 'common step', status: 'todo', children: []}]},
+    // claunch-fiv0g: the user could not decide and asked for a re-discussion
+    {id: 'h4', kind: 'decision', title: 'naming',
+     options: [{label: 'X', effect: 'x', risk: 'x'}, {label: 'Y', effect: 'y', risk: 'y'}],
+     rediscussed: {note: 'too vague', at: 'x'}, children: []},
   ];
   ctx.PlanPage._view().open(); await settle();
   const h1 = byTitle('layout');
@@ -171,6 +175,10 @@ async function settle() { for (let i = 0; i < 10; i++) await new Promise(resolve
   assert(hText(hb[1]).includes('migrate on B') && hText(hb[1]).includes('선택되지 않은 안의 하위 항목'));
   assert(all(hb[1]).some(n => n.tag === 'li' && String(n.className).includes('ptree-inactive')));
   assert(!hText(hb[0]).includes('migrate on B'));
+  // a decision the user asked to re-discuss says so, and is still undecided
+  const h4 = byTitle('naming');
+  assert.strictEqual(h4.className, 'ptree-node ptree-decision ptree-undecided');
+  assert(hText(h4).includes('재논의 요청됨') && !hText(h4).includes('결정 필요'));
 
   JOINT.groups[0].members[1].tree = savedTree;
   ctx.PlanPage._view().open(); await settle();
