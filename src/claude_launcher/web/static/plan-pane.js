@@ -4,8 +4,12 @@
    an expected effect and a risk, and the closure items (checks a person
    makes by hand, followup candidates) that keep it open. Here the user reads
    it, picks a branch, checks an item, disposes of a followup or comments;
-   each is typed into the session (daemon/plan_api.py). All session text
-   uses textContent.
+   each is typed into the session (daemon/plan_api.py). Section headings,
+   chips and one-line titles use textContent; the body lines a session writes
+   (a step's detail, the plan's goal, an option's effect and risk) draw
+   through the page's markdown renderer (app.js mdInto / mdInline, which
+   build nodes and never parse HTML) and fall back to textContent where that
+   renderer is not loaded (claunch-ok72g.2).
 
    Every decision names the node's rev the pane last read; a 409 means the
    session reworded it, and the pane reloads so the user decides on what it
@@ -60,6 +64,34 @@ function planNode(tag, text, cls) {
   if (text != null) n.textContent = text;
   if (cls) n.className = cls;
   return n;
+}
+
+/* A body line of the plan, drawn as markdown (claunch-ok72g.2). The page's
+   renderer (app.js mdInto) builds nodes and never parses HTML, so a session's
+   own words are shown as markdown and nothing else runs. A page that loads
+   this module without app.js keeps the text as it is, which is what this pane
+   showed before.
+   `cls` carries the plan-* body class; `md` gives the renderer's own block
+   spacing (.md > :first-child / :last-child in style.css). */
+function planBody(text, cls) {
+  const n = planNode("div", null, cls + " md");
+  const src = text == null ? "" : String(text);
+  if (typeof globalThis.mdInto === "function") return globalThis.mdInto(n, src);
+  n.append(src);
+  return n;
+}
+
+/* The same for a line that keeps a label in front of it (an option's
+   기대 효과 / 리스크): the label stays as the line's first text, the value
+   draws inline, and a line break the session wrote stays a break. */
+function planInline(parent, text) {
+  const src = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
+  if (typeof globalThis.mdInline !== "function") { parent.append(src); return parent; }
+  src.split("\n").forEach((line, k) => {
+    if (k) parent.append(document.createElement("br"));
+    for (const part of globalThis.mdInline(line)) parent.append(part);
+  });
+  return parent;
 }
 
 /* One line saying what the user decided on a node, or null. */
@@ -300,8 +332,8 @@ function makePlanPane({root, session, request, onChange, nested}) {
     if (o.recommended) head.append(node("span", "권장", "plan-chip"));
     if (chosen) head.append(node("span", auto ? "자동 선택됨" : "선택됨", "plan-chip" + (auto ? " plan-chip-auto" : "")));
     card.append(head,
-      node("p", "기대 효과: " + o.effect, "plan-effect"),
-      node("p", "리스크: " + o.risk, "plan-risk"));
+      planInline(node("p", "기대 효과: ", "plan-effect"), o.effect),
+      planInline(node("p", "리스크: ", "plan-risk"), o.risk));
     if (o.rejected) card.append(node("p", "배제 이유: " + o.rejected, "plan-rejected"));
     else if (!chosen && !inactive && !readOnly) card.append(button("이 안 선택", () => act(n.id, {rev: n.rev, choice: o.label}, `「${o.label}」을 선택해 세션에 전달했습니다`), null, `opt:${n.id}:${o.label}`));
     li.append(card);
@@ -323,7 +355,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
       ? label("◆", n.result ? (auto ? "자동 선택됨" : "결정됨")
               : inactive ? "대기 (상위 안 미선택)" : n.rediscussed ? "재논의 요청됨" : "결정 필요", n.title, n.id)
       : label(STEP_MARK[n.status] || STEP_MARK.todo, PLAN_STEP_STATUS[n.status] || n.status || "예정", n.title, n.id));
-    if (n.detail) li.append(node("p", n.detail, "plan-detail"));
+    if (n.detail) li.append(planBody(n.detail, "plan-detail"));
     if (isDecision) {
       const opts = node("ul", null, "ptree plan-options-tree");
       for (const o of n.options || []) opts.append(optionBranch(n, o, inactive));
@@ -367,7 +399,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
     li.append(label(n.result ? (verify && n.result.verdict === "deferred" ? "–" : "●") : "○", verify ? "사람 확인" : "후속 후보", n.title, n.id));
     const from = fromChip(n);
     if (from) li.append(from);
-    if (n.detail) li.append(node("p", n.detail, "plan-detail"));
+    if (n.detail) li.append(planBody(n.detail, "plan-detail"));
     const row = node("div", null, "plan-actions");
     if (readOnly) {
       // a sealed round: what was decided, no controls
@@ -393,7 +425,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
   function noteItem(n) {
     const li = node("li", null, "ptree-node ptree-closure ptree-st-skipped plan-item plan-note-item");
     li.append(label("·", "참고", n.title, n.id));
-    if (n.detail) li.append(node("p", n.detail, "plan-detail"));
+    if (n.detail) li.append(planBody(n.detail, "plan-detail"));
     if (readOnly) { tail(n, li); return li; }   // a sealed round: no controls
     const row = node("div", null, "plan-actions");
     for (const a of PLAN_ACTIONS.filter(a => NOTE_ACTIONS.includes(a.id)))
@@ -486,7 +518,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
         el.append(shell); return;
       }
     }
-    if (p.goal) shell.append(node("p", p.goal, "plan-goal"));
+    if (p.goal) shell.append(planBody(p.goal, "plan-goal"));
     shell.append(node("p", `단계 ${s.done}/${s.steps} 완료` + (s.current ? ` · 지금: ${s.current}` : ""), "plan-progress"), verdictLine(s));
 
     shell.append(node("h4", "계획", "plan-section"));
