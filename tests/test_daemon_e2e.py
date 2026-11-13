@@ -131,6 +131,7 @@ def test_sessions_json_persistence(home, tmp_path):
     async def run():
         mgr = _manager()
         mgr.create(SessionDef(name="keep", harness="py", cwd=str(tmp_path)))
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = db.open_default().load_all()
         assert entries[0]["def"]["name"] == "keep"
         assert entries[0]["was_running"] is True
@@ -230,6 +231,7 @@ def test_codex_conversation_id_is_claimed_and_persisted(
         assert session.sdef.conversation_id is None
         await _settled(lambda: session.sdef.conversation_id)
         assert session.sdef.conversation_id == "codex-thread-1"
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = db.open_default().load_all()
         assert entries[0]["def"]["conversation_id"] == "codex-thread-1"
         await mgr.shutdown_all()
@@ -269,6 +271,7 @@ def test_codex_conversation_id_is_retried_after_a_slow_rollout(
         await _settled(lambda: session.sdef.conversation_id)
         assert session.sdef.conversation_id == "codex-thread-late"
         assert sorted(attempts) == [0, 2.0]
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = db.open_default().load_all()
         assert entries[0]["def"]["conversation_id"] == "codex-thread-late"
 
@@ -371,6 +374,7 @@ def test_codex_new_claim_retries_until_the_rollout_appears(
         # ...until an ordinary listing poll runs the claim's retry scan.
         mgr.list()
         assert session.sdef.conversation_id == "codex-thread-2"
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = db.open_default().load_all()
         assert entries[0]["def"]["conversation_id"] == "codex-thread-2"
         await mgr.shutdown_all()
@@ -416,6 +420,7 @@ def test_pi_new_repins_to_the_file_pi_created(home, tmp_path, monkeypatch):
         assert session.sdef.conversation_id == "old-pin"  # nothing written yet
         mgr.list()  # a dashboard poll settles the claim
         assert session.sdef.conversation_id == "2026-09-15T01-00-00-000Z_newpi"
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = db.open_default().load_all()
         assert entries[0]["def"]["conversation_id"] == (
             "2026-09-15T01-00-00-000Z_newpi"
@@ -458,6 +463,7 @@ def test_repin_conversation_moves_the_pin_and_drops_pending_claims(
         }
         assert session.sdef.conversation_id == "new-id"
         assert "c1" not in mgr._pending_claims
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = db.open_default().load_all()
         assert entries[0]["def"]["conversation_id"] == "new-id"
 
@@ -667,6 +673,7 @@ def test_an_ending_is_recorded_when_it_lands_not_at_the_next_shutdown(
         mgr.kill("killed")
         await killed.wait_for("exited", timeout=10.0, threshold=0.5)
 
+        mgr.flush_persist()  # the registry write runs off the loop
         entries = {e["def"]["name"]: e for e in db.open_default().load_all()}
         assert entries["selfquit"]["was_running"] is False
         assert entries["killed"]["was_running"] is False

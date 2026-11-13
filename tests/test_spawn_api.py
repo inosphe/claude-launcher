@@ -113,6 +113,7 @@ def test_score_goal_defaults_creation_children_and_user_rating(home, tmp_path, m
                 assert resp.status == 200, doc
                 assert doc["score_goal"][kind] == want
                 assert getattr(mgr.get("rated").sdef, key) == want
+            mgr.flush_persist()  # the registry write runs off the loop
             saved = next(row["def"] for row in mgr._store.load_all() if row["def"]["name"] == "rated")
             restored = SessionDef.from_dict(saved)
             assert restored.user_reward == 1 and restored.user_penalty == 1
