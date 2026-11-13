@@ -34616,12 +34616,12 @@ function openSettings(section) {
   refreshPtyHostSetting();
   refreshTestOutputDir();
   refreshLoopLagSetting();
-  refreshDelegateSetting();
   refreshLoginLifetime();
   refreshSweepBatchSetting();
   refreshKeySwitchSetting();
   refreshWebdebugSetting();
   refreshModelTiers();
+  refreshRoutingSlots();
   refreshProviderAffinity();
 }
 
@@ -42250,12 +42250,12 @@ function renderWorkspaces() {
   view.appendChild(ptyHostSettingCard());
   view.appendChild(testOutputDirCard());
   view.appendChild(loopLagSettingCard());
-  view.appendChild(delegateSettingCard());
   view.appendChild(loginLifetimeCard());
   view.appendChild(sweepBatchSettingCard());
   view.appendChild(keySwitchSettingCard());
   view.appendChild(webdebugSettingCard());
   view.appendChild(modelTiersCard());
+  view.appendChild(routingSlotsCard());
   view.appendChild(providerAffinityCard());
 
   refocusSettingsField(focused, sel);
@@ -45104,93 +45104,6 @@ function loopLagSettingCard() {
   return card;
 }
 
-/* Delegated child session (claunch-yl0to) -- daemon.delegate_profile and
-   daemon.delegate_model, read and written with GET/PUT /api/delegate-setting.
-   improv-worker-v2 with session_routing on hands an easy task to a forked
-   child on this profile and model preset; a run's start inputs of the same
-   names take precedence. Empty selection restores the built-in default. */
-let delegateSetting = {
-  profile: "", model: "", defaults: {}, profiles: [], presets: [],
-  loaded: false, error: "", busy: false,
-};
-
-function takeDelegateSetting(data) {
-  Object.assign(delegateSetting, {
-    profile: data.profile || "", model: data.model || "",
-    defaults: data.defaults || {}, profiles: data.profiles || [],
-    presets: data.presets || [], loaded: true, error: "",
-  });
-}
-
-async function refreshDelegateSetting() {
-  try {
-    const resp = await api("/api/delegate-setting");
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-    takeDelegateSetting(data);
-  } catch (err) {
-    delegateSetting.error = String(err);
-  }
-  if (wsOpen) renderWorkspaces();
-}
-
-async function saveDelegateSetting(field, value) {
-  delegateSetting.busy = true;
-  renderWorkspaces();
-  try {
-    const resp = await api("/api/delegate-setting", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ [field]: value || null }),
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-    takeDelegateSetting(data);
-  } catch (err) {
-    delegateSetting.error = String(err);
-  }
-  delegateSetting.busy = false;
-  renderWorkspaces();
-}
-
-function delegateSelect(id, field, current, choices, fallback) {
-  const select = document.createElement("select");
-  select.id = id;
-  select.disabled = delegateSetting.busy;
-  const options = [["", `default (${fallback || "none"})`], ...choices.map((c) => [c, c])];
-  if (current && !choices.includes(current)) options.push([current, `${current} (missing)`]);
-  for (const [value, label] of options) {
-    const opt = document.createElement("option");
-    opt.value = value;
-    opt.textContent = label;
-    select.appendChild(opt);
-  }
-  select.value = current === fallback ? "" : current;
-  select.addEventListener("change", () => saveDelegateSetting(field, select.value));
-  return select;
-}
-
-function delegateSettingCard() {
-  const st = delegateSetting;
-  const card = el("section", "ws-add delegate-settings");
-  card.appendChild(el("h3", null, "Delegated child session (session routing)"));
-  card.appendChild(el("p", "wf-note",
-    "improv-worker-v2 with session_routing on hands an easy task to a forked " +
-    "child session on this profile and model preset. A run's delegate_profile " +
-    "and delegate_model inputs take precedence. Same settings as claunch daemon " +
-    "config delegate_profile / delegate_model."));
-  if (st.error) card.appendChild(el("p", "error", st.error));
-  if (!st.loaded) {
-    card.appendChild(el("p", "wf-note", "reading…"));
-    return card;
-  }
-  const profile = el("label", "delegate-field", "Profile ");
-  profile.appendChild(delegateSelect("delegate-profile", "profile", st.profile, st.profiles, st.defaults.profile));
-  const model = el("label", "delegate-field", " Model preset ");
-  model.appendChild(delegateSelect("delegate-model", "model", st.model, st.presets, st.defaults.model));
-  card.append(profile, model);
-  return card;
-}
 
 /* Browser login lifetime (claunch-vagw7) -- daemon.web_login_lifetime_days,
    read and written with GET/PUT /api/login-lifetime. The daemon reads it
@@ -45725,6 +45638,9 @@ let modelTiers = {
   loaded: false, error: "", busy: false,
 };
 let modelTiersTierDraft = "";
+// Tier renames not yet saved, {old: new}: the PUT sends them so the routing
+// slots inheriting a renamed tier follow it in the same write (claunch-cvife.1).
+let modelTiersRenames = {};
 let modelTiersAddError = "";
 // The tier whose name is being edited, the draft and its refusal.
 let modelTiersRename = { id: "", draft: "", error: "" };
@@ -45771,12 +45687,17 @@ async function saveModelTiers() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         tiers: modelTiers.block.tiers, active: modelTiers.block.active,
+        renames: modelTiersRenames,
       }),
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     takeModelTiers(data);
+    modelTiersRenames = {};
+    // A rename or delete changes what an inheriting slot resolves to.
+    if (typeof refreshRoutingSlots === "function") refreshRoutingSlots();
   } catch (err) {
+    modelTiersRenames = {};
     failed = String(err);
     await refreshModelTiers();  // the PUT did not land; go back to stored state
     modelTiers.error = failed;
@@ -45893,14 +45814,15 @@ function modelTiersMoveTier(index, delta) {
   return true;
 }
 
-/* Who uses tier `id`: rows of {kind, name, where, label}. A list, so a kind
-   other than fleet presets (the routing slots of claunch-cvife.1) adds rows
-   without the card changing shape. */
+/* Who uses tier `id`: rows of {kind, name, where, label}: fleet preset groups
+   (kind "fleet-preset") and routing slots inheriting the tier (kind "slot",
+   claunch-cvife.1 -- `where` is the slot's strategy). */
 function modelTiersRefsFor(id) {
   return (modelTiers.references || {})[id] || [];
 }
 
 function modelTiersRefLabel(ref) {
+  if (ref.kind === "slot") return `routing slot ${ref.name} (${ref.where || "manual"})`;
   const kind = ref.kind === "fleet-preset" ? "fleet preset" : ref.kind;
   const where = ref.label || ref.where;
   return where ? `${kind} ${ref.name} › ${where}` : `${kind} ${ref.name}`;
@@ -45911,9 +45833,23 @@ function modelTiersRefLabel(ref) {
 function modelTiersRefWarning(id, action) {
   const refs = modelTiersRefsFor(id);
   if (!refs.length) return "";
-  return `Tier '${id}' is used by ${refs.map(modelTiersRefLabel).join(", ")}. ` +
-    `Those references name the tier by id and will not follow the ${action}: ` +
-    `they will point at a tier that no longer exists.`;
+  const slots = refs.filter((r) => r.kind === "slot");
+  const others = refs.filter((r) => r.kind !== "slot");
+  const parts = [];
+  if (others.length) {
+    parts.push(`Tier '${id}' is used by ${others.map(modelTiersRefLabel).join(", ")}. ` +
+      `Those references name the tier by id and will not follow the ${action}: ` +
+      `they will point at a tier that no longer exists.`);
+  }
+  if (slots.length) {
+    parts.push(action === "rename"
+      ? `${slots.map(modelTiersRefLabel).join(", ")} inherit${slots.length === 1 ? "s" : ""} ` +
+        `'${id}' and will follow the rename.`
+      : `${slots.map(modelTiersRefLabel).join(", ")} inherit${slots.length === 1 ? "s" : ""} ` +
+        `'${id}': after the delete ${slots.length === 1 ? "it resolves" : "they resolve"} ` +
+        `to nothing and the spawn falls back as the workflow says, until the slot is changed.`);
+  }
+  return parts.join("\n\n");
 }
 
 /* A new tier id's refusal, or "" when `id` may name a tier. `except` is the
@@ -45955,6 +45891,12 @@ function modelTiersCommitRename(tier) {
     active[id] = active[tier.id];
     delete active[tier.id];
   }
+  // A chain (a -> b, then b -> c) is one move a -> c for the server.
+  let from = tier.id;
+  for (const [old, now] of Object.entries(modelTiersRenames)) {
+    if (now === tier.id) { from = old; delete modelTiersRenames[old]; }
+  }
+  modelTiersRenames[from] = id;
   tier.id = id;
   modelTiersRename = { id: "", draft: "", error: "" };
   saveModelTiers();
@@ -46282,6 +46224,262 @@ function modelTiersYamlPanel() {
     if (modelTiersYaml.error) wrap.appendChild(el("p", "error", modelTiersYaml.error));
   }
   return wrap;
+}
+
+/* Routing slots (claunch-cvife.1) -- GET/PUT /api/routing-slots. A workflow
+   declares where it spawns sessions (routing_slots: in its definition:
+   improv-worker-v2's delegated child and reviewer, improv-leader-v2's sweep
+   watcher); per slot the card picks a mode: the declared default, one fixed
+   profile, the slot's own tier (entries + strategy) or a global model tier
+   inherited by id (entries follow the tier; the slot keeps its strategy).
+   A run's start input for the slot (delegate_route / reviewer_route) still
+   wins over this. Every strategy first drops entries that do not launch or
+   whose cached quota reading is spent; the preview line is what the slot
+   resolves to now (without moving a rotation cursor). */
+let routingSlots = {
+  slots: [], tiers: [], tier_entries: {}, modes: [], strategies: [],
+  profiles: [], harnesses: {}, models: {}, models_by_harness: {}, presets: [],
+  loaded: false, error: "", busy: false,
+};
+
+function takeRoutingSlots(data) {
+  Object.assign(routingSlots, {
+    slots: data.slots || [], tiers: data.tiers || [], tier_entries: data.tier_entries || {},
+    modes: data.modes || [], strategies: data.strategies || [],
+    profiles: data.profiles || [], harnesses: data.harnesses || {},
+    models: data.models || {}, models_by_harness: data.models_by_harness || {},
+    presets: data.presets || [], loaded: true, error: "",
+  });
+}
+
+async function refreshRoutingSlots() {
+  try {
+    const resp = await api("/api/routing-slots");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeRoutingSlots(data);
+  } catch (err) {
+    routingSlots.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+/* The PUT replaces every setting: send each row's setting (null clears). */
+async function saveRoutingSlots() {
+  routingSlots.busy = true;
+  renderWorkspaces();
+  const slots = {};
+  for (const row of routingSlots.slots) slots[row.id] = row.setting || null;
+  let failed = "";
+  try {
+    const resp = await api("/api/routing-slots", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slots }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeRoutingSlots(data);
+    // A slot inheriting a tier is a reference the tier card warns about.
+    if (typeof refreshModelTiers === "function") refreshModelTiers();
+  } catch (err) {
+    failed = String(err);
+    await refreshRoutingSlots();
+    routingSlots.error = failed;
+  }
+  routingSlots.busy = false;
+  renderWorkspaces();
+}
+
+function routingSlotSelect(cls, current, options, onChange) {
+  const select = document.createElement("select");
+  select.className = cls;
+  select.disabled = routingSlots.busy;
+  const values = options.map((o) => (Array.isArray(o) ? o : [o, o]));
+  if (current && !values.some(([v]) => v === current)) values.push([current, `${current} (missing)`]);
+  for (const [value, label] of values) {
+    const opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = label;
+    select.appendChild(opt);
+  }
+  select.value = current || "";
+  select.addEventListener("change", () => onChange(select.value));
+  return select;
+}
+
+function routingSlotModelChoices(profile, harness) {
+  const perProfile = (routingSlots.models_by_harness || {})[profile] || {};
+  const listed = perProfile[harness || ""];
+  if (Array.isArray(listed)) return listed;
+  const fallback = routingSlots.models[profile] || [];
+  return fallback.length ? fallback : routingSlots.presets;
+}
+
+function routingSlotDefaultLabel(row) {
+  const d = row.default;
+  if (!d || d === "session") return "default (the spawning session's profile)";
+  const parts = [d.profile, d.harness ? `:${d.harness}` : "", d.model ? `@${d.model}` : ""];
+  return `default (${parts.join("")})`;
+}
+
+/* One (profile, harness, model) editor -- a fixed profile or a tier entry. */
+function routingSlotEntryFields(entry, withModel, onChange) {
+  const wrap = el("span", "routing-slot-entry");
+  wrap.appendChild(routingSlotSelect("routing-slot-profile", entry.profile,
+    [["", "profile…"], ...routingSlots.profiles], (v) => {
+      if (!v) return;
+      entry.profile = v;
+      delete entry.harness;
+      delete entry.model;
+      onChange();
+    }));
+  const harnesses = routingSlots.harnesses[entry.profile] || [];
+  wrap.appendChild(routingSlotSelect("routing-slot-harness", entry.harness || "",
+    [["", "harness: profile default"], ...harnesses], (v) => {
+      if (v) entry.harness = v; else delete entry.harness;
+      delete entry.model;
+      onChange();
+    }));
+  if (withModel) {
+    const models = routingSlotModelChoices(entry.profile, entry.harness || "");
+    wrap.appendChild(routingSlotSelect("routing-slot-model", entry.model || "",
+      [["", "model: default"], ...models], (v) => {
+        if (v) entry.model = v; else delete entry.model;
+        onChange();
+      }));
+  }
+  return wrap;
+}
+
+function routingSlotSetMode(row, mode) {
+  const old = row.setting || {};
+  if (!mode) row.setting = null;
+  else if (mode === "profile") {
+    const first = routingSlots.profiles[0] || "";
+    row.setting = { mode, profile: old.profile || first };
+  } else if (mode === "tier") {
+    const first = routingSlots.profiles[0] || "";
+    row.setting = { mode, strategy: old.strategy || "manual", active: 0,
+      entries: old.entries && old.entries.length ? old.entries
+        : (old.profile ? [{ profile: old.profile }] : (first ? [{ profile: first }] : [])) };
+  } else if (mode === "inherit") {
+    row.setting = { mode, strategy: old.strategy || "manual",
+      tier: old.tier || routingSlots.tiers[0] || "" };
+  }
+  saveRoutingSlots();
+}
+
+function routingSlotPreviewLine(row) {
+  const p = row.preview;
+  if (!p) return row.undeclared ? "no installed workflow declares this slot" : "";
+  const skipped = (p.skipped || []).map((s) => `entry ${s.index + 1} ${s.selector}: ${s.reason}`);
+  if (!p.ok) return `now: no route -- ${p.error}`;
+  const what = p.selector ? `${p.selector}${p.model ? " @" + p.model : ""}` : "the spawning session's own profile";
+  let line = `now: ${what} (${p.source}${p.strategy ? ", " + p.strategy : ""}` +
+    `${p.strategy === "random" ? " -- one of the usable entries" : ""})`;
+  if (skipped.length) line += ` · skipped ${skipped.join("; ")}`;
+  return line;
+}
+
+function routingSlotRow(row) {
+  const box = el("div", "routing-slot");
+  box.dataset.slot = row.id;
+  const head = el("div", "routing-slot-head");
+  head.appendChild(el("strong", null, row.label));
+  head.appendChild(el("code", "routing-slot-id", ` ${row.id}`));
+  box.appendChild(head);
+  if (row.help) box.appendChild(el("p", "wf-note", row.help));
+  if (row.input) {
+    box.appendChild(el("p", "wf-note",
+      `A run's start input ${row.input} (tier:<id> or PROFILE[:HARNESS][@MODEL]) takes precedence.`));
+  }
+  const setting = row.setting;
+  const mode = setting ? setting.mode : "";
+  const line = el("div", "routing-slot-line");
+  line.appendChild(routingSlotSelect("routing-slot-mode", mode, [
+    ["", routingSlotDefaultLabel(row)],
+    ["profile", "profile"],
+    ["tier", "tier (own entries)"],
+    ["inherit", "tier (inherit a global tier)"],
+  ], (v) => routingSlotSetMode(row, v)));
+  if (mode === "profile") {
+    line.appendChild(routingSlotEntryFields(setting, row.model, saveRoutingSlots));
+  } else if (mode === "inherit") {
+    line.appendChild(routingSlotSelect("routing-slot-tier", setting.tier,
+      routingSlots.tiers, (v) => { setting.tier = v; saveRoutingSlots(); }));
+  }
+  if (mode === "tier" || mode === "inherit") {
+    line.appendChild(routingSlotSelect("routing-slot-strategy", setting.strategy || "manual",
+      routingSlots.strategies, (v) => { setting.strategy = v; saveRoutingSlots(); }));
+  }
+  box.appendChild(line);
+  if (mode === "inherit") {
+    const entries = routingSlots.tier_entries[setting.tier] || [];
+    box.appendChild(el("p", "wf-note routing-slot-inherited",
+      `Entries of tier '${setting.tier}': ` +
+      (entries.map((e) => e.profile + (e.harness ? ":" + e.harness : "") + (e.model ? "@" + e.model : "")).join(", ") || "none") +
+      ". manual uses that tier's active entry."));
+  }
+  if (mode === "tier") {
+    const list = el("ol", "routing-slot-entries");
+    setting.entries.forEach((entry, index) => {
+      const li = el("li", "routing-slot-entry-row");
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = `routing-slot-active-${row.id}`;
+      radio.title = "active entry (manual)";
+      radio.checked = (setting.active || 0) === index;
+      radio.disabled = routingSlots.busy;
+      radio.addEventListener("change", () => { setting.active = index; saveRoutingSlots(); });
+      li.appendChild(radio);
+      li.appendChild(routingSlotEntryFields(entry, true, saveRoutingSlots));
+      const remove = el("button", "routing-slot-remove", "remove");
+      remove.type = "button";
+      remove.disabled = routingSlots.busy || setting.entries.length <= 1;
+      remove.addEventListener("click", () => {
+        setting.entries.splice(index, 1);
+        if ((setting.active || 0) >= setting.entries.length) setting.active = 0;
+        saveRoutingSlots();
+      });
+      li.appendChild(remove);
+      list.appendChild(li);
+    });
+    box.appendChild(list);
+    const add = el("button", "routing-slot-add", "add entry");
+    add.type = "button";
+    add.disabled = routingSlots.busy || !routingSlots.profiles.length;
+    add.addEventListener("click", () => {
+      setting.entries.push({ profile: routingSlots.profiles[0] });
+      saveRoutingSlots();
+    });
+    box.appendChild(add);
+  }
+  const preview = routingSlotPreviewLine(row);
+  if (preview) {
+    box.appendChild(el("p", `wf-note routing-slot-preview${row.preview && !row.preview.ok ? " error" : ""}`, preview));
+  }
+  return box;
+}
+
+function routingSlotsCard() {
+  const st = routingSlots;
+  const card = el("section", "ws-add routing-slots");
+  card.appendChild(el("h3", null, "Routing slots"));
+  card.appendChild(el("p", "wf-note",
+    "Where workflows spawn sessions, and which profile each gets: the declared " +
+    "default, one profile, the slot's own tier, or a global model tier it " +
+    "inherits. Strategies: manual (the active entry), rotation (the next usable " +
+    "entry), random. Entries that do not launch or whose cached quota reading " +
+    "is spent are skipped first. Same as claunch route-slot list / resolve."));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", "reading…"));
+    return card;
+  }
+  if (!st.slots.length) card.appendChild(el("p", "wf-note", "no installed workflow declares a routing slot"));
+  for (const row of st.slots) card.appendChild(routingSlotRow(row));
+  return card;
 }
 
 function modelTiersCard() {

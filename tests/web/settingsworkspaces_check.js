@@ -57,9 +57,9 @@ const CARDS = [
   "promptPresetCard", "prompterSettingsCard",
   "statusCheckCard", "ragCard", "ghCard", "relaySettingsCard", "wslRegStubCard", "ptyHostSettingCard",
   "testOutputDirCard", "loopLagSettingCard",
-  "delegateSettingCard", "loginLifetimeCard", "sweepBatchSettingCard",
+  "loginLifetimeCard", "sweepBatchSettingCard",
   "keySwitchSettingCard",
-  "webdebugSettingCard", "modelTiersCard",
+  "webdebugSettingCard", "modelTiersCard", "routingSlotsCard",
   "providerAffinityCard",
   "wsAddCard", "projectsCard", "beadsBoardsCard",
 ];
@@ -163,10 +163,10 @@ const REFRESHERS = [
   "refreshVscode", "refreshWsGitSummary", "refreshWsUsage",
   "refreshRoleWorkflowSettings", "refreshWslRegStub", "refreshPtyHostSetting",
   "refreshTestOutputDir", "refreshLoopLagSetting",
-  "refreshDelegateSetting", "refreshLoginLifetime", "refreshSweepBatchSetting",
+  "refreshLoginLifetime", "refreshSweepBatchSetting",
   "refreshWebdebugSetting",
   "refreshKeySwitchSetting",
-  "refreshProviderAffinity", "refreshModelTiers",
+  "refreshProviderAffinity", "refreshModelTiers", "refreshRoutingSlots",
 ];
 const octx = {
   wsSection: "", wsOpen: true,

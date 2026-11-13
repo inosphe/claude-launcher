@@ -22,7 +22,7 @@
 | shim 구조 | (upstream, spec)지문당 하나의 루프백 프록시. upstream은 스폰 시 고정. body 수정은 `provider:` 핀 병합만 | `routing.py:207-238`, `routing_shim.py:143-178` |
 | shim 핫 리로드 선례 | `session_affinity`를 shim이 요청마다 `store.load`(100ms TTL)로 읽음 | `routing_shim.py:105-129`, `store.py:103` |
 | 세션 식별 헤더 | `X-Claunch-Session` 헤더가 metering 귀속용으로 이미 실림 | `metering.py:59`, `121-134` |
-| improv-worker-v2 라우팅 변수 | `daemon.delegate_profile` + `daemon.delegate_model`(MODEL_ROLES 단어 허용). 위임 시점에 라이브 읽기 | `store.py:583-587`, `api.py:4234-4296` |
+| improv-worker-v2 라우팅 변수 | 이 설계 당시 `daemon.delegate_profile` + `daemon.delegate_model`(MODEL_ROLES 단어 허용), 위임 시점에 라이브 읽기. claunch-cvife.1에서 라우팅 slot `improv-worker-v2/delegate`로 옮겨지고 없어졌다(5.7) | `daemon/routing_slots.py` |
 | provider 핀 기록 명령 | `claunch set-provider PROFILE NAME`이 `profiles.<name>.provider`를 기록 | `cli.py:739-776`, `providers.py:391-403` |
 
 ## 2. 공통 설계: shim을 해석 지점으로
@@ -141,7 +141,7 @@ model_tiers:
 - 저장은 `~/.claude.yaml`의 최상위 `model_tiers:` 블록. `store.update(mutator)`로 원자적 갱신.
 - 정제(sanitize)는 읽기와 쓰기 양쪽에서 같은 정제 함수(`_clean`)를 지나게 하는 `daemon/status_checks.py` `_clean_presets` 패턴을 따른다.
 - API: `GET /api/model-tiers`(정제 후 상태 + 편집기 select용 카탈로그), `PUT /api/model-tiers`(전체 교체, 검증 후 저장, 저장된 상태 반환). 행 단위 엔드포인트는 없다.
-  - GET은 `diagnostics`(티어별·엔트리별 `valid`·`error`·실제 `harness`·`model`·`resolved` = 실행 시 모델 id와 출처 `provider`/`alias`/`named`/`harness-default`), `references`(티어 id별 사용처 목록, 행은 `{kind, name, where, label}` — 지금은 `kind: fleet-preset`, 라우팅 slot이 같은 목록에 kind를 더한다), `yaml`(내보내기용 블록)을 함께 싣는다(claunch-jih5f.1).
+  - GET은 `diagnostics`(티어별·엔트리별 `valid`·`error`·실제 `harness`·`model`·`resolved` = 실행 시 모델 id와 출처 `provider`/`alias`/`named`/`harness-default`), `references`(티어 id별 사용처 목록, 행은 `{kind, name, where, label}` — 지금은 `kind: fleet-preset`, 라우팅 slot이 `kind: slot`을 더한다, 5.7), `yaml`(내보내기용 블록)을 함께 싣는다(claunch-jih5f.1).
   - `save()`는 이미 저장된 엔트리를 그대로 둔 경우 무효여도 통과시킨다(`validate(tolerate=...)`). 프로필 삭제 등으로 무효가 된 엔트리 하나 때문에 블록 전체 PUT이 400이 되어 카드 편집이 막히던 상태를 없앤다. 새로 넣거나 고친 엔트리는 그대로 검사한다.
   - `PUT /api/model-tiers/yaml`(`{"yaml": <text>}`): `model_tiers:` 블록(또는 블록 자체)을 가져온다. `save()`를 그대로 지나므로 거절 사유가 편집 PUT과 같다.
 - 설정 페이지: General 탭에 카드 하나(`modelTiersCard`). delegate 카드의 즉시 저장 + status-checks 카드의 행 편집 패턴 조합. 티어 이름 변경(active 키 이전)·삭제(마지막 티어는 막음)·복제·순서 변경, 엔트리 순서 변경(active가 엔트리를 따라감), 무효 엔트리와 사유 표시, 모델 목록이 빈 경우 Model select 비활성과 사유 표시, 엔트리별 실제 모델 표시, 사용처 표시와 이름 변경·삭제 경고, YAML 내보내기·가져오기를 제공한다.
@@ -154,12 +154,23 @@ def resolve(tier_id: str) -> Optional[Tuple[str, str, str]]:
 ```
 
 - 입력은 `store.load()`의 결과만 쓴다. 호출할 때마다 최신값이므로, 3.2의 "같은 티어 안 실시간 변경" 기반은 이 함수를 shim의 요청 처리와 워크플로의 위임 단계에서 부르는 데서 나온다.
-- 사용처 연결(improv-worker-v2의 `route-delegate` 단계, spawn 인자, 활성 entry 전환 UI)은 후속 작업(단계 3).
+- 사용처 연결(improv-worker-v2의 `route-delegate` 단계, spawn 인자)은 단계 3의 라우팅 slot이 맡는다(5.7).
 
 ### 5.6 MODEL_ROLES와의 관계와 명칭
 
 - `MODEL_ROLES`는 단일 프로파일 안의 역할 어휘다. `model_tiers`는 여러 프로파일을 묶는 상위 개념이고, tier entry의 `model` 필드는 `MODEL_ROLES` 단어를 값으로 쓸 수 있다.
 - `spawn.py`에서 "model preset"은 이미 `MODEL_ROLES`를 가리킨다(`spawn.py:576-629`). 혼선을 막기 위해 새 개념의 명칭은 "model tier"로 하고 설정 키는 `model_tiers`로 한다.
+
+### 5.7 라우팅 slot (단계 3, claunch-cvife.1)
+
+티어를 쓰는 자리는 워크플로가 선언하는 라우팅 slot이다. 규격 정본은 `docs/cflow-v2.md` 10f이고, 여기에는 티어 쪽에서 보이는 것만 적는다.
+
+- slot 설정의 모드는 셋이다: `profile`(엔트리 하나), `tier`(slot 자신의 엔트리 목록·active·전략), `inherit`(전역 티어 id와 전략만 저장하고 엔트리·active는 `model_tiers:`에서 읽는다).
+- 전략은 `manual`·`rotation`·`random`이다. usage-min·usage-max는 범위 밖이다.
+- 모든 전략이 먼저 쓸 수 없는 엔트리를 뺀다: `_check_entry` 오류, 또는 `profile_usage.peek`(캐시만, provider 호출 없음)의 마지막 측정에 소진 창이 있는 엔트리. quota를 읽을 수 없으면 쓸 수 있는 것으로 본다. 남는 엔트리가 없으면 해석이 실패하고 엔트리별 사유를 남긴다. `manual`은 active 엔트리가 쓸 수 없으면 실패한다.
+- inherit `manual`은 전역 티어의 active 포인터를 쓴다. rotation 커서는 slot 블록의 `cursors`에 `<slot>|tier:<id>` 키로 저장하므로 전역 블록을 바꾸지 않는다.
+- 티어 이름 변경: 카드의 PUT `renames: {old: new}`를 `model_tiers.save(renames=)`가 받아 같은 `store.update` 안에서 `routing_slots.rename_tiers`를 부른다. 새 id가 블록에 있고 옛 id가 없을 때만 옮긴다.
+- `references()`의 `kind: slot` 행은 inherit slot마다 하나다(`name` = slot id, `where` = 전략). 수동 티어 모드의 slot은 전역 티어를 참조하지 않으므로 행이 없다.
 
 ## 6. 변경 지점 (구현 시)
 
@@ -174,7 +185,8 @@ def resolve(tier_id: str) -> Optional[Tuple[str, str, str]]:
 | `src/claude_launcher/store.py` | 최상위 `model_tiers:` 블록 읽기/쓰기 헬퍼 |
 | `src/claude_launcher/daemon/api.py` | `GET/PUT /api/model-tiers`, route 적용 상태 조회 |
 | `src/claude_launcher/web/static/app.js` | 설정 페이지 tier 편집 카드 |
-| `src/claude_launcher/workflows/v2/improv-worker-v2.yaml` | tier 사용처 연결(후속 작업) |
+| `src/claude_launcher/workflows/v2/improv-worker-v2.yaml` | `routing_slots:` 선언(delegate·reviewer)과 시작 입력 `delegate_route`·`reviewer_route`(claunch-cvife.1) |
+| `src/claude_launcher/daemon/routing_slots.py`(신규) | slot 설정 정제·검증·저장, 필터와 전략, 해석, 옛 `daemon.delegate_*` 이전(claunch-cvife.1) |
 
 ## 7. 미검증 항목
 
@@ -206,4 +218,4 @@ def resolve(tier_id: str) -> Optional[Tuple[str, str, str]]:
 | --- | --- | --- |
 | 1 | shim 동적 라우트 + alias 해석 (기능 1·2 코어) | 완료 (f4d9f6e1) |
 | 2 | `model_tiers` 저장·검증·API·설정 카드 (기능 3 기반) | 백엔드 완료 (f3899576), 설정 카드 동반 커밋 예정 |
-| 3 | improv-worker-v2 연결과 티어 내 실시간 전환 | 후속 논의 대상(3.2) |
+| 3 | 라우팅 slot: improv-worker-v2 delegate·reviewer, improv-leader-v2 sweep-watch 연결 | claunch-cvife.1 (5.7) |

@@ -332,15 +332,21 @@ def diagnose(raw: object, doc: Optional[dict] = None) -> Dict[str, List[Dict[str
 def references(doc: Optional[dict] = None) -> Dict[str, List[Dict[str, str]]]:
     """Where each tier id is used: ``{tier_id: [{kind, name, where, label}]}``.
 
-    A list per tier, each row naming its ``kind`` so another kind of user
-    (the routing slots of claunch-cvife.1) adds rows to the same list rather
-    than a new shape. Today: fleet preset groups that set ``tier:``
-    (:mod:`claude_launcher.fleet`). Ids that no stored tier has are kept --
-    a preset pointing at a tier that does not exist is worth seeing too.
+    A list per tier, each row naming its ``kind``: fleet preset groups that
+    set ``tier:`` (``fleet-preset``, :mod:`claude_launcher.fleet`) and routing
+    slots that inherit the tier (``slot``, :func:`.routing_slots.references`
+    -- those follow a rename, see :func:`save`). Ids that no stored tier has
+    are kept -- a reference to a tier that does not exist is worth seeing too.
     """
     from .. import fleet
+    from . import routing_slots
 
     out: Dict[str, List[Dict[str, str]]] = {}
+    try:
+        for tier, rows in routing_slots.references(doc).items():
+            out.setdefault(tier, []).extend(rows)
+    except Exception:  # noqa: BLE001 - unreadable slot settings reference nothing
+        pass
     try:
         rows = fleet.list_presets()
     except Exception:  # an unreadable presets folder references nothing
@@ -409,11 +415,16 @@ def load(doc: Optional[dict] = None) -> Dict[str, object]:
     return _clean(doc.get("model_tiers"))
 
 
-def save(raw: object) -> Dict[str, object]:
+def save(raw: object, renames: Optional[Dict[str, str]] = None) -> Dict[str, object]:
     """Validate ``raw`` and replace the stored block with it.
 
     Entries already stored are tolerated as they are (see :func:`validate`):
     a stale entry the user has not touched does not refuse the save.
+
+    ``renames`` (``{old_id: new_id}``) says which tiers the editor renamed:
+    the routing slots inheriting the old id are pointed at the new one in the
+    same write (claunch-cvife.1, :func:`.routing_slots.rename_tiers`). Only a
+    pair whose new id is in the saved block and whose old id is not is applied.
     """
     doc = store.load()
     stored = {
@@ -423,9 +434,18 @@ def save(raw: object) -> Dict[str, object]:
         if key is not None
     }
     block = validate(raw, doc, tolerate=stored)
+    ids = {t["id"] for t in block["tiers"]}  # type: ignore[union-attr]
+    moves = {
+        str(old): str(new) for old, new in (renames or {}).items()
+        if new in ids and old not in ids and old != new
+    }
 
     def _mutate(doc: dict) -> None:
         doc["model_tiers"] = block
+        if moves:
+            from . import routing_slots
+
+            routing_slots.rename_tiers(doc, moves)
 
     store.update(_mutate)
     return block

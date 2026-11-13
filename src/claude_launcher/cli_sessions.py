@@ -2940,8 +2940,6 @@ _LIVE_KEYS = (
     "reposync_push",
     # read by the daemon on every sync pause check (claunch-z6da6)
     "reposync_pause_precard_s",
-    # read by improv-worker-v2 at each delegation (claunch-yl0to)
-    "delegate_profile", "delegate_model",
     # read by the daemon at each browser login and each request
     # (daemon/login_sessions.py, claunch-vagw7)
     "web_login_lifetime_days",
@@ -2950,15 +2948,13 @@ _LIVE_KEYS = (
 
 #: Keys that set whether a person approves what an agent does. A managed
 #: session (CLAUNCH_SESSION set) may read them but not write them.
-#: delegate_*: which profile (and so whose account and bill) an agent's
-#: delegated work runs on is the person's choice (claunch-yl0to).
 #: reposync_pause_precard_s: a leader that could shorten it would lift the
 #: sync merge pause it is held to (claunch-z6da6).
 #: vm_softnet, vm_softnet_block: they decide what a guest can reach on the
 #: host's network; an agent that could turn them off would lift the isolation
 #: its own VM runs under (vm-setup-8s6).
 #: vm_enabled: whether the daemon runs VMs at all is the person's choice.
-_PERSON_ONLY_KEYS = ("reposync_push", "reposync_pause_precard_s", "delegate_profile", "delegate_model",
+_PERSON_ONLY_KEYS = ("reposync_push", "reposync_pause_precard_s",
                      "vm_softnet", "vm_softnet_block", "vm_enabled")
 
 

@@ -7217,33 +7217,39 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
   .model-tier-add-field { flex: 1 1 180px; }
   .model-tier-add-tier-field { flex: 1 1 200px; }
 }
-/* Settings > the other cards (claunch-61vj3.1.1): delegated child session,
-   post-merge sweep batching, key switch, web debug and sim defaults. Like the
+/* Settings > the other cards (claunch-61vj3.1.1): routing slots (which
+   replaced the delegated child session card, claunch-cvife.1), post-merge
+   sweep batching, key switch, web debug and sim defaults. Like the
    Model tiers card above, these had no rule of their own, so their controls
    fell in at the browser's inline defaults and a field's name sat on the same
    line as an input of the browser's sizing. Each card is a few named fields
    and one action, so the shape is the same everywhere: labelled fields in a
-   two-column grid where the fields are short and independent (delegate, sim
-   defaults), one field per line where each carries its own explanation
+   two-column grid where the fields are short and independent (sim
+   defaults), one block per slot (routing slots), one field per line where each carries its own explanation
    (sweep batching, key switch, web debug), and at most one primary button.
    The last three share .sweep-batch-field/.sweep-batch-row — their builders
    already reuse those classes across the three cards. */
-.delegate-settings {
-  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px 12px; align-items: start;
+/* Routing slots: one block per slot -- its name and id, the mode line
+   (mode, then the mode's own selects), the entry list of an own tier, and
+   the preview of what the slot resolves to now. */
+.routing-slots { display: flex; flex-direction: column; gap: 10px; }
+.routing-slot {
+  display: flex; flex-direction: column; gap: 6px;
+  padding-top: 10px; border-top: 1px solid #21262d;
 }
-/* The prose and an error span the grid; the fields share the rows below. */
-.delegate-settings > h3, .delegate-settings > .wf-note,
-.delegate-settings > .error { grid-column: 1 / -1; }
-.delegate-field {
-  display: flex; flex-direction: column; gap: 5px; min-width: 0;
-  color: #7d8590; font-size: 12px;
+.routing-slot > .wf-note { margin: 0; }
+.routing-slot-id { color: #7d8590; font-size: 12px; }
+.routing-slot-line, .routing-slot-entry {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0;
 }
-.delegate-field select {
-  width: 100%; min-width: 0; box-sizing: border-box; padding: 8px;
+.routing-slot select {
+  min-width: 0; max-width: 100%; box-sizing: border-box; padding: 6px 8px;
   font-size: 13px; color: #c9d1d9; background: #0d1117;
   border: 1px solid #30363d; border-radius: 4px;
 }
+.routing-slot-entries { margin: 0; padding-left: 1.4em; display: flex; flex-direction: column; gap: 4px; }
+.routing-slot-entry-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.routing-slot-preview.error { color: #f85149; }
 /* One field per line: its label, value and Reset form a single row, and the
    explanation of what the value does sits directly under that row. */
 .sweep-batch-field, .sweep-batch-row {
@@ -7286,12 +7292,11 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
   grid-column: 1 / -1; justify-self: start;
 }
 @media (max-width: 820px) {
-  .delegate-settings { grid-template-columns: minmax(0, 1fr); }
   /* .llm-settings-form collapses at 600px for cards that sit alone; on this
      page the block next to it has folded at 820px, and one card still holding
      two columns reads as a mistake. */
   .sim-defaults-settings .llm-settings-form { grid-template-columns: minmax(0, 1fr); }
-  .delegate-field select { font-size: 16px; }
+  .routing-slot select { font-size: 16px; }
   .sweep-batch-label input[type="number"] { font-size: 16px; }
   /* The select keeps the page's 16px floor on a phone (claunch-0a5nk.4). */
   .login-lifetime-settings .sweep-batch-label select { font-size: 16px; }

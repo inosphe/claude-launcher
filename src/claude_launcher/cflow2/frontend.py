@@ -191,6 +191,9 @@ TOP_KEYS = (
     "fragments", "rules", "procedures", "nodes", "body", "spec", "max_visits",
     "inputs", "input_constraints", "collections", "collection_types", "question_types",
     "sides", "recur", "gates",
+    # the routing slots this workflow spawns sessions into (claunch-cvife.1):
+    # a settings page picks profile / tier for each (daemon/routing_slots.py)
+    "routing_slots",
     # a procedure a calling task may run in a quick-fork of its driver
     # (docs 2.12.2, claunch-8t5r0.2)
     "forkable",
@@ -1806,6 +1809,77 @@ def _gates(ctx, file: str, doc: Any) -> Optional[Dict[str, Any]]:
     return out
 
 
+#: Keys of one ``routing_slots:`` entry (claunch-cvife.1).
+ROUTING_SLOT_KEYS = ("label", "help", "input", "model", "default")
+#: What a slot falls back to with no run input and no setting: ``session``
+#: (the spawning session's own profile -- no profile is passed) or a fixed
+#: ``{profile, model?, harness?}`` mapping (the built-in default).
+ROUTING_SLOT_SESSION = "session"
+ROUTING_SLOT_ENTRY_KEYS = ("profile", "model", "harness")
+ROUTING_SLOT_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+
+
+def _routing_slots(ctx, file: str, doc: Any,
+                   input_schema: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """``routing_slots:`` -- the places this workflow spawns a session into
+    whose profile a person picks per slot: a fixed profile, or a model tier
+    with a strategy (claunch-cvife.1, ``daemon/routing_slots.py``).
+
+    Each slot: ``label`` (required), ``help``, ``input`` (the start input
+    whose value overrides the setting -- it must be a declared string input),
+    ``model`` (whether a fixed profile carries a model too; default true) and
+    ``default`` (``session``, the default, or a ``{profile, model, harness}``
+    mapping -- the built-in fallback).
+    """
+    raw = doc.get("routing_slots")
+    if raw is None:
+        return None
+    line = _key_line(doc, "routing_slots", 1)
+    raw = _need_map(ctx, file, raw, "routing_slots", line)
+    if not raw:
+        raise ctx.err(file, line, "routing_slots: declare at least one slot")
+    out: Dict[str, Any] = {}
+    for name, spec in raw.items():
+        sline = _key_line(raw, name, line)
+        if not isinstance(name, str) or not ROUTING_SLOT_RE.match(name):
+            raise ctx.err(file, sline, f"routing_slots: bad slot name {name!r} "
+                                       f"(lowercase letters, digits, '-'; a letter first)")
+        what = f"routing_slots.{name}"
+        spec = _need_map(ctx, file, spec, what, sline)
+        _check_keys(ctx, file, spec, ROUTING_SLOT_KEYS, what)
+        label = spec.get("label")
+        if not isinstance(label, str) or not label.strip():
+            raise ctx.err(file, sline, f"{what}: label is required")
+        help_ = spec.get("help")
+        if help_ is not None and not isinstance(help_, str):
+            raise ctx.err(file, sline, f"{what}: help must be text")
+        inp = spec.get("input")
+        if inp is not None:
+            decl = input_schema.get(inp) if isinstance(inp, str) else None
+            if decl is None:
+                raise ctx.err(file, sline, f"{what}: input {inp!r} is not a declared input")
+            if decl.get("type") != "string":
+                raise ctx.err(file, sline, f"{what}: input {inp!r} must be a string input")
+        model = spec.get("model", True)
+        if not isinstance(model, bool):
+            raise ctx.err(file, sline, f"{what}: model must be true or false")
+        default = spec.get("default", ROUTING_SLOT_SESSION)
+        if isinstance(default, dict):
+            _check_keys(ctx, file, default, ROUTING_SLOT_ENTRY_KEYS, f"{what}.default")
+            if not all(isinstance(default.get(k, ""), str) for k in ROUTING_SLOT_ENTRY_KEYS):
+                raise ctx.err(file, sline, f"{what}.default: profile, model and harness are text")
+            if not str(default.get("profile") or "").strip():
+                raise ctx.err(file, sline, f"{what}.default: a profile is required")
+            default = {k: str(default[k]).strip() for k in ROUTING_SLOT_ENTRY_KEYS
+                       if str(default.get(k) or "").strip()}
+        elif default != ROUTING_SLOT_SESSION:
+            raise ctx.err(file, sline, f"{what}: default must be 'session' or a "
+                                       f"{{profile, model, harness}} mapping")
+        out[name] = {"label": label.strip(), "help": (help_ or "").strip(),
+                     "input": inp, "model": model, "default": default}
+    return out
+
+
 def _move_gate(ctx, file: str, spec: Any, target: str,
                line: int) -> Dict[str, Any]:
     """One run-level gate: ``from``/``otherwise``/``timeout``/``delegate``,
@@ -2792,6 +2866,7 @@ def compile_text(text: str, *, source: str = "",
     collections = _collection_decls(ctx, file, doc)
     recur = _recur(ctx, file, doc, kind)
     gates = _gates(ctx, file, doc)
+    routing_slots = _routing_slots(ctx, file, doc, input_schema)
     sides = doc.get("sides")
     if sides is not None or ctx.included_sides:
         sline = _key_line(doc, "sides", 1)
@@ -2867,6 +2942,8 @@ def compile_text(text: str, *, source: str = "",
             # gates: the move/report gates delegated to the parent
             # (claunch-vjp4y.2.1, docs 2.11)
             **({"gates": gates} if gates is not None else {}),
+            # routing_slots: per-slot profile/tier selection (claunch-cvife.1)
+            **({"routing_slots": routing_slots} if routing_slots is not None else {}),
             # layout metadata (cflow2/layouts.py): the workflow's reference,
             # the per-node references, and the resolved files themselves --
             # everything a view model needs, snapshotted with the chart

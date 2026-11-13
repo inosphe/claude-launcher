@@ -530,7 +530,7 @@ CHECKS = [
         "ptyhostsetting_check.js",
         "testoutputdir_check.js",
         "looplagsetting_check.js",
-        "delegatesetting_check.js",
+        "routingslots_check.js",
         "loginlifetime_check.js",
         "sweepbatchsetting_check.js",
         "webdebugsetting_check.js",

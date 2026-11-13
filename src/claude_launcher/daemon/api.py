@@ -1177,8 +1177,6 @@ def build_app(
     r.add_get("/api/test-output-dir", h_test_output_dir)
     r.add_get("/api/loop-lag-setting", h_loop_lag_setting_get)
     r.add_put("/api/loop-lag-setting", h_loop_lag_setting_set)
-    r.add_get("/api/delegate-setting", h_delegate_setting_get)
-    r.add_put("/api/delegate-setting", h_delegate_setting_set)
     # How long a browser login lasts (daemon/web_login_lifetime_days,
     # claunch-vagw7). Read live; the login screen reads the same answer from
     # /api/health, which needs no credential.
@@ -1193,6 +1191,10 @@ def build_app(
     r.add_get("/api/model-tiers", h_model_tiers_get)
     r.add_put("/api/model-tiers", h_model_tiers_put)
     r.add_put("/api/model-tiers/yaml", h_model_tiers_yaml_put)
+    # Per-slot routing of the sessions workflows spawn (claunch-cvife.1):
+    # profile / own tier / inherited global tier, with a strategy.
+    r.add_get("/api/routing-slots", h_routing_slots_get)
+    r.add_put("/api/routing-slots", h_routing_slots_put)
     r.add_get("/api/provider-affinity", h_provider_affinity_get)
     r.add_put("/api/provider-affinity", h_provider_affinity_set)
     r.add_get("/api/prompter/prompts", h_prompter_prompts)
@@ -5730,71 +5732,6 @@ async def h_loop_lag_setting_set(request: web.Request) -> web.Response:
         return json_error(500, str(exc))
 
 
-#: The model names the Settings page offers for a delegated child: the
-#: claunch model presets, resolved per harness by spawn (claunch-yl0to).
-_DELEGATE_FIELDS = ("profile", "model")
-
-
-def _delegate_setting_state() -> dict:
-    from .. import provider_spec
-
-    cfg = store.daemon_config()
-    return {
-        "profile": str(cfg.get("delegate_profile") or ""),
-        "model": str(cfg.get("delegate_model") or ""),
-        "defaults": {
-            "profile": store.DAEMON_DEFAULTS["delegate_profile"],
-            "model": store.DAEMON_DEFAULTS["delegate_model"],
-        },
-        "profiles": [p.name for p in profile_mod.list_all()],
-        "presets": list(provider_spec.MODEL_ROLES),
-    }
-
-
-async def h_delegate_setting_get(request: web.Request) -> web.Response:
-    """``daemon.delegate_profile`` / ``delegate_model``: the profile and model
-    preset improv-worker-v2 hands an easy task's child (claunch-yl0to), with
-    the profiles and presets to choose from. A run's start inputs of the same
-    names take precedence over these."""
-    try:
-        return json_response(_delegate_setting_state())
-    except store.StoreError as exc:
-        return json_error(500, str(exc))
-
-
-async def h_delegate_setting_set(request: web.Request) -> web.Response:
-    """Set either field (``{"profile": str, "model": str}``); ``null``
-    restores the built-in default. A profile must exist, and a model must be
-    one of the claunch model presets."""
-    from .. import provider_spec
-
-    body = await _json_body(request)
-    writes = {}
-    for field in _DELEGATE_FIELDS:
-        if field not in body:
-            continue
-        value = body[field]
-        if value is not None and (not isinstance(value, str) or not value.strip()):
-            return json_error(400, f"'{field}' must be a non-empty string or null")
-        writes[field] = value.strip() if isinstance(value, str) else None
-    if not writes:
-        return json_error(400, "give 'profile' and/or 'model'")
-    if writes.get("profile") and writes["profile"] not in {
-        p.name for p in profile_mod.list_all()
-    }:
-        return json_error(400, f"no profile named {writes['profile']!r}")
-    if writes.get("model") and writes["model"] not in provider_spec.MODEL_ROLES:
-        return json_error(
-            400, f"'model' must be one of {', '.join(provider_spec.MODEL_ROLES)}"
-        )
-    try:
-        for field, value in writes.items():
-            store.set_daemon_field(f"delegate_{field}", value)
-        return json_response(_delegate_setting_state())
-    except store.StoreError as exc:
-        return json_error(500, str(exc))
-
-
 #: The login lifetimes the Settings page offers, in days. 0 = never expires.
 LOGIN_LIFETIME_CHOICES = (0.0, 1.0, 7.0, 30.0, 90.0)
 
@@ -5968,8 +5905,10 @@ async def h_key_switch_setting_set(request: web.Request) -> web.Response:
         return json_error(500, str(exc))
 
 
-def _model_tiers_state() -> dict:
-    """The stored tiers with the catalogs the editor's selects need."""
+def _entry_catalog() -> dict:
+    """What an entry editor's selects need: profiles, the harnesses each may
+    run, the models per (profile, harness) and the model presets. Shared by
+    the model tier card and the routing slot card."""
     from ..input_options import Catalog
     from .. import provider_spec
 
@@ -5991,6 +5930,17 @@ def _model_tiers_state() -> dict:
         for harness in harnesses_by_profile.get(name) or []:
             per[harness] = catalog.models_for(name, harness) or []
         models_by_harness[name] = per
+    return {
+        "profiles": profiles,
+        "harnesses": harnesses_by_profile,
+        "models": models_by_profile,
+        "models_by_harness": models_by_harness,
+        "presets": list(provider_spec.MODEL_ROLES),
+    }
+
+
+def _model_tiers_state() -> dict:
+    """The stored tiers with the catalogs the editor's selects need."""
     doc = store.load()
     block = model_tiers.load(doc)
     return {
@@ -6003,11 +5953,7 @@ def _model_tiers_state() -> dict:
         # so other kinds add rows, not shapes).
         "references": model_tiers.references(doc),
         "yaml": model_tiers.to_yaml(block),
-        "profiles": profiles,
-        "harnesses": harnesses_by_profile,
-        "models": models_by_profile,
-        "models_by_harness": models_by_harness,
-        "presets": list(provider_spec.MODEL_ROLES),
+        **_entry_catalog(),
         "max_tiers": model_tiers.MAX_TIERS,
     }
 
@@ -6030,8 +5976,17 @@ async def h_model_tiers_put(request: web.Request) -> web.Response:
     body = await _json_body(request)
     if not isinstance(body, dict) or "tiers" not in body:
         return json_error(400, "the body must be a model_tiers block with 'tiers'")
+    # ``renames`` ({old_id: new_id}) is the editor saying which tier was
+    # renamed: the slots inheriting it follow in the same write
+    # (claunch-cvife.1). Not part of the stored block.
+    renames = body.pop("renames", None)
+    if renames is not None and not (
+        isinstance(renames, dict)
+        and all(isinstance(k, str) and isinstance(v, str) for k, v in renames.items())
+    ):
+        return json_error(400, "'renames' must map old tier ids to new ones")
     try:
-        model_tiers.save(body)
+        model_tiers.save(body, renames=renames)
         return json_response(_model_tiers_state())
     except model_tiers.TierError as exc:
         return json_error(400, str(exc))
@@ -6053,6 +6008,75 @@ async def h_model_tiers_yaml_put(request: web.Request) -> web.Response:
         model_tiers.save(model_tiers.from_yaml(body["yaml"]))
         return json_response(_model_tiers_state())
     except model_tiers.TierError as exc:
+        return json_error(400, str(exc))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+def _routing_slots_state() -> dict:
+    """The declared slots with their settings, a preview of what each would
+    resolve to now, and the catalogs the card's selects need."""
+    from . import routing_slots
+
+    routing_slots.migrate_once()
+    doc = store.load()
+    block = routing_slots.load(doc)
+    rows = []
+    for slot_id, decl in sorted(routing_slots.declared().items()):
+        preview = routing_slots.resolve(slot_id, decl=decl, doc=doc, commit=False)
+        rows.append({
+            "id": slot_id, "workflow": decl["workflow"], "slot": decl["slot"],
+            "label": decl["label"], "help": decl.get("help") or "",
+            "input": decl.get("input") or "", "model": bool(decl.get("model", True)),
+            "default": decl.get("default"),
+            "setting": block["slots"].get(slot_id),
+            "preview": preview,
+        })
+    # A setting whose slot no workflow declares any more is still shown, so
+    # it can be cleared.
+    declared_ids = {row["id"] for row in rows}
+    for slot_id, setting in sorted(block["slots"].items()):
+        if slot_id not in declared_ids:
+            workflow, _, slot = slot_id.partition("/")
+            rows.append({"id": slot_id, "workflow": workflow, "slot": slot,
+                         "label": slot_id, "help": "", "input": "", "model": True,
+                         "default": None, "setting": setting, "undeclared": True,
+                         "preview": None})
+    tiers = model_tiers.load(doc)
+    return {
+        "slots": rows,
+        "tiers": [t["id"] for t in tiers["tiers"]],  # type: ignore[index]
+        "tier_entries": {t["id"]: t["entries"] for t in tiers["tiers"]},  # type: ignore[index]
+        "modes": list(routing_slots.MODES),
+        "strategies": list(routing_slots.STRATEGIES),
+        **_entry_catalog(),
+    }
+
+
+async def h_routing_slots_get(request: web.Request) -> web.Response:
+    """Routing slots (claunch-cvife.1): each declared slot's setting and preview."""
+    try:
+        return json_response(await asyncio.to_thread(_routing_slots_state))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_routing_slots_put(request: web.Request) -> web.Response:
+    """Replace the slot settings (``{"slots": {slot_id: setting | null}}``).
+
+    A setting that cannot launch -- unknown profile, denied harness, a model
+    the harness cannot route, an inherited tier that does not exist -- is
+    refused with the slot and the reason.
+    """
+    from . import routing_slots
+
+    body = await _json_body(request)
+    if not isinstance(body, dict) or not isinstance(body.get("slots"), dict):
+        return json_error(400, "the body must be {'slots': {slot_id: setting}}")
+    try:
+        await asyncio.to_thread(routing_slots.save, body["slots"])
+        return json_response(await asyncio.to_thread(_routing_slots_state))
+    except routing_slots.SlotError as exc:
         return json_error(400, str(exc))
     except store.StoreError as exc:
         return json_error(500, str(exc))

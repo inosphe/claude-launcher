@@ -23,8 +23,7 @@ V2 = Path(claude_launcher.__file__).parent / "workflows" / "v2" / "improv-worker
 DECL = {
     "rp": {"type": "string", "options": {"from": "profiles"}},
     "rh": {"type": "string", "options": {"from": "harnesses", "of": "rp"}, "set_by": ["user"]},
-    "dp": {"type": "string", "options": {"from": "profiles", "empty": "delegate"},
-           "set_by": ["user"]},
+    "dp": {"type": "string", "options": {"from": "profiles"}, "set_by": ["user"]},
     "dm": {"type": "string", "options": {"from": "models", "of": "dp"}, "set_by": ["user"]},
 }
 
@@ -33,8 +32,8 @@ class Stub:
     """A catalog with fixed lists; ``work`` runs claude or codex, ``cheap``
     claude only. ``ghost`` is a profile it cannot read."""
 
-    def __init__(self, session="work", delegate="cheap"):
-        self.session, self.delegate = session, delegate
+    def __init__(self, session="work"):
+        self.session = session
 
     def profiles(self):
         return ["work", "cheap", "ghost"]
@@ -46,7 +45,7 @@ class Stub:
         return {"work": ["default", "small", "sonnet"], "cheap": ["small", "haiku"]}.get(p)
 
     def empty_profile(self, meaning):
-        return self.delegate if meaning == "delegate" else self.session
+        return self.session
 
 
 def _schema(**extra):
@@ -60,7 +59,7 @@ def test_the_declaration_is_kept_with_every_key():
     sch = _schema()
     assert sch["rp"]["options"] == {"from": "profiles", "of": None, "empty": "session"}
     assert sch["rh"]["options"] == {"from": "harnesses", "of": "rp", "empty": None}
-    assert sch["dp"]["options"]["empty"] == "delegate"
+    assert sch["dp"]["options"]["empty"] == "session"
     assert inputs.schema({"x": {"type": "string"}})["x"]["options"] is None
 
 
@@ -71,6 +70,10 @@ def test_the_declaration_is_kept_with_every_key():
     ({"x": {"type": "string", "options": {"from": "profiles", "of": "y"}}}, "applies to"),
     ({"x": {"type": "string", "options": {"from": "models", "empty": "session"}}}, "empty applies"),
     ({"x": {"type": "string", "options": {"from": "profiles", "empty": "mine"}}}, "options.empty"),
+    # the daemon's delegate setting is gone (claunch-cvife.1): only session
+    ({"x": {"type": "string", "options": {"from": "profiles", "empty": "delegate"}}},
+     "options.empty"),
+    ({"x": {"type": "string", "options": {"from": "routes", "of": "y"}}}, "applies to"),
     ({"x": {"type": "string", "options": {"from": "models", "of": "nope"}}}, "not declared"),
     ({"x": {"type": "string", "options": {"from": "models", "of": "x"}}}, "itself"),
     ({"y": {"type": "string"},
@@ -104,12 +107,12 @@ def test_a_harness_is_checked_against_the_profile_above_it():
 
 def test_an_empty_parent_stands_for_what_its_empty_says():
     sch = _schema()
-    # rp empty -> the session's profile (work); dp empty -> the delegate setting (cheap)
-    assert inputs.normalize(sch, {"rh": "codex", "dm": "haiku"}, None, Stub())[1] == {}
+    # an empty parent stands for the session's profile (work)
+    assert inputs.normalize(sch, {"rh": "codex", "dm": "sonnet"}, None, Stub())[1] == {}
     _, errors = inputs.normalize(sch, {"rh": "codex"}, None, Stub(session="cheap"))
     assert "rh" in errors
-    _, errors = inputs.normalize(sch, {"dm": "sonnet"}, None, Stub())
-    assert "profile 'cheap' takes" in errors["dm"]
+    _, errors = inputs.normalize(sch, {"dm": "haiku"}, None, Stub())
+    assert "profile 'work' takes" in errors["dm"]
 
 
 def test_a_list_the_catalog_cannot_answer_is_not_checked():
@@ -123,7 +126,8 @@ def test_option_lists_follow_the_values_typed_so_far():
     assert lists["rp"] == {"from": "profiles", "profile": None,
                            "items": ["work", "cheap", "ghost"]}
     assert lists["rh"] == {"from": "harnesses", "profile": "cheap", "items": ["claude"]}
-    assert lists["dm"] == {"from": "models", "profile": "cheap", "items": ["small", "haiku"]}
+    assert lists["dm"] == {"from": "models", "profile": "work",
+                           "items": ["default", "small", "sonnet"]}
     assert inputs.option_lists(_schema(), {}, None) == {}
 
 
@@ -146,9 +150,9 @@ def test_a_parent_change_that_strands_its_dependent_is_refused():
     # cleared first, the parent moves
     held["dm"] = inputs.settle(sch, held, "dm", "", "user", None, Stub())
     assert inputs.settle(sch, held, "dp", "cheap", "user", None, Stub()) == "cheap"
-    # clearing the parent falls back to the delegate setting (cheap): sonnet is off it
+    # clearing the parent falls back to the session's profile (work): haiku is off it
     with pytest.raises(inputs.InputsError, match="change or clear 'dm' first"):
-        inputs.settle(sch, {**held, "dp": "work", "dm": "sonnet"}, "dp", "", "user", None,
+        inputs.settle(sch, {**held, "dp": "cheap", "dm": "haiku"}, "dp", "", "user", None,
                       Stub())
 
 
@@ -237,14 +241,36 @@ def test_the_model_list_is_what_spawn_resolves(monkeypatch, harness):
                 spawn._resolve_model_preset(child)
 
 
-def test_the_delegate_meaning_reads_the_daemon_setting():
-    from claude_launcher import store
-
-    cat = input_options.Catalog()
-    assert cat.empty_profile("delegate") == store.DAEMON_DEFAULTS["delegate_profile"]
-    store.set_daemon_field("delegate_profile", "cheap")
-    assert input_options.Catalog().empty_profile("delegate") == "cheap"
+def test_the_empty_meaning_is_the_session_profile():
     assert input_options.Catalog(session_profile="work:codex").empty_profile("session") == "work"
+
+
+class RouteStub(Stub):
+    """A catalog that answers ``routes`` lists and checks."""
+
+    def routes(self):
+        return ["tier:economy", "work", "cheap"]
+
+    def route_error(self, value):
+        return None if value in ("tier:economy", "work", "work:codex@small") else "no route"
+
+
+def test_a_routes_input_is_checked_by_parsing_not_by_the_list():
+    sch = inputs.schema({"r": {"type": "string", "options": {"from": "routes"},
+                               "set_by": ["user"]}})
+    assert sch["r"]["options"] == {"from": "routes", "of": None, "empty": None}
+    # a typed suffix is not on the combobox list and still passes
+    assert inputs.normalize(sch, {"r": "work:codex@small"}, None, RouteStub())[1] == {}
+    _, errors = inputs.normalize(sch, {"r": "tier:gone"}, None, RouteStub())
+    assert "no route" in errors["r"]
+    assert inputs.option_lists(sch, {}, RouteStub())["r"]["items"] == \
+        ["tier:economy", "work", "cheap"]
+    # a catalog without the routes methods does not check
+    assert inputs.normalize(sch, {"r": "anything"}, None, Stub())[1] == {}
+    assert inputs.settle(sch, {"r": ""}, "r", "tier:economy", "user", None, RouteStub()) \
+        == "tier:economy"
+    with pytest.raises(inputs.InputsError, match="no route"):
+        inputs.settle(sch, {"r": ""}, "r", "tier:gone", "user", None, RouteStub())
 
 
 def test_the_session_profile_is_read_from_the_harness_directory():
@@ -260,14 +286,22 @@ def test_the_session_profile_is_read_from_the_harness_directory():
 # --------------------------------------------------------------------------- #
 # the workflow
 # --------------------------------------------------------------------------- #
-def test_improv_worker_v2_declares_the_four_lists():
+def test_improv_worker_v2_declares_the_two_route_inputs():
     sch = compile_file(str(V2)).meta["inputs"]
-    assert sch["reviewer_profile"]["options"]["from"] == "profiles"
-    assert sch["reviewer_harness"]["options"] == {"from": "harnesses",
-                                                  "of": "reviewer_profile", "empty": None}
-    assert sch["delegate_profile"]["options"]["empty"] == "delegate"
-    assert sch["delegate_model"]["options"] == {"from": "models", "of": "delegate_profile",
-                                                "empty": None}
+    for name in ("delegate_route", "reviewer_route"):
+        assert sch[name]["options"] == {"from": "routes", "of": None, "empty": None}
+        assert sch[name]["set_by"] == ["user"]
+    for gone in ("delegate_profile", "delegate_model", "reviewer_profile", "reviewer_harness"):
+        assert gone not in sch
+
+
+@pytest.mark.parametrize("old, new", sorted(inputs.RETIRED_INPUTS.items()))
+def test_a_retired_input_name_is_refused_with_its_replacement(old, new):
+    sch = compile_file(str(V2)).meta["inputs"]
+    _, errors = inputs.normalize(sch, {old: "ds4"})
+    assert new in errors[old] and "replaced" in errors[old]
+    with pytest.raises(inputs.InputsError, match=f"replaced by '{new}'"):
+        inputs.settle(sch, {}, old, "ds4", "user")
 
 
 # --------------------------------------------------------------------------- #

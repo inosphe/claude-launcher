@@ -170,11 +170,20 @@ class Catalog:
         return rule(spec, self._harnesses().get(name))
 
     def empty_profile(self, meaning: str) -> Optional[str]:
-        if meaning == "delegate":
-            cfg = store.daemon_config(self._doc)
-            return str(cfg.get("delegate_profile") or "") or \
-                store.DAEMON_DEFAULTS["delegate_profile"]
         return self.session_profile
+
+    def routes(self) -> List[str]:
+        """A ``routes`` input's combobox: ``tier:<id>`` per tier, then the
+        profiles (claunch-cvife.1)."""
+        from .daemon import routing_slots
+
+        return routing_slots.choices(self._doc)
+
+    def route_error(self, value: object) -> Optional[str]:
+        """Why a ``routes`` value cannot route, or ``None``."""
+        from .daemon import routing_slots
+
+        return routing_slots.selection_error(value, self._doc)
 
 
 def profile_from_env(env: Optional[Dict[str, str]] = None) -> Optional[str]:

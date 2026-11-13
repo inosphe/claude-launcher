@@ -1,7 +1,8 @@
 /* The rest of the Settings cards' shape (claunch-61vj3.1.1).
 
    Five cards on #/settings had no rule of their own in style.css: delegated
-   child session, post-merge sweep batching, key switch, web debug and sim
+   child session (replaced by the Routing slots card in claunch-cvife.1, which
+   routingslots_check.js covers), post-merge sweep batching, key switch, web debug and sim
    defaults. Their controls therefore rendered with the browser's own face —
    a label and its input ran together on one line, an input took the width of
    its value rather than of the card, and nothing lined up down the column.
@@ -12,8 +13,8 @@
 
      - each card carries its own class on the section, so a rule written for
        one card cannot style another (webdebug wore sweep-batch-settings);
-     - every field is a label that draws its name above its control (delegate,
-       sim defaults) or a row whose label, control and Reset sit on one line
+     - every field is a label that draws its name above its control
+       (sim defaults) or a row whose label, control and Reset sit on one line
        with the explanation under it (sweep batching, key switch, web debug);
      - every Reset is a secondary button, and the only primary (green) button
        in the group is sim defaults' Save — the other four save on change, so
@@ -59,12 +60,6 @@ const ctx = vm.createContext({
   Option: function Option(text, value) {
     const o = node("option"); o.textContent = text; o.value = value; return o;
   },
-  delegateSetting: {
-    profile: "codex", model: "small",
-    defaults: { profile: "codex", model: "small" },
-    profiles: ["codex", "ds4"], presets: ["default", "small"],
-    loaded: true, error: "", busy: false,
-  },
   sweepBatchSetting: {
     size: 5, settle: 300, defaults: { size: 5, settle: 300 },
     loaded: true, error: "", busy: false,
@@ -86,11 +81,11 @@ const ctx = vm.createContext({
   simDefaultsBusy: false,
 });
 vm.runInContext(
-  ["el", "delegateSelect", "delegateSettingCard", "sweepBatchField",
+  ["el", "sweepBatchField",
    "sweepBatchSettingCard", "keySwitchSettingCard", "webdebugEnvNote",
    "webdebugSwitchRow", "webdebugSettingCard", "simDefaultsCard"]
     .map(slice).join("\n") +
-  "\nthis.cards = {delegate: delegateSettingCard()," +
+  "\nthis.cards = {" +
   " sweep: sweepBatchSettingCard(), keyswitch: keySwitchSettingCard()," +
   " webdebug: webdebugSettingCard(), sim: simDefaultsCard()};",
   ctx);
@@ -112,7 +107,6 @@ function walk(n, out = []) {
 assert.deepEqual(
   Object.fromEntries(Object.entries(cards).map(([k, c]) => [k, c.className])),
   {
-    delegate: "ws-add delegate-settings",
     sweep: "ws-add sweep-batch-settings",
     keyswitch: "ws-add key-switch-settings",
     // It drew sweep-batch-settings until claunch-61vj3.1.1: the two cards
@@ -123,17 +117,6 @@ assert.deepEqual(
 for (const [name, card] of Object.entries(cards)) {
   const h3 = card.children.filter((c) => c.tagName === "H3");
   assert.equal(h3.length, 1, `${name} has one heading`);
-}
-
-/* ---- delegate: two labelled fields ------------------------------------- */
-const delegateFields = byClass(cards.delegate.children, "delegate-field");
-assert.equal(delegateFields.length, 2, "profile and model preset");
-const names = delegateFields.map((f) => f.textContent.trim());
-assert.deepEqual(names, ["Profile", "Model preset"],
-  "each field draws its own name beside the select");
-for (const field of delegateFields) {
-  const selects = field.children.filter((c) => c.tagName === "SELECT");
-  assert.equal(selects.length, 1, `${field.textContent.trim()} holds one select`);
 }
 
 /* ---- the value rows: label, control, Reset on one line, note under ----- */
@@ -176,7 +159,7 @@ assert.equal(debugRows[1].children[0].children[0].attrs.value, undefined);
 const primaries = Object.entries(cards).flatMap(([name, card]) =>
   buttons(card).filter((b) => /\bapprove\b/.test(b.className)).map((b) => [name, b.textContent]));
 assert.deepEqual(primaries, [["sim", "Save simulation models"]],
-  "the four cards that save on change have no green button; sim defaults' Save is the group's only one");
+  "the three cards that save on change have no green button; sim defaults' Save is the group's only one");
 
 /* ---- sim defaults keeps its two pickers in a labelled grid ------------- */
 const simForm = walk(cards.sim).find((n) => n.className === "llm-settings-form");
@@ -194,12 +177,6 @@ function rule(selector) {
   const end = css.indexOf("}", open);
   return css.slice(open, end);
 }
-// Delegate's two short fields share a row; anything narrower is one column.
-assert.match(rule(".delegate-settings"), /grid-template-columns:/);
-assert.match(rule(".delegate-field"), /flex-direction: column/,
-  "the label sits above its select rather than beside it");
-assert.match(rule(".delegate-field select"), /background: #0d1117/,
-  "the select takes the card's surface, not the browser's");
 // The value rows stack their line of controls over their explanation.
 assert.match(rule(".sweep-batch-field, .sweep-batch-row"), /display: flex/);
 assert.match(rule(".sweep-batch-label"), /display: flex/);
@@ -216,15 +193,13 @@ assert.match(rule(".sim-defaults-settings .llm-settings-form .wf-btn"),
   /grid-column: 1 \/ -1/, "Save spans the form instead of sitting in a cell");
 assert.ok(css.includes("@media (max-width: 820px)"), "the cards have a narrow layout");
 // The whole media block, brace-balanced (its rules have their own braces).
-const narrowAt = css.indexOf("@media (max-width: 820px)", css.indexOf(".delegate-settings {"));
+const narrowAt = css.indexOf("@media (max-width: 820px)", css.indexOf(".routing-slots {"));
 let depth = 0, narrowEnd = narrowAt;
 for (let i = css.indexOf("{", narrowAt); i < css.length; i++) {
   if (css[i] === "{") depth++;
   else if (css[i] === "}" && !--depth) { narrowEnd = i + 1; break; }
 }
 const narrow = css.slice(narrowAt, narrowEnd);
-assert.match(narrow, /\.delegate-settings \{ grid-template-columns: minmax\(0, 1fr\); \}/,
-  "the delegate card is one column where two would squeeze the selects");
 assert.match(narrow, /\.sweep-batch-label \.wf-btn \{ margin-left: 0; \}/,
   "on a narrow card Reset follows the value instead of the right edge");
 // All five cards fold together: the shared form would otherwise keep two

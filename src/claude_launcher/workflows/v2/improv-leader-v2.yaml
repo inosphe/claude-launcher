@@ -26,6 +26,16 @@ default_child_cflow: improv-worker-v2
 
 include: [improv-common]
 
+# 이 런 바깥에서 데몬이 세우는 세션의 라우팅 자리(claunch-cvife.1). 스윕 작업
+# 감시 세션(sweep-job-v2)은 데몬의 delayed_sweep이 리더의 자식으로 세우고, 그
+# profile을 이 slot으로 정한다 — 설정 페이지 Routing slots에서 고르고, 설정이
+# 없으면 지금처럼 리더의 profile을 물려받는다. 런 시작 입력은 없다.
+routing_slots:
+  sweep-watch:
+    label: 스윕 작업 감시 세션
+    help: 데몬이 머지 배치 스윕마다 세우는 sweep-job-v2 감시 세션
+    default: session
+
 inputs:
   restart_live:
     type: bool

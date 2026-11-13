@@ -1057,6 +1057,67 @@ def _cmd_routing(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_route_slot_resolve(args: argparse.Namespace) -> int:
+    """Which profile a spawn into a workflow's routing slot gets now
+    (claunch-cvife.1). Exit 0 with the answer, 1 when the slot resolves to
+    nothing usable (the reasons are printed), 2 for a slot no installed
+    workflow declares."""
+    from .daemon import routing_slots
+
+    routing_slots.migrate_once()
+    decl = routing_slots.declaration(args.slot, os.getcwd())
+    if decl is None:
+        known = ", ".join(sorted(routing_slots.declared(os.getcwd()))) or "none"
+        print(f"error: no installed workflow declares routing slot {args.slot!r} "
+              f"(declared: {known})", file=sys.stderr)
+        return 2
+    result = routing_slots.resolve(args.slot, args.input or "", decl=decl,
+                                   commit=not args.dry_run)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        if result["ok"]:
+            what = result["selector"] or "(the spawning session's own profile)"
+            model = f" model={result['model']}" if result["model"] else ""
+            print(f"{args.slot}: {what}{model}  [source={result['source']} "
+                  f"mode={result['mode']}"
+                  + (f" tier={result['tier']}" if result["tier"] else "")
+                  + (f" strategy={result['strategy']}" if result["strategy"] else "")
+                  + (f" entry={result['index'] + 1}" if result["index"] is not None
+                     and result["strategy"] else "") + "]")
+        else:
+            print(f"{args.slot}: no route -- {result['error']}", file=sys.stderr)
+        for row in result["skipped"]:
+            print(f"  skipped entry {row['index'] + 1} {row['selector']}: {row['reason']}")
+    return 0 if result["ok"] else 1
+
+
+def _cmd_route_slot_list(args: argparse.Namespace) -> int:
+    """Every declared routing slot with its setting (or default)."""
+    from .daemon import routing_slots
+
+    routing_slots.migrate_once()
+    block = routing_slots.load()
+    rows = []
+    for slot_id, decl in sorted(routing_slots.declared(os.getcwd()).items()):
+        rows.append({"id": slot_id, "label": decl["label"], "input": decl.get("input"),
+                     "default": decl.get("default"),
+                     "setting": block["slots"].get(slot_id)})
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    for row in rows:
+        setting = row["setting"]
+        if setting is None:
+            default = row["default"]
+            text = "default: " + (default if isinstance(default, str) else
+                                  json.dumps(default, ensure_ascii=False))
+        else:
+            text = json.dumps(setting, ensure_ascii=False)
+        print(f"{row['id']}  ({row['label']})  {text}")
+    return 0
+
+
 def _cmd_routing_set(args: argparse.Namespace) -> int:
     block: dict = {}
     for key, raw in (("order", args.order), ("only", args.only), ("ignore", args.ignore)):
@@ -1892,6 +1953,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_rstop.add_argument("fingerprint", nargs="?")
     p_rstop.add_argument("--all", action="store_true", help="stop every shim")
     p_rstop.set_defaults(func=_cmd_routing_stop)
+
+    p_rslot = sub.add_parser(
+        "route-slot",
+        help="routing slots of installed workflows: which profile a spawn into "
+        "each gets (settings page: Routing slots)",
+    )
+    rslot_sub = p_rslot.add_subparsers(dest="route_slot_cmd")
+    p_rslot.set_defaults(func=_cmd_route_slot_list, json=False)
+    p_rsl = rslot_sub.add_parser("list", help="every declared slot and its setting")
+    p_rsl.add_argument("--json", action="store_true")
+    p_rsl.set_defaults(func=_cmd_route_slot_list)
+    p_rsr = rslot_sub.add_parser(
+        "resolve",
+        help="the profile a spawn into SLOT (<workflow>/<slot>) gets now; "
+        "a rotation advances its cursor unless --dry-run",
+    )
+    p_rsr.add_argument("slot")
+    p_rsr.add_argument("--input", default="",
+                       help="the run's start input for this slot (tier:<id> or "
+                       "PROFILE[:HARNESS][@MODEL]); empty uses the setting")
+    p_rsr.add_argument("--json", action="store_true")
+    p_rsr.add_argument("--dry-run", action="store_true",
+                       help="do not advance a rotation cursor")
+    p_rsr.set_defaults(func=_cmd_route_slot_resolve)
 
     p_tps = sub.add_parser(
         "tps",
