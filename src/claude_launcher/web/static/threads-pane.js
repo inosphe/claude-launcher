@@ -20,6 +20,10 @@
    message in the conversation as a pending bubble ("전송 중…") until the
    daemon answers; a failed post marks the bubble "전송 실패" and puts the text
    back in the composer. One post per thread is out at a time (claunch-7xp0f).
+   The sent text is also written to localStorage before the request goes out
+   (the draft cache below): a reload or a pane unmount between the send and
+   the answer draws it again as a draft bubble until the server's read brings
+   the message back, so the conversation never looks as if nothing was sent.
 
    QA links (claunch-78dpm, daemon/talk_links.py): each thread carries
    `links` to the QA questions it touches. The conversation head shows them
@@ -368,6 +372,116 @@ globalThis.ThreadsPane = (() => {
     try { localStorage.setItem(storageKey, JSON.stringify(read)); } catch { /* private mode */ }
   }
 
+  /* ---- the draft cache: a message that was sent but not yet confirmed ---- */
+
+  /* A post is typed into the session by the daemon, and the client only sees
+     the message again when an answer (or the next poll) brings it back. In
+     between the pane held it in memory alone, so a reload, a pane unmount
+     (a tab press, a session switch) or a slow answer lost it from the
+     screen -- the conversation looked as if the user's message had never
+     been written. The sent text is therefore written to localStorage before
+     the request goes out and drawn as a draft bubble until the daemon's
+     answer arrives; the entry is removed on that answer, on the read that
+     shows the message come back from the server, and after PENDING_TTL.
+     Images cannot be recovered here: their object URLs die with the page,
+     so a restored draft keeps only a count of them. */
+  const PENDING_TTL = 10 * 60 * 1000;   // ms a sent message stays cached
+
+  function draftCacheKey() { return `${storageKey}:pending`; }
+
+  function readDraftCache() {
+    try {
+      const doc = JSON.parse(localStorage.getItem(draftCacheKey()) || "{}");
+      return doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {};
+    } catch {
+      return {};   // private mode, or a copy another version wrote
+    }
+  }
+
+  function saveDraftCache(doc) {
+    try {
+      if (Object.keys(doc).length) localStorage.setItem(draftCacheKey(), JSON.stringify(doc));
+      else localStorage.removeItem(draftCacheKey());
+    } catch { /* private mode, quota */ }
+  }
+
+  function cacheDraft(tid, entry) {
+    if (!storageKey) return;
+    const doc = readDraftCache();
+    doc[tid] = entry;
+    saveDraftCache(doc);
+  }
+
+  function uncacheDraft(tid) {
+    if (!storageKey) return;
+    const doc = readDraftCache();
+    if (!(tid in doc)) return;
+    delete doc[tid];
+    saveDraftCache(doc);
+  }
+
+  /* What a cached entry is worth drawing: text, files and an image count,
+     all of which survive the page. Entries past PENDING_TTL, empty ones and
+     copies this version cannot read are dropped on the way out. */
+  function cachedDraft(e, now) {
+    if (!e || typeof e !== "object" || Array.isArray(e)) return null;
+    const at = Number(e.at) || 0;
+    if (!at || now - at >= PENDING_TTL) return null;
+    const entry = {
+      text: typeof e.text === "string" ? e.text : "",
+      files: Array.isArray(e.files) ? e.files.filter((f) => f && typeof f.name === "string") : [],
+      imageCount: Number(e.imageCount) || 0,
+    };
+    if (!entry.text.trim() && !entry.files.length && !entry.imageCount) return null;
+    return {text: entry.text, files: entry.files, imageCount: entry.imageCount, at, base: Number(e.base) || 0};
+  }
+
+  /* Put the cached drafts back on screen at mount: a send whose answer has
+     not arrived (or arrived into a page that is gone) still shows. */
+  function restoreDrafts() {
+    if (!storageKey) return;
+    const doc = readDraftCache();
+    const now = Date.now();
+    let changed = false;
+    for (const [tid, raw] of Object.entries(doc)) {
+      const entry = cachedDraft(raw, now);
+      if (!entry) { delete doc[tid]; changed = true; continue; }
+      if (pending.has(tid)) continue;
+      pending.set(tid, {text: entry.text, images: [], files: entry.files,
+                        imageCount: entry.imageCount, restored: true});
+    }
+    if (changed) saveDraftCache(doc);
+  }
+
+  /* The read that brings a cached message back from the server settles it:
+     a user entry after the seq the client had at send time, with the same
+     body, is the post that was in the cache. */
+  function settleDrafts(tid, messages) {
+    if (!storageKey || !messages || !messages.length) return;
+    const shown = pending.get(tid);
+    // The cache is the source; the bubble in memory stands in when storage
+    // is not available (private mode), so a read still settles it.
+    const entry = cachedDraft(readDraftCache()[tid], Date.now())
+      || (shown && !shown.failed && shown.base !== undefined
+          ? {text: shown.text || "", files: shown.files || [], imageCount: shown.imageCount || 0,
+             at: 0, base: Number(shown.base) || 0}
+          : null);
+    if (!shown && !entry) return;
+    // Only the bubble this entry drew (or an old one with its text) goes:
+    // a newer post out for the same thread keeps its own bubble.
+    const mine = !!shown && (shown.restored || (shown.text || "") === (entry ? entry.text : ""));
+    if (!entry) {
+      uncacheDraft(tid);
+      if (mine) pending.delete(tid);
+      return;
+    }
+    const landed = messages.some((m) => m && m.author === "user" && Number(m.seq) > entry.base
+      && typeof m.body === "string" && m.body === entry.text);
+    if (!landed) return;
+    uncacheDraft(tid);
+    if (mine) pending.delete(tid);
+  }
+
   /* ---- the list column folded away (claunch-1n081) ---- */
 
   /* Folding hides the thread list so the conversation takes the pane's
@@ -584,6 +698,7 @@ globalThis.ThreadsPane = (() => {
     const have = convo && convo.id === tid ? convo : null;
     const after = have && have.messages.length ? have.messages[have.messages.length - 1].seq : 0;
     const row = allThreads(list).find((t) => t.id === tid);
+    if (have) settleDrafts(tid, have.messages);   // a cached draft already on screen
     if (have && row && row.last_seq <= after && row.updated_at === have.thread.updated_at) {
       have.thread = row;
       return;
@@ -598,6 +713,7 @@ globalThis.ThreadsPane = (() => {
     convo = fresh ? {id: tid, thread: doc.thread, messages: doc.messages || []}
                   : {id: tid, thread: doc.thread, messages: (have ? have.messages : []).concat(doc.messages || [])};
     cacheKeep(convoCache, tid, convo, CACHE_THREADS);
+    settleDrafts(tid, convo.messages);
   }
 
   async function act(fn) {
@@ -663,7 +779,14 @@ globalThis.ThreadsPane = (() => {
     drafts.delete(tid);
     const pics = (attached.get(tid) || []).filter((a) => !a.isFile).map((a) => a.src);
     const docs = (attached.get(tid) || []).filter((a) => a.isFile).map((a) => ({name: a.file.name, bytes: a.file.size}));
-    pending.set(tid, {text, images: pics, files: docs});
+    // The last seq the client holds: a message after it with this body is
+    // this post coming back (settleDrafts).
+    const base = convo && convo.id === tid && convo.messages.length
+      ? convo.messages[convo.messages.length - 1].seq : 0;
+    pending.set(tid, {text, images: pics, files: docs, base});
+    // Written down before the request: a reload from here until the answer
+    // still shows the message (restoreDrafts).
+    cacheDraft(tid, {text, files: docs, imageCount: pics.length, at: Date.now(), base});
     return once(tid, () => act(async () => {
       const body = {text};
       if (askQa) body.ask_qa = true;
@@ -672,11 +795,16 @@ globalThis.ThreadsPane = (() => {
         await stageAll(tid, body);
         res = await request(`/api/threads/${encodeURIComponent(tid)}/messages`, body);
       } catch (e) {
-        pending.set(tid, {text, images: pics, files: docs, failed: (e && e.message) || String(e)});
+        pending.set(tid, {text, images: pics, files: docs, base, failed: (e && e.message) || String(e)});
+        // The answer was a refusal: the message is not on its way, and the
+        // bubble plus the composer hold it here. A cache entry would show it
+        // as still going out after a reload.
+        uncacheDraft(tid);
         if (!(drafts.get(tid) || "").trim()) drafts.set(tid, text);
         throw e;
       }
       pending.delete(tid);
+      uncacheDraft(tid);   // the daemon answered: the message is its own now
       dropAttached(tid);
       notice = deliveryNotice(res);
     }));
@@ -1034,6 +1162,7 @@ globalThis.ThreadsPane = (() => {
       meta.append(f);
     }
     if (state === "sending") meta.append(node("span", "th-msg-state", "전송 중…"));
+    if (state === "draft") meta.append(node("span", "th-msg-state", "전송 중… · 서버 응답 전 임시 보관"));
     if (state === "failed") meta.append(node("span", "th-msg-state", "전송 실패 — 입력창에 되돌렸습니다"));
     if (actions.length) {
       const box = node("span", "th-msg-actions");
@@ -1632,7 +1761,13 @@ globalThis.ThreadsPane = (() => {
     msgs._lastSeq = n ? convo.messages[n - 1].seq : null;
     msgs._entrySig = sig;
     const out = pending.get(t.id);
-    if (out) msgs.append(bubble("user", out.text, "", out.failed ? "failed" : "sending", out.images || [], out.files || []));
+    if (out) {
+      // A restored draft has no object URLs for its images; the count says
+      // one was there and that the message itself is not lost.
+      const text = out.text || (out.imageCount ? `이미지 ${out.imageCount}장` : "");
+      const state = out.failed ? "failed" : out.restored ? "draft" : "sending";
+      msgs.append(bubble("user", text, "", state, out.images || [], out.files || []));
+    }
     if (!n && !out) {
       msgs.append(node("p", "th-empty", "아직 메시지가 없습니다. 아래 입력창에 첫 메시지를 쓰세요."));
     }
@@ -1760,6 +1895,9 @@ globalThis.ThreadsPane = (() => {
     onChange = opts.onChange || null;
     onQuestion = opts.onQuestion || null;
     storageKey = opts.storageKey || "claunch_threadread";
+    // A message sent before this mount whose answer has not landed is drawn
+    // again from the cache (the in-memory pending map died with the pane).
+    restoreDrafts();
     current = remembered(session);
     if (wanted && wanted.session === session) { current = wanted.tid; wanted = null; }
     // Back on a session shown before: its last list and thread at once,

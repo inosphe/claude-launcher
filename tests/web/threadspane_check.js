@@ -446,6 +446,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   assert.match(failed[0].text(), /전송 실패/);
   assert.equal(host.querySelector(".th-compose .th-text").value, "lost one", "the failed text is back in the composer");
   assert.match(host.querySelector(".th-head").text(), /lost/);
+  assert.ok(!store.has("k:pending"), "a refused post leaves no cached draft behind");
   host.querySelector(".th-compose .th-send").fire("click");
   await settle();
   assert.equal(host.querySelectorAll(".th-failed").length, 0, "a retry clears the failure");
@@ -1469,6 +1470,69 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.equal(revertedRow.querySelector(".th-msg-flag").textContent, "reverted");
     assert.ok(revertedRow.querySelector(".th-act-revert").disabled, "a reverted message cannot be reverted again");
     P.unmount();
+  }
+
+  /* draft cache (claunch-gosgd): the text of a message that was sent is
+     written to localStorage before the request goes out, so a reload or a
+     pane unmount between the send and the daemon's answer still shows it as
+     a draft bubble. The answer clears the entry, and a read that brings the
+     message back from the server clears it even when the answer was lost. */
+  {
+    P.mount(host, "s1", {api, storageKey: "k"});
+    await settle();
+    store.delete("k:pending");
+    host.querySelector(".th-compose .th-text").value = "draft while out";
+    host.querySelector(".th-compose .th-text").fire("keydown", {key: "Enter"});
+    let cached = JSON.parse(store.get("k:pending"));
+    assert.equal(cached["th-1"].text, "draft while out",
+                 "the sent text is cached before the answer arrives");
+    assert.equal(cached["th-1"].base, messages["th-1"][messages["th-1"].length - 1].seq,
+                 "the cache records the last seq the client held");
+    await settle();
+    assert.ok(!store.has("k:pending"), "the daemon's answer clears the cached draft");
+    assert.equal(host.querySelectorAll(".th-draft").length, 0, "and no draft bubble is left");
+
+    // a page that reloads mid-flight draws the cached message again
+    store.set("k:pending", JSON.stringify({"th-1": {text: "mid flight", files: [], imageCount: 0,
+                                                   at: Date.now(), base: 2}}));
+    P.unmount();
+    P.mount(host, "s1", {api, storageKey: "k"});
+    await settle();
+    const draft = host.querySelectorAll(".th-draft");
+    assert.equal(draft.length, 1, "an unanswered send comes back as a draft bubble");
+    assert.equal(draft[0].querySelector(".th-msg-body").textContent, "mid flight");
+    assert.match(draft[0].text(), /임시 보관/, "the bubble says the text is kept client-side");
+    assert.ok(store.has("k:pending"), "the entry stays until the answer or the read settles it");
+
+    // the read that shows the message come back settles it, even with the
+    // answer lost (the entry's body matches a user message after its base)
+    store.set("k:pending", JSON.stringify({"th-1": {text: "<b>why json?</b>", files: [], imageCount: 0,
+                                                   at: Date.now(), base: 0}}));
+    P.unmount();
+    P.mount(host, "s1", {api, storageKey: "k"});
+    await settle();
+    assert.equal(host.querySelectorAll(".th-draft").length, 0, "a delivered message draws no draft");
+    assert.ok(!store.has("k:pending"), "and its cache entry is dropped");
+
+    // an image-only draft, whose object URLs died with the page, still shows
+    store.set("k:pending", JSON.stringify({"th-1": {text: "", files: [], imageCount: 2,
+                                                   at: Date.now(), base: 2}}));
+    P.unmount();
+    P.mount(host, "s1", {api, storageKey: "k"});
+    await settle();
+    assert.equal(host.querySelector(".th-draft .th-msg-body").textContent, "이미지 2장",
+                 "the image count stands in for pictures the cache cannot hold");
+
+    // an entry past the cache's life is forgotten at the next mount
+    store.set("k:pending", JSON.stringify({"th-1": {text: "too old", files: [], imageCount: 0,
+                                                   at: Date.now() - 11 * 60 * 1000, base: 2}}));
+    P.unmount();
+    P.mount(host, "s1", {api, storageKey: "k"});
+    await settle();
+    assert.equal(host.querySelectorAll(".th-draft").length, 0, "an expired draft is not drawn");
+    assert.ok(!store.has("k:pending"), "and the expired entry is removed");
+    P.unmount();
+    store.delete("k:pending");
   }
 
   /* wiring */
