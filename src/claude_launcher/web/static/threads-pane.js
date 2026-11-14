@@ -802,19 +802,26 @@ globalThis.ThreadsPane = (() => {
      ever reports the box's own height. Writing height:"auto" to clear that
      made the browser recalculate style for the whole document on every
      keystroke (claunch-xi94z.1: 6,880ms over 69 keystrokes, max 302.5ms), so
-     the reset is kept for the one case that needs it: text getting shorter.
-     At the cap more text can only keep the box at the cap, so that costs no
-     measurement at all. */
+     the reset is kept for the one case that needs it: the content getting
+     shorter. Shorter text is not the only way that happens -- a same-length
+     edit can drop a line ("a\nb" typed over as "ab "), which shrinks the
+     content without changing the length -- so the line count is tracked
+     too (claunch-xi94z.1.1). At the cap more text can only keep the box at
+     the cap, so that costs no measurement at all. */
   const BOX_MAX_H = 220;
 
   function fit(box) {
     if (!box.style) return;
     const text = box.value || "";
     const before = box.fittedLen;
+    let lines = 1;
+    for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) lines++;
+    const fewerLines = before != null && lines < box.fittedLines;
     box.fittedLen = text.length;
-    if (box.fittedH === BOX_MAX_H && before != null && text.length >= before) return;
+    box.fittedLines = lines;
+    if (box.fittedH === BOX_MAX_H && before != null && text.length >= before && !fewerLines) return;
     // Only a height this function set has to be cleared; a fresh box is already auto.
-    const reset = before != null && text.length < before;
+    const reset = before != null && (text.length < before || fewerLines);
     if (reset) box.style.height = "auto";
     const h = Math.min(box.scrollHeight || 0, BOX_MAX_H);
     if (h === box.fittedH && !reset) return;
