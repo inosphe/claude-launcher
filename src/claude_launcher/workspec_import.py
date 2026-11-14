@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -39,10 +40,30 @@ SKIPPED = "skipped"
 #: An issue the spec adopted (``beads:``) rather than created: nothing on
 #: the board was written for it here beyond the assignment that follows.
 ADOPTED = "adopted"
+#: A dependency edge the board has and this spec no longer lists. It is kept
+#: (deps are only ever added) and reported.
+KEPT = "kept"
+#: A new open blocker for a scope someone is already working on: the edge is
+#: not written; the issue gets a ``RECONCILE NEEDED`` comment the scheduler
+#: acts on.
+RECONCILE = "reconcile"
+#: A new blocker for a closed scope: not written, reported only.
+WARNED = "warned"
+
+#: Body section headings the import writes and reads back on a rerun.
+FINGERPRINT_HEADING = "## 명세 지문"
+PLANNER_HEADING = "## 계획 도구 연결"
+RECONCILE_MARK = "RECONCILE NEEDED"
 
 
 class SpecImportError(Exception):
     """An import stopped. Actions before it are kept (a rerun continues)."""
+
+
+class SpecRefused(SpecImportError):
+    """The rerun checks refused the spec before anything was written: the
+    board already holds a different version of it. Rerunning the same spec
+    refuses again — the spec (or the board) has to change."""
 
 
 class Backend:
@@ -79,6 +100,12 @@ class Backend:
 
     def assignee(self, issue: str) -> str:
         """Who the board currently has on ``issue`` (``""`` for nobody)."""
+        raise NotImplementedError
+
+    def status(self, issue: str) -> str:
+        """The board status of ``issue`` (``open``, ``in_progress``,
+        ``closed`` ...). Read for an adopted blocker, which
+        :meth:`find_issues` does not list."""
         raise NotImplementedError
 
     def assign(self, issue: str, session: str) -> None:
@@ -189,6 +216,13 @@ class DaemonBackend(Backend):
         return str((data or {}).get("assignee") or "") \
             if isinstance(data, dict) else ""
 
+    def status(self, issue):
+        data = self._beads(["show", issue])
+        if isinstance(data, list) and data:
+            data = data[0]
+        return str((data or {}).get("status") or "") \
+            if isinstance(data, dict) else ""
+
     def assign(self, issue, session):
         self._beads(["update", issue, "--assignee", session])
 
@@ -287,6 +321,10 @@ def issue_body(doc: dict, it: dict, ids: Dict[str, str]) -> str:
         out.append("## 명세 필드\n```yaml\n"
                    + yaml.safe_dump(extra, allow_unicode=True,
                                     sort_keys=False).strip() + "\n```")
+    if it.get("fingerprint") is not None:
+        out.append(f"{FINGERPRINT_HEADING}\n{str(it['fingerprint']).strip()}")
+    if it.get("key") == workspec.MILESTONE_KEY and doc.get("planner"):
+        out.append(f"{PLANNER_HEADING}\n" + planner_block(doc["planner"]))
     if it.get("assignee") == "human" and doc.get("human_steps"):
         out.append("## 사람 몫\n" + "\n".join(
             f"- {s.get('file')}: {s.get('what')} ({s.get('why')})"
@@ -302,6 +340,48 @@ def issue_body(doc: dict, it: dict, ids: Dict[str, str]) -> str:
     out.append(f"## 출처\nwork spec {doc['name']} · key {it['key']}"
                + (f" · {doc.get('title')}" if doc.get("title") else ""))
     return "\n\n".join(out)
+
+
+def planner_block(planner: dict) -> str:
+    """The ``planner`` block as the milestone epic records it."""
+    return ("```yaml\n" + yaml.safe_dump(workspec.planner_record(planner),
+                                         allow_unicode=True,
+                                         sort_keys=True).strip()
+            + "\n```")
+
+
+def _section(body: str, heading: str) -> Optional[str]:
+    """The text of one ``## `` section of ``body``, or None without one."""
+    lines = (body or "").splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == heading:
+            rest = []
+            for ln in lines[i + 1:]:
+                if ln.startswith("## "):
+                    break
+                rest.append(ln)
+            return "\n".join(rest).strip()
+    return None
+
+
+def recorded_fingerprint(body: str) -> Optional[str]:
+    """The fingerprint an issue body records (None: it records none)."""
+    return _section(body, FINGERPRINT_HEADING)
+
+
+def recorded_planner(body: str):
+    """The planner block a milestone epic's body records, as a mapping; None
+    when the body has no such section; ``""`` when it does but it does not
+    parse (compared as different from any spec)."""
+    text = _section(body, PLANNER_HEADING)
+    if text is None:
+        return None
+    m = re.search(r"```(?:yaml)?\n(.*?)```", text, re.S)
+    try:
+        value = yaml.safe_load(m.group(1) if m else text)
+    except yaml.YAMLError:
+        return ""
+    return value if isinstance(value, dict) else ""
 
 
 def contract_body(doc: dict, c: dict) -> str:
@@ -342,6 +422,9 @@ class Importer:
         #: What may still be written on those is the assignee, and nothing
         #: else — bodies, refs and dependency edges stay their owner's.
         self._adopted: set = set()
+        #: (issue key, blocked_by key) -> (result word, detail) for the dep
+        #: actions the rerun checks decided not to write.
+        self._held: Dict[tuple, tuple] = {}
 
     # -- helpers --------------------------------------------------------- #
 
@@ -375,9 +458,148 @@ class Importer:
     # -- actions --------------------------------------------------------- #
 
     def run(self, actions: List[dict]) -> List[dict]:
+        self.preflight(actions)
         for act in actions:
             getattr(self, "_do_" + act["do"].replace("-", "_"))(act)
         return self.log
+
+    # -- rerun checks ---------------------------------------------------- #
+
+    def _row_body(self, row: dict) -> str:
+        body = row.get("description")
+        if body is None:
+            body = row.get("body")
+        if body is None:
+            body = self.b.issue_body(str(row["id"]))
+        return str(body or "")
+
+    def _status_of(self, key: str, rows: Dict[str, dict]) -> str:
+        """A spec key's board status: ``new`` when this import creates it."""
+        if key in rows:
+            return str(rows[key].get("status") or "open")
+        bead = self.issues.get(key, {}).get("beads")
+        if bead:
+            try:
+                return str(self.b.status(str(bead)) or "open")
+            except (SpecImportError, NotImplementedError):
+                return "open"
+        return "new"
+
+    def preflight(self, actions: List[dict]) -> None:
+        """Read the board and refuse the spec before the first write.
+
+        A milestone spec is imported again as its generator re-exports it,
+        so a rerun must not quietly diverge from what the board already
+        holds. Everything here is a read; a problem raises
+        :class:`SpecRefused` with every problem found, and nothing is
+        written. What is decided but not refused — a dependency the board
+        has and the spec dropped, a new blocker on started or closed work —
+        is recorded for the actions that follow.
+        """
+        issue_acts = [a for a in actions if a["do"] == "issue"]
+        if not issue_acts:
+            return
+        existing = self._existing_issues()
+        rows: Dict[str, dict] = {}   # spec key -> board row, existing only
+        for act in issue_acts:
+            if act.get("beads"):
+                continue
+            row = existing.get(act["external_ref"])
+            if row:
+                rows[act["key"]] = row
+        errs: List[str] = []
+
+        # 1. Every parent resolves before its child is created.
+        known: set = set()
+        for act in issue_acts:
+            parent = act.get("parent")
+            if (parent and act["key"] not in rows and not act.get("beads")
+                    and parent not in known):
+                errs.append(
+                    f"issues.{act['key']}.parent: {parent!r} is not created "
+                    "before it — the issue would have no parent")
+            known.add(act["key"])
+
+        # 2. A key already on the board is the same scope.
+        planner = self.doc.get("planner")
+        for key, row in rows.items():
+            it = self.issues.get(key)
+            if it is None:
+                continue  # a contract doc: no fingerprint
+            body = self._row_body(row)
+            want = it.get("fingerprint")
+            want = None if want is None else str(want).strip()
+            have = recorded_fingerprint(body)
+            if (want is not None or have is not None) and want != have:
+                errs.append(
+                    f"issues.{key}.fingerprint: {row['id']} on the board "
+                    f"records {have!r}, the spec says {want!r} — the scope "
+                    "changed under the same key; give it a new key, or "
+                    "reconcile the board issue first")
+            if key == workspec.MILESTONE_KEY and planner is not None:
+                rec = recorded_planner(body)
+                if rec != workspec.planner_record(planner):
+                    errs.append(
+                        f"planner: the milestone epic {row['id']} records "
+                        + ("no planner block" if rec is None
+                           else f"{rec!r}")
+                        + " and the spec says "
+                        f"{workspec.planner_record(planner)!r} — one "
+                        "milestone epic keeps one planner connection")
+
+        # 3. Dependencies: add-only, acyclic with what the board has.
+        id_key = {str(r["id"]): k for k, r in rows.items()}
+        for k, it in self.issues.items():
+            if it.get("beads"):
+                id_key[str(it["beads"])] = k
+        board_edges: Dict[str, set] = {}
+        for key, row in rows.items():
+            try:
+                on_board = self.b.blockers(str(row["id"]))
+            except NotImplementedError:
+                on_board = set()
+            board_edges[key] = {id_key[i] for i in on_board if i in id_key}
+        spec_edges = {(a["issue"], a["blocked_by"]) for a in actions
+                      if a["do"] == "dep"}
+        graph: Dict[str, List[str]] = {}
+        for key, deps in board_edges.items():
+            graph.setdefault(key, []).extend(sorted(deps))
+        for issue, dep in sorted(spec_edges):
+            if dep not in graph.setdefault(issue, []):
+                graph[issue].append(dep)
+        loop = workspec._cycle(graph)
+        if loop:
+            errs.append("issues: blocked_by cycle with the board's edges "
+                        + " -> ".join(loop))
+        if errs:
+            raise SpecRefused(
+                "refused before any write — the board holds another version "
+                "of this spec:\n- " + "\n- ".join(errs))
+
+        for key, deps in sorted(board_edges.items()):
+            for dep in sorted(deps):
+                if (key, dep) not in spec_edges:
+                    self.log.append({
+                        "do": "dep", "what": key, "result": KEPT,
+                        "detail": f"blocked_by {dep} is on the board and no "
+                                  "longer in the spec — kept (deps are only "
+                                  "added)"})
+        for issue, dep in sorted(spec_edges):
+            if issue not in rows or dep in board_edges.get(issue, set()):
+                continue  # a new issue, or the edge is already there
+            if self._status_of(dep, rows) == "closed":
+                continue  # a done blocker changes nothing
+            row = rows[issue]
+            status = str(row.get("status") or "open")
+            if status == "closed":
+                self._held[(issue, dep)] = (
+                    WARNED, f"{row['id']} is closed; new blocker {dep} not "
+                            "written")
+            elif status == "in_progress" or row.get("assignee"):
+                self._held[(issue, dep)] = (
+                    RECONCILE, f"{row['id']} is under way "
+                               f"({status}, {row.get('assignee') or '-'}); "
+                               f"new blocker {dep} not written")
 
     def _do_leader_check(self, act):
         members = self._member_map(act["mesh"], refresh=True)
@@ -433,7 +655,15 @@ class Importer:
             it = self.issues[act["key"]]
             title, body = it["title"], issue_body(self.doc, it, self.ids)
             prio, labels = act["priority"], act["labels"]
-            parent = self.ids.get(act["parent"]) if act.get("parent") else None
+            parent = None
+            if act.get("parent"):
+                parent = self.ids.get(act["parent"])
+                if parent is None:
+                    # preflight() refuses this order; reaching here means a
+                    # caller ran actions it did not check. Never an orphan.
+                    raise SpecImportError(
+                        f"issue {act['key']}: parent {act['parent']!r} has "
+                        "no board id yet — not created without its parent")
         iid = self.b.create_issue(
             title=title, type=act["type"], priority=prio, labels=labels,
             description=body, external_ref=act["external_ref"], parent=parent)
@@ -484,6 +714,18 @@ class Importer:
             # about, on an issue whose ledger lookup the import must not
             # disturb at all.
             self._note(act, SKIPPED, "adopted issue: its deps are its owner's")
+            return
+        held = self._held.get((act["issue"], act["blocked_by"]))
+        if held:
+            word, detail = held
+            if word == RECONCILE:
+                text = (f"{RECONCILE_MARK}: blocked_by {dep} "
+                        f"(work spec {self.doc['name']} key "
+                        f"{act['blocked_by']}) — not written while this "
+                        "scope is under way")
+                if text not in self.b.comments(iid):
+                    self.b.comment(iid, text)
+            self._note(act, word, detail)
             return
         if dep in self.b.blockers(iid):
             self._note(act, EXISTS)
