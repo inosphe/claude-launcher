@@ -11499,6 +11499,9 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .thh-msg.thh-agent { align-self: flex-start; background: #161b22; border: 1px solid #30363d; }
 .thh-msg.thh-guest { align-self: flex-start; background: #1a1428; border: 1px solid #4b3477; }
 .thh-msg.thh-system { align-self: center; background: transparent; border: 1px dashed #30363d; color: #7d8590; }
+/* A sent message whose read has not brought it back yet (claunch-gosgd). */
+.thh-msg.thh-draft { opacity: 0.65; border-style: dashed; }
+.thh-sending { color: #d29922; }
 .thh-meta { display: flex; gap: 8px; align-items: baseline; margin-bottom: 2px; font-size: 11px; color: #7d8590; }
 .thh-who { font-weight: 600; }
 /* An agent's ask on the read-only threads pages (claunch-etw0s): the answer
@@ -11831,7 +11834,7 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
   border-bottom-right-radius: 3px; }
 .th-msg.th-agent { align-self: flex-start; background: #161b22; border: 1px solid #30363d;
   border-bottom-left-radius: 3px; }
-.th-msg.th-sending { opacity: 0.65; border-style: dashed; }
+.th-msg.th-sending, .th-msg.th-draft { opacity: 0.65; border-style: dashed; }
 .th-msg.th-failed { border-color: #f85149; background: #2a1215; }
 .th-msg-meta { display: flex; gap: 8px; align-items: baseline; margin-bottom: 4px; font-size: 11px; }
 .th-msg.th-user .th-msg-meta { justify-content: flex-end; }

@@ -16,6 +16,13 @@
    bodies) and one conversation from GET /api/threads/<id>, which reads
    without moving any read position.
 
+   A sent message shows as a draft bubble until the read that follows the
+   post brings it back (claunch-gosgd): the composer empties on the answer
+   and the conversation is read again after it, so the window between the
+   two would otherwise show neither. The draft is kept in localStorage for
+   that window, so a reload in it loses nothing, and is dropped as soon as
+   the message comes back from the server or after SENT_TTL.
+
    Every mode keeps itself current (claunch-8vofx): while the page is open
    and its tab is shown, a poll every POLL_MS asks the same route with
    `since=<stamp>`, the store's change stamp from the last answer. Nothing
@@ -43,7 +50,87 @@
     // The composer, per thread: typed text, images waiting to be sent
     // ([{file, src}]), posts still out, and what the last post said.
     drafts: new Map(), attached: new Map(), sending: new Set(), notice: null, refocus: "",
+    // The message just sent, per thread, until a read shows it come back
+    // (claunch-gosgd): the composer empties on the answer and the
+    // conversation is read again after it, so without this the sent text is
+    // nowhere on screen for that window.
+    sent: new Map(),
   };
+  // The sent drafts outlive the page (localStorage): a reload during the
+  // window above draws them again. A draft is dropped when a read shows a
+  // user message after `base` carrying its body, and after SENT_TTL.
+  const SENT_KEY = "claunch_threadsent";
+  const SENT_TTL = 10 * 60 * 1000;
+
+  function readSent() {
+    try {
+      const doc = JSON.parse(localStorage.getItem(SENT_KEY) || "{}");
+      return doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {};
+    } catch {
+      return {};   // no storage here, or a copy another version wrote
+    }
+  }
+
+  function saveSent(doc) {
+    try {
+      if (Object.keys(doc).length) localStorage.setItem(SENT_KEY, JSON.stringify(doc));
+      else localStorage.removeItem(SENT_KEY);
+    } catch { /* private mode, quota */ }
+  }
+
+  function keepSent(tid, entry) {
+    const doc = readSent();
+    doc[tid] = entry;
+    saveSent(doc);
+  }
+
+  function forgetSent(tid) {
+    const doc = readSent();
+    if (!(tid in doc)) return;
+    delete doc[tid];
+    saveSent(doc);
+  }
+
+  function sentEntry(raw, now = Date.now()) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const at = Number(raw.at) || 0;
+    if (!at || now - at >= SENT_TTL) return null;
+    const text = typeof raw.text === "string" ? raw.text : "";
+    if (!text.trim()) return null;
+    return { text, at, base: Number(raw.base) || 0 };
+  }
+
+  function restoreSent() {
+    const doc = readSent();
+    const now = Date.now();
+    let changed = false;
+    for (const [tid, raw] of Object.entries(doc)) {
+      const entry = sentEntry(raw, now);
+      if (!entry) { delete doc[tid]; changed = true; continue; }
+      if (!state.sent.has(tid)) state.sent.set(tid, entry);
+    }
+    if (changed) saveSent(doc);
+  }
+
+  // A read that brings the message back settles it; the next redraw drops it.
+  function settleSent(tid, messages) {
+    const shown = state.sent.get(tid);
+    const entry = sentEntry(readSent()[tid])
+      || (shown ? { text: shown.text, at: shown.at, base: shown.base } : null);
+    // Only the bubble this entry drew goes: a newer post for the same thread
+    // keeps its own.
+    const mine = !!shown && (shown.text || "") === (entry ? entry.text : "");
+    if (!entry) {
+      forgetSent(tid);
+      if (shown) state.sent.delete(tid);
+      return;
+    }
+    const landed = (messages || []).some((m) => m && m.author === "user"
+      && Number(m.seq) > entry.base && typeof m.body === "string" && m.body === entry.text);
+    if (!landed) return;
+    forgetSent(tid);
+    if (mine) state.sent.delete(tid);
+  }
   // Each conversation last read, kept for this page load (claunch-m793w):
   // picking a thread read before, or coming back to the page, shows it at
   // once while it is read again. Bounded, oldest first out.
@@ -235,6 +322,7 @@
       if (seq !== state.detailSeq || !state.open) return;
       state.detail = data;
       keepDetail(data);
+      settleSent(id, data.messages || []);
       state.detailError = "";
     } catch (error) {
       if (seq !== state.detailSeq) return;
@@ -299,6 +387,14 @@
       });
       const res = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+      // The composer empties now and the conversation follows one read
+      // later: the sent text is drawn as a draft bubble until that read
+      // shows it (claunch-gosgd).
+      const held = state.detail && state.detail.thread.id === tid ? state.detail.messages : null;
+      const base = held && held.length ? held[held.length - 1].seq : 0;
+      const entry = { text, at: Date.now(), base };
+      state.sent.set(tid, entry);
+      keepSent(tid, entry);
       state.drafts.delete(tid);
       dropAttached(tid);
       const said = pane().deliveryNotice ? pane().deliveryNotice(res, t.session) : "";
@@ -397,6 +493,18 @@
       n: i + 1, name, cls: `th-guest-mark-${(i % GUEST_MARKS) + 1}`,
     }));
     return tags;
+  }
+
+  // A message sent whose read has not brought it back yet (claunch-gosgd):
+  // drawn where it will land, so the conversation never looks as if nothing
+  // was sent.
+  function sentMessage(sent) {
+    const msg = node("div", "thh-msg thh-user thh-draft");
+    const meta = node("div", "thh-meta");
+    meta.append(node("span", "thh-who", "user"), node("span", "thh-at", when(sent.at)),
+                node("span", "thh-sending", "전송 중… · 서버 응답 전 임시 보관"));
+    msg.append(meta, body(node("div", "thh-body"), sent.text));
+    return msg;
   }
 
   function message(m, thread, tags) {
@@ -647,9 +755,11 @@
       node("span", "wf-note thh-when", when(t.updated_at)));
     box.append(head);
     const msgs = node("div", "thh-msgs");
-    if (!d.messages.length) msgs.append(node("p", "wf-note", "no messages yet"));
+    const sent = state.sent.get(t.id) || null;
+    if (!d.messages.length && !sent) msgs.append(node("p", "wf-note", "no messages yet"));
     const tags = guestTags(t);
     for (const m of d.messages) msgs.append(message(m, t, tags));
+    if (sent) msgs.append(sentMessage(sent));
     box.append(msgs);
     if (d.more) {
       box.append(node("p", "wf-note", "Later messages not shown — the session's threads pane has the whole thread."));
@@ -712,6 +822,7 @@
     state.selected = next === "tree" ? (id || state.selected || "") : state.selected;
     state.open = true;
     startPoll();
+    restoreSent();
     restoreDetail();
     if (listed) {
       // Same list, another thread or mode: only the right side changes.
@@ -728,5 +839,5 @@
     if (state.timer) clearInterval(state.timer);
     state.timer = null;
   }
-  globalThis.ThreadsHistoryPage = { open, stop, load, render, poll, state, route };
+  globalThis.ThreadsHistoryPage = { open, stop, load, loadDetail, render, poll, state, route };
 })();

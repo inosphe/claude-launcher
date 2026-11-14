@@ -41,8 +41,14 @@ class Option extends Node {
 const view = new Node('div');
 const calls = [];
 let reply = null;
+const local = new Map();   // the page's localStorage
 const ctx = vm.createContext({
   document: { createElement: tag => new Node(tag), getElementById: id => id === 'threads-view' ? view : null },
+  localStorage: {
+    getItem: k => (local.has(k) ? local.get(k) : null),
+    setItem: (k, v) => local.set(k, String(v)),
+    removeItem: k => local.delete(k),
+  },
   Option, URLSearchParams, Date, Math, Number, String, JSON, Object, Array,
   api: async url => { calls.push(url); return { ok: true, status: 200, json: async () => reply(url) }; },
 });
@@ -354,6 +360,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   const posts = [];
   let postReply = () => ({ status: 200, data: { delivered: true } });
   let staged = 0;
+  const extra = {};   // messages a read serves after a post (per thread)
   ctx.api = async (url, opts = {}) => {
     calls.push(url);
     if (opts.method === 'POST') {
@@ -363,7 +370,9 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
       return { ok: r.status < 400, status: r.status, json: async () => r.data };
     }
     const m = url.match(/^\/api\/threads\/(th-[^?]+)$/);
-    const data = url.startsWith('/api/threads/index') ? indexFor(url) : m ? conversation(m[1]) : { error: 'unexpected ' + url };
+    const data = url.startsWith('/api/threads/index') ? indexFor(url)
+      : m ? { ...conversation(m[1]), messages: conversation(m[1]).messages.concat(extra[m[1]] || []) }
+        : { error: 'unexpected ' + url };
     return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
   };
   page.open('tree', 'th-1');
@@ -388,6 +397,39 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.deepStrictEqual(calls, ['/api/threads/th-1/messages', '/api/threads/th-1']);
   assert.strictEqual(textArea().value, '');
   assert.ok(!sendBtn().disabled);
+  // The answer emptied the composer and the read that follows has not brought
+  // the message back yet: it is drawn as a draft bubble and kept client-side,
+  // so the window shows the message instead of nothing (claunch-gosgd).
+  const drafts = () => view.byClass('thh-draft');
+  assert.strictEqual(drafts().length, 1, 'the sent message is drawn as a draft bubble');
+  assert.ok(drafts()[0].textContent.includes('hello there'), drafts()[0].textContent);
+  assert.ok(drafts()[0].textContent.includes('임시 보관'));
+  let kept = JSON.parse(local.get('claunch_threadsent'));
+  assert.strictEqual(kept['th-1'].text, 'hello there', 'the draft is kept in localStorage');
+  // The read that brings the message back settles it.
+  extra['th-1'] = [{ seq: 2, thread: 'th-1', author: 'user', body: 'hello there',
+                     at: '2026-10-15T10:01:00+00:00' }];
+  page.loadDetail();
+  await settle();
+  assert.strictEqual(drafts().length, 0, 'the draft goes when the server read shows the message');
+  assert.ok(!local.has('claunch_threadsent'), 'and the cached entry is removed');
+  delete extra['th-1'];
+  // A reload inside that window: the cached draft is drawn again.
+  page.state.sent.delete('th-1');
+  local.set('claunch_threadsent', JSON.stringify({ 'th-1': { text: 'still out', at: Date.now(), base: 1 } }));
+  page.stop();
+  page.open('tree', 'th-1');
+  await settle();
+  assert.strictEqual(drafts().length, 1, 'a reload before the read draws the cached draft');
+  assert.ok(drafts()[0].textContent.includes('still out'));
+  // An entry past SENT_TTL is forgotten instead of drawn.
+  local.set('claunch_threadsent', JSON.stringify({ 'th-1': { text: 'stale', at: Date.now() - 11 * 60 * 1000, base: 1 } }));
+  page.state.sent.delete('th-1');
+  page.stop();
+  page.open('tree', 'th-1');
+  await settle();
+  assert.strictEqual(drafts().length, 0, 'an expired draft is not drawn');
+  assert.ok(!local.has('claunch_threadsent'), 'and the expired entry is removed');
   // Shift+Enter is a new line: nothing is sent.
   textArea().listeners.keydown({ key: 'Enter', shiftKey: true, preventDefault: () => assert.fail('sent') });
   // An empty composer sends nothing.
