@@ -2509,10 +2509,22 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
 #new-session { padding: 0; width: 100%; max-width: 1100px; }
 /* The form can live in the page or a manually resized dialog. Fit columns
    to its own width so a narrow dialog also gets the single-column layout.
-   Auto placement follows DOM order, including keyboard navigation. */
+   Auto placement follows DOM order, including keyboard navigation.
+
+   The named container is the form's HOST, not the form (claunch-1u4zq). A
+   `container-type` puts inline-size containment on its element, and that
+   element's own intrinsic inline size then computes as zero whatever it
+   holds. On the form itself that meant the form contributed nothing to a
+   parent that sizes itself by its contents, and a shrink-to-fit parent
+   reduced the whole form, rows and all, to that zero. Reported from the
+   dashboard as the form drawn in a few-pixel column on one browser with the
+   page's whitespace beside it: `getBoundingClientRect()` on a detached
+   `width: max-content` clone of `#new-session` measured 0px before this
+   change and measures its real width after. `@container session-form` still
+   measures what those rules need — the width the form is given. */
+#new-view { width: 100%; container: session-form / inline-size; }
 #new-session {
   display: grid; gap: 16px;
-  container: session-form / inline-size;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 390px), 1fr));
   align-items: start;
 }
@@ -8296,10 +8308,17 @@ body.embed #main { width: 100%; }
   min-width: 420px; min-height: 240px;
 }
 /* Session forms need room for option labels and help text. Keep the page and
-   dialog widths aligned, with viewport margins on small screens. */
+   dialog widths aligned, with viewport margins on small screens.
+
+   `container` here is the dialog twin of `#new-view`'s (claunch-1u4zq): the
+   `@container session-form` rules size the form's columns by the box that
+   holds it, and the box — not the form inside it — has to be the container,
+   or the form's own intrinsic width computes as zero. Every width this rule
+   and the two below set is definite, so containment cannot shrink the box. */
 #modal-overlay.spawn-open .modal-box:has(#new-session) {
   width: 1100px;
   min-width: min(420px, calc(100vw - 32px));
+  container: session-form / inline-size;
 }
 /* Child creation has enough fields to use most of the viewport. Its saved
    size is separate from New session, and remains bounded on small screens. */

@@ -753,6 +753,7 @@ BROWSER_CHECKS = [
     "flows_browser.cjs",
         "diagramviewport_browser.cjs",
         "sessionform_browser.cjs",
+        "newformwidth_browser.cjs",
         "scoregoal_browser.cjs",
         "sessiontabs_browser.cjs",
         "desktoptabs_browser.cjs",
