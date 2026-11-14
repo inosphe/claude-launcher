@@ -278,6 +278,60 @@ globalThis.ThreadsPane = (() => {
     fit(box);
   }
 
+  /* Does `text` already mention session `who`? A handle ends at anything that
+     cannot be part of one, so "@s2" is not read inside "@s22" (claunch-4jub5). */
+  function hasMention(text, who) {
+    const hay = String(text || "");
+    const needle = "@" + who;
+    const tail = /^[A-Za-z0-9_-]/;
+    const head = /[\s(\[,;:]/;
+    for (let at = hay.indexOf(needle); at >= 0; at = hay.indexOf(needle, at + 1)) {
+      const before = hay.slice(0, at);
+      if (tail.test(hay.slice(at + needle.length))) continue;
+      if (at === 0 || head.test(before.slice(-1))) return true;
+    }
+    return false;
+  }
+
+  /* Name a session without typing its handle: put "@<who> " at the caret of
+     this thread's composer, the caret after it, and give the box the focus
+     back (claunch-4jub5). A mention already in the box is not written twice;
+     the click then only returns the caret to the composer. A pane drawn
+     without a composer (a reduced harness, a thread with no conversation)
+     changes nothing and says so. */
+  function mentionAtCaret(main, who) {
+    if (!who) return false;
+    const box = main && typeof main.querySelector === "function"
+      ? main.querySelector(".th-compose textarea") : null;
+    if (!box) return false;
+    const text = `@${who} `;
+    const start = Number.isInteger(box.selectionStart) ? box.selectionStart : box.value.length;
+    const end = Number.isInteger(box.selectionEnd) ? box.selectionEnd : start;
+    const changed = !hasMention(box.value, who);
+    if (changed) {
+      box.value = box.value.slice(0, start) + text + box.value.slice(end);
+      const caret = start + text.length;
+      if (typeof box.setSelectionRange === "function") box.setSelectionRange(caret, caret);
+      const key = composers.get(box);
+      if (key != null) drafts.set(key, box.value);
+      fit(box);
+    }
+    if (typeof box.focus === "function") box.focus();
+    return changed;
+  }
+
+  /* Who is in the thread, the owner first and then its guests — each name a
+     button that writes its mention into the composer (claunch-4jub5). The
+     guest keeps its mark and its × ; only the name is the button. */
+  function partyName(main, who, guest) {
+    const button = node("button", guest ? "th-guest-name th-party-name" : "th-owner-chip th-party-name", who);
+    button.type = "button";
+    button.title = `클릭하면 입력창에 @${who} 을 넣습니다`;
+    button.setAttribute("aria-label", button.title);
+    button.addEventListener("click", () => mentionAtCaret(main, who));
+    return button;
+  }
+
   /* Ctrl+J, taken before the browser gets to it. Chrome and Firefox open
      the downloads panel on Ctrl+J, and a listener on the box alone does not
      stop that in Firefox (see onWindowCtrlJ in app.js), so the key is
@@ -1703,12 +1757,16 @@ globalThis.ThreadsPane = (() => {
     let guests = null;
     if ((t.guests || []).length || inviting === t.id || t.session !== name) {
       guests = node("div", "th-guests");
+      // The owner is named first, ahead of every guest (claunch-4jub5): the
+      // reader sees whose thread this is before the sessions it invited, and
+      // each name is a button that writes its mention into the composer.
+      if (t.session) guests.append(partyName(main, t.session, false));
       if (t.session !== name) guests.append(node("span", "th-guest-role", `${t.session}의 쓰레드 · ${name}는 게스트(리뷰·조언)`));
       for (const g of t.guests || []) {
         const chip = node("span", "th-guest-chip");
         const mark = guestMark(tags.get(g.session));
         if (mark) chip.append(mark);
-        chip.append(node("span", "th-guest-name", g.session));
+        chip.append(partyName(main, g.session, true));
         chip.title = `게스트 · ${g.invited_by === "user" ? "사용자가" : g.invited_by + "가"} 초대`;
         const x = node("button", "th-guest-x", "×");
         x.type = "button";
@@ -2019,5 +2077,5 @@ globalThis.ThreadsPane = (() => {
   }
 
   return {mount, unmount, refresh: () => host && load(), select, focus, compose, excerpt, unseen, speaker, guestTags, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
-          imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, FOLD_KEY, SIDE_W_KEY};
+          imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, FOLD_KEY, SIDE_W_KEY};
 })();
