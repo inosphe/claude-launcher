@@ -830,6 +830,7 @@ BROWSER_CHECKS = [
         "sessiontooltip_browser.cjs",
         "skipconfirm_browser.cjs",
         "timelinecursor_browser.cjs",
+        "bootroute_browser.cjs",
 ]
 
 
