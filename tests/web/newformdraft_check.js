@@ -66,8 +66,11 @@ check("the key is BASE-scoped like the other form records",
 
 /* ---- where it runs ----------------------------------------------------- */
 const boot = slice("boot");
+// The route stays the guarded one (claunch-u2xut): a hashchange that already
+// routed this address while boot was reading means the tail stands down, and
+// the draft restore still happens before whichever call draws the page.
 check("the first boot restores the draft and only then routes",
-      /await Promise\.resolve\(restoreNewFormDraft\(\)\)\.catch\(\(\) => \{\}\);\s*route\(\);/
+      /await Promise\.resolve\(restoreNewFormDraft\(\)\)\.catch\(\(\) => \{\}\);\s*(\/\/[^\n]*\n\s*)*if \(!routedWhileBooting\) route\(\);/
         .test(boot), true);
 check("the form's change and input events write it",
       /for \(const type of \["change", "input"\]\) \{\s*\$\("new-session"\)\.addEventListener\(type, saveNewFormDraft\);/
