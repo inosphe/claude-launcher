@@ -22,6 +22,13 @@ each with how many of the owner's messages it has not read (owner_unread,
 claunch-p9wes.1). A guest's session ending is written into each thread as a
 system message and typed to its owner as one line.
 
+Message ids and replies (claunch-vkkmp). Every message carries a short id
+(``m-xxxxxxxx``): ``thread_read`` reports it as ``id``, and the block typed
+into a session shows it. ``thread_reply(reply_to=...)`` answers one message;
+a reply that names no session is delivered to that message's author (the
+guest who asked, rather than the thread's owner), and an explicit mention
+still wins over that default.
+
 Mentions (claunch-p9wes.1.1). A message body names who it is for with
 ``@<session>`` or ``@all`` (the owner and every guest). A thread's guests are
 not typed into by default -- they read the thread with thread_read -- so a
@@ -113,11 +120,19 @@ TOOLS = [
                     "@user names the person reading the thread and no session: as a guest, write it to answer "
                     "the user alone without typing the message into the owner. "
                     "A name that is no participant of the thread is returned in 'unknown_mentions' and "
-                    "delivered to nobody. Replying to a "
+                    "delivered to nobody. "
+                    "'reply_to' answers one message: pass the id every message carries ('id' in thread_read, "
+                    "and 'message: m-xxxxxxxx' in the block typed into your terminal). The reply quotes that "
+                    "message, and when it names no session it goes to THAT message's author -- the guest who "
+                    "asked, not the thread's owner. Replying to a "
                     "closed thread reopens it, except as a guest (the thread stays closed). Only for the thread's own topic: when the text is about "
                     "another subject than the thread's title, use thread_open for a new thread instead.",
      "inputSchema": {"type": "object", "properties": {
-         **_TID, "text": {"type": "string", "description": "the message, in markdown"}, **_IMAGES},
+         **_TID, "text": {"type": "string", "description": "the message, in markdown"}, **_IMAGES,
+         "reply_to": {"type": "string",
+                      "description": "id of the message this one answers (m-xxxxxxxx, from thread_read or the "
+                                     "block); a reply that names no session is delivered to that message's "
+                                     "author"}},
          "required": ["thread_id"]}},
     {"name": "thread_ask",
      "description": "Ask the user a simple question in one of your threads, answered in the threads "
@@ -268,6 +283,8 @@ def call_tool(name: str, args: dict) -> dict:
         if not (args.get("text") or images):
             raise ThreadMcpError("text or images is required")
         body = {"session": me, "text": args.get("text") or ""}
+        if args.get("reply_to"):
+            body["reply_to"] = str(args["reply_to"]).strip()
         if images:
             body["images"] = _stage_images(c, images)
         return c.post(f"/api/threads/{tid}/messages", body)

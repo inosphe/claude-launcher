@@ -1612,3 +1612,109 @@ def test_a_childs_gate_is_only_posted_for_a_child_the_parent_may_answer(tmp_path
                            {"session": "boss", "gate": kid_ask["ask"], "scope": "kid"})
         assert posted["message"]["data"]["gate"]["child"] == "kid"
     run(tmp_path, scenario, sessions=sessions)
+
+
+def test_every_message_carries_an_id_and_a_reply_reaches_its_author(tmp_path):
+    """claunch-vkkmp: a message has a referenceable id (``m-xxxxxxxx``), the
+    block typed into a session names it, and a reply to it carries that id --
+    delivered to the author of the message it answers when it names nobody,
+    and to the sessions a mention names when it carries one."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Design"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s2"})
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s3"})
+
+        def counts():
+            return {n: len(s.delivered) for n, s in mgr.sessions.items()}
+
+        # The user's message: its id is in the block the owner reads, and the
+        # block says how to answer it.
+        first = await req("POST", f"/api/threads/{tid}/messages", {"text": "which way?"})
+        mid = first["message"]["id"]
+        assert mid.startswith("m-") and len(mid) == 10
+        block = mgr.sessions["s1"].delivered[-1]
+        assert f"(message {mid})" in block.splitlines()[0]
+        assert f'reply_to="{mid}"' in block
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"][0]["id"] == mid
+
+        # The owner answers the user's message with no mention: the user reads
+        # it in the pane, so no session is typed into.
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s1", "text": "B", "reply_to": mid})
+        assert res["message"]["reply_to"] == mid
+        assert res["message"]["reply_to_message"]["id"] == mid     # the quoted message rides along
+        assert counts() == base
+
+        # The user answers the guest's message (no mention): the guest is the
+        # message's author, so it is typed there and not into the owner.
+        asked = await req("POST", f"/api/threads/{tid}/messages", {"session": "s2", "text": "무게는 어디에?"})
+        s2_mid = asked["message"]["id"]
+        assert asked["message"]["author"] == "guest"
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"text": "여기로 하죠", "reply_to": s2_mid})
+        assert "delivered" not in res
+        assert res["guests_delivered"] == {"s2": True} and counts() == {**base, "s2": base["s2"] + 1}
+        g = mgr.sessions["s2"].delivered[-1]
+        assert f"(a reply to message {s2_mid}" in g and "  > 여기로 하죠" in g
+
+        # A guest answers the owner's message with no mention: the owner is
+        # the author of that message.
+        owner_msg = await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "plan A"})
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s2", "text": "동의", "reply_to": owner_msg["message"]["id"]})
+        assert counts() == {**base, "s1": base["s1"] + 1}
+        assert "(a reply to message" in mgr.sessions["s1"].delivered[-1]
+
+        # A mention still decides: the reply names s3, so s3 hears it -- and
+        # the author of the quoted message does not.
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s2", "text": "@s3 봐 주세요", "reply_to": owner_msg["message"]["id"]})
+        assert res["mentions"] == {"all": False, "targets": ["s3"]}
+        assert counts() == {**base, "s3": base["s3"] + 1}
+
+        # A reply to a message of another thread is refused, not silently kept.
+        other = (await req("POST", "/api/threads", {"session": "s1", "title": "Other"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{other}/messages",
+                  {"text": "x", "reply_to": s2_mid}, status=404)
+        # ... and so is one to a message that does not exist.
+        await req("POST", f"/api/threads/{tid}/messages",
+                  {"text": "x", "reply_to": "m-00000000"}, status=404)
+    run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
+def test_a_users_reply_to_its_own_message_reaches_the_owner(tmp_path):
+    """claunch-vkkmp (s29 review): who wrote the reply decides it, not only
+    who wrote the message it answers. A user's message carries one id for both
+    sides -- a session answering it is typed into nobody (the user reads the
+    pane), and the user answering it is typed into the owner, the session that
+    acts on it."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Design"}))["thread"]["id"]
+
+        def counts():
+            return {n: len(s.delivered) for n, s in mgr.sessions.items()}
+
+        first = (await req("POST", f"/api/threads/{tid}/messages", {"text": "first"}))["message"]
+        assert first["author"] == "user"
+
+        # The user answers its own message: the owner receives it.
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"text": "again", "reply_to": first["id"]})
+        assert res["message"]["reply_to"] == first["id"]
+        assert counts() == {**base, "s1": base["s1"] + 1}
+        block = mgr.sessions["s1"].delivered[-1]
+        assert f"(a reply to message {first['id']}" in block and "again" in block
+
+        # The owner answers that same message with no mention: nobody is typed
+        # into -- the user reads the answer in the pane.
+        base = counts()
+        await req("POST", f"/api/threads/{tid}/messages",
+                  {"session": "s1", "text": "B", "reply_to": first["id"]})
+        assert counts() == base
+    run(tmp_path, scenario, names=("s1",))

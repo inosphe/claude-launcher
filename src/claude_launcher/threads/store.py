@@ -73,6 +73,15 @@ something to the user alone: the user reads the thread anyway, and the
 token names no session, so an ``@user`` message is typed into nobody
 unless it also names a session.
 
+Message ids and replies (claunch-vkkmp). Every message carries ``mid`` -- a
+short id (``m-xxxxxxxx``) unique across the whole store -- so a reader can
+name it and a writer can answer it. ``reply_to`` holds the ``mid`` of the
+message a message answers; :meth:`ThreadStore.post` refuses one that names
+no message of the same thread. :func:`_message` reports both as ``id`` and
+``reply_to``. The route is what turns a reply into a delivery target
+(daemon/threads_api.py): a reply that names nobody goes to the author of
+the message it answers.
+
 Operator conversations (claunch-iw5i8.12.1). An operator v2 keeps its
 conversation with the user here too, in threads whose owner is
 ``operator:<id>`` (:func:`operator_owner`) rather than a session: the operator
@@ -103,7 +112,7 @@ from .. import sqlite_shared
 USER = "user"
 AGENT = "agent"
 GUEST = "guest"
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 MAX_TITLE = 200
 MAX_BODY = 20_000
@@ -213,11 +222,14 @@ CREATE TABLE IF NOT EXISTS messages (
     data TEXT,
     files TEXT,
     guest TEXT,
+    mid TEXT,
+    reply_to TEXT,
     CHECK (length(body) > 0 OR images IS NOT NULL OR files IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread, seq);
 CREATE INDEX IF NOT EXISTS messages_session ON messages (session, author, seq);
 CREATE UNIQUE INDEX IF NOT EXISTS messages_ref ON messages (session, ref) WHERE ref IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS messages_mid ON messages (mid) WHERE mid IS NOT NULL;
 CREATE TABLE IF NOT EXISTS guests (
     thread TEXT NOT NULL REFERENCES threads (id),
     session TEXT NOT NULL CHECK (length(session) > 0),
@@ -365,8 +377,10 @@ def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
 
 def _message(r: sqlite3.Row) -> dict:
     raw = r["images"]
-    out = {"seq": r["seq"], "thread": r["thread"], "author": r["author"], "body": r["body"], "at": r["at"],
-           "images": json.loads(raw) if raw else [], "kind": r["kind"]}
+    out = {"seq": r["seq"], "id": r["mid"], "thread": r["thread"], "author": r["author"], "body": r["body"],
+           "at": r["at"], "images": json.loads(raw) if raw else [], "kind": r["kind"]}
+    if r["reply_to"] is not None:
+        out["reply_to"] = r["reply_to"]
     if r["files"]:
         out["files"] = json.loads(r["files"])
     if r["ref"] is not None:
@@ -417,11 +431,31 @@ CREATE TABLE messages (
     data TEXT,
     files TEXT,
     guest TEXT,
+    mid TEXT,
+    reply_to TEXT,
     CHECK (length(body) > 0 OR images IS NOT NULL OR files IS NOT NULL)
 );
 INSERT INTO messages ({cols}) SELECT {cols} FROM messages_old ORDER BY seq;
 DROP TABLE messages_old;
 """
+
+#: v7 (claunch-vkkmp): every message already written gets an id. Derived
+#: from ``seq``, which is unique and stable (a rebuild keeps it), so the
+#: backfill cannot collide with itself; new ids are random and the insert
+#: retries on the one-in-a-store chance that one lands on a derived value.
+_BACKFILL_MID = "UPDATE messages SET mid = printf('m-%08x', seq) WHERE mid IS NULL;"
+
+#: A message's referenceable id (claunch-vkkmp): ``m-`` and eight hex
+#: digits, unique across the whole store. Longer than a thread id because a
+#: store holds far more messages than threads, and a migration stamps the
+#: whole table at once -- six digits would collide in a table of a few
+#: thousand rows.
+MID_PREFIX = "m-"
+_MID_RE = re.compile(r"m-[0-9a-f]{8}")
+
+
+def new_mid() -> str:
+    return MID_PREFIX + secrets.token_hex(4)
 
 
 class ThreadStore:
@@ -444,6 +478,19 @@ class ThreadStore:
                 cols = ", ".join(c for c in ("seq", "thread", "session", "author", "body", "at", "images",
                                              "kind", "ref", "data", "files") if c in mcols)
                 db.executescript("BEGIN IMMEDIATE;" + _REBUILD_MESSAGES.format(cols=cols) + "COMMIT;")
+                mcols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
+            if mcols and "mid" not in mcols:
+                # v7 (claunch-vkkmp): a message's referenceable id and the
+                # message it replies to. Columns only -- no CHECK changes, so
+                # the table is altered, not rebuilt.
+                db.execute("ALTER TABLE messages ADD COLUMN mid TEXT")
+                db.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT")
+                mcols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
+            if mcols and db.execute("SELECT 1 FROM messages WHERE mid IS NULL LIMIT 1").fetchone():
+                # Rows written before the column existed -- including the ones
+                # a rebuild above carried over with its {cols} list, which does
+                # not name the new columns.
+                db.executescript(_BACKFILL_MID)
             db.executescript(_SCHEMA)
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -517,23 +564,33 @@ class ThreadStore:
                 kind: str = "message", ref: Optional[str] = None, data: Optional[str] = None,
                 author: Optional[str] = None, at: Optional[str] = None,
                 files: Optional[list] = None, guest: Optional[str] = None,
-                reopen: bool = True) -> dict:
+                reply_to: Optional[str] = None, reopen: bool = True) -> dict:
         """Append one message to ``row``'s thread. ``reopen`` false keeps a
-        closed thread closed (a daemon notice is a record, not a reply)."""
+        closed thread closed (a daemon notice is a record, not a reply);
+        ``reply_to`` is the id of the message of this thread it answers."""
         now = at or _now()
         author = author or _author(actor)
         images = images or []
-        try:
-            cur = db.execute(
-                "INSERT INTO messages (thread, session, author, body, at, images, kind, ref, data, files, guest)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (row["id"], row["session"], author, body, now, json.dumps(images) if images else None,
-                 kind, ref, data, json.dumps(files, ensure_ascii=False) if files else None, guest),
-            )
-        except sqlite3.IntegrityError as exc:
-            if ref is not None and "messages" in str(exc) and "ref" in str(exc):
-                raise Conflict(f"{row['session']} already has a message {ref!r}") from None
-            raise
+        for _attempt in range(5):
+            mid = new_mid()
+            try:
+                cur = db.execute(
+                    "INSERT INTO messages (thread, session, author, body, at, images, kind, ref, data, files,"
+                    " guest, mid, reply_to) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (row["id"], row["session"], author, body, now, json.dumps(images) if images else None,
+                     kind, ref, data, json.dumps(files, ensure_ascii=False) if files else None, guest,
+                     mid, reply_to),
+                )
+                break
+            except sqlite3.IntegrityError as exc:
+                if ref is not None and "messages" in str(exc) and "ref" in str(exc):
+                    raise Conflict(f"{row['session']} already has a message {ref!r}") from None
+                if "mid" not in str(exc):
+                    raise
+                # An id collision: draw another. Never silent -- it retries,
+                # and five misses in a store this size is not a collision.
+        else:
+            raise Conflict("could not draw a message id")
         seq = int(cur.lastrowid)
         # The agent writing in a thread has seen everything in it so far.
         # A guest's message does not reopen it (claunch-mgh8x), and a notice
@@ -608,11 +665,14 @@ class ThreadStore:
             return {"thread": self._view(db, row, message, find_last=False), "message": message}
 
     def post(self, actor: str, tid: str, text, *, images=None, kind=None, ref=None, data=None,
-             system: bool = False, files=None) -> dict:
+             system: bool = False, files=None, reply_to=None) -> dict:
         """A message: text, attached ``images``, or both. ``kind``, ``ref``
         and ``data`` give it an operator conversation's structure; ``system``
         writes it as the daemon (``author`` ``system``) on ``actor``'s
-        authority."""
+        authority. ``reply_to`` names the message of this thread it answers
+        (``id`` of :meth:`entry`; ``seq`` is accepted too) -- one that names
+        no message of this thread is refused, so a reply never points at a
+        conversation the thread does not hold."""
         images = _images(images)
         files = _files(files)
         body = _text(text, "text", MAX_BODY, required=not (images or files))
@@ -620,10 +680,12 @@ class ThreadStore:
         with self._write() as db:
             row = self._row(db, tid)
             who = self._writer(db, row, actor)
+            origin = self._resolve_mid(db, row, reply_to)
             reopened = row["status"] == "closed" and (system or who != GUEST)
             message = self._append(db, row, actor, body, images, kind=kind, ref=ref or None, data=data,
                                    author=SYSTEM if system else who, files=files,
-                                   guest=actor if who == GUEST and not system else None)
+                                   guest=actor if who == GUEST and not system else None,
+                                   reply_to=origin["id"] if origin else None)
             row = self._row(db, tid)
             return {"thread": self._view(db, row, message), "message": message,
                     "reopened": reopened, "as": who}
@@ -815,6 +877,33 @@ class ThreadStore:
             self._row(db, tid)
             r = db.execute("SELECT * FROM messages WHERE seq = ? AND thread = ?",
                            (seq, tid)).fetchone()
+            return _message(r) if r is not None else None
+
+    @staticmethod
+    def _resolve_mid(db, row, reply_to) -> Optional[dict]:
+        """The message of ``row``'s thread that ``reply_to`` names, or None
+        when it names nothing. An id (``m-xxxxxxxx``) or a ``seq``; a value
+        that names no message of this thread is an error, never a silent
+        None (claunch-vkkmp)."""
+        if reply_to in (None, ""):
+            return None
+        raw = str(reply_to).strip()
+        r = None
+        if _MID_RE.fullmatch(raw):
+            r = db.execute("SELECT * FROM messages WHERE mid = ? AND thread = ?",
+                           (raw, row["id"])).fetchone()
+        elif raw.isdigit():
+            r = db.execute("SELECT * FROM messages WHERE seq = ? AND thread = ?",
+                           (int(raw), row["id"])).fetchone()
+        if r is None:
+            raise NotFound(f"thread {row['id']} has no message {raw!r} to reply to")
+        return _message(r)
+
+    def by_mid(self, tid: str, mid: str) -> Optional[dict]:
+        """The message of thread ``tid`` whose id is ``mid``, or None."""
+        with self._connect() as db:
+            r = db.execute("SELECT * FROM messages WHERE mid = ? AND thread = ?",
+                           (str(mid or ""), str(tid or ""))).fetchone()
             return _message(r) if r is not None else None
 
     def has_image(self, tid: str, name: str) -> bool:
@@ -1049,13 +1138,23 @@ class ThreadStore:
                     (tid, target, t["title"], "open", t["opened_by"], t["created_at"], t["updated_at"]),
                 )
                 last = 0
+                # Ids are the store's, not the conversation's: a copy gets a
+                # fresh id per message and its replies point at the copy's
+                # ids, so naming a message of the origin never reaches a
+                # message of the copy and the unique index holds.
+                renumbered = {}
                 for m in messages:
+                    mid = new_mid()
+                    while db.execute("SELECT 1 FROM messages WHERE mid = ?", (mid,)).fetchone():
+                        mid = new_mid()
                     cur = db.execute(
-                        "INSERT INTO messages (thread, session, author, body, at, images, kind, ref, data, files, guest) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        "INSERT INTO messages (thread, session, author, body, at, images, kind, ref, data, files,"
+                        " guest, mid, reply_to) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (tid, target, m["author"], m["body"], m["at"], m["images"], m["kind"],
-                         m["ref"], m["data"], m["files"], m["guest"]),
+                         m["ref"], m["data"], m["files"], m["guest"], mid,
+                         renumbered.get(m["reply_to"])),
                     )
+                    renumbered[m["mid"]] = mid
                     last = int(cur.lastrowid)
                 db.execute(
                     "UPDATE threads SET last_seq = ?, agent_read = ? WHERE id = ?", (last, last, tid)

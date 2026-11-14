@@ -308,3 +308,20 @@ def test_a_child_gate_ask_sends_the_child_scope(monkeypatch, tmp_path):
                                  "scope": "s9"})
     schema = {t["name"]: t for t in threads_mcp.TOOLS}["thread_ask"]["inputSchema"]
     assert "scope" in schema["properties"] and "child" in schema["properties"]["scope"]["description"]
+
+
+def test_a_reply_names_the_message_it_answers(monkeypatch):
+    """claunch-vkkmp: every message carries an id (thread_read reports it as
+    ``id``), thread_reply takes that id as ``reply_to``, and the pack says a
+    reply that names no session reaches the message's author."""
+    client = Client()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    threads_mcp.call_tool("thread_reply", {"thread_id": "th-1", "text": "답", "reply_to": "m-1a2b3c4d"})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/messages",
+                                {"session": "s7", "text": "답", "reply_to": "m-1a2b3c4d"})
+    tools = {t["name"]: t for t in threads_mcp.TOOLS}
+    assert "reply_to" in tools["thread_reply"]["inputSchema"]["properties"]
+    assert "reply_to" in tools["thread_reply"]["description"]
+    body = prompt_packs.shipped("mcp-threads").body
+    assert "m-xxxxxxxx" in body and "reply_to" in body

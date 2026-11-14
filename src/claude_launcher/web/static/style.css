@@ -11857,6 +11857,39 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-msg-actions .th-act:disabled { opacity: 0.5; cursor: default; }
 .th-msg .th-msg-actions { visibility: hidden; }
 .th-msg:hover .th-msg-actions, .th-msg:focus-within .th-msg-actions { visibility: visible; }
+/* The reply action (claunch-vkkmp) sits on the other corner so it never
+   competes with the user's resend/revert, which keep their place. */
+.th-reply-actions { position: absolute; top: -9px; left: 8px; display: inline-flex; gap: 4px;
+  padding: 1px 3px; background: #14161a; border-radius: 8px; z-index: 2; visibility: hidden; }
+.th-msg:hover .th-reply-actions, .th-msg:focus-within .th-reply-actions { visibility: visible; }
+.th-reply-actions .th-act { padding: 0 6px; border: 1px solid #30363d; border-radius: 8px;
+  background: transparent; color: #9da5b0; font-size: 10px; cursor: pointer; }
+.th-reply-actions .th-act:hover { border-color: #58a6ff; color: #58a6ff; }
+/* A message's referenceable id and the quote of the message it answers
+   (claunch-vkkmp): the id sits in the meta line so a reader can name it in
+   `thread_reply(reply_to=...)`, and a reply draws the message it answers
+   above its own text, with a "원문" jump when the original is on screen. */
+.th-msg-id { color: #7d8590; font-family: ui-monospace, monospace; font-size: 10px; }
+.th-quote { display: flex; gap: 6px; align-items: baseline; margin: 0 0 5px; padding: 3px 8px;
+  border-left: 2px solid #30363d; background: #0f1218; border-radius: 4px; font-size: 11px;
+  color: #9da5b0; }
+.th-quote-id { font-family: ui-monospace, monospace; color: #7d8590; }
+.th-quote-who { font-weight: 600; }
+.th-quote-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.th-quote-go { padding: 0 6px; border: 1px solid #30363d; border-radius: 8px; background: transparent;
+  color: #9da5b0; font-size: 10px; cursor: pointer; }
+.th-quote-go:hover { border-color: #58a6ff; color: #58a6ff; }
+/* The composer's reply target: who the next message answers and the id it
+   will carry into the thread. */
+.th-reply-chip { display: flex; gap: 8px; align-items: baseline; margin: 0 0 4px; padding: 3px 8px;
+  border-left: 2px solid #1f6feb; background: #10151f; border-radius: 4px; font-size: 11px;
+  color: #9da5b0; }
+.th-reply-to { color: #58a6ff; font-weight: 600; }
+.th-reply-id { font-family: ui-monospace, monospace; color: #7d8590; }
+.th-reply-excerpt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.th-reply-cancel { margin-left: auto; border: none; background: transparent; color: #9da5b0;
+  font-size: 13px; line-height: 1; cursor: pointer; }
+.th-reply-cancel:hover { color: #f85149; }
 .th-msg-body { overflow-wrap: anywhere; }
 .th-msg-body.plain { white-space: pre-wrap; }
 .th-msg-body > :first-child { margin-top: 0; }

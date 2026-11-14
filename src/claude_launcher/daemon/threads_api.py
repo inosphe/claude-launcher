@@ -171,6 +171,36 @@ def _quote(text: str) -> str:
     return "\n".join("  > " + line for line in (text or "").splitlines()) or "  > (empty)"
 
 
+def block_head(thread: dict, message: Optional[dict], head: str) -> str:
+    """The first line of a ``[claunch thread ...]`` block: the thread, the id
+    of the message it carries, and what happened (claunch-vkkmp). The id is
+    what a reply names -- ``thread_reply(..., reply_to="m-xxxxxxxx")``."""
+    mid = (message or {}).get("id")
+    return (f"{PREFIX} {thread['id']} \"{thread['title']}\"]"
+            + (f" (message {mid})" if mid else "") + f" {head}")
+
+
+def _reply_lines(message: dict, who: str = "") -> list[str]:
+    """The line naming the message this one answers (claunch-vkkmp): the id
+    a reader can follow with thread_read, plus what it said when the route
+    resolved it (``reply_to_message``, attached in :func:`call`)."""
+    mid = (message or {}).get("reply_to")
+    if not mid:
+        return []
+    origin = message.get("reply_to_message") or {}
+    if not origin:
+        return [f"  (a reply to message {mid})"]
+    author = {"user": "the user", "agent": "the session"}.get(origin.get("author"), origin.get("guest") or "")
+    lines = [ln.strip() for ln in (origin.get("body") or "").splitlines() if ln.strip()]
+    said = lines[0][:160] if lines else ""
+    line = f"  (a reply to message {mid}"
+    if author:
+        line += f" -- {author}"
+    if said:
+        line += f': "{said}"'
+    return [line + ")"]
+
+
 def _ask_text(value) -> str:
     """The ask's question: nonempty, capped like the operator's."""
     if not isinstance(value, str) or not value.strip():
@@ -259,12 +289,12 @@ def user_wrote_text(thread: dict, message: dict, *, opened: bool = False, reopen
         head = "The user reopened this thread and wrote:"
     else:
         head = "The user wrote in this thread:"
-    lines = [f"{PREFIX} {tid} \"{thread['title']}\"] {head}"]
+    lines = [block_head(thread, message, head)]
     # A resend after a revert says so up front: the earlier copy the session
     # may hold is not to be acted on (claunch-tpbqz).
     if note:
         lines.append(note)
-    lines += [_body_lines(message),
+    lines += [_body_lines(message), *_reply_lines(message),
               *_image_lines(message), *_file_lines(message), *_subject_line(thread),
               *_mention_lines(mentions or [])]
     if ask_qa:
@@ -275,9 +305,16 @@ def user_wrote_text(thread: dict, message: dict, *, opened: bool = False, reopen
     lines.append(
         f"Answer in the thread, not the terminal: thread_reply(thread_id=\"{tid}\", text=...), "
         "the text in markdown (the pane renders it). "
+        f"To answer this message specifically, pass reply_to=\"{_mid_of(message)}\" -- it is quoted, and a "
+        "reply that names no session goes to this message's author. "
         f"thread_read(thread_id=\"{tid}\") has the whole conversation; thread_list shows all your threads. "
         "Keep this sub-topic's discussion in this thread.")
     return "\n".join(lines)
+
+
+def _mid_of(message: Optional[dict]) -> str:
+    """A message's referenceable id ("" when the route has none to name)."""
+    return str((message or {}).get("id") or "")
 
 
 def _body_lines(message: dict) -> str:
@@ -378,10 +415,11 @@ def guest_user_wrote_text(thread: dict, message: dict, *, reopened: bool = False
                           note: str = "") -> str:
     tid = thread["id"]
     head = "The user reopened this thread and wrote:" if reopened else "The user wrote in this thread:"
-    lines = [f"{PREFIX} {tid} \"{thread['title']}\"] (you are a guest of session {thread['session']} here) {head}"]
+    lines = [block_head(thread, message,
+                        f"(you are a guest of session {thread['session']} here) {head}")]
     if note:
         lines.append(note)
-    lines += [_body_lines(message), *_image_lines(message), *_file_lines(message),
+    lines += [_body_lines(message), *_reply_lines(message), *_image_lines(message), *_file_lines(message),
               _named_line(), _guest_role(tid, thread["session"])]
     return "\n".join(lines)
 
@@ -390,8 +428,9 @@ def guest_wrote_text(thread: dict, message: dict, guest: str) -> str:
     tid = thread["id"]
     who = f"Guest {guest}"
     return "\n".join([
-        f"{PREFIX} {tid} \"{thread['title']}\"] Guest session {guest} (reviewer and advisor) wrote in this thread:",
-        _body_lines(message), *_image_lines(message, who), *_file_lines(message, who),
+        block_head(thread, message,
+                   f"Guest session {guest} (reviewer and advisor) wrote in this thread:"),
+        _body_lines(message), *_reply_lines(message), *_image_lines(message, who), *_file_lines(message, who),
         f"It is advice: you decide what to act on. If it needs an answer, thread_reply(thread_id=\"{tid}\", "
         f"text=...); name it (@{guest} or @all) in that reply to type it into {guest}'s terminal, otherwise it "
         "reads the thread."])
@@ -403,8 +442,8 @@ def guest_mentioned_text(thread: dict, message: dict, guest: str) -> str:
     tid, owner = thread["id"], thread["session"]
     who = f"Guest {guest}"
     return "\n".join([
-        f"{PREFIX} {tid} \"{thread['title']}\"] Guest session {guest} named you in this thread of session {owner}:",
-        _body_lines(message), *_image_lines(message, who), *_file_lines(message, who),
+        block_head(thread, message, f"Guest session {guest} named you in this thread of session {owner}:"),
+        _body_lines(message), *_reply_lines(message), *_image_lines(message, who), *_file_lines(message, who),
         _named_line(), _guest_role(tid, owner)])
 
 
@@ -413,8 +452,9 @@ def owner_mentioned_text(thread: dict, message: dict, owner: str) -> str:
     tid = thread["id"]
     who = f"Session {owner}"
     return "\n".join([
-        f"{PREFIX} {tid} \"{thread['title']}\"] Session {owner}, the owner of this thread, named you in a message:",
-        _body_lines(message), *_image_lines(message, who), *_file_lines(message, who),
+        block_head(thread, message,
+                   f"Session {owner}, the owner of this thread, named you in a message:"),
+        _body_lines(message), *_reply_lines(message), *_image_lines(message, who), *_file_lines(message, who),
         _named_line(), _guest_role(tid, owner)])
 
 
@@ -426,8 +466,9 @@ def ask_answered_text(thread: dict, message: dict) -> str:
     gate = ((message.get("data") or {}).get("gate")) or {}
     decision = answer.get("decision")
     said = {"approve": "approved", "deny": "denied"}.get(decision, decision)
-    lines = [f"{PREFIX} {tid} \"{thread['title']}\"] "
-             + ("The user answered the cflow2 gate you posted:" if gate else "The user answered your ask:")]
+    lines = [block_head(thread, message,
+                        "The user answered the cflow2 gate you posted:" if gate
+                        else "The user answered your ask:")]
     if said:
         lines.append(f"  decision: {said}")
     if answer.get("text"):
@@ -591,6 +632,30 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         return talk_links.mentioned(message["body"], qa_rows(thread["session"]),
                                     skip=[thread["qa"]] if thread.get("qa") else [])
 
+    def reply_target(thread: dict, message: Optional[dict]) -> Optional[str]:
+        """Who wrote the message ``message`` replies to, as a delivery
+        target (claunch-vkkmp): the guest's name, the thread's owner for its
+        own or the daemon's message, and ``"user"`` when the user wrote it --
+        a reply to the user's message is typed into no session, exactly as
+        ``@user`` behaves. None when the message is no reply (or its origin
+        is gone), so the no-mention default stands."""
+        mid = (message or {}).get("reply_to")
+        if not mid:
+            return None
+        origin = message.get("reply_to_message") or {}
+        if not origin:
+            try:
+                origin = threads.by_mid(thread["id"], mid) or {}
+            except thread_store.ThreadError:
+                return None
+        author = origin.get("author")
+        if author == thread_store.USER:
+            return thread_store.USER
+        if author == thread_store.GUEST:
+            return origin.get("guest") or None
+        # The owner's message, or the daemon's notice about this thread.
+        return thread["session"]
+
     def session_mentions(thread: dict, message: Optional[dict], author: Optional[str]) -> dict:
         """Who a message's ``@``-mentions route it to (claunch-p9wes.1.1).
 
@@ -629,7 +694,17 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         elif tokens:
             chosen = []          # names nobody here: reported, delivered to nobody
         else:
-            chosen = [owner]     # no mention: as if the thread had no guests
+            # No mention: a reply goes to the author of the message it answers
+            # (claunch-vkkmp) -- answering a guest reaches the guest, and a
+            # reply to the user's own message reaches the owner when the user
+            # wrote it (the owner answers), and nobody when a session wrote
+            # it (the user reads it in the pane). Any other message goes to
+            # the owner, as if the thread had no guests.
+            origin = reply_target(thread, message)
+            if origin == thread_store.USER:
+                chosen = [owner] if author is None else []
+            else:
+                chosen = [origin] if origin else [owner]
         # ``@user`` names the user, who reads the thread rather than a
         # terminal: it adds no target and is not an unknown name
         # (claunch-ikcvw).
@@ -772,6 +847,13 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                 if m:
                     thread_images.attach(m)
                     uploads.attach(m)
+                    # A reply carries the message it answers (claunch-vkkmp):
+                    # the block quotes it and the pane draws it, and the
+                    # mention routing reads its author without a second read.
+                    if m.get("reply_to") and not m.get("reply_to_message"):
+                        origin = await asyncio.to_thread(threads.by_mid, m.get("thread"), m["reply_to"])
+                        if origin:
+                            m["reply_to_message"] = origin
         return res, None
 
     def operator_thread(tid: str):
@@ -1178,7 +1260,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if err:
             return err
         res, err = await call(threads.post, actor, request.match_info["id"], body.get("text"), images=images,
-                              files=files)
+                              files=files, reply_to=body.get("reply_to"))
         if err:
             await unkeep_attachments(images, files)
             return err
