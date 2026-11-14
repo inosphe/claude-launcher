@@ -13244,6 +13244,32 @@ body[data-page="timeline"] #notice-head { display: none; }
 .fl-card-foot { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
 #fleet-view .fl-card-profile { padding: 3px 6px; font-size: 11.5px; }
 .fl-facts { display: grid; gap: 2px; margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--fl-background); border: 1px solid var(--fl-border); font-size: 12px; overflow-wrap: anywhere; }
+/* What the last launch started (fleet-page.js, startedPanel): a panel of its
+   own above the tree, because "what is up now" is a different question from
+   "what would start". The mark is a shape as well as a colour, so the panel
+   reads the same in the derived light theme. */
+.fl-started {
+  margin: 10px 0 14px; padding: 12px 14px; border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--fl-accent) 45%, var(--fl-border));
+  background: color-mix(in srgb, var(--fl-accent) 8%, var(--fl-panel-background));
+}
+.fl-started.fl-partial {
+  border-color: color-mix(in srgb, #d29922 60%, var(--fl-border));
+  background: color-mix(in srgb, #d29922 9%, var(--fl-panel-background));
+}
+.fl-started-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.fl-started-head strong { font-size: 14px; }
+.fl-started-mark {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; border-radius: 50%; font-size: 11px; font-weight: 700;
+  color: var(--fl-background); background: var(--fl-accent);
+}
+.fl-started.fl-partial .fl-started-mark { background: #d29922; }
+.fl-started .fl-facts { margin-top: 8px; background: color-mix(in srgb, var(--fl-background) 70%, transparent); }
+.fl-started-count { font-weight: 600; }
+.fl-started-table { margin-top: 10px; }
+.fl-link { color: var(--fl-accent); text-decoration: underline; text-underline-offset: 2px; }
+#fleet-view a.wf-btn { display: inline-flex; align-items: center; text-decoration: none; }
 .fl-plan { margin: 8px 0 0; padding-left: 22px; font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--fl-muted); }
 .fl-yaml { margin: 8px 0 0; padding: 10px; border-radius: 8px; background: var(--fl-background); border: 1px solid var(--fl-border); font-size: 11.5px; max-height: 360px; overflow: auto; white-space: pre; }
 .fl-yaml-edit { width: 100%; font-family: ui-monospace, Consolas, monospace; font-size: 12px; resize: vertical; }
