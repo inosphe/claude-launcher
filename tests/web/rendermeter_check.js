@@ -20,6 +20,10 @@
        browser reports none" when it does not;
      - a browser that supports none of the three types hides the badge
        instead of pinning a zero on the line;
+     - the renderer line: whatever the page's registry reports is printed
+       as `renderer: …`, the WebGPU note is always there (this build has no
+       WebGPU renderer), and a missing registry is reported as missing
+       rather than guessed at (claunch-k2ewx.1);
      - the page wires it: the badge lives inside the overlay, and
        render-meter.js loads after status-line.js and before app.js. */
 const fs = require("fs");
@@ -210,7 +214,26 @@ function build(types) {
         /last 60s: nothing over 50ms/.test(title), title);
 }
 
-/* ---- 8. the page wires it ---- */
+/* ---- 8. the detail says which renderer is paying (claunch-k2ewx.1) ---- */
+{
+  globalThis.RendererState = {
+    line: () => "session terminal WebGL canvas; CLI terminal not open in this tab",
+  };
+  const w = build(["longtask", "event"]);
+  const title = w.badge.getAttribute("title") || "";
+  check("the detail prints the registry's reading",
+        /renderer: session terminal WebGL canvas; CLI terminal not open/.test(title), title);
+  check("the detail says this build has no WebGPU renderer",
+        /webgpu: none in this build/.test(title), title);
+  delete globalThis.RendererState;
+
+  const bare = build(["longtask", "event"]);
+  const said = bare.badge.getAttribute("title") || "";
+  check("a page without a registry says the reading is not reported",
+        /renderer: not reported/.test(said), said);
+}
+
+/* ---- 9. the page wires it ---- */
 {
   const header = html.slice(html.indexOf('<aside id="sidebar">'), html.indexOf("</header>"));
   const overlay = header.slice(header.indexOf('id="status-overlay"'));

@@ -18,6 +18,13 @@
    readable from page JavaScript; they exist only in a DevTools trace, and
    the group says so rather than pretending the numbers here explain them.
 
+   One more line belongs with those numbers: which renderer the terminal is
+   actually drawing with (claunch-k2ewx.1). A slow key press on the WebGL
+   canvas and the same press on xterm's DOM rows are different problems, and
+   the counts alone cannot tell them apart. app.js keeps the reading
+   (globalThis.RendererState) and calls RenderMeter.touch() when it changes,
+   so the detail follows a lost context without waiting for an event.
+
    Cost: the observers push into a ring buffer and nothing else; the string
    and the DOM writes happen at most once a second, and only while
    something happened in the window. A quiet page runs no timer at all,
@@ -115,11 +122,29 @@
     return { n10, max10, n60, max60, inputs, frames };
   }
 
+  /* The renderer line comes from app.js, which is the module that loads the
+     addon and therefore the only one that knows whether it is still live.
+     render-meter.js loads before app.js (index.html), so the reading is
+     taken at paint time and an absent registry is reported as such rather
+     than guessed at. */
+  function rendererLine() {
+    try {
+      const state = globalThis.RendererState;
+      if (state && typeof state.line === "function") return state.line();
+    } catch {
+      // A registry that throws is still no reading; the line says so below.
+    }
+    return "not reported (this page has no renderer registry yet)";
+  }
+
   function detail(s, now) {
     const lines = [];
     lines.push(s.n60
       ? `last ${Math.round(WINDOW_MS / 1000)}s: ${s.n60} slow event(s), longest ${Math.round(s.max60)}ms`
       : `last ${Math.round(WINDOW_MS / 1000)}s: nothing over ${LONG_MS}ms on this tab's main thread`);
+    lines.push(`renderer: ${rendererLine()}`);
+    lines.push(`webgpu: none in this build -- only @xterm/addon-webgl is vendored,`);
+    lines.push(`so the two paths above are WebGL and xterm's DOM rows.`);
     if (s.inputs.length) {
       lines.push(`input to paint: p50 ${Math.round(percentile(s.inputs, 50))}ms`
         + ` / p90 ${Math.round(percentile(s.inputs, 90))}ms`
@@ -187,6 +212,10 @@
     cap: CAP,
     count: () => events.length,
     now: () => summarize(nowMs()),
+    // app.js calls this when a terminal's renderer changes (a lost WebGL
+    // context, a terminal built after load): the detail would otherwise
+    // keep saying what was true at the previous measured event.
+    touch: paint,
   };
   if (typeof document !== "undefined" && document) start();
 })();
