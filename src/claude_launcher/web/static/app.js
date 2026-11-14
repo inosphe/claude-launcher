@@ -69802,6 +69802,8 @@ const NOTICE_SOURCES = [
     refresh: () => refreshResumeGate(), row: noticeRowResume },
   { id: "kill", label: "session kill requests", gate: true,
     refresh: () => refreshKillGate(), row: noticeRowKill },
+  { id: "fleet", label: "fleet launch proposals from agents", gate: true,
+    refresh: () => refreshFleetGate(), row: noticeRowFleet },
   { id: "meshjoin", label: "mesh join requests from other machines", gate: true,
     refresh: () => refreshMeshJoinGate(), row: noticeRowMeshJoin },
   { id: "ask", label: "runs waiting on you (questions, picks, limits, move requests)",
@@ -73714,6 +73716,152 @@ async function refreshResumeGate() {
       dismissNotice(key);
     }
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* fleet launch proposals: an agent proposes, a person launches        */
+/* ------------------------------------------------------------------ */
+/* An agent's fleet_propose tool files a proposal with
+   daemon/fleet_proposals.py (claunch-9t953). Nothing is launched until a
+   person does it: "열기" opens the #/fleet launch form as a modal prefilled
+   with the agent's values (FleetPage.openProposal), where it is edited and
+   launched or declined; "거절" declines from the card. The same proposal is
+   a message in a thread of the proposer's session, with the same id; both
+   read the daemon's one record, so settling it on either takes the card
+   down on the next pass and closes the thread's buttons. No deadline. */
+const FLEET_GATE_PREFIX = "fleet-gate-";
+const FLEET_GATE_WAIT = "no deadline: nothing is launched until you launch it";
+const FLEET_GATE_OPEN_TITLE =
+  "open the fleet launch form with the proposed values, to edit and launch or decline";
+const FLEET_GATE_DECLINE_TITLE = "nothing is launched; the proposing session is told no";
+
+function fleetGateTitle(rec) {
+  return `fleet launch proposed: ${rec.preset || "?"}`;
+}
+
+function fleetGateSub(rec) {
+  const sub = el("div", "notice-sub");
+  sub.appendChild(gateSessionLink(rec.session));
+  const task = String((rec.launch || {}).task || "").split("\n")[0].slice(0, 160);
+  const when = rec.proposed_at ? new Date(rec.proposed_at).getTime() : NaN;
+  sub.appendChild(el("span", null,
+    ` proposes ${rec.preset || "?"}` + (task ? ` — ${task}` : "") +
+      (isNaN(when) ? "" : ` (at ${noticeStamp(when)})`)));
+  return sub;
+}
+
+function fleetProposalOpen(rec) {
+  if (globalThis.FleetPage && typeof FleetPage.openProposal === "function") {
+    FleetPage.openProposal(rec.id);
+  }
+}
+
+async function fleetProposalDecline(rec, btn) {
+  const why = prompt(`decline fleet proposal ${rec.id}? reason (optional), told to ${rec.session}`, "");
+  if (why === null) return false;
+  btn.disabled = true;
+  let resp;
+  let doc = {};
+  try {
+    resp = await api(`/api/fleet/proposals/${encodeURIComponent(rec.id)}/decline`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: why || "" }),
+    });
+    doc = await resp.json().catch(() => ({}));
+  } catch {
+    btn.disabled = false;
+    return false;
+  }
+  if (!resp.ok) {
+    btn.disabled = false;
+    notify(`fleet proposal ${rec.id}: decline refused`, doc.error || `HTTP ${resp.status}`,
+      { source: "page", kind: "warn" });
+    // Settled elsewhere: the card goes on this pass all the same.
+    return resp.status === 409;
+  }
+  return true;
+}
+
+async function refreshFleetGate() {
+  const host = $("notices");
+  if (!host) return;
+  let body;
+  try {
+    body = await (await api("/api/fleet/proposals")).json();
+  } catch {
+    return;
+  }
+  const all = body && body.proposals ? body.proposals : [];
+  const pending = all.filter((r) => r.status === "pending" || r.status === "launching");
+  gateHistorySync("fleet", pending, all);
+  const seen = new Set();
+  for (const rec of pending) {
+    const key = FLEET_GATE_PREFIX + rec.id;
+    gateHistoryOpen(
+      "fleet", String(rec.id), fleetGateTitle(rec),
+      `${rec.session || "?"} proposes ${rec.preset || "?"}: ` + (rec.reason || "(no reason given)"),
+      { session: rec.session }
+    );
+    if (gateCardAside("fleet", rec.id)) continue;
+    seen.add(key);
+    const card = notices.get(key);
+    if (card && card.node.isConnected) continue;
+    dismissNotice(key);
+    const node = el("div", "notice warn gate");
+    node.dataset.fleetProposal = rec.id;
+    node.appendChild(el("div", "notice-title", fleetGateTitle(rec)));
+    node.appendChild(fleetGateSub(rec));
+    node.appendChild(el("div", "notice-sub gate-reason",
+      `${rec.session || "?"}: ${rec.reason || "(no reason given)"}`));
+    node.appendChild(el("div", "notice-sub gate-clock", FLEET_GATE_WAIT));
+    const actions = el("div", "gate-actions");
+    const open = el("button", "wf-btn approve", "열기");
+    const decline = el("button", "wf-btn clear", "거절");
+    open.title = FLEET_GATE_OPEN_TITLE;
+    decline.title = FLEET_GATE_DECLINE_TITLE;
+    open.addEventListener("click", (ev) => { ev.stopPropagation(); fleetProposalOpen(rec); });
+    decline.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (await fleetProposalDecline(rec, decline)) refreshFleetGate();
+    });
+    actions.appendChild(open);
+    actions.appendChild(decline);
+    actions.appendChild(gateAsideActions("fleet", rec.id, key,
+      "close this card only — the proposal stays open with no deadline; the " +
+      "bell and the proposer's thread keep it"));
+    node.appendChild(actions);
+    noticeCardAdd(host, node, gateSeenAt("fleet", rec.id));
+    notices.set(key, { node, timer: null });
+  }
+  for (const key of [...notices.keys()]) {
+    if (key.startsWith(FLEET_GATE_PREFIX) && !seen.has(key)) dismissNotice(key);
+  }
+}
+
+/* A proposal settled in the modal or the thread: the card follows now
+   rather than on the next poll. */
+if (typeof addEventListener === "function") {
+  addEventListener("claunch:fleet-proposal", () => { refreshFleetGate(); });
+}
+
+function noticeRowFleet(row, head, actions, rec) {
+  head.appendChild(el("span", "notice-title", fleetGateTitle(rec)));
+  row.appendChild(head);
+  row.appendChild(fleetGateSub(rec));
+  row.appendChild(el(
+    "div", "notice-sub gate-reason", `reason: ${rec.reason || "(no reason given)"}`
+  ));
+  row.appendChild(el("div", "notice-sub gate-clock", FLEET_GATE_WAIT));
+  actions.appendChild(noticePanelButton(
+    "열기", "approve", FLEET_GATE_OPEN_TITLE, async () => fleetProposalOpen(rec)
+  ));
+  actions.appendChild(noticePanelButton(
+    "거절", "clear", FLEET_GATE_DECLINE_TITLE,
+    async (btn) => {
+      await fleetProposalDecline(rec, btn);
+      refreshFleetGate();
+    }
+  ));
 }
 
 /* ------------------------------------------------------------------ */

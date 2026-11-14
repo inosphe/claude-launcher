@@ -381,6 +381,110 @@ def groups(doc: dict) -> List[dict]:
 
 
 # --------------------------------------------------------------------------- #
+# launch inputs: the one definition every launch form reads
+# --------------------------------------------------------------------------- #
+
+#: The keys of a launch body (:func:`expand`'s ``launch``) a person or a
+#: proposal may give. ``mesh_exists`` is not one: the daemon sets it from
+#: the meshes it knows.
+LAUNCH_KEYS = ("task", "project", "workspace", "mesh", "name", "prefix",
+               "params", "profiles", "models", "default_profile")
+_TEXT_KEYS = ("task", "project", "workspace", "mesh", "name", "prefix",
+              "default_profile")
+_MAP_KEYS = ("profiles", "models")
+
+
+def launch_inputs(doc: dict) -> List[dict]:
+    """The inputs a launch of preset ``doc`` asks for, in form order.
+
+    This is the single definition the #/fleet launch tab and a proposal's
+    modal render from, and the one :func:`check_launch` holds a launch body
+    to (claunch-9t953). Each row has ``key`` (its place in the launch body:
+    a top key, or ``params.<name>`` / ``profiles.<group>``), ``kind``
+    (``project`` | ``workspace`` | ``mesh`` | ``text`` | ``count`` |
+    ``profile``), ``label`` and ``required``; a ``count`` row adds
+    ``default``, ``min`` and ``max``, a ``profile`` row its ``group`` and
+    ``depth``, the task row the run input its first line fills
+    (``task_input``) when the root declares one.
+    """
+    root = doc.get("root") or {}
+    rows: List[dict] = [
+        {"key": "project", "kind": "project", "label": "Project", "required": False},
+        {"key": "workspace", "kind": "workspace", "label": "Workspace", "required": True},
+        {"key": "mesh", "kind": "mesh", "label": "Mesh", "required": False},
+        {"key": "task", "kind": "text", "label": "루트의 오프닝 태스크", "required": True,
+         **({"task_input": str(root["task_input"])} if root.get("task_input") else {})},
+    ]
+    for name, p in (doc.get("params") or {}).items():
+        rows.append({"key": f"params.{name}", "kind": "count",
+                     "label": p.get("label") or name, "required": False,
+                     "default": p.get("default", 0), "min": p.get("min", 0),
+                     "max": p.get("max", MAX_COUNT)})
+    rows.append({"key": "default_profile", "kind": "profile",
+                 "label": "기본 프로필(루트)", "required": False})
+    for g in groups(doc):
+        rows.append({"key": f"profiles.{g['id']}", "kind": "profile",
+                     "label": g["label"], "required": False,
+                     "group": g["id"], "depth": g["depth"]})
+    return rows
+
+
+def check_launch(doc: dict, launch) -> List[str]:
+    """Every problem in ``launch`` as a launch of ``doc``, before anything
+    expands: unknown keys, wrong types, a missing task, counts out of
+    range, a profile for a group the preset does not have. Empty: the body
+    has the shape :func:`launch_inputs` declares (whether it expands --
+    handles, the root's profile -- is still :func:`expand`'s answer)."""
+    if not isinstance(launch, dict):
+        return ["launch: must be an object"]
+    errs: List[str] = []
+    extra = sorted(set(launch) - set(LAUNCH_KEYS) - {"mesh_exists"})
+    if extra:
+        errs.append(f"launch: unknown key(s) {', '.join(extra)}")
+    for key in _TEXT_KEYS:
+        if launch.get(key) is not None and not isinstance(launch[key], str):
+            errs.append(f"{key}: must be a string")
+    if not str(launch.get("task") or "").strip():
+        errs.append("task: the opening task of the root is required")
+    params = launch.get("params")
+    if params is not None and not isinstance(params, dict):
+        errs.append("params: must be a mapping name -> count")
+    elif params:
+        declared = doc.get("params") or {}
+        for name, value in params.items():
+            p = declared.get(name)
+            if p is None:
+                errs.append(f"params.{name}: the preset has no such param")
+                continue
+            if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+                value = int(value)
+            if not _is_int(value):
+                errs.append(f"params.{name}: an integer is required")
+            elif not p.get("min", 0) <= value <= p.get("max", MAX_COUNT):
+                errs.append(f"params.{name}: {value} is outside "
+                            f"{p.get('min', 0)}..{p.get('max', MAX_COUNT)}")
+    group_ids = {g["id"] for g in groups(doc)} if isinstance(doc.get("root"), dict) else set()
+    try:
+        handles = {m["handle"] for m in _instances(
+            doc, params if isinstance(params, dict) and not errs else {})}
+    except (FleetError, KeyError, TypeError):
+        handles = set()
+    for key in _MAP_KEYS:
+        value = launch.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
+            errs.append(f"{key}: must be a mapping group (or member handle) -> name")
+            continue
+        # A member handle (lead1) is a key too, as expand() reads it.
+        for k in value:
+            if k not in group_ids and k not in handles:
+                errs.append(f"{key}.{k}: the preset has no group or member {k!r}")
+    return errs
+
+
+# --------------------------------------------------------------------------- #
 # expansion into a work spec
 # --------------------------------------------------------------------------- #
 

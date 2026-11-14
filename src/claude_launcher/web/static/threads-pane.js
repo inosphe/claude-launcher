@@ -1176,6 +1176,50 @@ globalThis.ThreadsPane = (() => {
     return row;
   }
 
+  /* A fleet launch proposal (claunch-9t953): the daemon's message for it,
+     with the proposal's id and a copy of its status in `data`. While it is
+     pending the bubble offers 열기 (the launch form as a modal, the same
+     one the notification card opens) and 거절; the daemon's proposal store
+     is the one state, so a proposal settled on the card shows settled here
+     on the next read, and a press here on a settled one is a 409. */
+  const FLEET_STATUS = {pending: "대기 중", launching: "실행 중", launched: "실행됨", declined: "거절됨",
+                        withdrawn: "철회됨", superseded: "교체됨"};
+  function proposalBubble(t, m) {
+    const d = m.data || {};
+    const row = bubble(m.author, m.body, stamp(m.at), "", [], [], t.id, speaker(m, t.session));
+    row.classList.add("th-fleet-proposal");
+    row.dataset.fleetProposal = d.fleet_proposal;
+    const box = node("div", "th-ask-answer");
+    const open = d.status === "pending" || d.status === "launching";
+    box.append(node("small", open ? "th-ask-waiting" : "th-ask-said",
+                    `Fleet 제안 ${d.fleet_proposal} · ${FLEET_STATUS[d.status] || d.status || "?"}`));
+    if (open) {
+      const go = node("button", "term-btn th-fleet-open", "열기");
+      go.type = "button";
+      go.title = "Fleet 실행 폼을 제안 값으로 열어 수정·실행하거나 거절한다";
+      go.addEventListener("click", () => globalThis.FleetPage?.openProposal?.(d.fleet_proposal));
+      const no = node("button", "term-btn th-fleet-decline", "거절");
+      no.type = "button";
+      no.title = "실행하지 않는다; 제안한 세션에 전달된다";
+      no.addEventListener("click", async () => {
+        const why = typeof prompt === "function" ? prompt("거절 이유(선택)", "") : "";
+        if (why === null) return;
+        no.disabled = true;
+        try {
+          await request(`/api/fleet/proposals/${encodeURIComponent(d.fleet_proposal)}/decline`, {reason: why || ""});
+        } catch (e) {
+          error = e.message || String(e);
+        }
+        try { globalThis.dispatchEvent?.(new CustomEvent("claunch:fleet-proposal", {detail: {id: d.fleet_proposal}})); }
+        catch { /* no window events */ }
+        load();
+      });
+      box.append(go, no);
+    }
+    row.append(box);
+    return row;
+  }
+
   /* An agent's ask (thread_ask, claunch-etw0s): the question with its answer
      state. The thread's owner answers here (approve/deny buttons, choice
      buttons, or a free-text field); a guest of the thread and the all-
@@ -1214,6 +1258,7 @@ globalThis.ThreadsPane = (() => {
     return messages.map((m) => {
       const d = m.data || {};
       if (m.kind === "ask") return `${m.seq}:${(d.answer || {}).at || ""}:${(d.gate || {}).state || ""}`;
+      if (d.fleet_proposal) return `${m.seq}:fp:${d.status || ""}`;
       if (d.reverted_at) return `${m.seq}:r:${d.reverted_at}`;
       const n = (d.resent_at || []).length;
       return n ? `${m.seq}:s:${n}` : "";
@@ -1752,6 +1797,7 @@ globalThis.ThreadsPane = (() => {
     if (keep) while (msgs.childNodes.length > from) msgs.removeChild(msgs.lastChild);
     for (const m of convo.messages.slice(from)) {
       if (m.kind === "ask") { msgs.append(askBubble(t, m)); continue; }
+      if ((m.data || {}).fleet_proposal) { msgs.append(proposalBubble(t, m)); continue; }
       const tag = m.author === "guest" ? tags.get(m.guest) : null;
       msgs.append(bubble(m.author, m.body, stamp(m.at), "", (m.images || []).map((i) => imageSrc(t.id, i.name)),
                          m.files || [], t.id, speaker(m, t.session), msgActions(t.id, m), msgFlag(m), tag));

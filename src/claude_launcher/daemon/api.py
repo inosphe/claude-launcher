@@ -947,8 +947,12 @@ def build_app(
     spec_api.install(app)
     # Fleet presets (daemon/fleet_api.py, claunch-d0hji): agent trees that
     # expand into a work spec and launch through its import.
-    from . import fleet_api
-    fleet_api.install(app)
+    # An agent's fleet launch proposal (daemon/fleet_proposals.py,
+    # claunch-9t953) waits there for a person, with no deadline.
+    from . import fleet_api, fleet_proposals
+    fleet_api.install(app, proposals=fleet_proposals.FleetProposals(
+        path=fleet_proposals.path(),
+        notify=functools.partial(_deliver_to_session, manager)))
     # World-model simulations (daemon/sim_api.py, claunch-efnbt): records,
     # ownership (released by an exit hook it adds), rounds, owner notices.
     from . import sim_api

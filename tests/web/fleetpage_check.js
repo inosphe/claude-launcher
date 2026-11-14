@@ -82,7 +82,9 @@ const texts = tag => all().filter(n => n.tag === tag).map(n => n.textContent);
 {
   const css = fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/style.css'), 'utf8');
   assert(!/data-theme="light"\][^{]*#fleet-view/.test(css), 'no hand-written light rule for #fleet-view');
-  const block = /#fleet-view \{([^}]*)\}/.exec(css)[1];
+  // The proposal modal (claunch-9t953) sits outside #fleet-view and reads
+  // the same tokens: one rule declares them for both.
+  const block = /#fleet-view, \.fl-modal-back \{([^}]*)\}/.exec(css)[1];
   const token = name => new RegExp(`${name}:\\s*([^;]+);`).exec(block)[1].trim();
   const theme = require(path.join(__dirname, '../../src/claude_launcher/web/static/theme.js'));
   const lum = c => { const [r, g, b] = theme.parseColor(c); return (Math.max(r, g, b) + Math.min(r, g, b)) / 2 / 255; };

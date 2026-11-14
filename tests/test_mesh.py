@@ -2001,7 +2001,10 @@ def test_mesh_mcp_tools(home, monkeypatch):
         "spawn", "children",
         # (what every session this daemon starts is told: daemon_prompt)
         "daemon_prompt",
-        "rebrief", "kill", "resume_session", "handoff", "deep_think",
+        "rebrief", "kill", "resume_session",
+        # (a fleet is the person's to launch: an agent proposes one)
+        "fleet_propose", "fleet_proposal_withdraw",
+        "handoff", "deep_think",
         "detach", "reparent", "connect",
         "disconnect",
         # ... and answering the members who asked to be wired themselves
