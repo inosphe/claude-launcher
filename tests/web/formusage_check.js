@@ -136,12 +136,13 @@ let selectorNow = "";
 // The form is the only host of this block; the page's own predicate is
 // stubbed here so the "off screen costs nothing" rule can be driven.
 let formOnScreen = true;
+// The session the form would spawn from, when it names one. The borrow rule
+// is the real borrowInPlay's (sliced below), so this is its other input.
+let parentNow = null;
 const env = {
   $, document, api,
   newProfileSelector: () => selectorNow,
-  // A borrow moves the block to the lender's pool (claunch-e48es).
-  borrowInPlay: (select) => (select && !select.disabled ? String(select.value || "") : ""),
-  spawnParent: () => null,
+  spawnParent: () => parentNow,
   baseProfileName: (s) => String(s || "").split(":")[0],
   sessionFormHeld: () => formOnScreen,
   Date, Math, Number, String, JSON, encodeURIComponent, Promise,
@@ -157,6 +158,7 @@ const build = new Function(
   slice("newUsageBarSlot") +
   slice("newUsageWindowLine") + slice("newUsageKeyCell") +
   slice("newUsageKeySummary") + slice("newUsageFillStrategies") +
+  slice("borrowInPlay") +
   slice("newUsageLender") + slice("newUsageSelector") +
   slice("renderNewUsage") + slice("startNewUsageRead") +
   slice("setNewKeyStrategy") + slice("newUsageProfileName") +
@@ -767,6 +769,41 @@ async function main() {
   check("...and the block re-reads the lender's pool", fetches[fetches.length - 1],
     "/api/usage/keys?profile=lend&refresh=auto");
   form.borrow = undefined;
+
+  /* ---- a parent's borrow is read only where the child inherits it ---- */
+  // borrowInPlay's empty row means "as the parent authenticates" while the
+  // row could say anything else. A harness that cannot borrow leaves the
+  // selected profile's own auth there (spawn.check also drops the inherited
+  // borrow as soon as the profile override changes the harness), so reading
+  // the parent's lender spent the block on a pool this child never draws
+  // from — the usage block of a codex child said "· borrowed" and listed
+  // its parent's pool (claunch-w1cqt).
+  selectorNow = "codex";
+  parentNow = { name: "borrower", harness: "claude", borrow: "lend" };
+  form.borrow = { value: "", disabled: true, _ownAuthOnly: true };
+  fetches.length = 0;
+  usage.renderNewUsage();
+  check("a child that cannot inherit the borrow reads its own profile",
+    fetches[fetches.length - 1],
+    "/api/usage/keys?profile=codex&refresh=auto");
+  settle(pending.length - 1, { body: doc({ profile: "codex" }) });
+  await flush();
+  check("...and does not call that reading borrowed", who.textContent,
+    "Usage · codex");
+  // The other fact that empties the row: the spawn policy keeps borrow shut,
+  // so the child DOES authenticate as its parent does and the lender's pool
+  // is the one the launch spends.
+  form.borrow = { value: "", disabled: true };
+  fetches.length = 0;
+  usage.renderNewUsage();
+  check("a borrow the child does inherit still reads the lender",
+    fetches[fetches.length - 1], "/api/usage/keys?profile=lend&refresh=auto");
+  settle(pending.length - 1, { body: doc({ profile: "lend" }) });
+  await flush();
+  check("...and still says so", who.textContent, "Usage · lend · borrowed");
+  form.borrow = undefined;
+  parentNow = null;
+  selectorNow = "work:claude";
 
   /* ---- refresh forces the account reads ---- */
   // Not awaited: the request is issued before the first await inside, which
