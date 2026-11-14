@@ -7,7 +7,11 @@
    text, thinking and tool cards -- from GET /api/sessions/<name>/chat. The
    daemon reads the transcript and assembles the turns through the session's
    provider strategy (daemon/chat_stream.py), so a provider the daemon has no
-   strategy for answers `supported: false` and the pane says so. Typing here
+   strategy for answers `supported: false` and the pane says so. A user turn
+   claunch typed in (mesh, thread, plan, qa, cflow notices) or the harness
+   filed comes as a `system` message with an `origin` and is drawn as a
+   system line naming its channel and sender; pasted text is a `pasted`
+   block in a box of its own (claunch-w4264.2). Typing here
    hands the text to the session (POST /deliver), as if typed in its terminal.
 
    ChatFilter is the one rule for "show thinking / show tool calls", shared
@@ -113,8 +117,21 @@ globalThis.ChatMode = (() => {
     return node("div", text || "", "chatm-text");
   }
 
+  /* Text a person pasted (<pasted_content>, chat_stream.text_blocks): a
+     framed box headed by its size, folded when it is long. */
+  const PASTE_OPEN_LINES = 6;
+  function renderPasted(b) {
+    const d = node("details", null, "chatm-paste");
+    const lines = b.lines || 0;
+    d.open = lines <= PASTE_OPEN_LINES;
+    d.append(node("summary", `pasted · ${lines} line${lines === 1 ? "" : "s"}`, "chatm-paste-head"));
+    d.append(node("div", b.text || "", "chatm-text chatm-paste-body"));
+    return d;
+  }
+
   function renderBlock(b) {
     if (b.type === "text") return null;   // drawn by the bubble itself
+    if (b.type === "pasted") return renderPasted(b);
     if (b.type === "thinking") {
       const d = node("details", null, "chatm-think");
       d.append(node("summary", "thinking"));
@@ -144,23 +161,61 @@ globalThis.ChatMode = (() => {
     return null;
   }
 
+  /* The channel families chat_stream.describe_delivery names; anything
+     else is drawn as a plain notice. */
+  const FAMILIES = new Set(["mesh", "thread", "plan", "qa", "cflow", "notice", "harness"]);
+
+  function timeOf(ts) {
+    const t = Date.parse(ts || "");
+    if (!Number.isFinite(t)) return null;
+    const when = node("span", new Date(t).toLocaleTimeString(), "chatm-ts");
+    when.title = ts;
+    return when;
+  }
+
+  /* A user turn claunch typed in (a delivery) or the harness filed: a
+     system line, not the user's bubble. Its head says which channel and
+     who sent it; the body is folded under a one-line preview. */
+  function renderSystem(m, blocks) {
+    const o = m.origin || {};
+    const fam = FAMILIES.has(o.family) ? o.family : "notice";
+    const box = node("div", null, `chatm-msg chatm-sys chatm-fam-${fam}`);
+    box.dataset.id = m.id;
+    box.dataset.family = fam;
+    const head = node("div", null, "chatm-head");
+    head.append(node("span", o.source === "harness" ? "harness" : "claunch", "chatm-role chatm-sys-role"));
+    head.append(node("span", o.label || fam, "chatm-sys-label"));
+    const senders = Array.isArray(o.senders) ? o.senders.filter(Boolean) : [];
+    if (senders.length) {
+      const from = node("span", `from ${senders.join(", ")}`, "chatm-sys-from");
+      from.title = "the session (or user) this message comes from";
+      head.append(from);
+    }
+    const when = timeOf(m.ts);
+    if (when) head.append(when);
+    box.append(head);
+    const d = node("details", null, "chatm-sys-body");
+    d.append(node("summary", o.preview || "", "chatm-sys-preview"));
+    for (const b of blocks) {
+      const piece = b.type === "text" ? node("div", b.text || "", "chatm-text") : renderBlock(b);
+      if (piece) d.append(piece);
+    }
+    box.append(d);
+    return box;
+  }
+
   /* One message as a bubble, or null when the filter leaves nothing of it.
      Prose runs between the cards in the order the agent wrote them. */
   function renderMessage(m, filter, markdown) {
     const blocks = globalThis.ChatFilter.visibleBlocks(filter, m.blocks);
     if (!blocks.length) return null;
+    if (m.role === "system") return renderSystem(m, blocks);
     const box = node("div", null, `chatm-msg chatm-${m.role === "user" ? "user" : "asst"}${m.sidechain ? " chatm-side" : ""}`);
     box.dataset.id = m.id;
     const head = node("div", null, "chatm-head");
     head.append(node("span", m.role === "user" ? "you" : m.sidechain ? "subagent" : "assistant", "chatm-role"));
-    if (m.ts) {
-      const t = Date.parse(m.ts);
-      if (Number.isFinite(t)) {
-        const when = node("span", new Date(t).toLocaleTimeString(), "chatm-ts");
-        when.title = m.ts;
-        head.append(when);
-      }
-    }
+    const when = timeOf(m.ts);
+    if (when) head.append(when);
     box.append(head);
     for (const b of blocks) {
       const piece = b.type === "text" ? prose(b.text, markdown && m.role !== "user") : renderBlock(b);

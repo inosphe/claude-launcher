@@ -124,6 +124,42 @@ check("errored card is marked", !!find(ob, (n) => /chatm-tool-error/.test(n.clas
 const user = M.renderMessage({ id: "u", role: "user", blocks: [{ type: "text", text: "hi" }] }, F.DEFAULT, true);
 check("user bubble class", user.className.includes("chatm-user"));
 
+/* claunch deliveries and pastes (claunch-w4264.2): a system message is a
+   system line naming its channel and sender, never the user's bubble. */
+const sys = M.renderMessage({
+  id: "s", role: "system", ts: "2026-11-12T00:00:00Z",
+  origin: { source: "claunch", family: "mesh", label: "mesh", senders: ["s29", "s6535-rev"], preview: "착수 확인" },
+  blocks: [{ type: "text", text: "mesh: claunch\nbatch: ..." }],
+}, F.DEFAULT, true);
+check("a delivery is drawn as a system line", /chatm-sys/.test(sys.className) && !/chatm-user/.test(sys.className));
+check("its family is on the box", /chatm-fam-mesh/.test(sys.className) && sys.dataset.family === "mesh");
+check("the head says claunch, the channel and the senders",
+  /claunch/.test(text(find(sys, (n) => /chatm-sys-role/.test(n.className))))
+  && /mesh/.test(text(find(sys, (n) => /chatm-sys-label/.test(n.className))))
+  && /from s29, s6535-rev/.test(text(find(sys, (n) => /chatm-sys-from/.test(n.className)))));
+const fold = find(sys, (n) => /chatm-sys-body/.test(n.className));
+check("the body is folded under its preview",
+  fold && fold.tagName === "DETAILS" && !fold.open && /착수 확인/.test(text(fold.children[0])));
+const harness = M.renderMessage({ id: "h", role: "system",
+  origin: { source: "harness", family: "harness", label: "compaction summary", senders: [], preview: "continued" },
+  blocks: [{ type: "text", text: "continued" }] }, F.DEFAULT, true);
+check("a harness input names the harness and no sender",
+  /harness/.test(text(find(harness, (n) => /chatm-sys-role/.test(n.className))))
+  && !find(harness, (n) => /chatm-sys-from/.test(n.className)));
+const odd = M.renderMessage({ id: "o", role: "system", origin: { family: "<b>" }, blocks: [{ type: "text", text: "x" }] }, F.DEFAULT, true);
+check("an unknown family falls back to notice", /chatm-fam-notice/.test(odd.className));
+const pasted = M.renderMessage({ id: "p", role: "user", blocks: [
+  { type: "text", text: "fix this" },
+  { type: "pasted", text: "a\nb", lines: 2 },
+  { type: "pasted", text: "x\n".repeat(20), lines: 20 },
+] }, F.DEFAULT, true);
+const pastes = [];
+(function walk(n) { if (/(^|\s)chatm-paste(\s|$)/.test(n.className)) pastes.push(n); n.children.forEach(walk); })(pasted);
+check("pasted text is a box of its own in the user's bubble",
+  /chatm-user/.test(pasted.className) && pastes.length === 2 && /fix this/.test(text(pasted)));
+check("the paste box says its size", /pasted · 2 lines/.test(text(pastes[0].children[0])));
+check("a short paste is open, a long one folded", pastes[0].open === true && pastes[1].open === false);
+
 check("toolSummary picks the command", M.toolSummary({ input: { text: '{"command":"git  status"}' } }) === "git status");
 check("toolSummary falls back to raw input", M.toolSummary({ input: { text: "plain" } }) === "plain");
 check("toolSummary caps the line", M.toolSummary({ input: { text: "x".repeat(300) } }).length === 120);
@@ -192,6 +228,20 @@ check("no light-only colour rule for theme.js to invert back",
    (the tool name fell to contrast 1.98 in light). */
 check("text colours are literals under color:, not custom properties",
   !/(^|[;{\s])color:\s*var\(--chatm-/.test(css.replace(/\/\*[\s\S]*?\*\//g, "")));
+
+/* A channel's colour is its stripe only: a saturated literal under color:
+   is capped at L 0.40 in light, where gold and orange fall below contrast 3
+   (claunch-w4264.1.1), so the family rules set border colours and nothing
+   else (claunch-w4264.2). */
+{
+  const bare = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const famRules = [...bare.matchAll(/\.chatm-fam-[\w-]+\s*\{([^}]*)\}/g)].map((m) => m[1]);
+  check("every channel has a family rule",
+    ["mesh", "thread", "plan", "qa", "cflow", "harness"].every((f) => bare.includes(`.chatm-fam-${f} `)));
+  check("family rules colour the stripe only",
+    famRules.length > 0 && famRules.every((body) => body.split(";").map((d) => d.trim()).filter(Boolean)
+      .every((d) => /^border-left-(color|style)\s*:/.test(d))), famRules);
+}
 
 console.log(`${ran - failures}/${ran} checks passed`);
 process.exit(failures ? 1 : 0);

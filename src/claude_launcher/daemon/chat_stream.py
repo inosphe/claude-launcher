@@ -36,10 +36,11 @@ when drawing, so switching the filter needs no refetch.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from . import transcript_view
+from . import sessionstats, transcript_view
 from .harness import CLAUDE_HARNESS
 
 #: How many transcript records a chat read assembles by default, and the most
@@ -97,6 +98,20 @@ class ChatStreamStrategy:
         raise NotImplementedError
 
 
+def _claude_harness_kind(text: str) -> str:
+    """Which of Claude Code's own user-turn texts ``text`` is, or ``""``
+    for one a person or claunch wrote. The same openings the Stats page
+    sorts as harness input (``sessionstats.ClaudeStats.feed``)."""
+    head = text.lstrip()
+    if head.startswith("<task-notification>"):
+        return "task notification"
+    if head.startswith("<local-command-"):
+        return "local command"
+    if head.startswith("[Request interrupted"):
+        return "interrupted"
+    return ""
+
+
 class ClaudeStreamStrategy(ChatStreamStrategy):
     """Claude Code: transcript jsonl records and ``stream-json`` lines."""
 
@@ -124,6 +139,10 @@ class ClaudeStreamStrategy(ChatStreamStrategy):
             return []
         role = msg.get("role") or kind
         side = bool(doc.get("isSidechain"))
+        # What Claude Code itself files as a user turn: the conversation
+        # summary after a compaction. Its text says nothing of that, so the
+        # record's flag is the only place to read it from.
+        harness_kind = "compaction summary" if doc.get("isCompactSummary") else ""
         out: List[ChatEvent] = []
         # The HTML view's flattening, clip included: one rule for what a
         # block reads as, shared by both views.
@@ -134,7 +153,10 @@ class ClaudeStreamStrategy(ChatStreamStrategy):
                 if role == "assistant":
                     out.append(ChatEvent("assistant_text", text=block["text"], **common))
                 elif not doc.get("isMeta"):
-                    out.append(ChatEvent("user_text", text=block["text"], **common))
+                    hk = harness_kind or _claude_harness_kind(block["text"])
+                    out.append(ChatEvent("user_text", text=block["text"],
+                                         meta={"harness": hk} if hk else {},
+                                         **common))
             elif btype == "thinking":
                 out.append(ChatEvent("thinking", text=block["text"], **common))
             elif btype == "tool_use":
@@ -177,6 +199,183 @@ register(ClaudeStreamStrategy())
 
 
 # --------------------------------------------------------------------------- #
+# user text: what a person typed, what they pasted, what claunch delivered
+# --------------------------------------------------------------------------- #
+# A user turn is not always the user. Everything claunch types into a
+# terminal goes through ``Session.deliver``, which opens it with the
+# ``[claunch delivered <time>]`` stamp (``session.delivery_stamp``); a harness
+# may join several queued inputs into one turn, so a turn holds a person's
+# words and any number of deliveries, each from its stamp to the next. The
+# Stats page reads the same stamp the same way (``sessionstats._classify``).
+#
+# Claude Code wraps a paste in ``<pasted_content id=...>``; a delivery is a
+# paste, so a wrapper whose body opens with the stamp is the delivery's own
+# envelope and is taken off. Any other wrapper is something a person pasted.
+# A thread notice quotes the user's message and escapes the tag inside it
+# (``<\pasted_content``), which is read as a paste as well.
+
+_STAMP_LINE = re.compile(r"^\[claunch delivered ([^\]\n]*)\]", re.M)
+_PASTED = re.compile(
+    r"<\\?pasted_content(?P<attr>[^>\n]*)>\n?(?P<body>.*?)"
+    r"(?:(?:\n[ \t>]*)?<\\?/\\?pasted_content(?P=attr)>|\Z)", re.S)
+_THREAD_HEAD = re.compile(r'^\[claunch thread (\S+?)(?: "([^"]*)")?\]\s*(.*)$')
+_THREAD_OWNER = re.compile(r"\bSession (\S+?), the owner of this thread\b")
+_FIELD = re.compile(r"^(from|parent|session|by):\s*['\"]?([A-Za-z0-9][\w.@~+-]*)", re.M)
+_BOILERPLATE = re.compile(
+    r"\s*(?:--|—)\s*machine-generated.*$|\s*\(machine-generated[^)]*\)\s*$")
+
+
+def _unwrap_deliveries(text: str) -> str:
+    def keep(m: "re.Match[str]") -> str:
+        body = m.group("body")
+        return body if _STAMP_LINE.match(body.lstrip()) else m.group(0)
+    return _PASTED.sub(keep, text)
+
+
+def text_blocks(text: str) -> List[Dict[str, Any]]:
+    """``text`` as ``text`` and ``pasted`` blocks, in order. A pasted block
+    carries its line count; empty prose between pastes is dropped."""
+    out: List[Dict[str, Any]] = []
+    pos = 0
+    for m in _PASTED.finditer(text):
+        lead = text[pos:m.start()]
+        if lead.strip():
+            out.append({"type": "text", "text": lead.strip("\n")})
+        body = m.group("body").rstrip("\n")
+        out.append({"type": "pasted", "text": body,
+                    "lines": body.count("\n") + 1 if body else 0})
+        pos = m.end()
+    rest = text[pos:]
+    if rest.strip():
+        out.append({"type": "text", "text": rest.strip("\n")})
+    return out
+
+
+def _header(body: str) -> str:
+    for line in body.splitlines():
+        line = line.strip()
+        if line and line != "---":
+            return line
+    return ""
+
+
+def _quoted(body: str) -> str:
+    """The first ``  > `` line of a notice that quotes a message."""
+    for line in body.splitlines():
+        s = line.strip()
+        if s.startswith(">"):
+            s = s.lstrip("> ").strip()
+            if s and not s.startswith("<\\pasted_content") and not s.startswith("[claunch delivered"):
+                return s
+    return ""
+
+
+def describe_delivery(body: str) -> Dict[str, Any]:
+    """What one claunch delivery is, from its text after the stamp.
+
+    ``family`` is the kind of channel -- ``mesh``, ``thread``, ``plan``,
+    ``qa``, ``cflow`` or ``notice`` -- and the page styles by it; ``label``
+    names it in a few words; ``senders`` are the sessions (or ``user``) the
+    message comes from, when the text says; ``preview`` is one line to show
+    while the body is folded.
+    """
+    head = _header(body)
+    family, label, senders, preview = "notice", "", [], ""
+    if head.startswith(sessionstats.MESH_HEADER) or head.startswith("# claunch mesh"):
+        family = "mesh"
+        topic = sessionstats.notice_kind(head)
+        label = "mesh" if topic.endswith("automated message delivery") else topic
+        items = sessionstats._mesh_items(body)
+        senders = [s for s, _ in items if s and s != "?"]
+        for _, item in items:
+            m = re.search(r"^(\s+)body:\s*(.*)\n?((?:\1\s+.*\n?)*)", item, re.M)
+            if m:
+                first = m.group(2).strip()
+                if first in ("|", "|-", ">", ">-", "|+", ">+") or not first:
+                    first = (m.group(3).strip().splitlines() or [""])[0].strip()
+                preview = first.strip("'\"")
+                break
+    elif head.startswith("[claunch thread"):
+        family = "thread"
+        m = _THREAD_HEAD.match(head)
+        title = m.group(2) if m and m.group(2) else (m.group(1) if m else "")
+        label = f"thread · {title}" if title else "thread"
+        owner = _THREAD_OWNER.search(head)
+        if owner:
+            senders = [owner.group(1)]
+        elif "The user" in head or "the user" in head:
+            senders = ["user"]
+        preview = _quoted(body) or (m.group(3) if m else "")
+    elif head.startswith("[claunch plan]"):
+        family, label = "plan", "plan"
+        senders = ["user"] if "The user" in head else []
+        preview = head[len("[claunch plan]"):].strip()
+    elif head.startswith("[claunch qa]"):
+        family, label = "qa", "qa"
+        senders = ["user"] if "The user" in head else []
+        preview = head[len("[claunch qa]"):].strip()
+    elif re.match(r"^(?:# claunch cflow2?\b|\[cflow2?\]|cflow2?:)", head):
+        family = "cflow"
+        if head.startswith("#"):
+            label = sessionstats.notice_kind(head)
+        else:
+            label = "cflow2" if "cflow2" in head.split()[0] else "cflow"
+            preview = re.sub(r"^\[?cflow2?\]?:?\s*", "", head)
+        if re.search(r"\b(?:a person|the user) (?:answered|granted|chose)", head):
+            senders = ["user"]
+    else:
+        label = sessionstats.notice_kind(head) if head.startswith("# claunch") else ""
+        if not label or label in ("other", "notice"):
+            label = re.sub(r"^\[|\]$", "", head.split("]")[0] if head.startswith("[") else head)[:48] or "notice"
+    if family == "notice" and not senders:
+        # A notice that names where it comes from in its header fields:
+        # a handoff's ``from:``, the creator's ``parent:``.
+        top = "\n".join(body.splitlines()[:8])
+        for key, value in _FIELD.findall(top):
+            if key in ("from", "parent"):
+                senders = [value]
+                break
+    if not preview and head.startswith("#"):
+        # A machine notice's header only repeats its label; its first field
+        # line (``run: ...``, ``session: ...``) says which one this is.
+        lines = [ln.strip() for ln in body.splitlines()]
+        rest = [ln for ln in lines[lines.index(head) + 1:] if ln and ln != "---"] \
+            if head in lines else []
+        preview = rest[0] if rest else _BOILERPLATE.sub("", head.lstrip("# ").strip())
+    if not preview:
+        preview = head
+    seen: List[str] = []
+    for s in senders:
+        if s not in seen:
+            seen.append(s)
+    return {"family": family, "label": label or family, "senders": seen,
+            "preview": preview[:200]}
+
+
+def split_user_text(text: str) -> List[Dict[str, Any]]:
+    """One user turn's text as its parts, in order: ``{"source": "user",
+    "text"}`` for what a person typed (and pasted), ``{"source": "claunch",
+    "text", "at", **describe_delivery}`` for each delivery. ``text`` is a
+    delivery's body with its stamp line taken off."""
+    clean = _unwrap_deliveries(text)
+    pasted = [(m.start(), m.end()) for m in _PASTED.finditer(clean)]
+    marks = [m for m in _STAMP_LINE.finditer(clean)
+             if not any(a <= m.start() < b for a, b in pasted)]
+    if not marks:
+        return [{"source": "user", "text": text}] if text.strip() else []
+    out: List[Dict[str, Any]] = []
+    lead = clean[:marks[0].start()]
+    if lead.strip():
+        out.append({"source": "user", "text": lead.strip("\n")})
+    for i, mark in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(clean)
+        body = clean[mark.end():end].strip("\n")
+        out.append({"source": "claunch", "text": body, "at": mark.group(1).strip(),
+                    **describe_delivery(body)})
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # assembly
 # --------------------------------------------------------------------------- #
 def _clip_doc(ev: ChatEvent) -> Dict[str, Any]:
@@ -190,7 +389,10 @@ class ChatAssembler:
     """Folds events into chat messages, oldest first.
 
     A message is ``{id, role, ts, seq, last_seq, sidechain, blocks}``. A user
-    message holds text; an assistant message holds ``text``, ``thinking``
+    message holds ``text`` and ``pasted`` blocks. A user turn claunch typed
+    (a delivery) or the harness filed is a ``system`` message instead, one
+    per delivery, with an ``origin`` saying which (:func:`split_user_text`,
+    :func:`describe_delivery`). An assistant message holds ``text``, ``thinking``
     and ``tool`` blocks, a tool block carrying its ``input`` and, once it
     arrives, its ``result``. Consecutive assistant events are one message
     until a user turn, a ``turn_end`` or a change of sidechain starts another.
@@ -224,8 +426,26 @@ class ChatAssembler:
     def feed(self, ev: ChatEvent) -> None:
         if ev.kind == "user_text":
             self._open = None
-            msg = self._start("user", ev)
-            msg["blocks"].append({"type": "text", "text": ev.text})
+            harness = (ev.meta or {}).get("harness")
+            if harness:
+                msg = self._start("system", ev)
+                summary = re.search(r"<summary>(.*?)</summary>", ev.text, re.S)
+                msg["origin"] = {"source": "harness", "family": "harness",
+                                 "label": harness, "senders": [],
+                                 "preview": (summary.group(1).strip() if summary
+                                             else _header(ev.text))[:200]}
+                msg["blocks"].append({"type": "text", "text": ev.text})
+                return
+            for part in split_user_text(ev.text):
+                if part["source"] == "claunch":
+                    msg = self._start("system", ev)
+                    msg["origin"] = {k: part[k] for k in
+                                     ("source", "family", "label", "senders",
+                                      "preview", "at")}
+                else:
+                    msg = self._start("user", ev)
+                msg["blocks"].extend(text_blocks(part["text"]) or
+                                     [{"type": "text", "text": part["text"]}])
         elif ev.kind in ("assistant_text", "thinking"):
             btype = "text" if ev.kind == "assistant_text" else "thinking"
             self._assistant(ev)["blocks"].append({"type": btype, "text": ev.text})
