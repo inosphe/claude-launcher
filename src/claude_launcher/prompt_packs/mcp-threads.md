@@ -44,9 +44,25 @@ use (`asks.human_approve` for an ask, `runtime.select` as the user for a
 choice). So the run moves on its own; you do not call `flow_answer` after it —
 call `flow_status` for the new state and continue. A gate the person already
 answered (here or in the run panel) stops offering buttons, and a press on one
-that closed in the meantime is refused with the run's reason. Only your own
-run's gate can be posted; a move request and a loop or visit limit are answered
-on the run page and are not gates you post here.
+that closed in the meantime is refused with the run's reason. A move request
+and a loop or visit limit are answered on the run page and are not gates you
+post here.
+
+### A child's gate, put in front of the person
+
+A parent that watches its children's runs (`flow_gates`) can post a waiting
+child's gate the same way: `thread_ask(gate=<ask or choice>, scope=<child>)`.
+The child must be one `flow_gates` lists for you — a live child, or a held one
+whose run is still waiting — because that is the set you may already answer;
+an ended child, or any run that is not yours or your child's, is refused with
+the reason. The card names the child, and the answer is applied to the child's
+run through the same person path, so the child moves exactly as if the person
+had pressed in its run panel. Post one card per waiting gate, and do not also
+describe the same gate in prose: the person answers the card, not the paragraph.
+When the person answers a child's gate anywhere else — the run page, the
+header bar, a notification card — the next read of the thread marks your card
+`answered`/`closed` and it stops offering buttons. You do not have to repost
+anything to reflect that.
 
 Write every `thread_reply` and `thread_open` text as
 GitHub-flavored markdown: the pane renders it (headings, lists, **bold**,

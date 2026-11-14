@@ -1,5 +1,11 @@
 """A cflow v2 run gate posted into a session thread (claunch-1kd6q).
 
+A parent session may post a child's gate as well as its own (claunch-sfyz8):
+the child has to be one the parent is already the one to answer -- a live or
+held child ``flow_gates`` lists -- and the child's own directory is what the
+gate is read from. That is what lets a parent hand its children's pending
+questions to the person in one place instead of describing them in prose.
+
 The agent's ``thread_ask`` may name an open gate of its own run instead of
 writing a free-form question: ``gate`` is the ask's id (``ask2-...``) or a
 ``chooser: user`` choice's instance. This module (a) reads that gate out of the
@@ -95,21 +101,78 @@ def _options_of(gate: Dict[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
-def resolve(owner: str, spec: Any, *, cwd: Optional[str] = None) -> Dict[str, Any]:
+def children_of(manager: Any, session: str) -> Dict[str, str]:
+    """``{name: cwd}`` of ``session``'s children whose gate it may post.
+
+    The set is ``flow_gates``' own (``cflow2/mcp._live_children``): a child
+    that is still running, and one that exited while held -- a hold stops the
+    child's program, not its run, and its question stays open for the parent
+    (claunch-7vf2z). A child whose directory is unknown is left out: its run
+    cannot be read from here."""
+    out: Dict[str, str] = {}
+    try:
+        names = manager.children(session)
+    except Exception:  # noqa: BLE001 - no manager, no child run to post
+        return out
+    for name in names:
+        try:
+            sess = manager.get(name)
+            sdef = sess.sdef
+        except Exception:  # noqa: BLE001
+            continue
+        ended = bool(getattr(sess, "exited", False))
+        held = ended and bool(getattr(sess, "held_at", None))
+        if ended and not held:
+            continue
+        cwd = str(getattr(sdef, "cwd", "") or "").strip()
+        if cwd:
+            out[str(getattr(sdef, "name", name) or name)] = cwd
+    return out
+
+
+def _child_scope(scope: str, own: str, children: Dict[str, str]) -> Tuple[str, str]:
+    """``(child, cwd)`` for a gate the asking session posts for a child of it.
+
+    Only a child ``children`` carries is accepted -- the range ``flow_gates``
+    lists -- and only its main run: a side or nested run of a child is not
+    what the parent is shown there."""
+    child = cflow_store.session_of(scope)
+    # A child on another daemon is not this daemon's to read, even when the
+    # name matches one of this session's children.
+    if not cflow_store.is_own(scope) or child not in children:
+        raise _error(
+            f"a thread posts a gate of your own run or of a child's run: {scope!r} is "
+            f"neither {own!r} nor a live child of it (flow_gates lists the children whose "
+            "gates you may post)")
+    if cflow_store.side_of(scope) is not None or cflow_store.NESTED_SEP in str(scope):
+        raise _error(f"only a child's main run carries a gate a thread can post: {scope!r}")
+    return child, children[child]
+
+
+def resolve(owner: str, spec: Any, *, cwd: Optional[str] = None,
+            children: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """The gate ``spec`` names, as the snapshot a thread entry keeps.
 
     ``spec`` is the gate id, or ``{"gate": id, "cwd": ..., "scope": ...}``. The
-    run is the asking session's own: ``cwd`` defaults to the caller's working
-    directory (the MCP tool sends it) and ``scope`` to ``owner`` (qualified by
-    this daemon). A ``scope`` in the spec is accepted only while it is one of
-    the asking session's own slots -- its main run, a side run or a nested
-    delegation run under them -- so an agent cannot post a gate of somebody
-    else's run by naming it (claunch-1kd6q.1).
+    run is the asking session's own -- every one of its slots: its main run, a
+    side run or a nested delegation run under them -- so an agent cannot post a
+    gate of somebody else's run by naming it (claunch-1kd6q.1). ``cwd``
+    defaults to the caller's working directory (the MCP tool sends it) and
+    ``scope`` to ``owner`` (qualified by this daemon).
+
+    A parent may also post a gate of a **child's** run (claunch-sfyz8): the
+    child must be one ``children`` carries -- the live or held children
+    ``flow_gates`` lists, which the parent is already the one to answer -- and
+    its own directory is read from that map, not from the caller's. That is
+    the same range as ``flow_gates``, so the thread and the run panel offer the
+    same gates.
     """
+    child = ""
     if isinstance(spec, dict):
         wanted = str(spec.get("gate") or spec.get("ask") or spec.get("choice") or "").strip()
         cwd = str(spec.get("cwd") or "").strip() or cwd
-        scope = str(spec.get("scope") or "").strip() or owner
+        child = str(spec.get("child") or "").strip()
+        scope = str(spec.get("scope") or "").strip() or child or owner
     else:
         wanted = str(spec or "").strip()
         scope = owner
@@ -121,12 +184,12 @@ def resolve(owner: str, spec: Any, *, cwd: Optional[str] = None) -> Dict[str, An
         own = cflow_store.normalize_scope(owner)
     except cflow_store.StoreError as exc:
         raise _error(str(exc)) from None
-    # Every slot of the asking session counts as its own (``s1@main``,
-    # ``s1@main+stack``, ``s1@main~c2``); anything else is another session's
-    # run, or this daemon's name on another daemon's slot.
-    if cflow_store.session_of(scope) != cflow_store.session_of(own) or not cflow_store.is_own(scope):
-        raise _error(f"a thread posts a gate of its own runs only: {scope!r} is not a run "
-                     f"of {own!r}")
+    mine = (cflow_store.session_of(scope) == cflow_store.session_of(own)
+            and cflow_store.is_own(scope))
+    if not mine:
+        child, cwd = _child_scope(scope, own, children or {})
+    else:
+        child = ""
 
     payload = _run_status(cwd, scope)
     if payload.get("status") not in cflow_runtime.LIVE_STATUSES:
@@ -143,6 +206,7 @@ def resolve(owner: str, spec: Any, *, cwd: Optional[str] = None) -> Dict[str, An
     common = {
         "run": payload.get("run"), "workflow": payload.get("workflow"),
         "cwd": str(cflow_store.resolve_cwd(cwd)), "scope": scope,
+        "child": child or None,
         "opened_at": (ask or choice).get("opened_at"),
         "result": None,
     }
@@ -180,7 +244,11 @@ def render(gate: Dict[str, Any]) -> Tuple[str, str, List[str]]:
     names = [o["name"] for o in options]
     label = gate.get("label") or gate.get("instance") or ""
     prompt = (gate.get("prompt") or "").strip()
-    head = f"**{label}** — {prompt}" if prompt else f"**{label}**"
+    # A gate of a child's run names the child: the pane shows several threads'
+    # worth of questions, and "which session is waiting" is the first thing the
+    # person needs (claunch-sfyz8).
+    who = f"**{gate['child']}** · " if gate.get("child") else ""
+    head = f"{who}**{label}** — {prompt}" if prompt else f"{who}**{label}**"
     lines = [head]
     if any(o["description"] or o["unavailable"] for o in options):
         for o in options:

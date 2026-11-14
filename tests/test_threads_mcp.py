@@ -289,3 +289,22 @@ def test_a_gate_ask_sends_the_gate_and_the_cwd(monkeypatch, tmp_path):
     assert "gate" in schema["properties"]
     assert schema["required"] == ["thread_id"]     # text is not required when a gate is posted
     assert "cflow run" in tools["thread_ask"]["description"]
+
+
+def test_a_child_gate_ask_sends_the_child_scope(monkeypatch, tmp_path):
+    """claunch-sfyz8: a parent posts a waiting child's gate by naming the child
+    with 'scope'; the daemon reads the gate from that child's own run, so the
+    parent's cwd is not what decides it."""
+    import os
+
+    client = Client()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    monkeypatch.chdir(tmp_path)
+    threads_mcp.call_tool("thread_ask",
+                          {"thread_id": "th-1", "gate": "ask2-abc", "scope": "s9"})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/asks",
+                                {"session": "s7", "gate": "ask2-abc", "cwd": os.getcwd(),
+                                 "scope": "s9"})
+    schema = {t["name"]: t for t in threads_mcp.TOOLS}["thread_ask"]["inputSchema"]
+    assert "scope" in schema["properties"] and "child" in schema["properties"]["scope"]["description"]

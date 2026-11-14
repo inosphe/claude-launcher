@@ -38,6 +38,15 @@ instance -- instead of a free-form question. The daemon reads the gate from the
 run and draws the question and its buttons; the person's press is applied to the
 run through the same calls the run panel makes (``asks.human_approve`` /
 ``runtime.select`` as a person), and the entry records the run's receipt.
+
+Children's gates (claunch-sfyz8). ``thread_ask(gate=..., scope=<child>)`` posts
+the same kind of card for a child session's gate, so a parent hands a waiting
+child's question to the person in the thread instead of describing it in prose.
+The child must be one ``flow_gates`` lists for the asking session (live, or
+held), which is the set that session may already answer; the daemon reads the
+gate from the child's own directory, and a read of the thread marks the card
+``open``/``answered``/``closed`` from that run, so a gate answered in the header
+bar or a notification card stops offering buttons here.
 """
 
 from __future__ import annotations
@@ -120,7 +129,9 @@ TOOLS = [
                     "the ask id (ask2-...) from flow_asks, or a chooser 'user' choice's instance from "
                     "flow_status. The question and its buttons come from the run, and the user's press "
                     "answers the run itself -- exactly as the run panel or the notification card does, "
-                    "as a person's answer -- so give 'gate' without text/type/choices.",
+                    "as a person's answer -- so give 'gate' without text/type/choices. "
+                    "'scope' names a child session instead, to put a waiting child's gate in front of "
+                    "the user here: flow_gates lists the children whose gates you may post.",
      "inputSchema": {"type": "object", "properties": {
          **_TID,
          "text": {"type": "string", "description": "the question, at most 4000 characters"},
@@ -132,7 +143,10 @@ TOOLS = [
                                     "ask only"},
          "gate": {"type": "string",
                   "description": "an open gate of your own run to post instead of a question: its ask "
-                                 "id or a user choice's instance"}},
+                                 "id or a user choice's instance"},
+         "scope": {"type": "string",
+                   "description": "with 'gate': the child session whose gate to post (a live or held "
+                                  "child, as flow_gates lists). Omitted, the gate is your own run's"}},
          "required": ["thread_id"]}},
     {"name": "thread_open",
      "description": "Start a new thread with the user on a sub-topic, optionally with its first message. "
@@ -263,9 +277,14 @@ def call_tool(name: str, args: dict) -> dict:
         if gate:
             # A run gate: the daemon reads it out of the run and draws the card
             # (claunch-1kd6q). cwd is this session's (the MCP server's), the
-            # same one its flow_* tools read the run from.
-            return c.post(f"/api/threads/{tid}/asks",
-                          {"session": me, "gate": gate, "cwd": os.getcwd()})
+            # same one its flow_* tools read the run from; a child's gate is
+            # read from that child's own directory by the daemon, so the scope
+            # is what the parent sends (claunch-sfyz8).
+            body = {"session": me, "gate": gate, "cwd": os.getcwd()}
+            scope = str(args.get("scope") or "").strip()
+            if scope:
+                body["scope"] = scope
+            return c.post(f"/api/threads/{tid}/asks", body)
         body = {"session": me, "text": args.get("text") or "", "type": args.get("type") or "approve"}
         if args.get("choices"):
             body["choices"] = args["choices"]

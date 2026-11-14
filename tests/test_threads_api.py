@@ -25,8 +25,8 @@ class FakeDef(SimpleNamespace):
 
 
 class FakeSession:
-    def __init__(self, name):
-        self.sdef = FakeDef(name=name)
+    def __init__(self, name, parent="", cwd=""):
+        self.sdef = FakeDef(name=name, parent=parent, cwd=cwd)
         self.exited = False
         self.held_at = None
         self.delivered = []
@@ -59,6 +59,12 @@ class FakeManager:
             raise KeyError(name)
         return self.sessions[name]
 
+    def children(self, name):
+        """Direct children, as the daemon's manager answers them -- the set
+        `flow_gates` and a child-gate post both read (claunch-sfyz8)."""
+        return [n for n, s in self.sessions.items()
+                if getattr(s.sdef, "parent", "") == name and n != name]
+
     def wake_soon(self, name, *, by="", deliver=""):
         s = self.sessions.get(name)
         if s is None or not s.held_at:
@@ -75,8 +81,8 @@ class FakeManager:
         return {"can_spawn": not self.spawn_blocked, "blocked_by": list(self.spawn_blocked)}
 
 
-def run(tmp_path, scenario, names=("s1", "s2")):
-    mgr = FakeManager([FakeSession(n) for n in names])
+def run(tmp_path, scenario, names=("s1", "s2"), sessions=None):
+    mgr = FakeManager(list(sessions) if sessions is not None else [FakeSession(n) for n in names])
     app = web.Application()
     app["manager"] = mgr
     threads_api.install(app, S.ThreadStore(tmp_path / "threads.sqlite3"))
@@ -1428,7 +1434,10 @@ def test_a_gate_spec_cannot_name_another_sessions_run(tmp_path):
                         {"session": "s1", "gate": {"gate": their_ask["ask"], "cwd": str(tmp_path),
                                                    "scope": "s2"}},
                         status=400)
-        assert "own runs" in out["error"] and "s2@main" in out["error"]
+        # the message names the two runs that are postable (own and a child's),
+        # so a caller that read it knows which door it missed (claunch-sfyz8)
+        assert "own run" in out["error"] and "child" in out["error"]
+        assert "s2@main" in out["error"]
         read = await req("GET", f"/api/threads/{tid}")
         assert read["messages"] == []                                   # nothing posted
 
@@ -1493,3 +1502,113 @@ def test_a_store_failure_after_the_run_took_the_answer_is_reported_not_lost(tmp_
         assert read["messages"][-1]["data"]["gate"]["state"] == "closed"
         assert read["messages"][-1]["data"]["answer"] is None
     run(tmp_path, scenario)
+
+
+# -- a child's gate posted by its parent (claunch-sfyz8) ---------------------
+
+def _parent_and_child(tmp_path, body=("askme",), scope="kid", **kid):
+    """Two directories, a parent session and a child of it, and a live run in
+    the child's own directory -- the shape a parent posts a child's gate from."""
+    parent_dir, child_dir = tmp_path / "parent", tmp_path / "child"
+    parent_dir.mkdir(), child_dir.mkdir()
+    _gate_run(child_dir, list(body), scope=scope)
+    sessions = [FakeSession("boss", cwd=str(parent_dir)),
+                FakeSession(scope, parent="boss", cwd=str(child_dir), **kid)]
+    return parent_dir, child_dir, sessions
+
+
+def test_a_childs_gate_is_posted_and_answered_from_the_parents_thread(tmp_path):
+    """claunch-sfyz8: a parent posts a waiting child's ask into its thread --
+    the card names the child, the run is read from the child's own directory,
+    and the person's press moves the child's run through the person path."""
+    _, child_dir, sessions = _parent_and_child(tmp_path)
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "boss", "title": "Team"}))["thread"]["id"]
+        (ask,) = cflow_runtime.status(cwd=str(child_dir), scope="kid", tick=False)["asks"]
+        posted = await req("POST", f"/api/threads/{tid}/asks",
+                           {"session": "boss", "gate": ask["ask"], "scope": "kid"})
+        m = posted["message"]
+        gate = m["data"]["gate"]
+        assert gate["child"] == "kid" and gate["scope"] == cflow_store.normalize_scope("kid")
+        assert gate["ask"] == ask["ask"] and gate["cwd"] == str(child_dir)
+        assert "**kid**" in m["body"] and "approve?" in m["body"]
+        assert mgr.sessions["boss"].delivered == []
+
+        out = await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer",
+                        {"decision": "approve", "text": "go"})
+        assert out["message"]["data"]["gate"]["result"]["run_status"] == "running"
+        st = cflow_runtime.status(cwd=str(child_dir), scope="kid", tick=False)
+        assert [t["label"] for t in st["tasks"]] == ["askme"]      # the child moved
+        assert "answered the cflow2 gate you posted" in mgr.sessions["boss"].delivered[-1]
+
+        # the same card cannot be answered twice
+        await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer", {"decision": "deny"},
+                  status=409)
+    run(tmp_path, scenario, sessions=sessions)
+
+
+def test_a_childs_gate_answered_elsewhere_reads_closed_here(tmp_path):
+    """claunch-sfyz8: the card in the thread reflects a resolution that
+    happened on another surface -- here the child's run panel -- instead of
+    keeping buttons the gate no longer takes."""
+    _, child_dir, sessions = _parent_and_child(tmp_path, body=[_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "boss", "title": "Team"}))["thread"]["id"]
+        (choice,) = cflow_runtime.status(cwd=str(child_dir), scope="kid", tick=False)["choices"]
+        m = (await req("POST", f"/api/threads/{tid}/asks",
+                       {"session": "boss", "gate": choice["instance"], "scope": "kid"}))["message"]
+        assert m["data"]["type"] == "choice" and m["data"]["choices"] == ["a", "b"]
+
+        # answered in the child's run panel / notification card instead
+        cflow_runtime.select(choice["instance"], "a", caller=cflow_runtime.CALLER_USER,
+                             cwd=str(child_dir), scope="kid")
+        read = await req("GET", f"/api/threads/{tid}")
+        gate = read["messages"][-1]["data"]["gate"]
+        assert gate["state"] == "closed" and gate["child"] == "kid"
+        out = await req("POST", f"/api/threads/{tid}/asks/{m['seq']}/answer",
+                        {"decision": "b"}, status=409)
+        assert out["error"]
+        assert read["messages"][-1]["data"]["answer"] is None
+    run(tmp_path, scenario, sessions=sessions)
+
+
+def test_a_childs_gate_is_only_posted_for_a_child_the_parent_may_answer(tmp_path):
+    """claunch-sfyz8: the range is `flow_gates`' own -- a live child and a held
+    one, and only its main run. A sibling session, an ended child and a
+    child's side slot are refused, and nothing is posted for them."""
+    parent_dir, child_dir, sessions = _parent_and_child(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _gate_run(elsewhere, ["askme"], scope="stranger")          # nobody's child
+    _gate_run(child_dir, ["askme"], scope="kid~c1")            # the child's nested run
+    sessions.append(FakeSession("stranger", cwd=str(elsewhere)))
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "boss", "title": "Team"}))["thread"]["id"]
+        (theirs,) = cflow_runtime.status(cwd=str(elsewhere), scope="stranger", tick=False)["asks"]
+        out = await req("POST", f"/api/threads/{tid}/asks",
+                        {"session": "boss", "gate": theirs["ask"], "scope": "stranger"},
+                        status=400)
+        assert "child" in out["error"] and "flow_gates" in out["error"]
+
+        (nested,) = cflow_runtime.status(cwd=str(child_dir), scope="kid~c1", tick=False)["asks"]
+        out = await req("POST", f"/api/threads/{tid}/asks",
+                        {"session": "boss", "gate": nested["ask"], "scope": "kid~c1"},
+                        status=400)
+        assert "main run" in out["error"]
+
+        # an ended child is not waiting on anybody: its gate is refused too
+        (kid_ask,) = cflow_runtime.status(cwd=str(child_dir), scope="kid", tick=False)["asks"]
+        mgr.sessions["kid"].exited = True
+        out = await req("POST", f"/api/threads/{tid}/asks",
+                        {"session": "boss", "gate": kid_ask["ask"], "scope": "kid"}, status=400)
+        assert "child" in out["error"]
+
+        # a held child's run is still waiting, so its gate is still postable
+        mgr.sessions["kid"].held_at = "2026-11-15T00:00:00Z"
+        posted = await req("POST", f"/api/threads/{tid}/asks",
+                           {"session": "boss", "gate": kid_ask["ask"], "scope": "kid"})
+        assert posted["message"]["data"]["gate"]["child"] == "kid"
+    run(tmp_path, scenario, sessions=sessions)

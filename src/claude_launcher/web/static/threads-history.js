@@ -536,7 +536,9 @@
       const said = data.type === "approve" ? (answer.decision === "approve" ? "승인" : "거절")
         : data.type === "choice" ? answer.decision : null;
       if (gate) {
-        const chip = node("span", "thh-ask-gate", "게이트");
+        // A parent's card names the child whose run waits, the same chip the
+        // threads pane draws (claunch-sfyz8).
+        const chip = node("span", "thh-ask-gate", gate.child ? `게이트 · ${gate.child}` : "게이트");
         if (gate.scope) chip.title = `cflow2 런 ${gate.scope}`;
         meta.append(chip);
       }

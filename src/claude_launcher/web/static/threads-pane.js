@@ -1328,7 +1328,10 @@ globalThis.ThreadsPane = (() => {
     const row = node("div", "th-msg th-ask th-agent");
     const meta = node("div", "th-msg-meta");
     meta.append(node("span", "th-msg-who", speaker(m, t.session)));
-    if (gate) meta.append(node("span", "th-ask-gate", "게이트"));
+    /* A parent's gate card names the child whose run waits (claunch-sfyz8):
+       the pane shows several threads' worth of cards, and "which session is
+       waiting" is the first thing the person needs. */
+    if (gate) meta.append(node("span", "th-ask-gate", gate.child ? `게이트 · ${gate.child}` : "게이트"));
     meta.append(node("span", "th-ask-type",
                      gate ? (type === "approve" ? "승인 요청" : "선택") : (ASK_TYPE_LABEL[type] || type)),
                 node("span", "th-msg-at", stamp(m.at)));
