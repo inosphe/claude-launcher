@@ -897,6 +897,72 @@ TOOLS = [
         },
     },
     {
+        "name": "fleet_propose",
+        "description": (
+            "Propose a Fleet launch to the user (claunch-9t953). You cannot "
+            "launch a fleet yourself (fleet.launch is the person's); this "
+            "files a proposal that reaches the user as a notification card "
+            "and a thread message with the same id. Opening either shows the "
+            "#/fleet launch form as a popup, prefilled with your values; the "
+            "user edits and launches it, or declines it. Nothing is created "
+            "by this call and there is no deadline: it waits until the user "
+            "answers. Do not poll or call it again to check. The outcome is "
+            "typed into your terminal as a '[claunch fleet-proposal <id>]' "
+            "block (launched with the session names, or declined). 'preset' "
+            "is a saved or built-in preset name; 'launch' is the launch body "
+            "the Fleet launch tab sends (task, workspace, project, mesh, "
+            "name, prefix, params {<param>: count}, profiles {<group or "
+            "handle>: profile}, models {...}, default_profile), checked "
+            "against the preset now. A field it refuses comes back named. A "
+            "new proposal for the same preset replaces your pending one. "
+            "With 'proposal' alone it reads one of your proposals."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preset": {"type": "string",
+                           "description": "the preset to launch, by name"},
+                "launch": {
+                    "type": "object",
+                    "description": (
+                        "the launch values to prefill: task (required), "
+                        "workspace, project, mesh, name, prefix, params, "
+                        "profiles, models, default_profile"
+                    ),
+                },
+                "reason": {
+                    "type": "string",
+                    "description": (
+                        "why this fleet, shown to the user on the card and "
+                        "in the thread; required when filing"
+                    ),
+                },
+                "proposal": {
+                    "type": "string",
+                    "description": "an existing proposal id: read it instead of filing",
+                },
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "fleet_proposal_withdraw",
+        "description": (
+            "Take back one of your pending Fleet launch proposals "
+            "(fleet_propose): its card and thread message close and nothing "
+            "is launched. A proposal the user already launched or declined "
+            "is refused (409)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "proposal": {"type": "string",
+                             "description": "the id fleet_propose returned (fp-...)"},
+            },
+            "required": ["proposal"],
+        },
+    },
+    {
         "name": "handoff",
         "description": (
             "Hand what THIS session did to another session, then end this "
@@ -1390,6 +1456,14 @@ def call_tool(name: str, args: dict) -> dict:
         )
     if name == "resume_session":
         return _resume_session(args)
+    if name == "fleet_propose":
+        return _fleet_propose(args)
+    if name == "fleet_proposal_withdraw":
+        rid = str(args.get("proposal") or "").strip()
+        if not rid:
+            raise MeshMcpError("'proposal' is required: the id fleet_propose returned")
+        return _client().post(f"/api/fleet/proposals/{quote(rid, safe='')}/withdraw",
+                              {"session": _session()})
     if name == "handoff":
         text = str(args.get("text") or "")
         if not text.strip():
@@ -1677,6 +1751,33 @@ def _resume_session(args: dict) -> dict:
         "carry on with other work; the answer is typed into this terminal as "
         "a '[claunch resume-request <id>]' block."
     )
+    return reply
+
+
+def _fleet_propose(args: dict) -> dict:
+    """File or read a Fleet launch proposal. Filing returns at once: the
+    user's answer is typed into the terminal (no deadline, no auto-launch)."""
+    rid = str(args.get("proposal") or "").strip()
+    if rid:
+        return _client().get(f"/api/fleet/proposals/{quote(rid, safe='')}")
+    preset = str(args.get("preset") or "").strip()
+    if not preset:
+        raise MeshMcpError("'preset' is required: the saved or built-in preset to launch")
+    launch = args.get("launch")
+    launch = {} if launch is None else launch
+    if not isinstance(launch, dict):
+        raise MeshMcpError("'launch' must be an object (the launch tab's values)")
+    reason = str(args.get("reason") or "").strip()
+    if not reason:
+        raise MeshMcpError(
+            "'reason' is required: the user decides on it -- say why this fleet")
+    reply = _client().post("/api/fleet/proposals", {
+        "session": _session(), "preset": preset, "launch": launch, "reason": reason})
+    reply["next"] = (
+        "filed and waiting on the user, with no deadline; nothing is launched "
+        "until a person launches it. End your turn or carry on with other "
+        "work; the outcome is typed into this terminal as a "
+        "'[claunch fleet-proposal <id>]' block.")
     return reply
 
 

@@ -22,6 +22,12 @@ asks the person to import it. The other entry points of the same kind —
 ``spec.import``, ``spec.plan``, ``workspace.register`` — are decided in the
 same table (:mod:`claude_launcher.permissions`), so one axis is not answered
 in two places.
+
+What an agent may do is *propose* a launch (``/api/fleet/proposals``,
+:mod:`.fleet_proposals`, claunch-9t953): the preset and launch body are held
+to the same checks a launch is, and the proposal waits -- with no deadline --
+until a person opens it as the prefilled launch form and launches it (the
+``proposal`` field of ``/launch``) or declines it.
 """
 from __future__ import annotations
 
@@ -32,7 +38,7 @@ import yaml
 from aiohttp import web
 
 from .. import fleet, permissions, workspec, workspec_import
-from . import actors
+from . import actors, fleet_proposals
 
 
 def dump(doc: dict) -> str:
@@ -92,10 +98,24 @@ def _default_backend(doc: dict, board: str, *, app, loop, actor) -> workspec_imp
                         app=app, loop=loop, actor=actor)
 
 
-def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = None):
+def started_sessions(log) -> list:
+    """The sessions a launch's import log says it created or reused."""
+    return [str(r.get("detail")) for r in log or []
+            if isinstance(r, dict) and r.get("do") == "spawn" and r.get("detail")]
+
+
+def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = None,
+            proposals: Optional[fleet_proposals.FleetProposals] = None):
     """Add the routes. ``backend(doc, board_dir, app=, loop=, actor=)``
-    builds the executor's backend (tests pass a fake)."""
+    builds the executor's backend (tests pass a fake). ``proposals`` is the
+    proposal store (default: one in memory, without a terminal to tell); its
+    thread mirror is wired here when it has none."""
     make_backend = backend or _default_backend
+    if proposals is None:
+        proposals = fleet_proposals.FleetProposals()
+    if proposals.on_change is None:
+        proposals.on_change = fleet_proposals.ThreadMirror(lambda: app.get("threads"))
+    app["fleet_proposals"] = proposals
 
     def fail(status: int, error: str, **extra) -> web.Response:
         return web.json_response({"error": error, **extra}, status=status)
@@ -257,6 +277,14 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
                         permission_error=True,
                         permission_action="fleet.launch")
         body = await body_of(request)
+        rid = str(body.get("proposal") or "").strip()
+        if rid:
+            row = proposals.get(rid)
+            if row is None:
+                return fail(404, f"no fleet proposal {rid}")
+            if str(body.get("preset") or "") != row.get("preset") or text_of(body).strip():
+                return fail(400, f"fleet proposal {rid} is for the saved preset "
+                                 f"{row.get('preset')!r}; launch it by that name")
         _doc, out, bad = expanded(request, body)
         if bad:
             return bad
@@ -269,7 +297,16 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         except workspec.SpecError as exc:
             return fail(400, str(exc), workspace_error=True)
         loop = asyncio.get_running_loop()
-        default_profile = str((body.get("launch") or {}).get("default_profile") or "")
+        launch_body = body.get("launch") or {}
+        default_profile = str(launch_body.get("default_profile") or "")
+        if rid:
+            # Held before anything is made: a second Launch on the same
+            # proposal (the card and the thread, two tabs) is a 409 here.
+            try:
+                proposals.begin_launch(rid)
+            except fleet_proposals.ProposalRefused as exc:
+                return refused(exc)
+        who = actors.label(actor)
 
         def work():
             return workspec_import.execute(
@@ -278,17 +315,107 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
 
         try:
             log = await asyncio.to_thread(work)
-        except workspec.SpecError as exc:
-            return fail(400, str(exc))
-        except Exception as exc:  # stopped mid-way: what ran is kept
-            # A refusal by the rerun checks wrote nothing and refuses again
-            # for the same spec: not resumable (as on the Spec page).
+        except Exception as exc:
+            if rid:
+                partial = started_sessions(getattr(exc, "log", []))
+                if partial:   # sessions exist: the proposal was acted on
+                    proposals.finish_launch(rid, launch=launch_body, decided_by=who, result={
+                        "sessions": partial, "mesh": workspec.mesh_name(spec),
+                        "name": out["name"], "error": str(exc)})
+                else:
+                    proposals.fail_launch(rid, str(exc))
+            if isinstance(exc, workspec.SpecError):
+                return fail(400, str(exc))
+            # Stopped mid-way: what ran is kept. A refusal by the rerun
+            # checks wrote nothing and refuses again for the same spec: not
+            # resumable (as on the Spec page).
             return fail(409, str(exc), log=getattr(exc, "log", []),
                         resumable=not isinstance(exc, workspec_import.SpecRefused),
                         yaml=out["yaml"], name=out["name"], prefix=out["prefix"])
-        return web.json_response({"ok": True, "log": log, "yaml": out["yaml"],
-                                  "name": out["name"], "prefix": out["prefix"],
-                                  "mesh": workspec.mesh_name(spec)})
+        reply = {"ok": True, "log": log, "yaml": out["yaml"],
+                 "name": out["name"], "prefix": out["prefix"],
+                 "mesh": workspec.mesh_name(spec)}
+        if rid:
+            reply["proposal"] = proposals.finish_launch(
+                rid, launch=launch_body, decided_by=who, result={
+                    "sessions": started_sessions(log), "mesh": reply["mesh"],
+                    "name": out["name"]})
+        return web.json_response(reply)
+
+    # ------------------------------------------------------------ proposals
+    def refused(exc: fleet_proposals.ProposalRefused) -> web.Response:
+        return fail(exc.status, exc.message, **exc.extra)
+
+    async def propose(request):
+        """An agent's proposal: checked as a launch would be, then filed."""
+        actor = actors.from_request(request)
+        body = await body_of(request)
+        session = str(body.get("session") or "").strip()
+        if actor.get("kind") == actors.AGENT:
+            session = session or str(actor.get("name") or "")
+            if actor.get("name") and session != actor["name"]:
+                return fail(403, f"{actor['name']} may file a proposal only as itself")
+        if not session:
+            return fail(400, "'session' (the proposing session) is required")
+        name = str(body.get("preset") or "").strip()
+        if not name:
+            return fail(400, "'preset' is required: the name of a saved or built-in preset")
+        if text_of(body).strip():
+            return fail(400, "a proposal names a saved preset; save the preset first")
+        if not str(body.get("reason") or "").strip():
+            return fail(400, "'reason' is required: the person decides on it")
+        _doc, out, bad = expanded(request, {"preset": name, "launch": body.get("launch") or {}})
+        if bad:
+            return bad
+        launch = {k: v for k, v in (body.get("launch") or {}).items() if k != "mesh_exists"}
+        try:
+            row = proposals.submit(session=session, preset=name, launch=launch,
+                                   reason=str(body.get("reason") or ""))
+        except fleet_proposals.ProposalRefused as exc:
+            return refused(exc)
+        return web.json_response({"ok": True, "proposal": proposals.get(row["id"]),
+                                  "agents": len(out["agents"]), "name": out["name"]})
+
+    async def list_proposals(request):
+        rows = proposals.list()
+        status = request.query.get("status")
+        if status:
+            rows = [r for r in rows if r.get("status") == status]
+        return web.json_response({"proposals": rows})
+
+    async def get_proposal(request):
+        row = proposals.get(request.match_info["rid"])
+        if row is None:
+            return fail(404, "no fleet proposal with that id")
+        return web.json_response({"proposal": row})
+
+    async def decline(request):
+        actor = actors.from_request(request)
+        if actor.get("kind") == actors.AGENT:
+            return fail(403, "declining a fleet proposal is the person's answer; "
+                             "the proposer withdraws its own with /withdraw")
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeError):
+            body = {}
+        try:
+            row = proposals.decline(request.match_info["rid"], decided_by="web",
+                                    reason=str((body or {}).get("reason") or ""))
+        except fleet_proposals.ProposalRefused as exc:
+            return refused(exc)
+        return web.json_response({"ok": True, "proposal": row})
+
+    async def withdraw(request):
+        actor = actors.from_request(request)
+        body = await body_of(request)
+        session = str(body.get("session") or actor.get("name") or "").strip()
+        if actor.get("kind") == actors.AGENT and actor.get("name") and session != actor["name"]:
+            return fail(403, f"{actor['name']} may withdraw only its own proposals")
+        try:
+            row = proposals.withdraw(request.match_info["rid"], session=session)
+        except fleet_proposals.ProposalRefused as exc:
+            return refused(exc)
+        return web.json_response({"ok": True, "proposal": row})
 
     app.router.add_get("/api/fleet/presets", list_presets)
     app.router.add_put("/api/fleet/presets/{name}", save)
@@ -296,3 +423,8 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
     app.router.add_post("/api/fleet/check", check)
     app.router.add_post("/api/fleet/expand", expand)
     app.router.add_post("/api/fleet/launch", launch)
+    app.router.add_get("/api/fleet/proposals", list_proposals)
+    app.router.add_post("/api/fleet/proposals", propose)
+    app.router.add_get("/api/fleet/proposals/{rid}", get_proposal)
+    app.router.add_post("/api/fleet/proposals/{rid}/decline", decline)
+    app.router.add_post("/api/fleet/proposals/{rid}/withdraw", withdraw)
