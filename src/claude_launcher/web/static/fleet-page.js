@@ -116,7 +116,9 @@ globalThis.FleetPage = (() => {
   function presetRow(name) { return (meta?.presets || []).find(p => p.name === name) || null; }
 
   // ------------------------------------------------------------- loading
-  async function load() {
+  /* `quiet`: the catalog only, for a proposal's modal over another page --
+     the tab's own preset pick and redraw wait for the tab. */
+  async function load({ quiet = false } = {}) {
     loadError = "";
     try {
       const [presets, profiles, projects, workspaces, meshes] = await Promise.all([
@@ -131,7 +133,8 @@ globalThis.FleetPage = (() => {
         workspaces: (workspaces.body.workspaces || []).map(w => w.name),
         meshes: (meshes.body.meshes || []).map(m => m.name),
       };
-      if (!presetRow(L.preset)) pickPreset(presetRow(meta.default) ? meta.default : (meta.presets[0] || {}).name || "");
+      if (quiet) return;
+      if (!presetRow(L.preset)) tabForm.pickPreset(presetRow(meta.default) ? meta.default : (meta.presets[0] || {}).name || "");
       if (!E.doc && meta.presets.length) editPreset(L.preset || meta.presets[0].name);
     } catch (exc) {
       loadError = String(exc.message || exc);
@@ -139,7 +142,83 @@ globalThis.FleetPage = (() => {
     render();
   }
 
+  // ----------------------------------------------------------- the tree
+  /* Rows (handle, parent, ...) -> nested {row, kids}. */
+  function nest(rows) {
+    const by = new Map(), roots = [];
+    for (const r of rows) by.set(r.handle, { row: r, kids: [] });
+    for (const r of rows) {
+      const parent = r.parent && by.get(rows.find(x => (x.id || x.handle) === r.parent)?.handle || r.parent);
+      if (parent) parent.kids.push(by.get(r.handle)); else roots.push(by.get(r.handle));
+    }
+    return roots;
+  }
+
+  function chip(text, cls) { return node("span", `fl-chip ${cls || ""}`, text); }
+
+  function card(r, editable, F) {
+    const c = node("div", `fl-card fl-kind-${r.kind}`);
+    const head = node("div", "fl-card-head");
+    head.appendChild(node("span", "fl-dot"));
+    head.appendChild(node("strong", "fl-handle", r.handle));
+    head.appendChild(node("span", "fl-kind", KIND_LABEL[r.kind] || r.kind));
+    c.appendChild(head);
+    const chips = node("div", "fl-chips");
+    chips.appendChild(chip(r.workflow || "워크플로 없음", "fl-wf"));
+    if (r.relation) chips.appendChild(chip(r.relation, `fl-rel-${r.relation}`));
+    chips.appendChild(chip(ISSUE_LABEL[r.issue] || r.issue, `fl-issue-${r.issue}`));
+    c.appendChild(chips);
+    if (editable) {
+      const opts = [["", r.depth ? "레벨 값·상속" : "레벨 값·기본"], ...catalog.profiles.map(p => [p, p])];
+      const pick = select(`${r.handle} 프로필`, opts, F.L.profiles[r.id || r.handle] || "", v => {
+        F.L.profiles[r.id || r.handle] = v; F.changed();
+      });
+      pick.className = "fl-card-profile";
+      const line = node("div", "fl-card-foot");
+      line.appendChild(node("span", "fl-muted", r.profile ? `→ ${r.profile}${r.model ? " · " + r.model : ""}` : "부모 프로필 상속"));
+      if (F.L.perMember) line.appendChild(pick);
+      c.appendChild(line);
+    } else if (r.profile !== undefined && r.profile) {
+      c.appendChild(node("div", "fl-muted", `→ ${r.profile}`));
+    }
+    return c;
+  }
+
+  function treeOf(items, editable, F) {
+    const box = node("div", "fl-kids");
+    for (const it of items) box.appendChild(branch(it, editable, F));
+    return box;
+  }
+
+  function branch(it, editable, F) {
+    const b = node("div", "fl-node");
+    b.appendChild(card(it.row, editable, F));
+    if (it.kids.length) b.appendChild(treeOf(it.kids, editable, F));
+    return b;
+  }
+
+  function tree(rows, editable, F) {
+    const box = node("div", "fl-tree");
+    for (const it of nest(rows)) box.appendChild(branch(it, editable, F));
+    return box;
+  }
+
+  function counts(rows) {
+    const by = {};
+    for (const r of rows) by[r.kind] = (by[r.kind] || 0) + 1;
+    return Object.entries(by).map(([k, n]) => `${KIND_LABEL[k] || k} ${n}`).join(" · ");
+  }
+
   // ------------------------------------------------------------- launch
+  /* The launch form, over one state object: the #/fleet tab runs it on L,
+     and a proposal's modal (openProposal) on a state of its own filled from
+     the proposal's values (claunch-9t953, decision d4). `redraw` draws
+     whichever surface holds it. `opts.proposal` is the proposal record: the
+     preset is fixed to it, the launch names it, and Decline is offered. */
+  function launchForm(L, redraw, opts = {}) {
+  let sequence = 0, timer = null;
+  const proposal = opts.proposal || null;
+
   function launchBody() {
     const profiles = {};
     for (const [k, v] of Object.entries(L.profiles)) if (v) profiles[k] = v;
@@ -181,7 +260,7 @@ globalThis.FleetPage = (() => {
     if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
     timer = null;
     if (typeof setTimeout === "function") timer = setTimeout(() => { timer = null; refresh(); }, DELAY);
-    render();
+    redraw();
   }
 
   /* The tree: the daemon's expansion once there is a task, else the
@@ -189,7 +268,7 @@ globalThis.FleetPage = (() => {
   async function refresh() {
     if (!L.preset) return;
     const seq = ++sequence;
-    L.busy = true; render();
+    L.busy = true; redraw();
     try {
       if (L.task.trim()) {
         const { ok, body } = await call("/api/fleet/expand", "POST", launchBody());
@@ -206,7 +285,7 @@ globalThis.FleetPage = (() => {
     } catch (exc) {
       if (seq === sequence) L.error = String(exc.message || exc);
     } finally {
-      if (seq === sequence) { L.busy = false; render(); }
+      if (seq === sequence) { L.busy = false; redraw(); }
     }
   }
 
@@ -217,13 +296,21 @@ globalThis.FleetPage = (() => {
     if (!confirm(`fleet을 띄운다: ${what}\n이슈를 만들고 세션을 시작한다.`)) return;
     // Pin the clock-derived name and prefix to the ones previewed.
     const body = launchBody();
+    if (proposal) body.proposal = proposal.id;
     body.launch.name = x.name;
     if (x.prefix) body.launch.prefix = x.prefix;
-    L.launching = true; L.error = ""; L.notice = ""; L.started = null; render();
+    L.launching = true; L.error = ""; L.notice = ""; L.started = null; redraw();
     try {
       const { ok, status, body: out } = await call("/api/fleet/launch", "POST", body);
       L.log = out.log || [];
-      if (ok) L.started = startedFrom(out, x, false);
+      if (ok) {
+        L.started = startedFrom(out, x, false);
+        if (out.proposal && opts.onSettled) opts.onSettled(out.proposal);
+      } else if (status === 409 && out.proposal && out.proposal.status !== "pending") {
+        // Settled elsewhere (the card, the thread, another tab): nothing ran.
+        L.error = out.error || `HTTP ${status}`;
+        if (opts.onSettled) opts.onSettled(out.proposal);
+      }
       else {
         L.error = out.error || `HTTP ${status}`;
         // Only when something ran (or a rerun would continue it): a refusal
@@ -237,7 +324,7 @@ globalThis.FleetPage = (() => {
     } catch (exc) {
       L.error = String(exc.message || exc);
     } finally {
-      L.launching = false; render();
+      L.launching = false; redraw();
     }
   }
 
@@ -289,7 +376,7 @@ globalThis.FleetPage = (() => {
 
   function resetStarted() {
     L.started = null; L.log = null; L.notice = ""; L.error = "";
-    render();
+    redraw();
   }
 
   function openInSpec() {
@@ -297,73 +384,6 @@ globalThis.FleetPage = (() => {
     if (!x || !globalThis.SpecPage?.load) return;
     globalThis.SpecPage.load(x.yaml, { workspace: L.workspace, profile: L.defaultProfile });
     if (typeof location !== "undefined") location.hash = "#/spec";
-  }
-
-  // ----------------------------------------------------------- the tree
-  /* Rows (handle, parent, ...) -> nested {row, kids}. */
-  function nest(rows) {
-    const by = new Map(), roots = [];
-    for (const r of rows) by.set(r.handle, { row: r, kids: [] });
-    for (const r of rows) {
-      const parent = r.parent && by.get(rows.find(x => (x.id || x.handle) === r.parent)?.handle || r.parent);
-      if (parent) parent.kids.push(by.get(r.handle)); else roots.push(by.get(r.handle));
-    }
-    return roots;
-  }
-
-  function chip(text, cls) { return node("span", `fl-chip ${cls || ""}`, text); }
-
-  function card(r, editable) {
-    const c = node("div", `fl-card fl-kind-${r.kind}`);
-    const head = node("div", "fl-card-head");
-    head.appendChild(node("span", "fl-dot"));
-    head.appendChild(node("strong", "fl-handle", r.handle));
-    head.appendChild(node("span", "fl-kind", KIND_LABEL[r.kind] || r.kind));
-    c.appendChild(head);
-    const chips = node("div", "fl-chips");
-    chips.appendChild(chip(r.workflow || "워크플로 없음", "fl-wf"));
-    if (r.relation) chips.appendChild(chip(r.relation, `fl-rel-${r.relation}`));
-    chips.appendChild(chip(ISSUE_LABEL[r.issue] || r.issue, `fl-issue-${r.issue}`));
-    c.appendChild(chips);
-    if (editable) {
-      const opts = [["", r.depth ? "레벨 값·상속" : "레벨 값·기본"], ...catalog.profiles.map(p => [p, p])];
-      const pick = select(`${r.handle} 프로필`, opts, L.profiles[r.id || r.handle] || "", v => {
-        L.profiles[r.id || r.handle] = v; changed();
-      });
-      pick.className = "fl-card-profile";
-      const line = node("div", "fl-card-foot");
-      line.appendChild(node("span", "fl-muted", r.profile ? `→ ${r.profile}${r.model ? " · " + r.model : ""}` : "부모 프로필 상속"));
-      if (L.perMember) line.appendChild(pick);
-      c.appendChild(line);
-    } else if (r.profile !== undefined && r.profile) {
-      c.appendChild(node("div", "fl-muted", `→ ${r.profile}`));
-    }
-    return c;
-  }
-
-  function treeOf(items, editable) {
-    const box = node("div", "fl-kids");
-    for (const it of items) box.appendChild(branch(it, editable));
-    return box;
-  }
-
-  function branch(it, editable) {
-    const b = node("div", "fl-node");
-    b.appendChild(card(it.row, editable));
-    if (it.kids.length) b.appendChild(treeOf(it.kids, editable));
-    return b;
-  }
-
-  function tree(rows, editable) {
-    const box = node("div", "fl-tree");
-    for (const it of nest(rows)) box.appendChild(branch(it, editable));
-    return box;
-  }
-
-  function counts(rows) {
-    const by = {};
-    for (const r of rows) by[r.kind] = (by[r.kind] || 0) + 1;
-    return Object.entries(by).map(([k, n]) => `${KIND_LABEL[k] || k} ${n}`).join(" · ");
   }
 
   // ------------------------------------------------------ launch render
@@ -375,7 +395,7 @@ globalThis.FleetPage = (() => {
     // Preset cards: the choice, with what each starts.
     form.appendChild(node("h3", "fl-step", "1 · 프리셋"));
     const cards = node("div", "fl-presets");
-    for (const p of meta.presets) {
+    for (const p of meta.presets.filter(p => !proposal || p.name === proposal.preset)) {
       const c = node("button", `wf-btn fl-preset${p.name === L.preset ? " fl-on" : ""}${p.errors.length ? " fl-bad" : ""}`);
       c.type = "button";
       c.setAttribute("aria-label", `프리셋 ${p.name}`);
@@ -435,7 +455,7 @@ globalThis.FleetPage = (() => {
     const per = node("label", "fl-check");
     const box = node("input"); box.type = "checkbox"; box.checked = L.perMember;
     box.setAttribute("aria-label", "멤버별 프로필");
-    box.onchange = () => { L.perMember = !!box.checked; render(); };
+    box.onchange = () => { L.perMember = !!box.checked; redraw(); };
     per.appendChild(box); per.appendChild(node("span", null, "멤버별로 프로필을 따로 고른다(트리 카드)"));
     form.appendChild(per);
 
@@ -461,7 +481,7 @@ globalThis.FleetPage = (() => {
     if (started) side.appendChild(startedPanel(started));
     side.appendChild(legend());
     if (L.busy) side.appendChild(node("p", "fl-muted", "계산 중…"));
-    if (rows.length) side.appendChild(tree(rows, !!x && !started));
+    if (rows.length) side.appendChild(tree(rows, !!x && !started, { L, changed }));
     if (!x && rows.length) side.appendChild(node("p", "fl-muted", "오프닝 태스크를 적으면 daemon이 work spec으로 전개하고 각 멤버의 프로필·이슈를 채운다."));
     if (x && !started) {
       const facts = node("div", "fl-facts");
@@ -486,8 +506,14 @@ globalThis.FleetPage = (() => {
     if (L.error) side.appendChild(node("pre", "wt-error fl-err", L.error));
     if (L.notice) side.appendChild(node("p", "wt-notice", L.notice));
     const act = node("div", "fl-actions");
-    act.appendChild(button("Spec에서 열기", openInSpec, "", !x));
-    if (started && !started.partial) {
+    if (!proposal) act.appendChild(button("Spec에서 열기", openInSpec, "", !x));
+    const settled = proposal && proposal.status !== "pending";
+    if (proposal && opts.actions) for (const b of opts.actions(L)) act.appendChild(b);
+    if (settled) {
+      // Launched, declined, withdrawn or replaced: the form only shows it.
+    } else if (started && !started.partial && proposal) {
+      // The proposal's fleet is up; the modal's own Close is the way out.
+    } else if (started && !started.partial) {
       // The fleet is up: the primary action is no longer "start it".
       act.appendChild(button("새 fleet 시작", resetStarted, "fl-primary"));
     } else {
@@ -498,6 +524,18 @@ globalThis.FleetPage = (() => {
     grid.appendChild(side);
     return grid;
   }
+
+  function stop() {
+    sequence++;
+    L.busy = false;
+    if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
+    timer = null;
+  }
+
+  return { view: launchTab, pickPreset, pickProject, changed, refresh, launch, stop, body: launchBody };
+  }
+
+  const tabForm = launchForm(L, () => render());
 
   /* What the launch started, said in full: the sessions it created (with
      the name each one is known by and a way into it), the board issues
@@ -953,9 +991,137 @@ globalThis.FleetPage = (() => {
     shell.appendChild(head);
     if (loadError) shell.appendChild(node("p", "wt-error", loadError));
     else if (!meta) shell.appendChild(node("p", "fl-muted", "읽는 중…"));
-    else shell.appendChild(tab === "launch" ? launchTab() : editTab());
+    else shell.appendChild(tab === "launch" ? tabForm.view() : editTab());
     root.replaceChildren(shell);
     refocus(root, f);
+  }
+
+  // ------------------------------------------------------ proposal modal
+  /* An agent's launch proposal (claunch-9t953), opened from its card or its
+     thread message: the launch form above, on a state of its own (M) filled
+     from the proposal's values, in a modal over whatever page is showing.
+     The proposal's status is read from the daemon each time it opens; a
+     settled one shows what happened and offers no Launch. */
+  const STATUS_LABEL = { pending: "대기 중", launching: "실행 중", launched: "실행됨",
+    declined: "거절됨", withdrawn: "철회됨", superseded: "새 제안으로 교체됨" };
+  let modal = null;   // { S, form, back, rec }
+
+  function freshState() {
+    return { preset: "", project: "", workspace: "", mesh: "", task: "", params: {},
+      profiles: {}, defaultProfile: "", name: "", prefix: "",
+      shape: null, expanded: null, error: "", notice: "", log: null, busy: false,
+      launching: false, showYaml: false, perMember: false, started: null };
+  }
+
+  /* The proposal's launch body as the form's state: what the agent named,
+     the preset's defaults for the rest. */
+  function stateFrom(rec) {
+    const S = freshState();
+    const v = rec.launch || {};
+    const row = presetRow(rec.preset);
+    S.preset = rec.preset;
+    for (const [k, p] of Object.entries(row?.params || {})) S.params[k] = p.default;
+    Object.assign(S.params, v.params || {});
+    S.shape = row?.shape || null;
+    for (const k of ["project", "workspace", "mesh", "task", "name", "prefix"]) S[k] = String(v[k] || "");
+    S.defaultProfile = String(v.default_profile || "");
+    S.profiles = { ...(v.profiles || {}) };
+    const groups = new Set((row?.groups || []).map(g => g.id));
+    S.perMember = Object.keys(S.profiles).some(k => !groups.has(k));
+    return S;
+  }
+
+  function closeProposal() {
+    if (!modal) return;
+    modal.form.stop();
+    if (modal.back.parentNode) modal.back.parentNode.removeChild(modal.back);
+    modal = null;
+  }
+
+  async function decline(rec) {
+    const why = typeof prompt === "function" ? prompt("거절 이유(선택) — 제안한 세션에 전달된다", "") : "";
+    if (why === null) return;
+    const { ok, status, body } = await call(`/api/fleet/proposals/${encodeURIComponent(rec.id)}/decline`,
+      "POST", { reason: why || "" });
+    if (body.proposal) settle(body.proposal);
+    if (!ok && modal) { modal.S.error = body.error || `HTTP ${status}`; drawModal(); }
+  }
+
+  /* The proposal moved (here or elsewhere): the modal shows the new status
+     and the card and the thread message read it on their next pass. */
+  function settle(rec) {
+    if (modal && modal.rec.id === rec.id) { modal.rec = rec; modal.proposal.status = rec.status; drawModal(); }
+    try { globalThis.dispatchEvent?.(new CustomEvent("claunch:fleet-proposal", { detail: rec })); }
+    catch { /* no window events (harness) */ }
+  }
+
+  function drawModal() {
+    if (!modal) return;
+    const { rec, S, form } = modal;
+    const box = node("div", "fl-modal");
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-label", `Fleet 실행 제안 ${rec.id}`);
+    const head = node("header", "fl-modal-head");
+    const titles = node("div");
+    titles.appendChild(node("span", "fl-eyebrow", "FLEET 실행 제안"));
+    titles.appendChild(node("h2", null, `${rec.session || "?"}의 제안 · ${rec.preset}`));
+    const facts = node("p", "fl-muted fl-proposal-facts");
+    facts.textContent = `${rec.id} · ${STATUS_LABEL[rec.status] || rec.status}` +
+      (rec.status === "pending" ? " · 시한 없음 — 실행하기 전에는 아무것도 만들어지지 않는다" : "");
+    titles.appendChild(facts);
+    head.appendChild(titles);
+    head.appendChild(button("닫기", closeProposal, "fl-modal-close"));
+    box.appendChild(head);
+    if (rec.reason) box.appendChild(node("p", "fl-proposal-reason", `이유: ${rec.reason}`));
+    if (rec.status === "launched") {
+      const names = (rec.result || {}).sessions || [];
+      box.appendChild(node("p", "wt-notice", `실행됨${names.length ? ` — 세션 ${names.join(", ")}` : ""}`));
+    } else if (rec.status === "declined") {
+      box.appendChild(node("p", "wt-notice", `거절됨${rec.decline_reason ? `: ${rec.decline_reason}` : ""}`));
+    } else if (rec.status === "superseded") {
+      box.appendChild(node("p", "wt-notice", `새 제안 ${rec.superseded_by}으로 교체됐다`));
+    } else if (rec.status !== "pending") {
+      box.appendChild(node("p", "wt-notice", STATUS_LABEL[rec.status] || rec.status));
+    }
+    if (rec.last_error) box.appendChild(node("pre", "wt-error fl-err", `지난 실행 실패: ${rec.last_error}`));
+    if (loadError) box.appendChild(node("p", "wt-error", loadError));
+    else if (!meta) box.appendChild(node("p", "fl-muted", "읽는 중…"));
+    else if (!presetRow(rec.preset)) box.appendChild(node("p", "wt-error", `프리셋 ${rec.preset}이 없다`));
+    else box.appendChild(form.view());
+    const f = focused(modal.back);
+    modal.back.replaceChildren(box);
+    refocus(modal.back, f);
+  }
+
+  /* Open proposal `rid` in the modal. Resolves once it is drawn. */
+  async function openProposal(rid) {
+    closeProposal();
+    const back = node("div", "fl-modal-back");
+    back.onclick = ev => { if (ev.target === back) closeProposal(); };
+    modal = { S: freshState(), back, rec: { id: rid, status: "", preset: "" }, proposal: null, form: null };
+    const mine = modal;
+    (document.body || document.documentElement).appendChild(back);
+    back.replaceChildren(node("div", "fl-modal", "읽는 중…"));
+    const got = await call(`/api/fleet/proposals/${encodeURIComponent(rid)}`);
+    if (modal !== mine) return;
+    if (!meta) await load({ quiet: true });
+    if (modal !== mine) return;
+    if (!got.ok) {
+      back.replaceChildren(node("div", "fl-modal wt-error", got.body.error || `HTTP ${got.status}`));
+      return;
+    }
+    const rec = got.body.proposal;
+    const S = stateFrom(rec);
+    const proposal = { id: rec.id, preset: rec.preset, status: rec.status };
+    Object.assign(mine, { S, rec, proposal });
+    mine.form = launchForm(S, drawModal, {
+      proposal,
+      onSettled: settle,
+      actions: () => proposal.status === "pending"
+        ? [button("거절", () => decline(mine.rec), "fl-decline", S.launching)] : [],
+    });
+    drawModal();
+    if (rec.status === "pending") await mine.form.refresh();
   }
 
   function open(which) {
@@ -967,10 +1133,11 @@ globalThis.FleetPage = (() => {
 
   function stop() {
     sequence++;
-    L.busy = false; E.busy = false;
+    tabForm.stop();
+    E.busy = false;
     if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
     timer = null;
   }
 
-  return { open, stop, _state: () => ({ L, E, tab }), _refresh: refresh };
+  return { open, stop, openProposal, _state: () => ({ L, E, tab, M: modal && modal.S }), _refresh: () => tabForm.refresh() };
 })();

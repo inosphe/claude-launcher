@@ -13159,7 +13159,7 @@ body[data-page="timeline"] #notice-head { display: none; }
 /* relation colour is mixed toward --fl-text, which keeps it readable on */
 /* the derived light page as well (custom properties get no text cap).  */
 /* ------------------------------------------------------------------ */
-#fleet-view {
+#fleet-view, .fl-modal-back {
   --fl-background: #0f1318; --fl-panel-background: #161b22; --fl-raise-background: #1c232d; --fl-border: #2a323d;
   --fl-text: #e3e9f0; --fl-muted: #93a0b0; --fl-line: #3a4553; --fl-accent: #6aa6ff;
   --fl-coordinator: #b48cff; --fl-sub-lead: #58a6ff; --fl-worker: #3fb950; --fl-reviewer: #e3b341;
@@ -13167,31 +13167,46 @@ body[data-page="timeline"] #notice-head { display: none; }
   flex: 1; overflow-y: auto; min-height: 0; padding: 28px clamp(14px, 2.6vw, 40px);
   background: var(--fl-background); color: var(--fl-text); container-type: inline-size;
 }
+/* A proposal's launch form as a modal (fleet-page.js openProposal,
+   claunch-9t953): the backdrop carries the same tokens as #fleet-view. */
+.fl-modal-back {
+  position: fixed; inset: 0; z-index: 9000; flex: none; overflow-y: auto; padding: 4vh 16px;
+  background: rgba(5, 8, 12, .62);
+}
+.fl-modal {
+  max-width: 1280px; margin: 0 auto; padding: 22px clamp(14px, 2.4vw, 32px); border-radius: 14px;
+  border: 1px solid var(--fl-border); background: var(--fl-background); color: var(--fl-text);
+  font-size: 13.5px; line-height: 1.55; box-shadow: 0 18px 60px rgba(0,0,0,.45);
+}
+.fl-modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-bottom: 12px; }
+.fl-modal-head h2 { font-size: 20px; font-weight: 650; margin: 2px 0 4px; }
+.fl-proposal-reason { white-space: pre-wrap; margin: 0 0 14px; padding: 10px 12px; border-radius: 9px;
+  border: 1px solid var(--fl-border); background: var(--fl-panel-background); }
 .fl-shell { max-width: 1520px; margin: 0 auto; font-size: 13.5px; line-height: 1.55; }
 .fl-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 22px; }
 .fl-head h2 { font-size: clamp(22px, 2.4vw, 30px); font-weight: 650; letter-spacing: -.03em; margin: 2px 0 4px; }
 .fl-eyebrow { color: var(--fl-accent); font-size: 11px; font-weight: 650; letter-spacing: .12em; }
 .fl-muted { color: var(--fl-muted); font-size: 12px; }
 .fl-desc { color: var(--fl-muted); white-space: pre-wrap; margin: 8px 0 0; font-size: 12.5px; }
-#fleet-view .wf-btn {
+#fleet-view .wf-btn, .fl-modal-back .wf-btn {
   margin: 0; min-height: 34px; padding: 6px 14px; border-radius: 9px; font-weight: 550;
   border: 1px solid var(--fl-border); background: var(--fl-raise-background); color: var(--fl-text); cursor: pointer;
   transition: background .15s, border-color .15s, transform .08s;
 }
-#fleet-view .wf-btn:hover:not(:disabled) { border-color: var(--fl-accent); }
-#fleet-view .wf-btn:active:not(:disabled) { transform: translateY(1px); }
-#fleet-view .wf-btn:disabled { opacity: .45; cursor: default; }
-#fleet-view .fl-primary { background: var(--fl-accent); border-color: var(--fl-accent); color: #fff; }
-#fleet-view .fl-danger { background: transparent; color: #f0827a; border-color: transparent; }
-#fleet-view :is(input, select, textarea) {
+#fleet-view .wf-btn:hover:not(:disabled), .fl-modal-back .wf-btn:hover:not(:disabled) { border-color: var(--fl-accent); }
+#fleet-view .wf-btn:active:not(:disabled), .fl-modal-back .wf-btn:active:not(:disabled) { transform: translateY(1px); }
+#fleet-view .wf-btn:disabled, .fl-modal-back .wf-btn:disabled { opacity: .45; cursor: default; }
+#fleet-view .fl-primary, .fl-modal-back .fl-primary { background: var(--fl-accent); border-color: var(--fl-accent); color: #fff; }
+#fleet-view .fl-danger, .fl-modal-back .fl-danger { background: transparent; color: #f0827a; border-color: transparent; }
+#fleet-view :is(input, select, textarea), .fl-modal-back :is(input, select, textarea) {
   font: inherit; color: var(--fl-text); background: var(--fl-background); border: 1px solid var(--fl-border);
   border-radius: 8px; padding: 7px 10px; min-width: 0; max-width: 100%; box-sizing: border-box;
   color-scheme: dark;
 }
-#fleet-view :is(input, select, textarea, button):focus-visible { outline: 2px solid var(--fl-accent); outline-offset: 2px; }
+#fleet-view :is(input, select, textarea, button):focus-visible, .fl-modal-back :is(input, select, textarea, button):focus-visible { outline: 2px solid var(--fl-accent); outline-offset: 2px; }
 .fl-seg { display: inline-flex; gap: 2px; padding: 3px; border: 1px solid var(--fl-border); border-radius: 11px; background: var(--fl-panel-background); }
-#fleet-view .fl-seg .wf-btn { border-color: transparent; background: transparent; min-height: 30px; }
-#fleet-view .fl-seg .wf-btn.fl-on { background: var(--fl-raise-background); border-color: var(--fl-border); box-shadow: 0 1px 2px rgba(0,0,0,.25); }
+#fleet-view .fl-seg .wf-btn, .fl-modal-back .fl-seg .wf-btn { border-color: transparent; background: transparent; min-height: 30px; }
+#fleet-view .fl-seg .wf-btn.fl-on, .fl-modal-back .fl-seg .wf-btn.fl-on { background: var(--fl-raise-background); border-color: var(--fl-border); box-shadow: 0 1px 2px rgba(0,0,0,.25); }
 
 .fl-grid { display: grid; grid-template-columns: minmax(340px, 460px) minmax(0, 1fr); gap: 18px; align-items: start; }
 .fl-grid-edit { grid-template-columns: 230px minmax(0, 1fr) minmax(300px, 420px); }
@@ -13216,17 +13231,17 @@ body[data-page="timeline"] #notice-head { display: none; }
 .fl-adv summary { cursor: pointer; color: var(--fl-muted); font-size: 12px; }
 .fl-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .fl-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-#fleet-view .fl-pill { min-height: 24px; padding: 1px 10px; font-size: 11.5px; border-radius: 999px; }
-#fleet-view .fl-pill.fl-on { border-color: var(--fl-accent); color: var(--fl-accent); }
+#fleet-view .fl-pill, .fl-modal-back .fl-pill { min-height: 24px; padding: 1px 10px; font-size: 11.5px; border-radius: 999px; }
+#fleet-view .fl-pill.fl-on, .fl-modal-back .fl-pill.fl-on { border-color: var(--fl-accent); color: var(--fl-accent); }
 
 .fl-presets { display: grid; gap: 8px; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
 .fl-list { display: grid; gap: 8px; align-content: start; }
-#fleet-view .fl-preset {
+#fleet-view .fl-preset, .fl-modal-back .fl-preset {
   display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; height: auto;
   padding: 10px 12px; white-space: normal;
 }
-#fleet-view .fl-preset.fl-on { border-color: var(--fl-accent); box-shadow: inset 3px 0 0 var(--fl-accent); }
-#fleet-view .fl-preset.fl-bad { border-style: dashed; }
+#fleet-view .fl-preset.fl-on, .fl-modal-back .fl-preset.fl-on { border-color: var(--fl-accent); box-shadow: inset 3px 0 0 var(--fl-accent); }
+#fleet-view .fl-preset.fl-bad, .fl-modal-back .fl-preset.fl-bad { border-style: dashed; }
 
 /* The tree reads left to right: a card, then its children stacked in a
    column, each joined to a shared spine by a short tick. */
@@ -13264,7 +13279,7 @@ body[data-page="timeline"] #notice-head { display: none; }
 .fl-issue-lane { color: var(--fl-text); }
 .fl-issue-pending { border-style: dashed; }
 .fl-card-foot { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
-#fleet-view .fl-card-profile { padding: 3px 6px; font-size: 11.5px; }
+#fleet-view .fl-card-profile, .fl-modal-back .fl-card-profile { padding: 3px 6px; font-size: 11.5px; }
 .fl-facts { display: grid; gap: 2px; margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--fl-background); border: 1px solid var(--fl-border); font-size: 12px; overflow-wrap: anywhere; }
 /* What the last launch started (fleet-page.js, startedPanel): a panel of its
    own above the tree, because "what is up now" is a different question from
@@ -13291,7 +13306,7 @@ body[data-page="timeline"] #notice-head { display: none; }
 .fl-started-count { font-weight: 600; }
 .fl-started-table { margin-top: 10px; }
 .fl-link { color: var(--fl-accent); text-decoration: underline; text-underline-offset: 2px; }
-#fleet-view a.wf-btn { display: inline-flex; align-items: center; text-decoration: none; }
+#fleet-view a.wf-btn, .fl-modal-back a.wf-btn { display: inline-flex; align-items: center; text-decoration: none; }
 .fl-plan { margin: 8px 0 0; padding-left: 22px; font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--fl-muted); }
 .fl-yaml { margin: 8px 0 0; padding: 10px; border-radius: 8px; background: var(--fl-background); border: 1px solid var(--fl-border); font-size: 11.5px; max-height: 360px; overflow: auto; white-space: pre; }
 .fl-yaml-edit { width: 100%; font-family: ui-monospace, Consolas, monospace; font-size: 12px; resize: vertical; }
@@ -13301,12 +13316,12 @@ body[data-page="timeline"] #notice-head { display: none; }
 .fl-split { display: grid; grid-template-columns: minmax(170px, 230px) minmax(0, 1fr); gap: 14px; align-items: start; }
 @container (max-width: 760px) { .fl-split { grid-template-columns: minmax(0, 1fr); } }
 .fl-gtree { display: grid; gap: 4px; align-content: start; }
-#fleet-view .fl-gnode {
+#fleet-view .fl-gnode, .fl-modal-back .fl-gnode {
   --k: var(--fl-worker); display: flex; align-items: center; gap: 7px; justify-content: flex-start;
   min-height: 30px; padding: 4px 10px; text-align: left; border-left: 3px solid var(--k);
 }
-#fleet-view .fl-gnode.fl-on { border-color: var(--fl-accent); border-left-color: var(--k); background: var(--fl-background); }
-#fleet-view .fl-gnode .fl-muted { margin-left: auto; font-size: 10.5px; }
+#fleet-view .fl-gnode.fl-on, .fl-modal-back .fl-gnode.fl-on { border-color: var(--fl-accent); border-left-color: var(--k); background: var(--fl-background); }
+#fleet-view .fl-gnode .fl-muted, .fl-modal-back .fl-gnode .fl-muted { margin-left: auto; font-size: 10.5px; }
 .fl-group-form { display: grid; gap: 10px; padding: 12px; border-radius: 11px; border: 1px solid var(--fl-border); background: var(--fl-background); }
 .fl-params { display: grid; gap: 8px; }
 .fl-params .fl-field { flex: 1 1 80px; }

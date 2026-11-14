@@ -125,11 +125,15 @@ root:                     # 그룹 노드
 | `POST /api/fleet/check` | 편집기의 실시간 검증. 읽을 수 없는 텍스트만 400 |
 | `POST /api/fleet/expand` | `{preset|yaml|doc, launch}` → work spec, 멤버, plan, 보드 |
 | `POST /api/fleet/launch` | 같은 입력으로 import. 에이전트 호출자는 기본값에서 403(`permissions.fleet.launch`). 중간 정지는 409 + `log`, `resumable` |
+| `POST /api/fleet/proposals` | 에이전트의 실행 제안 `{session, preset, launch, reason}`. launch 와 같은 검사를 거친다(7절) |
+| `GET /api/fleet/proposals[/{id}]` | 제안 목록(`?status=pending`)·한 건 |
+| `POST /api/fleet/proposals/{id}/decline` | 사람의 거절 `{reason}`. 에이전트 호출자는 403 |
+| `POST /api/fleet/proposals/{id}/withdraw` | 제안한 세션의 철회 `{session}` |
 
 launch 는 사람의 동작이다. 자식은 데몬 안에서 `api.spawn_child_as_person` 으로 만들어지고,
 `spawn.check(person_fields=True)` 로 사람이 고른 profile·model·effort 가 `spawn.allow_profile`
 설정과 무관하게 적용된다. 그 밖의 spawn 정책(args, 깊이 한도 등)은 그대로다. 에이전트가
-fleet 을 원하면 work spec 을 써서 사용자에게 import 를 요청한다.
+fleet 을 원하면 work spec 을 써서 사용자에게 import 를 요청하거나, 7절의 실행 제안을 낸다.
 
 ## 6. launch 권한 — `permissions` 표
 
@@ -158,3 +162,34 @@ permissions:
 차단(토큰 분리·호출자 인증)은 이 범위 밖이며 별도 이슈로 다룬다(claunch-e6iew 「범위
 (포함·제외)」). 이 문서는 그 문제를 푼다고 주장하지 않는다. `docs/work-spec.md` 6절에
 같은 구분과 표 전체가 있다.
+
+## 7. 에이전트의 실행 제안 (claunch-9t953)
+
+에이전트는 fleet 을 직접 띄우지 못한다(6절). 대신 MCP 도구 `fleet_propose` 로 **실행 제안**을
+낸다. 제안은 프리셋 이름, 실행 탭이 보내는 것과 같은 `launch` 값(task·workspace·project·mesh·
+name·prefix·params·profiles·models·default_profile), 이유(`reason`)로 이루어진다.
+
+- 입력 정의는 `fleet.launch_inputs(doc)` 한 곳이다. `GET /api/fleet/presets` 의 각 프리셋 행이
+  `inputs` 로 싣고, `fleet.check_launch(doc, launch)` 가 제안·실행 양쪽의 값을 같은 규칙으로
+  검사한다. 잘못된 값은 필드 이름과 함께 400 으로 돌아가고 제안은 만들어지지 않는다.
+- 제안은 데몬의 `fleet-proposals.json`(`daemon/fleet_proposals.py`)에 저장된다. **시한이 없고
+  자동 실행이 없다.** 그 모듈에는 타이머가 없으며, 사람이 실행하거나 거절하기 전까지, 또는
+  제안한 세션이 철회하거나 새 제안으로 교체하기 전까지 `pending` 으로 남는다. 데몬 재기동 뒤에도
+  같다(`tests/test_fleet_proposals.py`).
+- 사용자에게는 두 곳에 같은 id 로 보인다: 알림 카드(알림 종류 `fleet`)와, 제안한 세션의 스레드
+  메시지. 둘 다 **열기**(실행 폼을 제안 값으로 채운 모달)와 **거절**을 제공한다. 상태는 데몬
+  저장소 한 곳에만 있고 스레드 메시지의 `data.status` 는 그 사본이다. 한쪽에서 처리하면 카드는
+  다음 갱신에서 사라지고 스레드 메시지의 버튼은 닫히며 결과 줄이 붙는다. 이미 처리된 제안에
+  다시 실행·거절을 보내면 409 이고 아무것도 바뀌지 않는다.
+- 모달은 실행 탭과 같은 폼 렌더러(`fleet-page.js` 의 `launchForm`)를 별도 상태로 쓴다. 프리셋은
+  제안의 것으로 고정되고, 사람이 값을 고친 뒤 **Fleet 시작**을 누르면 `POST /api/fleet/launch` 에
+  `proposal: <id>` 가 실려 간다. 실행은 사람의 동작이므로 6절의 403 은 그대로다.
+- 상태 전이: `pending → launching → launched`, `pending → declined | withdrawn | superseded`.
+  `launching` 은 실행 중 두 번째 실행을 막는 상태이며, 실행이 세션을 하나도 만들지 못하고 멈추면
+  `pending` 으로 돌아가고(`last_error`), 데몬이 그 사이 내려가면 다시 읽을 때 `pending` 이 된다.
+- 같은 세션이 같은 프리셋으로 다시 제안하면 대기 중인 이전 제안은 `superseded`(`superseded_by`)가
+  되고, 새 제안은 같은 스레드에 이어진다. 이전 id 로 실행하면 409 와 함께 새 id 가 돌아온다.
+- 결과는 제안한 세션의 터미널에 `[claunch fleet-proposal <id>]` 블록으로 입력된다: 실행됐으면
+  만든 세션 이름과 메시, 사람이 값을 고쳤는지 여부를, 거절됐으면 이유를 싣는다.
+- `fleet_proposal_withdraw` 는 제안한 세션이 자기 대기 중 제안을 거둔다. 한 세션의 대기 중 제안은
+  최대 5건이다.

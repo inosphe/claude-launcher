@@ -43,6 +43,10 @@ const RECORDS = {
     status: 'pending', requested_at: asked() }),
   kill: () => ({ id: 'k1', session: 'op1', target: 'old1', reason: 'its work is reported',
     status: 'pending', requested_at: asked() }),
+  // An agent's fleet launch proposal (claunch-9t953): no deadline.
+  fleet: () => ({ id: 'fp-1', session: 'op1', preset: 'alpha', status: 'pending',
+    reason: 'the review queue is backed up', launch: { task: 'Fix the login bug' },
+    proposed_at: asked() }),
   meshjoin: () => ({ id: 'j1', mesh: 'other', handle: 'w9', machine: 'box2', session: 's9',
     role: 'worker', requested_at: asked() }),
   // The run gate is not an endpoint: its records are handed to applyRunGate by
@@ -72,12 +76,14 @@ const FETCHED_BY = {
   spawn: '/api/spawn-requests',
   resume: '/api/resume-requests',
   kill: '/api/kill-requests',
+  fleet: '/api/fleet/proposals',
   meshjoin: '/api/mesh-join-requests',
   nudge: '/api/flow-nudges',
   workspace: '/api/workspace-requests',
 };
 const payloadFor = (kind) => (kind === 'restart'
   ? { request: RECORDS.restart() }
+  : kind === 'fleet' ? { proposals: [RECORDS.fleet()] }
   : { requests: [RECORDS[kind]()] });
 
 // The sentence that proves the card on screen is the kind under test.
@@ -88,6 +94,7 @@ const SAYS = {
   spawn: 'no running session does it',
   resume: 'session resume requested',
   kill: 'session kill requested',
+  fleet: 'fleet launch proposed: alpha',
   meshjoin: 'asks to join mesh other',
   ask: 'waits on your pick: next step',
   nudge: 'needs you: decide the gate',
@@ -131,7 +138,7 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
       active = null;
       await page.evaluate(async () => {
         for (const refresh of [refreshRestartGate, refreshGotoGate, refreshReposyncGate,
-          refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshMeshJoinGate,
+          refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshFleetGate, refreshMeshJoinGate,
           refreshNudgeGate, refreshWorkspaceGate]) await refresh();
         applyRunGate([], []);
       });
@@ -156,7 +163,7 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
         if (kind === 'ask') return applyRunGate([record], []);
         const refresh = { restart: refreshRestartGate, goto: refreshGotoGate,
           reposync: refreshReposyncGate, spawn: refreshSpawnGate, resume: refreshResumeGate,
-          kill: refreshKillGate, meshjoin: refreshMeshJoinGate, nudge: refreshNudgeGate,
+          kill: refreshKillGate, fleet: refreshFleetGate, meshjoin: refreshMeshJoinGate, nudge: refreshNudgeGate,
           workspace: refreshWorkspaceGate };
         await refresh[kind]();
       }, { kind, record: RECORDS[kind]() });
