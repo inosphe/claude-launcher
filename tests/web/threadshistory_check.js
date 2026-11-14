@@ -600,6 +600,25 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     assert.ok(view.textContent.includes('(guest)'), 'the name is still shown');
   }
 
+  // A parent's gate card names the waiting child on its chip, the same as the
+  // threads pane's (claunch-sfyz8).
+  {
+    const card = Object.assign(thread('th-cg', 's1', 'open', []), {
+      messages: [{seq: 1, thread: 'th-cg', author: 'agent', kind: 'ask',
+                  body: '**kid** · **pickme** — which?', at: '2026-10-14T10:00:00+00:00',
+                  data: {type: 'choice', choices: ['a', 'b'], answer: {},
+                         gate: {kind: 'choice', scope: 'kid@d', child: 'kid',
+                                instance: 'pickme', label: 'pickme', state: 'open'}}}],
+    });
+    stamp = 'S8';
+    reply = () => ({threads: [card], total: 1, page: 1, per_page: 20, pages: 1, sessions});
+    page.open('feed');
+    await settle();
+    const chip = view.byClass('thh-ask-gate')[0];
+    assert.ok(chip && chip.textContent.includes('kid'),
+              "a child's gate names the waiting child on the history chip");
+  }
+
   // An unknown mode falls back to tree.
   page.open('nope');
   assert.strictEqual(page.state.view, 'tree');
