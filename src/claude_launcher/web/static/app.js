@@ -32711,7 +32711,29 @@ function parseHash(h) {
   return { page: "home" };   // an unknown link is a wrong turn, not an error
 }
 
+/* Whether the address already has its page. `boot()` routes once at its
+   tail, and on a fleet this size the reads before that take seconds — a
+   reader who walks to another page in that window is routed before the tail
+   runs, and the tail then routed the same address again: that second open()
+   threw away what the page had read and sent the same requests twice
+   (claunch-u2xut). The tail reads this to know the address already has its
+   page.
+
+   It is set HERE, at the top of every routing pass, and not by the hashchange
+   listener that used to be the only writer: `go()` calls route() directly for
+   an address the URL already has, and the layout listener does the same when
+   a wide window turns the detail back into a rail. A flag the caller sets
+   covers only the callers someone remembered (claunch-u2xut.1).
+
+   It is set on every pass, not only the ones that land before `booted`: boot
+   sets `booted` at the top of its tail and only then awaits the new-form
+   draft, so a pass in that gap is still one the tail would route a second
+   time. Once the tail has run, the flag is never read again — the tail reads
+   it before its own call to route(), which sets it. */
+let routedWhileBooting = false;
+
 function route() {
+  routedWhileBooting = true;
   const r = parseHash(location.hash);
   r.detail = hashDetail(location.hash);
   // Guarded: reduced harnesses slice route() without the project state.
@@ -32886,22 +32908,10 @@ function route() {
   else if (r.detail !== sessName) repointDetail(r.detail);
   syncLayout();
 }
-/* Whether an address got its page from a hashchange that landed while the
-   first boot() was still reading. `boot()` routes once at its tail, and on a
-   fleet this size the reads before that take seconds — a reader who walks to
-   another page in that window is routed by the event below, and the tail then
-   routed the same address again: that second open() threw away what the page
-   had read and sent the same requests twice (claunch-u2xut). The tail reads
-   this to know the address already has its page. It is set on every change,
-   not only the ones that land before `booted`: boot sets `booted` at the top
-   of its tail and only then awaits the new-form draft, so a change in that
-   gap is still one the tail would route a second time (claunch-u2xut). Once
-   the tail has run the flag is never read again. */
-let routedWhileBooting = false;
-window.addEventListener("hashchange", () => {
-  routedWhileBooting = true;
-  route();
-});
+/* A hashchange is one of the ways an address gets routed; route() itself
+   records that the pass happened (see `routedWhileBooting`), so this listener
+   adds nothing of its own — it exists to hear the event. */
+window.addEventListener("hashchange", () => route());
 
 /* Navigate, even when the URL already says where we are: assigning the hash
    the browser already has is discarded as a no-op, and the callers here mean
@@ -75338,11 +75348,13 @@ async function boot() {
     // Before the route, so a #/new reload opens on the answers the operator
     // last gave rather than on the defaults (claunch-9em4k).
     await Promise.resolve(restoreNewFormDraft()).catch(() => {});
-    // Skipped when a hashchange already routed this address while boot was
-    // reading: that call opened the page, and opening it again would throw
-    // away what the page read and ask for the same thing twice (claunch-u2xut).
-    // With no such change the page has never been routed, and this is the one
-    // that draws it.
+    // Skipped when an earlier routing pass already opened this address while
+    // boot was reading — a hashchange, a `go()` to the address the URL already
+    // has, a resize turning the detail back into a rail: any of them opened
+    // the page, and opening it again would throw away what the page read and
+    // ask for the same thing twice (claunch-u2xut, claunch-u2xut.1). With no
+    // such pass the page has never been routed, and this is the one that
+    // draws it.
     if (!routedWhileBooting) route();
     // The rail to the attached session's card, as ⇱ card would. Guarded:
     // reduced harnesses slice boot() alone.

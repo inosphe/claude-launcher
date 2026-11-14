@@ -18,6 +18,12 @@
         tail routes gets one read too. boot sets `booted` at the top of its
         tail and only then awaits the new-form draft's lender list, so that
         gap is still one the tail would route a second time (claunch-u2xut).
+     4. a page opened in that same gap by a pass NO event carries — `go()` to
+        the address the URL already has, or the layout listener that routes
+        when a wide window turns the detail back into a rail — also gets one
+        read. A flag the hashchange listener sets by itself leaves this path
+        open, and the tail then drew the page a second time
+        (claunch-u2xut.1).
 
    The fixture holds /api/daemon, which is the answer boot() waits on, so the
    page is inside its boot window until the test releases it. It can also hold
@@ -237,6 +243,36 @@ const server = http.createServer((req, res) => {
     assert.equal(await page.evaluate(() => document.getElementById("sysperf-view")
                  .classList.contains("hidden")), false,
                  "the page the reader walked to during the gap is still on screen");
+
+    // 4. A pass that no event carries, inside the same gap. `go()` routes
+    //    directly when the URL already says where it is going, and the layout
+    //    listener routes directly when a wide window turns the detail back
+    //    into a rail. The address is put there with replaceState, which fires
+    //    no hashchange, so the only thing that can open this page is a direct
+    //    route() — and the tail must still stand down afterwards.
+    await load("", { daemon: false, holdBorrows: true, draft: { cwd: "/work" } });
+    await until(() => borrowWaiters.length >= 1, "the draft restore's lender read (direct pass)");
+    assert.equal(await page.evaluate(() => booted), true,
+                 "the page is past booted, inside the tail gap");
+    const directEvents = await page.evaluate(() => {
+      window.__hashchanges = 0;
+      window.addEventListener("hashchange", () => { window.__hashchanges++; });
+      history.replaceState(null, "", "#/sysperf");
+      go("#/sysperf");   // the URL already says this, so go() routes directly
+      return window.__hashchanges;
+    });
+    assert.equal(directEvents, 0, "the direct pass carried no hashchange");
+    await page.waitForSelector("#sysperf-view svg.sysperf-chart", { timeout: 15000 });
+    assert.equal(historyReads(), 1, "the direct pass opened the page once");
+    assert.equal(await page.evaluate(() => window.__hashchanges), 0,
+                 "and no hashchange arrived late to account for it");
+    releaseBorrows();
+    await page.waitForTimeout(500);
+    assert.equal(historyReads(), 1,
+                 `boot's tail did not open it again after the direct pass (${JSON.stringify(reads)})`);
+    assert.equal(await page.evaluate(() => document.getElementById("sysperf-view")
+                 .classList.contains("hidden")), false,
+                 "the page the direct pass opened is still the one on screen");
 
     assert.deepEqual(errors, [], "no page errors");
     console.log("bootroute_browser: ok");
