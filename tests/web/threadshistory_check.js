@@ -529,6 +529,87 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.strictEqual(composer().dataset.thread, 'th-4');
   assert.strictEqual(textArea().placeholder, 's1에게 보내기');
 
+  // ---- answering one message (claunch-vkkmp.1.1) ----
+  // The bubble's 답장 names the message the next post answers; the post carries
+  // it as `reply_to` the same way the session's threads pane does.
+  {
+    const talk = { thread: { ...index.threads.find(t => t.id === 'th-1') }, more: false,
+      messages: [
+        { id: 'm-aaaa1111', seq: 1, thread: 'th-1', author: 'user', body: 'first question',
+          at: '2026-10-15T10:00:00+00:00' },
+        { id: 'm-bbbb2222', seq: 2, thread: 'th-1', author: 'agent', body: 'first answer',
+          at: '2026-10-15T10:01:00+00:00' },
+        // A message without an id cannot be named, so it carries no button.
+        { seq: 3, thread: 'th-1', author: 'agent', body: 'unnamed',
+          at: '2026-10-15T10:02:00+00:00' },
+      ] };
+    const rposts = [];
+    ctx.api = async (url, opts = {}) => {
+      calls.push(url);
+      if (opts.method === 'POST') {
+        rposts.push({ url, body: JSON.parse(opts.body) });
+        const r = postReply();
+        return { ok: r.status < 400, status: r.status, json: async () => r.data };
+      }
+      const m = url.match(/^\/api\/threads\/(th-[^?]+)$/);
+      const data = url.startsWith('/api/threads/index') ? indexFor(url)
+        : m && m[1] === 'th-1' ? talk
+          : m ? conversation(m[1]) : { error: 'unexpected ' + url };
+      return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
+    };
+    postReply = () => ({ status: 200, data: { delivered: true } });
+    page.open('tree', 'th-1');
+    await settle();
+    const buttons = () => view.byClass('th-act-reply');
+    assert.strictEqual(buttons().length, 2, 'each named message carries 답장');
+    assert.ok(buttons()[0].className.split(' ').includes('th-act'),
+              "the pane's own button class draws it");
+    buttons()[1].listeners.click();
+    let chip = composer().byClass('th-reply-chip');
+    assert.strictEqual(chip.length, 1, 'picking 답장 puts the chip on the composer');
+    assert.strictEqual(chip[0].byClass('th-reply-id')[0].textContent, 'm-bbbb2222');
+    assert.ok(chip[0].byClass('th-reply-to')[0].textContent.includes('s1에게 답장'));
+    assert.strictEqual(page.state.refocus, '', 'the redraw took the refocus request');
+    // × drops the target: the next post answers nobody.
+    chip[0].byClass('th-reply-cancel')[0].listeners.click();
+    assert.strictEqual(composer().byClass('th-reply-chip').length, 0, '× cancels the reply');
+    // Picked again, the post names it and the chip goes once it is in.
+    buttons()[0].listeners.click();
+    assert.strictEqual(composer().byClass('th-reply-id')[0].textContent, 'm-aaaa1111');
+    textArea().value = 'my answer';
+    textArea().listeners.input();
+    rposts.length = 0;
+    sendBtn().listeners.click();
+    await settle();
+    assert.deepStrictEqual(rposts, [{ url: '/api/threads/th-1/messages',
+      body: { text: 'my answer', reply_to: 'm-aaaa1111' } }],
+      'the post names the message it answers');
+    assert.strictEqual(composer().byClass('th-reply-chip').length, 0,
+                       'the chip goes with the answer');
+    // A failed post keeps the target, so the retry still answers that message.
+    buttons()[1].listeners.click();
+    textArea().value = 'again';
+    textArea().listeners.input();
+    postReply = () => ({ status: 500, data: { error: 'nope' } });
+    rposts.length = 0;
+    sendBtn().listeners.click();
+    await settle();
+    assert.deepStrictEqual(rposts.map(p => p.body.reply_to), ['m-bbbb2222']);
+    assert.strictEqual(composer().byClass('th-reply-id')[0].textContent, 'm-bbbb2222',
+                       'a failed answer keeps its target for the retry');
+    assert.strictEqual(textArea().value, 'again');
+    postReply = () => ({ status: 200, data: { delivered: true } });
+    // The feed stays read-only: its cards carry no 답장.
+    page.open('feed');
+    await settle();
+    assert.strictEqual(view.byClass('th-act-reply').length, 0,
+                       'the feed has no composer, so no 답장 button');
+    // Back to the list, so the poll section below starts from the same place
+    // it always has (a listed view, not the feed).
+    page.open('tree', 'th-1');
+    await settle();
+  }
+
   // ---- auto refresh (claunch-8vofx) ----
   // The poll sends the last answer's stamp back; unchanged is a no-op, a
   // change redraws, and the conversation is read again only when its row moved.

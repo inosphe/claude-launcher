@@ -50,6 +50,10 @@
     // The composer, per thread: typed text, images waiting to be sent
     // ([{file, src}]), posts still out, and what the last post said.
     drafts: new Map(), attached: new Map(), sending: new Set(), notice: null, refocus: "",
+    // The message each thread's next post answers (claunch-vkkmp.1.1), per
+    // thread: {id, who, excerpt}. Picking 답장 on a bubble puts it here; the
+    // post carries its id as `reply_to` and the composer shows it as a chip.
+    replying: new Map(),
     // The message just sent, per thread, until a read shows it come back
     // (claunch-gosgd): the composer empties on the answer and the
     // conversation is read again after it, so without this the sent text is
@@ -373,6 +377,7 @@
     const tid = t.id;
     const text = (state.drafts.get(tid) || "").trim();
     const pics = state.attached.get(tid) || [];
+    const target = state.replying.get(tid) || null;
     if (state.sending.has(tid) || (!text && !pics.length)) return;
     state.sending.add(tid);
     state.notice = null;
@@ -382,6 +387,9 @@
       const ids = [];
       for (const a of pics) ids.push(await stage(a.file));
       if (ids.length) body.images = ids;
+      // The quoted message rides the same post the pane makes: `reply_to` is
+      // the message's id, and who receives it is the daemon's call.
+      if (target) body.reply_to = target.id;
       const resp = await globalThis.api(`/api/threads/${encodeURIComponent(tid)}/messages`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
       });
@@ -397,6 +405,7 @@
       keepSent(tid, entry);
       state.drafts.delete(tid);
       dropAttached(tid);
+      if (target) state.replying.delete(tid);   // the answer is in the thread now
       const said = pane().deliveryNotice ? pane().deliveryNotice(res, t.session) : "";
       state.notice = said ? { tid, text: said } : null;
     } catch (error) {
@@ -558,7 +567,41 @@
     return box;
   }
 
-  function message(m, thread, tags) {
+  /* Answer one message (claunch-vkkmp.1.1): the pane's own button and chip
+     (`.th-reply-actions`, `.th-reply-*`), so the two screens reply the same
+     way and in the same words. What it sets is only which message the next
+     post names -- the routing that follows a reply (its mentions, or else the
+     quoted message's author) is the daemon's (`daemon/threads_api.py`), and
+     this page does not decide it again. */
+  function replyButton(m, thread) {
+    const b = node("button", "th-act th-act-reply", "답장");
+    b.type = "button";
+    b.title = "이 메시지에 답장합니다 — 보내는 메시지가 이 메시지를 인용하고, 멘션이 없으면 이 메시지 작성자에게 전달됩니다.";
+    b.addEventListener("click", () => {
+      state.replying.set(m.thread, { id: m.id, who: whoOf(m, thread), excerpt: excerptOf(m) });
+      state.refocus = m.thread;   // the chip sits on the composer: put the caret there
+      render();
+    });
+    return b;
+  }
+
+  /* The answer chip over the composer, as the pane draws it. */
+  function replyChip(tid) {
+    const target = state.replying.get(tid);
+    if (!target) return null;
+    const chip = node("div", "th-reply-chip");
+    chip.append(node("span", "th-reply-to", `${target.who || target.id}에게 답장`),
+                node("span", "th-reply-id", target.id));
+    if (target.excerpt) chip.append(node("span", "th-reply-excerpt", target.excerpt));
+    const drop = node("button", "th-reply-cancel", "×");
+    drop.type = "button";
+    drop.title = "답장 취소";
+    drop.addEventListener("click", () => { state.replying.delete(tid); render(); });
+    chip.append(drop);
+    return chip;
+  }
+
+  function message(m, thread, tags, replyable = false) {
     const msg = node("div", `thh-msg thh-${m.author}`);
     msg.dataset.seq = m.seq;
     if (m.id) msg.dataset.mid = m.id;
@@ -602,6 +645,13 @@
     }
     const pics = images(m);
     if (pics) msg.append(pics);
+    // Only the thread shown has a composer to answer from; the feed stays
+    // read-only, as it was (claunch-zny1o).
+    if (replyable && m.id) {
+      const acts = node("div", "th-reply-actions");
+      acts.append(replyButton(m, thread));
+      msg.append(acts);
+    }
     return msg;
   }
 
@@ -780,7 +830,8 @@
     go.addEventListener("click", () => send(t));
     const foot = node("div", "th-compose-foot");
     foot.append(pick, input, node("span", "th-hint", "Enter 전송 · Shift+Enter 줄바꿈 · markdown 지원 · 이미지 붙여넣기"), go);
-    box.append(strip, text, foot);
+    const chip = replyChip(tid);
+    box.append(strip, ...(chip ? [chip] : []), text, foot);
     return box;
   }
 
@@ -810,7 +861,7 @@
     const sent = state.sent.get(t.id) || null;
     if (!d.messages.length && !sent) msgs.append(node("p", "wf-note", "no messages yet"));
     const tags = guestTags(t);
-    for (const m of d.messages) msgs.append(message(m, t, tags));
+    for (const m of d.messages) msgs.append(message(m, t, tags, true));
     if (sent) msgs.append(sentMessage(sent));
     box.append(msgs);
     if (d.more) {
