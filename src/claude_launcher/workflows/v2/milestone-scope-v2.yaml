@@ -1,0 +1,112 @@
+cflow: 2
+name: milestone-scope-v2
+kind: procedure
+description: >-
+  마일스톤 범위 하나의 런 — milestone-worker-v2 의 scope 작업이 범위마다 동적
+  호출(flow_call)로 새로 연다. 통합 브랜치 끝으로 작업 기준을 옮기고, gds6 명령으로
+  설계를 시작·대기해 패킷을 받고, 구현·시험해 결과 SHA 를 돌려준다. 결정 질문에
+  답하는 단계는 없다.
+
+# 범위마다 새 런인 이유 (claunch-workspec-ready-dispatcher-uegb4.2)
+# 입력은 범위 일감, 패킷, 연결 정보뿐이다. 앞 범위의 런 데이터·대화에 기대지 않도록
+# 범위마다 이 정의를 새로 부른다 — 호출은 <scope>~c<n> 중첩 런이고 그 런이 끝나면
+# 값이 워커의 scope 작업으로 돌아간다(docs/cflow-v2.md 2.12).
+#
+# gds6 명령(gds6-worker, planner.command)의 명령은 scan·design·wait·status·packet
+# 이다. 답변(answer·approve·reject·skip·next) 명령은 없다. 종료 코드: 0 ok,
+# 1 거절, 2 연결 불가, 3 결정 대기(설계 진행 화면 주소를 출력), 4 마일스톤 밖,
+# 5 시간 초과, 64 사용법.
+
+params:
+  issue: {type: str, required: true, description: 범위 일감 id (마일스톤 에픽의 직접 자식)}
+  spec: {type: str, required: true, description: 마일스톤 명세 이름}
+  branch: {type: str, required: true, description: 통합 브랜치}
+  head: {type: str, default: "", description: 배정 때 스케줄러가 알린 통합 HEAD}
+
+returns:
+  ok: {issue: str, worker_sha: str, base_sha: str, design: str, partial: bool,
+       seconds: int, context: str, subtasks: int, summary: str}
+  blocked: {issue: str, predecessor: str, summary: str}
+
+data:
+  scope_report: {}
+
+nodes:
+  rebase:
+    title: 통합 브랜치 끝으로 작업 기준 이동
+    prompt: |
+      범위 ${params.issue}(명세 ${params.spec})를 시작한다. 이 런의 입력은 범위 일감,
+      gds6 패킷, 에픽의 연결 정보(planner)뿐이다 — 앞 범위의 대화·결정에 기대지
+      않는다. `claunch beads show ${params.issue} --json` 으로 범위를 읽고,
+      `claunch milestone epic --spec ${params.spec} --json` 으로 planner 를 읽는다.
+      작업 브랜치를 통합 브랜치 ${params.branch} 의 끝(지금 `git fetch` 뒤의 그
+      브랜치 HEAD, 스케줄러가 알린 값 「${params.head}」와 다르면 최신 쪽)에서 새로
+      만든다(`git switch -C <작업 브랜치> <그 SHA>`). 이 SHA 가 설계 기준이다.
+      시작 시각을 적어 둔다(소요 시간 기록).
+    done_when: 작업 브랜치가 통합 브랜치 끝에 있고 그 SHA 를 알고 있다.
+    returns:
+      ok: {base_sha: str, started: str}
+    effects: [fs.write]
+
+  design:
+    title: gds6 설계 시작·대기와 패킷 수신
+    prompt: |
+      planner 의 command 로 설계를 시작하고 기다린다:
+      `<command> design --frame <범위의 frame> --branch <작업 브랜치> --root <작업 디렉터리>`
+      → `<command> wait --run <run id>`.
+      · 3(결정 대기): 출력의 설계 진행 화면 주소를 스케줄러(이 세션의 부모)에게
+        메시로 보낸다(범위 id, 주소). 답하지 않는다 — 이 명령에는 답변 기능이 없고,
+        답은 사람이 그 화면에서 한다. 사람이 답할 때까지 `wait` 를 다시 부른다.
+      · 2(연결 불가): 스케줄러에게 「gds6 연결 불가」로 보낸다(범위 실패로 세지
+        않는다). 연결이 돌아오면 다시 기다린다.
+      · 4(마일스톤 밖)·1(거절): fail 로 보고한다.
+      0 이 나오면 `<command> packet --run <run id>` 로 패킷을 받는다. 범위 일감에
+      코멘트 하나를 남긴다: `DESIGN <run id> @ <설계 기준 SHA>`.
+    done_when: 패킷을 받았고 범위 일감에 설계 id·기준 커밋 코멘트가 하나 있다.
+    returns:
+      ok: {design: str}
+      fail: {reason: str}
+    effects: [fs.write, board.write, mesh.send]
+
+  build:
+    title: 구현·시험
+    prompt: |
+      패킷대로 범위를 구현하고 시험한다. 범위 밖 일은 하지 않는다.
+      · 범위 밖 전제를 발견하면(이 범위가 기대는 것이 아직 없다) 선행 이슈를
+        만든다: `claunch beads create "<제목>" --type task --parent <에픽>` 로 만들고
+        `claunch beads dep add ${params.issue} <새 id> -t blocks` 로 이 범위를 막는다.
+        스케줄러에게 범위 id 와 선행 이슈 id 를 보내고 blocked 로 보고한다.
+      · 끝나면 커밋하고 자기 판정(시험)을 통과시킨다. 일부만 끝났으면 partial 을
+        true 로 둔다 — 스케줄러는 그 결과를 닫지 않는다.
+      보고: 결과 SHA(`git rev-parse HEAD`), 설계 기준 SHA, 설계 id, partial,
+      범위당 소요 시간(초), 컨텍스트 사용량(상태줄의 값), 세부 일감 수.
+    done_when: 결과 SHA 가 커밋으로 있고 자기 시험이 통과했다(또는 선행 이슈가 보드에 있다).
+    returns:
+      ok: {worker_sha: str, partial: bool, seconds: int, context: str, subtasks: int,
+           summary: str}
+      blocked: {predecessor: str, summary: str}
+    effects: [fs.write, git.commit, board.write, mesh.send]
+
+body:
+  - rebase
+  - design
+  - id: build-step
+    seq: [build]
+    on:
+      blocked:
+        return: blocked
+        value:
+          issue: "$params.issue"
+          predecessor: "$result.build.value.predecessor"
+          summary: "$result.build.value.summary"
+  - return: ok
+    value:
+      issue: "$params.issue"
+      worker_sha: "$result.build.value.worker_sha"
+      base_sha: "$result.rebase.value.base_sha"
+      design: "$result.design.value.design"
+      partial: "$result.build.value.partial"
+      seconds: "$result.build.value.seconds"
+      context: "$result.build.value.context"
+      subtasks: "$result.build.value.subtasks"
+      summary: "$result.build.value.summary"

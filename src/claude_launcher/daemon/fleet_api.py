@@ -276,7 +276,10 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         except workspec.SpecError as exc:
             return fail(400, str(exc))
         except Exception as exc:  # stopped mid-way: what ran is kept
-            return fail(409, str(exc), log=getattr(exc, "log", []), resumable=True,
+            # A refusal by the rerun checks wrote nothing and refuses again
+            # for the same spec: not resumable (as on the Spec page).
+            return fail(409, str(exc), log=getattr(exc, "log", []),
+                        resumable=not isinstance(exc, workspec_import.SpecRefused),
                         yaml=out["yaml"], name=out["name"], prefix=out["prefix"])
         return web.json_response({"ok": True, "log": log, "yaml": out["yaml"],
                                   "name": out["name"], "prefix": out["prefix"],

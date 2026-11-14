@@ -24,6 +24,11 @@ coord (coordinator, improv-coordinator-v2)            ← 루트 epic: 오프닝
 
 리드 수(`leads`, 기본 2, 1–6)와 리드당 워커 수(`workers`, 기본 2, 0–6)는 실행 시 고른다.
 
+## 1a. 내장 프리셋 `milestone`
+
+import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 + 워커 n(`workers`, 기본 1, 1–6)이다.
+오프닝 태스크 첫 줄이 명세 이름이고, 루트는 이슈를 만들지 않는다. 동작은 `docs/milestone.md`.
+
 ## 2. 실행 탭의 입력
 
 | 입력 | 의미 |
@@ -50,7 +55,7 @@ coord (coordinator, improv-coordinator-v2)            ← 루트 epic: 오프닝
 
 | 멤버 | 보드 |
 |---|---|
-| 루트 | epic 하나(`root`). 제목은 오프닝 태스크 첫 줄, 목표는 태스크 전체. 루트가 assignee |
+| 루트 | epic 하나(`root`). 제목은 오프닝 태스크 첫 줄, 목표는 태스크 전체. 루트가 assignee. 루트에 `issue: none` 이면 만들지 않는다(`milestone` 프리셋) |
 | `issue: lane` 그룹(내장의 리드) | 인스턴스마다 epic `lane-<id>` 를 부모 이슈 아래 만들고 assignee 로 둔다 |
 | `issue: pending` 그룹(내장의 워커) | 이슈 없이 시작한다(`beads: "existing-pending"`). 부모가 자기 이슈 아래 일감 이슈를 만들어 id 를 알려 주면 `flow_input` 으로 시작 입력을 채운다 |
 | `issue: none` | 이슈 없이 시작하고 보드를 뒤지지 않는다(`beads: false`) |
@@ -75,14 +80,16 @@ root:                     # 그룹 노드
   handle: "<템플릿>"      # {n} 인스턴스 번호, {parent} 부모 핸들, {id} 그룹 id
   workflow: <이름>
   inputs: {relation: independent | stacked, ...}   # v2 시작 입력
-  issue: lane | pending | none          # 루트는 항상 epic 을 가진다
+  issue: lane | pending | none          # 루트는 lane(기본, epic) | none(이슈 없음)
+  task_input: <입력 이름>               # 루트만. 오프닝 태스크 첫 줄을 루트 런의 시작 입력으로
   profile / tier / model: <값>
   task: <오프닝에 덧붙일 문장>
   children: [<그룹 노드>...]
 ```
 
 검증 규칙: 루트는 reviewer 가 될 수 없다. 자식을 가지는 것은 루트, sub-lead, coordinator 다.
-깊이는 `spawn.max_depth`(3) 이하다. `lane` 은 부모가 이슈를 가질 때만 쓸 수 있다. 인스턴스
+깊이는 `spawn.max_depth`(3) 이하다. `lane` 은 부모가 이슈를 가질 때만 쓸 수 있다(`issue: none`
+인 루트의 자식은 `lane` 을 쓸 수 없다). `task_input` 은 루트에만 둔다. 인스턴스
 핸들이 겹치면 거절한다. 기본 개수로 전개한 멤버가 40개를 넘으면 거절한다.
 
 ## 5. 저장 위치와 HTTP

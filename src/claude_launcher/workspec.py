@@ -121,10 +121,12 @@ MILESTONE_KEY = "milestone"
 #: A key segment that names a credential. A spec is a document people pass
 #: around and the import copies ``planner`` into an issue body, so a secret
 #: there would be published on the board. Matched per segment of the key
-#: (split on ``_ - .`` and case), so ``author`` or ``tokens_per_run`` is not
-#: caught by ``auth``/``token`` as a substring would.
+#: (split on ``_ - .`` and case), so ``author`` is not caught by ``auth`` as a
+#: substring would. ``tokens`` is not in the set: in ``max_tokens`` or
+#: ``tokens_per_run`` it is a count, not a credential. ``docs/work-spec.md``
+#: lists this set; ``tests/test_workspec_milestone.py`` holds the two equal.
 _CREDENTIAL_SEGMENTS = {
-    "token", "tokens", "secret", "secrets", "password", "passwd", "pwd",
+    "token", "secret", "secrets", "password", "passwd", "pwd",
     "credential", "credentials", "auth", "authorization", "cookie",
     "cookies", "bearer", "apikey",
 }
@@ -437,15 +439,47 @@ def _milestone_errors(doc: dict, issues: list) -> List[str]:
     if epic.get("beads"):
         errs.append(f"{where}.beads: the milestone epic is created by its "
                     "spec (it records the planner block), not adopted")
+    scopes: List[str] = []
+    chores: List[str] = []
     for key, it in by_key.items():
         if key == MILESTONE_KEY or it.get("beads"):
             continue
-        if it.get("type", "task") == "epic":
+        kind = it.get("type", "task")
+        if kind == "epic":
             errs.append(f"issues.{key}.type: a milestone spec holds one epic "
                         f"({MILESTONE_KEY!r})")
-        elif it.get("parent") != MILESTONE_KEY:
+            continue
+        if it.get("parent") != MILESTONE_KEY:
             errs.append(f"issues.{key}.parent: must be {MILESTONE_KEY!r} in "
                         "a spec with planner")
+        if kind == "task":
+            # A scope: the scheduler's fixed query reads `--type task`, and
+            # a rerun compares its fingerprint before any write.
+            scopes.append(key)
+            if it.get("fingerprint") is None:
+                errs.append(f"issues.{key}.fingerprint: a scope of a "
+                            "milestone spec carries its fingerprint")
+        elif kind == "chore":
+            chores.append(key)
+            if it.get("assignee") != "human":
+                errs.append(f"issues.{key}.assignee: the chore of a milestone "
+                            "spec is the human's whole-milestone check "
+                            "(assignee: human)")
+        else:
+            errs.append(f"issues.{key}.type: a milestone spec holds scopes "
+                        "(task) and at most one human check (chore), not "
+                        f"{kind!r}")
+    if len(chores) > 1:
+        errs.append(f"issues: a milestone spec holds at most one human check "
+                    f"(chore), not {len(chores)}: {', '.join(chores)}")
+    for key in chores:
+        # The check opens only when every scope is closed: it is blocked by
+        # all of them, or it would open while a scope is still running.
+        have = {str(d) for d in (by_key[key].get("blocked_by") or [])}
+        missing = [s for s in scopes if s not in have]
+        if missing:
+            errs.append(f"issues.{key}.blocked_by: the human check waits for "
+                        f"every scope; missing {', '.join(missing)}")
     return errs
 
 
