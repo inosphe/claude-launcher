@@ -130,7 +130,7 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
 
 | 노드 | 하는 일 |
 |---|---|
-| `rebase` | 통합 브랜치 끝에서 작업 브랜치를 새로 만든다. 그 SHA 가 설계 기준 |
+| `rebase` | 워커 몫의 planner `repo` 워크트리(`$CLAUNCH_SCRATCH/scope-<범위>`)에 통합 브랜치 끝에서 작업 브랜치를 새로 만든다. 그 SHA 가 설계 기준. 세션 cwd(같은 명세의 워커들이 함께 쓰는 workspace)에서는 브랜치를 바꾸지 않는다(claunch-1yeul) |
 | `design` | `<command> design` → `<command> wait`. 3(결정 대기)이면 설계 진행 화면 주소를 스케줄러에게 보내고 다시 기다린다. 2(연결 불가)는 스케줄러에게 따로 알린다. 0 이면 `<command> packet`. 범위 일감에 `DESIGN <run id> @ <기준 SHA>` 코멘트 하나 |
 | `build` | 구현·시험. 범위 밖 전제를 발견하면 선행 이슈를 만들어 범위를 막고 `blocked` 로 돌아간다 |
 
