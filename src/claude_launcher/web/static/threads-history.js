@@ -507,16 +507,63 @@
     return msg;
   }
 
+  /* Who wrote a message, in this page's words (claunch-vkkmp.1): a guest
+     writes under its own name (claunch-p9wes), a daemon notice says so rather
+     than passing as the session's (claunch-p9wes.1). */
+  function whoOf(m, thread) {
+    return m.author === "user" ? "user"
+      : m.author === "guest" ? `${m.guest || "guest"} (guest)`
+        : m.author === "system" ? "daemon" : thread.session;
+  }
+
+  /* A one-line preview of a message, as the pane's quote chip shows it. */
+  function excerptOf(m) {
+    const line = (m && typeof m.body === "string" ? m.body : "").split("\n").map((s) => s.trim()).find(Boolean);
+    return line ? (line.length > 90 ? line.slice(0, 89) + "…" : line) : "";
+  }
+
+  /* The message id, shown on each bubble (claunch-vkkmp.1): the same badge the
+     session pane draws (`.th-msg-id`), so a message on this page can be named
+     to a session -- `thread_reply(reply_to=…)` -- without opening the pane. */
+  function messageId(m) {
+    if (!m.id) return null;
+    const id = node("span", "th-msg-id", m.id);
+    id.title = "메시지 id — 답장할 때 이 id로 이 메시지를 가리킵니다";
+    return id;
+  }
+
+  /* A reply names the message it answers (claunch-vkkmp.1). The read may carry
+     the origin (`reply_to_message`, as the pane's read does); this page's
+     history does not, so the origin is looked up in the thread's own messages
+     and, failing that, named by id alone. */
+  function quoteOf(m, thread) {
+    const origin = m.reply_to_message
+      || (thread.messages || []).find((x) => x.id === m.reply_to);
+    const box = node("div", "th-quote");
+    box.append(node("span", "th-quote-id", m.reply_to));
+    const who = origin ? whoOf(origin, thread) : "";
+    box.append(node("span", "th-quote-who", who + (who ? " · " : "")));
+    box.append(node("span", "th-quote-text",
+                    origin ? excerptOf(origin) : "(원문이 이 페이지의 최근 메시지에 없음)"));
+    if (origin && origin.seq) {
+      const go = node("button", "th-quote-go", "원문");
+      go.type = "button";
+      go.title = "이 메시지로 이동";
+      go.addEventListener("click", () => {
+        const el = document.querySelector(`.thh-msg[data-mid="${m.reply_to}"]`);
+        if (el && el.scrollIntoView) el.scrollIntoView({ block: "center" });
+      });
+      box.append(go);
+    }
+    return box;
+  }
+
   function message(m, thread, tags) {
-    const session = thread.session;
     const msg = node("div", `thh-msg thh-${m.author}`);
     msg.dataset.seq = m.seq;
+    if (m.id) msg.dataset.mid = m.id;
     const meta = node("div", "thh-meta");
-    // A guest writes under its own name (claunch-p9wes); a daemon notice says
-    // so rather than passing as the session's (claunch-p9wes.1).
-    const who = m.author === "user" ? "user"
-      : m.author === "guest" ? `${m.guest || "guest"} (guest)`
-        : m.author === "system" ? "daemon" : session;
+    const who = whoOf(m, thread);
     const tag = m.author === "guest" && tags ? tags.get(m.guest) : null;
     if (tag) {
       const mark = node("span", `th-guest-mark ${tag.cls}`, String(tag.n));
@@ -525,8 +572,11 @@
     }
     meta.append(node("span", "thh-who", who),
       node("span", "thh-at", when(m.at)));
-    if (m.body) msg.append(meta, body(node("div", "thh-body"), m.body));
-    else msg.append(meta);
+    const mid = messageId(m);
+    if (mid) meta.append(mid);
+    msg.append(meta);
+    if (m.reply_to) msg.append(quoteOf(m, thread));
+    if (m.body) msg.append(body(node("div", "thh-body"), m.body));
     // An agent's ask (thread_ask, claunch-etw0s): this page is read-only,
     // so it shows the answer state instead of the pane's answer controls.
     if (m.kind === "ask") {
