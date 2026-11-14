@@ -7,7 +7,8 @@ step refuses (no epic, not a scope, not ready, a failed candidate), 2 on a
 usage or board error.
 
 There is no verb that answers a planner decision: the answer is a person's,
-on the planner's own screen.
+on the planner's own screen. ``hold`` and ``adopt`` record what the scheduler
+asked the user and what the user approved; they answer nothing either.
 """
 from __future__ import annotations
 
@@ -57,7 +58,7 @@ def _cmd_state(args) -> int:
     st = milestone.state(_board(args), args.spec, concurrency=args.concurrency)
     _emit(args, {"ok": True, **st},
           f"{st['next']}: ready {st['ready']} active {st['active']} "
-          f"decision {st['decision']} deferred {st['deferred']} "
+          f"decision {st['decision']} held {st['held']} deferred {st['deferred']} "
           f"blocked {st['blocked']} closed {len(st['closed'])}/{st['scopes']}")
     return 0
 
@@ -115,9 +116,28 @@ def _cmd_fail(args) -> int:
 @_run
 def _cmd_decision(args) -> int:
     out = milestone.mark_decision(_board(args), args.spec, args.scope, args.url,
-                                  clear=args.clear)
+                                  clear=args.clear, reason=args.reason)
     _emit(args, {"ok": True, **out},
           f"{args.scope}: {'decision wait' if out['decision'] else 'cleared'}")
+    return 0
+
+
+@_run
+def _cmd_hold(args) -> int:
+    out = milestone.hold(_board(args), args.spec, args.scope, args.reason,
+                         release=args.release, by=args.by)
+    _emit(args, {"ok": True, **out},
+          f"{args.scope}: {'held' if out['held'] else 'released'}"
+          + ("" if out["changed"] else " (unchanged)"))
+    return 0
+
+
+@_run
+def _cmd_adopt(args) -> int:
+    commits = [c for part in args.commits for c in part.replace(",", " ").split()]
+    out = milestone.adopt(_board(args), args.spec, args.scope, commits, by=args.by)
+    _emit(args, {"ok": True, **out},
+          f"{args.scope}: adopt {' '.join(out['adopted'])} (by {out['by']})")
     return 0
 
 
@@ -190,7 +210,23 @@ def register(sub) -> None:
              "mark a scope as waiting on a planner decision (or --clear it)")
     s.add_argument("scope")
     s.add_argument("--url", default="", help="the planner's design screen")
+    s.add_argument("--reason", default="",
+                   help="what waits when it is not a planner question: a refused "
+                        "design start (gds6-worker exit 6) or a packet on another base")
     s.add_argument("--clear", action="store_true")
+    s = verb("hold", _cmd_hold,
+             "hold a scope while a question to the user about it is open "
+             "(no merge, close or assignment), or --release it")
+    s.add_argument("scope")
+    s.add_argument("--reason", default="", help="what the user is asked (required to hold)")
+    s.add_argument("--release", action="store_true")
+    s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""))
+    s = verb("adopt", _cmd_adopt,
+             "record the user's approval to adopt commits made before the assignment")
+    s.add_argument("scope")
+    s.add_argument("--commits", nargs="+", required=True,
+                   help="the approved commit SHAs (space or comma separated)")
+    s.add_argument("--by", required=True, help="the person who approved")
     s = verb("confirm", _cmd_confirm,
              "request the human check once every scope is closed")
     s.add_argument("--head", default="", help="the integration HEAD to confirm")

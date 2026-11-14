@@ -31,8 +31,10 @@ claunch-workspec-ready-dispatcher-uegb4.2 다.
 | 표시 | 종류 | 뜻 |
 |---|---|---|
 | `MILESTONE ASSIGNED: <워커>` | 코멘트 | 배정. assignee 도 그 워커로 바뀐다 |
-| `decision-wait` | 라벨 | 설계가 사람의 결정을 기다린다. 코멘트 `DECISION WAIT: <설계 진행 화면 주소>` |
+| `decision-wait` | 라벨 | 설계가 사람의 결정을 기다린다. 코멘트 `DECISION WAIT: <설계 진행 화면 주소>`, 계획 도구의 질문이 아니면 뒤에 ` — <이유>`(설계 시작 거절, 패킷 기준 불일치) |
 | `reconcile` | 라벨 | 재조정 요청이 열려 있다. 해결될 때까지 병합·닫기 보류 |
+| `hold` | 라벨 | 그 범위에 대한 사용자 질문이 열려 있다. 코멘트 `HOLD: <묻는 것> (by <세션>)`, 해제는 `HOLD RELEASED: <답 요지>`. 해제될 때까지 병합·닫기·배정 보류 |
+| `ADOPT APPROVED: <SHA...> (by <사람>)` | 코멘트 | 배정 전에 만든 커밋을 결과에 넣는 것을 사용자가 승인했다 |
 | `MERGE CANDIDATE FAILED: @ <HEAD> + <워커> ...` | 코멘트 | 병합 후보의 병합 또는 시험이 실패했다. 실패 수에 든다 |
 | `SCOPE FAILED: ...` | 코멘트 | 워커가 실패를 보고했다. 실패 수에 든다 |
 | `GDS6 UNREACHABLE: ...` | 코멘트 | 계획 도구에 연결할 수 없었다. 실패 수에 들지 않는다 |
@@ -49,16 +51,19 @@ argparse 오류는 2.
 | 명령 | 하는 일 |
 |---|---|
 | `epic` | 외부 참조로 에픽을 찾고 기록된 planner 블록을 돌려준다. 없거나 둘 이상이면 거절한다. 에픽을 만들지 않는다 |
-| `state [--concurrency N]` | `next` 와 범위 분류(closed, deferred, decision, reconcile, active, ready, blocked) |
+| `state [--concurrency N]` | `next` 와 범위 분류(closed, deferred, decision, reconcile, held, active, ready, blocked) |
 | `ready` | 고정 조회의 결과 |
 | `assign <범위> --to <워커>` | ready 인 범위 하나에 assignee 와 배정 코멘트. 동시 수를 넘으면 거절 |
 | `integrate <범위> --worktree <dir> --worker-sha <sha> --base-sha <sha> [--test CMD] [--partial] [--limit N]` | 병합 후보 시험과 병합(3절) |
 | `fail <범위> --kind worker\|candidate\|unreachable --detail ...` | 실패 하나 기록, 한도면 미룸 |
-| `decision <범위> --url <주소>` / `--clear` | 결정 대기 표시와 해제 |
+| `decision <범위> --url <주소> [--reason ...]` / `--clear` | 결정 대기 표시와 해제 |
+| `hold <범위> --reason <묻는 것>` / `--release [--reason <답 요지>]` | 사용자 질문 동안의 보류와 해제(6절) |
+| `adopt <범위> --commits <SHA...> --by <사람>` | 배정 전 커밋 채택의 사용자 승인 기록(6절) |
 | `confirm [--head <sha>]` | 모든 범위가 닫혔을 때만 「한 판 확인」 요청 |
 | `worktree --dir <dir>` | planner 의 repo 에서 통합 브랜치 워크트리를 만들거나 재사용 |
 
-결정 질문에 답하는 명령은 없다. 답은 사람이 계획 도구의 설계 진행 화면에서 한다.
+결정 질문에 답하는 명령은 없다. 답은 사람이 계획 도구의 설계 진행 화면에서 한다. `hold`·`adopt`
+는 스케줄러가 사용자에게 물은 것과 사용자가 승인한 것을 보드에 적을 뿐 무엇에도 답하지 않는다.
 
 ### 고정 조회
 
@@ -81,13 +86,18 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
 | `done` | 모든 범위와 「한 판 확인」이 닫혔다 |
 
 결정 대기와 미룸 범위는 동시 수에 들지 않는다. 그래서 결정 대기 범위가 남아 있는 동안에도
-다른 범위가 배정·진행된다.
+다른 범위가 배정·진행된다. `hold` 인 범위는 ready 에 들지 않는다 — 배정 전이면 `blocked`, 배정
+뒤면 `active` 에 남고 둘 다 `held` 에도 나온다.
 
 ## 3. 병합 (`integrate`)
 
-1. 범위가 일부만 끝났거나(`--partial`) `reconcile`·`decision-wait` 라벨이 있으면 아무것도
-   쓰지 않고 `held` 로 끝난다.
+1. 범위가 일부만 끝났거나(`--partial`) `reconcile`·`decision-wait`·`hold` 라벨이 있으면
+   아무것도 쓰지 않고 `held` 로 끝난다.
 2. 스케줄러의 워크트리가 통합 브랜치에 있고 추적 파일 변경이 없는지 확인한다.
+2a. 워커 자신의 커밋(`<통합 HEAD>..<워커 결과>`) 가운데 작성 시각(author date)이 그 범위의
+   마지막 `MILESTONE ASSIGNED` 코멘트 시각보다 60초(`ASSIGN_SLACK`) 넘게 앞선 것이 있고
+   `ADOPT APPROVED` 가 그 커밋을 덮지 않으면, 아무것도 쓰지 않고 `held` 로 끝난다(`older` 에
+   그 SHA 들). 배정 코멘트에 시각이 없으면 이 검사는 서지 않는다.
 3. 통합 HEAD 에서 임시 detached 워크트리(`$CLAUNCH_SCRATCH` 아래)를 만들고 워커 결과를
    `--no-ff` 로 병합한다. 이 병합 커밋이 병합 후보다.
 4. 후보에서 시험 명령을 실행한다. 명령은 `--test`, 없으면 planner 블록의 `candidate_test`
@@ -118,7 +128,8 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
 | `stopped` | 정지 기록. 범위·배정은 그대로 |
 
 병합에 성공하면 통합 브랜치를 다시 실측(scan)한다. 결정 질문 보고가 오면 그 범위만 결정 대기로
-두고 주소를 사용자에게 알린다.
+두고 주소를 사용자에게 알린다. 합의된 규칙 바깥의 판단(설계 거절 뒤의 재사용, 옛 커밋 채택)은
+6절대로 사용자에게 올린다.
 
 ## 5. 워커 워크플로 `milestone-worker-v2`
 
@@ -131,11 +142,29 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
 | 노드 | 하는 일 |
 |---|---|
 | `rebase` | 워커 몫의 planner `repo` 워크트리(`$CLAUNCH_SCRATCH/scope-<범위>`)에 통합 브랜치 끝에서 작업 브랜치를 새로 만든다. 그 SHA 가 설계 기준. 세션 cwd(같은 명세의 워커들이 함께 쓰는 workspace)에서는 브랜치를 바꾸지 않는다(claunch-1yeul) |
-| `design` | `<command> design` → `<command> wait`. 3(결정 대기)이면 설계 진행 화면 주소를 스케줄러에게 보내고 다시 기다린다. 2(연결 불가)는 스케줄러에게 따로 알린다. 0 이면 `<command> packet`. 범위 일감에 `DESIGN <run id> @ <기준 SHA>` 코멘트 하나 |
-| `build` | 구현·시험. 범위 밖 전제를 발견하면 선행 이슈를 만들어 범위를 막고 `blocked` 로 돌아간다 |
+| `design` | `<command> design` → `<command> wait`. 3(결정 대기)이면 설계 진행 화면 주소를 스케줄러에게 보내고 다시 기다린다. 2(연결 불가)는 스케줄러에게 따로 알린다. 6(열린 옛 실행)이나 409 거절이면 옛 실행을 이어 쓰지 않고 출력 그대로 스케줄러에게 「설계 거절」로 올린 뒤 사용자의 답(새 설계 / 재사용 `<run id>`)을 기다린다. 0 이면 `<command> status` 의 설계 기준 줄을 읽고, 실측·브랜치·프레임 판이 이번 값과 다르면 같은 식으로 올린다. 그다음 `<command> packet`. 범위 일감에 `DESIGN <run id> @ <설계 기준 커밋>` 과 설계 기준 줄 코멘트 하나 |
+| `build` | 구현·시험. 결과 커밋은 이 런에서 새로 만든다. 이미 있는 커밋을 넣으려면 스케줄러를 거쳐 사용자 승인을 받는다. 범위 밖 전제를 발견하면 선행 이슈를 만들어 범위를 막고 `blocked` 로 돌아간다 |
 
-돌려주는 값: 범위 id, 워커 결과 SHA, 설계 기준 SHA, 설계 id, partial, 소요 시간(초),
+돌려주는 값: 범위 id, 워커 결과 SHA, 설계 기준 SHA(`base_sha` — 설계 기준 줄의 커밋. rebase 의
+SHA 가 아니다), 작업 출발점(`start_sha` — rebase 의 SHA), 설계 id, partial, 소요 시간(초),
 컨텍스트 사용량, 세부 일감 수.
+
+gds6 명령(`gds6-worker`)의 종료 코드:
+
+| 코드 | 뜻 | `milestone-scope-v2` 의 처리 |
+|---|---|---|
+| 0 | 성공 | 다음 단계 |
+| 1 | 서버가 거절 | 409(같은 프레임에 열린 실행)는 6 과 같이 사용자에게 올린다. 그 밖은 fail |
+| 2 | 서버에 닿지 못함 | 스케줄러에 「gds6 연결 불가」(실패 수에 들지 않음), 돌아오면 다시 기다림 |
+| 3 | 결정 대기 | 설계 진행 화면 주소를 스케줄러에 보내고 다시 `wait` |
+| 4 | 마일스톤 밖의 프레임 | fail |
+| 5 | 기다림 시간 초과 | 다시 `wait` |
+| 6 | 열린 옛 실행(같은 프레임에 기준이 다른 실행이 열려 있다, gds6-szil.24.12) | 출력 4줄(옛 실행 id·단계·상태·생성 시각, 옛 실행의 설계 기준 줄, 설계 진행 화면 주소)을 그대로 스케줄러에 올리고 사용자의 답을 기다림 |
+| 64 | 사용법 | fail |
+
+design·status 는 `설계 기준 — 실측 <scan> · 브랜치 <branch> · 커밋 <sha> · 루트 <root> · 프레임 판
+<rev>` 줄을 찍는다. design 이 같은 기준의 열린 실행을 이어 쓰면(0) 「이어 씀 — 같은 기준의 열린
+실행 <run id>」 줄이 나온다.
 
 워커 쪽 두 정의에는 선택(choose) 노드가 없고, 동적 호출은 `milestone-scope-v2` 하나뿐이며,
 gds6 명령은 design·wait·packet 만 쓴다(`tests/test_milestone_workflows.py`). 결정에 답하는
@@ -155,3 +184,16 @@ sched (coordinator, milestone-scheduler-v2)   ← 이슈 없음, 시작 입력 s
   새 이슈가 생기지 않고 스케줄러는 같은 마일스톤 에픽을 찾는다
   (`test_a_fleet_launch_again_with_the_same_spec_name_works_the_same_epic`).
 - 워커는 `start_issue: pending` 으로 뜨고, 스케줄러의 배정 메시지로 첫 범위를 받는다.
+
+## 7. 사용자 결정으로 올리는 것과 보류 (claunch-60fzx, quu9f)
+
+첫 실제 마일스톤 실행(gds6-szil.24.2, 2026-11-14)에서 두 결함이 관측됐다.
+
+| 결함 | 관측 | 규칙 |
+|---|---|---|
+| 합의된 규칙 바깥의 판단 | `design` 이 409(열린 11-10 실행)로 거절되자 스케줄러가 옛 패킷(run.be8ffcc6df5c)을 스스로 재사용했고, 워커는 23.8 의 커밋 셋(ffdd75b, f4f71f2, 079c0fb)을 결과로 채택했다. `SCOPE REPORT`·`MILESTONE MERGED` 는 그 패킷이 서지 않은 통합 끝 0b9bb84 를 설계 기준으로 적었다 | 설계 시작 거절(409, 종료 6)과 패킷 기준 불일치는 결정 대기(`decision --reason`)로 두고 사용자에게 묻는다. 재사용은 사용자가 고를 때만 한다. 결과 커밋은 배정 뒤에 만든 것이어야 하고, 기존 커밋 채택은 사용자 승인(`adopt`)이다. 설계 기준 SHA 는 설계 기준 줄의 커밋만 적는다 |
+| 질문이 열린 채로 범위가 끝남 | 질문 23:23, 병합 23:28, 사용자 답 23:31 | 스케줄러는 범위에 대해 사용자에게 묻기 전에 `hold` 를 걸고, 답대로 처리한 뒤 `--release` 한다. `hold` 인 범위는 `integrate` 가 `held` 로 답하고 `state` 가 배정하지 않는다 |
+
+보류와 채택 검사는 `milestone.py` 에 있다. 스케줄러가 hold 를 빠뜨려도 병합은 막히지 않으므로,
+워크플로 문구(`milestone-scheduler-v2` 의 dispatch)가 「묻기 전에 hold」를 적는다. 채택 검사는
+보드의 배정 시각과 git 의 작성 시각을 견주므로 문구와 무관하게 선다.

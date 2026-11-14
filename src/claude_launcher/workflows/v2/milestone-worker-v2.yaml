@@ -52,15 +52,18 @@ nodes:
          ${data.scope.issue}, spec: ${data.scope.spec}, branch: ${data.scope.branch},
          head: ${data.scope.head}}`.
       2. 진행한다: `flow_status` 의 `calls[].scope` 를 scope 로 주고 그 런의 작업
-         (rebase, design, build)을 진행한다.
+         (rebase, design, build)을 진행한다. design 이 「설계 거절」(gds6-worker 6,
+         409)이나 패킷 기준 불일치를 스케줄러에 올렸으면, 또는 build 가 기존 커밋
+         채택을 요청했으면, 스케줄러가 전해 오는 사용자의 답을 기다렸다가 그 답대로
+         잇는다. 스스로 옛 실행·옛 커밋을 고르지 않는다.
       3. 옮긴다: 돌아온 call_result 의 outcome 이 ok 면 value 를 그대로 이 작업의 ok
          보고로, blocked 면 blocked 보고로 낸다. fail 이면 스케줄러에게 실패 요지를
          보내고(`claunch milestone fail` 은 스케줄러가 부른다) fail 로 보고한다.
     done_when: milestone-scope-v2 호출이 끝났고 그 값이 이 작업의 보고에 옮겨져 있다.
     calls: [milestone-scope-v2]
     returns:
-      ok: {issue: str, worker_sha: str, base_sha: str, design: str, partial: bool,
-           seconds: int, context: str, subtasks: int, summary: str}
+      ok: {issue: str, worker_sha: str, base_sha: str, start_sha: str, design: str,
+           partial: bool, seconds: int, context: str, subtasks: int, summary: str}
       blocked: {issue: str, predecessor: str, summary: str}
       fail: {reason: str}
     effects: [fs.write, git.commit, board.write, mesh.send]
@@ -69,7 +72,10 @@ nodes:
     title: 완료 보고와 병합 결과 대기
     prompt: |
       스케줄러에게 범위 ${data.scope.issue} 의 결과를 보낸다: 결과 SHA, 설계 기준
-      SHA, 설계 id, partial, 소요 시간·컨텍스트 사용량·세부 일감 수(직전 scope 보고).
+      SHA(base_sha — 패킷이 실제로 선 커밋, 설계 기준 줄의 값. 비었으면 비었다고
+      쓴다), 작업 출발점(start_sha), 설계 id, partial, 소요 시간·컨텍스트 사용량·
+      세부 일감 수(직전 scope 보고). 설계 기준 SHA 를 통합 끝이나 작업 출발점으로
+      채워 넣지 않는다.
       blocked 였으면 선행 이슈 id 를, fail 이었으면 실패 요지를 보낸다. 같은 내용을
       범위 일감에 코멘트 하나로 남긴다(`SCOPE REPORT`).
       그다음 스케줄러의 답을 기다린다: merged(통합 브랜치에 들어갔고 범위가 닫혔다),
