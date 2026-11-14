@@ -32835,12 +32835,14 @@ function route() {
    another page in that window is routed by the event below, and the tail then
    routed the same address again: that second open() threw away what the page
    had read and sent the same requests twice (claunch-u2xut). The tail reads
-   this to know the address already has its page. Only a change that arrives
-   before the first boot finishes sets it; afterwards route() is the ordinary
-   path and boot's tail never runs again (`booted`). */
+   this to know the address already has its page. It is set on every change,
+   not only the ones that land before `booted`: boot sets `booted` at the top
+   of its tail and only then awaits the new-form draft, so a change in that
+   gap is still one the tail would route a second time (claunch-u2xut). Once
+   the tail has run the flag is never read again. */
 let routedWhileBooting = false;
 window.addEventListener("hashchange", () => {
-  if (!booted) routedWhileBooting = true;
+  routedWhileBooting = true;
   route();
 });
 
