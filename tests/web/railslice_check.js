@@ -357,7 +357,7 @@ const holdYields = () => {
      holds the thread holds it in every attempt, while a single descheduling
      only inflates one. */
   const realSetTimeout = global.setTimeout;
-  const timePass = async (rows) => {
+  const measureStretches = async (body) => {
     const stretches = [];
     let callAt = performance.now();   // the last yield call: end of a stretch
     let resumeAt = null;             // where the pass came back from that yield
@@ -372,17 +372,20 @@ const holdYields = () => {
       }, ms, ...rest);
     };
     try {
-      served = { sessions: fleet("t", rows) };
-      list._sessionsSignature = null;
-      list._sessionsSigSeq = null;
       callAt = performance.now();
       resumeAt = null;
-      await ctx.refresh();
+      await body();
     } finally {
       global.setTimeout = realSetTimeout;
     }
     return stretches;
   };
+  const timePass = async (rows) => measureStretches(async () => {
+    served = { sessions: fleet("t", rows) };
+    list._sessionsSignature = null;
+    list._sessionsSigSeq = null;
+    await ctx.refresh();
+  });
   const longestOf = (stretches) => (stretches.length ? Math.max(...stretches) : 0);
   const timeSegments = async (rows) => {
     const segments = await timePass(rows);
@@ -392,6 +395,23 @@ const holdYields = () => {
     }
     return { segments, longest };
   };
+
+  /* ---- the clock this file judges on: a wait is not a stretch ----
+     The figure the assertion below bounds is the synchronous work between two
+     yields, so the clock is read where the pass RESUMES. Read at the yield
+     call instead, the figure also held the wait for the timer -- and that wait
+     is what a busy machine inflates first (claunch-lvdhk). This calibrates the
+     clock on a case whose answer does not depend on the machine: two sleeps of
+     120 ms each, with no work between them. Read at resumption both stretches
+     are ~0; read at the yield call the second one is ~120 ms, which the
+     assertion below would call a long task. */
+  const sleeps = await measureStretches(async () => {
+    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 120));
+  });
+  check("a stretch that only waits for a timer is not read as thread work",
+        longestOf(sleeps) < 50, true);
+  check("...and both yields were seen", sleeps.length, 2);
 
   const timed = await timeSegments(400);   // harness budget (0.01 ms)
   check("a pass over 400 rows is split into more than one segment",
