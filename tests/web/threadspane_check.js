@@ -344,6 +344,12 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     type("짧게");
     assert.deepEqual(writes, ["auto", "30px"], "a shorter text clears the height, then takes the new one");
     assert.equal(contentH <= 220, true);
+
+    // The cap is written twice -- BOX_MAX_H here and max-height there -- and
+    // the two have to agree or the box scrolls at one height and stops growing
+    // at another (claunch-xi94z.1).
+    assert.match(css, /\.th-compose \.th-text \{[^}]*max-height: 220px/,
+                 "style.css caps the composer at the same 220px BOX_MAX_H does");
   }
 
   // send: Enter in the composer posts to the thread
