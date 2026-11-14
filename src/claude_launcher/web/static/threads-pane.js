@@ -795,11 +795,31 @@ globalThis.ThreadsPane = (() => {
     return !!a && !!n && n.contains(a) && (a.tagName === "TEXTAREA" || a.tagName === "INPUT");
   }
 
-  /* The box grows with what is typed, up to a cap, then scrolls. */
+  /* The box grows with what is typed, up to a cap, then scrolls.
+
+     A textarea's scrollHeight is its content height, so reading it needs no
+     reset first -- except when the box is taller than its text, where it only
+     ever reports the box's own height. Writing height:"auto" to clear that
+     made the browser recalculate style for the whole document on every
+     keystroke (claunch-xi94z.1: 6,880ms over 69 keystrokes, max 302.5ms), so
+     the reset is kept for the one case that needs it: text getting shorter.
+     At the cap more text can only keep the box at the cap, so that costs no
+     measurement at all. */
+  const BOX_MAX_H = 220;
+
   function fit(box) {
     if (!box.style) return;
-    box.style.height = "auto";
-    box.style.height = `${Math.min(box.scrollHeight || 0, 220)}px`;
+    const text = box.value || "";
+    const before = box.fittedLen;
+    box.fittedLen = text.length;
+    if (box.fittedH === BOX_MAX_H && before != null && text.length >= before) return;
+    // Only a height this function set has to be cleared; a fresh box is already auto.
+    const reset = before != null && text.length < before;
+    if (reset) box.style.height = "auto";
+    const h = Math.min(box.scrollHeight || 0, BOX_MAX_H);
+    if (h === box.fittedH && !reset) return;
+    box.fittedH = h;
+    box.style.height = `${h}px`;
   }
 
   function textBox(cls, key, placeholder, onSend, rows = 3) {

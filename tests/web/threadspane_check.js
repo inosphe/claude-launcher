@@ -294,6 +294,58 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   fresh.value = "";
   document.activeElement = null;
 
+  // composer fit (claunch-xi94z.1): the box grows with what is typed, up to a
+  // cap, then scrolls -- and typing must not measure by clearing the height
+  // first. That height:"auto" write recalculated style for the whole document
+  // once per character (Trace-20261114T124213: 6,880ms over 69 keystrokes at
+  // threads-pane.js:810, max 302.5ms). What this pins is the count of those
+  // writes and of the scrollHeight reads behind them; the box has to look the
+  // same either way.
+  {
+    const tbox = host.querySelector(".th-compose .th-text");
+    const writes = [];        // every value assigned to tbox.style.height since the last reset
+    let height = "";         // what the box holds now
+    let contentH = 30;
+    let reads = 0;
+    Object.defineProperty(tbox, "scrollHeight", {configurable: true, get() { reads++; return contentH; }});
+    Object.defineProperty(tbox.style, "height", {
+      configurable: true,
+      get() { return height; },
+      set(v) { height = v; writes.push(v); },
+    });
+    const type = (text) => {
+      tbox.value = text;
+      contentH = 30 + (text.split("\n").length - 1) * 20;
+      tbox.fire("input");
+    };
+    const reset = () => { writes.length = 0; reads = 0; };
+
+    // Settle on an empty box, then count only what typing costs.
+    type("");
+    reset();
+    for (let i = 1; i <= 5; i++) type("x".repeat(i) + "\n".repeat(i - 1));
+    assert.equal(writes.filter((v) => v === "auto").length, 0,
+                 "typing never clears the height to measure it");
+    assert.equal(reads, 5, "one scrollHeight read per keystroke below the cap");
+    assert.equal(tbox.style.height, "110px", "the box takes the content height");
+    assert.equal(writes.length, 4, "a height is written only when it changes");
+
+    // At the cap more text cannot shorten the box, so it is not measured at all.
+    type("가".repeat(40) + "\n".repeat(20));
+    assert.equal(tbox.style.height, "220px", "the box stops at 220px and scrolls");
+    reset();
+    for (let i = 1; i <= 5; i++) type("가".repeat(40) + "\n".repeat(20) + "더".repeat(i));
+    assert.equal(reads, 0, "typing past the cap reads no height");
+    assert.equal(writes.length, 0, "typing past the cap writes no height");
+    assert.equal(tbox.style.height, "220px", "and the box stays at the cap");
+
+    // Deleting is the one case that has to clear the height: scrollHeight
+    // never reports less than the box's own height.
+    type("짧게");
+    assert.deepEqual(writes, ["auto", "30px"], "a shorter text clears the height, then takes the new one");
+    assert.equal(contentH <= 220, true);
+  }
+
   // send: Enter in the composer posts to the thread
   const box1 = host.querySelector(".th-compose .th-text");
   box1.value = "and yaml?";
