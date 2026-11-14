@@ -11,7 +11,7 @@
    name through var(--chatm-tool) fell to contrast 1.98 in light). */
 .chatm-host {
   --chatm-border: #303843; --chatm-user: #1d2b3d;
-  --chatm-asst: #1b2028; --chatm-pre: #12161c;
+  --chatm-asst: #1b2028; --chatm-pre: #12161c; --chatm-sys: #15191f;
   height: 100%; box-sizing: border-box;
 }
 .chatm-pane { display: flex; flex-direction: column; height: 100%; font-size: 13px; line-height: 1.5; }
@@ -54,6 +54,37 @@
   margin: 2px 0; padding: 6px 8px; background: var(--chatm-pre); border-radius: 4px;
   white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; font-size: 12px;
 }
+/* claunch deliveries and harness inputs (chat_stream.split_user_text):
+   a system line across the pane, not the user's bubble. The channel shows
+   as a stripe in its family's colour; the text stays in the grey-text
+   colours, since theme.js caps saturated text at L 0.40 in light and a
+   gold or orange there falls below contrast 3 (claunch-w4264.1.1). */
+.chatm-sys {
+  align-self: stretch; max-width: none; background: var(--chatm-sys);
+  border-left: 3px solid #7d8796; border-radius: 4px; padding: 4px 10px;
+}
+.chatm-fam-mesh { border-left-color: #4f8fd6; }
+.chatm-fam-thread { border-left-color: #9a6fd6; }
+.chatm-fam-plan { border-left-color: #4cc4a0; }
+.chatm-fam-qa { border-left-color: #e09a4a; }
+.chatm-fam-cflow { border-left-color: #e0b83a; }
+.chatm-fam-harness { border-left-style: dotted; }
+.chatm-sys-role { color: #8b93a1; text-transform: uppercase; font-size: 10px; letter-spacing: 0.04em; }
+.chatm-sys-label { font-weight: 600; font-size: 12px; }
+.chatm-sys-from { color: #a8926a; font-size: 12px; font-weight: 600; }
+.chatm-sys-body > summary {
+  cursor: pointer; color: #8b93a1; font-size: 12px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.chatm-sys-body[open] > summary { white-space: normal; }
+.chatm-sys-body > .chatm-text { font-size: 12px; font-family: ui-monospace, monospace; margin-top: 4px; }
+/* Pasted text (<pasted_content>): a framed box headed by its size. */
+.chatm-paste {
+  margin: 4px 0; border: 1px dashed var(--chatm-border); border-radius: 4px;
+  background: var(--chatm-pre); padding: 2px 8px;
+}
+.chatm-paste > summary { cursor: pointer; color: #8b93a1; font-size: 11px; }
+.chatm-paste-body { max-height: 320px; overflow: auto; font-size: 12px; }
 .chatm-compose { display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--chatm-border); }
 .chatm-input { flex: 1 1 auto; resize: vertical; min-height: 36px; font: inherit; }
 .chatm-send { align-self: flex-end; }

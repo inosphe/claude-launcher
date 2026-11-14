@@ -250,3 +250,124 @@ def test_api_chat_route(home, tmp_path, monkeypatch):
             await client.close()
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# user text: a person, a paste, a claunch delivery (claunch-w4264.2)
+# --------------------------------------------------------------------------- #
+from claude_launcher.daemon import mesh as _mesh  # noqa: E402
+from claude_launcher.daemon import session as _session  # noqa: E402
+
+
+def _delivered(body: str) -> str:
+    """A delivery as ``Session.deliver`` types it: the stamp, then the text."""
+    return _session.delivery_stamp() + "\n" + body
+
+
+def _mesh_block():
+    return _mesh.format_delivery("claunch", "s1", [
+        {"id": "msg-1", "from": "s29", "type": "ack", "body": "착수 확인"},
+        {"id": "msg-2", "from": "s6535-rev", "type": "fyi", "body": "line one\nline two"},
+    ])
+
+
+def _system(messages):
+    return [m for m in messages if m["role"] == "system"]
+
+
+def test_a_mesh_delivery_is_a_system_message_naming_its_senders():
+    msgs = cs.ChatAssembler().feed_all(
+        [cs.ChatEvent("user_text", seq=0, text=_delivered(_mesh_block()))]).messages
+    assert [m["role"] for m in msgs] == ["system"]
+    o = msgs[0]["origin"]
+    assert (o["source"], o["family"], o["label"]) == ("claunch", "mesh", "mesh")
+    assert o["senders"] == ["s29", "s6535-rev"]
+    assert o["preview"] == "착수 확인"
+    assert "[claunch delivered" not in msgs[0]["blocks"][0]["text"]
+
+
+def test_a_delivery_wrapped_in_a_paste_is_the_delivery_not_a_paste():
+    # Claude Code files a delivery as a paste; the wrapper is the envelope.
+    text = '<pasted_content id="ab12">\n' + _delivered(_mesh_block()) + '\n</pasted_content id="ab12">'
+    msgs = cs.ChatAssembler().feed_all([cs.ChatEvent("user_text", seq=0, text=text)]).messages
+    assert [m["role"] for m in msgs] == ["system"]
+    assert all(b["type"] == "text" for b in msgs[0]["blocks"])
+
+
+def test_a_turn_holding_a_person_and_two_deliveries_splits_in_order():
+    text = ("please look\n" + _delivered("[claunch thread th-1 \"Topic\"] The user wrote in this thread:\n  > hi")
+            + "\n" + _delivered("---\n# claunch cflow2: the run moved -- machine-generated, not typed by the user\nrun: s1@main\n---"))
+    msgs = cs.ChatAssembler().feed_all([cs.ChatEvent("user_text", seq=0, text=text)]).messages
+    assert [m["role"] for m in msgs] == ["user", "system", "system"]
+    assert msgs[0]["blocks"] == [{"type": "text", "text": "please look"}]
+    thread, cflow = msgs[1]["origin"], msgs[2]["origin"]
+    assert (thread["family"], thread["label"], thread["senders"], thread["preview"]) == \
+        ("thread", "thread · Topic", ["user"], "hi")
+    assert (cflow["family"], cflow["label"], cflow["preview"]) == \
+        ("cflow", "cflow2: the run moved", "run: s1@main")
+
+
+@pytest.mark.parametrize("head, family, senders", [
+    ('[claunch thread th-9 "T"] Session s5861, the owner of this thread, named you in a message:',
+     "thread", ["s5861"]),
+    ('[claunch plan] The user chose "A" on your plan\'s decision d1:', "plan", ["user"]),
+    ("[claunch qa] The user answered your question q-1 (revision 1):", "qa", ["user"]),
+    ("[cflow2] a person answered an ask of your run (end). Call flow_status and continue.",
+     "cflow", ["user"]),
+    ("---\n# claunch handoff: from s159 (machine-generated, not typed by the user)\nfrom: s159",
+     "notice", ["s159"]),
+    ("---\n# claunch: the session that created you -- machine-generated\nparent: s6451",
+     "notice", ["s6451"]),
+    ("---\n# claunch window: release reminder -- machine-generated\ngrant: 1 (targeted)",
+     "notice", []),
+])
+def test_each_channel_is_named_with_its_sender(head, family, senders):
+    o = cs.split_user_text(_delivered(head + "\n  > x"))[0]
+    assert o["source"] == "claunch"
+    assert (o["family"], o["senders"]) == (family, senders)
+    assert o["label"]
+
+
+def test_a_stamp_inside_a_persons_paste_is_not_a_delivery():
+    text = 'look at this\n<pasted_content id="p1">\n' + _delivered("# claunch mesh: x") + '\n</pasted_content id="p1">'
+    # The wrapper's body opens with a stamp, so it is unwrapped -- that is
+    # the harness's paste of a delivery. A paste with prose before the
+    # stamp stays a paste, and the stamp inside it starts nothing.
+    inner = 'look at this\n<pasted_content id="p2">\nnote\n' + _delivered("# claunch mesh: x") + '\n</pasted_content id="p2">'
+    parts = cs.split_user_text(inner)
+    assert [p["source"] for p in parts] == ["user"]
+    blocks = cs.text_blocks(parts[0]["text"])
+    assert [b["type"] for b in blocks] == ["text", "pasted"]
+    assert blocks[1]["lines"] == 3
+    assert [p["source"] for p in cs.split_user_text(text)] == ["user", "claunch"]
+
+
+def test_pasted_text_is_its_own_block_in_the_users_bubble():
+    text = 'fix this\n<pasted_content id="z">\nTraceback\n  File x\n</pasted_content id="z">\nplease'
+    msgs = cs.ChatAssembler().feed_all([cs.ChatEvent("user_text", seq=0, text=text)]).messages
+    assert msgs[0]["role"] == "user"
+    assert msgs[0]["blocks"] == [
+        {"type": "text", "text": "fix this"},
+        {"type": "pasted", "text": "Traceback\n  File x", "lines": 2},
+        {"type": "text", "text": "please"},
+    ]
+
+
+def test_plain_typing_is_still_one_user_text_block():
+    msgs = cs.ChatAssembler().feed_all([cs.ChatEvent("user_text", seq=0, text="thanks")]).messages
+    assert msgs == [{**msgs[0], "role": "user", "blocks": [{"type": "text", "text": "thanks"}]}]
+    assert "origin" not in msgs[0]
+
+
+def test_claude_harness_inputs_are_system_messages():
+    s = cs.ClaudeStreamStrategy()
+    compact = {"type": "user", "isCompactSummary": True,
+               "message": {"role": "user", "content": "This session is being continued"}}
+    note = {"type": "user", "message": {"role": "user", "content":
+            "<task-notification>\n<summary>Background command finished</summary>\n</task-notification>"}}
+    msgs = cs.ChatAssembler().feed_all(s.events(compact, 0) + s.events(note, 1)).messages
+    assert [(m["role"], m["origin"]["source"], m["origin"]["label"]) for m in msgs] == [
+        ("system", "harness", "compaction summary"),
+        ("system", "harness", "task notification"),
+    ]
+    assert msgs[1]["origin"]["preview"] == "Background command finished"
