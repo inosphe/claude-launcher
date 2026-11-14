@@ -32886,7 +32886,22 @@ function route() {
   else if (r.detail !== sessName) repointDetail(r.detail);
   syncLayout();
 }
-window.addEventListener("hashchange", route);
+/* Whether an address got its page from a hashchange that landed while the
+   first boot() was still reading. `boot()` routes once at its tail, and on a
+   fleet this size the reads before that take seconds — a reader who walks to
+   another page in that window is routed by the event below, and the tail then
+   routed the same address again: that second open() threw away what the page
+   had read and sent the same requests twice (claunch-u2xut). The tail reads
+   this to know the address already has its page. It is set on every change,
+   not only the ones that land before `booted`: boot sets `booted` at the top
+   of its tail and only then awaits the new-form draft, so a change in that
+   gap is still one the tail would route a second time (claunch-u2xut). Once
+   the tail has run the flag is never read again. */
+let routedWhileBooting = false;
+window.addEventListener("hashchange", () => {
+  routedWhileBooting = true;
+  route();
+});
 
 /* Navigate, even when the URL already says where we are: assigning the hash
    the browser already has is discarded as a no-op, and the callers here mean
@@ -75245,7 +75260,13 @@ async function boot() {
   // until the first frame stands, at the end of this function. A later boot
   // (the daemon came back) re-reads a page that is already standing, so it
   // holds nothing.
-  if (!booted) noticeCardsHeld = true;
+  if (!booted) {
+    noticeCardsHeld = true;
+    // A boot that returns early (the daemon was down) is retried by the poll,
+    // and the address may have been routed while it could not read anything.
+    // That window starts over here so the retry's tail draws the page again.
+    routedWhileBooting = false;
+  }
   let info;
   try {
     const resp = await api("/api/daemon");
@@ -75317,7 +75338,12 @@ async function boot() {
     // Before the route, so a #/new reload opens on the answers the operator
     // last gave rather than on the defaults (claunch-9em4k).
     await Promise.resolve(restoreNewFormDraft()).catch(() => {});
-    route();
+    // Skipped when a hashchange already routed this address while boot was
+    // reading: that call opened the page, and opening it again would throw
+    // away what the page read and ask for the same thing twice (claunch-u2xut).
+    // With no such change the page has never been routed, and this is the one
+    // that draws it.
+    if (!routedWhileBooting) route();
     // The rail to the attached session's card, as ⇱ card would. Guarded:
     // reduced harnesses slice boot() alone.
     if (typeof armBootGoto === "function") armBootGoto();
