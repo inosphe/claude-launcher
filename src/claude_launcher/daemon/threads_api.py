@@ -696,10 +696,15 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         else:
             # No mention: a reply goes to the author of the message it answers
             # (claunch-vkkmp) -- answering a guest reaches the guest, and a
-            # reply to the user's own message is typed into no session. Any
-            # other message goes to the owner, as if the thread had no guests.
+            # reply to the user's own message reaches the owner when the user
+            # wrote it (the owner answers), and nobody when a session wrote
+            # it (the user reads it in the pane). Any other message goes to
+            # the owner, as if the thread had no guests.
             origin = reply_target(thread, message)
-            chosen = [] if origin == thread_store.USER else ([origin] if origin else [owner])
+            if origin == thread_store.USER:
+                chosen = [owner] if author is None else []
+            else:
+                chosen = [origin] if origin else [owner]
         # ``@user`` names the user, who reads the thread rather than a
         # terminal: it adds no target and is not an unknown name
         # (claunch-ikcvw).

@@ -1685,3 +1685,36 @@ def test_every_message_carries_an_id_and_a_reply_reaches_its_author(tmp_path):
         await req("POST", f"/api/threads/{tid}/messages",
                   {"text": "x", "reply_to": "m-00000000"}, status=404)
     run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
+def test_a_users_reply_to_its_own_message_reaches_the_owner(tmp_path):
+    """claunch-vkkmp (s29 review): who wrote the reply decides it, not only
+    who wrote the message it answers. A user's message carries one id for both
+    sides -- a session answering it is typed into nobody (the user reads the
+    pane), and the user answering it is typed into the owner, the session that
+    acts on it."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Design"}))["thread"]["id"]
+
+        def counts():
+            return {n: len(s.delivered) for n, s in mgr.sessions.items()}
+
+        first = (await req("POST", f"/api/threads/{tid}/messages", {"text": "first"}))["message"]
+        assert first["author"] == "user"
+
+        # The user answers its own message: the owner receives it.
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"text": "again", "reply_to": first["id"]})
+        assert res["message"]["reply_to"] == first["id"]
+        assert counts() == {**base, "s1": base["s1"] + 1}
+        block = mgr.sessions["s1"].delivered[-1]
+        assert f"(a reply to message {first['id']}" in block and "again" in block
+
+        # The owner answers that same message with no mention: nobody is typed
+        # into -- the user reads the answer in the pane.
+        base = counts()
+        await req("POST", f"/api/threads/{tid}/messages",
+                  {"session": "s1", "text": "B", "reply_to": first["id"]})
+        assert counts() == base
+    run(tmp_path, scenario, names=("s1",))
