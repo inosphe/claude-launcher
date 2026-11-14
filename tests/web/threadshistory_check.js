@@ -63,7 +63,9 @@ const tick = () => new Promise(r => setImmediate(r));
 
 const thread = (id, session, status, messages, omitted = 0) => ({
   id, session, title: `title ${id}`, status, updated_at: '2026-10-14T10:00:00+00:00', omitted,
-  messages: messages.map(([author, body], i) => ({ seq: i + 1, thread: id, author, body, at: '2026-10-14T10:00:00+00:00' })),
+  messages: messages.map(([author, body, extra], i) => ({
+    seq: i + 1, thread: id, author, body, at: '2026-10-14T10:00:00+00:00', ...(extra || {}),
+  })),
 });
 const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
 
@@ -134,6 +136,39 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   await tick(); await tick();
   assert.match(calls.at(-1), /page=2/);
   assert.deepStrictEqual(view.byClass('thh-thread').map(c => c.dataset.thread), ['th-z']);
+
+  // Message ids and the message a reply answers (claunch-vkkmp.1): every
+  // message shows its id -- the same `.th-msg-id` badge the session pane draws
+  // -- and a reply draws the origin above its own text, resolved from the
+  // thread's own messages because this page's history carries no
+  // `reply_to_message`. An origin outside the page falls back to the id alone.
+  reply = () => ({ threads: [
+    thread('th-m', 's1', 'open', [
+      ['user', 'first line\nsecond', { id: 'm-11111111' }],
+      ['agent', 'answer', { id: 'm-22222222', reply_to: 'm-11111111' }],
+      ['agent', 'orphan reply', { id: 'm-33333333', reply_to: 'm-9zzzzzzz' }],
+      ['system', 'no id here'],
+    ]),
+  ], total: 1, page: 1, per_page: 20, pages: 1, sessions });
+  page.state.page = 1;
+  page.load();
+  await tick();
+  const [mcard] = view.byClass('thh-thread');
+  const mmsgs = mcard.byClass('thh-msg');
+  assert.deepStrictEqual(mmsgs.map(m => (m.byClass('th-msg-id')[0] || { textContent: null }).textContent),
+                         ['m-11111111', 'm-22222222', 'm-33333333', null]);
+  assert.deepStrictEqual(mmsgs.map(m => m.dataset.mid),
+                         ['m-11111111', 'm-22222222', 'm-33333333', undefined]);
+  const quote = mmsgs[1].byClass('th-quote')[0];
+  assert.strictEqual(quote.byClass('th-quote-id')[0].textContent, 'm-11111111');
+  assert.strictEqual(quote.byClass('th-quote-who')[0].textContent, 'user · ');
+  assert.ok(quote.byClass('th-quote-text')[0].textContent.includes('first line'));
+  assert.strictEqual(quote.byClass('th-quote-go').length, 1);      // the origin is on screen
+  const orphan = mmsgs[2].byClass('th-quote')[0];
+  assert.strictEqual(orphan.byClass('th-quote-id')[0].textContent, 'm-9zzzzzzz');
+  assert.ok(orphan.byClass('th-quote-text')[0].textContent.includes('원문이 이 페이지의 최근 메시지에 없음'));
+  assert.strictEqual(orphan.byClass('th-quote-go').length, 0);
+  assert.strictEqual(mmsgs[0].byClass('th-quote').length, 0);      // a plain message quotes nothing
 
   // An error is shown, and a closed page does not redraw.
   reply = () => ({ error: 'boom' });
