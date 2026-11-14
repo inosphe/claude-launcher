@@ -130,8 +130,12 @@ def _cmd_import(args: argparse.Namespace) -> int:
     except (workspec_import.SpecImportError, DaemonClientError) as exc:
         log = getattr(exc, "log", [])
         print(f"error: {exc}", file=sys.stderr)
-        print("what ran before it is kept; rerun the same command to "
-              "continue", file=sys.stderr)
+        if isinstance(exc, workspec_import.SpecRefused):
+            print("nothing was written; rerunning the same spec refuses "
+                  "again", file=sys.stderr)
+        else:
+            print("what ran before it is kept; rerun the same command to "
+                  "continue", file=sys.stderr)
         code = 1
     if args.json:
         print(json.dumps(log, ensure_ascii=False, indent=2))

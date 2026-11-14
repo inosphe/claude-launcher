@@ -179,3 +179,25 @@ def test_check_answers_the_preview_and_the_line_of_each_error(home):
         out = await post("check", {"yaml": text})
         assert out["errors"] == [] and out["preview"]["tasks"]
     _run(scenario)
+
+
+def test_a_rerun_refusal_is_a_409_that_does_not_resume(home, tmp_path):
+    """The rerun checks refuse before any write, and the same spec refuses
+    again: the page must not offer to continue it."""
+    _register(tmp_path)
+    fb = FakeBackend()
+    doc = yaml.safe_load(TEXT)
+    w1 = next(i for i in doc["issues"] if i["key"] == "W1")
+    w1["fingerprint"] = "v1"
+
+    async def scenario(post, _client):
+        await post("import", {"yaml": yaml.safe_dump(doc),
+                              "leader": "shared:s29"})
+        calls = len(fb.calls)
+        w1["fingerprint"] = "v2"
+        out = await post("import", {"yaml": yaml.safe_dump(doc),
+                                    "leader": "shared:s29"}, 409)
+        assert out["resumable"] is False
+        assert "issues.W1.fingerprint" in out["error"]
+        assert len(fb.calls) == calls
+    _run(scenario, backend=fb)
