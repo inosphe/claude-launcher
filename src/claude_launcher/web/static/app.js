@@ -14732,10 +14732,21 @@ function modelIdsInPlay(capabilities, detail, borrowProfile, selector) {
 
 /* The borrow a launch would end up with: the row's own answer, or — on a form
    that names a parent — the empty head option, which means "as the parent
-   does", including a parent's own borrow. */
+   does", including a parent's own borrow.
+
+   That second reading holds only while the row could offer it. A harness that
+   cannot borrow, or a child made tokenless by --null, leaves the selected
+   profile's own auth as the row's single answer: the row is greyed and empty
+   because there is nothing left to pick, not because the parent's
+   arrangement survives. spawn.check drops an inherited borrow as soon as the
+   profile override changes the harness, and --null takes every credential
+   away, so reading the parent's lender in either case describes a credential
+   the launch never spends (claunch-w1cqt: a codex child of a borrowing
+   parent showed the parent's borrowed pool as its usage). */
 function borrowInPlay(select, parent) {
   const picked = select && !select.disabled ? String(select.value || "") : "";
   if (picked) return picked;
+  if (select && select._ownAuthOnly) return "";
   return parent ? String(parent.borrow || "") : "";
 }
 
@@ -17516,6 +17527,12 @@ function syncForkAvailability() {
   f.borrow.title = f.borrow._validationError ||
     (f.borrow._validationPending ? "validating borrow candidates" : "");
   if (f.borrow.disabled) f.borrow.value = "";
+  // Which of the two facts emptied the row. A harness that cannot borrow (or
+  // a --null tick, which takes the token away) leaves the selected profile's
+  // own auth standing; the parent's arrangement does not travel to either,
+  // and borrowInPlay reads this to tell the two greys apart.
+  f.borrow._ownAuthOnly = !borrowCap.allowed ||
+    (claude && f.null_token.checked);
   // After the borrow row has settled: the model row's labels read whether a
   // borrow is in play, and that is a fact about the row above this line.
   syncNewModelOptions(f, harnessName, capabilities, parent);
@@ -19486,6 +19503,11 @@ function syncSpawnMode() {
       f.borrow.value = "";
       f.borrow.disabled = true;
     }
+    // Same two facts as the root form's (syncForkAvailability): a row shut by
+    // what the child RUNS leaves the selected profile's own auth, while one
+    // shut by the spawn policy still hands the parent's arrangement down.
+    f.borrow._ownAuthOnly = !borrowCap.allowed ||
+      (f.null_token.checked && !f.null_token.disabled);
     // After the borrow row has settled: the model row's labels read whether a
     // borrow is in play, and that is a fact about the rows above this line.
     syncNewModelOptions(f, childHarness, childCapabilities, parent);

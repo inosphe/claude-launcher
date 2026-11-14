@@ -225,6 +225,7 @@ new Function(
 exports.refresh = refreshParentChoices;
 exports.sync = syncSpawnMode;
 exports.parentOf = spawnParent;
+exports.borrow = () => borrowInPlay($("new-session").borrow, spawnParent());
 exports.policy = refreshSpawnPolicy;
 exports.fields = spawnChildFields;
 exports.setSessions = (s) => { sessionsCache = s; };
@@ -494,6 +495,43 @@ async function main() {
   ctx.sync();
   check("...and the profile's own token keeps them",
         form.model.options.map((o) => o.textContent)[2], "sonnet (work-sonnet)");
+
+  /* A borrow the parent holds is in play only while the child could inherit
+     it. spawn.check drops an inherited borrow as soon as the profile override
+     changes the harness, so a row greyed by what the child RUNS leaves the
+     selected profile's own auth — reading the parent's lender there put the
+     parent's borrowed pool in the usage block of a codex child
+     (claunch-w1cqt). A row the POLICY shuts is the other fact: the borrow is
+     still inherited, and the empty row means so. */
+  SESSIONS[0].borrow = "work";
+  form.borrow.value = "";
+  form.profile.value = "";
+  form.harness.value = "";
+  ctx.sync();
+  check("a child on its parent's profile keeps the parent's borrow",
+        [form.borrow.disabled, ctx.borrow()], [false, "work"]);
+  PROFILE_DETAILS.home.borrow_allowed = false;
+  PROFILE_DETAILS.home.borrow_mode = "none";
+  form.profile.value = "home";
+  form.harness.value = "codex";
+  ctx.sync();
+  check("a child whose profile changes the harness inherits none of it",
+        [form.borrow.disabled, ctx.borrow()], [true, ""]);
+  PROFILE_DETAILS.home.borrow_allowed = true;
+  PROFILE_DETAILS.home.borrow_mode = "provider-token";
+  reports.lead.may_choose = reports.lead.may_choose.filter((k) => k !== "borrow");
+  form.profile.value = "";
+  form.harness.value = "";
+  ctx.sync();
+  check("...while a borrow the policy keeps shut is still the parent's",
+        [form.borrow.disabled, ctx.borrow()], [true, "work"]);
+  reports.lead.may_choose = ["args", "model", "effort", "borrow", "null_token",
+                             "profile", "worktree"];
+  delete SESSIONS[0].borrow;
+  form.borrow.value = "";
+  form.profile.value = "work";
+  form.harness.value = "claude";
+  ctx.sync();
   form.profile.value = "home";
   form.harness.value = "claude";
   ctx.sync();
