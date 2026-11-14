@@ -7,7 +7,7 @@ user and a session, held in the session's threads pane.
   POST /api/threads                              open    {session | to, title?, text?, qa?, fork?, fork_owner?}
   GET  /api/threads/{id}[?after=&limit=&reader=] the thread and its messages
   POST /api/threads/{id}/messages                post    {session?, text, ask_qa?}
-  POST /api/threads/{id}/asks                    ask     {session, text, type?, choices? | gate, cwd?} (thread_ask)
+  POST /api/threads/{id}/asks                    ask     {session, text, type?, choices? | gate, cwd?, scope?} (thread_ask)
   POST /api/threads/{id}/asks/{seq}/answer       answer  {decision?, text?} — the user answers
   POST /api/threads/{id}/close                   close   {session?}
   POST /api/threads/{id}/reopen                  reopen  {session?}
@@ -1033,7 +1033,9 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         instead of a free-form question: the text, type and choices come from
         the run, the entry keeps the gate's reference, and answering it applies
         the person's decision to the run through the same path the run panel
-        uses (daemon/thread_gates.py)."""
+        uses (daemon/thread_gates.py). ``scope`` (claunch-sfyz8) names a child
+        session instead, so a parent hands a waiting child's question to the
+        person here; the child must be one ``flow_gates`` lists for it."""
         body = await body_of(request)
         actor = actor_of(body)
         tid = request.match_info["id"]
@@ -1061,8 +1063,14 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                     {"error": "a gate ask takes its text and options from the run: give 'gate' alone"},
                     status=400)
             try:
-                gate = await asyncio.to_thread(thread_gates.resolve, actor, gate_spec,
-                                               cwd=str(body.get("cwd") or "") or None)
+                spec = gate_spec
+                scope = str(body.get("scope") or body.get("child") or "").strip()
+                if scope and isinstance(gate_spec, str):
+                    spec = {"gate": gate_spec, "scope": scope}
+                children = await asyncio.to_thread(thread_gates.children_of, manager, actor)
+                gate = await asyncio.to_thread(thread_gates.resolve, actor, spec,
+                                               cwd=str(body.get("cwd") or "") or None,
+                                               children=children)
                 text, kind, choices = thread_gates.render(gate)
             except thread_store.ThreadError as exc:
                 return web.json_response({"error": str(exc)}, status=exc.status)

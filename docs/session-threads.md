@@ -160,6 +160,20 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 - 다루지 않는 게이트: move 요청, loop/visit limit. 각자의 런 페이지 조작으로 답한다.
 - 데몬 코드 변경이므로 라이브 대시보드에서의 확인은 데몬 재기동 뒤에 가능하다(재기동은 사용자 명령).
 
+## 자식 세션의 게이트를 부모가 쓰레드로 (claunch-sfyz8)
+
+부모 세션이 자기 자식의 대기 게이트를 사용자 쓰레드에 올린다. 사용자가 그 카드로 답하면 자식 런이
+움직이고, 게이트가 다른 표면(세션 헤더바·알림 카드·CLI)에서 먼저 해소돼도 쓰레드를 읽을 때 카드가
+`answered`/`closed`로 주석되어 버튼을 그리지 않는다.
+
+| 동작 | 경로 | 비고 |
+|---|---|---|
+| 자식 게이트 게시 | MCP `thread_ask(thread_id, gate, scope=<자식 세션>)` → `POST /api/threads/{id}/asks {session, gate, scope, cwd}` | `scope`를 주면 그 슬롯의 게이트를 읽는다. 계약은 자기 게이트 게시와 같다 — text/type/choices 동시 지정은 400 |
+| 게시 권한 | `thread_gates.children_of(manager, actor)` + `_child_scope()` | 자식은 `flow_gates`가 나열하는 범위와 같다: 살아 있는 자식, 또는 exited이지만 held인 자식(claunch-7vf2z). 그 밖의 세션·종료된 자식의 런은 400. 자식의 main 런만 받는다(side·nested 슬롯은 400) |
+| 게이트 해석 | `thread_gates.resolve(..., children={자식: cwd})` | 게이트는 **자식의 디렉터리**에서 읽는다(부모의 cwd가 아니다). `data.gate`에 `child`가 실려 패널과 카드가 어느 세션이 기다리는지 보여 준다 |
+| 답변 적용 | 자기 게이트와 같음 | `apply()`가 자식 런의 `cwd`/`scope`로 `asks.human_approve` / `runtime.select(caller=USER)`를 호출한다 — 자식이 held여도 `human_approve`의 nudge가 그 세션을 깨운다 |
+| 현재성 | 읽기 시 `thread_gates.annotate()` | 자식 게이트 entry도 `(cwd, scope)`로 묶여 그 자식 런의 상태에서 `open`/`answered`/`closed`를 받는다. 다른 표면에서 먼저 답한 경우가 이 경로로 반영된다 |
+
 ## 게스트 (claunch-p9wes)
 
 쓰레드 하나에 다른 세션을 게스트로 초대할 수 있다. 게스트의 역할은 리뷰와 조언이다. 게스트는 그 쓰레드의 작업을

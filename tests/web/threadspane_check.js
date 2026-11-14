@@ -1409,6 +1409,34 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     P.unmount();
   }
 
+  /* a child's gate (claunch-sfyz8): the parent posted its waiting child's
+     gate, so the card's chip names the child -- the person needs to know which
+     session is waiting before they pick. */
+  {
+    const ct = {id: "th-c", session: "boss", title: "Team", status: "open", last_seq: 1,
+                last: {author: "agent", body: "**kid** · **pickme** — which?"}};
+    const cMsgs = [{seq: 1, author: "agent", kind: "ask", body: "**kid** · **pickme** — which?",
+                    at: "2026-11-15T00:00:00+00:00",
+                    data: {type: "choice", choices: ["a", "b"], answer: null,
+                           gate: {kind: "choice", scope: "kid@d", child: "kid",
+                                  instance: "pickme", label: "pickme", prompt: "which?",
+                                  options: [{name: "a", description: "", unavailable: false},
+                                            {name: "b", description: "", unavailable: false}],
+                                  unavailable: [], state: "open", result: null}}}];
+    const capi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "boss", threads: [{...ct}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-c?after=")) doc = {thread: {...ct}, messages: cMsgs};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const ch = document.createElement("div");
+    P.mount(ch, "boss", {api: capi, storageKey: "ck"});
+    await settle();
+    const chip = ch.querySelector(".th-ask").querySelector(".th-ask-gate");
+    assert.ok(chip.text().includes("kid"), "a child's gate names the waiting child on its chip");
+    P.unmount();
+  }
+
   /* resend & revert (claunch-tpbqz): a user message carries hover actions
      that re-type it into the sessions its mentions name -- for a message
      the daemon accepted but a hung or restarted harness never got. A
