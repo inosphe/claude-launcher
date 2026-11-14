@@ -55,6 +55,17 @@ def milestone_spec() -> dict:
     }
 
 
+def add_scope(doc: dict, key: str, fingerprint: str, at: int = 3) -> dict:
+    """A scope added to ``doc``, and to the human check's ``blocked_by`` (a
+    milestone spec's check waits for every scope)."""
+    scope = {"key": key, "title": f"frame {key}", "parent": "milestone",
+             "fingerprint": fingerprint}
+    doc["issues"].insert(at, scope)
+    check = next(i for i in doc["issues"] if i["key"] == "check")
+    check["blocked_by"] = list(check["blocked_by"]) + [key]
+    return scope
+
+
 def by_ref(fb):
     return {i["external_ref"]: i for i in fb.issues.values()}
 
@@ -182,8 +193,7 @@ def test_a_changed_fingerprint_is_refused_before_any_write():
     before = list(fb.calls)
     doc = milestone_spec()
     doc["issues"][2]["fingerprint"] = "rules:c,d@v2"
-    doc["issues"].append({"key": "F3", "title": "frame 3",
-                          "parent": "milestone", "fingerprint": "x"})
+    add_scope(doc, "F3", "x", at=len(doc["issues"]))
     with pytest.raises(wi.SpecRefused) as exc:
         wi.execute(doc, fb)
     assert "issues.F2.fingerprint" in str(exc.value)
@@ -207,8 +217,7 @@ def test_a_new_key_is_added_and_the_rest_reused():
     fb = Board()
     wi.execute(milestone_spec(), fb)
     doc = milestone_spec()
-    doc["issues"].insert(3, {"key": "F3", "title": "frame 3",
-                             "parent": "milestone", "fingerprint": "r:e"})
+    add_scope(doc, "F3", "r:e")
     log = wi.execute(doc, fb)
     created = [r["what"] for r in log if r["result"] == wi.CREATED]
     assert created == ["F3"]
@@ -218,8 +227,7 @@ def test_a_new_key_is_added_and_the_rest_reused():
 def test_an_added_dependency_is_the_only_write():
     fb = Board()
     doc = milestone_spec()
-    doc["issues"].insert(3, {"key": "F3", "title": "frame 3",
-                             "parent": "milestone", "fingerprint": "r:e"})
+    add_scope(doc, "F3", "r:e")
     wi.execute(doc, fb)
     before = len(fb.calls)
     doc = copy.deepcopy(doc)
@@ -264,8 +272,7 @@ def test_a_new_open_blocker_on_started_work_is_held_for_reconciling():
     f2 = by_ref(fb)["spec:shelter-m1:F2"]
     f2["status"], f2["assignee"] = "in_progress", "s-worker"
     doc = milestone_spec()
-    doc["issues"].insert(3, {"key": "F0", "title": "frame 0",
-                             "parent": "milestone", "fingerprint": "r:z"})
+    add_scope(doc, "F0", "r:z")
     doc["issues"][2]["blocked_by"] = ["F1", "F0"]
     log = wi.execute(doc, fb)
     f0 = by_ref(fb)["spec:shelter-m1:F0"]["id"]
@@ -285,13 +292,16 @@ def test_a_new_blocker_on_closed_work_is_only_warned():
     f1 = by_ref(fb)["spec:shelter-m1:F1"]
     f1["status"] = "closed"
     doc = milestone_spec()
-    doc["issues"].insert(3, {"key": "F0", "title": "frame 0",
-                             "parent": "milestone", "fingerprint": "r:z"})
+    add_scope(doc, "F0", "r:z")
     doc["issues"][1]["blocked_by"] = ["F0"]
     before = len(fb.calls)
     log = wi.execute(doc, fb)
     written = fb.calls[before:]
-    assert [c[0] for c in written] == ["create_issue"]  # F0 only
+    check = by_ref(fb)["spec:shelter-m1:check"]["id"]
+    f0 = by_ref(fb)["spec:shelter-m1:F0"]["id"]
+    # F0, and the open human check's edge to it -- nothing on closed F1
+    assert [c[0] for c in written] == ["create_issue", "add_dep"]
+    assert written[1] == ("add_dep", check, f0)
     assert [r["result"] for r in log if r["do"] == "dep"
             and r["what"] == "F1"] == [wi.WARNED]
 
@@ -362,3 +372,82 @@ def test_a_parent_cycle_is_a_validation_error():
     doc["issues"][1]["parent"] = "sub"
     assert any(e.startswith("issues: parent cycle")
                for e in workspec.validate(doc))
+
+
+# --------------------------------------------------------------------------- #
+# the shape of a milestone spec's issues (uegb4.2 first commit: review notes)
+# --------------------------------------------------------------------------- #
+
+def test_a_scope_without_a_fingerprint_is_refused():
+    doc = milestone_spec()
+    del doc["issues"][1]["fingerprint"]
+    assert ("issues.F1.fingerprint: a scope of a milestone spec carries its "
+            "fingerprint") in workspec.validate(doc)
+
+
+@pytest.mark.parametrize("kind", ["bug", "doc", "feature"])
+def test_a_scope_is_a_task(kind):
+    doc = milestone_spec()
+    doc["issues"][1]["type"] = kind
+    assert any(e.startswith("issues.F1.type: a milestone spec holds scopes")
+               for e in workspec.validate(doc))
+
+
+def test_the_human_check_waits_for_every_scope():
+    doc = milestone_spec()
+    doc["issues"][3]["blocked_by"] = ["F1"]
+    assert ("issues.check.blocked_by: the human check waits for every "
+            "scope; missing F2") in workspec.validate(doc)
+
+
+def test_a_chore_of_a_milestone_spec_is_the_humans():
+    doc = milestone_spec()
+    doc["issues"][3]["assignee"] = None
+    assert any(e.startswith("issues.check.assignee:")
+               for e in workspec.validate(doc))
+
+
+def test_a_milestone_spec_holds_at_most_one_human_check():
+    doc = milestone_spec()
+    doc["issues"].append({"key": "check2", "type": "chore", "title": "again",
+                          "parent": "milestone", "assignee": "human",
+                          "blocked_by": ["F1", "F2"]})
+    assert any(e.startswith("issues: a milestone spec holds at most one")
+               for e in workspec.validate(doc))
+
+
+def test_a_partial_milestone_spec_needs_no_human_check():
+    doc = milestone_spec()
+    doc["issues"] = doc["issues"][:2]   # the epic and one scope
+    assert workspec.validate(doc) == []
+
+
+def test_an_adopted_line_needs_no_fingerprint():
+    doc = milestone_spec()
+    doc["issues"].insert(1, {"key": "prev", "title": "M0 scope", "beads": "claunch-abc"})
+    doc["issues"][2]["blocked_by"] = ["prev"]
+    assert workspec.validate(doc) == []
+
+
+@pytest.mark.parametrize("key", ["max_tokens", "tokens_per_run", "maxTokens"])
+def test_a_token_count_is_not_a_credential(key):
+    doc = milestone_spec()
+    doc["planner"][key] = 4096
+    assert workspec.validate(doc) == []
+
+
+def test_the_documented_credential_names_are_the_codes():
+    """docs/work-spec.md lists the refused key segments; the list and the
+    code's set are the same, so neither drifts from the other."""
+    import pathlib
+    import re as _re
+    text = (pathlib.Path(__file__).resolve().parents[1]
+            / "docs" / "work-spec.md").read_text(encoding="utf-8")
+    para = text[text.index("**인증 정보는 받지 않는다**"):]
+    para = para[:para.index("워커는 인증 정보를")]
+    head, _, pairs = para.partition("연이은 두 마디가")
+    singles = set(_re.findall(r"`([a-z]+)`", head.split("마디(")[1]))
+    singles -= {"tokens"}
+    named_pairs = set(_re.findall(r"`([a-z]+_[a-z]+)`", pairs.split("이면")[0]))
+    assert singles == workspec._CREDENTIAL_SEGMENTS
+    assert {tuple(p.split("_")) for p in named_pairs} == workspec._CREDENTIAL_PAIRS

@@ -252,9 +252,11 @@ planner:
 
 claunch 는 이 절을 **해석하지 않는다.** 위 열 칸이 있는지(`format` 은 정수, 나머지는 빈칸
 아닌 문자열)만 검사하고, 다른 키는 그대로 실어 나른다. **인증 정보는 받지 않는다**: 키 이름의
-마디(`_ - .`·대소문자 경계로 자른 것)가 `token`·`secret`·`password`·`auth`·`cookie`·
-`bearer`·`credential`·`apikey` 이거나 `api_key`·`private_key`·`access_key` 이면 어느 깊이에
-있든 검증 오류다. 명세는 사람 사이에 오가는 문서이고 이 절은 보드의 이슈 본문에 그대로
+마디(`_ - .`·대소문자 경계로 자른 것)가 `token`·`secret`·`secrets`·`password`·`passwd`·`pwd`·
+`credential`·`credentials`·`auth`·`authorization`·`cookie`·`cookies`·`bearer`·`apikey` 이거나
+연이은 두 마디가 `api_key`·`private_key`·`access_key` 이면 어느 깊이에 있든 검증 오류다
+(`workspec._CREDENTIAL_SEGMENTS`·`_CREDENTIAL_PAIRS`, 이 목록과 같음을 시험이 잰다).
+`tokens` 는 목록에 없다 — `max_tokens`·`tokens_per_run` 의 `tokens` 는 개수다. 명세는 사람 사이에 오가는 문서이고 이 절은 보드의 이슈 본문에 그대로
 실리기 때문이다. 워커는 인증 정보를 자기 환경에서 얻는다.
 
 `planner:` 가 있으면 다음이 함께 요구된다(`workspec._milestone_errors`):
@@ -266,9 +268,11 @@ claunch 는 이 절을 **해석하지 않는다.** 위 열 칸이 있는지(`for
 - 새로 만드는 다른 이슈는 모두 `parent: milestone` 이다. 스케줄러는 에픽의 직접 자식만
   읽는다(`br ready --parent <에픽>`, 재귀 없음). 에픽은 하나뿐이다. 채택 줄(이전 마일스톤
   선행)은 이 규칙에서 빠진다.
-- 범위 일감은 `type: task` 와 `fingerprint` 를 갖는다. 사람 몫 「한 판 확인」은
-  `type: chore` + `assignee: human`(+ 모든 범위에 `blocked_by`)이다 — 보드에는 담당자 없이
-  `human` 라벨로 생기고, `--type task` 조회에 걸리지 않는다.
+- 범위 일감은 `type: task` 와 `fingerprint` 를 갖는다(없으면 검증 오류). 사람 몫 「한 판
+  확인」은 `type: chore` + `assignee: human` 이고 **모든 범위를 `blocked_by` 로 가진다**(빠진
+  범위가 있으면 검증 오류) — 보드에는 담당자 없이 `human` 라벨로 생기고, `--type task` 조회에
+  걸리지 않는다. chore 는 많아야 하나이고, 범위 일부만 담은 명세에는 없어도 된다. 그 밖의
+  type(bug·doc·feature)은 마일스톤 명세에 둘 수 없다. 채택 줄(`beads:`)은 이 규칙에서 빠진다.
 
 ### decisions · human_steps
 
