@@ -307,7 +307,17 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     let height = "";         // what the box holds now
     let contentH = 30;
     let reads = 0;
-    Object.defineProperty(tbox, "scrollHeight", {configurable: true, get() { reads++; return contentH; }});
+    // A textarea's scrollHeight never reports less than the box's own height,
+    // and that is exactly what makes the reset necessary: without it a box we
+    // made too tall keeps reporting the height we gave it. Modelling the
+    // content height alone would hide that (claunch-xi94z.1.1).
+    Object.defineProperty(tbox, "scrollHeight", {
+      configurable: true,
+      get() {
+        reads++;
+        return Math.max(contentH, parseFloat(height) || 0);
+      },
+    });
     Object.defineProperty(tbox.style, "height", {
       configurable: true,
       get() { return height; },
@@ -344,6 +354,18 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     type("짧게");
     assert.deepEqual(writes, ["auto", "30px"], "a shorter text clears the height, then takes the new one");
     assert.equal(contentH <= 220, true);
+
+    // A same-length edit can drop a line -- "a\nb" replaced by "ab " -- and
+    // the box then has to shrink even though nothing got shorter. Watching
+    // the length alone leaves the two-line height in place (claunch-xi94z.1.1).
+    type("a\nb");
+    assert.equal(tbox.style.height, "50px", "two lines take the two-line height");
+    reset();
+    type("ab ");
+    assert.deepEqual(writes, ["auto", "30px"],
+                     "one line fewer clears the height, then takes the new one");
+    assert.equal(reads, 1, "and it is measured once, not per keystroke");
+    assert.equal(tbox.style.height, "30px", "the box follows the content down");
 
     // The cap is written twice -- BOX_MAX_H here and max-height there -- and
     // the two have to agree or the box scrolls at one height and stops growing
