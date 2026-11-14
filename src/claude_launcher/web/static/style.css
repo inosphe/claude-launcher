@@ -11989,6 +11989,13 @@ body.split-max #term-wf { flex: 1 1 0; }
 .th-guest-role { font-size: 11px; color: #d29922; }
 .th-guest-chip { display: inline-flex; align-items: center; gap: 2px; font-size: 11px; color: #d2a8ff;
   background: #1e1530; border: 1px solid #4b3477; border-radius: 9px; padding: 1px 4px 1px 8px; }
+/* A participant's name is a button that writes its mention into the composer
+   (claunch-4jub5). The owner is named first, then the guests; the button keeps
+   the chip's look so the row still reads as names, not controls. */
+.th-party-name { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+.th-party-name:hover { text-decoration: underline; }
+.th-owner-chip { display: inline-flex; align-items: center; font-size: 11px; color: #79c0ff;
+  background: #0d2233; border: 1px solid #1f4b6e; border-radius: 9px; padding: 1px 8px; }
 .th-guest-x { font: inherit; color: #7d8590; background: none; border: 0; padding: 0 3px; cursor: pointer; }
 .th-guest-x:hover { color: #f85149; }
 .th-invite-input { font: inherit; font-size: 12px; min-width: 0; width: 160px; padding: 2px 6px; color: inherit;

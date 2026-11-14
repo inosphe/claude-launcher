@@ -98,6 +98,9 @@ function makeDoc() {
       addEventListener(k, fn) { (n.handlers[k] ||= []).push(fn); },
       fire(k, e = {}) { (n.handlers[k] || []).forEach((fn) => fn({preventDefault() {}, ...e})); },
       focus() { doc.activeElement = n; },
+      // A textarea reports and takes a caret (claunch-4jub5); a node that was
+      // never given one has no selection, as a box that never had the focus.
+      setSelectionRange(a, b = a) { n.selectionStart = a; n.selectionEnd = b; },
       contains(o) { for (let x = o; x; x = x.parent) if (x === n) return true; return false; },
       all() { return n.children.flatMap((c) => [c, ...c.all()]); },
       querySelector(sel) { return n.querySelectorAll(sel)[0] || null; },
@@ -1217,9 +1220,66 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     P.unmount();
   }
 
-  /* scroll (claunch-br084.1): a redraw that brings a new message keeps the
-     place of a reader who scrolled up, and follows it for a reader at the
-     bottom. */
+  /* participants (claunch-4jub5): the owner is named before its guests, and a
+     click on any participant's name writes its mention into the composer --
+     the point of the feature is that a handle is never typed by hand. */
+  {
+    const party = {id: "th-p", session: "s1", title: "Party", status: "open", last_seq: 2,
+                   guests: [{session: "s2", invited_by: "user"}, {session: "s3", invited_by: "s1"}],
+                   last: {author: "guest", guest: "s2", body: "hello"}};
+    const papi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [party], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-p?after=")) doc = {thread: party, messages: [
+        {seq: 1, author: "agent", body: "open", at: "2026-10-24T00:00:00+00:00"},
+        {seq: 2, author: "guest", guest: "s2", body: "hello", at: "2026-10-24T00:00:01+00:00"}]};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const ph = document.createElement("div");
+    P.mount(ph, "s1", {api: papi, storageKey: "pk"});
+    await settle();
+    const row = ph.querySelector(".th-guests");
+    const names = row.querySelectorAll(".th-party-name").map((n) => n.textContent);
+    assert.deepEqual(names, ["s1", "s2", "s3"], "the owner is named first, then the guests in order");
+    assert.ok(row.querySelector(".th-owner-chip"), "the owner's name is its own chip");
+    assert.equal(row.children[0].classList.contains("th-owner-chip"), true,
+                 "the owner's chip is the first thing in the participants row");
+    assert.equal(row.querySelectorAll(".th-guest-chip .th-party-name").length, 2,
+                 "each guest keeps its name inside its chip");
+    // a click writes the mention at the caret and leaves the caret after it
+    const box = ph.querySelector(".th-compose textarea");
+    box.value = "abc def";
+    box.selectionStart = 4;
+    box.selectionEnd = 4;
+    row.querySelectorAll(".th-party-name")[1].fire("click");
+    assert.equal(box.value, "abc @s2 def", "the mention lands at the caret");
+    assert.equal(box.selectionStart, 8, "the caret sits after the mention and its space");
+    assert.equal(ph.querySelector(".th-compose textarea"), box, "the box keeps its focus target");
+    assert.equal(typeof box.focus, "function", "the composer can take the focus back");
+    // the owner can be named the same way, and a name already there is not written twice
+    row.querySelectorAll(".th-party-name")[0].fire("click");
+    assert.equal(box.value, "abc @s2 @s1 def", "the owner's mention lands at the caret too");
+    const once = box.value;
+    box.selectionStart = box.selectionEnd = once.length;
+    row.querySelectorAll(".th-party-name")[1].fire("click");
+    assert.equal(box.value, once, "an existing mention of that session is not repeated");
+    P.unmount();
+  }
+
+  /* hasMention: a handle ends where a handle can no longer go, so s2 is not
+     read out of s22, and an email's @ is not a mention (claunch-4jub5). */
+  {
+    assert.equal(P.hasMention("@s2 hello", "s2"), true);
+    assert.equal(P.hasMention("hi @s2", "s2"), true);
+    assert.equal(P.hasMention("(@s2)", "s2"), true);
+    assert.equal(P.hasMention("@s22", "s2"), false, "a longer handle is another session");
+    assert.equal(P.hasMention("@s2-rev", "s2"), false, "the suffix belongs to the handle");
+    assert.equal(P.hasMention("mail@s2.com", "s2"), false, "the @ of an address is not a mention");
+    assert.equal(P.hasMention("", "s2"), false);
+    assert.equal(P.hasMention("@all", "s2"), false);
+  }
+
+
   {
     const st = {id: "th-sc", session: "s1", title: "Scroll", status: "open", last_seq: 1,
                 last: {author: "agent", body: "one"}};
