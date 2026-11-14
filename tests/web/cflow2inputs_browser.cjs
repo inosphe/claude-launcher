@@ -420,24 +420,39 @@ const OPTIONS = {
 
     // ---- the breakpoint: 640px of form width is one column --------------
     // The issue's rule is "640px or narrower -> one column", and a value in
+    // ---- the breakpoint: 640px of form width is one column --------------
+    // The issue's rule is "640px or narrower -> one column", and a value in
     // style.css that drifts from it is invisible without this: the band it
     // leaves out is a form a few pixels too narrow to hold two controls.
+    // The measured side is the form's host, not the form (claunch-1u4zq): a
+    // named container carries inline-size containment, which computes its own
+    // element's intrinsic width as zero, so `session-form` moved to `#new-view`
+    // and the modal box. The form fills its host (page: 100% up to 1100px,
+    // dialog: the box), so the two widths cross these breakpoints together;
+    // the form's own width is asserted beside the host to keep that honest.
     await page.setViewportSize({ width: 1440, height: 900 });
-    for (const [formWidth, columns] of [[640, 1], [641, 2]]) {
+    for (const [hostWidth, columns] of [[640, 1], [641, 2]]) {
       const got = await page.evaluate((w) => {
-        const form = document.getElementById('new-session');
-        form.style.width = `${w}px`;
+        const view = document.getElementById('new-view');
+        const viewStyle = getComputedStyle(view);
+        // The container query measures the host's content box, so the width
+        // it is given is the target plus the padding inside it.
+        const padding = parseFloat(viewStyle.paddingLeft) + parseFloat(viewStyle.paddingRight);
+        view.style.width = `${w + padding}px`;
         const box = document.getElementById('new-inputs');
         return {
-          formWidth: form.clientWidth,
+          hostWidth: view.clientWidth
+            - parseFloat(viewStyle.paddingLeft) - parseFloat(viewStyle.paddingRight),
+          formWidth: document.getElementById('new-session').clientWidth,
           columns: getComputedStyle(box).gridTemplateColumns
             .split(/\s+/).filter(Boolean).length,
         };
-      }, formWidth);
+      }, hostWidth);
       assert.equal(got.columns, columns,
-        `${formWidth}px of form width is ${columns} column(s), measured on ${got.formWidth}px`);
+        `${hostWidth}px of form width is ${columns} column(s)`
+        + ` (host ${got.hostWidth}px, form ${got.formWidth}px)`);
     }
-    await page.evaluate(() => { document.getElementById('new-session').style.width = ''; });
+    await page.evaluate(() => { document.getElementById('new-view').style.width = ''; });
 
     // ---- the box's other two hosts (claunch-zkknn) ----------------------
     // This box is drawn in three places: the new-session form, the run page's
