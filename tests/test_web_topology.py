@@ -527,6 +527,7 @@ CHECKS = [
         "workspacegate_check.js",
         "ptyhostbadge_check.js",
         "statusline_check.js",
+        "rendermeter_check.js",
         "ptyhostsetting_check.js",
         "testoutputdir_check.js",
         "looplagsetting_check.js",

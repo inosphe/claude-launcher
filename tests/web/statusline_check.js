@@ -356,7 +356,7 @@ function full() {
   const overlay = header.slice(header.indexOf('id="status-overlay"'));
   check("the badges live inside the overlay",
         ["relay-badge", "latency-badge", "p2p-badge", "pty-host-badge", "gil-badge",
-         "sysperf-badge"]
+         "sysperf-badge", "render-badge"]
           .every((id) => overlay.includes(`id="${id}"`)), overlay.slice(0, 200));
   check("the one line is a button with the overlay it controls",
         /<button id="status-line"[^>]*aria-controls="status-overlay"/.test(header));

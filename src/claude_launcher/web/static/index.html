@@ -201,6 +201,11 @@
                  (claunch-zuk0b, claunch-frgt1), drawn by sysperf-page.js; a link
                  to the System performance page. -->
             <a id="sysperf-badge" class="badge hidden" href="#/sysperf"></a>
+            <!-- What this tab spent drawing itself (claunch-k2ewx): long
+                 tasks, input-to-paint and long frames, measured in the page
+                 by render-meter.js. The numbers a DevTools trace gives;
+                 the recalc counts and their cause stay in the trace. -->
+            <span id="render-badge" class="badge hidden"></span>
           </div>
           <div id="status-detail" class="status-detail"></div>
           <div id="p2p-menu" class="hidden"></div>
@@ -2150,6 +2155,7 @@
 <script src="static/profile-usage.js"></script>
 <script src="static/sysperf-page.js"></script>
 <script src="static/status-line.js"></script>
+<script src="static/render-meter.js"></script>
 <script src="static/p2p.js"></script>
 <script src="static/app.js"></script>
 <script src="static/toolbar.js"></script>

@@ -21,7 +21,7 @@
 
   const BADGES = [
     "relay-badge", "latency-badge", "p2p-badge", "pty-host-badge", "gil-badge",
-    "sysperf-badge",
+    "sysperf-badge", "render-badge",
   ];
   // What each group of detail is about, in the overlay's own words.
   const NAME = {
@@ -31,6 +31,7 @@
     "pty-host-badge": "pty host",
     "gil-badge": "python",
     "sysperf-badge": "machine",
+    "render-badge": "render",
   };
   // The class each badge grades itself with, and what that grade is worth
   // when the line takes the worst of them for its dot.
