@@ -27695,6 +27695,54 @@ function openCli() {
   cliRefit(0);
 }
 
+/* Which renderer this tab's terminals actually ended up on (claunch-k2ewx.1).
+
+   attachGpuRenderer can fail in two ways that look the same on screen and
+   are not: the browser never hands over the addon, or it hands one over and
+   later takes the context back, at which point the addon is disposed and
+   xterm draws DOM rows again. Either way the terminal keeps working at the
+   old cost, so the render meter's numbers cannot say which path is running
+   -- and that is the first thing to know before reading a slow number as a
+   problem with the GPU path.
+
+   The reading is stored on each terminal, because this tab holds two (the
+   session terminal and the CLI terminal) and either can lose its context
+   on its own. The registry is on globalThis for two reasons: render-meter.js
+   loads before this file and reads it at paint time, and
+   tests/web/gpurender_check.js slices attachGpuRenderer out and runs it
+   alone, so that function must not need anything else defined here. */
+if (!globalThis.RendererState) {
+  const WORDS = {
+    webgl: "WebGL canvas",
+    lost: "DOM rows (the WebGL context was lost and the addon was disposed)",
+    unsupported: "DOM rows (this browser gave the terminal no WebGL renderer)",
+  };
+  const read = (t, name) => {
+    const kind = t && t.__rendererKind;
+    return kind ? `${name} ${WORDS[kind] || kind}` : `${name} not open in this tab`;
+  };
+  globalThis.RendererState = {
+    note(kind, t) {
+      if (!t || typeof t !== "object") return;
+      try { t.__rendererKind = kind; } catch { return; }
+      // A renderer change is news to the meter even when nothing slow has
+      // happened, so its repaint is asked for here.
+      try { globalThis.RenderMeter?.touch?.(); } catch {}
+    },
+    status() {
+      const kinds = [term, cliTerm]
+        .map((t) => (t && t.__rendererKind) || "")
+        .filter(Boolean);
+      if (!kinds.length) return "none";
+      const uniq = [...new Set(kinds)];
+      return uniq.length === 1 ? uniq[0] : "mixed";
+    },
+    line() {
+      return `${read(term, "session terminal")}; ${read(cliTerm, "CLI terminal")}`;
+    },
+  };
+}
+
 /* Draw a terminal on a WebGL canvas instead of xterm's default DOM rows.
    The DOM renderer rewrites a row's spans for every line of output, and each
    rewrite is a mutation that every content script observing the page walks
@@ -27706,13 +27754,22 @@ function openCli() {
    is disposed and xterm falls back to its DOM renderer by itself -- the
    terminal keeps working, only at the old cost. */
 function attachGpuRenderer(t) {
-  if (typeof WebglAddon === "undefined" || !WebglAddon.WebglAddon) return null;
+  const state = globalThis.RendererState;
+  if (typeof WebglAddon === "undefined" || !WebglAddon.WebglAddon) {
+    if (state) state.note("unsupported", t);
+    return null;
+  }
   try {
     const gl = new WebglAddon.WebglAddon();
-    gl.onContextLoss(() => { try { gl.dispose(); } catch {} });
+    gl.onContextLoss(() => {
+      try { gl.dispose(); } catch {}
+      if (state) state.note("lost", t);
+    });
     t.loadAddon(gl);
+    if (state) state.note("webgl", t);
     return gl;
   } catch {
+    if (state) state.note("unsupported", t);
     return null;
   }
 }
