@@ -30,6 +30,8 @@ T15 a resend appends ``data.resent_at`` and a revert sets
    is not the user's
 """
 
+import re
+
 import pytest
 
 from claude_launcher.threads import store as S
@@ -475,7 +477,11 @@ def test_t10_a_v5_database_is_rebuilt_to_v6_with_its_rows(tmp_path):
     S.ThreadStore(path)                                           # a second open is a no-op
     assert len(st.read("th-aaaaaa")["messages"]) == 3
     with sqlite3.connect(str(path)) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 6
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 7
+    # v7 (claunch-vkkmp): the rows written before the column existed get an
+    # id too, derived from their seq so the backfill cannot collide.
+    ids = [m["id"] for m in st.read("th-aaaaaa")["messages"]]
+    assert ids[:2] == ["m-00000005", "m-00000007"] and re.fullmatch(r"m-[0-9a-f]{8}", ids[2])
 
 
 def test_t11_the_agent_asks_and_the_user_answers(st):
@@ -721,3 +727,49 @@ def test_copy_session_carries_open_threads_and_their_messages(st):
     assert st.get(tid)["session"] == "s1"
 
     assert st.copy_session("nobody", "x") == 0
+
+
+def test_a_message_has_an_id_and_a_reply_names_one(st):
+    """claunch-vkkmp: every message carries a store-wide id, and a reply holds
+    the id of the message it answers -- one that names no message of the
+    thread is refused."""
+    tid = st.open("s1", "s1", "Deploy plan", "first")["thread"]["id"]
+    other = st.open("s1", "s1", "Other")["thread"]["id"]
+    first = st.read(tid)["messages"][0]
+    assert re.fullmatch(r"m-[0-9a-f]{8}", first["id"]) and "reply_to" not in first
+
+    reply = st.post("s1", tid, "second", reply_to=first["id"])["message"]
+    assert reply["reply_to"] == first["id"] and reply["id"] != first["id"]
+    # every id in the store is distinct
+    ids = [m["id"] for m in st.read(tid)["messages"]] + [m["id"] for m in st.read(other)["messages"]]
+    assert len(ids) == len(set(ids)) == 2
+
+    # a seq names the same message, for a caller that holds one
+    by_seq = st.post("s1", tid, "third", reply_to=first["seq"])["message"]
+    assert by_seq["reply_to"] == first["id"]
+
+    # a reply to a message of another thread, or to nothing, is refused
+    with pytest.raises(S.NotFound):
+        st.post("s1", tid, "x", reply_to=st.read(other)["messages"][0]["id"] if st.read(other)["messages"]
+                else "m-00000000")
+    with pytest.raises(S.NotFound):
+        st.post("s1", tid, "x", reply_to="m-00000000")
+    with pytest.raises(S.NotFound):
+        st.post("s1", tid, "x", reply_to="not-an-id")
+
+    assert st.by_mid(tid, first["id"])["seq"] == first["seq"]
+    assert st.by_mid(other, first["id"]) is None
+
+
+def test_a_forked_thread_copies_replies_onto_its_own_ids(st):
+    """claunch-vkkmp: a copy's messages get fresh ids and its replies point
+    at the copy's ids -- naming an origin message never reaches the copy."""
+    tid = st.open("s1", "s1", "Plan", "first")["thread"]["id"]
+    first = st.read(tid)["messages"][0]
+    st.post("s1", tid, "second", reply_to=first["id"])
+
+    assert st.copy_session("s1", "s2") == 1
+    copied = st.read(st.list("s2")["threads"][0]["id"])["messages"]
+    assert [m["body"] for m in copied] == ["first", "second"]
+    assert copied[0]["id"] != first["id"]
+    assert copied[1]["reply_to"] == copied[0]["id"]

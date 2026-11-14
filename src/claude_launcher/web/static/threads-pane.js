@@ -841,9 +841,11 @@ globalThis.ThreadsPane = (() => {
     // Written down before the request: a reload from here until the answer
     // still shows the message (restoreDrafts).
     cacheDraft(tid, {text, files: docs, imageCount: pics.length, at: Date.now(), base});
+    const replyTo = replying.get(tid);
     return once(tid, () => act(async () => {
       const body = {text};
       if (askQa) body.ask_qa = true;
+      if (replyTo) body.reply_to = replyTo.id;
       let res;
       try {
         await stageAll(tid, body);
@@ -860,6 +862,7 @@ globalThis.ThreadsPane = (() => {
       pending.delete(tid);
       uncacheDraft(tid);   // the daemon answered: the message is its own now
       dropAttached(tid);
+      if (replyTo) replying.delete(tid);   // the reply is in the thread now
       notice = deliveryNotice(res);
     }));
   }
@@ -1178,6 +1181,69 @@ globalThis.ThreadsPane = (() => {
     return n ? `재전송 ${n}회` : "";
   }
 
+  /* Reply targets (claunch-vkkmp): the message the composer is answering, per
+     thread. `thread_reply`'s counterpart in the pane -- a message sent with
+     `reply_to` quotes the message it answers, and a reply that names no
+     session is delivered to that message's author. */
+  const replying = new Map();   // tid -> {id, who, excerpt}
+
+  function excerptOf(m) {
+    const line = (m && typeof m.body === "string" ? m.body : "").split("\n").map((s) => s.trim()).find(Boolean);
+    return line ? (line.length > 90 ? line.slice(0, 89) + "…" : line) : "";
+  }
+
+  function quoteOf(reply) {
+    const box = node("div", "th-quote");
+    box.append(node("span", "th-quote-id", reply.id || ""));
+    box.append(node("span", "th-quote-who", (reply.who || "") + (reply.who ? " · " : "")));
+    box.append(node("span", "th-quote-text", reply.excerpt || "(내용 미리보기 없음)"));
+    if (reply.seq) {
+      const go = node("button", "th-quote-go", "원문");
+      go.type = "button";
+      go.title = "이 메시지로 이동";
+      go.addEventListener("click", () => {
+        const el = host && host.querySelector(`.th-msg[data-mid="${reply.id}"]`);
+        if (el && el.scrollIntoView) el.scrollIntoView({block: "center"});
+      });
+      box.append(go);
+    }
+    return box;
+  }
+
+  function whoOf(m, t) {
+    if (m.author === "guest") return m.guest || "게스트";
+    return m.author === "agent" ? (t && t.session) || name : "나";
+  }
+
+  /* What a stored message contributes to its bubble: its id (always) and,
+     for a reply, the message it answers -- resolved here when the read
+     carried it, else named by id alone. */
+  function msgExtra(t, m) {
+    const extra = {id: m.id || ""};
+    if (m.reply_to) {
+      const origin = m.reply_to_message
+        || (convo && convo.messages || []).find((x) => x.id === m.reply_to);
+      extra.reply = {
+        id: m.reply_to,
+        seq: origin ? origin.seq : null,
+        who: origin ? whoOf(origin, t) : "",
+        excerpt: origin ? excerptOf(origin) : "",
+      };
+    }
+    return extra;
+  }
+
+  function replyButton(tid, m, t) {
+    const b = node("button", "th-act th-act-reply", "답장");
+    b.type = "button";
+    b.title = "이 메시지에 답장합니다 — 보내는 메시지가 이 메시지를 인용하고, 멘션이 없으면 이 메시지 작성자에게 전달됩니다.";
+    b.addEventListener("click", () => {
+      replying.set(tid, {id: m.id, who: whoOf(m, t), excerpt: excerptOf(m)});
+      render();
+    });
+    return b;
+  }
+
   function msgActions(tid, m) {
     if (m.author !== "user") return [];
     const again = node("button", "th-act", "재전송");
@@ -1202,14 +1268,20 @@ globalThis.ThreadsPane = (() => {
     return mark;
   }
 
-  function bubble(author, text, when, state, images = [], files = [], tid = "", who = "", actions = [], flag = "", tag = null) {
+  function bubble(author, text, when, state, images = [], files = [], tid = "", who = "", actions = [], flag = "", tag = null, extra = null, reply = null) {
     const row = node("div", `th-msg th-${author}`);
     if (state) row.classList.add(`th-${state}`);
+    if (extra && extra.id && row.setAttribute) row.setAttribute("data-mid", extra.id);
     const meta = node("div", "th-msg-meta");
     const mark = guestMark(tag);
     if (mark) meta.append(mark);
     meta.append(node("span", "th-msg-who", who || (author === "agent" ? name : "나")));
     if (when) meta.append(node("span", "th-msg-at", when));
+    if (extra && extra.id) {
+      const id = node("span", "th-msg-id", extra.id);
+      id.title = "메시지 id — 답장할 때 이 id로 이 메시지를 가리킵니다";
+      meta.append(id);
+    }
     if (flag) {
       const f = node("span", "th-msg-flag", flag);
       if (flag === "reverted") f.title = "사용자가 이 메시지를 revert함 — 이전 전달분은 무시하라는 안내와 함께 다시 보냈습니다";
@@ -1218,12 +1290,18 @@ globalThis.ThreadsPane = (() => {
     if (state === "sending") meta.append(node("span", "th-msg-state", "전송 중…"));
     if (state === "draft") meta.append(node("span", "th-msg-state", "전송 중… · 서버 응답 전 임시 보관"));
     if (state === "failed") meta.append(node("span", "th-msg-state", "전송 실패 — 입력창에 되돌렸습니다"));
+    if (reply) {
+      const box = node("span", "th-reply-actions");
+      box.append(reply);
+      meta.append(box);
+    }
     if (actions.length) {
       const box = node("span", "th-msg-actions");
       box.append(...actions);
       meta.append(box);
     }
     row.append(meta);
+    if (extra && extra.reply) row.append(quoteOf(extra.reply));
     if (text || !(images.length || files.length)) row.append(bodyOf(text));
     if (images.length) row.append(picturesOf(images));
     if (files.length) row.append(filesOf(tid, files));
@@ -1332,6 +1410,11 @@ globalThis.ThreadsPane = (() => {
        the pane shows several threads' worth of cards, and "which session is
        waiting" is the first thing the person needs. */
     if (gate) meta.append(node("span", "th-ask-gate", gate.child ? `게이트 · ${gate.child}` : "게이트"));
+    if (m.id) {
+      const id = node("span", "th-msg-id", m.id);
+      id.title = "메시지 id — 답장할 때 이 id로 이 메시지를 가리킵니다";
+      meta.append(id);
+    }
     meta.append(node("span", "th-ask-type",
                      gate ? (type === "approve" ? "승인 요청" : "선택") : (ASK_TYPE_LABEL[type] || type)),
                 node("span", "th-msg-at", stamp(m.at)));
@@ -1861,7 +1944,8 @@ globalThis.ThreadsPane = (() => {
       if ((m.data || {}).fleet_proposal) { msgs.append(proposalBubble(t, m)); continue; }
       const tag = m.author === "guest" ? tags.get(m.guest) : null;
       msgs.append(bubble(m.author, m.body, stamp(m.at), "", (m.images || []).map((i) => imageSrc(t.id, i.name)),
-                         m.files || [], t.id, speaker(m, t.session), msgActions(t.id, m), msgFlag(m), tag));
+                         m.files || [], t.id, speaker(m, t.session), msgActions(t.id, m), msgFlag(m), tag,
+                         msgExtra(t, m), m.id ? replyButton(t.id, m, t) : null));
     }
     msgs._thread = t.id;
     msgs._drawn = n;
@@ -1888,6 +1972,19 @@ globalThis.ThreadsPane = (() => {
     const nGuests = (t.guests || []).length;
     const box = textBox("th-text", t.id, nGuests ? `${t.session}와 게스트 ${nGuests}명에게 보내기` : `${t.session || name}에게 보내기`,
                         submit, 1);
+    const target = replying.get(t.id);
+    if (target) {
+      const chip = node("div", "th-reply-chip");
+      chip.append(node("span", "th-reply-to", `${target.who || target.id}에게 답장`),
+                  node("span", "th-reply-id", target.id));
+      if (target.excerpt) chip.append(node("span", "th-reply-excerpt", target.excerpt));
+      const drop = node("button", "th-reply-cancel", "×");
+      drop.type = "button";
+      drop.title = "답장 취소";
+      drop.addEventListener("click", () => { replying.delete(t.id); render(); });
+      chip.append(drop);
+      compose.append(chip);
+    }
     const foot = node("div", "th-compose-foot");
     foot.append(...pickButton(t.id), node("span", "th-hint", "Enter 전송 · Shift+Enter/Ctrl+J 줄바꿈 · markdown 지원 · 이미지 붙여넣기 · 📎 파일 첨부"));
     const go = node("button", "term-btn th-send", sending ? "전송 중…" : "보내기");
@@ -1970,7 +2067,8 @@ globalThis.ThreadsPane = (() => {
                                             inflight.has(convo.id), pending.get(convo.id) || null,
                                             (attached.get(convo.id) || []).length,
                                             editing, inflight.has(RENAME),
-                                            lastUser ? inflight.has(`resend:${convo.id}:${lastUser.seq}`) : false]
+                                            lastUser ? inflight.has(`resend:${convo.id}:${lastUser.seq}`) : false,
+                                            replying.get(convo.id) || null]
                                            : null);
     if (mainSig === drawn.main && main.firstChild) return;
     if (typingIn(main.querySelector(".th-guests"))) return;

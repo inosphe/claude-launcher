@@ -1623,6 +1623,58 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     store.delete("k:pending");
   }
 
+  /* message ids and replies (claunch-vkkmp): every bubble shows its id, a
+     reply action puts the message it answers in the composer's chip, and
+     the send carries reply_to -- while a message that answers another draws
+     the quoted line above its own text. */
+  {
+    const mt = {id: "th-m", session: "s1", title: "무게중심", status: "open",
+                last_seq: 2, last: {author: "agent", body: "B로 갑니다"}};
+    const mMsgs = [
+      {seq: 1, id: "m-1111aaaa", author: "user", body: "어디에 두죠?", at: "2026-10-29T00:00:00+00:00"},
+      {seq: 2, id: "m-2222bbbb", author: "agent", body: "B로 갑니다", at: "2026-10-29T00:00:01+00:00",
+       reply_to: "m-1111aaaa",
+       reply_to_message: {seq: 1, id: "m-1111aaaa", author: "user", body: "어디에 두죠?"}},
+    ];
+    const mcalls = [];
+    const mapi = async (p, opts = {}) => {
+      mcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...mt}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-m?after=")) doc = {thread: {...mt}, messages: mMsgs.slice()};
+      else if (p.endsWith("/messages")) doc = {thread: {...mt}, message: {seq: 3, id: "m-3333cccc", author: "user",
+                                                                         body: "그럼 B로", reply_to: "m-2222bbbb"}};
+      else doc = {thread: {...mt}};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const mh = document.createElement("div");
+    P.mount(mh, "s1", {api: mapi, storageKey: "mk"});
+    await settle();
+    const rows = mh.querySelectorAll(".th-msg");
+    assert.deepEqual(rows.map((r) => (r.querySelector(".th-msg-id") || {}).textContent),
+                     ["m-1111aaaa", "m-2222bbbb"], "every bubble shows its message id");
+    const quoted = rows[1].querySelector(".th-quote");
+    assert.ok(quoted, "a reply draws the quoted message");
+    assert.ok(quoted.text().includes("m-1111aaaa") && quoted.text().includes("어디에 두죠?"),
+              "the quote names the id and what it said");
+    const reply = rows[1].querySelector(".th-reply-actions .th-act");
+    assert.equal(reply.textContent, "답장");
+    reply.fire("click");
+    await settle();
+    const chip = mh.querySelector(".th-reply-chip");
+    assert.ok(chip, "the composer says what the next message answers");
+    assert.ok(chip.text().includes("m-2222bbbb"), "the chip carries the target id");
+    mh.querySelector(".th-text").value = "그럼 B로";
+    mh.querySelector(".th-text").fire("input");
+    mh.querySelector(".th-send").fire("click");
+    await settle();
+    const sent = mcalls.find((c) => c[0] === "POST" && c[1].endsWith("/messages"));
+    assert.deepEqual(sent && sent[2], {text: "그럼 B로", reply_to: "m-2222bbbb"},
+                     "the reply carries the id it answers");
+    assert.ok(!mh.querySelector(".th-reply-chip"), "the chip goes once the reply is in");
+    P.unmount();
+  }
+
   /* wiring */
   assert.ok(html.includes('id="term-threadsbtn"'));
   assert.ok(html.indexOf('src="static/threads-pane.js"') > 0

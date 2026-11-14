@@ -19,6 +19,18 @@ in the terminal as usual.
   parallel line of work to report on).
 - `thread_close` settles one.
 
+### Message ids and replies
+
+Every message carries a short id (`m-xxxxxxxx`): a `thread_read` entry reports
+it as `id`, and the block typed into your terminal shows it as
+`(message m-xxxxxxxx)`. `thread_reply(reply_to="m-xxxxxxxx")` answers that one
+message: the reply quotes it, and when it names no session it is delivered to
+**that message's author** rather than to the thread's owner — answering a
+guest's question reaches the guest. A mention (`@<session>`, `@all`, `@user`)
+still decides the target when the reply carries one. Use it whenever your
+answer is about one earlier message; a reply the user makes from the pane
+carries the same reference.
+
 ### Asking the user: thread_ask vs qa_ask
 
 `thread_ask` asks the user a simple question in a thread — `type` 'approve'
