@@ -7,6 +7,7 @@ creates nothing, the attach leader check, and the CLI's dry-run commands.
 from __future__ import annotations
 
 import copy
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -123,9 +124,14 @@ def _spawns(fb):
     return {c[2]["handle"]: (c[1], c[2]) for c in fb.calls if c[0] == "spawn"}
 
 
-def test_shared_import_builds_board_mesh_and_agents():
+def test_shared_import_builds_board_mesh_and_agents(tmp_path):
     fb = FakeBackend()
-    log = wi.execute(example(), fb, leader_choice="shared:s29", base_dir="/ws")
+    # The workspace is a repository root, so its sessions still get their
+    # own worktrees (a workspace below a root does not: claunch-1yeul,
+    # tests/test_workspec_workspace_cwd.py).
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    log = wi.execute(example(), fb, leader_choice="shared:s29",
+                     base_dir=str(tmp_path))
     by_ref = {i["external_ref"]: i for i in fb.issues.values()}
     assert len(by_ref) == 6  # 2 contracts + frame + W1 + W2 + human
     frame, w1, w2 = (by_ref[f"spec:night-sense:{k}"] for k in ("frame", "W1", "W2"))

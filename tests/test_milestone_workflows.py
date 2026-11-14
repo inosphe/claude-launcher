@@ -62,3 +62,16 @@ def test_the_scheduler_names_the_fixed_query_without_recursion():
     assert "br ready --parent <에픽> --unassigned --type task" in body
     assert "--recursive" not in body.replace("재귀 옵션", "")
     assert " ".join(milestone.ready_args("<에픽>")) in body.replace("\n#   ", " ")
+
+
+def test_the_scope_run_works_in_its_own_worktree_of_the_planner_repo():
+    """Sessions of a spec that names a workspace share it as their cwd
+    (claunch-1yeul). The scope run cuts a worktree of the planner's repo
+    per scope and never switches branches where it stands."""
+    body = " ".join(text("milestone-scope-v2").split())
+    assert "worktree add -B <작업 브랜치> <작업 디렉터리>" in body
+    assert "$CLAUNCH_SCRATCH/scope-${params.issue}" in body
+    assert "git switch -C" not in body
+    assert "--root ${result.rebase.value.workdir}" in body
+    rebase = chart("milestone-scope-v2").nodes["rebase"]
+    assert "workdir" in str(rebase.props.get("returns"))
