@@ -232,7 +232,7 @@ epic 은 sub-lead 만 가질 수 있다. sub-lead 는 epic 을 주 이슈로 잡
 
 `planner:` 가 있는 명세는 **마일스톤 명세**다. 계획 도구(gds6)의 마일스톤 하나를 에픽 하나와
 그 아래 범위 일감들로 보드에 올린다. 에이전트 없이(`leader: none`, `agents` 없음) 쓰고,
-일감 배정은 Fleet 실행의 마일스톤 스케줄러가 한다(uegb4.2). 합의는 gds6 스레드 th-1a6429
+일감 배정은 Fleet 실행의 마일스톤 스케줄러가 한다(`docs/milestone.md`, uegb4.2). 합의는 gds6 스레드 th-1a6429
 seq 8234·8237·8239, 칸 이름의 계약은 claunch-workspec-ready-dispatcher-uegb4.1 의
 `CONTRACT` 코멘트다.
 
@@ -249,6 +249,9 @@ planner:
   integration_branch: milestone/shelter-M1   # 통합 브랜치
   command: gds6-work                # 워커가 부를 명령 이름
 ```
+
+스케줄러가 쓰는 선택 키 하나가 있다: `candidate_test` — 병합 후보에서 돌릴 시험 명령
+(`docs/milestone.md` 3절). 위 열 칸과 달리 검사하지 않는다.
 
 claunch 는 이 절을 **해석하지 않는다.** 위 열 칸이 있는지(`format` 은 정수, 나머지는 빈칸
 아닌 문자열)만 검사하고, 다른 키는 그대로 실어 나른다. **인증 정보는 받지 않는다**: 키 이름의
@@ -534,6 +537,7 @@ agent 판정을 한다. 웹만 막히고 CLI 로 새는 길을 남기지 않는�
 | 실행기(보드 쓰기, 메시 생성, spawn, 연결)와 `claunch spec check/plan/import` CLI | 구현됨, `src/claude_launcher/workspec_import.py`, `tests/test_workspec_import.py` |
 | 리더 없는 트리(`leader: none`, `parent: none`, `coordinator`, `inputs`, `start_issue`, `project`) | 구현됨, `tests/test_workspec.py` G 절, `tests/test_fleet.py` |
 | 마일스톤 명세(`planner`, 마일스톤 에픽, `fingerprint`, 쓰기 전 재import 검사, 부모 미해결 거절) | 구현됨, `tests/test_workspec_milestone.py` (claunch-workspec-ready-dispatcher-uegb4.1) |
+| 마일스톤 스케줄러·워커 워크플로, Fleet `milestone` 프리셋 | 구현됨, `docs/milestone.md`, `tests/test_milestone.py`·`test_milestone_workflows.py` (claunch-workspec-ready-dispatcher-uegb4.2) |
 | 웹 UI 에서 명세 검증·plan·import | 구현됨. 대시보드 `#/spec`(`web/static/spec-page.js`), API `POST /api/spec/check·plan·import`(`daemon/spec_api.py`), `tests/test_spec_api.py`, `tests/web/specpage_check.js` |
 | 서브롤 stance 를 브리핑에 싣기(현재는 태스크 앞 prompt 로 대신함) | 후속 작업. 관련: `claunch-a6azt` |
 | gds6 issue-gen 이 이 명세를 직접 내보내는 출력기 | gds6 브랜치 `s90-gds6-workspec-export` 에 있음, gds6 master 미머지(`claunch-j8hhs`) |

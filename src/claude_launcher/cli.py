@@ -29,6 +29,7 @@ from . import (
     cli_gate,
     cli_keys,
     cli_loops,
+    cli_milestone,
     cli_mesh,
     cli_operators,
     cli_plugins,
@@ -2036,6 +2037,7 @@ def build_parser() -> argparse.ArgumentParser:
     cli_gate.register(sub)
     cli_delayed_sweep.register(sub)
     cli_spec.register(sub)
+    cli_milestone.register(sub)
     cli_sim.register(sub)
     cli_shell.register(sub)
     cli_commits.register(sub)

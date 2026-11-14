@@ -8,6 +8,8 @@ import yaml
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+import pytest
+
 from claude_launcher import fleet, workspaces
 from claude_launcher.daemon import actors, fleet_api
 from test_workspec_import import FakeBackend
@@ -111,3 +113,26 @@ def test_launch_imports_the_tree_and_refuses_an_agent(home, tmp_path):
     assert [(p, b["handle"]) for _, p, b in spawns] == [
         (None, "coord"), ("s-coord", "lead1"), ("s-lead1", "lead1-w1")]
     assert spawns[0][2]["profile"] == "sr"
+
+
+@pytest.mark.parametrize("exc, resumable", [
+    (lambda: __import__("claude_launcher.workspec_import", fromlist=["x"])
+     .SpecRefused("issues.W1.fingerprint: differs"), False),
+    (lambda: RuntimeError("spawn failed"), True),
+])
+def test_a_launch_stop_is_resumable_unless_the_rerun_checks_refused(
+        home, tmp_path, monkeypatch, exc, resumable):
+    """The Spec page's rule (spec_api): a refusal wrote nothing and refuses
+    again for the same spec, so the page must not offer to continue it."""
+    from claude_launcher import workspec_import
+    _workspace(tmp_path)
+
+    def stop(*_a, **_k):
+        raise exc()
+    monkeypatch.setattr(workspec_import, "execute", stop)
+
+    async def scenario(call):
+        out = await call("POST", "launch", {"preset": fleet.DEFAULT_NAME,
+                                            "launch": {**LAUNCH, "workspace": "ws"}}, 409)
+        assert out["resumable"] is resumable
+    _run(scenario)

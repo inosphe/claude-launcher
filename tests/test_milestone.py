@@ -1,0 +1,491 @@
+"""The milestone scheduler's steps (claunch-workspec-ready-dispatcher-uegb4.2).
+
+Issue evidence: ③ the same spec name finds the same epic (and none is made),
+④ a candidate that fails its test leaves the integration ref and the scope
+untouched, ⑥ the human check is never assigned and is requested only when
+every scope is closed, ⑦ a decision-wait scope stays while others proceed,
+and the fixed ready query returns no grandchild.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from claude_launcher import milestone, workspec_import
+
+NAME = "shelter-M1"
+PLANNER = {"format": 1, "kind": "gds6", "server": "http://127.0.0.1:4317",
+           "workspace": "w", "project": "shelter", "milestone": "M1",
+           "repo": "/r", "base_branch": "master",
+           "integration_branch": "milestone/shelter-M1", "command": "gds6-worker"}
+
+
+class FakeBoard:
+    """The methods :class:`milestone.CliBoard` has, over a dict. ``ready``
+    keeps what ``br ready --parent`` answers: direct children only."""
+
+    def __init__(self):
+        self.rows = {}
+        self.calls = []
+
+    def add(self, iid, *, type="task", parent=None, status="open", labels=(),
+            assignee=None, ref=None, blocked_by=(), priority=2, description=""):
+        self.rows[iid] = {"id": iid, "title": iid, "issue_type": type,
+                          "status": status, "priority": priority,
+                          "labels": [f"spec:{NAME}", *labels],
+                          "assignee": assignee, "external_ref": ref,
+                          "parent": parent, "blocked_by": list(blocked_by),
+                          "description": description, "comments": []}
+        return iid
+
+    def list_label(self, label):
+        self.calls.append(("list", label))
+        return [dict(r) for r in self.rows.values() if label in r["labels"]]
+
+    def show(self, iid):
+        if iid not in self.rows:
+            raise milestone.MilestoneError(f"{iid}: not on the board")
+        row = dict(self.rows[iid])
+        row["dependents"] = [{"id": r["id"], "status": r["status"],
+                              "dependency_type": "parent-child"}
+                             for r in self.rows.values() if r["parent"] == iid]
+        row["comments"] = [{"text": t} for t in self.rows[iid]["comments"]]
+        return row
+
+    def ready(self, epic):
+        self.calls.append(("ready", tuple(milestone.ready_args(epic))))
+        out = [r for r in self.rows.values()
+               if r["parent"] == epic and r["status"] == "open"
+               and not r["assignee"] and r["issue_type"] == "task"
+               and all(self.rows[b]["status"] == "closed" for b in r["blocked_by"])]
+        return [dict(r) for r in sorted(out, key=lambda r: r["priority"])]
+
+    def update(self, iid, *args):
+        self.calls.append(("update", iid, args))
+        row = self.rows[iid]
+        it = iter(args)
+        for flag in it:
+            val = next(it)
+            if flag == "--assignee":
+                row["assignee"] = val
+            elif flag == "--add-label":
+                row["labels"].append(val)
+            elif flag == "--remove-label":
+                row["labels"].remove(val)
+
+    def comment(self, iid, text):
+        self.calls.append(("comment", iid, text))
+        self.rows[iid]["comments"].append(text)
+
+    def close(self, iid, reason):
+        self.calls.append(("close", iid, reason))
+        self.rows[iid]["status"] = "closed"
+
+    def defer(self, iid):
+        self.calls.append(("defer", iid))
+        self.rows[iid]["status"] = "deferred"
+
+    def writes(self):
+        return [c for c in self.calls if c[0] not in ("list", "ready")]
+
+
+def milestone_board(scopes=("s1", "s2", "s3"), planner=PLANNER):
+    b = FakeBoard()
+    body = (f"## 목표\nM1\n\n{workspec_import.PLANNER_HEADING}\n"
+            + workspec_import.planner_block(planner))
+    b.add("E", type="epic", ref=milestone.epic_ref(NAME), description=body)
+    for i, s in enumerate(scopes):
+        b.add(s, parent="E", ref=f"spec:{NAME}:{s}", priority=i)
+    b.add("check", type="chore", parent="E", labels=["human"],
+          ref=f"spec:{NAME}:check", blocked_by=scopes)
+    return b
+
+
+# --------------------------------------------------------------------------- #
+# the epic (③)
+# --------------------------------------------------------------------------- #
+
+def test_the_epic_is_found_by_its_external_ref_and_its_planner_read():
+    b = milestone_board()
+    assert milestone.find_epic(b, NAME)["id"] == "E"
+    assert milestone.planner_of(b, "E") == PLANNER
+
+
+def test_no_epic_is_an_error_and_nothing_is_written():
+    b = FakeBoard()
+    with pytest.raises(milestone.MilestoneError, match="import the milestone spec"):
+        milestone.state(b, NAME)
+    assert b.writes() == []
+
+
+def test_two_epics_with_one_ref_is_an_error():
+    b = milestone_board()
+    b.add("E2", type="epic", ref=milestone.epic_ref(NAME))
+    with pytest.raises(milestone.MilestoneError, match="one milestone has one epic"):
+        milestone.find_epic(b, NAME)
+
+
+# --------------------------------------------------------------------------- #
+# the fixed query
+# --------------------------------------------------------------------------- #
+
+def test_the_ready_query_is_the_one_fixed_line():
+    args = milestone.ready_args("E")
+    assert args == ["ready", "--parent", "E", "--unassigned", "--type", "task",
+                    "--sort", "priority"]
+    assert "--recursive" not in args and "--epic" not in args
+
+
+def test_state_assigns_in_priority_order_and_counts_blocked_scopes():
+    b = milestone_board()
+    b.rows["s3"]["blocked_by"] = ["s1"]
+    st = milestone.state(b, NAME)
+    assert st["next"] == "assign"
+    assert st["ready"] == ["s1", "s2"] and st["blocked"] == ["s3"]
+    assert st["check"] == "check"
+
+
+def _br_board(path: Path):
+    """A real br board in ``path``: epic -> scope -> grandchild."""
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+
+    def br(*args):
+        out = subprocess.run(["br", *args, "--json"], cwd=path, check=True,
+                             capture_output=True, text=True).stdout
+        data = json.loads(out) if out.strip() else None
+        return data[0] if isinstance(data, list) and data else data
+
+    subprocess.run(["br", "init", "--prefix", "t"], cwd=path, check=True,
+                   capture_output=True)
+    lab = f"spec:{NAME}"
+    epic = br("create", "epic", "--type", "epic", "--labels", lab,
+              "--external-ref", milestone.epic_ref(NAME))["id"]
+    scope = br("create", "scope", "--type", "task", "--parent", epic,
+               "--labels", lab, "--external-ref", f"spec:{NAME}:s1")["id"]
+    grand = br("create", "grand", "--type", "task", "--parent", scope,
+               "--labels", lab)["id"]
+    return epic, scope, grand
+
+
+class BrBoard(milestone.CliBoard):
+    """CliBoard over ``br`` itself, so the query is the binary's answer."""
+
+    def run(self, args):
+        proc = subprocess.run(["br", *args, "--json"], cwd=self.cwd,
+                              capture_output=True, text=True, check=True)
+        return json.loads(proc.stdout) if proc.stdout.strip() else None
+
+
+@pytest.mark.skipif(shutil.which("br") is None, reason="br is not installed")
+def test_the_fixed_query_returns_no_grandchild_on_a_real_board(tmp_path):
+    epic, scope, grand = _br_board(tmp_path)
+    board = BrBoard(str(tmp_path))
+    assert [r["id"] for r in board.ready(epic)] == [scope]
+    # The recursive form would have handed the grandchild out.
+    rec = board.run(["ready", "--parent", epic, "--recursive", "--unassigned",
+                     "--type", "task"])
+    assert grand in [r["id"] for r in milestone._rows(rec)]
+    st = milestone.state(board, NAME)
+    assert st["ready"] == [scope] and grand not in sum(
+        (st[k] for k in ("ready", "blocked", "active", "closed")), [])
+
+
+# --------------------------------------------------------------------------- #
+# assignment (⑥ the check is never assigned)
+# --------------------------------------------------------------------------- #
+
+def test_assign_writes_the_assignee_and_one_comment():
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1", by="sched")
+    assert b.rows["s1"]["assignee"] == "w1"
+    assert b.rows["s1"]["comments"] == ["MILESTONE ASSIGNED: w1 (by sched)"]
+
+
+def test_concurrency_one_holds_the_second_scope():
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    st = milestone.state(b, NAME)
+    assert st["next"] == "wait" and st["active"] == ["s1"]
+    with pytest.raises(milestone.MilestoneError, match="concurrency 1"):
+        milestone.assign(b, NAME, "s2", "w2")
+    assert milestone.state(b, NAME, concurrency=2)["next"] == "assign"
+
+
+def test_the_human_check_is_never_assigned():
+    b = milestone_board()
+    for s in ("s1", "s2", "s3"):
+        b.rows[s]["status"] = "closed"
+    with pytest.raises(milestone.MilestoneError, match="human check is never assigned"):
+        milestone.assign(b, NAME, "check", "w1")
+    assert b.rows["check"]["assignee"] is None
+    assert "check" not in milestone.state(b, NAME)["ready"]
+
+
+def test_a_grandchild_is_not_a_scope_to_assign():
+    b = milestone_board()
+    b.add("s1.1", parent="s1")
+    with pytest.raises(milestone.MilestoneError, match="not a direct child"):
+        milestone.assign(b, NAME, "s1.1", "w1")
+
+
+# --------------------------------------------------------------------------- #
+# ready 0 is not done; the confirm request (⑥)
+# --------------------------------------------------------------------------- #
+
+def test_ready_zero_with_a_deferred_scope_waits_and_refuses_confirm():
+    b = milestone_board()
+    b.rows["s1"]["status"] = b.rows["s2"]["status"] = "closed"
+    b.rows["s3"]["status"] = "deferred"
+    st = milestone.state(b, NAME)
+    assert st["ready"] == [] and st["next"] == "wait" and st["deferred"] == ["s3"]
+    with pytest.raises(milestone.MilestoneError, match="'wait'"):
+        milestone.request_confirm(b, NAME)
+    assert b.rows["check"]["comments"] == []
+
+
+def test_a_decision_wait_scope_refuses_confirm():
+    b = milestone_board()
+    b.rows["s1"]["status"] = b.rows["s2"]["status"] = "closed"
+    b.rows["s3"]["assignee"] = "w1"
+    milestone.mark_decision(b, NAME, "s3", "http://planner/design/7")
+    assert milestone.state(b, NAME)["next"] == "wait"
+    with pytest.raises(milestone.MilestoneError):
+        milestone.request_confirm(b, NAME)
+    assert b.rows["check"]["comments"] == []
+
+
+def test_confirm_is_requested_once_when_every_scope_is_closed():
+    b = milestone_board()
+    for s in ("s1", "s2", "s3"):
+        b.rows[s]["status"] = "closed"
+    assert milestone.state(b, NAME)["next"] == "confirm"
+    assert milestone.request_confirm(b, NAME, "abc123")["requested"] is True
+    assert milestone.request_confirm(b, NAME, "abc123")["requested"] is False
+    assert b.rows["check"]["comments"] == ["CONFIRM REQUESTED @ abc123"]
+    b.rows["check"]["status"] = "closed"
+    assert milestone.state(b, NAME)["next"] == "done"
+
+
+# --------------------------------------------------------------------------- #
+# decisions (⑦)
+# --------------------------------------------------------------------------- #
+
+def test_a_decision_wait_scope_stays_and_another_scope_proceeds():
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    milestone.mark_decision(b, NAME, "s1", "http://planner/design/7")
+    st = milestone.state(b, NAME)
+    assert st["decision"] == ["s1"] and st["active"] == []
+    assert st["next"] == "assign"
+    milestone.assign(b, NAME, "s2", "w2")
+    st = milestone.state(b, NAME)
+    assert st["decision"] == ["s1"] and st["active"] == ["s2"]
+    assert b.rows["s1"]["comments"][-1] == "DECISION WAIT: http://planner/design/7"
+    assert b.rows["s1"]["status"] == "open" and b.rows["s1"]["assignee"] == "w1"
+
+
+def test_nothing_in_the_milestone_cli_answers_a_decision():
+    import argparse
+    from claude_launcher import cli_milestone
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers())
+    verbs = set(p._subparsers._group_actions[0].choices["milestone"]
+                ._subparsers._group_actions[0].choices)
+    assert verbs == {"epic", "state", "ready", "assign", "integrate", "fail",
+                     "decision", "confirm", "worktree"}
+    assert not verbs & {"answer", "approve", "reject", "skip", "next"}
+
+
+# --------------------------------------------------------------------------- #
+# failures
+# --------------------------------------------------------------------------- #
+
+def test_repeated_failures_defer_at_the_limit_and_unreachable_is_apart():
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    for _ in range(5):
+        out = milestone.record_failure(b, NAME, "s1", "unreachable", "no answer")
+    assert out["deferred"] is False and out["unreachable"] == 5
+    assert b.rows["s1"]["status"] == "open"
+    milestone.record_failure(b, NAME, "s1", "worker", "tests red", limit=2)
+    out = milestone.record_failure(b, NAME, "s1", "candidate", "@ x", limit=2)
+    assert out["deferred"] is True and b.rows["s1"]["status"] == "deferred"
+    assert b.rows["s1"]["comments"][-1].startswith("DEFERRED: 2 failure(s)")
+
+
+# --------------------------------------------------------------------------- #
+# integrate (④) -- a real git repository
+# --------------------------------------------------------------------------- #
+
+def git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t",
+                           "-c", "user.email=t@t", *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def commit(cwd, name, msg):
+    (Path(cwd) / name).write_text(name, encoding="utf-8")
+    git(cwd, "add", name)
+    git(cwd, "commit", "-q", "-m", msg)
+    return git(cwd, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """master: a.txt. The integration branch (its own worktree) adds c.txt
+    after the worker branched; the worker adds b.txt. Each tree alone passes
+    the test; only the merge (b and c together) fails it."""
+    main = tmp_path / "repo"
+    main.mkdir()
+    git(main, "init", "-q", "-b", "master")
+    base = commit(main, "a.txt", "a")
+    git(main, "branch", "milestone/shelter-M1")
+    git(main, "checkout", "-q", "-b", "worker")
+    worker = commit(main, "b.txt", "worker adds b")
+    git(main, "checkout", "-q", "master")
+    wt = tmp_path / "integration"
+    out = milestone.ensure_worktree({**PLANNER, "repo": str(main)}, str(wt))
+    assert out["created"] and out["head"] == base
+    commit(wt, "c.txt", "integration adds c")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    return {"main": main, "wt": wt, "base": base, "worker": worker,
+            "scratch": scratch}
+
+
+BOTH_FAIL = "! { test -f b.txt && test -f c.txt; }"
+
+
+def _integrate(b, repo, test, **kw):
+    return milestone.integrate(
+        b, NAME, "s1", worktree=str(repo["wt"]), branch="milestone/shelter-M1",
+        worker_sha=repo["worker"], base_sha=repo["base"], test_cmd=test,
+        scratch=str(repo["scratch"]), **kw)
+
+
+def test_a_failing_candidate_leaves_the_ref_and_the_scope(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    # The worker's own verdict passes on its own tree.
+    git(repo["main"], "checkout", "-q", "worker")
+    assert subprocess.run(BOTH_FAIL, shell=True, cwd=repo["main"]).returncode == 0
+    git(repo["main"], "checkout", "-q", "master")
+    out = _integrate(b, repo, BOTH_FAIL)
+    assert out["result"] == "failed" and out["stage"] == "test"
+    assert git(repo["wt"], "rev-parse", "refs/heads/milestone/shelter-M1") == head
+    assert b.rows["s1"]["status"] == "open" and b.rows["s1"]["assignee"] == "w1"
+    assert not any(c[0] == "close" for c in b.calls)
+    assert b.rows["s1"]["comments"][-1].startswith(f"MERGE CANDIDATE FAILED: @ {head[:12]}")
+    # The temporary candidate worktree is gone.
+    assert list(repo["scratch"].iterdir()) == []
+    assert "cand-" not in git(repo["wt"], "worktree", "list")
+
+
+def test_a_passing_candidate_moves_the_branch_closes_and_records_three_shas(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    out = _integrate(b, repo, "test -f b.txt && test -f c.txt")
+    assert out["result"] == "merged"
+    new = git(repo["wt"], "rev-parse", "refs/heads/milestone/shelter-M1")
+    assert new == out["merge"] != head
+    assert git(repo["wt"], "rev-parse", f"{new}^1") == head
+    assert git(repo["wt"], "rev-parse", f"{new}^2") == repo["worker"]
+    assert b.rows["s1"]["status"] == "closed"
+    note = b.rows["s1"]["comments"][-1]
+    assert note.startswith("MILESTONE MERGED")
+    for sha in (repo["base"], repo["worker"], new):
+        assert sha in note
+
+
+def test_a_partial_result_or_an_open_reconcile_is_held_without_writes(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    before = len(b.writes())
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    assert _integrate(b, repo, "true", partial=True)["result"] == "held"
+    b.rows["s1"]["labels"].append(milestone.LABEL_RECONCILE)
+    assert _integrate(b, repo, "true")["result"] == "held"
+    assert len(b.writes()) == before
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+
+
+def test_the_integration_worktree_must_hold_the_branch(repo):
+    git(repo["wt"], "checkout", "-q", "--detach")
+    with pytest.raises(milestone.MilestoneError, match="not milestone/shelter-M1"):
+        _integrate(milestone_board(), repo, "true")
+
+
+def test_ensure_worktree_reuses_and_refuses_another_branch(repo, tmp_path):
+    planner = {**PLANNER, "repo": str(repo["main"])}
+    again = milestone.ensure_worktree(planner, str(repo["wt"]))
+    assert again["created"] is False
+    with pytest.raises(milestone.MilestoneError, match="not a worktree of"):
+        milestone.ensure_worktree({**planner, "integration_branch": "other"},
+                                  str(repo["wt"]))
+
+
+# --------------------------------------------------------------------------- #
+# ③ a Fleet launch run again with the same spec name: the same epic
+# --------------------------------------------------------------------------- #
+
+class ImportedBoard:
+    """milestone's board methods over the import's FakeBackend, so the
+    epic the scheduler finds is the one ``claunch spec import`` made."""
+
+    def __init__(self, fake):
+        self.fake = fake
+
+    def _row(self, i):
+        return {"id": i["id"], "title": i.get("title"), "issue_type": i.get("type"),
+                "status": "open", "labels": list(i.get("labels") or []),
+                "assignee": i.get("assignee"), "external_ref": i.get("external_ref")}
+
+    def list_label(self, label):
+        return [self._row(i) for i in self.fake.issues.values()
+                if label in (i.get("labels") or [])]
+
+    def show(self, iid):
+        row = {**self._row(self.fake.issues[iid]),
+               "description": self.fake.issues[iid].get("description", "")}
+        row["dependents"] = [{"id": i["id"], "dependency_type": "parent-child"}
+                             for i in self.fake.issues.values() if i.get("parent") == iid]
+        return row
+
+    def ready(self, epic):
+        return [r for r in self.list_label("spec:shelter-m1")
+                if self.fake.issues[r["id"]].get("parent") == epic
+                and r["issue_type"] == "task" and not r["assignee"]
+                and not self.fake.issues[r["id"]]["deps"]]
+
+
+def test_a_fleet_launch_again_with_the_same_spec_name_works_the_same_epic():
+    from claude_launcher import fleet, workspec_import as wi
+    from test_workspec_import import FakeBackend
+    from test_workspec_milestone import milestone_spec
+
+    fake = FakeBackend()
+    wi.execute(milestone_spec(), fake)
+    board = ImportedBoard(fake)
+    epic = milestone.find_epic(board, "shelter-m1")["id"]
+    before = dict(fake.issues)
+    preset = fleet.load(fleet.BUILTIN[fleet.MILESTONE_NAME])
+    for run in ("fleet-milestone-a", "fleet-milestone-b"):
+        out = fleet.expand(preset, {"task": "shelter-m1\n진행", "workspace": "w",
+                                    "default_profile": "sr", "name": run})
+        assert out["spec"]["issues"] == []
+        root = out["spec"]["agents"][0]
+        assert root["inputs"] == {"spec": "shelter-m1"}
+        wi.execute(out["spec"], fake)
+        assert milestone.find_epic(board, "shelter-m1")["id"] == epic
+    assert fake.issues.keys() == before.keys()
+    epics = [i for i in fake.issues.values()
+             if i.get("external_ref") == milestone.epic_ref("shelter-m1")]
+    assert len(epics) == 1
+    assert milestone.state(board, "shelter-m1")["ready"] == [
+        fake.find_issues("spec:shelter-m1")["spec:shelter-m1:F1"]["id"]]

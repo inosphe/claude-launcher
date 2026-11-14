@@ -18,7 +18,9 @@ is checked, previewed and planned by the code that runs ``claunch spec``, and
 the same document can be opened on the Spec page (``#/spec``) to edit by hand.
 
 Board alignment (``issue`` of a group): the root gets an epic from the
-opening task. ``lane`` gives each instance an issue under its parent's issue
+opening task (or nothing, with ``issue: none`` on the root: the milestone
+preset's scheduler works an epic the spec import already made). ``lane``
+gives each instance an issue under its parent's issue
 (an epic for a group that holds children), so the board's parent-child tree
 mirrors the fleet from the first minute. ``pending`` starts the member with
 no issue: its parent creates the real job under its own issue and names it
@@ -55,7 +57,11 @@ _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 _PARAM = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
 _TOP = {"fleet", "name", "title", "description", "params", "root"}
 _NODE = {"id", "kind", "label", "count", "handle", "workflow", "inputs",
-         "issue", "profile", "tier", "model", "task", "children"}
+         "issue", "profile", "tier", "model", "task", "task_input", "children"}
+#: How the root starts on the board: an epic from the opening task (``lane``,
+#: the default) or no issue (``none``) -- a root whose work already lives on
+#: the board, like the milestone scheduler's epic.
+ROOT_ISSUE_MODES = ("lane", "none")
 _PARAM_KEYS = {"label", "default", "min", "max"}
 _HANDLE_VARS = re.compile(r"\{(\w*)\}")
 
@@ -65,6 +71,7 @@ class FleetError(Exception):
 
 
 DEFAULT_NAME = "coordinator-leads-workers"
+MILESTONE_NAME = "milestone"
 
 #: The built-in preset: the coordinator over independent leads, each with
 #: stacked workers. ``tests/test_fleet.py`` holds it valid.
@@ -104,6 +111,38 @@ root:
           workflow: improv-worker-v2
           inputs: {relation: stacked}
           issue: pending
+""",
+#: The milestone preset (docs/milestone.md): one scheduler over n workers for
+#: one imported milestone spec. The opening task's first line is the spec's
+#: name (``task_input: spec``); the root makes no epic, so a launch run again
+#: with the same name works the same milestone epic.
+MILESTONE_NAME: """\
+fleet: 1
+name: milestone
+title: 마일스톤 스케줄러 → 워커 n
+description: |
+  import 한 마일스톤 명세 하나를 진행한다. 오프닝 태스크의 첫 줄에 명세 이름
+  (<프로젝트>-M<n>)을 적는다. 스케줄러(milestone-scheduler-v2)가 에픽
+  spec:<이름>:milestone 의 범위를 선행 순서대로 워커(milestone-worker-v2)에게 주고,
+  병합 후보가 시험을 통과할 때만 통합 브랜치에 넣는다. 루트는 이슈를 만들지 않는다.
+params:
+  workers: {label: 워커 수, default: 1, min: 1, max: 6}
+root:
+  id: sched
+  kind: coordinator
+  label: 스케줄러
+  handle: sched
+  workflow: milestone-scheduler-v2
+  issue: none
+  task_input: spec
+  children:
+    - id: w
+      kind: worker
+      label: 워커
+      count: workers
+      handle: "w{n}"
+      workflow: milestone-worker-v2
+      issue: pending
 """}
 
 
@@ -189,7 +228,15 @@ def validate(doc: dict) -> List[str]:
         if kind not in KINDS:
             errs.append(f"{where}.kind: one of {', '.join(KINDS)}")
             kind = "worker"
+        if node.get("task_input") is not None:
+            if depth:
+                errs.append(f"{where}.task_input: only the root has an opening task")
+            elif not _PARAM.match(str(node["task_input"])):
+                errs.append(f"{where}.task_input: an input name [a-z][a-z0-9_]*")
         if depth == 0:
+            if node.get("issue", "lane") not in ROOT_ISSUE_MODES:
+                errs.append(f"{where}.issue: the root is one of "
+                            f"{', '.join(ROOT_ISSUE_MODES)}")
             if kind == "reviewer":
                 errs.append(f"{where}.kind: the root cannot be a reviewer")
             if node.get("count") not in (None, 1):
@@ -226,7 +273,7 @@ def validate(doc: dict) -> List[str]:
         if not isinstance(kids, list):
             errs.append(f"{where}.children: must be a list")
             return
-        holds = depth == 0 or mode == "lane"
+        holds = mode == "lane"
         for i, child in enumerate(kids):
             walk(child, f"{where}.children[{i}]", depth + 1, kind, holds)
 
@@ -308,7 +355,7 @@ def shape(doc: dict, given: Optional[dict] = None) -> List[dict]:
              "workflow": m["node"].get("workflow")
              or workspec.KINDS[m["node"].get("kind", "worker")][1],
              "relation": str((m["node"].get("inputs") or {}).get("relation") or ""),
-             "issue": "lane" if m["depth"] == 0 else
+             "issue": m["node"].get("issue", "lane") if m["depth"] == 0 else
              ("none" if m["node"].get("kind") == "reviewer"
               else m["node"].get("issue", "pending"))}
             for m in _instances(doc, given or {})]
@@ -434,12 +481,18 @@ def expand(doc: dict, launch: dict, *, tiers: Optional[TierLookup] = None) -> di
             agent["model"] = model
         if node.get("inputs"):
             agent["inputs"] = dict(node["inputs"])
+        if m["depth"] == 0 and node.get("task_input"):
+            # The opening task's first line is a start input of the root's run
+            # (the milestone preset: the spec name).
+            first = next((ln.strip() for ln in task.splitlines() if ln.strip()), "")
+            agent.setdefault("inputs", {})[node["task_input"]] = first
         extra = str(node.get("task") or "").strip()
         if m["depth"] == 0:
             agent["task"] = task + (f"\n\n{extra}" if extra else "")
         elif extra:
             agent["task"] = extra
-        mode = "lane" if m["depth"] == 0 else node.get("issue", "pending")
+        mode = (node.get("issue", "lane") if m["depth"] == 0
+                else node.get("issue", "pending"))
         if kind == "reviewer":
             mode = "none"
         if mode == "lane":
