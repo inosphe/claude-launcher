@@ -26,7 +26,7 @@ const GROUPS = [
   {id: 'lead', label: '리드', kind: 'sub-lead', depth: 1, count: 2},
   {id: 'w', label: '워커', kind: 'worker', depth: 2, count: 4}];
 const row = (handle, kind, depth, extra = {}) => ({handle, id: handle, kind, depth, workflow: 'improv-worker-v2', issue: 'pending', ...extra});
-const SHAPE = [row('coord', 'coordinator', 0, {workflow: 'improv-coordinator-v2', issue: 'lane'}),
+const SHAPE = [row('coord', 'coordinator', 0, {workflow: 'improv-coordinator-v2', issue: 'lane', issue_key: 'root'}),
   row('lead1', 'sub-lead', 1, {parent: 'coord', relation: 'independent', issue: 'lane'}),
   row('lead1-w1', 'worker', 2, {parent: 'lead1', relation: 'stacked'})];
 const PRESET = {name: 'coordinator-leads-workers', title: '코디네이터 · 리드 · 워커', source: 'builtin', errors: [],
@@ -46,7 +46,12 @@ const answers = {
     mesh: body.launch.mesh, mesh_mode: 'attach', board_dir: '/w/claunch', board_error: '',
     agents: SHAPE.map(r => ({...r, handle: `f11052100-${r.handle}`, profile: body.launch.profiles[r.id] || 'sr'})),
     preview: {tasks: [{key: 'root', type: 'epic'}]}, lines: ['spawn coord', 'spawn lead1']}],
-  'POST /api/fleet/launch': () => [200, {ok: true, log: [{do: 'spawn', what: 'coord', result: 'created', detail: 's-1'}], mesh: 'claunch'}],
+  'POST /api/fleet/launch': () => [200, {ok: true, name: 'fleet-coordinator-leads-workers-11052100', prefix: 'f11052100',
+    mesh: 'claunch', log: [
+      {do: 'issue', what: 'root', result: 'created', detail: 'claunch-abc'},
+      {do: 'spawn', what: 'coord', result: 'created', detail: 's-1'},
+      {do: 'spawn', what: 'lead1', result: 'exists', detail: 's-9'},
+    ]}],
 };
 async function api(raw, opts = {}) {
   const key = `${opts.method || 'GET'} ${raw}`;
@@ -135,14 +140,40 @@ async function tick() { const due = timers; timers = []; due.forEach(fn => fn())
   assert.strictEqual(launched.key, 'POST /api/fleet/launch');
   assert.strictEqual(launched.body.launch.name, 'fleet-coordinator-leads-workers-11052100');
   assert.strictEqual(launched.body.launch.prefix, 'f11052100');
-  assert(texts('p').some(t => t.startsWith('fleet 시작됨 — action 1개')));
-  assert(texts('td').includes('s-1'));
-  // A stop mid-way keeps the log and says a rerun continues.
-  answers['POST /api/fleet/launch'] = () => [409, {error: 'br create failed', resumable: true, log: [], name: 'n1', prefix: 'p1'}];
+  // The started fleet is said in full, not as a one-line notice: who is
+  // running (with the name each session is known by), what the board holds
+  // for them, and the mesh/board the launch used.
+  assert(texts('h3').includes('시작한 fleet'), 'the tree is what started, not what would start');
+  assert(texts('strong').includes('fleet 시작됨'));
+  assert(texts('div').includes('세션 2개 — 새로 만듦 1 · 기존 재사용 1'));
+  assert(texts('div').includes('보드 이슈 1개 — 새로 만듦 1'));
+  assert(texts('div').includes('메시 claunch (기존 메시에 합류) · 핸들 접두사 f11052100'));
+  const link = text => all().find(n => n.tag === 'a' && n.textContent === text);
+  assert.strictEqual(link('s-1').attributes.href, '#/s/s-1', 'a started session links to its session page');
+  assert.strictEqual(link('s-9').attributes.href, '#/s/s-9');
+  assert.strictEqual(link('claunch-abc').attributes.href, '#/beads/claunch-abc', 'the lane issue links to the board');
+  const deepText = n => typeof n === 'string' ? n
+    : [n.textContent, ...n.children.map(deepText)].join('');
+  const cell = list => list.map(deepText);
+  const startedTable = all().find(n => n.tag === 'table' && String(n.className).includes('fl-started-table'));
+  const rows = startedTable.children.slice(1);
+  assert.deepStrictEqual(cell(rows[0].children), ['f11052100-coord', 'coordinator', 'sr', 's-1', 'claunch-abc']);
+  assert.deepStrictEqual(cell(rows[1].children), ['f11052100-lead1', 'sub-lead', 'sr', 's-9 기존', '—']);
+  assert(texts('summary').includes('action 로그 3개'), 'the action log is still there, folded');
+  // Once started, the primary action is not "start it again".
+  assert(!button('Fleet 시작'));
+  button('새 fleet 시작').onclick();
+  assert(button('Fleet 시작') && !all().some(n => n.tag === 'strong' && n.textContent === 'fleet 시작됨'));
+  // A stop mid-way keeps what ran, and says a rerun continues it.
+  answers['POST /api/fleet/launch'] = () => [409, {error: 'br create failed', resumable: true,
+    log: [{do: 'spawn', what: 'coord', result: 'created', detail: 's-1'}], name: 'n1', prefix: 'p1'}];
   button('Fleet 시작').onclick(); await settle();
   assert(texts('pre').includes('br create failed'));
   assert(texts('p').some(t => t.includes('이어서 진행')));
+  assert(texts('strong').includes('fleet 시작 중단'));
+  assert(texts('div').includes('세션 1개 — 새로 만듦 1'), 'what ran before the stop is listed');
   assert.strictEqual(L.prefix, 'p1');
+  assert(button('이어서 실행'), 'the same button resumes the stopped launch');
   // The expansion opens in the Spec page.
   button('Spec에서 열기').onclick();
   assert.deepStrictEqual(JSON.parse(JSON.stringify(handed)), [{text: 'spec: 1\n', opts: {workspace: 'claunch-ws', profile: 'sr'}}]);
