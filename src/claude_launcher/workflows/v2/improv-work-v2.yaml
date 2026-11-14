@@ -10,7 +10,7 @@ description: >-
 
 # ── 이 파일의 자리 ──────────────────────────────────────────────────────
 # sub procedure 호출이 improv-worker-v2의 작업 단위다(claunch-5h24e.2). 회차
-# 본문은 이 정의(작업 회차)나 improv-investigation-v2(조사 회차)를 부른다.
+# coding 회차는 이 정의를 부르고, design·investigation 회차는 각각 전용 procedure를 부른다.
 # 이 정의는 improv-worker-v2를 include해 그 규칙·조각·프로시저를 그대로 쓴다:
 # 규칙은 deliver에 implement를 적은 것이 이 작업에 붙고(scope-discipline,
 # no-premature-rebase, record-tries, plan-panel), 그룹의 run(found-issue,

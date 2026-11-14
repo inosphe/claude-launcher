@@ -241,14 +241,14 @@ console.log("cflow2inputs_check: ok");
     relation: "stacked", force_pr: false, color: "red",
   });
 
-  // lock (claunch-5h24e.1): while round_mode is investigation the approval
+  // lock: while round_mode is design or investigation the approval
   // box is disabled and holds false whatever was seeded; another mode leaves
   // it editable with its own value
   const LOCKED = [
-    { name: "round_mode", type: "enum", choices: ["auto", "work", "investigation"],
+    { name: "round_mode", type: "enum", choices: ["auto", "coding", "design", "investigation"],
       default: "auto" },
     { name: "approve", type: "bool", default: true,
-      lock: { by: "round_mode", in: ["investigation"], value: false } },
+      lock: { by: "round_mode", in: ["design", "investigation"], value: false } },
   ];
   const lk = elem("div");
   fctx.cflowInputsForm(lk, LOCKED, [], { round_mode: "investigation", approve: true });
@@ -256,9 +256,14 @@ console.log("cflow2inputs_check: ok");
   const lrow = lk.querySelectorAll(".cf2-input").find((r) => r.dataset.input === "approve");
   assert.strictEqual(lrow.querySelector(".cf2-input-value").disabled, true);
   assert.ok(lrow.querySelector(".cf2-input-lock").textContent.includes("read-only while round_mode"));
+  const design = elem("div");
+  fctx.cflowInputsForm(design, LOCKED, [], { round_mode: "design", approve: true });
+  assert.deepStrictEqual(ctx.cflowInputsValues(design), { round_mode: "design", approve: false });
+  assert.strictEqual(design.querySelectorAll(".cf2-input").find((r) => r.dataset.input === "approve")
+    .querySelector(".cf2-input-value").disabled, true);
   const free = elem("div");
-  fctx.cflowInputsForm(free, LOCKED, [], { round_mode: "work" });
-  assert.deepStrictEqual(ctx.cflowInputsValues(free), { round_mode: "work", approve: true });
+  fctx.cflowInputsForm(free, LOCKED, [], { round_mode: "coding" });
+  assert.deepStrictEqual(ctx.cflowInputsValues(free), { round_mode: "coding", approve: true });
   assert.strictEqual(free.querySelectorAll(".cf2-input").find((r) => r.dataset.input === "approve")
     .querySelector(".cf2-input-value").disabled, false);
 

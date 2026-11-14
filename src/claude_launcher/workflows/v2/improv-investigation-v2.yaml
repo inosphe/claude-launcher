@@ -34,7 +34,7 @@ nodes:
       사본이다 — 회차 이슈는 ${data.claim.issue}, 목표 수립의 결과는 부모 런의
       intake 보고에 있다. 보고는 이 런의 scope로 낸다(flow_report에 scope).
 
-      이 회차는 조사 회차다: 이슈가 묻는 것(원인, 동작, 측정값, 설계 질문)에
+      이 회차는 조사 회차다: 이슈가 묻는 것(원인, 동작, 측정값)에
       근거로 답한다. **코드·문서·설정 파일을 고치지 않고, 브랜치를 만들거나
       커밋하지 않는다.** 재현이 필요하면 `$CLAUNCH_SCRATCH` 아래에서
       `uv run --no-sync python tools/isolated_home.py -- python <스크립트>`로

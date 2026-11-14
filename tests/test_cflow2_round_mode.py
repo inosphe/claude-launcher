@@ -1,13 +1,13 @@
 """The round kind of ``improv-worker-v2`` and the procedures it calls
 (claunch-5h24e).
 
-A. The start input ``round_mode`` (auto | work | investigation) says what a
+A. The start input ``round_mode`` (auto | coding | design | investigation) says what a
    round is. ``auto`` is the agent's call (``round-kind-choice``); the others
    fix it. From the second round on it resets to ``auto`` (``round_reset``).
    The agent may hand the choice to the user (``user-delegation``,
-   claunch-5h24e.3): a question asks work or investigation and the answer is
+   claunch-5h24e.3): a question asks coding, design or investigation and the answer is
    the round kind, ``by: user``.
-   While it is ``investigation`` the coding approval input is read-only and
+   While it is ``design`` or ``investigation`` the coding approval input is read-only and
    false (``lock``).
 B. The round's work is a sub procedure call: the work task calls
    ``improv-work-v2`` (the implementation with the found and slices groups),
@@ -43,6 +43,7 @@ WORKER = V2 / "improv-worker-v2.yaml"
 #: tests/test_cflow2_improv_worker.py with the groups.)
 CALLEE_WARNINGS = {
     "improv-work-v2": {("par-write-overlap", "work-group"), ("par-write-overlap", "slices")},
+    "improv-design-v2": set(),
     "improv-investigation-v2": {("par-write-overlap", "investigate-group")},
 }
 
@@ -81,19 +82,20 @@ def kw(tmp_path, monkeypatch):
 def test_round_mode_is_a_user_enum_that_resets_to_auto():
     decl = layers.load("improv-worker-v2").meta["inputs"]
     mode = decl["round_mode"]
-    assert mode["type"] == "enum" and mode["choices"] == ["auto", "work", "investigation"]
+    assert mode["type"] == "enum" and mode["choices"] == ["auto", "coding", "design", "investigation"]
     assert mode["default"] == "auto" and mode["round_reset"] == "auto"
     assert mode["set_by"] == ["user"]
     approval = decl["require_coding_approval"]
-    assert approval["lock"] == {"by": "round_mode", "in": ["investigation"], "value": False}
+    assert approval["lock"] == {"by": "round_mode", "in": ["design", "investigation"], "value": False}
 
 
-def test_an_investigation_start_holds_the_coding_approval_false():
+@pytest.mark.parametrize("kind", ["design", "investigation"])
+def test_a_non_coding_start_holds_the_coding_approval_false(kind):
     decl = layers.load("improv-worker-v2").meta["inputs"]
-    values, errors = inputs.normalize(decl, {"round_mode": "investigation",
+    values, errors = inputs.normalize(decl, {"round_mode": kind,
                                              "require_coding_approval": True})
     assert not errors and values["require_coding_approval"] is False
-    values, _ = inputs.normalize(decl, {"round_mode": "work", "require_coding_approval": True})
+    values, _ = inputs.normalize(decl, {"round_mode": "coding", "require_coding_approval": True})
     assert values["require_coding_approval"] is True
 
 
@@ -123,6 +125,7 @@ def test_the_worker_calls_the_procedures_from_its_tasks():
     chart = layers.load("improv-worker-v2")
     by_label = {n.label: n for n in chart.nodes.values() if n.label}
     assert by_label["work"].get("calls") == ["improv-work-v2"]
+    assert by_label["design"].get("calls") == ["improv-design-v2"]
     assert by_label["investigation"].get("calls") == ["improv-investigation-v2"]
     # the implementation rules left the dispatching task
     assert "record-tries" not in by_label["work"].get("rules")
@@ -154,7 +157,7 @@ def _kind_run(kw, round_mode="auto", mode="full"):
     setup = json.loads(json.dumps(_find(body, "work-setup")))
     setup["cond"][1]["else"] = ["setup"]
     rbody = json.loads(json.dumps(_find(body, "round-body")))
-    rbody["cond"][1]["else"] = ["batch"]
+    rbody["cond"][-1]["else"] = ["batch"]
     flow = {
         "cflow": 2, "name": "round-kind-run", "include": ["ask-common"],
         "inputs": {k: doc["inputs"][k] for k in ("round_mode", "require_coding_approval")},
@@ -162,6 +165,7 @@ def _kind_run(kw, round_mode="auto", mode="full"):
                  "round_kind": doc["data"]["round_kind"], "investigation": {}},
         "nodes": {
             "investigation": doc["nodes"]["investigation"],
+            "design": doc["nodes"]["design"],
             "setup": {"prompt": "setup"}, "batch": {"prompt": "batch"},
             "after": {"prompt": "after kind=${data.round_kind.kind}"},
         },
@@ -189,35 +193,37 @@ def _kind(kw):
     return RunStore(kw["cwd"], kw["scope"]).load_state()["data"]["round_kind"]
 
 
-def test_a_work_round_goes_to_the_setup_and_the_batch(kw):
-    st = _kind_run(kw, "work")
+def test_a_coding_round_goes_to_the_setup_and_the_batch(kw):
+    st = _kind_run(kw, "coding")
     assert not st.get("choices") and _labels(st) == ["setup"]
-    assert _kind(kw) == {"kind": "work", "reason": None, "by": "input"}
+    assert _kind(kw) == {"kind": "coding", "reason": None, "by": "input"}
     st = runtime.report(st["tasks"][0]["instance"], "ok", None, **kw)
     assert _labels(st) == ["batch"]
 
 
-def test_auto_is_the_agents_choice_with_a_reason(kw):
+@pytest.mark.parametrize("kind, after", [("coding", "setup"), ("design", "design"),
+                                         ("investigation", "investigation")])
+def test_auto_is_the_agents_choice_with_a_reason(kw, kind, after):
     st = _kind_run(kw, "auto")
     assert _labels(st, "choices") == ["round-kind-choice"]
     with pytest.raises(runtime.FlowError, match="requires a reason"):
-        runtime.select(st["choices"][0]["instance"], "investigation", **kw)
-    st = runtime.select(st["choices"][0]["instance"], "investigation",
-                        reason="「원인만 알려 줘」", **kw)
-    assert _labels(st) == ["investigation"]
+        runtime.select(st["choices"][0]["instance"], kind, **kw)
+    st = runtime.select(st["choices"][0]["instance"], kind,
+                        reason="요청에 따른 회차 성격", **kw)
+    assert _labels(st) == [after]
     assert _kind(kw)["by"] == "agent"
 
 
 def test_the_agent_choice_offers_the_user_delegation():
     kind = _find(_doc()["procedures"]["worker-round"]["body"], "round-kind-choice")
-    assert list(kind["choose"]["options"]) == ["work", "investigation", "user-delegation"]
+    assert list(kind["choose"]["options"]) == ["coding", "design", "investigation", "user-delegation"]
     assert "user-delegation" in kind["choose"]["prompt"]
     assert kind["choose"]["chooser"] == "agent" and kind["choose"]["require_reason"]
 
 
 _BRIEF = {"problem": "p", "options": [
     {"name": n, "summary": "s", "risk": "r", "outcome": "o", "reversibility": "reversible"}
-    for n in ("work", "investigation")], "recommendation": "work", "why": "w"}
+    for n in ("coding", "design", "investigation")], "recommendation": "coding", "why": "w"}
 
 
 def _delegate(kw):
@@ -227,13 +233,13 @@ def _delegate(kw):
     assert not st.get("choices") and _labels(st) == ["ask-frame"]
     st = runtime.report(st["tasks"][0]["instance"], "ok", {"brief": _BRIEF}, **kw)
     (ask,) = st["asks"]
-    assert [o["name"] for o in ask["options"]][:2] == ["work", "investigation"]
+    assert [o["name"] for o in ask["options"]][:3] == ["coding", "design", "investigation"]
     # the pose tells the driver to raise the question on the dashboard
     assert "flow_nudge" in ask["task_prompt"]
     return st
 
 
-@pytest.mark.parametrize("answer, after", [("work", "setup"),
+@pytest.mark.parametrize("answer, after", [("coding", "setup"), ("design", "design"),
                                            ("investigation", "investigation")])
 def test_user_delegation_asks_the_user_and_the_answer_is_the_kind(kw, answer, after):
     _delegate(kw)
@@ -255,14 +261,14 @@ def test_a_question_reframed_three_times_is_a_work_round(kw):
             break
         st = runtime.report(st["tasks"][0]["instance"], "ok", {"brief": _BRIEF}, **kw)
     assert _labels(st) == ["setup"]
-    assert _kind(kw) == {"kind": "work", "reason": "둘 다 아니다", "by": "user"}
+    assert _kind(kw) == {"kind": "coding", "reason": "둘 다 아니다", "by": "user"}
 
 
 @pytest.mark.parametrize("mode", ["stack-only", "landing"])
 def test_a_round_that_is_not_full_stays_a_work_round(kw, mode):
     st = _kind_run(kw, "investigation", mode=mode)
     assert not st.get("choices") and _labels(st) == ["setup"]
-    assert _kind(kw)["kind"] == "work"
+    assert _kind(kw)["kind"] == "coding"
 
 
 def test_an_investigation_round_calls_its_procedure_and_skips_the_batch(kw):
@@ -304,9 +310,53 @@ def test_an_investigation_round_calls_its_procedure_and_skips_the_batch(kw):
     assert not cflow2_web.rail_subprocs(RunStore(kw["cwd"], kw["scope"]).load_state())
 
 
-def test_the_round_mode_change_reaches_the_lock_mid_run(kw):
-    _kind_run(kw, "work")
-    st = runtime.set_input("round_mode", "investigation", caller=runtime.CALLER_USER, **kw)
+@pytest.mark.parametrize("kind", ["design", "investigation"])
+def test_the_round_mode_change_reaches_the_lock_mid_run(kw, kind):
+    _kind_run(kw, "coding")
+    st = runtime.set_input("round_mode", kind, caller=runtime.CALLER_USER, **kw)
     assert st["inputs"]["require_coding_approval"] is False
     with pytest.raises(runtime.FlowError, match="read-only"):
         runtime.set_input("require_coding_approval", True, caller=runtime.CALLER_USER, **kw)
+
+
+def test_design_calls_architect_and_returns_the_record_without_coding(kw):
+    st = _kind_run(kw, "design")
+    assert _labels(st) == ["design"]  # no setup, coding approval, batch or landing
+    assert st["inputs"]["require_coding_approval"] is False
+    out = runtime.call("improv-design-v2", "design", None, **kw)
+    sub = {**kw, "scope": out["called"]["scope"]}
+    callee = runtime.status(**sub)
+    assert _labels(callee) == ["architect"]
+    task = callee["tasks"][0]
+    assert {"scope-discipline", "record-tries", "plan-panel"} <= {r["id"] for r in task["rules"]}
+    assert "X-1" in task["prompt"]
+    proposal = {"summary": "구조 설계", "design": "API와 상태 전환 설계",
+                "evidence": ["api.py:1"], "alternatives": ["A 선택, B는 호환성 문제"],
+                "validation": ["상태 전환 테스트"], "implementation": ["API 구현"], "tried": []}
+    callee = runtime.report(task["instance"], "ok", proposal, **sub)
+    assert _labels(callee) == ["design-record"]
+    assert "API와 상태 전환 설계" in callee["tasks"][0]["prompt"]
+    callee = runtime.report(callee["tasks"][0]["instance"], "ok",
+                            {"comment": "DESIGN: 구조 설계", "followups": ["X-2"]}, **sub)
+    assert callee["status"] == "done"
+    st = runtime.status(**kw)
+    back = st["tasks"][0]
+    value = back["call_result"]["value"]
+    assert value["design"] == proposal["design"]
+    assert value["alternatives"] == proposal["alternatives"]
+    assert value["validation"] == proposal["validation"]
+    assert value["followups"] == ["X-2"]
+    st = runtime.report(back["instance"], "ok", value, **kw)
+    assert _labels(st) == ["after"]
+    assert st["tasks"][0]["prompt"] == "after kind=design"
+
+
+def test_design_wrapup_requires_its_own_record_and_leaves_followups_open():
+    doc = _doc()
+    rule = doc["rules"]["design-round"]
+    assert rule["when"] == "$data.round_kind.kind == 'design'"
+    assert set(rule["deliver"]) == {"wrapup", "round-report"}
+    assert "DESIGN:" in rule["text"]
+    assert "designed (design round)" in rule["text"]
+    assert "HOLD: design record missing" in rule["text"]
+    assert "후속 구현 이슈는 닫지 않고" in rule["text"]

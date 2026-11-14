@@ -12,13 +12,13 @@ from claude_launcher import plan_mcp
 
 V2 = Path(plan_mcp.__file__).resolve().parent / "workflows" / "v2"
 #: The procedures a definition calls whose nodes take its rules by include.
-CALLEES = {"improv-worker-v2": ("improv-work-v2", "improv-investigation-v2")}
+CALLEES = {"improv-worker-v2": ("improv-work-v2", "improv-design-v2", "improv-investigation-v2")}
 
 
 @pytest.mark.parametrize("name, rule, nodes, tools", [
-    # implement and investigate are nodes of the procedures the worker calls
-    # (improv-work-v2, improv-investigation-v2 -- claunch-5h24e.2)
-    ("improv-worker-v2", "plan-panel", ["coding-plan", "plan-seed", "implement", "investigate", "wrapup"], ["plan_set", "plan_node", "plan_get"]),
+    # implement, architect and investigate are nodes of the procedures the worker calls
+    # (improv-work-v2, improv-design-v2, improv-investigation-v2)
+    ("improv-worker-v2", "plan-panel", ["coding-plan", "plan-seed", "implement", "architect", "investigate", "wrapup"], ["plan_set", "plan_node", "plan_get"]),
     ("improv-leader-v2", "worker-plans", ["intake", "integrate-preflight"], ["plan_get"]),
 ])
 def test_rule_is_delivered_and_names_real_tools(name, rule, nodes, tools):
