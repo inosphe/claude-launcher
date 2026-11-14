@@ -252,22 +252,22 @@ inputs:
     default: full
     label: 시작 지점
     help: landing이면 첫 회차가 코딩 없이 착지 절차로만 돈다. 이미 커밋된 브랜치를 착지시킬 때 쓴다. 그 회차 뒤에는 일반 회차로 돌아간다
-  # 회차의 성격(claunch-5h24e.1). work는 코드를 바꾸는 작업 회차, investigation은
+  # 회차의 성격(claunch-5h24e.1). coding은 코드를 바꾸는 구현 회차, design은 설계 회차, investigation은
   # 브랜치·커밋·착지 없이 조사하고 답을 기록하는 조사 회차다. auto면 worker-round의
   # round-kind-choice가 목표 수립 뒤에 에이전트 판정으로 고른다 — 에이전트는
   # user-delegation으로 그 결정을 사용자 질문(round-kind-ask)에 넘길 수 있다
   # (claunch-5h24e.3). 정해진 성격은
-  # data.round_kind에 남고, 회차 본문(batch 또는 investigation)이 그 값으로 갈린다.
+  # data.round_kind에 남고, 회차 본문(batch 또는 design 또는 investigation)이 그 값으로 갈린다.
   # round_reset: 둘째 회차부터 회차 시작 때 auto로 돌아간다 — 직전 회차 도중에
   # 사람이 바꾼 값은 유지된다(inputs.round_resets의 keep, docs 2.6).
-  # 회차 중간에 바꾸면 다음 판정 지점부터 적용된다: 이미 부른 work·investigation
+  # 회차 중간에 바꾸면 다음 판정 지점부터 적용된다: 이미 부른 work·design·investigation
   # procedure 호출에는 소급하지 않는다.
   round_mode:
     type: enum
-    choices: [auto, work, investigation]
+    choices: [auto, coding, design, investigation]
     default: auto
     label: 회차 성격
-    help: work면 코드를 바꾸는 작업 회차, investigation이면 브랜치·커밋·착지 없이 조사하고 결과를 ANSWER 코멘트로 남기는 조사 회차, auto면 목표 수립 뒤 에이전트가 정한다(에이전트가 사용자 질문으로 넘길 수도 있다). 둘째 회차부터는 회차 시작 때 auto로 돌아간다(직전 회차 도중에 바꾼 값은 유지). investigation이면 코딩 승인은 끄고 바꿀 수 없다
+    help: coding이면 코드를 바꾸는 구현 회차, design(architect)이면 구조·인터페이스·대안·검증 계획을 설계하고 DESIGN 코멘트로 남기는 설계 회차, investigation이면 브랜치·커밋·착지 없이 조사하고 결과를 ANSWER 코멘트로 남기는 조사 회차, auto면 목표 수립 뒤 에이전트가 정한다(에이전트가 사용자 질문으로 넘길 수도 있다). 둘째 회차부터는 회차 시작 때 auto로 돌아간다(직전 회차 도중에 바꾼 값은 유지). design·investigation이면 코딩 승인은 끄고 바꿀 수 없다
     group: 회차 성격
     set_by: [user]
     round_reset: auto
@@ -302,9 +302,9 @@ inputs:
     # item의 coding-approval-check가 일감마다 읽으므로, 사람이 런 도중에 켜면
     # 다음 일감부터 승인 게이트가 선다(claunch-umq1f). 에이전트는 쓰지 못한다.
     set_by: [user]
-    # 조사 회차에는 코딩이 없으므로 승인 게이트도 없다(claunch-5h24e.1): round_mode가
-    # investigation인 동안 이 값은 false로 고정되고 읽기 전용이다(docs 2.6 lock).
-    lock: {by: round_mode, in: [investigation], value: false}
+    # 설계·조사 회차에는 코딩이 없으므로 승인 게이트도 없다(claunch-5h24e.1): round_mode가
+    # design·investigation인 동안 이 값은 false로 고정되고 읽기 전용이다(docs 2.6 lock).
+    lock: {by: round_mode, in: [design, investigation], value: false}
   require_merge_approval:
     type: bool
     default: false
@@ -578,13 +578,15 @@ data:
   landing: {medium: local, reason: "", remote: null, repo: null, base: null,
             pr_url: null, pr_number: null, at: null, title: null, status: null}
   work_report: {}
-  # 이 회차의 성격(claunch-5h24e.1): round-kind-set이 회차 시작에 work로 쓰고,
+  # 이 회차의 성격(claunch-5h24e.1): round-kind-set이 회차 시작에 coding으로 쓰고,
   # full 회차의 round-kind가 시작 입력 round_mode(또는 auto일 때 에이전트 판정,
   # 에이전트가 위임하면 사용자 질문의 답)로
-  # 덮어쓴다. kind가 investigation이면 회차 본문이 batch 대신 investigation이다.
-  round_kind: {kind: work, reason: null, by: null}
+  # 덮어쓴다. design·investigation이면 회차 본문이 각각 설계·조사 procedure다.
+  round_kind: {kind: coding, reason: null, by: null}
   # 조사 회차의 결과(investigation 노드가 improv-investigation-v2 호출의 값을 보고한다).
   investigation: {}
+  # 설계 회차의 결과(improv-design-v2 반환값).
+  design: {}
   # 이번 일감을 누가 구현하는가(claunch-yl0to). route-* 작업이 확정할 때마다
   # 덮어쓴다: mode는 direct(이 세션) | delegate(하위 설정 자식). 위임 작업의
   # 재작업(delegated-rework-approval)은 mode가 delegate인지로 가른다.
@@ -790,7 +792,7 @@ rules:
       claunch-qs4l9: s933 런 저널에서 탐색이 가장 많은 work 노드의 text가 0자·45자였고,
       round-report는 wrapup 반환값만 받아 대화에만 있던 판단과 실패 경위를 보고서에
       실을 수 없었다.
-    deliver: [implement, investigate, review, targeted-test, rebase]
+    deliver: [implement, architect, investigate, review, targeted-test, rebase]
   plan-panel:
     text: |
       ── plan 패널: 사용자가 읽는 계획 (claunch-7jzp8) ──
@@ -810,7 +812,7 @@ rules:
         `round_now`)가 아니면 쓰기 전에 `plan_new_round(run, round, issue=<회차
         이슈>)`를 부른다 — 같은 회차면 아무것도 바꾸지 않는다. 호출된 sub
         procedure 런(scope가 `<세션 scope>~c<n>`인 런 — improv-work-v2,
-        improv-investigation-v2)의 run은 부모 런과 다르다: 거기서는 부모 런
+        improv-design-v2, improv-investigation-v2)의 run은 부모 런과 다르다: 거기서는 부모 런
         (scope를 주지 않은 `flow_status`)의 `run`·`round_now`와 비교한다.
       · 착수할 때(coding-plan, 그 단계가 없으면 plan-seed, 그것도 없으면
         work를 시작할 때) 이 회차 plan에 steps가 없으면 plan_set으로 쓴다:
@@ -874,7 +876,7 @@ rules:
       이유(사람 확인 미완, 연관 후속 작업)도 패널의 closure로 드러낸다(th-0b38dc).
       claunch-r3j1o: 회차가 바뀌어도 plan 하나에 덧쓰면 앞 회차의 결정이 같은 id의
       다음 회차 결정으로 이어지고, 회차별 기록이 남지 않았다.
-    deliver: [coding-plan, plan-seed, implement, investigate, wrapup]
+    deliver: [coding-plan, plan-seed, implement, architect, investigate, wrapup]
 
 # ── 카테고리 갱신 절차(claunch-06fwj) ──────────────────────────────────
 # 회차 앞(intake 뒤·코딩 전)과 wrapup 뒤의 두 노드가 같은 산문을 쓴다. 산문을
@@ -911,6 +913,25 @@ rules:
       사용자 요청(claunch-5h24e A): 조사로 끝나는 회차를 명시적인 상태로 둔다.
       닫는 방식은 plan 결정 d-inv-close의 「ANSWER 코멘트 후 닫음」이다 — 공통
       규칙의 「닫을 자격은 머지 해시」에 조사 회차의 예외를 하나 더한다.
+    deliver: [wrapup, round-report]
+
+  design-round:
+    when: "$data.round_kind.kind == 'design'"
+    text: |
+      ── 설계 회차 (round_kind = design, architect) ──
+      이 회차의 산출물은 data.design의 설계·근거·대안·검증 계획이다.
+      제품 구현·브랜치·커밋·착지 없이 설계하고 기록한다. 착지
+      (landed·hold·PR)를 전제로 한 지시는 이 회차에 적용되지 않는다.
+      · 이슈 마감: `claunch beads comments <이슈> --json`으로 design-record의
+        `DESIGN:` 코멘트를 확인한 뒤 `claunch beads close <이슈> --reason
+        "designed (design round)"`로 닫는다. 코멘트가 없으면 닫지 않고
+        `HOLD: design record missing`을 남긴다. 후속 구현 이슈는 닫지 않고
+        wrapup의 생성 이슈 정산 규칙에 따라 배정한다.
+      · 트리: `git status --porcelain`을 설계 전과 비교한다. 변경이 있으면
+        되돌리지 않고 보고의 gaps에 적는다.
+      · 회차 보고서: 요구사항·제약, 구조·인터페이스, 대안과 선택 근거,
+        검증 계획, 미결정, 후속 구현 이슈를 싣는다. 커밋 0건이 정상이다.
+    why: 설계 회차의 완료 근거는 설계 기록이며 구현 착지와 구분해 관리한다(claunch-k8rbu).
     deliver: [wrapup, round-report]
 
 fragments:
@@ -2565,6 +2586,26 @@ nodes:
            stack_open: "bool?"}
     effects: [fs.write, git.commit, board.write, session.spawn, mesh.send]
 
+  design:
+    title: 설계 실행 (architect)
+    prompt: |
+      이 회차는 설계 회차다(회차 성격 ${data.round_kind.kind}).
+      `flow_call`에 `procedure: improv-design-v2`를 주어 호출한다. 이미 열린
+      호출은 `flow_status`의 calls에서 확인하고 다시 부르지 않는다.
+      호출된 scope로 그 런의 architect·design-record를 진행한다.
+      돌아온 call_result가 ok면 value를 그대로 이 작업의 보고로 옮긴다.
+      fail이면 이유를 확인해 다시 부르거나 fail로 보고한다.
+      제품 구현·브랜치·커밋·착지는 하지 않는다. 필요한 구현은 후속 이슈로
+      기록하고 이 회차는 wrapup으로 진행한다.
+    done_when: |
+      improv-design-v2 호출이 returned로 끝났고 설계·근거·대안·검증 계획과
+      후속 이슈가 이 작업의 보고에 옮겨져 있다.
+    calls: [improv-design-v2]
+    returns:
+      ok: {summary: str, design: str, evidence: list, alternatives: list,
+           validation: list, tried: list, followups: "list?"}
+    effects: [board.write, mesh.send]
+
   # 조사 회차의 본문(claunch-5h24e.2). worker-round의 round-body가 data.round_kind.kind가
   # investigation일 때 부른다. 조사 본체는 procedure 정의 improv-investigation-v2다.
   investigation:
@@ -2581,7 +2622,7 @@ nodes:
          fail이면 이유를 읽고 다시 부르거나 이 작업을 fail로 보고한다.
       조사 도중 코드를 바꿔야 한다는 결론이 나면 고치지 않는다: 그 procedure가
       후속 이슈를 만들고 needs_change를 true로 돌려준다. 이 회차는 그대로
-      wrapup으로 가고, 그 변경은 다음 회차(round_mode가 auto로 돌아간 뒤 work)나
+      wrapup으로 가고, 그 변경은 다음 회차(round_mode가 auto로 돌아간 뒤 coding)나
       그 이슈를 잡는 세션의 일이다.
     done_when: |
       improv-investigation-v2 호출이 returned로 끝났고 그 값(answer, evidence,
@@ -5635,13 +5676,13 @@ procedures:
 
   round-kind-set:
     description: >-
-      이 회차의 성격을 data.round_kind에 쓴다(claunch-5h24e.1). kind는 work |
+      이 회차의 성격을 data.round_kind에 쓴다(claunch-5h24e.1). kind는 coding | design |
       investigation, by는 누가 정했는가(default 회차 시작의 기본값, input 시작 입력
       round_mode, agent round-kind-choice의 판정 — 그 판정의 근거는 선택의 reason에 있다,
       user 에이전트가 user-delegation으로 넘긴 사용자 질문 round-kind-ask의 답).
       reason은 사용자 답의 이유다(그 밖의 경우 null).
     params:
-      kind: {type: str, default: work}
+      kind: {type: str, default: coding}
       by: {type: str, default: default}
       reason: {type: str, default: null}
     returns:
@@ -8267,14 +8308,14 @@ procedures:
       # settle에 들이지 않는다(claunch-dglwq).
       ok: {release: "bool?", blocked: "bool?"}
     body:
-      # 회차 성격의 기본값(claunch-5h24e.1): 두 갈래 모두 처음에 work로 되돌리고,
+      # 회차 성격의 기본값(claunch-5h24e.1): 두 갈래 모두 처음에 coding으로 되돌리고,
       # full 회차의 round-kind가 덮어쓴다. stack-only·landing 회차는 이 값으로
       # 작업 회차다.
       - id: round-start
         cond:
           - if: "$params.mode == 'stack-only'"
             then:
-            - {call: round-kind-set, with: {kind: work, by: default}, bind: round_kind}
+            - {call: round-kind-set, with: {kind: coding, by: default}, bind: round_kind}
             - id: stack-round
               choose:
                 # 배정 큐가 비었는데 자식이 아직 작업 중이면 이 세션의 다음 착지는
@@ -8322,7 +8363,7 @@ procedures:
                       return: ok
                       value: {release: true}
           - else:
-              - {call: round-kind-set, with: {kind: work, by: default}, bind: round_kind}
+              - {call: round-kind-set, with: {kind: coding, by: default}, bind: round_kind}
               - intake
               # 선행 맥락 검색은 회차를 막지 않는다(v1 intake와 같다). 검색이
               # 실패로 끝나도(도구 거절 등 — claunch-onbdf. timeout은 이 노드를
@@ -8404,14 +8445,14 @@ procedures:
                     then: [knowledge-recall]
                   - else: []
               # 회차 성격(claunch-5h24e.1): 목표·이슈가 정해진 뒤, 브랜치를 만들기
-              # 전에 정한다. 시작 입력 round_mode가 work·investigation이면 그 값이고,
+              # 전에 정한다. 시작 입력 round_mode가 coding·design·investigation이면 그 값이고,
               # auto면 에이전트가 판정한다. 그 밖의 mode(landing·stack-only)는
-              # 회차 시작에 쓴 work 그대로다.
+              # 회차 시작에 쓴 coding 그대로다.
               - id: round-kind
                 cond:
                   - if: "$params.mode != 'full'"
                     then: []
-                  - if: "$data.inputs.round_mode == 'work' or $data.inputs.round_mode == 'investigation'"
+                  - if: "$data.inputs.round_mode == 'coding' or $data.inputs.round_mode == 'design' or $data.inputs.round_mode == 'investigation'"
                     then: {call: round-kind-set, with: {kind: "$data.inputs.round_mode", by: input}, bind: round_kind}
                   - else:
                       id: round-kind-choice
@@ -8424,65 +8465,79 @@ procedures:
                           판정 재료는 intake·prior-context·intake-issue의 보고, 이슈 본문과
                           코멘트(`claunch beads show ${data.claim.issue} --json`), 오프닝
                           태스크와 사용자의 말이다.
-                          · **work** — 요청이 코드·문서·설정의 변경을 기대한다. 고칠 대상을
+                          · **coding** — 요청이 코드·문서·설정의 변경을 기대한다. 고칠 대상을
                             찾으려면 조사가 먼저 필요해도, 결과로 변경을 내야 하는 요청이면
-                            work다. 판단이 서지 않으면 work다.
+                            coding이다. 판단이 서지 않으면 coding이다.
+                          · **design (architect)** — 요청이 요구사항·제약·구조·인터페이스·
+                            대안·검증 계획의 설계를 기대한다. 제품 코드를 구현하지 않고
+                            improv-design-v2를 호출해 `DESIGN:` 코멘트와 보고서로 남긴다.
+                            구현이 필요하면 후속 이슈를 만든다.
                           · **investigation** — 요청이 답·원인·측정·설명을 구하고, 변경을
                             기대하지 않는다(사용자가 「조사만」「확인만」이라고 했거나, 질문의
                             형태로만 왔다). 조사 회차는 브랜치·커밋·착지 없이
                             improv-investigation-v2를 부르고, 결과를 이슈에 `ANSWER:`
                             코멘트로 남긴 뒤 닫는다. 조사 결과 변경이 필요하면 후속 이슈를
-                            만들고, 그 일은 다음 회차(또는 그 이슈를 잡는 세션)의 work다.
-                          · **user-delegation** — 위 두 기준으로 갈리지 않거나(요청이 조사만으로
+                            만들고, 그 일은 다음 회차(또는 그 이슈를 잡는 세션)의 coding이다.
+                          · **user-delegation** — 위 세 기준으로 갈리지 않거나(요청이 조사만으로
                             끝날지 변경까지 갈지 사용자의 의도에 달렸다), 사용자가 회차 성격을
-                            직접 정하겠다고 했다. 사용자에게 work·investigation을 묻는 질문
+                            직접 정하겠다고 했다. 사용자에게 coding·design·investigation을 묻는 질문
                             (round-kind-ask)이 대시보드에 열리고, 회차는 그 답을 기다린다.
-                            work로 정할 근거가 있으면 고르지 않는다 — 사용자를 세우는 비용이 든다.
+                            coding으로 정할 근거가 있으면 고르지 않는다 — 사용자를 세우는 비용이 든다.
                           reason에는 요청의 어느 말로 판정했는지(user-delegation이면 무엇이
                           갈리지 않는지) 인용해 적는다. 사용자는 run panel에서 round_mode를
-                          work·investigation으로 고정할 수 있다.
+                          coding·design·investigation으로 고정할 수 있다.
                         options:
-                          work:
+                          coding:
                             description: 변경을 내는 작업 회차 — 브랜치 준비, 일감 처리(work procedure 호출), 착지로 간다
-                            then: {call: round-kind-set, with: {kind: work, by: agent}, bind: round_kind}
+                            then: {call: round-kind-set, with: {kind: coding, by: agent}, bind: round_kind}
+                          design:
+                            description: 설계 회차(architect) — design procedure로 구조·대안·검증 계획을 작성하고 DESIGN 코멘트로 마감한다
+                            then: {call: round-kind-set, with: {kind: design, by: agent}, bind: round_kind}
                           investigation:
                             description: 변경 없는 조사 회차 — investigation procedure를 부르고 ANSWER 코멘트로 마감한다
                             then: {call: round-kind-set, with: {kind: investigation, by: agent}, bind: round_kind}
                           user-delegation:
-                            description: 회차 성격을 사용자에게 묻는다 — 질문의 답(work | investigation)으로 회차가 갈린다
+                            description: 회차 성격을 사용자에게 묻는다 — 질문의 답(coding | design | investigation)으로 회차가 갈린다
                             then:
                               # 사용자 질문(claunch-5h24e.3). 선택지 이름은 cases의 키가
                               # 정한다. reframe이 세 번이면(ask-user가 reframe으로 끝난다)
-                              # 판단이 서지 않은 것이므로 work다 — 위 기준과 같다.
+                              # 판단이 서지 않은 것이므로 coding이다 — 위 기준과 같다.
                               id: round-kind-ask
                               call: ask-user
                               with:
                                 nudge: |
                                   이 질문은 사람의 답을 기다리고, 답이 올 때까지 회차가 멈춘다.
                                   질문 brief를 쓴 뒤 턴을 끝내기 전에 MCP `flow_nudge(message)`를
-                                  **한 번** 부른다. 메시지는 한두 줄로 이 회차를 work로 할지
-                                  investigation으로 할지 정해 달라는 것, 이슈 id, 답하는 명령
+                                  **한 번** 부른다. 메시지는 한두 줄로 이 회차를 coding으로 할지
+                                  design 또는 investigation으로 할지 정해 달라는 것, 이슈 id, 답하는 명령
                                   (`claunch cflow2 approve <instance> --option <선택지>`)을 담는다.
                                   답이 오지 않으면 다시 부르지 않는다.
                                 topic: |
                                   이 회차(회차 이슈는 intake-issue의 보고)를 어느 성격으로 진행할지
                                   사용자가 정한다. 에이전트가 round-kind-choice에서 판정을
                                   사용자에게 넘겼다 — 넘긴 이유는 그 선택의 reason이다.
-                                  work: 코드·문서·설정을 바꾸는 작업 회차. 브랜치를 만들고
+                                  coding: 코드·문서·설정을 바꾸는 작업 회차. 브랜치를 만들고
                                         일감 처리(improv-work-v2 호출)와 착지로 간다.
+                                  design (architect): 요구사항·제약·구조·인터페이스·대안·검증 계획을
+                                        설계하고 DESIGN 코멘트와 보고서로 남긴다(improv-design-v2).
+                                        제품 구현·브랜치·커밋·착지 없이 후속 구현 이슈를 정리한다.
                                   investigation: 브랜치·커밋·착지 없이 조사하고 답을 이슈에
                                         `ANSWER:` 코멘트로 남긴 뒤 닫는 조사 회차
                                         (improv-investigation-v2 호출). 조사 결과 변경이
-                                        필요하면 후속 이슈가 생기고 그 일은 다음 회차의 work다.
+                                        필요하면 후속 이슈가 생기고 그 일은 다음 회차의 coding이다.
                                   각 선택지의 위험·결과는 요청과 이슈 본문에서 확인한 사실로
                                   쓴다. 권장안은 요청이 변경을 기대하는지로 고른다.
                                 context: |
                                   intake·prior-context·intake-issue의 보고, 회차 이슈의 본문과 코멘트
                                   (`claunch beads show <회차 이슈> --json`), 오프닝 태스크와 사용자의 말.
                               cases:
-                                work:
+                                coding:
                                   call: round-kind-set
-                                  with: {kind: work, by: user, reason: "$result['ask-pose'].value.reason"}
+                                  with: {kind: coding, by: user, reason: "$result['ask-pose'].value.reason"}
+                                  bind: round_kind
+                                design:
+                                  call: round-kind-set
+                                  with: {kind: design, by: user, reason: "$result['ask-pose'].value.reason"}
                                   bind: round_kind
                                 investigation:
                                   call: round-kind-set
@@ -8491,12 +8546,12 @@ procedures:
                               on:
                                 reframe:
                                   call: round-kind-set
-                                  with: {kind: work, by: user, reason: "$result['ask-pose'].value.reason"}
+                                  with: {kind: coding, by: user, reason: "$result['ask-pose'].value.reason"}
                                   bind: round_kind
-              # 조사 회차에는 작업 위치·브랜치·착지 매체·코딩 전 시뮬레이션이 없다.
+              # 설계·조사 회차에는 작업 위치·브랜치·착지 매체·코딩 전 시뮬레이션이 없다.
               - id: work-setup
                 cond:
-                  - if: "$data.round_kind.kind == 'investigation'"
+                  - if: "$data.round_kind.kind == 'design' or $data.round_kind.kind == 'investigation'"
                     then: []
                   - else:
                       - id: workspace
@@ -8516,11 +8571,12 @@ procedures:
                           # 되돌려, 착지 전에 required로 바뀌었을 때 sim-gate가 앞 회차의
                           # findings=clear로 통과하지 않게 한다.
                           - else: {call: sim-idle, bind: sim}
-      # 회차 본문(claunch-5h24e.2): 작업 회차는 batch(일감 루프 → 착지), 조사 회차는
-      # investigation 노드 하나다 — 그 노드가 improv-investigation-v2를 동적 호출로
-      # 부른다(docs 2.12). 어느 쪽이든 wrapup·회차 보고서로 이어진다.
+      # 회차 본문: coding은 batch(일감 루프 → 착지), design·investigation은
+      # 각각 전용 procedure를 동적 호출한다. 모두 wrapup·회차 보고서로 이어진다.
       - id: round-body
         cond:
+          - if: "$data.round_kind.kind == 'design'"
+            then: {seq: [design], bind: design}
           - if: "$data.round_kind.kind == 'investigation'"
             then: {seq: [investigation], bind: investigation}
           - else:

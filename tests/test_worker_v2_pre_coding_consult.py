@@ -82,7 +82,7 @@ def test_the_consult_stage_stands_after_the_claim_and_before_the_branch():
     assert "workspace" in sids and "branch-setup" in sids
     # the batch (feasibility, items, land) is the work round's body
     assert body[1]["id"] == "round-body"
-    [b] = [s for s in body[1]["cond"][1]["else"] if s.get("id") == "batch"]
+    [b] = [s for s in body[1]["cond"][-1]["else"] if s.get("id") == "batch"]
     batch = [s.get("id") if isinstance(s, dict) else s for s in b["loop"]["do"]["try"]]
     assert "feasibility" in batch and "items-pass" in batch and "land" in batch
 

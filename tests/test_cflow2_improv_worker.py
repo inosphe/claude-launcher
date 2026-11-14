@@ -2389,7 +2389,7 @@ def _batch_step(doc, step_id):
     # the batch is the work round's body (claunch-5h24e.2: round-body's else)
     body = doc["procedures"]["worker-round"]["body"][1]
     assert body["id"] == "round-body", body.get("id")
-    [batch] = [s for s in body["cond"][1]["else"] if s.get("id") == "batch"]
+    [batch] = [s for s in body["cond"][-1]["else"] if s.get("id") == "batch"]
     steps = batch["loop"]["do"]["try"]
     found = [s for s in steps if isinstance(s, dict) and s.get("id") == step_id]
     assert len(found) == 1, [s.get("id") if isinstance(s, dict) else s for s in steps]
@@ -3487,10 +3487,11 @@ def test_a_failed_retrospective_still_reaches_the_end_decision(tmp_path, monkeyp
 
 #: The nodes where a round's exploration happens; each reports its tries and
 #: gets the rule that says to leave them on the issue as they happen.
-TRIES = ("implement", "investigate", "review", "targeted-test", "rebase")
+TRIES = ("implement", "architect", "investigate", "review", "targeted-test", "rebase")
 #: Where each of them is a node: the implementation and the investigation are
 #: sub procedures the worker calls (claunch-5h24e.2).
-TRIES_IN = {"implement": "improv-work-v2", "investigate": "improv-investigation-v2"}
+TRIES_IN = {"implement": "improv-work-v2", "architect": "improv-design-v2",
+            "investigate": "improv-investigation-v2"}
 
 
 def test_the_tries_rule_reaches_the_exploring_nodes_and_their_returns_require_it():

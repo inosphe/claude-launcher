@@ -1133,14 +1133,14 @@ inputs:
 inputs:
   round_mode:
     type: enum
-    choices: [auto, work, investigation]
+    choices: [auto, coding, design, investigation]
     default: auto
     set_by: [user]
     round_reset: auto        # 둘째 회차부터 회차 시작 때 auto로
   require_coding_approval:
     type: bool
     set_by: [user]
-    lock: {by: round_mode, in: [investigation], value: false}
+    lock: {by: round_mode, in: [design, investigation], value: false}
 ```
 
 - `round_reset: <값>`: `rounds: true` 루프(2.3)가 둘째 이후 반복에 들어갈 때
@@ -2720,31 +2720,39 @@ roles: {type: whitelist, roles: [unreal]} # 생략하면 모든 역할
   이름 또는 사용자)을 적는다.
 - 같은 패널에서 팩을 설치·제거하고 역할 필터를 편집한다(2.12.1).
 
-#### 2.12.4 improv-worker-v2의 작업 단위: work·investigation procedure (claunch-5h24e)
+#### 2.12.4 improv-worker-v2의 작업 단위: coding·design·investigation procedure (claunch-5h24e)
 
 improv-worker-v2는 회차의 작업 본체를 동적 호출로 부른다. 호출되는 정의는 패키지
-레이어의 `kind: procedure` 파일 둘이다.
+레이어의 `kind: procedure` 파일 세 개다.
 
 | 정의 | 부르는 작업 | 본문 | 반환(ok) |
 |---|---|---|---|
 | `improv-work-v2` | item의 `work` | 그룹 found(found-issue) 안의 그룹 slices(fork-slice) 안의 `implement`, parallel_fork면 `slice-merge` | files, summary, tried, found?, delegated?, stack_open? |
+| `improv-design-v2` | worker-round의 `design` | `architect`, `design-record`(이슈에 `DESIGN:` 코멘트와 후속 구현 이슈) | summary, design, evidence, alternatives, validation, tried, followups? |
 | `improv-investigation-v2` | worker-round의 `investigation` | 그룹 found 안의 `investigate`, `answer-record`(이슈에 `ANSWER:` 코멘트, 변경이 필요하면 후속 이슈) | summary, answer, evidence, tried, needs_change, followups?, found? |
 
 - 어느 쪽을 부르는지는 회차 성격 `data.round_kind.kind`다. worker-round가 회차
-  시작에 work로 쓰고, full 회차의 `round-kind`가 시작 입력 `round_mode`
-  (auto | work | investigation, 2.6 「회차 리셋과 잠금」)로 덮어쓴다. auto면 에이전트의
-  `round-kind-choice`가 고른다. 에이전트가 세 번째 선택지 `user-delegation`을 고르면
-  사용자 질문 `round-kind-ask`(ask-user, 선택지 work·investigation, 대시보드 알림)가
+  시작에 coding으로 쓰고, full 회차의 `round-kind`가 시작 입력 `round_mode`
+  (auto | coding | design | investigation, 2.6 「회차 리셋과 잠금」)로 덮어쓴다. auto면 에이전트의
+  `round-kind-choice`가 고른다. 에이전트가 선택지 `user-delegation`을 고르면
+  사용자 질문 `round-kind-ask`(ask-user, 선택지 coding·design·investigation, 대시보드 알림)가
   열리고 그 답이 회차 성격이 된다(`by: user`, `reason`은 답의 이유, claunch-5h24e.3).
-  세 번 reframe으로 답하면 work다. investigation이면 회차 본문(`round-body`)이 batch
+  세 번 reframe으로 답하면 coding이다. investigation이면 회차 본문(`round-body`)이 batch
   (일감 루프·착지) 대신 `investigation` 하나이고, 작업 위치·브랜치·착지 매체·코딩 전
   시뮬레이션(`work-setup`)도 건너뛴다. 이슈는 wrapup이 조건부 규칙
   `investigation-round`에 따라 `answered (investigation round)` 사유로 닫는다.
-- 두 정의는 `include: [improv-worker-v2]`로 워커의 규칙·조각·프로시저를 가져온다.
-  규칙의 `deliver`에 `implement`·`investigate`를 적은 것(scope-discipline,
-  no-premature-rebase, record-tries, plan-panel)이 callee 작업에 붙는다. 규칙은
+- design(architect)은 요구사항·제약·구조·인터페이스·대안·검증 계획을 작성한다.
+  작업 위치·브랜치·착지 매체·코딩 전 시뮬레이션과 구현 batch를 건너뛰고
+  `improv-design-v2`를 호출한다. wrapup이 `DESIGN:` 기록을 확인한 뒤
+  `designed (design round)` 사유로 이슈를 닫는다. 후속 구현 이슈는 별도로 관리한다.
+  design·investigation 입력은 코딩 승인을 false로 잠근다. auto와 다음 회차의
+  auto 리셋은 유지된다. 기존 `work` 회차 입력은 새 런에서 `coding`으로 지정한다.
+  이미 실행 중인 런은 시작할 때 고정된 정의를 계속 사용한다.
+- 세 정의는 `include: [improv-worker-v2]`로 워커의 규칙·조각·프로시저를 가져온다.
+  규칙의 `deliver`에 `implement`·`architect`·`investigate`를 적은 것(scope-discipline,
+  record-tries, plan-panel)이 callee 작업에 붙는다. no-premature-rebase는 구현에 적용된다. 규칙은
   워커 정의에서만 고친다.
-- 부르는 작업(`work`, `investigation`)의 label과 returns는 그대로라서 item의
+- 기존 작업(`work`, `investigation`)의 label과 returns는 그대로라서 item의
   `bind: work_report`와 그 값을 읽는 노드는 바뀌지 않는다. 위임 경로
   (`delegate-work`)는 호출을 거치지 않는다.
 - 호출은 부르는 순간의 정의와 data 사본으로 고정된다. 회차 도중 `round_mode`나 정의
