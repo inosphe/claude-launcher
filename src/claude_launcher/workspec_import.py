@@ -819,6 +819,13 @@ class Importer:
         body["workflow"] = act.get("workflow") or "-"
         if self.doc.get("workspace"):
             body["workspace"] = self.doc["workspace"]
+            if act["parent"] is None:
+                # ``POST /api/sessions`` reads no ``workspace`` key: a
+                # top-level session named only by it started in the
+                # project's default directory, another repository whose
+                # board holds none of this spec's issues (claunch-1yeul).
+                # The children endpoint resolves ``workspace`` itself.
+                body["cwd"] = self.base_dir
         if act["parent"] is None and self.doc.get("project"):
             # A child inherits its parent's project; a top-level session
             # is placed in the spec's.
@@ -841,7 +848,8 @@ class Importer:
                 body[key] = a[key]
         if act["parent"] is None:
             body.pop("profile", None)  # _do_spawn settles it
-        if "worktree" not in body and act["kind"] != "reviewer":
+        if ("worktree" not in body and act["kind"] != "reviewer"
+                and self._worktree_keeps_board()):
             # Two code-editing children in one checkout overwrite each other.
             body["worktree"] = f"spec-{self.doc['name']}-{a['id']}"
         if act.get("issue"):
@@ -856,6 +864,30 @@ class Importer:
             # sent raw it is ignored and the daemon mints a placeholder.
             body["beads"] = False
         return body
+
+    def _worktree_keeps_board(self) -> bool:
+        """Whether an automatic worktree still sees the spec's board.
+
+        A worktree is cut at the root of the repository that holds the
+        session's directory, and ``claunch beads`` in a worktree reads the
+        board of that root. That is the spec's board only when the workspace
+        *is* that root. A workspace below it (``gds6/data/workspaces/<ws>``,
+        whose ``.beads`` the enclosing repository does not track) would be
+        replaced by a checkout of the enclosing repository, and one outside
+        any repository has nothing to cut (claunch-1yeul). Then the session
+        runs in the workspace itself. A spec without a workspace keeps the
+        worktree: the board is the importing directory's.
+        """
+        if not self.doc.get("workspace"):
+            return True
+        from . import worktree as worktree_mod
+        root = worktree_mod.repo_root(self.base_dir)
+        if root is None:
+            return False
+        try:
+            return Path(self.base_dir).resolve() == Path(root).resolve()
+        except OSError:
+            return False
 
     def task(self, act: dict) -> str:
         """The opening task: the assignment. A subrole's prompt is not
