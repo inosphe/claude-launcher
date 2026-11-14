@@ -148,7 +148,11 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         launch = body.get("launch") or {}
         if not isinstance(launch, dict):
             return None, None, fail(400, "'launch' must be an object")
-        mesh = str(launch.get("mesh") or "").strip()
+        errs = fleet.check_launch(doc, launch)
+        if errs:
+            return None, None, fail(400, "; ".join(errs), launch_error=True,
+                                    errors=errs)
+        mesh =str(launch.get("mesh") or "").strip()
         launch = {**launch, "mesh_exists": bool(mesh) and mesh in meshes(request)}
         try:
             out = fleet.expand(doc, launch, tiers=_tiers)
@@ -163,6 +167,7 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
                 d = fleet.load(row["yaml"])
                 row["groups"] = fleet.groups(d)
                 row["shape"] = fleet.shape(d)
+                row["inputs"] = fleet.launch_inputs(d)
         return web.json_response({
             "presets": rows, "default": fleet.DEFAULT_NAME,
             "kinds": list(fleet.KINDS), "issue_modes": list(fleet.ISSUE_MODES),
