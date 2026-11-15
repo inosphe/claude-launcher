@@ -23,6 +23,7 @@
 const DELTA = 14;          // min px between two main-line glyphs
 const BUNDLE_MAX = 10;     // more than this packed -> bundle
 const GUTTER = 330;        // lane label column (px)
+const BACKLOG_W = 84;      // 「표시 기간 이전부터 대기」 block, drawn inside the gutter
 const AXIS_H = 26;
 const MAIN_H = 96;
 const LANE_H = 26;
@@ -487,8 +488,12 @@ function mainPositions() {
   let prevX = -Infinity;
   const left = GUTTER + 4;
   if (before.length) {
-    out.push({ kind: "backlog", items: before, x: GUTTER + 6, w: 84, id: "backlog" });
-    prevX = GUTTER + 6 + 84 + 4;
+    /* The block sits in the lane-label column, left of the time axis. An
+       automatic move stops at the range's own from (rangeFloor), so the axis's
+       left edge is where the range begins and anything drawn inside it covers
+       the range's first decisions (claunch-ue1q6.3.2). Panning is unaffected:
+       a drag only starts at x >= GUTTER. */
+    out.push({ kind: "backlog", items: before, x: GUTTER - 6 - BACKLOG_W, w: BACKLOG_W, id: "backlog" });
   }
   while (i < ds.length) {
     // a run: consecutive decisions whose occurrence x are within DELTA of each other
@@ -766,8 +771,8 @@ function render() {
       M.push(`<g class="hit" data-backlog="1"><rect class="bundle" x="${p.x}" y="${my - 13}" width="${p.w}" height="26" rx="6" style="stroke-dasharray:4 2"/>
         <text class="bundle-text" x="${p.x + p.w / 2}" y="${my + 4}" text-anchor="middle">◇ ${nOpen}건</text></g>`);
       if (st.selBacklog) M.push(`<rect class="sel-ring" x="${p.x - 4}" y="${my - 16}" width="${p.w + 8}" height="32" rx="8"/>`);
-      M.push(`<text class="main-sub" x="${p.x}" y="${my + 28}" style="fill:var(--open)">표시 기간 이전부터 대기</text>`);
-      M.push(`<text class="main-sub" x="${p.x}" y="${my + 42}">${fmtTime(Date.parse(oldest.t), true)}부터</text>`);
+      M.push(`<text class="main-sub" x="${p.x + p.w}" y="${my + 28}" text-anchor="end" style="fill:var(--open)">표시 기간 이전부터 대기</text>`);
+      M.push(`<text class="main-sub" x="${p.x + p.w}" y="${my + 42}" text-anchor="end">${fmtTime(Date.parse(oldest.t), true)}부터</text>`);
       continue;
     }
     if (p.kind === "bundle") {

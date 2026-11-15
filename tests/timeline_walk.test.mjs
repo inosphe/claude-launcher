@@ -149,3 +149,44 @@ test("the entry edge and the far edge are the same rule for both walks", () => {
   p.moveCursor(-1, false);
   assert.equal(p.picked(), null, "no block exists, so ← at the first decision holds still");
 });
+
+/* Where the block is drawn (claunch-ue1q6.3.2). `mainPositions` is lifted the
+   same way, with the layout constants read out of the source, so a value that
+   moves in app.js moves this measurement with it. */
+const numConst = (name) => {
+  const m = source.match(new RegExp(`const ${name} = ([0-9.]+);`));
+  assert.ok(m, `${name} is not a numeric constant in app.js`);
+  return m[1];
+};
+
+const mainLine = new Function(`
+  let st = null;
+  const GUTTER = ${numConst("GUTTER")};
+  const BACKLOG_W = ${numConst("BACKLOG_W")};
+  const DELTA = ${numConst("DELTA")};
+  const BUNDLE_MAX = ${numConst("BUNDLE_MAX")};
+  ${liftFunction("xOf")}
+  ${liftFunction("mainPositions")}
+  return { set: (v) => { st = v; }, positions: () => mainPositions(), GUTTER, BACKLOG_W };
+`)();
+
+test("the backlog block sits in the gutter, clear of the range's first decisions", () => {
+  mainLine.set({
+    view: { from: FROM, now: NOW },
+    layout: { decisions: [OLD, OLD2, dec("mid:90m", 1.5), dec("new:10m", 1 / 6)] },
+    t0: Date.parse(FROM), t1: Date.parse(NOW), width: 1200, expanded: new Set(),
+  });
+  const pos = mainLine.positions();
+  const block = pos.find((p) => p.kind === "backlog");
+  assert.ok(block, "something waits before the range, so the block is drawn");
+  assert.ok(block.x + block.w <= mainLine.GUTTER,
+    `the block ends inside the gutter (right ${block.x + block.w} vs axis ${mainLine.GUTTER})`);
+  const inRange = pos.filter((p) => p.kind === "one" || p.kind === "bundle");
+  assert.ok(inRange.length >= 2, "both decisions inside the range are drawn");
+  assert.ok(inRange.every((p) => p.x >= mainLine.GUTTER),
+    "the range itself still starts at the axis's left edge");
+  const covered = inRange.filter((p) => p.x < block.x + block.w
+    && p.x + (p.kind === "bundle" ? p.w : 8) > block.x);
+  assert.deepEqual(covered.map((p) => p.id || p.d.key), [],
+    "no decision inside the range is drawn under the block");
+});

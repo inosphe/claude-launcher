@@ -304,6 +304,30 @@ const state = (page) => page.evaluate(() => ({
     assert.equal(await page.evaluate(() => document.querySelectorAll(".outrange").length), 0,
       "a move that stays inside the range draws no out-of-range strip");
 
+    // the block lives in the lane-label column: at the floor the range begins at
+    // the axis's left edge, so a block drawn inside it would cover the range's
+    // first decisions (claunch-ue1q6.3.2)
+    const geom = await page.evaluate(() => {
+      const box = (el) => {
+        const r = el.getBoundingClientRect();
+        return { x: r.x, y: r.y, w: r.width, h: r.height };
+      };
+      const block = document.querySelector("[data-backlog] rect.bundle");
+      const edge = document.querySelector(".gutter-edge");
+      return {
+        block: block ? box(block) : null,
+        edge: edge ? box(edge) : null,
+        glyphs: [...document.querySelectorAll("#canvas [data-dec]")].map(box),
+      };
+    });
+    assert.ok(geom.block, "the backlog block is drawn at the floor");
+    assert.ok(geom.block.x + geom.block.w <= geom.edge.x,
+      `the block ends inside the gutter (block right ${geom.block.x + geom.block.w} vs axis left ${geom.edge.x})`);
+    const under = geom.glyphs.filter((g) => g.x < geom.block.x + geom.block.w && g.x + g.w > geom.block.x
+      && g.y < geom.block.y + geom.block.h && g.y + g.h > geom.block.y);
+    assert.equal(under.length, 0,
+      `${under.length} decision glyphs are covered by the backlog block (${JSON.stringify(under.slice(0, 3))})`);
+
     // the strip belongs to looking further back by hand: a drag past the range
     // shades and names it, and no walk ever has to
     const box = await page.$eval("#canvas", (e) => {
