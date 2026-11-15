@@ -293,7 +293,7 @@ def test_timeline_page_focus_and_time_scrollbar():
     html = (STATIC / "timeline" / "index.html").read_text(encoding="utf-8")
     assert '<div id="hscroll"' in html and '<div id="hthumb">' in html
     js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
-    assert "if (entry && !st.selected && !st.selectedLane) { if (!restoreCursor()) focusOnEntry(); }" in js
+    assert "if (entry && !st.selected && !st.selectedLane && !st.selBacklog) {" in js
     # th-b8af04 2026-11-12: the cursor is reopened where the reader left it
     assert 'const CURSOR_KEY = "claunch.timeline.cursor";' in js
     assert "localStorage.setItem(CURSOR_KEY" in js
@@ -301,9 +301,12 @@ def test_timeline_page_focus_and_time_scrollbar():
     # th-4c735a 14:40: a refresh moves the window by the elapsed time only
     assert "st.t0 += d; st.t1 += d;" in js
     assert "w * 0.04; st.t0 = st.t1 - w;" not in js
-    assert "open.findIndex((d) => Date.parse(d.t) >= from)" in js
-    # th-4c735a 11:20: plain arrows walk every decision, Shift only the waiting ones
-    assert "const list = openOnly ? st.layout.open : st.layout.decisions;" in js
+    assert "open.findIndex((d) => Date.parse(d.t) >= from" in js
+    # th-4c735a 11:20: plain arrows walk every decision, Shift only the waiting
+    # ones. th-e526d4 2026-11-15: both walk the stops inside 「표시 기간」 plus
+    # the one block before it, not the raw list of every waiting decision.
+    assert "const stops = walkStops(openOnly);" in js
+    assert "const list = openOnly ? st.layout.open : st.layout.decisions;" not in js
     assert "moveCursor(1, e.shiftKey)" in js
 
 
@@ -512,8 +515,10 @@ def test_the_cursor_is_saved_and_the_keyboard_comes_back():
     again -- arrow and o keys stopped reaching the page when a control kept
     focus. The session window is the exception."""
     js = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
-    # saved on every move of the cursor, not only on a click on the canvas
-    for fn in ("function selectCursor()", "function moveCursor(", "function gotoDecision("):
+    # saved on every move of the cursor, not only on a click on the canvas.
+    # The arrow walk and the backlog block both land in selectStop (th-e526d4),
+    # so that is where a move saves -- unless a filter moved the cursor.
+    for fn in ("function selectCursor()", "function selectStop(", "function gotoDecision("):
         body = js[js.index(fn):]
         body = body[:body.index("\n}\n")]
         assert "saveCursor();" in body, fn
@@ -522,7 +527,7 @@ def test_the_cursor_is_saved_and_the_keyboard_comes_back():
     # session window is over the page
     assert "if (!force && st.win) return;" in js
     assert 'svg.setAttribute("tabindex", "0");' in js
-    for hook in ('$("#group").onchange = (e) => { st.group = e.target.value; load(false).then(() => focusTimeline()); }',
+    for hook in ('$("#group").onchange = (e) => { st.group = e.target.value; load(false, "filter").then(() => focusTimeline()); }',
                  'focusTimeline(true);  // a click on the canvas leaves focus on the page itself',
                  "focusTimeline(true);  // the window took the keyboard; give it back"):
         assert hook in js, hook
@@ -753,3 +758,117 @@ def test_a_gutter_row_is_built_so_the_canvas_draws_lanes():
         capture_output=True, text=True, encoding="utf-8", timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_the_walk_stays_inside_the_displayed_range():
+    """「표시 기간」 is a filter, not only a way to look further back (user,
+    th-e526d4 2026-11-15: 「구간에서 필터링 했으면 화살표를 왼쪽으로 해도
+    이동하지 않도록」). The walk's stops are the range's decisions plus one
+    block for everything before it, and it ends at both ends instead of
+    wrapping.
+
+    tests/timeline_walk.test.mjs lifts the walk out of app.js and runs it
+    against a fake page state. The browser harness measures the same rules end
+    to end (tests/web/timelinecursor_browser.cjs) but is skipped unless
+    NODE_PATH reaches a Playwright install; this runs in the targeted gate.
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    result = subprocess.run(
+        [node, "--test", str(Path(__file__).with_name("timeline_walk.test.mjs"))],
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_an_automatic_move_stops_at_the_ranges_own_from():
+    """The floor under revealSelected is the range's `from` itself, with no
+    margin (s6535-rev, peer review of claunch-ue1q6.3, 2026-11-15). An earlier
+    draft kept a tenth of the view left of `from` so the shaded strip stayed
+    on screen, and the browser harness pinned that margin -- so the page moved
+    outside the filter the person had set and the test agreed with it. The
+    strip belongs to hand panning, which is not limited.
+
+    The glide itself needs requestAnimationFrame and a laid-out canvas, so the
+    end-to-end rule is measured by tests/web/timelinecursor_browser.cjs. That
+    harness is in BROWSER_CHECKS, which test_browser_harness skips unless
+    NODE_PATH reaches a Playwright install; this source pin keeps the rule in
+    the gate that runs without it.
+    """
+    src = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
+    assert "function rangeFloor() { return Date.parse(st.view.from); }" in src
+    assert "RANGE_FLOOR" not in src
+
+
+def test_an_ignored_decision_leaves_the_waiting_walk_only(tmp_path):
+    """th-e526d4: 「무시하고 싶은 '결정'도 쉬프트+화살표에 선택되지 않도록
+    ignore 버튼」. Ignoring is a view preference: the decision keeps its state,
+    stays on the canvas and in ←/→, and leaves the waiting walk. Nothing is
+    sent to the daemon, and the ledger keeps the mark so a reload and a second
+    tab agree."""
+    from claude_launcher.timeline import commands
+    from claude_launcher.timeline.projection import build_view
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    led.put_ref("sessions", "w1", {"status": "running", "category": "running"})
+    led.upsert_events([_decision("qa:q1"), _decision("qa:q2")])
+
+    res = asyncio.run(commands.run(None, led, "decision.ignore", {"key": "qa:q1"}))
+    assert res["ok"] and res["daemon_path"] is None, "a local command names no daemon path"
+    assert led.ignored_keys() == {"qa:q1"}
+    assert led.event("qa:q1")["state"] == "open", "ignoring does not answer the decision"
+
+    by = {d["key"]: d for d in build_view(led, 24, {}, {}, focus=False)["decisions"]}
+    assert by["qa:q1"]["ignored"] is True
+    assert by["qa:q2"]["ignored"] is False
+
+    asyncio.run(commands.run(None, led, "decision.ignore", {"key": "qa:q1", "ignored": False}))
+    assert led.ignored_keys() == set()
+    assert {d["key"]: d for d in build_view(led, 24, {}, {}, focus=False)["decisions"]}["qa:q1"]["ignored"] is False
+
+    with pytest.raises(commands.CommandError):
+        asyncio.run(commands.run(None, led, "decision.ignore", {"key": "qa:nope"}))
+    with pytest.raises(commands.CommandError):
+        asyncio.run(commands.run(None, led, "decision.ignore", {"key": ""}))
+
+
+def test_a_thread_the_person_read_closes_its_decision(tmp_path):
+    """th-e526d4: the dashboard's thread panel is where the person reads a
+    thread, and the timeline follows at once. The collector closes the report
+    at or below the thread's user read position with the moment it was read;
+    a read position short of it leaves the decision waiting."""
+    from datetime import datetime, timedelta, timezone
+
+    from claude_launcher.timeline.collect import Collector
+
+    now = datetime.now(timezone.utc)
+    up = (now - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    read_at = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    stub = _StubClient()
+    messages = [
+        {"seq": 1, "kind": "message", "author": "agent", "body": "첫 보고", "at": up, "data": None},
+        {"seq": 2, "kind": "message", "author": "agent", "body": "둘째 보고", "at": up, "data": None},
+    ]
+
+    def answer(user_read, at=None):
+        stub.answers["/api/threads/index"] = {"threads": [
+            {"id": "th-1", "session": "w1", "title": "T", "status": "open", "updated_at": up}]}
+        stub.answers["/api/threads/th-1"] = {
+            "thread": {"id": "th-1", "session": "w1", "status": "open", "user_read": user_read,
+                       "user_read_at": at},
+            "messages": messages}
+        asyncio.run(Collector(stub, led).threads())
+
+    answer(0)
+    assert led.event("tmsg:th-1:2")["state"] == "open"
+    # the person read the first message only: the report on the second still waits
+    answer(1, read_at)
+    assert led.event("tmsg:th-1:2")["state"] == "open"
+    answer(2, read_at)
+    row = led.event("tmsg:th-1:2")
+    assert (row["state"], row["closer"], row["t_close"]) == ("user", "사용자가 thread를 읽음", read_at)
+    # a later cycle that no longer carries the read position does not reopen it
+    answer(0)
+    assert led.event("tmsg:th-1:2")["state"] == "user"

@@ -208,6 +208,10 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
         return f"session:{name}" if name else SYSTEM_LANE
 
     rows = ledger.events_since(t_from)
+    # Decisions the person marked ignored (``decision.ignore``, th-e526d4).
+    # They stay on the canvas and in the full walk; the page drops them from
+    # the waiting walk and the waiting count.
+    ignored = ledger.ignored_keys()
     # Which sessions the mesh roster calls ``leader``: the landing marks and
     # the test-window spans are drawn on their session's lane and the page
     # labels that lane (claunch-mlarx, the user's ask 2026-11-12).
@@ -232,6 +236,7 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
               "t": r["t"], "t_close": r["t_close"], "state": r["state"], "closer": r["closer"],
               "title": r["title"], "lane": lane}
         if r["kind"] == "decision":
+            ev["ignored"] = r["key"] in ignored
             body = r["body"] or ""
             # an open decision carries a preview; a closed one is fetched when selected
             keep = 700 if r["state"] == "open" else 0

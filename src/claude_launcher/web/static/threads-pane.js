@@ -741,7 +741,11 @@ globalThis.ThreadsPane = (() => {
   }
 
   function readThread(tid, after) {
-    const promise = request(`/api/threads/${encodeURIComponent(tid)}?after=${after}`);
+    // mark_read=1: this is the person reading the thread on screen, and the
+    // timeline closes what they have now seen (th-e526d4). The pane polls only
+    // while it is mounted and the tab is visible, so a read sent from here
+    // means the conversation is in front of them.
+    const promise = request(`/api/threads/${encodeURIComponent(tid)}?after=${after}&mark_read=1`);
     promise.catch(() => {});   // an early read the list made moot is not an error
     return {tid, after, promise};
   }

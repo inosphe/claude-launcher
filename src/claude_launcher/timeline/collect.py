@@ -403,20 +403,27 @@ class Collector:
             up = norm_t(t.get("updated_at")) or ""
             if up < horizon:
                 continue
-            if self._thread_seen.get(t["id"]) == up:
+            # the person's read position moves without touching updated_at, so
+            # it is part of what this pass looks at (th-e526d4)
+            seen = f"{up}#{t.get('user_read') or 0}"
+            if self._thread_seen.get(t["id"]) == seen:
                 continue
-            todo.append((t, up))
-        for t, up in todo[:60]:  # bound one cycle; the rest come next cycle
+            todo.append((t, up, seen))
+        for t, up, seen in todo[:60]:  # bound one cycle; the rest come next cycle
             doc = await self.c.get(f"/api/threads/{t['id']}")
+            td = doc.get("thread") or {}
             title = t.get("title") or t["id"]
             msgs = doc.get("messages") or []
             # Thread reports as decisions (th-4c735a 2026-11-10, tier 2): in each
             # run of agent messages between two user messages, the LAST one is a
             # decision -- the person is to read it. It closes when the person
             # writes in the thread after it (state user), when the thread is
-            # closed (other), or by 「읽음 처리」 in the timeline (thread.ack, user).
-            # The earlier messages of the run stay reports.
-            closed = (t.get("status") or doc.get("status")) == "closed"
+            # closed (other), by 「읽음 처리」 in the timeline (thread.ack, user),
+            # or when the person reads that far in the dashboard's thread panel
+            # (th-e526d4: user_read).
+            closed = (t.get("status") or td.get("status")) == "closed"
+            uread = int(td.get("user_read") or t.get("user_read") or 0)
+            uread_at = norm_t(td.get("user_read_at") or t.get("user_read_at"))
             heads = {}
             pending = None
             for m in msgs:
@@ -451,15 +458,21 @@ class Collector:
                     row = {**base, "key": f"tmsg:{t['id']}:{m['seq']}", "kind": "report",
                            "source": "thread", "title": f"[{title}]", "body": m.get("body") or ""}
                     if head:
-                        row.update({"kind": "decision", "state": head[0], "t_close": head[1],
-                                    "closer": head[2],
+                        state, t_close, closer = head
+                        if state == "open" and m.get("seq") is not None and uread >= int(m["seq"]):
+                            # the person read this far in the dashboard's
+                            # thread panel: the report has been read, at the
+                            # moment it was read (th-e526d4)
+                            state, t_close, closer = "user", uread_at or up, "사용자가 thread를 읽음"
+                        row.update({"kind": "decision", "state": state, "t_close": t_close,
+                                    "closer": closer,
                                     "title": f"[{title}] " + first_line(m.get("body"), 100)})
                     rows.append(row)
                 elif kind == "message" and author == "user":
                     rows.append({**base, "key": f"umsg:{t['id']}:{m['seq']}", "kind": "user",
                                  "source": "thread", "title": f"[{title}] 사용자",
                                  "body": m.get("body") or ""})
-            self._thread_seen[t["id"]] = up
+            self._thread_seen[t["id"]] = seen
         return self.l.upsert_events(rows)
 
     # -- transcripts: what the agent said to the user ------------------------

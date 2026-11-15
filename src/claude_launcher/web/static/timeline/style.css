@@ -57,6 +57,7 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 .g-user { background: var(--user); border-radius: 50%; }
 .g-other { border: 2px solid var(--other); border-radius: 50%; }
 .g-ext { border: 2px dashed var(--open); transform: rotate(45deg) scale(.85); }
+.g-ign { border: 2px dotted var(--open); background: var(--open-soft); opacity: .38; transform: rotate(45deg) scale(.85); }
 #tip { position: absolute; pointer-events: none; max-width: 380px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; box-shadow: 0 4px 14px #0002; font-size: 12px; z-index: 5; white-space: pre-wrap; }
 
 /* svg */
@@ -110,6 +111,13 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 .d-ext { fill: var(--open-soft); stroke: var(--open); stroke-width: 2; stroke-dasharray: 3 2; }
 .d-user { fill: var(--user); stroke: var(--user); }
 .d-other { fill: var(--surface); stroke: var(--other); stroke-width: 2; }
+/* an ignored decision: still on the canvas and in the ←/→ walk, out of the
+   waiting one (th-e526d4) */
+.d-ignored { opacity: .38; }
+/* the strip left of 「표시 기간」: it is outside what the reader asked to see,
+   and only the decisions that still wait are drawn in it (th-e526d4) */
+.outrange { fill: color-mix(in srgb, var(--faint) 14%, transparent); }
+.outrange-text { fill: var(--faint); font-size: 11px; }
 .proj { stroke: var(--open); stroke-width: 1.2; fill: none; opacity: .55; }
 .proj-sel { stroke: var(--sel); stroke-width: 2; opacity: .9; }
 .cursor-ring { fill: none; stroke: var(--sel); stroke-width: 3; filter: drop-shadow(0 0 4px var(--sel)); }
@@ -143,6 +151,10 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 .badge-open { color: var(--open); border-color: var(--open); background: var(--open-soft); }
 .badge-user { color: var(--user); border-color: var(--user); }
 .badge-other { color: var(--other); }
+.badge-ignored { color: var(--faint); border-style: dotted; }
+/* the selection outlived the filter that produced it: say so above the card
+   instead of drawing a card for something the canvas no longer shows */
+.stale { border: 1px dashed var(--line); background: var(--surface-2); color: var(--muted); border-radius: 6px; padding: 6px 9px; font-size: 12px; margin-bottom: 8px; }
 .title { font-size: 15px; font-weight: 650; margin: 4px 0 8px; }
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: 12px; margin-bottom: 10px; }
 .facts dt { color: var(--muted); } .facts dd { margin: 0; word-break: break-all; }

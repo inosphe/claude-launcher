@@ -153,13 +153,20 @@ const CURSOR_KEY = "claunch.timeline.cursor";
 function saveCursor() {
   try {
     localStorage.setItem(CURSOR_KEY, JSON.stringify(
-      { key: st.selected, lane: st.selectedLane, idx: st.cursorIdx, at: Date.now() }));
+      { key: st.selected, backlog: st.selBacklog, lane: st.selectedLane, idx: st.cursorIdx, at: Date.now() }));
   } catch { /* storage blocked or full: the page still works, it just forgets */ }
 }
 function restoreCursor() {
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem(CURSOR_KEY) || "null"); } catch { saved = null; }
   if (!saved || typeof saved !== "object") return false;
+  if (saved.backlog) {
+    // the walk was left on the 「표시 기간 이전부터 대기」 block (th-e526d4)
+    if (!walkList(false).backlog) return false;
+    st.selBacklog = true; st.selected = null; st.selectedLane = null;
+    renderPanel(); render();
+    return true;
+  }
   if (saved.key) {
     const d = (st.layout.decisions || []).find((x) => x.key === saved.key)
       || (st.view.events || []).find((x) => x.key === saved.key);
@@ -202,11 +209,43 @@ function focusTimeline(force = false) {
 }
 const st = {
   view: null, hours: 24, t0: 0, t1: 0, scrollY: 0, width: 0, height: 0,
-  selected: null, selectedLane: null, expanded: new Set(), cursorIdx: 0,
+  selected: null, selectedLane: null, selBacklog: false, expanded: new Set(), cursorIdx: 0,
   ov: { project: true, mesh: false, reports: true, window: true, landing: true }, version: -1, staticHash: null,
   focus: true, active: 24, group: "session", cap: 40, showFolded: false,
+  hidden: false,   // the selection is not in the view the current filter returns
   layout: null, drag: null,
 };
+
+/* ---------- the walk (user, th-e526d4 2026-11-15) ----------
+   「표시 기간」 is a filter, not only a way to look further back: the arrow
+   keys do not leave it. The walk's stops are the decisions that started
+   inside the range, plus one stop for everything that started before it —
+   the 「표시 기간 이전부터 대기」 block the main line already draws. The
+   block's card lists those decisions one by one, so nothing that waits is
+   out of reach; the walk just does not stitch them to the range's items as
+   if the gap were not there. Both ends of the walk hold still instead of
+   wrapping around: an edge you can feel is an edge you can trust. */
+function inRange(d) { return Date.parse(d.t) >= Date.parse(st.view.from); }
+/* openOnly is the waiting walk (Shift+←/→, the ◀ ▶ buttons, the entry
+   focus): open decisions that were not ignored. The full walk (←/→) keeps
+   answered ones and ignored ones (user, m-25571392). */
+function walkList(openOnly = false) {
+  const ok = (d) => !openOnly || (d.state === "open" && !d.ignored);
+  const decs = (st.layout ? st.layout.decisions : (st.view ? st.view.decisions : [])).filter(ok);
+  return { backlog: decs.filter((d) => !inRange(d)), inside: decs.filter(inRange) };
+}
+function walkStops(openOnly = false) {
+  const { backlog, inside } = walkList(openOnly);
+  return (backlog.length ? [{ k: "backlog" }] : []).concat(inside.map((d) => ({ k: "dec", d })));
+}
+function stopT(s) { return s.k === "dec" ? Date.parse(s.d.t) : -Infinity; }
+function selSig() {
+  const sel = st.selBacklog ? "backlog" : (st.selected || (st.selectedLane ? `lane:${st.selectedLane}` : ""));
+  const f = st.view ? `${st.view.hours}/${st.focus ? 1 : 0}/${st.active}/${st.group}` : "";
+  return `${sel}|${f}|${st.hidden ? "hidden" : ""}`;
+}
+function panelKey() { return `${selSig()}|${st.view ? st.view.version : ""}`; }
+
 // focusable: the keyboard shortcuts are on window, but a click that leaves
 // the caret in no control still reads as "the page has focus" (see
 // focusTimeline)
@@ -255,7 +294,7 @@ async function getJSON(url, opts) {
   return d;
 }
 
-async function load(fit) {
+async function load(fit, why = "refresh") {
   const v = await getJSON(`${API}view?hours=${st.hours}&focus=${st.focus ? 1 : 0}&active=${st.active}&group=${st.group}`);
   st.view = v;
   st.version = v.version;
@@ -276,8 +315,68 @@ async function load(fit) {
   renderStatus();
   render();
   // the entry focus moves the lanes; a refresh after entry never does
-  if (entry && !st.selected && !st.selectedLane) { if (!restoreCursor()) focusOnEntry(); }
-  else if (st.panelFor !== `${st.selected}|${st.selectedLane}|${st.view.version}`) renderPanel();
+  if (entry && !st.selected && !st.selectedLane && !st.selBacklog) {
+    if (!restoreCursor()) focusOnEntry();
+    return;
+  }
+  // A filter the reader changed re-places the selection in the new view; a
+  // poll (3s) and the refresh after an answer only check that the selection
+  // still exists — the page must not move under a reader who did not move it.
+  if (why === "filter") reanchor();
+  else { st.hidden = false; verifySelection(); }
+  if (st.panelFor !== panelKey()) renderPanel();
+}
+
+/* Does anything the selection names still exist in the view just loaded?
+   Decisions, reports, landing transitions, test-window spans and lanes are
+   looked at, because each is something the reader can select (th-e526d4). */
+function selectionInView() {
+  if (st.selBacklog) return walkList(false).backlog.length > 0;
+  if (st.selected) {
+    const k = st.selected;
+    return (st.view.decisions || []).some((d) => d.key === k)
+      || (st.view.events || []).some((e) => e.key === k)
+      || (st.view.landings || []).some((e) => e.key === k)
+      || (st.view.spans || []).some((e) => e.key === k);
+  }
+  return !st.selectedLane || !!laneLabel(st.selectedLane);
+}
+
+/* The selection stayed; the waiting-list cursor follows it (a decision that
+   closed leaves no index) and a lane the 묶음 rewrote is re-read. */
+function verifySelection() {
+  if (st.selected) {
+    const d = (st.view.decisions || []).find((x) => x.key === st.selected);
+    if (d && d.lane !== st.selectedLane && d.lane) { st.selectedLane = d.lane; revealLane(d.lane); }
+    const oi = st.layout.open.findIndex((x) => x.key === st.selected);
+    if (oi >= 0) st.cursorIdx = oi;
+  }
+}
+
+/* A filter change re-places the selection in the view that filter returns
+   (user, th-e526d4 2026-11-15: 「설정에 따라 캔버스 화면의 위치가 다시
+   그려져도 포커스가 제대로 이동하지 않는 문제」). Still there → follow it;
+   a 묶음 change moves it to another lane, and the lane highlight moves too.
+   Gone → move to the first waiting item inside the new range, or to the
+   「표시 기간 이전부터 대기」 block, or to nothing. Text the reader is
+   writing is never thrown away: the move waits and the card says the item
+   fell outside the filter. The move is the filter's, not the reader's, so it
+   is not written as the saved cursor. */
+function reanchor() {
+  if (st.selected) {
+    const d = (st.view.decisions || []).find((x) => x.key === st.selected);
+    if (d && d.lane !== st.selectedLane && d.lane) { st.selectedLane = d.lane; revealLane(d.lane); }
+  }
+  if (selectionInView()) { st.hidden = false; verifySelection(); renderPanel(); render(); return; }
+  const typing = [...document.querySelectorAll("#detail textarea")].some((t) => t.value.trim());
+  if (typing) { st.hidden = true; renderPanel(); render(); return; }
+  refocusInRange();
+}
+function refocusInRange() {
+  const { backlog, inside } = walkList(true);
+  if (inside.length) selectStop({ k: "dec", d: inside[0] }, false);
+  else if (backlog.length) selectStop({ k: "backlog" }, false);
+  else selectStop(null, false);
 }
 
 /* On entry the view is the selected range up to now (fitWindow), and the
@@ -289,8 +388,17 @@ async function load(fit) {
 function focusOnEntry() {
   const from = Date.parse(st.view.from);
   const open = st.layout.open;
-  const i = open.findIndex((d) => Date.parse(d.t) >= from);
-  st.cursorIdx = i >= 0 ? i : Math.max(0, open.length - 1);
+  const i = open.findIndex((d) => Date.parse(d.t) >= from && !d.ignored);
+  if (i < 0) {
+    // nothing waits inside the range: the 「표시 기간 이전부터 대기」 block is
+    // the one stop left, and it is what the eye should land on (th-e526d4)
+    if (open.some((d) => !d.ignored)) { st.selBacklog = true; st.selected = null; st.selectedLane = null; renderPanel(); render(); saveCursor(); return; }
+    st.cursorIdx = Math.max(0, open.length - 1);
+    selectCursor();
+    return;
+  }
+  st.selBacklog = false;
+  st.cursorIdx = i;
   selectCursor();
   const d = open[st.cursorIdx];
   const ly = d && st.layout.laneY[d.lane];
@@ -426,12 +534,13 @@ function projectFill(p) { return `hsla(${hashHue(p)}, 60%, 55%, 0.10)`; }
 
 function glyph(d, x, y, r, extra = "") {
   const ext = DISPLAY_ONLY.has(d.source);
+  const ig = d.ignored ? " d-ignored" : "";
   if (d.state === "open") {
     const cls = ext ? "d-ext" : "d-open";
-    return `<path class="${cls} hit" ${extra} d="M${x} ${y - r}L${x + r} ${y}L${x} ${y + r}L${x - r} ${y}Z"/>`;
+    return `<path class="${cls}${ig} hit" ${extra} d="M${x} ${y - r}L${x + r} ${y}L${x} ${y + r}L${x - r} ${y}Z"/>`;
   }
   const cls = d.state === "user" ? "d-user" : "d-other";
-  return `<circle class="${cls} hit" ${extra} cx="${x}" cy="${y}" r="${r * 0.72}"/>`;
+  return `<circle class="${cls}${ig} hit" ${extra} cx="${x}" cy="${y}" r="${r * 0.72}"/>`;
 }
 
 function ticks() {
@@ -515,6 +624,14 @@ function render() {
     if (r.type === "band") {
       L.push(`<rect class="band-bg" x="0" y="${Y(r.y)}" width="${W}" height="${BAND_H}"/>`);
     }
+  }
+  // the strip left of 「표시 기간」: decisions that started there are shown
+  // (the ones still waiting), everything else is outside what the reader
+  // asked to see (user, th-e526d4 2026-11-15)
+  const xFrom = Math.max(GUTTER, Math.min(W, xOf(fromMs)));
+  if (xFrom > GUTTER + 1) {
+    L.push(`<rect class="outrange" x="${GUTTER}" y="${lanesTop}" width="${xFrom - GUTTER}" height="${viewH}"><title>표시 기간 밖 — 이 구간에 시작한 항목은 그리지 않고, 아직 대기 중인 결정만 남깁니다</title></rect>`);
+    if (xFrom - GUTTER > 150) L.push(`<text class="outrange-text" x="${GUTTER + 8}" y="${lanesTop + 13}">표시 기간 밖 — 대기 결정만 표시</text>`);
   }
   // session segments (lane lines), forks/joins
   for (const s of v.segments) {
@@ -630,7 +747,11 @@ function render() {
   const my = AXIS_H + MAIN_H / 2 + 6;
   M.push(`<text class="main-label" x="10" y="${AXIS_H + 26}">나의 결정 (메인 타임라인)</text>`);
   M.push(`<text class="main-sub" x="10" y="${AXIS_H + 44}">발생 시각 순 · 겹치면 오른쪽으로 ${DELTA}px씩</text>`);
-  M.push(`<text class="main-sub" x="10" y="${AXIS_H + 60}">표시 대기 ${st.layout.open.length}건 · 접힘 ${st.layout.folded.length}건</text>`);
+  M.push(`<text class="main-sub" x="10" y="${AXIS_H + 60}">표시 대기 ${st.layout.open.filter((d) => !d.ignored).length}건 · 접힘 ${st.layout.folded.length}건</text>`);
+  if (xFrom > GUTTER + 1) {
+    M.push(`<rect class="outrange" x="${GUTTER}" y="${AXIS_H}" width="${xFrom - GUTTER}" height="${MAIN_H}"><title>표시 기간 밖 — 아직 대기 중인 결정만 하나의 블록으로 남깁니다</title></rect>`);
+    M.push(`<text class="outrange-text" x="${GUTTER + 8}" y="${AXIS_H + 76}">표시 기간 밖</text>`);
+  }
   M.push(`<line class="gutter-edge" x1="${GUTTER}" x2="${GUTTER}" y1="${AXIS_H}" y2="${lanesTop}"/>`);
   M.push(`<line class="main-line" x1="${GUTTER}" x2="${W}" y1="${my}" y2="${my}"/>`);
   if (xOf(fromMs) > GUTTER + 2) M.push(`<line class="grid" x1="${xOf(fromMs)}" x2="${xOf(fromMs)}" y1="${AXIS_H}" y2="${lanesTop}" style="stroke-dasharray:2 3"/>`);
@@ -640,11 +761,12 @@ function render() {
   const P = [];   // projection lines (drawn above lanes, below main glyphs)
   for (const p of pos) {
     if (p.kind === "backlog") {
-      const nOpen = p.items.filter((d) => d.state === "open").length;
+      const nOpen = p.items.filter((d) => d.state === "open" && !d.ignored).length;
       const oldest = p.items[0];
       M.push(`<g class="hit" data-backlog="1"><rect class="bundle" x="${p.x}" y="${my - 13}" width="${p.w}" height="26" rx="6" style="stroke-dasharray:4 2"/>
         <text class="bundle-text" x="${p.x + p.w / 2}" y="${my + 4}" text-anchor="middle">◇ ${nOpen}건</text></g>`);
-      M.push(`<text class="main-sub" x="${p.x}" y="${my + 28}" style="fill:var(--open)">구간 이전부터 대기</text>`);
+      if (st.selBacklog) M.push(`<rect class="sel-ring" x="${p.x - 4}" y="${my - 16}" width="${p.w + 8}" height="32" rx="8"/>`);
+      M.push(`<text class="main-sub" x="${p.x}" y="${my + 28}" style="fill:var(--open)">표시 기간 이전부터 대기</text>`);
       M.push(`<text class="main-sub" x="${p.x}" y="${my + 42}">${fmtTime(Date.parse(oldest.t), true)}부터</text>`);
       continue;
     }
@@ -763,19 +885,20 @@ function renderStatus() {
   const bad = Object.entries(v.collectors || {}).filter(([, s]) => !s.ok);
   const last = Object.values(v.collectors || {}).map((s) => s.at).sort().pop();
   $("#status").innerHTML = `수집 ${last ? fmtTime(Date.parse(last)) : "–"}${bad.length ? ` · <span class="bad" title="${esc(bad.map(([k, s]) => `${k}: ${s.error}`).join("\n"))}">수집 실패 ${bad.length}</span>` : ""}`;
-  const openAll = st.layout.openAll;
+  const openAll = st.layout.openAll.filter((d) => !d.ignored);
+  const ignored = st.layout.openAll.length - openAll.length;
   const byCat = {};
   for (const d of openAll) { const c = (v.sessions[d.session] || {}).category || "기록 없음"; byCat[c] = (byCat[c] || 0) + 1; }
   const tiers = [0, 1, 2].map((t) => openAll.filter((d) => d.tier === t).length);
   $("#n-open").textContent = `${openAll.length}`;
-  $("#n-split").textContent = `긴급 ${tiers[0]} · 기본 ${tiers[1]} · 미뤄도 됨 ${tiers[2]}`;
-  $("#chip-open").title = `보이는 세션의 대기 ${openAll.length}건\n세션 상태별: ${Object.entries(byCat).map(([k, n]) => `${k} ${n}`).join(", ")}\n메인 줄 표시: ${st.layout.open.length}건 · 접힘 ${st.layout.folded.length}건`;
+  $("#n-split").textContent = `긴급 ${tiers[0]} · 기본 ${tiers[1]} · 미뤄도 됨 ${tiers[2]}${ignored ? ` · 무시 ${ignored}` : ""}`;
+  $("#chip-open").title = `보이는 세션의 대기 ${openAll.length}건${ignored ? ` (무시 ${ignored}건 제외)` : ""}\n세션 상태별: ${Object.entries(byCat).map(([k, n]) => `${k} ${n}`).join(", ")}\n메인 줄 표시: ${st.layout.open.filter((d) => !d.ignored).length}건 · 접힘 ${st.layout.folded.length}건`;
   if (!st.warm) setTimeout(ensureWarm, 1500);  // boot the dashboard frame in the background
   const h = v.hidden;
   const why = (k) => k === "비활성" ? `최근 활동 없음` : k;
   $("#hidden-note").textContent = h ? `숨김: 세션 ${h.sessions}개${Object.keys(h.open_by_category).length ? ` (대기 결정 ${Object.entries(h.open_by_category).map(([k, n]) => `${why(k)} ${n}`).join(", ")})` : ""} · 레인 ${st.layout.hiddenLanes}개` : `레인 숨김 ${st.layout.hiddenLanes}개`;
   $("#hidden-note").title = h ? `숨긴 세션의 사유별 수: ${Object.entries(h.sessions_by_reason || {}).map(([k, n]) => `${why(k)} ${n}`).join(", ")}` : "";
-  $("#n-dec").textContent = `${st.layout.decisions.length}`;
+  $("#n-dec").textContent = `${st.layout.decisions.filter(inRange).length}`;
 }
 
 /* ---------- panel ---------- */
@@ -823,6 +946,7 @@ function laneLabel(laneId) {
 
 function selectCursor() {
   const c = st.layout.open[st.cursorIdx];
+  st.selBacklog = false;
   st.selected = c ? c.key : null;
   st.selectedLane = c ? c.lane : null;
   renderPanel();
@@ -830,49 +954,81 @@ function selectCursor() {
   saveCursor();
 }
 
-/* Arrow keys (th-4c735a 2026-11-10 11:20):
-   ←/→ (j/k)        every decision on the main line in time order, the
-                    answered and closed ones included;
-   Shift+←/→ (J/K)  only the ones waiting for an answer, every tier (0-2).
+/* Arrow keys (th-4c735a 2026-11-10 11:20; narrowed to the range 2026-11-15,
+   th-e526d4):
+   ←/→ (j/k)        every decision of the range in time order, the answered
+                    and closed ones included, plus the one stop before it
+                    (「표시 기간 이전부터 대기」);
+   Shift+←/→ (J/K)  only the ones waiting for an answer, every tier (0-2),
+                    ignored ones left out.
    Both start from the selected item, so switching between them does not
-   jump back to where the other one left off. */
+   jump back to where the other one left off. The ends of the walk hold
+   still: a filter you can walk out of is not a filter. */
 function moveCursor(delta, openOnly = false) {
-  const list = openOnly ? st.layout.open : st.layout.decisions;
-  const n = list.length;
-  if (!n) return;
-  let i = list.findIndex((d) => d.key === st.selected);
+  const stops = walkStops(openOnly);
+  if (!stops.length) return;
+  let i = (st.selBacklog && stops[0].k === "backlog")
+    ? 0 : stops.findIndex((s) => s.k === "dec" && s.d.key === st.selected);
   if (i < 0) {
-    // the selection is not in this list (a closed item, an event, a lane):
-    // the next one in time from it, or the first
-    const cur = st.layout.decisions.find((d) => d.key === st.selected) || st.view.events.find((e) => e.key === st.selected);
-    if (!cur) i = delta > 0 ? -1 : n;
-    // i is placed so that i + delta lands on the next (or previous) one in time
-    else i = delta > 0 ? list.filter((d) => d.t <= cur.t).length - 1 : list.filter((d) => d.t < cur.t).length;
+    // the selection is not a stop of this walk (a closed item when only the
+    // waiting ones walk, an event, a landing, a lane): start from where it
+    // sits in time, so the move reads as "the next one after this"
+    const cur = (st.layout.decisions || []).find((d) => d.key === st.selected)
+      || (st.view.events || []).find((e) => e.key === st.selected)
+      || (st.view.landings || []).find((e) => e.key === st.selected)
+      || (st.view.spans || []).find((e) => e.key === st.selected);
+    const t = cur ? Date.parse(cur.t) : (delta > 0 ? -Infinity : Infinity);
+    i = delta > 0 ? stops.filter((s) => stopT(s) <= t).length - 1 : stops.filter((s) => stopT(s) < t).length;
   }
-  const d = list[((i + delta) % n + n) % n];
-  const oi = st.layout.open.findIndex((x) => x.key === d.key);
-  if (oi >= 0) st.cursorIdx = oi;
-  st.selected = d.key;
-  st.selectedLane = d.lane;
+  const j = i + delta;
+  if (j < 0 || j >= stops.length) return;   // the end of the walk holds still
+  selectStop(stops[j]);
+}
+/* Put the selection on one stop of the walk (a decision, or the backlog
+   block) and let the view follow it. `save` is false when a filter moved the
+   cursor: the saved cursor is where the reader left it, and the next entry
+   should not be moved by a re-anchor the reader did not ask for. */
+function selectStop(s, save = true) {
+  st.hidden = false;
+  if (!s) {
+    st.selBacklog = false; st.selected = null; st.selectedLane = null;
+  } else if (s.k === "backlog") {
+    st.selBacklog = true; st.selected = null; st.selectedLane = null;
+  } else {
+    st.selBacklog = false;
+    st.selected = s.d.key;
+    st.selectedLane = s.d.lane;
+    const oi = st.layout.open.findIndex((x) => x.key === s.d.key);
+    if (oi >= 0) st.cursorIdx = oi;
+  }
   renderPanel();
   render();
-  saveCursor();
+  if (save) saveCursor();
   revealSelected();
 }
 
 /* Moving the cursor glides the view so the selected point lands on a fixed
    anchor: 45% across the time axis and 40% down the lane area. Every move
-   re-anchors, so consecutive moves read as one continuous pan (th-4c735a). */
+   re-anchors, so consecutive moves read as one continuous pan (th-4c735a).
+   Since th-e526d4 the glide never puts the range's left edge off-screen: it
+   stops at t0 == 「표시 기간」's from, so no automatic move — a walk, a chip,
+   the entry focus — shows time the filter excludes. Panning and zooming by
+   hand are not limited: dragging past the range shades and names the strip
+   to its left, because looking further back is a different act from walking
+   (s6535-rev, claunch-ue1q6.3: the floor is from itself, not a margin). */
 const GLIDE_MS = 480;
+function rangeFloor() { return Date.parse(st.view.from); }
 function revealSelected() {
+  const w = st.t1 - st.t0;
+  const viewH = st.height - AXIS_H - MAIN_H;
+  const floor = rangeFloor();
+  if (st.selBacklog) { glide({ t0: floor, y: st.scrollY }); return; }
   const d = st.layout.decisions.find((x) => x.key === st.selected);
   if (!d) return;
   const ly = st.layout.laneY[d.lane];
-  const viewH = st.height - AXIS_H - MAIN_H;
-  const w = st.t1 - st.t0;
   const t = Date.parse(d.t);
   const to = {
-    t0: t - w * 0.45,
+    t0: Math.max(t - w * 0.45, floor),
     y: ly === undefined ? st.scrollY : Math.max(0, Math.min(ly - viewH * 0.4, Math.max(0, st.layout.total - viewH + 40))),
   };
   glide(to);
@@ -930,6 +1086,8 @@ function gotoDecision(key) {
   }
   const oi = st.layout.open.findIndex((x) => x.key === key);
   if (oi >= 0) st.cursorIdx = oi;
+  st.selBacklog = false;
+  st.hidden = false;
   st.selected = key;
   st.selectedLane = d.lane;
   renderPanel();
@@ -948,10 +1106,11 @@ function renderPanel() {
   const el = $("#detail");
   // a refresh must not wipe what the user is typing: keep the panel while a textarea holds text
   const typing = [...el.querySelectorAll("textarea")].some((t) => t.value.trim());
-  const same = st.panelSel === `${st.selected}|${st.selectedLane}`;
-  st.panelFor = `${st.selected}|${st.selectedLane}|${st.view ? st.view.version : ""}`;
+  const sig = selSig();
+  const same = st.panelSel === sig;
+  st.panelFor = panelKey();
   if (typing && same) return;
-  st.panelSel = `${st.selected}|${st.selectedLane}`;
+  st.panelSel = sig;
   // The panel is rebuilt only when its HTML changes; when it is rebuilt for the
   // same selection the scroll positions (panel and feed) are carried over.
   // The comparison key is the card rendered without the parts filled in later
@@ -963,7 +1122,7 @@ function renderPanel() {
     st.skipCache = false;
     if (same && key === st.panelKey) { loads(); return; }
     st.panelKey = key;
-    const html = card();
+    const html = (st.hidden ? staleNote() : "") + card();
     const top = same ? el.scrollTop : 0;
     const feed = $("#feed");
     const feedPos = same && feed ? { top: feed.scrollTop, atEnd: feed.scrollHeight - feed.scrollTop - feed.clientHeight < 8 } : null;
@@ -977,10 +1136,18 @@ function renderPanel() {
     if (f2) f2.scrollTop = !feedPos || feedPos.atEnd ? f2.scrollHeight : feedPos.top;
     el.scrollTop = top;
   };
-  const n = st.layout.open.length;
-  const cur = st.layout.open.findIndex((d) => d.key === st.selected);
-  const all = st.layout.decisions.findIndex((x) => x.key === st.selected);
-  $("#cursor-pos").textContent = n ? (cur >= 0 ? `대기 결정 ${cur + 1} / ${n}` : all >= 0 ? `결정 ${all + 1} / ${st.layout.decisions.length} · 대기 ${n}건` : `대기 ${n}건 · 선택한 항목은 대기 아님`) : "대기 결정 없음";
+  // where the walk stands: the full walk's position, and the waiting one's
+  // when the selection is a waiting stop (the backlog block counts as one)
+  const stops = walkStops(false);
+  const wait = walkStops(true);
+  const pos = stops.findIndex((s) => (s.k === "backlog" ? st.selBacklog : s.d.key === st.selected));
+  const wpos = wait.findIndex((s) => (s.k === "backlog" ? st.selBacklog : s.d.key === st.selected));
+  const backlogN = walkList(true).backlog.length;
+  $("#cursor-pos").textContent = st.selBacklog
+    ? `표시 기간 이전부터 대기 ${backlogN}건 · 화살표는 표시 기간 안에서 움직입니다`
+    : wpos >= 0 ? `대기 결정 ${wpos + 1} / ${wait.length}`
+      : pos >= 0 ? `결정 ${pos + 1} / ${stops.length} · 대기 ${wait.length}건`
+        : wait.length ? `대기 ${wait.length}건 · 선택한 항목은 대기 아님` : "대기 결정 없음";
   const d = st.layout.decisions.find((x) => x.key === st.selected);
   if (d) { paint(() => decisionCard(d), () => wireDecision(d), () => { loadFeed(d.session); loadContext(d.session); if (threadRef(d)) loadThreadCtx(d); else loadBody(d); }); return; }
   const ev = st.view.events.find((x) => x.key === st.selected);
@@ -990,8 +1157,96 @@ function renderPanel() {
   const mark = (st.view.landings || []).find((x) => x.key === st.selected)
     || (st.view.spans || []).find((x) => x.key === st.selected);
   if (mark) { paint(() => markCard(mark), () => wireSession(mark.session), () => { loadFeed(mark.session); loadContext(mark.session); }); return; }
+  // the walk's first stop: everything that started before the range and still
+  // waits, listed one by one (user, th-e526d4)
+  if (st.selBacklog) { paint(() => backlogCard(), () => wireBacklog(), () => {}); return; }
   if (st.selectedLane) { const l = laneLabel(st.selectedLane); const sname = l && l.sessions[l.sessions.length - 1]; paint(() => laneCard(st.selectedLane), () => { if (sname) wireSession(sname); }, () => { if (sname) { loadFeed(sname); loadContext(sname); } }); return; }
-  paint(() => `<div class="empty">대기 중인 결정이 없습니다. 캔버스에서 사건이나 레인을 누르면 여기에 표시됩니다.</div>`, () => {});
+  paint(() => emptyCard(), () => wireEmpty(), () => {});
+}
+
+/* The selection stayed in the panel store but the filter the view now
+   returns does not contain it (th-e526d4): say so instead of showing a card
+   for something that is not on the canvas. */
+function staleNote() {
+  return `<div class="stale">이 항목은 지금 필터에서 보이지 않습니다. 필터를 되돌리면 다시 나타납니다.</div>`;
+}
+
+/* The 「표시 기간 이전부터 대기」 block is one stop of the walk and its own
+   card: every waiting decision before the range, ranked the way the main
+   line ranks them (tier, then age), each row a way to that decision. */
+function backlogCard() {
+  const { backlog } = walkList(false);
+  const open = backlog.filter((d) => d.state === "open");
+  const shown = open.filter((d) => !d.ignored);
+  const ignored = open.length - shown.length;
+  const ranked = [...shown].sort((a, b) => (a.tier - b.tier) || (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
+  const foldedN = st.layout.openAll.filter((d) => !inRange(d) && d.state === "open"
+    && !st.layout.decisions.some((x) => x.key === d.key)).length;
+  const nowMs = Date.parse(st.view.now);
+  const rows = ranked.map((d) => {
+    const s = st.view.sessions[d.session] || {};
+    return `<button class="opt go" data-goto="${esc(d.key)}">${esc(SOURCE_LABEL[d.source] || d.source)} · ${esc(trunc(d.title, 60))}<span class="od">세션 ${esc(d.session)}${s.category ? ` · ${esc(s.category)}` : ""} · ${fmtTime(Date.parse(d.t), true)}부터 대기 ${fmtDur(nowMs - Date.parse(d.t))} · 이동</span></button>`;
+  }).join("");
+  const oldest = ranked[0];
+  return `<div class="card-head"><span class="badge">표시 기간 이전</span><span class="badge badge-open">대기 ${shown.length}건</span></div>
+    <div class="title">표시 기간(${st.hours}시간) 이전에 생겨 아직 대기 중인 결정</div>
+    <dl class="facts">
+      <dt>구간</dt><dd>${esc(fmtTime(Date.parse(st.view.from), true))} 이전</dd>
+      ${oldest ? `<dt>가장 오래된 것</dt><dd>${esc(fmtTime(Date.parse(oldest.t), true))} · ${fmtDur(nowMs - Date.parse(oldest.t))} 대기</dd>` : ""}
+      ${ignored ? `<dt>무시됨</dt><dd>${ignored}건 (Shift+←/→ 순회에서 빠져 있습니다)</dd>` : ""}
+      ${foldedN ? `<dt>접힘</dt><dd>${foldedN}건 별도 (메인 표시 한도 밖 — 「접힘」 블록에서 펼칩니다)</dd>` : ""}
+    </dl>
+    <p class="note">등급(긴급·마감 임박 → 기본 → 미뤄도 됨) 다음 오래된 순입니다. 한 줄을 누르면 그 결정으로 이동하며, 화면은 표시 기간의 시작에서 멈춥니다.</p>
+    <div class="opts">${rows || `<p class="note">이 블록에 대기 중인 결정이 없습니다.</p>`}</div>`;
+}
+function wireBacklog() { /* each row is a [data-goto] button, wired by the document handler */ }
+
+/* Nothing is selected and nothing waits in the filter the view was asked
+   for: name the cause and offer the way back that the cause has
+   (user, th-e526d4 2026-11-15: 빈 화면이 이유를 말하게). */
+function emptyCard() {
+  const h = st.view.hidden;
+  const byCat = (h && h.open_by_category) || {};
+  const n = Object.values(byCat).reduce((a, b) => a + b, 0);
+  const { backlog, inside } = walkList(false);
+  const openBefore = backlog.filter((d) => d.state === "open" && !d.ignored).length;
+  const cause = n ? "filter" : st.focus ? "range" : "focus-off";
+  const byReason = (h && h.sessions_by_reason) || {};
+  const reasonText = Object.entries(byReason).map(([k, v]) => `${k === "비활성" ? "최근 활동 없음" : k} 세션 ${v}개`).join(" · ");
+  const head = cause === "filter"
+    ? `지금 필터가 대기 결정 ${n}건을 숨기고 있습니다.`
+    : cause === "range"
+      ? "표시 기간 안에 대기 중인 결정이 없습니다."
+      : "「내가 볼 세션만」이 꺼져 있어, 이 범위의 세션을 모두 그리고 있습니다.";
+  const detail = cause === "filter"
+    ? `${reasonText ? `${reasonText}. ` : ""}숨김 사유별 대기: ${Object.entries(byCat).map(([k, v]) => `${k === "비활성" ? "최근 활동 없음" : k} ${v}`).join(", ")}`
+    : cause === "range"
+      ? (openBefore ? `표시 기간 이전부터 대기 중인 결정이 ${openBefore}건 있습니다.` : "필터를 넓히면 더 오래된 결정이 보입니다.")
+      : "「내가 볼 세션만」을 켜면 실행 중인 세션으로 좁힙니다.";
+  const buttons = [
+    cause === "filter" && st.focus && Object.prototype.hasOwnProperty.call(byCat, "비활성")
+      ? `<button class="opt go" id="empty-active">세션 활동 기준을 제한 없음으로<span class="od">최근 활동이 오래된 세션까지 봅니다</span></button>` : "",
+    cause === "filter" && Object.keys(byCat).some((k) => k !== "비활성")
+      ? `<button class="opt" id="empty-focus">「내가 볼 세션만」 끄기<span class="od">카테고리로 가려진 세션까지 봅니다</span></button>` : "",
+    cause === "range" && openBefore
+      ? `<button class="opt go" id="empty-backlog">표시 기간 이전부터 대기 ${openBefore}건 보기<span class="od">블록을 선택해 목록을 엽니다</span></button>` : "",
+    `<button class="opt" id="empty-hours">표시 기간 늘리기<span class="od">지금 ${st.hours}시간 — 7일까지</span></button>`,
+  ].filter(Boolean).join("");
+  return `<div class="card-head"><span class="badge">선택 없음</span></div>
+    <div class="title">${esc(head)}</div>
+    <p class="note">${esc(detail)}</p>
+    <div class="opts">${buttons}</div>
+    <p class="note">캔버스에서 결정·보고·레인을 누르면 여기에 표시됩니다. ←/→는 표시 기간 안의 결정만 순회합니다.</p>`;
+}
+function wireEmpty() {
+  const a = $("#empty-active");
+  if (a) a.onclick = () => { const el = $("#active"); const opt = [...el.options].find((o) => o.value === "0"); if (opt) { el.value = "0"; } st.active = 0; $("#active").disabled = !st.focus; load(true, "filter").then(() => focusTimeline()); };
+  const f = $("#empty-focus");
+  if (f) f.onclick = () => { st.focus = false; $("#focus").checked = false; $("#active").disabled = true; load(false, "filter").then(() => focusTimeline()); };
+  const b = $("#empty-backlog");
+  if (b) b.onclick = () => { st.selBacklog = true; st.selected = null; st.selectedLane = null; renderPanel(); render(); saveCursor(); revealSelected(); focusTimeline(); };
+  const h = $("#empty-hours");
+  if (h) h.onclick = () => { const el = $("#hours"); const bigger = { 6: "24", 24: "72", 72: "168", 168: "168" }[String(st.hours)] || "24"; el.value = bigger; st.hours = Number(bigger); load(true, "filter").then(() => focusTimeline()); };
 }
 
 const TIER_LABEL = ["긴급·마감 임박", "기본", "미뤄도 됨"];
@@ -1046,12 +1301,27 @@ function decisionCard(d) {
     actions = `<div class="section"><h3>답 (${esc(t)})</h3><div class="opts">${opts.map((o) => `<button class="opt${t === "approve" && o === "approve" ? " go" : ""}" data-opt="${esc(o)}">${esc(o)}</button>`).join("")}</div>
       <div class="section"><h3>${t === "text" ? "답변 (필수)" : "메모 (선택)"}</h3><textarea id="reason"></textarea></div>${t === "text" ? `<button id="send-ask" class="primary">보내기 전 확인</button>` : ""}<div id="confirm"></div></div>`;
   }
-  return `<div class="card-head"><span class="badge">${esc(SOURCE_LABEL[d.source] || d.source)}</span>${stateBadge(d)}${d.state === "open" ? tierBadge(d) : ""}</div>
+  return `<div class="card-head"><span class="badge">${esc(SOURCE_LABEL[d.source] || d.source)}</span>${stateBadge(d)}${d.state === "open" ? tierBadge(d) : ""}${d.ignored ? `<span class="badge badge-ignored">무시됨</span>` : ""}</div>
     <div class="title">${esc(d.title)}</div>${facts(d)}
     ${threadRef(d) ? threadCtxBox(d.key, d.body) : d.body || d.body_more ? `<div class="body" id="dec-body">${!st.skipCache && bodyCache.has(d.key) ? bodyCache.get(d.key) : `${mdLite(d.body)}${d.body_more ? `<p class="note">…전문을 불러오는 중</p>` : ""}`}</div>` : ""}
     ${actions}
+    ${ignoreBox(d)}
     <div id="result"></div>
     ${sessionTools(d.session, p.thread ? { thread: p.thread, title: p.thread_title } : null)}`;
+}
+
+/* An ignored decision keeps its place on the canvas and in the ←/→ walk and
+   leaves the waiting one (user, th-e526d4 2026-11-15: 「무시하고 싶은 '결정'도
+   쉬프트+화살표에 선택되지 않도록 ignore 버튼」, and 「전체 순회에는
+   남겨줘」 m-25571392). Ignoring is about the waiting list; what happened
+   stays where it happened. A new message in the same thread is a new decision
+   with a new key, so it comes back on its own. */
+function ignoreBox(d) {
+  if (d.state !== "open") return "";
+  return `<div class="section"><h3>대기 순회</h3><p class="note">${d.ignored
+    ? "지금 무시되어 있습니다. Shift+←/→ 순회와 「대기 결정」 수에서 빠져 있고, 캔버스와 ←/→(전체 순회)에는 그대로 남아 있습니다."
+    : "무시하면 Shift+←/→ 순회와 「대기 결정」 수에서 빠집니다. 캔버스와 ←/→(전체 순회)에는 그대로 남습니다."}</p>
+    <button class="opt dim" id="toggle-ignore">${d.ignored ? "무시 해제" : "이 결정 무시"}</button></div>`;
 }
 
 function eventCard(ev) {
@@ -1279,9 +1549,16 @@ async function sendCmd(name, body) {
 }
 
 function advanceAfter(key) {
-  // the decision just answered left the open list: select the next one in order
-  const idx = st.layout.open.findIndex((d) => d.key === key);
-  if (idx < 0) { st.cursorIdx = Math.min(st.cursorIdx, Math.max(0, st.layout.open.length - 1)); selectCursor(); revealSelected(); }
+  // the answered decision left the waiting list: the walk moves to the next
+  // waiting one after it, else the one before it, else the backlog block
+  if (st.selBacklog) return;
+  const answered = (st.view.decisions || []).find((d) => d.key === key);
+  const t = answered ? Date.parse(answered.t) : -Infinity;
+  const { backlog, inside } = walkList(true);
+  const pick = inside.find((d) => Date.parse(d.t) > t) || inside[inside.length - 1] || null;
+  if (pick) selectStop({ k: "dec", d: pick });
+  else if (backlog.length) selectStop({ k: "backlog" });
+  else selectStop(null);
 }
 
 function wireDecision(d) {
@@ -1326,6 +1603,15 @@ function wireDecision(d) {
     $("#send-qa").onclick = () => confirmBox("#confirm", `대상: 세션 ${d.session} · QA ${p.id}\n선택: ${[...picked].join(", ") || "(없음)"}\n메모: ${reason() || "(없음)"}`,
       async () => ({ ...(await sendCmd("qa.answer", { key: d.key, choices: [...picked], text: reason() })), decision: d.key }));
   }
+  const ig = $("#toggle-ignore");
+  if (ig) ig.onclick = async () => {
+    ig.disabled = true;
+    const res = await sendCmd("decision.ignore", { key: d.key, ignored: !d.ignored });
+    if (res.ok) { await load(false); return; }
+    ig.disabled = false;
+    const r = $("#result");
+    if (r) { r.className = "result bad"; r.textContent = `실패: ${res.error || JSON.stringify(res.response)}`; }
+  };
   wireSession(d.session);
 }
 
@@ -1364,7 +1650,7 @@ svg.addEventListener("click", (e) => {
   const g = eventAt(e.target);
   if (!g) return;
   if (g.dataset.bundle) { st.expanded.add(g.dataset.bundle); render(); return; }
-  if (g.dataset.backlog) { st.cursorIdx = 0; selectCursor(); revealSelected(); return; }
+  if (g.dataset.backlog) { selectStop({ k: "backlog" }); focusTimeline(true); return; }
   if (g.dataset.folded) { st.showFolded = true; $("#cap").value = "all"; computeLayout(); renderStatus(); render(); return; }
   if (g.dataset.dec) {
     st.selected = g.dataset.dec;
@@ -1389,6 +1675,8 @@ svg.addEventListener("click", (e) => {
   } else if (g.dataset.lane) {
     st.selected = null; st.selectedLane = g.dataset.lane;
   }
+  st.selBacklog = false;
+  st.hidden = false;
   renderPanel(); render();
   saveCursor();
   focusTimeline(true);  // a click on the canvas leaves focus on the page itself
@@ -1443,7 +1731,7 @@ svg.addEventListener("mousemove", (e) => {
     const b = st.mainPos.find((p) => p.kind === "backlog");
     if (b) {
       const ex = b.items.filter((d) => (st.view.sessions[d.session] || {}).status === "exited").length;
-      html = `표시 구간(${st.hours}시간) 이전에 생겨 아직 대기 중인 결정 ${b.items.length}건\n가장 오래된 것: ${fmtTime(Date.parse(b.items[0].t), true)}\n종료된 세션의 결정 ${ex}건 · 실행 중 세션 ${b.items.length - ex}건\n누르면 가장 오래된 결정(커서)으로 이동합니다`;
+      html = `표시 기간(${st.hours}시간) 이전에 시작해 아직 대기 중인 결정 ${b.items.length}건\n가장 오래된 것: ${fmtTime(Date.parse(b.items[0].t), true)}\n종료된 세션의 결정 ${ex}건 · 실행 중 세션 ${b.items.length - ex}건\n누르면 이 블록이 선택되고, 패널에 결정 목록이 열립니다`;
     }
   } else if (g.dataset.bundle) {
     const b = st.mainPos.find((p) => p.id === g.dataset.bundle && p.kind === "bundle");
@@ -1494,12 +1782,12 @@ svg.addEventListener("wheel", (e) => { st.glideTok = (st.glideTok || 0) + 1;
 // the ◀ ▶ buttons are the waiting-decision walk (Shift+←/→)
 $("#prev").onclick = () => { moveCursor(-1, true); focusTimeline(); };
 $("#next").onclick = () => { moveCursor(1, true); focusTimeline(); };
-$("#chip-open").onclick = () => { st.cursorIdx = 0; selectCursor(); revealSelected(); focusTimeline(); };
+$("#chip-open").onclick = () => { selectStop(walkStops(true)[0] || null); focusTimeline(); };
 $("#fit").onclick = () => { fitWindow(); render(); focusTimeline(); };
-$("#hours").onchange = (e) => { st.hours = Number(e.target.value); load(true).then(() => focusTimeline()); };
-$("#focus").onchange = (e) => { st.focus = e.target.checked; $("#active").disabled = !st.focus; load(false).then(() => focusTimeline()); };
-$("#group").onchange = (e) => { st.group = e.target.value; load(false).then(() => focusTimeline()); };
-$("#active").onchange = (e) => { st.active = Number(e.target.value); load(false).then(() => focusTimeline()); };
+$("#hours").onchange = (e) => { st.hours = Number(e.target.value); load(true, "filter").then(() => focusTimeline()); };
+$("#focus").onchange = (e) => { st.focus = e.target.checked; $("#active").disabled = !st.focus; load(false, "filter").then(() => focusTimeline()); };
+$("#group").onchange = (e) => { st.group = e.target.value; load(false, "filter").then(() => focusTimeline()); };
+$("#active").onchange = (e) => { st.active = Number(e.target.value); load(false, "filter").then(() => focusTimeline()); };
 $("#cap").onchange = (e) => { const v = e.target.value; st.showFolded = v === "all"; if (v !== "all") st.cap = Number(v); computeLayout(); renderStatus(); render(); focusTimeline(); };
 for (const k of ["project", "mesh", "reports", "window", "landing"]) { const el = $(`#ov-${k}`); if (el) el.onchange = (e) => { st.ov[k] = e.target.checked; render(); focusTimeline(); }; }
 window.addEventListener("resize", () => render());
@@ -1508,6 +1796,7 @@ window.addEventListener("keydown", (e) => {
   if (e.target instanceof Element && e.target.closest("textarea,input,select")) return;
   if ((e.key === "o" || e.key === "O") && !st.win) {
     // o: the selected item's panel (QA, thread, run …) when it has one, else the session; Shift+O: the session
+    if (st.selBacklog) return;   // the block is not a session; its rows move the selection
     const d = st.layout.decisions.find((x) => x.key === st.selected) || (st.view.events || []).find((x) => x.key === st.selected);
     const l = st.selectedLane && laneLabel(st.selectedLane);
     const n = d ? d.session : l && l.sessions[l.sessions.length - 1];

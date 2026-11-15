@@ -139,7 +139,7 @@ from urllib.parse import quote
 from aiohttp import web
 
 from ..threads import store as thread_store
-from . import paths, talk_links, thread_gates, thread_images, thread_notices, uploads
+from . import actors, paths, talk_links, thread_gates, thread_images, thread_notices, uploads
 
 log = logging.getLogger(__name__)
 
@@ -1095,11 +1095,28 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     async def h_read(request):
         q = request.query
+        # mark_read=1: this read is the person reading the thread in the
+        # dashboard's thread panel, so it moves the thread's user read
+        # position and the timeline closes what it has now seen (th-e526d4).
+        # Fetches that are not that read -- an agent's context fetch, the
+        # timeline's own thread page, a resend -- leave it alone, and an agent
+        # that asked for it is refused: an agent's read is not the person's.
+        mark = str(q.get("mark_read") or "").lower() in ("1", "true", "yes")
+        if mark and actors.from_request(request).get("kind") != actors.USER:
+            return web.json_response({"error": "mark_read is the person's read"}, status=403)
         res, err = await call(threads.read, request.match_info["id"], after=q.get("after") or 0,
                               limit=q.get("limit") or thread_store.PAGE,
-                              reader=q.get("reader") or thread_store.USER)
+                              reader=q.get("reader") or thread_store.USER, mark_read=mark)
         if err:
             return err
+        if mark:
+            # the ledger's decision closes on the collector's next pass; a read
+            # asked for it now, so the pass is brought forward rather than
+            # waiting out the 60s cycle
+            from ..timeline.service import APP_KEY
+            svc = request.app.get(APP_KEY)
+            if svc is not None:
+                svc.kick()
         # A gate entry says whether the run still waits on it (claunch-1kd6q):
         # answered in the run panel, or moved past, it stops offering buttons.
         await asyncio.to_thread(thread_gates.annotate, res["messages"])

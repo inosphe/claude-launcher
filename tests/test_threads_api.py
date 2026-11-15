@@ -91,8 +91,8 @@ def run(tmp_path, scenario, names=("s1", "s2"), sessions=None):
 
     async def go():
         async with TestClient(TestServer(app)) as client:
-            async def req(method, path, body=None, status=200):
-                resp = await client.request(method, path, json=body)
+            async def req(method, path, body=None, status=200, headers=None):
+                resp = await client.request(method, path, json=body, headers=headers)
                 data = await resp.json()
                 assert resp.status == status, data
                 return data
@@ -1750,3 +1750,26 @@ def test_a_users_reply_to_its_own_message_reaches_the_owner(tmp_path):
                   {"session": "s1", "text": "B", "reply_to": first["id"]})
         assert counts() == base
     run(tmp_path, scenario, names=("s1",))
+
+
+def test_only_the_persons_read_marks_a_thread_read(tmp_path):
+    """th-e526d4: the dashboard's thread panel reads with ``mark_read=1``, and
+    the timeline closes the report the person has now seen. A read without it
+    (an agent's context fetch, the timeline's own thread page) leaves the
+    position alone, and an agent that asks to mark it is refused."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "T", "text": "hi"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "the report"})
+
+        assert (await req("GET", f"/api/threads/{tid}"))["thread"]["user_read"] == 0
+        assert (await req("GET", f"/api/threads/{tid}?reader=s1"))["thread"]["user_read"] == 0
+
+        marked = await req("GET", f"/api/threads/{tid}?mark_read=1")
+        assert marked["thread"]["user_read"] == marked["thread"]["last_seq"] == 2
+        assert marked["thread"]["user_read_at"]
+
+        await req("GET", f"/api/threads/{tid}?mark_read=1", status=403,
+                  headers={"X-Claunch-Actor": "agent:s1"})
+        assert (await req("GET", f"/api/threads/{tid}"))["thread"]["user_read"] == 2
+
+    run(tmp_path, scenario)

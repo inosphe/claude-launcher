@@ -204,6 +204,8 @@ CREATE TABLE IF NOT EXISTS threads (
     opened_by TEXT NOT NULL CHECK (opened_by IN ('user', 'agent')),
     last_seq INTEGER NOT NULL DEFAULT 0,
     agent_read INTEGER NOT NULL DEFAULT 0,
+    user_read INTEGER NOT NULL DEFAULT 0,
+    user_read_at TEXT,
     qa TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -364,6 +366,9 @@ def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
         "opened_by": r["opened_by"],
         "last_seq": r["last_seq"],
         "agent_read": r["agent_read"],
+        # where the person stopped reading (dashboard thread panel, th-e526d4)
+        "user_read": r["user_read"] if "user_read" in r.keys() else 0,
+        "user_read_at": r["user_read_at"] if "user_read_at" in r.keys() else None,
         "agent_unread": unread,
         "qa": r["qa"],
         "last": last,
@@ -473,6 +478,12 @@ class ThreadStore:
             if cols and "qa" not in cols:
                 # v2 (claunch-78dpm): the QA question a thread is about.
                 db.execute("ALTER TABLE threads ADD COLUMN qa TEXT")
+            if cols and "user_read" not in cols:
+                # th-e526d4: where the person stopped reading in the
+                # dashboard's thread panel. The timeline closes a thread
+                # report when this reaches the message it is about.
+                db.execute("ALTER TABLE threads ADD COLUMN user_read INTEGER NOT NULL DEFAULT 0")
+                db.execute("ALTER TABLE threads ADD COLUMN user_read_at TEXT")
             mcols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
             if mcols and "guest" not in mcols:
                 cols = ", ".join(c for c in ("seq", "thread", "session", "author", "body", "at", "images",
@@ -782,19 +793,26 @@ class ThreadStore:
         except (TypeError, ValueError):
             raise ThreadError("after is a message id (m-xxxxxxxx) or an integer cursor") from None
 
-    def read(self, tid: str, *, after=0, limit: int = PAGE, reader: str = USER) -> dict:
+    def read(self, tid: str, *, after=0, limit: int = PAGE, reader: str = USER,
+             mark_read: bool = False) -> dict:
         """A thread and its messages after ``after``. When ``reader`` is the
         owning session, its read position moves to the last message.
 
         ``after`` is a seq cursor or a message id (``m-xxxxxxxx``,
         claunch-ioter): ids are what a reader is given, so paging from one
-        does not need the cursor it hides behind."""
+        does not need the cursor it hides behind.
+
+        ``mark_read`` is the person reading the thread in the dashboard's
+        thread panel (th-e526d4). Only that read moves ``user_read`` -- the
+        timeline closes a thread report once the person has seen it, and the
+        user is clear that an agent's context fetch and the timeline's own
+        thread page are not reading it (m-8981dd85)."""
         after = self._cursor(tid, after)
         try:
             limit = max(1, min(PAGE, int(limit or PAGE)))
         except (TypeError, ValueError):
             raise ThreadError("after and limit are integers") from None
-        with (self._write() if reader != USER else self._connect()) as db:
+        with (self._write() if (reader != USER or mark_read) else self._connect()) as db:
             row = self._row(db, tid)
             rows = db.execute(
                 "SELECT * FROM messages WHERE thread = ? AND seq > ? ORDER BY seq LIMIT ?", (tid, after, limit)
@@ -807,6 +825,11 @@ class ThreadStore:
                 # A guest's read position (no-op for a session that is none).
                 db.execute("UPDATE guests SET read_seq = MAX(read_seq, ?) WHERE thread = ? AND session = ?",
                            (messages[-1]["seq"], tid, reader))
+            elif mark_read and reader == USER and messages and messages[-1]["seq"] > row["user_read"]:
+                db.execute("UPDATE threads SET user_read = ?,"
+                           " user_read_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
+                           (messages[-1]["seq"], tid))
+                row = self._row(db, tid)
             more = bool(rows) and len(rows) == limit and rows[-1]["seq"] < row["last_seq"]
             return {"thread": self._view(db, row), "messages": messages, "more": more}
 

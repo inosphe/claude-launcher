@@ -791,3 +791,31 @@ def test_a_forked_thread_copies_replies_onto_its_own_ids(st):
     assert [m["body"] for m in copied] == ["first", "second"]
     assert copied[0]["id"] != first["id"]
     assert copied[1]["reply_to"] == copied[0]["id"]
+
+
+def test_t16_the_persons_read_position_moves_only_for_the_panel(st):
+    """th-e526d4: the dashboard's thread panel is where the person reads a
+    thread, and the timeline closes what they have now seen. That read moves
+    ``user_read``; every other read of the same thread -- an agent's context
+    fetch, the timeline's own thread page, a reader that did not ask to mark --
+    leaves it where it was (user, m-8981dd85)."""
+    opened = st.open(S.USER, "s1", "plan", "first")
+    tid = opened["thread"]["id"]
+    st.post("s1", tid, "second")
+    assert st.read(tid)["thread"]["user_read"] == 0
+
+    # a plain read is a look, not a read
+    assert st.read(tid, reader="other")["thread"]["user_read"] == 0
+    assert st.read(tid)["thread"]["user_read"] == 0
+
+    marked = st.read(tid, mark_read=True)["thread"]
+    assert marked["user_read"] == marked["last_seq"] == 2
+    assert marked["user_read_at"]
+
+    # paging back does not move the position backwards
+    st.read(tid, after=0, limit=1, mark_read=True)
+    assert st.read(tid)["thread"]["user_read"] == 2
+
+    st.post("s1", tid, "third")
+    assert st.read(tid)["thread"]["user_read"] == 2, "a new message is not read yet"
+    assert st.read(tid, after=2, mark_read=True)["thread"]["user_read"] == 3

@@ -1,7 +1,8 @@
-/* The timeline page in a real browser (th-b8af04, claunch-ue1q6): the lanes
-   are sessions in spawn order, the bands are category nodes, the panel's
-   cflow gate buttons answer, the cursor is kept in localStorage, and an
-   interaction hands the keyboard back to the canvas.
+/* The timeline page in a real browser (th-b8af04, claunch-ue1q6, th-e526d4):
+   the lanes are sessions in spawn order, the bands are category nodes, the
+   panel's cflow gate buttons answer, the cursor is kept in localStorage, an
+   interaction hands the keyboard back to the canvas, and 「표시 기간」 is a
+   filter the arrow walk stays inside.
 
    Serves the real /timeline/ page and its assets against a fixture view, so
    what is measured is the page's own code -- not a copy of it:
@@ -15,7 +16,19 @@
      4. the selected decision is stored in localStorage and comes back after
         a reload, with its lane highlighted;
      5. changing a control returns focus to the canvas, so ArrowRight still
-        walks the decisions. */
+        walks the decisions;
+     6. a decision that started before the range is one stop, not a walk of
+        its own: Shift+← from the oldest decision in the range lands on the
+        「표시 기간 이전부터 대기」 block, both ends hold still, an automatic
+        move stops at the range's own from (t0 >= from, no margin), and the
+        shaded strip left of the range appears only when a hand pan goes back
+        before it;
+     7. a filter change re-places the selection: a 묶음 change moves the lane
+        highlight to the decision's new lane, and a filter that drops the
+        selection moves it to the first waiting decision of the new view;
+     8. a poll does not move the selection;
+     9. the block is stored as the cursor and comes back after a reload;
+    10. the ignore button posts decision.ignore for the selected decision. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -32,6 +45,10 @@ const lane = (id, depth, parent, extra = {}) => ({
   id, depth, parent, sessions: [id.slice("session:".length)], open: 0, project: "p",
   kind: "session", ref: id.slice("session:".length), title: `${id} task`, status: "running", ...extra,
 });
+const issueLane = (ref, sessions, extra = {}) => ({
+  id: `issue:${ref}`, depth: 0, parent: null, sessions, open: 0, project: "p",
+  kind: "issue", ref, title: `${ref} 이슈`, status: "in_progress", ...extra,
+});
 
 const VIEW = {
   now: iso(0), from: iso(24 * 60), hours: 24, version: 7, staticHash: "fixture",
@@ -43,6 +60,11 @@ const VIEW = {
       lanes: [lane("session:w2", 0, null)] },
   ],
   decisions: [
+    // started two days ago and still waiting: outside 「표시 기간」, one block
+    { key: "tmsg:th-old:1", kind: "decision", source: "thread", session: "w2", t: iso(48 * 60),
+      t_close: null, state: "open", closer: null, title: "묵은 보고", body: "읽을 글",
+      body_more: false, lane: "session:w2", tier: 1, words: ["blocking"], tier_rule: null,
+      payload: { thread: "th-old", thread_title: "묵은 보고" } },
     { key: "gate:lead:r1:ask:ask2-x", kind: "decision", source: "gate", session: "lead",
       t: iso(90), t_close: null, state: "open", closer: null, title: "settle/closure-choice",
       body: "게이트 질문", body_more: false, lane: "session:lead", tier: 1, words: ["blocking"],
@@ -82,6 +104,58 @@ const VIEW = {
   hidden: null, collectors: {}, dashboard: "../", static: "fixture", boot: "fixture",
 };
 
+/* The view the fixture answers for the filters the page asked with, the way
+   the projection narrows the real one: 「표시 기간」 moves `from`, the 묶음
+   rewrites the lanes, and 「세션 활동 기준」 1시간 drops the quiet session
+   (w1) with its decisions. */
+function viewFor(url) {
+  const hours = Number(url.searchParams.get("hours") || 24);
+  const group = url.searchParams.get("group") || "session";
+  const active = Number(url.searchParams.get("active") || 24);
+  const drop = active === 1 ? new Set(["w1"]) : new Set();
+  const laneOf = (d) => {
+    if (group === "session") return d.lane;
+    const issue = (VIEW.sessions[d.session] || {}).issue;
+    return issue ? `issue:${issue}` : "lane:project:p";
+  };
+  // one lane per issue the sessions carry, the issue-less ones in one lane
+  const issueBands = () => {
+    const byIssue = new Map();
+    for (const [name, ss] of Object.entries(VIEW.sessions)) {
+      const key = ss.issue || "p";
+      if (!byIssue.has(key)) byIssue.set(key, []);
+      byIssue.get(key).push(name);
+    }
+    return [...byIssue.entries()].map(([ref, sessions]) => ({
+      name: ref === "p" ? "미분류" : ref,
+      categorized: ref !== "p",
+      open: 0,
+      lanes: [ref === "p"
+        ? { ...issueLane("p", sessions), id: "lane:project:p", kind: "project", ref: "p" }
+        : issueLane(ref, sessions)],
+    }));
+  };
+  const v = JSON.parse(JSON.stringify(VIEW));
+  v.version = VIEW.version;
+  v.from = iso(hours * 60);
+  v.hours = hours;
+  v.decisions = v.decisions.filter((d) => !drop.has(d.session)).map((d) => ({ ...d, lane: laneOf(d) }));
+  if (group !== "session") {
+    v.bands = issueBands()
+      .map((b) => ({ ...b, lanes: b.lanes.filter((l) => !l.sessions.every((s) => drop.has(s))) }))
+      .filter((b) => b.lanes.length);
+  } else {
+    for (const b of v.bands) b.lanes = b.lanes.filter((l) => !drop.has(l.ref));
+    v.bands = v.bands.filter((b) => b.lanes.length);
+  }
+  if (drop.size) {
+    v.sessions = Object.fromEntries(Object.entries(v.sessions).filter(([k]) => !drop.has(k)));
+    v.hidden = { sessions: 1, open_by_category: { "비활성": 1 },
+                 sessions_by_reason: { "비활성": 1 } };
+  }
+  return v;
+}
+
 const posts = [];
 const TYPES = { ".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
                 ".html": "text/html; charset=utf-8" };
@@ -103,7 +177,7 @@ const server = http.createServer((req, res) => {
       });
       return;
     }
-    if (p === "/api/timeline/view") return json(VIEW);
+    if (p === "/api/timeline/view") return json(viewFor(url));
     if (p === "/api/timeline/version") return json({ version: VIEW.version, static: "fixture", boot: "fixture" });
     if (p === "/api/timeline/commands") return json({ commands: [] });
     if (p.startsWith("/api/timeline/event/")) {
@@ -134,6 +208,18 @@ const server = http.createServer((req, res) => {
 
 const cursorStore = (page) => page.evaluate(() => localStorage.getItem("claunch.timeline.cursor"));
 const laneIds = (page) => page.$$eval(".lane-id", (els) => els.map((e) => e.textContent));
+const click = (page, sel) => page.evaluate((s) => {
+  const el = document.querySelector(s);
+  if (!el) throw new Error(`no ${s}`);
+  el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+}, sel);
+const state = (page) => page.evaluate(() => ({
+  selected: st.selected, lane: st.selectedLane, backlog: st.selBacklog,
+  from: Date.parse(st.view.from), t0: st.t0, t1: st.t1,
+  pos: document.querySelector("#cursor-pos").textContent,
+  title: (document.querySelector("#detail .title") || {}).textContent || "",
+  laneSel: [...document.querySelectorAll(".lane-sel .lane-id")].map((e) => e.textContent),
+}));
 
 (async () => {
   const port = await safeListen(server);
@@ -160,21 +246,13 @@ const laneIds = (page) => page.$$eval(".lane-id", (els) => els.map((e) => e.text
     assert.deepEqual(indents, [0, 1, 1, 0], "the children are drawn indented");
 
     // 3. the panel's gate buttons answer
-    await page.evaluate(() => {
-      document.querySelector('.hit[data-dec="gate:lead:r1:ask:ask2-x"]')
-        .dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    });
+    await click(page, '.hit[data-dec="gate:lead:r1:ask:ask2-x"]');
     const opts = await page.$$eval("#detail .opt[data-opt]", (els) => els.map((e) => e.dataset.opt));
     assert.deepEqual(opts, ["approve", "decline", "reframe"]);
-    await page.evaluate(() => {
-      document.querySelector('#detail .opt[data-opt="approve"]')
-        .dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    });
+    await click(page, '#detail .opt[data-opt="approve"]');
     await page.waitForSelector("#confirm .confirm");
     assert.match(await page.$eval("#confirm", (e) => e.textContent), /응답: approve/);
-    await page.evaluate(() => {
-      document.querySelector("#c-go").dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
+    await click(page, "#c-go");
     await page.waitForFunction(() => /전송됨/.test((document.querySelector("#result") || {}).textContent || ""));
     const gatePost = posts.find(([p]) => p === "/api/timeline/cmd/gate.answer");
     assert.ok(gatePost, "the press posted gate.answer");
@@ -182,10 +260,7 @@ const laneIds = (page) => page.$$eval(".lane-id", (els) => els.map((e) => e.text
       { key: "gate:lead:r1:ask:ask2-x", option: "approve", reason: "" });
 
     // 4. the cursor is stored and comes back, on a highlighted lane
-    await page.evaluate(() => {
-      document.querySelector('.hit[data-dec="qa:q1"]')
-        .dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    });
+    await click(page, '.hit[data-dec="qa:q1"]');
     await page.waitForTimeout(150);
     const stored = JSON.parse(await cursorStore(page));
     assert.equal(stored.key, "qa:q1");
@@ -211,6 +286,118 @@ const laneIds = (page) => page.$$eval(".lane-id", (els) => els.map((e) => e.text
     await page.waitForTimeout(200);
     const after = await page.$eval("#cursor-pos", (e) => e.textContent);
     assert.notEqual(after, before, "ArrowRight still walks the decisions");
+
+    // 6. 「표시 기간」 bounds the walk: the waiting decisions inside it, then one
+    //    block for everything before it, and both ends hold still
+    await page.selectOption("#group", "session");
+    await page.waitForTimeout(600);
+    await click(page, '.hit[data-dec="gate:lead:r1:ask:ask2-x"]');
+    await page.waitForTimeout(600);
+    await page.keyboard.press("Shift+ArrowLeft");
+    await page.waitForTimeout(700);
+    let s = await state(page);
+    assert.equal(s.backlog, true, "← at the oldest decision in the range lands on the block");
+    assert.match(s.pos, /표시 기간 이전부터 대기 1건/, `cursor position: ${s.pos}`);
+    assert.match(s.title, /표시 기간\(24시간\) 이전에 생겨/, `panel: ${s.title}`);
+    assert.ok(s.t0 >= s.from - 1,
+      `an automatic move stops at the range's own from, with no margin (t0 ${s.t0} vs from ${s.from})`);
+    assert.equal(await page.evaluate(() => document.querySelectorAll(".outrange").length), 0,
+      "a move that stays inside the range draws no out-of-range strip");
+
+    // the strip belongs to looking further back by hand: a drag past the range
+    // shades and names it, and no walk ever has to
+    const box = await page.$eval("#canvas", (e) => {
+      const r = e.getBoundingClientRect();
+      return { x: r.x, y: r.y, w: r.width, h: r.height };
+    });
+    const panY = box.y + Math.min(box.h - 80, 400);
+    const panX = box.x + box.w * 0.5;
+    await page.mouse.move(panX, panY);
+    await page.mouse.down();
+    await page.mouse.move(panX + 260, panY, { steps: 12 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+    const panned = await state(page);
+    assert.ok(panned.t0 < panned.from,
+      `a hand pan goes back before the range (t0 ${panned.t0} vs from ${panned.from})`);
+    assert.equal(await page.evaluate(() => document.querySelectorAll(".outrange").length > 0), true,
+      "the strip left of the range is drawn once a hand pan shows it");
+    assert.equal(await page.evaluate(() => [...document.querySelectorAll(".outrange-text")]
+      .some((e) => /표시 기간 밖/.test(e.textContent))), true, "the strip is named");
+
+    await page.keyboard.press("Shift+ArrowLeft");
+    await page.waitForTimeout(400);
+    let s2 = await state(page);
+    assert.equal(s2.backlog, true, "the first stop holds still instead of wrapping");
+    assert.equal(s2.selected, s.selected);
+
+    await page.keyboard.press("Shift+ArrowRight");
+    await page.waitForTimeout(700);
+    s2 = await state(page);
+    assert.equal(s2.selected, "gate:lead:r1:ask:ask2-x", "→ from the block enters the range");
+    assert.equal(s2.backlog, false);
+
+    // the newest waiting decision in the range is the last stop too
+    await click(page, '.hit[data-dec="tmsg:th-y:2"]');
+    await page.waitForTimeout(600);
+    await page.keyboard.press("Shift+ArrowRight");
+    await page.waitForTimeout(400);
+    s2 = await state(page);
+    assert.equal(s2.selected, "tmsg:th-y:2", "the last stop holds still instead of wrapping");
+
+    // 7. a filter change re-places the selection in the new view
+    await click(page, '.hit[data-dec="qa:q1"]');
+    await page.waitForTimeout(600);
+    await page.selectOption("#group", "pm");
+    await page.waitForTimeout(700);
+    s = await state(page);
+    assert.equal(s.selected, "qa:q1", "the decision stays selected across a 묶음 change");
+    assert.deepEqual(s.laneSel, ["x-2"], `the lane highlight followed the decision: ${JSON.stringify(s.laneSel)}`);
+
+    await page.selectOption("#group", "session");
+    await page.waitForTimeout(700);
+    await page.selectOption("#active", "1");     // the fixture drops w1 and its decisions
+    await page.waitForTimeout(800);
+    s = await state(page);
+    assert.notEqual(s.selected, "qa:q1", "a selection the filter dropped is re-placed");
+    assert.equal(s.selected, "gate:lead:r1:ask:ask2-x",
+      `the first waiting decision of the new view: ${JSON.stringify(s.selected)}`);
+    assert.doesNotMatch(s.title, /설계 확인/, `the panel follows the new selection: ${s.title}`);
+
+    // 8. a poll does not move the selection
+    VIEW.version += 1;
+    await page.waitForTimeout(3600);
+    const polled = await state(page);
+    assert.equal(polled.selected, s.selected, "a poll leaves the selection where it was");
+    assert.equal(polled.title, s.title);
+
+    // 9. the block is the cursor: a reload comes back to it
+    await page.selectOption("#active", "24");
+    await page.waitForTimeout(800);
+    await page.keyboard.press("Shift+ArrowLeft");       // the gate is the first stop: to the block
+    await page.waitForTimeout(400);
+    await page.keyboard.press("Shift+ArrowLeft");       // it holds
+    await page.waitForTimeout(400);
+    await click(page, '[data-backlog]');
+    await page.waitForTimeout(600);
+    assert.equal((await state(page)).backlog, true);
+    assert.equal(JSON.parse(await cursorStore(page)).backlog, true, "the block is stored as the cursor");
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForSelector(".lane-row");
+    await page.waitForTimeout(400);
+    s = await state(page);
+    assert.equal(s.backlog, true, "the reload reopens on the block");
+    assert.match(s.title, /표시 기간\(24시간\) 이전에 생겨/, `panel: ${s.title}`);
+
+    // 10. the ignore button posts the mark for the selected decision
+    await click(page, '.hit[data-dec="qa:q1"]');
+    await page.waitForTimeout(500);
+    await page.waitForSelector("#toggle-ignore");
+    await click(page, "#toggle-ignore");
+    await page.waitForTimeout(600);
+    const ig = posts.find(([p]) => p === "/api/timeline/cmd/decision.ignore");
+    assert.ok(ig, "the ignore button posted decision.ignore");
+    assert.deepEqual(JSON.parse(ig[1]), { key: "qa:q1", ignored: true });
 
     assert.deepEqual(missing.filter((u) => !/favicon/.test(u)), [], "no fixture path is missing");
     assert.deepEqual(errors, []);
