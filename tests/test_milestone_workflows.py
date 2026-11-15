@@ -53,7 +53,8 @@ def test_the_worker_side_names_no_planner_answer_command():
     used = set()
     for name in ("milestone-worker-v2", "milestone-scope-v2"):
         used |= set(re.findall(r"<command> (\w+)", text(name)))
-    assert used == {"design", "wait", "packet"}
+    # status is a read: design reads the run's 설계 기준 line from it.
+    assert used == {"design", "wait", "status", "packet"}
     assert used <= PLANNER_COMMANDS and not used & ANSWERS
 
 
@@ -75,3 +76,39 @@ def test_the_scope_run_works_in_its_own_worktree_of_the_planner_repo():
     assert "--root ${result.rebase.value.workdir}" in body
     rebase = chart("milestone-scope-v2").nodes["rebase"]
     assert "workdir" in str(rebase.props.get("returns"))
+
+
+def test_the_scope_run_takes_a_refused_design_or_an_old_packet_to_the_user():
+    """claunch-60fzx/quu9f: gds6-worker exit 6 (an open old run on another
+    base, gds6-szil.24.12) and a 409 go to the scheduler as they are; the
+    run never picks the old run itself."""
+    body = " ".join(text("milestone-scope-v2").split())
+    assert "6 열린 옛 실행" in body
+    design = " ".join(str(chart("milestone-scope-v2").nodes["design"].props["prompt"]).split())
+    for want in ("6(열린 옛 실행)", "409", "옛 실행을 이어 쓰지 않는다", "「설계 거절」",
+                 "「새 설계」", "「재사용 <run id>」", "사용자의 답 없이 옛 실행을 고르지 않는다",
+                 "프레임 판"):
+        assert want in design, want
+
+
+def test_the_design_base_is_the_packets_own_and_not_the_rebase_sha():
+    """The first run recorded the integration tip 0b9bb84 as the design base
+    of a packet that was not designed on it."""
+    nodes = chart("milestone-scope-v2").nodes
+    design = " ".join(str(nodes["design"].props["prompt"]).split())
+    assert "「설계 기준 — 실측 … · 브랜치 … · 커밋 …" in design
+    assert "design_base" in str(nodes["design"].props.get("returns"))
+    body = text("milestone-scope-v2")
+    assert 'base_sha: "$result.design.value.design_base"' in body
+    assert 'base_sha: "$result.rebase.value.base_sha"' not in body
+
+
+def test_the_scheduler_holds_a_scope_while_it_asks_the_user():
+    dispatch = " ".join(str(chart("milestone-scheduler-v2").nodes["dispatch"]
+                            .props["prompt"]).split())
+    assert "claunch milestone hold <범위>" in dispatch and "--release" in dispatch
+    assert "묻기 **전에**" in dispatch
+    assert "claunch milestone adopt <범위>" in dispatch
+    assert "--reason" in dispatch and "스스로 재사용을 고르지 않는다" in dispatch
+    build = " ".join(str(chart("milestone-scope-v2").nodes["build"].props["prompt"]).split())
+    assert "사용자의 승인 항목" in build and "claunch milestone adopt" in build

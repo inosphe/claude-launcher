@@ -23,8 +23,14 @@ an agent's reading of the board:
   the integration branch (fast-forward) and closes the scope, with the three
   SHAs (design base, worker result, merge) in a comment. A failing one leaves
   the ref and the scope as they were.
-- :func:`record_failure`, :func:`mark_decision`, :func:`request_confirm` --
-  the board writes around those.
+- :func:`record_failure`, :func:`mark_decision`, :func:`hold`, :func:`adopt`,
+  :func:`request_confirm` -- the board writes around those.
+
+Two rules from the first real run (claunch-60fzx, gds6-szil.24.2) live here
+and not in the workflow prose: a scope the scheduler has put on ``hold`` (a
+question to the user about it is open) is never merged or closed, and a
+worker result whose own commits were authored before the scope was assigned
+is held until the user approves adopting them (``ADOPT APPROVED``).
 
 The board is reached through ``claunch beads`` (:class:`CliBoard`); tests pass
 a fake with the same methods.
@@ -33,10 +39,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime
 from typing import Dict, List, Optional
 
 from . import workspec, workspec_import
@@ -45,6 +53,9 @@ from . import workspec, workspec_import
 LABEL_DECISION = "decision-wait"
 #: A scope with an open reconcile request: no merge or close until it clears.
 LABEL_RECONCILE = "reconcile"
+#: A scope the scheduler holds while a question to the user about it is open
+#: (claunch-60fzx): no merge or close, and no assignment, until it is released.
+LABEL_HOLD = "hold"
 #: The human check's label (the import gives ``assignee: human`` this label).
 LABEL_HUMAN = "human"
 #: Failures of one scope (worker or merge candidate) before it is deferred.
@@ -61,6 +72,13 @@ DEFERRED = "DEFERRED"
 DECISION_WAIT = "DECISION WAIT"
 DECISION_CLEARED = "DECISION ANSWERED"
 CONFIRM_REQUESTED = "CONFIRM REQUESTED"
+HOLD = "HOLD"
+HOLD_RELEASED = "HOLD RELEASED"
+ADOPT_APPROVED = "ADOPT APPROVED"
+#: Seconds a worker commit may be authored before its scope's assignment and
+#: still count as made for it (the board's clock and git's are one machine's,
+#: rounded to the second).
+ASSIGN_SLACK = 60
 #: Comment prefixes that count toward a scope's failure limit. An
 #: unreachable planner is counted apart and never defers a scope.
 COUNTED_FAILURES = (CANDIDATE_FAILED, SCOPE_FAILED)
@@ -200,7 +218,8 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
     ``wait`` (scopes remain open: active, deferred, decision-wait, blocked or
     ready without room), ``confirm`` (every scope closed, the human check
     open) or ``done``. Decision-wait and deferred scopes take no room: the
-    other scopes proceed past them."""
+    other scopes proceed past them. A held scope (``held``) is never ready:
+    an unassigned one waits in ``blocked`` until the hold is released."""
     epic = find_epic(board, name)
     kids = children(board, name, epic["id"])
     scopes = [r for r in kids if is_scope(r)]
@@ -208,9 +227,12 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
     # The query's own order (priority) is the assignment order.
     order = [r.get("id") for r in board.ready(epic["id"])]
     out: Dict[str, List[str]] = {k: [] for k in (
-        "closed", "deferred", "decision", "reconcile", "active", "ready", "blocked")}
+        "closed", "deferred", "decision", "reconcile", "held", "active", "ready",
+        "blocked")}
     for r in scopes:
         sid, status = r["id"], r.get("status")
+        if status != "closed" and LABEL_HOLD in _labels(r):
+            out["held"].append(sid)
         if status == "closed":
             out["closed"].append(sid)
         elif status == "deferred":
@@ -221,7 +243,7 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
             out["active"].append(sid)
             if LABEL_RECONCILE in _labels(r):
                 out["reconcile"].append(sid)
-        elif sid in order:
+        elif sid in order and LABEL_HOLD not in _labels(r):
             out["ready"].append(sid)
         else:
             out["blocked"].append(sid)
@@ -264,6 +286,34 @@ def _scope(board, name: str, scope: str) -> dict:
 
 def _comments(board, issue: str) -> List[str]:
     return [str(c.get("text") or "") for c in board.show(issue).get("comments") or []]
+
+
+def _when(stamp) -> Optional[float]:
+    """A board comment's ``created_at`` as epoch seconds, None if unreadable."""
+    if not stamp:
+        return None
+    try:
+        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def assigned_at(board, scope: str) -> Optional[float]:
+    """When ``scope`` was last assigned: its newest ``MILESTONE ASSIGNED``
+    comment's time. None when there is none or it carries no time."""
+    times = [_when(c.get("created_at")) for c in board.show(scope).get("comments") or []
+             if str(c.get("text") or "").startswith(ASSIGNED)]
+    times = [t for t in times if t is not None]
+    return max(times) if times else None
+
+
+def adopted(board, scope: str) -> List[str]:
+    """The commit SHAs (or prefixes) the user approved adopting for ``scope``."""
+    out: List[str] = []
+    for text in _comments(board, scope):
+        if text.startswith(ADOPT_APPROVED):
+            out += re.findall(r"\b[0-9a-f]{7,40}\b", text.split("(by", 1)[0])
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -313,9 +363,13 @@ def record_failure(board, name: str, scope: str, kind: str, detail: str, *,
 
 
 def mark_decision(board, name: str, scope: str, url: str = "", *,
-                  clear: bool = False) -> dict:
+                  clear: bool = False, reason: str = "") -> dict:
     """Put ``scope`` in (or take it out of) decision wait. The answer is a
-    person's, on the planner's delivery screen ``url``: nothing here answers."""
+    person's, on the planner's delivery screen ``url``: nothing here answers.
+    ``reason`` says what waits when it is not a planner question -- a design
+    start the planner refused (gds6-worker exit 6, an open old run on another
+    base) or a packet whose base differs from the current one (claunch-60fzx):
+    the user picks a fresh design or the reuse."""
     row = _scope(board, name, scope)
     has = LABEL_DECISION in _labels(row)
     if clear:
@@ -324,8 +378,49 @@ def mark_decision(board, name: str, scope: str, url: str = "", *,
             board.comment(scope, DECISION_CLEARED)
     elif not has:
         board.update(scope, "--add-label", LABEL_DECISION)
-        board.comment(scope, f"{DECISION_WAIT}: {url}".rstrip(": "))
+        line = f"{DECISION_WAIT}: {url}".rstrip(": ")
+        board.comment(scope, f"{line} — {reason}" if reason else line)
     return {"scope": scope, "decision": not clear}
+
+
+def hold(board, name: str, scope: str, reason: str = "", *,
+         release: bool = False, by: str = "") -> dict:
+    """Hold ``scope`` while a question to the user about it is open, or
+    release it. A held scope is not merged or closed (:func:`integrate`
+    answers ``held``) and not assigned (:func:`state` keeps it out of
+    ``ready``). The scheduler holds before it asks and releases when the
+    answer has come (claunch-60fzx: a scope merged at 23:28 while the user's
+    answer to the question about it came at 23:31)."""
+    row = _scope(board, name, scope)
+    has = LABEL_HOLD in _labels(row)
+    who = f" (by {by})" if by else ""
+    if release:
+        if has:
+            board.update(scope, "--remove-label", LABEL_HOLD)
+            board.comment(scope, f"{HOLD_RELEASED}: {reason}".rstrip(": ") + who)
+        return {"scope": scope, "held": False, "changed": has}
+    if not reason.strip():
+        raise MilestoneError("hold: --reason is required (what the user is asked)")
+    if not has:
+        board.update(scope, "--add-label", LABEL_HOLD)
+    board.comment(scope, f"{HOLD}: {reason}{who}")
+    return {"scope": scope, "held": True, "changed": not has}
+
+
+def adopt(board, name: str, scope: str, commits: List[str], *, by: str) -> dict:
+    """Record the user's approval to adopt ``commits`` (authored before the
+    scope was assigned) as part of the worker's result. Without it
+    :func:`integrate` holds such a result (claunch-60fzx: a worker adopted
+    three commits from 23.8 into an 11-14 scope)."""
+    _scope(board, name, scope)
+    shas = [c.strip() for c in commits if c.strip()]
+    bad = [c for c in shas if not re.fullmatch(r"[0-9a-f]{7,40}", c)]
+    if not shas or bad:
+        raise MilestoneError(f"adopt: commit SHAs (7-40 hex) required{': ' + ', '.join(bad) if bad else ''}")
+    if not by.strip():
+        raise MilestoneError("adopt: --by names the person who approved")
+    board.comment(scope, f"{ADOPT_APPROVED}: {' '.join(shas)} (by {by})")
+    return {"scope": scope, "adopted": shas, "by": by}
 
 
 def request_confirm(board, name: str, head: str = "") -> dict:
@@ -401,6 +496,25 @@ def _tail(text: str, n: int = 20) -> str:
     return "\n".join((text or "").strip().splitlines()[-n:])
 
 
+def _older_than_assignment(board, scope: str, worktree: str, head: str,
+                           worker: str) -> List[str]:
+    """The worker's own commits (``head..worker``) authored more than
+    :data:`ASSIGN_SLACK` seconds before the scope's assignment and not
+    approved by an ``ADOPT APPROVED`` comment. Empty when the board records
+    no assignment time."""
+    since = assigned_at(board, scope)
+    if since is None:
+        return []
+    ok = adopted(board, scope)
+    out = []
+    for line in _git(worktree, "log", "--format=%H %at", f"{head}..{worker}").stdout.splitlines():
+        sha, _, at = line.partition(" ")
+        if at.strip().isdigit() and int(at) < since - ASSIGN_SLACK \
+                and not any(sha.startswith(p) for p in ok):
+            out.append(sha)
+    return out
+
+
 def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
               worker_sha: str, base_sha: str, test_cmd: str,
               scratch: Optional[str] = None, partial: bool = False,
@@ -416,16 +530,19 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
     status stay as they were.
 
     ``result`` is ``merged``, ``failed``, ``held`` (a partial result, a
-    reconcile request or a decision wait -- nothing written) or ``stale``
-    (HEAD moved during the test -- nothing written; run it again)."""
+    reconcile request, a decision wait, a scheduler hold, or worker commits
+    authored before the assignment that the user has not approved adopting
+    -- nothing written) or ``stale`` (HEAD moved during the test -- nothing
+    written; run it again)."""
     row = _scope(board, name, scope)
     labels = _labels(row)
     if row.get("status") == "closed":
         raise MilestoneError(f"{scope}: already closed")
-    if partial or LABEL_RECONCILE in labels or LABEL_DECISION in labels:
+    if partial or {LABEL_RECONCILE, LABEL_DECISION, LABEL_HOLD} & set(labels):
         why = ("a partial result is not merged" if partial else
                "a reconcile request is open" if LABEL_RECONCILE in labels else
-               "it waits on a decision")
+               "it waits on a decision" if LABEL_DECISION in labels else
+               "the scheduler holds it: a question to the user is open")
         return {"scope": scope, "result": "held", "why": why}
     have = _git(worktree, "symbolic-ref", "--short", "HEAD", check=False).stdout.strip()
     if have != branch:
@@ -439,6 +556,13 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
     head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
     worker_full = _git(worktree, "rev-parse", worker_sha).stdout.strip()
     base_full = _git(worktree, "rev-parse", base_sha).stdout.strip()
+    old = _older_than_assignment(board, scope, worktree, head, worker_full)
+    if old:
+        return {"scope": scope, "result": "held", "older": old,
+                "why": (f"{len(old)} commit(s) authored before the assignment "
+                        f"({', '.join(c[:12] for c in old)}): adopting existing "
+                        "commits needs the user's approval "
+                        f"(claunch milestone adopt {scope} --commits ... --by <user>)")}
 
     tmp = tempfile.mkdtemp(prefix=f"cand-{scope}-", dir=scratch)
     os.rmdir(tmp)  # git worktree add wants to create it

@@ -31,6 +31,10 @@ class FakeBoard:
     def __init__(self):
         self.rows = {}
         self.calls = []
+        #: When set, an ISO time each new comment records as ``created_at``
+        #: (the real board stamps every comment; most tests need no time).
+        self.clock = None
+        self.times = {}
 
     def add(self, iid, *, type="task", parent=None, status="open", labels=(),
             assignee=None, ref=None, blocked_by=(), priority=2, description=""):
@@ -53,7 +57,9 @@ class FakeBoard:
         row["dependents"] = [{"id": r["id"], "status": r["status"],
                               "dependency_type": "parent-child"}
                              for r in self.rows.values() if r["parent"] == iid]
-        row["comments"] = [{"text": t} for t in self.rows[iid]["comments"]]
+        row["comments"] = [{"text": t, **({"created_at": self.times[(iid, i)]}
+                                          if (iid, i) in self.times else {})}
+                           for i, t in enumerate(self.rows[iid]["comments"])]
         return row
 
     def ready(self, epic):
@@ -79,6 +85,8 @@ class FakeBoard:
 
     def comment(self, iid, text):
         self.calls.append(("comment", iid, text))
+        if self.clock:
+            self.times[(iid, len(self.rows[iid]["comments"]))] = self.clock
         self.rows[iid]["comments"].append(text)
 
     def close(self, iid, reason):
@@ -296,7 +304,7 @@ def test_nothing_in_the_milestone_cli_answers_a_decision():
     verbs = set(p._subparsers._group_actions[0].choices["milestone"]
                 ._subparsers._group_actions[0].choices)
     assert verbs == {"epic", "state", "ready", "assign", "integrate", "fail",
-                     "decision", "confirm", "worktree"}
+                     "decision", "hold", "adopt", "confirm", "worktree"}
     assert not verbs & {"answer", "approve", "reject", "skip", "next"}
 
 
@@ -489,3 +497,96 @@ def test_a_fleet_launch_again_with_the_same_spec_name_works_the_same_epic():
     assert len(epics) == 1
     assert milestone.state(board, "shelter-m1")["ready"] == [
         fake.find_issues("spec:shelter-m1")["spec:shelter-m1:F1"]["id"]]
+
+
+# --------------------------------------------------------------------------- #
+# a question to the user holds the scope; adopting old commits is the user's
+# (claunch-60fzx, gds6-szil.24.2)
+# --------------------------------------------------------------------------- #
+
+def _iso(seconds_from_now):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds_from_now)) \
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_a_held_scope_is_not_merged_or_closed_until_released(repo):
+    """The first run merged a scope at 23:28 while the user's answer to a
+    question about it came at 23:31."""
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    out = milestone.hold(b, NAME, "s1", "fresh design or reuse run.be8ffcc6df5c?")
+    assert out == {"scope": "s1", "held": True, "changed": True}
+    assert milestone.LABEL_HOLD in b.rows["s1"]["labels"]
+    assert b.rows["s1"]["comments"][-1].startswith("HOLD: fresh design")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    before = len(b.writes())
+    held = _integrate(b, repo, "test -f b.txt && test -f c.txt")
+    assert held["result"] == "held" and "question to the user" in held["why"]
+    assert len(b.writes()) == before and b.rows["s1"]["status"] == "open"
+    assert git(repo["wt"], "rev-parse", "HEAD") == head
+    st = milestone.state(b, NAME)
+    assert st["held"] == ["s1"] and "s1" in st["active"]
+    milestone.hold(b, NAME, "s1", "fresh design", release=True, by="s7326")
+    assert milestone.LABEL_HOLD not in b.rows["s1"]["labels"]
+    assert b.rows["s1"]["comments"][-1] == "HOLD RELEASED: fresh design (by s7326)"
+    assert _integrate(b, repo, "test -f b.txt && test -f c.txt")["result"] == "merged"
+
+
+def test_a_held_unassigned_scope_is_not_ready_and_a_hold_needs_a_reason():
+    b = milestone_board()
+    with pytest.raises(milestone.MilestoneError, match="--reason is required"):
+        milestone.hold(b, NAME, "s1", " ")
+    milestone.hold(b, NAME, "s1", "split s1?")
+    st = milestone.state(b, NAME)
+    assert "s1" not in st["ready"] and "s1" in st["blocked"] and st["held"] == ["s1"]
+    with pytest.raises(milestone.MilestoneError, match="not ready"):
+        milestone.assign(b, NAME, "s1", "w1")
+    assert milestone.hold(b, NAME, "s1", release=True)["changed"] is True
+    assert "s1" in milestone.state(b, NAME)["ready"]
+    # Releasing what is not held writes nothing.
+    n = len(b.writes())
+    assert milestone.hold(b, NAME, "s1", release=True)["changed"] is False
+    assert len(b.writes()) == n
+
+
+def test_commits_authored_before_the_assignment_are_held_until_adopted(repo):
+    """The worker adopted three commits from 23.8 into an 11-14 scope."""
+    b = milestone_board()
+    b.clock = _iso(3600)  # assigned an hour after the worker's commit
+    milestone.assign(b, NAME, "s1", "w1")
+    b.clock = None
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    before = len(b.writes())
+    out = _integrate(b, repo, "test -f b.txt && test -f c.txt")
+    assert out["result"] == "held" and out["older"] == [repo["worker"]]
+    assert "claunch milestone adopt s1" in out["why"]
+    assert len(b.writes()) == before and git(repo["wt"], "rev-parse", "HEAD") == head
+    with pytest.raises(milestone.MilestoneError, match="--by"):
+        milestone.adopt(b, NAME, "s1", [repo["worker"][:12]], by="")
+    with pytest.raises(milestone.MilestoneError, match="SHAs"):
+        milestone.adopt(b, NAME, "s1", ["not-a-sha"], by="user")
+    milestone.adopt(b, NAME, "s1", [repo["worker"][:12]], by="user")
+    assert b.rows["s1"]["comments"][-1] == \
+        f"ADOPT APPROVED: {repo['worker'][:12]} (by user)"
+    assert _integrate(b, repo, "test -f b.txt && test -f c.txt")["result"] == "merged"
+
+
+def test_commits_made_after_the_assignment_merge_without_approval(repo):
+    b = milestone_board()
+    b.clock = _iso(-3600)  # assigned an hour before the worker's commit
+    milestone.assign(b, NAME, "s1", "w1")
+    assert milestone.assigned_at(b, "s1") is not None
+    assert _integrate(b, repo, "test -f b.txt && test -f c.txt")["result"] == "merged"
+
+
+def test_a_refused_design_waits_on_the_user_with_its_reason():
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    milestone.mark_decision(
+        b, NAME, "s1", "http://planner/delivery/f1",
+        reason="open old run run.be8ffcc6df5c · created 2026-11-10 · 설계 기준 — 실측 없음")
+    assert b.rows["s1"]["comments"][-1] == (
+        "DECISION WAIT: http://planner/delivery/f1 — open old run "
+        "run.be8ffcc6df5c · created 2026-11-10 · 설계 기준 — 실측 없음")
+    assert milestone.state(b, NAME)["decision"] == ["s1"]
