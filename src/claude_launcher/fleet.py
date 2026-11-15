@@ -55,7 +55,8 @@ MAX_DEPTH = workspec.MAX_DEPTH
 
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 _PARAM = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
-_TOP = {"fleet", "name", "title", "description", "params", "root"}
+_TOP = {"fleet", "name", "title", "description", "params", "root",
+        "inputs", "preflight", "status", "actions"}
 _NODE = {"id", "kind", "label", "count", "handle", "workflow", "inputs",
          "issue", "profile", "tier", "model", "task", "task_input", "children"}
 #: How the root starts on the board: an epic from the opening task (``lane``,
@@ -64,6 +65,33 @@ _NODE = {"id", "kind", "label", "count", "handle", "workflow", "inputs",
 ROOT_ISSUE_MODES = ("lane", "none")
 _PARAM_KEYS = {"label", "default", "min", "max"}
 _HANDLE_VARS = re.compile(r"\{(\w*)\}")
+
+# --- the declaration a preset may carry beside its tree (claunch-85vet) ---
+#: An input the preset asks for at launch, beyond the common ones. Its value
+#: is a start input of the root's run under the same name.
+_INPUT_KEYS = {"name", "label", "kind", "required", "candidates", "default", "help"}
+INPUT_KINDS = ("text", "choice")
+#: Where a ``choice`` input's candidates come from. ``milestone-epics``: the
+#: milestone epics (external ref ``spec:<name>:milestone``) on the chosen
+#: workspace's board; a candidate's value is the spec name and it carries the
+#: epic's recorded ``planner`` block.
+CANDIDATE_SOURCES = ("milestone-epics",)
+#: A default read off the board: ``{from: planner, key: <planner field>}`` --
+#: the planner block of the epic the ``milestone-epics`` input chose.
+DEFAULT_FROM = ("planner",)
+#: Preflight checks are kinds the daemon measures itself, not shell commands
+#: (claunch-85vet d1: a preset file is anyone's to write, and a command in it
+#: would run as the person). ``epic``: the milestone epic of input ``input``
+#: is on the board exactly once. ``which``: the executable that starts
+#: ``value`` (a command line) resolves -- on PATH, or relative to ``cwd``.
+#: ``http``: ``value`` (a URL) answers at all. ``path``: ``value`` exists.
+CHECKS = ("epic", "which", "http", "path")
+_CHECK_KEYS = {"id", "label", "check", "input", "value", "cwd", "help"}
+#: ``status`` and ``actions`` are declared now and drawn later: their format
+#: is checked, nothing runs them yet.
+_COMMAND_KEYS = {"id", "label", "run", "help"}
+#: ``{inputs.<name>}`` and ``{planner.<key>}`` in a check's value or cwd.
+PLACEHOLDER = re.compile(r"\{(inputs|planner)\.([a-z][a-z0-9_]*)\}")
 
 
 class FleetError(Exception):
@@ -113,20 +141,55 @@ root:
           issue: pending
 """,
 #: The milestone preset (docs/milestone.md): one scheduler over n workers for
-#: one imported milestone spec. The opening task's first line is the spec's
-#: name (``task_input: spec``); the root makes no epic, so a launch run again
-#: with the same name works the same milestone epic.
+#: one imported milestone spec. The spec is picked from the milestone epics on
+#: the chosen workspace's board and is the scheduler's ``spec`` start input;
+#: ``candidate_test`` defaults to the epic's recorded planner value and is
+#: required when it has none (claunch-85vet). The root makes no epic, so a
+#: launch run again with the same name works the same milestone epic.
 MILESTONE_NAME: """\
 fleet: 1
 name: milestone
 title: 마일스톤 스케줄러 → 워커 n
 description: |
-  import 한 마일스톤 명세 하나를 진행한다. 오프닝 태스크의 첫 줄에 명세 이름
-  (<프로젝트>-M<n>)을 적는다. 스케줄러(milestone-scheduler-v2)가 에픽
-  spec:<이름>:milestone 의 범위를 선행 순서대로 워커(milestone-worker-v2)에게 주고,
-  병합 후보가 시험을 통과할 때만 통합 브랜치에 넣는다. 루트는 이슈를 만들지 않는다.
+  import 한 마일스톤 명세 하나를 진행한다. 명세는 고른 workspace 보드의 마일스톤
+  에픽(spec:<이름>:milestone) 가운데 고른다. 스케줄러(milestone-scheduler-v2)가 그
+  에픽의 범위를 선행 순서대로 워커(milestone-worker-v2)에게 주고, 병합 후보가
+  시험을 통과할 때만 통합 브랜치에 넣는다. 루트는 이슈를 만들지 않는다.
 params:
   workers: {label: 워커 수, default: 1, min: 1, max: 6}
+inputs:
+  - name: spec
+    label: 마일스톤 명세
+    required: true
+    candidates: milestone-epics
+    help: 고른 workspace 보드의 마일스톤 에픽. 없으면 명세를 먼저 import 한다(#/spec)
+  - name: candidate_test
+    label: 병합 후보 시험 명령
+    required: true
+    default: {from: planner, key: candidate_test}
+    help: 명세 planner 의 candidate_test 가 있으면 그 값으로 채운다
+preflight:
+  - id: epic
+    label: workspace 보드에서 마일스톤 에픽이 1개 찾아진다
+    check: epic
+    input: spec
+  - id: planner-command
+    label: planner.command 를 실행할 수 있다
+    check: which
+    value: "{planner.command}"
+  - id: planner-server
+    label: planner.server 가 응답한다
+    check: http
+    value: "{planner.server}"
+  - id: planner-repo
+    label: planner.repo 가 있다
+    check: path
+    value: "{planner.repo}"
+  - id: candidate-test
+    label: 워커가 병합 후보 시험 명령을 실행할 수 있다
+    check: which
+    value: "{inputs.candidate_test}"
+    cwd: "{planner.repo}"
 root:
   id: sched
   kind: coordinator
@@ -134,7 +197,6 @@ root:
   handle: sched
   workflow: milestone-scheduler-v2
   issue: none
-  task_input: spec
   children:
     - id: w
       kind: worker
@@ -199,6 +261,8 @@ def validate(doc: dict) -> List[str]:
             errs.append(f"{where}: default, min and max must be integers")
         elif not 0 <= lo <= p["default"] <= hi <= MAX_COUNT:
             errs.append(f"{where}: needs 0 <= min <= default <= max <= {MAX_COUNT}")
+
+    errs.extend(_declaration_errors(doc))
 
     root = doc.get("root")
     if not isinstance(root, dict):
@@ -287,6 +351,157 @@ def validate(doc: dict) -> List[str]:
             if n > MAX_AGENTS:
                 errs.append(f"root: the defaults start {n} sessions, more than "
                             f"{MAX_AGENTS}")
+    return errs
+
+
+def declared_inputs(doc: dict) -> List[dict]:
+    """The preset's own inputs (``inputs:``), each normalised: ``kind`` is
+    ``choice`` when it has candidates, ``required`` a bool."""
+    out: List[dict] = []
+    for it in doc.get("inputs") or []:
+        if not isinstance(it, dict) or not it.get("name"):
+            continue
+        row = {"name": str(it["name"]), "label": str(it.get("label") or it["name"]),
+               "kind": str(it.get("kind") or ("choice" if it.get("candidates") else "text")),
+               "required": bool(it.get("required", False))}
+        if it.get("candidates"):
+            row["candidates"] = str(it["candidates"])
+        if it.get("default") is not None:
+            row["default"] = it["default"]
+        if it.get("help"):
+            row["help"] = str(it["help"])
+        out.append(row)
+    return out
+
+
+def planner_source(doc: dict) -> str:
+    """The input whose chosen candidate gives the ``planner`` context
+    (the first ``milestone-epics`` input), or ``""``."""
+    return next((i["name"] for i in declared_inputs(doc)
+                 if i.get("candidates") == "milestone-epics"), "")
+
+
+def _declaration_errors(doc: dict) -> List[str]:
+    errs: List[str] = []
+    inputs = doc.get("inputs")
+    names: List[str] = []
+    if inputs is not None and not isinstance(inputs, list):
+        errs.append("inputs: must be a list of {name, label, kind, required, candidates, default}")
+        inputs = []
+    for i, it in enumerate(inputs or []):
+        where = f"inputs[{i}]"
+        if not isinstance(it, dict):
+            errs.append(f"{where}: must be a mapping")
+            continue
+        bad = sorted(set(it) - _INPUT_KEYS)
+        if bad:
+            errs.append(f"{where}: unknown key(s) {', '.join(bad)}")
+        name = str(it.get("name") or "")
+        if not _PARAM.match(name):
+            errs.append(f"{where}.name: an input name [a-z][a-z0-9_]* is required")
+        elif name in names:
+            errs.append(f"{where}.name: duplicate input {name!r}")
+        names.append(name)
+        for key in ("label", "help"):
+            if it.get(key) is not None and not isinstance(it[key], str):
+                errs.append(f"{where}.{key}: must be a string")
+        if it.get("required") is not None and not isinstance(it["required"], bool):
+            errs.append(f"{where}.required: true or false")
+        kind = it.get("kind")
+        if kind is not None and kind not in INPUT_KINDS:
+            errs.append(f"{where}.kind: one of {', '.join(INPUT_KINDS)}")
+        src = it.get("candidates")
+        if src is not None and src not in CANDIDATE_SOURCES:
+            errs.append(f"{where}.candidates: one of {', '.join(CANDIDATE_SOURCES)}")
+        if kind == "choice" and src is None:
+            errs.append(f"{where}.candidates: a choice input names where its candidates come from")
+        default = it.get("default")
+        if isinstance(default, dict):
+            if default.get("from") not in DEFAULT_FROM or not _PARAM.match(str(default.get("key") or "")) \
+                    or set(default) - {"from", "key"}:
+                errs.append(f"{where}.default: a string, or {{from: planner, key: <field>}}")
+        elif default is not None and not isinstance(default, str):
+            errs.append(f"{where}.default: a string, or {{from: planner, key: <field>}}")
+    has_planner = any(isinstance(it, dict) and it.get("candidates") == "milestone-epics"
+                      for it in inputs or [])
+    for i, it in enumerate(inputs or []):
+        if isinstance(it, dict) and isinstance(it.get("default"), dict) and not has_planner:
+            errs.append(f"inputs[{i}].default: a planner default needs a "
+                        "milestone-epics input to read the planner from")
+
+    def placeholders(where: str, text) -> None:
+        if text is None:
+            return
+        if not isinstance(text, str):
+            errs.append(f"{where}: must be a string")
+            return
+        for scope, key in PLACEHOLDER.findall(text):
+            if scope == "inputs" and key not in names:
+                errs.append(f"{where}: {{inputs.{key}}} names no declared input")
+            if scope == "planner" and not has_planner:
+                errs.append(f"{where}: {{planner.{key}}} needs a milestone-epics input")
+
+    checks = doc.get("preflight")
+    if checks is not None and not isinstance(checks, list):
+        errs.append("preflight: must be a list of {id, label, check, ...}")
+        checks = []
+    ids: set = set()
+    for i, c in enumerate(checks or []):
+        where = f"preflight[{i}]"
+        if not isinstance(c, dict):
+            errs.append(f"{where}: must be a mapping")
+            continue
+        bad = sorted(set(c) - _CHECK_KEYS)
+        if bad:
+            errs.append(f"{where}: unknown key(s) {', '.join(bad)}")
+        cid = str(c.get("id") or "")
+        if not _SLUG.match(cid):
+            errs.append(f"{where}.id: lowercase slug required")
+        elif cid in ids:
+            errs.append(f"{where}.id: duplicate check {cid!r}")
+        ids.add(cid)
+        kind = c.get("check")
+        if kind not in CHECKS:
+            errs.append(f"{where}.check: one of {', '.join(CHECKS)} (a preflight is a "
+                        "check the daemon makes, not a command)")
+        elif kind == "epic":
+            if c.get("input") not in names:
+                errs.append(f"{where}.input: the declared input that holds the spec name")
+        elif not isinstance(c.get("value"), str) or not c["value"].strip():
+            errs.append(f"{where}.value: required for a {kind} check")
+        placeholders(f"{where}.value", c.get("value"))
+        placeholders(f"{where}.cwd", c.get("cwd"))
+        for key in ("label", "help"):
+            if c.get(key) is not None and not isinstance(c[key], str):
+                errs.append(f"{where}.{key}: must be a string")
+
+    for block in ("status", "actions"):
+        rows = doc.get(block)
+        if rows is None:
+            continue
+        if not isinstance(rows, list):
+            errs.append(f"{block}: must be a list of {{id, label, run}}")
+            continue
+        seen: set = set()
+        for i, r in enumerate(rows):
+            where = f"{block}[{i}]"
+            if not isinstance(r, dict):
+                errs.append(f"{where}: must be a mapping")
+                continue
+            bad = sorted(set(r) - _COMMAND_KEYS)
+            if bad:
+                errs.append(f"{where}: unknown key(s) {', '.join(bad)}")
+            rid = str(r.get("id") or "")
+            if not _SLUG.match(rid):
+                errs.append(f"{where}.id: lowercase slug required")
+            elif rid in seen:
+                errs.append(f"{where}.id: duplicate {rid!r}")
+            seen.add(rid)
+            if not isinstance(r.get("run"), str) or not r["run"].strip():
+                errs.append(f"{where}.run: the command, a string")
+            for key in ("label", "help"):
+                if r.get(key) is not None and not isinstance(r[key], str):
+                    errs.append(f"{where}.{key}: must be a string")
     return errs
 
 
@@ -388,7 +603,7 @@ def groups(doc: dict) -> List[dict]:
 #: proposal may give. ``mesh_exists`` is not one: the daemon sets it from
 #: the meshes it knows.
 LAUNCH_KEYS = ("task", "project", "workspace", "mesh", "name", "prefix",
-               "params", "profiles", "models", "default_profile")
+               "params", "profiles", "models", "default_profile", "inputs")
 _TEXT_KEYS = ("task", "project", "workspace", "mesh", "name", "prefix",
               "default_profile")
 _MAP_KEYS = ("profiles", "models")
@@ -408,13 +623,22 @@ def launch_inputs(doc: dict) -> List[dict]:
     (``task_input``) when the root declares one.
     """
     root = doc.get("root") or {}
+    own = declared_inputs(doc)
     rows: List[dict] = [
         {"key": "project", "kind": "project", "label": "Project", "required": False},
         {"key": "workspace", "kind": "workspace", "label": "Workspace", "required": True},
         {"key": "mesh", "kind": "mesh", "label": "Mesh", "required": False},
-        {"key": "task", "kind": "text", "label": "루트의 오프닝 태스크", "required": True,
-         **({"task_input": str(root["task_input"])} if root.get("task_input") else {})},
     ]
+    # The preset's own inputs (claunch-85vet): each a start input of the
+    # root's run. ``kind`` is the input's (text | choice), ``input`` its name.
+    for it in own:
+        rows.append({"key": f"inputs.{it['name']}", "input": it["name"],
+                     **{k: v for k, v in it.items() if k != "name"}})
+    # With its own inputs a preset's opening task may be left empty: the
+    # daemon writes one from the inputs (:func:`opening_task`).
+    rows.append({"key": "task", "kind": "text", "label": "루트의 오프닝 태스크",
+                 "required": not own,
+                 **({"task_input": str(root["task_input"])} if root.get("task_input") else {})})
     for name, p in (doc.get("params") or {}).items():
         rows.append({"key": f"params.{name}", "kind": "count",
                      "label": p.get("label") or name, "required": False,
@@ -444,8 +668,21 @@ def check_launch(doc: dict, launch) -> List[str]:
     for key in _TEXT_KEYS:
         if launch.get(key) is not None and not isinstance(launch[key], str):
             errs.append(f"{key}: must be a string")
-    if not str(launch.get("task") or "").strip():
+    own = declared_inputs(doc) if isinstance(doc, dict) else []
+    if not own and not str(launch.get("task") or "").strip():
         errs.append("task: the opening task of the root is required")
+    given = launch.get("inputs")
+    if given is not None and (not isinstance(given, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in given.items())):
+        errs.append("inputs: must be a mapping input name -> text")
+        given = {}
+    given = given or {}
+    known = {i["name"] for i in own}
+    for name in sorted(set(given) - known):
+        errs.append(f"inputs.{name}: the preset declares no such input")
+    for it in own:
+        if it["required"] and not str(given.get(it["name"]) or "").strip():
+            errs.append(f"inputs.{it['name']}: {it['label']} is required")
     params = launch.get("params")
     if params is not None and not isinstance(params, dict):
         errs.append("params: must be a mapping name -> count")
@@ -487,6 +724,22 @@ def check_launch(doc: dict, launch) -> List[str]:
 # --------------------------------------------------------------------------- #
 # expansion into a work spec
 # --------------------------------------------------------------------------- #
+
+def opening_task(doc: dict, launch: dict) -> str:
+    """The root's opening task: the one given, or -- for a preset with its
+    own inputs -- one written from them (a line ``<label>: <value>`` each)."""
+    task = str(launch.get("task") or "").strip()
+    if task:
+        return task
+    given = launch.get("inputs") or {}
+    lines = [f"{it['label']}: {str(given.get(it['name']) or '').strip()}"
+             for it in declared_inputs(doc) if str(given.get(it["name"]) or "").strip()]
+    if not lines:
+        return ""
+    return "\n".join([f"{doc.get('title') or doc.get('name')} — "
+                      f"{str(given.get(declared_inputs(doc)[0]['name']) or '').strip()}",
+                      "", *lines])
+
 
 def _title_of(task: str, fallback: str) -> str:
     first = next((ln.strip() for ln in (task or "").splitlines() if ln.strip()), "")
@@ -538,9 +791,11 @@ def expand(doc: dict, launch: dict, *, tiers: Optional[TierLookup] = None) -> di
     errs = validate(doc)
     if errs:
         raise FleetError("invalid preset:\n- " + "\n- ".join(errs))
-    task = str(launch.get("task") or "").strip()
+    task = opening_task(doc, launch)
     if not task:
         raise FleetError("the opening task of the root is required")
+    own_inputs = {it["name"]: str((launch.get("inputs") or {}).get(it["name"]) or "").strip()
+                  for it in declared_inputs(doc)}
     members = _instances(doc, launch.get("params") or {})
     profiles = {str(k): str(v) for k, v in (launch.get("profiles") or {}).items() if v}
     models = {str(k): str(v) for k, v in (launch.get("models") or {}).items() if v}
@@ -590,6 +845,13 @@ def expand(doc: dict, launch: dict, *, tiers: Optional[TierLookup] = None) -> di
             # (the milestone preset: the spec name).
             first = next((ln.strip() for ln in task.splitlines() if ln.strip()), "")
             agent.setdefault("inputs", {})[node["task_input"]] = first
+        if m["depth"] == 0:
+            # The preset's own inputs, one start input each (claunch-85vet:
+            # task_input reads only the first line, so a second value was
+            # lost). A declared input wins over the task's first line.
+            for key, value in own_inputs.items():
+                if value:
+                    agent.setdefault("inputs", {})[key] = value
         extra = str(node.get("task") or "").strip()
         if m["depth"] == 0:
             agent["task"] = task + (f"\n\n{extra}" if extra else "")
@@ -665,6 +927,9 @@ def _summary(doc: dict, text: str, source: str) -> dict:
     return {"name": doc.get("name"), "title": doc.get("title") or "",
             "description": doc.get("description") or "", "source": source,
             "params": doc.get("params") or {}, "yaml": text,
+            "preflight": [{"id": c.get("id"), "label": c.get("label") or c.get("id"),
+                           "check": c.get("check")}
+                          for c in doc.get("preflight") or [] if isinstance(c, dict)],
             "errors": validate(doc)}
 
 

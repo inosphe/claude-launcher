@@ -38,9 +38,23 @@ def test_a_count_row_carries_the_params_range():
 
 
 def test_the_task_row_names_the_run_input_the_root_reads():
-    task = next(r for r in fleet.launch_inputs(MILESTONE) if r["key"] == "task")
+    doc = {k: v for k, v in MILESTONE.items() if k not in ("inputs", "preflight")}
+    doc["root"] = {**MILESTONE["root"], "task_input": "spec"}
+    assert fleet.validate(doc) == []
+    task = next(r for r in fleet.launch_inputs(doc) if r["key"] == "task")
     assert task["required"] is True
-    assert task["task_input"] == MILESTONE["root"]["task_input"]
+    assert task["task_input"] == "spec"
+
+
+def test_the_milestone_preset_asks_for_its_spec_as_a_declared_input():
+    """claunch-85vet: the spec name is a declared input picked from the
+    board's milestone epics, so the task row is optional."""
+    rows = {r["key"]: r for r in fleet.launch_inputs(MILESTONE)}
+    assert rows["task"]["required"] is False
+    spec = rows["inputs.spec"]
+    assert (spec["kind"], spec["required"], spec["candidates"]) == \
+        ("choice", True, "milestone-epics")
+    assert rows["inputs.candidate_test"]["required"] is True
 
 
 def test_a_launch_the_tab_sends_is_accepted():

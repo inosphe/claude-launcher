@@ -484,11 +484,13 @@ def test_a_fleet_launch_again_with_the_same_spec_name_works_the_same_epic():
     before = dict(fake.issues)
     preset = fleet.load(fleet.BUILTIN[fleet.MILESTONE_NAME])
     for run in ("fleet-milestone-a", "fleet-milestone-b"):
-        out = fleet.expand(preset, {"task": "shelter-m1\n진행", "workspace": "w",
+        out = fleet.expand(preset, {"task": "", "workspace": "w",
+                                    "inputs": {"spec": "shelter-m1",
+                                               "candidate_test": "./gradlew test"},
                                     "default_profile": "sr", "name": run})
         assert out["spec"]["issues"] == []
         root = out["spec"]["agents"][0]
-        assert root["inputs"] == {"spec": "shelter-m1"}
+        assert root["inputs"]["spec"] == "shelter-m1"
         wi.execute(out["spec"], fake)
         assert milestone.find_epic(board, "shelter-m1")["id"] == epic
     assert fake.issues.keys() == before.keys()

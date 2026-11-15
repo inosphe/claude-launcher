@@ -203,16 +203,18 @@ def test_the_milestone_preset_is_a_scheduler_over_pending_workers():
 
 
 def test_the_milestone_root_makes_no_epic_and_takes_the_spec_name():
-    out = fleet.expand(MILESTONE, {**LAUNCH, "task": "  \nshelter-M1\n메모"})
+    inputs = {"spec": "shelter-M1", "candidate_test": "./gradlew test"}
+    out = fleet.expand(MILESTONE, {**LAUNCH, "task": "", "inputs": inputs})
     assert out["spec"]["issues"] == []
     root, w = out["spec"]["agents"]
-    assert root["inputs"] == {"spec": "shelter-M1"}
+    assert root["inputs"] == inputs
+    assert root["task"].splitlines()[0].endswith("shelter-M1")
     assert w["start_issue"] == "pending" and "inputs" not in w
     fake = FakeBackend()
     wi.execute(out["spec"], fake)
     assert not any(c[0] == "create_issue" for c in fake.calls)
     spawns = [c for c in fake.calls if c[0] == "spawn"]
-    assert spawns[0][2]["cflow_inputs"] == {"spec": "shelter-M1"}
+    assert spawns[0][2]["cflow_inputs"] == inputs
     assert spawns[1][2]["beads"] == "existing-pending"
 
 

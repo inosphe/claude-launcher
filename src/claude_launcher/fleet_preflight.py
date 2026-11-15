@@ -1,0 +1,205 @@
+"""What a Fleet preset's own declaration asks of the world (claunch-85vet):
+the candidates of its ``choice`` inputs and its preflight checks.
+
+A preset (:mod:`claude_launcher.fleet`) may declare ``inputs`` -- a value it
+needs beyond the common launch fields, possibly picked from candidates on the
+chosen workspace's board -- and ``preflight`` checks the launch must pass
+before anything is made. This module answers both against a board and the
+local machine; the daemon's ``/api/fleet/inputs``, ``/api/fleet/preflight``
+and ``/api/fleet/launch`` call it, and the #/fleet launch tab and a
+proposal's modal draw what it returns.
+
+A check is one of :data:`fleet.CHECKS`, measured here. There is no check that
+runs a command from the preset: a preset file is anyone's to write, and the
+daemon would run it as the person.
+
+The board is anything with :class:`milestone.CliBoard`'s ``run`` /
+``list_label`` / ``show``; tests pass a fake.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import shutil
+import urllib.error
+import urllib.request
+from typing import Callable, Dict, List, Optional, Tuple
+
+from . import fleet, milestone, workspec
+
+_EPIC_REF = re.compile(r"^spec:(.+):" + re.escape(workspec.MILESTONE_KEY) + r"$")
+#: Seconds the ``http`` check waits for an answer.
+HTTP_TIMEOUT = 3.0
+
+HttpProbe = Callable[[str], Tuple[bool, str]]
+
+
+def _rows(data) -> List[dict]:
+    return milestone._rows(data)
+
+
+def milestone_epics(board) -> List[dict]:
+    """The milestone epics on ``board`` that are not closed, as candidates:
+    ``value`` (the spec name), ``label``, ``issue`` and the epic's recorded
+    ``planner`` block (``{}`` when it records none readable)."""
+    out: List[dict] = []
+    for row in _rows(board.run(["list", "--type", "epic", "--limit", "0"])):
+        m = _EPIC_REF.match(str(row.get("external_ref") or ""))
+        if not m or row.get("status") == "closed":
+            continue
+        try:
+            planner = milestone.planner_of(board, row["id"])
+        except milestone.MilestoneError:
+            planner = {}
+        title = str(row.get("title") or "")
+        out.append({"value": m.group(1), "issue": row.get("id"),
+                    "label": f"{m.group(1)} — {title}" if title else m.group(1),
+                    "planner": planner})
+    return sorted(out, key=lambda c: c["value"])
+
+
+SOURCES = {"milestone-epics": milestone_epics}
+
+
+def defaults_of(doc: dict, planner: dict) -> Dict[str, str]:
+    """The input values a candidate's planner fills: one per input whose
+    ``default`` is ``{from: planner, key}`` and the planner has that key."""
+    out: Dict[str, str] = {}
+    for it in fleet.declared_inputs(doc):
+        d = it.get("default")
+        if isinstance(d, dict) and d.get("from") == "planner":
+            value = (planner or {}).get(d.get("key"))
+            if value is not None and str(value).strip():
+                out[it["name"]] = str(value)
+        elif isinstance(d, str) and d.strip():
+            out[it["name"]] = d
+    return out
+
+
+def candidates(doc: dict, board) -> Dict[str, dict]:
+    """Per declared ``choice`` input: ``{"candidates": [...], "error": ""}``.
+    Each candidate carries ``defaults`` -- the other inputs its pick fills.
+    A board that cannot be read is that input's ``error``, not an exception."""
+    out: Dict[str, dict] = {}
+    for it in fleet.declared_inputs(doc):
+        src = it.get("candidates")
+        if not src:
+            continue
+        try:
+            rows = SOURCES[src](board)
+        except (milestone.MilestoneError, KeyError, OSError) as exc:
+            out[it["name"]] = {"candidates": [], "error": str(exc)}
+            continue
+        for c in rows:
+            c["defaults"] = defaults_of(doc, c.get("planner") or {})
+        out[it["name"]] = {"candidates": rows, "error": ""}
+    return out
+
+
+def planner_for(doc: dict, launch: dict, board) -> Tuple[Optional[dict], str]:
+    """The planner block the launch's ``milestone-epics`` input chose, or
+    (None, why)."""
+    name = fleet.planner_source(doc)
+    if not name:
+        return None, ""
+    spec = str((launch.get("inputs") or {}).get(name) or "").strip()
+    if not spec:
+        return None, f"{name} is empty"
+    try:
+        epic = milestone.find_epic(board, spec)
+        return milestone.planner_of(board, epic["id"]), ""
+    except milestone.MilestoneError as exc:
+        return None, str(exc)
+
+
+def _render(text: str, inputs: dict, planner: Optional[dict]) -> Tuple[str, List[str]]:
+    missing: List[str] = []
+
+    def one(m):
+        scope, key = m.group(1), m.group(2)
+        value = (inputs if scope == "inputs" else (planner or {})).get(key)
+        if value is None or not str(value).strip():
+            missing.append(f"{scope}.{key}")
+            return ""
+        return str(value)
+
+    return fleet.PLACEHOLDER.sub(one, text or ""), missing
+
+
+def _which(command: str, cwd: str) -> Tuple[bool, str]:
+    try:
+        words = shlex.split(command)
+    except ValueError as exc:
+        return False, f"cannot read the command line: {exc}"
+    if not words:
+        return False, "empty command"
+    exe = os.path.expanduser(words[0])
+    if os.sep in exe or (os.altsep and os.altsep in exe):
+        path = os.path.normpath(exe if os.path.isabs(exe) else os.path.join(cwd or os.getcwd(), exe))
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return True, path
+        return False, f"{path}: no executable file there"
+    found = shutil.which(exe)
+    return (True, found) if found else (False, f"{exe}: not found on PATH")
+
+
+def http_probe(url: str) -> Tuple[bool, str]:
+    """Any HTTP answer counts (a 401 or 404 is a server that answers);
+    refused, unresolvable or timed out does not."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="GET"),
+                                    timeout=HTTP_TIMEOUT) as r:
+            return True, f"HTTP {r.status}"
+    except urllib.error.HTTPError as exc:
+        return True, f"HTTP {exc.code}"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return False, f"{url}: {reason}"
+
+
+def preflight(doc: dict, launch: dict, board, *, http: Optional[HttpProbe] = None,
+              base_dir: str = "") -> List[dict]:
+    """Each declared check, measured: ``{id, label, check, ok, detail}``.
+    A value whose placeholder has nothing to fill (no epic, so no planner)
+    fails with what was missing -- a check never passes on an empty value."""
+    http = http or http_probe
+    inputs = {k: str(v) for k, v in (launch.get("inputs") or {}).items()}
+    planner, planner_error = planner_for(doc, launch, board)
+    out: List[dict] = []
+    for c in doc.get("preflight") or []:
+        row = {"id": c.get("id"), "label": c.get("label") or c.get("id"),
+               "check": c.get("check"), "ok": False, "detail": ""}
+        kind = c.get("check")
+        if kind == "epic":
+            spec = inputs.get(str(c.get("input") or ""), "").strip()
+            if not spec:
+                row["detail"] = f"{c.get('input')} is empty"
+            else:
+                try:
+                    epic = milestone.find_epic(board, spec)
+                    row.update(ok=True, detail=f"{epic['id']} {epic.get('title') or ''}".strip())
+                except milestone.MilestoneError as exc:
+                    row["detail"] = str(exc)
+            out.append(row)
+            continue
+        value, missing = _render(str(c.get("value") or ""), inputs, planner)
+        cwd, missing_cwd = _render(str(c.get("cwd") or ""), inputs, planner)
+        missing += missing_cwd
+        if missing:
+            why = f"no value for {', '.join(missing)}"
+            if any(m.startswith("planner.") for m in missing) and planner_error:
+                why += f" ({planner_error})"
+            row["detail"] = why
+        elif kind == "which":
+            row["ok"], row["detail"] = _which(value, os.path.expanduser(cwd) or base_dir)
+        elif kind == "http":
+            row["ok"], row["detail"] = http(value)
+        elif kind == "path":
+            path = os.path.expanduser(value)
+            row["ok"] = os.path.exists(path)
+            row["detail"] = path if row["ok"] else f"{path}: does not exist"
+        else:
+            row["detail"] = f"unknown check {kind!r}"
+        out.append(row)
+    return out

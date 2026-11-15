@@ -28,6 +28,13 @@ What an agent may do is *propose* a launch (``/api/fleet/proposals``,
 to the same checks a launch is, and the proposal waits -- with no deadline --
 until a person opens it as the prefilled launch form and launches it (the
 ``proposal`` field of ``/launch``) or declines it.
+
+A preset's own declaration (claunch-85vet, :mod:`claude_launcher.fleet_preflight`):
+``POST /api/fleet/inputs`` answers the candidates of its choice inputs on the
+chosen workspace's board, ``POST /api/fleet/preflight`` its checks for a
+launch body. ``/launch`` runs the same checks again and refuses (400,
+``preflight_error``) when one fails. Every launch that gets that far is
+recorded (:mod:`.fleet_launches`, ``GET /api/fleet/launches``).
 """
 from __future__ import annotations
 
@@ -37,8 +44,8 @@ from typing import Callable, Optional
 import yaml
 from aiohttp import web
 
-from .. import fleet, permissions, workspec, workspec_import
-from . import actors, fleet_proposals
+from .. import fleet, fleet_preflight, milestone, permissions, workspec, workspec_import
+from . import actors, fleet_launches, fleet_proposals
 
 
 def dump(doc: dict) -> str:
@@ -104,13 +111,22 @@ def started_sessions(log) -> list:
             if isinstance(r, dict) and r.get("do") == "spawn" and r.get("detail")]
 
 
+def _default_board(board_dir: str):
+    return milestone.CliBoard(board_dir)
+
+
 def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = None,
-            proposals: Optional[fleet_proposals.FleetProposals] = None):
+            proposals: Optional[fleet_proposals.FleetProposals] = None,
+            board: Optional[Callable[[str], object]] = None,
+            http_probe: Optional[fleet_preflight.HttpProbe] = None):
     """Add the routes. ``backend(doc, board_dir, app=, loop=, actor=)``
     builds the executor's backend (tests pass a fake). ``proposals`` is the
     proposal store (default: one in memory, without a terminal to tell); its
-    thread mirror is wired here when it has none."""
+    thread mirror is wired here when it has none. ``board(board_dir)`` is the
+    board a preset's candidates and checks read (default: ``claunch beads``
+    there), ``http_probe(url)`` the ``http`` check's request."""
     make_backend = backend or _default_backend
+    make_board = board or _default_board
     if proposals is None:
         proposals = fleet_proposals.FleetProposals()
     if proposals.on_change is None:
@@ -179,6 +195,76 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         except fleet.FleetError as exc:
             return None, None, fail(400, str(exc), launch_error=True)
         return doc, out, None
+
+    def board_of(workspace: str):
+        """(board, board_dir, error) for a registered workspace's board."""
+        if not workspace:
+            return None, "", "choose the registered workspace the board and sessions use"
+        try:
+            where = workspec_import.board_dir({"workspace": workspace})
+        except workspec.SpecError as exc:
+            return None, "", str(exc)
+        return make_board(where), where, ""
+
+    def run_preflight(doc: dict, launch: dict) -> dict:
+        """The preset's checks for ``launch``: ``{checks, ok, board_dir,
+        board_error}``. No declared check: ok with no rows."""
+        if not doc.get("preflight"):
+            return {"checks": [], "ok": True, "board_dir": "", "board_error": ""}
+        b, where, err = board_of(str(launch.get("workspace") or "").strip())
+        if b is None:
+            rows = [{"id": c.get("id"), "label": c.get("label") or c.get("id"),
+                     "check": c.get("check"), "ok": False, "detail": err}
+                    for c in doc.get("preflight") or []]
+        else:
+            rows = fleet_preflight.preflight(doc, launch, b, http=http_probe, base_dir=where)
+        return {"checks": rows, "ok": all(r["ok"] for r in rows),
+                "board_dir": where, "board_error": err}
+
+    async def inputs(request):
+        """The candidates of the preset's choice inputs on ``workspace``'s
+        board: ``{inputs: [<launch_inputs row> + candidates, error], ...}``."""
+        body = await body_of(request)
+        doc, bad = preset_of(body)
+        if bad:
+            return bad
+        workspace = str(body.get("workspace") or "").strip()
+        rows = [r for r in fleet.launch_inputs(doc) if r.get("input")]
+        b, where, err = board_of(workspace) if any(r.get("candidates") for r in rows) \
+            else (None, "", "")
+        got = await asyncio.to_thread(fleet_preflight.candidates, doc, b) if b is not None else {}
+        for r in rows:
+            if r.get("candidates"):
+                one = got.get(r["input"]) or {"candidates": [], "error": err}
+                r["choices"] = [{k: v for k, v in c.items() if k != "planner"}
+                                for c in one["candidates"]]
+                r["error"] = one["error"]
+        return web.json_response({"inputs": rows, "workspace": workspace,
+                                  "board_dir": where, "board_error": err})
+
+    async def preflight(request):
+        body = await body_of(request)
+        doc, bad = preset_of(body)
+        if bad:
+            return bad
+        launch = body.get("launch") or {}
+        if not isinstance(launch, dict):
+            return fail(400, "'launch' must be an object")
+        return web.json_response(await asyncio.to_thread(run_preflight, doc, launch))
+
+    async def launches(request):
+        try:
+            limit = int(request.query.get("limit") or 50)
+        except ValueError:
+            limit = 50
+        return web.json_response({"launches": await asyncio.to_thread(
+            fleet_launches.list_records, limit)})
+
+    def keep(**rec) -> None:
+        try:
+            fleet_launches.record(**rec)
+        except OSError:   # the record is a log; a full disk does not undo a launch
+            pass
 
     async def list_presets(_request):
         rows = await asyncio.to_thread(fleet.list_presets)
@@ -299,6 +385,21 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         loop = asyncio.get_running_loop()
         launch_body = body.get("launch") or {}
         default_profile = str(launch_body.get("default_profile") or "")
+        who = actors.label(actor)
+        record = {"preset": _doc.get("name") or str(body.get("preset") or ""),
+                  "launch": launch_body, "name": out["name"],
+                  "mesh": workspec.mesh_name(spec), "workspace": str(spec.get("workspace") or ""),
+                  "board": board, "by": who, "proposal": rid}
+        checked = await asyncio.to_thread(run_preflight, _doc, launch_body)
+        if not checked["ok"]:
+            # Held to the same checks the form showed: a red one is a refusal,
+            # before anything is made (claunch-85vet).
+            keep(**record, sessions=[], ok=False, preflight=checked["checks"],
+                 error="preflight failed: " + ", ".join(
+                     str(r["id"]) for r in checked["checks"] if not r["ok"]))
+            return fail(400, "preflight failed: " + "; ".join(
+                f"{r['label']}: {r['detail']}" for r in checked["checks"] if not r["ok"]),
+                preflight_error=True, preflight=checked["checks"])
         if rid:
             # Held before anything is made: a second Launch on the same
             # proposal (the card and the thread, two tabs) is a 409 here.
@@ -306,7 +407,6 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
                 proposals.begin_launch(rid)
             except fleet_proposals.ProposalRefused as exc:
                 return refused(exc)
-        who = actors.label(actor)
 
         def work():
             return workspec_import.execute(
@@ -316,6 +416,8 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         try:
             log = await asyncio.to_thread(work)
         except Exception as exc:
+            keep(**record, sessions=started_sessions(getattr(exc, "log", [])), ok=False,
+                 error=str(exc), preflight=checked["checks"] or None)
             if rid:
                 partial = started_sessions(getattr(exc, "log", []))
                 if partial:   # sessions exist: the proposal was acted on
@@ -335,6 +437,8 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         reply = {"ok": True, "log": log, "yaml": out["yaml"],
                  "name": out["name"], "prefix": out["prefix"],
                  "mesh": workspec.mesh_name(spec)}
+        keep(**record, sessions=started_sessions(log), ok=True,
+             preflight=checked["checks"] or None)
         if rid:
             reply["proposal"] = proposals.finish_launch(
                 rid, launch=launch_body, decided_by=who, result={
@@ -423,6 +527,9 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
     app.router.add_post("/api/fleet/check", check)
     app.router.add_post("/api/fleet/expand", expand)
     app.router.add_post("/api/fleet/launch", launch)
+    app.router.add_post("/api/fleet/inputs", inputs)
+    app.router.add_post("/api/fleet/preflight", preflight)
+    app.router.add_get("/api/fleet/launches", launches)
     app.router.add_get("/api/fleet/proposals", list_proposals)
     app.router.add_post("/api/fleet/proposals", propose)
     app.router.add_get("/api/fleet/proposals/{rid}", get_proposal)

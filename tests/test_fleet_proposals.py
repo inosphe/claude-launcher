@@ -248,8 +248,20 @@ def test_the_outcome_block_reads_each_settlement():
         {**row, "status": "superseded", "superseded_by": "fp-2"})
     text = fleet_proposals.outcome_message(
         {**row, "status": "launched", "result": {"sessions": ["a"], "mesh": "m"}})
-    assert text.startswith("[claunch fleet-proposal] fp-1 (p): LAUNCHED")
+    assert text.startswith("[claunch fleet-proposal fp-1] p: LAUNCHED")
     assert "mesh: m" in text and "sessions: a" in text
+
+
+def test_every_outcome_block_opens_with_the_head_the_docs_name():
+    """claunch-9t953.1: docs/fleet.md and the fleet_propose tool say the
+    result is a ``[claunch fleet-proposal <id>]`` block; every settlement's
+    first line opens with exactly that."""
+    import re
+    row = {"id": "fp-7", "preset": "milestone", "session": "s1",
+           "result": {"sessions": ["a"]}, "superseded_by": "fp-8", "decline_reason": "x"}
+    for status in ("launched", "declined", "withdrawn", "superseded"):
+        first = fleet_proposals.outcome_message({**row, "status": status}).splitlines()[0]
+        assert re.match(r"^\[claunch fleet-proposal fp-7\] milestone: ", first), first
 
 
 class _FakeDaemonClient:

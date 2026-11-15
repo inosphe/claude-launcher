@@ -27,7 +27,10 @@ coord (coordinator, improv-coordinator-v2)            ← 루트 epic: 오프닝
 ## 1a. 내장 프리셋 `milestone`
 
 import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 + 워커 n(`workers`, 기본 1, 1–6)이다.
-오프닝 태스크 첫 줄이 명세 이름이고, 루트는 이슈를 만들지 않는다. 동작은 `docs/milestone.md`.
+명세 이름은 선언된 입력 `spec` 으로 받는다 — 고른 workspace 보드의 열린 마일스톤 에픽이 후보다.
+병합 후보 시험 명령(`candidate_test`)은 고른 에픽의 planner 블록에서 채워지고 고칠 수 있다.
+시작 전에 4a절의 사전 점검 다섯 개를 통과해야 한다. 루트는 이슈를 만들지 않는다. 동작은
+`docs/milestone.md`.
 
 ## 2. 실행 탭의 입력
 
@@ -37,7 +40,8 @@ import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 + 워커 n(
 | Project | 루트 세션의 프로젝트. 고르면 그 프로젝트의 `default_workspace`·`default_mesh` 가 채워진다 |
 | Workspace | 보드와 세션 cwd 가 있는 등록 워크스페이스. 없으면 시작 버튼이 비활성이다 |
 | Mesh | 비우면 `spec-<이름>` 새 메시. 이미 있는 메시 이름이면 그 메시에 합류(`mesh.mode: attach`)하고, independent 리드는 그 메시 리더의 착지 큐로 착지한다 |
-| 오프닝 태스크 | 루트의 태스크. 첫 줄이 루트 epic 의 제목이다 |
+| 프리셋 입력 | 프리셋이 `inputs` 로 선언한 값(4a절). `choice` 는 보드에서 읽은 후보의 select, `text` 는 입력칸이다. 필수 값이 비면 「필수 입력」으로 표시되고 시작 버튼이 비활성이다 |
+| 오프닝 태스크 | 루트의 태스크. 첫 줄이 루트 epic 의 제목이다. 입력을 선언한 프리셋에서는 선택 사항이고, 비우면 `<프리셋 제목> — <첫 입력 값>` 줄과 입력 목록으로 만든다 |
 | 개수 | 프리셋의 `params` |
 | 프로필 | 기본 프로필(루트에 필요), 그룹(레벨)별 프로필, 「멤버별 프로필」을 켜면 트리 카드마다 하나 |
 | 고급 | spec 이름(기본 `fleet-<프리셋>-<MMDDHHMM>`), 핸들 접두사 |
@@ -50,6 +54,10 @@ import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 + 워커 n(
 멈춘 import 를 같은 버튼으로 이어서 실행할 수 있다.
 
 「Spec에서 열기」는 전개된 work spec 을 `#/spec` 편집기로 넘긴다(`SpecPage.load`).
+
+사전 점검을 선언한 프리셋은 전개가 끝날 때마다 `POST /api/fleet/preflight` 로 점검하고, 트리 옆
+「사전 점검」 패널에 항목별 통과(✓)·실패(✗)와 세부 내용을 적는다. 한 항목이라도 실패하면 시작
+버튼이 비활성이다. 같은 폼을 쓰는 실행 제안 모달(7절)도 같다.
 
 ## 2a. 시작한 뒤의 화면
 
@@ -112,6 +120,61 @@ root:                     # 그룹 노드
 인 루트의 자식은 `lane` 을 쓸 수 없다). `task_input` 은 루트에만 둔다. 인스턴스
 핸들이 겹치면 거절한다. 기본 개수로 전개한 멤버가 40개를 넘으면 거절한다.
 
+## 4a. 프리셋이 선언하는 입력과 사전 점검 (claunch-85vet)
+
+공통 실행 입력(2절) 밖의 값과 시작 전 확인할 조건은 프리셋 파일에 선언한다. 형식은
+`fleet.py` 의 `_declaration_errors` 가 검증한다.
+
+```yaml
+inputs:
+  - name: <slug>                 # 루트 런의 시작 입력 이름이 된다
+    label: <표시 이름>
+    kind: text | choice
+    required: true | false
+    candidates: milestone-epics  # choice 만. 후보를 읽는 곳
+    default: <문자열> | {from: planner, key: <planner 필드>}
+    help: <한 줄>
+preflight:
+  - id: <slug>
+    label: <표시 문장>
+    check: epic | which | http | path
+    input: <입력 이름>           # epic 만. 명세 이름을 가진 입력
+    value: "<값>"                # which·http·path. {inputs.X}, {planner.K} 치환
+    cwd: "<디렉터리>"            # which 만. 상대 경로 명령의 기준
+    help: <한 줄>
+```
+
+- 선언된 입력의 값은 실행 본문의 `launch.inputs`(`{이름: 문자열}`)로 온다. 선언에 없는 이름,
+  비어 있는 필수 값은 `check_launch` 가 거절한다. 값은 루트 노드의 `inputs` 에 들어가 루트 런의
+  시작 입력이 된다(`task_input` 보다 우선한다).
+- `milestone-epics` 후보는 고른 workspace 보드의 닫히지 않은 에픽 중 `external_ref` 가
+  `spec:<이름>:milestone` 인 것이다. 각 후보는 에픽 본문의 planner 블록을 읽어
+  `{from: planner, key}` 기본값을 싣고(`defaults`), 화면은 후보를 고를 때 빈 칸과 이전 후보가
+  채운 칸만 그 값으로 채운다. 사람이 입력한 값은 덮지 않는다.
+- 점검 종류는 네 가지이고 모두 데몬이 직접 잰다. 프리셋에 쓴 셸 명령을 실행하는 점검은 없다 —
+  프리셋 파일은 누구나 쓸 수 있고, 데몬은 그 명령을 사람의 권한으로 실행하게 되기 때문이다.
+
+| check | 통과 조건 |
+|---|---|
+| `epic` | `input` 의 명세 이름으로 보드에서 마일스톤 에픽이 정확히 하나 찾아진다(`milestone.find_epic`) |
+| `which` | `value` 의 첫 낱말이 실행 파일이다. 경로 구분자가 있으면 `cwd`(없으면 보드 디렉터리) 기준의 실행 가능한 파일, 없으면 `PATH` 에서 찾는다 |
+| `http` | `value` URL 이 3초 안에 HTTP 응답을 준다. 401·404 도 응답으로 친다 |
+| `path` | `value` 경로가 있다 |
+
+- 치환할 값이 비면(에픽이 없어 planner 가 없음 등) 그 점검은 무엇이 비었는지와 함께 실패한다.
+  빈 값으로 통과하는 점검은 없다.
+- `POST /api/fleet/launch` 는 같은 점검을 다시 돌리고, 하나라도 실패하면 아무것도 만들지 않고
+  400 `{preflight_error: true, preflight: [...]}` 로 답한다.
+
+## 4b. 실행 기록
+
+import 까지 간 launch 는 끝까지 갔든(`ok: true`), 중간에 멈췄든(`ok: false` + 만들어진 세션),
+사전 점검에서 거절됐든 `<런처 홈>/fleet/launches.jsonl` 에 한 줄을 남긴다
+(`daemon/fleet_launches.py`). 한 줄은 `id`(`fl-…`), `at`, `by`, `preset`, `launch`, `inputs`,
+`spec`(work spec 이름), `mesh`, `workspace`, `board`, `sessions`, `ok` 와 해당할 때
+`error`·`proposal`·`preflight` 를 싣는다. `GET /api/fleet/launches?limit=N` 이 최신순으로
+읽는다(최대 200).
+
 ## 5. 저장 위치와 HTTP
 
 사용자 프리셋은 `<런처 홈>/fleet-presets/<name>.yaml` 에 저장된다. 내장 프리셋과 같은 이름으로
@@ -124,7 +187,10 @@ root:                     # 그룹 노드
 | `DELETE /api/fleet/presets/{name}` | 사용자 프리셋 삭제 |
 | `POST /api/fleet/check` | 편집기의 실시간 검증. 읽을 수 없는 텍스트만 400 |
 | `POST /api/fleet/expand` | `{preset|yaml|doc, launch}` → work spec, 멤버, plan, 보드 |
-| `POST /api/fleet/launch` | 같은 입력으로 import. 에이전트 호출자는 기본값에서 403(`permissions.fleet.launch`). 중간 정지는 409 + `log`, `resumable` |
+| `POST /api/fleet/inputs` | `{preset, workspace}` → 선언된 입력과 `choice` 입력의 후보(`choices`, `error`) |
+| `POST /api/fleet/preflight` | `{preset, launch}` → `{checks: [{id, label, check, ok, detail}], ok}` (4a절) |
+| `POST /api/fleet/launch` | 같은 입력으로 import. 에이전트 호출자는 기본값에서 403(`permissions.fleet.launch`). 사전 점검 실패는 400 + `preflight_error`. 중간 정지는 409 + `log`, `resumable` |
+| `GET /api/fleet/launches` | 실행 기록(4b절), 최신순 |
 | `POST /api/fleet/proposals` | 에이전트의 실행 제안 `{session, preset, launch, reason}`. launch 와 같은 검사를 거친다(7절) |
 | `GET /api/fleet/proposals[/{id}]` | 제안 목록(`?status=pending`)·한 건 |
 | `POST /api/fleet/proposals/{id}/decline` | 사람의 거절 `{reason}`. 에이전트 호출자는 403 |

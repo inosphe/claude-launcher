@@ -45,7 +45,8 @@ def _git_repo(path: Path) -> Path:
 
 
 def _launch(ws_name: str) -> dict:
-    return {"task": "sz-shelter-zero-r1", "workspace": ws_name,
+    return {"task": "", "workspace": ws_name,
+            "inputs": {"spec": "sz-shelter-zero-r1", "candidate_test": "./gradlew test"},
             "default_profile": "sr", "name": "fleet-milestone-t"}
 
 

@@ -13203,7 +13203,7 @@ body[data-page="timeline"] #notice-head { display: none; }
   --fl-background: #0f1318; --fl-panel-background: #161b22; --fl-raise-background: #1c232d; --fl-border: #2a323d;
   --fl-text: #e3e9f0; --fl-muted: #93a0b0; --fl-line: #3a4553; --fl-accent: #6aa6ff;
   --fl-coordinator: #b48cff; --fl-sub-lead: #58a6ff; --fl-worker: #3fb950; --fl-reviewer: #e3b341;
-  --fl-independent: #39c5cf; --fl-stacked: #d2a8ff;
+  --fl-independent: #39c5cf; --fl-stacked: #d2a8ff; --fl-bad: #f85149;
   flex: 1; overflow-y: auto; min-height: 0; padding: 28px clamp(14px, 2.6vw, 40px);
   background: var(--fl-background); color: var(--fl-text); container-type: inline-size;
 }
@@ -13321,6 +13321,19 @@ body[data-page="timeline"] #notice-head { display: none; }
 .fl-card-foot { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
 #fleet-view .fl-card-profile, .fl-modal-back .fl-card-profile { padding: 3px 6px; font-size: 11.5px; }
 .fl-facts { display: grid; gap: 2px; margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--fl-background); border: 1px solid var(--fl-border); font-size: 12px; overflow-wrap: anywhere; }
+/* A preset's declared inputs and its preflight (claunch-85vet). */
+.fl-inputs { display: grid; gap: 10px; }
+.fl-inputs .fl-field select, .fl-inputs .fl-field input { width: 100%; }
+.fl-field.fl-missing .fl-hint { color: color-mix(in srgb, var(--fl-bad) 70%, var(--fl-text)); }
+.fl-field.fl-missing select, .fl-field.fl-missing input { border-color: var(--fl-bad); }
+.fl-preflight { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--fl-background); border: 1px solid var(--fl-border); font-size: 12px; }
+.fl-preflight.fl-pf-red { border-color: var(--fl-bad); }
+.fl-pf-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.fl-pf-list { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 3px; }
+.fl-pf-row { display: grid; grid-template-columns: 16px minmax(0, 12em) minmax(0, 1fr); gap: 6px; overflow-wrap: anywhere; }
+.fl-pf-ok .fl-pf-mark { color: color-mix(in srgb, var(--fl-worker) 75%, var(--fl-text)); }
+.fl-pf-bad .fl-pf-mark, .fl-pf-bad .fl-pf-detail { color: color-mix(in srgb, var(--fl-bad) 70%, var(--fl-text)); }
+.fl-pf-detail { color: var(--fl-muted); }
 /* What the last launch started (fleet-page.js, startedPanel): a panel of its
    own above the tree, because "what is up now" is a different question from
    "what would start". The mark is a shape as well as a colour, so the panel
