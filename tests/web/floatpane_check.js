@@ -958,8 +958,13 @@ check("the window's numbers are read from the pool, not kept twice",
 check("...and every window's box is clamped by the pool, which both surfaces share",
       /return FloatPool\.clampBox\(/.test(app)
       && /function clampBox\(saved, def_, main, top\)/.test(poolSrc));
+/* The page that uses them is app.js; a module another extraction adds between
+   them must not silently move either one after it. */
 check("the pool loads before the page that uses it",
-      /<script src="static\/float-pool\.js"><\/script>\s*<script src="static\/app\.js"><\/script>/.test(html));
+      html.indexOf('src="static/float-pool.js"') >= 0
+        && html.indexOf('src="static/float-pool.js"') < html.indexOf('src="static/app.js"')
+        && html.indexOf('src="static/term-view.js"') >= 0
+        && html.indexOf('src="static/term-view.js"') < html.indexOf('src="static/app.js"'));
 check("...counting windows, not channels",
       /function openFloatWinKeys\(\)/.test(app)
       && /function sessionNotDrawing\(name\)/.test(app)

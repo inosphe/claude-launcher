@@ -16,6 +16,13 @@ const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web",
                          "static");
 const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
 
+/* The frame rules `handleFrame` now calls live in term-view.js (contract
+   `claunch-canvas-view-mode-e6w1s` 3절 0b). index.html loads it before app.js;
+   here it is evaluated once into this realm so `TermView` resolves the same
+   way, and the sliced page below finds it (0a did this for float-pool.js). */
+const TERM_VIEW_SRC = fs.readFileSync(path.join(STATIC, "term-view.js"), "utf8");
+new Function(TERM_VIEW_SRC)();
+
 function slice(from, to) {
   const a = src.indexOf(from);
   const b = src.indexOf(to, a + 1);
@@ -411,8 +418,11 @@ function logChecks() {
 function wiringChecks() {
   check("the page runs the link's clock once a second",
         /window\.setInterval\(linkWatchTick, 1000\)/.test(src));
+  // The frame rule moved into term-view.js (contract 3절 0b); what stays in
+  // the page is the decision about what a pong means to THIS link.
   check("handleFrame hands a pong to the link",
-        /if \(msg\.type === "pong"\) \{\s*if \(typeof linkPong === "function"\) linkPong\(\);/.test(src));
+        /if \(type === "pong"\) \{\s*pong\(\);/.test(TERM_VIEW_SRC)
+        && /if \(typeof linkPong === "function"\) linkPong\(\);/.test(src));
   check("the control socket's open moves a terminal onto a channel",
         /linkLog\("control\.opened"\)[\s\S]{0,400}linkPreferChannel\(\)/.test(src));
   check("the control socket's close is logged with its code",

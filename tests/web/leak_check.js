@@ -34,6 +34,16 @@ const html = fs.readFileSync(path.join(STATIC, "index.html"), "utf8");
    (claunch-canvas-implement-lntx1) is a page script like app.js, so the
    sandbox gets its own fresh copy per world — the same way it gets a fresh
    slice of app.js. */
+/* The frame rules app.js builds its session view from (contract 3절 0b) are
+   a page script too, and it binds itself to `globalThis` — the sandbox's, not
+   node's — so each load is handed the object it should write into. */
+const termViewFile = path.join(STATIC, "term-view.js");
+const loadTermView = () => {
+  const realm = {};
+  new Function("globalThis", fs.readFileSync(termViewFile, "utf8"))(realm);
+  return realm.TermView;
+};
+
 const poolFile = path.join(STATIC, "float-pool.js");
 const loadPool = () => new Function(`return (
 ${
@@ -658,6 +668,7 @@ sandbox.addEventListener = sandbox.window.addEventListener;
 sandbox.removeEventListener = sandbox.window.removeEventListener;
 
 sandbox.FloatPool = loadPool();
+sandbox.TermView = loadTermView();
 const ctx = vm.createContext(sandbox);
 try {
   vm.runInContext(src, ctx, { filename: "app.js" });

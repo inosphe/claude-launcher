@@ -702,6 +702,7 @@ CHECKS = [
         "globalscope_check.js",
         "splitframe_check.js",
         "floatpane_check.js",
+        "termview_check.js",
         "sessioncli_check.js",
         "specpage_check.js",
         "specpage_tools_check.js",
