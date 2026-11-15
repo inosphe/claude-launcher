@@ -1004,5 +1004,46 @@ check("...moved, not rebuilt, and put back where it was",
       /head\.insertBefore\(pill, head\.firstChild \|\| null\)/.test(app)
       && /termZoomHome = \{ parent: pill\.parentNode, next: pill\.nextSibling \}/.test(app));
 
+/* ---- one pool per surface (contract 2.1) --------------------------------
+   The canvas page builds its own pool instead of joining this one, so the
+   machinery has to hand out independent ones: registry, LRU order and the
+   `active` flag are what a surface owns, and only the numbers and the code
+   are shared. Measured on a fresh copy of the module so this block's members
+   never mix with the sandbox above. */
+{
+  const lib = new Function(`${poolSrc}\nreturn FloatPool;`)();
+  const a = lib.create();
+  const b = lib.create();
+  check("create() hands out a pool of its own", a !== lib && b !== lib && a !== b);
+  const nodeOf = (key) => {
+    const n = { style: {}, dataset: { session: key } };
+    return n;
+  };
+  a.register("w1", { node: nodeOf("w1") });
+  b.register("t1", { node: nodeOf("t1") });
+  check("...a key registered in one pool is not in the other",
+        a.keys().join(",") === "w1" && b.keys().join(",") === "t1",
+        [a.keys(), b.keys()]);
+  check("...and the module's own pool holds neither",
+        lib.keys().length === 0, lib.keys());
+  a.setActive(false);
+  check("...a surface leaving the screen leaves the other surfaces' flag alone",
+        a.isActive() === false && b.isActive() === true && lib.isActive() === true,
+        [a.isActive(), b.isActive(), lib.isActive()]);
+  b.register("t2", { node: nodeOf("t2") });
+  b.register("t3", { node: nodeOf("t3") });
+  const out = b.sync({ budget: 1 });
+  check("...and a budget is spent inside its own pool only",
+        out.open === 3 && out.live === 1 && a.isSuspended("w1") === false
+          && lib.isSuspended("w1") === false,
+        { open: out.open, live: out.live, aSuspended: a.isSuspended("w1") });
+  check("...while the constants and the clamping are shared, not copied",
+        lib.EDGE === a.EDGE && lib.EDGE === b.EDGE
+          && a.clampBox({}, { w: 300, h: 200, right: 0, bottom: 0 },
+                        { width: 400, height: 300 }, 0).w
+             === b.clampBox({}, { w: 300, h: 200, right: 0, bottom: 0 },
+                            { width: 400, height: 300 }, 0).w);
+}
+
 if (failures) { console.log(`${failures} check(s) failed`); process.exit(1); }
 console.log("all floating-mode checks passed");

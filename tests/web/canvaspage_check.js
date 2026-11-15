@@ -389,9 +389,26 @@ check("the dashboard's poll repaints the canvas it already feeds",
         page.presets());
 
   // The last preset cannot be deleted; the other one can.
+  //
+  // The board right now shows the first preset (s1), and the one about to go
+  // is that first preset: `switchTo()` saves `presetId` on its way out, and
+  // `presetId` still names the deleted one. So this is the case where a save
+  // can reach the survivor and overwrite its members with the deleted
+  // canvas's tiles — the survivor has to come out holding what it held.
   const del = findAll(view, "canvas-btn").find((b) => b.text === "삭제");
+  const doomedId = page.presetId;
+  const survivor = page.presets().find((p) => p.id !== doomedId);
+  check("the preset being deleted is the one on the board",
+        page.presets().find((p) => p.id === doomedId).sessions.join(",") === "s1",
+        page.presets());
   del.fire("click", {});
   check("a preset can be deleted while another remains", page.presets().length === 1, page.presets());
+  check("deleting the preset on the board leaves the survivor's own members",
+        page.presets()[0].sessions.join(",") === survivor.sessions.join(","),
+        { before: survivor.sessions, after: page.presets()[0].sessions });
+  check("...and the board draws the survivor, not the deleted canvas",
+        page.sessions.sort().join(",") === survivor.sessions.slice().sort().join(","),
+        { board: page.sessions, survivor: survivor.sessions });
   del.fire("click", {});
   check("the last preset cannot be deleted", page.presets().length === 1, page.presets());
 
@@ -413,19 +430,50 @@ check("the dashboard's poll repaints the canvas it already feeds",
 {
   const { ctx, page } = build();
   const view = ctx.document.getElementById("canvas-view");
+  const badges = () => findAll(view, "canvas-tile")
+    .filter((t) => t.classes.has("win-suspended")).length;
+  // A floating pane on the session screen, standing in for the windows the
+  // pool there owns. It is registered before the canvas opens, so everything
+  // the canvas does from here on can be read against it.
+  const winNode = ctx.document.createElement("div");
+  ctx.FloatPool.register("win1", { node: winNode, session: "s1" });
   page.open("claunch");
   page.openTile("s1");
+  page.openTile("s2");
+  page.openTile("s3");
   check("the canvas is the surface on screen", page.covers() === true, page.covers());
+  // 2.1: one pool per surface. The tile named `s1` is on this board, and the
+  // session screen's pool does not know it.
+  const shared = ctx.FloatPool.member("s1");
+  check("a tile joins the canvas's own pool, not the session screen's",
+        shared === null && ctx.FloatPool.keys().join(",") === "win1",
+        { sessionPool: ctx.FloatPool.keys(), tile: shared === null ? "absent" : "present" });
+
   page.stop();
   check("leaving the page hands it back", page.covers() === false, page.covers());
-  check("the pool counts none of its tiles while it is off screen",
-        ctx.FloatPool.isActive() === false && ctx.FloatPool.sync({ budget: 5 }).open === 0,
-        { active: ctx.FloatPool.isActive(), out: ctx.FloatPool.sync({ budget: 5 }) });
-  check("...and none of them is badged as having lost a slot to the budget",
-        findAll(view, "canvas-tile").every((t) => !t.classes.has("win-suspended")),
-        findAll(view, "canvas-tile").map((t) => [...t.classes]));
+  check("...without moving the session screen's surface",
+        ctx.FloatPool.isActive() === true, ctx.FloatPool.isActive());
+
+  // Off screen, the canvas's pool counts none of its tiles: three tiles and a
+  // budget of one suspends nobody, because the surface is not active.
+  const box = findAll(view, "canvas-budget")[0];
+  box.value = "1";
+  box.fire("change");
+  check("the pool counts none of its tiles while it is off screen", badges() === 0,
+        findAll(view, "canvas-tile").map((t) => [t.dataset.session, [...t.classes]]));
+
+  // Back on screen the same budget does bite — the positive half of the check
+  // above, so a pool that never suspends anything cannot pass it.
+  page.open("claunch");
+  check("...and counts them again when it is back on screen",
+        page.sessions.length === 3 && badges() === 2,
+        findAll(view, "canvas-tile").map((t) => [t.dataset.session, [...t.classes]]));
+  check("the canvas's own budget never reaches the session screen's window",
+        ctx.FloatPool.isSuspended("win1") === false
+          && ctx.FloatPool.openKeys().join(",") === "win1",
+        { suspended: ctx.FloatPool.isSuspended("win1"), open: ctx.FloatPool.openKeys() });
   check("nothing repaints for a surface nobody sees",
-        (page.refresh(), page.covers() === false), page.covers());
+        (page.stop(), page.refresh(), page.covers() === false), page.covers());
 }
 
 /* ---- wiring ------------------------------------------------------------ */

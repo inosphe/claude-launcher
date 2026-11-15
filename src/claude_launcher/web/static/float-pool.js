@@ -43,17 +43,6 @@ globalThis.FloatPool = (() => {
   const SUSPENDED_CLASS = "win-suspended";
   const PAUSE_TEXT = "paused — press to resume";
 
-  const members = new Map();   // key -> member {key, node, suspend, resume, paint, session}
-  const order = [];            // keys, most recently used first; open keys only
-  const suspended = new Set();
-  // The subset a sleeping session took down: they come back when the session
-  // draws again, not on a press.
-  const sleepSuspended = new Set();
-  let z = Z_MIN;               // last rank handed out; higher is nearer the reader
-  let active = true;           // is the surface that owns these windows on screen
-  let syncing = false;         // apply() is running; resume()'s sync is a no-op
-  let hooks = {rankOf: null};  // rankOf(node) -> the z the node paints at now
-
   function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, Math.round(v))); }
 
   function clampBudget(n) {
@@ -61,6 +50,23 @@ globalThis.FloatPool = (() => {
     if (!Number.isFinite(v)) return BUDGET_DEFAULT;
     return Math.min(BUDGET_MAX, Math.max(BUDGET_MIN, Math.round(v)));
   }
+
+  /* One pool per surface (contract 2.1). The registry, the rank band, the LRU
+     order and the `active` flag are what a surface owns, so a second surface
+     built here starts with none of them: a canvas tile never takes a session
+     window's slot, and a surface being on screen never depends on the other's
+     flag. Everything below `makePool` is the shared code both run. */
+  function makePool() {
+    const members = new Map();   // key -> member {key, node, suspend, resume, paint, session}
+    const order = [];            // keys, most recently used first; open keys only
+    const suspended = new Set();
+    // The subset a sleeping session took down: they come back when the session
+    // draws again, not on a press.
+    const sleepSuspended = new Set();
+    let z = Z_MIN;               // last rank handed out; higher is nearer the reader
+    let active = true;           // is the surface that owns these windows on screen
+    let syncing = false;         // apply() is running; resume()'s sync is a no-op
+    let hooks = {rankOf: null};  // rankOf(node) -> the z the node paints at now
 
   /* What the pool cannot know: how to read a node's current rank (only the
      browser can say where it actually paints). Everything else is given. */
@@ -289,4 +295,11 @@ globalThis.FloatPool = (() => {
     isSuspended, suspendedKeys,
     suspend, resume, sync,
   };
+  }
+
+  /* The session screen's pool, and the way a second surface asks for one of its
+     own (contract 2.1: one pool per surface). */
+  const FloatPool = makePool();
+  FloatPool.create = makePool;
+  return FloatPool;
 })();

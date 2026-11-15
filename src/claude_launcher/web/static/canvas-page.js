@@ -9,8 +9,10 @@
 
    What it reuses rather than copies:
      FloatPool      the registry, z-order, the box clamp and the budget with
-                    its LRU. A tile is a pool member whose key is its session;
-                    the pool is what decides which tiles hold a slot.
+                    its LRU, as a pool of this surface's own (`FloatPool.create`,
+                    2.1). A tile is a member whose key is its session; the pool
+                    is what decides which tiles hold a slot, and it holds none
+                    of the session screen's windows.
      SplitFrame     a tile's head and body: the same frame the split panes sit
                     in, so a tile gets ⤢, A−/A+, × and a grip without drawing
                     any of them.
@@ -33,6 +35,12 @@
 globalThis.CanvasPage = (() => {
   "use strict";
 
+  // This surface's own pool (contract 2.1: one pool per surface). The session
+  // screen keeps the `FloatPool` singleton; a tile registered here is not a
+  // member of that one, so it never takes a session window's slot, and this
+  // surface being on screen never moves the other surface's `active` flag.
+  const pool = FloatPool.create();
+
   const FORMAT = 1;
   // The layout key: one entry below `${BASE}` per project, as the contract's
   // 1절 table spells it. The selected preset is per tab (sessionStorage), so
@@ -41,7 +49,7 @@ globalThis.CanvasPage = (() => {
   // default (2.6 「선택 상태」).
   const LAYOUT = "claunch_canvaslayout:";
   const SELECTED = "claunch_canvaspreset:";
-  const BUDGET = FloatPool.BUDGET_DEFAULT;
+  const BUDGET = pool.BUDGET_DEFAULT;
   const STEP = 26;            // cascade offset for a tile that opens by itself
   const DEFAULT_W = 460;
   const DEFAULT_H = 300;
@@ -172,12 +180,17 @@ globalThis.CanvasPage = (() => {
   function budget() {
     const p = current();
     const boxed = budgetBox ? Number(budgetBox.value) : NaN;
-    return FloatPool.clampBudget(Number.isFinite(boxed) ? boxed : (p && p.budget));
+    return pool.clampBudget(Number.isFinite(boxed) ? boxed : (p && p.budget));
   }
 
   function savePreset() {
     if (quiet) return;
-    const p = current();
+    // Resolve `presetId` itself, without `current()`'s fallback: on the write
+    // path a missing preset means the one being viewed was just deleted, and
+    // the tiles still on the board belong to nobody. Falling back to
+    // `presets[0]` here would write the deleted canvas into the survivor
+    // (switchTo() saves while `presetId` still names the one it is leaving).
+    const p = presets.find((x) => x.id === presetId);
     if (!p) return;
     // The box, the rank and the use order live on the tiles while the canvas
     // is up — the DOM is the truth about where a window actually paints, the
@@ -268,8 +281,8 @@ globalThis.CanvasPage = (() => {
     });
     budgetBox = el("input", "canvas-budget");
     budgetBox.type = "number";
-    budgetBox.min = String(FloatPool.BUDGET_MIN);
-    budgetBox.max = String(FloatPool.BUDGET_MAX);
+    budgetBox.min = String(pool.BUDGET_MIN);
+    budgetBox.max = String(pool.BUDGET_MAX);
     budgetBox.title = "이 캔버스가 한 번에 살려 두는 타일 수 (계약 2.1 예산 N)";
     budgetBox.addEventListener("change", () => {
       const p = current();
@@ -335,7 +348,7 @@ globalThis.CanvasPage = (() => {
 
   function drawCount() {
     if (!countText) return;
-    const live = FloatPool.openKeys().length;
+    const live = pool.openKeys().length;
     countText.textContent = `${tiles.size}개 타일 · 풀 ${live} / 예산 ${budget()}`;
   }
 
@@ -397,7 +410,7 @@ globalThis.CanvasPage = (() => {
   }
 
   function clampTile(t) {
-    t.box = FloatPool.clampBox(t.box, t.box, boardRect(), 0);
+    t.box = pool.clampBox(t.box, t.box, boardRect(), 0);
     paintBox(t);
   }
 
@@ -418,7 +431,7 @@ globalThis.CanvasPage = (() => {
       session: name,
       node,
       host: el("div", "canvas-tile-host"),
-      scale: FloatPool.clamp(pct > 5 ? pct : pct * 100, 60, 160) / 100,
+      scale: pool.clamp(pct > 5 ? pct : pct * 100, 60, 160) / 100,
       box: { w: Number(s.w) || DEFAULT_W, h: Number(s.h) || DEFAULT_H,
              right: s.right != null ? Number(s.right) : 24,
              bottom: s.bottom != null ? Number(s.bottom) : 24 },
@@ -428,7 +441,7 @@ globalThis.CanvasPage = (() => {
     };
     node.append(t.host);
     tiles.set(name, t);
-    FloatPool.register(name, {
+    pool.register(name, {
       node,
       session: name,
       channelUse: false,
@@ -467,10 +480,10 @@ globalThis.CanvasPage = (() => {
     if (Number.isFinite(Number(s.z)) && Number(s.z) > 0) {
       node.style.zIndex = String(s.z);
     } else {
-      FloatPool.raise(name, node);
+      pool.raise(name, node);
     }
     clampTile(t);
-    paintState(t, FloatPool.isSuspended(name));
+    paintState(t, pool.isSuspended(name));
     return t;
   }
 
@@ -493,8 +506,8 @@ globalThis.CanvasPage = (() => {
     const t = tiles.get(name);
     if (!t) return;
     focused = name;
-    FloatPool.raise(name, t.node);
-    if (FloatPool.isSuspended(name)) FloatPool.resume(name);
+    pool.raise(name, t.node);
+    if (pool.isSuspended(name)) pool.resume(name);
     for (const [key, other] of tiles) other.node.classList.toggle("focused", key === name);
     syncBudget();
     savePreset();
@@ -505,8 +518,8 @@ globalThis.CanvasPage = (() => {
     if (!t.maxed) {
       t.before = { ...t.box };
       const rect = boardRect();
-      t.box = { w: Math.max(FloatPool.MIN_W, Math.round(rect.width - 24)),
-                h: Math.max(FloatPool.MIN_H, Math.round(rect.height - 24)),
+      t.box = { w: Math.max(pool.MIN_W, Math.round(rect.width - 24)),
+                h: Math.max(pool.MIN_H, Math.round(rect.height - 24)),
                 right: 12, bottom: 12 };
       t.maxed = true;
     } else {
@@ -523,8 +536,8 @@ globalThis.CanvasPage = (() => {
     if (!t) return;
     // forget() before unregister(): the tile is gone from the canvas, so
     // nothing about it may be resumed by a later sync.
-    FloatPool.forget(name);
-    FloatPool.unregister(name);
+    pool.forget(name);
+    pool.unregister(name);
     if (t.node.parentNode) t.node.parentNode.removeChild(t.node);
     SplitFrame.unmount(t.host);
     tiles.delete(name);
@@ -556,7 +569,7 @@ globalThis.CanvasPage = (() => {
       const next = kind === "move"
         ? { w: start.w, h: start.h, right: start.right - dx, bottom: start.bottom - dy }
         : { w: start.w + dx, h: start.h + dy, right: start.right - dx, bottom: start.bottom - dy };
-      t.box = FloatPool.clampBox(next, next, rect, 0);
+      t.box = pool.clampBox(next, next, rect, 0);
       paintBox(t);
     };
     const up = () => {
@@ -576,9 +589,9 @@ globalThis.CanvasPage = (() => {
 
   function syncBudget() {
     if (!board) return null;
-    FloatPool.setActive(active);
-    const out = FloatPool.sync({ budget: budget() });
-    for (const [key, t] of tiles) paintState(t, FloatPool.isSuspended(key));
+    pool.setActive(active);
+    const out = pool.sync({ budget: budget() });
+    for (const [key, t] of tiles) paintState(t, pool.isSuspended(key));
     drawCount();
     return out;
   }
@@ -604,7 +617,7 @@ globalThis.CanvasPage = (() => {
       clearBoard();
       const p = current();
       if (!p) return;
-      if (budgetBox) budgetBox.value = String(FloatPool.clampBudget(p.budget));
+      if (budgetBox) budgetBox.value = String(pool.clampBudget(p.budget));
       // The most used first, so the budget's LRU order survives the reload: a
       // tile the reader touched last comes back holding a slot.
       const members = (p.members || []).filter((m) => m && m.session)
@@ -620,7 +633,7 @@ globalThis.CanvasPage = (() => {
         ranks.sort((a, b) => a.z - b.z);
         ranks.forEach((r, i) => {
           const t = tiles.get(r.name);
-          if (t) t.node.style.zIndex = String(FloatPool.Z_MIN + i);
+          if (t) t.node.style.zIndex = String(pool.Z_MIN + i);
         });
       }
     } finally {
@@ -653,7 +666,7 @@ globalThis.CanvasPage = (() => {
     const changed = (want !== project) || !presets.length;
     project = want;
     active = true;
-    FloatPool.setActive(true);
+    pool.setActive(true);
     if (changed) loadPresets();
     placePreset();
   }
@@ -662,7 +675,7 @@ globalThis.CanvasPage = (() => {
     if (!active) return;
     savePreset();
     active = false;
-    FloatPool.setActive(false);
+    pool.setActive(false);
     // The tiles keep their DOM and their last state, and the pool counts none
     // of them as open (`FloatPool.apply` answers 0 for a surface that is not
     // active), so nothing here works for a page nobody is looking at. No badge
@@ -701,7 +714,7 @@ globalThis.CanvasPage = (() => {
   /* Repaint from the dashboard's poll, with no request of its own. */
   function refresh() {
     if (!active || doc().hidden === true) return;
-    for (const [key, t] of tiles) paintState(t, FloatPool.isSuspended(key));
+    for (const [key, t] of tiles) paintState(t, pool.isSuspended(key));
     fillAddPick();
     drawCount();
   }
@@ -711,9 +724,18 @@ globalThis.CanvasPage = (() => {
     // Readable from outside; written only through the verbs above.
     get project() { return project; },
     get preset() { return (current() || {}).name || ""; },
+    get presetId() { return presetId; },
     get sessions() { return [...tiles.keys()]; },
     get focused() { return focused; },
     get budget() { return budget(); },
-    presets: () => presets.map((p) => ({ id: p.id, name: p.name, members: p.members.length })),
+    // `members` is the count the checks compare; `sessions` is the set those
+    // members stand for, so an assertion can say WHICH tiles a preset holds
+    // and not only how many.
+    presets: () => presets.map((p) => ({
+      id: p.id,
+      name: p.name,
+      members: p.members.length,
+      sessions: p.members.map((m) => m.session),
+    })),
   };
 })();
