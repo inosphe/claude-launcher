@@ -326,6 +326,44 @@ check("the dashboard's poll repaints the canvas it already feeds",
         one.style.width !== `${BOARD_BOX.width - 24}px`, one.style.width);
 }
 
+/* ---- the z band (claunch-canvas-implement-lntx1.1) ---------------------- */
+/* `renumber()` runs when the band fills up and re-lays every tile from
+   Z_MIN up. It sorts by the pool's `rankOf` hook — where each tile paints
+   now. Without that hook every rank is 0, the sort keeps the registry's
+   order instead of the painted one, and the tiles behind the pressed one can
+   swap: the reproduction is a tile pressed above a tile registered after it. */
+{
+  const { ctx, page } = build();
+  page.open("claunch");
+  const view = ctx.document.getElementById("canvas-view");
+  page.openTile("s1");
+  page.openTile("s2");
+  page.openTile("s3");
+  const at = () => findAll(view, "canvas-tile")
+    .map((t) => [t.dataset.session, Number(t.style.zIndex)]);
+  const press = (session, node) =>
+    node.fire("pointerdown", { button: 0, clientX: 0, clientY: 0, target: node });
+
+  // s2 is registered before s3 and is pressed above it: painted order and
+  // registry order disagree from here on.
+  const tiles = () => findAll(view, "canvas-tile");
+  press("s2", tiles().find((t) => t.dataset.session === "s2"));
+  const before = Object.fromEntries(at());
+  check("a pressed tile paints above the one registered after it",
+        before.s2 > before.s3, at());
+
+  // Press s1 until the band fills and renumber() runs, the way a reader
+  // raises a tile with repeated presses.
+  const s1 = tiles().find((t) => t.dataset.session === "s1");
+  for (let i = 0; i < 30; i++) press("s1", s1);
+  const after = Object.fromEntries(at());
+  check("a renumber at the top of the band keeps the background tiles' order",
+        (before.s2 > before.s3) === (after.s2 > after.s3),
+        { before, after });
+  check("...and the pressed tile is still in front",
+        after.s1 > Math.max(after.s2, after.s3), { before, after });
+}
+
 /* ---- budget ------------------------------------------------------------ */
 {
   const { ctx, page } = build();
