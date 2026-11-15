@@ -17,10 +17,18 @@
    merge is refused unless the request came from the dashboard's own cookie
    (daemon/api.py, h_pr_merge).
 
-   Every request goes through `url()`, the app's base-path helper
-   (app.js:31): "/" when this page is served directly and "/t/<name>/" when
-   it is reached through a relay tunnel. A bare "/api/..." leaves the tunnel
-   and the relay answers 404 -- that was claunch-ijkge.3.
+   Every request goes through `api()`, the page's request layer, which this
+   module receives through `create({api})` (app.js calls it at load). `api()`
+   resolves the path through `url()`, the app's base-path helper (app.js:31):
+   "/" when this page is served directly and "/t/<name>/" when it is reached
+   through a relay tunnel. A bare "/api/..." leaves the tunnel and the relay
+   answers 404 -- that was claunch-ijkge.3.
+
+   `api()` carries two things a raw `fetch` here did not (claunch-pr-page-api-
+   layer-2aqqn): the page's connection budget (`budgeted`, HTTP_BUDGET in
+   app.js) and the 401 re-login prompt (`relogin()` -> `showAuth()`). With a
+   raw fetch an expired login drew "HTTP 401" in the panel and nothing ever
+   asked the person to sign in again.
 
    The model below is plain data so tests/web/prpage_check.js can run it
    without a page. The canvas is a straight rebuild: the list is short and
@@ -29,6 +37,50 @@
 globalThis.PrPage = (() => {
   const POLL_MS = 60000;
   const VIEW = "pr-view";
+
+  /* ---- app.js's hooks ------------------------------------------------
+
+     A static module does not read app.js's functions off a page-wide
+     global; it receives them through a spec, the way `TermView.create(spec)`
+     takes its accessors (contract claunch-canvas-view-mode-e6w1s step 0b) and
+     `CanvasPage.create({api})` already does. This file is loaded BEFORE
+     app.js (index.html), so the spec arrives by a call made from app.js's
+     own load, not at load time.
+
+     `api(path, opts)` is the page's request layer: it resolves the path
+     through `url()` (so the relay tunnel's prefix is kept), spends the
+     connection budget and turns a 401 into the re-login prompt. Building a
+     `fetch` here instead skipped all three (claunch-pr-page-api-layer-2aqqn).
+
+     Only `api` is taken: it applies the base-path prefix itself, so a caller
+     that wrapped its path in `url()` first would prefix it twice. */
+  let hooks = { api: null };
+  let warnedNoApi = false;
+
+  function create(spec) {
+    const s = spec || {};
+    hooks = { api: typeof s.api === "function" ? s.api : null };
+    return hooks;
+  }
+
+  /* The one door to the daemon. With no `api` there is nothing this page is
+     allowed to send -- a `fetch` built here is exactly the raw read
+     claunch-pr-page-api-layer-2aqqn closed. Say it once, then fail the
+     caller; every caller already draws its own error line. */
+  const NO_API = "페이지의 요청 층(api)이 주입되지 않아 데몬에 읽을 수 없습니다.";
+  function noApi() {
+    if (!warnedNoApi) {
+      warnedNoApi = true;
+      if (globalThis.console && console.warn) {
+        console.warn("pr-page: no api() injected — the page cannot read the daemon");
+      }
+    }
+    return new Error(NO_API);
+  }
+  function request(path, opts) {
+    if (!hooks.api) return Promise.reject(noApi());
+    return hooks.api(path, opts);
+  }
 
   let timer = null;
   let payload = null;
@@ -146,8 +198,9 @@ globalThis.PrPage = (() => {
      `gh -R` takes. The daemon's route spells those as four path segments
      instead of a slug, because `%2F` is a separator by the time aiohttp has
      decoded the path. `endpoint` returns the path WITHOUT the page's own
-     prefix -- every caller wraps it in `url()`, which is what makes the page
-     work under a relay tunnel (/t/<name>/) as well as at the root. */
+     prefix -- every caller hands it to `request`, and `api()` applies
+     `url()`, which is what makes the page work under a relay tunnel
+     (/t/<name>/) as well as at the root. */
   function splitRepo(repo) {
     const parts = String(repo || "").split("/");
     if (parts.length !== 3) return null;
@@ -180,6 +233,15 @@ globalThis.PrPage = (() => {
     if (!body || !body.error) return "";
     if (typeof body.error === "string") return body.error;
     return body.error.message || "";
+  }
+
+  /* A thrown error, said in the panel's words. `api()` throws the bare word
+     "unauthorized" after it has already raised the re-login prompt, so that
+     one line must not read as a PR-specific failure. */
+  function thrownText(err) {
+    const msg = err && err.message ? err.message : String(err);
+    if (msg === "unauthorized") return "로그인이 만료되었습니다 — 다시 로그인한 뒤 이 패널을 새로 고칩니다.";
+    return msg;
   }
 
   function openDetail(pr) {
@@ -222,7 +284,7 @@ globalThis.PrPage = (() => {
     detailError = "";
     render();
     try {
-      const res = await fetch(url(path), { cache: "no-store" });
+      const res = await request(path, { cache: "no-store" });
       const body = await res.json().catch(() => null);
       if (!res.ok) {
         /* A route-level refusal (400/403/404/503) sends {"error": "<문장>"};
@@ -236,7 +298,7 @@ globalThis.PrPage = (() => {
       }
     } catch (err) {
       detail = null;
-      detailError = err && err.message ? err.message : String(err);
+      detailError = thrownText(err);
     } finally {
       detailLoading = false;
       render();
@@ -246,7 +308,7 @@ globalThis.PrPage = (() => {
   async function postDetail(suffix, payload) {
     const path = endpoint(detailFor && detailFor.repo, detailFor && detailFor.number, suffix);
     if (!path) throw new Error("요청 주소를 만들 수 없습니다.");
-    const res = await fetch(url(path), {
+    const res = await request(path, {
       method: "POST",
       cache: "no-store",
       headers: { "Content-Type": "application/json" },
@@ -279,7 +341,7 @@ globalThis.PrPage = (() => {
         mergeResult = { error: err };
       }
     } catch (err) {
-      mergeError = err && err.message ? err.message : String(err);
+      mergeError = thrownText(err);
     } finally {
       busy = false;
       mergeArmed = false;
@@ -304,7 +366,7 @@ globalThis.PrPage = (() => {
         mergeError = `HTTP ${res.status}`;
       }
     } catch (err) {
-      mergeError = err && err.message ? err.message : String(err);
+      mergeError = thrownText(err);
     } finally {
       busy = false;
       render();
@@ -622,15 +684,16 @@ globalThis.PrPage = (() => {
     loading = true;
     render();
     try {
-      /* url() carries the page's own base path: "/" served directly,
-         "/t/<name>/" under a relay tunnel. A bare "/api/prs" leaves the
-         tunnel and the relay answers 404 -- that was claunch-ijkge.3. */
-      const res = await fetch(url("/api/prs"), { cache: "no-store" });
+      /* `api()` resolves the path through url() -- the page's own base path:
+         "/" served directly, "/t/<name>/" under a relay tunnel. A bare
+         "/api/prs" left the tunnel and the relay answered 404, which was
+         claunch-ijkge.3. */
+      const res = await request("/api/prs", { cache: "no-store" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       payload = await res.json();
       error = "";
     } catch (err) {
-      error = err && err.message ? err.message : String(err);
+      error = thrownText(err);
     } finally {
       loading = false;
       render();
@@ -648,7 +711,14 @@ globalThis.PrPage = (() => {
     timer = null;
   }
 
+  /* What the panel is showing, for tests/web/prpage_check.js: the error lines
+     are drawn into the DOM, and a stub document cannot be read back. */
+  function state() {
+    return { loading, error, detailLoading, detailError, mergeError, detail, payload };
+  }
+
   return {
+    create, state, doMerge, askRebase,
     open, stop, load, render, buildModel, prState, dayOf, VIEW,
     splitRepo, endpoint, canMerge, openDetail, closeDetail, loadDetail,
   };

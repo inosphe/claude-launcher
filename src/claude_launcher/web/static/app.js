@@ -186,8 +186,10 @@ async function budgeted(send) {
    (contract `claunch-canvas-view-mode-e6w1s` 0b). Handing it over here, once,
    is what puts those modules' requests inside `budgeted` and behind the 401
    re-login above; a module that built its own fetch spent neither
-   (canvas-page.js did — claunch-canvas-implement-lntx1.2). */
+   (canvas-page.js did — claunch-canvas-implement-lntx1.2; pr-page.js did —
+   claunch-pr-page-api-layer-2aqqn). */
 if (globalThis.CanvasPage) globalThis.CanvasPage.create({ api });
+if (globalThis.PrPage) globalThis.PrPage.create({ api });
 
 /* ---- the link log (claunch-xbdy7) ----
 
