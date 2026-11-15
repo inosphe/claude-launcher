@@ -234,8 +234,17 @@ def install(app, backend: Optional[
             return fail(409, str(exc), log=getattr(exc, "log", []),
                         resumable=not isinstance(
                             exc, workspec_import.SpecRefused))
-        return web.json_response({"ok": True, "log": log,
-                                  "spec": _summary(doc)})
+        reply = {"ok": True, "log": log, "spec": _summary(doc)}
+        # A milestone spec's import ends with a Fleet proposal for its epic
+        # (claunch-dwwyx): the person checks the worker count and starts it.
+        # The CLI asks for the same through /api/fleet/import-proposal.
+        propose = request.app.get("fleet_import_proposal")
+        if propose is not None and doc.get("planner"):
+            session = str(actor.get("name") or "") \
+                if actor.get("kind") == actors.AGENT else ""
+            reply["fleet_proposal"] = await asyncio.to_thread(
+                propose, doc, profile=profile, session=session)
+        return web.json_response(reply)
 
     async def _unknown_workspace(request, doc: dict, actor: dict):
         """The approval card for a ``workspace:`` this machine does not know.

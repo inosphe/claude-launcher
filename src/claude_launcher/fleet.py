@@ -68,8 +68,11 @@ _HANDLE_VARS = re.compile(r"\{(\w*)\}")
 
 # --- the declaration a preset may carry beside its tree (claunch-85vet) ---
 #: An input the preset asks for at launch, beyond the common ones. Its value
-#: is a start input of the root's run under the same name.
-_INPUT_KEYS = {"name", "label", "kind", "required", "candidates", "default", "help"}
+#: is a start input of the root's run under the same name, or under ``as``
+#: when it names another (the milestone preset's ``epic`` is the scheduler's
+#: ``spec``: claunch-dwwyx renamed the field the person sees and kept the run
+#: input a running scheduler already reads).
+_INPUT_KEYS = {"name", "label", "kind", "required", "candidates", "default", "help", "as"}
 INPUT_KINDS = ("text", "choice")
 #: Where a ``choice`` input's candidates come from. ``milestone-epics``: the
 #: milestone epics (external ref ``spec:<name>:milestone``) on the chosen
@@ -79,6 +82,17 @@ CANDIDATE_SOURCES = ("milestone-epics",)
 #: A default read off the board: ``{from: planner, key: <planner field>}`` --
 #: the planner block of the epic the ``milestone-epics`` input chose.
 DEFAULT_FROM = ("planner",)
+#: The planner fields a ``milestone-epics`` candidate shows read-only beside
+#: the pick (claunch-dwwyx): work values live on the epic, and a Fleet launch
+#: only points at it. Label per field, in display order.
+PLANNER_SHOWN = (
+    ("candidate_test", "병합 후보 시험 명령"),
+    ("command", "계획 도구 명령"),
+    ("server", "계획 도구 서버"),
+    ("repo", "저장소"),
+    ("base_branch", "시작 브랜치"),
+    ("integration_branch", "통합 브랜치"),
+)
 #: Preflight checks are kinds the daemon measures itself, not shell commands
 #: (claunch-85vet d1: a preset file is anyone's to write, and a command in it
 #: would run as the person). ``epic``: the milestone epic of input ``input``
@@ -151,38 +165,39 @@ root:
           issue: pending
 """,
 #: The milestone preset (docs/milestone.md): one scheduler over n workers for
-#: one imported milestone spec. The spec is picked from the milestone epics on
-#: the chosen workspace's board and is the scheduler's ``spec`` start input;
-#: ``candidate_test`` defaults to the epic's recorded planner value and is
-#: required when it has none (claunch-85vet). The root makes no epic, so a
-#: launch run again with the same name works the same milestone epic.
+#: one imported milestone epic. The boundary (claunch-dwwyx, the user's
+#: sentence): a spec holds only the work definition written on the board, and
+#: a Fleet launch points at one epic on the board and sets only the running
+#: resources. So the one input is the epic (its value the spec name, given to
+#: the scheduler as its ``spec`` start input); the candidate test, the
+#: planner connection and the branches are read off the epic and shown, never
+#: typed here. The root makes no epic, so a launch run again for the same
+#: epic works the same milestone.
 MILESTONE_NAME: """\
 fleet: 1
 name: milestone
 title: 마일스톤 스케줄러 → 워커 n
 description: |
-  import 한 마일스톤 명세 하나를 진행한다. 명세는 고른 workspace 보드의 마일스톤
+  보드의 마일스톤 에픽 하나를 진행한다. 에픽은 고른 workspace 보드의 마일스톤
   에픽(spec:<이름>:milestone) 가운데 고른다. 스케줄러(milestone-scheduler-v2)가 그
   에픽의 범위를 선행 순서대로 워커(milestone-worker-v2)에게 주고, 병합 후보가
-  시험을 통과할 때만 통합 브랜치에 넣는다. 루트는 이슈를 만들지 않는다.
+  에픽에 기록된 시험을 통과할 때만 통합 브랜치에 넣는다. Fleet 은 에픽과 실행
+  자원(워커 수·프로필)만 정한다. 시험 명령·계획 도구 연결·브랜치는 에픽의 값이고,
+  바꾸려면 보드의 에픽을 고친다(claunch milestone planner). 루트는 이슈를 만들지 않는다.
 params:
   workers: {label: 워커 수, default: 1, min: 1, max: 6}
 inputs:
-  - name: spec
-    label: 마일스톤 명세
+  - name: epic
+    as: spec
+    label: 마일스톤 에픽
     required: true
     candidates: milestone-epics
     help: 고른 workspace 보드의 마일스톤 에픽. 없으면 명세를 먼저 import 한다(#/spec)
-  - name: candidate_test
-    label: 병합 후보 시험 명령
-    required: true
-    default: {from: planner, key: candidate_test}
-    help: 명세 planner 의 candidate_test 가 있으면 그 값으로 채운다
 preflight:
   - id: epic
     label: workspace 보드에서 마일스톤 에픽이 1개 찾아진다
     check: epic
-    input: spec
+    input: epic
   - id: planner-command
     label: planner.command 를 실행할 수 있다
     check: which
@@ -196,10 +211,14 @@ preflight:
     check: path
     value: "{planner.repo}"
   - id: candidate-test
-    label: 워커가 병합 후보 시험 명령을 실행할 수 있다
+    label: 에픽의 병합 후보 시험 명령을 실행할 수 있다
     check: which
-    value: "{inputs.candidate_test}"
+    value: "{planner.candidate_test}"
     cwd: "{planner.repo}"
+    help: >-
+      시험 명령은 에픽 본문 「## 계획 도구 연결」 블록의 candidate_test 줄이다.
+      claunch milestone planner --spec {inputs.epic} --set candidate_test='<명령>'
+      으로 고치면 보드에 코멘트가 남는다
 status:
   - id: scopes
     label: 범위 현황
@@ -398,8 +417,35 @@ def declared_inputs(doc: dict) -> List[dict]:
             row["default"] = it["default"]
         if it.get("help"):
             row["help"] = str(it["help"])
+        if it.get("as") and it["as"] != it["name"]:
+            row["as"] = str(it["as"])
         out.append(row)
     return out
+
+
+def run_input(it: dict) -> str:
+    """The root run's start input a declared input fills: its ``as``, else
+    its own name."""
+    return str(it.get("as") or it["name"])
+
+
+def normalize_inputs(doc: dict, launch):
+    """``launch`` with values given under a declared input's ``as`` (the run
+    input's name, which a launch body used before claunch-dwwyx renamed the
+    field -- a pending proposal ``{spec: sz-371}``) moved to the input's own
+    name. A value already under the name wins; anything else is left for
+    :func:`check_launch` to judge."""
+    if not isinstance(launch, dict) or not isinstance(launch.get("inputs"), dict):
+        return launch
+    given = dict(launch["inputs"])
+    names = {it["name"] for it in declared_inputs(doc)}
+    for it in declared_inputs(doc):
+        alias = it.get("as")
+        if alias and alias not in names and alias in given:
+            value = given.pop(alias)
+            if not str(given.get(it["name"]) or "").strip():
+                given[it["name"]] = value
+    return {**launch, "inputs": given}
 
 
 def planner_source(doc: dict) -> str:
@@ -433,6 +479,8 @@ def _declaration_errors(doc: dict) -> List[str]:
         for key in ("label", "help"):
             if it.get(key) is not None and not isinstance(it[key], str):
                 errs.append(f"{where}.{key}: must be a string")
+        if it.get("as") is not None and not _PARAM.match(str(it["as"])):
+            errs.append(f"{where}.as: the root run's input name [a-z][a-z0-9_]*")
         if it.get("required") is not None and not isinstance(it["required"], bool):
             errs.append(f"{where}.required: true or false")
         kind = it.get("kind")
@@ -713,6 +761,7 @@ def check_launch(doc: dict, launch) -> List[str]:
     handles, the root's profile -- is still :func:`expand`'s answer)."""
     if not isinstance(launch, dict):
         return ["launch: must be an object"]
+    launch = normalize_inputs(doc, launch) if isinstance(doc, dict) else launch
     errs: List[str] = []
     extra = sorted(set(launch) - set(LAUNCH_KEYS) - {"mesh_exists"})
     if extra:
@@ -843,10 +892,11 @@ def expand(doc: dict, launch: dict, *, tiers: Optional[TierLookup] = None) -> di
     errs = validate(doc)
     if errs:
         raise FleetError("invalid preset:\n- " + "\n- ".join(errs))
+    launch = normalize_inputs(doc, launch)
     task = opening_task(doc, launch)
     if not task:
         raise FleetError("the opening task of the root is required")
-    own_inputs = {it["name"]: str((launch.get("inputs") or {}).get(it["name"]) or "").strip()
+    own_inputs = {run_input(it): str((launch.get("inputs") or {}).get(it["name"]) or "").strip()
                   for it in declared_inputs(doc)}
     members = _instances(doc, launch.get("params") or {})
     profiles = {str(k): str(v) for k, v in (launch.get("profiles") or {}).items() if v}

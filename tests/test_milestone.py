@@ -82,6 +82,8 @@ class FakeBoard:
                 row["labels"].append(val)
             elif flag == "--remove-label":
                 row["labels"].remove(val)
+            elif flag == "--description":
+                row["description"] = val
 
     def comment(self, iid, text):
         self.calls.append(("comment", iid, text))
@@ -304,7 +306,7 @@ def test_nothing_in_the_milestone_cli_answers_a_decision():
     verbs = set(p._subparsers._group_actions[0].choices["milestone"]
                 ._subparsers._group_actions[0].choices)
     assert verbs == {"epic", "state", "ready", "assign", "integrate", "fail",
-                     "decision", "hold", "adopt", "confirm", "worktree"}
+                     "decision", "hold", "adopt", "confirm", "worktree", "planner"}
     assert not verbs & {"answer", "approve", "reject", "skip", "next"}
 
 
@@ -592,3 +594,83 @@ def test_a_refused_design_waits_on_the_user_with_its_reason():
         "DECISION WAIT: http://planner/delivery/f1 — open old run "
         "run.be8ffcc6df5c · created 2026-11-10 · 설계 기준 — 실측 없음")
     assert milestone.state(b, NAME)["decision"] == ["s1"]
+
+
+# --------------------------------------------------------------------------- #
+# the epic's planner values: the one place a test command is changed
+# (claunch-dwwyx, requirement 6)
+# --------------------------------------------------------------------------- #
+
+def _cli(monkeypatch, board, *argv):
+    import argparse
+    from claude_launcher import cli_milestone
+    monkeypatch.setattr(cli_milestone, "_board", lambda _args: board)
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers())
+    args = p.parse_args(["milestone", *argv])
+    return args.func(args)
+
+
+def test_set_planner_rewrites_the_epic_block_and_comments_the_change():
+    b = milestone_board(planner={**PLANNER, "candidate_test": "make t"})
+    out = milestone.set_planner(b, NAME, {"candidate_test": "make smoke"}, by="s9")
+    assert out == {"epic": "E", "changed": [
+        {"key": "candidate_test", "old": "make t", "new": "make smoke"}]}
+    assert milestone.planner_of(b, "E") == {**PLANNER, "candidate_test": "make smoke"}
+    # the rest of the body is kept
+    assert b.rows["E"]["description"].startswith("## 목표\nM1\n")
+    note = b.rows["E"]["comments"][-1]
+    assert note.startswith("PLANNER CHANGED by s9: candidate_test: 'make t' -> 'make smoke'")
+    assert "다시 import" in note
+    # the same value again writes nothing
+    before = len(b.writes())
+    assert milestone.set_planner(b, NAME, {"candidate_test": "make smoke"}, by="s9")["changed"] == []
+    assert len(b.writes()) == before
+
+
+def test_set_planner_refuses_identity_keys_empty_values_and_no_author():
+    b = milestone_board()
+    for changes, by, needle in [({"project": "x"}, "s9", "project cannot be changed"),
+                                ({"candidate_test": " "}, "s9", "an empty value"),
+                                ({"candidate_test": "t"}, "", "--by")]:
+        with pytest.raises(milestone.MilestoneError, match=needle):
+            milestone.set_planner(b, NAME, changes, by=by)
+    assert b.writes() == []
+
+
+def test_an_edited_epic_is_refused_by_the_next_import_of_the_same_spec():
+    """The edit is visible: the rerun check names the planner difference."""
+    b = milestone_board(planner={**PLANNER, "candidate_test": "make t"})
+    milestone.set_planner(b, NAME, {"candidate_test": "make smoke"}, by="s9")
+    rec = workspec_import.recorded_planner(b.rows["E"]["description"])
+    from claude_launcher import workspec
+    assert rec != workspec.planner_record({**PLANNER, "candidate_test": "make t"})
+    assert rec == workspec.planner_record({**PLANNER, "candidate_test": "make smoke"})
+
+
+def test_the_planner_verb_shows_and_changes_the_epic(monkeypatch, capsys):
+    b = milestone_board(planner={**PLANNER, "candidate_test": "make t"})
+    assert _cli(monkeypatch, b, "planner", "--spec", NAME) == 0
+    assert "candidate_test: make t" in capsys.readouterr().out
+    assert _cli(monkeypatch, b, "planner", "--spec", NAME, "--by", "s9",
+                "--set", "candidate_test=uv run pytest -q", "--set", "base_branch=main") == 0
+    assert capsys.readouterr().out.strip() == "E: candidate_test changed, base_branch changed"
+    got = milestone.planner_of(b, "E")
+    assert (got["candidate_test"], got["base_branch"]) == ("uv run pytest -q", "main")
+    assert _cli(monkeypatch, b, "planner", "--spec", NAME, "--by", "s9", "--set", "nokey") == 1
+    assert "write key=value" in capsys.readouterr().err
+
+
+def test_integrate_takes_no_test_flag_and_names_the_planner_edit(monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        _cli(monkeypatch, milestone_board(), "integrate", "s1", "--spec", NAME,
+             "--worktree", "/w", "--worker-sha", "a", "--base-sha", "b", "--test", "make t")
+    capsys.readouterr()
+    b = milestone_board()   # PLANNER records no candidate_test
+    assert _cli(monkeypatch, b, "integrate", "s1", "--spec", NAME, "--worktree", "/w",
+                "--worker-sha", "a", "--base-sha", "b") == 1
+    err = capsys.readouterr().err
+    assert "E records no candidate_test" in err
+    assert f"claunch milestone planner --spec {NAME} --set candidate_test=" in err
+    assert b.writes() == []
+

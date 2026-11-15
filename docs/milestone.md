@@ -41,6 +41,7 @@ claunch-workspec-ready-dispatcher-uegb4.2 다.
 | `DEFERRED: ...` | 코멘트 + 상태 deferred | 실패 수가 한도에 닿았다 |
 | `MILESTONE MERGED` | 코멘트 | SHA 3개: 설계 기준, 워커 결과, 병합 결과(+ 이전 통합 HEAD) |
 | `CONFIRM REQUESTED @ <HEAD>` | 「한 판 확인」 코멘트 | 확인 요청. 한 번만 남는다 |
+| `PLANNER CHANGED by <세션>: <키>: '<이전>' -> '<새 값>'` | 에픽 코멘트 | `claunch milestone planner --set` 이 에픽 본문의 planner 블록을 고쳤다 |
 
 ## 2. `claunch milestone`
 
@@ -54,13 +55,33 @@ argparse 오류는 2.
 | `state [--concurrency N]` | `next` 와 범위 분류(closed, deferred, decision, reconcile, held, active, ready, blocked) |
 | `ready` | 고정 조회의 결과 |
 | `assign <범위> --to <워커>` | ready 인 범위 하나에 assignee 와 배정 코멘트. 동시 수를 넘으면 거절 |
-| `integrate <범위> --worktree <dir> --worker-sha <sha> --base-sha <sha> [--test CMD] [--partial] [--limit N]` | 병합 후보 시험과 병합(3절) |
+| `integrate <범위> --worktree <dir> --worker-sha <sha> --base-sha <sha> [--partial] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test` 하나에서 읽는다 |
 | `fail <범위> --kind worker\|candidate\|unreachable --detail ...` | 실패 하나 기록, 한도면 미룸 |
 | `decision <범위> --url <주소> [--reason ...]` / `--clear` | 결정 대기 표시와 해제 |
 | `hold <범위> --reason <묻는 것>` / `--release [--reason <답 요지>]` | 사용자 질문 동안의 보류와 해제(6절) |
 | `adopt <범위> --commits <SHA...> --by <사람>` | 배정 전 커밋 채택의 사용자 승인 기록(6절) |
 | `confirm [--head <sha>]` | 모든 범위가 닫혔을 때만 「한 판 확인」 요청 |
 | `worktree --dir <dir>` | planner 의 repo 에서 통합 브랜치 워크트리를 만들거나 재사용 |
+| `planner [--set KEY=VALUE ...] [--by <세션>]` | 에픽의 planner 값을 보인다. `--set` 은 `candidate_test`·`command`·`server`·`repo`·`base_branch`·`integration_branch` 를 고치고 `PLANNER CHANGED` 코멘트를 남긴다. `--by` 기본값은 `CLAUNCH_SESSION` 이고 비면 거절한다 |
+
+### 한 번만 다른 시험 명령 — 보드의 에픽을 고친다
+
+경계(claunch-dwwyx): spec 은 보드에 기록되는 일감 정의만 담고, Fleet 은 보드의 에픽 1개를
+가리켜 실행 자원만 정한다. 그래서 병합 후보 시험 명령을 Fleet 실행 폼이나 `integrate --test`
+로 이번 한 번만 바꾸는 경로는 없다. 시험 명령은 에픽의 planner 블록 한 곳에 있다.
+
+```
+claunch milestone planner --spec shelter-M1 --set candidate_test='uv run pytest tests/smoke'
+```
+
+- 에픽 본문 `## 계획 도구 연결` 절의 yaml 블록이 새 값으로 다시 쓰이고, 에픽에
+  `PLANNER CHANGED by <세션>: candidate_test: '<이전>' -> '<새 값>'` 코멘트가 남는다. 누가 언제
+  무엇을 바꿨는지는 그 코멘트로 확인한다.
+- 다음 `integrate` 부터 새 명령을 쓴다. 이미 돌고 있는 스케줄러도 integrate 마다 planner 를 다시
+  읽으므로 재시작이 필요 없다.
+- 원래 명령으로 되돌릴 때도 같은 명령으로 고친다. 코멘트가 하나 더 남는다.
+- 같은 명세를 다시 import 하면 기록된 planner 와 명세의 planner 가 달라 import 가 거절한다.
+  보드에서 고친 값을 유지하려면 명세 파일의 planner 블록도 같은 값으로 고친다.
 
 결정 질문에 답하는 명령은 없다. 답은 사람이 계획 도구의 설계 진행 화면에서 한다. `hold`·`adopt`
 는 스케줄러가 사용자에게 물은 것과 사용자가 승인한 것을 보드에 적을 뿐 무엇에도 답하지 않는다.
@@ -100,8 +121,8 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
    그 SHA 들). 배정 코멘트에 시각이 없으면 이 검사는 서지 않는다.
 3. 통합 HEAD 에서 임시 detached 워크트리(`$CLAUNCH_SCRATCH` 아래)를 만들고 워커 결과를
    `--no-ff` 로 병합한다. 이 병합 커밋이 병합 후보다.
-4. 후보에서 시험 명령을 실행한다. 명령은 `--test`, 없으면 planner 블록의 `candidate_test`
-   키다. 둘 다 없으면 거절한다.
+4. 후보에서 시험 명령을 실행한다. 명령은 에픽 planner 블록의 `candidate_test` 키다. 없으면
+   거절하고, 거절 문장이 `claunch milestone planner --set candidate_test=...` 명령을 적는다.
 5. 병합 충돌이나 시험 실패: 범위에 `MERGE CANDIDATE FAILED` 코멘트를 남기고 `failed`.
    통합 브랜치 ref 와 범위 상태(open, assignee)는 그대로다. 실패 수가 한도에 닿으면 미룬다.
 6. 통과: 시험 중 통합 HEAD 가 움직였으면 `stale`(아무것도 쓰지 않음, 다시 부른다). 아니면
@@ -115,8 +136,9 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
 
 ## 4. 스케줄러 워크플로 `milestone-scheduler-v2`
 
-시작 입력: `spec`(필수), `concurrency`(기본 1), `fail_limit`(기본 3), `candidate_test`,
-`worktree`(기본 `$CLAUNCH_SCRATCH/integration`).
+시작 입력: `spec`(필수), `concurrency`(기본 1), `fail_limit`(기본 3),
+`worktree`(기본 `$CLAUNCH_SCRATCH/integration`). 병합 후보 시험 명령은 시작 입력에서 빠졌고
+(claunch-dwwyx) integrate 가 에픽의 planner 에서 읽는다.
 
 | 노드 | 하는 일 |
 |---|---|
@@ -173,17 +195,22 @@ gds6 명령은 design·wait·packet 만 쓴다(`tests/test_milestone_workflows.p
 ## 6. Fleet 프리셋 `milestone`
 
 ```
-sched (coordinator, milestone-scheduler-v2)   ← 이슈 없음, 시작 입력 spec·candidate_test = 선언된 입력
+sched (coordinator, milestone-scheduler-v2)   ← 이슈 없음, 시작 입력 spec = 선언된 입력 epic
 ├─ w1 (worker, milestone-worker-v2)           ← 시작 이슈 대기(pending)
 └─ …                                           (workers, 기본 1, 1–6)
 ```
 
-- 명세 이름은 선언된 입력 `spec` 으로 고른다. 후보는 고른 workspace 보드의 열린 마일스톤
-  에픽이다. `candidate_test` 는 고른 에픽의 planner 블록 값으로 채워지고 고칠 수 있다. 두 값이
-  루트 런의 시작 입력이 된다(`docs/fleet.md` 4a절). 오프닝 태스크는 선택 사항이다.
+- Fleet 에서 정하는 값은 에픽, 워커 수, 프로필이다. 에픽은 선언된 입력 `epic` 으로 고른다.
+  후보는 고른 workspace 보드의 열린 마일스톤 에픽이고, 값(명세 이름)은 `as: spec` 으로 루트 런의
+  시작 입력 `spec` 이 된다(`docs/fleet.md` 1a·4a절). 오프닝 태스크는 선택 사항이다.
+- `candidate_test`·`command`·`server`·`repo`·`base_branch`·`integration_branch` 는 에픽의
+  planner 블록에서 읽어 실행 폼에 표시만 한다. 바꾸려면 2절의 `claunch milestone planner --set`
+  으로 보드의 에픽을 고친다.
+- 마일스톤 명세를 import 하면 그 에픽의 실행 제안이 자동으로 만들어진다(`docs/fleet.md` 7a절).
 - 시작 전 사전 점검: 에픽이 하나 찾아지는가, `planner.command` 를 실행할 수 있는가,
-  `planner.server` 가 응답하는가, `planner.repo` 가 있는가, 워커가 `candidate_test` 를
-  `planner.repo` 에서 실행할 수 있는가. 하나라도 실패하면 시작 버튼이 비활성이고 데몬도 거절한다.
+  `planner.server` 가 응답하는가, `planner.repo` 가 있는가, 워커가 `planner.candidate_test` 를
+  `planner.repo` 에서 실행할 수 있는가. 에픽에 `candidate_test` 가 없으면 실패 문장이 고칠 에픽
+  본문 줄과 `planner --set` 명령을 적는다. 하나라도 실패하면 시작 버튼이 비활성이고 데몬도 거절한다.
 - 루트는 `issue: none` 이라 에픽을 만들지 않는다. 같은 명세 이름으로 다시 실행해도 보드에
   새 이슈가 생기지 않고 스케줄러는 같은 마일스톤 에픽을 찾는다
   (`test_a_fleet_launch_again_with_the_same_spec_name_works_the_same_epic`).

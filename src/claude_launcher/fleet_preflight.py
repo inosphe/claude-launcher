@@ -77,9 +77,20 @@ def defaults_of(doc: dict, planner: dict) -> Dict[str, str]:
     return out
 
 
+def summary_of(planner: dict) -> List[dict]:
+    """The epic's work values a pick shows read-only (claunch-dwwyx):
+    ``{key, label, value}`` per :data:`fleet.PLANNER_SHOWN` field, ``value``
+    ``""`` when the epic records none -- shown as missing, not hidden, so a
+    person sees what the launch will read before it is made."""
+    planner = planner or {}
+    return [{"key": key, "label": label, "value": str(planner.get(key) or "").strip()}
+            for key, label in fleet.PLANNER_SHOWN]
+
+
 def candidates(doc: dict, board) -> Dict[str, dict]:
     """Per declared ``choice`` input: ``{"candidates": [...], "error": ""}``.
-    Each candidate carries ``defaults`` -- the other inputs its pick fills.
+    Each candidate carries ``defaults`` -- the other inputs its pick fills --
+    and ``summary``, the epic's own values shown beside it.
     A board that cannot be read is that input's ``error``, not an exception."""
     out: Dict[str, dict] = {}
     for it in fleet.declared_inputs(doc):
@@ -93,6 +104,7 @@ def candidates(doc: dict, board) -> Dict[str, dict]:
             continue
         for c in rows:
             c["defaults"] = defaults_of(doc, c.get("planner") or {})
+            c["summary"] = summary_of(c.get("planner") or {})
         out[it["name"]] = {"candidates": rows, "error": ""}
     return out
 
@@ -109,6 +121,7 @@ def resolve_choices(doc: dict, launch: dict, board) -> Tuple[dict, List[dict], L
     read: a proposal that cannot start is refused when it is made, not first
     seen at the start button. An empty value is left to
     :func:`fleet.check_launch`, which owns "required"."""
+    launch = fleet.normalize_inputs(doc, launch)
     given = dict(launch.get("inputs") or {})
     resolved: List[dict] = []
     errors: List[str] = []
@@ -200,6 +213,7 @@ def preflight(doc: dict, launch: dict, board, *, http: Optional[HttpProbe] = Non
     A value whose placeholder has nothing to fill (no epic, so no planner)
     fails with what was missing -- a check never passes on an empty value."""
     http = http or http_probe
+    launch = fleet.normalize_inputs(doc, launch)
     inputs = {k: str(v) for k, v in (launch.get("inputs") or {}).items()}
     planner, planner_error = planner_for(doc, launch, board)
     out: List[dict] = []
@@ -226,6 +240,11 @@ def preflight(doc: dict, launch: dict, board, *, http: Optional[HttpProbe] = Non
             why = f"no value for {', '.join(missing)}"
             if any(m.startswith("planner.") for m in missing) and planner_error:
                 why += f" ({planner_error})"
+            elif c.get("help"):
+                # How to fix it on the board (claunch-dwwyx: a work value is
+                # the epic's, so the fix is an edit there, not a form field).
+                hint, _ = _render(str(c["help"]), inputs, planner)
+                why += f" — {hint.strip()}"
             row["detail"] = why
         elif kind == "which":
             row["ok"], row["detail"] = _which(value, os.path.expanduser(cwd) or base_dir)

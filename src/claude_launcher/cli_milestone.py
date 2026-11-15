@@ -84,11 +84,14 @@ def _cmd_integrate(args) -> int:
     board = _board(args)
     epic = milestone.find_epic(board, args.spec)
     planner = milestone.planner_of(board, epic["id"])
-    test = args.test or str(planner.get("candidate_test") or "")
+    # The candidate test is the epic's (claunch-dwwyx): there is no per-call
+    # override. A different command is an edit of the epic (``planner``).
+    test = str(planner.get("candidate_test") or "")
     if not test:
         raise milestone.MilestoneError(
-            "no candidate test: pass --test or record candidate_test in the "
-            "spec's planner block")
+            f"no candidate test: {epic['id']} records no candidate_test in its planner "
+            f"block; record one with 'claunch milestone planner --spec {args.spec} "
+            "--set candidate_test=<command> --by <you>' (a board comment says so)")
     out = milestone.integrate(
         board, args.spec, args.scope, worktree=args.worktree,
         branch=args.branch or str(planner.get("integration_branch") or ""),
@@ -150,6 +153,28 @@ def _cmd_confirm(args) -> int:
 
 
 @_run
+def _cmd_planner(args) -> int:
+    board = _board(args)
+    if not args.set:
+        epic = milestone.find_epic(board, args.spec)
+        planner = milestone.planner_of(board, epic["id"])
+        _emit(args, {"ok": True, "epic": epic["id"], "planner": planner},
+              "\n".join(f"{k}: {planner.get(k, '')}" for k in milestone.PLANNER_EDITABLE))
+        return 0
+    changes = {}
+    for item in args.set:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise milestone.MilestoneError(f"--set {item!r}: write key=value")
+        changes[key.strip()] = value
+    out = milestone.set_planner(board, args.spec, changes, by=args.by)
+    _emit(args, {"ok": True, **out},
+          f"{out['epic']}: " + (", ".join(f"{c['key']} changed" for c in out["changed"])
+                                or "no change"))
+    return 0
+
+
+@_run
 def _cmd_worktree(args) -> int:
     board = _board(args)
     epic = milestone.find_epic(board, args.spec)
@@ -195,8 +220,6 @@ def register(sub) -> None:
     s.add_argument("--worker-sha", required=True)
     s.add_argument("--base-sha", required=True,
                    help="the commit the worker's design started from")
-    s.add_argument("--test", default="",
-                   help="the candidate's test command (default: planner candidate_test)")
     s.add_argument("--partial", action="store_true",
                    help="the worker finished only part of the scope: hold, never close")
     s.add_argument("--limit", type=int, default=milestone.DEFAULT_FAIL_LIMIT)
@@ -230,6 +253,13 @@ def register(sub) -> None:
     s = verb("confirm", _cmd_confirm,
              "request the human check once every scope is closed")
     s.add_argument("--head", default="", help="the integration HEAD to confirm")
+    s = verb("planner", _cmd_planner,
+             "show the epic's work values, or change them with --set (a board "
+             "comment records the change); the only way to use another candidate test")
+    s.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                   help=f"one of {', '.join(milestone.PLANNER_EDITABLE)}; repeatable")
+    s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""),
+                   help="who changed it (default: this session)")
     s = verb("worktree", _cmd_worktree,
              "create (or reuse) the scheduler's worktree of the integration branch")
     s.add_argument("--dir", required=True)

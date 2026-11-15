@@ -42,11 +42,6 @@ inputs:
     help: 워커 실패와 병합 후보 실패를 합친 수가 이 값에 닿으면 범위를 미룬다(deferred). gds6 연결 불가는 세지 않는다
     default: 3
     set_by: [user]
-  candidate_test:
-    type: string
-    label: 병합 후보 시험 명령
-    help: 비우면 에픽에 기록된 planner 의 candidate_test 를 쓴다. 둘 다 없으면 integrate 가 거절한다
-    default: ""
   worktree:
     type: string
     label: 통합 브랜치 작업 디렉터리
@@ -106,7 +101,9 @@ nodes:
          · 완료 보고(범위 id, 워커 결과 SHA, 설계 기준 SHA, 일부만 끝났는지):
            `claunch milestone integrate <범위> --worktree <통합 디렉터리>
            --worker-sha <워커 SHA> --base-sha <설계 기준 SHA> --limit
-           ${data.inputs.fail_limit} [--test "${data.inputs.candidate_test}"] [--partial] --json`.
+           ${data.inputs.fail_limit} [--partial] --json`. 시험 명령은 integrate 가 에픽의
+           planner.candidate_test 에서 읽는다(claunch-dwwyx — 일감 값은 에픽에만 있다).
+           다른 명령이 필요하면 사람이 `claunch milestone planner --set` 으로 에픽을 고친다.
            SHA 는 워커가 보낸 문자열이 아니라 그 저장소에서 `git rev-parse` 로
            확인한 값이다. 설계 기준 SHA 는 워커가 보낸 base_sha(패킷의 설계 기준
            줄)다 — 통합 끝이나 워커의 작업 출발점으로 바꿔 넣지 않는다. 워커가
