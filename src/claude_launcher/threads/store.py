@@ -766,11 +766,31 @@ class ThreadStore:
 
     # -- reads -------------------------------------------------------------
 
-    def read(self, tid: str, *, after: int = 0, limit: int = PAGE, reader: str = USER) -> dict:
-        """A thread and its messages after ``after``. When ``reader`` is the
-        owning session, its read position moves to the last message."""
+    def _cursor(self, tid: str, after) -> int:
+        """``after`` as a seq cursor: an integer, or the id of a message of
+        ``tid`` (claunch-ioter). An id that is no message of this thread is
+        refused rather than read as 0 -- a cursor silently reset to the top
+        would hand the reader messages it has already seen."""
+        if isinstance(after, str) and not after.strip().lstrip("-").isdigit():
+            mid = after.strip()
+            got = self.by_mid(tid, mid) if _MID_RE.fullmatch(mid) else None
+            if got is None:
+                raise ThreadError(f"no message {mid or '(blank)'} in thread {tid}")
+            return int(got["seq"])
         try:
-            after = max(0, int(after or 0))
+            return max(0, int(after or 0))
+        except (TypeError, ValueError):
+            raise ThreadError("after is a message id (m-xxxxxxxx) or an integer cursor") from None
+
+    def read(self, tid: str, *, after=0, limit: int = PAGE, reader: str = USER) -> dict:
+        """A thread and its messages after ``after``. When ``reader`` is the
+        owning session, its read position moves to the last message.
+
+        ``after`` is a seq cursor or a message id (``m-xxxxxxxx``,
+        claunch-ioter): ids are what a reader is given, so paging from one
+        does not need the cursor it hides behind."""
+        after = self._cursor(tid, after)
+        try:
             limit = max(1, min(PAGE, int(limit or PAGE)))
         except (TypeError, ValueError):
             raise ThreadError("after and limit are integers") from None

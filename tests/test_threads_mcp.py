@@ -325,3 +325,55 @@ def test_a_reply_names_the_message_it_answers(monkeypatch):
     assert "reply_to" in tools["thread_reply"]["description"]
     body = prompt_packs.shipped("mcp-threads").body
     assert "m-xxxxxxxx" in body and "reply_to" in body
+
+
+class MessageClient(Client):
+    """A client whose reads answer with a message carrying both names, the
+    way the daemon's own responses do."""
+
+    def __init__(self):
+        super().__init__()
+        self.msg = {"seq": 7, "id": "m-1a2b3c4d", "thread": "th-1", "author": "user",
+                    "body": "hi", "at": "2026-11-15T00:00:00+00:00", "images": [], "kind": "message"}
+
+    def get(self, path):
+        self.calls.append(("GET", path))
+        return {"thread": {"id": "th-1", "last": self.msg}, "messages": [self.msg], "more": False,
+                "threads": [{"id": "th-1", "last": dict(self.msg)}], "guest_threads": []}
+
+
+def test_reads_name_messages_by_id_and_drop_the_cursor(monkeypatch):
+    """claunch-ioter: the agent's tools hand out one name per message, its id.
+    ``seq`` stays in the daemon's responses (the pane answers a gate through
+    ``/asks/{seq}/answer``), so it is dropped here rather than in the store."""
+    client = MessageClient()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    read = threads_mcp.call_tool("thread_read", {"thread_id": "th-1"})
+    assert "seq" not in read["messages"][0] and read["messages"][0]["id"] == "m-1a2b3c4d"
+    assert "seq" not in read["thread"]["last"]
+    listed = threads_mcp.call_tool("thread_list", {})
+    assert "seq" not in listed["threads"][0]["last"]
+    # The daemon's own dict is untouched: the pane still needs the cursor.
+    assert client.msg["seq"] == 7
+
+
+def test_after_takes_a_message_id(monkeypatch):
+    """``after`` accepts the id a reader holds; the daemon resolves it."""
+    client = Client()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    threads_mcp.call_tool("thread_read", {"thread_id": "th-1", "after": "m-1a2b3c4d"})
+    assert parse_qs(urlsplit(client.calls[-1][1]).query)["after"] == ["m-1a2b3c4d"]
+    threads_mcp.call_tool("thread_read", {"thread_id": "th-1", "after": 4})
+    assert parse_qs(urlsplit(client.calls[-1][1]).query)["after"] == ["4"]
+    tools = {t["name"]: t for t in threads_mcp.TOOLS}
+    after = tools["thread_read"]["inputSchema"]["properties"]["after"]
+    assert "string" in after["type"] and "m-xxxxxxxx" in after["description"]
+
+
+def test_the_pack_says_the_id_is_the_only_name():
+    """The rule the agent reads (claunch-ioter): name a message by its id."""
+    body = prompt_packs.shipped("mcp-threads").body
+    assert "seq" in body and "after=\"m-" in body
+    assert "seq" in threads_mcp.__doc__
