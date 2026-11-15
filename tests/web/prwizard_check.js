@@ -129,7 +129,7 @@ const MOBILE_MQ = { matches: false };
 
 const ctx = {};
 new Function(
-  "exports", "document", "el", "api", "$",
+  "exports", "document", "el", "api", "$", "location",
   stubs
   + slice("spawnRow") + slice("spawnCheckRow")
   + slice("spawnGroup") + slice("fillSpawnSelect") + slice("setActionPending")
@@ -137,7 +137,7 @@ new Function(
   + slice("prApplyPreview") + slice("prModalKey") + slice("prModalClose")
   + slice("openPrModal") + slice("prModalLoad") + slice("prResultView") + slice("prModalGo")
   + slice("commitRef") + slice("commitText")
-  + slice("sessHead")
+  + slice("openSession") + slice("sessHead")
   + "// The phone \u22ef on the head (claunch-0a5nk.5) is mobiledetail_browser.cjs's\n// subject; here it only has to resolve.\nfunction sessHeadMoreButton() { return el(\"button\", \"wf-btn sess-head-more\", \"\u22ef\"); }\n"
   + `
 Object.assign(exports, {
@@ -146,7 +146,7 @@ Object.assign(exports, {
   isOpen: () => prModal !== null,
   state: () => prModal,
 });`
-)(ctx, document, el, api, $);
+)(ctx, document, el, api, $, { hash: "" });
 
 let failures = 0;
 const check = (name, cond, extra) => {

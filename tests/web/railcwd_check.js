@@ -160,12 +160,13 @@ function closeDetail() {}
 const ctx = {};
 new Function(
   "exports", "document", "el", "api", "list", "meshCache", "sessionGroupByMesh",
+  "location",
   stubs + capLine[0] + "\n"
   + slice("byLineage") + slice("sessionMeshGroup") + slice("sessMeshes") + slice("railMeshTags") + slice("sessHandles") + slice("handleTag")
   + slice("shortenPath") + slice("cwdSplit") + slice("cwdShort")
   + slice("cwdLine") + slice("railCwdLine")
   + slice("profileHarnessLabel") + slice("railMetaText") + slice("refreshSessions")
-  + slice("sessHead")
+  + slice("openSession") + slice("sessHead")
   + "// The phone \u22ef on the head (claunch-0a5nk.5) is mobiledetail_browser.cjs's\n// subject; here it only has to resolve.\nfunction sessHeadMoreButton() { return el(\"button\", \"wf-btn sess-head-more\", \"\u22ef\"); }\n"
   + `
 Object.assign(exports, {
@@ -175,7 +176,7 @@ Object.assign(exports, {
   line: railCwdLine,
   head: sessHead,
   arrange: (o) => { termUp = !!o.termUp; narrow = !!o.narrow; currentName = o.cur || null; },
-});`)(ctx, document, el, api, list, [], true);
+});`)(ctx, document, el, api, list, [], true, { hash: "" });
 
 let failures = 0;
 function check(what, got, want) {

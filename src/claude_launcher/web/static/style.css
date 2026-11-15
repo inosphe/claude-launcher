@@ -4612,6 +4612,66 @@ body.split-float #term-wf {
 .float-win .split-frame-grip:hover {
   background: linear-gradient(135deg, transparent 50%, #58a6ff 50%);
 }
+/* The multi-session canvas (canvas-page.js, contract
+   `claunch-canvas-view-mode-e6w1s`): a page of its own with a bar above and a
+   board below. A tile is an absolutely placed box anchored to the board's
+   right and bottom edges — the same anchoring the floating windows use, so the
+   clamp that keeps a remembered box inside its canvas fits both — and each tile
+   holds a SplitFrame, which is where its head, its A−/A+, its ⤢, its × and its
+   grip come from. */
+#canvas-view { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.canvas-head {
+  flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 14px; border-bottom: 1px solid #21262d; background: #11151b;
+}
+.canvas-head .canvas-project { color: #e6edf3; font-size: 13px; font-weight: 600; }
+.canvas-lbl { color: #7d8590; font-size: 11px; }
+.canvas-sep { width: 1px; height: 16px; background: #30363d; }
+.canvas-btn {
+  background: #161b22; color: #c9d1d9; border: 1px solid #30363d;
+  border-radius: 5px; font: inherit; font-size: 12px; line-height: 1;
+  padding: 4px 8px; cursor: pointer;
+}
+.canvas-btn:hover { color: #e6edf3; border-color: #58a6ff; }
+.canvas-budget {
+  width: 58px; background: #0d1117; color: #e6edf3;
+  border: 1px solid #30363d; border-radius: 5px;
+  padding: 3px 6px; font: inherit; font-size: 12px;
+}
+.canvas-count { color: #7d8590; font-size: 11px; margin-left: auto; }
+.canvas-board { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+.canvas-tile {
+  position: absolute; pointer-events: auto; overflow: hidden;
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  background: #0d1117; border: 1px solid #30363d; border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
+}
+.canvas-tile.focused { border-color: #58a6ff; box-shadow: 0 14px 40px rgba(88, 166, 255, .25); }
+.canvas-tile-host { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
+.canvas-tile .split-frame-head { cursor: grab; background: #11151b; }
+.canvas-tile.moving .split-frame-head { cursor: grabbing; }
+.canvas-tile .split-frame-head,
+.canvas-tile .split-frame-head * { user-select: none; }
+.canvas-tile .split-frame-grip {
+  display: block; position: absolute; right: 0; bottom: 0;
+  width: 16px; height: 16px; touch-action: none; cursor: nwse-resize;
+  border-bottom-right-radius: 8px;
+  background: linear-gradient(135deg, transparent 50%, #4d5566 50%);
+}
+.canvas-tile .split-frame-grip:hover {
+  background: linear-gradient(135deg, transparent 50%, #58a6ff 50%);
+}
+.canvas-tile-screen { font-size: 13px; padding: 2px 6px; }
+/* The state word a tile shows in this stage (contract 4절: content is the
+   status until stage 3b brings the daemon's screen read). */
+.canvas-tile-state { color: #7d8590; font-size: 12px; padding: 10px 2px; }
+.canvas-tile-state[data-state="running"] { color: #3fb950; }
+.canvas-tile-state[data-state="hold"] { color: #d29922; }
+.canvas-tile-state[data-state="exited"],
+.canvas-tile-state[data-state="missing"],
+.canvas-tile-state[data-state="archived"] { color: #8b949e; }
+/* A tile that gave up its budget slot: it keeps its frame and says so. */
+.canvas-tile.win-suspended { border-color: #3d444d; box-shadow: 0 6px 18px rgba(0, 0, 0, .4); }
 /* A suspended window (claunch-arhf5.3): it keeps the frame it last drew and
    stops drawing, so the badge says that the picture behind it is old and that
    the press under it is the way back. The badge covers the window's body —

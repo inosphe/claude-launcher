@@ -76,6 +76,10 @@ const from = src.indexOf("let threadsRailCache =");
 const to = src.indexOf("async function refreshCflow2Rail(");
 assert.ok(from > 0 && to > from, "slice markers found");
 vm.runInContext(src.slice(from, to), ctx);
+// The pill opens the session through the one entry point (contract 2.5),
+// which sits outside the range above.
+vm.runInContext(src.slice(src.indexOf("function openSession("),
+                          src.indexOf("function bindSessionLinkClicks(")), ctx);
 const talkLine = li => li.children.find(c => c.className === "rail-talk") || null;
 const run = (code) => vm.runInContext(code, ctx);
 (async () => {

@@ -2991,7 +2991,8 @@ function closeSessionTab(name) {
   // Closing a tab only changes navigation; the session process keeps running.
   if (currentPage === "terminal" && currentName === name) {
     const next = sessionTabHistory.latest();
-    go(next ? "#/s/" + encodeURIComponent(next) : "#/");
+    if (next) openSession(next);
+    else go("#/");
   }
 }
 
@@ -4159,7 +4160,7 @@ function sessionGridCell(layout, row, r, c, records, present, searching) {
         .forEach((el) => el.classList.remove("active"));
       cell.classList.add("active");
       drawSessionGridLineage(name);
-      location.hash = "#/s/" + encodeURIComponent(name);
+      openSession(name);
     });
     cell.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape" && sessionGridPicked) {
@@ -5490,7 +5491,7 @@ const RAIL_CARD_KEYS = [
     what: "open the session",
     when: "any card",
     act: (name) => {
-      location.hash = "#/s/" + encodeURIComponent(name);
+      openSession(name);
       return true;
     },
   },
@@ -6371,6 +6372,11 @@ async function refreshSessions(options) {
     // window: every other caller of syncRenderBudget is a window or a press
     // (claunch-arhf5.3 review).
     if (typeof syncRenderBudget === "function") syncRenderBudget();
+    // The canvas draws its tiles' states from this very list, so it is
+    // repainted by the poll that refreshes it rather than by a request of its
+    // own (canvas-page.js `refresh`). Guarded: the page is not on every
+    // reduced harness that slices this function.
+    if (globalThis.CanvasPage) globalThis.CanvasPage.refresh();
     // Reduced embedded consumers execute this poll in isolation.  Keep that
     // contract while the full page reconciles the kill controls here.
     if (typeof reconcileKillUiState === "function") reconcileKillUiState(sessionsCache);
@@ -7373,7 +7379,7 @@ async function refreshSessions(options) {
               railSeen, ...(railLife ? [railLife] : []), actions);
     if (typeof decorateRailDetails === "function") decorateRailDetails(li, s.name);
     li.addEventListener("click", () => {
-      location.hash = "#/s/" + encodeURIComponent(s.name);
+      openSession(s.name);
     });
     li.addEventListener("keydown", (ev) => railCardKey(ev, s.name));
     // The key chip, first among the buttons: it is the only one whose label
@@ -8447,7 +8453,7 @@ function openTalkFromRail(name, pane) {
   try {
     showPaneChoice(name, pane);
   } catch { /* storage off: the session still opens */ }
-  location.hash = "#/s/" + encodeURIComponent(name);
+  openSession(name);
 }
 
 function decorateTalkRow(li, name) {
@@ -14176,7 +14182,7 @@ function cflowCard(r) {
       : "this run's session is not running — open it to resume";
     sess.addEventListener("click", (e) => {
       e.stopPropagation();
-      location.hash = "#/s/" + encodeURIComponent(owner || r.scope);
+      openSession(owner || r.scope);
     });
     li.appendChild(sess);
   }
@@ -20435,7 +20441,7 @@ $("new-session").addEventListener("submit", async (e) => {
     // The leader's own children list is on screen behind the box when the
     // spawn was started from there.
     if (parent && sessName === parent.name) refreshSessKids();
-    location.hash = "#/s/" + encodeURIComponent(made.name);
+    openSession(made.name);
   } catch (e) {
     err.textContent = `Could not reach the daemon: ${e.message || e}`;
     err.classList.remove("hidden");
@@ -21688,7 +21694,7 @@ async function quickForkSession(name, task, options, view = {}) {
   // Straight to the copy: a quick-fork is made to be worked in, and the
   // origin's terminal is where the reader already was.
   const child = (info.session || {}).name;
-  if (child) location.hash = "#/s/" + encodeURIComponent(child);
+  if (child) openSession(child);
   return info;
 }
 
@@ -30377,7 +30383,7 @@ if ($("m-more")) {
 
 $("mobile-bottom").addEventListener("click", () => {
   if (!currentName) return;
-  location.hash = "#/s/" + encodeURIComponent(currentName);
+  openSession(currentName);
 });
 
 /* The layout viewport doesn't shrink when the on-screen keyboard opens, so
@@ -30547,6 +30553,9 @@ const VIEWS = {
   sims: "sims-view",
   spec: "spec-view",
   fleet: "fleet-view",
+  // The multi-session canvas (canvas-page.js): a view mode of its own over
+  // one project's sessions, addressed as #/canvas?project=<name>.
+  canvas: "canvas-view",
   wf: "wf-view",
   // The session's conversation — the fourth reading of it, beside the
   // terminal (what it is doing), the run page (where it has got to) and the
@@ -32554,6 +32563,13 @@ function parseHash(h) {
   }
   // Recorded pull requests, grouped by project on a date timeline (#/pr).
   if (parts[0] === "pr") return { page: "pr" };
+  // The multi-session canvas (canvas-page.js) — a view mode beside the
+  // session screen, not a reading of one session. The project it shows rides
+  // in the query like `detail`, because a project name is not what a path
+  // segment is split on; no project means every unarchived session.
+  if (parts[0] === "canvas") {
+    return { page: "canvas", project: hashQuery(h).get("project") || "" };
+  }
   return { page: "home" };   // an unknown link is a wrong turn, not an error
 }
 
@@ -32643,6 +32659,9 @@ function route() {
   if (r.page !== "sims") globalThis.SimPage?.stop();
   if (r.page !== "spec") globalThis.SpecPage?.stop();
   if (r.page !== "fleet") globalThis.FleetPage?.stop();
+  // The canvas is a surface: leaving it hands the pool back, so no tile keeps
+  // spending a slot for a page nobody is looking at (contract 2.1).
+  if (r.page !== "canvas") globalThis.CanvasPage?.stop();
   if (r.page !== "log") closeTranscript();
   // Guarded like syncRouteProject: reduced harnesses slice route() alone.
   if (r.page !== "shadow" && typeof closeShadow === "function") closeShadow();
@@ -32742,6 +32761,7 @@ function route() {
     case "sims": showView("sims"); globalThis.SimPage.open(r.id, r.section); break;
     case "spec": showView("spec"); globalThis.SpecPage.open(); break;
     case "fleet": showView("fleet"); globalThis.FleetPage.open(r.tab); break;
+    case "canvas": showView("canvas"); globalThis.CanvasPage.open(r.project); break;
     default: openHome();
   }
   // The rail is the address's `?detail=`, and nothing else opens or closes
@@ -32758,6 +32778,8 @@ function route() {
    records that the pass happened (see `routedWhileBooting`), so this listener
    adds nothing of its own — it exists to hear the event. */
 window.addEventListener("hashchange", () => route());
+// The one place a session link's own `href` is caught (see the function).
+bindSessionLinkClicks();
 
 /* Navigate, even when the URL already says where we are: assigning the hash
    the browser already has is discarded as a no-op, and the callers here mean
@@ -32765,6 +32787,54 @@ window.addEventListener("hashchange", () => route());
 function go(hash) {
   if ((location.hash || "#/") === hash) route();
   else location.hash = hash;
+}
+
+/* Opening a session, from anywhere (contract `claunch-canvas-view-mode-e6w1s`
+   2.5). Every action that names a session to go to arrives here — the 21
+   places that used to assign `#/s/<name>` themselves, and the one delegated
+   listener below that catches the 22 places which only write an `href`.
+
+   The canvas is a surface of its own, so there a session does not replace the
+   page: it becomes a tile on it (`CanvasPage.openTile`), which is what the
+   user asked for — the canvas exists to hold several sessions at once. Two
+   paths deliberately do not come through here: a tile head's ⧉ (`opts.screen`
+   is that button's own way out), and the address bar, an external link or
+   Back/Forward, which the router answers as it always has. */
+function openSession(name, opts) {
+  if (!name) return;
+  const o = opts || {};
+  const canvas = globalThis.CanvasPage;
+  if (!o.screen && canvas && typeof canvas.covers === "function" && canvas.covers()) {
+    canvas.openTile(name, o);
+    return;
+  }
+  location.hash = "#/s/" + encodeURIComponent(name);
+}
+
+/* The links only write an `href` (contract 2.5: 22 of them), so one listener
+   on the document is what turns them into the same act as the 21 calls to
+   openSession above, rather than 22 more edits that each have to remember the
+   canvas. It is a no-op outside the canvas: there the browser's own hash
+   navigation is already the right answer, and a page that is not the canvas
+   must not have its clicks intercepted at all. */
+function bindSessionLinkClicks() {
+  document.addEventListener("click", (ev) => {
+    if (ev.defaultPrevented || ev.button !== 0) return;
+    // A modified or new-tab click is the reader asking the browser for a tab
+    // of its own: let it through.
+    if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    const canvas = globalThis.CanvasPage;
+    if (!canvas || typeof canvas.covers !== "function" || !canvas.covers()) return;
+    const anchor = ev.target && ev.target.closest
+      ? ev.target.closest('a[href^="#/s/"]') : null;
+    if (!anchor || anchor.target === "_blank") return;
+    const raw = (anchor.getAttribute("href") || "").slice("#/s/".length);
+    if (!raw) return;
+    ev.preventDefault();
+    let name = raw;
+    try { name = decodeURIComponent(raw); } catch { /* keep the raw spelling */ }
+    openSession(name, {});
+  });
 }
 
 /* The mesh a "#/new/<mesh>" link asked the create form to arrive with, held
@@ -41096,7 +41166,8 @@ function renderStats() {
   const back = el("button", "wf-btn clear", "Back");
   back.addEventListener("click", () => {
     const target = statsCompare ? (statsCompare[0] || "") : statsSession;
-    location.hash = target ? `#/s/${encodeURIComponent(target)}` : "#";
+    if (target) openSession(target);
+    else location.hash = "#";
   });
   head.appendChild(back);
   view.appendChild(head);
@@ -56665,7 +56736,7 @@ function sessHead(s) {
   // On a desktop the router keeps the rail up beside it (the rail follows
   // the terminal); on a phone the terminal takes the page slot back.
   const open = el("button", "wf-btn", "Open terminal");
-  open.addEventListener("click", () => go("#/s/" + encodeURIComponent(s.name)));
+  open.addEventListener("click", () => openSession(s.name));
   head.appendChild(open);
   head.appendChild(sessHeadMoreButton(head, extra, s.name));
   head.appendChild(float);
@@ -66765,7 +66836,7 @@ function renderMeshOwed(info, report) {
       // The real diagnostic move is to go look at the session.
       const open = el("span", "mesh-session linkish", "open terminal");
       open.addEventListener("click", () => {
-        location.hash = "#/s/" + encodeURIComponent(r.session);
+        openSession(r.session);
       });
       head.appendChild(open);
     } else {
@@ -67662,7 +67733,7 @@ function flowWaitingRow(member, f) {
   const who = el("span", "mesh-handle linkish", member.handle);
   who.title = "attach this session's terminal";
   who.addEventListener("click", () => {
-    location.hash = "#/s/" + encodeURIComponent(f.session || member.session);
+    openSession(f.session || member.session);
   });
   row.append(who, el("span", "mesh-role", memberRoleLabel(member)));
   row.appendChild(el("span", "flow-waiting-what",
@@ -68531,7 +68602,7 @@ function traceHead(data) {
   }
   const term = el("button", "wf-btn option", "terminal");
   term.title = "watch this session work";
-  term.addEventListener("click", () => go("#/s/" + encodeURIComponent(traceSession)));
+  term.addEventListener("click", () => openSession(traceSession));
   head.appendChild(term);
   if (seat) {
     const room = el("a", "wf-btn option", "mesh view");
@@ -69353,7 +69424,7 @@ function notify(title, sub, opts) {
     }
     noticeMarkRead([rec.id], true);   // a click is a read; × is not
     if (o.open) o.open();
-    else if (o.session) location.hash = "#/s/" + encodeURIComponent(o.session);
+    else if (o.session) openSession(o.session);
   });
   noticeCardAdd(host, node, rec.at);
   const timer = o.sticky
@@ -69430,7 +69501,7 @@ function gateSessionLink(name, onOpen) {
   node.addEventListener("click", (ev) => {
     ev.stopPropagation();
     if (onOpen) onOpen();
-    location.hash = "#/s/" + encodeURIComponent(name);
+    openSession(name);
   });
   return node;
 }
@@ -72592,7 +72663,7 @@ function qaNoticeOpen(session, qid) {
       });
     } catch { /* storage off: the session still opens */ }
   }
-  location.hash = "#/s/" + encodeURIComponent(session);
+  openSession(session);
 }
 
 function qaNoticeCard(session, q) {
@@ -72725,7 +72796,7 @@ let wrapupNoticed = null;
 
 function wrapupNoticeOpen(session) {
   try { showPaneChoice(session, "wrapup"); } catch { /* storage off */ }
-  location.hash = "#/s/" + encodeURIComponent(session);
+  openSession(session);
 }
 
 function wrapupNoticeSync(rows) {
@@ -72786,7 +72857,7 @@ function threadNoticeOpen(session, tid) {
       });
     } catch { /* storage off: the session still opens */ }
   }
-  location.hash = "#/s/" + encodeURIComponent(session);
+  openSession(session);
 }
 
 /* The threads pane's fork mode (claunch-uaxp8) ends in a session the pane has
@@ -74638,7 +74709,7 @@ async function runGatePost(rec, press, btn) {
 }
 
 function runGateOpen(rec) {
-  location.hash = "#/s/" + encodeURIComponent(rec.session);
+    openSession(rec.session);
 }
 
 /* A plan wait's card opens the session with its plan pane up: the decisions
@@ -75087,7 +75158,7 @@ function nudgeWhat(rec) {
 }
 
 function nudgeOpen(rec) {
-  location.hash = "#/s/" + encodeURIComponent(rec.session);
+    openSession(rec.session);
 }
 
 /* Open means "I am going in there": the card goes the way Hide puts it away,

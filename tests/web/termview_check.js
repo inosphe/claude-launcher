@@ -177,6 +177,28 @@ check("...keeping the session screen's own four where they were",
         w.o.owner === true);
 }
 {
+  // The third case of the `same` calculation (claunch-nz1a1): a daemon
+  // restart relaunches a session under the SAME pid — a retired record keeps
+  // the pid it last had — so the boot id is the only thing that says the
+  // child behind this socket was replaced. Without this check, deleting the
+  // boot comparison from `same` stayed green.
+  const w = build({ pid: 4242, boot: "b1" });
+  frame(w.view, { type: "init", cols: 80, rows: 24, pid: 4242, boot_id: "b2",
+                  status: "idle" });
+  check("the same pid under a new boot is a different program",
+        w.calls.linkLog[0].same === false, w.calls.linkLog[0]);
+  check("...so what was typed for the old child is not flushed as its own",
+        w.calls.flush.length === 1 && w.calls.flush[0] === false, w.calls.flush);
+}
+{
+  // A daemon from before boot ids sends none: what it does not say cannot
+  // make this a different program.
+  const w = build({ pid: 4242, boot: "b1" });
+  frame(w.view, { type: "init", cols: 80, rows: 24, pid: 4242, status: "idle" });
+  check("a daemon that sends no boot id is taken at its pid",
+        w.calls.linkLog[0].same === true, w.calls.linkLog[0]);
+}
+{
   const w = build({ pid: null, boot: null });
   frame(w.view, { type: "init", cols: 80, rows: 24, pid: 99, boot_id: "b2",
                   owner: false, status: "exited", exited: true, exit_code: 3 });

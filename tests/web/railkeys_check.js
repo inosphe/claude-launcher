@@ -224,7 +224,7 @@ new Function(
   + slice("answerFellToUs") + slice("answerBranchOptions")
   + slice("scopeSession") + slice("sessCflowRun")
   + keysBlock() + slice("killSession") + slice("pauseSession")
-  + slice("archiveSession") + slice("refreshSessions")
+  + slice("openSession") + slice("archiveSession") + slice("refreshSessions")
   + `
 Object.assign(exports, {
   refresh: refreshSessions,
