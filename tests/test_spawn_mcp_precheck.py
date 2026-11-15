@@ -139,15 +139,27 @@ def test_the_check_carries_the_secondary_meshes_and_the_parent(monkeypatch):
     assert check["parent"] == "boss"
 
 
-def test_a_root_ask_is_checked_without_the_child_body_keys(monkeypatch):
-    """A ``root`` ask is a TOP-LEVEL create, and its body is built from
-    ``ROOT_SPEC_KEYS``, which carries no ``meshes`` — so checking it with one
-    would grade a key the create then ignores."""
+def test_a_root_ask_refuses_the_secondary_meshes_it_cannot_carry(monkeypatch):
+    """``root`` + ``meshes`` used to be a silent drop: the check body popped
+    the list, and an approved root built its spec from ``ROOT_SPEC_KEYS``,
+    which carries no ``meshes`` — so a two-team request became a one-team
+    session with nothing said. The tool refuses it now, before any POST."""
     client = _FakeClient()
-    _tool(monkeypatch, client)({"task": "go", "root": True, "meshes": ["second"]})
+    with pytest.raises(mesh_mcp.MeshMcpError) as excinfo:
+        _tool(monkeypatch, client)({"task": "go", "root": True, "meshes": ["second"]})
+    assert "meshes" in str(excinfo.value) and "root" in str(excinfo.value)
+    assert client.calls == [], "nothing is checked or created"
+
+
+def test_a_root_ask_without_meshes_is_still_checked_as_a_top_level_create(monkeypatch):
+    """The refusal must not close the plain root path: a root ask with no
+    secondary teams is checked with no parent and no child-only keys."""
+    client = _FakeClient()
+    _tool(monkeypatch, client)({"task": "go", "root": True})
     check = next(b for p, b in client.calls if p == "/api/sessions/check")
-    assert "meshes" not in check
     assert "parent" not in check
+    assert "meshes" not in check
+    assert check["task"] == "go"
 
 
 def test_the_two_step_switches_never_reach_the_create_body(monkeypatch):

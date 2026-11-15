@@ -357,7 +357,10 @@ TOOLS = [
                         "is created as your child. A root ask runs on YOUR "
                         "profile (its harness and model): it does not carry "
                         "'harness', 'model', 'effort' or 'args', and its "
-                        "worktree is always a fresh one, not a name you pick"
+                        "worktree is always a fresh one, not a name you pick. "
+                        "It cannot carry 'meshes' either — a root session "
+                        "joins one mesh — and asking for both is refused "
+                        "rather than silently dropping the list"
                     ),
                 },
                 "reason": {
@@ -697,7 +700,10 @@ TOOLS = [
                         "the answer carries a 'warnings' entry naming the "
                         "mesh that did not land. Naming 'meshes' without "
                         "'mesh' is refused: there would be no main team to "
-                        "take the handle from"
+                        "take the handle from. It cannot travel with 'root', "
+                        "which is refused: a top-level session's spec carries "
+                        "no secondary teams, so an approved root ask would "
+                        "drop the list"
                     ),
                 },
                 "validate": {
@@ -1884,15 +1890,28 @@ def _spawn(args: dict) -> dict:
         if args.get(offered):
             payload[key] = value
     child = f"/api/sessions/{_session()}/children"
+    # A `root` ask cannot carry `meshes`, and saying so is the tool's job
+    # (claunch-lrdva review). The daemon builds a root session's spec from
+    # ROOT_SPEC_KEYS, which has no `meshes`: an approved root ask would drop
+    # the list without a word, and the person who picked "root" on the card
+    # would get a one-team session out of a two-team request. Refusing here is
+    # the alternative to a silent no-op -- the same class of defect
+    # `tests/test_mesh.py::test_every_offered_spawn_field_is_forwarded` exists
+    # to catch, caught one layer earlier where the caller can still act.
+    if args.get("root") and args.get("meshes"):
+        raise MeshMcpError(
+            "'meshes' cannot travel with 'root': a root ask is a top-level "
+            "session, and its spec carries no secondary teams — an approved "
+            "root would drop the list and create a session in one mesh only. "
+            "Ask for a child (drop 'root') or leave 'meshes' out and join the "
+            "others after the session starts."
+        )
     # The check route answers a create's own body. A `root` ask is a TOP-LEVEL
     # create (it runs on the asker's profile, in a fresh worktree), so it is
     # checked as one: no parent, and none of the fields only a child body
-    # carries -- `meshes` is a child-body key here because a root ask's spec is
-    # built from ROOT_SPEC_KEYS, which does not carry it.
+    # carries.
     ask = dict(payload)
-    if args.get("root"):
-        ask.pop("meshes", None)
-    else:
+    if not args.get("root"):
         ask["parent"] = _session()
     if args.get("validate"):
         # Step 1: the same body the create would carry, checked and answered,

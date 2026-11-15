@@ -838,6 +838,7 @@ BROWSER_CHECKS = [
         "faultfirst_browser.cjs",
         "sessiontooltip_browser.cjs",
         "skipconfirm_browser.cjs",
+        "meshpayload_browser.cjs",
         "timelinecursor_browser.cjs",
         "bootroute_browser.cjs",
 ]
