@@ -136,6 +136,9 @@ function build() {
     // process open (claunch-j6lg0).
     "BroadcastChannel", "sessionsCache",
     code +
+    // A notification card's session is opened through openSession
+    // (contract 2.5), which the notices section calls.
+    "\n" + slice("function openSession(", "function bindSessionLinkClicks(") +
     // The page modelled here already had each kind's first answer, so a
     // request a read lists arrives after it and puts up its card
     // (claunch-0a5nk.1.1: the first answer's requests are kept quiet).

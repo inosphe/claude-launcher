@@ -218,7 +218,7 @@ new Function(
    // The two head buttons' words depend on the session's state, and the head
    // writes them in place now rather than being rebuilt (claunch-arhf5.1.2).
    slice("sameSetupTitle"), slice("spawnTitle"),
-   slice("sessHead"), "// The phone \u22ef on the head (claunch-0a5nk.5) is mobiledetail_browser.cjs's\n// subject; here it only has to resolve.\nfunction sessHeadMoreButton() { return el(\"button\", \"wf-btn sess-head-more\", \"\u22ef\"); }\n"].join("\n") +
+   slice("openSession"), slice("sessHead"), "// The phone \u22ef on the head (claunch-0a5nk.5) is mobiledetail_browser.cjs's\n// subject; here it only has to resolve.\nfunction sessHeadMoreButton() { return el(\"button\", \"wf-btn sess-head-more\", \"\u22ef\"); }\n"].join("\n") +
   `
 Object.assign(exports, {
   parseHash, syncDetailPanel, openDetail, closeDetail, dropDetail, showView,

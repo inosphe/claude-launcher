@@ -261,6 +261,7 @@ function build(opts) {
     // they sit with the rail cache, outside the notices slice below.
     "\n" + slice("/* A gate's `opened_at` (epoch seconds, the daemon's clock) as the history",
                   "/* The two polls each hand the channel the whole set") +
+    "\n" + slice("function openSession(", "function bindSessionLinkClicks(") +
     "\n" + slice("/* notices — the page's own voice",
           "pollTimer = setInterval(pollTick, DASHBOARD_POLL_MS);") +
     // commitRef / commitText (claunch-tb145): the gate's tips line uses them.

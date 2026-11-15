@@ -1,0 +1,447 @@
+/* The multi-session canvas (claunch-canvas-implement-lntx1, contract
+   `claunch-canvas-view-mode-e6w1s` 4절 1단계): a page of its own at
+   `#/canvas?project=<name>`, over one project's sessions.
+
+   What has to hold:
+     route      -- the address parses to the page with its project, route()
+                   opens and leaves it, and the rail has the way in.
+     opening    -- openSession is the one entry point: on the canvas a session
+                   becomes a tile, everywhere else it is still the #/s/ route,
+                   and the tile head's ⧉ is the way back to the screen. The
+                   links that only write an href reach the same place through
+                   one delegated listener.
+     tiles      -- a tile is a pool member with a SplitFrame in it: press
+                   raises it and makes it the focused one, ⤢ fills the board,
+                   × takes it away, and the state word is the rail's.
+     budget     -- the preset's N decides how many tiles hold a slot, and the
+                   one that loses it says so and gets it back on a press.
+     presets    -- two presets keep their own members and boxes, one save does
+                   not touch the other, the selection is per tab while the
+                   last used one is the default for a new one, and a reload
+                   restores boxes and focus.
+     surface    -- leaving the page hands the pool back; nothing keeps working
+                   for a surface nobody is looking at.
+     wiring     -- the markup carries the view, the nav entry and the module,
+                   the stylesheet carries the page, and the module is
+                   registered in test_web_topology's CHECKS. */
+const assert = require("assert/strict");
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const STATIC = path.join(__dirname, "../../src/claude_launcher/web/static");
+const read = (f) => fs.readFileSync(path.join(STATIC, f), "utf8").replace(/\r\n/g, "\n");
+const app = read("app.js");
+const canvasSrc = read("canvas-page.js");
+const poolSrc = read("float-pool.js");
+const frameSrc = read("split-frame.js");
+const css = read("style.css");
+const html = read("index.html");
+const topology = fs.readFileSync(path.join(__dirname, "..", "test_web_topology.py"), "utf8");
+
+let failures = 0;
+function check(name, cond, extra) {
+  if (cond) return;
+  failures += 1;
+  console.log(`FAIL ${name}${extra === undefined ? "" : ` — ${JSON.stringify(extra)}`}`);
+}
+
+function sliceFn(name, src = app) {
+  const start = src.indexOf(`function ${name}(`);
+  if (start < 0) throw new Error("missing " + name);
+  let depth = 0;
+  for (let i = src.indexOf("{", start); i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}" && !--depth) return src.slice(start, i + 1);
+  }
+  throw new Error("unbalanced " + name);
+}
+
+/* ---- stub DOM ---------------------------------------------------------- */
+const BOARD_BOX = { width: 1000, height: 700, top: 0, left: 0, right: 1000, bottom: 700 };
+
+function node(tag) {
+  const n = {
+    tag, kids: [], text: "", classes: new Set(), handlers: {}, attrs: {},
+    dataset: {}, parentNode: null, hidden: false, value: "", title: "",
+    style: { zIndex: "", width: "", height: "", right: "", bottom: "" },
+    getBoundingClientRect: () => BOARD_BOX,
+    setAttribute(k, v) { n.attrs[k] = String(v); },
+    getAttribute(k) { return k in n.attrs ? n.attrs[k] : null; },
+    removeAttribute(k) { delete n.attrs[k]; },
+    appendChild(c) { c.parentNode = n; n.kids.push(c); return c; },
+    append(...cs) { for (const c of cs) n.appendChild(c); },
+    replaceChildren(...cs) { n.kids = []; for (const c of cs) n.appendChild(c); },
+    removeChild(c) { n.kids = n.kids.filter((k) => k !== c); c.parentNode = null; return c; },
+    addEventListener(k, fn) { (n.handlers[k] ||= []).push(fn); },
+    removeEventListener(k, fn) {
+      n.handlers[k] = (n.handlers[k] || []).filter((f) => f !== fn);
+    },
+    fire(k, ev) { (n.handlers[k] || []).forEach((fn) => fn(ev || {})); },
+    querySelector(sel) { return findAll(n, sel)[0] || null; },
+    querySelectorAll(sel) { return findAll(n, sel); },
+    closest(sel) { return matches(n, sel) ? n : null; },
+  };
+  n.classList = {
+    add: (...c) => c.forEach((x) => n.classes.add(x)),
+    remove: (...c) => c.forEach((x) => n.classes.delete(x)),
+    toggle: (c, on) => (on ? n.classes.add(c) : n.classes.delete(c)),
+    contains: (c) => n.classes.has(c),
+  };
+  Object.defineProperty(n, "children", { get: () => n.kids });
+  Object.defineProperty(n, "className", {
+    get: () => [...n.classes].join(" "),
+    set: (v) => { n.classes = new Set(String(v).split(/\s+/).filter(Boolean)); },
+  });
+  Object.defineProperty(n, "textContent", {
+    get: () => n.text,
+    set: (v) => { n.text = String(v); n.kids = []; },
+  });
+  Object.defineProperty(n, "innerHTML", {
+    get: () => n.text, set: (v) => { n.text = String(v); n.kids = []; },
+  });
+  return n;
+}
+
+function matches(n, sel) {
+  if (!sel) return false;
+  if (sel.startsWith(".")) return n.classes.has(sel.slice(1));
+  if (sel.startsWith("a[href^=")) {
+    return n.tag === "a" && String(n.attrs.href || "").startsWith(
+      sel.slice('a[href^="'.length, -2));
+  }
+  return n.tag === sel || n.classes.has(sel);
+}
+
+function findAll(root, sel) {
+  const out = [];
+  const walk = (n) => {
+    for (const k of n.kids || []) { if (matches(k, sel)) out.push(k); walk(k); }
+  };
+  walk(root);
+  return out;
+}
+
+/* ---- a sandbox --------------------------------------------------------- */
+function build(o = {}) {
+  const store = o.store || new Map();
+  const session = o.session || new Map();
+  const storage = (map) => ({
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+  });
+  const nodes = {};
+  for (const id of ["canvas-view"]) nodes[id] = node("div");
+  const clicks = [];
+  const loc = { hash: o.hash || "" };
+  const doc = {
+    hidden: !!o.hidden,
+    createElement: (tag) => node(tag),
+    getElementById: (id) => nodes[id] || null,
+    addEventListener: (k, fn) => {
+      if (k === "click") clicks.push(fn);
+    },
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    location: loc,
+    localStorage: storage(store),
+    sessionStorage: storage(session),
+    console,
+    Math, Date, JSON, Number, String, Array, Object, Set, Map, Boolean,
+    setTimeout: (fn) => { fn(); return 0; },
+    clearTimeout: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    sessionsCache: o.sessions || [
+      { name: "s1", status: "running", project: "claunch" },
+      { name: "s2", status: "running", project: "claunch" },
+      { name: "s3", status: "exited", exit_code: 3, project: "claunch" },
+      { name: "s9", status: "running", project: "other" },
+    ],
+    railMetaText: (s) => (s && s.status === "exited" ? `exit ${s.exit_code}` : ""),
+    BASE: "/",
+  });
+  vm.runInContext(poolSrc, ctx);
+  vm.runInContext(frameSrc, ctx);
+  vm.runInContext(canvasSrc, ctx);
+  // The one entry point the whole page now goes through, plus its listener.
+  vm.runInContext(sliceFn("openSession") + "\n" + sliceFn("bindSessionLinkClicks"), ctx);
+  vm.runInContext("bindSessionLinkClicks();", ctx);
+  return { ctx, page: ctx.CanvasPage, nodes, store, session, loc, clicks };
+}
+
+/* ---- route ------------------------------------------------------------- */
+{
+  const parseHash = sliceFn("parseHash");
+  const ctx = vm.createContext({
+    URLSearchParams,
+    location: { hash: "" },
+  });
+  vm.runInContext(
+    `function hashQuery(h) {
+       const s = h || "";
+       const q = s.indexOf("?");
+       return new URLSearchParams(q < 0 ? "" : s.slice(q + 1));
+     }` + parseHash, ctx);
+  const withProject = ctx.parseHash("#/canvas?project=claunch");
+  check("the address names the page and its project",
+        withProject.page === "canvas" && withProject.project === "claunch", withProject);
+  const bare = ctx.parseHash("#/canvas");
+  check("a canvas with no project shows every session",
+        bare.page === "canvas" && bare.project === "", bare);
+}
+
+check("route() opens the canvas with the address's project",
+      /case "canvas": showView\("canvas"\); globalThis\.CanvasPage\.open\(r\.project\); break;/
+        .test(app), true);
+check("route() hands the surface back when the page is left",
+      /if \(r\.page !== "canvas"\) globalThis\.CanvasPage\?\.stop\(\);/.test(app), true);
+check("the canvas is a page the router knows",
+      /canvas: "canvas-view",/.test(app), true);
+check("the dashboard's poll repaints the canvas it already feeds",
+      /if \(globalThis\.CanvasPage\) globalThis\.CanvasPage\.refresh\(\);/.test(app), true);
+
+/* ---- opening a session -------------------------------------------------- */
+{
+  const { ctx, page, loc } = build();
+  page.open("claunch");
+  check("the page reports its project", page.project === "claunch", page.project);
+
+  ctx.openSession("s1");
+  check("on the canvas a session becomes a tile, not a page",
+        page.sessions.includes("s1") && loc.hash === "", { tiles: page.sessions, hash: loc.hash });
+  check("...and it is the focused tile", page.focused === "s1", page.focused);
+
+  // The same session again focuses the tile it already has.
+  ctx.openSession("s1");
+  check("opening a session twice does not make two tiles",
+        page.sessions.filter((n) => n === "s1").length === 1, page.sessions);
+
+  loc.hash = "";
+  page.stop();
+  ctx.openSession("s2");
+  check("off the canvas the same call is the #/s/ route it always was",
+        loc.hash === "#/s/s2" && !page.sessions.includes("s2"), { hash: loc.hash, tiles: page.sessions });
+
+  page.open("claunch");
+  loc.hash = "";
+  ctx.openSession("s3", { screen: true });
+  check("opts.screen is the tile head's way out, even on the canvas",
+        loc.hash === "#/s/s3", loc.hash);
+
+  // ⧉ on the tile head
+  loc.hash = "";
+  const tile = page.sessions.includes("s1") ? "s1" : page.sessions[0];
+  const view = ctx.document.getElementById("canvas-view");
+  const _b = view.kids[1];
+  const tileNode = findAll(view, "canvas-tile").find((n) => n.dataset.session === tile);
+  const openBtn = findAll(tileNode, "canvas-tile-screen")[0];
+  openBtn.fire("click", { stopPropagation() {} });
+  check("the tile head's ⧉ opens that session on the session screen",
+        loc.hash === "#/s/" + tile, { hash: loc.hash, tile });
+}
+
+/* ---- the delegated link listener --------------------------------------- */
+{
+  const built = build();
+  const { ctx, page, loc, clicks } = built;
+  const anchor = node("a");
+  anchor.attrs.href = "#/s/s2";
+
+  // off the canvas the listener does nothing at all
+  page.stop();
+  loc.hash = "";
+  const outside = { target: anchor, button: 0, preventDefault() { this.hit = true; } };
+  clicks.forEach((fn) => fn(outside));
+  check("a session link off the canvas is the browser's own navigation",
+        !outside.hit && loc.hash === "", { hit: !!outside.hit, hash: loc.hash });
+
+  page.open("claunch");
+  loc.hash = "";
+  const inside = { target: anchor, button: 0, preventDefault() { this.hit = true; } };
+  clicks.forEach((fn) => fn(inside));
+  check("on the canvas a session link opens a tile instead",
+        page.sessions.includes("s2") && loc.hash === "", { tiles: page.sessions, hash: loc.hash });
+  check("...and the browser's own navigation is suppressed", !!inside.hit, inside.hit);
+
+  // a new-tab press is the reader asking for a tab of its own
+  page.closeTile("s2");
+  loc.hash = "";
+  const meta = { target: anchor, button: 0, metaKey: true, preventDefault() { this.hit = true; } };
+  clicks.forEach((fn) => fn(meta));
+  check("a modified press keeps the browser's new-tab behaviour",
+        !meta.hit && !page.sessions.includes("s2"), { hit: !!meta.hit, tiles: page.sessions });
+}
+
+/* ---- tiles ------------------------------------------------------------- */
+{
+  const { ctx, page } = build();
+  page.open("claunch");
+  const view = ctx.document.getElementById("canvas-view");
+  page.openTile("s1");
+  page.openTile("s2");
+
+  const tiles = findAll(view, "canvas-tile");
+  check("two tiles are on the board", tiles.length === 2, tiles.length);
+  check("each tile carries a SplitFrame head with the session's name",
+        tiles.every((t) => findAll(t, "split-frame-title")[0] &&
+                            t.dataset.session === findAll(t, "split-frame-title")[0].text),
+        tiles.map((t) => t.dataset.session));
+  // The state word is the rail's: railMetaText's answer when it has one
+  // (an exited record's `exit 3`), the bare status when it does not.
+  page.openTile("s3");
+  const words = findAll(view, "canvas-tile").map(
+    (t) => [t.dataset.session, findAll(t, "canvas-tile-state")[0].text]);
+  check("a running tile says so and an ended one says how it ended",
+        words.find(([s]) => s === "s1")[1] === "running" &&
+        words.find(([s]) => s === "s3")[1] === "exit 3", words);
+  page.closeTile("s3");
+  tiles.length = 0;
+  tiles.push(...findAll(view, "canvas-tile"));
+
+  // a press raises and focuses
+  const second = tiles.find((t) => t.dataset.session === "s2");
+  second.fire("pointerdown", { button: 0, clientX: 0, clientY: 0, target: second });
+  check("a press makes that tile the focused one", page.focused === "s2", page.focused);
+  check("...and paints it in front",
+        Number(second.style.zIndex) > Number(tiles.find((t) => t.dataset.session === "s1").style.zIndex),
+        tiles.map((t) => [t.dataset.session, t.style.zIndex]));
+
+  // × takes it away
+  const shut = findAll(second, "split-frame-close")[0];
+  shut.fire("click", {});
+  check("× takes the tile off the canvas, not the session off the daemon",
+        !page.sessions.includes("s2") && page.sessions.includes("s1"), page.sessions);
+
+  // ⤢ fills the board
+  const one = findAll(view, "canvas-tile").find((t) => t.dataset.session === "s1");
+  findAll(one, "split-frame-max")[0].fire("click", {});
+  check("⤢ fills the board",
+        one.style.width === `${BOARD_BOX.width - 24}px` &&
+        one.style.height === `${BOARD_BOX.height - 24}px`,
+        { w: one.style.width, h: one.style.height });
+  findAll(one, "split-frame-max")[0].fire("click", {});
+  check("...and puts it back where it was",
+        one.style.width !== `${BOARD_BOX.width - 24}px`, one.style.width);
+}
+
+/* ---- budget ------------------------------------------------------------ */
+{
+  const { ctx, page } = build();
+  page.open("claunch");
+  const view = ctx.document.getElementById("canvas-view");
+  page.openTile("s1");
+  // The budget is the head's number; setting it is the same path a reader's
+  // change takes.
+  const budgetBox = findAll(view, "input")[0];
+  budgetBox.value = "1";
+  page.openTile("s2");
+  const tiles = findAll(view, "canvas-tile");
+  const suspended = tiles.filter((t) => t.classes.has("win-suspended"));
+  check("a tile beyond the preset's budget gives up its slot",
+        tiles.length === 2 && suspended.length === 1, tiles.map((t) => [t.dataset.session, [...t.classes]]));
+  check("...and says so where its content would be",
+        findAll(suspended[0], "canvas-tile-state")[0].text.includes("예산 밖"),
+        findAll(suspended[0], "canvas-tile-state")[0].text);
+
+  // a press brings it back, and the other one gives the slot up
+  suspended[0].fire("pointerdown", { button: 0, clientX: 0, clientY: 0, target: suspended[0] });
+  const after = findAll(view, "canvas-tile");
+  check("a press takes the slot back",
+        !after.find((t) => t.dataset.session === suspended[0].dataset.session).classes.has("win-suspended"),
+        after.map((t) => [t.dataset.session, [...t.classes]]));
+  check("...and the least recently used tile is the one that gave it up",
+        after.filter((t) => t.classes.has("win-suspended")).length === 1,
+        after.map((t) => [t.dataset.session, [...t.classes]]));
+}
+
+/* ---- presets ----------------------------------------------------------- */
+{
+  const built = build();
+  const { ctx, page } = built;
+  const view = ctx.document.getElementById("canvas-view");
+  page.open("claunch");
+  page.openTile("s1");
+  const first = page.preset;
+  check("a canvas starts with one preset", page.presets().length === 1, page.presets());
+
+  // ＋ makes a second, empty preset
+  const plus = findAll(view, "canvas-btn").find((b) => b.text === "＋");
+  plus.fire("click", {});
+  check("＋ opens a second preset", page.presets().length === 2, page.presets());
+  check("...and it starts empty", page.sessions.length === 0, page.sessions);
+  check("...taking the reader with it", page.preset !== first, page.preset);
+
+  page.openTile("s2");
+  page.openTile("s3");
+  check("the second preset holds its own members",
+        page.sessions.sort().join(",") === "s2,s3", page.sessions);
+
+  // back to the first: its own members, untouched by the second's saves
+  const pick = findAll(view, "select")[0];
+  pick.value = page.presets()[0].id;
+  pick.fire("change", {});
+  check("switching back restores the first preset's members",
+        page.sessions.join(",") === "s1", page.sessions);
+  check("...without the second preset's saves having reached it",
+        page.presets()[0].members === 1 && page.presets()[1].members === 2,
+        page.presets());
+
+  // The last preset cannot be deleted; the other one can.
+  const del = findAll(view, "canvas-btn").find((b) => b.text === "삭제");
+  del.fire("click", {});
+  check("a preset can be deleted while another remains", page.presets().length === 1, page.presets());
+  del.fire("click", {});
+  check("the last preset cannot be deleted", page.presets().length === 1, page.presets());
+
+  // A reload: same storage, a fresh page.
+  const again = build({ store: built.store, session: built.session });
+  again.page.open("claunch");
+  check("a reload restores the same preset", again.page.preset === page.preset,
+        { before: page.preset, after: again.page.preset });
+  check("...and its members", again.page.sessions.sort().join(",") === page.sessions.sort().join(","),
+        { before: page.sessions, after: again.page.sessions });
+  const reloaded = findAll(again.ctx.document.getElementById("canvas-view"), "canvas-tile");
+  check("...in the boxes they were left in",
+        reloaded.length === page.sessions.length &&
+        reloaded.every((t) => t.style.width && t.style.right !== ""),
+        reloaded.map((t) => [t.style.width, t.style.right, t.style.bottom]));
+}
+
+/* ---- surface ----------------------------------------------------------- */
+{
+  const { ctx, page } = build();
+  const view = ctx.document.getElementById("canvas-view");
+  page.open("claunch");
+  page.openTile("s1");
+  check("the canvas is the surface on screen", page.covers() === true, page.covers());
+  page.stop();
+  check("leaving the page hands it back", page.covers() === false, page.covers());
+  check("the pool counts none of its tiles while it is off screen",
+        ctx.FloatPool.isActive() === false && ctx.FloatPool.sync({ budget: 5 }).open === 0,
+        { active: ctx.FloatPool.isActive(), out: ctx.FloatPool.sync({ budget: 5 }) });
+  check("...and none of them is badged as having lost a slot to the budget",
+        findAll(view, "canvas-tile").every((t) => !t.classes.has("win-suspended")),
+        findAll(view, "canvas-tile").map((t) => [...t.classes]));
+  check("nothing repaints for a surface nobody sees",
+        (page.refresh(), page.covers() === false), page.covers());
+}
+
+/* ---- wiring ------------------------------------------------------------ */
+check("the rail has the way in",
+      /<a href="#\/canvas" data-page="canvas">/.test(html), true);
+check("the page has its container", /<div id="canvas-view" class="hidden"><\/div>/.test(html), true);
+check("the module loads before app.js, after term-view.js",
+      html.indexOf('src="static/canvas-page.js"') > html.indexOf('src="static/term-view.js"') &&
+      html.indexOf('src="static/canvas-page.js"') < html.indexOf('src="static/app.js"'), true);
+check("the stylesheet carries the page and its tiles",
+      /#canvas-view \{/.test(css) && /\.canvas-tile \{/.test(css) && /\.canvas-board \{/.test(css), true);
+check("the harness is registered where they all are",
+      topology.includes('"canvaspage_check.js"'), true);
+
+if (failures) {
+  console.error(`${failures} check(s) failed`);
+  process.exit(1);
+}
+console.log("canvaspage_check: all checks passed");

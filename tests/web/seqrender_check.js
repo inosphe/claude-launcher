@@ -29,6 +29,8 @@ const code = [
   slice("const TRACE_POLL_MS", "async function refreshTrace("),
   slice("function traceMs(", "/* ---- the page"),
   slice("function traceHead(", "/* boot  "),
+  // traceHead's session link goes through openSession (contract 2.5).
+  slice("function openSession(", "function bindSessionLinkClicks("),
 ].join("\n");
 
 /* ---- stub DOM --------------------------------------------------------- */

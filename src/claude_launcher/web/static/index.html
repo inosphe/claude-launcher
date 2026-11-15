@@ -390,6 +390,7 @@
       <a href="#/" data-page="home"><span>⌂</span>Home</a>
       <a href="#/new" data-page="new"><span>+</span>New</a>
       <a href="#/fleet" data-page="fleet"><span>⋔</span>Fleet</a>
+      <a href="#/canvas" data-page="canvas"><span>▩</span>Canvas</a>
       <a href="#/timeline" data-page="timeline"><span>⟿</span>Timeline</a>
       <a href="#/mesh" data-page="meshes"><span>◉</span>Mesh</a>
       <a href="#/chat" data-page="chat"><span>✉</span>Chat<span id="chat-nav-badge" class="chat-badge-count" hidden></span></a>
@@ -2026,6 +2027,9 @@
     <!-- Fleet presets: launch an agent tree from a preset, and edit the
          presets (docs/fleet.md); drawn by fleet-page.js. -->
     <div id="fleet-view" class="hidden"></div>
+    <!-- The multi-session canvas (canvas-page.js): a view mode of its own, not
+         a reading of one session. canvas-page.js draws everything inside it. -->
+    <div id="canvas-view" class="hidden"></div>
   </main>
 
   <!-- #sess-view is moved in here, to the right of #main, on a wide screen:
@@ -2159,6 +2163,7 @@
 <script src="static/p2p.js"></script>
 <script src="static/float-pool.js"></script>
 <script src="static/term-view.js"></script>
+<script src="static/canvas-page.js"></script>
 <script src="static/app.js"></script>
 <script src="static/toolbar.js"></script>
 </body>

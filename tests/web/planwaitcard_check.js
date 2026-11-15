@@ -81,6 +81,7 @@ function world(opts) {
     slice("runGatePresses"),
     slice("runGateTitle"),
     slice("runGateShortfall"),
+    slice("openSession"),
     slice("runGateOpen"),
     slice("runGateOpenPlan"),
     slice("runGateWhere"),

@@ -112,8 +112,12 @@ check("a created session closes the box it was created in",
       /if \(sessionModal\) sessionModalClose\(\{ route: false \}\);/.test(submit),
       true);
 check("...and the rail is awaited before the route to the new session",
+      // The route is the shared entry point now (contract
+      // `claunch-canvas-view-mode-e6w1s` 2.5): the literal hash assignment
+      // lives inside openSession, past this slice, so what is pinned here is
+      // the call to it.
       submit.indexOf("await refreshSessions();") <
-        submit.indexOf('location.hash = "#/s/"'), true);
+        submit.indexOf("openSession(made.name)"), true);
 check("...and a spawn from the open session refreshes its children list",
       /if \(parent && sessName === parent\.name\) refreshSessKids\(\);/
         .test(submit), true);
