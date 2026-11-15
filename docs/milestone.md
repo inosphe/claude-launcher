@@ -123,7 +123,7 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
 | `locate` | `claunch milestone epic`. 에픽이 없으면 fail 과 thread 알림. gds6 명령 판과 서버 응답을 한 번 확인 |
 | `prepare` | `claunch milestone worktree` 로 통합 브랜치 워크트리를 만든다(스케줄러 소유). 그 경로로 첫 scan |
 | `dispatch` | 쌓인 사건 처리(워커 보고 → integrate·fail·decision), 배정(assign + 워커에게 메시), `state` 의 next 보고 |
-| `wake` | `par race`: 600초 타이머(주기적 재조회), `woke`(워커 메시 보고·사용자 지시), 사람·부모의 정지 선택 |
+| `wake` | `par race`: 600초 타이머(주기적 재조회), `woke`(워커 메시 보고·사용자 지시), 사람·부모의 정지 선택(`criteria: [silent]` — 대시보드 알림을 만들지 않고 런 페이지·터미널 스트립에서 고른다, claunch-9s0qb) |
 | `confirm` | next 가 confirm 이면 `claunch milestone confirm` 과 사용자 알림 |
 | `stopped` | 정지 기록. 범위·배정은 그대로 |
 
