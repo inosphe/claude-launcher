@@ -158,6 +158,8 @@ function build(opts) {
     "refreshPlanRail",
     // and the session threads rail (threadspane_check).
     "refreshThreadsRail",
+    // and the session shells rail behind the ❯ cli light (shellnews_check).
+    "refreshShellRail",
     // and the per-model price table the context bucket line prices against
     // (modelprice_check).
     "refreshModelPrices",
@@ -209,6 +211,7 @@ function build(opts) {
     () => {},   // refreshWrapupRail (the ✎ wrap-up light; wrapuppane_check)
     () => {},   // refreshPlanRail (the ☰ plan light; planpane_check)
     () => {},   // refreshThreadsRail (the 🗪 threads light; threadspane_check)
+    () => {},   // refreshShellRail (the ❯ cli light; shellnews_check)
     async () => {},   // refreshModelPrices (the price table for the context bucket line; modelprice_check)
 
     () => {},   // refreshTermWindow (the header's window strip; termwindow_check)

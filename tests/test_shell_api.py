@@ -617,7 +617,16 @@ def test_the_cli_takes_a_session_but_a_proposal_acts_as_its_own(monkeypatch):
 def test_the_cli_tab_keeps_no_agent_route():
     """The rollback half of claunch-jg8pt: the dashboard's CLI tab is the
     user's own terminal, so the global /api/shell* surface is gone, and the
-    session routes exist only under the session."""
+    session routes exist only under the session.
+
+    One global route now exists and is not that surface: ``/api/shells/rail``
+    (claunch-z7uo8) lists counters for shells that already exist so the
+    session header can light its cli button. It reads numbers only — no
+    output, no proposals, no input — and addresses no session, which is why
+    it cannot live under the per-session prefix. It is named out here rather
+    than allowed by a prefix, so a new global route in this family still
+    fails this test.
+    """
     async def go():
         # The app builds its shells on a running loop (ShellPty binds one).
         app = api_mod.build_app(
@@ -627,7 +636,8 @@ def test_the_cli_tab_keeps_no_agent_route():
         # A resource route's address is on its resource, not on the route.
         paths = {route.resource.canonical for route in app.router.routes()
                  if getattr(route, "resource", None) is not None}
-        assert not [p for p in paths if p.startswith("/api/shell")], paths
+        assert not [p for p in paths
+                    if p.startswith("/api/shell") and p != "/api/shells/rail"], paths
         assert "/api/sessions/{name}/shell/ws" in paths
         assert "/api/sessions/{name}/shell" in paths
         assert "/api/sessions/{name}/shell/output" in paths
@@ -673,3 +683,57 @@ def test_suggestions_broadcast_to_attached_viewers(tmp_path):
         await shell.shutdown()
 
     asyncio.run(run_attached())
+
+
+def test_the_rail_reports_only_shells_that_already_exist(tmp_path):
+    """The header's news poll (claunch-z7uo8): one row per live shell, no
+    row for a session that never opened its pane, and asking never spawns
+    one — the rail is read for every session on every poll, and a PTY per
+    session would be a prompt nobody looks at."""
+
+    async def scenario(req, registry, live):
+        shell = await live("s1")
+
+        rows = (await req("GET", "/api/shells/rail"))["sessions"]
+        assert set(rows) == {"s1"}, "s2 has no shell, so it has no row"
+        row = rows["s1"]
+        assert row["pid"] == shell.pid
+        assert row["total"] == shell.total > 0
+        assert row["exited"] is False
+        assert row["suggested"] == 0 and row["pending"] == 0
+
+        # Output moves the byte counter the header compares against.
+        before = row["total"]
+        await shell.write_bytes(b"print('rail')\r")
+        await _wait_for(shell, "rail")
+        rows = (await req("GET", "/api/shells/rail"))["sessions"]
+        assert rows["s1"]["total"] > before
+
+        # A proposal counts up, and keeps counting after the user decides
+        # it: a decided row leaves the queue, so the queue's length alone
+        # would read as "nothing happened".
+        made = await req("POST", "/api/sessions/s1/shell/suggestions", {
+            "session": "s1", "text": "print(1)",
+        }, status=201)
+        rows = (await req("GET", "/api/shells/rail"))["sessions"]
+        assert rows["s1"]["suggested"] == 1 and rows["s1"]["pending"] == 1
+        await req("POST", f"/api/sessions/s1/shell/suggestions/{made['suggestion']['id']}/reject")
+        rows = (await req("GET", "/api/shells/rail"))["sessions"]
+        assert rows["s1"]["suggested"] == 1 and rows["s1"]["pending"] == 0
+
+    run(tmp_path, scenario)
+
+
+def test_the_rail_does_not_spawn_a_shell_for_a_session_that_has_none(tmp_path):
+    async def scenario(req, registry, live):
+        await live("s1")
+        assert registry.get("s2") is None
+        rows = (await req("GET", "/api/shells/rail"))["sessions"]
+        assert "s2" not in rows
+        assert registry.get("s2") is None, "reading the rail must not spawn a PTY"
+        # An unknown session's own routes are still 404s, not rail rows.
+        await req("GET", "/api/sessions/s9/shell", status=404)
+        rows = (await req("GET", "/api/shells/rail"))["sessions"]
+        assert "s9" not in rows
+
+    run(tmp_path, scenario)
