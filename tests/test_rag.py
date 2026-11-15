@@ -1287,6 +1287,11 @@ def test_search_routes_contract(tmp_path, repo, monkeypatch):
             assert resp.status == 400
             resp = await client.get("/api/search?q=x&limit=0", headers=BEARER)
             assert resp.status == 400
+            # Settle the index before searching: the search's own wait is a
+            # two-second wall clock, and an index that is not ready ranks empty
+            # (claunch-eypmd, the IndexError on results[0] in sweep 9eab66b7).
+            service.ensure_sync("beads", repo)
+            await service.drain(30)
             resp = await client.get(f"/api/search?q=relay+restart&cwd={repo}&limit=2", headers=BEARER)
             assert resp.status == 200
             view = await resp.json()
