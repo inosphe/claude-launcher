@@ -852,12 +852,12 @@ def test_a_thread_the_person_read_closes_its_decision(tmp_path):
         {"seq": 2, "kind": "message", "author": "agent", "body": "둘째 보고", "at": up, "data": None},
     ]
 
-    def answer(user_read, at=None):
+    def answer(user_read, at=None, first=None):
         stub.answers["/api/threads/index"] = {"threads": [
             {"id": "th-1", "session": "w1", "title": "T", "status": "open", "updated_at": up}]}
         stub.answers["/api/threads/th-1"] = {
             "thread": {"id": "th-1", "session": "w1", "status": "open", "user_read": user_read,
-                       "user_read_at": at},
+                       "user_read_at": at, "user_first_read_at": first},
             "messages": messages}
         asyncio.run(Collector(stub, led).threads())
 
@@ -869,6 +869,12 @@ def test_a_thread_the_person_read_closes_its_decision(tmp_path):
     answer(2, read_at)
     row = led.event("tmsg:th-1:2")
     assert (row["state"], row["closer"], row["t_close"]) == ("user", "사용자가 thread를 읽음", read_at)
+    # a later read moves user_read_at; the report keeps the FIRST read's moment
+    # (claunch-ue1q6.3.1)
+    later = (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    answer(3, later, read_at)
+    row = led.event("tmsg:th-1:2")
+    assert row["t_close"] == read_at, f"the close stayed at the first read: {row['t_close']}"
     # a later cycle that no longer carries the read position does not reopen it
     answer(0)
     assert led.event("tmsg:th-1:2")["state"] == "user"

@@ -423,7 +423,11 @@ class Collector:
             # (th-e526d4: user_read).
             closed = (t.get("status") or td.get("status")) == "closed"
             uread = int(td.get("user_read") or t.get("user_read") or 0)
-            uread_at = norm_t(td.get("user_read_at") or t.get("user_read_at"))
+            # the moment the report closed is the FIRST read: user_read_at moves
+            # with every re-read, and using it made a past report's t_close drift
+            # when the person came back to the thread (claunch-ue1q6.3.1)
+            uread_at = norm_t(td.get("user_first_read_at") or t.get("user_first_read_at")
+                              or td.get("user_read_at") or t.get("user_read_at"))
             heads = {}
             pending = None
             for m in msgs:

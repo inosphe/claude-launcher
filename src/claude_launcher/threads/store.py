@@ -206,6 +206,7 @@ CREATE TABLE IF NOT EXISTS threads (
     agent_read INTEGER NOT NULL DEFAULT 0,
     user_read INTEGER NOT NULL DEFAULT 0,
     user_read_at TEXT,
+    user_first_read_at TEXT,
     qa TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -369,6 +370,9 @@ def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
         # where the person stopped reading (dashboard thread panel, th-e526d4)
         "user_read": r["user_read"] if "user_read" in r.keys() else 0,
         "user_read_at": r["user_read_at"] if "user_read_at" in r.keys() else None,
+        # when the person FIRST read the thread: the timeline closes its report
+        # at that moment, and a later re-read must not move it (claunch-ue1q6.3.1)
+        "user_first_read_at": r["user_first_read_at"] if "user_first_read_at" in r.keys() else None,
         "agent_unread": unread,
         "qa": r["qa"],
         "last": last,
@@ -484,6 +488,15 @@ class ThreadStore:
                 # report when this reaches the message it is about.
                 db.execute("ALTER TABLE threads ADD COLUMN user_read INTEGER NOT NULL DEFAULT 0")
                 db.execute("ALTER TABLE threads ADD COLUMN user_read_at TEXT")
+            if cols and "user_first_read_at" not in cols:
+                # claunch-ue1q6.3.1: when the person first read this thread in
+                # the dashboard's thread panel. user_read_at moves with every
+                # re-read; the timeline closes a report at the first read, so
+                # the time it records must not move with a later one. Rows
+                # written before this column keep the only value they have.
+                db.execute("ALTER TABLE threads ADD COLUMN user_first_read_at TEXT")
+                db.execute("UPDATE threads SET user_first_read_at = user_read_at"
+                           " WHERE user_first_read_at IS NULL AND user_read_at IS NOT NULL")
             mcols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
             if mcols and "guest" not in mcols:
                 cols = ", ".join(c for c in ("seq", "thread", "session", "author", "body", "at", "images",
@@ -827,7 +840,9 @@ class ThreadStore:
                            (messages[-1]["seq"], tid, reader))
             elif mark_read and reader == USER and messages and messages[-1]["seq"] > row["user_read"]:
                 db.execute("UPDATE threads SET user_read = ?,"
-                           " user_read_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
+                           " user_read_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),"
+                           " user_first_read_at = COALESCE(user_first_read_at,"
+                           " strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id = ?",
                            (messages[-1]["seq"], tid))
                 row = self._row(db, tid)
             more = bool(rows) and len(rows) == limit and rows[-1]["seq"] < row["last_seq"]

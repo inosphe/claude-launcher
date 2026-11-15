@@ -31,6 +31,7 @@ T15 a resend appends ``data.resent_at`` and a revert sets
 """
 
 import re
+import time
 
 import pytest
 
@@ -819,3 +820,51 @@ def test_t16_the_persons_read_position_moves_only_for_the_panel(st):
     st.post("s1", tid, "third")
     assert st.read(tid)["thread"]["user_read"] == 2, "a new message is not read yet"
     assert st.read(tid, after=2, mark_read=True)["thread"]["user_read"] == 3
+
+
+def test_t17_the_first_read_is_kept_when_the_person_reads_again(st):
+    """claunch-ue1q6.3.1: the timeline closes a thread report at the moment the
+    person read it, and ``user_read_at`` follows every later read -- so a past
+    report's ``t_close`` moved when the person came back to the thread. The
+    first read is kept in its own column and does not move."""
+    tid = st.open(S.USER, "s1", "plan", "first")["thread"]["id"]
+    st.post("s1", tid, "second")
+    marked = st.read(tid, mark_read=True)["thread"]
+    first = marked["user_first_read_at"]
+    assert first and first == marked["user_read_at"], "the first read is the only read so far"
+
+    st.post("s1", tid, "third")
+    # the read clock has millisecond resolution: read again far enough apart that
+    # "the first one did not move" can be told from "it was the same moment"
+    time.sleep(0.02)
+    again = st.read(tid, after=2, mark_read=True)["thread"]
+    assert again["user_read"] == 3
+    assert again["user_read_at"] > first, "a later read moves the latest-read time"
+    assert again["user_first_read_at"] == first, "a later read does not move the first one"
+
+    # a look that does not mark leaves both where they were
+    st.post("s1", tid, "fourth")
+    looked = st.read(tid)["thread"]
+    assert (looked["user_first_read_at"], looked["user_read_at"]) == (first, again["user_read_at"])
+
+
+def test_t18_a_database_without_the_first_read_takes_the_only_time_it_has(tmp_path):
+    """A thread database written before claunch-ue1q6.3.1 has one read time,
+    the latest. The new column is added by the migration and filled from it, so
+    the reports already in the timeline do not lose the moment they closed."""
+    import sqlite3
+    path = tmp_path / "threads.sqlite3"
+    st = S.ThreadStore(path)
+    tid = st.open(S.USER, "s1", "plan", "first")["thread"]["id"]
+    st.post("s1", tid, "second")
+    st.read(tid, mark_read=True)
+    with sqlite3.connect(str(path)) as raw:
+        raw.execute("ALTER TABLE threads DROP COLUMN user_first_read_at")
+        raw.execute("UPDATE threads SET user_read_at = '2026-11-15T10:00:00.000Z'")
+
+    again = S.ThreadStore(path)
+    row = again.read(tid)["thread"]
+    assert row["user_first_read_at"] == "2026-11-15T10:00:00.000Z"
+    with sqlite3.connect(str(path)) as raw:
+        cols = {r[1] for r in raw.execute("PRAGMA table_info(threads)")}
+    assert "user_first_read_at" in cols
