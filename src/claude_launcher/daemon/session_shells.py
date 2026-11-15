@@ -65,6 +65,35 @@ class SessionShells:
         """The shell ``name`` already has, or ``None``."""
         return self._shells.get(name)
 
+    def rail_rows(self) -> Dict[str, dict]:
+        """One row per shell that already exists, by session name.
+
+        This is the header's "is there anything new in this session's cli
+        pane" question (claunch-z7uo8), asked once per browser poll for every
+        session at a time. Only shells that are already running appear: a
+        reader that walked the session list instead would spawn a PTY per
+        session just by drawing a button, and every one of those would print
+        a prompt that nothing was going to look at.
+
+        What a row carries is the pair of counters a reader compares against
+        what it last showed — ``total`` (output bytes of this child) with the
+        ``pid`` whose numbering they belong to, and ``suggested`` (proposals
+        ever made) with ``pending`` (the ones still waiting on the user).
+        Deciding what counts as news is the browser's, because the mark it
+        compares against is that browser's: another tab, or the session's
+        agent, may already have looked.
+        """
+        rows: Dict[str, dict] = {}
+        for name, shell in self._shells.items():
+            rows[name] = {
+                "pid": shell.pid,
+                "total": shell.total,
+                "exited": bool(shell.exited),
+                "suggested": shell.suggested_total,
+                "pending": len(shell.suggestions("pending")),
+            }
+        return rows
+
     def get_or_create(self, name: str) -> clipty.SessionShell:
         """``name``'s shell, spawned on first use. The caller checks that
         the session exists — this registry does not, so a test can hand in

@@ -3084,6 +3084,12 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
 /* The session wrote in a thread since this browser last showed them. */
 #term-threadsbtn.has-news { border-color: #d29922; color: #e3b341; }
 #term-threadsbtn.has-news::after { content: " ●"; color: #d29922; }
+/* This session's shell printed something, or its agent proposed input, since
+   this browser last had the cli pane up (claunch-z7uo8). Same dot as the
+   threads button because it is the same claim: there is something in this
+   pane you have not looked at. */
+#term-clibtn.has-news { border-color: #d29922; color: #e3b341; }
+#term-clibtn.has-news::after { content: " ●"; color: #d29922; }
 /* Keep the toggle inside the terminal header when the detail panel opens.
    Header padding reserves its space in both full and compact layouts.
    Centred on the header's height rather than pinned 8px from its top: the

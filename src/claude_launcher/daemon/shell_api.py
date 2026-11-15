@@ -22,6 +22,7 @@ not an operation that exists.
   POST /api/sessions/{name}/shell/suggestions/{id}/accept   user: type and run
   POST /api/sessions/{name}/shell/suggestions/{id}/reject   user: decline
   POST /api/sessions/{name}/shell/suggestions/{id}/withdraw proposer: take back
+  GET  /api/shells/rail                               every existing shell's counters
 
 Every route answers 404 when the session is unknown. Reading a session that
 never had a shell is a 404 too — a reader does not conjure a PTY, the
@@ -207,6 +208,18 @@ def install(app) -> None:
             "unread_bytes": shell.unread_bytes,
         })
 
+    async def h_rail(_request):
+        """Every shell that exists, by session — the header's news poll.
+
+        The dashboard's session header has one button per pane, and the
+        ``❯ cli`` one lights when this session's shell has something the user
+        has not looked at (claunch-z7uo8). That question is asked for the
+        whole fleet at once, so it is one route over the registry rather than
+        one call per session; a session with no shell simply has no row, and
+        reading this never spawns one.
+        """
+        return web.json_response({"sessions": shells.rail_rows()})
+
     async def h_suggestions(request):
         _name, shell = _shell(request)
         state = request.query.get("state")
@@ -281,6 +294,12 @@ def install(app) -> None:
 
     base = "/api/sessions/{name}/shell"
     r = app.router
+    # The rail is plural and GET-only on purpose: it lists the session
+    # shells, and the singular "/api/shell..." surface the dashboard CLI tab
+    # once shared stays gone (test_the_cli_tab_keeps_no_agent_route). It also
+    # cannot live under the session prefix — "/api/sessions/shell" reads as a
+    # session named "shell".
+    r.add_get("/api/shells/rail", h_rail)
     r.add_get(base, h_status)
     r.add_get(base + "/output", h_output)
     r.add_post(base + "/nudge", h_nudge)

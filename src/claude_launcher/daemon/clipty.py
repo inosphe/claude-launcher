@@ -497,6 +497,14 @@ class SessionShell(ShellPty):
         #: Input proposed by this session's agent, by suggestion id. A
         #: proposal is text and a reason; only the user's accept writes it.
         self._suggestions: Dict[str, dict] = {}
+        #: How many proposals this shell has ever taken, counted up and never
+        #: cleared (claunch-z7uo8). The queue's own length cannot carry that:
+        #: a decided row falls off the ring (``_prune_suggestions``), so the
+        #: count would fall and a reader watching it for "something new came
+        #: in" would see the arrival and its own decision cancel out. The
+        #: rail reads this beside ``total`` for the same question about
+        #: output — has anything happened here since the user last looked.
+        self.suggested_total = 0
         #: Where this session's agent last read to, and the pid of the child
         #: that numbering belongs to. The daemon keeps it because the offset
         #: a read returns otherwise lives only in the reader's own context,
@@ -681,6 +689,7 @@ class SessionShell(ShellPty):
             "decided_by": None,
         }
         self._suggestions[row["id"]] = row
+        self.suggested_total += 1
         self._prune_suggestions()
         self._broadcast_suggestions()
         return dict(row)

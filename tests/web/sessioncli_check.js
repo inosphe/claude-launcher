@@ -92,8 +92,16 @@ check("unmounting it is wired into closeSplitKind",
 check("the CLI tab has no proposal strip", /id="cli-suggest"/.test(html), false);
 check("no CLI-tab suggestion renderer is left in app.js",
       /renderCliSuggestions|decideCliSuggestion|cliSuggestions/.test(src), false);
+/* The global surface that was rolled back is the singular /api/shell — the
+   CLI tab's shared shell. The plural /api/shells/rail (claunch-z7uo8) is a
+   different thing and is named here so the difference is deliberate: it
+   lists counters for shells that already exist, reads no output and takes no
+   input, and the session header needs it to light the ❯ cli button.
+   shellnews_check holds what that button does with it. */
 check("nothing still calls the global /api/shell routes",
-      /\/api\/shell/.test(src) || /\/api\/shell/.test(pane), false);
+      /\/api\/shell(?!s)/.test(src) || /\/api\/shell(?!s)/.test(pane), false);
+check("the one plural route is the header's shell rail",
+      (src.match(/\/api\/shells/g) || []).length, 2);
 check("the CLI tab's socket handler no longer draws a suggestion frame",
       /msg\.type === "suggestions"/.test(src), false);
 

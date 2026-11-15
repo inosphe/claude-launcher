@@ -8241,6 +8241,12 @@ function syncSessionResourceButtons() {
   const news = !operator && threadsNews(name);
   if (threads && threads.classList.contains("has-news") !== news)
     threads.classList.toggle("has-news", news);
+  // The cli pane's light: output or a proposal the user has not looked at
+  // (refreshShellRail).
+  const cli = $("term-clibtn");
+  const shellNew = shellNews(name);
+  if (cli && cli.classList.contains("has-news") !== shellNew)
+    cli.classList.toggle("has-news", shellNew);
 }
 
 /* Session threads (threads-pane.js, daemon/threads_api.py, claunch-doj98):
@@ -8304,6 +8310,104 @@ async function refreshThreadsRail() {
     threadNoticeClear(currentName);
   }
   syncSessionResourceButtons();
+}
+
+/* The session's own shell in the header (claunch-z7uo8): the ``❯ cli``
+   button lights while that shell has something the user has not looked at.
+
+   Two things count, and the user named both: output that arrived in the
+   pane, and a proposal the session's agent put there with
+   ``shell_suggest``. They are read from one rail row per session
+   (``/api/shells/rail``), which carries counters and never content —
+   ``total`` output bytes for the ``pid`` whose numbering they belong to,
+   and ``suggested`` proposals ever made, beside ``pending``.
+
+   The mark is this browser's, per session and per BASE, and it holds the
+   counters rather than a boolean: a stash of "there is news" that only
+   clears on a press would have to guess when the user actually looked,
+   while comparing against what was on screen the last time the pane was
+   up needs no guess. A session this browser has never shown starts caught
+   up, exactly as the threads and QA buttons do — the first look at a
+   dashboard must not light every session that happens to have a shell. */
+let shellRailCache = {};
+let shellRailSig = null;
+// Functions, not constants: BASE is read when they are used.
+const shellSeenKey = () => `claunch_shellseen:${BASE}`;
+
+function loadShellSeen() {
+  try {
+    const doc = JSON.parse(localStorage.getItem(shellSeenKey()) || "{}");
+    return doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {};
+  } catch {
+    return {};
+  }
+}
+
+/* The counters one row shows: the output cursor is per child, so a shell
+   that restarted starts its byte count over and the pid says so. */
+function shellMarkOf(row) {
+  if (!row) return null;
+  return { pid: row.pid == null ? null : row.pid,
+           total: Number(row.total) || 0,
+           suggested: Number(row.suggested) || 0 };
+}
+
+function markShellSeen(name) {
+  const row = name && shellRailCache[name];
+  if (!row) return;
+  const mark = shellMarkOf(row);
+  const seen = loadShellSeen();
+  const before = seen[name];
+  if (before && before.pid === mark.pid && before.total === mark.total &&
+      before.suggested === mark.suggested) return;
+  seen[name] = mark;
+  try { localStorage.setItem(shellSeenKey(), JSON.stringify(seen)); } catch { /* private mode */ }
+}
+
+/* Whether this session's shell has news. ``seen === undefined`` is the
+   session this browser has not shown yet: it is marked caught up now and
+   answers false. A pane up on the session is the user looking at it, so
+   that mark moves too and the answer is false — the light is for the pane
+   being closed, not a cursor the reader has to press to advance. */
+function shellNews(name) {
+  const row = name && shellRailCache[name];
+  if (!row || row.exited) return false;
+  if (cliPaneUp(name)) { markShellSeen(name); return false; }
+  const mark = shellMarkOf(row);
+  const seen = loadShellSeen()[name];
+  if (seen === undefined) { markShellSeen(name); return false; }
+  // Another child (the shell restarted): its numbering is new, so anything
+  // it has printed since is new. A child with nothing printed yet is not.
+  if (seen.pid !== mark.pid) return mark.total > 0;
+  return mark.total > seen.total || mark.suggested > seen.suggested;
+}
+
+async function refreshShellRail() {
+  let data;
+  try {
+    const resp = await api("/api/shells/rail");
+    if (!resp.ok) return;
+    data = await resp.json();
+  } catch {
+    return;
+  }
+  const rows = (data && data.sessions) || {};
+  const sig = JSON.stringify(rows);
+  if (sig === shellRailSig) return;
+  shellRailSig = sig;
+  shellRailCache = rows;
+  syncSessionResourceButtons();
+}
+
+/* Whether the cli pane is showing for this session, docked or floating. The
+   pane's own module is the viewer (cli-pane.js) but the layout says where it
+   was put, and this is read before any pane is mounted. */
+function cliPaneUp(name, lay = null) {
+  if (!name) return false;
+  const l = lay || sessLayoutFor(name);
+  if (!l) return false;
+  if (l.float) return (l.floatPanes || []).includes("cli");
+  return !!l.split && l.pane === "cli";
 }
 
 /* Session QA (qa-pane.js, daemon/qa_api.py, claunch-l8vyi): per session,
@@ -31136,9 +31240,13 @@ function toggleSplitPane(pane) {
   const lay = sessLayoutFor(name);
   if (lay.float) {
     setSessLayout(name, { floatPanes: floatPanesAfterPress(lay, pane) });
-    return;
+  } else {
+    setSessLayout(name, splitAfterPress(lay, pane));
   }
-  setSessLayout(name, splitAfterPress(lay, pane));
+  // Pressing the cli button is a look at that shell, whether it opened or
+  // closed the pane: the light does not linger after the press that answered
+  // it (claunch-z7uo8).
+  if (pane === "cli") { markShellSeen(name); syncSessionResourceButtons(); }
 }
 
 /* Put a pane up without taking another down. Floating that joins the open
@@ -75403,6 +75511,7 @@ async function boot() {
     refreshWrapupRail(),
     refreshPlanRail(),
     refreshThreadsRail(),
+    refreshShellRail(),
     refreshModelPrices(),
   ]);
   // Last, and once. A #/s/<name> link attaches here — which is why a reload
@@ -76145,6 +76254,7 @@ async function pollOnce() {
     refreshWrapupRail(),
     refreshPlanRail(),
     refreshThreadsRail(),
+    refreshShellRail(),
     refreshTermQueued(),
     refreshTermWindow(),
     refreshTermTimers(),
