@@ -9,6 +9,7 @@ user and a session, held in the session's threads pane.
   POST /api/threads/{id}/messages                post    {session?, text, ask_qa?}
   POST /api/threads/{id}/asks                    ask     {session, text, type?, choices? | gate, cwd?, scope?} (thread_ask)
   POST /api/threads/{id}/asks/{seq}/answer       answer  {decision?, text?} — the user answers
+  POST /api/threads/{id}/asks/{seq}/withdraw     withdraw {kind?, text?} — the user calls it off (thread_ask 취소/재논의)
   POST /api/threads/{id}/close                   close   {session?}
   POST /api/threads/{id}/reopen                  reopen  {session?}
   POST /api/threads/{id}/title                   rename  {session?, title}
@@ -477,6 +478,32 @@ def ask_answered_text(thread: dict, message: dict) -> str:
     if receipt:
         lines.append(f"  gate: {gate.get('label') or gate.get('instance')} on run {gate.get('scope')} "
                      f"-- the run took it (status {receipt.get('run_status')})")
+    return "\n".join(lines)
+
+
+def ask_withdrawn_text(thread: dict, message: dict) -> str:
+    """The block typed into the owning session when the user calls off its
+    ask instead of answering it (claunch-c6wtt): ``cancel`` drops the
+    question, ``rediscuss`` drops it and asks for a reworked one."""
+    wd = ((message.get("data") or {}).get("withdrawal")) or {}
+    kind = wd.get("kind") or "cancel"
+    if kind == "rediscuss":
+        lines = [block_head(thread, message,
+                            "The user withdrew your ask and wants to discuss it again -- they chose "
+                            "'rediscuss' instead of answering:")]
+    else:
+        lines = [block_head(thread, message, "The user withdrew your ask instead of answering it:")]
+    lines.append(_quote(message.get("body") or ""))
+    if wd.get("text"):
+        lines.append("their comment:")
+        lines.append(_quote(wd["text"]))
+    if kind == "rediscuss":
+        lines.append("Do not act on the question as it was asked. Read the comment and rework it: ask "
+                     f"again with thread_ask in this thread if it still needs an answer, or carry on "
+                     "without it if it no longer applies.")
+    else:
+        lines.append("Do not act on the question as it was asked, and do not ask it again as it stands. "
+                     "Carry on with what you can decide, and tell the user in this thread what you chose.")
     return "\n".join(lines)
 
 
@@ -1267,6 +1294,40 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         await asyncio.to_thread(link, [t], t["session"])
         return web.json_response(res)
 
+    async def h_withdraw(request):
+        """The user calls off the agent's ask instead of answering it
+        (claunch-c6wtt, the pane's 취소 / 재논의 buttons).
+
+        ``kind`` is 'cancel' (drop the question) or 'rediscuss' (drop it and
+        ask the asking session to rework it with the user); ``rediscuss``
+        takes the note. The withdrawal is recorded on the entry and typed
+        into the owning session as one thread block, so the session stops
+        waiting on a question nobody will answer. A gate entry is refused:
+        the question is the run's, and only the run panel or its card can
+        settle it."""
+        body = await body_of(request)
+        actor = actor_of(body)
+        tid, seq = request.match_info["id"], request.match_info["seq"]
+        err = await asyncio.to_thread(operator_thread, tid)
+        if err:
+            return err
+        if actor != thread_store.USER:
+            return web.json_response({"error": "only the user withdraws an ask"}, status=403)
+        try:
+            seq = int(seq)
+        except (TypeError, ValueError):
+            return web.json_response({"error": "seq must be an integer"}, status=400)
+        msg, err = await call(threads.withdraw, actor, tid, seq,
+                              kind=body.get("kind") or "cancel", text=body.get("text"))
+        if err:
+            return err
+        res = {"message": msg}
+        t = await asyncio.to_thread(threads.get, tid)
+        tell(res, t["session"], ask_withdrawn_text(t, msg),
+             notice=notice_id(t, msg, kind="w"), thread=tid)
+        await asyncio.to_thread(link, [t], t["session"])
+        return web.json_response(res)
+
     async def h_post(request):
         body = await body_of(request)
         actor = actor_of(body)
@@ -1479,6 +1540,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     r.add_post("/api/threads/{id}/messages/{seq}/revert", h_revert)
     r.add_post("/api/threads/{id}/asks", h_ask)
     r.add_post("/api/threads/{id}/asks/{seq}/answer", h_answer)
+    r.add_post("/api/threads/{id}/asks/{seq}/withdraw", h_withdraw)
     r.add_post("/api/threads/{id}/close", status_route("closed"))
     r.add_post("/api/threads/{id}/reopen", status_route("open"))
     r.add_post("/api/threads/{id}/title", h_title)

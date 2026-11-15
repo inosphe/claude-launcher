@@ -639,11 +639,18 @@
       }
       // A gate the run no longer waits on says so instead of "답변 대기"
       // (claunch-1kd6q): the daemon annotates state on every read.
+      // An ask the user called off (claunch-c6wtt) is settled too: it says
+      // which way the user withdrew it instead of waiting forever.
+      const withdrawn = data.withdrawal || null;
       const closed = !answer.at && gate && gate.state && gate.state !== "open";
-      meta.append(node("span", answer.at ? "thh-ask-answered" : "thh-ask-waiting",
+      meta.append(node("span", answer.at ? "thh-ask-answered" : withdrawn ? "thh-ask-withdrawn" : "thh-ask-waiting",
                        answer.at ? ["사용자 답변", said].filter(Boolean).join(" · ")
+                         : withdrawn ? `사용자 ${withdrawn.kind === "rediscuss" ? "재논의 요청" : "질문 취소"}`
                          : closed ? "게이트 처리됨" : "답변 대기"));
       if (answer.at && answer.text) msg.append(body(node("div", "thh-body thh-answer"), answer.text));
+      if (withdrawn && withdrawn.text) {
+        msg.append(body(node("div", "thh-body thh-answer"), withdrawn.text));
+      }
     }
     const pics = images(m);
     if (pics) msg.append(pics);

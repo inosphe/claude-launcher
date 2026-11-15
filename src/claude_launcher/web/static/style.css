@@ -11568,6 +11568,7 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
    state is a chip in the meta row; the answer text lands under the body. */
 .thh-ask-waiting { color: #d29922; }
 .thh-ask-answered { color: #3fb950; font-weight: 600; }
+.thh-ask-withdrawn { color: #8b949e; font-style: italic; }
 .thh-ask-gate { padding: 0 5px; border: 1px solid #1f6feb; border-radius: 8px; color: #58a6ff;
   font-size: 10px; font-weight: 600; }
 .thh-answer { border-left: 2px solid #30363d; padding-left: 8px; color: #c9d1d9; }
@@ -11982,6 +11983,13 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-ask-note:focus { outline: none; border-color: #1f6feb; }
 .th-ask-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .th-ask-btn { padding: 3px 12px; }
+/* Calling an ask off instead of answering it (claunch-c6wtt): set apart from
+   the answer buttons so the two are not pressed by mistake, and the entry it
+   leaves behind reads as settled, not as still waiting. */
+.th-ask-withdraw { padding: 3px 10px; font-size: 12px; color: #8b949e; }
+.th-ask-cancel { margin-left: auto; }
+.th-ask-withdraw:not(:disabled):hover { color: #f85149; border-color: #f85149; }
+.th-ask-withdrawn { color: #8b949e; font-style: italic; }
 /* The composer: one framed box, the text on top and a footer with the key
    hint and the send button. Empty, it is one line high (claunch-1n081);
    the box grows with its text (fit()). */

@@ -1384,6 +1384,23 @@ globalThis.ThreadsPane = (() => {
     }));
   }
 
+  /* Call off an ask instead of answering it (claunch-c6wtt): `cancel` drops
+     the question, `rediscuss` drops it and asks the asking session to rework
+     it with the user -- which takes the comment, so the button stays disabled
+     until the note box has one. The withdrawal lands on the entry in place,
+     so a fresh read redraws the bubble with what was recorded. */
+  function withdrawAsk(tid, seq, kind) {
+    const text = (askDrafts.get(`${tid}:${seq}`) || "").trim();
+    if (kind === "rediscuss" && !text) return undefined;
+    return once(`ask:${tid}:${seq}`, () => act(async () => {
+      await request(`/api/threads/${encodeURIComponent(tid)}/asks/${seq}/withdraw`,
+                    {kind, ...(text ? {text} : {})});
+      askDrafts.delete(`${tid}:${seq}`);
+      convo = null;
+      convoCache.delete(tid);
+    }));
+  }
+
   /* The in-place state of a conversation's entries: an ask's answer and a
      message's resend/revert marks (claunch-etw0s, claunch-tpbqz). Both
      land on existing entries without a new message, so a kept list whose
@@ -1393,7 +1410,7 @@ globalThis.ThreadsPane = (() => {
   function entrySig(messages) {
     return messages.map((m) => {
       const d = m.data || {};
-      if (m.kind === "ask") return `${m.seq}:${(d.answer || {}).at || ""}:${(d.gate || {}).state || ""}`;
+      if (m.kind === "ask") return `${m.seq}:${(d.answer || {}).at || ""}:${(d.gate || {}).state || ""}:${(d.withdrawal || {}).kind || ""}`;
       if (d.fleet_proposal) return `${m.seq}:fp:${d.status || ""}`;
       if (d.reverted_at) return `${m.seq}:r:${d.reverted_at}`;
       const n = (d.resent_at || []).length;
@@ -1406,6 +1423,7 @@ globalThis.ThreadsPane = (() => {
     const type = data.type || "text";
     const gate = data.gate || null;
     const answer = data.answer || null;
+    const withdrawal = data.withdrawal || null;
     const mine = t.session === name;   // the owner's pane answers; a guest's watches
     const row = node("div", "th-msg th-ask th-agent");
     const meta = node("div", "th-msg-meta");
@@ -1435,6 +1453,16 @@ globalThis.ThreadsPane = (() => {
         box.append(node("small", "th-ask-said",
                         `런 반영됨 · ${gate.scope || ""}${receipt.run_status ? ` · ${receipt.run_status}` : ""}`));
       }
+      row.append(box);
+      return row;
+    }
+    /* The user called the ask off instead of answering (claunch-c6wtt): the
+       entry says which way, and the session was told so. No answer and no
+       buttons -- there is nothing left to press. */
+    if (withdrawal) {
+      const said = withdrawal.kind === "rediscuss" ? "재논의 요청" : "질문 취소";
+      box.append(node("small", "th-ask-withdrawn", `사용자 ${said}`));
+      if (withdrawal.text) box.append(bodyOf(withdrawal.text));
       row.append(box);
       return row;
     }
@@ -1487,6 +1515,24 @@ globalThis.ThreadsPane = (() => {
     } else if (type === "approve") { button("승인", "approve"); button("거절", "deny"); }
     else if (type === "choice") for (const c of data.choices || []) button(c, c);
     else button("답변 전송", undefined);
+    if (!gate) {
+      /* Calling the question off instead of answering it (claunch-c6wtt).
+         Both land on the entry as a withdrawal: 취소 drops the question, and
+         재논의 drops it and asks the session to rework it with the user --
+         which is what the comment box is for, so that button needs one. */
+      const cancel = node("button", "term-btn th-ask-withdraw th-ask-cancel", busy ? "전송 중…" : "질문 취소");
+      cancel.type = "button";
+      cancel.disabled = busy;
+      cancel.title = "이 질문에 답하지 않고 취소합니다. 세션에 취소 사실이 전달됩니다.";
+      cancel.addEventListener("click", () => withdrawAsk(t.id, m.seq, "cancel"));
+      const rediscuss = node("button", "term-btn th-ask-withdraw th-ask-rediscuss",
+                             busy ? "전송 중…" : "재논의 요청");
+      rediscuss.type = "button";
+      rediscuss.disabled = busy || !(askDrafts.get(draftKey) || "").trim();
+      rediscuss.title = "질문을 취소하고 세션이 이 주제를 다시 논의하도록 요청합니다. 위 칸에 이유나 다시 논의할 내용을 적어야 합니다.";
+      rediscuss.addEventListener("click", () => withdrawAsk(t.id, m.seq, "rediscuss"));
+      buttons.append(cancel, rediscuss);
+    }
     box.append(field, buttons);
     row.append(box);
     return row;

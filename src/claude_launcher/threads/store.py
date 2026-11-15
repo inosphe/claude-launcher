@@ -140,6 +140,11 @@ ASK_TYPES = ("approve", "choice", "text")
 #: A session may have at most this many unanswered asks across its threads
 #: (the operator conversation's bound, daemon/operators_v2.py).
 MAX_OPEN_ASKS = 50
+#: How the user calls off an unanswered ask instead of answering it: ``cancel``
+#: withdraws the question, ``rediscuss`` withdraws it and asks the asking
+#: session to rework it with the user (the QA pane's fixed rediscuss choice,
+#: qa/store.py REDISCUSS).
+WITHDRAW_KINDS = ("cancel", "rediscuss")
 #: The owner key of an operator's threads (claunch-iw5i8.12.1).
 OPERATOR_PREFIX = "operator:"
 
@@ -1298,11 +1303,14 @@ class ThreadStore:
 
     def open_asks(self, owner: str) -> int:
         """How many of ``owner``'s asks (the agent's, in any of its threads)
-        have no answer yet -- the bound a new thread_ask is checked against."""
+        have no answer yet -- the bound a new thread_ask is checked against.
+        An ask the user withdrew (:meth:`withdraw`) counts as settled: it can
+        no longer be answered, so holding a slot would only cap asking."""
         with self._connect() as db:
             return db.execute(
                 "SELECT COUNT(*) FROM messages WHERE session = ? AND kind = 'ask'"
-                " AND author = 'agent' AND json_extract(data, '$.answer') IS NULL",
+                " AND author = 'agent' AND json_extract(data, '$.answer') IS NULL"
+                " AND json_extract(data, '$.withdrawal') IS NULL",
                 (owner,),
             ).fetchone()[0]
 
@@ -1331,6 +1339,8 @@ class ThreadStore:
             if r is None or r["kind"] != "ask" or r["author"] != AGENT:
                 raise NotFound(f"thread {tid} has no ask {seq}")
             data = json.loads(r["data"] or "{}")
+            if data.get("withdrawal"):
+                raise Conflict("ask withdrawn")
             ask_type = data.get("type", "text")
             if ask_type == "approve":
                 if decision not in ("approve", "deny"):
@@ -1352,6 +1362,50 @@ class ThreadStore:
             data["answer"] = answer
             if gate_result is not None and isinstance(data.get("gate"), dict):
                 data["gate"] = {**data["gate"], "result": gate_result}
+            db.execute("UPDATE messages SET data = ? WHERE seq = ?", (_data(data), int(seq)))
+            db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (_now(), tid))
+            return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone())
+
+    def withdraw(self, actor: str, tid: str, seq: int, *, kind: str = "cancel", text=None) -> dict:
+        """Call off the agent's ask ``seq`` of thread ``tid`` without answering
+        it. Only the user withdraws (the same hand that answers), and only an
+        ask still waiting: an answered ask is a record the session acted on,
+        so withdrawing it is a conflict, not a rewrite.
+
+        ``kind`` is one of :data:`WITHDRAW_KINDS`. ``cancel`` drops the
+        question; ``rediscuss`` drops it and tells the asking session to
+        rework it with the user, which takes the note saying why (the QA
+        pane's fixed rediscuss choice, qa/store.py). The record lives under
+        ``data["withdrawal"]`` beside the absent ``answer``, so every reader
+        that asks "is this ask still waiting" keeps one answer.
+
+        Agreeing on the same kind again is idempotent; a different kind is a
+        conflict. A gate entry cannot be withdrawn: the question is the run's,
+        and calling it off here would leave the run waiting with no card to
+        answer it on."""
+        if actor != USER:
+            raise Forbidden("only the user withdraws an ask; the asking session waits for them")
+        if kind not in WITHDRAW_KINDS:
+            raise ThreadError("kind is one of " + ", ".join(WITHDRAW_KINDS))
+        note = _text(text, "text", MAX_BODY, required=(kind == "rediscuss"))
+        with self._write() as db:
+            row = self._row(db, tid)
+            self._may(row, actor)
+            r = db.execute("SELECT * FROM messages WHERE seq = ? AND thread = ?", (int(seq), tid)).fetchone()
+            if r is None or r["kind"] != "ask" or r["author"] != AGENT:
+                raise NotFound(f"thread {tid} has no ask {seq}")
+            data = json.loads(r["data"] or "{}")
+            if isinstance(data.get("gate"), dict):
+                raise ThreadError(
+                    "this ask is a run gate: answer it here or in the run panel; it is not the thread's to call off")
+            if (data.get("answer") or {}).get("at"):
+                raise Conflict("ask already answered")
+            old = data.get("withdrawal")
+            if old:
+                if old.get("kind") != kind:
+                    raise Conflict("ask already withdrawn")
+                return _message(r)
+            data["withdrawal"] = {"kind": kind, "text": note or None, "at": _now()}
             db.execute("UPDATE messages SET data = ? WHERE seq = ?", (_data(data), int(seq)))
             db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (_now(), tid))
             return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone())
