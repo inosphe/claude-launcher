@@ -163,7 +163,13 @@ function build(o = {}) {
         ? answers[name]
         : { lines: [`${name} painted one`, `${name} painted two`], status: "running" };
     }
-    return { ok: true, status: 200, json: async () => reply };
+    // `POST /api/batch` answers an envelope: `{errors, statuses, answers}`,
+    // each read under its own path inside `answers` (`_with_answers` in
+    // daemon/api.py, and app.js reads `body.answers`). The stub answers that
+    // shape — a flat map here would let a client reading the wrong layer pass
+    // (`flat: true` builds exactly that, so a check can prove the difference).
+    const payload = o.flat ? reply : { answers: reply, errors: {}, statuses: {} };
+    return { ok: true, status: 200, json: async () => payload };
   };
   const doc = {
     hidden: !!o.hidden,
@@ -630,6 +636,22 @@ async function checkScreens() {
   check("an answer with no lines leaves the state word showing",
         findAll(findAll(quiet.ctx.document.getElementById("canvas-view"), "canvas-tile")[0],
                  "canvas-tile-capture")[0].hidden === true, true);
+
+  // The reply is an envelope, and this is the check that says so: the same
+  // answers handed over as a flat map must paint nothing, because the page
+  // reads `answers` and only `answers` (`_with_answers` in daemon/api.py).
+  // Without this, a stub that answered flat would pass while the real route
+  // painted every tile blank — the shape of the route is part of the contract.
+  const flat = build({ clock: { t: 1700000000000 }, flat: true });
+  flat.page.open("claunch");
+  flat.page.openTile("s1");
+  flat.page.refresh();
+  await settle();
+  check("a body that is not the batch envelope paints no screen",
+        findAll(findAll(flat.ctx.document.getElementById("canvas-view"), "canvas-tile")[0],
+                 "canvas-tile-capture")[0].hidden === true,
+        findAll(findAll(flat.ctx.document.getElementById("canvas-view"), "canvas-tile")[0],
+                 "canvas-tile-capture")[0].textContent);
 
   // More tiles than one request may carry go out as more requests.
   const many = build({

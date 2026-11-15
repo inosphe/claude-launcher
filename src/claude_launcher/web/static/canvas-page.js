@@ -555,7 +555,13 @@ globalThis.CanvasPage = (() => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ paths }),
       });
-      if (resp.ok) answers = await resp.json();
+      // The daemon's reply is an envelope: `{errors, statuses, answers}`, and
+      // each read sits under its own path inside `answers` (`_with_answers`
+      // in daemon/api.py). A flat `{path: value}` map is not this route.
+      if (resp.ok) {
+        const body = await resp.json();
+        answers = (body && body.answers) || null;
+      }
     } catch {
       answers = null;     // the next due tick tries again; nothing is kept
     }
