@@ -401,6 +401,10 @@ const body = {
   assert.ok(rangedText.includes('read: 7') && !rangedText.includes('read: 107'));
   assert.ok(rangedText.includes('7d (%)') && rangedText.includes('provider month spend ($)'));
   assert.ok(rangedEls.some((el) => el.tag === 'text' && el.textContent === 'Usage (%)'));
+  const percentPoint = rangedEls.find((el) => el.tag === 'circle' && el.attrs.fill === '#7c3aed');
+  assert.ok(percentPoint, 'usage percentage appears in the unified chart');
+  assert.ok(Math.abs(Number(percentPoint.attrs.cy) - (195 - 0.42 * 170)) < 1e-6,
+    'usage percentage is plotted against the 0–100% axis');
   assert.ok(rangedEls.some((el) => el.tag === 'button' && el.textContent === '1d'));
   T.state.histories.set(cardRow.key, { range: 'All', data: { samples: [] } });
   assert.ok(texts(T.card(cardRow)).join('\n').includes('read: 107'));
