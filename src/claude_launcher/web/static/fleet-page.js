@@ -638,7 +638,33 @@ globalThis.FleetPage = (() => {
       if (empty || (r.kind === "choice" && L.choices?.[name]?.error)) f.classList.add("fl-missing");
       if (empty) control.setAttribute("aria-invalid", "true");
       box.appendChild(f);
+      if (r.kind === "choice") {
+        const pick = (L.choices?.[name]?.choices || []).find(c => c.value === value);
+        if (pick?.summary?.length) box.appendChild(epicSummary(pick));
+      }
     }
+    return box;
+  }
+
+  /* The chosen epic's own work values, read-only (claunch-dwwyx): a Fleet
+     launch points at the epic and sets only its running resources, so the
+     candidate test, the planner connection and the branches are shown here
+     and changed on the board (claunch milestone planner), not typed. */
+  function epicSummary(pick) {
+    const box = node("div", "fl-epic-summary");
+    box.setAttribute("aria-label", "에픽에서 읽은 값");
+    const head = node("div", "fl-epic-head");
+    head.appendChild(node("strong", null, "에픽에서 읽은 값"));
+    head.appendChild(node("span", "fl-muted", `${pick.issue || ""} · 바꾸려면 보드의 에픽을 고친다`));
+    box.appendChild(head);
+    const dl = node("dl", "fl-epic-list");
+    for (const row of pick.summary) {
+      const dt = node("dt", null, row.label);
+      const dd = node("dd", row.value ? "fl-epic-value" : "fl-epic-value fl-epic-empty", row.value || "기록 없음");
+      dd.dataset.key = row.key;
+      dl.appendChild(dt); dl.appendChild(dd);
+    }
+    box.appendChild(dl);
     return box;
   }
 
@@ -1363,7 +1389,7 @@ globalThis.FleetPage = (() => {
     for (const r of ST.launches) {
       const b = button("", () => pickLaunch(r.id), `fl-launch-row${r.id === ST.selected ? " fl-on" : ""}${r.ok ? "" : " fl-bad"}`);
       b.setAttribute("aria-label", `실행 기록 ${r.id}`);
-      b.appendChild(node("strong", null, `${r.preset} · ${(r.inputs || {}).spec || r.spec || ""}`));
+      b.appendChild(node("strong", null, `${r.preset} · ${(r.inputs || {}).epic || (r.inputs || {}).spec || r.spec || ""}`));
       b.appendChild(node("span", "fl-muted", `${r.at} · ${r.mesh || "-"} · ${(r.sessions || []).join(", ") || "세션 없음"}`));
       list.appendChild(b);
     }
@@ -1424,6 +1450,13 @@ globalThis.FleetPage = (() => {
     for (const r of (row?.inputs || []).filter(r => r.input))
       if (typeof r.default === "string") S.inputs[r.input] = r.default;
     for (const [k, x] of Object.entries(v.inputs || {})) S.inputs[k] = String(x ?? "");
+    // A proposal made before claunch-dwwyx names the run input (spec) where
+    // the form's field is now the epic: read it under the field's name.
+    for (const r of (row?.inputs || []).filter(r => r.input && r.as))
+      if (S.inputs[r.as] !== undefined && !(row.inputs || []).some(x => x.input === r.as)) {
+        if (!String(S.inputs[r.input] || "").trim()) S.inputs[r.input] = S.inputs[r.as];
+        delete S.inputs[r.as];
+      }
     const groups = new Set((row?.groups || []).map(g => g.id));
     S.perMember = Object.keys(S.profiles).some(k => !groups.has(k));
     return S;

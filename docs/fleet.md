@@ -27,10 +27,28 @@ coord (coordinator, improv-coordinator-v2)            ← 루트 epic: 오프닝
 ## 1a. 내장 프리셋 `milestone`
 
 import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 + 워커 n(`workers`, 기본 1, 1–6)이다.
-명세 이름은 선언된 입력 `spec` 으로 받는다 — 고른 workspace 보드의 열린 마일스톤 에픽이 후보다.
-병합 후보 시험 명령(`candidate_test`)은 고른 에픽의 planner 블록에서 채워지고 고칠 수 있다.
-시작 전에 4a절의 사전 점검 다섯 개를 통과해야 한다. 루트는 이슈를 만들지 않는다. 동작은
-`docs/milestone.md`.
+
+경계(claunch-dwwyx): **spec 은 보드에 기록되는 일감 정의만 담고, Fleet 은 보드의 에픽 1개를
+가리켜 실행 자원만 정한다.** 일반 작업 명세의 import 가 아직 세션을 직접 만드는 경로는 후속
+이슈 claunch-3qj6c 가 옮긴다(7a절).
+
+- Fleet 에서 정하는 값은 에픽, 워커 수(`workers`), 프로필 세 가지다. 에픽은 선언된 입력
+  `epic` 으로 받는다 — 고른 workspace 보드의 열린 마일스톤 에픽이 후보다. 값은 명세 이름이고
+  에픽 id(예: `sz-371`)를 주면 그 후보의 이름으로 바뀐다(7절).
+- 병합 후보 시험 명령(`candidate_test`), planner 연결(`command`·`server`·`repo`), 시작
+  브랜치(`base_branch`)와 통합 브랜치(`integration_branch`)는 에픽의 planner 블록에서 읽어
+  **표시만 한다.** 실행 폼에 이 값을 고치는 칸이 없다. 에픽을 고르면 그 아래 「에픽에서 읽은
+  값」 상자에 나오고, 기록이 없는 키는 「기록 없음」으로 나온다.
+- 이번 한 번만 다른 시험 명령을 쓰는 Fleet 쪽 덮어쓰기는 없다. 다른 명령이 필요하면 보드의
+  에픽을 고친다: `claunch milestone planner --spec <명세> --set candidate_test='<명령>'`.
+  이 명령은 에픽 본문의 planner 블록을 바꾸고 에픽에 `PLANNER CHANGED by <세션>: ...` 코멘트를
+  남긴다. 같은 명세를 다시 import 하면 기록된 planner 와 명세의 planner 가 달라 import 가
+  거절하므로, 보드에서 고친 값은 명세 파일에도 옮겨야 한다(`docs/milestone.md` 2절).
+- 시작 입력의 이름: 스케줄러 런(`milestone-scheduler-v2`)의 시작 입력은 이전과 같이 `spec`
+  이다. 입력 선언의 `as: spec` 이 Fleet 입력 `epic` 의 값을 그 이름으로 넘긴다(4a절). 이전
+  기록과 제안의 `inputs.spec` 값은 `fleet.normalize_inputs` 가 `epic` 으로 읽는다.
+- 시작 전에 4a절의 사전 점검 다섯 개를 통과해야 한다. 루트는 이슈를 만들지 않는다. 동작은
+  `docs/milestone.md`.
 
 ## 2. 실행 탭의 입력
 
@@ -134,6 +152,7 @@ inputs:
     candidates: milestone-epics  # choice 만. 후보를 읽는 곳
     default: <문자열> | {from: planner, key: <planner 필드>}
     help: <한 줄>
+    as: <slug>                   # 선택. 루트 런의 시작 입력 이름이 입력 이름과 다를 때
 preflight:
   - id: <slug>
     label: <표시 문장>
@@ -162,7 +181,13 @@ preflight:
 | `path` | `value` 경로가 있다 |
 
 - 치환할 값이 비면(에픽이 없어 planner 가 없음 등) 그 점검은 무엇이 비었는지와 함께 실패한다.
-  빈 값으로 통과하는 점검은 없다.
+  빈 값으로 통과하는 점검은 없다. 에픽은 찾았는데 planner 블록에 그 키가 없으면 실패 문장에
+  점검의 `help` 를 붙인다. `milestone` 의 시험 명령 점검은 그 자리에서 고칠 에픽 본문 줄과
+  명령(`claunch milestone planner --spec <명세> --set candidate_test='<명령>'`)을 적는다.
+- `as` 를 준 입력은 실행 본문에서 그 이름으로 와도 받는다(`fleet.normalize_inputs`). 값은 입력
+  이름으로 옮겨 검사하고, 루트 런에는 `as` 이름으로 넘긴다(`fleet.run_input`).
+- `milestone-epics` 후보는 planner 블록의 표시용 값 `summary`(`[{key, label, value}]`,
+  `fleet_preflight.summary_of`)를 싣는다. 화면은 이 값을 고른 후보 아래에 읽기 전용으로 보인다.
 - `POST /api/fleet/launch` 는 같은 점검을 다시 돌리고, 하나라도 실패하면 아무것도 만들지 않고
   400 `{preflight_error: true, preflight: [...]}` 로 답한다.
 
@@ -246,6 +271,7 @@ actions:
 | `GET /api/fleet/proposals[/{id}]` | 제안 목록(`?status=pending`)·한 건 |
 | `POST /api/fleet/proposals/{id}/decline` | 사람의 거절 `{reason}`. 에이전트 호출자는 403 |
 | `POST /api/fleet/proposals/{id}/withdraw` | 제안한 세션의 철회 `{session}` |
+| `POST /api/fleet/import-proposal` | `{name, workspace, project, profile}` → import 한 마일스톤 명세의 실행 제안. `{status: filed\|skipped\|refused, why, epic, ...}`(7a절). `claunch spec import` 가 부른다 |
 
 launch 는 사람의 동작이다. 자식은 데몬 안에서 `api.spawn_child_as_person` 으로 만들어지고,
 `spawn.check(person_fields=True)` 로 사람이 고른 profile·model·effort 가 `spawn.allow_profile`
@@ -325,3 +351,30 @@ name·prefix·params·profiles·models·default_profile), 이유(`reason`)로 �
   만든 세션 이름과 메시, 사람이 값을 고쳤는지 여부를, 거절됐으면 이유를 싣는다.
 - `fleet_proposal_withdraw` 는 제안한 세션이 자기 대기 중 제안을 거둔다. 한 세션의 대기 중 제안은
   최대 5건이다.
+
+## 7a. spec import 뒤의 자동 실행 제안 (claunch-dwwyx)
+
+planner 블록을 가진 마일스톤 명세를 import 하면 끝에 그 에픽의 `milestone` 실행 제안이 하나
+만들어진다. 사람은 알림 카드(알림 종류 `fleet`)의 **열기**로 워커 수와 프로필을 확인하고
+시작한다. import 자신은 스케줄러나 워커를 만들지 않는다.
+
+- 경로는 둘이고 같은 함수(`fleet_api.import_proposal`)를 부른다. `#/spec` 의 import 버튼은
+  `POST /api/spec/import` 응답의 `fleet_proposal` 에, `claunch spec import` 는
+  `POST /api/fleet/import-proposal` 을 불러 `fleet proposal: <status> — <이유>` 한 줄로 결과를
+  받는다. 결과 `status` 는 `filed`·`skipped`·`refused` 셋이다.
+- 제안의 `launch` 는 `{workspace, inputs: {epic: <명세 이름>}, project?, default_profile?}` 이다.
+  import 에 프로필을 주었으면 그 값이 루트 프로필 기본값이 된다. 제안 시점의 판정(7절의
+  `check_launch`·후보 대조·사전 점검)이 그대로 돌고, 실패하면 `refused` 와 점검 행을 돌려준다.
+  import 자체는 성공으로 남는다.
+- 제안을 내지 않는 경우(`skipped`, 이유를 함께 돌려준다):
+  - 그 에픽이 닫혔거나 열린 범위 이슈가 0건이다(`milestone.state`).
+  - 같은 에픽의 `milestone` 제안이 이미 `pending`·`launching` 이다.
+  - 같은 에픽의 스케줄러가 이미 돌고 있다(`milestone` 실행 기록의 루트 세션이 살아 있음).
+    응답의 `running` 에 그 실행 기록과 루트 세션을 싣고, 실행 중인 Fleet 을 보라고 적는다.
+- 제안한 세션은 import 한 에이전트 세션이고, 사람의 import 이면 `spec-import`
+  (`fleet_proposals.SPEC_IMPORT`)이다. `spec-import` 제안에는 스레드 메시지와 터미널 결과 블록이
+  없고(받을 세션이 없다), 세션당 대기 제안 5건 한도와 같은 프리셋 재제안의 `superseded` 처리를
+  받지 않는다 — 에픽마다 제안이 하나씩 서야 한다. 같은 에픽의 중복은 위의 `skipped` 가 막는다.
+- 일반 작업 명세(`spec: 1`)의 `mesh`·`leader`·`agents` 는 Fleet 실행 제안의 기본값으로 해석한다
+  (`docs/work-spec.md`). 세션을 만드는 경로는 Fleet 하나로 정한다. 지금 import 가 그 명세의
+  세션을 직접 띄우는 동작은 후속 이슈 claunch-3qj6c 가 Fleet 제안으로 옮긴다.

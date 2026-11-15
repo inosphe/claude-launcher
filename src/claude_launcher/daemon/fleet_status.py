@@ -149,7 +149,10 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
     planner: dict = {}
     rows: List[dict] = []
     if kinds & {"milestone", "planner"}:
-        spec = str((rec.get("inputs") or {}).get(fleet.planner_source(preset or {}) or "spec") or "")
+        # A record from before claunch-dwwyx keeps the value under the run
+        # input's name (``spec``); normalize_inputs moves it to ``epic``.
+        given = fleet.normalize_inputs(preset or {}, {"inputs": dict(rec.get("inputs") or {})})
+        spec = str(given["inputs"].get(fleet.planner_source(preset or {}) or "spec") or "")
         ms: Dict[str, object] = {"spec": spec, "error": "", "rows": [], "state": None}
         try:
             if not spec:

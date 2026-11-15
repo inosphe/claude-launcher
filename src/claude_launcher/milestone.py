@@ -191,6 +191,69 @@ def planner_of(board, epic: str) -> dict:
     return rec
 
 
+#: The planner fields a person may change on the epic (claunch-dwwyx): the
+#: work values a Fleet launch shows and never takes as input. The connection
+#: identity (``format``, ``kind``, ``workspace``, ``project``, ``milestone``)
+#: is the import's and is not edited here.
+PLANNER_EDITABLE = ("candidate_test", "command", "server", "repo",
+                    "base_branch", "integration_branch")
+PLANNER_CHANGED = "PLANNER CHANGED"
+
+
+def _replace_section(body: str, heading: str, text: str) -> str:
+    """``body`` with the text under ``heading`` (up to the next ``## ``)
+    replaced by ``text``; appended as a new section when there is none."""
+    lines = (body or "").splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == heading:
+            end = next((j for j in range(i + 1, len(lines)) if lines[j].startswith("## ")),
+                       len(lines))
+            tail = lines[end:]
+            return "\n".join([*lines[:i + 1], text, *([""] + tail if tail else [])]).rstrip() + "\n"
+    return (body or "").rstrip() + f"\n\n{heading}\n{text}\n"
+
+
+def set_planner(board, name: str, changes: Dict[str, str], *, by: str) -> dict:
+    """Change work values in the epic's recorded planner block and leave a
+    board comment that says so (claunch-dwwyx, requirement 6: a one-off
+    test command is an edit of the epic, not a Fleet input). Every key must
+    be one of :data:`PLANNER_EDITABLE` and every value non-empty. A value
+    equal to the recorded one changes nothing. Answers ``{epic, changed:
+    [{key, old, new}]}``; ``changed`` empty means the board was not written.
+
+    The import compares the planner block on a rerun and refuses one that
+    differs (``workspec_import`` preflight), so an edit made here is seen,
+    named, by the next import of the same spec."""
+    bad = sorted(set(changes) - set(PLANNER_EDITABLE))
+    if bad:
+        raise MilestoneError(f"planner: {', '.join(bad)} cannot be changed here; "
+                             f"one of {', '.join(PLANNER_EDITABLE)}")
+    empty = sorted(k for k, v in changes.items() if not str(v or "").strip())
+    if empty:
+        raise MilestoneError(f"planner: an empty value for {', '.join(empty)}")
+    if not str(by or "").strip():
+        raise MilestoneError("planner: --by names who changed it (it goes on the board)")
+    epic = find_epic(board, name)
+    body = board.show(epic["id"]).get("description") or ""
+    current = workspec_import.recorded_planner(body)
+    if not isinstance(current, dict):
+        raise MilestoneError(f"{epic['id']}: the epic records no readable planner block")
+    changed = [{"key": k, "old": str(current.get(k) or ""), "new": str(v).strip()}
+               for k, v in changes.items() if str(current.get(k) or "") != str(v).strip()]
+    if not changed:
+        return {"epic": epic["id"], "changed": []}
+    new = dict(current)
+    for c in changed:
+        new[c["key"]] = c["new"]
+    board.update(epic["id"], "--description", _replace_section(
+        body, workspec_import.PLANNER_HEADING, workspec_import.planner_block(new)))
+    board.comment(epic["id"], f"{PLANNER_CHANGED} by {by.strip()}: " + "; ".join(
+        f"{c['key']}: {c['old']!r} -> {c['new']!r}" for c in changed)
+        + ". 같은 명세를 다시 import 하면 import 가 이 차이를 이유로 거절한다 — "
+          "명세 쪽을 같은 값으로 고치거나 이 값을 되돌린 뒤 import 한다.")
+    return {"epic": epic["id"], "changed": changed}
+
+
 def children(board, name: str, epic: str) -> List[dict]:
     """The epic's direct children (parent-child dependents), as list rows
     (labels, assignee, status, type)."""

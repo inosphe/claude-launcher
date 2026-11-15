@@ -111,6 +111,10 @@ def started_sessions(log) -> list:
             if isinstance(r, dict) and r.get("do") == "spawn" and r.get("detail")]
 
 
+#: Session statuses that mean a scheduler is no longer running.
+GONE = ("exited", "unknown", "")
+
+
 def _default_board(board_dir: str):
     return milestone.CliBoard(board_dir)
 
@@ -447,32 +451,141 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         return web.json_response(reply)
 
     # ------------------------------------------------------------ proposals
-    def proposal_ready(doc: dict, launch: dict):
-        """(launch, resolved, error response) for a proposal whose shape
+    def proposal_check(doc: dict, launch: dict):
+        """(launch, resolved, error, extra) for a proposal whose shape
         already passed (claunch-ijzb9): its choice inputs are checked against
         the workspace board's candidates -- an epic id given for a spec name
         is resolved to that name -- and the preset's checks run as the launch
-        would run them. A proposal that would be refused at the start button
-        is refused here, to the agent that made it."""
+        would run them. ``error`` is ``""`` when it can start; ``extra`` the
+        fields its refusal carries."""
+        launch = fleet.normalize_inputs(doc, launch)
         if any(it.get("candidates") for it in fleet.declared_inputs(doc)):
             b, _where, err = board_of(str(launch.get("workspace") or "").strip())
             if b is None:
-                return launch, [], fail(400, f"cannot check the choice inputs: {err}",
-                                        launch_error=True, errors=[err])
+                return launch, [], f"cannot check the choice inputs: {err}", \
+                    {"launch_error": True, "errors": [err]}
             launch, resolved, errs = fleet_preflight.resolve_choices(doc, launch, b)
             if errs:
-                return launch, resolved, fail(400, "; ".join(errs), launch_error=True,
-                                              errors=errs)
+                return launch, resolved, "; ".join(errs), {"launch_error": True, "errors": errs}
         else:
             resolved = []
         checked = run_preflight(doc, launch)
         if not checked["ok"]:
             red = [c for c in checked["checks"] if not c["ok"]]
-            return launch, resolved, fail(
-                400, "preflight failed: " + "; ".join(
-                    f"{c['label']}: {c['detail']}" for c in red),
-                preflight_error=True, preflight=checked["checks"])
-        return launch, resolved, None
+            return launch, resolved, "preflight failed: " + "; ".join(
+                f"{c['label']}: {c['detail']}" for c in red), \
+                {"preflight_error": True, "preflight": checked["checks"]}
+        return launch, resolved, "", {}
+
+    def proposal_ready(doc: dict, launch: dict):
+        """:func:`proposal_check` as (launch, resolved, error response): a
+        proposal that would be refused at the start button is refused here,
+        to the agent that made it."""
+        launch, resolved, err, extra = proposal_check(doc, launch)
+        return launch, resolved, (fail(400, err, **extra) if err else None)
+
+    def running_for(epic_name: str) -> Optional[dict]:
+        """The latest recorded milestone launch for ``epic_name`` whose root
+        session is still alive, or None."""
+        lookup = fleet_status._default_lookup(app)
+        try:
+            doc = fleet.get_preset(fleet.MILESTONE_NAME)[0]
+        except fleet.FleetError:
+            return None
+        for rec in fleet_launches.list_records(fleet_launches.MAX_LIST):
+            if rec.get("preset") != fleet.MILESTONE_NAME or not rec.get("ok"):
+                continue
+            given = fleet.normalize_inputs(doc, {"inputs": dict(rec.get("inputs") or {})})
+            if str(given["inputs"].get(fleet.planner_source(doc)) or "") != epic_name:
+                continue
+            root = next(iter(rec.get("sessions") or []), "")
+            info = lookup(root) if root else None
+            if info and str(info.get("status") or "") not in GONE:
+                return {"launch": rec.get("id"), "root": root, "mesh": rec.get("mesh"),
+                        "status": info.get("status")}
+        return None
+
+    def import_proposal(doc: dict, *, profile: str = "", session: str = "") -> Optional[dict]:
+        """After a spec import (claunch-dwwyx, requirement 4): for a
+        milestone spec, file one Fleet proposal for its epic so the person
+        only checks the worker count and starts it. Answers ``None`` for a
+        spec that is not a milestone spec, else ``{status, why, ...}`` with
+        status ``filed`` (``proposal``), ``skipped`` (a pending proposal for
+        the epic, a live scheduler over it -- ``running`` names it -- a
+        closed epic, no open scope) or ``refused`` (it could not start;
+        ``why`` is the reason). Nothing here raises: the import stands."""
+        if not doc.get("planner"):
+            return None
+        name = str(doc.get("name") or "")
+        workspace = str(doc.get("workspace") or "").strip()
+        try:
+            preset = fleet.get_preset(fleet.MILESTONE_NAME)[0]
+            b, _where, err = board_of(workspace)
+            if b is None:
+                return {"status": "refused", "why": err}
+            epic = milestone.find_epic(b, name)
+            if epic.get("status") == "closed":
+                return {"status": "skipped", "epic": epic["id"],
+                        "why": f"에픽 {epic['id']} 이 닫혀 있다"}
+            st = milestone.state(b, name)
+            open_scopes = st["scopes"] - len(st["closed"])
+            if open_scopes <= 0:
+                return {"status": "skipped", "epic": epic["id"],
+                        "why": f"에픽 {epic['id']} 에 열린 범위 이슈가 없다"}
+            for row in proposals.list():
+                if row.get("status") not in fleet_proposals.OPEN \
+                        or row.get("preset") != fleet.MILESTONE_NAME:
+                    continue
+                given = fleet.normalize_inputs(preset, row.get("launch") or {})
+                if str((given.get("inputs") or {}).get("epic") or "") == name:
+                    return {"status": "skipped", "epic": epic["id"], "proposal": row,
+                            "why": f"이 에픽의 제안 {row['id']} 이 이미 대기 중이다"}
+            live = running_for(name)
+            if live:
+                return {"status": "skipped", "epic": epic["id"], "running": live,
+                        "why": f"이 에픽의 스케줄러 {live['root']} 가 이미 실행 중이다"
+                               f"(실행 기록 {live['launch']}, Fleet 현황 탭)"}
+            launch = {"workspace": workspace, "inputs": {"epic": name}}
+            if doc.get("project"):
+                launch["project"] = str(doc["project"])
+            if profile:
+                launch["default_profile"] = profile
+            errs = fleet.check_launch(preset, launch)
+            if errs:
+                return {"status": "refused", "epic": epic["id"], "why": "; ".join(errs)}
+            launch, _resolved, why, extra = proposal_check(preset, launch)
+            if why:
+                return {"status": "refused", "epic": epic["id"], "why": why,
+                        **({"preflight": extra["preflight"]} if "preflight" in extra else {})}
+            row = proposals.submit(
+                session=session or fleet_proposals.SPEC_IMPORT, preset=fleet.MILESTONE_NAME,
+                launch=launch, supersede=False,
+                reason=f"명세 {name} 를 import 했다 — 에픽 {epic['id']}, 열린 범위 "
+                       f"{open_scopes}개. 워커 수와 프로필을 확인하고 실행한다.")
+            return {"status": "filed", "epic": epic["id"], "proposal": row,
+                    "why": f"Fleet 실행 제안 {row['id']} 을 올렸다"}
+        except fleet_proposals.ProposalRefused as exc:
+            return {"status": "refused", "why": exc.message}
+        except (fleet.FleetError, milestone.MilestoneError, OSError) as exc:
+            return {"status": "refused", "why": str(exc)}
+
+    app["fleet_import_proposal"] = import_proposal
+
+    async def post_import_proposal(request):
+        """``POST /api/fleet/import-proposal`` -- the CLI's ``claunch spec
+        import`` asks for the same proposal the #/spec import files in
+        process: ``{name, workspace, project?, profile?}``."""
+        actor = actors.from_request(request)
+        body = await body_of(request)
+        doc = {"name": str(body.get("name") or ""), "planner": True,
+               "workspace": str(body.get("workspace") or ""),
+               "project": str(body.get("project") or "")}
+        if not doc["name"]:
+            return fail(400, "'name' (the milestone spec's) is required")
+        session = str(actor.get("name") or "") if actor.get("kind") == actors.AGENT else ""
+        out = await asyncio.to_thread(import_proposal, doc,
+                                      profile=str(body.get("profile") or ""), session=session)
+        return web.json_response({"ok": True, "fleet_proposal": out})
 
     def refused(exc: fleet_proposals.ProposalRefused) -> web.Response:
         return fail(exc.status, exc.message, **exc.extra)
@@ -564,6 +677,7 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
     app.router.add_get("/api/fleet/proposals", list_proposals)
     app.router.add_post("/api/fleet/proposals", propose)
     app.router.add_get("/api/fleet/proposals/{rid}", get_proposal)
+    app.router.add_post("/api/fleet/import-proposal", post_import_proposal)
     app.router.add_post("/api/fleet/proposals/{rid}/decline", decline)
     app.router.add_post("/api/fleet/proposals/{rid}/withdraw", withdraw)
     # The status view of a recorded launch and its actions (claunch-n5fvj).

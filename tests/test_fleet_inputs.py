@@ -53,10 +53,12 @@ def test_the_milestone_preset_asks_for_its_spec_as_a_declared_input():
     board's milestone epics, so the task row is optional."""
     rows = {r["key"]: r for r in fleet.launch_inputs(MILESTONE)}
     assert rows["task"]["required"] is False
-    spec = rows["inputs.spec"]
-    assert (spec["kind"], spec["required"], spec["candidates"]) == \
+    epic = rows["inputs.epic"]
+    assert (epic["kind"], epic["required"], epic["candidates"]) == \
         ("choice", True, "milestone-epics")
-    assert rows["inputs.candidate_test"]["required"] is True
+    # The candidate test is the epic's, read from its planner block and
+    # shown only (claunch-dwwyx): no field for it.
+    assert "inputs.candidate_test" not in rows and "inputs.spec" not in rows
 
 
 def test_a_launch_the_tab_sends_is_accepted():

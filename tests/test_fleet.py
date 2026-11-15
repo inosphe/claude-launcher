@@ -203,8 +203,10 @@ def test_the_milestone_preset_is_a_scheduler_over_pending_workers():
 
 
 def test_the_milestone_root_makes_no_epic_and_takes_the_spec_name():
-    inputs = {"spec": "shelter-M1", "candidate_test": "./gradlew test"}
-    out = fleet.expand(MILESTONE, {**LAUNCH, "task": "", "inputs": inputs})
+    # The Fleet input is the epic; the run's start input keeps its name
+    # ``spec`` (``as: spec``, claunch-dwwyx).
+    inputs = {"spec": "shelter-M1"}
+    out = fleet.expand(MILESTONE, {**LAUNCH, "task": "", "inputs": {"epic": "shelter-M1"}})
     assert out["spec"]["issues"] == []
     root, w = out["spec"]["agents"]
     assert root["inputs"] == inputs

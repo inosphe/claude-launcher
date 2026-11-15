@@ -14,6 +14,13 @@
 spawn, 연결이 한 번에 실행된다. 명세 하나가 메시 하나를 이루며, 리더는 import
 시점에 새로 띄울 수도 있고(own) 기존 세션을 공유할 수도 있다(shared).
 
+경계(claunch-dwwyx): **spec 은 보드에 기록되는 일감 정의만 담고, Fleet 은 보드의 에픽 1개를
+가리켜 실행 자원만 정한다.** 이 기준에서 명세의 `mesh`·`leader`·`agents` 는 Fleet 실행 제안의
+기본값이고, 세션을 만드는 경로는 Fleet(`docs/fleet.md`) 하나다. 마일스톤 명세의 스케줄러와
+워커는 이미 Fleet 에서만 뜬다: import 는 끝에 그 에픽의 Fleet 실행 제안을 낸다(`docs/fleet.md` 7a절).
+일반 명세의 import 가 위의 세션 spawn 을 아직 직접 실행하는 부분은 후속 이슈 claunch-3qj6c 가
+Fleet 제안으로 옮긴다. 그때까지 아래 6절의 6–9단계는 지금 동작 그대로다.
+
 예시: `docs/examples/work-spec.example.yaml`. 테스트: `tests/test_workspec.py`.
 
 ## 1. gds6 issue-gen 이 내는 것
@@ -251,7 +258,16 @@ planner:
 ```
 
 스케줄러가 쓰는 선택 키 하나가 있다: `candidate_test` — 병합 후보에서 돌릴 시험 명령
-(`docs/milestone.md` 3절). 위 열 칸과 달리 검사하지 않는다.
+(`docs/milestone.md` 3절). 위 열 칸과 달리 검사하지 않는다. 이 값은 에픽 본문에 기록된 것
+하나만 쓰인다. Fleet 실행 폼은 이 값을 표시만 하고, 다른 명령이 필요하면
+`claunch milestone planner --spec <이름> --set candidate_test='<명령>'` 으로 보드의 에픽을
+고친다(`docs/milestone.md` 2절 「한 번만 다른 시험 명령」). 고친 뒤 같은 명세를 다시 import
+하면 아래 재import 검사가 planner 차이로 거절하므로 명세 파일도 함께 고친다.
+
+마일스톤 명세의 import 는 스케줄러와 워커를 만들지 않는다. 끝에 그 에픽의 Fleet `milestone` 실행 제안을
+하나 내고, 사람이 알림 카드에서 워커 수와 프로필을 확인해 시작한다(`docs/fleet.md` 7a절).
+에픽이 닫혔거나 열린 범위가 없거나, 같은 에픽의 제안이 대기 중이거나 스케줄러가 이미 돌고
+있으면 제안을 내지 않고 그 이유를 돌려준다.
 
 claunch 는 이 절을 **해석하지 않는다.** 위 열 칸이 있는지(`format` 은 정수, 나머지는 빈칸
 아닌 문자열)만 검사하고, 다른 키는 그대로 실어 나른다. **인증 정보는 받지 않는다**: 키 이름의

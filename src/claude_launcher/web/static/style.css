@@ -13412,6 +13412,12 @@ body[data-page="timeline"] #notice-head { display: none; }
 .fl-pf-ok .fl-pf-mark { color: color-mix(in srgb, var(--fl-worker) 75%, var(--fl-text)); }
 .fl-pf-bad .fl-pf-mark, .fl-pf-bad .fl-pf-detail { color: color-mix(in srgb, var(--fl-bad) 70%, var(--fl-text)); }
 .fl-pf-detail { color: var(--fl-muted); }
+.fl-epic-summary { border: 1px solid var(--fl-line); border-radius: 6px; padding: 8px 10px; }
+.fl-epic-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin-bottom: 6px; }
+.fl-epic-list { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; }
+.fl-epic-list dt { color: var(--fl-muted); }
+.fl-epic-list dd { margin: 0; font-family: var(--mono, monospace); overflow-wrap: anywhere; }
+.fl-epic-empty { color: color-mix(in srgb, var(--fl-bad) 70%, var(--fl-text)); }
 /* What the last launch started (fleet-page.js, startedPanel): a panel of its
    own above the tree, because "what is up now" is a different question from
    "what would start". The mark is a shape as well as a colour, so the panel

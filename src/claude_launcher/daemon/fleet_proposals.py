@@ -65,6 +65,11 @@ KEEP_SETTLED = 60
 #: Pending proposals one session may hold at once (across presets).
 MAX_PENDING_PER_SESSION = 5
 REASON_MAX = 2000
+#: The proposer of a proposal a spec import files on its own (claunch-dwwyx)
+#: when no session imported it -- a person on #/spec or in their own shell.
+#: No terminal is told and no thread is opened for it: the notification card
+#: is the person's way to it, and the import's answer names its id.
+SPEC_IMPORT = "spec-import"
 
 
 class ProposalRefused(Exception):
@@ -166,7 +171,8 @@ class FleetProposals:
 
     def _changed(self, row: dict, *, tell: bool) -> None:
         self._save()
-        if tell and self._notify is not None and row.get("session"):
+        if tell and self._notify is not None and row.get("session") \
+                and row.get("session") != SPEC_IMPORT:
             try:
                 row["told"] = bool(self._notify(row["session"], outcome_message(row)))
             except Exception:  # noqa: BLE001 -- the outcome stands without the note
@@ -204,16 +210,19 @@ class FleetProposals:
         return row
 
     # ------------------------------------------------------------- writing
-    def submit(self, *, session: str, preset: str, launch: dict, reason: str = "") -> dict:
+    def submit(self, *, session: str, preset: str, launch: dict, reason: str = "",
+               supersede: bool = True) -> dict:
         """File a proposal (already checked by the caller against the
-        preset). A pending one from ``session`` for ``preset`` is superseded."""
+        preset). A pending one from ``session`` for ``preset`` is superseded
+        unless ``supersede`` is false (a spec import's proposals are one per
+        epic, and the import checks there is none pending for it)."""
         session = str(session or "").strip()
         if not session:
             raise ProposalRefused(400, "a proposal is filed by a session")
         older = [r for r in self.records.values()
                  if r.get("session") == session and r.get("status") == PENDING]
-        replaced = [r for r in older if r.get("preset") == preset]
-        if len(older) - len(replaced) >= MAX_PENDING_PER_SESSION:
+        replaced = [r for r in older if r.get("preset") == preset] if supersede else []
+        if session != SPEC_IMPORT and len(older) - len(replaced) >= MAX_PENDING_PER_SESSION:
             raise ProposalRefused(429, f"{session} already has {len(older)} pending fleet "
                                        "proposals; withdraw one first")
         row = {"id": "fp-" + secrets.token_hex(4), "session": session,
@@ -339,6 +348,8 @@ class ThreadMirror:
         if store is None:
             return None
         session, rid = row.get("session"), row.get("id")
+        if session == SPEC_IMPORT:
+            return None   # no session to hold the thread; the card stands
         ref = THREAD_REF + str(rid)
         if row.get("status") == PENDING:
             if store.by_ref(session, ref) is not None:
