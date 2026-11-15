@@ -11,10 +11,10 @@
   <div class="brand">결정 타임라인</div>
   <div class="chips">
     <button id="chip-open" class="chip chip-open" title="사용자의 결정을 기다리는 항목 수. 누르면 가장 오래된 항목으로 이동합니다">대기 결정 <b id="n-open">–</b> <span id="n-split" class="split"></span></button>
-    <span class="chip" title="표시 구간 안의 결정 수(처리됨 포함)">이 구간의 결정 <b id="n-dec">–</b></span>
+    <span class="chip" title="표시 기간 안에 시작한 결정 수(처리됨 포함). 표시 기간 이전에 시작해 아직 대기 중인 결정은 메인 줄 왼쪽의 「표시 기간 이전부터 대기」 블록에 모입니다">이 기간의 결정 <b id="n-dec">–</b></span>
   </div>
   <div class="controls">
-    <label>구간
+    <label title="결정을 시작 시각으로 거르는 범위입니다. 이 기간 밖에서 시작한 결정은 그리지 않고, 아직 대기 중인 것만 메인 줄 왼쪽 블록과 ←/→ 순회의 첫 지점에 모입니다">표시 기간
       <select id="hours">
         <option value="6">6시간</option>
         <option value="24" selected>24시간</option>
@@ -26,7 +26,7 @@
     <label title="레인을 묶는 기준. 세션 위상은 세션을 레인으로 두고 spawn 부모가 자식보다 위에 오도록(부모-자식 트리) 정렬하며, 밴드는 카테고리 노드입니다. project·mesh와 이슈 카테고리는 레인을 beads 이슈로 두고 이슈 트리를 위상 정렬합니다">묶음
       <select id="group"><option value="session" selected>세션 위상 · 카테고리</option><option value="pm">이슈 · project · mesh</option><option value="cat">이슈 · 카테고리</option></select>
     </label>
-    <label title="마지막 활동(출력·입력·종료) 시각이 이 범위 안인 세션만 봅니다">최근 활동
+    <label title="세션의 마지막 활동(출력·입력·종료)이 이 범위 안에 있는 세션만 봅니다. 「내가 볼 세션만」을 켠 동안에만 적용됩니다">세션 활동 기준
       <select id="active"><option value="1">1시간</option><option value="6">6시간</option><option value="24" selected>24시간</option><option value="72">3일</option><option value="0">제한 없음</option></select>
     </label>
     <label>메인 표시
@@ -51,10 +51,11 @@
       <span><i class="g g-user"></i>사용자가 처리</span>
       <span><i class="g g-other"></i>다른 경로로 닫힘</span>
       <span><i class="g g-ext"></i>대시보드에서 처리</span>
+      <span><i class="g g-ign"></i>무시됨</span>
       <span><i class="g g-land"></i>착지 상태</span>
       <span><i class="g g-span"></i>테스트 창 대기</span>
       <span><i class="g g-hold"></i>창 점유</span>
-      <span class="hint">←/→: 모든 결정(완료 포함) · Shift+←/→: 대기 결정만 · o: 패널 · 휠: 레인 스크롤 · Shift+휠/드래그/아래 스크롤바: 시간 이동 · Ctrl+휠: 확대</span>
+      <span class="hint">←/→: 표시 기간 안의 모든 결정(완료 포함)과 「표시 기간 이전부터 대기」 한 지점 · Shift+←/→: 대기 결정만(무시한 결정 제외) · o: 패널 · 휠: 레인 스크롤 · Shift+휠/드래그/아래 스크롤바: 시간 이동 · Ctrl+휠: 확대</span>
     </div>
   </section>
   <aside id="panel">

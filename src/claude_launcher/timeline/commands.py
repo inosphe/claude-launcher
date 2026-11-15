@@ -191,12 +191,31 @@ def restart_answer(ledger: Ledger, body: dict):
     return f"/api/daemon/restart-request/{decision}", {}, row["key"], row["session"]
 
 
+def decision_ignore(ledger: Ledger, body: dict):
+    """Ignore a decision, or take the mark off (user, 2026-11-15 th-e526d4:
+    「무시하고 싶은 '결정'도 ... 쉬프트+화살표에 선택되지 않도록 ignore 버튼」).
+    The decision keeps its place on the canvas and in the full ←/→ walk, so
+    nothing is sent to the daemon and the decision's own state does not move —
+    only the ledger's ignore table is written."""
+    key = str(body.get("key") or "")
+    if not key:
+        raise CommandError(400, "key is required")
+    row = ledger.event(key)
+    if row is None or row["kind"] != "decision":
+        raise CommandError(404, f"no decision with key {key}")
+    raw = body.get("ignored")
+    on = True if raw is None else bool(raw)
+    ledger.set_ignored(key, on)
+    return None, {"key": key, "ignored": on}, None, row["session"]
+
+
 COMMANDS: Dict[str, Callable] = {
     "gate.answer": gate_answer,
     "qa.answer": qa_answer,
     "ask.answer": ask_answer,
     "thread.reply": thread_reply,
     "thread.ack": thread_ack,
+    "decision.ignore": decision_ignore,
     "session.input": session_input,
     "kill.answer": kill_answer,
     "spawn.answer": spawn_answer,

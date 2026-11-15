@@ -322,7 +322,9 @@
       if (state.open) render();
     }
     try {
-      const data = await fetchJson(`/api/threads/${encodeURIComponent(id)}`);
+      // mark_read=1: the person is reading this conversation in the dashboard,
+      // so the timeline closes what they have now seen (th-e526d4)
+      const data = await fetchJson(`/api/threads/${encodeURIComponent(id)}?mark_read=1`);
       if (seq !== state.detailSeq || !state.open) return;
       state.detail = data;
       keepDetail(data);

@@ -225,12 +225,13 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     let doc = {};
     if (p.startsWith("/api/threads/forkable?session=")) doc = forkCapDoc;
     else if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: threads.slice(), open: 1, agent_seq: 2};
-    else if (/^\/api\/threads\/th-1\?after=/.test(p)) {
-      const after = Number(p.split("after=")[1]);
+    else if (p.startsWith("/api/threads/th-1?")) {
+      // the pane reads with mark_read=1 (th-e526d4), so the query is not only `after`
+      const after = Number((/after=(\d+)/.exec(p) || [0, 0])[1]);
       doc = {thread: threads[0], messages: messages["th-1"].filter((m) => m.seq > after)};
-    } else if (/^\/api\/threads\/th-2\?after=/.test(p)) {
+    } else if (p.startsWith("/api/threads/th-2?")) {
       doc = {thread: threads[1], messages: []};
-    } else if (/^\/api\/threads\/th-new\?after=/.test(p)) {
+    } else if (p.startsWith("/api/threads/th-new?")) {
       doc = {thread: threads.find((t) => t.id === "th-new"), messages: []};
     } else if (p === "/api/threads/th-1/messages") {
       doc = {message: {seq: 3}, delivered: true, hold: postHold};
@@ -265,6 +266,8 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   assert.deepEqual(rendered, ["<b>why json?</b>", "because tools"], "both authors go through the markdown renderer");
   assert.ok(msgs.every((m) => m.querySelector(".th-msg-body").classList.contains("md")));
   assert.deepEqual(JSON.parse(store.get("k")), {"th-1": 2}, "showing a thread reads it");
+  assert.match(calls.find((c) => c[0] === "GET" && c[1].startsWith("/api/threads/th-1?"))[1],
+               /mark_read=1/, "the pane's read marks the thread read for the timeline (th-e526d4)");
 
   // ctrl+j: a newline at the caret, nothing posted (claunch-e7z8z)
   const box = host.querySelector(".th-compose .th-text");
@@ -854,7 +857,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   const keptMsgs = host.querySelectorAll(".th-msg").length;
   assert.ok(keptMsgs >= 2, "the kept conversation is drawn before the read answers");
   await settle();
-  assert.ok(calls.filter((c) => c[1].startsWith("/api/threads/th-1?")).every((c) => c[1] !== "/api/threads/th-1?after=0"),
+  assert.ok(calls.filter((c) => c[1].startsWith("/api/threads/th-1?")).every((c) => !c[1].startsWith("/api/threads/th-1?after=0")),
     "the conversation is not read from the start again");
   assert.equal(host.querySelectorAll(".th-msg").length, keptMsgs, "nothing is drawn twice");
   P.unmount();
@@ -868,7 +871,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   assert.equal(host.querySelectorAll(".th-msg").length, keptMsgs, "the kept conversation first");
   await settle();
   assert.deepEqual(calls.map((c) => c[1]).filter((u) => u.startsWith("/api/threads/th-1?")),
-    [`/api/threads/th-1?after=${lastSeq}`], "only what came after the kept messages is read");
+    [`/api/threads/th-1?after=${lastSeq}&mark_read=1`], "only what came after the kept messages is read");
   assert.equal(host.querySelectorAll(".th-msg").length, keptMsgs + 1, "the new reply is appended");
   P.unmount();
   // a session this page load has not shown reads its remembered thread
@@ -878,7 +881,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   calls.length = 0;
   P.mount(host, "s3", {api, storageKey: "k"});
   assert.equal(host.querySelectorAll(".th-item").length, 0, "nothing kept: no list before the answer");
-  assert.deepEqual(calls.map((c) => c[1]).sort(), ["/api/threads/th-1?after=0", "/api/threads?session=s3"],
+  assert.deepEqual(calls.map((c) => c[1]).sort(), ["/api/threads/th-1?after=0&mark_read=1", "/api/threads?session=s3"],
     "list and conversation go out before either answers");
   await settle();
   assert.equal(calls.filter((c) => c[1].startsWith("/api/threads/th-1?")).length, 1, "the early read is used, not repeated");
@@ -931,14 +934,14 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     calls.length = 0;
     host.querySelectorAll(".th-item").find((i) => i.dataset.id === "th-1").fire("click");
     await settle();
-    assert.ok(!calls.some((c) => c[1] === "/api/threads/th-1?after=0"),
+    assert.ok(!calls.some((c) => c[1].startsWith("/api/threads/th-1?after=0")),
       "a click on a kept thread does not read it from the start");
     P.select("th-2");
     await settle();
     calls.length = 0;
     P.select("th-1");
     await settle();
-    assert.ok(!calls.some((c) => c[1] === "/api/threads/th-1?after=0"),
+    assert.ok(!calls.some((c) => c[1].startsWith("/api/threads/th-1?after=0")),
       "select() of a kept thread does not read it from the start");
     assert.equal(onNow(), "th-1");
   }
@@ -1008,8 +1011,8 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       if (failStage) return {ok: false, status: 413, json: async () => ({error: "too big"})};
       doc = {id: `img${++staged}.png`};
     } else if (p.startsWith("/api/threads?session=")) doc = {session: "s3", threads: [imgThread], open: 1, agent_seq: 0};
-    else if (/^\/api\/threads\/th-5\?after=/.test(p)) {
-      const after = Number(p.split("after=")[1]);
+    else if (p.startsWith("/api/threads/th-5?")) {
+      const after = Number((/after=(\d+)/.exec(p) || [0, 0])[1]);
       doc = {thread: imgThread, messages: imgMessages.filter((m) => m.seq > after)};
     } else if (p === "/api/threads/th-5/messages") doc = {message: {seq: 2}, delivered: true};
     else if (p === "/api/threads") doc = {thread: {id: "th-5"}, delivered: true};

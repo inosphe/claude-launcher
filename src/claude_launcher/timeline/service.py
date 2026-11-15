@@ -122,6 +122,17 @@ class TimelineService:
         if self._watch is None or self._watch.done():
             self._watch = asyncio.create_task(self._idle_watch())
 
+    def kick(self) -> None:
+        """Re-read the sources now instead of at the end of the 60s cycle.
+
+        A page that sent a command gets this from ``h_cmd``. A caller outside
+        the timeline pages has no handle on the collector: the dashboard's
+        thread panel marks a thread read, and the collector is what turns that
+        into a closed decision (th-e526d4), so that read asks for the pass
+        through here."""
+        if self._collector is not None:
+            self._collector.kick.set()
+
     async def _idle_watch(self) -> None:
         while self.running:
             await asyncio.sleep(min(60.0, IDLE_STOP))
@@ -252,7 +263,7 @@ class TimelineService:
         except commands.CommandError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=exc.status)
         if self._collector is not None:
-            self._collector.kick.set()  # read-your-writes: re-read the sources now
+            self.kick()  # read-your-writes: re-read the sources now
         return web.json_response(out, status=200 if out["ok"] else 502)
 
     async def h_commands(self, request: web.Request) -> web.Response:

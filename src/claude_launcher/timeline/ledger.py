@@ -60,6 +60,10 @@ CREATE TABLE IF NOT EXISTS issues (
 CREATE TABLE IF NOT EXISTS refs (
   name TEXT PRIMARY KEY, doc TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ignored (
+  key TEXT PRIMARY KEY,
+  at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
 CREATE TABLE IF NOT EXISTS commands (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -150,6 +154,25 @@ class Ledger:
             self.db.execute(f"INSERT INTO {table}({col},doc) VALUES(?,?) ON CONFLICT({col})"
                             f" DO UPDATE SET doc=excluded.doc", (key, text))
             self.version += 1
+
+    def set_ignored(self, key: str, ignored: bool) -> bool:
+        """Mark a decision ignored, or clear that mark (user, 2026-11-15
+        th-e526d4: an ignored decision keeps its place on the canvas but leaves
+        the waiting walk). The decision's state does not change — this is a
+        view preference, kept here so it survives a reload and a second tab."""
+        with self.lock, self.db:
+            if ignored:
+                cur = self.db.execute("INSERT OR IGNORE INTO ignored(key) VALUES(?)", (key,))
+            else:
+                cur = self.db.execute("DELETE FROM ignored WHERE key=?", (key,))
+            changed = cur.rowcount > 0
+            if changed:
+                self.version += 1
+        return changed
+
+    def ignored_keys(self) -> set:
+        with self.lock:
+            return {r["key"] for r in self.db.execute("SELECT key FROM ignored").fetchall()}
 
     # -- writes (command side) -----------------------------------------------
     def log_command(self, command: str, target: str, event_key: Optional[str],
