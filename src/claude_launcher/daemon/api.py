@@ -18773,6 +18773,30 @@ async def h_session_status_checks_refresh(request: web.Request) -> web.Response:
 
 
 async def h_session_capture(request: web.Request) -> web.Response:
+    """What a session's program last painted — plain text, or JSON lines.
+
+    The canvas reads its stopped and restored tiles from here (contract
+    ``claunch-canvas-view-mode-e6w1s`` 2.7 「화면 읽기 라우트」, 4절 3b), and
+    the conditions that make it safe to call on a tile nobody is watching are
+    this route's own shape rather than a second route's:
+
+    * it wakes nothing — a held session is a retired record whose
+      :meth:`~claude_launcher.daemon.session.DeadSession.capture` replays its
+      log, so a read of a held session leaves it held;
+    * it records no visit — :meth:`Session.note_visit` is called by an
+      attaching viewer (``ws.py``), never here, so a picture does not count as
+      somebody having looked in;
+    * it counts as no focus — no ``set_viewer_focused``, so the session's
+      attach-only parking is untouched;
+    * it asks for no history (``?history=1`` is the explicit ask), so the
+      scrollback limit is whatever the session was built with;
+    * how often one tile may ask, and how many sessions one request may name,
+      are the reader's business: ``canvas-page.js`` holds the floor
+      (``SCREEN_EVERY_MS``) and batches the reads through ``POST /api/batch``,
+      whose ``BATCH_MAX`` is the per-request cap.
+
+    ``tests/test_canvas_screen_read.py`` holds the conditions still.
+    """
     session = _session(request)
     history = request.query.get("history") in ("1", "true")
     trim = request.query.get("trim", "1") not in ("0", "false")

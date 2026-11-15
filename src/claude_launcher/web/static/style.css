@@ -4667,10 +4667,21 @@ body.split-float #term-wf {
 .canvas-tile .split-frame-grip:hover {
   background: linear-gradient(135deg, transparent 50%, #58a6ff 50%);
 }
+/* The tile head's ⧉ — the way from a tile to that session's screen. */
 .canvas-tile-screen { font-size: 13px; padding: 2px 6px; }
-/* The state word a tile shows in this stage (contract 4절: content is the
-   status until stage 3b brings the daemon's screen read). */
-.canvas-tile-state { color: #7d8590; font-size: 12px; padding: 10px 2px; }
+/* What a tile that is not attached shows of its session's program (contract
+   2.7 · 4절 3b): the daemon's capture, as text. It scrolls inside the tile
+   rather than shrinking it, and the lines keep the wrap the daemon painted,
+   so a capture and the terminal it came from line up. */
+.canvas-tile-capture {
+  flex: 1 1 auto; min-height: 0; margin: 0; overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px; line-height: 1.25; white-space: pre;
+  padding: 6px 8px; color: #c9d1d9; background: #0a0e14; border-radius: 6px;
+}
+.canvas-tile-capture[hidden] { display: none; }
+/* The state word a tile shows below its screen (contract 4절). */
+.canvas-tile-state { color: #7d8590; font-size: 12px; padding: 6px 2px; }
 .canvas-tile-state[data-state="running"] { color: #3fb950; }
 .canvas-tile-state[data-state="hold"] { color: #d29922; }
 .canvas-tile-state[data-state="exited"],

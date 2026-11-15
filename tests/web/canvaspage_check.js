@@ -13,6 +13,12 @@
      tiles      -- a tile is a pool member with a SplitFrame in it: press
                    raises it and makes it the focused one, ⤢ fills the board,
                    × takes it away, and the state word is the rail's.
+     screens    -- a tile that is not attached shows its session's last
+                   screen, read from the daemon's capture through one
+                   `POST /api/batch` per tick, painted into the tile, never
+                   read twice inside the per-tile floor, and batched rather
+                   than multiplied past the daemon's own cap (contract 2.7 ·
+                   4절 3b).
      budget     -- the preset's N decides how many tiles hold a slot, and the
                    one that loses it says so and gets it back on a press.
      presets    -- two presets keep their own members and boxes, one save does
@@ -134,6 +140,31 @@ function build(o = {}) {
   for (const id of ["canvas-view"]) nodes[id] = node("div");
   const clicks = [];
   const loc = { hash: o.hash || "" };
+  // Time is the test's: a tile's screen read is due or not according to a
+  // floor, and a floor cannot be held still with the wall clock.
+  const clock = o.clock || { t: 1700000000000 };
+  // The reads the page makes. A canvas tile reads its session's screen through
+  // `POST /api/batch` (contract 2.7), so what is recorded here is the request
+  // as it leaves the page.
+  const fetches = [];
+  const answers = o.answers || {};
+  const fetchStub = async (target, init) => {
+    const body = JSON.parse((init && init.body) || "{}");
+    const requested = Array.isArray(body.paths) ? body.paths : [];
+    fetches.push({
+      url: String(target),
+      method: (init && init.method) || "GET",
+      paths: requested,
+    });
+    const reply = {};
+    for (const p of requested) {
+      const name = decodeURIComponent(String(p).split("/")[3] || "");
+      reply[p] = Object.prototype.hasOwnProperty.call(answers, name)
+        ? answers[name]
+        : { lines: [`${name} painted one`, `${name} painted two`], status: "running" };
+    }
+    return { ok: true, status: 200, json: async () => reply };
+  };
   const doc = {
     hidden: !!o.hidden,
     createElement: (tag) => node(tag),
@@ -148,7 +179,8 @@ function build(o = {}) {
     localStorage: storage(store),
     sessionStorage: storage(session),
     console,
-    Math, Date, JSON, Number, String, Array, Object, Set, Map, Boolean,
+    Math, Date: { now: () => clock.t }, JSON, Number, String, Array, Object, Set, Map, Boolean,
+    fetch: fetchStub,
     setTimeout: (fn) => { fn(); return 0; },
     clearTimeout: () => {},
     addEventListener: () => {},
@@ -168,7 +200,7 @@ function build(o = {}) {
   // The one entry point the whole page now goes through, plus its listener.
   vm.runInContext(sliceFn("openSession") + "\n" + sliceFn("bindSessionLinkClicks"), ctx);
   vm.runInContext("bindSessionLinkClicks();", ctx);
-  return { ctx, page: ctx.CanvasPage, nodes, store, session, loc, clicks };
+  return { ctx, page: ctx.CanvasPage, nodes, store, session, loc, clicks, fetches, clock };
 }
 
 /* ---- route ------------------------------------------------------------- */
@@ -526,8 +558,126 @@ check("the stylesheet carries the page and its tiles",
 check("the harness is registered where they all are",
       topology.includes('"canvaspage_check.js"'), true);
 
-if (failures) {
-  console.error(`${failures} check(s) failed`);
-  process.exit(1);
+/* ---- the screen of a stopped tile (contract 2.7 · 4절 3b) ---------------
+   A tile that is not attached shows its session's last screen, read from the
+   daemon's capture through `POST /api/batch`. Three things have to hold, and
+   the third is why this section runs on promises while the rest of the file
+   runs on the spot: the request leaves the page in one batch, the answer is
+   painted a microtask later, and the per-tile floor keeps a tile from asking
+   on every dashboard tick. */
+const settle = async (n = 8) => {
+  for (let i = 0; i < n; i += 1) await Promise.resolve();
+};
+
+async function checkScreens() {
+  const clock = { t: 1700000000000 };
+  const built = build({ clock });
+  const { ctx, page, fetches } = built;
+  page.open("claunch");
+  const view = ctx.document.getElementById("canvas-view");
+  const tileOf = (name) => findAll(view, "canvas-tile").find((t) => t.dataset.session === name);
+  page.openTile("s1");
+  page.openTile("s3");
+  fetches.length = 0;
+
+  page.refresh();
+  await settle();
+  check("the dashboard's tick asks for the tiles' screens",
+        fetches.length === 1 && fetches[0].method === "POST" && fetches[0].url === "/api/batch",
+        fetches);
+  check("...one capture path per tile",
+        (fetches[0] || { paths: [] }).paths.join(",") ===
+          "/api/sessions/s1/capture?format=json,/api/sessions/s3/capture?format=json",
+        (fetches[0] || { paths: [] }).paths);
+
+  const painted = tileOf("s1") && findAll(tileOf("s1"), "canvas-tile-capture")[0];
+  check("the answer is painted into the tile",
+        !!painted && painted.hidden === false &&
+        /s1 painted one/.test(painted.textContent) && /s1 painted two/.test(painted.textContent),
+        painted && [painted.hidden, painted.textContent]);
+  check("...and the state word stays beside it",
+        /running/.test(findAll(tileOf("s1"), "canvas-tile-state")[0].text),
+        findAll(tileOf("s1"), "canvas-tile-state")[0].text);
+
+  // The floor: a second tick inside it costs nothing.
+  clock.t += 1000;
+  page.refresh();
+  await settle();
+  check("a tile inside the floor is not read again", fetches.length === 1, fetches.length);
+  clock.t += 4000;
+  page.refresh();
+  await settle();
+  check("...and one past the floor is", fetches.length === 2, fetches.length);
+
+  // A session the daemon does not list has no screen to ask for.
+  page.openTile("ghost");
+  clock.t += 5000;
+  page.refresh();
+  await settle();
+  const asked = (fetches[fetches.length - 1] || { paths: [] }).paths.join(",");
+  check("a tile naming a session this daemon does not list is not read",
+        !/ghost/.test(asked) && /s1/.test(asked), asked);
+  check("...and it keeps its state word alone",
+        findAll(tileOf("ghost"), "canvas-tile-capture")[0].hidden === true,
+        findAll(tileOf("ghost"), "canvas-tile-capture")[0].hidden);
+
+  // An empty answer is not a blank screen either.
+  const quiet = build({ clock: { t: 1700000000000 }, answers: { s1: { lines: [] } } });
+  quiet.page.open("claunch");
+  quiet.page.openTile("s1");
+  quiet.page.refresh();
+  await settle();
+  check("an answer with no lines leaves the state word showing",
+        findAll(findAll(quiet.ctx.document.getElementById("canvas-view"), "canvas-tile")[0],
+                 "canvas-tile-capture")[0].hidden === true, true);
+
+  // More tiles than one request may carry go out as more requests.
+  const many = build({
+    clock: { t: 1700000000000 },
+    sessions: Array.from({ length: 30 }, (_, i) => ({
+      name: `t${i + 1}`, status: "running", project: "claunch",
+    })),
+  });
+  many.page.open("claunch");
+  for (let i = 1; i <= 30; i += 1) many.page.openTile(`t${i}`);
+  many.fetches.length = 0;
+  many.page.refresh();
+  await settle(40);
+  const sizes = many.fetches.map((f) => f.paths.length);
+  check("past the cap the tiles go out as more batches, never as more requests",
+        many.fetches.length === 2 && sizes.every((n) => n <= 24) &&
+        sizes.reduce((a, b) => a + b, 0) === 30, sizes);
+
+  // A tab nobody is looking at reads nothing.
+  const away = build({ clock: { t: 1700000000000 }, hidden: true });
+  away.page.open("claunch");
+  away.page.openTile("s1");
+  away.fetches.length = 0;
+  away.page.refresh();
+  await settle();
+  check("a hidden tab reads no screens", away.fetches.length === 0, away.fetches.length);
 }
-console.log("canvaspage_check: all checks passed");
+
+/* The cap the canvas writes down is the daemon's own, not a second ceiling. */
+{
+  const apiPy = fs.readFileSync(path.join(STATIC, "../../daemon/api.py"), "utf8");
+  const apiCap = Number((apiPy.match(/^BATCH_MAX = (\d+)/m) || [])[1]);
+  const pageCap = Number((app.match(/^const BATCH_MAX = (\d+);/m) || [])[1]);
+  const canvasCap = Number((canvasSrc.match(/^  const SCREEN_BATCH_MAX = (\d+);/m) || [])[1]);
+  check("the canvas's per-request cap is the daemon's own",
+        canvasCap > 0 && canvasCap === apiCap && canvasCap === pageCap,
+        { canvasCap, apiCap, pageCap });
+  check("the canvas holds a per-tile read floor",
+        /const SCREEN_EVERY_MS = \d+;/.test(canvasSrc), true);
+}
+
+checkScreens().then(() => {
+  if (failures) {
+    console.error(`${failures} check(s) failed`);
+    process.exit(1);
+  }
+  console.log("canvaspage_check: all checks passed");
+}).catch((err) => {
+  console.error(err && err.stack ? err.stack : err);
+  process.exit(1);
+});

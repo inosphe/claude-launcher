@@ -59,6 +59,19 @@ globalThis.CanvasPage = (() => {
   const STEP = 26;            // cascade offset for a tile that opens by itself
   const DEFAULT_W = 460;
   const DEFAULT_H = 300;
+  // How often one tile may read its session's screen (2.7 「타일당 조회 주기의
+  // 하한」, fixed in 3b). A stopped tile is a picture, not a stream: the floor
+  // keeps N tiles from becoming N polls a second on a daemon that also pumps
+  // every attached terminal, and `refresh()` — which runs after the page's own
+  // dashboard poll — is what asks whether a tile is due.
+  const SCREEN_EVERY_MS = 5000;
+  // How many sessions one request may carry. It is the daemon's own cap for
+  // `POST /api/batch` (`BATCH_MAX` in daemon/api.py, and the page's copy in
+  // app.js), which is the value 3b settled on for the screen-read route: the
+  // transport already answers "how many sessions may one request name", so
+  // this is not a second ceiling. `tests/web/canvaspage_check.js` reads both
+  // files and fails when the three drift apart.
+  const SCREEN_BATCH_MAX = 24;
 
   let host = null;            // #canvas-view
   let head = null;            // the bar above the board
@@ -478,6 +491,12 @@ globalThis.CanvasPage = (() => {
       openInSessionScreen(name);
     });
     t.frame.lead.append(toScreen);
+    // What the session's program last painted, for a tile that is not
+    // attached (2.7 · 4절 3b). Hidden until a read answers, so a tile with no
+    // screen looks exactly as it did in 1단계: the state word alone.
+    t.screen = el("pre", "canvas-tile-capture");
+    t.screen.hidden = true;
+    t.frame.body.append(t.screen);
     t.frame.body.append(el("div", "canvas-tile-state"));
     t.frame.grip.addEventListener("pointerdown", (ev) => startDrag(ev, t, "size"));
     t.frame.head.addEventListener("pointerdown", (ev) => startDrag(ev, t, "move"));
@@ -506,6 +525,81 @@ globalThis.CanvasPage = (() => {
     }
     t.frame.lead.dataset.state = row ? (row.status || "") : "missing";
     t.frame.lead.title = row ? `${t.session} — ${word}` : `${t.session} — 이 데몬에 없는 세션`;
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* the screens of stopped tiles (2.7 「화면 읽기 라우트」 · 4절 3b)      */
+  /* ---------------------------------------------------------------- */
+
+  /* The route is the daemon's own capture — `GET /api/sessions/{name}/capture
+     --format json` — which already meets the conditions 2.7 lists for a screen
+     read: it wakes nothing, records no visit and counts as no focus.
+     `tests/test_canvas_screen_read.py` holds those still. What 3b adds here is
+     the reading: the route existed, and nothing called it for a tile. */
+  function screenPath(name) {
+    return `/api/sessions/${encodeURIComponent(name)}/capture?format=json`;
+  }
+
+  /* Several reads on one connection. A browser holds six to one origin and
+     the terminal needs one of them, so a tile per request is how a canvas
+     starves its own socket — the reason `POST /api/batch` exists. A batch
+     carries at most `SCREEN_BATCH_MAX` paths; more tiles go out as more
+     batches, never as more connections. */
+  async function readSlice(slice) {
+    const paths = slice.map((d) => screenPath(d.name));
+    let answers = null;
+    try {
+      const resp = await fetch(base() + "api/batch", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ paths }),
+      });
+      if (resp.ok) answers = await resp.json();
+    } catch {
+      answers = null;     // the next due tick tries again; nothing is kept
+    }
+    slice.forEach((d, i) => {
+      const value = answers ? answers[paths[i]] : null;
+      paintScreen(d.t, value && Array.isArray(value.lines) ? value.lines : null);
+    });
+  }
+
+  function paintScreen(t, lines) {
+    if (!t || !t.screen) return;
+    if (!lines || !lines.length) {
+      // No screen is not a blank screen: the tile falls back to the state
+      // word it had before this stage, so a stopped session and an unknown
+      // one do not both look like an empty terminal.
+      t.screen.textContent = "";
+      t.screen.hidden = true;
+      return;
+    }
+    // The daemon trims the blank tail itself (`trim` defaults to on), so the
+    // lines that arrive are the painted rows and nothing below them.
+    t.screen.textContent = lines.join("\n");
+    t.screen.hidden = false;
+  }
+
+  async function readScreens() {
+    if (!active) return;
+    const now = Date.now();
+    const due = [];
+    for (const [name, t] of tiles) {
+      // A session this daemon does not list has no screen to ask for — that
+      // is the `missing` tile of 2.2, and it stays a state word.
+      if (!record(name)) continue;
+      if (now - (t.readAt || 0) < SCREEN_EVERY_MS) continue;
+      // Claimed before the request, not after: two dashboard ticks must not
+      // both read the same tile, and a refused read still spends its floor.
+      t.readAt = now;
+      due.push({ name, t });
+    }
+    // Awaiting one batch at a time keeps a big canvas from opening N requests
+    // at once; the batches are sequential and each is one connection.
+    for (let i = 0; i < due.length; i += SCREEN_BATCH_MAX) {
+      await readSlice(due.slice(i, i + SCREEN_BATCH_MAX));
+    }
   }
 
   function focusTile(name) {
@@ -717,12 +811,17 @@ globalThis.CanvasPage = (() => {
     location.hash = "#/s/" + encodeURIComponent(name);
   }
 
-  /* Repaint from the dashboard's poll, with no request of its own. */
+  /* Repaint from the dashboard's poll, with no request of its own — and ask
+     for the screens that are due on the same tick (2.7: a tile reads at most
+     once per `SCREEN_EVERY_MS`). The read is not awaited: this call is the
+     dashboard's tick, and a canvas that made it wait on five screens would
+     hold up everything else the tick draws. */
   function refresh() {
     if (!active || doc().hidden === true) return;
     for (const [key, t] of tiles) paintState(t, pool.isSuspended(key));
     fillAddPick();
     drawCount();
+    readScreens();
   }
 
   return {
