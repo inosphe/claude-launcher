@@ -22252,12 +22252,69 @@ function showTermNotice(msg) {
   }, ttl * 1000);
 }
 
-function handleFrame(msg) {
-  if (msg.type === "pong") {
-    if (typeof linkPong === "function") linkPong();
-    return;
-  }
-  if (msg.type === "shutdown") {
+/* The session screen's one terminal, seen as a view. `#term-view` (the
+   fieldset in index.html) is the box; `TermView` is the frame rules, and they
+   live in term-view.js so a canvas tile can hold the same rules over its own
+   grid (contract `claunch-canvas-view-mode-e6w1s` 3절 0b).
+
+   What stays here is what belongs to this screen: the name the link log
+   records, the size chips, the input strip, and the state itself —
+   `sizeOwner`, `attachedPid`, the buffer/mouse/scroll regime the wheel reads.
+   The view reads and writes all of it through these accessors, so a frame
+   changes exactly what it changed before this was extracted. */
+const sessionTermView = TermView.create({
+  /* Every hook below is a closure so this module-level construction touches
+     nothing but `TermView`: a page that loads app.js without a terminal still
+     loads, and a harness that slices this region needs only the module and the
+     few page functions its own frames reach. */
+  term: () => term,
+  fit: () => fitView(),
+  refitSoon: (delay) => refitSoon(delay),
+  onExit: (by, detail) => endSession(by, detail),
+  onRevive: (by, detail) => reviveSession(by, detail),
+  focused: () => true,
+  status: (status) => setStatusBadge(status),
+  owns: {
+    owner: { get: () => sizeOwner, set: (v) => { sizeOwner = !!v; } },
+    held: { get: () => sizeHeld, set: (v) => { sizeHeld = !!v; } },
+  },
+  attach: {
+    pid: { get: () => attachedPid, set: (v) => { attachedPid = v; } },
+    boot: { get: () => attachedBoot, set: (v) => { attachedBoot = v; } },
+  },
+  scroll: {
+    alt: { get: () => altScreen, set: (v) => { altScreen = !!v; } },
+    mouse: { get: () => mouseTracking, set: (v) => { mouseTracking = !!v; } },
+    offset: { get: () => scrollOffset, set: (v) => { scrollOffset = v || 0; } },
+  },
+  name: () => currentName,
+  sizeChip: () => renderSizeChip(),
+  scrollChip: () => updateScrollChip(),
+  input: () => refreshTermInput(),
+  lineSync: (name, force) => {
+    if (typeof loadLineSync === "function") loadLineSync(name, force);
+  },
+  flush: (same) => flushInput(same),
+  linkLog: (kind, detail) => {
+    if (typeof linkLog === "function") linkLog(kind, detail);
+  },
+  notice: (msg) => showTermNotice(msg),
+  applyLineSync: (msg) => applyLineSync(msg),
+  screen: () => terminalOnScreen(),
+  pageFocused: () => document.hasFocus(),
+  pageHidden: () => document.hidden,
+  resync: () => resyncTerminal(),
+  guard: (fn) => {
+    applyingRemoteResize = true;
+    try { fn(); } finally { applyingRemoteResize = false; }
+  },
+  repaint: () => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "repaint" }));
+    }
+  },
+  pong: () => { if (typeof linkPong === "function") linkPong(); },
+  shutdown: (msg) => {
     // The daemon wrote this before it stopped answering, so this page knows
     // the outage was asked for instead of inferring it from silence
     // (claunch-9akgh). `restart` says which: a successor is coming, or the
@@ -22277,144 +22334,11 @@ function handleFrame(msg) {
           "to the next one, and this page re-reads everything when it answers"
       );
     }
-    return;
-  }
-  if (msg.type === "init") {
-    // Seed the grid with the session's current size without echoing it back;
-    // the fit below sends this viewer's own size as the single resize.
-    applyingRemoteResize = true;
-    try { term.resize(msg.cols, msg.rows); }
-    finally { applyingRemoteResize = false; }
-    // The seeded grid may be another viewer's (an attach in a maximized
-    // terminal): render it whole right now, before the refit below claims
-    // the size — a 50ms flash of a grid overflowing its box is still a
-    // scrollbar someone can see.
-    fitView();
-    // Is this the same program we were talking to before the link dropped? A
-    // respawn — or a daemon restart that relaunched the session — keeps the
-    // name and replaces the child, and the pid alone cannot say so across a
-    // restart, since a retired record keeps the pid it last had.
-    const same = attachedPid !== null
-      && msg.pid === attachedPid
-      && (!msg.boot_id || !attachedBoot || msg.boot_id === attachedBoot);
-    attachedPid = msg.pid || null;
-    attachedBoot = msg.boot_id || null;
-    // Whether this socket starts on a live child is the first fact a
-    // "session ended" over a running session is traced back to.
-    if (typeof linkLog === "function") {
-      linkLog("term.init", { session: currentName, pid: attachedPid, boot: attachedBoot,
-                             status: msg.status, exited: !!msg.exited, same });
-    }
-    // A daemon from before size ownership sends no `owner`: every viewer
-    // sized the session then, so this one does too.
-    sizeOwner = msg.owner !== false;
-    sizeHeld = true;
-    renderSizeChip();
-    setStatusBadge(msg.status);
-    refreshTermInput();
-    if (currentName && typeof loadLineSync === "function") loadLineSync(currentName, true);
-    flushInput(same);
-    // Adopt the viewer's size once attached.
-    refitSoon(50);
-    // A fresh socket always starts live, in whatever buffer the program is
-    // drawing — and with whoever owns the mouse still owning it.
-    altScreen = !!msg.alt;
-    mouseTracking = !!msg.mouse;
-    scrollOffset = 0;
-    updateScrollChip();
-    // ...unless there is no program there at all. A viewer landing on a
-    // session that had ALREADY finished (#/s/<name> for a killed one) never
-    // receives an `exit` frame — that one is published by a child ending, and
-    // this child ended before anybody subscribed — so the init flag is the
-    // only telling there is. Reading it is what keeps this terminal out of a
-    // loop: the repaint above hands xterm the program's own mouse modes back
-    // (?1003h — any-event tracking is in a claude session's final screen), so
-    // without it a mouse MOVEMENT over the terminal writes to a child that is
-    // gone, the daemon ends the socket on it, and the link answers a close it
-    // takes for an outage by reconnecting, repainting, and being closed again
-    // a moment later. That loop is what a reader sees as a terminal that will
-    // not sit still.
-    // ...and a live one is the same word for the other direction: the child
-    // this socket is on is running, so nothing about this terminal is over.
-    // The flag is not only the socket's, though — snapshotAttach sets it from
-    // an ended record, and the poll then replaces the snapshot with this live
-    // terminal once the record shows a running session. That record carries
-    // the same pid, so termInputEnded's "the poll lagging an `exit` frame"
-    // branch held "session ended — a line sent now is queued ..." up over a
-    // running session for as long as the reader stayed on it (claunch-8d9fg;
-    // the link log shows `term.init ... exited=false` followed by
-    // `input.verdict ... ended=true why="record running, same pid"
-    // by="snapshot"`). The daemon's own word for this socket's child lifts it.
-    if (msg.exited) endSession("init", { status: msg.status, code: msg.exit_code });
-    else reviveSession("init", { status: msg.status });
-  } else if (msg.type === "buffer") {
-    altScreen = !!msg.alt;
-    if (!altScreen) {
-      // The TUI left the alternate screen: xterm's own scrollback takes over
-      // for the wheel, and the daemon has already unfrozen us (ws.py).
-      scrollOffset = 0;
-    }
-    updateScrollChip();
-  } else if (msg.type === "mouse") {
-    // The program took the mouse, or gave it back. Either way the wheel
-    // changes hands; the daemon has already unfrozen us if it had to.
-    mouseTracking = !!msg.tracking;
-    if (mouseTracking) scrollOffset = 0;
-    updateScrollChip();
-  } else if (msg.type === "scrolled") {
-    // The daemon's clamped answer to a scroll control — the truth for the
-    // chip and for sendInput's snap-to-live.
-    scrollOffset = msg.offset || 0;
-    updateScrollChip();
-  } else if (msg.type === "state") {
-    setStatusBadge(msg.status);
-    refreshTermInput();
-  } else if (msg.type === "size_owner") {
-    // The size changed hands. Losing it needs nothing more here: the new
-    // owner's grid arrives as the `resize` frame below, and is mirrored.
-    sizeOwner = !!msg.owner;
-    sizeHeld = !!msg.held;
-    renderSizeChip();
-    // The owner left and nobody sizes the session: the viewer on screen
-    // claims it with its own size.
-    if (!sizeHeld && terminalOnScreen() && !document.hidden) refitSoon(50);
-  } else if (msg.type === "resize") {
-    if (term.cols === msg.cols && term.rows === msg.rows) {
-      // This viewer's own claim echoing back, or no news. Filtering on the
-      // dims (rather than on visibility, as this used to) is also what keeps
-      // a stale echo over the relay from churning the grid.
-    } else if (sizeOwner && document.hasFocus() && terminalOnScreen()) {
-      // This viewer holds the size and something else set it (the REST
-      // resize, a daemon restart): take it back. Only the owner does this,
-      // and only one viewer is the owner, so nothing answers back.
-      resyncTerminal();
-    } else {
-      // Not the viewer in use: mirror the claimed grid — it is the daemon's
-      // truth, and a grid that disagrees with the PTY wraps every long line
-      // into garble — then shrink the glyphs until the whole of it fits
-      // this box (fitView), and ask for a repaint to fill the new shape.
-      applyingRemoteResize = true;
-      try { term.resize(msg.cols, msg.rows); }
-      finally { applyingRemoteResize = false; }
-      fitView();
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "repaint" }));
-      }
-    }
-  } else if (msg.type === "notice") {
-    showTermNotice(msg);
-  } else if (msg.type === "line_sync") {
-    applyLineSync(msg);
-  } else if (msg.type === "exit") {
-    // Not a broken link: the program finished under this socket. The notice
-    // belongs here rather than in endSession(), because this is the case
-    // where it lands after the program's own last output.
-    endSession("exit", { code: msg.code });
-    term.write(
-      `\r\n\x1b[90m[session exited (code ${msg.code})] ` +
-      `- press "resume" above to relaunch it\x1b[0m\r\n`
-    );
-  }
+  },
+});
+
+function handleFrame(msg) {
+  sessionTermView.handleFrame(msg);
 }
 
 /* The program this terminal is bound to is over — whether it ended under the

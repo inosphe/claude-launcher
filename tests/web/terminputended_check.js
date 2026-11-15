@@ -20,6 +20,15 @@ const src = fs.readFileSync(
   "utf8"
 );
 
+/* The frame rules moved to term-view.js (contract `claunch-canvas-view-mode-e6w1s`
+   3절 0b): the init/exit ordering this file pins is read off that module, and
+   the page's wiring of the two endings is read off app.js. */
+const termViewSrc = fs.readFileSync(
+  process.env.TERMINPUTENDED_TERM_VIEW_JS || path.join(
+    __dirname, "..", "..", "src", "claude_launcher", "web", "static", "term-view.js"),
+  "utf8"
+);
+
 let failures = 0;
 function check(name, cond, extra) {
   if (cond) return;
@@ -27,16 +36,18 @@ function check(name, cond, extra) {
   console.log(`FAIL ${name}${extra === undefined ? "" : ` — ${JSON.stringify(extra)}`}`);
 }
 
-function slice(name) {
-  const start = src.indexOf(`function ${name}(`);
-  if (start < 0) throw new Error(`cannot locate ${name} in app.js`);
+function sliceIn(text, name, where) {
+  const start = text.indexOf(`function ${name}(`);
+  if (start < 0) throw new Error(`cannot locate ${name} in ${where}`);
   let depth = 0;
-  for (let j = src.indexOf("{", start); j < src.length; j++) {
-    if (src[j] === "{") depth++;
-    else if (src[j] === "}") { depth--; if (!depth) return src.slice(start, j + 1); }
+  for (let j = text.indexOf("{", start); j < text.length; j++) {
+    if (text[j] === "{") depth++;
+    else if (text[j] === "}") { depth--; if (!depth) return text.slice(start, j + 1); }
   }
   throw new Error(`unbalanced ${name}`);
 }
+function slice(name) { return sliceIn(src, name, "app.js"); }
+function viewSlice(name) { return sliceIn(termViewSrc, name, "term-view.js"); }
 
 const classes = new Set();
 const FIELD = {
@@ -259,12 +270,16 @@ check("a snapshot that ends again before an init is still lifted by the next one
 ctx.set({ ended: false, rows: [] });
 
 /* The frame wiring: an `init` that says exited ends it, one that does not
-   lifts it. Both are read off the shipped handler. */
+   lifts it. Both are read off the shipped handler, which now lives in
+   term-view.js; the page maps its two endings onto endSession/reviveSession. */
+const viewHandler = viewSlice("handleFrame");
 check("a live init revives the session line",
-      /else reviveSession\("init"/.test(slice("handleFrame")));
+      /else onRevive\("init"/.test(viewHandler));
 check("an exited init still ends it first",
-      slice("handleFrame").indexOf('endSession("init"')
-        < slice("handleFrame").indexOf('reviveSession("init"'));
+      viewHandler.indexOf('ended("init"') < viewHandler.indexOf('onRevive("init"'));
+check("...and the page hands those two endings to endSession and reviveSession",
+      /onExit: \(by, detail\) => endSession\(by, detail\)/.test(src)
+        && /onRevive: \(by, detail\) => reviveSession\(by, detail\)/.test(src));
 
 /* Every place that sets the flag names its origin. */
 for (const [fn, re] of [
@@ -276,10 +291,11 @@ for (const [fn, re] of [
   check(`${fn} records what ended the session`, re.test(slice(fn)));
 }
 check("the init frame is logged with pid, boot and exited",
-      /linkLog\("term\.init", \{[^}]*pid: attachedPid[^}]*exited: !!msg\.exited/.test(src));
+      /linkLog\("term\.init", \{[^}]*pid: pid\.get\(\)[^}]*exited: !!msg\.exited/.test(viewHandler)
+        && /linkLog: \(kind, detail\) => \{[\s\S]{0,120}linkLog\(kind, detail\)/.test(src));
 check("an init that says exited ends the session as \"init\"",
-      /if \(msg\.exited\) endSession\("init"/.test(src));
-check("an exit frame ends the session as \"exit\"", /endSession\("exit"/.test(src));
+      /if \(msg\.exited\) ended\("init"/.test(viewHandler));
+check("an exit frame ends the session as \"exit\"", /ended\("exit"/.test(viewHandler));
 
 /* --- the poll repaints the line, on screen or not ----------------------- */
 /* refreshSessions is too wide to slice into a stub world (its rail rebuild
