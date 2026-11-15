@@ -137,9 +137,22 @@ ${sections.map((f) =>
 ).join("\n")}
 `;
 
+
+/* The window pool the page reads its numbers and rules from
+   (claunch-canvas-implement-lntx1) is a page script like app.js, so the
+   sandbox gets its own fresh copy per world — the same way it gets a fresh
+   slice of app.js. */
+const poolFile = path.join(STATIC, "float-pool.js");
+const loadPool = () => new Function(`return (
+${
+  fs.readFileSync(poolFile, "utf8")
+    .replace(/^globalThis\.FloatPool = /m, "").trim().replace(/;$/, "")
+}
+)`)();
+
 const ctx = {};
 new Function(
-  "exports", "el", "view", "built", "localStorage", "BASE", "bump",
+  "exports", "el", "view", "built", "localStorage", "BASE", "bump", "FloatPool",
   stubs
   + sliceTo("const SESSLAYOUT_KEY =", "function clampSplitRatio(")
   + slice("clampSplitRatio") + slice("loadSessLayouts")
@@ -150,7 +163,7 @@ Object.assign(exports, {
   render: renderSession, tabs: sessDetailTabs, layout: sessLayoutFor,
   setLayout: setSessLayout, SUBTABS: DETAIL_SUBTABS,
 });`
-)(ctx, el, view, built, localStorage, "/", () => refreshed++);
+)(ctx, el, view, built, localStorage, "/", () => refreshed++, loadPool());
 
 const data = { session: { name: "coder1", cols: 80, rows: 24 }, meshes: [] };
 

@@ -36,6 +36,19 @@ function sliceFn(name) {
   throw new Error("unbalanced " + name);
 }
 
+
+/* The window pool the page reads its numbers and rules from
+   (claunch-canvas-implement-lntx1) is a page script like app.js, so the
+   sandbox gets its own fresh copy per world — the same way it gets a fresh
+   slice of app.js. */
+const poolFile = path.join(STATIC, "float-pool.js");
+const loadPool = () => new Function(`return (
+${
+  fs.readFileSync(poolFile, "utf8")
+    .replace(/^globalThis\.FloatPool = /m, "").trim().replace(/;$/, "")
+}
+)`)();
+
 let failures = 0;
 function check(name, cond, extra) {
   if (cond) return;
@@ -154,7 +167,7 @@ function build(o = {}) {
   const ctx = {};
   new Function(
     "exports", "$", "document", "BASE", "localStorage", "MOBILE_MQ",
-    "el", "refitSoon", "refreshSession", "calls",
+    "el", "refitSoon", "refreshSession", "calls", "FloatPool",
     prelude +
     sliceTo("const SESSLAYOUT_KEY =", "/* Bind the terminal to a session") +
     sliceLine("let splitWasCanvas") +
@@ -164,7 +177,7 @@ function build(o = {}) {
     expose
   )(ctx, (id) => nodes[id], { body }, "/", storage,
     { matches: !!o.narrow }, el, () => calls.refits++,
-    () => calls.refreshed++, calls);
+    () => calls.refreshed++, calls, loadPool());
   return { ctx, nodes, body, store, calls };
 }
 

@@ -30,6 +30,19 @@ const STATIC = path.join(
 const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
 const html = fs.readFileSync(path.join(STATIC, "index.html"), "utf8");
 
+/* The window pool the page reads its numbers and rules from
+   (claunch-canvas-implement-lntx1) is a page script like app.js, so the
+   sandbox gets its own fresh copy per world — the same way it gets a fresh
+   slice of app.js. */
+const poolFile = path.join(STATIC, "float-pool.js");
+const loadPool = () => new Function(`return (
+${
+  fs.readFileSync(poolFile, "utf8")
+    .replace(/^globalThis\.FloatPool = /m, "").trim().replace(/;$/, "")
+}
+)`)();
+
+
 let failures = 0;
 function check(name, cond, extra) {
   if (cond) return;
@@ -644,6 +657,7 @@ sandbox.window.removeEventListener = (type, fn) => {
 sandbox.addEventListener = sandbox.window.addEventListener;
 sandbox.removeEventListener = sandbox.window.removeEventListener;
 
+sandbox.FloatPool = loadPool();
 const ctx = vm.createContext(sandbox);
 try {
   vm.runInContext(src, ctx, { filename: "app.js" });
