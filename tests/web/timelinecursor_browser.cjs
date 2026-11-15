@@ -19,8 +19,10 @@
         walks the decisions;
      6. a decision that started before the range is one stop, not a walk of
         its own: Shift+← from the oldest decision in the range lands on the
-        「표시 기간 이전부터 대기」 block, both ends hold still, and the time
-        view stops before the range's left edge leaves the screen;
+        「표시 기간 이전부터 대기」 block, both ends hold still, an automatic
+        move stops at the range's own from (t0 >= from, no margin), and the
+        shaded strip left of the range appears only when a hand pan goes back
+        before it;
      7. a filter change re-places the selection: a 묶음 change moves the lane
         highlight to the decision's new lane, and a filter that drops the
         selection moves it to the first waiting decision of the new view;
@@ -297,10 +299,31 @@ const state = (page) => page.evaluate(() => ({
     assert.equal(s.backlog, true, "← at the oldest decision in the range lands on the block");
     assert.match(s.pos, /표시 기간 이전부터 대기 1건/, `cursor position: ${s.pos}`);
     assert.match(s.title, /표시 기간\(24시간\) 이전에 생겨/, `panel: ${s.title}`);
-    assert.ok(s.t0 >= s.from - (s.t1 - s.t0) * 0.11 - 1,
-      `the view stops at the range's left edge (t0 ${s.t0} vs from ${s.from})`);
+    assert.ok(s.t0 >= s.from - 1,
+      `an automatic move stops at the range's own from, with no margin (t0 ${s.t0} vs from ${s.from})`);
+    assert.equal(await page.evaluate(() => document.querySelectorAll(".outrange").length), 0,
+      "a move that stays inside the range draws no out-of-range strip");
+
+    // the strip belongs to looking further back by hand: a drag past the range
+    // shades and names it, and no walk ever has to
+    const box = await page.$eval("#canvas", (e) => {
+      const r = e.getBoundingClientRect();
+      return { x: r.x, y: r.y, w: r.width, h: r.height };
+    });
+    const panY = box.y + Math.min(box.h - 80, 400);
+    const panX = box.x + box.w * 0.5;
+    await page.mouse.move(panX, panY);
+    await page.mouse.down();
+    await page.mouse.move(panX + 260, panY, { steps: 12 });
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+    const panned = await state(page);
+    assert.ok(panned.t0 < panned.from,
+      `a hand pan goes back before the range (t0 ${panned.t0} vs from ${panned.from})`);
     assert.equal(await page.evaluate(() => document.querySelectorAll(".outrange").length > 0), true,
-      "the strip left of the range is drawn");
+      "the strip left of the range is drawn once a hand pan shows it");
+    assert.equal(await page.evaluate(() => [...document.querySelectorAll(".outrange-text")]
+      .some((e) => /표시 기간 밖/.test(e.textContent))), true, "the strip is named");
 
     await page.keyboard.press("Shift+ArrowLeft");
     await page.waitForTimeout(400);

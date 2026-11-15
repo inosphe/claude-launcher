@@ -1010,13 +1010,14 @@ function selectStop(s, save = true) {
 /* Moving the cursor glides the view so the selected point lands on a fixed
    anchor: 45% across the time axis and 40% down the lane area. Every move
    re-anchors, so consecutive moves read as one continuous pan (th-4c735a).
-   Since th-e526d4 the glide stops before the range's left edge leaves the
-   screen: the strip to the left of 「표시 기간」 is shaded and named, and the
-   backlog block is drawn at its edge. Panning and zooming by hand are not
-   limited — looking further back is a different act from walking. */
+   Since th-e526d4 the glide never puts the range's left edge off-screen: it
+   stops at t0 == 「표시 기간」's from, so no automatic move — a walk, a chip,
+   the entry focus — shows time the filter excludes. Panning and zooming by
+   hand are not limited: dragging past the range shades and names the strip
+   to its left, because looking further back is a different act from walking
+   (s6535-rev, claunch-ue1q6.3: the floor is from itself, not a margin). */
 const GLIDE_MS = 480;
-const RANGE_FLOOR = 0.10;   // the range's left edge stays this far into the view
-function rangeFloor() { return Date.parse(st.view.from) - (st.t1 - st.t0) * RANGE_FLOOR; }
+function rangeFloor() { return Date.parse(st.view.from); }
 function revealSelected() {
   const w = st.t1 - st.t0;
   const viewH = st.height - AXIS_H - MAIN_H;
