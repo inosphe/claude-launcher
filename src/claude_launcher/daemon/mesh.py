@@ -2064,6 +2064,41 @@ class MeshManager:
                 )
         return out
 
+    def candidate_meshes(self, session: str) -> List[dict]:
+        """Every mesh this daemon could add ``session`` to, as
+        ``{name, project, member_count, joined, handle}``.
+
+        This is the list a create form offers beside the main mesh pick
+        (claunch-lrdva), and it is read from the same roster the create reads
+        a requested name against — so a name chosen here cannot be one the
+        create would refuse as unknown.
+
+        ``joined`` is what the caller usually wants to know: the extras exist
+        to put a child in a team its parent already works in. ``handle`` is
+        the caller's own handle in that mesh when it has one, so that a form
+        can say the child will answer to the same name there.
+
+        Sorted by name, like :meth:`list`, because a form's rows should not
+        reorder when the roster is rebuilt.
+        """
+        mine = {
+            row["mesh"]: row
+            for row in self.meshes_for_session(session)
+        }
+        out: List[dict] = []
+        for mesh in self.list():
+            row = mine.get(mesh.name)
+            out.append(
+                {
+                    "name": mesh.name,
+                    "project": mesh.project or projects.DEFAULT,
+                    "member_count": len(mesh.members),
+                    "joined": row is not None,
+                    "handle": (row or {}).get("handle", ""),
+                }
+            )
+        return out
+
     def _session_index(self) -> Dict[str, List[Tuple[Mesh, Member]]]:
         """session -> [(mesh, member)] for every roster row, in the order
         :meth:`meshes_for_session` has always answered in (meshes by key,

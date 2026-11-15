@@ -599,6 +599,7 @@ CHECKS = [
         "leak_check.js",
         "pingbox_check.js",
         "newform_check.js",
+        "secondarymesh_check.js",
         "provider_warning_check.js",
         "decisionstack_check.js",
         "pollselect_check.js",
@@ -839,6 +840,7 @@ BROWSER_CHECKS = [
         "faultfirst_browser.cjs",
         "sessiontooltip_browser.cjs",
         "skipconfirm_browser.cjs",
+        "meshpayload_browser.cjs",
         "timelinecursor_browser.cjs",
         "bootroute_browser.cjs",
 ]

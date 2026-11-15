@@ -357,7 +357,10 @@ TOOLS = [
                         "is created as your child. A root ask runs on YOUR "
                         "profile (its harness and model): it does not carry "
                         "'harness', 'model', 'effort' or 'args', and its "
-                        "worktree is always a fresh one, not a name you pick"
+                        "worktree is always a fresh one, not a name you pick. "
+                        "It cannot carry 'meshes' either — a root session "
+                        "joins one mesh — and asking for both is refused "
+                        "rather than silently dropping the list"
                     ),
                 },
                 "reason": {
@@ -680,6 +683,61 @@ TOOLS = [
                     "type": "string",
                     "description": "the child's reasoning effort. Gated by spawn.allow_args",
                 },
+                "meshes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "further meshes to enrol the child in BESIDE 'mesh' "
+                        "(claunch-lrdva): 'mesh' is still the child's main "
+                        "team — it decides the handle, the role and the "
+                        "briefing — and each name here adds a second "
+                        "membership under the SAME handle and role. The rail "
+                        "shows the extras as badges. A name this daemon does "
+                        "not know is refused before anything is created; a "
+                        "join that fails for another reason (a taken handle, "
+                        "a remote grant still pending) does NOT fail the "
+                        "spawn — the child is created in its main mesh and "
+                        "the answer carries a 'warnings' entry naming the "
+                        "mesh that did not land. Naming 'meshes' without "
+                        "'mesh' is refused: there would be no main team to "
+                        "take the handle from. It cannot travel with 'root', "
+                        "which is refused: a top-level session's spec carries "
+                        "no secondary teams, so an approved root ask would "
+                        "drop the list"
+                    ),
+                },
+                "validate": {
+                    "type": "boolean",
+                    "description": (
+                        "STEP 1 of the two-step spawn (claunch-lrdva): check "
+                        "the request and create NOTHING. The answer carries "
+                        "'warnings' and 'errors' instead of a session. Do "
+                        "this first whenever you are unsure of the "
+                        "arrangement — it is the same check the person's form "
+                        "runs before it offers Create, and it costs nothing. "
+                        "If both lists are empty, go straight to the normal "
+                        "call (step 2 needs nothing special). If there are "
+                        "warnings and you mean to proceed anyway, call again "
+                        "without 'validate' and add 'ignore_warnings: true'. "
+                        "If there are errors you cannot proceed at all — fix "
+                        "what they name and check again"
+                    ),
+                },
+                "ignore_warnings": {
+                    "type": "boolean",
+                    "description": (
+                        "STEP 2 with the warnings acknowledged: create the "
+                        "child even though 'validate' said something about "
+                        "it. This is what makes a warning dismissible and an "
+                        "error not — it exempts WARNINGS ONLY. An error (the "
+                        "landing receiver could not be checked at all) is "
+                        "still refused with this set, because 'nobody could "
+                        "determine where this work lands' is not a fact to "
+                        "push past. The answer echoes the warnings you "
+                        "dismissed in a 'warnings_ignored' field, so the "
+                        "record says the warning was seen and overridden"
+                    ),
+                },
             },
             "required": [],
         },
@@ -691,9 +749,14 @@ TOOLS = [
             "may spawn, which fields you are allowed to choose, the "
             "registered workspaces (directories) you may send a child to — a "
             "worktree is a checkout inside one, not another name for it, and "
-            "spawn asks for it separately — and "
+            "spawn asks for it separately — "
             "'child_cflow' — the workflow your next child starts on if you "
-            "spawn without naming one ('' = none). Call this before spawning "
+            "spawn without naming one ('' = none) — and the meshes this "
+            "daemon could put a child in BESIDE its main one, as 'meshes' "
+            "({name, project, member_count, joined, handle}), the exact "
+            "names 'spawn''s 'meshes' accepts. 'parent_meshes' is where YOU "
+            "are a member: an extra is usually a team you already work in, "
+            "and 'joined' repeats that per row. Call this before spawning "
             "rather than provoking a refusal. 'blocked_by' is what actually "
             "refuses; 'soft_blocked_by' is the child cap, which warns and "
             "lets the spawn through. Its count is the RUNNING children — an "
@@ -1715,8 +1778,19 @@ _SPAWN_KEYS = (
     # delegating to a cheaper model preset names one (claunch-yl0to)
     "model", "effort",
     "fork", "tools", "project", "prompt_packs", "workflow_version", "workflow_params",
-    "cflow_inputs", "root", "reason",
+    "cflow_inputs", "root", "reason", "meshes",
 )
+
+
+#: Offered fields the TOOL consumes and never forwards (claunch-lrdva). They
+#: shape *how* the call is made, not what the child is: ``validate`` asks for
+#: step 1 instead of a create, and ``ignore_warnings`` is the acknowledgement
+#: that lets step 2 through. They are deliberately absent from
+#: :data:`_SPAWN_KEYS`, which is what keeps them off the wire — sending either
+#: to the daemon would be a body key the create ignores, the silent no-op
+#: ``tests/test_mesh.py``'s forwarded-field test exists to catch. The tuple is
+#: how that test tells a deliberate switch from an undeclared drop.
+_SPAWN_SWITCHES = ("validate", "ignore_warnings")
 
 
 #: Offered fields that reach the API under another name. The case they share:
@@ -1796,11 +1870,93 @@ def _fleet_propose(args: dict) -> dict:
 
 
 def _spawn(args: dict) -> dict:
+    """The two-step spawn (claunch-lrdva).
+
+    ``validate`` is step 1: POST the same body to the check route and return
+    its ``{warnings, errors}`` without creating anything. Every other call is
+    step 2 — the real create — and it carries an extra obligation that the
+    route alone cannot enforce, because the route has no notion of an agent
+    having *seen* a warning: a caller that asked us to ignore warnings must
+    have been shown them first. So step 2 runs the check itself, refuses on an
+    error, records the warnings it is about to override, and only then posts
+    the create.
+
+    That ordering is what makes the two grades mean what they say. Without
+    it, ``ignore_warnings: true`` would be indistinguishable from never
+    checking at all, and the warnings would be decoration.
+    """
     payload = {k: args[k] for k in _SPAWN_KEYS if args.get(k) not in (None, "")}
     for offered, (key, value) in _SPAWN_RENAMED.items():
         if args.get(offered):
             payload[key] = value
-    return _client().post(f"/api/sessions/{_session()}/children", payload)
+    child = f"/api/sessions/{_session()}/children"
+    # A `root` ask cannot carry `meshes`, and saying so is the tool's job
+    # (claunch-lrdva review). The daemon builds a root session's spec from
+    # ROOT_SPEC_KEYS, which has no `meshes`: an approved root ask would drop
+    # the list without a word, and the person who picked "root" on the card
+    # would get a one-team session out of a two-team request. Refusing here is
+    # the alternative to a silent no-op -- the same class of defect
+    # `tests/test_mesh.py::test_every_offered_spawn_field_is_forwarded` exists
+    # to catch, caught one layer earlier where the caller can still act.
+    if args.get("root") and args.get("meshes"):
+        raise MeshMcpError(
+            "'meshes' cannot travel with 'root': a root ask is a top-level "
+            "session, and its spec carries no secondary teams — an approved "
+            "root would drop the list and create a session in one mesh only. "
+            "Ask for a child (drop 'root') or leave 'meshes' out and join the "
+            "others after the session starts."
+        )
+    # The check route answers a create's own body. A `root` ask is a TOP-LEVEL
+    # create (it runs on the asker's profile, in a fresh worktree), so it is
+    # checked as one: no parent, and none of the fields only a child body
+    # carries.
+    ask = dict(payload)
+    if not args.get("root"):
+        ask["parent"] = _session()
+    if args.get("validate"):
+        # Step 1: the same body the create would carry, checked and answered,
+        # with nothing created.
+        result = _client().post("/api/sessions/check", ask)
+        result["step"] = "validate"
+        result["next"] = (
+            "create it: call spawn again without 'validate' (add "
+            "'ignore_warnings: true' only if you read the warnings above and "
+            "mean to proceed)"
+            if not result.get("errors") else
+            "fix what 'errors' names, then call spawn with 'validate' again "
+            "— an error cannot be overridden"
+        )
+        return result
+    checked = _client().post("/api/sessions/check", ask)
+    errors = list(checked.get("errors") or ())
+    if errors:
+        # A caller that jumped straight to step 2 gets the same refusal it
+        # would have got from step 1, with the fix in the same place.
+        raise MeshMcpError(
+            "the spawn was not made — 'validate' found errors that cannot be "
+            "overridden: " + "; ".join(errors)
+        )
+    warnings = list(checked.get("warnings") or ())
+    if warnings and not args.get("ignore_warnings"):
+        # Step 2 was asked for without the acknowledgement: say what step 1
+        # would have said and let the agent decide, rather than creating a
+        # session over a warning the caller never saw.
+        return {
+            "step": "validate",
+            "created": False,
+            "name": checked.get("name") or "",
+            "warnings": warnings,
+            "errors": [],
+            "landing": checked.get("landing"),
+            "meshes": checked.get("meshes") or [],
+            "next": ("call spawn again with 'ignore_warnings: true' to create "
+                     "it anyway, or change the request first"),
+        }
+    created = _client().post(child, payload)
+    if warnings:
+        created = dict(created)
+        created["warnings_ignored"] = warnings
+    return created
 
 
 def _deep_think(args: dict) -> dict:
