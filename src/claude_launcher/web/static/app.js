@@ -20146,6 +20146,68 @@ function onboardFailureNotices(info) {
 }
 
 let createBusy = false;
+
+/* Step 1 of the create (claunch-lrdva): what the daemon would say about this
+   request before it is asked to make the session.
+
+   `POST /api/sessions/check` runs the create's own checks without creating
+   anything, and answers `{warnings, errors, landing, meshes}`. The two grades
+   are the whole point of the split:
+
+   - `errors` — the request cannot be honoured as asked (today: the landing
+     receiver could not be *checked*, which is not the same as "there is
+     nobody"). Nothing is created, and the reason goes where every other
+     refusal goes, #create-error.
+   - `warnings` — creatable, with something the operator should see first:
+     usually "no session would take this one's landing request"
+     (claunch-od1mx). A `confirm()` is the acknowledgement; declining leaves
+     the form exactly as it was typed, which is why this runs before
+     `setCreatePending`.
+
+   A check route that cannot be REACHED is not a refusal: the create re-runs
+   the same checks server-side, so a stale daemon (the route 404s until it is
+   restarted) must not take the form offline with it. That case falls through
+   to the create as if the check had said nothing — the one degradation this
+   step allows. */
+async function sessionPrecheck(payload, err, parent) {
+  let doc = null;
+  try {
+    const resp = await api("/api/sessions/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      // The parent rides in the URL on the real create, so it is not a body
+      // field there; the check route reads it off the body, so a spawn names
+      // it here (the router walk for a child starts from its parent).
+      body: JSON.stringify(parent ? { ...payload, parent } : payload),
+    });
+    // Any HTTP answer carries its grades in the body, ok or not: `errors` is
+    // what says the request cannot be honoured, and the create would answer
+    // the same. A route that is not there at all (a daemon from before this
+    // shipped) answers a bare 404 with no JSON, which the parse below turns
+    // into null and the `if (!doc)` line lets through.
+    doc = await resp.json().catch(() => null);
+  } catch (e) {
+    doc = null;
+  }
+  // Reconciled inside the daemon's create if this route was the unreachable
+  // one; the check is guidance, not a gate.
+  if (!doc) return true;
+  const errors = doc.errors || [];
+  if (errors.length) {
+    err.textContent = errors.join("  ");
+    err.classList.remove("hidden");
+    return false;
+  }
+  const warnings = doc.warnings || [];
+  if (warnings.length) {
+    return window.confirm(
+      "Before it is created:\n\n" + warnings.join("\n\n") +
+      "\n\nCreate it anyway?"
+    );
+  }
+  return true;
+}
+
 $("new-session").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (createBusy) return;
@@ -20297,6 +20359,13 @@ $("new-session").addEventListener("submit", async (e) => {
       loadRemoteMeshes();
     }
     if (f.handle.value.trim()) body.handle = f.handle.value.trim();
+    // The teams joined beside the main one (claunch-lrdva). Empty is left
+    // off entirely: the daemon reads a missing key as "just the one team",
+    // and an empty list would say the same thing longer.
+    const extraMeshes = f.meshes
+      ? [...f.meshes.selectedOptions].map((o) => o.value).filter(Boolean)
+      : [];
+    if (extraMeshes.length) body.meshes = extraMeshes;
   }
   if (f.workflow.value) {
     // A v2 pick says so (workflow_version: 2), so a name both formats
@@ -20432,6 +20501,16 @@ $("new-session").addEventListener("submit", async (e) => {
       Object.assign(payload, sessionFormPayload(sessionFormView().mode,
         { opening_files: body.opening_files }));
     }
+    // Step 1 of the create (claunch-lrdva): ask what the daemon would say
+    // about this request before asking it to make the session. An `error`
+    // grade (the landing receiver could not be checked at all) stops here and
+    // writes the reason into #create-error, which is where every other refusal
+    // lands. A `warning` is shown to the operator and needs their yes; a check
+    // that cannot be reached is NOT a reason to stop — the create itself
+    // re-checks, and an offline check route must not turn into an offline
+    // form.
+    const allowed = await sessionPrecheck(payload, err, parent ? parent.name : "");
+    if (!allowed) return;
     const resp = await api(
       parent
         ? `/api/sessions/${encodeURIComponent(parent.name)}/children`
@@ -33071,6 +33150,27 @@ function syncOnboardPickers() {
   if ($("new-connect-row")) {
     $("new-connect-row").classList.toggle(
       "hidden", noMesh || !sessionConnectHandles.length);
+  }
+  // The teams joined beside the main one (claunch-lrdva). Same poll, same
+  // rule: a name the daemon does not publish is never offered, because the
+  // create would refuse it. The main pick is left out — a session joins a
+  // mesh once, and the daemon drops a repeat rather than refusing the whole
+  // request, so offering it would be a box that does nothing. Guarded like
+  // the rows around it: harnesses that slice this function alone do not carry
+  // the node.
+  const extraRow = $("new-meshes-row");
+  if (extraRow && form.meshes) {
+    const kept = [...form.meshes.selectedOptions].map((o) => o.value);
+    form.meshes.innerHTML = "";
+    for (const m of (meshCache || [])) {
+      if (m.name === mesh.value || m.parent_channel) continue;
+      form.meshes.appendChild(new Option(m.name, m.name));
+    }
+    for (const v of kept) {
+      const opt = [...form.meshes.options].find((o) => o.value === v);
+      if (opt) opt.selected = true;
+    }
+    extraRow.classList.toggle("hidden", noMesh || !form.meshes.options.length);
   }
   // Before a mesh is picked the packaged vocabulary is a useful preview.
   // Submission still requires a mesh for a non-empty role; once one is
@@ -62285,7 +62385,7 @@ function sessionFormConfig(mode) {
   const sections = ["new-where", "new-identity", "new-runs-on", "new-onboard",
     "new-runtime", "new-worktree", "new-task", "new-beads", "new-thread"];
   const editable = ["project", "cwd", "name", "profile", "harness", "model", "effort",
-    "mesh", "handle", "role", "workflow", "context", "borrow", "null_token",
+    "mesh", "meshes", "handle", "role", "workflow", "context", "borrow", "null_token",
     "resume", "fork", "skip_permissions", "auto_compact", "auto_compact_window",
     "codex_yolo", "codex_sandbox", "args",
     "worktree_mode", "worktree_name", "worktree_existing", "worktree_session",
@@ -62299,7 +62399,7 @@ function sessionFormConfig(mode) {
   const modes = {
     new: { title: "New session", submit: "Create", sections, editable,
       payload: ["name", "profile", "project", "cwd", "args", "env", "model", "effort", "tools", "worktree",
-        "rebase_onto", "branch_from", "role", "subroles", "borrow", "null_token", "mesh", "handle", "workflow",
+        "rebase_onto", "branch_from", "role", "subroles", "borrow", "null_token", "mesh", "meshes", "handle", "workflow",
         "workflow_version", "cflow_inputs",
         "context", "task", "note", "opening_images", "opening_files", "opening_contexts", "score_goal", "beads", "issue", "issue_text", "prompt_packs",
         "thread_title", "thread_text", "thread_guests", "on_created",
@@ -62308,7 +62408,7 @@ function sessionFormConfig(mode) {
     spawn: { title: "Spawn child", submit: "Spawn child", sections,
       editable: [...editable, "parent", "fork_parent", "over_limit"],
       payload: ["name", "profile", "project", "workspace", "cwd", "args", "model", "effort", "tools", "worktree",
-        "rebase_onto", "branch_from", "role", "subroles", "borrow", "null_token", "mesh", "handle", "workflow",
+        "rebase_onto", "branch_from", "role", "subroles", "borrow", "null_token", "mesh", "meshes", "handle", "workflow",
         "workflow_version", "cflow_inputs",
         "context", "task", "note", "opening_images", "opening_files", "opening_contexts", "score_goal", "beads", "issue", "issue_text", "prompt_packs",
         "thread_title", "thread_text", "thread_guests", "on_created",

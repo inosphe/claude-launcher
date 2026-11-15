@@ -128,7 +128,11 @@ const TYPED = 'form typing that must survive';
     'the create carries no skip-permissions args');
 
   // The Spawn child tab: its row is inherited, so the same unticked box must
-  // go straight out as before -- no question, nothing parked.
+  // go straight out as before -- no question, nothing parked. Two POSTs are
+  // expected now (claunch-lrdva): the form's step-1 check, then the create.
+  // Counting every POST would read the check as a second launch, so the
+  // create is what is counted here -- and the check is asserted to come
+  // first, which is the order the two-step contract requires.
   const childState = await page.evaluate(async () => {
    const f=document.getElementById('new-session');
    setSessionModalTab('spawn');
@@ -139,12 +143,14 @@ const TYPED = 'form typing that must survive';
    await new Promise((r)=>setTimeout(r,50));
    return {mode: sessionFormView().mode, shut: f.skip_permissions.disabled,
            title: document.getElementById('modal-title').textContent,
-           posts: posts.length};
+           urls: posts.map((p)=>p.url)};
   });
   assert.equal(childState.mode, 'spawn');
   assert.equal(childState.shut, true, 'a child inherits the permission row');
   assert.notEqual(childState.title, QUESTION, 'no question is asked for a child');
-  assert.equal(childState.posts, 1, 'the child create went straight out');
+  assert.deepEqual(childState.urls,
+    ['/api/sessions/check', '/api/sessions/lead/children'],
+    'the child is checked and then created, once each');
 
   assert.deepEqual(errors, []);
   console.log('skip confirm browser: Back to the form keeps the form, the start launches, a child never asks');

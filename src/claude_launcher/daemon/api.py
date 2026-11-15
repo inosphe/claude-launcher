@@ -1615,6 +1615,11 @@ def build_app(
     r.add_post("/api/sessions/resume", h_sessions_resume_all)
     r.add_post("/api/sessions/respawn", h_sessions_respawn_all)
     r.add_post("/api/sessions/archive", h_sessions_archive_all)
+    # What a create would be told before it is asked for (claunch-lrdva): the
+    # same request body, checked and answered, with nothing created. One
+    # segment deep, so it cannot be read as a session named "check" — the same
+    # reason the bulk verbs above sit here.
+    r.add_post("/api/sessions/check", h_sessions_check)
     r.add_get("/api/sessions/{name}", h_session_get)
     r.add_get("/api/sessions/{name}/meta", h_session_meta)
     r.add_get("/api/sessions/{name}/stats", h_session_stats)
@@ -13246,6 +13251,121 @@ async def _create_session(request: web.Request, body: dict) -> Tuple[int, dict]:
     return 201, {**session.info(), **result}
 
 
+async def h_sessions_check(request: web.Request) -> web.Response:
+    """What a create would be told about itself, with nothing created.
+
+    The first step of a two-step create (claunch-lrdva): the form (and an
+    agent's ``spawn`` tool) asks here first, reads ``warnings`` and ``errors``,
+    and only then asks for the session — or, when a warning is all there is,
+    asks for it with the warning acknowledged.
+
+    The body is the create's own, so the answers cannot drift from what the
+    create would do: the same ``meshes`` names are read against the same
+    roster, the same ``cflow_inputs.relation`` decides which router is walked.
+    Nothing is staged, reserved or joined — the name in the reply is the one
+    the create *would* take, computed without spending a number
+    (``manager.settle_name``).
+
+    Two grades, and the split is the point of the route:
+
+    * ``errors`` — the request cannot be honoured as asked. Two things land
+      here: the landing receiver could not be *decided*
+      (:data:`onboard.PRECHECK_ERROR`), and a ``meshes`` name this daemon does
+      not know. Neither may be dismissed — "could not check" is not "nothing
+      there", and the second one is refused by ``POST /api/sessions`` itself.
+    * ``warnings`` — the request is creatable and something about it is worth
+      saying: no session would take its landing request
+      (:data:`onboard.PRECHECK_WARNING`). That one is dismissible once seen.
+
+    Both lists are empty in the ordinary case, and then the answer is just
+    ``{"ok": true, "warnings": [], "errors": []}`` — a form that skips the
+    check (an older page, a script) loses nothing but the early notice.
+    """
+    body = await _json_body(request)
+    manager: SessionManager = request.app["manager"]
+    mesh_mgr = _mesh_mgr(request)
+    warnings: List[str] = []
+    errors: List[str] = []
+    out: dict = {"ok": True, "warnings": warnings, "errors": errors}
+
+    parent = str(body.get("parent") or "").strip()
+    name = ""
+    try:
+        name = manager.settle_name(str(body.get("name") or ""),
+                                   parent=parent or None)
+    except ManagerError as exc:
+        errors.append(str(exc))
+        out["name"] = ""
+        out["ok"] = False
+        return json_response(out)
+
+    out["name"] = name
+    # A child body naming no `mesh` is NOT a request for no main mesh: the
+    # create settles it first (`onboard.inherit_mesh` — the parent's mesh, an
+    # ancestor's, or one opened for the pair) and only then reads `meshes`,
+    # where a name with no main mesh is refused. Checking the raw body would
+    # grade that create an error it does not have, so the settled name is read
+    # here — without doing any of it (`onboard.inherited_mesh_name`), because
+    # the pair-opening branch both writes and notifies the parent. An empty
+    # answer there means the create decides, and a request whose main mesh is
+    # still unknown is simply not graded for its extras.
+    checked_body = dict(body)
+    if parent and not str(checked_body.get("mesh") or "").strip():
+        try:
+            settled = onboard.inherited_mesh_name(parent, _mesh_mgr(request))
+        except Exception:  # noqa: BLE001 - a check must not become a failure
+            log.warning("mesh inheritance read failed for %s", name, exc_info=True)
+            settled = ""
+        if settled:
+            checked_body["mesh"] = settled
+    # The secondary meshes (claunch-lrdva): read exactly as the create reads
+    # them, so a name the create would refuse is refused here too. Resolving a
+    # workspace or a profile is deliberately NOT done — those are the create's
+    # own refusals and reproducing them here would make this route a second
+    # implementation of the create, which is the drift this route exists to
+    # avoid.
+    main_mesh = str(checked_body.get("mesh") or "").strip()
+    try:
+        extra = onboard._extra_meshes(
+            checked_body, main_mesh, mesh_mgr, main_undecided=not main_mesh)
+    except onboard.OnboardError as exc:
+        errors.append(str(exc))
+        extra = ()
+    out["meshes"] = list(extra)
+
+    # Where the landing request would go. `relation` comes from the start
+    # inputs; empty means this session files no landing request at all and
+    # there is nothing to grade.
+    cwd = str(body.get("cwd") or "").strip()
+    if not cwd:
+        project = str(body.get("project") or "").strip()
+        try:
+            cwd = (projects.default_cwd(projects.require(project).name)
+                   if project else "") or ""
+        except projects.ProjectError:
+            cwd = ""
+    if not cwd:
+        cwd = manager.get(parent).sdef.cwd if parent else ""
+    try:
+        precheck = await asyncio.to_thread(
+            onboard.landing_precheck, manager, mesh_mgr,
+            cwd=cwd, name=name, parent=parent,
+            relation=str(body.get("relation") or ""), body=body,
+        )
+    except Exception:  # noqa: BLE001 - a check must not become a failure
+        log.warning("landing precheck failed for %s", name, exc_info=True)
+        precheck = None
+    if precheck is not None:
+        out["landing"] = precheck
+        message = onboard.precheck_message(precheck, name)
+        if message:
+            (errors if precheck.get("level") == onboard.PRECHECK_ERROR
+             else warnings).append(message)
+    if errors:
+        out["ok"] = False
+    return json_response(out)
+
+
 async def _checked_key_pin(body: dict) -> Optional[str]:
     """Why the ``key_id`` a create carries is unusable, or ``None``.
 
@@ -13487,6 +13607,30 @@ async def _onboard_and_launch(
         raise
     manager.assign_identity(session, plan.identity)
 
+    # Where this session's landing request would go, read with the same Router
+    # the push uses (claunch-lrdva). Reported, never a refusal: the caller and
+    # the operator both get the grade in the response, and the form's own check
+    # route (`POST /api/sessions/check`) is what refuses an `error` grade
+    # before a create is ever asked for. A read here can only inform, because
+    # by this point the session is staged and discarding it over a routing
+    # fact would be the silent-failure problem in reverse.
+    #
+    # Blocking (git reads); off the loop for the same reason `preflight`'s
+    # workflow compile is.
+    try:
+        precheck = await asyncio.to_thread(
+            onboard.landing_precheck, manager, _mesh_mgr(request),
+            cwd=cwd, name=name, parent=parent or "",
+            relation=plan.relation, body=body,
+        )
+    except Exception:  # noqa: BLE001 - a check must not fail a create
+        log.warning("landing precheck failed for %r", name, exc_info=True)
+        precheck = None
+    if precheck and precheck.get("applicable"):
+        message = onboard.precheck_message(precheck, name)
+        if message:
+            precheck["message"] = message
+
     # The board link, settled before the opening is composed so the agent's
     # first message names the issue it will be working — the record the
     # workflows tell it to read (`claunch beads show <id> --json`). Never a
@@ -13583,6 +13727,15 @@ async def _onboard_and_launch(
                 + beads_mod.compose_none_note(none, session=name),
             )
 
+    # Where the landing request would go, when the session files one
+    # (claunch-lrdva): reported in the response so the operator and the caller
+    # both see the grade, and the form's own `POST /api/sessions/check` is what
+    # stops an `error` grade before a create is asked for. Set before the
+    # role/workflow offer below so the report reads in the same order the form
+    # presents it.
+    if precheck is not None and precheck.get("applicable"):
+        report["landing"] = precheck
+
     # A session someone created by hand, holding a mesh role, with no run
     # (claunch-val3l.1). Nothing is started for it here: a run begins only on
     # its user's explicit yes, so the opening carries the question (when its
@@ -13645,6 +13798,17 @@ async def _onboard_and_launch(
             manager.discard(name)
             raise
         report.update(arranged)
+        # The meshes joined beside the main one report their failures here
+        # (claunch-lrdva): a name that does not exist was already refused in
+        # preflight, so what is left is a join the roster could not complete
+        # (a taken handle, a pending remote grant). The session is valid, and
+        # the operator is told which membership did not land rather than
+        # having to notice its absence later.
+        extra = report.get("meshes_extra") or []
+        if extra:
+            extra_warnings = onboard.extra_mesh_warnings(extra, name)
+            if extra_warnings:
+                report["warnings"] = extra_warnings
     if session.sdef.prompt_packs:
         # Ahead of the arranged part, so the opening still ends with the task:
         # the packs are standing rules for the whole session, and the task is
@@ -13890,6 +14054,16 @@ async def h_session_children(request: web.Request) -> web.Response:
             "parent": manager.get(name).sdef.parent,
             "children": children,
             "descendants": manager.descendants(name),
+            # The other teams this spawn could put the child in, beside its
+            # main mesh (claunch-lrdva). The names come from this daemon's
+            # roster — that is the same list the create reads a `meshes` entry
+            # against, so a caller choosing from here cannot pick one the
+            # create would refuse. `joined` says the parent is already in it,
+            # which is usually the reason to add it; the parent's own
+            # memberships ride separately because a session can be in meshes
+            # this list is filtered out of only by state, not by rank.
+            "meshes": request.app["mesh"].candidate_meshes(name),
+            "parent_meshes": request.app["mesh"].meshes_for_session(name),
             # A child inherits its parent's directory unless the spawn sends
             # it elsewhere, so that is the cwd this answer is about; a form
             # aiming a child at another workspace re-reads the workflows
@@ -14077,6 +14251,13 @@ async def _spawn_child(request, parent: str, body: dict, *,
         return 400, {"error": f"bad spawn request: {exc}"}
     body_out = {"session": session.info(), "parent": parent, "name": session.sdef.name,
                 **result}
+    # Two sources of warnings meet here: the spawn policy's (a crossed child
+    # cap) collected before staging, and the onboarding legs' (a mesh that was
+    # asked for and did not join, claunch-lrdva) carried on the report. Merged
+    # rather than one overwriting the other — both are facts the caller has to
+    # hear, and dropping either would make the other look like the whole story.
+    warnings = list(warnings) + list(result.get("warnings") or ())
+    body_out.pop("warnings", None)
     # Only when there is one: an always-present empty list would read, to a
     # client eyeballing the response, as a field that never says anything.
     if warnings:

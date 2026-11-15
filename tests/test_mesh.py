@@ -2360,14 +2360,18 @@ def test_the_child_agents_pack_names_the_four_spawn_exceptions():
 def test_every_offered_spawn_field_is_forwarded():
     """A field the schema offers but the forwarder drops is a silent no-op
     the caller reads as 'the daemon ignored me' — the two lists must not
-    drift apart (worktree once did exactly that)."""
+    drift apart (worktree once did exactly that). A field the TOOL consumes
+    and deliberately never sends is the other legitimate case, and it is named
+    in ``_SPAWN_SWITCHES`` (claunch-lrdva's ``validate``/``ignore_warnings``,
+    which shape the call rather than the child)."""
     from claude_launcher import mesh_mcp
 
     spawn_tool = next(t for t in mesh_mcp.TOOLS if t["name"] == "spawn")
     offered = set(spawn_tool["inputSchema"]["properties"])
     # A field may reach the API under another name, but only through the
     # declared map — an undeclared rename is the same silent no-op.
-    assert offered <= set(mesh_mcp._SPAWN_KEYS) | set(mesh_mcp._SPAWN_RENAMED)
+    assert offered <= (set(mesh_mcp._SPAWN_KEYS) | set(mesh_mcp._SPAWN_RENAMED)
+                       | set(mesh_mcp._SPAWN_SWITCHES))
 
 
 def test_the_board_answer_reaches_the_api_in_its_own_spelling(monkeypatch):

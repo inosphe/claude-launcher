@@ -143,7 +143,7 @@ check("the form's controls read in the new order", named(form.text), [
   // decides whose credential that is.
   "profile", "harness", "model", "effort", "auto_key_switch",
   // what it joins, and what it drives
-  "mesh", "handle", "role", "workflow", "context",
+  "mesh", "meshes", "handle", "role", "workflow", "context",
   // how it runs — folded. The score goal is a session setting the daemon
   // default already answers, not a property of the task text, so it sits
   // here rather than beside the task box it used to be fenced with.
