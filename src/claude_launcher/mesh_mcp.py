@@ -912,7 +912,8 @@ TOOLS = [
             "is a saved or built-in preset name; 'launch' is the launch body "
             "the Fleet launch tab sends (task, workspace, project, mesh, "
             "name, prefix, params {<param>: count}, profiles {<group or "
-            "handle>: profile}, models {...}, default_profile), checked "
+            "handle>: profile}, models {...}, default_profile, and inputs "
+            "{<name>: value} for the inputs the preset declares), checked "
             "against the preset now. A field it refuses comes back named. A "
             "new proposal for the same preset replaces your pending one. "
             "With 'proposal' alone it reads one of your proposals."
@@ -925,7 +926,9 @@ TOOLS = [
                 "launch": {
                     "type": "object",
                     "description": (
-                        "the launch values to prefill: task (required), "
+                        "the launch values to prefill: task (required "
+                        "unless the preset declares inputs), inputs "
+                        "{<name>: value} for a preset's declared inputs, "
                         "workspace, project, mesh, name, prefix, params, "
                         "profiles, models, default_profile"
                     ),
