@@ -3088,6 +3088,91 @@ function sessionTabOtherProject(rec) {
   return recordProject(rec);
 }
 
+/* Which sessions this browser has a tab open for (SessionTabHistory).
+   One reader, so the tab bar and the rail cannot disagree about the list, and
+   the rail's poll reads it once per pass instead of once per row. A sliced
+   refreshSessions whose harness carries no tab history reads an empty list
+   and draws no mark. */
+function sessionTabbedNames() {
+  if (typeof sessionTabHistory === "undefined" || !sessionTabHistory) return [];
+  try {
+    const names = sessionTabHistory.names();
+    return Array.isArray(names) ? names : [];
+  } catch {
+    return [];
+  }
+}
+
+function sessionTabbedSet() {
+  const set = new Set();
+  for (const name of sessionTabbedNames()) if (name) set.add(name);
+  return set;
+}
+
+/* The "has a tab above" mark on a rail row (claunch-d90yy).
+
+   The tab list is browser-local and changes on paths that are not polls —
+   opening a session, closing a tab, pinning one — so this repaints the rows
+   already on screen from the list, the way syncSessionPinUi repaints the pin
+   controls, instead of waiting up to one /api/sessions interval. The poll
+   draws the same mark when it rebuilds a row (the rowSignature carries the
+   tab state), so this only has to handle the rows that are already there.
+
+   Nothing here moves a line: the class and the chip ride the row's existing
+   name line, and the chip is removed again when the tab closes. */
+const SESSION_TAB_MARK_TITLE =
+  "open as a tab above — this browser's session tab bar";
+
+function railTabMarkIn(head) {
+  if (!head) return null;
+  if (typeof head.querySelector === "function") {
+    const found = head.querySelector(".rail-tab-mark");
+    if (found) return found;
+  }
+  for (const kid of head.childNodes || head.children || []) {
+    if (typeof kid.className !== "string") continue;
+    if (kid.className.split(/\s+/).includes("rail-tab-mark")) return kid;
+  }
+  return null;
+}
+
+function dropRailTabMark(chip) {
+  if (!chip) return;
+  const parent = chip.parentNode;
+  if (parent && typeof parent.removeChild === "function") {
+    parent.removeChild(chip);
+    return;
+  }
+  if (typeof chip.remove === "function") chip.remove();
+}
+
+function syncSessionTabMarks() {
+  const list = $("session-list");
+  if (!list || typeof list.querySelectorAll !== "function") return;
+  const tabbed = sessionTabbedSet();
+  for (const li of list.querySelectorAll("li[data-name]")) {
+    const name = li.dataset && li.dataset.name;
+    if (!name) continue;
+    const on = tabbed.has(name);
+    if (typeof li.classList === "object" && li.classList) {
+      li.classList.toggle("rail-tab", on);
+    }
+    const head = typeof li.querySelector === "function" ? li.querySelector(".rail-head") : null;
+    if (!head) continue;
+    const chip = railTabMarkIn(head);
+    if (!on) {
+      dropRailTabMark(chip);
+      continue;
+    }
+    if (chip) continue;
+    const mark = document.createElement("span");
+    mark.className = "rail-tab-mark";
+    mark.textContent = "▭";
+    mark.title = SESSION_TAB_MARK_TITLE;
+    head.appendChild(mark);
+  }
+}
+
 /* Motion for the tab bar. The bar is rebuilt from scratch on every change, so
    a reorder (the tab activated last moves to the right end), a pin toggle
    (the tab changes group) or a tab arriving or leaving would otherwise jump
@@ -3164,6 +3249,12 @@ function animateSessionTabs(bar, shots) {
 }
 
 function renderSessionTabs() {
+  // The rail's own mark for "this session has a tab" reads the same list, so
+  // every path that changes the list repaints the rows already on screen here
+  // — the poll that redraws a row carries the state too, but a tab opened,
+  // closed or pinned between two polls would otherwise wait for that poll.
+  // Guarded: reduced harnesses slice this function alone.
+  if (typeof syncSessionTabMarks === "function") syncSessionTabMarks();
   const bar = $("session-tabs");
   if (!bar || !sessionTabHistory) return;
   const names = sessionTabHistory.names();
@@ -6426,6 +6517,11 @@ async function refreshSessions(options) {
   // (claunch-0stm2: it alone rebuilt every row with a tps reading).
   // Pin controls reflect the same state as the main session tabs.
   const pins = typeof sessionPinnedNames === "function" ? sessionPinnedNames() : [];
+  // Which sessions have a tab in the bar above (claunch-d90yy). Read once per
+  // pass: the row draws a mark from it, and rowSignature carries the answer so
+  // a row reused across a pass that only changed the tab list is rebuilt.
+  const tabbedNames = typeof sessionTabbedSet === "function"
+    ? sessionTabbedSet() : new Set();
   const unstamped = (key, value) => (
     key === "due_in" || key === "fired_ago" ||
     key === "due_at" || key === "fired_at" ||
@@ -6461,6 +6557,12 @@ async function refreshSessions(options) {
      typeof sessionOriginFilter === "string" ? sessionOriginFilter : "both",
      // And so does the state filter: only the rows it admits are drawn.
      typeof sessionFilter === "undefined" ? null : sessionFilter,
+     // Which sessions have a tab in the bar above (claunch-d90yy). Browser-
+     // local like the pins, and carried in this signature for the same
+     // reason: a tab opened or closed between polls changes a row's mark
+     // without changing any record, and a reused row would keep the mark it
+     // was drawn with. Sorted, so the answer is stable under JSON.
+     [...tabbedNames].sort(),
      // The key pools the rows' chips are drawn from, read beside this poll
      // rather than in it (keyPoolSignature).
      typeof keyPoolSignature === "function" ? keyPoolSignature() : null,
@@ -6597,6 +6699,10 @@ async function refreshSessions(options) {
   const rowSignature = (s, depth, meshGroup, kin) => JSON.stringify(
     [s, depth, meshGroup || null, !!kin, s.name === currentName, s.name === sessName,
      pins.includes(s.name), briefingLLM, sessMeshes(s.name), handleTag(s.name),
+     // A tab opened or closed above changes this row's mark without changing
+     // its record, and a reused row would keep the mark it was drawn with
+     // (claunch-d90yy).
+     tabbedNames.has(s.name),
      railMeshTags(s.name, meshGroup || null), railMetaText(s),
      // The price table the cost lines are priced at: the same record draws a
      // different card under a different table, so a row kept across the
@@ -7044,6 +7150,12 @@ async function refreshSessions(options) {
       || (typeof railCardMode === "function" ? railCardMode(s) : "compact");
     li.dataset.railMode = mode;
     if (s.name === currentName) li.classList.add("active");
+    // This browser has a tab open for this session (claunch-d90yy). A class
+    // rather than a decoration pass of its own: the row is the thing the fact
+    // is about, the stylesheet can paint it wherever a card is drawn, and
+    // syncSessionTabMarks toggles the same class on the rows already on
+    // screen when the tab list changes between polls.
+    if (tabbedNames.has(s.name)) li.classList.add("rail-tab");
     // Move the whole card at each depth; CSS reduces the step on narrow rails.
     // Cap at four levels so deeply nested sessions retain readable content.
     if (depth) {
@@ -7340,6 +7452,21 @@ async function refreshSessions(options) {
     // rows nothing, since at most one of them holds the keyboard.
     const keys = document.createElement("span");
     keys.className = "rail-keys hidden";
+    // This session has a tab in the bar above (claunch-d90yy). The last pill
+    // on the name line: the row's own facts come first, and this one is about
+    // the reader's tab bar rather than about the session. It is the same
+    // glyph the tab bar's own open anchor carries, so the two read as one fact
+    // told twice; the class on the row is what the stylesheet paints, so a
+    // compact or a one-line card shows it without this pill having to survive
+    // a hide list. Absent for a session with no tab, and no extra line either
+    // way — the rail's height model counts a card's lines (railRowKey).
+    let tabMark = null;
+    if (tabbedNames.has(s.name)) {
+      tabMark = document.createElement("span");
+      tabMark.className = "rail-tab-mark";
+      tabMark.textContent = "▭";
+      tabMark.title = SESSION_TAB_MARK_TITLE;
+    }
     const head = document.createElement("span");
     head.className = "rail-head";
     // The agreed ordering (s250 <-> s248, both boards CONFIRMED): the name's
@@ -7351,7 +7478,8 @@ async function refreshSessions(options) {
                 ...(role ? [role] : []), ...(comp ? [comp] : []),
                 ...(meshBox ? [meshBox] : []),
                 ...(watchBox ? [watchBox] : []),
-                ...(storeBox ? [storeBox] : []));
+                ...(storeBox ? [storeBox] : []),
+                ...(tabMark ? [tabMark] : []));
     // Where it runs, then how full it is, then who has been near it: the two
     // identity lines first and the state line under them, so a reader
     // scanning for "which of these has nobody touched" finds it in one

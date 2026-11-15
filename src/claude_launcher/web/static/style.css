@@ -868,6 +868,49 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
               var(--rail-recess, 0 0 transparent);
 }
 #session-list .sess-card.active:not(.goto-flash) .rail-name { color: #f0f6fc; }
+/* A session this browser has a tab open for in the bar above (claunch-d90yy).
+ *
+ * Not "where the reader is" (.active, the session on screen) and not "this
+ * browser's shortcut list" (📌, .sess-pin): a tab is one of the reader's open
+ * tabs, at most five, and a rail of hundreds of rows otherwise gives no sign
+ * which of them are already up there. The mark has two parts, placed away from
+ * the marks it shares a card with:
+ *
+ *  - a 3px bar on the TRAILING edge. `.active` owns the leading edge in
+ *    #58a6ff, and the lineage mark owns a 2px leading bar in purple; a third
+ *    mark on that edge would have to be told apart by hue alone. The trailing
+ *    edge is empty on every card, so the bar reads as its own claim.
+ *  - the ▭ pill on the name line (app.js, .rail-tab-mark), which says what
+ *    the bar means on hover.
+ *
+ * The bar is an absolutely positioned ::after, not another inset shadow on
+ * the card: the card's box-shadow is already composed by five rules (the
+ * depth recess, the active face, the lineage tint, focus and a pending kill),
+ * and appending a sixth layer to each of them leaves a transparent layer in
+ * the computed shadow of EVERY row — measured in railcards_browser.cjs, which
+ * compares a flashed child's ring against a flashed root's. Out of the flow,
+ * the bar costs the card no width and no height (the rail measures rows for
+ * its virtual scroll), which is what `position: relative` here and the
+ * absolute child below buy.
+ * Teal: the two marks it sits beside are the accent blue and the lineage
+ * purple, and a state dot is an 8px circle in the leading column — a 3px edge
+ * down the whole card cannot be mistaken for one. */
+#session-list li.sess-card.rail-tab { position: relative; }
+#session-list li.sess-card.rail-tab::after {
+  content: ""; position: absolute; top: 0; bottom: 0; right: 0; width: 3px;
+  background: #39c5cf; opacity: .75; pointer-events: none;
+}
+#session-list li.sess-card.rail-tab .rail-tab-mark {
+  /* Sized to the role pill it sits beside (font-size 10px, 1px padding and a
+     hairline border: 15px in all), because the name line is a nowrap flex line
+     and its height is its tallest child's. A taller pill would grow the card
+     by 2px on exactly the rows that have a tab — measured in
+     railtabmark_browser.cjs, which compares a tabbed card's height against an
+     untabbed one of the same density. */
+  flex: none; font-size: 10px; line-height: 13px; padding: 0 4px;
+  border-radius: 8px; color: #39c5cf; background: #0c2a2e;
+  border: 1px solid #1c4a50; white-space: nowrap;
+}
 #session-list li.sess-card .rail-name {
   font-weight: 600; letter-spacing: .01em; flex: 1 1 auto; min-width: 8ch;
 }
@@ -1006,7 +1049,8 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
    An inset ring rather than a border so the row does not move by a pixel
    when it lights. */
 #session-list li.goto-flash {
-  background: #1b2a44; box-shadow: inset 0 0 0 1px #1f6feb;
+  background: #1b2a44;
+  box-shadow: inset 0 0 0 1px #1f6feb;
 }
 /* Child cards move as a whole so every line shares the nesting inset.
    No guide line runs down the leading edge (claunch-zijwn.1): the depth
