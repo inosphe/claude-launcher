@@ -1,0 +1,355 @@
+"""The Fleet status view (claunch-n5fvj).
+
+Issue evidence: a decision wait like R2's (sz-371.1, run.70914f0d8e64 in
+review with questions, before the board had the run id) is seen with its
+stage, question count and a link at the configured public address; an
+unreachable planner marks only its panel; nothing is ever sent to gds6 but
+GETs; the declared actions are a person's (an agent is refused) and press
+the root run's open task or choice; the milestone state carries per-worker
+assignments.
+"""
+from __future__ import annotations
+
+import asyncio
+import http.server
+import json
+import re
+import threading
+from pathlib import Path
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from claude_launcher import fleet, milestone, planner_http
+from claude_launcher.daemon import actors, fleet_api, fleet_launches, fleet_status
+from test_milestone import NAME, PLANNER, milestone_board
+
+PUBLIC = "https://relay.example/t/gds6"
+
+
+# --------------------------------------------------------------------------- #
+# a fake gds6 server: records every request
+# --------------------------------------------------------------------------- #
+
+class Gds6:
+    """``/w/<ws>/api/delivery?frame_id=`` and ``/w/<ws>/api/delivery/<run>``
+    over a dict of runs; every request (method, path) is kept."""
+
+    def __init__(self, runs):
+        self.runs = {r["run_id"]: r for r in runs}
+        self.seen = []
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _any(self):
+                outer.seen.append((self.command, self.path))
+                if self.command != "GET":
+                    self.send_response(405)
+                    self.end_headers()
+                    return
+                m = re.match(r"^/w/w/api/delivery(?:/([^/?]+))?(?:\?frame_id=(.+))?$", self.path)
+                body, code = {"ok": False, "error": "no"}, 404
+                if m and m.group(1) and m.group(1) in outer.runs:
+                    body, code = {"ok": True, "run": outer.runs[m.group(1)]}, 200
+                elif m and m.group(2):
+                    rs = [r for r in outer.runs.values() if r["frame_id"] == m.group(2)]
+                    body, code = {"ok": True, "runs": rs, "run": None}, 200
+                data = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _any
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.fixture
+def gds6():
+    servers = []
+
+    def make(runs):
+        s = Gds6(runs)
+        servers.append(s)
+        return s
+    yield make
+    for s in servers:
+        s.close()
+
+
+def _run(rid, frame, *, root="", branch=None, phase="reviewing", questions=0,
+         stage="wiring", created="2026-11-15T06:13:05Z"):
+    return {"run_id": rid, "frame_id": frame, "stage": stage, "phase": phase,
+            "status": "proposing", "questions": questions, "branch": branch,
+            "root": root or None, "created_at": created, "updated_at": created}
+
+
+# --------------------------------------------------------------------------- #
+# the scope rows and the assignments
+# --------------------------------------------------------------------------- #
+
+def _r2_board():
+    """A milestone like R2 mid-run: s1 waits on a decision (no DESIGN yet),
+    s2 assigned with a design, s3 reported, s4 merged, s5 deferred, s6 open."""
+    b = milestone_board(scopes=("s1", "s2", "s3", "s4", "s5", "s6"))
+    b.rows["s1"]["assignee"] = "w1"
+    b.comment("s1", "MILESTONE ASSIGNED: w1 (by sched)")
+    b.update("s1", "--add-label", "decision-wait")
+    b.comment("s1", "DECISION WAIT: http://127.0.0.1:8888/w/w/plane/#/frames/s1?tab=delivery")
+    b.rows["s2"]["assignee"] = "w2"
+    b.comment("s2", "MILESTONE ASSIGNED: w2")
+    b.comment("s2", "DESIGN run.b2 @ a304b14a87b2cb82234aabd28feca88200b5786d\n"
+                    "설계 기준 — 실측 scan-1 · 브랜치 w2/s2 · 커밋 a304b14a · 루트 /x · 프레임 판 1")
+    b.rows["s3"]["assignee"] = "w3"
+    b.comment("s3", "MILESTONE ASSIGNED: w3")
+    b.comment("s3", "SCOPE REPORT: worker abc")
+    b.update("s3", "--add-label", "hold")
+    b.rows["s4"]["status"] = "closed"
+    b.comment("s4", "MILESTONE MERGED\n- design base: x\n- worker result: y\n- merge: 0123456789ab\n")
+    b.rows["s5"]["status"] = "deferred"
+    return b
+
+
+def test_each_scope_gets_its_state_worker_branch_and_design_base():
+    rows = {r["id"]: r for r in milestone.scope_rows(_r2_board(), NAME)}
+    assert {k: r["state"] for k, r in rows.items()} == {
+        "s1": "decision", "s2": "active", "s3": "candidate", "s4": "merged",
+        "s5": "failed", "s6": "waiting"}
+    assert rows["s1"]["decision_url"].startswith("http://127.0.0.1:8888/")
+    assert rows["s1"]["frame"] == "s1" and rows["s1"]["worker"] == "w1"
+    assert (rows["s2"]["design"], rows["s2"]["branch"]) == ("run.b2", "w2/s2")
+    assert rows["s2"]["base_sha"] == "a304b14a87b2cb82234aabd28feca88200b5786d"
+    assert rows["s3"]["held"] is True and rows["s4"]["merge"] == "0123456789ab"
+    assert rows["s2"]["decision_url"] == ""
+
+
+def test_a_merge_candidate_failure_after_the_report_is_active_again():
+    b = _r2_board()
+    b.comment("s3", "MERGE CANDIDATE FAILED: @ x + y = z: `t` exit 1")
+    assert {r["id"]: r["state"] for r in milestone.scope_rows(b, NAME)}["s3"] == "active"
+
+
+def test_state_carries_each_workers_assignments():
+    st = milestone.state(_r2_board(), NAME)
+    assert st["assignments"] == {"w1": ["s1"], "w2": ["s2"], "w3": ["s3"]}
+
+
+# --------------------------------------------------------------------------- #
+# the gds6 panel
+# --------------------------------------------------------------------------- #
+
+def _rows():
+    return milestone.scope_rows(_r2_board(), NAME)
+
+
+def test_a_decision_wait_before_the_design_comment_shows_its_questions_and_link(gds6):
+    # R2: the frame holds the worker's run (root .../scope-s1) and one a
+    # person opened by hand on the same frame. Only the worker's is s1's.
+    srv = gds6([_run("run.hand", "s1", created="2026-11-15T07:32:13Z"),
+                _run("run.w1", "s1", root="/scratch/scope-s1", questions=5, stage="design"),
+                _run("run.b2", "s2", root="/scratch/scope-s2", phase="done", stage="done")])
+    panel = planner_http.gds6_panel(dict(PLANNER, server=srv.url, workspace="w"), _rows(),
+                                    public=PUBLIC)
+    assert panel["reachable"] is True
+    by = {r["scope"]: r for r in panel["runs"]}
+    assert set(by) == {"s1", "s2", "s3"}
+    assert (by["s1"]["run"], by["s1"]["stage"], by["s1"]["questions"]) == ("run.w1", "design", 5)
+    assert by["s1"]["decision"] is True
+    assert by["s1"]["link"] == f"{PUBLIC}/w/w/plane/#/frames/s1?tab=delivery"
+    assert by["s2"]["run"] == "run.b2" and by["s2"]["decision"] is False
+    assert all(m == "GET" for m, _ in srv.seen) and srv.seen
+    assert ("GET", "/w/w/api/delivery?frame_id=s1") in srv.seen
+
+
+def test_a_run_in_review_with_questions_is_a_decision_even_without_the_label(gds6):
+    srv = gds6([_run("run.b2", "s2", root="/scratch/scope-s2", questions=2)])
+    panel = planner_http.gds6_panel(dict(PLANNER, server=srv.url, workspace="w"), _rows(),
+                                    public=PUBLIC)
+    assert {r["scope"]: r["decision"] for r in panel["runs"]}["s2"] is True
+
+
+def test_no_public_address_gives_no_link_rather_than_the_loopback_one(gds6):
+    srv = gds6([_run("run.w1", "s1", root="/scratch/scope-s1", questions=1)])
+    panel = planner_http.gds6_panel(dict(PLANNER, server=srv.url, workspace="w"), _rows())
+    s1 = next(r for r in panel["runs"] if r["scope"] == "s1")
+    assert s1["decision"] is True and s1["link"] == "" and panel["public"] is False
+    assert "127.0.0.1" not in json.dumps(panel["runs"])
+
+
+def test_an_unreachable_planner_marks_the_panel_and_stops_asking(tmp_path):
+    panel = planner_http.gds6_panel(dict(PLANNER, server="http://127.0.0.1:9", workspace="w"),
+                                    _rows(), timeout=1)
+    assert panel["reachable"] is False and panel["error"] and panel["runs"] == []
+
+
+def test_the_client_has_no_way_to_write():
+    with pytest.raises(ValueError):
+        planner_http.get("http://x.test", "w", "/api/delivery/r1/answer")
+    with pytest.raises(ValueError):
+        planner_http.get("http://u:p@x.test", "w", "/api/delivery/r1")
+    src = Path(planner_http.__file__).read_text(encoding="utf-8")
+    assert re.findall(r"method=\"(\w+)\"", src) == ["GET"]
+    assert not re.search(r"\bdata=", src), "a request body would make it a write"
+
+
+# --------------------------------------------------------------------------- #
+# the declaration
+# --------------------------------------------------------------------------- #
+
+def test_status_and_actions_name_built_in_kinds_not_commands():
+    doc, _ = fleet.get_preset("milestone")
+    assert fleet.validate(doc) == []
+    decl = fleet.status_declaration(doc)
+    assert [s["run"] for s in decl["status"]] == ["milestone", "planner"]
+    assert [a["run"] for a in decl["actions"]] == ["report woke", "select stop"]
+    bad = json.loads(json.dumps(doc))
+    bad["status"][0]["run"] = "gds6-worker status"
+    bad["actions"][0]["run"] = "sh -c 'rm -rf /'"
+    errs = fleet.validate(bad)
+    assert any(e.startswith("status[0].run") for e in errs)
+    assert any(e.startswith("actions[0].run") for e in errs)
+
+
+def test_the_scheduler_workflow_has_the_task_and_the_option_the_actions_press():
+    text = (Path(fleet.__file__).parent / "workflows" / "v2" / "milestone-scheduler-v2.yaml"
+            ).read_text(encoding="utf-8")
+    assert re.search(r"^  woke:\n", text, re.M)
+    assert re.search(r"^\s+stop: \{description:", text, re.M)
+    assert re.search(r"chooser: \[user, parent\]", text)
+
+
+# --------------------------------------------------------------------------- #
+# the status payload and the routes
+# --------------------------------------------------------------------------- #
+
+def _run_status(woke=True, stop=True, status="running"):
+    return {"status": status,
+            "tasks": [{"instance": "woke@87", "label": "woke"}] if woke else [],
+            "choices": [{"instance": "wake.stop@88", "label": None, "choosers": ["parent", "user"],
+                         "options": [{"name": "stop"}]}] if stop else []}
+
+
+def _deps(board, srv_url, run=None):
+    looks = {"sched": {"status": "idle", "parent": "boss", "cwd": "/ws"},
+             "w1": {"status": "busy", "parent": "sched", "cwd": "/ws"}}
+    runs = {"sched": [{"scope": "sched@main", "workflow": "milestone-scheduler-v2",
+                       "status": "running", "current": ["깨어날 사건 대기"]}],
+            "w1": [{"scope": "w1@main", "workflow": "milestone-worker-v2", "status": "running",
+                    "current": ["완료 보고와 병합 결과 대기"]},
+                   {"scope": "w1@main~c1", "status": "running", "current": ["gds6 설계 시작·대기"]}]}
+    return {"board": lambda _d: board, "lookup": looks.get,
+            "runs_of": lambda _cwd, s: runs.get(s, []),
+            "run_status": lambda _cwd, _scope: run if run is not None else _run_status(),
+            "public_for": lambda server: PUBLIC if server == srv_url else ""}
+
+
+def _record(**kw):
+    rec = {"preset": "milestone", "launch": {}, "name": "r2", "mesh": "spec-r2",
+           "workspace": "ws", "board": "/ws", "sessions": ["sched", "w1"], "ok": True,
+           "by": "web"}
+    rec.update(kw)
+    return fleet_launches.record(**rec)
+
+
+def _board_with(server):
+    b = _r2_board()
+    planner = dict(PLANNER, server=server, workspace="w")
+    from claude_launcher import workspec_import
+    b.rows["E"]["description"] = (f"## 목표\nM1\n\n{workspec_import.PLANNER_HEADING}\n"
+                                  + workspec_import.planner_block(planner))
+    return b
+
+
+def test_build_draws_the_scopes_the_planner_the_sessions_and_the_actions(home, gds6):
+    srv = gds6([_run("run.w1", "s1", root="/scratch/scope-s1", questions=5)])
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
+                             **_deps(_board_with(srv.url), srv.url))
+    assert [r["state"] for r in out["milestone"]["rows"]][:1] == ["decision"]
+    assert out["planner"]["runs"][0]["questions"] == 5
+    assert out["root"] == "sched" and out["root_run"] == {"cwd": "/ws", "scope": "sched@main"}
+    assert {a["id"]: (a["available"], a["node"]) for a in out["actions"]} == {
+        "wake": (True, "woke@87"), "stop": (True, "wake.stop@88")}
+    w1 = next(s for s in out["sessions"] if s["session"] == "w1")
+    assert "gds6 설계 시작·대기" in w1["runs"][1]["current"]
+
+
+def test_an_unreachable_planner_leaves_the_scope_table_whole(home):
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
+                             **_deps(_board_with("http://127.0.0.1:9"), "x"))
+    assert out["planner"]["reachable"] is False
+    assert len(out["milestone"]["rows"]) == 6 and out["milestone"]["error"] == ""
+
+
+def test_actions_are_unavailable_when_their_task_or_choice_is_closed(home):
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0],
+                             **_deps(_board_with("http://127.0.0.1:9"), "x",
+                                     run=_run_status(woke=False, stop=False)))
+    assert [a["available"] for a in out["actions"]] == [False, False]
+    assert all(a["why"] for a in out["actions"])
+
+
+def _serve(scenario, deps, pressed):
+    async def go():
+        app = web.Application()
+        app["fleet_status_deps"] = deps
+        fleet_api.install(app, board=deps["board"])
+        async with TestClient(TestServer(app)) as client:
+            await scenario(client)
+    orig = fleet_status.apply_action
+    fleet_status.apply_action = lambda action, slot, by="": (
+        pressed.append((action["verb"], action["node"], action["target"], slot)) or {"status": "running"})
+    try:
+        asyncio.run(go())
+    finally:
+        fleet_status.apply_action = orig
+
+
+def test_the_routes_answer_the_status_and_let_only_a_person_press(home, gds6):
+    srv = gds6([])
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    pressed = []
+
+    async def scenario(client):
+        r = await client.get(f"/api/fleet/launches/{rec['id']}/status")
+        assert r.status == 200
+        assert (await r.json())["milestone"]["rows"][0]["id"] == "s1"
+        assert (await client.get("/api/fleet/launches/fl-none/status")).status == 404
+        agent = {actors.HEADER: actors.header_value(actors.AGENT, "s9")}
+        r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/stop", json={}, headers=agent)
+        assert r.status == 403
+        assert pressed == []
+        r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/stop", json={})
+        assert r.status == 200, await r.text()
+        r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/wake", json={})
+        assert r.status == 200
+        assert (await client.post(f"/api/fleet/launches/{rec['id']}/actions/nope", json={})).status == 404
+    _serve(scenario, _deps(_board_with(srv.url), srv.url), pressed)
+    assert pressed == [("select", "wake.stop@88", "stop", {"cwd": "/ws", "scope": "sched@main"}),
+                       ("report", "woke@87", "woke", {"cwd": "/ws", "scope": "sched@main"})]
+    assert all(m == "GET" for m, _ in srv.seen)
+
+
+def test_an_action_whose_task_is_not_open_is_refused(home):
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    pressed = []
+
+    async def scenario(client):
+        r = await client.post(f"/api/fleet/launches/{rec['id']}/actions/wake", json={})
+        assert r.status == 409 and "woke" in (await r.json())["error"]
+    _serve(scenario, _deps(_board_with("http://127.0.0.1:9"), "x",
+                           run=_run_status(woke=False)), pressed)
+    assert pressed == []

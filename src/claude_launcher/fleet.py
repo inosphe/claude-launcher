@@ -87,9 +87,19 @@ DEFAULT_FROM = ("planner",)
 #: ``http``: ``value`` (a URL) answers at all. ``path``: ``value`` exists.
 CHECKS = ("epic", "which", "http", "path")
 _CHECK_KEYS = {"id", "label", "check", "input", "value", "cwd", "help"}
-#: ``status`` and ``actions`` are declared now and drawn later: their format
-#: is checked, nothing runs them yet.
+#: ``status`` blocks and ``actions`` (claunch-n5fvj draws them). Like the
+#: preflight checks they are kinds the daemon carries out itself, not shell
+#: commands (85vet d1). A status ``run`` is one of :data:`STATUS_KINDS`:
+#: ``milestone`` -- the milestone's scopes (state, worker, branch, design
+#: base) read off the board for the ``milestone-epics`` input's spec;
+#: ``planner`` -- the panel of that milestone's ``planner.kind`` (gds6: the
+#: design runs, read with GETs only). An action ``run`` is ``report <task>``
+#: (a person reports that open task of the root session's run ``ok``) or
+#: ``select <option>`` (a person picks that option of an open choice there).
 _COMMAND_KEYS = {"id", "label", "run", "help"}
+STATUS_KINDS = ("milestone", "planner")
+ACTION_VERBS = ("report", "select")
+_ACTION_RUN = re.compile(r"^(report|select) ([a-z0-9][a-z0-9_.-]{0,47})$")
 #: ``{inputs.<name>}`` and ``{planner.<key>}`` in a check's value or cwd.
 PLACEHOLDER = re.compile(r"\{(inputs|planner)\.([a-z][a-z0-9_]*)\}")
 
@@ -190,6 +200,24 @@ preflight:
     check: which
     value: "{inputs.candidate_test}"
     cwd: "{planner.repo}"
+status:
+  - id: scopes
+    label: 범위 현황
+    run: milestone
+    help: 범위마다 상태·담당 워커·브랜치·설계 기준 SHA
+  - id: planner
+    label: 계획 도구(gds6) 설계 진행
+    run: planner
+    help: 설계 run 의 단계·질문 수. 결정 대기면 설계 진행 화면 링크
+actions:
+  - id: wake
+    label: 스케줄러 깨우기
+    run: report woke
+    help: 600초 재조회를 기다리지 않고 지금 쌓인 사건을 처리하게 한다
+  - id: stop
+    label: 스케줄러 정지
+    run: select stop
+    help: 배정과 병합을 멈추고 정지를 기록한다. 진행 중 범위와 배정은 그대로 남는다
 root:
   id: sched
   kind: coordinator
@@ -497,12 +525,36 @@ def _declaration_errors(doc: dict) -> List[str]:
             elif rid in seen:
                 errs.append(f"{where}.id: duplicate {rid!r}")
             seen.add(rid)
-            if not isinstance(r.get("run"), str) or not r["run"].strip():
-                errs.append(f"{where}.run: the command, a string")
+            run = r.get("run")
+            if block == "status" and run not in STATUS_KINDS:
+                errs.append(f"{where}.run: one of {', '.join(STATUS_KINDS)}")
+            elif block == "actions" and not (isinstance(run, str) and _ACTION_RUN.match(run)):
+                errs.append(f"{where}.run: 'report <task>' or 'select <option>'")
+            elif block == "status" and not has_planner:
+                errs.append(f"{where}.run: {run} needs a milestone-epics input "
+                            "to read the milestone from")
             for key in ("label", "help"):
                 if r.get(key) is not None and not isinstance(r[key], str):
                     errs.append(f"{where}.{key}: must be a string")
     return errs
+
+
+def action_verb(run: str) -> Tuple[str, str]:
+    """``("report", "woke")`` for ``"report woke"``; ``("", "")`` otherwise."""
+    m = _ACTION_RUN.match(str(run or ""))
+    return (m.group(1), m.group(2)) if m else ("", "")
+
+
+def status_declaration(doc: dict) -> dict:
+    """The preset's ``status`` and ``actions`` lists, the well-formed rows only."""
+    out: dict = {"status": [], "actions": []}
+    for r in doc.get("status") or []:
+        if isinstance(r, dict) and r.get("run") in STATUS_KINDS:
+            out["status"].append({k: r.get(k) for k in ("id", "label", "run", "help")})
+    for r in doc.get("actions") or []:
+        if isinstance(r, dict) and action_verb(r.get("run") or "")[0]:
+            out["actions"].append({k: r.get(k) for k in ("id", "label", "run", "help")})
+    return out
 
 
 def params_of(doc: dict, given: Optional[dict] = None) -> Dict[str, int]:

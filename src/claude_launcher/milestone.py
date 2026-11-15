@@ -258,10 +258,108 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
     else:
         nxt = "done"
     out["ready"].sort(key=order.index)
+    # Who holds what (claunch-n5fvj): every open scope with an assignee,
+    # under that worker, in the scopes' board order. Decision-wait and held
+    # scopes stay under their worker -- they take no room, but the worker is
+    # still the one waiting on them.
+    assignments: Dict[str, List[str]] = {}
+    for r in scopes:
+        if r.get("status") not in ("closed", "deferred") and r.get("assignee"):
+            assignments.setdefault(str(r["assignee"]), []).append(r["id"])
     return {"spec": name, "epic": epic["id"], "next": nxt,
             "check": check["id"] if check else None,
             "check_status": check.get("status") if check else None,
-            "scopes": len(scopes), "concurrency": max(1, concurrency), **out}
+            "scopes": len(scopes), "concurrency": max(1, concurrency),
+            "assignments": assignments, **out}
+
+
+#: A scope's state as the Fleet status panel names it (claunch-n5fvj).
+SCOPE_STATES = ("waiting", "active", "decision", "candidate", "merged", "failed")
+DESIGN = "DESIGN"
+SCOPE_REPORT = "SCOPE REPORT"
+_DESIGN_LINE = re.compile(r"^DESIGN\s+(\S+)\s+@\s+(\S+)")
+_BASE_BRANCH = re.compile(r"브랜치\s+(\S+)")
+_SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
+
+
+def scope_rows(board, name: str) -> List[dict]:
+    """One row per scope of milestone ``name`` for the Fleet status panel,
+    in the board's priority order: what state it is in, who holds it and
+    what the board says of its design and its result.
+
+    ``state`` is one of :data:`SCOPE_STATES`: ``merged`` (closed),
+    ``failed`` (deferred at the failure limit), ``decision`` (the
+    decision-wait label), ``candidate`` (assigned, and the worker's
+    ``SCOPE REPORT`` is newer than the last assignment and than any merge
+    candidate failure -- the scheduler has a result to try), ``active``
+    (assigned otherwise) and ``waiting`` (unassigned: ready or blocked).
+    ``held`` and ``reconcile`` are flags beside the state. ``design`` and
+    ``base_sha``/``branch`` come from the newest ``DESIGN <run> @ <sha>``
+    comment and its base line; ``frame`` from the external ref
+    ``spec:<name>:<frame>``; ``decision_url`` from the newest ``DECISION
+    WAIT`` while the label is on. Reads only."""
+    epic = find_epic(board, name)
+    scopes = sorted((r for r in children(board, name, epic["id"]) if is_scope(r)),
+                    key=lambda r: (r.get("priority") if isinstance(r.get("priority"), int)
+                                   else 99, str(r.get("id"))))
+    prefix = f"spec:{name}:"
+    rows: List[dict] = []
+    for r in scopes:
+        labels = _labels(r)
+        comments = board.show(r["id"]).get("comments") or []
+        texts = [str(c.get("text") or "") for c in comments]
+        row = {"id": r["id"], "title": r.get("title") or "",
+               "status": r.get("status"), "worker": r.get("assignee") or "",
+               "held": LABEL_HOLD in labels, "reconcile": LABEL_RECONCILE in labels,
+               "frame": "", "design": "", "base_sha": "", "branch": "",
+               "decision_url": "", "decision_reason": "", "merge": "",
+               "assigned_at": "", "failures": {
+                   "counted": sum(t.startswith(COUNTED_FAILURES) for t in texts),
+                   "unreachable": sum(t.startswith(UNREACHABLE) for t in texts)}}
+        ref = str(r.get("external_ref") or "")
+        if ref.startswith(prefix):
+            row["frame"] = ref[len(prefix):]
+        last = {"assigned": -1, "report": -1, "failed": -1}
+        for i, (c, t) in enumerate(zip(comments, texts)):
+            if t.startswith(ASSIGNED):
+                last["assigned"] = i
+                row["assigned_at"] = str(c.get("created_at") or "")
+            elif t.startswith(SCOPE_REPORT):
+                last["report"] = i
+            elif t.startswith(CANDIDATE_FAILED):
+                last["failed"] = i
+            elif t.startswith(DESIGN + " "):
+                m = _DESIGN_LINE.match(t)
+                if m:
+                    row["design"] = m.group(1)
+                    sha = m.group(2)
+                    row["base_sha"] = sha if _SHA.fullmatch(sha) else ""
+                    b = _BASE_BRANCH.search(t)
+                    row["branch"] = b.group(1) if b and b.group(1) != "없음" else ""
+            elif t.startswith(DECISION_WAIT):
+                body = t[len(DECISION_WAIT):].lstrip(": ").strip()
+                url, _, why = body.partition(" — ")
+                row["decision_url"], row["decision_reason"] = url.strip(), why.strip()
+            elif t.startswith(MERGED):
+                m = re.search(r"- merge:\s*(\S+)", t)
+                row["merge"] = m.group(1) if m else ""
+        status = r.get("status")
+        if status == "closed":
+            state = "merged"
+        elif status == "deferred":
+            state = "failed"
+        elif LABEL_DECISION in labels:
+            state = "decision"
+        elif r.get("assignee"):
+            state = ("candidate" if last["report"] > max(last["assigned"], last["failed"])
+                     else "active")
+        else:
+            state = "waiting"
+        if state != "decision":
+            row["decision_url"] = row["decision_reason"] = ""
+        row["state"] = state
+        rows.append(row)
+    return rows
 
 
 def ready(board, name: str) -> List[dict]:

@@ -73,3 +73,21 @@ def list_records(limit: int = 50) -> List[dict]:
             rows.append(row)
     limit = max(1, min(int(limit or 50), MAX_LIST))
     return list(reversed(rows))[:limit]
+
+
+def get(rid: str) -> Optional[dict]:
+    """The record ``rid`` (``fl-…``), or None. Reads the whole log: a launch
+    is rare and the file small next to a status request's board reads."""
+    p = path()
+    if not rid or not p.is_file():
+        return None
+    with _LOCK:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    for ln in reversed(text.splitlines()):
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("id") == rid:
+            return row
+    return None

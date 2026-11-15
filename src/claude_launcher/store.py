@@ -680,6 +680,13 @@ DAEMON_DEFAULTS = {
     "beads_auto_issue": True,
     "beads_winddown": True,
     "beads_winddown_grace": 120.0,
+    # The Fleet status view's planner links (claunch-n5fvj): a planner
+    # server address (a milestone's ``planner.server``, e.g.
+    # http://127.0.0.1:8888) -> the public address a person opens it at
+    # (a relay URL, e.g. https://relay.example/t/gds6). Read LIVE. A server
+    # with no entry gets no link -- the page says the public address is not
+    # set rather than hand out a loopback address. No credentials here.
+    "fleet_planner_public": {},
     # The one-time `claunch-default` allow_boards backfill
     # (claunch-6hhbz.2). A marker, NOT a setting: the value written when the
     # migration ran, and its presence is what stops it running again. The

@@ -1,5 +1,5 @@
 /* The Fleet page (#/fleet): start a whole agent tree from a preset, and
-   write the presets. Two tabs.
+   write the presets, and see what a launched fleet is doing. Three tabs.
 
    Launch: pick a preset, the project (which fills its default workspace and
    mesh), the mesh, the root's opening task and the counts; each level -- and
@@ -670,6 +670,7 @@ globalThis.FleetPage = (() => {
 
   function stop() {
     sequence++;
+    statusStop();
     L.busy = false;
     if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
     timer = null;
@@ -1130,13 +1131,230 @@ globalThis.FleetPage = (() => {
     const tabs = node("div", "fl-seg fl-tabs");
     tabs.appendChild(button("Launch", () => { tab = "launch"; render(); }, tab === "launch" ? "fl-on" : ""));
     tabs.appendChild(button("Presets", () => { tab = "edit"; render(); }, tab === "edit" ? "fl-on" : ""));
+    tabs.appendChild(button("현황", () => { tab = "status"; ST.launches = null; render(); }, tab === "status" ? "fl-on" : ""));
     head.appendChild(tabs);
     shell.appendChild(head);
     if (loadError) shell.appendChild(node("p", "wt-error", loadError));
     else if (!meta) shell.appendChild(node("p", "fl-muted", "읽는 중…"));
-    else shell.appendChild(tab === "launch" ? tabForm.view() : editTab());
+    else shell.appendChild(tab === "launch" ? tabForm.view() : tab === "status" ? statusTab() : editTab());
     root.replaceChildren(shell);
     refocus(root, f);
+  }
+
+  // ------------------------------------------------------------ status tab
+  /* A launched fleet now (claunch-n5fvj): the launch records on the left
+     (GET /api/fleet/launches), the picked one's status on the right
+     (GET /api/fleet/launches/<id>/status) -- what its preset declares:
+     the milestone's scopes, the planner panel, the sessions and the
+     actions. Read again every 30 s while the tab shows. An action is a
+     person's: it asks for a confirmation before it posts. */
+  const ST = { launches: null, selected: "", status: null, error: "", notice: "", busy: "",
+    loading: false, timer: null, seq: 0 };
+  const SCOPE_STATE = { waiting: "대기", active: "진행", decision: "결정 대기", candidate: "병합 후보",
+    merged: "통합됨", failed: "실패(미룸)" };
+  const POLL_MS = 30000;
+  const short = (sha) => (sha ? String(sha).slice(0, 12) : "");
+
+  function statusPoll() {
+    if (ST.timer !== null || typeof setInterval !== "function") return;
+    ST.timer = setInterval(() => { if (tab === "status") loadStatus({ quiet: true }); }, POLL_MS);
+  }
+  function statusStop() {
+    ST.seq++;
+    if (ST.timer !== null && typeof clearInterval === "function") clearInterval(ST.timer);
+    ST.timer = null;
+  }
+
+  async function loadLaunches() {
+    const got = await call("/api/fleet/launches?limit=50");
+    if (!got.ok) { ST.error = got.body.error || `HTTP ${got.status}`; render(); return; }
+    ST.launches = got.body.launches || [];
+    if (!ST.selected && ST.launches.length) ST.selected = ST.launches[0].id;
+    render();
+    if (ST.selected) await loadStatus();
+  }
+
+  async function loadStatus({ quiet = false } = {}) {
+    if (!ST.selected) return;
+    const mine = ++ST.seq, id = ST.selected;
+    if (!quiet) { ST.loading = true; render(); }
+    const got = await call(`/api/fleet/launches/${encodeURIComponent(id)}/status`);
+    if (mine !== ST.seq || id !== ST.selected) return;
+    ST.loading = false;
+    if (!got.ok) { ST.status = null; ST.error = got.body.error || `HTTP ${got.status}`; }
+    else { ST.status = got.body; ST.error = ""; }
+    if (tab === "status") render();
+  }
+
+  function pickLaunch(id) {
+    ST.selected = id; ST.status = null; ST.notice = ""; ST.error = "";
+    loadStatus();
+  }
+
+  async function press(a) {
+    const q = `${a.label}\n${a.help || ""}\n\n지금 실행할까?`;
+    if (typeof confirm === "function" && !confirm(q)) return;
+    ST.busy = a.id; ST.notice = ""; render();
+    const got = await call(`/api/fleet/launches/${encodeURIComponent(ST.selected)}/actions/${encodeURIComponent(a.id)}`, "POST", {});
+    ST.busy = "";
+    ST.notice = got.ok ? `${a.label}: 반영됨` : `${a.label}: ${got.body.error || `HTTP ${got.status}`}`;
+    await loadStatus({ quiet: true });
+    render();
+  }
+
+  function scopeTable(ms) {
+    const box = node("section", "fl-st-block");
+    box.setAttribute("aria-label", "범위 현황");
+    box.appendChild(node("h3", "fl-step", "범위 현황"));
+    if (ms.error) { box.appendChild(node("p", "wt-error", ms.error)); return box; }
+    const st = ms.state || {};
+    box.appendChild(node("p", "fl-muted",
+      `${ms.spec} · 에픽 ${ms.epic || "?"} · 통합 브랜치 ${ms.integration_branch || "?"} (기준 ${ms.base_branch || "?"}) · next ${st.next || "?"}`));
+    const waiting = (ms.rows || []).filter(r => r.state === "decision");
+    if (waiting.length) {
+      const b = node("p", "fl-st-alert", `결정 대기 ${waiting.length}건 — ${waiting.map(r => r.id).join(", ")}`);
+      b.setAttribute("role", "status");
+      box.appendChild(b);
+    }
+    const t = node("table", "fl-st-table");
+    const head = node("tr");
+    for (const h of ["범위", "상태", "담당 워커", "브랜치", "설계 기준 SHA", "설계 run"]) head.appendChild(node("th", null, h));
+    t.appendChild(head);
+    for (const r of ms.rows || []) {
+      const tr = node("tr", `fl-scope fl-scope-${r.state}`);
+      tr.dataset.state = r.state;
+      tr.setAttribute("aria-label", `범위 ${r.id}`);
+      const name = node("td");
+      name.appendChild(node("strong", null, r.id));
+      name.appendChild(node("div", "fl-muted", r.title));
+      tr.appendChild(name);
+      const state = node("td");
+      state.appendChild(node("span", `fl-chip fl-st-${r.state}`, SCOPE_STATE[r.state] || r.state));
+      if (r.held) state.appendChild(node("span", "fl-chip fl-st-held", "보류(hold)"));
+      if (r.reconcile) state.appendChild(node("span", "fl-chip fl-st-held", "재조정"));
+      if (r.failures && r.failures.counted) state.appendChild(node("span", "fl-muted", ` 실패 ${r.failures.counted}`));
+      tr.appendChild(state);
+      tr.appendChild(node("td", null, r.worker || "—"));
+      tr.appendChild(node("td", "fl-mono", r.branch || "—"));
+      tr.appendChild(node("td", "fl-mono", short(r.base_sha) || "—"));
+      tr.appendChild(node("td", "fl-mono", r.design || "—"));
+      t.appendChild(tr);
+    }
+    box.appendChild(t);
+    const asg = Object.entries(st.assignments || {});
+    box.appendChild(node("p", "fl-muted", asg.length
+      ? "배정: " + asg.map(([w, ids]) => `${w} → ${ids.join(", ")}`).join(" · ")
+      : "배정: 없음"));
+    return box;
+  }
+
+  function plannerPanel(pl) {
+    const box = node("section", "fl-st-block fl-planner");
+    box.setAttribute("aria-label", "계획 도구 패널");
+    box.appendChild(node("h3", "fl-step", `계획 도구${pl.kind ? ` (${pl.kind})` : ""}`));
+    if (!pl.reachable) {
+      const p = node("p", "wt-error fl-planner-down", `닿지 않음 — ${pl.error || "응답 없음"}`);
+      box.dataset.reachable = "false";
+      box.appendChild(p);
+      return box;
+    }
+    box.dataset.reachable = "true";
+    if (!pl.public) box.appendChild(node("p", "fl-muted fl-public-unset",
+      "공개 주소 미설정 — 설계 진행 화면 링크를 내지 않는다(daemon.fleet_planner_public)"));
+    if (!(pl.runs || []).length) box.appendChild(node("p", "fl-muted", "진행 중인 설계가 없다"));
+    for (const r of pl.runs || []) {
+      const row = node("div", `fl-prun${r.decision ? " fl-decision" : ""}`);
+      row.dataset.decision = r.decision ? "true" : "false";
+      row.setAttribute("aria-label", `설계 ${r.scope}`);
+      const line = r.run
+        ? `${r.scope} · ${r.run} · ${r.stage || "?"} 단계 · ${r.phase || "?"} · 질문 ${r.questions}개`
+        : `${r.scope} · 설계 run 을 찾지 못했다`;
+      row.appendChild(node("span", null, line));
+      if (r.error) row.appendChild(node("span", "wt-error", ` ${r.error}`));
+      if (r.decision) {
+        row.appendChild(node("strong", "fl-decision-tag", "결정 대기"));
+        if (r.link) {
+          const a = node("a", "fl-decision-link", "설계 진행 화면 열기");
+          a.href = r.link; a.target = "_blank"; a.rel = "noopener noreferrer";
+          row.appendChild(a);
+        } else {
+          row.appendChild(node("span", "fl-muted", "공개 주소 미설정"));
+        }
+      }
+      box.appendChild(row);
+    }
+    return box;
+  }
+
+  function sessionList(rows) {
+    const box = node("section", "fl-st-block");
+    box.setAttribute("aria-label", "세션");
+    box.appendChild(node("h3", "fl-step", "세션"));
+    for (const s of rows || []) {
+      const row = node("div", "fl-st-session");
+      row.setAttribute("aria-label", `세션 ${s.session}`);
+      row.appendChild(node("strong", null, s.session));
+      row.appendChild(node("span", `fl-chip fl-sess-${s.status}`, s.root ? `${s.status} · 루트` : s.status));
+      const cur = (s.runs || []).flatMap(r => r.current || []);
+      row.appendChild(node("span", "fl-muted", cur.length ? `지금: ${cur.join(" · ")}` : (s.known ? "진행 중인 런 없음" : "세션 기록 없음")));
+      box.appendChild(row);
+    }
+    return box;
+  }
+
+  function actionBar(actions) {
+    const box = node("section", "fl-st-block");
+    box.setAttribute("aria-label", "동작");
+    box.appendChild(node("h3", "fl-step", "동작"));
+    const bar = node("div", "fl-row");
+    for (const a of actions || []) {
+      const b = button(ST.busy === a.id ? `${a.label}…` : a.label, () => press(a), "fl-action",
+        !a.available || !!ST.busy);
+      b.setAttribute("aria-label", `동작 ${a.id}`);
+      b.title = a.available ? (a.help || "") : (a.why || "");
+      bar.appendChild(b);
+      if (!a.available && a.why) bar.appendChild(node("span", "fl-muted", a.why));
+    }
+    box.appendChild(bar);
+    if (ST.notice) box.appendChild(node("p", "wt-notice", ST.notice));
+    return box;
+  }
+
+  function statusTab() {
+    statusPoll();
+    if (ST.launches === null) { loadLaunches(); return node("p", "fl-muted", "읽는 중…"); }
+    const grid = node("div", "fl-grid fl-grid-status");
+    const list = node("section", "fl-panel");
+    list.appendChild(node("h3", "fl-step", "실행 기록"));
+    if (!ST.launches.length) list.appendChild(node("p", "fl-muted", "기록된 실행이 없다"));
+    for (const r of ST.launches) {
+      const b = button("", () => pickLaunch(r.id), `fl-launch-row${r.id === ST.selected ? " fl-on" : ""}${r.ok ? "" : " fl-bad"}`);
+      b.setAttribute("aria-label", `실행 기록 ${r.id}`);
+      b.appendChild(node("strong", null, `${r.preset} · ${(r.inputs || {}).spec || r.spec || ""}`));
+      b.appendChild(node("span", "fl-muted", `${r.at} · ${r.mesh || "-"} · ${(r.sessions || []).join(", ") || "세션 없음"}`));
+      list.appendChild(b);
+    }
+    grid.appendChild(list);
+    const side = node("section", "fl-panel fl-status");
+    side.setAttribute("aria-label", "현황");
+    const S = ST.status;
+    if (ST.error) side.appendChild(node("p", "wt-error", ST.error));
+    if (!S) side.appendChild(node("p", "fl-muted", ST.loading ? "읽는 중…" : "실행 기록을 고른다"));
+    else {
+      const L = S.launch || {};
+      const head = node("div", "fl-row");
+      head.appendChild(node("h3", "fl-step", `${L.preset} · ${L.id}`));
+      head.appendChild(button("새로 읽기", () => loadStatus(), "fl-refresh"));
+      side.appendChild(head);
+      side.appendChild(node("p", "fl-muted", `${L.at} · mesh ${L.mesh || "-"} · workspace ${L.workspace || "-"} · 읽은 시각 ${S.at}`));
+      if (!S.preset_found) side.appendChild(node("p", "wt-error", `프리셋 ${L.preset}이 없다 — 선언된 현황을 그릴 수 없다`));
+      if (S.milestone) side.appendChild(scopeTable(S.milestone));
+      if (S.planner) side.appendChild(plannerPanel(S.planner));
+      side.appendChild(sessionList(S.sessions));
+      if ((S.actions || []).length) side.appendChild(actionBar(S.actions));
+    }
+    grid.appendChild(side);
+    return grid;
   }
 
   // ------------------------------------------------------ proposal modal
@@ -1274,17 +1492,20 @@ globalThis.FleetPage = (() => {
   function open(which) {
     if (which === "presets") tab = "edit";
     else if (which === "launch") tab = "launch";
+    else if (which === "status") { tab = "status"; ST.launches = null; }
     render();
     load();
   }
 
   function stop() {
     sequence++;
+    statusStop();
     tabForm.stop();
     E.busy = false;
     if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
     timer = null;
   }
 
-  return { open, stop, openProposal, _state: () => ({ L, E, tab, M: modal && modal.S }), _refresh: () => tabForm.refresh() };
+  return { open, stop, openProposal, _state: () => ({ L, E, tab, M: modal && modal.S, ST }), _refresh: () => tabForm.refresh(),
+    _status: () => loadStatus({ quiet: true }) };
 })();
