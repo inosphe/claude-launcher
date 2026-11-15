@@ -38,7 +38,9 @@ def test_a_count_row_carries_the_params_range():
 
 
 def test_the_task_row_names_the_run_input_the_root_reads():
-    doc = {k: v for k, v in MILESTONE.items() if k not in ("inputs", "preflight")}
+    # status reads the milestone from a milestone-epics input (claunch-n5fvj),
+    # so it goes with the inputs.
+    doc = {k: v for k, v in MILESTONE.items() if k not in ("inputs", "preflight", "status")}
     doc["root"] = {**MILESTONE["root"], "task_input": "spec"}
     assert fleet.validate(doc) == []
     task = next(r for r in fleet.launch_inputs(doc) if r["key"] == "task")

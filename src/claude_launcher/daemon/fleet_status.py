@@ -1,0 +1,335 @@
+"""The Fleet status view (claunch-n5fvj): what a launched fleet is doing now.
+
+claunch-85vet let a preset declare ``status`` and ``actions`` and recorded
+every launch (:mod:`.fleet_launches`); this module draws them. Given one
+launch record it answers the preset's declared status blocks and actions:
+
+- ``milestone``: the milestone's scopes, one row each (state, worker,
+  branch, design base) from :func:`claude_launcher.milestone.scope_rows`,
+  and the per-worker assignments of ``milestone.state``.
+- ``planner``: the planner panel of the milestone's ``planner.kind``
+  (:mod:`claude_launcher.planner_http`, GET only). An unreachable server
+  makes that panel say so; the scope table above is drawn regardless.
+- the fleet's sessions: status, parent and the active work of their runs
+  (a worker waiting in the background shows as a waiting task, not as an
+  idle session that "stopped" -- R2, th-1a6429 m-f9497b6c).
+- ``actions``: ``report <task>`` and ``select <option>`` on the root
+  session's run, each with whether it can be pressed now and why not.
+
+Nothing here runs a command a preset names (85vet decision d1): the
+declared ``run`` values are the kinds above, checked by ``fleet.validate``.
+Reads only; :func:`apply_action` is the one write, and the HTTP route lets
+only a person through.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from typing import Callable, Dict, List, Optional
+
+from .. import fleet, milestone, planner_http
+
+
+def _session_rows(names: List[str], lookup: Callable[[str], Optional[dict]],
+                  runs_of: Callable[[str, str], List[dict]]) -> List[dict]:
+    rows = []
+    for name in names:
+        info = lookup(name) or {}
+        cwd = str(info.get("cwd") or "")
+        runs = runs_of(cwd, name) if cwd else []
+        rows.append({"session": name, "status": str(info.get("status") or "unknown"),
+                     "parent": str(info.get("parent") or ""), "cwd": cwd,
+                     "known": bool(info),
+                     "runs": [{"scope": r.get("scope"), "workflow": r.get("workflow"),
+                               "status": r.get("status"), "current": list(r.get("current") or [])}
+                              for r in runs if r.get("status") not in ("done", "aborted")]})
+    names_set = set(names)
+    for r in rows:
+        r["root"] = r["parent"] not in names_set
+    return rows
+
+
+def root_session(sessions: List[dict]) -> Optional[dict]:
+    """The fleet's root: the first session whose parent is not in the fleet
+    (a launch spawns the root first, so it is also the first one)."""
+    return next((s for s in sessions if s.get("root")), None)
+
+
+def main_slot(session: Optional[dict]) -> Optional[Dict[str, str]]:
+    """The session's own main run ({cwd, scope}): its live run whose scope
+    is neither a nested call (``~``) nor a side run (``+``)."""
+    if not session or not session.get("cwd"):
+        return None
+    for r in session.get("runs") or []:
+        scope = str(r.get("scope") or "")
+        if scope and "~" not in scope and "+" not in scope:
+            return {"cwd": session["cwd"], "scope": scope}
+    return None
+
+
+def _action_state(action: dict, run: Optional[dict]) -> dict:
+    """Whether ``action`` can be pressed against the root run ``run``
+    (``runtime.status`` payload, tick off) and what it would answer."""
+    verb, target = fleet.action_verb(action.get("run") or "")
+    out = {"id": action.get("id"), "label": action.get("label") or action.get("id"),
+           "help": action.get("help") or "", "run": action.get("run"),
+           "verb": verb, "target": target, "available": False, "why": "", "node": ""}
+    if not run or run.get("status") in (None, "idle"):
+        out["why"] = "루트 세션의 런이 없다"
+        return out
+    if run.get("status") != "running":
+        out["why"] = f"루트 런이 {run.get('status')} 상태다"
+        return out
+    if verb == "report":
+        task = next((t for t in run.get("tasks") or [] if t.get("label") == target), None)
+        if task is None:
+            out["why"] = f"지금 {target} 작업이 열려 있지 않다"
+        else:
+            out.update(available=True, node=task.get("instance") or target)
+    elif verb == "select":
+        choice = next((c for c in run.get("choices") or []
+                       if any(o.get("name") == target for o in c.get("options") or [])), None)
+        if choice is None:
+            out["why"] = f"지금 {target} 을 고를 수 있는 선택이 열려 있지 않다"
+        elif "user" not in (choice.get("choosers") or [choice.get("chooser")]):
+            out["why"] = "사람이 고를 수 있는 선택이 아니다"
+        else:
+            out.update(available=True, node=choice.get("instance") or "")
+    else:
+        out["why"] = "알 수 없는 동작"
+    return out
+
+
+def _names(scope: str) -> "re.Pattern[str]":
+    """``scope`` as a whole token: ``sz-371.1`` is not found in ``sz-371.10``."""
+    return re.compile(r"(?<![\w.-])" + re.escape(scope) + r"(?![\w-]|\.\w)")
+
+
+def attach_threads(rows: List[dict], threads: List[dict], session: str) -> None:
+    """Give each scope row the open threads of ``session`` whose title names
+    the scope (``threads``: ``[{id, title, status, updated_at}]``), newest
+    first. The scheduler titles the question it opens with the scope id
+    (R2: th-613e9f 「sz-371.1 부분 결과 — 등록 두 곳을 누가 하나」)."""
+    open_ = [t for t in threads if isinstance(t, dict) and t.get("status", "open") == "open"]
+    open_.sort(key=lambda t: str(t.get("updated_at") or ""), reverse=True)
+    for row in rows:
+        pat = _names(str(row["id"]))
+        row["threads"] = [{"id": str(t.get("id") or ""), "title": str(t.get("title") or ""),
+                           "session": session, "updated_at": str(t.get("updated_at") or "")}
+                          for t in open_ if pat.search(str(t.get("title") or ""))]
+
+
+def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
+          lookup: Callable[[str], Optional[dict]],
+          runs_of: Callable[[str, str], List[dict]],
+          run_status: Callable[[str, str], Optional[dict]],
+          public_for: Callable[[str], str],
+          threads_of: Optional[Callable[[str], List[dict]]] = None,
+          opener: planner_http.Opener = planner_http._open) -> dict:
+    """The status payload of launch record ``rec``. ``preset`` is the parsed
+    preset document (``None`` when it no longer exists). ``board(dir)`` makes
+    a milestone board, ``lookup(name)`` answers a session's info,
+    ``runs_of(cwd, session)`` its v2 run summaries, ``run_status(cwd,
+    scope)`` a run's status payload, ``public_for(server)`` the public
+    address configured for a planner server, ``threads_of(session)`` the
+    session's open threads (the root's: the questions the scheduler put to
+    the user, each titled with the scope it is about)."""
+    decl = fleet.status_declaration(preset or {})
+    out: Dict[str, object] = {
+        "launch": {k: rec.get(k) for k in ("id", "at", "by", "preset", "spec", "mesh",
+                                            "workspace", "board", "sessions", "ok", "inputs")},
+        "preset_found": preset is not None, "status": decl["status"],
+        "milestone": None, "planner": None, "sessions": [], "actions": [],
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    sessions = _session_rows(list(rec.get("sessions") or []), lookup, runs_of)
+    out["sessions"] = sessions
+    kinds = {s["run"] for s in decl["status"]}
+    planner: dict = {}
+    rows: List[dict] = []
+    if kinds & {"milestone", "planner"}:
+        spec = str((rec.get("inputs") or {}).get(fleet.planner_source(preset or {}) or "spec") or "")
+        ms: Dict[str, object] = {"spec": spec, "error": "", "rows": [], "state": None}
+        try:
+            if not spec:
+                raise milestone.MilestoneError("이 실행 기록에 명세 이름이 없다")
+            b = board(str(rec.get("board") or ""))
+            epic = milestone.find_epic(b, spec)
+            planner = milestone.planner_of(b, epic["id"])
+            rows = milestone.scope_rows(b, spec)
+            st = milestone.state(b, spec)
+            ms.update(epic=epic["id"], rows=rows, state={k: st.get(k) for k in (
+                "next", "scopes", "concurrency", "assignments", "check", "check_status")},
+                integration_branch=planner.get("integration_branch") or "",
+                base_branch=planner.get("base_branch") or "")
+        except (milestone.MilestoneError, OSError) as exc:
+            ms["error"] = str(exc)
+        if "milestone" in kinds:
+            out["milestone"] = ms
+    if "planner" in kinds:
+        kind = str(planner.get("kind") or "")
+        if not planner:
+            out["planner"] = {"kind": "", "reachable": False, "error": "planner 블록을 읽지 못했다",
+                              "runs": []}
+        elif kind not in planner_http.KINDS:
+            out["planner"] = {"kind": kind, "reachable": False,
+                              "error": f"planner.kind {kind!r} 의 패널은 없다", "runs": []}
+        else:
+            out["planner"] = planner_http.gds6_panel(
+                planner, rows, public=public_for(str(planner.get("server") or "")), opener=opener)
+    root = root_session(sessions)
+    if rows and root and threads_of is not None:
+        try:
+            threads = list(threads_of(root["session"]) or [])
+        except Exception:  # noqa: BLE001 -- unreadable threads leave the rows without links
+            threads = []
+        attach_threads(rows, threads, root["session"])
+    run = None
+    slot = main_slot(root)
+    if slot:
+        try:
+            run = run_status(slot["cwd"], slot["scope"])
+        except Exception:  # noqa: BLE001 -- an unreadable run is "no run", not a 500
+            run = None
+    out["root"] = root["session"] if root else ""
+    out["root_run"] = slot
+    out["actions"] = [_action_state(a, run) for a in decl["actions"]]
+    return out
+
+
+def apply_action(action: dict, run_slot: Dict[str, str], *, by: str = "") -> dict:
+    """Press ``action`` (an entry of :func:`build`'s ``actions`` that is
+    ``available``) on the root run ``run_slot`` ({cwd, scope}) as a person."""
+    from ..cflow2 import runtime as rt
+    cwd, scope = run_slot["cwd"], run_slot["scope"]
+    note = f"Fleet 현황 화면에서 사람이 눌렀다({action['id']})" + (f" — {by}" if by else "")
+    if action["verb"] == "report":
+        return rt.report(action["node"], "ok", {"event": note}, note,
+                         cwd=cwd, scope=scope, by=rt.CALLER_USER)
+    return rt.select(action["node"] or None, action["target"], note,
+                     caller=rt.CALLER_USER, cwd=cwd, scope=scope)
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+
+def _default_lookup(app) -> Callable[[str], Optional[dict]]:
+    def lookup(name: str) -> Optional[dict]:
+        manager = app.get("manager")
+        if manager is None:
+            return None
+        try:
+            s = manager.get(name)
+        except Exception:  # noqa: BLE001 -- a session gone from the registry is unknown
+            return None
+        from ..cflow import state as cflow_state
+        raw = getattr(s.sdef, "cwd", "") or ""
+        return {"status": s.status(), "parent": getattr(s.sdef, "parent", None) or "",
+                "cwd": cflow_state.resolve_cwd(raw) if raw else ""}
+    return lookup
+
+
+def _default_runs_of(cwd: str, session: str) -> List[dict]:
+    from . import cflow2_web
+    return [r for r in cflow2_web.list_runs([cwd]) if r.get("session") == session]
+
+
+def _default_run_status(cwd: str, scope: str) -> Optional[dict]:
+    from ..cflow2 import runtime as rt
+    return rt.status(cwd=cwd, scope=scope, tick=False)
+
+
+def _default_threads_of(app) -> Callable[[str], List[dict]]:
+    def threads_of(session: str) -> List[dict]:
+        store = app.get("threads")
+        if store is None:
+            from ..threads import store as thread_store
+            from . import paths
+            store = thread_store.ThreadStore(paths.threads_db())
+        return list(store.list(session, closed=False).get("threads") or [])
+    return threads_of
+
+
+def _default_public_for(server: str) -> str:
+    from .. import store
+    table = store.daemon_config().get("fleet_planner_public") or {}
+    if not isinstance(table, dict):
+        return ""
+    return str(table.get(server) or table.get(server.rstrip("/")) or "")
+
+
+def install(app, *, board: Callable[[str], object]) -> None:
+    """``GET /api/fleet/launches/{lid}/status`` and ``POST
+    /api/fleet/launches/{lid}/actions/{aid}``. Tests replace the readers
+    with ``app["fleet_status_deps"]`` (keys of :func:`build`)."""
+    from aiohttp import web
+    from . import actors, fleet_launches
+
+    def deps() -> dict:
+        d = {"board": board, "lookup": _default_lookup(app), "runs_of": _default_runs_of,
+             "run_status": _default_run_status, "public_for": _default_public_for,
+             "threads_of": _default_threads_of(app)}
+        d.update(app.get("fleet_status_deps") or {})
+        return d
+
+    def preset_of(rec: dict) -> Optional[dict]:
+        try:
+            return fleet.get_preset(str(rec.get("preset") or ""))[0]
+        except fleet.FleetError:
+            return None
+
+    async def payload(lid: str):
+        rec = await asyncio.to_thread(fleet_launches.get, lid)
+        if rec is None:
+            return None, web.json_response({"error": f"no fleet launch {lid!r}"}, status=404)
+        d = deps()
+        out = await asyncio.to_thread(build, rec, preset=preset_of(rec), **d)
+        return out, None
+
+    async def status(request):
+        out, err = await payload(request.match_info["lid"])
+        return err or web.json_response(out)
+
+    async def act(request):
+        actor = actors.from_request(request)
+        if actor.get("kind") == actors.AGENT:
+            return web.json_response(
+                {"error": "a Fleet action is a person's; an agent session may not press it"},
+                status=403)
+        out, err = await payload(request.match_info["lid"])
+        if err:
+            return err
+        aid = request.match_info["aid"]
+        action = next((a for a in out["actions"] if a["id"] == aid), None)
+        if action is None:
+            return web.json_response({"error": f"the preset declares no action {aid!r}"},
+                                     status=404)
+        if not action["available"] or not out.get("root_run"):
+            return web.json_response({"error": action["why"] or "not available now",
+                                      "action": action}, status=409)
+        slot = out["root_run"]
+        try:
+            result = await asyncio.to_thread(apply_action, action, slot,
+                                             by=str(actor.get("name") or "web"))
+        except Exception as exc:  # noqa: BLE001 -- the engine's refusal, said back
+            return web.json_response({"error": str(exc), "action": action}, status=409)
+        nudged: list = []
+        manager = app.get("manager")
+        if manager is not None:
+            from . import api as _api
+            from ..cflow2 import runtime as rt
+            msg = (_api.NUDGE_CFLOW2_REPORTED if action["verb"] == "report"
+                   else _api.NUDGE_CFLOW2_PICKED.format(
+                       option=action["target"],
+                       **rt.person_pick_words(result, action["target"])))
+            try:
+                nudged = await _api._nudge_sessions(manager, slot["cwd"], slot["scope"], msg)
+            except Exception:  # noqa: BLE001 -- the move stands; a missed nudge is the timer's
+                nudged = []
+        return web.json_response({"ok": True, "action": action, "status": result.get("status"),
+                                  "nudge_scheduled_sessions": nudged})
+
+    app.router.add_get("/api/fleet/launches/{lid}/status", status)
+    app.router.add_post("/api/fleet/launches/{lid}/actions/{aid}", act)

@@ -175,6 +175,55 @@ import 까지 간 launch 는 끝까지 갔든(`ok: true`), 중간에 멈췄든(`
 `error`·`proposal`·`preflight` 를 싣는다. `GET /api/fleet/launches?limit=N` 이 최신순으로
 읽는다(최대 200).
 
+## 4c. 현황 화면 — 선언된 `status`·`actions` (claunch-n5fvj)
+
+Fleet 페이지의 **현황** 탭(`#/fleet/status`)은 왼쪽에 실행 기록(4b절)을, 오른쪽에 고른 기록의
+현황을 그린다. 현황은 `GET /api/fleet/launches/{id}/status` 이고 탭이 보이는 동안 30초마다 다시
+읽는다. 무엇을 그릴지는 그 기록의 프리셋이 선언한다.
+
+```yaml
+status:
+  - id: <slug>
+    label: <표시 이름>
+    run: milestone | planner     # 데몬이 그리는 내장 보기의 이름
+    help: <한 줄>
+actions:
+  - id: <slug>
+    label: <버튼 이름>
+    run: "report <task>" | "select <option>"   # 루트 런의 열린 task·선택지
+    help: <한 줄>
+```
+
+- `run` 은 명령이 아니라 내장 종류의 이름이다. 4a절의 점검과 같은 이유로, 프리셋에 쓴 셸
+  명령을 데몬이 실행하는 경로는 없다. `status.run` 은 `fleet.STATUS_KINDS` 중 하나이고
+  `milestone`·`planner` 는 `candidates: milestone-epics` 입력이 있어야 한다(명세 이름을 그
+  입력에서 읽는다). `actions.run` 은 `report <task 이름>` 또는 `select <선택지 이름>` 이다.
+- `milestone`: 범위별 상태 표(`milestone.scope_rows`). 상태는 대기·진행·결정 대기·병합 후보·
+  통합됨·실패(미룸) 여섯이고, 담당 워커, 브랜치, 설계 기준 SHA, 설계 run 을 싣는다. 결정 대기
+  범위가 있으면 표 위에 배너가 서고, 표 아래에 워커별 배정(`state` 의 `assignments`)이 나온다.
+  보류(hold) 중인 범위 아래에는 보류 사유(마지막 `HOLD:` 코멘트의 사유를 쓴 그대로)와, 루트
+  세션의 열린 스레드 가운데 제목에 그 범위 id 가 든 것(스케줄러가 사용자에게 연 질문)의 링크가
+  붙는다(`fleet_status.attach_threads`). 링크는 그 스레드를 세션 화면에서 연다.
+- `planner`: 에픽의 `planner.kind` 가 `gds6` 이면 진행 중인 범위마다 설계 run 의 id·단계·
+  phase·질문 수를 보여 준다(`planner_http.gds6_panel`). gds6 접근은 `GET` 만이고 엔드포인트는
+  planner HTTP 계약 v2(claunch-n73rk)의 `/w/<ws>/api/delivery/<run>` 과, 보드에 run id 가
+  아직 없는 결정 대기 구간을 위한 `/w/<ws>/api/delivery?frame_id=<frame>` 두 개뿐이다. 프레임의
+  run 중 그 범위의 것(root 가 `…/scope-<id>` 이거나 branch 가 같은 것)만 고른다. phase 가
+  `reviewing` 이고 질문이 있으면 결정 대기로 강조하고 설계 진행 화면 링크를 단다.
+- 링크 주소는 `daemon.fleet_planner_public`(`{planner.server: 공개 주소}`, 예:
+  `{"http://127.0.0.1:8888": "https://relay.example/t/gds6"}`)의 공개 주소로 만든다. 표가 비어
+  있으면 링크 대신 「공개 주소 미설정」을 보이고 서버의 내부 주소를 내지 않는다. 토큰·자격 증명은
+  어느 주소에도 싣지 않는다 — 사용자·암호가 들어간 주소는 거절한다.
+- planner 가 응답하지 않으면 패널만 「닿지 않음」이고 범위 표·세션·동작은 그대로 그려진다.
+- 세션 목록은 기록의 세션마다 상태와 지금 서 있는 런의 노드를 보여 준다. 루트는 부모가 fleet
+  밖인 세션이다.
+- 동작은 사람의 것이다. 버튼은 확인 창을 거쳐 `POST /api/fleet/launches/{id}/actions/{aid}`
+  를 보내고, 데몬은 루트 런(scope 에 `~`·`+` 가 없는 런)의 열린 task 를 사람으로 보고하거나
+  열린 선택지를 사람으로 고른 뒤 그 세션을 깨운다. 열려 있지 않은 동작은 비활성 버튼과 이유로
+  보인다. 에이전트 호출자는 403, 열려 있지 않으면 409.
+- 내장 `milestone` 프리셋은 `scopes`(milestone)·`planner` 현황과 `wake`(스케줄러 깨우기,
+  `report woke`)·`stop`(스케줄러 정지, `select stop`) 동작을 선언한다.
+
 ## 5. 저장 위치와 HTTP
 
 사용자 프리셋은 `<런처 홈>/fleet-presets/<name>.yaml` 에 저장된다. 내장 프리셋과 같은 이름으로
@@ -191,6 +240,8 @@ import 까지 간 launch 는 끝까지 갔든(`ok: true`), 중간에 멈췄든(`
 | `POST /api/fleet/preflight` | `{preset, launch}` → `{checks: [{id, label, check, ok, detail}], ok}` (4a절) |
 | `POST /api/fleet/launch` | 같은 입력으로 import. 에이전트 호출자는 기본값에서 403(`permissions.fleet.launch`). 사전 점검 실패는 400 + `preflight_error`. 중간 정지는 409 + `log`, `resumable` |
 | `GET /api/fleet/launches` | 실행 기록(4b절), 최신순 |
+| `GET /api/fleet/launches/{id}/status` | 그 기록의 현황: 범위 표·planner 패널·세션·동작(4c절). 없는 기록은 404 |
+| `POST /api/fleet/launches/{id}/actions/{aid}` | 선언된 동작. 에이전트 호출자는 403, 없는 동작 404, 열려 있지 않으면 409(4c절) |
 | `POST /api/fleet/proposals` | 에이전트의 실행 제안 `{session, preset, launch, reason}`. launch 와 같은 검사를 거친다(7절) |
 | `GET /api/fleet/proposals[/{id}]` | 제안 목록(`?status=pending`)·한 건 |
 | `POST /api/fleet/proposals/{id}/decline` | 사람의 거절 `{reason}`. 에이전트 호출자는 403 |

@@ -45,7 +45,7 @@ import yaml
 from aiohttp import web
 
 from .. import fleet, fleet_preflight, milestone, permissions, workspec, workspec_import
-from . import actors, fleet_launches, fleet_proposals
+from . import actors, fleet_launches, fleet_proposals, fleet_status
 
 
 def dump(doc: dict) -> str:
@@ -566,3 +566,5 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
     app.router.add_get("/api/fleet/proposals/{rid}", get_proposal)
     app.router.add_post("/api/fleet/proposals/{rid}/decline", decline)
     app.router.add_post("/api/fleet/proposals/{rid}/withdraw", withdraw)
+    # The status view of a recorded launch and its actions (claunch-n5fvj).
+    fleet_status.install(app, board=make_board)

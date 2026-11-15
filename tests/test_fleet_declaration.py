@@ -116,9 +116,17 @@ def test_a_bad_declaration_is_refused_entry_by_entry():
 
 
 def test_status_and_actions_are_a_checked_format():
-    doc = {**DEFAULT, "status": [{"id": "s", "label": "현황", "run": "x --json"}],
-           "actions": [{"id": "a", "label": "추가", "run": "y"}]}
+    # run names a built-in kind (claunch-n5fvj): a status view the daemon
+    # draws, an action on the root run's task or choice -- never a command.
+    doc = {**DEFAULT, "inputs": MILESTONE["inputs"],
+           "status": [{"id": "s", "label": "현황", "run": "milestone"}],
+           "actions": [{"id": "a", "label": "깨우기", "run": "report woke"}]}
     assert fleet.validate(doc) == []
+    doc = {**doc, "status": [{"id": "s", "label": "현황", "run": "x --json"}],
+           "actions": [{"id": "a", "label": "추가", "run": "y"}]}
+    errs = fleet.validate(doc)
+    assert any(e.startswith("status[0].run") for e in errs)
+    assert any(e.startswith("actions[0].run") for e in errs)
 
 
 def test_the_declared_inputs_are_launch_inputs_and_free_the_task():
