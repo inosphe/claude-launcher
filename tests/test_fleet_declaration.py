@@ -1,0 +1,328 @@
+"""A Fleet preset's own declaration (claunch-85vet): ``inputs``,
+``preflight``, ``status`` and ``actions`` beside the tree; the candidates and
+checks ``fleet_preflight`` answers on a board; the daemon routes that serve
+them; and the launch record.
+
+The milestone preset is the first declaration: its ``spec`` is picked from
+the milestone epics on the chosen workspace's board, ``candidate_test``
+defaults to the epic's planner value and is required without one, and five
+checks stand between the form and the import.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import stat
+
+import pytest
+import yaml
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from claude_launcher import fleet, fleet_preflight, workspaces
+from claude_launcher.daemon import fleet_api, fleet_launches
+from test_workspec_import import FakeBackend
+
+MILESTONE = fleet.load(fleet.BUILTIN[fleet.MILESTONE_NAME])
+DEFAULT = fleet.load(fleet.BUILTIN[fleet.DEFAULT_NAME])
+
+
+def _exe(path) -> str:
+    path.write_text("#!/bin/sh\nexit 0\n")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return str(path)
+
+
+def _body(planner: dict) -> str:
+    return ("## 목표\nm\n\n## 계획 도구 연결\n```yaml\n"
+            + yaml.safe_dump(planner, allow_unicode=True) + "```\n")
+
+
+class Board:
+    """The board calls fleet_preflight and milestone make, over a dict of
+    issues: ``list --type epic``, ``list --label``, ``show``."""
+
+    def __init__(self, issues=()):
+        self.issues = {i["id"]: i for i in issues}
+
+    def run(self, args):
+        assert args[:3] == ["list", "--type", "epic"], args
+        return [i for i in self.issues.values() if i.get("issue_type") == "epic"]
+
+    def list_label(self, label):
+        return [i for i in self.issues.values() if label in i.get("labels", [])]
+
+    def show(self, iid):
+        return self.issues[iid]
+
+
+def _epic(name, planner, iid="e1", status="open", title="M1"):
+    return {"id": iid, "issue_type": "epic", "status": status, "title": title,
+            "labels": [f"spec:{name}"], "external_ref": f"spec:{name}:milestone",
+            "description": _body(planner)}
+
+
+def _planner(tmp_path, **over):
+    repo = tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
+    tool = _exe(tmp_path / "gds6-worker")
+    p = {"format": 1, "kind": "gds6", "server": "http://planner.test", "workspace": "w",
+         "project": "p", "milestone": "M1", "repo": str(repo), "base_branch": "main",
+         "integration_branch": "m1", "command": f"{tool} design"}
+    p.update(over)
+    return p
+
+
+def _ok_http(url):
+    return True, f"HTTP 200 {url}"
+
+
+# ------------------------------------------------------------- the format
+
+
+def test_the_builtin_presets_carry_a_valid_declaration():
+    assert fleet.validate(MILESTONE) == []
+    assert fleet.validate(DEFAULT) == []
+    assert [i["name"] for i in fleet.declared_inputs(MILESTONE)] == ["spec", "candidate_test"]
+    assert [c["id"] for c in MILESTONE["preflight"]] == [
+        "epic", "planner-command", "planner-server", "planner-repo", "candidate-test"]
+    assert "task_input" not in MILESTONE["root"]
+
+
+def test_a_bad_declaration_is_refused_entry_by_entry():
+    doc = {**DEFAULT,
+           "inputs": [{"name": "x", "kind": "choice"},
+                      {"name": "x"},
+                      {"name": "y", "candidates": "nowhere", "default": {"from": "planner"}}],
+           "preflight": [{"id": "a", "check": "shell", "value": "rm -rf /"},
+                         {"id": "b", "check": "epic", "input": "nope"},
+                         {"id": "c", "check": "which"},
+                         {"id": "d", "check": "path", "value": "{inputs.zz}"}],
+           "status": [{"id": "s"}], "actions": "go"}
+    text = "\n".join(fleet.validate(doc))
+    assert "inputs[0].candidates: a choice input names" in text
+    assert "inputs[1].name: duplicate input 'x'" in text
+    assert "inputs[2].candidates: one of milestone-epics" in text
+    assert "inputs[2].default" in text
+    assert "preflight[0].check: one of epic, which, http, path" in text
+    assert "not a command" in text
+    assert "preflight[1].input" in text
+    assert "preflight[2].value: required" in text
+    assert "{inputs.zz} names no declared input" in text
+    assert "status[0].run" in text
+    assert "actions: must be a list" in text
+
+
+def test_status_and_actions_are_a_checked_format():
+    doc = {**DEFAULT, "status": [{"id": "s", "label": "현황", "run": "x --json"}],
+           "actions": [{"id": "a", "label": "추가", "run": "y"}]}
+    assert fleet.validate(doc) == []
+
+
+def test_the_declared_inputs_are_launch_inputs_and_free_the_task():
+    rows = {r["key"]: r for r in fleet.launch_inputs(MILESTONE)}
+    assert rows["inputs.spec"]["kind"] == "choice"
+    assert rows["inputs.spec"]["candidates"] == "milestone-epics"
+    assert rows["inputs.candidate_test"]["default"] == {"from": "planner", "key": "candidate_test"}
+    assert rows["task"]["required"] is False
+    assert next(r for r in fleet.launch_inputs(DEFAULT) if r["key"] == "task")["required"] is True
+
+
+def test_an_empty_required_input_is_refused():
+    errs = fleet.check_launch(MILESTONE, {"workspace": "w", "inputs": {"spec": "m", "candidate_test": " "}})
+    assert errs == ["inputs.candidate_test: 병합 후보 시험 명령 is required"]
+    errs = fleet.check_launch(MILESTONE, {"inputs": {"ghost": "1"}})
+    assert "inputs.ghost: the preset declares no such input" in errs
+    assert fleet.check_launch(MILESTONE, {"inputs": {"spec": "m", "candidate_test": "t"}}) == []
+
+
+def test_every_declared_input_is_a_start_input_of_the_root():
+    """The fault the declaration fixes: task_input took the first line only,
+    so a second value (the candidate test) never reached the run."""
+    out = fleet.expand(MILESTONE, {"default_profile": "sr", "inputs": {
+        "spec": "sz-M1", "candidate_test": "uv run pytest -q"}})
+    root = out["spec"]["agents"][0]
+    assert root["inputs"] == {"spec": "sz-M1", "candidate_test": "uv run pytest -q"}
+    assert root["task"].splitlines()[0].endswith("sz-M1")
+    assert "병합 후보 시험 명령: uv run pytest -q" in root["task"]
+
+
+# ------------------------------------------------------- candidates, checks
+
+
+def test_the_candidates_are_the_boards_open_milestone_epics(tmp_path):
+    board = Board([_epic("sz-M1", _planner(tmp_path, candidate_test="make t")),
+                   _epic("sz-M2", _planner(tmp_path), iid="e2"),
+                   _epic("old", _planner(tmp_path), iid="e3", status="closed"),
+                   {"id": "x", "issue_type": "epic", "external_ref": "spec:a:root"}])
+    got = fleet_preflight.candidates(MILESTONE, board)["spec"]
+    assert got["error"] == ""
+    assert [c["value"] for c in got["candidates"]] == ["sz-M1", "sz-M2"]
+    assert got["candidates"][0]["defaults"] == {"candidate_test": "make t"}
+    assert got["candidates"][1]["defaults"] == {}
+
+
+def _launch(spec="sz-M1", test="t"):
+    return {"inputs": {"spec": spec, "candidate_test": test}}
+
+
+def test_every_check_passes_on_a_ready_milestone(tmp_path):
+    tool = _exe(tmp_path / "repo-test")
+    board = Board([_epic("sz-M1", _planner(tmp_path))])
+    rows = fleet_preflight.preflight(MILESTONE, _launch(test=f"{tool} -q"), board, http=_ok_http)
+    assert [(r["id"], r["ok"]) for r in rows] == [
+        ("epic", True), ("planner-command", True), ("planner-server", True),
+        ("planner-repo", True), ("candidate-test", True)], rows
+
+
+def test_a_missing_epic_fails_the_epic_check_and_what_needs_its_planner(tmp_path):
+    rows = {r["id"]: r for r in fleet_preflight.preflight(
+        MILESTONE, _launch(spec="nope"), Board([]), http=_ok_http)}
+    assert rows["epic"]["ok"] is False and "no milestone epic" in rows["epic"]["detail"]
+    for cid in ("planner-command", "planner-server", "planner-repo", "candidate-test"):
+        assert rows[cid]["ok"] is False and "no value for planner." in rows[cid]["detail"]
+
+
+def test_a_missing_command_fails_its_check_alone(tmp_path):
+    board = Board([_epic("sz-M1", _planner(tmp_path, command="gds6-worker-nowhere design"))])
+    rows = {r["id"]: r for r in fleet_preflight.preflight(
+        MILESTONE, _launch(test=_exe(tmp_path / "t")), board, http=_ok_http)}
+    assert rows["planner-command"]["ok"] is False
+    assert "gds6-worker-nowhere: not found on PATH" in rows["planner-command"]["detail"]
+    assert all(rows[c]["ok"] for c in ("epic", "planner-server", "planner-repo", "candidate-test"))
+
+
+def test_the_server_repo_and_test_checks_each_fail_on_their_own(tmp_path):
+    board = Board([_epic("sz-M1", _planner(tmp_path, repo=str(tmp_path / "gone")))])
+    rows = {r["id"]: r for r in fleet_preflight.preflight(
+        MILESTONE, _launch(test="./gradlew test"), board, http=lambda u: (False, f"{u}: refused"))}
+    assert rows["planner-server"] == {**rows["planner-server"], "ok": False,
+                                      "detail": "http://planner.test: refused"}
+    assert rows["planner-repo"]["ok"] is False and "does not exist" in rows["planner-repo"]["detail"]
+    # ./gradlew is looked for in the planner's repo, the worker's checkout.
+    assert rows["candidate-test"]["ok"] is False
+    assert str(tmp_path / "gone" / "gradlew") in rows["candidate-test"]["detail"]
+
+
+def test_a_relative_test_command_is_found_in_the_planner_repo(tmp_path):
+    board = Board([_epic("sz-M1", _planner(tmp_path))])
+    _exe(tmp_path / "repo" / "gradlew")
+    rows = {r["id"]: r for r in fleet_preflight.preflight(
+        MILESTONE, _launch(test="./gradlew test"), board, http=_ok_http)}
+    assert rows["candidate-test"]["ok"] is True
+
+
+def test_the_http_probe_counts_any_answer(monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    def refuse(*_a, **_k):
+        raise urllib.error.URLError("refused")
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    assert fleet_preflight.http_probe("http://x.test") == (False, "http://x.test: refused")
+
+    def unauthorized(*_a, **_k):
+        raise urllib.error.HTTPError("http://x.test", 401, "no", {}, None)
+    monkeypatch.setattr(urllib.request, "urlopen", unauthorized)
+    assert fleet_preflight.http_probe("http://x.test") == (True, "HTTP 401")
+
+
+# ------------------------------------------------------------- the routes
+
+
+def _run(scenario, board, made=None, http=_ok_http):
+    def make(doc, board_dir, *, app, loop, actor):
+        fake = FakeBackend()
+        if made is not None:
+            made.append(fake)
+        return fake
+
+    async def go():
+        app = web.Application()
+        fleet_api.install(app, backend=make, board=lambda _d: board, http_probe=http)
+        async with TestClient(TestServer(app)) as client:
+            async def call(method, path, body=None, status=200):
+                r = await client.request(method, "/api/fleet/" + path, json=body)
+                assert r.status == status, await r.text()
+                return await r.json()
+            await scenario(call)
+    asyncio.run(go())
+
+
+def _workspace(tmp_path, name="ws"):
+    d = tmp_path / name
+    d.mkdir()
+    return workspaces.add(str(d), name=name).path
+
+
+def test_the_inputs_route_lists_candidates_without_the_planner(home, tmp_path):
+    _workspace(tmp_path)
+    board = Board([_epic("sz-M1", _planner(tmp_path, candidate_test="make t"))])
+
+    async def scenario(call):
+        out = await call("POST", "inputs", {"preset": "milestone", "workspace": "ws"})
+        spec = next(r for r in out["inputs"] if r["input"] == "spec")
+        assert [c["value"] for c in spec["choices"]] == ["sz-M1"]
+        assert spec["choices"][0]["defaults"] == {"candidate_test": "make t"}
+        assert "planner" not in spec["choices"][0]
+        out = await call("POST", "inputs", {"preset": "milestone", "workspace": ""})
+        assert out["board_error"] and next(r for r in out["inputs"] if r["input"] == "spec")["choices"] == []
+        presets = (await call("GET", "presets"))["presets"]
+        ms = next(p for p in presets if p["name"] == "milestone")
+        assert [c["id"] for c in ms["preflight"]][0] == "epic"
+    _run(scenario, board)
+
+
+def test_a_launch_with_a_red_check_is_refused_and_recorded(home, tmp_path):
+    _workspace(tmp_path)
+    board = Board([])
+    made = []
+
+    async def scenario(call):
+        body = {"preset": "milestone", "launch": {"workspace": "ws", "default_profile": "sr",
+                                                  **_launch(spec="nope")}}
+        out = await call("POST", "preflight", body)
+        assert out["ok"] is False and out["checks"][0]["id"] == "epic"
+        out = await call("POST", "launch", body, 400)
+        assert out["preflight_error"] is True and "no milestone epic" in out["error"]
+        rec = (await call("GET", "launches"))["launches"][0]
+        assert (rec["ok"], rec["preset"], rec["sessions"]) == (False, "milestone", [])
+        assert rec["inputs"] == {"spec": "nope", "candidate_test": "t"}
+    _run(scenario, board, made)
+    assert made == []
+
+
+def test_a_launch_that_runs_is_recorded_with_its_sessions(home, tmp_path):
+    ws = _workspace(tmp_path)
+    tool = _exe(tmp_path / "t")
+    board = Board([_epic("sz-M1", _planner(tmp_path))])
+
+    async def scenario(call):
+        body = {"preset": "milestone", "launch": {
+            "workspace": "ws", "default_profile": "sr", "name": "fleet-ms",
+            "params": {"workers": 1}, **_launch(test=tool)}}
+        out = await call("POST", "launch", body)
+        assert out["ok"] is True
+        rec = (await call("GET", "launches"))["launches"][0]
+        assert rec["ok"] is True and rec["spec"] == "fleet-ms"
+        assert rec["workspace"] == "ws" and rec["board"] == ws
+        assert rec["sessions"] and rec["mesh"] == out["mesh"]
+        assert [c["ok"] for c in rec["preflight"]] == [True] * 5
+    _run(scenario, board)
+    lines = fleet_launches.path().read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and json.loads(lines[0])["preset"] == "milestone"
+
+
+def test_a_preset_without_checks_launches_as_before_and_is_recorded(home, tmp_path):
+    _workspace(tmp_path)
+
+    async def scenario(call):
+        out = await call("POST", "launch", {"preset": fleet.DEFAULT_NAME, "launch": {
+            "task": "t", "workspace": "ws", "default_profile": "sr", "name": "fleet-d",
+            "params": {"leads": 1, "workers": 0}}})
+        assert out["ok"] is True
+        rec = (await call("GET", "launches"))["launches"][0]
+        assert rec["preset"] == fleet.DEFAULT_NAME and "preflight" not in rec
+    _run(scenario, Board([]))

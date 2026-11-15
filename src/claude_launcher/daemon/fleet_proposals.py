@@ -89,7 +89,9 @@ def outcome_message(row: dict) -> str:
     """The block typed into the proposer's terminal when a proposal settles."""
     rid, preset = row.get("id"), row.get("preset")
     status = row.get("status")
-    head = f"[claunch fleet-proposal] {rid} ({preset}): "
+    # The head docs/fleet.md and the MCP tools name (claunch-9t953.1), the
+    # same shape as the spawn gate's ``[claunch spawn-request <id>]``.
+    head = f"[claunch fleet-proposal {rid}] {preset}: "
     if status == LAUNCHED:
         result = row.get("result") or {}
         names = result.get("sessions") or []

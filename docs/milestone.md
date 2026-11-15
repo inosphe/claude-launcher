@@ -173,13 +173,17 @@ gds6 명령은 design·wait·packet 만 쓴다(`tests/test_milestone_workflows.p
 ## 6. Fleet 프리셋 `milestone`
 
 ```
-sched (coordinator, milestone-scheduler-v2)   ← 이슈 없음, 시작 입력 spec = 오프닝 태스크 첫 줄
+sched (coordinator, milestone-scheduler-v2)   ← 이슈 없음, 시작 입력 spec·candidate_test = 선언된 입력
 ├─ w1 (worker, milestone-worker-v2)           ← 시작 이슈 대기(pending)
 └─ …                                           (workers, 기본 1, 1–6)
 ```
 
-- 오프닝 태스크 첫 줄에 명세 이름을 적는다. 루트 노드의 `task_input: spec` 이 그 줄을 루트
-  런의 시작 입력 `spec` 으로 넣는다(`docs/fleet.md` 4절).
+- 명세 이름은 선언된 입력 `spec` 으로 고른다. 후보는 고른 workspace 보드의 열린 마일스톤
+  에픽이다. `candidate_test` 는 고른 에픽의 planner 블록 값으로 채워지고 고칠 수 있다. 두 값이
+  루트 런의 시작 입력이 된다(`docs/fleet.md` 4a절). 오프닝 태스크는 선택 사항이다.
+- 시작 전 사전 점검: 에픽이 하나 찾아지는가, `planner.command` 를 실행할 수 있는가,
+  `planner.server` 가 응답하는가, `planner.repo` 가 있는가, 워커가 `candidate_test` 를
+  `planner.repo` 에서 실행할 수 있는가. 하나라도 실패하면 시작 버튼이 비활성이고 데몬도 거절한다.
 - 루트는 `issue: none` 이라 에픽을 만들지 않는다. 같은 명세 이름으로 다시 실행해도 보드에
   새 이슈가 생기지 않고 스케줄러는 같은 마일스톤 에픽을 찾는다
   (`test_a_fleet_launch_again_with_the_same_spec_name_works_the_same_epic`).

@@ -102,6 +102,10 @@ globalThis.FleetPage = (() => {
     profiles: {}, defaultProfile: "", name: "", prefix: "",
     shape: null, expanded: null, error: "", notice: "", log: null, busy: false,
     launching: false, showYaml: false, perMember: false,
+    // The preset's declared inputs (claunch-85vet): their values, the
+    // candidates read off the workspace's board (keyed by preset+workspace),
+    // the values a candidate pick filled, and the preflight answer.
+    inputs: {}, choices: null, choicesFor: "", auto: {}, preflight: null,
     // What the last launch did, as the panel beside the tree says it back:
     // null until a launch has run, back to null once an input moves.
     started: null,
@@ -219,14 +223,35 @@ globalThis.FleetPage = (() => {
   let sequence = 0, timer = null;
   const proposal = opts.proposal || null;
 
+  /* The preset's own inputs (launch_inputs rows that name one), the
+     required ones still empty, and its declared preflight checks. */
+  const declared = () => (presetRow(L.preset)?.inputs || []).filter(r => r.input);
+  const missing = () => declared().filter(r => r.required && !String(L.inputs[r.input] || "").trim());
+  const checksOf = () => presetRow(L.preset)?.preflight || [];
+  /* Expand once there is something to expand: a task, or every required
+     declared input of a preset that declares some. */
+  const ready = () => !!L.task.trim() || (declared().length > 0 && !missing().length);
+  const preflightRed = () => checksOf().length > 0 && !(L.preflight && L.preflight.ok);
+
+  function inputValues() {
+    const out = {};
+    for (const r of declared()) {
+      const v = String(L.inputs[r.input] ?? "");
+      if (v.trim()) out[r.input] = v;
+    }
+    return out;
+  }
+
   function launchBody() {
     const profiles = {};
     for (const [k, v] of Object.entries(L.profiles)) if (v) profiles[k] = v;
+    const inputs = inputValues();
     return {
       preset: L.preset,
       launch: {
         task: L.task, project: L.project, workspace: L.workspace, mesh: L.mesh.trim(),
         params: L.params, profiles, default_profile: L.defaultProfile,
+        ...(Object.keys(inputs).length ? { inputs } : {}),
         ...(L.name.trim() ? { name: L.name.trim() } : {}),
         ...(L.prefix.trim() ? { prefix: L.prefix.trim() } : {}),
       },
@@ -235,8 +260,11 @@ globalThis.FleetPage = (() => {
 
   function pickPreset(name) {
     L.preset = name; L.params = {}; L.profiles = {}; L.expanded = null; L.log = null;
+    L.inputs = {}; L.auto = {}; L.choices = null; L.choicesFor = ""; L.preflight = null;
     const row = presetRow(name);
     for (const [k, p] of Object.entries(row?.params || {})) L.params[k] = p.default;
+    for (const r of (row?.inputs || []).filter(r => r.input))
+      if (typeof r.default === "string") L.inputs[r.input] = r.default;
     L.shape = row?.shape || null;
     changed();
   }
@@ -257,24 +285,65 @@ globalThis.FleetPage = (() => {
   function changed() {
     sequence++;
     L.expanded = null; L.error = ""; L.notice = ""; L.started = null; L.log = null;
+    L.preflight = null;
     if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
     timer = null;
     if (typeof setTimeout === "function") timer = setTimeout(() => { timer = null; refresh(); }, DELAY);
     redraw();
   }
 
-  /* The tree: the daemon's expansion once there is a task, else the
-     preset's shape for these counts. */
+  /* A declared input moved. Picking a candidate also fills the inputs its
+     planner names (``defaults``) -- the empty ones, and the ones an earlier
+     pick filled; a value the person typed stays. */
+  function setInput(name, value) {
+    L.inputs[name] = value;
+    delete L.auto[name];
+    const pick = (L.choices?.[name]?.choices || []).find(c => c.value === value);
+    for (const [k, v] of Object.entries(pick?.defaults || {})) {
+      if (k === name) continue;
+      const now = String(L.inputs[k] ?? "");
+      if (!now.trim() || L.auto[k] === now) { L.inputs[k] = v; L.auto[k] = v; }
+    }
+    changed();
+  }
+
+  /* The candidates of the preset's choice inputs on this workspace's board
+     (POST /api/fleet/inputs), once per preset and workspace. */
+  async function loadChoices(seq) {
+    if (!declared().some(r => r.candidates)) { L.choices = null; return true; }
+    const key = `${L.preset}\u0000${L.workspace}`;
+    if (L.choicesFor === key) return true;
+    const { ok, body } = await call("/api/fleet/inputs", "POST", { preset: L.preset, workspace: L.workspace });
+    if (seq !== sequence) return false;
+    const got = {};
+    for (const r of (ok ? body.inputs : []) || [])
+      if (r.candidates) got[r.input] = { choices: r.choices || [], error: r.error || "" };
+    if (!ok) for (const r of declared()) if (r.candidates)
+      got[r.input] = { choices: [], error: body.error || "후보를 읽지 못했다" };
+    L.choices = got; L.choicesFor = key;
+    return true;
+  }
+
+  /* The tree: the daemon's expansion once there is a task (or the
+     preset's declared inputs), else the preset's shape for these counts.
+     A preset that declares preflight checks has them measured
+     (POST /api/fleet/preflight) for the expansion drawn. */
   async function refresh() {
     if (!L.preset) return;
     const seq = ++sequence;
     L.busy = true; redraw();
     try {
-      if (L.task.trim()) {
+      if (!(await loadChoices(seq))) return;
+      if (ready()) {
         const { ok, body } = await call("/api/fleet/expand", "POST", launchBody());
         if (seq !== sequence) return;
         if (ok) { L.expanded = body; L.shape = null; L.name = L.name || ""; L.error = ""; }
         else { L.expanded = null; L.error = body.error || "전개 실패"; }
+      }
+      if (L.expanded && checksOf().length) {
+        const { ok, body } = await call("/api/fleet/preflight", "POST", launchBody());
+        if (seq !== sequence) return;
+        L.preflight = ok ? body : { checks: [], ok: false, error: body.error || "점검 실패" };
       }
       if (!L.expanded) {
         const { ok, body } = await call("/api/fleet/check", "POST", { preset: L.preset, params: L.params });
@@ -291,7 +360,7 @@ globalThis.FleetPage = (() => {
 
   async function launch() {
     const x = L.expanded;
-    if (!x || L.launching) return;
+    if (!x || L.launching || missing().length || preflightRed()) return;
     const what = `${x.agents.length}개 세션 · 메시 ${x.mesh} (${x.mesh_mode === "attach" ? "기존 메시에 합류" : "새 메시"}) · 보드 ${x.board_dir}`;
     if (!confirm(`fleet을 띄운다: ${what}\n이슈를 만들고 세션을 시작한다.`)) return;
     // Pin the clock-derived name and prefix to the ones previewed.
@@ -310,6 +379,11 @@ globalThis.FleetPage = (() => {
         // Settled elsewhere (the card, the thread, another tab): nothing ran.
         L.error = out.error || `HTTP ${status}`;
         if (opts.onSettled) opts.onSettled(out.proposal);
+      }
+      else if (out.preflight_error) {
+        // The daemon measured again and a check is red: nothing ran.
+        L.error = out.error || `HTTP ${status}`;
+        L.preflight = { checks: out.preflight || [], ok: false };
       }
       else {
         L.error = out.error || `HTTP ${status}`;
@@ -425,15 +499,23 @@ globalThis.FleetPage = (() => {
       form.appendChild(pills);
     }
 
-    form.appendChild(node("h3", "fl-step", "3 · 루트의 오프닝 태스크"));
+    const decl = declared();
+    let step = 3;
+    if (decl.length) {
+      form.appendChild(node("h3", "fl-step", `${step++} · 입력`));
+      form.appendChild(inputFields(decl));
+    }
+    form.appendChild(node("h3", "fl-step", `${step++} · 루트의 오프닝 태스크${decl.length ? " (선택)" : ""}`));
     const task = node("textarea", "fl-task");
     task.setAttribute("aria-label", "오프닝 태스크");
-    task.rows = 6; task.value = L.task;
-    task.placeholder = "코디네이터가 사용자와 조율할 목표. 첫 줄이 상위 epic의 제목이 된다.";
+    task.rows = decl.length ? 3 : 6; task.value = L.task;
+    task.placeholder = decl.length
+      ? "비우면 프리셋 제목과 위 입력으로 오프닝 태스크를 만든다."
+      : "코디네이터가 사용자와 조율할 목표. 첫 줄이 상위 epic의 제목이 된다.";
     task.oninput = () => { L.task = task.value; changed(); };
     form.appendChild(task);
 
-    form.appendChild(node("h3", "fl-step", "4 · 규모와 프로필"));
+    form.appendChild(node("h3", "fl-step", `${step++} · 규모와 프로필`));
     const params = Object.entries(row?.params || {});
     if (params.length) {
       const pr = node("div", "fl-row");
@@ -482,7 +564,10 @@ globalThis.FleetPage = (() => {
     side.appendChild(legend());
     if (L.busy) side.appendChild(node("p", "fl-muted", "계산 중…"));
     if (rows.length) side.appendChild(tree(rows, !!x && !started, { L, changed }));
-    if (!x && rows.length) side.appendChild(node("p", "fl-muted", "오프닝 태스크를 적으면 daemon이 work spec으로 전개하고 각 멤버의 프로필·이슈를 채운다."));
+    if (!x && rows.length) side.appendChild(node("p", "fl-muted", declared().length
+      ? (missing().length ? `필수 입력 ${missing().map(r => r.label).join(", ")}을(를) 채우면 daemon이 work spec으로 전개하고 사전 점검을 한다.` : "")
+      : "오프닝 태스크를 적으면 daemon이 work spec으로 전개하고 각 멤버의 프로필·이슈를 채운다."));
+    if (!x && L.preflight && !L.preflight.ok && L.preflight.checks?.length) side.appendChild(preflightPanel());
     if (x && !started) {
       const facts = node("div", "fl-facts");
       facts.appendChild(node("div", null, `spec ${x.name}`));
@@ -491,6 +576,7 @@ globalThis.FleetPage = (() => {
       const tasks = (x.preview?.tasks || []);
       facts.appendChild(node("div", null, `보드 이슈 ${tasks.length}개: ${tasks.map(t => `${t.key}(${t.type})`).join(", ")}`));
       side.appendChild(facts);
+      if (checksOf().length) side.appendChild(preflightPanel());
       const plan = fold("plan", `plan — action ${x.lines.length}개`);
       const ol = node("ol", "fl-plan");
       for (const ln of x.lines) ol.appendChild(node("li", null, ln));
@@ -518,11 +604,68 @@ globalThis.FleetPage = (() => {
       act.appendChild(button("새 fleet 시작", resetStarted, "fl-primary"));
     } else {
       act.appendChild(button(L.launching ? "시작 중…" : (started ? "이어서 실행" : "Fleet 시작"), launch, "fl-primary",
-        !x || L.launching || !!x.board_error));
+        !x || L.launching || !!x.board_error || missing().length > 0 || preflightRed()));
     }
     side.appendChild(act);
     grid.appendChild(side);
     return grid;
+  }
+
+  /* The preset's declared inputs: a choice is a select over the board's
+     candidates (a value the board no longer lists stays selectable), a
+     text a field; a required one still empty is marked. */
+  function inputFields(decl) {
+    const box = node("div", "fl-inputs");
+    for (const r of decl) {
+      const name = r.input;
+      const value = String(L.inputs[name] ?? "");
+      const empty = r.required && !value.trim();
+      let control, hint = r.help || "";
+      if (r.kind === "choice") {
+        const got = L.choices?.[name];
+        const list = (got?.choices || []).map(c => [c.value, c.label || c.value]);
+        if (value && !list.some(([v]) => v === value)) list.push([value, `${value} (보드 후보에 없음)`]);
+        const first = !L.workspace ? "workspace를 먼저 고른다" : !got ? "후보를 읽는 중…"
+          : got.error ? "후보를 읽지 못했다" : list.length ? "선택…" : "후보 없음";
+        control = select(r.label, [["", first], ...list], value, v => setInput(name, v));
+        if (got?.error) hint = got.error;
+        else if (got && !got.choices.length && L.workspace) hint = "이 workspace의 보드에 열린 마일스톤 epic이 없다";
+      } else {
+        control = input(r.label, value, v => setInput(name, v), r.help || "");
+        if (L.auto[name] && L.auto[name] === value) hint = "선택한 후보의 계획 도구 연결에서 채움";
+      }
+      const f = field(`${r.label}${r.required ? " *" : ""}`, control, empty ? "필수 입력" : hint);
+      if (empty || (r.kind === "choice" && L.choices?.[name]?.error)) f.classList.add("fl-missing");
+      if (empty) control.setAttribute("aria-invalid", "true");
+      box.appendChild(f);
+    }
+    return box;
+  }
+
+  /* The preset's preflight, as the daemon measured it for this expansion. */
+  function preflightPanel() {
+    const pf = L.preflight;
+    const box = node("div", `fl-preflight${pf && !pf.ok ? " fl-pf-red" : ""}`);
+    box.setAttribute("aria-label", "사전 점검");
+    const head = node("div", "fl-pf-head");
+    head.appendChild(node("strong", null, "사전 점검"));
+    const bad = pf ? (pf.checks || []).filter(c => !c.ok).length : 0;
+    head.appendChild(node("span", "fl-muted", !pf ? "점검 중…"
+      : pf.ok ? "모두 통과" : `${bad ? bad + "건 " : ""}실패 — 고치기 전에는 시작할 수 없다`));
+    box.appendChild(head);
+    if (pf?.error) box.appendChild(node("div", "wt-error", pf.error));
+    const ul = node("ul", "fl-pf-list");
+    for (const c of pf ? pf.checks || [] : checksOf()) {
+      const li = node("li", `fl-pf-row ${!pf ? "" : c.ok ? "fl-pf-ok" : "fl-pf-bad"}`);
+      li.setAttribute("aria-label", `점검 ${c.label}`);
+      li.dataset.ok = !pf ? "" : String(!!c.ok);
+      li.appendChild(node("span", "fl-pf-mark", !pf ? "…" : c.ok ? "✓" : "✗"));
+      li.appendChild(node("span", "fl-pf-label", c.label));
+      if (c.detail) li.appendChild(node("span", "fl-pf-detail", c.detail));
+      ul.appendChild(li);
+    }
+    box.appendChild(ul);
+    return box;
   }
 
   function stop() {
@@ -1010,7 +1153,8 @@ globalThis.FleetPage = (() => {
     return { preset: "", project: "", workspace: "", mesh: "", task: "", params: {},
       profiles: {}, defaultProfile: "", name: "", prefix: "",
       shape: null, expanded: null, error: "", notice: "", log: null, busy: false,
-      launching: false, showYaml: false, perMember: false, started: null };
+      launching: false, showYaml: false, perMember: false, started: null,
+      inputs: {}, choices: null, choicesFor: "", auto: {}, preflight: null };
   }
 
   /* The proposal's launch body as the form's state: what the agent named,
@@ -1026,6 +1170,9 @@ globalThis.FleetPage = (() => {
     for (const k of ["project", "workspace", "mesh", "task", "name", "prefix"]) S[k] = String(v[k] || "");
     S.defaultProfile = String(v.default_profile || "");
     S.profiles = { ...(v.profiles || {}) };
+    for (const r of (row?.inputs || []).filter(r => r.input))
+      if (typeof r.default === "string") S.inputs[r.input] = r.default;
+    for (const [k, x] of Object.entries(v.inputs || {})) S.inputs[k] = String(x ?? "");
     const groups = new Set((row?.groups || []).map(g => g.id));
     S.perMember = Object.keys(S.profiles).some(k => !groups.has(k));
     return S;
