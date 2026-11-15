@@ -81,6 +81,23 @@ local branch and the fast-forward check runs against master: the check has to
 be correct from a static ``verify`` string that cannot know whether this
 particular run reports to the leader or to a middle worker.
 
+Ancestry is reflexive, so ``--target`` naming the branch this checkout stands
+on is not a question with an answer: it is trivially true. That makes the one
+reading this whole module refuses -- "landed" for a branch nobody merged --
+the *default* answer for a checkout standing on the integration target. The
+guard against it compares the target against the branch HEAD is on, and it
+compared them as spelled, so ``--target origin/master`` -- the spelling the
+workflow's own probes use -- walked past it and answered ``landed:
+origin/master contains <that checkout's own tip>`` for a round whose branch
+had not landed at all (claunch-landed-check-wrong-checkout-og8ts). Every
+spelling that resolves to a local branch is read as that branch now.
+
+That defect had a second half, and it is why the sentence changed too: the
+verdict named the target and the commit but never the checkout it measured,
+so a worker reading it could not tell that the answer was about a different
+tree's HEAD than the branch it had frozen. Every verdict line now ends with
+``-- asked in <checkout> (<how>) about <tip>``.
+
 A branch that never got a commit of its own has its tip inside master from the
 start, which is indistinguishable in the graph from a fast-forward landing.
 The reflog tells them apart: if the branch has never moved off the commit it
@@ -166,6 +183,64 @@ def _own_branch(repo: Path) -> Optional[str]:
     if proc.returncode != 0:
         return None
     return proc.stdout.strip() or None
+
+
+def _local_branch_of(repo: Path, target: str) -> Optional[str]:
+    """The local branch ``target`` names, or None when it names none.
+
+    ``--target`` is written the way the caller thinks of the integration
+    target, and that is rarely the local branch's bare name: the workflow's
+    own probes pass ``origin/master`` and ``@{upstream}``. The "this checkout
+    IS the target" guard compares against the branch HEAD is on, so it has to
+    read every spelling as the branch it names or it silently does not run --
+    which is exactly how ``--target origin/master`` answered "landed" for a
+    checkout standing on the target (claunch-landed-check-wrong-checkout-og8ts,
+    measured: ``--target master`` refused, ``--target origin/master`` returned
+    exit 0 with ``landed: origin/master contains <its own tip>``).
+
+    Conservative on purpose: a spelling this cannot resolve returns None and
+    leaves the guard off, which is where it always was for that spelling. The
+    guard has no answer to give, so a wrong refusal is the worse failure.
+    """
+    if not target:
+        return None
+    has_local = (
+        lambda branch: _git(
+            repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"
+        ).returncode == 0
+    )
+    # The three spellings a branch name appears in: a bare local name, the
+    # same name under ``refs/heads/``, and the remote-tracking form
+    # ``<remote>/<branch>``. Expansion below covers the symbolic shorthands
+    # (``@{upstream}``, ``@``); these are the literal ones, and a bare
+    # ``rev-parse`` of ``refs/heads/master`` answers ``master`` only when the
+    # caller leaves ``--abbrev-ref`` off, so both spellings are tried here
+    # rather than relying on one expansion to normalise them all.
+    for prefix in ("refs/heads/", ""):
+        if target.startswith(prefix) and len(target) > len(prefix):
+            branch = target[len(prefix):] if prefix else target
+            if "/" not in branch and has_local(branch):
+                return branch
+    # ``@{upstream}``, ``origin/master`` and a bare name all expand here; a
+    # local branch expands to itself.
+    full = _git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", target)
+    name = full.stdout.strip() if full.returncode == 0 else ""
+    if not name:
+        return None
+    if name == target and has_local(name):
+        return name
+    remotes = _git(repo, "remote")
+    if remotes.returncode != 0:
+        return None
+    # A remote's name may itself contain a slash, so the longest prefix wins.
+    for remote in sorted(
+        (r.strip() for r in remotes.stdout.splitlines() if r.strip()),
+        key=len, reverse=True,
+    ):
+        if name.startswith(remote + "/"):
+            branch = name[len(remote) + 1:]
+            return branch if branch and has_local(branch) else None
+    return None
 
 
 def _containing_branches(repo: Path, tip: str) -> List[str]:
@@ -733,6 +808,20 @@ def _merge_target_candidates(record: dict, target: Optional[str],
     return refs
 
 
+def _subject(repo: Path, how: str, tip: str) -> str:
+    """The sentence tail that names what the verdict is a fact *about*.
+
+    Every verdict here is a fact about one checkout's one commit, and the
+    caller has to be able to tell whether that is the tree it meant. It could
+    not: a worktree's gate printed ``landed: origin/master contains
+    e0fe3e9369c0`` where that hash was the *main checkout's* HEAD, so a worker
+    read its own unmerged branch as landed (claunch-landed-check-wrong-checkout-og8ts).
+    The exit code cannot carry the distinction, so the sentence does -- and it
+    is a suffix, so every line that was matched by its prefix still matches.
+    """
+    return f" -- asked in {repo} ({how}) about {tip[:12]}"
+
+
 def _verdict_on_merge(repo: Path, how: str, merge: str,
                       refs: List[str]) -> int:
     """Did the merge commit the record names reach any of ``refs``?
@@ -777,7 +866,8 @@ def _verdict_on_merge(repo: Path, how: str, merge: str,
             continue
         asked.append(ref)
         if _git(repo, "merge-base", "--is-ancestor", sha, ref).returncode == 0:
-            print(f"landed: {ref} contains merge {sha[:12]}")
+            print(f"landed: {ref} contains merge {sha[:12]}"
+                  + _subject(repo, how, sha))
             if i > 0:
                 # claunch-ustcm.2.1: the ref that is behind is the first one --
                 # the merge was found on ``ref``, so saying ``ref`` "is behind"
@@ -794,7 +884,8 @@ def _verdict_on_merge(repo: Path, how: str, merge: str,
                     file=sys.stderr,
                 )
             return 0
-    print(f"not yet: {asked[0]} does not contain merge {sha[:12]}")
+    print(f"not yet: {asked[0]} does not contain merge {sha[:12]}"
+          + _subject(repo, how, sha))
     if len(asked) > 1:
         print(
             f"also asked {', '.join(asked[1:])}, which does not contain it either",
@@ -1028,12 +1119,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     # looking for the fault in its own branch. Naming the real cause is worth
     # more here than either verdict.
     target_name = args.target or DEFAULT_TARGET
+    # The caller names the target the way the workflow does -- ``origin/master``
+    # or ``@{upstream}``, not the local branch's bare name -- so comparing the
+    # two spellings left the guard unrun for exactly the probes that needed it
+    # (claunch-landed-check-wrong-checkout-og8ts).
+    target_branch = (
+        _local_branch_of(repo, target_name) if args.target else DEFAULT_TARGET
+    )
     # ``--tip`` naming a commit other than HEAD answers a question that does
     # not depend on where this checkout stands (claunch-gukrf: the agent's
     # own round tip, asked from whatever tree it is in), so the guard below
     # does not apply to it -- a checkout ON the target can still be asked
     # whether some *older* commit is in it.
-    if mine is not None and mine == target_name and tip == head_tip:
+    if (
+        mine is not None
+        and tip == head_tip
+        and (mine == target_name or mine == target_branch)
+    ):
         print(
             f"cannot tell: this checkout ({repo}, {how}) is on {mine}, which "
             f"is the integration target itself -- 'did it land' has no answer "
@@ -1049,7 +1151,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             repo, "merge-base", "--is-ancestor", tip, args.target
         )
         if probe.returncode == 0:
-            print(f"landed: {args.target} contains {tip[:12]}")
+            print(f"landed: {args.target} contains {tip[:12]}"
+                  + _subject(repo, how, tip))
             return 0
         # An unreadable target is not the answer "not yet".
         if _git(repo, "rev-parse", "--verify", args.target).returncode != 0:
@@ -1059,7 +1162,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 file=sys.stderr,
             )
             return CANNOT_TELL
-        print(f"not yet: {args.target} does not contain {tip[:12]}")
+        print(f"not yet: {args.target} does not contain {tip[:12]}"
+              + _subject(repo, how, tip))
         return 1
 
     try:
@@ -1082,7 +1186,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     file=sys.stderr,
                 )
                 return CANNOT_TELL
-            print(f"landed: {DEFAULT_TARGET} contains {tip[:12]} (fast-forward)")
+            print(f"landed: {DEFAULT_TARGET} contains {tip[:12]} (fast-forward)"
+                  + _subject(repo, how, tip))
             return 0
 
     if holders:
@@ -1090,7 +1195,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         # list can run long; the fact is the first one, not the census.
         shown = ", ".join(holders[:3])
         rest = f" (+{len(holders) - 3} more)" if len(holders) > 3 else ""
-        print(f"landed: {tip[:12]} was merged into {shown}{rest}")
+        print(f"landed: {tip[:12]} was merged into {shown}{rest}"
+              + _subject(repo, how, tip))
         return 0
     where = f"branch {mine}" if mine else "detached HEAD"
     detail = ""
@@ -1101,7 +1207,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             f" ({len(candidates)} branch(es) descend from it without merging "
             f"it: {', '.join(candidates)})"
         )
-    print(f"not yet: no merge on any branch but {where} took {tip[:12]} in{detail}")
+    print(f"not yet: no merge on any branch but {where} took {tip[:12]} in{detail}"
+          + _subject(repo, how, tip))
     return 1
 
 
