@@ -56736,7 +56736,7 @@ function sessHead(s) {
   // On a desktop the router keeps the rail up beside it (the rail follows
   // the terminal); on a phone the terminal takes the page slot back.
   const open = el("button", "wf-btn", "Open terminal");
-openSession(s.name)
+  open.addEventListener("click", () => openSession(s.name));
   head.appendChild(open);
   head.appendChild(sessHeadMoreButton(head, extra, s.name));
   head.appendChild(float);
@@ -68602,7 +68602,7 @@ function traceHead(data) {
   }
   const term = el("button", "wf-btn option", "terminal");
   term.title = "watch this session work";
-openSession(traceSession)
+  term.addEventListener("click", () => openSession(traceSession));
   head.appendChild(term);
   if (seat) {
     const room = el("a", "wf-btn option", "mesh view");
