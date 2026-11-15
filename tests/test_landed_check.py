@@ -364,6 +364,81 @@ def test_naming_this_very_branch_as_the_target_is_not_a_landing(
     assert "integration target itself" in capsys.readouterr().err
 
 
+def _repo_with_origin_master(tmp_path: Path, label: str) -> Path:
+    """A clone standing ON its own ``master``, with ``origin/master`` present.
+
+    The shape the observation was taken in: the checkout is the integration
+    target, and the caller spells the target the way the workflow does
+    (``--target origin/master``) rather than by the local branch name.
+    ``master`` tracks ``origin/master`` here, because ``@{upstream}`` is one
+    of the spellings the workflow uses and it resolves to nothing without it.
+    """
+    bare = tmp_path / (label + "-remote.git")
+    _git(tmp_path, "init", "--bare", "-b", "master", str(bare))
+    repo = tmp_path / label
+    _git(tmp_path, "init", "-b", "master", str(repo))
+    _commit(repo, "base")
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-q", "origin", "master:refs/heads/master")
+    _git(repo, "fetch", "-q", "origin")
+    _git(repo, "branch", "--set-upstream-to=origin/master", "master")
+    return repo
+
+
+def test_a_remote_name_for_the_target_is_still_the_target_itself(tmp_path, capsys):
+    """The guard compared a name, so the caller's spelling walked past it.
+
+    ``--target master`` was refused ("this checkout is on master, the
+    integration target itself"), but ``--target origin/master`` — the spelling
+    the workflow's own probe uses — reached the ancestry test, where a branch
+    trivially contains itself. Same checkout, same fact, opposite answer.
+    """
+    repo = _repo_with_origin_master(tmp_path, "remote-target")
+    assert _run(repo, "--target", "origin/master") == landed_check.CANNOT_TELL
+    assert "integration target itself" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("spelling", ["master", "refs/heads/master", "@{upstream}"])
+def test_every_spelling_of_the_target_reaches_the_guard(tmp_path, capsys, spelling):
+    """Three ways to name the same branch, and the guard has to see all three.
+
+    The first cut read only the remote-tracking form, so ``refs/heads/master``
+    still walked past and answered "landed" about a checkout that IS the
+    target. A spelling the guard cannot resolve is left off on purpose — but
+    these three resolve, so leaving one out is a hole rather than caution.
+    """
+    repo = _repo_with_origin_master(tmp_path, "spell-" + spelling.replace("/", "_"))
+    assert _run(repo, "--target", spelling) == landed_check.CANNOT_TELL
+    assert "integration target itself" in capsys.readouterr().err
+
+
+def test_the_verdict_says_which_checkout_and_which_tip_it_answered_about(
+    tmp_path_factory, capsys
+):
+    """A verdict with no subject reads as a fact about the caller's branch.
+
+    The observation: a worktree's gate printed "landed: origin/master contains
+    e0fe3e9369c0", where that hash was the *main checkout's* HEAD and not the
+    branch the round was about. The exit code alone cannot carry the
+    distinction, so the sentence has to name the tree and the commit.
+    """
+    bare = tmp_path_factory.mktemp("verdict-target") / "remote.git"
+    _git(bare.parent, "init", "--bare", "-b", "master", str(bare))
+    root = bare.parent / "repo"
+    _git(bare.parent, "init", "-b", "master", str(root))
+    _commit(root, "base")
+    wt = bare.parent / "repo-wt"
+    _git(root, "worktree", "add", "-b", "feature", str(wt))
+    _commit(wt, "work")
+    _git(root, "merge", "--no-ff", "-m", "Merge branch 'feature'", "feature")
+    tip = _git(wt, "rev-parse", "HEAD").strip()
+
+    assert _run(wt, "--target", "master") == 0
+    out = capsys.readouterr().out
+    assert str(wt) in out, f"the verdict must name the checkout it measured: {out!r}"
+    assert tip[:12] in out, f"and the commit: {out!r}"
+
+
 def test_an_explicit_repo_survives_the_lookup_failing(
     tmp_path_factory, monkeypatch, capsys
 ):
