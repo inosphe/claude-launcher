@@ -358,6 +358,25 @@ def test_reads_name_messages_by_id_and_drop_the_cursor(monkeypatch):
     assert client.msg["seq"] == 7
 
 
+def test_writes_also_hand_back_the_id_alone(monkeypatch):
+    """The first time an agent sees its own message is the write's answer
+    (`{thread, message}`), so those three returns mask the cursor too
+    (claunch-ioter, review of 3dee5125a). A client that keeps the daemon's
+    own shape would leak `seq` only here."""
+    client = MessageClient()
+    client.post = lambda path, body: {"thread": {"id": "th-1"}, "message": dict(client.msg)}
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    for name, args in (
+        ("thread_reply", {"thread_id": "th-1", "text": "done"}),
+        ("thread_ask", {"thread_id": "th-1", "text": "ok?"}),
+        ("thread_open", {"title": "side", "text": "first"}),
+    ):
+        out = threads_mcp.call_tool(name, args)
+        assert "seq" not in out["message"], name
+        assert out["message"]["id"] == "m-1a2b3c4d", name
+
+
 def test_after_takes_a_message_id(monkeypatch):
     """``after`` accepts the id a reader holds; the daemon resolves it."""
     client = Client()

@@ -315,7 +315,7 @@ def call_tool(name: str, args: dict) -> dict:
             body["reply_to"] = str(args["reply_to"]).strip()
         if images:
             body["images"] = _stage_images(c, images)
-        return c.post(f"/api/threads/{tid}/messages", body)
+        return _masked(c.post(f"/api/threads/{tid}/messages", body))
     if name == "thread_ask":
         tid = _tid(args)
         gate = str(args.get("gate") or "").strip()
@@ -329,11 +329,11 @@ def call_tool(name: str, args: dict) -> dict:
             scope = str(args.get("scope") or "").strip()
             if scope:
                 body["scope"] = scope
-            return c.post(f"/api/threads/{tid}/asks", body)
+            return _masked(c.post(f"/api/threads/{tid}/asks", body))
         body = {"session": me, "text": args.get("text") or "", "type": args.get("type") or "approve"}
         if args.get("choices"):
             body["choices"] = args["choices"]
-        return c.post(f"/api/threads/{tid}/asks", body)
+        return _masked(c.post(f"/api/threads/{tid}/asks", body))
     if name == "thread_open":
         images = _read_images(args.get("images"))
         body = {"session": me, "title": args.get("title") or ""}
@@ -342,7 +342,7 @@ def call_tool(name: str, args: dict) -> dict:
                 body[k] = args[k]
         if images:
             body["images"] = _stage_images(c, images)
-        return c.post("/api/threads", body)
+        return _masked(c.post("/api/threads", body))
     if name == "thread_invite":
         guest = str(args.get("session") or "").strip()
         if not guest:
