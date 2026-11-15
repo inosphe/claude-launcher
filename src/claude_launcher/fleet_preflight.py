@@ -97,6 +97,42 @@ def candidates(doc: dict, board) -> Dict[str, dict]:
     return out
 
 
+def resolve_choices(doc: dict, launch: dict, board) -> Tuple[dict, List[dict], List[str]]:
+    """``launch`` with each filled ``choice`` input checked against its
+    candidates on ``board`` (claunch-ijzb9): ``(launch, resolved, errors)``.
+
+    A value that is a candidate's ``value`` stands. A value that is a
+    candidate's ``issue`` -- the epic id an agent reads off the board, where
+    the input wants the spec name -- is replaced by that candidate's value
+    and listed in ``resolved`` as ``{input, given, value}``. Anything else is
+    an error naming the candidates, as is a board whose candidates cannot be
+    read: a proposal that cannot start is refused when it is made, not first
+    seen at the start button. An empty value is left to
+    :func:`fleet.check_launch`, which owns "required"."""
+    given = dict(launch.get("inputs") or {})
+    resolved: List[dict] = []
+    errors: List[str] = []
+    for name, one in candidates(doc, board).items():
+        value = str(given.get(name) or "").strip()
+        if not value:
+            continue
+        if one["error"]:
+            errors.append(f"inputs.{name}: cannot read its candidates: {one['error']}")
+            continue
+        rows = one["candidates"]
+        if any(c["value"] == value for c in rows):
+            continue
+        hit = [c for c in rows if c.get("issue") == value]
+        if len(hit) == 1:
+            given[name] = hit[0]["value"]
+            resolved.append({"input": name, "given": value, "value": hit[0]["value"]})
+            continue
+        listed = ", ".join(f"{c['value']} ({c.get('issue')})" for c in rows) or "none"
+        errors.append(f"inputs.{name}: {value!r} is not a candidate on this board; "
+                      f"give one of: {listed}")
+    return {**launch, "inputs": given}, resolved, errors
+
+
 def planner_for(doc: dict, launch: dict, board) -> Tuple[Optional[dict], str]:
     """The planner block the launch's ``milestone-epics`` input chose, or
     (None, why)."""

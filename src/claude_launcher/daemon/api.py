@@ -165,6 +165,32 @@ def login_policy() -> dict:
 _STATIC_DIR = Path(__file__).resolve().parent.parent / "web" / "static"
 
 
+def static_fingerprint(root: Optional[Path] = None) -> str:
+    """A short digest of the dashboard's own files (claunch-ijzb9): every
+    file's path, size and mtime under ``web/static``, taken once when the
+    daemon comes up and published by ``/api/health`` and the control
+    socket's ``init`` as ``assets``.
+
+    HTTP caching is not where a page goes stale -- ``revalidate_middleware``
+    makes every load revalidate. A tab left open across a restart is: it
+    re-reads the new daemon's data through ``boot()`` but keeps drawing it
+    with the scripts it loaded from the old one (``fleet-page.js`` drew a
+    proposal's inputs empty that way). The page keeps the value it first
+    read and, when a later answer carries a different one, says a reload is
+    needed. An empty string means the directory could not be read."""
+    root = root or _STATIC_DIR
+    h = hashlib.sha1()
+    try:
+        for p in sorted(root.rglob("*")):
+            if p.is_file():
+                st = p.stat()
+                h.update(f"{p.relative_to(root).as_posix()}\0{st.st_size}\0"
+                         f"{st.st_mtime_ns}\n".encode("utf-8"))
+    except OSError:
+        return ""
+    return h.hexdigest()[:16]
+
+
 #: Bodies at least this long are gzip-compressed when the client accepts it.
 #: Below it the deflate costs more than the bytes it saves on a local socket.
 JSON_GZIP_MIN = 16 * 1024
@@ -730,6 +756,9 @@ def build_app(
     # happened to notice it. Same stamp daemon.json writes.
     app["started_wall"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     app["boot_id"] = boot_id
+    # Which dashboard files this daemon serves (claunch-ijzb9): an open page
+    # compares it with the value it loaded under to see its scripts are old.
+    app["assets"] = static_fingerprint()
     app["shutdown_event"] = asyncio.Event()
     #: Whether the shutdown now in progress should spawn a successor. Read by
     #: ``__main__`` after the loop drains — the handler only marks intent.
@@ -1989,6 +2018,7 @@ async def h_health(request: web.Request) -> web.Response:
             "version": __version__,
             "boot_id": request.app["boot_id"],
             "started_at": request.app["started_wall"],
+            "assets": request.app.get("assets", ""),
             # A successor answers here the moment its port is bound, while
             # it is still restoring sessions (claunch-9akgh). "This daemon
             # is serving" and "this daemon is done booting" are different
@@ -2285,6 +2315,7 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
             "boot_id": request.app["boot_id"],
             "version": __version__,
             "started_at": request.app["started_wall"],
+            "assets": request.app.get("assets", ""),
             "boot": boot_status(request.app),
         }
         if hub is not None and p2p.available():

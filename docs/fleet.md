@@ -238,6 +238,21 @@ name·prefix·params·profiles·models·default_profile), 이유(`reason`)로 �
 - 입력 정의는 `fleet.launch_inputs(doc)` 한 곳이다. `GET /api/fleet/presets` 의 각 프리셋 행이
   `inputs` 로 싣고, `fleet.check_launch(doc, launch)` 가 제안·실행 양쪽의 값을 같은 규칙으로
   검사한다. 잘못된 값은 필드 이름과 함께 400 으로 돌아가고 제안은 만들어지지 않는다.
+- 제안 시점에 실행 버튼과 같은 판정을 한다(claunch-ijzb9). 필수 입력 누락과 미선언 입력은
+  `check_launch` 가 거절한다. 후보를 가진 choice 입력(`candidates: milestone-epics`)은 고른
+  workspace 보드의 후보와 대조한다(`fleet_preflight.resolve_choices`). 값이 후보의 `value`
+  (명세 이름)이면 그대로 둔다. 후보의 `issue`(마일스톤 에픽 id, 예: `sz-371`)이면 그 후보의
+  `value` 로 바꿔 저장하고 응답의 `resolved` 에 `{input, given, value}` 로 적는다. 둘 다
+  아니면 후보 목록을 붙여 400 으로 거절한다. 보드를 읽을 수 없어도 거절한다. 그다음 프리셋의
+  사전 점검(4b절)을 돌려 하나라도 실패하면 `preflight_error` 와 점검 행을 실어 400 으로
+  거절한다. 그래서 사람이 모달의 **Fleet 시작** 앞에서 처음 실패를 보는 일이 없다.
+- 제안의 `launch.inputs` 도 다른 필드처럼 모달 폼을 채운다(MCP `fleet_propose` 설명에 적혀 있다).
+- 대시보드가 열린 채 데몬이 재기동되면 페이지는 새 데몬의 데이터를 `boot()` 로 다시 읽지만
+  스크립트는 처음 불러온 것을 계속 쓴다. 정적 파일의 HTTP 캐시는 이미 매번 재검증된다
+  (`revalidate_middleware`). 그래서 `/api/health` 와 제어 소켓 `init` 이 정적 파일 지문
+  `assets`(`daemon/api.static_fingerprint`, 기동 시 한 번 잰다)를 싣는다. 페이지는 처음 읽은
+  값과 다른 값을 받으면 「dashboard code changed — reload」 고정 카드를 한 번 띄운다. 카드를
+  누르면 새로고침한다. 입력 중인 폼을 지우지 않도록 자동 새로고침은 하지 않는다.
 - 제안은 데몬의 `fleet-proposals.json`(`daemon/fleet_proposals.py`)에 저장된다. **시한이 없고
   자동 실행이 없다.** 그 모듈에는 타이머가 없으며, 사람이 실행하거나 거절하기 전까지, 또는
   제안한 세션이 철회하거나 새 제안으로 교체하기 전까지 `pending` 으로 남는다. 데몬 재기동 뒤에도

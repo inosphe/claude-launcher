@@ -264,6 +264,22 @@ def test_every_outcome_block_opens_with_the_head_the_docs_name():
         assert re.match(r"^\[claunch fleet-proposal fp-7\] milestone: ", first), first
 
 
+def test_the_tool_says_inputs_prefill_and_what_a_proposal_is_refused_for():
+    """claunch-ijzb9: an agent read fleet_propose as taking task and the
+    common fields only, and gave the spec input an issue id. The tool now
+    names inputs as a prefilled field and the checks a proposal meets."""
+    from claude_launcher import mesh_mcp
+    tool = next(t for t in mesh_mcp.TOOLS if t["name"] == "fleet_propose")
+    text = tool["description"]
+    assert "inputs included, prefills the form" in text
+    for refused in ("missing required input", "does not declare",
+                    "not a candidate", "failed preflight"):
+        assert refused in text, refused
+    assert "'resolved'" in text
+    launch = tool["inputSchema"]["properties"]["launch"]["description"]
+    assert "prefill the form" in launch and "inputs" in launch
+
+
 class _FakeDaemonClient:
     def __init__(self):
         self.calls = []

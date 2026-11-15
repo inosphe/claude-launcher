@@ -326,3 +326,77 @@ def test_a_preset_without_checks_launches_as_before_and_is_recorded(home, tmp_pa
         rec = (await call("GET", "launches"))["launches"][0]
         assert rec["preset"] == fleet.DEFAULT_NAME and "preflight" not in rec
     _run(scenario, Board([]))
+
+
+# ------------------------------------------------- a proposal (claunch-ijzb9)
+
+
+def test_a_choice_given_its_epic_id_resolves_to_the_spec_name(tmp_path):
+    board = Board([_epic("sz-shelter-zero-r2", _planner(tmp_path), iid="sz-371")])
+    launch, resolved, errs = fleet_preflight.resolve_choices(
+        MILESTONE, {"workspace": "ws", **_launch(spec="sz-371")}, board)
+    assert errs == []
+    assert launch["inputs"]["spec"] == "sz-shelter-zero-r2"
+    assert resolved == [{"input": "spec", "given": "sz-371", "value": "sz-shelter-zero-r2"}]
+    # the spec name itself stands, with nothing to report
+    launch, resolved, errs = fleet_preflight.resolve_choices(
+        MILESTONE, _launch(spec="sz-shelter-zero-r2"), board)
+    assert (launch["inputs"]["spec"], resolved, errs) == ("sz-shelter-zero-r2", [], [])
+
+
+def test_a_choice_that_is_no_candidate_is_refused_with_the_candidates(tmp_path):
+    board = Board([_epic("sz-M1", _planner(tmp_path), iid="e7")])
+    _launch_, resolved, errs = fleet_preflight.resolve_choices(
+        MILESTONE, _launch(spec="sz-999"), board)
+    assert resolved == [] and len(errs) == 1
+    assert errs[0].startswith("inputs.spec: 'sz-999' is not a candidate")
+    assert "sz-M1 (e7)" in errs[0]
+
+
+def _propose(spec, test="t"):
+    return {"session": "s1", "preset": "milestone", "reason": "why",
+            "launch": {"workspace": "ws", "default_profile": "sr", **_launch(spec, test)}}
+
+
+def test_a_proposal_given_an_epic_id_is_stored_with_the_spec_name(home, tmp_path):
+    _workspace(tmp_path)
+    tool = _exe(tmp_path / "t")
+    board = Board([_epic("sz-shelter-zero-r2", _planner(tmp_path), iid="sz-371")])
+
+    async def scenario(call):
+        out = await call("POST", "proposals", _propose("sz-371", tool))
+        assert out["resolved"] == [{"input": "spec", "given": "sz-371",
+                                    "value": "sz-shelter-zero-r2"}]
+        stored = (await call("GET", "proposals"))["proposals"][0]
+        assert stored["launch"]["inputs"] == {"spec": "sz-shelter-zero-r2",
+                                              "candidate_test": tool}
+    _run(scenario, board)
+
+
+def test_a_proposal_that_cannot_start_is_refused_when_it_is_made(home, tmp_path):
+    _workspace(tmp_path)
+    tool = _exe(tmp_path / "t")
+    board = Board([_epic("sz-M1", _planner(tmp_path), iid="e7")])
+
+    async def scenario(call):
+        # not a candidate: refused, the candidates named
+        out = await call("POST", "proposals", _propose("sz-999", tool), 400)
+        assert "sz-M1 (e7)" in out["error"] and out["launch_error"] is True
+        # a candidate whose preset check fails: refused with the check rows
+        out = await call("POST", "proposals", _propose("sz-M1", "./gone/run"), 400)
+        assert out["preflight_error"] is True
+        assert [c["id"] for c in out["preflight"] if not c["ok"]] == ["candidate-test"]
+        # a required input left empty, and one the preset does not declare
+        body = _propose("sz-M1", tool)
+        body["launch"]["inputs"] = {"spec": "", "ghost": "x"}
+        out = await call("POST", "proposals", body, 400)
+        assert "inputs.spec" in out["error"] and "inputs.ghost" in out["error"]
+        # no board to read the candidates from
+        body = _propose("sz-M1", tool)
+        body["launch"]["workspace"] = ""
+        out = await call("POST", "proposals", body, 400)
+        assert "cannot check the choice inputs" in out["error"]
+        assert (await call("GET", "proposals"))["proposals"] == []
+        # and a ready one is filed
+        assert (await call("POST", "proposals", _propose("sz-M1", tool)))["ok"] is True
+    _run(scenario, board)

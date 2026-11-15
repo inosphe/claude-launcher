@@ -913,9 +913,17 @@ TOOLS = [
             "the Fleet launch tab sends (task, workspace, project, mesh, "
             "name, prefix, params {<param>: count}, profiles {<group or "
             "handle>: profile}, models {...}, default_profile, and inputs "
-            "{<name>: value} for the inputs the preset declares), checked "
-            "against the preset now. A field it refuses comes back named. A "
-            "new proposal for the same preset replaces your pending one. "
+            "{<name>: value} for the inputs the preset declares). Every one "
+            "of those fields, inputs included, prefills the form the user "
+            "opens. The body is checked now as the start button would check "
+            "it (claunch-ijzb9): a missing required input, an input the "
+            "preset does not declare, a choice input whose value is not a "
+            "candidate on the workspace's board, and a failed preflight "
+            "check are refused (400) with the field or check named; a choice "
+            "input given a candidate's issue id (a milestone epic id for "
+            "'spec') is replaced by that candidate's value and reported in "
+            "'resolved'. Read the preset's inputs and their candidates first "
+            "(GET /api/fleet/presets, POST /api/fleet/inputs). A new proposal for the same preset replaces your pending one. "
             "With 'proposal' alone it reads one of your proposals."
         ),
         "inputSchema": {
@@ -926,9 +934,11 @@ TOOLS = [
                 "launch": {
                     "type": "object",
                     "description": (
-                        "the launch values to prefill: task (required "
-                        "unless the preset declares inputs), inputs "
-                        "{<name>: value} for a preset's declared inputs, "
+                        "the launch values to prefill the form with: task "
+                        "(required unless the preset declares inputs), "
+                        "inputs {<name>: value} for a preset's declared "
+                        "inputs (prefilled like the rest; a choice input "
+                        "takes a candidate's value, e.g. the spec name), "
                         "workspace, project, mesh, name, prefix, params, "
                         "profiles, models, default_profile"
                     ),
