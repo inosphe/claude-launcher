@@ -18,7 +18,11 @@
                    `POST /api/batch` per tick, painted into the tile, never
                    read twice inside the per-tile floor, and batched rather
                    than multiplied past the daemon's own cap (contract 2.7 ·
-                   4절 3b).
+                   4절 3b). The request leaves through the `api` the page was
+                   created with (`CanvasPage.create({api})`), which is where
+                   app.js's connection budget and 401 re-login live; a read
+                   that went around it is a failure here, and a page created
+                   with no api reads nothing.
      budget     -- the preset's N decides how many tiles hold a slot, and the
                    one that loses it says so and gets it back on a press.
      presets    -- two presets keep their own members and boxes, one save does
@@ -171,6 +175,19 @@ function build(o = {}) {
     const payload = o.flat ? reply : { answers: reply, errors: {}, statuses: {} };
     return { ok: true, status: 200, json: async () => payload };
   };
+  // app.js hands the page its request layer at load (`CanvasPage.create`), and
+  // this harness plays app.js. The stub `api` is the ONE way a capture read
+  // may leave the page; `bypassed` records a request that went around it, so a
+  // `readSlice` reverted to a fetch of its own fails a check instead of hiding
+  // behind the same reply (`claunch-canvas-implement-lntx1.2`).
+  const bypassed = [];
+  const warns = [];
+  const apiStub = (path, opts) => fetchStub("/" + String(path).replace(/^\//, ""), opts);
+  const rawFetch = async (target, init) => {
+    bypassed.push({ url: String(target), method: (init && init.method) || "GET" });
+    return fetchStub(target, init);
+  };
+  const consoleStub = { log: () => {}, warn: (m) => warns.push(String(m)), error: () => {} };
   const doc = {
     hidden: !!o.hidden,
     createElement: (tag) => node(tag),
@@ -184,9 +201,9 @@ function build(o = {}) {
     location: loc,
     localStorage: storage(store),
     sessionStorage: storage(session),
-    console,
+    console: consoleStub,
     Math, Date: { now: () => clock.t }, JSON, Number, String, Array, Object, Set, Map, Boolean,
-    fetch: fetchStub,
+    fetch: rawFetch,
     setTimeout: (fn) => { fn(); return 0; },
     clearTimeout: () => {},
     addEventListener: () => {},
@@ -203,10 +220,16 @@ function build(o = {}) {
   vm.runInContext(poolSrc, ctx);
   vm.runInContext(frameSrc, ctx);
   vm.runInContext(canvasSrc, ctx);
+  // What app.js does at its own load. `noApi` builds the other side: a page
+  // that was never handed a request layer.
+  if (!o.noApi) ctx.CanvasPage.create({ api: apiStub });
   // The one entry point the whole page now goes through, plus its listener.
   vm.runInContext(sliceFn("openSession") + "\n" + sliceFn("bindSessionLinkClicks"), ctx);
   vm.runInContext("bindSessionLinkClicks();", ctx);
-  return { ctx, page: ctx.CanvasPage, nodes, store, session, loc, clicks, fetches, clock };
+  return {
+    ctx, page: ctx.CanvasPage, nodes, store, session, loc, clicks, fetches, bypassed,
+    warns, clock,
+  };
 }
 
 /* ---- route ------------------------------------------------------------- */
@@ -239,6 +262,8 @@ check("the canvas is a page the router knows",
       /canvas: "canvas-view",/.test(app), true);
 check("the dashboard's poll repaints the canvas it already feeds",
       /if \(globalThis\.CanvasPage\) globalThis\.CanvasPage\.refresh\(\);/.test(app), true);
+check("app.js hands the canvas its request layer at load",
+      /if \(globalThis\.CanvasPage\) globalThis\.CanvasPage\.create\(\{ api \}\);/.test(app), true);
 
 /* ---- opening a session -------------------------------------------------- */
 {
@@ -578,7 +603,7 @@ const settle = async (n = 8) => {
 async function checkScreens() {
   const clock = { t: 1700000000000 };
   const built = build({ clock });
-  const { ctx, page, fetches } = built;
+  const { ctx, page, fetches, bypassed } = built;
   page.open("claunch");
   const view = ctx.document.getElementById("canvas-view");
   const tileOf = (name) => findAll(view, "canvas-tile").find((t) => t.dataset.session === name);
@@ -595,6 +620,8 @@ async function checkScreens() {
         (fetches[0] || { paths: [] }).paths.join(",") ===
           "/api/sessions/s1/capture?format=json,/api/sessions/s3/capture?format=json",
         (fetches[0] || { paths: [] }).paths);
+  check("the read goes through the page's api, not a fetch of its own",
+        bypassed.length === 0 && fetches.length === 1, bypassed);
 
   const painted = tileOf("s1") && findAll(tileOf("s1"), "canvas-tile-capture")[0];
   check("the answer is painted into the tile",
@@ -652,6 +679,24 @@ async function checkScreens() {
                  "canvas-tile-capture")[0].hidden === true,
         findAll(findAll(flat.ctx.document.getElementById("canvas-view"), "canvas-tile")[0],
                  "canvas-tile-capture")[0].textContent);
+
+  // A page app.js never handed a request layer reads nothing at all. The
+  // alternative would be a fetch of its own, which is the path this stage
+  // closed; saying so once is how a reader finds out why the tiles are bare.
+  const bare = build({ clock: { t: 1700000000000 }, noApi: true });
+  bare.page.open("claunch");
+  bare.page.openTile("s1");
+  bare.fetches.length = 0;
+  bare.page.refresh();
+  await settle();
+  check("a page created with no api reads no screens",
+        bare.fetches.length === 0 && bare.bypassed.length === 0,
+        { fetches: bare.fetches.length, bypassed: bare.bypassed.length });
+  check("...and says so, once",
+        bare.warns.length === 1 && /api\(\)/.test(bare.warns[0]), bare.warns);
+  bare.page.refresh();
+  await settle();
+  check("...still one line on the next tick", bare.warns.length === 1, bare.warns.length);
 
   // More tiles than one request may carry go out as more requests.
   const many = build({
