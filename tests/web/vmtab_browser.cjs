@@ -506,7 +506,16 @@ const server = http.createServer((req, res) => {
     assert.deepEqual(posts.filter(([u]) => u === "/api/vm/tmpl/start")[0][1], { confirm_template: true });
     let grantAsk = "";
     page.once("dialog", async (d) => { grantAsk = d.message(); await d.dismiss(); });
-    await frame.locator("#vm-grant-session-text").fill("s1").catch(() => {});
+    // The session comes from the picker here; the text input is the fallback for
+    // a daemon whose session list cannot be read, so it stays hidden and holds
+    // nothing. Writing to it anyway cost the 30 s locator timeout on an element
+    // that was never going to take the value, and `.catch(() => {})` swallowed
+    // that failure — a third of this harness's runtime spent asserting nothing
+    // (claunch-1u4zq.1).
+    assert.equal(await frame.locator("#vm-grant-session-text").isHidden(), true,
+      "the text fallback stays hidden while the session list is readable");
+    assert.equal(await frame.locator("#vm-grant-session").inputValue(), "s1",
+      "the picker still holds the session the grant will use");
     await frame.locator("#vm-grant").click();
     await page.waitForTimeout(200);
     assert.match(grantAsk, /프리셋 gold의 복사본.*복제본이 바뀝니다/s, "granting a template warns");
