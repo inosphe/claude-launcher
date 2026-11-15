@@ -262,7 +262,7 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 | 답장 | `thread_reply(thread_id=..., reply_to="m-…")`. 같은 쓰레드의 메시지만 가리킬 수 있고(다른 쓰레드·없는 id는 404), 응답의 `message.reply_to`에 그 id가 남으며 `reply_to_message`에 원문이 함께 실린다 |
 | 블록 | 답장 블록에는 `(a reply to message m-… -- <작성자>: "<첫 줄>")` 줄이 붙는다. 사용자 메시지는 `> ` 인용 아래에 온다 |
 | 패널 | 버블 메타에 id 배지가 붙고, 호버 액션의 「답장」이 작성기에 대상 칩(작성자·id·미리보기·취소)을 띄운다. 보내면 `{text, reply_to}`가 실리고 인용 버블이 원문을 보여 준다. 인용 블록의 id·작성자·`원문` 버튼은 한 줄을 지키고, 줄어드는 것은 미리보기 하나다(`flex: 0 0 auto` + `nowrap`, 패널과 아카이브가 같은 클래스) |
-| 이름 하나 | MCP 응답(`thread_read`·`thread_list`의 메시지 항목)에는 `seq`가 없고 `id`만 있다(claunch-ioter) — 에이전트가 사용자에게 없는 숫자를 인용하지 않게. 웹 API(`GET /api/threads/{id}`)는 계속 `seq`를 싣는다: 패널이 게이트 답을 `/asks/{seq}/answer`로 보낸다. `after=`는 두 이름을 모두 받고, 서버가 id를 커서로 풀며 그 쓰레드에 없는 id는 거절한다 |
+| 이름 하나 | MCP 응답의 메시지 항목에는 `seq`가 없고 `id`만 있다(claunch-ioter) — 읽기(`thread_read`·`thread_list`)와 쓰기(`thread_reply`·`thread_ask`·`thread_open`)가 같은 모양이다: 에이전트가 사용자에게 없는 숫자를 인용하지 않게. 웹 API(`GET /api/threads/{id}`)는 계속 `seq`를 싣는다: 패널이 게이트 답을 `/asks/{seq}/answer`로 보낸다. `after=`는 두 이름을 모두 받고, 서버가 id를 커서로 풀며 그 쓰레드에 없는 id는 거절한다 |
 
 라우팅: 답장이 **멘션을 하나도 갖지 않으면 인용한 메시지의 작성자**에게 타자된다 — 게스트의 메시지에 답하면
 그 게스트, 소유 세션의 메시지에 답하면 소유 세션이다. 사용자의 메시지에 답할 때는 답장을 쓴 주체가 가른다:
