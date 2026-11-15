@@ -40,6 +40,12 @@ globalThis.CanvasPage = (() => {
   // member of that one, so it never takes a session window's slot, and this
   // surface being on screen never moves the other surface's `active` flag.
   const pool = FloatPool.create();
+  pool.configure({rankOf: (n) => Number(n.style.zIndex) || 0});
+  // Where each tile paints now, read off the DOM (claunch-canvas-implement-
+  // lntx1.1). `renumber()` sorts the band by this hook; without it every rank
+  // is 0, so a renumber would decide the background tiles' order arbitrarily
+  // and the ones behind the pressed tile could swap. The session screen sets
+  // the same hook on its own pool for the same reason.
 
   const FORMAT = 1;
   // The layout key: one entry below `${BASE}` per project, as the contract's
