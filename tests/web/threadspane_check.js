@@ -1397,6 +1397,71 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.ok(src.includes("답변 대기 — 소유 세션의 창에서 답합니다"));
   }
 
+  /* withdrawing an ask (claunch-c6wtt): an unanswered ask carries 질문 취소 and
+     재논의 요청 beside its answer buttons. 취소 posts {kind: "cancel"}; 재논의
+     요청 posts {kind: "rediscuss", text} and stays disabled until the note box
+     has something to send, because the session needs the reason. Either one
+     redraws the entry as withdrawn -- no answer buttons left. */
+  {
+    let withdrawal = null;
+    const wT = {id: "th-w", session: "s1", title: "Withdraw?", status: "open", last_seq: 2,
+                last: {author: "agent", body: "이대로 할까요?"}};
+    const wMsgs = () => [
+      {seq: 1, author: "user", body: "준비됐습니다", at: "2026-11-01T00:00:00+00:00"},
+      {seq: 2, author: "agent", kind: "ask", body: "이대로 할까요?",
+       at: "2026-11-01T00:00:01+00:00",
+       data: {type: "approve", choices: [], answer: null, withdrawal}},
+    ];
+    const wcalls = [];
+    const wapi = async (p, opts = {}) => {
+      wcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...wT}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-w?after=")) doc = {thread: {...wT}, messages: wMsgs()};
+      else if (p.endsWith("/withdraw")) {
+        const body = JSON.parse(opts.body);
+        withdrawal = {kind: body.kind, text: body.text || null, at: "2026-11-01T00:00:02+00:00"};
+        wT.updated_at = `withdrawn ${wcalls.length}`;
+        doc = {message: wMsgs()[1]};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const wh = document.createElement("div");
+    P.mount(wh, "s1", {api: wapi, storageKey: "wk"});
+    await settle();
+    const bubble = wh.querySelector(".th-ask");
+    const cancel = bubble.querySelector(".th-ask-cancel");
+    const rediscuss = bubble.querySelector(".th-ask-rediscuss");
+    assert.ok(cancel && cancel.textContent === "질문 취소", "the ask offers 취소");
+    assert.ok(rediscuss && rediscuss.textContent === "재논의 요청", "and 재논의 요청");
+    assert.ok(rediscuss.disabled, "재논의 needs a comment first");
+    bubble.querySelector(".th-ask-note").value = "다시 설계해 주세요";
+    bubble.querySelector(".th-ask-note").fire("input");
+    P.mount(wh, "s1", {api: wapi, storageKey: "wk"});
+    await settle();
+    wh.querySelector(".th-ask-rediscuss").fire("click");
+    await settle();
+    assert.deepEqual(wcalls.find((c) => c[1].endsWith("/withdraw")),
+                     ["POST", "/api/threads/th-w/asks/2/withdraw",
+                      {kind: "rediscuss", text: "다시 설계해 주세요"}]);
+    const said = wh.querySelector(".th-ask-withdrawn");
+    assert.ok(said && said.text().includes("재논의 요청"), "the entry says the user asked to rework it");
+    assert.ok(!wh.querySelector(".th-ask-btn"), "a withdrawn ask offers no answer buttons");
+    P.unmount();
+
+    // 취소 sends no text and leaves its own mark
+    withdrawal = null;
+    wT.updated_at = "asked again";
+    P.mount(wh, "s1", {api: wapi, storageKey: "wk2"});
+    await settle();
+    wh.querySelector(".th-ask-cancel").fire("click");
+    await settle();
+    assert.deepEqual(wcalls.filter((c) => c[1].endsWith("/withdraw")).pop(),
+                     ["POST", "/api/threads/th-w/asks/2/withdraw", {kind: "cancel"}]);
+    assert.ok(wh.querySelector(".th-ask-withdrawn").text().includes("질문 취소"));
+    P.unmount();
+  }
+
   /* a cflow run gate (claunch-1kd6q): the entry the daemon wrote for a run's
      ask draws the gate chip and the run's own buttons; pressing one posts the
      run's option name as the decision. A gate the run no longer waits on
@@ -1440,6 +1505,10 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
                      ["승인", "거절"], "the run's options are the buttons");
     assert.ok(bubble.querySelectorAll(".th-ask-btn")[1].title.includes("do not enter"),
               "an option's description is its tooltip");
+    // a gate's question is the run's: the card offers no withdrawal
+    // (claunch-c6wtt; the daemon refuses it there too)
+    assert.ok(!bubble.querySelector(".th-ask-cancel") && !bubble.querySelector(".th-ask-rediscuss"),
+              "a gate card cannot be withdrawn from the thread");
     bubble.querySelectorAll(".th-ask-btn")[0].fire("click");
     await settle();
     assert.deepEqual(gcalls.find((c) => c[1].endsWith("/answer")),

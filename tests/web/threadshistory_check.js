@@ -391,6 +391,31 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.ok(answered.textContent.includes('go') && answered.byClass('thh-answer').length === 1,
             'the answer note lands under the question');
 
+  // An ask the user called off (claunch-c6wtt) is settled on the read-only
+  // page too: its chip says which way, and a rediscuss comment shows under it.
+  const withdrawnThread = (kind, text) => ({
+    id: 'th-ask', session: 's1', title: 'Landing?', status: 'open',
+    updated_at: '2026-10-14T10:00:00+00:00', omitted: 0,
+    messages: [{ seq: 1, thread: 'th-ask', author: 'agent', kind: 'ask', body: '이대로 진행?',
+                 at: '2026-10-14T10:00:00+00:00',
+                 data: { type: 'approve', choices: [], answer: null,
+                         withdrawal: { kind, text, at: '2026-10-14T10:01:00+00:00' } } }],
+  });
+  reply = () => ({ threads: [withdrawnThread('rediscuss', '다시 설계해 주세요')],
+    total: 1, page: 1, per_page: 20, pages: 1, sessions });
+  page.open('feed');
+  await settle();
+  const reworked = view.byClass('thh-msg')[0];
+  assert.ok(reworked.byClass('thh-ask-withdrawn').length === 1
+            && reworked.textContent.includes('사용자 재논의 요청'), 'a withdrawn ask says so, not 답변 대기');
+  assert.ok(reworked.textContent.includes('다시 설계해 주세요'), 'the rediscuss comment lands under it');
+  assert.strictEqual(reworked.byClass('thh-ask-waiting').length, 0);
+  reply = () => ({ threads: [withdrawnThread('cancel', null)],
+    total: 1, page: 1, per_page: 20, pages: 1, sessions });
+  page.open('feed');
+  await settle();
+  assert.ok(view.byClass('thh-msg')[0].textContent.includes('사용자 질문 취소'), 'a cancelled ask says so');
+
   // ---- the composer (claunch-1qj0b) ----
   const posts = [];
   let postReply = () => ({ status: 200, data: { delivered: true } });

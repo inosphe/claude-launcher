@@ -28,6 +28,9 @@ T14 a forked thread (claunch-uaxp8): ``open(guest=...)`` writes the owner's
 T15 a resend appends ``data.resent_at`` and a revert sets
    ``data.reverted_at`` once (claunch-tpbqz); both refuse a message that
    is not the user's
+T16 the user withdraws an unanswered ask -- cancel or rediscuss -- instead of
+   answering it (claunch-c6wtt); a withdrawn ask is settled for the open-ask
+   bound, cannot be answered, and no gate can be withdrawn
 """
 
 import re
@@ -592,6 +595,56 @@ def test_t11_retrying_the_same_answer_is_idempotent_across_time(st, monkeypatch)
     assert retried["data"]["answer"] == first["data"]["answer"]
     with pytest.raises(S.Conflict):
         st.answer(S.USER, tid, ask["seq"], decision="deny")
+
+
+def test_t16_the_user_withdraws_an_ask_instead_of_answering_it(st):
+    """claunch-c6wtt: the user calls off the agent's ask -- ``cancel`` drops
+    the question, ``rediscuss`` drops it and asks for a reworked one (and
+    needs the note saying why). A withdrawn ask stops counting against the
+    open-ask bound and can no longer be answered; an answered one cannot be
+    withdrawn, and a gate is the run's to settle."""
+    tid = st.open("s1", "s1", "ship it?")["thread"]["id"]
+    ask = st.post("s1", tid, "질문?", kind="ask",
+                  data={"type": "approve", "choices": [], "answer": None})["message"]
+    assert st.open_asks("s1") == 1
+
+    with pytest.raises(S.Forbidden):
+        st.withdraw("s1", tid, ask["seq"], kind="cancel")          # the asking session waits
+    with pytest.raises(S.ThreadError):
+        st.withdraw(S.USER, tid, ask["seq"], kind="maybe")         # a known kind only
+    with pytest.raises(S.ThreadError):
+        st.withdraw(S.USER, tid, ask["seq"], kind="rediscuss")     # rediscuss takes a comment
+
+    out = st.withdraw(S.USER, tid, ask["seq"], kind="rediscuss", text="  다시 설계해 주세요  ")
+    assert out["data"]["withdrawal"]["kind"] == "rediscuss"
+    assert out["data"]["withdrawal"]["text"] == "다시 설계해 주세요"
+    assert out["data"]["withdrawal"]["at"] and out["data"]["answer"] is None
+    assert st.open_asks("s1") == 0                                 # no longer holds a slot
+
+    again = st.withdraw(S.USER, tid, ask["seq"], kind="rediscuss", text="다시 설계해 주세요")
+    assert again["data"]["withdrawal"] == out["data"]["withdrawal"]  # idempotent
+    with pytest.raises(S.Conflict):
+        st.withdraw(S.USER, tid, ask["seq"], kind="cancel")        # a different kind conflicts
+    with pytest.raises(S.Conflict):
+        st.answer(S.USER, tid, ask["seq"], decision="approve")     # withdrawn is not answerable
+
+    plain = st.post(S.USER, tid, "not an ask")["message"]
+    with pytest.raises(S.NotFound):
+        st.withdraw(S.USER, tid, plain["seq"])
+    with pytest.raises(S.NotFound):
+        st.withdraw(S.USER, tid, 9999)
+
+    answered = st.post("s1", tid, "답한 질문", kind="ask",
+                       data={"type": "approve", "choices": [], "answer": None})["message"]
+    st.answer(S.USER, tid, answered["seq"], decision="approve")
+    with pytest.raises(S.Conflict):
+        st.withdraw(S.USER, tid, answered["seq"])
+
+    gate = st.post("s1", tid, "gate?", kind="ask",
+                   data={"type": "approve", "choices": [], "answer": None,
+                         "gate": {"kind": "ask", "scope": "s1", "ask": "ask2-1", "state": "open"}})["message"]
+    with pytest.raises(S.ThreadError):
+        st.withdraw(S.USER, tid, gate["seq"])
 
 
 def test_t12_the_stamp_moves_on_what_the_page_shows(st, monkeypatch):

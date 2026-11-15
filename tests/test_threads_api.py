@@ -784,6 +784,62 @@ def test_an_ended_guest_leaves_its_threads(tmp_path):
     run(tmp_path, scenario, names=("s1", "s2", "s3"))
 
 
+def test_the_user_withdraws_an_ask_and_the_session_is_told(tmp_path):
+    """claunch-c6wtt: the pane's 질문 취소 / 재논의 요청 call an unanswered ask
+    off instead of answering it. The withdrawal is recorded on the entry and
+    a block is typed into the owning session; the entry then refuses an
+    answer, and a run gate is refused outright (the run is its owner)."""
+    async def scenario(req, mgr):
+        res = await req("POST", "/api/threads", {"session": "s1", "title": "Landing"})
+        tid = res["thread"]["id"]
+        ask = await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "이대로 갈까요?"})
+        seq = ask["message"]["seq"]
+
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw", {"session": "s1"}, status=403)
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw", {"kind": "rediscuss"}, status=400)
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw", {"kind": "nope"}, status=400)
+
+        out = await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw",
+                        {"kind": "rediscuss", "text": "다시 설계해 주세요"})
+        assert out["message"]["data"]["withdrawal"]["kind"] == "rediscuss"
+        block = mgr.sessions["s1"].delivered[-1]
+        assert block.startswith(f'{threads_api.PREFIX} {tid} "Landing"]')
+        assert "withdrew your ask and wants to discuss it again" in block
+        assert "  > 다시 설계해 주세요" in block
+
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/answer", {"decision": "approve"}, status=409)
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw", {"kind": "cancel"}, status=409)
+
+        # a plain cancel needs no comment, and says so in the block
+        other = await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "다른 질문"})
+        got = await req("POST", f"/api/threads/{tid}/asks/{other['message']['seq']}/withdraw", {})
+        assert got["message"]["data"]["withdrawal"]["kind"] == "cancel"
+        assert "withdrew your ask instead of answering it" in mgr.sessions["s1"].delivered[-1]
+
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"][-2]["data"]["withdrawal"]["kind"] == "rediscuss"
+        assert read["messages"][-2]["data"]["answer"] is None
+    run(tmp_path, scenario)
+
+
+def test_a_run_gate_cannot_be_withdrawn_in_the_thread(tmp_path):
+    """claunch-c6wtt: a gate entry's question belongs to the run -- calling it
+    off here would leave the run waiting with no card to answer it on."""
+    _gate_run(tmp_path, ["askme"])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Gate"}))["thread"]["id"]
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        (ask,) = st["asks"]
+        posted = await req("POST", f"/api/threads/{tid}/asks",
+                           {"session": "s1", "gate": ask["ask"], "cwd": str(tmp_path)})
+        out = await req("POST", f"/api/threads/{tid}/asks/{posted['message']['seq']}/withdraw",
+                        {"kind": "cancel"}, status=400)
+        assert "run gate" in out["error"]
+        assert mgr.sessions["s1"].delivered == []
+    run(tmp_path, scenario)
+
+
 def test_the_agent_asks_in_a_thread_and_the_user_answers(tmp_path):
     """claunch-etw0s: thread_ask posts a kind 'ask' entry (typed back to
     nobody -- the agent wrote it), the pane's answer is recorded on the

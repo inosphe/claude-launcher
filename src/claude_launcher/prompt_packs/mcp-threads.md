@@ -51,6 +51,16 @@ in the thread. Reach for `qa_ask` when the question belongs in the QA pane
 guidance says so; reach for `thread_ask` for the small in-topic question.
 Unanswered asks are bounded (50) — do not stack asks the user has not seen.
 
+The user may call an ask off instead of answering it: the bubble carries
+질문 취소 (drop the question) and 재논의 요청 (drop it and rework it with the
+user, which needs their comment). Either way the entry records a withdrawal
+and a block is typed back to you — the ask still waiting is settled, so do
+not act on the question as it was asked. `rediscuss` means the user wants it
+asked differently; ask again with `thread_ask` only when the reworked
+question is genuinely a different one. An ask that carries a run gate cannot
+be withdrawn here: the question is the run's, so answer it in the thread or
+in the run panel.
+
 ### A cflow run's gate, answered from the thread
 
 When your cflow run waits on the person — an open ask, or a `chooser: user`
