@@ -13,7 +13,9 @@ own history. Keep each thread to its topic (below); carry the main task on
 in the terminal as usual.
 
 - `thread_read` returns a thread's whole conversation (use it to pick a topic
-  back up).
+  back up). Your read is not the person's read: it moves your own unread
+  count, not the position the timeline closes a report on. That one moves
+  only when the person opens the thread in the dashboard.
 - `thread_list` shows your threads with unread counts.
 - `thread_open` starts a new topic yourself (a side question to the user, a
   parallel line of work to report on).

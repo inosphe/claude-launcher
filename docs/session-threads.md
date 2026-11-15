@@ -8,7 +8,7 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 
 | 부분 | 위치 | 내용 |
 |---|---|---|
-| 저장소 | `src/claude_launcher/threads/store.py` | 데몬 SQLite `daemon_dir()/threads.sqlite3`. 표 `threads`(세션, 제목, open/closed, 연 쪽, 마지막 seq, 에이전트가 읽은 seq)와 `messages`(전역 seq, author `user`/`agent`, 본문, 첨부 이미지) |
+| 저장소 | `src/claude_launcher/threads/store.py` | 데몬 SQLite `daemon_dir()/threads.sqlite3`. 표 `threads`(세션, 제목, open/closed, 연 쪽, 마지막 seq, 에이전트가 읽은 seq, 사용자가 읽은 seq와 그 시각 `user_read`·`user_read_at`)와 `messages`(전역 seq, author `user`/`agent`, 본문, 첨부 이미지) |
 | HTTP | `src/claude_launcher/daemon/threads_api.py` | `/api/threads` 라우트. 사용자 메시지를 세션 터미널에 전달 |
 | MCP | `src/claude_launcher/threads_mcp.py` | `thread_list` / `thread_read` / `thread_reply` / `thread_ask` / `thread_open` / `thread_close` / `thread_invite` / `thread_uninvite` |
 | 웹 | `src/claude_launcher/web/static/threads-pane.js` | 터미널 헤더의 `🗪 threads` 버튼, 분할 영역(`#term-wf`)의 쓰레드 목록·대화·입력창 |
@@ -53,7 +53,13 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   가능성을 닫는 쪽으로 작용한다. 세션 루프가 살아 있으면 호출자가 어느 스레드에 있든
   그 루프에 예약되므로 게스트 전달은 도착한다.
 - 에이전트의 읽음 위치(`agent_read`)는 소유 세션이 `thread_read`로 읽거나 `thread_reply`로 답할 때 이동한다.
-  `thread_list`의 `agent_unread`는 그 뒤의 사용자·게스트 메시지 수다. 사용자의 읽음 위치는 브라우저 localStorage에 있다.
+  `thread_list`의 `agent_unread`는 그 뒤의 사용자·게스트 메시지 수다.
+- 사용자의 읽음 위치(`user_read`)는 데몬이 기록한다(th-e526d4). 대시보드의 thread 패널(`threads-pane.js`)과
+  thread 기록 화면(`threads-history.js`)이 `GET /api/threads/{id}?mark_read=1`로 읽을 때 그 요청의 마지막 seq로
+  움직이고, 그 요청이 타임라인 수집기를 깨워 다음 주기를 기다리지 않는다. 타임라인은 그 위치에 닿은 thread 보고
+  결정을 「사용자가 thread를 읽음」으로 닫는다(`docs/timeline.md`). `mark_read` 없는 읽기 — 에이전트의 문맥 조회,
+  타임라인의 thread 페이지, 재전송 — 는 읽음이 아니고, 에이전트가 `mark_read=1`을 붙이면 403이다.
+  브라우저는 그와 별도로 이 브라우저가 본 마지막 seq를 `localStorage`에 둔다(패널의 새 글 표시용이며 서버로 가지 않는다).
 
 ## 메시지 재전송·revert (claunch-tpbqz)
 
