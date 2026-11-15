@@ -921,8 +921,9 @@ TOOLS = [
             "candidate on the workspace's board, and a failed preflight "
             "check are refused (400) with the field or check named; a choice "
             "input given a candidate's issue id (a milestone epic id for "
-            "'spec') is replaced by that candidate's value and reported in "
-            "'resolved'. Read the preset's inputs and their candidates first "
+            "'epic') is replaced by that candidate's value and reported in "
+            "'resolved'. The milestone preset takes only 'epic': its test "
+            "command and branches are the epic's (claunch-dwwyx). Read the preset's inputs and their candidates first "
             "(GET /api/fleet/presets, POST /api/fleet/inputs). A new proposal for the same preset replaces your pending one. "
             "With 'proposal' alone it reads one of your proposals."
         ),
@@ -938,7 +939,7 @@ TOOLS = [
                         "(required unless the preset declares inputs), "
                         "inputs {<name>: value} for a preset's declared "
                         "inputs (prefilled like the rest; a choice input "
-                        "takes a candidate's value, e.g. the spec name), "
+                        "takes a candidate's value, e.g. the milestone spec name for 'epic'), "
                         "workspace, project, mesh, name, prefix, params, "
                         "profiles, models, default_profile"
                     ),
