@@ -112,3 +112,12 @@ def test_the_scheduler_holds_a_scope_while_it_asks_the_user():
     assert "--reason" in dispatch and "스스로 재사용을 고르지 않는다" in dispatch
     build = " ".join(str(chart("milestone-scope-v2").nodes["build"].props["prompt"]).split())
     assert "사용자의 승인 항목" in build and "claunch milestone adopt" in build
+
+
+def test_the_wake_stop_choice_raises_no_dashboard_notice():
+    """claunch-9s0qb: the scheduler's stop choice stays open through every wait
+    and asks for no answer, so it must not stand on the corner card, the notice
+    log, the waiting list or the bell badge -- ``criteria: [silent]``."""
+    node = chart("milestone-scheduler-v2").nodes["wake.stop"]
+    assert node.type == "choose"
+    assert node.props["criteria"] == ["silent"]
