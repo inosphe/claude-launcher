@@ -216,6 +216,12 @@ CREATE TABLE IF NOT EXISTS threads (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS threads_session ON threads (session, status);
+CREATE TABLE IF NOT EXISTS thread_reads (
+    thread TEXT NOT NULL REFERENCES threads (id),
+    seq INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (thread, seq)
+);
 CREATE TABLE IF NOT EXISTS messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     thread TEXT NOT NULL REFERENCES threads (id),
@@ -362,7 +368,7 @@ def _author(actor: str) -> str:
 
 
 def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
-            guests: Optional[list] = None) -> dict:
+            guests: Optional[list] = None, reads: Optional[list] = None) -> dict:
     out = {
         "id": r["id"],
         "session": r["session"],
@@ -382,6 +388,10 @@ def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
     }
     if guests is not None:
         out["guests"] = guests
+    if reads is not None:
+        # one row per read position: the timeline closes a report at the first
+        # read that reached it (claunch-ue1q6.3.1)
+        out["user_reads"] = reads
     return out
 
 
@@ -489,6 +499,12 @@ class ThreadStore:
                 # report when this reaches the message it is about.
                 db.execute("ALTER TABLE threads ADD COLUMN user_read INTEGER NOT NULL DEFAULT 0")
                 db.execute("ALTER TABLE threads ADD COLUMN user_read_at TEXT")
+            if cols and "user_first_read_at" in cols:
+                # claunch-ue1q6.3.1 took that column back out: one first-read
+                # time cannot say when a report written after it was read. The
+                # backfill below moves what it holds into thread_reads.
+                db.execute("UPDATE threads SET user_read_at = COALESCE(user_read_at, user_first_read_at)"
+                           " WHERE user_read_at IS NULL AND user_first_read_at IS NOT NULL")
             mcols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
             if mcols and "guest" not in mcols:
                 cols = ", ".join(c for c in ("seq", "thread", "session", "author", "body", "at", "images",
@@ -508,6 +524,15 @@ class ThreadStore:
                 # not name the new columns.
                 db.executescript(_BACKFILL_MID)
             db.executescript(_SCHEMA)
+            if cols and not db.execute(
+                    "SELECT 1 FROM thread_reads LIMIT 1").fetchone() and db.execute(
+                    "SELECT 1 FROM threads WHERE user_read > 0 AND user_read_at IS NOT NULL LIMIT 1").fetchone():
+                # A thread database written before thread_reads has one read
+                # position and one time; seed it so reports already closed in
+                # the timeline keep the moment they closed (claunch-ue1q6.3.1).
+                db.execute("INSERT OR IGNORE INTO thread_reads (thread, seq, at)"
+                           " SELECT id, user_read, user_read_at FROM threads"
+                           " WHERE user_read > 0 AND user_read_at IS NOT NULL")
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def _connect(self):
@@ -556,12 +581,25 @@ class ThreadStore:
         return [{"session": r["session"], "invited_by": r["invited_by"], "invited_at": r["invited_at"]}
                 for r in db.execute("SELECT * FROM guests WHERE thread = ? ORDER BY invited_at, session", (tid,))]
 
+    @staticmethod
+    def _reads(db, tid: str) -> list[dict]:
+        """Every read position the person reached, with the moment they reached
+        it (claunch-ue1q6.3.1).
+
+        ``user_read_at`` holds only the latest one, which cannot say when an
+        older message was read -- a report written after an earlier read is
+        covered by the next one, and closing it at the earlier time puts its
+        ``t_close`` before it existed."""
+        return [{"seq": int(r["seq"]), "at": r["at"]} for r in
+                db.execute("SELECT seq, at FROM thread_reads WHERE thread = ? ORDER BY seq", (tid,))]
+
     def _view(self, db, row, last: Optional[dict] = None, *, find_last: bool = True) -> dict:
         """The thread as every write and read returns it: with its unread
-        count, its last message and its guests."""
+        count, its last message, its guests and its read positions."""
         if last is None and find_last:
             last = self._last(db, row["id"])
-        return _thread(row, self._unread(db, row), last, self._guests(db, row["id"]))
+        return _thread(row, self._unread(db, row), last, self._guests(db, row["id"]),
+                       self._reads(db, row["id"]))
 
     @staticmethod
     def _unread(db, row) -> int:
@@ -831,9 +869,15 @@ class ThreadStore:
                 db.execute("UPDATE guests SET read_seq = MAX(read_seq, ?) WHERE thread = ? AND session = ?",
                            (messages[-1]["seq"], tid, reader))
             elif mark_read and reader == USER and messages and messages[-1]["seq"] > row["user_read"]:
+                reached = messages[-1]["seq"]
                 db.execute("UPDATE threads SET user_read = ?,"
                            " user_read_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
-                           (messages[-1]["seq"], tid))
+                           (reached, tid))
+                # the position and the moment it was reached: the timeline
+                # closes a report at the first read that covered it, so each
+                # read keeps its own time (claunch-ue1q6.3.1)
+                db.execute("INSERT OR IGNORE INTO thread_reads (thread, seq, at) VALUES (?, ?,"
+                           " strftime('%Y-%m-%dT%H:%M:%fZ','now'))", (tid, reached))
                 row = self._row(db, tid)
             more = bool(rows) and len(rows) == limit and rows[-1]["seq"] < row["last_seq"]
             return {"thread": self._view(db, row), "messages": messages, "more": more}

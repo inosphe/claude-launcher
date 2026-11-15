@@ -34,6 +34,7 @@ T16 the user withdraws an unanswered ask -- cancel or rediscuss -- instead of
 """
 
 import re
+import time
 
 import pytest
 
@@ -872,3 +873,54 @@ def test_t16_the_persons_read_position_moves_only_for_the_panel(st):
     st.post("s1", tid, "third")
     assert st.read(tid)["thread"]["user_read"] == 2, "a new message is not read yet"
     assert st.read(tid, after=2, mark_read=True)["thread"]["user_read"] == 3
+
+
+def test_t17_each_read_keeps_the_position_and_the_moment_it_reached(st):
+    """claunch-ue1q6.3.1: the timeline closes a thread report when the person's
+    reading reaches it, so it needs the moment EACH read reached a position --
+    ``user_read_at`` alone is only the latest. A single first-read time is not
+    enough either: a report written after the first read would be closed at a
+    time before it existed (the rework a reviewer measured)."""
+    tid = st.open(S.USER, "s1", "plan", "first")["thread"]["id"]
+    st.post("s1", tid, "second")
+    marked = st.read(tid, mark_read=True)["thread"]
+    first = marked["user_read_at"]
+    assert marked["user_reads"] == [{"seq": 2, "at": first}], "one row per read position"
+
+    st.post("s1", tid, "third")
+    # the read clock has millisecond resolution: read again far enough apart that
+    # "the first row did not move" can be told from "it was the same moment"
+    time.sleep(0.02)
+    again = st.read(tid, after=2, mark_read=True)["thread"]
+    assert again["user_read"] == 3
+    assert again["user_read_at"] > first, "a later read moves the latest-read time"
+    assert again["user_reads"] == [{"seq": 2, "at": first}, {"seq": 3, "at": again["user_read_at"]}], \
+        "the earlier row keeps its own moment"
+
+    # a look that does not mark adds no row
+    st.post("s1", tid, "fourth")
+    looked = st.read(tid)["thread"]
+    assert looked["user_reads"] == again["user_reads"]
+    assert looked["user_read_at"] == again["user_read_at"]
+
+
+def test_t18_a_database_without_the_read_log_takes_the_only_pair_it_has(tmp_path):
+    """A thread database written before the read log has one read position and
+    one time. The migration seeds a row from them, so the reports already
+    closed in the timeline do not lose the moment they closed."""
+    import sqlite3
+    path = tmp_path / "threads.sqlite3"
+    st = S.ThreadStore(path)
+    tid = st.open(S.USER, "s1", "plan", "first")["thread"]["id"]
+    st.post("s1", tid, "second")
+    st.read(tid, mark_read=True)
+    with sqlite3.connect(str(path)) as raw:
+        raw.execute("DROP TABLE thread_reads")
+        raw.execute("UPDATE threads SET user_read_at = '2026-11-15T10:00:00.000Z'")
+
+    again = S.ThreadStore(path)
+    row = again.read(tid)["thread"]
+    assert row["user_reads"] == [{"seq": 2, "at": "2026-11-15T10:00:00.000Z"}]
+    with sqlite3.connect(str(path)) as raw:
+        tables = {r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert "thread_reads" in tables, "opening the store puts the table back"

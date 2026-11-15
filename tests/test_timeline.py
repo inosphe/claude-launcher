@@ -836,8 +836,8 @@ def test_an_ignored_decision_leaves_the_waiting_walk_only(tmp_path):
 def test_a_thread_the_person_read_closes_its_decision(tmp_path):
     """th-e526d4: the dashboard's thread panel is where the person reads a
     thread, and the timeline follows at once. The collector closes the report
-    at or below the thread's user read position with the moment it was read;
-    a read position short of it leaves the decision waiting."""
+    at or below the thread's user read position with the moment a read first
+    reached it; a read position short of it leaves the decision waiting."""
     from datetime import datetime, timedelta, timezone
 
     from claude_launcher.timeline.collect import Collector
@@ -852,23 +852,76 @@ def test_a_thread_the_person_read_closes_its_decision(tmp_path):
         {"seq": 2, "kind": "message", "author": "agent", "body": "둘째 보고", "at": up, "data": None},
     ]
 
-    def answer(user_read, at=None):
+    def answer(user_read, at=None, reads=None):
         stub.answers["/api/threads/index"] = {"threads": [
             {"id": "th-1", "session": "w1", "title": "T", "status": "open", "updated_at": up}]}
         stub.answers["/api/threads/th-1"] = {
             "thread": {"id": "th-1", "session": "w1", "status": "open", "user_read": user_read,
-                       "user_read_at": at},
+                       "user_read_at": at, "user_reads": reads or []},
             "messages": messages}
         asyncio.run(Collector(stub, led).threads())
 
     answer(0)
     assert led.event("tmsg:th-1:2")["state"] == "open"
     # the person read the first message only: the report on the second still waits
-    answer(1, read_at)
+    answer(1, read_at, [{"seq": 1, "at": read_at}])
     assert led.event("tmsg:th-1:2")["state"] == "open"
-    answer(2, read_at)
+    answer(2, read_at, [{"seq": 2, "at": read_at}])
     row = led.event("tmsg:th-1:2")
     assert (row["state"], row["closer"], row["t_close"]) == ("user", "사용자가 thread를 읽음", read_at)
+    # a later read moves user_read_at; the report keeps the read that covered
+    # it (claunch-ue1q6.3.1)
+    later = (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    answer(3, later, [{"seq": 2, "at": read_at}, {"seq": 3, "at": later}])
+    row = led.event("tmsg:th-1:2")
+    assert row["t_close"] == read_at, f"the close stayed at the read that covered it: {row['t_close']}"
     # a later cycle that no longer carries the read position does not reopen it
     answer(0)
     assert led.event("tmsg:th-1:2")["state"] == "user"
+
+
+def test_a_report_written_after_a_read_closes_at_the_read_that_reached_it(tmp_path):
+    """The rework a reviewer measured on claunch-ue1q6.3.1: with one first-read
+    time, a report written AFTER the first read closed at that earlier time --
+    its ``t_close`` came out before the message existed. The read log closes
+    each report at the first read that reached its own position: read (08:04)
+    -> new report (08:14) -> read again (08:32) leaves the new report closed at
+    08:32 and the older one at 08:04."""
+    from datetime import datetime, timedelta, timezone
+
+    from claude_launcher.timeline.collect import Collector
+
+    now = datetime.now(timezone.utc)
+
+    def stamp(minutes):
+        return (now - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    first_read, report_at, second_read = stamp(28), stamp(18), stamp(3)
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    stub = _StubClient()
+    messages = [
+        {"seq": 1, "kind": "message", "author": "agent", "body": "첫 보고", "at": stamp(31), "data": None},
+    ]
+
+    def pass_at(updated, user_read, reads, extra=None):
+        shown = messages + ([extra] if extra else [])
+        stub.answers["/api/threads/index"] = {"threads": [
+            {"id": "th-1", "session": "w1", "title": "T", "status": "open", "updated_at": updated}]}
+        stub.answers["/api/threads/th-1"] = {
+            "thread": {"id": "th-1", "session": "w1", "status": "open", "user_read": user_read,
+                       "user_read_at": reads[-1]["at"] if reads else None, "user_reads": reads},
+            "messages": shown}
+        asyncio.run(Collector(stub, led).threads())
+
+    # the person reads the thread, then an agent writes a second report
+    pass_at(stamp(31), 1, [{"seq": 1, "at": first_read}])
+    assert led.event("tmsg:th-1:1")["t_close"] == first_read
+    second = {"seq": 2, "kind": "message", "author": "agent", "body": "둘째 보고", "at": report_at,
+              "data": None}
+    pass_at(report_at, 1, [{"seq": 1, "at": first_read}], second)
+    assert led.event("tmsg:th-1:2")["state"] == "open", "the new report is not read yet"
+    # reading again reaches it; it closes at THAT read, after it was written
+    pass_at(second_read, 2, [{"seq": 1, "at": first_read}, {"seq": 2, "at": second_read}], second)
+    row = led.event("tmsg:th-1:2")
+    assert row["t_close"] == second_read, f"closed at the read that reached it: {row['t_close']}"
+    assert row["t_close"] > report_at, "a report cannot close before it was written"

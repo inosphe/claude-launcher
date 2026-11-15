@@ -423,7 +423,25 @@ class Collector:
             # (th-e526d4: user_read).
             closed = (t.get("status") or td.get("status")) == "closed"
             uread = int(td.get("user_read") or t.get("user_read") or 0)
-            uread_at = norm_t(td.get("user_read_at") or t.get("user_read_at"))
+            # the moment a report closed is the first read that COVERED it, not
+            # the latest one: user_read_at follows every re-read, and using it
+            # moved a past report's t_close when the person came back to the
+            # thread. A single first-read time is no better -- a report written
+            # after that read would close before it existed -- so the store
+            # keeps one row per read position (claunch-ue1q6.3.1).
+            reads = sorted(((int(r.get("seq") or 0), norm_t(r.get("at")))
+                            for r in (td.get("user_reads") or []) if norm_t(r.get("at"))),
+                           key=lambda r: r[0])
+            latest_read_at = norm_t(td.get("user_read_at") or t.get("user_read_at"))
+
+            def read_at(seq):
+                """When the person's reading first reached message ``seq``: the
+                earliest logged read at or past it. A database written before
+                the read log has one pair, the latest -- fall back to it."""
+                for pos, at in reads:
+                    if pos >= seq:
+                        return at
+                return latest_read_at
             heads = {}
             pending = None
             for m in msgs:
@@ -462,8 +480,10 @@ class Collector:
                         if state == "open" and m.get("seq") is not None and uread >= int(m["seq"]):
                             # the person read this far in the dashboard's
                             # thread panel: the report has been read, at the
-                            # moment it was read (th-e526d4)
-                            state, t_close, closer = "user", uread_at or up, "사용자가 thread를 읽음"
+                            # moment a read first covered it (th-e526d4,
+                            # claunch-ue1q6.3.1)
+                            state, t_close, closer = ("user", read_at(int(m["seq"])) or up,
+                                                      "사용자가 thread를 읽음")
                         row.update({"kind": "decision", "state": state, "t_close": t_close,
                                     "closer": closer,
                                     "title": f"[{title}] " + first_line(m.get("body"), 100)})
