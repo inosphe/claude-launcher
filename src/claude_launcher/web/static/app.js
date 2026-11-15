@@ -444,6 +444,7 @@ function controlBootFrom(msg) {
   const out = { boot_id: msg.boot_id, via: "control" };
   if (typeof msg.version === "string") out.version = msg.version;
   if (typeof msg.started_at === "string") out.started_at = msg.started_at;
+  if (typeof msg.assets === "string") out.assets = msg.assets;
   return out;
 }
 
@@ -76039,9 +76040,38 @@ if (typeof document !== "undefined" && $("shadow-input")) {
 }
 
 
+/* The dashboard files this page's scripts were loaded from (claunch-ijzb9):
+   the `assets` digest of the first daemon answer this page read. A tab left
+   open across a restart re-reads the new daemon's data through boot() but
+   keeps its old scripts in memory -- that is how fleet-page.js drew a
+   proposal's inputs empty after claunch-85vet shipped. When an answer
+   carries a different digest the page says so, once, on a card that reloads
+   when pressed; it never reloads by itself, since that would drop whatever
+   is being typed. */
+let pageAssets = null;
+let pageAssetsNoticed = false;
+const NOTICE_ASSETS = "daemon-assets";
+
+function checkPageAssets(health) {
+  const now = health && typeof health.assets === "string" ? health.assets : "";
+  if (!now) return false;
+  if (pageAssets === null) { pageAssets = now; return false; }
+  if (now === pageAssets || pageAssetsNoticed) return false;
+  pageAssetsNoticed = true;
+  notify(
+    "dashboard code changed — reload",
+    "the daemon now serves different dashboard files than this page loaded; " +
+      "until you reload, screens are drawn by the old scripts. Press to reload.",
+    { source: "daemon", key: NOTICE_ASSETS, kind: "warn", sticky: true,
+      open: () => location.reload() }
+  );
+  return true;
+}
+
 async function pollOnce() {
   const health = await daemonHealth();
   if (!health) { setDaemonOnline(false); return; }
+  checkPageAssets(health);
   // A successor answers while it is still restoring (claunch-9akgh); this
   // is the tick that turns that into "restoring 12/33" on the rail. Guarded
   // like the rest of this tick: reduced harnesses slice pollOnce alone.

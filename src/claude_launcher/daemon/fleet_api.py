@@ -447,6 +447,33 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         return web.json_response(reply)
 
     # ------------------------------------------------------------ proposals
+    def proposal_ready(doc: dict, launch: dict):
+        """(launch, resolved, error response) for a proposal whose shape
+        already passed (claunch-ijzb9): its choice inputs are checked against
+        the workspace board's candidates -- an epic id given for a spec name
+        is resolved to that name -- and the preset's checks run as the launch
+        would run them. A proposal that would be refused at the start button
+        is refused here, to the agent that made it."""
+        if any(it.get("candidates") for it in fleet.declared_inputs(doc)):
+            b, _where, err = board_of(str(launch.get("workspace") or "").strip())
+            if b is None:
+                return launch, [], fail(400, f"cannot check the choice inputs: {err}",
+                                        launch_error=True, errors=[err])
+            launch, resolved, errs = fleet_preflight.resolve_choices(doc, launch, b)
+            if errs:
+                return launch, resolved, fail(400, "; ".join(errs), launch_error=True,
+                                              errors=errs)
+        else:
+            resolved = []
+        checked = run_preflight(doc, launch)
+        if not checked["ok"]:
+            red = [c for c in checked["checks"] if not c["ok"]]
+            return launch, resolved, fail(
+                400, "preflight failed: " + "; ".join(
+                    f"{c['label']}: {c['detail']}" for c in red),
+                preflight_error=True, preflight=checked["checks"])
+        return launch, resolved, None
+
     def refused(exc: fleet_proposals.ProposalRefused) -> web.Response:
         return fail(exc.status, exc.message, **exc.extra)
 
@@ -468,17 +495,21 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
             return fail(400, "a proposal names a saved preset; save the preset first")
         if not str(body.get("reason") or "").strip():
             return fail(400, "'reason' is required: the person decides on it")
-        _doc, out, bad = expanded(request, {"preset": name, "launch": body.get("launch") or {}})
+        doc, out, bad = expanded(request, {"preset": name, "launch": body.get("launch") or {}})
         if bad:
             return bad
         launch = {k: v for k, v in (body.get("launch") or {}).items() if k != "mesh_exists"}
+        launch, resolved, bad = await asyncio.to_thread(proposal_ready, doc, launch)
+        if bad is not None:
+            return bad
         try:
             row = proposals.submit(session=session, preset=name, launch=launch,
                                    reason=str(body.get("reason") or ""))
         except fleet_proposals.ProposalRefused as exc:
             return refused(exc)
         return web.json_response({"ok": True, "proposal": proposals.get(row["id"]),
-                                  "agents": len(out["agents"]), "name": out["name"]})
+                                  "agents": len(out["agents"]), "name": out["name"],
+                                  "resolved": resolved})
 
     async def list_proposals(request):
         rows = proposals.list()
