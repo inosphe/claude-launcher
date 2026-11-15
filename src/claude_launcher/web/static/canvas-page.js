@@ -21,6 +21,12 @@
                     says.
      sessionsCache  the list the dashboard already polls. No request of its
                     own: `refresh()` is called after each poll.
+     api            the page's request layer, handed over by `create({api})`
+                    (contract 0b's spec convention, as `TermView.create`
+                    takes its accessors). A batch read goes through it, so it
+                    spends the connection budget and a 401 raises the
+                    re-login prompt instead of leaving a blank tile
+                    (claunch-canvas-implement-lntx1.2).
 
    What a tile shows in this stage is its session's STATE, not its program
    (4절: 「내용은 상태 표시」). Attaching terminals is stage 3 and the daemon
@@ -92,6 +98,29 @@ globalThis.CanvasPage = (() => {
   // rebuild that saved as it went would write the half-built canvas over the
   // preset it is rebuilding from.
   let quiet = 0;
+
+  /* ---- app.js's hooks ------------------------------------------------
+
+     A static module does not read app.js's functions off a page-wide
+     global; it receives them through a spec, the way `TermView.create(spec)`
+     takes its accessors (contract 0b). This file is loaded BEFORE app.js, so
+     the spec arrives by a call made from app.js's own load, not at load time.
+
+     `api` is the page's request layer: it spends the connection budget
+     (`budgeted` in app.js) and turns a 401 into the re-login prompt
+     (`relogin()` → `showAuth()`). This page may not build its own `fetch`
+     for a daemon read — a request that skips `api` spends no budget and
+     answers an expired login with a blank tile (claunch-canvas-implement-
+     lntx1.2). With no spec the capture is not read at all; the tiles keep
+     their state words, which is what 3b showed before it could read. */
+  let hooks = { api: null };
+  let warnedNoApi = false;
+
+  function create(spec) {
+    const s = spec || {};
+    hooks = { api: typeof s.api === "function" ? s.api : null };
+    return hooks;
+  }
 
   const doc = () => document;
 
@@ -544,26 +573,33 @@ globalThis.CanvasPage = (() => {
      the terminal needs one of them, so a tile per request is how a canvas
      starves its own socket — the reason `POST /api/batch` exists. A batch
      carries at most `SCREEN_BATCH_MAX` paths; more tiles go out as more
-     batches, never as more connections. */
+     batches, never as more connections.
+
+     The request goes through the injected `api` (`create({api})`), which is
+     what keeps it inside the page's connection budget and behind its 401
+     re-login. `api("/api/batch", …)` is not re-batched: app.js's `batchable`
+     takes out the batch endpoint itself and every non-GET (`batchable` at
+     app.js, `BATCH_MAX` below is the same value the daemon holds). */
   async function readSlice(slice) {
     const paths = slice.map((d) => screenPath(d.name));
     let answers = null;
     try {
-      const resp = await fetch(base() + "api/batch", {
+      const resp = await hooks.api("/api/batch", {
         method: "POST",
-        credentials: "same-origin",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ paths }),
       });
       // The daemon's reply is an envelope: `{errors, statuses, answers}`, and
       // each read sits under its own path inside `answers` (`_with_answers`
       // in daemon/api.py). A flat `{path: value}` map is not this route.
-      if (resp.ok) {
+      if (resp && resp.ok) {
         const body = await resp.json();
         answers = (body && body.answers) || null;
       }
     } catch {
-      answers = null;     // the next due tick tries again; nothing is kept
+      // A 401 that does not re-login reaches here after `showAuth()` has put
+      // the prompt up; the next due tick tries again, and nothing is kept.
+      answers = null;
     }
     slice.forEach((d, i) => {
       const value = answers ? answers[paths[i]] : null;
@@ -589,6 +625,19 @@ globalThis.CanvasPage = (() => {
 
   async function readScreens() {
     if (!active) return;
+    if (!hooks.api) {
+      // app.js has not handed over its request layer, so there is no way to
+      // the daemon that this page is allowed to take: a capture read built
+      // here would be the raw fetch this stage closed. Say it once and leave
+      // the tiles at their state words rather than failing silently.
+      if (!warnedNoApi) {
+        warnedNoApi = true;
+        if (globalThis.console && console.warn) {
+          console.warn("canvas-page: no api() injected — tiles show state only");
+        }
+      }
+      return;
+    }
     const now = Date.now();
     const due = [];
     for (const [name, t] of tiles) {
@@ -831,6 +880,9 @@ globalThis.CanvasPage = (() => {
   }
 
   return {
+    // The one hook app.js calls: the page's request layer (`api`), handed
+    // over through a spec rather than read off a global.
+    create,
     open, stop, covers, openTile, refresh, closeTile, focusTile, switchTo,
     // Readable from outside; written only through the verbs above.
     get project() { return project; },

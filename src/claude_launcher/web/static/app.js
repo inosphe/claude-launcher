@@ -177,6 +177,18 @@ async function budgeted(send) {
   }
 }
 
+/* ---- the modules' request layer ----
+
+   The page modules are separate scripts loaded before this one, so none of
+   them can read `api` itself: `const` in this script is a binding of the
+   shared script scope, not a property of window. Each gets it through its own
+   `create(spec)`, the way `TermView.create(spec)` takes its accessors
+   (contract `claunch-canvas-view-mode-e6w1s` 0b). Handing it over here, once,
+   is what puts those modules' requests inside `budgeted` and behind the 401
+   re-login above; a module that built its own fetch spent neither
+   (canvas-page.js did — claunch-canvas-implement-lntx1.2). */
+if (globalThis.CanvasPage) globalThis.CanvasPage.create({ api });
+
 /* ---- the link log (claunch-xbdy7) ----
 
    "The terminal stopped updating and took no input until a reload" is
