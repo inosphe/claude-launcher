@@ -28,6 +28,10 @@ const path = require("path");
 const STATIC = path.join(__dirname, "../../src/claude_launcher/web/static");
 const read = (f) => fs.readFileSync(path.join(STATIC, f), "utf8").replace(/\r\n/g, "\n");
 const app = read("app.js");
+// The pool the windows' registry, z band, budget and box clamping live in
+// (claunch-canvas-implement-lntx1): the sandbox gets its own copy of it, the
+// same way it gets a copy of app.js, so two builds do not share members.
+const poolSrc = read("float-pool.js").replace(/^globalThis\.FloatPool = /m, "const FloatPool = ");
 const css = read("style.css");
 const html = read("index.html");
 // The toolbar keeps its own order and glyph lists; the panel's toggle left
@@ -155,7 +159,7 @@ Object.assign(exports, {
   sessLayoutFor, setSessLayout, syncSplitPane, toggleSplitPane, splitAfterPress,
   floatPanesAfterPress, showPaneChoice, setPaneMode,
   openSessionWindow, closeSessionWindow, openSplit, closeSplitKind, closeSplit,
-  paneFor, paneKinds, splitPanes, floatWins,
+  paneFor, paneKinds, splitPanes, pool: FloatPool,
   resizeObservers, paintFloatTop,
   floatPanes: () => [...splitPanes.keys()],
   setName: (n) => { currentName = n; },
@@ -208,6 +212,7 @@ function build(o = {}) {
     "exports", "$", "document", "BASE", "localStorage", "MOBILE_MQ", "refitSoon",
     "canFit",
     "refreshQaRail", "refreshThreadsRail", "refreshPlanRail", "calls", "el",
+    poolSrc +
     prelude +
     sliceTo("const SESSLAYOUT_KEY =", "/* Bind the terminal to a session") +
     sliceLine("let splitWasCanvas") +
@@ -604,9 +609,9 @@ function build(o = {}) {
         w.ctx.paneFor("qa").host === host
         && w.nodes["term-wf"].kids.includes(host));
   check("...and the window's own key, which its box and its × are looked up by",
-        host.dataset.kind === "qa" && w.ctx.floatWins.get("qa") === host
-        && !w.ctx.floatWins.has("both"),
-        { kind: host.dataset.kind, keys: [...w.ctx.floatWins.keys()] });
+        host.dataset.kind === "qa" && w.ctx.pool.node("qa") === host
+        && !w.ctx.pool.member("both"),
+        { kind: host.dataset.kind, keys: w.ctx.pool.keys() });
   check("the box the reader had moves with it, so the window does not jump",
         w.ctx.winBox("s15", "qa").w === 420
         && w.ctx.sessLayoutFor("s15").floats.qa.w === 420,
@@ -623,8 +628,8 @@ function build(o = {}) {
   w.ctx.closeSplitKind("threads");
   check("× takes the window off the canvas, leaving no empty host",
         !w.nodes["term-wf"].kids.includes(host)
-        && ![...w.ctx.floatWins.values()].includes(host),
-        [...w.ctx.floatWins.keys()]);
+        && !w.ctx.pool.nodes().includes(host),
+        w.ctx.pool.keys());
 }
 
 /* --- the session window's way out leaves a pane, as the others do ------- */
@@ -910,7 +915,7 @@ check("...writing nothing but that flag",
       /setSessLayout\(name, \{ detailFloat: !!on \}\);/.test(app));
 check("the panel moves into the window instead of being mounted twice",
       /function openDetailWindow\(name\) \{[\s\S]{0,700}body\.appendChild\(view\)/.test(app)
-      && /function closeDetailWindow\(\) \{[\s\S]{0,300}floatWins\.delete\(DETAIL_WIN\)/.test(app));
+      && /function closeDetailWindow\(\) \{[\s\S]{0,300}FloatPool\.forget\(DETAIL_WIN\)/.test(app));
 check("the window keeps a box of its own, read and written the way the panes' are",
       /key === DETAIL_WIN[\s\S]{0,120}lay\.detailRect/.test(app)
       && /if \(key === DETAIL_WIN\) \{[\s\S]{0,160}detailRect: \{ w: box\.w/.test(app));
@@ -930,32 +935,50 @@ check("the session's window is not one of the frames the control rides on",
 const channelSrc = fs.readFileSync(
   path.join(__dirname, "../../src/claude_launcher/daemon/channel.py"), "utf8");
 const maxChannels = Number((channelSrc.match(/^MAX_CHANNELS = (\d+)$/m) || [])[1]);
-const budgetMax = Number((app.match(/^const RENDER_BUDGET_MAX = (\d+);$/m) || [])[1]);
-const budgetDefault = Number((app.match(/^const RENDER_BUDGET_DEFAULT = (\d+);$/m) || [])[1]);
+const budgetMax = Number((poolSrc.match(/^\s*const BUDGET_MAX = (\d+);$/m) || [])[1]);
+const budgetDefault = Number((poolSrc.match(/^\s*const BUDGET_DEFAULT = (\d+);$/m) || [])[1]);
 check("the budget's ceiling stays under the socket's channel limit",
       Number.isFinite(maxChannels) && Number.isFinite(budgetMax) && budgetMax <= maxChannels,
       { maxChannels, budgetMax });
 check("...five by default, and the reader can move it",
       budgetDefault === 5 && /id="term-budget-out"/.test(html) && /id="term-budget-in"/.test(html)
       && /setSessLayout\(name, \{ budget: clampBudget\(n\) \}\)/.test(app));
+// The machinery the canvas view mode shares (claunch-canvas-implement-lntx1)
+// lives in float-pool.js: the page reads its numbers from there instead of
+// keeping a second copy, and both surfaces clamp boxes through it. A retyped
+// literal in app.js would drift from the pool with every check still green.
+check("the window's numbers are read from the pool, not kept twice",
+      /^const FLOAT_EDGE = FloatPool\.EDGE;/m.test(app)
+      && /^const FLOAT_MIN_W = FloatPool\.MIN_W;/m.test(app)
+      && /^const FLOAT_Z_MIN = FloatPool\.Z_MIN;/m.test(app)
+      && /^const RENDER_BUDGET_DEFAULT = FloatPool\.BUDGET_DEFAULT;/m.test(app)
+      && /^const WIN_SUSPENDED = FloatPool\.SUSPENDED_CLASS;/m.test(app)
+      && !/^const FLOAT_EDGE = \d+;/m.test(app)
+      && !/^const RENDER_BUDGET_DEFAULT = \d+;/m.test(app));
+check("...and every window's box is clamped by the pool, which both surfaces share",
+      /return FloatPool\.clampBox\(/.test(app)
+      && /function clampBox\(saved, def_, main, top\)/.test(poolSrc));
+check("the pool loads before the page that uses it",
+      /<script src="static\/float-pool\.js"><\/script>\s*<script src="static\/app\.js"><\/script>/.test(html));
 check("...counting windows, not channels",
       /function openFloatWinKeys\(\)/.test(app)
       && /function sessionNotDrawing\(name\)/.test(app)
-      && /const budget = sleeping \? 0 : renderBudgetFor\(name\);/.test(app));
+      && /const budget = sleeping \? 0 : clampBudget\(opts\.budget\);/.test(poolSrc));
 check("a suspended window keeps its frame and says so",
-      /classList\.add\(WIN_SUSPENDED\)/.test(app)
+      /classList\.add\(SUSPENDED_CLASS\)/.test(poolSrc)
       && /function paintWinPause\(node, on\)/.test(app)
       && /\.float-win \.win-pause \{/.test(css)
       && /\.float-win\.win-suspended \{/.test(css));
 check("...and the session's window gives up its stream, not its screen",
-      /if \(key === SESSION_WIN\) \{\s*if \(typeof closeLink === "function" && ws\) closeLink\(\);/.test(app)
-      && /if \(currentName && !ws && typeof openSocket === "function"\) openSocket\(currentName\);/.test(app));
+      /function sessionWinMember\(\) \{[\s\S]{0,400}closeLink\(\)/.test(app)
+      && /function sessionWinMember\(\) \{[\s\S]{0,600}openSocket\(currentName\)/.test(app)
+      && /if \(typeof m\.suspend === "function"\) m\.suspend\(\);/.test(poolSrc)
+      && /if \(typeof m\.resume === "function"\) m\.resume\(\);/.test(poolSrc));
 check("...a press or a focus is what resumes it",
-      /if \(suspendedWins\.has\(key\)\) resumeFloatWin\(key\);/.test(app)
+      /if \(suspended\.has\(key\)\) resume\(key\);/.test(poolSrc)
       && /badge\.addEventListener|fresh\.addEventListener\("click"/.test(app));
 check("...and nothing promotes one on its own",
-      /A suspended window is never resumed here/.test(app.replace(/\s+/g, " "))
-      || /never resumed here/.test(app));
+      /never resumed here/.test(poolSrc.replace(/\s+/g, " ")));
 // A session's state arrives on the poll: hold, pause and wake are answered
 // here and nowhere else, so the budget has to be re-read where the cache is
 // replaced. Every other trigger is a window or a press, which never fires for

@@ -26898,11 +26898,13 @@ const SPLIT_DEFAULT = 0.6;   // the terminal's share of the column
 const SPLIT_MIN = 0.2;       // past either end the loser is too short to read
 const SPLIT_MAX = 0.8;
 /* Floating windows' boxes: small enough to stay a card over the terminal,
-   never so small that their content has nothing to show. */
-const FLOAT_MIN_W = 260;
-const FLOAT_MIN_H = 160;
-const FLOAT_EDGE = 12;       // a window never touches #main's edge
-const FLOAT_STEP = 28;       // each further window opens offset from the last
+   never so small that their content has nothing to show. The numbers live in
+   float-pool.js, which the canvas view mode shares; these names are what this
+   file reads them by (claunch-canvas-implement-lntx1). */
+const FLOAT_MIN_W = FloatPool.MIN_W;
+const FLOAT_MIN_H = FloatPool.MIN_H;
+const FLOAT_EDGE = FloatPool.EDGE;   // a window never touches #main's edge
+const FLOAT_STEP = FloatPool.STEP;   // each further window opens offset from the last
 /* The window that holds the session itself while floating (claunch-arhf5).
    A pane window is keyed by its kind; this one is not a pane and never
    appears in SPLIT_PANES. */
@@ -31001,10 +31003,9 @@ function setPaneMode(name, from, to) {
     // A floating window's host is looked up by its kind — the head drag and
     // the × both read it (writeWinBox, dropFloatWin). A stale key writes the
     // box under the old kind and leaves the host behind when the window
-    // closes, so the map and the host's own key move with the record.
-    if (rec.win && rec.host && rec.host.dataset && floatWins.get(from) === rec.host) {
-      floatWins.delete(from);
-      floatWins.set(to, rec.host);
+    // closes, so the registry and the host's own key move with the record.
+    if (rec.win && rec.host && rec.host.dataset && FloatPool.node(from) === rec.host) {
+      FloatPool.rename(from, to);
       rec.host.dataset.kind = to;
     }
   }
@@ -31292,7 +31293,6 @@ $("term-split").addEventListener("pointercancel", endSplitDrag);
    the one in front. The session's window is the panel the others were cut
    from, so a fresh pane opens above it and the two below stay reachable
    from their heads. */
-let floatZ = 10;               // last z handed out; higher is nearer the reader
 /* The band the windows' ranks live in. It ends below the notice strip's
    (style.css: #notices 30, #notice-head 31): a run's question is the last
    thing a reader should lose behind a window, and the reader's own report of
@@ -31301,10 +31301,10 @@ let floatZ = 10;               // last z handed out; higher is nearer the reader
    rose once per press, so after enough presses every card was behind the
    floating session panel. The band is walked by interaction and renumbered
    in the windows' current order when it reaches the top, instead of being
-   walked past (claunch-lseul.2). */
-const FLOAT_Z_MIN = 10;        // where a fresh canvas starts its band
-const FLOAT_Z_MAX = 26;        // renumber before a press would reach this
-const floatWins = new Map();   // window key ("session" | "detail" | pane kind) -> its host
+   walked past (claunch-lseul.2). The counter itself now lives in
+   float-pool.js, which owns the band and the registry for every surface. */
+const FLOAT_Z_MIN = FloatPool.Z_MIN;   // where a fresh canvas starts its band
+const FLOAT_Z_MAX = FloatPool.Z_MAX;   // renumber before a press would reach this
 
 /* Whether a window may be moved here at all: the panes' floating mode, or the
    details panel's own one (claunch-arhf5.2). Either way the reader is looking
@@ -31377,36 +31377,16 @@ function raiseFloatWin(host) {
   // A press is what brings a window to the front and, when it was suspended,
   // what puts it back to work: the budget is spent by the reader's attention,
   // so touching a window is the one thing that moves it (claunch-arhf5.3).
-  if (key) {
-    touchFloatWin(key);
-    if (suspendedWins.has(key)) resumeFloatWin(key);
-  }
-  if (floatZ >= FLOAT_Z_MAX) renumberFloatWins();
-  host.style.zIndex = String(++floatZ);
+  FloatPool.raise(key, host);
   if (key) syncRenderBudget();
 }
 
-/* Every window on the canvas, whatever map it lives in: the panes are made as
-   their kinds open (#term-wf), the session's and the details' are markup. */
-function floatWinNodes() {
-  const out = [];
-  if (floatWins && typeof floatWins.forEach === "function") {
-    floatWins.forEach((node) => { if (node) out.push(node); });
-  }
-  for (const id of ["term-session", "detail-win"]) {
-    const node = $(id);
-    if (node && out.indexOf(node) < 0) out.push(node);
-  }
-  return out;
-}
-
-/* Puts the windows back on the band in the order the reader last left them:
-   the rank each one paints at now decides where it lands, so a window that
-   was in front stays in front — only the numbers change, never the order.
-   The band is walked from FLOAT_Z_MIN, so the next press has room again. */
-function renumberFloatWins() {
-  const nodes = floatWinNodes();
-  const rank = (node) => {
+/* Where a window's rank comes from is the page's to say — the z a node paints
+   at now, which only the browser knows — so it is handed to the pool once
+   here. The pool walks the band and hands the numbers back (FloatPool.raise,
+   FloatPool.renumber). */
+FloatPool.configure({
+  rankOf(node) {
     let z = 0;
     try {
       if (typeof getComputedStyle === "function") {
@@ -31415,24 +31395,44 @@ function renumberFloatWins() {
       }
     } catch (e) { z = 0; }
     return z;
+  },
+});
+
+/* What a pane window's member does when the pool stops and starts it: its
+   poll is this file's for the kinds it polls itself (a pane that polls inside
+   its own module keeps polling — that is its module's timer — and only loses
+   the slot). The badge is the page's to paint, so it comes as a hook too. */
+function paneWinMember(kind) {
+  return {
+    // The session a window belongs to, read when someone asks: a pane window
+    // outlives a switch of the page's session only until the next reconcile.
+    session: () => currentName,
+    channelUse: false,
+    paint(on) {
+      const node = FloatPool.node(kind);
+      if (node) paintWinPause(node, on);
+    },
+    suspend() { stopPanePoll(kind); },
+    resume() {
+      const rec = paneFor(kind);
+      if (!rec) return;
+      rec.paused = false;
+      if (typeof refreshSplit === "function") refreshSplit(kind);
+      startPanePoll(rec);
+    },
   };
-  nodes.sort((a, b) => rank(a) - rank(b));
-  nodes.forEach((node, i) => {
-    if (node.style) node.style.zIndex = String(FLOAT_Z_MIN + i);
-  });
-  floatZ = FLOAT_Z_MIN + nodes.length;
 }
 
 /* The pane windows are made as their kinds open, and live in #term-wf (the
    canvas layer while floating). The session window is #term-session, written
    in the markup, because the terminal has to move into it. */
 function ensureFloatWin(kind) {
-  let host = floatWins.get(kind);
-  if (host) { touchFloatWin(kind); return host; }
-  host = el("div", "float-win");
+  const member = FloatPool.member(kind);
+  if (member && member.node) { touchFloatWin(kind); return member.node; }
+  const host = el("div", "float-win");
   host.dataset.kind = kind;
   $("term-wf").appendChild(host);
-  floatWins.set(kind, host);
+  FloatPool.register(kind, Object.assign({node: host}, paneWinMember(kind)));
   paintWinBox(host, winBox(currentName, kind));
   raiseFloatWin(host);
   touchFloatWin(kind);
@@ -31441,10 +31441,9 @@ function ensureFloatWin(kind) {
 }
 
 function dropFloatWin(kind) {
-  const host = floatWins.get(kind);
-  suspendedWins.delete(kind);
+  const host = FloatPool.node(kind);
+  FloatPool.unregister(kind);
   if (!host) { syncRenderBudget(); return; }
-  floatWins.delete(kind);
   if (host.parentNode && typeof host.parentNode.removeChild === "function") {
     host.parentNode.removeChild(host);
   }
@@ -31507,33 +31506,19 @@ function dockFromFloat(kind) {
    A session that is held, paused or waiting to come back is not drawing
    anything, so its windows cost no slot: they are suspended and the budget
    is left to the sessions that are actually on screen. */
-const RENDER_BUDGET_DEFAULT = 5;
-const RENDER_BUDGET_MIN = 1;
+const RENDER_BUDGET_DEFAULT = FloatPool.BUDGET_DEFAULT;
+const RENDER_BUDGET_MIN = FloatPool.BUDGET_MIN;
 /* A budget is a window count, not a channel one, but a page cannot carry
    more live terminal streams than one socket allows: above this the
    seventeenth attach falls back to a socket of its own (claunch-gh4f). The
    guard keeps a hand-edited layout or a widened control from writing down a
-   number the transport cannot keep. */
-const RENDER_BUDGET_MAX = 16;
-const WIN_SUSPENDED = "win-suspended";
-const WIN_PAUSE_TEXT = "paused — press to resume";
+   number the transport cannot keep. The number, the LRU order and the
+   suspended sets live in float-pool.js; this file says what a window is. */
+const RENDER_BUDGET_MAX = FloatPool.BUDGET_MAX;
+const WIN_SUSPENDED = FloatPool.SUSPENDED_CLASS;
+const WIN_PAUSE_TEXT = FloatPool.PAUSE_TEXT;
 
-/* Window keys, most recently used first. Only keys that are open are kept;
-   syncRenderBudget prunes the rest. */
-const winOrder = [];
-/* The keys that are suspended right now. A window is live when it is open
-   and not in here — there is no third state, so a bug cannot leave one that
-   is neither counted nor marked. */
-const suspendedWins = new Set();
-/* The subset that a sleeping session took down: they are resumed by the
-   session drawing again, not by a press (applyRenderBudget). */
-const sleepSuspended = new Set();
-
-function clampBudget(n) {
-  const v = Number(n);
-  if (!Number.isFinite(v)) return RENDER_BUDGET_DEFAULT;
-  return Math.min(RENDER_BUDGET_MAX, Math.max(RENDER_BUDGET_MIN, Math.round(v)));
-}
+function clampBudget(n) { return FloatPool.clampBudget(n); }
 
 function renderBudgetFor(name) {
   const lay = name ? sessLayoutFor(name) : null;
@@ -31555,36 +31540,15 @@ function sessionNotDrawing(name) {
 function floatWinKeyOf(node) {
   if (!node) return null;
   if (node.id === "term-session") return SESSION_WIN;
+  if (node.id === "detail-win") return DETAIL_WIN;
   if (node.dataset && node.dataset.kind) return node.dataset.kind;
   return null;
 }
 
-function winNodeByKey(key) {
-  if (!key) return null;
-  if (key === SESSION_WIN) return $("term-session");
-  const host = floatWins.get(key);
-  if (host) return host;
-  return $("detail-win") && $("detail-win").dataset && $("detail-win").dataset.kind === key
-    ? $("detail-win") : null;
-}
-
 /* The windows the budget counts: up on the canvas, not hidden. */
-function openFloatWinKeys() {
-  const out = [];
-  for (const node of floatWinNodes()) {
-    if (!node || (node.classList && node.classList.contains("hidden"))) continue;
-    const key = floatWinKeyOf(node);
-    if (key && out.indexOf(key) < 0) out.push(key);
-  }
-  return out;
-}
+function openFloatWinKeys() { return FloatPool.openKeys(); }
 
-function touchFloatWin(key) {
-  if (!key) return;
-  const at = winOrder.indexOf(key);
-  if (at > 0) winOrder.splice(at, 1);
-  if (at !== 0) winOrder.unshift(key);
-}
+function touchFloatWin(key) { FloatPool.touch(key); }
 
 /* The badge a suspended window shows. One node per window, made on demand and
    kept with it, so a window resumed and suspended again does not stack them.
@@ -31617,106 +31581,82 @@ function paintWinPause(node, on) {
 }
 
 function winSuspended(key) {
-  return suspendedWins.has(key);
+  return FloatPool.isSuspended(key);
 }
 
-/* Stop what keeps the window drawing. The session's window is the one with a
-   stream of its own: closing the link leaves the terminal — and so the last
-   frame — exactly where it was, and the daemon repaints on the next socket
-   (openSocket). A pane window's poll is this file's for the kinds it polls
-   itself; a pane that polls inside its own module keeps polling (that is its
-   module's timer, not this one's) and only loses the slot.
-   The details window polls nothing of its own — it is the rail, redrawn by
-   the session poll — so it is marked and nothing else. */
-function suspendFloatWin(key) {
-  const node = winNodeByKey(key);
-  if (!node || suspendedWins.has(key)) return false;
-  suspendedWins.add(key);
-  node.classList.add(WIN_SUSPENDED);
-  node.setAttribute("aria-busy", "false");
-  paintWinPause(node, true);
-  if (key === SESSION_WIN) {
-    if (typeof closeLink === "function" && ws) closeLink();
-  } else {
-    stopPanePoll(key);
-  }
-  return true;
+/* What each kind of window does when the pool stops and starts it. The
+   session's window is the one with a stream of its own: closing the link
+   leaves the terminal — and so the last frame — exactly where it was, and the
+   daemon repaints on the next socket (openSocket). A pane window's poll is
+   this file's for the kinds it polls itself; a pane that polls inside its own
+   module keeps polling (that is its module's timer, not this one's) and only
+   loses the slot. The details window polls nothing of its own — it is the
+   rail, redrawn by the session poll — so it is marked and nothing else.
+   The pool does the marking, the class, the badge and the order; these hooks
+   are the page's half. */
+function sessionWinMember() {
+  return {
+    session: () => currentName,
+    channelUse: true,
+    paint(on) {
+      const node = FloatPool.node(SESSION_WIN);
+      if (node) paintWinPause(node, on);
+    },
+    suspend() { if (typeof closeLink === "function" && ws) closeLink(); },
+    resume() {
+      if (currentName && !ws && typeof openSocket === "function") openSocket(currentName);
+      if (typeof refitSoon === "function") refitSoon(60);
+    },
+  };
 }
 
-function resumeFloatWin(key) {
-  const node = winNodeByKey(key);
-  if (!node || !suspendedWins.has(key)) return false;
-  suspendedWins.delete(key);
-  sleepSuspended.delete(key);
-  node.classList.remove(WIN_SUSPENDED);
-  node.removeAttribute("aria-busy");
-  paintWinPause(node, false);
-  touchFloatWin(key);
-  if (key === SESSION_WIN) {
-    if (currentName && !ws && typeof openSocket === "function") openSocket(currentName);
-    if (typeof refitSoon === "function") refitSoon(60);
-  } else {
-    const rec = paneFor(key);
-    if (rec) {
-      rec.paused = false;
-      if (typeof refreshSplit === "function") refreshSplit(key);
-      startPanePoll(rec);
-    }
-  }
-  // The window is drawing again, so the budget has one more claimant than it
-  // had a moment ago: someone else gives up the slot (syncRenderBudget takes
-  // the window touched longest ago, and the one just resumed is the newest).
-  syncRenderBudget();
-  return true;
+function detailWinMember() {
+  return {
+    channelUse: false,
+    paint(on) {
+      const node = FloatPool.node(DETAIL_WIN);
+      if (node) paintWinPause(node, on);
+    },
+    suspend() {},
+    resume() {},
+  };
 }
+
+/* The two markup windows are registered once, for the whole page: opening and
+   closing them is a `hidden` class, and the pool's registry is what the budget
+   and the z band walk. A pane window is registered as its kind opens
+   (ensureFloatWin). */
+for (const [key, id, member] of [
+  [SESSION_WIN, "term-session", sessionWinMember],
+  [DETAIL_WIN, "detail-win", detailWinMember],
+]) {
+  const node = $(id);
+  if (node) FloatPool.register(key, Object.assign({node}, member()));
+}
+
+function suspendFloatWin(key) { return FloatPool.suspend(key); }
+
+function resumeFloatWin(key) { return FloatPool.resume(key); }
 
 /* Put the whole canvas in line with the budget: prune the order, then
    suspend what must give up its slot and leave the rest alone. A window the
    reader suspended by ignoring it is never resumed here — a press is the only
    thing that brings one back. The exception is the windows a sleeping session
    took down with it: those were suspended because the session was not
-   drawing, so they come back when it is (closing the reason closes them). */
-let budgetSyncing = false;
-
+   drawing, so they come back when it is (closing the reason closes them).
+   The pool holds the order, the sets and the LRU rule; this file says which
+   surface is on screen, which session it shows and whether that session is
+   drawing. */
 function syncRenderBudget() {
-  if (budgetSyncing) return;
-  budgetSyncing = true;
-  try { applyRenderBudget(); } finally { budgetSyncing = false; }
-}
-
-function applyRenderBudget() {
-  const keys = floatCanvasOn() ? openFloatWinKeys() : [];
-  const open = new Set(keys);
-  for (const key of [...suspendedWins]) if (!open.has(key)) suspendedWins.delete(key);
-  for (const key of [...sleepSuspended]) if (!open.has(key)) sleepSuspended.delete(key);
-  for (let i = winOrder.length - 1; i >= 0; i--) if (!open.has(winOrder[i])) winOrder.splice(i, 1);
-  for (const key of keys) if (winOrder.indexOf(key) < 0) winOrder.push(key);
-
-  if (!floatCanvasOn()) return;
+  FloatPool.setActive(floatCanvasOn());
   const name = currentName;
-  const sleeping = sessionNotDrawing(name);
-  if (!sleeping) {
-    for (const key of [...sleepSuspended]) {
-      sleepSuspended.delete(key);
-      resumeFloatWin(key);
-    }
-  }
-  const budget = sleeping ? 0 : renderBudgetFor(name);
-  // An open window with no slot that is not yet suspended is either a window
-  // that just opened or one whose session just went to sleep: it draws while
-  // there is room and gives up when there is not. What gives up its slot is
-  // the window the reader touched longest ago — never the one they just
-  // pressed, which is at the front of the order.
-  let live = keys.filter((k) => !suspendedWins.has(k)).length;
-  for (const key of [...winOrder].reverse()) {
-    if (live <= budget) break;
-    if (suspendedWins.has(key)) continue;
-    if (suspendFloatWin(key)) {
-      live -= 1;
-      if (sleeping) sleepSuspended.add(key);
-    }
-  }
-  paintBudgetReadout();
+  FloatPool.sync({
+    budget: renderBudgetFor(name),
+    sleeping: sessionNotDrawing(name),
+  });
+  // The pill is the canvas's own readout: with no canvas on screen there is
+  // nothing to say, and the numbers hold still between polls.
+  if (floatCanvasOn()) paintBudgetReadout();
 }
 
 /* The session window's budget pill: live count over the budget, and the two
@@ -31728,7 +31668,7 @@ function paintBudgetReadout() {
   const name = currentName;
   const budget = renderBudgetFor(name);
   const keys = floatCanvasOn() ? openFloatWinKeys() : [];
-  const live = keys.filter((k) => !suspendedWins.has(k)).length;
+  const live = keys.filter((k) => !FloatPool.isSuspended(k)).length;
   // The session poll runs this too now, so write only what changed: the
   // numbers hold still between polls and rewriting them each time would
   // rebuild a node the reader may be looking at.
@@ -31800,7 +31740,6 @@ function openSessionWindow(name) {
   if (win.classList.contains("hidden")) {
     if (body && term && term.parentNode !== body) body.appendChild(term);
     win.classList.remove("hidden");
-    floatWins.set(SESSION_WIN, win);
     touchFloatWin(SESSION_WIN);
     raiseFloatWin(win);
     // The session's window came back: it is the one the reader is working in,
@@ -31833,8 +31772,7 @@ function closeSessionWindow() {
     else main.appendChild(term);
   }
   win.classList.add("hidden");
-  floatWins.delete(SESSION_WIN);
-  suspendedWins.delete(SESSION_WIN);
+  FloatPool.forget(SESSION_WIN);
   paintWinPause(win, false);
   win.classList.remove(WIN_SUSPENDED);
   moveTermZoomBack();
@@ -31856,7 +31794,6 @@ function openDetailWindow(name) {
   if (win.classList.contains("hidden")) {
     if (view.parentNode !== body) body.appendChild(view);
     win.classList.remove("hidden");
-    floatWins.set(DETAIL_WIN, win);
     raiseFloatWin(win);
     // The box it opened in is written once, for the same reason the session's
     // is (openSessionWindow): the next reconcile would measure the panel
@@ -31876,8 +31813,7 @@ function closeDetailWindow() {
   const win = $("detail-win");
   if (!win || win.classList.contains("hidden")) return;
   win.classList.add("hidden");
-  floatWins.delete(DETAIL_WIN);
-  suspendedWins.delete(DETAIL_WIN);
+  FloatPool.forget(DETAIL_WIN);
   paintWinPause(win, false);
   win.classList.remove(WIN_SUSPENDED);
   const view = $("sess-view");
@@ -31897,7 +31833,6 @@ function winBox(name, key) {
   // The canvas top: no window may stand above it, or it would cover the
   // session's head — the buttons that open and close these windows.
   const top = floatCanvasTop(main);
-  const maxW = Math.max(FLOAT_MIN_W, Math.round(main.width - FLOAT_EDGE * 2));
   const maxH = Math.max(FLOAT_MIN_H, Math.round(main.height - top - FLOAT_EDGE));
   const floor = floatFloor(main);
   let defW, defH, defRight, defBottom;
@@ -31946,23 +31881,10 @@ function winBox(name, key) {
     defRight = FLOAT_EDGE + step;
     defBottom = floor + step;
   }
-  const w = clampFloat(saved.w != null ? saved.w : defW, FLOAT_MIN_W, maxW);
-  let h = clampFloat(saved.h != null ? saved.h : defH, FLOAT_MIN_H, maxH);
-  const right = clampFloat(saved.right != null ? saved.right : defRight,
-                           0, Math.max(0, Math.round(main.width - w - FLOAT_EDGE)));
-  // The offsets are measured from the bottom edge, so a box parked near the
-  // canvas top has a large `bottom`: on a shorter viewport that number alone
-  // would push the window up over the head. The canvas is what bounds it —
-  // `bottom` leaves room for the window's own height, and at least the
-  // minimum height below the canvas top.
-  const bottom = clampFloat(saved.bottom != null ? saved.bottom : defBottom,
-    0, Math.max(0, Math.min(Math.round(main.height - h - FLOAT_EDGE),
-                            Math.round(main.height - top - FLOAT_MIN_H))));
-  // Cut to the canvas: the box grows from its bottom edge, so its top is
-  // what crosses the session head first.
-  const room = Math.round(main.height - bottom - top);
-  if (h > room) h = Math.max(1, room);
-  return { w, h, right, bottom, main, top };
+  // The clamping every window's box goes through is the pool's, so a second
+  // surface laying windows out obeys the same rules; this file only says what
+  // the default box is and where the canvas starts.
+  return FloatPool.clampBox(saved, {w: defW, h: defH, right: defRight, bottom: defBottom}, main, top);
 }
 
 function paintWinBox(host, box) {
@@ -31981,7 +31903,7 @@ function paintWinBox(host, box) {
 function clampFloatWins() {
   if (!floatCanvasOn()) return;
   paintFloatTop();
-  for (const [key, host] of floatWins) {
+  for (const [key, host] of FloatPool.entries()) {
     paintWinBox(host, winBox(floatWinOwner(host), key));
   }
 }
@@ -31993,7 +31915,7 @@ function clampFloatWins() {
 if (typeof ResizeObserver === "function" && $("term-header")) {
   new ResizeObserver(() => {
     if (!floatCanvasOn() || !paintFloatTop()) return;
-    for (const [key, host] of floatWins) paintWinBox(host, winBox(floatWinOwner(host), key));
+    for (const [key, host] of FloatPool.entries()) paintWinBox(host, winBox(floatWinOwner(host), key));
   }).observe($("term-header"));
 }
 
