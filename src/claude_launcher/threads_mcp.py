@@ -24,7 +24,11 @@ system message and typed to its owner as one line.
 
 Message ids and replies (claunch-vkkmp). Every message carries a short id
 (``m-xxxxxxxx``): ``thread_read`` reports it as ``id``, and the block typed
-into a session shows it. ``thread_reply(reply_to=...)`` answers one message;
+into a session shows it. That id is the only name these tools give a message
+(claunch-ioter): ``seq``, the store's own cursor, is not in their responses,
+and ``thread_read(after=<id>)`` pages from a message by that id. Name a
+message to the person by its id -- the number is not on their screen.
+``thread_reply(reply_to=...)`` answers one message;
 a reply that names no session is delivered to that message's author (the
 guest who asked, rather than the thread's owner), and an explicit mention
 still wins over that default.
@@ -104,11 +108,15 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "closed": {"type": "boolean", "description": "include closed threads (default false)"}}}},
     {"name": "thread_read",
-     "description": "One thread's conversation, oldest first. Marks it read. Pass after=<seq> to get only "
-                    "what came after a message you already have. A user message may carry images: each "
-                    "entry of its 'images' has the file's 'path' on this machine -- open it to see the picture.",
+     "description": "One thread's conversation, oldest first. Marks it read. Pass after=<message id> to get "
+                    "only what came after a message you already have. A user message may carry images: each "
+                    "entry of its 'images' has the file's 'path' on this machine -- open it to see the picture. "
+                    "Name a message by its 'id' ('m-xxxxxxxx'): that is the only id a message has here, and the "
+                    "only one the person reading the thread ever sees.",
      "inputSchema": {"type": "object", "properties": {
-         **_TID, "after": {"type": "integer", "description": "only messages with a larger seq"},
+         **_TID, "after": {"type": ["string", "integer"],
+                           "description": "only messages after this one: the id of a message you already have "
+                                          "(m-xxxxxxxx), or its integer seq cursor"},
          "limit": {"type": "integer", "description": "at most this many messages (default 500)"}},
          "required": ["thread_id"]}},
     {"name": "thread_reply",
@@ -222,6 +230,24 @@ def _tid(args: dict) -> str:
     return urllib.parse.quote(tid, safe="")
 
 
+def _masked(obj):
+    """``obj`` with every message entry's ``seq`` dropped (claunch-ioter).
+
+    A message has two names: ``id`` (``m-xxxxxxxx``), which is what the
+    pane, the typed block and ``reply_to`` all use, and ``seq``, the store's
+    cursor. Only the id goes out of these tools: a reader handed both names
+    quotes the number, and the person it is quoted to has never seen one.
+    ``seq`` stays in the daemon's own responses -- the pane answers a gate
+    through ``/asks/{seq}/answer``, so the browser still needs it.
+    """
+    if isinstance(obj, dict):
+        msg = isinstance(obj.get("id"), str) and obj["id"].startswith("m-") and "thread" in obj
+        return {k: _masked(v) for k, v in obj.items() if not (msg and k == "seq")}
+    if isinstance(obj, list):
+        return [_masked(v) for v in obj]
+    return obj
+
+
 def _image_type(head: bytes) -> str:
     for magic, kind in _MAGIC:
         if head.startswith(magic):
@@ -270,13 +296,15 @@ def call_tool(name: str, args: dict) -> dict:
     c = _client()
     if name == "thread_list":
         q = {"session": me, "closed": "1" if args.get("closed") else "0"}
-        return c.get("/api/threads?" + urllib.parse.urlencode(q))
+        return _masked(c.get("/api/threads?" + urllib.parse.urlencode(q)))
     if name == "thread_read":
         q = {"reader": me}
-        for k in ("after", "limit"):
-            if args.get(k) is not None:
-                q[k] = int(args[k])
-        return c.get(f"/api/threads/{_tid(args)}?" + urllib.parse.urlencode(q))
+        if args.get("after") is not None:
+            after = args["after"]
+            q["after"] = after if isinstance(after, str) else int(after)
+        if args.get("limit") is not None:
+            q["limit"] = int(args["limit"])
+        return _masked(c.get(f"/api/threads/{_tid(args)}?" + urllib.parse.urlencode(q)))
     if name == "thread_reply":
         tid = _tid(args)
         images = _read_images(args.get("images"))
@@ -287,7 +315,7 @@ def call_tool(name: str, args: dict) -> dict:
             body["reply_to"] = str(args["reply_to"]).strip()
         if images:
             body["images"] = _stage_images(c, images)
-        return c.post(f"/api/threads/{tid}/messages", body)
+        return _masked(c.post(f"/api/threads/{tid}/messages", body))
     if name == "thread_ask":
         tid = _tid(args)
         gate = str(args.get("gate") or "").strip()
@@ -301,11 +329,11 @@ def call_tool(name: str, args: dict) -> dict:
             scope = str(args.get("scope") or "").strip()
             if scope:
                 body["scope"] = scope
-            return c.post(f"/api/threads/{tid}/asks", body)
+            return _masked(c.post(f"/api/threads/{tid}/asks", body))
         body = {"session": me, "text": args.get("text") or "", "type": args.get("type") or "approve"}
         if args.get("choices"):
             body["choices"] = args["choices"]
-        return c.post(f"/api/threads/{tid}/asks", body)
+        return _masked(c.post(f"/api/threads/{tid}/asks", body))
     if name == "thread_open":
         images = _read_images(args.get("images"))
         body = {"session": me, "title": args.get("title") or ""}
@@ -314,7 +342,7 @@ def call_tool(name: str, args: dict) -> dict:
                 body[k] = args[k]
         if images:
             body["images"] = _stage_images(c, images)
-        return c.post("/api/threads", body)
+        return _masked(c.post("/api/threads", body))
     if name == "thread_invite":
         guest = str(args.get("session") or "").strip()
         if not guest:

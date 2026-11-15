@@ -4,6 +4,8 @@ session when the user writes."""
 
 import asyncio
 import json
+import re
+from pathlib import Path
 from types import SimpleNamespace
 
 from aiohttp import web
@@ -132,6 +134,36 @@ def test_user_opens_and_writes_and_the_session_is_told(tmp_path):
         await req("POST", f"/api/threads/{tid}/title", {"title": "Log format v2"})
         assert (await req("GET", "/api/threads?session=s1&closed=0"))["threads"][0]["title"] == "Log format v2"
     run(tmp_path, scenario)
+
+
+def test_a_read_pages_from_a_message_id(tmp_path):
+    """claunch-ioter: the route takes the name a reader is given -- a
+    message id -- where it used to take only the cursor behind it."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "T", "text": "first"}))["thread"]["id"]
+        for text in ("second", "third"):
+            await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": text})
+        whole = await req("GET", f"/api/threads/{tid}")
+        first = whole["messages"][0]
+        by_id = await req("GET", f"/api/threads/{tid}?after={first['id']}")
+        assert [m["body"] for m in by_id["messages"]] == ["second", "third"]
+        assert by_id["messages"] == (await req("GET", f"/api/threads/{tid}?after={first['seq']}"))["messages"]
+    run(tmp_path, scenario)
+
+
+def test_the_quote_line_keeps_its_id_and_button_on_one_line():
+    """claunch-ioter: a narrow quote used to split the id at its hyphen and
+    the 원문 button at its two characters (flex shrinks every item by
+    default). The id, the author and the button hold their line; only the
+    excerpt gives way, with an ellipsis."""
+    static = Path(__file__).resolve().parent.parent / "src" / "claude_launcher" / "web" / "static"
+    rules = dict(re.findall(r"(\.th-quote(?:-[a-z]+)?)\s*\{([^}]*)\}",
+                            (static / "style.css").read_text(encoding="utf-8")))
+    for cls in (".th-quote-id", ".th-quote-who", ".th-quote-go"):
+        assert "white-space: nowrap" in rules[cls], cls
+        assert "flex: 0 0 auto" in rules[cls], cls
+    assert "flex: 1 1 auto" in rules[".th-quote-text"]
+    assert "min-width: 0" in rules[".th-quote-text"] and "ellipsis" in rules[".th-quote-text"]
 
 
 def test_an_untitled_empty_thread_is_opened_quietly_and_written_later(tmp_path):

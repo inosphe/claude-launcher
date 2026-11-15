@@ -23,7 +23,11 @@ in the terminal as usual.
 
 Every message carries a short id (`m-xxxxxxxx`): a `thread_read` entry reports
 it as `id`, and the block typed into your terminal shows it as
-`(message m-xxxxxxxx)`. `thread_reply(reply_to="m-xxxxxxxx")` answers that one
+`(message m-xxxxxxxx)`. That id is the only name a message has here — `seq`,
+the store's cursor, is not in the responses, and `thread_read(after="m-…")`
+pages from a message you already have by its id. Name a message to the user by
+its id; a number you cannot point at on their screen is not a reference.
+`thread_reply(reply_to="m-xxxxxxxx")` answers that one
 message: the reply quotes it, and when it names no session it is delivered to
 **that message's author** rather than to the thread's owner — answering a
 guest's question reaches the guest. A reply to a user message is typed into

@@ -187,6 +187,24 @@ def test_t7_read_pages(st):
         st.read(tid, after="x")
 
 
+def test_t7_read_pages_from_a_message_id(st):
+    """A message has one name to a reader, its id (claunch-ioter): ``after``
+    takes that id and lands on the same page the cursor does."""
+    tid = st.open(S.USER, "s1", "long")["thread"]["id"]
+    posted = [st.post(S.USER, tid, f"m{i}")["message"] for i in range(4)]
+    by_id = st.read(tid, after=posted[0]["id"])
+    by_seq = st.read(tid, after=posted[0]["seq"])
+    assert [m["body"] for m in by_id["messages"]] == ["m1", "m2", "m3"]
+    assert by_id["messages"] == by_seq["messages"]
+    # An id that is no message of this thread is refused, not read as the top.
+    with pytest.raises(S.ThreadError):
+        st.read(tid, after="m-00000000")
+    other = st.open(S.USER, "s1", "elsewhere")["thread"]["id"]
+    abroad = st.post(S.USER, other, "x")["message"]["id"]
+    with pytest.raises(S.ThreadError):
+        st.read(tid, after=abroad)
+
+
 def test_t8_history_across_sessions(st, monkeypatch):
     clock = iter(f"2026-10-14T10:{m:02d}:00+00:00" for m in range(60))
     monkeypatch.setattr(S, "_now", lambda: next(clock))
