@@ -782,6 +782,25 @@ def test_the_walk_stays_inside_the_displayed_range():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_an_automatic_move_stops_at_the_ranges_own_from():
+    """The floor under revealSelected is the range's `from` itself, with no
+    margin (s6535-rev, peer review of claunch-ue1q6.3, 2026-11-15). An earlier
+    draft kept a tenth of the view left of `from` so the shaded strip stayed
+    on screen, and the browser harness pinned that margin -- so the page moved
+    outside the filter the person had set and the test agreed with it. The
+    strip belongs to hand panning, which is not limited.
+
+    The glide itself needs requestAnimationFrame and a laid-out canvas, so the
+    end-to-end rule is measured by tests/web/timelinecursor_browser.cjs. That
+    harness is in BROWSER_CHECKS, which test_browser_harness skips unless
+    NODE_PATH reaches a Playwright install; this source pin keeps the rule in
+    the gate that runs without it.
+    """
+    src = (STATIC / "timeline" / "app.js").read_text(encoding="utf-8")
+    assert "function rangeFloor() { return Date.parse(st.view.from); }" in src
+    assert "RANGE_FLOOR" not in src
+
+
 def test_an_ignored_decision_leaves_the_waiting_walk_only(tmp_path):
     """th-e526d4: 「무시하고 싶은 '결정'도 쉬프트+화살표에 선택되지 않도록
     ignore 버튼」. Ignoring is a view preference: the decision keeps its state,
