@@ -201,6 +201,9 @@ actions:
 - `milestone`: 범위별 상태 표(`milestone.scope_rows`). 상태는 대기·진행·결정 대기·병합 후보·
   통합됨·실패(미룸) 여섯이고, 담당 워커, 브랜치, 설계 기준 SHA, 설계 run 을 싣는다. 결정 대기
   범위가 있으면 표 위에 배너가 서고, 표 아래에 워커별 배정(`state` 의 `assignments`)이 나온다.
+  보류(hold) 중인 범위 아래에는 보류 사유(마지막 `HOLD:` 코멘트의 사유를 쓴 그대로)와, 루트
+  세션의 열린 스레드 가운데 제목에 그 범위 id 가 든 것(스케줄러가 사용자에게 연 질문)의 링크가
+  붙는다(`fleet_status.attach_threads`). 링크는 그 스레드를 세션 화면에서 연다.
 - `planner`: 에픽의 `planner.kind` 가 `gds6` 이면 진행 중인 범위마다 설계 run 의 id·단계·
   phase·질문 수를 보여 준다(`planner_http.gds6_panel`). gds6 접근은 `GET` 만이고 엔드포인트는
   planner HTTP 계약 v2(claunch-n73rk)의 `/w/<ws>/api/delivery/<run>` 과, 보드에 run id 가

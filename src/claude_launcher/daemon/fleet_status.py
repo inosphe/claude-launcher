@@ -24,6 +24,7 @@ only a person through.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import Callable, Dict, List, Optional
 
@@ -100,18 +101,40 @@ def _action_state(action: dict, run: Optional[dict]) -> dict:
     return out
 
 
+def _names(scope: str) -> "re.Pattern[str]":
+    """``scope`` as a whole token: ``sz-371.1`` is not found in ``sz-371.10``."""
+    return re.compile(r"(?<![\w.-])" + re.escape(scope) + r"(?![\w-]|\.\w)")
+
+
+def attach_threads(rows: List[dict], threads: List[dict], session: str) -> None:
+    """Give each scope row the open threads of ``session`` whose title names
+    the scope (``threads``: ``[{id, title, status, updated_at}]``), newest
+    first. The scheduler titles the question it opens with the scope id
+    (R2: th-613e9f 「sz-371.1 부분 결과 — 등록 두 곳을 누가 하나」)."""
+    open_ = [t for t in threads if isinstance(t, dict) and t.get("status", "open") == "open"]
+    open_.sort(key=lambda t: str(t.get("updated_at") or ""), reverse=True)
+    for row in rows:
+        pat = _names(str(row["id"]))
+        row["threads"] = [{"id": str(t.get("id") or ""), "title": str(t.get("title") or ""),
+                           "session": session, "updated_at": str(t.get("updated_at") or "")}
+                          for t in open_ if pat.search(str(t.get("title") or ""))]
+
+
 def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
           lookup: Callable[[str], Optional[dict]],
           runs_of: Callable[[str, str], List[dict]],
           run_status: Callable[[str, str], Optional[dict]],
           public_for: Callable[[str], str],
+          threads_of: Optional[Callable[[str], List[dict]]] = None,
           opener: planner_http.Opener = planner_http._open) -> dict:
     """The status payload of launch record ``rec``. ``preset`` is the parsed
     preset document (``None`` when it no longer exists). ``board(dir)`` makes
     a milestone board, ``lookup(name)`` answers a session's info,
     ``runs_of(cwd, session)`` its v2 run summaries, ``run_status(cwd,
     scope)`` a run's status payload, ``public_for(server)`` the public
-    address configured for a planner server."""
+    address configured for a planner server, ``threads_of(session)`` the
+    session's open threads (the root's: the questions the scheduler put to
+    the user, each titled with the scope it is about)."""
     decl = fleet.status_declaration(preset or {})
     out: Dict[str, object] = {
         "launch": {k: rec.get(k) for k in ("id", "at", "by", "preset", "spec", "mesh",
@@ -156,6 +179,12 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
             out["planner"] = planner_http.gds6_panel(
                 planner, rows, public=public_for(str(planner.get("server") or "")), opener=opener)
     root = root_session(sessions)
+    if rows and root and threads_of is not None:
+        try:
+            threads = list(threads_of(root["session"]) or [])
+        except Exception:  # noqa: BLE001 -- unreadable threads leave the rows without links
+            threads = []
+        attach_threads(rows, threads, root["session"])
     run = None
     slot = main_slot(root)
     if slot:
@@ -212,6 +241,17 @@ def _default_run_status(cwd: str, scope: str) -> Optional[dict]:
     return rt.status(cwd=cwd, scope=scope, tick=False)
 
 
+def _default_threads_of(app) -> Callable[[str], List[dict]]:
+    def threads_of(session: str) -> List[dict]:
+        store = app.get("threads")
+        if store is None:
+            from ..threads import store as thread_store
+            from . import paths
+            store = thread_store.ThreadStore(paths.threads_db())
+        return list(store.list(session, closed=False).get("threads") or [])
+    return threads_of
+
+
 def _default_public_for(server: str) -> str:
     from .. import store
     table = store.daemon_config().get("fleet_planner_public") or {}
@@ -229,7 +269,8 @@ def install(app, *, board: Callable[[str], object]) -> None:
 
     def deps() -> dict:
         d = {"board": board, "lookup": _default_lookup(app), "runs_of": _default_runs_of,
-             "run_status": _default_run_status, "public_for": _default_public_for}
+             "run_status": _default_run_status, "public_for": _default_public_for,
+             "threads_of": _default_threads_of(app)}
         d.update(app.get("fleet_status_deps") or {})
         return d
 

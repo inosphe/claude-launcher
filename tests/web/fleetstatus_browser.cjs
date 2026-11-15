@@ -29,6 +29,7 @@ const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const PUBLIC = "https://relay.example/t/gds6";
 const LINK = `${PUBLIC}/w/shelter-zero/plane/#/frames/sz-371.1?tab=delivery`;
 const DECISION = !process.env.FLEETSTATUS_NO_DECISION;
+const HOLD_REASON = "partial result d5eecec3: person-owned registrations left (AllComponents.h 3 components). Asking user who makes them";
 
 const LAUNCHES = [
   { id: "fl-r2", at: "2026-11-15T06:00:00Z", preset: "milestone", inputs: { spec: "sz-371" },
@@ -39,9 +40,11 @@ const LAUNCHES = [
 const ROWS = [
   { id: "sz-371.1", title: "가방 슬롯", state: DECISION ? "decision" : "active", worker: "s7333-a",
     branch: "w1/sz-371.1", base_sha: "a304b14a87b2cb82234aabd28feca88200b5786d", design: "",
-    held: false, reconcile: false, failures: { counted: 0 } },
-  { id: "sz-371.2", title: "체력 바", state: "waiting", worker: "", branch: "", base_sha: "", design: "",
-    held: false, reconcile: false, failures: { counted: 0 } },
+    held: false, reconcile: false, failures: { counted: 0 }, threads: [] },
+  { id: "sz-371.2", title: "체력 바", state: "candidate", worker: "s7333-b", branch: "w2/sz-371.2", base_sha: "",
+    design: "run.b2", held: true, hold_reason: HOLD_REASON, hold_by: "s7333", reconcile: false,
+    failures: { counted: 0 },
+    threads: [{ id: "th-613e9f", title: "sz-371.2 부분 결과 — 등록 두 곳을 누가 하나", session: "s7333", updated_at: "t" }] },
 ];
 const milestone = (spec) => ({ spec, error: "", epic: "sz-371", integration_branch: "milestone/sz-371",
   base_branch: "main", rows: ROWS, state: { next: "sz-371.2", assignments: { "s7333-a": ["sz-371.1"] } } });
@@ -88,7 +91,8 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8">
 <link rel="stylesheet" href="/static/style.css"></head><body>
 <div id="fleet-view"></div>
 <script>window.api = (p, o) => fetch(p, o); window.__answer = false;
-window.__asked = []; window.confirm = (q) => { window.__asked.push(q); return window.__answer; };</script>
+window.__asked = []; window.confirm = (q) => { window.__asked.push(q); return window.__answer; };
+window.__opened = []; window.claunchOpenThread = (s, t) => { window.__opened.push([s, t]); };</script>
 <script src="/static/fleet-page.js"></script>
 <script>FleetPage.open("status");</script></body></html>`;
 
@@ -139,7 +143,16 @@ const server = http.createServer((req, res) => {
     assert.match(scopeText, /s7333-a/);
     assert.match(scopeText, /w1\/sz-371\.1/);
     assert.match(scopeText, /a304b14a87b2/);
-    assert.equal(await labelled("범위 sz-371.2").getAttribute("data-state"), "waiting");
+    assert.equal(await labelled("범위 sz-371.2").getAttribute("data-state"), "candidate");
+    // a held scope: the hold reason as written and the scheduler's thread on it
+    const note = labelled("범위 sz-371.2 보류와 스레드");
+    assert.ok((await note.locator(".fl-hold-reason").innerText()).includes(`보류 사유: ${HOLD_REASON}`), "the hold reason as written");
+    const thread = note.locator("a.fl-thread-link");
+    assert.equal(await thread.getAttribute("data-thread"), "th-613e9f");
+    assert.equal(await thread.getAttribute("href"), "#/s/s7333");
+    await thread.click();
+    assert.deepEqual(await page.evaluate(() => window.__opened), [["s7333", "th-613e9f"]]);
+    assert.equal(await labelled("범위 sz-371.1 보류와 스레드").count(), 0, "nothing to note on an unheld scope with no thread");
     assert.match(await view.locator(".fl-st-alert").innerText(), /결정 대기 1건 — sz-371\.1/);
     assert.match(await labelled("범위 현황").innerText(), /배정: s7333-a → sz-371\.1/);
     assert.match(await labelled("세션 s7333-a").innerText(), /gds6 설계 시작·대기/);

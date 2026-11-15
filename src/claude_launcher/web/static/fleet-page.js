@@ -1239,6 +1239,8 @@ globalThis.FleetPage = (() => {
       tr.appendChild(node("td", "fl-mono", short(r.base_sha) || "—"));
       tr.appendChild(node("td", "fl-mono", r.design || "—"));
       t.appendChild(tr);
+      const note = scopeNote(r);
+      if (note) t.appendChild(note);
     }
     box.appendChild(t);
     const asg = Object.entries(st.assignments || {});
@@ -1246,6 +1248,37 @@ globalThis.FleetPage = (() => {
       ? "배정: " + asg.map(([w, ids]) => `${w} → ${ids.join(", ")}`).join(" · ")
       : "배정: 없음"));
     return box;
+  }
+
+  /* What a person has to look at under a scope: why it is held (the HOLD
+     reason as the scheduler wrote it) and the open threads of the root
+     whose title names the scope -- the questions put to the user. */
+  function scopeNote(r) {
+    const threads = r.threads || [];
+    if (!(r.held && r.hold_reason) && !threads.length) return null;
+    const tr = node("tr", "fl-scope-note");
+    tr.setAttribute("aria-label", `범위 ${r.id} 보류와 스레드`);
+    const td = node("td");
+    td.colSpan = 6;
+    if (r.held && r.hold_reason) {
+      const p = node("p", "fl-hold-reason", `보류 사유: ${r.hold_reason}`);
+      if (r.hold_by) p.appendChild(node("span", "fl-muted", ` — ${r.hold_by}`));
+      td.appendChild(p);
+    }
+    for (const th of threads) {
+      const a = node("a", "fl-thread-link", `스레드 ${th.id} · ${th.title}`);
+      a.href = `#/s/${encodeURIComponent(th.session)}`;
+      a.dataset.thread = th.id;
+      a.addEventListener("click", (ev) => {
+        const go = globalThis.claunchOpenThread;
+        if (typeof go !== "function") return;
+        ev.preventDefault();
+        Promise.resolve().then(() => go(th.session, th.id)).catch(() => { location.hash = a.getAttribute("href"); });
+      });
+      td.appendChild(a);
+    }
+    tr.appendChild(td);
+    return tr;
   }
 
   function plannerPanel(pl) {

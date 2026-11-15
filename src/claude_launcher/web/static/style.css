@@ -13532,3 +13532,7 @@ body[data-page="timeline"] #notice-head { display: none; }
 .fl-prun.fl-decision { border-left: 3px solid var(--fl-bad); padding-left: 8px; }
 .fl-decision-link { color: var(--fl-accent); }
 .fl-st-session { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; padding: 4px 0; }
+
+.fl-scope-note td { padding-top: 0; border-top: none; }
+.fl-hold-reason { margin: 0 0 4px; color: color-mix(in srgb, var(--fl-reviewer) 70%, var(--fl-text)); }
+.fl-thread-link { display: inline-block; margin-right: 12px; color: var(--fl-accent); }

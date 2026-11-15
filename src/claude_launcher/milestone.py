@@ -277,6 +277,7 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
 SCOPE_STATES = ("waiting", "active", "decision", "candidate", "merged", "failed")
 DESIGN = "DESIGN"
 SCOPE_REPORT = "SCOPE REPORT"
+_HOLD_LINE = re.compile(r"^HOLD:\s*(.*?)(?:\s+\(by ([^()]+)\))?\s*$", re.S)
 _DESIGN_LINE = re.compile(r"^DESIGN\s+(\S+)\s+@\s+(\S+)")
 _BASE_BRANCH = re.compile(r"브랜치\s+(\S+)")
 _SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
@@ -297,7 +298,9 @@ def scope_rows(board, name: str) -> List[dict]:
     ``base_sha``/``branch`` come from the newest ``DESIGN <run> @ <sha>``
     comment and its base line; ``frame`` from the external ref
     ``spec:<name>:<frame>``; ``decision_url`` from the newest ``DECISION
-    WAIT`` while the label is on. Reads only."""
+    WAIT`` while the label is on; ``hold_reason``/``hold_by`` from the
+    newest ``HOLD: <reason> (by <who>)`` while the label is on, as written
+    (what the scheduler asked the user). Reads only."""
     epic = find_epic(board, name)
     scopes = sorted((r for r in children(board, name, epic["id"]) if is_scope(r)),
                     key=lambda r: (r.get("priority") if isinstance(r.get("priority"), int)
@@ -313,6 +316,7 @@ def scope_rows(board, name: str) -> List[dict]:
                "held": LABEL_HOLD in labels, "reconcile": LABEL_RECONCILE in labels,
                "frame": "", "design": "", "base_sha": "", "branch": "",
                "decision_url": "", "decision_reason": "", "merge": "",
+               "hold_reason": "", "hold_by": "",
                "assigned_at": "", "failures": {
                    "counted": sum(t.startswith(COUNTED_FAILURES) for t in texts),
                    "unreachable": sum(t.startswith(UNREACHABLE) for t in texts)}}
@@ -340,6 +344,11 @@ def scope_rows(board, name: str) -> List[dict]:
                 body = t[len(DECISION_WAIT):].lstrip(": ").strip()
                 url, _, why = body.partition(" — ")
                 row["decision_url"], row["decision_reason"] = url.strip(), why.strip()
+            elif t.startswith(HOLD + ":"):
+                m = _HOLD_LINE.match(t)
+                row["hold_reason"], row["hold_by"] = (m.group(1).strip(), m.group(2) or "") if m else ("", "")
+            elif t.startswith(HOLD_RELEASED):
+                row["hold_reason"] = row["hold_by"] = ""
             elif t.startswith(MERGED):
                 m = re.search(r"- merge:\s*(\S+)", t)
                 row["merge"] = m.group(1) if m else ""
@@ -357,6 +366,8 @@ def scope_rows(board, name: str) -> List[dict]:
             state = "waiting"
         if state != "decision":
             row["decision_url"] = row["decision_reason"] = ""
+        if not row["held"]:
+            row["hold_reason"] = row["hold_by"] = ""
         row["state"] = state
         rows.append(row)
     return rows

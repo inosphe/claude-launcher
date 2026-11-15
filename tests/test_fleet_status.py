@@ -140,6 +140,35 @@ def test_a_merge_candidate_failure_after_the_report_is_active_again():
     assert {r["id"]: r["state"] for r in milestone.scope_rows(b, NAME)}["s3"] == "active"
 
 
+def test_a_held_scope_carries_the_hold_reason_as_written_until_released():
+    b = _r2_board()
+    reason = ("partial result d5eecec3: person-owned registrations left "
+              "(AllComponents.h 3 components). Asking user who makes them")
+    b.comment("s3", f"HOLD: {reason} (by sched)")
+    s3 = {r["id"]: r for r in milestone.scope_rows(b, NAME)}["s3"]
+    assert (s3["hold_reason"], s3["hold_by"]) == (reason, "sched")
+    b.update("s3", "--remove-label", "hold")
+    b.comment("s3", "HOLD RELEASED: 사용자가 직접 한다 (by sched)")
+    s3 = {r["id"]: r for r in milestone.scope_rows(b, NAME)}["s3"]
+    assert s3["held"] is False and s3["hold_reason"] == ""
+
+
+def test_open_threads_naming_a_scope_attach_to_its_row_only():
+    rows = [{"id": "sz-371.1"}, {"id": "sz-371.10"}, {"id": "sz-371.2"}]
+    threads = [
+        {"id": "th-613e9f", "title": "sz-371.1 부분 결과 — 등록 두 곳을 누가 하나", "status": "open",
+         "updated_at": "2026-11-15T07:45:10Z"},
+        {"id": "th-5f5124", "title": "sz-371.1 설계 결정 대기 (wiring 질문 1개)", "status": "open",
+         "updated_at": "2026-11-15T06:14:30Z"},
+        {"id": "th-ten", "title": "sz-371.10 질문", "status": "open", "updated_at": "x"},
+        {"id": "th-old", "title": "sz-371.2 끝난 질문", "status": "closed", "updated_at": "x"},
+    ]
+    fleet_status.attach_threads(rows, threads, "sched")
+    by = {r["id"]: [t["id"] for t in r["threads"]] for r in rows}
+    assert by == {"sz-371.1": ["th-613e9f", "th-5f5124"], "sz-371.10": ["th-ten"], "sz-371.2": []}
+    assert rows[0]["threads"][0]["session"] == "sched"
+
+
 def test_state_carries_each_workers_assignments():
     st = milestone.state(_r2_board(), NAME)
     assert st["assignments"] == {"w1": ["s1"], "w2": ["s2"], "w3": ["s3"]}
@@ -251,7 +280,9 @@ def _deps(board, srv_url, run=None):
     return {"board": lambda _d: board, "lookup": looks.get,
             "runs_of": lambda _cwd, s: runs.get(s, []),
             "run_status": lambda _cwd, _scope: run if run is not None else _run_status(),
-            "public_for": lambda server: PUBLIC if server == srv_url else ""}
+            "public_for": lambda server: PUBLIC if server == srv_url else "",
+            "threads_of": lambda s: [{"id": "th-1", "title": "s3 부분 결과 — 누가 하나", "status": "open",
+                                      "updated_at": "t"}] if s == "sched" else []}
 
 
 def _record(**kw):
@@ -281,6 +312,8 @@ def test_build_draws_the_scopes_the_planner_the_sessions_and_the_actions(home, g
     assert out["root"] == "sched" and out["root_run"] == {"cwd": "/ws", "scope": "sched@main"}
     assert {a["id"]: (a["available"], a["node"]) for a in out["actions"]} == {
         "wake": (True, "woke@87"), "stop": (True, "wake.stop@88")}
+    s3 = next(r for r in out["milestone"]["rows"] if r["id"] == "s3")
+    assert [t["id"] for t in s3["threads"]] == ["th-1"], "the root's thread on s3 is linked"
     w1 = next(s for s in out["sessions"] if s["session"] == "w1")
     assert "gds6 설계 시작·대기" in w1["runs"][1]["current"]
 
