@@ -20,8 +20,8 @@
     nextAt: new Map(),
     // key -> the countdown element of its card, rewritten every second.
     countdowns: new Map(),
-    // Keys whose history is open, and key -> {range, data, error, loading}.
-    expanded: new Set(), histories: new Map(), spendHistories: new Map(),
+    // Key -> selected history range and its loaded samples.
+    histories: new Map(),
     // What the whole history directory weighs ({bytes, files, dir}).
     disk: null, ticker: null, profileSeries: null, seriesError: "", seriesTimer: null,
   };
@@ -52,17 +52,17 @@
   // with the label and line colour of each. A source whose windows have
   // other names gets a row here; until then its chart says it has none.
   const CHART_WINDOWS = [
-    ["five_hour", "5h", "#388bfd"],
-    ["seven_day", "7d", "#db6d28"],
+    ["five_hour", "5h", "#dc2626"],
+    ["seven_day", "7d", "#7c3aed"],
     // Calendar-week and plan-month windows (Kimi, OpenCode Go).
-    ["weekly", "week", "#a371f7"],
-    ["monthly", "month", "#1f9e89"],
+    ["weekly", "week", "#0f766e"],
+    ["monthly", "month", "#9a3412"],
   ];
   // A source that reports dollars and no percentage window (Fireworks,
   // claunch-f5w4x.5) is charted in dollars: per window the field drawn.
   const DOLLAR_WINDOWS = [
-    ["credit", "credit left", "#388bfd", "remaining_dollars"],
-    ["monthly_spend", "month spend", "#db6d28", "used_dollars"],
+    ["credit", "credit left", "#334155", "remaining_dollars"],
+    ["monthly_spend", "month spend", "#a16207", "used_dollars"],
   ];
   // How a card names a window whose reading name is not self-explanatory.
   const WINDOW_LABELS = { monthly_spend: "this month", credit: "credit" };
@@ -110,8 +110,7 @@
       const facts = readFacts(response, data);
       state.values.set(row.key, { data, ...facts, error: "" });
       state.nextAt.set(row.key, Number(data.next_at) || facts.updatedAt + state.period);
-      if (!facts.cached && state.expanded.has(row.key)) readHistory(row);
-      if (!facts.cached && state.open && state.spendHistories.has(row.key)) readSpendHistory(row);
+      if (!facts.cached && state.open && state.histories.has(row.key)) readHistory(row);
     } catch (error) {
       state.values.set(row.key, { data: null, error: error.message || String(error) });
       // A failed read keeps its error for one period, as the daemon does.
@@ -136,8 +135,7 @@
         state.values.set(row.key,
           { data: account, cached: !!account.cached, updatedAt, error: "" });
         state.nextAt.set(row.key, Number(account.next_at) || updatedAt + state.period);
-        if (!account.cached && state.expanded.has(row.key)) readHistory(row);
-        if (!account.cached && state.open && state.spendHistories.has(row.key)) readSpendHistory(row);
+        if (!account.cached && state.open && state.histories.has(row.key)) readHistory(row);
       } else {
         state.values.set(row.key,
           { data: null, error: data.usage_error || "The profile's usage could not be read." });
@@ -173,26 +171,16 @@
         `/api/usage/history?key=${encodeURIComponent(row.key)}${since}`);
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      if (state.histories.get(row.key) !== next) return;
       state.histories.set(row.key, { range: next.range, data, error: "", loading: false });
     } catch (error) {
+      if (state.histories.get(row.key) !== next) return;
       state.histories.set(row.key, {
         range: next.range, data: null, error: error.message || String(error), loading: false });
     }
     if (state.open) render();
   }
 
-  // The combined chart needs the full billing history, independently of the
-  // range selected for the optional quota history chart.
-  async function readSpendHistory(row) {
-    try {
-      const response = await globalThis.api(`/api/usage/history?key=${encodeURIComponent(row.key)}`);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      state.spendHistories.set(row.key, { data: await response.json(), error: "" });
-    } catch (error) {
-      state.spendHistories.set(row.key, { data: null, error: error.message || String(error) });
-    }
-    if (state.open) render();
-  }
 
   /* "next read in 14:03": minutes and seconds to the key's next periodic
      read; "due" once it has passed (the daemon's clock looks every 30s). */
@@ -384,34 +372,6 @@
     }
     box.append(legend, plot, tip);
     return box;
-  }
-
-  function historyBlock(row) {
-    const block = node("div", "profile-usage-history");
-    const held = state.histories.get(row.key) || { range: "7d" };
-    const ranges = node("div", "profile-usage-ranges");
-    for (const [name] of RANGES) {
-      const button = node("button", `wf-btn clear${held.range === name ? " active" : ""}`, name);
-      button.type = "button";
-      button.addEventListener("click", () => readHistory(row, name));
-      ranges.append(button);
-    }
-    block.append(ranges);
-    if (held.error) block.append(node("p", "wf-warning", held.error));
-    else if (!held.data) block.append(node("p", "wf-note", "Loading history…"));
-    else {
-      const samples = held.data.samples || [];
-      const plan = chartPlan(samples, state.period);
-      if (plan.series.some((s) => s.name !== "monthly_spend")) block.append(chart(samples, true));
-      const st = held.data.stats || {};
-      const notes = [`${sizeText(st.bytes)} on disk`, `${st.samples || 0} samples`];
-      if (Number.isFinite(st.per_day_bytes)) {
-        notes.push(`${sizeText(Math.round(st.per_day_bytes))}/day ${st.basis === "observed" ? "on average" : "projected"}`);
-      }
-      if (st.first_at) notes.push(`since ${stamp(st.first_at)}`);
-      block.append(node("p", "wf-note profile-usage-disk", notes.join(" · ")));
-    }
-    return block;
   }
 
   function tick() {
@@ -669,30 +629,47 @@
 
   function cumulativeChart(row) {
     const box = node("div", "profile-usage-history");
-    box.append(node("h4", "", "Recorded token usage, estimated cost and month spend"));
+    box.append(node("h4", "", "Usage history"));
+    const history = state.histories.get(row.key) || { range: "7d" };
+    const ranges = node("div", "profile-usage-ranges");
+    for (const [name] of RANGES) {
+      const button = node("button", `wf-btn clear${history.range === name ? " active" : ""}`, name);
+      button.type = "button";
+      button.addEventListener("click", () => {
+        if (row.supported === false) { state.histories.set(row.key, { range: name }); render(); }
+        else readHistory(row, name);
+      });
+      ranges.append(button);
+    }
+    box.append(ranges);
     if (state.seriesError) {
       box.append(node("p", "wf-warning", state.seriesError));
-      return box;
     }
-    const payload = state.profileSeries;
-    if (!payload) {
+    const payload = state.profileSeries || { profiles: {}, currency: "$" };
+    if (!state.profileSeries && !state.seriesError) {
       box.append(node("p", "wf-note", "Loading recorded usage…"));
-      return box;
     }
     const data = (payload.profiles || {})[row.profile] || { points: [] };
-    const history = state.spendHistories.get(row.key);
-    const spendRuns = dollarSeries(history?.data?.samples || [], state.period)
-      .find((s) => s.name === "monthly_spend")?.runs || [];
-    const spendPoints = spendRuns.flat();
-    if ((!data.points || !data.points.length) && !spendPoints.length) {
-      box.append(node("p", "wf-note", "No recorded usage available for this profile."));
+    const seconds = (RANGES.find(([name]) => name === history.range) || [])[1];
+    const since = seconds ? Date.now() / 1000 - seconds : -Infinity;
+    const samples = (history.data?.samples || []).filter((sample) => sample.at >= since);
+    const percentSeries = chartSeries(samples, state.period);
+    const moneySeries = dollarSeries(samples, state.period);
+    const spendPoints = moneySeries.flatMap((s) => s.runs.flat());
+    const percentPoints = percentSeries.flatMap((s) => s.runs.flat());
+    const cutoff = Math.floor(since / 86400);
+    const filteredPoints = (data.points || []).filter((p) => Date.parse(`${p.day}T00:00:00Z`) / 86400000 >= cutoff);
+    if (!filteredPoints.length && !spendPoints.length && !percentPoints.length) {
+      if (history.error) box.append(node("p", "wf-warning", `Usage history: ${history.error}`));
+      if (history.loading) box.append(node("p", "wf-note", "Loading usage history…"));
+      else if (state.profileSeries) box.append(node("p", "wf-note", "No usage data in this range."));
       return box;
     }
     const keys = [["input", "read", "#388bfd"], ["cache_read", "cached read", "#1f9e89"],
       ["cache_write", "cache write", "#db6d28"], ["output", "write", "#a371f7"]];
     const sums = [0, 0, 0, 0];
     let cost = 0, priced = 0, unpriced = 0;
-    const points = (data.points || []).map((p) => {
+    const points = filteredPoints.map((p) => {
       keys.forEach(([key], i) => { sums[i] += Number(p[key]) || 0; });
       cost += Number(p.cost) || 0;
       priced += Number(p.priced_tokens) || 0;
@@ -702,11 +679,11 @@
     const svg = document.createElementNS(SVG, "svg");
     svg.setAttribute("viewBox", "0 0 640 240");
     svg.setAttribute("role", "img");
-    svg.setAttribute("aria-label", "Cumulative tokens, estimated cost and provider month spend");
+    svg.setAttribute("aria-label", "Usage history: tokens, estimated cost and provider usage");
     svg.style.width = "100%";
     svg.style.maxHeight = "280px";
     const max = Math.max(1, ...points.map((p) => p.sums.reduce((a, b) => a + b, 0)));
-    const left = 70, right = 570, top = 25, bottom = 195, height = bottom - top;
+    const left = 70, right = 515, top = 25, bottom = 195, height = bottom - top;
     const costMax = Math.max(cost, ...spendPoints.map(([, value]) => value), 0.000001);
     const label = (x, y, text, anchor = "start") => {
       const el = document.createElementNS(SVG, "text");
@@ -722,6 +699,7 @@
     };
     label(left, 12, "Tokens", "middle");
     if (priced || spendPoints.length) label(right, 12, `Cost (${payload.currency || "$"})`, "middle");
+    if (percentPoints.length) label(right + 60, 12, "Usage (%)", "middle");
     for (const fraction of [0, 0.5, 1]) {
       const y = bottom - fraction * height;
       const grid = document.createElementNS(SVG, "line");
@@ -731,16 +709,17 @@
       svg.append(grid);
       label(left - 8, y + 3, compact(max * fraction), "end");
       if (priced || spendPoints.length) label(right + 8, y + 3, `${payload.currency || "$"}${(costMax * fraction).toFixed(2)}`);
+      if (percentPoints.length) label(right + 70, y + 3, `${fraction * 100}%`);
     }
     const days = points.map((p) => Date.parse(`${p.day}T00:00:00Z`) / 86400000);
-    const allDays = days.concat(spendPoints.map(([at]) => at / 86400));
+    const allDays = days.concat(spendPoints.concat(percentPoints).map(([at]) => at / 86400));
     const firstDay = Math.min(...allDays), lastDay = Math.max(...allDays);
     const spanDays = Math.max(1, lastDay - firstDay + 1);
     const plotWidth = right - left;
     points.forEach((p, i) => {
       let stackBottom = bottom;
       const x = left + (days[i] - firstDay) / spanDays * plotWidth;
-      const width = ((days[i + 1] ?? (days[i] + 1)) - days[i]) / spanDays * plotWidth;
+      const width = ((days[i + 1] ?? (lastDay + 1)) - days[i]) / spanDays * plotWidth;
       p.sums.forEach((value, part) => {
         const partHeight = value / max * height;
         const rect = document.createElementNS(SVG, "rect");
@@ -769,14 +748,15 @@
         svg.append(dot);
       }
     }
-    for (const run of spendRuns) {
+    const historySeries = moneySeries.concat(percentSeries);
+    for (const series of historySeries) for (const run of series.runs) {
       const coords = run.map(([at, value]) => [left + (at / 86400 - firstDay) / spanDays * plotWidth,
-        bottom - value / costMax * height]);
+        bottom - value / (series.field ? costMax : 100) * height]);
       if (coords.length === 1) {
-        svg.append(svgElement("circle", { cx: coords[0][0], cy: coords[0][1], r: 3, fill: "#db6d28" }));
+        svg.append(svgElement("circle", { cx: coords[0][0], cy: coords[0][1], r: 3, fill: series.color }));
       } else {
         svg.append(svgElement("polyline", { points: coords.map((p) => p.join(",")).join(" "),
-          fill: "none", stroke: "#db6d28", "stroke-width": 2 }));
+          fill: "none", stroke: series.color, "stroke-width": 2 }));
       }
     }
     label(left, 212, new Date(firstDay * 86400000).toISOString().slice(0, 10));
@@ -792,14 +772,23 @@
       const part = node("span", "", `━ estimated cost (${payload.currency || "$"})`);
       part.style.color = "#e34c62"; legend.append(part);
     }
-    if (spendPoints.length) {
-      const part = node("span", "", `━ provider month spend (${payload.currency || "$"})`);
-      part.style.color = "#db6d28"; legend.append(part);
+    for (const series of historySeries) {
+      const unit = series.field ? (payload.currency || "$") : "%";
+      const part = node("span", "", `━ ${series.field ? "provider " : ""}${series.label} (${unit})  `);
+      part.style.color = series.color; legend.append(part);
     }
     box.append(legend);
-    if (history?.error) box.append(node("p", "wf-warning", `Month spend history: ${history.error}`));
+    if (history.error) box.append(node("p", "wf-warning", `Usage history: ${history.error}`));
+    if (history.loading) box.append(node("p", "wf-note", "Loading usage history…"));
+    const st = history.data?.stats;
+    if (st) {
+      const notes = [`${sizeText(st.bytes)} on disk`, `${st.samples || 0} samples`];
+      if (Number.isFinite(st.per_day_bytes)) notes.push(`${sizeText(Math.round(st.per_day_bytes))}/day ${st.basis === "observed" ? "on average" : "projected"}`);
+      if (st.first_at) notes.push(`since ${stamp(st.first_at)}`);
+      box.append(node("p", "wf-note profile-usage-disk", notes.join(" · ")));
+    }
     box.append(node("p", "wf-note", `estimated cost: ${priced ? (payload.currency || "$") + cost.toFixed(2) : "unavailable"} · unpriced tokens: ${unpriced.toLocaleString()}`));
-    box.append(node("p", "wf-note", `Recorded sessions; ledger history is limited to 31 days. A session with ledger records uses the ledger only; transcript cost uses the latest observed model. Profile changes are resolved on five-minute intervals. ${payload.partial ? "Some transcript data is still unavailable or loading." : ""}`));
+    box.append(node("p", "wf-note", `Token totals and estimated cost accumulate within the selected range; daily records include whole UTC days. Ledger history is limited to 31 days. A session with ledger records uses the ledger only; transcript cost uses the latest observed model. Profile changes are resolved on five-minute intervals. ${payload.partial ? "Some transcript data is still unavailable or loading." : ""}`));
     return box;
   }
 
@@ -825,15 +814,6 @@
     countdown.title = `The daemon reads every account once per ${Math.round(state.period / 60)} minutes; Refresh reads now and restarts this timer.`;
     state.countdowns.set(row.key, countdown);
     title.append(countdown);
-    const open = state.expanded.has(row.key);
-    const toggle = node("button", `wf-btn clear${open ? " active" : ""}`, "History");
-    toggle.type = "button";
-    toggle.addEventListener("click", () => {
-      if (state.expanded.has(row.key)) { state.expanded.delete(row.key); render(); return; }
-      state.expanded.add(row.key);
-      readHistory(row);
-    });
-    title.append(toggle);
     const refresh = node("button", "wf-btn clear", busy ? "Updating…" : "Refresh");
     refresh.type = "button";
     refresh.disabled = busy;
@@ -867,7 +847,6 @@
     // above, whatever that reading answered (claunch-feb3f).
     if (row.pooled) section.append(keyPoolRows(state.keyPools.get(row.key), busy));
     section.append(cumulativeChart(row));
-    if (open) section.append(historyBlock(row));
     return section;
   }
 
@@ -948,7 +927,7 @@
       // Every account, automatic: the daemon's clock keeps them all in its
       // cache, so this costs a provider call only for one it has not read.
       readAll(state.targets.filter((row) => row.supported), false);
-      for (const row of state.targets.filter((row) => row.supported)) readSpendHistory(row);
+      for (const row of state.targets.filter((row) => row.supported)) readHistory(row);
       readProfileSeries();
       if (!state.ticker) state.ticker = setInterval(tick, 1000);
     } catch (error) {
