@@ -81,8 +81,12 @@ assert.ok(app.includes('globalThis.PrPage?.stop()'), 'leaving the page stops its
 // `api` off the shared script scope; the spec call is the only path.
 assert.ok(/globalThis\.PrPage\.create\(\{\s*api\s*\}\)/.test(app),
   'app.js calls PrPage.create({ api }) — without it every read refuses');
-assert.ok(/globalThis\.CanvasPage\.create\(\{\s*api\s*\}\)/.test(app),
-  'the canvas module keeps its own spec call (the 0b convention)');
+// The assertion below is about the canvas module keeping its own spec call
+// and being handed `api` there — not about the call having exactly one key.
+// The canvas grew more hooks (terminal, openChannel, action, maxChannels), so
+// the spec is multi-line; `api` must still be among the keys it passes.
+assert.ok(/globalThis\.CanvasPage\.create\(\{[^}]*\bapi\b[^}]*\}\)/.test(app),
+  'the canvas module keeps its own spec call, and api is in it (the 0b convention)');
 
 // -- the module exports the entry point that call needs -------------------
 assert.strictEqual(typeof boot().P.create, 'function', 'create() is exported');

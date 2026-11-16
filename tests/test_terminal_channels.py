@@ -229,7 +229,11 @@ def test_an_attach_that_cannot_be_served_is_answered(home, tmp_path):
                 await _until(ws, "init")
                 await ws.send_json({"type": "attach", "ch": 1, "session": "nope"})
                 bad = await _until(ws, "attach_error", ch=1)
-                assert "nope" in bad["error"]
+                # The reason is a state word, not a sentence: a canvas tile
+                # draws an ended window from `missing` and must not have to
+                # parse prose to tell it from any other refusal (contract
+                # `claunch-canvas-view-mode-e6w1s` 2.2 「없는 세션」).
+                assert bad["error"] == channel.MISSING, bad
         finally:
             await client.close()
 
