@@ -449,8 +449,10 @@ check("the wheel handler is wired to the terminal by the builder freshAttach " +
       && src.indexOf("freshAttach(name);") > src.indexOf("function attach(name)"));
 check("the session terminal is built with a real scrollback, so the main"
       + " buffer has something for a native wheel to move",
-      /scrollback:\s*5000/.test(slice("function freshAttach(name)",
-                                      "term.onData(sendInput)")));
+      /TermFit\.build\(/.test(slice("function freshAttach(name)",
+                                      "term.onData(sendInput)"))
+      && /scrollback:\s*5000/.test(require("fs").readFileSync(require("path").join(
+        __dirname, "../../src/claude_launcher/web/static/term-fit.js"), "utf8")));
 
 /* --- and this page asks the daemon to fill that scrollback --------------- */
 {

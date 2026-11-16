@@ -7,6 +7,12 @@
    them against a stub. */
 const fs = require("fs");
 const path = require("path");
+
+/* term-fit.js (TermFit) is the page script the session terminal's size rules
+   and grid recipe live in; app.js reads it as a page global, so it is put on
+   this realm's global before any app.js code runs. */
+new Function(require("fs").readFileSync(require("path").join(__dirname,
+  "../../src/claude_launcher/web/static/term-fit.js"), "utf8"))();
 const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web",
                          "static");
 const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");

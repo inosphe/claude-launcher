@@ -189,9 +189,16 @@ function sliceRegistry() {
   check("a change in the reading asks the meter to repaint", touches.length === 5, touches.length);
 }
 
-/* Both terminals are opened, then get the renderer. */
+/* Both terminals are opened, then get the renderer. The session terminal is
+   built by term-fit.js (`TermFit.build`, which a canvas tile uses too): it
+   opens the grid and then runs the `gpu` hook, and app.js hands it
+   attachGpuRenderer for the session screen's grid. */
+const termFitSrc = fs.readFileSync(path.join(path.dirname(require.resolve("./gpurender_check.js")),
+  "../../src/claude_launcher/web/static/term-fit.js"), "utf8");
+check("session terminal gets the WebGL renderer after open()",
+  /term\.open\(s\.host\);\s*\n\s*call\(s\.gpu, term\);/.test(termFitSrc)
+    && /TermFit\.build\(\{\s*\n\s*host: \$\("terminal"\),[\s\S]{0,200}gpu: typeof attachGpuRenderer === "function" \? attachGpuRenderer : null,/.test(src));
 for (const [label, re] of [
-  ["session terminal", /term\.open\(\$\("terminal"\)\);\s*\n\s*if \(typeof attachGpuRenderer === "function"\) attachGpuRenderer\(term\);/],
   ["CLI terminal", /cliTerm\.open\(\$\("cli-term"\)\);\s*\n\s*attachGpuRenderer\(cliTerm\);/],
 ]) {
   check(`${label} gets the WebGL renderer after open()`, re.test(src));

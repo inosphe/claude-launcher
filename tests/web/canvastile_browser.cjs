@@ -41,30 +41,61 @@ function headerFixture() {
   return '<div id="term-header-host"></div>' + html.slice(at, end);
 }
 
-/* xterm renders into canvas/GPU surfaces; a headless page without a GPU still
-   gets the DOM it builds, which is what "a real grid is mounted" means here.
-   Kept as plain lines rather than one template literal: the code below is JS
+/* The tile's terminal is the one app.js hands the canvas, not a stand-in: a
+   stub here measured its own recipe (`disableStdin: true`, no refit) and
+   stayed green while the shipped grid took no keys (th-0cdcb8 review,
+   m-8374a6f6). So the function named as `terminal:` in app.js's
+   `CanvasPage.create({...})` is sliced out of app.js and run as it is; only
+   the page-wide globals it may read are given here. */
+const app = fs.readFileSync(path.join(root, "app.js"), "utf8");
+
+function sliceFn(name) {
+  const start = app.indexOf(`function ${name}(`);
+  if (start < 0) throw new Error(`cannot locate ${name} in app.js`);
+  const open = app.indexOf(") {", start);
+  let depth = 0;
+  for (let j = open + 2; j < app.length; j++) {
+    if (app[j] === "{") depth++;
+    else if (app[j] === "}") { depth--; if (!depth) return app.slice(start, j + 1); }
+  }
+  throw new Error(`unbalanced ${name}`);
+}
+
+const hookName = (() => {
+  const m = /CanvasPage\.create\(\{[\s\S]*?\bterminal:\s*([A-Za-z_$][\w$]*)/.exec(app);
+  if (!m) throw new Error("app.js hands CanvasPage.create no terminal hook");
+  return m[1];
+})();
+
+/* The shared terminal module, when the page has one (term-fit.js): the hook
+   builds its grid through it, so it is loaded as the page loads it. */
+const termFit = path.join(root, "term-fit.js");
+
+/* Kept as plain lines rather than one template literal: the code below is JS
    too, and its own backticks and ${} would be read as this string's. */
 const HARNESS = [
   "window.__tiles = [];",
   "window.__asked = [];",
-  // The seam app.js fills: a stub transport that answers an attach with an
-  // init frame, so a tile reaches its attached state without a daemon.
-  "window.__makeTerminal = (spec) => {",
-  "  const grid = new Terminal({ scrollback: 100, disableStdin: true });",
-  "  const fit = new FitAddon.FitAddon();",
-  "  grid.loadAddon(fit);",
-  "  grid.open(spec.host);",
-  "  const writes = [];",
-  "  return {",
-  "    grid, writes,",
-  "    setLink() {}, setOwns() {},",
-  "    guard(fn) { return fn(); },",
-  "    fit() {}, ownSize() {}, refitSoon() {},",
-  "    writeGrid(bytes) { writes.push(bytes.length); },",
-  "    dispose() { try { grid.dispose(); } catch (e) {} },",
-  "  };",
-  "};",
+  "window.__terms = {};",
+  "window.__bytes = [];",
+  "window.__sent = [];",
+  // The session window's pause badge, as app.js draws it.
+  "const WIN_PAUSE_TEXT = FloatPool.PAUSE_TEXT;",
+  "function floatWinKeyOf() { return null; }",
+  "function resumeFloatWin() {}",
+  `${sliceFn("el")}\n${sliceFn("winSelector")}\n${sliceFn("paintWinPause")}`,
+  "window.__paintWinPause = paintWinPause;",
+  // The session header's painter, as app.js runs it for the session screen
+  // and hands it to the canvas (paintHeaderState), with what it reads.
+  "const killUiState = new Map();",
+  "function isSessionPinned() { return false; }",
+  "function $(id) { return document.getElementById(id); }",
+  ["syncTermLife", "paintPinChip", "killControlState", "lifeAllows", "paintKillButton",
+    "paintHeaderState"].map(sliceFn).join("\n"),
+  "window.__paintHeader = paintHeaderState;",
+  // The hook with the page helper it reads (the terminal background).
+  `window.__makeTerminal = (function () {\n${sliceFn("terminalPageBackground")}\n`
+    + `${sliceFn(hookName)}\nreturn ${hookName};\n})();`,
 ].join("\n");
 
 (async () => {
@@ -94,6 +125,10 @@ const HARNESS = [
       return route.fulfill({ contentType: "text/plain", body: "" });
     });
     await page.goto("http://cli.test/");
+    // The page's two stylesheets in its own order (index.html): xterm's,
+    // then the page's. Without xterm's the grid's rows are laid out as plain
+    // blocks below the screen and every fit measures as an overflow.
+    await page.addStyleTag({ path: path.join(root, "vendor/xterm.css") });
     await page.addStyleTag({ path: path.join(root, "style.css") });
     await page.addScriptTag({ path: path.join(root, "float-pool.js") });
     await page.addScriptTag({ path: path.join(root, "split-frame.js") });
@@ -104,6 +139,7 @@ const HARNESS = [
     await page.addScriptTag({ path: path.join(root, "toolbar.js") });
     await page.addScriptTag({ path: path.join(root, "vendor/xterm.js") });
     await page.addScriptTag({ path: path.join(root, "vendor/addon-fit.js") });
+    if (fs.existsSync(termFit)) await page.addScriptTag({ path: termFit });
     await page.addScriptTag({ content: HARNESS });
 
     const result = await page.evaluate(() => {
@@ -127,6 +163,7 @@ const HARNESS = [
         terminal: (spec) => {
           const t = window.__makeTerminal(spec);
           tiles.push({ name: spec.name, tile: t });
+          window.__terms[spec.name] = t;
           return t;
         },
         openChannel: (name, opts) => {
@@ -134,8 +171,14 @@ const HARNESS = [
           const link = {
             readyState: 1, name,
             send(frame) {
+              if (typeof frame !== "string") {
+                // Keystrokes: the bytes a grid typed into this channel.
+                window.__bytes.push({ name, n: frame.length || frame.byteLength || 0 });
+                return;
+              }
               let msg = null;
               try { msg = JSON.parse(frame); } catch {}
+              if (msg) window.__sent.push({ name, type: msg.type, cols: msg.cols, rows: msg.rows });
               if (msg && msg.type === "focus") window.__focusFrames.push({ name, on: msg.focused });
             },
             close() { this.readyState = 3; },
@@ -145,9 +188,12 @@ const HARNESS = [
           // both on the next turn so the tile's own handlers are in place.
           setTimeout(() => {
             if (link.onopen) link.onopen({});
+            // The session's own status, as the daemon's `init` carries it.
+            const rec = globalThis.sessionsCache.find((r) => r.name === name) || {};
+            const status = rec.status || "running";
             const init = JSON.stringify({
-              type: "init", cols: 80, rows: 24, status: "running",
-              pid: 11, owner: true, exited: false, alt: false, mouse: false,
+              type: "init", cols: 80, rows: 24, status,
+              pid: 11, owner: true, exited: status === "exited", alt: false, mouse: false,
             });
             if (link.onmessage) link.onmessage({ data: init });
           }, 0);
@@ -158,6 +204,9 @@ const HARNESS = [
         },
         action: (verb, name) => { window.__actions.push({ verb, name }); },
         maxChannels: () => 16,
+        pause: (node, on, onPress) => window.__paintWinPause(node, on, onPress),
+        header: (name, status, find) => window.__paintHeader(name, status, find),
+        font: { min: () => 8, max: () => 28, size: () => 13 },
       });
       window.__focusFrames = [];
       window.__actions = [];
@@ -216,7 +265,6 @@ const HARNESS = [
             ? node.querySelector(".canvas-tile-term").hidden : null,
           captureHidden: node.querySelector(".canvas-tile-capture")
             ? node.querySelector(".canvas-tile-capture").hidden : null,
-          stateWord: (node.querySelector(".canvas-tile-state") || {}).textContent,
           title: head ? (head.querySelector('[data-sh="term-title"]') || {}).textContent : null,
           badge: head ? (head.querySelector('[data-sh="term-status"]') || {}).textContent : null,
         };
@@ -338,9 +386,9 @@ const HARNESS = [
         menus: bar ? bar.querySelectorAll('[data-sh="term-more"]').length : 0,
       };
     });
-    assert(fitState.glyphs > 0,
-      "the tile's header kept every label in a 460px column: "
-        + JSON.stringify(fitState));
+    // The ⋯ is the bar's own (toolbar.js fits each mount); the controls a
+    // tile does not carry are out of the row, so a 460px column may keep
+    // its labels.
     assert.equal(fitState.menus, 1, "the tile's header has no ⋯ of its own");
     assert(fitState.scroll <= fitState.width + 2,
       `the tile's header overflows it: ${fitState.scroll} > ${fitState.width}`);
@@ -354,7 +402,8 @@ const HARNESS = [
         const n = [...document.querySelectorAll(".canvas-tile")]
           .find((t) => t.dataset.session === name);
         const badge = n.querySelector('.canvas-tile-head [data-sh="term-status"]');
-        const word = n.querySelector(".canvas-tile-state");
+        // The session's word rides on the window's title (paintState).
+        const word = n.querySelector(".float-win-head .split-frame-title");
         return { badge: badge ? badge.textContent : null,
           state: badge ? badge.dataset.state : null,
           line: word ? word.dataset.live : null };
@@ -375,7 +424,7 @@ const HARNESS = [
     assert.equal(live.now.badge, "waiting",
       "the badge kept a word the frame no longer says: " + JSON.stringify(live.now));
     assert.equal(live.now.line, "waiting",
-      "the tile's state line did not take the live word: "
+      "the tile's title did not take the live word: "
         + JSON.stringify(live.now));
 
     // The budget's badge (contract 2.1): a canvas holding more tiles than its
@@ -388,7 +437,7 @@ const HARNESS = [
       box.dispatchEvent(new Event("change"));
       const tiles = [...document.querySelectorAll(".canvas-tile")];
       const badges = tiles.map((n) =>
-        (n.querySelector(".canvas-tile-pause") || { textContent: "" }).textContent);
+        (n.querySelector(":scope > .win-pause") || { textContent: "" }).textContent);
       return {
         badges,
         suspended: tiles.filter((n) => n.classList.contains("win-suspended")).length,
@@ -399,6 +448,260 @@ const HARNESS = [
     assert.equal(budgeted.badges.filter((t) => /paused/.test(t)).length, 2,
       "the tiles over the budget do not wear the paused badge: "
         + JSON.stringify(budgeted.badges));
+
+    /* ---- the grid behaves as the session screen's does (th-0cdcb8) ----
+
+       Each check below is one defect of the review m-8374a6f6. They are
+       reported one by one rather than stopping at the first: which of them
+       a commit fixes is what the review asked to see. */
+    const results = [];
+    const check = (label, ok, detail) => {
+      results.push({ label, ok: !!ok, detail });
+    };
+    const wait = (ms) => page.evaluate((n) => new Promise((r) => setTimeout(r, n)), ms);
+
+    // How many grids each tile's terminal host holds: one, or the tile shows
+    // an old frame over a new one (defect 2).
+    const gridCounts = () => page.evaluate(() =>
+      [...document.querySelectorAll(".canvas-tile")].map((n) => ({
+        session: n.dataset.session,
+        grids: n.querySelectorAll(".xterm").length,
+      })));
+
+    // Budget back up: the tiles that gave their slot up attach again.
+    await page.evaluate(() => {
+      const box = document.querySelector("#canvas-view .canvas-budget");
+      box.value = "5";
+      box.dispatchEvent(new Event("change"));
+    });
+    await settle();
+    const afterBudget = await gridCounts();
+    check("budget return leaves one grid per tile",
+      afterBudget.every((t) => t.grids <= 1), afterBudget);
+
+    await page.evaluate(() => { CanvasPage.stop(); CanvasPage.open("claunch"); });
+    await settle();
+    await settle();
+    const afterReopen = await gridCounts();
+    check("stop() then open() leaves one grid per tile",
+      afterReopen.every((t) => t.grids <= 1), afterReopen);
+
+    // Keys (defect 1): the focused tile's grid sends what is typed on its own
+    // channel; a tile the reader is not on sends nothing.
+    await page.evaluate(() => CanvasPage.focusTile("s2"));
+    await settle();
+    // Where the keyboard focus actually is when the keys are typed: a
+    // background tile's check means nothing unless its own grid had it.
+    const typeInto = async (name) => {
+      const holder = await page.evaluate((n) => {
+        window.__bytes.length = 0;
+        const tile = [...document.querySelectorAll(".canvas-tile")]
+          .find((t) => t.dataset.session === n);
+        const area = tile && tile.querySelector(".xterm-helper-textarea");
+        if (area) area.focus();
+        const at = document.activeElement && document.activeElement.closest(".canvas-tile");
+        return at ? at.dataset.session : null;
+      }, name);
+      await page.keyboard.type("ab");
+      await wait(50);
+      const bytes = await page.evaluate(() => window.__bytes.slice());
+      bytes.holder = holder;
+      return bytes;
+    };
+    const typedFocused = await typeInto("s2");
+    check("the focused tile sends its keys on its own channel",
+      typedFocused.some((b) => b.name === "s2" && b.n > 0)
+        && typedFocused.every((b) => b.name === "s2"), typedFocused);
+    // s1 came back from stop()/open() without its slot (a restore wakes
+    // nothing, contract 2.2), so its grid's box is hidden and cannot take the
+    // keyboard. A press attaches it; the canvas focus then goes back to s2
+    // while the keyboard is put in s1's grid — a background tile holding the
+    // keyboard, which is the case this check is about.
+    await page.evaluate(() => CanvasPage.focusTile("s1"));
+    await settle();
+    await page.evaluate(() => CanvasPage.focusTile("s2"));
+    await settle();
+    const typedBehind = await typeInto("s1");
+    check("a tile that is not focused sends no keys",
+      typedBehind.holder === "s1" && typedBehind.length === 0,
+      { holder: typedBehind.holder, bytes: typedBehind.slice() });
+
+    // The fit (defect 4): after the tile's box, the space above the grid, or
+    // the window changes, the grid fills its host to within one cell and
+    // draws nothing outside the tile.
+    const measure = (name) => page.evaluate((n) => {
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === n);
+      const xt = tile && tile.querySelector(".xterm");
+      const screen = xt && xt.querySelector(".xterm-screen");
+      const term = window.__terms[n];
+      const grid = term && (term.grid || term.term);
+      if (!xt || !screen || !grid) return { ok: false, why: "no grid" };
+      const host = xt.parentElement;
+      const h = host.getBoundingClientRect();
+      const s = screen.getBoundingClientRect();
+      const t = tile.getBoundingClientRect();
+      const b = document.querySelector("#canvas-view .canvas-board");
+      const br = b ? b.getBoundingClientRect() : null;
+      const cellW = s.width / grid.cols;
+      const cellH = s.height / grid.rows;
+      return {
+        cols: grid.cols, rows: grid.rows, cellW, cellH,
+        host: [Math.round(h.width), Math.round(h.height)],
+        screen: [Math.round(s.width), Math.round(s.height)],
+        gapW: h.width - s.width, gapH: h.height - s.height,
+        inside: s.right <= t.right + 1 && s.bottom <= t.bottom + 1,
+        onBoard: !br || (t.right <= br.right + 1 && t.bottom <= br.bottom + 1
+          && t.left >= br.left - 1 && t.top >= br.top - 1),
+        scroll: host.scrollWidth > host.clientWidth + 1
+          || host.scrollHeight > host.clientHeight + 1,
+      };
+    }, name);
+    // Within one cell of the host on each axis; across, FitAddon also keeps
+    // the scrollbar's 14px free whenever the grid has a scrollback, which the
+    // session screen's grid has too (scrollback 5000, term-fit.js).
+    const SCROLLBAR = 14;
+    const fits = (m) => m && m.cols > 0 && m.inside && !m.scroll
+      && m.gapW >= -1 && m.gapW < m.cellW + SCROLLBAR + 1
+      && m.gapH >= -1 && m.gapH < m.cellH + 1;
+
+    await page.evaluate(() => CanvasPage.focusTile("s1"));
+    await settle();
+    await page.evaluate(() => {
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === "s1");
+      tile.style.width = `${tile.offsetWidth + 180}px`;
+      tile.style.height = `${tile.offsetHeight + 120}px`;
+    });
+    await wait(400);
+    const grown = await measure("s1");
+    check("the grid refits after the tile's box grows", fits(grown), grown);
+
+    await page.evaluate(() => {
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === "s1");
+      const xt = tile.querySelector(".xterm");
+      const filler = document.createElement("div");
+      filler.className = "harness-filler";
+      filler.style.cssText = "height:48px;flex:none";
+      xt.parentElement.parentElement.insertBefore(filler, xt.parentElement);
+    });
+    await wait(400);
+    const squeezed = await measure("s1");
+    check("the grid refits after the space above it changes", fits(squeezed), squeezed);
+
+    await page.setViewportSize({ width: 1000, height: 640 });
+    await wait(500);
+    const narrowed = await measure("s1");
+    check("after the window shrinks the tile stays on the board and the grid fits",
+      fits(narrowed) && narrowed.onBoard, narrowed);
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    await wait(300);
+
+    // A tile that does not hold the size (defect 3): it mirrors the owner's
+    // grid, whatever its shape, and shrinks the glyphs until the whole of it
+    // is inside the tile — the session screen's fitView. No scrollbar, and
+    // no resize sent for a size another viewer holds.
+    const mirrored = await page.evaluate(() => {
+      window.__sent.length = 0;
+      const link = window.__links["s2"];
+      if (!link || !link.onmessage) return { posted: false };
+      link.onmessage({ data: JSON.stringify({ type: "size_owner", owner: false, held: true }) });
+      link.onmessage({ data: JSON.stringify({ type: "resize", cols: 100, rows: 30 }) });
+      return { posted: true };
+    });
+    await wait(400);
+    const foreign = mirrored.posted ? await measure("s2") : { ok: false, why: "no link" };
+    const claims = await page.evaluate(() =>
+      window.__sent.filter((m) => m.name === "s2" && m.type === "resize"));
+    check("a tile without the size mirrors the owner's grid and fits it in the tile",
+      foreign.cols === 100 && foreign.rows === 30 && foreign.inside && !foreign.scroll,
+      foreign);
+    check("a tile without the size does not send a resize", claims.length === 0, claims);
+
+    /* ---- the tile's header (review m-8374a6f6, 지시 4) ----
+
+       A tile's bar is the session screen's bar, painted by the session
+       screen's painter about the tile's session, and carrying only the
+       controls that act on that session from the canvas. */
+    const KEEP = ["term-title", "term-status", "term-pin", "term-life", "term-resume",
+      "term-idle-hold", "term-pause", "term-kill", "term-archive"];
+    const headerOf = (name) => page.evaluate((args) => {
+      const [n, keep] = args;
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === n);
+      const bar = tile && tile.querySelector(".canvas-tile-head .term-header");
+      if (!bar) return null;
+      const shown = (el) => el.getClientRects().length > 0
+        && getComputedStyle(el).visibility !== "hidden";
+      const visible = [...bar.querySelectorAll("[data-sh]")].filter(shown)
+        .map((el) => el.dataset.sh);
+      const ctl = (k) => bar.querySelector(`[data-sh="${k}"]`);
+      const more = ctl("term-more");
+      return {
+        width: Math.round(bar.getBoundingClientRect().width),
+        visible,
+        stray: visible.filter((k) => !keep.includes(k) && k !== "term-more"),
+        glyphs: bar.querySelectorAll("[data-toolbar-glyph]").length,
+        overflowed: bar.querySelectorAll(".toolbar-overflow").length,
+        moreShown: !!(more && shown(more)),
+        resume: ctl("term-resume") && ctl("term-resume").disabled,
+        pause: ctl("term-pause") && ctl("term-pause").disabled,
+        badge: ctl("term-status") && ctl("term-status").textContent,
+      };
+    }, [name, KEEP]);
+
+    const kept = await headerOf("s2");
+    check("a tile's header shows only the controls that act on its session",
+      kept && kept.stray.length === 0
+        && ["term-title", "term-status", "term-pin", "term-kill"].every((k) => kept.visible.includes(k)),
+      kept);
+
+    // The painter is the session screen's: an ended session's bar offers
+    // resume and no pause, as the session screen's does for it.
+    const ended = await headerOf("s3");
+    check("an ended tile's lifecycle group is painted by the session header's painter",
+      ended && ended.resume === false && ended.pause === true && ended.badge === "exited",
+      ended);
+
+    // Wide: the labels stay (the m-f2efaf9b screenshot showed glyphs at
+    // about 1270px).
+    await page.evaluate(() => {
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === "s2");
+      tile.style.width = "1200px";
+    });
+    await wait(400);
+    const wide = await headerOf("s2");
+    check("a wide tile's header shows its labels",
+      wide && wide.width > 1000 && wide.glyphs === 0 && wide.overflowed === 0
+        && !wide.moreShown, wide);
+
+    // Every control left on a tile's bar is pressed: none of them leaves the
+    // canvas (the window head's ⧉ is the way to the session screen).
+    const stays = await page.evaluate(() => {
+      const before = location.hash;
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === "s2");
+      const bar = tile.querySelector(".canvas-tile-head .term-header");
+      const pressed = [];
+      for (const el of bar.querySelectorAll("[data-sh]")) {
+        if (!el.getClientRects().length) continue;
+        el.click();
+        pressed.push(el.dataset.sh);
+      }
+      return { before, after: location.hash, pressed };
+    });
+    check("a press on a tile's header controls leaves location.hash alone",
+      stays.before === stays.after && stays.pressed.length >= 4, stays);
+
+    for (const r of results) {
+      console.log(`${r.ok ? "ok  " : "RED "} ${r.label}`
+        + (r.ok ? "" : ` -- ${JSON.stringify(r.detail)}`));
+    }
+    const red = results.filter((r) => !r.ok);
+    assert.equal(red.length, 0, `${red.length} of ${results.length} checks failed: `
+      + red.map((r) => r.label).join(" | "));
 
     assert.deepEqual(errors, [], "page errors: " + errors.join(" | "));
     console.log(`tile terminal: ${state.tiles.length} tiles, `

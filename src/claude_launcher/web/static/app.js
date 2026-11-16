@@ -197,7 +197,7 @@ async function budgeted(send) {
    claunch-pr-page-api-layer-2aqqn). */
 if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   api,
-  terminal: tileTerminal,
+  terminal: canvasTileTerminal,
   openChannel,
   setLinkFocus,
   // The verbs a tile's header may run against the tile's own session
@@ -209,6 +209,16 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   // read from the daemon's last `/api/daemon` answer. A page that has not read
   // one yet answers 16, which is the daemon's own default.
   maxChannels: () => (daemonCache && Number(daemonCache.max_channels)) || 16,
+  // The session window's 「paused — press to resume」 badge, by the same
+  // function, so a tile the budget stopped looks like a window it stopped.
+  pause: (node, on, onPress) => paintWinPause(node, on, onPress),
+  // A tile's header is painted by the session screen's own painter, about the
+  // tile's session and through the tile mount's lookup (paintHeaderState).
+  header: (name, status, find) => paintHeaderState(name, status, find),
+  // The text-size rule the session window's pill keeps: the bounds, and the
+  // reader's size a tile starts at. Read when a tile asks — these constants
+  // are declared further down this script, after this call has run.
+  font: { min: () => FONT_MIN, max: () => FONT_MAX, size: () => fontSize },
 });
 if (globalThis.PrPage) globalThis.PrPage.create({ api });
 
@@ -231,102 +241,98 @@ function tileSessionAction(verb, name) {
 }
 
 /* One terminal for one canvas tile (contract `claunch-canvas-view-mode-e6w1s`
-   4절 3단계). It is the session screen's own recipe, cut down to what a tile
-   needs: xterm over the tile's box, a fit addon, and the four operators the
-   tile's frame rules call — `resize` guarded (a resize the daemon sent is not
-   echoed back, `applyingRemoteResize`), `fit` for the box, `ownSize` for the
-   tile's claim on the PTY (2.3), and `refitSoon` for the debounce the resize
-   frames share.
+   4절 3단계): the session screen's own grid and size rules (term-fit.js), over
+   the tile's own state instead of this screen's globals. What differs from the
+   session screen arrives in the spec and nowhere else:
 
-   The input path is the tile's focus rule (2.4): only the focused tile's grid
-   takes keys, and its bytes go out on that tile's own channel. A tile that is
-   not focused has `disableStdin: true`, so nothing typed into a background
-   tile can reach a PTY the reader is not looking at. */
-function tileTerminal(spec) {
+     host        the tile's terminal box
+     focused()   whether the reader is on this tile — only that tile's keys
+                 reach its PTY (contract 2.4 「입력」)
+     fontSize()  the tile's text size in px (its head's pill; the page's own
+                 size until the reader moves it)
+
+   The size ownership is the tile's (`owner`/`held`, set by the frames its
+   TermView reads), and starts at "not the owner": nothing is claimed before
+   the daemon's `init` says who holds the size. The input is the tile's
+   channel. The copy installers are the session screen's, per grid. */
+function canvasTileTerminal(spec) {
   const s = spec || {};
-  if (!s.host || typeof Terminal !== "function") return null;
-  const grid = new Terminal({
-    fontFamily: "Cascadia Mono, Consolas, Menlo, monospace",
-    fontSize: 12,
-    theme: { background: "#0a0e14" },
-    // The tile's own scrollback, so the wheel over the main buffer is the
-    // browser's — the session screen's rule, at the tile's smaller size.
-    scrollback: 2000,
-    macOptionClickForcesSelection: true,
-    // Only the focused tile may take a keystroke (contract 2.4 「입력」).
-    disableStdin: true,
-  });
-  const fit = new FitAddon.FitAddon();
-  grid.loadAddon(fit);
-  grid.open(s.host);
-  if (typeof attachGpuRenderer === "function") attachGpuRenderer(grid);
-
+  if (!s.host || !globalThis.TermFit) return null;
+  const fontOf = () => (typeof s.fontSize === "function" && Number(s.fontSize())) || fontSize;
+  const focusedNow = () => (typeof s.focused === "function" ? !!s.focused() : true);
   let link = null;
+  let owner = false;
+  let held = false;
   let applying = false;
   let timer = null;
-  const setLink = (next) => { link = next; };
-
-  const sendable = () => link && link.readyState === WebSocket.OPEN;
-
-  /* Whose window the PTY follows. A tile that holds the size was told so by
-     the `init`/`size_owner` frames; until then this is false, and a resize
-     claims it (contract 2.3: a tile with no owner resumes ownership). */
-  let owns = true;
-
-  function propose() {
-    if (applying) return null;
-    const p = fit.proposeDimensions();
-    return p && p.cols > 0 && p.rows > 0 ? p : null;
-  }
-
-  function ownSize() {
-    const p = propose();
-    if (!p || !sendable()) return;
-    if (!owns) { link.send(JSON.stringify({ type: "steal" })); owns = true; }
-    link.send(JSON.stringify({ type: "resize", cols: p.cols, rows: p.rows }));
-  }
-
-  function fitBox() {
-    if (!grid.element || !grid.element.clientWidth) return;
-    applying = true;
-    try { fit.fit(); } finally { applying = false; }
-  }
-
-  grid.onResize(({ cols, rows }) => {
-    if (applying || !sendable()) return;
-    // One frame per settle, on the same debounce the floating windows use
-    // (contract 2.3 「디바운스」): a drag is dozens of resizes.
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      if (sendable()) link.send(JSON.stringify({ type: "resize", cols, rows }));
-    }, 150);
-  });
-
-  grid.onData((data) => {
-    if (!sendable()) return;
-    link.send(new TextEncoder().encode(data));
-  });
-
-  return {
-    grid,
-    setLink,
-    setOwns: (v) => { owns = !!v; },
-    // A frame the daemon sent: applied locally and never echoed back.
-    guard(fn) {
-      applying = true;
-      try { return fn(); } finally { applying = false; }
+  const sendable = () => (link && link.readyState === WebSocket.OPEN ? link : null);
+  let sizer = null;
+  const built = TermFit.build({
+    host: s.host,
+    fontSize: fontOf(),
+    background: terminalPageBackground(),
+    gpu: typeof attachGpuRenderer === "function" ? attachGpuRenderer : null,
+    // Only the tile the reader is on may type into its session.
+    onData: (data) => {
+      const open = sendable();
+      if (!open || !focusedNow()) return;
+      open.send(new TextEncoder().encode(data));
     },
-    fit: fitBox,
-    ownSize,
+    installs: [
+      typeof installOsc52 === "function" ? installOsc52 : null,
+      typeof installHostCopyRelay === "function" ? installHostCopyRelay : null,
+      typeof installTerminalCommandCopy === "function" ? installTerminalCommandCopy : null,
+    ],
+    onResize: (dims) => { if (sizer) sizer.sendOwnSize(dims); },
+  });
+  if (!built) return null;
+  const { term, fitAddon } = built;
+  sizer = TermFit.sizer({
+    term: () => term,
+    fitAddon: () => fitAddon,
+    link: () => link,
+    fontSize: fontOf,
+    owner: { get: () => owner, set: (v) => { owner = !!v; } },
+    held: { get: () => held, set: (v) => { held = !!v; } },
+    applying: () => applying,
+    canFit: () => !!term.element && s.host.clientWidth > 0 && s.host.clientHeight > 0,
+    onScreen: () => s.host.clientWidth > 0 && s.host.clientHeight > 0,
+  });
+  function guard(fn) {
+    applying = true;
+    try { return fn(); } finally { applying = false; }
+  }
+  return {
+    grid: term,
+    owner: { get: () => owner, set: (v) => { owner = !!v; } },
+    held: { get: () => held, set: (v) => { held = !!v; } },
+    setLink(next) { link = next || null; },
+    guard,
+    // The session screen's two moves: size the session to the box, or show a
+    // grid someone else sized inside it.
+    fit: () => sizer.localFit(),
+    fitView: () => sizer.fitView(),
+    // The tile's text size changed: refit at once, as setFontSize does.
+    setFont() { sizer.setRenderFont(fontOf()); sizer.localFit(); },
     refitSoon(delay) {
       clearTimeout(timer);
-      timer = setTimeout(() => { fitBox(); ownSize(); }, Math.max(0, delay || 150));
+      timer = setTimeout(() => sizer.localFit(), Math.max(0, delay == null ? 150 : delay));
     },
-    // The bytes a channel delivered: after them the tile is the one on screen.
-    writeGrid(bytes) { grid.write(new Uint8Array(bytes)); },
+    // resyncTerminal's rule for a tile: re-assert this box, and say the size
+    // only while this tile holds it.
+    resync() {
+      const open = sendable();
+      if (!open) return;
+      sizer.localFit();
+      if (owner) open.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+      open.send(JSON.stringify({ type: "repaint" }));
+    },
+    stealSize: () => sizer.stealSize(),
+    writeGrid(bytes) { term.write(new Uint8Array(bytes)); },
     dispose() {
       clearTimeout(timer);
-      try { grid.dispose(); } catch { /* already gone */ }
+      link = null;
+      try { term.dispose(); } catch { /* already gone */ }
     },
   };
 }
@@ -3745,17 +3751,20 @@ function syncSessionPinUi() {
       if (typeof observePinTitle === "function") button.title = observePinTitle(name, on);
     }
   }
-  const chip = $("term-pin");
-  if (chip) {
-    const name = typeof currentName === "undefined" ? null : currentName;
-    const on = !!name && isSessionPinned(name);
-    if (typeof chip.setAttribute === "function") {
-      chip.setAttribute("aria-pressed", on ? "true" : "false");
-    }
-    chip.classList.toggle("on", on);
-    chip.title = on ? "unpin this session tab"
-      : "pin this session as a tab";
+  paintPinChip($("term-pin"), typeof currentName === "undefined" ? null : currentName);
+}
+
+/* One header's 📌 for one session: the session screen's (`#term-pin`, the
+   attached session) or a canvas tile's copy (its own session). */
+function paintPinChip(chip, name) {
+  if (!chip) return;
+  const on = !!name && isSessionPinned(name);
+  if (typeof chip.setAttribute === "function") {
+    chip.setAttribute("aria-pressed", on ? "true" : "false");
   }
+  chip.classList.toggle("on", on);
+  chip.title = on ? "unpin this session tab"
+    : "pin this session as a tab";
 }
 
 /* The one verb every pin control calls: the row's 📌, `f` on a focused
@@ -21128,19 +21137,24 @@ function lifeAllows(btn) {
 function syncSessionKillControls(name = currentName) {
   if (!name || name !== currentName) return;
   const session = sessionsCache.find((s) => s.name === name);
+  for (const id of ["term-kill", "m-kill"]) paintKillButton($(id), name);
+}
+
+/* One kill button for one session, from that session's record and its
+   pending press: the session screen's two (header and phone bar) and a
+   canvas tile's copy draw through here. */
+function paintKillButton(button, name) {
+  if (!button) return;
+  const session = sessionsCache.find((s) => s.name === name);
   const state = killControlState(session, killUiState.get(name));
-  for (const id of ["term-kill", "m-kill"]) {
-    const button = $(id);
-    if (!button) continue;
-    button.textContent = state.label;
-    // The header's kill is a segment of the lifecycle group, which also
-    // disables it where the state has no kill to offer (syncTermLife).
-    button.disabled = state.disabled || !lifeAllows(button);
-    button.title = state.title;
-    button.setAttribute("aria-busy", state.phase === "pending" ? "true" : "false");
-    button.classList.toggle("kill-pending", state.phase === "pending");
-    button.classList.toggle("kill-winddown", state.phase === "winddown");
-  }
+  button.textContent = state.label;
+  // The header's kill is a segment of the lifecycle group, which also
+  // disables it where the state has no kill to offer (syncTermLife).
+  button.disabled = state.disabled || !lifeAllows(button);
+  button.title = state.title;
+  button.setAttribute("aria-busy", state.phase === "pending" ? "true" : "false");
+  button.classList.toggle("kill-pending", state.phase === "pending");
+  button.classList.toggle("kill-winddown", state.phase === "winddown");
 }
 
 /* The rail card's half of the same acknowledgement. `k` names a card that
@@ -22433,7 +22447,7 @@ function railCardQuickFork(name) {
    The verdict is kept on each button (data-life-off) because kill's disabled
    state is also written by syncSessionKillControls, and the pause and resume
    handlers re-enable their button when the request settles. */
-function syncTermLife({ exited, paused, held, failed, archived }) {
+function syncTermLife({ exited, paused, held, failed, archived }, find = $) {
   const checked = archived ? "term-archive"
     : !exited ? "term-resume"
     : paused ? "term-pause"
@@ -22448,7 +22462,7 @@ function syncTermLife({ exited, paused, held, failed, archived }) {
     "term-archive": archived,
   };
   for (const [id, disabled] of Object.entries(off)) {
-    const btn = $(id);
+    const btn = find(id);
     if (!btn) continue;
     btn.classList.toggle("hidden", false);
     btn.setAttribute("aria-checked", String(id === checked));
@@ -22457,13 +22471,21 @@ function syncTermLife({ exited, paused, held, failed, archived }) {
   }
 }
 
-function setStatusBadge(status) {
-  const badge = $("term-status");
+/* What one header says about one session (contract
+   `claunch-canvas-view-mode-e6w1s` 4절, review m-8374a6f6 지시 4): the
+   status badge, the controls an ended session has no use for, the lifecycle
+   group, the 📌 and the kill button. `find(id)` is the mount's own lookup —
+   `$` for the session screen's bar, a tile's `SessionHeader` mount for its
+   copy — and `name` is the session that mount is about, so a tile's bar is
+   painted from ITS session and never from the one the screen is attached to.
+   setStatusBadge is this plus what only the session screen has. */
+function paintHeaderState(name, status, find = $) {
+  const badge = find("term-status");
   // Every session is archivable — a live one is ended by the press (see
   // archiveSession). An archived record keeps resume while archive itself
   // disappears, because that transition is the one already done.
   const exited = status === "exited";
-  const record = sessionsCache.find((s) => s.name === currentName) || {};
+  const record = sessionsCache.find((s) => s.name === name) || {};
   const archived = !!record.archived_at;
   // The badge says `paused` for a paused record: the socket's word is still
   // `exited` (and every control below reads that), but the header is where
@@ -22480,19 +22502,29 @@ function setStatusBadge(status) {
   const failed = exited && !held && !!record.failed_at;
   const marker = delayed ? "delayed" : held ? "hold" : failed ? "failed" : paused ? "paused" : "";
   const q = delayed && record.restore_queue;
-  badge.textContent = q ? `queued ${q.rank}/${q.total}` : marker || status;
-  badge.className = `badge ${status}${held && !delayed ? " hold" : ""}${marker && marker !== "hold" ? ` ${marker}` : ""}`;
-  // The rail dot's grade in words (dotTitle): how many rows a busy session
-  // moved in the last minute, how long an idle one has sat. Only when the
-  // poll's record agrees with the socket's word, or the two would contradict.
-  badge.title = typeof dotTitle === "function" && record.status === status
-    ? dotTitle(record) : "";
+  if (badge) {
+    badge.textContent = q ? `queued ${q.rank}/${q.total}` : marker || status;
+    badge.className = `badge ${status}${held && !delayed ? " hold" : ""}${marker && marker !== "hold" ? ` ${marker}` : ""}`;
+    // The rail dot's grade in words (dotTitle): how many rows a busy session
+    // moved in the last minute, how long an idle one has sat. Only when the
+    // poll's record agrees with the socket's word, or the two would contradict.
+    badge.title = typeof dotTitle === "function" && record.status === status
+      ? dotTitle(record) : "";
+  }
   // Rebrief types into a live terminal; on an exited one there is nobody to
   // read it, so the button yields its spot to resume.
-  $("term-rebrief").classList.toggle("hidden", exited);
-  $("term-retro").classList.toggle("hidden", exited);
-  $("term-webdebug")?.classList.toggle("hidden", exited);
-  syncTermLife({ exited, paused, held, failed, archived });
+  find("term-rebrief")?.classList.toggle("hidden", exited);
+  find("term-retro")?.classList.toggle("hidden", exited);
+  find("term-webdebug")?.classList.toggle("hidden", exited);
+  syncTermLife({ exited, paused, held, failed, archived }, find);
+  if (name) {
+    paintPinChip(find("term-pin"), name);
+    paintKillButton(find("term-kill"), name);
+  }
+}
+
+function setStatusBadge(status) {
+  paintHeaderState(currentName, status, $);
   if (typeof syncSessionPinUi === "function") syncSessionPinUi();
   syncSessionKillControls();
   if (typeof syncSessionHandoffControls === "function") syncSessionHandoffControls();
@@ -27315,110 +27347,67 @@ function setFontSize(px) {
   syncZoomControls();
 }
 
-/* The floor for fitView's shrinking, well below FONT_MIN: FONT_MIN is where
-   reading stops being comfortable, this is where a 384-column attach grid
-   still fits a browser panel whole. Unreadably small beats a scrollbar —
-   the grid this size is another viewer's, and this box only surveys it. */
-const VIEW_FONT_MIN = 4;
+/* The size rules of the session screen's terminal live in term-fit.js
+   (`TermFit.sizer`), which a canvas tile uses too (contract
+   `claunch-canvas-view-mode-e6w1s` 4절 3단계, th-0cdcb8). This screen hands
+   it accessors over its own globals — `term`, `fitAddon`, `ws`, `sizeOwner`,
+   `sizeHeld`, `applyingRemoteResize`, `floatFitQuiet` — so every rule reads
+   and writes exactly what it did when the bodies lived here. The names below
+   stay, because the page calls them from a few dozen places.
+
+   Built on first use rather than at load: a function declared above this
+   line may run before the line itself does, and a harness that slices one of
+   these needs only the module and the accessors it names. */
+let screenSizer = null;
+function screenFit() {
+  if (!screenSizer) {
+    screenSizer = TermFit.sizer({
+      term: () => term,
+      fitAddon: () => fitAddon,
+      link: () => ws,
+      fontSize: () => fontSize,
+      owner: { get: () => sizeOwner, set: (v) => { sizeOwner = !!v; } },
+      held: { get: () => sizeHeld, set: (v) => { sizeHeld = !!v; } },
+      applying: () => applyingRemoteResize,
+      quiet: () => floatFitQuiet,
+      canFit: () => canFit(),
+      onScreen: () => terminalOnScreen(),
+      sizeChip: () => renderSizeChip(),
+    });
+  }
+  return screenSizer;
+}
 
 /* What xterm renders with, as distinct from `fontSize`, the size the reader
-   chose: fitView may take the rendering below the choice to fit a foreign
-   grid, and localFit restores the choice before measuring the box. */
+   chose (TermFit's setRenderFont). */
 function setRenderFont(px) {
-  if (term && term.options.fontSize !== px) term.options.fontSize = px;
+  screenFit().setRenderFont(px);
 }
 
-/* Make the grid as it IS fit the box as it is — by shrinking glyphs, never
-   by resizing the session. This is the viewer's move when the grid belongs
-   to someone else (another viewer claimed the size); the promise it keeps is
-   that the terminal never draws outside its box, so the web page never
-   grows a scrollbar. When the grid already fits at the reader's chosen font
-   size, this is a no-op at that size. */
+/* Make the grid as it IS fit the box — by shrinking glyphs, never by
+   resizing the session: the move of a viewer whose grid is someone else's. */
 function fitView() {
-  if (!term || !fitAddon || !terminalOnScreen()) return;
-  let size = fontSize;
-  setRenderFont(size);
-  let p = fitAddon.proposeDimensions();
-  if (!p || (p.cols >= term.cols && p.rows >= term.rows)) return;
-  /* One step per pixel of font is a font change and a measurement each, and
-     a measurement is a style recalculation and a layout of the whole page. A
-     foreign grid (another viewer claimed the size) can be a dozen pixels
-     away, so the loop below ran that many times inside one websocket frame —
-     seven rounds of five recalcs, 657 ms of the renderer's main thread in the
-     2026-11-14 trace (claunch-xi94z). The grid a font size renders is
-     inversely proportional to it (the cell pitch is), so one measurement
-     says where the fit lands: `size * cols / term.cols` and
-     `size * rows / term.rows` are the two ceilings and the lower one is the
-     answer. The loop then settles the cell rounding, and a pixel the
-     estimate left behind is given back — never above the reader's size. */
-  const want = Math.min(size * p.cols / term.cols, size * p.rows / term.rows);
-  const target = Math.max(VIEW_FONT_MIN, Math.min(size - 1, Math.floor(want)));
-  if (target < size) {
-    size = target;
-    setRenderFont(size);
-    p = fitAddon.proposeDimensions();
-  }
-  while (p && size > VIEW_FONT_MIN && (p.cols < term.cols || p.rows < term.rows)) {
-    size -= 1;
-    setRenderFont(size);
-    p = fitAddon.proposeDimensions();
-  }
-  while (p && size < fontSize && size < Math.ceil(want)) {
-    setRenderFont(size + 1);
-    const up = fitAddon.proposeDimensions();
-    if (!up || up.cols < term.cols || up.rows < term.rows) { setRenderFont(size); break; }
-    size += 1;
-    p = up;
-  }
+  screenFit().fitView();
 }
 
-/* The opposite move: size the SESSION to this box, at the reader's chosen
-   font size. Every fit() must pass through here — a fit measured while
-   fitView has the glyphs shrunk would claim a grid far wider than the
-   reader can read.
-
-   A viewer that does not hold the size leaves its grid alone (it mirrors
-   the owner's). While nobody holds it, this box's dimensions are the claim;
-   while another viewer does, nothing is asked at all — a focus or a refit
-   is not a steal, and treating it as one handed the size back and forth
-   between two windows on every click. Taking it is the header's button. */
+/* Size the SESSION to this box at the reader's font size, or — without the
+   size — mirror the owner's grid (fitView) and claim it only while nobody
+   holds it. Every fit passes through here. */
 function localFit() {
-  if (!canFit()) return;
-  if (!sizeOwner) {
-    if (!sizeHeld) requestSize();
-    fitView();
-    return;
-  }
-  setRenderFont(fontSize);
-  fitAddon.fit();
+  screenFit().localFit();
 }
 
-/* Ask the daemon for the session's size, at this box's dimensions, without
-   touching the local grid: if it is granted, the `size_owner` and `resize`
-   frames that follow make this viewer the owner and fit it. */
+/* Ask the daemon for the session's size at this box's dimensions, without
+   touching the local grid. */
 function requestSize() {
-  if (!ws || ws.readyState !== WebSocket.OPEN || !fitAddon) return;
-  setRenderFont(fontSize);
-  const p = fitAddon.proposeDimensions();
-  if (!p || !(p.cols > 0) || !(p.rows > 0)) return;
-  ws.send(JSON.stringify({ type: "resize", cols: p.cols, rows: p.rows }));
+  screenFit().requestSize();
 }
 
-/* What this viewer tells the PTY when its own grid changed size. Wired once
-   per terminal (freshAttach) and called by the floating drag's settle, so the
-   rules live in one place: a resize we applied from a server broadcast is not
-   echoed back, or two viewers (or a stale echo over a high-latency relay)
-   ping-pong forever; a drag's live refit keeps the PTY out of it, because one
-   resize per pointermove reflows the session's TUI dozens of times per drag
-   (claunch-arhf5.1); and only the size owner sizes the session (see
-   localFit). */
+/* What this viewer tells the PTY when its own grid changed size: not an echo
+   of a server resize, not a drag's live refit (floatFitQuiet), and only from
+   the size owner. Wired by freshAttach as the terminal's onResize. */
 function sendOwnSize({ cols, rows }) {
-  if (applyingRemoteResize) return;
-  if (floatFitQuiet) return;
-  if (!sizeOwner) return;
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "resize", cols, rows }));
-  }
+  screenFit().sendOwnSize({ cols, rows });
 }
 
 /* The header's `take size` button: up only while another viewer holds the
@@ -27434,14 +27423,7 @@ function renderSizeChip() {
 /* Take the size from whoever holds it: the session is resized to this
    window, and the other viewers mirror it from now on. */
 function stealSize() {
-  if (!term || !ws || ws.readyState !== WebSocket.OPEN) return;
-  ws.send(JSON.stringify({ type: "steal" }));
-  sizeOwner = true;
-  sizeHeld = true;
-  renderSizeChip();
-  localFit();
-  ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
-  ws.send(JSON.stringify({ type: "repaint" }));
+  screenFit().stealSize();
 }
 
 function syncZoomControls() {
@@ -28643,33 +28625,18 @@ function freshAttach(name) {
   // the header's `details` its close button, so it has to light now.
   markDetailRow();
 
-  term = new Terminal({
-    fontFamily: "Cascadia Mono, Consolas, Menlo, monospace",
-    fontSize: fontSize,
-    theme: { background: terminalPageBackground() },
-    // A real scrollback, like the CLI tab's. It used to be 0, on the reading
-    // that the daemon's history served the wheel instead — but that history
-    // is one or two lines deep for a session running claude (it repaints the
-    // grid rather than scrolling it), so the trade bought nothing and cost
-    // the browser's own scrolling: the scrollbar, the momentum, the touch
-    // drag, PgUp/Home, find-in-page, selection across more than one screen.
-    // On the alternate screen xterm keeps this empty by construction, which
-    // is right — there the program owns the wheel (see handleWheel). This is
-    // for the main buffer: a plain shell, a build log, a session after its
-    // TUI has exited.
-    scrollback: 5000,
-    // A program with mouse tracking on (claude does) takes every drag as a
-    // mouse report, so the browser never gets to select. xterm lets a
-    // modifier force its own selection instead: Shift everywhere but a Mac,
-    // where it is Option — and only with this flag, which defaults to off
-    // (claunch-ekrwr). The selection is xterm's; copying it is left to the
-    // browser's context menu.
-    macOptionClickForcesSelection: true,
-  });
-  fitAddon = new FitAddon.FitAddon();
-  term.loadAddon(fitAddon);
-  term.open($("terminal"));
-  if (typeof attachGpuRenderer === "function") attachGpuRenderer(term);
+  /* The grid is TermFit's recipe (term-fit.js), which a canvas tile builds
+     its own grid with too: the options this screen settled on — a real
+     scrollback of 5000 for the browser's own scrolling on the main buffer,
+     and macOptionClickForcesSelection so Option+drag selects on a Mac while
+     the program tracks the mouse (claunch-ekrwr) — the fit addon, and the
+     GPU renderer. The hooks below are this screen's own. */
+  ({ term, fitAddon } = TermFit.build({
+    host: $("terminal"),
+    fontSize,
+    background: terminalPageBackground(),
+    gpu: typeof attachGpuRenderer === "function" ? attachGpuRenderer : null,
+  }));
   localFit();
 
   // Wired once, for the life of this terminal object: the link swaps sockets
@@ -32153,7 +32120,7 @@ function winSelector(node, sel) {
   return node && typeof node.querySelector === "function" ? node.querySelector(sel) : null;
 }
 
-function paintWinPause(node, on) {
+function paintWinPause(node, on, onPress) {
   if (!node || typeof node.appendChild !== "function") return;
   const badge = winSelector(node, ":scope > .win-pause");
   if (!on) {
@@ -32168,6 +32135,9 @@ function paintWinPause(node, on) {
   fresh.appendChild(el("span", "win-pause-text", WIN_PAUSE_TEXT));
   if (typeof fresh.addEventListener === "function") {
     fresh.addEventListener("click", () => {
+      // A canvas tile's window is not one of this page's floating windows:
+      // its own press (canvas-page.js) is the resume.
+      if (typeof onPress === "function") { onPress(); return; }
       const key = floatWinKeyOf(node);
       if (key) resumeFloatWin(key);
     });
@@ -32525,18 +32495,7 @@ if (typeof ResizeObserver === "function" && $("term-header")) {
    and out of the window, and the column's own split. The refit is debounced
    like every other one, and the guard keeps an observer pass that reports the
    same box from costing a second one. */
-let termBoxW = -1;
-let termBoxH = -1;
-if (typeof ResizeObserver === "function" && $("terminal")) {
-  new ResizeObserver(() => {
-    const box = $("terminal");
-    if (!box) return;
-    if (box.clientWidth === termBoxW && box.clientHeight === termBoxH) return;
-    termBoxW = box.clientWidth;
-    termBoxH = box.clientHeight;
-    refitSoon(60);
-  }).observe($("terminal"));
-}
+if ($("terminal")) TermFit.watch($("terminal"), () => refitSoon(60));
 
 /* One write per gesture, at release: localStorage is not a place to stream
    pointer events into. A pane window keeps its box under its kind; the

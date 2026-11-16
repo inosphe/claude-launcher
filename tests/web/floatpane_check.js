@@ -25,6 +25,12 @@ const assert = require("assert/strict");
 const fs = require("fs");
 const path = require("path");
 
+/* term-fit.js (TermFit) is the page script the session terminal's size rules
+   and grid recipe live in; app.js reads it as a page global, so it is put on
+   this realm's global before any app.js code runs. */
+new Function(require("fs").readFileSync(require("path").join(__dirname,
+  "../../src/claude_launcher/web/static/term-fit.js"), "utf8"))();
+
 const STATIC = path.join(__dirname, "../../src/claude_launcher/web/static");
 const read = (f) => fs.readFileSync(path.join(STATIC, f), "utf8").replace(/\r\n/g, "\n");
 const app = read("app.js");
@@ -843,13 +849,18 @@ check("a shrinking window re-clamps every window, not one",
 // variables no `resize` event follows (claunch-arhf5.1). floatrefit_browser.cjs
 // measures what that costs and what the fix owes; this only holds the wiring
 // in place for the runs that have no playwright.
+// The observer is term-fit.js's (TermFit.watch, shared with a canvas tile):
+// it fires on a real change of the box and app.js refits on it.
+const termFit = read("term-fit.js");
 check("the grid is refit when the box it is drawn in changes",
-      /new ResizeObserver\(\(\) => \{[\s\S]{0,700}refitSoon\(60\);[\s\S]{0,80}\)\.observe\(\$\("terminal"\)\)/.test(app));
+      /TermFit\.watch\(\$\("terminal"\), \(\) => refitSoon\(60\)\)/.test(app)
+      && /new ResizeObserver\(\(\) => \{[\s\S]{0,300}onChange\(\);[\s\S]{0,40}\}\);\s*\n\s*observer\.observe\(box\);/.test(termFit));
 check("...and while a size drag is still moving",
       /mode === "size" && floatDrag\.host\.dataset\.kind === SESSION_WIN\) floatFitLive\(\);/.test(app)
       && /mode === "size" && host\.dataset\.kind === SESSION_WIN\) floatFitSettle\(\);/.test(app));
 check("a drag's live refit keeps the PTY out of it",
-      /function sendOwnSize\(\{ cols, rows \}\) \{[\s\S]{0,300}floatFitQuiet\) return;/.test(app));
+      /function sendOwnSize\(\{ cols, rows \}\) \{[\s\S]{0,300}if \(quiet\(\)\) return;/.test(termFit)
+      && /quiet: \(\) => floatFitQuiet,/.test(app));
 check("the conversation pane's tab press hands over the record's kind",
       /onMode: \(m\) => setPaneMode\(name, rec\.kind, m\)/.test(app));
 // Each panel's own layout scale (claunch-arhf5.1.1, in the column too since
@@ -971,7 +982,7 @@ check("...counting windows, not channels",
       && /const budget = sleeping \? 0 : clampBudget\(opts\.budget\);/.test(poolSrc));
 check("a suspended window keeps its frame and says so",
       /classList\.add\(SUSPENDED_CLASS\)/.test(poolSrc)
-      && /function paintWinPause\(node, on\)/.test(app)
+      && /function paintWinPause\(node, on, onPress\)/.test(app)
       && /\.float-win \.win-pause \{/.test(css)
       && /\.float-win\.win-suspended \{/.test(css));
 check("...and the session's window gives up its stream, not its screen",

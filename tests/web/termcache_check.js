@@ -34,6 +34,12 @@
    inside in the browser. */
 const fs = require("fs");
 const path = require("path");
+
+/* term-fit.js (TermFit) is the page script the session terminal's size rules
+   and grid recipe live in; app.js reads it as a page global, so it is put on
+   this realm's global before any app.js code runs. */
+new Function(require("fs").readFileSync(require("path").join(__dirname,
+  "../../src/claude_launcher/web/static/term-fit.js"), "utf8"))();
 const src = fs.readFileSync(
   process.env.TERMCACHE_APP_JS || path.join(
     __dirname, "..", "..", "src", "claude_launcher", "web", "static", "app.js"),
@@ -233,6 +239,10 @@ function syncTerminalFocus() {}
   /* NB: the live state must be read through getters on the returned object,
      not Object.assign — Object.assign would read each getter once and copy
      its stale value out as a plain property. */
+  // TermFit.build (term-fit.js) reads the page's Terminal and FitAddon
+  // globals, as the browser's page script does.
+  globalThis.Terminal = FakeTerminal;
+  globalThis.FitAddon = FitAddonStub;
   const api = new Function(
     "__record", "$", "document", "Terminal", "FitAddon", "WebSocket",
     "handleFrame", "url", "location", "fontSize",
