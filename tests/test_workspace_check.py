@@ -164,6 +164,38 @@ def test_every_axis_agreeing_is_the_pass(gate, repos, capsys):
     assert "/api/beads/claunch-aaaaa" in client.asked
 
 
+def test_explicit_board_is_used_for_issue_lookup(gate, repos, tmp_path):
+    from urllib.parse import urlencode
+
+    board = tmp_path / "original board"
+    board.mkdir()
+    query = urlencode({"cwd": str(board), "strict": "1"})
+    client = gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        f"/api/beads/claunch-aaaaa?{query}": _issue(repos["mine"]),
+        "/api/sessions": _sessions(),
+    })
+    assert _run(workspace_check, cwd=repos["mine"], **{"board-cwd": board}) == 0
+    assert f"/api/beads/claunch-aaaaa?{query}" in client.asked
+
+
+def test_explicit_board_lookup_failure_cannot_become_a_match(gate, repos):
+    client = gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/sessions": _sessions(),
+    })
+    assert _run(workspace_check, cwd=repos["mine"], **{"board-cwd": repos["mine"]}) == 2
+    assert any("strict=1" in path for path in client.asked)
+
+
+def test_explicit_board_lookup_failure_preserves_measured_mismatch(gate, repos):
+    gate({
+        "/api/sessions/s1": _session(repos["other"]),
+        "/api/sessions": _sessions(),
+    })
+    assert _run(workspace_check, cwd=repos["mine"], **{"board-cwd": repos["mine"]}) == 1
+
+
 def test_an_issue_in_another_repository_is_a_mismatch(gate, repos, capsys):
     gate({
         "/api/sessions/s1": _session(repos["mine"]),
@@ -570,5 +602,5 @@ def test_cli_help_runs_outside_the_launcher_checkout(tmp_path):
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
-    for option in ("--session", "--issue", "--cwd"):
+    for option in ("--session", "--issue", "--cwd", "--board-cwd"):
         assert option in proc.stdout

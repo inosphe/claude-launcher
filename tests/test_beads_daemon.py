@@ -1896,6 +1896,14 @@ def test_an_issue_of_another_board_opens_on_the_board_it_is_on(home, tmp_path, r
             assert doc["issue"]["title"] == "one board over"
             assert shows(repo) and shows(other)
 
+            # A caller that identifies a board must not silently read the
+            # same issue id from another board.
+            runner.calls.clear()
+            resp = await client.get(
+                f"/api/beads/claunch-kg3oe.1.1?cwd={repo}&strict=1", headers=BEARER)
+            assert resp.status == 404
+            assert shows(repo) and not shows(other)
+
             # An id on the board asked about never reads another board.
             runner.calls.clear()
             resp = await client.get(f"/api/beads/gds6-wt1.2?cwd={repo}", headers=BEARER)

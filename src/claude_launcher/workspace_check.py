@@ -80,6 +80,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlencode
 
 from . import daemon_client
 
@@ -184,7 +185,7 @@ class Axis:
         return f"  [{mark}] {self.name}: {self.detail}"
 
 
-def issue_axis(client, issue_id: str, here_repo: str):
+def issue_axis(client, issue_id: str, here_repo: str, board_cwd: str = ""):
     """Axis 1 -- the repository the issue's board and workspace name point at.
 
     Two sources, and they are asked for together because ``GET
@@ -194,11 +195,17 @@ def issue_axis(client, issue_id: str, here_repo: str):
     they do not, this axis does not pick a winner: an issue whose own record
     contradicts itself is a thing for a person to look at, so it reports "not
     measurable" with both values printed.
+
+    When a board directory is supplied, ask the daemon for that board only.
+    Issue identifiers are not unique across boards.
     """
     if not issue_id:
         return Axis("issue", None, "no issue id -- this round has no board record to compare against")
     try:
-        payload = client.get(f"/api/beads/{issue_id}")
+        path = f"/api/beads/{issue_id}"
+        if board_cwd:
+            path += "?" + urlencode({"cwd": os.path.abspath(board_cwd), "strict": "1"})
+        payload = client.get(path)
     except daemon_client.DaemonClientError as exc:
         return Axis("issue", None, f"cannot read {issue_id}: {_oneline(exc)}")
     if not isinstance(payload, dict):
@@ -369,12 +376,18 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
                     help="the round's issue id (default: the one on the session's record)")
     ap.add_argument("--cwd", default="",
                     help="the directory to judge (default: the working directory)")
+    ap.add_argument("--board-cwd", default="",
+                    help="resolve the issue on this directory's board only")
 
 
 def check(args: argparse.Namespace) -> int:
     """Measure the location without starting or modifying the daemon."""
     here = os.path.abspath(args.cwd or os.getcwd())
     here_repo = repo_of(here)
+    board_cwd = getattr(args, "board_cwd", "")
+    if board_cwd and not os.path.isdir(board_cwd):
+        print(f"cannot tell: board directory does not exist: {board_cwd}")
+        return 2
 
     # connect(), not ensure_running(): a check must not start a daemon.
     client = daemon_client.connect()
@@ -395,7 +408,7 @@ def check(args: argparse.Namespace) -> int:
             issue_id = ""
 
     axes = [
-        issue_axis(client, issue_id, here_repo),
+        issue_axis(client, issue_id, here_repo, board_cwd),
         session_axis(client, args.session, here_repo),
         occupancy_axis(client, args.session, here),
     ]
@@ -413,6 +426,9 @@ def check(args: argparse.Namespace) -> int:
             "work in a tree nobody is reviewing."
         )
         return 1
+    if board_cwd and axes[0].ok is None:
+        print("cannot tell: the issue could not be checked on the specified board")
+        return 2
     if not any(a.ok is True for a in axes):
         print(
             "cannot tell: no axis produced a verdict. The location is unjudged, "
