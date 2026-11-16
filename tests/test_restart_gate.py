@@ -1419,3 +1419,15 @@ def test_restart_same_build_does_not_prompt(home, monkeypatch):
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     assert cli_sessions._cmd_daemon(_daemon_args()) == 0
     assert fake.stop_calls == 1
+
+@pytest.mark.parametrize("flag", ["force", "all"])
+def test_clock_marker_does_not_allow_force_or_all_from_session(home, monkeypatch, flag):
+    from claude_launcher import cli_sessions
+    fake = _FakeDaemon()
+    monkeypatch.setattr(cli_sessions, "daemon_client", fake)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s9")
+    monkeypatch.setenv(cli_sessions.restart_notice.RESTART_CLOCK_ENV, "1")
+    args = _daemon_args()
+    setattr(args, flag, True)
+    assert cli_sessions._cmd_daemon(args) == cli_sessions.RESTART_REFUSED
+    assert fake.stop_calls == 0

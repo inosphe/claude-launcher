@@ -2170,7 +2170,10 @@ def _restart_refusal(args: argparse.Namespace) -> Optional[str]:
     """
     with_host = bool(getattr(args, "with_pty_host", False))
     keep_stale = bool(getattr(args, "keep_stale_host", False))
-    if os.environ.get("CLAUNCH_SESSION"):
+    clock_request = (os.environ.get(restart_notice.RESTART_CLOCK_ENV) == "1"
+                     and not getattr(args, "force", False)
+                     and not getattr(args, "all", False))
+    if os.environ.get("CLAUNCH_SESSION") and not clock_request:
         return ("error: daemon restart cannot run inside a managed session; "
                 "nothing was stopped. Run it from an external terminal.")
     if getattr(args, "all", False) and getattr(args, "force", False):
@@ -2357,8 +2360,9 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             return RESTART_REFUSED
         with_host = bool(getattr(args, "with_pty_host", False))
         keep_stale = bool(getattr(args, "keep_stale_host", False))
+        clock_request = os.environ.pop(restart_notice.RESTART_CLOCK_ENV, "") == "1"
         confirmed = os.environ.pop("CLAUNCH_RESTART_MODE_CONFIRMED", "") == "1"
-        if not confirmed:
+        if not confirmed and not (clock_request and os.environ.get("CLAUNCH_SESSION")):
             check = _confirm_all_restart_modes if getattr(args, "all", False) else _confirm_restart_mode
             if not check():
                 print("restart cancelled; nothing was stopped", file=sys.stderr)
@@ -2413,6 +2417,9 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         # the files and both ways forward, before a gate request is filed.
         if _stale_keep_refused(with_host, keep_stale, report):
             return 2
+        if clock_request and os.environ.get("CLAUNCH_SESSION"):
+            return _gated_restart(getattr(args, "reason", None) or "",
+                                  with_pty_host=with_host, keep_stale=keep_stale)
         # The checks above are the ones whose output the operator has to see,
         # so they ran in the shell the operator is looking at. Everything
         # below this line is a stop followed by a start, and this shell does

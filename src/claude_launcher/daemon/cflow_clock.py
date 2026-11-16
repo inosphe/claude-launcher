@@ -63,7 +63,7 @@ from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from .. import store
 from ..cflow import engine as cflow_engine, landing as cflow_landing, model as cflow_model, state as cflow_state
 from ..cflow2 import runtime as cflow2_runtime, store as cflow2_store
-from . import actors, briefing, instance_manifest, landing_route, pools, session_fault, session_procs, status_checks
+from . import actors, briefing, instance_manifest, landing_route, pools, restart_notice, session_fault, session_procs, status_checks
 from . import paths as daemon_paths
 from .session import STATUS_BUSY, STATUS_IDLE, delivery_wake
 
@@ -2114,11 +2114,10 @@ class RestartClock:
         #
         # The command carries the run's scope in CLAUNCH_SESSION, because the
         # restart it performs belongs to that session and not to the person
-        # at the keyboard. A `claunch daemon restart` inside the script reads
-        # the same variable to tell the two apart: set, and the CLI files the
-        # request with the web UI's approval gate and waits for the answer
-        # (`cli_sessions._gated_restart`); unset, and the restart goes out on
-        # the spot, which is the operator's own door. A child of the daemon
+        # at the keyboard. RESTART_CLOCK_ENV identifies this command as the
+        # workflow's restart, so the CLI sends a managed run through the web
+        # approval gate; an ordinary managed session's shell is refused.
+        # A child of the daemon
         # inherits the daemon's environment, where the variable is unset, so
         # every restart this clock ran went out with nobody asked -- the
         # precondition `claunch-028r` wrote down as C-3 and the implementation
@@ -2152,6 +2151,7 @@ class RestartClock:
         if instance is None:
             instance = daemon_paths.instance()
         env = instance_manifest.engine_env(dict(os.environ), instance)
+        env[restart_notice.RESTART_CLOCK_ENV] = "1"
         session = ""
         if scope and scope != cflow_state.DEFAULT_SCOPE:
             env[cflow_state.SESSION_ENV] = scope
