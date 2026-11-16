@@ -2925,6 +2925,13 @@ _LIVE_KEYS = (
     "qa_nudge_max_chars", "jev_model", "jev_base_url", "jev_api_key_env",
     # read by the mega-thread router on every routing (claunch-v5nhp)
     "jev_model_megathread", "jev_model_qa_nudge",
+    # read by daemon/ctxsum.py at every turn end and clock tick
+    # (claunch-5cijd.1)
+    "ctxsum", "ctxsum_segment_max_chars", "ctxsum_segment_max_exchanges",
+    "ctxsum_segment_max_age", "ctxsum_segment_idle",
+    "ctxsum_segment_idle_min_chars", "ctxsum_exchange_max_chars",
+    "ctxsum_jev_min_confidence", "ctxsum_jev_max_chars",
+    "ctxsum_jev_boundary", "ctxsum_summary_length", "jev_model_ctxsum",
     "megathread_threshold_ratio", "megathread_jev_budget_tokens",
     # read by the create form's topic preview (claunch-vz96l), a separate
     # ceiling over the same ledger

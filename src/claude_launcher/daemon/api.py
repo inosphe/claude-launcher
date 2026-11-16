@@ -1011,6 +1011,11 @@ def build_app(
     # After qa_api: the clock reads app["qa"] for the agent's own writes.
     from . import qa_nudge
     qa_nudge.install(app)
+    # Context summaries (daemon/ctxsum.py, claunch-5cijd.1): each session's
+    # conversation summarized as it grows, into its own ledger. Off by
+    # default (daemon.ctxsum); the routes answer either way.
+    from . import ctxsum
+    ctxsum.install(app)
     # Session threads (daemon/threads_api.py, claunch-doj98): sub-topic
     # conversations beside the terminal, typed into the session by id.
     from . import threads_api

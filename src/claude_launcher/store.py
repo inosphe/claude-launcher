@@ -592,8 +592,34 @@ DAEMON_DEFAULTS = {
     # (claunch-v5nhp).
     "jev_model_qa_nudge": "",
     "jev_model_megathread": "jev-latest",
+    "jev_model_ctxsum": "",
     "jev_base_url": "https://api.typesafe.ai",
     "jev_api_key_env": "TYPESAFE_API_KEY",
+    # Context summaries (daemon/ctxsum.py, claunch-5cijd.1, docs/context-
+    # summary.md): at each turn end the session's new chat messages are
+    # filed as exchanges; consecutive exchanges form a segment, and a closed
+    # segment is summarized and folded into the session's cumulative summary
+    # by the llm: backend. Off by default. A segment closes at a cap --
+    # digest characters, exchange count, seconds since it opened, or
+    # ctxsum_segment_idle seconds without a new exchange once it holds
+    # ctxsum_segment_idle_min_chars (300 s is the usual prompt-cache
+    # lifetime: past it the session's next turn is a cold read) -- and, below
+    # the caps, where one Jev Choice per turn end says so with at least
+    # ctxsum_jev_min_confidence. ctxsum_jev_boundary picks what "close"
+    # means: before (the latest exchange starts another subject), after (it
+    # concludes the subject) or both. With no Jev key or a failed call the
+    # caps alone close segments. Read live.
+    "ctxsum": False,
+    "ctxsum_segment_max_chars": 20000,
+    "ctxsum_segment_max_exchanges": 12,
+    "ctxsum_segment_max_age": 7200.0,
+    "ctxsum_segment_idle": 300.0,
+    "ctxsum_segment_idle_min_chars": 3000,
+    "ctxsum_exchange_max_chars": 4000,
+    "ctxsum_jev_min_confidence": 0.6,
+    "ctxsum_jev_max_chars": 8000,
+    "ctxsum_jev_boundary": "before",
+    "ctxsum_summary_length": "default",
     # Mega threads (daemon/megathread_route.py, claunch-v5nhp): one Jev call
     # per member per user message. The budget is a rolling spend ceiling in
     # input tokens over the last 24 hours -- 10M tokens is about $0.42 at

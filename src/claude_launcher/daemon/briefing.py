@@ -1047,8 +1047,14 @@ def briefing_request_headers(cfg: dict) -> Dict[str, str]:
 
 
 async def call_llm(cfg: dict, prompt: str, *, timeout: float = LLM_TIMEOUT,
-                   session: str = "", purpose: str = "") -> LlmAnswer:
+                   session: str = "", purpose: str = "",
+                   feature: str = "briefing") -> LlmAnswer:
     """POST the prompt to the OpenAI-compatible endpoint, return the answer.
+
+    ``feature`` is the usage-ledger feature the call is metered under
+    (:data:`llm_usage.FEATURES`): another module that borrows this backend
+    (``daemon/ctxsum.py``) passes its own so its spend is not counted as
+    briefing spend.
 
     Any transport or shape failure becomes :class:`BriefingError`; the message
     carries at most a snippet of the *response* body — never the request, so
@@ -1078,7 +1084,7 @@ async def call_llm(cfg: dict, prompt: str, *, timeout: float = LLM_TIMEOUT,
         # spent the tokens before the answer turned out unusable
         # (claunch-60y0d, daemon/llm_usage.py).
         llm_usage.record(
-            "briefing", provider=str(cfg.get("provider") or ""),
+            feature, provider=str(cfg.get("provider") or ""),
             endpoint=str(cfg.get("endpoint") or ""), model=str(cfg.get("model") or ""),
             session=session, purpose=purpose, usage=usage, ok=not error,
             error=error, seconds=time.monotonic() - started)
