@@ -74,6 +74,7 @@ argparse 오류는 2.
 | `land --worktree <dir> [--new-pr]` | master 반영(8절). 「한 판 확인」이 닫혀야 돈다. exit 0 은 landed·pr-open |
 | `freeze [--by <세션>]` | `MILESTONE ON MASTER` 뒤 gds6 에 결과 동결 요청 |
 | `base [--no-fetch]` | 묶음의 반영 모드가 읽는 기준 master(local: 로컬 `refs/heads/<base>`, pr: fetch 뒤 `refs/remotes/<remote>/<base>`) |
+| `gds6 <op> [--frame --branch --root --stage --run --timeout --poll]` | 범위 워크플로의 gds6 호출(planner 계약 v2). op 는 `scan`·`design`·`wait`·`status`·`packet`. 연결은 에픽 planner 블록의 `server`·`workspace`·`milestone`. 종료 코드는 5절 「gds6 호출의 종료 코드」다(이 표의 0/1/2 와 다르다) |
 
 ### 한 번만 다른 시험 명령 — 보드의 에픽을 고친다
 
@@ -178,14 +179,29 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
 | 노드 | 하는 일 |
 |---|---|
 | `rebase` | 워커 몫의 planner `repo` 워크트리(`$CLAUNCH_SCRATCH/scope-<범위>`)에 통합 브랜치 끝에서 작업 브랜치를 새로 만든다. 그 SHA 가 설계 기준. 세션 cwd(같은 명세의 워커들이 함께 쓰는 workspace)에서는 브랜치를 바꾸지 않는다(claunch-1yeul) |
-| `design` | `<command> design` → `<command> wait`. 3(결정 대기)이면 설계 진행 화면 주소를 스케줄러에게 보내고 다시 기다린다. 2(연결 불가)는 스케줄러에게 따로 알린다. 6(열린 옛 실행)이나 409 거절이면 옛 실행을 이어 쓰지 않고 출력 그대로 스케줄러에게 「설계 거절」로 올린 뒤 사용자의 답(새 설계 / 재사용 `<run id>`)을 기다린다. 0 이면 `<command> status` 의 설계 기준 줄을 읽고, 실측·브랜치·프레임 판이 이번 값과 다르면 같은 식으로 올린다. 그다음 `<command> packet`. 범위 일감에 `DESIGN <run id> @ <설계 기준 커밋>` 과 설계 기준 줄 코멘트 하나 |
+| `design` | `G design` → `G wait`(`G` = `claunch milestone gds6 --spec <명세>`). 3(결정 대기)이면 설계 진행 화면 주소를 스케줄러에게 보내고 다시 기다린다. 2(연결 불가)는 스케줄러에게 따로 알린다. 6(열린 옛 실행)이나 409 거절이면 옛 실행을 이어 쓰지 않고 출력 그대로 스케줄러에게 「설계 거절」로 올린 뒤 사용자의 답(새 설계 / 재사용 `<run id>`)을 기다린다. 0 이면 `G status` 의 설계 기준 줄을 읽고, 실측·브랜치·프레임 판이 이번 값과 다르면 같은 식으로 올린다. 그다음 `G packet`. 범위 일감에 `DESIGN <run id> @ <설계 기준 커밋>` 과 설계 기준 줄 코멘트 하나 |
 | `build` | 구현·시험. 결과 커밋은 이 런에서 새로 만든다. 이미 있는 커밋을 넣으려면 스케줄러를 거쳐 사용자 승인을 받는다. 범위 밖 전제를 발견하면 선행 이슈를 만들어 범위를 막고 `blocked` 로 돌아간다 |
 
 돌려주는 값: 범위 id, 워커 결과 SHA, 설계 기준 SHA(`base_sha` — 설계 기준 줄의 커밋. rebase 의
 SHA 가 아니다), 작업 출발점(`start_sha` — rebase 의 SHA), 설계 id, partial, 소요 시간(초),
 컨텍스트 사용량, 세부 일감 수.
 
-gds6 명령(`gds6-worker`)의 종료 코드:
+### gds6 호출의 종료 코드 — planner 계약 v2
+
+`claunch milestone gds6` 는 gds6 HTTP 엔드포인트를 직접 부른다(gds6 `notes/planner-contract-v2.md`,
+gds6-szil.24.13, claunch-n73rk). 계약 v1 은 `planner.command`(`gds6-worker`)를 실행해 그 종료
+코드를 읽었다. 그 명령은 워커 머신의 PATH 에 있어야 했고(gds6-szil.24.5·24.16) 명세에 이
+머신의 경로가 남았다. v2 에서는 명령을 설치하지 않는다. 부르는 주소는 계약 표의 scan
+(`POST /api/scan`)·milestone(`GET /api/milestones/<m>`)·design(`POST /api/delivery`)·run
+(`GET /api/delivery/<run>`)·packet(`GET /api/delivery/<run>/packet`)이고, 결정에 답하는 주소
+(`answer`·`approve`·`reject`·`skip`·`next`·`stop`)는 부를 수 없다(`planner_http.CONTRACT`).
+닿지 못함은 연결 실패와 `error` 없는 502·504 이고, 그 밖의 2xx 아닌 응답은 거절이다.
+run 응답의 판정은 위에서부터 처음 맞는 줄이다: `status == done` → 0(끝), `phase == failed`
+또는 `status == stopped` → 1(멈춤, `job.error` 를 보인다), `phase == reviewing` 이고
+`questions > 0` → 3(결정 대기), 그 밖 → 진행 중(`wait` 는 다시 읽는다).
+design 이 409 를 받으면 몸의 `open_run` 으로 가른다. 있으면 6(열린 옛 실행)이다. 없으면 그
+갈래·루트의 실측이 없다는 뜻이라 scan 을 한 번 부르고 다시 요청한다. 다시 409 면 1 이다.
+종료 코드와 출력 줄은 참고 구현 `gds6-worker` 와 같다:
 
 | 코드 | 뜻 | `milestone-scope-v2` 의 처리 |
 |---|---|---|
@@ -217,12 +233,11 @@ sched (coordinator, milestone-scheduler-v2)   ← 이슈 없음, 시작 입력 s
 - Fleet 에서 정하는 값은 에픽, 워커 수, 프로필이다. 에픽은 선언된 입력 `epic` 으로 고른다.
   후보는 고른 workspace 보드의 열린 마일스톤 에픽이고, 값(명세 이름)은 `as: spec` 으로 루트 런의
   시작 입력 `spec` 이 된다(`docs/fleet.md` 1a·4a절). 오프닝 태스크는 선택 사항이다.
-- `candidate_test`·`command`·`server`·`repo`·`base_branch`·`integration_branch` 는 에픽의
+- `candidate_test`·`server`·`workspace`·`repo`·`base_branch`·`integration_branch` 는 에픽의
   planner 블록에서 읽어 실행 폼에 표시만 한다. 바꾸려면 2절의 `claunch milestone planner --set`
   으로 보드의 에픽을 고친다.
 - 마일스톤 명세를 import 하면 그 에픽의 실행 제안이 자동으로 만들어진다(`docs/fleet.md` 7a절).
-- 시작 전 사전 점검: 에픽이 하나 찾아지는가, `planner.command` 를 실행할 수 있는가,
-  `planner.server` 가 응답하는가, `planner.repo` 가 있는가, 워커가 `planner.candidate_test` 를
+- 시작 전 사전 점검: 에픽이 하나 찾아지는가, `planner.server` 가 응답하는가, `planner.repo` 가 있는가, 워커가 `planner.candidate_test` 를
   `planner.repo` 에서 실행할 수 있는가. 에픽에 `candidate_test` 가 없으면 실패 문장이 고칠 에픽
   본문 줄과 `planner --set` 명령을 적는다. 하나라도 실패하면 시작 버튼이 비활성이고 데몬도 거절한다.
 - 루트는 `issue: none` 이라 에픽을 만들지 않는다. 같은 명세 이름으로 다시 실행해도 보드에

@@ -52,10 +52,31 @@ def test_the_worker_side_has_no_choice_and_calls_only_the_scope_run():
 def test_the_worker_side_names_no_planner_answer_command():
     used = set()
     for name in ("milestone-worker-v2", "milestone-scope-v2"):
-        used |= set(re.findall(r"<command> (\w+)", text(name)))
+        used |= set(re.findall(r"`G (\w+)", text(name)))
     # status is a read: design reads the run's 설계 기준 line from it.
     assert used == {"design", "wait", "status", "packet"}
     assert used <= PLANNER_COMMANDS and not used & ANSWERS
+
+
+def test_the_planner_is_called_over_http_and_never_through_planner_command():
+    """Planner contract v2 (claunch-n73rk): the scope run and the scheduler
+    call ``claunch milestone gds6`` (the planner's HTTP endpoints); no step
+    runs ``planner.command``."""
+    for name in NAMES:
+        assert "<command>" not in text(name), name
+    scope = " ".join(text("milestone-scope-v2").split())
+    assert "`G` = `claunch milestone gds6 --spec ${params.spec}`" in scope
+    sched = " ".join(text("milestone-scheduler-v2").split())
+    assert "claunch milestone gds6 --spec ${data.inputs.spec} scan --root" in sched
+    from claude_launcher import cli_milestone
+    import argparse
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers(dest="cmd"))
+    for op in PLANNER_COMMANDS:
+        assert p.parse_args(["milestone", "gds6", "--spec", "s", op]).op == op
+    for op in ANSWERS:
+        with pytest.raises(SystemExit):
+            p.parse_args(["milestone", "gds6", "--spec", "s", op])
 
 
 def test_the_scheduler_names_the_fixed_query_without_recursion():

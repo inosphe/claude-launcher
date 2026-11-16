@@ -91,7 +91,7 @@ def test_the_builtin_presets_carry_a_valid_declaration():
     assert [i["name"] for i in fleet.declared_inputs(MILESTONE)] == ["epic"]
     assert fleet.run_input(fleet.declared_inputs(MILESTONE)[0]) == "spec"
     assert [c["id"] for c in MILESTONE["preflight"]] == [
-        "epic", "planner-command", "planner-server", "planner-repo", "candidate-test"]
+        "epic", "planner-server", "planner-repo", "candidate-test"]
     assert "task_input" not in MILESTONE["root"]
 
 
@@ -215,7 +215,7 @@ def test_every_check_passes_on_a_ready_milestone(tmp_path):
     board = Board([_epic("sz-M1", _planner(tmp_path))])
     rows = fleet_preflight.preflight(MILESTONE, _launch(), board, http=_ok_http)
     assert [(r["id"], r["ok"]) for r in rows] == [
-        ("epic", True), ("planner-command", True), ("planner-server", True),
+        ("epic", True), ("planner-server", True),
         ("planner-repo", True), ("candidate-test", True)], rows
 
 
@@ -223,7 +223,7 @@ def test_a_missing_epic_fails_the_epic_check_and_what_needs_its_planner(tmp_path
     rows = {r["id"]: r for r in fleet_preflight.preflight(
         MILESTONE, _launch(spec="nope"), Board([]), http=_ok_http)}
     assert rows["epic"]["ok"] is False and "no milestone epic" in rows["epic"]["detail"]
-    for cid in ("planner-command", "planner-server", "planner-repo", "candidate-test"):
+    for cid in ("planner-server", "planner-repo", "candidate-test"):
         assert rows[cid]["ok"] is False and "no value for planner." in rows[cid]["detail"]
 
 
@@ -239,16 +239,20 @@ def test_an_epic_without_a_candidate_test_says_what_to_record(tmp_path):
     assert detail.startswith("no value for planner.candidate_test")
     assert "## 계획 도구 연결" in detail and "candidate_test 줄" in detail
     assert "claunch milestone planner --spec sz-M1 --set candidate_test=" in detail
-    assert all(rows[c]["ok"] for c in ("epic", "planner-command", "planner-repo"))
+    assert all(rows[c]["ok"] for c in ("epic", "planner-repo"))
 
 
-def test_a_missing_command_fails_its_check_alone(tmp_path):
-    board = Board([_epic("sz-M1", _planner(tmp_path, command="gds6-worker-nowhere design"))])
-    rows = {r["id"]: r for r in fleet_preflight.preflight(
-        MILESTONE, _launch(), board, http=_ok_http)}
-    assert rows["planner-command"]["ok"] is False
-    assert "gds6-worker-nowhere: not found on PATH" in rows["planner-command"]["detail"]
-    assert all(rows[c]["ok"] for c in ("epic", "planner-server", "planner-repo", "candidate-test"))
+def test_an_epic_without_a_planner_command_launches(tmp_path):
+    """Planner contract v2 (claunch-n73rk): the scope workflow calls the
+    planner over HTTP (claunch milestone gds6), so a command missing from
+    PATH, or none at all, is not a preflight failure."""
+    for planner in (_planner(tmp_path, command="gds6-worker-nowhere design"),
+                    {k: v for k, v in _planner(tmp_path).items() if k != "command"}):
+        rows = fleet_preflight.preflight(MILESTONE, _launch(), Board([_epic("sz-M1", planner)]),
+                                         http=_ok_http)
+        assert [(r["id"], r["ok"]) for r in rows] == [
+            ("epic", True), ("planner-server", True), ("planner-repo", True),
+            ("candidate-test", True)], rows
 
 
 def test_the_server_repo_and_test_checks_each_fail_on_their_own(tmp_path):

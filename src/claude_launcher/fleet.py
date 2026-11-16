@@ -87,7 +87,7 @@ DEFAULT_FROM = ("planner",)
 #: only points at it. Label per field, in display order.
 PLANNER_SHOWN = (
     ("candidate_test", "병합 후보 시험 명령"),
-    ("command", "계획 도구 명령"),
+    ("workspace", "계획 도구 워크스페이스"),
     ("server", "계획 도구 서버"),
     ("repo", "저장소"),
     ("base_branch", "시작 브랜치"),
@@ -202,10 +202,6 @@ preflight:
     label: workspace 보드에서 마일스톤 에픽이 1개 찾아진다
     check: epic
     input: epic
-  - id: planner-command
-    label: planner.command 를 실행할 수 있다
-    check: which
-    value: "{planner.command}"
   - id: planner-server
     label: planner.server 가 응답한다
     check: http

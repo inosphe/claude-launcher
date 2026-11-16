@@ -254,11 +254,10 @@ planner:
   repo: /work/shelter               # 코드 저장소
   base_branch: master               # 기준 브랜치
   integration_branch: milestone/shelter-M1   # 통합 브랜치
-  command: gds6-work                # 워커가 부를 명령 이름
 ```
 
 스케줄러가 쓰는 선택 키 하나가 있다: `candidate_test` — 병합 후보에서 돌릴 시험 명령
-(`docs/milestone.md` 3절). 위 열 칸과 달리 검사하지 않는다. 이 값은 에픽 본문에 기록된 것
+(`docs/milestone.md` 3절). 위 아홉 칸과 달리 검사하지 않는다. 이 값은 에픽 본문에 기록된 것
 하나만 쓰인다. Fleet 실행 폼은 이 값을 표시만 하고, 다른 명령이 필요하면
 `claunch milestone planner --spec <이름> --set candidate_test='<명령>'` 으로 보드의 에픽을
 고친다(`docs/milestone.md` 2절 「한 번만 다른 시험 명령」). 고친 뒤 같은 명세를 다시 import
@@ -270,12 +269,17 @@ planner:
 `command` 를 프로젝트 설정에서 채운다(gds6-4e7m CONTRACT v1) — 그래서 import 가 낸 Fleet 제안이
 `no value for planner.candidate_test` 로 거절되지 않는다.
 
+`command`(계약 v1 의 `gds6-worker` 명령)는 planner 계약 v2(claunch-n73rk)부터 필수가 아니다.
+범위 워크플로는 `claunch milestone gds6` 로 `server`·`workspace`·`milestone` 의 HTTP
+엔드포인트를 직접 부르고(`docs/milestone.md` 5절 「gds6 호출의 종료 코드」), Fleet 사전 점검도
+그 명령을 찾지 않는다. 있으면 다른 키처럼 그대로 실어 나른다.
+
 마일스톤 명세의 import 는 스케줄러와 워커를 만들지 않는다. 끝에 그 에픽의 Fleet `milestone` 실행 제안을
 하나 내고, 사람이 알림 카드에서 워커 수와 프로필을 확인해 시작한다(`docs/fleet.md` 7a절).
 에픽이 닫혔거나 열린 범위가 없거나, 같은 에픽의 제안이 대기 중이거나 스케줄러가 이미 돌고
 있으면 제안을 내지 않고 그 이유를 돌려준다.
 
-claunch 는 이 절을 **해석하지 않는다.** 위 열 칸이 있는지(`format` 은 정수, 나머지는 빈칸
+claunch 는 이 절을 **해석하지 않는다.** 위 아홉 칸이 있는지(`format` 은 정수, 나머지는 빈칸
 아닌 문자열)만 검사하고, 다른 키는 그대로 실어 나른다. **인증 정보는 받지 않는다**: 키 이름의
 마디(`_ - .`·대소문자 경계로 자른 것)가 `token`·`secret`·`secrets`·`password`·`passwd`·`pwd`·
 `credential`·`credentials`·`auth`·`authorization`·`cookie`·`cookies`·`bearer`·`apikey` 이거나
