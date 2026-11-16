@@ -768,6 +768,7 @@ BROWSER_CHECKS = [
         "sessionheader_browser.cjs",
         "headerbindings_browser.cjs",
         "tileheader_browser.cjs",
+        "canvastile_browser.cjs",
         "toolbaroverflow_browser.cjs",
         "toolbarrefit_browser.cjs",
         "observer_browser.cjs",

@@ -195,8 +195,141 @@ async function budgeted(send) {
    re-login above; a module that built its own fetch spent neither
    (canvas-page.js did — claunch-canvas-implement-lntx1.2; pr-page.js did —
    claunch-pr-page-api-layer-2aqqn). */
-if (globalThis.CanvasPage) globalThis.CanvasPage.create({ api });
+if (globalThis.CanvasPage) globalThis.CanvasPage.create({
+  api,
+  terminal: tileTerminal,
+  openChannel,
+  setLinkFocus,
+  // The verbs a tile's header may run against the tile's own session
+  // (`canvas-page.js` TILE_ACTIONS). Each one is already parameterised by
+  // name here; handing them over by name is what lets a tile's control act on
+  // its own session instead of on whatever the session screen shows.
+  action: tileSessionAction,
+  // The ceiling the canvas sizes its budget against (contract 2.1 「Tmax」),
+  // read from the daemon's last `/api/daemon` answer. A page that has not read
+  // one yet answers 16, which is the daemon's own default.
+  maxChannels: () => (daemonCache && Number(daemonCache.max_channels)) || 16,
+});
 if (globalThis.PrPage) globalThis.PrPage.create({ api });
+
+/* A session-scoped verb a canvas tile's header runs, by name (`verb`), against
+   the tile's own session. Only the verbs whose implementation already takes a
+   session name are here: the rest of the header's controls read `currentName`
+   and would act on the session screen's session from a tile, so a tile opens
+   the session screen for those instead (canvas-page.js). */
+function tileSessionAction(verb, name) {
+  if (!name) return undefined;
+  switch (verb) {
+    case "kill": return killSession(name);
+    case "hold": return holdSession(name);
+    case "pause": return pauseSession(name);
+    case "archive": return archiveSession(name);
+    case "resume": return respawnSession(name);
+    case "pin": return toggleSessionPin(name);
+    default: return undefined;
+  }
+}
+
+/* One terminal for one canvas tile (contract `claunch-canvas-view-mode-e6w1s`
+   4절 3단계). It is the session screen's own recipe, cut down to what a tile
+   needs: xterm over the tile's box, a fit addon, and the four operators the
+   tile's frame rules call — `resize` guarded (a resize the daemon sent is not
+   echoed back, `applyingRemoteResize`), `fit` for the box, `ownSize` for the
+   tile's claim on the PTY (2.3), and `refitSoon` for the debounce the resize
+   frames share.
+
+   The input path is the tile's focus rule (2.4): only the focused tile's grid
+   takes keys, and its bytes go out on that tile's own channel. A tile that is
+   not focused has `disableStdin: true`, so nothing typed into a background
+   tile can reach a PTY the reader is not looking at. */
+function tileTerminal(spec) {
+  const s = spec || {};
+  if (!s.host || typeof Terminal !== "function") return null;
+  const grid = new Terminal({
+    fontFamily: "Cascadia Mono, Consolas, Menlo, monospace",
+    fontSize: 12,
+    theme: { background: "#0a0e14" },
+    // The tile's own scrollback, so the wheel over the main buffer is the
+    // browser's — the session screen's rule, at the tile's smaller size.
+    scrollback: 2000,
+    macOptionClickForcesSelection: true,
+    // Only the focused tile may take a keystroke (contract 2.4 「입력」).
+    disableStdin: true,
+  });
+  const fit = new FitAddon.FitAddon();
+  grid.loadAddon(fit);
+  grid.open(s.host);
+  if (typeof attachGpuRenderer === "function") attachGpuRenderer(grid);
+
+  let link = null;
+  let applying = false;
+  let timer = null;
+  const setLink = (next) => { link = next; };
+
+  const sendable = () => link && link.readyState === WebSocket.OPEN;
+
+  /* Whose window the PTY follows. A tile that holds the size was told so by
+     the `init`/`size_owner` frames; until then this is false, and a resize
+     claims it (contract 2.3: a tile with no owner resumes ownership). */
+  let owns = true;
+
+  function propose() {
+    if (applying) return null;
+    const p = fit.proposeDimensions();
+    return p && p.cols > 0 && p.rows > 0 ? p : null;
+  }
+
+  function ownSize() {
+    const p = propose();
+    if (!p || !sendable()) return;
+    if (!owns) { link.send(JSON.stringify({ type: "steal" })); owns = true; }
+    link.send(JSON.stringify({ type: "resize", cols: p.cols, rows: p.rows }));
+  }
+
+  function fitBox() {
+    if (!grid.element || !grid.element.clientWidth) return;
+    applying = true;
+    try { fit.fit(); } finally { applying = false; }
+  }
+
+  grid.onResize(({ cols, rows }) => {
+    if (applying || !sendable()) return;
+    // One frame per settle, on the same debounce the floating windows use
+    // (contract 2.3 「디바운스」): a drag is dozens of resizes.
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (sendable()) link.send(JSON.stringify({ type: "resize", cols, rows }));
+    }, 150);
+  });
+
+  grid.onData((data) => {
+    if (!sendable()) return;
+    link.send(new TextEncoder().encode(data));
+  });
+
+  return {
+    grid,
+    setLink,
+    setOwns: (v) => { owns = !!v; },
+    // A frame the daemon sent: applied locally and never echoed back.
+    guard(fn) {
+      applying = true;
+      try { return fn(); } finally { applying = false; }
+    },
+    fit: fitBox,
+    ownSize,
+    refitSoon(delay) {
+      clearTimeout(timer);
+      timer = setTimeout(() => { fitBox(); ownSize(); }, Math.max(0, delay || 150));
+    },
+    // The bytes a channel delivered: after them the tile is the one on screen.
+    writeGrid(bytes) { grid.write(new Uint8Array(bytes)); },
+    dispose() {
+      clearTimeout(timer);
+      try { grid.dispose(); } catch { /* already gone */ }
+    },
+  };
+}
 
 /* ---- the link log (claunch-xbdy7) ----
 
@@ -421,6 +554,11 @@ function openControlSocket() {
     // A terminal that reconnected while this socket was down did so on a
     // socket of its own; move it onto a channel now there is one again.
     if (typeof linkPreferChannel === "function") linkPreferChannel();
+    // And the canvas reattaches the tiles that hold a budget slot, once, here
+    // (contract `claunch-canvas-view-mode-e6w1s` 2.2 「1006」): the control
+    // socket's own onopen is the one place a canvas comes back, so a tile
+    // carries no retry counter of its own.
+    if (globalThis.CanvasPage) globalThis.CanvasPage.reattach();
   };
   sock.onmessage = (ev) => controlMessage(sock, ev);
   sock.onclose = (ev) => controlClosed(sock, ev);
@@ -1341,23 +1479,42 @@ class ChannelLink {
 }
 
 /* Attach `name` on a fresh channel, or null when the control socket is not
-   up to carry one. The caller falls back to a socket of its own. */
+   up to carry one. The caller falls back to a socket of its own.
+
+   The three options of contract `claunch-canvas-view-mode-e6w1s` 2.2 ride
+   here: `focused`, `wake` and `visit`. Absent means the behaviour every
+   caller had before the canvas (all true), so the session screen and
+   `claunch attach` are untouched; only a canvas tile says otherwise. */
 function openChannel(name, opts) {
   if (!controlUp()) return null;
   const ch = (channelSeq = (channelSeq + 1) & 0xffff) || (channelSeq = 1);
   const link = new ChannelLink(ch, name);
   channelLinks.set(ch, link);
+  const o = opts || {};
+  const frame = {
+    type: "attach", ch, session: name,
+    scrollback: !!o.scrollback,
+    overlay: !!o.overlay,
+  };
+  for (const key of ["focused", "wake", "visit", "steal"]) {
+    if (typeof o[key] === "boolean") frame[key] = o[key];
+  }
   try {
-    controlSock.send(JSON.stringify({
-      type: "attach", ch, session: name,
-      scrollback: !!(opts && opts.scrollback),
-      overlay: !!(opts && opts.overlay),
-    }));
+    controlSock.send(JSON.stringify(frame));
   } catch {
     channelLinks.delete(ch);
     return null;
   }
   return link;
+}
+
+/* Tell the daemon whether this channel is the one a person is reading
+   (contract 2.4 「focused」). The session screen sends the same frame for its
+   one socket (setTerminalFocus); a tile sends it for its own link when the
+   canvas moves focus between tiles. */
+function setLinkFocus(link, focused) {
+  if (!link || link.readyState !== WebSocket.OPEN) return;
+  link.send(JSON.stringify({ type: "focus", focused: !!focused }));
 }
 
 /* One binary frame off the control socket: the channel id, then the bytes a

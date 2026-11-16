@@ -263,7 +263,8 @@ check("the canvas is a page the router knows",
 check("the dashboard's poll repaints the canvas it already feeds",
       /if \(globalThis\.CanvasPage\) globalThis\.CanvasPage\.refresh\(\);/.test(app), true);
 check("app.js hands the canvas its request layer at load",
-      /if \(globalThis\.CanvasPage\) globalThis\.CanvasPage\.create\(\{ api \}\);/.test(app), true);
+      /if \(globalThis\.CanvasPage\) globalThis\.CanvasPage\.create\(\{\s*\n\s*api,/
+        .test(app), true);
 
 /* ---- opening a session -------------------------------------------------- */
 {

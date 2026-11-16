@@ -4739,6 +4739,29 @@ body.split-float #term-wf {
   padding: 6px 8px; color: #c9d1d9; background: #0a0e14; border-radius: 6px;
 }
 .canvas-tile-capture[hidden] { display: none; }
+/* The live grid (contract 4절 3단계): a real xterm in the tile, so what a
+   reader sees is the session drawing rather than a rendered capture. It takes
+   the same box the capture did and scrolls inside it, never growing the tile. */
+.canvas-tile-term {
+  flex: 1 1 auto; min-height: 0; overflow: hidden;
+  background: #0a0e14; border-radius: 6px; padding: 2px 6px;
+}
+.canvas-tile-term[hidden] { display: none; }
+/* The session header, mounted per tile (contract 4절 단계 A/B). It sits above
+   the tile's own SplitFrame head, where the session screen has it, and its
+   controls give up their labels to the ⋯ the same way the screen's bar does
+   (toolbar.js fits each mount to its own column). The copy carries `data-sh`
+   names instead of ids, so `#term-header`'s own rules do not reach it — the
+   generated mirror block below does. */
+.canvas-tile-head { flex: none; min-width: 0; }
+.canvas-tile-head .term-header {
+  padding: 5px 8px; font-size: 12px; gap: 6px;
+  background: #11151b; border-bottom: 1px solid #2a2e36;
+}
+/* A tile the reader is not on keeps its header readable but visibly not the
+   one in use: the session the header controls act on is the focused tile's,
+   and a bar that looks equally live on every tile says otherwise. */
+.canvas-tile:not(.focused) .canvas-tile-head .term-header { opacity: .62; }
 /* The state word a tile shows below its screen (contract 4절). */
 .canvas-tile-state { color: #7d8590; font-size: 12px; padding: 6px 2px; }
 .canvas-tile-state[data-state="running"] { color: #3fb950; }
