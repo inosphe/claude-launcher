@@ -1286,10 +1286,8 @@ def _asked(chart, wrapper):
 
 
 #: The one ``chooser: user`` choose this definition keeps (claunch-dsr4o).
-#: A person's questions go through ask-user (63d53352, claunch-yq80p.8); that
-#: commit already left workspace-gate an approval because "holding is not an
-#: answer, so it is not a decision with two or more options". test-skip-gate
-#: is the same kind: a stop button open beside the running tests loop, not a
+#: The decisions listed above go through ask-user (63d53352, claunch-yq80p.8).
+#: test-skip-gate is a stop button open beside the running tests loop, not a
 #: decision with a brief -- ask-user would add an ask-frame task next to the
 #: tests and hold the run in waiting_approval for as long as they run. Named
 #: exactly; no pattern or prefix match.

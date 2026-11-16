@@ -455,6 +455,27 @@ def test_fields_the_parent_does_not_declare_are_left_out(tmp_path):
     assert "pr_url" not in _items(lead, "lead")["c-1"]
 
 
+def test_invalid_work_location_refuses_landing_before_routing(tmp_path):
+    lead, work = _dirs(tmp_path)
+    _start(lead, LEAD, "lead")
+    mgr = Manager(Session("lead", lead), Session("w1", work, parent="lead"))
+    ok, detail = _push(mgr, work, facts=dict(FACTS, work_location_error="checkout missing"))
+    assert not ok
+    assert "checkout missing" in detail
+    assert not _items(lead, "lead")
+
+
+def test_landing_record_must_match_selected_worktree(tmp_path, monkeypatch):
+    lead, work = _dirs(tmp_path)
+    _start(lead, LEAD, "lead")
+    mgr = Manager(Session("lead", lead), Session("w1", work, parent="lead"))
+    monkeypatch.setattr(cflow2_triggers, "landing_checkout", lambda cwd, scope: str(lead))
+    ok, detail = _push(mgr, work, facts=dict(FACTS, selected_worktree=str(work)))
+    assert not ok
+    assert "does not match the selected worktree" in detail
+    assert not _items(lead, "lead")
+
+
 def test_no_parent_session_is_a_skip(tmp_path):
     lead, work = _dirs(tmp_path)
     ok, detail = _push(Manager(Session("w1", work)), work)

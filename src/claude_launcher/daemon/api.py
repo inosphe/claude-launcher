@@ -6612,14 +6612,25 @@ async def _operator_work(app, sessions) -> dict:
     names = [session.sdef.name for session in sessions]
 
     def recorded():
+        from . import work_location
+        checkouts = {}
+        for s in sessions:
+            try:
+                record = work_location.read(s.sdef.name)
+                checkouts[s.sdef.name] = (work_location.validated(s.sdef.name, s.sdef.cwd)
+                                          if record else
+                                          s.info().get(work_checkout.FIELD) or _session_cwd(s))
+            except work_location.WorkLocationError:
+                checkouts[s.sdef.name] = ""
         return (status_checks.digests(names),
-                {s.sdef.name: session_prs.for_session(_session_cwd(s), s.sdef.name) for s in sessions})
+                {s.sdef.name: session_prs.for_session(_session_cwd(s), s.sdef.name) for s in sessions},
+                checkouts)
 
-    digests, prs = await asyncio.to_thread(recorded)
+    digests, prs, checkouts = await asyncio.to_thread(recorded)
     out = {}
     for session in sessions:
         name = session.sdef.name
-        checkout = session.info().get(work_checkout.FIELD) or _session_cwd(session)
+        checkout = checkouts[name]
         out[name] = {"checks": [c for c in digests.get(name) or [] if isinstance(c, dict)], "issue": None,
                      "branch": _branch_of(checkout), "prs": prs.get(name) or []}
         if board is None or not board.available() or not session.sdef.cwd:
@@ -12885,7 +12896,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
             # kept on disk and brought up to date only while a commit is
             # unmerged, since the list carries hundreds of those
             # (claunch-0gysk, claunch-ork3b).
-            if not s.exited:
+            if not s.exited and not info.get("work_cwd_error"):
                 rail_cwd = info.get(work_checkout.FIELD) or _session_cwd(s)
                 chips = session_commits.rail(rail_cwd, info["name"], info.get("prs"))
                 # A rebased-away commit is struck through: its change landed
@@ -12996,7 +13007,8 @@ async def _sessions_list(request: web.Request) -> web.Response:
     # worker: ``_session_cwd`` is a realpath and ``_branch_dir`` an isdir, and
     # on the loop the two were 19 s of the 2026-11-17 stalls (claunch-6oxg6).
     branch_dirs = await asyncio.to_thread(
-        lambda: [_branch_dir(info.get(work_checkout.FIELD) or _session_cwd(s))
+        lambda: [_branch_dir("" if info.get("work_cwd_error") else
+                             info.get(work_checkout.FIELD) or _session_cwd(s))
                  for s, info in zip(sessions, attached)])
     for s, info, branch_dir in zip(sessions, attached, branch_dirs):
         # Which git branch the session's checkout is on — one fact that tells
@@ -14751,7 +14763,10 @@ def _session(request: web.Request):
 
 
 async def h_session_get(request: web.Request) -> web.Response:
-    return json_response(_session(request).info())
+    session = _session(request)
+    info = session.info()
+    await asyncio.to_thread(work_checkout.attach, info, session.sdef)
+    return json_response(info)
 
 
 def _truthy(value: str | None) -> bool:
@@ -15530,7 +15545,11 @@ async def h_session_rail_commits(request: web.Request) -> web.Response:
             session_commits.rail_superseded, cwd, name, found))
         return found
 
-    chips = await asyncio.to_thread(read)
+    from . import work_location
+    try:
+        chips = await asyncio.to_thread(read)
+    except work_location.WorkLocationError as exc:
+        return json_error(409, f"work location cannot be used: {exc}")
     return json_response({"session": name, "rail_commits": chips})
 
 

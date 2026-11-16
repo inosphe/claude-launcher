@@ -343,17 +343,21 @@ def verify_receipt(repo: str, rid: str, epoch: int) -> None:
 def main(argv: list | None = None) -> int:
     """Workflow verify entry: ``claunch reposync verify allow-local|receipt``."""
     import sys
+    from .daemon import work_location
     argv = sys.argv[1:] if argv is None else argv
     try:
         if argv == ["allow-local"]:
-            allow_local(os.getcwd())
+            session = os.environ.get("CLAUNCH_SESSION", "")
+            record = work_location.read(session) if session else None
+            repo = work_location.validated(session, record["run_cwd"]) if record else os.getcwd()
+            allow_local(repo)
         elif argv == ["receipt"]:
             active = json.loads(os.environ["CFLOW_DATA_ACTIVE"])
             verify_receipt(os.getcwd(), active["request_id"], active["epoch"])
         else:
             print("usage: claunch reposync verify allow-local|receipt", file=sys.stderr)
             return 2
-    except (reposync.SyncError, sqlite3.Error, ValueError, KeyError) as exc:
+    except (reposync.SyncError, sqlite3.Error, ValueError, KeyError, work_location.WorkLocationError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     return 0

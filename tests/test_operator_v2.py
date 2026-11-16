@@ -267,6 +267,36 @@ def test_work_reads_status_checks_from_the_store_not_the_session_info(monkeypatc
     assert operators_v2.progress_changes(before, after) == ["Merged? → yes"]
 
 
+def test_operator_work_uses_selected_checkout_and_hides_invalid_location(monkeypatch):
+    from claude_launcher.daemon import api, work_location
+
+    monkeypatch.setattr(work_location, "read", lambda name: {"worktree": "/selected"})
+    monkeypatch.setattr(work_location, "validated", lambda name, cwd: "/selected")
+    monkeypatch.setattr(api, "_branch_of", lambda cwd: cwd)
+    monkeypatch.setattr(api.session_prs, "for_session", lambda cwd, name: [])
+    session = FakeSession("a1", cwd="/original")
+    assert run(api._operator_work({}, [session]))["a1"]["branch"] == "/selected"
+    def invalid(*args):
+        raise work_location.WorkLocationError("checkout missing")
+    monkeypatch.setattr(work_location, "validated", invalid)
+    assert run(api._operator_work({}, [session]))["a1"]["branch"] == ""
+
+
+def test_session_detail_includes_selected_work_location(monkeypatch):
+    import json
+    from claude_launcher.daemon import api
+
+    session = FakeSession("a1", cwd="/original")
+    monkeypatch.setattr(api, "_session", lambda request: session)
+    def attach(info, sdef):
+        info.update(work_cwd="/selected", work_cwd_issue="issue-1", work_board_cwd="/original")
+    monkeypatch.setattr(api.work_checkout, "attach", attach)
+    response = run(api.h_session_get(object()))
+    data = json.loads(response.text)
+    assert data["work_cwd"] == "/selected"
+    assert data["work_cwd_issue"] == "issue-1"
+
+
 def test_landing_reads_the_pr_state_in_scope(world):
     def pr(n, status=None):
         return {"number": n, "url": f"https://h/o/r/pull/{n}", "branch": f"b{n}",

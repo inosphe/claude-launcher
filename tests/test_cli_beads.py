@@ -250,6 +250,31 @@ def test_explicit_board_directory_must_exist(tmp_path, fake_br, capsys):
     assert not fake_br
 
 
+def test_selected_worktree_defaults_to_original_board_and_checks_identity(
+        repo, tmp_path, fake_br, monkeypatch, capsys):
+    from claude_launcher import cli
+    from claude_launcher.daemon import work_location
+
+    beads = repo / ".beads"
+    beads.mkdir()
+    (beads / "beads.db").write_bytes(b"")
+    other = tmp_path / "other"
+    other.mkdir()
+    _build_repo(other)
+    (other / ".beads").mkdir()
+    (other / ".beads" / "beads.db").write_bytes(b"")
+    monkeypatch.chdir(other)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    record = {"board_cwd": str(repo), "board_db": str(beads / "beads.db")}
+    monkeypatch.setattr(work_location, "read", lambda session: record)
+    ns = cli.build_parser().parse_args(["beads", "show", "claunch-1"])
+    assert ns.func(ns) == 0
+    assert _resolved(Path(fake_br[-1]["cmd"][2])) == _resolved(beads / "beads.db")
+    record["board_db"] = str(other / ".beads" / "beads.db")
+    assert ns.func(ns) == 2
+    assert "different database" in capsys.readouterr().err
+
+
 # --------------------------------------------------------------------------- #
 # --status: the one value the passthrough checks
 #

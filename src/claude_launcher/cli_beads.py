@@ -1690,13 +1690,23 @@ def init_workspace(args: List[str], cwd: Optional[str] = None) -> int:
     return 0
 
 
-def run(args: List[str], cwd: Optional[str] = None) -> int:
+def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] = None) -> int:
     """Resolve the board for ``cwd`` and run ``br`` with ``args`` against it."""
+    ref = None
+    if expected_db is not None:
+        try:
+            ref = resolve(cwd)
+        except (OSError, ValueError) as exc:
+            raise BeadsError(f"cannot resolve the session's original board: {exc}") from exc
+        current_db = os.path.normcase(os.path.abspath(ref.db)) if ref else ""
+        if current_db != expected_db:
+            raise BeadsError("the session's original board now resolves to a different database")
     if wants_workspace_init(args):
         return init_workspace(list(args), cwd)
     _require_br()
     check_call_policy(args)
-    ref = resolve(cwd)
+    if expected_db is None:
+        ref = resolve(cwd)
     if ref is None:
         raise BeadsError(
             "not inside a git repository or a registered workspace, and no "
@@ -1768,8 +1778,24 @@ def run(args: List[str], cwd: Optional[str] = None) -> int:
 def _cmd(args: argparse.Namespace) -> int:
     try:
         board_cwd = getattr(args, "board_cwd", None)
+        expected_db = None
+        session = os.environ.get(SESSION_ENV, "")
+        if session:
+            from .daemon import work_location
+            try:
+                location = work_location.read(session)
+            except work_location.WorkLocationError as exc:
+                raise BeadsError(f"cannot read the session's original board: {exc}") from exc
+            if location:
+                board_cwd = board_cwd or location["board_cwd"]
+                if os.path.normcase(os.path.realpath(board_cwd)) == os.path.normcase(
+                        os.path.realpath(location["board_cwd"])):
+                    expected_db = (os.path.normcase(os.path.abspath(location["board_db"]))
+                                   if location["board_db"] else "")
         if board_cwd and not Path(board_cwd).is_dir():
             raise BeadsError(f"board directory does not exist: {board_cwd}")
+        if expected_db is not None:
+            return run(list(args.args), cwd=board_cwd, expected_db=expected_db)
         return run(list(args.args), cwd=board_cwd)
     except BeadsError as exc:
         print(f"error: {exc}", file=sys.stderr)

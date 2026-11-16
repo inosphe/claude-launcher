@@ -188,12 +188,68 @@ def test_explicit_board_lookup_failure_cannot_become_a_match(gate, repos):
     assert any("strict=1" in path for path in client.asked)
 
 
+def test_explicit_board_without_issue_can_use_other_axes(gate, repos):
+    gate({"/api/sessions/s1": _session(repos["mine"], issue=""),
+          "/api/sessions": _sessions()})
+    assert _run(workspace_check, cwd=repos["mine"], **{"board-cwd": repos["mine"]}) == 0
+
+
+def test_explicit_no_issue_ignores_session_opening_issue(gate, repos):
+    client = gate({"/api/sessions/s1": _session(repos["mine"]),
+                   "/api/sessions": _sessions()})
+    assert workspace_check.main(["workspace_check", "--cwd", str(repos["mine"]),
+                                 "--no-issue"]) == 0
+    assert not any(path.startswith("/api/beads/") for path in client.asked)
+
+
 def test_explicit_board_lookup_failure_preserves_measured_mismatch(gate, repos):
     gate({
         "/api/sessions/s1": _session(repos["other"]),
         "/api/sessions": _sessions(),
     })
     assert _run(workspace_check, cwd=repos["mine"], **{"board-cwd": repos["mine"]}) == 1
+
+
+def test_selected_worktree_is_scoped_to_issue_and_requires_occupancy(gate, repos, capsys):
+    from urllib.parse import urlencode
+
+    board = repos["other"]
+    query = urlencode({"cwd": str(board), "strict": "1"})
+    info = {**_session(board), "work_cwd": str(repos["worktree"]),
+            "work_cwd_issue": "claunch-aaaaa", "work_board_cwd": str(board),
+            "work_board_db": str(board / "board.db")}
+    routes = {"/api/sessions/s1": info,
+              f"/api/beads/claunch-aaaaa?{query}": {**_issue(board), "db": str(board / "board.db")},
+              f"/api/beads/claunch-bbbbb?{query}": {**_issue(board), "db": str(board / "board.db")},
+              "/api/sessions": _sessions()}
+    client = gate(routes)
+    assert _run(workspace_check, cwd=repos["worktree"], **{"board-cwd": board}) == 0
+    assert "user selected this work location" in capsys.readouterr().out
+    assert _run(workspace_check, cwd=repos["worktree"], issue="claunch-bbbbb",
+                **{"board-cwd": board}) == 1
+    client.routes[f"/api/beads/claunch-aaaaa?{query}"]["db"] = str(board / "other.db")
+    assert _run(workspace_check, cwd=repos["worktree"], **{"board-cwd": board}) == 2
+    client.routes[f"/api/beads/claunch-aaaaa?{query}"]["db"] = str(board / "board.db")
+    other_query = urlencode({"cwd": str(repos["mine"]), "strict": "1"})
+    client.routes[f"/api/beads/claunch-aaaaa?{other_query}"] = _issue(board)
+    assert _run(workspace_check, cwd=repos["worktree"], **{"board-cwd": repos["mine"]}) == 1
+    client.routes["/api/sessions"] = _sessions({"name": "s2", "status": "busy", "work_cwd_error": "missing"})
+    assert _run(workspace_check, cwd=repos["worktree"], **{"board-cwd": board}) == 2
+    del client.routes["/api/sessions"]
+    assert _run(workspace_check, cwd=repos["worktree"], **{"board-cwd": board}) == 2
+
+
+def test_invalid_selected_location_cannot_fall_back(gate, repos):
+    from urllib.parse import urlencode
+
+    board = repos["mine"]
+    query = urlencode({"cwd": str(board), "strict": "1"})
+    gate({"/api/sessions/s1": {**_session(board), "work_cwd_error": "branch changed"},
+          "/api/beads/claunch-aaaaa": _issue(board),
+          f"/api/beads/claunch-aaaaa?{query}": _issue(board),
+          "/api/sessions": _sessions()})
+    assert _run(workspace_check, cwd=board, **{"board-cwd": board}) == 2
+    assert _run(workspace_check, cwd=board) == 2
 
 
 def test_an_issue_in_another_repository_is_a_mismatch(gate, repos, capsys):
