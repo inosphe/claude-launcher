@@ -371,7 +371,7 @@ def test_a_launch_that_runs_is_recorded_with_its_sessions(home, tmp_path):
         assert rec["ok"] is True and rec["spec"] == "fleet-ms"
         assert rec["workspace"] == "ws" and rec["board"] == ws
         assert rec["sessions"] and rec["mesh"] == out["mesh"]
-        assert [c["ok"] for c in rec["preflight"]] == [True] * 5
+        assert [c["ok"] for c in rec["preflight"]] == [True] * 4  # planner-command row gone (claunch-n73rk)
     _run(scenario, board)
     lines = fleet_launches.path().read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["preset"] == "milestone"

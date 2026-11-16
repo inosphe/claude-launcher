@@ -17,9 +17,10 @@ password is refused, as gds6-worker refuses it, and the links it hands the
 page are the configured public address (a relay URL) or none at all.
 
 The milestone scope workflow's calls (``claunch milestone gds6``, planner
-contract v2, claunch-n73rk) go through :func:`call`: the same reachability
-rule, over the contract's table :data:`CONTRACT` -- scan, milestone, design,
-frame-runs, run and packet. There is still no path that answers a decision
+contract v2, claunch-n73rk) include writes (scan, design), so their client is
+``milestone_gds6.call`` over ``milestone_gds6.CONTRACT``, not this module; it
+reuses :func:`_base` and :func:`_request` here, the same reachability rule.
+Neither has a path that answers a decision
 (``answer``/``approve``/``reject``/``skip``/``next``/``stop``): those are a
 person's, on the planner's delivery screen. :func:`judge` maps a run to the
 v1 exit meanings, first match wins, as gds6-worker.mjs ``judge`` does.
@@ -77,18 +78,6 @@ def _open(req: urllib.request.Request, timeout: float):
     return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 -- http(s) only, checked in _base
 
 
-#: Planner contract v2 (gds6 notes/planner-contract-v2.md): every method and
-#: path the scope workflow may call under ``/w/<workspace>``. Nothing else.
-CONTRACT = (
-    ("POST", re.compile(r"^/api/scan$")),
-    ("GET", re.compile(r"^/api/milestones/[^/?#]+$")),
-    ("POST", re.compile(r"^/api/delivery$")),
-    ("GET", re.compile(r"^/api/delivery$")),
-    ("GET", re.compile(r"^/api/delivery/[^/?#]+$")),
-    ("GET", re.compile(r"^/api/delivery/[^/?#]+/packet$")),
-)
-
-
 def _request(req: urllib.request.Request, timeout: float, opener: Opener) -> dict:
     try:
         with opener(req, timeout) as res:  # type: ignore[attr-defined]
@@ -122,25 +111,6 @@ def get(server: str, workspace: str, path: str, query: Optional[Dict[str, str]] 
     if query:
         url += "?" + urllib.parse.urlencode(query)
     req = urllib.request.Request(url, method="GET", headers={"accept": "application/json"})
-    return _request(req, timeout, opener)
-
-
-def call(server: str, workspace: str, method: str, path: str, body: Optional[dict] = None,
-         query: Optional[Dict[str, str]] = None, *, timeout: float = TIMEOUT,
-         opener: Opener = _open) -> dict:
-    """One planner contract v2 call: ``<method> <server>/w/<workspace><path>``
-    with a JSON body for POST. A method and path outside :data:`CONTRACT`
-    is refused before anything is sent."""
-    if not any(m == method and p.match(path) for m, p in CONTRACT):
-        raise ValueError(f"not a planner contract v2 call: {method} {path}")
-    url = _base(server, workspace) + path
-    if query:
-        url += "?" + urllib.parse.urlencode(query)
-    data = None if body is None else json.dumps(body).encode("utf-8")
-    headers = {"accept": "application/json"}
-    if data is not None:
-        headers["content-type"] = "application/json"
-    req = urllib.request.Request(url, method=method, data=data, headers=headers)
     return _request(req, timeout, opener)
 
 

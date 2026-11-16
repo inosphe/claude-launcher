@@ -20,14 +20,19 @@ One behaviour differs from gds6-worker on purpose: a design ``409`` without
 (contract v2 「design」: "먼저 scan 을 부른다"), so ``design`` calls ``scan``
 once and asks again instead of stopping on a refusal.
 
-Nothing here answers a decision. The calls are :data:`planner_http.CONTRACT`
-and nothing else.
+Nothing here answers a decision. The calls are :data:`CONTRACT` and nothing
+else. The write-capable client lives here and not in :mod:`planner_http`,
+which the Fleet panel reads through and which stays GET-only
+(tests/test_fleet_status.py test_the_client_has_no_way_to_write).
 """
 from __future__ import annotations
 
+import json
+import re
 import time
 import urllib.parse
-from typing import Callable, Optional
+import urllib.request
+from typing import Callable, Dict, Optional
 
 from . import planner_http
 from .planner_http import EXIT, Refused, Unreachable
@@ -40,6 +45,38 @@ WAIT_TIMEOUT = 1800
 CALL_TIMEOUT = 60.0
 
 Out = Callable[[str], object]
+
+
+#: Planner contract v2 (gds6 notes/planner-contract-v2.md): every method and
+#: path the scope workflow may call under ``/w/<workspace>``. Nothing else.
+CONTRACT = (
+    ("POST", re.compile(r"^/api/scan$")),
+    ("GET", re.compile(r"^/api/milestones/[^/?#]+$")),
+    ("POST", re.compile(r"^/api/delivery$")),
+    ("GET", re.compile(r"^/api/delivery$")),
+    ("GET", re.compile(r"^/api/delivery/[^/?#]+$")),
+    ("GET", re.compile(r"^/api/delivery/[^/?#]+/packet$")),
+)
+
+
+def call(server: str, workspace: str, method: str, path: str, body: Optional[dict] = None,
+         query: Optional[Dict[str, str]] = None, *, timeout: float = CALL_TIMEOUT,
+         opener: planner_http.Opener = planner_http._open) -> dict:
+    """One planner contract v2 call: ``<method> <server>/w/<workspace><path>``
+    with a JSON body for POST. A method and path outside :data:`CONTRACT`
+    is refused before anything is sent."""
+    if not any(m == method and p.match(path) for m, p in CONTRACT):
+        raise ValueError(f"not a planner contract v2 call: {method} {path}")
+    url = planner_http._base(server, workspace) + path
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    headers = {"accept": "application/json"}
+    if data is not None:
+        headers["content-type"] = "application/json"
+    req = urllib.request.Request(url, method=method, data=data, headers=headers)
+    return planner_http._request(req, timeout, opener)
+
 
 
 class Usage(Exception):
@@ -64,7 +101,7 @@ def connection(planner: dict) -> dict:
 
 def _call(conn: dict, method: str, path: str, body: Optional[dict] = None, *,
           opener, timeout: float) -> dict:
-    return planner_http.call(conn["server"], conn["workspace"], method, path, body,
+    return call(conn["server"], conn["workspace"], method, path, body,
                              timeout=timeout, opener=opener)
 
 

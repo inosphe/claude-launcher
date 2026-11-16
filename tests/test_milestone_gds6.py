@@ -176,7 +176,7 @@ def test_only_contract_calls_can_be_made():
                          ("POST", "/api/delivery/run.a/approve"),
                          ("GET", "/api/rule-ledger"), ("DELETE", "/api/delivery/run.a")):
         with pytest.raises(ValueError):
-            planner_http.call("http://127.0.0.1:1", "w", method, path)
+            milestone_gds6.call("http://127.0.0.1:1", "w", method, path)
 
 
 # --------------------------------------------------------------- design

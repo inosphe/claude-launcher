@@ -194,7 +194,7 @@ gds6-szil.24.13, claunch-n73rk). 계약 v1 은 `planner.command`(`gds6-worker`)�
 머신의 경로가 남았다. v2 에서는 명령을 설치하지 않는다. 부르는 주소는 계약 표의 scan
 (`POST /api/scan`)·milestone(`GET /api/milestones/<m>`)·design(`POST /api/delivery`)·run
 (`GET /api/delivery/<run>`)·packet(`GET /api/delivery/<run>/packet`)이고, 결정에 답하는 주소
-(`answer`·`approve`·`reject`·`skip`·`next`·`stop`)는 부를 수 없다(`planner_http.CONTRACT`).
+(`answer`·`approve`·`reject`·`skip`·`next`·`stop`)는 부를 수 없다(`milestone_gds6.CONTRACT`).
 닿지 못함은 연결 실패와 `error` 없는 502·504 이고, 그 밖의 2xx 아닌 응답은 거절이다.
 run 응답의 판정은 위에서부터 처음 맞는 줄이다: `status == done` → 0(끝), `phase == failed`
 또는 `status == stopped` → 1(멈춤, `job.error` 를 보인다), `phase == reviewing` 이고
