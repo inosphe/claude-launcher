@@ -59,6 +59,10 @@ function liftConst(name) {
 // `st` is the page's state object: the lifted functions read st.view.from and
 // st.layout.decisions, so the fake only has to carry those. A fake without
 // `view.bands` is the page before claunch-rtkda: the walk falls back to time.
+//
+// `selectStop` is lifted, not faked (2026-11-16, reviewer): the real one moves
+// `st.selected`, and that is exactly what made the anchor drift. A fake that
+// only recorded the pick measured a page the browser never runs.
 const walk = new Function(`
   let st = null;
   let picked = null;
@@ -73,16 +77,25 @@ const walk = new Function(`
   ${liftFunction("walkKey")}
   ${liftFunction("cmpWalk")}
   ${liftFunction("walkStops")}
-  function selectStop(s) { picked = s; }
   ${liftFunction("moveCursor")}
+  ${liftFunction("selectStop")}
+  function renderPanel() {   // the real one paints; this one records the pick
+    const d = st.layout.decisions.find((x) => x.key === st.selected);
+    picked = st.selBacklog ? { k: "backlog" } : (d ? { k: "dec", d } : null);
+  }
+  function render() {}
+  function saveCursor() {}
+  function revealSelected() {}
   return {
     set: (v) => { st = v; picked = null; },
     state: () => st,
     picked: () => picked,
     walkStops: (openOnly) => walkStops(openOnly),
     moveCursor: (delta, openOnly) => moveCursor(delta, openOnly),
+    select: (s) => selectStop(s),   // a pick made outside the arrows
     rules: () => WALK,
     distances: () => walkDistances(),
+    anchor: () => walkAnchor(),
   };
 `)();
 
@@ -339,4 +352,56 @@ test("the anchor is the first stop, so ← holds still", () => {
     { selected: "a" });
   p.moveCursor(-1, false);
   assert.equal(p.picked(), null, "nothing sits before the anchor's own group");
+});
+
+/* The anchor must hold for a whole walk (reviewer, 2026-11-16). The real
+   selectStop moves st.selected, and the anchor used to be read back from it:
+   every move re-measured from the item it had just landed on, so the cursor
+   ping-ponged between two lanes and never reached the far ones. */
+test("two moves in a row keep the anchor of the walk's first move", () => {
+  // g - p - a, one decision each: from a the order is a, p, g
+  const p = tierPage(
+    [dOn("session:a", "a", 0.1), dOn("session:p", "p", 1), dOn("session:g", "g", 2)],
+    [[lane("session:g"), lane("session:p", "session:g"), lane("session:a", "session:p")]],
+    { selected: "a" });
+  assert.equal(p.anchor(), "session:a");
+  p.moveCursor(1, false);
+  assert.equal(p.picked().d.key, "p");
+  assert.equal(p.state().walkAnchorLane, "session:a", "the move itself does not re-anchor");
+  p.moveCursor(1, false);
+  assert.equal(p.picked().d.key, "g", "the second move goes on, it does not turn back");
+  assert.equal(p.state().walkAnchorLane, "session:a");
+});
+
+test("every stop of the walk is reachable, and the far end holds", () => {
+  // root with two children: the whole walk is root -> x -> y
+  const p = tierPage(
+    [dOn("session:root", "kroot", 0.1), dOn("session:x", "kx", 1),
+     dOn("session:y", "ky", 2)],
+    [[lane("session:root"), lane("session:x", "session:root"),
+      lane("session:y", "session:root")]],
+    { selected: "kroot" });
+  const seen = new Set();
+  for (let i = 0; i < 20; i += 1) {
+    seen.add(p.state().selected);
+    p.moveCursor(1, false);
+  }
+  assert.deepEqual([...seen].sort(), ["kroot", "kx", "ky"],
+    "20 presses visit every stop instead of circling between two of them");
+  assert.equal(p.state().selected, "ky", "the walk ends at its last stop");
+});
+
+test("a pick made outside the arrows re-anchors the next walk", () => {
+  const p = tierPage(
+    [dOn("session:g", "g", 2), dOn("session:p", "p", 1), dOn("session:a", "a", 0.1)],
+    [[lane("session:g"), lane("session:p", "session:g"), lane("session:a", "session:p")]],
+    { selected: "a" });
+  p.moveCursor(1, false);
+  assert.equal(p.state().walkAnchorLane, "session:a", "the walk pinned its anchor");
+  // a click on another decision is not a walk move
+  p.select({ k: "dec", d: p.state().layout.decisions.find((d) => d.key === "g") });
+  assert.equal(p.state().walkAnchorLane, null, "the pin is dropped");
+  assert.equal(p.anchor(), "session:g", "the next walk measures from the pick");
+  p.moveCursor(1, false);
+  assert.equal(p.picked().d.key, "p", "and its order is measured from there");
 });

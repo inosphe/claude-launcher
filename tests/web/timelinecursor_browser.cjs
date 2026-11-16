@@ -49,16 +49,28 @@ const issueLane = (ref, sessions, extra = {}) => ({
   id: `issue:${ref}`, depth: 0, parent: null, sessions, open: 0, project: "p",
   kind: "issue", ref, title: `${ref} 이슈`, status: "in_progress", ...extra,
 });
+/* The two lane fields the tier walk measures with (claunch-rtkda). Without
+   them the page falls back to the time order, so a fixture that omits them
+   never exercises the new walk at all (reviewer, 2026-11-16). */
+const catPath = (band) => band.split(" / ").filter((s) => s && s !== "미분류");
+const withWalk = (bands) => bands.map((b) => ({
+  ...b,
+  lanes: b.lanes.map((l) => ({
+    ...l,
+    spawn_parent: l.spawn_parent === undefined ? l.parent : l.spawn_parent,
+    category_path: l.category_path === undefined ? catPath(b.name) : l.category_path,
+  })),
+}));
 
 const VIEW = {
   now: iso(0), from: iso(24 * 60), hours: 24, version: 7, staticHash: "fixture",
-  bands: [
+  bands: withWalk([
     { name: "cflow-v2 / gates", categorized: true, open: 1,
       lanes: [lane("session:lead", 0, null), lane("session:w1", 1, "session:lead", { open: 1 }),
               lane("session:w3", 1, "session:lead")] },
     { name: "미분류", categorized: false, open: 0,
       lanes: [lane("session:w2", 0, null)] },
-  ],
+  ]),
   decisions: [
     // started two days ago and still waiting: outside 「표시 기간」, one block
     { key: "tmsg:th-old:1", kind: "decision", source: "thread", session: "w2", t: iso(48 * 60),
@@ -377,6 +389,7 @@ const state = (page) => page.evaluate(() => ({
     // the far end holds still too. The tier walk's last stop is the one
     // farthest from the anchor (2026-11-16, th-352803), not the newest
     // decision, so the walk is pressed until the selection stops moving.
+    const visited = new Set([s2.selected]);
     let last = s2.selected;
     for (let i = 0; i < 30; i += 1) {
       await page.keyboard.press("Shift+ArrowRight");
@@ -384,10 +397,18 @@ const state = (page) => page.evaluate(() => ({
       const cur = (await state(page)).selected;
       if (cur === last) break;
       last = cur;
+      visited.add(cur);
     }
     await page.keyboard.press("Shift+ArrowRight");
     await page.waitForTimeout(300);
     assert.equal((await state(page)).selected, last, "the last stop holds still instead of wrapping");
+    // the anchor is pinned for the whole walk: re-measuring it from each new
+    // selection would circle between the two nearest lanes and never reach the
+    // far ones (reviewer, 2026-11-16)
+    const walkKeys = await page.evaluate(
+      () => walkStops(true).filter((x) => x.k === "dec").map((x) => x.d.key));
+    assert.deepEqual([...visited].sort(), walkKeys.slice().sort(),
+      "every stop of the walk is reached, not just the ones near the anchor");
 
     // 7. a filter change re-places the selection in the new view
     await click(page, '.hit[data-dec="qa:q1"]');

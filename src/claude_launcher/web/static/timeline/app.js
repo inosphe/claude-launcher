@@ -165,6 +165,7 @@ function restoreCursor() {
     // the walk was left on the 「표시 기간 이전부터 대기」 block (th-e526d4)
     if (!walkList(false).backlog) return false;
     st.selBacklog = true; st.selected = null; st.selectedLane = null;
+    st.walkAnchorLane = null;
     renderPanel(); render();
     return true;
   }
@@ -176,6 +177,7 @@ function restoreCursor() {
       if (oi >= 0) st.cursorIdx = oi;
       st.selected = saved.key;
       st.selectedLane = d.lane;
+      st.walkAnchorLane = null;   // a restored cursor starts a fresh walk
       renderPanel(); render();
       revealLane(d.lane);
       return true;
@@ -183,6 +185,7 @@ function restoreCursor() {
   }
   if (saved.lane && laneLabel(saved.lane)) {
     st.selected = null; st.selectedLane = saved.lane;
+    st.walkAnchorLane = null;
     renderPanel(); render();
     revealLane(saved.lane);
     return true;
@@ -215,6 +218,7 @@ const st = {
   focus: true, active: 24, group: "session", cap: 40, showFolded: false,
   hidden: false,   // the selection is not in the view the current filter returns
   layout: null, drag: null,
+  walkAnchorLane: null,  // the lane the walk in progress measures from (pinned at its first move)
 };
 
 /* ---------- the walk (user, th-e526d4 2026-11-15) ----------
@@ -283,10 +287,17 @@ function walkLanes() {
   return walkLanes.cache;
 }
 
-/* Where the distance is measured from: the selected item's lane, else the lane
-   the reader picked, else the entry focus. It holds for one walk -- measuring
-   again after every move would change what "next" means mid-walk. */
+/* Where the distance is measured from: the lane this walk pinned when it
+   moved, else the selected item's lane, else the lane the reader picked, else
+   the entry focus. The pin is what makes the walk a walk: measuring again
+   after every move changes what "next" means, so the cursor ping-pongs between
+   two lanes and never reaches the far ones (reviewer, 2026-11-16 — the anchor
+   used to be re-read from `st.selected`, which the move itself had just
+   changed). A selection made outside the arrows clears the pin, so the next
+   walk is measured from there. */
 function walkAnchor() {
+  const pinned = st.walkAnchorLane;
+  if (pinned && walkLanes().ids.has(pinned)) return pinned;
   const d = (st.layout ? st.layout.decisions : []).find((x) => x.key === st.selected);
   if (d) return d.lane;
   if (st.selectedLane) return st.selectedLane;
@@ -1067,6 +1078,7 @@ function selectCursor() {
   st.selBacklog = false;
   st.selected = c ? c.key : null;
   st.selectedLane = c ? c.lane : null;
+  st.walkAnchorLane = null;   // chosen outside the arrows: the next walk re-anchors
   renderPanel();
   render();
   saveCursor();
@@ -1083,6 +1095,14 @@ function selectCursor() {
    jump back to where the other one left off. The ends of the walk hold
    still: a filter you can walk out of is not a filter. */
 function moveCursor(delta, openOnly = false) {
+  // the first move pins the lane this whole walk is measured from; later moves
+  // reuse it, so "next" keeps the same meaning all the way to an end. A pin the
+  // current view no longer has (a 묶음 change replaces the lanes) is re-taken
+  // rather than reused: silently measuring from the selection again would bring
+  // back the drift the pin exists to stop.
+  if (!st.walkAnchorLane || !walkLanes().ids.has(st.walkAnchorLane)) {
+    st.walkAnchorLane = walkAnchor();
+  }
   const stops = walkStops(openOnly);
   if (!stops.length) return;
   const lanes = walkLanes();
@@ -1106,13 +1126,16 @@ function moveCursor(delta, openOnly = false) {
   }
   const j = i + delta;
   if (j < 0 || j >= stops.length) return;   // the end of the walk holds still
-  selectStop(stops[j]);
+  selectStop(stops[j], true, true);
 }
 /* Put the selection on one stop of the walk (a decision, or the backlog
    block) and let the view follow it. `save` is false when a filter moved the
    cursor: the saved cursor is where the reader left it, and the next entry
-   should not be moved by a re-anchor the reader did not ask for. */
-function selectStop(s, save = true) {
+   should not be moved by a re-anchor the reader did not ask for. `fromWalk`
+   keeps the walk's pinned anchor: a selection made any other way (a click, a
+   goto, the entry focus) drops it so the next walk measures from there. */
+function selectStop(s, save = true, fromWalk = false) {
+  if (!fromWalk) st.walkAnchorLane = null;
   st.hidden = false;
   if (!s) {
     st.selBacklog = false; st.selected = null; st.selectedLane = null;
@@ -1214,6 +1237,7 @@ function gotoDecision(key) {
   st.hidden = false;
   st.selected = key;
   st.selectedLane = d.lane;
+  st.walkAnchorLane = null;   // a goto is not a walk move: measure from here next time
   renderPanel();
   render();
   saveCursor();
