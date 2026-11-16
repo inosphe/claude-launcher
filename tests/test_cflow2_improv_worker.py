@@ -3209,6 +3209,140 @@ def test_the_review_thread_stands_between_reviewer_ensure_and_peer_review():
     assert positions == sorted(positions), (order, positions)
 
 
+# -- claunch-qmnek: the bind is executed, not just written in the yaml ------
+
+
+def _review_thread_run(tmp_path, thread_value):
+    """``review-report-thread``가 낸 값을 **실제 submit의 항목**으로 흘려
+    ``data.review_thread``와 peer-review ask 문안을 함께 낸다.
+
+    두 구조 테스트(위 둘)는 yaml의 글자만 고정한다: ``bind: review_thread``가
+    그 자리에 있다는 것까지다. 그것이 실행에서 값을 옮기는지는 따로 재야 한다 —
+    엔진이 ``bind``를 무시하거나 항목이 seq 밖(예: par의 갈래)으로 옮겨가면
+    글자는 그대로인 채 ask에 ``${data.review_thread.thread_id}``가 날것으로
+    실린다(claunch-qmnek, s6535-rev 지적).
+
+    이 회차가 쓰는 항목은 스텁하지 않고 **정본 yaml의 submit 본문에서 그대로
+    꺼낸다**. 손으로 옮겨 적으면 정본이 바뀌어도 여기가 따라가지 않는다.
+    ``items-pass``는 리뷰 범위가 주 이슈 하나인 회차를 세우는 스텁이다 —
+    이 테스트의 판정 대상이 아니다.
+    """
+    import json
+
+    from claude_launcher.cflow2 import frontend, runtime
+
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    submit = _find_id(doc, "submit")
+    # The entry is found by the NODE it runs, not by the string "review_thread".
+    # A lookup keyed on the bind would die with StopIteration when the bind is
+    # deleted, and a crash on the way in is not the assertion biting: the test
+    # would go red for the wrong reason. Keyed on the node, a dropped bind
+    # still builds the run and the test fails on the value it is about.
+    entry = next(el for el in submit["loop"]["do"]
+                 if isinstance(el, dict) and "review-report-thread" in
+                 json.dumps(el, ensure_ascii=False))
+    keep = ("title", "returns")
+    flow = {
+        "cflow": 2, "name": "review-thread-bind",
+        "data": {"claim": {"issue": "claunch-probe", "how": "claimed"},
+                 # the definition's own seed value, not a hand-written copy
+                 "review_thread": doc["data"]["review_thread"]},
+        "nodes": {
+            "branch-setup": {k: v for k, v in
+                             doc["nodes"]["branch-setup"].items() if k in keep},
+            "items-pass": {"prompt": "items-pass"},
+            "reviewer-ensure": {k: v for k, v in
+                                doc["nodes"]["reviewer-ensure"].items() if k in keep},
+            "review-report-thread": doc["nodes"]["review-report-thread"],
+            "peer-review": doc["nodes"]["peer-review"],
+        },
+        "body": ["branch-setup", "items-pass", "reviewer-ensure", entry,
+                 "peer-review"],
+    }
+    for name in ("branch-setup", "items-pass", "reviewer-ensure"):
+        flow["nodes"][name]["prompt"] = name
+    chart = frontend.compile_text(json.dumps(flow, ensure_ascii=False))
+    kw = {"cwd": str(tmp_path), "scope": "m"}
+    st = runtime.start(chart, caps={}, now=1.0, **kw)
+    for value, now in (({"branch": "s1-gist", "base": "master",
+                         "base_hash": "0" * 40, "shared": False}, 2.0),
+                       ([], 3.0),
+                       ({"code": 0, "reviewer": "s6535-rev"}, 4.0),
+                       (thread_value, 5.0)):
+        st = runtime.report(st["tasks"][0]["instance"], "ok", value, now=now, **kw)
+    return st, runtime.RunStore(str(tmp_path), "m").load_state()
+
+
+def _find_id(node, wanted):
+    """정본 yaml에서 ``id: <wanted>``인 노드를 찾는다(submit은 land 절차 안)."""
+    if isinstance(node, dict):
+        if node.get("id") == wanted:
+            return node
+        for value in node.values():
+            found = _find_id(value, wanted)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for value in node:
+            found = _find_id(value, wanted)
+            if found:
+                return found
+    return None
+
+
+def _report_thread_line(prompt):
+    """ask 문안에서 「보고 쓰레드:」 줄의 값만 꺼낸다."""
+    for line in prompt.split("\n"):
+        if line.strip().startswith("보고 쓰레드:"):
+            return line.split(":", 1)[1].strip()
+    raise AssertionError("peer-review ask에 「보고 쓰레드:」 줄이 없다")
+
+
+def test_the_submit_bind_really_fills_the_review_thread(tmp_path, monkeypatch):
+    """엔진이 submit의 ``bind: review_thread``를 실행해 ``data.review_thread``를
+    채우고, 그 값이 peer-review ask 문안에 **해석되어** 실린다.
+
+    이것이 claunch-qmnek이 남긴 축이다: 앞의 두 구조 테스트는 yaml 글자만
+    보므로, bind가 실행되지 않아도 green이다. 여기서 보는 것은 셋이다 —
+    (1) 상태의 ``data.review_thread``가 노드의 반환값으로 바뀌었다,
+    (2) ask 문안의 그 줄이 thread_id다, (3) ask 문안에 ``${...}``가 남지 않았다.
+    """
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    st, state = _review_thread_run(
+        tmp_path, {"thread_id": "th-bind-1", "reviewer": "s6535-rev",
+                   "invited": True})
+    # (1) the run data carries the node's return value
+    assert state["data"]["review_thread"] == {"thread_id": "th-bind-1",
+                                              "reviewer": "s6535-rev",
+                                              "invited": True}
+    # (2) and the question the reviewer reads names that thread
+    [ask] = st["asks"]
+    assert ask["label"] == "peer-review"
+    assert _report_thread_line(ask["prompt"]) == "th-bind-1"
+    # (3) nothing was left as a literal reference
+    assert "${data.review_thread" not in ask["prompt"]
+
+
+def test_a_thread_that_could_not_be_opened_leaves_the_ask_unresolved(
+        tmp_path, monkeypatch):
+    """쓰레드를 열지 못한 회차는 그 사실이 ask 문안에 그대로 보인다 —
+    노드는 ``thread_id: null``로 ok를 내고, 문안의 그 줄은 참조가 남는다.
+
+    이 테스트가 함께 고정하는 것: bind는 **값이 null이어도 실행된다.** 그래서
+    ask 문안에 남는 것은 ``data.review_thread``가 없어서가 아니라 그 값이
+    비었기 때문이다 — 두 경우를 구별하지 못하면 「bind가 안 돌았다」와
+    「쓰레드가 없었다」가 같은 화면이 된다.
+    """
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    st, state = _review_thread_run(
+        tmp_path, {"thread_id": None, "invited": False,
+                   "why": "thread_open refused"})
+    assert state["data"]["review_thread"] == {"thread_id": None, "invited": False,
+                                              "why": "thread_open refused"}
+    [ask] = st["asks"]
+    assert _report_thread_line(ask["prompt"]) == "${data.review_thread.thread_id}"
+
+
 #: The nodes the end-watch loop runs, stubbed: every one prints its own name.
 #: The self-improve nodes are the library's own (self-improve-common).
 #: end-notice is not here: it runs before the gate, in settle (claunch-q4cqy.6).
