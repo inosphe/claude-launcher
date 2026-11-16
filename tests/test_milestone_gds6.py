@@ -145,8 +145,15 @@ def test_wait_times_out_with_exit_5(fake):
 # --------------------------------------------------------------- reachability
 
 
-def test_an_unanswered_server_is_exit_2(fake):
-    planner = _planner("http://127.0.0.1:9")
+def _closed_port():
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_an_unanswered_server_is_exit_2():
+    planner = _planner(f"http://127.0.0.1:{_closed_port()}")
     code, _, err = _go("status", planner, run="run.a")
     assert code == 2 and err[0].startswith("gds6 서버에 닿지 못했다")
 

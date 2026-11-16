@@ -214,9 +214,12 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
             return status(conn, opts["run"], out, opener=opener)
         if op == "packet":
             return packet(conn, opts["run"], out, opener=opener)
+        # 0 is a value here (wait once), so only a missing option takes the default.
+        timeout = opts.get("timeout")
+        poll = opts.get("poll")
         return wait(conn, opts["run"], out, opener=opener,
-                    wait_timeout=float(opts.get("timeout") or WAIT_TIMEOUT),
-                    poll=float(opts.get("poll") or POLL))
+                    wait_timeout=WAIT_TIMEOUT if timeout is None else float(timeout),
+                    poll=POLL if poll is None else float(poll))
     except Usage as exc:
         err(f"usage: {exc}")
         return EXIT["usage"]
