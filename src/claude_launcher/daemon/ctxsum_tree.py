@@ -529,6 +529,11 @@ class Tree:
                 continue
             candidates = await asyncio.to_thread(self.topic_candidates,
                                                  pol["topic_candidates"])
+            if candidates and (await asyncio.to_thread(led.budget, cfg, now))["jev_exceeded"]:
+                # Nothing is filed, not even a retry mark: the session is
+                # asked about in the first pass the budget allows again.
+                out["budget"] = "exceeded"
+                break
             gate = asyncio.Semaphore(TOPIC_CONCURRENCY)
 
             async def ask(group: Dict[str, Any]) -> float:
@@ -538,6 +543,11 @@ class Tree:
                     response = await jev.system_one(
                         cfg, state, topic_questions(), key=api_key,
                         model=jev.model_for(cfg, FEATURE), feature=JEV_PURPOSE, session=name)
+                tokens, estimated = ctxsum_store.tokens_of(
+                    response.get("usage"), prompt_chars=len(str(state)))
+                await asyncio.to_thread(
+                    led.add_spend, ctxsum_store.SPEND_JEV_TOPIC, tokens, now=now,
+                    session=name, estimated=estimated)
                 return topic_logit((response.get("answers") or {}).get(TOPIC_QUESTION) or {})
 
             results = await asyncio.gather(*(ask(g) for g in candidates),
@@ -1035,8 +1045,10 @@ class Tree:
                                 "common": summary.get("common") or ""})
         return members
 
-    async def summarize_bundle(self, view: str, node: Dict[str, Any]) -> Dict[str, Any]:
-        """One LLM call for one group; files the attempt, usable or not."""
+    async def summarize_bundle(self, view: str, node: Dict[str, Any],
+                               cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """One LLM call for one group; files the attempt, usable or not. A
+        call the budget does not allow is not made and files no attempt."""
         led = self.ledger
         members = self._bundle_members(node)
         if len(members) < 2:
@@ -1044,11 +1056,22 @@ class Tree:
         llm = await asyncio.to_thread(briefing.llm_config)
         if not briefing.llm_configured(llm):
             return {"node": node["id"], "error": "llm_not_configured"}
+        if cfg is None:
+            cfg = await asyncio.to_thread(store.daemon_config)
+        if (await asyncio.to_thread(led.budget, cfg))["exceeded"]:
+            return {"node": node["id"], "error": "budget_exceeded"}
         meta = {"provider": str(llm.get("provider") or ""), "model": str(llm.get("model") or "")}
         text, error, usage = "", "", {}
         try:
+            prompt = bundle_prompt(node["label"], members)
             answer = await briefing.call_llm(
-                llm, bundle_prompt(node["label"], members), purpose="bundle", feature=FEATURE)
+                llm, prompt, purpose="bundle", feature=FEATURE)
+            tokens, estimated = ctxsum_store.tokens_of(
+                getattr(answer, "usage", None), prompt_chars=len(prompt),
+                completion_tokens=answer.completion_tokens)
+            await asyncio.to_thread(
+                led.add_spend, ctxsum_store.SPEND_BUNDLE, tokens, now=time.time(),
+                estimated=estimated)
             text = answer.text
             usage = {"completion_tokens": answer.completion_tokens,
                      "finish_reason": answer.finish_reason}
@@ -1095,9 +1118,9 @@ class Tree:
             walk(root)
         out: Dict[str, Any] = {"due": len(due), "written": 0, "calls": 0, "errors": []}
         for node in due[:max(0, limit)]:
-            result = await self.summarize_bundle("unified", node)
-            if result.get("error") == "llm_not_configured":
-                out["errors"].append("llm_not_configured")
+            result = await self.summarize_bundle("unified", node, cfg)
+            if result.get("error") in ("llm_not_configured", "budget_exceeded"):
+                out["errors"].append(result["error"])
                 break
             out["calls"] += 1
             if "error" in result:
@@ -1123,6 +1146,8 @@ class Tree:
         if "error" in result:
             status = 409 if result["error"] in ("not_enough_members",
                                                 "llm_not_configured") else 502
+            if result["error"] == "budget_exceeded":
+                status = 429
             raise TreeError(result["error"], status)
         row = (await asyncio.to_thread(self.ledger.bundle_summaries, view))[node_id]
         return {"view": view, "node": node_id, "written": True,

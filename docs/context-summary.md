@@ -32,7 +32,8 @@ operators v2(`operators_v2.py`)는 읽지 않고 호출하지 않는다.
 2. **구간(segment)**: 한 주제에 속하는 연속한 교환의 묶음. 닫힐 때 한 번 요약한다.
 3. **세션 누적 요약**: 이전 누적 요약과 새 구간 요약을 입력으로 다시 쓴 요약. 구간이 닫힐 때마다 개정이 하나 늘어난다.
 
-구간이 닫히면 LLM 호출은 2회다(구간 요약, 누적 요약). 턴 종료마다 Jev 호출은 최대 1회다.
+구간이 닫히면 LLM 호출은 2회다(구간 요약, 누적 요약). 턴 종료마다 Jev 호출은 최대 1회이고, 기본 설정에서는
+사람이 연 교환에만 묻는다(「비용」 절).
 
 ## 흐름
 
@@ -43,7 +44,8 @@ operators v2(`operators_v2.py`)는 읽지 않고 호출하지 않는다.
 3. 에이전트의 답이 없는 마지막 교환과, 턴이 끝나지 않은 세션의 마지막 교환은 원장에 넣지 않는다.
    커서는 그 교환의 시작 위치에 머문다.
 4. 새 교환 가운데 마지막 교환에 대해 Jev에 Choice를 1회 묻는다. 그 앞의 교환(한 번에 여러 교환을 읽은 경우)은
-   묻지 않고 열린 구간에 넣는다.
+   묻지 않고 열린 구간에 넣는다. `ctxsum_jev_openers`의 대상이 아닌 교환과 Jev 예산을 넘긴 뒤의 교환도
+   묻지 않고 넣는다(「비용」 절).
 5. 교환을 넣을 때마다 상한을 검사한다. 상한에 닿으면 구간을 닫는다.
 6. 닫힌 구간 가운데 요약이 없는 것을 오래된 순서로 요약하고, 누적 요약에 반영한다. 한 호출이 실패하면
    거기서 멈춘다. 누적 요약은 구간을 건너뛰지 않는다.
@@ -51,7 +53,8 @@ operators v2(`operators_v2.py`)는 읽지 않고 호출하지 않는다.
 
 지원하지 않는 하네스(`chat_stream.strategy_for`가 `None`을 반환하는 하네스. 현재 Claude 외 전부)는
 `cursors.skip_reason`에 `unsupported_harness:<id>`를 남기고 읽지 않는다. transcript를 찾지 못한 세션은
-`no_transcript`를 남긴다.
+`no_transcript`를 남긴다. `ctxsum_scope`의 범위 밖 세션은 `out_of_scope:not_listed` 또는
+`out_of_scope:no_user_exchange`를 남기고 읽지 않는다(「비용」 절).
 
 ## 교환을 만드는 규칙
 
@@ -102,7 +105,7 @@ th-b50a20). 마지막 교환 뒤 5분이 지나면 그 세션의 다음 턴은 �
 
 ## Jev 판정
 
-- 턴 종료마다 Choice 1회. 질문 id는 `segment`, state는 `segment_so_far`(열린 구간의 교환별 digest 앞 400자,
+- 턴 종료마다 Choice 최대 1회. 질문 id는 `segment`, state는 `segment_so_far`(열린 구간의 교환별 digest 앞 400자,
   최근 것부터 상한까지)와 `latest_exchange`(최신 교환의 digest)이고 합계 상한은 `ctxsum_jev_max_chars`(8000)다.
 - 선택지는 `ctxsum_jev_boundary`에 따라 다르다. 변화가 없는 선택지를 첫째에 둔다.
 
@@ -116,6 +119,9 @@ th-b50a20). 마지막 교환 뒤 5분이 지나면 그 세션의 다음 턴은 �
 - 응답의 confidence가 `ctxsum_jev_min_confidence` 미만이거나 선택지가 목록에 없으면 `continue`로 처리한다.
   열린 구간에 noise가 아닌 교환이 없으면 `close_before`는 `continue`로 처리한다.
 - 모델은 `jev_model_ctxsum`, 빈 값이면 `jev_model`이다.
+- 묻지 않는 경우: `ctxsum_jev_openers`의 대상이 아닌 교환(`judge = rule`, `reason = machine_opener`),
+  Jev 예산 초과(`judge = fallback`, `reason = budget`), 키 없음(`reason = no_key`). 세 경우 모두 교환을
+  `continue`로 열린 구간에 넣고, 구간은 상한으로만 닫힌다.
 - 사용자가 확정한 것은 「Jev로 다음 요약을 만들지 결정한다」까지다. 선택지 구성과 경계 위치의 기본값
   (`before`)은 구현 초안이고 설정으로 바꿀 수 있다.
 
@@ -153,12 +159,12 @@ th-b50a20). 마지막 교환 뒤 5분이 지나면 그 세션의 다음 턴은 �
 ## 원장 형식
 
 - 파일: `paths.daemon_dir() / "ctxsum.sqlite"` (WAL, `sqlite_shared.SharedConnection` 하나).
-- 버전: `PRAGMA user_version = 3`(`ctxsum_store.SCHEMA_VERSION`). 버전 1 파일은 열 때 `events`와
-  `event_cursors` 테이블이, 버전 2 파일은 3단계의 여섯 테이블이 더해지고 3이 된다(기존 행은 그대로다). 더 높은 버전의 파일은 열지 않고
+- 버전: `PRAGMA user_version = 4`(`ctxsum_store.SCHEMA_VERSION`). 버전 1 파일은 열 때 `events`와
+  `event_cursors` 테이블이, 버전 2 파일은 3단계의 여섯 테이블이, 버전 3 파일은 `spend` 테이블이 더해지고 4가 된다(기존 행은 그대로다). 더 높은 버전의 파일은 열지 않고
   `LedgerError`를 낸다. 열이나 테이블을 더하면 버전을 올린다.
 - 시각: `*_at` 열과 `judgments.at`은 epoch 초(REAL)다. `ts_*` 열은 transcript record의 timestamp 문자열이다
   (없으면 빈 문자열).
-- 행은 지우지 않는다. 세션이 kill·archive된 뒤에도 원장은 남는다.
+- 행은 지우지 않는다. 세션이 kill·archive된 뒤에도 원장은 남는다. 예외는 `spend`다(7일이 지난 행은 다음 기록 때 지운다).
 - JSON 열: `senders`, `tools`, `fields`, `usage`, `probabilities`, `data`, `waiting`, `members`.
 - 원문은 원장에 복사하지 않는다. 원문은 `(source, seq_start..seq_end)`로 transcript에서 읽는다.
 
@@ -179,7 +185,7 @@ th-b50a20). 마지막 교환 뒤 5분이 지나면 그 세션의 다음 턴은 �
 | `source` | 마지막으로 읽은 transcript 경로. 읽은 적이 없으면 빈 문자열 |
 | `next_seq` | 아직 교환으로 저장하지 않은 첫 record의 seq |
 | `open_segment` | 열린 구간의 `segments.id`, 없으면 NULL |
-| `skip_reason` | `unsupported_harness:<id>`, `no_transcript`, 또는 빈 문자열 |
+| `skip_reason` | `unsupported_harness:<id>`, `no_transcript`, `out_of_scope:not_listed`, `out_of_scope:no_user_exchange`, 또는 빈 문자열 |
 | `updated_at` | 마지막 패스 시각 |
 
 `exchanges`: 교환마다 1행. `UNIQUE (session, source, seq_start)`.
@@ -233,7 +239,7 @@ th-b50a20). 마지막 교환 뒤 5분이 지나면 그 세션의 다음 턴은 �
 | 열 | 내용 |
 |---|---|
 | `segment_id`, `exchange_id` | 판정 대상 구간과 교환. 상한 판정은 `exchange_id`가 NULL이다 |
-| `judge` | `jev`, `fallback`(Jev 키 없음 또는 호출 실패), `cap`(상한이 닫음) |
+| `judge` | `jev`, `fallback`(Jev 키 없음, 호출 실패, 예산 초과), `rule`(`ctxsum_jev_openers`의 대상이 아닌 교환), `cap`(상한이 닫음) |
 | `action` | 적용한 것: `continue`, `close_before`, `close_after`, `nothing` |
 | `choice`, `confidence`, `probabilities` | Jev 응답(임계값 적용 전) |
 | `model`, `usage` | Jev 응답의 모델과 usage |
@@ -395,7 +401,9 @@ claunch-5cijd.3. 세션들을 트리로 묶고, 사용자의 닿음을 기록해
   점수는 `tree_nodes.data`(`scores`, `threshold`, `how`)에 남는다.
 - 주제 판정을 하지 않는 경우: 요약도 `task`도 없는 세션, 종료된 세션. Jev 키가 없거나 호출이 실패하면 배치를 쓰지
   않고 `tree_state`의 `topic_try:<세션>`에 이유를 남긴 뒤 600초 뒤에 다시 시도한다. 미배치 세션은 `via: "pending"`으로
-  최상위에 보인다.
+  최상위에 보인다. Jev 예산을 넘긴 동안에는 후보가 있는 세션의 판정을 시작하지 않는다(`topic_try`도 쓰지 않는다).
+  그 패스의 결과에 `budget: "exceeded"`가 실리고, 예산이 회복된 뒤의 패스가 판정한다. 후보가 없는 세션은 호출이
+  없으므로 예산과 무관하게 배치된다.
 - 호출 수: 세션 하나에 후보 수만큼(최대 12회, 후보가 없으면 0회), 패스 하나에 세션 2개까지. 사용량 기록은
   feature `jev`, purpose `ctxsum_tree`다.
 
@@ -478,8 +486,10 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
   1회 이하(실패한 시도 포함), 패스 하나에 3회까지다.
 - `spawn`, `issue`: 요청 API로만 쓴다.
 - 실패(백엔드 오류, 파싱 불가)는 `ok = 0` 행으로 남는다.
+- 24시간 예산을 넘긴 동안에는 쓰지 않는다. 시도 행을 남기지 않으므로 간격 제한에 걸리지 않고, 예산이 회복된 뒤의
+  패스가 쓴다. 요청 API는 그동안 429(`budget_exceeded`)로 답한다.
 
-### 원장 테이블 (버전 3)
+### 원장 테이블 (버전 3, `spend`는 버전 4)
 
 | 테이블 | 열 |
 |---|---|
@@ -488,7 +498,8 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 | `touches` | `id`, `session`, `kind`, `ref`, `at`, `focus`, `created_at`, UNIQUE `(session, kind, ref)` |
 | `stack_entries` | `id`, `session`, `stopped_at`, `left_for`, `gist`, `gist_source`, `waiting` JSON, `pushed_at`, `removed_at`, `removed_by` |
 | `bundle_summaries` | `id`, `view`, `node`, `members` JSON, `format`, `title`, `body`, `fields` JSON, `provider`, `model`, `usage` JSON, `ok`, `error`, `created_at` |
-| `tree_state` | `key` PK, `value` JSON, `updated_at`. 키: `focus`, `touch_cursor`, `stack_cursor`, `topic_try:<세션>` |
+| `tree_state` | `key` PK, `value` JSON, `updated_at`. 키: `focus`, `touch_cursor`, `stack_cursor`, `topic_try:<세션>`, `summary_deferred:<세션>`(예산 초과로 요약이 보류된 세션), `scope_scan:<세션>`(`user_origin` 범위 판정이 읽은 위치) |
+| `spend` | `id`, `at`, `kind`(`jev_segment`·`jev_topic`·`segment`·`session`·`bundle`), `session`, `tokens`, `estimated`(1: usage 보고가 없어 글자 수로 추정) |
 
 ### 패스
 
@@ -600,13 +611,13 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 
 | 라우트 | 내용 |
 |---|---|
-| `GET /api/ctxsum` | 설정(`settings`: 정책 값, Jev 키 유무와 출처, `llm:` 설정 유무)과 세션별 커서(`sessions`) |
-| `PUT /api/ctxsum` | 설정 부분 변경: `enabled`, `segment_max_chars`, `segment_max_exchanges`, `segment_max_age`, `segment_idle`, `segment_idle_min_chars`, `exchange_max_chars`, `jev_min_confidence`, `jev_max_chars`, `jev_boundary`, `summary_length`, `jev_model`, 3단계의 `tree_prune_after`, `stack_max`, `tree_bundle_min_interval`, `tree_topic_ratio`, `tree_topic_candidates`. 범위를 벗어난 값은 400. 3단계 값은 `settings.tree`로 읽는다 |
+| `GET /api/ctxsum` | 설정(`settings`: 정책 값, Jev 키 유무와 출처, `llm:` 설정 유무), 세션별 커서(`sessions`), 24시간 지출(`budget`: `limit_tokens`, `jev_limit_tokens`, `jev_share`, `window`, `used_tokens`, `calls`, `by_kind`, `exceeded`, `jev_exceeded`) |
+| `PUT /api/ctxsum` | 설정 부분 변경: `enabled`, `segment_max_chars`, `segment_max_exchanges`, `segment_max_age`, `segment_idle`, `segment_idle_min_chars`, `exchange_max_chars`, `jev_min_confidence`, `jev_max_chars`, `jev_boundary`, `summary_length`, `jev_model`, 3단계의 `tree_prune_after`, `stack_max`, `tree_bundle_min_interval`, `tree_topic_ratio`, `tree_topic_candidates`, 범위와 예산의 `scope`, `scope_sessions`(문자열 목록), `jev_openers`, `budget_tokens`, `budget_jev_share`. 범위를 벗어난 값은 400. 3단계 값은 `settings.tree`로 읽는다 |
 | `GET /api/ctxsum/sessions/{name}` | 커서, 최신 누적 요약, 구간 목록(요약 `title`, `summarized`, 사건 수 `events`), 사건(`events`: 최신 200건, 시간순), 미응답 질문(`unanswered`) |
 | `GET /api/ctxsum/sessions/{name}/segments/{id}` | 구간, 구간 요약, 교환 목록, 그 구간의 사건(`events`) |
 | `GET /api/ctxsum/sessions/{name}/events?kind=&unanswered=1&limit=` | 사건 목록(`events`)과 미응답 수(`unanswered`). `kind`는 위 다섯 값, `unanswered=1`이면 미응답 질문만. 모르는 `kind`와 숫자가 아닌 `limit`은 400 |
 | `GET /api/ctxsum/sessions/{name}/judgments?limit=` | 판정 기록(최신순, 기본 50, 최대 500) |
-| `POST /api/ctxsum/sessions/{name}/refresh` | 수동 1회 갱신. 본문 `{"close": true}`면 열린 구간을 `manual`로 닫고 요약한다. 설정 `ctxsum`이 꺼져 있어도 동작한다 |
+| `POST /api/ctxsum/sessions/{name}/refresh` | 수동 1회 갱신. 본문 `{"close": true}`면 열린 구간을 `manual`로 닫고 요약한다. 설정 `ctxsum`이 꺼져 있어도 동작하고 `ctxsum_scope`를 적용하지 않는다(예산은 적용한다) |
 
 ## 설정
 
@@ -614,16 +625,111 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 데몬 재기동 없이 반영된다(`cli_sessions._LIVE_KEYS`). 키와 기본값은 위 표와 `store.DAEMON_DEFAULTS`의
 `ctxsum` 주석에 있다. 라우트와 시계는 데몬이 새 코드로 기동한 뒤에 존재한다.
 
+## 비용
+
+호출은 다섯 종류다. 지출은 호출이 답을 받을 때마다 원장의 `spend` 테이블에 한 행으로 기록된다.
+
+| 종류 (`spend.kind`) | 단계 | 호출 대상 | 발생 시점 |
+|---|---|---|---|
+| `jev_segment` | 1 | Jev | 턴 종료, `ctxsum_jev_openers`의 대상 교환마다 1회 |
+| `segment` | 1 | `llm:` 백엔드 | 구간이 닫힐 때 1회 |
+| `session` | 1 | `llm:` 백엔드 | 구간 요약 뒤 1회 |
+| `jev_topic` | 3 | Jev | 미배치 세션 하나에 후보 묶음 수만큼(최대 12회) |
+| `bundle` | 3 | `llm:` 백엔드 | 묶음 하나에 `ctxsum_tree_bundle_min_interval`당 1회 이하 |
+
+2단계(사건 수집)는 호출이 없다.
+
+### 요약 대상 범위 (`ctxsum_scope`)
+
+| 값 | 읽는 세션 |
+|---|---|
+| `all` (기본) | 모든 세션 |
+| `listed` | `ctxsum_scope_sessions`에 이름이 있는 세션. 목록이 비어 있으면 0개 |
+| `user_origin` | `opener`가 `user`인 교환이 원장에 있거나 새로 읽은 범위에 있는 세션 |
+
+- 범위 밖 세션은 읽지 않고 `cursors.skip_reason`에 `out_of_scope:not_listed` 또는 `out_of_scope:no_user_exchange`를
+  남긴다. 커서의 위치(`next_seq`)는 바꾸지 않으므로 범위에 들어온 뒤에는 마지막으로 저장한 위치부터 읽는다.
+- `user_origin`의 판정은 transcript를 읽되 호출은 하지 않는다. 읽은 위치는 `tree_state`의 `scope_scan:<세션>`에 두고
+  다음 패스는 그 뒤만 읽는다. 사용자가 준 오프닝 태스크는 `user` 교환이다. 부모 세션이 준 태스크와 mesh·cflow·notice
+  전달만 있는 세션은 범위 밖이다. 기능을 세션 도중에 켜면 첫 판정은 마지막 300개 record만 본다.
+- 수동 갱신(`POST /api/ctxsum/sessions/{name}/refresh`)은 범위를 적용하지 않는다.
+- 범위 밖 세션은 누적 요약이 없으므로 3단계 묶음 요약의 입력에서도 빠진다.
+
+### Jev 구간 판정의 대상 (`ctxsum_jev_openers`)
+
+| 값 | Jev에 묻는 교환 |
+|---|---|
+| `person` (기본) | `opener`가 `user`인 교환, 그리고 thread·qa·plan 전달이 연 교환 |
+| `user` | `opener`가 `user`인 교환 |
+| `all` | 모든 교환 |
+
+대상이 아닌 교환(mesh, cflow, notice, 하네스 입력만으로 열린 교환)은 `noise`로 표시하지 않고 열린 구간에 넣는다.
+판정 기록은 `judge = rule`, `reason = machine_opener`다. 그 구간은 다음 대상 교환의 Jev 판정이나 상한으로 닫힌다.
+여러 전달이 한 교환을 열었으면 그 가운데 하나라도 thread·qa·plan이면 대상이다.
+
+### 24시간 예산 (`ctxsum_budget_tokens`, `ctxsum_budget_jev_share`)
+
+- 집계: 지금부터 86400초 이전까지의 `spend.tokens` 합. 다섯 종류가 한 예산을 쓴다. megathread의 Jev 예산
+  (`megathread_jev_budget_tokens`)과는 별도다.
+- 토큰 수: 응답의 usage가 보고한 값의 합(입력, 출력, 캐시 읽기·쓰기). usage가 없으면 프롬프트 글자 수 ÷ 3에
+  보고된 출력 토큰을 더한 추정값을 쓰고 `estimated = 1`로 표시한다.
+- 답을 받지 못한 호출(오류, 타임아웃)은 기록하지 않는다. 그 호출의 과금 여부는 백엔드에 따라 다르므로 집계는
+  실제 과금보다 작을 수 있다.
+- `ctxsum_budget_tokens`(기본 5,000,000)가 0이면 상한이 없다. `ctxsum_budget_jev_share`(기본 0.8)는 Jev 호출을
+  멈추는 지점의 비율이다.
+
+| 종류 | 멈추는 조건 | 초과 동작 | 회복 |
+|---|---|---|---|
+| `jev_segment` | 합 ≥ 예산 × `jev_share` | 묻지 않고 교환을 `continue`로 넣는다(`judge = fallback`, `reason = budget`). 구간은 상한으로만 닫힌다 | 다음 턴 종료부터 자동 |
+| `jev_topic` | 합 ≥ 예산 × `jev_share` | 후보가 있는 세션의 판정을 시작하지 않는다. 세션은 `via: "pending"`으로 남는다 | 다음 트리 패스(15초)부터 자동 |
+| `segment`, `session` | 합 ≥ 예산 | 호출하지 않는다. 구간은 `closed` 상태로 남고 실패 행을 쓰지 않는다. `tree_state`에 `summary_deferred:<세션>`을 둔다 | 시계가 60초마다 보류된 세션을 2개까지 다시 요약한다. 그 세션의 다음 구간이 닫힐 때도 밀린 구간부터 요약한다 |
+| `bundle` | 합 ≥ 예산 | 쓰지 않는다. 시도 행이 없으므로 간격 제한에 걸리지 않는다. 요청 API는 429(`budget_exceeded`) | 다음 트리 패스부터 자동 |
+
+- Jev가 요약보다 먼저 멈춘다. 예산의 나머지(기본 20%)는 이미 열려 있는 구간의 요약에 쓰인다.
+- 검사는 호출 직전에 한다. 한 호출의 토큰만큼 예산을 넘을 수 있다.
+- 예산 초과는 교환 저장, 구간을 닫는 상한, 사건 수집을 멈추지 않는다. 보류된 요약의 입력은 원장에 남는다.
+- `GET /api/ctxsum`의 `budget`이 현재 합, 종류별 호출 수와 토큰, `exceeded`, `jev_exceeded`를 싣는다.
+
+### 프롬프트 캐시 5분과의 관계
+
+- idle 상한(`ctxsum_segment_idle`, 300초)은 요약 대상 세션의 프롬프트 캐시 만료에 맞춘 값이다(「구간이 닫히는 조건」).
+  이 값은 구간이 닫히는 빈도를 정하고, 구간 하나가 닫히면 요약 호출이 2회 발생한다. 값을 올리면 구간 수와 요약
+  호출 수가 줄고 구간 하나의 입력이 커진다(`ctxsum_segment_max_chars`가 상한).
+- 예산 초과는 구간이 닫히는 시점을 바꾸지 않는다. idle 상한은 그대로 적용되고 요약만 보류된다.
+- 요약 호출 자체는 캐시 적중을 전제로 하지 않는다. 구간 요약의 입력은 구간마다 다르고, 누적 요약의 입력은 개정마다
+  바뀐다. 예산은 캐시 읽기 토큰도 같은 값으로 센다.
+- Jev 호출은 `segment_so_far`가 교환마다 바뀌는 단발 호출이다.
+
+### 측정
+
+2026-11-16, 세션 1개(s7341)의 transcript 사본(4.7MB, 교환 27건: user 1, thread 7, plan 2, mesh 9, cflow 4, notice 3,
+harness 1)을 교환 하나씩 늘려 가며 턴 종료 패스를 27회 실행했다. 격리 홈(`tools/isolated_home.py`)과 scratch 원장을
+썼고, Jev 모델은 `jev-latest`, 요약 백엔드는 실제 설정의 `llm:` 백엔드다. 1단계만 측정했다(3단계 호출은 측정하지 않았다).
+
+| `ctxsum_jev_openers` | `jev_segment` | `segment` | `session` | 합계 |
+|---|---|---|---|---|
+| `person` | 10회, 19,271 토큰 | 3회, 22,373 토큰 | 2회, 11,298 토큰 | 15회, 52,942 토큰 |
+| `all` | 27회, 52,498 토큰 | 3회, 20,195 토큰 | 2회, 9,072 토큰 | 32회, 81,765 토큰 |
+
+- 모든 행이 usage 보고값이다(`estimated = 0`).
+- Jev 호출 1회는 평균 1,927~1,944 토큰, 구간 요약 1회는 평균 6,732~7,458 토큰, 누적 요약 1회는 평균 4,536~5,649 토큰이다.
+- `person`은 `all`보다 Jev 호출이 17회 적고 합계 토큰이 35% 적다.
+- 두 설정 모두 Jev의 판정 27건(person은 10건)이 전부 `continue`였고, 구간 3개는 `exchange_cap` 2회와 마지막 `manual`
+  1회로 닫혔다. 이 transcript에서 두 설정의 구간 경계는 같다.
+- 세 번째 누적 요약 호출은 두 설정 모두 실패했다(`llm call failed: `, 오류 문구 없음). 원인 미상. 실패한 호출은
+  위 표에 없다.
+- 기본 예산 5,000,000 토큰은 `person` 설정에서 이 세션(교환 27건, 52,942 토큰) 약 94개 분량이다. 교환당 평균은
+  약 1,960 토큰이다.
+
 ## 제약
 
 - 오프닝 태스크는 그 전달이 읽은 범위 안에 있을 때만 교환에 들어간다. 기능을 세션 도중에 켜면 첫 읽기는
   transcript의 마지막 300개 레코드이므로, 그보다 앞에 있는 오프닝 태스크는 요약에 들어가지 않는다.
 - `SessionDef.task`가 비어 있거나 전달된 문구와 첫 줄이 다르면 오프닝 전달은 일반 전달로 처리된다.
 - 기계 전달(mesh, notice, cflow)도 교환을 연다. 실측한 세션 하나에서 교환 25개 가운데 `opener`가 `user`인 교환은
-  1개였다. 범위 설정과 호출 예산은 claunch-5cijd.4에서 다룬다.
+  1개였다. 범위 설정과 호출 예산은 「비용」 절에 있다.
 
 ## 범위 밖
 
 - 화면: claunch-5cijd.5.
-- Jev 호출의 예산 상한: 이 단계에 없다. 호출 수는 턴 종료당 최대 1회다.
 - Claude 외 하네스: `chat_stream`에 전략이 생기면 읽는다.

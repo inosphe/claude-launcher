@@ -627,6 +627,20 @@ DAEMON_DEFAULTS = {
     "ctxsum_jev_max_chars": 8000,
     "ctxsum_jev_boundary": "before",
     "ctxsum_summary_length": "default",
+    # What the feature may spend (claunch-5cijd.4, docs/context-summary.md
+    # "비용"). ctxsum_scope: which sessions the clock summarizes -- all,
+    # listed (the names in ctxsum_scope_sessions) or user_origin (a person
+    # wrote to it). ctxsum_jev_openers: which exchanges get a Jev segment
+    # judgment -- person (typed, or delivered through thread/qa/plan), user
+    # (typed only) or all; the others are filed unjudged and the caps close
+    # their segment. ctxsum_budget_tokens: tokens every ctxsum call together
+    # may use in a rolling 24h (0: no limit); at ctxsum_budget_jev_share of
+    # it the Jev judgments stop, at all of it the summaries wait.
+    "ctxsum_scope": "all",
+    "ctxsum_scope_sessions": [],
+    "ctxsum_jev_openers": "person",
+    "ctxsum_budget_tokens": 5_000_000,
+    "ctxsum_budget_jev_share": 0.8,
     # Stage 3 (daemon/ctxsum_tree.py, claunch-5cijd.3): the session tree,
     # the touches and the attention stack. A branch nobody touched for
     # ctxsum_tree_prune_after seconds is folded when a view is read (0: never);
