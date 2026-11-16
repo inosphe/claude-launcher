@@ -848,6 +848,7 @@ BROWSER_CHECKS = [
         "meshpayload_browser.cjs",
         "timelinecursor_browser.cjs",
         "bootroute_browser.cjs",
+        "ctxsumpage_browser.cjs",
 ]
 
 
@@ -1067,3 +1068,26 @@ def test_the_browser_harness_keyword_selects_every_harness():
         f"`-k browser_harness` collects {boot_copies} copies of "
         f"{BOOT_STRIP_NODE}; it should be collected exactly once"
     )
+
+
+def test_context_tree_page_is_registered():
+    """claunch-5cijd.5: the context tree is its own page under static/ctxsum/,
+    framed by the dashboard at #/context. What the page does is measured by
+    ctxsumpage_browser.cjs; this pins the registration that harness does not
+    load (the dashboard's own index.html and app.js)."""
+    static = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "web" / "static"
+    for name in ("index.html", "app.js", "style.css"):
+        assert (static / "ctxsum" / name).is_file(), name
+    html = (static / "index.html").read_text(encoding="utf-8")
+    nav = re.findall(r'<a href="(#/[^"]*)" data-page="([^"]+)"', html)
+    assert ("#/context", "context") in nav
+    assert 'id="context-view"' in html
+    js = (static / "app.js").read_text(encoding="utf-8")
+    assert 'if (parts[0] === "context") return { page: "context" };' in js
+    assert 'case "context": openContextPage(); break;' in js
+    assert 'context: "context-view",' in js
+    assert 'frame.src = "static/ctxsum/index.html";' in js
+    page = (static / "ctxsum" / "app.js").read_text(encoding="utf-8")
+    # the two touch kinds the ASSIGN names: the window is "open", the panel "panel"
+    assert 'touch(session, "open")' in page or 'kind: "open"' in page
+    assert '"panel"' in page

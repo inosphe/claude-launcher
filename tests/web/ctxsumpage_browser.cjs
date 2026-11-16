@@ -1,0 +1,400 @@
+/* The context tree page in a real browser (claunch-5cijd.5).
+
+   Serves the real static/ctxsum/ page against a fixture of /api/ctxsum/*, so
+   what is measured is the page's own code:
+     1. the tree draws the API's nodes in the API's order: session cards
+        (goal, state, progress, open, unanswered count, last touch), bundle
+        cards, a `merged` path, a pruned branch as one line;
+     2. a bundle the quiet filter left with one child draws as that child
+        with the bundle in front and the excluded count (ASSIGN 2);
+     3. the excluded counts are shown and 「조용한 가지 포함」 reads quiet=1;
+     4. → on a pruned branch reads prune=0 and draws its children; ←/→ fold
+        and unfold a bundle; ↑/↓ and j/k move the selection;
+     5. a bundle summary is requested (POST tree/bundles) only when a bundle
+        without one is opened, once; a bundle that has one posts nothing;
+     6. the view buttons read view=spawn and view=issue and redraw;
+     7. the stack area lists the entries with their gist and what waits;
+     8. o opens the item panel: POST touch kind=panel, the segment list, the
+        latest segment's summary and its event quotes, and the stack the
+        touch answered with;
+     9. an event id is a link that opens the session window on that pane
+        (QA: setSessLayout pane qa + QaPane.reveal), with POST touch kind=open;
+    10. Shift+O opens the session window on #/s/<session> with no pane, posts
+        kind=open, and Escape closes the window, then the panel;
+    11. m moves a node: Enter on a target posts tree/move {node, parent}, the
+        new-bundle field posts {node, new_group}; other views post nothing;
+    12. with the feature off and with no summaries the page says so and still
+        draws the tree; an empty tree says there is nothing to show. */
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+const { chromium } = require("playwright");
+const { safeListen } = require("./safe_listen.cjs");
+
+const root = path.join(__dirname, "../../src/claude_launcher/web/static");
+const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css" };
+const NOW = Date.now() / 1000;
+
+const session = (name, extra = {}) => ({
+  id: `s:${name}`, kind: "session", session: name, label: name, status: "busy", issue: null,
+  issue_title: "", spawn_parent: null, via: "spawn", anchor: false, summary: null, title: "",
+  unanswered: 0, unanswered_items: [], touched_at: null, touch_kind: "", in_stack: false,
+  focus: false, attention: false, sessions: 1, ended: false, children: [], pruned: false, ...extra,
+});
+const group = (id, kind, label, children, extra = {}) => ({
+  id, kind: "group", group_kind: kind, label, anchor: null, issue: null, summary: null,
+  touched_at: null, unanswered: 0, attention: false,
+  sessions: children.reduce((n, c) => n + c.sessions, 0), ended: false, children, pruned: false, ...extra,
+});
+const sum = (goal, state, extra = {}) => ({ goal, state, progress: [], open: [], revision: 1, created_at: NOW - 100, ...extra });
+
+const fx = { enabled: true, empty: false, bare: false, focus: "lead", stack: ["w1"] };
+const log = [];   // every API request: {method, path, query, body}
+
+const LEAD = () => group("g:session:lead", "session", "리드 세션의 목표", [
+  session("lead", { anchor: true, focus: fx.focus === "lead", attention: true, touched_at: NOW - 30, touch_kind: "input",
+    issue: "x-1", issue_title: "상위 이슈", summary: sum("리드 세션의 목표", "워커를 기다리는 중") }),
+  session("w1", { in_stack: fx.stack.includes("w1"), focus: fx.focus === "w1", attention: true, unanswered: 2,
+    unanswered_items: [{ kind: "qa", ref: "qa-1", quote: "설계를 확인해 주세요", ts: NOW - 500 }],
+    touched_at: NOW - 600, touch_kind: "answer", issue: "x-1.1",
+    summary: sum("원장 형식을 정한다", "형식 초안을 올림", { progress: ["조사", "초안 작성", "검토 요청", "수정"], open: ["형식 확정 대기"] }) }),
+], { anchor: "lead", issue: "x-1", attention: true, unanswered: 2, touched_at: NOW - 30,
+     summary: { title: "원장 작업 묶음", common: "원장 형식과 API를 함께 정한다", differences: ["lead: 조율", "w1: 형식"], id: 7, created_at: NOW - 50, stale: false } });
+const SOLO = () => session("solo", { via: "topic", touched_at: NOW - 4000, touch_kind: "visit",
+  summary: sum("혼자 도는 조사", "측정 중"),
+  merged: [{ id: "g:topic:1", group_kind: "topic", label: "주제 A", anchor: null, issue: null }] });
+const QUIETP = (all) => group("g:session:qp", "session", "조용한 부모", all
+  ? [session("q1", { summary: sum("살아 있는 자식", "진행 중"), touched_at: NOW - 9000, touch_kind: "input" }),
+     session("q2", { status: "exited", ended: true }), session("q3", { status: "gone", ended: true })]
+  : [session("q1", { summary: sum("살아 있는 자식", "진행 중"), touched_at: NOW - 9000, touch_kind: "input" })],
+  all ? { anchor: "qp", sessions: 3 } : { anchor: "qp", sessions: 3, quiet: { nodes: 2, sessions: 2 } });
+const OLD = (prune) => group("g:topic:2", "topic", "오래된 주제", prune ? [] : [
+  session("old1", { via: "topic", summary: sum("옛 작업 1", "멈춤") }), session("old2", { via: "topic" }),
+], { sessions: 2, pruned: prune });
+const USERG = () => group("g:user:1", "user", "사용자 묶음", [
+  session("u1", { via: "user", summary: sum("u1 목표", "u1 상태") }), session("u2", { via: "user", summary: sum("u2 목표", "u2 상태") }),
+]);
+const PEND = () => session("pend", { via: "pending", status: "idle" });
+
+function treeFor(q) {
+  const view = q.get("view") || "unified";
+  const prune = q.get("prune") !== "0", quiet = q.get("quiet") === "1";
+  let roots;
+  if (fx.empty) roots = [];
+  else if (view === "spawn") roots = [group("g:session:lead", "session", "리드 세션의 목표", [
+    session("lead", { anchor: true }), session("w1"), session("solo")], { anchor: "lead" }), session("pend")];
+  else if (view === "issue") roots = [group("g:issue:x-1", "issue", "x-1 상위 이슈", [session("lead"), session("w1")], { issue: "x-1" }),
+    group("g:noissue", "noissue", "이슈 없음", [session("solo"), session("pend")])];
+  else roots = [LEAD(), SOLO(), QUIETP(quiet), OLD(prune), USERG(), PEND(), ...(quiet ? [session("gone1", { status: "gone", ended: true })] : [])];
+  if (fx.bare) {
+    const strip = (n) => { n.summary = null; (n.children || []).forEach(strip); };
+    roots.forEach(strip);
+  }
+  return {
+    view, generated_at: Date.now() / 1000,
+    settings: { enabled: fx.enabled, prune, flatten: true, quiet, prune_after: 43200, stack_max: 12 },
+    roots,
+    counts: { sessions: fx.empty ? 0 : 14, groups: 5, pending: 1, pruned: 1,
+              quiet_roots: quiet ? 0 : 4, quiet_sessions: quiet ? 0 : 9 },
+    focus: { session: fx.focus, at: NOW - 30 }, stack: fx.stack,
+  };
+}
+const ENTRY = {
+  w1: { gist: "원장 형식 확정", gist_source: "segment", goal: "원장 형식을 정한다", state: "형식 초안을 올림",
+        waiting: [{ kind: "gate", key: "ask2-x", ref: "ask2-x", quote: "진행해도 됩니까", ts: NOW - 700, open: true },
+                  { kind: "qa", key: "qa-0", ref: "qa-0", quote: "이미 답한 질문", ts: NOW - 900, open: false }] },
+  lead: { gist: "워커 보고 확인", gist_source: "exchange", goal: "리드 세션의 목표", state: "", waiting: [] },
+};
+function stackView() {
+  return {
+    focus: { session: fx.focus, at: NOW - 30 },
+    entries: fx.stack.map((s, i) => ({ id: i + 1, session: s, node: `s:${s}`, stopped_at: NOW - 600 - i, left_for: fx.focus,
+      pushed_at: NOW - 20, removed_at: null, removed_by: null, gist: "", gist_source: "", waiting: [], goal: "", state: "", ...(ENTRY[s] || {}) })),
+    removed: [],
+  };
+}
+const EVENTS = [
+  { id: 1, session: "w1", kind: "thread", key: "m-1", ref: "m-1", container: "th-a", author: "user", ts: NOW - 5000,
+    title: "형식 논의", quote: "형식은 표로 정리해 주세요", needs_answer: 0, status: "", answer: "", segment_id: 11, data: { thread: "th-a" } },
+  { id: 2, session: "w1", kind: "qa", key: "qa-1", ref: "qa-1", container: "", author: "agent", ts: NOW - 500,
+    title: "설계 확인", quote: "설계를 확인해 주세요", needs_answer: 1, status: "open", answer: "", segment_id: 12, data: {} },
+  { id: 3, session: "w1", kind: "gate", key: "ask2-x", ref: "ask2-x", container: "r1@w1@main", author: "agent", ts: NOW - 700,
+    title: "landing", quote: "진행해도 됩니까", needs_answer: 1, status: "open", answer: "", segment_id: 12, data: { scope: "w1@main" } },
+  { id: 4, session: "w1", kind: "plan", key: "r1/1/d-a", ref: "d-a", container: "r1/1", author: "agent", ts: NOW - 300,
+    title: "방식", quote: "방식을 고른다", needs_answer: 1, status: "answered", answer: "A안", segment_id: null, data: {} },
+];
+const SEGMENTS = [
+  { id: 11, session: "w1", ordinal: 1, status: "closed", ts_start: new Date((NOW - 6000) * 1000).toISOString(), title: "첫 구간 제목", summarized: true, events: 1 },
+  { id: 12, session: "w1", ordinal: 2, status: "closed", ts_start: new Date((NOW - 900) * 1000).toISOString(), title: "둘째 구간 제목", summarized: true, events: 2 },
+];
+
+const DASH = `<!doctype html><html><head><meta charset=utf-8></head><body>dashboard stub<script>
+window.__calls = []; const lay = {};
+window.sessLayoutFor = (n) => lay[n] || {};
+window.setSessLayout = (n, p) => { lay[n] = { ...(lay[n] || {}), ...p }; window.__calls.push(["layout", n, p.pane]); };
+window.QaPane = { reveal: (n, id) => window.__calls.push(["qa", n, id]) };
+window.ThreadsPane = { focus: (n, id) => window.__calls.push(["thread", n, id]) };
+</script></body></html>`;
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://fixture");
+  const p = url.pathname;
+  const json = (obj, status = 200) => {
+    res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(obj));
+  };
+  if (p.startsWith("/api/ctxsum/")) {
+    const route = p.slice("/api/ctxsum/".length);
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : null;
+      log.push({ method: req.method, path: route, query: url.search, body });
+      if (req.method === "GET") {
+        if (route === "tree") return json(treeFor(url.searchParams));
+        if (route === "stack") return json(stackView());
+        if (route === "sessions/w1") return json({ session: "w1", cursor: {}, summary: { fields: sum("원장 형식을 정한다", "형식 초안을 올림") },
+          segments: SEGMENTS, events: EVENTS, unanswered: EVENTS.filter((e) => e.status === "open") });
+        if (route === "sessions/w1/segments/12") return json({ segment: SEGMENTS[1],
+          summary: { fields: { title: "둘째 구간 제목", summary: "둘째 구간의 요약 본문", decisions: ["표 형식으로 정함"], open: ["확정 대기"] } },
+          exchanges: [], events: EVENTS.filter((e) => e.segment_id === 12) });
+        if (route === "sessions/w1/segments/11") return json({ segment: SEGMENTS[0], summary: null, exchanges: [],
+          events: EVENTS.filter((e) => e.segment_id === 11) });
+        if (/^sessions\/[^/]+$/.test(route)) return json({ session: route.slice(9), cursor: null, summary: null, segments: [], events: [], unanswered: [] });
+        return json({ error: "not in the fixture" }, 404);
+      }
+      if (route === "touch") {
+        const s = body.session;
+        if (s !== fx.focus) { fx.stack = [fx.focus, ...fx.stack.filter((x) => x !== s && x !== fx.focus)]; fx.focus = s; }
+        return json({ touch: { id: log.length, session: s, kind: body.kind || "open", at: NOW, new: true }, ...stackView() });
+      }
+      if (route === "stack/remove") { fx.stack = fx.stack.filter((x) => x !== body.session); return json(stackView()); }
+      if (route === "tree/move") return json({ node: body.node, parent: body.new_group ? "g:user:9" : body.parent === "root" ? "" : body.parent });
+      if (route === "tree/bundles") return json({ view: body.view, node: body.node, written: true,
+        summary: { title: "새로 쓴 요약", common: "요청으로 만든 공통 요약", differences: ["u1", "u2"], id: 9, created_at: NOW, stale: false } });
+      return json({ error: "not in the fixture" }, 404);
+    });
+    return;
+  }
+  if (p === "/") { res.writeHead(200, { "Content-Type": TYPES[".html"], "Cache-Control": "no-store" }); res.end(DASH); return; }
+  const file = p.startsWith("/static/") ? path.join(root, p.slice("/static/".length)) : null;
+  if (!file || !fs.existsSync(file)) { res.writeHead(404); res.end("not found"); return; }
+  res.writeHead(200, { "Content-Type": TYPES[path.extname(file)] || "application/octet-stream", "Cache-Control": "no-store" });
+  res.end(fs.readFileSync(file));
+});
+
+const ids = (page) => page.$$eval(".row", (els) => els.map((e) => e.dataset.id));
+const sel = (page) => page.$eval(".row.sel", (e) => e.dataset.id).catch(() => null);
+const text = (page, s) => page.$eval(s, (e) => e.textContent.replace(/\s+/g, " ").trim());
+const flat = (page, s) => page.$eval(s, (e) => e.textContent.replace(/\s+/g, ""));
+const posts = (route) => log.filter((r) => r.method === "POST" && r.path === route);
+const gets = (re) => log.filter((r) => r.method === "GET" && r.path === "tree" && re.test(r.query));
+const pick = async (page, id) => { await page.click(`.row[data-id="${id}"] .name`); assert.equal(await sel(page), id); };
+/* The page counts its own requests in flight (st.busy); what follows a
+   response without another request is drawn before the next task. */
+const settle = (page) => page.waitForFunction(() => window.ctxsumPage && window.ctxsumPage.st.busy === 0);
+const frameState = (page) => page.evaluate(() => {
+  const box = document.querySelector("#win-backdrop");
+  if (!box) return null;
+  const w = box.querySelector("iframe").contentWindow;
+  return { off: box.classList.contains("win-off"), hash: w.location.hash, calls: w.__calls || [] };
+});
+
+(async () => {
+  const port = await safeListen(server);
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  const missing = [];
+  page.on("response", (r) => { if (r.status() === 404) missing.push(r.url()); });
+  page.on("console", (m) => { if (m.type() === "error" && !/404/.test(m.text())) errors.push(m.text()); });
+  const open = async () => {
+    await page.goto(`http://127.0.0.1:${port}/static/ctxsum/index.html`, { waitUntil: "networkidle" });
+    await page.waitForFunction(() => document.documentElement.dataset.booted === "1");
+  };
+  try {
+    await open();
+
+    // 1. the tree: the API's nodes in the API's order
+    assert.deepEqual(await ids(page), ["g:session:lead", "s:lead", "s:w1", "s:solo", "s:q1", "g:topic:2", "g:user:1", "s:u1", "s:u2", "s:pend"]);
+    assert.equal(await page.$eval('.view-btn[data-view="unified"]', (e) => e.getAttribute("aria-checked")), "true");
+    const w1 = await text(page, '.row[data-id="s:w1"]');
+    for (const part of ["w1", "원장 형식을 정한다", "형식 초안을 올림", "초안 작성", "검토 요청", "수정", "형식 확정 대기", "미응답 2", "stack", "10분 전 · 답"])
+      assert.ok(w1.includes(part), `the w1 card shows ${part}: ${w1}`);
+    assert.ok(!w1.includes("조사"), "the card keeps the latest three progress lines");
+    assert.ok((await text(page, '.row[data-id="s:lead"]')).includes("현재"), "the focus session is marked");
+    const lead = await text(page, '.row[data-id="g:session:lead"]');
+    assert.ok(lead.includes("세션 묶음") && lead.includes("세션 2") && lead.includes("원장 작업 묶음"), lead);
+    assert.ok(!lead.includes("원장 형식과 API를 함께 정한다"), "a bundle's common text stays folded");
+    assert.ok((await flat(page, '.row[data-id="s:solo"]')).startsWith("주제A›solo"), "a merged bundle draws as a path");
+    const pruned = await text(page, '.row[data-id="g:topic:2"]');
+    assert.ok(pruned.includes("오래된 주제") && pruned.includes("접힘") && pruned.includes("세션 2"), pruned);
+    const pend = await text(page, '.row[data-id="s:pend"]');
+    assert.ok(pend.includes("배치 대기") && pend.includes("요약 없음") && pend.includes("닿음 없음"), pend);
+    assert.equal(await text(page, "#counts"), "세션 14 · 묶음 5 · 배치 대기 1 · 접힘 1");
+    assert.equal(await page.$eval("#notice", (e) => e.hidden), true);
+
+    // 2. the bundle the quiet filter left with one child is one line
+    const q1 = await flat(page, '.row[data-id="s:q1"]');
+    assert.ok(q1.startsWith("조용한부모조용한세션2개제외›q1"), q1);
+    assert.equal(await page.$('.row[data-id="g:session:qp"]'), null);
+
+    // 3. the excluded counts, and quiet=1
+    assert.equal(await text(page, "#quiet-count"), "(가지 4개 · 세션 9개 제외됨)");
+    await page.check("#quiet"); await settle(page);
+    assert.ok(gets(/quiet=1/).length >= 1, "the toggle reads quiet=1");
+    assert.deepEqual((await ids(page)).filter((i) => /qp|q\d|gone/.test(i)), ["g:session:qp", "s:q1", "s:q2", "s:q3", "s:gone1"]);
+    assert.equal(await text(page, "#quiet-count"), "");
+    await page.uncheck("#quiet"); await settle(page);
+    assert.equal(await page.$('.row[data-id="g:session:qp"]'), null);
+
+    // 4. arrows: a pruned branch opens from prune=0, bundles fold, the walk
+    await pick(page, "g:topic:2");
+    assert.equal(gets(/prune=0/).length, 0);
+    await page.keyboard.press("ArrowRight"); await page.waitForSelector('.row[data-id="s:old1"]');
+    assert.ok(gets(/prune=0/).length >= 1, "opening a pruned branch reads the unpruned tree");
+    assert.ok((await text(page, '.row[data-id="s:old1"]')).includes("옛 작업 1"));
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await sel(page), "s:old1", "→ on an open branch steps into it");
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await sel(page), "g:topic:2", "← on a leaf goes to its parent");
+    await page.keyboard.press("ArrowLeft"); await page.waitForSelector('.row[data-id="s:old1"]', { state: "detached" });
+    await pick(page, "g:session:lead");
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await page.$('.row[data-id="s:w1"]'), null, "← folds a bundle");
+    await page.keyboard.press("ArrowRight");
+    assert.ok(await page.$('.row[data-id="s:w1"]'), "→ unfolds it");
+    await page.keyboard.press("ArrowDown"); assert.equal(await sel(page), "s:lead");
+    await page.keyboard.press("j"); assert.equal(await sel(page), "s:w1");
+    await page.keyboard.press("ArrowUp"); await page.keyboard.press("k"); assert.equal(await sel(page), "g:session:lead");
+
+    // 5. bundle summaries: asked for only when one that has none is opened
+    assert.equal(posts("tree/bundles").length, 0, "drawing the tree asks for no summary");
+    await page.click('[data-bundle="g:session:lead"]');
+    assert.ok((await text(page, '.row[data-id="g:session:lead"]')).includes("원장 형식과 API를 함께 정한다"));
+    assert.equal(posts("tree/bundles").length, 0, "a bundle that has a summary posts nothing");
+    await page.click('[data-bundle="g:user:1"]'); await settle(page);
+    assert.deepEqual(posts("tree/bundles").map((r) => r.body), [{ node: "g:user:1", view: "unified" }]);
+    assert.ok((await text(page, '.row[data-id="g:user:1"]')).includes("요청으로 만든 공통 요약"));
+    await page.click('[data-bundle="g:user:1"]'); await page.click('[data-bundle="g:user:1"]'); await settle(page);
+    assert.equal(posts("tree/bundles").length, 1, "re-opening it does not ask again");
+
+    // 6. the views
+    await page.click('.view-btn[data-view="spawn"]'); await settle(page);
+    assert.ok(gets(/view=spawn/).length >= 1);
+    assert.deepEqual(await ids(page), ["g:session:lead", "s:lead", "s:w1", "s:solo", "s:pend"]);
+    assert.equal(await page.$eval('.view-btn[data-view="spawn"]', (e) => e.getAttribute("aria-checked")), "true");
+    await pick(page, "s:pend"); await page.keyboard.press("m");
+    assert.equal(await page.$eval("#movebar", (e) => e.hidden), true, "moves are recorded in the unified view only");
+    assert.ok((await text(page, "#notice")).includes("통합 보기에서만"));
+    await page.click('.view-btn[data-view="issue"]'); await settle(page);
+    assert.deepEqual(await ids(page), ["g:issue:x-1", "s:lead", "s:w1", "g:noissue", "s:solo", "s:pend"]);
+    await page.click('.view-btn[data-view="unified"]'); await settle(page);
+    assert.equal((await ids(page)).length, 10);
+    assert.equal(posts("tree/move").length, 0);
+
+    // 7. the stack area
+    const entry = await text(page, '.entry[data-entry="w1"]');
+    for (const part of ["w1", "10분 전에 멈춤", "→ lead", "원장 형식 확정", "게이트", "ask2-x", "진행해도 됩니까", "미응답", "이미 답한 질문", "해결됨"])
+      assert.ok(entry.includes(part), `the stack entry shows ${part}: ${entry}`);
+    assert.ok((await text(page, "#stack-focus")).startsWith("현재: lead"));
+    assert.equal(await text(page, "#stack-count"), "1");
+
+    // 8. o: the item panel
+    await pick(page, "s:w1");
+    assert.equal(await page.$eval("#panel", (e) => e.hidden), true);
+    await page.keyboard.press("o");
+    await page.waitForSelector(".seg.open .seg-sum");
+    assert.deepEqual(posts("touch").map((r) => r.body), [{ session: "w1", kind: "panel" }]);
+    const panel = await text(page, "#panel");
+    for (const part of ["원장 형식을 정한다", "미응답 질문 2건", "구간 2개", "#2 둘째 구간 제목", "#1 첫 구간 제목", "둘째 구간의 요약 본문",
+      "표 형식으로 정함", "확정 대기", "qa-1", "설계를 확인해 주세요", "ask2-x", "구간에 붙지 않은 사건 1건", "d-a", "answered — A안"])
+      assert.ok(panel.includes(part), `the panel shows ${part}: ${panel}`);
+    assert.ok(!panel.includes("형식은 표로 정리해 주세요"), "a folded segment's events stay folded");
+    await page.click('[data-seg-toggle="11"]'); await settle(page);
+    assert.ok((await text(page, '.seg[data-seg="11"]')).includes("형식은 표로 정리해 주세요"), "a segment opens to its event quotes");
+    await page.waitForSelector('.entry[data-entry="lead"]');
+    assert.ok((await text(page, "#stack-focus")).startsWith("현재: w1"), "the stack is the one the touch answered with");
+    assert.equal(await sel(page), "s:w1", "the reload keeps the selection");
+
+    // 9. an event id opens the session window on its pane
+    assert.equal(await frameState(page), null, "no dashboard frame before the first window");
+    await page.click('.seg[data-seg="12"] .ev[data-event="qa-1"] .ev-link');
+    await page.waitForFunction(() => { const b = document.querySelector("#win-backdrop"); return b && !b.classList.contains("win-off") && b.querySelector("iframe").contentWindow.location.hash === "#/s/w1"; });
+    let fs1 = await frameState(page);
+    assert.deepEqual(fs1.calls, [["qa", "w1", "qa-1"], ["layout", "w1", "qa"]]);
+    assert.ok((await text(page, "#win-bar")).includes("QA 패널"));
+    assert.deepEqual(posts("touch").map((r) => r.body).slice(1), [{ session: "w1", kind: "open" }]);
+    await page.keyboard.press("Escape");
+    fs1 = await frameState(page);
+    assert.deepEqual([fs1.off, fs1.hash], [true, "#/"], "Escape closes the window and sends the frame home");
+    assert.equal(await page.$eval("#panel", (e) => e.hidden), false, "the first Escape leaves the panel");
+    await page.click('.seg[data-seg="11"] .ev[data-event="m-1"] .ev-link');
+    await page.waitForFunction(() => !document.querySelector("#win-backdrop").classList.contains("win-off"));
+    assert.deepEqual((await frameState(page)).calls.slice(2), [["thread", "w1", "th-a"], ["layout", "w1", "threads"]]);
+    await page.click("#win-close");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.$eval("#panel", (e) => e.hidden), true, "Escape closes the panel");
+
+    // 10. Shift+O: the session window, no pane
+    await pick(page, "g:session:lead");
+    const before = (await frameState(page)).calls.length;
+    await page.keyboard.press("Shift+O");
+    await page.waitForFunction(() => document.querySelector("#win-frame").contentWindow.location.hash === "#/s/lead");
+    assert.equal((await frameState(page)).calls.length, before, "Shift+O opens no pane");
+    assert.deepEqual(posts("touch").map((r) => r.body).slice(-1), [{ session: "lead", kind: "open" }], "a bundle opens its anchor session");
+    assert.equal(await page.$eval("#panel", (e) => e.hidden), true, "Shift+O does not open the panel");
+    await page.keyboard.press("o");
+    assert.equal(await page.$eval("#panel", (e) => e.hidden), true, "o is ignored while the window is open");
+    await page.keyboard.press("Escape"); await settle(page);
+    assert.equal((await frameState(page)).off, true);
+    await page.keyboard.press("o");
+    assert.ok((await text(page, "#panel")).includes("자식 2개"), "o on a bundle shows the bundle");
+    assert.equal(posts("touch").length, 4, "a bundle's panel records no touch");
+    await page.keyboard.press("Escape");
+
+    // 11. moving a node
+    await pick(page, "s:pend");
+    await page.keyboard.press("m");
+    assert.ok((await text(page, "#movebar")).includes("pend"));
+    await page.keyboard.press("ArrowUp"); await page.keyboard.press("ArrowUp"); await page.keyboard.press("ArrowUp");
+    assert.equal(await sel(page), "g:user:1");
+    await page.keyboard.press("Enter"); await settle(page);
+    assert.deepEqual(posts("tree/move").map((r) => r.body), [{ node: "s:pend", parent: "g:user:1" }]);
+    assert.ok((await text(page, "#notice")).includes("s:pend → g:user:1"));
+    assert.equal(await page.$eval("#movebar", (e) => e.hidden), true);
+    await pick(page, "s:solo");
+    await page.keyboard.press("m");
+    await page.fill("#move-label", "새 주제"); await page.click("#move-new"); await settle(page);
+    assert.deepEqual(posts("tree/move")[1].body, { node: "s:solo", new_group: "새 주제" });
+    await pick(page, "g:session:lead"); await page.keyboard.press("m");
+    assert.equal(await page.$eval("#movebar", (e) => e.hidden), true, "a session's own bundle is not movable");
+    await pick(page, "s:u1"); await page.keyboard.press("m"); await page.keyboard.press("Escape");
+    assert.equal(await page.$eval("#movebar", (e) => e.hidden), true, "Escape leaves move mode");
+    assert.equal(posts("tree/move").length, 2);
+    await page.click('[data-remove="w1"]'); await settle(page);
+    assert.deepEqual(posts("stack/remove").map((r) => r.body), [{ session: "w1" }]);
+    assert.equal(await page.$('.entry[data-entry="w1"]'), null);
+
+    // 12. off, no summaries, nothing to show
+    fx.enabled = false; fx.bare = true;
+    await open();
+    const notice = await text(page, "#notice");
+    assert.ok(notice.includes("맥락 요약이 꺼져 있습니다") && notice.includes("요약이 아직 없습니다"), notice);
+    assert.equal((await ids(page)).length, 10, "the tree still draws");
+    assert.ok((await text(page, '.row[data-id="s:w1"]')).includes("요약 없음"));
+    fx.empty = true;
+    await page.click("#reload"); await settle(page);
+    assert.ok((await text(page, "#tree")).includes("표시할 세션이 없습니다"));
+    assert.ok((await text(page, "#tree")).includes("조용한 가지 4개"));
+
+    assert.deepEqual(missing.filter((u) => !/favicon/.test(u)), [], "no fixture path is missing");
+    assert.deepEqual(errors, []);
+    console.log("ok");
+  } finally {
+    await browser.close();
+    server.close();
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
