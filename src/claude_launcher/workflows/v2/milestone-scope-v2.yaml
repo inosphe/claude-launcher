@@ -38,7 +38,8 @@ params:
 
 returns:
   ok: {issue: str, worker_sha: str, base_sha: str, start_sha: str, design: str,
-       partial: bool, seconds: int, context: str, subtasks: int, summary: str}
+       partial: bool, unverified: str, seconds: int, context: str, subtasks: int,
+       summary: str}
   blocked: {issue: str, predecessor: str, summary: str}
 
 data:
@@ -103,8 +104,16 @@ nodes:
       출발점)로 바꿔 적지 않는다 — 둘이 다르면 둘 다 보고하고, 그 줄에 커밋이
       없으면(「커밋 없음」) design_base 를 빈 문자열로 두고 그 사실을 보고한다.
       범위 일감에 코멘트 하나를 남긴다: `DESIGN <run id> @ <design_base 또는
-      「기준 커밋 없음」>` 와 그 아래 설계 기준 줄 그대로.
-    done_when: 패킷을 받았고 범위 일감에 설계 id·설계 기준 줄 코멘트가 하나 있다(거절·불일치는 사용자의 답으로 정해졌다).
+      「기준 커밋 없음」>` 와 그 아래 설계 기준 줄 그대로, 그 아래 패킷의 일감마다
+      「허용 파일: …」 줄 그대로. 이 줄이 이 범위의 허용 파일 기록이다 — 다른 범위의
+      워커가 허용 파일 밖 파일을 쓰려 할 때 `claunch milestone outside` 가 이 줄과
+      겹치는지 본다(claunch-84jf1).
+      그 코멘트를 남긴 뒤 반대 방향을 확인한다: `claunch milestone outside
+      ${params.issue} --spec ${params.spec} --check --json`. 이 범위의 허용 파일이
+      다른 진행 중 범위가 이미 `OUTSIDE ALLOWLIST` 로 기록한 파일과 겹치는지 본다.
+      clear(exit 0)면 build 로 간다. overlap 이면 구현하지 않고 출력 그대로(경로,
+      그 파일을 기록한 범위·워커)를 스케줄러에게 보내고 답을 기다린다.
+    done_when: 패킷을 받았고 범위 일감에 설계 id·설계 기준 줄·허용 파일 줄 코멘트가 하나 있으며 `outside --check` 가 clear 였다(거절·불일치·겹침은 사용자의 답으로 정해졌다).
     returns:
       ok: {design: str, design_base: str, base_line: str}
       fail: {reason: str}
@@ -125,14 +134,34 @@ nodes:
         답을 기다린다. 승인되면 스케줄러가 `claunch milestone adopt` 로 기록한다 —
         기록이 없으면 integrate 가 배정 시각보다 앞선 커밋을 보고 그 결과를 held 로
         멈춘다.
-      · 끝나면 커밋하고 자기 판정(시험)을 통과시킨다. 일부만 끝났으면 partial 을
-        true 로 둔다 — 스케줄러는 그 결과를 닫지 않는다.
+      · 허용 파일 밖 파일(패킷의 「허용 파일」에 없는 파일)을 고쳐야 하면, 고치기
+        전에 `claunch milestone outside ${params.issue} --spec ${params.spec} --paths
+        <파일...> --reason "<이 범위에 왜 필요한가>" --json` 을 부른다. integrate 는
+        허용 파일을 검사하지 않으므로 이 명령이 그 판정이다(claunch-84jf1, gds6
+        sz-l86.1: 회피 입력 바인딩이 허용 파일 밖 MasterCharacter.cpp 에 있어 범위가
+        partial 로 멈췄다).
+        - recorded: excluded_globs 에 걸리지 않고 다른 진행 중 범위의 허용 파일과
+          겹치지 않는다. 명령이 범위에 `OUTSIDE ALLOWLIST` 코멘트(경로·이유)를 남겼다.
+          고치고 계속한다 — 이것만으로 partial 이 되지 않는다.
+        - excluded·overlap·pending·unknown: 고치지 않는다(명령은 아무것도 쓰지 않았다).
+          pending 은 배정됐지만 아직 DESIGN 코멘트가 없는 범위가 있어 그 허용 파일을
+          모른다는 뜻이다.
+          출력 그대로(경로, 걸린 glob 이나 겹친 범위·워커)를 스케줄러에게 보내고
+          답을 기다린다 — 스케줄러가 그 범위를 hold 하고 사용자에게 묻는다.
+      · 끝나면 커밋하고 자기 판정(시험)을 통과시킨다. 못 끝낸 사유는 둘로 나눈다:
+        - 기능 미완(패킷의 일감·완료 정의 가운데 구현하지 못한 것이 있다): partial 을
+          true 로 두고 summary 에 남은 일을 적는다 — 스케줄러는 그 결과를 닫지 않는다.
+        - 검증 환경 제한(구현은 끝났는데 이 머신에 cmake·MSVC·엔진 빌드 도구가 없어
+          컴파일·실행 확인을 못 했다): partial 이 아니다. partial 은 false 로 두고
+          unverified 에 확인하지 못한 것과 이유를 적는다(예: 「컴파일 — 이 머신에
+          MSVC 없음」). 스케줄러는 hold 없이 통합하고 엔진 빌드 단계가 확인한다.
+        둘 다 없으면 unverified 는 빈 문자열이다.
       보고: 결과 SHA(`git -C ${result.rebase.value.workdir} rev-parse HEAD`), 설계 기준 SHA, 설계 id, partial,
-      범위당 소요 시간(초), 컨텍스트 사용량(상태줄의 값), 세부 일감 수.
+      unverified, 범위당 소요 시간(초), 컨텍스트 사용량(상태줄의 값), 세부 일감 수.
     done_when: 결과 SHA 가 커밋으로 있고 자기 시험이 통과했다(또는 선행 이슈가 보드에 있다).
     returns:
-      ok: {worker_sha: str, partial: bool, seconds: int, context: str, subtasks: int,
-           summary: str}
+      ok: {worker_sha: str, partial: bool, unverified: str, seconds: int, context: str,
+           subtasks: int, summary: str}
       blocked: {predecessor: str, summary: str}
     effects: [fs.write, git.commit, board.write, mesh.send]
 
@@ -156,6 +185,7 @@ body:
       start_sha: "$result.rebase.value.base_sha"
       design: "$result.design.value.design"
       partial: "$result.build.value.partial"
+      unverified: "$result.build.value.unverified"
       seconds: "$result.build.value.seconds"
       context: "$result.build.value.context"
       subtasks: "$result.build.value.subtasks"

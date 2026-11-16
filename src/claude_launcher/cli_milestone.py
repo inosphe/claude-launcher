@@ -97,7 +97,7 @@ def _cmd_integrate(args) -> int:
         branch=args.branch or str(planner.get("integration_branch") or ""),
         worker_sha=args.worker_sha, base_sha=args.base_sha, test_cmd=test,
         scratch=os.environ.get("CLAUNCH_SCRATCH") or None, partial=args.partial,
-        limit=args.limit, timeout=args.timeout)
+        limit=args.limit, timeout=args.timeout, unverified=args.unverified)
     _emit(args, {"ok": out["result"] == "merged", **out},
           f"{args.scope}: {out['result']}"
           + (f" {out.get('merge')}" if out.get("merge") else "")
@@ -133,6 +133,27 @@ def _cmd_hold(args) -> int:
           f"{args.scope}: {'held' if out['held'] else 'released'}"
           + ("" if out["changed"] else " (unchanged)"))
     return 0
+
+
+@_run
+def _cmd_outside(args) -> int:
+    if args.check:
+        if args.paths or args.reason:
+            raise milestone.MilestoneError("outside --check takes no --paths/--reason")
+        out = milestone.allowlist_check(_board(args), args.spec, args.scope)
+        _emit(args, {"ok": out["result"] == "clear", **out},
+              f"{args.scope}: {out['result']}"
+              + (f" ({out['why']})" if out.get("why") else ""))
+        return 0 if out["result"] == "clear" else 1
+    if not args.paths or not args.reason:
+        raise milestone.MilestoneError("outside: --paths and --reason are required (or --check)")
+    paths = [p for part in args.paths for p in part.replace(",", " ").split()]
+    out = milestone.outside(_board(args), args.spec, args.scope, paths, args.reason,
+                            excluded=args.excluded, by=args.by)
+    _emit(args, {"ok": out["result"] == "recorded", **out},
+          f"{args.scope}: {out['result']}"
+          + (f" ({out['why']})" if out.get("why") else ""))
+    return 0 if out["result"] == "recorded" else 1
 
 
 @_run
@@ -297,7 +318,12 @@ def register(sub) -> None:
     s.add_argument("--base-sha", required=True,
                    help="the commit the worker's design started from")
     s.add_argument("--partial", action="store_true",
-                   help="the worker finished only part of the scope: hold, never close")
+                   help="the worker finished only part of the scope's function: "
+                        "hold, never close")
+    s.add_argument("--unverified", default="",
+                   help="what the worker's machine could not check (no cmake/MSVC): "
+                        "not partial -- merged, and named on MILESTONE MERGED for "
+                        "the engine build")
     s.add_argument("--limit", type=int, default=milestone.DEFAULT_FAIL_LIMIT)
     s.add_argument("--timeout", type=int, default=3600)
     s = verb("fail", _cmd_fail, "record one failure; defer at the limit")
@@ -319,6 +345,22 @@ def register(sub) -> None:
     s.add_argument("scope")
     s.add_argument("--reason", default="", help="what the user is asked (required to hold)")
     s.add_argument("--release", action="store_true")
+    s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""))
+    s = verb("outside", _cmd_outside,
+             "check and record a worker's edit of files outside its packet "
+             "allowlist: recorded unless excluded, in another in-progress "
+             "scope's allowlist or that allowlist is not yet recorded (exit 1, "
+             "nothing written); --check asks the reverse after design")
+    s.add_argument("scope")
+    s.add_argument("--paths", nargs="+",
+                   help="the files outside the allowlist (space or comma separated)")
+    s.add_argument("--reason", help="why the scope needs them")
+    s.add_argument("--check", action="store_true",
+                   help="after DESIGN: does this scope's allowlist cover a path another "
+                        "live scope recorded outside its own? (clear exit 0, else 1)")
+    s.add_argument("--excluded", action="append", default=[],
+                   help="an excluded glob (the planner workspace's excluded_globs) "
+                        "in addition to the epic planner's; repeatable")
     s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""))
     s = verb("adopt", _cmd_adopt,
              "record the user's approval to adopt commits made before the assignment")

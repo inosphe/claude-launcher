@@ -25,6 +25,10 @@ an agent's reading of the board:
   the ref and the scope as they were.
 - :func:`record_failure`, :func:`mark_decision`, :func:`hold`, :func:`adopt`,
   :func:`request_confirm` -- the board writes around those.
+- :func:`outside` -- a worker's edit of a file its packet's allowlist does not
+  name: recorded and allowed when no excluded glob and no other in-progress
+  scope's allowlist covers it, refused (the scheduler holds) when one does
+  (claunch-84jf1).
 
 Two rules from the first real run (claunch-60fzx, gds6-szil.24.2) live here
 and not in the workflow prose: a scope the scheduler has put on ``hold`` (a
@@ -77,6 +81,13 @@ CONFIRM_REQUESTED = "CONFIRM REQUESTED"
 HOLD = "HOLD"
 HOLD_RELEASED = "HOLD RELEASED"
 ADOPT_APPROVED = "ADOPT APPROVED"
+#: A worker's record of files it edits outside its packet's allowlist
+#: (claunch-84jf1): ``OUTSIDE ALLOWLIST: <path>, ... — <reason>``.
+OUTSIDE = "OUTSIDE ALLOWLIST"
+#: The scope run's design comment (``DESIGN <run> @ <base>``); its ``허용 파일:``
+#: lines, copied from the packet, are the scope's allowlist.
+DESIGN = "DESIGN "
+_ALLOW_LINE = re.compile(r"^[\s>*-]*허용 파일\s*:\s*(.*)$", re.M)
 #: Seconds a worker commit may be authored before its scope's assignment and
 #: still count as made for it (the board's clock and git's are one machine's,
 #: rounded to the second).
@@ -199,7 +210,7 @@ def planner_of(board, epic: str) -> dict:
 #: is the import's and is not edited here.
 PLANNER_EDITABLE = ("candidate_test", "command", "server", "repo",
                     "base_branch", "integration_branch", "landing", "build_command",
-                    "remote")
+                    "remote", "excluded_globs")
 PLANNER_CHANGED = "PLANNER CHANGED"
 
 
@@ -600,6 +611,163 @@ def adopt(board, name: str, scope: str, commits: List[str], *, by: str) -> dict:
     return {"scope": scope, "adopted": shas, "by": by}
 
 
+def _path(p: str) -> str:
+    p = str(p or "").strip().replace("\\", "/")
+    return p[2:] if p.startswith("./") else p
+
+
+def _split(text: str) -> List[str]:
+    return [_path(x) for x in re.split(r"[,\s]+", str(text or "")) if _path(x)]
+
+
+def allowlist_of(board, scope: str) -> List[str]:
+    """The files ``scope`` may touch, as its comments record them: every
+    ``허용 파일:`` line of its ``DESIGN`` comments (the packet's own lines,
+    ``미지정`` skipped) and every path of its ``OUTSIDE ALLOWLIST`` comments."""
+    return list(dict.fromkeys(_design_allowlist(board, scope) + _outside_paths(board, scope)))
+
+
+def _design_allowlist(board, scope: str) -> List[str]:
+    return [p for t in _comments(board, scope) if t.startswith(DESIGN)
+            for m in _ALLOW_LINE.finditer(t) for p in _split(m.group(1)) if p != "미지정"]
+
+
+def glob_re(glob: str) -> "re.Pattern[str]":
+    """gds6's ``globToRe`` (issue-gen ``src/scan.ts``), the owner of
+    ``excluded_globs``: ``**/`` is zero or more directories (the root
+    included), ``**`` anything, ``*`` anything but ``/``; the rest is literal.
+    ``fnmatch`` differs on both counts (its ``*`` crosses ``/`` and
+    ``**/X/**`` misses a root-level ``X/a``), so it is not used here."""
+    out, i = "", 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif glob.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif glob[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        else:
+            out, i = out + re.escape(glob[i]), i + 1
+    return re.compile(f"^{out}$")
+
+
+def _matches(path: str, glob: str) -> bool:
+    return bool(glob_re(_path(glob)).match(path))
+
+
+def _covers(path: str, entry: str) -> bool:
+    return path == entry or _matches(path, entry) or _matches(entry, path)
+
+
+def _designed(board, scope: str) -> bool:
+    return any(t.startswith(DESIGN) for t in _comments(board, scope))
+
+
+def _outside_paths(board, scope: str) -> List[str]:
+    out: List[str] = []
+    for text in _comments(board, scope):
+        if text.startswith(OUTSIDE):
+            out += _split(text[len(OUTSIDE):].lstrip(": ").split(" — ", 1)[0])
+    return list(dict.fromkeys(out))
+
+
+def _live_others(board, name: str, epic: str, scope: str) -> List[dict]:
+    """Assigned, unclosed, undeferred scopes of the epic other than ``scope``."""
+    return [o for o in children(board, name, epic)
+            if o.get("id") != scope and is_scope(o) and o.get("assignee")
+            and o.get("status") not in ("closed", "deferred")]
+
+
+def allowlist_check(board, name: str, scope: str) -> dict:
+    """The reverse of :func:`outside`, run once ``scope``'s ``DESIGN`` comment
+    is written: does its packet allowlist cover a path another live scope
+    already recorded with ``OUTSIDE ALLOWLIST``? That scope's worker may be
+    editing it, and ``scope``'s worker never calls :func:`outside` for its own
+    allowlist, so nothing else would see the two scopes holding one file.
+    Writes nothing. ``result`` is ``clear``, ``overlap`` or ``undesigned``
+    (``scope`` has no ``DESIGN`` comment yet)."""
+    _scope(board, name, scope)
+    epic = find_epic(board, name)
+    base = {"scope": scope, "allowlist": list(dict.fromkeys(_design_allowlist(board, scope)))}
+    if not _designed(board, scope):
+        return {**base, "result": "undesigned",
+                "why": f"{scope} has no {DESIGN.strip()} comment yet"}
+    overlaps = [{"path": p, "scope": o["id"], "assignee": o["assignee"], "entry": e}
+                for o in _live_others(board, name, epic["id"], scope)
+                for p in _outside_paths(board, o["id"]) for e in base["allowlist"]
+                if _covers(p, e)]
+    if overlaps:
+        return {**base, "result": "overlap", "overlaps": overlaps,
+                "why": "; ".join(f"{o['path']} was recorded outside the allowlist by "
+                                 f"{o['scope']} ({o['assignee']})" for o in overlaps)}
+    return {**base, "result": "clear"}
+
+
+def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
+            excluded: Optional[List[str]] = None, by: str = "") -> dict:
+    """Check, and record when clear, a worker's edit of ``paths`` outside
+    ``scope``'s packet allowlist (claunch-84jf1, gds6 sz-l86.1: the dodge
+    binding lived in a file outside the allowlist and the scope stopped as
+    partial). :func:`integrate` does not read allowlists, so this is where the
+    rule is decided, not in the worker's reading of the board.
+
+    ``result`` is ``recorded`` (no excluded glob and no other in-progress
+    scope's allowlist covers a path: one ``OUTSIDE ALLOWLIST`` comment is
+    written and the worker proceeds), or -- nothing written, the worker does
+    not edit and the scheduler holds -- ``excluded`` (a path matches an
+    excluded glob: workers never edit it), ``overlap`` (another assigned,
+    unclosed scope's allowlist covers it), ``pending`` (such a scope has no
+    ``DESIGN`` comment yet, so its allowlist is unknown -- an empty list is
+    not an answer) or ``unknown`` (no excluded globs are known: the epic's
+    planner has no ``excluded_globs`` and none were given;
+    ``excluded_globs: none`` declares an empty set). Globs follow gds6
+    (:func:`glob_re`)."""
+    row = _scope(board, name, scope)
+    if row.get("status") == "closed":
+        raise MilestoneError(f"{scope}: already closed")
+    files = list(dict.fromkeys(p for p in (_path(x) for x in paths) if p))
+    if not files:
+        raise MilestoneError("outside: --paths names the files outside the allowlist")
+    if not str(reason or "").strip():
+        raise MilestoneError("outside: --reason says why the scope needs them")
+    epic = find_epic(board, name)
+    declared = planner_of(board, epic["id"]).get("excluded_globs")
+    globs = [g for g in (excluded or []) if _path(g)]
+    known = declared is not None or bool(globs)
+    if declared is not None and str(declared).strip().lower() != "none":
+        globs = (_split(declared) if isinstance(declared, str)
+                 else [_path(g) for g in declared]) + globs
+    base = {"scope": scope, "paths": files, "excluded_globs": globs}
+    if not known:
+        return {**base, "result": "unknown",
+                "why": f"no excluded globs known: {epic['id']}'s planner has no "
+                       "excluded_globs and none were given (--excluded); a person "
+                       f"records them with 'claunch milestone planner --spec {name} "
+                       "--set excluded_globs=<globs|none> --by <you>'"}
+    hits = [{"path": p, "glob": g} for p in files for g in globs if _matches(p, g)]
+    if hits:
+        return {**base, "result": "excluded", "excluded": hits,
+                "why": "workers never edit " + ", ".join(h["path"] for h in hits)}
+    overlaps, pending = [], []
+    for other in _live_others(board, name, epic["id"], scope):
+        if not _designed(board, other["id"]):
+            pending.append({"scope": other["id"], "assignee": other["assignee"]})
+        for entry in allowlist_of(board, other["id"]):
+            overlaps += [{"path": p, "scope": other["id"], "assignee": other["assignee"],
+                          "entry": entry} for p in files if _covers(p, entry)]
+    if overlaps:
+        return {**base, "result": "overlap", "overlaps": overlaps,
+                "why": "; ".join(f"{o['path']} is in {o['scope']}'s allowlist "
+                                 f"({o['assignee']})" for o in overlaps)}
+    if pending:
+        return {**base, "result": "pending", "pending": pending,
+                "why": "allowlist not yet recorded (no DESIGN comment) for "
+                       + ", ".join(f"{o['scope']} ({o['assignee']})" for o in pending)}
+    who = f" (by {by})" if by else ""
+    board.comment(scope, f"{OUTSIDE}: {', '.join(files)} — {reason.strip()}{who}")
+    return {**base, "result": "recorded"}
+
+
 def request_confirm(board, name: str, head: str = "") -> dict:
     """Ask for the human check once every scope is closed. Refused while any
     scope is open -- deferred and decision-wait scopes included -- and, when
@@ -708,7 +876,8 @@ def _older_than_assignment(board, scope: str, worktree: str, head: str,
 def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
               worker_sha: str, base_sha: str, test_cmd: str,
               scratch: Optional[str] = None, partial: bool = False,
-              limit: int = DEFAULT_FAIL_LIMIT, timeout: int = 3600) -> dict:
+              limit: int = DEFAULT_FAIL_LIMIT, timeout: int = 3600,
+              unverified: str = "") -> dict:
     """Merge one worker result into the integration branch, or leave it.
 
     ``worktree`` is the scheduler's worktree of ``branch``. The candidate is
@@ -723,7 +892,13 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
     reconcile request, a decision wait, a scheduler hold, or worker commits
     authored before the assignment that the user has not approved adopting
     -- nothing written) or ``stale`` (HEAD moved during the test -- nothing
-    written; run it again)."""
+    written; run it again).
+
+    ``partial`` is a scope whose function is unfinished. A result checked only
+    as far as the worker's machine allows (no cmake or MSVC there) is not
+    partial: it merges, and ``unverified`` names what was not checked on the
+    ``MILESTONE MERGED`` comment for the engine build to confirm
+    (claunch-84jf1)."""
     row = _scope(board, name, scope)
     labels = _labels(row)
     if row.get("status") == "closed":
@@ -787,9 +962,12 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
         board.comment(scope, f"{MERGED}\n- design base: {base_full}\n"
                              f"- worker result: {worker_full}\n"
                              f"- merge: {candidate}\n- integration branch: {branch} "
-                             f"(was {head})")
+                             f"(was {head})"
+                             + (f"\n- unverified: {unverified.strip()}"
+                                if unverified.strip() else ""))
         return {"scope": scope, "result": "merged", "head": head,
-                "base": base_full, "worker": worker_full, "merge": candidate}
+                "base": base_full, "worker": worker_full, "merge": candidate,
+                **({"unverified": unverified.strip()} if unverified.strip() else {})}
     finally:
         _git(worktree, "worktree", "remove", "--force", tmp, check=False)
         shutil.rmtree(tmp, ignore_errors=True)

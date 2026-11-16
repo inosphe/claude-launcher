@@ -63,7 +63,8 @@ nodes:
     calls: [milestone-scope-v2]
     returns:
       ok: {issue: str, worker_sha: str, base_sha: str, start_sha: str, design: str,
-           partial: bool, seconds: int, context: str, subtasks: int, summary: str}
+           partial: bool, unverified: str, seconds: int, context: str, subtasks: int,
+           summary: str}
       blocked: {issue: str, predecessor: str, summary: str}
       fail: {reason: str}
     effects: [fs.write, git.commit, board.write, mesh.send]
@@ -73,8 +74,9 @@ nodes:
     prompt: |
       스케줄러에게 범위 ${data.scope.issue} 의 결과를 보낸다: 결과 SHA, 설계 기준
       SHA(base_sha — 패킷이 실제로 선 커밋, 설계 기준 줄의 값. 비었으면 비었다고
-      쓴다), 작업 출발점(start_sha), 설계 id, partial, 소요 시간·컨텍스트 사용량·
-      세부 일감 수(직전 scope 보고). 설계 기준 SHA 를 통합 끝이나 작업 출발점으로
+      쓴다), 작업 출발점(start_sha), 설계 id, partial(기능 미완일 때만 true),
+      unverified(검증 환경 제한으로 확인하지 못한 것, 비었으면 생략), 소요 시간·
+      컨텍스트 사용량·세부 일감 수(직전 scope 보고). 설계 기준 SHA 를 통합 끝이나 작업 출발점으로
       채워 넣지 않는다.
       blocked 였으면 선행 이슈 id 를, fail 이었으면 실패 요지를 보낸다. 같은 내용을
       범위 일감에 코멘트 하나로 남긴다(`SCOPE REPORT`).
