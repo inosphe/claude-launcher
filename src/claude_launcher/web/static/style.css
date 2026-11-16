@@ -4709,88 +4709,42 @@ body.split-float #term-wf {
 }
 .canvas-count { color: #7d8590; font-size: 11px; margin-left: auto; }
 .canvas-board { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; }
-.canvas-tile {
-  position: absolute; pointer-events: auto; overflow: hidden;
-  display: flex; flex-direction: column; min-width: 0; min-height: 0;
-  background: #0d1117; border: 1px solid #30363d; border-radius: 8px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
-}
+/* A tile IS a session window: the `.float-win` frame, head, body and grip
+   (canvas-page.js clones `#term-session`), with the session window's own
+   rules. What a tile adds: its box is set inline (canvas-page.js paint),
+   the focused tile's border, and the grid's box taking the body the way
+   `#terminal` does. */
 .canvas-tile.focused { border-color: #58a6ff; box-shadow: 0 14px 40px rgba(88, 166, 255, .25); }
-.canvas-tile-host { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
-.canvas-tile .split-frame-head { cursor: grab; background: #11151b; }
-.canvas-tile.moving .split-frame-head { cursor: grabbing; }
-.canvas-tile .split-frame-head,
-.canvas-tile .split-frame-head * { user-select: none; }
-.canvas-tile .split-frame-grip {
-  display: block; position: absolute; right: 0; bottom: 0;
-  width: 16px; height: 16px; touch-action: none; cursor: nwse-resize;
-  border-bottom-right-radius: 8px;
-  background: linear-gradient(135deg, transparent 50%, #4d5566 50%);
-}
-.canvas-tile .split-frame-grip:hover {
-  background: linear-gradient(135deg, transparent 50%, #58a6ff 50%);
-}
 /* The tile head's ⧉ — the way from a tile to that session's screen. */
 .canvas-tile-screen { font-size: 13px; padding: 2px 6px; }
 /* What a tile that is not attached shows of its session's program (contract
-   2.7 · 4절 3b): the daemon's capture, as text. It scrolls inside the tile
-   rather than shrinking it, and the lines keep the wrap the daemon painted,
-   so a capture and the terminal it came from line up. */
+   2.7 · 4절 3b): the daemon's capture, as text. It scrolls inside the body
+   rather than growing the tile, and the lines keep the wrap the daemon
+   painted. */
 .canvas-tile-capture {
   flex: 1 1 auto; min-height: 0; margin: 0; overflow: auto;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px; line-height: 1.25; white-space: pre;
-  padding: 6px 8px; color: #c9d1d9; background: #0a0e14; border-radius: 6px;
+  padding: 6px 8px; color: #c9d1d9; background: #0a0e14;
 }
 .canvas-tile-capture[hidden] { display: none; }
-/* The live grid (contract 4절 3단계): a real xterm in the tile, so what a
-   reader sees is the session drawing rather than a rendered capture. It takes
-   the same box the capture did and scrolls inside it, never growing the tile. */
-.canvas-tile-term {
-  flex: 1 1 auto; min-height: 0; overflow: hidden;
-  background: #0a0e14; border-radius: 6px; padding: 2px 6px;
-}
+/* The live grid takes the whole body, as `.float-win-body > #terminal` does
+   in the session window: the box the fit measures is the box on screen. */
+.float-win-body > .canvas-tile-term { flex: 1 1 0; min-height: 0; overflow: hidden; }
 .canvas-tile-term[hidden] { display: none; }
-/* The session header, mounted per tile (contract 4절 단계 A/B). It sits above
-   the tile's own SplitFrame head, where the session screen has it, and its
-   controls give up their labels to the ⋯ the same way the screen's bar does
-   (toolbar.js fits each mount to its own column). The copy carries `data-sh`
-   names instead of ids, so `#term-header`'s own rules do not reach it — the
-   generated mirror block below does. */
+/* The session header, mounted per tile (contract 4절 단계 A/B), above the
+   window's head. The copy carries `data-sh` names instead of ids, so
+   `#term-header`'s own rules do not reach it — the generated mirror block
+   below does. */
 .canvas-tile-head { flex: none; min-width: 0; }
 .canvas-tile-head .term-header {
   padding: 5px 8px; font-size: 12px; gap: 6px;
   background: #11151b; border-bottom: 1px solid #2a2e36;
 }
-/* A tile the reader is not on keeps its header readable but visibly not the
-   one in use: the session the header controls act on is the focused tile's,
-   and a bar that looks equally live on every tile says otherwise. */
 .canvas-tile:not(.focused) .canvas-tile-head .term-header { opacity: .62; }
-/* The state word a tile shows below its screen (contract 4절). */
-.canvas-tile-state { color: #7d8590; font-size: 12px; padding: 6px 2px; }
-/* A tile the budget took its slot from wears the floating window's own
-   「paused — press to resume」 badge (contract 2.1, FloatPool.PAUSE_TEXT), over
-   the window's body rather than over the whole tile: the header is still the
-   real one and pressing it still acts on this session. */
-.canvas-tile-pause {
-  position: absolute; left: 0; right: 0; bottom: 0; top: 0; z-index: 3;
-  display: flex; align-items: flex-start; justify-content: center;
-  padding-top: 10px; cursor: pointer;
-  background: rgba(13, 17, 23, .55); border-radius: 6px;
-}
-.canvas-tile-pause .win-pause-text {
-  padding: 3px 10px; border-radius: 999px;
-  background: #1b222c; border: 1px solid #3d444d; color: #e3b341;
-  font-size: 11px; line-height: 1.6; white-space: nowrap;
-}
-
-.canvas-tile-state[data-state="running"] { color: #3fb950; }
-.canvas-tile-state[data-state="hold"] { color: #d29922; }
-.canvas-tile-state[data-state="exited"],
-.canvas-tile-state[data-state="missing"],
-.canvas-tile-state[data-state="archived"] { color: #8b949e; }
-/* A tile that gave up its budget slot: it keeps its frame and says so. */
-.canvas-tile.win-suspended { border-color: #3d444d; box-shadow: 0 6px 18px rgba(0, 0, 0, .4); }
+/* The session's state word on the window's title (canvas-page.js paintState). */
+.canvas-tile .split-frame-title[data-state="running"] { color: #3fb950; }
+.canvas-tile .split-frame-title[data-state="hold"] { color: #d29922; }
 /* A suspended window (claunch-arhf5.3): it keeps the frame it last drew and
    stops drawing, so the badge says that the picture behind it is old and that
    the press under it is the way back. The badge covers the window's body —

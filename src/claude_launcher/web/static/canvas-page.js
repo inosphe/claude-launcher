@@ -13,9 +13,13 @@
                     2.1). A tile is a member whose key is its session; the pool
                     is what decides which tiles hold a slot, and it holds none
                     of the session screen's windows.
-     SplitFrame     a tile's head and body: the same frame the split panes sit
-                    in, so a tile gets ⤢, A−/A+, × and a grip without drawing
-                    any of them.
+     #term-session  a tile's window: the floating session window's markup,
+                    cloned (`windowFrame`), so a tile wears `.float-win` with
+                    its head, body and grip and the session window's CSS.
+     term-fit.js    a tile's grid and its size rules, through the terminal
+                    hook app.js hands over (`canvasTileTerminal`): the session
+                    screen's own recipe over the tile's own state.
+     paintWinPause  the session window's 「paused — press to resume」 badge.
      railMetaText   the state word the session rail uses for a record
                     (`exit 3`, `hold`, `paused`), so a tile says what the rail
                     says.
@@ -149,6 +153,13 @@ globalThis.CanvasPage = (() => {
       // How many session terminals one control socket carries, as the daemon
       // reports it (`/api/daemon`, contract 2.1 「상한 Tmax」).
       maxChannels: typeof s.maxChannels === "function" ? s.maxChannels : null,
+      // The floating window's 「paused — press to resume」 badge
+      // (`paintWinPause(node, on, onPress)`), drawn by the same function on a
+      // tile as on a session window.
+      pause: typeof s.pause === "function" ? s.pause : null,
+      // The page's text-size rule: `{min(), max(), size()}` (FONT_MIN,
+      // FONT_MAX and the reader's chosen size).
+      font: s.font && typeof s.font === "object" ? s.font : null,
     };
     return hooks;
   }
@@ -280,7 +291,7 @@ globalThis.CanvasPage = (() => {
       h: t.box.h,
       right: t.box.right,
       bottom: t.box.bottom,
-      scale: t.scale,
+      font: t.font,
       z: Number(t.node.style.zIndex) || 0,
       use: t.use,
     }));
@@ -383,6 +394,13 @@ globalThis.CanvasPage = (() => {
     host.append(head, board);
 
     presetPick.addEventListener("change", () => switchTo(presetPick.value));
+    // A smaller window shrinks the board: each tile is pulled back inside it,
+    // as clampFloatWins does for the session windows. The grids follow their
+    // boxes through their own observers.
+    globalThis.addEventListener("resize", () => {
+      if (!active) return;
+      for (const [, t] of tiles) clampTile(t);
+    });
   }
 
   function drawHead() {
@@ -493,6 +511,77 @@ globalThis.CanvasPage = (() => {
     paintBox(t);
   }
 
+  /* A tile's window is the session window's own markup: `#term-session`
+     (index.html) is cloned, its ids dropped — an id may appear once per
+     document — and its controls and body emptied, so a tile has the
+     `.float-win` frame, the `.float-win-head` with its title and control
+     group, the `.float-win-body` and the grip, with the session window's own
+     CSS. A page without that window (a reduced harness) gets the same
+     skeleton built here. */
+  function windowFrame(name) {
+    const src = doc().getElementById ? doc().getElementById("term-session") : null;
+    let root = null;
+    if (src && typeof src.cloneNode === "function") {
+      root = src.cloneNode(true);
+      root.removeAttribute("id");
+      root.removeAttribute("data-kind");
+      for (const n of root.querySelectorAll("[id]")) n.removeAttribute("id");
+      root.classList.remove("hidden");
+    } else {
+      root = el("div", "float-win");
+    }
+    const find = (cls) => (typeof root.querySelector === "function"
+      ? root.querySelector(`.${cls}`) : null);
+    let head = find("float-win-head");
+    if (!head) { head = el("div", "float-win-head"); root.append(head); }
+    let title = find("split-frame-title");
+    if (!title) { title = el("span", "split-frame-title"); head.append(title); }
+    let ctl = find("split-frame-ctl");
+    if (!ctl) { ctl = el("div", "split-frame-ctl"); head.append(ctl); }
+    let body = find("float-win-body");
+    if (!body) { body = el("div", "float-win-body"); root.append(body); }
+    let grip = find("split-frame-grip");
+    if (!grip) { grip = el("div", "split-frame-grip"); root.append(grip); }
+    ctl.replaceChildren();
+    body.replaceChildren();
+    title.textContent = name;
+    return { root, head, title, ctl, body, grip };
+  }
+
+  /* The text size, as the session window's pill sets it: the page's bounds
+     and default (app.js `FONT_MIN`/`FONT_MAX`/`fontSize`, handed over as
+     `font`), and the same step of one pixel. */
+  function fontRule() {
+    const f = hooks.font || {};
+    const read = (k, dflt) => (typeof f[k] === "function" ? Number(f[k]()) || dflt : dflt);
+    return { min: read("min", 8), max: read("max", 28), size: read("size", 12) };
+  }
+  function clampFont(px) {
+    const r = fontRule();
+    return Math.min(r.max, Math.max(r.min, Math.round(px)));
+  }
+  function tileFont(t) {
+    return t.font == null ? fontRule().size : t.font;
+  }
+  function paintZoom(t) {
+    if (!t.zoomLevel) return;
+    const px = tileFont(t);
+    const r = fontRule();
+    t.zoomLevel.textContent = `${px}px`;
+    t.zoomOut.disabled = px <= r.min;
+    t.zoomIn.disabled = px >= r.max;
+  }
+  /* The tile's grid re-renders at the new size and refits to its box at
+     once — a deliberate press, as `setFontSize` does on the session screen.
+     `null` is the way back to the page's size. */
+  function setTileFont(t, px) {
+    if (!t) return;
+    t.font = px == null ? null : clampFont(px);
+    paintZoom(t);
+    if (t.term && typeof t.term.setFont === "function") t.term.setFont();
+    savePreset();
+  }
+
   /* One tile, one pool member. The pool's own furniture is what a tile
      borrows: `raise` for the press, `sync` for the budget, and the suspended
      class for the tile that has given up its slot. Nothing here draws a
@@ -501,16 +590,19 @@ globalThis.CanvasPage = (() => {
     if (!name) return null;
     if (tiles.has(name)) return tiles.get(name);
     const s = spec || {};
-    const node = el("div", "canvas-tile");
+    const frame = windowFrame(name);
+    const node = frame.root;
+    node.classList.add("canvas-tile");
     node.dataset.session = name;
     board.append(node);
-    const pct = Number.isFinite(Number(s.scale)) && Number(s.scale) > 0
-      ? Number(s.scale) : 1;
     const t = {
       session: name,
       node,
-      host: el("div", "canvas-tile-host"),
-      scale: pool.clamp(pct > 5 ? pct : pct * 100, 60, 160) / 100,
+      frame,
+      // The tile's own text size, the session window's `− 12px +`; null is
+      // "the page's size", which is what a new tile starts at.
+      font: Number.isFinite(Number(s.font)) && Number(s.font) > 0
+        ? clampFont(Number(s.font)) : null,
       box: { w: Number(s.w) || DEFAULT_W, h: Number(s.h) || DEFAULT_H,
              right: s.right != null ? Number(s.right) : 24,
              bottom: s.bottom != null ? Number(s.bottom) : 24 },
@@ -518,7 +610,6 @@ globalThis.CanvasPage = (() => {
       maxed: false,
       before: null,
     };
-    node.append(t.host);
     tiles.set(name, t);
     pool.register(name, {
       node,
@@ -530,30 +621,40 @@ globalThis.CanvasPage = (() => {
       suspend: () => paintState(t, true),
       resume: () => paintState(t, false),
     });
-    t.frame = SplitFrame.mount(t.host, {
-      kind: "canvas-tile",
-      title: name,
-      scale: t.scale,
-      onScale: (z) => { t.scale = z; savePreset(); },
-      onMax: () => toggleMax(t),
-      onClose: () => closeTile(name),
-    });
-    // The canvas is already the floating surface: a tile has nowhere to float
-    // to, and ⤢ here means "this tile alone on the canvas".
-    const floatWrap = t.frame.root.querySelector(".split-frame-float");
-    if (floatWrap) floatWrap.hidden = true;
-    const toScreen = el("button", "split-frame-btn canvas-tile-screen", "⧉");
-    toScreen.type = "button";
-    toScreen.title = "이 세션을 세션 화면으로 연다";
+    // The head's controls: the text size, ⧉ to the session screen, ⤢ and ×.
+    // The canvas is already the floating surface, so a tile has no ⤡ dock;
+    // the budget is the canvas's own bar's, not each tile's.
+    const ctl = frame.ctl;
+    const btn = (cls, text, title, handler) => {
+      const b = el("button", cls, text);
+      b.type = "button";
+      b.title = title;
+      b.addEventListener("click", (ev) => {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        handler();
+      });
+      return b;
+    };
+    const zoom = el("span", "term-zoom");
+    zoom.setAttribute("role", "group");
+    zoom.setAttribute("aria-label", "이 타일의 터미널 글자 크기");
+    t.zoomOut = btn("term-btn", "−", "글자를 한 단계 줄인다", () => setTileFont(t, tileFont(t) - 1));
+    t.zoomLevel = btn("term-btn term-zoom-level", "", "누르면 기본 크기로 돌아간다",
+      () => setTileFont(t, null));
+    t.zoomIn = btn("term-btn", "+", "글자를 한 단계 키운다", () => setTileFont(t, tileFont(t) + 1));
+    zoom.append(t.zoomOut, t.zoomLevel, t.zoomIn);
+    const toScreen = btn("split-frame-btn canvas-tile-screen", "⧉", "이 세션을 세션 화면으로 연다",
+      () => openInSessionScreen(name));
     toScreen.setAttribute("aria-label", "세션 화면으로 열기");
-    toScreen.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      openInSessionScreen(name);
-    });
-    t.frame.lead.append(toScreen);
+    const maxBtn = btn("split-frame-btn split-frame-max", "⤢", "이 타일만 캔버스 전체로 / 원래 크기로",
+      () => toggleMax(t));
+    const closeBtn = btn("split-frame-btn split-frame-close", "×", "이 타일을 닫는다",
+      () => closeTile(name));
+    ctl.append(zoom, toScreen, maxBtn, closeBtn);
+    paintZoom(t);
     // The session's own header, mounted per tile (contract 4절 단계 A/B and
     // the user's decision 「전부 넣고 ⋯ 오버플로에 맡긴다」). It sits ABOVE the
-    // tile's own SplitFrame head, where the session screen has it: the same
+    // window's own head, where the session screen has it: the same
     // bar, the same controls, fitted to this tile's column. The session
     // screen's copy keeps the `term-*` ids; this one carries `data-sh`, so the
     // two cannot reach each other's controls. A reduced harness with no
@@ -565,12 +666,12 @@ globalThis.CanvasPage = (() => {
         const title = t.header.find("term-title");
         if (title) title.textContent = name;
       } catch {
-        // No template in this page (a reduced harness): the tile keeps its
-        // SplitFrame head, which is where the name and the controls were.
+        // No template in this page (a reduced harness): the window's own
+        // head carries the name and the controls.
         t.header = null;
       }
       if (t.header) {
-        t.host.prepend(t.headerHost);
+        node.insertBefore(t.headerHost, node.firstChild);
         // The bar fits its own column (contract 4절 단계 B): toolbar.js keeps
         // one fitter per mount, and this is the call that makes one for this
         // tile. Without it the copy keeps its full row and overflows a 260px
@@ -589,26 +690,27 @@ globalThis.CanvasPage = (() => {
     // The live grid (4절 3단계): a real xterm over the tile's own channel,
     // not a rendered capture. Hidden until this tile is attached, and the
     // capture above is what a stopped tile shows instead.
+    // The grid's box is the window body itself, as `#terminal` is the session
+    // window's: no padding and nothing under it, so the grid the fit measures
+    // is the space the reader sees.
     t.termHost = el("div", "canvas-tile-term");
     t.termHost.hidden = true;
-    t.frame.body.append(t.screen, t.termHost);
-    t.frame.body.append(el("div", "canvas-tile-state"));
-    t.frame.grip.addEventListener("pointerdown", (ev) => startDrag(ev, t, "size"));
-    t.frame.head.addEventListener("pointerdown", (ev) => startDrag(ev, t, "move"));
+    frame.body.append(t.screen, t.termHost);
+    frame.grip.addEventListener("pointerdown", (ev) => startDrag(ev, t, "size"));
+    frame.head.addEventListener("pointerdown", (ev) => startDrag(ev, t, "move"));
     node.addEventListener("pointerdown", () => focusTile(name), true);
+    // Every way the grid's box can change — the grip, ⤢, a header that grows
+    // or folds above it, the window, the capture giving way to the grid —
+    // refits it, the way the session window's `#terminal` does (the same
+    // observer, TermFit.watch).
+    if (globalThis.TermFit && typeof TermFit.watch === "function") {
+      t.unwatch = TermFit.watch(t.termHost, () => { if (t.term) t.term.refitSoon(60); });
+    }
 
     if (Number.isFinite(Number(s.z)) && Number(s.z) > 0) {
       node.style.zIndex = String(s.z);
     } else {
       pool.raise(name, node);
-    }
-    // The session header names the tile already, so the frame's own title is
-    // the same word twice. The frame keeps the rest of its furniture (the
-    // grip, ⤢, A−/A+, ×), which is what a WINDOW has and a session bar does
-    // not; only the duplicated label goes.
-    if (t.header) {
-      const label = t.frame.lead.querySelector(".split-frame-title");
-      if (label) label.hidden = true;
     }
     clampTile(t);
     paintState(t, pool.isSuspended(name));
@@ -675,57 +777,20 @@ globalThis.CanvasPage = (() => {
     });
   }
 
-  /* The 「일시 정지」 badge over a tile that lost its budget slot (contract
-     2.1). It is the session window's own badge and its own text
-     (`FloatPool.PAUSE_TEXT`), so a reader meets the same words on both
-     surfaces; what differs is that here it hangs over a tile rather than a
-     floating window. Pressing it raises the tile, which is what puts it back
-     inside the budget (FloatPool.resume gives the slot up from the member
-     touched longest ago). */
-  function paintPause(box, on) {
-    if (!box || typeof box.appendChild !== "function") return;
-    const host = box.parentNode;
-    if (!host || !host.children) return;
-    // A direct child scan rather than `:scope > .canvas-tile-pause`: the
-    // harnesses run this module on a stub DOM that implements the selectors
-    // they need and nothing more, and a selector that silently matches
-    // nothing here would append a second badge on every repaint.
-    let badge = null;
-    for (const kid of host.children) {
-      if (kid.classList && kid.classList.contains("canvas-tile-pause")) {
-        badge = kid;
-        break;
-      }
-    }
-    if (!on) {
-      if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
-      return;
-    }
-    if (badge) return;
-    const fresh = el("div", "canvas-tile-pause");
-    fresh.appendChild(el("span", "win-pause-text",
-                        (pool.PAUSE_TEXT || "paused — press to resume")));
-    host.appendChild(fresh);
-  }
-
   function paintState(t, suspended, opts) {
     if (!t || !t.frame) return;
     const o = opts || {};
     const row = record(t.session);
     const word = stateWord(row);
-    const box = t.frame.body.querySelector(".canvas-tile-state");
-    if (box) {
-      box.textContent = word;
-      box.dataset.state = row ? (row.archived_at ? "archived" : row.status || "") : "missing";
-    }
-    // A tile the budget took its slot from wears the same badge the session
-    // window does (FloatPool.PAUSE_TEXT, 2.1), and pressing it is that press:
-    // the tile comes back into the budget and the one touched longest ago
-    // gives its slot up. The tile's own state line stays the session's word,
-    // so the badge says "not drawing" without replacing what the session is.
-    paintPause(box, suspended);
-    t.frame.lead.dataset.state = row ? (row.status || "") : "missing";
-    t.frame.lead.title = row ? `${t.session} — ${word}` : `${t.session} — 이 데몬에 없는 세션`;
+    // A tile the budget took its slot from wears the session window's own
+    // badge, drawn by the same function (`paintWinPause`, FloatPool's
+    // PAUSE_TEXT, 2.1), and pressing it is that press: the tile comes back
+    // into the budget and the one touched longest ago gives its slot up.
+    if (hooks.pause) hooks.pause(t.node, !!suspended, () => focusTile(t.session));
+    // The session's word rides on the window's title, where the session
+    // window has nothing either: no line under the grid takes its height.
+    t.frame.title.dataset.state = row ? (row.archived_at ? "archived" : row.status || "") : "missing";
+    t.frame.title.title = row ? `${t.session} — ${word}` : `${t.session} — 이 데몬에 없는 세션`;
     // The tile's header says the same thing the session screen's does: the
     // name, and the state the bar's badge carries. `data-sh` rather than an
     // id, because this is a copy (session-header.js).
@@ -815,8 +880,19 @@ globalThis.CanvasPage = (() => {
       paintState(t, pool.isSuspended(t.session));
       return null;
     }
-    const term = hooks.terminal({ name: t.session, host: t.termHost });
+    // A tile that gave its channel up (over the budget, or the page left)
+    // kept its grid and the last frame on it; coming back reuses that grid.
+    // Building a second one here left the old grid stacked over the new one
+    // in the same box (review m-8374a6f6, defect 2).
+    const term = t.term || hooks.terminal({
+      name: t.session,
+      host: t.termHost,
+      // Only the tile the reader is on takes keys (contract 2.4).
+      focused: () => focused === t.session,
+      fontSize: () => tileFont(t),
+    });
     if (!term) return null;
+    const fresh = term !== t.term;
     t.term = term;
     const link = hooks.openChannel(t.session, {
       focused: !!o.focused,
@@ -831,50 +907,41 @@ globalThis.CanvasPage = (() => {
     if (!link) {
       // No transport to carry it (the control socket is down, or this page was
       // given none): the grid that was just built would be a terminal nobody
-      // can feed, so it goes back rather than sitting idle in the tile.
-      try { term.dispose(); } catch { /* a stub with no dispose */ }
-      t.term = null;
+      // can feed, so a grid built for it goes back rather than sitting idle in
+      // the tile. A kept grid stays: it is the tile's last frame.
+      if (fresh) {
+        try { term.dispose(); } catch { /* a stub with no dispose */ }
+        t.term = null;
+      }
       return null;
     }
     t.link = link;
     t.attachError = "";
     term.setLink(link);
     const focusedNow = () => focused === t.session;
-    // The size ownership the frames carry (contract 2.3): the grid tells the
-    // PTY its size only while it holds it, and `steal` is what a press on a
-    // tile sends to take it back from another viewer.
-    let owns = true;
-    const claim = (next) => { owns = !!next; term.setOwns(owns); };
+    // The frame rules are the session screen's (TermView), over this tile's
+    // grid. The size ownership is the grid's own state (contract 2.3), which
+    // the `init` and `size_owner` frames set: a tile is not the owner until
+    // the daemon says so, and while it is not, it mirrors the owner's grid
+    // and shrinks the glyphs to show all of it (fitView) instead of
+    // resizing a session another viewer sized.
     t.view = TermView.create({
       name: () => t.session,
       term: () => t.term.grid,
-      fit: () => t.term.fit(),
+      fit: () => t.term.fitView(),
       focused: focusedNow,
       pageFocused: () => !doc().hidden,
       pageHidden: () => doc().hidden === true,
       screen: () => active && !pool.isSuspended(t.session),
-      owns: {
-        owner: { get: () => owns, set: claim },
-        held: { get: () => true, set: () => {} },
-      },
+      owns: { owner: term.owner, held: term.held },
       status: (s) => paintTileStatus(t, s),
       onExit: () => { t.attachedPid = null; paintState(t, pool.isSuspended(t.session)); },
       refitSoon: (ms) => t.term.refitSoon(ms),
-      resync: () => t.term.ownSize(),
+      resync: () => t.term.resync(),
       repaint: () => {
         if (t.link && t.link.readyState === 1) t.link.send(JSON.stringify({ type: "repaint" }));
       },
       guard: (fn) => t.term.guard(fn),
-      scrollChip: () => {},
-      sizeChip: () => {},
-      input: () => {},
-      notice: () => {},
-      lineSync: () => {},
-      applyLineSync: () => {},
-      flush: () => {},
-      linkLog: () => {},
-      shutdown: () => {},
-      pong: () => {},
     });
     link.onmessage = (ev) => {
       if (typeof ev.data !== "string") {
@@ -886,13 +953,12 @@ globalThis.CanvasPage = (() => {
       t.view.handleFrame(msg);
     };
     link.onopen = () => {
+      // The grid shows; its size waits for the daemon's `init`, which says
+      // whether this tile holds the size (TermView then fits and claims it, or
+      // mirrors the owner's grid). Claiming here, before that frame, sent a
+      // resize for a size the tile might not hold (review m-8374a6f6, defect 6).
       t.termHost.hidden = false;
       t.screen.hidden = true;
-      // The tile's own grid is what the PTY is sized to (contract 2.3): the
-      // first attach refits, and since no other viewer holds the size the
-      // daemon makes this tile the owner.
-      t.term.fit();
-      t.term.ownSize();
     };
     link.onclose = (ev) => {
       t.link = null;
@@ -936,6 +1002,7 @@ globalThis.CanvasPage = (() => {
     }
     t.view = null;
     t.attachedPid = null;
+    if (t.term && typeof t.term.setLink === "function") t.term.setLink(null);
     if (!o.keepTerm && t.term) {
       t.term.dispose();
       t.term = null;
@@ -964,8 +1031,7 @@ globalThis.CanvasPage = (() => {
     if (!t || !status) return;
     const live = { status };
     const word = stateWord(live) || status;
-    const box = t.frame && t.frame.body.querySelector(".canvas-tile-state");
-    if (box) box.dataset.live = word;
+    if (t.frame) t.frame.title.dataset.live = word;
     if (!t.header) return;
     const badge = t.header.find("term-status");
     if (!badge) return;
@@ -1144,7 +1210,8 @@ globalThis.CanvasPage = (() => {
         if (fit && typeof fit.refit === "function") fit.refit();
       } catch { /* a reduced harness */ }
     }
-    if (t.term) t.term.refitSoon(60);
+    // The grid needs no call here: its box changed, and the box's observer
+    // (TermFit.watch in addTile) refits it.
   }
   function closeTile(name) {
     const t = tiles.get(name);
@@ -1161,8 +1228,8 @@ globalThis.CanvasPage = (() => {
     // nothing about it may be resumed by a later sync.
     pool.forget(name);
     pool.unregister(name);
+    if (t.unwatch) t.unwatch();
     if (t.node.parentNode) t.node.parentNode.removeChild(t.node);
-    SplitFrame.unmount(t.host);
     tiles.delete(name);
     if (focused === name) focused = "";
     // A tile is removed only when the reader closes it — a session that

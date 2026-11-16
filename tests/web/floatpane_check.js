@@ -982,7 +982,7 @@ check("...counting windows, not channels",
       && /const budget = sleeping \? 0 : clampBudget\(opts\.budget\);/.test(poolSrc));
 check("a suspended window keeps its frame and says so",
       /classList\.add\(SUSPENDED_CLASS\)/.test(poolSrc)
-      && /function paintWinPause\(node, on\)/.test(app)
+      && /function paintWinPause\(node, on, onPress\)/.test(app)
       && /\.float-win \.win-pause \{/.test(css)
       && /\.float-win\.win-suspended \{/.test(css));
 check("...and the session's window gives up its stream, not its screen",

@@ -197,7 +197,7 @@ async function budgeted(send) {
    claunch-pr-page-api-layer-2aqqn). */
 if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   api,
-  terminal: tileTerminal,
+  terminal: canvasTileTerminal,
   openChannel,
   setLinkFocus,
   // The verbs a tile's header may run against the tile's own session
@@ -209,6 +209,13 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   // read from the daemon's last `/api/daemon` answer. A page that has not read
   // one yet answers 16, which is the daemon's own default.
   maxChannels: () => (daemonCache && Number(daemonCache.max_channels)) || 16,
+  // The session window's 「paused — press to resume」 badge, by the same
+  // function, so a tile the budget stopped looks like a window it stopped.
+  pause: (node, on, onPress) => paintWinPause(node, on, onPress),
+  // The text-size rule the session window's pill keeps: the bounds, and the
+  // reader's size a tile starts at. Read when a tile asks — these constants
+  // are declared further down this script, after this call has run.
+  font: { min: () => FONT_MIN, max: () => FONT_MAX, size: () => fontSize },
 });
 if (globalThis.PrPage) globalThis.PrPage.create({ api });
 
@@ -231,102 +238,98 @@ function tileSessionAction(verb, name) {
 }
 
 /* One terminal for one canvas tile (contract `claunch-canvas-view-mode-e6w1s`
-   4절 3단계). It is the session screen's own recipe, cut down to what a tile
-   needs: xterm over the tile's box, a fit addon, and the four operators the
-   tile's frame rules call — `resize` guarded (a resize the daemon sent is not
-   echoed back, `applyingRemoteResize`), `fit` for the box, `ownSize` for the
-   tile's claim on the PTY (2.3), and `refitSoon` for the debounce the resize
-   frames share.
+   4절 3단계): the session screen's own grid and size rules (term-fit.js), over
+   the tile's own state instead of this screen's globals. What differs from the
+   session screen arrives in the spec and nowhere else:
 
-   The input path is the tile's focus rule (2.4): only the focused tile's grid
-   takes keys, and its bytes go out on that tile's own channel. A tile that is
-   not focused has `disableStdin: true`, so nothing typed into a background
-   tile can reach a PTY the reader is not looking at. */
-function tileTerminal(spec) {
+     host        the tile's terminal box
+     focused()   whether the reader is on this tile — only that tile's keys
+                 reach its PTY (contract 2.4 「입력」)
+     fontSize()  the tile's text size in px (its head's pill; the page's own
+                 size until the reader moves it)
+
+   The size ownership is the tile's (`owner`/`held`, set by the frames its
+   TermView reads), and starts at "not the owner": nothing is claimed before
+   the daemon's `init` says who holds the size. The input is the tile's
+   channel. The copy installers are the session screen's, per grid. */
+function canvasTileTerminal(spec) {
   const s = spec || {};
-  if (!s.host || typeof Terminal !== "function") return null;
-  const grid = new Terminal({
-    fontFamily: "Cascadia Mono, Consolas, Menlo, monospace",
-    fontSize: 12,
-    theme: { background: "#0a0e14" },
-    // The tile's own scrollback, so the wheel over the main buffer is the
-    // browser's — the session screen's rule, at the tile's smaller size.
-    scrollback: 2000,
-    macOptionClickForcesSelection: true,
-    // Only the focused tile may take a keystroke (contract 2.4 「입력」).
-    disableStdin: true,
-  });
-  const fit = new FitAddon.FitAddon();
-  grid.loadAddon(fit);
-  grid.open(s.host);
-  if (typeof attachGpuRenderer === "function") attachGpuRenderer(grid);
-
+  if (!s.host || !globalThis.TermFit) return null;
+  const fontOf = () => (typeof s.fontSize === "function" && Number(s.fontSize())) || fontSize;
+  const focusedNow = () => (typeof s.focused === "function" ? !!s.focused() : true);
   let link = null;
+  let owner = false;
+  let held = false;
   let applying = false;
   let timer = null;
-  const setLink = (next) => { link = next; };
-
-  const sendable = () => link && link.readyState === WebSocket.OPEN;
-
-  /* Whose window the PTY follows. A tile that holds the size was told so by
-     the `init`/`size_owner` frames; until then this is false, and a resize
-     claims it (contract 2.3: a tile with no owner resumes ownership). */
-  let owns = true;
-
-  function propose() {
-    if (applying) return null;
-    const p = fit.proposeDimensions();
-    return p && p.cols > 0 && p.rows > 0 ? p : null;
-  }
-
-  function ownSize() {
-    const p = propose();
-    if (!p || !sendable()) return;
-    if (!owns) { link.send(JSON.stringify({ type: "steal" })); owns = true; }
-    link.send(JSON.stringify({ type: "resize", cols: p.cols, rows: p.rows }));
-  }
-
-  function fitBox() {
-    if (!grid.element || !grid.element.clientWidth) return;
-    applying = true;
-    try { fit.fit(); } finally { applying = false; }
-  }
-
-  grid.onResize(({ cols, rows }) => {
-    if (applying || !sendable()) return;
-    // One frame per settle, on the same debounce the floating windows use
-    // (contract 2.3 「디바운스」): a drag is dozens of resizes.
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      if (sendable()) link.send(JSON.stringify({ type: "resize", cols, rows }));
-    }, 150);
-  });
-
-  grid.onData((data) => {
-    if (!sendable()) return;
-    link.send(new TextEncoder().encode(data));
-  });
-
-  return {
-    grid,
-    setLink,
-    setOwns: (v) => { owns = !!v; },
-    // A frame the daemon sent: applied locally and never echoed back.
-    guard(fn) {
-      applying = true;
-      try { return fn(); } finally { applying = false; }
+  const sendable = () => (link && link.readyState === WebSocket.OPEN ? link : null);
+  let sizer = null;
+  const built = TermFit.build({
+    host: s.host,
+    fontSize: fontOf(),
+    background: terminalPageBackground(),
+    gpu: typeof attachGpuRenderer === "function" ? attachGpuRenderer : null,
+    // Only the tile the reader is on may type into its session.
+    onData: (data) => {
+      const open = sendable();
+      if (!open || !focusedNow()) return;
+      open.send(new TextEncoder().encode(data));
     },
-    fit: fitBox,
-    ownSize,
+    installs: [
+      typeof installOsc52 === "function" ? installOsc52 : null,
+      typeof installHostCopyRelay === "function" ? installHostCopyRelay : null,
+      typeof installTerminalCommandCopy === "function" ? installTerminalCommandCopy : null,
+    ],
+    onResize: (dims) => { if (sizer) sizer.sendOwnSize(dims); },
+  });
+  if (!built) return null;
+  const { term, fitAddon } = built;
+  sizer = TermFit.sizer({
+    term: () => term,
+    fitAddon: () => fitAddon,
+    link: () => link,
+    fontSize: fontOf,
+    owner: { get: () => owner, set: (v) => { owner = !!v; } },
+    held: { get: () => held, set: (v) => { held = !!v; } },
+    applying: () => applying,
+    canFit: () => !!term.element && s.host.clientWidth > 0 && s.host.clientHeight > 0,
+    onScreen: () => s.host.clientWidth > 0 && s.host.clientHeight > 0,
+  });
+  function guard(fn) {
+    applying = true;
+    try { return fn(); } finally { applying = false; }
+  }
+  return {
+    grid: term,
+    owner: { get: () => owner, set: (v) => { owner = !!v; } },
+    held: { get: () => held, set: (v) => { held = !!v; } },
+    setLink(next) { link = next || null; },
+    guard,
+    // The session screen's two moves: size the session to the box, or show a
+    // grid someone else sized inside it.
+    fit: () => sizer.localFit(),
+    fitView: () => sizer.fitView(),
+    // The tile's text size changed: refit at once, as setFontSize does.
+    setFont() { sizer.setRenderFont(fontOf()); sizer.localFit(); },
     refitSoon(delay) {
       clearTimeout(timer);
-      timer = setTimeout(() => { fitBox(); ownSize(); }, Math.max(0, delay || 150));
+      timer = setTimeout(() => sizer.localFit(), Math.max(0, delay == null ? 150 : delay));
     },
-    // The bytes a channel delivered: after them the tile is the one on screen.
-    writeGrid(bytes) { grid.write(new Uint8Array(bytes)); },
+    // resyncTerminal's rule for a tile: re-assert this box, and say the size
+    // only while this tile holds it.
+    resync() {
+      const open = sendable();
+      if (!open) return;
+      sizer.localFit();
+      if (owner) open.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+      open.send(JSON.stringify({ type: "repaint" }));
+    },
+    stealSize: () => sizer.stealSize(),
+    writeGrid(bytes) { term.write(new Uint8Array(bytes)); },
     dispose() {
       clearTimeout(timer);
-      try { grid.dispose(); } catch { /* already gone */ }
+      link = null;
+      try { term.dispose(); } catch { /* already gone */ }
     },
   };
 }
@@ -32042,7 +32045,7 @@ function winSelector(node, sel) {
   return node && typeof node.querySelector === "function" ? node.querySelector(sel) : null;
 }
 
-function paintWinPause(node, on) {
+function paintWinPause(node, on, onPress) {
   if (!node || typeof node.appendChild !== "function") return;
   const badge = winSelector(node, ":scope > .win-pause");
   if (!on) {
@@ -32057,6 +32060,9 @@ function paintWinPause(node, on) {
   fresh.appendChild(el("span", "win-pause-text", WIN_PAUSE_TEXT));
   if (typeof fresh.addEventListener === "function") {
     fresh.addEventListener("click", () => {
+      // A canvas tile's window is not one of this page's floating windows:
+      // its own press (canvas-page.js) is the resume.
+      if (typeof onPress === "function") { onPress(); return; }
       const key = floatWinKeyOf(node);
       if (key) resumeFloatWin(key);
     });

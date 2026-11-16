@@ -79,7 +79,15 @@ const HARNESS = [
   "window.__terms = {};",
   "window.__bytes = [];",
   "window.__sent = [];",
-  `window.__makeTerminal = (function () {\n${sliceFn(hookName)}\nreturn ${hookName};\n})();`,
+  // The session window's pause badge, as app.js draws it.
+  "const WIN_PAUSE_TEXT = FloatPool.PAUSE_TEXT;",
+  "function floatWinKeyOf() { return null; }",
+  "function resumeFloatWin() {}",
+  `${sliceFn("el")}\n${sliceFn("winSelector")}\n${sliceFn("paintWinPause")}`,
+  "window.__paintWinPause = paintWinPause;",
+  // The hook with the page helper it reads (the terminal background).
+  `window.__makeTerminal = (function () {\n${sliceFn("terminalPageBackground")}\n`
+    + `${sliceFn(hookName)}\nreturn ${hookName};\n})();`,
 ].join("\n");
 
 (async () => {
@@ -109,6 +117,10 @@ const HARNESS = [
       return route.fulfill({ contentType: "text/plain", body: "" });
     });
     await page.goto("http://cli.test/");
+    // The page's two stylesheets in its own order (index.html): xterm's,
+    // then the page's. Without xterm's the grid's rows are laid out as plain
+    // blocks below the screen and every fit measures as an overflow.
+    await page.addStyleTag({ path: path.join(root, "vendor/xterm.css") });
     await page.addStyleTag({ path: path.join(root, "style.css") });
     await page.addScriptTag({ path: path.join(root, "float-pool.js") });
     await page.addScriptTag({ path: path.join(root, "split-frame.js") });
@@ -181,6 +193,8 @@ const HARNESS = [
         },
         action: (verb, name) => { window.__actions.push({ verb, name }); },
         maxChannels: () => 16,
+        pause: (node, on, onPress) => window.__paintWinPause(node, on, onPress),
+        font: { min: () => 8, max: () => 28, size: () => 13 },
       });
       window.__focusFrames = [];
       window.__actions = [];
@@ -239,7 +253,6 @@ const HARNESS = [
             ? node.querySelector(".canvas-tile-term").hidden : null,
           captureHidden: node.querySelector(".canvas-tile-capture")
             ? node.querySelector(".canvas-tile-capture").hidden : null,
-          stateWord: (node.querySelector(".canvas-tile-state") || {}).textContent,
           title: head ? (head.querySelector('[data-sh="term-title"]') || {}).textContent : null,
           badge: head ? (head.querySelector('[data-sh="term-status"]') || {}).textContent : null,
         };
@@ -377,7 +390,8 @@ const HARNESS = [
         const n = [...document.querySelectorAll(".canvas-tile")]
           .find((t) => t.dataset.session === name);
         const badge = n.querySelector('.canvas-tile-head [data-sh="term-status"]');
-        const word = n.querySelector(".canvas-tile-state");
+        // The session's word rides on the window's title (paintState).
+        const word = n.querySelector(".float-win-head .split-frame-title");
         return { badge: badge ? badge.textContent : null,
           state: badge ? badge.dataset.state : null,
           line: word ? word.dataset.live : null };
@@ -398,7 +412,7 @@ const HARNESS = [
     assert.equal(live.now.badge, "waiting",
       "the badge kept a word the frame no longer says: " + JSON.stringify(live.now));
     assert.equal(live.now.line, "waiting",
-      "the tile's state line did not take the live word: "
+      "the tile's title did not take the live word: "
         + JSON.stringify(live.now));
 
     // The budget's badge (contract 2.1): a canvas holding more tiles than its
@@ -411,7 +425,7 @@ const HARNESS = [
       box.dispatchEvent(new Event("change"));
       const tiles = [...document.querySelectorAll(".canvas-tile")];
       const badges = tiles.map((n) =>
-        (n.querySelector(".canvas-tile-pause") || { textContent: "" }).textContent);
+        (n.querySelector(":scope > .win-pause") || { textContent: "" }).textContent);
       return {
         badges,
         suspended: tiles.filter((n) => n.classList.contains("win-suspended")).length,
@@ -464,25 +478,41 @@ const HARNESS = [
     // channel; a tile the reader is not on sends nothing.
     await page.evaluate(() => CanvasPage.focusTile("s2"));
     await settle();
+    // Where the keyboard focus actually is when the keys are typed: a
+    // background tile's check means nothing unless its own grid had it.
     const typeInto = async (name) => {
-      await page.evaluate((n) => {
+      const holder = await page.evaluate((n) => {
         window.__bytes.length = 0;
         const tile = [...document.querySelectorAll(".canvas-tile")]
           .find((t) => t.dataset.session === n);
         const area = tile && tile.querySelector(".xterm-helper-textarea");
         if (area) area.focus();
+        const at = document.activeElement && document.activeElement.closest(".canvas-tile");
+        return at ? at.dataset.session : null;
       }, name);
       await page.keyboard.type("ab");
       await wait(50);
-      return page.evaluate(() => window.__bytes.slice());
+      const bytes = await page.evaluate(() => window.__bytes.slice());
+      bytes.holder = holder;
+      return bytes;
     };
     const typedFocused = await typeInto("s2");
     check("the focused tile sends its keys on its own channel",
       typedFocused.some((b) => b.name === "s2" && b.n > 0)
         && typedFocused.every((b) => b.name === "s2"), typedFocused);
+    // s1 came back from stop()/open() without its slot (a restore wakes
+    // nothing, contract 2.2), so its grid's box is hidden and cannot take the
+    // keyboard. A press attaches it; the canvas focus then goes back to s2
+    // while the keyboard is put in s1's grid — a background tile holding the
+    // keyboard, which is the case this check is about.
+    await page.evaluate(() => CanvasPage.focusTile("s1"));
+    await settle();
+    await page.evaluate(() => CanvasPage.focusTile("s2"));
+    await settle();
     const typedBehind = await typeInto("s1");
     check("a tile that is not focused sends no keys",
-      typedBehind.length === 0, typedBehind);
+      typedBehind.holder === "s1" && typedBehind.length === 0,
+      { holder: typedBehind.holder, bytes: typedBehind.slice() });
 
     // The fit (defect 4): after the tile's box, the space above the grid, or
     // the window changes, the grid fills its host to within one cell and
@@ -515,8 +545,13 @@ const HARNESS = [
           || host.scrollHeight > host.clientHeight + 1,
       };
     }, name);
+    // Within one cell of the host on each axis; across, FitAddon also keeps
+    // the scrollbar's 14px free whenever the grid has a scrollback, which the
+    // session screen's grid has too (scrollback 5000, term-fit.js).
+    const SCROLLBAR = 14;
     const fits = (m) => m && m.cols > 0 && m.inside && !m.scroll
-      && m.gapW >= -1 && m.gapW < m.cellW + 1 && m.gapH >= -1 && m.gapH < m.cellH + 1;
+      && m.gapW >= -1 && m.gapW < m.cellW + SCROLLBAR + 1
+      && m.gapH >= -1 && m.gapH < m.cellH + 1;
 
     await page.evaluate(() => CanvasPage.focusTile("s1"));
     await settle();

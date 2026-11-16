@@ -10,7 +10,8 @@
                    and the tile head's ⧉ is the way back to the screen. The
                    links that only write an href reach the same place through
                    one delegated listener.
-     tiles      -- a tile is a pool member with a SplitFrame in it: press
+     tiles      -- a tile is a pool member drawn as the session window
+                   (`.float-win`, its head with the text-size pill): press
                    raises it and makes it the focused one, ⤢ fills the board,
                    × takes it away, and the state word is the rail's.
      screens    -- a tile that is not attached shows its session's last
@@ -88,7 +89,13 @@ function node(tag) {
       n.handlers[k] = (n.handlers[k] || []).filter((f) => f !== fn);
     },
     fire(k, ev) { (n.handlers[k] || []).forEach((fn) => fn(ev || {})); },
-    querySelector(sel) { return findAll(n, sel)[0] || null; },
+    querySelector(sel) {
+      // `:scope > .x` is a direct child, which paintWinPause asks for.
+      if (sel.startsWith(":scope > ")) {
+        return n.kids.find((k) => matches(k, sel.slice(":scope > ".length))) || null;
+      }
+      return findAll(n, sel)[0] || null;
+    },
     querySelectorAll(sel) { return findAll(n, sel); },
     closest(sel) { return matches(n, sel) ? n : null; },
   };
@@ -222,7 +229,18 @@ function build(o = {}) {
   vm.runInContext(canvasSrc, ctx);
   // What app.js does at its own load. `noApi` builds the other side: a page
   // that was never handed a request layer.
-  if (!o.noApi) ctx.CanvasPage.create({ api: apiStub });
+  // The pause badge is app.js's own `paintWinPause`, the one the session
+  // window wears, sliced in with what it reads.
+  vm.runInContext("const WIN_PAUSE_TEXT = FloatPool.PAUSE_TEXT;\n" +
+    "function floatWinKeyOf() { return null; }\nfunction resumeFloatWin() {}\n" +
+    [sliceFn("el"), sliceFn("winSelector"), sliceFn("paintWinPause")].join("\n") +
+    "\nglobalThis.paintWinPause = paintWinPause;", ctx);
+  if (!o.noApi) {
+    ctx.CanvasPage.create({
+      api: apiStub,
+      pause: (n, on, onPress) => ctx.paintWinPause(n, on, onPress),
+    });
+  }
   // The one entry point the whole page now goes through, plus its listener.
   vm.runInContext(sliceFn("openSession") + "\n" + sliceFn("bindSessionLinkClicks"), ctx);
   vm.runInContext("bindSessionLinkClicks();", ctx);
@@ -348,15 +366,29 @@ check("app.js hands the canvas its request layer at load",
 
   const tiles = findAll(view, "canvas-tile");
   check("two tiles are on the board", tiles.length === 2, tiles.length);
-  check("each tile carries a SplitFrame head with the session's name",
-        tiles.every((t) => findAll(t, "split-frame-title")[0] &&
+  // A tile is the session window's markup (index.html `#term-session`): the
+  // `.float-win` frame, its head with the title and the control group, the
+  // body and the grip.
+  check("each tile is a session window with the session's name on its head",
+        tiles.every((t) => t.classes.has("float-win") &&
+                            findAll(t, "float-win-head").length === 1 &&
+                            findAll(t, "float-win-body").length === 1 &&
+                            findAll(t, "split-frame-grip").length === 1 &&
                             t.dataset.session === findAll(t, "split-frame-title")[0].text),
+        tiles.map((t) => [t.dataset.session, [...t.classes]]));
+  check("...with nothing under the body taking the grid's height",
+        tiles.every((t) => findAll(t, "canvas-tile-state").length === 0),
+        tiles.map((t) => findAll(t, "canvas-tile-state").length));
+  check("...and the text-size pill in its head",
+        tiles.every((t) => findAll(findAll(t, "float-win-head")[0], "term-zoom").length === 1),
         tiles.map((t) => t.dataset.session));
   // The state word is the rail's: railMetaText's answer when it has one
-  // (an exited record's `exit 3`), the bare status when it does not.
+  // (an exited record's `exit 3`), the bare status when it does not. It is
+  // on the window's title, as `${session} — ${word}`.
   page.openTile("s3");
   const words = findAll(view, "canvas-tile").map(
-    (t) => [t.dataset.session, findAll(t, "canvas-tile-state")[0].text]);
+    (t) => [t.dataset.session,
+      findAll(t, "split-frame-title")[0].title.split(" — ").slice(1).join(" — ")]);
   check("a running tile says so and an ended one says how it ended",
         words.find(([s]) => s === "s1")[1] === "running" &&
         words.find(([s]) => s === "s3")[1] === "exit 3", words);
@@ -448,12 +480,12 @@ check("app.js hands the canvas its request layer at load",
   // surfaces. The state line keeps saying what the SESSION is, which is why
   // the two are checked apart.
   check("...and wears the paused badge the floating window wears",
-        findAll(suspended[0], "canvas-tile-pause").length === 1 &&
+        suspended[0].kids.filter((k) => k.classes.has("win-pause")).length === 1 &&
         findAll(suspended[0], "win-pause-text")[0].text === ctx.FloatPool.PAUSE_TEXT,
-        findAll(suspended[0], "canvas-tile-pause").length);
-  check("...while its state line still says what the session is",
-        !findAll(suspended[0], "canvas-tile-state")[0].text.includes("예산 밖"),
-        findAll(suspended[0], "canvas-tile-state")[0].text);
+        findAll(suspended[0], "win-pause").length);
+  check("...while its title still says what the session is",
+        !findAll(suspended[0], "split-frame-title")[0].title.includes("예산 밖"),
+        findAll(suspended[0], "split-frame-title")[0].title);
 
   // a press brings it back, and the other one gives the slot up
   suspended[0].fire("pointerdown", { button: 0, clientX: 0, clientY: 0, target: suspended[0] });
@@ -594,7 +626,7 @@ check("the module loads before app.js, after term-view.js",
       html.indexOf('src="static/canvas-page.js"') > html.indexOf('src="static/term-view.js"') &&
       html.indexOf('src="static/canvas-page.js"') < html.indexOf('src="static/app.js"'), true);
 check("the stylesheet carries the page and its tiles",
-      /#canvas-view \{/.test(css) && /\.canvas-tile \{/.test(css) && /\.canvas-board \{/.test(css), true);
+      /#canvas-view \{/.test(css) && /\.canvas-tile\.focused \{/.test(css) && /\.canvas-board \{/.test(css), true);
 check("the harness is registered where they all are",
       topology.includes('"canvaspage_check.js"'), true);
 
@@ -637,9 +669,9 @@ async function checkScreens() {
         !!painted && painted.hidden === false &&
         /s1 painted one/.test(painted.textContent) && /s1 painted two/.test(painted.textContent),
         painted && [painted.hidden, painted.textContent]);
-  check("...and the state word stays beside it",
-        /running/.test(findAll(tileOf("s1"), "canvas-tile-state")[0].text),
-        findAll(tileOf("s1"), "canvas-tile-state")[0].text);
+  check("...and the state word stays on the window's title",
+        /running/.test(findAll(tileOf("s1"), "split-frame-title")[0].title),
+        findAll(tileOf("s1"), "split-frame-title")[0].title);
 
   // The floor: a second tick inside it costs nothing.
   clock.t += 1000;
