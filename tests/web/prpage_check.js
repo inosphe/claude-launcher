@@ -84,9 +84,20 @@ assert.ok(/globalThis\.PrPage\.create\(\{\s*api\s*\}\)/.test(app),
 // The assertion below is about the canvas module keeping its own spec call
 // and being handed `api` there — not about the call having exactly one key.
 // The canvas grew more hooks (terminal, openChannel, action, maxChannels), so
-// the spec is multi-line; `api` must still be among the keys it passes.
-assert.ok(/globalThis\.CanvasPage\.create\(\{[^}]*\bapi\b[^}]*\}\)/.test(app),
-  'the canvas module keeps its own spec call, and api is in it (the 0b convention)');
+// the spec is multi-line. It must find `api` as a KEY on a line of its own,
+// at the same strength canvaspage_check.js:266 measures it: a bare \bapi\b
+// also matches the prose in this call's comments (the `/api/daemon` in the
+// maxChannels note), so a spec that dropped the key would still pass.
+//
+// Comments are stripped first, so a commented-out `api,` cannot stand in for
+// the key either.
+{
+  const call = /globalThis\.CanvasPage\.create\(\{([\s\S]*?)\n\}\)/.exec(app);
+  const spec = call ? call[1].replace(/^\s*\/\/.*$/gm, "") : "";
+  assert.ok(/\n\s*api\s*,/.test(spec),
+    'the canvas module keeps its own spec call, with api as a key of it '
+    + '(the 0b convention)');
+}
 
 // -- the module exports the entry point that call needs -------------------
 assert.strictEqual(typeof boot().P.create, 'function', 'create() is exported');
