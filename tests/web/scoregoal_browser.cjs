@@ -65,6 +65,15 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
     // answer it the way an operator does, then the request goes out.
     const submitAndAnswer = async (sent) => {
       await page.evaluate(() => $('new-session').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+      // This form submits without a task, so the empty-opening-task question
+      // comes first (claunch-1g84z); then the skip-permissions one
+      // (claunch-1ztit.1.1). Answer both the way an operator does.
+      const noTask = page.getByRole('button', { name: 'Create without an opening task', exact: true });
+      const noTaskAsked = await Promise.race([
+        noTask.waitFor({ timeout: 3000 }).then(() => true, () => false),
+        page.waitForFunction(sent, null, { timeout: 3000 }).then(() => false, () => false),
+      ]);
+      if (noTaskAsked) await noTask.click();
       const startAnyway = page.getByRole('button', { name: 'Start without skip permissions', exact: true });
       const asked = await Promise.race([
         startAnyway.waitFor({ timeout: 3000 }).then(() => true, () => false),

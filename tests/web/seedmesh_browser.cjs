@@ -128,10 +128,14 @@ function answer(pathname) {
         $('new-session').name.value = 'probe1';
         $('new-session').requestSubmit();
       });
-      // A create that would go out with permission skipping off is asked about
-      // once more before it is sent, and nothing goes out before that answer
-      // (claunch-1ztit.1.1). This form leaves the box unticked, so answer it
-      // the way an operator does; without this the request never happens.
+      // Two questions stand in front of a create from this form. This check
+      // submits without a task, so the empty-opening-task question comes
+      // first (claunch-1g84z); then a create that would go out with
+      // permission skipping off is asked about once more (claunch-1ztit.1.1).
+      // Neither is this harness's subject, so answer both the way an operator
+      // does -- without this the request never happens.
+      const noTask = page.getByRole('button', { name: 'Create without an opening task', exact: true });
+      if (await noTask.waitFor({ timeout: 1500 }).then(() => true, () => false)) await noTask.click();
       const startAnyway = page.getByRole('button', { name: 'Start without skip permissions', exact: true });
       if (await startAnyway.waitFor({ timeout: 1500 }).then(() => true, () => false)) await startAnyway.click();
       await page.waitForTimeout(600);

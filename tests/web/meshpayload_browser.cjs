@@ -62,6 +62,11 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
    // before anything is sent, so it is answered "yes" up front.
    if (typeof confirmStartWithoutSkipPermissions === 'function')
      window.confirmStartWithoutSkipPermissions = async () => true;
+   // Same for the empty-opening-task question (claunch-1g84z): these checks
+   // are about the mesh answers a submit carries, and they submit without a
+   // task, so the question would hold the submit before anything is sent.
+   if (typeof confirmEmptyOpeningTask === 'function')
+     window.confirmEmptyOpeningTask = async () => true;
    window.posts=[];
    api=async(url,opts)=>{
      if(opts?.method==='POST'&&url==='/api/sessions/check'){

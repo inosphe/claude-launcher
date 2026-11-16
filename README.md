@@ -3829,6 +3829,25 @@ first); `POST` delivers the same block and answers `{ok, delivered, source,
 chars, images, reason}`, with `reason` saying why when it did not land (not
 running, or no delivery was confirmed within 90s).
 
+**A session with no opening task is asked about** (claunch-1g84z). The
+Opening task row is what the session is told once it boots, and the opening is
+delivered exactly once — a restore does not replay it. Yet the daemon accepts
+a create whose task is blank without a word: `onboard.arrange` appends the task
+block only `if plan.task`, so the block simply ends earlier and the session
+starts its first turn with no instruction in it. So the #new-session form (New
+session and Spawn child are one form, and the check is before either goes out)
+asks once when that row is blank:
+
+- **Back to the form** — nothing is sent. The rows keep what was typed and
+  `#create-error` stays empty, because this is not an error. Escape and a
+  press outside the box are the same answer.
+- **Create without an opening task** — the create goes out as it stands.
+
+A box holding only spaces or newlines counts as blank: it reaches the daemon
+as no task at all, so it is asked about like an empty one. The agents' MCP
+`spawn` tool has no such question — it is the caller's own request, and a spawn
+with no task is a normal shape there.
+
 **Context items** (gds6-bfu7). The create form's Opening task (New session
 and Spawn child are one form) takes separate context items under the task box
 — **+ Add context** adds a title and a text box per item — so an error log or a
