@@ -68,6 +68,28 @@ def test_the_non_pytest_pack_is_opt_in_and_only_pointed_at(home):
         assert "claunch window run" not in text
 
 
+def test_the_test_policy_pack_ships_and_the_workflows_point_at_it():
+    # claunch-41pqu: the test policy (T0/T1/T2, slow tail, run modes, browser
+    # harness skip) moved out of the repository's CLAUDE.md into a shipped
+    # pack, so the cflow test steps read it by name instead of the document
+    # carrying it. Opt-in, like non-pytest-project: it matters to the session
+    # that runs tests, and an opening that carries it costs every other one.
+    pack = prompt_packs.shipped("test-policy")
+    assert "slow_tail" in pack.body
+    assert "CLAUNCH_TEST_MODE" in pack.body
+    assert "NODE_PATH" in pack.body
+    assert not prompt_packs.is_on_demand("test-policy")
+    assert "test-policy" not in prompt_packs.default_packs()
+    assert all("test-policy" not in packs
+               for packs in prompt_packs.DEFAULT_ROLE_PACKS.values())
+    # Both workflows name it, and neither carries its body.
+    pkg = Path(prompt_packs.__file__).parent
+    for name in ("improv-worker-v2", "improv-work-v2"):
+        text = (pkg / "workflows" / "v2" / f"{name}.yaml").read_text(encoding="utf-8")
+        assert "`test-policy`" in text, f"{name} does not point at test-policy"
+        assert "slow_tail" not in text, f"{name} carries the pack's body"
+
+
 def test_the_code_engineering_pack_ships_opt_in(home):
     # claunch-kv9ac: guidance on branching over early abstraction and on
     # locality, offered at creation and ticked by no one by default.
