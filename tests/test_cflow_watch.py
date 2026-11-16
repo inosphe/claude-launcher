@@ -673,6 +673,72 @@ def test_a_timeout_cascade_names_only_the_wait():
     ]
 
 
+RACE_CHART = """
+nodes:
+  a: {prompt: 'A task'}
+body:
+  seq:
+    - par:
+        settle: race
+        branches:
+          resolved:
+            wait: {probe: [probe-cmd], poll: 30}
+          ask:
+            choose:
+              prompt: which way?
+              chooser: user
+              options:
+                left: {then: a}
+"""
+
+
+def test_a_gate_dropped_by_a_par_race_is_named_once():
+    """A par that settles drops its other branches with ``left why="par settled
+    (race)"`` on every node below them; only the instance whose gate is open is
+    a closure (claunch-p332n)."""
+    why = "par settled (race)"
+    events = [
+        {"event": "waiting", "kind": "ask", "node": "gate/ask-pose", "instance": "g@3", "ts": 1},
+        {"event": "left", "why": why, "node": "gate/ask-pose", "instance": "g@3", "ts": 5},
+        {"event": "left", "why": why, "node": "gate", "instance": "g@2", "ts": 5},
+        # a branch that held no gate: tests racing a timer
+        {"event": "left", "why": why, "node": "tests", "instance": "t@9", "ts": 6},
+    ]
+    assert cflow_watch.closures_in(events) == [
+        "gate/ask-pose closed: another branch settled first"]
+    # the opening is behind the cursor: the journal ahead of the slice says so
+    assert cflow_watch.closures_in(events[1:], events[:1]) == [
+        "gate/ask-pose closed: another branch settled first"]
+    assert cflow_watch.closures_in(events[1:]) == []
+
+
+def test_a_withdrawn_ask_dropped_by_a_race_is_told_once():
+    why = "par settled (race)"
+    events = [
+        {"event": "waiting", "kind": "ask", "node": "gate", "instance": "g@3", "ts": 1},
+        {"event": "ask_withdrawn", "node": "gate", "instance": "g@3", "reason": why, "ts": 5},
+        {"event": "left", "why": why, "node": "gate", "instance": "g@3", "ts": 5},
+    ]
+    assert cflow_watch.closures_in(events) == [f"gate ask withdrawn: {why}"]
+
+
+def test_reading_tells_a_gate_that_a_race_closed(tmp_path):
+    """The real journal: a user choice racing a probe closes when the probe
+    settles first, and the read past that names it even though the gate opened
+    before the cursor."""
+    scope = _start(tmp_path, chart_text=RACE_CHART)
+    cwd = str(tmp_path)
+    first = cflow_watch.reading(cwd, scope, "")
+    assert first["closures"] == [], first
+    assert any(item.startswith("choose: ") for item in first["owed"]), first
+
+    runtime.wait_tick(T0 + 30, lambda cmd, cwd: (0, ""), cwd=cwd, scope=scope)
+    after = cflow_watch.reading(cwd, scope, first["cursor"])
+    assert len(after["closures"]) == 1, after
+    assert after["closures"][0].endswith("closed: another branch settled first"), after
+    assert cflow_watch.reading(cwd, scope, after["cursor"])["closures"] == []
+
+
 def test_a_closure_survives_a_board_restart(tmp_path):
     """The owed set lives in loops.json, so a new board (a daemon restart)
     still tells the closure of a gate the old board saw open."""

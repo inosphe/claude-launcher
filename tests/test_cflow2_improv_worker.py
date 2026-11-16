@@ -1422,6 +1422,21 @@ def test_the_plan_gate_goes_on_to_settle_after_five_unanswered_minutes(tmp_path,
     assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
 
 
+def test_the_question_and_the_plan_wait_close_at_the_same_moment(tmp_path, monkeypatch):
+    """기한은 두 곳에 적힌다(claunch-kjh99.3): 질문 카드는 바깥 timeout의 마감
+    (`closes_at`)을, plan 대기 카드는 wait의 마감(`due`)을 읽는다. 둘이 어긋나면
+    한 카드는 게이트가 실제로 닫히는 시각과 다른 시각을 보여 준다 — 바깥
+    timeout만 360으로 바꾸면 질문 카드는 361초, 게이트의 종결은 301초였다."""
+    from datetime import datetime
+
+    st, kw = _gate_open(tmp_path, monkeypatch)
+    [w] = st["waits"]
+    [ask] = st["asks"]
+    assert w["node"].endswith("closure-wait-timed")
+    assert w["due"] == kw["now"] + 300
+    assert datetime.fromisoformat(ask["closes_at"]).timestamp() == w["due"]
+
+
 def test_an_undecidable_probe_leaves_the_question_open(tmp_path, monkeypatch):
     """판정 불가(exit 2)가 세 번 쌓여도 「미결 없음」으로 읽지 않는다 — 질문은
     열린 채로 남고 정산은 열리지 않는다."""
