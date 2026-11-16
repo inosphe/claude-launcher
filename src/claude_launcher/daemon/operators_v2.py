@@ -704,7 +704,9 @@ class OperatorsV2:
         return [m.get("ref") or f"m{m['seq']}" for m in self.threads().scan(self.owner(rec), kinds=["ask"])
                 if not (m.get("data") or {}).get("answer")]
 
-    def summary(self, rec):
+    def summary(self, rec, asks=None):
+        """``rec`` for the list and the view. ``asks`` is :meth:`open_asks`
+        when the caller already read it off the event loop."""
         session = self.operator_session(rec)
         operator = None
         if session is not None:
@@ -715,7 +717,8 @@ class OperatorsV2:
         elif rec.get("session"):
             operator = {"name": rec["session"], "running": False, "status": "missing"}
         seen = set(rec.get("badge_seen") or ())
-        asks = self.open_asks(rec)
+        if asks is None:
+            asks = self.open_asks(rec)
         return {"id": rec["id"], "name": rec["name"], "all": rec["all"], "projects": rec["projects"],
                 "profile": rec.get("profile"), "model": rec.get("model"), "effort": rec.get("effort"),
                 "watch": rec["watch"], "created_at": rec.get("created_at"), "operator": operator,
@@ -728,6 +731,20 @@ class OperatorsV2:
         rows.sort(key=lambda r: (r["name"].casefold(), r["id"]))
         return {"operators": rows, "unseen": sum(r["unseen"] for r in rows)}
 
+    async def listing_offloop(self):
+        """:meth:`listing` with the thread store read in a worker thread.
+
+        Every operator's open asks is a store scan (sqlite), and the
+        dashboard polls this list: on the loop those reads showed in stall
+        samples (claunch-6oxg6.1). The records and the sessions stay the
+        loop's -- the records are taken here, and ``summary`` reads the
+        operator session's live status on the loop."""
+        recs = list(self.records().values())
+        asks = await asyncio.to_thread(lambda: [self.open_asks(r) for r in recs])
+        rows = [self.summary(r, asks=a) for r, a in zip(recs, asks)]
+        rows.sort(key=lambda r: (r["name"].casefold(), r["id"]))
+        return {"operators": rows, "unseen": sum(r["unseen"] for r in rows)}
+
     async def view(self, op_id, thread=None, *, panel=True):
         """The operator for its view: its threads, and the entries of
         ``thread`` (default: the most recently active one). ``panel`` adds
@@ -737,9 +754,17 @@ class OperatorsV2:
         while the threads and feed took under 1ms, and the dashboard's
         conversation views draw none of the panel (claunch-fokj3)."""
         rec = self.get(op_id)
-        tid = self.thread_of(rec, thread, create=False)
-        feed = self.feed(rec, tid) if tid else []
-        out = {**self.summary(rec), "threads": self.thread_rows(rec), "thread": tid,
+
+        def read():
+            # The thread store (sqlite: the thread list with each thread's
+            # last message, the feed, the open asks) is read off the loop
+            # (claunch-6oxg6.1); nothing here writes -- ``create=False``.
+            tid = self.thread_of(rec, thread, create=False)
+            feed = self.feed(rec, tid) if tid else []
+            return tid, feed, self.thread_rows(rec), self.open_asks(rec)
+
+        tid, feed, rows, asks = await asyncio.to_thread(read)
+        out = {**self.summary(rec, asks=asks), "threads": rows, "thread": tid,
                "feed": feed[-VIEW_ENTRIES:], "omitted": max(0, len(feed) - VIEW_ENTRIES)}
         if not panel:
             return out
@@ -965,6 +990,13 @@ class OperatorsV2:
     def agent_threads(self, name):
         rec = self.bound(name)
         return {"operator": rec["id"], "threads": self.thread_rows(rec)}
+
+    async def agent_threads_offloop(self, name):
+        """:meth:`agent_threads` with the store read off the loop
+        (claunch-6oxg6.1)."""
+        rec = self.bound(name)
+        rows = await asyncio.to_thread(self.thread_rows, rec)
+        return {"operator": rec["id"], "threads": rows}
 
     # -- the user's input --------------------------------------------------
     def _user_images(self, body):
@@ -1365,7 +1397,9 @@ class OperatorsV2:
             dirty = True
         if dirty:
             self.save(rec)
-        unread = self.unread(rec)
+        # Two store scans, on every poll of every operator: off the loop
+        # (claunch-6oxg6.1). ``rec`` was saved above; this only reads it.
+        unread = await asyncio.to_thread(self.unread, rec)
         sessions = [{"name": n, "project": project_of(s), "running": not s.exited,
                      "category": category[n], "status": s.info().get("status"),
                      **progress_of(work.get(n))}
@@ -1606,7 +1640,7 @@ def install(app, *, create=None, gates=None, work=None):
 
     @guarded
     async def listing(request):
-        return ops.listing()
+        return await ops.listing_offloop()
 
     async def create_op(request):
         try:
@@ -1747,7 +1781,7 @@ def install(app, *, create=None, gates=None, work=None):
 
     @guarded
     async def agent_threads(request):
-        return ops.agent_threads(request.match_info["name"])
+        return await ops.agent_threads_offloop(request.match_info["name"])
 
     @guarded
     async def agent_inbox(request):
