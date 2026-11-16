@@ -41,11 +41,24 @@ from ..cflow2 import store as cstore
 
 log = logging.getLogger(__name__)
 
-#: The wait node ``improv-worker-v2`` enters when the person picks ``pause``.
+#: Every wait node ``improv-worker-v2`` enters when the person picks ``pause``.
 #: The run's active instances name it, so this is the whole test: no flag has
 #: to be written or cleared, and a run that leaves the wait is not paused the
 #: next time this is asked.
-PAUSE_NODE = "closure-pause-wait"
+#:
+#: Two nodes carry the pause, and they are two different pauses (claunch-y9srj):
+#:
+#: ``closure-pause-wait`` -- the settle gate's; the plan still owes the user a
+#: decision and the pause is "keep waiting for it".
+#:
+#: ``plan-gate-paused`` -- the start gate's 30-second window, after the user
+#: picked ``pause`` there; the plan owes nothing and the pause is "hold the
+#: round before it goes on". The same suppression reads correctly for it: the
+#: plan pane has nothing new to say (nothing is waiting), and the session is
+#: not to be nudged while the person holds it.
+PAUSE_NODES = ("closure-pause-wait", "plan-gate-paused")
+#: The settle gate's node, kept as the name the docs and tests cite.
+PAUSE_NODE = PAUSE_NODES[0]
 
 
 def scope_paused(cwd: Optional[str], scope: Optional[str]) -> bool:
@@ -73,7 +86,7 @@ def scope_paused(cwd: Optional[str], scope: Optional[str]) -> bool:
         if not isinstance(rec, dict):
             continue
         node = str(rec.get("node") or "")
-        if node.rsplit("/", 1)[-1] == PAUSE_NODE:
+        if node.rsplit("/", 1)[-1] in PAUSE_NODES:
             return True
     return False
 

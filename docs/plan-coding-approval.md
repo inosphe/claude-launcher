@@ -182,3 +182,28 @@ id·같은 문구의 다음 회차 결정으로 이어지고, 회차별 기록�
 | 회차가 열리지 않았을 때 | exit 3은 사람이 아니라 세션이 푼다(claunch-cmiw7). 게이트가 `이 회차 plan이 아직 열리지 않았다`를 2와 구분해 내면 `plan-wait`의 `undecidable` 갈래가 exit으로 갈린다 — 3이면 `plan-round-open`이 `plan_new_round`로 이 회차 plan을 열고 계획부터 다시 돌고, 그 밖(2·빌드 결함·데몬 무응답)은 규칙 1대로 `plan-wait-unclear`의 사람 ask로 간다. 없는 계획에는 고를 결정이 없으므로 사람이 쥔 것이 없다. 이 구분이 없던 동안 s6559는 exit 2를 세 번 받아 기한 없는 ask에서 211,487초를 섰다 | `gates/plan_waiting.py` (`ROUND_NOT_OPEN`, `read_plan`), `improv-worker-v2.yaml` (`plan-wait.on.undecidable`, `plan-round-open`) |
 | 지난 회차 보기 | 패널 상단의 회차 줄에서 고른 지난 회차를 읽기 전용으로 그린다(결정·처분·참고 버튼 없음). 넘어온 항목에는 출처 회차 칩이 붙는다 | `src/claude_launcher/web/static/plan-pane.js` |
 | 표면 | API `POST /api/plan/round`, `GET /api/plan/rounds`, `GET /api/plan?round=`, MCP `plan_new_round`·`plan_rounds`·`plan_get round=`. CLI는 두지 않는다(사용자 결정 d-cli) | `daemon/plan_api.py`, `plan_mcp.py` |
+
+## 10. plan 미결 해소 직후의 30초 창 (`claunch-y9srj`)
+
+사용자 지시(2026-11-16): 「plan-wait 단계에서 플랜 결정사항이 모두 결정된 이후에 30초
+대기(타임아웃) 한 이후 진행되도록 해줘. 이 때 closure-wait 와 마찬가지로
+skip/pause/reject 게이트를 만들어줘. (사용자가 특별히 클릭하지 않아도 30초 있다가
+자동 skip 으로 선택되어 진행)」
+
+9절의 `plan-wait`이 plan 미결이 0으로 통과한 직후, 그 다음 단계(코딩 승인 게이트
+또는 `work`)로 넘어가기 전에 30초 창을 연다. 창이 닫히면 지금까지와 같이 진행한다.
+
+| 항목 | 내용 | 위치 |
+|---|---|---|
+| 창 | `plan-window`가 `plan-wait` 바로 뒤에 선다. 감싸는 `timeout`은 `seconds: 30`, `do`가 질문 task 하나, `else`가 빈 `seq`다. 빈 `seq`가 「무응답이면 진행」이다 — `else`를 빼면 창이 닫힐 때 결과가 `timeout`(비-ok)이라 잡는 곳이 없어 런이 실패한다 | `improv-worker-v2.yaml` (`plan-window`, `plan-window-deadline`) |
+| 질문 | `plan-gate-choice`가 `ask`를 task에 직접 단다(`call: ask-user`가 아니다). ask-user의 `ask-frame`은 질문 구성을 에이전트 턴에 맡기고, 그 턴이 30초 창을 다 쓴다. `coding-approval`이 같은 이유로 같은 모양이다 | 같은 파일 |
+| 선택지 | `skip`(지금 진행 — 무응답과 같은 결과), `pause`(진행을 붙잡는다), `reject`(계획을 다시 쓴다). 결과 이름은 `window-pause`·`window-reject`이고 갈래는 창 **밖** `catch`가 든다 — 창 안 갈래는 창이 닫힐 때 함께 취소된다(closure-gate의 실측과 같은 이유) | 같은 파일 (`plan-window.catch`) |
+| pause의 뜻 | settle 쪽 pause와 다르다. 그쪽은 「plan 미결이 남아 있으니 더 기다린다」이고, 이 창은 미결이 이미 0인 자리에서 열린다 — 「지금 진행을 붙잡을 것인가」다. 그래서 pause는 같은 질문을 창 없이 다시 여는 `plan-gate-paused`로 간다(그 probe는 이미 0이라 재대기는 즉시 통과해 아무것도 하지 않는다). 그 질문에는 pause가 없다 — 이미 기다리는 중이다 | 같은 파일 (`plan-gate-paused`) |
+| 억제 | pause 동안 리마인더와 `[claunch plan]` 블록 타이핑이 멈춘다. 판정은 런의 활성 인스턴스 노드 이름으로 하고, 그 이름 목록에 `plan-gate-paused`를 더했다 | `src/claude_launcher/daemon/cflow2_pause.py` (`PAUSE_NODES`) |
+| 알림 | 이 질문에는 `urgent`를 주지 않는다. 답하지 않는 것이 정상 경로이고(30초 뒤 진행), 카드로 세우면 매 방문마다 사람을 깨운다. settle 쪽 같은 질문은 「미결이 남았다」는 사정이 있어 카드가 선다 | 같은 파일, `frontend._ask_urgent` |
+| 비용 | 이 창은 `plan-work` 루프를 도는 방문마다 선다(`approve-always` 이후 재방문 포함). 회차당 최대 30초다 | — |
+
+창은 `coding-approval`보다 앞이다. 순서는 **plan 결정 → 30초 창 → 코딩 승인 게이트
+→ `work`**이고, 2절 규칙 3의 1~4번 사이에 창 하나가 들어간 셈이다. 창을 건너뛴
+결과(무응답 skip)는 규칙 3이 정한 다음 단계로 그대로 이어지므로 규칙 1·2·4·5는
+바뀌지 않는다.
