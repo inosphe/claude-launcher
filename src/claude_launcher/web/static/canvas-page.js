@@ -951,13 +951,22 @@ globalThis.CanvasPage = (() => {
     restoreAttach();
   }
 
-  /* The state word inside a tile, from the same rail spelling the head uses. */
+  /* A live `state` frame for this tile: the same word the session screen's
+     badge takes from it, so a tile's bar follows its session as it happens
+     rather than on the next dashboard tick. The rail's spelling is not in the
+     frame (it carries the bare status), so the badge says the status and the
+     record's fuller word lands on the next `paintState`. */
   function paintTileStatus(t, status) {
-    if (!t) return;
+    if (!t || !status) return;
+    const live = { status };
+    const word = stateWord(live) || status;
     const box = t.frame && t.frame.body.querySelector(".canvas-tile-state");
-    if (!box) return;
-    const word = status ? stateWord({ status }) : "";
-    if (word) box.dataset.live = word;
+    if (box) box.dataset.live = word;
+    if (!t.header) return;
+    const badge = t.header.find("term-status");
+    if (!badge) return;
+    badge.textContent = word;
+    badge.dataset.state = status;
   }
 
   /* The route is the daemon's own capture — `GET /api/sessions/{name}/capture
