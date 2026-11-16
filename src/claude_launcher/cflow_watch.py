@@ -249,6 +249,54 @@ def _detail(event: dict) -> str:
     return " ".join(bits)
 
 
+#: Journal events that settle a gate, read past ``kinds`` so a watcher told
+#: "this gate closed" also hears how (claunch-xznwr). ``selected`` is a
+#: choice taken, ``ask_*`` an ask settled; a ``left`` with ``why: timeout``
+#: is an enclosing ``timeout`` that cancelled the wait -- the closure-choice
+#: of th-1a6429 closed that way and nothing told the parent.
+CLOSING_EVENTS = ("ask_answered", "ask_timeout", "ask_withdrawn", "selected")
+
+
+def _closure(record: dict) -> str:
+    node = str(record.get("node") or record.get("step") or record.get("instance") or "?")
+    name = str(record.get("event") or "")
+    if name == "ask_answered":
+        by = f" by {record.get('by')}" if record.get("by") else ""
+        return f"{node} answered {record.get('decision') or '?'}{by}"
+    if name == "ask_timeout":
+        return f"{node} ask timed out"
+    if name == "ask_withdrawn":
+        why = f": {record.get('reason')}" if record.get("reason") else ""
+        return f"{node} ask withdrawn{why}"
+    if name == "selected":
+        by = f" by {record.get('by')}" if record.get("by") not in (None, "") else ""
+        return f"{node} picked {record.get('option') or '?'}{by}"
+    return f"{node} cancelled by timeout"
+
+
+def closures_in(events: Sequence[dict]) -> List[str]:
+    """How gates were settled in ``events``, oldest first.
+
+    A timeout cancels a whole stack of nodes in one stroke (each emits
+    ``left why=timeout`` at the same instant); only the first -- the
+    innermost, the wait itself -- is named.
+    """
+    out: List[str] = []
+    prev_timeout_at = None
+    for record in events:
+        name = str(record.get("event") or "")
+        at = record.get("ts") or record.get("at")
+        if name == "left" and record.get("why") == "timeout":
+            if prev_timeout_at is None or prev_timeout_at != at:
+                out.append(_closure(record))
+            prev_timeout_at = at
+            continue
+        prev_timeout_at = None
+        if name in CLOSING_EVENTS:
+            out.append(_closure(record))
+    return out
+
+
 def reading(cwd: str, scope: str, cursor: str,
             kinds: Optional[Iterable[str]] = None) -> dict:
     """Everything one tick needs about a slot: what moved, and where it stands.
@@ -269,8 +317,8 @@ def reading(cwd: str, scope: str, cursor: str,
     """
     found = _v2_slot(cwd, scope) or _v1_slot(cwd, scope)
     if found is None:
-        return {"events": [], "cursor": cursor, "run": None, "status": None,
-                "owed": [], "current": [], "token": token(cwd, scope),
+        return {"events": [], "closures": [], "cursor": cursor, "run": None,
+                "status": None, "owed": [], "current": [], "token": token(cwd, scope),
                 "present": False}
     wanted = frozenset(kinds) if kinds is not None else frozenset(DEFAULT_KINDS)
     gates_only = kinds is None
@@ -298,6 +346,8 @@ def reading(cwd: str, scope: str, cursor: str,
             break
     return {
         "events": selected,
+        # every event stepped over this read, whatever ``kinds`` kept
+        "closures": closures_in(events[count:pos]),
         "cursor": f"{found.get('run')}:{pos}",
         "run": found.get("run"),
         "status": found.get("status"),

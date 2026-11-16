@@ -2283,6 +2283,22 @@ verify가 사라져 작업이 `verifying`으로 남았다.
   `rail_entry`도 `flow_gates`도 나열하지 않는다 — 알림을 내면 `session_of(scope)`가
   주 런 이름을 만들어 부모를 주 런의 다른 gate로 보낸다. 그래서 중첩 런의 사람 gate는
   그 슬롯을 보는 쪽(`flow_status`·대시보드)이 답하고, 부모 위임은 그 범위 밖이다.
+- 데몬의 닫힘 알림(claunch-xznwr): 같은 gate가 닫히면 — 누가 답했든, 바깥 `timeout`이
+  대기를 취소했든 — 부모 터미널에 `<자식> gate closed: <항목> -- <어떻게>` 줄이
+  cflow watch 블록으로 한 번 타이핑된다. cflow watch 보드가 부모마다 살아 있거나
+  hold된 자식에 닫힘 전용 구독 행(`auto: "child"`)을 부모의 `loops.json`에 두고,
+  직전에 읽은 대기 집합(`rail_entry`의 `owed`)을 그 행에 저장한다. 그래서 데몬 재기동을
+  사이에 둔 닫힘도 알린다. 자식이 대기 항목을 쥔 채 트리를 떠나면(종료, 다른
+  부모로 이동) 행을 버리기 전에 한 번 더 읽어 닫힘을 알린다. 열림 줄은 위의
+  `child-gate`가 내고, 런 종료·세션 종료는 이 행이 내지 않는다 — run event clock도
+  one-shot 자식의 정상 종료는 부모에게 알리지 않으므로, 그것이 필요하면 직접
+  subscribe한다. 데몬 키 `cflow_child_gate_close`(기본 켜짐,
+  실행 중에 다시 읽음)로 끈다. 형식은 프롬프트 팩 `mcp-cflow-watch`가 적는다.
+- 마감 시각(claunch-xznwr): 자식의 사람 gate가 바깥 `timeout` 창 안에 있으면
+  `flow_gates`의 choices·asks 항목에 `closes_at`(ISO, claunch-pgsuo.1과 같은 값)이
+  실리고, `child-gate` 알림에는 항목마다 `closes at: <항목> -- <시각>; past that time
+  the run moves on without the answer` 줄이 붙는다. 창이 없는 gate에는 둘 다 없다.
+  자식 런을 모는 세션은 같은 값을 자기 `flow_status`에서 읽는다.
 - **hold된 자식도 자식이다** (claunch-7vf2z). `hold`는 세션의 프로그램을 내리는
   상태이고(`Session.hold`가 `held_at`을 세운 뒤 kill한다) 런은 끝나지 않는다 —
   `end-hold` 뒤의 `release-decision`처럼 기한 없는 질문이 그대로 열려 있다. 그래서

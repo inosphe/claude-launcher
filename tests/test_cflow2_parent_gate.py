@@ -1195,3 +1195,87 @@ def test_a_gate_with_no_declaration_is_unbound(tmp_path):
     inst = shell["choices"][0]["instance"]
     runtime.select(inst, "no", reason="r", caller=runtime.CALLER_PARENT, by="boss",
                    cwd=cwd, scope=scope, now=T0 + 10_000)
+
+
+# --------------------------------------------------------------------------- #
+# claunch-xznwr: the parent learns when a child's gate window shuts
+# --------------------------------------------------------------------------- #
+# A person's choice inside a 300-second ``timeout`` (the shape of
+# improv-worker-v2's closure-choice): past the window the run moves on
+# without the answer, and the parent that only posted the gate to a person
+# must know how long it has.
+TIMED_GATE = """
+cflow: 2
+name: t
+nodes:
+  a: {prompt: a}
+body:
+  seq:
+    - a
+    - timeout:
+        seconds: 300
+        do:
+          - choose:
+              chooser: user
+              prompt: skip the closure?
+              options:
+                skip: {then: []}
+                keep: {then: []}
+        else: []
+"""
+
+
+def _iso(ts):
+    import time
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def test_flow_gates_says_when_a_childs_gate_window_closes(tmp_path, monkeypatch):
+    d = Drv(tmp_path, src=TIMED_GATE)
+    d.do("a")
+    monkeypatch.setattr(mcp, "_live_children", lambda session: [("w1", d.cwd)])
+    monkeypatch.setenv("CLAUNCH_SESSION", "boss")
+    (row,) = mcp.call_tool("flow_gates", {})["children"]
+    (choice,) = row["choices"]
+    assert choice["closes_at"] == _iso(T0 + 300)
+
+
+def test_flow_gates_has_no_closes_at_for_a_gate_without_a_window(tmp_path, monkeypatch):
+    d = Drv(tmp_path)
+    d.to_end_decision()
+    monkeypatch.setattr(mcp, "_live_children", lambda session: [("w1", d.cwd)])
+    monkeypatch.setenv("CLAUNCH_SESSION", "boss")
+    (row,) = mcp.call_tool("flow_gates", {})["children"]
+    assert "closes_at" not in row["choices"][0]
+
+
+def _clock_events(tmp_path, d):
+    from claude_launcher.daemon import cflow_clock
+
+    boss = tmp_path / "boss"
+    boss.mkdir()
+    manager = _FakeManager({"w1": _FakeSession("w1", d.cwd, parent="boss"),
+                            "boss": _FakeSession("boss", str(boss))})
+    clock = cflow_clock.RunEventClock(manager)
+    assert clock.scan() == []                       # first sight arms
+    return clock
+
+
+def test_the_child_gate_notice_says_when_the_window_closes(tmp_path):
+    d = Drv(tmp_path, parent="", src=TIMED_GATE)
+    clock = _clock_events(tmp_path, d)
+    d.do("a")
+    (event,) = clock.scan()
+    assert event["kind"] == "child-gate"
+    lines = [x for x in event["block"].splitlines() if x.startswith("closes at:")]
+    assert len(lines) == 1
+    assert _iso(T0 + 300) in lines[0]
+    assert "moves on without the answer" in lines[0]
+
+
+def test_the_child_gate_notice_has_no_deadline_without_a_window(tmp_path):
+    d = Drv(tmp_path, parent="", src=WORKER)
+    clock = _clock_events(tmp_path, d)
+    d.to_end_decision()
+    (event,) = clock.scan()
+    assert "closes at:" not in event["block"]

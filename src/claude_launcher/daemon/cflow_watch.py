@@ -24,6 +24,28 @@ journal the watcher can always pull again with ``runs``.
 A slot is read only when its files moved (``cflow_watch.token``): a watch
 pass over idle runs costs a stat per run, not a checkpoint decode, and a tick
 whose events all fell outside ``kinds`` still stores the cursor it read to.
+
+**A gate that closes is a line too** (claunch-xznwr). Every row keeps the owed
+set it last read (``owed_items``); an item that is gone on the next read is
+announced as ``gate closed: <item> -- <how>``, ``how`` read from the journal
+stretch the cursor stepped over (an answer, a pick, an ask timeout, an
+enclosing ``timeout`` that cancelled the wait). The set is on disk with the
+cursor, so a gate that closed while the daemon was down is announced on the
+first tick after it comes back.
+
+**A parent watches its children without asking** (claunch-xznwr, the
+th-1a6429 stall: the parent was told the child's gate opened, posted it to the
+person, went idle, and the gate timed out with nobody told). Each tick keeps
+one ``auto: "child"`` row per child ``flow_gates`` would list (a live child, or
+a held one whose run still waits -- :func:`.thread_gates.children_of`) and
+drops it when the child is gone -- after one last read when the row still
+held owed items, so a child that ends on the tick its gate closes is still
+heard. An auto row carries no ``kinds`` and no
+opening lines -- the run event clock already says a child's gate opened
+(``cflow_clock.child_gate_block``) -- only the ``gate closed`` line. It does
+not count against :data:`MAX_SUBSCRIPTIONS`; an explicit ``subscribe`` to the
+same child replaces it. ``daemon.cflow_child_gate_close`` (default on, read
+live) turns the auto rows off.
 """
 
 from __future__ import annotations
@@ -37,6 +59,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from aiohttp import web
 
 from .. import cflow_watch as watch_core
+from .. import store as cfg_store
 from ..cflow2 import store as v2_store
 from . import loops
 from .session import delivery_wake
@@ -53,6 +76,15 @@ INTERVAL = 10.0
 #: watcher cannot turn the daemon into a broadcast amplifier.
 MAX_SUBSCRIPTIONS = 16
 MAX_TARGETS_PER_TICK = 8
+
+#: ``auto`` value of the rows this board keeps for a watcher's children.
+AUTO_CHILD = "child"
+
+#: The daemon key that turns the auto rows off (``store.DAEMON_DEFAULTS``).
+CHILD_GATE_CLOSE_KEY = "cflow_child_gate_close"
+
+#: How many closure descriptions one ``gate closed`` line carries at most.
+MAX_HOW = 3
 
 
 class WatchError(Exception):
@@ -81,6 +113,48 @@ def _scope_for(manager, target: str) -> Tuple[str, str]:
     return cwd, target
 
 
+def _owed_now(cwd: str, scope: str, read: dict) -> List[str]:
+    """The owed set a person sees for this run.
+
+    v2 reads the rail's own answer (``cflow2_web.rail_entry``) -- the list the
+    child-gate notice and the dashboard card are built from, so the line that
+    says a gate closed names the item the line that said it opened named. The
+    core reading's list is the fallback (v1, or a rail that cannot read the
+    slot).
+    """
+    owed = list(read.get("owed") or [])
+    try:
+        from . import cflow2_web
+
+        entry = cflow2_web.rail_entry(cwd, scope)
+    except Exception:  # noqa: BLE001 - the core list still answers
+        return owed
+    if entry and entry.get("run") and entry.get("run") == read.get("run"):
+        return [str(x) for x in entry.get("owed") or []]
+    return owed
+
+
+#: How a gate is said to have closed when its child left the tree with it
+#: owed and the journal named nothing (claunch-xznwr review).
+LEFT_TREE = "the child left the tree (exited or moved away) with it still open"
+
+
+def _closed_lines(target: str, before: List[str], after: List[str],
+                  closures: List[str], ended: bool, *, left: bool = False) -> List[str]:
+    gone = [item for item in before if item not in after]
+    if not gone:
+        return []
+    if closures:
+        how = "; ".join(closures[-MAX_HOW:])
+    elif ended:
+        how = "the run ended"
+    elif left:
+        how = LEFT_TREE
+    else:
+        how = "not in the journal stretch read (read `runs` for the run's position)"
+    return [f"{target} gate closed: {item} -- {how}" for item in gone]
+
+
 class WatchBoard:
     """Subscriptions and their delivery. One per daemon."""
 
@@ -93,6 +167,71 @@ class WatchBoard:
         #: Their cursor must not move and they must not be re-read, or the same
         #: events would be queued again behind the first block.
         self._inflight: Dict[str, Set[str]] = {}
+        #: Where each watcher's next read starts, so a watcher with more
+        #: moving rows than :data:`MAX_TARGETS_PER_TICK` reads all of them in
+        #: turn instead of the first eight for ever.
+        self._start: Dict[str, int] = {}
+
+    # -- auto rows ---------------------------------------------------------
+    def _child_rows_enabled(self) -> bool:
+        try:
+            return bool(cfg_store.daemon_config().get(CHILD_GATE_CLOSE_KEY, True))
+        except Exception:  # noqa: BLE001 - an unreadable config keeps the default
+            return True
+
+    def _children(self, watcher: str) -> Dict[str, str]:
+        from . import thread_gates
+
+        return thread_gates.children_of(self.manager, watcher)
+
+    def sync_auto(self, watcher: str, rows: List[dict], *,
+                  enabled: bool = True) -> List[dict]:
+        """``rows`` with the auto child rows brought in line with the tree.
+
+        A new auto row starts at the child's current cursor with its current
+        owed set, so a gate already open when the row is made is announced
+        when it closes, not when it opened.
+
+        A child that leaves the tree (a one-shot child that ended exits and
+        drops out of ``children_of``) while its row still holds owed items is
+        not dropped at once: the row is marked ``retire`` and read one last
+        time, so the parent hears the gate close -- that line is the only
+        word the parent gets of a child that finished normally. The row goes
+        once that last read is delivered (``drop``).
+        """
+        children = self._children(watcher) if enabled else {}
+        kept: List[dict] = []
+        have: Set[str] = set()
+        for row in rows:
+            target = str(row.get("target") or "")
+            if row.get("auto") == AUTO_CHILD and target not in children:
+                if not enabled or not row.get("owed_items"):
+                    continue
+                if not row.get("retire"):
+                    row = {**row, "retire": True}
+            elif row.get("retire"):
+                row = {k: v for k, v in row.items() if k != "retire"}
+            kept.append(row)
+            have.add(target)
+        for child, cwd in sorted(children.items()):
+            if child in have or child == watcher:
+                continue
+            try:
+                cwd, scope = _scope_for(self.manager, child)
+                found = watch_core.slot(cwd, scope) or {}
+            except Exception:  # noqa: BLE001 - the next tick tries again
+                continue
+            read = {"owed": found.get("owed") or [], "run": found.get("run")}
+            kept.append({
+                "target": child,
+                "auto": AUTO_CHILD,
+                "kinds": [],
+                "cursor": found.get("cursor") or "",
+                "since": time.time(),
+                "token": watch_core.token(cwd, scope),
+                "owed_items": _owed_now(cwd, scope, read) if found else [],
+            })
+        return kept
 
     # -- permissions -----------------------------------------------------
     def may_watch(self, watcher: str, target: str) -> bool:
@@ -142,7 +281,7 @@ class WatchBoard:
         return out
 
     def _save(self, watcher: str, rows: List[dict]) -> None:
-        loops.save_watch(watcher, rows)
+        loops.save_watch(watcher, [r for r in rows if not r.get("drop")])
 
     def subscribe(self, watcher: str, target: str,
                   kinds=None) -> dict:
@@ -153,9 +292,10 @@ class WatchBoard:
                 status=403,
             )
         rows = [r for r in self.subscriptions(watcher) if r.get("target") != target]
-        if len(rows) >= MAX_SUBSCRIPTIONS:
+        explicit = [r for r in rows if not r.get("auto")]
+        if len(explicit) >= MAX_SUBSCRIPTIONS:
             raise WatchError(
-                f"{watcher} already watches {len(rows)} runs (max {MAX_SUBSCRIPTIONS})",
+                f"{watcher} already watches {len(explicit)} runs (max {MAX_SUBSCRIPTIONS})",
                 status=409,
             )
         cwd, scope = _scope_for(self.manager, target)
@@ -166,6 +306,7 @@ class WatchBoard:
             "cursor": (found or {}).get("cursor") or "",
             "since": time.time(),
             "token": watch_core.token(cwd, scope),
+            "owed_items": _owed_now(cwd, scope, found) if found else [],
         }
         rows.append(row)
         self._save(watcher, rows)
@@ -213,99 +354,152 @@ class WatchBoard:
         outside ``kinds``: dropping it made a quiet run re-read its whole
         checkpoint on every tick. A row whose files did not change since the
         last read is not read again at all.
+
+        At most :data:`MAX_TARGETS_PER_TICK` rows are *read* per tick; a row
+        the token shortcut skips costs a stat and does not count. The pass
+        starts where the last one stopped, so a watcher with more moving rows
+        than the ceiling reads every one of them in turn (before claunch-xznwr
+        the ceiling counted every row it passed, and the ninth row on was
+        never read).
+
+        An auto row (:data:`AUTO_CHILD`) says only that a gate closed. Its
+        opening reaches the parent as the child-gate notice; its run's end and
+        its session's exit are left to an explicit subscription (the run event
+        clock does not tell a parent of a one-shot child that ended normally).
         """
         lines: List[str] = []
-        updated: List[dict] = []
         sent: Set[str] = set()
         inflight = self._inflight.get(watcher) or set()
-        for row in rows:
+        out: List[Optional[dict]] = [None] * len(rows)
+        start = self._start.get(watcher, 0) % len(rows) if rows else 0
+        order = list(range(start, len(rows))) + list(range(0, start))
+        reads = 0
+        next_start = start
+        for index in order:
+            row = rows[index]
             target = str(row.get("target") or "")
-            if len(updated) >= MAX_TARGETS_PER_TICK:
-                updated.append(row)
-                continue
-            if target in inflight:
-                updated.append(row)
+            auto = row.get("auto") == AUTO_CHILD
+            retire = auto and bool(row.get("retire"))
+            if reads >= MAX_TARGETS_PER_TICK or target in inflight:
+                out[index] = row
                 continue
             try:
                 cwd, scope = _scope_for(self.manager, target)
                 watched = self.manager.get(target)
             except Exception as exc:  # noqa: BLE001 - the session is gone
-                if not row.get("missing"):
+                if retire:
+                    lines.extend(_closed_lines(
+                        target, [str(x) for x in row.get("owed_items") or []], [],
+                        [], False, left=True))
+                    sent.add(target)
+                    out[index] = {**row, "owed_items": [], "drop": True}
+                elif not row.get("missing") and not auto:
                     lines.append(
                         f"{target} is gone: the session no longer exists — its run "
                         f"stopped without reporting ({type(exc).__name__})"
                     )
                     sent.add(target)
-                    updated.append({**row, "missing": True, "cursor": row.get("cursor") or ""})
+                    out[index] = {**row, "missing": True, "cursor": row.get("cursor") or ""}
                 else:
-                    updated.append(row)
+                    out[index] = row
                 continue
 
             # A session's exit is not a file change: it has to be seen before
             # the token shortcut, or a run that stopped moving would never
             # report that the session behind it went away.
-            if getattr(watched, "exited", False):
+            if getattr(watched, "exited", False) and not auto:
                 if not row.get("exited"):
                     lines.append(
                         f"{target} session exited: it stopped without finishing its run "
                         "(read `runs` for where the run stands)"
                     )
                     sent.add(target)
-                    updated.append({**row, "exited": True})
+                    out[index] = {**row, "exited": True}
                 else:
-                    updated.append(row)
+                    out[index] = row
                 continue
             if row.get("exited"):
                 row = {**row, "exited": False}
 
             token = watch_core.token(cwd, scope)
-            if (row.get("token") and row.get("token") == token
+            if (not retire and row.get("token") and row.get("token") == token
                     and row.get("cursor") and not row.get("more")):
                 if row.get("missing"):
                     row = {**row, "missing": False}
-                updated.append(row)
+                out[index] = row
                 continue
 
+            reads += 1
+            next_start = (index + 1) % len(rows)
             read = watch_core.reading(cwd, scope, str(row.get("cursor") or ""),
                                       row.get("kinds"))
             new_row = {**row, "cursor": read["cursor"], "token": read["token"],
                        "missing": False,
                        "more": len(read["events"]) >= watch_core.BATCH_LIMIT}
+            before = [str(x) for x in row.get("owed_items") or []]
             if not read["present"]:
-                if row.get("ended") != "gone":
+                closed = _closed_lines(target, before, [], [], True)
+                if closed:
+                    lines.extend(closed)
+                    sent.add(target)
+                new_row["owed_items"] = []
+                if row.get("ended") != "gone" and not auto:
                     lines.append(f"{target} run is gone: the slot holds no live run")
                     sent.add(target)
-                    new_row["ended"] = "gone"
-                updated.append(new_row)
+                new_row["ended"] = "gone"
+                if retire:
+                    new_row["drop"] = True
+                out[index] = new_row
                 continue
-            for event in read["events"]:
-                detail = f" {event['detail']}" if event.get("detail") else ""
-                at = event.get("at") or ""
-                lines.append(f"{target} [{at}] {event.get('event')}{detail}")
-            if read["events"]:
+            if not auto:
+                for event in read["events"]:
+                    detail = f" {event['detail']}" if event.get("detail") else ""
+                    at = event.get("at") or ""
+                    lines.append(f"{target} [{at}] {event.get('event')}{detail}")
+                if read["events"]:
+                    sent.add(target)
+                if len(read["events"]) >= watch_core.BATCH_LIMIT:
+                    lines.append(f"{target} (more events pending; the next tick carries them)")
+
+            owed_items = _owed_now(cwd, scope, read)
+            ended = read["status"] in watch_core.TERMINAL_STATUSES
+            # A retiring row's child is out of the tree: whatever it still
+            # owes is no longer the parent's to wait on, so it is all told.
+            closed = _closed_lines(target, before, [] if retire else owed_items,
+                                   list(read.get("closures") or []), ended,
+                                   left=retire)
+            if closed:
+                lines.extend(closed)
                 sent.add(target)
-            if len(read["events"]) >= watch_core.BATCH_LIMIT:
-                lines.append(f"{target} (more events pending; the next tick carries them)")
+            new_row["owed_items"] = [] if retire else owed_items
+            if retire:
+                new_row["drop"] = True
+                out[index] = new_row
+                continue
 
             # A gate the journal never names: v1 records no event on entering
             # a gate, and v2 approvals live in state. The owed signature moves
             # when a person becomes owed, so watch that.
             owed = "; ".join(read["owed"])
             if owed and owed != (row.get("owed") or ""):
-                lines.append(f"{target} gate: {owed}")
-                sent.add(target)
+                if not auto:
+                    lines.append(f"{target} gate: {owed}")
+                    sent.add(target)
                 new_row["owed"] = owed
             elif not owed:
                 new_row["owed"] = ""
 
-            if read["status"] in watch_core.TERMINAL_STATUSES and row.get("ended") != read["run"]:
-                lines.append(
-                    f"{target} run ended: run {read['run']} status {read['status']}"
-                )
-                sent.add(target)
+            if ended and row.get("ended") != read["run"]:
+                if not auto:
+                    lines.append(
+                        f"{target} run ended: run {read['run']} status {read['status']}"
+                    )
+                    sent.add(target)
                 new_row["ended"] = read["run"]
             new_row["exited"] = False
-            updated.append(new_row)
+            out[index] = new_row
+        self._start[watcher] = next_start
+        updated = [r if r is not None else rows[i] for i, r in enumerate(out)]
         return lines, updated, sent
 
     def _settle(self, watcher: str, updated: List[dict], sent: Set[str],
@@ -334,11 +528,19 @@ class WatchBoard:
 
     async def tick(self) -> None:
         """One pass: deliver what moved, advance the cursors that landed."""
+        enabled = self._child_rows_enabled()
         for session in list(self.manager.list()):
             watcher = session.sdef.name
             if getattr(session, "exited", False):
                 continue
-            rows = self.subscriptions(watcher)
+            stored = self.subscriptions(watcher)
+            try:
+                rows = self.sync_auto(watcher, stored, enabled=enabled)
+            except Exception:  # noqa: BLE001 - explicit rows still deliver
+                log.exception("cflow watch: auto rows for %r failed", watcher)
+                rows = stored
+            if rows != stored:
+                self._save(watcher, rows)
             if not rows:
                 continue
             lines, updated, sent = self._lines(watcher, rows)

@@ -58,6 +58,17 @@ several watches stays attributable. Forms you will see, and what each means:
   gate on entry, so its gates come the same way: `gate: waiting_selection:
   <title>` or `gate: waiting_approval: <title>`. This line is a state diff,
   not an event, and repeats only when the owed set changes.
+- `<target> gate closed: <item> -- <how>` — an item of the owed set (the
+  same list the dashboard card and the child-gate notice name) is no longer
+  owed. `<how>` is read from the journal stretch the tick stepped over, past
+  `kinds`: `<node> answered <decision> by <who>`, `<node> picked <option> by
+  <who>`, `<node> ask timed out`, `<node> ask withdrawn: <reason>`, or
+  `<node> cancelled by timeout` (an enclosing `timeout` ended the wait — the
+  case of th-1a6429). `the run ended` when the run ended with the gate open;
+  `not in the journal stretch read` when the journal named nothing (a v1 gate,
+  or an approval released in state). The owed set the line compares against
+  is stored on the row in `loops.json`, so a closure that happens across a
+  daemon restart is still told. Sent once per item.
 - `<target> [<time>] done status=<s>` / `aborted` / `verify_failed` /
   `delegate_failed` — the run, or a branch of it, ended badly.
 - `<target> run ended: run <id> status <s>` — the one-time end line, for every
@@ -117,13 +128,33 @@ next tick. The board reads watched journals every 10 seconds; one block
 carries everything that moved in between, so a slow cadence costs latency,
 not events.
 
+### Your children are watched for gate closures without asking
+
+Every live or held child of yours (the set `flow_gates` reads) gets a
+**close-only row** in your `loops.json` (`auto: "child"`, shown by
+`subscriptions`). It carries the `gate closed:` lines and nothing else. The
+opening of a child's gate reaches you as the child-gate notice; a child's run
+end and its exit do **not** come on this row — the run event clock tells a
+parent only of a round done, a crash and a kill-on-end, not of a one-shot
+child that finished normally. Subscribe to the child yourself when you need
+those. After a child-gate notice you do not have to poll the gate or keep a
+timer for it — when anyone answers it, or a timeout cancels it, the closure
+arrives. When the child leaves the tree with a gate still owed (it exited, or
+was moved to another parent), the row is read one last time and the closure
+is told — `-- the child left the tree ...` when the journal named nothing —
+before the row goes. The row is added and dropped with the tree; subscribing
+to that child yourself replaces it with an ordinary row, which carries the
+closure lines too. Auto rows do not count against the 16-row limit. The daemon
+key `cflow_child_gate_close` (default on, read live) turns them off.
+
 ### Who you may watch
 
 A session in your own subtree, or one you are connected to in the mesh.
 Everything else is refused with the reason (`refused` in `runs`, 403 on
 `subscribe`); watching yourself is refused too — that is `flow_status`.
-Limits: 16 subscriptions per watcher, 8 targets per tick, 40 events per
-delivery.
+Limits: 16 subscriptions per watcher, 8 targets read per tick (a row whose
+files did not change is not read and does not count; the next tick starts
+where this one stopped), 40 events per delivery.
 
 ### What this family is not
 
