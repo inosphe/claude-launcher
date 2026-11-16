@@ -96,6 +96,11 @@ PLANNER_SHOWN = (
     # engine build after integration. Shown, never a launch input.
     ("landing", "master 반영 모드"),
     ("build_command", "엔진 빌드 명령"),
+    # claunch-ih80s: the milestone's size as the planner counted it at import
+    # (gds6-szil.24.18): scopes, and the distinct rules they implement. An
+    # epic imported before the keys existed has neither -- shown as missing.
+    ("scope_count", "범위 수"),
+    ("rule_count", "구현할 규칙 수"),
 )
 #: Preflight checks are kinds the daemon measures itself, not shell commands
 #: (claunch-85vet d1: a preset file is anyone's to write, and a command in it
