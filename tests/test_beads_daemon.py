@@ -2639,6 +2639,51 @@ def test_the_opening_says_which_no_issue_answer_was_given(home, tmp_path, repo):
     asyncio.run(run())
 
 
+def test_a_whitespace_task_still_carries_the_no_issue_answer(home, tmp_path, repo):
+    """The `no issue:` line is decided from ``plan.task``, not ``plan.wanted``.
+
+    A task of spaces is not an instruction (``Plan.wanted`` says so), but the
+    request still *said* "no issue -- wait for my instructions", and that
+    answer has to reach the session. Reading ``wanted`` alone would leave this
+    opening blank, which is a different problem (claunch-1g84z.2) and not one
+    this distinction is allowed to settle by accident.
+    """
+    from claude_launcher.daemon import onboard
+
+    _register_py_harness()
+    br = FakeBr()
+    board = _board(br, repo)
+    seen = {}
+    real = onboard.arrange
+
+    async def spy(plan, **kw):
+        seen[kw["name"]] = plan.task
+        return await real(plan, **kw)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm, board)
+        onboard.arrange = spy
+        try:
+            resp = await client.post(
+                "/api/sessions",
+                json={"name": "c", "profile": "py", "cwd": str(repo),
+                      "task": "   ", "beads": False},
+                headers=BEARER,
+            )
+            assert resp.status == 201, await resp.text()
+            assert "no issue:" in seen["c"]
+            assert "wait for instructions" in seen["c"]
+            assert "Do NOT search the board" in seen["c"]
+            await mgr.shutdown_all()
+        finally:
+            onboard.arrange = real
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_a_kill_winds_down_first_then_terminates_and_sweeps(home, tmp_path, repo, monkeypatch):
     _register_py_harness()
     store.update(lambda doc: doc.update({"daemon": {"beads_winddown_grace": 5.0}}))
