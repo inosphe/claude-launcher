@@ -1497,6 +1497,26 @@ def test_a_first_read_without_a_recorded_switch_starts_at_the_end(
         s2.ledger.close()
 
 
+def test_a_switch_off_outside_the_put_still_gives_the_next_switch_on_a_fresh_time(
+        home, transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    clock = ctxsum.ContextSummaryClock(_FakeManager(), s)
+    now = time.time()
+    store.set_daemon_field("ctxsum", True)                   # the CLI, not PUT
+    ledger.set_state(ctxsum.ENABLED_AT_KEY, now - 3600, now - 3600)
+    store.set_daemon_field("ctxsum", False)
+    run(clock.tick())
+    assert ledger.state(ctxsum.ENABLED_AT_KEY) is None
+    # a session that started while it was off, then the CLI turns it on again
+    transcript.add(_stamped("user", "while off", now - 1800),
+                   _stamped("assistant", [{"type": "text", "text": "ok"}], now - 1790))
+    store.set_daemon_field("ctxsum", True)
+    run(clock.tick())
+    out = _pass(s, close=True, ctxsum_backfill="none")
+    assert out["exchanges"] == 0 and llm_fake["calls"] == []
+    assert ledger.state(ctxsum.ENABLED_AT_KEY) >= now
+
+
 def test_the_put_validates_in_korean_and_tracks_the_switch(home, transcript, monkeypatch):
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     store.update(lambda doc: doc.update({"llm": {"presets": [

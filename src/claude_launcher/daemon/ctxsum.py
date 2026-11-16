@@ -1264,6 +1264,9 @@ class ContextSummaryClock:
         self.poll = poll
         self.settle = settle
         self._busy_seen: Dict[str, bool] = {}
+        #: whether this clock has already cleared enabled_at for the current
+        #: off period (one delete per period, not one per tick)
+        self._off_seen = False
         self._defs: Dict[str, Any] = {}
         self._running: set = set()
         self._task: Optional[asyncio.Task] = None
@@ -1342,7 +1345,14 @@ class ContextSummaryClock:
         self._tree_pass(cfg, llm=enabled)
         if not enabled:
             self._busy_seen.clear()
+            if not self._off_seen:
+                # Turned off without PUT /api/ctxsum (the CLI, the config doc):
+                # the next switch-on gets a fresh enabled_at, so a first read
+                # does not start at the old one (claunch-5cijd.8).
+                self._off_seen = True
+                await asyncio.to_thread(self.summarizer.ledger.delete_state, ENABLED_AT_KEY)
             return
+        self._off_seen = False
         due, statuses = self.scan()
         for session in due:
             name = session.sdef.name
