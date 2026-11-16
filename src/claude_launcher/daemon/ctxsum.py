@@ -1158,7 +1158,9 @@ class ContextSummaryClock:
         except store.StoreError as exc:
             log.warning("context summary: config unreadable, skipping: %s", exc)
             return
-        if not policy(cfg)["enabled"]:
+        enabled = policy(cfg)["enabled"]
+        self._tree_pass(cfg, llm=enabled)
+        if not enabled:
             self._busy_seen.clear()
             return
         due, statuses = self.scan()
@@ -1175,11 +1177,17 @@ class ContextSummaryClock:
             self._spawn(name, self.summarizer.sweep(
                 name, live=live, cfg=cfg, sdef=self._defs.get(name)))
         await self._catch_up(cfg)
+
+    def _tree_pass(self, cfg: Dict[str, Any], *, llm: bool) -> None:
+        """Start the stage 3 pass when one is due. It runs whether or not the
+        ``ctxsum`` setting is on (claunch-5cijd.7): placing by the issue and
+        spawn rules, filing the touches and settling the stack call nothing
+        outside the daemon. ``llm`` is the setting: off, the pass leaves out
+        the topic rule (Jev) and the group summaries (the ``llm:`` backend)."""
         if self.tree is not None and TREE_JOB not in self._running \
                 and time.monotonic() - self._tree_at >= self.tree_poll:
             self._tree_at = time.monotonic()
-            self._spawn(TREE_JOB, self.tree.tick(cfg))
-
+            self._spawn(TREE_JOB, self.tree.tick(cfg, llm=llm))
 
     async def _catch_up(self, cfg: Dict[str, Any]) -> None:
         """Every :data:`DEFERRED_POLL` seconds, while the budget has room:

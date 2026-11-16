@@ -24,7 +24,7 @@ import json
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .. import sqlite_shared
 from . import llm_usage, paths
@@ -899,6 +899,50 @@ class Ledger:
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (session, kind, str(ref), float(at), 1 if focus else 0, now))
             return int(cur.lastrowid) if cur.rowcount > 0 else None
+
+    def add_touches(self, rows: Sequence[Tuple[str, str, str, float, bool]], *,
+                    now: float) -> int:
+        """File several touches ``(session, kind, ref, at, focus)`` in one
+        transaction; returns how many were new. The pass that reads every
+        session record files two stamps a session, and one transaction a
+        stamp is what made that pass slow on thousands of records."""
+        if not rows:
+            return 0
+        with self._db.write() as db:
+            before = db.total_changes
+            db.executemany(
+                "INSERT OR IGNORE INTO touches (session, kind, ref, at, focus, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                [(session, kind, str(ref), float(at), 1 if focus else 0, now)
+                 for session, kind, ref, at, focus in rows])
+            return int(db.total_changes - before)
+
+    def touch_counts(self, since: float) -> Dict[str, int]:
+        """How many touches each session has at or after ``since``."""
+        with self._db.use() as db:
+            rows = db.execute(
+                "SELECT session, COUNT(*) AS n FROM touches WHERE at >= ? "
+                "GROUP BY session", (float(since),)).fetchall()
+        return {r["session"]: int(r["n"]) for r in rows}
+
+    def summary_failures(self) -> Dict[str, Dict[str, Any]]:
+        """Each session whose latest summary attempt (a segment's or the
+        cumulative one) was not usable: ``{session: {error, at, stage}}``.
+        A session whose latest attempt of both kinds was usable is absent."""
+        out: Dict[str, Dict[str, Any]] = {}
+        with self._db.use() as db:
+            for stage, table in (("segment", "segment_summaries"),
+                                 ("session", "session_summaries")):
+                rows = db.execute(
+                    f"SELECT t.session, t.ok, t.error, t.created_at FROM {table} t "
+                    f"JOIN (SELECT session, MAX(id) AS id FROM {table} GROUP BY session) m "
+                    "ON m.id = t.id WHERE t.ok = 0").fetchall()
+                for r in rows:
+                    known = out.get(r["session"])
+                    if known is None or float(r["created_at"]) > known["at"]:
+                        out[r["session"]] = {"error": r["error"] or "",
+                                             "at": float(r["created_at"]), "stage": stage}
+        return out
 
     def touches_after(self, touch_id: int) -> List[Dict[str, Any]]:
         """Touches filed after ``touch_id``, in the order they happened."""
