@@ -237,6 +237,18 @@ def observe(path: Path, checks: Dict[str, str], compare: str, *, full: bool = Fa
         conn.close()
 
 
+def _unused_name(base: str, columns: List[str]) -> str:
+    """``base`` or ``base_<n>``, whichever no column already uses. sqlite
+    column names are case-insensitive, so the comparison is too -- a table
+    with a column of the alias's name would otherwise have its data summed
+    (claunch-wvu7a)."""
+    taken = {c.lower() for c in columns}
+    name, n = base, 1
+    while name.lower() in taken:
+        name, n = f"{base}_{n}", n + 1
+    return name
+
+
 def rows_written(before: Path, after: Path) -> int:
     """Rows that differ between two copies: rows only in ``after`` plus rows
     only in ``before`` (an updated row counts twice). Rows are compared as a
@@ -262,10 +274,11 @@ def rows_written(before: Path, after: Path) -> int:
                 total += conn.execute(f"SELECT count(*) FROM prev.{_q(t)}").fetchone()[0]
                 continue
             cols = ", ".join(_q(c) for c in ca)
+            sign = _unused_name("apply_run_sign", ca)
             total += conn.execute(
                 f"SELECT coalesce(sum(abs(d)), 0) FROM ("
-                f"SELECT sum(apply_run_sign) AS d FROM ("
-                f"SELECT {cols}, 1 AS apply_run_sign FROM main.{_q(t)} "
+                f"SELECT sum({_q(sign)}) AS d FROM ("
+                f"SELECT {cols}, 1 AS {_q(sign)} FROM main.{_q(t)} "
                 f"UNION ALL SELECT {cols}, -1 FROM prev.{_q(t)}) "
                 f"GROUP BY {cols})").fetchone()[0]
         return total
