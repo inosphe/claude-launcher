@@ -4021,6 +4021,16 @@ nodes:
       세션은 peer-review 질문을 실제로 받아 답한 세션이고, 여기서 그것을
       읽어 초대한다 (claunch-u3hmg).
 
+      ── 0. 초대할 쓰레드를 읽는다 ──
+      초대할 곳은 `review-report-thread`가 연 그 쓰레드다. 그 id를 여기서
+      이름으로 지목한다 — 이 값을 읽는 다른 소비자(peer-review ask의
+      「보고 쓰레드」 줄)와 같은 자리다:
+        쓰레드 id: ${data.review_thread.thread_id}
+      · 이 값이 null이면 3의 마지막 갈래로 간다(쓰레드를 열지 못한 회차다
+        — 초대할 곳이 없다). 추측해서 다른 쓰레드에 초대하지 않는다.
+      · 값이 `${...}` 그대로 보이면 이 런이 아직 그 쓰레드를 열지 않은
+        것이다. 초대하지 않고 `why`에 그 사실을 적고 끝낸다.
+
       ── 1. 답한 세션을 읽는다 ──
       peer-review의 답은 `by` 필드에 응답자의 핸들을 싣는다:
         답한 핸들: ${result['peer-review'].value.by}
@@ -4050,7 +4060,7 @@ nodes:
       세션 이름이 있는가. **이미 있으면 `thread_invite`를 부르지 않는다** —
       같은 런의 재리뷰 회차가 여기 다시 서고, 부르면 「already a guest」류
       응답을 실패로 읽거나 같은 일을 두 번 한다. 없으면
-      `thread_invite(thread_id=<id>, session=<세션 이름>)`.
+      `thread_invite(thread_id=${data.review_thread.thread_id}, session=<세션 이름>)`.
 
       ── 3. 초대 결과 ──
       · 초대가 섰으면 `invited: true`.

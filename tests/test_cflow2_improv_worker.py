@@ -3161,6 +3161,12 @@ def test_the_review_report_thread_is_opened_and_the_reviewer_invited():
     assert "claunch mesh members" in invite
     assert "thread_invite" in invite and "thread_list" in invite
     assert "이미" in invite  # idempotent: an existing guest is not re-invited
+    # the thread to invite into is NAMED, not left as a placeholder: the
+    # prompt said `thread_id=<id>` and never said where <id> came from, so
+    # this node alone had to guess and a wrong guess attached the guest to
+    # another thread (CHANGES REQUESTED @ 0e43442eb, reviewer s7349)
+    assert "${data.review_thread.thread_id}" in invite
+    assert "thread_id=<id>" not in invite
     # the same-daemon limit is an invariant, not a defect to work around
     # (user decision on th-885c2d)
     assert "제약 불변식: 손님은 같은 데몬의 세션뿐이다" in invite
