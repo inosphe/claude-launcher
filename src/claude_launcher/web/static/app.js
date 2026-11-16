@@ -3,6 +3,13 @@
 
 const $ = (id) => document.getElementById(id);
 
+/* The session header's markup lives in <template id="term-header-template">,
+   because a canvas tile mounts a second copy of it (session-header.js,
+   contract `claunch-canvas-view-mode-e6w1s` 4절 단계 A). This puts the session
+   screen's own copy in place — with the `term-*` ids every listener below
+   looks its controls up by — before any of them runs. */
+SessionHeader.boot();
+
 let currentName = null;
 let ws = null;
 let term = null;

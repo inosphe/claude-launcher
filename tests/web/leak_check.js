@@ -669,6 +669,16 @@ sandbox.removeEventListener = sandbox.window.removeEventListener;
 
 sandbox.FloatPool = loadPool();
 sandbox.TermView = loadTermView();
+/* app.js mounts the session header at its top (session-header.js), and that
+   script is a page script too. Here the document it would mount into does not
+   exist, so the stub answers what app.js's boot actually needs from it and
+   records that it ran: this census is about listeners on the session list, and
+   a real mount would add fifty controls to it. */
+sandbox.SessionHeader = {
+  boot() { sandbox.__headerBooted = true; return null; },
+  mount() { return null; },
+  of: () => () => null,
+};
 const ctx = vm.createContext(sandbox);
 try {
   vm.runInContext(src, ctx, { filename: "app.js" });

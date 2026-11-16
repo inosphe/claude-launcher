@@ -765,6 +765,8 @@ BROWSER_CHECKS = [
         "desktoptabs_browser.cjs",
         "desktoptabs_leave_browser.cjs",
         "toolbar_browser.cjs",
+        "sessionheader_browser.cjs",
+        "headerbindings_browser.cjs",
         "toolbaroverflow_browser.cjs",
         "toolbarrefit_browser.cjs",
         "observer_browser.cjs",

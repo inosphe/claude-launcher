@@ -508,6 +508,18 @@
     </section>
     <!-- The terminal is never rebuilt by navigation: it holds a live PTY
          socket and 5000 lines of scrollback, so pages are laid over it. -->
+    <!-- The session header. Its markup lives in a <template> because a canvas
+         tile mounts a second copy of the same bar (contract
+         `claunch-canvas-view-mode-e6w1s` 4절 단계 A, session-header.js): an id may
+         appear once per document, so only the session screen's copy keeps these
+         ids and a tile's copy carries `data-sh` names instead. Nothing inside a
+         template is in the document, so these ids are the template's until a
+         mount clones them out. -->
+    <!-- Where the session screen's own header is mounted. Its markup is
+         the <template> below, and this is the copy that keeps the `term-*`
+         ids the page's listeners look their controls up by. -->
+    <div id="term-header-host"></div>
+    <template id="term-header-template">
     <div id="term-header" class="hidden">
       <!-- A click (or Enter/Space) copies the session name: copyTermTitle(). -->
       <span id="term-title" role="button" tabindex="0"></span>
@@ -830,6 +842,8 @@
       <button id="term-details" class="term-btn" type="button" aria-pressed="false"
               title="this session's metadata and workflow">ⓘ details</button>
     </div>
+    </template>
+
     <!-- Deliveries the daemon has accepted for this session but not yet
          typed into it — most often held by the reader's own focus (their
          keystrokes keep the keyboard busy). Rendered by renderTermQueued();
