@@ -1356,28 +1356,83 @@ def test_settle_waits_for_plan_closure_without_a_deadline_when_required(tmp_path
     assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
 
 
-def test_settle_asks_pause_skip_reject_after_a_minute_when_closure_is_not_required(
+def test_settle_asks_pause_skip_reject_at_once_when_closure_is_not_required(
         tmp_path, monkeypatch):
-    """라운드 막바지 plan 게이트(claunch-umf88.1): 60초를 기다린 뒤, 미결이 그대로면
-    자동 진행 대신 사용자에게 pause / skip / reject를 묻는다."""
+    """라운드 막바지 plan 게이트(claunch-umf88.1, claunch-kjh99.2): 60초를 먼저
+    기다리지 않는다. 정산에 들어서는 순간 pause / skip / reject 질문과 계획 패널
+    probe가 같은 5분 창 안에서 함께 선다."""
     from claude_launcher.cflow2 import runtime
 
     st, kw = _procedure_run(tmp_path, monkeypatch, [{"call": "settle"}], {})
     [w] = st["waits"]
-    assert w["node"].endswith("closure-wait-timed") and w["seconds"] == 60
-    st = runtime.wait_tick(30.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
-    assert [x["node"] for x in st["waits"]] == [w["node"]]
-    assert not st.get("asks")
-    # 60초가 지나면 기다리지 않고 묻는다 — 정산은 아직 열리지 않았다.
-    st = runtime.wait_tick(70.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
-    assert not any("closure" in x["node"] for x in st.get("waits") or [])
-    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert w["node"].endswith("closure-wait-timed") and w["seconds"] == 300
+    assert w["probe"] == ["claunch", "gate", "plan-waiting", "--notify"]
+    # 질문은 대기가 끝나기를 기다리지 않고 이미 서 있다 — 정산은 아직 열리지 않았다.
     [frame] = st["tasks"]
     assert frame["label"] == "closure-choice/ask-frame"
+    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
     st = runtime.report(frame["instance"], "ok", {"brief": GATE_BRIEF}, **kw)
     [ask] = st["asks"]
     assert ask["label"] == "closure-choice/ask-pose"
     assert [o["name"] for o in ask["options"]] == ["pause", "skip", "reject", "reframe"]
+    # 미결이 남아 있는 동안 probe는 질문을 닫지 않는다
+    st = runtime.wait_tick(30.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
+    assert [x["node"] for x in st["waits"]] == [w["node"]]
+    assert [a["label"] for a in st["asks"]] == ["closure-choice/ask-pose"]
+
+
+def test_the_plan_gate_passes_without_a_question_when_nothing_is_owed(tmp_path, monkeypatch):
+    """미결이 없으면(probe exit 0) probe 갈래가 경주를 끝내 질문 작업을 취소하고
+    정산으로 간다 — 미결 0인 회차에 질문이 게시되지 않는다(claunch-umf88.2)."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _procedure_run(tmp_path, monkeypatch, [{"call": "settle"}], {})
+    assert [t["label"] for t in st["tasks"]] == ["closure-choice/ask-frame"]
+    st = runtime.wait_tick(1.0, lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
+    assert not any("closure" in x["node"] for x in st.get("waits") or [])
+    assert not any("closure" in t["label"] for t in st.get("tasks") or [])
+    assert not st.get("asks")
+    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+
+
+def test_resolving_the_plan_closes_the_open_question(tmp_path, monkeypatch):
+    """질문이 게시된 뒤 계획 패널에서 미결을 해소하면 질문이 닫히고 정산으로 간다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _gate_open(tmp_path, monkeypatch)
+    assert [a["label"] for a in st["asks"]] == ["closure-choice/ask-pose"]
+    st = runtime.wait_tick(90.0, lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
+    assert not st.get("asks")
+    assert not any("closure" in x["node"] for x in st.get("waits") or [])
+    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+
+
+def test_the_plan_gate_goes_on_to_settle_after_five_unanswered_minutes(tmp_path, monkeypatch):
+    """창은 하나다: 300초 동안 답도 해소도 없으면 skip과 같이 정산으로 간다. 그
+    전(299초)에는 질문이 그대로 열려 있다 — 60초 + 300초였던 상한이 300초다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _gate_open(tmp_path, monkeypatch)
+    st = runtime.wait_tick(299.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
+    assert [a["label"] for a in st["asks"]] == ["closure-choice/ask-pose"]
+    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    st = runtime.wait_tick(301.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
+    assert not st.get("asks")
+    assert not any("closure" in x["node"] for x in st.get("waits") or [])
+    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+
+
+def test_an_undecidable_probe_leaves_the_question_open(tmp_path, monkeypatch):
+    """판정 불가(exit 2)가 세 번 쌓여도 「미결 없음」으로 읽지 않는다 — 질문은
+    열린 채로 남고 정산은 열리지 않는다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _gate_open(tmp_path, monkeypatch)
+    for now in (30.0, 60.0, 90.0, 120.0):
+        st = runtime.wait_tick(now, lambda cmd, cwd: (2, "?"), cwd=kw["cwd"], scope=kw["scope"])
+    assert [a["label"] for a in st["asks"]] == ["closure-choice/ask-pose"]
+    assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
+    assert not any(x["node"].endswith("closure-wait-timed") for x in st.get("waits") or [])
 
 
 def _ask_answer(st, kw, decision, reason=None):
@@ -1410,7 +1465,6 @@ def _gate_open(tmp_path, monkeypatch):
     from claude_launcher.cflow2 import runtime
 
     st, kw = _procedure_run(tmp_path, monkeypatch, [{"call": "settle"}], {})
-    st = runtime.wait_tick(70.0, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
     [frame] = st["tasks"]
     st = runtime.report(frame["instance"], "ok", {"brief": GATE_BRIEF}, **kw)
     return st, kw

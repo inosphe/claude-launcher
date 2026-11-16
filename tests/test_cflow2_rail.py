@@ -158,8 +158,8 @@ body:
       wait:
         probe: [claunch, gate, plan-waiting, --notify]
         poll: 30
-        seconds: 60
-        describe: 계획 패널의 미결이 해소되기를 60초 기다린다
+        seconds: 300
+        describe: 계획 패널의 미결이 해소되기를 5분 기다린다
       on:
         timeout: []
         undecidable: []
