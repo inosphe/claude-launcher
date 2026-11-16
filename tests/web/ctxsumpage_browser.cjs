@@ -26,7 +26,7 @@
         open; a session with no summary is its task and issue title; a
         deferred and a failed summary say so; how recent a session is shows in
         the name's weight, and the orange left edge only on what waits; the
-        never-touched live sessions (`fresh`) are one 「새 세션 N개」 line;
+        never-touched live sessions (`fresh`) are one 「닿은 적 없는 세션 N개: …」 line;
         the buttons are on the selected card only;
      8. o opens the item panel: POST touch kind=panel, the segment list, the
         latest segment's summary and its event quotes, and the stack the
@@ -112,7 +112,9 @@ const OLDER = () => [1, 2, 3, 4, 5].map((i) => session(`r${i}`, { status: "idle"
   ...(i === 1 ? { task: "상위 이슈", issue: "x-1", issue_title: "상위 이슈" } : { summary: sum(`r${i} 목표`, "멈춤") }) }));
 /* In the latest-first list only: a session last touched three days ago, one
    the budget deferred and one whose last summary attempt failed. */
-const AGED = () => session("aged", { status: "idle", touched_at: NOW - 3 * 86400 - 60, touch_kind: "visit", summary: sum("사흘 전 작업", "멈춤") });
+const AGED = () => session("aged", { status: "idle", touched_at: NOW - 3 * 86400 - 60, touch_kind: "visit", summary: sum("사흘 전 작업", "멈춤"),
+  // a title far wider than a card: the head stays one line (REVIEW NOTE 4)
+  issue: "x-3", issue_title: "카드 폭보다 훨씬 긴 이슈 제목이 머리 줄을 두 줄로 밀어내지 않고 한 줄 안에서 잘리는지 보는 문장입니다 ".repeat(2) });
 const LATE = () => session("late", { status: "idle", touched_at: NOW - 86400 * 4, task: "예산을 기다리는 세션",
   summary_state: { state: "deferred", error: "budget_exceeded", at: NOW - 60 } });
 const BROKE = () => session("broke", { status: "idle", touched_at: NOW - 86400 * 5, task: "요약이 실패한 세션",
@@ -403,7 +405,11 @@ const frameState = (page) => page.evaluate(() => {
     assert.equal((await recentIds()).length, 6);
     assert.equal(await text(page, '.entry[data-recent="r1"] .issue'), "x-1", "an issue title the task already says is left out of the head (A1)");
     // never-touched live sessions are one line under the list, unfolded newest first
-    assert.equal(await text(page, '#fresh [data-more="fresh"]'), "▸ 새 세션 2개");
+    assert.equal(await text(page, '#fresh [data-more="fresh"]'), "▸ 닿은 적 없는 세션 2개");
+    assert.equal(await text(page, "#fresh .fresh-names"), ": newb, pend", "the folded line names them (REVIEW NOTE 4)");
+    // a card's head is one line: a long issue title is cut, not wrapped (REVIEW NOTE 4)
+    const heads = await page.$$eval("#recent-list .ehead", (els) => els.map((e) => [e.getBoundingClientRect().height, e.scrollWidth > e.clientWidth + 1]));
+    assert.ok(heads.every(([h]) => h < 26), `every card head is one line high (a second line would be over 30px): ${JSON.stringify(heads)}`);
     assert.equal(await page.$(".fresh-item"), null);
     await page.click('[data-more="fresh"]');
     assert.deepEqual(await page.$$eval(".fresh-item", (els) => els.map((e) => e.dataset.fresh)), ["newb", "pend"]);

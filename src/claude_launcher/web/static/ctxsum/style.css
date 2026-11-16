@@ -138,12 +138,18 @@ ul.progress { color: var(--muted); }
 .more-cards { padding: 0 8px; }
 #fresh { margin-top: 4px; }
 #fresh:empty { display: none; }
+.fresh-line { display: flex; align-items: baseline; min-width: 0; }
+.fresh-toggle { flex-shrink: 0; }
+.fresh-names { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; margin-left: 2px; }
 .fresh-list { margin-top: 4px; columns: 2 420px; column-gap: 16px; }
 .fresh-item { padding: 1px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; break-inside: avoid; }
 .fresh-item .touched { margin-left: 6px; }
 .stop { margin: 3px 0; padding: 3px 8px; background: var(--surface-2); border-radius: 4px; }
 .stop .lead { color: var(--faint); font-size: 11px; margin-right: 4px; }
-.ehead { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+/* One line: the issue's title is cut to fit, so every card's head is one line high (REVIEW NOTE 4). */
+.ehead { display: flex; gap: 6px; align-items: baseline; flex-wrap: nowrap; min-width: 0; }
+.ehead > * { flex-shrink: 0; }
+.ehead .issue { flex-shrink: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ehead .touched { margin-left: 0; }
 .left { color: var(--faint); font-size: 12px; }
 .link { border: 0; background: none; padding: 0; color: var(--sel); cursor: pointer; font-weight: 600; text-align: left; }

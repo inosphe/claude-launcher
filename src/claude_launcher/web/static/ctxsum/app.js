@@ -518,7 +518,9 @@ function renderNow() {
     : `<div class="note">${(st.tree && st.tree.recent || []).length ? "최근 닿은 세션은 위의 focus와 stack에 모두 있습니다." : "닿은 기록이 있는 세션이 없습니다."}</div>`;
   // live sessions nothing is on file for yet: one line, unfolded in the API's order (newest first)
   const fresh = ((st.tree && st.tree.fresh) || []).filter((n) => !shown.has(n.session));
-  $("#fresh").innerHTML = fresh.length ? `<button class="mini fresh-toggle" data-more="fresh" aria-expanded="${st.freshOpen}" title="닿은 기록(입력·방문·패널·세션 창)이 아직 없는 살아 있는 세션입니다">${st.freshOpen ? "▾" : "▸"} 새 세션 ${fresh.length}개</button> <span class="count">닿은 기록 없음 · 최근 생성순</span>`
+  // named on the folded line itself: a spawned worker can go hours with no touch, and is still live (REVIEW NOTE 4)
+  const names = fresh.map((n) => n.session).join(", ");
+  $("#fresh").innerHTML = fresh.length ? `<div class="fresh-line"><button class="mini fresh-toggle" data-more="fresh" aria-expanded="${st.freshOpen}" title="닿은 기록(입력·방문·패널·세션 창)이 아직 없는 살아 있는 세션입니다. 최근 생성순">${st.freshOpen ? "▾" : "▸"} 닿은 적 없는 세션 ${fresh.length}개</button><span class="fresh-names" title="${esc(names)}">: ${esc(names)}</span></div>`
     + (st.freshOpen ? `<div class="fresh-list">${fresh.map((n) => `<div class="fresh-item" data-fresh="${esc(n.session)}"><button class="link name" data-select="s:${esc(n.session)}" title="아래 트리에서 이 세션을 선택합니다">${esc(n.session)}</button> <span class="egoal">${esc(trunc(n.task || n.issue_title || n.title || "", 120))}</span> <span class="touched" title="생성 시각 ${esc(fmtTime(n.created_at))}">생성 ${esc(fmtAgo(n.created_at))}</span></div>`).join("")}</div>` : "")
     : "";
 }
