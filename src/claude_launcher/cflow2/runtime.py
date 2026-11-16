@@ -1043,8 +1043,10 @@ def _loop_iterate(r: Run, iid: str) -> None:
         return
     frame["iter"] += 1
     frame["phase"] = "body"
-    if node.get("rounds") is True and frame["iter"] >= 2:
-        _round_reset_inputs(r, int(frame["iter"]) - int(frame.get("base") or 0))
+    if node.get("rounds") is True:
+        rnd = _round_begin(r, frame)
+        if frame["iter"] >= 2:
+            _round_reset_inputs(r, rnd)
     env: Dict[str, Any] = {}
     if node.get("mode") == ir.LOOP_FOREACH:
         env = _item_env(node, frame["items"][frame["iter"] - 1])
@@ -1053,6 +1055,30 @@ def _loop_iterate(r: Run, iid: str) -> None:
         env["vars"]["attempt"] = frame["iter"]
         env["prev"] = frame.get("last")
     _enter_child(r, iid, node.get("child"), "body", env)
+
+
+#: ``state`` key: how many rounds the run has started, across every instance
+#: of its ``rounds: true`` loop (claunch-t9m6j.1). It only grows.
+ROUND_SEQ = "round_seq"
+
+
+def _round_begin(r: Run, frame: Dict[str, Any]) -> int:
+    """Count the round a ``rounds: true`` loop starts and return its number.
+
+    The number belongs to the run, not to the loop instance: a forced move
+    back into the loop after it ended (``_seat``) makes a new instance whose
+    ``iter`` starts at 1 again, and ``extend_loop(reset=True)`` moves ``base``
+    up, so ``iter - base`` goes back to 1 in both. A record keyed by (run,
+    round) -- the plan store seals a round and does not open it again -- then
+    names a round the run already used (claunch-t9m6j: gate plan-waiting read
+    run round 1 against plan round 3). A run started before this counter
+    existed has none; the first round it starts afterwards takes over its
+    loop count, so the number does not drop there either.
+    """
+    seen = int(frame.get("iter") or 0) - int(frame.get("base") or 0)
+    rnd = max(int(r.state.get(ROUND_SEQ) or 0) + 1, seen)
+    r.state[ROUND_SEQ] = rnd
+    return rnd
 
 
 #: ``by`` of the ``input_set`` a round's start writes (docs/cflow-v2.md 2.6).
@@ -5326,6 +5352,10 @@ def _seat(r: Run, iid: str, node: ir.Node, slot: Dict[str, Any],
     elif t == ir.T_LOOP:
         if not frame.get("iter"):
             frame.update({"iter": 1, "base": 0, "values": [], "extra": 0, "last": None})
+            if node.get("rounds") is True:
+                # a new instance of the round loop is a new round of the run,
+                # not round 1 again (claunch-t9m6j.1)
+                _round_begin(r, frame)
         frame["phase"] = "body"
         frame.pop("resume_at", None)
         if node.get("mode") == ir.LOOP_RETRY:
@@ -6946,9 +6976,17 @@ def current_round(state: Dict[str, Any], chart: ir.Chart) -> Optional[int]:
     perf-monitor-v2) runs its rounds as iterations of a loop inside the same
     run -- ``state["round"]`` stays 1 there -- so its round is the iteration of
     the loop its definition marked ``rounds: true`` (docs 2.3, ``loop``).
-    ``None`` when neither applies: a run outside a recurring round and outside
-    a round loop has no round to show, and the caller falls back to
+    ``None`` when neither applies: a run that has not started a round, or one
+    that is finished, has no round to show, and the caller falls back to
     ``state["round"]``.
+
+    The iteration alone is not the round: it restarts at 1 in a new instance
+    of the loop (a forced move back into it) and after a count reset, and the
+    instance is gone while the run settles. So the run keeps its own count
+    (``state["round_seq"]``, :func:`_round_begin`) and this reads that -- it
+    only grows, and it outlives the loop instance for as long as the run is
+    live. A run started before the count existed has none and is read off the
+    iteration as before (claunch-t9m6j.1).
 
     The declaration is what makes this readable. Before it (claunch-oxmso) the
     rule was "the outermost live while/until loop", which named the iteration
@@ -6959,6 +6997,9 @@ def current_round(state: Dict[str, Any], chart: ir.Chart) -> Optional[int]:
     if (chart.meta or {}).get("recur"):
         value = state.get("round")
         return value if isinstance(value, int) and not isinstance(value, bool) else None
+    seq = state.get(ROUND_SEQ)
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq <= 0:
+        seq = None
     inst = state.get("inst") or {}
     best: Optional[Tuple[int, int]] = None      # (depth, iteration)
     for iid, rec in inst.items():
@@ -6983,7 +7024,16 @@ def current_round(state: Dict[str, Any], chart: ir.Chart) -> Optional[int]:
         depth = _instance_depth(inst, iid)
         if best is None or depth < best[0] or (depth == best[0] and iteration > best[1]):
             best = (depth, iteration)
-    return None if best is None else best[1]
+    if best is not None:
+        # The run's own count wins: it does not drop when the loop instance
+        # is new (a forced move) or its count was reset (claunch-t9m6j.1).
+        return best[1] if seq is None else max(best[1], seq)
+    if seq is not None and state.get("status") in LIVE_STATUSES:
+        # The loop has ended and the run goes on (improv-worker-v2's settle is
+        # the loop's ``finally``): it is still in the last round it started,
+        # not in round 1 (claunch-cflow2-round-settle-finally-xoixk).
+        return seq
+    return None
 
 
 def round_of(state: Dict[str, Any], chart: ir.Chart) -> Optional[int]:

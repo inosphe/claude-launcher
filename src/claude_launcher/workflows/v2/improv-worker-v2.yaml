@@ -596,6 +596,10 @@ data:
   # decision이 approve-always면 이 런의 이후 일감·회차에서 게이트가 서지
   # 않는다 — 런이 끝날 때까지 유지되고, 되돌리는 답은 없다.
   coding_approval: {decision: null}
+  # plan-waiting 게이트를 재는 대기(plan-wait, closure-wait, closure-pause-wait)의
+  # 마지막 결과다(`bind: plan_gate`). 판정 불가로 끝나면 {exit, output,
+  # undecided}이고 plan-wait-unclear의 질문 본문이 읽는다(claunch-t9m6j.1).
+  plan_gate: {exit: null, output: null, undecided: null}
   # 착지 대상 없음에 대한 사람의 마지막 결정(claunch-1aj1a.1): ask-user의 답
   # {decision, reason, tip, repo, owner, issue, relation}. land의 no-target
   # 갈래가 묻기 전에 읽는다. 다시 묻는 조건은 기록이 없는 것, 또는 사람이
@@ -2246,6 +2250,9 @@ nodes:
     # 정하므로, 여기 닿은 것(데몬의 plan 기록을 읽지 못함, 빌드 결함)은
     # 계속 기다릴지 진행할지를 사람이 고른다. keep-waiting은 계획부터 다시
     # 도는 루프다.
+    # 이 질문을 세우는 대기 셋(plan-wait, closure-wait, closure-pause-wait)은
+    # 결과를 `bind: plan_gate`로 묶는다 — 질문 본문이 그 종료 코드와 출력을
+    # 싣는다(claunch-t9m6j.1). 넷째 대기를 더하면 같은 bind를 붙인다.
     ask:
       prompt: |
         `claunch gate plan-waiting`이 세 번 연속 판정 불가로 끝났다. 데몬의
@@ -2253,7 +2260,19 @@ nodes:
         값을 「결정 없음」으로 읽지 말라고 정하고 있어, 여기서 사람이 정한다.
         계속 기다리려면 plan 패널에 계획을 쓰거나 데몬이 돌아온 뒤 「계속
         기다린다」를 고른다.
+
+        게이트의 마지막 판정(종료 코드 ${data.plan_gate.exit}, 연속 판정 불가
+        ${data.plan_gate.undecided}회)의 출력 원문:
+
+        ${data.plan_gate.output}
+
+        출력이 `round not open: ... is round <런>/<a>, not <런>/<b>`이면 계획의
+        회차(a)와 런의 회차(b)가 다른 것이다. 그때는 「계속 기다린다」로
+        해소되지 않는다 — 계획을 런의 회차로 다시 열 수 있는지 세션에 확인한다.
       otherwise: human
+      # 답이 없으면 세션이 기한 없이 정지하는 질문이다. 다른 승인 게이트와
+      # 같이 대시보드 알림 채널에 뜬다(claunch-t9m6j.1, claunch-x76l8.1).
+      urgent: true
       options:
         keep-waiting: {outcome: ok, description: 계획 패널을 정리한 뒤 다시 기다린다 (계획부터 다시)}
         proceed: {outcome: skipped, description: plan 상태를 읽지 못한 채로 work를 진행한다}
@@ -6218,6 +6237,7 @@ procedures:
                     # 돈다, 사람을 세우지 않는다), 그 밖(2·빌드 결함·데몬 무응답)은
                     # 규칙 1대로 사람이 정한다.
                     - id: plan-wait
+                      bind: plan_gate
                       wait:
                         probe: [claunch, gate, plan-waiting, --scope, start, --notify]
                         poll: 30
@@ -8832,6 +8852,7 @@ procedures:
                 max: 20
                 do:
                   - id: closure-wait
+                    bind: plan_gate
                     wait:
                       probe: [claunch, gate, plan-waiting, --notify]
                       poll: 30
@@ -8939,6 +8960,7 @@ procedures:
                         max: 20
                         do:
                           - id: closure-pause-wait
+                            bind: plan_gate
                             wait:
                               probe: [claunch, gate, plan-waiting, --notify]
                               poll: 30
