@@ -1767,7 +1767,10 @@ def run(args: List[str], cwd: Optional[str] = None) -> int:
 
 def _cmd(args: argparse.Namespace) -> int:
     try:
-        return run(list(args.args))
+        board_cwd = getattr(args, "board_cwd", None)
+        if board_cwd and not Path(board_cwd).is_dir():
+            raise BeadsError(f"board directory does not exist: {board_cwd}")
+        return run(list(args.args), cwd=board_cwd)
     except BeadsError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -1784,12 +1787,18 @@ def register(sub) -> None:
             "main checkout. A directory in no registered workspace uses the "
             "checkout's own board if it has one, and the 'claunch-default' "
             "board otherwise. Writes are stamped --actor $CLAUNCH_SESSION. "
-            "Every argument after 'beads' goes to br as-is; 'br --help' "
+            "An optional leading --board-cwd PATH selects the directory "
+            "whose board is used; the remaining arguments go to br as-is. "
+            "'br --help' "
             "lists them. The one exception is 'init --workspace <name>', "
             "which sets that board up in full: br init, the policy.yaml "
             "declaring the statuses claunch uses, and .gitignore lines for "
             "br 0.7's files."
         ),
+    )
+    p.add_argument(
+        "--board-cwd", default=None, metavar="PATH",
+        help="resolve the issue board from PATH instead of the current directory",
     )
     p.add_argument(
         "args", nargs=argparse.REMAINDER,
