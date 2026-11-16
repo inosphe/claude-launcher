@@ -201,6 +201,11 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
       ['workspace', 'alpha (inherited from w1)'], ['worktree', 'kid-wt'],
       ['role', 'worker'], ['workflow', 'improv-worker-v2']]);
     assert.match(childText, /auto-approves in 4:[0-3]\d — created as asked/);
+    const restrictedClock = await page.evaluate(() => spawnGateClock({
+      kind: 'spawn', scope: 'child', permission_reason: 'approval required',
+      deadline: new Date(Date.now() + 300000).toISOString()
+    }));
+    assert.match(restrictedClock, /user approval required — cancelled in .* if unanswered/);
     assert.deepEqual(await buttons(childCard), ['Approve', 'Manual', 'Reject', '+5 min']);
     assert.equal(await page.evaluate(() => gatePending.spawn.length), 4, 'the bell counts all four');
     // A request taken over by hand stays on the card with its clock paused
