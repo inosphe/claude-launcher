@@ -517,7 +517,7 @@ function focusOnEntry() {
   if (i < 0) {
     // nothing waits inside the range: the 「표시 기간 이전부터 대기」 block is
     // the one stop left, and it is what the eye should land on (th-e526d4)
-    if (open.some((d) => !d.ignored)) { st.selBacklog = true; st.selected = null; st.selectedLane = null; renderPanel(); render(); saveCursor(); return; }
+    if (open.some((d) => !d.ignored)) { st.walkAnchorLane = null; st.selBacklog = true; st.selected = null; st.selectedLane = null; renderPanel(); render(); saveCursor(); return; }
     st.cursorIdx = Math.max(0, open.length - 1);
     selectCursor();
     return;
@@ -1396,7 +1396,7 @@ function wireEmpty() {
   const f = $("#empty-focus");
   if (f) f.onclick = () => { st.focus = false; $("#focus").checked = false; $("#active").disabled = true; load(false, "filter").then(() => focusTimeline()); };
   const b = $("#empty-backlog");
-  if (b) b.onclick = () => { st.selBacklog = true; st.selected = null; st.selectedLane = null; renderPanel(); render(); saveCursor(); revealSelected(); focusTimeline(); };
+  if (b) b.onclick = () => { st.walkAnchorLane = null; st.selBacklog = true; st.selected = null; st.selectedLane = null; renderPanel(); render(); saveCursor(); revealSelected(); focusTimeline(); };
   const h = $("#empty-hours");
   if (h) h.onclick = () => { const el = $("#hours"); const bigger = { 6: "24", 24: "72", 72: "168", 168: "168" }[String(st.hours)] || "24"; el.value = bigger; st.hours = Number(bigger); load(true, "filter").then(() => focusTimeline()); };
 }
@@ -1797,13 +1797,17 @@ function eventAt(target) {
   return g;
 }
 
-svg.addEventListener("click", (e) => {
-  if (st.drag && st.drag.moved) return;
-  const g = eventAt(e.target);
-  if (!g) return;
-  if (g.dataset.bundle) { st.expanded.add(g.dataset.bundle); render(); return; }
-  if (g.dataset.backlog) { selectStop({ k: "backlog" }); focusTimeline(true); return; }
-  if (g.dataset.folded) { st.showFolded = true; $("#cap").value = "all"; computeLayout(); renderStatus(); render(); return; }
+/* A click on the canvas picks a decision, an event, a landing, a span or a
+   whole lane by writing the selection straight into the state. That is a
+   selection made outside the arrows, so it drops the walk's pinned anchor
+   (`st.walkAnchorLane`) exactly as a goto or a restored cursor does: the next
+   arrow measures from what was clicked. It is lifted out of the handler and
+   measured by tests/timeline_walk.test.mjs, because a click is the most
+   common way into this page and the browser harness picks that way. */
+function pickOnCanvas(g) {
+  st.walkAnchorLane = null;
+  st.selBacklog = false;
+  st.hidden = false;
   if (g.dataset.dec) {
     st.selected = g.dataset.dec;
     const d = st.layout.decisions.find((x) => x.key === st.selected);
@@ -1827,8 +1831,16 @@ svg.addEventListener("click", (e) => {
   } else if (g.dataset.lane) {
     st.selected = null; st.selectedLane = g.dataset.lane;
   }
-  st.selBacklog = false;
-  st.hidden = false;
+}
+
+svg.addEventListener("click", (e) => {
+  if (st.drag && st.drag.moved) return;
+  const g = eventAt(e.target);
+  if (!g) return;
+  if (g.dataset.bundle) { st.expanded.add(g.dataset.bundle); render(); return; }
+  if (g.dataset.backlog) { selectStop({ k: "backlog" }); focusTimeline(true); return; }
+  if (g.dataset.folded) { st.showFolded = true; $("#cap").value = "all"; computeLayout(); renderStatus(); render(); return; }
+  pickOnCanvas(g);
   renderPanel(); render();
   saveCursor();
   focusTimeline(true);  // a click on the canvas leaves focus on the page itself

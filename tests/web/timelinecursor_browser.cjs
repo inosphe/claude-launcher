@@ -410,6 +410,24 @@ const state = (page) => page.evaluate(() => ({
     assert.deepEqual([...visited].sort(), walkKeys.slice().sort(),
       "every stop of the walk is reached, not just the ones near the anchor");
 
+    // a click is a selection made outside the arrows, so it drops the pin the
+    // walk above left behind: the next arrow measures from what was clicked
+    // (reviewer, 2026-11-16). Clicked here on a decision glyph, the way a
+    // reader gets in, which is the path `selectStop` does not go through.
+    await click(page, '.hit[data-dec="qa:q1"]');
+    await page.waitForTimeout(300);
+    assert.equal(await page.evaluate(() => st.walkAnchorLane), null,
+      "a canvas click drops the walk's pinned anchor");
+    assert.equal((await state(page)).selected, "qa:q1", "the click selects what was clicked");
+    const afterClick = await page.evaluate(
+      () => walkStops(true).filter((x) => x.k === "dec").map((x) => x.d.key));
+    if (afterClick.length > 1) {
+      await page.keyboard.press("Shift+ArrowRight");
+      await page.waitForTimeout(400);
+      assert.equal((await state(page)).selected, afterClick[1],
+        "→ after a click walks the order measured from the click");
+    }
+
     // 7. a filter change re-places the selection in the new view
     await click(page, '.hit[data-dec="qa:q1"]');
     await page.waitForTimeout(600);

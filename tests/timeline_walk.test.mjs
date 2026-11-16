@@ -3,9 +3,10 @@
    app.js is a classic script that touches the DOM at load, so it cannot be
    imported here: the functions that decide where the walk stops are lifted out
    of its source and run against a fake page state, so the body that runs in
-   the browser is the one measured. `selectStop` is not lifted -- the walk's
-   decision of *which* stop comes next is what this file pins, and the real one
-   only paints it.
+   the browser is the one measured. `selectStop` and the canvas click's own
+   write path (`pickOnCanvas`) are lifted with it -- both move `st.selected`,
+   and that is what a walk's next move is measured against, so a fake of either
+   one measures a page the browser does not run.
 
    Why this test exists: the browser harness that measures the same rules
    (tests/web/timelinecursor_browser.cjs) sits behind test_browser_harness,
@@ -79,6 +80,7 @@ const walk = new Function(`
   ${liftFunction("walkStops")}
   ${liftFunction("moveCursor")}
   ${liftFunction("selectStop")}
+  ${liftFunction("pickOnCanvas")}
   function renderPanel() {   // the real one paints; this one records the pick
     const d = st.layout.decisions.find((x) => x.key === st.selected);
     picked = st.selBacklog ? { k: "backlog" } : (d ? { k: "dec", d } : null);
@@ -92,7 +94,8 @@ const walk = new Function(`
     picked: () => picked,
     walkStops: (openOnly) => walkStops(openOnly),
     moveCursor: (delta, openOnly) => moveCursor(delta, openOnly),
-    select: (s) => selectStop(s),   // a pick made outside the arrows
+    select: (s) => selectStop(s),   // a pick made through selectStop
+    click: (g) => pickOnCanvas(g),  // the canvas click's own write path
     rules: () => WALK,
     distances: () => walkDistances(),
     anchor: () => walkAnchor(),
@@ -404,4 +407,26 @@ test("a pick made outside the arrows re-anchors the next walk", () => {
   assert.equal(p.anchor(), "session:g", "the next walk measures from the pick");
   p.moveCursor(1, false);
   assert.equal(p.picked().d.key, "p", "and its order is measured from there");
+});
+
+/* A canvas click does not go through `selectStop`: the handler writes the
+   selection straight into the state (reviewer, 2026-11-16). The pin has to be
+   dropped there too, or the walk keeps measuring from an item the reader has
+   clicked away from -- from the clicked sibling the next move did nothing at
+   all, because the stale anchor put it at the end of the walk. */
+test("a click on the canvas re-anchors the next walk", () => {
+  const p = tierPage(
+    [dOn("session:g", "g", 2), dOn("session:p", "p", 1), dOn("session:a", "a", 0.1)],
+    [[lane("session:g"), lane("session:p", "session:g"), lane("session:a", "session:p")]],
+    { selected: "a" });
+  p.moveCursor(1, false);                       // pins session:a, lands on p
+  assert.equal(p.picked().d.key, "p");
+  assert.equal(p.state().walkAnchorLane, "session:a");
+  p.click({ dataset: { dec: "g" } });           // the handler's own write path
+  assert.equal(p.state().selected, "g", "the click lands on what was clicked");
+  assert.equal(p.state().walkAnchorLane, null, "and it drops the walk's pin");
+  assert.equal(p.anchor(), "session:g", "the next walk measures from the click");
+  p.moveCursor(1, false);
+  assert.equal(p.picked().d.key, "p",
+    "→ from the clicked g goes on to p; from the stale anchor it held still");
 });
