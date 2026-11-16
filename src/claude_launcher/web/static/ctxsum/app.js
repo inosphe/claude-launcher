@@ -368,7 +368,7 @@ function fallbackHtml(node, noIssue) {
 }
 /* `lines`: "full" (goal, state, the last progress, what is open), "some"
    (no progress), "one" (the goal on one line). The tree picks by heat; the
-   focus, the stack and the latest-first list always draw "full". */
+   focus, the stack and the latest-first list draw "some". */
 function summaryHtml(node, lines, noIssue) {
   const s = node.summary, state = sumStateHtml(node);
   if (!s) return fallbackHtml(node, noIssue) + (state ? `<div>${state}</div>` : "");
@@ -471,7 +471,8 @@ function entryHead(node, name) {
 // the buttons are drawn on the selected card only (A7)
 const entryActs = (name, extra) => st.card !== name ? "" : `<div class="eacts"><button class="mini" data-panel="${esc(name)}" title="항목 패널을 엽니다 (o)">패널</button><button class="mini" data-win="${esc(name)}" title="세션 창을 엽니다 (Shift+O)">세션 창</button>${extra || ""}</div>`;
 function entryBody(node, fields) {
-  if (node) return summaryHtml(node, "full", true);
+  // goal, state and what is open (R4); the progress lines are the tree row's and the panel's
+  if (node) return summaryHtml(node, "some", true);
   if (!fields || !fields.goal) return "";
   return `<div class="goal">${esc(fields.goal)}</div>${fields.state ? `<div class="state">${esc(fields.state)}</div>` : ""}`
     + (list(fields.open).length ? `<ul class="open" title="미결">${list(fields.open).map((p) => `<li>${esc(p)}</li>`).join("")}</ul>` : "");
@@ -492,6 +493,8 @@ function renderNow() {
     ? `<div class="${entryCls(fnode, focus.session, `focus${fnode && waits(fnode) ? " waiting" : ""}`)}" data-focus="${esc(focus.session)}" data-card="${esc(focus.session)}"><div class="ehead">${entryHead(fnode, focus.session)}<span class="touched" title="닿은 시각 ${esc(fmtTime(focus.at))}">${fnode ? freqHtml(fnode) : ""}${esc(fmtAgo(focus.at))}</span></div>${entryBody(fnode)}${entryActs(focus.session)}</div>`
     : `<div class="note">아직 닿은 세션이 없습니다. 세션에 입력하거나 세션을 열면, 또는 아래 트리에서 세션을 선택하고 o(항목 패널)나 Shift+O(세션 창)를 누르면 여기에 표시됩니다.</div>`;
   $("#stack-count").textContent = entries.length ? `${entries.length}` : "";
+  // 「더 보기」 sits in the section's heading: a line of its own would push the tree down
+  $("#stack-more").innerHTML = moreHtml("stack", entries.length, STACK_SHOW, st.stackAll);
   const stackShown = st.stackAll ? entries : entries.slice(0, STACK_SHOW);
   $("#stack-list").innerHTML = entries.length ? `<div class="cards">${stackShown.map((e) => {
     const node = st.sessions.get(e.session);
@@ -503,14 +506,15 @@ function renderNow() {
       ${stop}${entryBody(node, e)}
       ${waiting ? `<div class="sub">대기 중인 질문</div><ul class="ewait">${waiting}</ul>` : ""}
       ${entryActs(e.session, `<button class="mini" data-remove="${esc(e.session)}" title="이 항목을 stack에서 뺍니다">제거</button>`)}</div>`;
-  }).join("")}</div>${moreHtml("stack", entries.length, STACK_SHOW, st.stackAll)}` : `<div class="note">돌아갈 자리가 없습니다. 보던 세션을 떠나 다른 세션에 닿으면 떠난 세션이 여기에 쌓입니다.</div>`;
+  }).join("")}</div>` : `<div class="note">돌아갈 자리가 없습니다. 보던 세션을 떠나 다른 세션에 닿으면 떠난 세션이 여기에 쌓입니다.</div>`;
   const shown = new Set([focus ? focus.session : "", ...entries.map((e) => e.session)]);
   // `recent` holds the sessions with a touch, input or visit on file (REVIEW NOTE 3)
   const recent = ((st.tree && st.tree.recent) || []).filter((n) => !shown.has(n.session));
   const recentShown = st.recentAll ? recent : recent.slice(0, RECENT_SHOW);
   $("#recent-count").textContent = recent.length ? `${recent.length}` : "";
+  $("#recent-more").innerHTML = moreHtml("recent", recent.length, RECENT_SHOW, st.recentAll);
   $("#recent-list").innerHTML = recent.length ? `<div class="cards">${recentShown.map((n) => `<div class="${entryCls(n, n.session, waits(n) ? "waiting" : "")}" data-recent="${esc(n.session)}" data-card="${esc(n.session)}" data-heat="${heat(n)}">
-      <div class="ehead">${entryHead(n, n.session)}${whenHtml(n)}</div>${entryBody(n)}${entryActs(n.session)}</div>`).join("")}</div>${moreHtml("recent", recent.length, RECENT_SHOW, st.recentAll)}`
+      <div class="ehead">${entryHead(n, n.session)}${whenHtml(n)}</div>${entryBody(n)}${entryActs(n.session)}</div>`).join("")}</div>`
     : `<div class="note">${(st.tree && st.tree.recent || []).length ? "최근 닿은 세션은 위의 focus와 stack에 모두 있습니다." : "닿은 기록이 있는 세션이 없습니다."}</div>`;
   // live sessions nothing is on file for yet: one line, unfolded in the API's order (newest first)
   const fresh = ((st.tree && st.tree.fresh) || []).filter((n) => !shown.has(n.session));

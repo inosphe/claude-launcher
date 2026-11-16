@@ -57,8 +57,8 @@ code { font-size: 12px; }
 
 #main { flex: 1; min-height: 0; display: flex; }
 #page { flex: 1; min-width: 0; overflow: auto; padding: 10px 14px 24px; }
-#page > section { max-width: 1180px; margin: 0 auto 18px; }
-#page h2 { flex-wrap: wrap; margin-top: 10px; }
+#page > section { max-width: 1180px; margin: 0 auto 12px; }
+#page h2 { flex-wrap: wrap; margin: 8px 0 4px; }
 #now h2:first-child, #recent h2, #tree-wrap h2 { margin-top: 0; }
 #tree { outline: none; }
 #legend { padding: 4px 12px; border-top: 1px solid var(--line); color: var(--faint); font-size: 12px; background: var(--surface); }
@@ -135,8 +135,8 @@ ul.progress { color: var(--muted); }
 .entry:not(.picked) ul.progress, .entry:not(.picked) .ewait li:nth-child(n+2), .entry:not(.picked) ul.open li:nth-child(n+2) { display: none; }
 .entry:not(.picked) ul.open li, .entry:not(.picked) .ewait li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .entry:not(.picked) .sub { margin-top: 2px; }
-.more-cards { margin-top: 4px; }
-#fresh { margin-top: 6px; }
+.more-cards { padding: 0 8px; }
+#fresh { margin-top: 4px; }
 #fresh:empty { display: none; }
 .fresh-list { margin-top: 4px; columns: 2 420px; column-gap: 16px; }
 .fresh-item { padding: 1px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; break-inside: avoid; }

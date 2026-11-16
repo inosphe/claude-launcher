@@ -284,7 +284,7 @@ const frameState = (page) => page.evaluate(() => {
     assert.deepEqual([...tops].sort((x, y) => x - y), tops, `focus, stack, latest-first list, tree: ${tops}`);
     assert.equal(await text(page, "#now h2"), "현재 focus 지금 보고 있는 세션");
     assert.ok((await text(page, "#now")).includes("stack 돌아갈 자리 · 최근에 떠난 순"));
-    assert.equal(await text(page, "#recent h2"), "최근 닿은 세션 최근순 10");
+    assert.equal(await text(page, "#recent h2"), "최근 닿은 세션 최근순 10 더 보기 (4개 더)", "「더 보기」 is in the heading");
 
     // 1. the tree: the API's nodes in the API's order
     // the session's own bundle is drawn as the session: s:lead is not a row of its own (A3)
