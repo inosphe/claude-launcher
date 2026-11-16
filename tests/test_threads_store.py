@@ -499,7 +499,7 @@ def test_t10_a_v5_database_is_rebuilt_to_v6_with_its_rows(tmp_path):
     S.ThreadStore(path)                                           # a second open is a no-op
     assert len(st.read("th-aaaaaa")["messages"]) == 3
     with sqlite3.connect(str(path)) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 7
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 8
     # v7 (claunch-vkkmp): the rows written before the column existed get an
     # id too, derived from their seq so the backfill cannot collide.
     ids = [m["id"] for m in st.read("th-aaaaaa")["messages"]]
@@ -831,6 +831,63 @@ def test_a_message_has_an_id_and_a_reply_names_one(st):
 
     assert st.by_mid(tid, first["id"])["seq"] == first["seq"]
     assert st.by_mid(other, first["id"]) is None
+
+
+def test_a_thread_records_the_message_it_was_started_from(st):
+    """claunch-vkkmp.1.1.1: ``open(quote=...)`` writes the source message onto
+    the thread -- not onto a bubble, so a thread opened with no first message
+    still says where it came from -- and a quote that names nothing is
+    refused before anything is written."""
+    tid = st.open("s1", "s1", "이어서", None, quote={"thread": "th-0", "id": "m-11110000",
+                                                    "who": "s2", "text": "여기서 시작합니다"})["thread"]["id"]
+    opened = st.get(tid)
+    assert opened["quote"]["id"] == "m-11110000" and opened["quote"]["thread"] == "th-0"
+    assert opened["quote"]["text"] == "여기서 시작합니다"
+    # no first message: the quote is the thread's, so it is still there
+    assert st.read(tid)["messages"] == []
+
+    # a thread opened without one says nothing
+    plain = st.open("s1", "s1", "그냥 쓰레드")["thread"]
+    assert plain["quote"] is None
+
+    # the malformed ones are refused, and neither thread is written
+    with pytest.raises(S.ThreadError):
+        st.open("s1", "s1", "이름 없음", None, quote={"id": "m-11110000"})
+    with pytest.raises(S.ThreadError):
+        st.open("s1", "s1", "출처 없음", None, quote={"thread": "th-0"})
+    with pytest.raises(S.ThreadError):
+        st.open("s1", "s1", "객체 아님", None, quote="th-0")
+    assert [t["title"] for t in st.list("s1")["threads"]].count("이름 없음") == 0
+
+
+def test_a_v7_database_gains_the_quote_column(tmp_path):
+    """claunch-vkkmp.1.1.1: a threads table written before the quote existed
+    is altered in place (a column, not a rebuild), and its rows come back
+    with ``quote`` None."""
+    import sqlite3
+
+    path = tmp_path / "threads.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript("""
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, session TEXT NOT NULL, title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open', opened_by TEXT NOT NULL,
+        last_seq INTEGER NOT NULL DEFAULT 0, agent_read INTEGER NOT NULL DEFAULT 0,
+        user_read INTEGER NOT NULL DEFAULT 0, user_read_at TEXT, qa TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO threads (id, session, title, opened_by, created_at, updated_at)
+        VALUES ('th-old', 's1', '예전 쓰레드', 'user', '2026-11-01T00:00:00+00:00',
+                '2026-11-01T00:00:00+00:00');
+    """)
+    db.execute("PRAGMA user_version = 7")
+    db.commit()
+    db.close()
+
+    store = S.ThreadStore(path)
+    old = store.get("th-old")
+    assert old["title"] == "예전 쓰레드" and old["quote"] is None
+    tid = store.open("s1", "s1", "새 쓰레드", "말", quote={"thread": "th-old", "id": "m-00000001"})["thread"]["id"]
+    assert store.get(tid)["quote"]["thread"] == "th-old"
 
 
 def test_a_forked_thread_copies_replies_onto_its_own_ids(st):

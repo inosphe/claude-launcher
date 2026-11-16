@@ -4,7 +4,10 @@
    the picked thread), newest (the thread list and only the newest thread),
    feed (the cards). And the composer under the thread shown in tree and
    newest (claunch-1qj0b): text and images posted the way the session's
-   threads pane posts them. */
+   threads pane posts them. And a thread started from a message
+   (claunch-vkkmp.1.1.1): the button beside 답장 hands the quote to the
+   session's pane and moves the address there, posting nothing, and the
+   thread draws the message it came from above its conversation. */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -758,6 +761,55 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     const chip = view.byClass('thh-ask-gate')[0];
     assert.ok(chip && chip.textContent.includes('kid'),
               "a child's gate names the waiting child on the history chip");
+  }
+
+  // ---- starting a new thread from a message (claunch-vkkmp.1.1.1) ----
+  {
+    // This page has no new-thread form of its own: the button beside 답장
+    // hands the quote to the session's threads pane and moves the address
+    // there, and it posts nothing -- the thread is written when the user
+    // presses 시작 on that form.
+    const qt = { id: 'th-q', session: 's1', title: '무게중심', status: 'open',
+                 updated_at: '2026-10-14T10:00:00+00:00', omitted: 0,
+                 quote: { thread: 'th-0', id: 'm-11110000', author: 'agent', who: 's2',
+                          at: '2026-10-14T09:00:00+00:00', text: '여기서 시작합니다' },
+                 messages: [{ seq: 1, thread: 'th-q', id: 'm-22220000', author: 'agent',
+                              body: '새 쓰레드의 첫 말', at: '2026-10-14T10:00:00+00:00' }] };
+    const qindex = { threads: [qt], sessions: [{ session: 's1', threads: 1 }],
+                     total: 1, page: 1, per_page: 20, pages: 1 };
+    const qcalls = [];
+    const posts = [];
+    ctx.api = async (url, opts = {}) => {
+      qcalls.push([opts.method || 'GET', url]);
+      if (opts.method === 'POST') posts.push([url, opts.body]);
+      const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?mark_read=1)?$/);
+      const data = url.startsWith('/api/threads/index') ? qindex
+        : m ? { thread: { ...qt }, messages: qt.messages.slice(), more: false }
+          : { error: 'unexpected ' + url };
+      return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
+    };
+    ctx.location = { hash: '' };
+    page.open('tree', 'th-q');
+    await settle();
+    const acts = view.byClass('th-reply-actions')[0];
+    assert.ok(acts, 'the shown thread offers its message actions');
+    const buttons = acts.children.map(c => c.textContent);
+    assert.deepStrictEqual(buttons, ['답장', '인용해서 새 쓰레드로 시작'],
+                           'the quote button stands beside 답장');
+    qcalls.length = 0;
+    acts.byClass('th-act-quote')[0].listeners.click();
+    await settle();
+    assert.strictEqual(posts.length, 0, 'the button posts nothing -- the thread waits for 시작');
+    assert.strictEqual(ctx.location.hash, '#/s/s1',
+                       'the address moves to the session whose pane holds the form');
+    assert.strictEqual(qcalls.length, 0, 'and the click asks the server nothing');
+    // The thread the daemon says came from a message draws it above the
+    // conversation, not on a bubble.
+    const from = view.byClass('th-quote-from')[0];
+    assert.ok(from, 'a thread started from a message draws where it came from');
+    assert.ok(from.textContent.includes('이 메시지에서 시작됨') && from.textContent.includes('m-11110000')
+              && from.textContent.includes('여기서 시작합니다'),
+              'the box names the id and what it said: ' + from.textContent);
   }
 
   // An unknown mode falls back to tree.

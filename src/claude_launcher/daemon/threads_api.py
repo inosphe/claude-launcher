@@ -4,7 +4,7 @@ user and a session, held in the session's threads pane.
   GET  /api/threads?session=<name>[&closed=0]    one session's threads
   GET  /api/threads/rail                         per session: open, agent_seq, replies
   GET  /api/threads/forkable?session=<name>      can a thread be started in a fork? {ok, why}
-  POST /api/threads                              open    {session | to, title?, text?, qa?, fork?, fork_owner?}
+  POST /api/threads                              open    {session | to, title?, text?, qa?, from?, fork?, fork_owner?}
   GET  /api/threads/{id}[?after=&limit=&reader=] the thread and its messages
   POST /api/threads/{id}/messages                post    {session?, text, ask_qa?}
   POST /api/threads/{id}/asks                    ask     {session, text, type?, choices? | gate, cwd?, scope?} (thread_ask)
@@ -72,6 +72,18 @@ Opened without ``qa``, a thread whose title (or first message) names
 exactly one of the session's question ids is linked to that question, and a
 user message naming other questions of the session lists them in its
 delivered block (claunch-236ei, talk_links.subject_in / mentioned).
+
+Started from a message (claunch-vkkmp.1.1.1). ``from: {thread, message}`` on
+open says the new thread was started from a message of another thread. The
+route checks that the named thread holds that message id and refuses one
+that does not, then stores a copy of what the message said -- its author
+(and the session, when the author is an agent or a guest), its time and its
+first line -- on the new thread. The copy is what the close and the
+all-threads page draw above the conversation, so the box reads the same on
+both screens and stays after the source thread is closed; it is the
+thread's field, so a thread opened with no first message still shows it.
+``from`` is not exclusive with ``qa`` or ``fork``: those say what the
+thread is about and who owns it, ``from`` says where it came from.
 
 Guests (claunch-p9wes). The user or the owner may invite another session
 into a thread as a guest; the guest is told with a block that names its
@@ -202,6 +214,40 @@ def _reply_lines(message: dict, who: str = "") -> list[str]:
     return [line + ")"]
 
 
+def quote_record(thread: dict, message: dict) -> dict:
+    """What a new thread keeps of the message it was started from
+    (claunch-vkkmp.1.1.1): the source it names, who wrote it, when, and the
+    first line as it read at that moment. The copy is what the two screens
+    draw, so the box survives the source thread being closed or renamed."""
+    lines = [ln.strip() for ln in (message.get("body") or "").splitlines() if ln.strip()]
+    who = (message.get("session") or "") if message.get("author") in ("agent", "guest") else ""
+    return {"thread": thread.get("id") or message.get("thread") or "",
+            "id": message.get("id") or "",
+            "author": message.get("author") or "",
+            "who": who,
+            "at": message.get("at") or "",
+            "text": lines[0][:240] if lines else ""}
+
+
+def _from_lines(thread: dict) -> list[str]:
+    """The line naming the message this thread was STARTED from
+    (claunch-vkkmp.1.1.1): the id a session can read with thread_read, the
+    thread it lives in, and what it said -- so the new thread's reader knows
+    what the user was quoting without being asked for it."""
+    q = (thread or {}).get("quote") or {}
+    if not q.get("id"):
+        return []
+    said = (q.get("text") or "").strip()
+    line = f"The user started this thread from message {q['id']}"
+    if q.get("thread"):
+        line += f" of thread {q['thread']}"
+    if q.get("who"):
+        line += f" ({q['who']})"
+    if said:
+        line += f': "{said}"'
+    return [line + ". thread_read that thread if the earlier conversation matters."]
+
+
 def _ask_text(value) -> str:
     """The ask's question: nonempty, capped like the operator's."""
     if not isinstance(value, str) or not value.strip():
@@ -295,7 +341,7 @@ def user_wrote_text(thread: dict, message: dict, *, opened: bool = False, reopen
     # may hold is not to be acted on (claunch-tpbqz).
     if note:
         lines.append(note)
-    lines += [_body_lines(message), *_reply_lines(message),
+    lines += [_body_lines(message), *_reply_lines(message), *_from_lines(thread),
               *_image_lines(message), *_file_lines(message), *_subject_line(thread),
               *_mention_lines(mentions or [])]
     if ask_qa:
@@ -991,7 +1037,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         blocked = list(report.get("blocked_by") or [])
         return "; ".join(blocked)
 
-    async def open_forked(request, target: str, body: dict, images, files, owner_side: str = FORK_OWNER_COPY):
+    async def open_forked(request, target: str, body: dict, images, files, owner_side: str = FORK_OWNER_COPY,
+                          quote=None):
         """Open a thread in fork mode (claunch-uaxp8). ``(res, error_response)``.
 
         ``owner_side`` is which of the two owns it (claunch-x0q1f): the copy,
@@ -1014,7 +1061,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         copy_owns = owner_side == FORK_OWNER_COPY
         owner, guest = (name, target) if copy_owns else (target, name)
         res, err = await call(threads.open, thread_store.USER, owner, body.get("title"), body.get("text"),
-                              images=images, files=files, guest=guest)
+                              images=images, files=files, guest=guest, quote=quote)
         if err:
             return None, err
         tid = res["thread"]["id"]
@@ -1053,6 +1100,32 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if body.get("fork_owner") not in (None, "") and not forking:
             return web.json_response(
                 {"error": "fork_owner says who owns a forked thread; it needs fork: true"}, status=400)
+        # A thread started FROM a message (claunch-vkkmp.1.1.1): `from` names
+        # the message, and the copy of what it said rides the thread so both
+        # screens draw the box without reading the source again. The id is
+        # checked against the thread that should hold it -- a quote that
+        # names no message there is refused, never stored as a dangling one.
+        source_quote = None
+        source = body.get("from")
+        if source not in (None, "", {}):
+            if not isinstance(source, dict):
+                return web.json_response(
+                    {"error": "from must be an object: {thread, message}"}, status=400)
+            stid = str(source.get("thread") or "").strip()
+            smid = str(source.get("message") or "").strip()
+            if not stid or not smid:
+                return web.json_response(
+                    {"error": "from needs both thread and message: the message the new thread is about"},
+                    status=400)
+            try:
+                src = await asyncio.to_thread(threads.get, stid)
+            except thread_store.ThreadError:
+                return web.json_response({"error": f"no thread {stid!r}"}, status=404)
+            origin = await asyncio.to_thread(threads.by_mid, stid, smid)
+            if origin is None:
+                return web.json_response(
+                    {"error": f"thread {stid} holds no message {smid!r}"}, status=400)
+            source_quote = quote_record(src, origin)
         qid = body.get("qa")
         if forking:
             # A fork hands the thread to a session that does not exist yet.
@@ -1089,10 +1162,10 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if err:
             return err
         if forking:
-            res, err = await open_forked(request, target, body, images, files, owner_side)
+            res, err = await open_forked(request, target, body, images, files, owner_side, quote=source_quote)
         else:
             res, err = await call(threads.open, actor, target, body.get("title"), body.get("text"), qa=qid,
-                                  images=images, files=files)
+                                  images=images, files=files, quote=source_quote)
         if err:
             await unkeep_attachments(images, files)
             return err

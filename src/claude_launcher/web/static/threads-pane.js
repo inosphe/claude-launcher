@@ -94,10 +94,18 @@ globalThis.ThreadsPane = (() => {
   let convo = null;          // {id, thread, messages}
   let composing = false;     // the new-thread form is open
   let composeQa = null;      // {id, title}: the question the new thread is about
+  // {thread, id, who, excerpt}: the message the new thread is started from
+  // (claunch-vkkmp.1.1.1). Picking 「인용해서 새 쓰레드로 시작」 sets it; the
+  // form shows it as a chip and 「시작」 sends it as `from`.
+  let quotedFrom = null;
   let renaming = "";         // the thread whose title is being edited
   let inviting = "";         // the thread whose guest box is open
   let notice = "";
   let wanted = null;         // {session, tid}: the thread to show at the next mount there
+  // {session, quote}: the new-thread form to open, about a message, at the
+  // next mount on that session (the archive page's quote button lands here
+  // after it moves the address to the session).
+  let wantedQuote = null;
   let focusCompose = false;  // a thread was just opened: its composer takes the focus
   let forkCap = null;        // {ok, why}: can a new thread be started in a fork? null = asking
   let forkOn = false;        // the new-thread form's fork checkbox (claunch-uaxp8)
@@ -877,6 +885,9 @@ globalThis.ThreadsPane = (() => {
       const body = {to: name, title};
       if (text) body.text = text;
       if (composeQa) body.qa = composeQa.id;
+      // The message this thread starts from: the daemon writes the copy of
+      // what it said onto the thread, and both screens draw the box from it.
+      if (quotedFrom) body.from = {thread: quotedFrom.thread, message: quotedFrom.id};
       if (forking) {
         body.fork = true;
         body.fork_owner = forkOwner;
@@ -888,6 +899,7 @@ globalThis.ThreadsPane = (() => {
       drafts.delete("\u0000title");
       composing = false;
       composeQa = null;
+      quotedFrom = null;
       forkOn = false;
       forkOwner = "copy";
       if (res.fork && res.fork.session && res.fork.owner !== "origin") {
@@ -1281,6 +1293,54 @@ globalThis.ThreadsPane = (() => {
     return b;
   }
 
+  /* The message thread `t` was started from, as the daemon wrote it onto the
+     thread (claunch-vkkmp.1.1.1). The same `.th-quote` box a reply draws, so
+     a reader sees one shape for "this came from there". Its 「원문」 opens the
+     source thread on the all-threads page, where that message is. */
+  function quoteBox(t) {
+    const q = t && t.quote;
+    if (!q || !q.id) return null;
+    const box = node("div", "th-quote th-quote-from");
+    box.append(node("span", "th-quote-label", "이 메시지에서 시작됨"));
+    box.append(node("span", "th-quote-id", q.id));
+    if (q.who) box.append(node("span", "th-quote-who", `${q.who} · `));
+    box.append(node("span", "th-quote-text", q.text || "(내용 미리보기 없음)"));
+    if (q.thread) {
+      const go = node("a", "th-quote-go", "원문 쓰레드");
+      go.href = "#/threads/tree/" + encodeURIComponent(q.thread);
+      go.title = "이 메시지가 있는 쓰레드로 이동";
+      box.append(go);
+    }
+    return box;
+  }
+
+  /* Start a new thread from this message (claunch-vkkmp.1.1.1). It opens the
+     form about the message and stops there: nothing is posted until the user
+     presses 시작, which is what keeps a stray click from writing a thread. */
+  function quoteButton(tid, m, t) {
+    const b = node("button", "th-act th-act-quote", "인용해서 새 쓰레드로 시작");
+    b.type = "button";
+    b.title = "이 메시지를 인용해 새 쓰레드를 시작합니다 — 새 쓰레드 폼이 열릴 뿐이고, 실제 생성은 「시작」을 누를 때 일어납니다.";
+    b.addEventListener("click", () => {
+      openQuoteForm({thread: tid, id: m.id, who: whoOf(m, t), excerpt: excerptOf(m), session: name});
+    });
+    return b;
+  }
+
+  /* The new-thread form, about `quote` ({thread, id, who, excerpt}). */
+  function openQuoteForm(quote) {
+    if (!host || !quote || !quote.thread || !quote.id) return false;
+    composing = true;
+    composeQa = null;      // one subject per form: the quote took the slot
+    quotedFrom = {thread: quote.thread, id: quote.id, who: quote.who || "", excerpt: quote.excerpt || ""};
+    forkOn = false;
+    forkOwner = "copy";
+    loadForkCap();
+    drawn.side = "";
+    render();
+    return true;
+  }
+
   function msgActions(tid, m) {
     if (m.author !== "user") return [];
     const again = node("button", "th-act", "재전송");
@@ -1328,8 +1388,9 @@ globalThis.ThreadsPane = (() => {
     if (state === "draft") meta.append(node("span", "th-msg-state", "전송 중… · 서버 응답 전 임시 보관"));
     if (state === "failed") meta.append(node("span", "th-msg-state", "전송 실패 — 입력창에 되돌렸습니다"));
     if (reply) {
+      // One action or a row of them (답장, then 인용해서 새 쓰레드로 시작).
       const box = node("span", "th-reply-actions");
-      box.append(reply);
+      box.append(...(Array.isArray(reply) ? reply : [reply]));
       meta.append(box);
     }
     if (actions.length) {
@@ -1715,6 +1776,7 @@ globalThis.ThreadsPane = (() => {
     add.addEventListener("click", () => {
       composing = !composing;
       composeQa = null;
+      quotedFrom = null;
       forkOn = false;
       forkOwner = "copy";
       if (composing) loadForkCap();
@@ -1736,6 +1798,21 @@ globalThis.ThreadsPane = (() => {
         drop.addEventListener("click", () => { composeQa = null; render(); });
         about.append(drop);
       }
+      // The message this thread is started from (claunch-vkkmp.1.1.1): the
+      // same chip as the QA link above -- what the form is about, with a way
+      // to take it back off. It clears only the quote; the form stays open,
+      // because a thread about nothing is still a thread the user may want.
+      let quoteChip = null;
+      if (quotedFrom) {
+        quoteChip = node("div", "th-about th-about-from");
+        const said = quotedFrom.excerpt ? ` ${excerpt(quotedFrom.excerpt, 40)}` : "";
+        quoteChip.append(node("span", "th-link-chip", `인용한 메시지 · ${quotedFrom.id}${said}`));
+        const drop = node("button", "term-btn th-about-drop", "연결 해제");
+        drop.type = "button";
+        drop.title = "이 메시지를 인용하지 않고 새 쓰레드를 시작합니다";
+        drop.addEventListener("click", () => { quotedFrom = null; render(); });
+        quoteChip.append(drop);
+      }
       const go = node("button", "term-btn th-send");
       go.type = "button";
       paintStart(go);
@@ -1754,7 +1831,8 @@ globalThis.ThreadsPane = (() => {
       // buttons lead it, 시작 sits at the right end.
       const foot = node("div", "th-newform-foot");
       foot.append(...pickButton(""), go);
-      form.append(title, ...(about ? [about] : []), first, strip(""), forkRow(), foot);
+      form.append(title, ...(about ? [about] : []), ...(quoteChip ? [quoteChip] : []),
+                  first, strip(""), forkRow(), foot);
       side.append(form);
       if (!title.value) setTimeout(() => title.focus(), 0);
     }
@@ -2028,7 +2106,8 @@ globalThis.ThreadsPane = (() => {
       const tag = m.author === "guest" ? tags.get(m.guest) : null;
       msgs.append(bubble(m.author, m.body, stamp(m.at), "", (m.images || []).map((i) => imageSrc(t.id, i.name)),
                          m.files || [], t.id, speaker(m, t.session), msgActions(t.id, m), msgFlag(m), tag,
-                         msgExtra(t, m), m.id ? replyButton(t.id, m, t) : null));
+                         msgExtra(t, m),
+                         m.id ? [replyButton(t.id, m, t), quoteButton(t.id, m, t)] : null));
     }
     msgs._thread = t.id;
     msgs._drawn = n;
@@ -2078,6 +2157,10 @@ globalThis.ThreadsPane = (() => {
     dropTarget(compose, t.id);
     compose.append(strip(t.id), box, foot);
 
+    // Where this thread came from (claunch-vkkmp.1.1.1): the message it was
+    // started from, above the conversation and outside the message list, so
+    // a thread opened with no first message still shows it.
+    const fromBox = quoteBox(t);
     if (keep) {
       // The kept list is never taken out of the page: a node that leaves
       // and comes back is laid out again whole.
@@ -2085,9 +2168,11 @@ globalThis.ThreadsPane = (() => {
       main.insertBefore(head, msgs);
       if (guests) main.insertBefore(guests, msgs);
       if (links) main.insertBefore(links, msgs);
+      if (fromBox) main.insertBefore(fromBox, msgs);
       main.append(compose);
     } else {
-      main.replaceChildren(head, ...(guests ? [guests] : []), ...(links ? [links] : []), msgs, compose);
+      main.replaceChildren(head, ...(guests ? [guests] : []), ...(links ? [links] : []),
+                           ...(fromBox ? [fromBox] : []), msgs, compose);
     }
     if (follow) msgs.scrollTop = msgs.scrollHeight;
     else if (typeof kept.scrollTop === "number") msgs.scrollTop = kept.scrollTop;
@@ -2135,7 +2220,8 @@ globalThis.ThreadsPane = (() => {
     // Redraw only what changed, so a poll neither scrolls the reader back
     // to the bottom nor rebuilds what they are typing in.
     const read = loadRead();
-    const sideSig = JSON.stringify([threads, (list && list.guest_threads) || [], current, composing, composeQa, [...unseen(allThreads(list), read)], inflight.has(""),
+    const sideSig = JSON.stringify([threads, (list && list.guest_threads) || [], current, composing, composeQa,
+                                    quotedFrom, [...unseen(allThreads(list), read)], inflight.has(""),
                                     (attached.get("") || []).length, forkOn, forkOwner, forkCap]);
     if (!typingIn(side) && (sideSig !== drawn.side || !side.firstChild)) {
       drawn.side = sideSig;
@@ -2188,6 +2274,13 @@ globalThis.ThreadsPane = (() => {
     restoreDrafts();
     current = remembered(session);
     if (wanted && wanted.session === session) { current = wanted.tid; wanted = null; }
+    if (wantedQuote && wantedQuote.session === session) {
+      // The all-threads page asked for the form about a message: it could not
+      // draw the form itself, so it left the request here.
+      const quote = wantedQuote.quote;
+      wantedQuote = null;
+      openQuoteForm(quote);
+    }
     // Back on a session shown before: its last list and thread at once,
     // brought up to date by the load below (claunch-m793w).
     list = listCache.get(session) || null;
@@ -2219,6 +2312,7 @@ globalThis.ThreadsPane = (() => {
     current = "";
     composing = false;
     composeQa = null;
+    quotedFrom = null;
     inviting = "";
     focusCompose = false;
     forkCap = null;
@@ -2235,6 +2329,7 @@ globalThis.ThreadsPane = (() => {
   function select(tid) {
     if (!host || !tid) return;
     composing = false;
+    quotedFrom = null;
     if (current !== tid) { current = tid; convo = cachedConvo(tid); }
     load();
   }
@@ -2247,6 +2342,20 @@ globalThis.ThreadsPane = (() => {
     wanted = {session, tid};
   }
 
+  /* The new-thread form about message `quote` ({session, thread, id, who,
+     excerpt}) -- the all-threads page's 「인용해서 새 쓰레드로 시작」. It opens
+     here when the pane is already on that session, and otherwise at the next
+     mount there: the caller moves the address to `#/s/<session>`, and the
+     form is open, about the message, by the time that page draws.
+     Returns false when there is nothing to act on, so the caller can say so
+     instead of moving the address for nothing. */
+  function composeFrom(quote) {
+    if (!quote || !quote.thread || !quote.id) return false;
+    if (host && name === quote.session) return openQuoteForm(quote);
+    wantedQuote = {session: quote.session || name, quote};
+    return true;
+  }
+
   /* Open the new-thread form about question `q` ({id, title}), its title
      prefilled; a title already typed for this question is kept. */
   function compose(q) {
@@ -2254,12 +2363,13 @@ globalThis.ThreadsPane = (() => {
     if (!composeQa || composeQa.id !== q.id) drafts.set("\u0000title", `${q.id}: ${q.title}`);
     composing = true;
     composeQa = {id: q.id, title: q.title};
+    quotedFrom = null;   // one subject per form: the question took the slot
     forkOn = false;
     loadForkCap();   // the box is drawn disabled about a question, but shows why
     drawn.side = "";
     render();
   }
 
-  return {mount, unmount, refresh: () => host && load(), select, focus, compose, excerpt, unseen, speaker, guestTags, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
+  return {mount, unmount, refresh: () => host && load(), select, focus, compose, composeQuote: composeFrom, excerpt, unseen, speaker, guestTags, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
           imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY};
 })();
