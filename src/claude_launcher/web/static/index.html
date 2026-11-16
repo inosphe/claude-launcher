@@ -1368,15 +1368,22 @@
           <p id="new-mesh-note" class="wf-note hidden"></p>
           <!-- Further teams to join BESIDE the one above (claunch-lrdva). The
                main Mesh row decides the handle, the role and the briefing; a
-               pick here only adds memberships, under that same handle. A
-               multiple select because a session can belong to several meshes
-               at once (the rail already badges the extras). Options are filled
-               by syncOnboardPickers from the same mesh poll the main row
-               uses, minus the one picked there; the row hides when there is
-               nothing else to pick. -->
-          <label id="new-meshes-row" class="hidden">Also join
-            <select name="meshes" multiple size="3"></select>
-          </label>
+               pick here only adds memberships, under that same handle. One
+               checkbox per mesh rather than a multiple select
+               (claunch-lrdva.1): a session can belong to several meshes at
+               once (the rail already badges the extras), the count is 0..n,
+               and unticking one has to be a plain click — a multiple select
+               only deselects on ctrl+click, which is why the row read as
+               "the picks cannot be released". The mesh picked in the row
+               above stands here TICKED and DISABLED: it is joined already,
+               and the box says so instead of hiding the membership or
+               offering a tick that would do nothing. Options are filled by
+               syncOnboardPickers from the same mesh poll the main row uses;
+               the row hides when there is nothing left to tick. -->
+          <div id="new-meshes-row" class="new-check-row hidden">
+            <span class="new-check-label">Also join</span>
+            <span id="new-meshes-list" class="new-check-list"></span>
+          </div>
           <label id="new-handle-row" class="hidden">
             Handle <input name="handle" placeholder="(session name)">
           </label>
