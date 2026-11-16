@@ -76,7 +76,12 @@
 #llm-select textarea { width: min(36em, 100%); height: 3.2em; }
 #llm-select .meter { display: inline-block; width: 8em; height: 6px; background: #8883; border-radius: 3px; vertical-align: middle; }
 #llm-select .meter > i { display: block; height: 100%; border-radius: 3px; background: var(--accent, #2563eb); }
-@media (max-width: 640px) { #llm-select .row { flex-direction: column; align-items: flex-start; } }`;
+#llm-select select, #llm-select input[type=text] { max-width: 100%; min-width: 0; }
+@media (max-width: 640px) {
+  #llm-select .row { flex-direction: column; align-items: stretch; }
+  #llm-select label { display: flex; flex-wrap: wrap; width: 100%; }
+  #llm-select label > select, #llm-select label > input[type=text] { flex: 1 1 12em; }
+}`;
     document.head.appendChild(el);
   }
 

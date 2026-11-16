@@ -857,7 +857,7 @@ stack과 최근순 카드는 폭 330px 이상의 격자로 놓는다. 선택하�
 
 | 값 | 표시 | 조건 |
 |---|---|---|
-| `measured` | 자동 캐시 실측 | provider가 `ctxsum.CACHE_MEASURED_PROVIDERS`에 있음(지금은 `opengateway`) |
+| `measured` | 자동 캐시 실측 | provider 이름 또는 endpoint에 `ctxsum.CACHE_MEASURED_PROVIDERS`의 이름이 있음(지금은 `opengateway`) |
 | `no_marker` | 캐시 표시 미전송 | provider·endpoint에 `anthropic`이 있거나 모델이 `claude`로 시작함. 요약 호출은 `cache_control`을 보내지 않으므로 캐시가 적용되지 않는다 |
 | `unknown` | 미확인 | 그 밖 |
 

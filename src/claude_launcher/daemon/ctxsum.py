@@ -194,12 +194,15 @@ CACHE_MEASURED, CACHE_NO_MARKER, CACHE_UNKNOWN = "measured", "no_marker", "unkno
 
 def cache_state(provider: str, endpoint: str = "", model: str = "") -> str:
     """Which of the three cache states a backend is in (:data:`CACHE_MEASURED`
-    and the rest), from its provider name, endpoint and model."""
+    and the rest), from its provider name, endpoint and model. A measured
+    provider's name in the endpoint counts as that provider."""
     provider = str(provider or "").strip().lower()
     where = f"{provider} {endpoint or ''}".lower()
     if "anthropic" in where or str(model or "").lower().startswith("claude"):
         return CACHE_NO_MARKER
-    if provider in CACHE_MEASURED_PROVIDERS:
+    # a preset typed by hand names no provider: its endpoint's host does
+    if provider in CACHE_MEASURED_PROVIDERS or any(
+            name in str(endpoint or "").lower() for name in CACHE_MEASURED_PROVIDERS):
         return CACHE_MEASURED
     return CACHE_UNKNOWN
 
