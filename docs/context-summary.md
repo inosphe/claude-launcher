@@ -465,7 +465,7 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 |---|---|
 | `session` | 떠난 세션 |
 | `stopped_at` | 그 세션에 마지막으로 닿은 시각 |
-| `left_for` | 옮겨 간 세션 |
+| `left_for` | 옮겨 간 세션. 늦게 기록된 닿음으로 넣은 항목은 `""`(아래) |
 | `gist`, `gist_source` | 최근 구간 요약의 `title`(`segment`), 없으면 마지막 교환 digest의 첫 줄(`exchange`) |
 | `waiting` | 넣을 때의 미응답 사건 목록(`kind`, `key`, `ref`, `quote`, `ts`) |
 | `removed_at`, `removed_by` | 빠진 시각과 사유 |
@@ -479,8 +479,20 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 | `manual` | 제거 API |
 
 - 넣지 않는 경우: 종료된 세션, `stopped_at`이 `ctxsum_tree_prune_after`보다 오래된 경우.
+- 원장의 첫 stack 정리(`tree_state`에 `stack_since`가 없을 때)는 그 시각을 `stack_since`로 기록한다. 시각이
+  `stack_since`보다 이른 닿음은 과거 기록이다: 가장 늦은 것으로 focus만 정하고 stack에는 넣지 않는다. 첫 패스가 읽는
+  과거 기록(교환, 사건, 세션 기록의 방문·입력 시각)과 그 뒤 패스에 늦게 기록되는 과거 교환이 여기에 해당한다
+  (claunch-5cijd.9 R1). `stack_since`가 없던 기존 원장은 이 규칙이 들어간 뒤 첫 정리 시각을 기록하고, 이미 있는
+  항목은 그대로 둔다.
 - 늦게 기록된 닿음(교환은 턴 종료 뒤에 읽힌다)은 focus를 되돌리지 않는다. 그 세션이 stack에 있으면 `stopped_at`만
-  갱신하고, 없고 그 세션의 이전 항목보다 새로우면 넣는다.
+  갱신하고, 없고 그 세션의 이전 항목보다 새로우면 넣는다. 이 경우 그 뒤에 옮겨 간 세션을 정하지 않으므로
+  `left_for`는 `""`이다. 빈 `left_for`가 생기는 경로는 이것 하나다(`test_an_empty_left_for_comes_from_a_touch_filed_late`).
+  claunch-5cijd.9가 본 라이브 항목(id 2~8 중 4개)은 첫 패스 뒤 패스들이 과거 교환을 이 경로로 넣은 것이고,
+  `stack_since` 규칙 뒤에는 과거 기록이 이 경로에 들어오지 않는다.
+- 시간이 지났다는 이유로 빠지는 항목은 없다. 대기 중인 것(`waiting[].open`)이 없고 `stopped_at`이
+  `STACK_STALE_AFTER`(`ctxsum_tree.py`, 7200초 = 2시간)보다 오래된 항목은 응답에서 `stale: true`로 표시되고
+  다른 항목 뒤에 놓인다. 화면은 그 항목을 첫 카드에 넣지 않고 「더 보기」 뒤에 둔다. 원장 행은 바뀌지 않는다
+  (claunch-5cijd.9 R2).
 - 행은 지우지 않는다. 빠진 항목은 `removed_at`이 채워진 채 남는다.
 
 ### 묶음 요약
@@ -508,7 +520,7 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 | `touches` | `id`, `session`, `kind`, `ref`, `at`, `focus`, `created_at`, UNIQUE `(session, kind, ref)` |
 | `stack_entries` | `id`, `session`, `stopped_at`, `left_for`, `gist`, `gist_source`, `waiting` JSON, `pushed_at`, `removed_at`, `removed_by` |
 | `bundle_summaries` | `id`, `view`, `node`, `members` JSON, `format`, `title`, `body`, `fields` JSON, `provider`, `model`, `usage` JSON, `ok`, `error`, `created_at` |
-| `tree_state` | `key` PK, `value` JSON, `updated_at`. 키: `focus`, `touch_cursor`, `stack_cursor`, `topic_try:<세션>`, `summary_deferred:<세션>`(예산 초과로 요약이 보류된 세션), `scope_scan:<세션>`(`user_origin` 범위 판정이 읽은 위치) |
+| `tree_state` | `key` PK, `value` JSON, `updated_at`. 키: `focus`, `touch_cursor`, `stack_cursor`, `stack_since`(첫 stack 정리 시각), `topic_try:<세션>`, `summary_deferred:<세션>`(예산 초과로 요약이 보류된 세션), `scope_scan:<세션>`(`user_origin` 범위 판정이 읽은 위치) |
 | `spend` | `id`, `at`, `kind`(`jev_segment`·`jev_topic`·`segment`·`session`·`bundle`), `session`, `tokens`, `estimated`(1: usage 보고가 없어 글자 수로 추정) |
 
 ### 패스
@@ -582,6 +594,7 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 | `unanswered`, `unanswered_items` | 미응답 질문 수와 최근 5건(`kind`, `ref`, `quote`, `ts`) |
 | `touched_at`, `touch_kind` | 마지막 닿음. 없으면 `null`, `""` |
 | `task` | 세션 기록의 task 첫 줄(요약이 없을 때 화면이 쓴다). `issue: <id>`만 있는 줄은 건너뛴다. 그런 줄만 있으면 `""` |
+| `briefing` | 세션 브리핑의 한 줄(`briefing.digest(<세션>).one_line`, 브리핑 캐시를 읽기만 한다). 없으면 `""` |
 | `active_at`, `created_at`, `recent_at`, `sort_at` | 세션 기록의 `last_input_at`·`last_visited_at` 중 늦은 값, 생성 시각, 마지막 닿음(없으면 `active_at`), 정렬 시각(위 「닿음」) |
 | `touches` | 최근 3일(`TOUCH_WINDOW`) 닿음 수 |
 | `busy`, `live` | 작업 중 여부, 종료되지 않았으면 1 |
@@ -616,11 +629,14 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
  "entries": [{"id": 3, "session": "s7341-a", "node": "s:s7341-a", "stopped_at": 1799999000.0,
               "left_for": "s7341-c", "gist": "원장 형식 확정", "gist_source": "segment",
               "waiting": [{"kind": "gate", "key": "...", "ref": "...", "quote": "...", "ts": 1799998000.0, "open": true}],
-              "goal": "...", "state": "...", "pushed_at": 1800000001.0, "removed_at": null, "removed_by": null}],
+              "goal": "...", "state": "...", "stale": false,
+              "pushed_at": 1800000001.0, "removed_at": null, "removed_by": null}],
+ "stale_after": 7200.0,
  "removed": [<빠진 항목, 최신 20건>]}
 ```
 
-`entries`는 `stopped_at` 내림차순이다. `waiting[].open`은 그 사건이 지금도 미응답인지다. `goal`·`state`·`open`·`progress`는 누적 요약의 값이다.
+`entries`는 `stale`이 거짓인 항목, 참인 항목 순이고 각 부분 안에서 `stopped_at` 내림차순이다. `stale`과
+`stale_after`는 위 「stack」 절의 `STACK_STALE_AFTER` 규칙이다. `waiting[].open`은 그 사건이 지금도 미응답인지다. `goal`·`state`·`open`·`progress`는 누적 요약의 값이다.
 
 | 라우트 | 본문 | 응답 |
 |---|---|---|
@@ -665,7 +681,7 @@ claunch-5cijd.7에서 다시 구성했다. 위에서 아래로 한 열이며 순
 | 설정 줄 | `#llm-select`. body의 첫 요소이며 이 페이지는 비워 둔다. LLM·요약 설정 모듈(claunch-5cijd.8)이 붙는 자리다 |
 | 상단 | 「살아 있는 세션 N · 미응답 N · 마지막 활동 X」와 새로 고침. 전체 세션·묶음·요약 있는 세션·주제 판정 전·접어 둔 가지 수는 툴팁에 있다 |
 | 안내 줄 | 설정이 꺼져 있으면 「요약 생성이 꺼져 있습니다. stack과 최근순 목록은 동작하고, 새 요약만 만들어지지 않습니다.」, 요청 오류, 이동 결과 |
-| 현재 focus · stack | focus 세션 카드 하나와 `GET /api/ctxsum/stack`의 `entries`(기본 3개, 나머지는 「더 보기」). 카드마다 이름, 이슈, 상태 표시, 누적 요약의 목표·상태·미결(경과는 트리 행과 항목 패널에 있다). stack 항목은 「N분 전 떠남 → <left_for>」, 멈춘 지점(`gist`), 대기 중인 질문을 더한다 |
+| 현재 focus · stack | focus 세션 카드 하나와 `GET /api/ctxsum/stack`의 `entries`(기본 3개, 나머지는 「더 보기」). 카드마다 이름, 이슈, 상태 표시, 누적 요약의 목표·상태·미결(경과는 트리 행과 항목 패널에 있다). `stale` 항목은 처음 3개에 들지 않고 「더 보기」 뒤에 흐리게 놓이며, 처음 보이는 항목이 없으면 「대기 중인 것이 없고 2시간 넘게 멈춘 항목 N개는 「더 보기」에 있습니다.」를 표시한다. stack 항목은 「N분 전 떠남 → <left_for>」, 멈춘 지점(`gist`), 대기 중인 질문을 더한다 |
 | 최근 닿은 세션 | 트리 응답의 `recent`에서 focus와 stack 세션을 뺀 목록(최근순, 기본 6개, 나머지는 「더 보기」. 이 버튼과 stack의 「더 보기」는 영역 제목 줄에 있다). 카드 형식은 위와 같다. 그 아래 한 줄 「닿은 적 없는 세션 N개: 이름, 이름, …」(줄 폭에서 자른다)은 `fresh`에서 focus와 stack 세션을 뺀 것이고, 누르면 이름·task·생성 시각을 최근 생성순으로 펼친다. spawn된 워커는 몇 시간이 지나도 닿음이 없을 수 있어 「새」라고 부르지 않는다(REVIEW NOTE 4) |
 | 전체 트리 | 보기 전환(통합, spawn, 이슈), 전체 펼치기·접기, 「종료된 가지 포함」, 트리 행 |
 | 항목 패널 | 선택한 노드의 세부 내용. 오른쪽 열에 열린다. 아래 「항목 패널」 |
@@ -682,7 +698,8 @@ stack과 최근순 카드는 폭 330px 이상의 격자로 놓는다. 선택하�
 ### 행 표시
 
 - 요약이 없는 세션: task 첫 줄을 쓰고, 이슈 제목이 task와 다르면 그 아래에 둔다. task가 `issue: <id>` 한 줄뿐이면
-  task 자리는 비고 이슈 제목을 쓴다. 묶음 라벨도 기준 세션의 `goal`, task 첫 줄, 이슈 제목, 세션 이름 순으로 쓴다.
+  task 자리는 비고 이슈 제목을 쓴다. task와 이슈 제목이 모두 없으면 브리핑 한 줄(`briefing`)을 「브리핑」 표시와 함께
+  쓰고, 그것도 없으면 최근 구간 요약의 제목, 그다음 세션 이름이다(claunch-5cijd.9 R4). 묶음 라벨도 기준 세션의 `goal`, task 첫 줄, 이슈 제목, 세션 이름 순으로 쓴다.
 - 카드 머리의 이슈: id와 제목을 쓰고, 제목이 task와 같으면 id만 쓴다. 머리는 한 줄이고 긴 제목은 그 폭에서 자른다(전체는 툴팁).
 - 요약이 없거나 낡은 이유(`summary_state`): 「요약 보류 · 예산 초과」, 「요약 실패 · <오류 문장>」. 설정이 켜져 있고
   둘 다 아니면 「요약 대기 중」.
