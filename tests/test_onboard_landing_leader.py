@@ -58,7 +58,7 @@ def _plan(relation="independent", version=2):
 
 
 def _run(plan, mm, monkeypatch, target):
-    monkeypatch.setattr(onboard, "_landing_target", lambda *a: target)
+    monkeypatch.setattr(onboard, "_landing_target", lambda *a, **k: target)
     return asyncio.run(onboard._landing_leader(plan, "w", "w-h", cwd="/w",
                                                mesh_mgr=mm, manager=object()))
 
@@ -155,7 +155,7 @@ def _mesh_neighbours(mesh):
 
 def test_the_join_wires_an_independent_child_and_lists_the_leader(monkeypatch):
     mm = _JoinMgr(_mesh_neighbours(_Mesh({"lead-h": ("s29", ["leader"])})))
-    monkeypatch.setattr(onboard, "_landing_target", lambda *a: ("s29", ""))
+    monkeypatch.setattr(onboard, "_landing_target", lambda *a, **k: ("s29", ""))
     out = asyncio.run(onboard._join(_plan(), "w", mesh_mgr=mm, cwd="/w", manager=object()))
     assert out["landing_leader"]["connected"] is True
     assert out["connected_to"] == ["lead-h"]
@@ -176,10 +176,15 @@ def test_a_stacked_child_asks_for_its_receiver_with_its_relation(monkeypatch):
     asked = []
     mm = _JoinMgr(_mesh_neighbours(_Mesh({"lead-h": ("s29", ["leader"])})))
     monkeypatch.setattr(onboard, "_landing_target",
-                        lambda *a: asked.append(a) or ("s29", "demoted"))
+                        lambda *a, **k: asked.append((a, k)) or ("s29", "demoted"))
     out = asyncio.run(onboard._join(_plan("stacked"), "w", mesh_mgr=mm, cwd="/w",
                                     manager=object()))
-    assert [a[-1] for a in asked] == ["stacked"]
+    assert [a[5] for a, _ in asked] == ["stacked"]
+    # The mesh the child will join rides along, and by keyword: the walk
+    # cannot read it off the roster before the create joins it, and adding it
+    # to the positional list would shift every caller that reads the relation
+    # by position (claunch-prcea).
+    assert [k.get("mesh") for _, k in asked] == ["claunch"]
     assert out["landing_leader"] == {"connected": True, "session": "s29",
                                      "handle": "lead-h", "why": "demoted"}
     assert out["connected_to"] == ["lead-h"]
@@ -191,7 +196,7 @@ def test_a_stacked_child_whose_parent_merges_gets_no_new_edge(monkeypatch):
     mm = _JoinMgr(mesh)
     # The join's parent edge is the spawn's ensure_parent_channel; stand it in.
     mesh.edges.add(frozenset(("w-h", "p-h")))
-    monkeypatch.setattr(onboard, "_landing_target", lambda *a: ("p", ""))
+    monkeypatch.setattr(onboard, "_landing_target", lambda *a, **k: ("p", ""))
     out = asyncio.run(onboard._join(_plan("stacked"), "w", mesh_mgr=mm, cwd="/w",
                                     manager=object()))
     assert out["landing_leader"] == {"connected": True, "session": "p", "handle": "p-h"}

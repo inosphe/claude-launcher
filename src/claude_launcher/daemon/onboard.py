@@ -993,22 +993,37 @@ def compose_cflow_declined_note(*, workflow: str = "") -> str:
     )
 
 
-def _landing_target_router(manager, mesh_mgr):
+def _landing_target_router(manager, mesh_mgr, slots=None):
     """The Router a spawn reads its child's receiver with: the push's own
-    holders closure over every session's directory."""
+    holders closure over every session's directory.
+
+    ``slots`` is the wider read the precheck adds (:func:`landing_precheck`):
+    the push has no later to wait for, so it needs only live runs, while a
+    check made before a create must tell "no queue" from "not up yet"
+    (claunch-prcea). A caller that omits it gets the push's reading.
+    """
     from . import cflow2_triggers as v2
     from .landing_route import Router
 
-    return Router(manager, mesh_mgr, v2.landing_holders(manager, v2.session_cwds(manager)))
+    return Router(manager, mesh_mgr, v2.landing_holders(manager, v2.session_cwds(manager)),
+                  slots=slots)
 
 
 def _landing_target(manager, mesh_mgr, cwd: str, name: str, parent: str,
-                    relation: str = INDEPENDENT):
+                    relation: str = INDEPENDENT, mesh: str = ""):
     """(receiver session, why) for a child's landing request, read with the
     same :class:`.landing_route.Router` call the push makes for ``relation``:
     the leader for an independent child; for a stacked one the nearest
     ancestor that merges, else the leader it is demoted to (claunch-4ec0k).
-    Blocking (git reads); call it in a thread."""
+    Blocking (git reads); call it in a thread.
+
+    ``mesh`` is the mesh the child will join, once the create has settled it
+    (``Plan.mesh``, after :func:`inherit_mesh`). The child is not on the
+    roster at this point, so without it the walk reads an empty membership
+    and cannot find the leader the join is about to put it beside -- the same
+    blindness :func:`landing_precheck` fixes from the create body
+    (claunch-prcea). ``"-"`` says the child joins no team mesh.
+    """
     from ..cflow import landing as cflow_landing
 
     if cflow_landing.common_dir(cwd) is None:
@@ -1016,6 +1031,11 @@ def _landing_target(manager, mesh_mgr, cwd: str, name: str, parent: str,
         # leader of another one is what this edge must never do.
         return None, f"no git readable in {cwd}, so its repository's leader cannot be told"
     router = _landing_target_router(manager, mesh_mgr)
+    stated = str(mesh or "").strip()
+    if stated == NO_MESH:
+        router.worker_meshes[name] = ""
+    elif stated:
+        router.worker_meshes[name] = stated
     if relation == STACKED:
         # The child's record may not carry its parent yet at the join; the
         # stated one is what the ancestor walk starts from.
@@ -1088,6 +1108,7 @@ def landing_precheck(manager, mesh_mgr, *, cwd: str, name: str, parent: str = ""
         "passed": [],
         "demoted": "",
         "found_in": "",
+        "deferred": "",
     }
     if not out["applicable"]:
         out["why"] = ("this session starts no run that files a landing request, "
@@ -1103,10 +1124,27 @@ def landing_precheck(manager, mesh_mgr, *, cwd: str, name: str, parent: str = ""
         out["why"] = f"no git repository is readable in {cwd}"
         return out
     try:
-        router = _landing_target_router(manager, mesh_mgr)
+        from . import cflow2_triggers as v2
+
+        router = _landing_target_router(
+            manager, mesh_mgr,
+            slots=v2.landing_slots(manager, v2.session_cwds(manager)))
+        if parent:
+            router.parents[name] = parent
+        # The create body's own answer for the session's mesh. A child is not
+        # on the roster until the create joins it, and a create that names
+        # `mesh` has already said where it will be -- reading the empty
+        # membership instead made a spawn's own mesh read as "no mesh"
+        # (claunch-prcea). `NO_MESH` is recorded as an empty string, which is
+        # the other definite answer: this session joins no team mesh, so a
+        # landing request of its own has nobody to take it. Absent, the
+        # roster answers as before.
+        stated = str((body or {}).get("mesh") or "").strip()
+        if stated == NO_MESH:
+            router.worker_meshes[name] = ""
+        elif stated:
+            router.worker_meshes[name] = stated
         if sent == STACKED:
-            if parent:
-                router.parents[name] = parent
             found = router.stacked(cwd, name)
         else:
             found = router.independent(cwd, name, parent=parent or None)
@@ -1122,11 +1160,18 @@ def landing_precheck(manager, mesh_mgr, *, cwd: str, name: str, parent: str = ""
         "passed": list(found.passed or ()),
         "demoted": found.demoted or "",
         "found_in": found.found_in or "",
+        "deferred": found.deferred or "",
     })
     if found.undecidable:
         out["level"] = PRECHECK_ERROR
-    elif not found.owner:
+    elif not found.owner and not found.deferred:
         out["level"] = PRECHECK_WARNING
+    # A walk whose only reason for having no owner is a queue that has not
+    # stood up yet grades NOTHING (claunch-prcea). The receiver exists; the
+    # window is about when the walk ran. Grading it a warning would tell an
+    # operator to expect a lost request; grading it an error would make the
+    # create form refuse to create anything for as long as a leader sat
+    # between rounds (`sessionPrecheck` blocks on errors).
     return out
 
 
@@ -1205,7 +1250,8 @@ async def _landing_leader(plan: Plan, name: str, handle: str, *, cwd: str,
     relation = plan.relation or INDEPENDENT
     try:
         owner, why = await asyncio.to_thread(
-            _landing_target, manager, mesh_mgr, cwd, name, plan.parent, relation)
+            _landing_target, manager, mesh_mgr, cwd, name, plan.parent, relation,
+            mesh=plan.mesh)
     except Exception as exc:  # noqa: BLE001 - the spawn goes on without it
         return {"connected": False, "why": f"the landing receiver could not be read ({exc})"}
     if not owner:
