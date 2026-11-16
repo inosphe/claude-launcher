@@ -182,6 +182,28 @@ llm_preset = ctxsum_tree.llm_preset
 llm_for = ctxsum_tree.llm_for
 
 
+#: The prompt cache state of a summary backend, as docs/context-summary.md
+#: 「요청 구성과 프롬프트 캐시」 records it (claunch-5cijd.8): ``measured``
+#: (automatic prefix cache, hits measured), ``no_marker`` (Anthropic: caches
+#: only what a ``cache_control`` mark names, and these calls send none) and
+#: ``unknown``. Measured providers are listed by name; a new measurement adds
+#: one here and a row to that table.
+CACHE_MEASURED_PROVIDERS = frozenset({"opengateway"})
+CACHE_MEASURED, CACHE_NO_MARKER, CACHE_UNKNOWN = "measured", "no_marker", "unknown"
+
+
+def cache_state(provider: str, endpoint: str = "", model: str = "") -> str:
+    """Which of the three cache states a backend is in (:data:`CACHE_MEASURED`
+    and the rest), from its provider name, endpoint and model."""
+    provider = str(provider or "").strip().lower()
+    where = f"{provider} {endpoint or ''}".lower()
+    if "anthropic" in where or str(model or "").lower().startswith("claude"):
+        return CACHE_NO_MARKER
+    if provider in CACHE_MEASURED_PROVIDERS:
+        return CACHE_MEASURED
+    return CACHE_UNKNOWN
+
+
 def settings_view() -> Dict[str, Any]:
     cfg = store.daemon_config()
     key, source = jev.resolve_key(cfg)
@@ -193,6 +215,8 @@ def settings_view() -> Dict[str, Any]:
                 "model": row["resolved"]["model"],
                 "usable": bool(row["resolved"]["endpoint"] and row["resolved"]["model"]
                                and row["resolved"]["has_key"]),
+                "cache": cache_state(row["resolved"]["provider"], row["resolved"]["endpoint"],
+                                     row["resolved"]["model"]),
                 "error": row["error"]}
                for row in briefing.presets_for_display(doc)]
     return {
@@ -213,6 +237,8 @@ def settings_view() -> Dict[str, Any]:
         "llm_provider": str(llm.get("provider") or ""),
         "llm_profile": str(llm.get("profile") or ""),
         "llm_presets": presets,
+        "llm_cache": cache_state(str(llm.get("provider") or ""),
+                                 str(llm.get("endpoint") or ""), str(llm.get("model") or "")),
         "format": FORMAT,
     }
 
@@ -1400,11 +1426,12 @@ _LABELS = {
     "segment_idle": "구간 유휴 기준(초)", "segment_idle_min_chars": "유휴 닫기 최소 글자 수",
     "exchange_max_chars": "교환 최대 글자 수", "jev_min_confidence": "Jev 최소 확신도",
     "jev_max_chars": "Jev 입력 최대 글자 수", "budget_tokens": "24시간 예산(토큰)",
-    "budget_jev_share": "Jev 예산 비율",     "llm_timeout": "제한 시간(초)", "tree_prune_after": "트리 정리 기준(초)",
+    "budget_jev_share": "Jev 예산 비율", "llm_timeout": "요약 호출 제한 시간(초)",
+    "tree_prune_after": "트리 정리 기준(초)",
     "stack_max": "stack 최대 항목 수", "tree_bundle_min_interval": "묶음 요약 최소 간격(초)",
     "tree_topic_ratio": "주제 판정 비율", "tree_topic_candidates": "주제 후보 수",
     "jev_boundary": "Jev 경계", "summary_length": "요약 길이", "scope": "요약 범위",
-    "jev_openers": "Jev 판정 대상", "backfill": "과거 기록 처리",
+    "jev_openers": "Jev 판정 대상", "backfill": "첫 읽기 범위",
     "scope_sessions": "대상 세션 목록", "jev_model": "Jev 모델", "llm_preset": "요약 LLM",
 }
 

@@ -1536,3 +1536,14 @@ def test_the_put_validates_in_korean_and_tracks_the_switch(home, transcript, mon
         finally:
             await client.close()
     run(scenario())
+
+
+@pytest.mark.parametrize("provider, endpoint, model, expected", [
+    ("opengateway", "https://apis.opengateway.ai/v1/chat/completions", "deepseek/x", "measured"),
+    ("anthropic", "https://api.anthropic.com/v1/messages", "claude-x", "no_marker"),
+    ("", "https://gw.example/v1/chat/completions", "claude-sonnet-5-5", "no_marker"),
+    ("ds", "https://api.deepseek.com/v1/chat/completions", "deepseek-chat", "unknown"),
+    ("", "", "", "unknown"),
+])
+def test_each_backend_is_shown_with_its_cache_state(provider, endpoint, model, expected):
+    assert ctxsum.cache_state(provider, endpoint, model) == expected
