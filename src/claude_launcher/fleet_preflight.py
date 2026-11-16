@@ -83,7 +83,10 @@ def summary_of(planner: dict) -> List[dict]:
     ``""`` when the epic records none -- shown as missing, not hidden, so a
     person sees what the launch will read before it is made."""
     planner = planner or {}
-    out = [{"key": key, "label": label, "value": str(planner.get(key) or "").strip()}
+    # ``None`` is the only absent value: a count of 0 (a milestone of no
+    # scope, claunch-ih80s) is shown as 0, not as missing.
+    out = [{"key": key, "label": label,
+            "value": "" if planner.get(key) is None else str(planner.get(key)).strip()}
            for key, label in fleet.PLANNER_SHOWN]
     for row in out:
         # A missing landing value is not missing: it reads as local

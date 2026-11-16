@@ -207,6 +207,27 @@ def test_a_value_the_epic_does_not_record_is_shown_as_missing(tmp_path):
     assert shown["candidate_test"] == ""
 
 
+
+def test_the_planners_scope_and_rule_counts_are_shown(tmp_path):
+    # claunch-ih80s: gds6 writes planner.scope_count / planner.rule_count as
+    # YAML integers; a string it carried over from an epic body is shown as is.
+    planner = _planner(tmp_path, scope_count=4, rule_count="17")
+    got = fleet_preflight.candidates(MILESTONE, Board([_epic("sz-M1", planner)]))["epic"]
+    rows = {r["key"]: r for r in got["candidates"][0]["summary"]}
+    assert (rows["scope_count"]["label"], rows["scope_count"]["value"]) == ("범위 수", "4")
+    assert (rows["rule_count"]["label"], rows["rule_count"]["value"]) == ("구현할 규칙 수", "17")
+
+
+def test_an_epic_without_the_counts_shows_them_missing_and_zero_is_zero(tmp_path):
+    # An epic imported before the keys existed records neither: missing, not 0.
+    got = fleet_preflight.candidates(MILESTONE, Board([_epic("sz-M1", _planner(tmp_path))]))["epic"]
+    shown = {r["key"]: r["value"] for r in got["candidates"][0]["summary"]}
+    assert (shown["scope_count"], shown["rule_count"]) == ("", "")
+    # A milestone of no scope counts 0, and 0 is a value.
+    shown = {r["key"]: r["value"] for r in fleet_preflight.summary_of(
+        _planner(tmp_path, scope_count=0, rule_count=0))}
+    assert (shown["scope_count"], shown["rule_count"]) == ("0", "0")
+
 def _launch(spec="sz-M1"):
     return {"inputs": {"epic": spec}}
 

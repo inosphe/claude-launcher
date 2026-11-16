@@ -41,6 +41,10 @@ import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 + 워커 n(
   **표시만 한다.** 실행 폼에 이 값을 고치는 칸이 없다. 에픽을 고르면 그 아래 「에픽에서 읽은
   값」 상자에 나오고, 기록이 없는 키는 「기록 없음」으로 나온다. `landing` 이 없으면 「local
   (기본값)」으로 나온다(`docs/milestone.md` 8절, claunch-mrfkg).
+  마일스톤 크기도 같은 상자에 나온다: 범위 수(`scope_count`)와 구현할 규칙 수
+  (`rule_count`, 범위들이 구현하는 규칙의 합집합 수). 두 값은 gds6 가 import 때 셈해
+  planner 블록에 적는다(gds6-szil.24.18). 두 키가 생기기 전에 가져온 에픽에는 키가 없어
+  「기록 없음」으로 나오고, 범위가 0개인 마일스톤은 0 으로 나온다(claunch-ih80s).
 - 이번 한 번만 다른 시험 명령을 쓰는 Fleet 쪽 덮어쓰기는 없다. 다른 명령이 필요하면 보드의
   에픽을 고친다: `claunch milestone planner --spec <명세> --set candidate_test='<명령>'`.
   이 명령은 에픽 본문의 planner 블록을 바꾸고 에픽에 `PLANNER CHANGED by <세션>: ...` 코멘트를
