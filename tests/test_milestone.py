@@ -790,6 +790,22 @@ def test_an_environment_shortage_is_reported_apart_and_a_passing_build_is_named(
     assert b.rows["check"]["comments"][-1].endswith(f"- build: passed @ {head}")
 
 
+def test_a_build_that_prints_and_then_times_out_is_a_failed_build(repo):
+    # TimeoutExpired hands back the partial output as bytes even under
+    # text=True; the helper decodes it instead of raising TypeError on
+    # ``stdout + "\n"`` (review of 002aa0e25).
+    p = milestone._run_test("echo partial; echo e >&2; sleep 5", str(repo["wt"]), 1)
+    assert p.returncode == 124 and isinstance(p.stdout, str) and "partial" in p.stdout
+    assert isinstance(p.stderr, str) and p.stderr.endswith("timed out after 1s")
+    b, _ = _landing_board(repo, build_command="echo x; sleep 5")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    out = milestone.build(b, NAME, worktree=str(repo["wt"]), timeout=1)
+    assert out["result"] == "failed"
+    last = b.rows["E"]["comments"][-1]
+    assert last.startswith("ENGINE BUILD FAILED (") and f"@ {head}" in last
+    assert "timed out after 1s" in last
+
+
 class FakeForge:
     def __init__(self):
         self.created = []

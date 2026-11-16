@@ -669,8 +669,17 @@ def _run_test(cmd: str, cwd: str, timeout: int) -> subprocess.CompletedProcess:
                               encoding="utf-8", errors="replace", timeout=timeout,
                               check=False)
     except subprocess.TimeoutExpired as exc:
-        return subprocess.CompletedProcess(cmd, 124, exc.stdout or "",
-                                           f"timed out after {timeout}s")
+        # TimeoutExpired carries the partial output as bytes even under
+        # text=True (CPython does not decode it), so a command that printed
+        # before the deadline would otherwise break ``stdout + "\n"``.
+        def text(v):
+            if isinstance(v, bytes):
+                return v.decode("utf-8", errors="replace")
+            return v or ""
+        err = text(exc.stderr)
+        return subprocess.CompletedProcess(
+            cmd, 124, text(exc.stdout),
+            (err + "\n" if err else "") + f"timed out after {timeout}s")
 
 
 def _tail(text: str, n: int = 20) -> str:
