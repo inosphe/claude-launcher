@@ -36,9 +36,11 @@ import 한 마일스톤 명세 하나를 진행하는 스케줄러 1 + 워커 n(
   `epic` 으로 받는다 — 고른 workspace 보드의 열린 마일스톤 에픽이 후보다. 값은 명세 이름이고
   에픽 id(예: `sz-371`)를 주면 그 후보의 이름으로 바뀐다(7절).
 - 병합 후보 시험 명령(`candidate_test`), planner 연결(`command`·`server`·`repo`), 시작
-  브랜치(`base_branch`)와 통합 브랜치(`integration_branch`)는 에픽의 planner 블록에서 읽어
+  브랜치(`base_branch`)와 통합 브랜치(`integration_branch`), master 반영 모드(`landing`)와
+  엔진 빌드 명령(`build_command`)은 에픽의 planner 블록에서 읽어
   **표시만 한다.** 실행 폼에 이 값을 고치는 칸이 없다. 에픽을 고르면 그 아래 「에픽에서 읽은
-  값」 상자에 나오고, 기록이 없는 키는 「기록 없음」으로 나온다.
+  값」 상자에 나오고, 기록이 없는 키는 「기록 없음」으로 나온다. `landing` 이 없으면 「local
+  (기본값)」으로 나온다(`docs/milestone.md` 8절, claunch-mrfkg).
 - 이번 한 번만 다른 시험 명령을 쓰는 Fleet 쪽 덮어쓰기는 없다. 다른 명령이 필요하면 보드의
   에픽을 고친다: `claunch milestone planner --spec <명세> --set candidate_test='<명령>'`.
   이 명령은 에픽 본문의 planner 블록을 바꾸고 에픽에 `PLANNER CHANGED by <세션>: ...` 코멘트를

@@ -121,3 +121,22 @@ def test_the_wake_stop_choice_raises_no_dashboard_notice():
     node = chart("milestone-scheduler-v2").nodes["wake.stop"]
     assert node.type == "choose"
     assert node.props["criteria"] == ["silent"]
+
+
+def test_the_scheduler_builds_confirms_lands_and_freezes_after_integration():
+    """claunch-mrfkg: build (only with a build_command) before the play check,
+    landing by mode once the check is closed, MILESTONE ON MASTER, then the
+    gds6 freeze. No ledger sync step (CHANGED 2026-11-16)."""
+    nodes = chart("milestone-scheduler-v2").nodes
+    assert {"build", "land", "land-woke", "freeze"} <= set(nodes)
+    assert nodes["landing"].type == "loop" and nodes["land-wait"].type == "par"
+    assert nodes["land-wait.stop"].props["criteria"] == ["silent"]
+    body = " ".join(text("milestone-scheduler-v2").split())
+    for verb in ("build", "land", "freeze", "confirm"):
+        assert f"claunch milestone {verb} --spec" in body, verb
+    assert "sync" not in body.lower().replace("동기화", "")
+    build = " ".join(str(nodes["build"].props["prompt"]).split())
+    assert "WSL 종료나 데몬 정지를 제안하거나 실행하지 않는다" in build
+    assert "`claunch milestone fail` 을 부르지 않는다" in build
+    land = " ".join(str(nodes["land"].props["prompt"]).split())
+    assert "push pending: n commits" in land and "--new-pr" in land

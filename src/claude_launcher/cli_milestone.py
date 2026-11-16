@@ -178,8 +178,67 @@ def _cmd_planner(args) -> int:
 def _cmd_worktree(args) -> int:
     board = _board(args)
     epic = milestone.find_epic(board, args.spec)
-    out = milestone.ensure_worktree(milestone.planner_of(board, epic["id"]), args.dir)
-    _emit(args, {"ok": True, **out}, f"{out['worktree']} {out['branch']} {out['head']}")
+    planner = milestone.planner_of(board, epic["id"])
+    # The batch starts here: its landing mode is fixed on the epic now, and a
+    # new integration branch is cut from that mode's base master (in pr mode
+    # the remote's after a fetch, gds6-4e7m CONTRACT v1 addendum).
+    landing = milestone.fix_landing_mode(board, args.spec)
+    start = (milestone.base_master(planner, "pr")["sha"]
+             if landing["mode"] == "pr" else "")
+    out = milestone.ensure_worktree(planner, args.dir, start=start)
+    out["landing"] = landing
+    _emit(args, {"ok": True, **out}, f"{out['worktree']} {out['branch']} {out['head']} "
+                                     f"(landing {out['landing']['mode']})")
+    return 0
+
+
+@_run
+def _cmd_build(args) -> int:
+    out = milestone.build(_board(args), args.spec, worktree=args.worktree,
+                          timeout=args.timeout)
+    _emit(args, {"ok": out["result"] != "failed", **out},
+          f"build {out['result']}" + (f" ({out['kind']})" if out.get("kind") else "")
+          + f" @ {out['head']}")
+    return 1 if out["result"] == "failed" else 0
+
+
+@_run
+def _cmd_land(args) -> int:
+    out = milestone.land(_board(args), args.spec, worktree=args.worktree,
+                         scratch=os.environ.get("CLAUNCH_SCRATCH") or None,
+                         new_pr=args.new_pr)
+    line = f"{out['mode']}: {out['result']}"
+    if out.get("master"):
+        line += f" master {out['master']}"
+    if out.get("url"):
+        line += f" {out['url']}"
+    if out.get("push_pending") is not None:
+        line += f" (push pending: {out['push_pending']} commits)"
+    if out.get("why"):
+        line += f" ({out['why']})"
+    _emit(args, {"ok": out["result"] == "landed", **out}, line)
+    return 0 if out["result"] in ("landed", "pr-open") else 1
+
+
+@_run
+def _cmd_freeze(args) -> int:
+    out = milestone.freeze(_board(args), args.spec, by=args.by)
+    _emit(args, {"ok": out["result"] == "frozen", **out},
+          f"freeze {out['result']}" + (f": frozen {len(out['frozen'])}, already "
+                                       f"{len(out['already'])}" if out["result"] == "frozen"
+                                       else f" {out.get('status') or out.get('why') or ''}"))
+    return 0 if out["result"] == "frozen" else 1
+
+
+@_run
+def _cmd_base(args) -> int:
+    board = _board(args)
+    epic = milestone.find_epic(board, args.spec)["id"]
+    planner = milestone.planner_of(board, epic)
+    mode = milestone.landing_mode(board, epic, planner)
+    out = milestone.base_master(planner, mode["mode"], fetch=not args.no_fetch)
+    _emit(args, {"ok": True, **out, "source": mode["source"]},
+          f"{out['mode']}: {out['ref']} {out['sha']}")
     return 0
 
 
@@ -263,3 +322,25 @@ def register(sub) -> None:
     s = verb("worktree", _cmd_worktree,
              "create (or reuse) the scheduler's worktree of the integration branch")
     s.add_argument("--dir", required=True)
+    s = verb("build", _cmd_build,
+             "the engine build of the integration HEAD: the epic's build_command "
+             "(a build server call); not run when the epic records none")
+    s.add_argument("--worktree", required=True,
+                   help="the scheduler's worktree of the integration branch")
+    s.add_argument("--timeout", type=int, default=4 * 3600)
+    s = verb("land", _cmd_land,
+             "after the play check is closed: bring the integration branch to "
+             "master by the batch's landing mode (local: --no-ff merge, no push; "
+             "pr: push and open a PR, then detect its merge on later calls)")
+    s.add_argument("--worktree", required=True,
+                   help="the scheduler's worktree of the integration branch")
+    s.add_argument("--new-pr", action="store_true",
+                   help="open a fresh PR after the last one was closed without merging")
+    s = verb("freeze", _cmd_freeze,
+             "after MILESTONE ON MASTER: ask the planner for its one-time freeze "
+             "of the milestone's results")
+    s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""))
+    s = verb("base", _cmd_base,
+             "the base master the batch's landing mode reads (local master, or "
+             "the remote's after a fetch)")
+    s.add_argument("--no-fetch", action="store_true")

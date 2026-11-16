@@ -3,6 +3,8 @@
 마일스톤 명세(`docs/work-spec.md` 「planner — 마일스톤 명세」)를 import 한 뒤 Fleet 의
 `milestone` 프리셋을 한 번 실행하면, 스케줄러가 마일스톤 에픽의 범위 일감을 선행 순서대로
 워커에게 주고 설계 → 구현 → 판정 → 병합 후보 시험 → 통합 브랜치 병합 → 닫기까지 진행한다.
+모든 범위가 닫히면 엔진 빌드(에픽에 명령이 있을 때) → 「한 판 확인」 → master 반영(local/pr) →
+gds6 결과 동결까지 이어 간다(8절, claunch-mrfkg).
 합의는 gds6 스레드 th-1a6429 seq 8234·8237·8239, 이슈는
 claunch-workspec-ready-dispatcher-uegb4.2 다.
 
@@ -15,7 +17,7 @@ claunch-workspec-ready-dispatcher-uegb4.2 다.
 | 워크플로 시험 | `tests/test_milestone_workflows.py` |
 | Fleet 프리셋 | `fleet.BUILTIN["milestone"]` (`src/claude_launcher/fleet.py`), `tests/test_fleet.py` |
 
-범위 밖: master 반영(claunch-89t5y), 업로드 화면, 마일스톤 사이 자동 연결.
+범위 밖: 업로드 화면, 마일스톤 사이 자동 연결.
 
 ## 1. 보드의 모양
 
@@ -42,6 +44,11 @@ claunch-workspec-ready-dispatcher-uegb4.2 다.
 | `MILESTONE MERGED` | 코멘트 | SHA 3개: 설계 기준, 워커 결과, 병합 결과(+ 이전 통합 HEAD) |
 | `CONFIRM REQUESTED @ <HEAD>` | 「한 판 확인」 코멘트 | 확인 요청. 한 번만 남는다 |
 | `PLANNER CHANGED by <세션>: <키>: '<이전>' -> '<새 값>'` | 에픽 코멘트 | `claunch milestone planner --set` 이 에픽 본문의 planner 블록을 고쳤다 |
+| `LANDING MODE: <local\|pr>` | 에픽 코멘트 | 묶음의 반영 모드. `worktree` 가 처음 한 번 남기고, 그 뒤 에픽 값이 바뀌어도 이 묶음은 이 모드다 |
+| `ENGINE BUILD passed @ <HEAD>` / `ENGINE BUILD FAILED (<compile\|environment>) @ <HEAD>` | 에픽 코멘트 | 엔진 빌드 결과(8절) |
+| `MILESTONE PR: <주소> @ <HEAD>` / `MILESTONE PR CLOSED: <주소>` | 에픽 코멘트 | pr 모드의 PR 과, 병합 없이 닫힌 PR |
+| `MILESTONE ON MASTER` | 범위·에픽 코멘트 | master 쪽 커밋. 범위에는 `- master: <sha>`, `- merge: <그 범위의 통합 병합 sha>` (gds6-szil.24.14.8 CONTRACT) |
+| `MILESTONE FROZEN: ...` / `MILESTONE FREEZE REFUSED: HTTP <코드> ...` | 에픽 코멘트 | gds6 결과 동결 호출의 결과 |
 
 ## 2. `claunch milestone`
 
@@ -60,9 +67,13 @@ argparse 오류는 2.
 | `decision <범위> --url <주소> [--reason ...]` / `--clear` | 결정 대기 표시와 해제 |
 | `hold <범위> --reason <묻는 것>` / `--release [--reason <답 요지>]` | 사용자 질문 동안의 보류와 해제(6절) |
 | `adopt <범위> --commits <SHA...> --by <사람>` | 배정 전 커밋 채택의 사용자 승인 기록(6절) |
-| `confirm [--head <sha>]` | 모든 범위가 닫혔을 때만 「한 판 확인」 요청 |
-| `worktree --dir <dir>` | planner 의 repo 에서 통합 브랜치 워크트리를 만들거나 재사용 |
-| `planner [--set KEY=VALUE ...] [--by <세션>]` | 에픽의 planner 값을 보인다. `--set` 은 `candidate_test`·`command`·`server`·`repo`·`base_branch`·`integration_branch` 를 고치고 `PLANNER CHANGED` 코멘트를 남긴다. `--by` 기본값은 `CLAUNCH_SESSION` 이고 비면 거절한다 |
+| `confirm [--head <sha>]` | 모든 범위가 닫혔을 때만 「한 판 확인」 요청. 요청 코멘트에 `- build:` 줄(통과 또는 build not run). 에픽에 build_command 가 있으면 같은 HEAD 의 빌드가 통과해야 한다 |
+| `worktree --dir <dir>` | planner 의 repo 에서 통합 브랜치 워크트리를 만들거나 재사용. 묶음의 `LANDING MODE` 를 처음 한 번 남긴다. 새 통합 브랜치는 그 모드의 기준 master 에서 자른다(pr 이면 fetch 뒤 원격 기준 브랜치) |
+| `planner [--set KEY=VALUE ...] [--by <세션>]` | 에픽의 planner 값을 보인다. `--set` 은 `candidate_test`·`command`·`server`·`repo`·`base_branch`·`integration_branch`·`landing`·`build_command`·`remote` 를 고치고 `PLANNER CHANGED` 코멘트를 남긴다. `landing` 은 `local`·`pr` 만 받는다. `--by` 기본값은 `CLAUNCH_SESSION` 이고 비면 거절한다 |
+| `build --worktree <dir>` | 엔진 빌드(8절). 에픽에 build_command 가 없으면 돌지 않는다(not-run). 실패면 exit 1 |
+| `land --worktree <dir> [--new-pr]` | master 반영(8절). 「한 판 확인」이 닫혀야 돈다. exit 0 은 landed·pr-open |
+| `freeze [--by <세션>]` | `MILESTONE ON MASTER` 뒤 gds6 에 결과 동결 요청 |
+| `base [--no-fetch]` | 묶음의 반영 모드가 읽는 기준 master(local: 로컬 `refs/heads/<base>`, pr: fetch 뒤 `refs/remotes/<remote>/<base>`) |
 
 ### 한 번만 다른 시험 명령 — 보드의 에픽을 고친다
 
@@ -146,7 +157,10 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
 | `prepare` | `claunch milestone worktree` 로 통합 브랜치 워크트리를 만든다(스케줄러 소유). 그 경로로 첫 scan |
 | `dispatch` | 쌓인 사건 처리(워커 보고 → integrate·fail·decision), 배정(assign + 워커에게 메시), `state` 의 next 보고 |
 | `wake` | `par race`: 600초 타이머(주기적 재조회), `woke`(워커 메시 보고·사용자 지시), 사람·부모의 정지 선택(`criteria: [silent]` — 대시보드 알림을 만들지 않고 런 페이지·터미널 스트립에서 고른다, claunch-9s0qb) |
-| `confirm` | next 가 confirm 이면 `claunch milestone confirm` 과 사용자 알림 |
+| `build` | next 가 confirm 이면 먼저 `claunch milestone build`. 실패면 확인을 요청하지 않고 사용자에게 알린 뒤 답(재빌드)을 기다린다 |
+| `confirm` | `claunch milestone confirm` 과 사용자 알림(확인을 닫는 것이 master 반영 승인이다) |
+| `landing` | `loop`: `land` → landed 가 아니면 `land-wait`(600초 타이머, `land-woke`, 정지 선택의 race) |
+| `freeze` | `claunch milestone freeze` 결과를 사용자에게 알린다 |
 | `stopped` | 정지 기록. 범위·배정은 그대로 |
 
 병합에 성공하면 통합 브랜치를 다시 실측(scan)한다. 결정 질문 보고가 오면 그 범위만 결정 대기로
@@ -231,3 +245,63 @@ sched (coordinator, milestone-scheduler-v2)   ← 이슈 없음, 시작 입력 s
 보류와 채택 검사는 `milestone.py` 에 있다. 스케줄러가 hold 를 빠뜨려도 병합은 막히지 않으므로,
 워크플로 문구(`milestone-scheduler-v2` 의 dispatch)가 「묻기 전에 hold」를 적는다. 채택 검사는
 보드의 배정 시각과 git 의 작성 시각을 견주므로 문구와 무관하게 선다.
+
+## 8. 통합 뒤: 엔진 빌드, master 반영, 결과 동결 (claunch-mrfkg)
+
+사용자 결정: gds6 th-1a6429 m-b98ef0b3(두 반영 방식을 작업 모드로), m-44242d96(엔진 빌드는 빌드 서버
+준비 뒤), m-bb79cf94(원장 동기화 대신 계산 방식 — 동기화 단계는 없다). 값의 형식은 gds6-4e7m 의
+CONTRACT v1 이 정본이다.
+
+### 값
+
+| planner 키 | 뜻 | 없을 때 |
+|---|---|---|
+| `landing` | `local` 또는 `pr` | `local`. 다른 단어도 `local` 로 읽는다(Fleet 이 「local (기본값)」으로 보인다) |
+| `build_command` | 엔진 빌드 명령. 빌드 서버를 부르는 명령이어야 한다 | 빌드하지 않는다. 확인 요청이 「build not run」을 적는다 |
+| `remote` | pr 모드의 원격 | `origin` |
+
+묶음은 시작한 모드를 끝까지 쓴다: `worktree` 가 에픽에 `LANDING MODE` 를 처음 한 번 남기고,
+`milestone.landing_mode` 는 그 코멘트를 에픽 값보다 먼저 읽는다. 새 값은 다음 묶음부터다.
+
+### 기준 master
+
+`milestone.base_master(planner, mode)` 한 함수다. local 은 planner repo 의 `refs/heads/<base_branch>`,
+pr 은 `git fetch <remote> <base_branch>` 뒤 `refs/remotes/<remote>/<base_branch>`. gds6 의 시작점
+계산·상태 계산도 같은 규칙이다(gds6-4e7m CONTRACT v1).
+
+### 엔진 빌드
+
+- `claunch milestone build` 는 통합 HEAD 에서 build_command 를 한 번 실행한다. 이 머신에서
+  엔진을 직접 빌드하지 않는다 — 명령은 빌드 서버(Horde)를 부르는 것이고, 사용자가 서버를 준비할
+  때까지 에픽에 명령이 없다(gds6 는 이 키를 쓰지 않는다).
+- 실패는 두 종류다: `environment`(출력에 Windows 1455, C3859, C1076, C1060, out of memory 가
+  있다 — `milestone.ENVIRONMENT_SHORTAGE`)와 `compile`(그 밖). `environment` 는 범위 실패가 아니라
+  실패 수에 들지 않는다. 소스 줄 번호 `Foo.cpp(1455)` 는 1455 로 읽지 않는다.
+- 빌드가 실패한 HEAD 로는 `confirm` 이 거절한다. 스케줄러는 메모리를 비우려고 WSL 종료나 데몬
+  정지를 제안하거나 실행하지 않는다.
+
+### master 반영 (`land`)
+
+「한 판 확인」이 닫혀야(사람의 승인) 돈다. 열려 있으면 아무것도 쓰지 않고 `held`.
+
+| 모드 | 하는 일 | 결과 |
+|---|---|---|
+| local | 통합 HEAD 를 기준 브랜치에 `--no-ff` 로 병합한다. 임시 워크트리에서 병합한 뒤, 기준 브랜치를 체크아웃한 워크트리가 있으면 그곳을 `--ff-only` 로(미커밋 변경이 있으면 거절), 없으면 비교 후 교체(`update-ref <새> <이전>`)로 옮긴다. push 하지 않는다 | `landed`, `push_pending`(원격 기준 브랜치에 없는 커밋 수, 원격 ref 가 없으면 null). 에픽 코멘트에 `- push pending: n commits` |
+| pr | 첫 호출: 통합 브랜치를 명시 refspec 으로 push 하고 `gh pr create`. 다음 호출: `gh pr view` 로 병합을 감지한다 | `pr-open` / `landed`(master 는 PR 의 병합 커밋 — squash 면 squash 커밋) / `pr-closed`(병합 없이 닫힘, 한 번만 기록. 버리는 것은 사람의 일이고 `--new-pr` 이 새 PR 을 연다) |
+
+pr 모드에서 병합을 감지하면 로컬 기준 브랜치가 원격의 조상일 때만 원격 끝으로 fast-forward
+한다. 아니면 옮기지 않고 그 사실을 에픽 코멘트에 적는다.
+
+landed 가 되면 병합된 범위마다 `MILESTONE ON MASTER` / `- master: <sha>` / `- merge: <그 범위의
+MILESTONE MERGED 병합 sha>` 를, 에픽에 한 번 더 남긴다. 그 뒤 `land` 는 아무것도 쓰지 않는다.
+
+### 결과 동결 (`freeze`)
+
+`MILESTONE ON MASTER` 가 에픽에 있어야 한다. `POST <server>/w/<workspace>/api/rule-ledger/freeze`,
+본문 `{"milestone": <planner.milestone>, "by": <세션>}`. 200 이면 `MILESTONE FROZEN: frozen n,
+already m`, 오류 응답이면 `MILESTONE FREEZE REFUSED: HTTP <코드>` 를 남긴다. 같은 요청을 다시
+보내도 이미 동결된 것은 건너뛴다(gds6 쪽).
+
+시험: `tests/test_milestone.py` 의 claunch-mrfkg 절(모드마다 정상 경로와 빌드 실패, pr 의 병합
+없이 닫힘, landing 값이 없는 에픽, squash 병합의 master 커밋, 동결 호출), `tests/test_milestone_workflows.py`,
+`tests/test_workspec_milestone.py`(내보내기 값이 에픽과 Fleet 표시에 닿는다).
