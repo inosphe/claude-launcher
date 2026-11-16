@@ -519,8 +519,8 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 
 설정 `ctxsum`은 데몬 밖 호출만 제어한다(claunch-5cijd.7). 꺼져 있어도 규칙 배치(이슈·spawn), 닿음 기록, stack 정리는
 매 패스 실행한다. 주제 판정(Jev)과 묶음 요약(`llm:`)은 켜져 있을 때만 실행하고, 꺼져 있는 패스의 결과는
-`topics: null`이다. 구간 요약·누적 요약도 켜져 있을 때만 실행한다. `POST /api/ctxsum/tree/refresh`는 같은 규칙을 따르고,
-본문 `{"llm": true}`일 때만 꺼져 있어도 주제 판정과 묶음 요약을 실행한다. `tests/test_ctxsum_tree.py`의
+`topics: null`이다. 구간 요약·누적 요약도 켜져 있을 때만 실행한다. `POST /api/ctxsum/tree/refresh`도 같은 규칙을 따른다. 꺼져 있으면
+본문과 무관하게 Jev·LLM을 호출하지 않는다. `tests/test_ctxsum_tree.py`의
 `test_the_pass_without_llm_places_touches_and_stacks_and_calls_nothing`과
 `test_the_clock_runs_the_tree_pass_with_the_setting_off_and_no_llm`이 꺼진 상태의 Jev·LLM 호출 0회를 잰다.
 
@@ -627,7 +627,7 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 | | `{"node", "new_group": "<라벨>", "parent"?}`: 새 `g:user:<n>`을 만들어 그 안으로 옮긴다 | `{"node", "parent": "g:user:<n>"}` |
 | | `{"node": "g:topic:<n>"\|"g:user:<n>", "label"}`: 라벨 변경 | `{"node", "label"}` |
 | `POST /api/ctxsum/tree/bundles` | `{"node", "view"?(기본 unified), "force"?}` | `{"view", "node", "written", "summary"}`. 최신이면 호출 없이 `written: false` |
-| `POST /api/ctxsum/tree/refresh` | `{"bundles"?: false, "llm"?: true}` | `{"result": {"sessions", "placed", "topics": {"judged", "calls", "joined", "new", "errors"}, "touches", "stack": {"pushed", "removed"}, "bundles": {"due", "written", "calls", "errors"}}}` |
+| `POST /api/ctxsum/tree/refresh` | `{"bundles"?: false}` | `{"result": {"sessions", "placed", "topics": {"judged", "calls", "joined", "new", "errors"}, "touches", "stack": {"pushed", "removed"}, "bundles": {"due", "written", "calls", "errors"}}}` |
 
 - 이동할 수 있는 노드: `s:<세션>`, `g:topic:<n>`, `g:user:<n>`, `g:issue:<id>`. 대상이 될 수 있는 부모: `g:session:<세션>`,
   `g:topic:<n>`, `g:user:<n>`, `g:issue:<id>`, 최상위. 자기 가지 안으로의 이동은 400, 없는 노드는 404다.

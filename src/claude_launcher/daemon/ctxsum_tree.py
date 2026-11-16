@@ -1376,10 +1376,10 @@ async def h_tree(request: web.Request) -> web.Response:
 
 
 async def h_refresh(request: web.Request) -> web.Response:
-    """One pass now. With the ``ctxsum`` setting off it is the pass that
-    calls nothing outside the daemon (no Jev, no LLM); ``{"llm": true}``
-    asks for the whole pass anyway. ``{"bundles": false}`` leaves the group
-    summaries."""
+    """One pass now. It follows the ``ctxsum`` setting as the clock does:
+    off, it is the pass that calls nothing outside the daemon (no Jev, no
+    LLM), and nothing in the body turns those calls on. ``{"bundles":
+    false}`` leaves the group summaries."""
     tree: Tree = request.app["ctxsum_tree"]
     body = await _body(request)
     if body is None:
@@ -1387,9 +1387,9 @@ async def h_refresh(request: web.Request) -> web.Response:
 
     async def work():
         cfg = await asyncio.to_thread(store.daemon_config)
-        llm = bool(cfg.get(FEATURE)) or body.get("llm") is True
         return {"result": await tree.tick(
-            cfg, bundles=body.get("bundles", True) is not False, llm=llm)}
+            cfg, bundles=body.get("bundles", True) is not False,
+            llm=bool(cfg.get(FEATURE)))}
     return await _guard(work)
 
 

@@ -1259,7 +1259,7 @@ def test_the_clock_runs_the_tree_pass_only_while_the_feature_is_on(home, ledger,
 # --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
-def test_the_routes(home, monkeypatch, no_key, llm_fake):
+def test_the_routes(home, monkeypatch, no_key, llm_fake, jev_fake):
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     fleet = real_fleet()
 
@@ -1337,6 +1337,12 @@ def test_the_routes(home, monkeypatch, no_key, llm_fake):
             assert (resp.status, (await resp.json())["error"]) == (409, "summaries_off")
             body = await (await client.post("/api/ctxsum/tree/refresh")).json()
             assert body["result"]["topics"] is None and "bundles" not in body["result"]
+            # off, nothing in the body turns the calls on (REVIEW NOTE 23:35)
+            led.new_group("topic", "맥락 요약", created_by="jev", now=T0)
+            body = await (await client.post("/api/ctxsum/tree/refresh",
+                                            json={"llm": True, "bundles": True})).json()
+            assert body["result"]["topics"] is None and "bundles" not in body["result"]
+            assert jev_fake["calls"] == [] and llm_fake["prompts"] == []
             await asyncio.to_thread(store.set_daemon_field, "ctxsum", True)
             body = await (await client.post(
                 "/api/ctxsum/tree/bundles", json={"node": "g:session:s7341"})).json()
