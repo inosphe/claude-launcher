@@ -829,6 +829,10 @@ globalThis.CanvasPage = (() => {
       scrollback: true,
     });
     if (!link) {
+      // No transport to carry it (the control socket is down, or this page was
+      // given none): the grid that was just built would be a terminal nobody
+      // can feed, so it goes back rather than sitting idle in the tile.
+      try { term.dispose(); } catch { /* a stub with no dispose */ }
       t.term = null;
       return null;
     }
