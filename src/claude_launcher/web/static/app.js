@@ -54169,6 +54169,21 @@ function cflow2DebugBar(data, rows, post) {
   return bar;
 }
 
+/* A frame's label, with the call's own argument when the frame carries one.
+   A group member's frame keeps its `flow_fork` arguments in
+   `caller_env.params` (the daemon sends the frame as it stands), so a member
+   called for one issue can say which: without it every parallel member draws
+   the same path line and the panel reads as one frame repeated
+   (claunch-w43ra.1). Frames called without arguments print as they always
+   did — the label alone. */
+function cf2FrameLabel(row) {
+  const label = (row.definition || {}).label || row.node;
+  const params = ((row.frame || {}).caller_env || {}).params || {};
+  const key = params.issue || params.id
+    || (typeof params.key === "string" ? params.key.split("#").pop() : "");
+  return key ? `${label}[${key}]` : label;
+}
+
 function cflow2Callstack(data, post, live) {
   const rows = cflow2StackRows(data);
   const sec = cf2Section("Callstack", rows.length);
@@ -54192,8 +54207,8 @@ function cflow2Callstack(data, post, live) {
       path.unshift(row);
     }
     const line = el("span", "cf2-stack-path");
-    line.textContent = path.map((row) => row.definition.label || row.node).join(" › ");
-    line.title = path.map((row) => `${row.definition.label || row.node} (${row.instance})`).join(" › ");
+    line.textContent = path.map((row) => cf2FrameLabel(row)).join(" › ");
+    line.title = path.map((row) => `${cf2FrameLabel(row)} (${row.instance})`).join(" › ");
     paths.appendChild(line);
   }
   overview.append(paths, el("span", "cf2-stack-detail-label", "Details"));
@@ -54208,12 +54223,12 @@ function cflow2Callstack(data, post, live) {
     const state = document.createElement("details");
     state.dataset.cf2Key = `frame:${row.instance}`;
     const summary = el("summary", "cf2-stack-summary");
-    summary.title = `${n.label || row.node} · ${row.instance} · ${row.await || "running"}`;
+    summary.title = `${cf2FrameLabel(row)} · ${row.instance} · ${row.await || "running"}`;
     summary.appendChild(el("span", "cf2-type", n.type || "frame"));
-    summary.appendChild(el("span", "cf2-stack-label", n.label || row.node));
+    summary.appendChild(el("span", "cf2-stack-label", cf2FrameLabel(row)));
     summary.appendChild(el("span", "cf2-stack-status", row.await || "running"));
     state.appendChild(summary);
-    state.appendChild(el("div", "cf2-stack-name", n.label || row.node));
+    state.appendChild(el("div", "cf2-stack-name", cf2FrameLabel(row)));
     state.appendChild(el("div", "wf-note mono", `${row.instance}` +
       (row.role ? ` · ${row.role}` : "") + (row.parent ? ` · parent ${row.parent}` : " · root")));
     state.appendChild(el("div", "wf-note", "Frame state"));
