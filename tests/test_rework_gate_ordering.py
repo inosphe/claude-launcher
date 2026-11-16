@@ -43,6 +43,12 @@ STUB = {
     "review-report-thread": {"prompt": "review-report-thread",
                              "returns": {"ok": {"thread_id": "str?",
                                                 "invited": "bool?"}}},
+    # claunch-u3hmg: 손님 초대는 peer-review 답 뒤에 서는 별도 노드다. 같은
+    # 이유로 스텁한다 — 이 파일이 고정하는 것은 재심의 순서이고, 리뷰어가
+    # 답한 뒤 되감기 전에 초대가 서는지는 여기서 재지 않는다.
+    "review-invite": {"prompt": "review-invite",
+                      "returns": {"ok": {"reviewer": "str?", "invited": "bool?",
+                                         "why": "str?"}}},
     "confirm-landed": {"prompt": "confirm-landed",
                        "returns": {"ok": {"merge": "str", "tip": "str?"}}},
     "integration-request": {"prompt": "integration-request",
@@ -67,6 +73,7 @@ VALUES = {
     "rebase": {"tip": "abc"},
     "reviewer-ensure": {"code": 0},
     "review-report-thread": {"invited": True},
+    "review-invite": {"reviewer": "s7091-rev", "invited": True},
     "confirm-landed": {"merge": "m"},
     "integration-request": {"tip": "abc", "issues": ["i"]},
     "landed": {"tip": "abc", "merge": "m", "target": "master"},

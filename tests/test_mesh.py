@@ -2218,6 +2218,59 @@ def test_the_roster_is_filtered_before_it_is_built(home, tmp_path):
     asyncio.run(run())
 
 
+def test_the_roster_states_an_orphan_beside_its_null_parent(home, tmp_path):
+    """claunch-u3hmg: a null ``parent`` used to mean two different things.
+
+    A spawned member whose parent the roster cannot show and a session the
+    operator started both arrived with ``parent: null``, so a reader that
+    treated a null parent as "the operator started it" handed an orphan's
+    question to a session nobody had asked. The roster now states the parent it
+    could not carry, and the two rows differ.
+
+    Measured on mesh ``claunch`` before the change: 4 of 279 current members
+    were orphans, two of them live reviewers whose spawning lead had exited —
+    and they were handed another run's review question (s7358, 2026-11-16).
+    """
+    _register_py_harness()
+    mgr = _manager()
+    mm = MeshManager(mgr)
+    mm.create("m")
+
+    async def run():
+        from dataclasses import replace
+
+        for name in ("root", "gone", "kid"):
+            mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+        # parent the kid at a session that will leave the roster
+        mgr._sessions["kid"].sdef = replace(mgr._sessions["kid"].sdef, parent="gone")
+        for name, handle in (("root", "root"), ("gone", "lead"), ("kid", "rev")):
+            await mm.join("m", name, handle=handle)
+        mgr.kill("gone")
+        await _wait_exited(mgr.get("gone"))
+        mesh = mm.get("m")
+
+        rows = {r["handle"]: r for r in mm.mesh_info(mesh)["members"]}
+        # the operator's own session: a real root
+        assert rows["root"]["parent"] is None
+        assert rows["root"]["orphan_of"] is None
+        # the kid: no parent in this reading, but the record names the one it
+        # had, so a reader can tell it apart from a root. The value is the
+        # parent's SESSION NAME (that is what the record holds), not the
+        # handle the `parent` key carries — the two keys are different
+        # namespaces and joining them is what this asserts is not required.
+        assert rows["rev"]["parent"] is None
+        assert rows["rev"]["orphan_of"] == "gone"
+
+        # the killed member's own record, when it IS in the reading, carries
+        # no orphan mark — it has no parent, and that is a real answer
+        everyone = {r["handle"]: r for r in mm.mesh_info(mesh, state="all")["members"]}
+        assert everyone["lead"]["orphan_of"] is None
+
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_the_owed_ledger_takes_the_same_roster_filter(home, tmp_path):
     """The ledger is the larger of the two walks, and the least worth paying
     for a member that has ended: there is nothing left to nudge.

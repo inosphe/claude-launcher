@@ -3127,48 +3127,81 @@ def test_reviewer_is_released_at_auto_release_and_recycled_on_new_task():
 
 
 def test_the_review_report_thread_is_opened_and_the_reviewer_invited():
-    """claunch-ui7wj (사용자 지시): 리뷰어의 보고 채널을 요청 세션의 쓰레드로
-    옮긴다. 워크플로가 그 쓰레드를 열고(thread_open) 그 자리에서 리뷰어를
-    손님으로 초대하며(thread_invite), peer-review ask와 스폰 task 문안이 그
-    쓰레드를 보고 자리로 지목한다.
+    """claunch-ui7wj (사용자 지시) + claunch-u3hmg: 리뷰어의 보고 채널을 요청
+    세션의 쓰레드로 옮긴다. 워크플로가 그 쓰레드를 열고(thread_open),
+    **답한 리뷰어**를 손님으로 초대하며(thread_invite), peer-review ask와 스폰
+    task 문안이 그 쓰레드를 보고 자리로 지목한다.
 
-    세 노드의 순서가 규칙이다: reviewer-ensure가 리뷰어 이름을 내고(초대
-    대상), review-report-thread가 그 이름으로 쓰레드를 열어 초대하며,
-    peer-review의 ask 문안이 그 thread_id를 실어야 한다.
+    두 노드가 맡은 자리가 갈린다(claunch-u3hmg): review-report-thread는
+    쓰레드를 열기만 하고, review-invite가 peer-review의 답(`by`)을 읽어
+    손님을 세운다. 초대를 앞 노드에 두면 손님과 실제 응답자가 갈린다 —
+    실측(s7358): 16:34:40에 s6557을 초대했는데 ask는 s6551-rev에게 갔고
+    16:34:58에 두 번째 손님이 붙어 쓰레드에 리뷰어가 둘이 됐다.
     """
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
     nodes = doc["nodes"]
     open_ = _words(nodes["review-report-thread"]["prompt"])
+    invite = _words(nodes["review-invite"]["prompt"])
     # the thread is opened by this workflow, not by the reviewer
-    assert "thread_open" in open_ and "thread_invite" in open_
-    # the invite target is reviewer-ensure's own return value -- not a guess
-    assert "${result['reviewer-ensure'].value.reviewer}" in open_
-    assert "no reviewer to invite" in open_
-    # idempotent: the same run re-enters this node every round, so an existing
-    # guest is never invited twice (thread_list first)
-    assert "thread_list" in open_ and "이미" in open_
+    assert "thread_open" in open_
+    # ...and opening it does NOT invite: the target is not knowable yet
+    assert "thread_invite" not in open_
+    assert "이 노드는 쓰레드를 열기만 한다" in open_
     # a thread the run already opened is reused, not reopened
     assert "data.review_thread.thread_id" in open_
     # a thread failure is not the review's failure
     assert "이 노드를 fail로 끝내지 않는다" in open_
+    # the invite target is the session that ANSWERED peer-review -- read off
+    # the answer's `by`, never a guess made before the question opens
+    assert "${result['peer-review'].value.by}" in invite
+    assert "${result['reviewer-ensure'].value.reviewer}" not in invite
+    assert "unanswered" in invite
+    # a handle is not a session name: the roster maps one to the other
+    # (measured: `no session 's6535-rev' on this daemon`)
+    assert "claunch mesh members" in invite
+    assert "thread_invite" in invite and "thread_list" in invite
+    assert "이미" in invite  # idempotent: an existing guest is not re-invited
     # the same-daemon limit is an invariant, not a defect to work around
     # (user decision on th-885c2d)
-    assert "제약 불변식: 손님은 같은 데몬의 세션뿐이다" in open_
-    assert "대신할 다른 세션을 지어내지 않는다" in open_
-    assert "이 노드의 범위 밖이다" in open_
+    assert "제약 불변식: 손님은 같은 데몬의 세션뿐이다" in invite
+    assert "대신할 다른 세션을 지어내지 않는다" in invite
     # the report lands in the thread after the board comment, never instead
     ask = _words(nodes["peer-review"]["ask"]["prompt"])
     assert "thread_reply" in ask and "data.review_thread.thread_id" in ask
     assert "보드가 정본" in ask
+    # ...and the reviewer is told the invite arrives after its answer
+    assert "손님 초대는 네 답 뒤에 온다" in ask
     # the spawned reviewer is told its reporting channel before it is invited
     spawn = _words(nodes["reviewer-ensure"]["prompt"])
     assert "보고 채널" in spawn and "review-report-thread" in spawn
-    # the workflow carries the value between the two nodes
+    assert "손님 초대는 네가 답한 뒤에 온다" in spawn
+    # the workflow carries the value between the nodes
     assert doc["data"]["review_thread"] == {"thread_id": None, "reviewer": None,
                                             "invited": False, "why": None}
     assert nodes["review-report-thread"]["returns"]["ok"] == {
-        "thread_id": "str?", "reviewer": "str?", "invited": "bool?", "why": "str?"}
+        "thread_id": "str?", "why": "str?"}
+    assert nodes["review-invite"]["returns"]["ok"] == {
+        "reviewer": "str?", "invited": "bool?", "why": "str?"}
     assert nodes["review-report-thread"]["effects"] == ["thread.write"]
+    assert nodes["review-invite"]["effects"] == ["thread.write"]
+
+
+def test_reviewer_ensure_returns_a_session_name_not_a_handle():
+    """claunch-u3hmg 축①: reviewer-ensure가 내는 `reviewer` 값은 세션 이름이다.
+    핸들은 메시 안에서만 유일하고 thread_invite는 세션 이름만 받으므로,
+    핸들을 그대로 넘기면 초대가 404가 된다. 관계 주석을 값에 붙이지도 않는다 —
+    필드는 값 하나이고, 설명이 붙으면 다음 노드가 그 문자열을 이름으로 쓴다.
+    """
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    ensure = _words(doc["nodes"]["reviewer-ensure"]["prompt"])
+    assert "`reviewer` 필드에는 세션 이름을 넣는다 — 핸들이 아니다" in ensure
+    assert "claunch mesh members" in ensure
+    assert "관계 주석" in ensure
+    # a name it cannot resolve is left empty, never guessed
+    assert "`reviewer`를 비우고" in ensure
+    # the schema still declares the one string field
+    assert doc["nodes"]["reviewer-ensure"]["returns"]["ok"] == {
+        "code": "int", "reviewer": "str?", "profile": "str?"}
 
 
 def test_the_review_thread_stands_between_reviewer_ensure_and_peer_review():
@@ -3193,7 +3226,7 @@ def test_the_review_thread_stands_between_reviewer_ensure_and_peer_review():
 
     # the wrapper seq carries the bind, the task inside it is the node the
     # reviewer-ensure value flows from
-    positions = [-1] * 3
+    positions = [-1] * 4
     for i, cid in enumerate(seq.get("children")):
         n = chart.node(cid)
         mine = [n.label or n.id, first_child_label(cid)]
@@ -3205,9 +3238,52 @@ def test_the_review_thread_stands_between_reviewer_ensure_and_peer_review():
             assert getattr(n, "bind", None) == "review_thread", n.props
         if "peer-review-loop" in mine:
             positions[2] = i
+        # claunch-u3hmg: the invite reads peer-review's answer, so it can only
+        # stand after the ask, never before it
+        if (n.label or n.id) == "review-invite":
+            positions[3] = i
     assert all(p >= 0 for p in positions), (order, positions)
     assert positions == sorted(positions), (order, positions)
 
+
+def test_review_invite_does_not_overwrite_the_thread_id():
+    """claunch-u3hmg: ``review-invite``가 ``review_thread``에 bind하지 않는다.
+
+    ``bind``는 변수를 통째로 바꾼다. 초대 노드가 ``{reviewer, invited, why}``를
+    내는데 그것을 같은 변수에 bind하면 ``thread_id``가 사라지고, **다음 회차**의
+    peer-review ask가 그 줄을 값 없이 렌더한다 — 쓰레드는 열려 있는데 리뷰어는
+    「쓰레드 없음」으로 읽는다. 그래서 ``review_thread``의 유일한 writer는
+    ``review-report-thread``를 감싼 seq 하나다.
+    """
+    chart = _chart()
+    submit = next(n for n in chart.nodes.values() if (n.label or "") == "submit")
+    seq = chart.node(submit.get("child"))
+
+    def walk(cid):
+        node = chart.node(cid)
+        yield node
+        for child in node.get("children") or []:
+            yield from walk(child)
+        child = node.get("child")
+        if child:
+            yield from walk(child)
+        # `on` handlers are separate sub-trees of the node that declares them
+        for handler in (node.on or {}).values():
+            yield from walk(handler)
+
+    all_nodes = list(walk(seq.id))
+    # both invite sites exist: the loop's changes branch and the post-loop one.
+    # Missing the `on`-handler half here would make this test green while the
+    # rework path lost its invite (claunch-u3hmg).
+    invites = [n for n in all_nodes if (n.label or n.id) == "review-invite"]
+    assert len(invites) == 2, [n.id for n in invites]
+    # exactly one node writes the variable, and it is not either of them
+    writers = [n for n in all_nodes if getattr(n, "bind", None) == "review_thread"]
+    assert len(writers) == 1, [n.label or n.id for n in writers]
+    assert writers[0] not in invites
+    inside = [chart.node(c).label or chart.node(c).id
+              for c in writers[0].get("children") or []]
+    assert inside == ["review-report-thread"], inside
 
 # -- claunch-qmnek: the bind is executed, not just written in the yaml ------
 
@@ -3309,12 +3385,9 @@ def test_the_submit_bind_really_fills_the_review_thread(tmp_path, monkeypatch):
     """
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     st, state = _review_thread_run(
-        tmp_path, {"thread_id": "th-bind-1", "reviewer": "s6535-rev",
-                   "invited": True})
+        tmp_path, {"thread_id": "th-bind-1"})
     # (1) the run data carries the node's return value
-    assert state["data"]["review_thread"] == {"thread_id": "th-bind-1",
-                                              "reviewer": "s6535-rev",
-                                              "invited": True}
+    assert state["data"]["review_thread"] == {"thread_id": "th-bind-1"}
     # (2) and the question the reviewer reads names that thread
     [ask] = st["asks"]
     assert ask["label"] == "peer-review"
@@ -3335,9 +3408,8 @@ def test_a_thread_that_could_not_be_opened_leaves_the_ask_unresolved(
     """
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     st, state = _review_thread_run(
-        tmp_path, {"thread_id": None, "invited": False,
-                   "why": "thread_open refused"})
-    assert state["data"]["review_thread"] == {"thread_id": None, "invited": False,
+        tmp_path, {"thread_id": None, "why": "thread_open refused"})
+    assert state["data"]["review_thread"] == {"thread_id": None,
                                               "why": "thread_open refused"}
     [ask] = st["asks"]
     assert _report_thread_line(ask["prompt"]) == "${data.review_thread.thread_id}"

@@ -358,6 +358,29 @@ ask:
   direct-changes / skip, reason 필수)로 받는다 — 리뷰 없이 지나가는 경우가
   기본값이 아니라 기록된 선택이 된다. 사람의 답은 해소 단계와 관계없이 적용되고,
   질문을 받고 있던 응답자에게는 질문이 닫혔다는 `fyi` 메시지가 간다.
+
+#### 응답자 위계에서 고아 제외 (claunch-u3hmg)
+
+`from`의 `scope`는 메시 명부가 출판하는 위계로 풀린다(`cflow/responders.py`). 명부의
+행은 `parent`(가장 가까운 *등록된* 조상의 핸들)와 함께 `orphan_of`를 싣는다 — 이
+읽기가 실을 수 없는 부모가 기록에는 있는 경우다. 둘은 다른 사실이고, 합치면 라우팅이
+틀린다.
+
+- **왜 갈라야 하는가.** 명부의 기본 `state=current`는 failed·archived 멤버를 빼므로,
+  스폰한 리드가 종료된 리뷰어는 `parent: null`로 도착한다. 그것은 오퍼레이터가 직접
+  띄운 세션과 똑같은 모양이고, `sibling`·`root`의 정의(「부모가 없으면 오퍼레이터의
+  root」)가 그 둘을 함께 집었다. 실측: 메시 `claunch`의 현재 멤버 279명 중 4명이 그
+  모양이었고, 그중 둘(살아 있는 리뷰어)이 s7358의 리뷰 질문을 받았다(2026-11-16).
+- **규칙.** `orphan_of`가 있는 멤버는 `sibling`에서도 `root`에서도 빠진다 —
+  `collateral`이다. root가 안전한 이유(오퍼레이터가 띄웠으므로 어떤 런도 그것을 만들지
+  못했다)는 스포너가 떠난 세션에 대해서는 서지 않는다.
+- **남는 관계 하나.** 같은 잃어버린 부모의 두 고아는 서로 형제다. 그 스폰 간선은
+  실제로 있었고, 부모의 부재가 그 간선을 남의 것으로 만들지 않는다.
+- **값의 출처.** `daemon/mesh.py`가 멤버 행에 실을 때 세션 정의의 `parent`·`orphan_of`를
+  읽는다(`_orphan_of`). 필터된 명부만 보는 독자는 나머지를 볼 수 없으므로, 두 번째
+  읽기를 시키지 않고 답에 함께 싣는다. 이 필드가 없는(예전) 데몬의 명부는 지금까지대로
+  읽힌다 — 모든 null 부모가 root다.
+
 - `urgent`(claunch-x76l8.1): `true`/`false` 리터럴만 받는다(기본 `false`). 켜진 ask가
   `human` 해소 단계에 들어가면 웹 대시보드가 그 질문을 알림 채널에 올린다 — 코너
   카드(답 버튼, 클릭 시 런을 모는 세션의 터미널로 이동), 알림 기록의 「Waiting on
@@ -4298,32 +4321,52 @@ PR은 닫고 브랜치는 지웠다.
   리뷰어는 응답자 판정이 0으로 닿아 그대로 다시 쓰이고, 다른 profile로 바꿔
   세우지 않는다.
 
-## 10b-1. 리뷰 보고 쓰레드 (improv-worker-v2, claunch-ui7wj)
+## 10b-1. 리뷰 보고 쓰레드 (improv-worker-v2, claunch-ui7wj / claunch-u3hmg)
 
 리뷰어의 판정은 보드 코멘트(`REVIEWED: pass @ <tip>` / `CHANGES REQUESTED @ <tip>:
 <무엇을>`)와 `flow_answer`가 정본이다. 그 위에 사용자가 그 판정을 읽는 창을 하나 더
-두는 것이 이 노드다: `submit` seq 안에서 `reviewer-ensure` 바로 뒤, `peer-review-loop`
-바로 앞에 서는 `review-report-thread`.
+두는 것이 이 기능이다. 두 노드가 자리를 나눈다:
 
-- 쓰레드를 여는 것은 리뷰어가 아니라 워커 워크플로다(`thread_open`). 소유자는 워커
-  세션이고 제목은 `리뷰 보고 — <주 이슈 id>`다.
-- 초대 대상은 `reviewer-ensure`의 반환값(`result['reviewer-ensure'].value.reviewer`)이다.
-  없으면 초대하지 않고 `no reviewer to invite`를 사유로 남긴다 — 다른 세션을 지어내지
-  않는다.
-- 같은 런이 회차마다 이 노드에 다시 서므로 **초대 전에 `thread_list`의 `guests`로 이미
-  손님인지 확인한다.** 이미 쓰레드가 있으면(`data.review_thread.thread_id`) 새로 열지
-  않는다 — 쓰레드는 런 하나에 하나이고 회차를 넘어 유지된다.
-- 결과는 `data.review_thread: {thread_id, reviewer, invited, why}`에 묶이고, `peer-review`
-  ask의 「보고 쓰레드」 줄과 리뷰어 스폰 task의 「보고 채널」 절이 그 값을 읽는다. 리뷰어는
-  보드 코멘트를 남긴 **뒤에** 같은 판정을 그 쓰레드에 `thread_reply`로 적는다(순서는
-  착지 확인 4가 시각으로 짝짓는 규칙이라 바뀌지 않는다).
+- `review-report-thread` — `submit` seq 안에서 `reviewer-ensure` 바로 뒤,
+  `peer-review-loop` 바로 앞. **쓰레드를 열기만 한다**(`thread_open`). 소유자는 워커
+  세션이고 제목은 `리뷰 보고 — <주 이슈 id>`다. 이미 열린 쓰레드가 있으면
+  (`data.review_thread.thread_id`) 새로 열지 않는다 — 쓰레드는 런 하나에 하나이고
+  회차를 넘어 유지된다.
+- `review-invite` — `peer-review-loop` **뒤**, `merge-approval` 앞. peer-review 답의
+  `by`(응답자 핸들)를 읽어 그 세션을 손님으로 세운다(`thread_invite`).
+
+**초대가 ask 뒤에 서는 이유(claunch-u3hmg).** 초대 대상을 ask 전에 정하려면 추측해야
+한다. `reviewer-ensure`는 「질문이 갈 만한 곳」을 재지만 그 답은 `peer-review`가
+그룹을 훑은 뒤에야 확정되고, 그룹이 비면 다음 그룹으로 넘어간다. 실측(s7358,
+2026-11-16): 16:34:40에 `s6557`을 초대했는데 16:34:47의 ask는 `s6551-rev`에게 갔고,
+16:34:58에 두 번째 손님이 붙어 쓰레드에 리뷰어가 둘이 됐다. 지금은 답한 세션 하나만
+손님이 된다.
+
+**핸들 대신 세션 이름(claunch-u3hmg).** `thread_invite`는 세션 이름만 받는다 —
+`daemon/threads_api.py`의 `known()`이 세션 이름으로 조회하고, 명부의 핸들
+(`s6535-rev` 같은 값)을 그대로 넘기면 `no session 's6535-rev' on this daemon` 404가
+난다. 그래서 `reviewer-ensure`의 `reviewer` 필드와 `review-invite`가 읽는 값은 둘 다
+세션 이름이고, 핸들에서 이름을 얻는 길은 `claunch mesh members <메시>`다. 관계 주석
+(`s6535-rev (sibling)`)은 산문에만 적고 필드에는 넣지 않는다.
+
+- 답이 `unanswered`이면(무응답 통과) 초대하지 않고 그 사유를 남긴다 — 다른 세션을
+  지어내지 않는다. 같은 런이 회차마다 다시 서므로 **초대 전에 `thread_list`의
+  `guests`로 이미 손님인지 확인한다.**
+- 결과는 `data.review_thread: {thread_id, reviewer, invited, why}`에 모인다. `thread_id`는
+  `review-report-thread`가 bind하는 유일한 값이고(`bind`는 변수를 통째로 바꾸므로
+  `review-invite`는 bind하지 않는다 — 덮으면 다음 회차의 ask가 쓰레드 없이 렌더된다),
+  `reviewer`·`invited`·`why`의 실제 값은 각 노드의 반환값에 있다. `peer-review` ask의
+  「보고 쓰레드」 줄과 리뷰어 스폰 task의 「보고 채널」 절이 그 `thread_id`를 읽는다. 리뷰어는
+  ① 보드 코멘트 ② `answer` ③ 초대 블록이 온 뒤 `thread_reply` 순서로 적는다 — 초대가
+  답 뒤에 오므로 **그 회차에는 아직 손님이 아니다.** 보드 코멘트를 답보다 먼저 남기는
+  순서는 착지 확인 4가 시각으로 짝짓는 규칙이라 바뀌지 않는다.
 - **제약 불변식(사용자 결정, th-885c2d): 손님은 같은 데몬의 세션뿐이다.** `threads/store.py`
   의 저장소가 데몬 한 대의 SQLite 파일이고 `daemon/threads_api.py`의 `h_invite`가
   `known()` 밖의 이름을 404로 거절한다. 원격 편성 리뷰어는 초대할 수 없고, 그것은 결함이
   아니라 이 기능의 제약이다 — 워커는 초대를 포기하고 404 문구를 `why`에 적으며, 리뷰는
   보드 코멘트·`answer` 경로로 계속한다. 원격 리뷰어까지 넓히는 일은 쓰레드 저장소를
   데몬 너머로 넓히는 별개 작업이다.
-- 쓰레드를 열지 못해도(도구 없음, 데몬 무응답) 이 노드는 `ok`로 끝난다 — 쓰레드 실패가
+- 쓰레드를 열지 못해도(도구 없음, 데몬 무응답) 두 노드 모두 `ok`로 끝난다 — 쓰레드 실패가
   리뷰를 막지 않는다. 그 회차는 ask의 「보고 쓰레드」 줄이 값 없이 렌더되고, 리뷰어는
   그 줄을 「쓰레드 없음」으로 읽는다.
 
