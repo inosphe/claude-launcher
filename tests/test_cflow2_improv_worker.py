@@ -1247,9 +1247,9 @@ def test_delegation_points():
 def test_every_task_declares_effects():
     for n in _chart().nodes.values():
         if n.type == "task":
-            # ask-user's ask-pose (ask-common) only waits for the answer; it
-            # declares that with an explicit ``effects: []``
-            if (n.props.get("ask") or {}).get("brief") and n.props.get("effects_declared"):
+            # An ask can only wait for an answer and explicitly declare no
+            # effects. Missing effects declarations are still rejected.
+            if n.props.get("ask") and n.props.get("effects_declared"):
                 continue
             assert n.props.get("effects"), n.label
 
