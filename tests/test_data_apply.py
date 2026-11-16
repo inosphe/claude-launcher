@@ -6,6 +6,7 @@ Every database here is a temp file under tmp_path; nothing reaches real data.
 from __future__ import annotations
 
 import json
+import shlex
 import sqlite3
 import sys
 import textwrap
@@ -304,9 +305,18 @@ def fake(monkeypatch):
 
 def _ns(**kw):
     base = dict(measurement=None, proposal=None, approved_by=None, backup=None,
-                issue=None, json=False, work_dir=None)
+                measurement_sha256=None, issue=None, json=False, work_dir=None)
     base.update(kw)
     return SimpleNamespace(**base)
+
+
+def _run_card(text: str) -> int:
+    """Run exactly what an accepted card types: parse its command text."""
+    from claude_launcher import cli
+
+    argv = shlex.split(text)
+    assert argv[:3] == ["claunch", "data-apply", "run"]
+    return cli_data_apply._cmd_run(cli.build_parser().parse_args(argv[1:]))
 
 
 def test_cli_card_accept_run_comment(setup, fake, monkeypatch, capsys):
@@ -320,15 +330,13 @@ def test_cli_card_accept_run_comment(setup, fake, monkeypatch, capsys):
     assert "--proposal" in row["text"] and "백업 경로: " in row["why"]
 
     # not accepted yet: refused, nothing written
-    assert cli_data_apply._cmd_run(_ns(definition=str(d),
-                                       proposal=str(tmp_path / "apply.proposal.json"))) == 1
+    assert _run_card(row["text"]) == 1
     assert "수락되지 않았다" in capsys.readouterr().err
     assert not (tmp_path / "bk.bak").exists()
 
     row.update(state="accepted", decided_by="user", decided_at="t1")
     monkeypatch.delenv("CLAUNCH_SESSION")          # the user's shell runs it
-    rc = cli_data_apply._cmd_run(_ns(definition=str(d),
-                                     proposal=str(tmp_path / "apply.proposal.json")))
+    rc = _run_card(row["text"])
     assert rc == 0
     assert (tmp_path / "bk.bak").exists()
     assert _rows(db, "SELECT count(*) FROM ledger") == [(2,)]
@@ -339,8 +347,7 @@ def test_cli_card_accept_run_comment(setup, fake, monkeypatch, capsys):
     assert result["status"] == "PASS"
 
     # the same card does not run twice
-    assert cli_data_apply._cmd_run(_ns(definition=str(d),
-                                       proposal=str(tmp_path / "apply.proposal.json"))) == 1
+    assert _run_card(row["text"]) == 1
     assert "이미" in capsys.readouterr().err
 
 
@@ -369,3 +376,124 @@ def test_cli_registers_data_apply():
     parser = cli.build_parser()
     args = parser.parse_args(["data-apply", "run", "x.yaml", "--proposal", "p.json"])
     assert args.func is cli_data_apply._cmd_run
+
+
+# --------------------------------------------------------------------- #
+# claunch-muovd: multiset row count, card bound to backup and measurement
+# --------------------------------------------------------------------- #
+def _db_with(path: Path, sql: str) -> Path:
+    conn = sqlite3.connect(str(path))
+    conn.executescript(sql)
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_rows_written_counts_a_duplicate_row_in_a_table_without_a_key(tmp_path):
+    base = "CREATE TABLE log(rule TEXT, n INTEGER); INSERT INTO log VALUES ('r1', 1), ('r2', NULL);"
+    before = _db_with(tmp_path / "before.db", base)
+    after = _db_with(tmp_path / "after.db",
+                     base + "INSERT INTO log VALUES ('r1', 1), ('r2', NULL);")
+    assert apply_run.rows_written(before, after) == 2
+    assert apply_run.rows_written(after, before) == 2
+
+
+def test_rows_written_counts_an_update_twice_and_no_change_as_zero(tmp_path):
+    base = "CREATE TABLE t(a TEXT, b TEXT); INSERT INTO t VALUES ('x', 'y'), ('x', 'y');"
+    before = _db_with(tmp_path / "before.db", base)
+    same = _db_with(tmp_path / "same.db", base)
+    upd = _db_with(tmp_path / "upd.db", base + "UPDATE t SET b='z' WHERE rowid=1;")
+    assert apply_run.rows_written(before, same) == 0
+    assert apply_run.rows_written(before, upd) == 2
+
+
+def _propose(setup, fake, monkeypatch):
+    tmp_path, db, d = setup
+    monkeypatch.setenv("CLAUNCH_SESSION", "s-test")
+    monkeypatch.setenv("CLAUNCH_SCRATCH", str(tmp_path / "scratch"))
+    assert cli_data_apply._cmd_measure(_ns(definition=str(d))) == 0
+    assert cli_data_apply._cmd_propose(_ns(definition=str(d), backup=str(tmp_path / "bk.bak"))) == 0
+    row = fake.rows["sh-abc123"]
+    row.update(state="accepted", decided_by="user", decided_at="t1")
+    monkeypatch.delenv("CLAUNCH_SESSION")
+    return row
+
+
+def test_card_command_carries_backup_and_measurement_hash(setup, fake, monkeypatch):
+    tmp_path, db, d = setup
+    row = _propose(setup, fake, monkeypatch)
+    argv = shlex.split(row["text"])
+    msha = apply_run._sha256_file(tmp_path / "apply.measure.json")
+    assert argv[argv.index("--backup") + 1] == str((tmp_path / "bk.bak").resolve())
+    assert argv[argv.index("--measurement-sha256") + 1] == msha
+    p = json.loads((tmp_path / "apply.proposal.json").read_text(encoding="utf-8"))
+    assert p["measurement_sha256"] == msha
+
+
+def test_run_refuses_a_proposal_whose_backup_changed_after_acceptance(setup, fake, monkeypatch, capsys):
+    tmp_path, db, d = setup
+    row = _propose(setup, fake, monkeypatch)
+    ppath = tmp_path / "apply.proposal.json"
+    p = json.loads(ppath.read_text(encoding="utf-8"))
+    p["backup"] = str(tmp_path / "elsewhere.bak")
+    ppath.write_text(json.dumps(p), encoding="utf-8")
+    assert _run_card(row["text"]) == 1
+    assert "백업 경로" in capsys.readouterr().err
+    assert not (tmp_path / "bk.bak").exists() and not (tmp_path / "elsewhere.bak").exists()
+    assert _rows(db, "SELECT name FROM sqlite_master WHERE name='ledger'") == []
+
+
+def test_run_refuses_a_measurement_changed_after_the_card(setup, fake, monkeypatch, capsys):
+    tmp_path, db, d = setup
+    row = _propose(setup, fake, monkeypatch)
+    mpath = tmp_path / "apply.measure.json"
+    m = json.loads(mpath.read_text(encoding="utf-8"))
+    m["written_total"] = 0          # e.g. a re-measure that changed the card's numbers
+    mpath.write_text(json.dumps(m), encoding="utf-8")
+    assert _run_card(row["text"]) == 1
+    assert "측정 기록이 카드를 올린 뒤에 바뀌었다" in capsys.readouterr().err
+    assert not (tmp_path / "bk.bak").exists()
+    assert _rows(db, "SELECT name FROM sqlite_master WHERE name='ledger'") == []
+
+
+def test_run_refuses_a_card_command_without_the_bound_values(setup, fake, monkeypatch, capsys):
+    tmp_path, db, d = setup
+    _propose(setup, fake, monkeypatch)
+    rc = cli_data_apply._cmd_run(_ns(definition=str(d),
+                                     proposal=str(tmp_path / "apply.proposal.json")))
+    assert rc == 1 and "--measurement-sha256" in capsys.readouterr().err
+
+
+def test_a_card_is_claimed_once_even_by_two_shells_at_once(setup, fake, monkeypatch, capsys):
+    """Two shells start the same accepted card: both pass the used_at read,
+    only one may get past the claim. Simulated by claiming between them."""
+    tmp_path, db, d = setup
+    row = _propose(setup, fake, monkeypatch)
+    ppath = tmp_path / "apply.proposal.json"
+    real = cli_data_apply._approval
+
+    def approval_then_other_shell_claims(*a, **kw):
+        out = real(*a, **kw)                 # this shell read used_at: empty
+        cli_data_apply._claim_card(ppath)    # the other shell claims first
+        return out
+
+    monkeypatch.setattr(cli_data_apply, "_approval", approval_then_other_shell_claims)
+    assert _run_card(row["text"]) == 1
+    assert "이미 실행됐다" in capsys.readouterr().err
+    assert not (tmp_path / "bk.bak").exists()
+    assert _rows(db, "SELECT name FROM sqlite_master WHERE name='ledger'") == []
+
+
+def test_a_card_refused_before_writing_is_still_spent(setup, fake, monkeypatch, capsys):
+    """claunch-muovd decision: the card is spent before the target is checked."""
+    tmp_path, db, d = setup
+    row = _propose(setup, fake, monkeypatch)
+    conn = sqlite3.connect(str(db))
+    conn.execute("INSERT INTO rules VALUES ('r9','new')")   # drift after measure
+    conn.commit()
+    conn.close()
+    assert _run_card(row["text"]) == 1
+    capsys.readouterr()
+    assert (tmp_path / "apply.proposal.json.used").exists()
+    assert _run_card(row["text"]) == 1
+    assert "이미" in capsys.readouterr().err

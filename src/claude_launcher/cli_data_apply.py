@@ -136,8 +136,12 @@ def _cmd_propose(args) -> int:
         return _err(str(exc))
     backup = Path(args.backup).resolve() if args.backup else apply_run.default_backup_path(defn.db)
     ppath = _sidecar(defn, "proposal")
+    msha = apply_run._sha256_file(mpath)
+    # The card's command carries the backup path and the measurement's hash, so
+    # what the user accepted is what run checks: a later edit of the proposal
+    # record or of the measurement file no longer matches the accepted text.
     cmd = ["claunch", "data-apply", "run", str(defn.path), "--measurement", str(mpath.resolve()),
-           "--proposal", str(ppath)]
+           "--measurement-sha256", msha, "--backup", str(backup), "--proposal", str(ppath)]
     text = shlex.join(cmd)
     why = apply_run.card_text(m, backup)
     try:
@@ -152,6 +156,7 @@ def _cmd_propose(args) -> int:
         "text": text,
         "backup": str(backup),
         "definition_sha256": defn.sha256,
+        "measurement_sha256": msha,
         "created_at": row.get("created_at"),
         "used_at": None,
     }
@@ -161,7 +166,22 @@ def _cmd_propose(args) -> int:
     return 0
 
 
-def _approval(args, defn) -> "tuple[str, Path, Path | None]":
+def _used_marker(ppath: Path) -> Path:
+    return ppath.with_name(ppath.name + ".used")
+
+
+def _claim_card(ppath: Path) -> None:
+    """Spend the card atomically: create ``<proposal>.used`` with O_EXCL."""
+    marker = _used_marker(ppath)
+    try:
+        fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        raise ApplyError(f"이 카드는 이미 실행됐다 ({marker}) — 다시 propose 한다") from None
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(apply_run._now() + "\n")
+
+
+def _approval(args, defn, mpath: Path) -> "tuple[str, Path, Path | None]":
     """``(executor, backup, proposal path)`` or ApplyError."""
     if args.proposal:
         ppath = Path(args.proposal)
@@ -171,8 +191,19 @@ def _approval(args, defn) -> "tuple[str, Path, Path | None]":
             raise ApplyError(f"제안 기록을 읽을 수 없다: {ppath}: {exc}") from exc
         if p.get("used_at"):
             raise ApplyError(f"이 카드는 이미 {p['used_at']} 에 실행됐다 — 다시 propose 한다")
+        if _used_marker(ppath).exists():
+            raise ApplyError(f"이 카드는 이미 실행됐다 ({_used_marker(ppath)}) — 다시 propose 한다")
         if p.get("definition_sha256") != defn.sha256:
             raise ApplyError("적용 정의 파일이 카드를 올린 뒤에 바뀌었다 — 다시 measure·propose 한다")
+        if not args.backup or not args.measurement_sha256:
+            raise ApplyError("카드 명령에 --backup·--measurement-sha256 이 없다 — 다시 propose 한다")
+        backup = Path(args.backup).resolve()
+        if str(backup) != p.get("backup"):
+            raise ApplyError(f"수락된 카드의 백업 경로({backup})가 제안 기록({p.get('backup')})과 다르다")
+        if args.measurement_sha256 != p.get("measurement_sha256"):
+            raise ApplyError("수락된 카드의 측정 해시가 제안 기록과 다르다 — 다시 propose 한다")
+        if apply_run._sha256_file(mpath) != args.measurement_sha256:
+            raise ApplyError("측정 기록이 카드를 올린 뒤에 바뀌었다 — 다시 measure·propose 한다")
         try:
             rows = _get_suggestions(p["session"])
         except Exception as exc:  # noqa: BLE001
@@ -185,7 +216,7 @@ def _approval(args, defn) -> "tuple[str, Path, Path | None]":
         if row.get("text") != p.get("text"):
             raise ApplyError("수락된 카드의 명령이 제안 기록과 다르다")
         executor = f"{row['decided_by']} (카드 {row['id']} 수락 {row.get('decided_at')})"
-        return executor, Path(p["backup"]), ppath
+        return executor, backup, ppath
     if args.approved_by:
         if os.environ.get("CLAUNCH_SESSION"):
             raise ApplyError("관리 세션 안에서는 --approved-by 를 받지 않는다 — "
@@ -200,13 +231,22 @@ def _cmd_run(args) -> int:
         defn = apply_run.load_definition(args.definition)
         mpath = Path(args.measurement) if args.measurement else _sidecar(defn, "measure")
         m = apply_run.load_measurement(mpath, defn)
-        executor, backup, ppath = _approval(args, defn)
+        executor, backup, ppath = _approval(args, defn, mpath)
     except ApplyError as exc:
         return _err(str(exc))
     except ConnectionError as exc:
         print(f"error: 카드 상태를 데몬에 물을 수 없다: {exc}", file=sys.stderr)
         return 2
     if ppath is not None:
+        # The card is spent here, before the target is checked: one accepted
+        # card is one run attempt, refused or not (claunch-muovd). The marker
+        # is created exclusively, so two shells starting the same card at once
+        # cannot both get past this line -- reading used_at alone could not
+        # promise that.
+        try:
+            _claim_card(ppath)
+        except ApplyError as exc:
+            return _err(str(exc))
         p = json.loads(ppath.read_text(encoding="utf-8"))
         p["used_at"] = apply_run._now()
         _write_json(ppath, p)
@@ -252,6 +292,9 @@ def register(sub) -> None:
     rn.add_argument("--measurement")
     rn.add_argument("--proposal", help="the proposal record propose wrote")
     rn.add_argument("--approved-by", help="a person's own terminal only: who approved")
-    rn.add_argument("--backup", help="with --approved-by: backup path")
+    rn.add_argument("--backup", help="backup path (the card's command carries it; "
+                                     "with --approved-by: optional)")
+    rn.add_argument("--measurement-sha256", help="sha256 of the measurement file the card was "
+                                                 "proposed on (the card's command carries it)")
     rn.add_argument("--issue", help="result comment target (default: the definition's issue)")
     rn.set_defaults(func=_cmd_run)
