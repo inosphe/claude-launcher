@@ -5,7 +5,7 @@ user and a session, held in the session's threads pane.
   GET  /api/threads/rail                         per session: open, agent_seq, replies
   GET  /api/threads/forkable?session=<name>      can a thread be started in a fork? {ok, why}
   POST /api/threads                              open    {session | to, title?, text?, qa?, from?, fork?, fork_owner?}
-  GET  /api/threads/{id}[?after=&limit=&reader=] the thread and its messages
+  GET  /api/threads/{id}[?after=&before=&limit=&reader=] the thread and its messages
   POST /api/threads/{id}/messages                post    {session?, text, ask_qa?}
   POST /api/threads/{id}/asks                    ask     {session, text, type?, choices? | gate, cwd?, scope?} (thread_ask)
   POST /api/threads/{id}/asks/{seq}/answer       answer  {decision?, text?} — the user answers
@@ -1205,6 +1205,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if mark and actors.from_request(request).get("kind") != actors.USER:
             return web.json_response({"error": "mark_read is the person's read"}, status=403)
         res, err = await call(threads.read, request.match_info["id"], after=q.get("after") or 0,
+                              before=q.get("before") or None,
                               limit=q.get("limit") or thread_store.PAGE,
                               reader=q.get("reader") or thread_store.USER, mark_read=mark)
         if err:

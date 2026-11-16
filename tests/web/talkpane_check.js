@@ -139,7 +139,7 @@ function harness() {
     calls.push([opts.method || "GET", p, body]);
     let doc = {};
     if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads, open: 2, agent_seq: 0};
-    else if (/^\/api\/threads\/th-\d\?after=/.test(p)) {
+    else if (/^\/api\/threads\/th-\d\?/.test(p)) {
       const id = p.split("?")[0].split("/").pop();
       doc = {thread: threads.find((t) => t.id === id), messages: []};
     } else if (p.startsWith("/api/qa?session=")) doc = {session: "s1", questions, unresolved: 1, agent_seq: 1, nudge: null};

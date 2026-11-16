@@ -11715,6 +11715,10 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .thh-badge { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; padding: 0 5px; border-radius: 6px; background: #1f6feb; color: #fff; }
 .thh-detail { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .thh-msgs { display: flex; flex-direction: column; gap: 6px; }
+/* The page before the one shown, and the end of the conversation
+   (claunch-jfb6u). */
+.thh-older { align-self: center; font-size: 12px; color: #9da5b0; }
+.thh-older-top, .thh-more { font-size: 12px; color: #7d8590; }
 
 .ws-sync-remote-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; padding: 8px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 .ws-sync-remote-row > * { min-width: 0; }
@@ -12007,6 +12011,15 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-messages { flex: 1 1 0; min-height: 60px; overflow-y: auto; display: flex; flex-direction: column;
   gap: 8px; padding: 8px 2px; overscroll-behavior: contain; }
 .th-empty { margin: auto; color: #7d8590; font-size: 12px; text-align: center; }
+/* The page before the one on screen (claunch-jfb6u): a quiet bar above the
+   list, so it never competes with the conversation. */
+.th-older { align-self: center; flex: 0 0 auto; margin: 0 0 4px; font-size: 12px; color: #9da5b0;
+  background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 2px 12px; cursor: pointer; }
+.th-older:hover { color: inherit; border-color: #58a6ff; }
+/* The thread list's next page (claunch-jfb6u): a quiet row under the last
+   drawn thread. */
+.th-more { margin-top: 4px; font-size: 12px; color: #9da5b0; text-align: center; }
+.th-more:hover { color: inherit; }
 /* One bubble per message (claunch-5usj6): the agent's on the left, the
    user's on the right in the accent colour; both bodies are markdown.
    No fixed width cap (claunch-1n081): a bubble may use the column's width,

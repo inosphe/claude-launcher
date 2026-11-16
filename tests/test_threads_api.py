@@ -151,6 +151,24 @@ def test_a_read_pages_from_a_message_id(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_a_read_pages_from_the_end(tmp_path):
+    """claunch-jfb6u: the route takes ``before`` and ``limit``, so the pane
+    reads a long conversation at its newest page instead of the first 500."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "T", "text": "m0"}))["thread"]["id"]
+        for i in range(1, 5):
+            await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": f"m{i}"})
+        last = await req("GET", f"/api/threads/{tid}?before=0&limit=2")
+        assert [m["body"] for m in last["messages"]] == ["m3", "m4"], "before=0 is the conversation's end"
+        assert last["has_older"] is True
+        back = await req("GET", f"/api/threads/{tid}?before={last['messages'][0]['seq']}&limit=2")
+        assert [m["body"] for m in back["messages"]] == ["m1", "m2"]
+        assert back["has_older"] is True
+        top = await req("GET", f"/api/threads/{tid}?before={back['messages'][0]['seq']}&limit=2")
+        assert [m["body"] for m in top["messages"]] == ["m0"] and top["has_older"] is False
+    run(tmp_path, scenario)
+
+
 def test_the_quote_line_keeps_its_id_and_button_on_one_line():
     """claunch-ioter: a narrow quote used to split the id at its hyphen and
     the 원문 button at its two characters (flex shrinks every item by

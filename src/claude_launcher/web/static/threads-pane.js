@@ -83,7 +83,18 @@
    reviews and advises only; its messages show under its own name. The
    threads another session invited this one into (`guest_threads` of the
    list) are listed apart, under 「초대된 쓰레드」, each with the session it
-   belongs to; choosing one opens it like any other thread. */
+   belongs to; choosing one opens it like any other thread.
+
+   Paging and the kept conversation (claunch-jfb6u): a conversation is read
+   a page at a time from its end (GET /api/threads/<id>?limit=, then
+   ?before=<seq>), so a thread of hundreds of messages costs one page to
+   open, and the page before it is one scroll (or 「이전 메시지 더 보기」)
+   away. The sort does not change -- newest stays at the bottom. What was
+   read is written to localStorage (CONVO_KEEP_THREADS / CONVO_KEEP_BYTES),
+   so a reload, a new tab or the next day draws the conversation before the
+   daemon answers, and the read that follows is only what came after it. The
+   thread list is drawn a page at a time too (PAGE_THREADS), growing as the
+   column is scrolled or by 「쓰레드 더 보기」. */
 globalThis.ThreadsPane = (() => {
   "use strict";
   const POLL_MS = 3000;
@@ -91,7 +102,9 @@ globalThis.ThreadsPane = (() => {
   let host = null, name = "", api = null, onChange = null, onQuestion = null, storageKey = "";
   let timer = null, seq = 0, list = null, error = "";
   let current = "";          // the selected thread id
-  let convo = null;          // {id, thread, messages}
+  // {id, thread, messages, older}: the conversation on screen. `older` is
+  // the store's has_older -- whether a page precedes the first message held.
+  let convo = null;
   let composing = false;     // the new-thread form is open
   let composeQa = null;      // {id, title}: the question the new thread is about
   // {thread, id, who, excerpt}: the message the new thread is started from
@@ -131,7 +144,89 @@ globalThis.ThreadsPane = (() => {
     map.set(key, value);
     while (map.size > max) map.delete(map.keys().next().value);
   }
-  const cachedConvo = (tid) => (tid && convoCache.get(tid)) || null;
+  // What was last read of a thread, from this page load's memory cache or --
+  // after a reload, a new tab, or the next day -- from the copy kept in
+  // localStorage (claunch-jfb6u). A stored copy moves into the memory cache
+  // so the read that follows updates one object.
+  const cachedConvo = (tid) => {
+    if (!tid) return null;
+    const held = convoCache.get(tid);
+    if (held) return held;
+    const stored = storedConvo(tid);
+    if (!stored) return null;
+    cacheKeep(convoCache, tid, stored, CACHE_THREADS);
+    return stored;
+  };
+
+  /* Paging (claunch-jfb6u): a long conversation is read a page at a time
+     from its end and walked back, and the thread list likewise, instead of
+     every message and every thread in one answer and one batch of nodes.
+     The sort does not change -- newest still sits at the bottom. */
+  const PAGE_MSGS = 30;      // messages per read
+  const PAGE_THREADS = 20;   // list rows drawn at a time
+  // The conversation is also kept past the page load (localStorage): a
+  // reload, a new tab or a return the next day draws what was read last
+  // before the daemon answers. Bounded twice -- threads kept, and bytes in
+  // all -- because the store is small and shared (claunch-h7zge).
+  const CONVO_KEEP_THREADS = 24;
+  const CONVO_KEEP_BYTES = 2 * 1024 * 1024;
+  const convoStoreKey = () => `${storageKey}:convo`;
+
+  /* The conversations kept in localStorage: {"<tid>": {id, thread,
+     messages, older, at}}, oldest first. Each entry carries `older` --
+     whether the store has messages before the first one held -- so a
+     restored conversation knows where its top is without asking. */
+  function readConvoStore() {
+    if (!storageKey) return {};
+    try {
+      const doc = JSON.parse(localStorage.getItem(convoStoreKey()) || "{}");
+      return doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {};
+    } catch {
+      return {};   // private mode, or a copy another version wrote
+    }
+  }
+
+  /* Nothing is stored when it cannot be written: a full or barred store is
+     not an error the pane reports -- the memory cache still serves this
+     page load, and the next read is exactly what this change made cheap. */
+  function saveConvo(tid, entry) {
+    if (!storageKey || !tid || !entry) return;
+    try {
+      const doc = readConvoStore();
+      const keep = {...entry, at: Date.now()};
+      delete doc[tid];
+      doc[tid] = keep;
+      // Oldest first out, then by size: a conversation is dropped whole.
+      const ids = Object.keys(doc);
+      for (const old of ids.slice(0, Math.max(0, ids.length - CONVO_KEEP_THREADS))) delete doc[old];
+      let total = 0;
+      for (const id of Object.keys(doc).reverse()) {
+        total += JSON.stringify(doc[id]).length;
+        if (total > CONVO_KEEP_BYTES) delete doc[id];
+      }
+      const text = JSON.stringify(doc);
+      if (text.length > CONVO_KEEP_BYTES) return;   // one conversation over the whole budget
+      localStorage.setItem(convoStoreKey(), text);
+    } catch { /* private mode, quota */ }
+  }
+
+  function forgetConvo(tid) {
+    if (!storageKey || !tid) return;
+    try {
+      const doc = readConvoStore();
+      if (!(tid in doc)) return;
+      delete doc[tid];
+      if (Object.keys(doc).length) localStorage.setItem(convoStoreKey(), JSON.stringify(doc));
+      else localStorage.removeItem(convoStoreKey());
+    } catch { /* private mode */ }
+  }
+
+  function storedConvo(tid) {
+    if (!tid) return null;
+    const doc = readConvoStore();
+    const got = doc[tid];
+    return got && got.id === tid && Array.isArray(got.messages) ? got : null;
+  }
   const FOLD_KEY = "claunch_threadfold";  // localStorage: the list column is folded away
   const GATE_FOLD_KEY = "claunch_gatefold"; // localStorage: which gate cards the reader folded
   const SIDE_W_KEY = "claunch_threadsidew"; // localStorage: the list column's width in px
@@ -733,7 +828,7 @@ globalThis.ThreadsPane = (() => {
       // costs one round trip to the daemon instead of two (claunch-8utpv).
       // A poll of a thread already shown still waits for the list, which
       // says whether there is anything new to read.
-      const early = current && !(convo && convo.id === current) ? readThread(current, 0) : null;
+      const early = current && !(convo && convo.id === current) ? readLastPage(current) : null;
       const doc = await request(`/api/threads?session=${encodeURIComponent(want)}`);
       if (mine !== seq || want !== name) return;
       error = "";
@@ -749,14 +844,35 @@ globalThis.ThreadsPane = (() => {
     if (mine === seq && want === name) render();
   }
 
-  function readThread(tid, after) {
-    // mark_read=1: this is the person reading the thread on screen, and the
-    // timeline closes what they have now seen (th-e526d4). The pane polls only
-    // while it is mounted and the tab is visible, so a read sent from here
-    // means the conversation is in front of them.
-    const promise = request(`/api/threads/${encodeURIComponent(tid)}?after=${after}&mark_read=1`);
+  /* A conversation read from its end (claunch-jfb6u): the newest page when
+     the thread is opened, the page before it when the reader scrolls up.
+     mark_read=1 -- this is the person reading the thread on screen, and the
+     timeline closes what they have now seen (th-e526d4). The pane polls
+     only while it is mounted and the tab is visible, so a read sent from
+     here means the conversation is in front of them. */
+  function readLastPage(tid, before = 0) {
+    // `before=0` is explicit, not implied: the route without it reads
+    // forward from the start, which is the whole answer this replaces.
+    const query = `before=${before || 0}&limit=${PAGE_MSGS}`;
+    const promise = request(`/api/threads/${encodeURIComponent(tid)}?${query}&mark_read=1`);
     promise.catch(() => {});   // an early read the list made moot is not an error
+    return {tid, before, promise};
+  }
+
+  /* The messages after the last one held: a poll's read. */
+  function readThread(tid, after) {
+    const promise = request(`/api/threads/${encodeURIComponent(tid)}?after=${after}&mark_read=1`);
+    promise.catch(() => {});
     return {tid, after, promise};
+  }
+
+  function convEntry(tid, doc, messages, older) {
+    return {id: tid, thread: doc.thread, messages, older: !!older};
+  }
+
+  function keepConvo(entry) {
+    cacheKeep(convoCache, entry.id, entry, CACHE_THREADS);
+    saveConvo(entry.id, entry);
   }
 
   async function loadThread(early = null) {
@@ -772,15 +888,60 @@ globalThis.ThreadsPane = (() => {
     }
     // last_seq moved: new messages to append. It did not but updated_at did:
     // an entry changed in place (an ask answered, claunch-etw0s) -- the
-    // whole conversation is read again so the change shows.
+    // whole conversation is read again so the change shows. A thread with
+    // nothing held is read from its end, not from its start (claunch-jfb6u).
     const fresh = !!(have && row && row.last_seq <= after);
-    const read = !fresh && early && early.tid === tid && early.after === after ? early : readThread(tid, fresh ? 0 : after);
-    const doc = await read.promise;
+    if (!have) {
+      const doc = await (early && early.tid === tid ? early.promise : readLastPage(tid).promise);
+      if (tid !== current) return;
+      convo = convEntry(tid, doc, doc.messages || [], doc.has_older);
+      keepConvo(convo);
+      settleDrafts(tid, convo.messages);
+      return;
+    }
+    const doc = await (fresh ? readLastPage(tid) : readThread(tid, after)).promise;
     if (tid !== current) return;
-    convo = fresh ? {id: tid, thread: doc.thread, messages: doc.messages || []}
-                  : {id: tid, thread: doc.thread, messages: (have ? have.messages : []).concat(doc.messages || [])};
-    cacheKeep(convoCache, tid, convo, CACHE_THREADS);
+    convo = fresh
+      ? convEntry(tid, doc, doc.messages || [], doc.has_older)
+      : convEntry(tid, doc, have.messages.concat(doc.messages || []), have.older);
+    keepConvo(convo);
     settleDrafts(tid, convo.messages);
+  }
+
+  /* The page before the top of the conversation on screen (claunch-jfb6u):
+     what a reader scrolling up asks for. Read first, drawn second -- the
+     message list is only touched when the answer is in, so a scroll that
+     fires again while one read is out costs nothing (loadingOlder). */
+  let loadingOlder = false;
+  // {tid, height, top}: where the reader was before an older page landed, so
+  // the redraw can put them back on the message they were reading rather
+  // than at the new top or the bottom.
+  let scrollAnchor = null;
+  async function loadOlder() {
+    const tid = current;
+    if (!tid || loadingOlder) return false;
+    const have = convo && convo.id === tid ? convo : null;
+    if (!have || !have.older || !have.messages.length) return false;
+    loadingOlder = true;
+    try {
+      const doc = await readLastPage(tid, have.messages[0].seq).promise;
+      if (tid !== current) return false;
+      const held = convo && convo.id === tid ? convo : null;
+      if (!held || !held.messages.length) return false;
+      const seen = new Set(held.messages.map((m) => m.seq));
+      const older = (doc.messages || []).filter((m) => !seen.has(m.seq));
+      convo = convEntry(tid, doc.thread ? doc : held, older.concat(held.messages), doc.has_older);
+      keepConvo(convo);
+      const box = host && host.querySelector(".th-messages");
+      if (box) scrollAnchor = {tid, height: Number(box.scrollHeight) || 0, top: Number(box.scrollTop) || 0};
+      drawn.main = "";     // the list is rebuilt whole: the rows above are new
+      return true;
+    } catch (e) {
+      notice = (e && e.message) || String(e);
+      return false;
+    } finally {
+      loadingOlder = false;
+    }
   }
 
   async function act(fn) {
@@ -946,6 +1107,7 @@ globalThis.ThreadsPane = (() => {
         + (deliveryNotice(res) || "");
       convo = null;            // the resend/revert marks landed on the entry
       convoCache.delete(tid);
+      forgetConvo(tid);   // the kept copy predates this change to the entry
     }));
   }
 
@@ -1476,6 +1638,7 @@ globalThis.ThreadsPane = (() => {
       askDrafts.delete(`${tid}:${seq}`);
       convo = null;   // the answer landed on the entry in place: a fresh read redraws it
       convoCache.delete(tid);
+      forgetConvo(tid);   // the kept copy predates this change to the entry
     }));
   }
 
@@ -1493,6 +1656,7 @@ globalThis.ThreadsPane = (() => {
       askDrafts.delete(`${tid}:${seq}`);
       convo = null;
       convoCache.delete(tid);
+      forgetConvo(tid);   // the kept copy predates this change to the entry
     }));
   }
 
@@ -1841,6 +2005,24 @@ globalThis.ThreadsPane = (() => {
     paintStart(host.querySelector(".th-newform .th-send"));
   }
 
+  /* The thread rows drawn so far (claunch-jfb6u): the list is drawn a page
+     at a time as the reader scrolls, so a session with dozens of threads
+     does not build every row on each poll. It only grows; the sort order is
+     the store's, unchanged. */
+  let listShown = PAGE_THREADS;
+  // Where the list column was scrolled to when it last grew: a redraw after
+  // that drops the scroll, so it is put back (claunch-jfb6u).
+  let sideScroll = 0;
+  function listPage(threads) {
+    const want = Math.max(listShown, PAGE_THREADS);
+    let cut = Math.min(want, threads.length);
+    // The thread on screen is always drawn: its row carries the highlight,
+    // and a reader sent to a thread far down the list must find it there.
+    const at = threads.findIndex((t) => t.id === current);
+    if (at >= cut) cut = at + 1;
+    return {shown: threads.slice(0, cut), more: cut < threads.length};
+  }
+
   function renderList(side, threads, read) {
     const guestOf = (list && list.guest_threads) || [];
     const fresh = unseen(threads.concat(guestOf), read);
@@ -1913,7 +2095,43 @@ globalThis.ThreadsPane = (() => {
     if (!threads.length) {
       side.append(node("p", "wf-note", "쓰레드가 없습니다. 주제별로 쓰레드를 열면 세션과 따로 대화할 수 있습니다. 주제와 첫 메시지는 비워 두어도 됩니다."));
     } else {
-      side.append(listOf(threads, fresh));
+      const page = listPage(threads);
+      side.append(listOf(page.shown, fresh));
+      if (page.more) {
+        const more = node("button", "term-btn th-more", `쓰레드 더 보기 (${threads.length - page.shown.length}개)`);
+        more.type = "button";
+        // The button and the scroll both grow the page: whichever the reader
+        // reaches first (claunch-jfb6u).
+        const grow = () => {
+          listShown += PAGE_THREADS;
+          const box = host && host.querySelector(".th-side");
+          if (box) sideScroll = Number(box.scrollTop) || 0;
+          drawn.side = "";
+          render();
+          const after = host && host.querySelector(".th-side");
+          if (after) after.scrollTop = sideScroll;
+        };
+        more.addEventListener("click", grow);
+        side.append(more);
+      }
+      // The column scrolls to its end: draw the next page. Wired once per
+      // column node -- replaceChildren leaves the node itself in the page,
+      // so a listener added here on every redraw would stack.
+      if (!side._pageWired && typeof side.addEventListener === "function") {
+        side._pageWired = true;
+        side.addEventListener("scroll", () => {
+          const top = Number(side.scrollTop) || 0;
+          const height = Number(side.scrollHeight) || 0;
+          const seen = Number(side.clientHeight) || 0;
+          const all = (list && list.threads) || [];
+          if (!height || height <= seen || top + seen < height - SCROLL_SLACK) return;
+          if (!listPage(all).more) return;
+          listShown += PAGE_THREADS;
+          sideScroll = top;
+          drawn.side = "";
+          render();
+        });
+      }
     }
     if (guestOf.length) {
       const sec = node("div", "th-guest-sec");
@@ -1986,6 +2204,10 @@ globalThis.ThreadsPane = (() => {
      A box the harness stubs without a clientHeight reads as "at the end",
      which is the behaviour a fresh conversation has. */
   const SCROLL_SLACK = 24;
+  // How close to the top counts as "scrolled up to ask for more"
+  // (claunch-jfb6u). Kept small: the list starts at its end, so a reader who
+  // has not scrolled is nowhere near it.
+  const SCROLL_TOP_SLACK = 8;
   function nearBottom(box) {
     if (!box) return true;
     const height = typeof box.scrollHeight === "number" ? box.scrollHeight : 0;
@@ -2172,6 +2394,27 @@ globalThis.ThreadsPane = (() => {
     const follow = keep ? nearBottom(kept) : true;
     const msgs = keep ? kept : node("div", "th-messages");
     const from = keep ? kept._drawn : 0;
+    // The page before what is held (claunch-jfb6u). The bar sits above the
+    // list, outside it: the list's own append-only bookkeeping counts its
+    // children (_drawn), so anything added there would be read as a message.
+    // Scrolling the list to its top asks for the page too; the scroll
+    // listener is attached once per list node, not once per redraw.
+    // `older` is the store's answer (has_older); a copy kept before this
+    // existed carries none and draws no bar until it is read again.
+    let olderBar = null;
+    if (convo.older === true) {
+      olderBar = node("button", "th-older term-btn", "이전 메시지 더 보기");
+      olderBar.type = "button";
+      olderBar.addEventListener("click", () => { loadOlder().then(() => render()); });
+    }
+    if (!msgs._scrollWired && typeof msgs.addEventListener === "function") {
+      msgs._scrollWired = true;
+      // Throttled by loadOlder itself: one read out at a time.
+      msgs.addEventListener("scroll", () => {
+        if (!msgs.scrollTop || Number(msgs.scrollTop) > SCROLL_TOP_SLACK) return;
+        loadOlder().then((got) => { if (got) render(); });
+      });
+    }
     // The pending bubble and the empty note always sit after the messages.
     if (keep) while (msgs.childNodes.length > from) msgs.removeChild(msgs.lastChild);
     for (const m of convo.messages.slice(from)) {
@@ -2243,12 +2486,20 @@ globalThis.ThreadsPane = (() => {
       if (guests) main.insertBefore(guests, msgs);
       if (links) main.insertBefore(links, msgs);
       if (fromBox) main.insertBefore(fromBox, msgs);
+      if (olderBar) main.insertBefore(olderBar, msgs);
       main.append(compose);
     } else {
       main.replaceChildren(head, ...(guests ? [guests] : []), ...(links ? [links] : []),
-                           ...(fromBox ? [fromBox] : []), msgs, compose);
+                           ...(fromBox ? [fromBox] : []), ...(olderBar ? [olderBar] : []), msgs, compose);
     }
-    if (follow) msgs.scrollTop = msgs.scrollHeight;
+    // Where the reader was when an older page landed above them
+    // (claunch-jfb6u): the list grew by what was prepended, so the same
+    // message stays under the eye at the same offset.
+    const anchor = scrollAnchor && scrollAnchor.tid === t.id ? scrollAnchor : null;
+    if (anchor) scrollAnchor = null;
+    if (anchor && msgs.scrollHeight > anchor.height) {
+      msgs.scrollTop = anchor.top + (Number(msgs.scrollHeight) - anchor.height);
+    } else if (follow) msgs.scrollTop = msgs.scrollHeight;
     else if (typeof kept.scrollTop === "number") msgs.scrollTop = kept.scrollTop;
     const last = convo.messages[convo.messages.length - 1];
     if (last) markRead(t.id, last.seq);
@@ -2300,6 +2551,10 @@ globalThis.ThreadsPane = (() => {
     if (!typingIn(side) && (sideSig !== drawn.side || !side.firstChild)) {
       drawn.side = sideSig;
       renderList(side, threads, read);
+      // A redraw drops the column's scroll; growing it a page keeps the
+      // reader at the rows they were reading, not back at the top
+      // (claunch-jfb6u).
+      if (sideScroll) { side.scrollTop = sideScroll; sideScroll = 0; }
     }
     const t = convo && convo.thread;
     const editing = !!convo && renaming === convo.id;
@@ -2397,6 +2652,10 @@ globalThis.ThreadsPane = (() => {
     for (const key of [...attached.keys()]) dropAttached(key);
     notice = error = "";
     drawn.side = drawn.main = "";
+    // A fresh mount starts the list column at its first page again
+    // (claunch-jfb6u); what was read of a conversation is still kept.
+    listShown = PAGE_THREADS;
+    sideScroll = 0;
   }
 
   /* Show thread `tid` (a link from a QA card). */
