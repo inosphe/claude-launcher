@@ -20,6 +20,7 @@ from . import (
     bootstrap,
     borrowing,
     cli_basetemp,
+    cli_data_apply,
     cli_beads,
     cli_commits,
     cli_cflow,
@@ -2040,6 +2041,7 @@ def build_parser() -> argparse.ArgumentParser:
     cli_milestone.register(sub)
     cli_sim.register(sub)
     cli_shell.register(sub)
+    cli_data_apply.register(sub)
     cli_commits.register(sub)
     cli_window.register(sub)
     cli_nudge.register(sub)
