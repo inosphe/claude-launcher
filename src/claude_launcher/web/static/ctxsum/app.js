@@ -254,7 +254,8 @@ function whenHtml(node) {
 }
 
 function mergedHtml(node) {
-  return (node.merged || []).map((m) => {
+  // a session's own bundle that has no label but the session's name adds nothing in front of it
+  return (node.merged || []).filter((m) => !(m.anchor && m.anchor === node.session && (m.label || m.anchor) === m.anchor)).map((m) => {
     const tip = `${GROUP_LABEL[m.group_kind] || "묶음"}: 자식이 하나여서 합쳐 표시합니다${m.quiet ? ` · 종료된 세션 ${m.quiet.sessions}개 제외` : ""}`;
     return `<span class="merged" data-merged="${esc(m.id)}" title="${esc(tip)}">${esc(trunc(m.label || m.id, 60))}</span><span class="sep">›</span>`;
   }).join("");
@@ -319,13 +320,18 @@ function sumStateHtml(node) {
   if (!node.summary && enabled() && !node.ended) return `<span class="sumstate" title="요약 생성이 켜져 있고 이 세션의 요약은 아직 없습니다. 세션의 턴이 끝나면 만들어집니다">요약 대기 중</span>`;
   return "";
 }
+/* Whether two lines say the same thing: one is the other, or its clipped start. */
+function sameText(a, b) {
+  const x = String(a || "").replace(/…$/, "").trim(), y = String(b || "").replace(/…$/, "").trim();
+  return !!x && !!y && (x.startsWith(y.slice(0, 40)) || y.startsWith(x.slice(0, 40)));
+}
 /* With no summary a session is its task's first line and its issue's title
    (R6); a name alone says nothing. */
 function fallbackHtml(node, noIssue) {
   const out = [];
   if (node.task) out.push(`<div class="task"><span class="lead">task</span>${esc(node.task)}</div>`);
   // the issue title once: not where the card's head carries it, not as a repeat of the task
-  if (node.issue_title && !noIssue && node.issue_title.trim() !== (node.task || "").trim()) out.push(`<div class="issue-title"><span class="lead">이슈</span>${esc(node.issue_title)}</div>`);
+  if (node.issue_title && !noIssue && !sameText(node.issue_title, node.task)) out.push(`<div class="issue-title"><span class="lead">이슈</span>${esc(node.issue_title)}</div>`);
   if (!out.length && node.title) out.push(`<div class="task">${esc(node.title)}</div>`);
   return out.join("");
 }
