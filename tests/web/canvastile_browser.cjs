@@ -41,30 +41,45 @@ function headerFixture() {
   return '<div id="term-header-host"></div>' + html.slice(at, end);
 }
 
-/* xterm renders into canvas/GPU surfaces; a headless page without a GPU still
-   gets the DOM it builds, which is what "a real grid is mounted" means here.
-   Kept as plain lines rather than one template literal: the code below is JS
+/* The tile's terminal is the one app.js hands the canvas, not a stand-in: a
+   stub here measured its own recipe (`disableStdin: true`, no refit) and
+   stayed green while the shipped grid took no keys (th-0cdcb8 review,
+   m-8374a6f6). So the function named as `terminal:` in app.js's
+   `CanvasPage.create({...})` is sliced out of app.js and run as it is; only
+   the page-wide globals it may read are given here. */
+const app = fs.readFileSync(path.join(root, "app.js"), "utf8");
+
+function sliceFn(name) {
+  const start = app.indexOf(`function ${name}(`);
+  if (start < 0) throw new Error(`cannot locate ${name} in app.js`);
+  const open = app.indexOf(") {", start);
+  let depth = 0;
+  for (let j = open + 2; j < app.length; j++) {
+    if (app[j] === "{") depth++;
+    else if (app[j] === "}") { depth--; if (!depth) return app.slice(start, j + 1); }
+  }
+  throw new Error(`unbalanced ${name}`);
+}
+
+const hookName = (() => {
+  const m = /CanvasPage\.create\(\{[\s\S]*?\bterminal:\s*([A-Za-z_$][\w$]*)/.exec(app);
+  if (!m) throw new Error("app.js hands CanvasPage.create no terminal hook");
+  return m[1];
+})();
+
+/* The shared terminal module, when the page has one (term-fit.js): the hook
+   builds its grid through it, so it is loaded as the page loads it. */
+const termFit = path.join(root, "term-fit.js");
+
+/* Kept as plain lines rather than one template literal: the code below is JS
    too, and its own backticks and ${} would be read as this string's. */
 const HARNESS = [
   "window.__tiles = [];",
   "window.__asked = [];",
-  // The seam app.js fills: a stub transport that answers an attach with an
-  // init frame, so a tile reaches its attached state without a daemon.
-  "window.__makeTerminal = (spec) => {",
-  "  const grid = new Terminal({ scrollback: 100, disableStdin: true });",
-  "  const fit = new FitAddon.FitAddon();",
-  "  grid.loadAddon(fit);",
-  "  grid.open(spec.host);",
-  "  const writes = [];",
-  "  return {",
-  "    grid, writes,",
-  "    setLink() {}, setOwns() {},",
-  "    guard(fn) { return fn(); },",
-  "    fit() {}, ownSize() {}, refitSoon() {},",
-  "    writeGrid(bytes) { writes.push(bytes.length); },",
-  "    dispose() { try { grid.dispose(); } catch (e) {} },",
-  "  };",
-  "};",
+  "window.__terms = {};",
+  "window.__bytes = [];",
+  "window.__sent = [];",
+  `window.__makeTerminal = (function () {\n${sliceFn(hookName)}\nreturn ${hookName};\n})();`,
 ].join("\n");
 
 (async () => {
@@ -104,6 +119,7 @@ const HARNESS = [
     await page.addScriptTag({ path: path.join(root, "toolbar.js") });
     await page.addScriptTag({ path: path.join(root, "vendor/xterm.js") });
     await page.addScriptTag({ path: path.join(root, "vendor/addon-fit.js") });
+    if (fs.existsSync(termFit)) await page.addScriptTag({ path: termFit });
     await page.addScriptTag({ content: HARNESS });
 
     const result = await page.evaluate(() => {
@@ -127,6 +143,7 @@ const HARNESS = [
         terminal: (spec) => {
           const t = window.__makeTerminal(spec);
           tiles.push({ name: spec.name, tile: t });
+          window.__terms[spec.name] = t;
           return t;
         },
         openChannel: (name, opts) => {
@@ -134,8 +151,14 @@ const HARNESS = [
           const link = {
             readyState: 1, name,
             send(frame) {
+              if (typeof frame !== "string") {
+                // Keystrokes: the bytes a grid typed into this channel.
+                window.__bytes.push({ name, n: frame.length || frame.byteLength || 0 });
+                return;
+              }
               let msg = null;
               try { msg = JSON.parse(frame); } catch {}
+              if (msg) window.__sent.push({ name, type: msg.type, cols: msg.cols, rows: msg.rows });
               if (msg && msg.type === "focus") window.__focusFrames.push({ name, on: msg.focused });
             },
             close() { this.readyState = 3; },
@@ -399,6 +422,163 @@ const HARNESS = [
     assert.equal(budgeted.badges.filter((t) => /paused/.test(t)).length, 2,
       "the tiles over the budget do not wear the paused badge: "
         + JSON.stringify(budgeted.badges));
+
+    /* ---- the grid behaves as the session screen's does (th-0cdcb8) ----
+
+       Each check below is one defect of the review m-8374a6f6. They are
+       reported one by one rather than stopping at the first: which of them
+       a commit fixes is what the review asked to see. */
+    const results = [];
+    const check = (label, ok, detail) => {
+      results.push({ label, ok: !!ok, detail });
+    };
+    const wait = (ms) => page.evaluate((n) => new Promise((r) => setTimeout(r, n)), ms);
+
+    // How many grids each tile's terminal host holds: one, or the tile shows
+    // an old frame over a new one (defect 2).
+    const gridCounts = () => page.evaluate(() =>
+      [...document.querySelectorAll(".canvas-tile")].map((n) => ({
+        session: n.dataset.session,
+        grids: n.querySelectorAll(".xterm").length,
+      })));
+
+    // Budget back up: the tiles that gave their slot up attach again.
+    await page.evaluate(() => {
+      const box = document.querySelector("#canvas-view .canvas-budget");
+      box.value = "5";
+      box.dispatchEvent(new Event("change"));
+    });
+    await settle();
+    const afterBudget = await gridCounts();
+    check("budget return leaves one grid per tile",
+      afterBudget.every((t) => t.grids <= 1), afterBudget);
+
+    await page.evaluate(() => { CanvasPage.stop(); CanvasPage.open("claunch"); });
+    await settle();
+    await settle();
+    const afterReopen = await gridCounts();
+    check("stop() then open() leaves one grid per tile",
+      afterReopen.every((t) => t.grids <= 1), afterReopen);
+
+    // Keys (defect 1): the focused tile's grid sends what is typed on its own
+    // channel; a tile the reader is not on sends nothing.
+    await page.evaluate(() => CanvasPage.focusTile("s2"));
+    await settle();
+    const typeInto = async (name) => {
+      await page.evaluate((n) => {
+        window.__bytes.length = 0;
+        const tile = [...document.querySelectorAll(".canvas-tile")]
+          .find((t) => t.dataset.session === n);
+        const area = tile && tile.querySelector(".xterm-helper-textarea");
+        if (area) area.focus();
+      }, name);
+      await page.keyboard.type("ab");
+      await wait(50);
+      return page.evaluate(() => window.__bytes.slice());
+    };
+    const typedFocused = await typeInto("s2");
+    check("the focused tile sends its keys on its own channel",
+      typedFocused.some((b) => b.name === "s2" && b.n > 0)
+        && typedFocused.every((b) => b.name === "s2"), typedFocused);
+    const typedBehind = await typeInto("s1");
+    check("a tile that is not focused sends no keys",
+      typedBehind.length === 0, typedBehind);
+
+    // The fit (defect 4): after the tile's box, the space above the grid, or
+    // the window changes, the grid fills its host to within one cell and
+    // draws nothing outside the tile.
+    const measure = (name) => page.evaluate((n) => {
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === n);
+      const xt = tile && tile.querySelector(".xterm");
+      const screen = xt && xt.querySelector(".xterm-screen");
+      const term = window.__terms[n];
+      const grid = term && (term.grid || term.term);
+      if (!xt || !screen || !grid) return { ok: false, why: "no grid" };
+      const host = xt.parentElement;
+      const h = host.getBoundingClientRect();
+      const s = screen.getBoundingClientRect();
+      const t = tile.getBoundingClientRect();
+      const b = document.querySelector("#canvas-view .canvas-board");
+      const br = b ? b.getBoundingClientRect() : null;
+      const cellW = s.width / grid.cols;
+      const cellH = s.height / grid.rows;
+      return {
+        cols: grid.cols, rows: grid.rows, cellW, cellH,
+        host: [Math.round(h.width), Math.round(h.height)],
+        screen: [Math.round(s.width), Math.round(s.height)],
+        gapW: h.width - s.width, gapH: h.height - s.height,
+        inside: s.right <= t.right + 1 && s.bottom <= t.bottom + 1,
+        onBoard: !br || (t.right <= br.right + 1 && t.bottom <= br.bottom + 1
+          && t.left >= br.left - 1 && t.top >= br.top - 1),
+        scroll: host.scrollWidth > host.clientWidth + 1
+          || host.scrollHeight > host.clientHeight + 1,
+      };
+    }, name);
+    const fits = (m) => m && m.cols > 0 && m.inside && !m.scroll
+      && m.gapW >= -1 && m.gapW < m.cellW + 1 && m.gapH >= -1 && m.gapH < m.cellH + 1;
+
+    await page.evaluate(() => CanvasPage.focusTile("s1"));
+    await settle();
+    await page.evaluate(() => {
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === "s1");
+      tile.style.width = `${tile.offsetWidth + 180}px`;
+      tile.style.height = `${tile.offsetHeight + 120}px`;
+    });
+    await wait(400);
+    const grown = await measure("s1");
+    check("the grid refits after the tile's box grows", fits(grown), grown);
+
+    await page.evaluate(() => {
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === "s1");
+      const xt = tile.querySelector(".xterm");
+      const filler = document.createElement("div");
+      filler.className = "harness-filler";
+      filler.style.cssText = "height:48px;flex:none";
+      xt.parentElement.parentElement.insertBefore(filler, xt.parentElement);
+    });
+    await wait(400);
+    const squeezed = await measure("s1");
+    check("the grid refits after the space above it changes", fits(squeezed), squeezed);
+
+    await page.setViewportSize({ width: 1000, height: 640 });
+    await wait(500);
+    const narrowed = await measure("s1");
+    check("after the window shrinks the tile stays on the board and the grid fits",
+      fits(narrowed) && narrowed.onBoard, narrowed);
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    await wait(300);
+
+    // A tile that does not hold the size (defect 3): it mirrors the owner's
+    // grid, whatever its shape, and shrinks the glyphs until the whole of it
+    // is inside the tile — the session screen's fitView. No scrollbar, and
+    // no resize sent for a size another viewer holds.
+    const mirrored = await page.evaluate(() => {
+      window.__sent.length = 0;
+      const link = window.__links["s2"];
+      if (!link || !link.onmessage) return { posted: false };
+      link.onmessage({ data: JSON.stringify({ type: "size_owner", owner: false, held: true }) });
+      link.onmessage({ data: JSON.stringify({ type: "resize", cols: 100, rows: 30 }) });
+      return { posted: true };
+    });
+    await wait(400);
+    const foreign = mirrored.posted ? await measure("s2") : { ok: false, why: "no link" };
+    const claims = await page.evaluate(() =>
+      window.__sent.filter((m) => m.name === "s2" && m.type === "resize"));
+    check("a tile without the size mirrors the owner's grid and fits it in the tile",
+      foreign.cols === 100 && foreign.rows === 30 && foreign.inside && !foreign.scroll,
+      foreign);
+    check("a tile without the size does not send a resize", claims.length === 0, claims);
+
+    for (const r of results) {
+      console.log(`${r.ok ? "ok  " : "RED "} ${r.label}`
+        + (r.ok ? "" : ` -- ${JSON.stringify(r.detail)}`));
+    }
+    const red = results.filter((r) => !r.ok);
+    assert.equal(red.length, 0, `${red.length} of ${results.length} grid checks failed: `
+      + red.map((r) => r.label).join(" | "));
 
     assert.deepEqual(errors, [], "page errors: " + errors.join(" | "));
     console.log(`tile terminal: ${state.tiles.length} tiles, `
