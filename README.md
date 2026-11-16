@@ -182,6 +182,7 @@ claunch run work:claude                  # explicit Claude selector
 | `plugin [list\|install\|uninstall\|marketplace]` | Declare [plugins and marketplaces](#plugins--shared-settings-every-profile) for every profile, and install them. |
 | `shared [KEY=VALUE ...]` | Show the `settings.json` keys every profile carries (`--unset KEY`). A dotted `KEY` writes inside a nested object, e.g. `shared permissions.defaultMode=auto` — the value claunch ships as a default. |
 | `apply [name]`         | Converge profiles onto the shared declaration (`--dry-run`, `--check`). |
+| `data-apply measure\|propose\|run <def>` | Apply changes to real sqlite data by the standard procedure: measure on a copy, one 적용/보류 card, backup + integrity_check, per-step compare, stop and restore on a mismatch, result comment (see [docs/apply-run.md](docs/apply-run.md)). |
 | `prune [--dry-run]`    | Delete local profile dirs not declared in `~/.claude-launcher/.claunch.yaml`. |
 | `sync [--mode ...]`    | Reconcile `~/.claude-launcher/.claunch.yaml` with the sync server (`merge`/`up`/`down`). |
 | `search <query> [--kind beads\|sessions\|unified]` | Rank the repository board or the daemon's sessions by meaning, or both corpora with `unified` (`all` was that corpus's name before the rename and is refused now; needs the `rag:` block; see [docs/rag-search.md](docs/rag-search.md)). |
