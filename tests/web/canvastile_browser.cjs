@@ -140,6 +140,7 @@ const HARNESS = [
             },
             close() { this.readyState = 3; },
           };
+          window.__links[name] = link;
           // An attach that succeeds: the daemon's `attached`, then its `init`,
           // both on the next turn so the tile's own handlers are in place.
           setTimeout(() => {
@@ -160,6 +161,7 @@ const HARNESS = [
       });
       window.__focusFrames = [];
       window.__actions = [];
+      window.__links = {};
       // The preset is SEEDED, so the tiles are built by the restore path
       // (`placePreset` → `restoreAttach`), which is the one that must not
       // wake anything: contract 2.2 「복원·프리셋 전환」. A tile opened by a
@@ -342,6 +344,39 @@ const HARNESS = [
     assert.equal(fitState.menus, 1, "the tile's header has no ⋯ of its own");
     assert(fitState.scroll <= fitState.width + 2,
       `the tile's header overflows it: ${fitState.scroll} > ${fitState.width}`);
+
+    // A live `state` frame moves the tile's badge without waiting for the
+    // dashboard tick (contract 3절, the `state` row of the 12-frame table):
+    // the session screen's badge reads the same frame, and a tile that only
+    // followed the poll would say "running" for a session that just stopped.
+    const live = await page.evaluate(() => {
+      const before = (name) => {
+        const n = [...document.querySelectorAll(".canvas-tile")]
+          .find((t) => t.dataset.session === name);
+        const badge = n.querySelector('.canvas-tile-head [data-sh="term-status"]');
+        const word = n.querySelector(".canvas-tile-state");
+        return { badge: badge ? badge.textContent : null,
+          state: badge ? badge.dataset.state : null,
+          line: word ? word.dataset.live : null };
+      };
+      const was = before("s1");
+      const link = window.__links["s1"];
+      if (!link || !link.onmessage) return { posted: false, was };
+      link.onmessage({ data: JSON.stringify({ type: "state", status: "waiting" }) });
+      return { posted: true, was, now: before("s1") };
+    });
+    assert(live.posted, "the tile has no channel to carry a state frame on");
+    assert.equal(live.was.state, "running",
+      "the tile's badge did not start at the record's status: "
+        + JSON.stringify(live.was));
+    assert.equal(live.now.state, "waiting",
+      "a live state frame did not move the tile's badge: "
+        + JSON.stringify(live.now));
+    assert.equal(live.now.badge, "waiting",
+      "the badge kept a word the frame no longer says: " + JSON.stringify(live.now));
+    assert.equal(live.now.line, "waiting",
+      "the tile's state line did not take the live word: "
+        + JSON.stringify(live.now));
 
     // The budget's badge (contract 2.1): a canvas holding more tiles than its
     // budget draws the floating window's own 「paused — press to resume」 on the
