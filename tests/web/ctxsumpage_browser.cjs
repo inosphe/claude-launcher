@@ -205,6 +205,23 @@ window.QaPane = { reveal: (n, id) => window.__calls.push(["qa", n, id]) };
 window.ThreadsPane = { focus: (n, id) => window.__calls.push(["thread", n, id]) };
 </script></body></html>`;
 
+/* GET /api/ctxsum as the settings line reads it */
+const settingsDoc = () => ({
+  settings: { enabled: fx.enabled !== false, scope: "all", scope_sessions: [], jev_openers: "person",
+    budget_tokens: 5000000, budget_jev_share: 0.8, llm_timeout: 180, backfill: "none",
+    summary_length: "default", jev_boundary: "before", jev_min_confidence: 0.6,
+    segment_max_exchanges: 12, segment_max_chars: 20000, segment_idle: 300, segment_max_age: 7200,
+    jev_model: "jev-latest", jev_model_pin: "", llm_configured: true, llm_model: "deepseek-x",
+    llm_preset: "", llm_preset_missing: false, llm_resolved_preset: "gw", llm_cache: "measured",
+    llm_presets: [{ id: "gw", model: "deepseek-x", usable: true, cache: "measured" },
+                  { id: "direct", model: "claude-haiku-5-5", usable: true, cache: "no_marker" }],
+    enabled_at: NOW },
+  sessions: [],
+  budget: { limit_tokens: 5000000, used_tokens: 120000, calls: 30, exceeded: false, jev_exceeded: false,
+    cache: { calls: 30, reported_calls: 30, prompt_tokens: 60000, cached_tokens: 6000, hit_ratio: 0.1, by_kind: {} } },
+  targets: { scope: "all", live: 12, sessions: 12, pending: 0 },
+});
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture");
   const p = url.pathname;
@@ -212,6 +229,23 @@ const server = http.createServer((req, res) => {
     res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     res.end(JSON.stringify(obj));
   };
+  // the settings line's module (static/ctxsum/settings.js, claunch-5cijd.8)
+  // reads and writes /api/ctxsum itself
+  if (p === "/api/ctxsum") {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : null;
+      log.push({ method: req.method, path: "", query: url.search, body });
+      if (req.method === "PUT") {
+        if (body && "llm_timeout" in body && !(body.llm_timeout >= 10 && body.llm_timeout <= 1800))
+          return json({ error: "요약 호출 제한 시간(초)(llm_timeout)은 10 이상 1800 이하의 값이어야 합니다." }, 400);
+        if (body && "enabled" in body) fx.enabled = body.enabled;
+      }
+      return json(settingsDoc());
+    });
+    return;
+  }
   if (p.startsWith("/api/ctxsum/")) {
     const route = p.slice("/api/ctxsum/".length);
     let raw = "";
@@ -290,7 +324,14 @@ const frameState = (page) => page.evaluate(() => {
 
     // 0. one column, in the order the issue fixes
     assert.deepEqual(await page.evaluate(() => [...document.body.children].slice(0, 2).map((e) => e.id)), ["llm-select", "top"]);
-    assert.equal(await page.$eval("#llm-select", (e) => e.children.length + e.textContent.trim().length), 0, "the settings line is left empty for its module");
+    // the settings line is static/ctxsum/settings.js's (claunch-5cijd.8): one
+    // line by default, the rest folded under 「설정」
+    await page.waitForSelector('#llm-select [data-f="enabled"]');
+    const line = await page.$eval("#llm-select", (e) => ({ h: e.getBoundingClientRect().height,
+      detail: e.querySelector(".cs-detail").hidden, text: e.querySelector(".cs-line").textContent }));
+    assert.ok(line.h <= 60 && line.detail, `the settings line is one line: ${JSON.stringify(line)}`);
+    for (const part of ["요약 생성", "요약 LLM", "캐시: 자동 캐시 실측", "대상 12/12개", "캐시 적중 10%"])
+      assert.ok(line.text.includes(part), `the settings line shows ${part}: ${line.text}`);
     assert.deepEqual(await page.$$eval("#page > section", (els) => els.map((e) => e.id)), ["now", "recent", "tree-wrap"]);
     const tops = await page.evaluate(() => ["#focus-card", "#stack-list", "#recent-list", "#tree"].map((q) => document.querySelector(q).getBoundingClientRect().top));
     assert.deepEqual([...tops].sort((x, y) => x - y), tops, `focus, stack, latest-first list, tree: ${tops}`);
