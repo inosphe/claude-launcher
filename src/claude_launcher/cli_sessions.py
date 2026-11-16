@@ -2932,6 +2932,9 @@ _LIVE_KEYS = (
     "ctxsum_segment_idle_min_chars", "ctxsum_exchange_max_chars",
     "ctxsum_jev_min_confidence", "ctxsum_jev_max_chars",
     "ctxsum_jev_boundary", "ctxsum_summary_length", "jev_model_ctxsum",
+    "ctxsum_tree_prune_after", "ctxsum_stack_max",
+    "ctxsum_tree_bundle_min_interval", "ctxsum_tree_topic_ratio",
+    "ctxsum_tree_topic_candidates",
     "megathread_threshold_ratio", "megathread_jev_budget_tokens",
     # read by the create form's topic preview (claunch-vz96l), a separate
     # ceiling over the same ledger

@@ -172,7 +172,7 @@ def test_the_feature_is_off_by_default_and_registered_everywhere():
     assert store.DAEMON_DEFAULTS["jev_model_ctxsum"] == ""
     # Every key the summarizer reads is a declared default and is read live.
     keys = [k for k in store.DAEMON_DEFAULTS if k.startswith("ctxsum")] + ["jev_model_ctxsum"]
-    assert len(keys) == 12
+    assert len(keys) == 17
     assert set(keys) <= set(cli_sessions._LIVE_KEYS)
 
 

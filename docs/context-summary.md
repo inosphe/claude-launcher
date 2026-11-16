@@ -7,7 +7,8 @@ operators v2(`operators_v2.py`)는 읽지 않고 호출하지 않는다.
 2단계(claunch-5cijd.2)는 사건(thread 글, thread_ask, QA, plan 결정, cflow2 게이트)을 각 저장소의 기록에서
 읽어 구간에 인용으로 붙인다. 규격은 아래 「사건 인용」 절에 있다.
 
-이 문서의 「원장 형식」 절은 3단계(claunch-5cijd.3, 트리·화면)가 읽는 계약이다. 화면은 이 단계에 없다. 결과는 원장과 `/api/ctxsum` 라우트로만 읽는다.
+3단계(claunch-5cijd.3)는 세션 트리, 닿음, stack, 묶음 요약이다. 규격과 API 응답 형식은 아래 「트리, 닿음, stack」 절에 있고,
+그 절이 화면(claunch-5cijd.5)이 읽는 계약이다. 화면은 이 문서의 범위에 없다. 결과는 원장과 `/api/ctxsum` 라우트로만 읽는다.
 
 ## 구성
 
@@ -21,7 +22,8 @@ operators v2(`operators_v2.py`)는 읽지 않고 호출하지 않는다.
 | 사용량 기록 | `src/claude_launcher/daemon/llm_usage.py` | 요약 호출은 feature `ctxsum`(purpose `segment`/`session`), Jev 호출은 feature `jev`(purpose `ctxsum`) |
 | 설정 | `src/claude_launcher/store.py` `DAEMON_DEFAULTS` | `ctxsum*` 키와 `jev_model_ctxsum` |
 | 사건 수집 | `src/claude_launcher/daemon/ctxsum_events.py` | thread·QA·plan 저장소와 cflow2 런 파일을 읽어 사건 행을 만든다. LLM·Jev 호출이 없다 |
-| 테스트 | `tests/test_ctxsum.py`, `tests/test_ctxsum_events.py` | Jev와 LLM 호출을 대체해서 실행한다 |
+| 트리 | `src/claude_launcher/daemon/ctxsum_tree.py` | 배치, 보기, 닿음, stack, 묶음 요약, 그 라우트. Jev 주제 판정은 feature `jev`(purpose `ctxsum_tree`), 묶음 요약은 feature `ctxsum`(purpose `bundle`) |
+| 테스트 | `tests/test_ctxsum.py`, `tests/test_ctxsum_events.py`, `tests/test_ctxsum_tree.py` | Jev와 LLM 호출을 대체해서 실행한다 |
 
 ## 세 단위
 
@@ -151,13 +153,13 @@ th-b50a20). 마지막 교환 뒤 5분이 지나면 그 세션의 다음 턴은 �
 ## 원장 형식
 
 - 파일: `paths.daemon_dir() / "ctxsum.sqlite"` (WAL, `sqlite_shared.SharedConnection` 하나).
-- 버전: `PRAGMA user_version = 2`(`ctxsum_store.SCHEMA_VERSION`). 버전 1 파일은 열 때 `events`와
-  `event_cursors` 테이블이 더해지고 2가 된다(기존 행은 그대로다). 더 높은 버전의 파일은 열지 않고
+- 버전: `PRAGMA user_version = 3`(`ctxsum_store.SCHEMA_VERSION`). 버전 1 파일은 열 때 `events`와
+  `event_cursors` 테이블이, 버전 2 파일은 3단계의 여섯 테이블이 더해지고 3이 된다(기존 행은 그대로다). 더 높은 버전의 파일은 열지 않고
   `LedgerError`를 낸다. 열이나 테이블을 더하면 버전을 올린다.
 - 시각: `*_at` 열과 `judgments.at`은 epoch 초(REAL)다. `ts_*` 열은 transcript record의 timestamp 문자열이다
   (없으면 빈 문자열).
 - 행은 지우지 않는다. 세션이 kill·archive된 뒤에도 원장은 남는다.
-- JSON 열: `senders`, `tools`, `fields`, `usage`, `probabilities`, `data`.
+- JSON 열: `senders`, `tools`, `fields`, `usage`, `probabilities`, `data`, `waiting`, `members`.
 - 원문은 원장에 복사하지 않는다. 원문은 `(source, seq_start..seq_end)`로 transcript에서 읽는다.
 
 ### 위치 좌표
@@ -344,6 +346,254 @@ LLM과 Jev를 호출하지 않는다. 한 저장소를 읽지 못하면 그 종�
 - thread의 첫 읽기는 최신 500개 메시지다. 이 세션이 다른 세션의 thread에 손님으로 쓴 글은 읽지 않는다.
 - 기능을 켜기 전의 사건도 저장소에 남아 있으면 첫 패스에서 기록되고, 시각에 맞는 구간이 없으면 첫 구간에 붙는다.
 
+## 트리, 닿음, stack (3단계)
+
+claunch-5cijd.3. 세션들을 트리로 묶고, 사용자의 닿음을 기록해 형제 순서와 stack을 만든다. 코드는
+`daemon/ctxsum_tree.py`이고 transcript를 읽지 않는다. 입력은 1·2단계 원장, 세션 기록(issue, spawn 부모,
+`last_visited_at`, `last_input_at`, `viewers()`), 그리고 라벨용 보드 제목이다. 화면은 claunch-5cijd.5의 범위이고
+아래 라우트의 응답 형식이 그 계약이다.
+
+### 노드
+
+| 노드 id | 종류 | 내용 |
+|---|---|---|
+| `s:<세션>` | 세션 | 세션 하나 |
+| `g:session:<세션>` | 묶음 | 그 세션과 그 아래에 배치된 노드. 세션 자신은 `anchor: true`인 자식이다 |
+| `g:issue:<이슈 id>` | 묶음 | 그 이슈의 자식 이슈를 가진 세션들 |
+| `g:topic:<n>` | 묶음 | Jev 주제 판정이 만든 저장 묶음 |
+| `g:user:<n>` | 묶음 | 사용자가 만든 저장 묶음 |
+| `g:noissue` | 묶음 | 이슈 보기에서 이슈가 없는 세션들 |
+
+### 보기
+
+| 보기 | 계산 시점 | 부모를 정하는 기준 |
+|---|---|---|
+| `unified` | 배치는 원장에 저장하고 고정한다. 읽을 때 조립한다 | 아래 배치 규칙 |
+| `spawn` | 요청 시 | 세션 기록의 spawn 부모(`parent`, 없으면 `orphan_of`) |
+| `issue` | 요청 시 | 세션의 이슈 id와 그 점 표기 부모(`plan.joint.issue_parent`). 이슈가 없으면 `g:noissue` |
+
+### 통합 트리의 배치 규칙
+
+세션마다 한 번, 먼저 해당하는 규칙으로 `tree_nodes`에 한 행을 쓴다. 쓴 뒤에는 세션 기록이 바뀌어도 다시 계산하지 않는다.
+
+| 순서 | `rule` | 조건 | 부모 |
+|---|---|---|---|
+| 1 | `issue` | 세션의 이슈에 점 표기 부모 이슈가 있다 | `g:issue:<부모 이슈>` |
+| 2 | `spawn` | spawn 부모가 있다 | `g:session:<부모 세션>` |
+| 3 | `topic` | 위 둘에 해당하지 않는다 | Jev 판정으로 고른 `g:topic:<n>`·`g:user:<n>`, 없으면 새 `g:topic:<n>` |
+| - | `user` | 사용자가 이동 API로 옮겼다 | 지정한 부모. 규칙이 정했던 값은 `auto_parent`·`auto_rule`에 남는다 |
+
+- 읽을 때의 규칙: 이슈 I를 가진 세션 H가 트리에 있으면 `g:issue:I`는 `g:session:H`로 그린다(가장 먼저 배치된
+  세션, 미배치 세션은 그 뒤). 그래서 부모 세션과 그 이슈의 자식 이슈를 가진 세션들이 한 가지에 놓인다.
+- `g:session:X`는 X 아래에 배치된 노드가 있을 때만 존재하고, X가 배치된 자리에 선다.
+- `g:issue:I`의 부모는 사용자가 옮긴 값(`tree_groups.parent`), 없으면 `g:issue:<I의 부모 이슈>`, 없으면 최상위다.
+- 저장된 배치가 순환을 만들면 순환 안에서 id가 가장 작은 노드를 최상위로 올리고 `cycle_cut: true`를 붙인다.
+- 주제 판정: 세션 설명(`task` 앞 600자, 누적 요약의 `goal`·`state`, 이슈)과 후보 묶음 하나(`label`, 묶음 요약,
+  구성원의 `goal`)를 주고 `mine`/`not_mine` Choice를 묻는다(`megathread_route.scores`와 같은 logit 계산). 후보는 최근에
+  닿은 저장 묶음 `ctxsum_tree_topic_candidates`(12)개다. logit이 가장 높은 후보가 `ln(ctxsum_tree_topic_ratio)`(9배)
+  이상이면 그 묶음에 넣고, 아니면 새 `g:topic:<n>`을 만든다(라벨: 요약 `goal`, 없으면 `task` 첫 줄, 없으면 세션 이름).
+  점수는 `tree_nodes.data`(`scores`, `threshold`, `how`)에 남는다.
+- 주제 판정을 하지 않는 경우: 요약도 `task`도 없는 세션, 종료된 세션. Jev 키가 없거나 호출이 실패하면 배치를 쓰지
+  않고 `tree_state`의 `topic_try:<세션>`에 이유를 남긴 뒤 600초 뒤에 다시 시도한다. 미배치 세션은 `via: "pending"`으로
+  최상위에 보인다.
+- 호출 수: 세션 하나에 후보 수만큼(최대 12회, 후보가 없으면 0회), 패스 하나에 세션 2개까지. 사용량 기록은
+  feature `jev`, purpose `ctxsum_tree`다.
+
+### 읽을 때의 정리
+
+- flattening: 자식이 하나인 묶음은 그 자식으로 대체한다. 자식의 `merged`에 대체된 묶음(`id`, `group_kind`,
+  `label`, `anchor`, `issue`)이 바깥쪽부터 실린다. `flatten=0`이면 하지 않는다.
+- 가지치기: 미응답 질문이 0이고, stack에 든 세션이나 현재 focus 세션이 없고, 마지막 닿음이 없거나
+  `ctxsum_tree_prune_after`(43200초) 이상 지난 가지는 `pruned: true`와 빈 `children`으로 한 줄만 남는다.
+  `prune=0`이거나 설정 값이 0이면 하지 않는다.
+- 조용한 가지 제외: 아래 네 조건을 모두 만족하는 가지는 기본 응답에 싣지 않고 수만 싣는다. 세 보기에 같게 적용한다.
+  1. 그 가지의 모든 세션이 종료됐다(`status`가 `exited` 또는 `gone`. 노드의 `ended: true`).
+  2. `ctxsum_tree_prune_after` 안의 닿음이 없다(설정 값이 0이면 닿음이 한 번이라도 있는 가지는 남는다).
+  3. 미응답 질문이 0건이다.
+  4. stack에 든 세션도 현재 focus 세션도 없다.
+
+  최상위에서 제외한 가지 수와 그 안의 세션 수는 `counts.quiet_roots`, `counts.quiet_sessions`(모든 깊이의 합)에 싣는다.
+  묶음 안에서 제외한 자식은 그 묶음의 `quiet: {"nodes": <제외한 직계 자식 수>, "sessions": <그 안의 세션 수>}`에 싣는다.
+  `quiet=1`이면 제외하지 않는다.
+- 적용 순서는 flattening, 조용한 가지 제외, 가지치기다. 제외 뒤 자식이 하나 남은 묶음은 다시 flatten하지 않는다
+  (그 묶음의 `quiet` 수를 유지한다).
+- 셋 다 읽을 때 판정하며 원장은 바꾸지 않는다. 제외된 가지의 배치·닿음·요약 행은 그대로 남는다.
+
+### 닿음
+
+사용자 기원만 기록한다(`touches`, `(session, kind, ref)`당 한 행).
+
+| `kind` | 출처 | `ref` | `at` | `focus` |
+|---|---|---|---|---|
+| `input` | 교환 중 `opener = 'user'`, 또는 `family = 'task'`이고 `senders`에 `user`가 있는 것 | `x:<교환 id>` | `ts_start` | 1 |
+| `input` | 세션 기록의 `last_input_at`(터미널에 사람이 친 입력) | `t:<값>` | 그 시각 | 1 |
+| `thread` | `events.author = 'user'`인 thread 글 | 사건 `key` | `ts` | 1 |
+| `answer` | `events.answered_by = 'user'`인 답(thread_ask의 사용자 철회 포함) | `<kind>:<key>` | `answered_at` | 1 |
+| `visit` | 세션 기록의 `last_visited_at` | 그 값 | 그 시각 | 읽은 시점에 뷰어가 있으면 1, 없으면 0 |
+| `open`, `panel` | 화면이 보내는 닿음 API | `api:<at>` | 본문의 `at` 또는 수신 시각 | 1 |
+
+- 제외: 자동 선택된 plan decision(`answered_by`가 `agent`), 다른 세션이 답한 gate(`answered_by`가 `session`),
+  기계 전달로 열린 교환.
+- `focus = 0`인 닿음은 형제 순서에만 쓰고 stack을 움직이지 않는다. 뷰어 소켓이 닫힐 때의 `last_visited_at`이 여기에 해당한다.
+- 전파와 LRU: 묶음의 `touched_at`은 자손 세션의 닿음 중 최댓값이고 읽을 때 계산한다. 형제는 `touched_at` 내림차순,
+  닿음이 없는 노드는 그 뒤에 id순으로 놓인다.
+
+### stack
+
+닿음(`focus = 1`)을 시각순으로 읽어 현재 focus 세션(`tree_state`의 `focus`: `{session, at}`)을 옮긴다. focus가 A에서
+B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
+
+| 필드 | 내용 |
+|---|---|
+| `session` | 떠난 세션 |
+| `stopped_at` | 그 세션에 마지막으로 닿은 시각 |
+| `left_for` | 옮겨 간 세션 |
+| `gist`, `gist_source` | 최근 구간 요약의 `title`(`segment`), 없으면 마지막 교환 digest의 첫 줄(`exchange`) |
+| `waiting` | 넣을 때의 미응답 사건 목록(`kind`, `key`, `ref`, `quote`, `ts`) |
+| `removed_at`, `removed_by` | 빠진 시각과 사유 |
+
+| `removed_by` | 조건 |
+|---|---|
+| `returned` | 그 세션에 다시 닿았다 |
+| `session_end` | 세션이 종료됐거나 매니저에 없다 |
+| `resolved` | 넣을 때 `waiting`이 있었고 그 사건이 모두 미응답 상태를 벗어났다 |
+| `cap` | 항목 수가 `ctxsum_stack_max`(12)를 넘어 `stopped_at`이 가장 오래된 항목이 빠졌다 |
+| `manual` | 제거 API |
+
+- 넣지 않는 경우: 종료된 세션, `stopped_at`이 `ctxsum_tree_prune_after`보다 오래된 경우.
+- 늦게 기록된 닿음(교환은 턴 종료 뒤에 읽힌다)은 focus를 되돌리지 않는다. 그 세션이 stack에 있으면 `stopped_at`만
+  갱신하고, 없고 그 세션의 이전 항목보다 새로우면 넣는다.
+- 행은 지우지 않는다. 빠진 항목은 `removed_at`이 채워진 채 남는다.
+
+### 묶음 요약
+
+자식들의 요약에서 공통 부분을 `llm:` 백엔드로 쓴다(`call_llm(..., purpose="bundle", feature="ctxsum")`, 묶음 하나에 1회).
+
+- 입력: 요약이 있는 자식(닿음순 앞 12개). 세션은 누적 요약의 `goal`·`state`·`open`, 묶음은 그 묶음 요약의
+  `title`·`common`. 요약이 있는 자식이 2개 미만이면 쓰지 않는다.
+- 형식(format 1) `fields`: `title`(주제 한 줄), `common`(공유하는 목표와 맥락), `differences`(자식마다 다른 점, 최대 6줄).
+- `members`: 쓸 때의 자식 서명 `[[자식 노드 id, 개정]]`(세션은 누적 요약 `revision`, 묶음은 묶음 요약 행 id, 없으면 0).
+  현재 서명과 다르면 응답의 `summary.stale`이 `true`다.
+- `unified`: 패스가 `stale`이거나 없는 묶음을 깊은 묶음부터 쓴다. 같은 묶음은 `ctxsum_tree_bundle_min_interval`(600초)에
+  1회 이하(실패한 시도 포함), 패스 하나에 3회까지다.
+- `spawn`, `issue`: 요청 API로만 쓴다.
+- 실패(백엔드 오류, 파싱 불가)는 `ok = 0` 행으로 남는다.
+
+### 원장 테이블 (버전 3)
+
+| 테이블 | 열 |
+|---|---|
+| `tree_nodes` | `session` PK, `parent`(노드 id, 빈 문자열은 최상위), `rule`, `issue`, `spawn_parent`, `auto_parent`, `auto_rule`, `data` JSON, `placed_at`, `moved_at` |
+| `tree_groups` | `id` PK, `kind`(`topic`·`user`·`issue`), `label`, `parent`(NULL: 옮긴 적 없음), `created_by`(`jev`·`user`), `seed`, `created_at`, `updated_at` |
+| `touches` | `id`, `session`, `kind`, `ref`, `at`, `focus`, `created_at`, UNIQUE `(session, kind, ref)` |
+| `stack_entries` | `id`, `session`, `stopped_at`, `left_for`, `gist`, `gist_source`, `waiting` JSON, `pushed_at`, `removed_at`, `removed_by` |
+| `bundle_summaries` | `id`, `view`, `node`, `members` JSON, `format`, `title`, `body`, `fields` JSON, `provider`, `model`, `usage` JSON, `ok`, `error`, `created_at` |
+| `tree_state` | `key` PK, `value` JSON, `updated_at`. 키: `focus`, `touch_cursor`, `stack_cursor`, `topic_try:<세션>` |
+
+### 패스
+
+시계(`ContextSummaryClock`)가 설정 `ctxsum`이 켜져 있는 동안 15초마다 한 번, 한 번에 하나씩 실행한다:
+규칙 배치 → 주제 판정 → 닿음 기록 → stack 정리 → 통합 트리의 묶음 요약. `POST /api/ctxsum/tree/refresh`는 설정이
+꺼져 있어도 같은 패스를 한 번 실행한다. 닿음 API는 stack 정리를 즉시 실행한다.
+
+세션 기록은 이벤트 루프 스레드에서 한 번 읽어 값만 담은 스냅샷(`Tree.infos()`)으로 만들고, 원장 작업은 그 스냅샷을
+받아 작업 스레드에서 실행한다. 패스와 라우트 핸들러가 같은 방식을 쓴다. `manager.list()`는 매니저의 테이블을 순회하고
+고치므로 작업 스레드에서 부르지 않는다. 세션 목록을 읽지 못하면 빈 스냅샷으로 진행한다(세션 4,387건에서 스냅샷 생성
+중앙값 5.1ms, 2026-11-16 측정).
+
+### 응답 형식
+
+`GET /api/ctxsum/tree?view=unified|spawn|issue&prune=0|1&flatten=0|1&quiet=0|1`
+(기본 `unified`, `prune=1`, `flatten=1`, `quiet=0`. `quiet=1`은 조용한 가지까지 전부 싣는다)
+
+```json
+{"view": "unified", "generated_at": 1800000000.0,
+ "settings": {"enabled": true, "prune": true, "flatten": true, "quiet": false, "prune_after": 43200.0,
+              "stack_max": 12, "bundle_min_interval": 600.0, "topic_ratio": 9.0, "topic_candidates": 12},
+ "roots": [<노드>, ...],
+ "counts": {"sessions": 6, "groups": 2, "pending": 1, "pruned": 3, "quiet_roots": 0, "quiet_sessions": 0},
+ "focus": {"session": "s7341-c", "at": 1800000000.0},
+ "stack": ["s7341-a"]}
+```
+
+`counts`의 `sessions`·`groups`·`pending`은 flattening, 조용한 가지 제외, 가지치기 이전의 수다(제외된 세션을 포함한다).
+`quiet_roots`는 `roots`에서 제외한 가지 수, `quiet_sessions`는 모든 깊이에서 제외한 세션 수다. `focus`는 닿음이 없으면 `null`이다.
+
+응답 크기(실제 세션 기록 4,387건, 종료되지 않은 세션 32개, 2026-11-16 측정): 통합 보기 기본 응답은 23,573바이트에
+최상위 25개(`quiet_roots` 1,177, `quiet_sessions` 4,347)이고, `quiet=1`은 768,871바이트에 최상위 1,202개다.
+
+세션 노드:
+
+| 필드 | 내용 |
+|---|---|
+| `id`, `kind` | `s:<세션>`, `"session"` |
+| `session`, `label` | 세션 이름 |
+| `status` | 세션 상태 문자열. 매니저에 없는 세션은 `"gone"` |
+| `issue`, `issue_title`, `spawn_parent` | 세션 기록의 값(없으면 배치 행의 값). 제목은 보드에서 읽은 경우에만 있다 |
+| `via` | 통합 트리 배치의 `rule`(`issue`·`spawn`·`topic`·`user`) 또는 `pending` |
+| `anchor` | 이 세션이 부모 묶음 `g:session:<자신>`의 기준 세션이면 `true` |
+| `summary` | 누적 요약 `fields`(`goal`, `state`, `progress`, `open`)에 `revision`, `created_at`. 없으면 `null` |
+| `title` | 최근 구간 요약의 `title` |
+| `unanswered`, `unanswered_items` | 미응답 질문 수와 최근 5건(`kind`, `ref`, `quote`, `ts`) |
+| `touched_at`, `touch_kind` | 마지막 닿음. 없으면 `null`, `""` |
+| `in_stack`, `focus`, `attention` | stack에 있음, 현재 focus임, 둘 중 하나 |
+| `sessions` | 1 |
+| `ended` | 종료된 세션이면 `true`(`status`가 `exited` 또는 `gone`) |
+| `children`, `pruned` | `[]`, 가지치기 여부 |
+| `merged` | flattening으로 대체된 상위 묶음 목록(있을 때만) |
+
+묶음 노드:
+
+| 필드 | 내용 |
+|---|---|
+| `id`, `kind` | `g:...`, `"group"` |
+| `group_kind` | `session`·`issue`·`topic`·`user`·`noissue` |
+| `label` | `session`: 기준 세션 요약의 `goal`(없으면 세션 이름). `issue`: `<id> <제목>`. `topic`·`user`: 저장된 라벨 |
+| `anchor`, `issue` | 기준 세션 이름, 이슈 id(해당 없으면 `null`) |
+| `gone` | `g:session:`의 기준 세션이 트리에 없으면 `true`(이 종류에만 있다) |
+| `summary` | 묶음 요약 `fields`(`title`, `common`, `differences`)에 `id`, `created_at`, `stale`. 없으면 `null` |
+| `touched_at`, `unanswered`, `attention`, `sessions` | 자손에서 올린 값(최댓값, 합, 논리합, 세션 수). `sessions`는 제외된 자손을 포함한다 |
+| `ended` | 자손 세션이 모두 종료됐으면 `true` |
+| `quiet` | 조용한 가지 제외로 빠진 직계 자식 수 `nodes`와 그 안의 세션 수 `sessions`(빠진 것이 있을 때만) |
+| `children`, `pruned`, `merged`, `cycle_cut` | 자식(닿음순), 가지치기 여부, flattening 기록, 순환을 끊은 자리 |
+
+`GET /api/ctxsum/stack`
+
+```json
+{"focus": {"session": "s7341-c", "at": 1800000000.0},
+ "entries": [{"id": 3, "session": "s7341-a", "node": "s:s7341-a", "stopped_at": 1799999000.0,
+              "left_for": "s7341-c", "gist": "원장 형식 확정", "gist_source": "segment",
+              "waiting": [{"kind": "gate", "key": "...", "ref": "...", "quote": "...", "ts": 1799998000.0, "open": true}],
+              "goal": "...", "state": "...", "pushed_at": 1800000001.0, "removed_at": null, "removed_by": null}],
+ "removed": [<빠진 항목, 최신 20건>]}
+```
+
+`entries`는 `stopped_at` 내림차순이다. `waiting[].open`은 그 사건이 지금도 미응답인지다. `goal`·`state`는 누적 요약의 값이다.
+
+| 라우트 | 본문 | 응답 |
+|---|---|---|
+| `POST /api/ctxsum/touch` | `{"session", "kind": "open"\|"panel"(기본 open), "at"?: epoch 초}` | `{"touch": {"id", "session", "kind", "at", "new"}, "focus", "entries", "removed"}`. 모르는 세션 404, 모르는 `kind` 400 |
+| `POST /api/ctxsum/stack/remove` | `{"session"}` | stack 응답. stack에 없으면 404 |
+| `POST /api/ctxsum/tree/move` | `{"node", "parent"}`: `parent`는 노드 id(`s:<세션>`은 `g:session:<세션>`으로 읽는다), `""`·`"root"`는 최상위 | `{"node", "parent"}` |
+| | `{"node", "new_group": "<라벨>", "parent"?}`: 새 `g:user:<n>`을 만들어 그 안으로 옮긴다 | `{"node", "parent": "g:user:<n>"}` |
+| | `{"node": "g:topic:<n>"\|"g:user:<n>", "label"}`: 라벨 변경 | `{"node", "label"}` |
+| `POST /api/ctxsum/tree/bundles` | `{"node", "view"?(기본 unified), "force"?}` | `{"view", "node", "written", "summary"}`. 최신이면 호출 없이 `written: false` |
+| `POST /api/ctxsum/tree/refresh` | `{"bundles"?: false}` | `{"result": {"sessions", "placed", "topics": {"judged", "calls", "joined", "new", "errors"}, "touches", "stack": {"pushed", "removed"}, "bundles": {"due", "written", "calls", "errors"}}}` |
+
+- 이동할 수 있는 노드: `s:<세션>`, `g:topic:<n>`, `g:user:<n>`, `g:issue:<id>`. 대상이 될 수 있는 부모: `g:session:<세션>`,
+  `g:topic:<n>`, `g:user:<n>`, `g:issue:<id>`, 최상위. 자기 가지 안으로의 이동은 400, 없는 노드는 404다.
+- 묶음 요약 요청의 오류: 묶음이 그 보기에 없으면 404, 요약이 있는 자식이 2개 미만이거나 `llm:` 설정이 없으면 409,
+  백엔드 오류나 파싱 불가는 502다.
+- 오류 응답은 모두 `{"error": "<문구>"}`다.
+
+### 제약
+
+- 매니저에서 사라진 세션은 배치 행과 원장 기록이 있으면 `status: "gone"`으로 남는다. 가지치기 대상이 되기 전까지 보인다.
+- 통합 트리의 주제 묶음은 세션이 판정될 때의 후보만 본다. 이미 배치된 세션은 나중에 더 맞는 묶음이 생겨도 옮겨지지 않는다(이동 API로 옮긴다).
+- 이슈의 부모는 점 표기 id로만 읽는다. 보드의 `parent-child` 의존으로만 연결된 이슈는 부모로 읽지 않는다.
+- `last_visited_at`은 값 하나만 남으므로 패스 사이(15초)에 열고 닫힌 방문은 닫힌 시각 하나로 기록되고 `focus = 0`이다.
+  화면이 닿음 API를 보내면 이 경우도 stack에 반영된다.
+
 ## HTTP
 
 모든 라우트는 데몬의 Bearer 인증을 거친다.
@@ -351,7 +601,7 @@ LLM과 Jev를 호출하지 않는다. 한 저장소를 읽지 못하면 그 종�
 | 라우트 | 내용 |
 |---|---|
 | `GET /api/ctxsum` | 설정(`settings`: 정책 값, Jev 키 유무와 출처, `llm:` 설정 유무)과 세션별 커서(`sessions`) |
-| `PUT /api/ctxsum` | 설정 부분 변경: `enabled`, `segment_max_chars`, `segment_max_exchanges`, `segment_max_age`, `segment_idle`, `segment_idle_min_chars`, `exchange_max_chars`, `jev_min_confidence`, `jev_max_chars`, `jev_boundary`, `summary_length`, `jev_model`. 범위를 벗어난 값은 400 |
+| `PUT /api/ctxsum` | 설정 부분 변경: `enabled`, `segment_max_chars`, `segment_max_exchanges`, `segment_max_age`, `segment_idle`, `segment_idle_min_chars`, `exchange_max_chars`, `jev_min_confidence`, `jev_max_chars`, `jev_boundary`, `summary_length`, `jev_model`, 3단계의 `tree_prune_after`, `stack_max`, `tree_bundle_min_interval`, `tree_topic_ratio`, `tree_topic_candidates`. 범위를 벗어난 값은 400. 3단계 값은 `settings.tree`로 읽는다 |
 | `GET /api/ctxsum/sessions/{name}` | 커서, 최신 누적 요약, 구간 목록(요약 `title`, `summarized`, 사건 수 `events`), 사건(`events`: 최신 200건, 시간순), 미응답 질문(`unanswered`) |
 | `GET /api/ctxsum/sessions/{name}/segments/{id}` | 구간, 구간 요약, 교환 목록, 그 구간의 사건(`events`) |
 | `GET /api/ctxsum/sessions/{name}/events?kind=&unanswered=1&limit=` | 사건 목록(`events`)과 미응답 수(`unanswered`). `kind`는 위 다섯 값, `unanswered=1`이면 미응답 질문만. 모르는 `kind`와 숫자가 아닌 `limit`은 400 |
@@ -374,6 +624,6 @@ LLM과 Jev를 호출하지 않는다. 한 저장소를 읽지 못하면 그 종�
 
 ## 범위 밖
 
-- 트리, stack, LRU, 화면: 3단계.
+- 화면: claunch-5cijd.5.
 - Jev 호출의 예산 상한: 이 단계에 없다. 호출 수는 턴 종료당 최대 1회다.
 - Claude 외 하네스: `chat_stream`에 전략이 생기면 읽는다.

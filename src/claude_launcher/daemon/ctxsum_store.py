@@ -7,8 +7,11 @@ and the per-session read cursor. Stage 2 (claunch-5cijd.2) adds ``events``:
 the structured events between the user and the session (thread messages,
 thread asks, QA questions, plan decisions, cflow2 gates) that
 :mod:`ctxsum_events` reads from their own stores, each attached to a segment
-by its time. ``docs/context-summary.md`` is the format's contract; stage 3
-(tree, stack, LRU) reads it.
+by its time. Stage 3 (claunch-5cijd.3, :mod:`ctxsum_tree`) adds where each
+session sits in the unified tree (``tree_nodes``, ``tree_groups``), the
+person's touches (``touches``), the attention stack (``stack_entries``), the
+group summaries (``bundle_summaries``) and a key/value ``tree_state``.
+``docs/context-summary.md`` is the format's contract.
 
 Rows are never deleted. A position in a conversation is ``(session, source,
 seq)``: ``source`` is the transcript file and ``seq`` the record index
@@ -25,7 +28,7 @@ from typing import Any, Dict, List, Optional
 from .. import sqlite_shared
 from . import paths
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 #: Event kinds (``events.kind``), one per source record type.
 EVENT_KINDS = ("thread", "thread_ask", "qa", "plan", "gate")
@@ -175,9 +178,88 @@ CREATE TABLE IF NOT EXISTS event_cursors (
   updated_at REAL NOT NULL,
   PRIMARY KEY (session, source)
 );
+CREATE TABLE IF NOT EXISTS tree_nodes (
+  session      TEXT PRIMARY KEY,
+  parent       TEXT NOT NULL DEFAULT '',
+  rule         TEXT NOT NULL,
+  issue        TEXT NOT NULL DEFAULT '',
+  spawn_parent TEXT NOT NULL DEFAULT '',
+  auto_parent  TEXT NOT NULL DEFAULT '',
+  auto_rule    TEXT NOT NULL DEFAULT '',
+  data         TEXT NOT NULL DEFAULT '{}',
+  placed_at    REAL NOT NULL,
+  moved_at     REAL
+);
+CREATE TABLE IF NOT EXISTS tree_groups (
+  id         TEXT PRIMARY KEY,
+  kind       TEXT NOT NULL,
+  label      TEXT NOT NULL DEFAULT '',
+  parent     TEXT,
+  created_by TEXT NOT NULL,
+  seed       TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS touches (
+  id         INTEGER PRIMARY KEY,
+  session    TEXT NOT NULL,
+  kind       TEXT NOT NULL,
+  ref        TEXT NOT NULL,
+  at         REAL NOT NULL,
+  focus      INTEGER NOT NULL DEFAULT 1,
+  created_at REAL NOT NULL,
+  UNIQUE (session, kind, ref)
+);
+CREATE INDEX IF NOT EXISTS touches_session ON touches (session, at);
+CREATE TABLE IF NOT EXISTS stack_entries (
+  id          INTEGER PRIMARY KEY,
+  session     TEXT NOT NULL,
+  stopped_at  REAL NOT NULL,
+  left_for    TEXT NOT NULL DEFAULT '',
+  gist        TEXT NOT NULL DEFAULT '',
+  gist_source TEXT NOT NULL DEFAULT '',
+  waiting     TEXT NOT NULL DEFAULT '[]',
+  pushed_at   REAL NOT NULL,
+  removed_at  REAL,
+  removed_by  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS stack_entries_session ON stack_entries (session, removed_at);
+CREATE TABLE IF NOT EXISTS bundle_summaries (
+  id         INTEGER PRIMARY KEY,
+  view       TEXT NOT NULL,
+  node       TEXT NOT NULL,
+  members    TEXT NOT NULL DEFAULT '[]',
+  format     INTEGER NOT NULL,
+  title      TEXT NOT NULL DEFAULT '',
+  body       TEXT NOT NULL DEFAULT '',
+  fields     TEXT NOT NULL DEFAULT '{}',
+  provider   TEXT NOT NULL DEFAULT '',
+  model      TEXT NOT NULL DEFAULT '',
+  usage      TEXT NOT NULL DEFAULT '{}',
+  ok         INTEGER NOT NULL,
+  error      TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bundle_summaries_node ON bundle_summaries (view, node);
+CREATE TABLE IF NOT EXISTS tree_state (
+  key        TEXT PRIMARY KEY,
+  value      TEXT NOT NULL DEFAULT 'null',
+  updated_at REAL NOT NULL
+);
 """
 
-_JSON_COLUMNS = ("senders", "tools", "fields", "usage", "probabilities", "data")
+_JSON_COLUMNS = ("senders", "tools", "fields", "usage", "probabilities", "data",
+                 "waiting", "members")
+
+#: How a session got its place in the unified tree (``tree_nodes.rule``).
+TREE_RULES = ("issue", "spawn", "topic", "user")
+#: Stored groups (``tree_groups.kind``). ``issue`` rows only carry a person's
+#: move of an issue group; the group itself is derived from issue ids.
+GROUP_KINDS = ("topic", "user", "issue")
+#: What a touch was (``touches.kind``).
+TOUCH_KINDS = ("input", "thread", "answer", "visit", "open", "panel")
+#: Why a stack entry left the stack (``stack_entries.removed_by``).
+STACK_REMOVED_BY = ("returned", "session_end", "resolved", "cap", "manual")
 
 #: The columns of an event a later read of its source may change. ``ts``,
 #: ``segment_id`` and ``created_at`` are set once: an answer that arrives
@@ -560,3 +642,274 @@ class Ledger:
                 "VALUES (?, ?, ?, ?) ON CONFLICT (session, source) DO UPDATE SET "
                 "position = excluded.position, updated_at = excluded.updated_at",
                 (session, source, str(position), now))
+
+    # the tree (claunch-5cijd.3) ------------------------------------------- #
+    def tree_node(self, session: str) -> Optional[Dict[str, Any]]:
+        with self._db.use() as db:
+            return _row(db.execute(
+                "SELECT * FROM tree_nodes WHERE session = ?", (session,)).fetchone())
+
+    def tree_nodes(self) -> List[Dict[str, Any]]:
+        with self._db.use() as db:
+            return [_row(r) for r in db.execute(
+                "SELECT * FROM tree_nodes ORDER BY placed_at, session")]
+
+    def place(self, session: str, parent: str, rule: str, *, now: float,
+              issue: str = "", spawn_parent: str = "",
+              data: Optional[dict] = None) -> bool:
+        """File the session's place once. ``False`` when it already has one:
+        a place is never recomputed (a person's :meth:`move` changes it)."""
+        with self._db.write() as db:
+            cur = db.execute(
+                "INSERT OR IGNORE INTO tree_nodes (session, parent, rule, issue, "
+                "spawn_parent, auto_parent, auto_rule, data, placed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (session, parent, rule, issue, spawn_parent, parent, rule,
+                 _dump(data), now))
+            return cur.rowcount > 0
+
+    def move(self, session: str, parent: str, *, now: float) -> bool:
+        """A person's move: the row keeps what the rules had decided in
+        ``auto_parent``/``auto_rule``. ``False`` when the session has no row."""
+        with self._db.write() as db:
+            cur = db.execute(
+                "UPDATE tree_nodes SET parent = ?, rule = 'user', moved_at = ? "
+                "WHERE session = ?", (parent, now, session))
+            return cur.rowcount > 0
+
+    def tree_groups(self) -> List[Dict[str, Any]]:
+        with self._db.use() as db:
+            return [_row(r) for r in db.execute(
+                "SELECT * FROM tree_groups ORDER BY created_at, id")]
+
+    def tree_group(self, group_id: str) -> Optional[Dict[str, Any]]:
+        with self._db.use() as db:
+            return _row(db.execute(
+                "SELECT * FROM tree_groups WHERE id = ?", (group_id,)).fetchone())
+
+    def new_group(self, kind: str, label: str, *, created_by: str, now: float,
+                  seed: str = "", parent: Optional[str] = "") -> str:
+        """A stored group with the next id of its kind: ``g:<kind>:<n>``."""
+        with self._db.write() as db:
+            n = db.execute(
+                "SELECT COUNT(*) + 1 FROM tree_groups WHERE kind = ?", (kind,)).fetchone()[0]
+            while db.execute("SELECT 1 FROM tree_groups WHERE id = ?",
+                             (f"g:{kind}:{n}",)).fetchone():
+                n += 1
+            group_id = f"g:{kind}:{n}"
+            db.execute(
+                "INSERT INTO tree_groups (id, kind, label, parent, created_by, seed, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (group_id, kind, label, parent, created_by, seed, now, now))
+            return group_id
+
+    def set_group(self, group_id: str, *, now: float, kind: str = "issue",
+                  parent: Optional[str] = None, label: Optional[str] = None) -> None:
+        """Change a stored group's parent or label; a derived group (an issue
+        group) gets its row here, which then carries the person's move."""
+        with self._db.write() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO tree_groups (id, kind, label, parent, created_by, "
+                "created_at, updated_at) VALUES (?, ?, '', NULL, 'user', ?, ?)",
+                (group_id, kind, now, now))
+            if parent is not None:
+                db.execute("UPDATE tree_groups SET parent = ?, updated_at = ? WHERE id = ?",
+                           (parent, now, group_id))
+            if label is not None:
+                db.execute("UPDATE tree_groups SET label = ?, updated_at = ? WHERE id = ?",
+                           (label, now, group_id))
+
+    def state(self, key: str, default: Any = None) -> Any:
+        with self._db.use() as db:
+            row = db.execute("SELECT value FROM tree_state WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return default
+        try:
+            return json.loads(row[0])
+        except ValueError:
+            return default
+
+    def set_state(self, key: str, value: Any, now: float) -> None:
+        with self._db.write() as db:
+            db.execute(
+                "INSERT INTO tree_state (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value, "
+                "updated_at = excluded.updated_at",
+                (key, json.dumps(value, ensure_ascii=False), now))
+
+    # touches -------------------------------------------------------------- #
+    def add_touch(self, session: str, kind: str, ref: str, at: float, *,
+                  now: float, focus: bool = True) -> Optional[int]:
+        """File one touch; ``None`` when ``(session, kind, ref)`` is on file."""
+        with self._db.write() as db:
+            cur = db.execute(
+                "INSERT OR IGNORE INTO touches (session, kind, ref, at, focus, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (session, kind, str(ref), float(at), 1 if focus else 0, now))
+            return int(cur.lastrowid) if cur.rowcount > 0 else None
+
+    def touches_after(self, touch_id: int) -> List[Dict[str, Any]]:
+        """Touches filed after ``touch_id``, in the order they happened."""
+        with self._db.use() as db:
+            return [_row(r) for r in db.execute(
+                "SELECT * FROM touches WHERE id > ? ORDER BY at, id", (int(touch_id),))]
+
+    def touches(self, session: str, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._db.use() as db:
+            return [_row(r) for r in db.execute(
+                "SELECT * FROM touches WHERE session = ? ORDER BY at DESC, id DESC LIMIT ?",
+                (session, max(1, int(limit))))]
+
+    def last_touches(self) -> Dict[str, Dict[str, Any]]:
+        """Each session's latest touch: ``{session: {at, kind}}``."""
+        with self._db.use() as db:
+            rows = db.execute(
+                "SELECT t.session, t.at, t.kind FROM touches t JOIN (SELECT session, "
+                "MAX(at) AS at FROM touches GROUP BY session) m "
+                "ON m.session = t.session AND m.at = t.at ORDER BY t.id").fetchall()
+        return {r["session"]: {"at": r["at"], "kind": r["kind"]} for r in rows}
+
+    def exchanges_after(self, exchange_id: int) -> List[Dict[str, Any]]:
+        with self._db.use() as db:
+            return [_row(r) for r in db.execute(
+                "SELECT id, session, ts_start, opener, family, senders, created_at "
+                "FROM exchanges WHERE id > ? ORDER BY id", (int(exchange_id),))]
+
+    def events_updated_since(self, since: float) -> List[Dict[str, Any]]:
+        with self._db.use() as db:
+            return [_row(r) for r in db.execute(
+                "SELECT * FROM events WHERE updated_at >= ? ORDER BY updated_at, id",
+                (float(since),))]
+
+    # the stack ------------------------------------------------------------ #
+    def stack(self) -> List[Dict[str, Any]]:
+        """The entries on the stack, the place left last first."""
+        with self._db.use() as db:
+            return [_row(r) for r in db.execute(
+                "SELECT * FROM stack_entries WHERE removed_at IS NULL "
+                "ORDER BY stopped_at DESC, id DESC")]
+
+    def stack_entry(self, session: str) -> Optional[Dict[str, Any]]:
+        with self._db.use() as db:
+            return _row(db.execute(
+                "SELECT * FROM stack_entries WHERE session = ? AND removed_at IS NULL "
+                "ORDER BY id DESC LIMIT 1", (session,)).fetchone())
+
+    def stack_history(self, session: Optional[str] = None,
+                      limit: int = 50) -> List[Dict[str, Any]]:
+        """Entries that left the stack, the latest removal first."""
+        sql, args = "SELECT * FROM stack_entries WHERE removed_at IS NOT NULL", []
+        if session:
+            sql += " AND session = ?"
+            args.append(session)
+        with self._db.use() as db:
+            return [_row(r) for r in db.execute(
+                sql + " ORDER BY removed_at DESC, id DESC LIMIT ?",
+                (*args, max(1, int(limit))))]
+
+    def last_stop(self, session: str) -> Optional[float]:
+        """The latest ``stopped_at`` any entry of the session has had."""
+        with self._db.use() as db:
+            return db.execute("SELECT MAX(stopped_at) FROM stack_entries WHERE session = ?",
+                              (session,)).fetchone()[0]
+
+    def push_stack(self, session: str, stopped_at: float, *, now: float,
+                   left_for: str = "", gist: str = "", gist_source: str = "",
+                   waiting: Optional[list] = None) -> int:
+        """Put the session on the stack, or refresh the entry it has."""
+        with self._db.write() as db:
+            old = db.execute(
+                "SELECT id FROM stack_entries WHERE session = ? AND removed_at IS NULL",
+                (session,)).fetchone()
+            if old is not None:
+                db.execute(
+                    "UPDATE stack_entries SET stopped_at = MAX(stopped_at, ?), left_for = ?, "
+                    "gist = ?, gist_source = ?, waiting = ? WHERE id = ?",
+                    (stopped_at, left_for, gist, gist_source,
+                     json.dumps(waiting or [], ensure_ascii=False), old["id"]))
+                return int(old["id"])
+            cur = db.execute(
+                "INSERT INTO stack_entries (session, stopped_at, left_for, gist, "
+                "gist_source, waiting, pushed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (session, stopped_at, left_for, gist, gist_source,
+                 json.dumps(waiting or [], ensure_ascii=False), now))
+            return int(cur.lastrowid)
+
+    def set_stack_stop(self, entry_id: int, stopped_at: float) -> None:
+        with self._db.write() as db:
+            db.execute("UPDATE stack_entries SET stopped_at = MAX(stopped_at, ?) WHERE id = ?",
+                       (stopped_at, int(entry_id)))
+
+    def remove_stack(self, entry_id: int, removed_by: str, now: float) -> bool:
+        with self._db.write() as db:
+            cur = db.execute(
+                "UPDATE stack_entries SET removed_at = ?, removed_by = ? "
+                "WHERE id = ? AND removed_at IS NULL", (now, removed_by, int(entry_id)))
+            return cur.rowcount > 0
+
+    # reads the tree view batches ------------------------------------------ #
+    def session_summaries(self) -> Dict[str, Dict[str, Any]]:
+        """Every session's current cumulative summary, by session."""
+        with self._db.use() as db:
+            rows = db.execute(
+                "SELECT s.* FROM session_summaries s JOIN (SELECT session, MAX(revision) "
+                "AS revision FROM session_summaries WHERE ok = 1 GROUP BY session) m "
+                "ON m.session = s.session AND m.revision = s.revision").fetchall()
+        return {r["session"]: _row(r) for r in rows}
+
+    def unanswered_by_session(self) -> Dict[str, List[Dict[str, Any]]]:
+        marks = ", ".join("?" for _ in UNANSWERED)
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        with self._db.use() as db:
+            for r in db.execute(
+                    "SELECT * FROM events WHERE needs_answer = 1 "
+                    f"AND status IN ({marks}) ORDER BY ts, id", UNANSWERED):
+                out.setdefault(r["session"], []).append(_row(r))
+        return out
+
+    def latest_titles(self) -> Dict[str, str]:
+        """The title of each session's latest summarized segment."""
+        with self._db.use() as db:
+            rows = db.execute(
+                "SELECT m.session, m.title FROM segment_summaries m JOIN (SELECT session, "
+                "MAX(id) AS id FROM segment_summaries WHERE ok = 1 GROUP BY session) x "
+                "ON x.id = m.id").fetchall()
+        return {r["session"]: r["title"] for r in rows}
+
+    def last_exchange(self, session: str) -> Optional[Dict[str, Any]]:
+        with self._db.use() as db:
+            return _row(db.execute(
+                "SELECT * FROM exchanges WHERE session = ? AND noise = 0 "
+                "ORDER BY id DESC LIMIT 1", (session,)).fetchone())
+
+    # group summaries ------------------------------------------------------ #
+    def add_bundle_summary(self, view: str, node: str, members: list, *, fmt: int,
+                           ok: bool, now: float, title: str = "", body: str = "",
+                           fields: Optional[dict] = None, provider: str = "",
+                           model: str = "", usage: Optional[dict] = None,
+                           error: str = "") -> int:
+        with self._db.write() as db:
+            cur = db.execute(
+                "INSERT INTO bundle_summaries (view, node, members, format, title, body, "
+                "fields, provider, model, usage, ok, error, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (view, node, json.dumps(members, ensure_ascii=False), fmt, title, body,
+                 _dump(fields), provider, model, _dump(usage), 1 if ok else 0, error, now))
+            return int(cur.lastrowid)
+
+    def bundle_summaries(self, view: str) -> Dict[str, Dict[str, Any]]:
+        """Each group's latest usable summary in ``view``, by node id."""
+        with self._db.use() as db:
+            rows = db.execute(
+                "SELECT b.* FROM bundle_summaries b JOIN (SELECT node, MAX(id) AS id "
+                "FROM bundle_summaries WHERE view = ? AND ok = 1 GROUP BY node) x "
+                "ON x.id = b.id", (view,)).fetchall()
+        return {r["node"]: _row(r) for r in rows}
+
+    def bundle_attempts(self, view: str) -> Dict[str, float]:
+        """When each group's summary was last tried in ``view`` (failures too)."""
+        with self._db.use() as db:
+            rows = db.execute(
+                "SELECT node, MAX(created_at) AS at FROM bundle_summaries "
+                "WHERE view = ? GROUP BY node", (view,)).fetchall()
+        return {r["node"]: r["at"] for r in rows}

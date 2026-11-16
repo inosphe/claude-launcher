@@ -166,13 +166,13 @@ def test_a_stage_one_ledger_file_gains_the_event_tables(tmp_path):
         db.execute("PRAGMA user_version = 1")
     led = ctxsum_store.Ledger(path)
     try:
-        assert ctxsum_store.SCHEMA_VERSION == 2
+        assert ctxsum_store.SCHEMA_VERSION == 3
         assert len(led.segments(S)) == 1 and led.events(S) == []
         assert led.upsert_event(S, {"kind": "qa", "key": "qa-1", "ts": 2.0}, now=3.0) == "new"
     finally:
         led.close()
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
 
 
 def test_an_event_is_one_row_per_session_kind_and_key(ledger):
@@ -535,6 +535,24 @@ def test_gates_of_an_archived_slot_are_closed(home, tmp_path, ledger):
     collector = ctxsum_events.Collector(slots=lambda name, sdef: [])   # the slot is gone
     assert collector.collect(S, sdef, ledger, now=20.0)["updated"] == 2
     assert ledger.unanswered_events(S) == []
+
+
+def test_gates_closed_by_an_empty_slot_list_reopen_when_the_run_is_read_again(
+        home, tmp_path, ledger):
+    """claunch-5cijd.2 REVIEW 2: a pass that reads no slot at all (the session
+    record had no cwd) closes the rows; the run is still there, and the next
+    pass that reads it files them open again, in the same rows."""
+    cwd, scope, sdef, collector = _open_gates(home, tmp_path, ledger)
+    before = {k: (r["id"], r["ts"]) for k, r in _by_key(ledger, "gate").items()}
+    assert collector.collect(S, FakeDef(), ledger, now=20.0)["updated"] == 2   # no cwd
+    assert ledger.unanswered_events(S) == []
+    out = collector.collect(S, sdef, ledger, now=30.0)
+    assert out["errors"] == {} and (out["new"], out["updated"]) == (0, 2)
+    rows = _by_key(ledger, "gate")
+    assert {e["key"] for e in ledger.unanswered_events(S)} == {"ask2-aaa", "runA:round/x@1"}
+    assert {r["status"] for r in rows.values()} == {"open"}
+    assert not any("gone" in r["data"] for r in rows.values())
+    assert {k: (r["id"], r["ts"]) for k, r in rows.items()} == before
 
 
 def test_open_gates_of_a_run_that_ended_are_closed(home, tmp_path, ledger):
