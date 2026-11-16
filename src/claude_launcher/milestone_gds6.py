@@ -1,0 +1,268 @@
+"""``claunch milestone gds6 ...`` -- the scope workflow's planner calls over HTTP.
+
+Planner contract v2 (gds6 ``notes/planner-contract-v2.md``, gds6-szil.24.13;
+claunch side claunch-n73rk): the milestone scope workflow calls the gds6
+delivery plane's HTTP endpoints directly instead of running the
+``gds6-worker`` command named by ``planner.command``. The connection is the
+epic's recorded planner block (``server``, ``workspace``, ``milestone``), so
+nothing has to be installed on the worker's PATH and the spec carries no
+machine-specific path.
+
+The five operations and their exit codes are gds6-worker's (the reference
+client, ``issue-gen/bin/gds6-worker.mjs``), so the workflow's rules for each
+code carry over unchanged: 0 ok, 1 refused, 2 unreachable, 3 decision wait,
+4 frame outside the milestone, 5 wait timed out, 6 an open old run on another
+base, 64 usage. The printed lines are gds6-worker's too -- the workflow reads
+the 「설계 기준 — …」 line.
+
+One behaviour differs from gds6-worker on purpose: a design ``409`` without
+``open_run`` means the planner has no measurement for that branch and root
+(contract v2 「design」: "먼저 scan 을 부른다"), so ``design`` calls ``scan``
+once and asks again instead of stopping on a refusal.
+
+Nothing here answers a decision. The calls are :data:`CONTRACT` and nothing
+else. The write-capable client lives here and not in :mod:`planner_http`,
+which the Fleet panel reads through and which stays GET-only
+(tests/test_fleet_status.py test_the_client_has_no_way_to_write).
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.parse
+import urllib.request
+from typing import Callable, Dict, Optional
+
+from . import planner_http
+from .planner_http import EXIT, Refused, Unreachable
+
+#: Seconds between two run reads while waiting (gds6-worker: 5000 ms).
+POLL = 5.0
+#: Default wait before exit 5 (gds6-worker: 1800 s).
+WAIT_TIMEOUT = 1800
+#: Seconds one HTTP call may take; design and scan can take longer than a read.
+CALL_TIMEOUT = 60.0
+
+Out = Callable[[str], object]
+
+
+#: Planner contract v2 (gds6 notes/planner-contract-v2.md): every method and
+#: path the scope workflow may call under ``/w/<workspace>``. Nothing else.
+CONTRACT = (
+    ("POST", re.compile(r"^/api/scan$")),
+    ("GET", re.compile(r"^/api/milestones/[^/?#]+$")),
+    ("POST", re.compile(r"^/api/delivery$")),
+    ("GET", re.compile(r"^/api/delivery$")),
+    ("GET", re.compile(r"^/api/delivery/[^/?#]+$")),
+    ("GET", re.compile(r"^/api/delivery/[^/?#]+/packet$")),
+)
+
+
+def call(server: str, workspace: str, method: str, path: str, body: Optional[dict] = None,
+         query: Optional[Dict[str, str]] = None, *, timeout: float = CALL_TIMEOUT,
+         opener: planner_http.Opener = planner_http._open) -> dict:
+    """One planner contract v2 call: ``<method> <server>/w/<workspace><path>``
+    with a JSON body for POST. A method and path outside :data:`CONTRACT`
+    is refused before anything is sent."""
+    if not any(m == method and p.match(path) for m, p in CONTRACT):
+        raise ValueError(f"not a planner contract v2 call: {method} {path}")
+    url = planner_http._base(server, workspace) + path
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    headers = {"accept": "application/json"}
+    if data is not None:
+        headers["content-type"] = "application/json"
+    req = urllib.request.Request(url, method=method, data=data, headers=headers)
+    return planner_http._request(req, timeout, opener)
+
+
+
+class Usage(Exception):
+    """A call that cannot be made as given (exit 64)."""
+
+
+def connection(planner: dict) -> dict:
+    """``{server, workspace, milestone}`` from the epic's planner block, or
+    :class:`Usage` when the block cannot reach a gds6 server."""
+    kind = str(planner.get("kind") or "")
+    if kind and kind not in planner_http.KINDS:
+        raise Usage(f"planner.kind is {kind!r}; this client speaks {', '.join(planner_http.KINDS)}")
+    server = str(planner.get("server") or "").rstrip("/")
+    workspace = str(planner.get("workspace") or "")
+    try:
+        planner_http._base(server, workspace)
+    except ValueError as exc:
+        raise Usage(str(exc)) from None
+    return {"server": server, "workspace": workspace,
+            "milestone": str(planner.get("milestone") or "")}
+
+
+def _call(conn: dict, method: str, path: str, body: Optional[dict] = None, *,
+          opener, timeout: float) -> dict:
+    return call(conn["server"], conn["workspace"], method, path, body,
+                             timeout=timeout, opener=opener)
+
+
+def _run_path(run: str) -> str:
+    return f"/api/delivery/{urllib.parse.quote(run, safe='')}"
+
+
+def _run_line(run: dict) -> str:
+    q = int(run.get("questions") or 0)
+    return (f"실행 {run.get('run_id')} · 프레임 {run.get('frame_id')} · {run.get('stage')} 단계"
+            f" · {run.get('phase')}" + (f" · 질문 {q}개" if q else "")
+            + (f" · 브랜치 {run['branch']}" if run.get("branch") else ""))
+
+
+def _verdict_lines(conn: dict, run: dict, code: int) -> list:
+    screen = planner_http.delivery_screen(conn["server"], conn["workspace"],
+                                          str(run.get("frame_id") or ""))
+    if code == EXIT["ok"]:
+        return [f"끝 — 패킷: claunch milestone gds6 packet --run {run.get('run_id')}"]
+    if code == EXIT["refused"]:
+        job = run.get("job") if isinstance(run.get("job"), dict) else {}
+        err = f": {job['error']}" if job.get("error") else ""
+        return [f"멈췄다{err} — {screen}"]
+    return [f"결정 대기 — 사람이 답할 질문 {int(run.get('questions') or 0)}개. "
+            f"설계 진행 화면: {screen}"]
+
+
+def scan(conn: dict, root: str, branch: str, out: Out, *, opener=planner_http._open,
+         timeout: float = CALL_TIMEOUT) -> int:
+    r = _call(conn, "POST", "/api/scan", {"root": root, "branch": branch},
+              opener=opener, timeout=timeout)
+    out(f"실측 {r.get('scan_id')} · 브랜치 {r.get('branch') or '-'} · "
+        f"커밋 {r.get('commit_sha') or '-'} · 루트 {r.get('root')}")
+    return EXIT["ok"]
+
+
+def design(conn: dict, frame: str, branch: str, root: str, out: Out, *, stage: str = "wiring",
+           opener=planner_http._open, timeout: float = CALL_TIMEOUT) -> int:
+    if not conn["milestone"]:
+        raise Usage("planner.milestone is empty -- only milestone scopes are designed")
+    m = _call(conn, "GET", f"/api/milestones/{urllib.parse.quote(conn['milestone'], safe='')}",
+              opener=opener, timeout=timeout)
+    scopes = [s for s in m.get("scopes") or [] if isinstance(s, dict)]
+    if not any(s.get("frame_id") == frame for s in scopes):
+        have = (f"범위 {len(scopes)}개: " + ", ".join(str(s.get("frame_id")) for s in scopes[:5])
+                + (" …" if len(scopes) > 5 else "")) if scopes else "든 범위(저장된 작업 범위)가 없다"
+        out(f"프레임 {frame} 는 마일스톤 {conn['milestone']} 의 범위가 아니다({have}) — "
+            f"설계하지 않는다. 준비 상태 화면: "
+            + planner_http.readiness_screen(conn["server"], conn["workspace"], conn["milestone"]))
+        return EXIT["outside"]
+    body = {"frame_id": frame, "stage": stage, "branch": branch, "root": root,
+            "source": "queue", "policy": "auto_until_question", "reuse": "same_base"}
+    scanned = False
+    while True:
+        try:
+            r = _call(conn, "POST", "/api/delivery", body, opener=opener, timeout=timeout)
+            break
+        except Refused as exc:
+            if exc.status != 409:
+                raise
+            o = (exc.body or {}).get("open_run")
+            if isinstance(o, dict):
+                err = (exc.body or {}).get("error") or f"프레임 {frame} 에 기준이 다른 열린 실행이 있다"
+                out(f"열린 옛 실행 — {err}")
+                out(f"옛 실행 {o.get('run_id')} · {o.get('stage')} 단계 · {o.get('status')} · "
+                    f"생성 {o.get('created_at')}")
+                out(f"옛 실행의 {planner_http.base_line(o)}")
+                out("사람이 설계 진행 화면에서 끝내거나 중단한다: "
+                    + planner_http.delivery_screen(conn["server"], conn["workspace"], frame))
+                return EXIT["open_run"]
+            if scanned:
+                raise
+            # contract v2: a 409 without open_run is "no measurement for that
+            # branch and root yet" -- measure once, then ask again.
+            out(f"실측 없음 — {(exc.body or {}).get('error') or exc}; 실측을 먼저 쌓는다")
+            scan(conn, root, branch, out, opener=opener, timeout=timeout)
+            scanned = True
+    run = r.get("run") if isinstance(r.get("run"), dict) else {}
+    out(f"{'이어 씀 — 같은 기준의 열린 실행' if r.get('reused') else '설계 시작 — 실행'} "
+        f"{run.get('run_id')} · 실측 {run.get('scan_id')} · 브랜치 {run.get('branch')}")
+    out(planner_http.base_line(r.get("base")))
+    out(f"기다림: claunch milestone gds6 wait --run {run.get('run_id')}")
+    return EXIT["ok"]
+
+
+def status(conn: dict, run_id: str, out: Out, *, opener=planner_http._open,
+           timeout: float = CALL_TIMEOUT) -> int:
+    v = _call(conn, "GET", _run_path(run_id), opener=opener, timeout=timeout)
+    run = v.get("run") if isinstance(v.get("run"), dict) else {}
+    code, final = planner_http.judge(run)
+    out(_run_line(run))
+    out(planner_http.base_line(v.get("base")))
+    if final:
+        for line in _verdict_lines(conn, run, code):
+            out(line)
+    return code
+
+
+def wait(conn: dict, run_id: str, out: Out, *, wait_timeout: float = WAIT_TIMEOUT,
+         poll: float = POLL, opener=planner_http._open, timeout: float = CALL_TIMEOUT,
+         clock: Callable[[], float] = time.monotonic,
+         sleep: Callable[[float], object] = time.sleep) -> int:
+    deadline = clock() + wait_timeout
+    last = ""
+    while True:
+        v = _call(conn, "GET", _run_path(run_id), opener=opener, timeout=timeout)
+        run = v.get("run") if isinstance(v.get("run"), dict) else {}
+        code, final = planner_http.judge(run)
+        line = _run_line(run)
+        if line != last:
+            out(line)
+            last = line
+        if final:
+            for extra in _verdict_lines(conn, run, code):
+                out(extra)
+            return code
+        if clock() >= deadline:
+            out(f"기다림 시간 초과 — 아직 진행 중이다: claunch milestone gds6 status --run {run_id}")
+            return EXIT["timeout"]
+        sleep(poll)
+
+
+def packet(conn: dict, run_id: str, out: Out, *, opener=planner_http._open,
+           timeout: float = CALL_TIMEOUT) -> int:
+    r = _call(conn, "GET", _run_path(run_id) + "/packet", opener=opener, timeout=timeout)
+    out(str(r.get("text") or ""))
+    return EXIT["ok"]
+
+
+def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
+        opener=planner_http._open) -> int:
+    """One operation; returns the exit code. Refusals and unreachable
+    servers are printed to ``err`` and mapped to 1 and 2."""
+    try:
+        conn = connection(planner)
+        need = {"scan": ("root", "branch"), "design": ("frame", "branch", "root"),
+                "wait": ("run",), "status": ("run",), "packet": ("run",)}[op]
+        missing = [k for k in need if not opts.get(k)]
+        if missing:
+            raise Usage(f"{op} needs " + ", ".join(f"--{k}" for k in missing))
+        if op == "scan":
+            return scan(conn, opts["root"], opts["branch"], out, opener=opener)
+        if op == "design":
+            return design(conn, opts["frame"], opts["branch"], opts["root"], out,
+                          stage=opts.get("stage") or "wiring", opener=opener)
+        if op == "status":
+            return status(conn, opts["run"], out, opener=opener)
+        if op == "packet":
+            return packet(conn, opts["run"], out, opener=opener)
+        # 0 is a value here (wait once), so only a missing option takes the default.
+        timeout = opts.get("timeout")
+        poll = opts.get("poll")
+        return wait(conn, opts["run"], out, opener=opener,
+                    wait_timeout=WAIT_TIMEOUT if timeout is None else float(timeout),
+                    poll=POLL if poll is None else float(poll))
+    except Usage as exc:
+        err(f"usage: {exc}")
+        return EXIT["usage"]
+    except Unreachable as exc:
+        err(f"gds6 서버에 닿지 못했다({planner.get('server')}): {exc}")
+        return EXIT["unreachable"]
+    except Refused as exc:
+        err(f"gds6 서버가 거절했다: {exc}")
+        return EXIT["refused"]

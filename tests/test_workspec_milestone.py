@@ -87,6 +87,15 @@ def test_planner_needs_every_required_field():
     assert "planner.format: required, an integer" in errs
 
 
+def test_a_milestone_spec_without_a_planner_command_validates():
+    """Planner contract v2 (claunch-n73rk): the scope workflow calls the
+    planner's HTTP endpoints itself, so ``command`` is carried when present
+    and not required."""
+    doc = milestone_spec()
+    del doc["planner"]["command"]
+    assert workspec.validate(doc) == []
+
+
 @pytest.mark.parametrize("key", ["token", "api_key", "apiKey", "password",
                                  "auth", "private_key", "client_secret"])
 def test_planner_refuses_credential_keys(key):

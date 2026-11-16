@@ -308,7 +308,7 @@ def test_nothing_in_the_milestone_cli_answers_a_decision():
                 ._subparsers._group_actions[0].choices)
     assert verbs == {"epic", "state", "ready", "assign", "integrate", "fail",
                      "decision", "hold", "adopt", "confirm", "worktree", "planner",
-                     "build", "land", "freeze", "base"}
+                     "build", "land", "freeze", "base", "gds6"}
     assert not verbs & {"answer", "approve", "reject", "skip", "next"}
 
 

@@ -242,6 +242,23 @@ def _cmd_base(args) -> int:
     return 0
 
 
+def _cmd_gds6(args) -> int:
+    """Planner contract v2 calls (claunch-n73rk): gds6-worker's exit codes,
+    over HTTP, with the epic's planner block as the connection."""
+    from . import milestone_gds6
+    try:
+        board = _board(args)
+        planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
+    except milestone.MilestoneError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return milestone_gds6.EXIT["usage"]
+    opts = {"frame": args.frame, "branch": args.branch, "root": args.root,
+            "stage": args.stage, "run": args.run, "timeout": args.timeout,
+            "poll": args.poll}
+    return milestone_gds6.run(args.op, planner, opts, print,
+                              lambda line: print(line, file=sys.stderr))
+
+
 def register(sub) -> None:
     p = sub.add_parser(
         "milestone",
@@ -344,3 +361,17 @@ def register(sub) -> None:
              "the base master the batch's landing mode reads (local master, or "
              "the remote's after a fetch)")
     s.add_argument("--no-fetch", action="store_true")
+    s = verb("gds6", _cmd_gds6,
+             "the scope workflow's planner calls over HTTP (planner contract v2): "
+             "scan, design, wait, status, packet; exit 0 ok, 1 refused, 2 unreachable, "
+             "3 decision wait, 4 outside the milestone, 5 wait timed out, 6 open old run, "
+             "64 usage. Nothing here answers a decision")
+    s.add_argument("op", choices=("scan", "design", "wait", "status", "packet"))
+    s.add_argument("--frame", default="", help="design: the scope's frame id")
+    s.add_argument("--branch", default="", help="scan, design: the work branch")
+    s.add_argument("--root", default="", help="scan, design: the work directory (absolute)")
+    s.add_argument("--stage", default="wiring", choices=("wiring", "design"))
+    s.add_argument("--run", default="", help="wait, status, packet: the design run id")
+    s.add_argument("--timeout", type=float, default=1800,
+                   help="wait: seconds before exit 5")
+    s.add_argument("--poll", type=float, default=5.0, help="wait: seconds between reads")

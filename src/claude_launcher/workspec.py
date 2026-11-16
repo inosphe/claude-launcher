@@ -110,10 +110,13 @@ _ISSUE = {
 #: ``planner:`` -- the connection to the planning tool a milestone spec came
 #: from. claunch checks that these are present and passes them on; it does not
 #: read them. ``format`` is an integer, the rest non-empty strings. Other keys
-#: are carried as they are.
+#: are carried as they are. ``command`` (the gds6-worker command of contract
+#: v1) is one of them since planner contract v2 (claunch-n73rk): the scope
+#: workflow calls the planner's HTTP endpoints itself, so a spec without it
+#: is whole.
 PLANNER_REQUIRED = (
     "format", "kind", "server", "workspace", "project", "milestone", "repo",
-    "base_branch", "integration_branch", "command",
+    "base_branch", "integration_branch",
 )
 #: The key of a milestone spec's epic: its external ref is
 #: ``spec:<name>:milestone`` and its body records the ``planner`` block.

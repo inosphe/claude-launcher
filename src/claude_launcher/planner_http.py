@@ -15,6 +15,15 @@ refuses any path outside :data:`ENDPOINTS` -- there is no method argument to
 pass. Nothing here carries credentials: a server address with a user or a
 password is refused, as gds6-worker refuses it, and the links it hands the
 page are the configured public address (a relay URL) or none at all.
+
+The milestone scope workflow's calls (``claunch milestone gds6``, planner
+contract v2, claunch-n73rk) include writes (scan, design), so their client is
+``milestone_gds6.call`` over ``milestone_gds6.CONTRACT``, not this module; it
+reuses :func:`_base` and :func:`_request` here, the same reachability rule.
+Neither has a path that answers a decision
+(``answer``/``approve``/``reject``/``skip``/``next``/``stop``): those are a
+person's, on the planner's delivery screen. :func:`judge` maps a run to the
+v1 exit meanings, first match wins, as gds6-worker.mjs ``judge`` does.
 """
 from __future__ import annotations
 
@@ -23,7 +32,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 #: The only paths a request may name (under ``/w/<workspace>``), all GET.
 ENDPOINTS = (re.compile(r"^/api/delivery/[^/?#]+$"), re.compile(r"^/api/delivery$"))
@@ -39,7 +48,15 @@ class Unreachable(Exception):
 
 
 class Refused(Exception):
-    """The planner answered with an error (4xx/5xx with a body)."""
+    """The planner answered with an error (4xx/5xx with a body). ``status``
+    is the HTTP code (0 when the answer was not JSON) and ``body`` the
+    decoded JSON object, or ``None`` -- a design 409 carries ``open_run``
+    there."""
+
+    def __init__(self, message: str, *, status: int = 0, body: Optional[dict] = None):
+        super().__init__(message)
+        self.status = status
+        self.body = body
 
 
 def _base(server: str, workspace: str) -> str:
@@ -61,15 +78,7 @@ def _open(req: urllib.request.Request, timeout: float):
     return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 -- http(s) only, checked in _base
 
 
-def get(server: str, workspace: str, path: str, query: Optional[Dict[str, str]] = None,
-        *, timeout: float = TIMEOUT, opener: Opener = _open) -> dict:
-    """``GET <server>/w/<workspace><path>`` and the JSON it answers."""
-    if not any(p.match(path) for p in ENDPOINTS):
-        raise ValueError(f"not a planner path this panel reads: {path}")
-    url = _base(server, workspace) + path
-    if query:
-        url += "?" + urllib.parse.urlencode(query)
-    req = urllib.request.Request(url, method="GET", headers={"accept": "application/json"})
+def _request(req: urllib.request.Request, timeout: float, opener: Opener) -> dict:
     try:
         with opener(req, timeout) as res:  # type: ignore[attr-defined]
             text = res.read().decode("utf-8", "replace")
@@ -82,7 +91,8 @@ def get(server: str, workspace: str, path: str, query: Optional[Dict[str, str]] 
         if exc.code in (502, 504) and not (isinstance(data, dict) and data.get("error")):
             raise Unreachable(f"HTTP {exc.code}") from None
         msg = data.get("error") if isinstance(data, dict) else body[:200]
-        raise Refused(f"HTTP {exc.code}: {msg}") from None
+        raise Refused(f"HTTP {exc.code}: {msg}", status=exc.code,
+                      body=data if isinstance(data, dict) else None) from None
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
         raise Unreachable(str(getattr(exc, "reason", exc))) from None
     try:
@@ -90,6 +100,61 @@ def get(server: str, workspace: str, path: str, query: Optional[Dict[str, str]] 
     except ValueError:
         raise Refused("the answer is not JSON") from None
     return data if isinstance(data, dict) else {}
+
+
+def get(server: str, workspace: str, path: str, query: Optional[Dict[str, str]] = None,
+        *, timeout: float = TIMEOUT, opener: Opener = _open) -> dict:
+    """``GET <server>/w/<workspace><path>`` and the JSON it answers."""
+    if not any(p.match(path) for p in ENDPOINTS):
+        raise ValueError(f"not a planner path this panel reads: {path}")
+    url = _base(server, workspace) + path
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    req = urllib.request.Request(url, method="GET", headers={"accept": "application/json"})
+    return _request(req, timeout, opener)
+
+
+#: The v1 exit codes a contract v2 answer is read as (gds6-worker.mjs EXIT).
+EXIT = {"ok": 0, "refused": 1, "unreachable": 2, "decision": 3, "outside": 4,
+        "timeout": 5, "open_run": 6, "usage": 64}
+
+
+def judge(run: dict) -> Tuple[int, bool]:
+    """``(code, final)`` for one run view, first match wins (contract v2
+    「판정」): done -> 0 final; failed phase or stopped -> 1 final; reviewing
+    with questions -> 3 final (:func:`is_decision`); else 0, still going."""
+    if run.get("status") == "done":
+        return EXIT["ok"], True
+    if run.get("phase") == "failed" or run.get("status") == "stopped":
+        return EXIT["refused"], True
+    if is_decision(run):
+        return EXIT["decision"], True
+    return EXIT["ok"], False
+
+
+def base_line(b: Optional[dict]) -> str:
+    """The design base line gds6-worker prints (gds6-szil.24.12): what the
+    run measured and is designed on. The scope workflow reads this line."""
+    b = b if isinstance(b, dict) else {}
+
+    def v(key: str, missing: str = "없음") -> str:
+        val = b.get(key)
+        return missing if val in (None, "") else str(val)
+    return (f"설계 기준 — 실측 {v('scan_id')} · 브랜치 {v('branch')} · 커밋 {v('commit_sha')}"
+            f" · 루트 {v('root')} · 프레임 판 {v('frame_revision', '-')}")
+
+
+def delivery_screen(server: str, workspace: str, frame: str) -> str:
+    """The delivery screen under the server address itself (gds6-worker's
+    ``deliveryScreen``): where a person answers a decision."""
+    return (f"{_base(server, workspace)}/plane/#/frames/"
+            f"{urllib.parse.quote(str(frame), safe='')}?tab=delivery")
+
+
+def readiness_screen(server: str, workspace: str, milestone: str) -> str:
+    """The readiness screen: where a person puts scopes into the milestone."""
+    return (f"{_base(server, workspace)}/plane/#/frames/saved?items=rules&milestone="
+            f"{urllib.parse.quote(str(milestone), safe='')}")
 
 
 def delivery_link(public: str, workspace: str, frame: str) -> str:

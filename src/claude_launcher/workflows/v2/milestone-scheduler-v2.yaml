@@ -64,12 +64,16 @@ nodes:
         thread_ask 로 사용자에게 알린다 — 에픽을 새로 만들지 않는다. 명세 import 는
         사람의 일이다(claunch spec import, #/spec).
       · 있으면 출력의 planner 블록을 읽는다(server, repo, base_branch,
-        integration_branch, command, candidate_test). 이 블록이 연결 정보의 정본이다.
-      · gds6 명령 판과 서버 응답을 한 번 확인한다: `<command> --help` 의 명령 목록,
-        `<command> status` 또는 scan 한 번의 종료 코드. 2(연결 불가)면 thread 로
-        알리고 연결이 돌아올 때까지 기다린 뒤 보고한다 — 범위 실패로 세지 않는다.
+        integration_branch, workspace, milestone, candidate_test). 이 블록이 연결
+        정보의 정본이다.
+      · gds6 서버 응답을 한 번 확인한다. gds6 호출은 `claunch milestone gds6 --spec
+        ${data.inputs.spec} <op>` 하나다(planner 계약 v2, claunch-n73rk — planner.command
+        는 쓰지 않는다). 아래 prepare 의 scan 한 번의 종료 코드가 그 확인이다. 2(연결
+        불가)면 thread 로 알리고 연결이 돌아올 때까지 기다린 뒤 보고한다 — 범위 실패로
+        세지 않는다. 보고의 command 칸에는 그 호출 형태(`claunch milestone gds6 --spec
+        ${data.inputs.spec}`)를 적는다.
       인증 정보는 명세에 없다. 워커와 스케줄러는 자기 환경에서 얻는다.
-    done_when: 에픽 id 와 planner 블록을 읽었고 gds6 명령과 서버가 응답했다.
+    done_when: 에픽 id 와 planner 블록을 읽었다.
     verify: claunch milestone epic --spec "$CFLOW_IN_SPEC"
     returns:
       ok: {epic: str, integration_branch: str, command: str}
@@ -85,8 +89,9 @@ nodes:
       base_branch 에서 시작한다). 이 디렉터리는 스케줄러가 소유한다: 병합 후보는
       integrate 가 이 디렉터리 옆의 임시 워크트리에서 만들고, 사람·워커는 여기에서
       커밋하지 않는다.
-      gds6 실측(scan)은 이 경로를 넘겨 부른다: `<command> scan --root <그 경로>
-      --branch <integration_branch>`. 결과(exit, 요지)를 에픽에 코멘트 하나로 남긴다.
+      gds6 실측(scan)은 이 경로를 넘겨 부른다: `claunch milestone gds6 --spec
+      ${data.inputs.spec} scan --root <그 경로> --branch <integration_branch>`.
+      2(연결 불가)면 thread 로 알리고 연결이 돌아올 때까지 기다린 뒤 다시 부른다. 결과(exit, 요지)를 에픽에 코멘트 하나로 남긴다.
     done_when: 통합 브랜치 워크트리 경로와 HEAD 가 에픽 코멘트에 있고 첫 scan 이 끝났다.
     returns:
       ok: {worktree: str, head: str}
