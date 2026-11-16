@@ -4764,6 +4764,10 @@ body.split-float #term-wf {
   padding-top: 8px; cursor: pointer;
   background: rgba(13, 17, 23, .38);
 }
+/* A canvas tile's badge sits in the window's body (canvas-page.js paintState):
+   the tile's header bar and window head stay above it and stay pressable. */
+.canvas-tile .float-win-body { position: relative; }
+.canvas-tile .float-win-body > .win-pause { top: 0; }
 .float-win .win-pause-text {
   padding: 3px 10px; border-radius: 999px;
   background: #1b222c; border: 1px solid #3d444d; color: #e3b341;

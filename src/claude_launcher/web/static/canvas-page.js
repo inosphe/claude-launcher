@@ -795,7 +795,11 @@ globalThis.CanvasPage = (() => {
     // badge, drawn by the same function (`paintWinPause`, FloatPool's
     // PAUSE_TEXT, 2.1), and pressing it is that press: the tile comes back
     // into the budget and the one touched longest ago gives its slot up.
-    if (hooks.pause) hooks.pause(t.node, !!suspended, () => focusTile(t.session));
+    // The badge goes on the window's body, not the window: a tile carries its
+    // header bar above the window's head, so a badge laid from the window's
+    // top would cover both, and their controls must stay pressable while the
+    // tile is paused (claunch-canvas-implement-lntx1.3.1.1).
+    if (hooks.pause) hooks.pause(t.frame.body, !!suspended, () => focusTile(t.session));
     // The session's word rides on the window's title, where the session
     // window has nothing either: no line under the grid takes its height.
     t.frame.title.dataset.state = row ? (row.archived_at ? "archived" : row.status || "") : "missing";

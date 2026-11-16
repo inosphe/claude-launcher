@@ -478,9 +478,10 @@ check("app.js hands the canvas its request layer at load",
   // The session window's own badge, on the tile (contract 2.1): the words are
   // FloatPool.PAUSE_TEXT's, so a reader meets the same sentence on both
   // surfaces. The state line keeps saying what the SESSION is, which is why
-  // the two are checked apart.
+  // the two are checked apart. It sits on the window's body, under the
+  // tile's header bar and window head (claunch-canvas-implement-lntx1.3.1.1).
   check("...and wears the paused badge the floating window wears",
-        suspended[0].kids.filter((k) => k.classes.has("win-pause")).length === 1 &&
+        findAll(suspended[0], "float-win-body")[0].kids.filter((k) => k.classes.has("win-pause")).length === 1 &&
         findAll(suspended[0], "win-pause-text")[0].text === ctx.FloatPool.PAUSE_TEXT,
         findAll(suspended[0], "win-pause").length);
   check("...while its title still says what the session is",
