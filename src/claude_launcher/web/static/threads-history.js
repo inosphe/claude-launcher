@@ -43,6 +43,9 @@
     open: false, view: "tree", selected: "", page: 1, session: "", status: "",
     data: null, index: null, detail: null, error: "", detailError: "",
     collapsed: new Set(), seq: 0, detailSeq: 0,
+    // How many rows of the list panel are drawn so far, and where the panel
+    // was scrolled when it last grew (claunch-jfb6u).
+    listShown: 0, listScroll: 0, detailBusy: false,
     // The poll: the change stamp of the last answer and what it was asked
     // with (mode, filters, page), the timer, and reads of the page's own
     // still out.
@@ -138,6 +141,10 @@
   // Each conversation last read, kept for this page load (claunch-m793w):
   // picking a thread read before, or coming back to the page, shows it at
   // once while it is read again. Bounded, oldest first out.
+  // One conversation is read a page at a time from its end (claunch-jfb6u);
+  // the archive keeps a smaller page than the pane, since it is a page a
+  // reader scans rather than a conversation they work in.
+  const DETAIL_PAGE = 20;
   const DETAIL_CACHE = 64;
   const detailCache = new Map();   // thread id -> its last GET /api/threads/<id> answer
   function keepDetail(data) {
@@ -323,8 +330,11 @@
     }
     try {
       // mark_read=1: the person is reading this conversation in the dashboard,
-      // so the timeline closes what they have now seen (th-e526d4)
-      const data = await fetchJson(`/api/threads/${encodeURIComponent(id)}?mark_read=1`);
+      // so the timeline closes what they have now seen (th-e526d4). The read
+      // is the conversation's last page (claunch-jfb6u); older pages come
+      // from loadOlderDetail. `before=0` is explicit: without it the route
+      // reads forward from the start.
+      const data = await fetchJson(`/api/threads/${encodeURIComponent(id)}?before=0&limit=${DETAIL_PAGE}&mark_read=1`);
       if (seq !== state.detailSeq || !state.open) return;
       state.detail = data;
       keepDetail(data);
@@ -334,6 +344,32 @@
       if (seq !== state.detailSeq) return;
       state.detail = null;
       state.detailError = error.message || String(error);
+    }
+    if (state.open) render();
+  }
+
+  // The page before the one shown (claunch-jfb6u): read first, drawn second,
+  // so a second click while one is out costs nothing.
+  async function loadOlderDetail() {
+    const d = state.detail;
+    if (!d || !d.has_older || !(d.messages || []).length || state.detailBusy) return;
+    const id = d.thread.id;
+    const seq = state.detailSeq;
+    state.detailBusy = true;
+    try {
+      const more = await fetchJson(
+        `/api/threads/${encodeURIComponent(id)}?before=${d.messages[0].seq}&limit=${DETAIL_PAGE}&mark_read=1`);
+      if (seq !== state.detailSeq || !state.open || !state.detail || state.detail.thread.id !== id) return;
+      const seen = new Set((state.detail.messages || []).map((m) => m.seq));
+      const older = (more.messages || []).filter((m) => !seen.has(m.seq));
+      state.detail = {...state.detail, messages: older.concat(state.detail.messages || []),
+                      has_older: more.has_older};
+      keepDetail(state.detail);
+      state.detailError = "";
+    } catch (error) {
+      state.detailError = error.message || String(error);
+    } finally {
+      state.detailBusy = false;
     }
     if (state.open) render();
   }
@@ -801,11 +837,47 @@
     return row;
   }
 
+  /* The list panel grows a page at a time as it is scrolled (claunch-jfb6u):
+     a store with a thousand threads would otherwise build every row on every
+     poll. The order is the store's, unchanged; the thread on screen is
+     always drawn so its row and highlight are there. */
+  const LIST_PAGE = 20;
+  function listPage(threads) {
+    const want = Math.max(state.listShown || LIST_PAGE, LIST_PAGE);
+    let cut = Math.min(want, threads.length);
+    const id = target();
+    const at = threads.findIndex((t) => t.id === id);
+    if (at >= cut) cut = at + 1;
+    return {shown: threads.slice(0, cut), more: cut < threads.length};
+  }
+
+  // The list scrolls to its end: draw the next page. `render()` keeps the
+  // list's scroll (state.listScroll), so the reader stays where they were.
+  function wireListScroll(view) {
+    const box = view.querySelector?.(".thh-list");
+    if (!box || box._pageWired) return;
+    box._pageWired = true;
+    box.addEventListener?.("scroll", () => {
+      const top = Number(box.scrollTop) || 0;
+      const height = Number(box.scrollHeight) || 0;
+      const shown = Number(box.clientHeight) || 0;
+      if (!height || height <= shown || top + shown < height - 24) return;
+      const all = (state.index && state.index.threads) || [];
+      if (!listPage(all).more) return;
+      state.listShown = (state.listShown || LIST_PAGE) + LIST_PAGE;
+      state.listScroll = top;
+      render();
+    });
+  }
+
   function treeList(index) {
     const list = node("nav", "thh-list thh-tree");
     const bySession = new Map(index.sessions.map(s => [s.session, []]));
-    for (const t of index.threads) bySession.get(t.session)?.push(t);
+    const page = listPage(index.threads);
+    for (const t of page.shown) bySession.get(t.session)?.push(t);
     for (const s of index.sessions) {
+      const drawn = bySession.get(s.session) || [];
+      if (!drawn.length) continue;   // a group whose threads are all below the page
       const group = node("div", "thh-group");
       group.dataset.session = s.session;
       const shut = state.collapsed.has(s.session);
@@ -822,7 +894,7 @@
       group.append(head);
       if (!shut) {
         const kids = node("div", "thh-kids");
-        for (const t of bySession.get(s.session) || []) kids.append(threadRow(t));
+        for (const t of drawn) kids.append(threadRow(t));
         group.append(kids);
       }
       list.append(group);
@@ -832,7 +904,11 @@
 
   function flatList(index) {
     const list = node("nav", "thh-list thh-flat");
-    index.threads.forEach((t, i) => list.append(threadRow(t, { withSession: true, newest: i === 0 })));
+    const page = listPage(index.threads);
+    page.shown.forEach((t, i) => list.append(threadRow(t, { withSession: true, newest: i === 0 })));
+    if (page.more) {
+      list.append(node("p", "wf-note thh-more", `Showing ${page.shown.length} of ${index.threads.length} threads — scroll for more.`));
+    }
     return list;
   }
 
@@ -947,6 +1023,19 @@
     for (const m of d.messages) msgs.append(message(m, t, tags, true));
     if (sent) msgs.append(sentMessage(sent));
     box.append(msgs);
+    // The conversation is read from its end a page at a time (claunch-jfb6u):
+    // the page before what is shown is one button away, or a scroll to the
+    // top of this box.
+    if (d.has_older) {
+      const older = node("button", "term-btn thh-older",
+                         state.detailBusy ? "불러오는 중…" : "이전 메시지 더 보기");
+      older.type = "button";
+      older.disabled = !!state.detailBusy;
+      older.addEventListener("click", () => loadOlderDetail());
+      box.append(older);
+    } else if (d.messages.length) {
+      box.append(node("p", "wf-note thh-older-top", "The start of this conversation."));
+    }
     if (d.more) {
       box.append(node("p", "wf-note", "Later messages not shown — the session's threads pane has the whole thread."));
     }
@@ -979,14 +1068,19 @@
     const split = node("div", `thh-split thh-split-${state.view}`);
     split.append(state.view === "tree" ? treeList(index) : flatList(index), detail());
     view.append(split);
+    wireListScroll(view);
     const box = view.querySelector?.(".thh-compose textarea");
     if (box && (typing || state.refocus === box.closest?.(".thh-compose")?.dataset.thread)) box.focus();
     if (box && caret && box.value === was.value) {
       try { box.setSelectionRange(caret[0], caret[1]); } catch { /* not a text box here */ }
     }
     state.refocus = "";
-    const list = scrolled && view.querySelector?.(".thh-list");
-    if (list) list.scrollTop = scrolled;
+    // The list grew a page while the reader was at its end: put the panel
+    // back where it was, so the rows they were reading stay under the eye
+    // (claunch-jfb6u).
+    const list = view.querySelector?.(".thh-list");
+    if (list && state.listScroll) { list.scrollTop = state.listScroll; state.listScroll = 0; }
+    else if (list && scrolled) list.scrollTop = scrolled;
   }
 
   function renderFeed(view) {

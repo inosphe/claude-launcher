@@ -881,7 +881,7 @@ class ThreadStore:
         except (TypeError, ValueError):
             raise ThreadError("after is a message id (m-xxxxxxxx) or an integer cursor") from None
 
-    def read(self, tid: str, *, after=0, limit: int = PAGE, reader: str = USER,
+    def read(self, tid: str, *, after=0, before=None, limit: int = PAGE, reader: str = USER,
              mark_read: bool = False) -> dict:
         """A thread and its messages after ``after``. When ``reader`` is the
         owning session, its read position moves to the last message.
@@ -890,11 +890,23 @@ class ThreadStore:
         claunch-ioter): ids are what a reader is given, so paging from one
         does not need the cursor it hides behind.
 
+        ``before`` pages from the other end (claunch-jfb6u): the ``limit``
+        messages just before that cursor, oldest first, for a reader that
+        starts at the conversation's end and walks back. ``has_older`` says
+        whether anything precedes them. ``before=0`` (or an empty value) is
+        the newest page -- the end of the thread. ``after`` and ``before``
+        are not combined: a caller picks the direction it is reading in.
+
         ``mark_read`` is the person reading the thread in the dashboard's
         thread panel (th-e526d4). Only that read moves ``user_read`` -- the
         timeline closes a thread report once the person has seen it, and the
         user is clear that an agent's context fetch and the timeline's own
         thread page are not reading it (m-8981dd85)."""
+        back = before is not None
+        if back and str(before).strip() in ("", "0"):
+            before = None            # from the end; resolved against the thread below
+        else:
+            before = self._cursor(tid, before) if back else 0
         after = self._cursor(tid, after)
         try:
             limit = max(1, min(PAGE, int(limit or PAGE)))
@@ -902,9 +914,17 @@ class ThreadStore:
             raise ThreadError("after and limit are integers") from None
         with (self._write() if (reader != USER or mark_read) else self._connect()) as db:
             row = self._row(db, tid)
-            rows = db.execute(
-                "SELECT * FROM messages WHERE thread = ? AND seq > ? ORDER BY seq LIMIT ?", (tid, after, limit)
-            ).fetchall()
+            if back:
+                if before is None:
+                    before = int(row["last_seq"]) + 1
+                rows = db.execute(
+                    "SELECT * FROM messages WHERE thread = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+                    (tid, before, limit),
+                ).fetchall()[::-1]
+            else:
+                rows = db.execute(
+                    "SELECT * FROM messages WHERE thread = ? AND seq > ? ORDER BY seq LIMIT ?", (tid, after, limit)
+                ).fetchall()
             messages = [_message(r) for r in rows]
             if reader == row["session"] and messages and messages[-1]["seq"] > row["agent_read"]:
                 db.execute("UPDATE threads SET agent_read = ? WHERE id = ?", (messages[-1]["seq"], tid))
@@ -924,8 +944,20 @@ class ThreadStore:
                 db.execute("INSERT OR IGNORE INTO thread_reads (thread, seq, at) VALUES (?, ?,"
                            " strftime('%Y-%m-%dT%H:%M:%fZ','now'))", (tid, reached))
                 row = self._row(db, tid)
-            more = bool(rows) and len(rows) == limit and rows[-1]["seq"] < row["last_seq"]
-            return {"thread": self._view(db, row), "messages": messages, "more": more}
+            if back:
+                more = False
+            else:
+                more = bool(rows) and len(rows) == limit and rows[-1]["seq"] < row["last_seq"]
+            # Does anything precede the first message of this answer? Asked of
+            # the store rather than derived from the cursor, so an answer that
+            # came back empty still says what is before the cursor's place
+            # (claunch-jfb6u).
+            oldest = messages[0]["seq"] if messages else (before if back else after + 1)
+            older = db.execute(
+                "SELECT 1 FROM messages WHERE thread = ? AND seq < ? LIMIT 1", (tid, oldest)
+            ).fetchone() is not None
+            return {"thread": self._view(db, row), "messages": messages, "more": more,
+                    "has_older": older, "before": bool(back)}
 
     def tail(self, tid: str, *, limit: int = 12) -> list[dict]:
         """The thread's last ``limit`` messages, oldest first.

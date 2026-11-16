@@ -214,6 +214,9 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     {seq: 2, author: "agent", body: "because tools", at: "2026-10-13T00:00:01+00:00"},
   ]};
   const calls = [];
+  // The pane's page size (threads-pane.js PAGE_MSGS): a read with no cursor
+  // brings this many messages from the conversation's end (claunch-jfb6u).
+  const PAGE = 30;
   let failCreate = false;
   let forkCapDoc = {session: "s1", ok: true, why: ""};   // GET /api/threads/forkable
   let forkReply = null;                                  // POST /api/threads in fork mode
@@ -231,9 +234,26 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     if (p.startsWith("/api/threads/forkable?session=")) doc = forkCapDoc;
     else if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: threads.slice(), open: 1, agent_seq: 2};
     else if (p.startsWith("/api/threads/th-1?")) {
-      // the pane reads with mark_read=1 (th-e526d4), so the query is not only `after`
+      // the pane reads with mark_read=1 (th-e526d4), and pages from the end
+      // of the conversation (claunch-jfb6u): `limit` with no cursor, or
+      // `before=<seq>` for the page under what it holds
       const after = Number((/after=(\d+)/.exec(p) || [0, 0])[1]);
-      doc = {thread: threads[0], messages: messages["th-1"].filter((m) => m.seq > after)};
+      const before = (/before=(\d+)/.exec(p) || [])[1];
+      const limit = Number((/limit=(\d+)/.exec(p) || [0, PAGE])[1]);
+      const all = messages["th-1"];
+      if (before !== undefined) {
+        // `before=0` is the end of the conversation (the route's own
+        // spelling, claunch-jfb6u); any other value is the page under it.
+        const at = Number(before);
+        const older = at ? all.filter((m) => m.seq < at) : all;
+        doc = {thread: threads[0], messages: older.slice(-limit),
+               has_older: older.length > limit, before: true};
+      } else if (!after && new RegExp(`limit=${limit}`).test(p)) {
+        doc = {thread: threads[0], messages: all.slice(-limit),
+               has_older: all.length > limit};
+      } else {
+        doc = {thread: threads[0], messages: all.filter((m) => m.seq > after)};
+      }
     } else if (p.startsWith("/api/threads/th-2?")) {
       doc = {thread: threads[1], messages: []};
     } else if (p.startsWith("/api/threads/th-new?")) {
@@ -950,7 +970,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   calls.length = 0;
   P.mount(host, "s3", {api, storageKey: "k"});
   assert.equal(host.querySelectorAll(".th-item").length, 0, "nothing kept: no list before the answer");
-  assert.deepEqual(calls.map((c) => c[1]).sort(), ["/api/threads/th-1?after=0&mark_read=1", "/api/threads?session=s3"],
+  assert.deepEqual(calls.map((c) => c[1]).sort(), ["/api/threads/th-1?before=0&limit=30&mark_read=1", "/api/threads?session=s3"],
     "list and conversation go out before either answers");
   await settle();
   assert.equal(calls.filter((c) => c[1].startsWith("/api/threads/th-1?")).length, 1, "the early read is used, not repeated");
@@ -1027,7 +1047,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     else if (p === "/api/threads") {
       none.push({id: "th-7", title: "Thread #1", status: "open", opened_by: "user", last_seq: 0, last: null});
       doc = {thread: none[0], message: null};
-    } else if (/^\/api\/threads\/th-7\?after=/.test(p)) doc = {thread: none[0], messages: []};
+    } else if (/^\/api\/threads\/th-7\?/.test(p)) doc = {thread: none[0], messages: []};
     return {ok: true, status: 200, json: async () => doc};
   };
   const host2 = document.createElement("div");
@@ -1205,10 +1225,10 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       gcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s2", threads: [own], guest_threads: [guestT], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-g?after=")) doc = {thread: guestT, messages: [
+      else if (p.startsWith("/api/threads/th-g?")) doc = {thread: guestT, messages: [
         {seq: 2, author: "agent", body: "plan A", at: "2026-10-20T00:00:00+00:00"},
         {seq: 3, author: "guest", guest: "s2", body: "try B", at: "2026-10-20T00:00:01+00:00"}]};
-      else if (p.startsWith("/api/threads/th-o?after=")) doc = {thread: own, messages: []};
+      else if (p.startsWith("/api/threads/th-o?")) doc = {thread: own, messages: []};
       else if (p.endsWith("/guests")) doc = {thread: guestT, guest: "s3", added: true, delivered: true};
       else if (p.endsWith("/remove")) doc = {thread: guestT, guest: "s2", removed: true};
       return {ok: true, status: 200, json: async () => doc};
@@ -1265,11 +1285,11 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     const mapi = async (p) => {
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [two, one], open: 2, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-m2?after=")) doc = {thread: two, messages: [
+      else if (p.startsWith("/api/threads/th-m2?")) doc = {thread: two, messages: [
         {seq: 1, author: "agent", body: "plan", at},
         {seq: 2, author: "guest", guest: "s2", body: "from s2", at},
         {seq: 3, author: "guest", guest: "s3", body: "from s3", at}]};
-      else if (p.startsWith("/api/threads/th-m1?after=")) doc = {thread: one, messages: [
+      else if (p.startsWith("/api/threads/th-m1?")) doc = {thread: one, messages: [
         {seq: 1, author: "guest", guest: "s2", body: "only me", at}]};
       return {ok: true, status: 200, json: async () => doc};
     };
@@ -1302,7 +1322,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     const papi = async (p) => {
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [party], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-p?after=")) doc = {thread: party, messages: [
+      else if (p.startsWith("/api/threads/th-p?")) doc = {thread: party, messages: [
         {seq: 1, author: "agent", body: "open", at: "2026-10-24T00:00:00+00:00"},
         {seq: 2, author: "guest", guest: "s2", body: "hello", at: "2026-10-24T00:00:01+00:00"}]};
       return {ok: true, status: 200, json: async () => doc};
@@ -1362,7 +1382,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       if (p.startsWith("/api/threads?session=")) {
         doc = {session: "s1", open: 1, agent_seq: 0,
                threads: [{...st, last_seq: messages.length, last: messages[messages.length - 1]}]};
-      } else if (p.startsWith("/api/threads/th-sc?after=")) {
+      } else if (p.startsWith("/api/threads/th-sc?")) {
         doc = {thread: {...st, last_seq: messages.length}, messages};
       }
       return {ok: true, status: 200, json: async () => doc};
@@ -1415,7 +1435,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       // copies, as a JSON answer is: a kept conversation must not see the
       // list's row change under it
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...askT}], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-q?after=")) doc = {thread: {...askT}, messages: askMsgs()};
+      else if (p.startsWith("/api/threads/th-q?")) doc = {thread: {...askT}, messages: askMsgs()};
       else if (p.endsWith("/answer")) {
         answered = {decision: "approve", text: "go", at: "2026-10-21T00:00:02+00:00"};
         askT.updated_at = `answered ${qcalls.length}`;   // an entry changed in place
@@ -1486,7 +1506,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       wcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...wT}], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-w?after=")) doc = {thread: {...wT}, messages: wMsgs()};
+      else if (p.startsWith("/api/threads/th-w?")) doc = {thread: {...wT}, messages: wMsgs()};
       else if (p.endsWith("/withdraw")) {
         const body = JSON.parse(opts.body);
         withdrawal = {kind: body.kind, text: body.text || null, at: "2026-11-01T00:00:02+00:00"};
@@ -1557,7 +1577,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       gcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...gateT}], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-g?after=")) doc = {thread: {...gateT}, messages: gateMsgs()};
+      else if (p.startsWith("/api/threads/th-g?")) doc = {thread: {...gateT}, messages: gateMsgs()};
       else if (p.endsWith("/answer")) {
         answered = {decision: "approve", text: null, at: "2026-11-10T00:00:02+00:00"};
         gateT.updated_at = `answered ${gcalls.length}`;
@@ -1754,7 +1774,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     const capi = async (p) => {
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "boss", threads: [{...ct}], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-c?after=")) doc = {thread: {...ct}, messages: cMsgs};
+      else if (p.startsWith("/api/threads/th-c?")) doc = {thread: {...ct}, messages: cMsgs};
       return {ok: true, status: 200, json: async () => doc};
     };
     const ch = document.createElement("div");
@@ -1784,7 +1804,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       rcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...rt}], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-r?after=")) doc = {thread: {...rt}, messages: rMsgs.slice()};
+      else if (p.startsWith("/api/threads/th-r?")) doc = {thread: {...rt}, messages: rMsgs.slice()};
       else if (p.endsWith("/messages/1/resend")) doc = {message: rMsgs[0], delivered: true, hold: null};
       else if (p.endsWith("/messages/1/revert")) {
         doc = {message: {...rMsgs[0], data: {resent_at: [...(rMsgs[0].data.resent_at || [])],
@@ -1909,7 +1929,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       mcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...mt}], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-m?after=")) doc = {thread: {...mt}, messages: mMsgs.slice()};
+      else if (p.startsWith("/api/threads/th-m?")) doc = {thread: {...mt}, messages: mMsgs.slice()};
       else if (p.endsWith("/messages")) doc = {thread: {...mt}, message: {seq: 3, id: "m-3333cccc", author: "user",
                                                                          body: "그럼 B로", reply_to: "m-2222bbbb"}};
       else doc = {thread: {...mt}};
@@ -1957,7 +1977,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       qcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {thread: {...qt}};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...qt}], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-q?after=")) doc = {thread: {...qt}, messages: qMsgs.slice()};
+      else if (p.startsWith("/api/threads/th-q?")) doc = {thread: {...qt}, messages: qMsgs.slice()};
       else if (p === "/api/threads") doc = {thread: {...qt, quote: {id: "m-2222bbbb", thread: "th-q"}}};
       return {ok: true, status: 200, json: async () => doc};
     };
@@ -2005,7 +2025,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     const fapi = async (p) => {
       let doc = {thread: {...fromThread}};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...fromThread}], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-q?after=")) doc = {thread: {...fromThread}, messages: fromMsgs.slice()};
+      else if (p.startsWith("/api/threads/th-q?")) doc = {thread: {...fromThread}, messages: fromMsgs.slice()};
       return {ok: true, status: 200, json: async () => doc};
     };
     const fh = document.createElement("div");
@@ -2030,7 +2050,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       hcalls.push([opts.method || "GET", p]);
       let doc = {thread: {...qt}};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...qt}], open: 1, agent_seq: 0};
-      else if (p.startsWith("/api/threads/th-q?after=")) doc = {thread: {...qt}, messages: qMsgs.slice()};
+      else if (p.startsWith("/api/threads/th-q?")) doc = {thread: {...qt}, messages: qMsgs.slice()};
       return {ok: true, status: 200, json: async () => doc};
     };
     const hh = document.createElement("div");
@@ -2042,6 +2062,87 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
               "the chip that greets the arrival names the message and what it said");
     assert.deepEqual(hcalls.filter((c) => c[0] === "POST"), [],
                      "arriving posts nothing -- the user presses 시작");
+    P.unmount();
+  }
+
+  /* paging (claunch-jfb6u): a long conversation is read a page at a time
+     from its end and walked back, the list is drawn a page at a time, and
+     what was read is kept in localStorage so the next visit draws at once. */
+  {
+    const long = [];
+    for (let i = 1; i <= 80; i++) long.push({seq: i, author: i % 2 ? "user" : "agent", body: `m${i}`,
+                                             at: "2026-11-01T00:00:00+00:00"});
+    const lt = {id: "th-long", title: "Long", status: "open", opened_by: "user", last_seq: 80, last: long[79]};
+    const lcalls = [];
+    const listStore = {get: (k) => (store.has(k) ? store.get(k) : null), set: (k, v) => store.set(k, String(v)),
+                       removeItem: (k) => store.delete(k)};
+    const lapi = async (p, opts = {}) => {
+      lcalls.push([opts.method || "GET", p]);
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [lt], open: 1, agent_seq: 80};
+      else if (p.startsWith("/api/threads/th-long?")) {
+        const before = Number((/before=(\d+)/.exec(p) || [0, 0])[1]);
+        const limit = Number((/limit=(\d+)/.exec(p) || [0, 30])[1]);
+        const pool = before ? long.filter((m) => m.seq < before) : long;
+        doc = {thread: lt, messages: pool.slice(-limit), has_older: pool.length > limit};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const lh = document.createElement("div");
+    P.mount(lh, "s1", {api: lapi, storageKey: "lk"});
+    await settle();
+    // The first read is the last page, not the whole conversation.
+    const first = lcalls.find((c) => c[1].startsWith("/api/threads/th-long?"));
+    assert.match(first[1], /before=0&limit=30/, "the first read asks for the end, a page of it");
+    assert.ok(!/after=0/.test(first[1]), "it is not the whole conversation from the start");
+    assert.equal(lh.querySelectorAll(".th-msg").length, 30, "only the page is drawn, not all 80");
+    assert.ok(lh.querySelector(".th-older"), "the bar above the list offers the page before it");
+    const drawnFirst = lh.querySelectorAll(".th-msg")[0].querySelector(".th-msg-body").textContent;
+    assert.equal(drawnFirst, "m51", "the page drawn is the newest 30");
+    // Clicking it reads the page before the oldest held, and draws it above.
+    lcalls.length = 0;
+    lh.querySelector(".th-older").fire("click");
+    await settle();
+    assert.deepEqual(lcalls.filter((c) => c[1].startsWith("/api/threads/th-long?")).map((c) => c[1]),
+                     ["/api/threads/th-long?before=51&limit=30&mark_read=1"], "the page before the top is read");
+    assert.equal(lh.querySelectorAll(".th-msg").length, 60, "the older page is added, none is lost");
+    assert.equal(lh.querySelectorAll(".th-msg")[0].querySelector(".th-msg-body").textContent, "m21",
+                 "the older page sits above what was held (newest stays at the bottom)");
+    // The kept copy is in localStorage: a reload draws it with no read at all.
+    assert.ok(listStore.get("lk:convo") && listStore.get("lk:convo").includes("th-long"),
+              "the conversation is kept past this page load");
+    P.unmount();
+    lcalls.length = 0;
+    P.mount(lh, "s1", {api: lapi, storageKey: "lk"});
+    assert.equal(lh.querySelectorAll(".th-msg").length, 60, "a remount draws the kept conversation at once");
+    await settle();
+    assert.ok(!lcalls.some((c) => /^\/api\/threads\/th-long\?before=0/.test(c[1])),
+              "and does not read the page again from the end");
+    P.unmount();
+  }
+
+  /* the list is drawn a page at a time (claunch-jfb6u): twenty rows first,
+     the rest as the column is scrolled */
+  {
+    const many = [];
+    for (let i = 0; i < 45; i++) {
+      many.push({id: `th-n${i}`, title: `T${i}`, status: "open", opened_by: "user", last_seq: 0, last: null});
+    }
+    const napi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: many.slice(), open: 45, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-n")) doc = {thread: many[0], messages: []};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const nh = document.createElement("div");
+    P.mount(nh, "s1", {api: napi, storageKey: "nk"});
+    await settle();
+    assert.equal(nh.querySelectorAll(".th-item").length, 20, "twenty rows first");
+    const more = nh.querySelector(".th-more");
+    assert.ok(more && more.textContent.includes("25"), "the rest are one button away, counted");
+    more.fire("click");
+    await settle();
+    assert.equal(nh.querySelectorAll(".th-item").length, 40, "the next page is drawn");
     P.unmount();
   }
 

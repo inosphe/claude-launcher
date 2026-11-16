@@ -234,7 +234,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   });
   ctx.api = async url => {
     calls.push(url);
-    const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?mark_read=1)?$/);
+    const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
     const data = url.startsWith('/api/threads/index') ? indexFor(url) : m ? conversation(m[1]) : { error: 'unexpected ' + url };
     return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
   };
@@ -268,7 +268,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   calls.length = 0;
   groups[1].byClass('thh-trow')[1].listeners.click();
   await settle();
-  assert.deepStrictEqual(calls, ['/api/threads/th-1?mark_read=1']);
+  assert.deepStrictEqual(calls, ['/api/threads/th-1?before=0&limit=20&mark_read=1']);
   const shown = view.byClass('thh-detail')[0];
   assert.strictEqual(shown.dataset.thread, 'th-1');
   assert.strictEqual(shown.byClass('thh-id')[0].textContent, 'th-1');   // the head names the thread
@@ -291,7 +291,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-1', 'the kept conversation, before the read answers');
   assert.ok(view.byClass('thh-detail')[0].textContent.includes('body of th-1'));
   await settle();
-  assert.deepStrictEqual(calls, ['/api/threads/th-1?mark_read=1']);
+  assert.deepStrictEqual(calls, ['/api/threads/th-1?before=0&limit=20&mark_read=1']);
   // Leaving the page and coming back shows the list and the thread at once too.
   page.stop();
   calls.length = 0;
@@ -299,7 +299,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-1', 'kept across leaving the page');
   assert.strictEqual(view.byClass('thh-group').length, 2);
   await settle();
-  assert.deepStrictEqual(calls, ['/api/threads/index', '/api/threads/th-1?mark_read=1']);
+  assert.deepStrictEqual(calls, ['/api/threads/index', '/api/threads/th-1?before=0&limit=20&mark_read=1']);
   // Coming back on another thread read before: open() itself draws that
   // thread's kept conversation, before the list is read (claunch-m793w.1).
   page.stop();
@@ -312,7 +312,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   modeTabs()[1].listeners.click();
   await settle();
   assert.strictEqual(page.state.view, 'newest');
-  assert.deepStrictEqual(calls, ['/api/threads/th-3?mark_read=1']);
+  assert.deepStrictEqual(calls, ['/api/threads/th-3?before=0&limit=20&mark_read=1']);
   assert.strictEqual(view.byClass('thh-tree').length, 0);
   const flat = view.byClass('thh-flat')[0];
   assert.deepStrictEqual(flat.byClass('thh-trow').map(r => r.dataset.thread), ['th-3', 'th-2', 'th-1']);
@@ -326,7 +326,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   calls.length = 0;
   view.byClass('thh-controls')[0].children.find(c => c.textContent === 'Refresh').listeners.click();
   await settle();
-  assert.deepStrictEqual(calls, ['/api/threads/index', '/api/threads/th-4?mark_read=1']);
+  assert.deepStrictEqual(calls, ['/api/threads/index', '/api/threads/th-4?before=0&limit=20&mark_read=1']);
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-4');
   // The newest changes back to one read before: the kept conversation is
   // drawn while its read is still out (claunch-m793w.1).
@@ -355,7 +355,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   sel.value = 's1';
   sel.listeners.change();
   await settle();
-  assert.deepStrictEqual(calls, ['/api/threads/index?session=s1', '/api/threads/th-2?mark_read=1']);
+  assert.deepStrictEqual(calls, ['/api/threads/index?session=s1', '/api/threads/th-2?before=0&limit=20&mark_read=1']);
   // The other sessions stay pickable after the filter narrowed the list.
   assert.deepStrictEqual(view.byClass('thh-group').map(g => g.dataset.session), ['s1']);
   assert.deepStrictEqual(view.byClass('thh-session')[0].children.map(o => o.value), ['', 's2', 's1']);
@@ -451,7 +451,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
       const r = postReply();
       return { ok: r.status < 400, status: r.status, json: async () => r.data };
     }
-    const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?mark_read=1)?$/);
+    const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
     const data = url.startsWith('/api/threads/index') ? indexFor(url)
       : m ? { ...conversation(m[1]), messages: conversation(m[1]).messages.concat(extra[m[1]] || []) }
         : { error: 'unexpected ' + url };
@@ -476,7 +476,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   await settle();
   assert.deepStrictEqual(posts.map(p => [p.url, p.type]), [['/api/threads/th-1/messages', 'application/json']]);
   assert.deepStrictEqual(JSON.parse(posts[0].body), { text: 'hello there' });
-  assert.deepStrictEqual(calls, ['/api/threads/th-1/messages', '/api/threads/th-1?mark_read=1']);
+  assert.deepStrictEqual(calls, ['/api/threads/th-1/messages', '/api/threads/th-1?before=0&limit=20&mark_read=1']);
   assert.strictEqual(textArea().value, '');
   assert.ok(!sendBtn().disabled);
   // The answer emptied the composer and the read that follows has not brought
@@ -598,7 +598,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
         const r = postReply();
         return { ok: r.status < 400, status: r.status, json: async () => r.data };
       }
-      const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?mark_read=1)?$/);
+      const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
       const data = url.startsWith('/api/threads/index') ? indexFor(url)
         : m && m[1] === 'th-1' ? talk
           : m ? conversation(m[1]) : { error: 'unexpected ' + url };
@@ -665,7 +665,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     calls.push(url);
     const since = new URLSearchParams(url.split('?')[1] || '').get('since');
     if (since === stamp) return { ok: true, status: 200, json: async () => ({ unchanged: true, stamp }) };
-    const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?mark_read=1)?$/);
+    const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
     const data = url.startsWith('/api/threads/index') ? JSON.parse(JSON.stringify({ ...indexFor(url), stamp }))
       : url.startsWith('/api/threads/history') ? { ...reply(url), stamp }
         : m ? conversation(m[1]) : { error: 'unexpected ' + url };
@@ -688,7 +688,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   stamp = 'S2';
   calls.length = 0;
   await page.poll(); await settle();
-  assert.deepStrictEqual(calls, ['/api/threads/index?since=S1', '/api/threads/th-1?mark_read=1']);
+  assert.deepStrictEqual(calls, ['/api/threads/index?since=S1', '/api/threads/th-1?before=0&limit=20&mark_read=1']);
   assert.notStrictEqual(view.children, drawn);
   assert.strictEqual(page.state.stamp, 'S2');
   // Another thread moved: the list is redrawn, the conversation is not read.
@@ -864,7 +864,7 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     ctx.api = async (url, opts = {}) => {
       qcalls.push([opts.method || 'GET', url]);
       if (opts.method === 'POST') posts.push([url, opts.body]);
-      const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?mark_read=1)?$/);
+      const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
       const data = url.startsWith('/api/threads/index') ? qindex
         : m ? { thread: { ...qt }, messages: qt.messages.slice(), more: false }
           : { error: 'unexpected ' + url };
@@ -892,6 +892,61 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     assert.ok(from.textContent.includes('이 메시지에서 시작됨') && from.textContent.includes('m-11110000')
               && from.textContent.includes('여기서 시작합니다'),
               'the box names the id and what it said: ' + from.textContent);
+  }
+
+  // Paging (claunch-jfb6u): the list panel draws a page at a time and the
+  // conversation is read from its end, one page of it, walked back by the
+  // button above it.
+  {
+    const rows = [];
+    for (let i = 0; i < 45; i++) {
+      rows.push({ id: `th-pg${i}`, session: 's1', title: `PG${i}`, status: 'open',
+                  last_seq: 0, updated_at: '2026-10-15T10:00:00+00:00', excerpt: '' });
+    }
+    const msgs = [];
+    for (let i = 1; i <= 50; i++) msgs.push({ seq: i, thread: 'th-pg0', author: 'user', body: `p${i}`,
+                                              at: '2026-10-15T10:00:00+00:00' });
+    const pgIndex = { threads: rows, sessions: [{ session: 's1', threads: rows.length, open: rows.length,
+                                                  updated_at: '2026-10-15T10:00:00+00:00' }],
+                      all_sessions: [{ session: 's1', threads: rows.length }], total: rows.length,
+                      truncated: false, stamp: 'PG' };
+    const pgCalls = [];
+    ctx.api = async url => {
+      pgCalls.push(url);
+      let data = { error: 'unexpected ' + url };
+      if (url.startsWith('/api/threads/index')) data = pgIndex;
+      else if (/^\/api\/threads\/th-pg0\?/.test(url)) {
+        const before = Number((/before=(\d+)/.exec(url) || [0, 0])[1]);
+        const limit = Number((/limit=(\d+)/.exec(url) || [0, 20])[1]);
+        const pool = before ? msgs.filter(m => m.seq < before) : msgs;
+        data = { thread: { ...rows[0] }, messages: pool.slice(-limit), has_older: pool.length > limit };
+      } else if (/^\/api\/threads\/th-pg\d+\?/.test(url)) {
+        data = { thread: { ...rows.find(r => url.includes(r.id)) }, messages: [], has_older: false };
+      }
+      return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
+    };
+    page.state.listShown = 0; page.state.listScroll = 0;
+    ctx.location = { hash: '' };
+    page.stop();               // a fresh open reads the list again, not the one already held
+    page.state.index = null;
+    page.open('tree', 'th-pg0');
+    await settle();
+    assert.strictEqual(view.byClass('thh-trow').length, 20, 'the list panel draws one page of rows');
+    const head = view.byClass('thh-head')[0];
+    assert.ok(head, 'the picked thread is drawn whatever its place in the list');
+    // The conversation shown is its last page, and the page before it is a button.
+    assert.strictEqual(view.byClass('thh-msg').length, 20, 'twenty messages, the newest page');
+    const older = view.byClass('thh-older')[0];
+    assert.ok(older, 'the page before it is offered');
+    pgCalls.length = 0;
+    older.listeners.click();
+    await settle();
+    assert.deepStrictEqual(pgCalls.filter(u => u.startsWith('/api/threads/th-pg0?')),
+                           ['/api/threads/th-pg0?before=31&limit=20&mark_read=1'],
+                           'the older page is read from the top held');
+    assert.strictEqual(view.byClass('thh-msg').length, 40, 'and drawn above what was held');
+    assert.ok(view.byClass('thh-msg')[0].textContent.includes('p1'),
+              'the older page sits first, the sort unchanged');
   }
 
   // An unknown mode falls back to tree.

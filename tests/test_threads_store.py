@@ -191,6 +191,30 @@ def test_t7_read_pages(st):
         st.read(tid, after="x")
 
 
+def test_t7_read_pages_from_the_end(st):
+    """``before`` reads from the conversation's end (claunch-jfb6u): the pane
+    opens long threads at their newest page and walks back, so the direction
+    and the ``has_older`` flag have to hold without a full read first."""
+    tid = st.open(S.USER, "s1", "long")["thread"]["id"]
+    seqs = [st.post(S.USER, tid, f"m{i}")["message"]["seq"] for i in range(5)]
+    last = st.read(tid, before=0, limit=2)
+    assert [m["body"] for m in last["messages"]] == ["m3", "m4"], "the newest page, oldest first"
+    assert last["has_older"] is True and last["before"] is True
+    back = st.read(tid, before=last["messages"][0]["seq"], limit=2)
+    assert [m["body"] for m in back["messages"]] == ["m1", "m2"] and back["has_older"] is True
+    top = st.read(tid, before=back["messages"][0]["seq"], limit=2)
+    assert [m["body"] for m in top["messages"]] == ["m0"] and top["has_older"] is False
+    # A ``before`` cursor may be a message id too, like ``after``.
+    by_id = st.read(tid, before=st.by_mid(tid, last["messages"][0]["id"])["seq"], limit=2)
+    assert [m["body"] for m in by_id["messages"]] == ["m1", "m2"]
+    # The forward read still says whether anything precedes what it returns.
+    forward = st.read(tid, after=seqs[1], limit=2)
+    assert [m["body"] for m in forward["messages"]] == ["m2", "m3"] and forward["has_older"] is True
+    assert forward["before"] is False
+    with pytest.raises(S.ThreadError):
+        st.read(tid, before="x")
+
+
 def test_t7_read_pages_from_a_message_id(st):
     """A message has one name to a reader, its id (claunch-ioter): ``after``
     takes that id and lands on the same page the cursor does."""
