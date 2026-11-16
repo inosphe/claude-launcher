@@ -11864,7 +11864,10 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-newform { display: flex; flex-direction: column; gap: 4px; }
 .th-title-input, .th-text { width: 100%; box-sizing: border-box; font: inherit; font-size: 13px;
   background: #0d1117; color: inherit; border: 1px solid #30363d; border-radius: 4px; padding: 5px 6px; }
-.th-text { resize: vertical; }
+/* A fixed line height: with "normal" each fallback font (Korean next to
+   Latin) brings its own, and the box twitched by a pixel or two as it was
+   typed into (claunch-762gl). fit() rounds the height to these lines. */
+.th-text { resize: vertical; line-height: 1.45; }
 /* The form's buttons share one row (claunch-o1wg6): the two attach buttons
    on the left, 시작 pushed to the right end. */
 .th-newform-foot { display: flex; align-items: center; gap: 6px; }

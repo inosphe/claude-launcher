@@ -996,11 +996,40 @@ globalThis.ThreadsPane = (() => {
      edit can drop a line ("a\nb" typed over as "ab "), which shrinks the
      content without changing the length -- so the line count is tracked
      too (claunch-xi94z.1.1). At the cap more text can only keep the box at
-     the cap, so that costs no measurement at all. */
+     the cap, so that costs no measurement at all.
+
+     Three corrections keep the box from shrinking and from twitching while
+     it is typed into (claunch-762gl):
+     - scrollHeight leaves the border out, and the boxes are border-box, so
+       the border is added back. Without it the new-thread box (1px border)
+       lost 2px on every keystroke until it fit its text.
+     - the height the box had before fit() first touched it (its rows) is the
+       floor: the box never gets smaller than it was drawn.
+     - the content height is rounded to whole lines. Glyphs from a fallback
+       font (Korean next to Latin) move the content height by a pixel or two;
+       rounded, the box changes only when a line is added or removed.
+     The three values are read once per box, on its first fit, while its
+     height is still the stylesheet's; typing reads nothing more. */
   const BOX_MAX_H = 220;
+
+  function boxMetrics(box) {
+    const total = box.offsetHeight;
+    if (!(total > 0)) return null;   // not laid out (hidden pane, harness stub)
+    const inner = typeof box.clientHeight === "number" ? box.clientHeight : total;
+    const m = {border: Math.max(0, total - inner), floor: total, line: 0, pad: 0};
+    const cs = typeof getComputedStyle === "function" ? getComputedStyle(box) : null;
+    if (cs) {
+      const lh = parseFloat(cs.lineHeight);
+      if (lh > 0) m.line = lh;
+      m.pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    }
+    return m;
+  }
 
   function fit(box) {
     if (!box.style) return;
+    if (!box.fitM && (!box.style.height || box.style.height === "auto")) box.fitM = boxMetrics(box);
+    const m = box.fitM || {border: 0, floor: 0, line: 0, pad: 0};
     const text = box.value || "";
     const before = box.fittedLen;
     let lines = 1;
@@ -1012,7 +1041,11 @@ globalThis.ThreadsPane = (() => {
     // Only a height this function set has to be cleared; a fresh box is already auto.
     const reset = before != null && (text.length < before || fewerLines);
     if (reset) box.style.height = "auto";
-    const h = Math.min(box.scrollHeight || 0, BOX_MAX_H);
+    let content = box.scrollHeight || 0;
+    if (m.line > 0 && content > m.pad) {
+      content = m.pad + Math.max(1, Math.round((content - m.pad) / m.line)) * m.line;
+    }
+    const h = Math.min(Math.max(Math.ceil(content + m.border), m.floor), BOX_MAX_H);
     if (h === box.fittedH && !reset) return;
     box.fittedH = h;
     box.style.height = `${h}px`;
@@ -2228,5 +2261,5 @@ globalThis.ThreadsPane = (() => {
   }
 
   return {mount, unmount, refresh: () => host && load(), select, focus, compose, excerpt, unseen, speaker, guestTags, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
-          imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, FOLD_KEY, SIDE_W_KEY};
+          imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY};
 })();
