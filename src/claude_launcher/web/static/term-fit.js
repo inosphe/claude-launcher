@@ -218,6 +218,30 @@ globalThis.TermFit = (() => {
     return { setRenderFont, fitView, localFit, requestSize, sendOwnSize, stealSize };
   }
 
+  /* The content box (px) a grid of `cols` × `rows` needs in its host, by the
+     fit addon's own arithmetic read backwards (vendor/addon-fit.js
+     proposeDimensions): the renderer's cell, the scrollbar lane the addon
+     takes off the width, and the grid element's padding. Half a cell is
+     added on each axis, so the addon's floor lands on exactly `cols` and
+     `rows` whatever sub-pixel the cell carries. Null while the renderer has
+     no cell yet (a host that has not been on screen). The cell is read where
+     the addon reads it, so the two cannot disagree. */
+  function boxFor(term, cols, rows) {
+    if (!term || !(cols > 0) || !(rows > 0)) return null;
+    const dims = term._core && term._core._renderService
+      && term._core._renderService.dimensions;
+    const cell = dims && dims.css && dims.css.cell;
+    if (!cell || !(cell.width > 0) || !(cell.height > 0) || !term.element) return null;
+    const lane = term.options.scrollback === 0
+      ? 0 : ((term.options.overviewRuler && term.options.overviewRuler.width) || 14);
+    const cs = window.getComputedStyle(term.element);
+    const px = (k) => parseInt(cs.getPropertyValue(k)) || 0;
+    return {
+      w: Math.ceil((cols + 0.5) * cell.width + lane + px("padding-left") + px("padding-right")),
+      h: Math.ceil((rows + 0.5) * cell.height + px("padding-top") + px("padding-bottom")),
+    };
+  }
+
   /* Refit when the box the grid fills changes size — every way it can: a
      grip, a header that grew or shrank above it, the window, a tile moving
      between layouts. An observer pass that reports the same box costs
@@ -238,5 +262,5 @@ globalThis.TermFit = (() => {
     return () => observer.disconnect();
   }
 
-  return { build, sizer, watch, VIEW_FONT_MIN, FONT_FAMILY };
+  return { build, sizer, watch, boxFor, VIEW_FONT_MIN, FONT_FAMILY };
 })();

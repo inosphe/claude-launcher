@@ -205,6 +205,9 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   // name here; handing them over by name is what lets a tile's control act on
   // its own session instead of on whatever the session screen shows.
   action: tileSessionAction,
+  // Every other control of a tile's header: the press is carried to that
+  // session's own screen and made there, on the control it copies.
+  forward: (name, id, value) => forwardHeaderPress(name, id, value),
   // The ceiling the canvas sizes its budget against (contract 2.1 「Tmax」),
   // read from the daemon's last `/api/daemon` answer. A page that has not read
   // one yet answers 16, which is the daemon's own default.
@@ -222,6 +225,32 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
 });
 if (globalThis.PrPage) globalThis.PrPage.create({ api });
 
+/* A press on a canvas tile's header control that reads `currentName` or opens
+   a pane of the session screen (canvas-page.js bindTileHeader). It is made on
+   that session's screen, so it acts on the tile's session: the page goes to
+   `#/s/<name>`, and once the screen shows that session the same control
+   (`id`, the tile copy's `data-sh`) is pressed there. `value` names the radio
+   of a group (the CLI/HTML switch). A screen that has not come up in
+   FORWARD_WAIT_MS — the session is gone, or another route was taken
+   meanwhile — gets no press. */
+const FORWARD_WAIT_MS = 5000;
+function forwardHeaderPress(name, id, value) {
+  if (!name || !id) return;
+  const hash = "#/s/" + encodeURIComponent(name);
+  location.hash = hash;
+  const until = Date.now() + FORWARD_WAIT_MS;
+  const tick = () => {
+    if (location.hash !== hash) return;
+    let el = currentName === name ? document.getElementById(id) : null;
+    if (el && value != null) {
+      el = el.querySelector(`input[value="${CSS.escape(String(value))}"]`) || null;
+    }
+    if (el) { el.click(); return; }
+    if (Date.now() < until) setTimeout(tick, 50);
+  };
+  setTimeout(tick, 0);
+}
+
 /* A session-scoped verb a canvas tile's header runs, by name (`verb`), against
    the tile's own session. Only the verbs whose implementation already takes a
    session name are here: the rest of the header's controls read `currentName`
@@ -236,6 +265,7 @@ function tileSessionAction(verb, name) {
     case "archive": return archiveSession(name);
     case "resume": return respawnSession(name);
     case "pin": return toggleSessionPin(name);
+    case "copy-name": return copyTermTitle(name);
     default: return undefined;
   }
 }
@@ -302,6 +332,9 @@ function canvasTileTerminal(spec) {
     applying = true;
     try { return fn(); } finally { applying = false; }
   }
+  // The caller's chance to size the box before a fit measures it (a new tile
+  // takes its session's current grid, canvas-page.js sizeToSession).
+  const presize = () => { if (typeof s.presize === "function") s.presize(); };
   return {
     grid: term,
     owner: { get: () => owner, set: (v) => { owner = !!v; } },
@@ -310,25 +343,28 @@ function canvasTileTerminal(spec) {
     guard,
     // The session screen's two moves: size the session to the box, or show a
     // grid someone else sized inside it.
-    fit: () => sizer.localFit(),
-    fitView: () => sizer.fitView(),
+    fit: () => { presize(); sizer.localFit(); },
+    fitView: () => { presize(); sizer.fitView(); },
     // The tile's text size changed: refit at once, as setFontSize does.
     setFont() { sizer.setRenderFont(fontOf()); sizer.localFit(); },
     refitSoon(delay) {
       clearTimeout(timer);
-      timer = setTimeout(() => sizer.localFit(), Math.max(0, delay == null ? 150 : delay));
+      timer = setTimeout(() => { presize(); sizer.localFit(); }, Math.max(0, delay == null ? 150 : delay));
     },
     // resyncTerminal's rule for a tile: re-assert this box, and say the size
     // only while this tile holds it.
     resync() {
       const open = sendable();
       if (!open) return;
+      presize();
       sizer.localFit();
       if (owner) open.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
       open.send(JSON.stringify({ type: "repaint" }));
     },
     stealSize: () => sizer.stealSize(),
     writeGrid(bytes) { term.write(new Uint8Array(bytes)); },
+    // The host content box this grid needs for `cols` × `rows` (TermFit.boxFor).
+    boxFor: (cols, rows) => TermFit.boxFor(term, cols, rows),
     dispose() {
       clearTimeout(timer);
       link = null;
@@ -23793,9 +23829,12 @@ async function copyToBrowserClipboard(text, host) {
    where it is on screen. The text is read at click time because attach,
    snapshot and reconnect each rewrite the title. A notice reports the result
    either way, since the title itself does not change. */
-async function copyTermTitle() {
+async function copyTermTitle(named) {
+  // A canvas tile's title passes its own session's name (tileSessionAction
+  // "copy-name"); the session screen's reads its title, as it always has.
   const title = $("term-title");
-  const name = title ? title.textContent.trim() : "";
+  const name = typeof named === "string" ? named
+    : (title ? title.textContent.trim() : "");
   if (!name) return;
   const ok = await copyToBrowserClipboard(name, document.body);
   // `routine`: a copy that worked needs no answer, so its history row must not

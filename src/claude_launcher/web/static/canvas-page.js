@@ -150,6 +150,10 @@ globalThis.CanvasPage = (() => {
       // `action(verb, session)`. A tile's header control passes its own
       // tile's session, never whatever the session screen is attached to.
       action: typeof s.action === "function" ? s.action : null,
+      // Every other control of a tile's bar: `forward(session, id, value)`
+      // makes the press on that session's own screen (app.js
+      // forwardHeaderPress), where the control reads the right session.
+      forward: typeof s.forward === "function" ? s.forward : null,
       // How many session terminals one control socket carries, as the daemon
       // reports it (`/api/daemon`, contract 2.1 「상한 Tmax」).
       maxChannels: typeof s.maxChannels === "function" ? s.maxChannels : null,
@@ -657,9 +661,10 @@ globalThis.CanvasPage = (() => {
     ctl.append(zoom, toScreen, maxBtn, closeBtn);
     paintZoom(t);
     // The session's own header, mounted per tile (contract 4절 단계 A/B and
-    // the user's decision 「전부 넣고 ⋯ 오버플로에 맡긴다」). It sits ABOVE the
-    // window's own head, where the session screen has it: the same
-    // bar, the same controls, fitted to this tile's column. The session
+    // the user's decision 「전부 넣고 ⋯ 오버플로에 맡긴다」). It sits UNDER the
+    // window's own head: the head is the drag bar and the top line of every
+    // window (th-0cdcb8 m-7519da7b 「두 줄 중 위쪽으로」), and the bar below it
+    // is the same bar, the same controls, fitted to this tile's column. The session
     // screen's copy keeps the `term-*` ids; this one carries `data-sh`, so the
     // two cannot reach each other's controls. A reduced harness with no
     // SessionHeader simply has none.
@@ -675,8 +680,7 @@ globalThis.CanvasPage = (() => {
         t.header = null;
       }
       if (t.header) {
-        trimTileHeader(t.header.root);
-        node.insertBefore(t.headerHost, node.firstChild);
+        node.insertBefore(t.headerHost, frame.head.nextSibling);
         // The bar fits its own column (contract 4절 단계 B): toolbar.js keeps
         // one fitter per mount, and this is the call that makes one for this
         // tile. Without it the copy keeps its full row and overflows a 260px
@@ -695,9 +699,11 @@ globalThis.CanvasPage = (() => {
     // The live grid (4절 3단계): a real xterm over the tile's own channel,
     // not a rendered capture. Hidden until this tile is attached, and the
     // capture above is what a stopped tile shows instead.
-    // The grid's box is the window body itself, as `#terminal` is the session
-    // window's: no padding and nothing under it, so the grid the fit measures
-    // is the space the reader sees.
+    // The grid's box takes the window body, as `#terminal` does in the session
+    // window, and wears `#terminal`'s own rules (style.css names both): the
+    // same padding, and the terminal's page colour in both themes, so the
+    // rows the fit leaves under the grid are the terminal's colour and not
+    // the page's (th-0cdcb8 m-8872ca3c 「하단 흰색 바」).
     t.termHost = el("div", "canvas-tile-term");
     t.termHost.hidden = true;
     frame.body.append(t.screen, t.termHost);
@@ -722,20 +728,21 @@ globalThis.CanvasPage = (() => {
     return t;
   }
 
-  /* The controls a tile's header keeps, and what each press does there.
+  /* What a press on a tile's header does.
 
      A tile's bar is the session screen's bar (SessionHeader), painted by the
      session screen's own painter about the tile's session (hooks.header →
-     app.js paintHeaderState): the title, the status badge, the 📌 and the
-     lifecycle group. Those are the controls whose verbs already take a
-     session name (app.js tileSessionAction), so a press on a tile acts on
-     the tile's session, and on the canvas.
+     app.js paintHeaderState), and it carries every control the session
+     screen's bar carries (th-0cdcb8 m-8872ca3c 「헤더 메뉴 전부 그려줘」).
+
+     The verbs that already take a session name (app.js tileSessionAction) —
+     the lifecycle group, the 📌 and the title's name copy — act on the
+     tile's session in place, on the canvas.
 
      Every other control reads `currentName` or opens a pane of the session
-     screen, so until those panes can be instanced per session (stage 2)
-     a tile does not show them: a press there would act on another session,
-     or leave the canvas (review m-8374a6f6, 지시 4). The one way from a tile
-     to its session's screen is the window head's ⧉.
+     screen. A press on one of those goes to the tile's session screen and is
+     pressed there (hooks.forward → app.js forwardHeaderPress), so it acts on
+     the tile's session and never on another one (review m-8374a6f6, 지시 4).
 
      `term-hold` is the mesh delivery-hold chip, not the session's hold; the
      lifecycle segment is `term-idle-hold`. */
@@ -746,25 +753,12 @@ globalThis.CanvasPage = (() => {
     "term-archive": (name) => hooks.action("archive", name),
     "term-resume": (name) => hooks.action("resume", name),
     "term-pin": (name) => hooks.action("pin", name),
+    // The title copies the session's name, as the session screen's does.
+    "term-title": (name) => hooks.action("copy-name", name),
   };
-  const TILE_KEEP = new Set([
-    "term-title", "term-status", "term-pin", "term-life", ...Object.keys(TILE_ACTIONS),
-  ]);
-  const TILE_OFF = "tile-off";
-
-  /* Take out of a tile's bar every element that is not a kept control, does
-     not hold one and is not inside one. A class of its own and not
-     `hidden`: the painter toggles `hidden` on some of these (rebrief, retro,
-     webdebug) by the session's state, and must not bring them back here. */
-  function trimTileHeader(root) {
-    if (!root || typeof root.querySelectorAll !== "function") return;
-    const kept = [...root.querySelectorAll("[data-sh]")]
-      .filter((n) => TILE_KEEP.has(n.dataset.sh));
-    for (const n of root.querySelectorAll("*")) {
-      const keep = kept.some((k) => k === n || n.contains(k) || k.contains(n));
-      n.classList.toggle(TILE_OFF, !keep);
-    }
-  }
+  /* The elements a press means something on. A title or a badge is text, and
+     a press on it must not take the reader off the canvas. */
+  const PRESSABLE = "button, a[href], summary, select, input, [role=button], [role=menuitem]";
 
   function bindTileHeader(t) {
     if (!t.header || t.headerBound) return;
@@ -777,12 +771,24 @@ globalThis.CanvasPage = (() => {
       if (!el) return;
       const name = el.dataset.sh;
       const run = TILE_ACTIONS[name];
-      if (!run) return;
-      // A control that acts on this tile's session. The press is the tile's,
-      // so the tile comes forward first — the reader's next press should
-      // land on what they just acted on.
-      focusTile(sessionName);
-      if (hooks.action) run(sessionName);
+      // The press is the tile's, so the tile comes forward first — the
+      // reader's next press should land on what they just acted on.
+      if (run) {
+        focusTile(sessionName);
+        if (hooks.action) run(sessionName);
+        return;
+      }
+      const pressed = ev.target.closest(PRESSABLE);
+      if (!pressed || !root.contains(pressed)) return;
+      // The control the press reached, by the name its session-screen twin
+      // carries as an id: the nearest named element at or above the target.
+      const target = pressed.closest("[data-sh]");
+      if (!target || !hooks.forward) return;
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      // A radio of a group (the CLI/HTML view switch) is one of several
+      // inputs under one name, so its value says which of them was pressed.
+      const value = pressed.tagName === "INPUT" ? pressed.value : null;
+      hooks.forward(sessionName, target.dataset.sh, value);
     });
   }
 
@@ -796,8 +802,8 @@ globalThis.CanvasPage = (() => {
     // PAUSE_TEXT, 2.1), and pressing it is that press: the tile comes back
     // into the budget and the one touched longest ago gives its slot up.
     // The badge goes on the window's body, not the window: a tile carries its
-    // header bar above the window's head, so a badge laid from the window's
-    // top would cover both, and their controls must stay pressable while the
+    // header bar under the window's head, so a badge laid from the window's
+    // top would cover the bar, and its controls must stay pressable while the
     // tile is paused (claunch-canvas-implement-lntx1.3.1.1).
     if (hooks.pause) hooks.pause(t.frame.body, !!suspended, () => focusTile(t.session));
     // The session's word rides on the window's title, where the session
@@ -909,6 +915,7 @@ globalThis.CanvasPage = (() => {
       // Only the tile the reader is on takes keys (contract 2.4).
       focused: () => focused === t.session,
       fontSize: () => tileFont(t),
+      presize: () => sizeToSession(t),
     });
     if (!term) return null;
     const fresh = term !== t.term;
@@ -1001,6 +1008,35 @@ globalThis.CanvasPage = (() => {
       }
     };
     return link;
+  }
+
+  /* A tile opened from a link or a card starts at the size its session's
+     terminal has NOW (th-0cdcb8 m-ed983191 「세션의 '현재' 사이즈로 먼저
+     띄워줘. resize로 인한 redraw 일어나지 않을 크기로」): the box is grown or
+     shrunk so the fit proposes the record's `cols` × `rows`, and the claim or
+     the mirror that follows asks the session for the size it already has —
+     the daemon drops a same-size resize (session.py resize), so the program
+     repaints nothing. Runs once, from the grid's first fit, because the cell
+     it needs exists only once the grid is on screen. A box larger than the
+     canvas is cut to the canvas (clampTile), and then the fit does resize. */
+  function sizeToSession(t) {
+    if (!t || !t.sizeToSession || !t.term || typeof t.term.boxFor !== "function") return;
+    const row = record(t.session);
+    const cols = row && Number(row.cols);
+    const rows = row && Number(row.rows);
+    if (!(cols > 0) || !(rows > 0)) { t.sizeToSession = false; return; }
+    const need = t.term.boxFor(cols, rows);
+    if (!need) return; // no cell yet: the next fit tries again
+    t.sizeToSession = false;
+    if (t.maxed) return;
+    if (typeof globalThis.getComputedStyle !== "function") return;
+    const cs = globalThis.getComputedStyle(t.termHost);
+    const haveW = parseInt(cs.getPropertyValue("width")) || 0;
+    const haveH = parseInt(cs.getPropertyValue("height")) || 0;
+    if (!haveW || !haveH) return;
+    t.box = { ...t.box, w: t.box.w + need.w - haveW, h: t.box.h + need.h - haveH };
+    clampTile(t);
+    savePreset();
   }
 
   /* Take a tile's grid down. `keepTerm` leaves the xterm in place (the tile
@@ -1469,7 +1505,9 @@ globalThis.CanvasPage = (() => {
     const had = tiles.get(name);
     if (had) { focusTile(name); return had; }
     const t = addTile(name, defaultBox(tiles.size));
-    if (t) focusTile(name);
+    // A tile opened now starts at its session's present grid (sizeToSession);
+    // a preset's tile keeps the box the reader left it at.
+    if (t) { t.sizeToSession = true; focusTile(name); }
     drawHead();
     return t;
   }
