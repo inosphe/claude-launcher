@@ -257,12 +257,32 @@ const server = http.createServer((req, res) => {
     await page.evaluate(() => refreshWf());
     assert.equal(await barOut.getAttribute('data-instance'), 'inner@1', 'step out still releases the retry');
     assert.equal(await barLoop.getAttribute('data-instance'), 'frame@1', 'break loop skips a retry for the loop around it');
+    /* A group member's frame carries its own flow_fork arguments in
+       caller_env.params, and those arguments are what tells two parallel
+       members apart (claunch-w43ra.1). The label gains the issue id; a frame
+       called without arguments keeps printing its label alone, which every
+       assertion above already pins. */
+    detail.chart.nodes.member = {id: 'member', type: 'seq', label: 'member', children: ['task'], roles: ['']};
+    detail.instances.push(
+      {node: 'member', instance: 'member@1', parent: 'frame@1', frame: {caller_env: {params: {issue: 'gds6-a'}}}},
+      {node: 'member', instance: 'member@2', parent: 'frame@1', frame: {caller_env: {params: {key: '/repo#gds6-b'}}}},
+      {node: 'member', instance: 'member@3', parent: 'frame@1', frame: {}},
+    );
+    await page.evaluate(() => refreshWf());
+    assert.deepEqual((await view.locator('.cf2-stack-path').allTextContents()).sort(),
+      ['root › Frame › Inner › Implement', 'root › Frame › member', 'root › Frame › member[gds6-a]', 'root › Frame › member[gds6-b]'],
+      'a member frame shows its own issue id, an argument-less frame shows its label alone');
+    assert.equal(await view.locator('.cf2-stack-frame[data-instance="member@1"] .cf2-stack-label').first().textContent(),
+      'member[gds6-a]', 'the details row shows the same label with the issue id');
+    assert.equal(await view.locator('.cf2-stack-frame[data-instance="member@3"] .cf2-stack-label').first().textContent(),
+      'member', 'no arguments leaves the details label unchanged');
+    detail.instances = detail.instances.filter(i => !i.instance.startsWith('member@'));
     detail.run.status = 'done';
     await page.evaluate(() => refreshWf());
     await view.locator('.cf2-pane').filter({hasText: 'the run is finished'}).waitFor();
     assert.equal(await bar.count(), 0, 'finished run offers no debugger bar');
     detail.run.status = 'running';
     assert.deepEqual(errors, []);
-    console.log(`cflow2layout_browser: compact rows ${heights}, keyboard details, layout, stable polling, scroll, current state, confirmation cancellation, rollback/stepout, debugger bar step out/break loop passed`);
+    console.log(`cflow2layout_browser: compact rows ${heights}, keyboard details, layout, stable polling, scroll, current state, confirmation cancellation, rollback/stepout, debugger bar step out/break loop, member label args passed`);
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(e => { console.error(e); process.exit(1); });
