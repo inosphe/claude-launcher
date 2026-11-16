@@ -40,6 +40,16 @@ AUTO_REMEASURE_LIMIT = 1
 #: for the batch, and a failure is narrowed afterwards with ``unbatch``.
 BATCH_SIZE = 5
 BATCH_SETTLE = 300.0
+#: Seconds a background job (priority < 0) may wait for an idle test window
+#: before it is claimed anyway, and its runner asks the window at priority 0.
+#: A background sweep starts only when the window has no holder and no waiter;
+#: with targeted runs back to back that moment never came and a job waited for
+#: hours (claunch-6oxg6: 4ac0fac3 queued about an hour). At priority 0 the
+#: window queues it FIFO with targeted requests instead of behind all of them.
+#: 0 turns the limit off. The daemon setting is ``delayed_sweep_starve``.
+STARVE_LIMIT = 1800.0
+#: Statuses of a repair issue's jobs that a repair assignment promotes.
+REPAIR_PROMOTE = ("pending", "queued", "retry", "covered")
 #: Results the originating session is told about.
 NOTIFIED = ("passed", "failed", "stuck")
 #: Statuses a job can be in while it still waits for a verdict *and* a watching
@@ -136,8 +146,11 @@ class Queue:
             # merge; ``formed`` marks a job that left the batching pool (a batch tip,
             # or a job swept alone); ``child`` is the session watching the tip;
             # ``bisect_of`` is the failed tip a member is swept alone to narrow.
+            # ``promoted``: the current claim took a background job past
+            # STARVE_LIMIT; its runner asks the window at priority 0.
             for name, ddl in (("covered_by", "TEXT"), ("formed", "INTEGER NOT NULL DEFAULT 0"),
-                              ("child", "TEXT NOT NULL DEFAULT ''"), ("bisect_of", "TEXT")):
+                              ("child", "TEXT NOT NULL DEFAULT ''"), ("bisect_of", "TEXT"),
+                              ("promoted", "INTEGER NOT NULL DEFAULT 0")):
                 if name not in columns:
                     db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
 
@@ -190,7 +203,7 @@ class Queue:
                 raise ValueError("the merge already belongs to a different verification issue")
             repair = db.execute("SELECT repair_issue FROM pauses WHERE common=?", (common,)).fetchone()
             if repair and repair[0] == issue:
-                db.execute("UPDATE jobs SET priority=0 WHERE id=?", (ident,))
+                self._promote_repair(db, common, issue)
         self.prepare(ident)
         return self.get(ident)
 
@@ -237,6 +250,26 @@ class Queue:
             if pause["repair_issue"] and pause["repair_issue"] != issue:
                 raise ValueError("a repair issue is already assigned")
             db.execute("UPDATE pauses SET repair_issue=? WHERE common=?", (issue, common))
+            self._promote_repair(db, common, issue)
+
+    @staticmethod
+    def _promote_repair(db, common, issue):
+        """Make the repair issue's waiting jobs runnable while the repository is paused.
+
+        A repair merge enqueued *before* its issue was assigned kept priority
+        -1: it waited for an idle window like background work, and a batch
+        could cover it, so only the batch tip -- not the repair -- was eligible
+        under the pause. Both held a repair for an hour (claunch-6oxg6, job
+        4ac0fac3 covered by f41a5a8b). Priority 0 makes the job a repair in
+        every place that asks (``claim``, ``dispatch``, ``unattended``), and a
+        covered job is released from its tip to be swept alone; the tip keeps
+        the merges it still covers. A running job is left as it is: its runner
+        already asked the window."""
+        marks = ",".join("?" * len(REPAIR_PROMOTE))
+        db.execute("UPDATE jobs SET status='queued',covered_by=NULL,available=0 "
+                   "WHERE common=? AND issue=? AND status='covered'", (common, issue))
+        db.execute("UPDATE jobs SET priority=0 WHERE common=? AND issue=? AND priority<0 "
+                   f"AND status IN ({marks})", (common, issue, *REPAIR_PROMOTE))
 
     def dispatch(self, size=BATCH_SIZE, settle=BATCH_SETTLE, now=None):
         """Group queued background merges of one repository into batches.
@@ -307,9 +340,13 @@ class Queue:
                                "WHERE covered_by=? AND status='covered'", (job, job)).rowcount
         return {"job": job, "released": freed}
 
-    def claim(self, *, background=True, batch=None):
+    def claim(self, *, background=True, batch=None, starve=STARVE_LIMIT):
         """Take the next job to run. ``batch`` is ``(size, settle)`` or None: with it,
-        background jobs are grouped first and only formed batch tips run."""
+        background jobs are grouped first and only formed batch tips run.
+
+        ``background`` False (the window is busy) still takes a background job
+        that has waited ``starve`` seconds since it became available; that claim
+        is marked ``promoted``. ``starve`` 0 or None never does."""
         from .daemon.window import pid_alive
         if batch:
             self.dispatch(*batch)
@@ -356,11 +393,21 @@ class Queue:
                      OR p.job=j.bisect_of)
                 ORDER BY j.priority DESC,j.created,j.rowid LIMIT 1""",
                 (time.time(), background and not background_running, not batch)).fetchone()
+            if row is None and starve and not background and not background_running:
+                row = db.execute("""SELECT j.* FROM jobs j LEFT JOIN pauses p ON p.common=j.common
+                    WHERE j.status IN ('queued','retry') AND j.priority<0
+                    AND MAX(j.created,j.available)<=?
+                    AND (j.formed=1 OR ?)
+                    AND (p.job IS NULL OR p.job='' OR p.repair_issue=j.issue OR p.job=j.id
+                         OR p.job=j.bisect_of)
+                    ORDER BY j.created,j.rowid LIMIT 1""",
+                    (time.time() - starve, not batch)).fetchone()
             if row is None:
                 return None
-            db.execute("UPDATE jobs SET status='running',pid=0,available=?,attempts=attempts+1 WHERE id=?",
-                       (time.time() + 60, row["id"]))
-            return dict(row)
+            promoted = int(row["priority"] < 0 and not background)
+            db.execute("UPDATE jobs SET status='running',pid=0,available=?,attempts=attempts+1,promoted=? "
+                       "WHERE id=?", (time.time() + 60, promoted, row["id"]))
+            return {**dict(row), "promoted": promoted}
 
     def spawned(self, ident, pid):
         with self.connect() as db:
@@ -642,8 +689,11 @@ def run_one(queue, ident, scratch):
                            if os.name == "nt" else shlex.join([str(python), "-m", "pytest"]))
             command = sweep.default_command(row["owner"] + "-" + ident).replace(
                 "uv run --no-sync pytest", interpreter, 1)
+        # A promoted background job waited past STARVE_LIMIT for an idle
+        # window: it queues FIFO with targeted runs instead of behind them.
+        priority = 0 if row.get("promoted") and row["priority"] < 0 else row["priority"]
         args = SimpleNamespace(repo=checkout, branch=row["ref"], command=command,
-                               receipts=None, allow_dirty=False, priority=row["priority"])
+                               receipts=None, allow_dirty=False, priority=priority)
         from datetime import datetime, timezone
         started = datetime.now(timezone.utc).isoformat()
         code = sweep.cmd_run(args)

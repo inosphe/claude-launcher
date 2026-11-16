@@ -1157,6 +1157,141 @@ def test_a_repair_is_never_batched(repo, tmp_path):
     assert q.get(fix["id"])["status"] == "running" and q.get(fix["id"])["covered_by"] is None
 
 
+def test_a_repair_enqueued_before_its_assignment_runs_once_assigned(repo, tmp_path):
+    # claunch-6oxg6 (r831): the repair merge was enqueued before the leader
+    # registered its issue, so it kept priority -1, a batch tip covered it, and
+    # under the pause only that tip -- which the pause refuses -- could run.
+    q = queue(tmp_path)
+    bad = paused_on(q, repo)
+    fix, _ = enqueue(q, repo, "fix", issue="fix")
+    later, _ = enqueue(q, repo, "later")
+    tip = q.claim(batch=(2, 0), background=True)
+    assert tip is None  # the tip ``later`` is refused by the pause
+    assert q.get(fix["id"])["status"] == "covered"
+    assert q.get(fix["id"])["covered_by"] == later["id"]
+    assert q.get(fix["id"])["priority"] == -1
+    q.repair(repo, bad["id"], "fix")
+    row = q.get(fix["id"])
+    assert (row["status"], row["priority"], row["covered_by"]) == ("queued", 0, None)
+    assert q.get(later["id"])["status"] == "queued"  # the tip itself is untouched
+    # Busy window (background=False): a repair still starts.
+    claimed = q.claim(batch=(2, 0), background=False)
+    assert claimed["id"] == fix["id"] and claimed["promoted"] == 0
+    q.finish(fix["id"], "passed", "green")
+    assert not q.status(repo)["pauses"][0]["job"]
+    # The covering tip keeps no claim on the released repair.
+    assert q.members(later["id"]) == []
+
+
+def test_a_repair_assignment_promotes_only_that_issues_waiting_jobs(repo, tmp_path):
+    q = queue(tmp_path)
+    bad = paused_on(q, repo)
+    fix, _ = enqueue(q, repo, "fix", issue="fix")
+    other, _ = enqueue(q, repo, "other")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET status='retry',available=0 WHERE id=?", (fix["id"],))
+    q.repair(repo, bad["id"], "fix")
+    assert q.get(fix["id"])["priority"] == 0 and q.get(fix["id"])["status"] == "retry"
+    assert q.get(other["id"])["priority"] == -1
+    assert q.get(bad["id"])["priority"] == -1
+
+
+def test_re_enqueueing_a_covered_repair_merge_releases_it(repo, tmp_path):
+    q = queue(tmp_path)
+    bad = paused_on(q, repo)
+    sha, _ = merge(repo, "fix")
+    fix = q.enqueue(repo, sha, "fix", "leader", TOOL)
+    enqueue(q, repo, "later")
+    q.dispatch(2, 0)
+    assert q.get(fix["id"])["status"] == "covered"
+    with q.connect() as db:  # the assignment went in without _promote_repair (older code)
+        db.execute("UPDATE pauses SET repair_issue='fix'")
+    again = q.enqueue(repo, sha, "fix", "leader", TOOL)
+    assert (again["status"], again["priority"], again["covered_by"]) == ("queued", 0, None)
+
+
+def test_a_background_job_waiting_past_the_starve_limit_is_claimed_on_a_busy_window(repo, tmp_path):
+    # claunch-6oxg6 (3): a background job started only on an idle window, and
+    # back-to-back targeted runs never left it idle.
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    assert q.claim(background=False, starve=1800) is None
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET created=created-1801 WHERE id=?", (job["id"],))
+    assert q.claim(background=False, starve=0) is None  # 0 turns it off
+    claimed = q.claim(background=False, starve=1800)
+    assert claimed["id"] == job["id"] and claimed["promoted"] == 1
+    assert q.get(job["id"])["promoted"] == 1
+
+
+def test_a_retry_backoff_does_not_count_toward_the_starve_limit(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET status='retry',created=created-7200,available=? WHERE id=?",
+                   (time.time() - 60, job["id"]))
+    assert q.claim(background=False, starve=1800) is None
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET available=? WHERE id=?", (time.time() - 1801, job["id"]))
+    assert q.claim(background=False, starve=1800)["id"] == job["id"]
+
+
+def test_a_starved_job_does_not_start_beside_a_live_background_runner(repo, tmp_path):
+    q = queue(tmp_path)
+    first, _ = enqueue(q, repo, "a")
+    assert q.claim()["id"] == first["id"]
+    q.spawned(first["id"], os.getpid())
+    second, _ = enqueue(q, repo, "b")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET created=created-3600 WHERE id=?", (second["id"],))
+    assert q.claim(background=False, starve=1800) is None
+
+
+def test_a_starved_tip_still_honours_the_pause_and_the_batch(repo, tmp_path):
+    q = queue(tmp_path)
+    paused_on(q, repo)
+    job, _ = enqueue(q, repo, "a")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET created=created-3600 WHERE id=?", (job["id"],))
+    assert q.claim(background=False, starve=1800) is None  # paused
+    with q.connect() as db:
+        db.execute("DELETE FROM pauses")
+    assert q.claim(background=False, starve=1800, batch=(5, 1e9)) is None  # not formed yet
+    assert q.claim(background=False, starve=1800, batch=(5, 0))["id"] == job["id"]
+
+
+def test_a_promoted_job_asks_the_window_at_priority_zero(repo, tmp_path, monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    command = subprocess.list2cmdline([sys.executable, "-c", "print('3 passed in 0.1s')"])
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET command=?,created=created-3600 WHERE id=?", (command, job["id"]))
+    q.claim(background=False, starve=1800)
+    seen = []
+    tool = tmp_path / "fake_sweep.py"
+    tool.write_text(FAKE_SWEEP_PRIORITY.format(out=str(tmp_path / "priority.txt")))
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET tool=? WHERE id=?", (str(tool), job["id"]))
+    mod.run_one(q, job["id"], tmp_path / "scratch")
+    seen.append((tmp_path / "priority.txt").read_text())
+    assert seen == ["0"]
+
+
+FAKE_SWEEP_PRIORITY = """
+import json
+from pathlib import Path
+def default_command(owner):
+    return "uv run --no-sync pytest"
+def receipt_path(repo, sha):
+    return Path(repo) / "receipt.json"
+def cmd_run(args):
+    Path({out!r}).write_text(str(args.priority))
+    return 2
+def is_green(data):
+    return False
+"""
+
+
 def test_without_a_batch_policy_every_merge_is_claimed_alone(repo, tmp_path):
     q = queue(tmp_path)
     jobs = merges(q, repo, ["a", "b"])
@@ -1741,3 +1876,61 @@ def test_the_watcher_body_names_the_packaged_command(repo, tmp_path):
     assert "claunch delayed-sweep" in body["task"]
     assert "tools/delayed_sweep.py" not in body["task"]
     assert body["cflow_inputs"] == {"job": tip["id"], "database": str(q.database)}
+
+
+def test_the_clock_reads_and_claims_the_queue_off_the_event_loop(repo, tmp_path):
+    # claunch-6oxg6 (B): ``queue.status()`` in ``tick`` was the most sampled
+    # frame of 33 loop stalls while the disk was saturated.
+    q = queue(tmp_path)
+    enqueue(q, repo, "a")
+    seen = {}
+    for name in ("status", "claim", "dispatch", "unattended"):
+        real = getattr(q, name)
+
+        def spy(*a, _real=real, _name=name, **k):
+            seen.setdefault(_name, []).append(threading.current_thread())
+            return _real(*a, **k)
+
+        setattr(q, name, spy)
+    loop = []
+
+    async def run():
+        loop.append(threading.current_thread())
+        window = SimpleNamespace(status=lambda: {"holders": [{"cls": "targeted"}], "queue": []})
+        await Clock(SimpleNamespace(get=lambda o: SimpleNamespace(exited=True)), q, window=window,
+                    batch=True, policy=(5, 3600), starve=0).tick()
+
+    asyncio.run(run())
+    assert set(seen) == {"status", "claim", "dispatch", "unattended"}
+    assert all(t is not loop[0] for ts in seen.values() for t in ts)
+
+
+def test_the_starve_setting_reaches_the_claim(repo, tmp_path, monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET created=created-100 WHERE id=?", (job["id"],))
+    launched = []
+
+    async def launch(*args, **kwargs):
+        launched.append(args)
+        return SimpleNamespace(pid=os.getpid(), returncode=None)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    window = SimpleNamespace(status=lambda: {"holders": [{"cls": "targeted"}], "queue": []})
+    monkeypatch.setattr(daemon_sweep.store, "daemon_config", lambda: {"delayed_sweep_starve": 0})
+    asyncio.run(Clock(SimpleNamespace(), q, window=window).tick())
+    assert q.get(job["id"])["status"] == "queued"
+    monkeypatch.setattr(daemon_sweep.store, "daemon_config", lambda: {"delayed_sweep_starve": 60})
+    asyncio.run(Clock(SimpleNamespace(), q, window=window).tick())
+    assert q.get(job["id"])["status"] == "running" and q.get(job["id"])["promoted"] == 1
+    assert launched
+
+
+def test_starve_limit_reads_the_setting():
+    assert daemon_sweep.starve_limit({}) == mod.STARVE_LIMIT
+    assert daemon_sweep.starve_limit({"delayed_sweep_starve": 0}) == 0
+    assert daemon_sweep.starve_limit({"delayed_sweep_starve": -5}) == 0
+    assert daemon_sweep.starve_limit({"delayed_sweep_starve": "x"}) == mod.STARVE_LIMIT
+    from claude_launcher import store
+    assert store.DAEMON_DEFAULTS["delayed_sweep_starve"] == mod.STARVE_LIMIT

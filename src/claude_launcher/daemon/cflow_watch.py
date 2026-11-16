@@ -62,7 +62,7 @@ from aiohttp import web
 from .. import cflow_watch as watch_core
 from .. import store as cfg_store
 from ..cflow2 import store as v2_store
-from . import loops
+from . import loops, pools
 from .session import delivery_wake
 
 log = logging.getLogger(__name__)
@@ -582,9 +582,25 @@ class WatchBoard:
         if not delivered:
             log.info("cflow watch: delivery to %r not confirmed; cursor kept", watcher)
 
+    def _merge_changed(self, watcher: str, rows: List[dict],
+                       updated: List[dict]) -> List[dict]:
+        """The stored rows with only what this tick changed taken from ``updated``.
+
+        ``_lines`` runs off the loop (it walks run directories), so a delivery
+        settled meanwhile may have advanced a row this tick read before it;
+        saving ``updated`` whole would move that cursor back. A row this tick
+        did not change keeps its stored value."""
+        changed = {u.get("target"): u for r, u in zip(rows, updated) if u != r}
+        return [changed.get(r.get("target"), r) for r in self.subscriptions(watcher)]
+
     async def tick(self) -> None:
-        """One pass: deliver what moved, advance the cursors that landed."""
-        enabled = self._child_rows_enabled()
+        """One pass: deliver what moved, advance the cursors that landed.
+
+        The run reads (``_lines``: ``list_scopes``' stat walk, the journal
+        checkpoint digest) and the config read run on the background pool. On
+        the loop thread they waited on the disk: 30-90 s of the loop stalls on
+        2026-11-17 were these frames (claunch-6oxg6)."""
+        enabled = await pools.background(self._child_rows_enabled)
         for session in list(self.manager.list()):
             watcher = session.sdef.name
             if getattr(session, "exited", False):
@@ -599,10 +615,10 @@ class WatchBoard:
                 self._save(watcher, rows)
             if not rows:
                 continue
-            lines, updated, sent = self._lines(watcher, rows)
+            lines, updated, sent = await pools.background(self._lines, watcher, rows)
             if not lines:
                 if updated != rows:
-                    self._save(watcher, updated)
+                    self._save(watcher, self._merge_changed(watcher, rows, updated))
                 continue
             block = watch_core.compose_block(watcher, lines)
             # A held session stores the block in its durable wake queue, which
@@ -619,7 +635,7 @@ class WatchBoard:
                     log.exception("cflow watch delivery to %r failed", watcher)
                     accepted = False
                 if accepted:
-                    self._save(watcher, updated)
+                    self._save(watcher, self._merge_changed(watcher, rows, updated))
                 else:
                     log.info("cflow watch: wake queue refused %r; cursor kept", watcher)
                 await asyncio.sleep(0)

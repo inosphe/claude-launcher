@@ -6710,8 +6710,19 @@ def _read_branch_later(cwd: str) -> None:
     loop.run_in_executor(None, _read).add_done_callback(_landed)
 
 
-def _branch_of(cwd: str) -> str:
+def _branch_dir(cwd: str) -> str:
+    """``cwd`` when it is an existing directory, else ``''``.
+
+    The stat half of :func:`_branch_of`, for a caller that runs it off the
+    loop: on a disk saturated by test runs one ``isdir`` per session of the
+    list was seconds of loop stall (claunch-6oxg6)."""
+    return cwd if cwd and os.path.isdir(cwd) else ""
+
+
+def _branch_of(cwd: str, *, checked: bool = False) -> str:
     """The git branch checked out at ``cwd``, or ``''``.
+
+    ``checked``: ``cwd`` already came through :func:`_branch_dir`.
 
     Empty for a directory that is not a git checkout, for a detached HEAD,
     and for no directory — the three cases the UI must not dress as a branch.
@@ -6719,7 +6730,7 @@ def _branch_of(cwd: str) -> str:
     here and answered on a later poll, which costs the rail one refresh to
     show a branch and costs the daemon nothing to wait for it.
     """
-    if not cwd or not os.path.isdir(cwd):
+    if not cwd or not (checked or os.path.isdir(cwd)):
         return ""
     now = time.monotonic()
     hit = _branch_cache.get(cwd)
@@ -12959,12 +12970,18 @@ async def _sessions_list(request: web.Request) -> web.Response:
             )
         except providers.ProviderError:
             pass
-    for s, info in zip(sessions, attached):
+    # The directories each row's branch is read in, resolved and stat'ed in a
+    # worker: ``_session_cwd`` is a realpath and ``_branch_dir`` an isdir, and
+    # on the loop the two were 19 s of the 2026-11-17 stalls (claunch-6oxg6).
+    branch_dirs = await asyncio.to_thread(
+        lambda: [_branch_dir(info.get(work_checkout.FIELD) or _session_cwd(s))
+                 for s, info in zip(sessions, attached)])
+    for s, info, branch_dir in zip(sessions, attached, branch_dirs):
         # Which git branch the session's checkout is on — one fact that tells
         # two sessions in the same worktree apart without opening either. On
         # the loop, because a miss schedules its git read on the loop (see
-        # _read_branch_later); the hit itself is one stat and a dict lookup.
-        info["branch"] = _branch_of(info.get(work_checkout.FIELD) or _session_cwd(s))
+        # _read_branch_later); the hit itself is a dict lookup.
+        info["branch"] = _branch_of(branch_dir, checked=True)
         # The provider this session's process is launched against: a borrowed
         # profile's provider wins (that is the auth the launch uses), then the
         # session's own profile, then the global default. Base names only —
