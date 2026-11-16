@@ -2297,7 +2297,13 @@ verify가 사라져 작업이 `verifying`으로 남았다.
   hold된 자식에 닫힘 전용 구독 행(`auto: "child"`)을 부모의 `loops.json`에 두고,
   직전에 읽은 대기 집합(`rail_entry`의 `owed`)을 그 행에 저장한다. 그래서 데몬 재기동을
   사이에 둔 닫힘도 알린다. 자식이 대기 항목을 쥔 채 트리를 떠나면(종료, 다른
-  부모로 이동) 행을 버리기 전에 한 번 더 읽어 닫힘을 알린다. 열림 줄은 위의
+  부모로 이동) 행을 버리기 전에 한 번 더 읽어 닫힘을 알린다. 자식이 만들어진 지
+  `FRESH_CHILD_SECONDS`(300초) 안에 처음 보이면 행은 저널 처음부터 읽고, 첫 틱
+  이전에 열렸다 닫힌 사람 gate(`cflow_watch.settled_gates`)를 대기 집합에 넣어 둔다.
+  그래서 첫 틱 전에 열렸다 닫힌 gate도 닫힘 줄 하나를 낸다(claunch-xznwr.1). 그보다
+  늦게 처음 보인 자식(데몬 기능을 켜기 전부터 있던 자식)은 과거를 다시 알리지 않는다.
+  대시보드의 watch 목록(`_watch_rows`)은 `auto`·`retire`를 싣고, 패널은 자동 행을
+  「child, automatic: gate closes only」로 따로 표시한다(claunch-xznwr.2). 열림 줄은 위의
   `child-gate`가 내고, 런 종료·세션 종료는 이 행이 내지 않는다 — run event clock도
   one-shot 자식의 정상 종료는 부모에게 알리지 않으므로, 그것이 필요하면 직접
   subscribe한다. 데몬 키 `cflow_child_gate_close`(기본 켜짐,

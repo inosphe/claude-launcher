@@ -1229,6 +1229,10 @@ html[data-theme="light"] .term-series-modal-summary { color: var(--term-strong);
 .sess-watch-row:last-of-type { border-bottom: none; }
 .sess-watch-target { font-weight: 600; color: #39c5cf; }
 .sess-watch-kinds, .sess-watch-since { font-size: 11px; color: #9ca3af; }
+/* the board's own row for a child (claunch-xznwr.2): not a subscription the
+   session chose, so it is drawn quieter than one */
+.sess-watch-auto .sess-watch-target { font-weight: 400; color: #9ca3af; }
+.sess-watch-auto .sess-watch-kinds { font-style: italic; }
 /* What the session's scratch directory holds (app.js, sessStoragePanel):
    totals on one line, then one row per top-level entry, largest first. The
    table is read-only by design -- cleanup is artifact_cleanup's flow, not a

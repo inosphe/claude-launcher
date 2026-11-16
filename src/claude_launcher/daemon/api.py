@@ -12540,8 +12540,9 @@ def _watch_rows(session: str) -> List[dict]:
     """The session's cflow-watch subscriptions, as the card and panel draw them.
 
     The record is the watcher's own ``loops.json`` (``"watch"`` beside
-    ``"loops"``, `daemon/cflow_watch.py`). This only drops the cursor — it is
-    bookkeeping for the next delivery, not something a reader acts on — and
+    ``"loops"``, `daemon/cflow_watch.py`). This only drops the cursor and the
+    delivery bookkeeping beside it (token, owed set) — state for the next
+    delivery, not something a reader acts on — and
     normalises ``kinds`` so the page does not have to tell "every event" from
     a list it cannot parse. A read that fails is an empty list: one
     unreadable ledger must not cost the caller the session list.
@@ -12560,6 +12561,13 @@ def _watch_rows(session: str) -> List[dict]:
             "target": target,
             "kinds": [str(k) for k in kinds] if isinstance(kinds, list) else None,
             "since": row.get("since"),
+            # The board's own row for a child (``cflow_watch.AUTO_CHILD``):
+            # it hears only gate closes and comes back on the next tick if
+            # removed, so the page must not draw it as a subscription the
+            # session chose (claunch-xznwr.2). ``retire``: the child left the
+            # tree and the row is read once more before it goes.
+            "auto": str(row.get("auto")) if row.get("auto") else None,
+            "retire": bool(row.get("retire")),
         })
     return out
 

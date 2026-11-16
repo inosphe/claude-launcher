@@ -7927,11 +7927,23 @@ function railWatchTag(s) {
 /* One subscription as a human reads it: the run's target, and the kinds of
    event it hears when the subscription narrowed them. ``kinds`` is null when
    the subscription takes the defaults (``cflow_watch.DEFAULT_KINDS``), which
-   is the ordinary case and must not read as "nothing". */
+   is the ordinary case and must not read as "nothing". A row the daemon keeps
+   for a child (``auto: "child"``, claunch-xznwr.2) hears only gate closes and
+   is named for that, not by its empty ``kinds``. */
 function watchTargetLabel(row) {
   const target = String((row && row.target) || "");
+  if (row && row.auto) return `${target} (${watchAutoText(row)})`;
   const kinds = row && Array.isArray(row.kinds) ? row.kinds : null;
   return kinds && kinds.length ? `${target} (${kinds.join(", ")})` : target;
+}
+
+/* What an automatic row hears, in the words the card and the panel share.
+   Only the child row exists today; another ``auto`` value reads as automatic
+   without claiming what it hears. */
+function watchAutoText(row) {
+  if (row.auto !== "child") return "automatic";
+  return row.retire ? "child, automatic: gate closes only — leaving"
+    : "child, automatic: gate closes only";
 }
 
 /* A byte count as the rail and the detail panel print it: 1024-based, whole
@@ -57463,9 +57475,11 @@ function sessWatchPanel(data) {
   for (const row of rows) {
     const line = el("div", "sess-watch-row");
     line.appendChild(el("span", "sess-watch-target", String(row.target || "")));
+    if (row.auto) line.className += " sess-watch-auto";
     line.appendChild(el("span", "sess-watch-kinds",
-      Array.isArray(row.kinds) && row.kinds.length
-        ? row.kinds.join(", ") : "all events"));
+      row.auto ? watchAutoText(row)
+        : Array.isArray(row.kinds) && row.kinds.length
+          ? row.kinds.join(", ") : "all events"));
     if (row.since) {
       line.appendChild(el("span", "sess-watch-since", `since ${localStamp(row.since)}`));
     }

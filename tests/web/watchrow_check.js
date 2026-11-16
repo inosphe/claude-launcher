@@ -47,7 +47,8 @@ const { el, localStamp } = helpers;
 
 const api = new Function(
   "el", "localStamp",
-  [slice("railWatchTag"), slice("watchTargetLabel"), slice("sessWatchPanel")].join("\n")
+  [slice("railWatchTag"), slice("watchTargetLabel"), slice("watchAutoText"),
+   slice("sessWatchPanel")].join("\n")
   + "\nreturn {railWatchTag, watchTargetLabel, sessWatchPanel};"
 )(el, localStamp);
 
@@ -108,5 +109,22 @@ assert.equal(first.children[2].textContent, `since ${stamp}`);
 assert.equal(second.children[1].textContent, "all events",
   "a subscription with no kinds says so instead of leaving the column empty");
 assert.equal(second.children.length, 2, "no recorded start draws no since cell");
+
+/* ---- the board's own row for a child (claunch-xznwr.2) ----
+   Its kinds are empty because it hears only gate closes; drawn like a
+   subscription it read as "all events" and as something the session chose. */
+const auto = { target: "kid", kinds: [], auto: "child", retire: false, since: null };
+assert.equal(api.watchTargetLabel(auto),
+  "kid (child, automatic: gate closes only)");
+assert.equal(api.watchTargetLabel({ ...auto, retire: true }),
+  "kid (child, automatic: gate closes only — leaving)");
+assert.equal(api.railWatchTag({ watch: [auto] }).title,
+  "watching: kid (child, automatic: gate closes only)");
+const autoPanel = api.sessWatchPanel({ watch: [auto, { target: "other", kinds: null }] });
+const [autoLine, plainLine] = autoPanel.children.slice(2);
+assert.equal(autoLine.className, "sess-watch-row sess-watch-auto");
+assert.equal(autoLine.children[1].textContent, "child, automatic: gate closes only");
+assert.equal(plainLine.className, "sess-watch-row", "an explicit row is not marked");
+assert.equal(plainLine.children[1].textContent, "all events");
 
 console.log("watchrow_check: ok");
