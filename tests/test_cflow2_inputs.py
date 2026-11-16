@@ -177,7 +177,7 @@ def test_worker_v2_groups_the_approval_reviewer_routing_and_pr_inputs():
         "require_merge_approval": "착지 승인",
         "reviewer_route": "리뷰어",
         "session_routing": "라우팅", "delegate_route": "라우팅",
-        "parallel_fork": "병렬 작업",
+        "bookkeeping_fork": "병렬 작업", "parallel_fork": "병렬 작업",
         "force_pr": "PR", "force_no_pr": "PR",
         # claunch-ijkge: the auto-merge switch belongs with the two PR
         # switches it qualifies — it only applies to the PR landing.
@@ -201,8 +201,9 @@ def test_worker_v2_groups_the_approval_reviewer_routing_and_pr_inputs():
     # claunch-boxug: the merge approval switch stands in its own block too.
     assert [n for n, d in sch.items() if d["group"] == "착지 승인"] == [
         "require_merge_approval"]
-    # claunch-dm09i: the parallel fork switch is a decision of its own too
-    assert [n for n, d in sch.items() if d["group"] == "병렬 작업"] == ["parallel_fork"]
+    # claunch-ngecm: both fork controls share the parallel-work block.
+    assert [n for n, d in sch.items() if d["group"] == "병렬 작업"] == [
+        "bookkeeping_fork", "parallel_fork"]
     assert [n for n, d in sch.items() if d["wide"]] == ["session_routing"]
 
 
