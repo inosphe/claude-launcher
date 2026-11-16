@@ -901,9 +901,17 @@ globalThis.ThreadsPane = (() => {
     }
     const doc = await (fresh ? readLastPage(tid) : readThread(tid, after)).promise;
     if (tid !== current) return;
+    const added = doc.messages || [];
+    // A proposal settlement updates its original message and appends a result
+    // in the same transaction sequence. An incremental read only returns the
+    // result, so apply its status to the held proposal before rendering.
+    const settled = new Map(added.filter(m => m.data?.fleet_proposal_result && m.data?.status)
+      .map(m => [m.data.fleet_proposal_result, m.data.status]));
+    const held = have.messages.map(m => settled.has(m.data?.fleet_proposal)
+      ? {...m, data: {...m.data, status: settled.get(m.data.fleet_proposal)}} : m);
     convo = fresh
-      ? convEntry(tid, doc, doc.messages || [], doc.has_older)
-      : convEntry(tid, doc, have.messages.concat(doc.messages || []), have.older);
+      ? convEntry(tid, doc, added, doc.has_older)
+      : convEntry(tid, doc, held.concat(added), have.older);
     keepConvo(convo);
     settleDrafts(tid, convo.messages);
   }
