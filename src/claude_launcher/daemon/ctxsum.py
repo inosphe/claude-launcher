@@ -1342,17 +1342,21 @@ class ContextSummaryClock:
             log.warning("context summary: config unreadable, skipping: %s", exc)
             return
         enabled = policy(cfg)["enabled"]
+        if not enabled and not self._off_seen:
+            # Turned off without PUT /api/ctxsum (the CLI, the config doc): the
+            # next switch-on gets a fresh enabled_at, so a first read does not
+            # start at the old one (claunch-5cijd.8). Done before the tree pass
+            # starts, so the two never use the ledger at the same time.
+            self._off_seen = True
+            ledger = getattr(self.summarizer, "ledger", None)
+            if ledger is not None:
+                await asyncio.to_thread(ledger.delete_state, ENABLED_AT_KEY)
+        elif enabled:
+            self._off_seen = False
         self._tree_pass(cfg, llm=enabled)
         if not enabled:
             self._busy_seen.clear()
-            if not self._off_seen:
-                # Turned off without PUT /api/ctxsum (the CLI, the config doc):
-                # the next switch-on gets a fresh enabled_at, so a first read
-                # does not start at the old one (claunch-5cijd.8).
-                self._off_seen = True
-                await asyncio.to_thread(self.summarizer.ledger.delete_state, ENABLED_AT_KEY)
             return
-        self._off_seen = False
         due, statuses = self.scan()
         for session in due:
             name = session.sdef.name
