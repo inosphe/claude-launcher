@@ -61,6 +61,22 @@ GATES = {
 }
 
 
+def script_in_tree(module: str, root: Path) -> Optional[Path]:
+    """``tools/<module>.py`` of ``root`` when ``root`` has the shape of a
+    claude-launcher tree (``src/claude_launcher`` and that script), else None.
+
+    The half of :func:`checkout_script` that does not ask git. A test that
+    holds a workflow *definition* to "the gate reaches this tree" asks this
+    one: the definition is the same whether the tree it sits in was checked
+    out or exported (``git archive``, a review's materialised tree), and the
+    git half would answer for the directory instead of for the definition
+    (claunch-wzqwe)."""
+    script = root / "tools" / f"{module}.py"
+    if (root / "src" / "claude_launcher" / "__init__.py").is_file() and script.is_file():
+        return script
+    return None
+
+
 def checkout_script(module: str, cwd: Optional[str] = None) -> Optional[Path]:
     """``tools/<module>.py`` of the claude-launcher checkout ``cwd`` is in, or
     None when ``cwd`` is not in one (or git cannot say)."""
@@ -74,11 +90,7 @@ def checkout_script(module: str, cwd: Optional[str] = None) -> Optional[Path]:
     top = proc.stdout.strip()
     if proc.returncode != 0 or not top:
         return None
-    root = Path(top)
-    script = root / "tools" / f"{module}.py"
-    if (root / "src" / "claude_launcher" / "__init__.py").is_file() and script.is_file():
-        return script
-    return None
+    return script_in_tree(module, Path(top))
 
 
 def run_gate(name: str, args: List[str], cwd: Optional[str] = None) -> int:
