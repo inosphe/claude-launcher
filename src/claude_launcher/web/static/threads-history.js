@@ -587,6 +587,56 @@
     return b;
   }
 
+  /* Start a new thread from this message (claunch-vkkmp.1.1.1). This page has
+     no new-thread form of its own -- the pane beside a terminal does, and two
+     copies of the create() path would drift -- so the button hands the quote
+     to the pane and moves the address to the thread's session, where the form
+     is already open about the message. Nothing is posted here: the thread is
+     written when the user presses 시작 there. */
+  function quoteButton(m, thread) {
+    const b = node("button", "th-act th-act-quote", "인용해서 새 쓰레드로 시작");
+    b.type = "button";
+    b.title = "이 메시지를 인용해 새 쓰레드를 시작합니다 — 세션 화면의 새 쓰레드 폼이 이 메시지를 인용한 채 열리고, 실제 생성은 「시작」을 누를 때 일어납니다.";
+    b.addEventListener("click", () => {
+      const session = thread.session || "";
+      const compose = pane().composeQuote;
+      const asked = typeof compose === "function"
+        && compose({session, thread: m.thread, id: m.id, who: whoOf(m, thread), excerpt: excerptOf(m)});
+      if (!asked) {
+        // No pane module on this page (a harness, or a daemon that did not
+        // serve it): say where the form is instead of moving nowhere.
+        state.notice = {tid: thread.id, text: "이 화면에서는 새 쓰레드 폼을 열 수 없습니다 — 세션 화면(#/s/"
+          + session + ")의 쓰레드 패널에서 여세요."};
+        render();
+        return;
+      }
+      if (globalThis.location) globalThis.location.hash = "#/s/" + encodeURIComponent(session);
+      else render();
+    });
+    return b;
+  }
+
+  /* The message thread `t` was started from, as the daemon wrote it onto the
+     thread (claunch-vkkmp.1.1.1). It sits above the conversation, not on a
+     message, so a thread opened with no first message still shows it. */
+  function fromBox(t) {
+    const q = t && t.quote;
+    if (!q || !q.id) return null;
+    const box = node("div", "th-quote th-quote-from");
+    box.append(node("span", "th-quote-label", "이 메시지에서 시작됨"));
+    box.append(node("span", "th-quote-id", q.id));
+    if (q.who) box.append(node("span", "th-quote-who", `${q.who} · `));
+    box.append(node("span", "th-quote-text", q.text || "(내용 미리보기 없음)"));
+    if (q.thread) {
+      const jump = node("button", "th-quote-go", "원문 쓰레드");
+      jump.type = "button";
+      jump.title = "이 메시지가 있는 쓰레드로 이동";
+      jump.addEventListener("click", () => go("tree", q.thread));
+      box.append(jump);
+    }
+    return box;
+  }
+
   /* The answer chip over the composer, as the pane draws it. */
   function replyChip(tid) {
     const target = state.replying.get(tid);
@@ -658,7 +708,7 @@
     // read-only, as it was (claunch-zny1o).
     if (replyable && m.id) {
       const acts = node("div", "th-reply-actions");
-      acts.append(replyButton(m, thread));
+      acts.append(replyButton(m, thread), quoteButton(m, thread));
       msg.append(acts);
     }
     return msg;
@@ -866,6 +916,10 @@
       node("span", `thh-state thh-${t.status}`, t.status),
       node("span", "wf-note thh-when", when(t.updated_at)));
     box.append(head);
+    // Where this thread came from (claunch-vkkmp.1.1.1): the message it was
+    // started from, in the same box a reply draws.
+    const from = fromBox(t);
+    if (from) box.append(from);
     const msgs = node("div", "thh-msgs");
     const sent = state.sent.get(t.id) || null;
     if (!d.messages.length && !sent) msgs.append(node("p", "wf-note", "no messages yet"));

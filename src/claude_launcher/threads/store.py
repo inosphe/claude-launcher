@@ -112,7 +112,7 @@ from .. import sqlite_shared
 USER = "user"
 AGENT = "agent"
 GUEST = "guest"
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 MAX_TITLE = 200
 MAX_BODY = 20_000
@@ -212,6 +212,7 @@ CREATE TABLE IF NOT EXISTS threads (
     user_read INTEGER NOT NULL DEFAULT 0,
     user_read_at TEXT,
     qa TEXT,
+    quote TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -382,6 +383,9 @@ def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
         "user_read_at": r["user_read_at"] if "user_read_at" in r.keys() else None,
         "agent_unread": unread,
         "qa": r["qa"],
+        # the message of another thread this one was started from
+        # (claunch-vkkmp.1.1.1), or None
+        "quote": json.loads(r["quote"]) if r["quote"] is not None else None,
         "last": last,
         "created_at": r["created_at"],
         "updated_at": r["updated_at"],
@@ -410,6 +414,31 @@ def _message(r: sqlite3.Row) -> dict:
     if r["guest"] is not None:
         out["guest"] = r["guest"]
     return out
+
+
+def _quote(value) -> Optional[str]:
+    """The message another thread was started from, as stored (claunch-vkkmp.1.1.1).
+
+    ``thread`` and ``id`` name the source; ``who``, ``at`` and ``text`` are
+    the copy of what it said when the thread was opened. The store keeps the
+    copy rather than reading the source on every draw: the pane and the
+    archive page then show the same box, and closing or renaming the source
+    thread changes neither."""
+    if value in (None, {}):
+        return None
+    if not isinstance(value, dict):
+        raise ThreadError("quote must be an object: {thread, id, who?, at?, text?}")
+    out = {}
+    for key, raw in value.items():
+        if raw in (None, ""):
+            continue
+        if not isinstance(key, str) or not isinstance(raw, str):
+            raise ThreadError("quote is an object of strings: {thread, id, who?, at?, text?}")
+        out[key] = raw[:MAX_BODY]
+    for key in ("thread", "id"):
+        if not out.get(key):
+            raise ThreadError(f"quote.{key} is required: the message the thread was started from")
+    return json.dumps(out, ensure_ascii=False)
 
 
 def _kind(value) -> str:
@@ -518,6 +547,16 @@ class ThreadStore:
                 db.execute("ALTER TABLE messages ADD COLUMN mid TEXT")
                 db.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT")
                 mcols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
+            if cols and "quote" not in cols:
+                # v8 (claunch-vkkmp.1.1.1): the message of another thread this
+                # one was started from. It sits on the thread, not on a
+                # message: ``reply_to`` never points outside its own
+                # conversation, and a thread opened with no first message has
+                # no bubble to draw the quote on. The record keeps a copy of
+                # what the source said (who, when, text), so the box draws the
+                # same on both screens and closing the source changes nothing.
+                db.execute("ALTER TABLE threads ADD COLUMN quote TEXT")
+                cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
             if mcols and db.execute("SELECT 1 FROM messages WHERE mid IS NULL LIMIT 1").fetchone():
                 # Rows written before the column existed -- including the ones
                 # a rebuild above carried over with its {cols} list, which does
@@ -663,11 +702,16 @@ class ThreadStore:
     # -- writes ------------------------------------------------------------
 
     def open(self, actor: str, session: str, title, text=None, *, qa=None, images=None, files=None,
-             guest=None) -> dict:
+             guest=None, quote=None) -> dict:
         """A new thread in ``session``, optionally with its first message
         (text, attached ``images`` and ``files``, any of them) and the QA question it is about
         (``qa``). A blank title is given the session's next default name
         (``Thread #N``).
+
+        ``quote`` ({thread, id, who?, at?, text?}) is the message of another
+        thread this one was started from (claunch-vkkmp.1.1.1): both screens
+        draw it above the conversation, and it is the thread's own field --
+        a thread opened with no first message still says where it came from.
 
         ``guest`` registers another session as the thread's guest in the same
         transaction (claunch-uaxp8). It is what a forked thread needs: the
@@ -691,6 +735,7 @@ class ThreadStore:
         images = _images(images)
         files = _files(files)
         qa = _qa_id(qa)
+        quote = _quote(quote)
         with self._write() as db:
             if not title:
                 title = _default_title(db, session)
@@ -704,9 +749,9 @@ class ThreadStore:
                 tid = "th-" + secrets.token_hex(3)
             now = _now()
             db.execute(
-                "INSERT INTO threads (id, session, title, opened_by, qa, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (tid, session, title, _author(actor), qa, now, now),
+                "INSERT INTO threads (id, session, title, opened_by, qa, quote, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (tid, session, title, _author(actor), qa, quote, now, now),
             )
             if guest is not None:
                 # ``invited_by`` as :meth:`invite` writes it: "user" for the

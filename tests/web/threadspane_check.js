@@ -30,6 +30,11 @@
                   and a blank or unchanged title post nothing, a failed
                   rename keeps the box and its text, and a poll keeps
                   what is typed (claunch-6st9p).
+     quote     -- 「인용해서 새 쓰레드로 시작」 stands beside 답장, opens the
+                  new-thread form with the origin chip and posts nothing (the
+                  thread is written when the user presses 시작, which sends
+                  `from`), and a thread the daemon says came from a message
+                  draws that box above the conversation (claunch-vkkmp.1.1.1).
      fork      -- the new-thread form asks /api/threads/forkable when it
                   opens, its box is enabled only for a session that can be
                   copied (a disabled one carries the reason), ticking it
@@ -1808,6 +1813,81 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.deepEqual(sent && sent[2], {text: "그럼 B로", reply_to: "m-2222bbbb"},
                      "the reply carries the id it answers");
     assert.ok(!mh.querySelector(".th-reply-chip"), "the chip goes once the reply is in");
+    P.unmount();
+  }
+
+  /* starting a new thread FROM a message (claunch-vkkmp.1.1.1): the button
+     sits beside 답장, it opens the new-thread form about that message and
+     posts nothing, and 시작 is what sends `from` -- so a click on the button
+     alone never writes a thread. A thread the daemon says was started from
+     a message draws that message above its conversation. */
+  {
+    const qt = {id: "th-q", session: "s1", title: "무게중심", status: "open",
+                last_seq: 1, last: {author: "agent", body: "B로 갑니다"}};
+    const qMsgs = [{seq: 1, id: "m-2222bbbb", author: "agent", body: "B로 갑니다", at: "2026-10-29T00:00:01+00:00"}];
+    const qcalls = [];
+    const qapi = async (p, opts = {}) => {
+      qcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
+      let doc = {thread: {...qt}};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...qt}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-q?after=")) doc = {thread: {...qt}, messages: qMsgs.slice()};
+      else if (p === "/api/threads") doc = {thread: {...qt, quote: {id: "m-2222bbbb", thread: "th-q"}}};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const qh = document.createElement("div");
+    P.mount(qh, "s1", {api: qapi, storageKey: "qk"});
+    await settle();
+    const acts = qh.querySelectorAll(".th-reply-actions .th-act").map((b) => b.textContent);
+    assert.deepEqual(acts, ["답장", "인용해서 새 쓰레드로 시작"], "the quote button stands beside 답장");
+    const quoteBtn = qh.querySelectorAll(".th-reply-actions .th-act-quote")[0];
+    assert.ok(quoteBtn, "the quote button carries its own class");
+    qcalls.length = 0;
+    quoteBtn.fire("click");
+    // Read synchronously: the click itself must draw the form, not the poll
+    // that follows it -- a reader who clicks waits for no poll to see it.
+    assert.ok(qh.querySelector(".th-about-from"), "the click itself opens the form with the origin chip");
+    await settle();
+    assert.deepEqual(qcalls.filter((c) => c[0] === "POST"), [],
+                     "the button posts nothing -- the thread waits for 시작");
+    const chip = qh.querySelector(".th-about-from");
+    assert.ok(chip, "the new-thread form opens with the origin chip");
+    assert.ok(chip.text().includes("m-2222bbbb") && chip.text().includes("B로 갑니다"),
+              "the chip names the message and what it said");
+    // 「연결 해제」 takes the quote off without closing the form
+    const drop = qh.querySelectorAll(".th-about-from .th-about-drop")[0];
+    drop.fire("click");
+    await settle();
+    assert.ok(!qh.querySelector(".th-about-from"), "연결 해제 takes the quote off");
+    assert.ok(qh.querySelector(".th-newform"), "and leaves the form open");
+    // again, and this time 시작 sends `from` with the thread
+    qh.querySelectorAll(".th-act-quote")[0].fire("click");
+    await settle();
+    qh.querySelector(".th-newform .th-send").fire("click");
+    await settle();
+    const created = qcalls.find((c) => c[0] === "POST" && c[1] === "/api/threads");
+    assert.deepEqual(created && created[2].from, {thread: "th-q", message: "m-2222bbbb"},
+                     "시작 sends the message the thread is started from");
+    assert.ok(!qh.querySelector(".th-about-from"), "the chip goes once the thread is created");
+    P.unmount();
+
+    // a thread the daemon says came from a message draws it above the conversation
+    const fromMsgs = [{seq: 2, id: "m-4444dddd", author: "user", body: "새 쓰레드의 첫 말", at: "2026-10-29T00:00:02+00:00"}];
+    const fromThread = {...qt, title: "이어서", quote: {thread: "th-q", id: "m-2222bbbb", author: "agent",
+                                                       who: "s1", at: "2026-10-29T00:00:01+00:00",
+                                                       text: "B로 갑니다"}};
+    const fapi = async (p) => {
+      let doc = {thread: {...fromThread}};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...fromThread}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-q?after=")) doc = {thread: {...fromThread}, messages: fromMsgs.slice()};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const fh = document.createElement("div");
+    P.mount(fh, "s1", {api: fapi, storageKey: "fk"});
+    await settle();
+    const from = fh.querySelector(".th-quote-from");
+    assert.ok(from, "a thread started from a message draws where it came from");
+    assert.ok(from.text().includes("이 메시지에서 시작됨") && from.text().includes("m-2222bbbb")
+              && from.text().includes("B로 갑니다"), "the box names the id and what it said");
     P.unmount();
   }
 

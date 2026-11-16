@@ -181,6 +181,65 @@ def test_an_untitled_empty_thread_is_opened_quietly_and_written_later(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_a_thread_is_opened_from_a_message_of_another_thread(tmp_path):
+    """claunch-vkkmp.1.1.1: `from: {thread, message}` names the message the new
+    thread starts from; the route checks that the thread holds it and writes
+    what it said onto the new thread, so both screens draw the box without a
+    second read. A quote that names no message there is refused."""
+    async def scenario(req, mgr):
+        source = (await req("POST", "/api/threads", {"to": "s1", "title": "원본", "text": "여기서 시작합니다\n둘째 줄"}))
+        stid, mid = source["thread"]["id"], source["message"]["id"]
+
+        made = await req("POST", "/api/threads", {"to": "s1", "title": "이어서",
+                                                  "from": {"thread": stid, "message": mid}})
+        q = made["thread"]["quote"]
+        assert q["thread"] == stid and q["id"] == mid
+        assert q["author"] == "user" and q["text"] == "여기서 시작합니다"
+        assert q["at"] == source["message"]["at"]
+        # the copy is the thread's, so a thread with no first message keeps it
+        assert made["message"] is None
+        got = await req("GET", f"/api/threads/{made['thread']['id']}")
+        assert got["thread"]["quote"]["id"] == mid
+        # ... and nothing was typed into the session for a thread with no message
+        assert mgr.sessions["s1"].delivered[-1].startswith('[claunch thread ' + stid)
+
+        # with a first message, the session is told which message the thread
+        # came from -- the new thread's block, not the source's
+        told = await req("POST", "/api/threads", {"to": "s1", "title": "이어서", "text": "이렇게 봅시다",
+                                                  "from": {"thread": stid, "message": mid}})
+        assert told["thread"]["quote"]["id"] == mid
+        block = mgr.sessions["s1"].delivered[-1]
+        assert block.startswith('[claunch thread ' + told["thread"]["id"]), block
+        assert "started this thread from message " + mid in block, block
+        assert "of thread " + stid in block and "여기서 시작합니다" in block, block
+
+        # no quote when the request names none
+        plain = await req("POST", "/api/threads", {"to": "s1", "title": "그냥"})
+        assert plain["thread"]["quote"] is None
+
+        # refused: a message id the named thread does not hold, an unknown
+        # thread, a half-specified or malformed `from`
+        other = (await req("POST", "/api/threads", {"to": "s1", "title": "다른", "text": "x"}))["thread"]["id"]
+        other_mid = (await req("GET", f"/api/threads/{other}"))["messages"][0]["id"]
+        # The message must belong to the thread named -- not merely exist.
+        # The error says which check refused, so a guard that only stumbled
+        # on an empty record would not answer for this one.
+        wrong = await req("POST", "/api/threads", {"to": "s1", "from": {"thread": stid, "message": other_mid}},
+                          status=400)
+        assert "holds no message" in wrong["error"], wrong
+        ghost = await req("POST", "/api/threads", {"to": "s1", "from": {"thread": "th-none", "message": mid}},
+                          status=404)
+        assert "no thread" in ghost["error"], ghost
+        assert "both thread and message" in (await req(
+            "POST", "/api/threads", {"to": "s1", "from": {"thread": stid}}, status=400))["error"]
+        assert "from must be an object" in (await req(
+            "POST", "/api/threads", {"to": "s1", "from": stid}, status=400))["error"]
+        # a refused quote writes no thread
+        titles = [t["title"] for t in (await req("GET", "/api/threads/index?session=s1"))["threads"]]
+        assert titles.count("Thread #1") == 0
+    run(tmp_path, scenario)
+
+
 def test_identity_rules(tmp_path):
     async def scenario(req, mgr):
         await req("POST", "/api/threads", {"title": "no target"}, status=400)
