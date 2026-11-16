@@ -81,7 +81,7 @@ const HARNESS = [
         return route.fulfill({
           contentType: "text/html",
           body: `<!doctype html><meta charset="utf-8"><div id="layout">`
-            + `<div id="canvas-view" class="hidden"></div>${headerFixture()}</div>`,
+            + `<div id="canvas-view"></div>${headerFixture()}</div>`,
         });
       }
       if (name.endsWith(".js") || name.endsWith(".css")) {
@@ -100,6 +100,8 @@ const HARNESS = [
     await page.addScriptTag({ path: path.join(root, "session-header.js") });
     await page.addScriptTag({ path: path.join(root, "term-view.js") });
     await page.addScriptTag({ path: path.join(root, "canvas-page.js") });
+    // toolbar.js last, as the page loads it: the tile mounts call Toolbar.of.
+    await page.addScriptTag({ path: path.join(root, "toolbar.js") });
     await page.addScriptTag({ path: path.join(root, "vendor/xterm.js") });
     await page.addScriptTag({ path: path.join(root, "vendor/addon-fit.js") });
     await page.addScriptTag({ content: HARNESS });
@@ -319,9 +321,31 @@ const HARNESS = [
       "pressing a held tile did not attach it with wake:true: "
         + JSON.stringify(pressed));
 
+    // The bar fits the tile's own column: the tile is 460px wide, so the
+    // controls must be glyphs and the overflow ⋯ up, with no horizontal
+    // overflow inside the tile (contract 4절 단계 B).
+    const fitState = await page.evaluate(() => {
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((n) => n.dataset.session === "s1");
+      const head = tile.querySelector(".canvas-tile-head");
+      const bar = head && head.querySelector(".term-header");
+      return {
+        width: bar ? bar.clientWidth : 0,
+        scroll: bar ? bar.scrollWidth : 0,
+        glyphs: bar ? bar.querySelectorAll("[data-toolbar-glyph]").length : 0,
+        menus: bar ? bar.querySelectorAll('[data-sh="term-more"]').length : 0,
+      };
+    });
+    assert(fitState.glyphs > 0,
+      "the tile's header kept every label in a 460px column: "
+        + JSON.stringify(fitState));
+    assert.equal(fitState.menus, 1, "the tile's header has no ⋯ of its own");
+    assert(fitState.scroll <= fitState.width + 2,
+      `the tile's header overflows it: ${fitState.scroll} > ${fitState.width}`);
+
     assert.deepEqual(errors, [], "page errors: " + errors.join(" | "));
     console.log(`tile terminal: ${state.tiles.length} tiles, `
-      + `${s1.dataSh} header controls each (0 ids), `
+      + `${s1.dataSh} header names each (0 ids), `
       + `${state.asks.length} attaches (visit:false), 1 focused, `
       + `${dimmed.length} dimmed; s2's kill acted on s2`);
   } finally {

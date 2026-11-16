@@ -563,6 +563,13 @@ globalThis.CanvasPage = (() => {
       }
       if (t.header) {
         t.host.prepend(t.headerHost);
+        // The bar fits its own column (contract 4절 단계 B): toolbar.js keeps
+        // one fitter per mount, and this is the call that makes one for this
+        // tile. Without it the copy keeps its full row and overflows a 260px
+        // column instead of turning its controls into glyphs and a ⋯.
+        if (globalThis.Toolbar && typeof Toolbar.of === "function") {
+          try { Toolbar.of(t.headerHost); } catch { /* a reduced harness */ }
+        }
         bindTileHeader(t);
       }
     }
@@ -1030,9 +1037,25 @@ globalThis.CanvasPage = (() => {
       t.maxed = false;
     }
     paintBox(t);
+    // ⤢ changes the column as much as a drag does, so the header refits and
+    // the grid re-measures here too.
+    refitTile(t);
     savePreset();
   }
 
+  /* Re-measure one tile after its box changed: the header gives up or takes
+     back space in the new column (4절 단계 B), and the grid asks the PTY for
+     the new cols/rows (contract 2.3, one frame per settle). */
+  function refitTile(t) {
+    if (!t) return;
+    if (t.header && globalThis.Toolbar && typeof Toolbar.of === "function") {
+      try {
+        const fit = Toolbar.of(t.headerHost);
+        if (fit && typeof fit.refit === "function") fit.refit();
+      } catch { /* a reduced harness */ }
+    }
+    if (t.term) t.term.refitSoon(60);
+  }
   function closeTile(name) {
     const t = tiles.get(name);
     if (!t) return;
@@ -1086,6 +1109,10 @@ globalThis.CanvasPage = (() => {
       t.node.classList.remove("moving", "sizing");
       globalThis.removeEventListener("pointermove", move);
       globalThis.removeEventListener("pointerup", up);
+      // The box changed, so two things have to be measured again: the header
+      // gives up or takes back space in the new column (4절 단계 B), and the
+      // grid asks the PTY for the new cols/rows (2.3, one frame per settle).
+      if (kind === "size") refitTile(t);
       savePreset();
     };
     globalThis.addEventListener("pointermove", move);
