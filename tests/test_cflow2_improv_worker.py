@@ -2559,7 +2559,7 @@ def test_landing_review_question_reads_for_a_person_too():
 # -- claunch-106mn: the peer-review question names the round's issue --------
 
 
-def _peer_review_ask(tmp_path, issue, items=None):
+def _peer_review_ask(tmp_path, issue, items=None, workspace_move=None):
     """The peer-review node as it is in the definition, after a stub
     branch-setup, with data.claim set to ``issue``; returns the rendered
     question.
@@ -2591,7 +2591,8 @@ def _peer_review_ask(tmp_path, issue, items=None):
         nodes["items-pass"] = {"prompt": "items-pass"}
         body = ["branch-setup", "items-pass", "peer-review", "after"]
     flow = {"cflow": 2, "name": "peer-review-ask",
-            "data": {"claim": {"issue": issue, "how": "claimed" if issue else "no-issue-wait"}},
+            "data": {"claim": {"issue": issue, "how": "claimed" if issue else "no-issue-wait"},
+                     "workspace_move": workspace_move},
             "nodes": nodes, "body": body}
     chart = frontend.compile_text(json.dumps(flow, ensure_ascii=False))
     kw = dict(cwd=str(tmp_path), scope="m")
@@ -2604,6 +2605,17 @@ def _peer_review_ask(tmp_path, issue, items=None):
     [ask] = st["asks"]
     assert ask["label"] == "peer-review"
     return ask["prompt"]
+
+
+def test_peer_review_question_carries_moved_worktree_and_original_board(tmp_path, monkeypatch):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    prompt = _peer_review_ask(tmp_path, "claunch-zzz", workspace_move={
+        "worktree": "/other/repo/worktree", "board_cwd": "/original/repo"})
+    assert "/other/repo/worktree" in prompt
+    assert "/original/repo" in prompt
+    assert "git -C <worktree>" in prompt
+    assert "--board-cwd" in prompt
+    assert "abstain" in prompt
 
 
 def test_peer_review_question_names_the_round_issue_and_branch(tmp_path, monkeypatch):

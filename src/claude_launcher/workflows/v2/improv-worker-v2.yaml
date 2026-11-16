@@ -681,10 +681,12 @@ rules:
       --board-cwd <board_cwd>`로 하고, 회차 이슈가 있으면
       `--issue <회차 이슈 id>`, 없으면 `--no-issue`를 함께 지정한다.
       각 명령에 해당 경로를 명시하고 결과에서 저장소와 브랜치를 확인한다.
+      자식 작업 세션은 이 위치를 자동으로 상속하지 않는다. 자식에게 작업을
+      맡기기 전에 실제 작업 경로와 원래 보드를 전달하고 확인해야 한다.
     why: 사용자가 다른 저장소의 새 워크트리를 선택해도 런과 이슈 보드의 위치는 유지한다.
     deliver: [workspace-check, workspace-ok, workspace-override, branch-setup, remote-setup, implement, work, design, investigation,
               architect, investigate, design-record, answer-record, test-decision, targeted-test,
-              review, commit, stack-cut, stack-merge, merge-ready, rebase, integration-request, landed, wrapup]
+              review, commit, stack-cut, stack-merge, merge-ready, rebase, reviewer-ensure, integration-request, landed, wrapup]
   no-master-merge:
     text: |
       ── 금지: 워커는 master를 직접 머지하지 않는다 ──
@@ -4232,6 +4234,12 @@ nodes:
           브랜치: ${result['branch-setup'].value.branch}
           이 브랜치에 함께 실린 이슈: ${result['items-pass'].value}
           보고 쓰레드: ${data.review_thread.thread_id}
+          작업 위치와 원래 보드: ${data.workspace_move}
+        위 값의 `worktree`가 있으면 리뷰어의 현재 디렉터리와 관계없이
+        그 경로에서 `git -C <worktree>`로 브랜치와 tip을 확인하고 diff를
+        읽는다. 이슈 조회와 판정 기록에는 `claunch beads --board-cwd
+        <board_cwd>`를 사용한다. 경로에 접근할 수 없거나 브랜치·tip이
+        일치하지 않으면 심사 범위를 추측하지 말고 abstain한다.
         주 이슈는 이 회차가 처음 잡은 일감이고, 아래 「함께 실린 이슈」는
         같은 회차가 같은 브랜치에 배치로 더 실은 일감이다(claunch-7r1qr).
         이 값은 `items-pass` 노드의 것이다 — 그 노드는 회차마다 완료되므로

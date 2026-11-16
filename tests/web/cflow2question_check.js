@@ -160,6 +160,12 @@ check("reframe with no reason is held", !!fns.cf2AnswerHeld("reframe", true, "  
 check("reframe with a reason goes", fns.cf2AnswerHeld("reframe", true, "misses X"), "");
 check("another option needs no reason", fns.cf2AnswerHeld("narrow", true, ""), "");
 check("a plain ask is never held", fns.cf2AnswerHeld("decline", false, ""), "");
+check("workspace relocation needs a repository path",
+      !!fns.cf2AnswerHeld("new-worktree", false, " ", "round/workspace/workspace-gate"), true);
+check("workspace relocation accepts the repository path",
+      fns.cf2AnswerHeld("new-worktree", false, "/repo/other", "workspace-gate"), "");
+check("another gate keeps its own answer behavior",
+      fns.cf2AnswerHeld("new-worktree", false, "", "other-gate"), "");
 
 /* the run page's cards call these helpers, not a copy of them */
 const askCard = src.slice(src.indexOf("for (const a of run.asks || [])"),
