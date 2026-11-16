@@ -380,6 +380,70 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
                  "style.css caps the composer at the same 220px BOX_MAX_H does");
   }
 
+  // fit on a box drawn the way the browser draws it (claunch-762gl): border-box
+  // with a 1px border, three rows high before fit() touches it, and a
+  // scrollHeight that leaves the border out and never reports less than the
+  // box's own inner height. Fallback glyphs add a pixel or two to the content.
+  {
+    const LINE = 18.85, PAD = 10, BORDER = 2, ROWS = 3;
+    const fresh = Math.round(PAD + ROWS * LINE + BORDER);      // what the stylesheet draws: 69
+    let height = "";
+    let contentH = PAD + LINE;
+    let reads = 0;
+    const writes = [];
+    const outer = () => (height && height !== "auto" ? parseFloat(height) : fresh);
+    const fbox = {
+      value: "",
+      get offsetHeight() { return Math.round(outer()); },
+      get clientHeight() { return Math.round(outer()) - BORDER; },
+      get scrollHeight() { reads++; return Math.max(Math.round(contentH), Math.round(outer()) - BORDER); },
+      style: {},
+    };
+    Object.defineProperty(fbox.style, "height", {
+      get() { return height; },
+      set(v) { height = v; writes.push(v); },
+    });
+    let styleReads = 0;
+    ctx.getComputedStyle = () => {
+      styleReads++;
+      return {lineHeight: `${LINE}px`, paddingTop: "5px", paddingBottom: "5px"};
+    };
+    const type = (text, lines, jitter = 0) => {
+      fbox.value = text;
+      contentH = PAD + lines * LINE + jitter;
+      P.fit(fbox);
+    };
+
+    // Typing one line, character by character, with glyph heights wobbling:
+    // the box keeps the height it was drawn with -- no 2px loss per keystroke.
+    const jitters = [0, 1.5, 0.4, 2.2, 0, 1.1, 2.6, 0.3];
+    jitters.forEach((j, i) => type("가".repeat(i + 1), 1, j));
+    assert.equal(outer(), fresh, "a one-line text keeps the three-row height it was drawn with");
+    assert.ok(writes.every((v) => parseFloat(v) === fresh || v === "auto"),
+              `the box never goes below its drawn height: ${writes.join(",")}`);
+    assert.equal(styleReads, 1, "the box's metrics are read once, on its first fit");
+    assert.equal(reads, jitters.length, "still one scrollHeight read per keystroke");
+
+    // Past the floor the height follows whole lines; a glyph's pixel or two
+    // does not move it.
+    type("x\nx\nx\nx", 4, 0);
+    assert.equal(outer(), Math.ceil(PAD + 4 * LINE + BORDER), "four lines take four lines' height plus the border");
+    writes.length = 0;
+    [1, 2.5, 0.2, 3, 1.7].forEach((j, k) => type("x\nx\nx\nx" + "y".repeat(k + 1), 4, j));
+    assert.equal(writes.length, 0, `glyph heights inside a line write no height: ${writes.join(",")}`);
+    type("x\nx\nx\nx\nx", 5, 1.3);
+    assert.equal(outer(), Math.ceil(PAD + 5 * LINE + BORDER), "a fifth line grows the box by one line");
+
+    // Deleting back to one line returns the box to its drawn height, not below.
+    type("x", 1, 0.8);
+    assert.equal(outer(), fresh, "deleting stops at the drawn height");
+
+    // The stylesheet gives the new-thread box a fixed line height to round to.
+    assert.match(css, /\.th-text \{ resize: vertical; line-height: 1\.45; \}/,
+                 "style.css fixes the line height fit() rounds to");
+    delete ctx.getComputedStyle;
+  }
+
   // send: Enter in the composer posts to the thread
   const box1 = host.querySelector(".th-compose .th-text");
   box1.value = "and yaml?";
