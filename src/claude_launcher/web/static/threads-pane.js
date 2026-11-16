@@ -2382,7 +2382,7 @@ globalThis.ThreadsPane = (() => {
     // Reduced harnesses whose stub DOM cannot move a node rebuild as before.
     const kept = main.querySelector(".th-messages");
     const n = convo.messages.length;
-    const sig = entrySig(convo.messages);
+    const sig = JSON.stringify([entrySig(convo.messages), askInflightSig(convo)]);
     const keep = !!kept && kept._thread === t.id && kept._drawn <= n
       && (!kept._drawn || convo.messages[kept._drawn - 1].seq === kept._lastSeq)
       && kept._entrySig === sig
@@ -2505,6 +2505,11 @@ globalThis.ThreadsPane = (() => {
     if (last) markRead(t.id, last.seq);
   }
 
+  function askInflightSig(thread) {
+    return thread.messages.filter((m) => m.kind === "ask")
+      .map((m) => inflight.has(`ask:${thread.id}:${m.seq}`));
+  }
+
   function render() {
     if (!host) return;
     let root = host.querySelector(".th-pane");
@@ -2562,6 +2567,7 @@ globalThis.ThreadsPane = (() => {
     const mainSig = JSON.stringify(convo ? [convo.id, t.title, t.status, t.links || [], t.guests || [],
                                             inviting === convo.id, inflight.has(INVITE), convo.messages.length,
                                             entrySig(convo.messages),
+                                            askInflightSig(convo),
                                             inflight.has(convo.id), pending.get(convo.id) || null,
                                             (attached.get(convo.id) || []).length,
                                             editing, inflight.has(RENAME),
