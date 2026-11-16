@@ -147,7 +147,7 @@ option:disabled { color: #6b7280; }
    keep their dark values; the light-only rules below reach them with
    var(), which the rewrite leaves alone (no colour token in a var()
    reference). */
-#terminal, .xterm {
+#terminal, .canvas-tile-term, .xterm {
   --term-page: #14161a;   /* the dark page background (body) */
   --term-border: #30363d; /* hairline borders */
   /* The throughput overlay's text and marks, as the dark theme draws them
@@ -171,7 +171,8 @@ option:disabled { color: #6b7280; }
   --term-swap: #39c5cf;
   --term-swap-edge: #0d1117;
 }
-html[data-theme="light"] #terminal { background: var(--term-page); }
+html[data-theme="light"] #terminal,
+html[data-theme="light"] .canvas-tile-term { background: var(--term-page); }
 html[data-theme="light"] .xterm {
   background: var(--term-page);
   /* the card's edge against the light page (outline: no layout change) */
@@ -3835,7 +3836,7 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
    whenever that tipped the remainder past one cell, claimed a row or column
    that overflow clipped -- the session's last line cut off at some window
    and text sizes only (claunch-pgz2j, tests/web/termfit_browser.cjs). */
-#terminal {
+#terminal, .canvas-tile-term {
   flex: 1; padding: 6px; min-height: 0; overflow: hidden; position: relative;
   box-sizing: content-box;
   /* Keep xterm layers and terminal overlays below page-wide dialogs. */
@@ -3978,7 +3979,7 @@ html[data-theme="light"] .term-offline-note { color: #c9d1d9; }
 }
 .term-notice-warn { background: #ca8a04; color: #1c1917; }
 .term-notice-error { background: #b91c1c; }
-#terminal .xterm { height: 100%; }
+#terminal .xterm, .canvas-tile-term .xterm { height: 100%; }
 /* app.js installTerminalCommandCopy: a ! command under the pointer reads as a
    link. The layer never takes the pointer, so xterm keeps text selection. */
 .xterm.term-command-hot, .xterm.term-command-hot * { cursor: pointer !important; }
@@ -4270,7 +4271,7 @@ html[data-theme="light"] .term-offline-note { color: #c9d1d9; }
 }
 /* xterm's viewport is the session's scrollback. Keep a flick that runs off
    its end there rather than chaining out to the document. */
-#terminal .xterm-viewport {
+#terminal .xterm-viewport, .canvas-tile-term .xterm-viewport {
   overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
 }
 
@@ -4732,7 +4733,7 @@ body.split-float #term-wf {
    in the session window: the box the fit measures is the box on screen. */
 .float-win-body > .canvas-tile-term { flex: 1 1 0; min-height: 0; overflow: hidden; }
 .canvas-tile-term[hidden] { display: none; }
-/* The session header, mounted per tile (contract 4절 단계 A/B), above the
+/* The session header, mounted per tile (contract 4절 단계 A/B), under the
    window's head. The copy carries `data-sh` names instead of ids, so
    `#term-header`'s own rules do not reach it — the generated mirror block
    below does. */
@@ -4742,10 +4743,6 @@ body.split-float #term-wf {
   background: #11151b; border-bottom: 1px solid #2a2e36;
 }
 .canvas-tile:not(.focused) .canvas-tile-head .term-header { opacity: .62; }
-/* The controls a tile's bar does not carry (canvas-page.js trimTileHeader):
-   a class of their own, because the header's painter toggles `hidden` on
-   some of them by the session's state. */
-.canvas-tile-head .tile-off { display: none !important; }
 /* The session's state word on the window's title (canvas-page.js paintState). */
 .canvas-tile .split-frame-title[data-state="running"] { color: #3fb950; }
 .canvas-tile .split-frame-title[data-state="hold"] { color: #d29922; }
@@ -8157,7 +8154,7 @@ body.embed #main { width: 100%; }
      format row, whatever the desktop's line-header button last said. */
   #log-view.in-session .page-head { display: flex; }
   #log-view.in-session.blockbar-off .log-format-tabs:not([hidden]) { display: flex; }
-  #terminal { padding: 2px; }
+  #terminal, .canvas-tile-term { padding: 2px; }
 
   /* ---- rail mode ----
      The rail and a page cannot share a phone, so exactly one is up. Which
