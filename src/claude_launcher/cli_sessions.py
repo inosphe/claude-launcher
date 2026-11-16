@@ -25,6 +25,7 @@ import json
 import os
 import subprocess
 import sys
+import sysconfig
 import time
 import webbrowser
 from datetime import datetime, timezone
@@ -56,8 +57,8 @@ from .daemon_client import DaemonClientError
 #: hints as much as operators do, and a bare "run 'claunch daemon restart'"
 #: reads as an instruction to a session that has no authority to follow it:
 #: a restart takes every managed session down, so only the operator restarts
-#: (from a session the CLI turns the command into a web-UI approval request
-#: -- see _gated_restart). The hint says so in the same breath.
+#: (the CLI refuses the command in a managed session). The hint says so
+#: in the same breath.
 RESTART_HINT = (
     "'claunch daemon restart' -- an operator's command; an agent session "
     "asks the operator instead"
@@ -2169,6 +2170,9 @@ def _restart_refusal(args: argparse.Namespace) -> Optional[str]:
     """
     with_host = bool(getattr(args, "with_pty_host", False))
     keep_stale = bool(getattr(args, "keep_stale_host", False))
+    if os.environ.get("CLAUNCH_SESSION"):
+        return ("error: daemon restart cannot run inside a managed session; "
+                "nothing was stopped. Run it from an external terminal.")
     if getattr(args, "all", False) and getattr(args, "force", False):
         return (
             "--all and --force cannot be combined: --all restarts every "
@@ -2245,6 +2249,7 @@ def _hand_off_restart(*, force: bool = False, with_pty_host: bool = False,
     env = dict(os.environ)
     env.pop(CLI_TAB_ENV, None)     # so the child takes the ordinary path
     env[RESTART_DETACHED_ENV] = "1"
+    env["CLAUNCH_RESTART_MODE_CONFIRMED"] = "1"
     # The child outlives the pty, so its stdout/stderr go to the daemon log
     # rather than a terminal that is being torn down with the daemon.
     try:
@@ -2277,6 +2282,45 @@ def _hand_off_restart(*, force: bool = False, with_pty_host: bool = False,
         f"{daemon_paths.log_file()}; check it with 'claunch daemon status'."
     )
     return 0
+
+
+def _confirm_restart_mode() -> bool:
+    """Confirm a change of interpreter build before stopping a daemon."""
+    info = daemon_client.status()
+    gil = info.get("gil") if isinstance(info, dict) else None
+    current = gil.get("build") if isinstance(gil, dict) else None
+    target = "free-threaded" if sysconfig.get_config_var("Py_GIL_DISABLED") else "gil"
+    if current not in ("gil", "free-threaded") or current == target:
+        return True
+    print(f"warning: daemon uses {current}; restart will use {target}.", file=sys.stderr)
+    try:
+        return input("Proceed with restart? [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, OSError):
+        return False
+
+
+def _confirm_all_restart_modes() -> bool:
+    saved = {var: os.environ.get(var) for var in
+             (daemon_paths.INSTANCE_ENV, *instance_manifest.ENV_VARS)}
+    try:
+        for name in daemon_paths.known_instances():
+            if name:
+                os.environ[daemon_paths.INSTANCE_ENV] = name
+            else:
+                os.environ.pop(daemon_paths.INSTANCE_ENV, None)
+            try:
+                instance_manifest.apply()
+            except instance_manifest.InstanceManifestError:
+                continue
+            if not _confirm_restart_mode():
+                return False
+        return True
+    finally:
+        for var, value in saved.items():
+            if value is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = value
 
 
 def _cmd_daemon(args: argparse.Namespace) -> int:
@@ -2313,6 +2357,12 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             return RESTART_REFUSED
         with_host = bool(getattr(args, "with_pty_host", False))
         keep_stale = bool(getattr(args, "keep_stale_host", False))
+        confirmed = os.environ.pop("CLAUNCH_RESTART_MODE_CONFIRMED", "") == "1"
+        if not confirmed:
+            check = _confirm_all_restart_modes if getattr(args, "all", False) else _confirm_restart_mode
+            if not check():
+                print("restart cancelled; nothing was stopped", file=sys.stderr)
+                return RESTART_REFUSED
         # The CLI tab's shell is killed by the shutdown this command asks
         # for, so whatever half runs after the stop has to run somewhere that
         # shutdown cannot reach (claunch-k9fpi). --all takes the whole loop
@@ -2363,16 +2413,6 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         # the files and both ways forward, before a gate request is filed.
         if _stale_keep_refused(with_host, keep_stale, report):
             return 2
-        # An agent session's restart goes through the web UI's approval gate
-        # instead of this immediate path: the person every restart cuts off
-        # gets to approve or reject first (five minutes unanswered counts as
-        # approved). The distinction is the environment this CLI runs in —
-        # the same one record_request uses to decide who a restart is owed
-        # to below — and the daemon cannot see it, so only the CLI can draw
-        # it (see restart_gate's module docstring).
-        if os.environ.get("CLAUNCH_SESSION"):
-            return _gated_restart(getattr(args, "reason", None) or "",
-                                  with_pty_host=with_host, keep_stale=keep_stale)
         # The checks above are the ones whose output the operator has to see,
         # so they ran in the shell the operator is looking at. Everything
         # below this line is a stop followed by a start, and this shell does
@@ -2788,15 +2828,6 @@ def _force_replace(reason: str = "", *, with_pty_host: bool = False,
             "restarting it the ordinary way",
             file=sys.stderr,
         )
-        # "The ordinary way" includes the gate for a session's shell: --force
-        # only exists to reach a daemon that cannot be asked, and this one
-        # can. The wedged branch below has no daemon to host a gate and stays
-        # immediate.
-        if _stale_keep_refused(with_pty_host, keep_stale, report):
-            return 2
-        if os.environ.get("CLAUNCH_SESSION"):
-            return _gated_restart(reason, with_pty_host=with_pty_host,
-                                  keep_stale=keep_stale)
         restart_notice.record_request_from_env(via="cli-force")
         client = daemon_client.restart(with_pty_host=with_pty_host, keep_stale=keep_stale)
         print(f"daemon restarted at {client.base_url}{_host_suffix(with_pty_host)}")

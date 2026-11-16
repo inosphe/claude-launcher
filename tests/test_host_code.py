@@ -335,6 +335,9 @@ class _Daemon:
         self.check = check
         self.restarts = []
 
+    def status(self):
+        return None
+
     def diagnose(self, **kw):
         return {"state": self.SERVING}
 
