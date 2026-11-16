@@ -1370,6 +1370,34 @@ def _is_plan_wait(node: Any) -> bool:
     return at + 1 < len(words) and words[at + 1] == PLAN_WAIT_GATE
 
 
+#: Which of the two plan gates a plan wait is (claunch-kjh99). The probe's
+#: ``--scope`` says what it counts: ``start`` is the work-start gate (the
+#: unchosen decisions), anything else -- ``settle``, the probe's default --
+#: is the closure gate before settlement (closure items included). The rail
+#: used to label both ``plan``, so the strip read ``plan — plan-wait`` while
+#: the run stood on ``settle/closure-wait-timed``.
+PLAN_GATE_START = "start"
+PLAN_GATE_CLOSURE = "closure"
+
+#: The label each gate's answer carries. The start gate keeps ``plan``.
+PLAN_GATE_LABELS = {PLAN_GATE_START: "plan", PLAN_GATE_CLOSURE: "closure"}
+
+
+def _plan_wait_gate(node: Any) -> str:
+    """``start`` or ``closure`` for a wait :func:`_is_plan_wait` accepted.
+
+    Read from the probe for the reason ``_is_plan_wait`` reads it: a node id
+    belongs to one workflow, the command says what the wait counts."""
+    words = _probe_words(node.get("probe") if hasattr(node, "get") else None)
+    for i, word in enumerate(words):
+        if word == "--scope" and i + 1 < len(words):
+            return PLAN_GATE_START if words[i + 1] == "start" else PLAN_GATE_CLOSURE
+        if word.startswith("--scope="):
+            return (PLAN_GATE_START if word.split("=", 1)[1] == "start"
+                    else PLAN_GATE_CLOSURE)
+    return PLAN_GATE_CLOSURE
+
+
 def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
     """What the terminal strip (#term-cflow) needs to answer each thing
     ``owed`` names, in the shape the run page posts: the instance to name,
@@ -1423,12 +1451,20 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
             continue
         # No press: a plan decision is taken in the plan pane (app.js opens
         # it from the card), and the run page has no route for it.
+        # ``gate`` tells the two plan gates apart on the strip and the card;
+        # ``kind`` stays ``plan-wait`` because that is what every reader of
+        # this row keys its behaviour on (claunch-kjh99). ``closes_at`` is the
+        # wait's own deadline, present only when it has ``seconds``: the card
+        # counts down to it (claunch-kjh99.1).
+        gate = _plan_wait_gate(w)
         out.append({
-            "kind": "plan-wait", "instance": w.get("instance"), "label": "plan",
+            "kind": "plan-wait", "instance": w.get("instance"),
+            "label": PLAN_GATE_LABELS[gate], "gate": gate,
             "prompt": _rail_prompt(
                 w.get("describe")
                 or "the plan still holds a decision for you -- decide it in the "
                    "plan panel and the round goes on"),
+            **(_rail_closes(w.get("due")) if w.get("seconds") else {}),
         })
     for c in payload.get("choices") or []:
         if ir.CHOOSER_USER not in set(c.get("choosers") or [c.get("chooser")]):

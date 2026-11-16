@@ -134,10 +134,34 @@ body:
     - a
     - id: plan-wait-before-gate
       wait:
-        probe: [claunch, gate, plan-waiting]
+        probe: [claunch, gate, plan-waiting, --scope, start]
         poll: 30
         describe: plan 미결정이 해소되기를 기다린다
       on:
+        undecidable: []
+"""
+
+
+#: The same gate before settlement (claunch-kjh99): no ``--scope`` on the
+#: probe (its default counts closure items too) and a ``seconds`` deadline,
+#: as improv-worker-v2's ``settle/closure-wait-timed`` declares it.
+CLOSUREWAIT = """\
+cflow: 2
+name: closurewait
+description: a settlement that waits a bounded time on the plan's closure
+nodes:
+  a: {title: Step A, prompt: do a}
+body:
+  seq:
+    - a
+    - id: closure-wait-timed
+      wait:
+        probe: [claunch, gate, plan-waiting, --notify]
+        poll: 30
+        seconds: 60
+        describe: 계획 패널의 미결이 해소되기를 60초 기다린다
+      on:
+        timeout: []
         undecidable: []
 """
 
@@ -183,6 +207,7 @@ def proj(home, tmp_path, monkeypatch):
     (v2 / "askbrief.yaml").write_text(ASKBRIEF, encoding="utf-8")
     (v2 / "askmd.yaml").write_text(ASKMD, encoding="utf-8")
     (v2 / "planwait.yaml").write_text(PLANWAIT, encoding="utf-8")
+    (v2 / "closurewait.yaml").write_text(CLOSUREWAIT, encoding="utf-8")
     (v2 / "raceopt.yaml").write_text(RACEOPT, encoding="utf-8")
     monkeypatch.setattr(layers, "package_dir", lambda: tmp_path / "no-package-v2")
     monkeypatch.setattr(cflow2_web, "_RAIL", {})
@@ -326,6 +351,10 @@ def test_rail_entry_flags_a_run_stopped_on_the_plan_gate(proj):
     [answer] = r["answers"]
     assert answer["kind"] == "plan-wait"
     assert answer["instance"] and answer["label"] == "plan"
+    # The work-start gate (``--scope start``) keeps the words it had, and a
+    # wait with no ``seconds`` has no clock to show (claunch-kjh99).
+    assert answer["gate"] == "start"
+    assert "closes_at" not in answer
     assert answer["prompt"] == "plan 미결정이 해소되기를 기다린다"
 
     # The gate passes: the same wait node is no longer a plan wait, so it is
@@ -333,6 +362,38 @@ def test_rail_entry_flags_a_run_stopped_on_the_plan_gate(proj):
     assert cflow2_web._is_plan_wait({"probe": ["claunch", "gate", "landed-check"]}) is False
     assert cflow2_web._is_plan_wait(
         {"probe": "claunch gate plan-waiting --json"}) is True
+
+
+def test_rail_entry_tells_the_closure_gate_from_the_start_gate(proj):
+    """The plan gate before settlement is not labelled as the work-start
+    gate (claunch-kjh99), and carries its deadline (claunch-kjh99.1).
+
+    Both waits poll ``claunch gate plan-waiting`` and both used to ride the
+    rail as ``label: plan``, so the strip read ``plan — plan-wait`` while the
+    timer line read ``settle/closure-wait-timed``. The probe's ``--scope``
+    tells them apart; ``kind`` stays ``plan-wait`` because the card's
+    behaviour (open the plan pane, no press) is the same for both."""
+    cwd = str(proj)
+    runtime.start(layers.load("closurewait", cwd), cwd=cwd, scope="s1", caps={})
+    task = runtime.status(cwd=cwd, scope="s1")["tasks"][0]["instance"]
+    runtime.report(task, cwd=cwd, scope="s1")
+
+    [wait] = runtime.status(cwd=cwd, scope="s1", tick=False)["waits"]
+    r = _rail(cwd, "s1")["s1"]
+    assert r["gated"] is True
+    assert "plan: closure-wait-timed" in r["owed"]
+    [answer] = r["answers"]
+    assert answer["kind"] == "plan-wait"
+    assert answer["label"] == "closure" and answer["gate"] == "closure"
+    # The wait's own deadline, as epoch seconds: what the card counts down to.
+    assert answer["closes_at"] == pytest.approx(float(wait["due"]))
+    assert answer["closes_at"] > 0
+
+    gate = cflow2_web._plan_wait_gate
+    assert gate({"probe": ["claunch", "gate", "plan-waiting", "--notify"]}) == "closure"
+    assert gate({"probe": "claunch gate plan-waiting --scope settle"}) == "closure"
+    assert gate({"probe": "claunch gate plan-waiting --scope start --notify"}) == "start"
+    assert gate({"probe": ["claunch", "gate", "plan-waiting", "--scope=start"]}) == "start"
 
 
 def test_rail_entry_carries_the_run_clocks(proj, monkeypatch):
