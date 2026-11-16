@@ -132,7 +132,10 @@ plan 패널의 답이 곧 게이트의 답이 되게 하는 안이다. 두 가�
 게이트는 `claunch gate plan-waiting`으로 어떤 저장소에서도 실행되며
 (`src/claude_launcher/cli_gate.py`의 `GATES`), 판정 불가가 세 번 쌓이면
 `plan-wait-unclear`가 계속 기다릴지 진행할지 사람에게 묻는다(규칙 1의
-「모르는 값은 멈춤」).
+「모르는 값은 멈춤」). 그 질문은 `urgent: true`이고, 세 대기(`plan-wait`,
+`closure-wait`, `closure-pause-wait`)가 `bind: plan_gate`로 묶은 마지막 판정의
+종료 코드와 출력 원문을 본문에 싣는다(claunch-t9m6j.1) — 답하는 사람이 판정
+불가의 사유를 질문에서 읽는다.
 
 ## 7. 작업 시작 대기와 closure의 분리 (`claunch-jw1v2`)
 

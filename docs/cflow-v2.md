@@ -118,10 +118,16 @@ v1(`src/claude_launcher/cflow/`)과 병행한다.
 - 표시용 회차 `round_now` (claunch-oxmso, claunch-oxmso.1): `recur`하지 않고 같은
   런 안의 루프로 회차를 도는 정의(`improv-worker-v2`·`perf-monitor-v2`의 `rounds`)는
   `round`가 1에 머물므로, `flow_status`·`rail_entry`·`run_detail`이 표시용 값
-  `round_now`를 따로 싣는다. `recur` 정의에서는 `round`와 같다. 그 밖에는 정의가
-  `loop`의 `rounds: true`로 선언한 루프의 살아 있는 인스턴스 가운데 가장 바깥 것의
-  `frame.iter - frame.base`(지금 반복 번호)이고, 그런 인스턴스가 없으면 실리지
-  않는다 — 화면은 그때 `round`로 떨어진다. 어떤 루프가 회차인지는 정의가 밝히고,
+  `round_now`를 따로 싣는다. `recur` 정의에서는 `round`와 같다. 그 밖에는 런이
+  보유한 회차 수 `state.round_seq`이다(claunch-t9m6j.1): `rounds: true`로 선언한
+  루프가 반복을 시작할 때마다, 그리고 그 루프의 새 인스턴스가 강제 이동으로 열릴
+  때마다 1 증가하며 줄지 않는다. 그래서 루프를 벗어난 강제 이동 뒤의 재진입,
+  `flow_extend`의 횟수 초기화, 루프가 끝난 뒤의 마감 단계(`settle`)에서도 번호가
+  1로 돌아가지 않는다 — plan 저장소가 (run, round)로 봉인한 회차를 다시 가리키지
+  않는다. `round_seq`가 없는 기존 런은 종전대로 살아 있는 `rounds` 루프 인스턴스
+  가운데 가장 바깥 것의 `frame.iter - frame.base`를 읽고, 다음 반복에서 그 값을
+  이어받는다. 회차를 한 번도 시작하지 않은 런과 끝난 런(`done`·`aborted`)에는
+  실리지 않는다 — 화면은 그때 `round`로 떨어진다. 어떤 루프가 회차인지는 정의가 밝히고,
   엔진은 「가장 바깥 루프」처럼 모양으로 추측하지 않는다: `operator-v2`의 `service`
   같은 감시 루프(`claunch operators watch` 폴링)는 회차가 아니므로 선언하지 않으며,
   그 런의 표시는 `round`(1)에 머문다. `round`의 의미는 바뀌지 않는다 — 런 이력과
@@ -1459,7 +1465,7 @@ nodes:
 | `checks` | 드라이버 세션에 상태 점검 재보고 요청을 전달 | 켜진 상태 점검 없음, 전달 실패, 드라이버 세션 없음 |
 | `push` | 다른 세션 런의 컬렉션에 레코드 추가(주체 `child`). 대상은 `parent:<이름>` 또는 `leader:<이름>` | 부모 세션 없음, 그 컬렉션을 가진 부모 런(`leader:`면 조상의 메인 런)이 없음 또는 둘 이상(`landing`은 아래 「착지 요청의 대상」), 접근 거절, `each`가 빈 목록, 형식 오류 |
 | `enqueue-landing` | 아래 `push`의 축약형: `to: parent:landing`, `each: $facts.in_review`, `item: {issue: $each, tip: $facts.head, branch: $facts.branch, requested_by: $facts.session}` | `push`와 같음. in_review 이슈 없음 |
-| `plan-round` | 드라이버 세션의 plan을 봉인하고 이 런·회차의 plan을 연다(`plan/store.new_round(run, round)`, claunch-r3j1o.1). 회차 번호는 기록 시점의 `current_round`(없으면 `state.round`)이고 기록의 `round`에 실린다. 같은 (run, round)는 아무것도 바꾸지 않으므로 두 번 실행되어도 된다 | 드라이버 세션 없음, 기록에 회차 없음, plan 저장소 오류 |
+| `plan-round` | 드라이버 세션의 plan을 봉인하고 이 런·회차의 plan을 연다(`plan/store.new_round(run, round)`, claunch-r3j1o.1). 회차 번호는 기록 시점의 `current_round`(런의 `round_seq`, 없으면 `state.round`)이고 기록의 `round`에 실린다. 같은 (run, round)는 아무것도 바꾸지 않으므로 두 번 실행되어도 된다 | 드라이버 세션 없음, 기록에 회차 없음, plan 저장소 오류 |
 
 - 실행 시점: 엔진은 노드 인스턴스에 들어가거나 떠나는 변경 안에서 요청을
   `state.triggers`에 기록하고(`trigger_queued`) 바로 다음으로 진행한다. 반복으로 같은
