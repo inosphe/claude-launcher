@@ -436,7 +436,26 @@ id는 무시한다(거절하지 않는다). 판정은 `talk_links.subject_in`이
   넣을 때는 `app["threads_post_user"]`(`daemon/threads_api.py`의 `owner_message`)를 쓴다 — 저장소 행,
   소유 세션과 게스트 타이핑, QA 링크가 이 한 경로에 있다.
 - 회차의 판단 근거를 모을 때 쓰레드의 꼬리만 필요하면 `ThreadStore.tail(tid, limit)`을 쓴다. `read`는
-  처음부터 페이지를 넘기고, `tail`은 마지막 메시지만 준다(읽음 위치는 움직이지 않는다).
+  `after`로 앞에서부터, `before`로 뒤에서부터 페이지를 넘기고, `tail`은 마지막 메시지만 준다(읽음 위치는 움직이지 않는다).
+
+## 긴 대화의 페이징 (claunch-jfb6u)
+
+대시보드의 두 화면(세션 쓰레드 패널 `threads-pane.js`, 전체 쓰레드 페이지 `threads-history.js`)은 대화를 처음부터
+전부 받지 않는다. `GET /api/threads/{id}`가 받는 인자와 응답 키는 이렇다.
+
+| 인자·키 | 뜻 |
+|---|---|
+| `limit` | 한 번에 받을 메시지 수. 상한은 `threads/store.py`의 `PAGE`(500) |
+| `after=<seq 또는 m-id>` | 그 커서 **뒤**에서부터 오래된 순으로 |
+| `before=<seq 또는 m-id>` | 그 커서 **앞**의 `limit`건, 오래된 순. `before=0`이면 쓰레드의 끝에서부터 |
+| `more` | 뒤에 더 있다(`after` 방향의 페이지) |
+| `has_older` | 응답의 첫 메시지 앞에 메시지가 더 있다 |
+| `before` | 이 응답이 뒤에서부터 읽은 페이지인가 |
+
+`after`와 `before`는 함께 쓰지 않는다 — 읽는 방향을 하나 고른다. 패널은 `before=0&limit=30`으로 열고, 대화를
+위로 스크롤하거나 「이전 메시지 더 보기」를 누르면 `before=<첫 seq>`로 이전 페이지를 붙인다. 정렬은 바뀌지 않는다
+(최신이 최하단). 읽어 둔 대화는 `localStorage`(`<storageKey>:convo`)에 쓰레드 24개·2 MiB 상한으로 남겨, 다시
+열 때 서버 응답 전에 그린다. 쓰레드 목록도 두 화면 모두 20행씩 그리고 스크롤에 따라 늘린다.
 - 여러 세션의 쓰레드에 한 번의 입력으로 말하는 기능은 `docs/mega-thread.md`다.
 
 ## 쓰레드 페이지의 자동 새로고침 (claunch-8vofx)
