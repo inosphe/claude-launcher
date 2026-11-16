@@ -774,6 +774,9 @@ DAEMON_DEFAULTS = {
     # Read once at daemon start.
     "thread_pool_interactive": 0,
     "thread_pool_background": 0,
+    # GIL switch interval (s) of a daemon that runs with the GIL on; 0 keeps
+    # Python's 0.005 (daemon/pools.py GIL_SWITCH_INTERVAL, claunch-6oxg6).
+    "gil_switch_interval": 0.001,
     # (delegate_profile / delegate_model lived here until claunch-cvife.1:
     # the delegated child's profile is now the improv-worker-v2/delegate
     # routing slot, top-level routing_slots: -- daemon/routing_slots.py moves

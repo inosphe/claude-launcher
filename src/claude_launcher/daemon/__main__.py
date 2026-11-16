@@ -233,6 +233,7 @@ async def _serve(
     _quiet_reset_errors(asyncio.get_running_loop())
     pool_sizes = pools.install(asyncio.get_running_loop(), cfg)
     log.info("thread pools: %s", pool_sizes)
+    log.info("GIL switch interval: %s", pools.tune_gil(cfg))
     if sysconfig.get_config_var("Py_GIL_DISABLED"):
         # A free-threaded build turns the GIL back on when it imports an
         # extension that does not declare itself safe without it (zvec's
