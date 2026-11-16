@@ -2645,8 +2645,8 @@ def test_a_whitespace_task_still_carries_the_no_issue_answer(home, tmp_path, rep
     A task of spaces is not an instruction (``Plan.wanted`` says so), but the
     request still *said* "no issue -- wait for my instructions", and that
     answer has to reach the session. Reading ``wanted`` alone would leave this
-    opening blank, which is a different problem (claunch-1g84z.2) and not one
-    this distinction is allowed to settle by accident.
+    opening blank -- the same zero-byte opening a bare `beads: false` session
+    had (claunch-1g84z.2, pinned by the test below).
     """
     from claude_launcher.daemon import onboard
 
@@ -2676,6 +2676,56 @@ def test_a_whitespace_task_still_carries_the_no_issue_answer(home, tmp_path, rep
             assert "no issue:" in seen["c"]
             assert "wait for instructions" in seen["c"]
             assert "Do NOT search the board" in seen["c"]
+            await mgr.shutdown_all()
+        finally:
+            onboard.arrange = real
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_bare_no_issue_session_still_gets_the_wait_note(home, tmp_path, repo):
+    """`beads: false` with nothing else asked for still opens with the answer.
+
+    No task, mesh, workflow or parent: before claunch-1g84z.2 the NONE_WAIT
+    note was dropped for such a session, ``Plan.wanted`` stayed false and the
+    opening was zero bytes -- so the operator's "do not search the board" never
+    reached it, and the missing `no issue:` line read as a mint that failed
+    (AGENTS.md: that line marks a deliberate no-issue answer).
+    """
+    from claude_launcher.daemon import onboard
+
+    _register_py_harness()
+    br = FakeBr()
+    board = _board(br, repo)
+    seen = {}
+    real = onboard.arrange
+
+    async def spy(plan, **kw):
+        seen[kw["name"]] = plan.task
+        return await real(plan, **kw)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm, board)
+        onboard.arrange = spy
+        try:
+            resp = await client.post(
+                "/api/sessions",
+                json={"name": "d", "profile": "py", "cwd": str(repo),
+                      "beads": False},
+                headers=BEARER,
+            )
+            assert resp.status == 201, await resp.text()
+            data = await resp.json()
+            assert br.calls == []                    # nothing minted
+            assert data["beads"] == {"issue": None,
+                                     "mode": beads_mod.NONE_WAIT}
+            # the note is the whole task, and the opening was arranged from it
+            assert seen["d"].startswith("no issue:")
+            assert "wait for instructions" in seen["d"]
+            assert "Do NOT search the board" in seen["d"]
             await mgr.shutdown_all()
         finally:
             onboard.arrange = real

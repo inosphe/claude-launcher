@@ -250,9 +250,12 @@ def test_an_image_that_could_not_be_pasted_is_named_in_the_opening(
 
     async def body(client, mgr):
         image_id = (await (await _upload(client)).json())["id"]
+        # No `beads: false`: that answer now always writes a `no issue:` note
+        # into the task (claunch-1g84z.2), so the opening would not be empty.
+        # tmp_path holds no board, so nothing is minted and nothing is noted.
         resp = await client.post("/api/sessions", headers=BEARER, json={
             "name": "o4", "profile": "py", "cwd": str(tmp_path),
-            "beads": False, "opening_images": [image_id],
+            "opening_images": [image_id],
         })
         doc = await resp.json()
         assert resp.status == 201, doc
