@@ -2362,6 +2362,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         keep_stale = bool(getattr(args, "keep_stale_host", False))
         clock_request = os.environ.pop(restart_notice.RESTART_CLOCK_ENV, "") == "1"
         confirmed = os.environ.pop("CLAUNCH_RESTART_MODE_CONFIRMED", "") == "1"
+        # The gated restart is spawned by the running daemon with its own
+        # interpreter, so that path cannot switch interpreter builds.
         if not confirmed and not (clock_request and os.environ.get("CLAUNCH_SESSION")):
             check = _confirm_all_restart_modes if getattr(args, "all", False) else _confirm_restart_mode
             if not check():
@@ -2835,6 +2837,8 @@ def _force_replace(reason: str = "", *, with_pty_host: bool = False,
             "restarting it the ordinary way",
             file=sys.stderr,
         )
+        if _stale_keep_refused(with_pty_host, keep_stale, report):
+            return 2
         restart_notice.record_request_from_env(via="cli-force")
         client = daemon_client.restart(with_pty_host=with_pty_host, keep_stale=keep_stale)
         print(f"daemon restarted at {client.base_url}{_host_suffix(with_pty_host)}")
