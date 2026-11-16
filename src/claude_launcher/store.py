@@ -645,6 +645,13 @@ DAEMON_DEFAULTS = {
     # is filed as failed (claunch-5cijd.6); held to 10..1800. Separate from
     # the briefing's 60 s: a cumulative summary is a longer completion.
     "ctxsum_llm_timeout": 180.0,
+    # claunch-5cijd.8 (docs/context-summary.md "비용"): ctxsum_llm_preset
+    # names a saved llm.presets id the summary calls use ("" follows the
+    # briefing backend). ctxsum_backfill: where the first read of a session
+    # starts -- none (only what was written after the feature was turned on)
+    # or tail (its last 300 records, what every first read did before).
+    "ctxsum_llm_preset": "",
+    "ctxsum_backfill": "none",
     # Stage 3 (daemon/ctxsum_tree.py, claunch-5cijd.3): the session tree,
     # the touches and the attention stack. A branch nobody touched for
     # ctxsum_tree_prune_after seconds is folded when a view is read (0: never);

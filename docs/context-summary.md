@@ -511,7 +511,7 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 - 24시간 예산을 넘긴 동안에는 쓰지 않는다. 시도 행을 남기지 않으므로 간격 제한에 걸리지 않고, 예산이 회복된 뒤의
   패스가 쓴다. 요청 API는 그동안 429(`budget_exceeded`)로 답한다.
 
-### 원장 테이블 (버전 3, `spend`는 버전 4)
+### 원장 테이블 (버전 3, `spend`는 버전 4, 캐시 열은 버전 5)
 
 | 테이블 | 열 |
 |---|---|
@@ -520,8 +520,8 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 | `touches` | `id`, `session`, `kind`, `ref`, `at`, `focus`, `created_at`, UNIQUE `(session, kind, ref)` |
 | `stack_entries` | `id`, `session`, `stopped_at`, `left_for`, `gist`, `gist_source`, `waiting` JSON, `pushed_at`, `removed_at`, `removed_by` |
 | `bundle_summaries` | `id`, `view`, `node`, `members` JSON, `format`, `title`, `body`, `fields` JSON, `provider`, `model`, `usage` JSON, `ok`, `error`, `created_at` |
-| `tree_state` | `key` PK, `value` JSON, `updated_at`. 키: `focus`, `touch_cursor`, `stack_cursor`, `stack_since`(첫 stack 정리 시각), `topic_try:<세션>`, `summary_deferred:<세션>`(예산 초과로 요약이 보류된 세션), `scope_scan:<세션>`(`user_origin` 범위 판정이 읽은 위치) |
-| `spend` | `id`, `at`, `kind`(`jev_segment`·`jev_topic`·`segment`·`session`·`bundle`), `session`, `tokens`, `estimated`(1: usage 보고가 없어 글자 수로 추정) |
+| `tree_state` | `key` PK, `value` JSON, `updated_at`. 키: `focus`, `touch_cursor`, `stack_cursor`, `stack_since`(첫 stack 정리 시각), `topic_try:<세션>`, `summary_deferred:<세션>`(예산 초과로 요약이 보류된 세션), `scope_scan:<세션>`(`user_origin` 범위 판정이 읽은 위치), `enabled_at`(기능을 켠 시각, 「첫 읽기 범위」) |
+| `spend` | `id`, `at`, `kind`(`jev_segment`·`jev_topic`·`segment`·`session`·`bundle`), `session`, `tokens`, `estimated`(1: usage 보고가 없어 글자 수로 추정), `prompt_tokens`·`cached_tokens`(버전 5, 「요청 구성과 프롬프트 캐시」. NULL: 보고 없음) |
 
 ### 패스
 
@@ -678,7 +678,7 @@ claunch-5cijd.7에서 다시 구성했다. 위에서 아래로 한 열이며 순
 
 | 영역 | 내용 |
 |---|---|
-| 설정 줄 | `#llm-select`. body의 첫 요소이며 이 페이지는 비워 둔다. LLM·요약 설정 모듈(claunch-5cijd.8)이 붙는 자리다 |
+| 설정 줄 | `#llm-select`. body의 첫 요소. `app.js`는 비워 두고 `settings.js`(claunch-5cijd.8)가 채운다. 기본은 한 줄(요약 생성 스위치, 요약 LLM과 캐시 상태, 대상 세션 수, 24시간 사용량과 캐시 적중률)이고, 나머지 설정(범위, 예산, 제한 시간, 고급)은 「설정」 버튼으로 펼친다. 스위치와 요약 LLM은 바꾸는 즉시 `PUT /api/ctxsum`로 저장하고, 펼친 영역은 저장 버튼으로 바꾼 필드만 보낸다. 거절 사유는 응답의 한국어 문장을 그대로 보인다. 1400×900에서 높이 약 50px이다 |
 | 상단 | 「살아 있는 세션 N · 미응답 N · 마지막 활동 X」와 새로 고침. 전체 세션·묶음·요약 있는 세션·주제 판정 전·접어 둔 가지 수는 툴팁에 있다 |
 | 안내 줄 | 설정이 꺼져 있으면 「요약 생성이 꺼져 있습니다. stack과 최근순 목록은 동작하고, 새 요약만 만들어지지 않습니다.」, 요청 오류, 이동 결과 |
 | 현재 focus · stack | focus 세션 카드 하나와 `GET /api/ctxsum/stack`의 `entries`(기본 3개, 나머지는 「더 보기」). 카드마다 이름, 이슈, 상태 표시, 누적 요약의 목표·상태·미결(경과는 트리 행과 항목 패널에 있다). `stale` 항목은 처음 3개에 들지 않고 「더 보기」 뒤에 흐리게 놓이며, 처음 보이는 항목이 없으면 「대기 중인 것이 없고 2시간 넘게 멈춘 항목 N개는 「더 보기」에 있습니다.」를 표시한다. stack 항목은 「N분 전 떠남 → <left_for>」, 멈춘 지점(`gist`), 대기 중인 질문을 더한다 |
@@ -799,8 +799,8 @@ stack과 최근순 카드는 폭 330px 이상의 격자로 놓는다. 선택하�
 
 | 라우트 | 내용 |
 |---|---|
-| `GET /api/ctxsum` | 설정(`settings`: 정책 값, Jev 키 유무와 출처, `llm:` 설정 유무), 세션별 커서(`sessions`), 24시간 지출(`budget`: `limit_tokens`, `jev_limit_tokens`, `jev_share`, `window`, `used_tokens`, `calls`, `by_kind`, `exceeded`, `jev_exceeded`) |
-| `PUT /api/ctxsum` | 설정 부분 변경: `enabled`, `segment_max_chars`, `segment_max_exchanges`, `segment_max_age`, `segment_idle`, `segment_idle_min_chars`, `exchange_max_chars`, `jev_min_confidence`, `jev_max_chars`, `jev_boundary`, `summary_length`, `jev_model`, 3단계의 `tree_prune_after`, `stack_max`, `tree_bundle_min_interval`, `tree_topic_ratio`, `tree_topic_candidates`, 범위와 예산의 `scope`, `scope_sessions`(문자열 목록), `jev_openers`, `budget_tokens`, `budget_jev_share`, 요약 호출 제한 시간 `llm_timeout`(10~1800초). 범위를 벗어난 값은 400. 3단계 값은 `settings.tree`로 읽는다 |
+| `GET /api/ctxsum` | 설정(`settings`: 정책 값, Jev 키 유무와 출처, `llm:` 설정 유무), 세션별 커서(`sessions`), 24시간 지출(`budget`: `limit_tokens`, `jev_limit_tokens`, `jev_share`, `window`, `used_tokens`, `calls`, `by_kind`, `exceeded`, `jev_exceeded`, `cache`), 요약 대상 세션 수(`targets`: `scope`, `live`, `sessions`, `pending`). `settings`는 `enabled_at`과 요약 preset 필드(`llm_preset`, `llm_preset_missing`, `llm_resolved_preset`, `llm_provider`, `llm_profile`, `llm_presets`)를 싣는다. `llm_presets`에는 키가 없다 |
+| `PUT /api/ctxsum` | 설정 부분 변경: `enabled`, `segment_max_chars`, `segment_max_exchanges`, `segment_max_age`, `segment_idle`, `segment_idle_min_chars`, `exchange_max_chars`, `jev_min_confidence`, `jev_max_chars`, `jev_boundary`, `summary_length`, `jev_model`, 3단계의 `tree_prune_after`, `stack_max`, `tree_bundle_min_interval`, `tree_topic_ratio`, `tree_topic_candidates`, 범위와 예산의 `scope`, `scope_sessions`(문자열 목록), `jev_openers`, `budget_tokens`, `budget_jev_share`, 요약 호출 제한 시간 `llm_timeout`(10~1800초), 요약 preset `llm_preset`(저장된 preset id, 빈 문자열은 briefing 설정), 첫 읽기 범위 `backfill`(`none`·`tail`). `enabled`는 true·false만 받는다. 거절 사유는 400 응답의 `error`에 한국어 문장으로 온다. 필드 하나라도 거절되면 아무것도 쓰지 않고, 받은 필드는 설정 파일을 한 번 읽고 한 번 써서 반영한다(`store.update`). 3단계 값은 `settings.tree`로 읽는다 |
 | `GET /api/ctxsum/sessions/{name}` | 커서, 최신 누적 요약, 구간 목록(요약 `title`, `summarized`, 사건 수 `events`), 사건(`events`: 최신 200건, 시간순), 미응답 질문(`unanswered`) |
 | `GET /api/ctxsum/sessions/{name}/segments/{id}` | 구간, 구간 요약, 교환 목록, 그 구간의 사건(`events`) |
 | `GET /api/ctxsum/sessions/{name}/events?kind=&unanswered=1&limit=` | 사건 목록(`events`)과 미응답 수(`unanswered`). `kind`는 위 다섯 값, `unanswered=1`이면 미응답 질문만. 모르는 `kind`와 숫자가 아닌 `limit`은 400 |
@@ -827,6 +827,69 @@ stack과 최근순 카드는 폭 330px 이상의 격자로 놓는다. 선택하�
 
 2단계(사건 수집)는 호출이 없다.
 
+### 요청 구성과 프롬프트 캐시
+
+요약 호출 세 종류(`segment`, `session`, `bundle`)는 요청을 두 메시지로 보낸다(claunch-5cijd.8).
+
+| 메시지 | 내용 | 호출 사이의 변화 |
+|---|---|---|
+| `system` | 지시문: 작업 설명, 규칙(`_RULES`, 사건 규칙), 출력 형식 | 요약 길이(`ctxsum_summary_length`)가 같으면 바이트가 같다 |
+| `user` | `segment`: 세션 목표, 구간. `session`: 이전 누적 요약, 새 구간 요약. `bundle`: 묶음 이름과 구성원 | 호출마다 다르다. 덜 바뀌는 부분을 앞에 둔다 |
+
+- 구간 요약의 지시문은 사건이 없는 구간에도 사건 규칙을 싣는다. 사건 유무로 지시문이 갈리면 두 종류의 접두부가 생긴다.
+  `## 사건` 절은 사건이 있는 구간의 `user` 메시지에만 들어간다.
+- `tests/test_ctxsum.py`의 `test_every_summary_call_opens_with_the_same_instructions`와
+  `test_the_instructions_depend_only_on_the_length`가 접두부의 바이트 동일성을 검사한다.
+- 기록: `spend.prompt_tokens`·`spend.cached_tokens`(`ctxsum_store.cache_of`), 구간·누적·묶음 요약 행의 `usage`에 같은 두 값.
+  `GET /api/ctxsum`의 `budget.cache`는 24시간의 `calls`, `reported_calls`(두 값을 모두 보고한 호출 수), `prompt_tokens`,
+  `cached_tokens`, `hit_ratio`(`cached_tokens ÷ prompt_tokens`)와 종류별 값(`by_kind`)이다. 보고한 호출이 없으면
+  `hit_ratio`는 `null`이다(모름). 0은 보고된 적중이 0이라는 뜻이다.
+
+| provider 형식 | 입력 토큰 | 캐시 읽기 토큰 | 캐시 동작 | 확인 정도 |
+|---|---|---|---|---|
+| Anthropic Messages | `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` | `cache_read_input_tokens` | `cache_control` 표시가 있어야 저장한다. 이 기능은 표시를 보내지 않는다(요청은 OpenAI 호환 chat/completions) | 미확인 |
+| OpenAI 호환 (`prompt_tokens_details.cached_tokens`) | `prompt_tokens` | `prompt_tokens_details.cached_tokens` | 자동 접두부 캐시 | opengateway(`deepseek/deepseek-v4.1-flash-eco`)에서 실측. 256 토큰 단위로 적중했다(아래 측정) |
+| DeepSeek 직접 (`prompt_cache_hit_tokens`) | `prompt_tokens` | `prompt_cache_hit_tokens` | 자동 접두부 캐시 | 미확인 |
+| 그 밖 (usage에 캐시 필드 없음) | `prompt_tokens` | 기록하지 않음(NULL) | 미확인 | 미확인 |
+
+`settings.llm_cache`와 `settings.llm_presets[].cache`는 백엔드마다 위 표를 세 값으로 줄여 싣는다(`ctxsum.cache_state`).
+설정 영역의 요약 LLM 선택 자리가 이 값을 보인다.
+
+| 값 | 표시 | 조건 |
+|---|---|---|
+| `measured` | 자동 캐시 실측 | provider 이름 또는 endpoint에 `ctxsum.CACHE_MEASURED_PROVIDERS`의 이름이 있음(지금은 `opengateway`) |
+| `no_marker` | 캐시 표시 미전송 | provider·endpoint에 `anthropic`이 있거나 모델이 `claude`로 시작함. 요약 호출은 `cache_control`을 보내지 않으므로 캐시가 적용되지 않는다 |
+| `unknown` | 미확인 | 그 밖 |
+
+### 요약 전용 LLM preset (`ctxsum_llm_preset`)
+
+- 값: 설정 페이지 LLM 카드에 저장된 preset의 id(`llm.presets[].id`). 빈 문자열(기본)이면 briefing과 같은 백엔드
+  (`llm.preset`이 가리키는 preset, 없으면 `llm:` 블록)를 쓴다. 해석은 `briefing.llm_config(preset=...)`이고
+  `ctxsum_tree.llm_for`가 요약 호출 세 종류에 적용한다.
+- 저장된 preset에 없는 id(삭제된 preset)는 briefing 설정으로 돌아가고, `settings.llm_preset_missing`이 `true`가 된다.
+  `PUT`은 저장된 preset에 없는 id를 400으로 거절한다.
+- 바꾼 값은 다음 호출부터 적용된다. 이미 기록된 요약 행은 그 호출이 쓴 `provider`·`model`을 그대로 둔다.
+- Jev 모델은 이 값과 별도로 `jev_model_ctxsum`이 정한다. 두 호출 계열은 백엔드가 다르므로(Jev는 jev 모듈의 키) 한 값으로 합치지 않았다.
+
+### 첫 읽기 범위 (`ctxsum_backfill`)
+
+커서가 없는 세션을 처음 읽을 때의 시작 위치다. 커서가 있는 세션은 이 값과 관계없이 커서부터 읽는다.
+
+| 값 | 시작 위치 |
+|---|---|
+| `none` (기본) | 기능을 켠 시각(`tree_state.enabled_at`) 이후에 기록된 첫 레코드. 시각을 읽을 수 있는 레코드가 없으면 transcript의 끝 |
+| `tail` | transcript의 마지막 300개 레코드(이 값을 도입하기 전의 동작) |
+
+- `enabled_at`은 `PUT /api/ctxsum`이 기능을 켤 때 쓰고 끌 때 지운다. `claunch daemon config`처럼 PUT을 거치지 않고 켠
+  경우에는 처음으로 그 값이 필요한 읽기가 그 시각을 쓴다. 그 읽기를 일으킨 턴은 요약에 들어가지 않는다.
+- PUT을 거치지 않고 끈 경우에는 데몬의 주기 점검(`ContextSummaryClock.tick`)이 꺼진 상태를 처음 관측할 때
+  `enabled_at`을 지운다. 그래서 다시 켠 뒤의 첫 읽기는 다시 켠 시각 이후부터다. 점검 주기보다 짧은 사이에 껐다가 다시
+  켜면 꺼진 상태가 관측되지 않아 이전 시각이 남는다.
+- 시작 위치를 transcript의 끝이 아니라 시각으로 정한다. 기능을 켠 뒤에 시작한 세션은 첫 턴이 끝난 뒤에 처음 읽히므로,
+  끝에서 시작하면 그 첫 턴이 빠진다.
+- 수동 갱신(`POST .../refresh`)은 이 값과 관계없이 마지막 300개 레코드를 읽는다.
+- 기능을 껐다가 다시 켜면 커서가 있는 세션은 그 커서부터 읽으므로 꺼져 있던 기간의 교환도 읽는다.
+
 ### 요약 대상 범위 (`ctxsum_scope`)
 
 | 값 | 읽는 세션 |
@@ -839,7 +902,7 @@ stack과 최근순 카드는 폭 330px 이상의 격자로 놓는다. 선택하�
   남긴다. 커서의 위치(`next_seq`)는 바꾸지 않으므로 범위에 들어온 뒤에는 마지막으로 저장한 위치부터 읽는다.
 - `user_origin`의 판정은 transcript를 읽되 호출은 하지 않는다. 읽은 위치는 `tree_state`의 `scope_scan:<세션>`에 두고
   다음 패스는 그 뒤만 읽는다. 사용자가 준 오프닝 태스크는 `user` 교환이다. 부모 세션이 준 태스크와 mesh·cflow·notice
-  전달만 있는 세션은 범위 밖이다. 기능을 세션 도중에 켜면 첫 판정은 마지막 300개 record만 본다.
+  전달만 있는 세션은 범위 밖이다. 기능을 세션 도중에 켜면 첫 판정은 `ctxsum_backfill`이 정한 범위만 본다.
 - 수동 갱신(`POST /api/ctxsum/sessions/{name}/refresh`)은 범위를 적용하지 않는다.
 - 범위 밖 세션은 누적 요약이 없으므로 3단계 묶음 요약의 입력에서도 빠진다.
 - 범위 밖 세션은 사건 수집(2단계)도 실행하지 않는다.
@@ -896,8 +959,10 @@ stack과 최근순 카드는 폭 330px 이상의 격자로 놓는다. 선택하�
   이 값은 구간이 닫히는 빈도를 정하고, 구간 하나가 닫히면 요약 호출이 2회 발생한다. 값을 올리면 구간 수와 요약
   호출 수가 줄고 구간 하나의 입력이 커진다(`ctxsum_segment_max_chars`가 상한).
 - 예산 초과는 구간이 닫히는 시점을 바꾸지 않는다. idle 상한은 그대로 적용되고 요약만 보류된다.
-- 요약 호출 자체는 캐시 적중을 전제로 하지 않는다. 구간 요약의 입력은 구간마다 다르고, 누적 요약의 입력은 개정마다
-  바뀐다. 예산은 캐시 읽기 토큰도 같은 값으로 센다.
+- 요약 호출에서 캐시가 덮을 수 있는 부분은 지시문(`system`)뿐이다. 구간 요약의 입력은 구간마다 다르고, 누적 요약의
+  입력은 개정마다 바뀐다. 예산은 캐시 읽기 토큰도 같은 값으로 센다.
+- provider 캐시의 유지 시간은 이 기능의 idle 상한과 관계가 없다. 요약 호출은 구간이 닫힐 때 일어나고, 같은 종류의 다음
+  호출은 어느 세션이든 다음 구간이 닫힐 때다. 세션이 여럿이면 호출 간격이 짧아져 적중 기회가 늘어난다. 그 관계는 측정하지 않았다.
 - Jev 호출은 `segment_so_far`가 교환마다 바뀌는 단발 호출이다.
 
 ### 측정
@@ -924,10 +989,38 @@ harness 1)을 교환 하나씩 늘려 가며 턴 종료 패스를 27회 실행�
 - 기본 예산 5,000,000 토큰은 `person` 설정에서 이 세션(교환 27건, 52,942 토큰) 약 94개 분량이다. 교환당 평균은
   약 1,960 토큰이다.
 
+### 측정: 프롬프트 캐시 적중 (claunch-5cijd.8)
+
+2026-11-16, 격리 홈(`tools/isolated_home.py`)에서 실제 briefing 백엔드(opengateway, `deepseek/deepseek-v4.1-flash-eco`)로
+같은 종류의 호출을 5회 연속 보냈다. 입력은 합성 교환 3개(구간마다 내용이 다름)이고, 「전」은 master의 구성(`user` 메시지 하나),
+「후」는 위의 두 메시지 구성이다. 지시문 길이는 구간 요약 529자, 누적 요약 354자다.
+
+| 구성 | 종류 | 적중 호출 | 호출당 입력 토큰 | 입력 토큰 합 | 캐시 읽기 토큰 합 | 적중률 |
+|---|---|---|---|---|---|---|
+| 전 | `segment` | 1/5 | 1,928 | 9,640 | 256 | 0.027 |
+| 전 | `session` | 3/5 | 379~410 | 1,971 | 768 | 0.390 |
+| 후 | `segment` | 2/5 | 2,005 | 10,025 | 512 | 0.051 |
+| 후 | `session` | 3/5 | 379~410 | 1,971 | 768 | 0.390 |
+
+- 적중은 매번 256 토큰이었다. 지시문이 512 토큰보다 짧아 한 단위만 덮인다.
+- 같은 접두부의 연속 호출에서도 적중 여부가 호출마다 달랐다. 원인 미상.
+- 두 구성의 차이는 5회 표본에서 구별 가능한 범위 이하다. master의 구성도 지시문이 앞에 있었으므로 접두부의 길이는 거의 같다.
+  「후」 구성의 이점은 사건 유무와 세션 목표가 접두부를 바꾸지 않는다는 점이다.
+- 「후」의 구간 요약 입력이 77 토큰 많은 것은 사건 규칙을 항상 싣기 때문이다.
+- 두 종류 모두 호출 사이에 공유되는 접두부는 지시문뿐이다. `segment` 호출의 입력은 구간마다 겹치지 않는다. `session` 호출의
+  입력은 이전 누적 요약으로 시작하지만, 그 요약은 호출마다 다시 쓰이므로 다음 호출의 입력은 직전 호출의 출력으로 시작한다.
+  직전 호출의 입력과 같은 접두부가 아니다. 지시문은 512 토큰보다 짧아 256 토큰 한 단위만 캐시된다. 그래서 비용을 정하는 값은
+  캐시 적중률보다 호출당 입력 토큰과 호출 수다. `session`의 적중률이 높게 보이는 것은 입력 전체가 작아 지시문의 비중이 크기 때문이다.
+- append-only 구성(이전 구간을 앞에 두고 새 구간을 뒤에 붙이는 대화형 요청)은 채택하지 않았다. 캐시 읽기 토큰도 예산에서 같은
+  값으로 세므로 입력이 커지는 만큼 예산 소모가 늘고, 이 백엔드의 캐시 할인율은 확인하지 않았다.
+- 호출 수를 줄이는 방법: 구간이 닫힐 때의 2회(`segment`, `session`)를 1회로 합치면 지시문이 하나로 줄지만 두 출력 형식이 한
+  응답에 섞여 실패 처리와 재시도 단위가 바뀐다. 이 회차에서는 구현하지 않았다. idle 상한과 `ctxsum_segment_max_exchanges`를
+  올리면 구간 수가 줄어 호출 수가 준다(「프롬프트 캐시 5분과의 관계」).
+
 ## 제약
 
 - 오프닝 태스크는 그 전달이 읽은 범위 안에 있을 때만 교환에 들어간다. 기능을 세션 도중에 켜면 첫 읽기는
-  transcript의 마지막 300개 레코드이므로, 그보다 앞에 있는 오프닝 태스크는 요약에 들어가지 않는다.
+  `ctxsum_backfill`이 정하므로(기본 `none`: 켠 뒤의 기록만), 그보다 앞에 있는 오프닝 태스크는 요약에 들어가지 않는다.
 - `SessionDef.task`가 비어 있거나 전달된 문구와 첫 줄이 다르면 오프닝 전달은 일반 전달로 처리된다.
 - 기계 전달(mesh, notice, cflow)도 교환을 연다. 실측한 세션 하나에서 교환 25개 가운데 `opener`가 `user`인 교환은
   1개였다. 범위 설정과 호출 예산은 「비용」 절에 있다.

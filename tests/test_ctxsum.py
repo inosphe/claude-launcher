@@ -130,14 +130,14 @@ def llm_fake(monkeypatch):
     box = {"calls": [], "segment": SEGMENT_JSON, "session": SESSION_JSON,
            "configured": True, "raise": None}
 
-    def llm_config():
+    def llm_config(*_a, **_kw):
         if not box["configured"]:
             return {"endpoint": "", "model": "", "api_key": ""}
         return {"endpoint": "http://llm.invalid/v1", "model": "sum-model",
                 "api_key": "k", "provider": "local", "max_tokens": 512}
 
     async def call_llm(cfg, prompt, **kw):
-        box["calls"].append({"prompt": prompt, **kw})
+        box["calls"].append({**kw, "content": prompt, "prompt": kw.get("system", "") + prompt})
         if box["raise"]:
             raise briefing.BriefingError(box["raise"])
         return briefing.LlmAnswer(box[kw["purpose"]], "stop", 42)
@@ -147,7 +147,10 @@ def llm_fake(monkeypatch):
 
 
 def _cfg(**overrides):
-    return {**store.DAEMON_DEFAULTS, **overrides}
+    # These tests write their transcript before the first pass, so they read
+    # it the way every first read did before claunch-5cijd.8 (``tail``); the
+    # default ``none`` has its own tests.
+    return {**store.DAEMON_DEFAULTS, "ctxsum_backfill": "tail", **overrides}
 
 
 def _pass(summarizer, sdef=None, *, turn_ended=True, close=False, **overrides):
@@ -169,12 +172,13 @@ def test_the_feature_is_off_by_default_and_registered_everywhere():
         "jev_boundary": "before", "summary_length": "default",
         "scope": "all", "scope_sessions": [], "jev_openers": "person",
         "budget_tokens": 5_000_000, "budget_jev_share": 0.8, "llm_timeout": 180.0,
+        "llm_preset": "", "backfill": "none",
     }
     assert "ctxsum" in jev.FEATURES and "ctxsum" in llm_usage.FEATURES
     assert store.DAEMON_DEFAULTS["jev_model_ctxsum"] == ""
     # Every key the summarizer reads is a declared default and is read live.
     keys = [k for k in store.DAEMON_DEFAULTS if k.startswith("ctxsum")] + ["jev_model_ctxsum"]
-    assert len(keys) == 23
+    assert len(keys) == 25
     assert set(keys) <= set(cli_sessions._LIVE_KEYS)
 
 
@@ -507,7 +511,8 @@ def test_a_subject_change_closes_the_segment_before_the_latest_exchange(
     summary = ledger.segment_summary(first["id"])
     assert summary["title"] == "버그 수정" and "결정:\n- 방안 A" in summary["body"]
     assert (summary["provider"], summary["model"], summary["format"]) == ("local", "sum-model", 1)
-    assert summary["usage"] == {"completion_tokens": 42, "finish_reason": "stop"}
+    assert summary["usage"] == {"completion_tokens": 42, "finish_reason": "stop",
+                                "prompt_tokens": None, "cached_tokens": None}
     total = ledger.session_summary("s1")
     assert total["revision"] == 1 and total["through_segment"] == first["id"]
     assert total["fields"]["goal"] == "버그를 고친다" and "대기:\n- 배포 확인" in total["body"]
@@ -815,6 +820,7 @@ def test_a_tick_does_nothing_while_the_feature_is_off(
 def test_a_tick_runs_a_pass_at_the_turn_end_and_sweeps_ended_sessions(
         home, transcript, ledger, jev_fake, llm_fake):
     store.set_daemon_field("ctxsum", True)
+    store.set_daemon_field("ctxsum_backfill", "tail")
     sess = _FakeSession("s1", status="busy")
     mgr = _FakeManager(sess)
     s = ctxsum.Summarizer(ledger)
@@ -1238,9 +1244,9 @@ def test_a_session_comes_into_the_user_scope_with_its_first_typed_input(
     read = []
     real = ctxsum.read_messages
 
-    def spy(name, sdef, start):
+    def spy(name, sdef, start, since=None):
         read.append(start)
-        return real(name, sdef, start)
+        return real(name, sdef, start, since)
     ctxsum.read_messages = spy
     try:
         transcript.add(_user(_delivery()), _agent("noted again"))
@@ -1302,7 +1308,9 @@ def test_the_api_reads_and_writes_the_spend_settings(home, transcript, jev_fake,
             assert body["budget"] == {
                 "limit_tokens": 5_000_000, "jev_limit_tokens": 4_000_000, "jev_share": 0.8,
                 "window": 86400.0, "used_tokens": 0, "calls": 0, "by_kind": {},
-                "exceeded": False, "jev_exceeded": False}
+                "exceeded": False, "jev_exceeded": False,
+                "cache": {"calls": 0, "reported_calls": 0, "prompt_tokens": None,
+                          "cached_tokens": None, "hit_ratio": None, "by_kind": {}}}
             resp = await client.put("/api/ctxsum", json={
                 "scope": "listed", "scope_sessions": ["s2", " s1 ", "s2", ""],
                 "jev_openers": "user", "budget_tokens": 5, "budget_jev_share": 1,
@@ -1337,3 +1345,226 @@ def test_the_api_reads_and_writes_the_spend_settings(home, transcript, jev_fake,
             await client.close()
             app["ctxsum"].ledger.close()
     run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# claunch-5cijd.8: cache-friendly requests, the summary preset, first reads,
+# the settings PUT
+# --------------------------------------------------------------------------- #
+def _stamped(kind, content, at):
+    return _rec(kind, content, timestamp=time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(at)))
+
+
+def test_every_summary_call_opens_with_the_same_instructions(
+        transcript, ledger, jev_fake, llm_fake):
+    """The fixed part goes first and alone in the system message, so two
+    calls of one purpose share a byte-identical prefix whatever they
+    summarize: the provider's prompt cache can serve it."""
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("fix the bug", "fixed")
+    _pass(s, close=True)
+    transcript.turn("now write the docs", "written")
+    _pass(s, close=True)
+    calls = llm_fake["calls"]
+    segments = [c for c in calls if c["purpose"] == "segment"]
+    sessions = [c for c in calls if c["purpose"] == "session"]
+    assert len(segments) == 2 and len(sessions) == 2
+    assert segments[0]["system"] == segments[1]["system"]
+    assert sessions[0]["system"] == sessions[1]["system"]
+    assert segments[0]["content"] != segments[1]["content"]
+    for call in calls:
+        assert "fix the bug" not in call["system"] and "docs" not in call["system"]
+    # the session call puts what changes least (the summary so far) before
+    # the new segment
+    second = sessions[1]["content"]
+    assert second.index("버그를 고친다") < second.index("버그 수정")
+
+
+def test_the_instructions_depend_only_on_the_length():
+    a = ctxsum.segment_parts(["x"], "goal a", "default")[0]
+    b = ctxsum.segment_parts(["y", "z"], "", "default", ["qa-1 [qa, user] q"])[0]
+    assert a == b != ctxsum.segment_parts(["x"], "", "short")[0]
+    seg = {"title": "t", "summary": "s", "decisions": [], "open": []}
+    assert ctxsum.session_parts(None, seg, "default")[0] == ctxsum.session_parts(
+        {"goal": "g", "state": "x", "progress": [], "open": []},
+        {**seg, "title": "u"}, "default")[0]
+
+
+@pytest.mark.parametrize("usage, expected", [
+    ({"input_tokens": 10, "cache_read_input_tokens": 80,
+      "cache_creation_input_tokens": 5, "output_tokens": 3}, (95, 80)),
+    ({"prompt_tokens": 100, "completion_tokens": 4,
+      "prompt_tokens_details": {"cached_tokens": 64}}, (100, 64)),
+    ({"prompt_tokens": 100, "prompt_cache_hit_tokens": 32,
+      "prompt_cache_miss_tokens": 68}, (100, 32)),
+    ({"prompt_tokens": 100, "completion_tokens": 4}, (100, None)),
+    (None, (None, None)),
+    ({}, (None, None)),
+])
+def test_the_cached_part_is_read_from_each_provider_shape(usage, expected):
+    assert ctxsum_store.cache_of(usage) == expected
+
+
+def test_the_hit_ratio_counts_only_calls_that_reported_both(ledger):
+    assert ledger.cache_since(0)["hit_ratio"] is None
+    ledger.add_spend("segment", 10, now=1.0, estimated=True)
+    assert ledger.cache_since(0)["hit_ratio"] is None              # unknown, not 0
+    ledger.add_spend("segment", 104, now=2.0, usage={
+        "prompt_tokens": 100, "completion_tokens": 4,
+        "prompt_tokens_details": {"cached_tokens": 0}})
+    assert ledger.cache_since(0)["hit_ratio"] == 0.0               # known: no hit
+    ledger.add_spend("session", 304, now=3.0, usage={
+        "prompt_tokens": 300, "completion_tokens": 4,
+        "prompt_tokens_details": {"cached_tokens": 200}})
+    cache = ledger.cache_since(0)
+    assert (cache["calls"], cache["reported_calls"]) == (3, 2)
+    assert (cache["prompt_tokens"], cache["cached_tokens"]) == (400, 200)
+    assert cache["hit_ratio"] == 0.5
+    assert cache["by_kind"]["session"]["hit_ratio"] == pytest.approx(2 / 3)
+    assert ledger.cache_since(2.5)["reported_calls"] == 1
+
+
+def test_a_version_4_ledger_gains_the_cache_columns(tmp_path):
+    path = tmp_path / "old.sqlite"
+    ctxsum_store.Ledger(path).close()
+    db = sqlite3.connect(path)
+    db.execute("ALTER TABLE spend DROP COLUMN cached_tokens")
+    db.execute("ALTER TABLE spend DROP COLUMN prompt_tokens")
+    db.execute("INSERT INTO spend (at, kind, tokens) VALUES (1.0, 'segment', 50)")
+    db.execute("PRAGMA user_version = 4")
+    db.commit()
+    db.close()
+    led = ctxsum_store.Ledger(path)
+    try:
+        led.add_spend("segment", 104, now=2.0, usage={
+            "prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 40}})
+        cache = led.cache_since(0)
+        assert (cache["calls"], cache["reported_calls"], cache["hit_ratio"]) == (2, 1, 0.4)
+        assert led.spend_since(0)["tokens"] == 154
+    finally:
+        led.close()
+    db = sqlite3.connect(path)
+    assert db.execute("PRAGMA user_version").fetchone()[0] == ctxsum_store.SCHEMA_VERSION
+    db.close()
+
+
+def test_the_summary_calls_use_their_own_preset_or_the_briefing_one(home, monkeypatch):
+    store.update(lambda doc: doc.update({"llm": {"preset": "brief", "presets": [
+        {"id": "brief", "endpoint": "https://brief.example/v1/chat/completions",
+         "model": "brief-model", "api_key": "sk-b"},
+        {"id": "sum", "endpoint": "https://sum.example/v1/chat/completions",
+         "model": "sum-model", "api_key": "sk-s"}]}}))
+    assert ctxsum.llm_for(_cfg())["model"] == "brief-model"
+    assert ctxsum.llm_for(_cfg(ctxsum_llm_preset="sum"))["model"] == "sum-model"
+    # a preset that was deleted falls back to what the briefing uses
+    assert ctxsum.llm_for(_cfg(ctxsum_llm_preset="gone"))["model"] == "brief-model"
+    store.set_daemon_field("ctxsum_llm_preset", "gone")
+    view = ctxsum.settings_view()
+    assert view["llm_preset"] == "gone" and view["llm_preset_missing"] is True
+    assert [p["id"] for p in view["llm_presets"]] == ["brief", "sum"]
+    assert all("api_key" not in p for p in view["llm_presets"])
+
+
+def test_by_default_a_first_read_takes_only_what_came_after_the_switch(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    now = time.time()
+    ledger.set_state(ctxsum.ENABLED_AT_KEY, now - 60, now)
+    transcript.add(_stamped("user", "old work", now - 3600),
+                   _stamped("assistant", [{"type": "text", "text": "done"}], now - 3590))
+    transcript.add(_stamped("user", "new work", now - 30),
+                   _stamped("assistant", [{"type": "text", "text": "on it"}], now - 20))
+    out = _pass(s, close=True, ctxsum_backfill="none")
+    assert out["exchanges"] == 1
+    segment = llm_fake["calls"][0]["content"]
+    assert "new work" in segment and "old work" not in segment
+
+
+def test_a_first_read_without_a_recorded_switch_starts_at_the_end(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("written before", "yes")
+    out = _pass(s, ctxsum_backfill="none")
+    assert out["exchanges"] == 0
+    assert ledger.state(ctxsum.ENABLED_AT_KEY) is not None
+    assert ledger.cursor("s1")["next_seq"] == 2
+    # the tail keeps the old first read for whoever asks for it
+    s2 = ctxsum.Summarizer(ctxsum_store.Ledger(ledger.path.parent / "other.sqlite"))
+    try:
+        assert _pass(s2, ctxsum_backfill="tail")["exchanges"] == 1
+    finally:
+        s2.ledger.close()
+
+
+def test_a_switch_off_outside_the_put_still_gives_the_next_switch_on_a_fresh_time(
+        home, transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    clock = ctxsum.ContextSummaryClock(_FakeManager(), s)
+    now = time.time()
+    store.set_daemon_field("ctxsum", True)                   # the CLI, not PUT
+    ledger.set_state(ctxsum.ENABLED_AT_KEY, now - 3600, now - 3600)
+    store.set_daemon_field("ctxsum", False)
+    run(clock.tick())
+    assert ledger.state(ctxsum.ENABLED_AT_KEY) is None
+    # a session that started while it was off, then the CLI turns it on again
+    transcript.add(_stamped("user", "while off", now - 1800),
+                   _stamped("assistant", [{"type": "text", "text": "ok"}], now - 1790))
+    store.set_daemon_field("ctxsum", True)
+    run(clock.tick())
+    out = _pass(s, close=True, ctxsum_backfill="none")
+    assert out["exchanges"] == 0 and llm_fake["calls"] == []
+    assert ledger.state(ctxsum.ENABLED_AT_KEY) >= now
+
+
+def test_the_put_validates_in_korean_and_tracks_the_switch(home, transcript, monkeypatch):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    store.update(lambda doc: doc.update({"llm": {"presets": [
+        {"id": "sum", "endpoint": "https://sum.example/v1/chat/completions",
+         "model": "sum-model", "api_key": "sk-s"}]}}))
+    mgr = _FakeManager(_FakeSession("s1"), _FakeSession("s2"))
+
+    async def scenario():
+        app = web.Application()
+        app["manager"] = mgr
+        ctxsum.install(app)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            body = await (await client.get("/api/ctxsum")).json()
+            assert body["targets"] == {"scope": "all", "live": 2, "pending": 0, "sessions": 2}
+            assert body["settings"]["enabled_at"] is None
+            resp = await client.put("/api/ctxsum", json={"enabled": True, "llm_preset": "sum",
+                                                         "backfill": "tail"})
+            assert resp.status == 200
+            s = (await resp.json())["settings"]
+            assert (s["enabled"], s["llm_preset"], s["backfill"]) == (True, "sum", "tail")
+            body = await (await client.get("/api/ctxsum")).json()
+            assert body["settings"]["enabled_at"] is not None
+            # one refused field writes nothing, and says why in Korean
+            before = store.daemon_config()
+            for bad in ({"llm_preset": "nope"}, {"backfill": "all"}, {"enabled": "yes"},
+                        {"budget_tokens": float("nan")}, {"scope": "listed", "llm_timeout": 1}):
+                resp = await client.put("/api/ctxsum", json=bad)
+                assert resp.status == 400, bad
+                error = (await resp.json())["error"]
+                assert any("가" <= ch <= "힣" for ch in error), error
+            assert store.daemon_config() == before
+            resp = await client.put("/api/ctxsum", json={"enabled": False})
+            body = await (await client.get("/api/ctxsum")).json()
+            assert body["settings"]["enabled_at"] is None
+        finally:
+            await client.close()
+    run(scenario())
+
+
+@pytest.mark.parametrize("provider, endpoint, model, expected", [
+    ("opengateway", "https://apis.opengateway.ai/v1/chat/completions", "deepseek/x", "measured"),
+    ("anthropic", "https://api.anthropic.com/v1/messages", "claude-x", "no_marker"),
+    ("", "https://gw.example/v1/chat/completions", "claude-sonnet-5-5", "no_marker"),
+    ("ds", "https://api.deepseek.com/v1/chat/completions", "deepseek-chat", "unknown"),
+    ("", "https://apis.opengateway.ai/v1/chat/completions", "deepseek/x", "measured"),
+    ("", "", "", "unknown"),
+])
+def test_each_backend_is_shown_with_its_cache_state(provider, endpoint, model, expected):
+    assert ctxsum.cache_state(provider, endpoint, model) == expected

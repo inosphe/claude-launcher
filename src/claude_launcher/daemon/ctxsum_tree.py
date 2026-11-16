@@ -384,20 +384,46 @@ _RULES = (
 )
 
 
-def bundle_prompt(label: str, members: Sequence[Dict[str, Any]]) -> str:
-    """``members`` are the group's children that have a summary: a session's
-    ``{session, goal, state, open}`` or a group's ``{group, title, common}``."""
-    return (
+def llm_preset(cfg: Dict[str, Any]) -> str:
+    """``ctxsum_llm_preset``: the saved ``llm.presets`` id the summary calls
+    use, or ``""`` to follow the briefing backend (claunch-5cijd.8)."""
+    return str(cfg.get("ctxsum_llm_preset") or "").strip()
+
+
+def llm_for(cfg: Dict[str, Any], doc: Optional[dict] = None) -> Dict[str, Any]:
+    """The backend the summary calls (segment, session, bundle) go to: the
+    preset ``ctxsum_llm_preset`` names, or the briefing backend when it names
+    none. A name that is no longer a saved preset also resolves to the
+    briefing backend (:func:`briefing.llm_config`); the settings view reports
+    that as ``llm_preset_missing``. Read at every call, so a change applies
+    to the next request and to none already answered."""
+    return briefing.llm_config(doc, preset=llm_preset(cfg) or None)
+
+
+def bundle_parts(label: str, members: Sequence[Dict[str, Any]]) -> Tuple[str, str]:
+    """``(instructions, content)``: the instructions are the same bytes on
+    every bundle call, the content is the group's name and children
+    (``ctxsum.segment_parts`` says why they are apart). ``members`` are the
+    group's children that have a summary: a session's ``{session, goal,
+    state, open}`` or a group's ``{group, title, common}``."""
+    instructions = (
         "아래는 한 묶음에 속한 AI 코딩 에이전트 세션들(또는 하위 묶음들)의 요약이다. "
         "이 자식들이 공유하는 맥락을 요약하라.\n\n" + _RULES +
         "\n출력 형식:\n"
         '{"title": "묶음의 주제, 30자 이내 한 줄", '
         '"common": "자식들이 공유하는 목표와 맥락, 2~3문장, 300자 이내", '
         '"differences": ["자식마다 다른 점 한 줄(이름: 내용), 항목당 80자 이내, 최대 6개"]}\n'
-        + (f"\n묶음 이름: {label}\n" if label else "")
-        + "\n## 자식\n" + "\n".join(
-            f"- {json.dumps(m, ensure_ascii=False)}" for m in members) + "\n"
     )
+    content = ((f"묶음 이름: {label}\n\n" if label else "")
+               + "## 자식\n" + "\n".join(
+                   f"- {json.dumps(m, ensure_ascii=False)}" for m in members) + "\n")
+    return instructions, content
+
+
+def bundle_prompt(label: str, members: Sequence[Dict[str, Any]]) -> str:
+    """Both parts of :func:`bundle_parts` as one text."""
+    instructions, content = bundle_parts(label, members)
+    return instructions + "\n" + content
 
 
 def bundle_fields(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -645,7 +671,7 @@ class Tree:
                     response.get("usage"), prompt_chars=len(str(state)))
                 await asyncio.to_thread(
                     led.add_spend, ctxsum_store.SPEND_JEV_TOPIC, tokens, now=now,
-                    session=name, estimated=estimated)
+                    session=name, estimated=estimated, usage=response.get("usage"))
                 return topic_logit((response.get("answers") or {}).get(TOPIC_QUESTION) or {})
 
             results = await asyncio.gather(*(ask(g) for g in candidates),
@@ -1252,29 +1278,32 @@ class Tree:
         members = self._bundle_members(node)
         if len(members) < 2:
             return {"node": node["id"], "error": "not_enough_members"}
-        llm = await asyncio.to_thread(briefing.llm_config)
-        if not briefing.llm_configured(llm):
-            return {"node": node["id"], "error": "llm_not_configured"}
         if cfg is None:
             cfg = await asyncio.to_thread(store.daemon_config)
+        llm = await asyncio.to_thread(llm_for, cfg)
+        if not briefing.llm_configured(llm):
+            return {"node": node["id"], "error": "llm_not_configured"}
         if (await asyncio.to_thread(led.budget, cfg))["exceeded"]:
             return {"node": node["id"], "error": "budget_exceeded"}
         meta = {"provider": str(llm.get("provider") or ""), "model": str(llm.get("model") or "")}
         text, error, usage = "", "", {}
         try:
-            prompt = bundle_prompt(node["label"], members)
+            instructions, content = bundle_parts(node["label"], members)
             answer = await briefing.call_llm(
-                llm, prompt, timeout=ctxsum_store.llm_timeout(cfg),
-                purpose="bundle", feature=FEATURE)
+                llm, content, timeout=ctxsum_store.llm_timeout(cfg),
+                purpose="bundle", feature=FEATURE, system=instructions)
+            reported = getattr(answer, "usage", None)
             tokens, estimated = ctxsum_store.tokens_of(
-                getattr(answer, "usage", None), prompt_chars=len(prompt),
+                reported, prompt_chars=len(instructions) + len(content),
                 completion_tokens=answer.completion_tokens)
             await asyncio.to_thread(
                 led.add_spend, ctxsum_store.SPEND_BUNDLE, tokens, now=time.time(),
-                estimated=estimated)
+                estimated=estimated, usage=reported)
+            prompt_tokens, cached_tokens = ctxsum_store.cache_of(reported)
             text = answer.text
             usage = {"completion_tokens": answer.completion_tokens,
-                     "finish_reason": answer.finish_reason}
+                     "finish_reason": answer.finish_reason,
+                     "prompt_tokens": prompt_tokens, "cached_tokens": cached_tokens}
         except briefing.BriefingError as exc:
             error = str(exc)[:300]
         fields = bundle_fields(_parse_json(text) or {}) if text else None
