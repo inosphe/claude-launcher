@@ -1,5 +1,6 @@
 """Context summaries: a session's conversation, summarized as it grows
-(claunch-5cijd.1).
+(claunch-5cijd.1), with the structured events around it quoted by id
+(claunch-5cijd.2, :mod:`ctxsum_events`).
 
 Input is the chat mode's message list (:mod:`chat_stream`): what a person
 typed, what claunch delivered, and what the agent answered. Nothing here
@@ -45,7 +46,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from aiohttp import web
 
 from .. import store
-from . import briefing, chat_stream, ctxsum_store, jev, transcript_view
+from . import briefing, chat_stream, ctxsum_events, ctxsum_store, jev, transcript_view
 from .harness import CLAUDE_HARNESS
 from .session import STATUS_BUSY, STATUS_EXITED, STATUS_IDLE
 
@@ -61,6 +62,8 @@ FORMAT = 1
 #: Transcript records read from the tail the first time a session is seen
 #: (and after its transcript file changes).
 BACKFILL_RECORDS = 300
+#: Events a session view carries (the newest); the events route pages the rest.
+EVENTS_IN_VIEW = 200
 #: How much of the opening task's first line a delivery must contain to be
 #: read as the one that carried it, and how much of the task an exchange keeps.
 TASK_HEAD_CHARS = 80
@@ -465,13 +468,26 @@ _RULES = (
 )
 
 
-def segment_prompt(digests: Sequence[str], goal: str, length: str) -> str:
+_EVENT_RULE = (
+    "- 「사건」 절의 항목(thread 글, 질문과 답, plan 결정, gate)을 요약에서 다룰 때는 "
+    "그 항목의 id(m-…, qa-…, ask2-… 등)를 원문 그대로 괄호 안에 적는다. "
+    "목록에 없는 id를 만들지 않는다.\n"
+)
+
+
+def segment_prompt(digests: Sequence[str], goal: str, length: str,
+                   events: Sequence[str] = ()) -> str:
+    """``events`` are the segment's event lines (:func:`ctxsum_events.
+    prompt_lines`): id, kind, who and one line of text each."""
     limit = LENGTHS[length]["summary"]
     body = "\n\n".join(f"### 교환 {i + 1}\n{d}" for i, d in enumerate(digests))
+    if events:
+        body += ("\n\n## 사건\n이 구간의 시간대에 저장소에 기록된 사건이다. "
+                 "형식: id [종류, 작성자] 원문 한 줄.\n" + "\n".join(events))
     return (
         "아래는 사용자와 AI 코딩 에이전트 세션이 나눈 대화의 한 구간이다. "
         "교환마다 입력([user], [mesh], [thread] 등)과 에이전트의 답([agent])이 있다. "
-        "이 구간을 요약하라.\n\n" + _RULES +
+        "이 구간을 요약하라.\n\n" + _RULES + (_EVENT_RULE if events else "") +
         "\n출력 형식:\n"
         '{"title": "40자 이내 한 줄", '
         f'"summary": "3~5문장, {limit}자 이내: 사용자가 요청한 것, 에이전트가 한 것, 결과", '
@@ -560,9 +576,13 @@ class Summarizer:
     """Reads a session's new exchanges into the ledger, decides where its
     segments end, and writes the summaries. One pass per session at a time."""
 
-    def __init__(self, ledger: Optional[ctxsum_store.Ledger] = None) -> None:
+    def __init__(self, ledger: Optional[ctxsum_store.Ledger] = None,
+                 collector: Optional[ctxsum_events.Collector] = None) -> None:
         self._ledger = ledger
         self._locks: Dict[str, asyncio.Lock] = {}
+        #: Reads the session's events from their stores (stage 2). ``None``
+        #: files no events; the summaries are then stage 1's.
+        self.collector = collector
 
     @property
     def ledger(self) -> ctxsum_store.Ledger:
@@ -587,9 +607,27 @@ class Summarizer:
             if cfg is None:
                 cfg = await asyncio.to_thread(store.daemon_config)
             result = await self._ingest(name, sdef, cfg, turn_ended, close)
+            if not result.get("skipped"):
+                # before the summaries: a segment that just closed is
+                # summarized with the events of its span
+                result["events"] = await self._collect(name, sdef)
             if result.get("closed") or close:
                 result["summaries"] = await self._summarize(name, cfg)
             return result
+
+    async def _collect(self, name: str, sdef, *, final: bool = False) -> Dict[str, Any]:
+        """File the session's events and attach them to segments. Never
+        raises: the conversation's summary does not depend on it."""
+        try:
+            if self.collector is None or sdef is None:
+                attached = await asyncio.to_thread(
+                    ctxsum_events.attach, name, self.ledger, final=final)
+                return {"new": 0, "updated": 0, "attached": attached, "errors": {}}
+            return await asyncio.to_thread(
+                self.collector.collect, name, sdef, self.ledger, final=final)
+        except Exception as exc:
+            log.exception("context summary: collecting events of %r failed", name)
+            return {"new": 0, "updated": 0, "attached": 0, "errors": {"collect": str(exc)[:200]}}
 
     async def _ingest(self, name: str, sdef, cfg: Dict[str, Any],
                       turn_ended: bool, close: bool) -> Dict[str, Any]:
@@ -739,9 +777,12 @@ class Summarizer:
 
     # caps on the clock -------------------------------------------------- #
     async def sweep(self, name: str, *, live: bool,
-                    cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                    cfg: Optional[Dict[str, Any]] = None, sdef=None) -> Dict[str, Any]:
         """Close the session's open segment when it has sat past the idle or
-        age cap, or when the session is gone (``live`` false)."""
+        age cap, or when the session is gone (``live`` false). With ``sdef``
+        the session's events are read once more before the segment is
+        summarized; a session that is gone leaves its unattached events to
+        its last segment."""
         async with self._lock(name):
             if cfg is None:
                 cfg = await asyncio.to_thread(store.daemon_config)
@@ -764,6 +805,7 @@ class Summarizer:
                 self.ledger.add_judgment, name, judge="cap", action=ACTION_CLOSE_AFTER,
                 now=now, segment_id=segment["id"], reason=cap)
             await self._close(name, segment["id"], cap, now, result)
+            result["events"] = await self._collect(name, sdef, final=not live)
             result["summaries"] = await self._summarize(name, cfg)
             return result
 
@@ -795,7 +837,10 @@ class Summarizer:
             digests = [r["digest"] for r in rows if not r["noise"]]
             current = await asyncio.to_thread(led.session_summary, name)
             goal = str(((current or {}).get("fields") or {}).get("goal") or "")
-            text, error, usage = await ask(segment_prompt(digests, goal, length), "segment")
+            events = ctxsum_events.prompt_lines(
+                await asyncio.to_thread(led.events, name, segment_id=segment["id"]))
+            text, error, usage = await ask(
+                segment_prompt(digests, goal, length, events), "segment")
             fields = segment_fields(parse_json(text) or {}) if text else None
             if fields is None:
                 error = error or "unparsable"
@@ -838,8 +883,25 @@ class Summarizer:
             summary = led.segment_summary(segment["id"])
             segments.append({**segment, "title": (summary or {}).get("title") or "",
                              "summarized": summary is not None})
+        events = led.events(name, limit=EVENTS_IN_VIEW)
+        counts: Dict[int, int] = {}
+        for event in led.events(name):
+            if event["segment_id"] is not None:
+                counts[event["segment_id"]] = counts.get(event["segment_id"], 0) + 1
+        for segment in segments:
+            segment["events"] = counts.get(segment["id"], 0)
         return {"session": name, "cursor": led.cursor(name),
-                "summary": led.session_summary(name), "segments": segments}
+                "summary": led.session_summary(name), "segments": segments,
+                "events": events, "unanswered": led.unanswered_events(name)}
+
+    def events_view(self, name: str, *, kind: Optional[str] = None,
+                    unanswered: bool = False, limit: int = 200) -> Dict[str, Any]:
+        led = self.ledger
+        rows = led.unanswered_events(name) if unanswered else led.events(name)
+        if kind:
+            rows = [r for r in rows if r["kind"] == kind]
+        return {"session": name, "events": rows[-limit:],
+                "unanswered": len(led.unanswered_events(name))}
 
     def segment_view(self, name: str, segment_id: int) -> Optional[Dict[str, Any]]:
         led = self.ledger
@@ -847,7 +909,8 @@ class Summarizer:
         if segment is None or segment["session"] != name:
             return None
         return {"segment": segment, "summary": led.segment_summary(segment_id),
-                "exchanges": led.exchanges(segment_id)}
+                "exchanges": led.exchanges(segment_id),
+                "events": led.events(name, segment_id=segment_id)}
 
 
 # --------------------------------------------------------------------------- #
@@ -866,6 +929,7 @@ class ContextSummaryClock:
         self.poll = poll
         self.settle = settle
         self._busy_seen: Dict[str, bool] = {}
+        self._defs: Dict[str, Any] = {}
         self._running: set = set()
         self._task: Optional[asyncio.Task] = None
         self._jobs: set = set()
@@ -911,8 +975,10 @@ class ContextSummaryClock:
         Status reads only; public for the tests."""
         due: List[Any] = []
         statuses: Dict[str, str] = {}
+        self._defs = {}
         for session in self.manager.list():
             name = session.sdef.name
+            self._defs[name] = session.sdef
             try:
                 status = session.status()
             except Exception:
@@ -951,7 +1017,8 @@ class ContextSummaryClock:
             if name in self._running or status == STATUS_BUSY:
                 continue
             live = status is not None and status != STATUS_EXITED
-            self._spawn(name, self.summarizer.sweep(name, live=live, cfg=cfg))
+            self._spawn(name, self.summarizer.sweep(
+                name, live=live, cfg=cfg, sdef=self._defs.get(name)))
 
 
 # --------------------------------------------------------------------------- #
@@ -1047,6 +1114,25 @@ async def h_segment(request: web.Request) -> web.Response:
     return web.json_response(view)
 
 
+async def h_events(request: web.Request) -> web.Response:
+    """The session's events, oldest first: ``kind`` filters by kind,
+    ``unanswered=1`` keeps the questions nobody has answered, ``limit`` takes
+    the newest (default 200, at most 1000)."""
+    summarizer: Summarizer = request.app["ctxsum"]
+    kind = request.query.get("kind") or None
+    if kind and kind not in ctxsum_store.EVENT_KINDS:
+        return _error("'kind' must be one of " + ", ".join(ctxsum_store.EVENT_KINDS))
+    try:
+        limit = max(1, min(int(request.query.get("limit") or 200), 1000))
+    except ValueError:
+        return _error("'limit' must be a number")
+    unanswered = (request.query.get("unanswered") or "").lower() in ("1", "true", "yes")
+    view = await asyncio.to_thread(
+        summarizer.events_view, request.match_info["name"], kind=kind,
+        unanswered=unanswered, limit=limit)
+    return web.json_response(view)
+
+
 async def h_judgments(request: web.Request) -> web.Response:
     summarizer: Summarizer = request.app["ctxsum"]
     try:
@@ -1087,13 +1173,18 @@ async def h_refresh(request: web.Request) -> web.Response:
 def install(app) -> None:
     """Routes plus the clock, started and stopped with the app. Needs
     ``app["manager"]``."""
-    summarizer = Summarizer()
+    # The stores are looked up at each pass: their routes may be installed
+    # after this one, and a daemon without one of them files no such events.
+    summarizer = Summarizer(collector=ctxsum_events.Collector(
+        threads=lambda: app.get("threads"), qa=lambda: app.get("qa"),
+        plans=lambda: app.get("plans")))
     app["ctxsum"] = summarizer
     app.router.add_get("/api/ctxsum", h_get)
     app.router.add_put("/api/ctxsum", h_put)
     app.router.add_get("/api/ctxsum/sessions/{name}", h_session)
     app.router.add_get("/api/ctxsum/sessions/{name}/segments/{segment}", h_segment)
     app.router.add_get("/api/ctxsum/sessions/{name}/judgments", h_judgments)
+    app.router.add_get("/api/ctxsum/sessions/{name}/events", h_events)
     app.router.add_post("/api/ctxsum/sessions/{name}/refresh", h_refresh)
 
     clock = ContextSummaryClock(app["manager"], summarizer)

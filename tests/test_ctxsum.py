@@ -910,7 +910,8 @@ def test_the_api_reads_settings_and_summaries_and_refreshes_by_hand(
             assert len(body["judgments"]) == 1
             assert (await client.get("/api/ctxsum/sessions/s1/judgments?limit=x")).status == 400
             body = await (await client.get("/api/ctxsum/sessions/unknown")).json()
-            assert body == {"session": "unknown", "cursor": None, "summary": None, "segments": []}
+            assert body == {"session": "unknown", "cursor": None, "summary": None, "segments": [],
+                            "events": [], "unanswered": []}
             assert (await client.post("/api/ctxsum/sessions/unknown/refresh")).status == 404
             body = await (await client.get("/api/ctxsum")).json()
             assert [c["session"] for c in body["sessions"]] == ["s1"]
