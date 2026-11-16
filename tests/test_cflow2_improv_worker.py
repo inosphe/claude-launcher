@@ -4194,7 +4194,14 @@ def _peer_review_loop(tmp_path):
 
     flow = {"cflow": 2, "name": "peer-review-route",
             "returns": {"rework": {"reason": "str?", "rework": "bool"}},
-            "nodes": {"peer-review": doc["nodes"]["peer-review"], "after": {"prompt": "after"}},
+            "nodes": {"peer-review": doc["nodes"]["peer-review"],
+                      # The changes path now runs review-invite before it
+                      # returns rework (claunch-u3hmg): the guest is chosen
+                      # from the answer, so the invite sits after the ask.
+                      # The helper carries a stub for it -- these tests are
+                      # about the unroutable choice, not the invite.
+                      "review-invite": {"prompt": "invite"},
+                      "after": {"prompt": "after"}},
             "body": [find(doc["procedures"]) or find(doc["body"]), "after"]}
     chart = frontend.compile_text(json.dumps(flow, ensure_ascii=False))
     runtime.start(chart, cwd=str(tmp_path), scope="m", caps={}, now=1.0)
@@ -4268,6 +4275,10 @@ def test_unroutable_review_options(tmp_path, monkeypatch, option, end):
     asks.route(pool_fn=_ambiguous_pool, deliver_fn=lambda *a: None, **kw)
     runtime.select("review-unrouted", option, "checked the board", **kw)
     st = runtime.status(tick=False, **kw)
+    # ``direct-changes`` returns rework straight from the choice, so it never
+    # reaches the loop's changes handler where review-invite now stands
+    # (claunch-u3hmg): the run is done there and asks nothing further. The
+    # other two break the loop, so they go on to the node after it.
     if end == "after":
         assert [t["label"] for t in st["tasks"]] == ["after"]
     else:
