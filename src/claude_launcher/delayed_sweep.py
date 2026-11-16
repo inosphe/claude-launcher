@@ -89,6 +89,23 @@ def no_watcher_message(row):
     return f"job is {status}, which no watcher is given to"
 
 
+def group_alive(pgid):
+    """Whether a process group ``pgid`` still has a member (POSIX; False elsewhere).
+
+    A group nobody may signal counts as alive, as ``pid_alive`` does for a pid."""
+    if os.name == "nt" or not pgid or pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def git(repo, *args):
     return subprocess.check_output(
         ["git", "-C", str(repo), *args], encoding="utf-8", errors="replace"
@@ -360,7 +377,11 @@ class Queue:
             db.execute("BEGIN IMMEDIATE")
             background_running = False
             for row in db.execute("SELECT * FROM jobs WHERE status='running'").fetchall():
-                live = row["pid"] and pid_alive(row["pid"])
+                # The runner leads its own process group (daemon ``spawn_runner``).
+                # A runner gone while its group still has members is a sweep still
+                # running without its reporter: retrying it now would run the same
+                # sweep twice (claunch-6oxg6 D). It is retried once the group is gone.
+                live = row["pid"] and (pid_alive(row["pid"]) or group_alive(row["pid"]))
                 spawning = not row["pid"] and row["available"] > time.time()
                 if live or spawning:
                     if row["priority"] >= 0:

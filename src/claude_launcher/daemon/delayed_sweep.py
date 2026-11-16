@@ -83,6 +83,34 @@ def runner_argv(python, ident, database, scratch):
             "run-one", "--job", ident, "--scratch", str(scratch)]
 
 
+def _detached():
+    """Popen arguments that keep the runner out of the daemon's lifetime.
+
+    POSIX: its own session, so it leads a process group of its own (``pgid ==
+    pid``) that the sweep's pytest tree inherits -- what ``Queue.claim`` probes
+    to tell a live tree from a dead one. Windows: a new process group."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
+
+
+async def spawn_runner(*argv, stdout, stderr, env):
+    """Start one job's runner as a ``subprocess.Popen``, not an asyncio process.
+
+    An asyncio subprocess transport kills its child when it is closed, and it
+    is closed when the daemon's loop and objects are torn down: a restart sent
+    the runner SIGKILL, the job went to ``retry`` ("runner interrupted") and
+    its pytest tree, orphaned to init, kept running with nobody to record its
+    result -- while the retry started a second copy of the same sweep
+    (claunch-6oxg6 D, reproduced: the runner is gone and the grandchild's
+    parent is the subreaper). A Popen in its own session outlives the daemon;
+    the next daemon sees its pid alive through ``Queue.claim``. Started in a
+    worker: fork/exec of a large process is not free."""
+    return await asyncio.to_thread(
+        subprocess.Popen, list(argv), stdin=subprocess.DEVNULL,
+        stdout=stdout, stderr=stderr, env=env, **_detached())
+
+
 def queue_command(database):
     """The command a watcher session runs to read the queue.
 
@@ -232,8 +260,20 @@ class Clock:
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.task
-        # An in-flight test keeps its pid-bound grant across daemon restarts.
-        # The next clock observes the persisted runner pid instead of rerunning it.
+        # An in-flight test keeps its pid-bound grant across daemon restarts:
+        # the runner is a detached Popen (``spawn_runner``), so nothing here
+        # stops it. The next clock observes the persisted runner pid (and its
+        # process group) instead of rerunning it.
+
+    def _reap(self):
+        """Collect an exited runner of this daemon.
+
+        An unreaped runner is a zombie, and ``kill(pid, 0)`` answers for a
+        zombie: ``Queue.claim`` would keep a crashed runner's job ``running``
+        until the daemon exited."""
+        poll = getattr(self.runner, "poll", None)
+        if callable(poll) and poll() is not None:
+            self.runner = None
 
     async def tick(self):
         # Everything below that touches the queue file, the config file or the
@@ -242,6 +282,7 @@ class Clock:
         # runs saturating it, ``queue.status()`` here was the most sampled frame
         # of 33 loop stalls (291.7 s, longest 45.9 s) while HTTP went
         # unanswered (claunch-6oxg6).
+        self._reap()
         queue = self.queue or await pools.background(Queue)
         needs_cfg = (self.batch and self.policy is None) or self.starve is None
         cfg = await pools.background(store.daemon_config) if needs_cfg else {}
@@ -347,7 +388,7 @@ class Clock:
         await asyncio.to_thread(_ensure_git_identity, env)
         try:
             with logfile.open("ab") as output:
-                self.runner = await asyncio.create_subprocess_exec(
+                self.runner = await spawn_runner(
                     *runner_argv(job["python"], job["id"], queue.database, scratch),
                     stdout=output, stderr=output, env=env)
             await pools.background(queue.spawned, job["id"], self.runner.pid)
