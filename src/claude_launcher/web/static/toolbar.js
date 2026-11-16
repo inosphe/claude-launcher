@@ -19,9 +19,32 @@
  * (the overflowed ones of the order without ROW_PINNED), so a narrower column
  * never makes any control wider: every width is one position on one ordered
  * list. */
-(() => {
-  const header = document.getElementById("term-header");
-  if (!header) return;
+globalThis.Toolbar = (() => {
+  /* One fitter per header. A canvas tile mounts a second copy of the header
+     (contract `claunch-canvas-view-mode-e6w1s` 4절 단계 A), and each copy
+     must give up its own space in its own column — a tile is 260px wide while
+     the session screen's bar is the whole window, so the two rows reach the
+     glyph and menu stages at different widths.
+
+     Everything below was written for the one header, so it read
+     `document.getElementById` and compared `.id`. A tile's controls carry
+     `data-sh` instead of `id` (an id may appear once per document), so the
+     lookups go through the mount and the comparisons through `key()` — which
+     is the name either way. */
+  const key = (el) => el.id || el.dataset.sh
+    || [...el.classList].find(c => c.startsWith("term-")) || "";
+
+  function apply(header) {
+  if (!header) return null;
+  /* This mount's control by name. On the session screen's bar the ids are the
+     page's own and `document.getElementById` is the same element; on a tile's
+     copy the ids are on the session screen's bar, so the lookup has to stay
+     inside this root or it would fit the wrong header. */
+  const bySh = (name) => header.querySelector(`[data-sh="${name}"]`);
+  const control = (name) => header.id ? document.getElementById(name) : bySh(name);
+  /* The bar's own elements: the `⋯` button and the menu are made here, not in
+     the template, so each mount gets one of its own. */
+  const hasIds = !!header.id;
   // Who gives up space first, first. Controls not named here (a control
   // added later) go before all of these, in reverse row order, so a new
   // control never pushes a named one out of its place. The title never
@@ -67,17 +90,20 @@
     "term-zoom-out": null, "term-zoom-in": null,
   };
   const more = document.createElement("button");
-  more.id = "term-more";
+  if (hasIds) more.id = "term-more";
+  else more.dataset.sh = "term-more";
   more.className = "term-btn hidden";
   more.type = "button";
   more.textContent = "⋯";
   more.title = "More session controls";
   more.setAttribute("aria-label", more.title);
   more.setAttribute("aria-expanded", "false");
-  more.setAttribute("aria-controls", "term-overflow-menu");
   header.append(more);
   const menu = document.createElement("div");
-  menu.id = "term-overflow-menu";
+  // The menu is per mount: two headers' menus must not be one popover.
+  if (hasIds) menu.id = "term-overflow-menu";
+  else menu.dataset.sh = "term-overflow-menu";
+  more.setAttribute("aria-controls", key(menu));
   menu.setAttribute("popover", "auto");
   menu.setAttribute("aria-label", "More session controls");
   document.body.append(menu);
@@ -158,7 +184,7 @@
   // does not press, because kill and archive end the session and a key that
   // walks the group must not fire them. Space or Enter presses, as on any
   // button.
-  const life = document.getElementById("term-life");
+  const life = control("term-life");
   const lifeSegments = () => (life ? [...life.querySelectorAll('[role="radio"]')] : []);
   const pressable = (b) => !b.disabled && !b.classList.contains("hidden") && !b.closest(".toolbar-overflow");
   function syncLifeTabstop() {
@@ -188,7 +214,7 @@
   // every tick, and each write is a mutation a page-watching extension pays
   // for (claunch-v87).
   function describe() {
-    const title = document.getElementById("term-title");
+    const title = control("term-title");
     if (title) {
       // The tooltip carries the full name a long title clips, and what a click does.
       const name = title.textContent.trim();
@@ -196,7 +222,7 @@
       if (title.title !== tip) title.title = tip;
     }
     for (const [id, icon] of Object.entries(icons)) {
-      const el = document.getElementById(id);
+      const el = control(id);
       if (!el) continue;
       if (icon === null) { if ("toolbarIcon" in el.dataset) delete el.dataset.toolbarIcon; }
       else if (el.dataset.toolbarIcon !== icon) el.dataset.toolbarIcon = icon;
@@ -216,9 +242,9 @@
   // controls it turned into glyphs. With `overflow`, the three stages.
   let squeeze = 0;
   let iconified = 0;
-  // An item's name in MINIMIZE_ORDER: its id, or for a group without one
-  // (the zoom pair) its `term-` class.
-  const key = (el) => el.id || [...el.classList].find(c => c.startsWith("term-")) || "";
+  // `key` (above) is an item's name in MINIMIZE_ORDER: its id, or its
+  // `data-sh` on a tile's copy, or for a group without either (the zoom pair)
+  // its `term-` class.
   function setSqueeze(t) {
     squeeze = t;
     header.style.setProperty("--tb-gap", `${GAP[0] - (GAP[0] - GAP[1]) * t}px`);
@@ -262,8 +288,8 @@
     describe();
     const shown = (el) => el && getComputedStyle(el).display !== "none";
     const items = [...header.children].flatMap(el => el.classList.contains("term-actions") ? [...el.children] : [el])
-      .filter(el => el !== more && el.id !== "term-details" && shown(el));
-    const details = document.getElementById("term-details");
+      .filter(el => el !== more && key(el) !== "term-details" && shown(el));
+    const details = control("term-details");
     const lane = shown(details) ? details : null;
     // What the row has left over at the squeeze it is in now, and every
     // visible item's width there, in one read. The pass this replaces wrote
@@ -299,9 +325,9 @@
     const rank = (el) => MINIMIZE_ORDER.indexOf(key(el));
     const byRank = (list) => [...list.filter(el => rank(el) < 0).reverse(),
       ...list.filter(el => rank(el) >= 0).sort((a, b) => rank(a) - rank(b))];
-    const movable = items.filter(el => el.id !== "term-title");
+    const movable = items.filter(el => key(el) !== "term-title");
     const glyphOrder = byRank(lane ? [...movable, lane] : movable);
-    const leaveOrder = byRank(movable.filter(el => !ROW_PINNED.has(el.id)));
+    const leaveOrder = byRank(movable.filter(el => !ROW_PINNED.has(key(el))));
     const slack = measure().room;
     if (slack < -0.5) {
       // 1. Squeeze. The row's room is linear in the squeeze — the column gap,
@@ -549,4 +575,25 @@
   new ResizeObserver(schedule).observe(header);
   document.fonts.ready.then(schedule);
   fit();
+  return { refit: schedule, fit, header, more, menu };
+  }
+
+  /* The session screen's bar, fitted on load as before. It is mounted by
+     app.js's `SessionHeader.boot()` before this script runs, so it is here;
+     `of()` below makes the fitter for it anyway if it was not (a harness that
+     loads this file alone, a page that mounts the header later). */
+  let fitted = apply(document.getElementById("term-header"));
+  /* Toolbar.of(host) is how a canvas tile gets a fitter for its own copy; it
+     is made on demand and kept, so two calls for one host are one fitter. */
+  const fitters = new WeakMap();
+  function of(host) {
+    const root = host && host.nodeType === 1
+      ? (host.matches(".term-header") ? host : host.querySelector(".term-header"))
+      : null;
+    if (!root) return null;
+    if (root.id === "term-header") return fitted || (fitted = apply(root));
+    if (!fitters.has(root)) fitters.set(root, apply(root));
+    return fitters.get(root);
+  }
+  return { of };
 })();

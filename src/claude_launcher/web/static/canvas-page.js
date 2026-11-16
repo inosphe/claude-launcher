@@ -28,15 +28,19 @@
                     re-login prompt instead of leaving a blank tile
                     (claunch-canvas-implement-lntx1.2).
 
-   What a tile shows in this stage is its session's STATE, not its program
-   (4절: 「내용은 상태 표시」). Attaching terminals is stage 3 and the daemon
-   route that fills a stopped tile is 3b, so this page opens no socket and
-   spends no channel — which is also why it stores a budget it does not yet
-   spend on streams: the LRU it applies today decides which TILES hold a slot,
-   and stage 3 hands the same slots to the sockets.
+   What a tile shows is its session itself: a real xterm over the tile's own
+   channel (4절 3단계), with the session's header mounted above it (session
+   A/B) so the reader reaches that session's controls from the tile. Attaching
+   follows contract 2.2 — `visit: false` (a tile nobody is reading is a
+   viewer, not a visit), `wake: false` for every automatic attach (opening a
+   canvas must not resurrect the held sessions in it), and `focused` for the
+   one tile the reader is on. A tile that cannot attach — over the budget,
+   held, exited, or refused — shows the daemon's last screen for it instead
+   (2.7 · 4절 3b), which is also all stage 1 could show.
 
    The canvas is one of two surfaces (2.1). While it is on screen it is the
-   active one and the pool it owns is active; `stop()` hands that back. */
+   active one and the pool it owns is active; `stop()` hands that back and
+   takes every tile's channel with it. */
 
 globalThis.CanvasPage = (() => {
   "use strict";
@@ -71,6 +75,14 @@ globalThis.CanvasPage = (() => {
   // every attached terminal, and `refresh()` — which runs after the page's own
   // dashboard poll — is what asks whether a tile is due.
   const SCREEN_EVERY_MS = 5000;
+  // How often a tile's HEADER is refreshed, by whether the reader is on that
+  // tile. The user's rule: the focused tile's header updates as the session
+  // screen's does, and the tiles the reader is not on are updated later (and
+  // drawn dimmed, which is what says so). Both are floors measured against the
+  // page's own dashboard tick, so the work is bounded by the tick rather than
+  // by a timer of this module's.
+  const HEADER_FOCUSED_MS = 2000;
+  const HEADER_BEHIND_MS = 5000;
   // How many sessions one request may carry. It is the daemon's own cap for
   // `POST /api/batch` (`BATCH_MAX` in daemon/api.py, and the page's copy in
   // app.js), which is the value 3b settled on for the screen-read route: the
@@ -118,7 +130,26 @@ globalThis.CanvasPage = (() => {
 
   function create(spec) {
     const s = spec || {};
-    hooks = { api: typeof s.api === "function" ? s.api : null };
+    hooks = {
+      api: typeof s.api === "function" ? s.api : null,
+      // The terminal itself: `terminal(spec)` builds one grid and its fit
+      // addon (xterm is the session screen's, not this module's), and
+      // `openChannel(name, opts)` / `setLinkFocus(link, on)` / `closeLink(link)`
+      // are the channel transport app.js already owns. They arrive here for
+      // the same reason `api` does: both files are separate scripts, and a
+      // tile must use the page's ONE channel protocol rather than a second
+      // one of its own (contract 2.2 「채널 프로토콜」).
+      terminal: typeof s.terminal === "function" ? s.terminal : null,
+      openChannel: typeof s.openChannel === "function" ? s.openChannel : null,
+      setLinkFocus: typeof s.setLinkFocus === "function" ? s.setLinkFocus : null,
+      // The session-scoped verbs the page already has, by name:
+      // `action(verb, session)`. A tile's header control passes its own
+      // tile's session, never whatever the session screen is attached to.
+      action: typeof s.action === "function" ? s.action : null,
+      // How many session terminals one control socket carries, as the daemon
+      // reports it (`/api/daemon`, contract 2.1 「상한 Tmax」).
+      maxChannels: typeof s.maxChannels === "function" ? s.maxChannels : null,
+    };
     return hooks;
   }
 
@@ -520,12 +551,47 @@ globalThis.CanvasPage = (() => {
       openInSessionScreen(name);
     });
     t.frame.lead.append(toScreen);
+    // The session's own header, mounted per tile (contract 4절 단계 A/B and
+    // the user's decision 「전부 넣고 ⋯ 오버플로에 맡긴다」). It sits ABOVE the
+    // tile's own SplitFrame head, where the session screen has it: the same
+    // bar, the same controls, fitted to this tile's column. The session
+    // screen's copy keeps the `term-*` ids; this one carries `data-sh`, so the
+    // two cannot reach each other's controls. A reduced harness with no
+    // SessionHeader simply has none.
+    if (globalThis.SessionHeader) {
+      t.headerHost = el("div", "canvas-tile-head");
+      try {
+        t.header = SessionHeader.mount(t.headerHost, { visible: true });
+        const title = t.header.find("term-title");
+        if (title) title.textContent = name;
+      } catch {
+        // No template in this page (a reduced harness): the tile keeps its
+        // SplitFrame head, which is where the name and the controls were.
+        t.header = null;
+      }
+      if (t.header) {
+        t.host.prepend(t.headerHost);
+        // The bar fits its own column (contract 4절 단계 B): toolbar.js keeps
+        // one fitter per mount, and this is the call that makes one for this
+        // tile. Without it the copy keeps its full row and overflows a 260px
+        // column instead of turning its controls into glyphs and a ⋯.
+        if (globalThis.Toolbar && typeof Toolbar.of === "function") {
+          try { Toolbar.of(t.headerHost); } catch { /* a reduced harness */ }
+        }
+        bindTileHeader(t);
+      }
+    }
     // What the session's program last painted, for a tile that is not
     // attached (2.7 · 4절 3b). Hidden until a read answers, so a tile with no
     // screen looks exactly as it did in 1단계: the state word alone.
     t.screen = el("pre", "canvas-tile-capture");
     t.screen.hidden = true;
-    t.frame.body.append(t.screen);
+    // The live grid (4절 3단계): a real xterm over the tile's own channel,
+    // not a rendered capture. Hidden until this tile is attached, and the
+    // capture above is what a stopped tile shows instead.
+    t.termHost = el("div", "canvas-tile-term");
+    t.termHost.hidden = true;
+    t.frame.body.append(t.screen, t.termHost);
     t.frame.body.append(el("div", "canvas-tile-state"));
     t.frame.grip.addEventListener("pointerdown", (ev) => startDrag(ev, t, "size"));
     t.frame.head.addEventListener("pointerdown", (ev) => startDrag(ev, t, "move"));
@@ -536,29 +602,376 @@ globalThis.CanvasPage = (() => {
     } else {
       pool.raise(name, node);
     }
+    // The session header names the tile already, so the frame's own title is
+    // the same word twice. The frame keeps the rest of its furniture (the
+    // grip, ⤢, A−/A+, ×), which is what a WINDOW has and a session bar does
+    // not; only the duplicated label goes.
+    if (t.header) {
+      const label = t.frame.lead.querySelector(".split-frame-title");
+      if (label) label.hidden = true;
+    }
     clampTile(t);
     paintState(t, pool.isSuspended(name));
     return t;
   }
 
-  function paintState(t, suspended) {
+  /* The controls on a tile's header, wired to THAT tile's session.
+
+     Only the verbs the page already takes a session for are reachable from a
+     tile: kill, hold, pause, archive, resume and pin all read their argument
+     (`killSession(name)`), so a press in a tile does what the same press does
+     in the session screen's bar, on the tile's own session. Everything else in
+     the bar acts on `currentName`, which on the canvas is whatever session the
+     session screen last showed — pressing it in a tile would act on a session
+     the reader is not looking at. Those open the session screen instead, where
+     they act on what is in front of the reader (the tile head's ⧉ does the
+     same thing for the whole bar).
+
+     This is a delegation, not a second set of listeners: the tile's copy has
+     no ids, so the page's own `$("term-kill")` bindings never reach it. */
+  const TILE_ACTIONS = {
+    "term-kill": (name) => hooks.action("kill", name),
+    "term-hold": (name) => hooks.action("hold", name),
+    "term-pause": (name) => hooks.action("pause", name),
+    "term-archive": (name) => hooks.action("archive", name),
+    "term-resume": (name) => hooks.action("resume", name),
+    "term-pin": (name) => hooks.action("pin", name),
+    "term-goto": (name) => openInSessionScreen(name),
+    "term-details": (name) => openInSessionScreen(name),
+  };
+  const TILE_OPENS_SCREEN = new Set([
+    "term-brief", "term-observer", "term-webdebug", "term-blockbar",
+    "term-procsbtn", "term-rebrief", "term-retro", "term-fork", "term-merge",
+    "term-idle-hold", "term-zoom-out", "term-zoom-level", "term-zoom-in",
+    "term-splitbtn", "term-simsbtn", "term-categorybtn", "term-chartbtn",
+    "term-clibtn", "term-wrapupbtn", "term-planbtn", "term-chatbtn",
+    "term-subprocbtn", "term-vmbtn", "term-qabtn", "term-threadsbtn",
+    "term-view", "term-reminder", "term-timer", "term-timer-skip",
+    "term-link", "term-conn", "term-scroll", "term-size",
+  ]);
+
+  function bindTileHeader(t) {
+    if (!t.header || t.headerBound) return;
+    t.headerBound = true;
+    const root = t.header.root;
+    if (!root || typeof root.addEventListener !== "function") return;
+    const sessionName = t.session;
+    root.addEventListener("click", (ev) => {
+      const el = ev.target && ev.target.closest ? ev.target.closest("[data-sh]") : null;
+      if (!el) return;
+      const name = el.dataset.sh;
+      const run = TILE_ACTIONS[name];
+      if (run) {
+        // A control that acts on this tile's session. The press is the tile's,
+        // so the tile comes forward first — the reader's next press should
+        // land on what they just acted on.
+        focusTile(sessionName);
+        if (hooks.action || name === "term-goto" || name === "term-details") run(sessionName);
+        return;
+      }
+      if (TILE_OPENS_SCREEN.has(name)) {
+        openInSessionScreen(sessionName);
+      }
+    });
+  }
+
+  /* The 「일시 정지」 badge over a tile that lost its budget slot (contract
+     2.1). It is the session window's own badge and its own text
+     (`FloatPool.PAUSE_TEXT`), so a reader meets the same words on both
+     surfaces; what differs is that here it hangs over a tile rather than a
+     floating window. Pressing it raises the tile, which is what puts it back
+     inside the budget (FloatPool.resume gives the slot up from the member
+     touched longest ago). */
+  function paintPause(box, on) {
+    if (!box || typeof box.appendChild !== "function") return;
+    const host = box.parentNode;
+    if (!host || !host.children) return;
+    // A direct child scan rather than `:scope > .canvas-tile-pause`: the
+    // harnesses run this module on a stub DOM that implements the selectors
+    // they need and nothing more, and a selector that silently matches
+    // nothing here would append a second badge on every repaint.
+    let badge = null;
+    for (const kid of host.children) {
+      if (kid.classList && kid.classList.contains("canvas-tile-pause")) {
+        badge = kid;
+        break;
+      }
+    }
+    if (!on) {
+      if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
+      return;
+    }
+    if (badge) return;
+    const fresh = el("div", "canvas-tile-pause");
+    fresh.appendChild(el("span", "win-pause-text",
+                        (pool.PAUSE_TEXT || "paused — press to resume")));
+    host.appendChild(fresh);
+  }
+
+  function paintState(t, suspended, opts) {
     if (!t || !t.frame) return;
+    const o = opts || {};
     const row = record(t.session);
     const word = stateWord(row);
     const box = t.frame.body.querySelector(".canvas-tile-state");
     if (box) {
-      box.textContent = suspended
-        ? `${word} · 예산 밖 — 누르면 자리를 되찾는다`
-        : word;
+      box.textContent = word;
       box.dataset.state = row ? (row.archived_at ? "archived" : row.status || "") : "missing";
     }
+    // A tile the budget took its slot from wears the same badge the session
+    // window does (FloatPool.PAUSE_TEXT, 2.1), and pressing it is that press:
+    // the tile comes back into the budget and the one touched longest ago
+    // gives its slot up. The tile's own state line stays the session's word,
+    // so the badge says "not drawing" without replacing what the session is.
+    paintPause(box, suspended);
     t.frame.lead.dataset.state = row ? (row.status || "") : "missing";
     t.frame.lead.title = row ? `${t.session} — ${word}` : `${t.session} — 이 데몬에 없는 세션`;
+    // The tile's header says the same thing the session screen's does: the
+    // name, and the state the bar's badge carries. `data-sh` rather than an
+    // id, because this is a copy (session-header.js).
+    //
+    // The focus rule (the user's: the focused tile's header updates as the
+    // session screen's does, the others later). A tile that is not the one
+    // being read keeps its last values until its own longer floor passes; the
+    // caller passes `header: true` when that has, and the dimmed bar is the
+    // visible sign that what it shows may be a few seconds old.
+    const mine = focused === t.session;
+    const since = Date.now() - (t.headerAt || 0);
+    const due = o.header !== false
+      && (mine ? since >= HEADER_FOCUSED_MS : since >= HEADER_BEHIND_MS);
+    if (t.header && due) {
+      t.headerAt = Date.now();
+      const title = t.header.find("term-title");
+      if (title && title.textContent !== t.session) title.textContent = t.session;
+      const badge = t.header.find("term-status");
+      if (badge) {
+        badge.textContent = word;
+        badge.dataset.state = row ? (row.archived_at ? "archived" : row.status || "") : "missing";
+      }
+      // Whether the row is focusable at all: a held or ended session's tile is
+      // a stopped window, and its bar says so the way the session screen's
+      // does — the badge carries the word, and the tile's own state line
+      // repeats it under the grid.
+      const bar = t.header.root;
+      if (bar) {
+        bar.classList.toggle("tile-held", !!(row && row.held_at));
+        bar.classList.toggle("tile-ended", !!(row && row.status === "exited" && !row.held_at));
+      }
+    }
   }
 
   /* ---------------------------------------------------------------- */
-  /* the screens of stopped tiles (2.7 「화면 읽기 라우트」 · 4절 3b)      */
+  /* the live grid (4절 3단계)                                          */
   /* ---------------------------------------------------------------- */
+
+  /* The budget's ceiling, from the daemon's own count (contract 2.1
+     「상한 Tmax」): one socket carries `max_channels`, of which the session
+     screen's own terminal takes one and two are held back, so a canvas may
+     attach at most `Tmax`. The fallback 13 is the page's arithmetic on the
+     default 16, kept for a daemon too old to report it. */
+  function tmax() {
+    let n = 16;
+    try {
+      const got = hooks.maxChannels ? Number(hooks.maxChannels()) : NaN;
+      if (Number.isFinite(got) && got > 0) n = got;
+    } catch { /* the page has not read /api/daemon yet */ }
+    return Math.max(1, n - 1 - 2);
+  }
+
+  /* Is this tile's session something a terminal can be attached to right
+     now? A record the daemon does not list is the `missing` of 2.2 (an ended
+     window, no retry). A held one is `held` — but only for an AUTOMATIC
+     attach: a press on the tile attaches with `wake: true`, and that is the
+     wake (2.4 「hold 타일 누름」), so the press path passes `wake` and gets
+     through. */
+  function attachable(t, wake) {
+    const row = record(t.session);
+    if (!row) return { ok: false, why: "missing" };
+    if (row.held_at && row.status === "exited" && !wake) {
+      return { ok: false, why: "held" };
+    }
+    return { ok: true, why: "" };
+  }
+
+  /* Attach this tile's grid to its session over the page's own channel.
+
+     Contract 2.2's three options are what make a canvas of tiles different
+     from a tab of terminals: `visit: false` (a tile nobody is reading is not
+     a visit), `wake: false` for an automatic attach (opening a canvas must
+     not resurrect every held session in it), and `focused` from the tile the
+     reader is actually on. `wake: true` is passed only from a press (2.4
+     「hold 타일 누름」).
+
+     `openChannel` is app.js's — the ONE channel transport, so a tile does not
+     grow a second protocol (contract 3절 「재사용」). With no transport (a
+     reduced harness, or a control socket that is down) the tile keeps its
+     capture: a stopped window is what 3b already draws. */
+  function attachTile(t, opts) {
+    if (!t || t.link || !hooks.openChannel || !hooks.terminal) return null;
+    const o = opts || {};
+    const state = attachable(t, !!o.wake);
+    if (!state.ok) {
+      t.attachError = state.why;
+      paintState(t, pool.isSuspended(t.session));
+      return null;
+    }
+    const term = hooks.terminal({ name: t.session, host: t.termHost });
+    if (!term) return null;
+    t.term = term;
+    const link = hooks.openChannel(t.session, {
+      focused: !!o.focused,
+      wake: !!o.wake,
+      visit: false,
+      // The seed is what the tile's wheel browses (contract 2.4 「시드」), and
+      // the daemon sends none on the alternate screen whatever is asked, so
+      // asking always is the same rule the session screen follows without a
+      // second attach later.
+      scrollback: true,
+    });
+    if (!link) {
+      // No transport to carry it (the control socket is down, or this page was
+      // given none): the grid that was just built would be a terminal nobody
+      // can feed, so it goes back rather than sitting idle in the tile.
+      try { term.dispose(); } catch { /* a stub with no dispose */ }
+      t.term = null;
+      return null;
+    }
+    t.link = link;
+    t.attachError = "";
+    term.setLink(link);
+    const focusedNow = () => focused === t.session;
+    // The size ownership the frames carry (contract 2.3): the grid tells the
+    // PTY its size only while it holds it, and `steal` is what a press on a
+    // tile sends to take it back from another viewer.
+    let owns = true;
+    const claim = (next) => { owns = !!next; term.setOwns(owns); };
+    t.view = TermView.create({
+      name: () => t.session,
+      term: () => t.term.grid,
+      fit: () => t.term.fit(),
+      focused: focusedNow,
+      pageFocused: () => !doc().hidden,
+      pageHidden: () => doc().hidden === true,
+      screen: () => active && !pool.isSuspended(t.session),
+      owns: {
+        owner: { get: () => owns, set: claim },
+        held: { get: () => true, set: () => {} },
+      },
+      status: (s) => paintTileStatus(t, s),
+      onExit: () => { t.attachedPid = null; paintState(t, pool.isSuspended(t.session)); },
+      refitSoon: (ms) => t.term.refitSoon(ms),
+      resync: () => t.term.ownSize(),
+      repaint: () => {
+        if (t.link && t.link.readyState === 1) t.link.send(JSON.stringify({ type: "repaint" }));
+      },
+      guard: (fn) => t.term.guard(fn),
+      scrollChip: () => {},
+      sizeChip: () => {},
+      input: () => {},
+      notice: () => {},
+      lineSync: () => {},
+      applyLineSync: () => {},
+      flush: () => {},
+      linkLog: () => {},
+      shutdown: () => {},
+      pong: () => {},
+    });
+    link.onmessage = (ev) => {
+      if (typeof ev.data !== "string") {
+        t.term.writeGrid(new Uint8Array(ev.data));
+        return;
+      }
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      t.view.handleFrame(msg);
+    };
+    link.onopen = () => {
+      t.termHost.hidden = false;
+      t.screen.hidden = true;
+      // The tile's own grid is what the PTY is sized to (contract 2.3): the
+      // first attach refits, and since no other viewer holds the size the
+      // daemon makes this tile the owner.
+      t.term.fit();
+      t.term.ownSize();
+    };
+    link.onclose = (ev) => {
+      t.link = null;
+      const code = ev && ev.code;
+      const why = String((ev && ev.reason) || "");
+      if (code === 1011) {
+        // `attach_error` reaches this tile as a refused channel
+        // (channelFrame's `_ended(1011, reason)`), and 2.2's two reasons are
+        // states, not prose: `missing` draws an ended window and never
+        // retries, `held` a stopped one a press wakes. Anything else keeps
+        // its sentence so the state word says what the daemon said.
+        t.attachError = why === "held" || why === "missing" ? why : (why || "refused");
+        detachTile(t, { keepTerm: false });
+        paintState(t, pool.isSuspended(t.session));
+        return;
+      }
+      if (code === 1006 && active) {
+        // The control socket went (2.2): one reattach for the pool, done
+        // where the socket's own `onopen` fires — never a per-tile retry.
+        t.needsReattach = true;
+      }
+    };
+    return link;
+  }
+
+  /* Take a tile's grid down. `keepTerm` leaves the xterm in place (the tile
+     keeps its last frame, the way the session window does when its link is
+     closed); otherwise the grid goes with the tile. */
+  function detachTile(t, opts) {
+    if (!t) return;
+    const o = opts || {};
+    const link = t.link;
+    t.link = null;
+    if (link) {
+      link.onmessage = null;
+      link.onopen = null;
+      link.onclose = null;
+      // `ChannelLink.close()` sends the `detach` and ends the channel; it
+      // does not touch the control socket under it (contract 2.2 「detached」).
+      try { link.close(); } catch { /* already gone */ }
+    }
+    t.view = null;
+    t.attachedPid = null;
+    if (!o.keepTerm && t.term) {
+      t.term.dispose();
+      t.term = null;
+    }
+    if (t.termHost) t.termHost.hidden = true;
+  }
+
+  /* The control socket came back (contract 2.2 「1006」): reattach the live
+     members of the pool, once, within the budget. No per-tile retry counter —
+     a tile either holds a slot or it does not, and the budget is what decides
+     which ones come back. */
+  function reattachAll() {
+    if (!active) return;
+    // Every channel is gone when the control socket was, so this is the
+    // restore path in full: the budget's members, no wake, no visit.
+    for (const [, t] of tiles) t.needsReattach = false;
+    restoreAttach();
+  }
+
+  /* A live `state` frame for this tile: the same word the session screen's
+     badge takes from it, so a tile's bar follows its session as it happens
+     rather than on the next dashboard tick. The rail's spelling is not in the
+     frame (it carries the bare status), so the badge says the status and the
+     record's fuller word lands on the next `paintState`. */
+  function paintTileStatus(t, status) {
+    if (!t || !status) return;
+    const live = { status };
+    const word = stateWord(live) || status;
+    const box = t.frame && t.frame.body.querySelector(".canvas-tile-state");
+    if (box) box.dataset.live = word;
+    if (!t.header) return;
+    const badge = t.header.find("term-status");
+    if (!badge) return;
+    badge.textContent = word;
+    badge.dataset.state = status;
+  }
 
   /* The route is the daemon's own capture — `GET /api/sessions/{name}/capture
      --format json` — which already meets the conditions 2.7 lists for a screen
@@ -641,6 +1054,10 @@ globalThis.CanvasPage = (() => {
     const now = Date.now();
     const due = [];
     for (const [name, t] of tiles) {
+      // A tile that is attached draws its own grid: asking the daemon for a
+      // capture of the same session would be a second, slower copy of what
+      // the channel is already delivering.
+      if (t.link) continue;
       // A session this daemon does not list has no screen to ask for — that
       // is the `missing` tile of 2.2, and it stays a state word.
       if (!record(name)) continue;
@@ -660,11 +1077,38 @@ globalThis.CanvasPage = (() => {
   function focusTile(name) {
     const t = tiles.get(name);
     if (!t) return;
+    const was = focused;
     focused = name;
     pool.raise(name, t.node);
     if (pool.isSuspended(name)) pool.resume(name);
-    for (const [key, other] of tiles) other.node.classList.toggle("focused", key === name);
+    for (const [key, other] of tiles) {
+      const mine = key === name;
+      other.node.classList.toggle("focused", mine);
+      // Exactly one tile is focused (contract 2.4), and the daemon is told:
+      // a channel that is not the one being read does not count as somebody
+      // looking, and a tile that has just become the focused one starts its
+      // visit. Two tiles' statuses are enough -- the one that lost focus and
+      // the one that gained it -- so the rest are left alone.
+      if ((mine || key === was) && other.link && hooks.setLinkFocus) {
+        hooks.setLinkFocus(other.link, mine);
+      }
+    }
+    // A tile the reader just pressed has to be showing something: attach it
+    // if it is not, and wake a held session because a press is what asks.
+    if (!t.link) attachTile(t, { focused: true, wake: true });
+    else if (hooks.setLinkFocus) hooks.setLinkFocus(t.link, true);
     syncBudget();
+    // Focus moved, so the new tile's header is read at once rather than
+    // waiting out its own floor: the reader is looking at it, and the value
+    // they see has to be the one the session screen would show. The tile that
+    // lost focus keeps what it has until its longer floor passes (`paintState`
+    // reads the focus on every call), which is the delay the dimmed bar
+    // promises.
+    paintState(t, pool.isSuspended(name), { header: true });
+    if (was && was !== name) {
+      const prev = tiles.get(was);
+      if (prev) paintState(prev, pool.isSuspended(was), { header: true });
+    }
     savePreset();
   }
 
@@ -683,12 +1127,36 @@ globalThis.CanvasPage = (() => {
       t.maxed = false;
     }
     paintBox(t);
+    // ⤢ changes the column as much as a drag does, so the header refits and
+    // the grid re-measures here too.
+    refitTile(t);
     savePreset();
   }
 
+  /* Re-measure one tile after its box changed: the header gives up or takes
+     back space in the new column (4절 단계 B), and the grid asks the PTY for
+     the new cols/rows (contract 2.3, one frame per settle). */
+  function refitTile(t) {
+    if (!t) return;
+    if (t.header && globalThis.Toolbar && typeof Toolbar.of === "function") {
+      try {
+        const fit = Toolbar.of(t.headerHost);
+        if (fit && typeof fit.refit === "function") fit.refit();
+      } catch { /* a reduced harness */ }
+    }
+    if (t.term) t.term.refitSoon(60);
+  }
   function closeTile(name) {
     const t = tiles.get(name);
     if (!t) return;
+    // The grid goes before the node: a channel left attached to a tile that
+    // is no longer on the canvas is a viewer nobody is looking at, which is
+    // exactly what the daemon's viewer count is not supposed to hold.
+    detachTile(t, { keepTerm: false });
+    if (t.header) {
+      try { t.header.unmount(); } catch { /* the harness has no mounts */ }
+      t.header = null;
+    }
     // forget() before unregister(): the tile is gone from the canvas, so
     // nothing about it may be resumed by a later sync.
     pool.forget(name);
@@ -731,6 +1199,10 @@ globalThis.CanvasPage = (() => {
       t.node.classList.remove("moving", "sizing");
       globalThis.removeEventListener("pointermove", move);
       globalThis.removeEventListener("pointerup", up);
+      // The box changed, so two things have to be measured again: the header
+      // gives up or takes back space in the new column (4절 단계 B), and the
+      // grid asks the PTY for the new cols/rows (2.3, one frame per settle).
+      if (kind === "size") refitTile(t);
       savePreset();
     };
     globalThis.addEventListener("pointermove", move);
@@ -742,11 +1214,21 @@ globalThis.CanvasPage = (() => {
   /* budget                                                             */
   /* ---------------------------------------------------------------- */
 
+  /* The budget's slots are the channels (contract 2.1: the LRU decides which
+     tiles hold a slot, and a slot is what a terminal costs). So a tile that
+     loses its slot gives back its channel — the daemon stops holding a viewer
+     nobody is drawing — and a tile that regains one attaches, with
+     `wake: false`: coming back into the budget is not a press. */
   function syncBudget() {
     if (!board) return null;
     pool.setActive(active);
     const out = pool.sync({ budget: budget() });
-    for (const [key, t] of tiles) paintState(t, pool.isSuspended(key));
+    for (const [key, t] of tiles) {
+      const suspended = pool.isSuspended(key);
+      paintState(t, suspended);
+      if (suspended && t.link) detachTile(t, { keepTerm: true });
+    }
+    if (active) restoreAttach();
     drawCount();
     return out;
   }
@@ -796,9 +1278,43 @@ globalThis.CanvasPage = (() => {
     }
     focused = (current() && current().focus && tiles.has(current().focus))
       ? current().focus : "";
-    for (const [key, t] of tiles) t.node.classList.toggle("focused", key === focused);
+    for (const [key, t] of tiles) {
+      t.node.classList.toggle("focused", key === focused);
+      // A restored canvas attaches with `wake: false` and `visit: false`
+      // (contract 2.2 「복원·프리셋 전환」): opening a canvas is not a reason
+      // for every held session in it to run, and a tile nobody has read is not
+      // a visit. The budget decides which ones attach at all, so this loop
+      // runs after `syncBudget` below.
+      t.needsReattach = false;
+    }
     syncBudget();
+    restoreAttach();
     drawHead();
+  }
+
+  /* Attach the tiles that hold a budget slot and are not attached yet. This is
+     the restore path (2.2): no wake, no visit, focused only for the one tile
+     the preset says was focused. A tile that is over the budget attaches
+     nothing until the LRU gives it a slot back, and a held session is left
+     held (`held` is drawn as a stopped window a press wakes). */
+  function restoreAttach() {
+    if (!active) return;
+    // The cap counts channels this SOCKET carries, not tiles on the board: a
+    // tile that is already attached holds one, and leaving it out of the count
+    // would let a board of N attached tiles add Tmax more.
+    let used = 0;
+    for (const [, t] of tiles) if (t.link) used += 1;
+    const cap = tmax();
+    // Most recently used first, so the tiles that attach are the ones the
+    // preset says the reader touched last (2.1 「순서」).
+    const order = pool.order();
+    for (const name of order) {
+      if (used >= cap) break;
+      const t = tiles.get(name);
+      if (!t || t.link) continue;
+      if (pool.isSuspended(name)) continue;
+      if (attachTile(t, { focused: name === focused, wake: false })) used += 1;
+    }
   }
 
   function switchTo(id) {
@@ -822,8 +1338,17 @@ globalThis.CanvasPage = (() => {
     project = want;
     active = true;
     pool.setActive(true);
-    if (changed) loadPresets();
-    placePreset();
+    if (changed) {
+      loadPresets();
+      placePreset();
+    } else {
+      // The same canvas coming back on screen: the tiles kept their frames
+      // when `stop()` took their channels away, so the budget is re-applied
+      // (which is also what reattaches them) instead of rebuilding the board.
+      syncBudget();
+      restoreAttach();
+      drawHead();
+    }
   }
 
   function stop() {
@@ -831,11 +1356,11 @@ globalThis.CanvasPage = (() => {
     savePreset();
     active = false;
     pool.setActive(false);
-    // The tiles keep their DOM and their last state, and the pool counts none
-    // of them as open (`FloatPool.apply` answers 0 for a surface that is not
-    // active), so nothing here works for a page nobody is looking at. No badge
-    // goes up: the suspended class says a tile lost its slot to the budget,
-    // and this one has only left the screen.
+    // Leaving the page takes every tile's channel with it (contract 2.1: a
+    // surface nobody is looking at keeps no link — the same rule the session
+    // screen's parked sockets follow). The tiles keep their DOM and their last
+    // frame; coming back attaches them again with `wake: false`.
+    for (const [, t] of tiles) detachTile(t, { keepTerm: true });
   }
 
   /* Is the canvas the surface on screen? The one question app.js asks this
@@ -866,14 +1391,24 @@ globalThis.CanvasPage = (() => {
     location.hash = "#/s/" + encodeURIComponent(name);
   }
 
-  /* Repaint from the dashboard's poll, with no request of its own — and ask
-     for the screens that are due on the same tick (2.7: a tile reads at most
-     once per `SCREEN_EVERY_MS`). The read is not awaited: this call is the
-     dashboard's tick, and a canvas that made it wait on five screens would
-     hold up everything else the tick draws. */
+  /* Repaint from the dashboard's poll, with no request of its own.
+
+     A tile that holds a channel is drawing its own live grid, so it asks for
+     no capture: the read exists for a tile that is stopped (over the budget,
+     held, exited, or refused), and for those it is still at most once per
+     `SCREEN_EVERY_MS`. The read is not awaited: this call is the dashboard's
+     tick, and a canvas that made it wait on five screens would hold up
+     everything else the tick draws. */
   function refresh() {
     if (!active || doc().hidden === true) return;
-    for (const [key, t] of tiles) paintState(t, pool.isSuspended(key));
+    for (const [key, t] of tiles) {
+      const suspended = pool.isSuspended(key);
+      paintState(t, suspended, { header: true });
+      // A tile over the budget is a picture: it asks nothing of the daemon
+      // (contract 2.1, and the timers/procs the session rail also skips for a
+      // session that is not drawing). What it shows is its last frame.
+      if (suspended) t.readAt = Date.now();
+    }
     fillAddPick();
     drawCount();
     readScreens();
@@ -884,6 +1419,9 @@ globalThis.CanvasPage = (() => {
     // over through a spec rather than read off a global.
     create,
     open, stop, covers, openTile, refresh, closeTile, focusTile, switchTo,
+    // The control socket came back: app.js calls this from its `onopen`
+    // (contract 2.2 「1006」), which is the ONE place a canvas reattaches.
+    reattach: reattachAll,
     // Readable from outside; written only through the verbs above.
     get project() { return project; },
     get preset() { return (current() || {}).name || ""; },

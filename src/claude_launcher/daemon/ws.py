@@ -183,6 +183,18 @@ class ViewerState:
     overlay: Overlay = dataclasses.field(default_factory=Overlay)
     overlay_bytes: bool = False
     expiry: Optional["asyncio.Task[None]"] = None
+    #: Whether this viewer's visit has been recorded and not yet closed. A
+    #: plain attach stamps it as it opens (``visit``); a canvas tile attaches
+    #: with ``visit: false`` and stamps only if it is later made the focused
+    #: tile, so a browse-only viewer archives nothing (contract
+    #: `claunch-canvas-view-mode-e6w1s` 2.4 「방문 기록」). Both edges read
+    #: this one flag, so no attach can close a visit it never opened.
+    visit_open: bool = False
+    #: Whether a visit may still be started by a later ``focus`` frame. Only
+    #: a viewer that deferred its visit on the way in has one owed to it: an
+    #: ordinary attach already stamped, and would otherwise stamp again on
+    #: every focus it gained.
+    visit_on_focus: bool = False
 
 
 def _wants_overlay(request: web.Request) -> bool:
@@ -462,6 +474,8 @@ async def attach_terminal(
     want_scrollback: bool,
     overlay: bool,
     steal: bool = False,
+    focused: bool = True,
+    visit: bool = True,
 ) -> None:
     """Attach ``ws`` to ``session`` and serve it until one of them ends.
 
@@ -474,13 +488,24 @@ async def attach_terminal(
     The caller owns the socket: it registers and closes it, and it writes
     the connection record. This owns the attachment.
     """
-    queue = session.subscribe()
+    queue = session.subscribe(focused=focused)
     # Someone is looking at this session. This route is the only way to watch
     # one — the web terminal and `claunch attach` both arrive here — so this
     # is where a visit is, and the rail's "last looked in" line is stamped on
     # the socket's two edges rather than on a timer.
-    session.note_visit()
-    state = ViewerState(focus_token=queue, overlay_bytes=overlay)
+    #
+    # The canvas' tiles are the exception, and they say so: a tile showing a
+    # session nobody is reading is a viewer, not a visit (contract
+    # `claunch-canvas-view-mode-e6w1s` 2.4 「방문 기록」). The record is stamped
+    # only for a viewer that asked for it — and, for the closing stamp below,
+    # only for one that was stamped on the way in, so no attach can leave a
+    # visit behind that it did not start.
+    if visit:
+        session.note_visit()
+    state = ViewerState(
+        focus_token=queue, overlay_bytes=overlay, visit_open=visit,
+        visit_on_focus=not visit,
+    )
     # Whose window the PTY follows: this one when it asked (attach) or when
     # nobody holds the size. Otherwise this viewer mirrors the owner's grid
     # until it steals it.
@@ -613,8 +638,11 @@ async def attach_terminal(
         session.set_viewer_focused(queue, False)
         session.unsubscribe(queue)
         # ...and the visit ended now, not when it started. A tab open all
-        # afternoon would otherwise report this morning.
-        session.note_visit()
+        # afternoon would otherwise report this morning. Only a viewer that
+        # has a visit open leaves one: a tile that never took focus never
+        # opened one (contract 2.4).
+        if state.visit_open:
+            session.note_visit()
 
 
 # --------------------------------------------------------------------------- #
@@ -1145,6 +1173,16 @@ async def _handle_control(
         # state. Attachment alone therefore does not say which terminal is
         # currently visible to a person.
         if state.focus_token is not None:
-            session.set_viewer_focused(
-                state.focus_token, bool(msg.get("focused"))
-            )
+            gained = bool(msg.get("focused"))
+            session.set_viewer_focused(state.focus_token, gained)
+            # A canvas tile that attached as a browse-only viewer starts its
+            # visit when it becomes the focused tile, which is the moment a
+            # person is actually reading it (contract
+            # `claunch-canvas-view-mode-e6w1s` 2.4 「방문 기록」: 시작 기록은
+            # focused가 되는 시점). Only the first such focus stamps: a tile
+            # the reader moves away from and back to keeps the one visit open
+            # until its channel ends.
+            if gained and state.visit_on_focus and not state.visit_open:
+                state.visit_on_focus = False
+                state.visit_open = True
+                session.note_visit()
