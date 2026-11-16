@@ -2918,7 +2918,7 @@ _LIVE_KEYS = (
     "cflow_ping", "cflow_ping_interval", "cflow_ping_message",
     # read by /api/model-prices on every dashboard poll (claunch-efihh)
     "model_price_currency",
-    "cflow_events", "prompter_url",
+    "cflow_events", "cflow_child_gate_close", "prompter_url",
     "qa_nudge", "qa_nudge_min_confidence", "qa_nudge_cooldown",
     # read by daemon/session_shells.py at each shell activity nudge
     "shell_activity_nudge", "shell_activity_nudge_cooldown",

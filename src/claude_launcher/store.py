@@ -520,6 +520,13 @@ DAEMON_DEFAULTS = {
     # driver to a crash (told once, at the exit, to the live parent only).
     # Read LIVE like the reminder keys.
     "cflow_events": True,
+    # Gate-closed lines for every child (claunch-xznwr): the cflow watch board
+    # keeps a close-only subscription row from each parent to each live or
+    # held child, in the parent's loops.json, so a child's gate that closes --
+    # answered, picked, or cancelled by a timeout -- is told to the parent once
+    # and survives a daemon restart. Off: only explicit subscribe rows remain.
+    # Read LIVE on every watch tick.
+    "cflow_child_gate_close": True,
     # Kill-on-end: when the same clock sees a finished ONE-SHOT run (status
     # done, no recur, no pending next start), the daemon records a final
     # "session ended" block into the driving session's own transcript (durably

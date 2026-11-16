@@ -4132,6 +4132,10 @@ def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str]) ->
         "move/report request with flow_move(decision approve|deny, scope="
         + repr(session) + ", reason=...). The user may still answer them -- if you "
         "leave one, it stays on their dashboard.",
+        "note: when the gate closes -- answered by anyone, or cancelled by a "
+        "timeout -- a `" + session + " gate closed: ...` line reaches you from "
+        "cflow watch (unless the daemon key cflow_child_gate_close is off); "
+        "there is no need to poll for it.",
         f"read it yourself: claunch cflow2 status -t {session} --json",
         "---",
     ])
