@@ -8809,6 +8809,10 @@ async function refreshCflow2Rail() {
   } catch {
     return;
   }
+  // A daemon still restoring its fleet lists only the sessions it has loaded
+  // so far (`partial`, claunch-3jw1i). That is not this page's rail: the
+  // cache and the gates keep what the last whole answer said.
+  if (gateFeedPartialNote("v2", data)) return;
   const rows = (data && data.rows) || {};
   const sig = JSON.stringify(rows);
   cflow2RailCache = rows;
@@ -14248,6 +14252,9 @@ async function refreshCflow() {
   } catch {
     return;
   }
+  // The same list from a daemon still restoring its fleet is a part of the
+  // runs (`partial`, claunch-3jw1i): nothing is taken from it.
+  if (gateFeedPartialNote("v1", data)) return;
   const runs = data.runs || [];
   cflowCache = runs;
   if (typeof syncSessionResourceButtons === "function") syncSessionResourceButtons();
@@ -26855,6 +26862,38 @@ function noteRailReconnect() {
   railClockSkew = null;
 }
 
+/* A daemon answers before its restart has loaded every session record
+   (claunch-9akgh), and for that stretch the rail and the v1 run list are
+   built from the part of the fleet loaded so far; both answers then carry
+   `partial: true` (api.fleet_partial).
+
+   The gate channel reads "not in the list" as "the request is gone"
+   (gateHistorySync): it settles the history row and forgets the request's
+   Hide, read, Remind and first-load-quiet marks. On a partial list that
+   settled every gate whose session had not been loaded yet, and the next
+   whole answer listed them again with no marks left -- so a card the reader
+   had put away days earlier came back after each daemon restart
+   (claunch-3jw1i: a killed session's ask opened 91 hours before, back on
+   screen minutes after a restart).
+
+   So a partial answer is not an answer about the gates. Each poll notes
+   whether its last answer was partial; while either was, no records are
+   handed over (runGateFeed), and the poll leaves its cache as the last whole
+   answer made it. A page opened during the restore therefore takes its
+   kind's first answer from the first whole list, and the requests already
+   waiting stay quiet as on any other load. Returns true for a partial
+   answer. */
+const gateFeedPartial = new Set();   // "v1" / "v2": that poll's last answer was partial
+
+function gateFeedPartialNote(feed, data) {
+  if (data && data.partial === true) {
+    gateFeedPartial.add(feed);
+    return true;
+  }
+  gateFeedPartial.delete(feed);
+  return false;
+}
+
 /* The two polls each hand the channel the whole set: one feed, so neither
    settles the other's records as gone. `feed` names the poll that is
    answering ("v1" the cflow poll, "v2" the rail poll): the "ask" kind is fed
@@ -26862,6 +26901,10 @@ function noteRailReconnect() {
    rather than of whichever arrives first (claunch-0a5nk.1.1.1). */
 function runGateFeed(feed) {
   if (typeof runGateSync !== "function") return;
+  // One merged set from two caches: while either poll's last answer was a
+  // part of the fleet, the set is a part too, and handing it over would
+  // settle every request it does not list (gateFeedPartialNote).
+  if (gateFeedPartial.size) return;
   const { pending, settled } = personGateRecords();
   runGateSync(pending, settled, feed);
 }

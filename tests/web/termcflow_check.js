@@ -111,9 +111,13 @@ new Function(
      "sessionInfoTooltip",
      "termCflowAnswers", "termCflowQuestion", "cf2LimitPresses", "termCflow2Answers",
      "termCflow2Question", "sessionLineOnPage", "runGateKindWord", "termCflowView", "pressGateAnswer", "renderTermCflow",
-     "personGateRecords", "railOpenedSecs", "runGateFeed", "gateSessionState",
+     "personGateRecords", "railOpenedSecs", "gateFeedPartialNote", "runGateFeed",
+     "gateSessionState",
      "gateSessionLink", "gateSessionStateSet", "refreshGateSessionStates"]
     .map(slice).join("\n") + `
+// Which poll's last answer was partial (claunch-3jw1i); app.js declares it
+// beside gateFeedPartialNote, outside any function the slicer can take.
+const gateFeedPartial = new Set();
 let gateFed = null;
 function runGateSync(pending, settled) { gateFed = { pending, settled }; }
 Object.assign(exports, {
@@ -123,7 +127,9 @@ Object.assign(exports, {
   gateSessionLink,
   refreshGateSessionStates,
   runGateFeed,
+  gateFeedPartialNote,
   gateFed: () => gateFed,
+  clearGateFed: () => { gateFed = null; },
   refits: () => refits,
   actions: () => actions,
   asked: () => asked,
@@ -911,6 +917,26 @@ const RUN = {
     ctx.setSessions([]);
     ctx.runGateFeed();
     check("gates: the feed hands the channel the whole set",
+          ctx.gateFed() && ctx.gateFed().pending.length === 4, ctx.gateFed());
+
+    /* A daemon still restoring its fleet answers with a part of it
+       (claunch-3jw1i): that answer says nothing about the gates, and while
+       either poll's last answer is partial the channel is handed nothing. */
+    ctx.clearGateFed();
+    check("gates: a partial answer is noted as partial",
+          ctx.gateFeedPartialNote("v2", { rows: {}, partial: true }) === true);
+    ctx.runGateFeed();
+    check("gates: a partial feed hands the channel nothing", ctx.gateFed() === null,
+          ctx.gateFed());
+    check("gates: the other poll's whole answer does not clear it",
+          ctx.gateFeedPartialNote("v1", { runs: [] }) === false);
+    ctx.runGateFeed();
+    check("gates: one partial poll still holds the feed", ctx.gateFed() === null,
+          ctx.gateFed());
+    check("gates: a whole answer from the same poll clears it",
+          ctx.gateFeedPartialNote("v2", { rows: {} }) === false);
+    ctx.runGateFeed();
+    check("gates: the feed runs again after the whole answer",
           ctx.gateFed() && ctx.gateFed().pending.length === 4, ctx.gateFed());
 
     /* An archived session's run raises no card (claunch-6vq2m): s1065's
