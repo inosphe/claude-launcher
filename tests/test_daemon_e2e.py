@@ -884,6 +884,15 @@ def test_api_cflow_monitoring(home, tmp_path, monkeypatch):
         return original_cflow_entry(*args, **kwargs)
 
     monkeypatch.setattr(api_mod, "_cflow_entry", tracked_cflow_entry)
+    # The sessions' and the query's directories resolve through realpath:
+    # off the loop as well (claunch-6oxg6.1). Tracked only from here on --
+    # the run setup below resolves on this thread, before any loop exists.
+    resolve_threads = []
+    original_resolve = api_mod.cflow_state.resolve_cwd
+
+    def tracked_resolve(*args, **kwargs):
+        resolve_threads.append(threading.get_ident())
+        return original_resolve(*args, **kwargs)
 
     (tmp_path / "wf.yaml").write_text(
         "name: demo\nsteps:\n  one:\n    instructions: do one\n    next: two\n"
@@ -899,6 +908,7 @@ def test_api_cflow_monitoring(home, tmp_path, monkeypatch):
         app = build_app(mgr, "sekrit", started_at=time.monotonic())
         client = TestClient(TestServer(app))
         await client.start_server()
+        monkeypatch.setattr(api_mod.cflow_state, "resolve_cwd", tracked_resolve)
         try:
             bearer = {"Authorization": "Bearer sekrit"}
             resp = await client.get("/api/cflow")
@@ -964,6 +974,15 @@ def test_api_cflow_monitoring(home, tmp_path, monkeypatch):
             mgr.create(SessionDef(name="idle1", harness="py", cwd=str(other)))
             resp = await client.get("/api/cflow", headers=bearer)
             assert len((await resp.json())["runs"]) == 2
+            resolve_threads.clear()
+            resp = await client.get(
+                "/api/cflow", params={"cwd": str(tmp_path)}, headers=bearer
+            )
+            assert resp.status == 200
+            # Three sessions' directories and the query's were resolved, and
+            # none of it on the loop's thread.
+            assert len(resolve_threads) >= 4
+            assert event_thread not in resolve_threads
 
             # The scope arrives from the query string and goes on to BE a
             # directory name, so it is checked before anything opens a path

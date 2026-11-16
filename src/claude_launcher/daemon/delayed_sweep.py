@@ -215,7 +215,12 @@ class Clock:
         self.queue = queue
         self.poll = poll
         self.task = None
-        self.runner = None
+        #: Every runner this daemon started and has not reaped yet. More than
+        #: one is normal: ``Queue.claim`` hands out a repair while a
+        #: background runner is still going, and a single slot lost the
+        #: first Popen, so its exit was never collected (claunch-hxgd6). A
+        #: list because a test's stand-in runner need not be hashable.
+        self.runners: list = []
         self.window = window
         #: True: group background merges into batches and watch each with a child session.
         self.batch = batch
@@ -266,14 +271,18 @@ class Clock:
         # process group) instead of rerunning it.
 
     def _reap(self):
-        """Collect an exited runner of this daemon.
+        """Collect every exited runner of this daemon.
 
         An unreaped runner is a zombie, and ``kill(pid, 0)`` answers for a
         zombie: ``Queue.claim`` would keep a crashed runner's job ``running``
         until the daemon exited."""
-        poll = getattr(self.runner, "poll", None)
-        if callable(poll) and poll() is not None:
-            self.runner = None
+        alive = []
+        for runner in self.runners:
+            poll = getattr(runner, "poll", None)
+            if callable(poll) and poll() is not None:
+                continue
+            alive.append(runner)
+        self.runners = alive
 
     async def tick(self):
         # Everything below that touches the queue file, the config file or the
@@ -388,10 +397,11 @@ class Clock:
         await asyncio.to_thread(_ensure_git_identity, env)
         try:
             with logfile.open("ab") as output:
-                self.runner = await spawn_runner(
+                runner = await spawn_runner(
                     *runner_argv(job["python"], job["id"], queue.database, scratch),
                     stdout=output, stderr=output, env=env)
-            await pools.background(queue.spawned, job["id"], self.runner.pid)
+            self.runners.append(runner)
+            await pools.background(queue.spawned, job["id"], runner.pid)
         except Exception as exc:
             await pools.background(queue.finish, job["id"], "retry", detail=str(exc))
 

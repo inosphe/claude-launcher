@@ -92,6 +92,20 @@ def pack_entries(sdef) -> List[dict]:
     return out
 
 
+class _SdefView:
+    """A session as :func:`refresh_packs` reads it, pinned to one definition.
+
+    ``session.sdef`` is replaced on the loop while :meth:`SessionReminderService.
+    read_packs` runs in a worker thread; reading through this keeps the
+    refresh on the definition the caller took.
+    """
+
+    __slots__ = ("sdef",)
+
+    def __init__(self, sdef) -> None:
+        self.sdef = sdef
+
+
 def pack_key(entries: List[dict]) -> tuple:
     """The pack source's position key: which packs, with which text.
 
@@ -238,6 +252,27 @@ def pack_section(entries: List[dict], notices: List[dict]) -> List[str]:
     return lines
 
 
+#: ``text -> digests.text_digest(text)`` for the stances the role source reads.
+#: Every tick reads every live session's roles on the event loop (the roster
+#: is the loop's in-memory state, so the read stays there), and the same few
+#: stances repeat across hundreds of sessions: hashing each one again per
+#: session per poll showed up in loop-stall samples (claunch-6oxg6.1). The
+#: function is pure, so a memo changes nothing but the cost. Bounded: a
+#: vocabulary edit mints a new text and the old one is never asked for again.
+_STANCE_DIGESTS: Dict[str, str] = {}
+_STANCE_DIGESTS_MAX = 512
+
+
+def _stance_digest(text: str) -> str:
+    hit = _STANCE_DIGESTS.get(text)
+    if hit is None:
+        hit = digests.text_digest(text)
+        if len(_STANCE_DIGESTS) >= _STANCE_DIGESTS_MAX:
+            _STANCE_DIGESTS.clear()
+        _STANCE_DIGESTS[text] = hit
+    return hit
+
+
 def role_entries(name: str, manager, mesh_mgr, *, session=None) -> List[dict]:
     """Resolved roles currently held by one local session.
 
@@ -270,11 +305,11 @@ def role_entries(name: str, manager, mesh_mgr, *, session=None) -> List[dict]:
                         # and a change to them is a change of position.
                         "subroles": list(getattr(member, "subroles", None) or ()),
                         "stance": stance,
-                        "digest": digests.text_digest(stance),
+                        "digest": _stance_digest(stance),
                         # The subroles' stances bind as well and were handed
                         # beside their own ids (``MeshManager._stance_lines``).
                         "subrole_stances": [
-                            {"name": sub, "digest": digests.text_digest(text)}
+                            {"name": sub, "digest": _stance_digest(text)}
                             for sub, text in rebrief._subrole_stances(mesh_mgr, mesh, member)
                         ],
                         "cflow_reminder": (role.cflow_reminder or "").strip(),
@@ -298,7 +333,7 @@ def role_entries(name: str, manager, mesh_mgr, *, session=None) -> List[dict]:
                 "mesh": "",
                 "name": role.name,
                 "stance": stance,
-                "digest": digests.text_digest(stance),
+                "digest": _stance_digest(stance),
                 "cflow_reminder": (role.cflow_reminder or "").strip(),
             }
         )
@@ -742,7 +777,42 @@ class SessionReminderService:
             except Exception:  # noqa: BLE001 - the next persist writes it
                 log.warning("prompt pack refresh: persist failed", exc_info=True)
 
-    def scan_packs(self, now: float, cfg: dict) -> List[Tuple[str, List[dict]]]:
+    def read_packs(self, sessions=None) -> Dict[str, tuple]:
+        """Read every live session's pack files: ``{name: (sdef, records,
+        notices, entries)}``.
+
+        Only reads -- the workspace lookup (``store.load`` and a realpath per
+        directory), each recorded copy and the held-pack file -- so
+        :meth:`tick` runs it off the event loop (claunch-6oxg6.1). ``sdef`` is
+        the definition the reading started from; :meth:`scan_packs` stores
+        ``records`` only while the session still holds that same definition.
+        """
+        if sessions is None:
+            try:
+                sessions = list(self.manager.list())
+            except Exception:  # noqa: BLE001
+                return {}
+        out: Dict[str, tuple] = {}
+        # Sessions in one workspace share its directory and claunch's copies:
+        # read each once per scan, since this runs on every poll.
+        memo: dict = {}
+        for session in sessions:
+            if getattr(session, "exited", False):
+                continue
+            sdef = session.sdef
+            name = sdef.name
+            try:
+                records, notices = refresh_packs(_SdefView(sdef), memo)
+            except Exception:  # noqa: BLE001 - one session's files, not all
+                log.warning("prompt pack refresh failed for %r", name, exc_info=True)
+                records, notices = None, []
+            view = sdef if records is None else replace(sdef, prompt_packs=records)
+            out[name] = (sdef, records, notices, pack_entries(view))
+        return out
+
+    def scan_packs(
+        self, now: float, cfg: dict, read: Optional[Dict[str, tuple]] = None
+    ) -> List[Tuple[str, List[dict]]]:
         """Refresh recorded packs, arm, and return the sessions due.
 
         A changed or removed copy is applied to the session's record here,
@@ -750,29 +820,36 @@ class SessionReminderService:
         record, and it must not go on serving a text the workspace replaced.
         What the session is told about it waits as a notice on its timer
         entry until a delivery lands.
+
+        ``read`` is :meth:`read_packs`'s answer, taken off the loop by
+        :meth:`tick`; without it the files are read here.
         """
         enabled, interval = pack_reminder_policy(cfg)
         try:
             sessions = list(self.manager.list())
         except Exception:  # noqa: BLE001
             return []
+        if read is None:
+            read = self.read_packs(sessions)
         due: List[Tuple[str, List[dict]]] = []
         live = set()
-        # Sessions in one workspace share its directory and claunch's copies:
-        # read each once per scan, since this runs on every poll.
-        memo: dict = {}
         for session in sessions:
             if getattr(session, "exited", False):
                 continue
             name = session.sdef.name
-            try:
-                records, notices = refresh_packs(session, memo)
-            except Exception:  # noqa: BLE001 - one session's files, not all
-                log.warning("prompt pack refresh failed for %r", name, exc_info=True)
-                records, notices = None, []
+            got = read.get(name)
+            if got is None or got[0] is not session.sdef:
+                # Started, or had its definition rewritten, while the files
+                # were being read: what was read describes a record this
+                # session no longer holds. Storing it would undo that write,
+                # so leave the session as it stands until the next poll
+                # reads it afresh -- the notices are found again then.
+                if name in self._packs:
+                    live.add(name)
+                continue
+            _sdef, records, notices, entries = got
             if records is not None:
                 self._store_packs(session, records)
-            entries = pack_entries(session.sdef)
             if not enabled:
                 continue
             if not entries and not notices and name not in self._packs:
@@ -1110,11 +1187,21 @@ class SessionReminderService:
             if cfg is not None
             else {}
         )
-        packs_due = (
-            {name: entries for name, entries in self.scan_packs(now, cfg)}
-            if cfg is not None
-            else {}
-        )
+        packs_due = {}
+        if cfg is not None:
+            # The pack files are read off the loop; storing what changed and
+            # arming the timers stay here, where the session records and the
+            # timer table are written (claunch-6oxg6.1).
+            # The session list is taken here: the registry is the loop's,
+            # and iterating it from the worker could race a session starting.
+            try:
+                sessions = list(self.manager.list())
+            except Exception:  # noqa: BLE001 - scan_packs answers none then
+                sessions = []
+            read = await asyncio.to_thread(self.read_packs, sessions)
+            packs_due = {
+                name: entries for name, entries in self.scan_packs(now, cfg, read)
+            }
         goals_due = self.scan_goals(now, cfg) if cfg is not None else set()
 
         reminders: Dict[str, tuple] = {}

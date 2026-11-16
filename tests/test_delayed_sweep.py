@@ -793,9 +793,10 @@ def test_a_repair_can_join_the_window_while_a_background_runner_is_alive(repo, t
     manager = SimpleNamespace(get=lambda owner: SimpleNamespace(exited=True))
     window = SimpleNamespace(status=lambda: {"holders": [{"cls": "targeted"}], "queue": []})
     clock = Clock(manager, q, window=window)
-    clock.runner = SimpleNamespace(pid=os.getpid(), returncode=None)
+    clock.runners.append(SimpleNamespace(pid=os.getpid(), returncode=None))
     asyncio.run(clock.tick())
     assert repair["id"] in launched[0]
+    assert len(clock.runners) == 2  # the background runner is still held
     assert q.get(repair["id"])["status"] == "running"
     assert q.get(background["id"])["attempts"] == 1
     assert q.claim() is None  # never submit a duplicate live repair
@@ -2000,10 +2001,33 @@ def test_the_clock_reaps_its_exited_runner(repo, tmp_path):
     q = queue(tmp_path)
     clock = Clock(SimpleNamespace(), q, window=SimpleNamespace(
         status=lambda: {"holders": [{"cls": "targeted"}], "queue": []}), starve=0)
-    clock.runner = subprocess.Popen([sys.executable, "-c", "pass"])
-    clock.runner.wait()
+    runner = subprocess.Popen([sys.executable, "-c", "pass"])
+    runner.wait()
+    clock.runners.append(runner)
     asyncio.run(clock.tick())
-    assert clock.runner is None
+    assert clock.runners == []
+
+
+def test_the_clock_reaps_every_runner_not_only_the_last(repo, tmp_path):
+    """A repair runner started beside a live background runner does not
+    take its place: the background one is still collected when it exits,
+    and the live one is kept (claunch-hxgd6)."""
+    q = queue(tmp_path)
+    clock = Clock(SimpleNamespace(), q, window=SimpleNamespace(
+        status=lambda: {"holders": [{"cls": "targeted"}], "queue": []}), starve=0)
+    first = subprocess.Popen([sys.executable, "-c", "pass"])
+    second = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        first.wait()
+        clock.runners.extend([first, second])
+        clock._reap()
+        assert clock.runners == [second]
+        assert first.returncode == 0  # collected: no zombie left behind
+    finally:
+        second.kill()
+        second.wait()
+    clock._reap()
+    assert clock.runners == []
 
 
 def test_spawn_runner_detaches_and_closes_stdin(monkeypatch):

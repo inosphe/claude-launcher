@@ -6977,37 +6977,58 @@ async def h_cflow_runs(request: web.Request) -> web.Response:
             session, "archived_at", None
         )
 
-    rail_sessions = {
-        (_session_cwd(session), session.sdef.name): session
-        for session in manager.list()
-        if _session_cwd(session)
-    }
+    rail_view = request.query.get("view") == "rail"
+    explicit_raw = request.query.get("cwd") or ""
+    wanted = request.query.get("scope") if explicit_raw else None
+    if wanted and not cflow_state.valid_scope(wanted):
+        if not _valid_cflow2_scope(wanted):
+            return json_error(400, f"invalid scope: {wanted!r}")
+        # A v2 slot ('s15@main'): it has no v1 run to list.
+        wanted = ""
+    # The registry is the loop's: take the list here, and read the
+    # directories it names (a realpath walk per session) in the worker.
+    sessions = list(manager.list())
+
+    def gather():
+        # Registry and run-state reads are filesystem operations: the session
+        # directories resolve through realpath, and the complete Flows view
+        # can include hundreds of slots and takes seconds on a cold cache, so
+        # keep that work off the event loop that also pumps terminals
+        # (claunch-6oxg6.1 moved the directory resolution here too).
+        rail = {}
+        for session in sessions:
+            cwd = _session_cwd(session)
+            if cwd:
+                rail[(cwd, session.sdef.name)] = session
+        keys: list = []
+        for cwd, scope in cflow_state.known_runs():
+            if (cwd, scope) not in keys:
+                keys.append((cwd, scope))
+        explicit = ""
+        if explicit_raw:
+            explicit = cflow_state.resolve_cwd(explicit_raw)
+            if wanted:
+                scopes = [wanted]
+            elif wanted == "":
+                scopes = []
+            else:
+                scopes = (
+                    cflow_state.scopes_in(explicit) or [cflow_state.DEFAULT_SCOPE]
+                )
+            for scope in scopes:
+                if (explicit, scope) not in keys:
+                    keys.append((explicit, scope))
+        try:
+            cfg = store.daemon_config()
+        except store.StoreError:
+            cfg = None  # unreadable config: the clocks read "off", never a guess
+        return rail, keys, explicit, cfg
+
+    rail_sessions, keys, explicit, cfg = await asyncio.to_thread(gather)
     live_sessions = {
         key: session for key, session in rail_sessions.items()
         if _live_or_paused(session)
     }
-    rail_view = request.query.get("view") == "rail"
-
-    keys: list = []
-    # Registry and run-state reads are filesystem operations.  The complete
-    # Flows view can include hundreds of slots and takes seconds on a cold
-    # cache, so keep that work off the event loop that also pumps terminals.
-    for cwd, scope in await asyncio.to_thread(cflow_state.known_runs):
-        if (cwd, scope) not in keys:
-            keys.append((cwd, scope))
-    explicit = request.query.get("cwd")
-    if explicit:
-        explicit = cflow_state.resolve_cwd(explicit)
-        scopes = cflow_state.scopes_in(explicit) or [cflow_state.DEFAULT_SCOPE]
-        wanted = request.query.get("scope")
-        if wanted and not cflow_state.valid_scope(wanted):
-            if not _valid_cflow2_scope(wanted):
-                return json_error(400, f"invalid scope: {wanted!r}")
-            # A v2 slot ('s15@main'): it has no v1 run to list.
-            scopes, wanted = [], None
-        for scope in [wanted] if wanted else scopes:
-            if (explicit, scope) not in keys:
-                keys.append((explicit, scope))
 
     # The background poll annotates all registered session rows. Historical
     # unbound runs remain available from the Flows page through the default
@@ -7016,13 +7037,10 @@ async def h_cflow_runs(request: web.Request) -> web.Response:
     if rail_view and not explicit:
         keys = [key for key in keys if key in rail_sessions]
 
-    # Read once for the whole sweep, not per run: the config is one file and
-    # the clocks are two tables, and this handler is on a two-second poll.
+    # Read once for the whole sweep, not per run: the config is one file
+    # (read above, in the worker) and the clocks are two tables, and this
+    # handler is on a two-second poll.
     snaps = _clock_snapshots(request.app)
-    try:
-        cfg = store.daemon_config()
-    except store.StoreError:
-        cfg = None  # unreadable config: the clocks read "off", never a guess
 
     def build_entries() -> list:
         runs = []
