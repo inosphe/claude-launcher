@@ -296,13 +296,49 @@ def _plan_clear(st, kw):
     A test has no probe runner of its own, so the wait would sit forever.
     The helper asserts the run really is at a plan wait, so a route that
     stopped stopping there is red here rather than silently passing the
-    assertion that follows."""
+    assertion that follows.
+
+    Clearing the stop now opens the 30-second window behind it
+    (claunch-y9srj): the round raises ``plan-gate-choice`` and waits for an
+    answer or for the window to close. No answer is the normal path, so this
+    helper lets the window expire — it is what a person who does not click
+    gets. A test that wants the question itself asks ``_window_open``."""
     from claude_launcher.cflow2 import runtime
 
     waits = [w for w in st.get("waits") or []
              if "plan-wait" in str(w.get("node") or "")]
     assert waits, f"no plan wait to clear (tasks {[t['label'] for t in st['tasks']]})"
-    return runtime.wait_tick(kw["now"], lambda cmd, cwd: (0, ""),
+    st = runtime.wait_tick(kw["now"], lambda cmd, cwd: (0, ""),
+                           cwd=kw["cwd"], scope=kw["scope"])
+    return _window_expire(st, kw)
+
+
+#: How long the start gate's window stands before it releases the round.
+WINDOW_SECONDS = 30
+
+
+def _window_open(st, kw, now=None):
+    """Advance the run to the plan-gate window with its question standing."""
+    from claude_launcher.cflow2 import runtime
+
+    at = kw["now"] if now is None else now
+    st = runtime.wait_tick(at, lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
+    return st
+
+
+def _window_asks(st):
+    return [a for a in st.get("asks") or []
+            if "plan-gate-choice" in str(a.get("label") or "")]
+
+
+def _window_expire(st, kw, now=None):
+    """Close the window unanswered: the run goes on, as skip does."""
+    from claude_launcher.cflow2 import runtime
+
+    if not _window_asks(st):
+        return st
+    at = kw["now"] if now is None else now
+    return runtime.wait_tick(at + WINDOW_SECONDS + 1, None,
                              cwd=kw["cwd"], scope=kw["scope"])
 
 
@@ -502,6 +538,161 @@ def test_a_plan_decision_stops_the_gate_less_round_too(tmp_path, monkeypatch):
     assert "plan-wait" in wait["node"]
     st = _plan_clear(st, kw)
     assert [t["label"] for t in st["tasks"]] == ["work"]
+
+
+# --------------------------------------------------------------------------- #
+# the 30-second window between the plan stop and the next step (claunch-y9srj)
+# --------------------------------------------------------------------------- #
+def test_the_window_follows_the_plan_wait_and_wraps_thirty_seconds():
+    """plan 미결이 0이 된 직후 30초 창이 선다(사용자 지시 2026-11-16).
+
+    창은 ``plan-wait`` 바로 뒤이고 ``timeout: 30``이 그 전부를 감싼다.
+    ``else``는 빈 ``seq``다 — 무응답이면 skip과 같이 진행한다는 뜻이고, else가
+    없으면 결과가 ``timeout``(비-ok)이라 잡는 곳이 없어 런이 실패한다."""
+    chart = _chart()
+    window = chart.nodes["round/item/plan-window-deadline"]
+    assert window.type == "timeout"
+    assert window.get("seconds") == 30
+    # the plan stop is the node right before the window, in the same sequence
+    body = chart.nodes["round/item/coding-approval-check.else"]
+    ids = list(body.get("children") or [])
+    assert ids.index("round/item/plan-window") == ids.index("round/item/plan-wait") + 1
+    # the else tree is empty: an unanswered window lets the round through
+    empty = [n for nid, n in chart.nodes.items()
+             if nid.startswith("round/item/plan-window-deadline.else")]
+    assert empty and empty[0].type == "seq" and not (empty[0].get("children") or [])
+
+
+def test_the_window_asks_skip_pause_reject_on_a_human_ask():
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    task = doc["nodes"]["plan-gate-choice"]
+    ask = task["ask"]
+    assert ask["otherwise"] == "human"
+    # no card: not answering is the normal path, so this ask does not wake the
+    # person on the dashboard for every visit
+    assert "urgent" not in ask
+    assert list(ask["options"]) == ["skip", "pause", "reject"]
+    assert ask["options"]["skip"]["outcome"] == "ok"
+    assert ask["options"]["pause"]["outcome"] == "window-pause"
+    assert ask["options"]["reject"]["outcome"] == "window-reject"
+    # the unbranched second question (after pause) has no pause option
+    paused = doc["nodes"]["plan-gate-paused"]["ask"]
+    assert paused["otherwise"] == "human"
+    assert list(paused["options"]) == ["skip", "reject"]
+
+
+def test_the_window_branches_live_outside_the_timeout_window():
+    """pause·reject 갈래는 창 밖 ``catch``에 있다 — 창 안 갈래는 창이 닫힐 때
+    함께 취소된다(closure-gate의 실측과 같은 이유)."""
+    chart = _chart()
+    catch = {nid: n for nid, n in chart.nodes.items()
+             if nid.startswith("round/item/plan-window.catch")}
+    assert catch, "the window has no catch"
+    outs = chart.nodes["round/item/plan-window"].get("catch") or {}
+    assert set(outs) == {"window-pause", "window-reject"}
+    # the reject branch returns to the plan step, as coding-approval's reject
+    rejects = [n for n in catch.values() if n.type == "control"]
+    assert rejects, [nid for nid, n in catch.items()]
+    for n in rejects:
+        assert n.get("op") == "continue"
+        assert n.get("target") == "round/item/plan-work"
+
+
+def test_an_unanswered_window_lets_the_round_go_on(tmp_path, monkeypatch):
+    """무응답은 skip과 같다: 30초가 지나면 다음 단계가 선다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {})
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    # the plan stop clears and the window's question stands with the run
+    st = _window_open(st, kw)
+    assert _window_asks(st), st.get("asks")
+    [ask] = _window_asks(st)
+    assert [o["name"] for o in ask["options"]] == ["skip", "pause", "reject"]
+    # nothing answered: the window closes and work is next
+    st = _window_expire(st, kw)
+    assert not _window_asks(st)
+    assert [t["label"] for t in st["tasks"]] == ["work"]
+
+
+def test_answering_skip_goes_on_without_waiting_for_the_window(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {})
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    st = _window_open(st, kw)
+    [ask] = _window_asks(st)
+    st = runtime.approve(ask["instance"], decision="skip", **kw)
+    assert [t["label"] for t in st["tasks"]] == ["work"]
+
+
+def test_answering_pause_asks_again_without_a_deadline(tmp_path, monkeypatch):
+    """pause는 창을 다시 여는 것이 아니라 같은 질문을 기한 없이 여는 것이다.
+
+    이 창이 열리는 시점에 ``plan-wait``의 probe는 이미 0이므로, settle 쪽처럼
+    「같은 probe로 다시 기다린다」는 pause가 아무것도 하지 않는다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {})
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    st = _window_open(st, kw)
+    [ask] = _window_asks(st)
+    st = runtime.approve(ask["instance"], decision="pause", reason="잠깐 붙잡아 둘게요", **kw)
+    # the window's deadline is gone (its instance left the active set) and the
+    # second question stands, with no deadline of its own
+    assert not any("plan-window-deadline" in str(i) for i in st.get("active") or []), \
+        st.get("active")
+    asks = [a for a in st.get("asks") or []
+            if str(a.get("label") or "").startswith("plan-gate-paused")]
+    assert asks, st.get("asks")
+    [paused] = asks
+    assert [o["name"] for o in paused["options"]] == ["skip", "reject"]
+    # a day of waiting does not release it: nobody but the person can
+    later = runtime.status(**{**kw, "now": 90_000.0})
+    assert later.get("asks"), "the pause question must stay open"
+
+
+def test_the_window_pause_is_held_by_the_run_not_the_session(tmp_path, monkeypatch):
+    """pause 동안의 억제는 런이 표시한다 — 세션의 reminder pause를 쓰지 않는다."""
+    from claude_launcher.cflow2 import runtime
+    from claude_launcher.daemon import cflow2_pause
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {})
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    st = _window_open(st, kw)
+    assert not cflow2_pause.scope_paused(kw["cwd"], kw["scope"])
+    [ask] = _window_asks(st)
+    runtime.approve(ask["instance"], decision="pause", reason="잠깐", **kw)
+    assert cflow2_pause.scope_paused(kw["cwd"], kw["scope"])
+
+
+def test_answering_reject_goes_back_to_the_plan_step(tmp_path, monkeypatch):
+    """reject는 coding-approval의 reject와 같은 도착지다 — 계획을 다시 쓴다."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {})
+    st = runtime.report(_one(st, "plan-seed"), "ok", {"plan_waiting": 0}, **kw)
+    st = _window_open(st, kw)
+    [ask] = _window_asks(st)
+    st = runtime.approve(ask["instance"], decision="reject",
+                         reason="계획이 의도와 다르다", **kw)
+    assert [t["label"] for t in st["tasks"]] == ["plan-seed"]
+
+
+def test_the_window_comes_before_the_coding_approval_gate(tmp_path, monkeypatch):
+    """순서는 plan 결정 → 30초 창 → 코딩 승인 게이트 → work다(2절 규칙 3)."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _coding_item(tmp_path, monkeypatch, True)
+    [plan] = st["tasks"]
+    st = runtime.report(plan["instance"], "ok", {"brief": "b", "plan_waiting": 3}, **kw)
+    st = _window_open(st, kw)
+    # the plan stop cleared; the window's question is up and the gate is not
+    assert _window_asks(st)
+    assert not [a for a in st.get("asks") or [] if a.get("label") == "coding-approval"]
+    st = _window_expire(st, kw)
+    [ask] = st["asks"]
+    assert ask["label"] == "coding-approval"
 
 
 def test_pre_approval_summary_thread_opens_whenever_the_gate_stands():

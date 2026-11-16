@@ -139,6 +139,12 @@ routing_slots:
 #                            또는 plan-seed가 그 plan을 쓰고, plan-wait 하나가 게이트·
 #                            work 앞에서 고르지 않은 결정을 기다린다. claunch-rzepk,
 #                            claunch-jw1v2, claunch-r3j1o)
+#   (v2 전용)              -> plan-gate-choice, plan-gate-paused
+#                            (plan 미결 해소 직후의 30초 창 — plan-wait이 통과한
+#                            자리에서 pause/skip/reject를 묻고, 무응답이면 skip과
+#                            같이 진행한다(창의 else가 빈 seq). pause는 기한 없이
+#                            같은 질문을 다시 여는 plan-gate-paused로 간다.
+#                            claunch-y9srj)
 #   (v2 전용)              -> feasibility-check(choose), feasibility-gate(ask: 사람),
 #                            feasibility-hold
 #                            (착수 정당성 점검 — worker-round의 batch 첫 자리, 일감·코딩
@@ -2285,6 +2291,80 @@ nodes:
       options:
         keep-waiting: {outcome: ok, description: 계획 패널을 정리한 뒤 다시 기다린다 (계획부터 다시)}
         proceed: {outcome: skipped, description: plan 상태를 읽지 못한 채로 work를 진행한다}
+    prompt: 사용자의 답을 기다린다. 이 작업은 ask가 답을 받으면 끝난다.
+    effects: [fs.read]
+
+  # plan 미결이 해소된 직후의 30초 창(claunch-y9srj). settle의 closure-gate와
+  # 같은 pause/skip/reject를 묻되, 그 창은 「미결이 남아 있으니 더 기다린다」이고
+  # 이 창은 「미결이 0이 됐다 — 지금 진행을 붙잡을 것인가」다. 그래서 pause의
+  # 도착지가 그쪽의 closure-pause-wait(같은 probe로 무기한 재대기)가 아니라
+  # 아래 plan-gate-paused(같은 질문을 창 없이 다시 열기)다 — 이 창이 열리는
+  # 시점에 그 probe는 이미 0이라 재대기는 즉시 통과해 pause가 아무것도 하지
+  # 않는다. 이 구분은 docs/plan-coding-approval.md 10절에 적혀 있다.
+  #
+  # ask를 이 task에 직접 단다(ask-user 호출이 아니라): ask-user의 ask-frame은
+  # 질문 구성을 에이전트 턴에 맡기고 그 턴이 30초 창을 다 쓴다. 여기서는 질문이
+  # 즉시 서야 창 전부가 답을 기다리는 시간이 된다(coding-approval과 같은 모양).
+  # 무응답은 plan-window-deadline의 else([] = 빈 seq)가 처리한다 — 결과
+  # timeout이 아니라 ok(진행)로 끝난다.
+  plan-gate-choice:
+    title: 계획이 정리됐다 — 30초 안에 진행을 붙잡을 수 있다
+    # 답이 없으면 30초 뒤 진행한다(사용자 지시: 「사용자가 특별히 클릭하지 않아도
+    # 30초 있다가 자동 skip 으로 선택되어 진행」). 그래서 이 질문은 대시보드
+    # 알림 채널에 올리지 않는다 — 답하지 않는 것이 정상 경로이고, 카드로 세우면
+    # 매 회차 사람을 깨운다. settle 쪽 같은 질문은 이미 「미결이 남았다」는
+    # 사정이 있어 카드가 서지만(claunch-kjh99.2의 deferrable), 이 창은 답이
+    # 없어도 잃는 것이 없다. 레일·런 페이지에서는 그대로 보인다.
+    ask:
+      prompt: |
+        계획 패널의 고르지 않은 결정이 모두 해소됐다. 이제 이 회차의 다음
+        단계(코딩 승인 게이트 또는 work)로 넘어가려 한다. **30초 안에** 답하지
+        않으면 그대로 진행한다.
+
+        ## 선택지
+
+        - **skip** — 지금 바로 진행한다(30초를 기다리지 않는다). 답하지 않을
+          때와 같은 결과다.
+        - **pause** — 진행을 붙잡는다. 기한 없이 이 질문이 다시 열려 있고,
+          나중에 skip이나 reject로 풀어 준다. 세션은 그동안 재촉받지 않는다
+          (settle 쪽 pause와 같은 억제 — 리마인더와 plan 답변 타이핑이 멈춘다).
+        - **reject** — 이 회차의 계획으로는 진행하지 않는다. 이유를 적으면
+          계획을 다시 쓴다(coding-approval의 reject와 같은 자리로 돌아간다).
+
+        남은 시간이 없으면 이 질문은 닫히고 skip과 같이 진행한다.
+      otherwise: human
+      options:
+        skip: {outcome: ok, description: 지금 바로 진행한다 — 30초를 기다리지 않는다}
+        pause: {outcome: window-pause, description: 진행을 붙잡는다 — 기한 없이 이 질문을 다시 열어 둔다}
+        reject: {outcome: window-reject, description: 이 계획으로 진행하지 않고 계획을 다시 쓴다 — 이유를 적는다}
+    prompt: |
+      이 작업은 ask가 답을 받거나 창이 닫히면 끝난다. 답을 기다리지 말고
+      곧바로 보고한다 — 창의 else가 무응답을 처리하므로, 답이 오지 않은 것을
+      실패로 읽지 않는다.
+    effects: [fs.read]
+
+  plan-gate-paused:
+    title: 30초 창에서 pause를 골랐다 — 기한 없이 다시 묻는다
+    # 이 질문에는 pause가 없다: 이미 기다리는 중이라 다시 누를 것이 없다.
+    # skip은 진행, reject는 계획 다시 쓰기다. 창(30초)이 없으므로 이 자리는
+    # 사람이 답할 때까지 선다 — settle 쪽 closure-pause-wait와 같은 성질이다.
+    # 그 억제(리마인더·plan 블록 정지)를 켜는 노드 이름은
+    # daemon/cflow2_pause.PAUSE_NODES가 읽는다 — 이 노드가 그 목록에 있다.
+    ask:
+      prompt: |
+        30초 창에서 pause를 골랐다. 이제 기한 없이 기다린다 — 진행을 다시
+        시작할 준비가 되면 skip을, 이 계획으로 진행하지 않으려면 reject를
+        고른다.
+
+        - **skip** — 지금 진행한다(코딩 승인 게이트 또는 work로).
+        - **reject** — 이 회차의 계획으로는 진행하지 않는다. 이유를 적으면
+          계획을 다시 쓴다.
+
+        이 질문에는 pause가 없다 — 이미 기다리고 있기 때문이다.
+      otherwise: human
+      options:
+        skip: {outcome: ok, description: 지금 진행한다}
+        reject: {outcome: window-reject, description: 계획을 다시 쓴다 — 이유를 적는다}
     prompt: 사용자의 답을 기다린다. 이 작업은 ask가 답을 받으면 끝난다.
     effects: [fs.read]
 
@@ -6296,8 +6376,9 @@ procedures:
                           then: [coding-plan]
                         - else: [plan-seed]
                     # plan 대기는 이 노드 하나다(claunch-r3j1o.2). 게이트가 있든 없든
-                    # 같은 대기를 지난다 — 순서는 plan 결정 → 게이트 → work
-                    # (claunch-rzepk 규칙 1·2·3, docs/plan-coding-approval.md 3절).
+                    # 같은 대기를 지난다 — 순서는 plan 결정 → 30초 창 → 게이트 →
+                    # work다(창은 claunch-y9srj, 나머지는 claunch-rzepk 규칙 1·2·3,
+                    # docs/plan-coding-approval.md 3절·10절).
                     # probe는 `claunch gate plan-waiting --scope start`: 0 고르지 않은
                     # decision이 없다(통과), 1 아직 결정이 남았다, 2 판정 불가,
                     # 3 이 회차 plan이 아직 없다(claunch-cmiw7).
@@ -6336,6 +6417,39 @@ procedures:
                                 catch:
                                   ok: {continue: plan-work}
                                   skipped: []
+                    # plan 미결이 해소된 직후의 30초 창(claunch-y9srj, 사용자 지시
+                    # 2026-11-16). settle의 closure-gate와 같은 세 선택지
+                    # (pause/skip/reject)를 묻되 대상이 다르다: 그쪽은 「미결이
+                    # 남아 있으니 더 기다린다」이고, 이 창은 미결이 이미 0인
+                    # 자리에서 열린다 — 「지금 진행을 붙잡을 것인가」다. 그래서
+                    # pause는 기한 없이 같은 질문을 다시 여는 것이고(창 안 갈래는
+                    # 창이 닫힐 때 함께 취소되므로 catch에 둔다 — closure-gate의
+                    # 실측과 같은 이유), 무응답은 창의 else가 skip과 같은 결과를
+                    # 낸다. 30초가 지나면 지금까지대로 진행하므로 답하지 않는
+                    # 사용자의 흐름은 느려지지 않는다.
+                    # `call: ask-user`를 부르지 않는다: 그 프로시저는 질문 구성을
+                    # 에이전트 턴에 맡기고, 그 턴이 30초를 다 쓴다. task의 ask를
+                    # 직접 달면 질문이 즉시 서고 창 전부가 답을 기다리는 시간이
+                    # 된다(coding-approval과 같은 모양).
+                    # else를 빼면 창이 닫힐 때 결과가 timeout(비-ok)이라 잡는
+                    # 곳이 없어 런이 실패한다 — 빈 seq가 skip과 같은 「진행」이다.
+                    - id: plan-window
+                      try:
+                        - id: plan-window-deadline
+                          timeout:
+                            seconds: 30
+                            do: [plan-gate-choice]
+                            else: []
+                      catch:
+                        # pause: 기한 없이 같은 질문을 다시 연다. 이 질문에는
+                        # pause가 없다 — 이미 기다리는 중이라 다시 누를 것이 없다.
+                        window-pause:
+                          try: [plan-gate-paused]
+                          catch:
+                            window-reject: {continue: plan-work}
+                        # reject: coding-approval의 reject와 같은 도착지 —
+                        # 계획을 다시 쓴다.
+                        window-reject: {continue: plan-work}
                     - cond:
                         - if: "$data.inputs.require_coding_approval == true and $data.coding_approval.decision != 'approve-always' and $data.inputs.session_routing == true"
                           then:
