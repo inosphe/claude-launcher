@@ -81,6 +81,25 @@ LENGTHS: Dict[str, Dict[str, int]] = {
     "long": {"summary": 800, "progress": 12},
 }
 
+#: Which sessions the clock summarizes (``ctxsum_scope``): every session, the
+#: ones named in ``ctxsum_scope_sessions``, or the ones a person has written
+#: to (an exchange whose opener is ``user``).
+SCOPE_ALL, SCOPE_LISTED, SCOPE_USER = "all", "listed", "user_origin"
+SCOPES = (SCOPE_ALL, SCOPE_LISTED, SCOPE_USER)
+#: Which exchanges get a Jev segment judgment (``ctxsum_jev_openers``): the
+#: ones a person opened (typed, or delivered from a person's channel), only
+#: the typed ones, or every exchange.
+OPENERS_PERSON, OPENERS_USER, OPENERS_ALL = "person", "user", "all"
+JEV_OPENERS = (OPENERS_PERSON, OPENERS_USER, OPENERS_ALL)
+#: Delivery families a person writes through (``chat_stream`` origin
+#: families). The opening task a person gave makes its exchange's opener
+#: ``user``; the one a parent session gave is a machine delivery.
+PERSON_FAMILIES = ("thread", "qa", "plan")
+#: Seconds between two looks for summaries the budget deferred, and how many
+#: sessions one look catches up.
+DEFERRED_POLL = 60.0
+DEFERRED_PER_PASS = 2
+
 ACTION_CONTINUE = "continue"
 ACTION_CLOSE_BEFORE = "close_before"
 ACTION_CLOSE_AFTER = "close_after"
@@ -98,6 +117,13 @@ def policy(cfg: Dict[str, Any]) -> Dict[str, Any]:
             return default
     boundary = str(cfg.get("ctxsum_jev_boundary") or "before")
     length = str(cfg.get("ctxsum_summary_length") or "default")
+    scope = str(cfg.get("ctxsum_scope") or SCOPE_ALL)
+    openers = str(cfg.get("ctxsum_jev_openers") or OPENERS_PERSON)
+    listed = cfg.get("ctxsum_scope_sessions")
+    if isinstance(listed, str):                 # `claunch daemon config set` writes "a,b"
+        listed = listed.split(",")
+    elif not isinstance(listed, (list, tuple)):
+        listed = ()
     return {
         "enabled": bool(cfg.get("ctxsum")),
         "segment_max_chars": int(num("ctxsum_segment_max_chars", 20000)),
@@ -110,7 +136,26 @@ def policy(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "jev_max_chars": int(num("ctxsum_jev_max_chars", 8000)),
         "jev_boundary": boundary if boundary in BOUNDARIES else "before",
         "summary_length": length if length in LENGTHS else "default",
+        "scope": scope if scope in SCOPES else SCOPE_ALL,
+        "scope_sessions": sorted({str(n).strip() for n in listed if str(n).strip()}),
+        "jev_openers": openers if openers in JEV_OPENERS else OPENERS_PERSON,
+        **ctxsum_store.budget_policy(cfg),
     }
+
+
+def jev_wanted(exchange: Dict[str, Any], openers: str) -> bool:
+    """Whether ``exchange`` gets a Jev segment judgment under the
+    ``ctxsum_jev_openers`` value. An exchange only machines opened (mesh,
+    cflow, notice, the harness) is filed without one."""
+    if openers == OPENERS_ALL:
+        return True
+    if exchange.get("opener") == "user":
+        return True
+    if openers == OPENERS_USER:
+        return False
+    families = exchange.get("families") or [exchange.get("family") or ""]
+    return exchange.get("opener") == "delivery" and any(
+        f in PERSON_FAMILIES for f in families)
 
 
 def settings_view() -> Dict[str, Any]:
@@ -163,7 +208,7 @@ def _new_exchange(msg: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "seq_start": int(msg.get("seq", -1)), "seq_end": int(msg.get("last_seq", -1)),
         "ts_start": str(msg.get("ts") or ""), "ts_end": str(msg.get("ts") or ""),
-        "opener": "none", "family": "", "senders": [], "task": False,
+        "opener": "none", "family": "", "families": [], "senders": [], "task": False,
         "opening": [], "agent_texts": [], "tools": {}, "has_agent": False,
     }
 
@@ -240,6 +285,10 @@ def build_exchanges(messages: Sequence[Dict[str, Any]], *,
                     f"[harness {label}] {origin.get('preview') or ''}")
             if _OPENER_RANK[kind] > _OPENER_RANK[cur["opener"]]:
                 cur["opener"] = kind
+            if kind == "delivery" and not line.startswith("[opening task"):
+                family = str(origin.get("family") or "")
+                if family and family not in cur["families"]:
+                    cur["families"].append(family)
             if line.strip():
                 cur["opening"].append(line.strip())
         elif role == "assistant":
@@ -288,6 +337,7 @@ def digest_of(exchange: Dict[str, Any], max_chars: int) -> Dict[str, Any]:
     return {
         **{k: exchange[k] for k in ("seq_start", "seq_end", "ts_start", "ts_end",
                                     "opener", "family", "senders", "tools")},
+        "families": list(exchange.get("families") or ()),
         "user_chars": len(opening),
         "agent_chars": sum(len(t) for t in texts),
         "digest": "\n".join(lines),
@@ -600,17 +650,19 @@ class Summarizer:
     # one pass ----------------------------------------------------------- #
     async def process(self, name: str, sdef, *, turn_ended: bool,
                       cfg: Optional[Dict[str, Any]] = None,
-                      close: bool = False) -> Dict[str, Any]:
+                      close: bool = False, scoped: bool = True) -> Dict[str, Any]:
         """Read what is new, file it, close what is due, summarize.
 
         ``turn_ended`` says the session is not in a turn, so its last
         exchange is complete. ``close`` closes the open segment whatever the
-        caps and Jev say (the manual refresh).
+        caps and Jev say (the manual refresh). ``scoped`` applies
+        ``ctxsum_scope``; the manual refresh passes false, a person asked
+        for that session by name.
         """
         async with self._lock(name):
             if cfg is None:
                 cfg = await asyncio.to_thread(store.daemon_config)
-            result = await self._ingest(name, sdef, cfg, turn_ended, close)
+            result = await self._ingest(name, sdef, cfg, turn_ended, close, scoped)
             if not result.get("skipped"):
                 # before the summaries: a segment that just closed is
                 # summarized with the events of its span
@@ -633,8 +685,42 @@ class Summarizer:
             log.exception("context summary: collecting events of %r failed", name)
             return {"new": 0, "updated": 0, "attached": 0, "errors": {"collect": str(exc)[:200]}}
 
+    async def _out_of_scope(self, name: str, sdef, pol: Dict[str, Any],
+                            start: Optional[int], now: float) -> Optional[str]:
+        """Why the session is outside ``ctxsum_scope``, or ``None`` when it
+        is inside. Under ``user_origin`` a session with no person's exchange
+        on file has its new messages scanned for one; how far the scan got
+        is kept apart from the cursor, so the session's first real read
+        still starts where a fresh one does."""
+        led = self.ledger
+        if pol["scope"] == SCOPE_LISTED:
+            return None if name in pol["scope_sessions"] else "out_of_scope:not_listed"
+        if pol["scope"] != SCOPE_USER or await asyncio.to_thread(led.has_opener, name, "user"):
+            return None
+        key = ctxsum_store.SCOPE_SCAN_PREFIX + name
+        scan = await asyncio.to_thread(led.state, key)
+        scan = scan if isinstance(scan, dict) else {}
+        read = None
+        if scan.get("source"):
+            read = await asyncio.to_thread(read_messages, name, sdef, int(scan.get("seq") or 0))
+            if read["source"] != scan["source"] or int(scan.get("seq") or 0) > read["total"]:
+                read = None                         # another file, or a shorter one
+        if read is None:
+            read = await asyncio.to_thread(read_messages, name, sdef, start)
+        if not read["supported"] or read["source"] is None:
+            return None                             # the usual skip says why
+        exchanges = build_exchanges(
+            read["messages"], opening_task=str(getattr(sdef, "task", "") or ""),
+            task_from=str(getattr(sdef, "parent", "") or "user"))
+        if any(e["opener"] == "user" for e in exchanges):
+            await asyncio.to_thread(led.delete_state, key)
+            return None
+        await asyncio.to_thread(
+            led.set_state, key, {"source": read["source"], "seq": read["total"]}, now)
+        return "out_of_scope:no_user_exchange"
+
     async def _ingest(self, name: str, sdef, cfg: Dict[str, Any],
-                      turn_ended: bool, close: bool) -> Dict[str, Any]:
+                      turn_ended: bool, close: bool, scoped: bool = True) -> Dict[str, Any]:
         pol = policy(cfg)
         led = self.ledger
         now = time.time()
@@ -642,6 +728,14 @@ class Summarizer:
                                   "judgments": []}
         cursor = await asyncio.to_thread(led.cursor, name)
         start = int(cursor["next_seq"]) if cursor and cursor.get("source") else None
+        if scoped and pol["scope"] != SCOPE_ALL:
+            reason = await self._out_of_scope(name, sdef, pol, start, now)
+            if reason:
+                # The cursor's position is left alone: when the session comes
+                # into scope it is read from where it was last filed.
+                await asyncio.to_thread(led.set_cursor, name, now=now, skip_reason=reason)
+                result["skipped"] = reason
+                return result
         read = await asyncio.to_thread(read_messages, name, sdef, start)
         if not read["supported"] or read["source"] is None:
             reason = ("no_transcript" if read["supported"]
@@ -739,8 +833,13 @@ class Summarizer:
         so_far = [r["digest"] for r in rows if not r["noise"]]
         row: Dict[str, Any] = {"judge": "fallback", "action": ACTION_CONTINUE}
         api_key, _ = jev.resolve_key(cfg)
-        if not api_key:
+        if not jev_wanted(exchange, pol["jev_openers"]):
+            # Not a failure: the rule says this exchange is filed unjudged.
+            row.update({"judge": "rule", "reason": "machine_opener"})
+        elif not api_key:
             row["reason"] = "no_key"
+        elif (await asyncio.to_thread(led.budget, cfg, now))["jev_exceeded"]:
+            row["reason"] = "budget"
         else:
             state, questions = build_request(
                 so_far, exchange["digest"], pol["jev_max_chars"], pol["jev_boundary"])
@@ -763,6 +862,11 @@ class Summarizer:
                     "model": str(response.get("model") or ""),
                     "usage": response.get("usage") or {},
                 })
+                tokens, estimated = ctxsum_store.tokens_of(
+                    response.get("usage"), prompt_chars=row["chars"])
+                await asyncio.to_thread(
+                    led.add_spend, ctxsum_store.SPEND_JEV_SEGMENT, tokens, now=now,
+                    session=name, estimated=estimated)
         action = row["action"]
         if action == ACTION_CLOSE_BEFORE and segment is not None:
             await self._close(name, segment["id"], "jev", now, result)
@@ -817,8 +921,13 @@ class Summarizer:
     async def _summarize(self, name: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
         """Summarize every closed segment that has no summary yet, then fold
         each into the session summary, oldest first. Stops at the first
-        failure so the cumulative summary never skips a segment."""
+        failure so the cumulative summary never skips a segment.
+
+        A call the budget does not allow is not made and files nothing: the
+        session is marked as deferred and the clock comes back to it
+        (:meth:`catch_up`) once the window has room again."""
         led = self.ledger
+        deferred_key = ctxsum_store.DEFERRED_PREFIX + name
         length = policy(cfg)["summary_length"]
         out: Dict[str, Any] = {"segments": 0, "revisions": 0}
         llm = await asyncio.to_thread(briefing.llm_config)
@@ -827,16 +936,31 @@ class Summarizer:
             return out
         meta = {"provider": str(llm.get("provider") or ""), "model": str(llm.get("model") or "")}
 
+        async def over_budget() -> bool:
+            if not (await asyncio.to_thread(led.budget, cfg))["exceeded"]:
+                return False
+            await asyncio.to_thread(led.set_state, deferred_key,
+                                    {"at": time.time()}, time.time())
+            out["error"] = "budget_exceeded"
+            return True
+
         async def ask(prompt: str, purpose: str):
             try:
                 answer = await briefing.call_llm(
                     llm, prompt, session=name, purpose=purpose, feature=FEATURE)
             except briefing.BriefingError as exc:
                 return None, str(exc)[:300], {}
+            tokens, estimated = ctxsum_store.tokens_of(
+                getattr(answer, "usage", None), prompt_chars=len(prompt),
+                completion_tokens=answer.completion_tokens)
+            await asyncio.to_thread(led.add_spend, purpose, tokens, now=time.time(),
+                                    session=name, estimated=estimated)
             return answer.text, "", {"completion_tokens": answer.completion_tokens,
                                      "finish_reason": answer.finish_reason}
 
         for segment in await asyncio.to_thread(led.unsummarized, name):
+            if await over_budget():
+                return out
             rows = await asyncio.to_thread(led.exchanges, segment["id"])
             digests = [r["digest"] for r in rows if not r["noise"]]
             current = await asyncio.to_thread(led.session_summary, name)
@@ -859,6 +983,8 @@ class Summarizer:
                 fields=fields, usage=usage, **meta)
             out["segments"] += 1
         for segment in await asyncio.to_thread(led.unfolded, name):
+            if await over_budget():
+                return out
             summary = await asyncio.to_thread(led.segment_summary, segment["id"])
             current = await asyncio.to_thread(led.session_summary, name)
             previous = (current or {}).get("fields") or None
@@ -877,7 +1003,22 @@ class Summarizer:
                 now=time.time(), body=session_body(fields), fields=fields,
                 usage=usage, **meta)
             out["revisions"] += 1
+        await asyncio.to_thread(led.delete_state, deferred_key)
         return out
+
+    async def catch_up(self, name: str, cfg: Optional[Dict[str, Any]] = None
+                       ) -> Dict[str, Any]:
+        """Write the summaries the budget deferred for one session. A failure
+        other than the budget clears the mark: that segment is then retried
+        the way any failed summary is, at the session's next close."""
+        async with self._lock(name):
+            if cfg is None:
+                cfg = await asyncio.to_thread(store.daemon_config)
+            out = await self._summarize(name, cfg)
+            if out.get("error") not in (None, "budget_exceeded"):
+                await asyncio.to_thread(
+                    self.ledger.delete_state, ctxsum_store.DEFERRED_PREFIX + name)
+            return {"session": name, "summaries": out}
 
     # reads -------------------------------------------------------------- #
     def session_view(self, name: str) -> Dict[str, Any]:
@@ -936,6 +1077,7 @@ class ContextSummaryClock:
         self.tree = tree
         self.tree_poll = tree_poll
         self._tree_at = float("-inf")
+        self._deferred_at = float("-inf")
         self.poll = poll
         self.settle = settle
         self._busy_seen: Dict[str, bool] = {}
@@ -1029,10 +1171,31 @@ class ContextSummaryClock:
             live = status is not None and status != STATUS_EXITED
             self._spawn(name, self.summarizer.sweep(
                 name, live=live, cfg=cfg, sdef=self._defs.get(name)))
+        await self._catch_up(cfg)
         if self.tree is not None and TREE_JOB not in self._running \
                 and time.monotonic() - self._tree_at >= self.tree_poll:
             self._tree_at = time.monotonic()
             self._spawn(TREE_JOB, self.tree.tick(cfg))
+
+
+    async def _catch_up(self, cfg: Dict[str, Any]) -> None:
+        """Every :data:`DEFERRED_POLL` seconds, while the budget has room:
+        summarize for the sessions it deferred, oldest mark first."""
+        if time.monotonic() - self._deferred_at < DEFERRED_POLL:
+            return
+        self._deferred_at = time.monotonic()
+        ledger = self.summarizer.ledger
+        waiting = await asyncio.to_thread(ledger.states, ctxsum_store.DEFERRED_PREFIX)
+        if not waiting or (await asyncio.to_thread(ledger.budget, cfg))["exceeded"]:
+            return
+        started = 0
+        for name in waiting:
+            if started >= DEFERRED_PER_PASS:
+                break
+            if name in self._running:
+                continue
+            self._spawn(name, self.summarizer.catch_up(name, cfg))
+            started += 1
 
 
 # --------------------------------------------------------------------------- #
@@ -1047,6 +1210,9 @@ _NUMBERS = {
     "exchange_max_chars": ("ctxsum_exchange_max_chars", 400.0, 30000.0, int),
     "jev_min_confidence": ("ctxsum_jev_min_confidence", 0.0, 1.0, float),
     "jev_max_chars": ("ctxsum_jev_max_chars", 400.0, 30000.0, int),
+    # claunch-5cijd.4: the rolling budget (0: no limit) and Jev's share of it
+    "budget_tokens": ("ctxsum_budget_tokens", 0.0, None, int),
+    "budget_jev_share": ("ctxsum_budget_jev_share", 0.0, 1.0, float),
     # stage 3 (ctxsum_tree.policy)
     "tree_prune_after": ("ctxsum_tree_prune_after", 0.0, None, float),
     "stack_max": ("ctxsum_stack_max", 1.0, 200.0, int),
@@ -1057,6 +1223,8 @@ _NUMBERS = {
 _ENUMS = {
     "jev_boundary": ("ctxsum_jev_boundary", BOUNDARIES),
     "summary_length": ("ctxsum_summary_length", tuple(LENGTHS)),
+    "scope": ("ctxsum_scope", SCOPES),
+    "jev_openers": ("ctxsum_jev_openers", JEV_OPENERS),
 }
 
 
@@ -1069,9 +1237,11 @@ async def h_get(request: web.Request) -> web.Response:
     try:
         settings = await asyncio.to_thread(settings_view)
         cursors = await asyncio.to_thread(summarizer.ledger.cursors)
+        budget = await asyncio.to_thread(
+            summarizer.ledger.budget, await asyncio.to_thread(store.daemon_config))
     except (store.StoreError, ctxsum_store.LedgerError) as exc:
         return _error(str(exc), 500)
-    return web.json_response({"settings": settings, "sessions": cursors})
+    return web.json_response({"settings": settings, "sessions": cursors, "budget": budget})
 
 
 async def h_put(request: web.Request) -> web.Response:
@@ -1102,6 +1272,12 @@ async def h_put(request: web.Request) -> web.Response:
         if body[field] not in allowed:
             return _error(f"'{field}' must be one of {', '.join(allowed)}")
         writes.append((key, body[field]))
+    if "scope_sessions" in body:
+        value = body["scope_sessions"]
+        if not isinstance(value, list) or not all(isinstance(n, str) for n in value):
+            return _error("'scope_sessions' must be a list of session names")
+        writes.append(("ctxsum_scope_sessions",
+                       sorted({n.strip() for n in value if n.strip()})))
     if "jev_model" in body:
         value = body["jev_model"]
         if value is not None and not isinstance(value, str):
@@ -1185,7 +1361,7 @@ async def h_refresh(request: web.Request) -> web.Response:
         status = None
     result = await summarizer.process(
         name, session.sdef, turn_ended=status != STATUS_BUSY,
-        close=bool(body.get("close")))
+        close=bool(body.get("close")), scoped=False)
     return web.json_response({"result": result,
                               **await asyncio.to_thread(summarizer.session_view, name)})
 

@@ -22,13 +22,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .. import sqlite_shared
-from . import paths
+from . import llm_usage, paths
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 #: Event kinds (``events.kind``), one per source record type.
 EVENT_KINDS = ("thread", "thread_ask", "qa", "plan", "gate")
@@ -246,6 +247,15 @@ CREATE TABLE IF NOT EXISTS tree_state (
   value      TEXT NOT NULL DEFAULT 'null',
   updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS spend (
+  id        INTEGER PRIMARY KEY,
+  at        REAL NOT NULL,
+  kind      TEXT NOT NULL,
+  session   TEXT NOT NULL DEFAULT '',
+  tokens    INTEGER NOT NULL,
+  estimated INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS spend_at ON spend (at);
 """
 
 _JSON_COLUMNS = ("senders", "tools", "fields", "usage", "probabilities", "data",
@@ -292,6 +302,57 @@ def _row(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
             except ValueError:
                 out[key] = None
     return out
+
+
+# --------------------------------------------------------------------------- #
+# spend and budget (claunch-5cijd.4)
+# --------------------------------------------------------------------------- #
+#: The calls the budget counts (``spend.kind``): the two Jev judgments and the
+#: three summaries.
+SPEND_JEV_SEGMENT, SPEND_JEV_TOPIC = "jev_segment", "jev_topic"
+SPEND_SEGMENT, SPEND_SESSION, SPEND_BUNDLE = "segment", "session", "bundle"
+SPEND_KINDS = (SPEND_JEV_SEGMENT, SPEND_JEV_TOPIC, SPEND_SEGMENT, SPEND_SESSION,
+               SPEND_BUNDLE)
+JEV_KINDS = (SPEND_JEV_SEGMENT, SPEND_JEV_TOPIC)
+#: Seconds the budget looks back over.
+BUDGET_WINDOW = 86400.0
+#: Seconds a spend row is kept (the budget reads only the window).
+SPEND_KEEP = 7 * 86400.0
+#: Characters per token when a call's input tokens are not reported back and
+#: are estimated from its prompt (the summary calls: ``briefing.LlmAnswer``
+#: carries the completion tokens only). The same value
+#: ``megathread_route.CHARS_PER_TOKEN`` estimates with.
+CHARS_PER_TOKEN = 3
+#: ``tree_state`` key prefixes: a session whose summaries wait for the budget,
+#: and how far an out-of-scope session's transcript was scanned.
+DEFERRED_PREFIX = "summary_deferred:"
+SCOPE_SCAN_PREFIX = "scope_scan:"
+
+
+def budget_policy(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """``ctxsum_budget_tokens`` (0: no limit) and the share of it the Jev
+    judgments may use (``ctxsum_budget_jev_share``)."""
+    def num(key: str, default: float) -> float:
+        try:
+            return float(cfg.get(key))
+        except (TypeError, ValueError):
+            return default
+    return {
+        "budget_tokens": max(0, int(num("ctxsum_budget_tokens", 5_000_000))),
+        "budget_jev_share": min(1.0, max(0.0, num("ctxsum_budget_jev_share", 0.8))),
+    }
+
+
+def tokens_of(usage: Any = None, *, prompt_chars: int = 0,
+              completion_tokens: Optional[int] = None) -> Tuple[int, bool]:
+    """``(tokens, estimated)`` of one call. A provider ``usage`` object that
+    reports tokens is counted as reported; otherwise the input is estimated
+    from the prompt's length and the reported completion tokens are added."""
+    parts = llm_usage.parts_of(usage)
+    if parts is not None:
+        return sum(parts.values()), False
+    return (max(0, int(prompt_chars)) // CHARS_PER_TOKEN
+            + max(0, int(completion_tokens or 0))), True
 
 
 class Ledger:
@@ -736,6 +797,76 @@ class Ledger:
                 "ON CONFLICT (key) DO UPDATE SET value = excluded.value, "
                 "updated_at = excluded.updated_at",
                 (key, json.dumps(value, ensure_ascii=False), now))
+
+    # spend and budget ----------------------------------------------------- #
+    def add_spend(self, kind: str, tokens: int, *, now: float, session: str = "",
+                  estimated: bool = False) -> None:
+        """One answered call's tokens. Rows older than :data:`SPEND_KEEP`
+        are dropped on the way."""
+        with self._db.write() as db:
+            db.execute(
+                "INSERT INTO spend (at, kind, session, tokens, estimated) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (now, kind, session, max(0, int(tokens)), 1 if estimated else 0))
+            db.execute("DELETE FROM spend WHERE at < ?", (now - SPEND_KEEP,))
+
+    def spend_since(self, since: float) -> Dict[str, Any]:
+        """Tokens and calls filed at or after ``since``, in all and by kind."""
+        with self._db.use() as db:
+            rows = db.execute(
+                "SELECT kind, COUNT(*), COALESCE(SUM(tokens), 0), "
+                "COALESCE(SUM(estimated), 0) FROM spend WHERE at >= ? GROUP BY kind",
+                (since,)).fetchall()
+        by_kind = {str(r[0]): {"calls": int(r[1]), "tokens": int(r[2]),
+                               "estimated_calls": int(r[3])} for r in rows}
+        return {"tokens": sum(k["tokens"] for k in by_kind.values()),
+                "calls": sum(k["calls"] for k in by_kind.values()),
+                "by_kind": by_kind}
+
+    def budget(self, cfg: Dict[str, Any], now: Optional[float] = None) -> Dict[str, Any]:
+        """Where the rolling budget stands: the limits, what the last
+        :data:`BUDGET_WINDOW` seconds used, and which calls may still be
+        made. ``jev_exceeded`` stops the Jev judgments, ``exceeded`` the
+        summaries; with no limit neither is ever set."""
+        pol = budget_policy(cfg)
+        now = time.time() if now is None else now
+        used = self.spend_since(now - BUDGET_WINDOW)
+        limit = pol["budget_tokens"]
+        jev_limit = int(limit * pol["budget_jev_share"])
+        return {
+            "limit_tokens": limit, "jev_limit_tokens": jev_limit,
+            "jev_share": pol["budget_jev_share"], "window": BUDGET_WINDOW,
+            "used_tokens": used["tokens"], "calls": used["calls"],
+            "by_kind": used["by_kind"],
+            "exceeded": bool(limit) and used["tokens"] >= limit,
+            "jev_exceeded": bool(limit) and used["tokens"] >= jev_limit,
+        }
+
+    def has_opener(self, session: str, opener: str) -> bool:
+        """Whether an exchange with that opener is on file for the session."""
+        with self._db.use() as db:
+            return db.execute(
+                "SELECT 1 FROM exchanges WHERE session = ? AND opener = ? LIMIT 1",
+                (session, opener)).fetchone() is not None
+
+    def states(self, prefix: str) -> Dict[str, Any]:
+        """Every ``tree_state`` value whose key starts with ``prefix``, by the
+        rest of the key, oldest write first."""
+        with self._db.use() as db:
+            rows = db.execute(
+                "SELECT key, value FROM tree_state WHERE substr(key, 1, ?) = ? "
+                "ORDER BY updated_at, key", (len(prefix), prefix)).fetchall()
+        out: Dict[str, Any] = {}
+        for key, value in rows:
+            try:
+                out[str(key)[len(prefix):]] = json.loads(value)
+            except ValueError:
+                out[str(key)[len(prefix):]] = None
+        return out
+
+    def delete_state(self, key: str) -> None:
+        with self._db.write() as db:
+            db.execute("DELETE FROM tree_state WHERE key = ?", (key,))
 
     # touches -------------------------------------------------------------- #
     def add_touch(self, session: str, kind: str, ref: str, at: float, *,

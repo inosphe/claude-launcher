@@ -166,13 +166,13 @@ def test_a_stage_one_ledger_file_gains_the_event_tables(tmp_path):
         db.execute("PRAGMA user_version = 1")
     led = ctxsum_store.Ledger(path)
     try:
-        assert ctxsum_store.SCHEMA_VERSION == 3
+        assert ctxsum_store.SCHEMA_VERSION == 4
         assert len(led.segments(S)) == 1 and led.events(S) == []
         assert led.upsert_event(S, {"kind": "qa", "key": "qa-1", "ts": 2.0}, now=3.0) == "new"
     finally:
         led.close()
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
 
 
 def test_an_event_is_one_row_per_session_kind_and_key(ledger):

@@ -167,12 +167,14 @@ def test_the_feature_is_off_by_default_and_registered_everywhere():
         "segment_max_age": 7200.0, "segment_idle": 300.0, "segment_idle_min_chars": 3000,
         "exchange_max_chars": 4000, "jev_min_confidence": 0.6, "jev_max_chars": 8000,
         "jev_boundary": "before", "summary_length": "default",
+        "scope": "all", "scope_sessions": [], "jev_openers": "person",
+        "budget_tokens": 5_000_000, "budget_jev_share": 0.8,
     }
     assert "ctxsum" in jev.FEATURES and "ctxsum" in llm_usage.FEATURES
     assert store.DAEMON_DEFAULTS["jev_model_ctxsum"] == ""
     # Every key the summarizer reads is a declared default and is read live.
     keys = [k for k in store.DAEMON_DEFAULTS if k.startswith("ctxsum")] + ["jev_model_ctxsum"]
-    assert len(keys) == 17
+    assert len(keys) == 22
     assert set(keys) <= set(cli_sessions._LIVE_KEYS)
 
 
@@ -971,3 +973,333 @@ def test_call_llm_meters_under_the_feature_it_is_given(home):
     lines = llm_usage.load(now - 3600, now + 60)
     assert [(e["feature"], e["purpose"]) for e in lines] == [
         ("ctxsum", "segment"), ("briefing", "card")]
+
+
+# --------------------------------------------------------------------------- #
+# what the feature may spend (claunch-5cijd.4): scope, Jev openers, the budget
+# --------------------------------------------------------------------------- #
+def _thread_delivery(text="배포 일정을 바꾸자"):
+    return (_session.delivery_stamp() + "\n[claunch thread th-1 · 배포] The user wrote:\n"
+            f'"{text}"')
+
+
+def test_the_ledger_counts_spend_inside_the_window_and_by_kind(ledger):
+    now = 1_000_000.0
+    ledger.add_spend("jev_segment", 100, now=now - 90000, session="old")   # outside 24h
+    ledger.add_spend("jev_segment", 30, now=now - 10, session="s1")
+    ledger.add_spend("segment", 70, now=now - 5, session="s1", estimated=True)
+    used = ledger.spend_since(now - ctxsum_store.BUDGET_WINDOW)
+    assert (used["tokens"], used["calls"]) == (100, 2)
+    assert used["by_kind"]["segment"] == {"calls": 1, "tokens": 70, "estimated_calls": 1}
+
+    def state(**cfg):
+        b = ledger.budget(cfg, now)
+        return b["limit_tokens"], b["jev_limit_tokens"], b["jev_exceeded"], b["exceeded"]
+    assert state() == (5_000_000, 4_000_000, False, False)               # the defaults
+    assert state(ctxsum_budget_tokens=120) == (120, 96, True, False)     # Jev stops first
+    assert state(ctxsum_budget_tokens=100) == (100, 80, True, True)
+    assert state(ctxsum_budget_tokens=0) == (0, 0, False, False)         # no limit
+    assert state(ctxsum_budget_tokens=120, ctxsum_budget_jev_share=1) == (120, 120, False, False)
+    assert state(ctxsum_budget_tokens="lots", ctxsum_budget_jev_share=7)[:2] == (
+        5_000_000, 5_000_000)
+    # Rows past the keep time go when the next one is filed.
+    ledger.add_spend("bundle", 1, now=now + ctxsum_store.SPEND_KEEP)
+    assert ledger.spend_since(0)["calls"] == 1
+
+
+def test_tokens_are_the_reported_usage_or_an_estimate_from_the_prompt():
+    assert ctxsum_store.tokens_of({"prompt_tokens": 11, "completion_tokens": 2}) == (13, False)
+    assert ctxsum_store.tokens_of({"input_tokens": 7}) == (7, False)
+    assert ctxsum_store.tokens_of(None, prompt_chars=300, completion_tokens=42) == (142, True)
+    assert ctxsum_store.tokens_of({}, prompt_chars=2) == (0, True)
+
+
+def test_an_answered_call_is_filed_as_spend(transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("fix the bug", "fixed")
+    _pass(s, close=True)
+    used = ledger.spend_since(0)["by_kind"]
+    assert used["jev_segment"] == {"calls": 1, "tokens": 7, "estimated_calls": 0}
+    # The fake backend reports no usage: the prompt's length stands in.
+    assert used["segment"]["calls"] == 1 and used["segment"]["estimated_calls"] == 1
+    assert used["segment"]["tokens"] == len(llm_fake["calls"][0]["prompt"]) // 3 + 42
+    assert used["session"]["calls"] == 1
+
+
+def test_a_reported_usage_is_what_a_summary_call_costs(
+        transcript, ledger, jev_fake, llm_fake, monkeypatch):
+    async def call_llm(cfg, prompt, **kw):
+        return briefing.LlmAnswer(llm_fake[kw["purpose"]], "stop", 42,
+                                  {"prompt_tokens": 900, "completion_tokens": 42})
+    monkeypatch.setattr(briefing, "call_llm", call_llm)
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("fix the bug", "fixed")
+    _pass(s, close=True)
+    assert ledger.spend_since(0)["by_kind"]["segment"] == {
+        "calls": 1, "tokens": 942, "estimated_calls": 0}
+
+
+def test_past_jevs_share_of_the_budget_the_caps_alone_close_segments(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    ledger.add_spend("jev_segment", 8500, now=time.time())
+    transcript.turn("one", "a")
+    out = _pass(s, ctxsum_budget_tokens=10_000, ctxsum_segment_max_exchanges=2)
+    assert out["judgments"] == [{"judge": "fallback", "action": "continue", "choice": None,
+                                 "confidence": None, "reason": "budget"}]
+    transcript.turn("two", "b")
+    out = _pass(s, ctxsum_budget_tokens=10_000, ctxsum_segment_max_exchanges=2)
+    assert jev_fake["calls"] == []
+    assert [(c["by"], c["status"]) for c in out["closed"]] == [("exchange_cap", "closed")]
+    # 8500 of 10000: Jev is over its 8000, the summaries still have room.
+    assert out["summaries"] == {"segments": 1, "revisions": 1}
+    # Without a limit the same spend stops nothing.
+    transcript.turn("three", "c")
+    _pass(s, ctxsum_budget_tokens=0)
+    assert len(jev_fake["calls"]) == 1
+
+
+def test_over_the_budget_summaries_wait_and_file_no_failure(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    ledger.add_spend("segment", 100, now=time.time())
+    transcript.turn("one", "a")
+    out = _pass(s, close=True, ctxsum_budget_tokens=100)
+    assert out["closed"][0]["by"] == "manual"                 # the manual pass obeys it too
+    assert out["summaries"] == {"segments": 0, "revisions": 0, "error": "budget_exceeded"}
+    assert llm_fake["calls"] == [] and jev_fake["calls"] == []
+    [segment] = ledger.unsummarized("s1")
+    with sqlite3.connect(ledger.path) as db:
+        assert db.execute("SELECT COUNT(*) FROM segment_summaries").fetchone()[0] == 0
+    assert list(ledger.states(ctxsum_store.DEFERRED_PREFIX)) == ["s1"]
+
+    # Room again: the catch-up writes both summaries and clears the mark.
+    out = run(s.catch_up("s1", _cfg(ctxsum_budget_tokens=10_000)))
+    assert out["summaries"] == {"segments": 1, "revisions": 1}
+    assert ledger.states(ctxsum_store.DEFERRED_PREFIX) == {}
+    assert ledger.segment_summary(segment["id"])["ok"] == 1
+
+
+def test_the_budget_can_run_out_between_the_two_summary_calls(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("one", "a")
+    # The segment summary's own estimated cost carries the total past 60.
+    out = _pass(s, close=True, ctxsum_budget_tokens=60)
+    assert out["summaries"] == {"segments": 1, "revisions": 0, "error": "budget_exceeded"}
+    assert [c["purpose"] for c in llm_fake["calls"]] == ["segment"]
+    assert ledger.session_summary("s1") is None and len(ledger.unfolded("s1")) == 1
+    run(s.catch_up("s1", _cfg(ctxsum_budget_tokens=0)))
+    assert ledger.session_summary("s1")["revision"] == 1
+
+
+def test_a_failure_other_than_the_budget_clears_the_deferred_mark(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    ledger.add_spend("segment", 100, now=time.time())
+    transcript.turn("one", "a")
+    _pass(s, close=True, ctxsum_budget_tokens=100)
+    llm_fake["raise"] = "HTTP 500"
+    out = run(s.catch_up("s1", _cfg(ctxsum_budget_tokens=0)))
+    assert out["summaries"]["error"].startswith("HTTP 500")
+    assert ledger.states(ctxsum_store.DEFERRED_PREFIX) == {}     # not retried every minute
+
+
+def test_the_clock_catches_up_deferred_summaries_once_the_budget_has_room(
+        home, transcript, ledger, jev_fake, llm_fake):
+    store.set_daemon_field("ctxsum", True)
+    store.set_daemon_field("ctxsum_budget_tokens", 100)
+    s = ctxsum.Summarizer(ledger)
+    clock = ctxsum.ContextSummaryClock(_FakeManager(), s)
+    ledger.add_spend("segment", 100, now=time.time())
+    transcript.turn("one", "a")
+    _pass(s, close=True, ctxsum_budget_tokens=100)
+
+    async def scenario():
+        await clock.tick()                                   # still over: nothing starts
+        await asyncio.gather(*clock._jobs)
+        assert ledger.session_summary("s1") is None
+        await clock.tick()                                   # and not looked at again yet
+        store.set_daemon_field("ctxsum_budget_tokens", 100_000)
+        await clock.tick()
+        assert clock._jobs == set()
+        clock._deferred_at = float("-inf")                   # DEFERRED_POLL later
+        await clock.tick()
+        await asyncio.gather(*clock._jobs)
+    run(scenario())
+    assert ledger.session_summary("s1")["revision"] == 1
+    assert ledger.states(ctxsum_store.DEFERRED_PREFIX) == {}
+
+
+def test_jev_is_asked_only_about_exchanges_a_person_opened(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.add(_user(_delivery()), _agent("noted"))
+    out = _pass(s)
+    assert out["judgments"] == [{"judge": "rule", "action": "continue", "choice": None,
+                                 "confidence": None, "reason": "machine_opener"}]
+    assert jev_fake["calls"] == []
+    [row] = ledger.exchanges(ledger.open_segment("s1")["id"])
+    assert row["noise"] == 0                                  # kept in the summary input
+    transcript.add(_user(_thread_delivery()), _agent("일정을 옮겼다"))
+    out = _pass(s)
+    assert out["judgments"][0]["judge"] == "jev" and len(jev_fake["calls"]) == 1
+    assert ledger.exchanges(ledger.open_segment("s1")["id"])[1]["family"] == "thread"
+    transcript.turn("typed by a person", "answer")
+    _pass(s)
+    assert len(jev_fake["calls"]) == 2
+    # user: typed input only. all: the behaviour before this setting.
+    transcript.add(_user(_thread_delivery("다음")), _agent("ok"))
+    assert _pass(s, ctxsum_jev_openers="user")["judgments"][0]["reason"] == "machine_opener"
+    transcript.add(_user(_delivery()), _agent("noted again"))
+    assert _pass(s, ctxsum_jev_openers="all")["judgments"][0]["judge"] == "jev"
+    assert len(jev_fake["calls"]) == 3
+    assert ledger.spend_since(0)["by_kind"]["jev_segment"]["calls"] == 3
+
+
+def test_the_opener_rule_reads_every_family_of_a_merged_opening():
+    def wanted(openers, **exchange):
+        return ctxsum.jev_wanted(exchange, openers)
+    assert wanted("person", opener="delivery", family="mesh", families=["mesh", "plan"])
+    assert not wanted("person", opener="delivery", family="mesh", families=["mesh", "cflow"])
+    assert not wanted("person", opener="delivery", family="task", families=[])   # a parent's task
+    assert not wanted("person", opener="harness", family="")
+    assert wanted("user", opener="user") and not wanted("user", opener="delivery", family="qa")
+    assert wanted("all", opener="harness")
+    assert ctxsum.policy({"ctxsum_jev_openers": "everyone"})["jev_openers"] == "person"
+    built = ctxsum.build_exchanges([
+        {"seq": 0, "last_seq": 0, "role": "system", "blocks": [{"type": "text", "text": "a"}],
+         "origin": {"source": "claunch", "family": "mesh"}},
+        {"seq": 1, "last_seq": 1, "role": "system", "blocks": [{"type": "text", "text": "b"}],
+         "origin": {"source": "claunch", "family": "qa"}},
+        {"seq": 2, "last_seq": 2, "role": "assistant", "blocks": [{"type": "text", "text": "c"}]},
+    ])
+    assert (built[0]["family"], built[0]["families"]) == ("mesh", ["mesh", "qa"])
+    assert ctxsum.jev_wanted(ctxsum.digest_of(built[0], 4000), "person")
+
+
+def test_a_session_outside_the_listed_scope_is_not_read(transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("one", "a")
+    out = _pass(s, ctxsum_scope="listed", ctxsum_scope_sessions=["other"])
+    assert out == {"session": "s1", "exchanges": 0, "closed": [], "judgments": [],
+                   "skipped": "out_of_scope:not_listed"}
+    cursor = ledger.cursor("s1")
+    assert (cursor["skip_reason"], cursor["source"]) == ("out_of_scope:not_listed", "")
+    assert ledger.segments("s1") == [] and jev_fake["calls"] == []
+    # Named (a list, or the "a,b" string `daemon config set` writes): read from the start.
+    out = _pass(s, ctxsum_scope="listed", ctxsum_scope_sessions="other, s1")
+    assert out["exchanges"] == 1 and ledger.cursor("s1")["skip_reason"] == ""
+    assert ctxsum.policy({"ctxsum_scope": "mine"})["scope"] == "all"
+    assert ctxsum.policy({"ctxsum_scope_sessions": 3})["scope_sessions"] == []
+
+
+def test_a_session_comes_into_the_user_scope_with_its_first_typed_input(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    sdef = FakeDef(parent="lead")
+    transcript.add(_user(_delivery()), _agent("noted"))
+    out = _pass(s, sdef, ctxsum_scope="user_origin")
+    assert out["skipped"] == "out_of_scope:no_user_exchange"
+    assert ledger.segments("s1") == [] and ledger.cursor("s1")["source"] == ""
+    scan = ledger.state(ctxsum_store.SCOPE_SCAN_PREFIX + "s1")
+    assert scan["seq"] == 2
+    # Only what is new is scanned the next time.
+    read = []
+    real = ctxsum.read_messages
+
+    def spy(name, sdef, start):
+        read.append(start)
+        return real(name, sdef, start)
+    ctxsum.read_messages = spy
+    try:
+        transcript.add(_user(_delivery()), _agent("noted again"))
+        assert _pass(s, sdef, ctxsum_scope="user_origin")["skipped"]
+        assert read == [2]
+        transcript.turn("a person typed this", "answer")
+        out = _pass(s, sdef, ctxsum_scope="user_origin")
+    finally:
+        ctxsum.read_messages = real
+    # In scope: the first real read starts where a fresh one does, so the
+    # deliveries before the typed input are on file too.
+    assert out["exchanges"] == 3 and "skipped" not in out
+    assert ledger.state(ctxsum_store.SCOPE_SCAN_PREFIX + "s1") is None
+    assert [r["opener"] for r in ledger.exchanges(ledger.open_segment("s1")["id"])] == [
+        "delivery", "delivery", "user"]
+    # And it stays in scope: a machine delivery is filed from now on.
+    transcript.add(_user(_delivery()), _agent("third"))
+    assert _pass(s, sdef, ctxsum_scope="user_origin")["exchanges"] == 1
+
+
+def test_a_task_a_person_gave_puts_the_session_in_the_user_scope(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    task = "결제 모듈의 환불 경로를 고친다"
+    transcript.add(_user(_opening(task)), _agent("시작한다"))
+    assert _pass(s, FakeDef("child", task=task, parent="lead"),
+                 ctxsum_scope="user_origin")["skipped"] == "out_of_scope:no_user_exchange"
+    out = _pass(s, FakeDef(task=task), ctxsum_scope="user_origin")   # no parent: the user's
+    assert out["exchanges"] == 1 and len(jev_fake["calls"]) == 1
+
+
+def test_the_manual_refresh_ignores_the_scope(transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.add(_user(_delivery()), _agent("noted"))
+    cfg = _cfg(ctxsum_scope="listed")
+    out = run(s.process("s1", FakeDef(), turn_ended=True, cfg=cfg, scoped=False))
+    assert out["exchanges"] == 1
+    # What is already open is still closed by the clock's sweep.
+    out = run(s.sweep("s1", live=False, cfg=cfg))
+    assert out["closed"][0]["by"] == "session_end"
+
+
+def test_the_api_reads_and_writes_the_spend_settings(home, transcript, jev_fake, llm_fake,
+                                                     monkeypatch):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    mgr = _FakeManager(_FakeSession("s1"))
+
+    async def scenario():
+        app = web.Application()
+        app["manager"] = mgr
+        ctxsum.install(app)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            body = await (await client.get("/api/ctxsum")).json()
+            s = body["settings"]
+            assert (s["scope"], s["scope_sessions"], s["jev_openers"]) == ("all", [], "person")
+            assert (s["budget_tokens"], s["budget_jev_share"]) == (5_000_000, 0.8)
+            assert body["budget"] == {
+                "limit_tokens": 5_000_000, "jev_limit_tokens": 4_000_000, "jev_share": 0.8,
+                "window": 86400.0, "used_tokens": 0, "calls": 0, "by_kind": {},
+                "exceeded": False, "jev_exceeded": False}
+            resp = await client.put("/api/ctxsum", json={
+                "scope": "listed", "scope_sessions": ["s2", " s1 ", "s2", ""],
+                "jev_openers": "user", "budget_tokens": 5, "budget_jev_share": 1})
+            s = (await resp.json())["settings"]
+            assert resp.status == 200
+            assert (s["scope"], s["scope_sessions"], s["jev_openers"]) == (
+                "listed", ["s1", "s2"], "user")
+            assert (s["budget_tokens"], s["budget_jev_share"]) == (5, 1.0)
+            assert store.daemon_config()["ctxsum_scope_sessions"] == ["s1", "s2"]
+            for bad in ({"scope": "mine"}, {"jev_openers": "nobody"}, {"budget_tokens": -1},
+                        {"budget_jev_share": 2}, {"scope_sessions": "s1"},
+                        {"scope_sessions": [1]}):
+                assert (await client.put("/api/ctxsum", json=bad)).status == 400, bad
+
+            # s3 is not listed: the manual refresh reads it all the same, and
+            # the 5-token budget, spent by the Jev call, holds its summaries back.
+            mgr.sessions["s3"] = _FakeSession("s3")
+            transcript.turn("fix the bug", "fixed it")
+            resp = await client.post("/api/ctxsum/sessions/s3/refresh", json={"close": True})
+            body = await resp.json()
+            assert body["result"]["exchanges"] == 1
+            assert body["result"]["judgments"][0]["judge"] == "jev"
+            assert body["result"]["summaries"]["error"] == "budget_exceeded"
+            body = await (await client.get("/api/ctxsum")).json()
+            assert body["budget"]["exceeded"] is True and body["budget"]["used_tokens"] == 7
+            assert body["budget"]["by_kind"]["jev_segment"]["calls"] == 1
+        finally:
+            await client.close()
+            app["ctxsum"].ledger.close()
+    run(scenario())

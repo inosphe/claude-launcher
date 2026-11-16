@@ -221,7 +221,7 @@ def test_a_version_2_ledger_gains_the_tree_tables_and_keeps_its_rows(tmp_path):
     finally:
         led.close()
     db = sqlite3.connect(path)
-    assert db.execute("PRAGMA user_version").fetchone()[0] == ctxsum_store.SCHEMA_VERSION == 3
+    assert db.execute("PRAGMA user_version").fetchone()[0] == ctxsum_store.SCHEMA_VERSION == 4
     db.close()
 
 
@@ -1143,3 +1143,51 @@ def test_the_routes(home, monkeypatch, no_key, llm_fake):
             await client.close()
             app["ctxsum"].ledger.close()
     run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# the budget (claunch-5cijd.4)
+# --------------------------------------------------------------------------- #
+def test_a_topic_judgment_waits_for_the_budget_and_leaves_no_retry_mark(ledger, jev_fake):
+    fleet = Fleet(FakeSession("m1", task="맥락 요약 문서를 고친다"))
+    tree = make_tree(ledger, fleet)
+    ledger.new_group("topic", "맥락 요약", created_by="jev", now=T0)
+    jev_fake["mine"] = {"맥락 요약": 0.97}
+    ledger.add_spend("jev_segment", 80, now=T0)
+    out = run(tree.place_topics(tree.infos(), {"ctxsum_budget_tokens": 100}, T0))
+    assert out == {"judged": 0, "calls": 0, "joined": 0, "new": 0, "errors": 0,
+                   "budget": "exceeded"}
+    assert jev_fake["calls"] == [] and ledger.tree_node("m1") is None
+    assert ledger.state("topic_try:m1") is None
+    # Room again (the same pass time: no TOPIC_RETRY wait applies).
+    out = run(tree.place_topics(tree.infos(), {"ctxsum_budget_tokens": 10_000}, T0))
+    assert (out["joined"], out["calls"]) == (1, 1) and "budget" not in out
+    used = ledger.spend_since(0)["by_kind"]["jev_topic"]
+    assert (used["calls"], used["estimated_calls"]) == (1, 1)     # the fake reports no usage
+    assert used["tokens"] > 0
+
+
+def test_a_session_with_no_candidate_group_is_placed_whatever_the_budget(ledger, jev_fake):
+    tree = make_tree(ledger, Fleet(FakeSession("first", task="무언가를 한다")))
+    ledger.add_spend("jev_segment", 100, now=T0)
+    out = run(tree.place_topics(tree.infos(), {"ctxsum_budget_tokens": 100}, T0))
+    assert (out["calls"], out["new"]) == (0, 1) and "budget" not in out
+
+
+def test_a_group_summary_waits_for_the_budget_and_files_no_attempt(ledger, no_key, llm_fake):
+    _, tree = family(ledger)
+    now = time.time()
+    ledger.add_spend("segment", 100, now=now)
+    out = run(tree.refresh_bundles({"ctxsum_budget_tokens": 100}, now))
+    assert out == {"due": 1, "written": 0, "calls": 0, "errors": ["budget_exceeded"]}
+    assert llm_fake["prompts"] == [] and ledger.bundle_attempts("unified") == {}
+    with pytest.raises(ctxsum_tree.TreeError) as caught:
+        store.set_daemon_field("ctxsum_budget_tokens", 100)
+        run(tree.bundle("unified", "g:session:s7341"))
+    assert (str(caught.value), caught.value.status) == ("budget_exceeded", 429)
+    # No attempt was filed, so the interval does not hold the next pass back.
+    out = run(tree.refresh_bundles({"ctxsum_budget_tokens": 100_000}, now + 1))
+    assert (out["written"], out["calls"]) == (1, 1)
+    used = ledger.spend_since(0)["by_kind"]["bundle"]
+    assert used["calls"] == 1
+    assert used["tokens"] == len(llm_fake["prompts"][0]["prompt"]) // 3 + 7
