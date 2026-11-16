@@ -168,13 +168,13 @@ def test_the_feature_is_off_by_default_and_registered_everywhere():
         "exchange_max_chars": 4000, "jev_min_confidence": 0.6, "jev_max_chars": 8000,
         "jev_boundary": "before", "summary_length": "default",
         "scope": "all", "scope_sessions": [], "jev_openers": "person",
-        "budget_tokens": 5_000_000, "budget_jev_share": 0.8,
+        "budget_tokens": 5_000_000, "budget_jev_share": 0.8, "llm_timeout": 180.0,
     }
     assert "ctxsum" in jev.FEATURES and "ctxsum" in llm_usage.FEATURES
     assert store.DAEMON_DEFAULTS["jev_model_ctxsum"] == ""
     # Every key the summarizer reads is a declared default and is read live.
     keys = [k for k in store.DAEMON_DEFAULTS if k.startswith("ctxsum")] + ["jev_model_ctxsum"]
-    assert len(keys) == 22
+    assert len(keys) == 23
     assert set(keys) <= set(cli_sessions._LIVE_KEYS)
 
 
@@ -1039,6 +1039,36 @@ def test_a_reported_usage_is_what_a_summary_call_costs(
         "calls": 1, "tokens": 942, "estimated_calls": 0}
 
 
+def test_summary_calls_get_their_own_time_limit(transcript, ledger, jev_fake, llm_fake):
+    """Both summary calls of a pass carry ``ctxsum_llm_timeout``, not the
+    briefing's 60 s (claunch-5cijd.6)."""
+    assert store.DAEMON_DEFAULTS["ctxsum_llm_timeout"] == 180.0 > briefing.LLM_TIMEOUT
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("fix the bug", "fixed")
+    _pass(s, close=True)
+    assert [(c["purpose"], c["timeout"]) for c in llm_fake["calls"]] == [
+        ("segment", 180.0), ("session", 180.0)]
+    llm_fake["calls"].clear()
+    transcript.turn("and the other one", "fixed too")
+    _pass(s, close=True, ctxsum_llm_timeout=300)
+    assert [c["timeout"] for c in llm_fake["calls"]] == [300.0, 300.0]
+    # An unreadable value falls back to the default; a readable one is held to the range.
+    limit = ctxsum_store.llm_timeout
+    assert [limit({"ctxsum_llm_timeout": v}) for v in (None, "soon", float("nan"))] == [180.0] * 3
+    assert [limit({"ctxsum_llm_timeout": v}) for v in (0, 1, "45", 99999)] == [
+        10.0, 10.0, 45.0, 1800.0]
+
+
+def test_a_timed_out_summary_is_filed_with_its_cause(
+        transcript, ledger, jev_fake, llm_fake):
+    llm_fake["raise"] = "llm call timed out after 180s"
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("fix the bug", "fixed")
+    out = _pass(s, close=True)
+    assert out["summaries"]["error"] == "llm call timed out after 180s"
+    assert ledger.unsummarized("s1") != []
+
+
 def test_past_jevs_share_of_the_budget_the_caps_alone_close_segments(
         transcript, ledger, jev_fake, llm_fake):
     s = ctxsum.Summarizer(ledger)
@@ -1275,15 +1305,19 @@ def test_the_api_reads_and_writes_the_spend_settings(home, transcript, jev_fake,
                 "exceeded": False, "jev_exceeded": False}
             resp = await client.put("/api/ctxsum", json={
                 "scope": "listed", "scope_sessions": ["s2", " s1 ", "s2", ""],
-                "jev_openers": "user", "budget_tokens": 5, "budget_jev_share": 1})
+                "jev_openers": "user", "budget_tokens": 5, "budget_jev_share": 1,
+                "llm_timeout": 240})
             s = (await resp.json())["settings"]
             assert resp.status == 200
             assert (s["scope"], s["scope_sessions"], s["jev_openers"]) == (
                 "listed", ["s1", "s2"], "user")
             assert (s["budget_tokens"], s["budget_jev_share"]) == (5, 1.0)
+            assert s["llm_timeout"] == 240.0
+            assert store.daemon_config()["ctxsum_llm_timeout"] == 240.0
             assert store.daemon_config()["ctxsum_scope_sessions"] == ["s1", "s2"]
             for bad in ({"scope": "mine"}, {"jev_openers": "nobody"}, {"budget_tokens": -1},
                         {"budget_jev_share": 2}, {"scope_sessions": "s1"},
+                        {"llm_timeout": 5}, {"llm_timeout": 3600}, {"llm_timeout": "x"},
                         {"scope_sessions": [1]}):
                 assert (await client.put("/api/ctxsum", json=bad)).status == 400, bad
 

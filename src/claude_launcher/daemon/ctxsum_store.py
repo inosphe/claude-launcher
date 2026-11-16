@@ -343,6 +343,27 @@ def budget_policy(cfg: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+#: Seconds one summary call (segment, session, bundle) may take when
+#: ``ctxsum_llm_timeout`` is unset or unreadable, and the range the setting
+#: is held to. ``briefing.LLM_TIMEOUT`` (60 s) fits a briefing card; a
+#: cumulative session summary of several thousand completion tokens ran past
+#: it (claunch-5cijd.6).
+LLM_TIMEOUT = 180.0
+LLM_TIMEOUT_MIN = 10.0
+LLM_TIMEOUT_MAX = 1800.0
+
+
+def llm_timeout(cfg: Dict[str, Any]) -> float:
+    """``ctxsum_llm_timeout``: the time limit of one summary call."""
+    try:
+        value = float(cfg.get("ctxsum_llm_timeout"))
+    except (TypeError, ValueError):
+        return LLM_TIMEOUT
+    if value != value:                          # NaN
+        return LLM_TIMEOUT
+    return min(LLM_TIMEOUT_MAX, max(LLM_TIMEOUT_MIN, value))
+
+
 def tokens_of(usage: Any = None, *, prompt_chars: int = 0,
               completion_tokens: Optional[int] = None) -> Tuple[int, bool]:
     """``(tokens, estimated)`` of one call. A provider ``usage`` object that

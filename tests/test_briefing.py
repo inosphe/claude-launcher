@@ -1651,6 +1651,35 @@ def test_call_llm_http_error_and_bad_shape_raise(home):
     asyncio.run(run())
 
 
+def test_call_llm_names_a_timeout_and_keeps_other_transport_errors_apart(home):
+    """``str(asyncio.TimeoutError())`` is empty, so a timed-out call used to
+    read ``llm call failed: `` with no cause (claunch-5cijd.6)."""
+    from aiohttp import web as aioweb
+
+    async def slow(request):
+        await asyncio.sleep(5)
+        return aioweb.json_response({"choices": []})
+
+    async def run():
+        server = await _start_llm(slow)
+        cfg = {"endpoint": str(server.make_url("/v1/chat/completions")), "model": "m",
+               "api_key": "k", "max_tokens": 64, "params": {}}
+        try:
+            with pytest.raises(briefing.BriefingError) as err:
+                await briefing.call_llm(cfg, "hi", timeout=0.2)
+            assert str(err.value) == "llm call timed out after 0.2s"
+            assert isinstance(err.value.__cause__, asyncio.TimeoutError)
+        finally:
+            await server.close()
+        # Nothing listens on the closed server's port: a transport error, worded as before.
+        with pytest.raises(briefing.BriefingError) as err:
+            await briefing.call_llm(cfg, "hi", timeout=5)
+        assert str(err.value).startswith("llm call failed: ")
+        assert "timed out" not in str(err.value)
+
+    asyncio.run(run())
+
+
 def test_call_llm_empty_content_is_an_error_not_an_answer(home):
     """A reasoning model that spent max_tokens thinking returns 200 + "".
 

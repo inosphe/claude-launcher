@@ -140,6 +140,7 @@ def policy(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "scope_sessions": sorted({str(n).strip() for n in listed if str(n).strip()}),
         "jev_openers": openers if openers in JEV_OPENERS else OPENERS_PERSON,
         **ctxsum_store.budget_policy(cfg),
+        "llm_timeout": ctxsum_store.llm_timeout(cfg),
     }
 
 
@@ -928,7 +929,8 @@ class Summarizer:
         (:meth:`catch_up`) once the window has room again."""
         led = self.ledger
         deferred_key = ctxsum_store.DEFERRED_PREFIX + name
-        length = policy(cfg)["summary_length"]
+        pol = policy(cfg)
+        length, timeout = pol["summary_length"], pol["llm_timeout"]
         out: Dict[str, Any] = {"segments": 0, "revisions": 0}
         llm = await asyncio.to_thread(briefing.llm_config)
         if not briefing.llm_configured(llm):
@@ -947,7 +949,8 @@ class Summarizer:
         async def ask(prompt: str, purpose: str):
             try:
                 answer = await briefing.call_llm(
-                    llm, prompt, session=name, purpose=purpose, feature=FEATURE)
+                    llm, prompt, timeout=timeout, session=name, purpose=purpose,
+                    feature=FEATURE)
             except briefing.BriefingError as exc:
                 return None, str(exc)[:300], {}
             tokens, estimated = ctxsum_store.tokens_of(
@@ -1213,6 +1216,9 @@ _NUMBERS = {
     # claunch-5cijd.4: the rolling budget (0: no limit) and Jev's share of it
     "budget_tokens": ("ctxsum_budget_tokens", 0.0, None, int),
     "budget_jev_share": ("ctxsum_budget_jev_share", 0.0, 1.0, float),
+    # claunch-5cijd.6: seconds one summary call may take
+    "llm_timeout": ("ctxsum_llm_timeout", ctxsum_store.LLM_TIMEOUT_MIN,
+                    ctxsum_store.LLM_TIMEOUT_MAX, float),
     # stage 3 (ctxsum_tree.policy)
     "tree_prune_after": ("ctxsum_tree_prune_after", 0.0, None, float),
     "stack_max": ("ctxsum_stack_max", 1.0, 200.0, int),

@@ -1065,7 +1065,8 @@ class Tree:
         try:
             prompt = bundle_prompt(node["label"], members)
             answer = await briefing.call_llm(
-                llm, prompt, purpose="bundle", feature=FEATURE)
+                llm, prompt, timeout=ctxsum_store.llm_timeout(cfg),
+                purpose="bundle", feature=FEATURE)
             tokens, estimated = ctxsum_store.tokens_of(
                 getattr(answer, "usage", None), prompt_chars=len(prompt),
                 completion_tokens=answer.completion_tokens)

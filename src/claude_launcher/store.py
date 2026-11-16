@@ -641,6 +641,10 @@ DAEMON_DEFAULTS = {
     "ctxsum_jev_openers": "person",
     "ctxsum_budget_tokens": 5_000_000,
     "ctxsum_budget_jev_share": 0.8,
+    # Seconds one summary call (segment, session, bundle) may take before it
+    # is filed as failed (claunch-5cijd.6); held to 10..1800. Separate from
+    # the briefing's 60 s: a cumulative summary is a longer completion.
+    "ctxsum_llm_timeout": 180.0,
     # Stage 3 (daemon/ctxsum_tree.py, claunch-5cijd.3): the session tree,
     # the touches and the attention stack. A branch nobody touched for
     # ctxsum_tree_prune_after seconds is folded when a view is read (0: never);
