@@ -3425,6 +3425,7 @@ class RunEventClock:
                 live.add(key)
                 self._sync_driver_parent(st, state, parent)
                 owed: List[str] = []
+                entry: dict = {}
                 if parent and state.get("status") in v2_runtime.LIVE_STATUSES:
                     try:
                         entry = cflow2_web.rail_entry(str(st.cwd), scope) or {}
@@ -3445,7 +3446,8 @@ class RunEventClock:
                     "to": parent,
                     "block": child_gate_block(
                         scope, str(state.get("workflow") or "?"),
-                        str(state.get("run_id") or "-"), owed),
+                        str(state.get("run_id") or "-"), owed,
+                        gate_deadlines(entry.get("answers"))),
                 })
         for key in list(self._v2_gates):
             if key not in live:
@@ -4102,7 +4104,25 @@ def event_block(scope: str, kind: str, payload: dict) -> str:
     return "\n".join(lines)
 
 
-def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str]) -> str:
+def gate_deadlines(answers) -> List[Tuple[str, str]]:
+    """``(item, ISO time)`` for each rail answer that sits in a ``timeout``
+    window (``closes_at``, epoch seconds -- claunch-pgsuo.1), in the order the
+    rail lists them. The item is named as the rail's card names it
+    (``<kind>: <label>``)."""
+    out: List[Tuple[str, str]] = []
+    for a in answers or []:
+        if not isinstance(a, dict):
+            continue
+        at = a.get("closes_at")
+        if not isinstance(at, (int, float)) or isinstance(at, bool):
+            continue
+        out.append((f"{a.get('kind')}: {a.get('label')}",
+                    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))))
+    return out
+
+
+def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str],
+                     deadlines: Optional[List[Tuple[str, str]]] = None) -> str:
     """The line a parent session hears when its child's v2 run stops on a
     person gate (claunch-vjp4y).
 
@@ -4111,6 +4131,13 @@ def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str]) ->
     a run is stuck will wait for a person who is not coming. It still says the
     user may answer too -- the delegation adds a hand, it does not take the
     person's away.
+
+    ``deadlines`` (:func:`gate_deadlines`) names the gates that sit in a
+    ``timeout`` window and when it shuts: past it the child's run moves on
+    without the answer, and a parent that only posted the gate to a person
+    would otherwise learn of the window when the ``gate closed`` line arrives
+    (claunch-xznwr; the child's own driver reads the same value as
+    ``closes_at`` in ``flow_status``).
     """
     from ..cflow2 import store as v2_store
 
@@ -4125,6 +4152,9 @@ def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str]) ->
     ]
     if owed:
         lines.append("waiting on a person: " + "; ".join(owed))
+    for item, at in deadlines or []:
+        lines.append(f"closes at: {item} -- {at}; past that time the run moves on "
+                     "without the answer (an enclosing timeout)")
     lines.extend([
         "note: in this hierarchy these gates are yours to answer, not only the "
         "user's. flow_gates lists every gate of your children; answer a choice "

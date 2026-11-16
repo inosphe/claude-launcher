@@ -132,11 +132,17 @@ not events.
 
 Every live or held child of yours (the set `flow_gates` reads) gets a
 **close-only row** in your `loops.json` (`auto: "child"`, shown by
-`subscriptions`). It carries the `gate closed:` lines and nothing else: the
-opening of a child's gate, its run's end and its exit already reach you from
-the run event clock. So after a child-gate notice you do not have to poll the
-gate or keep a timer for it — when anyone answers it, or a timeout cancels it,
-the closure arrives. The row is added and dropped with the tree; subscribing
+`subscriptions`). It carries the `gate closed:` lines and nothing else. The
+opening of a child's gate reaches you as the child-gate notice; a child's run
+end and its exit do **not** come on this row — the run event clock tells a
+parent only of a round done, a crash and a kill-on-end, not of a one-shot
+child that finished normally. Subscribe to the child yourself when you need
+those. After a child-gate notice you do not have to poll the gate or keep a
+timer for it — when anyone answers it, or a timeout cancels it, the closure
+arrives. When the child leaves the tree with a gate still owed (it exited, or
+was moved to another parent), the row is read one last time and the closure
+is told — `-- the child left the tree ...` when the journal named nothing —
+before the row goes. The row is added and dropped with the tree; subscribing
 to that child yourself replaces it with an ordinary row, which carries the
 closure lines too. Auto rows do not count against the 16-row limit. The daemon
 key `cflow_child_gate_close` (default on, read live) turns them off.

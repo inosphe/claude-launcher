@@ -694,6 +694,11 @@ def _child_gates(session: str) -> Dict[str, Any]:
                 "options": [{"name": o.get("name"), "description": o.get("description"),
                              "available": str(o.get("name")) not in unavailable}
                             for o in c.get("options") or []],
+                # When the enclosing ``timeout`` window shuts (claunch-pgsuo.1):
+                # past it the run moves on without this answer, so a parent
+                # that leaves the gate to a person has to know how long it has
+                # (claunch-xznwr). Absent when no window bounds the gate.
+                **({"closes_at": c["closes_at"]} if c.get("closes_at") else {}),
             })
         move_req = payload.get("move_request")
         if isinstance(move_req, dict) and move_req.get("decision"):
@@ -701,7 +706,8 @@ def _child_gates(session: str) -> Dict[str, Any]:
         asks = [{"instance": a.get("instance"), "label": a.get("label"),
                  "resolution": a.get("resolution"),
                  "options": [o.get("name") for o in a.get("options") or []],
-                 "how": a.get("how")}
+                 "how": a.get("how"),
+                 **({"closes_at": a["closes_at"]} if a.get("closes_at") else {})}
                 for a in payload.get("asks") or []]
         gates = {
             "child": name, "cwd": cwd, "run": payload.get("run"),
@@ -727,7 +733,9 @@ def _child_gates(session: str) -> Dict[str, Any]:
                      "release-decision) with flow_approve(node, option, scope=<child>, "
                      "reason=...). An option outside the ask's delegate.allow is refused "
                      "and stays with the person. A loop or visit limit is a person's: "
-                     "tell the user, no tool takes it")}
+                     "tell the user, no tool takes it. A gate with closes_at sits in a "
+                     "timeout window: past that time the child's run moves on without "
+                     "the answer")}
 
 
 def _route(cwd: str, scope: Any, payload: Dict[str, Any]) -> Dict[str, Any]:

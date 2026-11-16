@@ -781,3 +781,50 @@ def test_a_watcher_whose_rows_all_keep_moving_reads_every_one(tmp_path):
     text = "\n".join(boss.blocks)
     for k in kids:
         assert f"{k} [" in text, (k, text)
+
+
+def test_a_child_that_leaves_the_tree_with_its_gate_closing_still_tells_the_parent(tmp_path):
+    """Review of claunch-xznwr: a one-shot child that ends drops out of
+    ``children_of`` on the same tick its gate closes. Its row must be read once
+    more before it goes, or the parent hears nothing at all."""
+    scope = _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    _tick(board)
+    assert board.subscriptions("boss")[0]["owed_items"]
+
+    _pick(tmp_path, scope)
+    manager._sessions["kid"].exited = True      # exited, not held: out of the tree
+    _tick(board)
+    text = "\n".join(boss.blocks)
+    assert "kid gate closed:" in text and "picked left" in text, text
+    assert board.subscriptions("boss") == [], "the row goes once its last line landed"
+
+    _tick(board)
+    assert sum("gate closed:" in b for b in boss.blocks) == 1
+
+
+def test_a_child_gone_with_its_gate_open_is_told_as_left_the_tree(tmp_path):
+    _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    _tick(board)
+
+    manager._sessions["kid"].exited = True
+    _tick(board)
+    text = "\n".join(boss.blocks)
+    assert "kid gate closed:" in text and "left the tree" in text, text
+    assert board.subscriptions("boss") == []
+
+
+def test_a_retiring_row_whose_delivery_failed_is_tried_again(tmp_path):
+    scope = _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    _tick(board)
+    _pick(tmp_path, scope)
+    manager._sessions["kid"].exited = True
+    boss.accept = False
+    _tick(board)
+    assert board.subscriptions("boss")[0].get("retire") is True
+    boss.accept = True
+    _tick(board)
+    assert any("gate closed:" in b for b in boss.blocks)
+    assert board.subscriptions("boss") == []
