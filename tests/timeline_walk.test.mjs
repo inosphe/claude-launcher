@@ -33,15 +33,46 @@ function liftFunction(name) {
   throw new Error(`${name} does not close`);
 }
 
+/* The walk's rules are `const` objects (th-352803), not functions, so they are
+   lifted separately: a value the walk reads must be the one app.js ships. */
+function liftConst(name) {
+  const head = `const ${name} = `;
+  const start = source.indexOf(head);
+  assert.notEqual(start, -1, `${name} is not a const in app.js`);
+  let depth = 0;
+  let quote = null;
+  let line = false;
+  for (let i = start + head.length; i < source.length; i += 1) {
+    const c = source[i];
+    const n = source[i + 1];
+    if (line) { if (c === "\n") line = false; continue; }
+    if (quote) { if (c === "\\") i += 1; else if (c === quote) quote = null; continue; }
+    if (c === "/" && n === "/") { line = true; i += 1; continue; }
+    if (c === '"' || c === "'" || c === "`") { quote = c; continue; }
+    if (c === "{" || c === "[") depth += 1;
+    else if (c === "}" || c === "]") depth -= 1;
+    else if (c === ";" && depth === 0) return source.slice(start, i + 1);
+  }
+  throw new Error(`${name} does not close`);
+}
+
 // `st` is the page's state object: the lifted functions read st.view.from and
-// st.layout.decisions, so the fake only has to carry those.
+// st.layout.decisions, so the fake only has to carry those. A fake without
+// `view.bands` is the page before claunch-rtkda: the walk falls back to time.
 const walk = new Function(`
   let st = null;
   let picked = null;
+  ${liftConst("WALK")}
+  ${liftConst("WALK_FAR")}
   ${liftFunction("inRange")}
   ${liftFunction("walkList")}
+  ${liftFunction("walkLanes")}
+  ${liftFunction("walkAnchor")}
+  ${liftFunction("catGap")}
+  ${liftFunction("walkDistances")}
+  ${liftFunction("walkKey")}
+  ${liftFunction("cmpWalk")}
   ${liftFunction("walkStops")}
-  ${liftFunction("stopT")}
   function selectStop(s) { picked = s; }
   ${liftFunction("moveCursor")}
   return {
@@ -50,6 +81,8 @@ const walk = new Function(`
     picked: () => picked,
     walkStops: (openOnly) => walkStops(openOnly),
     moveCursor: (delta, openOnly) => moveCursor(delta, openOnly),
+    rules: () => WALK,
+    distances: () => walkDistances(),
   };
 `)();
 
@@ -189,4 +222,121 @@ test("the backlog block sits in the gutter, clear of the range's first decisions
     && p.x + (p.kind === "bundle" ? p.w : 8) > block.x);
   assert.deepEqual(covered.map((p) => p.id || p.d.key), [],
     "no decision inside the range is drawn under the block");
+});
+
+/* ---------- the tier walk (user, th-352803 2026-11-16) ----------
+   The order inside the range is the distance from one anchor lane, one group
+   per distance value. These cases build a page with lanes, because the walk
+   reads `view.bands` (spawn_parent, category_path) and `layout.rows` (the
+   display row it breaks ties with). */
+
+const dOn = (lane, key, hoursAgo, over = {}) => ({
+  key, t: at(hoursAgo), state: "open", lane, tier: 1, ignored: false, ...over,
+});
+
+/* `groups` is a list of lane lists (one per band), in display order; the row
+   order the walk reads is that same order. */
+function tierPage(decisions, groups, { selected = null, selectedLane = null } = {}) {
+  const rows = [];
+  const bands = [];
+  let y = 0;
+  for (const g of groups) {
+    bands.push({ name: "band", lanes: g });
+    rows.push({ type: "band", y, band: { name: "band", lanes: g } });
+    y += 1;
+    for (const l of g) { rows.push({ type: "lane", y, lane: l }); y += 1; }
+  }
+  walk.set({
+    view: { from: FROM, now: NOW, version: 1, bands },
+    layout: { decisions, open: decisions.filter((d) => d.state === "open"), rows, laneY: {}, total: y },
+    selected, selectedLane, selBacklog: false, hidden: false, cursorIdx: 0,
+  });
+  return walk;
+}
+const lane = (id, spawn = null, path = ["x"]) => ({ id, spawn_parent: spawn, category_path: path });
+
+test("the walk's rules are the values the user picked", () => {
+  const r = walk.rules();
+  assert.equal(r.metric, "session+cat");
+  assert.equal(r.catStep, 1);
+  assert.equal(r.group, "ring");
+  assert.deepEqual(r.inner, ["row", "time"]);
+});
+
+test("the walk goes by distance from the selection, not by time", () => {
+  // time order would be b(oldest), z, p, a(newest); distance says a, p, b, z
+  const p = tierPage(
+    [dOn("session:a", "a", 0.1), dOn("session:p", "p", 1),
+     dOn("session:z", "z", 1.5), dOn("session:b", "b", 2)],
+    [[lane("session:a", "session:p"), lane("session:p"), lane("session:b", "session:p"), lane("session:z")]],
+    { selected: "a" });
+  assert.equal(p.distances()["session:a"], 0);
+  assert.equal(p.distances()["session:p"], 1);
+  assert.equal(p.distances()["session:b"], 2);
+  assert.deepEqual(p.walkStops(false).map((s) => s.d.key), ["a", "p", "b", "z"]);
+});
+
+test("a parent in another band is still one step away", () => {
+  // the lane ordering drops spawn edges across bands; the distance keeps them
+  const p = tierPage(
+    [dOn("session:a", "a", 0.1), dOn("session:p", "p", 1), dOn("session:b", "b", 2)],
+    [[lane("session:a", "session:p")], [lane("session:p"), lane("session:b", "session:p")]],
+    { selected: "a" });
+  assert.deepEqual(p.walkStops(false).map((s) => s.d.key), ["a", "p", "b"]);
+});
+
+test("a category step counts in the distance and settles a tie", () => {
+  // b is a spawn sibling two steps away plus two category steps;
+  // q and r share no spawn path with the anchor and differ only by category
+  const p = tierPage(
+    [dOn("session:a", "a", 0.1), dOn("session:p", "p", 1), dOn("session:b", "b", 2),
+     dOn("session:r", "r", 3), dOn("session:q", "q", 4)],
+    [[lane("session:a", "session:p", ["x", "y"]), lane("session:p", null, ["x", "y"]),
+      lane("session:b", "session:p", ["x", "z"]), lane("session:q", null, ["x", "y"]),
+      lane("session:r", null, ["x", "w"])]],
+    { selected: "a" });
+  const d = p.distances();
+  assert.equal(d["session:b"], 4, "two spawn steps plus two category steps");
+  assert.ok(d["session:q"] < d["session:r"], "same category as the anchor sits nearer");
+  assert.deepEqual(p.walkStops(false).map((s) => s.d.key), ["a", "p", "b", "q", "r"],
+    "r is older than q, and the distance still puts it last");
+});
+
+test("inside one distance the display row decides, then time", () => {
+  // both children are one step away; c2's decision is older, c1 sits higher
+  const p = tierPage(
+    [dOn("session:c1", "c1", 1), dOn("session:c2", "c2", 2), dOn("session:a", "a", 0.1)],
+    [[lane("session:a", null), lane("session:c1", "session:a"), lane("session:c2", "session:a")]],
+    { selected: "a" });
+  assert.equal(p.distances()["session:c1"], 1);
+  assert.equal(p.distances()["session:c2"], 1);
+  assert.deepEqual(p.walkStops(false).map((s) => s.d.key), ["a", "c1", "c2"]);
+});
+
+test("without the lane fields the walk is the time order it had before", () => {
+  // a daemon that does not send spawn_parent/category_path yet
+  const p = tierPage(
+    [dOn("session:a", "a", 0.1), dOn("session:p", "p", 1), dOn("session:b", "b", 2)],
+    [[{ id: "session:a" }, { id: "session:p" }, { id: "session:b" }]],
+    { selected: "a" });
+  assert.equal(p.distances(), null);
+  assert.deepEqual(p.walkStops(false).map((s) => s.d.key), ["b", "p", "a"]);
+});
+
+test("the arrow moves along the distance order", () => {
+  const p = tierPage(
+    [dOn("session:a", "a", 0.1), dOn("session:p", "p", 1), dOn("session:b", "b", 2)],
+    [[lane("session:a", "session:p"), lane("session:p"), lane("session:b", "session:p")]],
+    { selected: "a" });
+  p.moveCursor(1, false);
+  assert.equal(p.picked().d.key, "p", "next is the parent, not the oldest decision");
+});
+
+test("the anchor is the first stop, so ← holds still", () => {
+  const p = tierPage(
+    [dOn("session:a", "a", 0.1), dOn("session:p", "p", 1), dOn("session:b", "b", 2)],
+    [[lane("session:a", "session:p"), lane("session:p"), lane("session:b", "session:p")]],
+    { selected: "a" });
+  p.moveCursor(-1, false);
+  assert.equal(p.picked(), null, "nothing sits before the anchor's own group");
 });

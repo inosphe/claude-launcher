@@ -237,9 +237,122 @@ function walkList(openOnly = false) {
 }
 function walkStops(openOnly = false) {
   const { backlog, inside } = walkList(openOnly);
-  return (backlog.length ? [{ k: "backlog" }] : []).concat(inside.map((d) => ({ k: "dec", d })));
+  const lanes = walkLanes();
+  const dist = walkDistances();
+  const keyed = inside.map((d) => ({ s: { k: "dec", d }, key: walkKey(d, dist, lanes.row) }));
+  keyed.sort((a, b) => cmpWalk(a.key, b.key));
+  return (backlog.length ? [{ k: "backlog" }] : []).concat(keyed.map((x) => x.s));
 }
-function stopT(s) { return s.k === "dec" ? Date.parse(s.d.t) : -Infinity; }
+
+/* ---------- the tier walk's rules (user, th-352803 2026-11-16) ----------
+   The order inside the range is the distance from one anchor lane: one
+   distance value is one group, groups run nearest first, and inside a group
+   the display row then time decide. The user picked each of these while
+   designing it and said they will change them while testing, so they live in
+   one object: a changed decision is one value and its test. */
+const WALK = {
+  metric: "session+cat",   // "session" | "session+cat" -- what the distance is made of
+  catStep: 1,              // one category-path step counts as one spawn step
+  group: "ring",           // "ring" (one group per distance) | "time" (before claunch-rtkda)
+  inner: ["row", "time"],  // inside a group: display row, then time
+};
+const WALK_FAR = 1000;     // the distance of a lane no spawn path reaches
+
+/* The lane table the walk reads. `spawn_parent` (the spawn parent whatever
+   band it sits in) and `category_path` come from projection._session_bands; a
+   daemon that does not send them yet leaves `ready` false and the walk keeps
+   the time order it had before (user picked a new order 2026-11-16). */
+function walkLanes() {
+  const v = st.view || {};
+  const cached = walkLanes.cache;
+  if (cached && cached.version === v.version && cached.layout === st.layout) return cached;
+  const spawn = {}, path = {}, row = {}, ids = new Set();
+  let ready = false;
+  for (const b of v.bands || []) for (const l of b.lanes || []) {
+    ids.add(l.id);
+    spawn[l.id] = l.spawn_parent || null;
+    path[l.id] = Array.isArray(l.category_path) ? l.category_path : null;
+    if ("spawn_parent" in l) ready = true;
+  }
+  let r = 0;
+  for (const line of (st.layout && st.layout.rows) || []) {
+    if (line.type === "lane") row[line.lane.id] = r++;
+  }
+  walkLanes.cache = { version: v.version, layout: st.layout, spawn, path, row, ids, ready,
+                      seq: (walkLanes.seq = (walkLanes.seq || 0) + 1) };
+  return walkLanes.cache;
+}
+
+/* Where the distance is measured from: the selected item's lane, else the lane
+   the reader picked, else the entry focus. It holds for one walk -- measuring
+   again after every move would change what "next" means mid-walk. */
+function walkAnchor() {
+  const d = (st.layout ? st.layout.decisions : []).find((x) => x.key === st.selected);
+  if (d) return d.lane;
+  if (st.selectedLane) return st.selectedLane;
+  const first = (st.layout && st.layout.open) || [];
+  return first.length ? first[0].lane : null;
+}
+
+/* Steps outside the common prefix of two category paths. */
+function catGap(a, b) {
+  if (WALK.metric === "session") return 0;
+  let n = 0;
+  while (n < a.length && n < b.length && a[n] === b[n]) n += 1;
+  return (a.length - n) + (b.length - n);
+}
+
+/* Distance from the anchor lane to every lane: the shortest spawn path
+   (siblings and grandparents included) plus WALK.catStep per category step.
+   null when the page cannot know it, which keeps the time order. */
+function walkDistances() {
+  const lanes = walkLanes();
+  const anchor = walkAnchor();
+  if (WALK.group !== "ring" || !lanes.ready || !anchor || !lanes.ids.has(anchor)) return null;
+  const key = `${lanes.seq}|${anchor}|${WALK.metric}|${WALK.catStep}`;
+  const cached = walkDistances.cache;
+  if (cached && cached.key === key) return cached.dist;
+  const adj = {};
+  const link = (a, b) => {
+    if (!a || !b || a === b || !lanes.ids.has(a) || !lanes.ids.has(b)) return;
+    (adj[a] = adj[a] || []).push(b);
+    (adj[b] = adj[b] || []).push(a);
+  };
+  for (const id of lanes.ids) link(lanes.spawn[id], id);
+  const hops = { [anchor]: 0 };
+  const queue = [anchor];
+  for (let i = 0; i < queue.length; i += 1) {
+    for (const nx of adj[queue[i]] || []) {
+      if (nx in hops) continue;
+      hops[nx] = hops[queue[i]] + 1;
+      queue.push(nx);
+    }
+  }
+  const ap = lanes.path[anchor] || [];
+  const dist = {};
+  for (const id of lanes.ids) {
+    const hop = id in hops ? hops[id] : WALK_FAR;
+    dist[id] = hop + WALK.catStep * catGap(ap, lanes.path[id] || []);
+  }
+  walkDistances.cache = { key, dist };
+  return dist;
+}
+
+/* Where a decision sits in the walk: [group, row, time, key]. Without a
+   distance the first two are 0, which leaves the plain time order. */
+function walkKey(d, dist, row) {
+  if (!dist) return [0, 0, Date.parse(d.t), d.key];
+  const g = d.lane in dist ? dist[d.lane] : WALK_FAR;
+  const r = row[d.lane] === undefined ? Number.MAX_SAFE_INTEGER : row[d.lane];
+  return WALK.inner[0] === "time" ? [g, 0, Date.parse(d.t), d.key] : [g, r, Date.parse(d.t), d.key];
+}
+function cmpWalk(a, b) {
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] < b[i]) return -1;
+    if (a[i] > b[i]) return 1;
+  }
+  return 0;
+}
 function selSig() {
   const sel = st.selBacklog ? "backlog" : (st.selected || (st.selectedLane ? `lane:${st.selectedLane}` : ""));
   const f = st.view ? `${st.view.hours}/${st.focus ? 1 : 0}/${st.active}/${st.group}` : "";
@@ -972,18 +1085,24 @@ function selectCursor() {
 function moveCursor(delta, openOnly = false) {
   const stops = walkStops(openOnly);
   if (!stops.length) return;
+  const lanes = walkLanes();
+  const dist = walkDistances();
+  const keyOf = (s) => (s.k === "backlog" ? [-Infinity, 0, 0, ""] : walkKey(s.d, dist, lanes.row));
   let i = (st.selBacklog && stops[0].k === "backlog")
     ? 0 : stops.findIndex((s) => s.k === "dec" && s.d.key === st.selected);
   if (i < 0) {
     // the selection is not a stop of this walk (a closed item when only the
     // waiting ones walk, an event, a landing, a lane): start from where it
-    // sits in time, so the move reads as "the next one after this"
+    // sits in the same key, so the move reads as "the next one after this"
     const cur = (st.layout.decisions || []).find((d) => d.key === st.selected)
       || (st.view.events || []).find((e) => e.key === st.selected)
       || (st.view.landings || []).find((e) => e.key === st.selected)
       || (st.view.spans || []).find((e) => e.key === st.selected);
-    const t = cur ? Date.parse(cur.t) : (delta > 0 ? -Infinity : Infinity);
-    i = delta > 0 ? stops.filter((s) => stopT(s) <= t).length - 1 : stops.filter((s) => stopT(s) < t).length;
+    const at = cur ? walkKey(cur, dist, lanes.row)
+      : (delta > 0 ? [-Infinity, 0, 0, ""] : [Infinity, 0, 0, ""]);
+    i = delta > 0
+      ? stops.filter((s) => cmpWalk(keyOf(s), at) <= 0).length - 1
+      : stops.filter((s) => cmpWalk(keyOf(s), at) < 0).length;
   }
   const j = i + delta;
   if (j < 0 || j >= stops.length) return;   // the end of the walk holds still
@@ -1148,10 +1267,14 @@ function renderPanel() {
   const pos = stops.findIndex((s) => (s.k === "backlog" ? st.selBacklog : s.d.key === st.selected));
   const wpos = wait.findIndex((s) => (s.k === "backlog" ? st.selBacklog : s.d.key === st.selected));
   const backlogN = walkList(true).backlog.length;
+  // the group the cursor stands in, when the walk goes by distance (th-352803)
+  const ringDist = walkDistances();
+  const selDec = st.layout.decisions.find((x) => x.key === st.selected);
+  const ring = ringDist && selDec && selDec.lane in ringDist ? `링 ${ringDist[selDec.lane]} · ` : "";
   $("#cursor-pos").textContent = st.selBacklog
     ? `표시 기간 이전부터 대기 ${backlogN}건 · 화살표는 표시 기간 안에서 움직입니다`
-    : wpos >= 0 ? `대기 결정 ${wpos + 1} / ${wait.length}`
-      : pos >= 0 ? `결정 ${pos + 1} / ${stops.length} · 대기 ${wait.length}건`
+    : wpos >= 0 ? `${ring}대기 결정 ${wpos + 1} / ${wait.length}`
+      : pos >= 0 ? `${ring}결정 ${pos + 1} / ${stops.length} · 대기 ${wait.length}건`
         : wait.length ? `대기 ${wait.length}건 · 선택한 항목은 대기 아님` : "대기 결정 없음";
   const d = st.layout.decisions.find((x) => x.key === st.selected);
   if (d) { paint(() => decisionCard(d), () => wireDecision(d), () => { loadFeed(d.session); loadContext(d.session); if (threadRef(d)) loadThreadCtx(d); else loadBody(d); }); return; }

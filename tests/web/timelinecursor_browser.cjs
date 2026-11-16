@@ -288,15 +288,23 @@ const state = (page) => page.evaluate(() => ({
     assert.notEqual(after, before, "ArrowRight still walks the decisions");
 
     // 6. 「표시 기간」 bounds the walk: the waiting decisions inside it, then one
-    //    block for everything before it, and both ends hold still
+    //    block for everything before it, and both ends hold still. Since the
+    //    tier walk (2026-11-16, th-352803) the walk's first stop is the group
+    //    nearest the anchor, so ← is pressed until it holds still instead of
+    //    assuming one press reaches the block.
     await page.selectOption("#group", "session");
     await page.waitForTimeout(600);
     await click(page, '.hit[data-dec="gate:lead:r1:ask:ask2-x"]');
     await page.waitForTimeout(600);
-    await page.keyboard.press("Shift+ArrowLeft");
-    await page.waitForTimeout(700);
     let s = await state(page);
-    assert.equal(s.backlog, true, "← at the oldest decision in the range lands on the block");
+    let guard = 0;
+    while (!s.backlog && guard < 20) {
+      await page.keyboard.press("Shift+ArrowLeft");
+      await page.waitForTimeout(250);
+      s = await state(page);
+      guard += 1;
+    }
+    assert.equal(s.backlog, true, `← held still at the walk's first stop (after ${guard} presses)`);
     assert.match(s.pos, /표시 기간 이전부터 대기 1건/, `cursor position: ${s.pos}`);
     assert.match(s.title, /표시 기간\(24시간\) 이전에 생겨/, `panel: ${s.title}`);
     assert.ok(s.t0 >= s.from - 1,
@@ -358,16 +366,28 @@ const state = (page) => page.evaluate(() => ({
     await page.keyboard.press("Shift+ArrowRight");
     await page.waitForTimeout(700);
     s2 = await state(page);
-    assert.equal(s2.selected, "gate:lead:r1:ask:ask2-x", "→ from the block enters the range");
-    assert.equal(s2.backlog, false);
+    assert.equal(s2.backlog, false, "→ from the block leaves it");
+    const firstStop = await page.evaluate((k) => {
+      const d = st.view.decisions.find((x) => x.key === k);
+      return d ? Date.parse(d.t) - Date.parse(st.view.from) : null;
+    }, s2.selected);
+    assert.ok(firstStop !== null && firstStop >= 0,
+      `→ enters the range on a decision inside it (${s2.selected})`);
 
-    // the newest waiting decision in the range is the last stop too
-    await click(page, '.hit[data-dec="tmsg:th-y:2"]');
-    await page.waitForTimeout(600);
+    // the far end holds still too. The tier walk's last stop is the one
+    // farthest from the anchor (2026-11-16, th-352803), not the newest
+    // decision, so the walk is pressed until the selection stops moving.
+    let last = s2.selected;
+    for (let i = 0; i < 30; i += 1) {
+      await page.keyboard.press("Shift+ArrowRight");
+      await page.waitForTimeout(120);
+      const cur = (await state(page)).selected;
+      if (cur === last) break;
+      last = cur;
+    }
     await page.keyboard.press("Shift+ArrowRight");
-    await page.waitForTimeout(400);
-    s2 = await state(page);
-    assert.equal(s2.selected, "tmsg:th-y:2", "the last stop holds still instead of wrapping");
+    await page.waitForTimeout(300);
+    assert.equal((await state(page)).selected, last, "the last stop holds still instead of wrapping");
 
     // 7. a filter change re-places the selection in the new view
     await click(page, '.hit[data-dec="qa:q1"]');
