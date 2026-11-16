@@ -702,7 +702,7 @@ claunch-5cijd.5. 대시보드 메뉴의 Context(`#/context`)다. 페이지 파�
 | 라우트 | 내용 |
 |---|---|
 | `GET /api/ctxsum` | 설정(`settings`: 정책 값, Jev 키 유무와 출처, `llm:` 설정 유무), 세션별 커서(`sessions`), 24시간 지출(`budget`: `limit_tokens`, `jev_limit_tokens`, `jev_share`, `window`, `used_tokens`, `calls`, `by_kind`, `exceeded`, `jev_exceeded`) |
-| `PUT /api/ctxsum` | 설정 부분 변경: `enabled`, `segment_max_chars`, `segment_max_exchanges`, `segment_max_age`, `segment_idle`, `segment_idle_min_chars`, `exchange_max_chars`, `jev_min_confidence`, `jev_max_chars`, `jev_boundary`, `summary_length`, `jev_model`, 3단계의 `tree_prune_after`, `stack_max`, `tree_bundle_min_interval`, `tree_topic_ratio`, `tree_topic_candidates`, 범위와 예산의 `scope`, `scope_sessions`(문자열 목록), `jev_openers`, `budget_tokens`, `budget_jev_share`. 범위를 벗어난 값은 400. 3단계 값은 `settings.tree`로 읽는다 |
+| `PUT /api/ctxsum` | 설정 부분 변경: `enabled`, `segment_max_chars`, `segment_max_exchanges`, `segment_max_age`, `segment_idle`, `segment_idle_min_chars`, `exchange_max_chars`, `jev_min_confidence`, `jev_max_chars`, `jev_boundary`, `summary_length`, `jev_model`, 3단계의 `tree_prune_after`, `stack_max`, `tree_bundle_min_interval`, `tree_topic_ratio`, `tree_topic_candidates`, 범위와 예산의 `scope`, `scope_sessions`(문자열 목록), `jev_openers`, `budget_tokens`, `budget_jev_share`, 요약 호출 제한 시간 `llm_timeout`(10~1800초). 범위를 벗어난 값은 400. 3단계 값은 `settings.tree`로 읽는다 |
 | `GET /api/ctxsum/sessions/{name}` | 커서, 최신 누적 요약, 구간 목록(요약 `title`, `summarized`, 사건 수 `events`), 사건(`events`: 최신 200건, 시간순), 미응답 질문(`unanswered`) |
 | `GET /api/ctxsum/sessions/{name}/segments/{id}` | 구간, 구간 요약, 교환 목록, 그 구간의 사건(`events`) |
 | `GET /api/ctxsum/sessions/{name}/events?kind=&unanswered=1&limit=` | 사건 목록(`events`)과 미응답 수(`unanswered`). `kind`는 위 다섯 값, `unanswered=1`이면 미응답 질문만. 모르는 `kind`와 숫자가 아닌 `limit`은 400 |
@@ -776,6 +776,17 @@ claunch-5cijd.5. 대시보드 메뉴의 Context(`#/context`)다. 페이지 파�
 | `segment`, `session` | 합 ≥ 예산 | 호출하지 않는다. 구간은 `closed` 상태로 남고 실패 행을 쓰지 않는다. `tree_state`에 `summary_deferred:<세션>`을 둔다 | 시계가 60초마다 보류된 세션을 2개까지 다시 요약한다. 그 세션의 다음 구간이 닫힐 때도 밀린 구간부터 요약한다 |
 | `bundle` | 합 ≥ 예산 | 쓰지 않는다. 시도 행이 없으므로 간격 제한에 걸리지 않는다. 요청 API는 429(`budget_exceeded`) | 다음 트리 패스부터 자동 |
 
+### 요약 호출 제한 시간 (`ctxsum_llm_timeout`)
+
+- 대상: `llm:` 백엔드를 쓰는 요약 호출 세 종류(`segment`, `session`, `bundle`). Jev 호출 두 종류는 대상이 아니다.
+- 값: 호출 1회의 제한 시간(초). 기본 180, 허용 범위 10~1800. 범위 밖의 설정값은 범위 끝으로 맞추고, 숫자로 읽을 수
+  없는 값은 기본값으로 읽는다. `PUT /api/ctxsum`의 `llm_timeout`은 범위 밖 값을 400으로 거절한다.
+- briefing 카드의 제한 시간(`briefing.LLM_TIMEOUT`, 60초)과 별도다. briefing의 다른 호출자는 60초를 그대로 쓴다.
+- 제한 시간을 넘긴 호출은 실패 행으로 기록되고 오류 문구는 `llm call timed out after <초>s`다. 연결 실패 같은 다른
+  전송 오류는 `llm call failed: <원인>`이다. 실패 행의 재시도 규칙은 다른 실패와 같다.
+- 근거(claunch-5cijd.6): 누적 요약 호출 5회 중 3회가 60초에서 끊겼다. 성공한 2회의 출력은 3,362 토큰과 5,958
+  토큰이었다. 다른 모델에서의 소요 시간은 확인하지 않았다.
+
 - Jev가 요약보다 먼저 멈춘다. 예산의 나머지(기본 20%)는 이미 열려 있는 구간의 요약에 쓰인다.
 - 검사는 호출 직전에 한다. 한 호출의 토큰만큼 예산을 넘을 수 있다.
 - 예산 초과는 교환 저장, 구간을 닫는 상한, 사건 수집을 멈추지 않는다. 보류된 요약의 입력은 원장에 남는다.
@@ -809,7 +820,9 @@ harness 1)을 교환 하나씩 늘려 가며 턴 종료 패스를 27회 실행�
   1회로 닫혔다. 이 transcript에서 두 설정의 구간 경계는 같다.
 - 누적 요약 호출 일부가 두 설정 모두 실패했다(`llm call failed: `, 오류 문구 없음). 원인은 60초 제한 시간
   (`briefing.LLM_TIMEOUT`) 초과다. 실패 행의 기록 시각이 직전 기록보다 60.2~60.7초 뒤다(claunch-5cijd.4 REVIEW).
-  실패한 호출은 위 표에 없으므로 실제 지출은 표보다 크다. 후속 이슈는 claunch-5cijd.6이다.
+  실패한 호출은 위 표에 없으므로 실제 지출은 표보다 크다. 이 측정 뒤 claunch-5cijd.6이 요약 호출의 제한 시간을
+  `ctxsum_llm_timeout`(기본 180초)으로 분리하고 오류 문구를 `llm call timed out after <초>s`로 바꿨다. 이 표는
+  변경 전 측정이다.
 - 기본 예산 5,000,000 토큰은 `person` 설정에서 이 세션(교환 27건, 52,942 토큰) 약 94개 분량이다. 교환당 평균은
   약 1,960 토큰이다.
 

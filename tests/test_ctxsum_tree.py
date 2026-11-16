@@ -1174,6 +1174,14 @@ def test_a_session_with_no_candidate_group_is_placed_whatever_the_budget(ledger,
     assert (out["calls"], out["new"]) == (0, 1) and "budget" not in out
 
 
+def test_a_group_summary_call_carries_the_ctxsum_time_limit(ledger, no_key, llm_fake):
+    _, tree = family(ledger)
+    now = time.time()
+    out = run(tree.refresh_bundles({"ctxsum_llm_timeout": 240}, now))
+    assert (out["written"], out["calls"]) == (1, 1)
+    assert [(c["purpose"], c["timeout"]) for c in llm_fake["prompts"]] == [("bundle", 240.0)]
+
+
 def test_a_group_summary_waits_for_the_budget_and_files_no_attempt(ledger, no_key, llm_fake):
     _, tree = family(ledger)
     now = time.time()

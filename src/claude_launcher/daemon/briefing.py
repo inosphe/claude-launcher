@@ -1117,7 +1117,13 @@ async def call_llm(cfg: dict, prompt: str, *, timeout: float = LLM_TIMEOUT,
                     # request was still sent, so it is metered as failed.
                     meter(error="response is not JSON")
                     raise BriefingError(f"llm response is not JSON: {exc}") from exc
-    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+    except asyncio.TimeoutError as exc:
+        # str(TimeoutError()) is empty: wrapped like the transport errors
+        # below it read "llm call failed: " and named no cause
+        # (claunch-5cijd.6).
+        meter(error=type(exc).__name__)
+        raise BriefingError(f"llm call timed out after {timeout:g}s") from exc
+    except aiohttp.ClientError as exc:
         meter(error=type(exc).__name__)
         raise BriefingError(f"llm call failed: {exc}") from exc
     usage = data.get("usage") if isinstance(data, dict) else None
