@@ -92,6 +92,10 @@ PLANNER_SHOWN = (
     ("repo", "저장소"),
     ("base_branch", "시작 브랜치"),
     ("integration_branch", "통합 브랜치"),
+    # claunch-mrfkg: how the integration branch reaches master, and the
+    # engine build after integration. Shown, never a launch input.
+    ("landing", "master 반영 모드"),
+    ("build_command", "엔진 빌드 명령"),
 )
 #: Preflight checks are kinds the daemon measures itself, not shell commands
 #: (claunch-85vet d1: a preset file is anyone's to write, and a command in it

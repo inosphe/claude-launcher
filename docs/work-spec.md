@@ -264,6 +264,12 @@ planner:
 고친다(`docs/milestone.md` 2절 「한 번만 다른 시험 명령」). 고친 뒤 같은 명세를 다시 import
 하면 아래 재import 검사가 planner 차이로 거절하므로 명세 파일도 함께 고친다.
 
+통합 뒤 단계가 쓰는 선택 키도 같은 방식이다(`docs/milestone.md` 8절, claunch-mrfkg): `landing`
+(`local`·`pr`, 없거나 다른 단어면 `local`), `build_command`(엔진 빌드 명령, 없으면 빌드하지
+않는다), `remote`(pr 모드의 원격, 기본 `origin`). gds6 내보내기는 `landing`·`candidate_test`·
+`command` 를 프로젝트 설정에서 채운다(gds6-4e7m CONTRACT v1) — 그래서 import 가 낸 Fleet 제안이
+`no value for planner.candidate_test` 로 거절되지 않는다.
+
 마일스톤 명세의 import 는 스케줄러와 워커를 만들지 않는다. 끝에 그 에픽의 Fleet `milestone` 실행 제안을
 하나 내고, 사람이 알림 카드에서 워커 수와 프로필을 확인해 시작한다(`docs/fleet.md` 7a절).
 에픽이 닫혔거나 열린 범위가 없거나, 같은 에픽의 제안이 대기 중이거나 스케줄러가 이미 돌고

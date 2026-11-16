@@ -275,7 +275,8 @@ def test_confirm_is_requested_once_when_every_scope_is_closed():
     assert milestone.state(b, NAME)["next"] == "confirm"
     assert milestone.request_confirm(b, NAME, "abc123")["requested"] is True
     assert milestone.request_confirm(b, NAME, "abc123")["requested"] is False
-    assert b.rows["check"]["comments"] == ["CONFIRM REQUESTED @ abc123"]
+    assert b.rows["check"]["comments"] == [
+        "CONFIRM REQUESTED @ abc123\n- build: build not run (the epic records no build_command)"]
     b.rows["check"]["status"] = "closed"
     assert milestone.state(b, NAME)["next"] == "done"
 
@@ -306,7 +307,8 @@ def test_nothing_in_the_milestone_cli_answers_a_decision():
     verbs = set(p._subparsers._group_actions[0].choices["milestone"]
                 ._subparsers._group_actions[0].choices)
     assert verbs == {"epic", "state", "ready", "assign", "integrate", "fail",
-                     "decision", "hold", "adopt", "confirm", "worktree", "planner"}
+                     "decision", "hold", "adopt", "confirm", "worktree", "planner",
+                     "build", "land", "freeze", "base"}
     assert not verbs & {"answer", "approve", "reject", "skip", "next"}
 
 
@@ -674,3 +676,246 @@ def test_integrate_takes_no_test_flag_and_names_the_planner_edit(monkeypatch, ca
     assert f"claunch milestone planner --spec {NAME} --set candidate_test=" in err
     assert b.writes() == []
 
+
+
+# --------------------------------------------------------------------------- #
+# after integration: engine build, landing on master, freeze (claunch-mrfkg)
+# --------------------------------------------------------------------------- #
+
+def _landing_board(repo, **planner):
+    b = milestone_board(scopes=("s1",), planner={**PLANNER, "repo": str(repo["main"]),
+                                                 **planner})
+    milestone.assign(b, NAME, "s1", "w1")
+    out = _integrate(b, repo, "test -f b.txt && test -f c.txt")
+    assert out["result"] == "merged"
+    return b, out["merge"]
+
+
+def _land(b, repo, **kw):
+    return milestone.land(b, NAME, worktree=str(repo["wt"]), scratch=str(repo["scratch"]),
+                          **kw)
+
+
+def _with_origin(repo, tmp_path):
+    bare = tmp_path / "origin.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "master", str(bare))
+    git(repo["main"], "remote", "add", "origin", str(bare))
+    git(repo["main"], "push", "-q", "origin", "master")
+    git(repo["main"], "fetch", "-q", "origin")
+    return bare
+
+
+def test_an_epic_with_no_landing_value_reads_as_local_and_the_batch_keeps_its_mode():
+    b = milestone_board()
+    assert milestone.landing_mode(b, "E", PLANNER) == {"mode": "local", "source": "default"}
+    assert milestone.landing_mode(b, "E", {**PLANNER, "landing": "squash"})["mode"] == "local"
+    pr = milestone_board(planner={**PLANNER, "landing": "pr"})
+    assert milestone.fix_landing_mode(pr, NAME) == {"mode": "pr", "source": "planner",
+                                                    "recorded": True}
+    # The epic's value changes mid-batch: the batch keeps pr.
+    milestone.set_planner(pr, NAME, {"landing": "local"}, by="u")
+    assert milestone.landing_mode(pr, "E", milestone.planner_of(pr, "E"))["mode"] == "pr"
+    assert milestone.fix_landing_mode(pr, NAME)["recorded"] is False
+    with pytest.raises(milestone.MilestoneError, match="landing is one of"):
+        milestone.set_planner(pr, NAME, {"landing": "squash"}, by="u")
+
+
+def test_a_build_failure_is_compile_or_environment():
+    assert milestone.classify_build("fatal error C1060: compiler is out of heap space") \
+        == "environment"
+    assert milestone.classify_build("The paging file is too small for this operation "
+                                    "to complete. (1455)") == "environment"
+    assert milestone.classify_build("error C3859: Failed to create virtual memory") \
+        == "environment"
+    assert milestone.classify_build("Foo.cpp(1455): error C2065: undeclared") == "compile"
+
+
+def test_local_landing_merges_no_ff_records_on_master_and_pushes_nothing(repo, tmp_path):
+    bare = _with_origin(repo, tmp_path)
+    b, merge = _landing_board(repo)
+    old = git(repo["main"], "rev-parse", "master")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    # The milestone is not done until a person closes the play check.
+    assert milestone.request_confirm(b, NAME, head)["requested"] is True
+    assert b.rows["check"]["comments"][-1].endswith(
+        "- build: build not run (the epic records no build_command)")
+    held = _land(b, repo)
+    assert held["result"] == "held" and "closing it approves" in held["why"]
+    assert git(repo["main"], "rev-parse", "master") == old
+    b.rows["check"]["status"] = "closed"
+    out = _land(b, repo)
+    assert out["result"] == "landed" and out["mode"] == "local"
+    master = git(repo["main"], "rev-parse", "master")
+    assert out["master"] == master != old
+    assert git(repo["main"], "rev-parse", f"{master}^1") == old
+    assert git(repo["main"], "rev-parse", f"{master}^2") == head
+    # The main checkout that holds master was moved with it, and is clean.
+    assert git(repo["main"], "status", "--porcelain") == ""
+    assert (repo["main"] / "b.txt").exists()
+    assert out["push_pending"] == 4  # a's successors: c, worker b, merge, land
+    assert git(bare, "rev-parse", "master") == old  # nothing was pushed
+    note = b.rows["s1"]["comments"][-1]
+    assert note.splitlines()[0] == "MILESTONE ON MASTER"
+    assert f"- master: {master}" in note and f"- merge: {merge}" in note
+    assert "- push pending: 4 commits" in b.rows["E"]["comments"][-1]
+    # Again: nothing more is written.
+    n = len(b.writes())
+    assert _land(b, repo)["again"] is True and len(b.writes()) == n
+
+
+def test_local_landing_with_a_failed_build_asks_for_no_play_check(repo):
+    b, _ = _landing_board(repo, build_command="echo 'error C2065: x' >&2; exit 2")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    with pytest.raises(milestone.MilestoneError, match="no engine build recorded"):
+        milestone.request_confirm(b, NAME, head)
+    out = milestone.build(b, NAME, worktree=str(repo["wt"]))
+    assert out["result"] == "failed" and out["kind"] == "compile"
+    assert b.rows["E"]["comments"][-1].startswith(f"ENGINE BUILD FAILED (compile) @ {head}")
+    with pytest.raises(milestone.MilestoneError, match="build failed"):
+        milestone.request_confirm(b, NAME, head)
+    assert b.rows["check"]["comments"] == []
+    assert _land(b, repo)["result"] == "held"
+
+
+def test_an_environment_shortage_is_reported_apart_and_a_passing_build_is_named(repo):
+    b, _ = _landing_board(repo, build_command="echo 'fatal error C1076' >&2; exit 2")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    out = milestone.build(b, NAME, worktree=str(repo["wt"]))
+    assert out["kind"] == "environment"
+    assert "범위 실패로 세지 않는다" in b.rows["E"]["comments"][-1]
+    assert milestone.failures(b, "s1") == {"counted": 0, "unreachable": 0}
+    milestone.set_planner(b, NAME, {"build_command": "true"}, by="u")
+    assert milestone.build(b, NAME, worktree=str(repo["wt"]))["result"] == "passed"
+    milestone.request_confirm(b, NAME, head)
+    assert b.rows["check"]["comments"][-1].endswith(f"- build: passed @ {head}")
+
+
+class FakeForge:
+    def __init__(self):
+        self.created = []
+        self.state = {"state": "OPEN", "merge_commit": ""}
+
+    def create(self, *, base, head, title, body):
+        self.created.append((base, head))
+        return f"https://git.example/pr/{len(self.created)}"
+
+    def view(self, url):
+        return dict(self.state)
+
+
+def _squash_on_origin(bare, tmp_path, branch="milestone/shelter-M1"):
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", str(bare), str(clone))
+    git(clone, "merge", "--squash", f"origin/{branch}")
+    git(clone, "commit", "-q", "-m", "squash")
+    git(clone, "push", "-q", "origin", "master")
+    return git(clone, "rev-parse", "HEAD")
+
+
+def test_pr_landing_pushes_opens_detects_a_squash_merge_and_brings_master_up(repo, tmp_path):
+    bare = _with_origin(repo, tmp_path)
+    b, merge = _landing_board(repo, landing="pr")
+    b.rows["check"]["status"] = "closed"
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    forge = FakeForge()
+    out = _land(b, repo, forge=forge)
+    assert out["result"] == "pr-open" and out["opened"] is True
+    assert forge.created == [("master", "milestone/shelter-M1")]
+    assert git(bare, "rev-parse", "milestone/shelter-M1") == head
+    assert b.rows["E"]["comments"][-1] == f"MILESTONE PR: {out['url']} @ {head}"
+    assert _land(b, repo, forge=forge)["result"] == "pr-open"
+    assert len(forge.created) == 1
+    squash = _squash_on_origin(bare, tmp_path)
+    forge.state = {"state": "MERGED", "merge_commit": squash}
+    out = _land(b, repo, forge=forge)
+    assert out["result"] == "landed" and out["master"] == squash
+    note = b.rows["s1"]["comments"][-1]
+    assert f"- master: {squash}" in note and f"- merge: {merge}" in note
+    # Local master was brought up to the remote's.
+    assert git(repo["main"], "rev-parse", "master") == squash
+    assert milestone.base_master({**PLANNER, "repo": str(repo["main"])}, "pr")["sha"] == squash
+
+
+def test_a_pr_closed_without_merging_is_told_once_and_nothing_is_discarded(repo, tmp_path):
+    _with_origin(repo, tmp_path)
+    b, _ = _landing_board(repo, landing="pr")
+    b.rows["check"]["status"] = "closed"
+    forge = FakeForge()
+    url = _land(b, repo, forge=forge)["url"]
+    old = git(repo["main"], "rev-parse", "master")
+    forge.state = {"state": "CLOSED", "merge_commit": ""}
+    out = _land(b, repo, forge=forge)
+    assert out["result"] == "pr-closed" and out["url"] == url
+    assert b.rows["E"]["comments"][-1].startswith(f"MILESTONE PR CLOSED: {url}")
+    n = len(b.writes())
+    assert _land(b, repo, forge=forge)["result"] == "pr-closed" and len(b.writes()) == n
+    assert git(repo["main"], "rev-parse", "master") == old
+    assert not any(c.startswith("MILESTONE ON MASTER") for c in b.rows["s1"]["comments"])
+    assert b.rows["s1"]["status"] == "closed"  # the scope result stays
+    again = _land(b, repo, forge=forge, new_pr=True)
+    assert again["result"] == "pr-open" and len(forge.created) == 2
+
+
+def test_pr_landing_with_a_failed_build_asks_for_no_play_check(repo):
+    b, _ = _landing_board(repo, landing="pr", build_command="exit 3")
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    assert milestone.build(b, NAME, worktree=str(repo["wt"]))["result"] == "failed"
+    with pytest.raises(milestone.MilestoneError, match="build failed"):
+        milestone.request_confirm(b, NAME, head)
+    forge = FakeForge()
+    assert _land(b, repo, forge=forge)["result"] == "held" and forge.created == []
+
+
+class _Res:
+    def __init__(self, body):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return self.body.encode()
+
+
+def test_freeze_posts_the_milestone_after_it_is_on_master(repo):
+    b, _ = _landing_board(repo)
+    sent = []
+
+    def poster(url, body, timeout):
+        sent.append((url, body))
+        return _Res(json.dumps({"ok": True, "frozen": ["r1", "r2"], "already": []}))
+
+    with pytest.raises(milestone.MilestoneError, match="land the milestone first"):
+        milestone.freeze(b, NAME, by="sched", poster=poster)
+    assert sent == []
+    b.rows["check"]["status"] = "closed"
+    _land(b, repo)
+    out = milestone.freeze(b, NAME, by="sched", poster=poster)
+    assert out["result"] == "frozen" and out["frozen"] == ["r1", "r2"]
+    assert sent == [("http://127.0.0.1:4317/w/w/api/rule-ledger/freeze",
+                     {"milestone": "M1", "by": "sched"})]
+    assert b.rows["E"]["comments"][-1].startswith("MILESTONE FROZEN: frozen 2, already 0")
+
+
+def test_a_refused_or_unreachable_freeze_is_reported(repo):
+    import io
+    import urllib.error
+    b, _ = _landing_board(repo)
+    b.rows["check"]["status"] = "closed"
+    _land(b, repo)
+
+    def refused(url, body, timeout):
+        raise urllib.error.HTTPError(url, 409, "conflict", {},
+                                     io.BytesIO(b'{"error":"scope open"}'))
+
+    out = milestone.freeze(b, NAME, by="sched", poster=refused)
+    assert out["result"] == "refused" and out["status"] == 409
+    assert b.rows["E"]["comments"][-1].startswith("MILESTONE FREEZE REFUSED: HTTP 409")
+
+    def down(url, body, timeout):
+        raise urllib.error.URLError("refused")
+
+    assert milestone.freeze(b, NAME, by="sched", poster=down)["result"] == "unreachable"

@@ -83,8 +83,16 @@ def summary_of(planner: dict) -> List[dict]:
     ``""`` when the epic records none -- shown as missing, not hidden, so a
     person sees what the launch will read before it is made."""
     planner = planner or {}
-    return [{"key": key, "label": label, "value": str(planner.get(key) or "").strip()}
-            for key, label in fleet.PLANNER_SHOWN]
+    out = [{"key": key, "label": label, "value": str(planner.get(key) or "").strip()}
+           for key, label in fleet.PLANNER_SHOWN]
+    for row in out:
+        # A missing landing value is not missing: it reads as local
+        # (claunch-mrfkg, gds6-4e7m CONTRACT v1) -- say what will be used.
+        if row["key"] == "landing" and row["value"] not in milestone.LANDING_MODES:
+            row["value"] = (f"{milestone.DEFAULT_LANDING} (기본값"
+                            + (f", {row['value']!r} 는 읽지 않음" if row["value"] else "")
+                            + ")")
+    return out
 
 
 def candidates(doc: dict, board) -> Dict[str, dict]:

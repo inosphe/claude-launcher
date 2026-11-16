@@ -44,6 +44,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from datetime import datetime
 from typing import Dict, List, Optional
 
@@ -196,7 +198,8 @@ def planner_of(board, epic: str) -> dict:
 #: identity (``format``, ``kind``, ``workspace``, ``project``, ``milestone``)
 #: is the import's and is not edited here.
 PLANNER_EDITABLE = ("candidate_test", "command", "server", "repo",
-                    "base_branch", "integration_branch")
+                    "base_branch", "integration_branch", "landing", "build_command",
+                    "remote")
 PLANNER_CHANGED = "PLANNER CHANGED"
 
 
@@ -231,6 +234,8 @@ def set_planner(board, name: str, changes: Dict[str, str], *, by: str) -> dict:
     empty = sorted(k for k, v in changes.items() if not str(v or "").strip())
     if empty:
         raise MilestoneError(f"planner: an empty value for {', '.join(empty)}")
+    if "landing" in changes and str(changes["landing"]).strip() not in LANDING_MODES:
+        raise MilestoneError(f"planner: landing is one of {', '.join(LANDING_MODES)}")
     if not str(by or "").strip():
         raise MilestoneError("planner: --by names who changed it (it goes on the board)")
     epic = find_epic(board, name)
@@ -597,7 +602,10 @@ def adopt(board, name: str, scope: str, commits: List[str], *, by: str) -> dict:
 
 def request_confirm(board, name: str, head: str = "") -> dict:
     """Ask for the human check once every scope is closed. Refused while any
-    scope is open -- deferred and decision-wait scopes included."""
+    scope is open -- deferred and decision-wait scopes included -- and, when
+    the epic records a ``build_command``, while the engine build at ``head``
+    has not passed (:func:`build_line`). The request names the build: passed,
+    or ``build not run`` for an epic with no build command."""
     st = state(board, name)
     if st["next"] != "confirm":
         raise MilestoneError(
@@ -605,7 +613,7 @@ def request_confirm(board, name: str, head: str = "") -> dict:
             "when every scope is closed and the check is open "
             f"(deferred {st['deferred']}, decision {st['decision']}, "
             f"active {st['active']}, blocked {st['blocked']}, ready {st['ready']})")
-    line = f"{CONFIRM_REQUESTED} @ {head}".rstrip(" @")
+    line = f"{CONFIRM_REQUESTED} @ {head}".rstrip(" @") + "\n" + build_line(board, name, head)
     if not any(t.startswith(CONFIRM_REQUESTED) for t in _comments(board, st["check"])):
         board.comment(st["check"], line)
         return {"check": st["check"], "requested": True}
@@ -776,3 +784,423 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
         _git(worktree, "worktree", "remove", "--force", tmp, check=False)
         shutil.rmtree(tmp, ignore_errors=True)
         _git(worktree, "worktree", "prune", check=False)
+
+
+# --------------------------------------------------------------------------- #
+# after integration: engine build, landing on master, the freeze (claunch-mrfkg)
+# --------------------------------------------------------------------------- #
+
+#: How the integration branch reaches master (claunch-mrfkg, gds6-4e7m
+#: CONTRACT v1): ``local`` merges it into the base branch here, ``--no-ff``,
+#: and pushes nothing; ``pr`` pushes it and opens a pull request a person
+#: merges. The value is the epic's ``planner.landing``; missing or anything
+#: else reads as :data:`DEFAULT_LANDING`.
+LANDING_MODES = ("local", "pr")
+DEFAULT_LANDING = "local"
+#: Epic comment that fixes the landing mode of a batch when it starts
+#: (``claunch milestone worktree``): a batch keeps the mode it started with,
+#: and a changed epic value applies from the next batch.
+LANDING_MODE = "LANDING MODE"
+ENGINE_BUILD = "ENGINE BUILD"
+MILESTONE_PR = "MILESTONE PR"
+MILESTONE_PR_CLOSED = "MILESTONE PR CLOSED"
+#: The master-side commit, on each merged scope and on the epic (gds6-szil.24.14.8
+#: CONTRACT: first line, then ``- master: <sha>`` and ``- merge: <sha>``).
+ON_MASTER = "MILESTONE ON MASTER"
+FROZEN = "MILESTONE FROZEN"
+FREEZE_REFUSED = "MILESTONE FREEZE REFUSED"
+#: The build kinds a failed engine build is reported as (mrfkg SCOPE ADD b).
+#: ``environment`` is a shortage of the machine, not of the scope's code.
+BUILD_KINDS = ("compile", "environment")
+#: Output that names a shortage of the build machine (memory, paging file):
+#: Windows error 1455, MSVC C3859 / C1076 / C1060, a plain out of memory.
+ENVIRONMENT_SHORTAGE = re.compile(
+    r"\bC3859\b|\bC1076\b|\bC1060\b|(?<![\w.])\(1455\)|(?:error|code)\s*[:=]?\s*1455\b"
+    r"|ERROR_COMMITMENT_LIMIT|paging file is too small|out of (?:virtual )?memory"
+    r"|out of heap space", re.I)
+_MERGE_LINE = re.compile(r"^- merge: ([0-9a-f]{40})\s*$", re.M)
+_PR_LINE = re.compile(rf"^{MILESTONE_PR}: (\S+) @ ([0-9a-f]{{40}})")
+#: Identity for the merge commits this module makes (also used by integrate).
+_IDENT = ("-c", "user.name=claunch milestone", "-c", "user.email=milestone@claunch.invalid")
+
+
+def landing_mode(board, epic: str, planner: dict) -> dict:
+    """``{mode, source}``: the batch's mode. The first ``LANDING MODE`` comment
+    on the epic wins (the batch started with it); before that, the epic's
+    ``planner.landing``; an epic with no value -- or another word -- is
+    ``local``."""
+    for text in _comments(board, epic):
+        if text.startswith(f"{LANDING_MODE}:"):
+            words = text.split(":", 1)[1].split()
+            if words and words[0] in LANDING_MODES:
+                mode = words[0]
+                return {"mode": mode, "source": "batch"}
+    value = str(planner.get("landing") or "").strip()
+    if value in LANDING_MODES:
+        return {"mode": value, "source": "planner"}
+    return {"mode": DEFAULT_LANDING,
+            "source": "default" if not value else f"default ({value!r} is not "
+                                                   f"one of {', '.join(LANDING_MODES)})"}
+
+
+def fix_landing_mode(board, name: str) -> dict:
+    """Record the batch's landing mode on the epic once (``LANDING MODE:
+    <mode>``), so a later edit of the epic's value does not change a batch
+    already under way. Answers ``{mode, source, recorded}``."""
+    epic = find_epic(board, name)["id"]
+    planner = planner_of(board, epic)
+    got = landing_mode(board, epic, planner)
+    if got["source"] == "batch":
+        return {**got, "recorded": False}
+    board.comment(epic, f"{LANDING_MODE}: {got['mode']} (from {got['source']}). "
+                        "이 묶음은 이 모드로 끝난다; 에픽 값을 바꾸면 다음 묶음부터 적용된다.")
+    return {**got, "recorded": True}
+
+
+def _remote(planner: dict) -> str:
+    return str(planner.get("remote") or "origin")
+
+
+def base_master(planner: dict, mode: str, *, fetch: bool = True) -> dict:
+    """The master the landing and the start-point calculation read, by mode
+    (mrfkg SCOPE REVISED 5): ``local`` is the repo's ``refs/heads/<base>``;
+    ``pr`` is ``refs/remotes/<remote>/<base>`` after a fetch of that branch.
+    Answers ``{mode, ref, sha}``."""
+    repo, base = str(planner.get("repo") or ""), str(planner.get("base_branch") or "")
+    if not (repo and base):
+        raise MilestoneError("planner: repo and base_branch are required")
+    if mode == "pr":
+        remote = _remote(planner)
+        if fetch:
+            _git(repo, "fetch", "--quiet", remote, base)
+        ref = f"refs/remotes/{remote}/{base}"
+    elif mode == "local":
+        ref = f"refs/heads/{base}"
+    else:
+        raise MilestoneError(f"landing mode {mode!r}: one of {', '.join(LANDING_MODES)}")
+    sha = _git(repo, "rev-parse", "--verify", "--quiet", ref, check=False).stdout.strip()
+    if not sha:
+        raise MilestoneError(f"{repo}: no {ref}")
+    return {"mode": mode, "ref": ref, "sha": sha}
+
+
+def classify_build(output: str) -> str:
+    """``environment`` when the output names a machine shortage, else ``compile``."""
+    return "environment" if ENVIRONMENT_SHORTAGE.search(output or "") else "compile"
+
+
+def _build_records(board, epic: str, head: str) -> List[str]:
+    return [t for t in _comments(board, epic)
+            if t.startswith(ENGINE_BUILD) and f"@ {head}" in t.splitlines()[0]]
+
+
+def build(board, name: str, *, worktree: str, timeout: int = 4 * 3600) -> dict:
+    """The engine build of the integration HEAD (mrfkg SCOPE ADD a-c).
+
+    The command is the epic's ``planner.build_command`` -- it is meant to call
+    the build server, never a build of this machine's own. No command: the
+    build is not run, nothing is written (``result: not-run``). Otherwise
+    the result goes on the epic as ``ENGINE BUILD passed @ <head>`` or
+    ``ENGINE BUILD FAILED (<kind>) @ <head>``; ``kind`` is ``environment``
+    for a shortage of the build machine, which is not a scope failure, and
+    ``compile`` otherwise. Nothing here frees memory -- no WSL shutdown, no
+    daemon stop."""
+    epic = find_epic(board, name)["id"]
+    planner = planner_of(board, epic)
+    head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
+    cmd = str(planner.get("build_command") or "").strip()
+    if not cmd:
+        return {"result": "not-run", "head": head,
+                "why": "the epic records no build_command"}
+    proc = _run_test(cmd, worktree, timeout)
+    if proc.returncode == 0:
+        board.comment(epic, f"{ENGINE_BUILD} passed @ {head}")
+        return {"result": "passed", "head": head}
+    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    kind = classify_build(out)
+    board.comment(epic, f"{ENGINE_BUILD} FAILED ({kind}) @ {head}: `{cmd}` exit "
+                        f"{proc.returncode}\n" + _tail(out)
+                  + ("\n환경 부족(메모리 등)이다 — 범위 실패로 세지 않는다. 빌드 서버의 "
+                     "자원이 돌아오면 다시 부른다." if kind == "environment" else ""))
+    return {"result": "failed", "kind": kind, "head": head, "exit": proc.returncode,
+            "tail": _tail(out)}
+
+
+def build_line(board, name: str, head: str) -> str:
+    """The ``- build: ...`` line of the check request, or a refusal when the
+    epic records a build command and the build at ``head`` failed or has not
+    run (a failed build does not ask for the play check)."""
+    epic = find_epic(board, name)["id"]
+    cmd = str(planner_of(board, epic).get("build_command") or "").strip()
+    if not cmd:
+        return "- build: build not run (the epic records no build_command)"
+    if not head:
+        raise MilestoneError("the epic records a build_command: confirm needs --head "
+                             "(the integration HEAD the build ran on)")
+    recs = _build_records(board, epic, head)
+    if not recs:
+        raise MilestoneError(f"no engine build recorded @ {head}: run "
+                             f"'claunch milestone build --spec {name}' first")
+    last = recs[-1].splitlines()[0]
+    if " FAILED " in f" {last} ":
+        raise MilestoneError(f"the engine build failed @ {head} ({last}): the play "
+                             "check is not requested")
+    return f"- build: passed @ {head}"
+
+
+def _merged_scopes(board, name: str) -> List[dict]:
+    """``[{scope, merge}]`` for every closed scope with a ``MILESTONE MERGED``
+    record (its last ``- merge:`` line)."""
+    epic = find_epic(board, name)["id"]
+    out = []
+    for r in children(board, name, epic):
+        if not is_scope(r) or r.get("status") != "closed":
+            continue
+        merges = [m for t in _comments(board, r["id"]) if t.startswith(MERGED)
+                  for m in _MERGE_LINE.findall(t)]
+        if merges:
+            out.append({"scope": r["id"], "merge": merges[-1]})
+    return out
+
+
+def _holder(repo: str, branch: str) -> Optional[str]:
+    """The worktree that has ``branch`` checked out, if any."""
+    path = None
+    for line in _git(repo, "worktree", "list", "--porcelain").stdout.splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree "):]
+        elif line == f"branch refs/heads/{branch}":
+            return path
+    return None
+
+
+def _move_branch(repo: str, branch: str, old: str, new: str, *, how: str) -> None:
+    """Move ``branch`` from ``old`` to ``new``: in the worktree that has it
+    checked out (it must be clean) with ``git merge --ff-only``, else by a
+    compare-and-swap ``update-ref``."""
+    holder = _holder(repo, branch)
+    if holder:
+        if _git(holder, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+            raise MilestoneError(f"{holder}: {branch} is checked out there with "
+                                 f"uncommitted changes; {how} not done")
+        if _git(holder, "rev-parse", "HEAD").stdout.strip() != old:
+            raise MilestoneError(f"{holder}: {branch} moved meanwhile; {how} not done")
+        _git(holder, "merge", "--ff-only", "--quiet", new)
+    else:
+        _git(repo, "update-ref", f"refs/heads/{branch}", new, old)
+
+
+def _land_local(planner: dict, head: str, *, name: str, scratch: Optional[str]) -> dict:
+    repo, base = str(planner.get("repo")), str(planner.get("base_branch"))
+    old = base_master(planner, "local")["sha"]
+    if _git(repo, "merge-base", "--is-ancestor", head, old, check=False).returncode == 0:
+        master = old  # landed before (a rerun after the board write failed)
+    else:
+        tmp = tempfile.mkdtemp(prefix="land-", dir=scratch)
+        os.rmdir(tmp)
+        try:
+            _git(repo, "worktree", "add", "--detach", tmp, old)
+            merge = _git(tmp, *_IDENT, "merge", "--no-ff", "--no-edit", "-m",
+                         f"milestone {name}: land {planner.get('integration_branch')} "
+                         f"({head[:12]})", head, check=False)
+            if merge.returncode != 0:
+                raise MilestoneError(f"merging {head[:12]} into {base} @ {old[:12]} "
+                                     "conflicts; nothing was changed\n"
+                                     + _tail(merge.stdout + merge.stderr))
+            master = _git(tmp, "rev-parse", "HEAD").stdout.strip()
+        finally:
+            _git(repo, "worktree", "remove", "--force", tmp, check=False)
+            shutil.rmtree(tmp, ignore_errors=True)
+            _git(repo, "worktree", "prune", check=False)
+        _move_branch(repo, base, old, master, how="the local landing")
+    remote_ref = f"refs/remotes/{_remote(planner)}/{base}"
+    pending = None
+    if _git(repo, "rev-parse", "--verify", "--quiet", remote_ref, check=False).returncode == 0:
+        pending = int(_git(repo, "rev-list", "--count", f"{remote_ref}..{master}")
+                      .stdout.strip() or 0)
+    return {"master": master, "push_pending": pending}
+
+
+class GhForge:
+    """Pull requests through ``gh``, run in the planner's repo. Tests pass a
+    fake with the same two methods."""
+
+    def __init__(self, repo: str):
+        self.repo = repo
+
+    def _gh(self, *args: str) -> str:
+        proc = subprocess.run(["gh", *args], cwd=self.repo, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", check=False)
+        if proc.returncode != 0:
+            raise MilestoneError(f"gh {' '.join(args[:2])}: "
+                                 f"{(proc.stderr or proc.stdout).strip()}")
+        return proc.stdout
+
+    def create(self, *, base: str, head: str, title: str, body: str) -> str:
+        """Open the PR; answers its URL."""
+        return self._gh("pr", "create", "--base", base, "--head", head,
+                        "--title", title, "--body", body).strip().splitlines()[-1]
+
+    def view(self, url: str) -> dict:
+        """``{state: OPEN|CLOSED|MERGED, merge_commit: <sha or ''>}``."""
+        data = json.loads(self._gh("pr", "view", url, "--json", "state,mergeCommit"))
+        return {"state": str(data.get("state") or ""),
+                "merge_commit": str((data.get("mergeCommit") or {}).get("oid") or "")}
+
+
+def _last_pr(board, epic: str) -> Optional[dict]:
+    pr = None
+    for text in _comments(board, epic):
+        m = _PR_LINE.match(text)
+        if m:
+            pr = {"url": m.group(1), "head": m.group(2), "closed": False}
+        elif pr and text.startswith(f"{MILESTONE_PR_CLOSED}: {pr['url']}"):
+            pr["closed"] = True
+    return pr
+
+
+def _on_master(board, epic: str) -> Optional[str]:
+    for text in reversed(_comments(board, epic)):
+        if text.startswith(ON_MASTER):
+            m = re.search(r"^- master: ([0-9a-f]{40})", text, re.M)
+            if m:
+                return m.group(1)
+    return None
+
+
+def record_on_master(board, name: str, master: str, *, mode: str, head: str,
+                     extra: str = "") -> List[str]:
+    """``MILESTONE ON MASTER`` on every merged scope (``- master:`` and
+    ``- merge:``, gds6-szil.24.14.8 CONTRACT) and once on the epic."""
+    epic = find_epic(board, name)["id"]
+    done = []
+    for row in _merged_scopes(board, name):
+        board.comment(row["scope"], f"{ON_MASTER}\n- master: {master}\n"
+                                    f"- merge: {row['merge']}\n- mode: {mode}")
+        done.append(row["scope"])
+    board.comment(epic, f"{ON_MASTER}\n- master: {master}\n- mode: {mode}\n"
+                        f"- integration head: {head}\n- scopes: {', '.join(done) or '-'}"
+                  + (f"\n{extra}" if extra else ""))
+    return done
+
+
+def land(board, name: str, *, worktree: str, forge=None, scratch: Optional[str] = None,
+         new_pr: bool = False) -> dict:
+    """Bring the integrated milestone to master by the batch's landing mode.
+
+    Runs only when the milestone is ``done`` (every scope and the play check
+    closed -- a person closing the check is the approval). ``result``:
+
+    - ``held``: the check (or a scope) is still open; nothing written.
+    - ``landed``: master holds it; ``MILESTONE ON MASTER`` is on every merged
+      scope and the epic. Local: the integration HEAD merged ``--no-ff`` into
+      the base branch, nothing pushed (``push_pending`` counts what the remote
+      lacks). PR: the PR's merge commit -- for a squash merge, the squash
+      commit -- with local base fast-forwarded to the remote's when it can be.
+    - ``pr-open``: the PR is opened (first call) or not merged yet.
+    - ``pr-closed``: closed without merging. The scheduler tells the user;
+      nothing is discarded. ``new_pr`` opens a fresh one after that.
+
+    Calling it again after ``landed`` changes nothing."""
+    epic = find_epic(board, name)["id"]
+    planner = planner_of(board, epic)
+    mode = landing_mode(board, epic, planner)["mode"]
+    already = _on_master(board, epic)
+    if already:
+        return {"result": "landed", "mode": mode, "master": already, "again": True}
+    st = state(board, name)
+    if st["next"] != "done":
+        return {"result": "held", "mode": mode, "why": (
+            f"the play check {st['check']} is open: closing it approves landing on master"
+            if st["next"] == "confirm" else f"the milestone is {st['next']!r}: scopes are open")}
+    branch = str(planner.get("integration_branch") or "")
+    have = _git(worktree, "symbolic-ref", "--short", "HEAD", check=False).stdout.strip()
+    if have != branch:
+        raise MilestoneError(f"{worktree}: HEAD is {have or 'detached'}, not {branch}")
+    head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
+    if mode == "local":
+        out = _land_local(planner, head, name=name, scratch=scratch)
+        pend = out["push_pending"]
+        line = ("- push pending: no remote ref" if pend is None
+                else f"- push pending: {pend} commits")
+        scopes = record_on_master(board, name, out["master"], mode=mode, head=head,
+                                  extra=line)
+        return {"result": "landed", "mode": mode, "master": out["master"], "head": head,
+                "push_pending": pend, "scopes": scopes}
+    forge = forge or GhForge(str(planner.get("repo")))
+    base, remote = str(planner.get("base_branch")), _remote(planner)
+    pr = _last_pr(board, epic)
+    if pr is None or (pr["closed"] and new_pr):
+        _git(worktree, "push", "--quiet", remote, f"{head}:refs/heads/{branch}")
+        url = forge.create(base=base, head=branch, title=f"milestone {name}: {branch}",
+                           body=f"Milestone {name} ({epic}), integration HEAD {head}.\n"
+                                "Merged scopes carry MILESTONE MERGED on the board.")
+        board.comment(epic, f"{MILESTONE_PR}: {url} @ {head}")
+        return {"result": "pr-open", "mode": mode, "url": url, "head": head, "opened": True}
+    if pr["closed"]:
+        return {"result": "pr-closed", "mode": mode, "url": pr["url"], "head": pr["head"]}
+    seen = forge.view(pr["url"])
+    if seen["state"] == "MERGED" and seen["merge_commit"]:
+        master = seen["merge_commit"]
+        remote_master = base_master(planner, "pr")["sha"]
+        repo = str(planner.get("repo"))
+        local = _git(repo, "rev-parse", f"refs/heads/{base}").stdout.strip()
+        if _git(repo, "merge-base", "--is-ancestor", local, remote_master,
+                check=False).returncode == 0:
+            if local != remote_master:
+                _move_branch(repo, base, local, remote_master, how="the fast-forward")
+            local_line = f"- local {base}: {remote_master}"
+        else:
+            local_line = (f"- local {base}: {local} has commits the remote lacks; not "
+                          "moved (a person reconciles it)")
+        scopes = record_on_master(board, name, master, mode=mode, head=pr["head"],
+                                  extra=f"- pr: {pr['url']}\n{local_line}")
+        return {"result": "landed", "mode": mode, "master": master, "url": pr["url"],
+                "head": pr["head"], "scopes": scopes}
+    if seen["state"] == "CLOSED":
+        board.comment(epic, f"{MILESTONE_PR_CLOSED}: {pr['url']} (not merged). 원장은 "
+                            "자동으로 버리지 않는다 — 버리는 것은 사람의 일이다. 새 PR 은 "
+                            "claunch milestone land --new-pr.")
+        return {"result": "pr-closed", "mode": mode, "url": pr["url"], "head": pr["head"]}
+    return {"result": "pr-open", "mode": mode, "url": pr["url"], "head": pr["head"]}
+
+
+def _post(url: str, body: dict, timeout: float):
+    req = urllib.request.Request(url, method="POST", data=json.dumps(body).encode("utf-8"),
+                                 headers={"content-type": "application/json",
+                                          "accept": "application/json"})
+    return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 -- http(s), checked
+
+
+def freeze(board, name: str, *, by: str, poster=None, timeout: float = 30.0) -> dict:
+    """Trigger the planner's one-time freeze of the milestone's results
+    (mrfkg CHANGED 2; gds6-4e7m CONTRACT v1): ``POST <server>/w/<workspace>
+    /api/rule-ledger/freeze`` with ``{milestone, by}``. Only after
+    ``MILESTONE ON MASTER`` is on the epic. ``result``: ``frozen`` (200; the
+    call is idempotent, ``already`` lists what was frozen before),
+    ``refused`` (an HTTP error with a body, e.g. 409), ``unreachable``."""
+    from . import planner_http
+    if not str(by or "").strip():
+        raise MilestoneError("freeze: --by names who asked (the planner records it)")
+    epic = find_epic(board, name)["id"]
+    planner = planner_of(board, epic)
+    if not _on_master(board, epic):
+        raise MilestoneError(f"{epic}: no {ON_MASTER} yet — land the milestone first")
+    try:
+        url = planner_http._base(str(planner.get("server") or ""),
+                                 str(planner.get("workspace") or "")) + "/api/rule-ledger/freeze"
+    except ValueError as exc:
+        raise MilestoneError(f"planner: {exc}") from exc
+    body = {"milestone": str(planner.get("milestone") or ""), "by": by.strip()}
+    try:
+        with (poster or _post)(url, body, timeout) as res:
+            data = json.loads(res.read().decode("utf-8", "replace") or "{}")
+    except urllib.error.HTTPError as exc:
+        text = exc.read().decode("utf-8", "replace") if exc.fp else ""
+        board.comment(epic, f"{FREEZE_REFUSED}: HTTP {exc.code} {_tail(text, 5)}")
+        return {"result": "refused", "status": exc.code, "body": text}
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {"result": "unreachable", "why": str(getattr(exc, "reason", exc))}
+    frozen, again = list(data.get("frozen") or []), list(data.get("already") or [])
+    board.comment(epic, f"{FROZEN}: frozen {len(frozen)}, already {len(again)} (by {by.strip()})")
+    return {"result": "frozen", "frozen": frozen, "already": again}

@@ -163,6 +163,35 @@ def test_import_records_the_planner_on_the_milestone_epic_and_fingerprints():
     assert wi.recorded_fingerprint(f1["description"]) == "rules:a,b@v1"
 
 
+def test_the_work_values_a_gds6_export_carries_reach_the_epic_and_the_fleet_pick():
+    """claunch-mrfkg SCOPE ADD (R3): an export that carries candidate_test, the
+    worker command and the landing mode (gds6-4e7m CONTRACT v1) is recorded as
+    is, so the import's Fleet proposal finds every value it shows and checks."""
+    from claude_launcher import fleet_preflight, milestone
+    doc = milestone_spec()
+    doc["planner"].update(candidate_test="npm test", command="/opt/gds6-worker",
+                          landing="pr")
+    fb = Board()
+    wi.execute(doc, fb)
+    epic = by_ref(fb)["spec:shelter-m1:milestone"]
+    rec = wi.recorded_planner(epic["description"])
+    assert (rec["candidate_test"], rec["command"], rec["landing"]) == (
+        "npm test", "/opt/gds6-worker", "pr")
+    shown = {r["key"]: r["value"] for r in fleet_preflight.summary_of(rec)}
+    assert shown["candidate_test"] == "npm test" and shown["landing"] == "pr"
+    assert shown["build_command"] == ""  # gds6 does not write it: build not run
+    assert milestone.landing_mode(_NoComments(), "E", rec)["mode"] == "pr"
+    # An epic imported before the landing key existed reads as local.
+    del rec["landing"]
+    shown = {r["key"]: r["value"] for r in fleet_preflight.summary_of(rec)}
+    assert shown["landing"].startswith("local")
+
+
+class _NoComments:
+    def show(self, iid):
+        return {"comments": []}
+
+
 def test_human_check_is_a_chore_labelled_human_and_never_assigned():
     fb = Board()
     wi.execute(milestone_spec(), fb)

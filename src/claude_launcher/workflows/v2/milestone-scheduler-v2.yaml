@@ -4,7 +4,9 @@ description: >-
   마일스톤 스케줄러 — import 된 마일스톤 명세 하나(에픽 spec:<이름>:milestone)의
   범위 일감을 선행 순서대로 워커에게 주고, 워커 결과를 통합 브랜치 HEAD 와 합친
   병합 후보로 시험해 통과할 때만 통합 브랜치를 옮기고 범위를 닫는다. 모든 범위가
-  닫히면 사람 몫 「한 판 확인」을 요청한다. 짝은 milestone-worker-v2, 문서는
+  닫히면 엔진 빌드(에픽에 명령이 있을 때) 뒤 사람 몫 「한 판 확인」을 요청하고,
+  확인이 닫히면 반영 모드(local/pr)대로 master 에 올린 뒤 gds6 동결을 부른다.
+  짝은 milestone-worker-v2, 문서는
   docs/milestone.md.
 
 # 왜 이 워크플로가 있는가 (claunch-workspec-ready-dispatcher-uegb4.2)
@@ -169,15 +171,87 @@ nodes:
   confirm:
     title: 「한 판 확인」 요청
     prompt: |
-      모든 범위가 닫혔다. `claunch milestone confirm --spec ${data.inputs.spec}
-      --head <통합 HEAD> --json` 으로 확인 요청을 남긴다(미룸·결정 대기가 남아 있으면
-      명령이 거절한다 — 그때는 이 작업을 fail 로 보고한다). 사용자에게 thread 로
-      통합 브랜치·HEAD·닫힌 범위 수를 알린다. 확인 chore 는 사람이 닫는다. master
-      반영은 이 워크플로의 일이 아니다.
+      모든 범위가 닫혔고 엔진 빌드 단계(build)가 끝났다. `claunch milestone confirm
+      --spec ${data.inputs.spec} --head <통합 HEAD> --json` 으로 확인 요청을 남긴다.
+      요청 코멘트의 `- build:` 줄은 명령이 적는다(통과, 또는 에픽에 build_command 가
+      없으면 「build not run」). 미룸·결정 대기가 남았거나 같은 HEAD 의 빌드가 실패했으면
+      명령이 거절한다 — 그때는 이 작업을 fail 로 보고한다. 사용자에게 thread 로 통합
+      브랜치·HEAD·닫힌 범위 수·빌드 결과와 반영 모드(`claunch milestone base --spec
+      ${data.inputs.spec} --no-fetch` 의 mode)를 알리고, 확인 chore 를 닫는 것이 master
+      반영의 승인이라는 것을 같은 글에 적는다. 확인 chore 는 사람이 닫는다.
     done_when: 확인 chore 에 CONFIRM REQUESTED 코멘트가 있고 사용자에게 알렸다.
     returns:
       ok: {head: str}
       fail: {reason: str}
+    effects: [board.write, mesh.send]
+
+  build:
+    title: 엔진 빌드 (에픽에 명령이 있을 때만)
+    prompt: |
+      모든 범위가 통합 브랜치에 들어갔다. `claunch milestone build --spec
+      ${data.inputs.spec} --worktree <통합 디렉터리> --json` 을 부른다. 명령은 에픽
+      planner 의 build_command 하나이고 빌드 서버를 부르는 명령이다 — 이 머신에서
+      엔진을 직접 빌드하는 명령을 스스로 만들어 돌리지 않는다.
+      · not-run: 에픽에 build_command 가 없다. 확인 요청이 「build not run」을 적는다.
+      · passed: 에픽에 ENGINE BUILD passed 코멘트가 남았다.
+      · failed: 확인을 요청하지 않는다. kind 가 compile 이면 컴파일 오류, environment
+        이면 빌드 머신의 자원 부족(Windows 1455, C3859, C1076, C1060, out of memory)이다
+        — environment 는 범위 실패가 아니므로 `claunch milestone fail` 을 부르지 않는다.
+        사용자에게 thread 로 종류·HEAD·출력 끝부분을 알리고 답을 기다린다(다시 빌드,
+        또는 사람이 에픽의 build_command 를 고침). 메모리를 비우려고 WSL 종료나 데몬
+        정지를 제안하거나 실행하지 않는다. 답이 오면 같은 명령을 다시 부른다.
+      passed 나 not-run 이 나올 때 보고한다.
+    done_when: 빌드가 passed 이거나 에픽에 build_command 가 없다(not-run).
+    returns:
+      ok: {result: str, head: str}
+    effects: [board.write, mesh.send]
+
+  land:
+    title: master 반영 (local / pr)
+    prompt: |
+      `claunch milestone land --spec ${data.inputs.spec} --worktree <통합 디렉터리>
+      --json` 을 부른다. 반영 모드는 묶음이 시작될 때(prepare 의 worktree) 에픽에
+      LANDING MODE 로 고정됐다. 명령의 result 대로 한다:
+      · held: 「한 판 확인」이 아직 열려 있다. 사람이 그것을 닫는 것이 반영 승인이다.
+        아무것도 하지 않고 보고한다.
+      · landed: master 에 들어갔다. 명령이 범위마다와 에픽에 MILESTONE ON MASTER
+        (`- master:`, `- merge:`)를 남겼다. local 이면 push 하지 않았고 결과의
+        push_pending(원격에 없는 커밋 수)을 사용자에게 「push pending: n commits」로
+        알린다 — push 는 사람의 일이다.
+      · pr-open: opened 가 true 면 PR 을 방금 열었다 — 주소를 사용자에게 thread 로
+        알린다. 병합은 사람이 한다. 아니면 아직 병합되지 않았다.
+      · pr-closed: PR 이 병합 없이 닫혔다. 처음 본 주소면 사용자에게 thread 로 알린다:
+        통합 결과와 원장은 그대로 있고 버리는 것은 사람의 일이다. 사용자가 새 PR 을
+        원한다고 답하면 다음 호출에 `--new-pr` 을 붙인다.
+      명령이 오류(충돌, 기준 브랜치의 미커밋 변경)로 거절하면 출력 그대로 사용자에게
+      알리고 held 로 보고한다. master 를 손으로 고치지 않는다.
+    done_when: land 명령의 result 를 보고했다.
+    returns:
+      ok: {result: str, mode: str, master: "str?", url: "str?"}
+    effects: [git.merge, git.push, board.write, mesh.send]
+
+  land-woke:
+    title: 반영 사건 대기
+    prompt: |
+      반영을 기다린다: 사람이 「한 판 확인」을 닫았거나 PR 을 병합했다는 말, 또는
+      사용자의 지시(새 PR 등)가 이 터미널에 오면 이 작업을 보고한다. 사건이 없으면
+      턴을 끝내고 기다린다 — 600초가 지나면 재조회가 돈다.
+    done_when: 처리할 사건이 왔다.
+    returns:
+      ok: {event: str}
+    effects: [fs.read]
+
+  freeze:
+    title: gds6 결과 동결 호출
+    prompt: |
+      마일스톤이 master 에 있다. `claunch milestone freeze --spec ${data.inputs.spec}
+      --json` 으로 계획 도구에 한 번뿐인 결과 동결을 요청한다(POST
+      /w/<workspace>/api/rule-ledger/freeze, 같은 요청을 다시 보내도 이미 동결된 것은
+      건너뛴다). frozen 이면 동결 수를, refused(409 등)나 unreachable 이면 응답 그대로를
+      사용자에게 thread 로 알린다 — 다시 부를지는 사용자가 정한다.
+    done_when: freeze 결과를 사용자에게 알렸다.
+    returns:
+      ok: {result: str}
     effects: [board.write, mesh.send]
 
   stopped:
@@ -227,5 +301,32 @@ body:
                           stop: {description: 배정과 병합을 멈추고 정지를 기록한다, then: [stopped, end]}
   - cond:
       - if: "$result.dispatch.value.next == 'confirm'"
-        then: confirm
+        then: [build, confirm]
       - else: []
+  # master 반영(claunch-mrfkg): 「한 판 확인」이 닫히면(사람의 승인) 반영 모드대로
+  # master 에 올리고, 범위마다 MILESTONE ON MASTER 를 남긴 뒤 gds6 동결을 부른다.
+  - id: landing
+    loop:
+      while: "true"
+      max: 2000
+      do:
+        - land
+        - cond:
+            - if: "$result.land.value.result == 'landed'"
+              then: {break: landing}
+            - else:
+                id: land-wait
+                par:
+                  settle: race
+                  branches:
+                    timer:
+                      wait: {seconds: 600}
+                    event: land-woke
+                    stop:
+                      choose:
+                        chooser: [user, parent]
+                        criteria: [silent]
+                        prompt: master 반영 대기를 멈출지 고른다. 통합 브랜치와 PR 은 그대로 남는다.
+                        options:
+                          stop: {description: 반영 대기를 멈추고 정지를 기록한다, then: [stopped, end]}
+  - freeze
