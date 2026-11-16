@@ -3391,7 +3391,9 @@ class DeadSession:
     async def wait_for(self, state: str, *, timeout: float, threshold: float) -> str:
         return STATUS_EXITED  # exited satisfies both 'idle' and 'exited'
 
-    def subscribe(self) -> asyncio.Queue:
+    def subscribe(self, *, focused: bool = True) -> asyncio.Queue:
+        # ``focused`` is accepted so this matches the live session's signature;
+        # there is no rendering and no history left for it to change here.
         return asyncio.Queue(maxsize=1)  # nothing will ever be published to it
 
     def notify(self, text: str, *, ttl=None, level: str = "info") -> int:
