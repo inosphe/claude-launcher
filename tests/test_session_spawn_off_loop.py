@@ -33,7 +33,15 @@ class _Pty:
         self.done = threading.Event()
 
     def read(self):
-        self.done.wait(5)
+        # No deadline: a program is alive until ``terminate`` ends it, and
+        # ``b""`` means EOF (pty_backend.Pty.read). A timeout here declared
+        # the session dead five seconds after the spawn whatever the test was
+        # doing, so ``not revived.exited`` below was a race against the wall
+        # clock -- a starved xdist worker that spent 5 s getting from
+        # ``respawn_async`` to the assertion failed it (claunch-prcea.1).
+        # The reader runs on a daemon thread (session.Session._read_pump), so
+        # blocking here holds no process open.
+        self.done.wait()
         return b""
 
     def exit_code(self):
@@ -137,6 +145,29 @@ def test_respawn_async_relaunches_the_same_session_off_the_loop(spawns):
         assert mgr.get("old") is revived and not revived.exited
         assert spawns[0] != threading.get_ident() and ticks >= 5
         revived.pty.terminate()
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+
+
+def test_the_fake_pty_reports_eof_only_when_the_test_ends_it(spawns):
+    """The fixture's PTY must not tell the session it died on a timer.
+
+    ``read`` returning ``b""`` is how a PTY reports EOF, and the session's
+    reader thread treats it as the program having ended. A deadline in the
+    fake (it used to be ``done.wait(5)``) therefore killed every session five
+    seconds after its spawn, however alive the test's own work still was --
+    and ``-n 4`` slowed that work enough to cross it (claunch-prcea.1).
+    """
+    async def run():
+        mgr = _manager()
+        session = mgr.stage(SessionDef(name="a", harness="py"))
+        await _ticks_during(mgr.launch_async(session))
+        # Well past the 5 s the fake used to wait, while the session is idle:
+        # nothing but the fixture's own EOF could end it here.
+        await asyncio.sleep(5.5)
+        assert session.exited is False, "the fake PTY declared EOF on a timer"
+        session.pty.terminate()
         await asyncio.sleep(0.05)
 
     asyncio.run(run())
