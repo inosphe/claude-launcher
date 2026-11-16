@@ -437,7 +437,7 @@ const HARNESS = [
       box.dispatchEvent(new Event("change"));
       const tiles = [...document.querySelectorAll(".canvas-tile")];
       const badges = tiles.map((n) =>
-        (n.querySelector(":scope > .win-pause") || { textContent: "" }).textContent);
+        (n.querySelector(".win-pause") || { textContent: "" }).textContent);
       return {
         badges,
         suspended: tiles.filter((n) => n.classList.contains("win-suspended")).length,
@@ -481,7 +481,9 @@ const HARNESS = [
         const covered = controls.filter((b) => {
           const r = b.getBoundingClientRect();
           const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-          return !(hit && (hit === b || b.contains(hit)));
+          // Tiles overlap on this board, so a press can land on a tile
+          // stacked above: only something of this tile's own covers it.
+          return !!hit && hit.closest(".canvas-tile") === n && !b.contains(hit);
         }).map((b) => `${b.className}|${b.textContent.trim()}`);
         out.push({
           session: n.dataset.session,
