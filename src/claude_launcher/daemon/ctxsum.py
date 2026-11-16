@@ -41,6 +41,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from aiohttp import web
@@ -86,6 +87,19 @@ LENGTHS: Dict[str, Dict[str, int]] = {
 #: to (an exchange whose opener is ``user``).
 SCOPE_ALL, SCOPE_LISTED, SCOPE_USER = "all", "listed", "user_origin"
 SCOPES = (SCOPE_ALL, SCOPE_LISTED, SCOPE_USER)
+
+#: Where the clock's first read of a session starts (``ctxsum_backfill``,
+#: claunch-5cijd.8): ``none`` reads only what was written after the feature
+#: was turned on, ``tail`` the last :data:`BACKFILL_RECORDS` records (what
+#: every first read did before). A session that already has a cursor
+#: continues from it whatever this says.
+BACKFILL_NONE, BACKFILL_TAIL = "none", "tail"
+BACKFILLS = (BACKFILL_NONE, BACKFILL_TAIL)
+#: ``tree_state`` key: when the feature was turned on. ``PUT /api/ctxsum``
+#: writes it when it turns the feature on and drops it when it turns it off;
+#: a feature turned on by ``claunch daemon config`` gets it at the first read
+#: that needs it (:meth:`Summarizer._ingest`).
+ENABLED_AT_KEY = "enabled_at"
 #: Which exchanges get a Jev segment judgment (``ctxsum_jev_openers``): the
 #: ones a person opened (typed, or delivered from a person's channel), only
 #: the typed ones, or every exchange.
@@ -119,6 +133,7 @@ def policy(cfg: Dict[str, Any]) -> Dict[str, Any]:
     length = str(cfg.get("ctxsum_summary_length") or "default")
     scope = str(cfg.get("ctxsum_scope") or SCOPE_ALL)
     openers = str(cfg.get("ctxsum_jev_openers") or OPENERS_PERSON)
+    backfill = str(cfg.get("ctxsum_backfill") or BACKFILL_NONE)
     listed = cfg.get("ctxsum_scope_sessions")
     if isinstance(listed, str):                 # `claunch daemon config set` writes "a,b"
         listed = listed.split(",")
@@ -139,6 +154,8 @@ def policy(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "scope": scope if scope in SCOPES else SCOPE_ALL,
         "scope_sessions": sorted({str(n).strip() for n in listed if str(n).strip()}),
         "jev_openers": openers if openers in JEV_OPENERS else OPENERS_PERSON,
+        "backfill": backfill if backfill in BACKFILLS else BACKFILL_NONE,
+        "llm_preset": str(cfg.get("ctxsum_llm_preset") or "").strip(),
         **ctxsum_store.budget_policy(cfg),
         "llm_timeout": ctxsum_store.llm_timeout(cfg),
     }
@@ -159,10 +176,25 @@ def jev_wanted(exchange: Dict[str, Any], openers: str) -> bool:
         f in PERSON_FAMILIES for f in families)
 
 
+#: Defined beside the bundle call, which this module's import of
+#: :mod:`ctxsum_tree` keeps from importing back.
+llm_preset = ctxsum_tree.llm_preset
+llm_for = ctxsum_tree.llm_for
+
+
 def settings_view() -> Dict[str, Any]:
     cfg = store.daemon_config()
     key, source = jev.resolve_key(cfg)
-    llm = briefing.llm_config()
+    doc = store.load()
+    wanted = llm_preset(cfg)
+    llm = llm_for(cfg, doc)
+    presets = [{"id": row["id"], "profile": row["profile"],
+                "provider": row["resolved"]["provider"],
+                "model": row["resolved"]["model"],
+                "usable": bool(row["resolved"]["endpoint"] and row["resolved"]["model"]
+                               and row["resolved"]["has_key"]),
+                "error": row["error"]}
+               for row in briefing.presets_for_display(doc)]
     return {
         **policy(cfg),
         "tree": ctxsum_tree.policy(cfg),
@@ -172,6 +204,15 @@ def settings_view() -> Dict[str, Any]:
         "jev_key_source": source,
         "llm_configured": briefing.llm_configured(llm),
         "llm_model": str(llm.get("model") or ""),
+        # claunch-5cijd.8: which backend the summary calls use. llm_preset is
+        # the setting ("" follows briefing); llm_resolved_preset is the preset
+        # that serves now ("" is the briefing block's own fields).
+        "llm_preset": wanted,
+        "llm_preset_missing": bool(wanted) and llm.get("preset") != wanted,
+        "llm_resolved_preset": str(llm.get("preset") or ""),
+        "llm_provider": str(llm.get("provider") or ""),
+        "llm_profile": str(llm.get("profile") or ""),
+        "llm_presets": presets,
         "format": FORMAT,
     }
 
@@ -368,9 +409,64 @@ def _queued_input(doc: Any) -> Any:
             "message": {"role": "user", "content": prompt}}
 
 
-def read_messages(name: str, sdef, start: Optional[int]) -> Dict[str, Any]:
+def backfill_since(pol: Dict[str, Any], enabled_at: Any) -> Optional[float]:
+    """The time a first read of a session starts from under ``ctxsum_backfill``
+    (:func:`read_messages`' ``since``): when the feature was turned on for
+    ``none``, ``None`` (the last :data:`BACKFILL_RECORDS` records) for
+    ``tail`` or when that moment is not known.
+
+    The cut is a time rather than the transcript's end: a session started
+    after the feature was turned on is first read at its first turn end, and
+    its end then would drop that whole turn."""
+    if pol["backfill"] != BACKFILL_NONE:
+        return None
+    try:
+        return float(enabled_at)
+    except (TypeError, ValueError):
+        return None
+
+
+def _record_time(raw: bytes) -> Optional[float]:
+    """The ``timestamp`` of one transcript line, as epoch seconds."""
+    try:
+        value = str(json.loads(raw).get("timestamp") or "")
+    except (ValueError, AttributeError):
+        return None
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def first_since(source, offsets: Sequence[int], since: float) -> Optional[int]:
+    """The index of the first indexed record written at or after ``since``:
+    the records are read from the end back to the first one older than it.
+    ``None`` when no record the scan reached carries a readable time."""
+    total = len(offsets)
+    if since <= 0:
+        return 0
+    seen = False
+    with source.open("rb") as fh:
+        for index in range(total - 1, -1, -1):
+            fh.seek(offsets[index])
+            when = _record_time(fh.readline())
+            if when is None:
+                continue
+            seen = True
+            if when < since:
+                return index + 1
+    return 0 if seen else None
+
+
+def read_messages(name: str, sdef, start: Optional[int],
+                  since: Optional[float] = None) -> Dict[str, Any]:
     """The session's chat messages from record ``start`` to the end of its
-    transcript (``None``: the last :data:`BACKFILL_RECORDS` records)."""
+    transcript. ``start`` ``None`` is a first read: from the first record
+    written at or after ``since`` (:func:`backfill_since`; the end when no
+    record carries a readable time), or the last :data:`BACKFILL_RECORDS`
+    records when ``since`` is ``None``."""
     harness = str(getattr(sdef, "harness", None) or CLAUDE_HARNESS)
     strategy = chat_stream.strategy_for(harness)
     base: Dict[str, Any] = {"harness": harness, "supported": strategy is not None,
@@ -383,7 +479,17 @@ def read_messages(name: str, sdef, start: Optional[int]) -> Dict[str, Any]:
     offsets = transcript_view.refresh_index(name, source)
     total = len(offsets)
     if start is None or start > total:
-        start = max(0, total - BACKFILL_RECORDS)
+        start = None
+        if since is not None:
+            try:
+                start = first_since(source, offsets, since)
+            except OSError:
+                start = None
+            if start is None:
+                # no readable time: "only what comes after" starts at the end
+                start = total
+        if start is None:
+            start = max(0, total - BACKFILL_RECORDS)
 
     def records():
         # The index holds user and assistant records only, and seq is a
@@ -530,8 +636,17 @@ _EVENT_RULE = (
 )
 
 
-def segment_prompt(digests: Sequence[str], goal: str, length: str,
-                   events: Sequence[str] = ()) -> str:
+# Each summary request is two parts (claunch-5cijd.8). The first is the
+# instructions: it depends on ``ctxsum_summary_length`` and on nothing else,
+# so every call of a kind begins with the same bytes whatever the session, the
+# time or the content. The second is what the call is about, ordered from what
+# changes slowly (the session's goal, its cumulative summary) to what is new
+# (the segment). A provider's prompt cache matches a request by its leading
+# bytes; a value that changes per call in the first part would end the match
+# there. ``*_parts`` returns ``(instructions, content)``; the request sends
+# the instructions as the system message (:func:`briefing.call_llm`).
+def segment_parts(digests: Sequence[str], goal: str, length: str,
+                  events: Sequence[str] = ()) -> Tuple[str, str]:
     """``events`` are the segment's event lines (:func:`ctxsum_events.
     prompt_lines`): id, kind, who and one line of text each."""
     limit = LENGTHS[length]["summary"]
@@ -539,24 +654,32 @@ def segment_prompt(digests: Sequence[str], goal: str, length: str,
     if events:
         body += ("\n\n## 사건\n이 구간의 시간대에 저장소에 기록된 사건이다. "
                  "형식: id [종류, 작성자] 원문 한 줄.\n" + "\n".join(events))
-    return (
+    instructions = (
         "아래는 사용자와 AI 코딩 에이전트 세션이 나눈 대화의 한 구간이다. "
         "교환마다 입력([user], [mesh], [thread] 등)과 에이전트의 답([agent])이 있다. "
-        "이 구간을 요약하라.\n\n" + _RULES + (_EVENT_RULE if events else "") +
+        "이 구간을 요약하라.\n\n" + _RULES + _EVENT_RULE +
         "\n출력 형식:\n"
         '{"title": "40자 이내 한 줄", '
         f'"summary": "3~5문장, {limit}자 이내: 사용자가 요청한 것, 에이전트가 한 것, 결과", '
         '"decisions": ["사용자 또는 에이전트가 정한 것, 항목당 80자 이내, 최대 5개"], '
         '"open": ["사용자의 답이나 확인을 기다리는 것, 최대 5개"]}\n'
-        + (f"\n세션의 목표: {goal}\n" if goal else "")
-        + "\n## 구간\n" + body + "\n"
     )
+    content = ((f"세션의 목표: {goal}\n\n" if goal else "")
+               + "## 구간\n" + body + "\n")
+    return instructions, content
 
 
-def session_prompt(previous: Optional[Dict[str, Any]], segment: Dict[str, Any],
-                   length: str) -> str:
+def segment_prompt(digests: Sequence[str], goal: str, length: str,
+                   events: Sequence[str] = ()) -> str:
+    """Both parts of :func:`segment_parts` as one text."""
+    instructions, content = segment_parts(digests, goal, length, events)
+    return instructions + "\n" + content
+
+
+def session_parts(previous: Optional[Dict[str, Any]], segment: Dict[str, Any],
+                  length: str) -> Tuple[str, str]:
     limit = LENGTHS[length]["progress"]
-    return (
+    instructions = (
         "아래는 한 세션의 누적 요약과, 방금 끝난 구간의 요약이다. "
         "새 구간을 반영해 누적 요약을 다시 써라.\n\n" + _RULES +
         "\n출력 형식:\n"
@@ -564,10 +687,20 @@ def session_prompt(previous: Optional[Dict[str, Any]], segment: Dict[str, Any],
         '"state": "현재 상태 한두 문장, 160자 이내", '
         f'"progress": ["경과, 시간순, 항목당 100자 이내, 최대 {limit}개. 넘으면 오래된 항목을 합친다"], '
         '"open": ["사용자의 답이나 확인을 기다리는 것. 해결된 항목은 뺀다. 최대 5개"]}\n'
-        "\n## 이전 누적 요약\n"
+    )
+    content = (
+        "## 이전 누적 요약\n"
         + (json.dumps(previous, ensure_ascii=False) if previous else "(없음: 첫 구간이다)")
         + "\n\n## 새 구간 요약\n" + json.dumps(segment, ensure_ascii=False) + "\n"
     )
+    return instructions, content
+
+
+def session_prompt(previous: Optional[Dict[str, Any]], segment: Dict[str, Any],
+                   length: str) -> str:
+    """Both parts of :func:`session_parts` as one text."""
+    instructions, content = session_parts(previous, segment, length)
+    return instructions + "\n" + content
 
 
 def parse_json(text: str) -> Optional[Dict[str, Any]]:
@@ -687,7 +820,8 @@ class Summarizer:
             return {"new": 0, "updated": 0, "attached": 0, "errors": {"collect": str(exc)[:200]}}
 
     async def _out_of_scope(self, name: str, sdef, pol: Dict[str, Any],
-                            start: Optional[int], now: float) -> Optional[str]:
+                            start: Optional[int], now: float,
+                            since: Optional[float] = None) -> Optional[str]:
         """Why the session is outside ``ctxsum_scope``, or ``None`` when it
         is inside. Under ``user_origin`` a session with no person's exchange
         on file has its new messages scanned for one; how far the scan got
@@ -707,7 +841,7 @@ class Summarizer:
             if read["source"] != scan["source"] or int(scan.get("seq") or 0) > read["total"]:
                 read = None                         # another file, or a shorter one
         if read is None:
-            read = await asyncio.to_thread(read_messages, name, sdef, start)
+            read = await asyncio.to_thread(read_messages, name, sdef, start, since)
         if not read["supported"] or read["source"] is None:
             return None                             # the usual skip says why
         exchanges = build_exchanges(
@@ -729,15 +863,27 @@ class Summarizer:
                                   "judgments": []}
         cursor = await asyncio.to_thread(led.cursor, name)
         start = int(cursor["next_seq"]) if cursor and cursor.get("source") else None
+        # A first read starts where ctxsum_backfill says (claunch-5cijd.8). The
+        # manual refresh (scoped false) keeps the last BACKFILL_RECORDS: a
+        # person asked for that session by name, the feature may be off.
+        since = None
+        if scoped and start is None and pol["backfill"] == BACKFILL_NONE:
+            enabled_at = await asyncio.to_thread(led.state, ENABLED_AT_KEY)
+            if enabled_at is None:
+                # turned on without PUT /api/ctxsum: this first read is the
+                # earliest the summarizer knows of it
+                enabled_at = now
+                await asyncio.to_thread(led.set_state, ENABLED_AT_KEY, now, now)
+            since = backfill_since(pol, enabled_at)
         if scoped and pol["scope"] != SCOPE_ALL:
-            reason = await self._out_of_scope(name, sdef, pol, start, now)
+            reason = await self._out_of_scope(name, sdef, pol, start, now, since)
             if reason:
                 # The cursor's position is left alone: when the session comes
                 # into scope it is read from where it was last filed.
                 await asyncio.to_thread(led.set_cursor, name, now=now, skip_reason=reason)
                 result["skipped"] = reason
                 return result
-        read = await asyncio.to_thread(read_messages, name, sdef, start)
+        read = await asyncio.to_thread(read_messages, name, sdef, start, since)
         if not read["supported"] or read["source"] is None:
             reason = ("no_transcript" if read["supported"]
                       else f"unsupported_harness:{read['harness']}")
@@ -754,7 +900,7 @@ class Summarizer:
             segment = await asyncio.to_thread(led.open_segment, name)
             if segment is not None:
                 await self._close(name, segment["id"], "source_change", now, result)
-            read = await asyncio.to_thread(read_messages, name, sdef, None)
+            read = await asyncio.to_thread(read_messages, name, sdef, None, since)
             fresh = True
         exchanges = build_exchanges(
             read["messages"], skip_leading=fresh and read["start"] > 0,
@@ -867,7 +1013,7 @@ class Summarizer:
                     response.get("usage"), prompt_chars=row["chars"])
                 await asyncio.to_thread(
                     led.add_spend, ctxsum_store.SPEND_JEV_SEGMENT, tokens, now=now,
-                    session=name, estimated=estimated)
+                    session=name, estimated=estimated, usage=response.get("usage"))
         action = row["action"]
         if action == ACTION_CLOSE_BEFORE and segment is not None:
             await self._close(name, segment["id"], "jev", now, result)
@@ -932,7 +1078,7 @@ class Summarizer:
         pol = policy(cfg)
         length, timeout = pol["summary_length"], pol["llm_timeout"]
         out: Dict[str, Any] = {"segments": 0, "revisions": 0}
-        llm = await asyncio.to_thread(briefing.llm_config)
+        llm = await asyncio.to_thread(llm_for, cfg)
         if not briefing.llm_configured(llm):
             out["error"] = "llm_not_configured"
             return out
@@ -946,20 +1092,25 @@ class Summarizer:
             out["error"] = "budget_exceeded"
             return True
 
-        async def ask(prompt: str, purpose: str):
+        async def ask(parts: Tuple[str, str], purpose: str):
+            instructions, content = parts
             try:
                 answer = await briefing.call_llm(
-                    llm, prompt, timeout=timeout, session=name, purpose=purpose,
-                    feature=FEATURE)
+                    llm, content, timeout=timeout, session=name, purpose=purpose,
+                    feature=FEATURE, system=instructions)
             except briefing.BriefingError as exc:
                 return None, str(exc)[:300], {}
+            reported = getattr(answer, "usage", None)
             tokens, estimated = ctxsum_store.tokens_of(
-                getattr(answer, "usage", None), prompt_chars=len(prompt),
+                reported, prompt_chars=len(instructions) + len(content),
                 completion_tokens=answer.completion_tokens)
             await asyncio.to_thread(led.add_spend, purpose, tokens, now=time.time(),
-                                    session=name, estimated=estimated)
+                                    session=name, estimated=estimated, usage=reported)
+            prompt_tokens, cached_tokens = ctxsum_store.cache_of(reported)
             return answer.text, "", {"completion_tokens": answer.completion_tokens,
-                                     "finish_reason": answer.finish_reason}
+                                     "finish_reason": answer.finish_reason,
+                                     "prompt_tokens": prompt_tokens,
+                                     "cached_tokens": cached_tokens}
 
         for segment in await asyncio.to_thread(led.unsummarized, name):
             if await over_budget():
@@ -971,7 +1122,7 @@ class Summarizer:
             events = ctxsum_events.prompt_lines(
                 await asyncio.to_thread(led.events, name, segment_id=segment["id"]))
             text, error, usage = await ask(
-                segment_prompt(digests, goal, length, events), "segment")
+                segment_parts(digests, goal, length, events), "segment")
             fields = segment_fields(parse_json(text) or {}) if text else None
             if fields is None:
                 error = error or "unparsable"
@@ -992,7 +1143,7 @@ class Summarizer:
             current = await asyncio.to_thread(led.session_summary, name)
             previous = (current or {}).get("fields") or None
             text, error, usage = await ask(
-                session_prompt(previous, summary["fields"], length), "session")
+                session_parts(previous, summary["fields"], length), "session")
             fields = session_fields(parse_json(text) or {}, length) if text else None
             if fields is None:
                 error = error or "unparsable"
@@ -1239,11 +1390,56 @@ _ENUMS = {
     "summary_length": ("ctxsum_summary_length", tuple(LENGTHS)),
     "scope": ("ctxsum_scope", SCOPES),
     "jev_openers": ("ctxsum_jev_openers", JEV_OPENERS),
+    "backfill": ("ctxsum_backfill", BACKFILLS),
 }
+
+#: The name each PUT field is shown under in an error message.
+_LABELS = {
+    "enabled": "요약 생성", "segment_max_chars": "구간 최대 글자 수",
+    "segment_max_exchanges": "구간 최대 교환 수", "segment_max_age": "구간 최대 시간(초)",
+    "segment_idle": "구간 유휴 기준(초)", "segment_idle_min_chars": "유휴 닫기 최소 글자 수",
+    "exchange_max_chars": "교환 최대 글자 수", "jev_min_confidence": "Jev 최소 확신도",
+    "jev_max_chars": "Jev 입력 최대 글자 수", "budget_tokens": "24시간 예산(토큰)",
+    "budget_jev_share": "Jev 예산 비율",     "llm_timeout": "제한 시간(초)", "tree_prune_after": "트리 정리 기준(초)",
+    "stack_max": "stack 최대 항목 수", "tree_bundle_min_interval": "묶음 요약 최소 간격(초)",
+    "tree_topic_ratio": "주제 판정 비율", "tree_topic_candidates": "주제 후보 수",
+    "jev_boundary": "Jev 경계", "summary_length": "요약 길이", "scope": "요약 범위",
+    "jev_openers": "Jev 판정 대상", "backfill": "과거 기록 처리",
+    "scope_sessions": "대상 세션 목록", "jev_model": "Jev 모델", "llm_preset": "요약 LLM",
+}
+
+
+def _label(field: str) -> str:
+    return f"{_LABELS.get(field, field)}({field})"
 
 
 def _error(message: str, status: int = 400) -> web.Response:
     return web.json_response({"error": message}, status=status)
+
+
+def targets(manager, ledger: ctxsum_store.Ledger, pol: Dict[str, Any]) -> Dict[str, Any]:
+    """How many live sessions the clock would summarize under ``ctxsum_scope``
+    now (claunch-5cijd.8: shown beside the switch). Under ``user_origin`` a
+    session is counted once a person's exchange is on file; ``pending`` are
+    the live sessions it has not read yet, which may still come in."""
+    live: List[str] = []
+    for session in (manager.list() if manager is not None else ()):
+        try:
+            if session.status() != STATUS_EXITED:
+                live.append(session.sdef.name)
+        except Exception:
+            continue
+    out: Dict[str, Any] = {"scope": pol["scope"], "live": len(live), "pending": 0}
+    if pol["scope"] == SCOPE_LISTED:
+        listed = set(pol["scope_sessions"])
+        out["sessions"] = sum(1 for n in live if n in listed)
+    elif pol["scope"] == SCOPE_USER:
+        known = {c["session"] for c in ledger.cursors()}
+        out["sessions"] = sum(1 for n in live if ledger.has_opener(n, "user"))
+        out["pending"] = sum(1 for n in live if n not in known)
+    else:
+        out["sessions"] = len(live)
+    return out
 
 
 async def h_get(request: web.Request) -> web.Response:
@@ -1251,57 +1447,120 @@ async def h_get(request: web.Request) -> web.Response:
     try:
         settings = await asyncio.to_thread(settings_view)
         cursors = await asyncio.to_thread(summarizer.ledger.cursors)
-        budget = await asyncio.to_thread(
-            summarizer.ledger.budget, await asyncio.to_thread(store.daemon_config))
+        cfg = await asyncio.to_thread(store.daemon_config)
+        budget = await asyncio.to_thread(summarizer.ledger.budget, cfg)
+        target = await asyncio.to_thread(
+            targets, request.app.get("manager"), summarizer.ledger, policy(cfg))
+        enabled_at = await asyncio.to_thread(summarizer.ledger.state, ENABLED_AT_KEY)
     except (store.StoreError, ctxsum_store.LedgerError) as exc:
         return _error(str(exc), 500)
-    return web.json_response({"settings": settings, "sessions": cursors, "budget": budget})
+    settings = {**settings, "enabled_at": enabled_at}
+    return web.json_response({"settings": settings, "sessions": cursors, "budget": budget,
+                              "targets": target})
 
 
-async def h_put(request: web.Request) -> web.Response:
-    """Partial update: only the fields sent change."""
-    try:
-        body = await request.json()
-    except (ValueError, UnicodeError):
-        body = None
+def parse_settings(body: Any, preset_ids: Sequence[str]) -> Tuple[List[Tuple[str, Any]], str]:
+    """``(writes, error)`` for a PUT body: the ``daemon`` keys to set and
+    their values, or the first field that cannot be taken, said as a Korean
+    sentence the settings area shows as it is (claunch-5cijd.8). Only
+    ``ctxsum_*`` keys and ``jev_model_ctxsum`` are ever written. Nothing is
+    written when any field is refused."""
     if not isinstance(body, dict):
-        return _error("body must be a JSON object")
+        return [], "요청 본문은 JSON 객체여야 합니다."
     writes: List[Tuple[str, Any]] = []
     if "enabled" in body:
-        writes.append((FEATURE, bool(body["enabled"])))
+        if not isinstance(body["enabled"], bool):
+            return [], f"{_label('enabled')}은 true 또는 false여야 합니다."
+        writes.append((FEATURE, body["enabled"]))
     for field, (key, low, high, cast) in _NUMBERS.items():
         if field not in body:
             continue
+        raw = body[field]
         try:
-            value = float(body[field])
+            if isinstance(raw, bool):
+                raise TypeError
+            value = float(raw)
         except (TypeError, ValueError):
-            return _error(f"'{field}' must be a number")
-        if value < low or (high is not None and value > high):
-            span = f"{low:g}..{high:g}" if high is not None else f">= {low:g}"
-            return _error(f"'{field}' must be {span}")
+            return [], f"{_label(field)}은 숫자여야 합니다."
+        if value != value or value < low or (high is not None and value > high):
+            span = (f"{low:g} 이상 {high:g} 이하" if high is not None
+                    else f"{low:g} 이상")
+            return [], f"{_label(field)}은 {span}의 값이어야 합니다."
         writes.append((key, cast(value)))
     for field, (key, allowed) in _ENUMS.items():
         if field not in body:
             continue
         if body[field] not in allowed:
-            return _error(f"'{field}' must be one of {', '.join(allowed)}")
+            return [], f"{_label(field)}은 {', '.join(allowed)} 가운데 하나여야 합니다."
         writes.append((key, body[field]))
     if "scope_sessions" in body:
         value = body["scope_sessions"]
         if not isinstance(value, list) or not all(isinstance(n, str) for n in value):
-            return _error("'scope_sessions' must be a list of session names")
+            return [], f"{_label('scope_sessions')}은 세션 이름의 목록이어야 합니다."
         writes.append(("ctxsum_scope_sessions",
                        sorted({n.strip() for n in value if n.strip()})))
     if "jev_model" in body:
         value = body["jev_model"]
         if value is not None and not isinstance(value, str):
-            return _error("'jev_model' must be a string")
+            return [], f"{_label('jev_model')}은 문자열이어야 합니다."
         writes.append(("jev_model_" + FEATURE, (value or "").strip() or None))
+    if "llm_preset" in body:
+        value = body["llm_preset"]
+        if value is not None and not isinstance(value, str):
+            return [], f"{_label('llm_preset')}은 문자열이어야 합니다."
+        value = (value or "").strip()
+        if value and value not in preset_ids:
+            return [], (f"{_label('llm_preset')} '{value}'은 저장된 LLM preset이 아닙니다. "
+                        "설정 페이지의 LLM 카드에서 preset을 먼저 저장하세요.")
+        writes.append(("ctxsum_llm_preset", value or None))
+    return writes, ""
+
+
+async def h_put(request: web.Request) -> web.Response:
+    """Partial update: only the fields sent change. All of them are checked
+    before any is written, and they are written in one load and save of the
+    config file (:func:`store.update`), so a page that edits the file through
+    ``/api/config/doc`` with an older ``base_hash`` is refused with 409
+    rather than overwriting these."""
     try:
+        body = await request.json()
+    except (ValueError, UnicodeError):
+        body = None
+    try:
+        preset_ids = [p["id"] for p in await asyncio.to_thread(briefing.presets)]
+    except store.StoreError as exc:
+        return _error(str(exc), 500)
+    writes, error = parse_settings(body, preset_ids)
+    if error:
+        return _error(error)
+
+    def mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
         for key, value in writes:
-            await asyncio.to_thread(store.set_daemon_field, key, value)
+            if value is None:
+                block.pop(key, None)
+            else:
+                block[key] = value
+        if not block:
+            doc.pop("daemon", None)
+
+    summarizer: Summarizer = request.app["ctxsum"]
+    try:
+        was_on = bool((await asyncio.to_thread(store.daemon_config)).get(FEATURE))
+        if writes:
+            await asyncio.to_thread(store.update, mutate)
+        turned = dict(writes).get(FEATURE)
+        if turned is True and not was_on:
+            # "only what comes after now" is measured from this moment
+            await asyncio.to_thread(summarizer.ledger.set_state, ENABLED_AT_KEY,
+                                    time.time(), time.time())
+        elif turned is False:
+            await asyncio.to_thread(summarizer.ledger.delete_state, ENABLED_AT_KEY)
         return web.json_response({"settings": await asyncio.to_thread(settings_view)})
-    except (store.StoreError, OSError) as exc:
+    except (store.StoreError, OSError, ctxsum_store.LedgerError) as exc:
         return _error(str(exc), 500)
 
 

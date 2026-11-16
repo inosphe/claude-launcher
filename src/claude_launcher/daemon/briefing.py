@@ -399,8 +399,14 @@ def _block_fields(block: dict) -> dict:
     return {field: str(block.get(field) or "").strip() for field in PRESET_FIELDS}
 
 
-def llm_config(doc: Optional[dict] = None) -> dict:
+def llm_config(doc: Optional[dict] = None, *, preset: Optional[str] = None) -> dict:
     """The effective ``llm`` settings (missing keys filled with defaults).
+
+    ``preset`` names a saved preset to resolve instead of the block's active
+    one: a feature that borrows this backend (``daemon/ctxsum.py``,
+    ``ctxsum_llm_preset``) may point at its own. An id that names no saved
+    preset falls back to the block's active choice, the way a stale
+    ``llm.preset`` does; the returned ``preset`` then says which one served.
 
     Mirrors :func:`store.daemon_config`'s shape-tolerance: a missing or
     malformed block yields the disabled default rather than an error, because
@@ -437,7 +443,9 @@ def llm_config(doc: Optional[dict] = None) -> dict:
     if not isinstance(block, dict):
         block = {}
     params = block.get("params")
-    chosen_id = active_preset(doc)
+    wanted = str(preset or "").strip()
+    chosen_id = wanted if wanted and any(
+        p["id"] == wanted for p in presets(doc)) else active_preset(doc)
     source = None
     if chosen_id:
         source = next(p for p in presets(doc) if p["id"] == chosen_id)
@@ -1052,8 +1060,15 @@ def briefing_request_headers(cfg: dict) -> Dict[str, str]:
 
 async def call_llm(cfg: dict, prompt: str, *, timeout: float = LLM_TIMEOUT,
                    session: str = "", purpose: str = "",
-                   feature: str = "briefing") -> LlmAnswer:
+                   feature: str = "briefing", system: str = "") -> LlmAnswer:
     """POST the prompt to the OpenAI-compatible endpoint, return the answer.
+
+    ``system``, when given, goes out as a ``system`` message ahead of the
+    prompt. A caller whose instructions are the same on every call
+    (``daemon/ctxsum.py``) passes them here so the request begins with the
+    same bytes each time, which is what a provider's prompt cache matches on
+    (claunch-5cijd.8). Without it the request is the single user message it
+    always was.
 
     ``feature`` is the usage-ledger feature the call is metered under
     (:data:`llm_usage.FEATURES`): another module that borrows this backend
@@ -1077,7 +1092,8 @@ async def call_llm(cfg: dict, prompt: str, *, timeout: float = LLM_TIMEOUT,
     body = {
         "model": cfg["model"],
         "max_tokens": cfg["max_tokens"],
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": ([{"role": "system", "content": system}] if system else [])
+        + [{"role": "user", "content": prompt}],
     }
     body.update(cfg.get("params") or {})
     headers = briefing_request_headers(cfg)

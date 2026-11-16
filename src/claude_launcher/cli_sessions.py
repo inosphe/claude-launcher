@@ -2937,6 +2937,7 @@ _LIVE_KEYS = (
     "ctxsum_tree_topic_candidates",
     "ctxsum_scope", "ctxsum_scope_sessions", "ctxsum_jev_openers",
     "ctxsum_budget_tokens", "ctxsum_budget_jev_share", "ctxsum_llm_timeout",
+    "ctxsum_llm_preset", "ctxsum_backfill",
     "megathread_threshold_ratio", "megathread_jev_budget_tokens",
     # read by the create form's topic preview (claunch-vz96l), a separate
     # ceiling over the same ledger

@@ -166,13 +166,13 @@ def test_a_stage_one_ledger_file_gains_the_event_tables(tmp_path):
         db.execute("PRAGMA user_version = 1")
     led = ctxsum_store.Ledger(path)
     try:
-        assert ctxsum_store.SCHEMA_VERSION == 4
+        assert ctxsum_store.SCHEMA_VERSION == 5
         assert len(led.segments(S)) == 1 and led.events(S) == []
         assert led.upsert_event(S, {"kind": "qa", "key": "qa-1", "ts": 2.0}, now=3.0) == "new"
     finally:
         led.close()
     with sqlite3.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
 
 
 def test_an_event_is_one_row_per_session_kind_and_key(ledger):
@@ -745,11 +745,11 @@ def calls(monkeypatch):
             "choice": "continue", "confidence": 0.9, "probabilities": {}}}}
 
     async def call_llm(cfg, prompt, **kw):
-        box["llm"].append({"prompt": prompt, **kw})
+        box["llm"].append({**kw, "content": prompt, "prompt": kw.get("system", "") + prompt})
         return briefing.LlmAnswer(SEGMENT_JSON if kw["purpose"] == "segment" else SESSION_JSON,
                                   "stop", 42)
     monkeypatch.setattr(jev, "system_one", system_one)
-    monkeypatch.setattr(briefing, "llm_config", lambda: {
+    monkeypatch.setattr(briefing, "llm_config", lambda *_a, **_kw: {
         "endpoint": "http://llm.invalid/v1", "model": "sum-model", "api_key": "k",
         "provider": "local", "max_tokens": 512})
     monkeypatch.setattr(briefing, "call_llm", call_llm)
@@ -763,7 +763,7 @@ def _stamp(offset):
 def test_the_segment_prompt_lists_its_events_and_a_late_answer_only_updates_the_row(
         transcript, ledger, threads, qa, plans, collector, calls):
     summarizer = ctxsum.Summarizer(ledger, collector=collector)
-    cfg = dict(store.DAEMON_DEFAULTS)
+    cfg = {**store.DAEMON_DEFAULTS, "ctxsum_backfill": "tail"}
     tid = threads.open("user", S, "묶음 기준", "통합 트리로 가자")["thread"]["id"]
     said = threads.read(tid)["messages"][0]
     q = qa.ask(S, title="요약 길이는?")
@@ -800,13 +800,19 @@ def test_the_segment_prompt_lists_its_events_and_a_late_answer_only_updates_the_
         said["id"], q["id"]]
 
 
-def test_a_segment_with_no_event_keeps_the_stage_one_prompt(transcript, ledger, calls):
+def test_a_segment_with_no_event_has_no_event_section_and_the_same_instructions(
+        transcript, ledger, calls):
+    # claunch-5cijd.8: the instructions carry the event rule whether or not
+    # the segment has events, so every segment call opens with the same bytes
+    # (the provider's prompt cache); only the content leaves the section out.
     summarizer = ctxsum.Summarizer(ledger)   # no collector at all
     transcript("질문", "답", _stamp(-5), _stamp(5))
     out = run(summarizer.process(S, FakeDef(), turn_ended=True,
-                                 cfg=dict(store.DAEMON_DEFAULTS), close=True))
+                                 cfg={**store.DAEMON_DEFAULTS, "ctxsum_backfill": "tail"}, close=True))
     assert out["events"]["new"] == 0 and out["summaries"]["segments"] == 1
-    assert "사건" not in calls["llm"][0]["prompt"]
+    assert "사건" not in calls["llm"][0]["content"]
+    assert calls["llm"][0]["system"] == ctxsum.segment_parts(
+        ["d"], "", "default", ["qa-1 [qa, user] x"])[0]
     assert ctxsum.segment_prompt(["d"], "", "default") == ctxsum.segment_prompt(
         ["d"], "", "default", [])
 
@@ -814,7 +820,7 @@ def test_a_segment_with_no_event_keeps_the_stage_one_prompt(transcript, ledger, 
 def test_a_session_that_ended_leaves_its_last_events_to_the_last_segment(
         transcript, ledger, threads, collector, calls):
     summarizer = ctxsum.Summarizer(ledger, collector=collector)
-    cfg = dict(store.DAEMON_DEFAULTS)
+    cfg = {**store.DAEMON_DEFAULTS, "ctxsum_backfill": "tail"}
     transcript("일", "했다", _stamp(-600), _stamp(-590))
     run(summarizer.process(S, FakeDef(), turn_ended=True, cfg=cfg))
     threads.open("user", S, "늦은 글", "세션이 끝난 뒤에 읽힐 글")

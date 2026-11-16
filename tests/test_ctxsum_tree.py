@@ -128,12 +128,12 @@ def jev_fake(monkeypatch):
 def llm_fake(monkeypatch):
     box = {"prompts": [], "text": BUNDLE_JSON, "error": None, "configured": True}
 
-    def llm_config():
+    def llm_config(*_a, **_kw):
         return {"endpoint": "http://llm.invalid/v1", "model": "sum-model", "api_key": "k",
                 "max_tokens": 512, "params": {}, "provider": "local"} if box["configured"] else {}
 
     async def call_llm(llm, prompt, **kw):
-        box["prompts"].append({"prompt": prompt, **kw})
+        box["prompts"].append({**kw, "content": prompt, "prompt": kw.get("system", "") + prompt})
         if box["error"]:
             raise briefing.BriefingError(box["error"])
         return SimpleNamespace(text=box["text"], completion_tokens=7, finish_reason="stop")
@@ -222,7 +222,7 @@ def test_a_version_2_ledger_gains_the_tree_tables_and_keeps_its_rows(tmp_path):
     finally:
         led.close()
     db = sqlite3.connect(path)
-    assert db.execute("PRAGMA user_version").fetchone()[0] == ctxsum_store.SCHEMA_VERSION == 4
+    assert db.execute("PRAGMA user_version").fetchone()[0] == ctxsum_store.SCHEMA_VERSION == 5
     db.close()
 
 

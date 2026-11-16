@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .. import sqlite_shared
 from . import llm_usage, paths
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 #: Event kinds (``events.kind``), one per source record type.
 EVENT_KINDS = ("thread", "thread_ask", "qa", "plan", "gate")
@@ -253,7 +253,9 @@ CREATE TABLE IF NOT EXISTS spend (
   kind      TEXT NOT NULL,
   session   TEXT NOT NULL DEFAULT '',
   tokens    INTEGER NOT NULL,
-  estimated INTEGER NOT NULL DEFAULT 0
+  estimated INTEGER NOT NULL DEFAULT 0,
+  prompt_tokens INTEGER,
+  cached_tokens INTEGER
 );
 CREATE INDEX IF NOT EXISTS spend_at ON spend (at);
 """
@@ -376,6 +378,43 @@ def tokens_of(usage: Any = None, *, prompt_chars: int = 0,
             + max(0, int(completion_tokens or 0))), True
 
 
+def cache_of(usage: Any) -> Tuple[Optional[int], Optional[int]]:
+    """``(prompt tokens, cached tokens)`` of one call, each ``None`` when the
+    provider's ``usage`` does not report it. The prompt tokens are the whole
+    input, the cached part included. ``None`` is "not reported", which is not
+    the same as 0: an endpoint that names its cache counter and sends 0 says
+    nothing was read from the cache, one that sends no counter says nothing
+    at all (claunch-5cijd.8).
+
+    The three shapes :func:`llm_usage.parts_of` knows: Anthropic counts the
+    cached input apart (``cache_read_input_tokens``, beside ``input_tokens``
+    and ``cache_creation_input_tokens``); OpenAI reports it inside the prompt
+    (``prompt_tokens_details.cached_tokens``); DeepSeek names it
+    ``prompt_cache_hit_tokens``."""
+    if not isinstance(usage, dict):
+        return None, None
+
+    def num(value: Any) -> Optional[int]:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return max(0, int(value))
+
+    if "input_tokens" in usage or "cache_read_input_tokens" in usage:
+        cached = num(usage.get("cache_read_input_tokens"))
+        fresh = num(usage.get("input_tokens"))
+        written = num(usage.get("cache_creation_input_tokens"))
+        if fresh is None:
+            return None, cached
+        return fresh + (cached or 0) + (written or 0), cached
+    prompt = num(usage.get("prompt_tokens"))
+    cached = num(usage.get("prompt_cache_hit_tokens"))
+    if cached is None:
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict):
+            cached = num(details.get("cached_tokens"))
+    return prompt, cached
+
+
 class Ledger:
     """The file, opened once (:mod:`sqlite_shared` says why it stays open)."""
 
@@ -391,6 +430,13 @@ class Ledger:
                     f"{self.path} has schema version {version}; "
                     f"this claunch knows {SCHEMA_VERSION}")
             db.executescript(_SCHEMA)
+            # version 5 (claunch-5cijd.8): what the provider said about its
+            # prompt cache. A file written before it has the table without
+            # the two columns; NULL in them is "not reported".
+            have = {row[1] for row in db.execute("PRAGMA table_info(spend)")}
+            for column in ("prompt_tokens", "cached_tokens"):
+                if column not in have:
+                    db.execute(f"ALTER TABLE spend ADD COLUMN {column} INTEGER")
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def close(self) -> None:
@@ -821,14 +867,18 @@ class Ledger:
 
     # spend and budget ----------------------------------------------------- #
     def add_spend(self, kind: str, tokens: int, *, now: float, session: str = "",
-                  estimated: bool = False) -> None:
-        """One answered call's tokens. Rows older than :data:`SPEND_KEEP`
-        are dropped on the way."""
+                  estimated: bool = False, usage: Any = None) -> None:
+        """One answered call's tokens. ``usage`` is the provider's object as
+        it came: what it says about the prompt cache (:func:`cache_of`) is
+        filed beside the total, NULL where it says nothing. Rows older than
+        :data:`SPEND_KEEP` are dropped on the way."""
+        prompt_tokens, cached_tokens = cache_of(usage)
         with self._db.write() as db:
             db.execute(
-                "INSERT INTO spend (at, kind, session, tokens, estimated) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (now, kind, session, max(0, int(tokens)), 1 if estimated else 0))
+                "INSERT INTO spend (at, kind, session, tokens, estimated, "
+                "prompt_tokens, cached_tokens) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (now, kind, session, max(0, int(tokens)), 1 if estimated else 0,
+                 prompt_tokens, cached_tokens))
             db.execute("DELETE FROM spend WHERE at < ?", (now - SPEND_KEEP,))
 
     def spend_since(self, since: float) -> Dict[str, Any]:
@@ -843,6 +893,36 @@ class Ledger:
         return {"tokens": sum(k["tokens"] for k in by_kind.values()),
                 "calls": sum(k["calls"] for k in by_kind.values()),
                 "by_kind": by_kind}
+
+    def cache_since(self, since: float) -> Dict[str, Any]:
+        """What the calls filed at or after ``since`` read from the provider's
+        prompt cache, in all and by kind. Only a call whose ``usage`` named
+        both its prompt tokens and its cached tokens is counted
+        (``reported_calls``); ``hit_ratio`` is cached over prompt tokens of
+        those calls, and ``None`` when there is none: not known, which is
+        not 0."""
+        with self._db.use() as db:
+            rows = db.execute(
+                "SELECT kind, COUNT(*), "
+                "SUM(CASE WHEN prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL "
+                "THEN 1 ELSE 0 END), "
+                "COALESCE(SUM(CASE WHEN cached_tokens IS NOT NULL THEN prompt_tokens END), 0), "
+                "COALESCE(SUM(CASE WHEN prompt_tokens IS NOT NULL THEN cached_tokens END), 0) "
+                "FROM spend WHERE at >= ? GROUP BY kind", (since,)).fetchall()
+
+        def entry(calls: int, reported: int, prompt: int, cached: int) -> Dict[str, Any]:
+            return {"calls": calls, "reported_calls": reported,
+                    "prompt_tokens": prompt if reported else None,
+                    "cached_tokens": cached if reported else None,
+                    "hit_ratio": (cached / prompt) if reported and prompt else None}
+
+        by_kind = {str(r[0]): entry(int(r[1]), int(r[2] or 0), int(r[3]), int(r[4]))
+                   for r in rows}
+        total = entry(sum(k["calls"] for k in by_kind.values()),
+                      sum(k["reported_calls"] for k in by_kind.values()),
+                      sum(k["prompt_tokens"] or 0 for k in by_kind.values()),
+                      sum(k["cached_tokens"] or 0 for k in by_kind.values()))
+        return {**total, "by_kind": by_kind}
 
     def budget(self, cfg: Dict[str, Any], now: Optional[float] = None) -> Dict[str, Any]:
         """Where the rolling budget stands: the limits, what the last
@@ -861,6 +941,7 @@ class Ledger:
             "by_kind": used["by_kind"],
             "exceeded": bool(limit) and used["tokens"] >= limit,
             "jev_exceeded": bool(limit) and used["tokens"] >= jev_limit,
+            "cache": self.cache_since(now - BUDGET_WINDOW),
         }
 
     def has_opener(self, session: str, opener: str) -> bool:
