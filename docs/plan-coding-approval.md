@@ -127,7 +127,7 @@ plan 패널의 답이 곧 게이트의 답이 되게 하는 안이다. 두 가�
 | 3 | 같은 파일 (`coding-approval-check`) | 조건은 그대로. 대기가 앞에 서므로 게이트는 미결정이 풀린 뒤에만 선다 |
 | 4 | 같은 파일 (`plan-seed`) | `coding-plan`을 건너뛰는 갈래(`approve-always` 이후, 자동 경로)에서 계획을 먼저 확보한다. 대기는 2번과 같은 `plan-wait` 하나를 지난다(9절) |
 | 5 | `src/claude_launcher/gates/plan_waiting.py` | plan 저장소(`daemon_dir()/plan.sqlite3`)를 읽기 전용으로 열어 `waiting`을 판정한다. 읽기 실패·값 없음은 2, 이 회차 plan이 아직 없으면 3(claunch-cmiw7) |
-| 6 | `src/claude_launcher/daemon/cflow2_web.py`, `src/claude_launcher/web/static/app.js` | rail의 `answers`에 `plan-wait`를 싣고(probe가 `plan-waiting` 게이트인 `wait`), 알림 카드는 그 세션의 plan 패널을 연다. 카드에는 누를 버튼이 없다 |
+| 6 | `src/claude_launcher/daemon/cflow2_web.py`, `src/claude_launcher/web/static/app.js` | rail의 `answers`에 `plan-wait`를 싣고(probe가 `plan-waiting` 게이트인 `wait`), 알림 카드는 그 세션의 plan 패널을 연다. 카드에는 누를 버튼이 없다. answer의 `gate`가 두 게이트를 구분한다: probe에 `--scope start`가 있으면 `start`(label `plan`, 표시줄 `plan — plan-wait`), 없으면 `closure`(label `closure`, 표시줄 `closure — closure-wait`, 카드 제목 `waits on your plan closure`). `seconds`가 있는 대기는 만료 시각을 `closes_at`으로 싣고 카드가 `gate timer` 줄로 남은 시간을 표시한다(claunch-kjh99, claunch-kjh99.1) |
 
 게이트는 `claunch gate plan-waiting`으로 어떤 저장소에서도 실행되며
 (`src/claude_launcher/cli_gate.py`의 `GATES`), 판정 불가가 세 번 쌓이면

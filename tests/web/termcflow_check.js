@@ -110,7 +110,7 @@ new Function(
      "sessionCategory", "gateWakeNote",
      "sessionInfoTooltip",
      "termCflowAnswers", "termCflowQuestion", "cf2LimitPresses", "termCflow2Answers",
-     "termCflow2Question", "sessionLineOnPage", "termCflowView", "pressGateAnswer", "renderTermCflow",
+     "termCflow2Question", "sessionLineOnPage", "runGateKindWord", "termCflowView", "pressGateAnswer", "renderTermCflow",
      "personGateRecords", "railOpenedSecs", "runGateFeed", "gateSessionState",
      "gateSessionLink", "gateSessionStateSet", "refreshGateSessionStates"]
     .map(slice).join("\n") + `
@@ -817,6 +817,35 @@ const RUN = {
 
   check("the v2 rail poll repaints it",
         /applyCflow2Badges\(\);\s*(\/\/[^\n]*\n\s*)*if \(typeof renderTermCflow === "function"\) renderTermCflow\(\);/.test(src));
+
+  /* ---- a gate's own clock rides its record (claunch-kjh99.1) ----
+     The closure gate before settlement is a plan wait with a deadline; the
+     card counts down to `closes`, and `gate` is what words it apart from the
+     work-start gate (claunch-kjh99). */
+  {
+    ctx.setName("s16");
+    ctx.setSessions([]);
+    ctx.setRuns([]);
+    const R2 = { cwd: "/w", run: "r8", workflow: "improv-worker-v2", status: "waiting" };
+    ctx.setRail({
+      s33: { ...R2, scope: "s33", gated: true, owed: ["plan: closure-wait-timed"],
+        urgent_asks: [],
+        answers: [{ kind: "plan-wait", gate: "closure", label: "closure",
+          instance: "settle/closure-wait-timed@9", prompt: "60초 기다린다",
+          closes_at: 1794809999 }] },
+      s34: { ...R2, scope: "s34", gated: true, owed: ["plan: plan-wait"], urgent_asks: [],
+        answers: [{ kind: "plan-wait", gate: "start", label: "plan",
+          instance: "round/item/plan-wait@4", prompt: "p" }] },
+    });
+    const { pending } = ctx.personGateRecords();
+    const closure = pending.find((r) => r.session === "s33");
+    const start = pending.find((r) => r.session === "s34");
+    check("gates: a closure wait's record carries which plan gate it is and its deadline",
+      !!closure && closure.kind === "plan-wait" && closure.gate === "closure"
+        && closure.closes === 1794809999, closure);
+    check("gates: a gate with no clock carries no deadline",
+      !!start && start.gate === "start" && start.closes === undefined, start);
+  }
 
   /* ---- every gated run as a notification record (claunch-whm4e.1) ----
      Not only the attached session, not only an urgent ask, and with the

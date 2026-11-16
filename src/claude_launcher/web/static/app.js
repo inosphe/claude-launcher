@@ -26356,6 +26356,18 @@ function termCflow2Question(a) {
   return String(q).replace(/\s+/g, " ").trim();
 }
 
+/* The word a gate's kind is shown as (claunch-kjh99). The rail carries both
+   plan gates as kind `plan-wait` -- that is what every branch here keys its
+   behaviour on -- and tells them apart with `gate`: the closure gate before
+   settlement used to read `plan — plan-wait` on the strip, the same words as
+   the work-start gate, while the run stood on `settle/closure-wait-timed`.
+   Only the shown word differs; an answer without `gate` (an older daemon)
+   reads as it always did. */
+function runGateKindWord(a) {
+  if (a && a.kind === "plan-wait" && a.gate === "closure") return "closure-wait";
+  return (a && a.kind) || "";
+}
+
 /* What the strip draws for the attached session, from whichever run waits
    on the reader: the v1 run first (its strip predates this one and its
    gate stops the session outright), else the v2 run's first answer.
@@ -26394,7 +26406,7 @@ function termCflowView() {
     key: [r2.run, r2.status, a.kind, a.instance || "", owed.length, optional],
     href: "#/wf/" + encodeURIComponent(`${r2.scope}|${r2.cwd}`),
     what: `${r2.workflow || "cflow2"} · v2 · ${a.label || a.kind || "?"} — ` +
-      `${a.kind || "waiting"}${more}${optional ? " · ○ optional" : ""}`,
+      `${runGateKindWord(a) || "waiting"}${more}${optional ? " · ○ optional" : ""}`,
     optional,
     // A plan wait has no press on the run page: its decision is taken in the
     // session's plan pane, so the strip points there instead (claunch-rzepk).
@@ -26460,7 +26472,7 @@ function sessionGateViews(name) {
       out.push({
         href,
         what: `${r2.workflow || "cflow2"} · v2 · ${a.label || a.kind || "?"} — ` +
-          `${a.kind || "waiting"}${optional ? " · ○ optional" : ""}`,
+          `${runGateKindWord(a) || "waiting"}${optional ? " · ○ optional" : ""}`,
         question: presses.length ? question
           : a.kind === "plan-wait"
             ? `${question} — decide it in the plan pane (☰ plan)`
@@ -26739,6 +26751,8 @@ function personGateRecords() {
           : a.kind === "move" && a.request ? `move|${a.request}` : `v2|${slot}`,
         session, cwd: r.cwd, scope: r.scope, workflow: r.workflow, version: 2,
         kind: a.kind, label: a.label || a.instance || a.kind,
+        // which plan gate a plan wait is (claunch-kjh99); absent otherwise
+        gate: a.gate || "",
         urgent: !!a.urgent, prompt: termCflow2Question(a),
         // A choice the run is not held on (claunch-hbmhk): the card says so
         // and counts its age as how long the door has been open.
@@ -26755,6 +26769,11 @@ function personGateRecords() {
         // daemon's epoch seconds (claunch-l9znm.1); absent for a daemon or a
         // kind that has no stamp, and the card then counts from its arrival
         opened: railOpenedSecs(a.opened_at),
+        // when the gate's own clock runs out, in the daemon's epoch seconds
+        // (claunch-kjh99.1): a wait with `seconds`, or the `timeout` window
+        // around an ask or a choice. Absent for a gate with no clock, and
+        // the card then draws no countdown.
+        closes: railOpenedSecs(a.closes_at),
       });
     }
   }
@@ -75080,6 +75099,9 @@ const RUN_GATE_WORDS = {
   acceptance: "waits on its acceptance check",
   // A run stopped until the user decides in its plan panel (claunch-rzepk).
   "plan-wait": "waits on your plan decision",
+  // The same wait before settlement (claunch-kjh99): what it holds for the
+  // reader is the plan's closure items, not a decision that starts the work.
+  "closure-wait": "waits on your plan closure",
   // A door the run is not held on (claunch-hbmhk): the lane words above all
   // say the run is stopped, and this one is not. Kept beside them so one map
   // still answers "what does this card say".
@@ -75091,7 +75113,7 @@ const RUN_GATE_WORDS = {
 function runGateTitle(rec) {
   // A plan wait names no step to answer: what it asks for is the plan's own
   // decisions, and the card body carries the run's sentence about them.
-  if (rec.kind === "plan-wait") return RUN_GATE_WORDS["plan-wait"];
+  if (rec.kind === "plan-wait") return RUN_GATE_WORDS[runGateKindWord(rec)];
   // An optional choice is not waited on: saying "waits on your pick" would
   // be false, and the fix a reader takes from a false "waiting" is to drop
   // what they are doing (claunch-hbmhk).
@@ -75226,6 +75248,18 @@ function noticeGatePlacement(rec) {
   return null;
 }
 
+/* The gate's own timer on its card (claunch-kjh99.1): the terminal's timer
+   line showed how long a timed gate had left and the card did not, so a
+   reader looking at the card could not tell a gate that moves on in twenty
+   seconds from one that waits for ever. `closes` is the daemon's clock; it is
+   put on this page's the way the card's age is (`openedOnThisClock`), and the
+   page's one-second tick carries the line (`noticeClockLine`). `null` for a
+   gate with no clock: there is nothing to count down to. */
+function runGateClockLine(rec) {
+  if (!rec || rec.closes === undefined) return null;
+  return noticeClockLine("gate timer ", openedOnThisClock(rec.closes));
+}
+
 function runGateSync(pending, settled, feed) {
   return noticePanelBatch(() => applyRunGate(pending, settled, feed));
 }
@@ -75324,6 +75358,8 @@ function applyRunGate(pending, settled, feed) {
         "optional — the run carries on without it, and this closes by itself"));
     }
     if (rec.prompt || rec.prompt_md) node.appendChild(noticeAskBody("notice-sub gate-reason", rec));
+    const clock = runGateClockLine(rec);
+    if (clock) node.appendChild(clock);
     node.appendChild(el("div", "notice-sub gate-nudge" + (note ? "" : " hidden"), note));
     if (rec.workflow) {
       node.appendChild(el("div", "notice-sub",
