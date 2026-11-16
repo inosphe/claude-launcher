@@ -3703,7 +3703,12 @@ nodes:
           uv sync --extra test --directory <tmp>
           uv run --directory <tmp> --no-sync python tools/changed_tests.py --repo <tmp> --base <대상>
           git update-ref refs/claunch/preview/<브랜치> $(git -C <tmp> rev-parse HEAD)
-        가운데 두 줄이 측정이고, 수치는 보고와 코멘트에 옮긴다. `--repo <tmp>`를
+        가운데 두 줄이 측정이고, 수치는 보고와 코멘트(`REMEASURED @ <tip>`)에
+        옮긴다. 그 코멘트에는 실행 모드(sampling·partial·full)를 적고, 표본
+        (sampling)으로 돈 실행이면 **표본으로 고른 모듈 가운데 실제로 실행된
+        테스트의 수와, 그 목록 또는 영수증 경로**를 적는다. 선택된 모듈 수나
+        passed 수만 적으면 선택 범위 안에서 어느 테스트가 실행되고 어느 것이
+        빠졌는지 상위가 확인할 수 없다. `--repo <tmp>`를
         빼면 changed_tests는 데몬에게 이 세션의 체크아웃을 물어 그 트리를
         잰다 — `cd <tmp>` 뒤에 그냥 돌린 실행은 세션 트리의 영수증을 재사용하거나
         세션 트리를 다시 돌리고, 둘 다 프리뷰를 녹색으로 다시 잰 것처럼 보인다

@@ -911,3 +911,16 @@ def test_no_remote_is_classified_as_level_wherever_the_leader_reads_the_sync(  #
     }
     for label, needle in expected.items():
         assert needle in _flat(by_label[label].get("prompt")), label
+
+
+def test_integrate_gives_each_merge_subagent_call_one_candidate():
+    """claunch-4nyl5 (r831 retro, proposal 2): the merge subagent brief takes
+    one candidate per call. The old wording allowed a whole batch in one call,
+    and a call that interleaved several candidates' fetch/admit/merge/enqueue
+    could not be re-checked per merge."""
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    prompt = _flat(by_label["integrate"].get("prompt"))
+    assert "한 subagent 호출은 후보 한 건만 다룬다" in prompt
+    assert "fetch→admit→merge→enqueue를 한 호출 안에서 끝내고" in prompt
+    assert "한 호출에 여러 후보의 단계를 섞지 않는다" in prompt
+    assert "배치 전체를 한 subagent에" not in prompt
