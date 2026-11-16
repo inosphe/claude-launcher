@@ -185,6 +185,43 @@ def daemon_sync_pause(repo):
         raise ValueError(f"sync pause check failed: {exc}; defer this candidate") from exc
 
 
+def admit_state(queue, repo, sync_pause=daemon_sync_pause):
+    """What ``admit --repo`` without ``--issue`` prints (claunch-0vlgr): the
+    regression pause and the sync merge pauses of ``repo``, read-only.
+
+    ``open`` is True when an ordinary candidate would be admitted, False when
+    a pause refuses it, and None when the sync pause could not be read;
+    ``paused`` is its negation (None when ``open`` is None). The
+    exit code of this mode is 0 whenever the state was printed: it does not
+    say open or closed (that is ``open``), so it never collides with the
+    0 admitted / 2 refused of a call that names ``--issue``."""
+    pause = next(iter(queue.status(repo)["pauses"]), None)
+    if pause is None:
+        regression = {"state": "none", "job": None, "repair_issue": None, "cleared_sha": None}
+    else:
+        regression = {"state": "active" if pause["job"] else "cleared",
+                      "job": pause["job"] or None, "repair_issue": pause["repair_issue"],
+                      "cleared_sha": pause["cleared_sha"]}
+    try:
+        answer = sync_pause(repo) or {}
+    except ValueError as exc:
+        sync = {"state": "unknown", "error": str(exc), "pauses": []}
+    else:
+        held = (answer.get("pauses") or [answer["pause"]]) if answer.get("paused") else []
+        sync = {"state": "paused" if held else "none", "pauses": held}
+    if regression["state"] == "active" or sync["state"] == "paused":
+        is_open = False
+    elif sync["state"] == "unknown":
+        is_open = None
+    else:
+        is_open = True
+    # ``paused`` is ``open`` turned over and said out loud: a reader who
+    # only sees exit 0 must still find "paused": true in the output.
+    return {"repo": str(Path(repo).resolve()), "read_only": True, "open": is_open,
+            "paused": None if is_open is None else not is_open,
+            "regression_pause": regression, "sync_pause": sync}
+
+
 def admit(queue, repo, issue, sync_pause=daemon_sync_pause):
     """The regression pause (``Queue.admit``), then the sync merge pause
     (claunch-z6da6): while a Workspaces sync agent stands in prepare..execute,
@@ -304,8 +341,13 @@ def main(argv=None):
     for action in ("enqueue", "admit", "repair", "release", "status"):
         p = sub.add_parser(action)
         p.add_argument("--repo", type=Path, required=True)
-        if action in ("enqueue", "admit", "repair"):
+        if action in ("enqueue", "repair"):
             p.add_argument("--issue", required=True)
+        if action == "admit":
+            # Without --issue, admit only reports the pauses (claunch-0vlgr):
+            # a usage error exited 2 like a refusal and was read as one.
+            p.add_argument("--issue", help="the candidate to admit (exit 0 admitted, 2 refused); "
+                                           "omit it to print the pause state read-only")
         if action == "enqueue":
             p.add_argument("--merge", required=True)
             p.add_argument("--owner", default=os.environ.get("CLAUNCH_SESSION"))
@@ -356,6 +398,8 @@ def main(argv=None):
         if args.action == "enqueue":
             result = queue.enqueue(args.repo, args.merge, args.issue, args.owner or "",
                                    sweep_tool(args.repo, args.tool), args.command)
+        elif args.action == "admit" and args.issue is None:
+            result = admit_state(queue, args.repo)
         elif args.action == "admit":
             admit(queue, args.repo, args.issue)
             result = {"admitted": args.issue}

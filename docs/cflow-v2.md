@@ -4767,7 +4767,8 @@ IR은 변경되지 않으므로 기존 run에는 정의 재로드가 확인된 �
 
 ```sh
 claunch delayed-sweep status --repo <repo>
-claunch delayed-sweep admit --repo <repo> --issue <issue>
+claunch delayed-sweep admit --repo <repo> --issue <issue>   # 0 열림, 2 거절
+claunch delayed-sweep admit --repo <repo>   # 읽기 전용: pause 상태와 "open"·"paused" 출력. 이 모드의 exit 0은 열림을 뜻하지 않는다
 claunch delayed-sweep enqueue --repo <repo> --merge <sha> --issue <issue> --owner <leader>
 claunch delayed-sweep repair --repo <repo> --job <failed-job> --issue <repair-issue>
 claunch delayed-sweep remeasure --repo <repo> --job <failed-job> --reason <why>
