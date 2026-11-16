@@ -41,8 +41,13 @@
         「전체 접기」 / c folds every branch;
     11d. at 1400×900 with three stack entries shown, six latest-first cards
         and the fresh line, the tree's first row is on the first screen;
+    11e. a `stale` stack entry is never among the first cards: it is behind
+        「더 보기」, dimmed, and with only stale entries a line says where they
+        are (claunch-5cijd.9 R2);
     12. with summaries off the page says that the stack and the list still
-        work, offers no summary request and still draws the tree; an empty
+        work, offers no summary request and still draws the tree; a session
+        with no summary, task or issue shows its briefing's one-line marked
+        「브리핑」, and one with a task does not (claunch-5cijd.9 R4); an empty
         tree says there is nothing to show. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -74,7 +79,7 @@ const group = (id, kind, label, children, extra = {}) => ({
 });
 const sum = (goal, state, extra = {}) => ({ goal, state, progress: [], open: [], revision: 1, created_at: NOW - 100, ...extra });
 
-const fx = { enabled: true, empty: false, bare: false, focus: "lead", stack: ["w1"], tall: false, top: "" };
+const fx = { enabled: true, empty: false, bare: false, focus: "lead", stack: ["w1"], tall: false, top: "", stale: [] };
 const log = [];   // every API request: {method, path, query, body}
 
 const LEAD = () => group("g:session:lead", "session", "리드 세션의 목표", [
@@ -87,7 +92,7 @@ const LEAD = () => group("g:session:lead", "session", "리드 세션의 목표",
 ], { anchor: "lead", issue: "x-1", attention: true, unanswered: 2, touched_at: NOW - 30,
      summary: { title: "원장 작업 묶음", common: "원장 형식과 API를 함께 정한다", differences: ["lead: 조율", "w1: 형식"], id: 7, created_at: NOW - 50, stale: false } });
 const SOLO = () => session("solo", { via: "topic", touched_at: NOW - 4000, touch_kind: "visit",
-  summary: sum("혼자 도는 조사", "측정 중"),
+  summary: sum("혼자 도는 조사", "측정 중"), briefing: "혼자 도는 조사의 브리핑 한 줄",
   merged: [{ id: "g:topic:1", group_kind: "topic", label: "주제 A", anchor: null, issue: null }] });
 const QUIETP = (all) => group("g:session:qp", "session", "조용한 부모", all
   ? [session("q1", { summary: sum("살아 있는 자식", "진행 중"), touched_at: NOW - 9000, touch_kind: "input" }),
@@ -101,6 +106,7 @@ const USERG = () => group("g:user:1", "user", "사용자 묶음", [
   session("u1", { via: "user", summary: sum("u1 목표", "u1 상태") }), session("u2", { via: "user", summary: sum("u2 목표", "u2 상태") }),
 ]);
 const PEND = () => session("pend", { via: "pending", status: "idle", task: "대기 세션의 태스크", issue: "x-9", issue_title: "대기 이슈 제목",
+  briefing: "task가 있으면 쓰지 않는 브리핑",
   created_at: NOW - 5 * 86400,
   // a bundle named after the task adds nothing in front of it (A4)
   merged: [{ id: "g:topic:9", group_kind: "topic", label: "대기 세션의 태스크", anchor: null, issue: null }] });
@@ -164,12 +170,16 @@ const ENTRY = {
                   { kind: "qa", key: "qa-0", ref: "qa-0", quote: "이미 답한 질문", ts: NOW - 900, open: false }] },
   lead: { gist: "워커 보고 확인", gist_source: "exchange", goal: "리드 세션의 목표", state: "", waiting: [] },
 };
+/* `fx.stale`: entries the API marks stale (nothing open waiting, stopped
+   over `stale_after` ago); the API lists them after the rest (claunch-5cijd.9 R2). */
 function stackView() {
+  const entries = fx.stack.map((s, i) => ({ id: i + 1, session: s, node: `s:${s}`, left_for: fx.focus,
+      stopped_at: fx.stale.includes(s) ? NOW - 3 * 3600 - i : NOW - 600 - i, stale: fx.stale.includes(s),
+      pushed_at: NOW - 20, removed_at: null, removed_by: null, gist: "", gist_source: "", waiting: [], goal: "", state: "", ...(ENTRY[s] || {}) }));
   return {
     focus: { session: fx.focus, at: NOW - 30 },
-    entries: fx.stack.map((s, i) => ({ id: i + 1, session: s, node: `s:${s}`, stopped_at: NOW - 600 - i, left_for: fx.focus,
-      pushed_at: NOW - 20, removed_at: null, removed_by: null, gist: "", gist_source: "", waiting: [], goal: "", state: "", ...(ENTRY[s] || {}) })),
-    removed: [],
+    entries: [...entries.filter((e) => !e.stale), ...entries.filter((e) => e.stale)],
+    stale_after: 7200, removed: [],
   };
 }
 const EVENTS = [
@@ -580,7 +590,25 @@ const frameState = (page) => page.evaluate(() => {
     assert.ok(firstRow.scroll === 0 && firstRow.bottom <= firstRow.page, `the first tree row is on the first screen: ${JSON.stringify(firstRow)}`);
     await page.click('[data-more="stack"]');
     assert.equal(await page.$$eval("#stack-list .entry", (els) => els.length), 4);
-    fx.stack = ["w1"];
+
+    // 11e. stale entries (claunch-5cijd.9 R2) are never among the first cards:
+    // two fresh ones are shown and the two stale ones wait behind 「더 보기」
+    fx.stale = ["solo", "q1"];
+    await open();
+    assert.deepEqual(await page.$$eval("#stack-list .entry", (els) => els.map((e) => e.dataset.entry)), ["w1", "aged"]);
+    assert.equal(await text(page, '[data-more="stack"]'), "더 보기 (2개 더)");
+    await page.click('[data-more="stack"]');
+    assert.deepEqual(await page.$$eval("#stack-list .entry", (els) => els.map((e) => [e.dataset.entry, e.classList.contains("stale")])),
+      [["w1", false], ["aged", false], ["solo", true], ["q1", true]]);
+    assert.ok((await page.$eval('[data-entry="solo"]', (e) => e.title)).includes("2시간 넘게 멈춘"));
+    // only stale entries: no card first, a line that says where they are
+    fx.stack = ["solo", "q1"];
+    await open();
+    assert.equal(await page.$$eval("#stack-list .entry", (els) => els.length), 0);
+    assert.equal(await text(page, "#stack-list .note"), "대기 중인 것이 없고 2시간 넘게 멈춘 항목 2개는 「더 보기」에 있습니다.");
+    assert.equal(await text(page, '[data-more="stack"]'), "더 보기 (2개 더)");
+    assert.equal(await text(page, "#stack-count"), "2");
+    fx.stack = ["w1"]; fx.stale = [];
 
     // 12. off, no summaries, nothing to show
     fx.enabled = false; fx.bare = true;
@@ -593,6 +621,10 @@ const frameState = (page) => page.evaluate(() => {
     assert.equal(await page.$('[data-bundle="g:user:1"]'), null, "off: no summary request is offered");
     assert.ok(await page.$('.entry[data-entry]') && await page.$("#focus-card .entry"), "off: the focus and the stack are drawn");
     assert.ok((await text(page, '.row[data-id="s:pend"]')).includes("대기 세션의 태스크"));
+    // no summary, task or issue: the briefing's one-line, marked as such (claunch-5cijd.9 R4)
+    assert.equal(await text(page, '.row[data-id="s:solo"] .briefing'), "브리핑혼자 도는 조사의 브리핑 한 줄");
+    assert.equal(await text(page, '[data-recent="solo"] .briefing'), "브리핑혼자 도는 조사의 브리핑 한 줄");
+    assert.ok(!(await text(page, '.row[data-id="s:pend"]')).includes("브리핑"), "a task comes before the briefing");
     fx.empty = true;
     await page.click("#reload"); await settle(page);
     assert.ok((await text(page, "#tree")).includes("표시할 세션이 없습니다"));

@@ -357,12 +357,14 @@ function sameText(a, b) {
   return !!x && !!y && (x.startsWith(y.slice(0, 40)) || y.startsWith(x.slice(0, 40)));
 }
 /* With no summary a session is its task's first line and its issue's title
-   (R6); a name alone says nothing. */
+   (R6); with neither, the briefing's one-line (claunch-5cijd.9 R4), then the
+   latest segment's title; a name alone says nothing. */
 function fallbackHtml(node, noIssue) {
   const out = [];
   if (node.task) out.push(`<div class="task"><span class="lead">task</span>${esc(node.task)}</div>`);
   // the issue title once: not where the card's head carries it, not as a repeat of the task
   if (node.issue_title && !noIssue && !sameText(node.issue_title, node.task)) out.push(`<div class="issue-title"><span class="lead">이슈</span>${esc(node.issue_title)}</div>`);
+  if (!out.length && !node.issue_title && node.briefing) out.push(`<div class="briefing"><span class="lead">브리핑</span>${esc(node.briefing)}</div>`);
   if (!out.length && node.title) out.push(`<div class="task">${esc(node.title)}</div>`);
   return out.join("");
 }
@@ -494,13 +496,19 @@ function renderNow() {
     : `<div class="note">아직 닿은 세션이 없습니다. 세션에 입력하거나 세션을 열면, 또는 아래 트리에서 세션을 선택하고 o(항목 패널)나 Shift+O(세션 창)를 누르면 여기에 표시됩니다.</div>`;
   $("#stack-count").textContent = entries.length ? `${entries.length}` : "";
   // 「더 보기」 sits in the section's heading: a line of its own would push the tree down
-  $("#stack-more").innerHTML = moreHtml("stack", entries.length, STACK_SHOW, st.stackAll);
-  const stackShown = st.stackAll ? entries : entries.slice(0, STACK_SHOW);
-  $("#stack-list").innerHTML = entries.length ? `<div class="cards">${stackShown.map((e) => {
+  // an entry with nothing open waiting and stopped long ago (`stale`, the API
+  // lists it last) is never among the first cards: it is behind 「더 보기」 (R2)
+  const stackFirst = Math.min(STACK_SHOW, entries.filter((e) => !e.stale).length);
+  $("#stack-more").innerHTML = moreHtml("stack", entries.length, stackFirst, st.stackAll);
+  const stackShown = st.stackAll ? entries : entries.slice(0, stackFirst);
+  const staleHours = Math.round(Number(s.stale_after || 7200) / 3600);
+  const staleNote = !st.stackAll && !stackShown.length && entries.length
+    ? `<div class="note">대기 중인 것이 없고 ${staleHours}시간 넘게 멈춘 항목 ${entries.length}개는 「더 보기」에 있습니다.</div>` : "";
+  $("#stack-list").innerHTML = entries.length ? staleNote + `<div class="cards">${stackShown.map((e) => {
     const node = st.sessions.get(e.session);
     const waiting = (e.waiting || []).map((w) => `<li class="${w.open === false ? "resolved" : "waiting"}"><span class="ek">${esc(EVENT_LABEL[w.kind] || w.kind)}</span> <code>${esc(w.ref || w.key || "")}</code> ${esc(trunc(w.quote || "", 160))} <span class="estate">${w.open === false ? "해결됨" : "미응답"}</span></li>`).join("");
     const stop = e.gist ? `<div class="stop" title="${e.gist_source === "segment" ? "최근 구간 요약의 제목" : "마지막 교환의 첫 줄"}"><span class="lead">멈춘 지점</span>${esc(e.gist)}</div>` : "";
-    return `<div class="${entryCls(node, e.session, "waiting")}" data-entry="${esc(e.session)}" data-card="${esc(e.session)}">
+    return `<div class="${entryCls(node, e.session, e.stale ? "waiting stale" : "waiting")}" data-entry="${esc(e.session)}" data-card="${esc(e.session)}"${e.stale ? ` title="대기 중인 것이 없고 ${staleHours}시간 넘게 멈춘 항목"` : ""}>
       <div class="ehead">${entryHead(node ? { ...node, in_stack: false } : null, e.session)}
         <span class="touched" title="멈춘 시각 ${esc(fmtTime(e.stopped_at))}">${esc(fmtAgo(e.stopped_at))} 떠남${e.left_for ? ` → ${esc(e.left_for)}` : ""}</span></div>
       ${stop}${entryBody(node, e)}
@@ -521,7 +529,7 @@ function renderNow() {
   // named on the folded line itself: a spawned worker can go hours with no touch, and is still live (REVIEW NOTE 4)
   const names = fresh.map((n) => n.session).join(", ");
   $("#fresh").innerHTML = fresh.length ? `<div class="fresh-line"><button class="mini fresh-toggle" data-more="fresh" aria-expanded="${st.freshOpen}" title="닿은 기록(입력·방문·패널·세션 창)이 아직 없는 살아 있는 세션입니다. 최근 생성순">${st.freshOpen ? "▾" : "▸"} 닿은 적 없는 세션 ${fresh.length}개</button><span class="fresh-names" title="${esc(names)}">: ${esc(names)}</span></div>`
-    + (st.freshOpen ? `<div class="fresh-list">${fresh.map((n) => `<div class="fresh-item" data-fresh="${esc(n.session)}"><button class="link name" data-select="s:${esc(n.session)}" title="아래 트리에서 이 세션을 선택합니다">${esc(n.session)}</button> <span class="egoal">${esc(trunc(n.task || n.issue_title || n.title || "", 120))}</span> <span class="touched" title="생성 시각 ${esc(fmtTime(n.created_at))}">생성 ${esc(fmtAgo(n.created_at))}</span></div>`).join("")}</div>` : "")
+    + (st.freshOpen ? `<div class="fresh-list">${fresh.map((n) => `<div class="fresh-item" data-fresh="${esc(n.session)}"><button class="link name" data-select="s:${esc(n.session)}" title="아래 트리에서 이 세션을 선택합니다">${esc(n.session)}</button> <span class="egoal">${esc(trunc(n.task || n.issue_title || n.briefing || n.title || "", 120))}</span> <span class="touched" title="생성 시각 ${esc(fmtTime(n.created_at))}">생성 ${esc(fmtAgo(n.created_at))}</span></div>`).join("")}</div>` : "")
     : "";
 }
 /* A click on a card of the first area selects it: its buttons are drawn and

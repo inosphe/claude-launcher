@@ -988,9 +988,121 @@ def stack_names(ledger):
     return [e["session"] for e in ledger.stack()]
 
 
+def prime(tree, at=T0 - 100000):
+    """The ledger's first stack pass, run before the touches a test files:
+    touches older than it are history and are not stacked (claunch-5cijd.9)."""
+    tree.advance_stack(tree.infos(), {}, at)
+
+
+def test_the_first_pass_sets_the_focus_and_stacks_nothing(ledger, no_key):
+    fleet = Fleet(FakeSession("a"), FakeSession("b"), FakeSession("c"), FakeSession("d"))
+    tree = make_tree(ledger, fleet)
+    for i, name in enumerate("abc"):
+        ledger.add_touch(name, "input", f"h{i}", T0 + 10 * i, now=T0)
+    out = tree.advance_stack(tree.infos(), {}, T0 + 100)
+    assert out == {"pushed": 0, "removed": {}} and ledger.stack() == []
+    assert ledger.state("focus") == {"session": "c", "at": T0 + 20}
+    assert ledger.state("stack_since") == T0 + 100
+    # A history exchange a later pass files: it moves the focus when it is the
+    # latest, and stacks nothing either way.
+    ledger.add_touch("d", "input", "h3", T0 + 50, now=T0 + 150)
+    ledger.add_touch("a", "input", "h4", T0 + 5, now=T0 + 150)
+    assert tree.advance_stack(tree.infos(), {}, T0 + 160)["pushed"] == 0
+    assert ledger.stack() == [] and ledger.state("focus") == {"session": "d", "at": T0 + 50}
+    assert ledger.state("stack_since") == T0 + 100
+    # After it, leaving a session stacks it as before.
+    ledger.add_touch("a", "open", "1", T0 + 200, now=T0 + 200)
+    assert tree.advance_stack(tree.infos(), {}, T0 + 201)["pushed"] == 1
+    entry = ledger.stack()[0]
+    assert (entry["session"], entry["stopped_at"], entry["left_for"]) == ("d", T0 + 50, "a")
+
+
+def test_the_first_pass_of_the_whole_tick_leaves_the_stack_empty(ledger, no_key):
+    # the pass reads the clock: the history is placed before it
+    past = time.time() - 3600
+    fleet = Fleet(FakeSession("a"), FakeSession("b"), FakeSession("c"))
+    fleet["a"].last_input_at = iso(past + 10)
+    fleet["b"].last_visited_at = iso(past + 20)
+    fleet["b"].watching = 1
+    exchange(ledger, "c", 1, at=past + 30)
+    tree = make_tree(ledger, fleet)
+    out = run(tree.tick({}, bundles=False, llm=False))
+    assert out["touches"] == 3
+    assert out["stack"] == {"pushed": 0, "removed": {}} and ledger.stack() == []
+    assert ledger.state("focus")["session"] == "c"
+    assert tree.stack_view()["entries"] == []
+
+
+def test_an_empty_left_for_comes_from_a_touch_filed_late(ledger, no_key):
+    """claunch-5cijd.9 R3: the late-touch branch is the one path that stacks
+    an entry with ``left_for == ""``; history no longer reaches it."""
+    fleet = Fleet(FakeSession("a"), FakeSession("b"), FakeSession("c"), FakeSession("h"))
+    tree = make_tree(ledger, fleet)
+    prime(tree, T0)
+    ledger.add_touch("a", "open", "1", T0 + 10, now=T0 + 10)
+    ledger.add_touch("b", "open", "2", T0 + 30, now=T0 + 30)
+    tree.advance_stack(tree.infos(), {}, T0 + 31)
+    ledger.add_touch("c", "input", "x1", T0 + 25, now=T0 + 60)     # typed before b, read later
+    ledger.add_touch("h", "input", "x0", T0 - 500, now=T0 + 60)    # older than the first pass
+    tree.advance_stack(tree.infos(), {}, T0 + 61)
+    assert {e["session"]: e["left_for"] for e in ledger.stack()} == {"a": "b", "c": ""}
+
+
+def test_a_session_with_no_summary_task_or_issue_carries_its_briefing(ledger, no_key,
+                                                                      monkeypatch):
+    lines = {"a": {"one_line": "머지 큐를 정리한다", "state": ""}, "b": None}
+    seen = []
+
+    def digest(name):
+        seen.append(name)
+        return lines.get(name)
+    monkeypatch.setattr(briefing, "digest", digest)
+    fleet = Fleet(FakeSession("a"), FakeSession("b"), FakeSession("c", task="원장 형식을 정한다"))
+    tree = make_tree(ledger, fleet)
+    out = view(tree)
+    assert {n: find(out["roots"], "s:" + n)["briefing"] for n in "abc"} == {
+        "a": "머지 큐를 정리한다", "b": "", "c": ""}
+    assert sorted(set(seen)) == ["a", "b", "c"]
+
+    def broken(name):
+        raise OSError("cache unreadable")
+    monkeypatch.setattr(briefing, "digest", broken)
+    assert find(view(tree)["roots"], "s:a")["briefing"] == ""
+
+
+def test_an_old_entry_with_nothing_waiting_is_listed_last_and_stays(ledger, no_key):
+    fleet = Fleet(*(FakeSession(n) for n in "abcd"))
+    tree = make_tree(ledger, fleet)
+    prime(tree)
+    now = T0 + 20000
+    old = now - ctxsum_tree.STACK_STALE_AFTER - 100
+    ask(ledger, "b", "g1", at=old - 5)
+    ask(ledger, "c", "g2", at=old - 5)
+    ledger.push_stack("a", old, now=old, left_for="x")
+    ledger.push_stack("b", old - 1, now=old, left_for="x",
+                      waiting=[{"kind": "gate", "key": "g1", "ref": "g1", "quote": "", "ts": old}])
+    ledger.push_stack("c", old - 2, now=old, left_for="x",
+                      waiting=[{"kind": "gate", "key": "g2", "ref": "g2", "quote": "", "ts": old}])
+    ledger.push_stack("d", now - 60, now=now, left_for="x")
+    ledger.add_touch("x", "open", "1", now - 30, now=now)
+    ask(ledger, "c", "g2", status="answered", answered_by="user", answered_at=now - 10)
+    shown = tree.stack_view(now=now)
+    assert ctxsum_tree.STACK_STALE_AFTER == 7200.0 and shown["stale_after"] == 7200.0
+    # d: recent; b: old but still waited on; a: old, nothing ever waited;
+    # c: old, what waited is settled now (the pass removes it as resolved)
+    assert [(e["session"], e["stale"]) for e in shown["entries"]] == [
+        ("d", False), ("b", False), ("a", True), ("c", True)]
+    out = tree.advance_stack(tree.infos(), {}, now + 86400)
+    assert out["removed"] == {"resolved": 1}
+    assert stack_names(ledger) == ["d", "a", "b"]
+    assert all(e["removed_by"] != "aged" for e in ledger.stack_history())
+    assert [e["session"] for e in tree.stack_view(now=now + 86400)["entries"]] == ["b", "d", "a"]
+
+
 def test_leaving_a_session_puts_it_on_the_stack_and_returning_takes_it_off(ledger, no_key):
     fleet = Fleet(FakeSession("a"), FakeSession("b"), FakeSession("c"))
     tree = make_tree(ledger, fleet)
+    prime(tree)
     ledger.add_segment_summary(ledger.new_segment("a", "t", 1, "", T0), "a", fmt=1, ok=True,
                                now=T0, title="로그인 버그 수정")
     exchange(ledger, "b", 1, digest="사용자: 배포해 줘\n에이전트: 배포했다")
@@ -1035,6 +1147,7 @@ def test_a_touch_that_does_not_move_the_focus_changes_nothing(ledger, no_key):
 def test_a_touch_filed_late_does_not_move_the_focus_back(ledger, no_key):
     fleet = Fleet(FakeSession("a"), FakeSession("b"), FakeSession("c"))
     tree = make_tree(ledger, fleet)
+    prime(tree)
     ledger.add_touch("a", "open", "1", T0 + 10, now=T0 + 10)
     ledger.add_touch("b", "open", "2", T0 + 30, now=T0 + 30)
     tree.advance_stack(tree.infos(), {}, T0 + 31)
@@ -1058,6 +1171,7 @@ def test_a_touch_filed_late_does_not_move_the_focus_back(ledger, no_key):
 def test_an_entry_leaves_when_its_session_ends_or_what_waited_is_settled(ledger, no_key):
     fleet = Fleet(FakeSession("a"), FakeSession("b"), FakeSession("c"), FakeSession("d"))
     tree = make_tree(ledger, fleet)
+    prime(tree)
     ask(ledger, "a", "g1")
     ask(ledger, "a", "g2")
     for i, name in enumerate("abcd"):
@@ -1086,6 +1200,7 @@ def test_the_stack_is_capped_and_an_ended_or_old_place_is_not_pushed(ledger, no_
     names = [f"s{i}" for i in range(6)]
     fleet = Fleet(*(FakeSession(n) for n in names))
     tree = make_tree(ledger, fleet)
+    prime(tree)
     for i, name in enumerate(names):
         ledger.add_touch(name, "open", "1", T0 + i, now=T0)
     out = tree.advance_stack(tree.infos(), {"ctxsum_stack_max": 3}, T0 + 10)
@@ -1096,6 +1211,7 @@ def test_the_stack_is_capped_and_an_ended_or_old_place_is_not_pushed(ledger, no_
     led2 = ctxsum_store.Ledger(ledger.path.parent / "second.sqlite")
     try:
         tree2 = make_tree(led2, fleet2)
+        prime(tree2)
         led2.add_touch("old", "open", "1", T0 - 90000, now=T0)
         led2.add_touch("dead", "open", "1", T0 - 50, now=T0)
         led2.add_touch("now", "open", "1", T0, now=T0)

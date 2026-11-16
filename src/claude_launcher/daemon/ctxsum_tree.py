@@ -53,7 +53,10 @@ numbers, where there is neither.
 A to session B, A goes on it with the time it was left, a gist and the
 questions waiting there. It leaves when the person touches A again, when A
 ends, when everything that waited there is settled, when the stack is over
-its cap, or by hand.
+its cap, or by hand -- never by age: an entry with nothing open waiting that
+was left more than :data:`STACK_STALE_AFTER` ago is only listed last. Touches
+older than the ledger's first stack pass (``stack_since``) are history: they
+set the focus and put nothing on the stack.
 
 **Group summaries** (``bundle_summaries``) are what a group's children have
 in common, written by the daemon's ``llm:`` backend under the ``ctxsum``
@@ -131,6 +134,13 @@ SESSION_GROUP = "g:session:"
 ISSUE_GROUP = "g:issue:"
 
 
+#: How long a stack entry with nothing waiting stays among the cards the page
+#: shows first. An older one stays on the stack and in the ledger as it is and
+#: is listed behind 「더 보기」 (``stale`` in :meth:`Tree.stack_view`); nothing
+#: leaves the stack by age (claunch-5cijd.9 R2). Seconds.
+STACK_STALE_AFTER = 7200.0
+
+
 def policy(cfg: Dict[str, Any]) -> Dict[str, Any]:
     def num(key: str, default: float) -> float:
         try:
@@ -172,6 +182,16 @@ def session_info(session: Any) -> Dict[str, Any]:
         "created_at": getattr(session, "created_at", None),
         "viewers": viewers,
     }
+
+
+def briefing_line(name: str) -> str:
+    """The session's briefing one-line, read from the briefing's cache (no
+    call is made). ``""`` when none was composed or it cannot be read."""
+    try:
+        digest = briefing.digest(name)
+    except Exception:  # noqa: BLE001 - the briefing is read only, never required
+        return ""
+    return str((digest or {}).get("one_line") or "").strip()
 
 
 def _alive(infos: Optional[Dict[str, Dict[str, Any]]], name: str) -> bool:
@@ -748,6 +768,15 @@ class Tree:
         horizon = pol["prune_after"] or float("inf")
         cursor = int(led.state("stack_cursor") or 0)
         focus = led.state("focus")
+        # The ledger's first pass reads the whole history the ledger and the
+        # records hold, and the exchanges a reader files later go back hours.
+        # Touches older than that first pass are history: they move the focus
+        # to the latest of them and put nothing on the stack.
+        since = led.state("stack_since")
+        if since is None:
+            since = now
+            led.set_state("stack_since", since, now)
+        since = float(since)
         out: Dict[str, Any] = {"pushed": 0, "removed": {}}
 
         def removed(entry_id: int, why: str) -> None:
@@ -764,11 +793,17 @@ class Tree:
             if not touch["focus"]:
                 continue
             name, at = touch["session"], float(touch["at"])
+            if at < since:
+                if not isinstance(focus, dict) or at >= float(focus["at"]):
+                    focus = {"session": name, "at": at}
+                continue
             if not isinstance(focus, dict):
                 focus = {"session": name, "at": at}
             elif at < float(focus["at"]):
                 # A touch filed late (an exchange is read at its turn's end):
-                # the person was there before where they are now.
+                # the person was there before where they are now. Where they
+                # went next is not known here, so the entry's ``left_for`` is
+                # empty -- the one path that leaves it empty.
                 if name == focus["session"]:
                     continue
                 entry = led.stack_entry(name)
@@ -818,10 +853,14 @@ class Tree:
         self.advance_stack(infos, cfg, now)
         return {"touch": {"id": touch_id, "session": name, "kind": kind, "at": at,
                           "new": touch_id is not None},
-                **self.stack_view()}
+                **self.stack_view(now=now)}
 
-    def stack_view(self, history: int = 20) -> Dict[str, Any]:
+    def stack_view(self, history: int = 20, now: Optional[float] = None) -> Dict[str, Any]:
+        """The stack as the page lists it: the entries the place left last
+        first, the ``stale`` ones (nothing open waiting, stopped longer than
+        :data:`STACK_STALE_AFTER` ago) after the rest."""
         led = self.ledger
+        now = time.time() if now is None else float(now)
         summaries = led.session_summaries()
         entries = []
         for entry in led.stack():
@@ -830,12 +869,17 @@ class Tree:
             waiting = [{**w, "open": (w.get("kind"), w.get("key")) in now_open}
                        for w in entry["waiting"] or []]
             fields = (summaries.get(name) or {}).get("fields") or {}
+            stale = (not any(w["open"] for w in waiting)
+                     and now - float(entry["stopped_at"]) > STACK_STALE_AFTER)
             entries.append({**entry, "waiting": waiting, "node": "s:" + name,
+                            "stale": stale,
                             "goal": fields.get("goal") or "",
                             "state": fields.get("state") or "",
                             "open": fields.get("open") or [],
                             "progress": fields.get("progress") or []})
+        entries.sort(key=lambda e: e["stale"])     # stable: the order within each part stays
         return {"focus": led.state("focus"), "entries": entries,
+                "stale_after": STACK_STALE_AFTER,
                 "removed": led.stack_history(limit=history)}
 
     def stack_remove(self, name: str, now: float) -> Dict[str, Any]:
@@ -843,7 +887,7 @@ class Tree:
         if entry is None:
             raise TreeError(f"{name!r} is not on the stack", 404)
         self.ledger.remove_stack(entry["id"], "manual", now)
-        return self.stack_view()
+        return self.stack_view(now=now)
 
     # views ---------------------------------------------------------------- #
     def _graph(self, view: str, infos: Dict[str, Dict[str, Any]]
@@ -864,6 +908,7 @@ class Tree:
                 "via": (row or {}).get("rule") or "pending",
                 "placed": row,
                 "task": _task_line((info or {}).get("task") or ""),
+                "briefing": briefing_line(name) if info else "",
                 "active_at": _latest((info or {}).get("last_input_at"),
                                      (info or {}).get("last_visited_at")),
                 "created_at": _latest((info or {}).get("created_at")),
@@ -997,6 +1042,7 @@ class Tree:
                         for e in waiting[-5:]],
                     "summary_state": summary_state(name, summary),
                     "task": fact["task"],
+                    "briefing": fact["briefing"],
                     "touched_at": touch["at"] if touch else None,
                     "touch_kind": touch["kind"] if touch else "",
                     "active_at": fact["active_at"], "created_at": fact["created_at"],
