@@ -289,7 +289,7 @@ LLM과 Jev를 호출하지 않는다. 한 저장소를 읽지 못하면 그 종�
 | `title` | thread 제목, 게이트 label 등 |
 | `quote` | 한 줄 인용. `author = user`는 원문을 한 줄로 이어 300자까지, 그 밖은 첫 줄 120자까지. 넘으면 `…`로 끝난다. 첫 줄이 콜론으로 끝나는 20자 이하의 표지(`문제:`)면 다음 줄을 이어 붙인다 |
 | `needs_answer` | 1이면 답을 받는 사건(thread_ask, qa, plan, gate) |
-| `status` | `open`, `answered`, `stale`(답한 뒤 질문이 바뀐 QA), `closed`(봉인된 회차의 미응답 결정, 삭제된 출처, 답 없이 떠난 choice), `withdrawn`(철회된 thread_ask). 답을 받지 않는 사건은 빈 문자열 |
+| `status` | `open`, `answered`, `stale`(답한 뒤 질문이 바뀐 QA), `closed`(봉인된 회차의 미응답 결정, 삭제된 출처, 답 없이 떠난 choice, 끝났거나 슬롯을 떠난 런의 게이트), `withdrawn`(철회된 thread_ask). 답을 받지 않는 사건은 빈 문자열 |
 | `answer` | 답의 한 줄(선택과 글을 ` — `로 잇는다, 300자까지) |
 | `answered_by`, `answered_by_name`, `answered_at` | 답한 쪽의 분류(위 `author`와 같은 세 값), 다른 세션이면 그 이름, 답한 시각 |
 | `segment_id` | 붙은 구간. 아직 붙지 않았으면 NULL |
@@ -331,6 +331,16 @@ LLM과 Jev를 호출하지 않는다. 한 저장소를 읽지 못하면 그 종�
 - 세션에 턴이 없는 동안 온 답은 다음 패스(턴 종료, sweep, 수동 refresh)에서 반영된다.
 - 게이트는 `sdef.cwd`에 남아 있는 런 슬롯만 읽는다. 아카이브된 런과 `journal.jsonl`의 마지막 600줄보다
   앞선 choice는 읽지 않는다.
+- 답할 수 없게 된 게이트 행은 `closed`로 바뀌어 `unanswered`에서 빠진다. 규칙은 둘이다.
+  - 런의 `status`가 `done`·`aborted`·`failed`이면 그 런의 열린 ask·choice 행은 `closed`가 되고
+    `data.run_status`에 그 값이 남는다.
+  - 원장의 미응답 게이트 행 가운데 `data.run`이 이번 패스가 읽은 어느 슬롯의 `run_id`와도 다른 행(슬롯이
+    아카이브됨, 새 런이 슬롯을 차지함)은 `closed`, `data.gone = true`가 된다.
+  - 두 번째 규칙은 모든 슬롯을 읽은 패스에만 적용한다. 슬롯 하나라도 읽기에 실패한 패스에서는 행을 닫지 않는다.
+  - 자식 런의 게이트를 thread에서 읽은 행(`data.child`)은 이 규칙의 대상이 아니다. 그 행은 thread 재읽기가
+    갱신한다.
+  - `run_id`가 같은 실행 중인 런에서 600줄 밖으로 밀려난 열린 choice 행은 닫지 않는다. 그 행은 런이 끝나거나
+    슬롯을 떠날 때 닫힌다.
 - thread의 첫 읽기는 최신 500개 메시지다. 이 세션이 다른 세션의 thread에 손님으로 쓴 글은 읽지 않는다.
 - 기능을 켜기 전의 사건도 저장소에 남아 있으면 첫 패스에서 기록되고, 시각에 맞는 구간이 없으면 첫 구간에 붙는다.
 

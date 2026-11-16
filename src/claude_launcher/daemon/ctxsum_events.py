@@ -79,6 +79,7 @@ SELF_PICKS = ("", AGENT, "unanswered", "self", "window")
 THREAD_BACKFILL = 500
 #: Journal events read per run slot and pass.
 JOURNAL_TAIL = 600
+RUN_ENDED = ("done", "aborted", "failed")   # cflow2 run statuses nothing follows
 #: Events listed in one segment's summary prompt.
 PROMPT_EVENTS = 30
 
@@ -616,8 +617,22 @@ class Collector:
         out.extend(plan_events(plans.get(name)))
         return out
 
-    def _read_gates(self, name: str, sdef: Any) -> List[Dict[str, Any]]:
+    def _read_gates(self, name: str, sdef: Any,
+                    ledger: ctxsum_store.Ledger) -> List[Dict[str, Any]]:
+        """Gates of every run slot the session drives, plus the filed gates
+        that can no longer be answered, as ``closed``:
+
+        * an open gate of a run whose status is terminal (``RUN_ENDED``);
+        * an unanswered ledger row whose run is in none of the slots read
+          (the slot was archived, or a new run replaced it).
+
+        The second rule is applied only when every slot was read: a slot that
+        failed to load says nothing about the rows of its run. Rows read from
+        a child's run through a thread (``data.child``) are left to the
+        thread reader."""
         out: List[Dict[str, Any]] = []
+        runs: set = set()
+        complete = True
         for cwd, scope in self._slots(name, sdef):
             try:
                 st = run_store.RunStore(cwd, scope)
@@ -625,10 +640,27 @@ class Collector:
                 journal = st.journal_tail(JOURNAL_TAIL)
             except Exception as exc:   # a run file mid-write, an archived slot
                 log.debug("ctxsum events: run %s/%s unreadable: %s", cwd, scope, exc)
+                complete = False
                 continue
-            out.extend(gate_events(state, journal, session=name, scope=scope,
-                                   prompts=self._choice_prompts(cwd, scope, state),
-                                   all_choices=self.all_choices))
+            events = gate_events(state, journal, session=name, scope=scope,
+                                 prompts=self._choice_prompts(cwd, scope, state),
+                                 all_choices=self.all_choices)
+            status = state.get("status")
+            if status in RUN_ENDED:
+                for event in events:
+                    if (event.get("needs_answer")
+                            and event.get("status") in ctxsum_store.UNANSWERED):
+                        event["status"] = "closed"
+                        event["data"] = {**(event.get("data") or {}), "run_status": status}
+            runs.add(str(state.get("run_id") or ""))
+            out.extend(events)
+        if complete:
+            for row in ledger.unanswered_events(name, (KIND_GATE,)):
+                data = row.get("data") or {}
+                run = str(data.get("run") or "")
+                if data.get("child") or not run or run in runs:
+                    continue
+                out.append(_gone(row))
         return out
 
     def _choice_prompts(self, cwd: str, scope: str, state: Dict[str, Any]) -> Dict[str, str]:
@@ -666,7 +698,7 @@ class Collector:
             (KIND_THREAD, lambda: self._read_threads(name, ledger, now)),
             (KIND_QA, lambda: self._read_qa(name, ledger)),
             (KIND_PLAN, lambda: self._read_plans(name, ledger, now)),
-            (KIND_GATE, lambda: self._read_gates(name, sdef)),
+            (KIND_GATE, lambda: self._read_gates(name, sdef, ledger)),
         )
         found: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for source, read in readers:

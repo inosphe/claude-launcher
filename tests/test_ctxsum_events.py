@@ -476,7 +476,7 @@ def test_a_choice_routed_to_the_parent_is_the_choice_and_not_a_second_gate():
 
 def _write_run(cwd, scope, state, journal):
     st = run_store.RunStore(str(cwd), scope)
-    st.dir.mkdir(parents=True)
+    st.dir.mkdir(parents=True, exist_ok=True)
     st.state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     st.journal_path.write_text(
         "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in journal), encoding="utf-8")
@@ -499,6 +499,71 @@ def test_gates_are_read_from_every_run_slot_the_session_drives(home, tmp_path, l
     assert set(_by_key(ledger, "gate")) == {
         "ask2-551f81ff", "ask2-nested01", f"{RUN_ID}:end/end-decision@301"}
     assert collector.collect(S, sdef, ledger, now=20.0)["new"] == 0
+
+
+OPEN_ASK = {k: v for k, v in ASK.items() if k not in ("answer", "closed")}
+OPEN_ASK.update(id="ask2-aaa", status="open")
+OPEN_CHOICE = [{"ts": "2026-11-16T07:40:00+00:00", "event": "waiting", "node": "round/x",
+                "instance": "round/x@1", "kind": "choose", "chooser": "user"}]
+
+
+def _open_gates(home, tmp_path, ledger):
+    """A run with one open ask and one choice waiting on the user, filed."""
+    cwd = tmp_path / "work"
+    scope = _write_run(cwd, S, _state(run_id="runA", asks={"ask2-aaa": OPEN_ASK}), OPEN_CHOICE)
+    sdef = FakeDef(cwd=str(cwd))
+    collector = ctxsum_events.Collector()
+    assert collector.collect(S, sdef, ledger, now=10.0)["new"] == 2
+    assert {e["key"] for e in ledger.unanswered_events(S)} == {"ask2-aaa", "runA:round/x@1"}
+    return cwd, scope, sdef, collector
+
+
+def test_gates_of_a_run_that_left_its_slot_are_closed(home, tmp_path, ledger):
+    cwd, scope, sdef, collector = _open_gates(home, tmp_path, ledger)
+    _write_run(cwd, scope, _state(run_id="runB"), [])   # a new run took the slot
+    out = collector.collect(S, sdef, ledger, now=20.0)
+    assert out["errors"] == {} and out["updated"] == 2
+    assert ledger.unanswered_events(S) == []
+    rows = _by_key(ledger, "gate")
+    assert {r["status"] for r in rows.values()} == {"closed"}
+    assert all(r["data"]["gone"] and r["data"]["run"] == "runA" for r in rows.values())
+    assert collector.collect(S, sdef, ledger, now=30.0)["updated"] == 0
+
+
+def test_gates_of_an_archived_slot_are_closed(home, tmp_path, ledger):
+    cwd, scope, sdef, _ = _open_gates(home, tmp_path, ledger)
+    collector = ctxsum_events.Collector(slots=lambda name, sdef: [])   # the slot is gone
+    assert collector.collect(S, sdef, ledger, now=20.0)["updated"] == 2
+    assert ledger.unanswered_events(S) == []
+
+
+def test_open_gates_of_a_run_that_ended_are_closed(home, tmp_path, ledger):
+    cwd, scope, sdef, collector = _open_gates(home, tmp_path, ledger)
+    _write_run(cwd, scope, _state(run_id="runA", status="aborted",
+                                  asks={"ask2-aaa": OPEN_ASK}), OPEN_CHOICE)
+    assert collector.collect(S, sdef, ledger, now=20.0)["updated"] == 2
+    assert ledger.unanswered_events(S) == []
+    rows = _by_key(ledger, "gate")
+    assert {r["status"] for r in rows.values()} == {"closed"}
+    assert all(r["data"]["run_status"] == "aborted" for r in rows.values())
+
+
+def test_a_slot_that_fails_to_load_closes_nothing(home, tmp_path, ledger):
+    cwd, scope, sdef, collector = _open_gates(home, tmp_path, ledger)
+    run_store.RunStore(str(cwd), scope).state_path.write_text("{", encoding="utf-8")
+    out = collector.collect(S, sdef, ledger, now=20.0)
+    assert out["updated"] == 0
+    assert len(ledger.unanswered_events(S)) == 2
+
+
+def test_a_child_gate_read_from_a_thread_is_not_closed_by_the_run_reader(home, tmp_path, ledger):
+    ledger.upsert_event(S, {
+        "kind": "gate", "key": "ask2-child001", "ts": 5.0, "author": "session",
+        "title": "자식 런의 질문", "quote": "자식 런의 질문", "needs_answer": True,
+        "status": "open", "data": {"run": "child-run", "child": "s1-1", "thread": "th-1"}}, now=5.0)
+    collector = ctxsum_events.Collector(slots=lambda name, sdef: [])
+    collector.collect(S, FakeDef(cwd=str(tmp_path)), ledger, now=20.0)
+    assert [e["key"] for e in ledger.unanswered_events(S)] == ["ask2-child001"]
 
 
 def test_a_gate_posted_into_a_thread_is_filed_once_as_the_gate(home, tmp_path, threads, ledger):
