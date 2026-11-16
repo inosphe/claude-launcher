@@ -938,7 +938,7 @@ class Tree:
             roots, left_out = drop_quiet(roots, now, pol["prune_after"])
             counts["quiet_roots"] = left_out["nodes"]
             counts["quiet_sessions"] = left_out["sessions"]
-        if prune_branches:
+        if prune_branches and pol["prune_after"] > 0:      # 0: never fold
             counts["pruned"] = sum(prune(r, now, pol["prune_after"]) for r in roots)
         focus = self.ledger.state("focus")
         return {"view": view, "generated_at": now,

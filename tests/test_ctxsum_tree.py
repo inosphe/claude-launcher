@@ -633,6 +633,20 @@ def test_with_no_fold_window_any_touch_keeps_an_ended_session(ledger, no_key):
     assert ids(out["roots"]) == ["s:a"] and out["counts"]["quiet_sessions"] == 1
 
 
+def test_with_no_fold_window_nothing_is_folded(ledger, no_key):
+    fleet = Fleet(FakeSession("a"), FakeSession("b"), FakeSession("c", parent="a"))
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False))
+    ledger.add_touch("c", "open", "r1", T0 - 10, now=T0)
+    out = view(tree, cfg={"ctxsum_tree_prune_after": 0}, now=T0)
+    assert out["counts"]["pruned"] == 0
+    assert out["settings"]["prune"] is True and out["settings"]["prune_after"] == 0.0
+    family = find(out["roots"], "g:session:a")                     # 'a' was never touched
+    assert sorted(ids(family["children"])) == ["s:a", "s:c"]
+    assert all(n["pruned"] is False for n in (family, *family["children"], find(out["roots"], "s:b")))
+    assert view(tree, now=T0 + 90000)["counts"]["pruned"] > 0      # the default window folds
+
+
 # --------------------------------------------------------------------------- #
 # the session snapshot
 # --------------------------------------------------------------------------- #
