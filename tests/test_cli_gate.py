@@ -96,8 +96,38 @@ def test_a_repository_with_a_tools_dir_but_no_package_is_not_a_checkout(tmp_path
     assert cli_gate.checkout_script("landed_check", str(repo)) is None
 
 
+def test_this_tree_carries_the_script_a_gate_would_run():
+    """The half that does not ask git: this tree has the checkout's shape, so
+    ``claunch gate landed-check`` has a script of this tree to run. True in a
+    worktree and in an exported copy of one alike (claunch-wzqwe)."""
+    assert cli_gate.script_in_tree("landed_check", ROOT) == ROOT / "tools" / "landed_check.py"
+    assert cli_gate.script_in_tree("no_such_gate", ROOT) is None
+
+
 def test_this_checkout_resolves_to_its_own_tools_script():
-    assert cli_gate.checkout_script("landed_check", str(ROOT)) == ROOT / "tools" / "landed_check.py"
+    """The git half, stated for whatever this tree is.
+
+    It used to assert the checkout answer outright, which is true only when
+    the suite runs from a git checkout: from a ``git archive`` export it
+    failed on unchanged code. The expectation is now read off git first, so
+    each kind of tree is held to its own answer rather than skipped.
+    """
+    own = ROOT / "tools" / "landed_check.py"
+    proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"], cwd=str(ROOT), capture_output=True,
+        text=True, encoding="utf-8", errors="replace",
+    )
+    got = cli_gate.checkout_script("landed_check", str(ROOT))
+    if proc.returncode != 0 or not proc.stdout.strip():
+        # Not a git checkout (an exported tree): git cannot name a toplevel,
+        # and the dispatcher falls back to the installed package.
+        assert got is None
+    elif Path(proc.stdout.strip()).resolve() == ROOT:
+        assert got == own
+    else:
+        # An exported tree nested inside some other repository: the toplevel
+        # is that repository's, so this tree's script must not be the answer.
+        assert got != own
 
 
 # Probes that still name a tools/ script, each measuring claude-launcher's own
