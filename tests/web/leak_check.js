@@ -681,6 +681,8 @@ sandbox.SessionHeader = {
 };
 const ctx = vm.createContext(sandbox);
 try {
+  vm.runInContext(fs.readFileSync(path.join(STATIC, "term-fit.js"), "utf8"), ctx,
+    { filename: "term-fit.js" });
   vm.runInContext(src, ctx, { filename: "app.js" });
 } catch (e) {
   console.log(`FAIL boot — app.js did not evaluate: ${e && e.stack}`);

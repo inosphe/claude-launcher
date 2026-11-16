@@ -22,6 +22,12 @@
    against a stub world. */
 const fs = require("fs");
 const path = require("path");
+
+/* term-fit.js (TermFit) is the page script the session terminal's size rules
+   and grid recipe live in; app.js reads it as a page global, so it is put on
+   this realm's global before any app.js code runs. */
+new Function(require("fs").readFileSync(require("path").join(__dirname,
+  "../../src/claude_launcher/web/static/term-fit.js"), "utf8"))();
 const src = fs.readFileSync(
   path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static", "app.js"),
   "utf8"
@@ -68,11 +74,12 @@ function build(o) {
     proposeDimensions: () => ({ cols: 120, rows: 40 }),
   };
   const ws = { readyState: 1, send: (s) => sent.push(JSON.parse(s)) };
-  const code = ["setRenderFont", "fitView", "localFit", "requestSize",
+  const code = ["screenFit", "setRenderFont", "fitView", "localFit", "requestSize",
     "renderSizeChip", "stealSize", "resyncTerminal"].map(slice).join("\n");
   const api = new Function(
     "$", "WebSocket", "term", "fitAddon", "ws", "canFit", "terminalOnScreen",
     `let sizeOwner = ${o.owner}, sizeHeld = ${o.held};\n` +
+    "let screenSizer = null, applyingRemoteResize = false, floatFitQuiet = false;\n" +
     "let sessionEnded = false;\n" +
     "let linkState = \"live\";\nfunction reconnectNow() {}\n" +
     "const fontSize = 14;\nconst VIEW_FONT_MIN = 4;\n" +
@@ -148,9 +155,17 @@ function build(o) {
   const body = slice("freshAttach");
   check("freshAttach wires xterm's resize event to the owner gate",
     /term\.onResize\(sendOwnSize\);/.test(body));
-  const hook = slice("sendOwnSize");
+  // The gate is term-fit.js's sendOwnSize; app.js hands it the session
+  // screen's own state (applyingRemoteResize, sizeOwner, ws).
+  const fitSrc = require("fs").readFileSync(require("path").join(__dirname,
+    "../../src/claude_launcher/web/static/term-fit.js"), "utf8");
+  const at = fitSrc.indexOf("function sendOwnSize(");
+  const hook = fitSrc.slice(at, fitSrc.indexOf("\n    }\n", at));
   check("xterm's own resize reaches the daemon only from the owner",
-    /if \(applyingRemoteResize\) return;[\s\S]*?if \(!sizeOwner\) return;[\s\S]*?ws\.send/.test(hook));
+    /if \(applying\(\)\) return;[\s\S]*?if \(!owner\.get\(\)\) return;[\s\S]*?link\.send/.test(hook)
+    && /applying: \(\) => applyingRemoteResize,/.test(src)
+    && /owner: \{ get: \(\) => sizeOwner,/.test(src)
+    && /link: \(\) => ws,/.test(src));
 }
 
 /* --- the button is in the session header ------------------------------- */
@@ -188,10 +203,10 @@ function build(o) {
     const fitAddon = {
       proposeDimensions: () => { calls.push(term.options.fontSize); return grid(term.options.fontSize); },
     };
-    const api = new Function(
-      "term", "fitAddon", "fontSize", "VIEW_FONT_MIN", "terminalOnScreen",
-      `let setRenderFont = ${slice("setRenderFont")};\n${slice("fitView")}\nreturn fitView;`
-    )(term, fitAddon, font, 4, () => true);
+    // The rule is term-fit.js's (app.js's fitView hands over to it).
+    const api = TermFit.sizer({
+      term: () => term, fitAddon: () => fitAddon, fontSize: () => font, onScreen: () => true,
+    }).fitView;
     api();
     return { size: term.options.fontSize, calls, grid };
   }

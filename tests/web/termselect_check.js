@@ -19,9 +19,20 @@ function terminalOptions(name) {
   return source.slice(start, end);
 }
 
-for (const name of ['term', 'cliTerm']) {
+for (const name of ['cliTerm']) {
   assert.match(terminalOptions(name), /macOptionClickForcesSelection:\s*true/,
     `${name} lets Option+drag select on a Mac`);
+}
+// The session terminal (and a canvas tile's) is built by term-fit.js's
+// TermFit.build, which freshAttach calls: its options are there.
+{
+  const fit = fs.readFileSync(path.join(root, 'term-fit.js'), 'utf8');
+  const start = fit.indexOf('const term = new Terminal({');
+  assert.ok(start >= 0, 'TermFit.build builds with new Terminal');
+  assert.match(fit.slice(start, fit.indexOf('});', start)), /macOptionClickForcesSelection:\s*true/,
+    'term lets Option+drag select on a Mac');
+  assert.match(source, /TermFit\.build\(\{\s*\n\s*host: \$\("terminal"\)/,
+    'the session terminal is built by TermFit.build');
 }
 
 // The vendored rule: on a Mac, Alt(Option) forces selection only with the

@@ -27271,110 +27271,67 @@ function setFontSize(px) {
   syncZoomControls();
 }
 
-/* The floor for fitView's shrinking, well below FONT_MIN: FONT_MIN is where
-   reading stops being comfortable, this is where a 384-column attach grid
-   still fits a browser panel whole. Unreadably small beats a scrollbar —
-   the grid this size is another viewer's, and this box only surveys it. */
-const VIEW_FONT_MIN = 4;
+/* The size rules of the session screen's terminal live in term-fit.js
+   (`TermFit.sizer`), which a canvas tile uses too (contract
+   `claunch-canvas-view-mode-e6w1s` 4절 3단계, th-0cdcb8). This screen hands
+   it accessors over its own globals — `term`, `fitAddon`, `ws`, `sizeOwner`,
+   `sizeHeld`, `applyingRemoteResize`, `floatFitQuiet` — so every rule reads
+   and writes exactly what it did when the bodies lived here. The names below
+   stay, because the page calls them from a few dozen places.
+
+   Built on first use rather than at load: a function declared above this
+   line may run before the line itself does, and a harness that slices one of
+   these needs only the module and the accessors it names. */
+let screenSizer = null;
+function screenFit() {
+  if (!screenSizer) {
+    screenSizer = TermFit.sizer({
+      term: () => term,
+      fitAddon: () => fitAddon,
+      link: () => ws,
+      fontSize: () => fontSize,
+      owner: { get: () => sizeOwner, set: (v) => { sizeOwner = !!v; } },
+      held: { get: () => sizeHeld, set: (v) => { sizeHeld = !!v; } },
+      applying: () => applyingRemoteResize,
+      quiet: () => floatFitQuiet,
+      canFit: () => canFit(),
+      onScreen: () => terminalOnScreen(),
+      sizeChip: () => renderSizeChip(),
+    });
+  }
+  return screenSizer;
+}
 
 /* What xterm renders with, as distinct from `fontSize`, the size the reader
-   chose: fitView may take the rendering below the choice to fit a foreign
-   grid, and localFit restores the choice before measuring the box. */
+   chose (TermFit's setRenderFont). */
 function setRenderFont(px) {
-  if (term && term.options.fontSize !== px) term.options.fontSize = px;
+  screenFit().setRenderFont(px);
 }
 
-/* Make the grid as it IS fit the box as it is — by shrinking glyphs, never
-   by resizing the session. This is the viewer's move when the grid belongs
-   to someone else (another viewer claimed the size); the promise it keeps is
-   that the terminal never draws outside its box, so the web page never
-   grows a scrollbar. When the grid already fits at the reader's chosen font
-   size, this is a no-op at that size. */
+/* Make the grid as it IS fit the box — by shrinking glyphs, never by
+   resizing the session: the move of a viewer whose grid is someone else's. */
 function fitView() {
-  if (!term || !fitAddon || !terminalOnScreen()) return;
-  let size = fontSize;
-  setRenderFont(size);
-  let p = fitAddon.proposeDimensions();
-  if (!p || (p.cols >= term.cols && p.rows >= term.rows)) return;
-  /* One step per pixel of font is a font change and a measurement each, and
-     a measurement is a style recalculation and a layout of the whole page. A
-     foreign grid (another viewer claimed the size) can be a dozen pixels
-     away, so the loop below ran that many times inside one websocket frame —
-     seven rounds of five recalcs, 657 ms of the renderer's main thread in the
-     2026-11-14 trace (claunch-xi94z). The grid a font size renders is
-     inversely proportional to it (the cell pitch is), so one measurement
-     says where the fit lands: `size * cols / term.cols` and
-     `size * rows / term.rows` are the two ceilings and the lower one is the
-     answer. The loop then settles the cell rounding, and a pixel the
-     estimate left behind is given back — never above the reader's size. */
-  const want = Math.min(size * p.cols / term.cols, size * p.rows / term.rows);
-  const target = Math.max(VIEW_FONT_MIN, Math.min(size - 1, Math.floor(want)));
-  if (target < size) {
-    size = target;
-    setRenderFont(size);
-    p = fitAddon.proposeDimensions();
-  }
-  while (p && size > VIEW_FONT_MIN && (p.cols < term.cols || p.rows < term.rows)) {
-    size -= 1;
-    setRenderFont(size);
-    p = fitAddon.proposeDimensions();
-  }
-  while (p && size < fontSize && size < Math.ceil(want)) {
-    setRenderFont(size + 1);
-    const up = fitAddon.proposeDimensions();
-    if (!up || up.cols < term.cols || up.rows < term.rows) { setRenderFont(size); break; }
-    size += 1;
-    p = up;
-  }
+  screenFit().fitView();
 }
 
-/* The opposite move: size the SESSION to this box, at the reader's chosen
-   font size. Every fit() must pass through here — a fit measured while
-   fitView has the glyphs shrunk would claim a grid far wider than the
-   reader can read.
-
-   A viewer that does not hold the size leaves its grid alone (it mirrors
-   the owner's). While nobody holds it, this box's dimensions are the claim;
-   while another viewer does, nothing is asked at all — a focus or a refit
-   is not a steal, and treating it as one handed the size back and forth
-   between two windows on every click. Taking it is the header's button. */
+/* Size the SESSION to this box at the reader's font size, or — without the
+   size — mirror the owner's grid (fitView) and claim it only while nobody
+   holds it. Every fit passes through here. */
 function localFit() {
-  if (!canFit()) return;
-  if (!sizeOwner) {
-    if (!sizeHeld) requestSize();
-    fitView();
-    return;
-  }
-  setRenderFont(fontSize);
-  fitAddon.fit();
+  screenFit().localFit();
 }
 
-/* Ask the daemon for the session's size, at this box's dimensions, without
-   touching the local grid: if it is granted, the `size_owner` and `resize`
-   frames that follow make this viewer the owner and fit it. */
+/* Ask the daemon for the session's size at this box's dimensions, without
+   touching the local grid. */
 function requestSize() {
-  if (!ws || ws.readyState !== WebSocket.OPEN || !fitAddon) return;
-  setRenderFont(fontSize);
-  const p = fitAddon.proposeDimensions();
-  if (!p || !(p.cols > 0) || !(p.rows > 0)) return;
-  ws.send(JSON.stringify({ type: "resize", cols: p.cols, rows: p.rows }));
+  screenFit().requestSize();
 }
 
-/* What this viewer tells the PTY when its own grid changed size. Wired once
-   per terminal (freshAttach) and called by the floating drag's settle, so the
-   rules live in one place: a resize we applied from a server broadcast is not
-   echoed back, or two viewers (or a stale echo over a high-latency relay)
-   ping-pong forever; a drag's live refit keeps the PTY out of it, because one
-   resize per pointermove reflows the session's TUI dozens of times per drag
-   (claunch-arhf5.1); and only the size owner sizes the session (see
-   localFit). */
+/* What this viewer tells the PTY when its own grid changed size: not an echo
+   of a server resize, not a drag's live refit (floatFitQuiet), and only from
+   the size owner. Wired by freshAttach as the terminal's onResize. */
 function sendOwnSize({ cols, rows }) {
-  if (applyingRemoteResize) return;
-  if (floatFitQuiet) return;
-  if (!sizeOwner) return;
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "resize", cols, rows }));
-  }
+  screenFit().sendOwnSize({ cols, rows });
 }
 
 /* The header's `take size` button: up only while another viewer holds the
@@ -27390,14 +27347,7 @@ function renderSizeChip() {
 /* Take the size from whoever holds it: the session is resized to this
    window, and the other viewers mirror it from now on. */
 function stealSize() {
-  if (!term || !ws || ws.readyState !== WebSocket.OPEN) return;
-  ws.send(JSON.stringify({ type: "steal" }));
-  sizeOwner = true;
-  sizeHeld = true;
-  renderSizeChip();
-  localFit();
-  ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
-  ws.send(JSON.stringify({ type: "repaint" }));
+  screenFit().stealSize();
 }
 
 function syncZoomControls() {
@@ -28599,33 +28549,18 @@ function freshAttach(name) {
   // the header's `details` its close button, so it has to light now.
   markDetailRow();
 
-  term = new Terminal({
-    fontFamily: "Cascadia Mono, Consolas, Menlo, monospace",
-    fontSize: fontSize,
-    theme: { background: terminalPageBackground() },
-    // A real scrollback, like the CLI tab's. It used to be 0, on the reading
-    // that the daemon's history served the wheel instead — but that history
-    // is one or two lines deep for a session running claude (it repaints the
-    // grid rather than scrolling it), so the trade bought nothing and cost
-    // the browser's own scrolling: the scrollbar, the momentum, the touch
-    // drag, PgUp/Home, find-in-page, selection across more than one screen.
-    // On the alternate screen xterm keeps this empty by construction, which
-    // is right — there the program owns the wheel (see handleWheel). This is
-    // for the main buffer: a plain shell, a build log, a session after its
-    // TUI has exited.
-    scrollback: 5000,
-    // A program with mouse tracking on (claude does) takes every drag as a
-    // mouse report, so the browser never gets to select. xterm lets a
-    // modifier force its own selection instead: Shift everywhere but a Mac,
-    // where it is Option — and only with this flag, which defaults to off
-    // (claunch-ekrwr). The selection is xterm's; copying it is left to the
-    // browser's context menu.
-    macOptionClickForcesSelection: true,
-  });
-  fitAddon = new FitAddon.FitAddon();
-  term.loadAddon(fitAddon);
-  term.open($("terminal"));
-  if (typeof attachGpuRenderer === "function") attachGpuRenderer(term);
+  /* The grid is TermFit's recipe (term-fit.js), which a canvas tile builds
+     its own grid with too: the options this screen settled on — a real
+     scrollback of 5000 for the browser's own scrolling on the main buffer,
+     and macOptionClickForcesSelection so Option+drag selects on a Mac while
+     the program tracks the mouse (claunch-ekrwr) — the fit addon, and the
+     GPU renderer. The hooks below are this screen's own. */
+  ({ term, fitAddon } = TermFit.build({
+    host: $("terminal"),
+    fontSize,
+    background: terminalPageBackground(),
+    gpu: typeof attachGpuRenderer === "function" ? attachGpuRenderer : null,
+  }));
   localFit();
 
   // Wired once, for the life of this terminal object: the link swaps sockets
@@ -32479,18 +32414,7 @@ if (typeof ResizeObserver === "function" && $("term-header")) {
    and out of the window, and the column's own split. The refit is debounced
    like every other one, and the guard keeps an observer pass that reports the
    same box from costing a second one. */
-let termBoxW = -1;
-let termBoxH = -1;
-if (typeof ResizeObserver === "function" && $("terminal")) {
-  new ResizeObserver(() => {
-    const box = $("terminal");
-    if (!box) return;
-    if (box.clientWidth === termBoxW && box.clientHeight === termBoxH) return;
-    termBoxW = box.clientWidth;
-    termBoxH = box.clientHeight;
-    refitSoon(60);
-  }).observe($("terminal"));
-}
+if ($("terminal")) TermFit.watch($("terminal"), () => refitSoon(60));
 
 /* One write per gesture, at release: localStorage is not a place to stream
    pointer events into. A pane window keeps its box under its kind; the
