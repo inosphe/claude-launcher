@@ -137,6 +137,16 @@ def _cmd_hold(args) -> int:
 
 @_run
 def _cmd_outside(args) -> int:
+    if args.check:
+        if args.paths or args.reason:
+            raise milestone.MilestoneError("outside --check takes no --paths/--reason")
+        out = milestone.allowlist_check(_board(args), args.spec, args.scope)
+        _emit(args, {"ok": out["result"] == "clear", **out},
+              f"{args.scope}: {out['result']}"
+              + (f" ({out['why']})" if out.get("why") else ""))
+        return 0 if out["result"] == "clear" else 1
+    if not args.paths or not args.reason:
+        raise milestone.MilestoneError("outside: --paths and --reason are required (or --check)")
     paths = [p for part in args.paths for p in part.replace(",", " ").split()]
     out = milestone.outside(_board(args), args.spec, args.scope, paths, args.reason,
                             excluded=args.excluded, by=args.by)
@@ -338,12 +348,16 @@ def register(sub) -> None:
     s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""))
     s = verb("outside", _cmd_outside,
              "check and record a worker's edit of files outside its packet "
-             "allowlist: recorded unless excluded or in another in-progress "
-             "scope's allowlist (exit 1, nothing written)")
+             "allowlist: recorded unless excluded, in another in-progress "
+             "scope's allowlist or that allowlist is not yet recorded (exit 1, "
+             "nothing written); --check asks the reverse after design")
     s.add_argument("scope")
-    s.add_argument("--paths", nargs="+", required=True,
+    s.add_argument("--paths", nargs="+",
                    help="the files outside the allowlist (space or comma separated)")
-    s.add_argument("--reason", required=True, help="why the scope needs them")
+    s.add_argument("--reason", help="why the scope needs them")
+    s.add_argument("--check", action="store_true",
+                   help="after DESIGN: does this scope's allowlist cover a path another "
+                        "live scope recorded outside its own? (clear exit 0, else 1)")
     s.add_argument("--excluded", action="append", default=[],
                    help="an excluded glob (the planner workspace's excluded_globs) "
                         "in addition to the epic planner's; repeatable")

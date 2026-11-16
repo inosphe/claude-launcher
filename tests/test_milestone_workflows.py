@@ -171,15 +171,19 @@ def test_outside_allowlist_partial_and_the_hold_card_are_in_the_prose():
     nodes = chart("milestone-scope-v2").nodes
     build = " ".join(str(nodes["build"].props["prompt"]).split())
     assert "claunch milestone outside ${params.issue}" in build
-    for word in ("recorded", "excluded", "overlap", "unknown", "unverified", "MSVC"):
+    for word in ("recorded", "excluded", "overlap", "pending", "unknown", "unverified", "MSVC"):
         assert word in build
     design = " ".join(str(nodes["design"].props["prompt"]).split())
     assert "허용 파일" in design
+    # The reverse check (review of 52bad21e3): a later packet against files
+    # another scope already recorded outside its allowlist.
+    assert "claunch milestone outside ${params.issue} --spec ${params.spec} --check" in design
     for name in ("milestone-scope-v2", "milestone-worker-v2"):
         assert "unverified: str" in " ".join(text(name).split())
     assert 'unverified: "$result.build.value.unverified"' in text("milestone-scope-v2")
     dispatch = " ".join(str(chart("milestone-scheduler-v2").nodes["dispatch"]
                             .props["prompt"]).split())
     for want in ("--unverified", "권장안", "(권장)", "누가 무엇을 하는가",
-                 "claunch beads create", "-t blocks", "허용 파일 밖 보고"):
+                 "claunch beads create", "-t blocks", "허용 파일 밖 보고", "pending",
+                 "outside --check"):
         assert want in dispatch, want

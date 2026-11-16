@@ -1025,9 +1025,9 @@ def test_closed_deferred_and_unassigned_scopes_hold_no_files():
 
 
 def test_an_excluded_glob_refuses_from_the_epic_or_the_flag():
-    b = _outside_board(excluded_globs="Source/Game/Generated/**, *.uasset")
+    b = _outside_board(excluded_globs="Source/Game/Generated/**, **/*.uasset")
     out = milestone.outside(b, NAME, "s1", ["Content/Hero.uasset"], "r")
-    assert out["result"] == "excluded" and out["excluded"][0]["glob"] == "*.uasset"
+    assert out["result"] == "excluded" and out["excluded"][0]["glob"] == "**/*.uasset"
     out = milestone.outside(b, NAME, "s1", ["Source/Game/AllComponents.h"], "r",
                             excluded=["Source/Game/All*.h"])
     assert out["result"] == "excluded"
@@ -1064,6 +1064,71 @@ def test_the_outside_verb_exits_one_on_a_refusal(monkeypatch, capsys):
                 "a.cpp,b.cpp", "--reason", "r", "--by", "w1") == 0
     assert capsys.readouterr().out.strip() == "s1: recorded"
     assert b.rows["s1"]["comments"][-1] == "OUTSIDE ALLOWLIST: a.cpp, b.cpp — r (by w1)"
+
+
+def test_a_scope_with_no_design_yet_makes_the_answer_pending_not_recorded():
+    # Review of 52bad21e3: s2 assigned, packet not yet in -- its allowlist is
+    # unknown, and reading it as [] recorded MasterCharacter.cpp for s1 that
+    # s2's later packet then also held.
+    b = milestone_board(planner={**PLANNER, "excluded_globs": "none"})
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)
+    before = len(b.writes())
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/MasterCharacter.cpp"], "dodge")
+    assert out["result"] == "pending"
+    assert out["pending"] == [{"scope": "s2", "assignee": "w2"}]
+    assert len(b.writes()) == before
+    b.comment("s2", DESIGN_S2.replace("MasterCharacter.cpp", "Other.cpp"))
+    assert milestone.outside(b, NAME, "s1", ["Source/Game/MasterCharacter.cpp"],
+                             "dodge")["result"] == "recorded"
+
+
+def test_the_design_check_finds_a_file_another_scope_already_took_outside():
+    # The reverse direction: s1 recorded a file, then s3's packet lists it.
+    b = _outside_board(excluded_globs="none")
+    assert milestone.outside(b, NAME, "s1", ["Source/Game/Hud.cpp"], "r",
+                             by="w1")["result"] == "recorded"
+    milestone.assign(b, NAME, "s3", "w3", concurrency=3)
+    assert milestone.allowlist_check(b, NAME, "s3")["result"] == "undesigned"
+    b.comment("s3", "DESIGN run.3 @ abc1234\n  허용 파일: Source/Game/*.cpp")
+    before = len(b.writes())
+    out = milestone.allowlist_check(b, NAME, "s3")
+    assert out["result"] == "overlap"
+    assert [(o["path"], o["scope"], o["assignee"], o["entry"]) for o in out["overlaps"]] == [
+        ("Source/Game/Hud.cpp", "s1", "w1", "Source/Game/*.cpp")]
+    assert len(b.writes()) == before
+    # s2's own packet allowlist is not an OUTSIDE record: no overlap from it.
+    assert milestone.allowlist_check(b, NAME, "s2")["result"] == "clear"
+
+
+@pytest.mark.parametrize("glob, path, hit", [
+    ("**/Generated/**", "Generated/a.h", True),          # root-level: fnmatch misses it
+    ("**/Generated/**", "Source/Game/Generated/a.h", True),
+    ("Source/*.h", "Source/a.h", True),
+    ("Source/*.h", "Source/Game/a.h", False),            # '*' stops at '/'
+    ("Source/**", "Source/Game/a.h", True),
+    ("*.uasset", "Content/Hero.uasset", False),
+    ("**/*.uasset", "Content/Hero.uasset", True),
+    ("Source/Game/A+B.h", "Source/Game/A+B.h", True),    # regex metacharacters literal
+])
+def test_globs_follow_gds6_glob_to_re(glob, path, hit):
+    assert bool(milestone.glob_re(glob).match(path)) is hit
+
+
+def test_an_excluded_root_level_generated_file_is_refused():
+    b = _outside_board(excluded_globs="**/Generated/**")
+    out = milestone.outside(b, NAME, "s1", ["Generated/a.h"], "r")
+    assert out["result"] == "excluded"
+
+
+def test_the_outside_check_verb(monkeypatch, capsys):
+    b = _outside_board(excluded_globs="none")
+    assert _cli(monkeypatch, b, "outside", "s2", "--spec", NAME, "--check") == 0
+    assert capsys.readouterr().out.strip() == "s2: clear"
+    assert _cli(monkeypatch, b, "outside", "s1", "--spec", NAME, "--check", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["result"] == "undesigned"
+    assert _cli(monkeypatch, b, "outside", "s1", "--spec", NAME, "--reason", "r") == 1
+    assert "--paths" in capsys.readouterr().err
 
 
 def test_an_unverified_result_merges_and_names_what_the_build_must_confirm(repo):

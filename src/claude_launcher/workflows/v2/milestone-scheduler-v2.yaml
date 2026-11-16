@@ -167,10 +167,15 @@ nodes:
            몫이다). 후속 범위는 다음 배정 때 ready 에 든다. 다른 선택지 예: 「같은
            워커가 이어서 끝낸다(워커: 남은 일 구현 후 다시 보고)」.
          · 허용 파일 밖 보고(워커의 `claunch milestone outside` 가 excluded·overlap·
-           unknown 을 냈다 — recorded 는 워커가 기록하고 계속하므로 보고가 오지 않는다):
-           excluded 는 워커가 고치지 않는 파일이고, overlap 은 다른 진행 중 범위
-           (그 워커)의 허용 파일이며, unknown 은 에픽 planner 에 excluded_globs 가 없다.
-           hold 를 걸고 사용자에게 묻는다(아래 hold 카드). 선택지 예: overlap 이면
+           pending·unknown 을 냈거나, design 뒤 `outside --check` 가 overlap 을 냈다 —
+           recorded·clear 는 워커가 계속하므로 보고가 오지 않는다): excluded 는 워커가
+           고치지 않는 파일이고, overlap 은 다른 진행 중 범위(그 워커)의 허용 파일이거나
+           그 범위가 이미 허용 파일 밖으로 기록한 파일이며, pending 은 배정됐지만 아직
+           설계(DESIGN 코멘트)가 없는 범위가 있어 그 허용 파일을 모르는 것이고, unknown
+           은 에픽 planner 에 excluded_globs 가 없다.
+           hold 를 걸고 사용자에게 묻는다(아래 hold 카드). pending 의 선택지 예:
+           「그 범위의 설계가 끝난 뒤 워커가 같은 명령을 다시 부른다(스케줄러가 설계 완료를
+           워커에게 전달)」. 선택지 예: overlap 이면
            「앞 범위가 병합된 뒤 이 범위가 잇는다(스케줄러가 대기·재배정)」,
            「겹친 범위의 워커가 그 수정을 맡는다(스케줄러가 그 워커에게 전달)」;
            unknown 이면 「사람이 `claunch milestone planner --set excluded_globs=…`
