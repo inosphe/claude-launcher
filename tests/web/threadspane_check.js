@@ -1610,6 +1610,133 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     P.unmount();
   }
 
+  /* a gate card folds (claunch-jljmw): a settled gate (answered, withdrawn,
+     or a run that moved past it) arrives folded, a waiting one opens whole,
+     and the reader's press is kept in localStorage under the entry's own id
+     so the next mount -- and #/threads, which writes the same key -- draws it
+     the same way. The question body is what folds; the chip, the receipt and
+     the presses stay up. */
+  {
+    const foldStore = new Map();
+    const foldLocal = {
+      getItem: (k) => (foldStore.has(k) ? foldStore.get(k) : null),
+      setItem: (k, v) => foldStore.set(k, String(v)),
+      removeItem: (k) => foldStore.delete(k),
+    };
+    // the module reads localStorage from its own context; a second context
+    // with its own store is the only way to see a kept choice come back.
+    const fctx = vm.createContext({
+      addEventListener: () => {},
+      claunchOpenThread: () => Promise.resolve(),
+      document, localStorage: foldLocal, console, JSON, Date, Map, Set, Error, Promise, mdInto,
+      setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0,
+    });
+    vm.runInContext(src, fctx);
+    const F = vm.runInContext("ThreadsPane", fctx);
+
+    const gateOf = (settled) => ({
+      kind: "ask", scope: "s1@d", label: "a", prompt: "approve?",
+      options: [{name: "approve", description: ""}, {name: "decline", description: ""}],
+      unavailable: [], state: settled ? "answered" : "open", result: null,
+    });
+    const ft = {id: "th-f", session: "s1", title: "Fold", status: "open", last_seq: 1,
+                last: {author: "agent", body: "이대로 진행할까요?"}};
+    let fmode = "answered";
+    const fm = () => {
+      const settled = fmode !== "open";
+      return [{seq: 1, id: "m-aaaa1111", author: "agent", kind: "ask",
+               body: "이대로 진행할까요? 자세한 브리프가 여기 이어집니다.",
+               at: "2026-11-16T00:00:00+00:00",
+               data: {type: "approve", choices: [],
+                      answer: settled ? {decision: "approve", text: null,
+                                         at: "2026-11-16T00:00:02+00:00"} : null,
+                      gate: gateOf(settled)}}];
+    };
+    let fmounts = 0;
+    const fapi = async (p) => {
+      // `updated_at` moves with each mount: the pane keeps a conversation it
+      // already read, and an unchanged stamp would hand back the previous
+      // mount's messages instead of the ones this case set up.
+      ft.updated_at = `mount ${++fmounts}`;
+      const doc = p.startsWith("/api/threads?session=")
+        ? {session: "s1", threads: [{...ft}], open: 1, agent_seq: 0}
+        : {thread: {...ft}, messages: fm()};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+
+    const fh = document.createElement("div");
+    F.mount(fh, "s1", {api: fapi, storageKey: "fk1"});
+    await settle();
+    const done = fh.querySelector(".th-ask");
+    assert.ok(done.classList.contains("folded"),
+              "an answered gate arrives folded");
+    assert.ok(done.querySelector(".th-ask-foldtoggle"),
+              "a gate card carries its fold toggle");
+    assert.ok(done.querySelector(".th-ask-gate") && done.querySelector(".th-ask-said"),
+              "the chip and the answer receipt stay up while folded");
+    const ftoggle = done.querySelector(".th-ask-foldtoggle");
+    assert.equal(ftoggle.textContent, "▸ 자세히", "the label names the next press");
+    assert.equal(ftoggle.attrs["aria-expanded"], "false");
+    ftoggle.fire("click");
+    assert.ok(!done.classList.contains("folded"), "the press opens the card");
+    assert.equal(ftoggle.textContent, "▾ 접기");
+    assert.equal(foldStore.get("claunch_gatefold"), '{"m-aaaa1111":"open"}',
+                 "the reader's press is kept under the entry's id");
+    F.unmount();
+
+    // the kept press outlives the mount: the same store, drawn again
+    F.mount(fh, "s1", {api: fapi, storageKey: "fk2"});
+    await settle();
+    assert.ok(!fh.querySelector(".th-ask").classList.contains("folded"),
+              "a card the reader opened comes back open");
+    F.unmount();
+
+    // a gate the run still waits on opens whole, and folding it is kept too.
+    // The reader's earlier press is dropped first: a kept "open" would answer
+    // for this card and the assertion below would never reach the default.
+    fmode = "open";
+    fm()[0].data.answer = null;
+    foldStore.delete("claunch_gatefold");
+    F.mount(fh, "s1", {api: fapi, storageKey: "fk3"});
+    await settle();
+    const waiting = fh.querySelector(".th-ask");
+    assert.ok(!waiting.classList.contains("folded"),
+              "a waiting gate is not folded away from the reader");
+    assert.ok(waiting.querySelectorAll(".th-ask-btn").length === 2,
+              "its presses are there to read");
+    waiting.querySelector(".th-ask-foldtoggle").fire("click");
+    assert.ok(waiting.classList.contains("folded"), "the reader may fold it");
+    assert.equal(JSON.parse(foldStore.get("claunch_gatefold"))["m-aaaa1111"], "folded",
+                 "that press is kept under the same id");
+    assert.ok(waiting.querySelectorAll(".th-ask-btn").length === 2,
+              "a folded waiting card keeps its presses");
+    F.unmount();
+
+    // a plain ask (no gate) has no fold: nothing to fold it to
+    const plainT = {id: "th-p", session: "s1", title: "Plain", status: "open", last_seq: 1,
+                    last: {author: "agent", body: "질문"}};
+    const papi = async (p) => {
+      const doc = p.startsWith("/api/threads?session=")
+        ? {session: "s1", threads: [{...plainT}], open: 1, agent_seq: 0}
+        : {thread: {...plainT}, messages: [{seq: 1, id: "m-bbbb2222", author: "agent",
+                                            kind: "ask", body: "질문", at: "2026-11-16T00:00:00+00:00",
+                                            data: {type: "text", answer: null, gate: null}}]};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    F.mount(fh, "s1", {api: papi, storageKey: "fk4"});
+    await settle();
+    assert.ok(!fh.querySelector(".th-ask").querySelector(".th-ask-foldtoggle"),
+              "an ask that is not a gate carries no fold toggle");
+    F.unmount();
+
+    // the settled test itself: an answer, a withdrawal, or a run that moved on
+    assert.equal(F.gateSettled({state: "open"}, null, null), false);
+    assert.equal(F.gateSettled({state: "open"}, {at: "x"}, null), true);
+    assert.equal(F.gateSettled({state: "open"}, null, {kind: "cancel"}), true);
+    assert.equal(F.gateSettled({state: "closed"}, null, null), true);
+    assert.equal(F.gateSettled({state: "answered"}, null, null), true);
+  }
+
   /* a child's gate (claunch-sfyz8): the parent posted its waiting child's
      gate, so the card's chip names the child -- the person needs to know which
      session is waiting before they pick. */
