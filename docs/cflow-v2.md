@@ -453,8 +453,16 @@ ask:
   아예 넣지 않는다(이 필드가 생기기 전의 payload와 같은 모양). 타임라인의 게이트
   행은 카드의 `closes_at`을 payload 최상위 `deadline`(ISO)으로 옮겨 실어
   `projection.decision_words`의 `expiring`(30분 이내)이 v2 사람 게이트에도 서게
-  한다(`timeline/collect._gate_deadline`). 화면에 남은 시간을 그리는 일은
-  `claunch-al7b9.6`이 맡는다 — 여기까지가 그쪽이 읽을 값의 출처다.
+  한다(`timeline/collect._gate_deadline`). 알림 카드는 이 값을 `gate timer` 줄로
+  그린다(`app.js`의 `runGateClockLine`, claunch-kjh99.1). 타임라인 패널에 남은
+  시간을 그리는 일은 `claunch-al7b9.6`이 맡는다.
+- plan 대기의 구분과 기한(claunch-kjh99, claunch-kjh99.1): probe가 `claunch gate
+  plan-waiting`인 `wait`의 answer는 kind가 `plan-wait`이고, `gate`가 두 게이트를
+  구분한다. probe에 `--scope start`가 있으면 `start`(label `plan`), 없으면
+  `closure`(label `closure`)다(`cflow2_web._plan_wait_gate`). 표시줄은 앞의 것을
+  `plan — plan-wait`, 뒤의 것을 `closure — closure-wait`로 적는다. `seconds`가 있는
+  대기는 자기 `due`를 `closes_at`으로 싣는다 — 이 값은 감싸는 `timeout` 창이 아니라
+  그 대기 자신의 기한이다.
 - 질문 본문의 markdown(claunch-ns4kd): `/api/cflow2/rail`의 `answers[]` 항목은
   `prompt`(한 줄로 접고 400자에서 자른 값 — 터미널 스트립과 상태 줄이 읽는다)와
   `prompt_md`(ask가 쓴 그대로의 줄바꿈을 보존하고 1600자에서 자른 값)를 함께 싣는다.
