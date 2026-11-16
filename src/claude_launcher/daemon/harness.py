@@ -292,6 +292,8 @@ class SessionDef:
     #: a name for the same reason ``parent`` is: the origin may exit first,
     #: and the record still has to say where this copy came from.
     quick_fork_of: Optional[str] = None
+    #: Stable routing key of the conversation's fork family; absent on roots.
+    fork_affinity: Optional[str] = None
     #: The question this quick-fork was started to answer, when it was started
     #: by the ``deep_think`` MCP tool rather than by a person's press (see
     #: :mod:`claude_launcher.daemon.deep_think`): ``question``, ``asked_at``,
@@ -419,6 +421,8 @@ class SessionDef:
             out["tools"] = list(self.tools)
         if self.quick_fork_of:
             out["quick_fork_of"] = self.quick_fork_of
+        if self.fork_affinity:
+            out["fork_affinity"] = self.fork_affinity
         if self.orphan_of:
             out["orphan_of"] = self.orphan_of
         if self.deep_think:
@@ -495,6 +499,7 @@ class SessionDef:
             user_reward=score_goal.count(data.get("user_reward", 0)),
             user_penalty=score_goal.count(data.get("user_penalty", 0)),
             quick_fork_of=str(data.get("quick_fork_of") or "").strip() or None,
+            fork_affinity=str(data.get("fork_affinity") or "").strip() or None,
             deep_think=(
                 dict(data["deep_think"])
                 if isinstance(data.get("deep_think"), dict) and data["deep_think"]
@@ -1475,7 +1480,7 @@ def build_command(
     # (claunch-19liw.2.4). Only a base URL that is our shim gets it. After
     # ``finalize_harness_env``, which rebuilds Pi's whole ``CLAUNCH_PI_*``
     # projection (and decides whether its base URL is the shim at all).
-    routing.apply_session(env, sdef.name)
+    routing.apply_session(env, sdef.name, affinity=sdef.fork_affinity)
     # Storage isolation is launcher-owned and cannot be escaped through
     # ``--env``. Claude stays at the historical root; each other supported
     # harness gets its own child directory.

@@ -918,6 +918,9 @@ def _fork_parents_conversation(child: dict, parent: dict, request: dict) -> None
             "can be copied. "
             "Let the parent take a turn, then fork"
         )
+    # Only a validated conversation copy inherits this. It is not a spawn
+    # request override or a general inherited env variable.
+    child["fork_affinity"] = parent.get("fork_affinity") or parent.get("name")
     if child["harness"] == "codex":
         from .daemon.harness import without_restore_subcommand
 
