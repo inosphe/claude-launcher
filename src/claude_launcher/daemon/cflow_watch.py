@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import logging
 import time
 from typing import Dict, List, Optional, Set, Tuple
@@ -85,6 +86,14 @@ CHILD_GATE_CLOSE_KEY = "cflow_child_gate_close"
 
 #: How many closure descriptions one ``gate closed`` line carries at most.
 MAX_HOW = 3
+
+#: A child made at most this many seconds before its auto row is read from its
+#: run's first settled person gate, not from where the journal stands: a gate
+#: that opened and closed between the child's spawn and the parent's first
+#: tick is otherwise never told (claunch-xznwr.1). An older child -- the
+#: first board after an upgrade meets children that ran for hours -- starts
+#: where it stands, so its history is not replayed into the parent.
+FRESH_CHILD_SECONDS = 300.0
 
 
 class WatchError(Exception):
@@ -155,6 +164,29 @@ def _closed_lines(target: str, before: List[str], after: List[str],
     return [f"{target} gate closed: {item} -- {how}" for item in gone]
 
 
+def _with_settled(row: dict, cwd: str, scope: str, run: str) -> dict:
+    """``row`` set to tell, on its first read, the gates that came and went.
+
+    The settled gates join the owed set and the cursor steps back to the
+    first one's opening, so the ordinary read diffs them out of the owed set
+    and names how each closed from the journal stretch it reads
+    (:func:`_closed_lines`). The token is cleared: the run may not move again
+    before the next tick, and the token shortcut would then skip that read.
+    """
+    try:
+        found = watch_core.v2_settled_gates(cwd, scope)
+    except Exception:  # noqa: BLE001 - the row still tells later closures
+        return row
+    if not found or not found.get("gates") or str(found.get("run") or "") != run:
+        return row
+    owed = list(row.get("owed_items") or [])
+    for _index, item in found["gates"]:
+        if item not in owed:
+            owed.append(item)
+    first = found["gates"][0][0]
+    return {**row, "owed_items": owed, "cursor": f"{run}:{first}", "token": ""}
+
+
 class WatchBoard:
     """Subscriptions and their delivery. One per daemon."""
 
@@ -190,7 +222,10 @@ class WatchBoard:
 
         A new auto row starts at the child's current cursor with its current
         owed set, so a gate already open when the row is made is announced
-        when it closes, not when it opened.
+        when it closes, not when it opened. A child made within
+        :data:`FRESH_CHILD_SECONDS` also carries the person gates its run
+        already opened and closed (:func:`_with_settled`): between the spawn
+        and this tick there was no row to remember them (claunch-xznwr.1).
 
         A child that leaves the tree (a one-shot child that ended exits and
         drops out of ``children_of``) while its row still holds owed items is
@@ -222,7 +257,7 @@ class WatchBoard:
             except Exception:  # noqa: BLE001 - the next tick tries again
                 continue
             read = {"owed": found.get("owed") or [], "run": found.get("run")}
-            kept.append({
+            row = {
                 "target": child,
                 "auto": AUTO_CHILD,
                 "kinds": [],
@@ -230,8 +265,29 @@ class WatchBoard:
                 "since": time.time(),
                 "token": watch_core.token(cwd, scope),
                 "owed_items": _owed_now(cwd, scope, read) if found else [],
-            })
+            }
+            if found and self._fresh(child):
+                row = _with_settled(row, cwd, scope, str(found.get("run") or ""))
+            kept.append(row)
         return kept
+
+    def _fresh(self, child: str) -> bool:
+        """Whether ``child`` was made within :data:`FRESH_CHILD_SECONDS`.
+
+        A session with no readable ``created_at`` is not fresh: replaying a
+        run nothing dates is the flood this window exists to prevent.
+        """
+        try:
+            stamp = getattr(self.manager.get(child), "created_at", None)
+        except Exception:  # noqa: BLE001 - a session that is gone is not fresh
+            return False
+        if not stamp:
+            return False
+        try:
+            made = datetime.datetime.fromisoformat(str(stamp)).timestamp()
+        except ValueError:
+            return False
+        return time.time() - made <= FRESH_CHILD_SECONDS
 
     # -- permissions -----------------------------------------------------
     def may_watch(self, watcher: str, target: str) -> bool:

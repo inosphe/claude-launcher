@@ -541,6 +541,16 @@ def test_the_card_and_the_panel_read_the_same_subscriptions(home, tmp_path):
         "kinds": ["reported", "done"],
         "cursor": "20261021-110239-58e6b1:7",
         "since": since,
+    }, {
+        # the board's own row for a child (claunch-xznwr.2)
+        "target": "kid2",
+        "auto": "child",
+        "kinds": [],
+        "cursor": "r:3",
+        "since": since,
+        "token": "1:2",
+        "owed_items": ["choose: which way?"],
+        "retire": True,
     }])
 
     async def run():
@@ -563,9 +573,15 @@ def test_the_card_and_the_panel_read_the_same_subscriptions(home, tmp_path):
             await mgr.shutdown_all()
 
     row, meta = asyncio.run(run())
-    assert row["watch"] == [{"target": "kid", "kinds": ["reported", "done"],
-                             "since": since}]
-    assert "cursor" not in row["watch"][0]
+    assert row["watch"] == [
+        {"target": "kid", "kinds": ["reported", "done"], "since": since,
+         "auto": None, "retire": False},
+        {"target": "kid2", "kinds": [], "since": since,
+         "auto": "child", "retire": True},
+    ]
+    for shown in row["watch"]:
+        for kept_back in ("cursor", "token", "owed_items"):
+            assert kept_back not in shown, (kept_back, shown)
     assert meta["watch"] == row["watch"], "the panel and the card agree"
 
 
@@ -828,3 +844,71 @@ def test_a_retiring_row_whose_delivery_failed_is_tried_again(tmp_path):
     _tick(board)
     assert any("gate closed:" in b for b in boss.blocks)
     assert board.subscriptions("boss") == []
+
+
+# -- a gate that opened and closed before the first tick (claunch-xznwr.1) --
+
+def _now_stamp(offset=0.0):
+    import datetime as _dt
+    at = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=offset)
+    return at.isoformat(timespec="seconds")
+
+
+def test_a_gate_settled_before_a_new_childs_first_tick_still_tells_the_parent(tmp_path):
+    """Review of claunch-xznwr (1): an auto row used to start at the child's
+    journal end as the parent first saw it. A child spawned between two ticks
+    whose person gate opened and closed in that gap left the parent nothing.
+    A child that just appeared is read from its run's first such gate."""
+    scope = _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    manager._sessions["kid"].created_at = _now_stamp(-5)
+    _pick(tmp_path, scope)                       # opened and closed, no tick yet
+
+    _tick(board)
+    text = "\n".join(boss.blocks)
+    assert "kid gate closed:" in text and "picked left" in text, text
+    assert board.subscriptions("boss")[0]["owed_items"] == []
+
+    _tick(board)
+    assert sum("gate closed:" in b for b in boss.blocks) == 1, "said once"
+
+
+def test_a_child_seen_long_after_it_was_made_is_not_replayed(tmp_path):
+    """The first board after an upgrade meets children that ran for hours:
+    their settled gates are history, and replaying them would flood the
+    parent. Only a child made within the fresh window is read from the start."""
+    scope = _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    manager._sessions["kid"].created_at = _now_stamp(
+        -(board_mod.FRESH_CHILD_SECONDS + 60))
+    _pick(tmp_path, scope)
+
+    _tick(board)
+    _tick(board)
+    assert not any("gate closed:" in b for b in boss.blocks), boss.blocks
+
+
+def test_a_gate_still_open_is_not_told_closed_on_the_first_tick(tmp_path):
+    _start(tmp_path, chart_text=GATE_CHART)
+    board, boss, manager = _tree(tmp_path)
+    manager._sessions["kid"].created_at = _now_stamp(-5)
+
+    _tick(board)
+    assert not any("gate closed:" in b for b in boss.blocks), boss.blocks
+    assert board.subscriptions("boss")[0]["owed_items"], "the open gate is owed"
+
+
+def test_settled_gates_pairs_an_opening_with_its_close():
+    events = [
+        {"event": "entered", "instance": "i0"},
+        {"event": "waiting", "kind": "choose", "chooser": "agent", "instance": "i1", "node": "n1"},
+        {"event": "selected", "instance": "i1", "node": "n1"},
+        {"event": "waiting", "kind": "choose", "chooser": "user", "instance": "i2", "node": "n2"},
+        {"event": "selected", "instance": "i2", "node": "n2", "option": "go"},
+        {"event": "waiting", "kind": "ask", "ask": "a1", "instance": "i3", "node": "n3"},
+        {"event": "ask_timeout", "ask": "a1", "instance": "i3", "node": "n3"},
+        {"event": "waiting", "kind": "ask", "ask": "a2", "instance": "i4", "node": "n4"},
+        {"event": "ask_answered", "ask": "a2", "instance": "i4", "node": "n4"},
+    ]
+    found = cflow_watch.settled_gates(events, label=lambda kind, rec: f"{kind}: {rec['node']}")
+    assert found == [(3, "choose: n2"), (7, "ask: n4")], found

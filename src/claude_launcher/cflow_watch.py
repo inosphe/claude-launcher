@@ -297,6 +297,77 @@ def closures_in(events: Sequence[dict]) -> List[str]:
     return out
 
 
+#: Events that end the wait of the instance they name: a choice taken, an ask
+#: answered or withdrawn, or the node left (done or cancelled). ``ask_timeout``
+#: is not one -- a timed-out ask may move on to the next responder group and
+#: still be owed.
+_SETTLING = ("selected", "ask_answered", "ask_withdrawn", "left")
+
+
+def settled_gates(events: Sequence[dict], label) -> List[Tuple[int, str]]:
+    """The person gates in ``events`` that opened and are already closed.
+
+    Each is ``(index of its opening, label(kind, opening record))``, oldest
+    first. A person gate opens as ``waiting`` with ``kind: choose`` and a
+    ``chooser`` a person may answer (``ir.chooser_name`` says ``user``), or
+    with ``kind: ask``; it closes with a :data:`_SETTLING` event on the same
+    instance. A gate still open is not in the answer.
+
+    A watcher that first meets a run after such a gate came and went has no
+    owed set to diff against -- this is what it would have seen
+    (claunch-xznwr.1).
+    """
+    opened: dict = {}
+    out: List[Tuple[int, str]] = []
+    for index, record in enumerate(events):
+        name = str(record.get("event") or "")
+        iid = record.get("instance")
+        if name == "waiting":
+            kind = record.get("kind")
+            if kind == "ask" or (kind == "choose" and record.get("chooser") == "user"):
+                opened[iid] = (index, str(kind), record)
+            continue
+        if name in _SETTLING and iid in opened:
+            index0, kind, rec = opened.pop(iid)
+            out.append((index0, label(kind, rec)))
+    out.sort()
+    return out
+
+
+def v2_settled_gates(cwd: str, scope: str) -> Optional[dict]:
+    """:func:`settled_gates` of a v2 slot, named as :func:`slot` names its owed
+    items (``choose: <title>`` / ``ask: <label>``), with the run id.
+
+    None when the slot holds no v2 run (v1 journals no gate opening).
+    """
+    from .cflow2 import runtime as v2_runtime, store as v2_store
+
+    st = v2_store.RunStore(cwd, scope)
+    if not st.exists():
+        return None
+    state = st.load_state()
+    try:
+        chart = st.load_chart()
+    except Exception:  # noqa: BLE001 - node ids still name the gates
+        chart = None
+
+    def label(kind: str, rec: dict) -> str:
+        node_id = rec.get("node")
+        text = str(node_id or "")
+        if chart is not None:
+            try:
+                node = chart.node(node_id)
+                if kind == "ask":
+                    text = str(v2_runtime.shown_label(chart, node) or text)
+                else:
+                    text = str(node.get("title") or node.label or node.id)
+            except Exception:  # noqa: BLE001
+                pass
+        return f"{kind}: {text}".strip()
+
+    return {"run": state.get("run_id"), "gates": settled_gates(st.journal(), label)}
+
+
 def reading(cwd: str, scope: str, cursor: str,
             kinds: Optional[Iterable[str]] = None) -> dict:
     """Everything one tick needs about a slot: what moved, and where it stands.

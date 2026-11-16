@@ -142,7 +142,10 @@ timer for it — when anyone answers it, or a timeout cancels it, the closure
 arrives. When the child leaves the tree with a gate still owed (it exited, or
 was moved to another parent), the row is read one last time and the closure
 is told — `-- the child left the tree ...` when the journal named nothing —
-before the row goes. The row is added and dropped with the tree; subscribing
+before the row goes. A gate that opened and closed in a new child (made in the
+last 5 minutes) before the row's first read is told closed too; a child first
+seen later than that is not replayed. The dashboard lists the row as `child,
+automatic`. The row is added and dropped with the tree; subscribing
 to that child yourself replaces it with an ordinary row, which carries the
 closure lines too. Auto rows do not count against the 16-row limit. The daemon
 key `cflow_child_gate_close` (default on, read live) turns them off.
