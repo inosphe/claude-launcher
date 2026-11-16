@@ -2987,6 +2987,12 @@ async def h_daemon_info(request: web.Request) -> web.Response:
             # Profiled restarts (claunch-1owdq): whether this host can run
             # one, and whether this very process is the profiled one.
             "profiling": profiling.info(),
+            # How many session terminals one control socket carries (contract
+            # `claunch-canvas-view-mode-e6w1s` 2.1): the canvas sizes its own
+            # budget against this rather than against a number it guessed, so
+            # a daemon configured for more channels gets a canvas that can use
+            # them. `Tmax` is the page's arithmetic on this value.
+            "max_channels": channel.MAX_CHANNELS,
         }
     )
 
