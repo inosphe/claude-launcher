@@ -4298,6 +4298,35 @@ PR은 닫고 브랜치는 지웠다.
   리뷰어는 응답자 판정이 0으로 닿아 그대로 다시 쓰이고, 다른 profile로 바꿔
   세우지 않는다.
 
+## 10b-1. 리뷰 보고 쓰레드 (improv-worker-v2, claunch-ui7wj)
+
+리뷰어의 판정은 보드 코멘트(`REVIEWED: pass @ <tip>` / `CHANGES REQUESTED @ <tip>:
+<무엇을>`)와 `flow_answer`가 정본이다. 그 위에 사용자가 그 판정을 읽는 창을 하나 더
+두는 것이 이 노드다: `submit` seq 안에서 `reviewer-ensure` 바로 뒤, `peer-review-loop`
+바로 앞에 서는 `review-report-thread`.
+
+- 쓰레드를 여는 것은 리뷰어가 아니라 워커 워크플로다(`thread_open`). 소유자는 워커
+  세션이고 제목은 `리뷰 보고 — <주 이슈 id>`다.
+- 초대 대상은 `reviewer-ensure`의 반환값(`result['reviewer-ensure'].value.reviewer`)이다.
+  없으면 초대하지 않고 `no reviewer to invite`를 사유로 남긴다 — 다른 세션을 지어내지
+  않는다.
+- 같은 런이 회차마다 이 노드에 다시 서므로 **초대 전에 `thread_list`의 `guests`로 이미
+  손님인지 확인한다.** 이미 쓰레드가 있으면(`data.review_thread.thread_id`) 새로 열지
+  않는다 — 쓰레드는 런 하나에 하나이고 회차를 넘어 유지된다.
+- 결과는 `data.review_thread: {thread_id, reviewer, invited, why}`에 묶이고, `peer-review`
+  ask의 「보고 쓰레드」 줄과 리뷰어 스폰 task의 「보고 채널」 절이 그 값을 읽는다. 리뷰어는
+  보드 코멘트를 남긴 **뒤에** 같은 판정을 그 쓰레드에 `thread_reply`로 적는다(순서는
+  착지 확인 4가 시각으로 짝짓는 규칙이라 바뀌지 않는다).
+- **제약 불변식(사용자 결정, th-885c2d): 손님은 같은 데몬의 세션뿐이다.** `threads/store.py`
+  의 저장소가 데몬 한 대의 SQLite 파일이고 `daemon/threads_api.py`의 `h_invite`가
+  `known()` 밖의 이름을 404로 거절한다. 원격 편성 리뷰어는 초대할 수 없고, 그것은 결함이
+  아니라 이 기능의 제약이다 — 워커는 초대를 포기하고 404 문구를 `why`에 적으며, 리뷰는
+  보드 코멘트·`answer` 경로로 계속한다. 원격 리뷰어까지 넓히는 일은 쓰레드 저장소를
+  데몬 너머로 넓히는 별개 작업이다.
+- 쓰레드를 열지 못해도(도구 없음, 데몬 무응답) 이 노드는 `ok`로 끝난다 — 쓰레드 실패가
+  리뷰를 막지 않는다. 그 회차는 ask의 「보고 쓰레드」 줄이 값 없이 렌더되고, 리뷰어는
+  그 줄을 「쓰레드 없음」으로 읽는다.
+
 ## 10c. 난이도에 따른 세션 라우팅 (improv-worker-v2, claunch-yl0to)
 
 시작 입력 `session_routing`(bool, 기본 false, `set_by: [user]`)이 켜지면 각 일감의

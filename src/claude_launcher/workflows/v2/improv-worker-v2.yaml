@@ -92,6 +92,12 @@ routing_slots:
 #   landing-review        -> landing-review, landing-review-leader (ask: 착지 요청을 받을 세션)
 #   rebase                -> merge-ready, rebase   (loop align)
 #   reviewer-ensure       -> reviewer-ensure
+#   (v2 전용)              -> review-report-thread
+#                            (리뷰 보고 쓰레드 — reviewer-ensure 바로 뒤,
+#                            peer-review 앞. 쓰레드를 열고 thread_open으로
+#                            리뷰어를 thread_invite로 손님 초대한다. peer-review
+#                            ask와 스폰 task 문안이 그 id로 보고하게 한다.
+#                            claunch-ui7wj)
 #   peer-review           -> peer-review            (ask: 리뷰어)
 #   merge-approval        -> merge-approval         (ask: 사람, require_merge_approval
 #                            켜져 있을 때만 submit의 publish 직전에 선다 — claunch-boxug)
@@ -593,6 +599,14 @@ data:
   landing: {medium: local, reason: "", remote: null, repo: null, base: null,
             pr_url: null, pr_number: null, at: null, title: null, status: null}
   work_report: {}
+  # 이 런의 리뷰 보고 쓰레드 (claunch-ui7wj): review-report-thread가 열고
+  # 리뷰어를 손님으로 초대한 뒤의 {thread_id, reviewer, invited, why}.
+  # thread_id는 peer-review의 ask 문안이 읽어 리뷰어에게 「판정을 그 쓰레드에도
+  # 적어라」로 전달하고, reviewer는 초대한 세션 이름, invited는 초대가 실제로
+  # 섰는가(이미 손님이면 true — added가 false여도 쓸 수 있다), why는 열거나
+  # 초대하지 못한 사유다. 쓰레드는 런 하나에 하나이고 회차를 넘어 유지된다 —
+  # 리뷰어가 다음 회차의 리뷰도 같은 쓰레드에 적게 하려는 것이다.
+  review_thread: {thread_id: null, reviewer: null, invited: false, why: null}
   # 이 회차의 성격(claunch-5h24e.1): round-kind-set이 회차 시작에 coding으로 쓰고,
   # full 회차의 round-kind가 시작 입력 round_mode(또는 auto일 때 에이전트 판정,
   # 에이전트가 위임하면 사용자 질문의 답)로
@@ -3857,6 +3871,13 @@ nodes:
           않는다; 테스트를 돌려야 하면 `$CLAUNCH_SCRATCH` 아래에 detached
           worktree를 만들어 거기서 돌린다. 질문이 없을 때는 기다린다 —
           같은 런의 다음 리뷰도 네게 온다.
+          보고 채널: <내 세션>은 리뷰 보고를 사용자와 함께 보는 쓰레드 하나에
+          모은다(claunch-ui7wj). 그 쓰레드는 네가 선 뒤 `review-report-thread`
+          단계가 열고 너를 손님으로 초대한다. 그러니 판정을 보드에 남긴 뒤
+          같은 판정을 그 쓰레드에도 `thread_reply`로 적는다 — peer-review 질문이
+          그 쓰레드 id를 싣고 온다. 초대 전에는 그 쓰레드에 쓸 수 없으므로
+          초대 블록(`[claunch thread th-...] You are invited ...`)이 온 뒤에 쓴다.
+          쓰레드가 아직 없거나 쓰지 못했으면 보드 코멘트와 `answer`만 남긴다.
         스폰 뒤 같은 명령을 다시 돌려 0을 확인한다(자식은 부모와 연결된
         채 태어나므로 배선할 것이 없다). 스폰이 정책으로 거절되면
         (`spawn.<키>`) 재시도하지 않는다 — 거절 문구를 보고에 옮기고
@@ -3917,6 +3938,84 @@ nodes:
       ok: {code: int, reviewer: "str?", profile: "str?"}
     effects: [session.spawn]
 
+  review-report-thread:
+    title: 리뷰 보고 쓰레드 (열고 리뷰어를 초대한다)
+    prompt: |
+      리뷰어의 판정이 사용자에게 보이는 자리를 만든다(claunch-ui7wj, 사용자
+      지시: 「리뷰어의 보고채널을 리뷰 요청 세션의 쓰레드를 만들어서 해당
+      쓰레드에 보고하도록 … 요청 세션의 워크플로우에서 보고 쓰레드를 만들고,
+      해당 위치에 리뷰 쓰레드를 초대」). 보드 코멘트가 판정의 정본으로 남고,
+      이 쓰레드는 사용자가 그 판정을 읽는 창이다.
+
+      ── 1. 이미 연 쓰레드가 있는가 ──
+      `data.review_thread.thread_id`가 null이 아니면 이미 이 런의 쓰레드다
+      (앞 회차가 열었다 — 이 값은 회차를 넘어 유지된다). 새로 열지 않고 2로
+      간다. 있으면 `thread_id`를 그 값 그대로 반환하고, 리뷰어가 손님인지는
+      2가 다시 확인한다.
+
+      ── 2. 리뷰어를 손님으로 초대한다 ──
+      초대 대상은 `reviewer-ensure`가 반환한 리뷰어다:
+        리뷰어: ${result['reviewer-ensure'].value.reviewer}
+        응답자 판정 코드: ${result['reviewer-ensure'].value.code}
+      · 그 값이 비었으면(JSON null 또는 `${...}` 그대로) 초대하지 않는다 —
+        세울 리뷰어가 없었다는 뜻이고, 스폰 거절 사유는 reviewer-ensure의
+        보고에 이미 있다. `why`에 `no reviewer to invite (reviewer-ensure
+        returned none)`을 적고 thread_id만 돌려준다. 추측해서 다른 세션을
+        초대하지 않는다.
+      · 있으면 먼저 이미 그 쓰레드의 손님인지 본다 — MCP `thread_list`의 그
+        쓰레드 행 `guests`(각 항목의 `session`)에 그 이름이 있는가. **이미
+        있으면 `thread_invite`를 부르지 않는다**(같은 런의 다음 회차가 여기
+        다시 서므로, 부르면 「already a guest」류 응답을 실패로 읽거나 같은
+        일을 두 번 한다). 없으면 `thread_invite(thread_id=<id>, session=<리뷰어>)`.
+        초대가 404(`no session <이름> on this daemon`)로 거절되면 그 세션이
+        이 데몬에 없다는 뜻이다 — 그 문구를 `why`에 적고 재시도하지 않는다.
+
+      ── 제약 불변식: 손님은 같은 데몬의 세션뿐이다 (사용자 결정, th-885c2d) ──
+      리뷰 보고 쓰레드의 손님은 **이 데몬의 세션**이어야 한다. 다른 머신·다른
+      데몬에 편성된 리뷰어는 그 쓰레드의 손님이 될 수 없고, 그것은 결함이 아니라
+      이 기능의 제약이다 — `threads/store.py`의 쓰레드 저장소가 데몬 한 대의
+      SQLite 파일이고, `daemon/threads_api.py`의 `h_invite`가 `known()` 밖의
+      이름을 404로 거절한다. 그래서:
+      · 그 경우 초대를 포기하고 404 문구를 `why`에 적는다. 대신할 다른 세션을
+        지어내지 않는다(사람이 고른 응답자를 워커가 바꾸는 것은 사람의 몫이다).
+      · 리뷰는 멈추지 않는다 — 보드 코멘트(`REVIEWED` / `CHANGES REQUESTED`)와
+        `answer`가 판정의 정본으로 계속 서고, peer-review는 그 경로로 간다.
+        쓰레드가 없는 회차는 ask의 「보고 쓰레드」 줄에 값이 없어 리뷰어가
+        「쓰레드 없음」으로 읽는다.
+      · 원격 리뷰어도 쓰레드로 보고하게 만드는 일은 이 노드의 범위 밖이다 —
+        쓰레드 저장소를 데몬 너머로 넓히는 별개의 작업이다.
+      · 초대가 섰으면 `invited: true`. `thread_list`가 쓰레드를 못 읽거나
+        데몬이 답하지 않아 판정하지 못하면 초대를 시도하지 않고 `why`에 그
+        사유를 적는다(이미 손님인지 모르는 채 부르면 중복 초대가 된다).
+
+      ── 3. 쓰레드가 없으면 연다 ──
+      thread_id가 null이면 MCP `thread_open`으로 연다. 이 세션이 소유자다:
+        title: `리뷰 보고 — <주 이슈 id>`  (예: `리뷰 보고 — claunch-ui7wj`)
+        text: 아래 첫 글
+      첫 글(마크다운, 그대로 쓰되 <> 안을 채운다):
+        이 런의 리뷰 판정을 모으는 쓰레드다. 리뷰어 <리뷰어 이름>을 손님으로
+        초대했다 — 그 세션의 판정이 이 자리에 함께 온다. 판정의 정본은
+        보드의 `claunch beads comments <이슈 id>`이고(REVIEWED / CHANGES
+        REQUESTED), 이 쓰레드는 그 판정을 읽는 창이다.
+        이슈: <주 이슈 id> · 브랜치: ${result['branch-setup'].value.branch}
+      쓰레드를 열었으면 그 id로 2의 초대를 한다.
+
+      ── 4. 실패해도 리뷰는 간다 ──
+      `thread_open`·`thread_invite`가 없거나(「unknown tool」) 데몬에 닿지
+      않아 쓰레드를 만들지 못하면, 이 노드를 fail로 끝내지 않는다 —
+      리뷰 자체는 peer-review가 보드로 계속한다. `thread_id: null`,
+      `invited: false`, `why`에 실패 사유를 적고 ok로 끝낸다. 쓰레드가 없으면
+      peer-review ask의 「보고 쓰레드」 줄이 `${...}` 그대로 보이고, 리뷰어는
+      그 줄을 「쓰레드 없음」으로 읽어 보드와 answer만 남긴다.
+    done_when: |
+      보고에 thread_id(열었으면 그 id, 열지 못했으면 null)와 그 근거가 있고,
+      리뷰어가 있으면 초대 결과(invited: true/false)가, 없거나 초대하지
+      못했으면 why에 그 사유가 있다. 쓰레드가 없을 때 그 사실과 사유가
+      보고에 있는 것도 완료다 — 쓰레드 실패는 이 작업의 실패가 아니다.
+    returns:
+      ok: {thread_id: "str?", reviewer: "str?", invited: "bool?", why: "str?"}
+    effects: [thread.write]
+
   peer-review:
     title: 동료 리뷰 (리베이스 후, 요청 직전)
     # 응답자는 위계 순서로 찾는다(claunch-zgidu): reviewer는 [descendant,
@@ -3937,6 +4036,7 @@ nodes:
           주 이슈: ${data.claim.issue}
           브랜치: ${result['branch-setup'].value.branch}
           이 브랜치에 함께 실린 이슈: ${result['items-pass'].value}
+          보고 쓰레드: ${data.review_thread.thread_id}
         주 이슈는 이 회차가 처음 잡은 일감이고, 아래 「함께 실린 이슈」는
         같은 회차가 같은 브랜치에 배치로 더 실은 일감이다(claunch-7r1qr).
         이 값은 `items-pass` 노드의 것이다 — 그 노드는 회차마다 완료되므로
@@ -4000,6 +4100,17 @@ nodes:
         선택지만으로는 워커가 무엇을 할지 모른다. 상태는 건드리지 않는다:
         이슈는 지금 상태(in_progress, 재요청 회차면 in_review) 그대로이고,
         표를 움직이는 것은 워커의 착지 요청이다.
+
+        보고 쓰레드 (claunch-ui7wj): 워커는 리뷰 보고를 사용자와 함께 보는
+        쓰레드 하나에 모은다. 그 쓰레드의 id가 위 「보고 쓰레드」 줄에 있고
+        (`${data.review_thread.thread_id}`), 워커가 너를 손님으로 초대했다.
+        **보드 코멘트를 남긴 뒤 같은 판정을 그 쓰레드에도 적는다** —
+        `thread_reply(thread_id="<그 id>", text=...)`. 보드가 정본이고 쓰레드는
+        사용자가 읽는 창이다: 보드 코멘트와 `answer`를 대신하지 않는다. 쓰레드에
+        적는 것은 판정 한 줄과 근거의 요지다(보드 코멘트 전문을 그대로 옮기지
+        않는다). 쓰레드 id가 `${...}` 그대로 보이거나 손님이 아니어서 쓸 수
+        없으면 그 사실을 답에 한 줄 적고 보드 코멘트와 답만 남긴다 — 쓰레드
+        실패가 판정을 막지 않는다.
 
         근거를 못 읽었으면 추측하지 말고 abstain으로 넘긴다. 이 질문은
         리뷰어 한 명에게 간다 — 기권하면 같은 그룹의 다음 리뷰어에게,
@@ -7922,6 +8033,15 @@ procedures:
                       value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
                 - else: []
             - reviewer-ensure
+            # 리뷰 보고 쓰레드 (claunch-ui7wj): 리뷰어의 판정이 사용자에게
+            # 보이는 자리를 만든다. 사용자 지시대로 워크플로가 쓰레드를 열고
+            # 그 자리에서 리뷰어를 손님으로 초대한다 — 리뷰어의 멘션 없는
+            # 메시지는 thread_api.session_mentions가 소유자(이 세션)에게
+            # 타이핑하므로, 초대만으로 판정이 이 세션의 터미널과 쓰레드 창에
+            # 도착한다. reviewer-ensure 바로 뒤에 서는 이유는 초대 대상이 그
+            # 노드의 반환값(reviewer)이기 때문이고, peer-review 앞인 이유는
+            # ask 문안이 이 값을 실어야 하기 때문이다.
+            - {seq: [review-report-thread], bind: review_thread}
             # peer-review가 unrouted로 끝나면(질문을 보낼 명단을 읽지 못함) 에이전트가
             # 처리를 고르고 그 선택과 이유가 저널에 남는다 — 사람을 세우지 않는다
             # (claunch-5itbf). retry는 메시를 지정한 뒤 같은 질문을 다시 연다.
