@@ -16,7 +16,9 @@ These tests pin the three places that answer that:
   ``from_dict``), and the relaunch normalisation a restore applies;
 * a task made only of whitespace cannot masquerade as a task — the
   definition stores ``None`` for it, exactly as it stores ``None`` for an
-  absent one (``harness.SessionDef.from_dict``);
+  absent one (``harness.SessionDef.from_dict``), the plan does not count it
+  as what the session was asked to do (``Plan.wanted``), and ``arrange``
+  does not report it as queued (claunch-1g84z.1);
 * what ``onboard.arrange`` composes is what :mod:`daemon.session_opening`
   records — and a blank composition is recorded as nothing rather than as an
   opening that carries an empty instruction.
@@ -94,21 +96,20 @@ def test_arrange_composes_the_task_last_and_records_what_it_composed(home):
 
 
 def test_a_blank_opening_is_not_recorded_even_when_a_plan_asked_for_one(home):
-    """A plan whose task is whitespace passes ``Plan.wanted`` (the field is
-    truthy) and prompts ``arrange`` to append it, but the block it appends
-    carries nothing. What is recorded has to be nothing: an opening record
-    that says "here is what you were asked" and then holds whitespace would
-    make the detail panel and a re-briefing both report an instruction that
-    was never given."""
+    """A blank task must not be recorded as an opening: an opening record that
+    says "here is what you were asked" and then holds whitespace would make
+    the detail panel and a re-briefing both report an instruction that was
+    never given."""
     async def scenario():
         plan = onboard.Plan(task="   \n\t ")
         return plan, await onboard.arrange(plan, name="w2", cwd="", mesh_mgr=None)
 
     plan, (report, block) = asyncio.run(scenario())
-    # The plan reads as "wanted" and the report claims the task was queued --
-    # both true of the request, and neither of them an instruction.
-    assert plan.wanted is True
-    assert report.get("task") == {"ok": True, "queued": True}
+    # A task of spaces is not a task: the plan does not count it as the one
+    # thing the session was asked to do, and the report does not claim it was
+    # queued (claunch-1g84z.1).
+    assert plan.wanted is False
+    assert "task" not in report
     # The record refuses the blank block, so a reader is told nothing was
     # given rather than being handed whitespace as the opening.
     assert block.strip() == ""
@@ -116,3 +117,43 @@ def test_a_blank_opening_is_not_recorded_even_when_a_plan_asked_for_one(home):
     assert session_opening.read("w2") is None
     assert session_opening.view("w2", SessionDef(name="w2", harness="py")).get(
         "source") == session_opening.NONE
+
+
+def test_a_blank_task_is_not_reported_as_queued(home):
+    """The bug this round fixes (claunch-1g84z.1): ``arrange`` reported
+    ``{"ok": True, "queued": True}`` for a task of spaces, while the definition
+    (``from_dict``) and the opening record both held nothing. A caller read
+    success and got a session with no instruction in it.
+
+    The report is the axis that was missing: ``from_dict`` is pinned above, and
+    the record is pinned above; this is the answer the *caller* gets.
+    """
+    async def scenario():
+        plan = onboard.Plan(task="   \n\t ")
+        report, block = await onboard.arrange(plan, name="w3", cwd="", mesh_mgr=None)
+        return plan, report, block
+
+    plan, report, block = asyncio.run(scenario())
+    assert plan.wanted is False
+    assert report.get("task") is None, (
+        "a task of spaces was reported as queued: the caller believes an "
+        f"instruction was delivered, and none was. report={report!r}"
+    )
+    assert block.strip() == ""
+
+
+def test_an_ordinary_task_still_reports_queued(home):
+    """The fix above must not turn a real task into silence. A task whose only
+    sin is surrounding whitespace is still a task: it is reported, appended,
+    and recorded. Only the *judgement* about emptiness moved — what gets
+    appended is the caller's text verbatim, as it was before this round, so
+    the opening a session receives is the one the caller wrote."""
+    async def scenario():
+        plan = onboard.Plan(task="  count the beans  ")
+        report, block = await onboard.arrange(plan, name="w4", cwd="", mesh_mgr=None)
+        return plan, report, block
+
+    plan, report, block = asyncio.run(scenario())
+    assert plan.wanted is True
+    assert report["task"] == {"ok": True, "queued": True}
+    assert block.rstrip().endswith("count the beans")

@@ -13760,8 +13760,16 @@ async def _onboard_and_launch(
                   f"session but is not linked: {unsettled['why']}. Link it "
                   "once the board is reachable, or ask whoever started you.",
             )
-        elif none and (plan.wanted
+        elif none and (plan.wanted or bool(plan.task)
                        or none in (beads_mod.NONE_AUTO, beads_mod.ISSUE_PENDING)):
+            # ``plan.task`` here, not ``plan.task_text``: a task of spaces is
+            # not an instruction (``Plan.wanted`` says so), but a caller that
+            # spelled one still gets the "no issue" note it got before this
+            # distinction existed. Reading ``wanted`` alone would drop that
+            # note for a `beads: false` request whose only other field is
+            # whitespace — the NONE_WAIT/zero-byte opening case that
+            # claunch-1g84z.2 holds open for a person's decision. That case is
+            # not this change's to settle.
             report["beads"] = {"issue": None, "mode": none}
             plan = replace(
                 plan,

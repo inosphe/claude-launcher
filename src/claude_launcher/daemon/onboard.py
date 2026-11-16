@@ -195,8 +195,22 @@ class Plan:
     extra_meshes: Tuple[str, ...] = ()
 
     @property
+    def task_text(self) -> str:
+        """The task as a reader will see it: stripped, or "" when the field
+        carries only whitespace.
+
+        A box holding spaces is not an instruction. ``SessionDef.from_dict``
+        already answers that way (``task.strip() or None``), and this method
+        is the same answer for the two legs here — :attr:`wanted` and
+        :func:`arrange`. Without it the plan reports the task as queued while
+        the definition and the opening record both hold nothing
+        (claunch-1g84z.1).
+        """
+        return self.task.strip()
+
+    @property
     def wanted(self) -> bool:
-        return bool(self.mesh or self.workflow or self.task or self.parent)
+        return bool(self.mesh or self.workflow or self.task_text or self.parent)
 
     @property
     def independent(self) -> bool:
@@ -1327,7 +1341,15 @@ async def arrange(plan: Plan, *, name: str, cwd: str, mesh_mgr,
                 f"created with did not start ({started.get('error')})."
             )
 
-    if plan.task:
+    # ``plan.task_text`` decides *whether* there is a task, and ``plan.task``
+    # is what gets appended. A field of spaces is not a task, so nothing is
+    # appended and nothing is reported as queued — reporting it while neither
+    # the definition nor the opening record holds anything is the mismatch
+    # this round fixes (claunch-1g84z.1). A real task is appended verbatim as
+    # before: leading indentation in an instruction can be content (a markdown
+    # block the caller wrote on purpose), and only the *judgement* about
+    # emptiness moves here.
+    if plan.task_text:
         sections.append(plan.task)
         result["task"] = {"ok": True, "queued": True}
 
