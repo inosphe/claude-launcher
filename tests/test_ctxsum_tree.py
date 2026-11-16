@@ -617,6 +617,24 @@ def test_siblings_without_a_touch_are_ordered_by_the_records_then_by_number(ledg
     assert by["s:s8"]["recent_at"] is None and by["s:s8"]["created_at"] == T0 - 9000
 
 
+def test_a_session_made_just_now_comes_before_an_older_visit(ledger, no_key):
+    """REVIEW NOTE(s7341, 14:39 UTC): one time per node, the later of its
+    touch/input/visit and its creation. A session spawned a minute ago with
+    nothing typed into it yet goes before one visited ten minutes ago, in
+    the tree and in the flat latest-first list."""
+    fleet = Fleet(FakeSession("old"), FakeSession("new"), FakeSession("bare"))
+    fleet["old"].created_at = iso(T0 - 86400)
+    fleet["old"].last_visited_at = iso(T0 - 600)
+    fleet["new"].created_at = iso(T0 - 60)
+    tree = make_tree(ledger, fleet)
+    out = view(tree, now=T0)
+    assert [n["id"] for n in out["roots"]] == ["s:new", "s:old", "s:bare"]
+    by = {n["id"]: n for n in out["roots"]}
+    assert by["s:new"]["recent_at"] is None and by["s:new"]["sort_at"] == T0 - 60
+    assert by["s:old"]["sort_at"] == T0 - 600
+    assert [n["session"] for n in out["recent"]] == ["new", "old"]
+
+
 def test_a_view_carries_its_sessions_as_one_latest_first_list(ledger, no_key):
     """claunch-5cijd.7 R4: ``recent`` is flat, ignores folding and the quiet
     filter's shape, and carries what the page draws without another read."""

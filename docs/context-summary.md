@@ -450,12 +450,11 @@ claunch-5cijd.3. 세션들을 트리로 묶고, 사용자의 닿음을 기록해
 - 제외: 자동 선택된 plan decision(`answered_by`가 `agent`), 다른 세션이 답한 gate(`answered_by`가 `session`),
   기계 전달로 열린 교환.
 - `focus = 0`인 닿음은 형제 순서에만 쓰고 stack을 움직이지 않는다. 뷰어 소켓이 닫힐 때의 `last_visited_at`이 여기에 해당한다.
-- 전파와 LRU: 묶음의 `touched_at`은 자손 세션의 닿음 중 최댓값이고 읽을 때 계산한다. 형제 순서는 세 단계다
-  (claunch-5cijd.7).
-  1. `recent_at` 내림차순. `recent_at`은 마지막 닿음, 닿음이 없으면 세션 기록의 `last_input_at`·`last_visited_at` 중
-     늦은 값이다(묶음은 자손의 최댓값).
-  2. `recent_at`이 없으면 세션 생성 시각(`created_at`) 내림차순.
-  3. 둘 다 없으면 id 오름차순. id 안의 숫자는 숫자로 비교한다(`s2` < `s10`).
+- 전파와 LRU: 묶음의 `touched_at`은 자손 세션의 닿음 중 최댓값이고 읽을 때 계산한다. 형제 순서는 정렬 시각
+  `sort_at` 내림차순이다(claunch-5cijd.7). `sort_at`은 `recent_at`과 세션 생성 시각(`created_at`) 중 늦은 값이고,
+  `recent_at`은 마지막 닿음, 닿음이 없으면 세션 기록의 `last_input_at`·`last_visited_at` 중 늦은 값이다(묶음은 자손의
+  최댓값). 방금 만든 세션은 입력·방문이 없어도 그보다 먼저 방문한 세션보다 앞에 놓인다. 시각이 하나도 없는 노드는
+  맨 뒤에 id 오름차순으로 놓이고, id 안의 숫자는 숫자로 비교한다(`s2` < `s10`).
 
 ### stack
 
@@ -558,7 +557,7 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 `live`는 종료되지 않은 세션 수, `unanswered`는 미응답 질문 수의 합, `last_activity`는 세션 `recent_at`의 최댓값,
 `summarized`는 누적 요약이 있는 세션 수다(모두 제외 이전의 수).
 
-`recent`는 그 보기의 세션을 `recent_at` 내림차순으로 늘어놓은 평탄 목록이다(최대 12건, `recent_at`이 없는 세션은 빠진다).
+`recent`는 그 보기의 세션을 `sort_at` 내림차순으로 늘어놓은 평탄 목록이다(최대 12건, `sort_at`이 없는 세션은 빠진다).
 트리의 가지치기·조용한 가지 제외와 무관하게 만들고, 항목은 자식이 없는 세션 노드 사본이다.
 
 응답 크기(실제 세션 기록 4,387건, 종료되지 않은 세션 32개, 2026-11-16 측정): 통합 보기 기본 응답은 23,573바이트에
@@ -579,7 +578,7 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 | `unanswered`, `unanswered_items` | 미응답 질문 수와 최근 5건(`kind`, `ref`, `quote`, `ts`) |
 | `touched_at`, `touch_kind` | 마지막 닿음. 없으면 `null`, `""` |
 | `task` | 세션 기록의 task(요약이 없을 때 화면이 첫 줄을 쓴다) |
-| `active_at`, `created_at`, `recent_at` | 세션 기록의 `last_input_at`·`last_visited_at` 중 늦은 값, 생성 시각, 정렬 시각(위 「닿음」) |
+| `active_at`, `created_at`, `recent_at`, `sort_at` | 세션 기록의 `last_input_at`·`last_visited_at` 중 늦은 값, 생성 시각, 마지막 닿음(없으면 `active_at`), 정렬 시각(위 「닿음」) |
 | `touches` | 최근 3일(`TOUCH_WINDOW`) 닿음 수 |
 | `busy`, `live` | 작업 중 여부, 종료되지 않았으면 1 |
 | `summary_state` | 요약이 없거나 낡은 이유. `{"state": "deferred", "error": "budget_exceeded", "at"}`(예산 초과 보류) 또는 `{"state": "failed", "error", "at", "stage"}`(구간·누적 요약의 최신 시도가 실패했고 그 뒤 요약이 없음). 해당 없으면 `null` |
@@ -600,7 +599,7 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 | `gone` | `g:session:`의 기준 세션이 트리에 없으면 `true`(이 종류에만 있다) |
 | `summary` | 묶음 요약 `fields`(`title`, `common`, `differences`)에 `id`, `created_at`, `stale`. 없으면 `null` |
 | `touched_at`, `unanswered`, `attention`, `sessions` | 자손에서 올린 값(최댓값, 합, 논리합, 세션 수). `sessions`는 제외된 자손을 포함한다 |
-| `active_at`, `created_at`, `recent_at`, `touches`, `busy`, `live` | 자식에서 올린 값(최댓값, 합, 논리합, 합) |
+| `active_at`, `created_at`, `recent_at`, `sort_at`, `touches`, `busy`, `live` | 자식에서 올린 값(최댓값, 합, 논리합, 합) |
 | `summarized` | 누적 요약이 있는 직계 자식 수. 2 미만이면 묶음 요약을 쓸 수 없다 |
 | `ended` | 자손 세션이 모두 종료됐으면 `true` |
 | `quiet` | 조용한 가지 제외로 빠진 직계 자식 수 `nodes`와 그 안의 세션 수 `sessions`(빠진 것이 있을 때만) |

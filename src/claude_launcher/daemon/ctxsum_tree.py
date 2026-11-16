@@ -254,18 +254,22 @@ def _natural(node_id: str) -> Tuple[Any, ...]:
                  for part in re.split(r"(\d+)", node_id) if part)
 
 
+def _sort_at(recent_at: Optional[float], created_at: Optional[float]) -> Optional[float]:
+    """The one time a node is ordered by: the later of its last touch (or,
+    with no touch on file, the records' last input or visit) and when its
+    session was created. A session made a minute ago is as recent as one
+    typed into a minute ago."""
+    times = [t for t in (recent_at, created_at) if t is not None]
+    return max(times) if times else None
+
+
 def _order(nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Siblings latest first, in three tiers. A node's time is its last
-    touch, or, with no touch on file, the session records' last input or
-    visit (``recent_at``). The ones with neither follow by when their
-    session was created, latest first; the ones with no time at all come
-    last by id, the numbers in it compared as numbers."""
+    """Siblings latest first by :func:`_sort_at` (``sort_at``); the ones with
+    no time at all come last by id, the numbers in it compared as numbers."""
     def key(node: Dict[str, Any]) -> Tuple[Any, ...]:
-        if node["recent_at"] is not None:
-            return (0, -node["recent_at"], _natural(node["id"]))
-        if node["created_at"] is not None:
-            return (1, -node["created_at"], _natural(node["id"]))
-        return (2, 0.0, _natural(node["id"]))
+        if node["sort_at"] is not None:
+            return (0, -node["sort_at"], _natural(node["id"]))
+        return (1, 0.0, _natural(node["id"]))
     return sorted(nodes, key=key)
 
 
@@ -982,6 +986,8 @@ class Tree:
                     "touch_kind": touch["kind"] if touch else "",
                     "active_at": fact["active_at"], "created_at": fact["created_at"],
                     "recent_at": touch["at"] if touch else fact["active_at"],
+                    "sort_at": _sort_at(touch["at"] if touch else fact["active_at"],
+                                        fact["created_at"]),
                     "touches": counts.get(name, 0),
                     "busy": fact["status"] == STATUS_BUSY,
                     "live": 0 if fact["status"] in ENDED else 1,
@@ -1005,7 +1011,7 @@ class Tree:
                     **self._group_meta(node_id, facts, summaries),
                     "via": "", "touched_at": max(times) if times else None,
                     "active_at": newest("active_at"), "created_at": newest("created_at"),
-                    "recent_at": newest("recent_at"),
+                    "recent_at": newest("recent_at"), "sort_at": newest("sort_at"),
                     "touches": sum(k["touches"] for k in kids),
                     "busy": any(k["busy"] for k in kids),
                     "live": sum(k["live"] for k in kids),
@@ -1049,8 +1055,8 @@ class Tree:
         # into or visited, with no touch on file), latest first. Copies
         # without children: the tree below folds and drops, this does not.
         recent = [{**n, "children": []} for n in sorted(
-            (n for n in sessions if n["recent_at"] is not None),
-            key=lambda n: (-n["recent_at"], _natural(n["id"])))[:max(0, recent_limit)]]
+            (n for n in sessions if n["sort_at"] is not None),
+            key=lambda n: (-n["sort_at"], _natural(n["id"])))[:max(0, recent_limit)]]
         activity = [n["recent_at"] for n in sessions if n["recent_at"] is not None]
         counts = {
             "live": sum(n["live"] for n in sessions),
