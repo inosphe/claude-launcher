@@ -1573,12 +1573,17 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
             {name: "decline", description: "do not enter"}], unavailable: [], state, result: null}}},
     ];
     const gcalls = [];
+    let releaseAnswer;
+    let answerWait = new Promise((resolve) => { releaseAnswer = resolve; });
+    let failAnswer = false;
     const gapi = async (p, opts = {}) => {
       gcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...gateT}], open: 1, agent_seq: 0};
       else if (p.startsWith("/api/threads/th-g?")) doc = {thread: {...gateT}, messages: gateMsgs()};
       else if (p.endsWith("/answer")) {
+        if (answerWait) await answerWait;
+        if (failAnswer) return {ok: false, status: 500, json: async () => ({error: "answer failed"})};
         answered = {decision: "approve", text: null, at: "2026-11-10T00:00:02+00:00"};
         gateT.updated_at = `answered ${gcalls.length}`;
         doc = {message: gateMsgs()[0]};
@@ -1599,12 +1604,33 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.ok(!bubble.querySelector(".th-ask-cancel") && !bubble.querySelector(".th-ask-rediscuss"),
               "a gate card cannot be withdrawn from the thread");
     bubble.querySelectorAll(".th-ask-btn")[0].fire("click");
+    const sending = gh.querySelectorAll(".th-ask-btn");
+    assert.ok([...sending].every((b) => b.disabled && b.textContent === "전송 중…"),
+              "the gate buttons immediately show the pending request and cannot be pressed again");
+    sending[1].fire("click");
+    assert.equal(gcalls.filter((c) => c[1].endsWith("/answer")).length, 1);
+    releaseAnswer();
     await settle();
     assert.deepEqual(gcalls.find((c) => c[1].endsWith("/answer")),
                      ["POST", "/api/threads/th-g/asks/3/answer", {decision: "approve"}]);
     assert.ok([...gh.querySelectorAll(".th-ask-said")].some((n) => n.text().includes("런 반영됨")),
               "the run's receipt shows on the answered gate");
     P.unmount();
+
+    // A failed request restores the controls so the user can retry.
+    answered = null;
+    answerWait = null;
+    failAnswer = true;
+    gateT.updated_at = "failure";
+    P.mount(gh, "s1", {api: gapi, storageKey: "gk-fail"});
+    await settle();
+    gh.querySelectorAll(".th-ask-btn")[0].fire("click");
+    await settle();
+    assert.ok([...gh.querySelectorAll(".th-ask-btn")].every((b) => !b.disabled),
+              "a failed answer restores the gate buttons");
+    assert.ok(gh.textContent.includes("answer failed"), "the failure is visible");
+    P.unmount();
+    failAnswer = false;
 
     // 거절 is the run's "decline" option; the thread ask's reject decision is
     // "deny", which is what the answer route validates against.

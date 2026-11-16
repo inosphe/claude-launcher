@@ -2562,6 +2562,8 @@ globalThis.ThreadsPane = (() => {
     const mainSig = JSON.stringify(convo ? [convo.id, t.title, t.status, t.links || [], t.guests || [],
                                             inviting === convo.id, inflight.has(INVITE), convo.messages.length,
                                             entrySig(convo.messages),
+                                            convo.messages.filter((m) => m.kind === "ask")
+                                              .map((m) => inflight.has(`ask:${convo.id}:${m.seq}`)),
                                             inflight.has(convo.id), pending.get(convo.id) || null,
                                             (attached.get(convo.id) || []).length,
                                             editing, inflight.has(RENAME),
