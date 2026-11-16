@@ -520,6 +520,59 @@ def test_shim_reads_the_session_off_the_url_path_for_affinity(upstream, shims):
 
 
 @pytest.mark.slow_shim
+def test_fork_route_shares_affinity_preserves_body_and_keeps_actual_caller(upstream, shims):
+    _write_fw_provider(affinity=True)
+    store.update(lambda doc: doc["providers"]["fw"].update({"session_header": "x-owner"}))
+    base = routing.ensure_shim(upstream.url, {}, provider="fw")
+    body = {"model": "m", "messages": [{"role": "user", "content": "common prefix"}]}
+    for caller, affinity in [("parent", None), ("fork", "parent"), ("nested", "parent"),
+                             ("unrelated", None)]:
+        url = routing.session_url(base, caller, affinity=affinity)
+        _post_with_headers(url + "v1/chat/completions", body, {})
+        seen = upstream.requests[-1]
+        assert seen["path"] == "/api/v1/chat/completions"
+        assert json.loads(seen["body"]) == body
+        assert _header(seen["headers"], "x-session-affinity") == (affinity or caller)
+        assert _header(seen["headers"], "x-owner") == caller
+    url = routing.session_url(base, "fork", affinity="parent")
+    _post_with_headers(url + "v1/chat/completions", body, {"x-session-affinity": "explicit"})
+    assert _header(upstream.requests[-1]["headers"], "x-session-affinity") == "explicit"
+
+
+@pytest.mark.slow_shim
+def test_spawned_forks_launch_with_family_routing_and_keep_it_on_restore(upstream, shims, tmp_path):
+    from claude_launcher import spawn, transcripts
+    from claude_launcher.daemon import harness
+
+    _write_fw_provider(affinity=True)
+    store.update(lambda doc: doc["providers"]["fw"].update({
+        "env": {"ANTHROPIC_BASE_URL": upstream.url}, "session_header": "x-owner"}))
+    prof = profile.create("family")
+    store.set_profile_field("family", "provider", "fw")
+    credentials.save_token(prof, "synthetic-token")
+    parent = harness.normalize(harness.SessionDef(name="root", profile="family", cwd=str(tmp_path)))
+    project = transcripts.project_dir(prof.config_dir, parent.cwd)
+    project.mkdir(parents=True, exist_ok=True)
+    (project / f"{parent.conversation_id}.jsonl").write_text("{}")
+    policy = spawn.SpawnPolicy.load()
+    child = spawn.check(policy, {"fork": True}, parent=parent.to_dict(), depth=0, children=0)
+    child = harness.normalize(harness.SessionDef.from_dict({**child, "name": "copy"}))
+    argv, env, _ = harness.build_command(child)
+    assert "--fork-session" in argv
+    assert child.fork_affinity == "root"
+    payload = {"model": "m", "messages": [{"role": "user", "content": "common prefix"}]}
+    _post_with_headers(env["ANTHROPIC_BASE_URL"] + "v1/chat/completions", payload, {})
+    seen = upstream.requests[-1]
+    assert _header(seen["headers"], "x-session-affinity") == "root"
+    assert _header(seen["headers"], "x-owner") == "copy"
+    assert json.loads(seen["body"]) == payload
+    (project / f"{child.conversation_id}.jsonl").write_text("{}")
+    restored = harness.SessionDef.from_dict(child.to_dict())
+    _, again, _ = harness.build_command(restored, restoring=True)
+    assert again["ANTHROPIC_BASE_URL"] == env["ANTHROPIC_BASE_URL"]
+
+
+@pytest.mark.slow_shim
 def test_shim_without_affinity_adds_no_header(upstream, shims):
     _write_fw_provider()
     base = routing.ensure_shim(upstream.url, {}, provider="fw")

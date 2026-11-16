@@ -747,6 +747,15 @@ def test_a_forked_child_launches_on_the_parents_conversation(short_cwd):
     argv, _, _ = harness_mod.build_command(sdef)
     assert argv[argv.index("--resume") + 1] == conversation
     assert "--fork-session" in argv
+    assert sdef.fork_affinity == parent["name"]
+    assert SessionDef.from_dict(sdef.to_dict()).fork_affinity == parent["name"]
+    # Nested copies keep the original family; a normal child starts fresh.
+    nested = spawn.check(_policy(), {"fork": True},
+                         parent={**parent, "fork_affinity": "root"}, depth=0, children=0)
+    assert nested["fork_affinity"] == "root"
+    plain = spawn.check(_policy(), {"fork_affinity": "forged"},
+                        parent={**parent, "fork_affinity": "root"}, depth=0, children=0)
+    assert "fork_affinity" not in plain
     # A fresh id for the copy: the child is restorable, and restoring it
     # reopens its own conversation rather than forking the parent again.
     assert sdef.conversation_id and sdef.conversation_id != conversation

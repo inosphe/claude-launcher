@@ -464,6 +464,22 @@ def test_split_session_path_reads_the_prefix_and_leaves_other_paths_alone():
     assert routing.split_session_path("/s//v1") == (None, "/s//v1")
 
 
+def test_fork_affinity_is_separate_from_the_calling_session_and_does_not_leak():
+    base = routing.local_url(routing.candidate_ports(routing.fingerprint("https://u/", {}))[0])
+    named = routing.session_url(base, "fork", affinity="parent / root")
+    from urllib.parse import urlsplit
+
+    assert routing.split_session_route(urlsplit(named).path + "v1/messages") == (
+        "fork", "parent / root", "/v1/messages")
+    assert routing.session_url(named, "fork") == named
+    assert routing.session_url(named, "unrelated") == base + "s/unrelated/"
+    env = {"ANTHROPIC_BASE_URL": named}
+    routing.apply_session(env, "fork")
+    assert env["ANTHROPIC_BASE_URL"] == named
+    routing.apply_session(env, "unrelated")
+    assert env["ANTHROPIC_BASE_URL"] == base + "s/unrelated/"
+
+
 def test_apply_session_rewrites_only_shim_base_urls():
     shim = routing.local_url(routing.candidate_ports(routing.fingerprint("https://u/", {}))[0])
     env = {"ANTHROPIC_BASE_URL": shim, pi_provider.ENV_BASE_URL: "https://direct.example"}
