@@ -1,0 +1,47 @@
+cflow: 2
+name: improv-category-plan-v2
+kind: procedure
+forkable: true
+description: 카테고리 배치 후보만 계산하고 원세션에 반환하는 읽기 전용 절차.
+params:
+  owner: {type: str, required: true}
+  issue: {type: str, required: true}
+  goal: {type: str, required: true}
+  phase: {type: str, required: true}
+returns:
+  ok: {candidate: dict, note: str}
+nodes:
+  analyze:
+    title: 카테고리 후보 분석
+    prompt: |
+      원세션 `${params.owner}`의 회차 이슈 `${params.issue}`, 목표 `${params.goal}`,
+      호출 시점 `${params.phase}`에 대한 카테고리 후보만 계산한다.
+      이 세션 이름·이슈는 배치 대상이 아니다. 소스·보드·카테고리·임시본을 쓰거나
+      세션을 생성하지 않는다. wrapup_draft/update, category_assign, handoff를
+      호출하지 않는다. 결과는 이 scope의 flow_report로만 반환한다.
+
+      1. category_tree로 현재 workspace·노드·항목을 읽는다. 필요하면
+         category_search와 category_items로 후보의 실제 항목을 확인한다.
+      2. 기존 라벨/별칭에 맞는 가장 구체적인 노드를 우선한다. 같은 상위 주제가
+         최상위에 흩어졌으면 fold, 직접 세션이 넷 이상이면 split, 형제 노드가 넷
+         이상이고 공통 주제가 있으면 group 후보를 검토한다. 공통 주제가 확인되지
+         않으면 구조 변경을 제안하지 않고 사유를 적는다. 새 라벨은 검색으로 중복을
+         확인한다. 여러 변경이 필요하면 원세션이 순서대로 재검토하도록 첫 변경만
+         반환한다. 변경 자체는 실행하지 않는다.
+      3. candidate는 {owner, issue, phase, workspace, payload, evidence}다.
+         owner/issue/phase는 params를 그대로 반환한다. payload는 category_assign의
+         node_id/new/fold/split/group 가운데 하나와 원세션·회차 이슈를 명시한 items,
+         reason으로 구성한다. evidence는 재검증에 필요한 참조 노드·부모·항목의
+         현재 값과 선택 이유다. 원세션의 기존 wrapup 상태는 원세션이 직접 읽는다.
+      4. 도구 불가·판정 불가면 candidate={}와 사유를 반환한다. 원세션이 최신 트리·
+         소유권·중복을 확인한 뒤 적용한다.
+    done_when: 읽기만 수행했고 원세션 식별자·검증 근거를 가진 후보 또는 불가 사유가 반환됐다.
+    returns:
+      ok: {candidate: dict, note: str}
+    effects: [fs.read]
+body:
+  - analyze
+  - return: ok
+    value:
+      candidate: "$result.analyze.value.candidate"
+      note: "$result.analyze.value.note"
