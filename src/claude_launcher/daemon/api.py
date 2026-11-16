@@ -1824,6 +1824,10 @@ def build_app(
     # not -- the Settings card behind improv-worker-remote's remote-setup.
     r.add_get("/api/tools/gh", h_gh_status)
     r.add_get("/api/sessions/{name}/beads", h_session_beads)
+    # The issues this session and its descendant sessions hold, plus their
+    # parent-child neighbours, as one forest — the session's beads tree pane
+    # (claunch-e8nos). Read-only: the pane draws it, the board page writes.
+    r.add_get("/api/sessions/{name}/beads/tree", h_session_beads_tree)
     r.add_post("/api/sessions/{name}/beads", h_session_beads_create)
     # A session's round reports: the index, and the page itself. The index is
     # already inside the beads view above (one panel, one fetch); this route
@@ -20497,6 +20501,19 @@ async def h_session_beads(request: web.Request) -> web.Response:
     manager: SessionManager = request.app["manager"]
     session = manager.get(request.match_info["name"])
     return json_response(await request.app["beads"].session_view(session))
+
+
+async def h_session_beads_tree(request: web.Request) -> web.Response:
+    """The issues this session and its descendants hold, as a forest
+    (claunch-e8nos) — the session's beads tree pane.
+
+    Read-only, and unlike the slice above it reaches past one session: the
+    pane exists so a lead can see what its children are on without opening
+    each of them. The board's own writing routes stay where they are.
+    """
+    manager: SessionManager = request.app["manager"]
+    session = manager.get(request.match_info["name"])
+    return json_response(await request.app["beads"].session_tree(session, manager))
 
 
 async def h_session_beads_create(request: web.Request) -> web.Response:

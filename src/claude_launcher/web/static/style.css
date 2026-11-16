@@ -12444,6 +12444,54 @@ a.category-ref:hover { text-decoration: underline; }
 .wrapup-settled ul { list-style: none; padding: 0; margin: 4px 0 0; }
 .wrapup-settled-row { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; padding: 2px 0; }
 
+/* ---- Session beads tree pane (beads-tree-pane.js, 🗂 beads, claunch-e8nos)
+   ----
+   The forest is drawn as flat rows carrying their depth, not nested divs: the
+   indentation is one class per level, so the scale lives here rather than in
+   inline padding, and a very deep family cannot push the column narrow. The
+   owner chip is the point of the pane — `mine` is this session and `child` is
+   one of its descendants — so it is the only row detail besides the status
+   badge that carries colour. */
+.beads-tree-host {
+  --btree-border: #303843; --btree-muted: #a4afbd; --btree-panel: #1b2028;
+  height: 100%; overflow: auto; padding: 12px 16px; box-sizing: border-box;
+}
+.beads-tree-pane { font-size: 13px; line-height: 1.5; }
+.beads-tree-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6px; flex-wrap: wrap; }
+.beads-tree-title { font-size: 13px; margin: 0; font-weight: 600; }
+.beads-tree-own { font-family: ui-monospace, monospace; font-size: 12px; }
+.beads-tree-board { color: var(--btree-muted); font-size: 12px; }
+.beads-tree-legend { display: flex; gap: 6px; align-items: baseline; margin: 0 0 8px; font-size: 12px; color: var(--btree-muted); flex-wrap: wrap; }
+.beads-tree-muted { color: var(--btree-muted); }
+.beads-tree-error { color: #ff7b72; margin: 4px 0; }
+.beads-tree-truncated { color: #e3b341; margin: 8px 0 0; font-size: 12px; }
+.beads-tree { display: grid; gap: 2px; }
+.beads-tree-row {
+  display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap;
+  padding: 2px 0 2px calc(var(--btree-indent, 0px));
+  border-left: 1px solid var(--btree-border);
+}
+/* The depth scale. Six steps is where indentation stops paying for itself in a
+   ~260px column; past it the rows keep the last step rather than marching off
+   the edge (the pane clamps at BEADS_TREE_MAX_DEPTH). */
+.beads-tree-d0 { --btree-indent: 0px; border-left-color: transparent; }
+.beads-tree-d1 { --btree-indent: 14px; }
+.beads-tree-d2 { --btree-indent: 28px; }
+.beads-tree-d3 { --btree-indent: 42px; }
+.beads-tree-d4 { --btree-indent: 56px; }
+.beads-tree-d5 { --btree-indent: 70px; }
+.beads-tree-d6 { --btree-indent: 84px; }
+.beads-tree-d7 { --btree-indent: 98px; }
+.beads-tree-d8 { --btree-indent: 112px; }
+.beads-tree-id { font-family: ui-monospace, monospace; font-size: 12px; color: var(--issue-open); text-decoration: none; }
+.beads-tree-id:hover { text-decoration: underline; }
+.beads-tree-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.beads-tree-assignee { color: var(--btree-muted); font-size: 11px; font-family: ui-monospace, monospace; }
+.beads-tree-owner { font-size: 11px; padding: 0 6px; border-radius: 10px; border: 1px solid var(--btree-border); color: var(--btree-muted); font-family: ui-monospace, monospace; }
+.beads-tree-owner.mine { border-color: var(--issue-open); color: var(--issue-open); }
+.beads-tree-owner.child { border-color: var(--issue-busy); color: var(--issue-busy); }
+.beads-tree-owner.none { opacity: 0.55; }
+
 /* ---- Session plan pane (plan-pane.js, ☰ plan, claunch-7jzp8) ---- */
 .plan-host {
   --plan-border: #303843; --plan-muted: #a4afbd; --plan-panel: #1b2028;
