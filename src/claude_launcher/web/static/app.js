@@ -557,8 +557,11 @@ function openControlSocket() {
     // And the canvas reattaches the tiles that hold a budget slot, once, here
     // (contract `claunch-canvas-view-mode-e6w1s` 2.2 「1006」): the control
     // socket's own onopen is the one place a canvas comes back, so a tile
-    // carries no retry counter of its own.
-    if (globalThis.CanvasPage) globalThis.CanvasPage.reattach();
+    // carries no retry counter of its own. Guarded: the reduced harnesses
+    // stub CanvasPage without that verb.
+    if (globalThis.CanvasPage && typeof globalThis.CanvasPage.reattach === "function") {
+      globalThis.CanvasPage.reattach();
+    }
   };
   sock.onmessage = (ev) => controlMessage(sock, ev);
   sock.onclose = (ev) => controlClosed(sock, ev);
