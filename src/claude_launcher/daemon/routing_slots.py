@@ -29,8 +29,10 @@ When no entry is left the resolution fails and says why each was dropped.
 Precedence for one spawn: the run's start input (:func:`parse_selection`:
 ``tier:<id>`` or ``PROFILE[:HARNESS][@MODEL]``) -> the slot's setting -> the
 slot's declared default (``session``: the spawning session's own profile,
-nothing passed; or a fixed ``{profile, model, harness}`` such as
-improv-worker-v2's ``delegate`` default ``ds4``/``small``).
+nothing passed; a fixed ``{profile, model, harness}`` such as
+improv-worker-v2's ``delegate`` default ``ds4``/``small``; or ``{model}``
+without a profile -- the spawning session's own profile with a fixed model
+tier, improv-worker-v2's ``reviewer`` default ``large``, claunch-diyqv).
 
 The daemon's former ``delegate_profile`` / ``delegate_model`` keys (the
 "Delegated child session" card, removed by claunch-cvife.1) are moved once
@@ -558,7 +560,9 @@ def resolve(slot_id: str, selection: object = "", *,
 
     Returns ``{"ok", "slot", "source", "mode", "strategy", "tier", "index",
     "profile", "harness", "model", "selector", "skipped", "error"}``. An empty
-    ``profile`` with ``ok`` means: pass no profile (the session's own).
+    ``profile`` with ``ok`` means: pass no profile (the session's own). A
+    non-empty ``model`` alongside an empty ``profile`` is a model tier fixed
+    by a ``{model}`` default (claunch-diyqv) -- pass the model, not a profile.
     """
     doc = store.load() if doc is None else doc
     rng = rng or _random.Random()
@@ -601,6 +605,16 @@ def resolve(slot_id: str, selection: object = "", *,
         default = (decl or {}).get("default") or DEFAULT_SESSION
         if not isinstance(default, dict):
             out.update(ok=True, mode=DEFAULT_SESSION)
+            return out
+        if not str(default.get("profile") or "").strip():
+            # ``{model: large}``: the spawning session's own profile, with a
+            # fixed model tier (claunch-diyqv). No profile is passed, so there
+            # is nothing to check the model against -- the tier is a preset
+            # word the child's harness resolves against the profile it
+            # inherits. ``frontend._routing_slots`` refuses a mapping with
+            # neither profile nor model, so ``model`` is here.
+            out.update(ok=True, mode=DEFAULT_SESSION,
+                       model=str(default.get("model") or "").strip())
             return out
         out["mode"] = MODE_PROFILE
         entries = [dict(default)]

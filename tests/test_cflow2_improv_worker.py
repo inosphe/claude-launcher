@@ -828,6 +828,46 @@ def test_routing_declares_two_human_inputs_off_by_default():
             '--input "${data.inputs.delegate_route}" --json') in prompt
 
 
+def test_the_reviewer_slot_defaults_to_the_large_tier():
+    """claunch-diyqv (사용자 스레드 th-6b3268): reviewer 스폰에 모델 등급 정의를
+    넣고, 아무것도 정하지 않은 회차에서는 `large` 등급으로 떨어지게 한다.
+
+    등급만 적는 형태(`{model: large}`)는 profile을 비워 두는 것이 핵심이다 —
+    이 세션이 어떤 profile로 돌든 리뷰어는 그 profile을 물려받고 등급만 올라간다.
+    """
+    chart = _chart()
+    slot = chart.meta["routing_slots"]["reviewer"]
+    assert slot["default"] == {"model": "large"}
+    assert "profile" not in slot["default"]
+    # the slot carries a model at all -- `model: false` said the fixed choice
+    # had no model to pass, which contradicted the default above
+    assert slot["model"] is True
+    assert slot["input"] == "reviewer_route"
+    # an untouched run falls back to this declaration, so the tier reaches the
+    # spawn without anyone setting it
+    assert "`large` 등급" in " ".join(slot["help"].split())
+
+
+def test_reviewer_ensure_passes_the_model_even_with_no_selector():
+    """`{model: large}` resolves to an empty selector and a non-empty model
+    (routing_slots.resolve). The prose used to say "selector is empty: leave
+    the profile field out", full stop — a spawn that then dropped the model
+    too would leave this round's whole change unreachable at runtime. The one
+    resolve call stays once per spawn (`--dry-run` for the 0-exception probe),
+    so the rotation cursor still moves once (claunch-cvife.1's lesson).
+    """
+    chart = _chart()
+    [prompt] = [n.get("prompt") for nid, n in chart.nodes.items()
+                if nid.rsplit("/", 1)[-1] == "reviewer-ensure"]
+    text = " ".join(prompt.split())
+    assert "selector`가 비었으면 이 필드를 넣지 않는다" in text  # profile still omitted
+    assert "그래도 `model`이 있으면 `model` 필드에는 그 값을 넣는다" in text
+    assert "`{model: large}`" in text
+    # the double-resolve discipline is unchanged
+    assert "--dry-run" in text
+    assert "스폰 한 번에 한 번만 부른다" in text
+
+
 def test_routing_without_a_gate_follows_the_plans_recommendation(tmp_path, monkeypatch):
     from claude_launcher.cflow2 import runtime
 

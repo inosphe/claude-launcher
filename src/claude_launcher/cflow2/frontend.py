@@ -1812,8 +1812,12 @@ def _gates(ctx, file: str, doc: Any) -> Optional[Dict[str, Any]]:
 #: Keys of one ``routing_slots:`` entry (claunch-cvife.1).
 ROUTING_SLOT_KEYS = ("label", "help", "input", "model", "default")
 #: What a slot falls back to with no run input and no setting: ``session``
-#: (the spawning session's own profile -- no profile is passed) or a fixed
-#: ``{profile, model?, harness?}`` mapping (the built-in default).
+#: (the spawning session's own profile -- no profile is passed) or a
+#: ``{profile?, model?, harness?}`` mapping (the built-in default). A mapping
+#: without ``profile`` keeps the spawning session's own profile and only fixes
+#: the model -- ``{model: large}`` is "this session's profile, large tier"
+#: (claunch-diyqv). ``harness`` alone is refused: a harness is a property of a
+#: profile, so it names nothing without one.
 ROUTING_SLOT_SESSION = "session"
 ROUTING_SLOT_ENTRY_KEYS = ("profile", "model", "harness")
 ROUTING_SLOT_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
@@ -1829,7 +1833,9 @@ def _routing_slots(ctx, file: str, doc: Any,
     whose value overrides the setting -- it must be a declared string input),
     ``model`` (whether a fixed profile carries a model too; default true) and
     ``default`` (``session``, the default, or a ``{profile, model, harness}``
-    mapping -- the built-in fallback).
+    mapping -- the built-in fallback). A mapping may omit ``profile`` to keep
+    the spawning session's own profile and fix only the model:
+    ``{model: large}`` is "this session's profile, large tier" (claunch-diyqv).
     """
     raw = doc.get("routing_slots")
     if raw is None:
@@ -1868,8 +1874,18 @@ def _routing_slots(ctx, file: str, doc: Any,
             _check_keys(ctx, file, default, ROUTING_SLOT_ENTRY_KEYS, f"{what}.default")
             if not all(isinstance(default.get(k, ""), str) for k in ROUTING_SLOT_ENTRY_KEYS):
                 raise ctx.err(file, sline, f"{what}.default: profile, model and harness are text")
-            if not str(default.get("profile") or "").strip():
-                raise ctx.err(file, sline, f"{what}.default: a profile is required")
+            profile = str(default.get("profile") or "").strip()
+            if not profile and not str(default.get("model") or "").strip():
+                # No profile and no model names nothing: ``{}`` (or a bare
+                # ``harness``, which is a property of a profile) is the same
+                # as asking for the spawning session with nothing changed --
+                # write ``session`` for that.
+                raise ctx.err(file, sline, f"{what}.default: name a profile, a model, "
+                                           f"or 'session' (a mapping with neither "
+                                           f"profile nor model says nothing)")
+            if not profile and str(default.get("harness") or "").strip():
+                raise ctx.err(file, sline, f"{what}.default: a profile is required to "
+                                           f"name a harness")
             default = {k: str(default[k]).strip() for k in ROUTING_SLOT_ENTRY_KEYS
                        if str(default.get(k) or "").strip()}
         elif default != ROUTING_SLOT_SESSION:

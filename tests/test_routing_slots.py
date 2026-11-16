@@ -82,7 +82,15 @@ def test_a_slot_without_a_default_is_the_spawning_session():
     ("  child: {help: x}\n", "label is required"),
     ("  child: {label: x, input: nope}\n", "is not a declared input"),
     ("  child: {label: x, model: maybe}\n", "model must be true or false"),
-    ("  child: {label: x, default: {model: small}}\n", "a profile is required"),
+    ("  child: {label: x, default: {}}\n", "name a profile, a model, or 'session'"),
+    # a harness without a profile says nothing about which profile it is on,
+    # even when a model is fixed
+    ("  child: {label: x, default: {harness: codex}}\n",
+     "name a profile, a model, or 'session'"),
+    ("  child: {label: x, default: {model: large, harness: codex}}\n",
+     "a profile is required to name a harness"),
+    ("  child: {label: x, default: {profile: '', model: ''}}\n",
+     "name a profile, a model, or 'session'"),
     ("  child: {label: x, default: elsewhere}\n", "default must be 'session'"),
     ("  child: {label: x, colour: red}\n", "colour"),
 ])
@@ -90,6 +98,14 @@ def test_a_bad_declaration_is_refused(slots, needle):
     with pytest.raises(frontend.FrontendError) as exc:
         frontend.compile_text(_flow(slots))
     assert needle in str(exc.value)
+
+
+def test_a_default_may_fix_only_the_model():
+    # claunch-diyqv: {model: large} is "this session's own profile, large
+    # tier". The profile is left out on purpose -- the reviewer slot keeps
+    # whatever profile the spawning session runs.
+    chart = frontend.compile_text(_flow("  child: {label: Child, default: {model: large}}\n"))
+    assert chart.meta["routing_slots"]["child"]["default"] == {"model": "large"}
 
 
 def test_a_slot_input_must_be_a_string_input():
@@ -104,7 +120,10 @@ def test_the_three_first_slots_are_declared_by_the_packaged_workflows(home):
     assert {DELEGATE, REVIEWER, WATCH} <= set(declared)
     assert declared[DELEGATE]["default"] == {"profile": "ds4", "model": "small"}
     assert declared[DELEGATE]["input"] == "delegate_route"
-    assert declared[REVIEWER]["default"] == "session"
+    # claunch-diyqv: the reviewer keeps the spawning session's profile and
+    # fixes the model tier, so a review runs on a large-tier model by default.
+    assert declared[REVIEWER]["default"] == {"model": "large"}
+    assert declared[REVIEWER]["model"] is True
     assert declared[REVIEWER]["input"] == "reviewer_route"
     assert declared[WATCH]["default"] == "session"
 
@@ -255,6 +274,34 @@ def test_a_default_profile_that_does_not_exist_is_an_error(home):
 def test_a_session_default_answers_no_profile(home):
     got = rs.resolve(REVIEWER, decl=DECL_SESSION)
     assert got["ok"] and got["source"] == "default" and got["profile"] == ""
+    assert got["mode"] == rs.DEFAULT_SESSION and got["model"] == ""
+
+
+def test_a_model_only_default_answers_that_model_and_no_profile(home):
+    # claunch-diyqv: {model: large} keeps the spawning session's profile and
+    # fixes the tier. No profile is passed, so ``selector`` stays empty -- a
+    # spawn that reads selector alone must still see the model.
+    got = rs.resolve(REVIEWER, decl={"default": {"model": "large"}})
+    assert got["ok"] and got["source"] == "default"
+    assert got["mode"] == rs.DEFAULT_SESSION
+    assert (got["profile"], got["harness"], got["selector"]) == ("", "", "")
+    assert got["model"] == "large"
+
+
+def test_a_model_only_default_does_not_need_the_profile_to_exist(home):
+    # Nothing is resolved against a profile: the tier word is a preset the
+    # child's own harness reads. A stale profile name cannot make this fail.
+    got = rs.resolve(REVIEWER, decl={"default": {"model": "large"}})
+    assert got["ok"] and not got["error"]
+
+
+def test_the_packaged_reviewer_slot_resolves_to_the_large_tier(home):
+    # The declaration the shipped workflow carries, through the real resolve:
+    # the value a reviewer spawn gets with no run input and no setting.
+    decl = rs.declared()[REVIEWER]
+    got = rs.resolve(REVIEWER, decl=decl)
+    assert got["ok"] and got["source"] == "default"
+    assert (got["selector"], got["model"]) == ("", "large")
 
 
 def test_the_setting_beats_the_default_and_the_input_beats_both(home):
@@ -433,6 +480,9 @@ def test_the_api_lists_declared_slots_with_a_preview(home):
     assert rows[DELEGATE]["setting"] is None
     assert rows[DELEGATE]["preview"]["ok"] and rows[DELEGATE]["preview"]["selector"] == "ds4"
     assert rows[REVIEWER]["preview"]["source"] == "default"
+    # claunch-diyqv: the card's preview must carry the model it fixed, or the
+    # page cannot show that the default tier is large.
+    assert (rows[REVIEWER]["preview"]["selector"], rows[REVIEWER]["preview"]["model"]) == ("", "large")
     assert body["modes"] == list(rs.MODES) and body["strategies"] == list(rs.STRATEGIES)
     assert "ds4" in body["profiles"]
 
