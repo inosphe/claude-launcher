@@ -307,7 +307,7 @@ def test_nothing_in_the_milestone_cli_answers_a_decision():
     verbs = set(p._subparsers._group_actions[0].choices["milestone"]
                 ._subparsers._group_actions[0].choices)
     assert verbs == {"epic", "state", "ready", "assign", "integrate", "fail",
-                     "decision", "hold", "adopt", "confirm", "worktree", "planner",
+                     "decision", "hold", "adopt", "outside", "confirm", "worktree", "planner",
                      "build", "land", "freeze", "base", "gds6"}
     assert not verbs & {"answer", "approve", "reject", "skip", "next"}
 
@@ -964,3 +964,113 @@ def test_in_pr_mode_the_integration_branch_is_cut_from_the_remote_master(tmp_pat
     out = json.loads(capsys.readouterr().out)
     assert out["head"] == remote_tip and out["landing"]["mode"] == "pr"
     assert git(main, "rev-parse", "master") != remote_tip  # local master untouched
+
+
+# --------------------------------------------------------------------------- #
+# files outside the packet allowlist, and partial vs unverified (claunch-84jf1)
+# --------------------------------------------------------------------------- #
+
+DESIGN_S2 = ("DESIGN run.1 @ abc1234\n설계 기준 — 실측 x · 브랜치 w · 커밋 abc1234\n"
+             "  허용 파일: Source/Game/MasterCharacter.cpp, Source/Game/Dodge/*.h\n"
+             "  허용 파일: 미지정")
+
+
+def _outside_board(**planner):
+    b = milestone_board(planner={**PLANNER, **planner})
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    milestone.assign(b, NAME, "s2", "w2", concurrency=2)
+    b.comment("s2", DESIGN_S2)
+    return b
+
+
+def test_the_allowlist_is_the_design_comments_lines_and_the_recorded_outside_files():
+    b = _outside_board()
+    b.comment("s2", "OUTSIDE ALLOWLIST: Config/Input.ini — 회피 키 (by w2)")
+    assert milestone.allowlist_of(b, "s2") == [
+        "Source/Game/MasterCharacter.cpp", "Source/Game/Dodge/*.h", "Config/Input.ini"]
+
+
+def test_an_outside_file_no_one_else_holds_is_recorded_and_allowed():
+    b = _outside_board(excluded_globs="Source/Game/Generated/**")
+    out = milestone.outside(b, NAME, "s1", [".\\Source\\Game\\Hud.cpp"], "HUD 바인딩",
+                            by="w1")
+    assert out["result"] == "recorded" and out["paths"] == ["Source/Game/Hud.cpp"]
+    assert b.rows["s1"]["comments"][-1] == \
+        "OUTSIDE ALLOWLIST: Source/Game/Hud.cpp — HUD 바인딩 (by w1)"
+    # What s1 recorded is now s1's allowlist: s2 cannot take the same file.
+    again = milestone.outside(b, NAME, "s2", ["Source/Game/Hud.cpp"], "x")
+    assert again["result"] == "overlap" and again["overlaps"][0]["scope"] == "s1"
+
+
+def test_a_file_in_another_in_progress_scopes_allowlist_is_an_overlap_and_nothing_is_written():
+    b = _outside_board(excluded_globs="none")
+    before = len(b.writes())
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/MasterCharacter.cpp",
+                                            "Source/Game/Dodge/Roll.h"], "dodge 바인딩")
+    assert out["result"] == "overlap"
+    assert {(o["path"], o["scope"], o["assignee"]) for o in out["overlaps"]} == {
+        ("Source/Game/MasterCharacter.cpp", "s2", "w2"),
+        ("Source/Game/Dodge/Roll.h", "s2", "w2")}
+    assert len(b.writes()) == before
+
+
+def test_closed_deferred_and_unassigned_scopes_hold_no_files():
+    b = _outside_board(excluded_globs="none")
+    b.comment("s3", DESIGN_S2)        # s3 is unassigned
+    for status in ("closed", "deferred"):
+        b.rows["s2"]["status"] = status
+        out = milestone.outside(b, NAME, "s1", ["Source/Game/MasterCharacter.cpp"], "r")
+        assert out["result"] == "recorded", status
+        b.rows["s1"]["comments"].pop()
+
+
+def test_an_excluded_glob_refuses_from_the_epic_or_the_flag():
+    b = _outside_board(excluded_globs="Source/Game/Generated/**, *.uasset")
+    out = milestone.outside(b, NAME, "s1", ["Content/Hero.uasset"], "r")
+    assert out["result"] == "excluded" and out["excluded"][0]["glob"] == "*.uasset"
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/AllComponents.h"], "r",
+                            excluded=["Source/Game/All*.h"])
+    assert out["result"] == "excluded"
+    assert not any(t.startswith("OUTSIDE") for t in b.rows["s1"]["comments"])
+
+
+def test_unknown_excluded_globs_hold_and_name_the_planner_edit():
+    b = _outside_board()   # PLANNER has no excluded_globs
+    out = milestone.outside(b, NAME, "s1", ["Source/Game/Hud.cpp"], "r")
+    assert out["result"] == "unknown"
+    assert "--set excluded_globs=" in out["why"]
+    # A flag makes them known; ``none`` on the epic declares an empty set.
+    assert milestone.outside(b, NAME, "s1", ["Source/Game/Hud.cpp"], "r",
+                             excluded=["*.uasset"])["result"] == "recorded"
+    milestone.set_planner(b, NAME, {"excluded_globs": "none"}, by="s9")
+    assert milestone.outside(b, NAME, "s1", ["Source/Game/Other.cpp"], "r")["result"] \
+        == "recorded"
+
+
+def test_outside_needs_paths_and_a_reason():
+    b = _outside_board(excluded_globs="none")
+    with pytest.raises(milestone.MilestoneError, match="--paths"):
+        milestone.outside(b, NAME, "s1", [" "], "r")
+    with pytest.raises(milestone.MilestoneError, match="--reason"):
+        milestone.outside(b, NAME, "s1", ["a.cpp"], "  ")
+
+
+def test_the_outside_verb_exits_one_on_a_refusal(monkeypatch, capsys):
+    b = _outside_board(excluded_globs="none")
+    assert _cli(monkeypatch, b, "outside", "s1", "--spec", NAME, "--paths",
+                "Source/Game/MasterCharacter.cpp", "--reason", "r", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["result"] == "overlap"
+    assert _cli(monkeypatch, b, "outside", "s1", "--spec", NAME, "--paths",
+                "a.cpp,b.cpp", "--reason", "r", "--by", "w1") == 0
+    assert capsys.readouterr().out.strip() == "s1: recorded"
+    assert b.rows["s1"]["comments"][-1] == "OUTSIDE ALLOWLIST: a.cpp, b.cpp — r (by w1)"
+
+
+def test_an_unverified_result_merges_and_names_what_the_build_must_confirm(repo):
+    b = milestone_board()
+    milestone.assign(b, NAME, "s1", "w1")
+    out = _integrate(b, repo, "test -f b.txt && test -f c.txt",
+                     unverified="컴파일 — 이 머신에 MSVC 없음")
+    assert out["result"] == "merged" and out["unverified"] == "컴파일 — 이 머신에 MSVC 없음"
+    assert b.rows["s1"]["status"] == "closed"
+    assert b.rows["s1"]["comments"][-1].endswith("\n- unverified: 컴파일 — 이 머신에 MSVC 없음")

@@ -161,3 +161,25 @@ def test_the_scheduler_builds_confirms_lands_and_freezes_after_integration():
     assert "`claunch milestone fail` 을 부르지 않는다" in build
     land = " ".join(str(nodes["land"].props["prompt"]).split())
     assert "push pending: n commits" in land and "--new-pr" in land
+
+
+def test_outside_allowlist_partial_and_the_hold_card_are_in_the_prose():
+    """claunch-84jf1: an edit outside the packet allowlist goes through
+    ``claunch milestone outside``; partial is an unfinished function and an
+    environment limit travels as ``unverified``; a hold card names a
+    recommendation and who does what."""
+    nodes = chart("milestone-scope-v2").nodes
+    build = " ".join(str(nodes["build"].props["prompt"]).split())
+    assert "claunch milestone outside ${params.issue}" in build
+    for word in ("recorded", "excluded", "overlap", "unknown", "unverified", "MSVC"):
+        assert word in build
+    design = " ".join(str(nodes["design"].props["prompt"]).split())
+    assert "허용 파일" in design
+    for name in ("milestone-scope-v2", "milestone-worker-v2"):
+        assert "unverified: str" in " ".join(text(name).split())
+    assert 'unverified: "$result.build.value.unverified"' in text("milestone-scope-v2")
+    dispatch = " ".join(str(chart("milestone-scheduler-v2").nodes["dispatch"]
+                            .props["prompt"]).split())
+    for want in ("--unverified", "권장안", "(권장)", "누가 무엇을 하는가",
+                 "claunch beads create", "-t blocks", "허용 파일 밖 보고"):
+        assert want in dispatch, want

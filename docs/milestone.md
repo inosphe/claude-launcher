@@ -62,14 +62,15 @@ argparse 오류는 2.
 | `state [--concurrency N]` | `next` 와 범위 분류(closed, deferred, decision, reconcile, held, active, ready, blocked) |
 | `ready` | 고정 조회의 결과 |
 | `assign <범위> --to <워커>` | ready 인 범위 하나에 assignee 와 배정 코멘트. 동시 수를 넘으면 거절 |
-| `integrate <범위> --worktree <dir> --worker-sha <sha> --base-sha <sha> [--partial] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test` 하나에서 읽는다 |
+| `integrate <범위> --worktree <dir> --worker-sha <sha> --base-sha <sha> [--partial] [--unverified <확인 못 한 것>] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test` 하나에서 읽는다. `--partial` 은 기능 미완, `--unverified` 는 검증 환경 제한(9절) |
 | `fail <범위> --kind worker\|candidate\|unreachable --detail ...` | 실패 하나 기록, 한도면 미룸 |
 | `decision <범위> --url <주소> [--reason ...]` / `--clear` | 결정 대기 표시와 해제 |
 | `hold <범위> --reason <묻는 것>` / `--release [--reason <답 요지>]` | 사용자 질문 동안의 보류와 해제(6절) |
 | `adopt <범위> --commits <SHA...> --by <사람>` | 배정 전 커밋 채택의 사용자 승인 기록(6절) |
+| `outside <범위> --paths <파일...> --reason <이유> [--excluded <glob>]` | 허용 파일 밖 수정의 판정과 기록(9절). `recorded` 면 `OUTSIDE ALLOWLIST` 코멘트를 남기고 exit 0, `excluded`·`overlap`·`unknown` 이면 아무것도 쓰지 않고 exit 1 |
 | `confirm [--head <sha>]` | 모든 범위가 닫혔을 때만 「한 판 확인」 요청. 요청 코멘트에 `- build:` 줄(통과 또는 build not run). 에픽에 build_command 가 있으면 같은 HEAD 의 빌드가 통과해야 한다 |
 | `worktree --dir <dir>` | planner 의 repo 에서 통합 브랜치 워크트리를 만들거나 재사용. 묶음의 `LANDING MODE` 를 처음 한 번 남긴다. 새 통합 브랜치는 그 모드의 기준 master 에서 자른다(pr 이면 fetch 뒤 원격 기준 브랜치) |
-| `planner [--set KEY=VALUE ...] [--by <세션>]` | 에픽의 planner 값을 보인다. `--set` 은 `candidate_test`·`command`·`server`·`repo`·`base_branch`·`integration_branch`·`landing`·`build_command`·`remote` 를 고치고 `PLANNER CHANGED` 코멘트를 남긴다. `landing` 은 `local`·`pr` 만 받는다. `--by` 기본값은 `CLAUNCH_SESSION` 이고 비면 거절한다 |
+| `planner [--set KEY=VALUE ...] [--by <세션>]` | 에픽의 planner 값을 보인다. `--set` 은 `candidate_test`·`command`·`server`·`repo`·`base_branch`·`integration_branch`·`landing`·`build_command`·`remote`·`excluded_globs` 를 고치고 `PLANNER CHANGED` 코멘트를 남긴다. `landing` 은 `local`·`pr` 만 받는다. `--by` 기본값은 `CLAUNCH_SESSION` 이고 비면 거절한다 |
 | `build --worktree <dir>` | 엔진 빌드(8절). 에픽에 build_command 가 없으면 돌지 않는다(not-run). 실패면 exit 1 |
 | `land --worktree <dir> [--new-pr]` | master 반영(8절). 「한 판 확인」이 닫혀야 돈다. exit 0 은 landed·pr-open |
 | `freeze [--by <세션>]` | `MILESTONE ON MASTER` 뒤 gds6 에 결과 동결 요청 |
@@ -124,8 +125,8 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
 
 ## 3. 병합 (`integrate`)
 
-1. 범위가 일부만 끝났거나(`--partial`) `reconcile`·`decision-wait`·`hold` 라벨이 있으면
-   아무것도 쓰지 않고 `held` 로 끝난다.
+1. 범위의 기능이 일부만 끝났거나(`--partial`) `reconcile`·`decision-wait`·`hold` 라벨이 있으면
+   아무것도 쓰지 않고 `held` 로 끝난다. 검증 환경 제한(`--unverified`)은 여기에 들지 않는다.
 2. 스케줄러의 워크트리가 통합 브랜치에 있고 추적 파일 변경이 없는지 확인한다.
 2a. 워커 자신의 커밋(`<통합 HEAD>..<워커 결과>`) 가운데 작성 시각(author date)이 그 범위의
    마지막 `MILESTONE ASSIGNED` 코멘트 시각보다 60초(`ASSIGN_SLACK`) 넘게 앞선 것이 있고
@@ -179,11 +180,11 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
 | 노드 | 하는 일 |
 |---|---|
 | `rebase` | 워커 몫의 planner `repo` 워크트리(`$CLAUNCH_SCRATCH/scope-<범위>`)에 통합 브랜치 끝에서 작업 브랜치를 새로 만든다. 그 SHA 가 설계 기준. 세션 cwd(같은 명세의 워커들이 함께 쓰는 workspace)에서는 브랜치를 바꾸지 않는다(claunch-1yeul) |
-| `design` | `G design` → `G wait`(`G` = `claunch milestone gds6 --spec <명세>`). 3(결정 대기)이면 설계 진행 화면 주소를 스케줄러에게 보내고 다시 기다린다. 2(연결 불가)는 스케줄러에게 따로 알린다. 6(열린 옛 실행)이나 409 거절이면 옛 실행을 이어 쓰지 않고 출력 그대로 스케줄러에게 「설계 거절」로 올린 뒤 사용자의 답(새 설계 / 재사용 `<run id>`)을 기다린다. 0 이면 `G status` 의 설계 기준 줄을 읽고, 실측·브랜치·프레임 판이 이번 값과 다르면 같은 식으로 올린다. 그다음 `G packet`. 범위 일감에 `DESIGN <run id> @ <설계 기준 커밋>` 과 설계 기준 줄 코멘트 하나 |
-| `build` | 구현·시험. 결과 커밋은 이 런에서 새로 만든다. 이미 있는 커밋을 넣으려면 스케줄러를 거쳐 사용자 승인을 받는다. 범위 밖 전제를 발견하면 선행 이슈를 만들어 범위를 막고 `blocked` 로 돌아간다 |
+| `design` | `G design` → `G wait`(`G` = `claunch milestone gds6 --spec <명세>`). 3(결정 대기)이면 설계 진행 화면 주소를 스케줄러에게 보내고 다시 기다린다. 2(연결 불가)는 스케줄러에게 따로 알린다. 6(열린 옛 실행)이나 409 거절이면 옛 실행을 이어 쓰지 않고 출력 그대로 스케줄러에게 「설계 거절」로 올린 뒤 사용자의 답(새 설계 / 재사용 `<run id>`)을 기다린다. 0 이면 `G status` 의 설계 기준 줄을 읽고, 실측·브랜치·프레임 판이 이번 값과 다르면 같은 식으로 올린다. 그다음 `G packet`. 범위 일감에 `DESIGN <run id> @ <설계 기준 커밋>` 과 설계 기준 줄, 패킷의 「허용 파일: …」 줄 코멘트 하나 |
+| `build` | 구현·시험. 결과 커밋은 이 런에서 새로 만든다. 이미 있는 커밋을 넣으려면 스케줄러를 거쳐 사용자 승인을 받는다. 범위 밖 전제를 발견하면 선행 이슈를 만들어 범위를 막고 `blocked` 로 돌아간다. 허용 파일 밖 파일은 고치기 전에 `outside` 로 판정받는다. 기능 미완은 `partial`, 검증 환경 제한은 `unverified` 로 보고한다(9절) |
 
 돌려주는 값: 범위 id, 워커 결과 SHA, 설계 기준 SHA(`base_sha` — 설계 기준 줄의 커밋. rebase 의
-SHA 가 아니다), 작업 출발점(`start_sha` — rebase 의 SHA), 설계 id, partial, 소요 시간(초),
+SHA 가 아니다), 작업 출발점(`start_sha` — rebase 의 SHA), 설계 id, partial, unverified, 소요 시간(초),
 컨텍스트 사용량, 세부 일감 수.
 
 ### gds6 호출의 종료 코드 — planner 계약 v2
@@ -320,3 +321,19 @@ already m`, 오류 응답이면 `MILESTONE FREEZE REFUSED: HTTP <코드>` 를 �
 시험: `tests/test_milestone.py` 의 claunch-mrfkg 절(모드마다 정상 경로와 빌드 실패, pr 의 병합
 없이 닫힘, landing 값이 없는 에픽, squash 병합의 master 커밋, 동결 호출), `tests/test_milestone_workflows.py`,
 `tests/test_workspec_milestone.py`(내보내기 값이 에픽과 Fleet 표시에 닿는다).
+
+## 9. 허용 파일 밖 수정, partial 사유, hold 카드 (claunch-84jf1)
+
+gds6 R4 의 범위 sz-l86.1 은 회피(dodge) 입력 바인딩이 패킷 허용 파일 밖의
+`MasterCharacter.cpp` 에 있어 partial 로 멈췄다(th-0eeefa, th-1a6429 m-8db08c13 의 제안 1·3·4).
+`integrate` 는 허용 파일을 검사하지 않는다. 허용 파일은 워커의 약속이었고, 그 밖의 파일이
+필요할 때의 규칙이 없었다.
+
+| 항목 | 규칙 |
+|---|---|
+| 허용 파일 기록 | scope 런의 `DESIGN` 코멘트가 패킷의 「허용 파일: …」 줄을 그대로 싣는다. `OUTSIDE ALLOWLIST` 코멘트의 경로도 그 범위의 허용 파일로 센다(`milestone.allowlist_of`) |
+| 허용 파일 밖 수정 | 워커가 고치기 전에 `outside` 를 부른다. 경로가 excluded_globs 에 걸리면 `excluded`, 배정되고 닫히지 않은(미룸 제외) 다른 범위의 허용 파일과 겹치면(같은 경로나 glob 일치) `overlap`, 에픽 planner 에 `excluded_globs` 가 없고 `--excluded` 도 없으면 `unknown` 이다. 셋 다 아니면 `recorded` — 코멘트를 남기고 워커가 진행한다. 나머지 셋은 아무것도 쓰지 않고, 워커가 스케줄러에게 보내면 스케줄러가 hold 하고 묻는다 |
+| excluded_globs 의 출처 | 계획 도구 workspace 스캔 규칙의 `excluded_globs` 다. claunch 는 그 값을 계획 도구에서 읽지 않으므로 사람이 에픽에 `planner --set excluded_globs=<glob, ...>` 로 기록한다. 비어 있음은 `none` 으로 적는다 |
+| partial 사유 | 기능 미완(패킷의 일감·완료 정의 가운데 구현하지 못한 것)만 `partial` 이다. 검증 환경 제한(워커 머신에 cmake·MSVC 없음)은 `unverified` 로 보고하고 hold 없이 병합된다. `MILESTONE MERGED` 코멘트의 `- unverified:` 줄을 엔진 빌드 단계가 확인한다 |
+| hold 카드 | 스케줄러의 thread_ask 는 권장안 한 줄과 「(권장)」 선택지를 첫 번째에 두고, 선택지마다 실행 주체(스케줄러·워커·사람)와 할 일을 적는다. 「후속 이슈로 분리」는 스케줄러가 후속 범위 생성(`beads create --parent <에픽>`), 확인 chore 의 의존 추가, hold 해제, `--partial` 없는 integrate 로 범위 종료까지 한다 |
+
