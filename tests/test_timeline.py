@@ -484,6 +484,45 @@ def test_session_lanes_follow_the_spawn_tree_and_band_by_category(tmp_path):
     assert [d["lane"] for d in view["decisions"]] == ["session:w2"]
 
 
+def test_lanes_carry_their_spawn_parent_and_category_path(tmp_path):
+    """The page's tier walk (user, th-352803 2026-11-16) measures a distance
+    between lanes: the spawn path plus the category path. Both are sent per
+    lane because the page cannot derive them -- ``parent`` is the ordering
+    parent and only exists inside one band, and the band name is the joined
+    path string. A child filed under a different category than the session
+    that spawned it therefore still reports that session as ``spawn_parent``;
+    that crossing is exactly the jump the band-only order could not fix."""
+    from claude_launcher.timeline.projection import build_view
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    led.put_ref("sessions", "lead", _session(None, issue="x-1"))
+    led.put_ref("sessions", "kid", _session("lead", issue="x-2"))
+    led.put_ref("sessions", "solo", _session(None))
+    led.put_ref("refs", "issues", {
+        "x-1": {"id": "x-1", "title": "leader issue", "parent": None},
+        "x-2": {"id": "x-2", "title": "worker issue", "parent": None},
+    })
+    led.put_ref("refs", "meshes", [])
+    led.put_ref("refs", "categories", {
+        "issue:x-1": {"label": "gates", "path": ["cflow-v2", "gates"]},
+        "issue:x-2": {"label": "web", "path": ["dashboard", "web"]},
+    })
+    led.upsert_events([_decision("qa:q1", "kid")])
+
+    view = build_view(led, 24, {}, {}, focus=False, group="session")
+    lanes = {l["id"]: l for b in view["bands"] for l in b["lanes"]}
+    assert lanes["session:lead"]["category_path"] == ["cflow-v2", "gates"]
+    assert lanes["session:kid"]["category_path"] == ["dashboard", "web"]
+    assert lanes["session:solo"]["category_path"] == [], "미분류 has no path"
+    assert lanes["session:kid"]["spawn_parent"] == "session:lead", (
+        "the spawn parent survives the band boundary")
+    assert lanes["session:kid"]["parent"] is None, (
+        "the ordering parent is still only the in-band one")
+    assert lanes["session:lead"]["spawn_parent"] is None
+    # the walk reads the row order off the bands; a lane's own band is unchanged
+    assert [b["name"] for b in view["bands"]][-1] == "미분류"
+
+
 def test_the_issue_tree_modes_keep_the_issue_lane(tmp_path):
     """``pm`` and ``cat`` are unchanged: the lane is the beads issue, not the
     session, so a caller that asks for the old view still gets it."""

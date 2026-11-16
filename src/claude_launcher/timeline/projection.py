@@ -409,7 +409,10 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
             name = UNCATEGORIZED if lane_mode == "session" else NO_ISSUE
         else:
             name = "기타"
-        band_of[root] = (name, bool(cat))
+        # ``path`` is the category node's path ([] when nothing filed): the
+        # page's tier walk measures a category gap from it (claunch-rtkda).
+        band_of[root] = (name, bool(cat),
+                         list(cat.get("path") or [cat.get("label")]) if cat else [])
         b = bands.setdefault(name, {"name": name, "roots": [], "open": 0, "last": t_from,
                                     "first_open": None, "categorized": bool(cat)})
         b["roots"].append(root)
@@ -640,6 +643,10 @@ def _session_bands(lanes, stat, label, project_of, sessions, mesh_of, mesh_membe
                     for n in lanes[lid]["sessions"] for m in mesh_of.get(n, [])[:1]), default=5)
 
     edges = set()
+    # The spawn parent of each lane, kept apart from ``edges``: ordering uses
+    # an edge only inside one band (:673), but the page's tier walk measures
+    # distance across bands too, so it needs the parent itself (claunch-rtkda).
+    spawn_par: Dict[str, str] = {}
     for name, doc in sessions.items():
         lid = f"session:{name}"
         if lid not in lanes:
@@ -652,6 +659,7 @@ def _session_bands(lanes, stat, label, project_of, sessions, mesh_of, mesh_membe
             a = f"session:{par}"
             if a in lanes and a != lid:
                 edges.add((a, lid))
+                spawn_par.setdefault(lid, a)
 
     first_open: Dict[str, str] = {}
     for ev in events:
@@ -692,6 +700,8 @@ def _session_bands(lanes, stat, label, project_of, sessions, mesh_of, mesh_membe
             l = lanes[lid]
             ps = [p for p in inc[lid] if p in depth]
             b_lanes.append({"id": lid, "depth": depth[lid], "parent": ps[0] if ps else None,
+                            "spawn_parent": spawn_par.get(lid),
+                            "category_path": band_of.get(lid, (UNCATEGORIZED, False, []))[2],
                             "sessions": l["sessions"], "open": stat(lid)["open"],
                             "project": project_of(lid), **label(l)})
         n_open = sum(stat(x)["open"] for x in members)

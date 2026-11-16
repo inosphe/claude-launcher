@@ -165,6 +165,7 @@ function restoreCursor() {
     // the walk was left on the 「표시 기간 이전부터 대기」 block (th-e526d4)
     if (!walkList(false).backlog) return false;
     st.selBacklog = true; st.selected = null; st.selectedLane = null;
+    st.walkAnchorLane = null;
     renderPanel(); render();
     return true;
   }
@@ -176,6 +177,7 @@ function restoreCursor() {
       if (oi >= 0) st.cursorIdx = oi;
       st.selected = saved.key;
       st.selectedLane = d.lane;
+      st.walkAnchorLane = null;   // a restored cursor starts a fresh walk
       renderPanel(); render();
       revealLane(d.lane);
       return true;
@@ -183,6 +185,7 @@ function restoreCursor() {
   }
   if (saved.lane && laneLabel(saved.lane)) {
     st.selected = null; st.selectedLane = saved.lane;
+    st.walkAnchorLane = null;
     renderPanel(); render();
     revealLane(saved.lane);
     return true;
@@ -215,6 +218,7 @@ const st = {
   focus: true, active: 24, group: "session", cap: 40, showFolded: false,
   hidden: false,   // the selection is not in the view the current filter returns
   layout: null, drag: null,
+  walkAnchorLane: null,  // the lane the walk in progress measures from (pinned at its first move)
 };
 
 /* ---------- the walk (user, th-e526d4 2026-11-15) ----------
@@ -237,9 +241,129 @@ function walkList(openOnly = false) {
 }
 function walkStops(openOnly = false) {
   const { backlog, inside } = walkList(openOnly);
-  return (backlog.length ? [{ k: "backlog" }] : []).concat(inside.map((d) => ({ k: "dec", d })));
+  const lanes = walkLanes();
+  const dist = walkDistances();
+  const keyed = inside.map((d) => ({ s: { k: "dec", d }, key: walkKey(d, dist, lanes.row) }));
+  keyed.sort((a, b) => cmpWalk(a.key, b.key));
+  return (backlog.length ? [{ k: "backlog" }] : []).concat(keyed.map((x) => x.s));
 }
-function stopT(s) { return s.k === "dec" ? Date.parse(s.d.t) : -Infinity; }
+
+/* ---------- the tier walk's rules (user, th-352803 2026-11-16) ----------
+   The order inside the range is the distance from one anchor lane: one
+   distance value is one group, groups run nearest first, and inside a group
+   the display row then time decide. The user picked each of these while
+   designing it and said they will change them while testing, so they live in
+   one object: a changed decision is one value and its test. */
+const WALK = {
+  metric: "session+cat",   // "session" | "session+cat" -- what the distance is made of
+  catStep: 1,              // one category-path step counts as one spawn step
+  group: "ring",           // "ring" (one group per distance) | "time" (before claunch-rtkda)
+  inner: ["row", "time"],  // inside a group: display row, then time
+};
+const WALK_FAR = 1000;     // the distance of a lane no spawn path reaches
+
+/* The lane table the walk reads. `spawn_parent` (the spawn parent whatever
+   band it sits in) and `category_path` come from projection._session_bands; a
+   daemon that does not send them yet leaves `ready` false and the walk keeps
+   the time order it had before (user picked a new order 2026-11-16). */
+function walkLanes() {
+  const v = st.view || {};
+  const cached = walkLanes.cache;
+  if (cached && cached.version === v.version && cached.layout === st.layout) return cached;
+  const spawn = {}, path = {}, row = {}, ids = new Set();
+  let ready = false;
+  for (const b of v.bands || []) for (const l of b.lanes || []) {
+    ids.add(l.id);
+    spawn[l.id] = l.spawn_parent || null;
+    path[l.id] = Array.isArray(l.category_path) ? l.category_path : null;
+    if ("spawn_parent" in l) ready = true;
+  }
+  let r = 0;
+  for (const line of (st.layout && st.layout.rows) || []) {
+    if (line.type === "lane") row[line.lane.id] = r++;
+  }
+  walkLanes.cache = { version: v.version, layout: st.layout, spawn, path, row, ids, ready,
+                      seq: (walkLanes.seq = (walkLanes.seq || 0) + 1) };
+  return walkLanes.cache;
+}
+
+/* Where the distance is measured from: the lane this walk pinned when it
+   moved, else the selected item's lane, else the lane the reader picked, else
+   the entry focus. The pin is what makes the walk a walk: measuring again
+   after every move changes what "next" means, so the cursor ping-pongs between
+   two lanes and never reaches the far ones (reviewer, 2026-11-16 — the anchor
+   used to be re-read from `st.selected`, which the move itself had just
+   changed). A selection made outside the arrows clears the pin, so the next
+   walk is measured from there. */
+function walkAnchor() {
+  const pinned = st.walkAnchorLane;
+  if (pinned && walkLanes().ids.has(pinned)) return pinned;
+  const d = (st.layout ? st.layout.decisions : []).find((x) => x.key === st.selected);
+  if (d) return d.lane;
+  if (st.selectedLane) return st.selectedLane;
+  const first = (st.layout && st.layout.open) || [];
+  return first.length ? first[0].lane : null;
+}
+
+/* Steps outside the common prefix of two category paths. */
+function catGap(a, b) {
+  if (WALK.metric === "session") return 0;
+  let n = 0;
+  while (n < a.length && n < b.length && a[n] === b[n]) n += 1;
+  return (a.length - n) + (b.length - n);
+}
+
+/* Distance from the anchor lane to every lane: the shortest spawn path
+   (siblings and grandparents included) plus WALK.catStep per category step.
+   null when the page cannot know it, which keeps the time order. */
+function walkDistances() {
+  const lanes = walkLanes();
+  const anchor = walkAnchor();
+  if (WALK.group !== "ring" || !lanes.ready || !anchor || !lanes.ids.has(anchor)) return null;
+  const key = `${lanes.seq}|${anchor}|${WALK.metric}|${WALK.catStep}`;
+  const cached = walkDistances.cache;
+  if (cached && cached.key === key) return cached.dist;
+  const adj = {};
+  const link = (a, b) => {
+    if (!a || !b || a === b || !lanes.ids.has(a) || !lanes.ids.has(b)) return;
+    (adj[a] = adj[a] || []).push(b);
+    (adj[b] = adj[b] || []).push(a);
+  };
+  for (const id of lanes.ids) link(lanes.spawn[id], id);
+  const hops = { [anchor]: 0 };
+  const queue = [anchor];
+  for (let i = 0; i < queue.length; i += 1) {
+    for (const nx of adj[queue[i]] || []) {
+      if (nx in hops) continue;
+      hops[nx] = hops[queue[i]] + 1;
+      queue.push(nx);
+    }
+  }
+  const ap = lanes.path[anchor] || [];
+  const dist = {};
+  for (const id of lanes.ids) {
+    const hop = id in hops ? hops[id] : WALK_FAR;
+    dist[id] = hop + WALK.catStep * catGap(ap, lanes.path[id] || []);
+  }
+  walkDistances.cache = { key, dist };
+  return dist;
+}
+
+/* Where a decision sits in the walk: [group, row, time, key]. Without a
+   distance the first two are 0, which leaves the plain time order. */
+function walkKey(d, dist, row) {
+  if (!dist) return [0, 0, Date.parse(d.t), d.key];
+  const g = d.lane in dist ? dist[d.lane] : WALK_FAR;
+  const r = row[d.lane] === undefined ? Number.MAX_SAFE_INTEGER : row[d.lane];
+  return WALK.inner[0] === "time" ? [g, 0, Date.parse(d.t), d.key] : [g, r, Date.parse(d.t), d.key];
+}
+function cmpWalk(a, b) {
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] < b[i]) return -1;
+    if (a[i] > b[i]) return 1;
+  }
+  return 0;
+}
 function selSig() {
   const sel = st.selBacklog ? "backlog" : (st.selected || (st.selectedLane ? `lane:${st.selectedLane}` : ""));
   const f = st.view ? `${st.view.hours}/${st.focus ? 1 : 0}/${st.active}/${st.group}` : "";
@@ -393,7 +517,7 @@ function focusOnEntry() {
   if (i < 0) {
     // nothing waits inside the range: the 「표시 기간 이전부터 대기」 block is
     // the one stop left, and it is what the eye should land on (th-e526d4)
-    if (open.some((d) => !d.ignored)) { st.selBacklog = true; st.selected = null; st.selectedLane = null; renderPanel(); render(); saveCursor(); return; }
+    if (open.some((d) => !d.ignored)) { st.walkAnchorLane = null; st.selBacklog = true; st.selected = null; st.selectedLane = null; renderPanel(); render(); saveCursor(); return; }
     st.cursorIdx = Math.max(0, open.length - 1);
     selectCursor();
     return;
@@ -954,6 +1078,7 @@ function selectCursor() {
   st.selBacklog = false;
   st.selected = c ? c.key : null;
   st.selectedLane = c ? c.lane : null;
+  st.walkAnchorLane = null;   // chosen outside the arrows: the next walk re-anchors
   renderPanel();
   render();
   saveCursor();
@@ -970,30 +1095,47 @@ function selectCursor() {
    jump back to where the other one left off. The ends of the walk hold
    still: a filter you can walk out of is not a filter. */
 function moveCursor(delta, openOnly = false) {
+  // the first move pins the lane this whole walk is measured from; later moves
+  // reuse it, so "next" keeps the same meaning all the way to an end. A pin the
+  // current view no longer has (a 묶음 change replaces the lanes) is re-taken
+  // rather than reused: silently measuring from the selection again would bring
+  // back the drift the pin exists to stop.
+  if (!st.walkAnchorLane || !walkLanes().ids.has(st.walkAnchorLane)) {
+    st.walkAnchorLane = walkAnchor();
+  }
   const stops = walkStops(openOnly);
   if (!stops.length) return;
+  const lanes = walkLanes();
+  const dist = walkDistances();
+  const keyOf = (s) => (s.k === "backlog" ? [-Infinity, 0, 0, ""] : walkKey(s.d, dist, lanes.row));
   let i = (st.selBacklog && stops[0].k === "backlog")
     ? 0 : stops.findIndex((s) => s.k === "dec" && s.d.key === st.selected);
   if (i < 0) {
     // the selection is not a stop of this walk (a closed item when only the
     // waiting ones walk, an event, a landing, a lane): start from where it
-    // sits in time, so the move reads as "the next one after this"
+    // sits in the same key, so the move reads as "the next one after this"
     const cur = (st.layout.decisions || []).find((d) => d.key === st.selected)
       || (st.view.events || []).find((e) => e.key === st.selected)
       || (st.view.landings || []).find((e) => e.key === st.selected)
       || (st.view.spans || []).find((e) => e.key === st.selected);
-    const t = cur ? Date.parse(cur.t) : (delta > 0 ? -Infinity : Infinity);
-    i = delta > 0 ? stops.filter((s) => stopT(s) <= t).length - 1 : stops.filter((s) => stopT(s) < t).length;
+    const at = cur ? walkKey(cur, dist, lanes.row)
+      : (delta > 0 ? [-Infinity, 0, 0, ""] : [Infinity, 0, 0, ""]);
+    i = delta > 0
+      ? stops.filter((s) => cmpWalk(keyOf(s), at) <= 0).length - 1
+      : stops.filter((s) => cmpWalk(keyOf(s), at) < 0).length;
   }
   const j = i + delta;
   if (j < 0 || j >= stops.length) return;   // the end of the walk holds still
-  selectStop(stops[j]);
+  selectStop(stops[j], true, true);
 }
 /* Put the selection on one stop of the walk (a decision, or the backlog
    block) and let the view follow it. `save` is false when a filter moved the
    cursor: the saved cursor is where the reader left it, and the next entry
-   should not be moved by a re-anchor the reader did not ask for. */
-function selectStop(s, save = true) {
+   should not be moved by a re-anchor the reader did not ask for. `fromWalk`
+   keeps the walk's pinned anchor: a selection made any other way (a click, a
+   goto, the entry focus) drops it so the next walk measures from there. */
+function selectStop(s, save = true, fromWalk = false) {
+  if (!fromWalk) st.walkAnchorLane = null;
   st.hidden = false;
   if (!s) {
     st.selBacklog = false; st.selected = null; st.selectedLane = null;
@@ -1095,6 +1237,7 @@ function gotoDecision(key) {
   st.hidden = false;
   st.selected = key;
   st.selectedLane = d.lane;
+  st.walkAnchorLane = null;   // a goto is not a walk move: measure from here next time
   renderPanel();
   render();
   saveCursor();
@@ -1148,10 +1291,14 @@ function renderPanel() {
   const pos = stops.findIndex((s) => (s.k === "backlog" ? st.selBacklog : s.d.key === st.selected));
   const wpos = wait.findIndex((s) => (s.k === "backlog" ? st.selBacklog : s.d.key === st.selected));
   const backlogN = walkList(true).backlog.length;
+  // the group the cursor stands in, when the walk goes by distance (th-352803)
+  const ringDist = walkDistances();
+  const selDec = st.layout.decisions.find((x) => x.key === st.selected);
+  const ring = ringDist && selDec && selDec.lane in ringDist ? `링 ${ringDist[selDec.lane]} · ` : "";
   $("#cursor-pos").textContent = st.selBacklog
     ? `표시 기간 이전부터 대기 ${backlogN}건 · 화살표는 표시 기간 안에서 움직입니다`
-    : wpos >= 0 ? `대기 결정 ${wpos + 1} / ${wait.length}`
-      : pos >= 0 ? `결정 ${pos + 1} / ${stops.length} · 대기 ${wait.length}건`
+    : wpos >= 0 ? `${ring}대기 결정 ${wpos + 1} / ${wait.length}`
+      : pos >= 0 ? `${ring}결정 ${pos + 1} / ${stops.length} · 대기 ${wait.length}건`
         : wait.length ? `대기 ${wait.length}건 · 선택한 항목은 대기 아님` : "대기 결정 없음";
   const d = st.layout.decisions.find((x) => x.key === st.selected);
   if (d) { paint(() => decisionCard(d), () => wireDecision(d), () => { loadFeed(d.session); loadContext(d.session); if (threadRef(d)) loadThreadCtx(d); else loadBody(d); }); return; }
@@ -1249,7 +1396,7 @@ function wireEmpty() {
   const f = $("#empty-focus");
   if (f) f.onclick = () => { st.focus = false; $("#focus").checked = false; $("#active").disabled = true; load(false, "filter").then(() => focusTimeline()); };
   const b = $("#empty-backlog");
-  if (b) b.onclick = () => { st.selBacklog = true; st.selected = null; st.selectedLane = null; renderPanel(); render(); saveCursor(); revealSelected(); focusTimeline(); };
+  if (b) b.onclick = () => { st.walkAnchorLane = null; st.selBacklog = true; st.selected = null; st.selectedLane = null; renderPanel(); render(); saveCursor(); revealSelected(); focusTimeline(); };
   const h = $("#empty-hours");
   if (h) h.onclick = () => { const el = $("#hours"); const bigger = { 6: "24", 24: "72", 72: "168", 168: "168" }[String(st.hours)] || "24"; el.value = bigger; st.hours = Number(bigger); load(true, "filter").then(() => focusTimeline()); };
 }
@@ -1650,13 +1797,17 @@ function eventAt(target) {
   return g;
 }
 
-svg.addEventListener("click", (e) => {
-  if (st.drag && st.drag.moved) return;
-  const g = eventAt(e.target);
-  if (!g) return;
-  if (g.dataset.bundle) { st.expanded.add(g.dataset.bundle); render(); return; }
-  if (g.dataset.backlog) { selectStop({ k: "backlog" }); focusTimeline(true); return; }
-  if (g.dataset.folded) { st.showFolded = true; $("#cap").value = "all"; computeLayout(); renderStatus(); render(); return; }
+/* A click on the canvas picks a decision, an event, a landing, a span or a
+   whole lane by writing the selection straight into the state. That is a
+   selection made outside the arrows, so it drops the walk's pinned anchor
+   (`st.walkAnchorLane`) exactly as a goto or a restored cursor does: the next
+   arrow measures from what was clicked. It is lifted out of the handler and
+   measured by tests/timeline_walk.test.mjs, because a click is the most
+   common way into this page and the browser harness picks that way. */
+function pickOnCanvas(g) {
+  st.walkAnchorLane = null;
+  st.selBacklog = false;
+  st.hidden = false;
   if (g.dataset.dec) {
     st.selected = g.dataset.dec;
     const d = st.layout.decisions.find((x) => x.key === st.selected);
@@ -1680,8 +1831,16 @@ svg.addEventListener("click", (e) => {
   } else if (g.dataset.lane) {
     st.selected = null; st.selectedLane = g.dataset.lane;
   }
-  st.selBacklog = false;
-  st.hidden = false;
+}
+
+svg.addEventListener("click", (e) => {
+  if (st.drag && st.drag.moved) return;
+  const g = eventAt(e.target);
+  if (!g) return;
+  if (g.dataset.bundle) { st.expanded.add(g.dataset.bundle); render(); return; }
+  if (g.dataset.backlog) { selectStop({ k: "backlog" }); focusTimeline(true); return; }
+  if (g.dataset.folded) { st.showFolded = true; $("#cap").value = "all"; computeLayout(); renderStatus(); render(); return; }
+  pickOnCanvas(g);
   renderPanel(); render();
   saveCursor();
   focusTimeline(true);  // a click on the canvas leaves focus on the page itself
