@@ -560,6 +560,7 @@ CHECKS = [
         "observerstatus_check.js",
         "observerpriority_check.js",
         "observerended_check.js",
+        "observerselection_check.js",
         "railhold_check.js",
         "railtyping_check.js",
         "railrowdelta_check.js",
