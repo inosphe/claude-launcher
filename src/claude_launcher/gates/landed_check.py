@@ -185,6 +185,49 @@ def _own_branch(repo: Path) -> Optional[str]:
     return proc.stdout.strip() or None
 
 
+def _commit_of(repo: Path, ref: str) -> Optional[str]:
+    """The commit ``ref`` names, or None when it names none."""
+    if not ref:
+        return None
+    proc = _git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def _lands_on_target(
+    repo: Path, mine: Optional[str], target_ref: str, tip: str, head_tip: str
+) -> bool:
+    """Does this checkout stand ON the integration target?
+
+    Asked two ways, because the checkout can stand there two ways and only one
+    of them has a branch name to compare. Round 8 taught the name half to read
+    every spelling (``origin/master``, ``refs/heads/master``, ``@{upstream}``);
+    round 9 is the half with no name at all -- a detached HEAD, where the old
+    ``mine is not None`` short-circuit skipped this guard entirely and the
+    ancestry test below then answered "landed" about the target's own tip
+    (claunch-sywjb, measured: ``--target master`` on a detached checkout at the
+    target's tip returned exit 0 with ``landed: master contains <that tip>``).
+
+    * attached -- the target ref resolves to the local branch HEAD is on;
+    * detached -- HEAD's commit IS the target's commit, which is the only
+      evidence a nameless checkout leaves.
+
+    The detached half deliberately tests *commit equality* rather than "the
+    target contains HEAD". Containment is true for every commit inside the
+    target (a detached checkout at an older master commit answers a real
+    question), while equality is true only where the checkout cannot tell its
+    own branch from the target's.
+    """
+    if tip != head_tip:
+        # ``--tip`` asks about a commit, not about where this checkout stands
+        # (claunch-gukrf), so the guard does not apply.
+        return False
+    if mine is None:
+        return tip == _commit_of(repo, target_ref)
+    return mine == target_ref or mine == _local_branch_of(repo, target_ref)
+
+
 def _local_branch_of(repo: Path, target: str) -> Optional[str]:
     """The local branch ``target`` names, or None when it names none.
 
@@ -244,9 +287,19 @@ def _local_branch_of(repo: Path, target: str) -> Optional[str]:
 
 
 def _containing_branches(repo: Path, tip: str) -> List[str]:
-    """Every local branch whose history includes ``tip``."""
+    """Every local branch whose history includes ``tip``.
+
+    ``for-each-ref`` rather than ``git branch --contains``: the latter's output
+    is for people, and on a detached HEAD it lists a ``(HEAD detached at ...)``
+    pseudo-entry among the branch names. Reading that as a branch name sends it
+    to ``_merged_by``, whose ``rev-list <tip>..(HEAD detached at ...)`` dies on
+    git's own argument parser -- so on a detached checkout this gate answered
+    with a git error where it owed a verdict, and the error only looked like
+    ``cannot tell`` because that is also exit 2 (claunch-sywjb).
+    """
     proc = _git(
-        repo, "branch", "--contains", tip, "--format=%(refname:short)"
+        repo, "for-each-ref", f"--contains={tip}",
+        "--format=%(refname:short)", "refs/heads/",
     )
     if proc.returncode != 0:
         raise LookupError(
@@ -1122,23 +1175,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     # The caller names the target the way the workflow does -- ``origin/master``
     # or ``@{upstream}``, not the local branch's bare name -- so comparing the
     # two spellings left the guard unrun for exactly the probes that needed it
-    # (claunch-landed-check-wrong-checkout-og8ts).
-    target_branch = (
-        _local_branch_of(repo, target_name) if args.target else DEFAULT_TARGET
-    )
-    # ``--tip`` naming a commit other than HEAD answers a question that does
-    # not depend on where this checkout stands (claunch-gukrf: the agent's
-    # own round tip, asked from whatever tree it is in), so the guard below
-    # does not apply to it -- a checkout ON the target can still be asked
-    # whether some *older* commit is in it.
-    if (
-        mine is not None
-        and tip == head_tip
-        and (mine == target_name or mine == target_branch)
-    ):
+    # (claunch-landed-check-wrong-checkout-og8ts). A detached HEAD has no
+    # spelling at all, which is the same hole one step further out
+    # (claunch-sywjb); ``_lands_on_target`` asks that case about the commit.
+    if _lands_on_target(repo, mine, target_name, tip, head_tip):
+        standing = (
+            f"branch {mine}" if mine
+            else f"a detached HEAD at {tip[:12]}, the commit {target_name} names"
+        )
         print(
-            f"cannot tell: this checkout ({repo}, {how}) is on {mine}, which "
-            f"is the integration target itself -- 'did it land' has no answer "
+            f"cannot tell: this checkout ({repo}, {how}) is on {standing} -- it "
+            f"is standing on the integration target itself, and 'did it land' "
+            f"has no answer "
             f"for the branch everything lands INTO. Ask about the candidate "
             f"branch: run this in that branch's worktree, or pass --repo "
             f"<that worktree>.",

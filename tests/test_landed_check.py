@@ -412,6 +412,158 @@ def test_every_spelling_of_the_target_reaches_the_guard(tmp_path, capsys, spelli
     assert "integration target itself" in capsys.readouterr().err
 
 
+# --------------------------------------------------------------------------- #
+# the cross product: where the checkout stands x how the target is named
+# --------------------------------------------------------------------------- #
+# Round 8 fixed the spelling axis and left the checkout axis untested; round 9
+# then found a detached HEAD walking past the same guard. That is not two
+# bugs, it is one axis left blank in the table. These cases pin every cell so
+# the next round that touches the guard cannot fix one column and break
+# another without a red test.
+_TARGET_SPELLINGS = ["master", "refs/heads/master", "origin/master", "@{upstream}"]
+_DETACHED_TARGET_TIP = "detached at the target's own tip"
+_BRANCH_ON_TARGET = "on the target's branch"
+
+
+def _repo_with_detached_master(tmp_path: Path, label: str) -> Path:
+    """A clone standing on a DETACHED HEAD at its own ``master`` tip.
+
+    The round 9 observation: a checkout with no branch at all, at the commit
+    the integration target names. ``origin/master`` and ``@{upstream}`` exist
+    so the spelling axis is measured against the same repository the branch
+    cases use.
+    """
+    bare = tmp_path / (label + "-remote.git")
+    _git(tmp_path, "init", "--bare", "-b", "master", str(bare))
+    repo = tmp_path / label
+    _git(tmp_path, "init", "-b", "master", str(repo))
+    _commit(repo, "base")
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-q", "origin", "master:refs/heads/master")
+    _git(repo, "fetch", "-q", "origin")
+    _git(repo, "branch", "--set-upstream-to=origin/master", "master")
+    _git(repo, "checkout", "--detach", "HEAD")
+    return repo
+
+
+@pytest.mark.parametrize("standing", [_BRANCH_ON_TARGET, _DETACHED_TARGET_TIP])
+@pytest.mark.parametrize("spelling", _TARGET_SPELLINGS)
+def test_standing_on_the_target_is_cannot_tell_however_named(
+    tmp_path, capsys, standing, spelling
+):
+    """Every cell of ``where it stands`` x ``what the target is called``.
+
+    Both rows owe the same exit code (``cannot tell``): the checkout IS the
+    target, so "did it land" has none. The branch row was round 8's fix; the
+    detached row is round 9's (claunch-sywjb), where it read exit 0 and
+    ``landed: master contains <the target's own tip>``.
+
+    One cell carries a different sentence rather than the guard's: a detached
+    HEAD has no branch and therefore no ``@{upstream}``, so that spelling names
+    nothing in that checkout. The honest answer is still exit 2, but it is
+    "no such branch '@{upstream}'" -- saying "you are standing on the target"
+    would claim a resolution that did not happen.
+    """
+    label = spelling.replace("/", "_").replace("{", "").replace("}", "")
+    if standing == _DETACHED_TARGET_TIP:
+        repo = _repo_with_detached_master(tmp_path, "x-" + label)
+        if spelling == "@{upstream}":
+            assert _run(repo, "--target", spelling) == landed_check.CANNOT_TELL
+            err = capsys.readouterr().err
+            assert "no such branch" in err
+            assert "integration target itself" not in err
+            return
+    else:
+        repo = _repo_with_origin_master(tmp_path, "b-" + label)
+    assert _run(repo, "--target", spelling) == landed_check.CANNOT_TELL
+    err = capsys.readouterr().err
+    assert "integration target itself" in err
+    assert "no such branch" not in err
+
+
+def test_a_detached_head_on_the_target_is_refused_without_a_target(tmp_path, capsys):
+    """The no-argument form read a raw git error on a detached checkout.
+
+    ``git branch --contains`` lists a ``(HEAD detached at ...)`` pseudo-entry
+    for people, and this module fed it to ``rev-list`` as a branch name, so the
+    answer was git's argument-parser complaint rather than a verdict. It exited
+    2, which is also ``cannot tell``, so nothing distinguished the two.
+    """
+    repo = _repo_with_detached_master(tmp_path, "detached-noarg")
+    assert _run(repo) == landed_check.CANNOT_TELL
+    err = capsys.readouterr().err
+    assert "integration target itself" in err
+    assert "ambiguous argument" not in err
+    assert "could not walk" not in err
+
+
+def test_a_detached_head_inside_the_target_still_answers_about_the_tip(
+    tmp_path, capsys
+):
+    """Containment is not the test -- equality is.
+
+    A detached checkout at a commit that is merely *inside* the target (an
+    older master, say) is asking a real question about that commit. Reading
+    "the target contains HEAD" would refuse it and call a landed commit
+    unreadable, so the guard asks whether HEAD's commit IS the target's.
+    """
+    repo = tmp_path / "detached-inside"
+    _git(tmp_path, "init", "-b", "master", str(repo))
+    _commit(repo, "base")
+    older = _git(repo, "rev-parse", "HEAD").strip()
+    _commit(repo, "later")
+    _git(repo, "checkout", "--detach", older)
+    assert _run(repo, "--target", "master") == 0
+    assert "landed" in capsys.readouterr().out
+
+
+def test_a_detached_head_below_the_target_tip_gets_a_verdict_not_a_git_error(
+    tmp_path, capsys
+):
+    """The branch listing feeds the merge scan, so it must not carry for-people text.
+
+    This case takes the no-``--target`` path (the guard stays off because HEAD
+    is not the target's commit), and that path lists the branches containing
+    the tip and walks ``rev-list <tip>..<branch>`` for each. ``git branch
+    --contains`` lists a ``(HEAD detached at ...)`` pseudo-entry for people on
+    a detached checkout; handed to ``rev-list`` as a branch name it is an
+    argument-parser error. The answer then is not a verdict at all, and it
+    exits 2 -- the same code as ``cannot tell``, so only the sentence tells
+    them apart (claunch-sywjb).
+    """
+    repo = tmp_path / "detached-below-tip"
+    _git(tmp_path, "init", "-b", "master", str(repo))
+    _commit(repo, "base")
+    older = _git(repo, "rev-parse", "HEAD").strip()
+    _commit(repo, "later")
+    _git(repo, "checkout", "--detach", older)
+    assert _run(repo) == 0
+    out, err = capsys.readouterr().out, capsys.readouterr().err
+    assert "landed" in out
+    # git's own complaint must never stand where a verdict belongs.
+    assert "ambiguous argument" not in err
+    assert "could not walk" not in err
+    assert "HEAD detached" not in err
+
+
+def test_a_branch_merely_level_with_the_target_is_not_refused(tmp_path, capsys):
+    """The branch half keeps round 8's rule: only the target's OWN name refuses.
+
+    A feature branch whose head happens to equal master's commit still has a
+    name that is not the target's, and the existing "no commit of its own"
+    reading covers it. Widening the guard to commit equality for branches
+    would replace that specific refusal with a misleading one.
+    """
+    repo = tmp_path / "level-branch"
+    _git(tmp_path, "init", "-b", "master", str(repo))
+    _commit(repo, "base")
+    _git(repo, "checkout", "-b", "feature")
+    assert _run(repo, "--tip", "HEAD") == landed_check.CANNOT_TELL
+    err = capsys.readouterr().err
+    assert "integration target itself" not in err
+
+
+
 def test_the_verdict_says_which_checkout_and_which_tip_it_answered_about(
     tmp_path_factory, capsys
 ):
