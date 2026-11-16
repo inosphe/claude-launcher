@@ -106,6 +106,10 @@ TOPIC_CRITERIA = {
         "overlap is only general (same repository, same tools)."
     ),
 }
+#: ``status`` values of a session nobody can return to: its process ended,
+#: or the manager no longer holds its record.
+GONE = "gone"
+ENDED = (STATUS_EXITED, GONE)
 NO_ISSUE = "g:noissue"
 SESSION_GROUP = "g:session:"
 ISSUE_GROUP = "g:issue:"
@@ -247,6 +251,44 @@ def flatten(node: Dict[str, Any]) -> Dict[str, Any]:
     return child
 
 
+def _recent(node: Dict[str, Any], now: float, after: float) -> bool:
+    """Whether the node was touched within ``after`` seconds (``0``: any
+    touch counts, since nothing is ever old then)."""
+    touched = node["touched_at"]
+    return touched is not None and (after <= 0 or now - touched < after)
+
+
+def is_quiet(node: Dict[str, Any], now: float, after: float) -> bool:
+    """A branch nobody can return to and nothing points at: every session in
+    it has ended, no touch within ``after``, no unanswered question, nothing
+    on the stack and not the focus."""
+    return bool(node["ended"]) and not node["unanswered"] and not node["attention"] \
+        and not _recent(node, now, after)
+
+
+def drop_quiet(nodes: List[Dict[str, Any]], now: float, after: float
+               ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """``nodes`` without the quiet branches (:func:`is_quiet`), at every
+    depth, and what was left out: ``{"nodes", "sessions"}`` (``nodes`` counts
+    the branches cut at this level, ``sessions`` the sessions in them and in
+    the branches cut below). A group that lost children carries the same
+    count in ``quiet``."""
+    kept: List[Dict[str, Any]] = []
+    out = {"nodes": 0, "sessions": 0}
+    for node in nodes:
+        if is_quiet(node, now, after):
+            out["nodes"] += 1
+            out["sessions"] += node["sessions"]
+            continue
+        if node["children"]:
+            node["children"], inner = drop_quiet(node["children"], now, after)
+            if inner["nodes"]:
+                node["quiet"] = inner
+                out["sessions"] += inner["sessions"]
+        kept.append(node)
+    return kept, out
+
+
 def prune(node: Dict[str, Any], now: float, after: float) -> int:
     """Fold every branch below (and including) ``node`` that nobody touched
     for ``after`` seconds and that holds no unanswered question and no stack
@@ -372,8 +414,18 @@ class Tree:
         return self._ledger()
 
     def infos(self) -> Dict[str, Dict[str, Any]]:
+        """A snapshot of the session records, by name. **Call it on the event
+        loop thread**: ``manager.list()`` walks (and repairs) the manager's
+        own tables, which the loop changes as sessions come and go. The
+        snapshot is plain data and is what the ledger work, done in worker
+        threads, reads."""
         out: Dict[str, Dict[str, Any]] = {}
-        for session in self._sessions():
+        try:
+            sessions = list(self._sessions())
+        except Exception:  # noqa: BLE001 - a pass without records beats no pass
+            log.exception("context tree: the session list could not be read")
+            return out
+        for session in sessions:
             try:
                 info = session_info(session)
             except Exception:  # noqa: BLE001 - one odd record must not hide the rest
@@ -657,12 +709,13 @@ class Tree:
         return out
 
     def touch(self, name: str, kind: str, at: Optional[float], cfg: Dict[str, Any],
-              now: float) -> Dict[str, Any]:
+              now: float, infos: Optional[Dict[str, Dict[str, Any]]] = None
+              ) -> Dict[str, Any]:
         """A touch the screen reports (``open``: the session window,
         ``panel``: the item panel). Settles the stack at once."""
         if kind not in ("open", "panel"):
             raise TreeError("'kind' must be 'open' or 'panel'")
-        infos = self.infos()
+        infos = self.infos() if infos is None else infos
         if name not in infos and self.ledger.tree_node(name) is None \
                 and self.ledger.cursor(name) is None:
             raise TreeError(f"no session {name!r}", 404)
@@ -711,7 +764,7 @@ class Tree:
                 "issue": (info or {}).get("issue") or (row or {}).get("issue") or "",
                 "spawn_parent": (info or {}).get("parent")
                 or (row or {}).get("spawn_parent") or "",
-                "status": (info or {}).get("status") if info else "gone",
+                "status": (info or {}).get("status") if info else GONE,
                 "via": (row or {}).get("rule") or "pending",
                 "placed": row,
             }
@@ -825,6 +878,7 @@ class Tree:
                     "touch_kind": touch["kind"] if touch else "",
                     "in_stack": name in stacked, "focus": name == focus_name,
                     "attention": name in stacked or name == focus_name,
+                    "ended": fact["status"] in ENDED,
                     "sessions": 1, "children": [], "pruned": False,
                     "_rev": summary["revision"] if summary else 0,
                 }
@@ -840,6 +894,7 @@ class Tree:
                     "unanswered": sum(k["unanswered"] for k in kids),
                     "attention": any(k["attention"] for k in kids),
                     "sessions": sum(k["sessions"] for k in kids),
+                    "ended": all(k["ended"] for k in kids),
                     "children": _order(kids), "pruned": False,
                     "summary": None if bundle is None else {
                         **(bundle["fields"] or {}), "id": bundle["id"],
@@ -857,11 +912,14 @@ class Tree:
         return {"roots": roots, "nodes": nodes}
 
     def view(self, view: str, cfg: Dict[str, Any], *, now: float, prune_branches: bool = True,
-             flatten_groups: bool = True) -> Dict[str, Any]:
+             flatten_groups: bool = True, quiet: bool = False,
+             infos: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """One view, as the routes return it. ``quiet`` keeps the branches
+        :func:`drop_quiet` would leave out."""
         if view not in VIEWS:
             raise TreeError("'view' must be one of " + ", ".join(VIEWS))
         pol = policy(cfg)
-        infos = self.infos()
+        infos = self.infos() if infos is None else infos
         built = self.build(view, infos)
         roots = built["roots"]
         counts = {
@@ -869,30 +927,36 @@ class Tree:
             "groups": sum(1 for n in built["nodes"].values() if n["kind"] == "group"),
             "pending": sum(1 for n in built["nodes"].values()
                            if n["kind"] == "session" and n["via"] == "pending"),
-            "pruned": 0,
+            "pruned": 0, "quiet_roots": 0, "quiet_sessions": 0,
         }
         for node in built["nodes"].values():
             node.pop("_rev", None)
             node.pop("_signature", None)
         if flatten_groups:
             roots = _order([flatten(r) for r in roots])
+        if not quiet:
+            roots, left_out = drop_quiet(roots, now, pol["prune_after"])
+            counts["quiet_roots"] = left_out["nodes"]
+            counts["quiet_sessions"] = left_out["sessions"]
         if prune_branches:
             counts["pruned"] = sum(prune(r, now, pol["prune_after"]) for r in roots)
         focus = self.ledger.state("focus")
         return {"view": view, "generated_at": now,
                 "settings": {**pol, "enabled": bool(cfg.get(FEATURE)),
-                             "prune": prune_branches, "flatten": flatten_groups},
+                             "prune": prune_branches, "flatten": flatten_groups,
+                             "quiet": quiet},
                 "roots": roots, "counts": counts, "focus": focus,
                 "stack": [e["session"] for e in self.ledger.stack()]}
 
     # moving --------------------------------------------------------------- #
     def move(self, node: str, parent: Optional[str], *, now: float,
-             new_group: Optional[str] = None, label: Optional[str] = None) -> Dict[str, Any]:
+             new_group: Optional[str] = None, label: Optional[str] = None,
+             infos: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
         """A person's move of a session or a group to another parent
         (``""`` or ``"root"``: the top), or into a new group they name.
         ``label`` alone renames a stored group."""
         led = self.ledger
-        infos = self.infos()
+        infos = self.infos() if infos is None else infos
         if node.startswith(SESSION_GROUP):
             node = "s:" + node[len(SESSION_GROUP):]
         if label is not None and parent is None and new_group is None:
@@ -1004,12 +1068,14 @@ class Tree:
         return {"node": node["id"], "id": row_id, "summary": fields}
 
     async def refresh_bundles(self, cfg: Dict[str, Any], now: float, *,
-                              limit: int = BUNDLES_PER_PASS) -> Dict[str, Any]:
+                              limit: int = BUNDLES_PER_PASS,
+                              infos: Optional[Dict[str, Dict[str, Any]]] = None
+                              ) -> Dict[str, Any]:
         """Write the unified view's group summaries that are due: a child's
         summary changed since the last one, and the group was not tried
         within ``ctxsum_tree_bundle_min_interval``. Deepest groups first."""
         pol = policy(cfg)
-        infos = await asyncio.to_thread(self.infos)
+        infos = self.infos() if infos is None else infos
         built = await asyncio.to_thread(self.build, "unified", infos)
         attempts = await asyncio.to_thread(self.ledger.bundle_attempts, "unified")
         due: List[Dict[str, Any]] = []
@@ -1045,7 +1111,7 @@ class Tree:
         or its children changed (or ``force``)."""
         if view not in VIEWS:
             raise TreeError("'view' must be one of " + ", ".join(VIEWS))
-        infos = await asyncio.to_thread(self.infos)
+        infos = self.infos()
         built = await asyncio.to_thread(self.build, view, infos)
         node = built["nodes"].get(node_id)
         if node is None or node["kind"] != "group":
@@ -1091,7 +1157,7 @@ class Tree:
             if cfg is None:
                 cfg = await asyncio.to_thread(store.daemon_config)
             now = time.time()
-            infos = await asyncio.to_thread(self.infos)
+            infos = self.infos()
             await self.refresh_titles(infos, now)
             out: Dict[str, Any] = {
                 "sessions": len(infos),
@@ -1101,7 +1167,7 @@ class Tree:
                 "stack": await asyncio.to_thread(self.advance_stack, infos, cfg, now),
             }
             if bundles:
-                out["bundles"] = await self.refresh_bundles(cfg, now)
+                out["bundles"] = await self.refresh_bundles(cfg, now, infos=infos)
             return out
 
 
@@ -1141,10 +1207,12 @@ async def h_tree(request: web.Request) -> web.Response:
 
     async def work():
         cfg = await asyncio.to_thread(store.daemon_config)
+        infos = tree.infos()
         return await asyncio.to_thread(
             lambda: tree.view(request.query.get("view") or "unified", cfg, now=time.time(),
                               prune_branches=_flag(request, "prune"),
-                              flatten_groups=_flag(request, "flatten")))
+                              flatten_groups=_flag(request, "flatten"),
+                              quiet=_flag(request, "quiet", False), infos=infos))
     return await _guard(work)
 
 
@@ -1170,9 +1238,11 @@ async def h_move(request: web.Request) -> web.Response:
     for key in ("parent", "new_group", "label"):
         if body.get(key) is not None and not isinstance(body[key], str):
             return _error(f"'{key}' must be a string")
+    infos = tree.infos()
     return await _guard(lambda: asyncio.to_thread(
         lambda: tree.move(body["node"], body.get("parent"), now=time.time(),
-                          new_group=body.get("new_group"), label=body.get("label"))))
+                          new_group=body.get("new_group"), label=body.get("label"),
+                          infos=infos)))
 
 
 async def h_bundle(request: web.Request) -> web.Response:
@@ -1209,8 +1279,10 @@ async def h_touch(request: web.Request) -> web.Response:
 
     async def work():
         cfg = await asyncio.to_thread(store.daemon_config)
+        infos = tree.infos()
         return await asyncio.to_thread(
-            tree.touch, body["session"], str(body.get("kind") or "open"), at, cfg, time.time())
+            tree.touch, body["session"], str(body.get("kind") or "open"), at, cfg,
+            time.time(), infos)
     return await _guard(work)
 
 

@@ -406,7 +406,18 @@ claunch-5cijd.3. 세션들을 트리로 묶고, 사용자의 닿음을 기록해
 - 가지치기: 미응답 질문이 0이고, stack에 든 세션이나 현재 focus 세션이 없고, 마지막 닿음이 없거나
   `ctxsum_tree_prune_after`(43200초) 이상 지난 가지는 `pruned: true`와 빈 `children`으로 한 줄만 남는다.
   `prune=0`이거나 설정 값이 0이면 하지 않는다.
-- 둘 다 읽을 때 판정하며 원장은 바꾸지 않는다.
+- 조용한 가지 제외: 아래 네 조건을 모두 만족하는 가지는 기본 응답에 싣지 않고 수만 싣는다. 세 보기에 같게 적용한다.
+  1. 그 가지의 모든 세션이 종료됐다(`status`가 `exited` 또는 `gone`. 노드의 `ended: true`).
+  2. `ctxsum_tree_prune_after` 안의 닿음이 없다(설정 값이 0이면 닿음이 한 번이라도 있는 가지는 남는다).
+  3. 미응답 질문이 0건이다.
+  4. stack에 든 세션도 현재 focus 세션도 없다.
+
+  최상위에서 제외한 가지 수와 그 안의 세션 수는 `counts.quiet_roots`, `counts.quiet_sessions`(모든 깊이의 합)에 싣는다.
+  묶음 안에서 제외한 자식은 그 묶음의 `quiet: {"nodes": <제외한 직계 자식 수>, "sessions": <그 안의 세션 수>}`에 싣는다.
+  `quiet=1`이면 제외하지 않는다.
+- 적용 순서는 flattening, 조용한 가지 제외, 가지치기다. 제외 뒤 자식이 하나 남은 묶음은 다시 flatten하지 않는다
+  (그 묶음의 `quiet` 수를 유지한다).
+- 셋 다 읽을 때 판정하며 원장은 바꾸지 않는다. 제외된 가지의 배치·닿음·요약 행은 그대로 남는다.
 
 ### 닿음
 
@@ -485,21 +496,31 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 규칙 배치 → 주제 판정 → 닿음 기록 → stack 정리 → 통합 트리의 묶음 요약. `POST /api/ctxsum/tree/refresh`는 설정이
 꺼져 있어도 같은 패스를 한 번 실행한다. 닿음 API는 stack 정리를 즉시 실행한다.
 
+세션 기록은 이벤트 루프 스레드에서 한 번 읽어 값만 담은 스냅샷(`Tree.infos()`)으로 만들고, 원장 작업은 그 스냅샷을
+받아 작업 스레드에서 실행한다. 패스와 라우트 핸들러가 같은 방식을 쓴다. `manager.list()`는 매니저의 테이블을 순회하고
+고치므로 작업 스레드에서 부르지 않는다. 세션 목록을 읽지 못하면 빈 스냅샷으로 진행한다(세션 4,387건에서 스냅샷 생성
+중앙값 5.1ms, 2026-11-16 측정).
+
 ### 응답 형식
 
-`GET /api/ctxsum/tree?view=unified|spawn|issue&prune=0|1&flatten=0|1` (기본 `unified`, `prune=1`, `flatten=1`)
+`GET /api/ctxsum/tree?view=unified|spawn|issue&prune=0|1&flatten=0|1&quiet=0|1`
+(기본 `unified`, `prune=1`, `flatten=1`, `quiet=0`. `quiet=1`은 조용한 가지까지 전부 싣는다)
 
 ```json
 {"view": "unified", "generated_at": 1800000000.0,
- "settings": {"enabled": true, "prune": true, "flatten": true, "prune_after": 43200.0,
+ "settings": {"enabled": true, "prune": true, "flatten": true, "quiet": false, "prune_after": 43200.0,
               "stack_max": 12, "bundle_min_interval": 600.0, "topic_ratio": 9.0, "topic_candidates": 12},
  "roots": [<노드>, ...],
- "counts": {"sessions": 6, "groups": 2, "pending": 1, "pruned": 3},
+ "counts": {"sessions": 6, "groups": 2, "pending": 1, "pruned": 3, "quiet_roots": 0, "quiet_sessions": 0},
  "focus": {"session": "s7341-c", "at": 1800000000.0},
  "stack": ["s7341-a"]}
 ```
 
-`counts`의 `sessions`·`groups`·`pending`은 flattening과 가지치기 이전의 수다. `focus`는 닿음이 없으면 `null`이다.
+`counts`의 `sessions`·`groups`·`pending`은 flattening, 조용한 가지 제외, 가지치기 이전의 수다(제외된 세션을 포함한다).
+`quiet_roots`는 `roots`에서 제외한 가지 수, `quiet_sessions`는 모든 깊이에서 제외한 세션 수다. `focus`는 닿음이 없으면 `null`이다.
+
+응답 크기(실제 세션 기록 4,387건, 종료되지 않은 세션 32개, 2026-11-16 측정): 통합 보기 기본 응답은 23,573바이트에
+최상위 25개(`quiet_roots` 1,177, `quiet_sessions` 4,347)이고, `quiet=1`은 768,871바이트에 최상위 1,202개다.
 
 세션 노드:
 
@@ -517,6 +538,7 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 | `touched_at`, `touch_kind` | 마지막 닿음. 없으면 `null`, `""` |
 | `in_stack`, `focus`, `attention` | stack에 있음, 현재 focus임, 둘 중 하나 |
 | `sessions` | 1 |
+| `ended` | 종료된 세션이면 `true`(`status`가 `exited` 또는 `gone`) |
 | `children`, `pruned` | `[]`, 가지치기 여부 |
 | `merged` | flattening으로 대체된 상위 묶음 목록(있을 때만) |
 
@@ -530,7 +552,9 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 | `anchor`, `issue` | 기준 세션 이름, 이슈 id(해당 없으면 `null`) |
 | `gone` | `g:session:`의 기준 세션이 트리에 없으면 `true`(이 종류에만 있다) |
 | `summary` | 묶음 요약 `fields`(`title`, `common`, `differences`)에 `id`, `created_at`, `stale`. 없으면 `null` |
-| `touched_at`, `unanswered`, `attention`, `sessions` | 자손에서 올린 값(최댓값, 합, 논리합, 세션 수) |
+| `touched_at`, `unanswered`, `attention`, `sessions` | 자손에서 올린 값(최댓값, 합, 논리합, 세션 수). `sessions`는 제외된 자손을 포함한다 |
+| `ended` | 자손 세션이 모두 종료됐으면 `true` |
+| `quiet` | 조용한 가지 제외로 빠진 직계 자식 수 `nodes`와 그 안의 세션 수 `sessions`(빠진 것이 있을 때만) |
 | `children`, `pruned`, `merged`, `cycle_cut` | 자식(닿음순), 가지치기 여부, flattening 기록, 순환을 끊은 자리 |
 
 `GET /api/ctxsum/stack`

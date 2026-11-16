@@ -275,7 +275,8 @@ def test_the_real_shape_is_one_family_under_the_parent_session(ledger, no_key):
     assert find(out["roots"], "s:s7341")["anchor"] is True
     assert find(out["roots"], "s:s7341")["via"] == "pending"      # the topic rule has not run
     assert find(out["roots"], "s:s7341-c")["via"] == "issue"
-    assert out["counts"] == {"sessions": 6, "groups": 2, "pending": 2, "pruned": 0}
+    assert out["counts"] == {"sessions": 6, "groups": 2, "pending": 2, "pruned": 0,
+                             "quiet_roots": 0, "quiet_sessions": 0}
 
 
 def test_a_place_stays_when_the_session_record_changes(ledger, no_key):
@@ -544,6 +545,133 @@ def test_a_session_on_the_stack_is_not_folded(ledger, no_key):
     assert find(out["roots"], "s:a")["pruned"] is False
     assert find(out["roots"], "s:a")["in_stack"] is True
     assert find(out["roots"], "s:b")["pruned"] is True
+
+
+def ended_fleet():
+    """One live family, one family that ended, and loose ended sessions."""
+    return Fleet(
+        FakeSession("live"), FakeSession("live-a", parent="live", status="exited"),
+        FakeSession("live-b", parent="live", status="exited"),
+        FakeSession("live-c", parent="live"),
+        FakeSession("old", status="exited"), FakeSession("old-a", parent="old", status="exited"),
+        FakeSession("old-b", parent="old", status="exited"),
+        FakeSession("lone", status="exited"), FakeSession("asked", status="exited"),
+        FakeSession("seen", status="exited"), FakeSession("kept", status="exited"),
+    )
+
+
+def test_an_ended_branch_nothing_points_at_is_left_out_and_counted(ledger, no_key):
+    tree = make_tree(ledger, ended_fleet())
+    run(tree.tick({}, bundles=False))
+    ask(ledger, "asked", "g1")                                     # a question still waits
+    ledger.add_touch("seen", "open", "r1", T0 - 100, now=T0)       # touched inside the window
+    ledger.push_stack("kept", T0 - 90000, now=T0)                  # on the stack
+    ledger.add_touch("lone", "open", "r1", T0 - 90000, now=T0)     # touched, but long ago
+    out = view(tree, now=T0, prune_branches=False)
+    assert sorted(ids(out["roots"])) == ["g:session:live", "s:asked", "s:kept", "s:seen"]
+    assert out["counts"]["quiet_roots"] == 2                       # g:session:old, s:lone
+    assert out["counts"]["quiet_sessions"] == 6                    # 3 + 1, and 2 inside 'live'
+    assert out["counts"]["sessions"] == 11 and out["settings"]["quiet"] is False
+    family = out["roots"][[r["id"] for r in out["roots"]].index("g:session:live")]
+    assert ids(family["children"]) == ["s:live", "s:live-c"] or \
+        sorted(ids(family["children"])) == ["s:live", "s:live-c"]
+    assert family["quiet"] == {"nodes": 2, "sessions": 2} and family["sessions"] == 4
+    assert "quiet" not in find(out["roots"], "s:seen")
+
+    everything = view(tree, now=T0, prune_branches=False, quiet=True)
+    assert len(everything["roots"]) == 6 and everything["settings"]["quiet"] is True
+    assert everything["counts"]["quiet_roots"] == 0 == everything["counts"]["quiet_sessions"]
+    assert find(everything["roots"], "s:old-a")["ended"] is True
+    assert find(everything["roots"], "g:session:old")["ended"] is True
+    assert find(everything["roots"], "g:session:live")["ended"] is False
+    assert "quiet" not in find(everything["roots"], "g:session:live")
+    assert len(ledger.tree_nodes()) == 5                           # the ledger keeps every place
+
+
+def test_a_session_the_manager_no_longer_holds_counts_as_ended(ledger, no_key):
+    fleet = Fleet(FakeSession("p"), FakeSession("c", parent="p"), FakeSession("d", parent="p"),
+                  FakeSession("live"))
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False))
+    for name in ("p", "c", "d"):
+        del fleet.sessions[name]
+    for name in ("c", "d"):                                        # the ledger still knows them
+        ledger.add_touch(name, "open", "r1", T0 - 90000, now=T0)
+    out = view(tree, now=T0)
+    assert ids(out["roots"]) == ["s:live"]
+    assert out["counts"]["quiet_roots"] == 1 and out["counts"]["quiet_sessions"] == 2
+    everything = view(tree, now=T0, quiet=True, prune_branches=False)
+    assert find(everything["roots"], "s:c")["status"] == "gone"
+
+
+def test_the_other_views_leave_out_the_same_branches(ledger, no_key):
+    fleet = Fleet(
+        FakeSession("a", issue="claunch-x.1", status="exited"),
+        FakeSession("b", issue="claunch-x.2"),
+        FakeSession("n1", status="exited"), FakeSession("n2", status="exited"),
+        FakeSession("n3"), FakeSession("k", parent="n1", status="exited"),
+    )
+    tree = make_tree(ledger, fleet)
+    issue = view(tree, "issue", now=T0, prune_branches=False, flatten_groups=False)
+    none = find(issue["roots"], "g:noissue")
+    assert ids(none["children"]) == ["s:n3"] and none["quiet"] == {"nodes": 3, "sessions": 3}
+    parent = find(issue["roots"], "g:issue:claunch-x")
+    assert ids(parent["children"]) == ["g:issue:claunch-x.2"]
+    assert parent["quiet"] == {"nodes": 1, "sessions": 1}
+    assert issue["counts"]["quiet_roots"] == 0 and issue["counts"]["quiet_sessions"] == 4
+    spawn = view(tree, "spawn", now=T0, prune_branches=False)
+    assert sorted(ids(spawn["roots"])) == ["s:b", "s:n3"]
+    assert spawn["counts"]["quiet_roots"] == 3 and spawn["counts"]["quiet_sessions"] == 4
+    assert len(view(tree, "spawn", now=T0, quiet=True)["roots"]) == 5
+
+
+def test_with_no_fold_window_any_touch_keeps_an_ended_session(ledger, no_key):
+    tree = make_tree(ledger, Fleet(FakeSession("a", status="exited"),
+                                   FakeSession("b", status="exited")))
+    ledger.add_touch("a", "open", "r1", T0 - 900000, now=T0)
+    out = view(tree, cfg={"ctxsum_tree_prune_after": 0}, now=T0)
+    assert ids(out["roots"]) == ["s:a"] and out["counts"]["quiet_sessions"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# the session snapshot
+# --------------------------------------------------------------------------- #
+def test_the_session_list_is_read_on_the_loop_thread_only(ledger, no_key, llm_fake):
+    import threading
+    fleet = real_fleet()
+    seen = []
+    plain = fleet.list
+
+    def listed():
+        seen.append(threading.current_thread() is threading.main_thread())
+        return plain()
+
+    tree = ctxsum_tree.Tree(lambda: ledger, listed)
+
+    async def scenario():
+        await tree.tick({})
+        await tree.refresh_bundles({}, T0)
+        with pytest.raises(ctxsum_tree.TreeError):
+            await tree.bundle("unified", "g:nothing")
+    run(scenario())
+    assert seen and all(seen)
+    # The ledger work takes the snapshot it is handed and reads no session.
+    infos = tree.infos()
+    del seen[:]
+    tree.view("unified", {}, now=T0, infos=infos)
+    tree.touch("s29", "open", T0, {}, T0, infos)
+    tree.move("s:s29", "", now=T0, infos=infos)
+    assert seen == []
+
+
+def test_a_session_list_that_cannot_be_read_gives_an_empty_snapshot(ledger, no_key):
+    def broken():
+        raise RuntimeError("dictionary changed size during iteration")
+
+    tree = ctxsum_tree.Tree(lambda: ledger, broken)
+    assert tree.infos() == {}
+    assert run(tree.tick({}, bundles=False))["placed"] == 0
+    assert view(tree)["roots"] == []
 
 
 # --------------------------------------------------------------------------- #
@@ -950,6 +1078,14 @@ def test_the_routes(home, monkeypatch, no_key, llm_fake):
             assert (await client.get("/api/ctxsum/tree?view=sideways")).status == 400
             body = await (await client.get("/api/ctxsum/tree?view=issue&prune=0")).json()
             assert "g:noissue" in ids(body["roots"])
+            fleet["s29"].status_value = "exited"
+            body = await (await client.get("/api/ctxsum/tree")).json()
+            assert ids(body["roots"]) == ["g:session:s7341"]
+            assert body["counts"]["quiet_roots"] == 1 == body["counts"]["quiet_sessions"]
+            body = await (await client.get("/api/ctxsum/tree?quiet=1")).json()
+            assert ids(body["roots"]) == ["g:session:s7341", "s:s29"]
+            assert body["settings"]["quiet"] is True
+            fleet["s29"].status_value = "idle"
 
             resp = await client.post("/api/ctxsum/touch", json={"session": "s7341-a"})
             assert resp.status == 200
