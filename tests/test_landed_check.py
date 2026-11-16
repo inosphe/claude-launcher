@@ -538,12 +538,12 @@ def test_a_detached_head_below_the_target_tip_gets_a_verdict_not_a_git_error(
     _commit(repo, "later")
     _git(repo, "checkout", "--detach", older)
     assert _run(repo) == 0
-    out, err = capsys.readouterr().out, capsys.readouterr().err
-    assert "landed" in out
+    captured = capsys.readouterr()
+    assert "landed" in captured.out
     # git's own complaint must never stand where a verdict belongs.
-    assert "ambiguous argument" not in err
-    assert "could not walk" not in err
-    assert "HEAD detached" not in err
+    assert "ambiguous argument" not in captured.err
+    assert "could not walk" not in captured.err
+    assert "HEAD detached" not in captured.err
 
 
 def test_a_branch_merely_level_with_the_target_is_not_refused(tmp_path, capsys):
