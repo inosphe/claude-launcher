@@ -67,7 +67,13 @@ const st = {
   folded: new Set(), openPruned: new Set(), bundleOpen: new Set(), bundles: new Map(),
   panel: null, move: null, note: "",
   win: null, warm: null, winRestore: null, seq: 0, busy: 0,
+  // the first area: the card whose buttons are shown, and what is unfolded
+  card: null, stackAll: false, recentAll: false, freshOpen: false,
 };
+/* How many cards the first area draws before 「더 보기」 (REVIEW NOTE 3):
+   with these the tree's first row is on the first screen at 1400×900. */
+const STACK_SHOW = 3;
+const RECENT_SHOW = 6;
 
 (function restore() {
   try {
@@ -184,6 +190,17 @@ function display(node) {
     const lifted = { id: n.id, group_kind: n.group_kind, label: n.label, anchor: n.anchor, issue: n.issue, quiet: n.quiet };
     n = { ...child, merged: [...(n.merged || []), lifted, ...(child.merged || [])] };
   }
+  /* A session's own bundle is drawn as that session (REVIEW NOTE 2, A3): the
+     row carries its name, marks and summary as `host`, and the session is not
+     drawn again among the children. */
+  if (n.kind === "group" && n.group_kind === "session" && n.anchor) {
+    const kids = n.children || [];
+    const at = kids.findIndex((c) => c.kind === "session" && c.session === n.anchor);
+    if (at >= 0) {
+      const host = resolve(kids[at]);
+      n = { ...n, host, children: [...kids.slice(0, at), ...kids.slice(at + 1), ...(host.children || [])] };
+    }
+  }
   return n;
 }
 function buildRows() {
@@ -198,7 +215,9 @@ function buildRows() {
   ((st.tree && st.tree.roots) || []).forEach((r) => walk(r, 0, null));
   return rows;
 }
-const rowOf = (id) => st.rows.find((r) => r.node.id === id) || null;
+// a session hosted by its bundle's row is found at that row
+const rowOf = (id) => st.rows.find((r) => r.node.id === id || (r.node.host && r.node.host.id === id)) || null;
+const rowId = (id) => { const r = rowOf(id); return r ? r.node.id : null; };
 const sessionOf = (node) => (node ? (node.kind === "session" ? node.session : node.anchor || null) : null);
 /* Every session node the last answer carried, by name: the flat list first,
    then the tree's own (the same facts; the tree's copy has the children). */
@@ -228,8 +247,9 @@ const list = (v) => (Array.isArray(v) ? v.filter((x) => x != null && String(x).t
 const enabled = () => !!(st.tree && st.tree.settings && st.tree.settings.enabled);
 
 /* How recently the node was touched, as a step 0..3 the stylesheet draws
-   (the left edge, the weight of the name): within the hour, within a day,
-   within three days, older or never. */
+   (the weight and opacity of the name): within the hour, within a day,
+   within three days, older or never. The left edge is kept for what waits
+   on the person (unanswered, in the stack; REVIEW NOTE 2, A6). */
 function heat(node) {
   // a live session nobody touched yet is as recent as its creation
   const at = node.recent_at || node.touched_at || (node.ended ? null : node.created_at);
@@ -242,7 +262,8 @@ function freqHtml(node) {
   const n = Number(node.touches || 0);
   if (!n) return "";
   const on = n >= 25 ? 4 : n >= 10 ? 3 : n >= 4 ? 2 : 1;
-  return `<span class="freq" title="최근 3일 동안 닿은 횟수 ${n}회">${[1, 2, 3, 4].map((i) => `<i class="${i <= on ? "on" : ""}"></i>`).join("")}</span>`;
+  const asOf = st.tree && st.tree.generated_at ? `${fmtTime(st.tree.generated_at)} 기준 ` : "";
+  return `<span class="freq" title="최근 닿은 정도: ${esc(asOf)}최근 3일 동안 닿은 횟수 ${n}회">${[1, 2, 3, 4].map((i) => `<i class="${i <= on ? "on" : ""}"></i>`).join("")}</span>`;
 }
 function whenHtml(node) {
   const at = node.recent_at || node.touched_at;
@@ -253,9 +274,13 @@ function whenHtml(node) {
   return `<span class="touched" title="${esc(how)}">${freqHtml(node)}${esc(fmtAgo(at))}</span>`;
 }
 
-function mergedHtml(node) {
-  // a session's own bundle that has no label but the session's name adds nothing in front of it
-  return (node.merged || []).filter((m) => !(m.anchor && m.anchor === node.session && (m.label || m.anchor) === m.anchor)).map((m) => {
+function mergedHtml(node, s) {
+  s = s || node;
+  const goal = s.summary && s.summary.goal;
+  // a session's own bundle that has no label but the session's name adds nothing in front of it,
+  // and neither does a bundle named after the session's task or goal (A4)
+  return (node.merged || []).filter((m) => !(m.anchor && m.anchor === s.session && (m.label || m.anchor) === m.anchor)
+    && !sameText(m.label, s.task) && !sameText(m.label, goal)).map((m) => {
     const tip = `${GROUP_LABEL[m.group_kind] || "묶음"}: 자식이 하나여서 합쳐 표시합니다${m.quiet ? ` · 종료된 세션 ${m.quiet.sessions}개 제외` : ""}`;
     return `<span class="merged" data-merged="${esc(m.id)}" title="${esc(tip)}">${esc(trunc(m.label || m.id, 60))}</span><span class="sep">›</span>`;
   }).join("");
@@ -265,24 +290,30 @@ function mergedHtml(node) {
    bookkeeping (the kind of a bundle, a pending placement, what the quiet
    filter left out, a fold) is in the tooltips (R7). */
 function badges(node) {
+  const s = node.host || node;   // the session a hosting bundle row stands for
   const b = [];
-  if (node.kind === "session") {
-    if (node.busy) b.push(`<span class="badge b-busy">작업 중</span>`);
-    else if (node.ended) b.push(`<span class="badge b-status ended">종료</span>`);
-  } else {
+  if (s.kind === "session") {
+    if (s.busy) b.push(`<span class="badge b-busy">작업 중</span>`);
+    else if (s.ended) b.push(`<span class="badge b-status ended">종료</span>`);
+  }
+  if (node.kind === "group") {
     const tip = [`${GROUP_LABEL[node.group_kind] || "묶음"}`, `살아 있는 세션 ${Number(node.live || 0)} · 전체 ${Number(node.sessions || 0)}`];
+    if (node.host) tip.push(`기준 세션 ${node.host.session}과 그 아래에 놓인 세션의 수입니다`);
     if (node.quiet) tip.push(`종료된 세션 ${node.quiet.sessions}개 제외`);
     if (node.gone) tip.push("기준 세션의 기록이 없습니다");
     if (node.cycle_cut) tip.push("저장된 배치가 순환이어서 여기서 끊었습니다");
     if (node.pruned) tip.push("오래 활동이 없어 접어 둔 가지입니다. →로 펼칩니다");
-    b.push(`<span class="members" title="${esc(tip.join("\n"))}">세션 ${Number(node.live || 0)}</span>`);
+    b.push(`<span class="members" title="${esc(tip.join("\n"))}">살아 있음 ${Number(node.live || 0)} / 전체 ${Number(node.sessions || 0)}</span>`);
   }
-  if (node.focus) b.push(`<span class="badge b-focus">현재</span>`);
-  if (node.in_stack) b.push(`<span class="badge b-stack">stack</span>`);
-  if (Number(node.unanswered) > 0) b.push(`<span class="badge b-open" title="${esc((node.unanswered_items || []).map((u) => `${u.ref}: ${u.quote}`).join("\n"))}">미응답 ${Number(node.unanswered)}</span>`);
-  b.push(whenHtml(node));
+  if (s.focus) b.push(`<span class="badge b-focus">현재</span>`);
+  if (s.in_stack) b.push(`<span class="badge b-stack">stack</span>`);
+  if (Number(node.unanswered) > 0) b.push(`<span class="badge b-open" title="${esc((s.unanswered_items || []).map((u) => `${u.ref}: ${u.quote}`).join("\n"))}">미응답 ${Number(node.unanswered)}</span>`);
+  b.push(whenHtml(s));
   return b.join("");
 }
+/* What waits on the person: an unanswered question, a place in the stack.
+   Only these draw the orange left edge (A6). */
+const waits = (node) => Number(node.unanswered) > 0 || !!node.in_stack;
 function bundleOf(node) {
   const mine = st.bundles.get(`${st.view}|${node.id}`) || {};
   return { summary: mine.summary || node.summary || null, loading: !!mine.loading, error: mine.error || "" };
@@ -350,23 +381,23 @@ function summaryHtml(node, lines, noIssue) {
     + (state ? `<div>${state}</div>` : "");
 }
 function rowHtml(row) {
-  const n = row.node, h = heat(n);
+  const n = row.node, s = n.host || n, h = heat(s);
   const tip = n.pruned ? "오래 활동이 없어 접어 둔 가지입니다" : row.closed ? "펼치기" : "접기";
   const twisty = row.expandable ? `<button class="twisty" data-toggle="${esc(n.id)}" aria-label="${row.closed ? "펼치기" : "접기"}" title="${tip}">${row.closed ? "▸" : "▾"}</button>` : `<span class="twisty none"></span>`;
-  const name = n.kind === "session" ? n.session : n.anchor || n.label || n.id;
-  const cls = ["row", n.kind, `heat-${h}`, n.ended ? "ended" : "", n.pruned ? "pruned" : "",
-    n.id === st.selected ? "sel" : "", st.move === n.id ? "moving" : ""].filter(Boolean).join(" ");
+  const name = s.kind === "session" ? s.session : n.anchor || n.label || n.id;
+  const moving = st.move && (st.move === n.id || (n.host && st.move === n.host.id));
+  const cls = ["row", n.kind, n.host ? "hosted" : "", `heat-${h}`, waits(n.host ? { ...s, unanswered: n.unanswered } : n) ? "waiting" : "",
+    n.ended ? "ended" : "", n.pruned ? "pruned" : "",
+    n.id === st.selected ? "sel" : "", moving ? "moving" : ""].filter(Boolean).join(" ");
   let body = "";
-  if (n.kind === "session") body = summaryHtml(n, h <= 1 ? "full" : h === 2 ? "some" : "one");
-  else {
-    // a bundle named after a session: the session's goal (or task) under it
-    if (n.anchor && n.label && n.label !== n.anchor) body += `<div class="goal">${esc(n.label)}</div>`;
-    if (!n.pruned) body += bundleHtml(n);
-  }
-  const issue = n.kind === "session" && n.issue ? `<span class="issue" title="${esc(n.issue_title || "")}">${esc(n.issue)}</span>` : "";
-  const nameTip = n.kind === "session" && n.via === "pending" ? ` title="통합 트리에 아직 배치되지 않은 세션입니다(주제 판정 전)"` : "";
-  return `<div class="${cls}" role="treeitem" data-id="${esc(n.id)}" data-heat="${h}" aria-selected="${n.id === st.selected}" aria-level="${row.depth + 1}" style="--depth:${row.depth}">
-    ${twisty}<div class="card"><div class="head">${mergedHtml(n)}<span class="name"${nameTip}>${esc(trunc(name, 90))}</span>${issue}${badges(n)}</div>${body}</div></div>`;
+  const lines = h <= 1 ? "full" : h === 2 ? "some" : "one";
+  if (s.kind === "session") body = summaryHtml(s, lines);
+  else if (n.anchor && n.label && n.label !== n.anchor) body += `<div class="goal">${esc(n.label)}</div>`;  // a bundle whose session is not drawn
+  if (n.kind === "group" && !n.pruned) body += bundleHtml(n);
+  const issue = s.kind === "session" && s.issue ? `<span class="issue" title="${esc(s.issue_title || "")}">${esc(s.issue)}</span>` : "";
+  const nameTip = s.kind === "session" && s.via === "pending" ? ` title="통합 트리에 아직 배치되지 않은 세션입니다(주제 판정 전)"` : "";
+  return `<div class="${cls}" role="treeitem" data-id="${esc(n.id)}"${n.host ? ` data-host="${esc(n.host.id)}"` : ""} data-heat="${h}" aria-selected="${n.id === st.selected}" aria-level="${row.depth + 1}" style="--depth:${row.depth}">
+    ${twisty}<div class="card"><div class="head">${mergedHtml(n, s)}<span class="name"${nameTip}>${esc(trunc(name, 90))}</span>${issue}${badges(n)}</div>${body}</div></div>`;
 }
 
 /* ---------- drawing ---------- */
@@ -384,7 +415,7 @@ function render() {
   const all = buildRows();
   st.rowsTotal = all.length;
   st.rows = all.slice(0, st.rowLimit);
-  if (st.rows.length && !rowOf(st.selected)) st.selected = st.rows[0].node.id;
+  if (st.rows.length) st.selected = rowId(st.selected) || st.rows[0].node.id;
   const tree = $("#tree"), page = $("#page");
   const top = page.scrollTop;
   /* A touch re-sorts the siblings, so the selected row can move a long way
@@ -427,7 +458,9 @@ function renderTop() {
 /* One session as a card of the first area: its name, where it stands, and
    its whole cumulative summary (goal, state, open) without a click (R4). */
 function entryHead(node, name) {
-  const issue = node && node.issue ? `<span class="issue" title="${esc(node.issue_title || "")}">${esc(node.issue)}${node.issue_title ? ` ${esc(trunc(node.issue_title, 50))}` : ""}</span>` : "";
+  // the issue's title is left out where the task already says it (A1)
+  const title = node && node.issue_title && !sameText(node.issue_title, node.task) ? ` ${esc(trunc(node.issue_title, 50))}` : "";
+  const issue = node && node.issue ? `<span class="issue" title="${esc(node.issue_title || "")}">${esc(node.issue)}${title}</span>` : "";
   const marks = [];
   if (node && node.busy) marks.push(`<span class="badge b-busy">작업 중</span>`);
   else if (node && node.ended) marks.push(`<span class="badge b-status ended">종료</span>`);
@@ -435,44 +468,68 @@ function entryHead(node, name) {
   if (node && Number(node.unanswered) > 0) marks.push(`<span class="badge b-open">미응답 ${Number(node.unanswered)}</span>`);
   return `<button class="link name" data-select="s:${esc(name)}" title="아래 트리에서 이 세션을 선택합니다">${esc(name)}</button>${issue}${marks.join("")}`;
 }
-const entryActs = (name, extra) => `<div class="eacts"><button class="mini" data-panel="${esc(name)}" title="항목 패널을 엽니다 (o)">패널</button><button class="mini" data-win="${esc(name)}" title="세션 창을 엽니다 (Shift+O)">세션 창</button>${extra || ""}</div>`;
+// the buttons are drawn on the selected card only (A7)
+const entryActs = (name, extra) => st.card !== name ? "" : `<div class="eacts"><button class="mini" data-panel="${esc(name)}" title="항목 패널을 엽니다 (o)">패널</button><button class="mini" data-win="${esc(name)}" title="세션 창을 엽니다 (Shift+O)">세션 창</button>${extra || ""}</div>`;
 function entryBody(node, fields) {
   if (node) return summaryHtml(node, "full", true);
   if (!fields || !fields.goal) return "";
   return `<div class="goal">${esc(fields.goal)}</div>${fields.state ? `<div class="state">${esc(fields.state)}</div>` : ""}`
     + (list(fields.open).length ? `<ul class="open" title="미결">${list(fields.open).map((p) => `<li>${esc(p)}</li>`).join("")}</ul>` : "");
 }
+function entryCls(node, name, extra) {
+  return ["entry", extra || "", `heat-${node ? heat(node) : 2}`, st.card === name ? "picked" : ""].filter(Boolean).join(" ");
+}
+function moreHtml(which, total, shown, open) {
+  if (total <= shown && !open) return "";
+  return `<button class="mini more-cards" data-more="${which}" aria-expanded="${open}">${open ? "접기" : `더 보기 (${total - shown}개 더)`}</button>`;
+}
 function renderNow() {
   const s = st.stack || {}, entries = s.entries || [];
   const focus = s.focus && s.focus.session ? s.focus : null;
   const fnode = focus ? st.sessions.get(focus.session) : null;
+  if (st.card == null && focus) st.card = focus.session;   // the focus card is the selected one until another is picked
   $("#focus-card").innerHTML = focus
-    ? `<div class="entry focus heat-${fnode ? heat(fnode) : 0}" data-focus="${esc(focus.session)}"><div class="ehead">${entryHead(fnode, focus.session)}<span class="touched" title="닿은 시각 ${esc(fmtTime(focus.at))}">${fnode ? freqHtml(fnode) : ""}${esc(fmtAgo(focus.at))}</span></div>${entryBody(fnode)}${entryActs(focus.session)}</div>`
+    ? `<div class="${entryCls(fnode, focus.session, `focus${fnode && waits(fnode) ? " waiting" : ""}`)}" data-focus="${esc(focus.session)}" data-card="${esc(focus.session)}"><div class="ehead">${entryHead(fnode, focus.session)}<span class="touched" title="닿은 시각 ${esc(fmtTime(focus.at))}">${fnode ? freqHtml(fnode) : ""}${esc(fmtAgo(focus.at))}</span></div>${entryBody(fnode)}${entryActs(focus.session)}</div>`
     : `<div class="note">아직 닿은 세션이 없습니다. 세션에 입력하거나 세션을 열면, 또는 아래 트리에서 세션을 선택하고 o(항목 패널)나 Shift+O(세션 창)를 누르면 여기에 표시됩니다.</div>`;
   $("#stack-count").textContent = entries.length ? `${entries.length}` : "";
-  $("#stack-list").innerHTML = entries.length ? entries.map((e) => {
+  const stackShown = st.stackAll ? entries : entries.slice(0, STACK_SHOW);
+  $("#stack-list").innerHTML = entries.length ? `<div class="cards">${stackShown.map((e) => {
     const node = st.sessions.get(e.session);
     const waiting = (e.waiting || []).map((w) => `<li class="${w.open === false ? "resolved" : "waiting"}"><span class="ek">${esc(EVENT_LABEL[w.kind] || w.kind)}</span> <code>${esc(w.ref || w.key || "")}</code> ${esc(trunc(w.quote || "", 160))} <span class="estate">${w.open === false ? "해결됨" : "미응답"}</span></li>`).join("");
     const stop = e.gist ? `<div class="stop" title="${e.gist_source === "segment" ? "최근 구간 요약의 제목" : "마지막 교환의 첫 줄"}"><span class="lead">멈춘 지점</span>${esc(e.gist)}</div>` : "";
-    return `<div class="entry heat-${node ? heat(node) : 2}" data-entry="${esc(e.session)}">
+    return `<div class="${entryCls(node, e.session, "waiting")}" data-entry="${esc(e.session)}" data-card="${esc(e.session)}">
       <div class="ehead">${entryHead(node ? { ...node, in_stack: false } : null, e.session)}
         <span class="touched" title="멈춘 시각 ${esc(fmtTime(e.stopped_at))}">${esc(fmtAgo(e.stopped_at))} 떠남${e.left_for ? ` → ${esc(e.left_for)}` : ""}</span></div>
       ${stop}${entryBody(node, e)}
       ${waiting ? `<div class="sub">대기 중인 질문</div><ul class="ewait">${waiting}</ul>` : ""}
       ${entryActs(e.session, `<button class="mini" data-remove="${esc(e.session)}" title="이 항목을 stack에서 뺍니다">제거</button>`)}</div>`;
-  }).join("") : `<div class="note">돌아갈 자리가 없습니다. 보던 세션을 떠나 다른 세션에 닿으면 떠난 세션이 여기에 쌓입니다.</div>`;
+  }).join("")}</div>${moreHtml("stack", entries.length, STACK_SHOW, st.stackAll)}` : `<div class="note">돌아갈 자리가 없습니다. 보던 세션을 떠나 다른 세션에 닿으면 떠난 세션이 여기에 쌓입니다.</div>`;
   const shown = new Set([focus ? focus.session : "", ...entries.map((e) => e.session)]);
+  // `recent` holds the sessions with a touch, input or visit on file (REVIEW NOTE 3)
   const recent = ((st.tree && st.tree.recent) || []).filter((n) => !shown.has(n.session));
+  const recentShown = st.recentAll ? recent : recent.slice(0, RECENT_SHOW);
   $("#recent-count").textContent = recent.length ? `${recent.length}` : "";
-  $("#recent-list").innerHTML = recent.length ? recent.map((n) => `<div class="entry heat-${heat(n)}" data-recent="${esc(n.session)}" data-heat="${heat(n)}">
-      <div class="ehead">${entryHead(n, n.session)}${whenHtml(n)}</div>${entryBody(n)}${entryActs(n.session)}</div>`).join("")
+  $("#recent-list").innerHTML = recent.length ? `<div class="cards">${recentShown.map((n) => `<div class="${entryCls(n, n.session, waits(n) ? "waiting" : "")}" data-recent="${esc(n.session)}" data-card="${esc(n.session)}" data-heat="${heat(n)}">
+      <div class="ehead">${entryHead(n, n.session)}${whenHtml(n)}</div>${entryBody(n)}${entryActs(n.session)}</div>`).join("")}</div>${moreHtml("recent", recent.length, RECENT_SHOW, st.recentAll)}`
     : `<div class="note">${(st.tree && st.tree.recent || []).length ? "최근 닿은 세션은 위의 focus와 stack에 모두 있습니다." : "닿은 기록이 있는 세션이 없습니다."}</div>`;
+  // live sessions nothing is on file for yet: one line, unfolded in the API's order (newest first)
+  const fresh = ((st.tree && st.tree.fresh) || []).filter((n) => !shown.has(n.session));
+  $("#fresh").innerHTML = fresh.length ? `<button class="mini fresh-toggle" data-more="fresh" aria-expanded="${st.freshOpen}" title="닿은 기록(입력·방문·패널·세션 창)이 아직 없는 살아 있는 세션입니다">${st.freshOpen ? "▾" : "▸"} 새 세션 ${fresh.length}개</button> <span class="count">닿은 기록 없음 · 최근 생성순</span>`
+    + (st.freshOpen ? `<div class="fresh-list">${fresh.map((n) => `<div class="fresh-item" data-fresh="${esc(n.session)}"><button class="link name" data-select="s:${esc(n.session)}" title="아래 트리에서 이 세션을 선택합니다">${esc(n.session)}</button> <span class="egoal">${esc(trunc(n.task || n.issue_title || n.title || "", 120))}</span> <span class="touched" title="생성 시각 ${esc(fmtTime(n.created_at))}">생성 ${esc(fmtAgo(n.created_at))}</span></div>`).join("")}</div>` : "")
+    : "";
+}
+/* A click on a card of the first area selects it: its buttons are drawn and
+   the session's row in the tree is selected, without scrolling to it. */
+function pickCard(name) {
+  if (st.card !== name) { st.card = name; renderNow(); }
+  select(`s:${name}`, { scroll: false });
 }
 
 /* ---------- selection ---------- */
 function focusTree() { const t = $("#tree"); if (document.activeElement !== t) t.focus({ preventScroll: true }); }
 function select(id, opts) {
-  if (!rowOf(id)) return false;
+  id = rowId(id);   // a hosted session selects its bundle's row
+  if (!id) return false;
   const was = document.querySelector(".row.sel");
   if (was) { was.classList.remove("sel"); was.setAttribute("aria-selected", "false"); }
   st.selected = id; remember();
@@ -656,6 +713,7 @@ async function toggleSegment(id) {
    a bundle's panel is about no one session and records nothing. */
 async function openPanel(node) {
   if (!node) return;
+  if (node.host) node = node.host;   // a row standing for its session opens that session (A3)
   if (node.kind !== "session") { st.panel = { kind: "group", node }; renderPanel(); return; }
   const p = (st.panel = { kind: "session", session: node.session, loading: true, data: null, openSegs: new Set(), details: new Map() });
   renderPanel();
@@ -676,6 +734,7 @@ const MOVABLE = /^(s:|g:topic:|g:user:|g:issue:)/;
 const TARGET = /^(s:|g:session:|g:topic:|g:user:|g:issue:)/;
 function startMove(node) {
   if (!node) return;
+  if (node.host) node = node.host;   // moving a session's row moves the session
   if (st.view !== "unified") { st.note = "노드 이동은 통합 보기에서만 기록합니다."; renderTop(); return; }
   if (!MOVABLE.test(node.id)) { st.note = "이 묶음은 옮길 수 없습니다(세션에 딸린 묶음은 그 세션을 옮깁니다)."; renderTop(); return; }
   st.move = node.id; st.note = "";
@@ -685,7 +744,7 @@ function renderMove() {
   const bar = $("#movebar");
   bar.hidden = !st.move;
   if (!st.move) { bar.innerHTML = ""; return; }
-  const row = rowOf(st.move), n = row && row.node;
+  const row = rowOf(st.move), n = row && (row.node.host || row.node);
   bar.innerHTML = `<span><b>${esc(trunc(n ? (n.kind === "session" ? n.session : n.label) : st.move, 50))}</b>을(를) 옮길 자리를 고르세요: 행을 누르거나 선택한 뒤 Enter</span>
     <button class="mini" id="move-root">최상위로</button>
     <input id="move-label" type="text" placeholder="새 묶음 라벨" maxlength="80"><button class="mini" id="move-new">새 묶음으로</button>
@@ -695,7 +754,7 @@ async function finishMove(body) {
   const node = st.move;
   if (!node) return;
   if (body.parent && body.parent !== "root" && !TARGET.test(body.parent)) { st.note = "그 노드 아래로는 옮길 수 없습니다."; renderTop(); return; }
-  if (body.parent === node) { st.note = "자기 자신 아래로는 옮길 수 없습니다."; renderTop(); return; }
+  if (body.parent === node || (body.parent && rowId(node) && rowId(body.parent) === rowId(node))) { st.note = "자기 자신 아래로는 옮길 수 없습니다."; renderTop(); return; }
   st.move = null;
   try {
     const got = await request("tree/move", { node, ...body });
@@ -868,10 +927,19 @@ document.addEventListener("click", (e) => {
   if ((b = hit("data-seg-toggle"))) { toggleSegment(Number(b.dataset.segToggle)); return; }
   if ((b = hit("data-panel"))) { const row = rowOf(`s:${b.dataset.panel}`); openPanel(row ? row.node : { kind: "session", session: b.dataset.panel }); return; }
   if ((b = hit("data-remove"))) { removeEntry(b.dataset.remove); return; }
-  if ((b = hit("data-select"))) { if (!select(b.dataset.select)) { st.note = "그 세션은 지금 아래 트리에 보이지 않습니다(접어 둔 가지나 제외된 가지 안에 있습니다). 「전체 펼치기」로 표시할 수 있습니다."; renderTop(); } focusTree(); return; }
+  if ((b = hit("data-more"))) {
+    const which = b.dataset.more;
+    if (which === "stack") st.stackAll = !st.stackAll;
+    else if (which === "recent") st.recentAll = !st.recentAll;
+    else if (which === "fresh") st.freshOpen = !st.freshOpen;
+    renderNow();
+    return;
+  }
+  if ((b = hit("data-select"))) { const c = b.closest("[data-card]"); if (c && st.card !== c.dataset.card) { st.card = c.dataset.card; renderNow(); } if (!select(b.dataset.select)) { st.note = "그 세션은 지금 아래 트리에 보이지 않습니다(접어 둔 가지나 제외된 가지 안에 있습니다). 「전체 펼치기」로 표시할 수 있습니다."; renderTop(); } focusTree(); return; }
+  if ((b = hit("data-card")) && !t.closest("button, a, input")) { pickCard(b.dataset.card); return; }
   if ((b = t.closest(".row"))) {
     const id = b.dataset.id;
-    if (st.move && id !== st.move) { finishMove({ parent: id }); return; }
+    if (st.move && id !== rowId(st.move)) { finishMove({ parent: id }); return; }
     select(id, { scroll: false });
     focusTree();
   }
@@ -910,7 +978,7 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "m" || e.key === "M") { startMove(node); return; }
   if (e.key === "e" || e.key === "E") { expandAll().then(focusTree); return; }
   if (e.key === "c" || e.key === "C") { collapseAll().then(focusTree); return; }
-  if (e.key === "Enter" && st.move && node && node.id !== st.move) { e.preventDefault(); finishMove({ parent: node.id }); }
+  if (e.key === "Enter" && st.move && node && node.id !== rowId(st.move)) { e.preventDefault(); finishMove({ parent: node.id }); }
 });
 
 /* ---------- boot ---------- */

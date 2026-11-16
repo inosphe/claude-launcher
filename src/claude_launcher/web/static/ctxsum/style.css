@@ -73,17 +73,16 @@ code { font-size: 12px; }
 .row.ended > .card { opacity: .72; }
 .row.sel > .card { border-color: var(--sel); box-shadow: 0 0 0 1px var(--sel); }
 .row.moving > .card { border-style: dashed; border-color: var(--stack); }
-/* How recently a node was touched, drawn without words (R5): the left edge
-   and the name. heat-0 within the hour, heat-1 within a day, heat-2 within
-   three days, heat-3 older or never. */
-.heat-0 > .card, .heat-0.entry { border-left: 5px solid var(--heat0); }
-.heat-1 > .card, .heat-1.entry { border-left: 4px solid var(--heat1); }
-.heat-2 > .card, .heat-2.entry { border-left: 3px solid var(--heat2); }
-.heat-3 > .card, .heat-3.entry { border-left: 3px solid var(--line-2); }
+/* The orange left edge marks what waits on the person: an unanswered
+   question, a place in the stack (REVIEW NOTE 2, A6). */
+.waiting > .card, .entry.waiting { border-left: 4px solid var(--open); }
+/* How recently a node was touched, drawn without words (R5): the weight and
+   opacity of the name. heat-0 within the hour, heat-1 within a day, heat-2
+   within three days, heat-3 older or never. */
 .heat-0 .name { font-size: 14px; font-weight: 700; }
 .heat-1 .name { font-weight: 600; }
-.heat-2 .name { font-weight: 500; }
-.heat-3 .name { font-weight: 400; color: var(--muted); }
+.heat-2 .name { font-weight: 500; opacity: .85; }
+.heat-3 .name { font-weight: 400; color: var(--muted); opacity: .8; }
 .heat-3 .goal { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .freq { display: inline-flex; gap: 2px; align-items: flex-end; height: 11px; }
 .freq i { width: 3px; background: var(--line); border-radius: 1px; }
@@ -122,8 +121,26 @@ ul.progress { color: var(--muted); }
 .empty { padding: 18px 10px; text-align: center; color: var(--muted); }
 .more { margin: 8px 0 0 22px; }
 
-.entry { border: 1px solid var(--line-2); border-radius: 6px; padding: 6px 10px; margin-bottom: 6px; background: var(--surface); }
+.entry { border: 1px solid var(--line-2); border-radius: 6px; padding: 5px 9px; margin-bottom: 6px; background: var(--surface); cursor: pointer; min-width: 0; }
 .entry.focus { border-color: var(--sel); }
+.entry.picked { box-shadow: 0 0 0 1px var(--sel); border-color: var(--sel); cursor: default; }
+/* The stack and the latest-first list as a grid of short cards (REVIEW NOTE
+   3: at 1400×900 the tree's first row stays on the first screen). A card
+   that is not selected shows the summary's first lines; the selected one
+   shows all of it. */
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 6px; align-items: start; }
+.cards .entry { margin-bottom: 0; }
+.entry:not(.picked) .goal, .entry:not(.picked) .state, .entry:not(.picked) .task, .entry:not(.picked) .stop {
+  display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+.entry:not(.picked) ul.progress, .entry:not(.picked) .ewait li:nth-child(n+2), .entry:not(.picked) ul.open li:nth-child(n+2) { display: none; }
+.entry:not(.picked) ul.open li, .entry:not(.picked) .ewait li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.entry:not(.picked) .sub { margin-top: 2px; }
+.more-cards { margin-top: 4px; }
+#fresh { margin-top: 6px; }
+#fresh:empty { display: none; }
+.fresh-list { margin-top: 4px; columns: 2 420px; column-gap: 16px; }
+.fresh-item { padding: 1px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; break-inside: avoid; }
+.fresh-item .touched { margin-left: 6px; }
 .stop { margin: 3px 0; padding: 3px 8px; background: var(--surface-2); border-radius: 4px; }
 .stop .lead { color: var(--faint); font-size: 11px; margin-right: 4px; }
 .ehead { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }

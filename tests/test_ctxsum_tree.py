@@ -632,7 +632,26 @@ def test_a_session_made_just_now_comes_before_an_older_visit(ledger, no_key):
     by = {n["id"]: n for n in out["roots"]}
     assert by["s:new"]["recent_at"] is None and by["s:new"]["sort_at"] == T0 - 60
     assert by["s:old"]["sort_at"] == T0 - 600
-    assert [n["session"] for n in out["recent"]] == ["new", "old"]
+    # the flat list holds what was touched, typed into or visited; a live
+    # session with nothing on file waits apart, newest first (REVIEW NOTE 3)
+    assert [n["session"] for n in out["recent"]] == ["old"]
+    assert [n["session"] for n in out["fresh"]] == ["new", "bare"]
+
+
+def test_a_task_that_only_names_its_issue_gives_way_to_the_issue_title(ledger, no_key):
+    """REVIEW NOTE 2, A2: the daemon opens an issue-backed session with the
+    task ``issue: <id>``; that line is not shown, the issue's title is."""
+    fleet = real_fleet()
+    fleet["s7341"].sdef.task = "issue: claunch-5cijd"
+    fleet["s7341-a"].sdef.task = "issue: claunch-5cijd.1\n원장 형식을 정한다"
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False, llm=False))
+    tree._titles = {"claunch-5cijd": "대화 맥락 요약"}
+    out = view(tree, now=T0, flatten_groups=False)
+    assert find(out["roots"], "s:s7341")["task"] == ""
+    assert find(out["roots"], "s:s7341-a")["task"] == "원장 형식을 정한다"
+    # no goal, no task line: the group is named by the issue's title
+    assert find(out["roots"], "g:session:s7341")["label"] == "대화 맥락 요약"
 
 
 def test_a_view_carries_its_sessions_as_one_latest_first_list(ledger, no_key):

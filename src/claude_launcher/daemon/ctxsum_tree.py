@@ -435,6 +435,19 @@ def _first_line(text: str, limit: int = 140) -> str:
     return ""
 
 
+_ISSUE_LINE = re.compile(r"^\s*issue:\s*\S+\s*$", re.IGNORECASE)
+
+
+def _task_line(text: str, limit: int = 140) -> str:
+    """The task's first line that says something: a line that is only
+    ``issue: <id>`` (the daemon's opening for an issue-backed session) is
+    skipped, since the issue's own title says it better (REVIEW NOTE 2, A2)."""
+    for line in (text or "").splitlines():
+        if line.strip() and not _ISSUE_LINE.match(line):
+            return _clip(line, limit)
+    return ""
+
+
 def _latest(*values: Any) -> Optional[float]:
     times = [t for t in (ctxsum_events.to_epoch(v) for v in values) if t is not None]
     return max(times) if times else None
@@ -850,7 +863,7 @@ class Tree:
                 "status": (info or {}).get("status") if info else GONE,
                 "via": (row or {}).get("rule") or "pending",
                 "placed": row,
-                "task": _first_line((info or {}).get("task") or ""),
+                "task": _task_line((info or {}).get("task") or ""),
                 "active_at": _latest((info or {}).get("last_input_at"),
                                      (info or {}).get("last_visited_at")),
                 "created_at": _latest((info or {}).get("created_at")),
@@ -911,8 +924,10 @@ class Tree:
         if group.startswith(SESSION_GROUP):
             name = group[len(SESSION_GROUP):]
             goal = ((summaries.get(name) or {}).get("fields") or {}).get("goal") or ""
-            task = (facts.get(name) or {}).get("task") or ""
-            meta.update(anchor=name, label=goal or task or name, gone=name not in facts)
+            fact = facts.get(name) or {}
+            title = self._titles.get(fact.get("issue") or "", "") if fact.get("issue") else ""
+            meta.update(anchor=name, label=goal or fact.get("task") or title or name,
+                        gone=name not in facts)
         elif group.startswith(ISSUE_GROUP):
             issue = group[len(ISSUE_GROUP):]
             title = self._titles.get(issue, "")
@@ -1055,8 +1070,15 @@ class Tree:
         # into or visited, with no touch on file), latest first. Copies
         # without children: the tree below folds and drops, this does not.
         recent = [{**n, "children": []} for n in sorted(
-            (n for n in sessions if n["sort_at"] is not None),
-            key=lambda n: (-n["sort_at"], _natural(n["id"])))[:max(0, recent_limit)]]
+            (n for n in sessions if n["recent_at"] is not None),
+            key=lambda n: (-n["recent_at"], _natural(n["id"])))[:max(0, recent_limit)]]
+        # Live sessions nothing is on file for yet (spawned, not typed into
+        # or visited): kept apart so a batch of new workers does not push
+        # the sessions the person was working with out of ``recent``
+        # (REVIEW NOTE 3). Newest first.
+        fresh = [{**n, "children": []} for n in sorted(
+            (n for n in sessions if n["recent_at"] is None and n["live"]),
+            key=lambda n: (-(n["created_at"] or 0.0), _natural(n["id"])))]
         activity = [n["recent_at"] for n in sessions if n["recent_at"] is not None]
         counts = {
             "live": sum(n["live"] for n in sessions),
@@ -1069,7 +1091,7 @@ class Tree:
                            if n["kind"] == "session" and n["via"] == "pending"),
             "pruned": 0, "quiet_roots": 0, "quiet_sessions": 0,
         }
-        for node in [*built["nodes"].values(), *recent]:
+        for node in [*built["nodes"].values(), *recent, *fresh]:
             node.pop("_rev", None)
             node.pop("_signature", None)
         if flatten_groups:
@@ -1085,7 +1107,8 @@ class Tree:
                 "settings": {**pol, "enabled": bool(cfg.get(FEATURE)),
                              "prune": prune_branches, "flatten": flatten_groups,
                              "quiet": quiet},
-                "roots": roots, "recent": recent, "counts": counts, "focus": focus,
+                "roots": roots, "recent": recent, "fresh": fresh, "counts": counts,
+                "focus": focus,
                 "stack": [e["session"] for e in self.ledger.stack()]}
 
     # moving --------------------------------------------------------------- #
