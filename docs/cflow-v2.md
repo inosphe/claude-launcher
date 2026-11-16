@@ -396,6 +396,13 @@ ask:
   않으면 답한 것만으로 prime한다). `refreshLeaderFaults`·`refreshFaultResets`는
   `boot()` 목록에 없어 첫 `pollTick`에서 처음 도는데, 그 첫 답도 같은 규칙으로
   행만 남긴다.
+  부분 응답(claunch-3jw1i): 데몬은 포트를 먼저 열고 세션 기록을 그 뒤에 적재하므로
+  (`boot.phase`가 `restoring`인 구간) 그동안 두 피드는 적재된 세션만 싣는다. 그
+  응답에는 `partial: true`가 붙고(`api.fleet_partial`), 페이지는 그 응답으로 캐시를
+  갱신하지 않으며 어느 한 피드라도 partial이면 `runGateFeed`가 게이트 목록을 넘기지
+  않는다. 목록에 없는 요청을 종료로 읽으면 Hide·read·Remind·첫 진입 억제 표시가
+  삭제되고, 전체 응답이 돌아올 때 숨겨 둔 카드가 재기동마다 다시 표시된다. 복원
+  중에 연 페이지는 첫 전체 응답으로 prime한다.
   `/api/cflow2/rail`의 `answers[]`와 `flow_status`의 `asks`·`choices` 항목이
   `criteria`를 싣는다. 예: `improv-worker-v2`의 `release-decision`·`end-decision`과
   `test-skip-gate`가 모두 `silent`다(두 종료 질문은 2026-11-12 사용자 지시로
