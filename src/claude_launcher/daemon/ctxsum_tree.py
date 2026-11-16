@@ -46,8 +46,11 @@ issue and spawn rules, the touches and the stack run with the setting off.
 or an answer of theirs, a visit or typed input the session record stamps,
 and what the screen reports. A group's touch is its latest descendant's;
 siblings are ordered by it, latest first -- by the record's own input and
-visit stamps where no touch is on file, and by id, numbers compared as
-numbers, where there is neither.
+visit stamps where no touch is on file. A node with neither (never touched)
+comes after every touched one, newest creation first, and by id, numbers
+compared as numbers, where there is no creation time either
+(claunch-5cijd.10 R3: the page shows the whole tree in this order and
+nothing else).
 
 **The stack** is the places to return to. When the touches move from session
 A to session B, A goes on it with the time it was left, a gist and the
@@ -57,6 +60,12 @@ its cap, or by hand -- never by age: an entry with nothing open waiting that
 was left more than :data:`STACK_STALE_AFTER` ago is only listed last. Touches
 older than the ledger's first stack pass (``stack_since``) are history: they
 set the focus and put nothing on the stack.
+
+The page stopped showing the stack in claunch-5cijd.10 (R3, the person's
+「사용한 순서로 최상단에 배열」): the stack, the focus and the stack's place
+marks are no longer in any API answer, and ``/api/ctxsum/stack`` and
+``/api/ctxsum/stack/remove`` are not routed. The ledger keeps them and the
+pass keeps them up to date (:meth:`Tree.advance_stack`); nothing reads them.
 
 **Group summaries** (``bundle_summaries``) are what a group's children have
 in common, written by the daemon's ``llm:`` backend under the ``ctxsum``
@@ -274,22 +283,17 @@ def _natural(node_id: str) -> Tuple[Any, ...]:
                  for part in re.split(r"(\d+)", node_id) if part)
 
 
-def _sort_at(recent_at: Optional[float], created_at: Optional[float]) -> Optional[float]:
-    """The one time a node is ordered by: the later of its last touch (or,
-    with no touch on file, the records' last input or visit) and when its
-    session was created. A session made a minute ago is as recent as one
-    typed into a minute ago."""
-    times = [t for t in (recent_at, created_at) if t is not None]
-    return max(times) if times else None
-
-
 def _order(nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Siblings latest first by :func:`_sort_at` (``sort_at``); the ones with
-    no time at all come last by id, the numbers in it compared as numbers."""
+    """Siblings by last use (claunch-5cijd.10 R3): the touched ones first,
+    latest ``recent_at`` first (a group's is its latest descendant's); then
+    the ones never touched, newest ``created_at`` first; then the ones with
+    neither by id, the numbers in it compared as numbers."""
     def key(node: Dict[str, Any]) -> Tuple[Any, ...]:
-        if node["sort_at"] is not None:
-            return (0, -node["sort_at"], _natural(node["id"]))
-        return (1, 0.0, _natural(node["id"]))
+        if node["recent_at"] is not None:
+            return (0, -node["recent_at"], _natural(node["id"]))
+        if node["created_at"] is not None:
+            return (1, -node["created_at"], _natural(node["id"]))
+        return (2, 0.0, _natural(node["id"]))
     return sorted(nodes, key=key)
 
 
@@ -867,7 +871,8 @@ class Tree:
               now: float, infos: Optional[Dict[str, Dict[str, Any]]] = None
               ) -> Dict[str, Any]:
         """A touch the screen reports (``open``: the session window,
-        ``panel``: the item panel). Settles the stack at once."""
+        ``panel``: the item panel). Settles the stack at once; the answer
+        carries the touch alone (the stack is not shown, claunch-5cijd.10)."""
         if kind not in ("open", "panel"):
             raise TreeError("'kind' must be 'open' or 'panel'")
         infos = self.infos() if infos is None else infos
@@ -878,12 +883,12 @@ class Tree:
         touch_id = self.ledger.add_touch(name, kind, f"api:{at:.3f}", at, now=now)
         self.advance_stack(infos, cfg, now)
         return {"touch": {"id": touch_id, "session": name, "kind": kind, "at": at,
-                          "new": touch_id is not None},
-                **self.stack_view(now=now)}
+                          "new": touch_id is not None}}
 
     def stack_view(self, history: int = 20, now: Optional[float] = None) -> Dict[str, Any]:
-        """The stack as the page lists it: the entries the place left last
-        first, the ``stale`` ones (nothing open waiting, stopped longer than
+        """Not routed since claunch-5cijd.10 (the page shows no stack); kept
+        with the ledger's stack. The stack as the page listed it: the
+        entries the place left last first, the ``stale`` ones (nothing open waiting, stopped longer than
         :data:`STACK_STALE_AFTER` ago) after the rest."""
         led = self.ledger
         now = time.time() if now is None else float(now)
@@ -1073,12 +1078,11 @@ class Tree:
                     "touch_kind": touch["kind"] if touch else "",
                     "active_at": fact["active_at"], "created_at": fact["created_at"],
                     "recent_at": touch["at"] if touch else fact["active_at"],
-                    "sort_at": _sort_at(touch["at"] if touch else fact["active_at"],
-                                        fact["created_at"]),
                     "touches": counts.get(name, 0),
                     "busy": fact["status"] == STATUS_BUSY,
                     "live": 0 if fact["status"] in ENDED else 1,
-                    "in_stack": name in stacked, "focus": name == focus_name,
+                    # the stack and the focus are not shown (claunch-5cijd.10):
+                    # they only keep a branch from being dropped as quiet
                     "attention": name in stacked or name == focus_name,
                     "ended": fact["status"] in ENDED,
                     "sessions": 1, "children": [], "pruned": False,
@@ -1098,7 +1102,7 @@ class Tree:
                     **self._group_meta(node_id, facts, summaries),
                     "via": "", "touched_at": max(times) if times else None,
                     "active_at": newest("active_at"), "created_at": newest("created_at"),
-                    "recent_at": newest("recent_at"), "sort_at": newest("sort_at"),
+                    "recent_at": newest("recent_at"),
                     "touches": sum(k["touches"] for k in kids),
                     "busy": any(k["busy"] for k in kids),
                     "live": sum(k["live"] for k in kids),
@@ -1174,14 +1178,11 @@ class Tree:
             counts["quiet_sessions"] = left_out["sessions"]
         if prune_branches and pol["prune_after"] > 0:      # 0: never fold
             counts["pruned"] = sum(prune(r, now, pol["prune_after"]) for r in roots)
-        focus = self.ledger.state("focus")
         return {"view": view, "generated_at": now,
                 "settings": {**pol, "enabled": bool(cfg.get(FEATURE)),
                              "prune": prune_branches, "flatten": flatten_groups,
                              "quiet": quiet},
-                "roots": roots, "recent": recent, "fresh": fresh, "counts": counts,
-                "focus": focus,
-                "stack": [e["session"] for e in self.ledger.stack()]}
+                "roots": roots, "recent": recent, "fresh": fresh, "counts": counts}
 
     # moving --------------------------------------------------------------- #
     def move(self, node: str, parent: Optional[str], *, now: float,
@@ -1521,20 +1522,6 @@ async def h_bundle(request: web.Request) -> web.Response:
         str(body.get("view") or "unified"), body["node"], force=bool(body.get("force"))))
 
 
-async def h_stack(request: web.Request) -> web.Response:
-    tree: Tree = request.app["ctxsum_tree"]
-    return await _guard(lambda: asyncio.to_thread(tree.stack_view))
-
-
-async def h_stack_remove(request: web.Request) -> web.Response:
-    tree: Tree = request.app["ctxsum_tree"]
-    body = await _body(request)
-    if body is None or not isinstance(body.get("session"), str) or not body["session"]:
-        return _error("body must be a JSON object with 'session'")
-    return await _guard(lambda: asyncio.to_thread(
-        tree.stack_remove, body["session"], time.time()))
-
-
 async def h_touch(request: web.Request) -> web.Response:
     tree: Tree = request.app["ctxsum_tree"]
     body = await _body(request)
@@ -1570,7 +1557,5 @@ def install(app, summarizer) -> Tree:
     app.router.add_post("/api/ctxsum/tree/refresh", h_refresh)
     app.router.add_post("/api/ctxsum/tree/move", h_move)
     app.router.add_post("/api/ctxsum/tree/bundles", h_bundle)
-    app.router.add_get("/api/ctxsum/stack", h_stack)
-    app.router.add_post("/api/ctxsum/stack/remove", h_stack_remove)
     app.router.add_post("/api/ctxsum/touch", h_touch)
     return tree

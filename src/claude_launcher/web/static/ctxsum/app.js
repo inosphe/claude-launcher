@@ -1,17 +1,18 @@
-/* The context page (claunch-5cijd.5, reworked in claunch-5cijd.7): where the
-   person is, the stack of places to go back to, the sessions latest first,
-   and under those the sessions as a tree -- read from the context summary
-   ledger through /api/ctxsum/* (docs/context-summary.md, 「트리, 닿음, stack
-   (3단계)」 and 「화면」).
+/* The context page (claunch-5cijd.5, reworked in claunch-5cijd.7 and
+   claunch-5cijd.10): the sessions as one tree in the order they were used --
+   read from the context summary ledger through /api/ctxsum/*
+   (docs/context-summary.md, 「트리, 닿음, stack (3단계)」 and 「화면」).
 
    The page is static/ctxsum/index.html on the daemon, framed by the dashboard
    at #/context the way #/timeline frames /timeline/. Top to bottom, one
-   column: the settings line (#llm-select, another module's), the focus and
-   the stack, `recent` (the API's flat latest-first list), the tree. The
-   first three draw each session's whole cumulative summary; nothing there
-   needs a click to be read. The page draws what the API answers and decides
-   nothing about placement, order or the stack itself:
-     - the sibling order is the API's (latest first), never re-sorted;
+   column: the settings line (#llm-select, another module's), the tree. The
+   row of the session used last is the focus: it is the selected row when the
+   page opens and carries the briefing line (R3; there is no focus card, no
+   stack and no latest-first list any more). Every row has its buttons: the
+   item panel, and on a session's row the session window (R2). The page draws
+   what the API answers and decides nothing about placement or order:
+     - the sibling order is the API's (last used first at every level, then
+       the never-touched newest first), never re-sorted;
      - `merged` (a bundle the API replaced by its only child) draws as a path
        in front of the child, and so does a bundle left with one child after
        the quiet branches were dropped (the API keeps that one a bundle);
@@ -20,15 +21,14 @@
        the whole tree that way;
      - a bundle's summary is asked for (POST tree/bundles, an LLM call) only
        when the person opens it, and is offered only where it can be made;
-     - how recently a node was touched is drawn, not only written: the left
-       edge and the name's weight step with it, and the tree gives an older
-       session fewer summary lines.
+     - every row draws the same lines whatever its age (the recency steps
+       of claunch-5cijd.7 are gone with the stack, claunch-5cijd.10 R3).
    Keys follow the timeline page: o opens the selected item's panel, Shift+O
    the session window (the dashboard's own session page in a frame), Escape
    closes. The arrows walk the tree; e opens every branch, c folds them.
    Opening the panel records a `panel` touch and the session window an `open`
-   touch (POST touch), which is what moves the focus and the stack on the
-   daemon -- with the summary setting off too. */
+   touch (POST touch), which is what moves the row and its bundles to the top
+   on the daemon -- with the summary setting off too. */
 "use strict";
 
 const $ = (sel) => document.querySelector(sel);
@@ -62,18 +62,12 @@ const POLL_MS = 15000;
 const st = {
   view: "unified", quiet: false, allOpen: false,
   tree: null, treeKey: "", full: null, fullKey: "", index: new Map(), sessions: new Map(),
-  stack: null, error: "",
+  error: "", focusId: null, firstDraw: true,
   selected: null, rows: [], rowsTotal: 0, rowLimit: ROW_CAP,
   folded: new Set(), openPruned: new Set(), bundleOpen: new Set(), bundles: new Map(),
   panel: null, move: null, note: "",
   win: null, warm: null, winRestore: null, seq: 0, busy: 0,
-  // the first area: the card whose buttons are shown, and what is unfolded
-  card: null, stackAll: false, recentAll: false, freshOpen: false,
 };
-/* How many cards the first area draws before 「더 보기」 (REVIEW NOTE 3):
-   with these the tree's first row is on the first screen at 1400×900. */
-const STACK_SHOW = 3;
-const RECENT_SHOW = 6;
 
 (function restore() {
   try {
@@ -133,9 +127,8 @@ const viewKey = () => `${st.view}|${st.quiet ? 1 : 0}`;
 
 /* What the last draw was made from, without the answer's own clock: a poll
    that brings the same tree draws nothing. */
-function fingerprint(tree, stack) {
-  const t = tree ? { ...tree, generated_at: 0 } : null;
-  return JSON.stringify([t, stack]);
+function fingerprint(tree) {
+  return JSON.stringify(tree ? { ...tree, generated_at: 0 } : null);
 }
 let drawn = "";
 
@@ -143,19 +136,19 @@ async function load(force) {
   const mine = ++st.seq, key = viewKey();
   try {
     const wantFull = !st.allOpen && st.openPruned.size > 0;
-    const [tree, stack, full] = await Promise.all([
-      request(treeQuery(!st.allOpen)), request("stack"),
+    const [tree, full] = await Promise.all([
+      request(treeQuery(!st.allOpen)),
       wantFull ? request(treeQuery(false)) : Promise.resolve(null),
     ]);
     if (mine !== st.seq) return;
-    st.tree = tree; st.treeKey = key; st.stack = stack; st.error = "";
+    st.tree = tree; st.treeKey = key; st.error = "";
     if (full) setFull(full, key); else if (st.fullKey !== key) { st.full = null; st.index = new Map(); }
   } catch (exc) {
     if (mine !== st.seq) return;
     if (exc.message === "login") return;
     st.error = exc.message;
   }
-  const now = fingerprint(st.tree, st.stack) + st.error;
+  const now = fingerprint(st.tree) + st.error;
   if (!force && now === drawn) return;
   drawn = now;
   render();
@@ -219,11 +212,9 @@ function buildRows() {
 const rowOf = (id) => st.rows.find((r) => r.node.id === id || (r.node.host && r.node.host.id === id)) || null;
 const rowId = (id) => { const r = rowOf(id); return r ? r.node.id : null; };
 const sessionOf = (node) => (node ? (node.kind === "session" ? node.session : node.anchor || null) : null);
-/* Every session node the last answer carried, by name: the flat list first,
-   then the tree's own (the same facts; the tree's copy has the children). */
+/* Every session node of the last answer, by name. */
 function indexSessions() {
   st.sessions = new Map();
-  for (const n of (st.tree && st.tree.recent) || []) st.sessions.set(n.session, n);
   const walk = (n) => { if (n.kind === "session") st.sessions.set(n.session, n); (n.children || []).forEach(walk); };
   ((st.tree && st.tree.roots) || []).forEach(walk);
 }
@@ -246,17 +237,6 @@ function fmtTime(at) {
 const list = (v) => (Array.isArray(v) ? v.filter((x) => x != null && String(x).trim()) : v ? [v] : []);
 const enabled = () => !!(st.tree && st.tree.settings && st.tree.settings.enabled);
 
-/* How recently the node was touched, as a step 0..3 the stylesheet draws
-   (the weight and opacity of the name): within the hour, within a day,
-   within three days, older or never. The left edge is kept for what waits
-   on the person (unanswered, in the stack; REVIEW NOTE 2, A6). */
-function heat(node) {
-  // a live session nobody touched yet is as recent as its creation
-  const at = node.recent_at || node.touched_at || (node.ended ? null : node.created_at);
-  if (!at) return 3;
-  const s = Date.now() / 1000 - Number(at);
-  return s < 3600 ? 0 : s < 86400 ? 1 : s < 259200 ? 2 : 3;
-}
 /* How often: the touches of the last three days as one to four bars. */
 function freqHtml(node) {
   const n = Number(node.touches || 0);
@@ -286,7 +266,7 @@ function mergedHtml(node, s) {
   }).join("");
 }
 /* What stays on a row: whether the session is working or ended, the focus
-   and stack marks, the unanswered count, the last activity. The tree's own
+   mark, the unanswered count, the last activity. The tree's own
    bookkeeping (the kind of a bundle, a pending placement, what the quiet
    filter left out, a fold) is in the tooltips (R7). */
 function badges(node) {
@@ -305,15 +285,14 @@ function badges(node) {
     if (node.pruned) tip.push("오래 활동이 없어 접어 둔 가지입니다. →로 펼칩니다");
     b.push(`<span class="members" title="${esc(tip.join("\n"))}">살아 있음 ${Number(node.live || 0)} / 전체 ${Number(node.sessions || 0)}</span>`);
   }
-  if (s.focus) b.push(`<span class="badge b-focus">현재</span>`);
-  if (s.in_stack) b.push(`<span class="badge b-stack">stack</span>`);
+  if (node.id === st.focusId) b.push(`<span class="badge b-focus" title="마지막으로 사용한 세션입니다">현재</span>`);
   if (Number(node.unanswered) > 0) b.push(`<span class="badge b-open" title="${esc((s.unanswered_items || []).map((u) => `${u.ref}: ${u.quote}`).join("\n"))}">미응답 ${Number(node.unanswered)}</span>`);
   b.push(whenHtml(s));
   return b.join("");
 }
-/* What waits on the person: an unanswered question, a place in the stack.
-   Only these draw the orange left edge (A6). */
-const waits = (node) => Number(node.unanswered) > 0 || !!node.in_stack;
+/* What waits on the person: an unanswered question. Only it draws the
+   orange left edge (A6). */
+const waits = (node) => Number(node.unanswered) > 0;
 function bundleOf(node) {
   const mine = st.bundles.get(`${st.view}|${node.id}`) || {};
   return { summary: mine.summary || node.summary || null, loading: !!mine.loading, error: mine.error || "" };
@@ -368,38 +347,47 @@ function fallbackHtml(node, noIssue) {
   if (!out.length && node.title) out.push(`<div class="task">${esc(node.title)}</div>`);
   return out.join("");
 }
-/* `lines`: "full" (goal, state, the last progress, what is open), "some"
-   (no progress), "one" (the goal on one line). The tree picks by heat; the
-   focus, the stack and the latest-first list draw "some". */
-function summaryHtml(node, lines, noIssue) {
+/* A session's summary on its row: the goal, the state and what is open, the
+   same lines on every row (the progress lines are the panel's). */
+function summaryHtml(node) {
   const s = node.summary, state = sumStateHtml(node);
-  if (!s) return fallbackHtml(node, noIssue) + (state ? `<div>${state}</div>` : "");
-  const progress = list(s.progress), open = list(s.open);
-  if (lines === "one") return `<div class="goal" title="${esc(s.goal || "")}">${esc(s.goal || node.task || "")}</div>`;
+  if (!s) return fallbackHtml(node) + (state ? `<div>${state}</div>` : "");
+  const open = list(s.open);
   return `<div class="goal">${esc(s.goal || "")}</div>`
     + (s.state ? `<div class="state">${esc(s.state)}</div>` : "")
-    + (lines === "full" && progress.length ? `<ul class="progress" title="경과 ${progress.length}건 중 최근 ${Math.min(3, progress.length)}건">${progress.slice(-3).map((p) => `<li>${esc(p)}</li>`).join("")}</ul>` : "")
     + (open.length ? `<ul class="open" title="미결">${open.map((p) => `<li>${esc(p)}</li>`).join("")}</ul>` : "")
     + (state ? `<div>${state}</div>` : "");
 }
+/* The focus row's briefing line (what the focus card carried, R3), unless
+   the row already drew it as its fallback. */
+function briefingHtml(s) {
+  if (!s.briefing || (!s.summary && !s.task && !s.issue_title)) return "";
+  return `<div class="briefing"><span class="lead">브리핑</span>${esc(s.briefing)}</div>`;
+}
+/* The row's buttons (R2), on the head line so the row is no taller: the
+   item panel on every row, the session window on a session's row. */
+function actsHtml(n, s) {
+  const session = sessionOf(n);
+  const win = s.kind === "session" || n.host ? `<button class="mini ract" data-win="${esc(session)}" title="세션 창을 엽니다 (Shift+O)">세션 창</button>` : "";
+  return `<span class="racts"><button class="mini ract" data-row-panel="${esc(n.id)}" title="항목 패널을 엽니다 (o)">패널</button>${win}</span>`;
+}
 function rowHtml(row) {
-  const n = row.node, s = n.host || n, h = heat(s);
+  const n = row.node, s = n.host || n, focus = n.id === st.focusId;
   const tip = n.pruned ? "오래 활동이 없어 접어 둔 가지입니다" : row.closed ? "펼치기" : "접기";
   const twisty = row.expandable ? `<button class="twisty" data-toggle="${esc(n.id)}" aria-label="${row.closed ? "펼치기" : "접기"}" title="${tip}">${row.closed ? "▸" : "▾"}</button>` : `<span class="twisty none"></span>`;
   const name = s.kind === "session" ? s.session : n.anchor || n.label || n.id;
   const moving = st.move && (st.move === n.id || (n.host && st.move === n.host.id));
-  const cls = ["row", n.kind, n.host ? "hosted" : "", `heat-${h}`, waits(n.host ? { ...s, unanswered: n.unanswered } : n) ? "waiting" : "",
+  const cls = ["row", n.kind, n.host ? "hosted" : "", focus ? "focus" : "", waits(n.host ? { ...s, unanswered: n.unanswered } : n) ? "waiting" : "",
     n.ended ? "ended" : "", n.pruned ? "pruned" : "",
     n.id === st.selected ? "sel" : "", moving ? "moving" : ""].filter(Boolean).join(" ");
   let body = "";
-  const lines = h <= 1 ? "full" : h === 2 ? "some" : "one";
-  if (s.kind === "session") body = summaryHtml(s, lines);
+  if (s.kind === "session") body = summaryHtml(s) + (focus ? briefingHtml(s) : "");
   else if (n.anchor && n.label && n.label !== n.anchor) body += `<div class="goal">${esc(n.label)}</div>`;  // a bundle whose session is not drawn
   if (n.kind === "group" && !n.pruned) body += bundleHtml(n);
   const issue = s.kind === "session" && s.issue ? `<span class="issue" title="${esc(s.issue_title || "")}">${esc(s.issue)}</span>` : "";
   const nameTip = s.kind === "session" && s.via === "pending" ? ` title="통합 트리에 아직 배치되지 않은 세션입니다(주제 판정 전)"` : "";
-  return `<div class="${cls}" role="treeitem" data-id="${esc(n.id)}"${n.host ? ` data-host="${esc(n.host.id)}"` : ""} data-heat="${h}" aria-selected="${n.id === st.selected}" aria-level="${row.depth + 1}" style="--depth:${row.depth}">
-    ${twisty}<div class="card"><div class="head">${mergedHtml(n, s)}<span class="name"${nameTip}>${esc(trunc(name, 90))}</span>${issue}${badges(n)}</div>${body}</div></div>`;
+  return `<div class="${cls}" role="treeitem" data-id="${esc(n.id)}"${n.host ? ` data-host="${esc(n.host.id)}"` : ""} aria-selected="${n.id === st.selected}" aria-level="${row.depth + 1}" style="--depth:${row.depth}">
+    ${twisty}<div class="card"><div class="head">${mergedHtml(n, s)}<span class="name"${nameTip}>${esc(trunc(name, 90))}</span>${issue}${badges(n)}${actsHtml(n, s)}</div>${body}</div></div>`;
 }
 
 /* ---------- drawing ---------- */
@@ -411,12 +399,27 @@ function inView(scroller, el) {
   const a = el.getBoundingClientRect(), b = scroller.getBoundingClientRect();
   return a.bottom > b.top && a.top < b.bottom;
 }
+/* The focus: the row of the session used last -- the latest `recent_at` among
+   the rows that stand for a session. The API orders by it, so it is the
+   first such row on the path down from the top. */
+function focusOf(rows) {
+  let best = null, at = -Infinity;
+  for (const r of rows) {
+    const s = r.node.host || r.node;
+    if (s.kind !== "session" || s.recent_at == null) continue;
+    if (Number(s.recent_at) > at) { at = Number(s.recent_at); best = r.node.id; }
+  }
+  return best;
+}
 function render() {
   indexSessions();
   renderTop();
   const all = buildRows();
   st.rowsTotal = all.length;
   st.rows = all.slice(0, st.rowLimit);
+  st.focusId = focusOf(st.rows);
+  // the page opens on the focus row (R3); after that the selection is the person's
+  if (st.firstDraw && st.tree) { st.firstDraw = false; if (st.focusId) st.selected = st.focusId; }
   if (st.rows.length) st.selected = rowId(st.selected) || st.rows[0].node.id;
   const tree = $("#tree"), page = $("#page");
   const top = page.scrollTop;
@@ -432,7 +435,6 @@ function render() {
     tree.innerHTML = st.rows.map(rowHtml).join("")
       + (st.rowsTotal > st.rows.length ? `<button class="mini more" id="more-rows">나머지 ${st.rowsTotal - st.rows.length}행 중 ${Math.min(ROW_CAP, st.rowsTotal - st.rows.length)}행 더 표시</button>` : "");
   }
-  renderNow();
   page.scrollTop = top;
   if (follow) { const el = selectedEl(tree); if (el) el.scrollIntoView({ block: "nearest" }); }
   renderMove();
@@ -450,95 +452,13 @@ function renderTop() {
   $("#counts").title = st.tree ? `전체 세션 ${c.sessions || 0} · 묶음 ${c.groups || 0} · 요약 있는 세션 ${c.summarized || 0} · 주제 판정 전 ${c.pending || 0} · 접어 둔 가지 ${c.pruned || 0}` : "";
   $("#status").textContent = st.error ? ` · 읽기 실패: ${st.error}` : "";
   const notes = [];
-  if (st.tree && t.settings && t.settings.enabled === false) notes.push("요약 생성이 꺼져 있습니다. stack과 최근순 목록은 동작하고, 새 요약만 만들어지지 않습니다. 켜려면 이 페이지 맨 위의 설정 영역을 사용합니다.");
+  if (st.tree && t.settings && t.settings.enabled === false) notes.push("요약 생성이 꺼져 있습니다. 트리와 사용한 순서는 동작하고, 새 요약만 만들어지지 않습니다. 켜려면 이 페이지 맨 위의 설정 영역을 사용합니다.");
   else if (st.tree && Number(c.live) > 0 && !Number(c.summarized)) notes.push("요약 생성이 켜져 있고 아직 만들어진 요약이 없습니다. 세션의 턴이 끝날 때마다 채워집니다.");
   if (st.note) notes.push(st.note);
   const box = $("#notice");
   box.hidden = !notes.length;
   box.innerHTML = notes.map((n) => `<div>${esc(n)}</div>`).join("");
 }
-/* One session as a card of the first area: its name, where it stands, and
-   its whole cumulative summary (goal, state, open) without a click (R4). */
-function entryHead(node, name) {
-  // the issue's title is left out where the task already says it (A1)
-  const title = node && node.issue_title && !sameText(node.issue_title, node.task) ? ` ${esc(trunc(node.issue_title, 50))}` : "";
-  const issue = node && node.issue ? `<span class="issue" title="${esc(node.issue_title || "")}">${esc(node.issue)}${title}</span>` : "";
-  const marks = [];
-  if (node && node.busy) marks.push(`<span class="badge b-busy">작업 중</span>`);
-  else if (node && node.ended) marks.push(`<span class="badge b-status ended">종료</span>`);
-  if (node && node.in_stack) marks.push(`<span class="badge b-stack">stack</span>`);
-  if (node && Number(node.unanswered) > 0) marks.push(`<span class="badge b-open">미응답 ${Number(node.unanswered)}</span>`);
-  return `<button class="link name" data-select="s:${esc(name)}" title="아래 트리에서 이 세션을 선택합니다">${esc(name)}</button>${issue}${marks.join("")}`;
-}
-// the buttons are drawn on the selected card only (A7)
-const entryActs = (name, extra) => st.card !== name ? "" : `<div class="eacts"><button class="mini" data-panel="${esc(name)}" title="항목 패널을 엽니다 (o)">패널</button><button class="mini" data-win="${esc(name)}" title="세션 창을 엽니다 (Shift+O)">세션 창</button>${extra || ""}</div>`;
-function entryBody(node, fields) {
-  // goal, state and what is open (R4); the progress lines are the tree row's and the panel's
-  if (node) return summaryHtml(node, "some", true);
-  if (!fields || !fields.goal) return "";
-  return `<div class="goal">${esc(fields.goal)}</div>${fields.state ? `<div class="state">${esc(fields.state)}</div>` : ""}`
-    + (list(fields.open).length ? `<ul class="open" title="미결">${list(fields.open).map((p) => `<li>${esc(p)}</li>`).join("")}</ul>` : "");
-}
-function entryCls(node, name, extra) {
-  return ["entry", extra || "", `heat-${node ? heat(node) : 2}`, st.card === name ? "picked" : ""].filter(Boolean).join(" ");
-}
-function moreHtml(which, total, shown, open) {
-  if (total <= shown && !open) return "";
-  return `<button class="mini more-cards" data-more="${which}" aria-expanded="${open}">${open ? "접기" : `더 보기 (${total - shown}개 더)`}</button>`;
-}
-function renderNow() {
-  const s = st.stack || {}, entries = s.entries || [];
-  const focus = s.focus && s.focus.session ? s.focus : null;
-  const fnode = focus ? st.sessions.get(focus.session) : null;
-  if (st.card == null && focus) st.card = focus.session;   // the focus card is the selected one until another is picked
-  $("#focus-card").innerHTML = focus
-    ? `<div class="${entryCls(fnode, focus.session, `focus${fnode && waits(fnode) ? " waiting" : ""}`)}" data-focus="${esc(focus.session)}" data-card="${esc(focus.session)}"><div class="ehead">${entryHead(fnode, focus.session)}<span class="touched" title="닿은 시각 ${esc(fmtTime(focus.at))}">${fnode ? freqHtml(fnode) : ""}${esc(fmtAgo(focus.at))}</span></div>${entryBody(fnode)}${entryActs(focus.session)}</div>`
-    : `<div class="note">아직 닿은 세션이 없습니다. 세션에 입력하거나 세션을 열면, 또는 아래 트리에서 세션을 선택하고 o(항목 패널)나 Shift+O(세션 창)를 누르면 여기에 표시됩니다.</div>`;
-  $("#stack-count").textContent = entries.length ? `${entries.length}` : "";
-  // 「더 보기」 sits in the section's heading: a line of its own would push the tree down
-  // an entry with nothing open waiting and stopped long ago (`stale`, the API
-  // lists it last) is never among the first cards: it is behind 「더 보기」 (R2)
-  const stackFirst = Math.min(STACK_SHOW, entries.filter((e) => !e.stale).length);
-  $("#stack-more").innerHTML = moreHtml("stack", entries.length, stackFirst, st.stackAll);
-  const stackShown = st.stackAll ? entries : entries.slice(0, stackFirst);
-  const staleHours = Math.round(Number(s.stale_after || 7200) / 3600);
-  const staleNote = !st.stackAll && !stackShown.length && entries.length
-    ? `<div class="note">대기 중인 것이 없고 ${staleHours}시간 넘게 멈춘 항목 ${entries.length}개는 「더 보기」에 있습니다.</div>` : "";
-  $("#stack-list").innerHTML = entries.length ? staleNote + `<div class="cards">${stackShown.map((e) => {
-    const node = st.sessions.get(e.session);
-    const waiting = (e.waiting || []).map((w) => `<li class="${w.open === false ? "resolved" : "waiting"}"><span class="ek">${esc(EVENT_LABEL[w.kind] || w.kind)}</span> <code>${esc(w.ref || w.key || "")}</code> ${esc(trunc(w.quote || "", 160))} <span class="estate">${w.open === false ? "해결됨" : "미응답"}</span></li>`).join("");
-    const stop = e.gist ? `<div class="stop" title="${e.gist_source === "segment" ? "최근 구간 요약의 제목" : "마지막 교환의 첫 줄"}"><span class="lead">멈춘 지점</span>${esc(e.gist)}</div>` : "";
-    return `<div class="${entryCls(node, e.session, e.stale ? "waiting stale" : "waiting")}" data-entry="${esc(e.session)}" data-card="${esc(e.session)}"${e.stale ? ` title="대기 중인 것이 없고 ${staleHours}시간 넘게 멈춘 항목"` : ""}>
-      <div class="ehead">${entryHead(node ? { ...node, in_stack: false } : null, e.session)}
-        <span class="touched" title="멈춘 시각 ${esc(fmtTime(e.stopped_at))}">${esc(fmtAgo(e.stopped_at))} 떠남${e.left_for ? ` → ${esc(e.left_for)}` : ""}</span></div>
-      ${stop}${entryBody(node, e)}
-      ${waiting ? `<div class="sub">대기 중인 질문</div><ul class="ewait">${waiting}</ul>` : ""}
-      ${entryActs(e.session, `<button class="mini" data-remove="${esc(e.session)}" title="이 항목을 stack에서 뺍니다">제거</button>`)}</div>`;
-  }).join("")}</div>` : `<div class="note">돌아갈 자리가 없습니다. 보던 세션을 떠나 다른 세션에 닿으면 떠난 세션이 여기에 쌓입니다.</div>`;
-  const shown = new Set([focus ? focus.session : "", ...entries.map((e) => e.session)]);
-  // `recent` holds the sessions with a touch, input or visit on file (REVIEW NOTE 3)
-  const recent = ((st.tree && st.tree.recent) || []).filter((n) => !shown.has(n.session));
-  const recentShown = st.recentAll ? recent : recent.slice(0, RECENT_SHOW);
-  $("#recent-count").textContent = recent.length ? `${recent.length}` : "";
-  $("#recent-more").innerHTML = moreHtml("recent", recent.length, RECENT_SHOW, st.recentAll);
-  $("#recent-list").innerHTML = recent.length ? `<div class="cards">${recentShown.map((n) => `<div class="${entryCls(n, n.session, waits(n) ? "waiting" : "")}" data-recent="${esc(n.session)}" data-card="${esc(n.session)}" data-heat="${heat(n)}">
-      <div class="ehead">${entryHead(n, n.session)}${whenHtml(n)}</div>${entryBody(n)}${entryActs(n.session)}</div>`).join("")}</div>`
-    : `<div class="note">${(st.tree && st.tree.recent || []).length ? "최근 닿은 세션은 위의 focus와 stack에 모두 있습니다." : "닿은 기록이 있는 세션이 없습니다."}</div>`;
-  // live sessions nothing is on file for yet: one line, unfolded in the API's order (newest first)
-  const fresh = ((st.tree && st.tree.fresh) || []).filter((n) => !shown.has(n.session));
-  // named on the folded line itself: a spawned worker can go hours with no touch, and is still live (REVIEW NOTE 4)
-  const names = fresh.map((n) => n.session).join(", ");
-  $("#fresh").innerHTML = fresh.length ? `<div class="fresh-line"><button class="mini fresh-toggle" data-more="fresh" aria-expanded="${st.freshOpen}" title="닿은 기록(입력·방문·패널·세션 창)이 아직 없는 살아 있는 세션입니다. 최근 생성순">${st.freshOpen ? "▾" : "▸"} 닿은 적 없는 세션 ${fresh.length}개</button><span class="fresh-names" title="${esc(names)}">: ${esc(names)}</span></div>`
-    + (st.freshOpen ? `<div class="fresh-list">${fresh.map((n) => `<div class="fresh-item" data-fresh="${esc(n.session)}"><button class="link name" data-select="s:${esc(n.session)}" title="아래 트리에서 이 세션을 선택합니다">${esc(n.session)}</button> <span class="egoal">${esc(trunc(n.task || n.issue_title || n.briefing || n.title || "", 120))}</span> <span class="touched" title="생성 시각 ${esc(fmtTime(n.created_at))}">생성 ${esc(fmtAgo(n.created_at))}</span></div>`).join("")}</div>` : "")
-    : "";
-}
-/* A click on a card of the first area selects it: its buttons are drawn and
-   the session's row in the tree is selected, without scrolling to it. */
-function pickCard(name) {
-  if (st.card !== name) { st.card = name; renderNow(); }
-  select(`s:${name}`, { scroll: false });
-}
-
 /* ---------- selection ---------- */
 function focusTree() { const t = $("#tree"); if (document.activeElement !== t) t.focus({ preventScroll: true }); }
 function select(id, opts) {
@@ -614,21 +534,15 @@ async function toggleBundle(id, force) {
   render();
 }
 
-/* ---------- touches and the stack ---------- */
+/* ---------- touches ---------- */
+/* A touch moves the session's row, and every bundle above it, to the top on
+   the next read. */
 async function touch(session, kind) {
-  try {
-    const got = await request("touch", { session, kind });
-    st.stack = { focus: got.focus, entries: got.entries || [], removed: got.removed || [] };
-    renderNow();
-  } catch (exc) {
+  try { await request("touch", { session, kind }); }
+  catch (exc) {
     st.note = `닿음을 기록하지 못했습니다(${session}): ${exc.message}`;
     renderTop();
   }
-  load(true);
-}
-async function removeEntry(session) {
-  try { st.stack = await request("stack/remove", { session }); st.note = ""; }
-  catch (exc) { st.note = `stack에서 빼지 못했습니다(${session}): ${exc.message}`; }
   load(true);
 }
 
@@ -838,6 +752,27 @@ function frameKeys(doc) {
     const typing = t && t.closest && t.closest(".xterm, textarea, input, select, [contenteditable=true], dialog[open]");
     if (!typing) closeWin();
   });
+  /* ⇱ card in the window's header scrolls the window's own rail, which
+     FRAME_STYLE hides: the press is taken here, the window closes, and the
+     dashboard around this page shows the card (claunch-5cijd.10 R1). */
+  doc.addEventListener("click", (e) => {
+    const t = e.target;
+    if (!st.win || !(t && t.closest && t.closest("#term-goto"))) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const session = st.win;
+    closeWin();
+    gotoCard(session);
+  }, true);
+}
+/* The session's card in the dashboard this page is framed in; a page opened
+   on its own goes to the dashboard's session page, which shows the card on
+   arrival (app.js armBootGoto). */
+function gotoCard(session) {
+  let host = null;
+  try { if (window.parent !== window && typeof window.parent.gotoSessionCardFromHeader === "function") host = window.parent; } catch { host = null; }
+  if (host) host.gotoSessionCardFromHeader(session);
+  else window.open(dashUrl(session), "_top");
 }
 function ensureWarm() {
   if (st.warm) return st.warm;
@@ -939,18 +874,8 @@ document.addEventListener("click", (e) => {
   if ((b = hit("data-bundle-ask"))) { toggleBundle(b.dataset.bundleAsk, true).then(renderPanel); return; }
   if ((b = hit("data-bundle"))) { select(b.dataset.bundle, { scroll: false }); toggleBundle(b.dataset.bundle).then(focusTree); return; }
   if ((b = hit("data-seg-toggle"))) { toggleSegment(Number(b.dataset.segToggle)); return; }
-  if ((b = hit("data-panel"))) { const row = rowOf(`s:${b.dataset.panel}`); openPanel(row ? row.node : { kind: "session", session: b.dataset.panel }); return; }
-  if ((b = hit("data-remove"))) { removeEntry(b.dataset.remove); return; }
-  if ((b = hit("data-more"))) {
-    const which = b.dataset.more;
-    if (which === "stack") st.stackAll = !st.stackAll;
-    else if (which === "recent") st.recentAll = !st.recentAll;
-    else if (which === "fresh") st.freshOpen = !st.freshOpen;
-    renderNow();
-    return;
-  }
-  if ((b = hit("data-select"))) { const c = b.closest("[data-card]"); if (c && st.card !== c.dataset.card) { st.card = c.dataset.card; renderNow(); } if (!select(b.dataset.select)) { st.note = "그 세션은 지금 아래 트리에 보이지 않습니다(접어 둔 가지나 제외된 가지 안에 있습니다). 「전체 펼치기」로 표시할 수 있습니다."; renderTop(); } focusTree(); return; }
-  if ((b = hit("data-card")) && !t.closest("button, a, input")) { pickCard(b.dataset.card); return; }
+  if ((b = hit("data-row-panel"))) { const row = rowOf(b.dataset.rowPanel); if (row) { select(row.node.id, { scroll: false }); openPanel(row.node); } return; }
+  if ((b = hit("data-select"))) { if (!select(b.dataset.select)) { st.note = "그 세션은 지금 트리에 보이지 않습니다(접어 둔 가지나 제외된 가지 안에 있습니다). 「전체 펼치기」로 표시할 수 있습니다."; renderTop(); } focusTree(); return; }
   if ((b = t.closest(".row"))) {
     const id = b.dataset.id;
     if (st.move && id !== rowId(st.move)) { finishMove({ parent: id }); return; }

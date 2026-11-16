@@ -3696,6 +3696,26 @@ function rememberSessionPins() {
   try { localStorage.setItem(SESSION_PIN_KEY, JSON.stringify(sessionPins)); } catch {}
 }
 
+/* Another document of this browser wrote the pins: another tab, or the
+   session window of the context page (static/ctxsum/), which is this
+   dashboard framed inside this one (claunch-5cijd.10). Take its list, so the
+   tab bar shows the pin now and the next pin written here does not write the
+   other document's pin away with a list read at load. Guarded: reduced
+   harnesses slice this stretch without a window. */
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("storage", (ev) => {
+    if (ev.key !== SESSION_PIN_KEY) return;
+    let saved = [];
+    try { saved = JSON.parse(ev.newValue || "[]"); } catch { saved = []; }
+    if (!Array.isArray(saved)) saved = [];
+    const next = saved.filter((name, i) => typeof name === "string" && name && saved.indexOf(name) === i);
+    if (JSON.stringify(next) === JSON.stringify(sessionPins)) return;
+    sessionPins = next;
+    if (sessionTabHistory) sessionTabHistory.syncPins(sessionPins);
+    syncSessionPinUi();
+  });
+}
+
 /* Pin or unpin a tab, preserving the order of existing pins. */
 function setSessionPinned(name, pinned, remember = true, keepTab = true) {
   if (!name) return false;
@@ -30719,10 +30739,12 @@ function gotoSessionCard() {
    reveal after it, in that order: the row has to be visible before it can be
    scrolled to. Nothing is cleared when the box and the search state are
    already empty, so the ordinary press does no work beyond the scroll. */
-function gotoSessionCardFromHeader() {
+function gotoSessionCardFromHeader(name) {
   const box = $("session-search");
   if ((box && box.value) || sessionSearch.q) clearSessionSearch({ focus: false });
-  return gotoSessionCard();
+  // `name`: the context page's session window asks this dashboard, the one
+  // around it, for a card -- its own rail is hidden (claunch-5cijd.10)
+  return name ? revealSessionCard(name) : gotoSessionCard();
 }
 
 /* The same move once on arrival (claunch-wyrsh). A reload, a bookmark or a
