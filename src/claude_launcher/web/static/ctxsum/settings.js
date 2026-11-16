@@ -222,6 +222,10 @@
     try {
       const doc = await call("PUT", body);
       st.dirty.clear(); st.error = ""; st.note = "저장했습니다. 다음 호출부터 적용됩니다";
+      // the page module draws its own notice from the switch: read it again
+      if ("enabled" in body && window.ctxsumPage && typeof window.ctxsumPage.load === "function") {
+        try { window.ctxsumPage.load(true); } catch { /* the page reads it on its next poll */ }
+      }
       st.data = { ...st.data, settings: doc.settings };
     } catch (e) { st.error = e.message; }
     st.busy = false;
