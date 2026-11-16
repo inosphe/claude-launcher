@@ -1412,6 +1412,34 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     P.unmount();
   }
 
+  /* A settlement updates an old proposal and appends a result in one poll. */
+  {
+    const t = {id: "th-fleet", session: "s1", title: "Fleet", status: "open", last_seq: 1, updated_at: "1"};
+    let status = "pending";
+    const fpapi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?")) doc = {session: "s1", threads: [{...t}]};
+      else if (p.startsWith("/api/threads/th-fleet?")) {
+        const proposal = {seq: 1, author: "system", body: "제안", data: {fleet_proposal: "fp-1", status}};
+        const result = {seq: 2, author: "system", body: "실행됨", data: {fleet_proposal_result: "fp-1", status}};
+        doc = {thread: {...t}, messages: p.includes("after=1") ? [result] : [proposal]};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const fh = document.createElement("div");
+    P.mount(fh, "s1", {api: fpapi, storageKey: "fleet-test"});
+    await settle();
+    assert.ok(fh.querySelector(".th-fleet-open"));
+    assert.ok(fh.querySelector(".th-fleet-decline"));
+    status = "launched"; t.last_seq = 2; t.updated_at = "2"; t.status = "closed";
+    timers.filter(Boolean).forEach((fn) => fn());
+    await settle();
+    assert.equal(fh.querySelector(".th-fleet-open"), null);
+    assert.equal(fh.querySelector(".th-fleet-decline"), null);
+    assert.ok(fh.querySelector(".th-fleet-proposal").text().includes("실행됨"));
+    P.unmount();
+  }
+
   /* asks (claunch-etw0s): an agent's thread_ask renders with its answer
      state; the owner answers from the pane and the answer is recorded on
      the entry (a fresh read redraws the bubble). */
