@@ -1628,7 +1628,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     await settle();
     assert.ok([...gh.querySelectorAll(".th-ask-btn")].every((b) => !b.disabled),
               "a failed answer restores the gate buttons");
-    assert.ok(gh.textContent.includes("answer failed"), "the failure is visible");
+    assert.ok(gh.text().includes("answer failed"), "the failure is visible");
     P.unmount();
     failAnswer = false;
 
