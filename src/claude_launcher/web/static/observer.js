@@ -1058,10 +1058,20 @@ $("priority").onchange=()=>{
 };
 $("sort").onclick=()=>{boardOrder=[...snapshot.sessions].sort((a,b)=>latestActivity(b)-latestActivity(a)||a.name.localeCompare(b.name)).map(s=>s.name);render();};
 mobileView.addEventListener("change",()=>{if(document.body.classList.contains("observer-active"))render();});
+/* The 대상 select holds one option per session (exited ones included: 4,408
+   on the measured board), and every changed snapshot used to rebuild all of
+   them — also in the global scope, where the select is hidden and nothing
+   reads it (claunch-onbcl: 32,534 nodes and ~3,100 slotchange events per
+   rebuild, twice in a 17 s trace). So the list is empty while it is hidden,
+   and it is rebuilt only when the names it would hold differ from the ones
+   it holds. Nothing else writes this select's options. */
+let selectionKey=null;
 function selections() {
   const scope=$("scope").value;
   $("selection-label").hidden=scope==="global";
-  options($("selection"),scope==="mesh"?[...new Set(snapshot.sessions.flatMap(s=>s.meshes))].sort():snapshot.sessions.map(s=>s.name));
+  const values=scope==="global"?[]:scope==="mesh"?[...new Set(snapshot.sessions.flatMap(s=>s.meshes))].sort():snapshot.sessions.map(s=>s.name);
+  const key=values.join("\u0000");
+  if(key!==selectionKey) { options($("selection"),values);selectionKey=key; }
   if(scope===routeScope && routeName) $("selection").value=routeName;
 }
 /* Whether this read needs exited sessions' timelines. The daemon leaves them
