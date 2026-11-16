@@ -181,6 +181,30 @@ def _claim_card(ppath: Path) -> None:
         fh.write(apply_run._now() + "\n")
 
 
+def _card_flags(text: str) -> "dict[str, str]":
+    """``{--flag: value}`` from the accepted card's command text."""
+    argv = shlex.split(text)
+    return {a: argv[i + 1] for i, a in enumerate(argv[:-1]) if a.startswith("--")}
+
+
+def _check_args_match_card(args, text: str, defn, backup: Path, mpath: Path, ppath: Path) -> None:
+    """The values run checks are the ones in the text the user accepted, not
+    only the ones in the proposal record (claunch-wvu7a): a record whose
+    ``backup`` was edited together with run's ``--backup`` must not pass."""
+    card = _card_flags(text)
+    argv = shlex.split(text)
+    if len(argv) < 4 or Path(argv[3]).resolve() != Path(defn.path).resolve():
+        raise ApplyError(f"적용 정의 파일({defn.path})이 수락된 카드의 값과 다르다")
+    if card.get("--backup") is None or Path(card["--backup"]).resolve() != backup:
+        raise ApplyError(f"백업 경로({backup})가 수락된 카드의 값({card.get('--backup')})과 다르다")
+    if card.get("--measurement-sha256") != args.measurement_sha256:
+        raise ApplyError("측정 해시가 수락된 카드의 값과 다르다 — 다시 propose 한다")
+    if card.get("--measurement") is None or Path(card["--measurement"]).resolve() != mpath.resolve():
+        raise ApplyError(f"측정 기록({mpath})이 수락된 카드의 값({card.get('--measurement')})과 다르다")
+    if card.get("--proposal") is None or Path(card["--proposal"]).resolve() != ppath.resolve():
+        raise ApplyError(f"제안 기록({ppath})이 수락된 카드의 값({card.get('--proposal')})과 다르다")
+
+
 def _approval(args, defn, mpath: Path) -> "tuple[str, Path, Path | None]":
     """``(executor, backup, proposal path)`` or ApplyError."""
     if args.proposal:
@@ -215,6 +239,7 @@ def _approval(args, defn, mpath: Path) -> "tuple[str, Path, Path | None]":
             raise ApplyError(f"카드 {row.get('id')} 가 수락되지 않았다 (상태 {row.get('state')})")
         if row.get("text") != p.get("text"):
             raise ApplyError("수락된 카드의 명령이 제안 기록과 다르다")
+        _check_args_match_card(args, row["text"], defn, backup, mpath, ppath)
         executor = f"{row['decided_by']} (카드 {row['id']} 수락 {row.get('decided_at')})"
         return executor, backup, ppath
     if args.approved_by:

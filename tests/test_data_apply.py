@@ -497,3 +497,62 @@ def test_a_card_refused_before_writing_is_still_spent(setup, fake, monkeypatch, 
     assert (tmp_path / "apply.proposal.json.used").exists()
     assert _run_card(row["text"]) == 1
     assert "이미" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------- #
+# claunch-wvu7a: alias collision in rows_written, args bound to the card text
+# --------------------------------------------------------------------- #
+@pytest.mark.parametrize("col", ["apply_run_sign", "APPLY_RUN_SIGN"])
+def test_rows_written_is_not_fooled_by_a_column_named_like_the_alias(tmp_path, col):
+    base = (f"CREATE TABLE t(k TEXT, {col} INTEGER, apply_run_sign_1 INTEGER);"
+            "INSERT INTO t VALUES ('a', 7, 0), ('b', 3, 0);")
+    before = _db_with(tmp_path / "before.db", base)
+    after = _db_with(tmp_path / "after.db", base + "DELETE FROM t WHERE k='a';")
+    assert apply_run.rows_written(before, after) == 1
+    assert apply_run.rows_written(after, before) == 1
+
+
+def test_run_refuses_args_that_match_an_edited_proposal_but_not_the_card(setup, fake, monkeypatch, capsys):
+    """The record's backup and run's --backup are both changed to the same
+    other path; only the accepted card text still says bk.bak."""
+    tmp_path, db, d = setup
+    row = _propose(setup, fake, monkeypatch)
+    ppath = tmp_path / "apply.proposal.json"
+    other = str((tmp_path / "elsewhere.bak").resolve())
+    p = json.loads(ppath.read_text(encoding="utf-8"))
+    p["backup"] = other
+    ppath.write_text(json.dumps(p), encoding="utf-8")
+    argv = shlex.split(row["text"])
+    argv[argv.index("--backup") + 1] = other
+    assert _run_card(shlex.join(argv)) == 1
+    assert "수락된 카드의 값" in capsys.readouterr().err
+    assert not (tmp_path / "bk.bak").exists() and not Path(other).exists()
+    assert _rows(db, "SELECT name FROM sqlite_master WHERE name='ledger'") == []
+
+
+@pytest.mark.parametrize("flag", ["--measurement", "definition"])
+def test_run_refuses_a_measurement_or_definition_path_other_than_the_card(setup, fake, monkeypatch, capsys, flag):
+    """Same bytes at another path: the hashes match, the accepted text does not."""
+    tmp_path, db, d = setup
+    # An absolute db path, so a byte copy elsewhere still names the same target.
+    d.write_text(textwrap.dedent(BASIC).replace("db: real.db", f"db: {db}"), encoding="utf-8")
+    row = _propose(setup, fake, monkeypatch)
+    argv = shlex.split(row["text"])
+    if flag == "definition":
+        copy = tmp_path / "copy" / "apply.yaml"
+        copy.parent.mkdir()
+        copy.write_bytes(d.read_bytes())
+        argv[3] = str(copy)
+    else:
+        copy = tmp_path / "copy.measure.json"
+        copy.write_bytes((tmp_path / "apply.measure.json").read_bytes())
+        argv[argv.index("--measurement") + 1] = str(copy)
+    assert _run_card(shlex.join(argv)) == 1
+    assert "수락된 카드의 값" in capsys.readouterr().err
+    assert _rows(db, "SELECT name FROM sqlite_master WHERE name='ledger'") == []
+
+
+def test_card_flags_reads_the_values_the_card_types():
+    text = shlex.join(["claunch", "data-apply", "run", "/a b/apply.yaml", "--backup", "/x y.bak",
+                       "--measurement-sha256", "abc"])
+    assert cli_data_apply._card_flags(text) == {"--backup": "/x y.bak", "--measurement-sha256": "abc"}
