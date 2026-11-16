@@ -5766,3 +5766,18 @@ def test_every_plan_writer_is_told_to_open_this_round_first():
     assert "note와 보류(deferred)한 verify는 넘어오지 않는다" in text
     seed = _words(doc["nodes"]["plan-seed"]["prompt"])
     assert "plan_new_round" in seed and "steps가 없으면" in seed
+
+
+def test_remeasured_comment_names_the_tests_a_sampled_run_executed():
+    """claunch-4nyl5 (r831 retro, proposal 3): a re-measure on the preview
+    merge writes its numbers to a ``REMEASURED @ <tip>`` comment, and a
+    sampled run also states how many tests of the sampled modules actually ran,
+    with their list or the receipt path."""
+    from claude_launcher.cflow2 import frontend
+
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    rebase = _flat(doc["nodes"]["rebase"]["prompt"])
+    assert "코멘트(`REMEASURED @ <tip>`)" in rebase
+    assert "실행 모드(sampling·partial·full)를 적고" in rebase
+    assert ("표본으로 고른 모듈 가운데 실제로 실행된 테스트의 수와, "
+            "그 목록 또는 영수증 경로") in rebase
