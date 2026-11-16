@@ -1451,6 +1451,9 @@ def test_call_llm_sends_the_openai_shape_and_reads_the_answer(home):
             assert got.text == "the answer"
             assert got.finish_reason == "stop"
             assert got.completion_tokens == 42
+            # The endpoint's usage object rides along for callers that budget
+            # their own spend (claunch-5cijd.4).
+            assert got.usage == _llm_answer("the answer")["usage"]
         finally:
             await server.close()
 
@@ -1460,6 +1463,29 @@ def test_call_llm_sends_the_openai_shape_and_reads_the_answer(home):
     assert seen["body"]["max_tokens"] == 128
     assert seen["body"]["top_k"] == 7  # params merged into the body
     assert seen["body"]["messages"] == [{"role": "user", "content": "summarize this"}]
+
+
+def test_an_answer_without_a_usage_object_carries_none(home):
+    from aiohttp import web as aioweb
+
+    assert briefing.LlmAnswer("t", "stop", 1).usage is None       # three-field callers
+
+    async def handler(request):
+        doc = _llm_answer("the answer")
+        del doc["usage"]
+        return aioweb.json_response(doc)
+
+    async def run():
+        server = await _start_llm(handler)
+        try:
+            cfg = {"endpoint": str(server.make_url("/v1/chat/completions")),
+                   "model": "acc/model", "api_key": "sk-test", "max_tokens": 128}
+            got = await briefing.call_llm(cfg, "summarize this")
+            assert (got.text, got.completion_tokens, got.usage) == ("the answer", None, None)
+        finally:
+            await server.close()
+
+    asyncio.run(run())
 
 
 def test_call_llm_sends_the_providers_required_session_header(home):

@@ -994,6 +994,10 @@ class LlmAnswer(NamedTuple):
     text: str
     finish_reason: Optional[str]
     completion_tokens: Optional[int]
+    #: The endpoint's ``usage`` object as it came, ``None`` when it sent none.
+    #: A caller that budgets its own spend reads the input side from it
+    #: (``daemon/ctxsum.py``, claunch-5cijd.4).
+    usage: Optional[dict] = None
 
 
 #: The id this feature sends under a provider's required session header
@@ -1150,7 +1154,8 @@ async def call_llm(cfg: dict, prompt: str, *, timeout: float = LLM_TIMEOUT,
             f"llm returned empty content (finish_reason={finish!r}, "
             f"completion_tokens={spent}): {why}"
         )
-    return LlmAnswer(text, str(finish) if finish is not None else None, spent)
+    return LlmAnswer(text, str(finish) if finish is not None else None, spent,
+                     usage if isinstance(usage, dict) else None)
 
 
 class Connection(NamedTuple):
