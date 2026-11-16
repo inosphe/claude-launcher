@@ -837,6 +837,7 @@ BROWSER_CHECKS = [
         "noticehead_browser.cjs",
         "noticephonefold_browser.cjs",
         "askprime_browser.cjs",
+        "gatepartial_browser.cjs",
         "faultfirst_browser.cjs",
         "sessiontooltip_browser.cjs",
         "skipconfirm_browser.cjs",

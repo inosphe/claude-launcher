@@ -2961,6 +2961,20 @@ def boot_status(app: web.Application) -> dict:
     return out
 
 
+def fleet_partial(app: web.Application) -> bool:
+    """True while this boot is still filling its session set (claunch-3jw1i).
+
+    The port answers before ``restore_all_async`` has loaded every record
+    (claunch-9akgh), so for that stretch ``manager.list()`` is a part of the
+    fleet. An answer built from it lists only the sessions already loaded,
+    and a reader that takes "not listed" for "gone" settles what is merely
+    not loaded yet: the page dropped the Hide, read and Remind marks of every
+    gate whose session came later in the registry, and put those cards up
+    again once the full answer returned. The answers built from the fleet
+    (``/api/cflow2/rail``, ``/api/cflow``) carry this as ``partial``."""
+    return boot_status(app)["phase"] != "ready"
+
+
 async def h_daemon_info(request: web.Request) -> web.Response:
     manager: SessionManager = request.app["manager"]
     sessions = manager.list()
@@ -7024,7 +7038,12 @@ async def h_cflow_runs(request: web.Request) -> web.Response:
         return runs
 
     runs = await asyncio.to_thread(build_entries)
-    return json_response({"runs": runs})
+    body = {"runs": runs}
+    if fleet_partial(request.app):
+        # Runs are bound to sessions by the registry, which is still being
+        # read: this list is not the whole set yet (fleet_partial).
+        body["partial"] = True
+    return json_response(body)
 
 
 def _cflow_entry(
@@ -8104,8 +8123,12 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     rows = await asyncio.to_thread(read)
     for name, row in rows.items():
         row.update(lifecycle.get(name) or {})
-    return json_response({"rows": _operator_rail_fields(request.app, rows),
-                          "now": time.time()})
+    body = {"rows": _operator_rail_fields(request.app, rows), "now": time.time()}
+    if fleet_partial(request.app):
+        # Only the sessions this boot has loaded so far are listed; the page
+        # must not read the others as gone (fleet_partial, claunch-3jw1i).
+        body["partial"] = True
+    return json_response(body)
 
 
 async def h_gates(request: web.Request) -> web.Response:

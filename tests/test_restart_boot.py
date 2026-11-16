@@ -404,6 +404,35 @@ def test_health_and_daemon_carry_the_boot_phase(home):
     asyncio.run(run())
 
 
+def test_fleet_answers_say_partial_while_the_boot_restores(home):
+    """claunch-3jw1i: the rail and the v1 run list are built from
+    ``manager.list()``, which is a part of the fleet until the restore ends.
+    They say so, and stop saying so once the boot is ready -- the page reads
+    a listed-nowhere gate as gone, and must not do that on a partial list."""
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=False)
+        app = build_app(mgr, "auth", started_at=time.monotonic())
+        auth = {"Authorization": "Bearer auth"}
+        try:
+            async with TestClient(TestServer(app)) as client:
+                app["boot"].update(phase="restoring", done=2, total=5,
+                                   started=time.monotonic())
+                for path in ("/api/cflow2/rail", "/api/cflow?view=rail", "/api/cflow"):
+                    resp = await client.get(path, headers=auth)
+                    assert resp.status == 200, path
+                    assert (await resp.json()).get("partial") is True, path
+
+                app["boot"]["phase"] = "ready"
+                for path in ("/api/cflow2/rail", "/api/cflow?view=rail", "/api/cflow"):
+                    resp = await client.get(path, headers=auth)
+                    assert resp.status == 200, path
+                    assert "partial" not in (await resp.json()), path
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_the_boot_reads_the_registry_off_the_loop(home, monkeypatch):
     """claunch-4p0st.3: the boot's restore parsed every registry row on the
     loop thread -- a few thousand JSON rows held the daemon 1.6-2.9s right
