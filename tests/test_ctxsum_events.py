@@ -537,6 +537,24 @@ def test_gates_of_an_archived_slot_are_closed(home, tmp_path, ledger):
     assert ledger.unanswered_events(S) == []
 
 
+def test_gates_closed_by_an_empty_slot_list_reopen_when_the_run_is_read_again(
+        home, tmp_path, ledger):
+    """claunch-5cijd.2 REVIEW 2: a pass that reads no slot at all (the session
+    record had no cwd) closes the rows; the run is still there, and the next
+    pass that reads it files them open again, in the same rows."""
+    cwd, scope, sdef, collector = _open_gates(home, tmp_path, ledger)
+    before = {k: (r["id"], r["ts"]) for k, r in _by_key(ledger, "gate").items()}
+    assert collector.collect(S, FakeDef(), ledger, now=20.0)["updated"] == 2   # no cwd
+    assert ledger.unanswered_events(S) == []
+    out = collector.collect(S, sdef, ledger, now=30.0)
+    assert out["errors"] == {} and (out["new"], out["updated"]) == (0, 2)
+    rows = _by_key(ledger, "gate")
+    assert {e["key"] for e in ledger.unanswered_events(S)} == {"ask2-aaa", "runA:round/x@1"}
+    assert {r["status"] for r in rows.values()} == {"open"}
+    assert not any("gone" in r["data"] for r in rows.values())
+    assert {k: (r["id"], r["ts"]) for k, r in rows.items()} == before
+
+
 def test_open_gates_of_a_run_that_ended_are_closed(home, tmp_path, ledger):
     cwd, scope, sdef, collector = _open_gates(home, tmp_path, ledger)
     _write_run(cwd, scope, _state(run_id="runA", status="aborted",
