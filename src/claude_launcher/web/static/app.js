@@ -30747,6 +30747,7 @@ function mobileTitle() {
       ? "workflows · definitions" : "workflows";
     case "window": return "measurement window";
     case "timeline": return "decision timeline";
+    case "context": return "맥락 트리";
     case "stats": return "session statistics";
     case "chart": return "session chart";
     case "hive": return "hive";
@@ -31142,6 +31143,7 @@ const VIEWS = {
   flows: "flows-view",
   window: "window-view",
   timeline: "timeline-view",
+  context: "context-view",
   stats: "stats-view",
   chart: "chart-view",
   hive: "hive-view",
@@ -33111,6 +33113,7 @@ function parseHash(h) {
   }
   if (parts[0] === "window") return { page: "window" };
   if (parts[0] === "timeline") return { page: "timeline" };
+  if (parts[0] === "context") return { page: "context" };
   if (parts[0] === "chart") return { page: "chart" };
   if (parts[0] === "hive") return { page: "hive" };
   if (parts[0] === "vm") return { page: "vm" };
@@ -33351,6 +33354,7 @@ function route() {
     case "flows": openFlows(r.section); break;
     case "window": openWindowPage(); break;
     case "timeline": openTimelinePage(); break;
+    case "context": openContextPage(); break;
     case "stats": openStatsPage(r.name, r.compare); break;
     case "chart": showView("chart"); globalThis.ChartPage.open(); break;
     case "hive": showView("hive"); globalThis.HivePage.open(); break;
@@ -77053,5 +77057,20 @@ function openTimelinePage() {
   frame.className = "timeline-frame";
   frame.title = "decision timeline";
   frame.src = "timeline/";
+  host.appendChild(frame);
+}
+
+/* The context tree (#/context, claunch-5cijd.5): the sessions as a tree, the
+   stack of places to go back to and an item panel, read from the context
+   summary ledger (docs/context-summary.md). The page is static/ctxsum/,
+   framed here like the timeline and kept after the first visit. */
+function openContextPage() {
+  showView("context");
+  const host = document.getElementById("context-view");
+  if (!host || host.querySelector("iframe.context-frame")) return;
+  const frame = document.createElement("iframe");
+  frame.className = "context-frame";
+  frame.title = "맥락 트리";
+  frame.src = "static/ctxsum/index.html";
   host.appendChild(frame);
 }

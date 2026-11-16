@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>맥락 트리</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="top">
+  <div class="brand">맥락 트리</div>
+  <div class="views" role="radiogroup" aria-label="보기">
+    <button class="view-btn" data-view="unified" role="radio" title="저장된 배치로 조립한 통합 트리">통합</button>
+    <button class="view-btn" data-view="spawn" role="radio" title="spawn 부모 기준 트리">spawn</button>
+    <button class="view-btn" data-view="issue" role="radio" title="이슈 부모 기준 트리">이슈</button>
+  </div>
+  <label class="tog" title="종료되고 최근 닿음·미응답 질문이 없는 가지는 기본으로 제외합니다. 켜면 전부 받습니다"><input type="checkbox" id="quiet"> 조용한 가지 포함 <span id="quiet-count" class="count"></span></label>
+  <button id="reload" title="트리와 stack을 다시 읽습니다">새로 고침</button>
+  <div class="status"><span id="counts"></span><span id="status"></span></div>
+</header>
+<div id="notice" hidden></div>
+<div id="movebar" hidden></div>
+<main id="main">
+  <section id="tree-wrap" aria-label="세션 트리">
+    <div id="tree" tabindex="0" role="tree"></div>
+    <div id="legend">
+      <span class="hint">↑/↓(j/k): 이동 · ←/→: 접기/펼치기 · o: 항목 패널 · Shift+O: 세션 창 · m: 노드 이동 · Esc: 닫기</span>
+    </div>
+  </section>
+  <aside id="side">
+    <section id="stack" aria-label="돌아갈 자리">
+      <h2>돌아갈 자리 <span id="stack-count" class="count"></span></h2>
+      <div id="stack-focus" class="note"></div>
+      <div id="stack-list"></div>
+    </section>
+    <section id="panel" aria-label="항목 패널" hidden></section>
+  </aside>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
