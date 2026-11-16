@@ -1,0 +1,256 @@
+# 대화 맥락 요약
+
+claunch-5cijd.1 (상위 claunch-5cijd의 1단계). 세션의 대화를 대화가 늘어나는 동안 증분으로 요약하는
+데몬 내부 기능이다. 에이전트 세션을 띄우지 않고 API 호출만 쓴다. observer(`daemon/observer.py`)와
+operators v2(`operators_v2.py`)는 읽지 않고 호출하지 않는다.
+
+이 문서의 「원장 형식」 절은 2단계(claunch-5cijd.2, 사건 인용)와 3단계(claunch-5cijd.3, 트리·화면)가
+읽는 계약이다. 화면은 이 단계에 없다. 결과는 원장과 `/api/ctxsum` 라우트로만 읽는다.
+
+## 구성
+
+| 부분 | 위치 | 내용 |
+|---|---|---|
+| 요약기 | `src/claude_launcher/daemon/ctxsum.py` | 교환 생성, Jev 판정, 상한, 요약 호출, 시계, HTTP 라우트 |
+| 원장 | `src/claude_launcher/daemon/ctxsum_store.py` | SQLite `daemon_dir()/ctxsum.sqlite` |
+| 입력 | `src/claude_launcher/daemon/chat_stream.py` | chat 모드의 메시지 열(`assemble_records`). 이 기능은 읽기만 한다 |
+| 구간 판정 | `src/claude_launcher/daemon/jev.py` | `system_one` Choice 1회, feature `ctxsum` |
+| 요약 호출 | `src/claude_launcher/daemon/briefing.py` | `call_llm(..., feature="ctxsum")`. 데몬의 `llm:` 블록을 briefing과 공유한다 |
+| 사용량 기록 | `src/claude_launcher/daemon/llm_usage.py` | 요약 호출은 feature `ctxsum`(purpose `segment`/`session`), Jev 호출은 feature `jev`(purpose `ctxsum`) |
+| 설정 | `src/claude_launcher/store.py` `DAEMON_DEFAULTS` | `ctxsum*` 키와 `jev_model_ctxsum` |
+| 테스트 | `tests/test_ctxsum.py` | Jev와 LLM 호출을 대체해서 실행한다 |
+
+## 세 단위
+
+1. **교환(exchange)**: 입력 하나(사용자의 메시지, claunch가 전달한 블록, 또는 연속한 여러 입력)와 그 입력에
+   답한 에이전트 턴. 원장에는 축약본(digest)만 저장한다.
+2. **구간(segment)**: 한 주제에 속하는 연속한 교환의 묶음. 닫힐 때 한 번 요약한다.
+3. **세션 누적 요약**: 이전 누적 요약과 새 구간 요약을 입력으로 다시 쓴 요약. 구간이 닫힐 때마다 개정이 하나 늘어난다.
+
+구간이 닫히면 LLM 호출은 2회다(구간 요약, 누적 요약). 턴 종료마다 Jev 호출은 최대 1회다.
+
+## 흐름
+
+1. 시계(`ContextSummaryClock`, 5초 주기)가 세션의 상태가 `busy`에서 `idle`로 바뀌고 5초 유지된 시점을
+   턴 종료로 본다(`qa_nudge.py`와 같은 신호). 설정 `ctxsum`이 꺼져 있으면 시계는 아무 세션도 읽지 않는다.
+2. 요약기가 원장의 커서(`cursors.next_seq`)부터 transcript 끝까지의 chat 메시지를 읽어 교환을 만든다.
+   세션을 처음 읽을 때와 transcript 파일이 바뀐 직후에는 마지막 300개 record만 읽는다(`BACKFILL_RECORDS`).
+3. 에이전트의 답이 없는 마지막 교환과, 턴이 끝나지 않은 세션의 마지막 교환은 원장에 넣지 않는다.
+   커서는 그 교환의 시작 위치에 머문다.
+4. 새 교환 가운데 마지막 교환에 대해 Jev에 Choice를 1회 묻는다. 그 앞의 교환(한 번에 여러 교환을 읽은 경우)은
+   묻지 않고 열린 구간에 넣는다.
+5. 교환을 넣을 때마다 상한을 검사한다. 상한에 닿으면 구간을 닫는다.
+6. 닫힌 구간 가운데 요약이 없는 것을 오래된 순서로 요약하고, 누적 요약에 반영한다. 한 호출이 실패하면
+   거기서 멈춘다. 누적 요약은 구간을 건너뛰지 않는다.
+7. 턴 사이에는 시계가 열린 구간의 idle 상한과 age 상한을 검사하고, 세션이 종료됐으면 열린 구간을 닫는다.
+
+지원하지 않는 하네스(`chat_stream.strategy_for`가 `None`을 반환하는 하네스. 현재 Claude 외 전부)는
+`cursors.skip_reason`에 `unsupported_harness:<id>`를 남기고 읽지 않는다. transcript를 찾지 못한 세션은
+`no_transcript`를 남긴다.
+
+## 교환을 만드는 규칙
+
+- sidechain 메시지(하위 에이전트)는 제외한다.
+- role이 `user` 또는 `system`인 메시지가 교환을 연다. 연속한 `user`/`system` 메시지는 한 교환의 여는 부분으로
+  합친다. `opener`는 그 가운데 우선순위 `user` > `delivery` > `harness`로 정한다.
+- 뒤따르는 `assistant` 메시지는 다음 `user`/`system` 메시지 전까지 그 교환에 속한다.
+- harness 메시지 가운데 compaction summary는 digest에 넣지 않는다.
+- digest 구성: 여는 입력(`[user] ...`, 전달은 `[<family> from <senders>] <preview>`와 본문 앞 600자,
+  pasted 블록은 줄 수와 앞 200자), 에이전트의 text 블록(마지막 블록은 길게 `[agent]`, 그 앞의 최대 4개는
+  160자씩 `[agent, earlier]`), 도구는 이름별 호출 수 한 줄(`[tools] Bash×2`). thinking과 도구 입출력은 넣지 않는다.
+- digest 상한은 `ctxsum_exchange_max_chars`다. 8분의 3을 여는 입력에, 나머지를 에이전트에 배정하고,
+  넘는 텍스트는 앞 3분의 1과 뒤 3분의 2를 남긴다.
+
+## 구간이 닫히는 조건
+
+상한은 Jev 판정과 무관하게 항상 적용한다. Jev 키가 없거나 호출이 실패하면 상한만으로 닫는다.
+
+| `closed_by` | 조건 | 설정 키(기본값) |
+|---|---|---|
+| `char_cap` | 구간의 digest 글자 수 합(noise 제외)이 값 이상 | `ctxsum_segment_max_chars` (20000) |
+| `exchange_cap` | 구간의 교환 수가 값 이상 | `ctxsum_segment_max_exchanges` (12) |
+| `age_cap` | 구간이 열린 뒤 경과한 초 | `ctxsum_segment_max_age` (7200) |
+| `idle_cap` | 마지막 교환 뒤 경과한 초가 값 이상이고 구간의 글자 수가 최소값 이상 | `ctxsum_segment_idle` (300), `ctxsum_segment_idle_min_chars` (3000) |
+| `jev` | Jev 판정 | `ctxsum_jev_min_confidence` (0.6), `ctxsum_jev_boundary` (`before`) |
+| `manual` | 수동 갱신의 `close: true` | |
+| `source_change` | transcript 파일이 바뀌었거나 줄었다 | |
+| `session_end` | 세션이 종료됐다 | |
+
+idle 상한의 기본값 300초는 프롬프트 캐시의 일반적인 만료 시간(5분)에 맞춘 값이다(사용자 요청, thread
+th-b50a20). 마지막 교환 뒤 5분이 지나면 그 세션의 다음 턴은 캐시 없이 시작되므로, 그 시점을 구간의 끝으로
+본다. 3000자 미만인 구간은 idle 상한으로 닫지 않는다. 짧은 구간마다 요약 호출이 2회씩 발생하는 것을 막기
+위한 조건이다. 이 해석에 대한 사용자 확인은 진행 중이다.
+
+위 상한 값은 측정 없이 정한 초안이다. `judgments`와 `segments`가 쌓이면 조정한다.
+
+## Jev 판정
+
+- 턴 종료마다 Choice 1회. 질문 id는 `segment`, state는 `segment_so_far`(열린 구간의 교환별 digest 앞 400자,
+  최근 것부터 상한까지)와 `latest_exchange`(최신 교환의 digest)이고 합계 상한은 `ctxsum_jev_max_chars`(8000)다.
+- 선택지는 `ctxsum_jev_boundary`에 따라 다르다. 변화가 없는 선택지를 첫째에 둔다.
+
+  | 설정 값 | 선택지 | 닫는 위치 |
+  |---|---|---|
+  | `before` (기본) | `continue`, `close`, `nothing` | `close` = 최신 교환이 다른 주제를 시작했다. 최신 교환 앞에서 닫고, 최신 교환은 새 구간의 첫 교환이 된다 |
+  | `after` | `continue`, `close`, `nothing` | `close` = 최신 교환으로 주제가 마무리됐다. 최신 교환을 포함해 닫는다 |
+  | `both` | `continue`, `close_before`, `close_after`, `nothing` | 위 두 경우를 모두 둔다 |
+
+- `nothing`은 최신 교환을 `noise = 1`로 저장한다. noise 교환은 요약 입력과 `segments.chars`에서 빠진다.
+- 응답의 confidence가 `ctxsum_jev_min_confidence` 미만이거나 선택지가 목록에 없으면 `continue`로 처리한다.
+  열린 구간에 noise가 아닌 교환이 없으면 `close_before`는 `continue`로 처리한다.
+- 모델은 `jev_model_ctxsum`, 빈 값이면 `jev_model`이다.
+- 사용자가 확정한 것은 「Jev로 다음 요약을 만들지 결정한다」까지다. 선택지 구성과 경계 위치의 기본값
+  (`before`)은 구현 초안이고 설정으로 바꿀 수 있다.
+
+## 요약 형식 (format 1)
+
+프롬프트는 한국어이고 출력은 JSON 객체 하나다. 규칙: 한국어로 쓴다, 입력에 없는 사실을 쓰지 않는다,
+명령·경로·식별자·이슈 id는 원문 그대로 둔다.
+
+구간 요약(`segment_summaries.fields`). 입력은 구간의 noise가 아닌 교환 digest 전부와 누적 요약의 `goal`이다.
+
+```json
+{"title": "40자 이내 한 줄",
+ "summary": "3~5문장: 사용자가 요청한 것, 에이전트가 한 것, 결과",
+ "decisions": ["사용자 또는 에이전트가 정한 것, 최대 5개"],
+ "open": ["사용자의 답이나 확인을 기다리는 것, 최대 5개"]}
+```
+
+세션 누적 요약(`session_summaries.fields`). 입력은 이전 개정의 `fields`와 새 구간 요약의 `fields`다.
+
+```json
+{"goal": "세션의 목표 한 줄",
+ "state": "현재 상태 한두 문장",
+ "progress": ["경과, 시간순. 상한을 넘으면 오래된 항목을 합친다"],
+ "open": ["사용자의 답이나 확인을 기다리는 것. 해결된 항목은 뺀다. 최대 5개"]}
+```
+
+`ctxsum_summary_length`가 길이를 정한다: `short`(구간 summary 200자, progress 5개), `default`(400자, 8개),
+`long`(800자, 12개). `body` 열은 `fields`를 사람이 읽는 텍스트로 편 것이다.
+
+응답에서 JSON을 읽지 못하거나 필수 필드(구간은 `summary`, 누적은 `goal` 또는 `state`)가 없으면 응답 원문을
+`body`에 넣고 `ok = 0`, `error = 'unparsable'`인 행을 남긴다. 호출이 실패하면 `error`에 오류 문구를 넣는다.
+다음 패스(다음 구간 닫힘 또는 수동 갱신)가 같은 구간을 다시 시도한다. `llm:` 블록이 설정되지 않았으면 행을
+남기지 않고 구간은 요약 없이 닫힌 상태로 남는다.
+
+## 원장 형식
+
+- 파일: `paths.daemon_dir() / "ctxsum.sqlite"` (WAL, `sqlite_shared.SharedConnection` 하나).
+- 버전: `PRAGMA user_version = 1`(`ctxsum_store.SCHEMA_VERSION`). 더 높은 버전의 파일은 열지 않고
+  `LedgerError`를 낸다. 열이나 테이블을 더하면 버전을 올린다.
+- 시각: `*_at` 열과 `judgments.at`은 epoch 초(REAL)다. `ts_*` 열은 transcript record의 timestamp 문자열이다
+  (없으면 빈 문자열).
+- 행은 지우지 않는다. 세션이 kill·archive된 뒤에도 원장은 남는다.
+- JSON 열: `senders`, `tools`, `fields`, `usage`, `probabilities`.
+- 원문은 원장에 복사하지 않는다. 원문은 `(source, seq_start..seq_end)`로 transcript에서 읽는다.
+
+### 위치 좌표
+
+대화의 한 위치는 `(session, source, seq)`다. `source`는 transcript 파일 경로, `seq`는 chat 메시지의
+`seq`/`last_seq`(`transcript_view.refresh_index`가 만든 색인의 순번)다. `source`가 바뀌거나 파일이 줄면
+같은 세션의 `seq`가 0부터 다시 시작한다. 모든 범위 열은 `source`와 함께 읽는다.
+
+### 테이블
+
+`cursors`: 세션마다 1행.
+
+| 열 | 내용 |
+|---|---|
+| `session` | 세션 이름(PK) |
+| `harness` | 마지막으로 읽은 하네스 id |
+| `source` | 마지막으로 읽은 transcript 경로. 읽은 적이 없으면 빈 문자열 |
+| `next_seq` | 아직 교환으로 저장하지 않은 첫 record의 seq |
+| `open_segment` | 열린 구간의 `segments.id`, 없으면 NULL |
+| `skip_reason` | `unsupported_harness:<id>`, `no_transcript`, 또는 빈 문자열 |
+| `updated_at` | 마지막 패스 시각 |
+
+`exchanges`: 교환마다 1행. `UNIQUE (session, source, seq_start)`.
+
+| 열 | 내용 |
+|---|---|
+| `seq_start`, `seq_end` | 여는 메시지의 seq, 마지막 메시지의 last_seq |
+| `ts_start`, `ts_end` | 첫 메시지와 마지막 메시지의 timestamp |
+| `opener` | `user`, `delivery`, `harness`, `none`(여는 입력 없이 에이전트 메시지로 시작) |
+| `family` | 전달 블록의 family: `mesh`, `thread`, `plan`, `qa`, `cflow`, `notice`. 전달이 없으면 빈 문자열 |
+| `senders` | JSON 배열. 전달 블록의 보낸 쪽 |
+| `user_chars`, `agent_chars` | 축약 전 글자 수. `user_chars`는 여는 줄의 표지(`[user] ` 등)를 포함한다 |
+| `tools` | JSON `{도구 이름: 호출 수}` |
+| `digest` | 판정과 요약의 입력으로 쓴 축약 텍스트 |
+| `noise` | 1이면 Jev가 `nothing`으로 판정한 교환 |
+| `segment_id` | 속한 구간 |
+
+`segments`: 구간마다 1행. `UNIQUE (session, ordinal)`.
+
+| 열 | 내용 |
+|---|---|
+| `ordinal` | 세션 안에서 1부터 |
+| `source`, `seq_start`, `seq_end`, `ts_start`, `ts_end` | 구간의 범위. 열려 있는 동안 교환이 붙을 때마다 끝이 갱신된다 |
+| `exchange_count` | 교환 수(noise 포함) |
+| `chars` | noise가 아닌 교환의 digest 글자 수 합 |
+| `status` | `open`, `closed`, `empty`(noise가 아닌 교환이 없어 요약 없이 닫힘) |
+| `closed_by` | 위 「구간이 닫히는 조건」 표의 값 |
+| `opened_at`, `touched_at`, `closed_at` | 열린 시각, 마지막 교환이 붙은 시각, 닫힌 시각 |
+
+`segment_summaries`: 요약 시도마다 1행. 구간의 요약은 그 `segment_id`의 `ok = 1`인 최신 행이다.
+
+| 열 | 내용 |
+|---|---|
+| `format` | 요약 형식 버전(`ctxsum.FORMAT`) |
+| `title`, `body`, `fields` | 제목, 사람이 읽는 본문, 형식의 필드(JSON) |
+| `provider`, `model` | `llm:` 블록의 값 |
+| `usage` | JSON `{completion_tokens, finish_reason}`. 입력 토큰 수는 `llm_usage` 원장에 있다 |
+| `ok`, `error` | 성공 여부와 실패 문구 |
+
+`session_summaries`: 누적 요약 시도마다 1행. `UNIQUE (session, revision)`. 세션의 현재 누적 요약은
+`ok = 1`인 최대 `revision`이다. 실패한 시도도 `revision`을 하나 쓴다.
+
+| 열 | 내용 |
+|---|---|
+| `revision` | 세션 안에서 1부터 |
+| `through_segment` | 이 개정이 반영한 마지막 `segments.id` |
+| 나머지 | `segment_summaries`와 같다(`title` 없음) |
+
+`judgments`: 구간 판정마다 1행.
+
+| 열 | 내용 |
+|---|---|
+| `segment_id`, `exchange_id` | 판정 대상 구간과 교환. 상한 판정은 `exchange_id`가 NULL이다 |
+| `judge` | `jev`, `fallback`(Jev 키 없음 또는 호출 실패), `cap`(상한이 닫음) |
+| `action` | 적용한 것: `continue`, `close_before`, `close_after`, `nothing` |
+| `choice`, `confidence`, `probabilities` | Jev 응답(임계값 적용 전) |
+| `model`, `usage` | Jev 응답의 모델과 usage |
+| `chars` | Jev state에 넣은 글자 수 |
+| `reason` | `no_key`, `jev_error: <문구>`, 상한 이름, 또는 빈 문자열 |
+
+### 읽는 쪽 규칙
+
+- 2단계: 사건(thread 글, QA, plan, gate)을 구간에 대응시킬 때는 사건 시각과 `segments.ts_start..ts_end`를
+  대조하거나, `opener = 'delivery'`인 교환의 `(family, senders, seq)`로 대조한다. 인용 테이블은
+  `segment_id`를 가진 새 테이블로 더하고 `user_version`을 2로 올린다.
+- 3단계: `session_summaries`의 최신 개정과 `segments.touched_at`(최근 활동)을 읽는다.
+
+## HTTP
+
+모든 라우트는 데몬의 Bearer 인증을 거친다.
+
+| 라우트 | 내용 |
+|---|---|
+| `GET /api/ctxsum` | 설정(`settings`: 정책 값, Jev 키 유무와 출처, `llm:` 설정 유무)과 세션별 커서(`sessions`) |
+| `PUT /api/ctxsum` | 설정 부분 변경: `enabled`, `segment_max_chars`, `segment_max_exchanges`, `segment_max_age`, `segment_idle`, `segment_idle_min_chars`, `exchange_max_chars`, `jev_min_confidence`, `jev_max_chars`, `jev_boundary`, `summary_length`, `jev_model`. 범위를 벗어난 값은 400 |
+| `GET /api/ctxsum/sessions/{name}` | 커서, 최신 누적 요약, 구간 목록(요약 `title`, `summarized`) |
+| `GET /api/ctxsum/sessions/{name}/segments/{id}` | 구간, 구간 요약, 교환 목록 |
+| `GET /api/ctxsum/sessions/{name}/judgments?limit=` | 판정 기록(최신순, 기본 50, 최대 500) |
+| `POST /api/ctxsum/sessions/{name}/refresh` | 수동 1회 갱신. 본문 `{"close": true}`면 열린 구간을 `manual`로 닫고 요약한다. 설정 `ctxsum`이 꺼져 있어도 동작한다 |
+
+## 설정
+
+`ctxsum`(기본 `false`)이 켜져 있을 때만 시계가 턴 종료를 처리한다. 모든 키는 매 패스마다 다시 읽으므로
+데몬 재기동 없이 반영된다(`cli_sessions._LIVE_KEYS`). 키와 기본값은 위 표와 `store.DAEMON_DEFAULTS`의
+`ctxsum` 주석에 있다. 라우트와 시계는 데몬이 새 코드로 기동한 뒤에 존재한다.
+
+## 범위 밖
+
+- 사건(thread, QA, plan, gate) 인용: 2단계.
+- 트리, stack, LRU, 화면: 3단계.
+- Jev 호출의 예산 상한: 이 단계에 없다. 호출 수는 턴 종료당 최대 1회다.
+- Claude 외 하네스: `chat_stream`에 전략이 생기면 읽는다.
