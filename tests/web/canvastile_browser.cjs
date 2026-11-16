@@ -468,6 +468,36 @@ const HARNESS = [
         grids: n.querySelectorAll(".xterm").length,
       })));
 
+    // A paused tile's head stays a head (claunch-canvas-implement-lntx1.3.1.1):
+    // the badge covers the tile's body only, so the window head's ⧉·⤢·× and
+    // the header bar's controls are still what a press at their centre hits.
+    const pausedHead = await page.evaluate(() => {
+      const out = [];
+      for (const n of document.querySelectorAll(".canvas-tile.win-suspended")) {
+        const badge = n.querySelector(".win-pause");
+        const body = n.querySelector(".float-win-body");
+        const controls = [...n.querySelectorAll(".float-win-head button, .canvas-tile-head button")]
+          .filter((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+        const covered = controls.filter((b) => {
+          const r = b.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return !(hit && (hit === b || b.contains(hit)));
+        }).map((b) => `${b.className}|${b.textContent.trim()}`);
+        out.push({
+          session: n.dataset.session,
+          controls: controls.length,
+          covered,
+          badgeInBody: !!(badge && body && body.contains(badge)),
+        });
+      }
+      return out;
+    });
+    check("a paused tile's head controls are not under its badge",
+      pausedHead.length === 2 && pausedHead.every((t) => t.controls > 0 && t.covered.length === 0),
+      pausedHead);
+    check("a paused tile's badge covers its body, not its head",
+      pausedHead.length === 2 && pausedHead.every((t) => t.badgeInBody), pausedHead);
+
     // Budget back up: the tiles that gave their slot up attach again.
     await page.evaluate(() => {
       const box = document.querySelector("#canvas-view .canvas-budget");
