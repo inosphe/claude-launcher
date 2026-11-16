@@ -8389,6 +8389,18 @@ function syncSessionResourceButtons() {
   const shellNew = shellNews(name);
   if (cli && cli.classList.contains("has-news") !== shellNew)
     cli.classList.toggle("has-news", shellNew);
+  // How many proposals wait on the user — a different claim from the light
+  // above: the light means "you have not looked", this means "your decision
+  // is owed", and opening the pane clears the first only (claunch-z7uo8.1).
+  // Both can be true at once; the count rides in the label so the toolbar's
+  // menu proxy (`⋯`) copies it into the row it makes from this button.
+  const waiting = shellPending(name);
+  if (cli) {
+    const label = waiting > 0 ? `${CLI_LABEL} ${waiting}` : CLI_LABEL;
+    if (cli.textContent !== label) cli.textContent = label;
+    if (cli.classList.contains("has-pending") !== (waiting > 0))
+      cli.classList.toggle("has-pending", waiting > 0);
+  }
 }
 
 /* Session threads (threads-pane.js, daemon/threads_api.py, claunch-doj98):
@@ -8523,6 +8535,26 @@ function shellNews(name) {
   if (seen.pid !== mark.pid) return mark.total > 0;
   return mark.total > seen.total || mark.suggested > seen.suggested;
 }
+
+/* How many of this session's agent proposals are still waiting on the user
+   (claunch-z7uo8.1). ``pending`` is the rail's word for it and the queue's
+   length: it falls when the user decides a row, which is exactly what makes
+   it the wrong mark for the light above (that is why ``suggested`` counts
+   ever made) and the right one for the count: the count is about what is
+   owed now, not about what arrived. A session with no shell, an exited one,
+   and an unknown row all answer 0. */
+function shellPending(name) {
+  const row = name && shellRailCache[name];
+  if (!row || row.exited) return 0;
+  const n = Number(row.pending);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+/* The cli button's own label, without the count the header adds to it. The
+   markup ships it; this is the copy the header restores when the count
+   falls back to zero, and what the count is appended to. Declared before
+   syncSessionResourceButtons, which reads it. */
+const CLI_LABEL = "❯ cli";
 
 async function refreshShellRail() {
   let data;
