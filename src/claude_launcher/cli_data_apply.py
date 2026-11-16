@@ -166,6 +166,21 @@ def _cmd_propose(args) -> int:
     return 0
 
 
+def _used_marker(ppath: Path) -> Path:
+    return ppath.with_name(ppath.name + ".used")
+
+
+def _claim_card(ppath: Path) -> None:
+    """Spend the card atomically: create ``<proposal>.used`` with O_EXCL."""
+    marker = _used_marker(ppath)
+    try:
+        fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        raise ApplyError(f"이 카드는 이미 실행됐다 ({marker}) — 다시 propose 한다") from None
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(apply_run._now() + "\n")
+
+
 def _approval(args, defn, mpath: Path) -> "tuple[str, Path, Path | None]":
     """``(executor, backup, proposal path)`` or ApplyError."""
     if args.proposal:
@@ -176,6 +191,8 @@ def _approval(args, defn, mpath: Path) -> "tuple[str, Path, Path | None]":
             raise ApplyError(f"제안 기록을 읽을 수 없다: {ppath}: {exc}") from exc
         if p.get("used_at"):
             raise ApplyError(f"이 카드는 이미 {p['used_at']} 에 실행됐다 — 다시 propose 한다")
+        if _used_marker(ppath).exists():
+            raise ApplyError(f"이 카드는 이미 실행됐다 ({_used_marker(ppath)}) — 다시 propose 한다")
         if p.get("definition_sha256") != defn.sha256:
             raise ApplyError("적용 정의 파일이 카드를 올린 뒤에 바뀌었다 — 다시 measure·propose 한다")
         if not args.backup or not args.measurement_sha256:
@@ -221,6 +238,15 @@ def _cmd_run(args) -> int:
         print(f"error: 카드 상태를 데몬에 물을 수 없다: {exc}", file=sys.stderr)
         return 2
     if ppath is not None:
+        # The card is spent here, before the target is checked: one accepted
+        # card is one run attempt, refused or not (claunch-muovd). The marker
+        # is created exclusively, so two shells starting the same card at once
+        # cannot both get past this line -- reading used_at alone could not
+        # promise that.
+        try:
+            _claim_card(ppath)
+        except ApplyError as exc:
+            return _err(str(exc))
         p = json.loads(ppath.read_text(encoding="utf-8"))
         p["used_at"] = apply_run._now()
         _write_json(ppath, p)

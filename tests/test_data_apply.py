@@ -462,3 +462,38 @@ def test_run_refuses_a_card_command_without_the_bound_values(setup, fake, monkey
     rc = cli_data_apply._cmd_run(_ns(definition=str(d),
                                      proposal=str(tmp_path / "apply.proposal.json")))
     assert rc == 1 and "--measurement-sha256" in capsys.readouterr().err
+
+
+def test_a_card_is_claimed_once_even_by_two_shells_at_once(setup, fake, monkeypatch, capsys):
+    """Two shells start the same accepted card: both pass the used_at read,
+    only one may get past the claim. Simulated by claiming between them."""
+    tmp_path, db, d = setup
+    row = _propose(setup, fake, monkeypatch)
+    ppath = tmp_path / "apply.proposal.json"
+    real = cli_data_apply._approval
+
+    def approval_then_other_shell_claims(*a, **kw):
+        out = real(*a, **kw)                 # this shell read used_at: empty
+        cli_data_apply._claim_card(ppath)    # the other shell claims first
+        return out
+
+    monkeypatch.setattr(cli_data_apply, "_approval", approval_then_other_shell_claims)
+    assert _run_card(row["text"]) == 1
+    assert "이미 실행됐다" in capsys.readouterr().err
+    assert not (tmp_path / "bk.bak").exists()
+    assert _rows(db, "SELECT name FROM sqlite_master WHERE name='ledger'") == []
+
+
+def test_a_card_refused_before_writing_is_still_spent(setup, fake, monkeypatch, capsys):
+    """claunch-muovd decision: the card is spent before the target is checked."""
+    tmp_path, db, d = setup
+    row = _propose(setup, fake, monkeypatch)
+    conn = sqlite3.connect(str(db))
+    conn.execute("INSERT INTO rules VALUES ('r9','new')")   # drift after measure
+    conn.commit()
+    conn.close()
+    assert _run_card(row["text"]) == 1
+    capsys.readouterr()
+    assert (tmp_path / "apply.proposal.json.used").exists()
+    assert _run_card(row["text"]) == 1
+    assert "이미" in capsys.readouterr().err
