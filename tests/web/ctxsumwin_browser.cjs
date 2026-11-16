@@ -13,7 +13,12 @@
         pin is still there after the window closes, and after a reload;
      3. the header's ⇱ card pressed in the window closes the window and
         brings the session's card into view in the dashboard's rail (the
-        window's own rail is hidden, so a reveal there showed nothing). */
+        window's own rail is hidden, so a reveal there showed nothing);
+     4. the same ⇱ pressed in the timeline page's session window (#/timeline
+        frames timeline/, whose window is its own warm dashboard frame)
+        closes that window and brings the card into view in the dashboard's
+        rail -- timeline/app.js frameKeys + gotoCard. The window is opened
+        with the page's own openWin; the fixture has no decision to select. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -47,6 +52,22 @@ const tree = () => {
   };
 };
 const touches = [];
+const TL_NOW = new Date(NOW * 1000).toISOString().replace(/\.\d+Z$/, "Z");
+const timelineView = () => ({
+  now: TL_NOW, from: new Date((NOW - 86400) * 1000).toISOString().replace(/\.\d+Z$/, "Z"), hours: 24,
+  version: 1, staticHash: "fixture",
+  bands: [{ name: "미분류", categorized: false, open: 0,
+    lanes: NAMES.map((n) => ({ id: `session:${n}`, depth: 0, parent: null, spawn_parent: null, category_path: [],
+      sessions: [n], open: 0, project: "repo", kind: "session", ref: n, title: `${n}의 태스크`, status: "running" })) }],
+  decisions: [{ key: "tmsg:th-w:1", kind: "decision", source: "thread", session: NAMES[NAMES.length - 1],
+    t: new Date((NOW - 600) * 1000).toISOString().replace(/\.\d+Z$/, "Z"), t_close: null, state: "open", closer: null,
+    title: "보고", body: "읽을 글", body_more: false, lane: `session:${NAMES[NAMES.length - 1]}`, tier: 1,
+    words: ["blocking"], tier_rule: null, payload: { thread: "th-w", thread_title: "보고" } }],
+  events: [], segments: [], edges: [],
+  sessions: Object.fromEntries(NAMES.map((n) => [n, { status: "running", category: "running", project: "repo",
+    issue: null, role: "worker", task: `${n}의 태스크`, parent: null }])),
+  hidden: null, collectors: {}, dashboard: "../", static: "fixture", boot: "fixture",
+});
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture");
@@ -64,12 +85,15 @@ const server = http.createServer((req, res) => {
       if (p === "/api/sessions") return json({ sessions: NAMES.map(record), llm_configured: false });
       if (p === "/api/ctxsum/tree") return json(tree());
       if (p === "/api/ctxsum/touch") { touches.push(body); return json({ touch: { session: body.session, kind: body.kind, at: NOW, new: true } }); }
+      if (p === "/api/timeline/view") return json(timelineView());
+      if (p === "/api/timeline/version") return json({ version: 1, static: "fixture", boot: "fixture" });
+      if (p === "/api/timeline/commands") return json({ commands: [] });
       if (p.startsWith("/api/ctxsum/sessions/")) return json({ session: p.split("/").pop(), summary: null, segments: [], events: [], unanswered: [] });
       return json({}, 404);
     });
     return;
   }
-  const file = path.join(root, p === "/" ? "index.html" : p.replace(/^\/static\//, ""));
+  const file = path.join(root, p === "/" ? "index.html" : p === "/timeline/" ? "timeline/index.html" : p.replace(/^\/static\//, ""));
   try {
     res.writeHead(200, { "Content-Type": TYPES[path.extname(file)] || "application/octet-stream", "Cache-Control": "no-store" });
     res.end(fs.readFileSync(file));
@@ -135,6 +159,27 @@ const server = http.createServer((req, res) => {
     await wf.waitForFunction((n) => typeof currentName !== "undefined" && currentName === n, last);
     await wf.$eval("#term-goto", (e) => e.click());
     await cf.waitForFunction(() => document.querySelector("#win-backdrop").classList.contains("win-off"));
+    await page.waitForFunction((n) => {
+      const row = document.querySelector(`#session-list [data-name="${n}"]`);
+      if (!row) return false;
+      const a = row.getBoundingClientRect(), b = document.querySelector("#session-list").getBoundingClientRect();
+      return a.top >= b.top - 1 && a.bottom <= b.bottom + 1;
+    }, last, { timeout: 5000 });
+
+    // 4. ⇱ card in the timeline page's window reveals the card in the dashboard's rail
+    await page.evaluate(() => { location.hash = "#/timeline"; });
+    const tl = await (await page.waitForSelector("iframe.timeline-frame")).contentFrame();
+    await tl.waitForSelector(".lane-row");
+    await page.evaluate(() => { document.querySelector("#session-list").scrollTop = 0; });
+    assert.equal(await inRail(last), false, "the last card starts out of view (timeline)");
+    await tl.waitForFunction(() => typeof openWin === "function" && typeof st !== "undefined" && st.view);
+    await tl.evaluate((n) => openWin(n, null), last);
+    await tl.waitForFunction(() => st.warm && st.warm.ready);
+    const tw = await (await tl.waitForSelector("#win-frame")).contentFrame();
+    await tw.waitForFunction((n) => typeof currentName !== "undefined" && currentName === n, last);
+    await tw.waitForSelector("#term-goto", { state: "attached" });
+    await tw.$eval("#term-goto", (e) => e.click());
+    await tl.waitForFunction(() => document.querySelector("#win-backdrop").classList.contains("win-off") && st.win === null);
     await page.waitForFunction((n) => {
       const row = document.querySelector(`#session-list [data-name="${n}"]`);
       if (!row) return false;
