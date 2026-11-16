@@ -20501,11 +20501,24 @@ $("new-session").addEventListener("submit", async (e) => {
       loadRemoteMeshes();
     }
     if (f.handle.value.trim()) body.handle = f.handle.value.trim();
-    // The teams joined beside the main one (claunch-lrdva). Empty is left
-    // off entirely: the daemon reads a missing key as "just the one team",
-    // and an empty list would say the same thing longer.
-    const extraMeshes = f.meshes
-      ? [...f.meshes.selectedOptions].map((o) => o.value).filter(Boolean)
+    // The teams joined beside the main one (claunch-lrdva), now one checkbox
+    // each (claunch-lrdva.1). Empty is left off entirely: the daemon reads a
+    // missing key as "just the one team", and an empty list would say the
+    // same thing longer.
+    //
+    // The boxes are read off the ROW, not off `f.meshes`: several controls
+    // share that name now, so `f.meshes` is a RadioNodeList of them, and its
+    // `.value` is only the first tick. The DISABLED box is skipped — it is
+    // the main mesh wearing a tick, and sending it would be a repeat the
+    // daemon has to drop. Reading `.checked` rather than a selection is also
+    // what makes an untick reach the wire — the row's whole point is that a
+    // tick can be taken back, and a submit that still read the previous
+    // answer would make that false.
+    const extraBoxes = $("new-meshes-list");
+    const extraMeshes = extraBoxes
+      ? [...extraBoxes.querySelectorAll('input[name="meshes"]')]
+        .filter((box) => box.checked && !box.disabled)
+        .map((box) => box.value).filter(Boolean)
       : [];
     if (extraMeshes.length) body.meshes = extraMeshes;
   }
@@ -33293,26 +33306,60 @@ function syncOnboardPickers() {
     $("new-connect-row").classList.toggle(
       "hidden", noMesh || !sessionConnectHandles.length);
   }
-  // The teams joined beside the main one (claunch-lrdva). Same poll, same
-  // rule: a name the daemon does not publish is never offered, because the
-  // create would refuse it. The main pick is left out — a session joins a
-  // mesh once, and the daemon drops a repeat rather than refusing the whole
-  // request, so offering it would be a box that does nothing. Guarded like
-  // the rows around it: harnesses that slice this function alone do not carry
-  // the node.
+  // The teams joined beside the main one (claunch-lrdva), one checkbox each
+  // (claunch-lrdva.1). Same poll, same rule: a name the daemon does not
+  // publish is never offered, because the create would refuse it.
+  //
+  // The main pick is TICKED AND DISABLED rather than left out. Leaving it out
+  // made the row lie in the other direction: an operator who wanted to know
+  // whether a team was already joined had to read the row above and infer
+  // it, and the extras list looked like "teams this session is NOT in" while
+  // a tick there adds a membership. Disabled says "joined, not your call";
+  // the daemon drops a repeat anyway, so a live tick would be a box that
+  // does nothing.
+  //
+  // One check per name rather than a multiple select, because this row is
+  // rebuilt on every mesh poll: `selectedOptions` survives a rebuild only if
+  // the rebuild carries it over, and a multiple select's deselect needs a
+  // ctrl+click — which is what "the pick cannot be released" was. A checked
+  // box is read with one `.checked` and released with one click.
+  // Guarded like the rows around it: harnesses that slice this function
+  // alone do not carry the node.
   const extraRow = $("new-meshes-row");
-  if (extraRow && form.meshes) {
-    const kept = [...form.meshes.selectedOptions].map((o) => o.value);
-    form.meshes.innerHTML = "";
-    for (const m of (meshCache || [])) {
-      if (m.name === mesh.value || m.parent_channel) continue;
-      form.meshes.appendChild(new Option(m.name, m.name));
+  const extraList = $("new-meshes-list");
+  if (extraRow && extraList) {
+    // The operator's ticks, read off the row as it stands before the rebuild.
+    // By value, not by index: the poll can reorder or lose names between
+    // fills, and a tick that jumped to a different team would join a team
+    // nobody picked.
+    const kept = new Set(
+      [...extraList.querySelectorAll('input[name="meshes"]')]
+        .filter((box) => box.checked && !box.disabled)
+        .map((box) => box.value));
+    extraList.innerHTML = "";
+    const offered = (meshCache || []).filter((m) => !m.parent_channel);
+    for (const m of offered) {
+      const label = el("label", "check");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.name = "meshes";
+      box.value = m.name;
+      if (m.name === mesh.value) {
+        box.checked = true;
+        box.disabled = true;
+        label.title = "the main mesh above — this session joins it already";
+      } else {
+        box.checked = kept.has(m.name);
+      }
+      label.appendChild(box);
+      label.appendChild(el("span", null, m.name));
+      extraList.appendChild(label);
     }
-    for (const v of kept) {
-      const opt = [...form.meshes.options].find((o) => o.value === v);
-      if (opt) opt.selected = true;
-    }
-    extraRow.classList.toggle("hidden", noMesh || !form.meshes.options.length);
+    // Hidden when there is nothing to TICK — the main mesh's own disabled box
+    // is not a reason to open a row whose only content is a statement the row
+    // above already makes.
+    const tickable = offered.some((m) => m.name !== mesh.value);
+    extraRow.classList.toggle("hidden", noMesh || !tickable);
   }
   // Before a mesh is picked the packaged vocabulary is a useful preview.
   // Submission still requires a mesh for a non-empty role; once one is

@@ -13,6 +13,10 @@
    - The `meshes` answer is offered on BOTH tabs and travels in both payloads.
      A secondary mesh is not a child-only idea, and a picker that sends
      nothing is a box the operator fills in for no effect.
+   - The row is one checkbox per mesh, not a multiple select
+     (claunch-lrdva.1): the count is 0..n, a tick is released with one click
+     rather than a ctrl+click, and the mesh picked in the row above stands
+     here ticked AND disabled instead of being left out of the list.
 
    The harness runs the shipped app.js, sliced: not a re-typed copy, so a
    change to the function under test is what these checks see. */
@@ -47,11 +51,13 @@ function slice(name) {
 /* ---- the markup ------------------------------------------------------- */
 
 check("the secondary-mesh row exists, under the Mesh row it adds to",
-      html.includes('name="meshes"'), true);
-check("...and it is a multiple pick, because a session can hold several",
-      /<select name="meshes" multiple/.test(html), true);
+      html.includes('id="new-meshes-list"'), true);
+check("...drawn as one checkbox per mesh, so a tick is released with one click",
+      /id="new-meshes-list" class="new-check-list"/.test(html), true);
+check("...with no multiple select left behind, whose deselect needs a ctrl+click",
+      /<select name="meshes"/.test(html), false);
 check("...hidden until the mesh poll offers something to add",
-      /id="new-meshes-row" class="hidden"/.test(html), true);
+      /id="new-meshes-row" class="new-check-row hidden"/.test(html), true);
 
 /* ---- the payload config ---------------------------------------------- */
 

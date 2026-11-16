@@ -90,23 +90,31 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
    const mesh=f.mesh;
    // The operator picks the main team, then the picker is re-synced the way
    // the page does it on every mesh change (the extras row is built from the
-   // same poll, minus the main pick).
+   // same poll).
    mesh.value='team-a';
    syncOnboardPickers();
-   const offered=[...f.meshes.options].map(o=>o.value);
-   const opt=[...f.meshes.options].find(o=>o.value==='team-b');
-   if(opt) opt.selected=true;
-   const picked=[...f.meshes.selectedOptions].map(o=>o.value);
+   // The row is one checkbox per team, and the MAIN team stands in it ticked
+   // and disabled — it is joined already, and the row says so.
+   const boxes=[...document.querySelectorAll('#new-meshes-list input[name="meshes"]')];
+   const offered=boxes.map(b=>b.value);
+   const mainBox=boxes.find(b=>b.value==='team-a');
+   const mainState=mainBox?{checked:mainBox.checked,disabled:mainBox.disabled}:null;
+   const second=boxes.find(b=>b.value==='team-b');
+   if(second) second.checked=true;
+   const picked=boxes.filter(b=>b.checked&&!b.disabled).map(b=>b.value);
    posts.length=0;
    f.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
    await new Promise(r=>setTimeout(r,80));
-   return {offered, picked, urls: posts.map(p=>p.url),
+   return {offered, mainState, picked, urls: posts.map(p=>p.url),
            check: (posts.find(p=>p.url==='/api/sessions/check')||{}).body,
            create: (posts.find(p=>p.url==='/api/sessions')||{}).body};
   });
-  assert.deepEqual(newTab.offered, ['team-b'],
-    'the extras row offers the poll minus the main pick (never a repeat join)');
-  assert.deepEqual(newTab.picked, ['team-b']);
+  assert.deepEqual(newTab.offered, ['team-a', 'team-b'],
+    'the extras row lists every non-channel team, including the main one');
+  assert.deepEqual(newTab.mainState, {checked: true, disabled: true},
+    'the main team stands in the row ticked and disabled (checked-no-editable)');
+  assert.deepEqual(newTab.picked, ['team-b'],
+    'the disabled main box is not counted as a pick');
   assert.deepEqual(newTab.urls, ['/api/sessions/check', '/api/sessions'],
     'the create is checked and then made, once each');
   assert.deepEqual(newTab.check.meshes, ['team-b'],
@@ -118,17 +126,70 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
     + 'line that sends it be deleted with every harness green');
   assert.equal(newTab.create.mesh, 'team-a', '...beside the main team it was picked with');
 
+  /* --- 0 picks: the key is left off entirely ------------------------------ */
+  const zero = await page.evaluate(async () => {
+   const f=document.getElementById('new-session');
+   setSessionModalTab('new');
+   f.mesh.value='team-a';
+   f.task.dispatchEvent(new Event('input', {bubbles:true}));
+   syncOnboardPickers();
+   for(const b of document.querySelectorAll('#new-meshes-list input[name="meshes"]'))
+     if(!b.disabled) b.checked=false;
+   posts.length=0;
+   f.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
+   await new Promise(r=>setTimeout(r,80));
+   const create=(posts.find(p=>p.url==='/api/sessions')||{}).body||{};
+   return {has: Object.prototype.hasOwnProperty.call(create,'meshes'), create};
+  });
+  assert.equal(zero.has, false,
+    'with every extra box unticked the create omits "meshes" — the daemon reads a '
+    + 'missing key as "just the one team", and an empty list would say it longer');
+  assert.equal(zero.create.mesh, 'team-a', '...and still names the main team');
+
+  /* --- n picks, and one taken back before the submit ---------------------- */
+  const many = await page.evaluate(async () => {
+   const f=document.getElementById('new-session');
+   meshCache=[{name:'team-a'},{name:'team-b'},{name:'team-c'},{name:'team-d'}];
+   setSessionModalTab('new');
+   f.mesh.value='team-a';
+   f.task.dispatchEvent(new Event('input', {bubbles:true}));
+   syncOnboardPickers();
+   const boxes=()=>[...document.querySelectorAll('#new-meshes-list input[name="meshes"]')];
+   for(const b of boxes()) if(!b.disabled) b.checked=true;
+   const allPicked=boxes().filter(b=>b.checked&&!b.disabled).map(b=>b.value);
+   // Untick one, exactly as a click does it, and re-sync the way the page
+   // does on the next poll: the untick has to SURVIVE the rebuild.
+   boxes().find(b=>b.value==='team-c').checked=false;
+   syncOnboardPickers();
+   const afterResync=boxes().filter(b=>b.checked&&!b.disabled).map(b=>b.value);
+   posts.length=0;
+   f.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
+   await new Promise(r=>setTimeout(r,80));
+   const create=(posts.find(p=>p.url==='/api/sessions')||{}).body||{};
+   return {allPicked, afterResync, sent: create.meshes};
+  });
+  assert.deepEqual(many.allPicked, ['team-b', 'team-c', 'team-d'],
+    '0..n: three extras can be ticked at once (the disabled main box is excluded)');
+  assert.deepEqual(many.afterResync, ['team-b', 'team-d'],
+    'an unticked box stays unticked across a poll rebuild — this is the '
+    + '"the pick cannot be released" report, and a rebuild that re-ticked it would '
+    + 'put the membership back without a word');
+  assert.deepEqual(many.sent, ['team-b', 'team-d'],
+    '...and the untick reaches the wire: the released team is not joined');
+
   /* --- the Spawn child tab: the same row, the same wire -------------------- */
   const childTab = await page.evaluate(async () => {
    const f=document.getElementById('new-session');
+   meshCache=[{name:'team-a'},{name:'team-b'}];
    setSessionModalTab('spawn');
    f.task.value='child task';
    f.task.dispatchEvent(new Event('input', {bubbles:true}));
    f.mesh.value='team-a';
    syncOnboardPickers();
-   const opt=[...f.meshes.options].find(o=>o.value==='team-b');
-   if(opt) opt.selected=true;
-   const picked=[...f.meshes.selectedOptions].map(o=>o.value);
+   const boxes=[...document.querySelectorAll('#new-meshes-list input[name="meshes"]')];
+   const second=boxes.find(b=>b.value==='team-b');
+   if(second) second.checked=true;
+   const picked=boxes.filter(b=>b.checked&&!b.disabled).map(b=>b.value);
    posts.length=0;
    f.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
    await new Promise(r=>setTimeout(r,80));
@@ -147,6 +208,7 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
     '...and names the parent, because a child body inherits its mesh');
   assert.deepEqual(childTab.create.meshes, ['team-b'],
     'the CHILD create carries it too — the row is not a New-session-only idea');
+
 
   assert.deepEqual(errors, []);
   console.log('mesh payload browser: both tabs send the picked second team to the check and the create');

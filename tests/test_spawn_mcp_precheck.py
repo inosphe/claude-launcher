@@ -162,6 +162,55 @@ def test_a_root_ask_without_meshes_is_still_checked_as_a_top_level_create(monkey
     assert check["task"] == "go"
 
 
+# ── 'meshes' may not repeat the main mesh (claunch-lrdva.1) ──
+
+
+def test_meshes_naming_the_main_mesh_is_refused_not_dropped(monkeypatch):
+    """The daemon DROPS a repeat of the main mesh (``onboard._extra_meshes``:
+    a session joins a mesh once), so ``mesh='team', meshes=['team']`` would
+    create the session and answer as if both had landed. That is the silent
+    no-op class the ``root``+``meshes`` refusal closed one layer up, so the
+    tool refuses here too: nothing is checked, nothing is created."""
+    client = _FakeClient()
+    with pytest.raises(mesh_mcp.MeshMcpError) as excinfo:
+        _tool(monkeypatch, client)(
+            {"task": "go", "mesh": "team", "meshes": ["team"]})
+    assert "'team'" in str(excinfo.value) and "meshes" in str(excinfo.value)
+    assert client.calls == [], "nothing is checked or created"
+
+
+def test_meshes_naming_the_main_mesh_among_other_names_is_still_refused(monkeypatch):
+    """The refusal is not "meshes carries only the main mesh": one repeat in a
+    longer list is the same silent drop for that entry, and a caller reading
+    the answer would believe all three joined."""
+    client = _FakeClient()
+    with pytest.raises(mesh_mcp.MeshMcpError):
+        _tool(monkeypatch, client)(
+            {"task": "go", "mesh": "team", "meshes": ["a", "team", "b"]})
+    assert client.calls == []
+
+
+def test_meshes_that_do_not_name_the_main_mesh_still_pass(monkeypatch):
+    """The guard must not close the ordinary path — the row this round
+    rewrote sends every team EXCEPT the main one."""
+    client = _FakeClient()
+    _tool(monkeypatch, client)(
+        {"task": "go", "mesh": "team", "meshes": ["a", "b"]})
+    create = next(b for p, b in client.calls if p.endswith("/children"))
+    assert create["meshes"] == ["a", "b"]
+    assert create["mesh"] == "team"
+
+
+def test_meshes_without_a_main_mesh_is_left_to_the_daemon(monkeypatch):
+    """With no ``mesh`` there is no main name to collide with; that request's
+    refusal ("no main team to take the handle from") belongs to the daemon,
+    and the tool must not pre-empt it with a comparison against ''."""
+    client = _FakeClient()
+    _tool(monkeypatch, client)({"task": "go", "meshes": ["a"]})
+    check = next(b for p, b in client.calls if p == "/api/sessions/check")
+    assert check["meshes"] == ["a"]
+
+
 def test_the_two_step_switches_never_reach_the_create_body(monkeypatch):
     """``validate``/``ignore_warnings`` shape the CALL, not the child. Sent to
     the daemon they would be body keys the create ignores — the silent no-op

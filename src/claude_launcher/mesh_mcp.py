@@ -692,7 +692,12 @@ TOOLS = [
                         "team — it decides the handle, the role and the "
                         "briefing — and each name here adds a second "
                         "membership under the SAME handle and role. The rail "
-                        "shows the extras as badges. A name this daemon does "
+                        "shows the extras as badges. 0..n names; leave the "
+                        "key out for one team. Naming the mesh that 'mesh' "
+                        "already holds is REFUSED rather than dropped "
+                        "(claunch-lrdva.1): the daemon removes a repeat "
+                        "silently, so the create would succeed and answer as "
+                        "if both had landed. A name this daemon does "
                         "not know is refused before anything is created; a "
                         "join that fails for another reason (a taken handle, "
                         "a remote grant still pending) does NOT fail the "
@@ -1906,6 +1911,36 @@ def _spawn(args: dict) -> dict:
             "Ask for a child (drop 'root') or leave 'meshes' out and join the "
             "others after the session starts."
         )
+    # 'meshes' naming the main mesh is refused for the same reason, one layer
+    # down (claunch-lrdva.1). The daemon drops a repeat rather than refusing
+    # the whole create (`onboard._extra_meshes`: "the main mesh itself … is
+    # joined already"), so the call would SUCCEED and yet not do what the
+    # caller wrote — a two-team request answered with a one-team session and
+    # no word about it. The refusal names the rule so the caller can fix the
+    # list instead of reading the answer as "both joined". The web form does
+    # not need this: its main mesh stands in the list as a disabled box, and
+    # the submit skips disabled boxes.
+    _main_mesh = str(args.get("mesh") or "").strip()
+    if _main_mesh:
+        _dupes = [str(m).strip() for m in (args.get("meshes") or ())
+                  if str(m).strip() == _main_mesh]
+        if _dupes:
+            raise MeshMcpError(
+                f"'meshes' cannot name the main mesh {_main_mesh!r} — 'mesh' "
+                "is joined already, and a session joins a mesh once. Drop it "
+                "from 'meshes' (a duplicate there is dropped without a word, "
+                "so the create would answer as if both had landed) or name a "
+                "different main mesh."
+            )
+    # 'meshes' naming the main mesh is refused for the same reason, one layer
+    # down (claunch-lrdva.1). The daemon drops a repeat rather than refusing
+    # the whole create (`onboard._extra_meshes`: "the main mesh itself … is
+    # joined already"), so the call would SUCCEED and yet not do what the
+    # caller wrote — a two-team request answered with a one-team session and
+    # no word about it. The refusal names the rule so the caller can fix the
+    # list instead of reading the answer as "both joined". The web form does
+    # not need this: its main mesh stands in the list as a disabled box, and
+    # the submit skips disabled boxes.
     # The check route answers a create's own body. A `root` ask is a TOP-LEVEL
     # create (it runs on the asker's profile, in a fresh worktree), so it is
     # checked as one: no parent, and none of the fields only a child body
