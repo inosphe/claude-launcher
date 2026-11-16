@@ -4,8 +4,10 @@ claunch-5cijd.1 (상위 claunch-5cijd의 1단계). 세션의 대화를 대화가
 데몬 내부 기능이다. 에이전트 세션을 띄우지 않고 API 호출만 쓴다. observer(`daemon/observer.py`)와
 operators v2(`operators_v2.py`)는 읽지 않고 호출하지 않는다.
 
-이 문서의 「원장 형식」 절은 2단계(claunch-5cijd.2, 사건 인용)와 3단계(claunch-5cijd.3, 트리·화면)가
-읽는 계약이다. 화면은 이 단계에 없다. 결과는 원장과 `/api/ctxsum` 라우트로만 읽는다.
+2단계(claunch-5cijd.2)는 사건(thread 글, thread_ask, QA, plan 결정, cflow2 게이트)을 각 저장소의 기록에서
+읽어 구간에 인용으로 붙인다. 규격은 아래 「사건 인용」 절에 있다.
+
+이 문서의 「원장 형식」 절은 3단계(claunch-5cijd.3, 트리·화면)가 읽는 계약이다. 화면은 이 단계에 없다. 결과는 원장과 `/api/ctxsum` 라우트로만 읽는다.
 
 ## 구성
 
@@ -18,7 +20,8 @@ operators v2(`operators_v2.py`)는 읽지 않고 호출하지 않는다.
 | 요약 호출 | `src/claude_launcher/daemon/briefing.py` | `call_llm(..., feature="ctxsum")`. 데몬의 `llm:` 블록을 briefing과 공유한다 |
 | 사용량 기록 | `src/claude_launcher/daemon/llm_usage.py` | 요약 호출은 feature `ctxsum`(purpose `segment`/`session`), Jev 호출은 feature `jev`(purpose `ctxsum`) |
 | 설정 | `src/claude_launcher/store.py` `DAEMON_DEFAULTS` | `ctxsum*` 키와 `jev_model_ctxsum` |
-| 테스트 | `tests/test_ctxsum.py` | Jev와 LLM 호출을 대체해서 실행한다 |
+| 사건 수집 | `src/claude_launcher/daemon/ctxsum_events.py` | thread·QA·plan 저장소와 cflow2 런 파일을 읽어 사건 행을 만든다. LLM·Jev 호출이 없다 |
+| 테스트 | `tests/test_ctxsum.py`, `tests/test_ctxsum_events.py` | Jev와 LLM 호출을 대체해서 실행한다 |
 
 ## 세 단위
 
@@ -148,12 +151,13 @@ th-b50a20). 마지막 교환 뒤 5분이 지나면 그 세션의 다음 턴은 �
 ## 원장 형식
 
 - 파일: `paths.daemon_dir() / "ctxsum.sqlite"` (WAL, `sqlite_shared.SharedConnection` 하나).
-- 버전: `PRAGMA user_version = 1`(`ctxsum_store.SCHEMA_VERSION`). 더 높은 버전의 파일은 열지 않고
+- 버전: `PRAGMA user_version = 2`(`ctxsum_store.SCHEMA_VERSION`). 버전 1 파일은 열 때 `events`와
+  `event_cursors` 테이블이 더해지고 2가 된다(기존 행은 그대로다). 더 높은 버전의 파일은 열지 않고
   `LedgerError`를 낸다. 열이나 테이블을 더하면 버전을 올린다.
 - 시각: `*_at` 열과 `judgments.at`은 epoch 초(REAL)다. `ts_*` 열은 transcript record의 timestamp 문자열이다
   (없으면 빈 문자열).
 - 행은 지우지 않는다. 세션이 kill·archive된 뒤에도 원장은 남는다.
-- JSON 열: `senders`, `tools`, `fields`, `usage`, `probabilities`.
+- JSON 열: `senders`, `tools`, `fields`, `usage`, `probabilities`, `data`.
 - 원문은 원장에 복사하지 않는다. 원문은 `(source, seq_start..seq_end)`로 transcript에서 읽는다.
 
 ### 위치 좌표
@@ -234,12 +238,101 @@ th-b50a20). 마지막 교환 뒤 5분이 지나면 그 세션의 다음 턴은 �
 | `chars` | Jev state에 넣은 글자 수 |
 | `reason` | `no_key`, `jev_error: <문구>`, 상한 이름, 또는 빈 문자열 |
 
+`events`: 사건마다 1행. `UNIQUE (session, kind, key)`. 열의 뜻은 아래 「사건 인용」 절에 있다.
+
+`event_cursors`: `(session, source)`마다 1행. `source`는 `thread`(마지막으로 읽은 thread 메시지 seq) 또는
+`plan`(처리한 봉인 회차 수)이고 `position`은 문자열이다.
+
 ### 읽는 쪽 규칙
 
-- 2단계: 사건(thread 글, QA, plan, gate)을 구간에 대응시킬 때는 사건 시각과 `segments.ts_start..ts_end`를
-  대조하거나, `opener = 'delivery'`인 교환의 `(family, senders, seq)`로 대조한다. 인용 테이블은
-  `segment_id`를 가진 새 테이블로 더하고 `user_version`을 2로 올린다.
+- 3단계: 사용자 발화만 세려면 `events.author = 'user'`인 행과 `answered_by = 'user'`인 행을 읽는다.
+  미응답 질문은 `needs_answer = 1`이고 `status`가 `open` 또는 `stale`인 행이다.
 - 3단계: `session_summaries`의 최신 개정과 `segments.touched_at`(최근 활동)을 읽는다.
+
+## 사건 인용 (2단계)
+
+사건의 정본은 각 저장소의 기록이다. transcript에 전달된 블록은 다시 파싱하지 않는다. 수집은 요약기의
+매 패스(턴 종료, 시계의 sweep, 수동 refresh)에서 교환을 읽은 직후, 요약 호출 전에 실행된다. 수집은
+LLM과 Jev를 호출하지 않는다. 한 저장소를 읽지 못하면 그 종류만 건너뛰고 결과의 `errors`에 문구를 남긴다.
+
+### 종류, 출처, 키
+
+같은 사건은 `(session, kind, key)` 한 행이다. 다시 읽은 사건은 같은 행을 갱신하고 새 행을 만들지 않는다.
+
+| `kind` | 출처 | `key` | `ref`(사람이 인용하는 id) |
+|---|---|---|---|
+| `thread` | `ThreadStore.scan(세션)`의 메시지 가운데 `kind`가 `message`인 것. `system`·`dispatch` 글은 제외 | 메시지 id `m-…`. id가 없는 행은 `seq:<n>` | 같은 값 |
+| `thread_ask` | 같은 메시지 가운데 `kind = ask`이고 `data.gate`가 없는 것 | 메시지 id `m-…` | 같은 값 |
+| `qa` | `QaStore.list(세션)`의 질문 | 질문 id `qa-…` | 같은 값 |
+| `plan` | `PlanStore`의 현재 회차와 봉인된 회차의 `decision` 노드 | `<run>/<round>/<노드 id>` | 노드 id |
+| `gate` | `sdef.cwd`의 cflow2 런 슬롯 가운데 이 세션의 것(`<세션>@…`): `state.json`의 `asks`와 `journal.jsonl`의 choice | ask는 `ask2-…`, choice는 `<run id>:<instance>` | ask id 또는 instance |
+
+- plan 노드 id는 회차마다 다시 쓰일 수 있으므로 키에 회차 키(`plan.store.round_key`)를 넣는다.
+- thread에 올린 런 게이트(`data.gate`가 있는 ask 글)는 `gate` 사건 하나로만 기록한다. 그 행의
+  `data.thread`, `data.thread_message`가 thread 쪽 위치다. 런의 ask와 thread 글이 같은 키를 가지므로
+  두 출처에서 읽어도 한 행이다.
+- `gate.target = "choice"`인 ask(사람이 고르는 choice를 부모에게 전달한 것)는 그 choice의 키로 합친다.
+- choice는 사람이 관여한 것만 기록한다: `chooser`가 `agent`가 아니거나, 고른 쪽(`by`)이 `agent`가 아닌 것.
+  에이전트가 스스로 고른 choice와 반복 한도 연장(`selected`에 `kind`가 있는 줄)은 기록하지 않는다.
+  `by`가 `window`인 선택은 에이전트가 보류해 둔 선택을 데몬이 간격이 지난 뒤 확정한 것이므로 에이전트의 선택이다.
+- 사람이 고르는 choice를 아무도 고르지 않은 채 런이 떠나면(`left`, 예: 병렬 갈래가 먼저 끝남) 그 행은
+  `status = closed`가 되고 `data.left`, `data.why`에 journal의 값이 남는다.
+- plan은 `decision` 노드만 기록한다. step의 상태 변화는 사건이 아니다. 선택되지 않은 갈래 아래에 있어
+  물을 일이 없는 결정은 답이 생기기 전까지 기록하지 않는다.
+
+### 행의 내용
+
+| 열 | 내용 |
+|---|---|
+| `author`, `author_name` | 사건을 쓴 쪽: `user`, `agent`(이 세션), `session`(다른 세션. 이름은 `author_name`) |
+| `ts`, `ts_text` | 사건 시각(epoch 초)과 저장소의 원래 문자열. 처음 기록한 값을 유지한다 |
+| `title` | thread 제목, 게이트 label 등 |
+| `quote` | 한 줄 인용. `author = user`는 원문을 한 줄로 이어 300자까지, 그 밖은 첫 줄 120자까지. 넘으면 `…`로 끝난다. 첫 줄이 콜론으로 끝나는 20자 이하의 표지(`문제:`)면 다음 줄을 이어 붙인다 |
+| `needs_answer` | 1이면 답을 받는 사건(thread_ask, qa, plan, gate) |
+| `status` | `open`, `answered`, `stale`(답한 뒤 질문이 바뀐 QA), `closed`(봉인된 회차의 미응답 결정, 삭제된 출처, 답 없이 떠난 choice), `withdrawn`(철회된 thread_ask). 답을 받지 않는 사건은 빈 문자열 |
+| `answer` | 답의 한 줄(선택과 글을 ` — `로 잇는다, 300자까지) |
+| `answered_by`, `answered_by_name`, `answered_at` | 답한 쪽의 분류(위 `author`와 같은 세 값), 다른 세션이면 그 이름, 답한 시각 |
+| `segment_id` | 붙은 구간. 아직 붙지 않았으면 NULL |
+| `container` | thread id, plan 회차 키, `<run id>@<scope>` |
+| `data` | JSON. 선택지(`options`/`choices`), thread 위치, 게이트의 `asked` 등 |
+
+- 답한 쪽의 분류: thread_ask·QA의 답은 `user`. plan 결정은 `result.by`(`user` 또는 `agent`. 세션이 둔 기본값은
+  `agent`). 게이트는 `answer.by`가 `user`면 `user`, `parent`면 `session`(이름은 런의 `driver_parent`),
+  `agent`·`unanswered`·이 세션 이름이면 `agent`, 그 밖의 handle이면 `session`(이름은 ask의 `asked`에서 찾는다).
+- plan 결정에는 만든 시각이 없다. `ts`는 처음 읽은 때의 답 시각 또는 plan의 마지막 기록 시각이다.
+- choice의 질문 문구는 journal에 없다. thread에 올린 게이트의 스냅샷이나 ask 기록에 문구가 있으면 그것을
+  쓰고, 사람의 choice가 열려 있는 동안에는 런 상태에서 읽는다. 어느 것도 없으면 label이 인용이 된다.
+
+### 답과 미응답
+
+답이 오면 같은 행의 `status`, `answer`, `answered_*`만 바뀐다. `ts`, `segment_id`, `created_at`은 바뀌지 않는다.
+열려 있는 thread_ask와 thread 게이트 행은 매 패스에 `ThreadStore.entry`로 다시 읽고, QA·plan·런은 매 패스에
+전체를 다시 읽는다. 출처에서 지워진 질문은 `status = closed`, `data.gone = true`가 된다.
+닫힌 구간에 붙은 사건에 답이 늦게 와도 그 구간과 누적 요약은 다시 요약하지 않는다.
+
+### 구간에 붙이는 규칙
+
+- 사건은 시각으로 붙인다: ordinal 순서로 끝 시각이 사건 시각 이상인 첫 구간. 구간 안의 사건은 그 구간에,
+  두 구간 사이의 사건은 뒤 구간에 붙는다(그 사건이 일으킨 턴이 뒤 구간에 있다).
+- 구간의 범위는 `ts_start..ts_end`이고, transcript 시각이 없으면 `opened_at..touched_at`이다.
+- 마지막 구간의 끝보다 늦은 사건은 `segment_id`가 NULL로 남고, 구간이 늘어나거나 새 구간이 생긴 패스에서
+  붙는다. 세션이 종료된 sweep에서는 남은 사건을 마지막 구간에 붙인다.
+- 한 번 붙은 구간은 바뀌지 않는다.
+
+### 요약 프롬프트
+
+구간 요약 프롬프트에 `## 사건` 절이 더해진다. 줄의 형식은
+`- <ref> [<kind>, <쓴 쪽>] <quote> → 답(<답한 쪽>): <answer>` 또는 `→ 미응답`이고, 구간당 최신 30건까지다.
+프롬프트는 요약이 사건을 언급할 때 id를 원문 그대로 쓰도록 지시한다. 사건이 없는 구간의 프롬프트는
+1단계와 같다. 누적 요약 프롬프트에는 사건 절이 없다.
+
+### 제약
+
+- 세션에 턴이 없는 동안 온 답은 다음 패스(턴 종료, sweep, 수동 refresh)에서 반영된다.
+- 게이트는 `sdef.cwd`에 남아 있는 런 슬롯만 읽는다. 아카이브된 런과 `journal.jsonl`의 마지막 600줄보다
+  앞선 choice는 읽지 않는다.
+- thread의 첫 읽기는 최신 500개 메시지다. 이 세션이 다른 세션의 thread에 손님으로 쓴 글은 읽지 않는다.
+- 기능을 켜기 전의 사건도 저장소에 남아 있으면 첫 패스에서 기록되고, 시각에 맞는 구간이 없으면 첫 구간에 붙는다.
 
 ## HTTP
 
@@ -249,8 +342,9 @@ th-b50a20). 마지막 교환 뒤 5분이 지나면 그 세션의 다음 턴은 �
 |---|---|
 | `GET /api/ctxsum` | 설정(`settings`: 정책 값, Jev 키 유무와 출처, `llm:` 설정 유무)과 세션별 커서(`sessions`) |
 | `PUT /api/ctxsum` | 설정 부분 변경: `enabled`, `segment_max_chars`, `segment_max_exchanges`, `segment_max_age`, `segment_idle`, `segment_idle_min_chars`, `exchange_max_chars`, `jev_min_confidence`, `jev_max_chars`, `jev_boundary`, `summary_length`, `jev_model`. 범위를 벗어난 값은 400 |
-| `GET /api/ctxsum/sessions/{name}` | 커서, 최신 누적 요약, 구간 목록(요약 `title`, `summarized`) |
-| `GET /api/ctxsum/sessions/{name}/segments/{id}` | 구간, 구간 요약, 교환 목록 |
+| `GET /api/ctxsum/sessions/{name}` | 커서, 최신 누적 요약, 구간 목록(요약 `title`, `summarized`, 사건 수 `events`), 사건(`events`: 최신 200건, 시간순), 미응답 질문(`unanswered`) |
+| `GET /api/ctxsum/sessions/{name}/segments/{id}` | 구간, 구간 요약, 교환 목록, 그 구간의 사건(`events`) |
+| `GET /api/ctxsum/sessions/{name}/events?kind=&unanswered=1&limit=` | 사건 목록(`events`)과 미응답 수(`unanswered`). `kind`는 위 다섯 값, `unanswered=1`이면 미응답 질문만. 모르는 `kind`와 숫자가 아닌 `limit`은 400 |
 | `GET /api/ctxsum/sessions/{name}/judgments?limit=` | 판정 기록(최신순, 기본 50, 최대 500) |
 | `POST /api/ctxsum/sessions/{name}/refresh` | 수동 1회 갱신. 본문 `{"close": true}`면 열린 구간을 `manual`로 닫고 요약한다. 설정 `ctxsum`이 꺼져 있어도 동작한다 |
 
@@ -270,7 +364,6 @@ th-b50a20). 마지막 교환 뒤 5분이 지나면 그 세션의 다음 턴은 �
 
 ## 범위 밖
 
-- 사건(thread, QA, plan, gate) 인용: 2단계.
 - 트리, stack, LRU, 화면: 3단계.
 - Jev 호출의 예산 상한: 이 단계에 없다. 호출 수는 턴 종료당 최대 1회다.
 - Claude 외 하네스: `chat_stream`에 전략이 생기면 읽는다.

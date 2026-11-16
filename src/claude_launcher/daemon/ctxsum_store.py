@@ -1,10 +1,14 @@
-"""The context summarizer's ledger (claunch-5cijd.1): one SQLite file.
+"""The context summarizer's ledger (claunch-5cijd.1, .2): one SQLite file.
 
 ``<daemon dir>/ctxsum.sqlite`` holds what :mod:`ctxsum` produces from a
 session's chat messages: exchanges, the segments they are grouped into, each
 segment's summary, the session's cumulative summary, every segment judgment
-and the per-session read cursor. ``docs/context-summary.md`` is the format's
-contract; stage 2 (event quotes) and stage 3 (tree, stack, LRU) read it.
+and the per-session read cursor. Stage 2 (claunch-5cijd.2) adds ``events``:
+the structured events between the user and the session (thread messages,
+thread asks, QA questions, plan decisions, cflow2 gates) that
+:mod:`ctxsum_events` reads from their own stores, each attached to a segment
+by its time. ``docs/context-summary.md`` is the format's contract; stage 3
+(tree, stack, LRU) reads it.
 
 Rows are never deleted. A position in a conversation is ``(session, source,
 seq)``: ``source`` is the transcript file and ``seq`` the record index
@@ -21,7 +25,16 @@ from typing import Any, Dict, List, Optional
 from .. import sqlite_shared
 from . import paths
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+#: Event kinds (``events.kind``), one per source record type.
+EVENT_KINDS = ("thread", "thread_ask", "qa", "plan", "gate")
+#: Who wrote an event or its answer: the person, the session itself, or
+#: another session (a thread guest, a responder of a run's ask).
+AUTHORS = ("user", "agent", "session")
+#: ``events.status`` values of a question nobody has answered yet. ``stale``
+#: is a QA question the session changed after it was answered.
+UNANSWERED = ("open", "stale")
 
 #: Why a segment was closed.
 CLOSED_BY = (
@@ -128,9 +141,50 @@ CREATE TABLE IF NOT EXISTS judgments (
   at            REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS judgments_session ON judgments (session, at);
+CREATE TABLE IF NOT EXISTS events (
+  id               INTEGER PRIMARY KEY,
+  session          TEXT NOT NULL,
+  kind             TEXT NOT NULL,
+  key              TEXT NOT NULL,
+  ref              TEXT NOT NULL DEFAULT '',
+  container        TEXT NOT NULL DEFAULT '',
+  author           TEXT NOT NULL,
+  author_name      TEXT NOT NULL DEFAULT '',
+  ts               REAL NOT NULL,
+  ts_text          TEXT NOT NULL DEFAULT '',
+  title            TEXT NOT NULL DEFAULT '',
+  quote            TEXT NOT NULL DEFAULT '',
+  needs_answer     INTEGER NOT NULL DEFAULT 0,
+  status           TEXT NOT NULL DEFAULT '',
+  answer           TEXT NOT NULL DEFAULT '',
+  answered_by      TEXT NOT NULL DEFAULT '',
+  answered_by_name TEXT NOT NULL DEFAULT '',
+  answered_at      REAL,
+  segment_id       INTEGER,
+  data             TEXT NOT NULL DEFAULT '{}',
+  created_at       REAL NOT NULL,
+  updated_at       REAL NOT NULL,
+  UNIQUE (session, kind, key)
+);
+CREATE INDEX IF NOT EXISTS events_segment ON events (session, segment_id);
+CREATE INDEX IF NOT EXISTS events_open ON events (session, needs_answer, status);
+CREATE TABLE IF NOT EXISTS event_cursors (
+  session    TEXT NOT NULL,
+  source     TEXT NOT NULL,
+  position   TEXT NOT NULL DEFAULT '',
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (session, source)
+);
 """
 
-_JSON_COLUMNS = ("senders", "tools", "fields", "usage", "probabilities")
+_JSON_COLUMNS = ("senders", "tools", "fields", "usage", "probabilities", "data")
+
+#: The columns of an event a later read of its source may change. ``ts``,
+#: ``segment_id`` and ``created_at`` are set once: an answer that arrives
+#: after the segment closed updates the row where it is.
+_EVENT_MUTABLE = ("ref", "container", "author", "author_name", "title", "quote",
+                  "needs_answer", "status", "answer", "answered_by",
+                  "answered_by_name", "answered_at", "data")
 
 
 class LedgerError(Exception):
@@ -397,3 +451,112 @@ class Ledger:
             return [_row(r) for r in db.execute(
                 "SELECT * FROM judgments WHERE session = ? ORDER BY id DESC LIMIT ?",
                 (session, max(1, int(limit))))]
+
+    # events (claunch-5cijd.2) --------------------------------------------- #
+    def upsert_event(self, session: str, event: Dict[str, Any], *, now: float) -> str:
+        """File one event, or update the row it already has.
+
+        The row is found by ``(session, kind, key)``. Returns ``"new"``,
+        ``"updated"`` (a mutable column differs: an answer arrived, the
+        question was reworded) or ``"same"``. ``ts`` and ``segment_id`` of an
+        existing row are kept."""
+        values = {
+            "ref": str(event.get("ref") or ""),
+            "container": str(event.get("container") or ""),
+            "author": str(event.get("author") or "agent"),
+            "author_name": str(event.get("author_name") or ""),
+            "title": str(event.get("title") or ""),
+            "quote": str(event.get("quote") or ""),
+            "needs_answer": 1 if event.get("needs_answer") else 0,
+            "status": str(event.get("status") or ""),
+            "answer": str(event.get("answer") or ""),
+            "answered_by": str(event.get("answered_by") or ""),
+            "answered_by_name": str(event.get("answered_by_name") or ""),
+            "answered_at": event.get("answered_at"),
+            "data": json.dumps(event.get("data") or {}, ensure_ascii=False, sort_keys=True),
+        }
+        kind, key = str(event["kind"]), str(event["key"])
+        with self._db.write() as db:
+            old = db.execute(
+                "SELECT * FROM events WHERE session = ? AND kind = ? AND key = ?",
+                (session, kind, key)).fetchone()
+            if old is None:
+                cols = ", ".join(values)
+                marks = ", ".join("?" for _ in values)
+                db.execute(
+                    f"INSERT INTO events (session, kind, key, ts, ts_text, {cols}, "
+                    f"created_at, updated_at) VALUES (?, ?, ?, ?, ?, {marks}, ?, ?)",
+                    (session, kind, key, float(event.get("ts") or now),
+                     str(event.get("ts_text") or ""), *values.values(), now, now))
+                return "new"
+            changed = {k: v for k, v in values.items() if old[k] != v}
+            if not changed:
+                return "same"
+            sets = ", ".join(f"{k} = ?" for k in changed)
+            db.execute(f"UPDATE events SET {sets}, updated_at = ? WHERE id = ?",
+                       (*changed.values(), now, old["id"]))
+            return "updated"
+
+    def event(self, session: str, kind: str, key: str) -> Optional[Dict[str, Any]]:
+        with self._db.use() as db:
+            return _row(db.execute(
+                "SELECT * FROM events WHERE session = ? AND kind = ? AND key = ?",
+                (session, kind, key)).fetchone())
+
+    def events(self, session: str, *, segment_id: Optional[int] = None,
+               limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """The session's events in time order (the newest ``limit`` when
+        given, still oldest first), or one segment's."""
+        sql, args = "SELECT * FROM events WHERE session = ?", [session]
+        if segment_id is not None:
+            sql += " AND segment_id = ?"
+            args.append(int(segment_id))
+        if limit:
+            sql = f"SELECT * FROM ({sql} ORDER BY ts DESC, id DESC LIMIT ?) ORDER BY ts, id"
+            args.append(max(1, int(limit)))
+        else:
+            sql += " ORDER BY ts, id"
+        with self._db.use() as db:
+            return [_row(r) for r in db.execute(sql, args)]
+
+    def unanswered_events(self, session: str,
+                          kinds: Optional[tuple] = None) -> List[Dict[str, Any]]:
+        """Questions of the session nobody has answered, oldest first."""
+        marks = ", ".join("?" for _ in UNANSWERED)
+        sql = ("SELECT * FROM events WHERE session = ? AND needs_answer = 1 "
+               f"AND status IN ({marks})")
+        args: List[Any] = [session, *UNANSWERED]
+        if kinds:
+            sql += " AND kind IN (%s)" % ", ".join("?" for _ in kinds)
+            args.extend(kinds)
+        with self._db.use() as db:
+            return [_row(r) for r in db.execute(sql + " ORDER BY ts, id", args)]
+
+    def unattached_events(self, session: str) -> List[Dict[str, Any]]:
+        with self._db.use() as db:
+            return [_row(r) for r in db.execute(
+                "SELECT * FROM events WHERE session = ? AND segment_id IS NULL "
+                "ORDER BY ts, id", (session,))]
+
+    def attach_event(self, event_id: int, segment_id: int, now: float) -> None:
+        """Set an event's segment once; a row that has one keeps it."""
+        with self._db.write() as db:
+            db.execute(
+                "UPDATE events SET segment_id = ?, updated_at = ? "
+                "WHERE id = ? AND segment_id IS NULL", (int(segment_id), now, int(event_id)))
+
+    def event_cursor(self, session: str, source: str) -> str:
+        with self._db.use() as db:
+            row = db.execute(
+                "SELECT position FROM event_cursors WHERE session = ? AND source = ?",
+                (session, source)).fetchone()
+            return str(row[0]) if row else ""
+
+    def set_event_cursor(self, session: str, source: str, position: Any,
+                         now: float) -> None:
+        with self._db.write() as db:
+            db.execute(
+                "INSERT INTO event_cursors (session, source, position, updated_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT (session, source) DO UPDATE SET "
+                "position = excluded.position, updated_at = excluded.updated_at",
+                (session, source, str(position), now))
