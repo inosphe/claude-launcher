@@ -2935,6 +2935,89 @@ def test_reviewer_is_released_at_auto_release_and_recycled_on_new_task():
     assert "rejected·failed·withdrawn·moot" in ensure
 
 
+def test_the_review_report_thread_is_opened_and_the_reviewer_invited():
+    """claunch-ui7wj (사용자 지시): 리뷰어의 보고 채널을 요청 세션의 쓰레드로
+    옮긴다. 워크플로가 그 쓰레드를 열고(thread_open) 그 자리에서 리뷰어를
+    손님으로 초대하며(thread_invite), peer-review ask와 스폰 task 문안이 그
+    쓰레드를 보고 자리로 지목한다.
+
+    세 노드의 순서가 규칙이다: reviewer-ensure가 리뷰어 이름을 내고(초대
+    대상), review-report-thread가 그 이름으로 쓰레드를 열어 초대하며,
+    peer-review의 ask 문안이 그 thread_id를 실어야 한다.
+    """
+    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    nodes = doc["nodes"]
+    open_ = _words(nodes["review-report-thread"]["prompt"])
+    # the thread is opened by this workflow, not by the reviewer
+    assert "thread_open" in open_ and "thread_invite" in open_
+    # the invite target is reviewer-ensure's own return value -- not a guess
+    assert "${result['reviewer-ensure'].value.reviewer}" in open_
+    assert "no reviewer to invite" in open_
+    # idempotent: the same run re-enters this node every round, so an existing
+    # guest is never invited twice (thread_list first)
+    assert "thread_list" in open_ and "이미" in open_
+    # a thread the run already opened is reused, not reopened
+    assert "data.review_thread.thread_id" in open_
+    # a thread failure is not the review's failure
+    assert "이 노드를 fail로 끝내지 않는다" in open_
+    # the same-daemon limit is an invariant, not a defect to work around
+    # (user decision on th-885c2d)
+    assert "제약 불변식: 손님은 같은 데몬의 세션뿐이다" in open_
+    assert "대신할 다른 세션을 지어내지 않는다" in open_
+    assert "이 노드의 범위 밖이다" in open_
+    # the report lands in the thread after the board comment, never instead
+    ask = _words(nodes["peer-review"]["ask"]["prompt"])
+    assert "thread_reply" in ask and "data.review_thread.thread_id" in ask
+    assert "보드가 정본" in ask
+    # the spawned reviewer is told its reporting channel before it is invited
+    spawn = _words(nodes["reviewer-ensure"]["prompt"])
+    assert "보고 채널" in spawn and "review-report-thread" in spawn
+    # the workflow carries the value between the two nodes
+    assert doc["data"]["review_thread"] == {"thread_id": None, "reviewer": None,
+                                            "invited": False, "why": None}
+    assert nodes["review-report-thread"]["returns"]["ok"] == {
+        "thread_id": "str?", "reviewer": "str?", "invited": "bool?", "why": "str?"}
+    assert nodes["review-report-thread"]["effects"] == ["thread.write"]
+
+
+def test_the_review_thread_stands_between_reviewer_ensure_and_peer_review():
+    """순서가 계약이다: 초대 대상은 reviewer-ensure의 반환값이고, 그 값을
+    싣는 ask는 peer-review의 것이다. 사이에 다른 노드가 끼면 ask가 읽는
+    thread_id가 아직 없고, peer-review 뒤에 서면 ask가 이미 나간 뒤다.
+
+    그리고 이 노드는 ``bind: review_thread``로 묶여야 한다 — ask 문안이
+    ``${data.review_thread.thread_id}``를 읽는 유일한 경로다.
+    """
+    chart = _chart()
+    submit = next(n for n in chart.nodes.values() if (n.label or "") == "submit")
+    seq = chart.node(submit.get("child"))
+    order = [chart.node(c).label or chart.node(c).id for c in seq.get("children")]
+
+    def label_of(cid):
+        return chart.node(cid).label or chart.node(cid).id
+
+    def first_child_label(cid):
+        kids = chart.node(cid).get("children") or []
+        return label_of(kids[0]) if kids else None
+
+    # the wrapper seq carries the bind, the task inside it is the node the
+    # reviewer-ensure value flows from
+    positions = [-1] * 3
+    for i, cid in enumerate(seq.get("children")):
+        n = chart.node(cid)
+        mine = [n.label or n.id, first_child_label(cid)]
+        if "reviewer-ensure" in mine:
+            positions[0] = i
+            assert getattr(n, "bind", None) in (None, "")
+        if "review-report-thread" in mine:
+            positions[1] = i
+            assert getattr(n, "bind", None) == "review_thread", n.props
+        if "peer-review-loop" in mine:
+            positions[2] = i
+    assert all(p >= 0 for p in positions), (order, positions)
+    assert positions == sorted(positions), (order, positions)
+
+
 #: The nodes the end-watch loop runs, stubbed: every one prints its own name.
 #: The self-improve nodes are the library's own (self-improve-common).
 #: end-notice is not here: it runs before the gate, in settle (claunch-q4cqy.6).

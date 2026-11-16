@@ -37,6 +37,12 @@ STUB = {
     "merge-ready": {"prompt": "merge-ready", "returns": {"ok": {"code": "int"}}},
     "rebase": {"prompt": "rebase", "returns": {"ok": {"tip": "str?"}}},
     "reviewer-ensure": {"prompt": "reviewer-ensure", "returns": {"ok": {"code": "int"}}},
+    # claunch-ui7wj: submit이 reviewer-ensure와 peer-review 사이에 여는 리뷰
+    # 보고 쓰레드. 판정 대상(정렬·재심 순서)이 아니므로 스텁한다 — 이 파일이
+    # 고정하는 것은 peer-review가 integration-request 앞에 서는가다.
+    "review-report-thread": {"prompt": "review-report-thread",
+                             "returns": {"ok": {"thread_id": "str?",
+                                                "invited": "bool?"}}},
     "confirm-landed": {"prompt": "confirm-landed",
                        "returns": {"ok": {"merge": "str", "tip": "str?"}}},
     "integration-request": {"prompt": "integration-request",
@@ -60,6 +66,7 @@ VALUES = {
     "merge-ready": {"code": 0},
     "rebase": {"tip": "abc"},
     "reviewer-ensure": {"code": 0},
+    "review-report-thread": {"invited": True},
     "confirm-landed": {"merge": "m"},
     "integration-request": {"tip": "abc", "issues": ["i"]},
     "landed": {"tip": "abc", "merge": "m", "target": "master"},
