@@ -661,6 +661,81 @@ def _push_one(owner: str, role: str, v2: List[Tuple[str, str]],
     return push_v1(v1[0], owner, items, session)
 
 
+def landing_slots(manager: Any, cwds: Sequence[str]) -> Callable[
+        [str, Optional[str]], List[Tuple[str, Optional[str], str]]]:
+    """The ``slots`` a :class:`.landing_route.Router` reads to tell a receiver
+    that is absent from one that has not stood up yet (claunch-prcea).
+
+    :func:`landing_holders` answers with LIVE runs only, so a leader between
+    rounds -- or one whose run a restart has not restored yet -- reads exactly
+    like a session that holds no landing queue. That conflation is the false
+    warning this reads to remove: the same create body graded a warning at
+    21:00 and a pass at 21:03, and the only thing that changed was `s29`'s
+    leader run standing up.
+
+    So this reads every slot a session drives in a checkout of the worker's
+    repository that declares ``landing``, whatever its status, and reports the
+    status. ``run`` is the slot's name in its scope. A run whose state cannot
+    be read is left out: that establishes neither of the two answers, and
+    :meth:`.landing_route.Router._not_live_yet` only reports what it saw.
+
+    **v2 only.** A v1 leader's queue is a ``landing_queue:`` line in a
+    ``.claunch`` run, and v1's registry prunes the entry of a run whose slot
+    holds no state -- so it cannot tell "this run ended" from "this run was
+    never there", which is the very distinction this reader exists to make.
+    A v1 leader therefore keeps the old reading (a warning), which is no
+    regression; the deferral is added only where it can be measured.
+    """
+    from ..cflow2 import store as cstore
+
+    # Per-closure, like :attr:`runtime.HolderIndex._declares` and for the same
+    # reason: the closure lives for one route or one precheck, so a chart read
+    # is reused within a pass and never outlives the pass. A module-level cache
+    # would answer for a slot this daemon has since restarted.
+    declared: Dict[Tuple[str, str], bool] = {}
+
+    def _declares(base: str, scope: str) -> bool:
+        key = (base, scope)
+        if key not in declared:
+            try:
+                chart = cstore.RunStore(base, scope).load_chart()
+            except Exception:  # noqa: BLE001 - unreadable is not a declaration
+                declared[key] = False
+            else:
+                declared[key] = LANDING in runtime._chart_col_specs(chart)
+        return declared[key]
+
+    def slots(session: str, repo: Optional[str]) -> List[Tuple[str, Optional[str], str]]:
+        session = str(session or "").strip()
+        if not session:
+            return []
+        out: List[Tuple[str, Optional[str], str]] = []
+        for cwd in list(cwds) + session_cwds(manager, session):
+            try:
+                base = str(cstore.resolve_cwd(cwd))
+            except (OSError, ValueError):
+                continue
+            if repo is not None and cflow_landing.common_dir(base) != repo:
+                continue
+            for scope in cstore.list_scopes(base):
+                if not cstore.is_own(scope):
+                    continue  # another daemon's session of the same name
+                try:
+                    state = cstore.RunStore(base, scope).load_state()
+                except cstore.StoreError:
+                    continue
+                if state.get("parent"):
+                    continue  # a nested delegation run holds no collections
+                if runtime.driver_of(state) != session:
+                    continue
+                if not _declares(base, scope):
+                    continue
+                out.append((base, scope,
+                            str(state.get("status") or "unknown")))
+        return sorted(out, key=lambda s: (s[0], s[1] or ""))
+    return slots
+
+
 def landing_holders(manager: Any, cwds: Sequence[str]) -> Callable[[str, str], List[Any]]:
     """The ``holders`` a :class:`.landing_route.Router` reads for a v2 push:
     each live v2 run of a session that declares ``landing`` and each v1 run

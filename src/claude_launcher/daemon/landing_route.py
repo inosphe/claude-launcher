@@ -45,6 +45,15 @@ The repository rule is what keeps this from being a widening of the wrong
 kind: a leader of another repository (gds6's ``s15`` beside a claunch worker)
 is passed over by name in both passes.
 
+A caller that asks *before* creating a session needs one more answer than a
+push does: **"the receiver exists and its queue is not live now."** A daemon
+restores its sessions before their runs, so in that window a leader that is
+live, in the right mesh and the right repository still reads as holding no
+queue -- the false "nobody would take this" an operator saw most often right
+after a restart (claunch-prcea). :attr:`Router.slots` is the wider read that
+tells them apart, and :attr:`Target.deferred` carries the reason for a caller
+that can wait; a push passes no ``slots`` and keeps the old reading.
+
 A session *can merge* when it is live, holds the ``merger`` role in a mesh the
 target's role was read in -- the worker's, for the first pass; the candidate's
 own, for the second (a ``leader`` is taken as holding it; roles are mesh
@@ -88,6 +97,15 @@ class Holder:
 #: it cannot read, not here): no checkout is filtered out.
 HoldersFn = Callable[[str, Optional[str]], List[Holder]]
 
+#: ``slots(session, repo)``: every run slot of ``session`` in a checkout of
+#: ``repo`` that declares a landing queue, **live or not**, as
+#: ``(cwd, run, status)``, in order. :data:`HoldersFn` answers the narrower
+#: question "which of them can take a push right now"; this one answers "does
+#: such a run exist at all", which is what tells a restart window
+#: (:attr:`Target.deferred`) from a session that holds no queue
+#: (claunch-prcea).
+SlotsFn = Callable[[str, Optional[str]], List[Tuple[str, Optional[str], str]]]
+
 #: The role a session must hold (in the worker's mesh) to take a landing
 #: request, and the role that always counts as holding it.
 MERGER = "merger"
@@ -128,6 +146,22 @@ class Target:
     #: to re-route a request nobody had shown to be unroutable. Defaulted, so
     #: every existing caller keeps its meaning.
     undecidable: bool = False
+    #: Why a receiver that *does* exist has not stood up yet, else empty
+    #: (claunch-prcea). The restart window is the case: a daemon brings its
+    #: sessions back before it brings their runs back, so a leader that is
+    #: live, in the right mesh and the right repository still has a slot in
+    #: ``done`` and ``holders()`` -- which counts only ``running``/``waiting``
+    #: -- answers []. That is neither "nobody takes it" (a warning) nor "this
+    #: could not be read" (:attr:`undecidable`, an error the create refuses
+    #: on): the slot was read, it declares a landing queue, and it is simply
+    #: not live now.
+    #:
+    #: A caller that *acts* on this -- the push -- treats it as no target,
+    #: exactly as before, because a push has no later to wait for. The
+    #: precheck, which asks before a create, grades it a pass with the note:
+    #: the operator creates the session they meant to, and the note says the
+    #: receiver is between rounds rather than missing.
+    deferred: str = ""
     #: Why a ``stacked`` request lands on the mesh leader's queue as an
     #: ``independent`` one would (no parent, no ancestor that can merge, or
     #: the merging ancestor is the leader), else empty. Only set with a
@@ -175,13 +209,32 @@ class Target:
 
 
 class Router:
-    def __init__(self, manager: Any, mesh: Any, holders: HoldersFn) -> None:
+    def __init__(self, manager: Any, mesh: Any, holders: HoldersFn,
+                 slots: Optional[SlotsFn] = None) -> None:
         self.manager = manager
         self.mesh = mesh
         self.holders = holders
+        #: ``slots(session, repo)``: every run slot of ``session`` in ``repo``
+        #: that declares a landing queue, live or not, as
+        #: ``(cwd, run, status)``. It is what separates "this session holds no
+        #: queue" from "its queue has not stood up yet" when :attr:`holders`
+        #: -- which counts live runs only -- answers nothing
+        #: (:attr:`Target.deferred`, claunch-prcea). Optional: a caller that
+        #: omits it keeps the old reading, and every walk-rule test does.
+        self.slots = slots
         #: Parents stated by the caller for a session the manager cannot yet
         #: answer for (a child being onboarded, claunch-u7nu3).
         self.parents: Dict[str, str] = {}
+        #: The mesh a caller states for a session the roster cannot answer for
+        #: yet -- a spawn's child is not a member of any mesh until the create
+        #: joins it, so ``meshes_for_session(child)`` is empty and
+        #: :meth:`merger_role` would read that emptiness as "this session is in
+        #: no mesh" (claunch-prcea). Same shape and same reason as
+        #: :attr:`parents`: the create's own body says which mesh it will join.
+        #: An **empty value** is the caller stating the other definite answer,
+        #: ``NO_MESH``: a session that joins no team mesh. Absent means nobody
+        #: said, which is the case that must not be read as either.
+        self.worker_meshes: Dict[str, str] = {}
 
     def _session(self, name: str) -> Any:
         try:
@@ -241,15 +294,52 @@ class Router:
         :attr:`Target.undecidable`. Collected through an argument rather
         than matched out of the returned sentence, so rewording a reason
         cannot silently reclassify a blind walk as a definite "nobody".
+
+        The mesh set is the worker's own membership, with one substitution:
+        a caller that stated the worker's mesh (:attr:`worker_meshes`) wins,
+        because a session about to be created is in no mesh yet and the empty
+        membership is not the answer "it is in no mesh" (claunch-prcea).
+
+        An empty set with nothing stated is the other half of that: the
+        roster has not said the session is in no mesh, it has said nothing
+        about a session it cannot index yet. That goes to ``blind``.
         """
         if self.mesh is None:
             return ""
-        try:
-            meshes = sorted({m["mesh"] for m in self.mesh.meshes_for_session(scope)})
-        except Exception:
-            if blind is not None:
-                blind.append(f"the worker's mesh membership could not be read ({scope!r})")
-            return "holds a role that could not be read (the worker's mesh membership)"
+        stated = self.worker_meshes.get(scope)
+        if stated:
+            meshes = [stated]
+        elif scope in self.worker_meshes:
+            # The caller stated that the worker joins no mesh. That IS the
+            # answer "it is in no mesh", and it is the definite one: a root
+            # created with ``NO_MESH`` files its landing request and has
+            # nobody to take it, which is the warning an operator must see.
+            # Distinct from the empty roster below, where nobody stated it.
+            return ("holds no 'merger' role in the worker's mesh (no mesh)")
+        else:
+            try:
+                meshes = sorted({m["mesh"] for m in self.mesh.meshes_for_session(scope)})
+            except Exception:
+                if blind is not None:
+                    blind.append(f"the worker's mesh membership could not be read ({scope!r})")
+                return "holds a role that could not be read (the worker's mesh membership)"
+            if not meshes:
+                # An empty membership means two different things, and only the
+                # roster can say which. For a session the manager knows, it is
+                # authoritative: that session IS in no mesh, and its landing
+                # request has nobody to take it -- the definite answer.
+                # For a name the manager cannot answer for (a child the create
+                # has not made yet) the roster has said nothing, and reading
+                # that silence as "in no mesh" is the false warning this
+                # issue is about (claunch-prcea).
+                if self._session(scope) is not None:
+                    return "holds no 'merger' role in the worker's mesh (no mesh)"
+                if blind is not None:
+                    blind.append(
+                        f"the mesh of {scope!r} is not on the roster and none was "
+                        "stated, so where its merger role would be read is unknown")
+                return ("holds a role that could not be read (the worker is in no "
+                        "mesh this roster can name)")
         for mname in meshes:
             try:
                 mesh = self.mesh.get(mname)
@@ -289,7 +379,9 @@ class Router:
 
     def merger(self, name: str, repo: Optional[str], scope: str = "",
                blind: Optional[List[str]] = None,
-               role_in: Optional[str] = None) -> Tuple[Optional[Holder], str]:
+               role_in: Optional[str] = None,
+               deferred: Optional[List[str]] = None,
+               ) -> Tuple[Optional[Holder], str]:
         """(holder, why): the run of ``name`` the request goes on, or why
         ``name`` cannot merge. ``scope`` is the worker whose meshes the
         ``merger`` role is read in, and ``blind`` collects what could not be
@@ -301,6 +393,13 @@ class Router:
         worker's meshes) would pass over the very leader it just found.
         Everything after the role is the same in both passes: a live
         session, a queue run in this repository.
+
+        ``deferred`` collects "a queue exists here, it is just not live now"
+        -- the restart window (:attr:`Target.deferred`, claunch-prcea). It
+        is a separate channel from ``blind`` because the two are graded
+        differently: ``blind`` becomes an error the create refuses on,
+        ``deferred`` a pass with a note. Only a walk given :attr:`slots` can
+        fill it; without one the old reading stands.
         """
         session = self._session(name)
         if session is None:
@@ -324,9 +423,48 @@ class Router:
             return None, f"has runs that could not be read ({exc})"
         holder = pick(found)
         if holder is None:
-            return None, self._elsewhere(name, repo) or (
-                "has no run in this repository that declares a landing queue")
+            # This repository's own idle slot first: a queue here that is
+            # merely not live yet will take this request once it stands up,
+            # so reporting "another repository" ahead of it would turn a
+            # restart window into a definite refusal whenever the leader
+            # also holds a queue elsewhere (claunch-prcea). Only a caller
+            # that can postpone -- one that passed ``deferred`` -- reads it
+            # that way; the push has no later, so it keeps its old order and
+            # only sees the note when there is nowhere else to point.
+            note = self._not_live_yet(name, repo)
+            if note and deferred is not None:
+                deferred.append(note)
+                return None, note
+            elsewhere = self._elsewhere(name, repo)
+            if elsewhere:
+                return None, elsewhere
+            if note:
+                return None, note
+            return None, "has no run in this repository that declares a landing queue"
         return holder, ""
+
+    def _not_live_yet(self, name: str, repo: Optional[str]) -> str:
+        """Why ``name``'s landing queue exists but has not stood up, or empty.
+
+        :attr:`holders` answers with live runs only, so a session between
+        rounds -- or one whose run the boot has not restored yet -- reads
+        exactly like a session that holds no queue. :attr:`slots` is the
+        wider read that tells them apart: a slot declaring ``landing`` in a
+        checkout of ``repo`` that exists and is not live.
+        """
+        if self.slots is None:
+            return ""
+        try:
+            found = self.slots(name, repo)
+        except Exception:  # noqa: BLE001 - the plain reason stands
+            return ""
+        idle = [s for s in found if s[2] not in ("running", "waiting")]
+        if not idle:
+            return ""
+        cwd, run, status = idle[0]
+        where = f"run {run!r}" if run else "its run"
+        return (f"declares a landing queue at {cwd} but {where} is {status!r}, "
+                "not running -- the receiver exists, its queue is not live now")
 
     def _elsewhere(self, name: str, repo: Optional[str]) -> str:
         """Why ``name`` is the landing queue of another repository, or empty.
@@ -348,15 +486,23 @@ class Router:
                 f"not the worker's ({repo})")
 
     def stacked(self, cwd: str, scope: str) -> Target:
-        """The nearest direct ancestor that can merge, else the mesh leader."""
+        """The nearest direct ancestor that can merge, else the mesh leader.
+
+        A walk whose only near miss is a receiver that has not stood up yet
+        (the restart window) still answers "no target" -- a push has no later
+        to wait for -- but carries the reason on :attr:`Target.deferred`, so
+        a caller that asks *before* creating can grade it a pass instead of
+        the warning an absent receiver earns (claunch-prcea).
+        """
         repo = cflow_landing.common_dir(cwd)
         passed: List[str] = []
         blind: List[str] = []
+        deferred: List[str] = []
         chain = self.ancestors(scope)
         if not chain:
             passed.append("this session has no parent session")
         for depth, name in enumerate(chain):
-            holder, why = self.merger(name, repo, scope, blind)
+            holder, why = self.merger(name, repo, scope, blind, deferred=deferred)
             if holder is not None:
                 demoted = ""
                 if self.is_leader(scope, name):
@@ -365,31 +511,39 @@ class Router:
                 return Target(name, holder, passed=tuple(passed), demoted=demoted)
             passed.append(f"{'parent' if depth == 0 else 'ancestor'} {name!r} {why}")
         owner, holder, why, found_in = self.leader(scope, chain, repo,
-                                                   tried=set(chain), blind=blind)
+                                                   tried=set(chain), blind=blind,
+                                                   deferred=deferred)
         if holder is not None:
             reason = ("this session has no parent session" if not chain
                       else "no direct ancestor can take the landing")
             return Target(owner, holder, passed=tuple(passed),
                           demoted=demotion(str(owner), reason), found_in=found_in)
         return Target(why="; ".join(passed + [f"mesh leader fallback: {why}"]),
-                      passed=tuple(passed), undecidable=bool(blind))
+                      passed=tuple(passed), undecidable=bool(blind),
+                      deferred="; ".join(deferred))
 
     def independent(self, cwd: str, scope: str, parent: Optional[str] = None) -> Target:
         """The mesh leader only (a sibling or a direct ancestor). ``parent``
         states ``scope``'s parent when the session record may not carry it
-        yet (the spawn that wires a child to its leader)."""
+        yet (the spawn that wires a child to its leader).
+
+        :attr:`Target.deferred` is filled the way :meth:`stacked` fills it."""
         if parent is not None:
             self.parents[scope] = parent
         repo = cflow_landing.common_dir(cwd)
         blind: List[str] = []
+        deferred: List[str] = []
         owner, holder, why, found_in = self.leader(scope, self.ancestors(scope), repo,
-                                                   tried=set(), blind=blind)
+                                                   tried=set(), blind=blind,
+                                                   deferred=deferred)
         if holder is None:
-            return Target(why=f"mesh leader: {why}", undecidable=bool(blind))
+            return Target(why=f"mesh leader: {why}", undecidable=bool(blind),
+                          deferred="; ".join(deferred))
         return Target(owner, holder, found_in=found_in)
 
     def leader(self, scope: str, chain: Sequence[str], repo: Optional[str], *,
                tried: set, blind: Optional[List[str]] = None,
+               deferred: Optional[List[str]] = None,
                ) -> Tuple[Optional[str], Optional[Holder], str, str]:
         """(leader, holder, why, found_in) of the one mesh leader that takes
         the request. ``found_in`` is the mesh the target was read in when
@@ -405,12 +559,27 @@ class Router:
         """
         if self.mesh is None:
             return None, None, "no mesh to look for a leader in", ""
-        try:
-            names = sorted({m["mesh"] for m in self.mesh.meshes_for_session(scope)})
-        except Exception:
-            if blind is not None:
-                blind.append(f"the worker's mesh membership could not be read ({scope!r})")
-            return None, None, "the worker's mesh membership could not be read", ""
+        stated = self.worker_meshes.get(scope)
+        if stated:
+            # The create said which mesh the session will be in; the roster
+            # cannot answer for a session it has not indexed yet, and reading
+            # that emptiness here sent a stated-mesh child to the wide pass,
+            # which found its own leader and reported it as one "not of the
+            # worker's own" (claunch-prcea). Same substitution as
+            # :meth:`merger_role`.
+            names = [stated]
+        elif scope in self.worker_meshes:
+            # The caller stated ``NO_MESH``: there is no roster to look for a
+            # leader in, and that is an answer (no target), not a blind walk.
+            return None, None, "this session joins no mesh", ""
+        else:
+            try:
+                names = sorted({m["mesh"] for m in self.mesh.meshes_for_session(scope)})
+            except Exception:
+                if blind is not None:
+                    blind.append(
+                        f"the worker's mesh membership could not be read ({scope!r})")
+                return None, None, "the worker's mesh membership could not be read", ""
         leaders: Dict[str, tuple] = {}
         for mname in names:
             try:
@@ -450,7 +619,7 @@ class Router:
                     "or of one of its ancestors"
                 )
                 continue
-            holder, why = self.merger(lead, repo, scope, blind)
+            holder, why = self.merger(lead, repo, scope, blind, deferred=deferred)
             if holder is None:
                 refused.append(f"leader {lead!r} {why}")
                 continue
@@ -467,7 +636,8 @@ class Router:
         # no sibling-or-ancestor question to answer, so the second pass does
         # not ask it (claunch-t9rj8). Named as a fallback in the reason the
         # callers already print, next to the first pass's refusals.
-        wide, wide_refused = self.wide(scope, names, repo, tried, blind)
+        wide, wide_refused = self.wide(scope, names, repo, tried, blind,
+                                       deferred=deferred)
         why = quiet_join(refused)
         if len(wide) == 1:
             lead, holder, mname = wide[0]
@@ -484,6 +654,7 @@ class Router:
 
     def wide(self, scope: str, own: Sequence[str], repo: Optional[str],
              tried: set, blind: Optional[List[str]] = None,
+             deferred: Optional[List[str]] = None,
              ) -> Tuple[List[Tuple[str, Holder, str]], List[str]]:
         """([(leader, holder, mesh)], [why]) for the second pass.
 
@@ -491,6 +662,10 @@ class Router:
         member of (``own``), when it is local, is a session of this daemon,
         and drives a landing queue in ``repo``. The relational rule of the
         first pass does not apply, for the reason :meth:`leader` gives.
+
+        ``deferred`` is passed through to :meth:`merger`, so a wide candidate
+        whose queue has not stood up is reported as a window rather than a
+        plain refusal -- the same distinction the first pass makes.
 
         A daemon or test whose mesh object cannot enumerate its meshes (no
         ``list``) has no roster beyond the worker's own, so this pass finds
@@ -531,7 +706,8 @@ class Router:
                     refused.append(
                         f"leader {lead!r} in mesh {mname!r} is not a session of this daemon")
                     continue
-                holder, why = self.merger(lead, repo, scope, blind, role_in=mname)
+                holder, why = self.merger(lead, repo, scope, blind, role_in=mname,
+                                          deferred=deferred)
                 if holder is None:
                     refused.append(f"leader {lead!r} in mesh {mname!r} {why}")
                     continue

@@ -13392,7 +13392,7 @@ async def h_sessions_check(request: web.Request) -> web.Response:
         precheck = await asyncio.to_thread(
             onboard.landing_precheck, manager, mesh_mgr,
             cwd=cwd, name=name, parent=parent,
-            relation=str(body.get("relation") or ""), body=body,
+            relation=str(body.get("relation") or ""), body=checked_body,
         )
     except Exception:  # noqa: BLE001 - a check must not become a failure
         log.warning("landing precheck failed for %s", name, exc_info=True)
