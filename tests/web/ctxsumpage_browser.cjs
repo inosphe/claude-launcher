@@ -1,19 +1,30 @@
-/* The context tree page in a real browser (claunch-5cijd.5).
+/* The context page in a real browser (claunch-5cijd.5, reworked in
+   claunch-5cijd.7).
 
    Serves the real static/ctxsum/ page against a fixture of /api/ctxsum/*, so
    what is measured is the page's own code:
+     0. the page is one column: the empty settings line (#llm-select) first,
+        then the focus and the stack, the latest-first list, the tree;
      1. the tree draws the API's nodes in the API's order: session cards
-        (goal, state, progress, open, unanswered count, last touch), bundle
-        cards, a `merged` path, a pruned branch as one line;
+        (goal, state, progress, open, unanswered count, last activity), bundle
+        cards, a `merged` path, a pruned branch as one line; the tree's own
+        bookkeeping (bundle kind, pending placement, a fold) is not text;
      2. a bundle the quiet filter left with one child draws as that child
-        with the bundle in front and the excluded count (ASSIGN 2);
-     3. the excluded counts are shown and 「조용한 가지 포함」 reads quiet=1;
+        with the bundle in front (ASSIGN 2);
+     3. the excluded count is shown and 「종료된 가지 포함」 reads quiet=1; a
+        bundle with fewer than two summarized children offers no summary;
      4. → on a pruned branch reads prune=0 and draws its children; ←/→ fold
         and unfold a bundle; ↑/↓ and j/k move the selection;
      5. a bundle summary is requested (POST tree/bundles) only when a bundle
-        without one is opened, once; a bundle that has one posts nothing;
+        without one is opened, once; a bundle that has one posts nothing; a
+        refusal is said in Korean, not as the API's code;
      6. the view buttons read view=spawn and view=issue and redraw;
-     7. the stack area lists the entries with their gist and what waits;
+     7. the first area: the focus card and the stack entries carry the whole
+        cumulative summary, the stopping point and what waits;
+     7b. the latest-first list: the API's `recent` in its order without the
+        focus and the stack, each with its summary open; a session with no
+        summary is its task and issue title; a deferred and a failed summary
+        say so; how recent a session is shows in the card's left edge;
      8. o opens the item panel: POST touch kind=panel, the segment list, the
         latest segment's summary and its event quotes, and the stack the
         touch answered with;
@@ -23,8 +34,11 @@
         kind=open, and Escape closes the window, then the panel;
     11. m moves a node: Enter on a target posts tree/move {node, parent}, the
         new-bundle field posts {node, new_group}; other views post nothing;
-    12. with the feature off and with no summaries the page says so and still
-        draws the tree; an empty tree says there is nothing to show. */
+    11c. 「전체 펼치기」 / e reads the tree unpruned and opens every branch,
+        「전체 접기」 / c folds every branch;
+    12. with summaries off the page says that the stack and the list still
+        work, offers no summary request and still draws the tree; an empty
+        tree says there is nothing to show. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -40,12 +54,18 @@ const session = (name, extra = {}) => ({
   id: `s:${name}`, kind: "session", session: name, label: name, status: "busy", issue: null,
   issue_title: "", spawn_parent: null, via: "spawn", anchor: false, summary: null, title: "",
   unanswered: 0, unanswered_items: [], touched_at: null, touch_kind: "", in_stack: false,
-  focus: false, attention: false, sessions: 1, ended: false, children: [], pruned: false, ...extra,
+  focus: false, attention: false, sessions: 1, ended: false, children: [], pruned: false,
+  task: "", summary_state: null, active_at: null, created_at: null, touches: 0,
+  recent_at: extra.touched_at || null, busy: (extra.status || "busy") === "busy",
+  live: extra.ended ? 0 : 1, ...extra,
 });
 const group = (id, kind, label, children, extra = {}) => ({
   id, kind: "group", group_kind: kind, label, anchor: null, issue: null, summary: null,
   touched_at: null, unanswered: 0, attention: false,
-  sessions: children.reduce((n, c) => n + c.sessions, 0), ended: false, children, pruned: false, ...extra,
+  sessions: children.reduce((n, c) => n + c.sessions, 0), ended: false, children, pruned: false,
+  live: children.reduce((n, c) => n + (c.live || 0), 0), busy: children.some((c) => c.busy),
+  summarized: children.filter((c) => c.summary).length,
+  recent_at: children.reduce((m, c) => Math.max(m, c.recent_at || 0), 0) || null, touches: 0, ...extra,
 });
 const sum = (goal, state, extra = {}) => ({ goal, state, progress: [], open: [], revision: 1, created_at: NOW - 100, ...extra });
 
@@ -57,7 +77,7 @@ const LEAD = () => group("g:session:lead", "session", "리드 세션의 목표",
     issue: "x-1", issue_title: "상위 이슈", summary: sum("리드 세션의 목표", "워커를 기다리는 중") }),
   session("w1", { in_stack: fx.stack.includes("w1"), focus: fx.focus === "w1", attention: true, unanswered: 2,
     unanswered_items: [{ kind: "qa", ref: "qa-1", quote: "설계를 확인해 주세요", ts: NOW - 500 }],
-    touched_at: NOW - 600, touch_kind: "answer", issue: "x-1.1",
+    touched_at: NOW - 600, touch_kind: "answer", issue: "x-1.1", touches: 12,
     summary: sum("원장 형식을 정한다", "형식 초안을 올림", { progress: ["조사", "초안 작성", "검토 요청", "수정"], open: ["형식 확정 대기"] }) }),
 ], { anchor: "lead", issue: "x-1", attention: true, unanswered: 2, touched_at: NOW - 30,
      summary: { title: "원장 작업 묶음", common: "원장 형식과 API를 함께 정한다", differences: ["lead: 조율", "w1: 형식"], id: 7, created_at: NOW - 50, stale: false } });
@@ -71,11 +91,18 @@ const QUIETP = (all) => group("g:session:qp", "session", "조용한 부모", all
   all ? { anchor: "qp", sessions: 3 } : { anchor: "qp", sessions: 3, quiet: { nodes: 2, sessions: 2 } });
 const OLD = (prune) => group("g:topic:2", "topic", "오래된 주제", prune ? [] : [
   session("old1", { via: "topic", summary: sum("옛 작업 1", "멈춤") }), session("old2", { via: "topic" }),
-], { sessions: 2, pruned: prune });
+], { sessions: 2, live: 2, pruned: prune });
 const USERG = () => group("g:user:1", "user", "사용자 묶음", [
   session("u1", { via: "user", summary: sum("u1 목표", "u1 상태") }), session("u2", { via: "user", summary: sum("u2 목표", "u2 상태") }),
 ]);
-const PEND = () => session("pend", { via: "pending", status: "idle" });
+const PEND = () => session("pend", { via: "pending", status: "idle", task: "대기 세션의 태스크", issue: "x-9", issue_title: "대기 이슈 제목" });
+/* In the latest-first list only: a session last touched three days ago, one
+   the budget deferred and one whose last summary attempt failed. */
+const AGED = () => session("aged", { status: "idle", touched_at: NOW - 3 * 86400 - 60, touch_kind: "visit", summary: sum("사흘 전 작업", "멈춤") });
+const LATE = () => session("late", { status: "idle", touched_at: NOW - 86400 * 4, task: "예산을 기다리는 세션",
+  summary_state: { state: "deferred", error: "budget_exceeded", at: NOW - 60 } });
+const BROKE = () => session("broke", { status: "idle", touched_at: NOW - 86400 * 5, task: "요약이 실패한 세션",
+  summary_state: { state: "failed", error: "LLM call timed out after 60s", at: NOW - 90, stage: "segment" } });
 
 function treeFor(q) {
   const view = q.get("view") || "unified";
@@ -84,7 +111,7 @@ function treeFor(q) {
   if (fx.empty) roots = [];
   else if (view === "spawn") roots = [group("g:session:lead", "session", "리드 세션의 목표", [
     session("lead", { anchor: true }), session("w1"), session("solo")], { anchor: "lead" }), session("pend")];
-  else if (view === "issue") roots = [group("g:issue:x-1", "issue", "x-1 상위 이슈", [session("lead"), session("w1")], { issue: "x-1" }),
+  else if (view === "issue") roots = [group("g:issue:x-1", "issue", "x-1 상위 이슈", [session("lead"), session("w1")], { issue: "x-1", summarized: 2 }),
     group("g:noissue", "noissue", "이슈 없음", [session("solo"), session("pend")])];
   else roots = [LEAD(), SOLO(), QUIETP(quiet), OLD(prune), USERG(), PEND(), ...(quiet ? [session("gone1", { status: "gone", ended: true })] : [])];
   /* tall: forty more roots, and the last touched one sorts first -- what a
@@ -93,21 +120,28 @@ function treeFor(q) {
     roots = [...roots, ...Array.from({ length: 40 }, (_, i) => session(`t${i}`))];
     roots.sort((x, y) => (y.id === `s:${fx.top}`) - (x.id === `s:${fx.top}`));
   }
+  const flatList = [];
+  const gather = (n) => { if (n.kind === "session") flatList.push({ ...n, children: [] }); (n.children || []).forEach(gather); };
+  if (view === "unified" && !fx.empty) [LEAD(), SOLO(), QUIETP(false), AGED(), LATE(), BROKE()].forEach(gather);
+  const recent = flatList.filter((n) => n.recent_at).sort((x, y) => y.recent_at - x.recent_at);
   if (fx.bare) {
     const strip = (n) => { n.summary = null; (n.children || []).forEach(strip); };
-    roots.forEach(strip);
+    roots.forEach(strip); recent.forEach(strip);
   }
   return {
     view, generated_at: Date.now() / 1000,
     settings: { enabled: fx.enabled, prune, flatten: true, quiet, prune_after: 43200, stack_max: 12 },
-    roots,
+    roots, recent,
     counts: { sessions: fx.empty ? 0 : 14, groups: 5, pending: 1, pruned: 1,
-              quiet_roots: quiet ? 0 : 4, quiet_sessions: quiet ? 0 : 9 },
+              quiet_roots: quiet ? 0 : 4, quiet_sessions: quiet ? 0 : 9,
+              live: fx.empty ? 0 : 12, unanswered: fx.empty ? 0 : 2,
+              last_activity: fx.empty ? null : NOW - 30, summarized: fx.bare || fx.empty ? 0 : 6 },
     focus: { session: fx.focus, at: NOW - 30 }, stack: fx.stack,
   };
 }
 const ENTRY = {
   w1: { gist: "원장 형식 확정", gist_source: "segment", goal: "원장 형식을 정한다", state: "형식 초안을 올림",
+        open: ["형식 확정 대기"], progress: [],
         waiting: [{ kind: "gate", key: "ask2-x", ref: "ask2-x", quote: "진행해도 됩니까", ts: NOW - 700, open: true },
                   { kind: "qa", key: "qa-0", ref: "qa-0", quote: "이미 답한 질문", ts: NOW - 900, open: false }] },
   lead: { gist: "워커 보고 확인", gist_source: "exchange", goal: "리드 세션의 목표", state: "", waiting: [] },
@@ -178,6 +212,7 @@ const server = http.createServer((req, res) => {
       }
       if (route === "stack/remove") { fx.stack = fx.stack.filter((x) => x !== body.session); return json(stackView()); }
       if (route === "tree/move") return json({ node: body.node, parent: body.new_group ? "g:user:9" : body.parent === "root" ? "" : body.parent });
+      if (route === "tree/bundles" && body.node === "g:issue:x-1") return json({ error: "not_enough_members" }, 409);
       if (route === "tree/bundles") return json({ view: body.view, node: body.node, written: true,
         summary: { title: "새로 쓴 요약", common: "요청으로 만든 공통 요약", differences: ["u1", "u2"], id: 9, created_at: NOW, stale: false } });
       return json({ error: "not in the fixture" }, 404);
@@ -216,7 +251,8 @@ const frameState = (page) => page.evaluate(() => {
   page.on("pageerror", (e) => errors.push(String(e)));
   const missing = [];
   page.on("response", (r) => { if (r.status() === 404) missing.push(r.url()); });
-  page.on("console", (m) => { if (m.type() === "error" && !/404/.test(m.text())) errors.push(m.text()); });
+  // the 409 is step 5's refused bundle summary, which the fixture answers on purpose
+  page.on("console", (m) => { if (m.type() === "error" && !/status of (404|409)/.test(m.text())) errors.push(m.text()); });
   const open = async () => {
     await page.goto(`http://127.0.0.1:${port}/static/ctxsum/index.html`, { waitUntil: "networkidle" });
     await page.waitForFunction(() => document.documentElement.dataset.booted === "1");
@@ -224,36 +260,53 @@ const frameState = (page) => page.evaluate(() => {
   try {
     await open();
 
+    // 0. one column, in the order the issue fixes
+    assert.deepEqual(await page.evaluate(() => [...document.body.children].slice(0, 2).map((e) => e.id)), ["llm-select", "top"]);
+    assert.equal(await page.$eval("#llm-select", (e) => e.children.length + e.textContent.trim().length), 0, "the settings line is left empty for its module");
+    assert.deepEqual(await page.$$eval("#page > section", (els) => els.map((e) => e.id)), ["now", "recent", "tree-wrap"]);
+    const tops = await page.evaluate(() => ["#focus-card", "#stack-list", "#recent-list", "#tree"].map((q) => document.querySelector(q).getBoundingClientRect().top));
+    assert.deepEqual([...tops].sort((x, y) => x - y), tops, `focus, stack, latest-first list, tree: ${tops}`);
+    assert.equal(await text(page, "#now h2"), "현재 focus 지금 보고 있는 세션");
+    assert.ok((await text(page, "#now")).includes("stack 돌아갈 자리 · 최근에 떠난 순"));
+    assert.equal(await text(page, "#recent h2"), "최근 닿은 세션 최근순 5");
+
     // 1. the tree: the API's nodes in the API's order
     assert.deepEqual(await ids(page), ["g:session:lead", "s:lead", "s:w1", "s:solo", "s:q1", "g:topic:2", "g:user:1", "s:u1", "s:u2", "s:pend"]);
     assert.equal(await page.$eval('.view-btn[data-view="unified"]', (e) => e.getAttribute("aria-checked")), "true");
     const w1 = await text(page, '.row[data-id="s:w1"]');
-    for (const part of ["w1", "원장 형식을 정한다", "형식 초안을 올림", "초안 작성", "검토 요청", "수정", "형식 확정 대기", "미응답 2", "stack", "10분 전 · 답"])
+    for (const part of ["w1", "원장 형식을 정한다", "형식 초안을 올림", "초안 작성", "검토 요청", "수정", "형식 확정 대기", "미응답 2", "stack", "10분 전"])
       assert.ok(w1.includes(part), `the w1 card shows ${part}: ${w1}`);
     assert.ok(!w1.includes("조사"), "the card keeps the latest three progress lines");
     assert.ok((await text(page, '.row[data-id="s:lead"]')).includes("현재"), "the focus session is marked");
     const lead = await text(page, '.row[data-id="g:session:lead"]');
-    assert.ok(lead.includes("세션 묶음") && lead.includes("세션 2") && lead.includes("원장 작업 묶음"), lead);
+    assert.ok(lead.includes("lead") && lead.includes("리드 세션의 목표") && lead.includes("세션 2") && lead.includes("원장 작업 묶음"), lead);
+    assert.ok(!lead.includes("세션 묶음"), "the kind of a bundle is a tooltip, not text (R7)");
+    assert.ok((await page.$eval('.row[data-id="g:session:lead"] .members', (e) => e.title)).includes("세션 묶음"));
     assert.ok(!lead.includes("원장 형식과 API를 함께 정한다"), "a bundle's common text stays folded");
     assert.ok((await flat(page, '.row[data-id="s:solo"]')).startsWith("주제A›solo"), "a merged bundle draws as a path");
     const pruned = await text(page, '.row[data-id="g:topic:2"]');
-    assert.ok(pruned.includes("오래된 주제") && pruned.includes("접힘") && pruned.includes("세션 2"), pruned);
+    assert.ok(pruned.includes("오래된 주제") && pruned.includes("세션 2") && !pruned.includes("접힘"), pruned);
+    assert.ok((await page.$eval('.row[data-id="g:topic:2"] .twisty', (e) => e.title)).includes("접어 둔 가지"));
     const pend = await text(page, '.row[data-id="s:pend"]');
-    assert.ok(pend.includes("배치 대기") && pend.includes("요약 없음") && pend.includes("닿음 없음"), pend);
-    assert.equal(await text(page, "#counts"), "세션 14 · 묶음 5 · 배치 대기 1 · 접힘 1");
+    for (const gone of ["배치 대기", "요약 없음", "닿음 없음"]) assert.ok(!pend.includes(gone), `no ${gone} on a row (R7): ${pend}`);
+    assert.ok(pend.includes("대기 세션의 태스크") && pend.includes("대기 이슈 제목") && pend.includes("요약 대기 중"), `no summary: the task and the issue title (R6): ${pend}`);
+    assert.equal(await text(page, "#counts"), "살아 있는 세션 12 · 미응답 2 · 마지막 활동 방금");
     assert.equal(await page.$eval("#notice", (e) => e.hidden), true);
 
     // 2. the bundle the quiet filter left with one child is one line
     const q1 = await flat(page, '.row[data-id="s:q1"]');
-    assert.ok(q1.startsWith("조용한부모조용한세션2개제외›q1"), q1);
+    assert.ok(q1.startsWith("조용한부모›q1"), q1);
+    assert.ok((await page.$eval('.row[data-id="s:q1"] .merged', (e) => e.title)).includes("종료된 세션 2개 제외"));
     assert.equal(await page.$('.row[data-id="g:session:qp"]'), null);
 
     // 3. the excluded counts, and quiet=1
-    assert.equal(await text(page, "#quiet-count"), "(가지 4개 · 세션 9개 제외됨)");
+    assert.equal(await text(page, "#quiet-count"), "(세션 9개 제외됨)");
     await page.check("#quiet"); await settle(page);
     assert.ok(gets(/quiet=1/).length >= 1, "the toggle reads quiet=1");
     assert.deepEqual((await ids(page)).filter((i) => /qp|q\d|gone/.test(i)), ["g:session:qp", "s:q1", "s:q2", "s:q3", "s:gone1"]);
     assert.equal(await text(page, "#quiet-count"), "");
+    assert.equal(await page.$('[data-bundle="g:session:qp"]'), null, "one summarized child: no summary is offered (R8)");
+    assert.ok(await page.$('[data-bundle="g:user:1"]'), "two summarized children: it is offered");
     await page.uncheck("#quiet"); await settle(page);
     assert.equal(await page.$('.row[data-id="g:session:qp"]'), null);
 
@@ -298,16 +351,43 @@ const frameState = (page) => page.evaluate(() => {
     assert.ok((await text(page, "#notice")).includes("통합 보기에서만"));
     await page.click('.view-btn[data-view="issue"]'); await settle(page);
     assert.deepEqual(await ids(page), ["g:issue:x-1", "s:lead", "s:w1", "g:noissue", "s:solo", "s:pend"]);
+    await page.click('[data-bundle="g:issue:x-1"]'); await settle(page);
+    const refused = await text(page, '.row[data-id="g:issue:x-1"]');
+    assert.ok(refused.includes("요약이 있는 자식이 2개 미만이어서") && !refused.includes("not_enough_members"), `a refusal is a sentence (R8): ${refused}`);
     await page.click('.view-btn[data-view="unified"]'); await settle(page);
     assert.equal((await ids(page)).length, 10);
     assert.equal(posts("tree/move").length, 0);
 
     // 7. the stack area
     const entry = await text(page, '.entry[data-entry="w1"]');
-    for (const part of ["w1", "10분 전에 멈춤", "→ lead", "원장 형식 확정", "게이트", "ask2-x", "진행해도 됩니까", "미응답", "이미 답한 질문", "해결됨"])
+    for (const part of ["w1", "10분 전에 떠남", "→ lead", "멈춘 지점", "원장 형식 확정", "원장 형식을 정한다", "형식 초안을 올림", "형식 확정 대기",
+      "대기 중인 질문", "게이트", "ask2-x", "진행해도 됩니까", "미응답", "이미 답한 질문", "해결됨"])
       assert.ok(entry.includes(part), `the stack entry shows ${part}: ${entry}`);
-    assert.ok((await text(page, "#stack-focus")).startsWith("현재: lead"));
+    const focusCard = await text(page, "#focus-card");
+    for (const part of ["lead", "x-1 상위 이슈", "리드 세션의 목표", "워커를 기다리는 중"]) assert.ok(focusCard.includes(part), `the focus card shows ${part}: ${focusCard}`);
     assert.equal(await text(page, "#stack-count"), "1");
+
+    // 7b. the latest-first list
+    assert.deepEqual(await page.$$eval("#recent-list .entry", (els) => els.map((e) => e.dataset.recent)), ["solo", "q1", "aged", "late", "broke"],
+      "the API's order, without the focus and the stack");
+    const solo = await text(page, '.entry[data-recent="solo"]');
+    assert.ok(solo.includes("혼자 도는 조사") && solo.includes("측정 중") && solo.includes("1시간 전"), `the summary is open without a click (R4): ${solo}`);
+    const late = await text(page, '.entry[data-recent="late"]');
+    assert.ok(late.includes("예산을 기다리는 세션") && late.includes("요약 보류 · 예산 초과"), late);
+    const broke = await text(page, '.entry[data-recent="broke"]');
+    assert.ok(broke.includes("요약이 실패한 세션") && broke.includes("요약 실패 · 제한 시간을 넘었습니다"), broke);
+    assert.ok((await page.$eval('.entry[data-recent="broke"] .sumstate', (e) => e.title)).includes("LLM call timed out after 60s"));
+    // R5: a session touched just now and one touched three days ago differ by more than their text
+    const edge = (q) => page.$eval(q, (e) => { const c = getComputedStyle(e.matches(".row") ? e.querySelector(".card") : e); const n = getComputedStyle(e.querySelector(".name")); return [c.borderLeftWidth, c.borderLeftColor, n.fontWeight]; });
+    const fresh = await edge('#focus-card .entry'), aged = await edge('.entry[data-recent="aged"]');
+    assert.equal(await page.$eval('.entry[data-recent="aged"]', (e) => e.dataset.heat), "3");
+    assert.ok(fresh[0] !== aged[0] && fresh[1] !== aged[1] && fresh[2] !== aged[2], `edge width, edge colour and name weight all differ: ${fresh} / ${aged}`);
+    assert.equal(await page.$eval('.row[data-id="s:lead"]', (e) => e.dataset.heat), "0");
+    assert.equal(await page.$eval('.row[data-id="s:pend"]', (e) => e.dataset.heat), "3");
+    assert.deepEqual((await edge('.row[data-id="s:lead"]')).slice(0, 1), [fresh[0]]);
+    assert.equal(await page.$$eval('.row[data-id="s:w1"] .freq i.on', (els) => els.length), 3, "twelve touches in three days: three bars");
+    await page.click('.entry[data-recent="solo"] [data-select]');
+    assert.equal(await sel(page), "s:solo", "a card's name selects the session in the tree");
 
     // 8. o: the item panel
     await pick(page, "s:w1");
@@ -323,7 +403,7 @@ const frameState = (page) => page.evaluate(() => {
     await page.click('[data-seg-toggle="11"]'); await settle(page);
     assert.ok((await text(page, '.seg[data-seg="11"]')).includes("형식은 표로 정리해 주세요"), "a segment opens to its event quotes");
     await page.waitForSelector('.entry[data-entry="lead"]');
-    assert.ok((await text(page, "#stack-focus")).startsWith("현재: w1"), "the stack is the one the touch answered with");
+    assert.equal(await page.$eval("#focus-card .entry", (e) => e.dataset.focus), "w1", "the focus is the one the touch answered with");
     assert.equal(await sel(page), "s:w1", "the reload keeps the selection");
 
     // 9. an event id opens the session window on its pane
@@ -390,39 +470,58 @@ const frameState = (page) => page.evaluate(() => {
     fx.tall = true; fx.top = "";
     await open();
     const rowTop = (id) => page.evaluate((i) => {
-      const el = document.querySelector(`.row[data-id="${i}"]`), tree = document.querySelector("#tree");
-      const a = el.getBoundingClientRect(), b = tree.getBoundingClientRect();
-      return { top: a.top - b.top, bottom: a.bottom - b.top, height: b.height, scroll: tree.scrollTop };
+      const el = document.querySelector(`.row[data-id="${i}"]`), box = document.querySelector("#page");
+      const a = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+      return { top: a.top - b.top, bottom: a.bottom - b.top, height: b.height, scroll: box.scrollTop };
     }, id);
     await page.click('.row[data-id="s:t39"] .name');
     let at = await rowTop("s:t39");
     assert.ok(at.scroll > 0 && at.top >= 0 && at.bottom <= at.height + 1, `the last row is selected in view: ${JSON.stringify(at)}`);
+    const far = at.scroll;
     await page.keyboard.press("o");
     await page.waitForFunction(() => document.querySelector(".row").dataset.id === "s:t39");
     await settle(page);
     at = await rowTop("s:t39");
-    assert.ok(at.top >= 0 && at.bottom <= at.height + 1, `after o the selected row is still in view: ${JSON.stringify(at)}`);
-    assert.ok(at.scroll < 40, `it moved to the top and the tree followed it: ${at.scroll}`);
+    assert.ok(at.top >= -1 && at.bottom <= at.height + 1, `after o the selected row is still in view: ${JSON.stringify(at)}`);
+    assert.ok(at.scroll < far, `it moved to the top of the tree and the page followed it: ${at.scroll} < ${far}`);
     // scrolled away from the selection: the redraw leaves the scroll alone
-    await page.evaluate(() => { const t = document.querySelector("#tree"); t.scrollTop = t.scrollHeight; });
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => { const t = document.querySelector("#page"); t.scrollTop = t.scrollHeight; });
     const away = (await rowTop("s:t39")).scroll;
     assert.ok(away > 0);
     await page.click("#reload"); await settle(page);
     assert.equal((await rowTop("s:t39")).scroll, away, "a redraw does not pull the view back to an off-screen selection");
-    await page.keyboard.press("Escape");
     fx.tall = false; fx.top = "";
 
+    // 11c. every branch open, every branch folded
+    await open();
+    const before0 = gets(/prune=0/).length;
+    assert.equal(await page.$('.row[data-id="s:old1"]'), null);
+    await page.click("#expand-all"); await settle(page);
+    assert.ok(gets(/prune=0/).length > before0, "expanding everything reads the tree unpruned");
+    assert.ok(await page.$('.row[data-id="s:old1"]'), "the pruned branch is open");
+    await page.click("#collapse-all"); await settle(page);
+    assert.deepEqual(await ids(page), ["g:session:lead", "s:solo", "s:q1", "g:topic:2", "g:user:1", "s:pend"], "only the roots are left");
+    await page.focus("#tree"); await page.keyboard.press("e"); await settle(page);
+    assert.ok(await page.$('.row[data-id="s:old1"]') && await page.$('.row[data-id="s:w1"]'), "e opens every branch");
+    await page.keyboard.press("c"); await settle(page);
+    assert.equal((await ids(page)).length, 6, "c folds every branch");
+    
     // 12. off, no summaries, nothing to show
     fx.enabled = false; fx.bare = true;
     await open();
     const notice = await text(page, "#notice");
-    assert.ok(notice.includes("맥락 요약이 꺼져 있습니다") && notice.includes("요약이 아직 없습니다"), notice);
+    assert.ok(notice.includes("요약 생성이 꺼져 있습니다") && notice.includes("stack과 최근순 목록은 동작") && notice.includes("맨 위의 설정 영역"), notice);
     assert.equal((await ids(page)).length, 10, "the tree still draws");
-    assert.ok((await text(page, '.row[data-id="s:w1"]')).includes("요약 없음"));
+    assert.ok(!(await text(page, "#page")).includes("배치 대기"), "off: no pending placement is shown (R7)");
+    assert.ok(!(await text(page, "#page")).includes("요약 대기 중"), "off: nothing waits for a summary");
+    assert.equal(await page.$('[data-bundle="g:user:1"]'), null, "off: no summary request is offered");
+    assert.ok(await page.$('.entry[data-entry]') && await page.$("#focus-card .entry"), "off: the focus and the stack are drawn");
+    assert.ok((await text(page, '.row[data-id="s:pend"]')).includes("대기 세션의 태스크"));
     fx.empty = true;
     await page.click("#reload"); await settle(page);
     assert.ok((await text(page, "#tree")).includes("표시할 세션이 없습니다"));
-    assert.ok((await text(page, "#tree")).includes("조용한 가지 4개"));
+    assert.ok((await text(page, "#tree")).includes("종료된 가지 4개"));
 
     assert.deepEqual(missing.filter((u) => !/favicon/.test(u)), [], "no fixture path is missing");
     assert.deepEqual(errors, []);
