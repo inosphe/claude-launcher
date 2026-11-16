@@ -33231,6 +33231,16 @@ function parseHash(h) {
    it before its own call to route(), which sets it. */
 let routedWhileBooting = false;
 
+/* The pages boot() routes before its reads instead of after them: each is an
+   iframe with its own reads (openContextPage, openTimelinePage), so nothing
+   on it waits for the rail's caches. Every other page renders against those
+   caches and is routed at the tail. An address with a `?detail=` names a
+   session's rail, which does need them. */
+const BOOT_EARLY_PAGES = new Set(["context", "timeline"]);
+function bootEarlyRoute(hash) {
+  return BOOT_EARLY_PAGES.has(parseHash(hash).page) && !hashDetail(hash);
+}
+
 function route() {
   routedWhileBooting = true;
   const r = parseHash(location.hash);
@@ -76099,6 +76109,14 @@ async function boot() {
   renderRelayBadge(info.relay);
   renderPtyHostBadge(info.pty_host);
   renderGilBadge(info.gil);
+  // A page that draws from its own reads alone does not wait for the
+  // dashboard's: routed now, it is up while the reads below are still out.
+  // The tail then stands down for it (`routedWhileBooting`). Measured on a
+  // registry of 4,459 records: #/context entered directly had no frame for
+  // 26 s, then 45 s and more, the time those reads took (claunch-5cijd.7.1).
+  // Guarded: reduced harnesses slice boot() without it (it sits by route()).
+  if (!booted && !routedWhileBooting && typeof bootEarlyRoute === "function"
+      && bootEarlyRoute(location.hash)) route();
   // The rail's reads first, ahead of the rest of the dashboard's.
   // `refreshSessions` builds every row itself, so the reader's content is on
   // the page the moment its answer lands -- and that answer used to wait for

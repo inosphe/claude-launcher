@@ -25,9 +25,19 @@
         open, and the tail then drew the page a second time
         (claunch-u2xut.1).
 
+     5. a reader who arrives at #/context or #/timeline with no hashchange
+        gets the page while boot() is still reading the dashboard: those
+        pages are iframes with their own reads, and on a registry of 4,459
+        records the tail they used to wait for came 26 s and more after
+        /api/daemon answered (claunch-5cijd.7.1). The tail then routes
+        nothing a second time, and a page that renders against the rail's
+        caches (#/sysperf here) still waits for the tail.
+
    The fixture holds /api/daemon, which is the answer boot() waits on, so the
    page is inside its boot window until the test releases it. It can also hold
-   the new-form draft's lender read, which is what keeps case 3's gap open. */
+   the new-form draft's lender read, which is what keeps case 3's gap open,
+   and the rail's /api/sessions read, which keeps case 5 inside the reads
+   that follow /api/daemon. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -45,6 +55,20 @@ function holdDaemon() {
 function releaseDaemon() {
   daemonHeld = false;
   while (daemonWaiters.length) daemonWaiters.pop()();
+}
+
+/* boot() reads the rail's sessions right after /api/daemon answers, before
+   the rest of the dashboard. Holding that read keeps the page past the daemon
+   answer and short of its tail (case 5). */
+let sessionsHeld = false;
+const sessionsWaiters = [];
+function holdSessions() {
+  sessionsHeld = true;
+  sessionsWaiters.length = 0;
+}
+function releaseSessions() {
+  sessionsHeld = false;
+  while (sessionsWaiters.length) sessionsWaiters.pop()();
 }
 
 /* boot()'s tail sets `booted` and THEN awaits restoreNewFormDraft(), whose
@@ -131,6 +155,7 @@ const server = http.createServer((req, res) => {
       res.end("{}");
     };
     if (url.pathname === "/api/daemon" && daemonHeld) { daemonWaiters.push(answer); return; }
+    if (url.pathname === "/api/sessions" && sessionsHeld) { sessionsWaiters.push(answer); return; }
     // boot() reads a lender list twice: once while filling the form, and once
     // from the draft restore at the top of its tail. The second is the gap.
     if (url.pathname === "/api/borrow-options" && borrowsHeld && ++borrowReads >= 2) {
@@ -138,6 +163,12 @@ const server = http.createServer((req, res) => {
       return;
     }
     return answer();
+  }
+  // The framed pages (#/context, #/timeline) are not what case 5 measures:
+  // a blank document stands in for each, so their own reads stay out of it.
+  if (url.pathname === "/static/ctxsum/index.html" || url.pathname === "/timeline/") {
+    res.setHeader("Content-Type", "text/html");
+    return res.end("<!doctype html><title>framed</title>");
   }
   const file = path.join(root, url.pathname === "/" ? "index.html"
     : url.pathname.replace(/^\/static\//, ""));
@@ -157,6 +188,7 @@ const server = http.createServer((req, res) => {
     const load = async (hash, opts = {}) => {
       if (opts.daemon === false) releaseDaemon(); else holdDaemon();
       if (opts.holdBorrows) holdBorrows(); else releaseBorrows();
+      if (opts.holdSessions) holdSessions(); else releaseSessions();
       reads = [];
       if (page) await page.context().close();
       page = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage();
@@ -273,6 +305,38 @@ const server = http.createServer((req, res) => {
     assert.equal(await page.evaluate(() => document.getElementById("sysperf-view")
                  .classList.contains("hidden")), false,
                  "the page the direct pass opened is still the one on screen");
+
+    // 5. Entered directly at a framed page: the frame is up while boot() is
+    //    still reading the rail, and the tail adds nothing to it.
+    for (const [hash, view, frame] of [["#/context", "context-view", "iframe.context-frame"],
+                                       ["#/timeline", "timeline-view", "iframe.timeline-frame"]]) {
+      await load(hash, { holdSessions: true });
+      releaseDaemon();
+      await until(() => sessionsWaiters.length >= 1, `the rail's sessions read (${hash})`);
+      await page.waitForSelector(`#${view} ${frame}`, { state: "attached", timeout: 5000 });
+      assert.equal(await page.evaluate(() => booted), false,
+                   `${hash}: the frame stands while boot() is still reading`);
+      assert.equal(await page.evaluate((v) => document.getElementById(v)
+                   .classList.contains("hidden"), view), false, `${hash}: its view is on screen`);
+      releaseSessions();
+      await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+      await page.waitForTimeout(500);
+      assert.equal(await page.evaluate((f) => document.querySelectorAll(f).length, frame), 1,
+                   `${hash}: the tail did not frame the page again`);
+      assert.equal(await page.evaluate((v) => document.getElementById(v)
+                   .classList.contains("hidden"), view), false,
+                   `${hash}: the page is still the one on screen after the tail`);
+    }
+    // A page drawn from the rail's caches is not routed early: with the same
+    // read held, #/sysperf is not opened until the tail.
+    await load("#/sysperf", { holdSessions: true });
+    releaseDaemon();
+    await until(() => sessionsWaiters.length >= 1, "the rail's sessions read (#/sysperf)");
+    await page.waitForTimeout(300);
+    assert.equal(historyReads(), 0, "#/sysperf waits for the tail");
+    releaseSessions();
+    await page.waitForSelector("#sysperf-view svg.sysperf-chart", { timeout: 15000 });
+    assert.equal(historyReads(), 1, `the tail opened #/sysperf once (${JSON.stringify(reads)})`);
 
     assert.deepEqual(errors, [], "no page errors");
     console.log("bootroute_browser: ok");
