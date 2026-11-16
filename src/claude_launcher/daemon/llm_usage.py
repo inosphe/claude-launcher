@@ -43,7 +43,7 @@ from . import paths
 log = logging.getLogger(__name__)
 
 #: The features that write here, in the order the page lists them.
-FEATURES = ("briefing", "observer", "embedding", "rerank", "jev")
+FEATURES = ("briefing", "observer", "embedding", "rerank", "jev", "ctxsum")
 
 #: The windows the page offers, the same as :data:`statsboard.WINDOWS`.
 WINDOWS: Dict[str, int] = {"today": 1, "week": 7, "month": 30}

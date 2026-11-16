@@ -1,0 +1,972 @@
+"""Context summaries (claunch-5cijd.1): the ledger, exchanges built from chat
+messages, the Jev decision and its fallback to the caps, the two summary
+calls, the clock's turn-end edge and the HTTP routes.
+
+No test reaches a real endpoint: ``jev.system_one`` and ``briefing.call_llm``
+are replaced, except the one test that stands up a local server to read what
+``call_llm`` meters. The ledger and the settings live under the ``home``
+fixture's launcher home (``tests/conftest.py``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import time
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from claude_launcher import cli_sessions, store
+from claude_launcher.daemon import briefing, ctxsum, ctxsum_store, jev, llm_usage
+from claude_launcher.daemon import mesh as _mesh
+from claude_launcher.daemon import session as _session
+from claude_launcher.daemon import transcript_view as tv
+from claude_launcher.daemon.api import build_app
+from claude_launcher.daemon.mesh import MeshManager
+
+BEARER = {"Authorization": "Bearer sekrit"}
+SEGMENT_JSON = json.dumps({"title": "버그 수정", "summary": "사용자가 버그 수정을 요청했고 고쳤다.",
+                           "decisions": ["방안 A"], "open": []}, ensure_ascii=False)
+SESSION_JSON = json.dumps({"goal": "버그를 고친다", "state": "수정 완료",
+                           "progress": ["버그 수정"], "open": ["배포 확인"]}, ensure_ascii=False)
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+# --------------------------------------------------------------------------- #
+# fakes
+# --------------------------------------------------------------------------- #
+class FakeDef:
+    def __init__(self, name="s1", harness="claude", task=None, parent=None):
+        self.name = name
+        self.harness = harness
+        self.task = task
+        self.parent = parent
+
+
+@pytest.fixture
+def transcript(tmp_path, monkeypatch):
+    """A claude transcript the summarizer reads; ``add`` appends turns."""
+    box = {"src": tmp_path / "conv.jsonl"}
+    sessions = tmp_path / "sessions"
+    monkeypatch.setattr(tv, "locate_transcript", lambda sdef, **kw: box["src"])
+    monkeypatch.setattr(tv.paths, "session_dir", lambda name: sessions / name)
+
+    class T:
+        def add(self, *records):
+            with box["src"].open("a", encoding="utf-8") as fh:
+                fh.write("".join(records))
+
+        def turn(self, ask, answer):
+            self.add(_user(ask), _agent(answer))
+
+        def switch(self, name):
+            box["src"] = tmp_path / name
+
+        @property
+        def path(self):
+            return box["src"]
+    return T()
+
+
+def _rec(kind, content, **extra):
+    doc = {"type": kind, "timestamp": "2026-11-16T00:00:00Z",
+           "message": {"role": kind, "content": content}}
+    doc.update(extra)
+    return json.dumps(doc, ensure_ascii=False) + "\n"
+
+
+def _user(text):
+    return _rec("user", text)
+
+
+def _agent(text, *tools):
+    blocks = [{"type": "tool_use", "id": f"t{i}", "name": name, "input": {}}
+              for i, name in enumerate(tools)]
+    return _rec("assistant", blocks + [{"type": "text", "text": text}])
+
+
+def _delivery():
+    return _session.delivery_stamp() + "\n" + _mesh.format_delivery("claunch", "s1", [
+        {"id": "msg-1", "from": "s29", "type": "ack", "body": "착수 확인"}])
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    led = ctxsum_store.Ledger(tmp_path / "ledger" / "ctxsum.sqlite")
+    yield led
+    led.close()
+
+
+@pytest.fixture
+def jev_fake(monkeypatch):
+    """``jev.system_one`` replaced; ``answers`` is consumed one per call (the
+    last one repeats). A key is present unless the test removes it."""
+    monkeypatch.setenv("TYPESAFE_API_KEY", "sk-test")
+    box = {"answers": [("continue", 0.9)], "calls": [], "raise": None}
+
+    async def system_one(cfg, state, questions, *, key=None, model=None, **kw):
+        box["calls"].append({"state": state, "questions": questions, "key": key,
+                             "model": model, **kw})
+        if box["raise"]:
+            raise jev.JevError(box["raise"])
+        choice, confidence = (box["answers"].pop(0) if len(box["answers"]) > 1
+                              else box["answers"][0])
+        return {"model": "jev-test", "usage": {"input_tokens": 7},
+                "answers": {"segment": {"choice": choice, "confidence": confidence,
+                                        "probabilities": {choice: confidence}}}}
+    monkeypatch.setattr(jev, "system_one", system_one)
+    return box
+
+
+@pytest.fixture
+def llm_fake(monkeypatch):
+    """The ``llm:`` backend replaced: configured, answering canned JSON."""
+    box = {"calls": [], "segment": SEGMENT_JSON, "session": SESSION_JSON,
+           "configured": True, "raise": None}
+
+    def llm_config():
+        if not box["configured"]:
+            return {"endpoint": "", "model": "", "api_key": ""}
+        return {"endpoint": "http://llm.invalid/v1", "model": "sum-model",
+                "api_key": "k", "provider": "local", "max_tokens": 512}
+
+    async def call_llm(cfg, prompt, **kw):
+        box["calls"].append({"prompt": prompt, **kw})
+        if box["raise"]:
+            raise briefing.BriefingError(box["raise"])
+        return briefing.LlmAnswer(box[kw["purpose"]], "stop", 42)
+    monkeypatch.setattr(briefing, "llm_config", llm_config)
+    monkeypatch.setattr(briefing, "call_llm", call_llm)
+    return box
+
+
+def _cfg(**overrides):
+    return {**store.DAEMON_DEFAULTS, **overrides}
+
+
+def _pass(summarizer, sdef=None, *, turn_ended=True, close=False, **overrides):
+    sdef = sdef or FakeDef()
+    return run(summarizer.process(sdef.name, sdef, turn_ended=turn_ended,
+                                  cfg=_cfg(**overrides), close=close))
+
+
+# --------------------------------------------------------------------------- #
+# settings and registrations
+# --------------------------------------------------------------------------- #
+def test_the_feature_is_off_by_default_and_registered_everywhere():
+    assert store.DAEMON_DEFAULTS["ctxsum"] is False
+    pol = ctxsum.policy(store.DAEMON_DEFAULTS)
+    assert pol == {
+        "enabled": False, "segment_max_chars": 20000, "segment_max_exchanges": 12,
+        "segment_max_age": 7200.0, "segment_idle": 300.0, "segment_idle_min_chars": 3000,
+        "exchange_max_chars": 4000, "jev_min_confidence": 0.6, "jev_max_chars": 8000,
+        "jev_boundary": "before", "summary_length": "default",
+    }
+    assert "ctxsum" in jev.FEATURES and "ctxsum" in llm_usage.FEATURES
+    assert store.DAEMON_DEFAULTS["jev_model_ctxsum"] == ""
+    # Every key the summarizer reads is a declared default and is read live.
+    keys = [k for k in store.DAEMON_DEFAULTS if k.startswith("ctxsum")] + ["jev_model_ctxsum"]
+    assert len(keys) == 12
+    assert set(keys) <= set(cli_sessions._LIVE_KEYS)
+
+
+def test_policy_falls_back_on_values_it_cannot_read():
+    pol = ctxsum.policy({"ctxsum_segment_max_chars": "many", "ctxsum_jev_boundary": "sideways",
+                         "ctxsum_summary_length": "epic"})
+    assert pol["segment_max_chars"] == 20000
+    assert pol["jev_boundary"] == "before" and pol["summary_length"] == "default"
+
+
+# --------------------------------------------------------------------------- #
+# the ledger
+# --------------------------------------------------------------------------- #
+def test_the_ledger_is_versioned_and_refuses_a_newer_file(tmp_path):
+    path = tmp_path / "ctxsum.sqlite"
+    led = ctxsum_store.Ledger(path)
+    assert led.cursor("nobody") is None
+    led.close()
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == ctxsum_store.SCHEMA_VERSION
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {"cursors", "exchanges", "segments", "segment_summaries",
+                "session_summaries", "judgments"} <= tables
+        db.execute(f"PRAGMA user_version = {ctxsum_store.SCHEMA_VERSION + 1}")
+    with pytest.raises(ctxsum_store.LedgerError):
+        ctxsum_store.Ledger(path)
+
+
+def test_the_default_ledger_lives_under_the_isolated_daemon_dir(home):
+    from claude_launcher.daemon import paths
+    assert ctxsum_store.ledger_path() == paths.daemon_dir() / "ctxsum.sqlite"
+    assert str(home) in str(ctxsum_store.ledger_path())
+
+
+def _exchange(seq, digest="d" * 10):
+    return {"seq_start": seq, "seq_end": seq + 1, "ts_start": "a", "ts_end": "b",
+            "opener": "user", "family": "", "senders": [], "tools": {"Bash": 2},
+            "user_chars": 3, "agent_chars": 4, "digest": digest}
+
+
+def test_an_exchange_is_filed_once_and_a_noise_only_segment_closes_empty(ledger):
+    seg = ledger.new_segment("s1", "src", 0, "a", 100.0)
+    first = ledger.add_exchange(seg, "s1", "src", _exchange(0), noise=False, now=101.0)
+    assert first is not None
+    assert ledger.add_exchange(seg, "s1", "src", _exchange(0), noise=False, now=102.0) is None
+    row = ledger.open_segment("s1")
+    assert (row["exchange_count"], row["chars"], row["seq_end"]) == (1, 10, 1)
+    assert row["touched_at"] == 101.0
+    assert ledger.exchanges(seg)[0]["tools"] == {"Bash": 2}
+    assert ledger.close_segment(seg, "manual", 103.0) == "closed"
+    assert ledger.open_segment("s1") is None
+    assert [s["id"] for s in ledger.unsummarized("s1")] == [seg]
+
+    noisy = ledger.new_segment("s1", "src", 2, "a", 104.0)
+    assert ledger.segment(noisy)["ordinal"] == 2
+    ledger.add_exchange(noisy, "s1", "src", _exchange(2), noise=True, now=105.0)
+    assert ledger.open_segment("s1")["chars"] == 0
+    assert ledger.close_segment(noisy, "jev", 106.0) == "empty"
+    assert [s["id"] for s in ledger.unsummarized("s1")] == [seg]
+
+
+def test_a_failed_summary_row_leaves_the_segment_unsummarized(ledger):
+    seg = ledger.new_segment("s1", "src", 0, "a", 1.0)
+    ledger.add_exchange(seg, "s1", "src", _exchange(0), noise=False, now=1.0)
+    ledger.close_segment(seg, "manual", 2.0)
+    ledger.add_segment_summary(seg, "s1", fmt=1, ok=False, now=3.0, body="???", error="unparsable")
+    assert ledger.segment_summary(seg) is None
+    assert [s["id"] for s in ledger.unsummarized("s1")] == [seg]
+    ledger.add_segment_summary(seg, "s1", fmt=1, ok=True, now=4.0, title="t", body="b",
+                               fields={"summary": "b"})
+    assert ledger.segment_summary(seg)["fields"] == {"summary": "b"}
+    assert ledger.unsummarized("s1") == []
+    assert [s["id"] for s in ledger.unfolded("s1")] == [seg]
+    assert ledger.add_session_summary("s1", seg, fmt=1, ok=False, now=5.0, error="x") == 1
+    assert ledger.session_summary("s1") is None
+    assert ledger.add_session_summary("s1", seg, fmt=1, ok=True, now=6.0, body="B",
+                                      fields={"goal": "g"}) == 2
+    assert ledger.session_summary("s1")["revision"] == 2
+    assert ledger.unfolded("s1") == []
+
+
+# --------------------------------------------------------------------------- #
+# exchanges
+# --------------------------------------------------------------------------- #
+def _msg(seq, role, *blocks, **extra):
+    return {"id": f"m{seq}", "role": role, "ts": f"t{seq}", "seq": seq, "last_seq": seq,
+            "sidechain": False, "blocks": list(blocks), **extra}
+
+
+def _text(t):
+    return {"type": "text", "text": t}
+
+
+def test_exchanges_pair_each_opening_with_the_agent_turn_after_it():
+    mesh_origin = {"source": "claunch", "family": "mesh", "label": "mesh",
+                   "senders": ["s29"], "preview": "착수 확인"}
+    messages = [
+        _msg(0, "assistant", _text("left over from before the read")),
+        _msg(1, "user", _text("fix the bug")),
+        _msg(2, "assistant", _text("looking"), {"type": "tool", "name": "Bash"},
+             {"type": "tool", "name": "Bash"}, {"type": "thinking", "text": "hm"}),
+        _msg(3, "assistant", _text("sub-agent chatter"), sidechain=True),
+        _msg(4, "assistant", _text("fixed"), last_seq=6),
+        _msg(7, "system", _text("body"), origin=mesh_origin),
+        _msg(8, "user", _text("and also this"), {"type": "pasted", "text": "x\ny", "lines": 2}),
+        _msg(9, "assistant", _text("ok")),
+        _msg(10, "system", _text("whole conversation again"),
+             origin={"source": "harness", "label": "compaction summary", "preview": "p"}),
+    ]
+    whole = ctxsum.build_exchanges(messages)
+    assert [e["opener"] for e in whole] == ["none", "user", "user", "harness"]
+    first, second, third = ctxsum.build_exchanges(messages, skip_leading=True)
+    assert (first["seq_start"], first["seq_end"]) == (1, 6)
+    assert first["agent_texts"] == ["looking", "fixed"] and first["tools"] == {"Bash": 2}
+    # A delivery and a typed message in a row are one opening; the person wins.
+    assert (second["opener"], second["family"], second["senders"]) == ("user", "mesh", ["s29"])
+    assert len(second["opening"]) == 2 and "[pasted, 2 lines]" in second["opening"][1]
+    assert third["opening"] == [] and third["has_agent"] is False
+
+
+def test_a_digest_keeps_the_last_answer_and_stays_near_its_cap():
+    raw = ctxsum.build_exchanges([
+        _msg(0, "user", _text("Q" * 5000)),
+        _msg(1, "assistant", _text("first step"), {"type": "tool", "name": "Read"}),
+        _msg(2, "assistant", _text("A" * 9000 + " THE END")),
+    ])[0]
+    out = ctxsum.digest_of(raw, 1000)
+    assert out["user_chars"] == len("[user] ") + 5000 and out["agent_chars"] == 9000 + 8 + len("first step")
+    assert "THE END" in out["digest"] and "[agent, earlier] first step" in out["digest"]
+    assert "[tools] Read×1" in out["digest"] and "characters omitted" in out["digest"]
+    assert len(out["digest"]) < 1400
+    assert "agent_texts" not in out and "opening" not in out
+
+
+TASK = ("세션이 많아 맥락 관리가 어렵다. 대화 맥락을 자동으로 요약하는 체계를 만든다.\n"
+        "- jev decision model 이용 여부\n" + "세부 항목 " * 200
+        + "\n일단 바로 작업하기보다 더 논의한다.")
+
+
+def _opening(task):
+    """A session's opening as the daemon types it: the stamp, tens of
+    thousands of characters of prompt packs and briefings, then the task."""
+    pack = ("---\n# claunch prompt pack: test-isolation -- this workspace's own prompt\n"
+            "text id: c0e2fc8b76e7\n---\n" + "규칙 한 줄.\n" * 5000)
+    mesh = ("---\n# claunch mesh: join briefing -- machine-generated, not typed by the user\n"
+            "mesh: claunch\nyou: worker-1 (role: worker)\n---\n")
+    body = _session.delivery_stamp() + "\n" + pack + "\n" + mesh + "\n" + task
+    return '<pasted_content id="bde4">\n' + body + '\n</pasted_content id="bde4">'
+
+
+def _first_digest(transcript, sdef, cap=4000):
+    read = ctxsum.read_messages(sdef.name, sdef, None)
+    exchanges = ctxsum.build_exchanges(
+        read["messages"], opening_task=sdef.task or "", task_from=sdef.parent or "user")
+    return exchanges, ctxsum.digest_of(exchanges[0], cap)
+
+
+def test_the_opening_task_survives_the_prompt_packs_in_front_of_it(transcript):
+    """claunch-5cijd.1 R1: the opening delivery is ~36k characters with the
+    task last, so a head+tail clip of the body kept none of the task's start."""
+    transcript.add(_user(_opening(TASK)), _agent("조사하겠습니다."))
+    assert len(_opening(TASK)) > 30000
+
+    exchanges, digest = _first_digest(transcript, FakeDef(task=TASK))
+    assert exchanges[0]["task"] is True
+    assert (digest["opener"], digest["family"], digest["senders"]) == ("user", "task", ["user"])
+    assert "[opening task from user] 세션이 많아 맥락 관리가 어렵다" in digest["digest"]
+    assert "jev decision model" in digest["digest"]
+    assert "더 논의한다" in digest["digest"] and "규칙 한 줄" not in digest["digest"]
+    assert len(digest["digest"]) < 4400
+
+    # Without the recorded task the same input is an ordinary clipped delivery.
+    exchanges, digest = _first_digest(transcript, FakeDef())
+    assert exchanges[0]["task"] is False and digest["opener"] == "delivery"
+    assert "세션이 많아 맥락 관리가 어렵다" not in digest["digest"]
+
+
+def test_a_spawned_sessions_task_is_its_parents_and_is_taken_once(transcript):
+    transcript.add(_user(_opening(TASK)), _agent("시작."),
+                   _user(_opening(TASK)), _agent("다시 받음."))
+    exchanges, digest = _first_digest(transcript, FakeDef(task=TASK, parent="s7341"))
+    assert (digest["opener"], digest["senders"]) == ("delivery", ["s7341"])
+    assert "[opening task from s7341]" in digest["digest"]
+    assert [e["task"] for e in exchanges] == [True, False]
+    # A typed message that merely quotes the task is not the opening delivery.
+    quoted = ctxsum.build_exchanges(
+        [_msg(0, "user", _text(TASK))], opening_task=TASK)
+    assert quoted[0]["task"] is False and quoted[0]["opening"][0].startswith("[user] ")
+
+
+def _queued(prompt):
+    """Input that arrived mid-turn, as Claude Code files it."""
+    return json.dumps({
+        "type": "attachment", "timestamp": "2026-11-16T05:16:17Z", "isSidechain": False,
+        "attachment": {"type": "queued_command", "prompt": prompt, "commandMode": "prompt"},
+    }, ensure_ascii=False) + "\n"
+
+
+def test_input_that_arrives_mid_turn_opens_an_exchange(transcript):
+    """claunch-5cijd.1 R2: mid-turn input is an ``attachment`` record, which
+    ``chat_stream`` does not read; the message was in no exchange."""
+    other = json.dumps({"type": "attachment", "attachment": {"type": "date"}}) + "\n"
+    transcript.add(_user("버그를 고쳐 줘"), _agent("보는 중", "Bash"),
+                   _queued("(예를 들면 오퍼레이터 기능들)"), other,
+                   _queued(_delivery()), _agent("반영했습니다."))
+    sdef = FakeDef()
+    read = ctxsum.read_messages(sdef.name, sdef, None)
+    first, second = ctxsum.build_exchanges(read["messages"])
+    assert first["opening"] == ["[user] 버그를 고쳐 줘"] and first["agent_texts"] == ["보는 중"]
+    assert second["opener"] == "user" and second["senders"] == ["s29"]
+    assert second["opening"][0] == "[user] (예를 들면 오퍼레이터 기능들)"
+    assert second["opening"][1].startswith("[mesh from s29]")
+    assert second["agent_texts"] == ["반영했습니다."]
+    # The queued records take the seq of the content record after them, so a
+    # read that resumes there has them once, and one that resumes later has none.
+    assert (first["seq_start"], first["seq_end"], second["seq_start"]) == (0, 1, 2)
+    resumed = ctxsum.build_exchanges(ctxsum.read_messages(sdef.name, sdef, 2)["messages"])
+    assert [e["opening"] for e in resumed] == [second["opening"]]
+    assert ctxsum.read_messages(sdef.name, sdef, 3)["messages"] == []
+    # Input queued after the last content record waits at the next seq.
+    transcript.add(_queued("하나 더"))
+    tail = ctxsum.read_messages(sdef.name, sdef, 3)["messages"]
+    assert [(m["role"], m["seq"]) for m in tail] == [("user", 3)]
+    assert ctxsum._queued_input({"type": "attachment", "attachment": {"type": "date"}}) \
+        == {"type": "attachment", "attachment": {"type": "date"}}
+    assert ctxsum._queued_input({"type": "attachment",
+                                 "attachment": {"type": "queued_command", "prompt": ""}}
+                                )["type"] == "attachment"
+
+
+def test_parse_json_reads_fenced_and_surrounded_answers():
+    assert ctxsum.parse_json('```json\n{"a": 1}\n```') == {"a": 1}
+    assert ctxsum.parse_json('Here it is: {"a": {"b": 2}} done') == {"a": {"b": 2}}
+    assert ctxsum.parse_json("no object") is None and ctxsum.parse_json("[1]") is None
+    assert ctxsum.segment_fields({"title": "t"}) is None
+    assert ctxsum.session_fields({"progress": ["x"]}, "default") is None
+
+
+# --------------------------------------------------------------------------- #
+# the Jev request and decision
+# --------------------------------------------------------------------------- #
+def test_the_request_lists_the_do_nothing_option_first_for_every_boundary():
+    for boundary, keys in (("before", ["continue", "close", "nothing"]),
+                           ("after", ["continue", "close", "nothing"]),
+                           ("both", ["continue", "close_before", "close_after", "nothing"])):
+        state, questions = ctxsum.build_request(["one", "two"], "latest", 8000, boundary)
+        assert list(questions["segment"]["criteria"]) == keys
+        assert questions["segment"]["type"] == "choice"
+        assert state == {"segment_so_far": "1. one\n2. two", "latest_exchange": "latest"}
+    state, _ = ctxsum.build_request([], "x", 8000, "before")
+    assert state["segment_so_far"] == "(empty)"
+    # The cap keeps the newest exchanges of the segment.
+    state, _ = ctxsum.build_request([f"exchange {i} " + "x" * 300 for i in range(40)],
+                                    "y" * 9000, 2000, "before")
+    assert len(state["latest_exchange"]) < 1100
+    assert len(state["segment_so_far"]) <= 1000
+    assert state["segment_so_far"].startswith("39. ") or state["segment_so_far"].startswith("38. ")
+    assert "40. exchange 39" in state["segment_so_far"]
+
+
+def _answer(choice, confidence):
+    return {"answers": {"segment": {"choice": choice, "confidence": confidence}}}
+
+
+def test_decide_maps_the_choice_per_boundary_and_holds_under_the_threshold():
+    d = ctxsum.decide
+    assert d(_answer("close", 0.9), 0.6, "before", False)[0] == "close_before"
+    assert d(_answer("close", 0.9), 0.6, "after", False)[0] == "close_after"
+    assert d(_answer("close_after", 0.9), 0.6, "both", False)[0] == "close_after"
+    assert d(_answer("nothing", 0.9), 0.6, "before", False)[0] == "nothing"
+    assert d(_answer("close", 0.59), 0.6, "before", False)[0] == "continue"
+    assert d(_answer("close", None), 0.6, "before", False)[0] == "continue"
+    assert d(_answer("explode", 0.99), 0.6, "before", False)[0] == "continue"
+    assert d({}, 0.6, "before", False)[0] == "continue"
+    # Nothing to close before the first exchange of a segment.
+    assert d(_answer("close", 0.9), 0.6, "before", True)[0] == "continue"
+    assert d(_answer("close", 0.9), 0.6, "after", True)[0] == "close_after"
+
+
+# --------------------------------------------------------------------------- #
+# a pass over a transcript
+# --------------------------------------------------------------------------- #
+def test_turns_collect_into_one_segment_while_jev_says_continue(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("fix the bug", "fixed it")
+    out = _pass(s)
+    assert out["exchanges"] == 1 and out["closed"] == []
+    assert out["judgments"] == [{"judge": "jev", "action": "continue", "choice": "continue",
+                                 "confidence": 0.9, "reason": None}]
+    transcript.turn("now add a test", "added")
+    assert _pass(s)["exchanges"] == 1
+    assert _pass(s)["exchanges"] == 0          # nothing new: nothing asked
+    seg = ledger.open_segment("s1")
+    assert seg["exchange_count"] == 2 and seg["ordinal"] == 1
+    assert [e["seq_start"] for e in ledger.exchanges(seg["id"])] == [0, 2]
+    assert len(jev_fake["calls"]) == 2
+    call = jev_fake["calls"][1]
+    assert call["key"] == "sk-test" and call["feature"] == "ctxsum" and call["session"] == "s1"
+    assert call["model"] == "jev-latest"
+    assert "fix the bug" in call["state"]["segment_so_far"]
+    assert "now add a test" in call["state"]["latest_exchange"]
+    assert llm_fake["calls"] == []
+    cursor = ledger.cursor("s1")
+    assert cursor["next_seq"] == 4 and cursor["source"] == str(transcript.path)
+    rows = ledger.judgments("s1", 10)
+    assert {r["judge"] for r in rows} == {"jev"} and all(r["exchange_id"] for r in rows)
+    assert rows[0]["model"] == "jev-test" and rows[0]["usage"] == {"input_tokens": 7}
+
+
+def test_a_subject_change_closes_the_segment_before_the_latest_exchange(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("fix the bug", "fixed it")
+    _pass(s)
+    jev_fake["answers"] = [("close", 0.8)]
+    transcript.turn("unrelated: write the release notes", "written")
+    out = _pass(s)
+    assert [(c["by"], c["status"]) for c in out["closed"]] == [("jev", "closed")]
+    assert out["summaries"] == {"segments": 1, "revisions": 1}
+    first, second = ledger.segments("s1")
+    assert (first["status"], first["closed_by"], first["exchange_count"]) == ("closed", "jev", 1)
+    assert (second["status"], second["exchange_count"], second["seq_start"]) == ("open", 1, 2)
+
+    assert [(c["purpose"], c["feature"], c["session"]) for c in llm_fake["calls"]] == [
+        ("segment", "ctxsum", "s1"), ("session", "ctxsum", "s1")]
+    assert "fix the bug" in llm_fake["calls"][0]["prompt"]
+    assert "release notes" not in llm_fake["calls"][0]["prompt"]
+    assert "(없음: 첫 구간이다)" in llm_fake["calls"][1]["prompt"]
+    summary = ledger.segment_summary(first["id"])
+    assert summary["title"] == "버그 수정" and "결정:\n- 방안 A" in summary["body"]
+    assert (summary["provider"], summary["model"], summary["format"]) == ("local", "sum-model", 1)
+    assert summary["usage"] == {"completion_tokens": 42, "finish_reason": "stop"}
+    total = ledger.session_summary("s1")
+    assert total["revision"] == 1 and total["through_segment"] == first["id"]
+    assert total["fields"]["goal"] == "버그를 고친다" and "대기:\n- 배포 확인" in total["body"]
+
+    view = s.session_view("s1")
+    assert [g["title"] for g in view["segments"]] == ["버그 수정", ""]
+    assert view["summary"]["revision"] == 1
+    detail = s.segment_view("s1", first["id"])
+    assert detail["summary"]["title"] == "버그 수정" and len(detail["exchanges"]) == 1
+    assert s.segment_view("other", first["id"]) is None
+
+
+def test_the_second_revision_is_written_from_the_first(transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    jev_fake["answers"] = [("close", 0.9)]
+    transcript.turn("one", "done one")
+    _pass(s, ctxsum_jev_boundary="after")
+    transcript.turn("two", "done two")
+    out = _pass(s, ctxsum_jev_boundary="after")
+    assert [c["by"] for c in out["closed"]] == ["jev"]
+    assert ledger.session_summary("s1")["revision"] == 2
+    assert [g["status"] for g in ledger.segments("s1")] == ["closed", "closed"]
+    last_session_prompt = llm_fake["calls"][-1]["prompt"]
+    assert '"goal": "버그를 고친다"' in last_session_prompt
+    assert "세션의 목표: 버그를 고친다" in llm_fake["calls"][-2]["prompt"]
+
+
+def test_an_exchange_judged_as_nothing_is_kept_out_of_the_summary(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    jev_fake["answers"] = [("nothing", 0.95)]
+    transcript.turn("ok thanks", "you're welcome")
+    out = _pass(s)
+    assert out["judgments"][0]["action"] == "nothing"
+    seg = ledger.open_segment("s1")
+    assert seg["chars"] == 0 and ledger.exchanges(seg["id"])[0]["noise"] == 1
+    out = _pass(s, close=True)
+    assert [(c["by"], c["status"]) for c in out["closed"]] == [("manual", "empty")]
+    assert llm_fake["calls"] == [] and ledger.session_summary("s1") is None
+
+
+def test_a_low_confidence_close_keeps_collecting(transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("one", "a")
+    _pass(s)
+    jev_fake["answers"] = [("close", 0.4)]
+    transcript.turn("two", "b")
+    out = _pass(s)
+    assert out["closed"] == []
+    assert out["judgments"][0] == {"judge": "jev", "action": "continue", "choice": "close",
+                                   "confidence": 0.4, "reason": None}
+    assert ledger.open_segment("s1")["exchange_count"] == 2
+
+
+def test_without_a_jev_key_the_caps_alone_close_segments(
+        transcript, ledger, jev_fake, llm_fake, monkeypatch):
+    monkeypatch.delenv("TYPESAFE_API_KEY")
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("one", "a")
+    out = _pass(s, ctxsum_segment_max_exchanges=2)
+    assert out["judgments"] == [{"judge": "fallback", "action": "continue", "choice": None,
+                                 "confidence": None, "reason": "no_key"}]
+    assert out["closed"] == []
+    transcript.turn("two", "b")
+    out = _pass(s, ctxsum_segment_max_exchanges=2)
+    assert [(c["by"], c["status"]) for c in out["closed"]] == [("exchange_cap", "closed")]
+    assert out["summaries"] == {"segments": 1, "revisions": 1}
+    assert jev_fake["calls"] == []
+    rows = ledger.judgments("s1", 10)
+    assert [(r["judge"], r["reason"]) for r in rows if r["judge"] == "cap"] == [
+        ("cap", "exchange_cap")]
+    assert ledger.session_summary("s1")["ok"] == 1
+
+
+def test_a_failed_jev_call_falls_back_to_the_caps(transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    jev_fake["raise"] = "HTTP 503"
+    transcript.turn("explain " + "x" * 600, "y" * 600)
+    out = _pass(s, ctxsum_segment_max_chars=1000)
+    assert len(jev_fake["calls"]) == 1
+    assert out["judgments"][0]["judge"] == "fallback"
+    assert out["judgments"][0]["reason"] == "jev_error: HTTP 503"
+    assert [(c["by"], c["status"]) for c in out["closed"]] == [("char_cap", "closed")]
+    assert ledger.session_summary("s1")["revision"] == 1
+
+
+def test_an_unfinished_turn_is_not_filed_until_it_ends(transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("one", "a")
+    transcript.add(_user("two"), _agent("working on it", "Bash"))
+    out = _pass(s, turn_ended=False)
+    assert out["exchanges"] == 1 and out["judgments"] == []      # mid-turn: no Jev call
+    assert ledger.cursor("s1")["next_seq"] == 2
+    transcript.add(_agent("done with two"))
+    out = _pass(s)
+    assert out["exchanges"] == 1 and len(jev_fake["calls"]) == 1
+    rows = ledger.exchanges(ledger.open_segment("s1")["id"])
+    assert [r["seq_start"] for r in rows] == [0, 2]
+    assert "done with two" in rows[1]["digest"] and rows[1]["tools"] == {"Bash": 1}
+    # An input with no answer yet is not an exchange, even between turns.
+    transcript.add(_user("three"))
+    assert _pass(s)["exchanges"] == 0
+    assert ledger.cursor("s1")["next_seq"] == 5
+
+
+def test_a_delivery_is_an_exchange_with_its_family_and_senders(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.add(_user(_delivery()), _agent("noted"))
+    _pass(s)
+    [row] = ledger.exchanges(ledger.open_segment("s1")["id"])
+    assert (row["opener"], row["family"], row["senders"]) == ("delivery", "mesh", ["s29"])
+    assert row["digest"].startswith("[mesh from s29] 착수 확인")
+
+
+def test_a_harness_without_a_chat_strategy_is_skipped_with_a_reason(ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    out = _pass(s, FakeDef("c1", harness="codex"))
+    assert out["skipped"] == "unsupported_harness:codex"
+    cursor = ledger.cursor("c1")
+    assert cursor["skip_reason"] == "unsupported_harness:codex" and cursor["harness"] == "codex"
+    assert ledger.segments("c1") == [] and jev_fake["calls"] == []
+
+
+def test_a_session_with_no_transcript_is_skipped(ledger, jev_fake, llm_fake, monkeypatch, tmp_path):
+    monkeypatch.setattr(tv, "locate_transcript", lambda sdef, **kw: None)
+    monkeypatch.setattr(tv.paths, "session_dir", lambda name: tmp_path / "sessions" / name)
+    out = _pass(ctxsum.Summarizer(ledger))
+    assert out["skipped"] == "no_transcript"
+
+
+def test_a_new_transcript_file_closes_the_open_segment(transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("one", "a")
+    _pass(s)
+    transcript.switch("resumed.jsonl")
+    transcript.turn("after the resume", "b")
+    out = _pass(s)
+    assert out["closed"][0]["by"] == "source_change" and out["exchanges"] == 1
+    first, second = ledger.segments("s1")
+    assert first["source"] != second["source"] and second["seq_start"] == 0
+    assert ledger.cursor("s1")["source"] == str(transcript.path)
+
+
+def test_the_first_read_starts_at_the_tail_of_a_long_transcript(
+        transcript, ledger, jev_fake, llm_fake, monkeypatch):
+    monkeypatch.setattr(ctxsum, "BACKFILL_RECORDS", 3)
+    for i in range(4):
+        transcript.turn(f"ask {i}", f"answer {i}")
+    out = _pass(ctxsum.Summarizer(ledger))
+    # Records 5..7: the tail of turn 2 (dropped, its opening is not in the
+    # read) and turn 3.
+    assert out["exchanges"] == 1
+    [row] = ledger.exchanges(ledger.open_segment("s1")["id"])
+    assert row["seq_start"] == 6 and "ask 3" in row["digest"]
+
+
+# --------------------------------------------------------------------------- #
+# summaries that fail
+# --------------------------------------------------------------------------- #
+def test_an_unparsable_summary_is_kept_as_a_failure_and_retried(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("one", "a")
+    llm_fake["segment"] = "I cannot answer in JSON."
+    out = _pass(s, close=True)
+    assert out["summaries"] == {"segments": 0, "revisions": 0, "error": "unparsable"}
+    [seg] = ledger.segments("s1")
+    assert ledger.segment_summary(seg["id"]) is None and ledger.session_summary("s1") is None
+    assert [c["purpose"] for c in llm_fake["calls"]] == ["segment"]
+
+    llm_fake["segment"] = SEGMENT_JSON
+    llm_fake["session"] = "{}"
+    out = _pass(s, close=True)
+    assert out["summaries"] == {"segments": 1, "revisions": 0, "error": "unparsable"}
+    assert ledger.segment_summary(seg["id"])["ok"] == 1
+
+    llm_fake["session"] = SESSION_JSON
+    out = _pass(s, close=True)
+    assert out["summaries"] == {"segments": 0, "revisions": 1}
+    assert ledger.session_summary("s1")["revision"] == 2      # the failed row is revision 1
+    assert [c["purpose"] for c in llm_fake["calls"]] == [
+        "segment", "segment", "session", "session"]
+
+
+def test_a_backend_error_is_recorded_and_stops_the_fold(transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("one", "a")
+    llm_fake["raise"] = "HTTP 500"
+    out = _pass(s, close=True)
+    assert out["summaries"]["error"] == "HTTP 500"
+    assert ledger.unsummarized("s1") != [] and len(llm_fake["calls"]) == 1
+
+
+def test_without_an_llm_backend_segments_wait_unsummarized(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    llm_fake["configured"] = False
+    transcript.turn("one", "a")
+    out = _pass(s, close=True)
+    assert out["summaries"] == {"segments": 0, "revisions": 0, "error": "llm_not_configured"}
+    assert llm_fake["calls"] == [] and len(ledger.unsummarized("s1")) == 1
+    llm_fake["configured"] = True
+    out = _pass(s, close=True)
+    assert out["summaries"] == {"segments": 1, "revisions": 1}
+
+
+# --------------------------------------------------------------------------- #
+# caps on the clock
+# --------------------------------------------------------------------------- #
+def test_the_idle_cap_closes_a_segment_only_past_its_minimum_size(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("one " + "x" * 200, "a")
+    _pass(s)
+
+    def sweep(live=True, **overrides):
+        return run(s.sweep("s1", live=live, cfg=_cfg(**overrides)))
+    assert sweep()["closed"] == []                                  # 300 s not passed
+    assert sweep(ctxsum_segment_idle=0)["closed"] == []             # under 3000 chars
+    out = sweep(ctxsum_segment_idle=0, ctxsum_segment_idle_min_chars=100)
+    assert [(c["by"], c["status"]) for c in out["closed"]] == [("idle_cap", "closed")]
+    assert out["summaries"] == {"segments": 1, "revisions": 1}
+    assert sweep(ctxsum_segment_idle=0, ctxsum_segment_idle_min_chars=0) == {
+        "session": "s1", "closed": []}                              # nothing open
+
+
+def test_the_age_cap_and_the_session_end_close_whatever_is_open(
+        transcript, ledger, jev_fake, llm_fake):
+    s = ctxsum.Summarizer(ledger)
+    transcript.turn("one", "a")
+    _pass(s)
+    out = run(s.sweep("s1", live=True, cfg=_cfg(ctxsum_segment_max_age=0)))
+    assert out["closed"][0]["by"] == "age_cap"
+    transcript.turn("two", "b")
+    _pass(s)
+    out = run(s.sweep("s1", live=False, cfg=_cfg()))
+    assert out["closed"][0]["by"] == "session_end"
+    assert [g["closed_by"] for g in ledger.segments("s1")] == ["age_cap", "session_end"]
+    assert ledger.session_summary("s1")["revision"] == 2
+
+
+# --------------------------------------------------------------------------- #
+# the clock
+# --------------------------------------------------------------------------- #
+class _FakeSession:
+    def __init__(self, name, status="idle"):
+        self.sdef = FakeDef(name)
+        self.status_value = status
+        self.idle_for = 60.0
+
+    def status(self, threshold=None):
+        return self.status_value
+
+    def idle_since(self):
+        return self.idle_for if self.status_value == "idle" else None
+
+
+class _FakeManager:
+    def __init__(self, *sessions):
+        self.sessions = {s.sdef.name: s for s in sessions}
+
+    def list(self):
+        return list(self.sessions.values())
+
+    def get(self, name):
+        return self.sessions[name]
+
+
+def test_the_clock_fires_once_per_settled_busy_to_idle_edge(ledger):
+    a, b = _FakeSession("a"), _FakeSession("b", status="busy")
+    clock = ctxsum.ContextSummaryClock(_FakeManager(a, b), ctxsum.Summarizer(ledger))
+    due, statuses = clock.scan()
+    assert due == [] and statuses == {"a": "idle", "b": "busy"}    # a was never seen busy
+    b.status_value, b.idle_for = "idle", 1.0
+    assert clock.scan()[0] == []                                   # not settled yet
+    b.idle_for = 6.0
+    assert [s.sdef.name for s in clock.scan()[0]] == ["b"]
+    assert clock.scan()[0] == []                                   # once per edge
+    b.status_value = "busy"
+    clock.scan()
+    b.status_value = "idle"
+    clock._running.add("b")
+    assert clock.scan()[0] == []                                   # a pass is still running
+    clock._running.clear()
+    assert [s.sdef.name for s in clock.scan()[0]] == ["b"]
+
+
+def test_a_tick_does_nothing_while_the_feature_is_off(
+        home, transcript, ledger, jev_fake, llm_fake):
+    sess = _FakeSession("s1", status="busy")
+    s = ctxsum.Summarizer(ledger)
+    clock = ctxsum.ContextSummaryClock(_FakeManager(sess), s)
+    transcript.turn("one", "a")
+
+    async def scenario():
+        await clock.tick()
+        sess.status_value = "idle"
+        await clock.tick()
+        await asyncio.gather(*clock._jobs)
+    run(scenario())
+    assert ledger.cursor("s1") is None and jev_fake["calls"] == []
+
+
+def test_a_tick_runs_a_pass_at_the_turn_end_and_sweeps_ended_sessions(
+        home, transcript, ledger, jev_fake, llm_fake):
+    store.set_daemon_field("ctxsum", True)
+    sess = _FakeSession("s1", status="busy")
+    mgr = _FakeManager(sess)
+    s = ctxsum.Summarizer(ledger)
+    clock = ctxsum.ContextSummaryClock(mgr, s)
+    transcript.turn("one", "a")
+
+    async def scenario():
+        await clock.tick()                       # busy: the edge is armed
+        assert clock._jobs == set()
+        sess.status_value = "idle"
+        await clock.tick()
+        await asyncio.gather(*clock._jobs)
+        assert ledger.open_segment("s1")["exchange_count"] == 1
+        assert clock._running == set()
+        await clock.tick()                       # idle, under the caps: stays open
+        await asyncio.gather(*clock._jobs)
+        assert ledger.open_segment("s1") is not None
+        mgr.sessions.clear()                     # the session is gone
+        await clock.tick()
+        await asyncio.gather(*clock._jobs)
+    run(scenario())
+    [seg] = ledger.segments("s1")
+    assert (seg["status"], seg["closed_by"]) == ("closed", "session_end")
+    assert ledger.session_summary("s1")["revision"] == 1
+    assert len(jev_fake["calls"]) == 1
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+def test_the_api_reads_settings_and_summaries_and_refreshes_by_hand(
+        home, transcript, jev_fake, llm_fake, monkeypatch):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    sess = _FakeSession("s1")
+    mgr = _FakeManager(sess)
+
+    async def scenario():
+        app = web.Application()
+        app["manager"] = mgr
+        ctxsum.install(app)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            body = await (await client.get("/api/ctxsum")).json()
+            s = body["settings"]
+            assert s["enabled"] is False and s["jev_key_set"] is True
+            assert s["jev_key_source"] == "env:TYPESAFE_API_KEY"
+            assert s["llm_configured"] is True and s["llm_model"] == "sum-model"
+            assert s["segment_idle"] == 300.0 and s["jev_model"] == "jev-latest"
+            assert body["sessions"] == [] and "sk-test" not in json.dumps(body)
+
+            resp = await client.put("/api/ctxsum", json={
+                "enabled": True, "segment_max_exchanges": 6, "segment_idle": 600,
+                "jev_boundary": "both", "summary_length": "short", "jev_model": "jev-1.14.0"})
+            s = (await resp.json())["settings"]
+            assert resp.status == 200
+            assert (s["enabled"], s["segment_max_exchanges"], s["segment_idle"]) == (True, 6, 600.0)
+            assert (s["jev_boundary"], s["summary_length"]) == ("both", "short")
+            assert (s["jev_model"], s["jev_model_pin"]) == ("jev-1.14.0", "jev-1.14.0")
+            cfg = store.daemon_config()
+            assert cfg["ctxsum"] is True and cfg["ctxsum_segment_max_exchanges"] == 6
+            assert cfg["ctxsum_segment_max_chars"] == 20000          # untouched
+
+            for bad in ({"segment_max_chars": 5}, {"jev_min_confidence": 1.5},
+                        {"jev_boundary": "never"}, {"segment_idle": "soon"},
+                        {"jev_model": 3}, ["enabled"]):
+                resp = await client.put("/api/ctxsum", json=bad)
+                assert resp.status == 400, bad
+            assert store.daemon_config()["ctxsum_jev_boundary"] == "both"
+            resp = await client.put("/api/ctxsum", json={"enabled": False, "jev_model": ""})
+            assert (await resp.json())["settings"]["jev_model_pin"] == ""
+
+            # The manual refresh works while the feature is off.
+            assert store.daemon_config()["ctxsum"] is False
+            transcript.turn("fix the bug", "fixed it")
+            resp = await client.post("/api/ctxsum/sessions/s1/refresh")
+            body = await resp.json()
+            assert resp.status == 200 and body["result"]["exchanges"] == 1
+            assert body["summary"] is None and body["segments"][0]["status"] == "open"
+            resp = await client.post("/api/ctxsum/sessions/s1/refresh", json={"close": True})
+            body = await resp.json()
+            assert body["result"]["closed"][0]["by"] == "manual"
+            assert body["summary"]["fields"]["state"] == "수정 완료"
+            seg = body["segments"][0]
+            assert seg["title"] == "버그 수정" and seg["summarized"] is True
+
+            body = await (await client.get("/api/ctxsum/sessions/s1")).json()
+            assert body["cursor"]["next_seq"] == 2 and body["summary"]["revision"] == 1
+            body = await (await client.get(f"/api/ctxsum/sessions/s1/segments/{seg['id']}")).json()
+            assert body["summary"]["title"] == "버그 수정"
+            assert body["exchanges"][0]["opener"] == "user"
+            assert (await client.get("/api/ctxsum/sessions/s1/segments/999")).status == 404
+            assert (await client.get("/api/ctxsum/sessions/s1/segments/x")).status == 400
+            body = await (await client.get("/api/ctxsum/sessions/s1/judgments?limit=1")).json()
+            assert len(body["judgments"]) == 1
+            assert (await client.get("/api/ctxsum/sessions/s1/judgments?limit=x")).status == 400
+            body = await (await client.get("/api/ctxsum/sessions/unknown")).json()
+            assert body == {"session": "unknown", "cursor": None, "summary": None, "segments": []}
+            assert (await client.post("/api/ctxsum/sessions/unknown/refresh")).status == 404
+            body = await (await client.get("/api/ctxsum")).json()
+            assert [c["session"] for c in body["sessions"]] == ["s1"]
+
+            # A busy session's last exchange is left for its turn end.
+            sess.status_value = "busy"
+            transcript.add(_user("next"), _agent("thinking"))
+            body = await (await client.post("/api/ctxsum/sessions/s1/refresh")).json()
+            assert body["result"]["exchanges"] == 0
+        finally:
+            await client.close()
+            app["ctxsum"].ledger.close()
+    run(scenario())
+
+
+def test_the_daemon_app_installs_the_routes_and_the_clock(home, monkeypatch):
+    from claude_launcher.daemon.manager import SessionManager
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+
+    async def scenario():
+        app = build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=MeshManager(mgr))
+        assert isinstance(app["ctxsum_clock"], ctxsum.ContextSummaryClock)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            assert (await client.get("/api/ctxsum")).status == 401
+            resp = await client.get("/api/ctxsum", headers=BEARER)
+            assert (await resp.json())["settings"]["enabled"] is False
+        finally:
+            await client.close()
+    run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# metering
+# --------------------------------------------------------------------------- #
+def test_call_llm_meters_under_the_feature_it_is_given(home):
+    async def scenario():
+        async def chat(request):
+            return web.json_response({
+                "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 2}})
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", chat)
+        server = TestServer(app)
+        await server.start_server()
+        cfg = {"endpoint": str(server.make_url("/v1/chat/completions")), "model": "bm",
+               "api_key": "k", "max_tokens": 64, "params": {}, "provider": ""}
+        try:
+            await briefing.call_llm(cfg, "p", session="s7", purpose="segment", feature="ctxsum")
+            await briefing.call_llm(cfg, "p", session="s7", purpose="card")
+        finally:
+            await server.close()
+    run(scenario())
+    now = time.time()
+    lines = llm_usage.load(now - 3600, now + 60)
+    assert [(e["feature"], e["purpose"]) for e in lines] == [
+        ("ctxsum", "segment"), ("briefing", "card")]
