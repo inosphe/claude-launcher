@@ -1889,6 +1889,33 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.ok(from.text().includes("이 메시지에서 시작됨") && from.text().includes("m-2222bbbb")
               && from.text().includes("B로 갑니다"), "the box names the id and what it said");
     P.unmount();
+
+    // The all-threads page draws no form of its own, so its 「인용해서 새 쓰레드로
+    // 시작」 hands the quote to a pane that is not mounted yet and moves the
+    // address to #/s/<session>. What the user arrives at is the form, open,
+    // about that message -- so the handoff is what this measures, not the
+    // button on a pane already standing.
+    const handed = P.composeQuote({session: "s1", thread: "th-q", id: "m-2222bbbb",
+                                   who: "s1", excerpt: "B로 갑니다"});
+    assert.equal(handed, true, "the archive page's button hands the quote over");
+    const hcalls = [];
+    const hapi = async (p, opts = {}) => {
+      hcalls.push([opts.method || "GET", p]);
+      let doc = {thread: {...qt}};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...qt}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-q?after=")) doc = {thread: {...qt}, messages: qMsgs.slice()};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const hh = document.createElement("div");
+    P.mount(hh, "s1", {api: hapi, storageKey: "hk"});
+    await settle();
+    const arrived = hh.querySelector(".th-about-from");
+    assert.ok(arrived, "the form is open, about the message, as soon as the pane is mounted there");
+    assert.ok(arrived.text().includes("m-2222bbbb") && arrived.text().includes("B로 갑니다"),
+              "the chip that greets the arrival names the message and what it said");
+    assert.deepEqual(hcalls.filter((c) => c[0] === "POST"), [],
+                     "arriving posts nothing -- the user presses 시작");
+    P.unmount();
   }
 
   /* wiring */
