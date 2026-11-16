@@ -49,7 +49,7 @@ const group = (id, kind, label, children, extra = {}) => ({
 });
 const sum = (goal, state, extra = {}) => ({ goal, state, progress: [], open: [], revision: 1, created_at: NOW - 100, ...extra });
 
-const fx = { enabled: true, empty: false, bare: false, focus: "lead", stack: ["w1"] };
+const fx = { enabled: true, empty: false, bare: false, focus: "lead", stack: ["w1"], tall: false, top: "" };
 const log = [];   // every API request: {method, path, query, body}
 
 const LEAD = () => group("g:session:lead", "session", "리드 세션의 목표", [
@@ -87,6 +87,12 @@ function treeFor(q) {
   else if (view === "issue") roots = [group("g:issue:x-1", "issue", "x-1 상위 이슈", [session("lead"), session("w1")], { issue: "x-1" }),
     group("g:noissue", "noissue", "이슈 없음", [session("solo"), session("pend")])];
   else roots = [LEAD(), SOLO(), QUIETP(quiet), OLD(prune), USERG(), PEND(), ...(quiet ? [session("gone1", { status: "gone", ended: true })] : [])];
+  /* tall: forty more roots, and the last touched one sorts first -- what a
+     touch does to the real tree's sibling order */
+  if (fx.tall && view === "unified") {
+    roots = [...roots, ...Array.from({ length: 40 }, (_, i) => session(`t${i}`))];
+    roots.sort((x, y) => (y.id === `s:${fx.top}`) - (x.id === `s:${fx.top}`));
+  }
   if (fx.bare) {
     const strip = (n) => { n.summary = null; (n.children || []).forEach(strip); };
     roots.forEach(strip);
@@ -166,6 +172,7 @@ const server = http.createServer((req, res) => {
       }
       if (route === "touch") {
         const s = body.session;
+        fx.top = s;
         if (s !== fx.focus) { fx.stack = [fx.focus, ...fx.stack.filter((x) => x !== s && x !== fx.focus)]; fx.focus = s; }
         return json({ touch: { id: log.length, session: s, kind: body.kind || "open", at: NOW, new: true }, ...stackView() });
       }
@@ -377,6 +384,33 @@ const frameState = (page) => page.evaluate(() => {
     await page.click('[data-remove="w1"]'); await settle(page);
     assert.deepEqual(posts("stack/remove").map((r) => r.body), [{ session: "w1" }]);
     assert.equal(await page.$('.entry[data-entry="w1"]'), null);
+
+    // 11b. a touch re-sorts the tree; the selected row stays in view when
+    // it was in view, and the scroll position stays when it was not
+    fx.tall = true; fx.top = "";
+    await open();
+    const rowTop = (id) => page.evaluate((i) => {
+      const el = document.querySelector(`.row[data-id="${i}"]`), tree = document.querySelector("#tree");
+      const a = el.getBoundingClientRect(), b = tree.getBoundingClientRect();
+      return { top: a.top - b.top, bottom: a.bottom - b.top, height: b.height, scroll: tree.scrollTop };
+    }, id);
+    await page.click('.row[data-id="s:t39"] .name');
+    let at = await rowTop("s:t39");
+    assert.ok(at.scroll > 0 && at.top >= 0 && at.bottom <= at.height + 1, `the last row is selected in view: ${JSON.stringify(at)}`);
+    await page.keyboard.press("o");
+    await page.waitForFunction(() => document.querySelector(".row").dataset.id === "s:t39");
+    await settle(page);
+    at = await rowTop("s:t39");
+    assert.ok(at.top >= 0 && at.bottom <= at.height + 1, `after o the selected row is still in view: ${JSON.stringify(at)}`);
+    assert.ok(at.scroll < 40, `it moved to the top and the tree followed it: ${at.scroll}`);
+    // scrolled away from the selection: the redraw leaves the scroll alone
+    await page.evaluate(() => { const t = document.querySelector("#tree"); t.scrollTop = t.scrollHeight; });
+    const away = (await rowTop("s:t39")).scroll;
+    assert.ok(away > 0);
+    await page.click("#reload"); await settle(page);
+    assert.equal((await rowTop("s:t39")).scroll, away, "a redraw does not pull the view back to an off-screen selection");
+    await page.keyboard.press("Escape");
+    fx.tall = false; fx.top = "";
 
     // 12. off, no summaries, nothing to show
     fx.enabled = false; fx.bare = true;

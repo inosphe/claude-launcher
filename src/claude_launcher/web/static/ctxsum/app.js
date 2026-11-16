@@ -263,18 +263,31 @@ function rowHtml(row) {
 }
 
 /* ---------- drawing ---------- */
+function selectedEl(tree) {
+  return st.selected ? tree.querySelector(`.row[data-id="${CSS.escape(st.selected)}"]`) : null;
+}
+function inView(tree, el) {
+  if (!el) return false;
+  const a = el.getBoundingClientRect(), b = tree.getBoundingClientRect();
+  return a.bottom > b.top && a.top < b.bottom;
+}
 function render() {
   renderTop();
   st.rows = buildRows();
   if (st.rows.length && !rowOf(st.selected)) st.selected = st.rows[0].node.id;
   const tree = $("#tree");
   const top = tree.scrollTop;
+  /* A touch re-sorts the siblings, so the selected row can move a long way
+     in one redraw. If the person had it in view, it stays in view; if they
+     had scrolled away from it, the scroll position is what they keep. */
+  const follow = inView(tree, selectedEl(tree));
   if (st.error && !st.tree) tree.innerHTML = `<div class="empty bad">트리를 읽지 못했습니다: ${esc(st.error)}</div>`;
   else if (!st.rows.length) {
     const c = (st.tree && st.tree.counts) || {};
     tree.innerHTML = `<div class="empty">표시할 세션이 없습니다.${!st.quiet && c.quiet_roots ? ` 조용한 가지 ${c.quiet_roots}개(세션 ${c.quiet_sessions}개)는 제외했습니다. 「조용한 가지 포함」을 켜면 표시합니다.` : ""}</div>`;
   } else tree.innerHTML = st.rows.map(rowHtml).join("");
   tree.scrollTop = top;
+  if (follow) { const el = selectedEl(tree); if (el) el.scrollIntoView({ block: "nearest" }); }
   renderStack();
   renderMove();
 }
