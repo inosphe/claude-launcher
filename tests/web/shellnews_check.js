@@ -3,6 +3,12 @@
 // agent proposal, this browser has not looked at. The mark is per browser and
 // per session, kept in localStorage, and it is a pair of counters rather than
 // a flag — what counts as "looked at" is decided by comparing them.
+//
+// The same button also carries how many proposals wait on the user's
+// decision (claunch-z7uo8.1), written into its label: `❯ cli 2`. That is a
+// different claim from the light — opening the pane satisfies the light and
+// leaves the count — and it is read from the rail's `pending`, the queue's
+// length, which is the mark the light deliberately does NOT use.
 const assert = require("assert/strict");
 const fs = require("fs");
 const vm = require("vm");
@@ -148,6 +154,58 @@ const lit = () => cliBtn.classList.contains("has-news");
   assert.ok(!lit(), "a session with no shell has nothing to light");
   assert.ok(requests > 0, "the rail was actually read");
 
+  // ── the pending count (claunch-z7uo8.1) ────────────────────────────────
+  // A separate claim from the light: how many agent proposals wait on the
+  // user's decision. It rides in the button's label, so it is readable
+  // without opening the pane, and it does not move when the pane is opened —
+  // looking at a proposal is not deciding it.
+  const label = () => cliBtn.textContent;
+  const waiting = () => cliBtn.classList.contains("has-pending");
+  ctx.markShellSeen("s1");
+  rail = {sessions: {s1: {pid: 12, total: 90, exited: false, suggested: 4, pending: 0}}};
+  await ctx.refreshShellRail();
+  ctx.syncSessionResourceButtons();
+  assert.equal(label(), "❯ cli", "no proposals waiting reads as the plain label");
+  assert.ok(!waiting(), "and no pending class");
+
+  rail = {sessions: {s1: {pid: 12, total: 90, exited: false, suggested: 5, pending: 2}}};
+  await ctx.refreshShellRail();
+  ctx.syncSessionResourceButtons();
+  assert.equal(label(), "❯ cli 2", "two waiting proposals are counted in the label");
+  assert.ok(waiting(), "and the pending class is on");
+
+  // Opening the pane is looking, not deciding: the light goes out and the
+  // count stays, because the proposals are still the user's to accept.
+  layouts.s1 = {split: true, pane: "cli"};
+  ctx.markShellSeen("s1");
+  ctx.syncSessionResourceButtons();
+  assert.ok(!lit(), "the pane being up clears the news light");
+  assert.equal(label(), "❯ cli 2", "but the count of undecided proposals holds");
+
+  // Deciding one drops the count; it never falls to zero on its own.
+  rail = {sessions: {s1: {pid: 12, total: 90, exited: false, suggested: 5, pending: 1}}};
+  await ctx.refreshShellRail();
+  layouts.s1 = {split: false, pane: "run"};
+  ctx.syncSessionResourceButtons();
+  assert.equal(label(), "❯ cli 1", "accepting a proposal decrements the count");
+
+  rail = {sessions: {s1: {pid: 12, total: 90, exited: false, suggested: 5, pending: 0}}};
+  await ctx.refreshShellRail();
+  ctx.syncSessionResourceButtons();
+  assert.equal(label(), "❯ cli", "deciding the last one restores the plain label");
+  assert.ok(!waiting(), "and clears the pending class");
+
+  // An exited shell has nothing left to decide, and neither does a session
+  // this browser has no row for.
+  rail = {sessions: {s1: {pid: 12, total: 90, exited: true, suggested: 5, pending: 2}}};
+  await ctx.refreshShellRail();
+  ctx.syncSessionResourceButtons();
+  assert.equal(label(), "❯ cli", "an exited shell carries no count");
+  rail = {sessions: {}};
+  await ctx.refreshShellRail();
+  ctx.syncSessionResourceButtons();
+  assert.equal(label(), "❯ cli", "a session with no shell carries none either");
+
   // The button press counts as a look, whichever way it turns the pane: a
   // press that opens it and a press that closes it both clear the light.
   assert.ok(/if \(pane === "cli"\) \{ markShellSeen\(name\); syncSessionResourceButtons\(\); \}/
@@ -155,8 +213,25 @@ const lit = () => cliBtn.classList.contains("has-news");
   // The style makes the light visible, not just the class.
   const css = fs.readFileSync(
     path.join(__dirname, "../../src/claude_launcher/web/static/style.css"), "utf8");
+  const toolbar = fs.readFileSync(
+    path.join(__dirname, "../../src/claude_launcher/web/static/toolbar.js"), "utf8");
   assert.ok(/#term-clibtn\.has-news \{[^}]*border-color/.test(css), "the cli light has a colour");
   assert.ok(/#term-clibtn\.has-news::after \{[^}]*content: " ●"/.test(css), "and a dot glyph");
+  // The count's colour, and the fact that the news light wins when both hold.
+  // `[;{]\s*color:` — the bare property, so `border-color` alone does not
+  // satisfy it (it did once, and a mutation that dropped the text colour
+  // stayed green).
+  assert.ok(/#term-clibtn\.has-pending:not\(\.has-news\)\s*\{[^}]*[;{]\s*color:/.test(css),
+            "the pending count has a text colour of its own");
+  assert.ok(/#term-clibtn\.has-pending:not\(\.has-news\)/.test(css),
+            "and yields to the news light when both claims hold");
+  // The overflow menu carries the claim while the control is inside it
+  // (toolbar.js LIT), and copies this button's label — count included — into
+  // its row, so the count survives being menu-bound.
+  assert.ok(/const LIT = \["has-news", "has-resource", "has-pending"\]/.test(toolbar),
+            "the menu's button wears the pending claim too");
+  assert.ok(/proxy\.textContent = source\.textContent\.trim\(\)/.test(toolbar),
+            "and the menu copies the button's label verbatim");
 
   console.log("shellnews_check OK");
 })().catch((e) => { console.error(e); process.exit(1); });

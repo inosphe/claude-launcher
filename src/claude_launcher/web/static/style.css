@@ -3134,6 +3134,16 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
    pane you have not looked at. */
 #term-clibtn.has-news { border-color: #d29922; color: #e3b341; }
 #term-clibtn.has-news::after { content: " ●"; color: #d29922; }
+/* A different claim, and it can hold at the same time (claunch-z7uo8.1):
+   this session's agent has proposals waiting on the user's decision. The
+   light above says "you have not looked"; opening the pane clears that and
+   leaves this one, because the pane shows the proposals without deciding
+   them. The count itself rides in the label — app.js
+   syncSessionResourceButtons writes `❯ cli 2` — so this rule only carries the
+   colour. `:not(.has-news)` because when both hold, the news light's amber
+   and its dot are the stronger claim, and two colours fighting over one
+   border would read as neither. */
+#term-clibtn.has-pending:not(.has-news) { border-color: #1f6feb; color: #58a6ff; }
 /* Keep the toggle inside the terminal header when the detail panel opens.
    Header padding reserves its space in both full and compact layouts.
    Centred on the header's height rather than pinned 8px from its top: the
@@ -3390,6 +3400,11 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
 #term-more.has-resource { background: #10203a; color: #58a6ff; border-color: #1f6feb; }
 #term-more.has-news { border-color: #d29922; color: #e3b341; }
 #term-more.has-news::after { content: " ●"; color: #d29922; }
+/* The cli control's pending count, carried by `⋯` while the control itself is
+   in the menu (claunch-z7uo8.1): the same blue as the control it stands in
+   for, so the two read as one fact. No dot — the count is in the control's
+   label, and the menu's row carries that label verbatim. */
+#term-more.has-pending { border-color: #1f6feb; color: #58a6ff; }
 #term-overflow-menu {
   position: fixed; inset: auto; margin: 0; padding: 6px;
   width: max-content; max-width: calc(100vw - 16px); max-height: min(70vh, 480px);

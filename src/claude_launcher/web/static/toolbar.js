@@ -44,9 +44,12 @@
   // The lane #term-details floats in (absolute, right: 14px): its width plus
   // the inset and a gap, so no flowing control slides under it.
   const DETAILS_INSET = 14 + 8;
-  // A lit control (a split pane with something in it, a thread with news)
-  // in the menu would be lit where no one can see it, so `⋯` wears it too.
-  const LIT = ["has-news", "has-resource"];
+  // A lit control (a split pane with something in it, a thread with news, a
+  // shell with proposals waiting) in the menu would be lit where no one can
+  // see it, so `⋯` wears it too. Ordered strongest claim first: syncLit picks
+  // one, so a menu holding both a thread's news and a pending count shows the
+  // news.
+  const LIT = ["has-news", "has-resource", "has-pending"];
   const icons = {
     "term-goto": "⇱", "term-pin": "📌", "term-status": "●",
     "term-handle": "@", "term-tps": "↯", "term-timer": "◷",
