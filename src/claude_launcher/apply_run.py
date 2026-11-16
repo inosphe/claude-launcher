@@ -239,7 +239,10 @@ def observe(path: Path, checks: Dict[str, str], compare: str, *, full: bool = Fa
 
 def rows_written(before: Path, after: Path) -> int:
     """Rows that differ between two copies: rows only in ``after`` plus rows
-    only in ``before`` (an updated row counts twice, set semantics)."""
+    only in ``before`` (an updated row counts twice). Rows are compared as a
+    multiset -- each distinct row's count in ``after`` minus its count in
+    ``before`` -- so inserting a duplicate of an existing row into a table
+    without a primary key counts as one row (``EXCEPT`` would count it as 0)."""
     conn = sqlite3.connect(str(after))
     try:
         conn.execute("ATTACH DATABASE ? AS prev", (str(before),))
@@ -258,10 +261,13 @@ def rows_written(before: Path, after: Path) -> int:
                 total += conn.execute(f"SELECT count(*) FROM main.{_q(t)}").fetchone()[0]
                 total += conn.execute(f"SELECT count(*) FROM prev.{_q(t)}").fetchone()[0]
                 continue
-            for a, b in (("main", "prev"), ("prev", "main")):
-                total += conn.execute(
-                    f"SELECT count(*) FROM (SELECT * FROM {a}.{_q(t)} "
-                    f"EXCEPT SELECT * FROM {b}.{_q(t)})").fetchone()[0]
+            cols = ", ".join(_q(c) for c in ca)
+            total += conn.execute(
+                f"SELECT coalesce(sum(abs(d)), 0) FROM ("
+                f"SELECT sum(apply_run_sign) AS d FROM ("
+                f"SELECT {cols}, 1 AS apply_run_sign FROM main.{_q(t)} "
+                f"UNION ALL SELECT {cols}, -1 FROM prev.{_q(t)}) "
+                f"GROUP BY {cols})").fetchone()[0]
         return total
     finally:
         conn.close()
