@@ -61,6 +61,10 @@ FORMAT = 1
 #: Transcript records read from the tail the first time a session is seen
 #: (and after its transcript file changes).
 BACKFILL_RECORDS = 300
+#: How much of the opening task's first line a delivery must contain to be
+#: read as the one that carried it, and how much of the task an exchange keeps.
+TASK_HEAD_CHARS = 80
+TASK_MAX_CHARS = 6000
 
 BOUNDARIES = ("before", "after", "both")
 #: Summary lengths (``ctxsum_summary_length``): characters of a segment
@@ -152,13 +156,23 @@ def _new_exchange(msg: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "seq_start": int(msg.get("seq", -1)), "seq_end": int(msg.get("last_seq", -1)),
         "ts_start": str(msg.get("ts") or ""), "ts_end": str(msg.get("ts") or ""),
-        "opener": "none", "family": "", "senders": [],
+        "opener": "none", "family": "", "senders": [], "task": False,
         "opening": [], "agent_texts": [], "tools": {}, "has_agent": False,
     }
 
 
+def _task_head(task: str) -> str:
+    """The start of the opening task's first line: what a delivery must hold
+    to be the one that carried the task."""
+    for line in (task or "").splitlines():
+        if line.strip():
+            return line.strip()[:TASK_HEAD_CHARS]
+    return ""
+
+
 def build_exchanges(messages: Sequence[Dict[str, Any]], *,
-                    skip_leading: bool = False) -> List[Dict[str, Any]]:
+                    skip_leading: bool = False, opening_task: str = "",
+                    task_from: str = "user") -> List[Dict[str, Any]]:
     """Chat messages (oldest first) as exchanges.
 
     A ``user`` or ``system`` message opens an exchange; several in a row are
@@ -166,9 +180,18 @@ def build_exchanges(messages: Sequence[Dict[str, Any]], *,
     it. Sidechain messages (sub-agents) are left out. ``skip_leading`` drops
     assistant messages that come before the first opening, for a read that
     starts in the middle of a turn.
+
+    ``opening_task`` is the session's recorded task (``SessionDef.task``) and
+    ``task_from`` who gave it (``user``, or the parent session). The opening
+    delivery carries that task after tens of thousands of characters of
+    prompt packs and briefings, so its clipped body would hold none of it:
+    the first delivery that contains the task is written as the task instead,
+    and when a person gave it the exchange's opener is ``user``.
     """
     out: List[Dict[str, Any]] = []
     cur: Optional[Dict[str, Any]] = None
+    task = (opening_task or "").strip()
+    task_head = _task_head(task)
     for msg in messages:
         if msg.get("sidechain"):
             continue
@@ -180,6 +203,16 @@ def build_exchanges(messages: Sequence[Dict[str, Any]], *,
             origin = msg.get("origin") or {}
             if role == "user":
                 kind, line = "user", "[user] " + _opening_text(msg)
+            elif (task_head and origin.get("source") == "claunch"
+                  and task_head in _opening_text(msg)):
+                task_head = ""                      # once per read
+                who = str(task_from or "user")
+                kind = "user" if who == "user" else "delivery"
+                line = f"[opening task from {who}] " + clip(task, TASK_MAX_CHARS)
+                cur["task"] = True
+                cur["family"] = cur["family"] or "task"
+                if who not in cur["senders"]:
+                    cur["senders"].append(who)
             elif origin.get("source") == "claunch":
                 kind = "delivery"
                 senders = [str(s) for s in origin.get("senders") or ()]
@@ -227,9 +260,10 @@ def build_exchanges(messages: Sequence[Dict[str, Any]], *,
 
 def digest_of(exchange: Dict[str, Any], max_chars: int) -> Dict[str, Any]:
     """The exchange with its ``digest`` (what the models are shown) and the
-    character counts, capped at ``max_chars``: three eighths for the opening,
-    the rest for the agent, whose last text block gets most of it."""
-    user_budget = max(200, max_chars * 3 // 8)
+    character counts, capped at ``max_chars``: three eighths for the opening
+    (five eighths when it carries the session's opening task), the rest for
+    the agent, whose last text block gets most of it."""
+    user_budget = max(200, max_chars * (5 if exchange.get("task") else 3) // 8)
     agent_budget = max(200, max_chars - user_budget)
     opening = "\n".join(exchange.get("opening") or ())
     texts = list(exchange.get("agent_texts") or ())
@@ -253,6 +287,29 @@ def digest_of(exchange: Dict[str, Any], max_chars: int) -> Dict[str, Any]:
     }
 
 
+def _queued_input(doc: Any) -> Any:
+    """A Claude Code ``queued_command`` attachment as the user record it stands
+    for; any other record unchanged.
+
+    Input that arrives while the agent is mid-turn is not filed as a ``user``
+    record: Claude Code writes it as an ``attachment`` whose ``prompt`` is the
+    typed text, and ``chat_stream`` reads ``user`` and ``assistant`` records
+    only (so does the transcript index). Without this the message is in no
+    exchange at all.
+    """
+    if not isinstance(doc, dict) or doc.get("type") != "attachment":
+        return doc
+    att = doc.get("attachment")
+    if not isinstance(att, dict) or att.get("type") != "queued_command":
+        return doc
+    prompt = att.get("prompt")
+    if not isinstance(prompt, (str, list)) or not prompt:
+        return doc
+    return {"type": "user", "timestamp": doc.get("timestamp") or att.get("timestamp"),
+            "isSidechain": doc.get("isSidechain"),
+            "message": {"role": "user", "content": prompt}}
+
+
 def read_messages(name: str, sdef, start: Optional[int]) -> Dict[str, Any]:
     """The session's chat messages from record ``start`` to the end of its
     transcript (``None``: the last :data:`BACKFILL_RECORDS` records)."""
@@ -271,14 +328,37 @@ def read_messages(name: str, sdef, start: Optional[int]) -> Dict[str, Any]:
         start = max(0, total - BACKFILL_RECORDS)
 
     def records():
+        # The index holds user and assistant records only, and seq is a
+        # position in it. Mid-turn input is neither (see _queued_input), so
+        # the bytes between indexed records are read as well: such a record
+        # takes the seq of the content record that follows it, which keeps a
+        # read that resumes at that seq from losing or repeating it.
         with source.open("rb") as fh:
-            for seq in range(start, total):
-                fh.seek(offsets[seq])
-                try:
-                    doc = json.loads(fh.readline())
-                except ValueError:
+            pos = 0
+            if start > 0:
+                fh.seek(offsets[start - 1])
+                fh.readline()
+                pos = fh.tell()
+            seq = start
+            for raw in fh:
+                if not raw.endswith(b"\n"):
+                    break                       # a record still being written
+                here, pos = pos, pos + len(raw)
+                indexed = seq < total and here == offsets[seq]
+                if not indexed and b"queued_command" not in raw:
                     continue
-                yield seq, doc
+                try:
+                    doc = json.loads(raw)
+                except ValueError:
+                    doc = None
+                if indexed:
+                    seq += 1
+                    if doc is not None:
+                        yield seq - 1, doc
+                elif doc is not None:
+                    queued = _queued_input(doc)
+                    if queued is not doc:
+                        yield seq, queued
 
     try:
         messages = chat_stream.assemble_records(strategy, records())
@@ -539,8 +619,10 @@ class Summarizer:
                 await self._close(name, segment["id"], "source_change", now, result)
             read = await asyncio.to_thread(read_messages, name, sdef, None)
             fresh = True
-        exchanges = build_exchanges(read["messages"],
-                                    skip_leading=fresh and read["start"] > 0)
+        exchanges = build_exchanges(
+            read["messages"], skip_leading=fresh and read["start"] > 0,
+            opening_task=str(getattr(sdef, "task", "") or ""),
+            task_from=str(getattr(sdef, "parent", "") or "user"))
         next_seq = read["total"]
         if exchanges and not (turn_ended and exchanges[-1]["has_agent"]):
             next_seq = exchanges[-1]["seq_start"]

@@ -55,6 +55,18 @@ operators v2(`operators_v2.py`)는 읽지 않고 호출하지 않는다.
   합친다. `opener`는 그 가운데 우선순위 `user` > `delivery` > `harness`로 정한다.
 - 뒤따르는 `assistant` 메시지는 다음 `user`/`system` 메시지 전까지 그 교환에 속한다.
 - harness 메시지 가운데 compaction summary는 digest에 넣지 않는다.
+- 오프닝 태스크: 세션의 첫 전달은 프롬프트 팩과 브리핑 뒤에 태스크를 싣는다(실측 36,795자, 태스크는 끝의 631자).
+  전달 본문의 앞뒤 600자에는 태스크의 앞부분이 없다. 그래서 세션 기록의 태스크(`SessionDef.task`)의 첫 줄
+  앞 80자를 포함한 첫 전달은 본문 대신 `[opening task from <user|부모 세션>] <태스크, 6000자 상한>`으로 적는다.
+  그 교환의 `family`는 `task`이고 `senders`에 `user` 또는 부모 세션이 들어간다. 부모가 없는 세션의 태스크는
+  사용자가 준 것이므로 `opener`가 `user`가 된다. 이 교환은 digest 상한의 8분의 5를 여는 입력에 배정한다.
+- 턴 도중 입력: Claude Code는 에이전트 턴 도중에 도착한 입력을 `user` 레코드로 쓰지 않고 `attachment`
+  레코드(`attachment.type` = `queued_command`, 본문은 `prompt`)로 쓴다. `chat_stream`은 `user`·`assistant`
+  레코드만 읽으므로, `ctxsum.read_messages`가 이 레코드를 `user` 레코드로 바꿔 넘긴다. 이 입력은 그 시점에서
+  새 교환을 연다. `chat_stream`의 대화 화면은 이 변환을 쓰지 않는다.
+  transcript 색인(`transcript_view.refresh_index`)도 `user`·`assistant` 레코드만 담으므로, 색인된 레코드
+  사이의 바이트를 함께 읽는다. 이 레코드의 seq는 바로 뒤에 오는 색인 레코드의 seq다(뒤에 레코드가 없으면
+  색인 길이). seq N에서 다시 읽으면 N번 레코드 앞의 턴 도중 입력을 한 번 읽는다.
 - digest 구성: 여는 입력(`[user] ...`, 전달은 `[<family> from <senders>] <preview>`와 본문 앞 600자,
   pasted 블록은 줄 수와 앞 200자), 에이전트의 text 블록(마지막 블록은 길게 `[agent]`, 그 앞의 최대 4개는
   160자씩 `[agent, earlier]`), 도구는 이름별 호출 수 한 줄(`[tools] Bash×2`). thinking과 도구 입출력은 넣지 않는다.
@@ -247,6 +259,14 @@ th-b50a20). 마지막 교환 뒤 5분이 지나면 그 세션의 다음 턴은 �
 `ctxsum`(기본 `false`)이 켜져 있을 때만 시계가 턴 종료를 처리한다. 모든 키는 매 패스마다 다시 읽으므로
 데몬 재기동 없이 반영된다(`cli_sessions._LIVE_KEYS`). 키와 기본값은 위 표와 `store.DAEMON_DEFAULTS`의
 `ctxsum` 주석에 있다. 라우트와 시계는 데몬이 새 코드로 기동한 뒤에 존재한다.
+
+## 제약
+
+- 오프닝 태스크는 그 전달이 읽은 범위 안에 있을 때만 교환에 들어간다. 기능을 세션 도중에 켜면 첫 읽기는
+  transcript의 마지막 300개 레코드이므로, 그보다 앞에 있는 오프닝 태스크는 요약에 들어가지 않는다.
+- `SessionDef.task`가 비어 있거나 전달된 문구와 첫 줄이 다르면 오프닝 전달은 일반 전달로 처리된다.
+- 기계 전달(mesh, notice, cflow)도 교환을 연다. 실측한 세션 하나에서 교환 25개 가운데 `opener`가 `user`인 교환은
+  1개였다. 범위 설정과 호출 예산은 claunch-5cijd.4에서 다룬다.
 
 ## 범위 밖
 

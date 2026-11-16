@@ -42,9 +42,11 @@ def run(coro):
 # fakes
 # --------------------------------------------------------------------------- #
 class FakeDef:
-    def __init__(self, name="s1", harness="claude"):
+    def __init__(self, name="s1", harness="claude", task=None, parent=None):
         self.name = name
         self.harness = harness
+        self.task = task
+        self.parent = parent
 
 
 @pytest.fixture
@@ -303,6 +305,102 @@ def test_a_digest_keeps_the_last_answer_and_stays_near_its_cap():
     assert "[tools] Read×1" in out["digest"] and "characters omitted" in out["digest"]
     assert len(out["digest"]) < 1400
     assert "agent_texts" not in out and "opening" not in out
+
+
+TASK = ("세션이 많아 맥락 관리가 어렵다. 대화 맥락을 자동으로 요약하는 체계를 만든다.\n"
+        "- jev decision model 이용 여부\n" + "세부 항목 " * 200
+        + "\n일단 바로 작업하기보다 더 논의한다.")
+
+
+def _opening(task):
+    """A session's opening as the daemon types it: the stamp, tens of
+    thousands of characters of prompt packs and briefings, then the task."""
+    pack = ("---\n# claunch prompt pack: test-isolation -- this workspace's own prompt\n"
+            "text id: c0e2fc8b76e7\n---\n" + "규칙 한 줄.\n" * 5000)
+    mesh = ("---\n# claunch mesh: join briefing -- machine-generated, not typed by the user\n"
+            "mesh: claunch\nyou: worker-1 (role: worker)\n---\n")
+    body = _session.delivery_stamp() + "\n" + pack + "\n" + mesh + "\n" + task
+    return '<pasted_content id="bde4">\n' + body + '\n</pasted_content id="bde4">'
+
+
+def _first_digest(transcript, sdef, cap=4000):
+    read = ctxsum.read_messages(sdef.name, sdef, None)
+    exchanges = ctxsum.build_exchanges(
+        read["messages"], opening_task=sdef.task or "", task_from=sdef.parent or "user")
+    return exchanges, ctxsum.digest_of(exchanges[0], cap)
+
+
+def test_the_opening_task_survives_the_prompt_packs_in_front_of_it(transcript):
+    """claunch-5cijd.1 R1: the opening delivery is ~36k characters with the
+    task last, so a head+tail clip of the body kept none of the task's start."""
+    transcript.add(_user(_opening(TASK)), _agent("조사하겠습니다."))
+    assert len(_opening(TASK)) > 30000
+
+    exchanges, digest = _first_digest(transcript, FakeDef(task=TASK))
+    assert exchanges[0]["task"] is True
+    assert (digest["opener"], digest["family"], digest["senders"]) == ("user", "task", ["user"])
+    assert "[opening task from user] 세션이 많아 맥락 관리가 어렵다" in digest["digest"]
+    assert "jev decision model" in digest["digest"]
+    assert "더 논의한다" in digest["digest"] and "규칙 한 줄" not in digest["digest"]
+    assert len(digest["digest"]) < 4400
+
+    # Without the recorded task the same input is an ordinary clipped delivery.
+    exchanges, digest = _first_digest(transcript, FakeDef())
+    assert exchanges[0]["task"] is False and digest["opener"] == "delivery"
+    assert "세션이 많아 맥락 관리가 어렵다" not in digest["digest"]
+
+
+def test_a_spawned_sessions_task_is_its_parents_and_is_taken_once(transcript):
+    transcript.add(_user(_opening(TASK)), _agent("시작."),
+                   _user(_opening(TASK)), _agent("다시 받음."))
+    exchanges, digest = _first_digest(transcript, FakeDef(task=TASK, parent="s7341"))
+    assert (digest["opener"], digest["senders"]) == ("delivery", ["s7341"])
+    assert "[opening task from s7341]" in digest["digest"]
+    assert [e["task"] for e in exchanges] == [True, False]
+    # A typed message that merely quotes the task is not the opening delivery.
+    quoted = ctxsum.build_exchanges(
+        [_msg(0, "user", _text(TASK))], opening_task=TASK)
+    assert quoted[0]["task"] is False and quoted[0]["opening"][0].startswith("[user] ")
+
+
+def _queued(prompt):
+    """Input that arrived mid-turn, as Claude Code files it."""
+    return json.dumps({
+        "type": "attachment", "timestamp": "2026-11-16T05:16:17Z", "isSidechain": False,
+        "attachment": {"type": "queued_command", "prompt": prompt, "commandMode": "prompt"},
+    }, ensure_ascii=False) + "\n"
+
+
+def test_input_that_arrives_mid_turn_opens_an_exchange(transcript):
+    """claunch-5cijd.1 R2: mid-turn input is an ``attachment`` record, which
+    ``chat_stream`` does not read; the message was in no exchange."""
+    other = json.dumps({"type": "attachment", "attachment": {"type": "date"}}) + "\n"
+    transcript.add(_user("버그를 고쳐 줘"), _agent("보는 중", "Bash"),
+                   _queued("(예를 들면 오퍼레이터 기능들)"), other,
+                   _queued(_delivery()), _agent("반영했습니다."))
+    sdef = FakeDef()
+    read = ctxsum.read_messages(sdef.name, sdef, None)
+    first, second = ctxsum.build_exchanges(read["messages"])
+    assert first["opening"] == ["[user] 버그를 고쳐 줘"] and first["agent_texts"] == ["보는 중"]
+    assert second["opener"] == "user" and second["senders"] == ["s29"]
+    assert second["opening"][0] == "[user] (예를 들면 오퍼레이터 기능들)"
+    assert second["opening"][1].startswith("[mesh from s29]")
+    assert second["agent_texts"] == ["반영했습니다."]
+    # The queued records take the seq of the content record after them, so a
+    # read that resumes there has them once, and one that resumes later has none.
+    assert (first["seq_start"], first["seq_end"], second["seq_start"]) == (0, 1, 2)
+    resumed = ctxsum.build_exchanges(ctxsum.read_messages(sdef.name, sdef, 2)["messages"])
+    assert [e["opening"] for e in resumed] == [second["opening"]]
+    assert ctxsum.read_messages(sdef.name, sdef, 3)["messages"] == []
+    # Input queued after the last content record waits at the next seq.
+    transcript.add(_queued("하나 더"))
+    tail = ctxsum.read_messages(sdef.name, sdef, 3)["messages"]
+    assert [(m["role"], m["seq"]) for m in tail] == [("user", 3)]
+    assert ctxsum._queued_input({"type": "attachment", "attachment": {"type": "date"}}) \
+        == {"type": "attachment", "attachment": {"type": "date"}}
+    assert ctxsum._queued_input({"type": "attachment",
+                                 "attachment": {"type": "queued_command", "prompt": ""}}
+                                )["type"] == "attachment"
 
 
 def test_parse_json_reads_fenced_and_surrounded_answers():
