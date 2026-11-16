@@ -897,6 +897,17 @@ Two details that are easy to get wrong:
   breaking the chain would scatter it into unrelated roots. A parent that has
   left, or that never existed, reads as no parent — the same rule the session
   tree already uses for a dangling one.
+- **`orphan_of` says when `parent` is missing for a reason.** A null `parent`
+  has two readings — an operator's own root, or a member whose spawner the
+  roster dropped — and a reader of a filtered roster cannot tell them apart,
+  because the difference lives in the record of the member that is gone. So a
+  local member whose record still names a parent the answer could not carry
+  (`parent` exited, failed, or was deleted; `SessionDef.orphan_of` keeps the
+  name of one deleted outright, claunch-ikiys) reports it here. The value is
+  the parent's **session name**, not the handle `parent` would have carried:
+  a handle is meaningless once its member leaves, and the record holds the
+  name. `cflow/responders.py` reads it to keep an orphan out of the operator's
+  sibling and root groups (claunch-u3hmg).
 - **Learning lineage bumps `roster_version`.** It arrives one hop behind the
   join it describes (the roster fans out immediately; the host's ack comes
   later), so without marking the other guests due it would sit on the

@@ -145,6 +145,13 @@ The user, or you as the owner, may invite another session into one thread
 as a guest (`thread_invite`; `thread_uninvite` removes it). A guest is a
 reviewer and advisor in that thread and nothing more.
 
+The guest is named by its **session name** — the `sNNNN` short name, not the
+handle it wears in a mesh. `thread_invite` resolves it against this daemon's
+own sessions and answers `no session '...' on this daemon` for anything else,
+so a mesh handle has to be turned into a session name first (`claunch mesh
+members <mesh>` prints both columns). A remote session, or one on another
+daemon, cannot be a guest at all (claunch-u3hmg).
+
 A message names who it is for: `@<session>` names one session, `@all` names
 the thread's owner and every guest, `@user` names the person reading the
 thread and no session.
