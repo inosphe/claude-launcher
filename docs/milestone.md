@@ -68,7 +68,7 @@ argparse 오류는 2.
 | `hold <범위> --reason <묻는 것>` / `--release [--reason <답 요지>]` | 사용자 질문 동안의 보류와 해제(6절) |
 | `adopt <범위> --commits <SHA...> --by <사람>` | 배정 전 커밋 채택의 사용자 승인 기록(6절) |
 | `confirm [--head <sha>]` | 모든 범위가 닫혔을 때만 「한 판 확인」 요청. 요청 코멘트에 `- build:` 줄(통과 또는 build not run). 에픽에 build_command 가 있으면 같은 HEAD 의 빌드가 통과해야 한다 |
-| `worktree --dir <dir>` | planner 의 repo 에서 통합 브랜치 워크트리를 만들거나 재사용. 묶음의 `LANDING MODE` 를 처음 한 번 남긴다 |
+| `worktree --dir <dir>` | planner 의 repo 에서 통합 브랜치 워크트리를 만들거나 재사용. 묶음의 `LANDING MODE` 를 처음 한 번 남긴다. 새 통합 브랜치는 그 모드의 기준 master 에서 자른다(pr 이면 fetch 뒤 원격 기준 브랜치) |
 | `planner [--set KEY=VALUE ...] [--by <세션>]` | 에픽의 planner 값을 보인다. `--set` 은 `candidate_test`·`command`·`server`·`repo`·`base_branch`·`integration_branch`·`landing`·`build_command`·`remote` 를 고치고 `PLANNER CHANGED` 코멘트를 남긴다. `landing` 은 `local`·`pr` 만 받는다. `--by` 기본값은 `CLAUNCH_SESSION` 이고 비면 거절한다 |
 | `build --worktree <dir>` | 엔진 빌드(8절). 에픽에 build_command 가 없으면 돌지 않는다(not-run). 실패면 exit 1 |
 | `land --worktree <dir> [--new-pr]` | master 반영(8절). 「한 판 확인」이 닫혀야 돈다. exit 0 은 landed·pr-open |

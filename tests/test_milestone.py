@@ -919,3 +919,32 @@ def test_a_refused_or_unreachable_freeze_is_reported(repo):
         raise urllib.error.URLError("refused")
 
     assert milestone.freeze(b, NAME, by="sched", poster=down)["result"] == "unreachable"
+
+
+def test_in_pr_mode_the_integration_branch_is_cut_from_the_remote_master(tmp_path, monkeypatch, capsys):
+    """gds6-4e7m CONTRACT v1 addendum: gds6 reads pr-mode base master as
+    origin/master after a fetch, so a new integration branch starts there."""
+    from claude_launcher import cli_milestone
+    main = tmp_path / "repo"
+    main.mkdir()
+    git(main, "init", "-q", "-b", "master")
+    commit(main, "a.txt", "a")
+    bare = tmp_path / "origin.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "master", str(bare))
+    git(main, "remote", "add", "origin", str(bare))
+    git(main, "push", "-q", "origin", "master")
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", str(bare), str(clone))
+    remote_tip = commit(clone, "r.txt", "on the remote only")
+    git(clone, "push", "-q", "origin", "master")
+    b = milestone_board(planner={**PLANNER, "repo": str(main), "landing": "pr"})
+    monkeypatch.setattr(milestone, "CliBoard", lambda _d: b)
+    import argparse
+    p = argparse.ArgumentParser()
+    cli_milestone.register(p.add_subparsers())
+    args = p.parse_args(["milestone", "worktree", "--spec", NAME, "--json",
+                         "--dir", str(tmp_path / "integration")])
+    assert args.func(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["head"] == remote_tip and out["landing"]["mode"] == "pr"
+    assert git(main, "rev-parse", "master") != remote_tip  # local master untouched

@@ -178,9 +178,15 @@ def _cmd_planner(args) -> int:
 def _cmd_worktree(args) -> int:
     board = _board(args)
     epic = milestone.find_epic(board, args.spec)
-    out = milestone.ensure_worktree(milestone.planner_of(board, epic["id"]), args.dir)
-    # The batch starts here: its landing mode is fixed on the epic now.
-    out["landing"] = milestone.fix_landing_mode(board, args.spec)
+    planner = milestone.planner_of(board, epic["id"])
+    # The batch starts here: its landing mode is fixed on the epic now, and a
+    # new integration branch is cut from that mode's base master (in pr mode
+    # the remote's after a fetch, gds6-4e7m CONTRACT v1 addendum).
+    landing = milestone.fix_landing_mode(board, args.spec)
+    start = (milestone.base_master(planner, "pr")["sha"]
+             if landing["mode"] == "pr" else "")
+    out = milestone.ensure_worktree(planner, args.dir, start=start)
+    out["landing"] = landing
     _emit(args, {"ok": True, **out}, f"{out['worktree']} {out['branch']} {out['head']} "
                                      f"(landing {out['landing']['mode']})")
     return 0

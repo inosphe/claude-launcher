@@ -633,11 +633,12 @@ def _git(cwd: str, *args: str, check: bool = True) -> subprocess.CompletedProces
     return proc
 
 
-def ensure_worktree(planner: dict, path: str) -> dict:
+def ensure_worktree(planner: dict, path: str, *, start: str = "") -> dict:
     """The scheduler's own worktree of the integration branch, at ``path``,
-    from the planner's ``repo``. The branch starts at ``base_branch`` when it
-    does not exist yet. An existing worktree there is kept when it holds the
-    branch."""
+    from the planner's ``repo``. The branch starts at ``start`` (the batch's
+    base master, :func:`base_master` -- the remote's in pr mode) or else at
+    ``base_branch`` when it does not exist yet. An existing worktree there is
+    kept when it holds the branch."""
     repo, branch, base = (str(planner.get(k) or "") for k in
                           ("repo", "integration_branch", "base_branch"))
     if not (repo and branch and base):
@@ -656,7 +657,7 @@ def ensure_worktree(planner: dict, path: str) -> dict:
         if exists:
             _git(repo, "worktree", "add", path, branch)
         else:
-            _git(repo, "worktree", "add", "-b", branch, path, base)
+            _git(repo, "worktree", "add", "-b", branch, path, start or base)
         created = True
     head = _git(path, "rev-parse", "HEAD").stdout.strip()
     return {"worktree": path, "branch": branch, "head": head, "created": created}
