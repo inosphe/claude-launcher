@@ -7,35 +7,48 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<!-- The settings line (claunch-5cijd.8): the LLM and summary settings module
+     attaches here. This page leaves it empty and keeps it first. -->
+<div id="llm-select"></div>
 <header id="top">
-  <div class="brand">맥락 트리</div>
-  <div class="views" role="radiogroup" aria-label="보기">
-    <button class="view-btn" data-view="unified" role="radio" title="저장된 배치로 조립한 통합 트리">통합</button>
-    <button class="view-btn" data-view="spawn" role="radio" title="spawn 부모 기준 트리">spawn</button>
-    <button class="view-btn" data-view="issue" role="radio" title="이슈 부모 기준 트리">이슈</button>
-  </div>
-  <label class="tog" title="종료되고 최근 닿음·미응답 질문이 없는 가지는 기본으로 제외합니다. 켜면 전부 받습니다"><input type="checkbox" id="quiet"> 조용한 가지 포함 <span id="quiet-count" class="count"></span></label>
-  <button id="reload" title="트리와 stack을 다시 읽습니다">새로 고침</button>
+  <div class="brand">맥락</div>
   <div class="status"><span id="counts"></span><span id="status"></span></div>
+  <button id="reload" title="트리와 stack을 다시 읽습니다">새로 고침</button>
 </header>
 <div id="notice" hidden></div>
 <div id="movebar" hidden></div>
 <main id="main">
-  <section id="tree-wrap" aria-label="세션 트리">
-    <div id="tree" tabindex="0" role="tree"></div>
-    <div id="legend">
-      <span class="hint">↑/↓(j/k): 이동 · ←/→: 접기/펼치기 · o: 항목 패널 · Shift+O: 세션 창 · m: 노드 이동 · Esc: 닫기</span>
-    </div>
-  </section>
-  <aside id="side">
-    <section id="stack" aria-label="돌아갈 자리">
-      <h2>돌아갈 자리 <span id="stack-count" class="count"></span></h2>
-      <div id="stack-focus" class="note"></div>
+  <div id="page">
+    <section id="now" aria-label="현재 focus와 stack">
+      <h2>현재 focus <span class="count">지금 보고 있는 세션</span></h2>
+      <div id="focus-card"></div>
+      <h2>stack <span class="count">돌아갈 자리 · 최근에 떠난 순</span> <span id="stack-count" class="num"></span> <span id="stack-more"></span></h2>
       <div id="stack-list"></div>
     </section>
-    <section id="panel" aria-label="항목 패널" hidden></section>
-  </aside>
+    <section id="recent" aria-label="최근 닿은 세션">
+      <h2>최근 닿은 세션 <span class="count">최근순</span> <span id="recent-count" class="num"></span> <span id="recent-more"></span></h2>
+      <div id="recent-list"></div>
+      <div id="fresh"></div>
+    </section>
+    <section id="tree-wrap" aria-label="세션 트리">
+      <h2>전체 트리
+        <span class="views" role="radiogroup" aria-label="보기">
+          <button class="view-btn" data-view="unified" role="radio" title="저장된 배치로 조립한 통합 트리">통합</button>
+          <button class="view-btn" data-view="spawn" role="radio" title="spawn 부모 기준 트리">spawn</button>
+          <button class="view-btn" data-view="issue" role="radio" title="이슈 부모 기준 트리">이슈</button>
+        </span>
+        <button class="mini" id="expand-all" title="모든 가지를 펼칩니다 (e)">전체 펼치기</button>
+        <button class="mini" id="collapse-all" title="모든 가지를 접습니다 (c)">전체 접기</button>
+        <label class="tog" title="종료되고 최근 활동·미응답 질문이 없는 가지는 기본으로 제외합니다. 켜면 전부 받습니다"><input type="checkbox" id="quiet"> 종료된 가지 포함 <span id="quiet-count" class="count"></span></label>
+      </h2>
+      <div id="tree" tabindex="0" role="tree"></div>
+    </section>
+  </div>
+  <aside id="panel" aria-label="항목 패널" hidden></aside>
 </main>
+<div id="legend">
+  <span class="hint">↑/↓(j/k): 이동 · ←/→: 접기/펼치기 · e: 전체 펼치기 · c: 전체 접기 · o: 항목 패널 · Shift+O: 세션 창 · m: 노드 이동 · Esc: 닫기</span>
+</div>
 <script src="app.js"></script>
 </body>
 </html>

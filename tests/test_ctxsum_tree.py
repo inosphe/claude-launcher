@@ -47,6 +47,7 @@ class FakeSession:
         self.status_value = status
         self.last_visited_at = None
         self.last_input_at = None
+        self.created_at = None
         self.watching = 0
         self.idle_for = 60.0
 
@@ -276,7 +277,8 @@ def test_the_real_shape_is_one_family_under_the_parent_session(ledger, no_key):
     assert find(out["roots"], "s:s7341")["via"] == "pending"      # the topic rule has not run
     assert find(out["roots"], "s:s7341-c")["via"] == "issue"
     assert out["counts"] == {"sessions": 6, "groups": 2, "pending": 2, "pruned": 0,
-                             "quiet_roots": 0, "quiet_sessions": 0}
+                             "quiet_roots": 0, "quiet_sessions": 0, "live": 6,
+                             "unanswered": 0, "last_activity": None, "summarized": 0}
 
 
 def test_a_place_stays_when_the_session_record_changes(ledger, no_key):
@@ -511,40 +513,267 @@ def test_a_one_child_group_is_merged_into_its_child_at_read_time(ledger, no_key)
     assert len(ledger.tree_nodes()) == 2                           # the ledger keeps both places
 
 
-def test_an_untouched_quiet_branch_is_folded_and_kept_when_something_waits(ledger, no_key):
+def test_an_old_branch_is_folded_and_kept_when_something_waits(ledger, no_key):
     fleet = real_fleet()
     tree = make_tree(ledger, fleet)
     run(tree.tick({}, bundles=False))
     ledger.add_touch("s7341-c", "open", "r1", T0, now=T0)
-    ledger.add_touch("s29", "open", "r1", T0 - 50000, now=T0)
+    ledger.add_touch("s7341-b", "open", "r1", T0 - 50000, now=T0)
     ask(ledger, "s7341-b-rev", "g1")
     out = view(tree, now=T0 + 100)
     family = out["roots"][0]
     assert family["id"] == "g:session:s7341" and family["pruned"] is False
-    assert find(out["roots"], "s:s7341-c")["pruned"] is False
-    assert find(out["roots"], "s:s7341-a")["pruned"] is True       # never touched
     branch = find(out["roots"], "g:session:s7341-b")               # a question waits inside
     assert branch["pruned"] is False and branch["unanswered"] == 1
-    assert find(out["roots"], "s:s7341-b")["pruned"] is True
-    assert find(out["roots"], "s:s7341-b-rev")["pruned"] is False
-    assert find(out["roots"], "s:s29")["pruned"] is True           # touched 50000 s ago
-    assert out["counts"]["pruned"] == 4
+    assert out["counts"]["pruned"] == 0
+    # Answered: the inner branch was last touched 50000 s ago and folds; the
+    # family around it was touched a moment ago and stays open.
+    ask(ledger, "s7341-b-rev", "g1", status="answered", answered_by="session")
+    out = view(tree, now=T0 + 100)
+    branch = find(out["roots"], "g:session:s7341-b")
+    assert branch["pruned"] is True and branch["children"] == [] and branch["sessions"] == 2
+    assert out["roots"][0]["pruned"] is False and out["counts"]["pruned"] == 1
     assert view(tree, now=T0 + 100, prune_branches=False)["counts"]["pruned"] == 0
     # The whole family folds to one line once nothing in it is recent or waiting.
-    ask(ledger, "s7341-b-rev", "g1", status="answered", answered_by="session")
     late = view(tree, now=T0 + 50000)
     assert late["roots"][0]["pruned"] is True and late["roots"][0]["children"] == []
     assert late["roots"][0]["sessions"] == 5
 
 
-def test_a_session_on_the_stack_is_not_folded(ledger, no_key):
-    fleet = Fleet(FakeSession("a"), FakeSession("b"))
+def test_a_branch_nothing_is_known_of_is_not_folded(ledger, no_key):
+    """claunch-5cijd.7: an empty ledger says nothing about a branch's age.
+    The first screen of a daemon that never ran the feature shows the live
+    families open."""
+    fleet = real_fleet()
     tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False, llm=False))
+    assert ledger.last_touches() == {}
+    out = view(tree, now=T0)
+    assert out["counts"]["pruned"] == 0
+    assert shape(out["roots"])["g:session:s7341"]["g:session:s7341-b"] == {
+        "s:s7341-b": {}, "s:s7341-b-rev": {}}
+
+
+def test_a_branch_folds_by_the_session_records_when_no_touch_is_on_file(ledger, no_key):
+    """With no touch on file a branch's age is read off the session records:
+    the last input or visit, else the creation time. A busy session keeps
+    its branch open however old the stamps are."""
+    fleet = Fleet(FakeSession("p"), FakeSession("p-a", parent="p"),
+                  FakeSession("q"), FakeSession("q-a", parent="q"),
+                  FakeSession("r"), FakeSession("r-a", parent="r"),
+                  FakeSession("w"), FakeSession("w-a", parent="w", status="busy"))
+    for name, attr, at in (("p", "created_at", T0 - 90000), ("p-a", "created_at", T0 - 90000),
+                           ("q", "created_at", T0 - 90000), ("q-a", "created_at", T0 - 90000),
+                           ("q-a", "last_input_at", T0 - 60),
+                           ("r", "created_at", T0 - 90000), ("r-a", "created_at", T0 - 30),
+                           ("w", "created_at", T0 - 90000), ("w-a", "created_at", T0 - 90000)):
+        setattr(fleet[name], attr, iso(at))
+    tree = make_tree(ledger, fleet)
+    ledger.place("p-a", "g:session:p", "spawn", now=T0)
+    ledger.place("q-a", "g:session:q", "spawn", now=T0)
+    ledger.place("r-a", "g:session:r", "spawn", now=T0)
+    ledger.place("w-a", "g:session:w", "spawn", now=T0)
+    out = view(tree, now=T0)
+    folded = {n["id"]: n["pruned"] for n in out["roots"]}
+    assert folded == {"g:session:q": False,     # typed into a minute ago
+                      "g:session:r": False,     # a session made 30 s ago
+                      "g:session:p": True,      # everything in it is a day old
+                      "g:session:w": False}     # a session in it is busy
+    assert out["counts"]["pruned"] == 1
+
+
+def test_a_session_on_the_stack_is_not_folded(ledger, no_key):
+    fleet = Fleet(FakeSession("a"), FakeSession("a-1", parent="a"),
+                  FakeSession("b"), FakeSession("b-1", parent="b"))
+    tree = make_tree(ledger, fleet)
+    for name in ("a", "a-1", "b", "b-1"):
+        fleet[name].created_at = iso(T0 - 90000)
+    ledger.place("a-1", "g:session:a", "spawn", now=T0)
+    ledger.place("b-1", "g:session:b", "spawn", now=T0)
     ledger.push_stack("a", T0 - 90000, now=T0)
     out = view(tree, now=T0)
-    assert find(out["roots"], "s:a")["pruned"] is False
+    assert find(out["roots"], "g:session:a")["pruned"] is False
     assert find(out["roots"], "s:a")["in_stack"] is True
-    assert find(out["roots"], "s:b")["pruned"] is True
+    assert find(out["roots"], "g:session:b")["pruned"] is True
+
+
+def test_siblings_without_a_touch_are_ordered_by_the_records_then_by_number(ledger, no_key):
+    """claunch-5cijd.7 R3. As text ``s1035`` sorts before ``s29``."""
+    fleet = Fleet(FakeSession("s29"), FakeSession("s1035"), FakeSession("s4"),
+                  FakeSession("s300"), FakeSession("s7"), FakeSession("s8"))
+    fleet["s300"].last_input_at = iso(T0 - 500)
+    fleet["s7"].last_visited_at = iso(T0 - 100)
+    fleet["s8"].created_at = iso(T0 - 9000)
+    tree = make_tree(ledger, fleet)
+    ledger.add_touch("s4", "open", "r1", T0 - 300, now=T0)
+    out = view(tree, now=T0)
+    assert [n["id"] for n in out["roots"]] == [
+        "s:s7", "s:s4", "s:s300",       # visited 100 s ago, touched 300, typed 500
+        "s:s8",                         # no stamp: by its creation time
+        "s:s29", "s:s1035"]             # nothing at all: 29 before 1035
+    by = {n["id"]: n for n in out["roots"]}
+    assert by["s:s7"]["touched_at"] is None and by["s:s7"]["recent_at"] == T0 - 100
+    assert by["s:s4"]["recent_at"] == T0 - 300 == by["s:s4"]["touched_at"]
+    assert by["s:s8"]["recent_at"] is None and by["s:s8"]["created_at"] == T0 - 9000
+
+
+def test_a_session_made_just_now_comes_before_an_older_visit(ledger, no_key):
+    """REVIEW NOTE(s7341, 14:39 UTC): one time per node, the later of its
+    touch/input/visit and its creation. A session spawned a minute ago with
+    nothing typed into it yet goes before one visited ten minutes ago, in
+    the tree and in the flat latest-first list."""
+    fleet = Fleet(FakeSession("old"), FakeSession("new"), FakeSession("bare"))
+    fleet["old"].created_at = iso(T0 - 86400)
+    fleet["old"].last_visited_at = iso(T0 - 600)
+    fleet["new"].created_at = iso(T0 - 60)
+    tree = make_tree(ledger, fleet)
+    out = view(tree, now=T0)
+    assert [n["id"] for n in out["roots"]] == ["s:new", "s:old", "s:bare"]
+    by = {n["id"]: n for n in out["roots"]}
+    assert by["s:new"]["recent_at"] is None and by["s:new"]["sort_at"] == T0 - 60
+    assert by["s:old"]["sort_at"] == T0 - 600
+    # the flat list holds what was touched, typed into or visited; a live
+    # session with nothing on file waits apart, newest first (REVIEW NOTE 3)
+    assert [n["session"] for n in out["recent"]] == ["old"]
+    assert [n["session"] for n in out["fresh"]] == ["new", "bare"]
+
+
+def test_a_task_that_only_names_its_issue_gives_way_to_the_issue_title(ledger, no_key):
+    """REVIEW NOTE 2, A2: the daemon opens an issue-backed session with the
+    task ``issue: <id>``; that line is not shown, the issue's title is."""
+    fleet = real_fleet()
+    fleet["s7341"].sdef.task = "issue: claunch-5cijd"
+    fleet["s7341-a"].sdef.task = "issue: claunch-5cijd.1\n원장 형식을 정한다"
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False, llm=False))
+    tree._titles = {"claunch-5cijd": "대화 맥락 요약"}
+    out = view(tree, now=T0, flatten_groups=False)
+    assert find(out["roots"], "s:s7341")["task"] == ""
+    assert find(out["roots"], "s:s7341-a")["task"] == "원장 형식을 정한다"
+    # no goal, no task line: the group is named by the issue's title
+    assert find(out["roots"], "g:session:s7341")["label"] == "대화 맥락 요약"
+
+
+def test_a_view_carries_its_sessions_as_one_latest_first_list(ledger, no_key):
+    """claunch-5cijd.7 R4: ``recent`` is flat, ignores folding and the quiet
+    filter's shape, and carries what the page draws without another read."""
+    fleet = real_fleet()
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False, llm=False))
+    for i, name in enumerate(("s7341-b-rev", "s29", "s7341-a")):
+        ledger.add_touch(name, "open", "r1", T0 - 1000 * (i + 1), now=T0)
+    ledger.add_touch("s29", "panel", "r2", T0 - 2500, now=T0)
+    summarize(ledger, "s29", "머지를 맡는다")
+    out = view(tree, now=T0 + 90000)                        # the family is folded by now
+    assert out["roots"][0]["pruned"] is True
+    assert [n["session"] for n in out["recent"]] == ["s7341-b-rev", "s29", "s7341-a"]
+    top = out["recent"][1]
+    assert top["summary"]["goal"] == "머지를 맡는다" and top["children"] == []
+    assert top["task"] == "claunch 저장소의 머지를 맡는다" and top["touches"] == 2
+    assert "_rev" not in top
+    assert out["counts"]["last_activity"] == T0 - 1000 and out["counts"]["summarized"] == 1
+    assert [n["session"] for n in view(tree, now=T0, recent_limit=1)["recent"]] == ["s7341-b-rev"]
+    assert view(tree, now=T0, recent_limit=0)["recent"] == []
+
+
+def test_a_group_and_a_session_fall_back_to_the_task_when_there_is_no_summary(ledger, no_key):
+    """claunch-5cijd.7 R6."""
+    fleet = real_fleet()
+    fleet["s7341"].sdef.task = "\n  대화 맥락 요약 기능을 만든다\n둘째 줄"
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False, llm=False))
+    out = view(tree, now=T0, flatten_groups=False)
+    family = out["roots"][0]
+    assert family["label"] == "대화 맥락 요약 기능을 만든다"
+    assert find(out["roots"], "s:s7341")["task"] == "대화 맥락 요약 기능을 만든다"
+    assert family["summarized"] == 0
+    summarize(ledger, "s7341", "요약된 목표")
+    summarize(ledger, "s7341-a", "1단계")
+    family = view(tree, now=T0, flatten_groups=False)["roots"][0]
+    assert family["label"] == "요약된 목표" and family["summarized"] == 2
+
+
+def test_a_row_says_why_its_summary_is_missing_or_behind(ledger, no_key):
+    """claunch-5cijd.7: right after the setting is turned on some sessions
+    have a summary, some were deferred by the budget and some failed."""
+    fleet = Fleet(FakeSession("ok"), FakeSession("late"), FakeSession("broke"),
+                  FakeSession("mended"), FakeSession("none"))
+    tree = make_tree(ledger, fleet)
+    summarize(ledger, "ok", "요약 있음")
+    ledger.set_state(ctxsum_store.DEFERRED_PREFIX + "late", {"at": T0 - 5}, T0)
+    seg = ledger.new_segment("broke", "t", 1, "", T0)
+    ledger.add_segment_summary(seg, "broke", fmt=1, ok=False, now=T0 - 3,
+                               error="timeout after 60s")
+    summarize(ledger, "mended", "다시 됨")
+    ledger.add_session_summary("mended", 1, fmt=1, ok=False, now=T0 - 100, error="old")
+    ledger.add_session_summary("mended", 1, fmt=1, ok=True, now=T0, fields={"goal": "다시 됨"})
+    states = {n["session"]: n["summary_state"] for n in view(tree, now=T0)["roots"]}
+    assert states["ok"] is None and states["none"] is None and states["mended"] is None
+    assert states["late"] == {"state": "deferred", "error": "budget_exceeded", "at": T0 - 5}
+    assert states["broke"] == {"state": "failed", "error": "timeout after 60s",
+                               "at": T0 - 3, "stage": "segment"}
+
+
+def test_the_pass_without_llm_places_touches_and_stacks_and_calls_nothing(
+        ledger, jev_fake, llm_fake):
+    """claunch-5cijd.7 R1: with the setting off the pass still places by the
+    issue and spawn rules, files the touches and keeps the stack. It asks
+    Jev nothing and writes no group summary."""
+    fleet, tree = family(ledger)                  # its own pass asked Jev: start from here
+    jev_fake["calls"].clear()
+    fleet.sessions["loose"] = FakeSession("loose", task="혼자 하는 일")
+    fleet["s7341-a"].last_input_at = iso(T0 - 600)
+    fleet["s7341-c"].last_input_at = iso(T0 - 60)
+    ledger.new_group("topic", "맥락 요약", created_by="jev", now=T0)
+    out = run(tree.tick({}, llm=False))
+    assert out["topics"] is None and "bundles" not in out
+    # typed into s7341-a, then into s7341-c: the first is a place to go back to
+    assert out["touches"] == 2 and out["stack"]["pushed"] == 1
+    assert jev_fake["calls"] == [] and llm_fake["prompts"] == []
+    assert ledger.tree_node("loose") is None                  # the topic rule did not run
+    assert ledger.state("topic_try:loose") is None
+    assert ledger.state("focus")["session"] == "s7341-c"
+    assert [e["session"] for e in ledger.stack()] == ["s7341-a"]
+    fleet["s7341-a"].last_input_at = iso(T0 + 100)
+    out = run(tree.tick({}, llm=False))
+    assert out["touches"] == 1 and out["stack"]["pushed"] == 1
+    assert [e["session"] for e in ledger.stack()] == ["s7341-c"]
+    assert jev_fake["calls"] == [] and llm_fake["prompts"] == []
+    # the same stamps again file nothing and are not even sent to the ledger
+    sent = []
+    real = ledger.add_touches
+    ledger.add_touches = lambda rows, now: sent.append(list(rows)) or real(rows, now=now)
+    assert run(tree.tick({}, llm=False))["touches"] == 0
+    assert sent == [[]]
+
+
+def test_the_clock_runs_the_tree_pass_with_the_setting_off_and_no_llm(home):
+    """claunch-5cijd.7 R1, at the clock: off, the tree pass still starts and
+    is told to leave the LLM and Jev out; no turn is summarized."""
+    calls = []
+
+    class Pass:
+        async def tick(self, cfg, *, llm):
+            calls.append(llm)
+
+    class Summarizer:
+        ledger = None
+
+        def process(self, *a, **kw):
+            raise AssertionError("no summary while the setting is off")
+
+    fleet = Fleet(FakeSession("a", status="busy"))
+
+    async def scenario():
+        clock = ctxsum.ContextSummaryClock(fleet, Summarizer(), tree=Pass(), tree_poll=0.0)
+        await clock.tick()
+        await asyncio.gather(*clock._jobs)
+        fleet["a"].status_value = "idle"
+        await clock.tick()
+        await asyncio.gather(*clock._jobs)
+    assert not store.daemon_config().get("ctxsum")
+    run(scenario())
+    assert calls == [False, False]
 
 
 def ended_fleet():
@@ -989,6 +1218,12 @@ def test_another_views_group_summary_is_written_on_request_only(ledger, no_key, 
     run(tree.tick({}, bundles=True))
     assert list(ledger.bundle_summaries("unified")) == ["g:session:s7341"]
     assert ledger.bundle_summaries("spawn") == {} and ledger.bundle_summaries("issue") == {}
+    # The setting gates a requested summary too (claunch-5cijd.7).
+    with pytest.raises(ctxsum_tree.TreeError) as caught:
+        run(tree.bundle("spawn", "g:session:s7341"))
+    assert (str(caught.value), caught.value.status) == ("summaries_off", 409)
+    assert len(llm_fake["prompts"]) == 1
+    store.set_daemon_field("ctxsum", True)
     out = run(tree.bundle("spawn", "g:session:s7341"))
     assert out["written"] is True and out["summary"]["stale"] is False
     calls = len(llm_fake["prompts"])
@@ -1061,7 +1296,7 @@ def test_the_clock_runs_the_tree_pass_only_while_the_feature_is_on(home, ledger,
 # --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
-def test_the_routes(home, monkeypatch, no_key, llm_fake):
+def test_the_routes(home, monkeypatch, no_key, llm_fake, jev_fake):
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     fleet = real_fleet()
 
@@ -1134,6 +1369,18 @@ def test_the_routes(home, monkeypatch, no_key, llm_fake):
             led = tree.ledger
             summarize(led, "s7341-a", "1단계")
             summarize(led, "s7341-c", "3단계")
+            resp = await client.post("/api/ctxsum/tree/bundles",
+                                     json={"node": "g:session:s7341"})
+            assert (resp.status, (await resp.json())["error"]) == (409, "summaries_off")
+            body = await (await client.post("/api/ctxsum/tree/refresh")).json()
+            assert body["result"]["topics"] is None and "bundles" not in body["result"]
+            # off, nothing in the body turns the calls on (REVIEW NOTE 23:35)
+            led.new_group("topic", "맥락 요약", created_by="jev", now=T0)
+            body = await (await client.post("/api/ctxsum/tree/refresh",
+                                            json={"llm": True, "bundles": True})).json()
+            assert body["result"]["topics"] is None and "bundles" not in body["result"]
+            assert jev_fake["calls"] == [] and llm_fake["prompts"] == []
+            await asyncio.to_thread(store.set_daemon_field, "ctxsum", True)
             body = await (await client.post(
                 "/api/ctxsum/tree/bundles", json={"node": "g:session:s7341"})).json()
             assert body["written"] is True and body["summary"]["title"] == "맥락 요약"
@@ -1190,6 +1437,7 @@ def test_a_group_summary_waits_for_the_budget_and_files_no_attempt(ledger, no_ke
     assert out == {"due": 1, "written": 0, "calls": 0, "errors": ["budget_exceeded"]}
     assert llm_fake["prompts"] == [] and ledger.bundle_attempts("unified") == {}
     with pytest.raises(ctxsum_tree.TreeError) as caught:
+        store.set_daemon_field("ctxsum", True)
         store.set_daemon_field("ctxsum_budget_tokens", 100)
         run(tree.bundle("unified", "g:session:s7341"))
     assert (str(caught.value), caught.value.status) == ("budget_exceeded", 429)

@@ -31,14 +31,23 @@ children are one family.
 **The spawn and issue views** are computed at each request.
 
 **Reading.** A group with one child is merged into that child (flattening),
-and a branch nobody touched for ``ctxsum_tree_prune_after`` seconds, with no
-unanswered question and no stack entry in it, is returned as one line
-(pruning). Both are decided at read time; the ledger keeps everything.
+and a branch whose latest activity -- a touch, the session records' input
+and visit stamps, a session's creation -- is ``ctxsum_tree_prune_after``
+seconds old, with no unanswered question, no stack entry and no busy session
+in it, is returned as one line (pruning). A branch nothing is known of is
+not folded. Both are decided at read time; the ledger keeps everything. A
+view also carries ``recent``: its sessions as one flat list, latest first.
+
+**What the ``ctxsum`` setting gates** is the calls that leave the daemon:
+the topic rule (Jev) and the group summaries (the ``llm:`` backend). The
+issue and spawn rules, the touches and the stack run with the setting off.
 
 **Touches** are the person's: an exchange a person opened, a thread message
 or an answer of theirs, a visit or typed input the session record stamps,
 and what the screen reports. A group's touch is its latest descendant's;
-siblings are ordered by it, latest first.
+siblings are ordered by it, latest first -- by the record's own input and
+visit stamps where no touch is on file, and by id, numbers compared as
+numbers, where there is neither.
 
 **The stack** is the places to return to. When the touches move from session
 A to session B, A goes on it with the time it was left, a gist and the
@@ -58,6 +67,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -66,7 +76,7 @@ from aiohttp import web
 from .. import store
 from ..plan.joint import issue_parent
 from . import briefing, ctxsum_events, ctxsum_store, jev
-from .session import STATUS_EXITED
+from .session import STATUS_BUSY, STATUS_EXITED
 
 log = logging.getLogger(__name__)
 
@@ -89,6 +99,12 @@ BUNDLE_MEMBERS = 12
 #: Seconds between two reads of a board's issue titles.
 TITLES_TTL = 120.0
 TOPIC_CONCURRENCY = 4
+#: Sessions the flat latest-first list of a view carries (``recent``). The
+#: page draws each with its whole cumulative summary; twelve of those is
+#: about two screens, and it is the stack's own default cap.
+RECENT_LIMIT = 12
+#: Seconds the touch count of a node looks back (``touches``): three days.
+TOUCH_WINDOW = 259200.0
 MINE, NOT_MINE = "mine", "not_mine"
 TOPIC_QUESTION = "topic"
 TOPIC_INSTRUCTIONS = (
@@ -153,6 +169,7 @@ def session_info(session: Any) -> Dict[str, Any]:
         "status": status,
         "last_visited_at": getattr(session, "last_visited_at", None),
         "last_input_at": getattr(session, "last_input_at", None),
+        "created_at": getattr(session, "created_at", None),
         "viewers": viewers,
     }
 
@@ -231,10 +248,29 @@ def _children(parent: Dict[str, str]) -> Dict[str, List[str]]:
     return out
 
 
+def _natural(node_id: str) -> Tuple[Any, ...]:
+    """``s29`` before ``s1035``: the digit runs of an id compare as numbers."""
+    return tuple((0, int(part)) if part.isdigit() else (1, part)
+                 for part in re.split(r"(\d+)", node_id) if part)
+
+
+def _sort_at(recent_at: Optional[float], created_at: Optional[float]) -> Optional[float]:
+    """The one time a node is ordered by: the later of its last touch (or,
+    with no touch on file, the records' last input or visit) and when its
+    session was created. A session made a minute ago is as recent as one
+    typed into a minute ago."""
+    times = [t for t in (recent_at, created_at) if t is not None]
+    return max(times) if times else None
+
+
 def _order(nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Siblings by their last touch, latest first; untouched ones last."""
-    return sorted(nodes, key=lambda n: (n["touched_at"] is None,
-                                        -(n["touched_at"] or 0.0), n["id"]))
+    """Siblings latest first by :func:`_sort_at` (``sort_at``); the ones with
+    no time at all come last by id, the numbers in it compared as numbers."""
+    def key(node: Dict[str, Any]) -> Tuple[Any, ...]:
+        if node["sort_at"] is not None:
+            return (0, -node["sort_at"], _natural(node["id"]))
+        return (1, 0.0, _natural(node["id"]))
+    return sorted(nodes, key=key)
 
 
 def flatten(node: Dict[str, Any]) -> Dict[str, Any]:
@@ -252,9 +288,10 @@ def flatten(node: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _recent(node: Dict[str, Any], now: float, after: float) -> bool:
-    """Whether the node was touched within ``after`` seconds (``0``: any
-    touch counts, since nothing is ever old then)."""
-    touched = node["touched_at"]
+    """Whether the node was touched (or, with no touch on file, typed into
+    or visited) within ``after`` seconds (``0``: any counts, since nothing
+    is ever old then)."""
+    touched = node["recent_at"]
     return touched is not None and (after <= 0 or now - touched < after)
 
 
@@ -289,13 +326,26 @@ def drop_quiet(nodes: List[Dict[str, Any]], now: float, after: float
     return kept, out
 
 
+def last_activity(node: Dict[str, Any]) -> Optional[float]:
+    """The latest moment anything is known of the node: a touch, the session
+    records' input and visit stamps, or the time a session was created."""
+    times = [node[k] for k in ("touched_at", "active_at", "created_at")
+             if node.get(k) is not None]
+    return max(times) if times else None
+
+
 def prune(node: Dict[str, Any], now: float, after: float) -> int:
-    """Fold every branch below (and including) ``node`` that nobody touched
-    for ``after`` seconds and that holds no unanswered question and no stack
-    entry: it keeps its line and loses its children. Returns how many nodes
-    were folded."""
-    quiet = node["touched_at"] is None or now - node["touched_at"] >= after
-    if quiet and not node["unanswered"] and not node["attention"]:
+    """Fold every branch below (and including) ``node`` whose latest activity
+    (:func:`last_activity`) is ``after`` seconds old or more, and that holds
+    no unanswered question, no stack entry and no busy session: it keeps its
+    line and loses its children. A branch nothing is known of is not folded:
+    an empty ledger says nothing about how old a branch is. Returns how many
+    nodes were folded."""
+    if not node["children"]:
+        return 0
+    last = last_activity(node)
+    old = last is not None and now - last >= after
+    if old and not node["unanswered"] and not node["attention"] and not node["busy"]:
         node["pruned"] = True
         node["children"] = []
         return 1
@@ -378,6 +428,31 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def _first_line(text: str, limit: int = 140) -> str:
+    for line in (text or "").splitlines():
+        if line.strip():
+            return _clip(line, limit)
+    return ""
+
+
+_ISSUE_LINE = re.compile(r"^\s*issue:\s*\S+\s*$", re.IGNORECASE)
+
+
+def _task_line(text: str, limit: int = 140) -> str:
+    """The task's first line that says something: a line that is only
+    ``issue: <id>`` (the daemon's opening for an issue-backed session) is
+    skipped, since the issue's own title says it better (REVIEW NOTE 2, A2)."""
+    for line in (text or "").splitlines():
+        if line.strip() and not _ISSUE_LINE.match(line):
+            return _clip(line, limit)
+    return ""
+
+
+def _latest(*values: Any) -> Optional[float]:
+    times = [t for t in (ctxsum_events.to_epoch(v) for v in values) if t is not None]
+    return max(times) if times else None
+
+
 class TreeError(Exception):
     """A request the tree refuses; ``status`` is the HTTP status."""
 
@@ -408,6 +483,9 @@ class Tree:
         self._lock: Optional[asyncio.Lock] = None
         self._titles: Dict[str, str] = {}
         self._titles_at = 0.0
+        #: The visit and input stamps the last pass read off each session
+        #: record: a record whose stamps did not move files nothing.
+        self._stamps: Dict[str, Tuple[Any, Any]] = {}
 
     @property
     def ledger(self) -> ctxsum_store.Ledger:
@@ -620,19 +698,25 @@ class Tree:
                                      f"{row['kind']}:{row['key']}",
                                      float(row["answered_at"]), now=now) is not None
         led.set_state("touch_cursor", {"exchange": last_exchange, "event": last_event}, now)
+        stamps: List[Tuple[str, str, str, float, bool]] = []
         for name, info in infos.items():
-            visited = ctxsum_events.to_epoch(info.get("last_visited_at"))
+            seen = (info.get("last_visited_at"), info.get("last_input_at"))
+            if self._stamps.get(name) == seen:
+                continue                # filed by an earlier pass of this process
+            self._stamps[name] = seen
+            visited = ctxsum_events.to_epoch(seen[0])
             if visited is not None:
                 # The record stamps both edges of a viewer socket. A stamp
                 # read while nobody is watching is the closing edge: it says
                 # the person was here until then, not that they came back.
-                new += led.add_touch(name, "visit", str(info["last_visited_at"]), visited,
-                                     now=now, focus=info.get("viewers", 0) > 0) is not None
-            typed = ctxsum_events.to_epoch(info.get("last_input_at"))
+                stamps.append((name, "visit", str(seen[0]), visited,
+                               info.get("viewers", 0) > 0))
+            typed = ctxsum_events.to_epoch(seen[1])
             if typed is not None:
-                new += led.add_touch(name, "input", f"t:{info['last_input_at']}", typed,
-                                     now=now) is not None
-        return new
+                stamps.append((name, "input", f"t:{seen[1]}", typed, True))
+        for name in [n for n in self._stamps if n not in infos]:
+            del self._stamps[name]
+        return new + led.add_touches(stamps, now=now)
 
     # the stack ------------------------------------------------------------ #
     def _gist(self, name: str) -> Tuple[str, str]:
@@ -748,7 +832,9 @@ class Tree:
             fields = (summaries.get(name) or {}).get("fields") or {}
             entries.append({**entry, "waiting": waiting, "node": "s:" + name,
                             "goal": fields.get("goal") or "",
-                            "state": fields.get("state") or ""})
+                            "state": fields.get("state") or "",
+                            "open": fields.get("open") or [],
+                            "progress": fields.get("progress") or []})
         return {"focus": led.state("focus"), "entries": entries,
                 "removed": led.stack_history(limit=history)}
 
@@ -777,6 +863,10 @@ class Tree:
                 "status": (info or {}).get("status") if info else GONE,
                 "via": (row or {}).get("rule") or "pending",
                 "placed": row,
+                "task": _task_line((info or {}).get("task") or ""),
+                "active_at": _latest((info or {}).get("last_input_at"),
+                                     (info or {}).get("last_visited_at")),
+                "created_at": _latest((info or {}).get("created_at")),
             }
         groups = {g["id"]: g for g in led.tree_groups()}
 
@@ -834,7 +924,10 @@ class Tree:
         if group.startswith(SESSION_GROUP):
             name = group[len(SESSION_GROUP):]
             goal = ((summaries.get(name) or {}).get("fields") or {}).get("goal") or ""
-            meta.update(anchor=name, label=goal or name, gone=name not in facts)
+            fact = facts.get(name) or {}
+            title = self._titles.get(fact.get("issue") or "", "") if fact.get("issue") else ""
+            meta.update(anchor=name, label=goal or fact.get("task") or title or name,
+                        gone=name not in facts)
         elif group.startswith(ISSUE_GROUP):
             issue = group[len(ISSUE_GROUP):]
             title = self._titles.get(issue, "")
@@ -847,7 +940,7 @@ class Tree:
         return meta
 
     def build(self, view: str, infos: Dict[str, Dict[str, Any]], *,
-              bundles: bool = True) -> Dict[str, Any]:
+              bundles: bool = True, now: Optional[float] = None) -> Dict[str, Any]:
         """The view's full forest: ``{roots, nodes}`` where ``nodes`` maps
         every node id to its dict (the same objects the forest holds)."""
         led = self.ledger
@@ -861,7 +954,25 @@ class Tree:
         focus = led.state("focus")
         focus_name = focus.get("session") if isinstance(focus, dict) else None
         written = led.bundle_summaries(view) if bundles else {}
+        counts = led.touch_counts((time.time() if now is None else now) - TOUCH_WINDOW)
+        failures = led.summary_failures()
+        deferred = led.states(ctxsum_store.DEFERRED_PREFIX)
         nodes: Dict[str, Dict[str, Any]] = {}
+
+        def summary_state(name: str, summary: Optional[Dict[str, Any]]
+                          ) -> Optional[Dict[str, Any]]:
+            """Why the session's summary is missing or behind: the budget
+            deferred it, or its latest attempt failed. ``None``: neither."""
+            if name in deferred:
+                mark = deferred[name] if isinstance(deferred[name], dict) else {}
+                return {"state": "deferred", "error": "budget_exceeded",
+                        "at": mark.get("at")}
+            failed = failures.get(name)
+            if failed is not None and (summary is None
+                                       or failed["at"] > float(summary["created_at"])):
+                return {"state": "failed", "error": failed["error"], "at": failed["at"],
+                        "stage": failed["stage"]}
+            return None
 
         def make(node_id: str) -> Dict[str, Any]:
             if node_id.startswith("s:"):
@@ -884,8 +995,17 @@ class Tree:
                     "unanswered_items": [
                         {"kind": e["kind"], "ref": e["ref"], "quote": e["quote"], "ts": e["ts"]}
                         for e in waiting[-5:]],
+                    "summary_state": summary_state(name, summary),
+                    "task": fact["task"],
                     "touched_at": touch["at"] if touch else None,
                     "touch_kind": touch["kind"] if touch else "",
+                    "active_at": fact["active_at"], "created_at": fact["created_at"],
+                    "recent_at": touch["at"] if touch else fact["active_at"],
+                    "sort_at": _sort_at(touch["at"] if touch else fact["active_at"],
+                                        fact["created_at"]),
+                    "touches": counts.get(name, 0),
+                    "busy": fact["status"] == STATUS_BUSY,
+                    "live": 0 if fact["status"] in ENDED else 1,
                     "in_stack": name in stacked, "focus": name == focus_name,
                     "attention": name in stacked or name == focus_name,
                     "ended": fact["status"] in ENDED,
@@ -895,12 +1015,23 @@ class Tree:
             else:
                 kids = [make(c) for c in children.get(node_id, [])]
                 times = [k["touched_at"] for k in kids if k["touched_at"] is not None]
+
+                def newest(key: str) -> Optional[float]:
+                    found = [k[key] for k in kids if k[key] is not None]
+                    return max(found) if found else None
                 bundle = written.get(node_id)
                 signature = sorted([k["id"], k["_rev"]] for k in kids)
                 node = {
                     "id": node_id, "kind": "group",
                     **self._group_meta(node_id, facts, summaries),
                     "via": "", "touched_at": max(times) if times else None,
+                    "active_at": newest("active_at"), "created_at": newest("created_at"),
+                    "recent_at": newest("recent_at"), "sort_at": newest("sort_at"),
+                    "touches": sum(k["touches"] for k in kids),
+                    "busy": any(k["busy"] for k in kids),
+                    "live": sum(k["live"] for k in kids),
+                    # what a group summary needs: two children that have one
+                    "summarized": sum(1 for k in kids if k["summary"]),
                     "unanswered": sum(k["unanswered"] for k in kids),
                     "attention": any(k["attention"] for k in kids),
                     "sessions": sum(k["sessions"] for k in kids),
@@ -923,23 +1054,44 @@ class Tree:
 
     def view(self, view: str, cfg: Dict[str, Any], *, now: float, prune_branches: bool = True,
              flatten_groups: bool = True, quiet: bool = False,
-             infos: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+             infos: Optional[Dict[str, Dict[str, Any]]] = None,
+             recent_limit: int = RECENT_LIMIT) -> Dict[str, Any]:
         """One view, as the routes return it. ``quiet`` keeps the branches
-        :func:`drop_quiet` would leave out."""
+        :func:`drop_quiet` would leave out. ``recent`` is the view's sessions
+        as one flat list, latest first, whatever the tree folds or drops."""
         if view not in VIEWS:
             raise TreeError("'view' must be one of " + ", ".join(VIEWS))
         pol = policy(cfg)
         infos = self.infos() if infos is None else infos
-        built = self.build(view, infos)
+        built = self.build(view, infos, now=now)
         roots = built["roots"]
+        sessions = [n for n in built["nodes"].values() if n["kind"] == "session"]
+        # The flat list: every session by when it was last touched (typed
+        # into or visited, with no touch on file), latest first. Copies
+        # without children: the tree below folds and drops, this does not.
+        recent = [{**n, "children": []} for n in sorted(
+            (n for n in sessions if n["recent_at"] is not None),
+            key=lambda n: (-n["recent_at"], _natural(n["id"])))[:max(0, recent_limit)]]
+        # Live sessions nothing is on file for yet (spawned, not typed into
+        # or visited): kept apart so a batch of new workers does not push
+        # the sessions the person was working with out of ``recent``
+        # (REVIEW NOTE 3). Newest first.
+        fresh = [{**n, "children": []} for n in sorted(
+            (n for n in sessions if n["recent_at"] is None and n["live"]),
+            key=lambda n: (-(n["created_at"] or 0.0), _natural(n["id"])))]
+        activity = [n["recent_at"] for n in sessions if n["recent_at"] is not None]
         counts = {
+            "live": sum(n["live"] for n in sessions),
+            "unanswered": sum(n["unanswered"] for n in sessions),
+            "last_activity": max(activity) if activity else None,
+            "summarized": sum(1 for n in sessions if n["summary"]),
             "sessions": sum(1 for n in built["nodes"].values() if n["kind"] == "session"),
             "groups": sum(1 for n in built["nodes"].values() if n["kind"] == "group"),
             "pending": sum(1 for n in built["nodes"].values()
                            if n["kind"] == "session" and n["via"] == "pending"),
             "pruned": 0, "quiet_roots": 0, "quiet_sessions": 0,
         }
-        for node in built["nodes"].values():
+        for node in [*built["nodes"].values(), *recent, *fresh]:
             node.pop("_rev", None)
             node.pop("_signature", None)
         if flatten_groups:
@@ -955,7 +1107,8 @@ class Tree:
                 "settings": {**pol, "enabled": bool(cfg.get(FEATURE)),
                              "prune": prune_branches, "flatten": flatten_groups,
                              "quiet": quiet},
-                "roots": roots, "counts": counts, "focus": focus,
+                "roots": roots, "recent": recent, "fresh": fresh, "counts": counts,
+                "focus": focus,
                 "stack": [e["session"] for e in self.ledger.stack()]}
 
     # moving --------------------------------------------------------------- #
@@ -1143,7 +1296,11 @@ class Tree:
         summary = node["summary"]
         if summary is not None and not summary["stale"] and not force:
             return {"view": view, "node": node_id, "summary": summary, "written": False}
-        result = await self.summarize_bundle(view, node)
+        cfg = await asyncio.to_thread(store.daemon_config)
+        if not cfg.get(FEATURE):
+            # the setting gates every LLM call, a requested one included
+            raise TreeError("summaries_off", 409)
+        result = await self.summarize_bundle(view, node, cfg)
         if "error" in result:
             status = 409 if result["error"] in ("not_enough_members",
                                                 "llm_not_configured") else 502
@@ -1174,9 +1331,14 @@ class Tree:
 
     # one pass ------------------------------------------------------------- #
     async def tick(self, cfg: Optional[Dict[str, Any]] = None, *,
-                   bundles: bool = True) -> Dict[str, Any]:
+                   bundles: bool = True, llm: bool = True) -> Dict[str, Any]:
         """Place what is unplaced, file the new touches, settle the stack and
-        refresh the group summaries that are due. One pass at a time."""
+        refresh the group summaries that are due. One pass at a time.
+
+        ``llm=False`` is the pass that calls nothing outside the daemon: the
+        issue and spawn rules, the touches and the stack. The topic rule
+        (Jev) and the group summaries (the ``llm:`` backend) are left out.
+        It is what the clock runs while the ``ctxsum`` setting is off."""
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
@@ -1188,11 +1350,11 @@ class Tree:
             out: Dict[str, Any] = {
                 "sessions": len(infos),
                 "placed": await asyncio.to_thread(self.place_by_rules, infos, now),
-                "topics": await self.place_topics(infos, cfg, now),
+                "topics": await self.place_topics(infos, cfg, now) if llm else None,
                 "touches": await asyncio.to_thread(self.derive_touches, infos, now),
                 "stack": await asyncio.to_thread(self.advance_stack, infos, cfg, now),
             }
-            if bundles:
+            if bundles and llm:
                 out["bundles"] = await self.refresh_bundles(cfg, now, infos=infos)
             return out
 
@@ -1243,17 +1405,21 @@ async def h_tree(request: web.Request) -> web.Response:
 
 
 async def h_refresh(request: web.Request) -> web.Response:
-    """One pass now, whether or not the feature is on. ``{"bundles": false}``
-    leaves the group summaries (no LLM call)."""
+    """One pass now. It follows the ``ctxsum`` setting as the clock does:
+    off, it is the pass that calls nothing outside the daemon (no Jev, no
+    LLM), and nothing in the body turns those calls on. ``{"bundles":
+    false}`` leaves the group summaries."""
     tree: Tree = request.app["ctxsum_tree"]
     body = await _body(request)
     if body is None:
         return _error("body must be a JSON object")
-    return await _guard(lambda: _result(tree.tick(bundles=body.get("bundles", True) is not False)))
 
-
-async def _result(coro) -> Dict[str, Any]:
-    return {"result": await coro}
+    async def work():
+        cfg = await asyncio.to_thread(store.daemon_config)
+        return {"result": await tree.tick(
+            cfg, bundles=body.get("bundles", True) is not False,
+            llm=bool(cfg.get(FEATURE)))}
+    return await _guard(work)
 
 
 async def h_move(request: web.Request) -> web.Response:
