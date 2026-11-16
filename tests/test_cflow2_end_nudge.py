@@ -14,7 +14,7 @@ strip still answer both questions -- the gate is not hidden from the person,
 only from the notification surfaces.
 
 The other two questions at this place in the round are untouched: the
-60-second plan gate (``closure-choice``) and the round-kind question still
+five-minute plan gate (``closure-choice``) and the round-kind question still
 carry their nudge, and the release question keeps its text for the one
 instruction that is not about a notification -- the ``claunch hold`` a
 re-asked release question must run as its last action (claunch-llfac).
@@ -30,7 +30,8 @@ from claude_launcher.cflow2 import layers, runtime
 
 END_SITES = ("settle/end-decision.call", "settle/release-decision.call")
 # PR #950 (claunch-umf88.1) added a third question at the same place in the round:
-# the 60-second plan gate asks pause/skip/reject with a five-minute deadline.
+# the plan gate asks pause/skip/reject with a five-minute deadline (one window
+# since claunch-kjh99.2; it used to wait 60 seconds first).
 CLOSURE_SITE = "settle/closure-choice.call"
 # claunch-5h24e.3: the round-kind question an agent hands to the user
 # (round-kind-choice's user-delegation) stops the round before any work.
