@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
+import shutil
 import time
 
 import pytest
@@ -21,6 +23,7 @@ import pytest
 from claude_launcher import profile, store
 from claude_launcher.cflow import engine as cflow_engine
 from claude_launcher.cflow.engine import CflowError
+from claude_launcher.cflow2 import store as cflow2_store
 from claude_launcher.daemon import cflow_clock, mesh_roles, rebrief, session_reminder, wallclock
 from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.harness import SessionDef
@@ -1170,6 +1173,63 @@ def test_role_source_reminds_a_session_with_no_cflow_run(proj):
     assert "## Role" in block
     assert "role: worker on m" in block
     assert "## Cflow" not in block
+
+
+#: `improv-worker-v2`가 `pause`에서 들어가는 자리(settle/closure-pause-wait).
+#: 노드 id를 pause 판정(`cflow2_pause.PAUSE_NODE`)이 읽고, 프로브가
+#: plan-waiting 게이트를 폴링하므로 「사람이 풀어야 하는 자리」로도 읽힌다.
+PAUSE_WAIT = """
+cflow: 2
+name: pause
+returns: {ok: {}}
+body:
+  - id: closure-pause-wait
+    wait:
+      probe: [claunch, gate, plan-waiting, --notify]
+      poll: 30
+"""
+
+
+def test_a_session_paused_in_the_plan_gate_hears_no_reminder(proj):
+    """라운드 막바지 plan 게이트의 pause 동안에는 리마인더를 타이핑하지 않는다.
+
+    pause는 런이 들고 있다(`cflow2_pause`) — 세션 상태(사람의 pause·hold)를
+    건드리지 않으므로 깨어나면 저절로 풀린다. 이 테스트가 덮는 것은 그 판정을
+    부르는 `session_reminder.tick`의 억제 호출부다(claunch-umf88.1.1): 런을
+    손으로 쓴 state가 아니라 **컴파일한 런**으로 세우고, 두 독자가 같은 자리를
+    어떻게 읽는지 함께 고정한다 — plan 답변 전달을 미루는 좁은 판정
+    (`cflow2_pause.scope_paused`, 노드 이름)과 리마인더를 held로 두는 넓은 판정
+    (`waits_on_person`, 프로브).
+    """
+    from claude_launcher.daemon import cflow2_pause
+
+    cwd = str(proj)
+    _start_v2(cwd, PAUSE_WAIT)
+    sess = _FakeSession("w1", cwd)
+    mgr = _KinManager({"w1": sess})
+    mesh_mgr = _FakeMeshMgr(_FakeMesh("m", 0), role="worker")
+    service = session_reminder.SessionReminderService(mgr, mesh_mgr)
+
+    assert cflow2_pause.scope_paused(cwd, "w1") is True   # plan 답변을 미루는 독자
+    assert service.waits_on_person("w1") is True          # 리마인더를 held로 두는 독자
+
+    asyncio.run(service.tick(1000.0))      # first sight arms the role source
+    asyncio.run(service.tick(1601.0))      # due, and held: nothing is typed
+    assert sess.delivered == []
+    assert service._roles["w1"]["held_at"] == 1601.0
+
+    # pause가 끝나면(런 슬롯이 사라지면) 기다린 시간을 한꺼번에 토해내지 않고
+    # 한 번 re-arm한 뒤 다음 간격에 말한다. state.json만 지우면 체크포인트가
+    # 같은 상태를 다시 읽으므로(`RunStore.load_state`) 슬롯을 통째로 지운다.
+    import shutil
+
+    shutil.rmtree(cflow2_store.RunStore(cwd, "w1").dir)
+    assert service.waits_on_person("w1") is False
+    asyncio.run(service.tick(2202.0))
+    assert sess.delivered == [] and service._roles["w1"]["held_at"] is None
+    asyncio.run(service.tick(2900.0))
+    assert len(sess.delivered) == 1
+    assert "## Role" in sess.delivered[0]
 
 
 class _StillScreenSession(_FakeSession):
