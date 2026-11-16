@@ -4742,6 +4742,10 @@ body.split-float #term-wf {
   background: #11151b; border-bottom: 1px solid #2a2e36;
 }
 .canvas-tile:not(.focused) .canvas-tile-head .term-header { opacity: .62; }
+/* The controls a tile's bar does not carry (canvas-page.js trimTileHeader):
+   a class of their own, because the header's painter toggles `hidden` on
+   some of them by the session's state. */
+.canvas-tile-head .tile-off { display: none !important; }
 /* The session's state word on the window's title (canvas-page.js paintState). */
 .canvas-tile .split-frame-title[data-state="running"] { color: #3fb950; }
 .canvas-tile .split-frame-title[data-state="hold"] { color: #d29922; }

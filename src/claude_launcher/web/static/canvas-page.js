@@ -157,6 +157,10 @@ globalThis.CanvasPage = (() => {
       // (`paintWinPause(node, on, onPress)`), drawn by the same function on a
       // tile as on a session window.
       pause: typeof s.pause === "function" ? s.pause : null,
+      // The session header's painter, `header(name, status, find)` (app.js
+      // paintHeaderState): what a tile's bar says is what the session
+      // screen's says about the same session.
+      header: typeof s.header === "function" ? s.header : null,
       // The page's text-size rule: `{min(), max(), size()}` (FONT_MIN,
       // FONT_MAX and the reader's chosen size).
       font: s.font && typeof s.font === "object" ? s.font : null,
@@ -671,6 +675,7 @@ globalThis.CanvasPage = (() => {
         t.header = null;
       }
       if (t.header) {
+        trimTileHeader(t.header.root);
         node.insertBefore(t.headerHost, node.firstChild);
         // The bar fits its own column (contract 4절 단계 B): toolbar.js keeps
         // one fitter per mount, and this is the call that makes one for this
@@ -717,40 +722,49 @@ globalThis.CanvasPage = (() => {
     return t;
   }
 
-  /* The controls on a tile's header, wired to THAT tile's session.
+  /* The controls a tile's header keeps, and what each press does there.
 
-     Only the verbs the page already takes a session for are reachable from a
-     tile: kill, hold, pause, archive, resume and pin all read their argument
-     (`killSession(name)`), so a press in a tile does what the same press does
-     in the session screen's bar, on the tile's own session. Everything else in
-     the bar acts on `currentName`, which on the canvas is whatever session the
-     session screen last showed — pressing it in a tile would act on a session
-     the reader is not looking at. Those open the session screen instead, where
-     they act on what is in front of the reader (the tile head's ⧉ does the
-     same thing for the whole bar).
+     A tile's bar is the session screen's bar (SessionHeader), painted by the
+     session screen's own painter about the tile's session (hooks.header →
+     app.js paintHeaderState): the title, the status badge, the 📌 and the
+     lifecycle group. Those are the controls whose verbs already take a
+     session name (app.js tileSessionAction), so a press on a tile acts on
+     the tile's session, and on the canvas.
 
-     This is a delegation, not a second set of listeners: the tile's copy has
-     no ids, so the page's own `$("term-kill")` bindings never reach it. */
+     Every other control reads `currentName` or opens a pane of the session
+     screen, so until those panes can be instanced per session (stage 2)
+     a tile does not show them: a press there would act on another session,
+     or leave the canvas (review m-8374a6f6, 지시 4). The one way from a tile
+     to its session's screen is the window head's ⧉.
+
+     `term-hold` is the mesh delivery-hold chip, not the session's hold; the
+     lifecycle segment is `term-idle-hold`. */
   const TILE_ACTIONS = {
     "term-kill": (name) => hooks.action("kill", name),
-    "term-hold": (name) => hooks.action("hold", name),
+    "term-idle-hold": (name) => hooks.action("hold", name),
     "term-pause": (name) => hooks.action("pause", name),
     "term-archive": (name) => hooks.action("archive", name),
     "term-resume": (name) => hooks.action("resume", name),
     "term-pin": (name) => hooks.action("pin", name),
-    "term-goto": (name) => openInSessionScreen(name),
-    "term-details": (name) => openInSessionScreen(name),
   };
-  const TILE_OPENS_SCREEN = new Set([
-    "term-brief", "term-observer", "term-webdebug", "term-blockbar",
-    "term-procsbtn", "term-rebrief", "term-retro", "term-fork", "term-merge",
-    "term-idle-hold", "term-zoom-out", "term-zoom-level", "term-zoom-in",
-    "term-splitbtn", "term-simsbtn", "term-categorybtn", "term-chartbtn",
-    "term-clibtn", "term-wrapupbtn", "term-planbtn", "term-chatbtn",
-    "term-subprocbtn", "term-vmbtn", "term-qabtn", "term-threadsbtn",
-    "term-view", "term-reminder", "term-timer", "term-timer-skip",
-    "term-link", "term-conn", "term-scroll", "term-size",
+  const TILE_KEEP = new Set([
+    "term-title", "term-status", "term-pin", "term-life", ...Object.keys(TILE_ACTIONS),
   ]);
+  const TILE_OFF = "tile-off";
+
+  /* Take out of a tile's bar every element that is not a kept control, does
+     not hold one and is not inside one. A class of its own and not
+     `hidden`: the painter toggles `hidden` on some of these (rebrief, retro,
+     webdebug) by the session's state, and must not bring them back here. */
+  function trimTileHeader(root) {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    const kept = [...root.querySelectorAll("[data-sh]")]
+      .filter((n) => TILE_KEEP.has(n.dataset.sh));
+    for (const n of root.querySelectorAll("*")) {
+      const keep = kept.some((k) => k === n || n.contains(k) || k.contains(n));
+      n.classList.toggle(TILE_OFF, !keep);
+    }
+  }
 
   function bindTileHeader(t) {
     if (!t.header || t.headerBound) return;
@@ -763,17 +777,12 @@ globalThis.CanvasPage = (() => {
       if (!el) return;
       const name = el.dataset.sh;
       const run = TILE_ACTIONS[name];
-      if (run) {
-        // A control that acts on this tile's session. The press is the tile's,
-        // so the tile comes forward first — the reader's next press should
-        // land on what they just acted on.
-        focusTile(sessionName);
-        if (hooks.action || name === "term-goto" || name === "term-details") run(sessionName);
-        return;
-      }
-      if (TILE_OPENS_SCREEN.has(name)) {
-        openInSessionScreen(sessionName);
-      }
+      if (!run) return;
+      // A control that acts on this tile's session. The press is the tile's,
+      // so the tile comes forward first — the reader's next press should
+      // land on what they just acted on.
+      focusTile(sessionName);
+      if (hooks.action) run(sessionName);
     });
   }
 
@@ -809,9 +818,15 @@ globalThis.CanvasPage = (() => {
       const title = t.header.find("term-title");
       if (title && title.textContent !== t.session) title.textContent = t.session;
       const badge = t.header.find("term-status");
-      if (badge) {
+      const status = t.liveStatus || (row ? row.status || "" : "missing");
+      if (hooks.header && row) {
+        // The session screen's painter, about this tile's session.
+        hooks.header(t.session, status, (id) => t.header.find(id));
+      } else if (badge) {
         badge.textContent = word;
-        badge.dataset.state = row ? (row.archived_at ? "archived" : row.status || "") : "missing";
+      }
+      if (badge) {
+        badge.dataset.state = row ? (row.archived_at ? "archived" : status) : "missing";
       }
       // Whether the row is focusable at all: a held or ended session's tile is
       // a stopped window, and its bar says so the way the session screen's
@@ -1032,11 +1047,15 @@ globalThis.CanvasPage = (() => {
     const live = { status };
     const word = stateWord(live) || status;
     if (t.frame) t.frame.title.dataset.live = word;
+    t.liveStatus = status;
     if (!t.header) return;
     const badge = t.header.find("term-status");
-    if (!badge) return;
-    badge.textContent = word;
-    badge.dataset.state = status;
+    if (hooks.header && record(t.session)) {
+      hooks.header(t.session, status, (id) => t.header.find(id));
+    } else if (badge) {
+      badge.textContent = word;
+    }
+    if (badge) badge.dataset.state = status;
   }
 
   /* The route is the daemon's own capture — `GET /api/sessions/{name}/capture

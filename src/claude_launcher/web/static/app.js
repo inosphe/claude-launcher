@@ -212,6 +212,9 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   // The session window's 「paused — press to resume」 badge, by the same
   // function, so a tile the budget stopped looks like a window it stopped.
   pause: (node, on, onPress) => paintWinPause(node, on, onPress),
+  // A tile's header is painted by the session screen's own painter, about the
+  // tile's session and through the tile mount's lookup (paintHeaderState).
+  header: (name, status, find) => paintHeaderState(name, status, find),
   // The text-size rule the session window's pill keeps: the bounds, and the
   // reader's size a tile starts at. Read when a tile asks — these constants
   // are declared further down this script, after this call has run.
@@ -3748,17 +3751,20 @@ function syncSessionPinUi() {
       if (typeof observePinTitle === "function") button.title = observePinTitle(name, on);
     }
   }
-  const chip = $("term-pin");
-  if (chip) {
-    const name = typeof currentName === "undefined" ? null : currentName;
-    const on = !!name && isSessionPinned(name);
-    if (typeof chip.setAttribute === "function") {
-      chip.setAttribute("aria-pressed", on ? "true" : "false");
-    }
-    chip.classList.toggle("on", on);
-    chip.title = on ? "unpin this session tab"
-      : "pin this session as a tab";
+  paintPinChip($("term-pin"), typeof currentName === "undefined" ? null : currentName);
+}
+
+/* One header's 📌 for one session: the session screen's (`#term-pin`, the
+   attached session) or a canvas tile's copy (its own session). */
+function paintPinChip(chip, name) {
+  if (!chip) return;
+  const on = !!name && isSessionPinned(name);
+  if (typeof chip.setAttribute === "function") {
+    chip.setAttribute("aria-pressed", on ? "true" : "false");
   }
+  chip.classList.toggle("on", on);
+  chip.title = on ? "unpin this session tab"
+    : "pin this session as a tab";
 }
 
 /* The one verb every pin control calls: the row's 📌, `f` on a focused
@@ -21087,19 +21093,24 @@ function lifeAllows(btn) {
 function syncSessionKillControls(name = currentName) {
   if (!name || name !== currentName) return;
   const session = sessionsCache.find((s) => s.name === name);
+  for (const id of ["term-kill", "m-kill"]) paintKillButton($(id), name);
+}
+
+/* One kill button for one session, from that session's record and its
+   pending press: the session screen's two (header and phone bar) and a
+   canvas tile's copy draw through here. */
+function paintKillButton(button, name) {
+  if (!button) return;
+  const session = sessionsCache.find((s) => s.name === name);
   const state = killControlState(session, killUiState.get(name));
-  for (const id of ["term-kill", "m-kill"]) {
-    const button = $(id);
-    if (!button) continue;
-    button.textContent = state.label;
-    // The header's kill is a segment of the lifecycle group, which also
-    // disables it where the state has no kill to offer (syncTermLife).
-    button.disabled = state.disabled || !lifeAllows(button);
-    button.title = state.title;
-    button.setAttribute("aria-busy", state.phase === "pending" ? "true" : "false");
-    button.classList.toggle("kill-pending", state.phase === "pending");
-    button.classList.toggle("kill-winddown", state.phase === "winddown");
-  }
+  button.textContent = state.label;
+  // The header's kill is a segment of the lifecycle group, which also
+  // disables it where the state has no kill to offer (syncTermLife).
+  button.disabled = state.disabled || !lifeAllows(button);
+  button.title = state.title;
+  button.setAttribute("aria-busy", state.phase === "pending" ? "true" : "false");
+  button.classList.toggle("kill-pending", state.phase === "pending");
+  button.classList.toggle("kill-winddown", state.phase === "winddown");
 }
 
 /* The rail card's half of the same acknowledgement. `k` names a card that
@@ -22392,7 +22403,7 @@ function railCardQuickFork(name) {
    The verdict is kept on each button (data-life-off) because kill's disabled
    state is also written by syncSessionKillControls, and the pause and resume
    handlers re-enable their button when the request settles. */
-function syncTermLife({ exited, paused, held, failed, archived }) {
+function syncTermLife({ exited, paused, held, failed, archived }, find = $) {
   const checked = archived ? "term-archive"
     : !exited ? "term-resume"
     : paused ? "term-pause"
@@ -22407,7 +22418,7 @@ function syncTermLife({ exited, paused, held, failed, archived }) {
     "term-archive": archived,
   };
   for (const [id, disabled] of Object.entries(off)) {
-    const btn = $(id);
+    const btn = find(id);
     if (!btn) continue;
     btn.classList.toggle("hidden", false);
     btn.setAttribute("aria-checked", String(id === checked));
@@ -22416,13 +22427,21 @@ function syncTermLife({ exited, paused, held, failed, archived }) {
   }
 }
 
-function setStatusBadge(status) {
-  const badge = $("term-status");
+/* What one header says about one session (contract
+   `claunch-canvas-view-mode-e6w1s` 4절, review m-8374a6f6 지시 4): the
+   status badge, the controls an ended session has no use for, the lifecycle
+   group, the 📌 and the kill button. `find(id)` is the mount's own lookup —
+   `$` for the session screen's bar, a tile's `SessionHeader` mount for its
+   copy — and `name` is the session that mount is about, so a tile's bar is
+   painted from ITS session and never from the one the screen is attached to.
+   setStatusBadge is this plus what only the session screen has. */
+function paintHeaderState(name, status, find = $) {
+  const badge = find("term-status");
   // Every session is archivable — a live one is ended by the press (see
   // archiveSession). An archived record keeps resume while archive itself
   // disappears, because that transition is the one already done.
   const exited = status === "exited";
-  const record = sessionsCache.find((s) => s.name === currentName) || {};
+  const record = sessionsCache.find((s) => s.name === name) || {};
   const archived = !!record.archived_at;
   // The badge says `paused` for a paused record: the socket's word is still
   // `exited` (and every control below reads that), but the header is where
@@ -22439,19 +22458,29 @@ function setStatusBadge(status) {
   const failed = exited && !held && !!record.failed_at;
   const marker = delayed ? "delayed" : held ? "hold" : failed ? "failed" : paused ? "paused" : "";
   const q = delayed && record.restore_queue;
-  badge.textContent = q ? `queued ${q.rank}/${q.total}` : marker || status;
-  badge.className = `badge ${status}${held && !delayed ? " hold" : ""}${marker && marker !== "hold" ? ` ${marker}` : ""}`;
-  // The rail dot's grade in words (dotTitle): how many rows a busy session
-  // moved in the last minute, how long an idle one has sat. Only when the
-  // poll's record agrees with the socket's word, or the two would contradict.
-  badge.title = typeof dotTitle === "function" && record.status === status
-    ? dotTitle(record) : "";
+  if (badge) {
+    badge.textContent = q ? `queued ${q.rank}/${q.total}` : marker || status;
+    badge.className = `badge ${status}${held && !delayed ? " hold" : ""}${marker && marker !== "hold" ? ` ${marker}` : ""}`;
+    // The rail dot's grade in words (dotTitle): how many rows a busy session
+    // moved in the last minute, how long an idle one has sat. Only when the
+    // poll's record agrees with the socket's word, or the two would contradict.
+    badge.title = typeof dotTitle === "function" && record.status === status
+      ? dotTitle(record) : "";
+  }
   // Rebrief types into a live terminal; on an exited one there is nobody to
   // read it, so the button yields its spot to resume.
-  $("term-rebrief").classList.toggle("hidden", exited);
-  $("term-retro").classList.toggle("hidden", exited);
-  $("term-webdebug")?.classList.toggle("hidden", exited);
-  syncTermLife({ exited, paused, held, failed, archived });
+  find("term-rebrief")?.classList.toggle("hidden", exited);
+  find("term-retro")?.classList.toggle("hidden", exited);
+  find("term-webdebug")?.classList.toggle("hidden", exited);
+  syncTermLife({ exited, paused, held, failed, archived }, find);
+  if (name) {
+    paintPinChip(find("term-pin"), name);
+    paintKillButton(find("term-kill"), name);
+  }
+}
+
+function setStatusBadge(status) {
+  paintHeaderState(currentName, status, $);
   if (typeof syncSessionPinUi === "function") syncSessionPinUi();
   syncSessionKillControls();
   if (typeof syncSessionHandoffControls === "function") syncSessionHandoffControls();

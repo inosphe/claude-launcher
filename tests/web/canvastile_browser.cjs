@@ -85,6 +85,14 @@ const HARNESS = [
   "function resumeFloatWin() {}",
   `${sliceFn("el")}\n${sliceFn("winSelector")}\n${sliceFn("paintWinPause")}`,
   "window.__paintWinPause = paintWinPause;",
+  // The session header's painter, as app.js runs it for the session screen
+  // and hands it to the canvas (paintHeaderState), with what it reads.
+  "const killUiState = new Map();",
+  "function isSessionPinned() { return false; }",
+  "function $(id) { return document.getElementById(id); }",
+  ["syncTermLife", "paintPinChip", "killControlState", "lifeAllows", "paintKillButton",
+    "paintHeaderState"].map(sliceFn).join("\n"),
+  "window.__paintHeader = paintHeaderState;",
   // The hook with the page helper it reads (the terminal background).
   `window.__makeTerminal = (function () {\n${sliceFn("terminalPageBackground")}\n`
     + `${sliceFn(hookName)}\nreturn ${hookName};\n})();`,
@@ -180,9 +188,12 @@ const HARNESS = [
           // both on the next turn so the tile's own handlers are in place.
           setTimeout(() => {
             if (link.onopen) link.onopen({});
+            // The session's own status, as the daemon's `init` carries it.
+            const rec = globalThis.sessionsCache.find((r) => r.name === name) || {};
+            const status = rec.status || "running";
             const init = JSON.stringify({
-              type: "init", cols: 80, rows: 24, status: "running",
-              pid: 11, owner: true, exited: false, alt: false, mouse: false,
+              type: "init", cols: 80, rows: 24, status,
+              pid: 11, owner: true, exited: status === "exited", alt: false, mouse: false,
             });
             if (link.onmessage) link.onmessage({ data: init });
           }, 0);
@@ -194,6 +205,7 @@ const HARNESS = [
         action: (verb, name) => { window.__actions.push({ verb, name }); },
         maxChannels: () => 16,
         pause: (node, on, onPress) => window.__paintWinPause(node, on, onPress),
+        header: (name, status, find) => window.__paintHeader(name, status, find),
         font: { min: () => 8, max: () => 28, size: () => 13 },
       });
       window.__focusFrames = [];
@@ -374,9 +386,9 @@ const HARNESS = [
         menus: bar ? bar.querySelectorAll('[data-sh="term-more"]').length : 0,
       };
     });
-    assert(fitState.glyphs > 0,
-      "the tile's header kept every label in a 460px column: "
-        + JSON.stringify(fitState));
+    // The ⋯ is the bar's own (toolbar.js fits each mount); the controls a
+    // tile does not carry are out of the row, so a 460px column may keep
+    // its labels.
     assert.equal(fitState.menus, 1, "the tile's header has no ⋯ of its own");
     assert(fitState.scroll <= fitState.width + 2,
       `the tile's header overflows it: ${fitState.scroll} > ${fitState.width}`);
@@ -607,12 +619,88 @@ const HARNESS = [
       foreign);
     check("a tile without the size does not send a resize", claims.length === 0, claims);
 
+    /* ---- the tile's header (review m-8374a6f6, 지시 4) ----
+
+       A tile's bar is the session screen's bar, painted by the session
+       screen's painter about the tile's session, and carrying only the
+       controls that act on that session from the canvas. */
+    const KEEP = ["term-title", "term-status", "term-pin", "term-life", "term-resume",
+      "term-idle-hold", "term-pause", "term-kill", "term-archive"];
+    const headerOf = (name) => page.evaluate((args) => {
+      const [n, keep] = args;
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === n);
+      const bar = tile && tile.querySelector(".canvas-tile-head .term-header");
+      if (!bar) return null;
+      const shown = (el) => el.getClientRects().length > 0
+        && getComputedStyle(el).visibility !== "hidden";
+      const visible = [...bar.querySelectorAll("[data-sh]")].filter(shown)
+        .map((el) => el.dataset.sh);
+      const ctl = (k) => bar.querySelector(`[data-sh="${k}"]`);
+      const more = ctl("term-more");
+      return {
+        width: Math.round(bar.getBoundingClientRect().width),
+        visible,
+        stray: visible.filter((k) => !keep.includes(k) && k !== "term-more"),
+        glyphs: bar.querySelectorAll("[data-toolbar-glyph]").length,
+        overflowed: bar.querySelectorAll(".toolbar-overflow").length,
+        moreShown: !!(more && shown(more)),
+        resume: ctl("term-resume") && ctl("term-resume").disabled,
+        pause: ctl("term-pause") && ctl("term-pause").disabled,
+        badge: ctl("term-status") && ctl("term-status").textContent,
+      };
+    }, [name, KEEP]);
+
+    const kept = await headerOf("s2");
+    check("a tile's header shows only the controls that act on its session",
+      kept && kept.stray.length === 0
+        && ["term-title", "term-status", "term-pin", "term-kill"].every((k) => kept.visible.includes(k)),
+      kept);
+
+    // The painter is the session screen's: an ended session's bar offers
+    // resume and no pause, as the session screen's does for it.
+    const ended = await headerOf("s3");
+    check("an ended tile's lifecycle group is painted by the session header's painter",
+      ended && ended.resume === false && ended.pause === true && ended.badge === "exited",
+      ended);
+
+    // Wide: the labels stay (the m-f2efaf9b screenshot showed glyphs at
+    // about 1270px).
+    await page.evaluate(() => {
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === "s2");
+      tile.style.width = "1200px";
+    });
+    await wait(400);
+    const wide = await headerOf("s2");
+    check("a wide tile's header shows its labels",
+      wide && wide.width > 1000 && wide.glyphs === 0 && wide.overflowed === 0
+        && !wide.moreShown, wide);
+
+    // Every control left on a tile's bar is pressed: none of them leaves the
+    // canvas (the window head's ⧉ is the way to the session screen).
+    const stays = await page.evaluate(() => {
+      const before = location.hash;
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === "s2");
+      const bar = tile.querySelector(".canvas-tile-head .term-header");
+      const pressed = [];
+      for (const el of bar.querySelectorAll("[data-sh]")) {
+        if (!el.getClientRects().length) continue;
+        el.click();
+        pressed.push(el.dataset.sh);
+      }
+      return { before, after: location.hash, pressed };
+    });
+    check("a press on a tile's header controls leaves location.hash alone",
+      stays.before === stays.after && stays.pressed.length >= 4, stays);
+
     for (const r of results) {
       console.log(`${r.ok ? "ok  " : "RED "} ${r.label}`
         + (r.ok ? "" : ` -- ${JSON.stringify(r.detail)}`));
     }
     const red = results.filter((r) => !r.ok);
-    assert.equal(red.length, 0, `${red.length} of ${results.length} grid checks failed: `
+    assert.equal(red.length, 0, `${red.length} of ${results.length} checks failed: `
       + red.map((r) => r.label).join(" | "));
 
     assert.deepEqual(errors, [], "page errors: " + errors.join(" | "));
