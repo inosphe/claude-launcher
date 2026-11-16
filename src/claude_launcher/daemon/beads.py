@@ -318,6 +318,13 @@ HIERARCHY_DEPTH = 8
 #: subtree it has, which is the same shape a shorter one draws.
 HIERARCHY_NODES = 120
 
+#: The most issues one session's beads tree places (claunch-e8nos). Wider than
+#: :data:`HIERARCHY_NODES` because this tree spans a whole subtree of
+#: sessions rather than one issue's family: a lead a dozen rounds deep has
+#: the union of its children's work in one pane. Past it the pane draws the
+#: forest it has and says it was cut -- the same trade the family read makes.
+SESSION_TREE_NODES = 300
+
 #: How much of an issue's description a LISTING carries.
 #:
 #: The dashboard draws an excerpt of a listed issue and nothing more -- six
@@ -3179,6 +3186,218 @@ class Board:
         wd = self.winddowns.get(sdef.name)
         if wd:
             view["winddown"] = wd
+        return view
+
+    async def session_tree(
+        self, session, manager, *, stale_ok: bool = True,
+        depth: int = HIERARCHY_DEPTH, limit: int = SESSION_TREE_NODES,
+    ) -> dict:
+        """One session's related issues as a forest, for the session's beads
+        tree pane (claunch-e8nos).
+
+        "Related" is three axes, and the pane draws all three together
+        because the question a reader of it asks is "what came out of this
+        session" rather than "what does this session hold":
+
+        * the issues :func:`match` gives this session (``via``: link,
+          assignee, created_by, task reference);
+        * the issues its descendant sessions hold, by the same rule, each
+          seeded with the session that holds it (``owner``);
+        * the ``parent-child`` neighbours of both, so a child issue sits
+          under the parent that explains it and an epic shows what it
+          contains (``family``/``edges``, already cached).
+
+        The walk is bounded twice, like a single issue's family: ``depth``
+        levels from the seeds and ``limit`` nodes in all. An issue whose
+        parents fall outside the set is a root here -- the pane says
+        "truncated" rather than pretending the board ends there.
+
+        ``owner`` is the session among {this one} + its descendants whose
+        link/assignee/created_by names the issue, or ``None`` for an issue
+        unrelated to any of them (a parent pulled in by axis 3). The pane
+        draws an ``owner`` other than this session as a distinguished row,
+        which is what makes a lead's view say which child is on what.
+        """
+        sdef = session.sdef
+        view = {
+            "available": self.available(),
+            "root": None, "board": None, "db": None, "workspace": None,
+            "session": sdef.name,
+            "issue": sdef.issue,
+            "nodes": [], "edges": [], "sessions": [],
+            "truncated": False,
+            "error": None,
+        }
+        if not view["available"]:
+            view["error"] = f"'{cli_beads.BINARY}' is not installed on the daemon machine"
+            return view
+        try:
+            root = await self.root_for(sdef.cwd)
+        except Exception as exc:  # git missing, odd path
+            view["error"] = str(exc)
+            return view
+        if not self.has_board(root):
+            view["error"] = (
+                "no board: this directory is in no registered workspace "
+                "and in no checkout that already holds one"
+            )
+            return view
+        view["root"] = str(root)
+        head = self.board_head(root)
+        view["board"] = head["board"]
+        view["db"] = head["db"]
+        view["workspace"] = head["workspace"]
+        try:
+            rows = await (self.issues_or_stale(root) if stale_ok else self.issues(root))
+        except cli_beads.BeadsError as exc:
+            view["error"] = str(exc)
+            return view
+
+        by_id = {r["id"]: r for r in rows if r.get("id")}
+        # The sessions whose work this tree answers for: this one, then its
+        # descendants (grandchildren included -- :meth:`descendants` is the
+        # whole subtree, and a lead's pane is exactly the place that needs it).
+        names = [sdef.name]
+        if manager is not None:
+            try:
+                names.extend(manager.descendants(sdef.name))
+            except Exception as exc:   # an odd manager is not a failed board read
+                log.debug("beads: no descendants for %r: %s", sdef.name, exc)
+        sdefs: Dict[str, object] = {sdef.name: sdef}
+        for name in names[1:]:
+            try:
+                other = manager.get(name)
+            except Exception:
+                continue
+            sdefs[name] = other.sdef
+            view["sessions"].append({
+                "name": name,
+                "parent": other.sdef.parent,
+                "status": other.status(),
+            })
+        view["sessions"].insert(0, {
+            "name": sdef.name, "parent": sdef.parent, "status": session.status(),
+        })
+
+        # Who holds what. Order matters: a session's own link beats an
+        # assignee (the link is what the session was created FOR), and both
+        # beat created_by (a lead that filed a child's issue does not hold
+        # it). Ties keep the first session in tree order, which puts the
+        # parent before its children.
+        owner: Dict[str, str] = {}
+
+        def claim(issue_id: str, name: str) -> None:
+            owner.setdefault(issue_id, name)
+
+        for name, sd in sdefs.items():
+            if getattr(sd, "issue", None):
+                claim(sd.issue, name)
+        for name, sd in sdefs.items():
+            for raw in match(rows, name, issue=sd.issue, task=sd.task):
+                claim(raw["id"], name)
+
+        seeds = list(owner)
+        # Axis 3: the parent-child neighbours, read off the board's edge cache
+        # (one bulk read, already TTL'd) rather than one family walk per seed.
+        try:
+            raw_edges = await self.edges(root, rows)
+        except Exception as exc:
+            log.debug("beads: edges unread for the session tree: %s", exc)
+            raw_edges = []
+        parents: Dict[str, List[str]] = {}
+        children: Dict[str, List[str]] = {}
+        for edge in raw_edges:
+            kind = edge.get("type") or ""
+            if kind and kind != "parent-child":
+                continue
+            child, parent = edge.get("from"), edge.get("to")
+            if not child or not parent or child == parent:
+                continue
+            parents.setdefault(child, []).append(parent)
+            children.setdefault(parent, []).append(child)
+
+        kept: List[str] = []
+        seen: set = set()
+        frontier = [(i, 0) for i in seeds if i in by_id]
+        while frontier and len(kept) < limit:
+            issue_id, level = frontier.pop(0)
+            if issue_id in seen:
+                continue
+            seen.add(issue_id)
+            kept.append(issue_id)
+            if level >= max(0, depth):
+                # Still mark what it would have reached so the pane can say
+                # the tree was cut rather than that the family ends here.
+                if any(o not in seen for o in
+                       parents.get(issue_id, []) + children.get(issue_id, [])):
+                    view["truncated"] = True
+                continue
+            for other in parents.get(issue_id, []) + children.get(issue_id, []):
+                if other in by_id and other not in seen:
+                    frontier.append((other, level + 1))
+        if frontier:
+            view["truncated"] = True
+
+        kept_set = set(kept)
+        view["edges"] = [
+            {"from": c, "to": p}
+            for c in kept for p in parents.get(c, [])
+            if p in kept_set
+        ]
+
+        parents_in = {c: [p for p in parents.get(c, []) if p in kept_set] for c in kept}
+        kids_in: Dict[str, List[str]] = {}
+        for c in kept:
+            for p in parents_in[c]:
+                kids_in.setdefault(p, []).append(c)
+
+        def order(issue_id: str) -> tuple:
+            row = by_id.get(issue_id) or {}
+            return (
+                0 if row.get("status") in ACTIVE_STATUSES else 1,
+                _status_rank(row.get("status")),
+                -_ts(row.get("updated_at")),
+                issue_id,
+            )
+
+        placed: set = set()
+
+        def place(issue_id: str, level: int) -> None:
+            # A cycle among the kept nodes (a hand-edited board) cannot be
+            # drawn and is not: the node already placed is not entered twice,
+            # and the walk is iterative so a long chain cannot exhaust the
+            # stack.
+            stack = [(issue_id, level)]
+            while stack:
+                current, at = stack.pop()
+                if current in placed:
+                    continue
+                placed.add(current)
+                row = by_id.get(current) or {}
+                view["nodes"].append({
+                    "id": current,
+                    "title": row.get("title") or "",
+                    "status": row.get("status") or "",
+                    "priority": row.get("priority"),
+                    "assignee": row.get("assignee"),
+                    "owner": owner.get(current),
+                    "mine": owner.get(current) in (None, sdef.name),
+                    "depth": at,
+                })
+                kids = [k for k in sorted(kids_in.get(current, []), key=order)
+                        if k not in placed]
+                for kid in reversed(kids):
+                    stack.append((kid, at + 1))
+
+        for issue_id in sorted(kept, key=order):
+            if issue_id in placed or parents_in[issue_id]:
+                continue
+            place(issue_id, 0)
+        # A cycle among the kept nodes leaves no root to start from; draw the
+        # remainder as flat roots rather than dropping it.
+        for issue_id in sorted(kept, key=order):
+            if issue_id not in placed:
+                place(issue_id, 0)
         return view
 
     def board_head(self, root: Path) -> dict:

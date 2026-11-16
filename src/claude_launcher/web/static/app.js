@@ -27488,7 +27488,7 @@ const DETAIL_WIN = "detail";
    three modes, so they are one kind too. */
 const FLOAT_PANE_KINDS = [
   "run", "sims", "category", "chart", "packs", "subprocs", "cli",
-  "vm", "wrapup", "plan", "chat", "threads", "qa", "both", "briefing",
+  "vm", "wrapup", "plan", "chat", "threads", "qa", "both", "briefing", "beadstree",
 ];
 
 /* The Details panel's sub-tabs: `all` draws every section in one column,
@@ -27626,6 +27626,15 @@ const SPLIT_PANES = {
     on: "close the sub procedure pane — the terminal takes the column back",
     off: "the sub procedures this session's run can call — call one, and install packs or edit their role filter",
   },
+  // The issues this session and its child sessions hold, as one forest
+  // (beads-tree-pane.js, daemon/beads.py session_tree, claunch-e8nos). A lead
+  // reads what its children are on without opening each of them; each row
+  // says which session holds the issue. Read-only.
+  beadstree: {
+    btn: "term-beadstreebtn", title: "🗂 beads",
+    on: "close the beads tree pane — the terminal takes the column back",
+    off: "the beads issues this session and its child sessions hold, as a tree",
+  },
 };
 
 function sessLayoutFor(name) {
@@ -27647,7 +27656,7 @@ function sessLayoutFor(name) {
     const b = { w: pxLen(v.w), h: pxLen(v.h), right: pxLen(v.right), bottom: pxLen(v.bottom) };
     return b.w == null && b.h == null && b.right == null && b.bottom == null ? null : b;
   };
-  const pane = ["sims", "category", "chart", "packs", "subprocs", "cli", "vm", "wrapup", "plan", "chat", "qa", "threads", "both"].includes(raw.pane)
+  const pane = ["sims", "category", "chart", "packs", "subprocs", "cli", "vm", "wrapup", "plan", "chat", "qa", "threads", "both", "beadstree"].includes(raw.pane)
     ? raw.pane : "run";
   const rawFloats = raw.floats && typeof raw.floats === "object" && !Array.isArray(raw.floats)
     ? raw.floats : null;
@@ -30913,6 +30922,7 @@ const MOBILE_HEADER_PANE_BUTTONS = new Set([
   "term-splitbtn", "term-simsbtn", "term-categorybtn", "term-clibtn",
   "term-wrapupbtn", "term-planbtn", "term-subprocbtn", "term-vmbtn",
   "term-qabtn", "term-threadsbtn", "term-rebrief", "term-chatbtn",
+  "term-beadstreebtn",
 ]);
 const MOBILE_HEADER_NO_TARGET = new Set(["term-goto"]);
 const phonePaneOverlay = () => globalThis.PHONE_PANE_OVERLAY === true;
@@ -31491,6 +31501,9 @@ function openSplit(name, kind = "run", opts) {
   // And the session's plan (plan-pane.js); a decision there relights ☰ plan
   // at once.
   if (kind === "plan") { globalThis.PlanPane?.mount(body, name, { onChange: () => refreshPlanRail() }); return rec; }
+  // And the session's beads tree (beads-tree-pane.js): the issues it and its
+  // children hold. Read-only, so there is no change callback to wire.
+  if (kind === "beadstree") { globalThis.BeadsTreePane?.mount(body, name); return rec; }
   // And chat mode (chat-mode.js): its own poll of /api/sessions/<name>/chat.
   if (kind === "chat") { globalThis.ChatMode?.mount(body, name); return rec; }
   // And the session's conversation (talk-pane.js): its threads, its
@@ -31612,6 +31625,7 @@ function closeSplitKind(kind) {
   if (kind === "vm") globalThis.VmSessionPane?.unmount();
   if (kind === "wrapup") globalThis.WrapupPane?.unmount();
   if (kind === "plan") globalThis.PlanPane?.unmount();
+  if (kind === "beadstree") globalThis.BeadsTreePane?.unmount();
   if (kind === "chat") globalThis.ChatMode?.unmount();
   if (isTalkPane(kind)) globalThis.TalkPane?.unmount();
   if (rec.durable) { rec.durable.unmount(); rec.durable = null; }
@@ -31714,6 +31728,7 @@ $("term-planbtn").addEventListener("click", () => toggleSplitPane("plan"));
 $("term-chatbtn").addEventListener("click", () => toggleSplitPane("chat"));
 $("term-qabtn").addEventListener("click", () => toggleSplitPane("qa"));
 $("term-threadsbtn").addEventListener("click", () => toggleSplitPane("threads"));
+$("term-beadstreebtn").addEventListener("click", () => toggleSplitPane("beadstree"));
 
 /* One pane, two contents: pressing the lit button closes it, pressing the
    other one switches what the open pane shows. */

@@ -840,6 +840,14 @@
            with the thread_* tools. Lit while a thread is open. -->
       <button id="term-threadsbtn" class="term-btn split-btn" type="button" aria-pressed="false"
               title="talk to this session in sub-topic threads">🗪 threads</button>
+      <!-- The same pane, holding the issues this session and its child
+           sessions hold as one forest (beads-tree-pane.js,
+           daemon/beads.py session_tree, claunch-e8nos): a lead reads what its
+           children are on without opening each of them, and each row says
+           which session holds the issue. Read-only — the Beads page is where
+           a board is written. -->
+      <button id="term-beadstreebtn" class="term-btn split-btn" type="button" aria-pressed="false"
+              title="the beads issues this session and its child sessions hold, as a tree">🗂 beads</button>
       <button id="term-details" class="term-btn" type="button" aria-pressed="false"
               title="this session's metadata and workflow">ⓘ details</button>
     </div>
@@ -2184,6 +2192,7 @@
 <script src="static/cli-pane.js"></script>
 <script src="static/wrapup-pane.js"></script>
 <script src="static/plan-pane.js"></script>
+<script src="static/beads-tree-pane.js"></script>
 <script src="static/talk-pane.js"></script>
 <script src="static/glossary-composer.js"></script>
 <script src="static/operator_fab.js"></script>
