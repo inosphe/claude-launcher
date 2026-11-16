@@ -2878,12 +2878,21 @@ class Session:
     # ------------------------------------------------------------------ #
     # subscribers (WebSocket viewers)
     # ------------------------------------------------------------------ #
-    def subscribe(self) -> asyncio.Queue:
+    def subscribe(self, *, focused: bool = True) -> asyncio.Queue:
+        """Register a viewer and return its queue.
+
+        ``focused`` is the viewer's state at the moment it attaches. Non-web
+        clients have no focus control frame, and a fresh terminal is what a
+        person is looking at, so the default is true. A canvas tile says false:
+        it is one of several tiles, and counting it as somebody looking would
+        raise this session's scrollback limit for a page that is not reading it
+        (contract `claunch-canvas-view-mode-e6w1s` 2.4). Passing the state in
+        also keeps a tile's attach from raising the limit and lowering it again
+        in the same breath.
+        """
         q: asyncio.Queue = asyncio.Queue(maxsize=1024)
         self._subscribers.add(q)
-        # Non-web clients have no focus control frame. Treat a freshly
-        # attached terminal as focused until its client says otherwise.
-        self.set_viewer_focused(q, True)
+        self.set_viewer_focused(q, focused)
         return q
 
     def unsubscribe(self, q: asyncio.Queue) -> None:

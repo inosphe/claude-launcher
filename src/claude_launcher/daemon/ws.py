@@ -488,7 +488,7 @@ async def attach_terminal(
     The caller owns the socket: it registers and closes it, and it writes
     the connection record. This owns the attachment.
     """
-    queue = session.subscribe()
+    queue = session.subscribe(focused=focused)
     # Someone is looking at this session. This route is the only way to watch
     # one — the web terminal and `claunch attach` both arrive here — so this
     # is where a visit is, and the rail's "last looked in" line is stamped on
@@ -506,12 +506,6 @@ async def attach_terminal(
         focus_token=queue, overlay_bytes=overlay, visit_open=visit,
         visit_on_focus=not visit,
     )
-    # A viewer that is not focused does not count as somebody looking: the
-    # session keeps its short background history until one of the tile's
-    # viewers takes focus (contract 2.4, and `_size_owner_frame`'s rule that
-    # an unfocused viewer is still a viewer for sizing).
-    if not focused:
-        session.set_viewer_focused(queue, False)
     # Whose window the PTY follows: this one when it asked (attach) or when
     # nobody holds the size. Otherwise this viewer mirrors the owner's grid
     # until it steals it.
