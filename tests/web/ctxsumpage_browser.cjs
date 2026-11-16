@@ -360,7 +360,7 @@ const frameState = (page) => page.evaluate(() => {
 
     // 7. the stack area
     const entry = await text(page, '.entry[data-entry="w1"]');
-    for (const part of ["w1", "10분 전에 떠남", "→ lead", "멈춘 지점", "원장 형식 확정", "원장 형식을 정한다", "형식 초안을 올림", "형식 확정 대기",
+    for (const part of ["w1", "10분 전 떠남", "→ lead", "멈춘 지점", "원장 형식 확정", "원장 형식을 정한다", "형식 초안을 올림", "형식 확정 대기",
       "대기 중인 질문", "게이트", "ask2-x", "진행해도 됩니까", "미응답", "이미 답한 질문", "해결됨"])
       assert.ok(entry.includes(part), `the stack entry shows ${part}: ${entry}`);
     const focusCard = await text(page, "#focus-card");

@@ -231,7 +231,8 @@ const enabled = () => !!(st.tree && st.tree.settings && st.tree.settings.enabled
    (the left edge, the weight of the name): within the hour, within a day,
    within three days, older or never. */
 function heat(node) {
-  const at = node.recent_at || node.touched_at;
+  // a live session nobody touched yet is as recent as its creation
+  const at = node.recent_at || node.touched_at || (node.ended ? null : node.created_at);
   if (!at) return 3;
   const s = Date.now() / 1000 - Number(at);
   return s < 3600 ? 0 : s < 86400 ? 1 : s < 259200 ? 2 : 3;
@@ -245,6 +246,7 @@ function freqHtml(node) {
 }
 function whenHtml(node) {
   const at = node.recent_at || node.touched_at;
+  if (!at && !node.ended && node.created_at) return `<span class="touched" title="닿은 기록이 없습니다. 생성 시각 ${esc(fmtTime(node.created_at))}">생성 ${esc(fmtAgo(node.created_at))}</span>`;
   if (!at) return freqHtml(node) ? `<span class="touched">${freqHtml(node)}</span>` : "";
   const how = node.touched_at ? `마지막으로 닿은 시각 ${fmtTime(node.touched_at)}${node.touch_kind ? ` (${TOUCH_LABEL[node.touch_kind] || node.touch_kind})` : ""}`
     : `세션 기록의 마지막 입력·방문 시각 ${fmtTime(at)}`;
@@ -319,19 +321,20 @@ function sumStateHtml(node) {
 }
 /* With no summary a session is its task's first line and its issue's title
    (R6); a name alone says nothing. */
-function fallbackHtml(node) {
+function fallbackHtml(node, noIssue) {
   const out = [];
   if (node.task) out.push(`<div class="task"><span class="lead">task</span>${esc(node.task)}</div>`);
-  if (node.issue_title) out.push(`<div class="issue-title"><span class="lead">이슈</span>${esc(node.issue_title)}</div>`);
+  // the issue title once: not where the card's head carries it, not as a repeat of the task
+  if (node.issue_title && !noIssue && node.issue_title.trim() !== (node.task || "").trim()) out.push(`<div class="issue-title"><span class="lead">이슈</span>${esc(node.issue_title)}</div>`);
   if (!out.length && node.title) out.push(`<div class="task">${esc(node.title)}</div>`);
   return out.join("");
 }
 /* `lines`: "full" (goal, state, the last progress, what is open), "some"
    (no progress), "one" (the goal on one line). The tree picks by heat; the
    focus, the stack and the latest-first list always draw "full". */
-function summaryHtml(node, lines) {
+function summaryHtml(node, lines, noIssue) {
   const s = node.summary, state = sumStateHtml(node);
-  if (!s) return fallbackHtml(node) + (state ? `<div>${state}</div>` : "");
+  if (!s) return fallbackHtml(node, noIssue) + (state ? `<div>${state}</div>` : "");
   const progress = list(s.progress), open = list(s.open);
   if (lines === "one") return `<div class="goal" title="${esc(s.goal || "")}">${esc(s.goal || node.task || "")}</div>`;
   return `<div class="goal">${esc(s.goal || "")}</div>`
@@ -428,7 +431,7 @@ function entryHead(node, name) {
 }
 const entryActs = (name, extra) => `<div class="eacts"><button class="mini" data-panel="${esc(name)}" title="항목 패널을 엽니다 (o)">패널</button><button class="mini" data-win="${esc(name)}" title="세션 창을 엽니다 (Shift+O)">세션 창</button>${extra || ""}</div>`;
 function entryBody(node, fields) {
-  if (node) return summaryHtml(node, "full");
+  if (node) return summaryHtml(node, "full", true);
   if (!fields || !fields.goal) return "";
   return `<div class="goal">${esc(fields.goal)}</div>${fields.state ? `<div class="state">${esc(fields.state)}</div>` : ""}`
     + (list(fields.open).length ? `<ul class="open" title="미결">${list(fields.open).map((p) => `<li>${esc(p)}</li>`).join("")}</ul>` : "");
@@ -447,7 +450,7 @@ function renderNow() {
     const stop = e.gist ? `<div class="stop" title="${e.gist_source === "segment" ? "최근 구간 요약의 제목" : "마지막 교환의 첫 줄"}"><span class="lead">멈춘 지점</span>${esc(e.gist)}</div>` : "";
     return `<div class="entry heat-${node ? heat(node) : 2}" data-entry="${esc(e.session)}">
       <div class="ehead">${entryHead(node ? { ...node, in_stack: false } : null, e.session)}
-        <span class="touched" title="멈춘 시각 ${esc(fmtTime(e.stopped_at))}">${esc(fmtAgo(e.stopped_at))}에 떠남${e.left_for ? ` → ${esc(e.left_for)}` : ""}</span></div>
+        <span class="touched" title="멈춘 시각 ${esc(fmtTime(e.stopped_at))}">${esc(fmtAgo(e.stopped_at))} 떠남${e.left_for ? ` → ${esc(e.left_for)}` : ""}</span></div>
       ${stop}${entryBody(node, e)}
       ${waiting ? `<div class="sub">대기 중인 질문</div><ul class="ewait">${waiting}</ul>` : ""}
       ${entryActs(e.session, `<button class="mini" data-remove="${esc(e.session)}" title="이 항목을 stack에서 뺍니다">제거</button>`)}</div>`;
