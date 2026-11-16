@@ -2305,7 +2305,8 @@ verify가 사라져 작업이 `verifying`으로 남았다.
   주 런 이름을 만들어 부모를 주 런의 다른 gate로 보낸다. 그래서 중첩 런의 사람 gate는
   그 슬롯을 보는 쪽(`flow_status`·대시보드)이 답하고, 부모 위임은 그 범위 밖이다.
 - 데몬의 닫힘 알림(claunch-xznwr): 같은 gate가 닫히면 — 누가 답했든, 바깥 `timeout`이
-  대기를 취소했든 — 부모 터미널에 `<자식> gate closed: <항목> -- <어떻게>` 줄이
+  대기를 취소했든, `par`의 다른 갈래가 먼저 끝나 그 gate가 취소됐든
+  (`left why="par settled (race)"`, claunch-p332n) — 부모 터미널에 `<자식> gate closed: <항목> -- <어떻게>` 줄이
   cflow watch 블록으로 한 번 타이핑된다. cflow watch 보드가 부모마다 살아 있거나
   hold된 자식에 닫힘 전용 구독 행(`auto: "child"`)을 부모의 `loops.json`에 두고,
   직전에 읽은 대기 집합(`rail_entry`의 `owed`)을 그 행에 저장한다. 그래서 데몬 재기동을

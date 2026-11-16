@@ -256,6 +256,13 @@ def _detail(event: dict) -> str:
 #: of th-1a6429 closed that way and nothing told the parent.
 CLOSING_EVENTS = ("ask_answered", "ask_timeout", "ask_withdrawn", "selected")
 
+#: The ``why`` of a ``left`` that a ``par`` wrote when it settled and dropped
+#: its other branches (``runtime._par_child_done``: ``par settled (<settle>)``).
+#: A gate inside a dropped branch closes with this and no ``ask_*`` event --
+#: ``ask_withdrawn`` is written only while mesh responders are still owed, so a
+#: user-only ask leaves nothing else behind (claunch-p332n).
+PAR_SETTLED = "par settled"
+
 
 def _closure(record: dict) -> str:
     node = str(record.get("node") or record.get("step") or record.get("instance") or "?")
@@ -271,21 +278,50 @@ def _closure(record: dict) -> str:
     if name == "selected":
         by = f" by {record.get('by')}" if record.get("by") not in (None, "") else ""
         return f"{node} picked {record.get('option') or '?'}{by}"
+    if name == "left" and str(record.get("why") or "").startswith(PAR_SETTLED):
+        return f"{node} closed: another branch settled first"
     return f"{node} cancelled by timeout"
 
 
-def closures_in(events: Sequence[dict]) -> List[str]:
+def _open_gates(events: Sequence[dict]) -> set:
+    """Instances whose gate (``waiting`` of a :data:`GATE_WAITING` kind) opened
+    in ``events`` and has not been settled or left there."""
+    opened: set = set()
+    for record in events:
+        name = str(record.get("event") or "")
+        iid = record.get("instance")
+        if name == "waiting" and record.get("kind") in GATE_WAITING:
+            opened.add(iid)
+        elif name in _SETTLING:
+            opened.discard(iid)
+    return opened
+
+
+def closures_in(events: Sequence[dict], before: Sequence[dict] = ()) -> List[str]:
     """How gates were settled in ``events``, oldest first.
 
     A timeout cancels a whole stack of nodes in one stroke (each emits
     ``left why=timeout`` at the same instant); only the first -- the
     innermost, the wait itself -- is named.
+
+    A ``par`` that settles drops its other branches the same way, with
+    ``why: par settled (...)`` on every node below them. Most of those are not
+    gates, so one is named only when its instance has a gate open: opened in
+    ``events``, or in ``before`` (the journal ahead of ``events``) and still
+    open at its end.
     """
     out: List[str] = []
     prev_timeout_at = None
+    gates = _open_gates(before)
     for record in events:
         name = str(record.get("event") or "")
         at = record.get("ts") or record.get("at")
+        iid = record.get("instance")
+        if name == "waiting" and record.get("kind") in GATE_WAITING:
+            gates.add(iid)
+        was_open = iid in gates
+        if name in _SETTLING:
+            gates.discard(iid)
         if name == "left" and record.get("why") == "timeout":
             if prev_timeout_at is None or prev_timeout_at != at:
                 out.append(_closure(record))
@@ -293,6 +329,9 @@ def closures_in(events: Sequence[dict]) -> List[str]:
             continue
         prev_timeout_at = None
         if name in CLOSING_EVENTS:
+            out.append(_closure(record))
+        elif (name == "left" and was_open
+              and str(record.get("why") or "").startswith(PAR_SETTLED)):
             out.append(_closure(record))
     return out
 
@@ -418,7 +457,7 @@ def reading(cwd: str, scope: str, cursor: str,
     return {
         "events": selected,
         # every event stepped over this read, whatever ``kinds`` kept
-        "closures": closures_in(events[count:pos]),
+        "closures": closures_in(events[count:pos], events[:count]),
         "cursor": f"{found.get('run')}:{pos}",
         "run": found.get("run"),
         "status": found.get("status"),
