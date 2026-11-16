@@ -413,3 +413,69 @@ def test_an_unconfirmed_workspace_still_follows_claunchs_edits(env, monkeypatch)
     _tick(service, 1015.0)
     assert sess.sdef.prompt_packs[0]["text"] == "v2"
     assert "changed: prompt pack extra" in sess.delivered[0]
+
+
+# --------------------------------------------------------------------------- #
+# off the event loop (claunch-6oxg6.1)
+# --------------------------------------------------------------------------- #
+def test_the_pack_files_are_read_off_the_event_loop(env, monkeypatch):
+    """The workspace lookup, each copy and the held-pack file are read in a
+    worker thread; the record is written back on the loop."""
+    import threading
+
+    monkeypatch.setattr(session_reminder.SessionReminderService, "_config",
+                        staticmethod(lambda: dict(CFG)))
+    rec = _ws_record(env, "house", "house rules")
+    sess, mgr = _session(env, [rec])
+    service = session_reminder.SessionReminderService(mgr)
+    seen = {}
+    real_owning = workspaces.owning
+    real_held = session_reminder.session_packs.held_entries
+
+    def owning(path, doc=None):
+        seen["owning"] = threading.current_thread()
+        return real_owning(path, doc)
+
+    def held(name):
+        seen["held"] = threading.current_thread()
+        return real_held(name)
+
+    def store(session, records):
+        seen["store"] = threading.current_thread()
+        session.sdef = dataclasses.replace(session.sdef, prompt_packs=records)
+
+    monkeypatch.setattr(workspaces, "owning", owning)
+    monkeypatch.setattr(session_reminder.session_packs, "held_entries", held)
+    monkeypatch.setattr(service, "_store_packs", store)
+    _pack_file(env["installed"], "house", "house rules, edited")
+
+    async def run():
+        loop_thread = threading.current_thread()
+        await service.tick(1000.0)
+        return loop_thread
+
+    loop_thread = asyncio.run(run())
+    assert seen["owning"] is not loop_thread
+    assert seen["held"] is not loop_thread
+    assert seen["store"] is loop_thread
+    assert sess.sdef.prompt_packs[0]["text"] == "house rules, edited"
+
+
+def test_a_definition_rewritten_during_the_read_is_not_overwritten(env):
+    """What the worker read describes the definition it started from: a
+    session whose record was replaced meanwhile keeps the new record, and
+    the next scan reads it afresh."""
+    rec = _ws_record(env, "house", "house rules")
+    sess, mgr = _session(env, [rec])
+    service = session_reminder.SessionReminderService(mgr)
+    _pack_file(env["installed"], "house", "house rules, edited")
+    read = service.read_packs()
+    assert read["w1"][1] is not None  # the read found the edit
+    rewritten = dataclasses.replace(sess.sdef, task="moved on")
+    sess.sdef = rewritten
+    service.scan_packs(1000.0, CFG, read)
+    assert sess.sdef is rewritten
+    assert mgr.persisted == 0
+    service.scan_packs(1001.0, CFG)
+    assert sess.sdef.prompt_packs[0]["text"] == "house rules, edited"
+    assert sess.sdef.task == "moved on"
