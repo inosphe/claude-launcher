@@ -46,7 +46,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from aiohttp import web
 
 from .. import store
-from . import briefing, chat_stream, ctxsum_events, ctxsum_store, jev, transcript_view
+from . import (briefing, chat_stream, ctxsum_events, ctxsum_store, ctxsum_tree, jev,
+               transcript_view)
 from .harness import CLAUDE_HARNESS
 from .session import STATUS_BUSY, STATUS_EXITED, STATUS_IDLE
 
@@ -54,6 +55,8 @@ log = logging.getLogger(__name__)
 
 FEATURE = "ctxsum"
 POLL = 5.0
+#: The name the tree pass runs under in the clock's running set.
+TREE_JOB = "__tree__"
 #: Seconds a session must have read idle before its turn counts as ended.
 SETTLE = 5.0
 #: Summary format version, stored on every summary row. Raise it when the
@@ -116,6 +119,7 @@ def settings_view() -> Dict[str, Any]:
     llm = briefing.llm_config()
     return {
         **policy(cfg),
+        "tree": ctxsum_tree.policy(cfg),
         "jev_model": jev.model_for(cfg, FEATURE),
         "jev_model_pin": str(cfg.get("jev_model_" + FEATURE) or ""),
         "jev_key_set": bool(key),
@@ -923,9 +927,15 @@ class ContextSummaryClock:
     session is read again at its next turn end, from its ledger cursor."""
 
     def __init__(self, manager, summarizer: Summarizer, *, poll: float = POLL,
-                 settle: float = SETTLE) -> None:
+                 settle: float = SETTLE, tree: Any = None,
+                 tree_poll: float = ctxsum_tree.TREE_POLL) -> None:
         self.manager = manager
         self.summarizer = summarizer
+        #: The stage 3 service (:class:`ctxsum_tree.Tree`); its pass runs
+        #: from this clock every ``tree_poll`` seconds, one at a time.
+        self.tree = tree
+        self.tree_poll = tree_poll
+        self._tree_at = float("-inf")
         self.poll = poll
         self.settle = settle
         self._busy_seen: Dict[str, bool] = {}
@@ -1019,6 +1029,10 @@ class ContextSummaryClock:
             live = status is not None and status != STATUS_EXITED
             self._spawn(name, self.summarizer.sweep(
                 name, live=live, cfg=cfg, sdef=self._defs.get(name)))
+        if self.tree is not None and TREE_JOB not in self._running \
+                and time.monotonic() - self._tree_at >= self.tree_poll:
+            self._tree_at = time.monotonic()
+            self._spawn(TREE_JOB, self.tree.tick(cfg))
 
 
 # --------------------------------------------------------------------------- #
@@ -1033,6 +1047,12 @@ _NUMBERS = {
     "exchange_max_chars": ("ctxsum_exchange_max_chars", 400.0, 30000.0, int),
     "jev_min_confidence": ("ctxsum_jev_min_confidence", 0.0, 1.0, float),
     "jev_max_chars": ("ctxsum_jev_max_chars", 400.0, 30000.0, int),
+    # stage 3 (ctxsum_tree.policy)
+    "tree_prune_after": ("ctxsum_tree_prune_after", 0.0, None, float),
+    "stack_max": ("ctxsum_stack_max", 1.0, 200.0, int),
+    "tree_bundle_min_interval": ("ctxsum_tree_bundle_min_interval", 0.0, None, float),
+    "tree_topic_ratio": ("ctxsum_tree_topic_ratio", 1.0, 1000000.0, float),
+    "tree_topic_candidates": ("ctxsum_tree_topic_candidates", 0.0, 100.0, int),
 }
 _ENUMS = {
     "jev_boundary": ("ctxsum_jev_boundary", BOUNDARIES),
@@ -1187,7 +1207,8 @@ def install(app) -> None:
     app.router.add_get("/api/ctxsum/sessions/{name}/events", h_events)
     app.router.add_post("/api/ctxsum/sessions/{name}/refresh", h_refresh)
 
-    clock = ContextSummaryClock(app["manager"], summarizer)
+    tree = ctxsum_tree.install(app, summarizer)
+    clock = ContextSummaryClock(app["manager"], summarizer, tree=tree)
     app["ctxsum_clock"] = clock
 
     async def _start(_app) -> None:

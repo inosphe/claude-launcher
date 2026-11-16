@@ -627,6 +627,19 @@ DAEMON_DEFAULTS = {
     "ctxsum_jev_max_chars": 8000,
     "ctxsum_jev_boundary": "before",
     "ctxsum_summary_length": "default",
+    # Stage 3 (daemon/ctxsum_tree.py, claunch-5cijd.3): the session tree,
+    # the touches and the attention stack. A branch nobody touched for
+    # ctxsum_tree_prune_after seconds is folded when a view is read (0: never);
+    # the stack holds at most ctxsum_stack_max entries; a group's summary is
+    # tried at most once per ctxsum_tree_bundle_min_interval seconds; Jev
+    # puts a session in a stored group when p(mine)/p(not_mine) is at least
+    # ctxsum_tree_topic_ratio, asking about ctxsum_tree_topic_candidates
+    # groups at most.
+    "ctxsum_tree_prune_after": 43200.0,
+    "ctxsum_stack_max": 12,
+    "ctxsum_tree_bundle_min_interval": 600.0,
+    "ctxsum_tree_topic_ratio": 9.0,
+    "ctxsum_tree_topic_candidates": 12,
     # Mega threads (daemon/megathread_route.py, claunch-v5nhp): one Jev call
     # per member per user message. The budget is a rolling spend ceiling in
     # input tokens over the last 24 hours -- 10M tokens is about $0.42 at

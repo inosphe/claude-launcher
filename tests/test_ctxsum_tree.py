@@ -1,0 +1,995 @@
+"""Context summaries, stage 3 (claunch-5cijd.3): where a session is placed,
+the views built from the places, the person's touches, the stack and the
+group summaries.
+
+No test reaches a real endpoint: ``jev.system_one`` and ``briefing.call_llm``
+are replaced. The ledger is a file under ``tmp_path``; the API tests use the
+launcher home of the ``home`` fixture (``tests/conftest.py``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import sqlite3
+import time
+from types import SimpleNamespace
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from claude_launcher import store
+from claude_launcher.daemon import briefing, ctxsum, ctxsum_store, ctxsum_tree, jev
+T0 = 1_800_000_000.0
+BUNDLE_JSON = json.dumps({"title": "맥락 요약", "common": "세 세션이 맥락 요약 기능을 만든다.",
+                          "differences": ["s7341-a: 1단계", "s7341-b: 2단계"]},
+                         ensure_ascii=False)
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def iso(epoch):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(epoch)) + "+00:00"
+
+
+# --------------------------------------------------------------------------- #
+# fakes
+# --------------------------------------------------------------------------- #
+class FakeSession:
+    def __init__(self, name, *, issue="", parent=None, orphan_of=None, task="",
+                 status="idle", cwd="/repo"):
+        self.sdef = SimpleNamespace(name=name, issue=issue, parent=parent,
+                                    orphan_of=orphan_of, task=task, cwd=cwd, harness="claude")
+        self.status_value = status
+        self.last_visited_at = None
+        self.last_input_at = None
+        self.watching = 0
+        self.idle_for = 60.0
+
+    def status(self, threshold=None):
+        return self.status_value
+
+    def viewers(self):
+        return self.watching
+
+    def idle_since(self):
+        return self.idle_for if self.status_value == "idle" else None
+
+
+class Fleet:
+    def __init__(self, *sessions):
+        self.sessions = {s.sdef.name: s for s in sessions}
+
+    def list(self):
+        return list(self.sessions.values())
+
+    def get(self, name):
+        return self.sessions[name]
+
+    def __getitem__(self, name):
+        return self.sessions[name]
+
+
+def real_fleet():
+    """The shape this feature was built in: a parent session on an issue, one
+    child per child issue, and a reviewer one child spawned without an issue."""
+    return Fleet(
+        FakeSession("s7341", issue="claunch-5cijd", task="대화 맥락 요약 기능을 만든다"),
+        FakeSession("s7341-a", issue="claunch-5cijd.1", parent="s7341"),
+        FakeSession("s7341-b", issue="claunch-5cijd.2", parent="s7341"),
+        FakeSession("s7341-c", issue="claunch-5cijd.3", parent="s7341"),
+        FakeSession("s7341-b-rev", parent="s7341-b"),
+        FakeSession("s29", task="claunch 저장소의 머지를 맡는다"),
+    )
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    led = ctxsum_store.Ledger(tmp_path / "ledger" / "ctxsum.sqlite")
+    yield led
+    led.close()
+
+
+def make_tree(ledger, fleet):
+    return ctxsum_tree.Tree(lambda: ledger, fleet.list)
+
+
+@pytest.fixture
+def no_key(monkeypatch):
+    monkeypatch.setattr(jev, "resolve_key", lambda cfg: ("", "none"))
+
+
+@pytest.fixture
+def jev_fake(monkeypatch):
+    """Jev answers by the group label: ``box["mine"]`` maps a label to
+    ``p(mine)``; anything else gets 0.02. Calls are recorded."""
+    box = {"mine": {}, "calls": [], "error": None}
+
+    async def system_one(cfg, state, questions, *, key, model=None, feature=None, session=None):
+        box["calls"].append({"state": state, "feature": feature, "session": session,
+                             "model": model, "questions": questions})
+        if box["error"]:
+            raise jev.JevError(box["error"])
+        p = box["mine"].get(state["group"]["label"], 0.02)
+        return {"answers": {"topic": {"choice": "mine" if p >= 0.5 else "not_mine",
+                                      "probabilities": {"mine": p, "not_mine": 1 - p}}}}
+
+    monkeypatch.setattr(jev, "resolve_key", lambda cfg: ("sk-test", "env:TYPESAFE_API_KEY"))
+    monkeypatch.setattr(jev, "system_one", system_one)
+    return box
+
+
+@pytest.fixture
+def llm_fake(monkeypatch):
+    box = {"prompts": [], "text": BUNDLE_JSON, "error": None, "configured": True}
+
+    def llm_config():
+        return {"endpoint": "http://llm.invalid/v1", "model": "sum-model", "api_key": "k",
+                "max_tokens": 512, "params": {}, "provider": "local"} if box["configured"] else {}
+
+    async def call_llm(llm, prompt, **kw):
+        box["prompts"].append({"prompt": prompt, **kw})
+        if box["error"]:
+            raise briefing.BriefingError(box["error"])
+        return SimpleNamespace(text=box["text"], completion_tokens=7, finish_reason="stop")
+
+    monkeypatch.setattr(briefing, "llm_config", llm_config)
+    monkeypatch.setattr(briefing, "call_llm", call_llm)
+    return box
+
+
+def summarize(ledger, name, goal, state="진행 중", now=T0):
+    ledger.add_session_summary(name, 1, fmt=1, ok=True, now=now, body=goal,
+                               fields={"goal": goal, "state": state, "open": []})
+
+
+def exchange(ledger, name, seq, *, opener="user", family="", senders=(), at=T0,
+             digest="사용자: 고쳐 줘\n에이전트: 고쳤다"):
+    segment = ledger.open_segment(name)
+    segment_id = segment["id"] if segment else ledger.new_segment(name, "t.jsonl", seq, "", at)
+    return ledger.add_exchange(segment_id, name, "t.jsonl", {
+        "seq_start": seq, "seq_end": seq + 1, "ts_start": iso(at), "ts_end": iso(at + 5),
+        "opener": opener, "family": family, "senders": list(senders), "tools": {},
+        "user_chars": 5, "agent_chars": 5, "digest": digest}, noise=False, now=at + 5)
+
+
+def ask(ledger, name, key, *, kind="gate", at=T0, status="open", answered_by="",
+        answered_at=None, author="agent"):
+    ledger.upsert_event(name, {
+        "kind": kind, "key": key, "ref": key, "author": author, "ts": at,
+        "quote": f"{key} 질문", "needs_answer": kind != "thread", "status": status,
+        "answered_by": answered_by, "answered_at": answered_at}, now=at)
+
+
+def ids(nodes):
+    return [n["id"] for n in nodes]
+
+
+def find(nodes, node_id):
+    for node in nodes:
+        if node["id"] == node_id:
+            return node
+        hit = find(node["children"], node_id)
+        if hit is not None:
+            return hit
+    return None
+
+
+def shape(nodes):
+    """The forest as nested ``{id: children}`` dicts, sibling order kept."""
+    return {n["id"]: shape(n["children"]) for n in nodes}
+
+
+def view(tree, name="unified", cfg=None, now=T0, **kw):
+    return tree.view(name, cfg or {}, now=now, **kw)
+
+
+# --------------------------------------------------------------------------- #
+# settings, ledger
+# --------------------------------------------------------------------------- #
+def test_the_tree_settings_have_defaults_and_fall_back_when_unreadable():
+    assert ctxsum_tree.policy(store.DAEMON_DEFAULTS) == {
+        "prune_after": 43200.0, "stack_max": 12, "bundle_min_interval": 600.0,
+        "topic_ratio": 9.0, "topic_candidates": 12}
+    assert ctxsum_tree.policy({"ctxsum_stack_max": "many", "ctxsum_tree_topic_ratio": 0.2,
+                               "ctxsum_tree_prune_after": -5}) == {
+        "prune_after": 0.0, "stack_max": 12, "bundle_min_interval": 600.0,
+        "topic_ratio": 1.0, "topic_candidates": 12}
+
+
+def test_a_version_2_ledger_gains_the_tree_tables_and_keeps_its_rows(tmp_path):
+    path = tmp_path / "ctxsum.sqlite"
+    led = ctxsum_store.Ledger(path)
+    exchange(led, "s1", 1)
+    led.close()
+    db = sqlite3.connect(path)
+    for table in ("tree_nodes", "tree_groups", "touches", "stack_entries",
+                  "bundle_summaries", "tree_state"):
+        db.execute(f"DROP TABLE {table}")
+    db.execute("PRAGMA user_version = 2")
+    db.commit()
+    db.close()
+
+    led = ctxsum_store.Ledger(path)
+    try:
+        assert led.place("s1", "", "user", now=T0) is True
+        assert led.last_exchange("s1")["seq_start"] == 1
+    finally:
+        led.close()
+    db = sqlite3.connect(path)
+    assert db.execute("PRAGMA user_version").fetchone()[0] == ctxsum_store.SCHEMA_VERSION == 3
+    db.close()
+
+
+def test_a_place_is_filed_once_and_a_move_keeps_what_the_rule_decided(ledger):
+    assert ledger.place("a", "g:issue:x", "issue", now=T0, issue="x.1") is True
+    assert ledger.place("a", "g:session:p", "spawn", now=T0 + 1) is False
+    assert ledger.move("a", "g:user:1", now=T0 + 2) is True
+    row = ledger.tree_node("a")
+    assert (row["parent"], row["rule"]) == ("g:user:1", "user")
+    assert (row["auto_parent"], row["auto_rule"], row["moved_at"]) == ("g:issue:x", "issue", T0 + 2)
+    assert ledger.move("unknown", "", now=T0) is False
+
+
+# --------------------------------------------------------------------------- #
+# placement
+# --------------------------------------------------------------------------- #
+def test_the_issue_rule_comes_before_the_spawn_rule():
+    rule = ctxsum_tree.placement_for
+    assert rule({"issue": "claunch-5cijd.3", "parent": "s7341"}) == (
+        "g:issue:claunch-5cijd", "issue")
+    assert rule({"issue": "claunch-5cijd", "parent": "s7341"}) == ("g:session:s7341", "spawn")
+    assert rule({"issue": "", "parent": "s7341-b"}) == ("g:session:s7341-b", "spawn")
+    assert rule({"issue": "claunch-5cijd", "parent": ""}) is None
+    assert rule({"issue": "", "parent": ""}) is None
+
+
+def test_the_real_shape_is_one_family_under_the_parent_session(ledger, no_key):
+    """s7341 holds claunch-5cijd; its children hold .1/.2/.3; a reviewer was
+    spawned by one child. The issue group of the children is the parent
+    session's group, so the family is one branch."""
+    fleet = real_fleet()
+    tree = make_tree(ledger, fleet)
+    result = run(tree.tick({}, bundles=False))
+    assert result["placed"] == 4 and result["topics"]["judged"] == 0
+    rows = {r["session"]: (r["parent"], r["rule"]) for r in ledger.tree_nodes()}
+    assert rows == {
+        "s7341-a": ("g:issue:claunch-5cijd", "issue"),
+        "s7341-b": ("g:issue:claunch-5cijd", "issue"),
+        "s7341-c": ("g:issue:claunch-5cijd", "issue"),
+        "s7341-b-rev": ("g:session:s7341-b", "spawn"),
+    }
+    out = view(tree, flatten_groups=False, prune_branches=False)
+    assert shape(out["roots"]) == {
+        "g:session:s7341": {
+            "g:session:s7341-b": {"s:s7341-b": {}, "s:s7341-b-rev": {}},
+            "s:s7341": {}, "s:s7341-a": {}, "s:s7341-c": {}},
+        "s:s29": {},
+    }
+    family = out["roots"][0]
+    assert (family["anchor"], family["sessions"], family["group_kind"]) == ("s7341", 5, "session")
+    assert find(out["roots"], "s:s7341")["anchor"] is True
+    assert find(out["roots"], "s:s7341")["via"] == "pending"      # the topic rule has not run
+    assert find(out["roots"], "s:s7341-c")["via"] == "issue"
+    assert out["counts"] == {"sessions": 6, "groups": 2, "pending": 2, "pruned": 0}
+
+
+def test_a_place_stays_when_the_session_record_changes(ledger, no_key):
+    fleet = real_fleet()
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False))
+    fleet["s7341-c"].sdef.issue = "other-1.2"
+    fleet["s7341-c"].sdef.parent = "s29"
+    assert run(tree.tick({}, bundles=False))["placed"] == 0
+    assert ledger.tree_node("s7341-c")["parent"] == "g:issue:claunch-5cijd"
+    out = view(tree, flatten_groups=False, prune_branches=False)
+    assert "s:s7341-c" in shape(out["roots"])["g:session:s7341"]
+
+
+def test_children_of_an_issue_nobody_holds_share_an_issue_group(ledger, no_key):
+    fleet = Fleet(FakeSession("w1", issue="ep-1.1"), FakeSession("w2", issue="ep-1.2"),
+                  FakeSession("w3", issue="ep-1.2.1"))
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False))
+    out = view(tree, flatten_groups=False, prune_branches=False)
+    # w2 holds ep-1.2, so ep-1.2's group is w2's; that group stands where w2 is.
+    assert shape(out["roots"]) == {"g:issue:ep-1": {
+        "g:session:w2": {"s:w2": {}, "s:w3": {}}, "s:w1": {}}}
+    group = out["roots"][0]
+    assert (group["group_kind"], group["issue"], group["label"]) == ("issue", "ep-1", "ep-1")
+
+
+def test_a_session_whose_spawn_parent_left_keeps_its_group(ledger, no_key):
+    fleet = Fleet(FakeSession("c1", parent="gone"), FakeSession("c2", orphan_of="gone"))
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False))
+    out = view(tree, flatten_groups=False, prune_branches=False)
+    assert shape(out["roots"]) == {"g:session:gone": {"s:c1": {}, "s:c2": {}}}
+    assert out["roots"][0]["gone"] is True
+
+
+def test_a_cycle_in_the_places_is_cut_and_marked(ledger, no_key):
+    fleet = Fleet(FakeSession("a"), FakeSession("b"))
+    tree = make_tree(ledger, fleet)
+    ledger.place("a", "g:session:b", "user", now=T0)
+    ledger.place("b", "g:session:a", "user", now=T0)
+    out = view(tree, flatten_groups=False, prune_branches=False)
+    assert out["counts"]["sessions"] == 2
+    assert [n["id"] for n in out["roots"] if n.get("cycle_cut")] == ["g:session:a"]
+
+
+# --------------------------------------------------------------------------- #
+# the topic rule
+# --------------------------------------------------------------------------- #
+def test_jev_places_a_session_in_the_group_it_scores_over_the_threshold(ledger, jev_fake):
+    fleet = Fleet(FakeSession("m1", task="맥락 요약 문서를 고친다"),
+                  FakeSession("other", task="결제 모듈을 만든다"))
+    tree = make_tree(ledger, fleet)
+    ledger.new_group("topic", "맥락 요약", created_by="jev", now=T0)
+    ledger.new_group("topic", "빌드 속도", created_by="jev", now=T0)
+    jev_fake["mine"] = {"맥락 요약": 0.97}
+    out = run(tree.place_topics(tree.infos(), {}, T0, limit=1))
+    assert out == {"judged": 1, "calls": 2, "joined": 1, "new": 0, "errors": 0}
+    row = ledger.tree_node("m1")
+    assert (row["parent"], row["rule"]) == ("g:topic:1", "topic")
+    assert row["data"]["how"] == "joined"
+    assert row["data"]["threshold"] == round(math.log(9.0), 4)
+    assert [s["group"] for s in row["data"]["scores"]] == ["g:topic:1", "g:topic:2"]
+    call = jev_fake["calls"][0]
+    assert (call["feature"], call["session"]) == ("ctxsum_tree", "m1")
+    assert call["state"]["session"]["task"] == "맥락 요약 문서를 고친다"
+    assert set(call["questions"]["topic"]["criteria"]) == {"mine", "not_mine"}
+    assert ledger.tree_node("other") is None                       # the pass's budget
+
+
+def test_a_session_no_group_takes_starts_its_own(ledger, jev_fake):
+    fleet = Fleet(FakeSession("pay", task="결제 모듈을 만든다\n둘째 줄"))
+    tree = make_tree(ledger, fleet)
+    ledger.new_group("topic", "맥락 요약", created_by="jev", now=T0)
+    jev_fake["mine"] = {"맥락 요약": 0.85}            # 0.85/0.15 = 5.7 < 9
+    out = run(tree.place_topics(tree.infos(), {}, T0))
+    assert (out["new"], out["joined"]) == (1, 0)
+    group = ledger.tree_group(ledger.tree_node("pay")["parent"])
+    assert (group["id"], group["label"], group["seed"], group["created_by"]) == (
+        "g:topic:2", "결제 모듈을 만든다", "pay", "jev")
+    # A lower threshold takes the same score.
+    fleet.sessions["pay2"] = FakeSession("pay2", task="결제 모듈 테스트")
+    jev_fake["mine"] = {"맥락 요약": 0.85}
+    run(tree.place_topics(tree.infos(), {"ctxsum_tree_topic_ratio": 5}, T0))
+    assert ledger.tree_node("pay2")["parent"] == "g:topic:1"
+
+
+def test_the_first_topic_session_needs_no_call(ledger, jev_fake):
+    tree = make_tree(ledger, Fleet(FakeSession("first", task="무언가를 한다")))
+    out = run(tree.place_topics(tree.infos(), {}, T0))
+    assert (out["calls"], out["new"]) == (0, 1) and jev_fake["calls"] == []
+
+
+def test_without_a_key_or_after_an_error_nothing_is_filed_and_it_is_retried(
+        ledger, jev_fake, monkeypatch):
+    fleet = Fleet(FakeSession("m1", task="맥락 요약"))
+    tree = make_tree(ledger, fleet)
+    ledger.new_group("topic", "맥락 요약", created_by="jev", now=T0)
+    jev_fake["error"] = "boom"
+    out = run(tree.place_topics(tree.infos(), {}, T0))
+    assert (out["errors"], out["judged"]) == (1, 0) and ledger.tree_node("m1") is None
+    assert ledger.state("topic_try:m1")["error"].startswith("jev_error")
+    jev_fake["error"] = None
+    assert run(tree.place_topics(tree.infos(), {}, T0 + 60))["calls"] == 0     # too soon
+    out = run(tree.place_topics(tree.infos(), {}, T0 + ctxsum_tree.TOPIC_RETRY + 1))
+    assert out["new"] == 1
+
+    fleet.sessions["m2"] = FakeSession("m2", task="다른 일")
+    monkeypatch.setattr(jev, "resolve_key", lambda cfg: ("", "none"))
+    out = run(tree.place_topics(tree.infos(), {}, T0 + 5000))
+    assert out["errors"] == 1 and ledger.tree_node("m2") is None
+    assert ledger.state("topic_try:m2")["error"] == "no_key"
+    assert find(view(tree)["roots"], "s:m2")["via"] == "pending"
+
+
+def test_a_session_with_nothing_to_judge_by_or_already_ended_is_left(ledger, jev_fake):
+    fleet = Fleet(FakeSession("blank"), FakeSession("done", task="t", status="exited"))
+    tree = make_tree(ledger, fleet)
+    out = run(tree.place_topics(tree.infos(), {}, T0))
+    assert out["judged"] == 0 and ledger.tree_nodes() == []
+    summarize(ledger, "blank", "요약에서 온 목표")
+    run(tree.place_topics(tree.infos(), {}, T0))
+    assert ledger.tree_group(ledger.tree_node("blank")["parent"])["label"] == "요약에서 온 목표"
+
+
+# --------------------------------------------------------------------------- #
+# moving
+# --------------------------------------------------------------------------- #
+def test_a_persons_move_wins_and_survives_the_next_pass(ledger, no_key):
+    fleet = real_fleet()
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False))
+    moved = tree.move("s:s7341-b-rev", "s:s7341", now=T0 + 1)
+    assert moved == {"node": "s:s7341-b-rev", "parent": "g:session:s7341"}
+    run(tree.tick({}, bundles=False))
+    row = ledger.tree_node("s7341-b-rev")
+    assert (row["parent"], row["rule"], row["auto_parent"]) == (
+        "g:session:s7341", "user", "g:session:s7341-b")
+    out = view(tree, flatten_groups=False, prune_branches=False)
+    assert "s:s7341-b-rev" in shape(out["roots"])["g:session:s7341"]
+    assert find(out["roots"], "s:s7341-b-rev")["via"] == "user"
+
+
+def test_a_move_into_a_new_group_to_the_top_and_a_rename(ledger, no_key):
+    fleet = real_fleet()
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False))
+    moved = tree.move("s:s29", None, now=T0, new_group="머지 담당")
+    assert moved["parent"] == "g:user:1"
+    assert ledger.tree_node("s29")["rule"] == "user"               # it had no place before
+    tree.move("s:s7341-a", "g:user:1", now=T0)
+    tree.move("s:s7341-c", "root", now=T0)
+    assert tree.move("g:user:1", None, now=T0, label="머지") == {"node": "g:user:1", "label": "머지"}
+    out = view(tree, flatten_groups=False, prune_branches=False)
+    assert shape(out["roots"])["g:user:1"] == {"s:s29": {}, "s:s7341-a": {}}
+    assert "s:s7341-c" in shape(out["roots"])
+    assert find(out["roots"], "g:user:1")["label"] == "머지"
+    # A stored group moves too, under a session's group.
+    tree.move("g:user:1", "s:s7341", now=T0)
+    out = view(tree, flatten_groups=False, prune_branches=False)
+    assert "g:user:1" in shape(out["roots"])["g:session:s7341"]
+
+
+def test_a_move_that_would_close_a_cycle_or_names_nothing_is_refused(ledger, no_key):
+    fleet = real_fleet()
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False))
+    for node, parent, status in (
+            ("s:s7341", "s:s7341-b-rev", 400),        # into its own branch
+            ("s:s7341", "s:s7341", 400),
+            ("s:nobody", "root", 404),
+            ("s:s29", "g:user:9", 404),
+            ("s:s29", "s:nobody", 404),
+            ("s:s29", "g:noissue", 400),
+            ("g:noissue", "root", 404)):
+        with pytest.raises(ctxsum_tree.TreeError) as err:
+            tree.move(node, parent, now=T0)
+        assert err.value.status == status, (node, parent)
+    with pytest.raises(ctxsum_tree.TreeError):
+        tree.move("s:s29", None, now=T0)
+    assert ledger.tree_node("s29") is None and ledger.tree_node("s7341") is None
+
+
+# --------------------------------------------------------------------------- #
+# the other views
+# --------------------------------------------------------------------------- #
+def test_the_spawn_view_follows_the_spawn_parents_only(ledger, no_key):
+    tree = make_tree(ledger, real_fleet())
+    tree.move("s:s7341-c", "root", now=T0)                         # the unified view's business
+    out = view(tree, "spawn", flatten_groups=False, prune_branches=False)
+    assert shape(out["roots"]) == {
+        "g:session:s7341": {
+            "g:session:s7341-b": {"s:s7341-b": {}, "s:s7341-b-rev": {}},
+            "s:s7341": {}, "s:s7341-a": {}, "s:s7341-c": {}},
+        "s:s29": {},
+    }
+    assert ledger.tree_node("s7341-a") is None                     # computed, not stored
+
+
+def test_the_issue_view_follows_the_issue_ids_only(ledger, no_key):
+    tree = make_tree(ledger, real_fleet())
+    out = view(tree, "issue", flatten_groups=False, prune_branches=False)
+    assert shape(out["roots"]) == {
+        "g:issue:claunch-5cijd": {
+            "g:issue:claunch-5cijd.1": {"s:s7341-a": {}},
+            "g:issue:claunch-5cijd.2": {"s:s7341-b": {}},
+            "g:issue:claunch-5cijd.3": {"s:s7341-c": {}},
+            "s:s7341": {}},
+        "g:noissue": {"s:s29": {}, "s:s7341-b-rev": {}},
+    }
+    flat = view(tree, "issue", prune_branches=False)
+    child = find(flat["roots"], "s:s7341-a")
+    assert [m["id"] for m in child["merged"]] == ["g:issue:claunch-5cijd.1"]
+    with pytest.raises(ctxsum_tree.TreeError):
+        view(tree, "sideways")
+
+
+# --------------------------------------------------------------------------- #
+# flattening, pruning
+# --------------------------------------------------------------------------- #
+def test_a_one_child_group_is_merged_into_its_child_at_read_time(ledger, no_key):
+    fleet = Fleet(FakeSession("p"), FakeSession("c", parent="p"), FakeSession("g", parent="c"))
+    del fleet.sessions["p"]
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False))
+    full = view(tree, flatten_groups=False, prune_branches=False)
+    assert shape(full["roots"]) == {"g:session:p": {"g:session:c": {"s:c": {}, "s:g": {}}}}
+    flat = view(tree, prune_branches=False)
+    assert shape(flat["roots"]) == {"g:session:c": {"s:c": {}, "s:g": {}}}
+    assert [m["id"] for m in flat["roots"][0]["merged"]] == ["g:session:p"]
+    assert flat["roots"][0]["merged"][0]["anchor"] == "p"
+    assert len(ledger.tree_nodes()) == 2                           # the ledger keeps both places
+
+
+def test_an_untouched_quiet_branch_is_folded_and_kept_when_something_waits(ledger, no_key):
+    fleet = real_fleet()
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False))
+    ledger.add_touch("s7341-c", "open", "r1", T0, now=T0)
+    ledger.add_touch("s29", "open", "r1", T0 - 50000, now=T0)
+    ask(ledger, "s7341-b-rev", "g1")
+    out = view(tree, now=T0 + 100)
+    family = out["roots"][0]
+    assert family["id"] == "g:session:s7341" and family["pruned"] is False
+    assert find(out["roots"], "s:s7341-c")["pruned"] is False
+    assert find(out["roots"], "s:s7341-a")["pruned"] is True       # never touched
+    branch = find(out["roots"], "g:session:s7341-b")               # a question waits inside
+    assert branch["pruned"] is False and branch["unanswered"] == 1
+    assert find(out["roots"], "s:s7341-b")["pruned"] is True
+    assert find(out["roots"], "s:s7341-b-rev")["pruned"] is False
+    assert find(out["roots"], "s:s29")["pruned"] is True           # touched 50000 s ago
+    assert out["counts"]["pruned"] == 4
+    assert view(tree, now=T0 + 100, prune_branches=False)["counts"]["pruned"] == 0
+    # The whole family folds to one line once nothing in it is recent or waiting.
+    ask(ledger, "s7341-b-rev", "g1", status="answered", answered_by="session")
+    late = view(tree, now=T0 + 50000)
+    assert late["roots"][0]["pruned"] is True and late["roots"][0]["children"] == []
+    assert late["roots"][0]["sessions"] == 5
+
+
+def test_a_session_on_the_stack_is_not_folded(ledger, no_key):
+    fleet = Fleet(FakeSession("a"), FakeSession("b"))
+    tree = make_tree(ledger, fleet)
+    ledger.push_stack("a", T0 - 90000, now=T0)
+    out = view(tree, now=T0)
+    assert find(out["roots"], "s:a")["pruned"] is False
+    assert find(out["roots"], "s:a")["in_stack"] is True
+    assert find(out["roots"], "s:b")["pruned"] is True
+
+
+# --------------------------------------------------------------------------- #
+# touches
+# --------------------------------------------------------------------------- #
+def test_only_a_persons_actions_are_touches(ledger, no_key):
+    fleet = Fleet(FakeSession("s1"), FakeSession("s2"))
+    tree = make_tree(ledger, fleet)
+    exchange(ledger, "s1", 1, opener="user", at=T0)
+    exchange(ledger, "s1", 3, opener="delivery", family="mesh", senders=["s9"], at=T0 + 10)
+    exchange(ledger, "s1", 5, opener="delivery", family="task", senders=["user"], at=T0 + 20)
+    exchange(ledger, "s1", 7, opener="delivery", family="task", senders=["s7341"], at=T0 + 30)
+    ask(ledger, "s1", "th-1/m1", kind="thread", author="user", at=T0 + 40)
+    ask(ledger, "s1", "th-1/m2", kind="thread", author="agent", at=T0 + 41)
+    ask(ledger, "s1", "d1", kind="plan", status="answered", answered_by="user",
+        answered_at=T0 + 50)
+    ask(ledger, "s1", "d2", kind="plan", status="answered", answered_by="agent",
+        answered_at=T0 + 51)                                       # the session's own default
+    ask(ledger, "s2", "g1", kind="gate", status="answered", answered_by="session",
+        answered_at=T0 + 52)                                       # another session answered
+    ask(ledger, "s2", "g2", kind="gate", status="open")
+    assert tree.derive_touches(tree.infos(), T0 + 100) == 4
+    got = sorted((t["kind"], t["at"]) for t in ledger.touches("s1"))
+    assert got == [("answer", T0 + 50), ("input", T0), ("input", T0 + 20), ("thread", T0 + 40)]
+    assert ledger.touches("s2") == []
+    assert tree.derive_touches(tree.infos(), T0 + 200) == 0        # once each
+    # An answer that arrives later is read at the next pass.
+    ledger.upsert_event("s2", {"kind": "gate", "key": "g2", "ref": "g2", "author": "agent",
+                               "quote": "g2 질문", "needs_answer": True, "status": "answered",
+                               "answered_by": "user", "answered_at": T0 + 300}, now=T0 + 301)
+    assert tree.derive_touches(tree.infos(), T0 + 400) == 1
+    assert ledger.last_touches()["s2"] == {"at": T0 + 300, "kind": "answer"}
+
+
+def test_the_records_visit_and_input_stamps_are_touches(ledger, no_key):
+    fleet = Fleet(FakeSession("s1"), FakeSession("s2"))
+    tree = make_tree(ledger, fleet)
+    fleet["s1"].last_visited_at, fleet["s1"].watching = iso(T0), 1
+    fleet["s2"].last_visited_at = iso(T0 + 5)                      # nobody watching: closing edge
+    fleet["s2"].last_input_at = iso(T0 + 3)
+    assert tree.derive_touches(tree.infos(), T0 + 10) == 3
+    assert tree.derive_touches(tree.infos(), T0 + 20) == 0         # the same stamps
+    by = {(t["session"], t["kind"]): t for t in ledger.touches_after(0)}
+    assert by[("s1", "visit")]["focus"] == 1 and by[("s2", "visit")]["focus"] == 0
+    assert by[("s2", "input")]["at"] == T0 + 3
+    assert ledger.last_touches()["s2"]["at"] == T0 + 5             # the closing edge still orders
+
+
+def test_a_groups_touch_is_its_latest_descendants_and_orders_the_siblings(ledger, no_key):
+    fleet = real_fleet()
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False))
+    ledger.add_touch("s7341-a", "open", "r", T0 + 10, now=T0)
+    ledger.add_touch("s7341-b-rev", "open", "r", T0 + 30, now=T0)
+    ledger.add_touch("s29", "open", "r", T0 + 20, now=T0)
+    out = view(tree, flatten_groups=False, prune_branches=False, now=T0 + 40)
+    assert ids(out["roots"]) == ["g:session:s7341", "s:s29"]
+    family = out["roots"][0]
+    assert family["touched_at"] == T0 + 30                         # from two levels down
+    assert ids(family["children"]) == [
+        "g:session:s7341-b", "s:s7341-a", "s:s7341", "s:s7341-c"]  # untouched last, by id
+    assert ids(family["children"][0]["children"]) == ["s:s7341-b-rev", "s:s7341-b"]
+    ledger.add_touch("s29", "open", "r2", T0 + 35, now=T0)
+    assert ids(view(tree, now=T0 + 40)["roots"]) == ["s:s29", "g:session:s7341"]
+
+
+# --------------------------------------------------------------------------- #
+# the stack
+# --------------------------------------------------------------------------- #
+def stack_names(ledger):
+    return [e["session"] for e in ledger.stack()]
+
+
+def test_leaving_a_session_puts_it_on_the_stack_and_returning_takes_it_off(ledger, no_key):
+    fleet = Fleet(FakeSession("a"), FakeSession("b"), FakeSession("c"))
+    tree = make_tree(ledger, fleet)
+    ledger.add_segment_summary(ledger.new_segment("a", "t", 1, "", T0), "a", fmt=1, ok=True,
+                               now=T0, title="로그인 버그 수정")
+    exchange(ledger, "b", 1, digest="사용자: 배포해 줘\n에이전트: 배포했다")
+    ask(ledger, "a", "g1", at=T0 + 1)
+    ledger.add_touch("a", "open", "1", T0 + 10, now=T0 + 10)
+    out = tree.advance_stack(tree.infos(), {}, T0 + 11)
+    assert out == {"pushed": 0, "removed": {}} and ledger.state("focus")["session"] == "a"
+    ledger.add_touch("a", "input", "2", T0 + 20, now=T0 + 20)
+    ledger.add_touch("b", "open", "3", T0 + 30, now=T0 + 30)
+    assert tree.advance_stack(tree.infos(), {}, T0 + 31)["pushed"] == 1
+    entry = ledger.stack()[0]
+    assert (entry["session"], entry["stopped_at"], entry["left_for"]) == ("a", T0 + 20, "b")
+    assert (entry["gist"], entry["gist_source"]) == ("로그인 버그 수정", "segment")
+    assert [(w["kind"], w["key"]) for w in entry["waiting"]] == [("gate", "g1")]
+
+    ledger.add_touch("c", "open", "4", T0 + 40, now=T0 + 40)
+    tree.advance_stack(tree.infos(), {}, T0 + 41)
+    assert stack_names(ledger) == ["b", "a"]                        # the place left last first
+    b = ledger.stack()[0]
+    assert b["gist_source"] == "exchange" and b["gist"].startswith("사용자: 배포해 줘")
+
+    ledger.add_touch("a", "open", "5", T0 + 50, now=T0 + 50)
+    out = tree.advance_stack(tree.infos(), {}, T0 + 51)
+    assert out == {"pushed": 1, "removed": {"returned": 1}}
+    assert stack_names(ledger) == ["c", "b"]
+    assert ledger.stack_history("a")[0]["removed_by"] == "returned"
+    shown = tree.stack_view()
+    assert shown["focus"] == {"session": "a", "at": T0 + 50}
+    assert [e["node"] for e in shown["entries"]] == ["s:c", "s:b"]
+    assert shown["removed"][0]["session"] == "a"
+
+
+def test_a_touch_that_does_not_move_the_focus_changes_nothing(ledger, no_key):
+    fleet = Fleet(FakeSession("a"), FakeSession("b"))
+    tree = make_tree(ledger, fleet)
+    ledger.add_touch("a", "open", "1", T0, now=T0)
+    ledger.add_touch("b", "visit", "closing", T0 + 5, now=T0, focus=False)
+    tree.advance_stack(tree.infos(), {}, T0 + 6)
+    assert ledger.stack() == [] and ledger.state("focus")["session"] == "a"
+
+
+def test_a_touch_filed_late_does_not_move_the_focus_back(ledger, no_key):
+    fleet = Fleet(FakeSession("a"), FakeSession("b"), FakeSession("c"))
+    tree = make_tree(ledger, fleet)
+    ledger.add_touch("a", "open", "1", T0 + 10, now=T0 + 10)
+    ledger.add_touch("b", "open", "2", T0 + 30, now=T0 + 30)
+    tree.advance_stack(tree.infos(), {}, T0 + 31)
+    # Exchanges are read at their turn's end: these were typed before T0+30.
+    ledger.add_touch("a", "input", "x1", T0 + 20, now=T0 + 60)
+    ledger.add_touch("c", "input", "x2", T0 + 25, now=T0 + 60)
+    out = tree.advance_stack(tree.infos(), {}, T0 + 61)
+    assert ledger.state("focus") == {"session": "b", "at": T0 + 30}
+    assert out["pushed"] == 1 and stack_names(ledger) == ["c", "a"]
+    assert {e["session"]: e["stopped_at"] for e in ledger.stack()} == {"a": T0 + 20, "c": T0 + 25}
+    # A late touch older than the session's last entry does not bring it back.
+    ledger.add_touch("c", "open", "3", T0 + 70, now=T0 + 70)       # returns to c
+    ledger.add_touch("b", "open", "4", T0 + 80, now=T0 + 80)
+    tree.advance_stack(tree.infos(), {}, T0 + 81)
+    ledger.remove_stack(ledger.stack_entry("a")["id"], "manual", T0 + 82)
+    ledger.add_touch("a", "input", "x3", T0 + 15, now=T0 + 90)
+    tree.advance_stack(tree.infos(), {}, T0 + 91)
+    assert stack_names(ledger) == ["c"]
+
+
+def test_an_entry_leaves_when_its_session_ends_or_what_waited_is_settled(ledger, no_key):
+    fleet = Fleet(FakeSession("a"), FakeSession("b"), FakeSession("c"), FakeSession("d"))
+    tree = make_tree(ledger, fleet)
+    ask(ledger, "a", "g1")
+    ask(ledger, "a", "g2")
+    for i, name in enumerate("abcd"):
+        ledger.add_touch(name, "open", "1", T0 + 10 * i, now=T0)
+    tree.advance_stack(tree.infos(), {}, T0 + 40)
+    assert stack_names(ledger) == ["c", "b", "a"]
+    ask(ledger, "a", "g1", status="answered", answered_by="session")
+    assert tree.advance_stack(tree.infos(), {}, T0 + 41)["removed"] == {}    # g2 still waits
+    ask(ledger, "a", "g3")                                         # asked after it was left
+    ask(ledger, "a", "g2", status="answered", answered_by="session")
+    assert tree.advance_stack(tree.infos(), {}, T0 + 42)["removed"] == {"resolved": 1}
+    fleet["b"].status_value = "exited"
+    del fleet.sessions["c"]
+    assert tree.advance_stack(tree.infos(), {}, T0 + 43)["removed"] == {"session_end": 2}
+    assert ledger.stack() == []
+    assert [e["removed_by"] for e in ledger.stack_history()] == [
+        "session_end", "session_end", "resolved"]
+    # An entry pushed with nothing waiting stays until the person returns.
+    ledger.add_touch("a", "open", "2", T0 + 50, now=T0)
+    tree.advance_stack(tree.infos(), {}, T0 + 51)
+    assert stack_names(ledger) == ["d"]
+    assert tree.advance_stack(tree.infos(), {}, T0 + 5000)["removed"] == {}
+
+
+def test_the_stack_is_capped_and_an_ended_or_old_place_is_not_pushed(ledger, no_key):
+    names = [f"s{i}" for i in range(6)]
+    fleet = Fleet(*(FakeSession(n) for n in names))
+    tree = make_tree(ledger, fleet)
+    for i, name in enumerate(names):
+        ledger.add_touch(name, "open", "1", T0 + i, now=T0)
+    out = tree.advance_stack(tree.infos(), {"ctxsum_stack_max": 3}, T0 + 10)
+    assert out == {"pushed": 5, "removed": {"cap": 2}}
+    assert stack_names(ledger) == ["s4", "s3", "s2"]
+
+    fleet2 = Fleet(FakeSession("old"), FakeSession("dead", status="exited"), FakeSession("now"))
+    led2 = ctxsum_store.Ledger(ledger.path.parent / "second.sqlite")
+    try:
+        tree2 = make_tree(led2, fleet2)
+        led2.add_touch("old", "open", "1", T0 - 90000, now=T0)
+        led2.add_touch("dead", "open", "1", T0 - 50, now=T0)
+        led2.add_touch("now", "open", "1", T0, now=T0)
+        assert tree2.advance_stack(tree2.infos(), {}, T0 + 1)["pushed"] == 0
+        assert led2.stack() == []
+    finally:
+        led2.close()
+
+
+def test_the_screens_touch_settles_the_stack_at_once(ledger, no_key):
+    fleet = Fleet(FakeSession("a"), FakeSession("b"))
+    tree = make_tree(ledger, fleet)
+    tree.touch("a", "open", T0, {}, T0)
+    out = tree.touch("b", "panel", None, {}, T0 + 5)
+    assert out["touch"]["kind"] == "panel" and out["touch"]["at"] == T0 + 5
+    assert out["focus"]["session"] == "b" and [e["session"] for e in out["entries"]] == ["a"]
+    assert out["entries"][0]["waiting"] == []
+    assert tree.touch("b", "panel", T0 + 5, {}, T0 + 6)["touch"]["new"] is False
+    for name, kind, status in (("zz", "open", 404), ("a", "input", 400)):
+        with pytest.raises(ctxsum_tree.TreeError) as err:
+            tree.touch(name, kind, None, {}, T0)
+        assert err.value.status == status
+    assert tree.stack_remove("a", T0 + 9)["entries"] == []
+    assert ledger.stack_history("a")[0]["removed_by"] == "manual"
+    with pytest.raises(ctxsum_tree.TreeError):
+        tree.stack_remove("a", T0 + 9)
+
+
+def test_the_stack_view_marks_which_waiting_questions_are_still_open(ledger, no_key):
+    fleet = Fleet(FakeSession("a"), FakeSession("b"))
+    tree = make_tree(ledger, fleet)
+    summarize(ledger, "a", "로그인을 고친다", state="검토 대기")
+    ask(ledger, "a", "g1")
+    ask(ledger, "a", "g2")
+    tree.touch("a", "open", T0, {}, T0)
+    tree.touch("b", "open", T0 + 1, {}, T0 + 1)
+    ask(ledger, "a", "g1", status="answered", answered_by="session")
+    entry = tree.stack_view()["entries"][0]
+    assert [(w["key"], w["open"]) for w in entry["waiting"]] == [("g1", False), ("g2", True)]
+    assert (entry["goal"], entry["state"]) == ("로그인을 고친다", "검토 대기")
+
+
+# --------------------------------------------------------------------------- #
+# group summaries
+# --------------------------------------------------------------------------- #
+def family(ledger):
+    fleet = real_fleet()
+    tree = make_tree(ledger, fleet)
+    run(tree.tick({}, bundles=False))
+    summarize(ledger, "s7341", "맥락 요약 기능을 이끈다")
+    summarize(ledger, "s7341-a", "1단계: 구간과 요약")
+    summarize(ledger, "s7341-b", "2단계: 사건 인용")
+    return fleet, tree
+
+
+def test_a_group_summary_is_written_from_its_childrens_summaries(ledger, no_key, llm_fake):
+    _, tree = family(ledger)
+    out = run(tree.refresh_bundles({}, T0 + 10))
+    assert out == {"due": 1, "written": 1, "calls": 1, "errors": []}
+    call = llm_fake["prompts"][0]
+    assert (call["purpose"], call["feature"]) == ("bundle", "ctxsum")
+    assert "1단계: 구간과 요약" in call["prompt"] and "맥락 요약 기능을 이끈다" in call["prompt"]
+    assert "s7341-c" not in call["prompt"]                         # it has no summary yet
+    node = find(view(tree, prune_branches=False)["roots"], "g:session:s7341")
+    assert node["summary"]["title"] == "맥락 요약" and node["summary"]["stale"] is False
+    assert node["summary"]["differences"] == ["s7341-a: 1단계", "s7341-b: 2단계"]
+    row = ledger.bundle_summaries("unified")["g:session:s7341"]
+    assert row["body"].startswith("세 세션이") and "차이:" in row["body"]
+    assert (row["provider"], row["model"]) == ("local", "sum-model")
+    assert ["s:s7341-a", 1] in row["members"]
+    assert run(tree.refresh_bundles({}, T0 + 5000))["due"] == 0     # nothing changed
+
+
+def test_a_changed_child_summary_makes_it_stale_and_the_interval_spaces_the_calls(
+        ledger, no_key, llm_fake):
+    _, tree = family(ledger)
+    first = time.time()
+    run(tree.refresh_bundles({}, first))
+    summarize(ledger, "s7341-a", "1단계: 구간과 요약(완료)")
+    node = find(view(tree, prune_branches=False)["roots"], "g:session:s7341")
+    assert node["summary"]["stale"] is True and node["summary"]["title"] == "맥락 요약"
+    assert run(tree.refresh_bundles({}, first + 60))["due"] == 0   # within the interval
+    out = run(tree.refresh_bundles({}, first + 700))
+    assert (out["due"], out["written"]) == (1, 1) and len(llm_fake["prompts"]) == 2
+    assert run(tree.refresh_bundles(
+        {"ctxsum_tree_bundle_min_interval": 0}, first + 701))["due"] == 0
+
+
+def test_a_failed_group_summary_is_kept_as_an_attempt_and_spaced_too(ledger, no_key, llm_fake):
+    _, tree = family(ledger)
+    llm_fake["text"] = "죄송합니다"
+    start = time.time()
+    out = run(tree.refresh_bundles({}, start))
+    assert out == {"due": 1, "written": 0, "calls": 1, "errors": ["unparsable"]}
+    assert ledger.bundle_summaries("unified") == {}
+    assert run(tree.refresh_bundles({}, start + 60))["due"] == 0
+    llm_fake["text"], llm_fake["error"] = BUNDLE_JSON, "backend down"
+    assert run(tree.refresh_bundles({}, start + 700))["errors"] == ["backend down"]
+    llm_fake["error"] = None
+    llm_fake["configured"] = False
+    out = run(tree.refresh_bundles({}, start + 1400))
+    assert out["errors"] == ["llm_not_configured"] and out["calls"] == 0
+
+
+def test_a_pass_writes_the_deepest_groups_first_and_stops_at_its_budget(
+        ledger, no_key, llm_fake):
+    _, tree = family(ledger)
+    summarize(ledger, "s7341-b-rev", "2단계 검토")
+    out = run(tree.refresh_bundles({}, T0, limit=1))
+    assert (out["due"], out["written"]) == (2, 1)
+    assert list(ledger.bundle_summaries("unified")) == ["g:session:s7341-b"]
+    run(tree.refresh_bundles({}, T0 + 1))
+    # The outer group's prompt carries the inner group's summary.
+    assert '"group"' in llm_fake["prompts"][1]["prompt"]
+    assert "세 세션이 맥락 요약 기능을 만든다." in llm_fake["prompts"][1]["prompt"]
+
+
+def test_another_views_group_summary_is_written_on_request_only(ledger, no_key, llm_fake):
+    _, tree = family(ledger)
+    run(tree.tick({}, bundles=True))
+    assert list(ledger.bundle_summaries("unified")) == ["g:session:s7341"]
+    assert ledger.bundle_summaries("spawn") == {} and ledger.bundle_summaries("issue") == {}
+    out = run(tree.bundle("spawn", "g:session:s7341"))
+    assert out["written"] is True and out["summary"]["stale"] is False
+    calls = len(llm_fake["prompts"])
+    assert run(tree.bundle("spawn", "g:session:s7341"))["written"] is False
+    assert len(llm_fake["prompts"]) == calls
+    assert run(tree.bundle("spawn", "g:session:s7341", force=True))["written"] is True
+    for view_name, node, status in (("spawn", "g:session:s7341-b", 409),   # one summary only
+                                    ("spawn", "s:s7341", 404), ("issue", "g:nothing", 404),
+                                    ("sideways", "g:session:s7341", 400)):
+        with pytest.raises(ctxsum_tree.TreeError) as err:
+            run(tree.bundle(view_name, node))
+        assert err.value.status == status, (view_name, node)
+    llm_fake["error"] = "backend down"
+    with pytest.raises(ctxsum_tree.TreeError) as err:
+        run(tree.bundle("spawn", "g:session:s7341", force=True))
+    assert err.value.status == 502
+    with pytest.raises(ctxsum_tree.TreeError) as err:      # groups without a summary: one member
+        run(tree.bundle("issue", "g:issue:claunch-5cijd"))
+    assert err.value.status == 409
+
+
+# --------------------------------------------------------------------------- #
+# the pass, the clock
+# --------------------------------------------------------------------------- #
+def test_one_pass_places_files_touches_and_settles_the_stack(ledger, jev_fake, llm_fake):
+    fleet = real_fleet()
+
+    async def issues(cwd):
+        return [{"id": "claunch-5cijd", "title": "대화 맥락 요약"},
+                {"id": "claunch-5cijd.3", "title": "3단계 백엔드"}]
+    tree = ctxsum_tree.Tree(lambda: ledger, fleet.list, issues)
+    fleet["s7341-a"].last_visited_at, fleet["s7341-a"].watching = iso(T0), 1
+    exchange(ledger, "s7341-c", 1, at=T0 + 30)
+    out = run(tree.tick({}))
+    assert out["sessions"] == 6 and out["placed"] == 4 and out["touches"] == 2
+    assert out["topics"] == {"judged": 2, "calls": 1, "joined": 0, "new": 2, "errors": 0}
+    assert out["stack"]["pushed"] == 1 and stack_names(ledger) == ["s7341-a"]
+    assert out["bundles"]["due"] == 0
+    shown = view(tree, flatten_groups=False, prune_branches=False, now=T0 + 60)
+    assert find(shown["roots"], "s:s7341-c")["issue_title"] == "3단계 백엔드"
+    assert find(shown["roots"], "s:s7341-c")["focus"] is True
+    assert shown["focus"]["session"] == "s7341-c" and shown["stack"] == ["s7341-a"]
+    # s7341 was placed by the topic rule: its family stands inside that group.
+    topic = ledger.tree_node("s7341")["parent"]
+    assert shape(shown["roots"])[topic].keys() == {"g:session:s7341"}
+    assert shape(view(tree, prune_branches=False, now=T0 + 60)["roots"]).keys() >= {
+        "g:session:s7341"}
+
+
+def test_the_clock_runs_the_tree_pass_only_while_the_feature_is_on(home, ledger, no_key):
+    fleet = real_fleet()
+    tree = make_tree(ledger, fleet)
+    clock = ctxsum.ContextSummaryClock(fleet, ctxsum.Summarizer(ledger), tree=tree, tree_poll=0)
+
+    async def scenario():
+        await clock.tick()
+        await asyncio.sleep(0)
+        assert ledger.tree_nodes() == []                           # off by default
+        store.set_daemon_field("ctxsum", True)
+        await clock.tick()
+        for _ in range(200):
+            if ctxsum.TREE_JOB not in clock._running:
+                break
+            await asyncio.sleep(0.01)
+        assert len(ledger.tree_nodes()) == 4
+        await clock.shutdown()
+    run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+def test_the_routes(home, monkeypatch, no_key, llm_fake):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    fleet = real_fleet()
+
+    async def scenario():
+        app = web.Application()
+        app["manager"] = fleet
+        ctxsum.install(app)
+        tree = app["ctxsum_tree"]
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            body = await (await client.get("/api/ctxsum")).json()
+            assert body["settings"]["tree"]["stack_max"] == 12
+            resp = await client.put("/api/ctxsum", json={"stack_max": 5, "tree_prune_after": 0})
+            assert (await resp.json())["settings"]["tree"]["stack_max"] == 5
+            assert (await client.put("/api/ctxsum", json={"tree_topic_ratio": 0.5})).status == 400
+
+            # Before any pass: nothing is placed, every session is a root.
+            body = await (await client.get("/api/ctxsum/tree")).json()
+            assert body["view"] == "unified" and body["counts"]["pending"] == 6
+            assert body["settings"]["enabled"] is False and body["settings"]["prune_after"] == 0.0
+
+            body = await (await client.post("/api/ctxsum/tree/refresh",
+                                            json={"bundles": False})).json()
+            assert body["result"]["placed"] == 4 and "bundles" not in body["result"]
+            body = await (await client.get("/api/ctxsum/tree?flatten=0")).json()
+            assert ids(body["roots"]) == ["g:session:s7341", "s:s29"]
+            assert (await client.get("/api/ctxsum/tree?view=sideways")).status == 400
+            body = await (await client.get("/api/ctxsum/tree?view=issue&prune=0")).json()
+            assert "g:noissue" in ids(body["roots"])
+
+            resp = await client.post("/api/ctxsum/touch", json={"session": "s7341-a"})
+            assert resp.status == 200
+            body = await (await client.post(
+                "/api/ctxsum/touch", json={"session": "s7341-c", "kind": "panel"})).json()
+            assert [e["session"] for e in body["entries"]] == ["s7341-a"]
+            for bad in ({"session": "zz"}, {"session": "s29", "kind": "x"}, {"kind": "open"},
+                        {"session": "s29", "at": "now"}):
+                resp = await client.post("/api/ctxsum/touch", json=bad)
+                assert resp.status in (400, 404), bad
+            body = await (await client.get("/api/ctxsum/stack")).json()
+            assert body["focus"]["session"] == "s7341-c"
+            assert body["entries"][0]["node"] == "s:s7341-a"
+            body = await (await client.post(
+                "/api/ctxsum/stack/remove", json={"session": "s7341-a"})).json()
+            assert body["entries"] == [] and body["removed"][0]["removed_by"] == "manual"
+            assert (await client.post(
+                "/api/ctxsum/stack/remove", json={"session": "s7341-a"})).status == 404
+
+            body = await (await client.post("/api/ctxsum/tree/move", json={
+                "node": "s:s29", "new_group": "머지"})).json()
+            assert body == {"node": "s:s29", "parent": "g:user:1"}
+            resp = await client.post("/api/ctxsum/tree/move",
+                                     json={"node": "s:s7341", "parent": "s:s7341-a"})
+            assert resp.status == 400 and "own branch" in (await resp.json())["error"]
+            for bad in ({}, {"node": "s:s29", "parent": 3}, ["x"]):
+                assert (await client.post("/api/ctxsum/tree/move", json=bad)).status == 400
+
+            resp = await client.post("/api/ctxsum/tree/bundles",
+                                     json={"node": "g:session:s7341"})
+            assert resp.status == 409                              # no child summaries yet
+            led = tree.ledger
+            summarize(led, "s7341-a", "1단계")
+            summarize(led, "s7341-c", "3단계")
+            body = await (await client.post(
+                "/api/ctxsum/tree/bundles", json={"node": "g:session:s7341"})).json()
+            assert body["written"] is True and body["summary"]["title"] == "맥락 요약"
+            body = await (await client.post("/api/ctxsum/tree/refresh")).json()
+            assert body["result"]["bundles"]["due"] == 0
+        finally:
+            await client.close()
+            app["ctxsum"].ledger.close()
+    run(scenario())
