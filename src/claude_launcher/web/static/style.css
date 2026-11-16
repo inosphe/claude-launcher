@@ -12121,6 +12121,23 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-ask-cancel { margin-left: auto; }
 .th-ask-withdraw:not(:disabled):hover { color: #f85149; border-color: #f85149; }
 .th-ask-withdrawn { color: #8b949e; font-style: italic; }
+/* A gate card folds to its question's first lines (claunch-jljmw): the meta
+   line, the chip, the answer receipt and the presses stay up, so a settled
+   card still says what was asked and answered and a waiting one still
+   answers. The toggle sits in the meta line and names what the next press
+   does; the preview is three lines of the clamped body. */
+.th-msg.th-ask.folded > .th-msg-body { display: -webkit-box; -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical; overflow: hidden; }
+.th-msg.th-ask.folded > .th-msg-body .md-pre,
+.th-msg.th-ask.folded > .th-msg-body .md-table { display: none; }
+.th-ask-foldtoggle { padding: 0 6px; font-size: 10.5px; color: #8b949e; line-height: 16px;
+  margin-left: auto; }
+.th-ask-foldtoggle:hover { color: #e6edf3; }
+.thh-msg.thh-agent.folded .thh-body:not(.thh-answer) { display: -webkit-box; -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical; overflow: hidden; }
+.thh-ask-foldtoggle { padding: 0 5px; font-size: 10.5px; color: #8b949e; line-height: 16px;
+  margin-left: auto; }
+.thh-ask-foldtoggle:hover { color: #e6edf3; }
 /* The composer: one framed box, the text on top and a footer with the key
    hint and the send button. Empty, it is one line high (claunch-1n081);
    the box grows with its text (fit()). */

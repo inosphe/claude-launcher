@@ -17,18 +17,37 @@ class Node {
   constructor(tag) {
     this.tagName = tag.toUpperCase();
     this.children = [];
-    this.className = '';
     this.dataset = {};
     this.listeners = {};
     this._text = '';
     this.value = '';
     this.disabled = false;
-    this.classList = { add() {}, remove() {} };
+    // Real class bookkeeping: a gate card's fold is read back off
+    // `classList.contains("folded")` (claunch-jljmw), so a stub whose add and
+    // remove do nothing would make the fold look applied either way. The page
+    // sets `className` directly, so both spellings share one set.
+    this._classes = new Set();
+    this.classList = {
+      add: (c) => { for (const x of String(c).split(/\s+/).filter(Boolean)) this._classes.add(x); },
+      remove: (c) => { this._classes.delete(c); },
+      contains: (c) => this._classes.has(c),
+      toggle: (c, on) => {
+        const want = on === undefined ? !this._classes.has(c) : !!on;
+        want ? this._classes.add(c) : this._classes.delete(c);
+        return want;
+      },
+    };
+  }
+  get className() { return [...this._classes].join(' '); }
+  set className(v) {
+    this._classes = new Set(String(v || '').split(/\s+/).filter(Boolean));
   }
   append(...nodes) { this.children.push(...nodes); }
   appendChild(n) { this.children.push(n); return n; }
   replaceChildren(...nodes) { this.children = nodes; }
   addEventListener(type, fn) { this.listeners[type] = fn; }
+  setAttribute(k, v) { (this.attrs ||= {})[k] = String(v); }
+  getAttribute(k) { return (this.attrs || {})[k] === undefined ? null : this.attrs[k]; }
   set textContent(v) { this._text = String(v); this.children = []; }
   get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
   all(pred, out = []) {
@@ -761,6 +780,69 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     const chip = view.byClass('thh-ask-gate')[0];
     assert.ok(chip && chip.textContent.includes('kid'),
               "a child's gate names the waiting child on the history chip");
+  }
+
+  // A gate card folds here too, and one fold state covers both surfaces
+  // (claunch-jljmw): this page writes the same localStorage entry the
+  // session's threads pane does, so a card one surface folded comes back
+  // folded on the other.
+  {
+    const gcard = Object.assign(thread('th-gf', 's1', 'open', []), {
+      messages: [{seq: 1, id: 'm-cccc3333', thread: 'th-gf', author: 'agent',
+                  kind: 'ask', body: '**a** — approve?',
+                  at: '2026-10-14T10:00:00+00:00',
+                  data: {type: 'approve', answer: {decision: 'approve', text: null,
+                                                   at: '2026-10-14T10:00:02+00:00'},
+                         gate: {kind: 'ask', scope: 's1@d', label: 'a', prompt: 'approve?',
+                                options: [{name: 'approve'}, {name: 'decline'}],
+                                unavailable: [], state: 'answered', result: null}}}],
+    });
+    stamp = 'S9';
+    reply = () => ({threads: [gcard], total: 1, page: 1, per_page: 20, pages: 1, sessions});
+    local.delete('claunch_gatefold');
+    page.open('feed');
+    await settle();
+    const folded = view.byClass('thh-agent')[0];
+    assert.ok(folded, 'the answered gate is drawn');
+    assert.ok(folded.classList.contains('folded'),
+              'an answered gate arrives folded on this page too');
+    const ftog = view.byClass('thh-ask-foldtoggle')[0];
+    assert.ok(ftog, 'the card carries its fold toggle');
+    assert.strictEqual(ftog.textContent, '▸ 자세히', 'the label names the next press');
+    ftog.listeners.click({stopPropagation() {}});
+    assert.ok(!folded.classList.contains('folded'), 'the press opens the card');
+    const kept = local.get('claunch_gatefold');
+    assert.ok(kept, "the press is written to the threads pane's own key");
+    assert.strictEqual(JSON.parse(kept)['m-cccc3333'], 'open',
+                       "the press is kept in the threads pane's own key");
+
+    // the other surface's press decides here: one entry, one fold state
+    local.set('claunch_gatefold', JSON.stringify({'m-cccc3333': 'folded'}));
+    page.open('feed');
+    await settle();
+    assert.ok(view.byClass('thh-agent')[0].classList.contains('folded'),
+              "a card the pane folded comes back folded on this page");
+
+    // a gate the run still waits on opens whole
+    local.delete('claunch_gatefold');
+    gcard.messages[0].data.answer = {};
+    gcard.messages[0].data.gate.state = 'open';
+    stamp = 'S10';
+    page.open('feed');
+    await settle();
+    assert.ok(!view.byClass('thh-agent')[0].classList.contains('folded'),
+              'a waiting gate is not folded away from the reader');
+
+    // the kept entry is what folds a *waiting* card: a case whose default is
+    // "open" is the only one where reading the entry by id shows. Without it
+    // a page that ignored the entry would still fold every answered card and
+    // look right.
+    local.set('claunch_gatefold', JSON.stringify({'m-cccc3333': 'folded'}));
+    stamp = 'S11';
+    page.open('feed');
+    await settle();
+    assert.ok(view.byClass('thh-agent')[0].classList.contains('folded'),
+              "the reader's kept fold decides even a card that would open whole");
   }
 
   // ---- starting a new thread from a message (claunch-vkkmp.1.1.1) ----

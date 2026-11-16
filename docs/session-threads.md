@@ -149,6 +149,27 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 - QA 도구와의 구분: `thread_ask`는 QA pane 레코드도 개정도 없이 쓰레드 안에서 한 쌍으로 끝나는 경량
   질문이다. QA pane에 기록되어야 할 결정은 `qa_ask`를 쓴다(안내는 팩 `mcp-threads`).
 
+## 게이트 카드 접기 (claunch-jljmw)
+
+게이트 카드는 접을 수 있다. 접히는 것은 질문 본문(`.th-msg-body`)뿐이고, 메타 줄·게이트 칩·답변
+영수증·선택지 버튼은 접혀도 남는다 — 처리된 카드는 무엇을 물었고 어떻게 답했는지의 기록이고, 대기 중인
+카드는 접힌 상태에서도 답을 누를 수 있어야 한다.
+
+| 축 | 값 |
+|---|---|
+| 완료 판정 | `gateSettled(gate, answer, withdrawal)` — `answer.at`(답변됨) · `withdrawal`(취소·재논의) · `gate.state !== "open"`(런이 지나감, claunch-1kd6q) 가운데 하나라도 참 |
+| 최초 기본값 | 완료된 카드는 접힘, 답변을 기다리는 카드는 펼침. 사용자 문장의 「완료된 게이트는 folded」를 그대로 옮긴 것이다 |
+| 저장 | `localStorage`의 `claunch_gatefold` 한 키에 `{<메시지 id>: "folded"\|"open"}`. 사용자가 직접 누른 값이 기본값을 덮고, 다음 방문에도 유지된다. 키가 없거나 `private mode`면 기본값이 쓰인다 |
+| 공유 범위 | 스레드 패널(`threads-pane.js`)과 전체 쓰레드 페이지(`threads-history.js`)가 같은 키를 쓴다 — 한 화면에서 접은 카드는 다른 화면에서도 접혀 보인다 |
+| 접힌 모양 | `style.css`의 `.th-ask.folded` — 본문을 세 줄 프리뷰로 자르고 코드 블록·표는 숨긴다 |
+
+- 토글 라벨은 다음 누름이 무엇을 하는지 말한다(`▸ 자세히` / `▾ 접기`), `aria-expanded`가 함께 움직인다.
+- 두 화면이 판정·저장·그리기를 각자 구현하지 않는다: `threads-pane.js`가 `gateSettled`·
+  `gateFoldedOnArrival`·`gateFoldSet`·`gateFoldRemember`를 내보내고, `threads-history.js`가 그것을
+  `pane()`으로 빌려 쓴다.
+- 하네스: `tests/web/threadspane_check.js`와 `tests/web/threadshistory_check.js`가 접힘·펼침·보존·기본값과
+  두 표면의 공유 키를 검증한다.
+
 ## cflow 게이트를 쓰레드로 (claunch-1kd6q)
 
 에이전트가 `thread_ask(gate=...)`로 자기 cflow v2 런의 열린 게이트를 쓰레드에 올린다. 게이트의 설명과

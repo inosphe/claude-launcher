@@ -133,6 +133,7 @@ globalThis.ThreadsPane = (() => {
   }
   const cachedConvo = (tid) => (tid && convoCache.get(tid)) || null;
   const FOLD_KEY = "claunch_threadfold";  // localStorage: the list column is folded away
+  const GATE_FOLD_KEY = "claunch_gatefold"; // localStorage: which gate cards the reader folded
   const SIDE_W_KEY = "claunch_threadsidew"; // localStorage: the list column's width in px
   const SIDE_W_MIN = 140;    // narrower and every title is ellipsis
   const MAIN_W_MIN = 240;    // the conversation keeps at least this much
@@ -1512,6 +1513,73 @@ globalThis.ThreadsPane = (() => {
     }).filter(Boolean).join(",");
   }
 
+  /* ---- folding a gate card (claunch-jljmw) ---- */
+
+  /* A cflow gate the run no longer waits on is settled: the user answered it
+     in the card or in the run panel (`answer.at`), called the question off
+     (`withdrawal`), or the run moved past it (`gate.state` is no longer
+     "open", which the daemon annotates on every read -- claunch-1kd6q). */
+  function gateSettled(gate, answer, withdrawal) {
+    if (answer && answer.at) return true;
+    if (withdrawal) return true;
+    return !!(gate && gate.state && gate.state !== "open");
+  }
+
+  /* Which gate cards the reader folded, by the entry's own name so the two
+     surfaces that draw the same entry (this pane and #/threads) fold it
+     together. Kept per browser: it describes the reader, not the visit. */
+  function gateFoldMap() {
+    try {
+      const doc = JSON.parse(localStorage.getItem(GATE_FOLD_KEY) || "{}");
+      return doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function gateFoldRemember(key, folded) {
+    if (!key) return;
+    try {
+      const doc = gateFoldMap();
+      doc[key] = folded ? "folded" : "open";
+      localStorage.setItem(GATE_FOLD_KEY, JSON.stringify(doc));
+    } catch { /* private mode: the choice holds for this page only */ }
+  }
+
+  /* Folded on arrival when the card is settled and the reader has not said
+     otherwise here before; a card the run still waits on opens whole, so the
+     question and its presses are read without a press first. */
+  function gateFoldedOnArrival(key, settled) {
+    const said = gateFoldMap()[key];
+    if (said === "folded") return true;
+    if (said === "open") return false;
+    return !!settled;
+  }
+
+  /* One card's fold, and the toggle that says what the next press does. The
+     question body folds; the meta line, the chip, the answer receipt and the
+     presses stay up -- a settled card is still the record of what was asked,
+     and a waiting one still answers from its folded state. */
+  function gateFoldSet(row, toggle, folded) {
+    row.classList.toggle("folded", !!folded);
+    toggle.textContent = folded ? "▸ 자세히" : "▾ 접기";
+    toggle.title = folded ? "질문 전문을 펼칩니다" : "질문을 접습니다";
+    toggle.setAttribute("aria-expanded", folded ? "false" : "true");
+  }
+
+  function gateFoldToggle(row, key, settled) {
+    const toggle = node("button", "term-btn th-ask-foldtoggle", "");
+    toggle.type = "button";
+    toggle.addEventListener("click", (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      const next = !row.classList.contains("folded");
+      gateFoldSet(row, toggle, next);
+      gateFoldRemember(key, next);
+    });
+    gateFoldSet(row, toggle, gateFoldedOnArrival(key, settled));
+    return toggle;
+  }
+
   function askBubble(t, m) {
     const data = m.data || {};
     const type = data.type || "text";
@@ -1536,6 +1604,12 @@ globalThis.ThreadsPane = (() => {
                 node("span", "th-msg-at", stamp(m.at)));
     row.append(meta);
     row.append(bodyOf(m.body));
+    /* A gate card folds to its question's first lines (claunch-jljmw): the
+       meta line, the chip, the receipt and the presses stay, so a settled
+       card still says what was asked and answered, and a waiting one still
+       answers. Its name is the entry's own id, which #/threads draws too. */
+    if (gate) meta.append(gateFoldToggle(row, m.id || `${t.id}:${m.seq}`,
+                                         gateSettled(gate, answer, withdrawal)));
     const box = node("div", "th-ask-answer");
     if (answer && answer.at) {
       const receipt = (gate && gate.result) || null;
@@ -2371,5 +2445,6 @@ globalThis.ThreadsPane = (() => {
   }
 
   return {mount, unmount, refresh: () => host && load(), select, focus, compose, composeQuote: composeFrom, excerpt, unseen, speaker, guestTags, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
-          imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY};
+          imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY,
+          GATE_FOLD_KEY, gateSettled, gateFoldedOnArrival, gateFoldSet, gateFoldRemember};
 })();

@@ -687,6 +687,26 @@
         if (gate.scope) chip.title = `cflow2 런 ${gate.scope}`;
         meta.append(chip);
       }
+      // A gate card folds to its question's first lines, as it does in the
+      // session's threads pane (claunch-jljmw): settled cards arrive folded,
+      // a waiting one opens whole, and the reader's own press is kept in the
+      // same localStorage entry the pane writes, so one fold state covers
+      // both surfaces. This page is read-only, so the press is the only
+      // control the card gains here.
+      if (gate && typeof pane().gateFoldedOnArrival === "function") {
+        const foldKey = m.id || `${thread.id}:${m.seq}`;
+        const settled = pane().gateSettled(gate, answer, data.withdrawal || null);
+        const toggle = node("button", "term-btn thh-ask-foldtoggle", "");
+        toggle.type = "button";
+        toggle.addEventListener("click", (ev) => {
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          const next = !msg.classList.contains("folded");
+          pane().gateFoldSet(msg, toggle, next);
+          pane().gateFoldRemember(foldKey, next);
+        });
+        pane().gateFoldSet(msg, toggle, pane().gateFoldedOnArrival(foldKey, settled));
+        meta.append(toggle);
+      }
       // A gate the run no longer waits on says so instead of "답변 대기"
       // (claunch-1kd6q): the daemon annotates state on every read.
       // An ask the user called off (claunch-c6wtt) is settled too: it says
