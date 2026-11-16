@@ -100,3 +100,19 @@ def test_a_read_only_git_that_outstays_its_timeout_is_a_failure_not_a_wait(
     assert "did not finish" in done.stderr
     # And the caller above it turns that into "no branch", not an exception.
     assert worktree_mod.current_branch(tmp_path) == ""
+
+
+def test_the_branch_directory_check_is_a_separate_step(tmp_path, monkeypatch):
+    # claunch-6oxg6 (B): the session list runs ``_branch_dir`` (an isdir) in a
+    # worker and hands the loop ``checked=True``, so the loop does no stat.
+    _clear_cache()
+    assert api_mod._branch_dir(str(tmp_path)) == str(tmp_path)
+    assert api_mod._branch_dir(str(tmp_path / "missing")) == ""
+    assert api_mod._branch_dir("") == ""
+    import os
+    calls = []
+    real = os.path.isdir
+    monkeypatch.setattr(api_mod.os.path, "isdir", lambda p: calls.append(p) or real(p))
+    api_mod._branch_cache[str(tmp_path)] = ("main", time.monotonic())
+    assert api_mod._branch_of(str(tmp_path), checked=True) == "main"
+    assert calls == []

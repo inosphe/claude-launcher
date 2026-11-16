@@ -55,6 +55,43 @@ def gil_state() -> dict:
     }
 
 
+#: The GIL switch interval a daemon with the GIL on runs at (seconds), unless
+#: ``daemon.gil_switch_interval`` says otherwise (0 = keep Python's 0.005).
+#:
+#: Measured for claunch-6oxg6 (C), 3.14.7 GIL build: every call that releases
+#: the GIL (a stat, a sqlite step, a socket read) has to take it back, and with
+#: CPU-bound threads running (screen rendering) that waits up to the switch
+#: interval. 800 isfile+islink calls on the loop thread took 2.0 ms alone,
+#: 2.7 s beside 2 busy threads and 13.5 s beside 8; the loop's 10 ms ticker
+#: woke up to 15.8 s late. The free-threaded build measured 2.0-3.3 ms in the
+#: same runs. With the calls moved off the loop and 8 busy threads, the
+#: ticker's worst lateness was 786 ms at 0.005, 96 ms at 0.001 and 25 ms at
+#: 0.0002; the busy threads' throughput was within the noise at 0.001 and
+#: 25-40 % lower at 0.0002. Hence 0.001.
+GIL_SWITCH_INTERVAL = 0.001
+
+
+def tune_gil(cfg: dict) -> dict:
+    """Shorten the GIL switch interval when this daemon runs with the GIL on.
+
+    A free-threaded build with the GIL off is left alone (the interval does not
+    apply); one an extension turned the GIL back on is tuned like a GIL build.
+    Returns what was applied, for the start-up log line."""
+    state = gil_state()
+    before = sys.getswitchinterval()
+    if not state["gil"]:
+        return {"gil": False, "switchinterval": before, "changed": False}
+    try:
+        wanted = float(cfg.get("gil_switch_interval", GIL_SWITCH_INTERVAL))
+    except (TypeError, ValueError):
+        wanted = GIL_SWITCH_INTERVAL
+    if wanted <= 0:
+        return {"gil": True, "switchinterval": before, "changed": False}
+    sys.setswitchinterval(wanted)
+    return {"gil": True, "switchinterval": sys.getswitchinterval(), "changed": True,
+            "was": before}
+
+
 def interactive_size(configured: int = 0) -> int:
     """Workers for the interactive pool: ``configured``, else cores + 4 up to 32.
 

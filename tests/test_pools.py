@@ -118,3 +118,29 @@ def test_gil_state_names_the_build_and_the_live_gil(monkeypatch, free_threaded, 
     assert state["gil"] is gil_on
     assert state["reenabled"] is reenabled
     assert state["python"].count(".") == 2
+
+
+def test_tune_gil_shortens_the_switch_interval_only_with_the_gil_on(monkeypatch):
+    # claunch-6oxg6 (C): with the GIL on, each GIL-releasing call on the loop
+    # thread waited up to the switch interval to take it back.
+    import sys
+    from claude_launcher import store
+    from claude_launcher.daemon import pools as pools_mod
+
+    original = sys.getswitchinterval()
+    try:
+        monkeypatch.setattr(pools_mod, "gil_state", lambda: {"gil": True})
+        out = pools_mod.tune_gil({})
+        assert out["changed"] and abs(sys.getswitchinterval() - pools_mod.GIL_SWITCH_INTERVAL) < 1e-9
+        sys.setswitchinterval(original)
+        assert not pools_mod.tune_gil({"gil_switch_interval": 0})["changed"]
+        assert sys.getswitchinterval() == original
+        pools_mod.tune_gil({"gil_switch_interval": "x"})
+        assert abs(sys.getswitchinterval() - pools_mod.GIL_SWITCH_INTERVAL) < 1e-9
+        sys.setswitchinterval(original)
+        monkeypatch.setattr(pools_mod, "gil_state", lambda: {"gil": False})
+        assert not pools_mod.tune_gil({"gil_switch_interval": 0.0001})["changed"]
+        assert sys.getswitchinterval() == original
+        assert store.DAEMON_DEFAULTS["gil_switch_interval"] == pools_mod.GIL_SWITCH_INTERVAL
+    finally:
+        sys.setswitchinterval(original)

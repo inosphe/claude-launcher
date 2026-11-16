@@ -978,3 +978,42 @@ def test_settled_gates_pairs_an_opening_with_its_close():
     ]
     found = cflow_watch.settled_gates(events, label=lambda kind, rec: f"{kind}: {rec['node']}")
     assert found == [(3, "choose: n2"), (7, "ask: n4")], found
+
+
+def test_the_run_reads_of_a_tick_run_off_the_event_loop(tmp_path):
+    # claunch-6oxg6 (B): ``_lines`` walks run directories (list_scopes' stat
+    # walk, the checkpoint digest); on the loop thread it waited on the disk.
+    import threading
+
+    scope = _start(tmp_path)
+    board, boss, kid, _ = _board(tmp_path)
+    board.subscribe("boss", "kid")
+    _report(tmp_path, scope)
+    threads = []
+    real = board._lines
+
+    def spy(watcher, rows):
+        threads.append(threading.current_thread())
+        return real(watcher, rows)
+
+    board._lines = spy
+    loop_thread = []
+
+    async def run():
+        loop_thread.append(threading.current_thread())
+        await board.tick()
+
+    asyncio.run(run())
+    assert threads and all(t is not loop_thread[0] for t in threads)
+    assert len(boss.blocks) == 1
+
+
+def test_a_row_settled_while_the_tick_read_keeps_its_newer_cursor(tmp_path):
+    board, boss, kid, _ = _board(tmp_path)
+    board._save("boss", [{"target": "kid", "cursor": "old"}, {"target": "x", "cursor": "a"}])
+    rows = board.subscriptions("boss")
+    # A delivery settled while ``_lines`` was off the loop: the stored cursor moved.
+    board._save("boss", [{"target": "kid", "cursor": "settled"}, {"target": "x", "cursor": "a"}])
+    updated = [dict(rows[0]), {**rows[1], "cursor": "b"}]  # this tick changed only ``x``
+    merged = board._merge_changed("boss", rows, updated)
+    assert [(r["target"], r["cursor"]) for r in merged] == [("kid", "settled"), ("x", "b")]

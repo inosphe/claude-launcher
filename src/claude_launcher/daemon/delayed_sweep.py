@@ -10,7 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from ..delayed_sweep import BATCH_SETTLE, BATCH_SIZE, NOTIFIED, Queue
+from ..delayed_sweep import BATCH_SETTLE, BATCH_SIZE, NOTIFIED, STARVE_LIMIT, Queue
 from .. import config, store, test_window
 from . import instance_manifest, paths, pools, spawn_events
 from .session import delivery_wake
@@ -83,6 +83,34 @@ def runner_argv(python, ident, database, scratch):
             "run-one", "--job", ident, "--scratch", str(scratch)]
 
 
+def _detached():
+    """Popen arguments that keep the runner out of the daemon's lifetime.
+
+    POSIX: its own session, so it leads a process group of its own (``pgid ==
+    pid``) that the sweep's pytest tree inherits -- what ``Queue.claim`` probes
+    to tell a live tree from a dead one. Windows: a new process group."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
+
+
+async def spawn_runner(*argv, stdout, stderr, env):
+    """Start one job's runner as a ``subprocess.Popen``, not an asyncio process.
+
+    An asyncio subprocess transport kills its child when it is closed, and it
+    is closed when the daemon's loop and objects are torn down: a restart sent
+    the runner SIGKILL, the job went to ``retry`` ("runner interrupted") and
+    its pytest tree, orphaned to init, kept running with nobody to record its
+    result -- while the retry started a second copy of the same sweep
+    (claunch-6oxg6 D, reproduced: the runner is gone and the grandchild's
+    parent is the subreaper). A Popen in its own session outlives the daemon;
+    the next daemon sees its pid alive through ``Queue.claim``. Started in a
+    worker: fork/exec of a large process is not free."""
+    return await asyncio.to_thread(
+        subprocess.Popen, list(argv), stdin=subprocess.DEVNULL,
+        stdout=stdout, stderr=stderr, env=env, **_detached())
+
+
 def queue_command(database):
     """The command a watcher session runs to read the queue.
 
@@ -136,6 +164,16 @@ def batch_policy(cfg=None):
     return (size, max(0.0, settle)) if size > 0 else None
 
 
+def starve_limit(cfg=None):
+    """Seconds a background sweep waits for an idle window before it is
+    claimed anyway (``delayed_sweep_starve``; 0 = never). See STARVE_LIMIT."""
+    cfg = store.daemon_config() if cfg is None else cfg
+    try:
+        value = float(cfg.get("delayed_sweep_starve", STARVE_LIMIT))
+    except (TypeError, ValueError):
+        return STARVE_LIMIT
+    return max(0.0, value)
+
 
 #: The routing slot whose setting picks the watcher's profile (claunch-cvife.1):
 #: declared by improv-leader-v2 (``routing_slots.sweep-watch``), set on the
@@ -171,7 +209,8 @@ def watch_route() -> dict:
     return out
 
 class Clock:
-    def __init__(self, manager, queue=None, poll=15, window=None, batch=False, spawn=None, policy=None):
+    def __init__(self, manager, queue=None, poll=15, window=None, batch=False, spawn=None, policy=None,
+                 starve=None):
         self.manager = manager
         self.queue = queue
         self.poll = poll
@@ -183,6 +222,9 @@ class Clock:
         self.spawn = spawn
         #: (size, settle) fixed by the caller; None reads the daemon settings each tick.
         self.policy = policy
+        #: Seconds before a background job is claimed on a busy window; None
+        #: reads ``delayed_sweep_starve`` each tick (claunch-6oxg6).
+        self.starve = starve
         self.spawn_tried = {}
         #: ``(job id, generation)`` pairs that already got a watcher. The
         #: watcher is one-shot (it ends at its wait cap, see
@@ -218,12 +260,33 @@ class Clock:
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.task
-        # An in-flight test keeps its pid-bound grant across daemon restarts.
-        # The next clock observes the persisted runner pid instead of rerunning it.
+        # An in-flight test keeps its pid-bound grant across daemon restarts:
+        # the runner is a detached Popen (``spawn_runner``), so nothing here
+        # stops it. The next clock observes the persisted runner pid (and its
+        # process group) instead of rerunning it.
+
+    def _reap(self):
+        """Collect an exited runner of this daemon.
+
+        An unreaped runner is a zombie, and ``kill(pid, 0)`` answers for a
+        zombie: ``Queue.claim`` would keep a crashed runner's job ``running``
+        until the daemon exited."""
+        poll = getattr(self.runner, "poll", None)
+        if callable(poll) and poll() is not None:
+            self.runner = None
 
     async def tick(self):
-        queue = self.queue or Queue()
-        for job in queue.status()["jobs"]:
+        # Everything below that touches the queue file, the config file or the
+        # scratch directory runs on the background pool. On the loop thread a
+        # sqlite read or a stat waits as long as the disk does: with two pytest
+        # runs saturating it, ``queue.status()`` here was the most sampled frame
+        # of 33 loop stalls (291.7 s, longest 45.9 s) while HTTP went
+        # unanswered (claunch-6oxg6).
+        self._reap()
+        queue = self.queue or await pools.background(Queue)
+        needs_cfg = (self.batch and self.policy is None) or self.starve is None
+        cfg = await pools.background(store.daemon_config) if needs_cfg else {}
+        for job in (await pools.background(queue.status))["jobs"]:
             if job["status"] not in NOTIFIED or job["notified"]:
                 continue
             origin = json.loads(job["origin"])
@@ -259,25 +322,27 @@ class Clock:
                 with delivery_wake("notice"):
                     delivered = await session.deliver(notice)
                 if delivered:
-                    queue.notified(job["id"])
+                    await pools.background(queue.notified, job["id"])
             except KeyError:
                 pass
-        policy = (self.policy or batch_policy()) if self.batch else None
+        policy = (self.policy or batch_policy(cfg)) if self.batch else None
         if policy:
             await self.attend(queue, policy)
         # Queue.claim persists runner leases and permits one repair to wait
         # ahead of the background runner. Resource exclusivity belongs to Window.
         window = self.window.status() if self.window is not None else {}
         idle = not window.get("holders") and not window.get("queue")
-        job = queue.claim(background=idle, batch=policy)
+        starve = self.starve if self.starve is not None else starve_limit(cfg)
+        job = await pools.background(queue.claim, background=idle, batch=policy, starve=starve)
         if not job:
             return
         origin = json.loads(job["origin"])
         if not {"instance", "home", "base", "scratch"} <= origin.keys():
-            queue.finish(job["id"], "retry", detail="job has no recorded originating instance")
+            await pools.background(queue.finish, job["id"], "retry",
+                                   detail="job has no recorded originating instance")
             return
         scratch = Path(origin["scratch"])
-        scratch.mkdir(parents=True, exist_ok=True)
+        await pools.background(scratch.mkdir, parents=True, exist_ok=True)
         logfile = scratch / ("delayed-sweep-" + job["id"] + ".log")
         env = dict(os.environ)
         # The runner is the job's venv python, not the daemon's interpreter: a GIL
@@ -323,16 +388,18 @@ class Clock:
         await asyncio.to_thread(_ensure_git_identity, env)
         try:
             with logfile.open("ab") as output:
-                self.runner = await asyncio.create_subprocess_exec(
+                self.runner = await spawn_runner(
                     *runner_argv(job["python"], job["id"], queue.database, scratch),
                     stdout=output, stderr=output, env=env)
-            queue.spawned(job["id"], self.runner.pid)
+            await pools.background(queue.spawned, job["id"], self.runner.pid)
         except Exception as exc:
-            queue.finish(job["id"], "retry", detail=str(exc))
+            await pools.background(queue.finish, job["id"], "retry", detail=str(exc))
 
-    def watch_body(self, job):
-        """Spawn request for the session that watches a batch tip."""
-        queue = self.queue or Queue()
+    def watch_body(self, job, queue=None):
+        """Spawn request for the session that watches a batch tip.
+
+        Reads the queue file: called off the event loop."""
+        queue = queue or self.queue or Queue()
         members = len(queue.members(job["id"]))
         task = (f"스윕 작업 {job['id']}({job['sha'][:12]}, 머지 {1 + members}건)를 지켜보는 일회성 세션이다.\n"
                 "스윕은 데몬이 테스트 창에서 단위 테스트보다 낮은 우선순위로 돌린다. 직접 테스트를 "
@@ -365,7 +432,7 @@ class Clock:
         (claunch-k3acp). Anything else — no answer, a timeout, a 5xx — keeps
         its retry."""
         await pools.background(queue.dispatch, *policy)
-        jobs = queue.status()["jobs"]
+        jobs = (await pools.background(queue.status))["jobs"]
         live = 0
         for job in jobs:
             if not job["child"] or job["covered_by"] or job["status"] in ("passed", "failed", "stuck", "cancelled"):
@@ -377,13 +444,13 @@ class Clock:
             except AttributeError:
                 gone = False
             if gone:
-                queue.attach_child(job["id"], "")
+                await pools.background(queue.attach_child, job["id"], "")
             else:
                 live += 1
         spawn = self.spawn
         if spawn is None:
             from .cflow2_exec import default_spawn as spawn
-        for job in queue.unattended():
+        for job in await pools.background(queue.unattended):
             if live >= CHILDREN_MAX:
                 break
             # A job still waiting for the window needs no session: the owner is
@@ -409,7 +476,8 @@ class Clock:
                 continue
             self.spawn_tried[(job["id"], job["generation"])] = time.monotonic()
             try:
-                name = await asyncio.to_thread(spawn, job["owner"], self.watch_body(job))
+                body = await pools.background(self.watch_body, job, queue)
+                name = await asyncio.to_thread(spawn, job["owner"], body)
             except Exception as exc:  # noqa: BLE001 - refused or unreachable alike
                 await self._spawn_failed(job, exc)
                 # ``_spawn_failed`` owns everything this failure decides --
@@ -421,7 +489,7 @@ class Clock:
                 # this call site would drift from that one the first time a
                 # person bumps the generation with ``retry-watcher``.
                 continue
-            queue.attach_child(job["id"], name)
+            await pools.background(queue.attach_child, job["id"], name)
             self.watched.add((job["id"], job["generation"]))
             live += 1
 

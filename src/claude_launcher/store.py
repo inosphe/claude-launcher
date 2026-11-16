@@ -774,6 +774,9 @@ DAEMON_DEFAULTS = {
     # Read once at daemon start.
     "thread_pool_interactive": 0,
     "thread_pool_background": 0,
+    # GIL switch interval (s) of a daemon that runs with the GIL on; 0 keeps
+    # Python's 0.005 (daemon/pools.py GIL_SWITCH_INTERVAL, claunch-6oxg6).
+    "gil_switch_interval": 0.001,
     # (delegate_profile / delegate_model lived here until claunch-cvife.1:
     # the delegated child's profile is now the improv-worker-v2/delegate
     # routing slot, top-level routing_slots: -- daemon/routing_slots.py moves
@@ -784,6 +787,9 @@ DAEMON_DEFAULTS = {
     # One child session per batch tip watches it and is nudged on a timer.
     "delayed_sweep_batch_size": 5,
     "delayed_sweep_batch_settle": 300.0,
+    # Seconds a background sweep waits for an idle test window before it is
+    # claimed anyway and asks the window at priority 0 (0 = wait for idle).
+    "delayed_sweep_starve": 1800.0,
     # World-model simulations (sim/store.py, claunch-efnbt): the pi profiles
     # a new simulation's interpreter (B) and judge (C) run on, and the model
     # of each (one its profile offers; the judge's belongs to the

@@ -674,7 +674,7 @@ def test_another_instance_runs_with_the_recorded_origin_without_duplication(repo
     async def launch(*args, **kwargs):
         seen.append((args, kwargs))
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     second = mod.Queue()
     asyncio.run(Clock(SimpleNamespace(), second).tick())
     args, kwargs = seen[0]
@@ -705,7 +705,7 @@ def test_runner_env_drops_the_daemons_manifest_bookkeeping(repo, tmp_path, monke
     async def launch(*args, **kwargs):
         seen.append(kwargs)
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     asyncio.run(Clock(SimpleNamespace(), q).tick())
     env = seen[0]["env"]
     assert env[paths.INSTANCE_ENV] == "review-a"
@@ -727,7 +727,7 @@ def test_runner_env_drops_the_daemons_interpreter_settings(repo, tmp_path, monke
     async def launch(*args, **kwargs):
         seen.append(kwargs)
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     asyncio.run(Clock(SimpleNamespace(), q).tick())
     assert im.INTERPRETER_ONLY_ENV and seen
     for name in im.INTERPRETER_ONLY_ENV:
@@ -789,7 +789,7 @@ def test_a_repair_can_join_the_window_while_a_background_runner_is_alive(repo, t
     async def launch(*args, **kwargs):
         launched.append(args)
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     manager = SimpleNamespace(get=lambda owner: SimpleNamespace(exited=True))
     window = SimpleNamespace(status=lambda: {"holders": [{"cls": "targeted"}], "queue": []})
     clock = Clock(manager, q, window=window)
@@ -927,7 +927,7 @@ def test_clock_uses_a_daemon_owned_process_and_persists_its_pid(repo, tmp_path, 
     async def launch(*args, **kwargs):
         seen.append((args, kwargs))
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     monkeypatch.setenv("CLAUNCH_SESSION", "leader")
     monkeypatch.setenv(test_window.WINDOW_GRANT_ENV, "parent-grant")
     asyncio.run(Clock(SimpleNamespace(), q).tick())
@@ -952,7 +952,7 @@ def test_runner_env_has_no_empty_instance_and_always_a_git_identity(repo, tmp_pa
     async def launch(*args, **kwargs):
         seen.append(kwargs["env"])
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     asyncio.run(Clock(SimpleNamespace(), q).tick())
     env = seen[0]
     assert paths.INSTANCE_ENV not in env
@@ -970,7 +970,7 @@ def test_git_identity_lookup_runs_off_the_event_loop(repo, tmp_path, monkeypatch
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
     monkeypatch.setattr(daemon_sweep, "_ensure_git_identity", ensure)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     async def tick():
         threads["loop"] = threading.get_ident()
         await Clock(SimpleNamespace(), q).tick()
@@ -986,7 +986,7 @@ def test_runner_path_starts_with_the_interpreters_directory(repo, tmp_path, monk
     async def launch(*args, **kwargs):
         seen.append(kwargs["env"])
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     asyncio.run(Clock(SimpleNamespace(), q).tick())
     first, rest = seen[0]["PATH"].split(os.pathsep, 1)
     assert first == str(Path(job["python"]).parent)
@@ -1009,7 +1009,7 @@ def test_runner_gets_the_origins_home_and_no_config_file_of_its_own(repo, tmp_pa
     async def launch(*args, **kwargs):
         seen.append(kwargs)
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     asyncio.run(Clock(SimpleNamespace(), q).tick())
     env = seen[0]["env"]
     assert env["CLAUDE_LAUNCHER_HOME"] == str(home.resolve())
@@ -1157,6 +1157,141 @@ def test_a_repair_is_never_batched(repo, tmp_path):
     assert q.get(fix["id"])["status"] == "running" and q.get(fix["id"])["covered_by"] is None
 
 
+def test_a_repair_enqueued_before_its_assignment_runs_once_assigned(repo, tmp_path):
+    # claunch-6oxg6 (r831): the repair merge was enqueued before the leader
+    # registered its issue, so it kept priority -1, a batch tip covered it, and
+    # under the pause only that tip -- which the pause refuses -- could run.
+    q = queue(tmp_path)
+    bad = paused_on(q, repo)
+    fix, _ = enqueue(q, repo, "fix", issue="fix")
+    later, _ = enqueue(q, repo, "later")
+    tip = q.claim(batch=(2, 0), background=True)
+    assert tip is None  # the tip ``later`` is refused by the pause
+    assert q.get(fix["id"])["status"] == "covered"
+    assert q.get(fix["id"])["covered_by"] == later["id"]
+    assert q.get(fix["id"])["priority"] == -1
+    q.repair(repo, bad["id"], "fix")
+    row = q.get(fix["id"])
+    assert (row["status"], row["priority"], row["covered_by"]) == ("queued", 0, None)
+    assert q.get(later["id"])["status"] == "queued"  # the tip itself is untouched
+    # Busy window (background=False): a repair still starts.
+    claimed = q.claim(batch=(2, 0), background=False)
+    assert claimed["id"] == fix["id"] and claimed["promoted"] == 0
+    q.finish(fix["id"], "passed", "green")
+    assert not q.status(repo)["pauses"][0]["job"]
+    # The covering tip keeps no claim on the released repair.
+    assert q.members(later["id"]) == []
+
+
+def test_a_repair_assignment_promotes_only_that_issues_waiting_jobs(repo, tmp_path):
+    q = queue(tmp_path)
+    bad = paused_on(q, repo)
+    fix, _ = enqueue(q, repo, "fix", issue="fix")
+    other, _ = enqueue(q, repo, "other")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET status='retry',available=0 WHERE id=?", (fix["id"],))
+    q.repair(repo, bad["id"], "fix")
+    assert q.get(fix["id"])["priority"] == 0 and q.get(fix["id"])["status"] == "retry"
+    assert q.get(other["id"])["priority"] == -1
+    assert q.get(bad["id"])["priority"] == -1
+
+
+def test_re_enqueueing_a_covered_repair_merge_releases_it(repo, tmp_path):
+    q = queue(tmp_path)
+    bad = paused_on(q, repo)
+    sha, _ = merge(repo, "fix")
+    fix = q.enqueue(repo, sha, "fix", "leader", TOOL)
+    enqueue(q, repo, "later")
+    q.dispatch(2, 0)
+    assert q.get(fix["id"])["status"] == "covered"
+    with q.connect() as db:  # the assignment went in without _promote_repair (older code)
+        db.execute("UPDATE pauses SET repair_issue='fix'")
+    again = q.enqueue(repo, sha, "fix", "leader", TOOL)
+    assert (again["status"], again["priority"], again["covered_by"]) == ("queued", 0, None)
+
+
+def test_a_background_job_waiting_past_the_starve_limit_is_claimed_on_a_busy_window(repo, tmp_path):
+    # claunch-6oxg6 (3): a background job started only on an idle window, and
+    # back-to-back targeted runs never left it idle.
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    assert q.claim(background=False, starve=1800) is None
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET created=created-1801 WHERE id=?", (job["id"],))
+    assert q.claim(background=False, starve=0) is None  # 0 turns it off
+    claimed = q.claim(background=False, starve=1800)
+    assert claimed["id"] == job["id"] and claimed["promoted"] == 1
+    assert q.get(job["id"])["promoted"] == 1
+
+
+def test_a_retry_backoff_does_not_count_toward_the_starve_limit(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET status='retry',created=created-7200,available=? WHERE id=?",
+                   (time.time() - 60, job["id"]))
+    assert q.claim(background=False, starve=1800) is None
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET available=? WHERE id=?", (time.time() - 1801, job["id"]))
+    assert q.claim(background=False, starve=1800)["id"] == job["id"]
+
+
+def test_a_starved_job_does_not_start_beside_a_live_background_runner(repo, tmp_path):
+    q = queue(tmp_path)
+    first, _ = enqueue(q, repo, "a")
+    assert q.claim()["id"] == first["id"]
+    q.spawned(first["id"], os.getpid())
+    second, _ = enqueue(q, repo, "b")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET created=created-3600 WHERE id=?", (second["id"],))
+    assert q.claim(background=False, starve=1800) is None
+
+
+def test_a_starved_tip_still_honours_the_pause_and_the_batch(repo, tmp_path):
+    q = queue(tmp_path)
+    paused_on(q, repo)
+    job, _ = enqueue(q, repo, "a")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET created=created-3600 WHERE id=?", (job["id"],))
+    assert q.claim(background=False, starve=1800) is None  # paused
+    with q.connect() as db:
+        db.execute("DELETE FROM pauses")
+    assert q.claim(background=False, starve=1800, batch=(5, 1e9)) is None  # not formed yet
+    assert q.claim(background=False, starve=1800, batch=(5, 0))["id"] == job["id"]
+
+
+def test_a_promoted_job_asks_the_window_at_priority_zero(repo, tmp_path, monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    command = subprocess.list2cmdline([sys.executable, "-c", "print('3 passed in 0.1s')"])
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET command=?,created=created-3600 WHERE id=?", (command, job["id"]))
+    q.claim(background=False, starve=1800)
+    seen = []
+    tool = tmp_path / "fake_sweep.py"
+    tool.write_text(FAKE_SWEEP_PRIORITY.format(out=str(tmp_path / "priority.txt")))
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET tool=? WHERE id=?", (str(tool), job["id"]))
+    mod.run_one(q, job["id"], tmp_path / "scratch")
+    seen.append((tmp_path / "priority.txt").read_text())
+    assert seen == ["0"]
+
+
+FAKE_SWEEP_PRIORITY = """
+import json
+from pathlib import Path
+def default_command(owner):
+    return "uv run --no-sync pytest"
+def receipt_path(repo, sha):
+    return Path(repo) / "receipt.json"
+def cmd_run(args):
+    Path({out!r}).write_text(str(args.priority))
+    return 2
+def is_green(data):
+    return False
+"""
+
+
 def test_without_a_batch_policy_every_merge_is_claimed_alone(repo, tmp_path):
     q = queue(tmp_path)
     jobs = merges(q, repo, ["a", "b"])
@@ -1253,7 +1388,7 @@ def test_the_clock_gives_each_batch_tip_one_watching_child_and_still_sweeps(repo
     calls, spawn = spawner(["w1", "w2"])
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(live_manager(), q, batch=True, spawn=spawn, policy=(5, 3600))
     asyncio.run(clock.tick())
     asyncio.run(clock.tick())
@@ -1304,7 +1439,7 @@ def test_a_permanent_refusal_is_reported_once_and_never_retried(repo, tmp_path, 
     delivered = []
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(reporting_manager(delivered), q, batch=True, spawn=spawn, policy=(5, 3600))
     for _ in range(3):
         asyncio.run(clock.tick())
@@ -1342,7 +1477,7 @@ def test_a_requeued_job_gets_a_watcher_without_a_daemon_restart(repo, tmp_path, 
     delivered = []
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(reporting_manager(delivered), q, batch=True, spawn=spawn, policy=(5, 3600))
     asyncio.run(clock.tick())  # claims the tip; its watcher starts once it runs (claunch-1rsgm)
     asyncio.run(clock.tick())
@@ -1398,7 +1533,7 @@ def test_the_requeue_then_retry_watcher_route_the_refusal_names_works(repo, tmp_
 
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(SimpleNamespace(get=manager), q, batch=True, spawn=spawn, policy=(5, 3600))
 
     # A final refusal is recorded while the tip is still watchable.
@@ -1553,7 +1688,7 @@ def test_a_transient_refusal_is_still_retried_and_not_reported(repo, tmp_path, m
     delivered = []
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(reporting_manager(delivered), q, batch=True, spawn=spawn, policy=(5, 3600))
     asyncio.run(clock.tick())  # claims the tip; its watcher starts once it runs (claunch-1rsgm)
     asyncio.run(clock.tick())
@@ -1573,7 +1708,7 @@ def test_a_failed_spawn_is_retried_later_and_does_not_stop_the_sweep(repo, tmp_p
     calls, spawn = spawner([], fail=True)
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(live_manager(), q, batch=True, spawn=spawn, policy=(5, 3600))
     asyncio.run(clock.tick())
     asyncio.run(clock.tick())
@@ -1590,7 +1725,7 @@ def test_an_exited_watcher_is_replaced(repo, tmp_path, monkeypatch):
     calls, spawn = spawner(["w2"])
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     manager = SimpleNamespace(get=lambda name: SimpleNamespace(exited=(name == "gone")))
     asyncio.run(Clock(manager, q, batch=True, spawn=spawn, policy=(5, 3600)).tick())
     assert q.get(jobs[-1]["id"])["child"] == "w2"
@@ -1644,7 +1779,7 @@ def test_the_result_notice_of_a_failed_tip_names_unbatch(repo, tmp_path, monkeyp
     delivered = []
     async def launch(*args, **kwargs):
         return SimpleNamespace(pid=os.getpid(), returncode=None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
     clock = Clock(reporting_manager(delivered), q, batch=True, spawn=spawner([])[1], policy=(5, 3600))
     asyncio.run(clock.tick())
     assert any(f"unbatch --job {tip}" in text and "delayed-sweep: result" in text for text in delivered)
@@ -1741,3 +1876,206 @@ def test_the_watcher_body_names_the_packaged_command(repo, tmp_path):
     assert "claunch delayed-sweep" in body["task"]
     assert "tools/delayed_sweep.py" not in body["task"]
     assert body["cflow_inputs"] == {"job": tip["id"], "database": str(q.database)}
+
+
+# -- claunch-6oxg6 (D): a daemon restart must not end the runner ------------
+
+GRANDCHILD = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', "
+              "'import time; time.sleep(60)']); open(sys.argv[1], 'w').write(str(p.pid)); "
+              "sys.exit(0) if sys.argv[2] == 'leave' else p.wait()")
+
+DAEMON_EXIT = """
+import asyncio, sys
+sys.path.insert(0, {src!r})
+from claude_launcher.daemon import delayed_sweep
+held = {{}}
+async def main():
+    argv = [sys.executable, "-c", {code!r}, {out!r}, "wait"]
+    if {mode!r} == "asyncio":
+        held["runner"] = await asyncio.create_subprocess_exec(*argv)
+    else:
+        held["runner"] = await delayed_sweep.spawn_runner(*argv, stdout=None, stderr=None, env=None)
+    for _ in range(100):
+        await asyncio.sleep(0.05)
+        try:
+            open({out!r}).read().strip() and None
+            break
+        except OSError:
+            pass
+    open({out!r} + ".runner", "w").write(str(held["runner"].pid))
+asyncio.run(main())
+"""
+
+
+def _alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().split()[2] != "Z"
+    except OSError:
+        return False
+
+
+def _wait_for(path, timeout=10.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            text = Path(path).read_text().strip()
+            if text:
+                return int(text)
+        except OSError:
+            pass
+        time.sleep(0.05)
+    raise AssertionError(f"{path} was never written")
+
+
+def _daemon_exits_holding_a_runner(tmp_path, mode):
+    out = tmp_path / f"grandchild-{mode}"
+    script = DAEMON_EXIT.format(src=str(Path(daemon_sweep.__file__).resolve().parents[2]),
+                                code=GRANDCHILD, out=str(out), mode=mode)
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
+    grandchild = _wait_for(out)
+    runner = _wait_for(str(out) + ".runner")
+    time.sleep(0.3)
+    return runner, grandchild
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc"), reason="reads /proc")
+def test_an_asyncio_runner_is_killed_when_the_daemon_exits(tmp_path):
+    # The reproduction: the daemon held its runner as an asyncio process, and the
+    # transport's close at interpreter exit sends it SIGKILL; its pytest tree is
+    # orphaned and keeps running with nobody to record the result.
+    runner, grandchild = _daemon_exits_holding_a_runner(tmp_path, "asyncio")
+    try:
+        assert not _alive(runner)
+        assert _alive(grandchild)
+    finally:
+        for pid in (runner, grandchild):
+            with __import__("contextlib").suppress(OSError):
+                os.kill(pid, 9)
+
+
+@pytest.mark.skipif(os.name == "nt" or not os.path.isdir("/proc"), reason="POSIX sessions, /proc")
+def test_the_daemons_runner_outlives_the_daemon_in_a_group_of_its_own(tmp_path):
+    runner, grandchild = _daemon_exits_holding_a_runner(tmp_path, "popen")
+    try:
+        assert _alive(runner) and _alive(grandchild)
+        assert os.getpgid(runner) == runner
+        assert os.getpgid(grandchild) == runner  # the sweep's tree is in the runner's group
+    finally:
+        with __import__("contextlib").suppress(OSError):
+            os.killpg(runner, 9)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+def test_a_dead_runner_whose_sweep_still_runs_is_not_retried(repo, tmp_path):
+    # The runner died (SIGKILL) but the pytest tree it started is alive in its
+    # group: a retry now would run the same sweep twice.
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    assert q.claim()["id"] == job["id"]
+    out = tmp_path / "grandchild"
+    leader = subprocess.Popen([sys.executable, "-c", GRANDCHILD, str(out), "leave"],
+                              start_new_session=True)
+    leader.wait(timeout=30)
+    grandchild = _wait_for(out)
+    try:
+        q.spawned(job["id"], leader.pid)
+        from claude_launcher.daemon.window import pid_alive
+        assert not pid_alive(leader.pid)
+        assert mod.group_alive(leader.pid)
+        assert q.claim() is None
+        assert q.get(job["id"])["status"] == "running"
+    finally:
+        os.killpg(leader.pid, 9)
+    deadline = time.time() + 10
+    while mod.group_alive(leader.pid) and time.time() < deadline:
+        time.sleep(0.05)
+    assert not _alive(grandchild)
+    assert q.claim() is None
+    row = q.get(job["id"])
+    assert (row["status"], row["detail"]) == ("retry", "runner interrupted")
+
+
+def test_the_clock_reaps_its_exited_runner(repo, tmp_path):
+    q = queue(tmp_path)
+    clock = Clock(SimpleNamespace(), q, window=SimpleNamespace(
+        status=lambda: {"holders": [{"cls": "targeted"}], "queue": []}), starve=0)
+    clock.runner = subprocess.Popen([sys.executable, "-c", "pass"])
+    clock.runner.wait()
+    asyncio.run(clock.tick())
+    assert clock.runner is None
+
+
+def test_spawn_runner_detaches_and_closes_stdin(monkeypatch):
+    seen = {}
+
+    def popen(argv, **kwargs):
+        seen.update(kwargs, argv=argv)
+        return SimpleNamespace(pid=1)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    asyncio.run(daemon_sweep.spawn_runner("py", "-c", "x", stdout=None, stderr=None, env={}))
+    assert seen["argv"] == ["py", "-c", "x"]
+    assert seen["stdin"] is subprocess.DEVNULL
+    if os.name == "nt":
+        assert seen["creationflags"]
+    else:
+        assert seen["start_new_session"] is True
+
+
+def test_the_clock_reads_and_claims_the_queue_off_the_event_loop(repo, tmp_path):
+    # claunch-6oxg6 (B): ``queue.status()`` in ``tick`` was the most sampled
+    # frame of 33 loop stalls while the disk was saturated.
+    q = queue(tmp_path)
+    enqueue(q, repo, "a")
+    seen = {}
+    for name in ("status", "claim", "dispatch", "unattended"):
+        real = getattr(q, name)
+
+        def spy(*a, _real=real, _name=name, **k):
+            seen.setdefault(_name, []).append(threading.current_thread())
+            return _real(*a, **k)
+
+        setattr(q, name, spy)
+    loop = []
+
+    async def run():
+        loop.append(threading.current_thread())
+        window = SimpleNamespace(status=lambda: {"holders": [{"cls": "targeted"}], "queue": []})
+        await Clock(SimpleNamespace(get=lambda o: SimpleNamespace(exited=True)), q, window=window,
+                    batch=True, policy=(5, 3600), starve=0).tick()
+
+    asyncio.run(run())
+    assert set(seen) == {"status", "claim", "dispatch", "unattended"}
+    assert all(t is not loop[0] for ts in seen.values() for t in ts)
+
+
+def test_the_starve_setting_reaches_the_claim(repo, tmp_path, monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET created=created-100 WHERE id=?", (job["id"],))
+    launched = []
+
+    async def launch(*args, **kwargs):
+        launched.append(args)
+        return SimpleNamespace(pid=os.getpid(), returncode=None)
+
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
+    window = SimpleNamespace(status=lambda: {"holders": [{"cls": "targeted"}], "queue": []})
+    monkeypatch.setattr(daemon_sweep.store, "daemon_config", lambda: {"delayed_sweep_starve": 0})
+    asyncio.run(Clock(SimpleNamespace(), q, window=window).tick())
+    assert q.get(job["id"])["status"] == "queued"
+    monkeypatch.setattr(daemon_sweep.store, "daemon_config", lambda: {"delayed_sweep_starve": 60})
+    asyncio.run(Clock(SimpleNamespace(), q, window=window).tick())
+    assert q.get(job["id"])["status"] == "running" and q.get(job["id"])["promoted"] == 1
+    assert launched
+
+
+def test_starve_limit_reads_the_setting():
+    assert daemon_sweep.starve_limit({}) == mod.STARVE_LIMIT
+    assert daemon_sweep.starve_limit({"delayed_sweep_starve": 0}) == 0
+    assert daemon_sweep.starve_limit({"delayed_sweep_starve": -5}) == 0
+    assert daemon_sweep.starve_limit({"delayed_sweep_starve": "x"}) == mod.STARVE_LIMIT
+    from claude_launcher import store
+    assert store.DAEMON_DEFAULTS["delayed_sweep_starve"] == mod.STARVE_LIMIT
