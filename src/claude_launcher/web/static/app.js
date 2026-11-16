@@ -47513,6 +47513,7 @@ function routingSlotModelChoices(profile, harness) {
 function routingSlotDefaultLabel(row) {
   const d = row.default;
   if (!d || d === "session") return "default (the spawning session's profile)";
+  if (!d.profile && d.model) return `default (the spawning session's profile @${d.model})`;
   const parts = [d.profile, d.harness ? `:${d.harness}` : "", d.model ? `@${d.model}` : ""];
   return `default (${parts.join("")})`;
 }
@@ -47569,7 +47570,12 @@ function routingSlotPreviewLine(row) {
   if (!p) return row.undeclared ? "no installed workflow declares this slot" : "";
   const skipped = (p.skipped || []).map((s) => `entry ${s.index + 1} ${s.selector}: ${s.reason}`);
   if (!p.ok) return `now: no route -- ${p.error}`;
-  const what = p.selector ? `${p.selector}${p.model ? " @" + p.model : ""}` : "the spawning session's own profile";
+  /* No selector but a model (a `{model}` default, claunch-diyqv): the model
+     is the whole answer, so hiding it would leave the card unable to say what
+     the slot resolves to. */
+  const what = p.selector ? `${p.selector}${p.model ? " @" + p.model : ""}`
+    : p.model ? `the spawning session's own profile @${p.model}`
+    : "the spawning session's own profile";
   let line = `now: ${what} (${p.source}${p.strategy ? ", " + p.strategy : ""}` +
     `${p.strategy === "random" ? " -- one of the usable entries" : ""})`;
   if (skipped.length) line += ` · skipped ${skipped.join("; ")}`;

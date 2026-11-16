@@ -4465,7 +4465,7 @@ profile을 설정 페이지에서 정하고 런 시작 입력으로 덮을 수 �
 | slot | 사용처 | 시작 입력 | 내장 기본값 |
 |---|---|---|---|
 | `improv-worker-v2/delegate` | `route-delegate` → `delegate-work` 위임 fork | `delegate_route` | `ds4@small` |
-| `improv-worker-v2/reviewer` | `reviewer-ensure`의 자식 리뷰어 | `reviewer_route` | 워커의 profile |
+| `improv-worker-v2/reviewer` | `reviewer-ensure`의 자식 리뷰어 | `reviewer_route` | 워커의 profile `@large` |
 | `improv-leader-v2/sweep-watch` | 지연 스윕의 작업 감시 세션(`daemon/delayed_sweep.watch_route`) | 없음 | 리더의 profile |
 
 선언(`cflow2/frontend._routing_slots`):
@@ -4477,11 +4477,18 @@ routing_slots:
     help: ...                   # 선택
     input: delegate_route       # 선택. 선언된 string 입력이어야 한다
     model: true                 # 선택(기본 true). false면 카드의 profile 모드에 모델 칸이 없다
-    default: {profile: ds4, model: small}   # 'session'(기본) 또는 {profile, model?, harness?}
+    default: {profile: ds4, model: small}   # 'session'(기본) 또는 {profile?, model?, harness?}
 ```
 
 - 순서: 런 시작 입력 → 설정 페이지 slot 설정 → 선언의 `default`. `default: session`은
   profile을 넘기지 않는다(세우는 세션의 profile).
+- `default` 매핑에서 `profile`은 생략할 수 있다(claunch-diyqv). 그러면 세우는 세션의
+  profile을 그대로 쓰고 적힌 `model` 등급만 얹는다 — improv-worker-v2의 reviewer가
+  `{model: large}`로 그 형태를 쓴다. `resolve`는 그 형태를 `mode: session`,
+  `profile: ""`, `model: <등급>`으로 답하므로, 소비자는 `selector`가 비어도 `model`을
+  스폰에 실어야 한다. `profile`도 `model`도 없는 매핑(`{}`)과 `profile` 없이
+  `harness`만 적은 매핑은 거절한다 — 전자는 아무것도 말하지 않고 후자는 profile의
+  성질을 profile 없이 지정한다.
 - 설정(최상위 `routing_slots:` 블록, `{version, slots, cursors}`)의 모드:
   - `profile`: 엔트리 하나(`{profile, model?, harness?}`).
   - `tier`(수동 티어): slot이 자기 엔트리 목록과 `active`, 전략을 갖는다.

@@ -146,6 +146,33 @@ const clone = (x) => JSON.parse(JSON.stringify(x));
   }
 
   {
+    // A `{model}` default with no profile (claunch-diyqv): the slot keeps the
+    // spawning session's profile and fixes the tier, so `selector` is empty
+    // while `model` is not. Both the mode select's default option and the
+    // preview line have to show the tier -- an empty selector alone must not
+    // hide the answer, or the card cannot say what the slot resolves to.
+    const TIERED = {
+      id: "improv-worker-v2/reviewer", workflow: "improv-worker-v2", slot: "reviewer",
+      label: "자식 리뷰어", help: "", input: "reviewer_route", model: true,
+      default: { model: "large" }, setting: null,
+      preview: { ok: true, source: "default", mode: "session", strategy: "", selector: "",
+                 model: "large", skipped: [], error: "" },
+    };
+    const { w } = build([{ status: 200, body: state([TIERED]) }]);
+    await w.refreshRoutingSlots();
+    const row = byClass(w.routingSlotsCard(), "routing-slot")[0];
+    const modeSel = byClass(row, "routing-slot-mode")[0];
+    check("a model-only default names the tier in the mode select",
+          modeSel && modeSel.children[0].textContent ===
+            "default (the spawning session's profile @large)",
+          modeSel && modeSel.children[0].textContent);
+    const preview = byClass(row, "routing-slot-preview")[0];
+    check("a model-only preview keeps the tier visible",
+          preview && /now: the spawning session's own profile @large \(default\)/.test(preview.text),
+          preview && preview.text);
+  }
+
+  {
     // Inherit: the PUT carries every row; the changed one gets the first tier.
     const after = clone(DELEGATE);
     after.setting = { mode: "inherit", tier: "economy", strategy: "manual" };

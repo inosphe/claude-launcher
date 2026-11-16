@@ -282,7 +282,9 @@ def test_worker_v2_routes_its_reviewer_through_the_reviewer_slot():
     assert sch["reviewer_route"]["type"] == "string" and sch["reviewer_route"]["default"] == ""
     assert sch["reviewer_route"]["set_by"] == ["user"]  # claunch-gqgcz.1
     assert chart.meta["routing_slots"]["reviewer"]["input"] == "reviewer_route"
-    assert chart.meta["routing_slots"]["reviewer"]["default"] == "session"
+    # claunch-diyqv: the empty input now falls to `{model: large}` -- the
+    # worker's own profile with the large tier, not a bare "session".
+    assert chart.meta["routing_slots"]["reviewer"]["default"] == {"model": "large"}
     [prompt] = [n.get("prompt") for nid, n in chart.nodes.items()
                 if nid.rsplit("/", 1)[-1] == "reviewer-ensure"]
     assert ('claunch route-slot resolve improv-worker-v2/reviewer '
