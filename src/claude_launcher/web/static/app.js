@@ -20364,6 +20364,44 @@ async function confirmStartWithoutSkipPermissions(f, parent) {
   return answer === true;
 }
 
+/* A session created with no opening task starts knowing nothing about why it
+   exists. The daemon does not refuse one: `onboard.arrange` appends the task
+   only `if plan.task`, and a session with no task, mesh, workflow or parent
+   fails even the "was this created for something" test in `onboard.Plan`
+   (claunch-1g84z). The opening is also delivered exactly once, so a task
+   nobody typed is not something the session can recover on its own.
+
+   So a submit whose task box is blank is asked about once. "Back to the
+   form" is the answer that costs nothing: nothing is sent, the rows keep
+   what was typed, and #create-error stays empty (this is not an error).
+   Escape and a backdrop press are the same answer, which is the direction
+   showModal already resolves an unanswered question in.
+
+   Blank means blank after trimming: a box holding only spaces or newlines
+   reaches the daemon as no task at all (`onboard.plan` strips it), so it is
+   asked about like an empty one. */
+async function confirmEmptyOpeningTask(f) {
+  const task = f && f.task ? String(f.task.value || "").trim() : "";
+  if (task) return true;
+  const answer = await showModal({
+    title: "Create this session with no opening task?",
+    body: "The Opening task row is blank, so this session is created with " +
+      "nothing telling it what it is for. Its first turn has no instruction " +
+      "to read, and the opening is delivered once — it is not replayed when " +
+      "the daemon restarts. Create it anyway?",
+    actions: [
+      { label: "Back to the form", value: null },
+      { label: "Create without an opening task", value: true },
+    ],
+    // The question is raised from #new-session's own submit while that form
+    // is on screen in the shared dialog, so the form is parked and put back
+    // rather than closed (claunch-9mwba). "Back to the form" names a place
+    // that still exists, with what was typed still in it.
+    overForm: true,
+  });
+  return answer === true;
+}
+
 document
   .querySelector("#new-session select[name=parent]")
   .addEventListener("change", () => {
@@ -20839,6 +20877,12 @@ $("new-session").addEventListener("submit", async (e) => {
     err.classList.remove("hidden");
     return;
   }
+  // Asked here, and asked FIRST: a session created with no opening task
+  // starts knowing nothing about why it exists, and the daemon accepts one
+  // without a word (claunch-1g84z). Nothing has been sent at this point, so
+  // "Back to the form" costs nothing. The skip-permissions question below is
+  // about an answer this form gave, so it waits its turn behind this one.
+  if (!(await confirmEmptyOpeningTask(f))) return;
   // Asked last: every row above is settled, and nothing has been sent yet, so
   // "No" leaves the form exactly as it was typed (claunch-1ztit.1.1). It is
   // not an error, so #create-error is not written to.

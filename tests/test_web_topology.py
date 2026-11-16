@@ -720,6 +720,7 @@ CHECKS = [
         "safe_listen_check.js",
         "pollstuck_check.js",
         "skipconfirm_check.js",
+        "emptytask_check.js",
         "roleretry_check.js",
 ]
 
