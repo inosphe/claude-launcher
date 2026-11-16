@@ -4764,6 +4764,22 @@ body.split-float #term-wf {
 .canvas-tile:not(.focused) .canvas-tile-head .term-header { opacity: .62; }
 /* The state word a tile shows below its screen (contract 4절). */
 .canvas-tile-state { color: #7d8590; font-size: 12px; padding: 6px 2px; }
+/* A tile the budget took its slot from wears the floating window's own
+   「paused — press to resume」 badge (contract 2.1, FloatPool.PAUSE_TEXT), over
+   the window's body rather than over the whole tile: the header is still the
+   real one and pressing it still acts on this session. */
+.canvas-tile-pause {
+  position: absolute; left: 0; right: 0; bottom: 0; top: 0; z-index: 3;
+  display: flex; align-items: flex-start; justify-content: center;
+  padding-top: 10px; cursor: pointer;
+  background: rgba(13, 17, 23, .55); border-radius: 6px;
+}
+.canvas-tile-pause .win-pause-text {
+  padding: 3px 10px; border-radius: 999px;
+  background: #1b222c; border: 1px solid #3d444d; color: #e3b341;
+  font-size: 11px; line-height: 1.6; white-space: nowrap;
+}
+
 .canvas-tile-state[data-state="running"] { color: #3fb950; }
 .canvas-tile-state[data-state="hold"] { color: #d29922; }
 .canvas-tile-state[data-state="exited"],

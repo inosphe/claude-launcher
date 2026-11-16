@@ -443,8 +443,16 @@ check("app.js hands the canvas its request layer at load",
   const suspended = tiles.filter((t) => t.classes.has("win-suspended"));
   check("a tile beyond the preset's budget gives up its slot",
         tiles.length === 2 && suspended.length === 1, tiles.map((t) => [t.dataset.session, [...t.classes]]));
-  check("...and says so where its content would be",
-        findAll(suspended[0], "canvas-tile-state")[0].text.includes("예산 밖"),
+  // The session window's own badge, on the tile (contract 2.1): the words are
+  // FloatPool.PAUSE_TEXT's, so a reader meets the same sentence on both
+  // surfaces. The state line keeps saying what the SESSION is, which is why
+  // the two are checked apart.
+  check("...and wears the paused badge the floating window wears",
+        findAll(suspended[0], "canvas-tile-pause").length === 1 &&
+        findAll(suspended[0], "win-pause-text")[0].text === ctx.FloatPool.PAUSE_TEXT,
+        findAll(suspended[0], "canvas-tile-pause").length);
+  check("...while its state line still says what the session is",
+        !findAll(suspended[0], "canvas-tile-state")[0].text.includes("예산 밖"),
         findAll(suspended[0], "canvas-tile-state")[0].text);
 
   // a press brings it back, and the other one gives the slot up
@@ -699,7 +707,9 @@ async function checkScreens() {
   await settle();
   check("...still one line on the next tick", bare.warns.length === 1, bare.warns.length);
 
-  // More tiles than one request may carry go out as more requests.
+  // A canvas holding more tiles than its budget reads only the ones with a
+  // slot (contract 2.1: a tile over the budget asks the daemon nothing), and
+  // the ones it does read go out as ONE request inside the daemon's cap.
   const many = build({
     clock: { t: 1700000000000 },
     sessions: Array.from({ length: 30 }, (_, i) => ({
@@ -712,9 +722,20 @@ async function checkScreens() {
   many.page.refresh();
   await settle(40);
   const sizes = many.fetches.map((f) => f.paths.length);
-  check("past the cap the tiles go out as more batches, never as more requests",
-        many.fetches.length === 2 && sizes.every((n) => n <= 24) &&
-        sizes.reduce((a, b) => a + b, 0) === 30, sizes);
+  check("a canvas past its budget reads only the tiles holding a slot",
+        sizes.reduce((a, b) => a + b, 0) === many.page.budget,
+        { budget: many.page.budget, sizes });
+  check("...and those go out in one request, inside the daemon's cap",
+        many.fetches.length === 1 && sizes.every((n) => n <= 24), sizes);
+  // The waste this closes: a tile over the budget used to be asked for on
+  // every tick, so a 30-tile canvas spent 30 reads a tick for 5 pictures.
+  many.fetches.length = 0;
+  many.clock.t += 5000;
+  many.page.refresh();
+  await settle(40);
+  check("a tile over the budget is not read on the next tick either",
+        many.fetches.every((f) => f.paths.length <= many.page.budget),
+        many.fetches.map((f) => f.paths.length));
 
   // A tab nobody is looking at reads nothing.
   const away = build({ clock: { t: 1700000000000 }, hidden: true });

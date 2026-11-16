@@ -75,6 +75,14 @@ globalThis.CanvasPage = (() => {
   // every attached terminal, and `refresh()` — which runs after the page's own
   // dashboard poll — is what asks whether a tile is due.
   const SCREEN_EVERY_MS = 5000;
+  // How often a tile's HEADER is refreshed, by whether the reader is on that
+  // tile. The user's rule: the focused tile's header updates as the session
+  // screen's does, and the tiles the reader is not on are updated later (and
+  // drawn dimmed, which is what says so). Both are floors measured against the
+  // page's own dashboard tick, so the work is bounded by the tick rather than
+  // by a timer of this module's.
+  const HEADER_FOCUSED_MS = 2000;
+  const HEADER_BEHIND_MS = 5000;
   // How many sessions one request may carry. It is the daemon's own cap for
   // `POST /api/batch` (`BATCH_MAX` in daemon/api.py, and the page's copy in
   // app.js), which is the value 3b settled on for the screen-read route: the
@@ -667,29 +675,87 @@ globalThis.CanvasPage = (() => {
     });
   }
 
-  function paintState(t, suspended) {
+  /* The 「일시 정지」 badge over a tile that lost its budget slot (contract
+     2.1). It is the session window's own badge and its own text
+     (`FloatPool.PAUSE_TEXT`), so a reader meets the same words on both
+     surfaces; what differs is that here it hangs over a tile rather than a
+     floating window. Pressing it raises the tile, which is what puts it back
+     inside the budget (FloatPool.resume gives the slot up from the member
+     touched longest ago). */
+  function paintPause(box, on) {
+    if (!box || typeof box.appendChild !== "function") return;
+    const host = box.parentNode;
+    if (!host || !host.children) return;
+    // A direct child scan rather than `:scope > .canvas-tile-pause`: the
+    // harnesses run this module on a stub DOM that implements the selectors
+    // they need and nothing more, and a selector that silently matches
+    // nothing here would append a second badge on every repaint.
+    let badge = null;
+    for (const kid of host.children) {
+      if (kid.classList && kid.classList.contains("canvas-tile-pause")) {
+        badge = kid;
+        break;
+      }
+    }
+    if (!on) {
+      if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
+      return;
+    }
+    if (badge) return;
+    const fresh = el("div", "canvas-tile-pause");
+    fresh.appendChild(el("span", "win-pause-text",
+                        (pool.PAUSE_TEXT || "paused — press to resume")));
+    host.appendChild(fresh);
+  }
+
+  function paintState(t, suspended, opts) {
     if (!t || !t.frame) return;
+    const o = opts || {};
     const row = record(t.session);
     const word = stateWord(row);
     const box = t.frame.body.querySelector(".canvas-tile-state");
     if (box) {
-      box.textContent = suspended
-        ? `${word} · 예산 밖 — 누르면 자리를 되찾는다`
-        : word;
+      box.textContent = word;
       box.dataset.state = row ? (row.archived_at ? "archived" : row.status || "") : "missing";
     }
+    // A tile the budget took its slot from wears the same badge the session
+    // window does (FloatPool.PAUSE_TEXT, 2.1), and pressing it is that press:
+    // the tile comes back into the budget and the one touched longest ago
+    // gives its slot up. The tile's own state line stays the session's word,
+    // so the badge says "not drawing" without replacing what the session is.
+    paintPause(box, suspended);
     t.frame.lead.dataset.state = row ? (row.status || "") : "missing";
     t.frame.lead.title = row ? `${t.session} — ${word}` : `${t.session} — 이 데몬에 없는 세션`;
     // The tile's header says the same thing the session screen's does: the
     // name, and the state the bar's badge carries. `data-sh` rather than an
     // id, because this is a copy (session-header.js).
-    if (t.header) {
+    //
+    // The focus rule (the user's: the focused tile's header updates as the
+    // session screen's does, the others later). A tile that is not the one
+    // being read keeps its last values until its own longer floor passes; the
+    // caller passes `header: true` when that has, and the dimmed bar is the
+    // visible sign that what it shows may be a few seconds old.
+    const mine = focused === t.session;
+    const since = Date.now() - (t.headerAt || 0);
+    const due = o.header !== false
+      && (mine ? since >= HEADER_FOCUSED_MS : since >= HEADER_BEHIND_MS);
+    if (t.header && due) {
+      t.headerAt = Date.now();
       const title = t.header.find("term-title");
       if (title && title.textContent !== t.session) title.textContent = t.session;
       const badge = t.header.find("term-status");
       if (badge) {
         badge.textContent = word;
         badge.dataset.state = row ? (row.archived_at ? "archived" : row.status || "") : "missing";
+      }
+      // Whether the row is focusable at all: a held or ended session's tile is
+      // a stopped window, and its bar says so the way the session screen's
+      // does — the badge carries the word, and the tile's own state line
+      // repeats it under the grid.
+      const bar = t.header.root;
+      if (bar) {
+        bar.classList.toggle("tile-held", !!(row && row.held_at));
+        bar.classList.toggle("tile-ended", !!(row && row.status === "exited" && !row.held_at));
       }
     }
   }
@@ -1019,6 +1085,17 @@ globalThis.CanvasPage = (() => {
     if (!t.link) attachTile(t, { focused: true, wake: true });
     else if (hooks.setLinkFocus) hooks.setLinkFocus(t.link, true);
     syncBudget();
+    // Focus moved, so the new tile's header is read at once rather than
+    // waiting out its own floor: the reader is looking at it, and the value
+    // they see has to be the one the session screen would show. The tile that
+    // lost focus keeps what it has until its longer floor passes (`paintState`
+    // reads the focus on every call), which is the delay the dimmed bar
+    // promises.
+    paintState(t, pool.isSuspended(name), { header: true });
+    if (was && was !== name) {
+      const prev = tiles.get(was);
+      if (prev) paintState(prev, pool.isSuspended(was), { header: true });
+    }
     savePreset();
   }
 
@@ -1311,7 +1388,14 @@ globalThis.CanvasPage = (() => {
      everything else the tick draws. */
   function refresh() {
     if (!active || doc().hidden === true) return;
-    for (const [key, t] of tiles) paintState(t, pool.isSuspended(key));
+    for (const [key, t] of tiles) {
+      const suspended = pool.isSuspended(key);
+      paintState(t, suspended, { header: true });
+      // A tile over the budget is a picture: it asks nothing of the daemon
+      // (contract 2.1, and the timers/procs the session rail also skips for a
+      // session that is not drawing). What it shows is its last frame.
+      if (suspended) t.readAt = Date.now();
+    }
     fillAddPick();
     drawCount();
     readScreens();

@@ -343,6 +343,28 @@ const HARNESS = [
     assert(fitState.scroll <= fitState.width + 2,
       `the tile's header overflows it: ${fitState.scroll} > ${fitState.width}`);
 
+    // The budget's badge (contract 2.1): a canvas holding more tiles than its
+    // budget draws the floating window's own 「paused — press to resume」 on the
+    // ones that gave their slot up, and pressing one brings it back.
+    const budgeted = await page.evaluate(() => {
+      const view = document.getElementById("canvas-view");
+      const box = view.querySelector(".canvas-budget");
+      box.value = "2";
+      box.dispatchEvent(new Event("change"));
+      const tiles = [...document.querySelectorAll(".canvas-tile")];
+      const badges = tiles.map((n) =>
+        (n.querySelector(".canvas-tile-pause") || { textContent: "" }).textContent);
+      return {
+        badges,
+        suspended: tiles.filter((n) => n.classList.contains("win-suspended")).length,
+      };
+    });
+    assert.equal(budgeted.suspended, 2,
+      `a budget of 2 over 4 tiles suspended ${budgeted.suspended}`);
+    assert.equal(budgeted.badges.filter((t) => /paused/.test(t)).length, 2,
+      "the tiles over the budget do not wear the paused badge: "
+        + JSON.stringify(budgeted.badges));
+
     assert.deepEqual(errors, [], "page errors: " + errors.join(" | "));
     console.log(`tile terminal: ${state.tiles.length} tiles, `
       + `${s1.dataSh} header names each (0 ids), `
