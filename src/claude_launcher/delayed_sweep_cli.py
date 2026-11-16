@@ -190,7 +190,8 @@ def admit_state(queue, repo, sync_pause=daemon_sync_pause):
     regression pause and the sync merge pauses of ``repo``, read-only.
 
     ``open`` is True when an ordinary candidate would be admitted, False when
-    a pause refuses it, and None when the sync pause could not be read. The
+    a pause refuses it, and None when the sync pause could not be read;
+    ``paused`` is its negation (None when ``open`` is None). The
     exit code of this mode is 0 whenever the state was printed: it does not
     say open or closed (that is ``open``), so it never collides with the
     0 admitted / 2 refused of a call that names ``--issue``."""
@@ -214,7 +215,10 @@ def admit_state(queue, repo, sync_pause=daemon_sync_pause):
         is_open = None
     else:
         is_open = True
+    # ``paused`` is ``open`` turned over and said out loud: a reader who
+    # only sees exit 0 must still find "paused": true in the output.
     return {"repo": str(Path(repo).resolve()), "read_only": True, "open": is_open,
+            "paused": None if is_open is None else not is_open,
             "regression_pause": regression, "sync_pause": sync}
 
 

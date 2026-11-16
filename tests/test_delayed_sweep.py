@@ -2096,7 +2096,7 @@ def test_admit_without_an_issue_reports_an_unpaused_repository_as_open(repo, tmp
     queue(tmp_path)
     code, state = admit_cli(tmp_path, repo, capsys)
     assert code == 0
-    assert state["read_only"] is True and state["open"] is True
+    assert state["read_only"] is True and state["open"] is True and state["paused"] is False
     assert state["regression_pause"] == {"state": "none", "job": None,
                                          "repair_issue": None, "cleared_sha": None}
     assert state["sync_pause"] == {"state": "none", "pauses": []}
@@ -2108,7 +2108,8 @@ def test_admit_without_an_issue_reports_an_active_pause_and_still_exits_0(repo, 
     bad, _ = enqueue(q, repo, "bad")
     q.finish(bad["id"], "failed", "receipt", "x")
     code, state = admit_cli(tmp_path, repo, capsys)
-    assert code == 0 and state["open"] is False
+    # exit 0 here means "printed", not "open": the output says paused
+    assert code == 0 and state["open"] is False and state["paused"] is True
     assert state["regression_pause"] == {"state": "active", "job": bad["id"],
                                          "repair_issue": None, "cleared_sha": None}
     q.repair(repo, bad["id"], "fix")
@@ -2128,7 +2129,7 @@ def test_admit_without_an_issue_reports_a_cleared_pause_as_open(repo, tmp_path, 
     repair, _ = enqueue(q, repo, "fix-merge", "fix")
     q.finish(repair["id"], "passed", "green receipt")
     code, state = admit_cli(tmp_path, repo, capsys)
-    assert code == 0 and state["open"] is True
+    assert code == 0 and state["open"] is True and state["paused"] is False
     assert state["regression_pause"] == {"state": "cleared", "job": None,
                                          "repair_issue": None, "cleared_sha": repair["sha"]}
 
@@ -2139,10 +2140,12 @@ def test_admit_state_reads_the_sync_pause_and_does_not_guess_when_it_cannot(repo
     held = {"session": "sync1", "issue": "claunch-sync"}
     state = delayed_sweep_cli.admit_state(
         q, repo, sync_pause=lambda r: {"paused": True, "pause": held, "expired": []})
-    assert state["open"] is False and state["sync_pause"] == {"state": "paused", "pauses": [held]}
+    assert state["open"] is False and state["paused"] is True
+    assert state["sync_pause"] == {"state": "paused", "pauses": [held]}
 
     def unanswered(r):
         raise ValueError("the daemon did not answer the sync pause check")
     state = delayed_sweep_cli.admit_state(q, repo, sync_pause=unanswered)
-    assert state["open"] is None and state["sync_pause"]["state"] == "unknown"
+    assert state["open"] is None and state["paused"] is None
+    assert state["sync_pause"]["state"] == "unknown"
     assert "did not answer" in state["sync_pause"]["error"]
