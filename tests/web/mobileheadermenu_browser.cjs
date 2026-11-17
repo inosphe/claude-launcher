@@ -47,6 +47,10 @@ const server = http.createServer((req, res) => {
       data = { session: sessions.find((s) => s.name === name) || { name } };
     }
     else if (url.pathname === "/api/observer") data = { sessions: [], enabled: false };
+    // s101 is a worker of a milestone fleet, so ⚑ fleet (claunch-zjbjs) is
+    // one of the pane buttons the header shows.
+    else if (url.pathname === "/api/fleet/members") data = { members: { s101: {
+      launch: "fl-1", preset: "milestone", role: "worker", root: "s100", at: "t" } } };
     else if (/^\/api\/(profiles|workspaces|mesh|cflow|harnesses|roles)$/.test(url.pathname)) data = [];
     return res.end(JSON.stringify(data));
   }
@@ -197,10 +201,10 @@ const menuItems = (page) => page.evaluate(() =>
       assert.equal(await page.locator("#m-more-menu").isVisible(), false, `${src}: a pick closes the menu`);
     }
 
-    // Without the overlay flag the thirteen pane buttons are left out and the
+    // Without the overlay flag the fourteen pane buttons are left out and the
     // rest stay.
     const panes = await page.evaluate(() => [...MOBILE_HEADER_PANE_BUTTONS]);
-    assert.equal(panes.length, 13);
+    assert.equal(panes.length, 14);
     for (const id of panes) assert.ok(srcs.has(id), `with the flag: ${id} is in`);
     await page.evaluate(() => { delete globalThis.PHONE_PANE_OVERLAY; });
     await more.click();
