@@ -13407,7 +13407,7 @@ body[data-page="timeline"] #notice-head { display: none; }
 .pr-tab:hover { color: #c9d1d9; }
 .pr-tab.active { color: #e6edf3; border-bottom-color: #f78166; }
 .ms-wrap { display: grid; grid-template-columns: minmax(280px, 1fr) minmax(320px, 1.4fr); gap: 14px; align-items: start; }
-@media (max-width: 900px) { .ms-wrap { grid-template-columns: 1fr; } }
+@media (max-width: 820px) { .ms-wrap { grid-template-columns: 1fr; } }
 .ms-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .ms-col-head { font-size: 13px; color: #8b949e; letter-spacing: 0.3px; }
 .ms-repo, .ms-session {

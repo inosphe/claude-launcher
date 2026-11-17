@@ -875,9 +875,10 @@ procedures:
           probe: [claunch, delayed-sweep, check-pause, --repo, ., --wake-on-landing]
           poll: 30
           seconds: 1800
+        # 만료·판정 불가는 런을 실패시키지 않고 호출자(standby)로 돌아간다.
         on:
-          timeout: {continue: null}
-          undecidable: {continue: null}
+          timeout: {return: ok}
+          undecidable: {return: ok}
 
   reflect-live:
     description: restart_live 입력에 따라 기존 재기동·반영 확인·재시도 경로를 수행한다
