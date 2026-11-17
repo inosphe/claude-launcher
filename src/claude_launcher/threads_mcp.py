@@ -192,7 +192,8 @@ TOOLS = [
                     "thread names it (@<session> or @all); its messages are typed into you as advice, and "
                     "naming it in your reply is how your answer reaches its terminal.",
      "inputSchema": {"type": "object", "properties": {
-         **_TID, "session": {"type": "string", "description": "the session to invite"}},
+         **_TID, "session": {"type": "string", "description": "the session to invite: its session name on this daemon, "
+                                                     "or <session>@<daemon> for a mesh member of a linked daemon"}},
          "required": ["thread_id", "session"]}},
     {"name": "thread_uninvite",
      "description": "Remove a guest from one of your threads; without 'session', leave a thread you are a "

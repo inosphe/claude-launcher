@@ -1959,8 +1959,14 @@
         </fieldset>
         <a id="shadow-log" class="term-btn" href="#/"
            title="read this session's whole conversation — the terminal only shows the current screen">transcript</a>
+        <!-- This member's threads, read and answered through its host
+             (daemon/shadow_threads.py, claunch-zh0l8). Remembered per
+             browser (shadowThreadsOn). -->
+        <button id="shadow-threads-toggle" class="term-btn" type="button" aria-pressed="false"
+                title="show this session's threads — read them and reply through its daemon">threads</button>
       </div>
       <div id="shadow-term" aria-label="remote terminal, read-only"></div>
+      <div id="shadow-threads" class="hidden" aria-label="this remote session's threads"></div>
       <!-- The same prompt presets as the terminal page's strip, above this
            page's session line: a click sends to the remote session on
            screen (renderTermPresetButtons). -->

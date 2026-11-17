@@ -10787,6 +10787,9 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 #shadow-term.shadow-fit { overflow: hidden; }
 #shadow-term.shadow-fit .xterm-viewport { overflow-y: hidden; }
 #shadow-term { flex: 1; min-height: 0; overflow: auto; padding: 6px; background: #0d1117; }
+/* The remote member's threads under its terminal (claunch-zh0l8). */
+#shadow-threads { flex: 1; min-height: 0; border-top: 1px solid var(--border, #30363d); }
+#shadow-threads.hidden { display: none; }
 #shadow-input {
   flex: none; display: flex; align-items: flex-end; gap: 8px; min-width: 0;
   padding: 8px 12px; background: #1b1e24; border-top: 1px solid #2a2e36;
@@ -11873,6 +11876,10 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 }
 .th-split:hover::after, .th-split.dragging::after { background: #58a6ff; }
 .th-pane.th-solo .th-split, .th-pane.th-folded .th-split { display: none; }
+/* A member of another daemon (claunch-zh0l8): read and reply only. */
+.th-pane.th-remote :is(.th-new, .th-invite, .th-invite-go, .th-guest-x, .th-child-guest, .th-rename-btn,
+  .th-status-toggle, .th-resend, .th-act-resend, .th-act-revert, .th-act-quote, .th-ask-btn, .th-ask-withdraw,
+  .th-ask-qa, .th-fork-owner, .th-fleet-open, .th-fleet-decline, .th-attach) { display: none; }
 /* The phone breakpoint (#rail-split's): the bar goes and the list keeps the
    stylesheet's width, with the 10px the bar used to occupy between the two
    halves. Here, after the rules it overrides, so it wins at equal weight. */

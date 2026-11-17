@@ -152,7 +152,7 @@ from urllib.parse import quote
 from aiohttp import web
 
 from ..threads import store as thread_store
-from . import actors, paths, talk_links, thread_gates, thread_images, thread_notices, uploads
+from . import actors, paths, shadow_threads, talk_links, thread_gates, thread_images, thread_notices, uploads
 
 log = logging.getLogger(__name__)
 
@@ -438,6 +438,14 @@ def guest_invited_text(thread: dict, by: str) -> str:
         f"rename it; thread_uninvite(thread_id=\"{tid}\") leaves it."])
 
 
+def remote_guest_note(thread: dict) -> str:
+    """What a guest of another daemon's thread reads in addition
+    (claunch-zh0l8)."""
+    return ("This thread is kept on another daemon: thread_list shows it under guest_threads with `remote` "
+            "naming that daemon, and thread_read / thread_reply reach it from here. Attachments do not cross, "
+            "and thread_uninvite does not reach it -- ask the user to remove you.")
+
+
 def guest_removed_text(thread: dict) -> str:
     return (f"{PREFIX} {thread['id']} \"{thread['title']}\"] You are no longer a guest of this thread of session "
             f"{thread['session']}: nothing more from it is typed in here, and you cannot write in it.")
@@ -564,6 +572,13 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     threads = store or thread_store.ThreadStore(paths.threads_db())
     app["threads"] = threads
 
+    async def keep_loop(_app):
+        # A block for a remote guest is sent on this loop; a worker thread
+        # waits for it there (shadow_threads.deliver_remote).
+        app["threads_loop"] = asyncio.get_running_loop()
+
+    app.on_startup.append(keep_loop)
+
     def guest_ended(session) -> None:
         """Exit hook: a session that ended is no guest any more
         (claunch-tee5g) -- off the chips, the delivery list and the cap --
@@ -601,7 +616,14 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         carries ``notice`` is queued (daemon/thread_notices.py) and typed in
         when the session is launched again — a person's respawn or the
         daemon's restore. False when there is nobody to tell (unknown). With
-        ``images``, a live session gets them pasted in ahead of the text."""
+        ``images``, a live session gets them pasted in ahead of the text.
+
+        A remote guest (``<session>@<machine>``, claunch-zh0l8) is told on its
+        own daemon: the block crosses without images or the exited-session
+        queue, and ``thread`` names the thread its daemon records."""
+        remote = thread_store.split_remote(name)
+        if remote:
+            return shadow_threads.deliver_remote(app, remote[0], remote[1], text, thread)
         try:
             session = manager.get(name)
         except Exception:  # noqa: BLE001 -- gone or not deliverable
@@ -865,7 +887,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                 continue
             text = (guest_mentioned_text(thread, res["message"], actor) if guest
                     else owner_mentioned_text(thread, res["message"], actor))
-            out[g["session"]] = deliver(g["session"], text, images)
+            out[g["session"]] = deliver(g["session"], text, images, thread=thread["id"])
         if out:
             res["guests_delivered"] = out
             guest_holds(res, out)
@@ -991,6 +1013,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if err:
             return err
         await asyncio.to_thread(link, res["threads"], session)
+        await asyncio.to_thread(shadow_threads.merge_remote_list, app, res, session, closed=closed)
         return web.json_response(res)
 
     async def h_rail(_request):
@@ -1202,6 +1225,16 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         # timeline's own thread page, a resend -- leave it alone, and an agent
         # that asked for it is refused: an agent's read is not the person's.
         mark = str(q.get("mark_read") or "").lower() in ("1", "true", "yes")
+        pointer = await asyncio.to_thread(shadow_threads.remote_pointer, app, q.get("reader") or "",
+                                          request.match_info["id"])
+        if pointer:
+            out = {k: q[k] for k in ("after", "before") if q.get(k)}
+            if q.get("limit"):
+                try:
+                    out["limit"] = int(q["limit"])
+                except ValueError:
+                    return web.json_response({"error": "limit must be a number"}, status=400)
+            return await shadow_threads.relay_guest(app, q["reader"], pointer, "/peer/shadow/guest/read", out)
         if mark and actors.from_request(request).get("kind") != actors.USER:
             return web.json_response({"error": "mark_read is the person's read"}, status=403)
         res, err = await call(threads.read, request.match_info["id"], after=q.get("after") or 0,
@@ -1405,6 +1438,15 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     async def h_post(request):
         body = await body_of(request)
         actor = actor_of(body)
+        pointer = await asyncio.to_thread(shadow_threads.remote_pointer, app, actor, request.match_info["id"])
+        if pointer:
+            if body.get("images") or body.get("files"):
+                return web.json_response({"error": "attachments do not cross to a thread of another daemon"},
+                                         status=400)
+            out = {"text": body.get("text")}
+            if body.get("reply_to"):
+                out["reply_to"] = body["reply_to"]
+            return await shadow_threads.relay_guest(app, actor, pointer, "/peer/shadow/guest/post", out)
         err = await asyncio.to_thread(operator_thread, request.match_info["id"])
         if err:
             return err
@@ -1419,7 +1461,10 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         t = res["thread"]
         await asyncio.to_thread(link, [t], t["session"])
         if actor == thread_store.USER:
-            tell_user_message(res, t, ask_qa=body.get("ask_qa") is True)
+            if shadow_threads.remote_guests(t):
+                await asyncio.to_thread(tell_user_message, res, t, ask_qa=body.get("ask_qa") is True)
+            else:
+                tell_user_message(res, t, ask_qa=body.get("ask_qa") is True)
         elif res.get("as") == thread_store.GUEST:
             route = await asyncio.to_thread(session_mentions, t, res["message"], actor)
             if t["session"] in route["targets"]:
@@ -1534,7 +1579,12 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         t = res["thread"]
         await asyncio.to_thread(link, [t], t["session"])
         if res["added"]:
-            tell(res, guest, guest_invited_text(t, actor))
+            text = guest_invited_text(t, actor)
+            if thread_store.split_remote(guest):
+                text += "\n" + remote_guest_note(t)
+                await asyncio.to_thread(tell, res, guest, text, thread=t["id"])
+            else:
+                tell(res, guest, text, thread=t["id"])
             if actor == thread_store.USER:
                 res["owner_delivered"] = deliver(t["session"], owner_invited_text(t, guest))
         return res
@@ -1549,7 +1599,11 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if err:
             return err
         guest = str(body.get("guest") or "").strip()
-        if guest and not known(guest):
+        if guest and thread_store.split_remote(guest):
+            why = await asyncio.to_thread(shadow_threads.check_remote_invite, request.app, guest)
+            if why:
+                return web.json_response({"error": f"cannot invite {guest}: {why}"}, status=404)
+        elif guest and not known(guest):
             return web.json_response({"error": f"no session {guest!r} on this daemon"}, status=404)
         try:
             res = await invite_guest(actor, tid, guest)
@@ -1570,7 +1624,14 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         t = res["thread"]
         await asyncio.to_thread(link, [t], t["session"])
         if actor != guest:
-            tell(res, guest, guest_removed_text(t))
+            remote = thread_store.split_remote(guest)
+            if remote:
+                res["delivered"] = await asyncio.to_thread(
+                    shadow_threads.deliver_remote, request.app, remote[0], remote[1],
+                    guest_removed_text(t), t["id"], removed=True)
+                res["hold"] = None
+            else:
+                tell(res, guest, guest_removed_text(t))
         return web.json_response(res)
 
     async def h_image(request):
@@ -1600,6 +1661,12 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             "Content-Type": "application/octet-stream",
             "Content-Disposition": "attachment; filename*=UTF-8''" + quote(name),
         })
+
+    shadow_threads.install(app, {
+        "threads": threads, "call": call, "link": link, "deliver": deliver, "tell": tell,
+        "tell_user_message": tell_user_message, "mention_delivery": mention_delivery,
+        "session_mentions": session_mentions, "guest_wrote_text": guest_wrote_text,
+    })
 
     r = app.router
     r.add_get("/api/threads", h_list)

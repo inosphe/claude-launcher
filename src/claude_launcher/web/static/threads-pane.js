@@ -100,6 +100,13 @@ globalThis.ThreadsPane = (() => {
   const POLL_MS = 3000;
   const REMEMBER = 64;       // sessions whose last-shown thread is kept
   let host = null, name = "", api = null, onChange = null, onQuestion = null, storageKey = "";
+  /* {machine, session} while the pane shows a member of another daemon (the
+     remote-shadow view, claunch-zh0l8): reads and replies go through
+     /api/shadows/<machine>/<session>/threads, and what does not cross --
+     a new thread, title, guests, close/reopen, resend/revert, asks,
+     attachments, forks -- is hidden (.th-remote) and refused here. */
+  let remote = null;
+  const REMOTE_REFUSED = "다른 데몬의 쓰레드에서는 읽기와 답글만 할 수 있습니다";
   let timer = null, seq = 0, list = null, error = "";
   let current = "";          // the selected thread id
   // {id, thread, messages, older}: the conversation on screen. `older` is
@@ -708,7 +715,48 @@ globalThis.ThreadsPane = (() => {
 
   /* ---- talking to the daemon ---- */
 
+  /* The invite box's candidates from other daemons: each linked mesh
+     member as `<session>@<machine>` (GET /api/shadows, claunch-zh0l8). Read
+     once per page; null until asked, [] when there is none or it failed. */
+  let remoteCands = null;
+  async function loadRemoteCands() {
+    if (!api || remote) { remoteCands = []; return; }
+    remoteCands = [];
+    try {
+      const resp = await api("/api/shadows");
+      const doc = await resp.json().catch(() => ({}));
+      remoteCands = ((resp.ok && doc.shadows) || [])
+        .filter((r) => r && r.session && r.machine && (r.meshes || []).some((m) => m.linked))
+        .map((r) => `${r.session}@${r.machine}`);
+    } catch { remoteCands = []; }
+    if (host && inviting) { drawn.main = ""; render(); }
+  }
+
+  /* A local /api/threads path as the remote-shadow route that serves it,
+     or null when the action does not cross to another daemon. */
+  function remotePath(path, body) {
+    const base = `/api/shadows/${encodeURIComponent(remote.machine)}/${encodeURIComponent(remote.session)}/threads`;
+    const [route, query = ""] = path.split("?");
+    if (route === "/api/threads" && body === undefined) return query.includes("closed=0") ? `${base}?closed=0` : base;
+    const m = /^\/api\/threads\/([^/]+)(\/messages)?$/.exec(route);
+    if (!m || m[1] === "images" || m[1] === "forkable") return null;
+    if (m[2]) return body !== undefined ? `${base}/${m[1]}/messages` : null;
+    if (body !== undefined) return null;
+    // The person's read mark stays on its own daemon: it is not sent.
+    const q = query.split("&").filter((kv) => kv && !kv.startsWith("mark_read=")).join("&");
+    return `${base}/${m[1]}${q ? `?${q}` : ""}`;
+  }
+
   async function request(path, body) {
+    if (remote) {
+      const to = remotePath(path, body);
+      if (!to) throw Error(REMOTE_REFUSED);
+      if (body !== undefined) {
+        if ((body.images || []).length || (body.files || []).length) throw Error("첨부는 다른 데몬의 쓰레드로 보낼 수 없습니다");
+        body = {text: body.text, ...(body.reply_to ? {reply_to: body.reply_to} : {})};
+      }
+      path = to;
+    }
     const opts = body === undefined ? {} : {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
     };
@@ -724,7 +772,7 @@ globalThis.ThreadsPane = (() => {
      checkbox is drawn from it. A failed or unreadable answer disables the
      box with the reason instead of hiding the feature. */
   async function loadForkCap() {
-    if (!api) return;
+    if (!api || remote) return;
     const asked = name;          // the pane may be on another session by the answer
     const turn = ++forkTurn;
     forkCap = null;
@@ -833,7 +881,7 @@ globalThis.ThreadsPane = (() => {
       if (mine !== seq || want !== name) return;
       error = "";
       list = doc;
-      cacheKeep(listCache, want, doc, CACHE_SESSIONS);
+      cacheKeep(listCache, listKey(want), doc, CACHE_SESSIONS);
       current = pick(allThreads(list), current);
       remember(current);
       await loadThread(early);
@@ -1514,7 +1562,7 @@ globalThis.ThreadsPane = (() => {
 
   function msgActions(tid, m) {
     if (m.author !== "user") return [];
-    const again = node("button", "th-act", "재전송");
+    const again = node("button", "th-act th-act-resend", "재전송");
     again.type = "button";
     again.title = "이 메시지를 세션에 다시 전달합니다 — daemon에 도착했으나 하네스에 전달되지 못해 유실된 경우에 쓰세요.";
     again.disabled = inflight.has(`resend:${tid}:${m.seq}`);
@@ -2269,7 +2317,7 @@ globalThis.ThreadsPane = (() => {
       edit.addEventListener("click", () => startRename(t.id));
       head.append(title, edit, node("span", "th-meta", t.id));
     }
-    const toggle = node("button", "term-btn", t.status === "closed" ? "다시 열기" : "닫기");
+    const toggle = node("button", "term-btn th-status-toggle", t.status === "closed" ? "다시 열기" : "닫기");
     toggle.type = "button";
     toggle.title = t.status === "closed"
       ? "reopen this thread"
@@ -2336,7 +2384,18 @@ globalThis.ThreadsPane = (() => {
       }
       if (inviting === t.id) {
         const box = node("input", "th-invite-input");
-        box.placeholder = "초대할 세션 이름";
+        box.placeholder = "초대할 세션 이름 (다른 데몬: 세션@데몬)";
+        box.title = "이 데몬의 세션 이름, 또는 메시로 연결된 다른 데몬의 세션을 세션@데몬으로 적습니다";
+        // Members of linked daemons, as `<session>@<machine>` (claunch-zh0l8).
+        const cands = node("datalist", "th-invite-cands");
+        cands.id = "th-invite-cands";
+        for (const c of remoteCands || []) {
+          const o = node("option");
+          o.value = c;
+          cands.append(o);
+        }
+        box.setAttribute("list", cands.id);
+        if (remoteCands === null) loadRemoteCands();
         box.value = drafts.get(INVITE) || "";
         box.addEventListener("input", () => drafts.set(INVITE, box.value));
         const go = () => invite(t.id, box.value.trim());
@@ -2348,7 +2407,7 @@ globalThis.ThreadsPane = (() => {
         ok.type = "button";
         ok.disabled = inflight.has(INVITE);
         ok.addEventListener("click", go);
-        guests.append(box, ok);
+        guests.append(box, ok, cands);
         setTimeout(() => box.focus(), 0);
       }
     }
@@ -2529,7 +2588,7 @@ globalThis.ThreadsPane = (() => {
     if (!host) return;
     let root = host.querySelector(".th-pane");
     if (!root) {
-      root = node("div", "th-pane");
+      root = node("div", remote ? "th-pane th-remote" : "th-pane");
       root.append(node("div", "th-head"), node("div", "th-body"));
       const bar = node("div", "th-split");
       bar.title = "끌어서 목록 폭을 바꿉니다 · 두 번 누르면 기본 폭";
@@ -2610,11 +2669,20 @@ globalThis.ThreadsPane = (() => {
     if (convo) focusCompose = false;
   }
 
+  /* The list cache's key: a remote member is filed under its daemon too, so
+     a local session of the same name never shows its list. */
+  function listKey(session) {
+    return remote ? `${remote.machine}/${session}` : session;
+  }
+
   function mount(target, session, opts = {}) {
-    if (host === target && name === session && target.querySelector(".th-pane")) return;
+    const wantRemote = opts.remote && opts.remote.machine ? {machine: opts.remote.machine, session} : null;
+    const same = (remote && remote.machine) === (wantRemote && wantRemote.machine);
+    if (host === target && name === session && same && target.querySelector(".th-pane")) return;
     unmount();
     host = target;
     name = session;
+    remote = wantRemote;
     api = opts.api || globalThis.api;
     onChange = opts.onChange || null;
     onQuestion = opts.onQuestion || null;
@@ -2633,7 +2701,7 @@ globalThis.ThreadsPane = (() => {
     }
     // Back on a session shown before: its last list and thread at once,
     // brought up to date by the load below (claunch-m793w).
-    list = listCache.get(session) || null;
+    list = listCache.get(listKey(session)) || null;
     if (list) {
       // A thread asked for by id stays asked for even when the kept list
       // predates it: the load below picks from the fresh list.
@@ -2657,6 +2725,7 @@ globalThis.ThreadsPane = (() => {
     if (host) host.replaceChildren();
     host = null;
     name = "";
+    remote = null;
     list = null;
     convo = null;
     current = "";
@@ -2724,7 +2793,7 @@ globalThis.ThreadsPane = (() => {
     render();
   }
 
-  return {mount, unmount, refresh: () => host && load(), select, focus, compose, composeQuote: composeFrom, excerpt, unseen, speaker, guestTags, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
+  return {mount, unmount, remotePath: (path, body, where) => { const was = remote; remote = where; try { return remotePath(path, body); } finally { remote = was; } }, refresh: () => host && load(), select, focus, compose, composeQuote: composeFrom, excerpt, unseen, speaker, guestTags, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
           imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY,
           GATE_FOLD_KEY, gateSettled, gateFoldedOnArrival, gateFoldSet, gateFoldRemember};
 })();

@@ -168,7 +168,27 @@ MENTION_USER = USER
 #: so ``bob@example.com`` is an address and not a mention; the name takes the
 #: session-name alphabet (daemon/manager._NAME_RE) and is trimmed of trailing
 #: dots and dashes, so a mention that ends a sentence still reads as one.
-MENTION_RE = re.compile(r"(?<![\w.@-])@([A-Za-z0-9][A-Za-z0-9._-]*)")
+#: A name may carry one ``@<daemon>`` part (claunch-zh0l8): ``@s29@pcB`` names
+#: session ``s29`` of the daemon ``pcB`` -- a remote guest -- as one token.
+MENTION_RE = re.compile(
+    r"(?<![\w.@-])@([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*)?)")
+
+#: A session name and a daemon (relay machine) name, joined: the name a
+#: session of ANOTHER daemon wears as a guest of a thread here
+#: (claunch-zh0l8). Local session names never hold ``@``
+#: (daemon/manager._NAME_RE), so the form cannot collide with one.
+REMOTE_NAME_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)@([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def split_remote(name) -> Optional[tuple[str, str]]:
+    """``(session, machine)`` for a remote name ``<session>@<machine>``,
+    None for a local session name (or anything else)."""
+    m = REMOTE_NAME_RE.fullmatch(str(name or ""))
+    return (m.group(1), m.group(2)) if m else None
+
+
+def remote_name(session: str, machine: str) -> str:
+    return f"{session}@{machine}"
 
 
 def parse_mentions(text) -> list[str]:
@@ -253,6 +273,20 @@ CREATE TABLE IF NOT EXISTS guests (
     PRIMARY KEY (thread, session)
 );
 CREATE INDEX IF NOT EXISTS guests_session ON guests (session);
+-- claunch-zh0l8: the threads of OTHER daemons a session of this one is a
+-- guest in. The thread lives on its host; this row is only what a guest's
+-- thread_list shows and where its thread_read/thread_reply are sent.
+CREATE TABLE IF NOT EXISTS remote_guests (
+    session TEXT NOT NULL,
+    machine TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    owner TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session, machine, thread)
+);
+CREATE INDEX IF NOT EXISTS remote_guests_thread ON remote_guests (thread);
 """
 
 
@@ -1024,6 +1058,60 @@ class ThreadStore:
         """The names of thread ``tid``'s guests."""
         with self._connect() as db:
             return [g["session"] for g in self._guests(db, str(tid or ""))]
+
+    # -- remote guest threads (claunch-zh0l8) -------------------------------
+    # The GUEST side's record of a thread of another daemon that one of this
+    # daemon's sessions is a guest in. The host keeps the thread and the guest
+    # row (``guests.session`` = ``<session>@<this machine>``); this table is
+    # only what lets the guest's own thread_* tools find it again.
+
+    def remote_guest_put(self, session: str, machine: str, tid: str, *, owner: str = "",
+                         title: str = "", status: str = "open") -> dict:
+        """Record (or refresh) that ``session`` is a guest of ``machine``'s
+        thread ``tid``."""
+        session, machine, tid = str(session or ""), str(machine or ""), str(tid or "")
+        if not (session and machine and tid):
+            raise ThreadError("session, machine and thread are required")
+        status = status if status in ("open", "closed") else "open"
+        with self._write() as db:
+            db.execute(
+                "INSERT INTO remote_guests (session, machine, thread, owner, title, status, updated_at)"
+                " VALUES (?,?,?,?,?,?,?) ON CONFLICT (session, machine, thread) DO UPDATE SET"
+                " owner = CASE WHEN excluded.owner != '' THEN excluded.owner ELSE owner END,"
+                " title = CASE WHEN excluded.title != '' THEN excluded.title ELSE title END,"
+                " status = excluded.status, updated_at = excluded.updated_at",
+                (session, machine, tid, str(owner or "")[:MAX_TITLE], str(title or "")[:MAX_TITLE],
+                 status, _now()))
+        return self.remote_guest_get(session, tid) or {}
+
+    def remote_guest_drop(self, session: str, machine: str, tid: str) -> bool:
+        with self._write() as db:
+            cur = db.execute("DELETE FROM remote_guests WHERE session = ? AND machine = ? AND thread = ?",
+                             (str(session or ""), str(machine or ""), str(tid or "")))
+            return cur.rowcount > 0
+
+    def remote_guest_get(self, session: str, tid: str) -> Optional[dict]:
+        """The remote thread ``tid`` that ``session`` is a guest in, or None.
+        A thread id is drawn at random on its host; two hosts minting the
+        same id for one guest is not guarded beyond taking the newest."""
+        with self._connect() as db:
+            r = db.execute("SELECT * FROM remote_guests WHERE session = ? AND thread = ?"
+                           " ORDER BY updated_at DESC LIMIT 1",
+                           (str(session or ""), str(tid or ""))).fetchone()
+        return dict(r) if r else None
+
+    def remote_guest_threads(self, session: str, *, closed: bool = True) -> list[dict]:
+        """``session``'s remote guest threads, newest first, in the shape a
+        ``guest_threads`` row has where it can (``remote`` names the host)."""
+        sql = "SELECT * FROM remote_guests WHERE session = ?"
+        if not closed:
+            sql += " AND status = 'open'"
+        with self._connect() as db:
+            rows = db.execute(sql + " ORDER BY status = 'closed', updated_at DESC", (str(session or ""),)
+                              ).fetchall()
+        return [{"id": r["thread"], "session": r["owner"], "title": r["title"], "status": r["status"],
+                 "updated_at": r["updated_at"], "remote": r["machine"],
+                 "guest": {"remote": True, "unread": None, "owner_unread": None}} for r in rows]
 
     def get(self, tid: str) -> dict:
         """One thread's row (no messages, read position untouched)."""

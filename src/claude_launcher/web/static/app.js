@@ -76726,6 +76726,7 @@ function openShadow(machine, name) {
     shadowFitWatch = new ResizeObserver(() => fitShadowTerm());
     shadowFitWatch.observe(host);
   }
+  syncShadowThreads();
   connectShadow();
 }
 
@@ -76793,8 +76794,46 @@ function shadowFrame(frame) {
   }
 }
 
+/* The thread panel of the shadow on screen (claunch-zh0l8): the session
+   pane's ThreadsPane in its remote mode, mounted under the terminal. On or
+   off is remembered per browser. ThreadsPane is one pane per page, so a
+   local session's thread column lets go of it while this one is open and
+   takes it back when that session's pane is drawn again. */
+const SHADOW_THREADS_KEY = "claunch_shadow_threads";
+const shadowThreadsReadKey = () => `claunch_threadread_remote:${BASE}`;
+
+function shadowThreadsOn() {
+  try { return localStorage.getItem(SHADOW_THREADS_KEY) === "1"; } catch { return false; }
+}
+
+function syncShadowThreads() {
+  const box = $("shadow-threads");
+  const toggle = $("shadow-threads-toggle");
+  if (!box) return;
+  const on = !!shadowOpen && shadowThreadsOn();
+  if (toggle) toggle.setAttribute("aria-pressed", on ? "true" : "false");
+  box.classList.toggle("hidden", !on);
+  if (on) {
+    globalThis.ThreadsPane?.mount(box, shadowOpen.name, {
+      api, storageKey: shadowThreadsReadKey(), remote: { machine: shadowOpen.machine },
+    });
+  } else if (box.firstChild) {
+    globalThis.ThreadsPane?.unmount();
+  }
+  if (shadowTerm) fitShadowTerm();
+}
+
+if (typeof document !== "undefined" && document.getElementById) {
+  document.getElementById("shadow-threads-toggle")?.addEventListener("click", () => {
+    try { localStorage.setItem(SHADOW_THREADS_KEY, shadowThreadsOn() ? "0" : "1"); } catch {}
+    syncShadowThreads();
+  });
+}
+
 function closeShadow() {
   shadowTicket++;
+  const threadsBox = $("shadow-threads");
+  if (threadsBox && threadsBox.firstChild) globalThis.ThreadsPane?.unmount();
   if (shadowRetry) { clearTimeout(shadowRetry); shadowRetry = null; }
   if (shadowSock) { try { shadowSock.close(); } catch {} shadowSock = null; }
   if (shadowFitWatch) { shadowFitWatch.disconnect(); shadowFitWatch = null; }

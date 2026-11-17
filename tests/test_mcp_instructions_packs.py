@@ -87,7 +87,9 @@ def test_the_threads_pack_says_a_guest_is_named_by_session_not_handle():
     body = prompt_packs.shipped("mcp-threads").body
     assert "**session name**" in body
     assert "no session '...' on this daemon" in body
-    assert "cannot be a guest at all" in body
+    # a session of another daemon: only qualified by its daemon (claunch-zh0l8)
+    assert "`<session>@<daemon>`" in body
+    assert "a bare handle or a remote session name without its daemon" in body
 
 
 def test_prompt_pack_reads_a_pack_and_lists_them(tmp_path, monkeypatch):

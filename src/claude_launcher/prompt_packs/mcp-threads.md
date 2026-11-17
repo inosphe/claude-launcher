@@ -149,8 +149,16 @@ The guest is named by its **session name** — the `sNNNN` short name, not the
 handle it wears in a mesh. `thread_invite` resolves it against this daemon's
 own sessions and answers `no session '...' on this daemon` for anything else,
 so a mesh handle has to be turned into a session name first (`claunch mesh
-members <mesh>` prints both columns). A remote session, or one on another
-daemon, cannot be a guest at all (claunch-u3hmg).
+members <mesh>` prints both columns). A session of another daemon is a
+guest only as `<session>@<daemon>` (for example `s29@pcB`), and only when it
+is a member of a mesh this daemon holds with a link to that daemon
+(claunch-zh0l8); a bare handle or a remote session name without its daemon
+is refused (claunch-u3hmg). Mention it the same way: `@s29@pcB`.
+
+When you are the guest of a thread kept on another daemon, its
+`guest_threads` row carries `remote: <daemon>`, and `thread_read` /
+`thread_reply` on it reach that daemon from here. Attachments do not cross,
+and `thread_uninvite` does not reach it: ask the user to remove you.
 
 A message names who it is for: `@<session>` names one session, `@all` names
 the thread's owner and every guest, `@user` names the person reading the
