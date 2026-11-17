@@ -55,13 +55,35 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture(autouse=True)
 def no_outer_test_window(monkeypatch):
-    """Each cmd_run case acquires the class it is testing."""
+    """Each cmd_run case acquires the class it is testing -- from a stub.
+
+    The real acquire asks the daemon, and this suite's home has none: since
+    the daemon-absent fallback was removed (cf534c425), every cmd_run case
+    stopped at ``cannot sweep: daemon test window unavailable`` (exit 2,
+    claunch-pw0i4). The stub hands out the grant the fallback used to --
+    same id, so ``reportable`` stays false and nothing posts to a daemon,
+    and the same worker count -- without taking the machine's OS locks. A
+    case that tests the window itself patches ``acquire`` over this one.
+    """
     for key in (
         sweep.test_window.WINDOW_GRANT_ENV,
         sweep.test_window.WINDOW_CLASS_ENV,
         sweep.test_window.WINDOW_WORKERS_ENV,
     ):
         monkeypatch.delenv(key, raising=False)
+
+    def acquire(cls, **kwargs):
+        return sweep.test_window.WindowGrant(
+            cls=cls,
+            grant_id=f"{cls}-fallback",
+            advisory_n=sweep.test_window.DEFAULT_SWEEP_WORKERS,
+            source="fallback",
+            wait_seconds=0.0,
+            session=None,
+            _owns=False,
+        )
+
+    monkeypatch.setattr(sweep.test_window, "acquire", acquire)
 
 
 @pytest.fixture(autouse=True)
@@ -606,6 +628,27 @@ def test_a_dirty_tree_refuses_to_produce_a_receipt(repo, receipts, capsys):
     assert "refusing to sweep" in err
     assert "someone_elses_wip.py" in err  # names what is in the way
     assert _check(repo, receipts) == 1, "a refused sweep must leave the gate red"
+
+
+def test_no_test_window_means_cannot_tell_and_no_receipt(
+    repo, receipts, monkeypatch, capsys
+):
+    """claunch-pw0i4: with no daemon window there is no fallback to run under.
+
+    The autouse stub hands every other case a grant; this one takes it away
+    so the refusal itself stays measured -- exit 2, the reason on stderr,
+    and no receipt for a run that never happened.
+    """
+    def unavailable(cls, **kwargs):
+        raise sweep.test_window.WindowUnavailable("daemon test window unavailable")
+
+    monkeypatch.setattr(sweep.test_window, "acquire", unavailable)
+    assert _run(repo, receipts, "--command", GREEN) == sweep.CANNOT_TELL
+    err = capsys.readouterr().err
+    assert "cannot sweep: daemon test window unavailable" in err
+
+    commit = _git(repo, "rev-parse", "master").strip()
+    assert not sweep.receipt_path(repo, commit, receipts).exists()
 
 
 def test_an_explicitly_dirty_receipt_is_still_rejected_by_the_gate(
