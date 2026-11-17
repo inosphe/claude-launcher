@@ -64,6 +64,20 @@ def no_outer_test_window(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def local_sweep_grant(monkeypatch):
+    """The isolated home has no daemon, so the real ``acquire`` raises
+    ``WindowUnavailable`` (claunch-kfjq4 removed the OS-lock fallback) and
+    ``cmd_run`` exits 2 before it runs anything. These cases test the sweep,
+    not the window: hand them a grant that needs no daemon. Cases that test
+    the acquire path replace ``acquire`` themselves, after this fixture."""
+
+    def acquire(cls, **kwargs):
+        return sweep.test_window.WindowGrant(cls, "g-local", 1, "test", 0.0, None)
+
+    monkeypatch.setattr(sweep.test_window, "acquire", acquire)
+
+
 def _load():
     """``tools/`` is not a package -- load the script the way a script is."""
     spec = importlib.util.spec_from_file_location("sweep", SWEEP)
@@ -684,8 +698,11 @@ def test_parse_skips_names_each_skipped_node_and_its_reason(tmp_path):
     report = tmp_path / "out" / "junit.xml"
     subprocess.run(
         [sys.executable, "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider",
-         f"--rootdir={tmp_path}", f"--basetemp={tmp_path / 'bt'}"],
-        cwd=str(tmp_path), env=sweep.junit_env(dict(os.environ), report),
+         "-p", "no:claunch_window", f"--rootdir={tmp_path}", f"--basetemp={tmp_path / 'bt'}"],
+        cwd=str(tmp_path),
+        env=sweep.junit_env(
+            sweep.test_window.WindowGrant("targeted", "g-local", 1, "test", 0.0, None)
+            .child_env(), report),
         capture_output=True,
     )
     assert sweep.parse_skips(report) == _SKIPS
@@ -739,7 +756,7 @@ def test_the_sweep_receipt_names_what_was_skipped(repo, receipts):
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "suite")
     command = (f'"{sys.executable}" -m pytest tests -q -p no:cacheprovider '
-               f'--basetemp="{(repo.parent / "bt").as_posix()}"')
+               f'-p no:claunch_window --basetemp="{(repo.parent / "bt").as_posix()}"')
     assert _run(repo, receipts, "--command", command) == 0
     commit = _git(repo, "rev-parse", "master").strip()
     receipt = json.loads(
