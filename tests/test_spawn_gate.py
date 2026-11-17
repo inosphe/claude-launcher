@@ -153,6 +153,73 @@ def test_a_failed_create_is_reported_as_failed(home, tmp_path):
     assert "create failed" in world.notes[0][1]
 
 
+def test_a_failed_create_can_be_retried(home, tmp_path):
+    """claunch-kt9tq: a failed create is not final -- Retry creates again."""
+    world = _World(tmp_path, fail="no session named 's7073'")
+    rid = _spawn(world)["id"]
+    asyncio.run(world.gate.approve(rid))
+    again = asyncio.run(world.gate.retry(rid))
+    assert again["status"] == "failed" and len(world.created) == 2
+    assert [f["error"] for f in again["failures"]] == ["no session named 's7073'"]
+    world.fail = ""
+    done = asyncio.run(world.gate.retry(rid))
+    assert done["status"] == "approved" and done["created"] == "new3"
+    assert "error" not in done and len(done["failures"]) == 2
+    assert "new3" in world.notes[-1][1]
+    with pytest.raises(spawn_gate.GateRefused) as err:
+        asyncio.run(world.gate.retry(rid))     # only a failed request retries
+    assert err.value.status == 409
+
+
+def test_a_retry_creates_where_the_failed_create_aimed(home, tmp_path):
+    """A root ask the deadline made as the asker's child is retried as one."""
+    world = _World(tmp_path, fail="boom")
+    rid = _spawn(world, child_spec={"task": "as a child"})["id"]
+    row = world.gate.records[rid]
+    asyncio.run(world.gate._create_from(row, "timeout", as_child=True,
+                                        setup=spawn_gate.SETUP_AGENT))
+    world.fail = ""
+    done = asyncio.run(world.gate.retry(rid))
+    assert done["created_as"] == "child" and world.created[-1][0] == {"task": "as a child"}
+
+
+def test_a_failed_create_can_be_taken_over_by_hand(home, tmp_path):
+    """Manual on a failed request reopens it held; the form links back."""
+    world = _World(tmp_path, fail="boom")
+    rid = _spawn(world)["id"]
+    asyncio.run(world.gate.approve(rid))
+    held = world.gate.manual(rid)
+    assert held["status"] == "pending" and held["hold"] == "manual"
+    assert "error" not in held and held["failures"][0]["error"] == "boom"
+    assert "taken over by hand" in world.notes[-1][1]
+    linked = world.gate.link(rid, "by-hand", "root")
+    assert linked["status"] == "approved" and linked["created"] == "by-hand"
+
+
+def test_a_failed_resume_can_be_retried_or_spawned_instead(home, tmp_path):
+    world = _World(tmp_path)
+
+    async def broken(name):
+        raise RuntimeError("pty gone")
+
+    good = world.mgr.respawn_async
+    world.mgr.respawn_async = broken
+    rid = _resume(world)["id"]
+    assert asyncio.run(world.gate.approve(rid))["status"] == "failed"
+    assert asyncio.run(world.gate.retry(rid))["status"] == "failed"
+    world.mgr.respawn_async = good
+    assert asyncio.run(world.gate.retry(rid))["status"] == "approved"
+
+    world.mgr._sessions["old"].exited = True
+    world.mgr.respawn_async = broken
+    two = _resume(world)["id"]
+    asyncio.run(world.gate.approve(two))
+    with pytest.raises(spawn_gate.GateRefused):
+        world.gate.manual(two)                 # manual is for spawn requests
+    moved = world.gate.spawn_instead(two)
+    assert moved["status"] == "spawned" and world.gate.get(moved["followup"])["kind"] == "spawn"
+
+
 def test_reject_creates_nothing(home, tmp_path):
     world = _World(tmp_path)
     rid = _spawn(world)["id"]
@@ -545,10 +612,13 @@ def test_the_routes_list_extend_and_settle(home, tmp_path):
 
             assert (await client.post(f"/api/spawn-requests/{one}/reject",
                                       headers=AUTH)).status == 409
+            # retry answers only a failed request (claunch-kt9tq)
+            assert (await client.post(f"/api/spawn-requests/{one}/retry",
+                                      headers=AUTH)).status == 409
             # an agent cannot answer, not even the asker; it may withdraw its own
             three = gate.submit_spawn(session="op", spec=dict(SPEC), reason="r")["id"]
             agent = {**AUTH, "X-Claunch-Actor": "agent:op"}
-            for verb in ("approve", "extend", "manual", "reject"):
+            for verb in ("approve", "extend", "manual", "reject", "retry"):
                 assert (await client.post(f"/api/spawn-requests/{three}/{verb}",
                                           headers=agent)).status == 403
             resp = await client.post(f"/api/spawn-requests/{three}/withdraw",

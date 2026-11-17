@@ -70228,6 +70228,17 @@ function notify(title, sub, opts) {
   }
   node.appendChild(el("div", "notice-title", title));
   if (sub) node.appendChild(el("div", "notice-sub", sub));
+  // `actions(key)`: presses the card carries besides its own click (a failed
+  // spawn request's Retry / Manual, claunch-kt9tq). They answer something,
+  // so a press does not also count as the card's click.
+  if (typeof o.actions === "function") {
+    const row = el("div", "gate-actions");
+    for (const btn of o.actions(key) || []) {
+      btn.addEventListener("click", (ev) => { if (ev && ev.stopPropagation) ev.stopPropagation(); });
+      row.appendChild(btn);
+    }
+    node.appendChild(row);
+  }
   // A card about one session (a QA request) opens it: the reader's next
   // move is that session's pane, and the click puts the card away as well.
   node.title = o.session ? sessionInfoTooltip(o.session, `open ${o.session}`)
@@ -74774,11 +74785,84 @@ async function spawnGatePost(rec, verb, btn, body) {
     notify("세션 생성 완료 · 게스트 초대 실패", settled.on_created.error || "unknown error",
       { source: "page", kind: "warn", sticky: true });
   }
-  if (settled.status === "failed") {
-    notify(rec.kind === "resume" ? `resume of ${rec.target} failed` : "session create failed",
-      settled.error || "unknown error", { source: "page", kind: "warn", sticky: true });
-  }
+  if (settled.status === "failed") spawnGateFailedNotify(settled.id ? settled : rec, settled.error);
   return settled;
+}
+
+/* Failures nobody pressed for on this page -- the deadline's create, or a
+   press in another browser -- get the same card when the poll first sees
+   them (claunch-kt9tq). The first answer only remembers what is there: a
+   failure from before the page opened is in the history, not news. Keyed
+   by id and the failure count, so a retry that fails again is news too. */
+let spawnGateFailedIds = null;
+function spawnGateFailedSeen(all) {
+  const failed = (all || []).filter((r) => r.status === "failed");
+  const mark = (r) => `${r.id}:${(r.failures || []).length}`;
+  if (spawnGateFailedIds === null) {
+    spawnGateFailedIds = new Set(failed.map(mark));
+    return;
+  }
+  for (const rec of failed) {
+    const id = mark(rec);
+    if (spawnGateFailedIds.has(id)) continue;
+    spawnGateFailedIds.add(id);
+    if (!notices.has(`spawn-failed-${rec.id}`)) spawnGateFailedNotify(rec, rec.error);
+  }
+}
+
+/* A request whose create (or resume) failed is not final (claunch-kt9tq):
+   its card offers Retry -- the same answer again -- and Manual, the form
+   seeded with the request, which reopens it held until the form's create
+   links back. A failed resume offers Retry and New session. One card per
+   request: a second failure replaces the first. */
+function spawnGateFailedNotify(rec, error) {
+  const key = `spawn-failed-${rec.id}`;
+  if (spawnGateFailedIds) spawnGateFailedIds.add(`${rec.id}:${(rec.failures || []).length}`);
+  const resume = rec.kind === "resume";
+  return notify(resume ? `resume of ${rec.target} failed` : "session create failed",
+    error || rec.error || "unknown error", {
+      source: "page", kind: "warn", sticky: true, key,
+      actions: (cardKey) => {
+        const out = [];
+        const add = (label, cls, title, run) => {
+          const btn = el("button", "wf-btn" + (cls ? ` ${cls}` : ""), label);
+          btn.type = "button";
+          btn.title = title;
+          btn.addEventListener("click", async () => {
+            const settled = await run(btn);
+            // A retry that failed again has already replaced this card (same
+            // key) with the new error; only an answer that took puts it away.
+            if (settled && settled.status !== "failed") dismissNotice(cardKey);
+            if (settled) refreshSpawnGate();
+          });
+          out.push(btn);
+        };
+        add("Retry", "approve",
+          resume ? `relaunch ${rec.target} on its own conversation again`
+            : "create the session again from this request, as it was approved",
+          (btn) => spawnGatePost(rec, "retry", btn));
+        if (resume) {
+          add("New session", "",
+            "leave it exited and ask for a new session from the fallback instead",
+            (btn) => spawnGatePost(rec, "spawn", btn));
+        } else {
+          add("Manual", "",
+            "open the form filled with this request, edit it and create it yourself — " +
+              "the request reopens and waits, clock paused, until you create it or reject it",
+            async (btn) => {
+              const settled = await spawnGatePost(rec, "manual", btn);
+              if (settled) {
+                // Reopened: the request's own card (held) answers it now.
+                dismissNotice(cardKey);
+                if (noticePanelOpen()) noticePanelToggle(false);
+                await spawnGateManual(settled);
+              }
+              return settled;
+            });
+        }
+        return out;
+      },
+    });
 }
 
 /* Manual: the form, filled with the request's spec — every answer it
@@ -74968,6 +75052,7 @@ async function refreshSpawnGate() {
     (r) => r.status === "pending"
   );
   gateHistorySync("spawn", pending, body && body.requests);
+  spawnGateFailedSeen(body && body.requests);
   const seen = new Set();
   for (const rec of pending) {
     const key = SPAWN_GATE_PREFIX + rec.id;

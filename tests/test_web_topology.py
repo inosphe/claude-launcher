@@ -824,6 +824,7 @@ BROWSER_CHECKS = [
         "ptyhostsetting_browser.cjs",
         "modelpricesinput_browser.cjs",
         "spawngate_browser.cjs",
+        "spawnfailed_browser.cjs",
         "fleetproposal_browser.cjs",
         "fleetpreflight_browser.cjs",
         "fleetstatus_browser.cjs",
