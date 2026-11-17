@@ -1188,8 +1188,8 @@ class Cflow2Clock:
 
     def perform_restart(self, cwd: str, scope: str, action: Dict[str, Any]) -> List[Notice]:
         """Run one claimed restart and record it. Blocking. The command runs
-        with the driver's ``CLAUNCH_SESSION`` so a ``claunch daemon restart``
-        inside it goes through the web UI's approval gate."""
+        with the driver's ``CLAUNCH_SESSION`` and the RestartClock marker so
+        a managed run's restart goes through the web UI's approval gate."""
         session = str(action.get("driver") or _name(scope))
         runner = self.restart_runner
         if runner is None:

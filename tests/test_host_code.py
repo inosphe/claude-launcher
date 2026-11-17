@@ -335,6 +335,9 @@ class _Daemon:
         self.check = check
         self.restarts = []
 
+    def status(self):
+        return None
+
     def diagnose(self, **kw):
         return {"state": self.SERVING}
 
@@ -428,3 +431,16 @@ def test_the_client_check_reuses_the_callers_diagnosis(monkeypatch):
     report = {"state": daemon_client.SERVING, "base_url": "http://127.0.0.1:1"}
     assert daemon_client.restart_check(report) == {"stale": False}
     assert seen == ["http://127.0.0.1:1", "/api/daemon/restart-check"]
+
+
+@pytest.mark.parametrize("keep_stale, expected", [(False, 2), (True, 0)])
+def test_force_serving_respects_stale_host_guard(monkeypatch, capsys, keep_stale, expected):
+    from claude_launcher import cli_sessions
+
+    fake = _Daemon(STALE_CHECK)
+    monkeypatch.setattr(cli_sessions, "daemon_client", fake)
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    assert cli_sessions._cmd_daemon(_args(force=True, keep_stale_host=keep_stale)) == expected
+    assert len(fake.restarts) == int(keep_stale)
+    if not keep_stale:
+        assert "refused" in capsys.readouterr().err

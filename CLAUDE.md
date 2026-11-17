@@ -97,10 +97,9 @@
   **에이전트 세션은 이 명령을 직접 실행할 권한이 없다.** README, `--help`,
   다른 `claunch` 명령이 출력하는 힌트("restart the daemon to apply" 등)에서
   이 명령을 보더라도 실행하지 않고 사용자에게 재기동을 요청한다.
-- CLI가 `restart`에 한해 이 구분을 강제한다: 관리 세션 안(`CLAUNCH_SESSION`이
-  설정된 셸)에서 실행하면 즉시 재기동하지 않고 웹 UI의 승인 게이트에 요청을
-  올리며, 사용자가 승인·거절한다(무응답은 제한 시간 뒤 승인으로 간주된다,
-  `daemon/restart_gate.py`). `stop`에는 게이트가 없어 세션 안에서도 즉시
+- CLI는 관리 세션 셸의 `restart`를 오류와 함께 거부한다. 데몬의 RestartClock이
+  관리 세션 범위에서 실행하는 워크플로 재기동은 웹 UI 승인 게이트로 전달된다
+  (`daemon/restart_gate.py`). `stop`에는 게이트가 없어 세션 안에서도 즉시
   데몬을 내리므로 에이전트는 어떤 경우에도 실행하지 않는다.
 - 워크플로에서 허용되는 유일한 경로는 스텝의 `restart:` 스크립트다(이 저장소는
   `tools/restart_live.*`). 그 스크립트는 데몬의 RestartClock이 실행하며,

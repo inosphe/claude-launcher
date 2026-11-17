@@ -131,6 +131,7 @@ def test_the_record_is_on_disk_before_the_daemon_is_stopped(home, monkeypatch):
     monkeypatch.setattr(
         daemon_client, "diagnose", lambda **kw: {"state": daemon_client.SERVING}
     )
+    monkeypatch.setattr(daemon_client, "status", lambda: None)
     seen: dict = {}
 
     def _stop(*a, **kw):
@@ -174,12 +175,12 @@ def test_a_sessions_restart_never_reaches_the_immediate_path(home, monkeypatch, 
     monkeypatch.setattr(cli_sessions.time, "sleep", lambda s: None)
     monkeypatch.setenv("CLAUNCH_SESSION", "s45")
 
-    assert cli_sessions._cmd_daemon(_daemon_args()) == 1
+    assert cli_sessions._cmd_daemon(_daemon_args()) == cli_sessions.RESTART_REFUSED
 
-    assert fake.client.posted == [("/api/daemon/restart-request", {"session": "s45"})]
+    assert fake.client.posted == []
     assert fake.stop_calls == 0
     assert restart_notice.read_requests() == []
-    assert "rejected" in capsys.readouterr().err
+    assert "external terminal" in capsys.readouterr().err
 
 
 def test_a_stop_records_itself_too(home, monkeypatch):

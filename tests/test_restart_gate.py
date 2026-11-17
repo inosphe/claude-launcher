@@ -83,6 +83,9 @@ class _FakeDaemon:
         self.client = _FakeClient(record or {})
         self.stop_calls = 0
 
+    def status(self):
+        return None
+
     def diagnose(self, **kw):
         return {"state": self.state}
 
@@ -405,7 +408,7 @@ def test_a_sessions_restart_opens_the_gate_and_waits(home, monkeypatch, capsys):
     monkeypatch.setattr(cli_sessions.time, "sleep", lambda s: None)
     monkeypatch.setenv("CLAUNCH_SESSION", "s9")
 
-    assert cli_sessions._cmd_daemon(_daemon_args()) == 0
+    assert cli_sessions._gated_restart() == 0
 
     assert fake.client.posted == [("/api/daemon/restart-request", {"session": "s9"})]
     assert fake.stop_calls == 0
@@ -428,60 +431,24 @@ def test_a_rejected_gate_is_reported_and_nothing_dies(home, monkeypatch, capsys)
     monkeypatch.setattr(cli_sessions.time, "sleep", lambda s: None)
     monkeypatch.setenv("CLAUNCH_SESSION", "s9")
 
-    assert cli_sessions._cmd_daemon(_daemon_args()) == 1
+    assert cli_sessions._gated_restart() == 1
     assert fake.stop_calls == 0
     assert "rejected" in capsys.readouterr().err
 
 
-def test_a_session_restarting_an_absent_daemon_starts_it(home, monkeypatch, capsys):
-    """A restart with no daemon is a start on the immediate path, and stays
-    one here — there is no daemon to host a gate."""
+@pytest.mark.parametrize("flags", [{}, {"force": True}, {"all": True}])
+def test_session_restart_is_refused_before_any_daemon_action(home, monkeypatch, capsys, flags):
     from claude_launcher import cli_sessions
-
-    fake = _FakeDaemon(state=NOT_RUNNING)
+    fake = _FakeDaemon()
     monkeypatch.setattr(cli_sessions, "daemon_client", fake)
     monkeypatch.setenv("CLAUNCH_SESSION", "s9")
-
-    assert cli_sessions._cmd_daemon(_daemon_args()) == 0
-    assert fake.client.posted == []
+    args = _daemon_args()
+    for key, value in flags.items():
+        setattr(args, key, value)
+    assert cli_sessions._cmd_daemon(args) == cli_sessions.RESTART_REFUSED
     assert fake.stop_calls == 0
-    assert "daemon started" in capsys.readouterr().out
-
-
-def test_a_sessions_force_stands_down_into_the_gate(home, monkeypatch, capsys):
-    """``--force`` against a daemon that answers lands in the gate too.
-
-    ``_force_replace`` re-diagnoses before ending anything, and a daemon that
-    answers sends it down "the ordinary way" -- which, inside a session, is
-    the gate. That hand-off is a second door into ``_gated_restart``, reached
-    by a flag whose own docstring says it does not pass through here, so it is
-    pinned separately from the plain restart above.
-
-    It was covered by accident until 2026-08-27 and by nothing after:
-    ``tests/test_daemon_wedge.py`` drove this line only because
-    ``CLAUNCH_SESSION`` happened to be set in the process running the suite,
-    which made three of its tests fail inside a claunch session and pass
-    outside one (``claunch-uf7m``). That module now declares the immediate
-    path, so this is where the session half of the stand-down lives.
-    """
-    from claude_launcher import cli_sessions
-
-    fake = _FakeDaemon(record={"id": "g4", "session": "s9", "deadline": _future()})
-    fake.client.record["status"] = "approved"
-    monkeypatch.setattr(cli_sessions, "daemon_client", fake)
-    monkeypatch.setattr(cli_sessions.time, "sleep", lambda s: None)
-    monkeypatch.setenv("CLAUNCH_SESSION", "s9")
-
-    args = _daemon_args()          # _daemon_args pins force=False positionally
-    args.force = True
-
-    assert cli_sessions._cmd_daemon(args) == 0
-
-    err = capsys.readouterr().err
-    assert "no force needed" in err                 # force stood down
-    assert "restart requested by session s9" in err  # ...into the gate
-    assert fake.client.posted == [("/api/daemon/restart-request", {"session": "s9"})]
-    assert fake.stop_calls == 0                      # nothing died on the spot
+    assert fake.client.posted == []
+    assert "external terminal" in capsys.readouterr().err
 
 
 def test_a_human_shell_stays_on_the_immediate_path(home, monkeypatch, capsys):
@@ -1124,7 +1091,7 @@ def test_the_cli_sends_the_reason_and_prints_it(home, monkeypatch, capsys):
     monkeypatch.setenv("CLAUNCH_SESSION", "s9")
 
     args = _daemon_args(reason="  3 merges are not served  ")
-    assert cli_sessions._cmd_daemon(args) == 0
+    assert cli_sessions._gated_restart(args.reason) == 0
     assert fake.client.posted == [(
         "/api/daemon/restart-request",
         {"session": "s9", "reason": "3 merges are not served"},
@@ -1178,7 +1145,7 @@ def test_the_cli_waits_out_a_deadline_the_operator_extended(home, monkeypatch, c
     monkeypatch.setattr(cli_sessions.time, "sleep", lambda s: real_sleep(0.4))
     monkeypatch.setenv("CLAUNCH_SESSION", "s9")
 
-    assert cli_sessions._cmd_daemon(_daemon_args()) == 0
+    assert cli_sessions._gated_restart() == 0
     err = capsys.readouterr().err
     assert "extended the request" in err
     assert "no answer before the deadline" not in err, (
@@ -1382,7 +1349,7 @@ def test_the_cli_sends_with_pty_host_through_the_gate(home, monkeypatch, capsys)
     monkeypatch.setattr(cli_sessions.time, "sleep", lambda s: None)
     monkeypatch.setenv("CLAUNCH_SESSION", "s9")
 
-    assert cli_sessions._cmd_daemon(_daemon_args(with_pty_host=True)) == 0
+    assert cli_sessions._gated_restart(with_pty_host=True) == 0
     assert fake.client.posted == [(
         "/api/daemon/restart-request", {"session": "s9", "pty_host": "full"},
     )]
@@ -1424,3 +1391,43 @@ def test_the_with_pty_host_flag_parses():
     args = cli.build_parser().parse_args(["daemon", "restart", "--with-pty-host"])
     assert args.with_pty_host is True
     assert cli.build_parser().parse_args(["daemon", "restart"]).with_pty_host is False
+
+@pytest.mark.parametrize("current,target", [("gil", True), ("free-threaded", False)])
+@pytest.mark.parametrize("answer,expected", [("y", 0), ("n", 3), ("", 3)])
+def test_restart_confirms_interpreter_build_change(home, monkeypatch, capsys, current, target, answer, expected):
+    from claude_launcher import cli_sessions
+
+    fake = _FakeDaemon()
+    fake.status = lambda: {"gil": {"build": current}}
+    monkeypatch.setattr(cli_sessions, "daemon_client", fake)
+    monkeypatch.setattr(cli_sessions.sysconfig, "get_config_var", lambda name: target)
+    monkeypatch.setattr("builtins.input", lambda prompt: answer)
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    assert cli_sessions._cmd_daemon(_daemon_args()) == expected
+    assert fake.stop_calls == (1 if answer == "y" else 0)
+    assert "warning:" in capsys.readouterr().err
+
+
+def test_restart_same_build_does_not_prompt(home, monkeypatch):
+    from claude_launcher import cli_sessions
+
+    fake = _FakeDaemon()
+    fake.status = lambda: {"gil": {"build": "gil"}}
+    monkeypatch.setattr(cli_sessions, "daemon_client", fake)
+    monkeypatch.setattr(cli_sessions.sysconfig, "get_config_var", lambda name: False)
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("unexpected prompt"))
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    assert cli_sessions._cmd_daemon(_daemon_args()) == 0
+    assert fake.stop_calls == 1
+
+@pytest.mark.parametrize("flag", ["force", "all"])
+def test_clock_marker_does_not_allow_force_or_all_from_session(home, monkeypatch, flag):
+    from claude_launcher import cli_sessions
+    fake = _FakeDaemon()
+    monkeypatch.setattr(cli_sessions, "daemon_client", fake)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s9")
+    monkeypatch.setenv(cli_sessions.restart_notice.RESTART_CLOCK_ENV, "1")
+    args = _daemon_args()
+    setattr(args, flag, True)
+    assert cli_sessions._cmd_daemon(args) == cli_sessions.RESTART_REFUSED
+    assert fake.stop_calls == 0

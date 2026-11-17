@@ -49,6 +49,9 @@ no terminal left to read it.
 
 from __future__ import annotations
 
+# Set only on a workflow RestartClock's child command.
+RESTART_CLOCK_ENV = "CLAUNCH_RESTART_CLOCK"
+
 import asyncio
 import contextlib
 import json
