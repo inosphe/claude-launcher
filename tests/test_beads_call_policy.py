@@ -418,17 +418,22 @@ def test_the_global_flag_lists_match_what_br_itself_documents():
     shorts = set(re.findall(r"(?<![\w-])-[A-Za-z](?![\w-])", options))
     value_flags = set(re.findall(r"(--[a-z-]+) <[A-Z_]+>", options))
 
-    assert longs == set(cli_beads.BR_GLOBAL_FLAGS), (
+    # bd's globals are read too (claunch-nw6b1; tests/test_beads_bd_globals.py
+    # pins them against ``bd --help``), so br's own are the list minus those.
+    br_longs = set(cli_beads.BR_GLOBAL_FLAGS) - set(cli_beads.BD_GLOBAL_FLAGS)
+    assert longs == br_longs, (
         "br documents global options the policy does not read: "
-        f"{sorted(longs - set(cli_beads.BR_GLOBAL_FLAGS))}"
+        f"{sorted(longs - br_longs)}"
     )
     assert shorts == set(cli_beads.BR_GLOBAL_SHORT_BOOLEANS), (
         "br documents short globals the policy does not read: "
         f"{sorted(shorts - set(cli_beads.BR_GLOBAL_SHORT_BOOLEANS))}"
     )
-    assert value_flags == set(cli_beads.BR_GLOBAL_VALUE_FLAGS), (
+    br_values = (set(cli_beads.BR_GLOBAL_VALUE_FLAGS)
+                 - set(cli_beads.BD_GLOBAL_VALUE_FLAGS))
+    assert value_flags == br_values, (
         "the value-taking globals changed: "
-        f"{sorted(value_flags ^ set(cli_beads.BR_GLOBAL_VALUE_FLAGS))}"
+        f"{sorted(value_flags ^ br_values)}"
     )
     # The bundle set follows from the shorts, so a new short opens a new
     # bundle by definition -- which is why the assertion above is the one

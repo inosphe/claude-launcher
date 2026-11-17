@@ -462,17 +462,34 @@ def normalized_for_policy(words: Sequence[str]) -> Tuple[str, ...]:
 #: ``claunch beads --json delete <id>`` through, which is the same shape of
 #: hole as the two vocabularies above -- a rule that looks right and does not
 #: bite on the path callers actually take.
+#:
+#: ``bd``'s globals are here too (claunch-nw6b1, read from ``bd --help`` on
+#: 1.3.4). The two binaries coexist through the migration, and a global the
+#: policy does not know reads as the SUBCOMMAND: measured on a scratch
+#: board, ``bd --sandbox delete <id> --force`` deleted the issue for good
+#: while this policy, missing ``--sandbox``, answered no reason to refuse.
+#: A union is safe in the other direction: a bd-only global handed to br
+#: is an unknown flag br refuses on its own.
+BD_GLOBAL_FLAGS = (
+    "--database", "--directory", "--dolt-auto-commit", "--mem-profile",
+    "--cpu-profile", "--global", "--ignore-schema-skew", "--readonly",
+    "--sandbox",
+)
 BR_GLOBAL_FLAGS = (
     "--db", "--actor", "--json", "--no-daemon", "--no-auto-flush",
     "--no-auto-import", "--allow-stale", "--lock-timeout", "--no-db",
     "--verbose", "--quiet", "--no-color", "--help", "--version",
-)
+) + BD_GLOBAL_FLAGS
 
 #: The global options above that take a value in the NEXT word. Everything
 #: else is a boolean. Spelled out separately because getting one wrong moves
 #: the policy's reading of the argv by a word: treating ``--json`` as
-#: value-taking would swallow ``delete`` as its value.
-BR_GLOBAL_VALUE_FLAGS = ("--db", "--actor", "--lock-timeout")
+#: value-taking would swallow ``delete`` as its value. ``-C`` is bd's short
+#: ``--directory``; it is the one short global that takes a value.
+BD_GLOBAL_VALUE_FLAGS = (
+    "--database", "--directory", "-C", "--dolt-auto-commit", "--mem-profile",
+)
+BR_GLOBAL_VALUE_FLAGS = ("--db", "--actor", "--lock-timeout") + BD_GLOBAL_VALUE_FLAGS
 
 #: Short forms of the boolean globals. Any BUNDLE of these is also a global
 #: run of flags in br -- ``-vq``, ``-qvv``, ``-vqv`` all parse and all are
@@ -868,12 +885,15 @@ def bind_text_values(args: List[str]) -> List[str]:
 #: :func:`_positional_slots` needs from them: an option that takes a value
 #: hides the token behind it, and reading that token as a positional is how
 #: a scan goes wrong. Read against **br 0.2.14**; unchanged in **br 0.7.1**.
-GLOBAL_VALUE_OPTIONS = ("--db", "--actor", "--lock-timeout")
+#: ``bd``'s globals (1.3.4) are added for the same reason as in
+#: :data:`BR_GLOBAL_FLAGS`: an unknown value-taking global would leave its
+#: value to be read as a positional.
+GLOBAL_VALUE_OPTIONS = ("--db", "--actor", "--lock-timeout") + BD_GLOBAL_VALUE_FLAGS
 GLOBAL_FLAGS = (
     "--json", "--no-daemon", "--no-auto-flush", "--no-auto-import",
     "--allow-stale", "--no-db", "--verbose", "-v", "--quiet", "-q",
     "--no-color", "--help", "-h",
-)
+) + tuple(f for f in BD_GLOBAL_FLAGS if f not in BD_GLOBAL_VALUE_FLAGS)
 
 #: The same split for ``br create`` (``br create --help``, br 0.2.14; the
 #: options from ``--description-file`` on are br 0.7.1's).

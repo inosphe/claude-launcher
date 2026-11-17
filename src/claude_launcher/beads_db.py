@@ -84,6 +84,14 @@ BOARDS_KEY = "boards"
 #: no entry here is local, because that is what every board was before this
 #: setting existed (claunch-mfovj).
 REMOTE_KEY = "remote"
+#: board -> the loopback URL of a ``bd serve`` answering for it, under the
+#: same section (claunch-nw6b1, decision A'). An entry makes the daemon read
+#: that LOCAL board's edges through the server's bulk reads instead of one
+#: ``br dep list`` per issue; no entry keeps the ``br`` path. Only the SHAPE
+#: of the key is decided here. Who starts ``bd serve`` and so fills the entry
+#: (open decision 1), and whether a token goes with it (open decision 7),
+#: are not -- nothing in claunch writes this key yet.
+BD_SERVE_KEY = "bd_serve"
 
 
 class BoardPathError(Exception):
@@ -180,6 +188,22 @@ def _remote_section(doc: Optional[dict] = None) -> Dict[str, str]:
 def all_remote(doc: Optional[dict] = None) -> Dict[str, str]:
     """Every board this daemon reaches through a peer, board name -> machine."""
     return dict(_remote_section(doc))
+
+
+def bd_serve_url(name: str, doc: Optional[dict] = None) -> Optional[str]:
+    """The ``bd serve`` URL configured for LOCAL board ``name``, or ``None``.
+
+    ``None`` is the default and keeps that board on the ``br`` path -- the
+    same "absence means what it meant before" rule as :func:`remote_host`.
+    The value is not checked here; the reader refuses a non-loopback URL.
+    """
+    doc = store.load() if doc is None else doc
+    block = doc.get(SECTION)
+    rows = block.get(BD_SERVE_KEY) if isinstance(block, dict) else None
+    if not isinstance(rows, dict):
+        return None
+    url = rows.get(str(name or "").strip())
+    return url.strip() if isinstance(url, str) and url.strip() else None
 
 
 def remote_host(name: str, doc: Optional[dict] = None) -> Optional[str]:
