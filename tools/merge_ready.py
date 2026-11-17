@@ -814,9 +814,14 @@ def _advance_verdict(
                 if adv_src else set()
             )
             hit_tests = set(adv_tests) & cand_sel
+            # The hop starts from every advanced test module, selected or
+            # not: a selected module that imports a rewritten helper module
+            # outside the selection is read by the advance (review of
+            # 719e729f8; the base ruled it overlap, never skip).
+            tests_sel = set().union(*(adv_map[p] for p in adv_tests)) if adv_tests else set()
             hop_tests = (
-                {name for name, _, _ in ct.reached_indirectly(root, sorted(hit_tests), hit_tests)}
-                if hit_tests else set()
+                {name for name, _, _ in ct.reached_indirectly(root, adv_tests, tests_sel)}
+                if adv_tests else set()
             )
     except Exception as exc:  # the rules are a bonus answer; never break the gate
         return unsure(f"the selection rules could not run ({exc})")
@@ -846,10 +851,18 @@ def _advance_verdict(
         anchor = f"receipt {receipt.name} for the tip's tree, measured on {base[:12]}"
     lines.append(f"measured: {anchor}")
     if rerun:
-        why = (
-            f"the candidate's selection includes advanced test module(s): "
-            f"{', '.join(sorted(hit_tests))}"
-        )
+        parts = []
+        if hit_tests:
+            parts.append(
+                f"the candidate's selection includes advanced test module(s): "
+                f"{', '.join(sorted(hit_tests))}"
+            )
+        hop_hit = sorted(hop_tests & cand_sel - hit_tests)
+        if hop_hit:
+            parts.append(
+                f"selected module(s) import an advanced test module: {', '.join(hop_hit)}"
+            )
+        why = "; ".join(parts)
         if len(rerun) >= len(cand_sel):
             return overlap(why)
         return NARROW, lines + [

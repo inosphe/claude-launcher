@@ -1818,6 +1818,21 @@ def test_an_advance_through_a_rewritten_test_module_narrows_the_re_measurement(t
     ) == ["tests/test_alpha.py"]
 
 
+def test_a_selected_module_that_imports_an_advanced_test_module_is_not_skipped(tmp_path, capsys):
+    # review of 719e729f8: test_beta (selected) imports test_alpha (advanced,
+    # outside the selection). The base ruled this overlap; it must never be skip
+    repo, _ = _layout_repo(
+        tmp_path,
+        branch={"src/pkg/beta.py": "B = 2\n",
+                "tests/test_beta.py": "from test_alpha import helper\nY = 1\n"},
+        advance={"tests/test_alpha.py": "def helper(x):\n    return x\n"},
+    )
+    code, out = _advance_verdict(repo, capsys)
+    assert code == merge_ready.REMEASURE, out
+    assert "advance check: skip" not in out and "ready" not in out.splitlines()[0]
+    assert "selected module(s) import an advanced test module: tests/test_beta.py" in out
+
+
 def test_a_source_the_selection_reads_keeps_the_whole_re_measurement(tmp_path, capsys):
     # the advance rewrites a test module AND a source a selected module reads:
     # narrowing would hide the second, so it is a plain overlap
