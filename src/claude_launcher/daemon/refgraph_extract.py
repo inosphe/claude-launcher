@@ -563,7 +563,7 @@ class Scanner:
             put("qa", await asyncio.to_thread(qa_edges, questions, resolver, tally, now=now))
             put("knowledge", await asyncio.to_thread(knowledge_edges, read["knowledge"],
                                                      resolver, tally, now=now))
-            graph.count_unresolved(tally.counts, src=refgraph_store.SRC_CODE, now=now,
+            graph.count_unresolved(tally.raws, src=refgraph_store.SRC_CODE, now=now,
                                    samples=tally.samples)
             return {"added": added, "unresolved": tally.counts}
 
@@ -580,7 +580,7 @@ class Scanner:
         edges = rg.model_edges(candidates, resolver, tally, session=session,
                                segment_id=segment_id, at=now, has_code=self.graph.joined)
         added = await asyncio.to_thread(self.graph.add, edges, now=now)
-        await asyncio.to_thread(self.graph.count_unresolved, tally.counts,
+        await asyncio.to_thread(self.graph.count_unresolved, tally.raws,
                                 src=refgraph_store.SRC_MODEL, now=now, samples=tally.samples)
         return {"added": added, "unresolved": tally.counts}
 

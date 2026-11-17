@@ -19,7 +19,9 @@ is a no-op (the unique index), and a retraction is a new row with ``rel``
 ``(from, rel, to, src)`` is a retraction.
 
 Strings an extractor found but could not confirm in their own store are not
-edges; they are counted per kind and day in ``unresolved``.
+edges; they are counted per kind and day in ``unresolved``. Each distinct
+string counts once a day (``unresolved_seen`` holds the strings already
+counted), because a pass reads most sources whole again.
 
 ``cursors`` holds each extractor's place (a timestamp, a commit, an offset)
 so a pass reads only what is new.
@@ -67,6 +69,13 @@ CREATE TABLE IF NOT EXISTS unresolved (
     count INTEGER NOT NULL DEFAULT 0,
     sample TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (day, src, kind)
+);
+CREATE TABLE IF NOT EXISTS unresolved_seen (
+    day TEXT NOT NULL,
+    src TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    raw TEXT NOT NULL,
+    PRIMARY KEY (day, src, kind, raw)
 );
 CREATE TABLE IF NOT EXISTS cursors (
     name TEXT PRIMARY KEY,
@@ -155,20 +164,30 @@ class Graph:
         return self.add([{**edge, "rel": RETRACT + edge["rel"], "evidence": evidence,
                           "at": now}], now=now)
 
-    def count_unresolved(self, counts: Dict[str, int], *, src: str, now: float,
-                         samples: Optional[Dict[str, str]] = None) -> None:
-        """Add ``counts`` (kind -> number) to today's unresolved tally."""
+    def count_unresolved(self, raws: Dict[str, Iterable[str]], *, src: str, now: float,
+                         samples: Optional[Dict[str, str]] = None) -> Dict[str, int]:
+        """Add the strings in ``raws`` (kind -> unresolved strings) to the
+        day's tally, each distinct string once a day. Returns how many were
+        new per kind."""
         day = day_of(now)
         samples = samples or {}
+        added: Dict[str, int] = {}
         with self._db.write() as db:
-            for kind, n in counts.items():
+            for kind, items in raws.items():
+                n = 0
+                for raw in set(str(r) for r in items):
+                    n += db.execute(
+                        "INSERT OR IGNORE INTO unresolved_seen (day, src, kind, raw) "
+                        "VALUES (?, ?, ?, ?)", (day, src, kind, raw)).rowcount
                 if n <= 0:
                     continue
+                added[kind] = n
                 db.execute(
                     "INSERT INTO unresolved (day, src, kind, count, sample) VALUES (?, ?, ?, ?, ?) "
                     "ON CONFLICT(day, src, kind) DO UPDATE SET count = count + excluded.count, "
                     "sample = CASE WHEN sample = '' THEN excluded.sample ELSE sample END",
-                    (day, src, kind, int(n), str(samples.get(kind) or "")[:120]))
+                    (day, src, kind, n, str(samples.get(kind) or "")[:120]))
+        return added
 
     # cursors ------------------------------------------------------------ #
     def cursor(self, name: str) -> Any:

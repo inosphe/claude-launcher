@@ -261,19 +261,26 @@ class Resolver:
 
 
 class Tally:
-    """Unresolved strings of one pass, per kind, with one sample each."""
+    """Unresolved strings of one pass: the distinct raw strings per kind
+    (``raws``), how many that is (``counts``) and one sample each. The
+    store counts a string once per day (:meth:`Graph.count_unresolved`),
+    so a pass that reads a source whole again adds nothing it saw before."""
 
     def __init__(self) -> None:
-        self.counts: Dict[str, int] = {}
+        self.raws: Dict[str, set] = {}
         self.samples: Dict[str, str] = {}
 
+    @property
+    def counts(self) -> Dict[str, int]:
+        return {k: len(v) for k, v in self.raws.items()}
+
     def miss(self, kind: str, raw: str) -> None:
-        self.counts[kind] = self.counts.get(kind, 0) + 1
-        self.samples.setdefault(kind, raw)
+        self.raws.setdefault(kind, set()).add(str(raw))
+        self.samples.setdefault(kind, str(raw))
 
     def merge(self, other: "Tally") -> None:
-        for k, n in other.counts.items():
-            self.counts[k] = self.counts.get(k, 0) + n
+        for k, v in other.raws.items():
+            self.raws.setdefault(k, set()).update(v)
             self.samples.setdefault(k, other.samples.get(k, ""))
 
 

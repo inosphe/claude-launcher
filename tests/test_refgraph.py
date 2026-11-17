@@ -73,8 +73,9 @@ def test_between_and_stats_count_by_src_and_rel(graph):
                rg.edge("a:1", "fixes", "b:2", at=NOW + 20, src="model", conf=0.5, quote="q"),
                rg.edge("a:1", "mentions", "b:4", at=NOW + 99999)], now=NOW)
     assert len(graph.between(NOW, NOW + 100)) == 3
-    graph.count_unresolved({"issue": 2, "commit": 1}, src="code", now=NOW, samples={"issue": "x-zzz"})
-    graph.count_unresolved({"issue": 1}, src="code", now=NOW)
+    graph.count_unresolved({"issue": ["x-zzz", "x-yyy"], "commit": ["abc1234"]}, src="code",
+                           now=NOW, samples={"issue": "x-zzz"})
+    graph.count_unresolved({"issue": ["x-www"]}, src="code", now=NOW)
     st = graph.stats(NOW, NOW + 100)
     assert st["edges"] == {"code": {"mentions": 2}, "model": {"fixes": 1}}
     tally = {(u["src"], u["kind"]): u["count"] for u in st["unresolved"]}
@@ -390,8 +391,15 @@ def test_scan_records_and_counts(graph):
     assert out["unresolved"] == {"issue": 1}
     # a second pass records nothing new
     assert sum(run(scanner.scan(now=NOW + 1))["added"].values()) == 0
+    # ... and the same unresolved string is not counted again that day
+    for i in range(4):
+        run(scanner.scan(now=NOW + 2 + i))
     st = graph.stats(NOW - 10, NOW + 10)
-    assert st["unresolved"][0]["count"] == 2 and st["unresolved"][0]["sample"] == "claunch-nope"
+    assert st["unresolved"][0]["count"] == 1 and st["unresolved"][0]["sample"] == "claunch-nope"
+    # a new day counts it again
+    run(scanner.scan(now=NOW + 86400))
+    st = graph.stats(NOW + 86400 - 10, NOW + 86400 + 10)
+    assert st["unresolved"][0]["count"] == 1
 
 
 def test_record_model_through_scanner(graph):
