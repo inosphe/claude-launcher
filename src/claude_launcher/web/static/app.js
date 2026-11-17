@@ -208,6 +208,10 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   // Every other control of a tile's header: the press is carried to that
   // session's own screen and made there, on the control it copies.
   forward: (name, id, value) => forwardHeaderPress(name, id, value),
+  // Whether this page's own session screen holds `name`'s size: a tile opened
+  // on the same session takes the size from it, since both are this reader's
+  // (th-0cdcb8 m-9bbe2df7 「canvas 세션의 tile window에서 ownership을」).
+  screenHoldsSize: (name) => screenHoldsSize(name),
   // The ceiling the canvas sizes its budget against (contract 2.1 「Tmax」),
   // read from the daemon's last `/api/daemon` answer. A page that has not read
   // one yet answers 16, which is the daemon's own default.
@@ -256,6 +260,15 @@ function forwardHeaderPress(name, id, value) {
    session name are here: the rest of the header's controls read `currentName`
    and would act on the session screen's session from a tile, so a tile opens
    the session screen for those instead (canvas-page.js). */
+/* Whether the session screen is attached to `name` and holds its size: the
+   size a canvas tile on the same session may take without asking anybody,
+   because both viewers are this page. Another tab, another machine or a
+   `claunch attach` is contention, and that is the tile's take-size button. */
+function screenHoldsSize(name) {
+  return !!name && currentName === name && !!ws && ws.readyState === WebSocket.OPEN
+    && sizeOwner;
+}
+
 function tileSessionAction(verb, name) {
   if (!name) return undefined;
   switch (verb) {
@@ -280,6 +293,7 @@ function tileSessionAction(verb, name) {
                  reach its PTY (contract 2.4 「입력」)
      fontSize()  the tile's text size in px (its head's pill; the page's own
                  size until the reader moves it)
+     sizeChip()  repaint the tile's take-size button (owner/held changed)
 
    The size ownership is the tile's (`owner`/`held`, set by the frames its
    TermView reads), and starts at "not the owner": nothing is claimed before
@@ -325,6 +339,8 @@ function canvasTileTerminal(spec) {
     owner: { get: () => owner, set: (v) => { owner = !!v; } },
     held: { get: () => held, set: (v) => { held = !!v; } },
     applying: () => applying,
+    // The tile's take-size button, after a steal changed who holds the size.
+    sizeChip: () => { if (typeof s.sizeChip === "function") s.sizeChip(); },
     canFit: () => !!term.element && s.host.clientWidth > 0 && s.host.clientHeight > 0,
     onScreen: () => s.host.clientWidth > 0 && s.host.clientHeight > 0,
   });
