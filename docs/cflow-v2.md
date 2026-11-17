@@ -1612,6 +1612,16 @@ body:
               seconds: 14400
 ```
 
+`improv-worker-v2`는 side 런을 하나 더 선언한다: `review: review-request-v2`. 세션
+헤더의 「⚖ review」 버튼(`POST /api/cflow2/review-request`, claunch-72cmk.1)이 그것을
+띄운다. 그 런은 procedure `review-request`(`review-request-common`) 하나를 부른다 —
+리뷰어 확보 작업 뒤 데몬의 wait probe `claunch cflow2 pre-review --phase manual`이
+`사전 리뷰 — <이슈>` 쓰레드를 열거나 재사용해 리뷰어를 초대하고 @멘션으로 계획을
+보낸다. side 런이라 메인 런이 게이트·plan 대기에 서 있어도 돈다. 메인 런이 없거나
+끝났으면, 또는 같은 side가 살아 있으면 시작이 거절되고 페이지가 그 사유를 알림으로
+올린다. 시작 입력 `initial_reviewer`가 켜진 런은 같은 procedure를 plan-wait 직전과
+코딩 승인 게이트 직전에 부른다(claunch-72cmk).
+
 **요청과 응답.** 신호에는 요청과 응답을 잇는 번호가 없다. 응답을 기다리던
 `wait`가 응답 없이 끝나면(timeout 뒤 사람이 진행을 고른 경우) 그 뒤에 온 응답은
 다음 요청의 `wait`를 바로 풀 수 있다. 그래서 요청하는 노드는 요청을 쓰기 전에 응답

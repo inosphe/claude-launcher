@@ -483,7 +483,8 @@ def test_stack_v2_and_worker_wiring():
     assert stack.meta["collections"]["landing"]["lifecycle"]["reset_at"] == ["cut"]
     assert [f.code for f in check.check(stack)] == ["unbounded-visits"]
     worker = runtime.load_definition("improv-worker-v2")
-    assert worker.meta["sides"] == {"stack": "stack-v2"}
+    # review: the session header's review request button (claunch-72cmk.1)
+    assert worker.meta["sides"] == {"stack": "stack-v2", "review": "review-request-v2"}
     assert "signals" in worker.meta["collections"]
     assert not check.errors(worker)
     wait = next(n for n in worker.nodes.values() if n.label == "cut-wait"

@@ -848,6 +848,15 @@
            a board is written. -->
       <button id="term-beadstreebtn" class="term-btn split-btn" type="button" aria-pressed="false"
               title="the beads issues this session and its child sessions hold, as a tree">🗂 beads</button>
+      <!-- Review request (claunch-72cmk.1): one press ensures a reviewer
+           (the improv-worker-v2 reviewer-ensure steps), and the daemon opens
+           or reuses the '사전 리뷰 — <issue>' thread, invites the reviewer and
+           mentions it with the plan. It starts the main run's side run
+           'review' (review-request-v2, POST /api/cflow2/review-request), so
+           it works while the run stands at a gate. Without a running cflow
+           run the press is refused and the reason is put up as a notice. -->
+      <button id="term-reviewreq" class="term-btn" type="button"
+              title="review request: ensure a reviewer, invite it into the pre-review thread and ask it to review the plan (needs a running improv-worker-v2 run)">⚖ review</button>
       <button id="term-details" class="term-btn" type="button" aria-pressed="false"
               title="this session's metadata and workflow">ⓘ details</button>
     </div>

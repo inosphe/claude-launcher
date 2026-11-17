@@ -524,6 +524,8 @@ CHECKS = [
         "optionalgate_check.js",
         "leaderfault_check.js",
         "faultreset_check.js",
+        # the session header's review request button (claunch-72cmk.1)
+        "reviewreq_check.js",
         "restartgate_check.js",
         "restartprofile_check.js",
         "workspacegate_check.js",

@@ -1,0 +1,39 @@
+cflow: 2
+name: review-request-v2
+description: >-
+  리뷰 요청 한 번(claunch-72cmk.1): 리뷰어를 확보하고(없으면 자식 리뷰어를 세운다 —
+  improv-worker-v2의 reviewer-ensure와 같은 지문), 드라이버의 `사전 리뷰 — <이슈>`
+  쓰레드를 열거나 재사용해 리뷰어를 초대한 뒤 @멘션으로 지금의 계획 리뷰를 요청한다.
+  세션 헤더의 「리뷰 요청」 버튼이 improv-worker-v2의 side 런(`review`)으로 띄운다.
+
+# 절차의 정본은 review-request-common의 procedure review-request다. 이 워크플로는
+# 그것을 side 런으로 띄우기 위한 래퍼이고, call 하나만 둔다(relay-demo-v2와 같은 형태).
+# side 런이라 메인 런이 게이트·plan 대기에 서 있어도 돈다(docs/cflow-v2.md 2.9).
+# 단계·규칙을 고칠 때는 review-request-common.yaml만 고친다.
+
+include: [review-request-common]
+
+inputs:
+  issue:
+    type: string
+    label: 이슈
+    help: 사전 리뷰 쓰레드 제목(`사전 리뷰 — <이슈>`)과 요청 본문이 가리키는 이슈. 비우면 세션 이름으로 쓰레드를 찾는다
+    default: ""
+  reviewer_route:
+    type: string
+    label: 리뷰어 라우팅
+    help: reviewer-ensure가 자식 리뷰어를 세울 때의 profile 또는 티어(improv-worker-v2의 같은 이름 입력). 비우면 설정 페이지 slot, 그것도 없으면 이 세션의 profile
+    default: ""
+
+data:
+  # reviewer-ensure-steps가 읽는 주 이슈 자리(improv-worker-v2의 data.claim과 같은 모양).
+  # 이 런에는 귀속 단계가 없어 시작 입력 issue가 그 값이다 — pre-review 명령은
+  # 이것이 비면 CFLOW_IN_ISSUE를 읽는다.
+  claim: {issue: null, how: null}
+  pre_review: {code: null, reviewer: null, profile: null}
+  pre_review_req: {exit: null, output: null, undecided: null}
+
+body:
+  id: review-request
+  call: review-request
+  with: {phase: manual, ensure: true}

@@ -34,7 +34,7 @@ filter_roles:
 default_child_cflow: improv-worker-v2
 
 # self-improve는 공용 라이브러리의 프로시저다(claunch-c4e6f.1).
-include: [improv-common, self-improve-common]
+include: [improv-common, self-improve-common, review-request-common]
 
 # 회차 수에 상한을 두지 않는다(claunch-0b8dx, 2026-10-07 사용자 결정): 런은
 # 배정 큐가 빌 때까지 돌고, 끝나는 조건은 settle-check의 「모든 일감 closed」다.
@@ -45,6 +45,9 @@ max_visits: 0
 # 세션 수명의 side 런(docs/cflow-v2.md 2.9). 첫 자식을 둘 때 work가 세운다.
 sides:
   stack: stack-v2
+  # 세션 헤더의 「리뷰 요청」 버튼(claunch-72cmk.1)이 띄운다: 리뷰어 확보 → 사전 리뷰
+  # 쓰레드 초대 → @멘션 요청. 메인 런이 게이트·plan 대기에 서 있어도 돈다.
+  review: review-request-v2
 
 # 이 워크플로가 세션을 세우는 라우팅 자리(claunch-cvife.1, docs/model-routing-tiers.md
 # 6절). 설정 페이지 Routing slots가 이 목록을 읽어 slot마다 profile / 티어(manual) /
@@ -149,6 +152,15 @@ routing_slots:
 #                            또는 plan-seed가 그 plan을 쓰고, plan-wait 하나가 게이트·
 #                            work 앞에서 고르지 않은 결정을 기다린다. claunch-rzepk,
 #                            claunch-jw1v2, claunch-r3j1o)
+#   (v2 전용)              -> review-request(call, review-request-common) x2,
+#                            reviewer-ensure(item 앞)
+#                            (initial_reviewer의 사전 리뷰 — item의 계획 루프 앞에서
+#                            reviewer-ensure가 리뷰어를 확보하고, plan-wait 직전과 코딩
+#                            승인 게이트 직전에 데몬의 wait probe(`claunch cflow2
+#                            pre-review`)가 `사전 리뷰 — <이슈>` 쓰레드에 초대·@멘션한다.
+#                            세션 헤더의 리뷰 요청 버튼은 같은 procedure를 side 런
+#                            review(review-request-v2)로 띄운다. claunch-72cmk,
+#                            claunch-72cmk.1)
 #   (v2 전용)              -> plan-gate-choice, plan-gate-paused
 #                            (plan 미결 해소 직후의 30초 창 — plan-wait이 통과한
 #                            자리에서 pause/skip/reject를 묻고, 무응답이면 skip과
@@ -409,6 +421,24 @@ inputs:
     # reviewer-ensure가 회차마다 읽으므로, 사람이 런 도중에 바꾸면 그 뒤에 세우는
     # 리뷰어부터 적용된다(claunch-gqgcz.1). 이미 살아 있는 리뷰어는 그대로 쓴다.
     set_by: [user]
+  # 계획 단계 리뷰(claunch-72cmk). 켜면 일감마다 계획 루프 앞에서 reviewer-ensure가
+  # 리뷰어를 확보하고(없으면 자식 리뷰어를 세운다 — 이후 착지의 peer-review도 그
+  # 리뷰어를 다시 쓴다), plan-wait 직전과 코딩 승인 게이트 직전에 데몬이 wait probe로
+  # `claunch cflow2 pre-review`를 돌려 사전 리뷰 쓰레드(`사전 리뷰 — <이슈>`, 사후
+  # `리뷰 보고 —` 쓰레드와 별도)를 열고 리뷰어를 초대한 뒤 @멘션으로 계획 리뷰를
+  # 요청한다. 리뷰어의 답을 기다리지 않는다 — work가 시작할 때 읽는다.
+  initial_reviewer:
+    type: bool
+    default: false
+    label: 계획 단계 사전 리뷰
+    group: 리뷰어
+    help: >-
+      켜면 계획을 쓴 뒤 plan 대기 직전과 코딩 승인 게이트 직전에 리뷰어(없으면 자식 리뷰어를
+      세운다)를 사전 리뷰 쓰레드에 초대하고 @멘션으로 계획 리뷰를 요청한다. 같은 계획
+      revision은 두 번 보내지 않는다. 런은 리뷰어의 답을 기다리지 않고, 구현 시작 때 워커가
+      의견을 읽고 반영 여부를 보고한다. 끄면(기본) 리뷰는 구현 뒤 peer-review 하나다
+    # item이 일감마다 읽으므로 사람이 런 도중에 켜면 다음 일감부터 적용된다.
+    set_by: [user]
   # 난이도 기반 세션 라우팅(claunch-yl0to). 켜면 coding-plan이 일감마다 난이도와
   # 위임 권장을 내고, 쉬운 일감은 이 세션의 대화를 fork한 자식이 하위 설정으로
   # 구현한다(lower-profile-delegation). 끄면 지금처럼 이 세션이 직접 구현한다.
@@ -615,6 +645,13 @@ data:
   # 쓰레드 없이 렌더된다. 초대 결과는 그 노드의 반환값으로 남는다.
   # reviewer/invited/why는 시드값 그대로 두고, 실제 값은 각 노드의 결과에 있다.
   review_thread: {thread_id: null, reviewer: null, invited: false, why: null}
+  # 사전 리뷰(claunch-72cmk, initial_reviewer): item의 pre-review-ensure가 묶는
+  # reviewer-ensure 보고 {code, reviewer, profile}. reviewer는 세션 이름이고, wait
+  # probe `claunch cflow2 pre-review`가 CFLOW_DATA_PRE_REVIEW로 읽어 초대·멘션한다.
+  pre_review: {code: null, reviewer: null, profile: null}
+  # 그 probe의 마지막 결과(`bind: pre_review_req`): {output}이면 처리됨(게시·생략·
+  # 실패 사유가 output에 있다), 판정 불가로 끝났으면 {exit, output, undecided}.
+  pre_review_req: {exit: null, output: null, undecided: null}
   # 이 회차의 성격(claunch-5h24e.1): round-kind-set이 회차 시작에 coding으로 쓰고,
   # full 회차의 round-kind가 시작 입력 round_mode(또는 auto일 때 에이전트 판정,
   # 에이전트가 위임하면 사용자 질문의 답)로
@@ -668,6 +705,24 @@ data:
   sim: {sim_id: null, run_seq: null, assessment: null, findings: null, open: null, limits: []}
 
 rules:
+  # 사전 리뷰 의견의 소비(claunch-72cmk): 요청은 답을 기다리지 않으므로, 구현을
+  # 시작하는 작업이 그 의견을 읽고 반영 여부를 보고한다. initial_reviewer가 켜진
+  # 런에서만 붙는다.
+  pre-review-consume:
+    when: "$data.inputs.initial_reviewer == true"
+    text: |
+      ── 사전 리뷰 의견을 먼저 읽는다 (initial_reviewer) ──
+      구현에 들어가기 전에 이 세션의 사전 리뷰 쓰레드를 읽는다: `thread_list`에서
+      제목이 `사전 리뷰 — <회차 이슈 id>`이고 열린 쓰레드(이 세션 소유)를 고르고
+      `thread_read`로 읽는다(데몬의 `claunch cflow2 pre-review`가 쓰는 조회 규칙과
+      같다). 리뷰어가 남긴 의견마다 반영할지 정하고, 반영하지 않는 것은 이유를 그
+      쓰레드에 `thread_reply`(reply_to로 그 의견)로 남긴다. 보고의 summary에 「사전
+      리뷰: 반영 N건 / 미반영 M건(이유) / 의견 없음」 한 줄을 넣는다. 쓰레드가 없거나
+      의견이 아직 없으면 「사전 리뷰: 의견 없음」으로 적고 진행한다 — 답을 기다리지
+      않는다. 의견이 계획 자체를 뒤집는 것이면(범위·방식이 바뀐다) 혼자 정하지 말고
+      plan 패널의 decision으로 사용자에게 묻는다.
+    why: 사용자 지시(claunch-72cmk) — 사전 리뷰는 요청만 하고 기다리지 않으므로, 의견을 읽는 자리가 구현 시작이다.
+    deliver: [work, implement]
   selected-worktree:
     when: "$data.workspace_move.worktree != null"
     text: |
@@ -3931,160 +3986,9 @@ nodes:
   reviewer-ensure:
     title: 리뷰어 확보 (없으면 자식 리뷰어를 세운다)
     prompt: |
-      다음 스텝(peer-review)의 질문이 리뷰어에게 갈 수 있는지 먼저 잰다:
-
-          claunch cflow2 responders peer-review --role reviewer
-
-      종료 코드가 판정이다 — 0이면 reviewer 그룹 중 하나가 답할 세션에
-      닿는다(자식 리뷰어, 형제 리뷰어, 조상 리뷰어 순서), 1이면 아무
-      그룹도 닿지 않는다, 2이면 재지 못했다(이 디렉터리에 v2 런이 없음,
-      roster 무응답, 세션이 팀 메시 여럿에 있는데 런이 메시를 지정하지 않음 등).
-
-      · 0 — 할 일이 없다. 출력(어느 그룹이 누구에게 닿는지와 그 관계)을
-        보고에 옮기고 넘어간다. 이 런이 앞 회차에 세운 자식 리뷰어가
-        살아 있으면 여기서 0이 나오고, 그 리뷰어를 그대로 다시 쓴다.
-        **`reviewer` 필드에는 세션 이름을 넣는다 — 핸들이 아니다**
-        (claunch-u3hmg). 명령이 출력하는 `s6535-rev` 같은 값은 메시
-        핸들이고, 손님 초대(`thread_invite`)는 세션 이름만 받는다. 핸들을
-        그대로 넘기면 초대가 `no session 's6535-rev' on this daemon`으로
-        거절된다(실측: s7358의 15:55:48 회차). 핸들에서 세션 이름을 얻는
-        길은 명부다:
-
-            claunch mesh members <이 런의 메시>
-
-        각 줄이 `핸들 역할 machine/세션 [상태]`이므로 그 줄에서 세션을 읽는다.
-        관계 주석(`s6535-rev (sibling)` 같은 것)은 보고의 산문에만 적고
-        `reviewer` 필드에는 넣지 않는다 — 필드는 값 하나이고, 거기에 설명을
-        붙이면 다음 노드가 그 문자열을 세션 이름으로 쓴다. 세션 이름을 못
-        얻으면(명부에 그 핸들이 없다) `reviewer`를 비우고 그 사실을 보고에
-        적는다 — 추측한 이름을 넣지 않는다.
-        예외: 리뷰어 slot이 profile을 정해 두었는데 0이 형제·조상 리뷰어로만
-        닿으면(자식 리뷰어 그룹이 비어 있으면) 그 리뷰어는 사람이 고른
-        profile로 서 있지 않다 — 1과 같이 자식 리뷰어를 세운다. peer-review는
-        자식 리뷰어를 먼저 묻는다. 「profile을 정해 두었는가」는 커서를
-        옮기지 않는 판정으로 잰다:
-
-            claunch route-slot resolve improv-worker-v2/reviewer --input "${data.inputs.reviewer_route}" --json --dry-run
-
-        답의 `selector`가 비어 있지 않으면 정해 둔 것이다. 이 판정에서
-        `--dry-run`을 빼지 않는다 — rotation 전략이면 커서를 옮기는 resolve가
-        아래 1의 profile 항목에서 한 번 더 불려, 스폰 한 번에 커서가 두 칸
-        움직이고 엔트리가 둘인 티어에서는 늘 같은 엔트리가 고정된다.
-      · 1 — 자식 리뷰어를 세운다. `children`으로 남은 슬롯을 본 뒤
-        MCP `spawn`(또는 `claunch spawn`)에:
-          handle: reviewer-<내 세션>  (이미 있으면 reviewer-<내 세션>-2처럼
-                  순번. `<내 세션>-rev`처럼 s+숫자로 시작하는 handle은
-                  데몬이 거절한다 — claunch-ef6m4)
-          role: reviewer
-          workflow: '-'   (내 짝 default_child_cflow는 improv-worker-v2이고
-                          그 filter_roles가 reviewer를 받지 않는다)
-          no_issue: true  (리뷰어는 일감을 갖지 않는다 — 보드의 산출물을
-                          만들지 않는 세션이다)
-          fork 없음, worktree 없음 (내 대화를 물려받은 리뷰어는 독립된
-                          눈이 아니다; 읽기만 하므로 체크아웃도 필요 없다)
-          profile: 라우팅 slot `improv-worker-v2/reviewer`로 정한다
-                   (claunch-cvife.1) — 시작 입력 reviewer_route
-                   「${data.inputs.reviewer_route}」, 비면 설정 페이지 Routing
-                   slots의 그 slot 설정, 그것도 없으면 이 세션의 profile:
-
-                       claunch route-slot resolve improv-worker-v2/reviewer --input "${data.inputs.reviewer_route}" --json
-
-                   rotation 전략이면 이 호출이 커서를 한 칸 옮기므로 스폰
-                   한 번에 한 번만 부른다(위 0의 예외 판정은 `--dry-run`이다).
-                   종료 코드 0이고 `selector`가 있으면 이 필드에 그 값을
-                   넣고, `model`이 있으면 `model` 필드에도 넣는다. `selector`가
-                   비었으면 이 필드를 넣지 않는다(내 profile·harness를
-                   물려받는다) — 그래도 `model`이 있으면 `model` 필드에는
-                   그 값을 넣는다. slot의 default가 `{model: large}`면
-                   selector는 비고 model만 오는데(claunch-diyqv), 그것이
-                   「내 profile에 large 등급」이다: `model`을 빼면 이 회차가
-                   고친 등급 정의가 스폰에 닿지 않는다. 종료 코드 1이면(쓸
-                   엔트리 없음) 리뷰어를
-                   세우지 않고 이슈에 `REVIEWER ROUTE FAILED: <error와 skipped
-                   이유>`를 남긴 뒤 스폰 거절과 같이 넘어간다 — 내 profile로
-                   대신 세우지 않는다(사람이 고른 라우팅을 바꾸는 것은 사람의
-                   몫이다). 종료 코드 2나 명령이 없으면 출력을 보고에 적고 이
-                   필드 없이 세운다. 그 밖의 이유로 profile을 고르지 않는다.
-                   `harness` 필드는 쓰지 않는다 — 데몬이 거절한다.
-          task: 아래 문안
-        task 문안(그대로 쓰되 <> 안을 채운다):
-          너는 <내 세션>의 리뷰어다 — 이 세션이 너를 세운 이유는 리뷰
-          하나다. <내 세션>의 cflow 런이 peer-review에서 질문(decide)을
-          보내면 `asks`로 열어 보고, 보드(`claunch beads comments <이슈>`)와
-          브랜치(`git log/diff <base>..<tip>`)를 직접 읽어 판정한다 —
-          목표 달성, 범위 이탈, 표적 테스트가 목표를 덮는가. 판정은 보드에
-          `REVIEWED: pass @ <tip>` 또는 `CHANGES REQUESTED @ <tip>: <무엇을>`으로
-          남기고 `answer`로 답한다(둘 다 심사한 tip을 적는다 — tip 없는
-          CHANGES REQUESTED는 워커의 착지 확인 4가 재심 대기로 읽지 못한다).
-          코드 수정·커밋·머지·이슈 생성은 하지
-          않는다; 테스트를 돌려야 하면 `$CLAUNCH_SCRATCH` 아래에 detached
-          worktree를 만들어 거기서 돌린다. 질문이 없을 때는 기다린다 —
-          같은 런의 다음 리뷰도 네게 온다.
-          보고 채널: <내 세션>은 리뷰 보고를 사용자와 함께 보는 쓰레드 하나에
-          모은다(claunch-ui7wj). 그 쓰레드는 네가 선 뒤 `review-report-thread`
-          단계가 연다. **손님 초대는 네가 답한 뒤에 온다**(claunch-u3hmg) —
-          <내 세션>은 peer-review 질문을 받아 답한 세션을 그때 손님으로
-          세우므로, 그 전까지 너는 그 쓰레드에 쓸 수 없다. 순서는 ① 보드
-          코멘트 ② `answer` ③ 초대 블록(`[claunch thread th-...] You are
-          invited ...`)이 온 뒤 `thread_reply`로 같은 판정 한 줄과 근거 요지다.
-          초대 블록이 끝내 오지 않으면 보드 코멘트와 `answer`만 남긴다 — 그것이
-          판정의 정본이다. 초대된 다음 회차부터는 그 쓰레드에 바로 적는다.
-        스폰 뒤 같은 명령을 다시 돌려 0을 확인한다(자식은 부모와 연결된
-        채 태어나므로 배선할 것이 없다). 스폰이 정책으로 거절되면
-        (`spawn.<키>`) 재시도하지 않는다 — 거절 문구를 보고에 옮기고
-        넘어간다: peer-review는 리더에게 가거나 리뷰 없이 통과한다.
-        profile을 넣은 스폰이 `spawn.allow_profile`로 거절됐을 때도
-        같다: profile 없이 다시 세우지 않는다(slot의 답은 사람이 고른
-        리뷰어다 — 다른 리뷰어로 바꾸는 것은 사람의 몫이다). 이슈에
-        `REVIEWER PROFILE REFUSED: <selector> — <거절 문구>`를 남기고,
-        보고에 그 문구와 「~/.claude-launcher/.claunch.yaml의 spawn.allow_profile을 켜거나
-        시작 입력·slot 설정을 비우면 선다」를 적는다. profile·harness 이름이 틀려
-        400으로 거절되면 그 문구도 같은 방식으로 남긴다.
-        스폰한 리뷰어의 profile·harness(`children` 출력의 그 행)를 보고에
-        적는다 — 시작 입력이 실제로 적용됐는지 되짚을 근거다.
-      · 2 — 재지 못한 것은 없는 것이 아니다. 출력이 `several meshes`면
-        리뷰어가 있는(또는 세울) 메시를 런에 지정한다 — `claunch cflow2 mesh
-        <메시>` — 그리고 다시 잰다(claunch-5itbf; 런의 질문은 그 메시로
-        나간다). 그 밖이면 한 번 더 재고, 그래도 2면 출력 그대로 보고에
-        남기고 스폰 없이 넘어간다. 넘어간 peer-review가 명단을 못 읽으면
-        review-unrouted 선택으로 온다.
-
-      ── 재활용: 앞 런의 리뷰어를 되살렸는가 (claunch-phkt1) ──
-      1이 나왔으면 스폰하기 전에 이 런의 이슈(`claunch beads comments
-      ${data.claim.issue}`)에 앞 런의 end-new-task가 남긴 `REVIEWER RECYCLE:
-      <리뷰어> resume-request <요청 id>`가 있는지 본다. 없으면 위 1대로
-      스폰한다. 있으면 MCP `resume_session`에 `request: <요청 id>`만 주어
-      처분을 읽는다:
-      · approved — 그 리뷰어가 다시 살아 있다. 응답자 명령을 다시 돌린다.
-        0이면 스폰하지 않는다(그 리뷰어는 여전히 내 직속 자식이고 role
-        reviewer다). 그래도 1이면 위 1대로 스폰한다.
-      · pending — `withdraw: true`로 요청을 거둔 뒤 위 1대로 스폰한다.
-        기다리지 않는다(되살리기는 기한이 없고, 리뷰를 그 답에 묶으면 런이
-        사람 앞에 선다). 거두지 않고 스폰하면 승인이 늦게 났을 때 리뷰어가
-        둘이 된다.
-      · rejected·failed·withdrawn·moot — 위 1대로 스폰한다.
-      어느 경우든 처분과 그 결과(재활용한 리뷰어 이름 또는 새로 세운
-      리뷰어)를 보고에 적는다. 이 절은 런마다 첫 1에서 한 번이다 — 같은
-      런의 다음 회차는 살아 있는 리뷰어로 0이 나온다.
-
-      이 런이 세운 자식 리뷰어는 런이 끝날 때까지 산다 — 재리뷰(changes
-      → work → … → peer-review)와 다음 회차의 리뷰에 다시 쓴다. 끝내는
-      자리는 settle-check다(queue-recheck가 done을 낸 뒤라 남은 리뷰가
-      없다). auto-release가 그 상태를 확인하고, 그래도 남은 리뷰어만 kill을
-      요청한다(claunch-phkt1). 거기서 끝내지 못한 리뷰어는 데몬이 종료한다 — 런이 done이
-      된 뒤 이 세션을 끝내기 직전(kill-on-end, claunch-du6mx.1), keep-alive나
-      사람의 재기동으로 이 세션이 남을 때도 런이 done이면 그때, 그리고 이
-      세션이 런 done 이외의 이유(kill, wind-down, 크래시)로 끝날 때다
-      (claunch-472wq.1; hold·pause·데몬 재기동은 종료가 아니라 리뷰어도
-      남는다). 직속 자식이고 메시 role이 reviewer인 세션만이다. 메시에 속해 있지 않은 단독
-      세션이면 1이 나오고, 스폰이 너와 자식 둘만의 메시를 연다 — 그
-      리뷰어에게도 질문은 그대로 닿는다.
+      ${frag:reviewer-ensure-steps}
     done_when: |
-      `claunch cflow2 responders peer-review --role reviewer`의 출력과 종료
-      코드가 보고에 있다. 1이었으면 스폰한 자식 리뷰어의 세션·핸들과
-      스폰 뒤 다시 잰 출력(0)이, 또는 스폰 거절 문구가 함께 있다.
-      리뷰어 slot이 profile을 정했으면 resolve 출력(source·selector·model)과 넘긴 selector와
-      스폰된 리뷰어의 profile·harness(또는 거절 문구)가 있다.
+      ${frag:reviewer-ensure-done}
     returns:
       ok: {code: int, reviewer: "str?", profile: "str?"}
     effects: [session.spawn]
@@ -6692,6 +6596,14 @@ procedures:
     params:
       verify: {type: str, default: ""}
     body:
+      # 사전 리뷰의 리뷰어 확보(claunch-72cmk, initial_reviewer): 계획 루프 밖에서
+      # 일감마다 한 번이다 — 계획 거절(reject)로 루프를 다시 돌 때마다 에이전트 턴을
+      # 쓰지 않는다. 지문은 착지의 reviewer-ensure와 같은 fragment이고, 세운 자식
+      # 리뷰어는 착지의 peer-review가 그대로 다시 쓴다(0이 나온다).
+      - cond:
+          - if: "$data.inputs.initial_reviewer == true"
+            then: {seq: [reviewer-ensure], bind: pre_review}
+          - else: []
       # 계획 → 구현 → 표적 테스트. reject(계획 거절, 위임 재작업의 reject)는
       # continue로 이 루프의 처음, 즉 계획부터 다시 돈다.
       - id: plan-work
@@ -6742,6 +6654,15 @@ procedures:
                     # 않은 것이고(없는 계획에 결정은 없다 — 세션이 열고 계획부터 다시
                     # 돈다, 사람을 세우지 않는다), 그 밖(2·빌드 결함·데몬 무응답)은
                     # 규칙 1대로 사람이 정한다.
+                    # 사전 리뷰 요청 1(claunch-72cmk): 계획을 쓴 뒤, 사용자가 plan 패널의
+                    # 결정을 내리기 전에 데몬이 리뷰어에게 계획을 보낸다. 답을 기다리지
+                    # 않는다. 같은 plan revision은 다시 보내지 않는다(pre-review 명령).
+                    - cond:
+                        - if: "$data.inputs.initial_reviewer == true"
+                          then:
+                            call: review-request
+                            with: {phase: plan, ensure: false}
+                        - else: []
                     - id: plan-wait
                       bind: plan_gate
                       wait:
@@ -6802,6 +6723,14 @@ procedures:
                         # reject: coding-approval의 reject와 같은 도착지 —
                         # 계획을 다시 쓴다.
                         window-reject: {continue: plan-work}
+                    # 사전 리뷰 요청 2(claunch-72cmk): 코딩 승인 게이트가 설 때만, 그 직전에
+                    # 한 번 더. 요청 1 뒤에 plan이 바뀌지 않았으면 명령이 생략한다.
+                    - cond:
+                        - if: "$data.inputs.initial_reviewer == true and $data.inputs.require_coding_approval == true and $data.coding_approval.decision != 'approve-always'"
+                          then:
+                            call: review-request
+                            with: {phase: approval, ensure: false}
+                        - else: []
                     - cond:
                         - if: "$data.inputs.require_coding_approval == true and $data.coding_approval.decision != 'approve-always' and $data.inputs.session_routing == true"
                           then:

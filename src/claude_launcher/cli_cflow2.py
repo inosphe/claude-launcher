@@ -1171,6 +1171,15 @@ def register(sub) -> None:
     q.add_argument("--compact", action="store_true", help="one line of JSON")
     q.set_defaults(func=_cmd_pr_preflight)
 
+    q = csub.add_parser("pre-review", help="improv-worker-v2's plan review request "
+                        "(initial_reviewer): open or reuse the driver's '사전 리뷰 — <issue>' "
+                        "thread, invite the reviewer, post the plan with @<reviewer>. Every "
+                        "handled outcome exits 0 with its reason; 2 only on an unexpected error")
+    from . import pre_review as _pre_review
+
+    _pre_review.add_arguments(q)
+    q.set_defaults(func=lambda a: _pre_review.main(args=a))
+
     q = csub.add_parser("agent-call", help="call a cflow2 agent tool (flow_status, "
                         "flow_select) as this session's agent -- the path a pi session's "
                         "claunch extension takes; prints the tool's JSON payload")
