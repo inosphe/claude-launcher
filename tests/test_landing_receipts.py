@@ -339,6 +339,11 @@ def test_processing_precedes_queued_and_deferred_requests_leave_the_denominator(
     assert view["position"] is None and view["state"] == "deferred"
     second_route = {**r, "request_id": second["request_id"], "issues": ["i2"]}
     assert receipts.project(state(lead), second_route, T + 22)["position"]["total"] == 1
+    runtime.collection_op("set", "landing", cwd=str(lead), scope="lead", now=T + 23,
+                          principal="driver", key="i1", fields={"status": "requested"})
+    resumed = receipts.project(state(lead), r, T + 24)
+    assert resumed["state"] == "unacknowledged" and resumed["expected_start"] is None
+    assert resumed["position"]["provisional"] and resumed["position"]["basis"] == "registration"
 
 
 def test_same_tip_resubmission_hides_the_previous_plan_before_routing(runs):

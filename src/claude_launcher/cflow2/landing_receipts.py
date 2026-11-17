@@ -83,6 +83,8 @@ def views(state: dict) -> list[dict]:
         statuses = {i.get("status", "requested") for i in current}
         v["queue_status"] = next((s for s in ("rejected", "deferred", "requested", "waiting", "landed")
                                   if s in statuses), "requested")
+        if (v.get("ack") or {}).get("phase") == "deferred" and v["queue_status"] != "deferred":
+            v["ack"] = None
         v["complete"] = len(current) == len(rec["rows"]) and rec.get("batch_complete", True)
         v["target"] = state.get("landing_receipt_target")
         v["pr_url"] = current[0].get("pr_url")
