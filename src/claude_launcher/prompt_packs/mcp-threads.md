@@ -181,6 +181,9 @@ thread and no session.
 - Nobody is typed into for its own message, and a name that is no
   participant of the thread is returned in `unknown_mentions` and delivered
   to nobody — check that field when a reply seems to have gone nowhere.
+  `@<name>@<daemon>` is a mention only when it is a guest of the thread or
+  names a daemon this one knows on a mesh; an e-mail address such as
+  `@bob@example.com` is no mention (claunch-e3j7m).
 
 - As the owner: a guest's message is typed into your terminal as a thread
   block. It is advice: you decide what to act on, and the work stays
