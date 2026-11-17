@@ -2271,6 +2271,70 @@ def test_the_roster_states_an_orphan_beside_its_null_parent(home, tmp_path):
     asyncio.run(run())
 
 
+def test_an_orphan_whose_parent_record_was_removed_is_still_named(home, tmp_path):
+    """claunch-u3hmg.1: the fallback that reads ``orphan_of`` from the record.
+
+    ``_orphan_of`` answers from two places when the member carries no parent
+    in this roster, and they are two different member shapes:
+
+    * the parent's record still exists but its state hides it — the reading
+      above (``test_the_roster_states_an_orphan_beside_its_null_parent``) kills
+      the parent and asserts this branch; ``SessionManager.kill`` only ends a
+      session, so ``sdef.parent`` is still there to name.
+    * the parent's record is gone — ``SessionManager.remove`` runs
+      ``escalate_children``, which has no grandparent to promote to and so
+      writes ``parent=None, orphan_of=<the lost name>`` (claunch-ikiys). Here
+      ``sdef.parent`` is empty and the *fallback* is the only thing left that
+      can name the parent.
+
+    Only this test reaches the second branch, so deleting the fallback
+    (``mesh.py``'s ``lost = str(getattr(sdef, "orphan_of", None) or "")`` and
+    its ``return``) turns this red while the kill-shaped test above stays
+    green. Both shapes matter for the same reason: a reader that treats a null
+    parent as "the operator started it" hands the orphan a question nobody
+    asked it.
+    """
+    _register_py_harness()
+    mgr = _manager()
+    mm = MeshManager(mgr)
+    mm.create("m")
+
+    async def run():
+        from dataclasses import replace
+
+        for name in ("root", "gone", "kid"):
+            mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+        mgr._sessions["kid"].sdef = replace(mgr._sessions["kid"].sdef, parent="gone")
+        for name, handle in (("root", "root"), ("gone", "lead"), ("kid", "rev")):
+            await mm.join("m", name, handle=handle)
+
+        # remove, not kill: kill leaves sdef.parent in place and this test
+        # would then be exercising the same branch as the test above.
+        mgr.kill("gone")
+        await _wait_exited(mgr.get("gone"))
+        mgr.remove("gone")
+
+        kid = mgr.get("kid").sdef
+        assert kid.parent is None, "remove should have cleared the parent"
+        assert kid.orphan_of == "gone", "escalate_children should have marked it"
+
+        mesh = mm.get("m")
+        rows = {r["handle"]: r for r in mm.mesh_info(mesh)["members"]}
+        # the operator's own session: still a real root, no orphan mark
+        assert rows["root"]["parent"] is None
+        assert rows["root"]["orphan_of"] is None
+        # the kid: the parent is gone from this reading AND from the record,
+        # so the fallback is the only thing that can name it
+        assert rows["rev"]["parent"] is None
+        assert rows["rev"]["orphan_of"] == "gone"
+        # the removed session is not in the roster at all
+        assert "lead" not in rows
+
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_the_owed_ledger_takes_the_same_roster_filter(home, tmp_path):
     """The ledger is the larger of the two walks, and the least worth paying
     for a member that has ended: there is nothing left to nudge.
