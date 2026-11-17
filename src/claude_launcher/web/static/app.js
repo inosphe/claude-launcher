@@ -70247,7 +70247,7 @@ function notify(title, sub, opts) {
   const host = $("notices");
   if (!host) return null;
   const key = o.key || `n${(noticeSeq += 1)}`;
-  dismissNotice(key);            // one card per key, always the newest
+  dismissNotice(key, { replace: true });   // one card per key, always the newest
   // `target` ({thread} or {qa}) is what `open` opens, kept in a form the
   // history can store, so its row opens the same place (claunch-x76l8).
   // `sync` names the event for the other browsers (claunch-mfzlv): one that
@@ -70364,7 +70364,15 @@ function notify(title, sub, opts) {
 
 function dismissNotice(key, opts) {
   const rec = notices.get(key);
-  if (!rec) return;
+  if (!rec) {
+    // No card, but one may be held back for the standing list: a request
+    // settled while the page loaded is not put back when the list lands
+    // (claunch-q9hod.1). notify()'s own replace is not a settle.
+    if (!(opts && opts.replace) && typeof noticeStandingForget === "function") {
+      noticeStandingForget(key, opts);
+    }
+    return;
+  }
   notices.delete(key);
   // A card that is gone has no order left to keep: drop the send-to-back
   // stamp with it, so a request that comes back (Show card, a reminder
@@ -72020,10 +72028,15 @@ const NOTICE_STANDING_SOURCES = new Set(["qa", "thread", "vm", "wrapup", "fault"
 // At most this many cards come back. The list is the union of every device
 // the reader used, so it can name more cards than any one page had up; the
 // newest ones come back and the rest stay in the bell and the history.
+// Only cards that do come back count (claunch-q9hod.1): a ref whose request
+// was settled meanwhile builds nothing and takes no place. Each batch of
+// candidates -- a kind's first answer, or what is waiting when the list
+// lands -- is taken newest first while places are left.
 const NOTICE_STANDING_RESTORE_MAX = 10;
 const noticeStanding = {
   out: new Map(),       // ref -> up, not yet sent
-  prev: null,           // Set of refs to put back on this page's first answers
+  prev: null,           // Map ref -> place in the list (higher is newer)
+  left: NOTICE_STANDING_RESTORE_MAX,   // cards that may still come back
   loaded: false,
   missed: new Map(),    // ref -> notify() call held back before the list came
 };
@@ -72061,19 +72074,42 @@ function noticeStandingSend(ref, up) {
 function noticeStandingLoaded(rows) {
   if (noticeStanding.loaded) return;
   noticeStanding.loaded = true;
-  // The daemon answers oldest first; the newest NOTICE_STANDING_RESTORE_MAX.
+  // The daemon answers oldest first, so a later place is a newer card.
   const refs = rows.map((r) => r && r.ref).filter((r) => typeof r === "string");
-  noticeStanding.prev = new Set(refs.slice(-NOTICE_STANDING_RESTORE_MAX));
+  noticeStanding.prev = new Map(refs.map((ref, i) => [ref, i]));
   noticeStandingLate();
   noticeStanding.missed.clear();
 }
 
-/* True once for a ref on the list: its card is put back. */
+/* True once for a ref on the list while places are left: its card is put
+   back. */
 function noticeStandingTake(ref) {
   const prev = noticeStanding.prev;
   if (!prev || !ref || !prev.has(ref)) return false;
   prev.delete(ref);
+  if (noticeStanding.left <= 0) return false;
+  noticeStanding.left -= 1;
   return true;
+}
+
+/* Of `refs`, the ones on the list that fit the places left, newest first. */
+function noticeStandingChoose(refs) {
+  const prev = noticeStanding.prev;
+  if (!prev) return [];
+  const on = [...new Set(refs)].filter((ref) => prev.has(ref));
+  on.sort((a, b) => prev.get(b) - prev.get(a));
+  return on.slice(0, Math.max(0, noticeStanding.left));
+}
+
+/* A notice held back for the list was settled before the list came (the
+   request answered, the thread read): it is not standing any more, here or
+   on the daemon. `keep` (a kind hidden in this browser) leaves the list. */
+function noticeStandingForget(key, opts) {
+  for (const [ref, call] of noticeStanding.missed) {
+    if (!call || !call.o || call.o.key !== key) continue;
+    noticeStanding.missed.delete(ref);
+    if (!(opts && opts.keep)) noticeStandingSend(ref, false);
+  }
 }
 
 /* A kind whose first answer came before the list did has quieted every
@@ -72083,24 +72119,41 @@ function noticeStandingTake(ref) {
 function noticeStandingLate() {
   const prev = noticeStanding.prev;
   if (!prev || !prev.size) return;
-  // A notice held back while the list was out comes back the same way: its
-  // call is made again with the row it already wrote.
+  // What can come back now: notices held back while the list was out (a
+  // settled one was dropped from `missed` by noticeStandingForget), and
+  // requests a primed kind quieted that are still waiting. The places go to
+  // the newest of these; a ref that names nothing waiting takes none.
+  const held = [];
   for (const [ref, call] of noticeStanding.missed) {
     if (!prev.has(ref)) continue;
     const up = notices.get(call.o.key);
     if (up && up.node) { prev.delete(ref); continue; }
-    try { notify(call.title, call.sub, Object.assign({}, call.o, { historyOnly: false })); }
-    catch { /* the row stays; no card */ }
+    held.push(ref);
   }
-  const kinds = new Set();
-  for (const ref of [...prev]) {
+  const quietOf = new Map();
+  for (const ref of prev.keys()) {
     const m = /^gate:([^:]+):(.+)$/.exec(ref);
     if (!m || !gateFirstLoadPrimed.has(m[1])) continue;
     const quiet = `${m[1]}:${m[2]}`;
+    // A quiet id leaves the set when its request does (gate sync), so one
+    // still here is still waiting.
     if (!gateFirstLoadQuiet.has(quiet)) continue;
-    gateFirstLoadQuiet.delete(quiet);
-    prev.delete(ref);
-    kinds.add(m[1]);
+    quietOf.set(ref, { kind: m[1], quiet });
+  }
+  const kinds = new Set();
+  for (const ref of noticeStandingChoose([...held, ...quietOf.keys()])) {
+    const gate = quietOf.get(ref);
+    if (gate) {
+      if (!noticeStandingTake(ref)) continue;
+      gateFirstLoadQuiet.delete(gate.quiet);
+      kinds.add(gate.kind);
+      continue;
+    }
+    // A held notice comes back the same way: its call is made again with
+    // the row it already wrote, and notify() takes its place.
+    const call = noticeStanding.missed.get(ref);
+    try { notify(call.title, call.sub, Object.assign({}, call.o, { historyOnly: false })); }
+    catch { /* the row stays; no card */ }
   }
   for (const kind of kinds) {
     const src = NOTICE_SOURCE.get(kind);
@@ -72426,10 +72479,14 @@ const gateFirstLoadPrimed = new Set();
 function gateFirstLoadPrime(type, pending) {
   if (gateFirstLoadPrimed.has(type)) return;
   gateFirstLoadPrimed.add(type);
-  for (const rec of pending || []) {
-    const id = String(rec.id);
-    // Standing when the reader left: its card comes back (claunch-q9hod).
-    if (typeof noticeStandingTake === "function" && noticeStandingTake(`gate:${type}:${id}`)) continue;
+  const ids = (pending || []).map((rec) => String(rec.id));
+  // Standing when the reader left: its card comes back (claunch-q9hod),
+  // the newest first while places are left (claunch-q9hod.1).
+  const back = new Set(typeof noticeStandingChoose === "function"
+    ? noticeStandingChoose(ids.map((id) => `gate:${type}:${id}`)) : []);
+  for (const id of ids) {
+    const ref = `gate:${type}:${id}`;
+    if (back.has(ref) && noticeStandingTake(ref)) continue;
     gateFirstLoadQuiet.add(`${type}:${id}`);
   }
 }

@@ -18,7 +18,13 @@
       page finishes booting, and a sticky notice raised while it loaded
       comes back once the list lands (one history row, not two);
    7. the list is the union of every device, so at most
-      NOTICE_STANDING_RESTORE_MAX cards come back -- the newest ones.
+      NOTICE_STANDING_RESTORE_MAX cards come back -- the newest ones;
+   8. a notice held back while the list was out and settled before it came
+      is not put back, and its ref is sent down (claunch-q9hod.1);
+   9. refs that name nothing waiting take no place under the cap: the
+      newest waiting ones fill it (claunch-q9hod.1);
+  10. the same when the list lands after the first answer: a quieted
+      request answered meanwhile takes no place (claunch-q9hod.1).
 
    The fixture holds /api/daemon, which is the answer boot() waits on: while
    it is held the page is in its loading window. */
@@ -214,6 +220,54 @@ const ask = (id) => ({
     for (const id of many) if (await known(id)) back.push(id);
     assert.equal(back.length, max, `at most ${max} come back (${JSON.stringify(back)})`);
     assert.deepEqual(back, many.slice(-max), "the newest ones");
+
+    // 8. held back, then settled before the list came: no card, sent down.
+    standing = ["key:qa-settled"];
+    syncHeld = true;
+    sent.length = 0;
+    await load();
+    await page.evaluate(() => {
+      notify("qa settled", "answered while loading", { source: "qa", key: "qa-settled", sticky: true });
+    });
+    assert.equal(await page.evaluate(() => noticeStanding.missed.has("key:qa-settled")), true,
+      "the notice is held back for the list");
+    await page.evaluate(() => dismissNotice("qa-settled"));
+    await release();
+    releaseSync();
+    await listLoaded();
+    await settle();
+    assert.equal(await noticeUp("qa settled"), false, "a settled notice is not put back");
+    await page.waitForFunction(() => noticeStanding.out.size === 0 && !noticeSync.busy, null, { timeout: 10000 });
+    await page.waitForTimeout(200);
+    assert.ok(sent.some(c => c.ref === "key:qa-settled" && !c.up),
+      `the settled ref was sent down (${JSON.stringify(sent)})`);
+
+    // 9. handled refs take no place: three settled refs are the newest on
+    //    the list, and the ten newest waiting requests still come back.
+    standing = many.map(id => `gate:ask:${id}`)
+      .concat(["gate:ask:done-0", "gate:ask:done-1", "key:qa-done"]);
+    await load();
+    await listLoaded();
+    await firstAnswer(many.map(ask));
+    await release();
+    const back9 = [];
+    for (const id of many) if (await known(id)) back9.push(id);
+    assert.deepEqual(back9, many.slice(-max), `the newest waiting ones fill the cap (${JSON.stringify(back9)})`);
+
+    // 10. the list lands after the first answer; the newest standing request
+    //     was answered in between and takes no place.
+    standing = many.map(id => `gate:ask:${id}`);
+    syncHeld = true;
+    await load();
+    await firstAnswer(many.map(ask));
+    await page.evaluate((rs) => applyRunGate(rs, []), many.slice(0, -1).map(ask));
+    releaseSync();
+    await listLoaded();
+    await release();
+    const back10 = [];
+    for (const id of many) if (await known(id)) back10.push(id);
+    assert.deepEqual(back10, many.slice(-max - 1, -1),
+      `the answered one takes no place (${JSON.stringify(back10)})`);
 
     // 5. a daemon without the list: nothing comes back.
     standing = null;
