@@ -2442,6 +2442,16 @@ function gotoRec(rec) {
       if (/^notify\(\)/.test(call)) continue;   // prose: "notify()"
       calls.push(call);
     }
+    // One call replays another: noticeStandingLate puts back a notice held
+    // while the page loaded with the options of the original call, which
+    // named its kind (claunch-q9hod). It is the only call allowed to forward
+    // `call.o`, and there is exactly one.
+    const replay = calls.filter((c) => /^notify\(call\.title, call\.sub, Object\.assign\(\{\}, call\.o,/.test(c));
+    check("the late put-back is the one call that forwards another's kind", replay.length === 1,
+          replay.map((c) => c.slice(0, 80)));
+    const named = calls.filter((c) => !replay.includes(c));
+    calls.length = 0;
+    calls.push(...named);
     const bare = calls.filter((c) => !/source:\s*"\w+"/.test(c));
     check("every notify() call names its kind", calls.length > 10 && !bare.length,
           bare.map((c) => c.slice(0, 80)));
