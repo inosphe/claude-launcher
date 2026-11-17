@@ -264,3 +264,200 @@ def test_the_cli_reads_the_connection_from_the_epic(fake, monkeypatch, capsys):
     args = p.parse_args(["milestone", "gds6", "--spec", "sz", "status", "--run", "run.a"])
     assert args.func(args) == 0
     assert "설계 기준 — 실측 scan.1" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# planner contract v3 (gds6-cvgj CONTRACT comment 10670, claunch-u5ql1):
+# a worker on another host names the pushed commit, never its own path.
+# --------------------------------------------------------------------------- #
+
+SHA = "a" * 40
+
+
+def test_v3_scan_sends_remote_branch_and_sha_and_no_root(fake):
+    fake.on("POST", "/api/scan",
+            (201, {"ok": True, "scan_id": "scan.3", "branch": "b", "commit_sha": SHA,
+                   "root": "/gds6/code", "remote": "origin", "remote_ref": "origin/b"}))
+    code, out, _ = _go("scan", _planner(fake.url), branch="b", remote="origin", sha=SHA)
+    assert code == 0
+    assert [b for m, p, b in fake.seen] == [{"remote": "origin", "sha": SHA, "branch": "b"}]
+    assert out == [f"실측 scan.3 · 브랜치 b · 커밋 {SHA} · 루트 /gds6/code · 원격 origin/b"]
+
+
+def test_v3_design_carries_the_same_shape_and_rescans_it_on_a_409(fake):
+    _milestone(fake, FRAME)
+    fake.on("POST", "/api/delivery",
+            (409, {"error": "no scan for this branch and sha"}),
+            (201, {"ok": True, "run": {"run_id": "run.a", "scan_id": "scan.3", "branch": "b"},
+                   "reused": False, "base": BASE}))
+    fake.on("POST", "/api/scan",
+            (201, {"ok": True, "scan_id": "scan.3", "branch": "b", "commit_sha": SHA,
+                   "root": "/gds6/code", "remote_ref": "origin/b"}))
+    code, _, _ = _go("design", _planner(fake.url), frame=FRAME, branch="b",
+                     remote="origin", sha=SHA)
+    assert code == 0
+    posts = [b for m, p, b in fake.seen if m == "POST"]
+    assert posts[0] == {"frame_id": FRAME, "stage": "wiring", "branch": "b",
+                        "remote": "origin", "sha": SHA, "source": "queue",
+                        "policy": "auto_until_question", "reuse": "same_base"}
+    assert posts[1] == {"remote": "origin", "sha": SHA, "branch": "b"}
+    assert posts[2] == posts[0]
+    assert not any("root" in b for b in posts)
+
+
+@pytest.mark.parametrize("opts, why", [
+    ({"root": "/r", "remote": "origin", "sha": SHA}, "two request shapes"),
+    ({"remote": "origin"}, "both --remote and --sha"),
+    ({"sha": SHA}, "both --remote and --sha"),
+    ({"remote": "origin", "sha": "abc1234"}, "full 40-hex"),
+    ({"remote": "origin", "sha": SHA.upper()}, "full 40-hex"),
+    ({}, "needs --root"),
+])
+def test_v3_shapes_the_server_refuses_are_usage_errors_before_any_call(fake, opts, why):
+    code, _, err = _go("scan", _planner(fake.url), branch="b", **opts)
+    assert code == planner_http.EXIT["usage"] and why in err[0]
+    assert fake.seen == []
+
+
+def test_v3_sha_mismatch_says_push_first_and_is_a_refusal(fake):
+    fake.on("POST", "/api/scan",
+            (409, {"error": "sha mismatch", "remote_sha": "b" * 40}))
+    code, out, err = _go("scan", _planner(fake.url), branch="b", remote="origin", sha=SHA)
+    assert code == planner_http.EXIT["refused"]
+    assert out == [f"원격 끝 불일치 — origin/b 는 {'b' * 40}, 요청은 {SHA}: push 한 뒤 다시 부른다"]
+
+
+def test_v3_a_failed_fetch_on_gds6_is_retryable_like_unreachable(fake):
+    fake.on("POST", "/api/scan", (503, {"error": "fetch failed: auth"}))
+    code, _, err = _go("scan", _planner(fake.url), branch="b", remote="origin", sha=SHA)
+    assert code == planner_http.EXIT["unreachable"] and "fetch failed: auth" in err[0]
+
+
+def test_v2_root_requests_are_unchanged(fake):
+    fake.on("POST", "/api/scan",
+            (201, {"ok": True, "scan_id": "scan.1", "branch": "b", "commit_sha": "c", "root": "/r"}))
+    code, out, _ = _go("scan", _planner(fake.url), branch="b", root="/r")
+    assert code == 0 and [b for m, p, b in fake.seen] == [{"root": "/r", "branch": "b"}]
+    assert out == ["실측 scan.1 · 브랜치 b · 커밋 c · 루트 /r"]
+
+
+# --------------------------------------------------------------------------- #
+# machine token (gds6-dypt, claunch-u5ql1): from the caller's environment,
+# as a Bearer header; never in the URL, never from the epic.
+# --------------------------------------------------------------------------- #
+
+class _Seen:
+    def __init__(self):
+        self.reqs = []
+
+    def __call__(self, req, timeout):
+        import io
+        self.reqs.append(req)
+
+        class R(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        return R(json.dumps({"ok": True, "text": "p"}).encode())
+
+
+def test_the_token_env_is_sent_as_a_bearer_header(monkeypatch):
+    monkeypatch.setenv(planner_http.TOKEN_ENV, " tok-1 ")
+    monkeypatch.delenv(planner_http.TOKEN_FILE_ENV, raising=False)
+    seen = _Seen()
+    out, err = [], []
+    code = milestone_gds6.run("packet", _planner("http://gds6.invalid"), {"run": "run.a"},
+                              out.append, err.append, opener=seen)
+    assert code == 0
+    assert seen.reqs[0].get_header("Authorization") == "Bearer tok-1"
+    assert "tok-1" not in seen.reqs[0].full_url
+
+
+def test_the_token_file_contents_trimmed_are_used_when_the_env_is_empty(monkeypatch, tmp_path):
+    # dypt-1 (gds6-dypt comment 10687): file contents, trimmed; the value wins.
+    f = tmp_path / "token"
+    f.write_text("  tok-file \n\n", encoding="utf-8")
+    monkeypatch.delenv(planner_http.TOKEN_ENV, raising=False)
+    monkeypatch.setenv(planner_http.TOKEN_FILE_ENV, str(f))
+    assert planner_http.auth_headers() == {"authorization": "Bearer tok-file"}
+    monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-env")
+    assert planner_http.auth_headers() == {"authorization": "Bearer tok-env"}
+
+
+@pytest.mark.parametrize("content", ["tok-a\ntok-b\n", "tok a", "tok\tb"])
+def test_a_token_file_holding_whitespace_is_refused_not_cut(monkeypatch, tmp_path, content):
+    f = tmp_path / "token"
+    f.write_text(content, encoding="utf-8")
+    monkeypatch.delenv(planner_http.TOKEN_ENV, raising=False)
+    monkeypatch.setenv(planner_http.TOKEN_FILE_ENV, str(f))
+    with pytest.raises(planner_http.TokenError, match="whitespace or spans more than one line"):
+        planner_http.auth_headers()
+
+
+def _deny_401(headers):
+    import email.message
+    import io
+    import urllib.error
+
+    def opener(req, timeout):
+        h = email.message.Message()
+        for k, v in headers.items():
+            h[k] = v
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", h,
+                                     io.BytesIO(b'{"ok": false, "error": "bad token"}'))
+    return opener
+
+
+def test_a_401_from_gds6_is_a_token_failure_and_is_not_retried(monkeypatch):
+    monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-x")
+    calls = []
+    deny = _deny_401({"WWW-Authenticate": 'Bearer realm="gds6"'})
+
+    def opener(req, timeout):
+        calls.append(req)
+        return deny(req, timeout)
+    with pytest.raises(planner_http.Refused, match="refused the machine token") as e:
+        planner_http.get("http://gds6.invalid", "ws", "/api/delivery", opener=opener)
+    assert e.value.status == 401 and len(calls) == 1
+
+
+def test_a_401_with_x_relay_auth_is_the_relay_gate_not_the_token(monkeypatch):
+    monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-x")
+    with pytest.raises(planner_http.Refused, match="relay login gate") as e:
+        planner_http.get("http://gds6.invalid", "ws", "/api/delivery",
+                         opener=_deny_401({"X-Relay-Auth": "required"}))
+    assert "machine token" not in str(e.value)
+
+
+def test_no_token_sends_no_header(monkeypatch):
+    monkeypatch.delenv(planner_http.TOKEN_ENV, raising=False)
+    monkeypatch.delenv(planner_http.TOKEN_FILE_ENV, raising=False)
+    seen = _Seen()
+    milestone_gds6.run("packet", _planner("http://gds6.invalid"), {"run": "run.a"},
+                       [].append, [].append, opener=seen)
+    assert seen.reqs[0].get_header("Authorization") is None
+
+
+@pytest.mark.parametrize("content", [None, "", "\n"])
+def test_an_unreadable_or_empty_token_file_is_a_usage_error_and_nothing_is_sent(
+        monkeypatch, tmp_path, content):
+    f = tmp_path / "token"
+    if content is not None:
+        f.write_text(content, encoding="utf-8")
+    monkeypatch.delenv(planner_http.TOKEN_ENV, raising=False)
+    monkeypatch.setenv(planner_http.TOKEN_FILE_ENV, str(f))
+    seen = _Seen()
+    err = []
+    code = milestone_gds6.run("packet", _planner("http://gds6.invalid"), {"run": "run.a"},
+                              [].append, err.append, opener=seen)
+    assert code == planner_http.EXIT["usage"] and planner_http.TOKEN_FILE_ENV in err[0]
+    assert seen.reqs == []
+
+
+def test_the_fleet_panel_reads_also_carry_the_token(monkeypatch):
+    monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-2")
+    seen = _Seen()
+    planner_http.get("http://gds6.invalid", "ws", "/api/delivery", opener=seen)
+    assert seen.reqs[0].get_header("Authorization") == "Bearer tok-2"

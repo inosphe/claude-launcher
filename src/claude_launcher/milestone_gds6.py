@@ -34,7 +34,7 @@ import urllib.parse
 import urllib.request
 from typing import Callable, Dict, Optional
 
-from . import planner_http
+from . import commit_ref, planner_http
 from .planner_http import EXIT, Refused, Unreachable
 
 #: Seconds between two run reads while waiting (gds6-worker: 5000 ms).
@@ -129,17 +129,58 @@ def _verdict_lines(conn: dict, run: dict, code: int) -> list:
             f"설계 진행 화면: {screen}"]
 
 
-def scan(conn: dict, root: str, branch: str, out: Out, *, opener=planner_http._open,
+def where(root: str = "", remote: str = "", sha: str = "") -> dict:
+    """The part of a scan or design body that says which tree to read.
+
+    Planner contract v3 (gds6-cvgj CONTRACT comment 10670, claunch-u5ql1): a
+    worker on another host sends ``{remote, sha}`` -- a remote name configured
+    in gds6's code-root clone and the full SHA it pushed there -- and gds6
+    fetches that branch and scans the commit; the answer's ``root`` is gds6's
+    own path, never resolved here. v2's ``{root}`` (a path on gds6's disk)
+    stays for a worker on gds6's machine. Both at once is refused before
+    anything is sent, as the server would (400)."""
+    if remote or sha:
+        if root:
+            raise Usage("--root and --sha are two request shapes; give one "
+                        "(v3: --remote and --sha, v2: --root)")
+        if not (remote and sha):
+            raise Usage("v3 needs both --remote and --sha")
+        if not commit_ref.FULL_SHA.match(sha):
+            raise Usage(f"--sha must be a full 40-hex lowercase SHA, got {sha!r}")
+        return {"remote": remote, "sha": sha}
+    if not root:
+        raise Usage("needs --root (v2) or --remote and --sha (v3)")
+    return {"root": root}
+
+
+def scan(conn: dict, root, branch: str, out: Out, *, opener=planner_http._open,
          timeout: float = CALL_TIMEOUT) -> int:
-    r = _call(conn, "POST", "/api/scan", {"root": root, "branch": branch},
-              opener=opener, timeout=timeout)
+    """``root`` is a path (v2) or a :func:`where` dict (v2 or v3)."""
+    tree = root if isinstance(root, dict) else {"root": root}
+    try:
+        r = _call(conn, "POST", "/api/scan", {**tree, "branch": branch},
+                  opener=opener, timeout=timeout)
+    except Refused as exc:
+        body = exc.body or {}
+        if exc.status == 409 and body.get("remote_sha"):
+            out(f"원격 끝 불일치 — {tree.get('remote')}/{branch} 는 {body['remote_sha']}, "
+                f"요청은 {tree.get('sha')}: push 한 뒤 다시 부른다")
+        if exc.status == 503 and "sha" in tree:
+            # v3: gds6 could not fetch from the git host -- retryable, and
+            # not a refusal of this scope (exit 2, like an unreachable gds6).
+            raise Unreachable(f"gds6 could not fetch {tree.get('remote')}/{branch}: "
+                              f"{body.get('error') or exc}") from None
+        raise
     out(f"실측 {r.get('scan_id')} · 브랜치 {r.get('branch') or '-'} · "
-        f"커밋 {r.get('commit_sha') or '-'} · 루트 {r.get('root')}")
+        f"커밋 {r.get('commit_sha') or '-'} · 루트 {r.get('root')}"
+        + (f" · 원격 {r['remote_ref']}" if r.get("remote_ref") else ""))
     return EXIT["ok"]
 
 
-def design(conn: dict, frame: str, branch: str, root: str, out: Out, *, stage: str = "wiring",
+def design(conn: dict, frame: str, branch: str, root, out: Out, *, stage: str = "wiring",
            opener=planner_http._open, timeout: float = CALL_TIMEOUT) -> int:
+    """``root`` is a path (v2) or a :func:`where` dict (v2 or v3)."""
+    tree = root if isinstance(root, dict) else {"root": root}
     if not conn["milestone"]:
         raise Usage("planner.milestone is empty -- only milestone scopes are designed")
     m = _call(conn, "GET", f"/api/milestones/{urllib.parse.quote(conn['milestone'], safe='')}",
@@ -152,7 +193,7 @@ def design(conn: dict, frame: str, branch: str, root: str, out: Out, *, stage: s
             f"설계하지 않는다. 준비 상태 화면: "
             + planner_http.readiness_screen(conn["server"], conn["workspace"], conn["milestone"]))
         return EXIT["outside"]
-    body = {"frame_id": frame, "stage": stage, "branch": branch, "root": root,
+    body = {"frame_id": frame, "stage": stage, "branch": branch, **tree,
             "source": "queue", "policy": "auto_until_question", "reuse": "same_base"}
     scanned = False
     while True:
@@ -177,7 +218,7 @@ def design(conn: dict, frame: str, branch: str, root: str, out: Out, *, stage: s
             # contract v2: a 409 without open_run is "no measurement for that
             # branch and root yet" -- measure once, then ask again.
             out(f"실측 없음 — {(exc.body or {}).get('error') or exc}; 실측을 먼저 쌓는다")
-            scan(conn, root, branch, out, opener=opener, timeout=timeout)
+            scan(conn, tree, branch, out, opener=opener, timeout=timeout)
             scanned = True
     run = r.get("run") if isinstance(r.get("run"), dict) else {}
     out(f"{'이어 씀 — 같은 기준의 열린 실행' if r.get('reused') else '설계 시작 — 실행'} "
@@ -237,15 +278,18 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
     servers are printed to ``err`` and mapped to 1 and 2."""
     try:
         conn = connection(planner)
-        need = {"scan": ("root", "branch"), "design": ("frame", "branch", "root"),
+        need = {"scan": ("branch",), "design": ("frame", "branch"),
                 "wait": ("run",), "status": ("run",), "packet": ("run",)}[op]
         missing = [k for k in need if not opts.get(k)]
         if missing:
             raise Usage(f"{op} needs " + ", ".join(f"--{k}" for k in missing))
+        if op in ("scan", "design"):
+            tree = where(opts.get("root") or "", opts.get("remote") or "",
+                         (opts.get("sha") or "").strip())
         if op == "scan":
-            return scan(conn, opts["root"], opts["branch"], out, opener=opener)
+            return scan(conn, tree, opts["branch"], out, opener=opener)
         if op == "design":
-            return design(conn, opts["frame"], opts["branch"], opts["root"], out,
+            return design(conn, opts["frame"], opts["branch"], tree, out,
                           stage=opts.get("stage") or "wiring", opener=opener)
         if op == "status":
             return status(conn, opts["run"], out, opener=opener)
@@ -257,7 +301,7 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
         return wait(conn, opts["run"], out, opener=opener,
                     wait_timeout=WAIT_TIMEOUT if timeout is None else float(timeout),
                     poll=POLL if poll is None else float(poll))
-    except Usage as exc:
+    except (Usage, planner_http.TokenError) as exc:
         err(f"usage: {exc}")
         return EXIT["usage"]
     except Unreachable as exc:

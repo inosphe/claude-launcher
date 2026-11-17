@@ -53,7 +53,7 @@ import urllib.request
 from datetime import datetime
 from typing import Dict, List, Optional
 
-from . import workspec, workspec_import
+from . import commit_ref, workspec, workspec_import
 
 #: A scope whose design waits on a question only a person answers.
 LABEL_DECISION = "decision-wait"
@@ -70,6 +70,9 @@ DEFAULT_FAIL_LIMIT = 3
 DEFAULT_CONCURRENCY = 1
 
 ASSIGNED = "MILESTONE ASSIGNED"
+#: ``MILESTONE ASSIGNED: <worker> @ <host>`` -- a scope run on another host
+#: (claunch-u5ql1); no ``@`` is the scheduler's own machine.
+_ASSIGNED_HOST = re.compile(r"^MILESTONE ASSIGNED: \S+ @ ([A-Za-z0-9][A-Za-z0-9._-]*)")
 MERGED = "MILESTONE MERGED"
 CANDIDATE_FAILED = "MERGE CANDIDATE FAILED"
 SCOPE_FAILED = "SCOPE FAILED"
@@ -379,7 +382,8 @@ def scope_rows(board, name: str) -> List[dict]:
     ``spec:<name>:<frame>``; ``decision_url`` from the newest ``DECISION
     WAIT`` while the label is on; ``hold_reason``/``hold_by`` from the
     newest ``HOLD: <reason> (by <who>)`` while the label is on, as written
-    (what the scheduler asked the user). Reads only."""
+    (what the scheduler asked the user); ``host`` from the newest assignment's
+    ``@ <host>`` (empty: the scheduler's machine). Reads only."""
     epic = find_epic(board, name)
     scopes = sorted((r for r in children(board, name, epic["id"]) if is_scope(r)),
                     key=lambda r: (r.get("priority") if isinstance(r.get("priority"), int)
@@ -396,7 +400,7 @@ def scope_rows(board, name: str) -> List[dict]:
                "frame": "", "design": "", "base_sha": "", "branch": "",
                "decision_url": "", "decision_reason": "", "merge": "",
                "hold_reason": "", "hold_by": "",
-               "assigned_at": "", "failures": {
+               "assigned_at": "", "host": "", "failures": {
                    "counted": sum(t.startswith(COUNTED_FAILURES) for t in texts),
                    "unreachable": sum(t.startswith(UNREACHABLE) for t in texts)}}
         ref = str(r.get("external_ref") or "")
@@ -407,6 +411,8 @@ def scope_rows(board, name: str) -> List[dict]:
             if t.startswith(ASSIGNED):
                 last["assigned"] = i
                 row["assigned_at"] = str(c.get("created_at") or "")
+                h = _ASSIGNED_HOST.match(t)
+                row["host"] = h.group(1) if h else ""
             elif t.startswith(SCOPE_REPORT):
                 last["report"] = i
             elif t.startswith(CANDIDATE_FAILED):
@@ -509,8 +515,17 @@ def adopted(board, scope: str) -> List[str]:
 # --------------------------------------------------------------------------- #
 
 def assign(board, name: str, scope: str, worker: str, *,
-           concurrency: int = DEFAULT_CONCURRENCY, by: str = "") -> dict:
-    """Give ready ``scope`` to ``worker``: assignee + one comment."""
+           concurrency: int = DEFAULT_CONCURRENCY, by: str = "", host: str = "") -> dict:
+    """Give ready ``scope`` to ``worker``: assignee + one comment.
+
+    ``host`` names the machine the scope runs on when it is not the
+    scheduler's (claunch-u5ql1): ``worker`` is then that host's sub-lead
+    (``milestone-host-v2``), which runs the scope on a worker of its own
+    daemon. The comment reads ``MILESTONE ASSIGNED: <worker> @ <host>``; the
+    overlap checks (:func:`outside`) read the same board whatever the host."""
+    host = str(host or "").strip()
+    if host and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", host):
+        raise MilestoneError(f"--host {host!r}: a host name (letters, digits, . _ -)")
     row = _scope(board, name, scope)
     st = state(board, name, concurrency=concurrency)
     if scope not in st["ready"]:
@@ -520,8 +535,9 @@ def assign(board, name: str, scope: str, worker: str, *,
         raise MilestoneError(f"{scope}: {len(st['active'])} scope(s) in progress "
                              f"already, concurrency {st['concurrency']}")
     board.update(scope, "--assignee", worker)
-    board.comment(scope, f"{ASSIGNED}: {worker}" + (f" (by {by})" if by else ""))
-    return {"scope": scope, "worker": worker}
+    board.comment(scope, f"{ASSIGNED}: {worker}" + (f" @ {host}" if host else "")
+                  + (f" (by {by})" if by else ""))
+    return {"scope": scope, "worker": worker, **({"host": host} if host else {})}
 
 
 def failures(board, scope: str) -> Dict[str, int]:
@@ -831,6 +847,96 @@ def ensure_worktree(planner: dict, path: str, *, start: str = "") -> dict:
     return {"worktree": path, "branch": branch, "head": head, "created": created}
 
 
+# --------------------------------------------------------------------------- #
+# commits across hosts (claunch-u5ql1): push by the worker, fetch by the
+# scheduler, both by full SHA (docs/remote-commit-protocol.md)
+# --------------------------------------------------------------------------- #
+
+#: Branch names a worker's publish never writes, whatever the epic says.
+NEVER_PUBLISH = ("master", "main")
+
+
+def _branch_name(ref: str, what: str) -> str:
+    name = commit_ref.normalize_ref(str(ref or ""))
+    if not name:
+        raise MilestoneError(f"{what}: {ref!r} is not a branch name (no HEAD, ~, @{{}}, "
+                             "refs/remotes/...)")
+    return name
+
+
+def _full(cwd: str, sha: str, what: str) -> str:
+    got = _git(cwd, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}",
+               check=False).stdout.strip()
+    if not got:
+        raise MilestoneError(f"{what}: {sha!r} is not a commit in {cwd}")
+    return got
+
+
+def publish(planner: dict, workdir: str, branch: str, *, sha: str = "",
+            remote: str = "", integration: bool = False) -> dict:
+    """Push one commit to ``remote``'s ``refs/heads/<branch>`` and confirm the
+    remote holds it there (:func:`commit_ref.check_pushed`) -- the sending side
+    of a result crossing hosts. ``sha`` defaults to ``workdir``'s HEAD.
+
+    A scope branch is the one worker's: the push replaces its tip (``+``),
+    because a scope run after a failed candidate starts again from the
+    integration tip. What the scheduler merges is the full SHA it fetches,
+    never the name, so a replaced tip cannot slip a different commit in.
+
+    Refused before anything is pushed: ``master``/``main``, the planner's
+    ``base_branch``, and its ``integration_branch`` unless ``integration`` --
+    the scheduler's own publish of the integration branch, which is
+    fast-forward only. Answers ``{remote, branch, sha, ref, line}``; ``ref``
+    is the ``<sha> @ <remote>/<branch>`` pair the report carries."""
+    remote = (remote or _remote(planner)).strip()
+    if not remote or remote.startswith("-"):
+        raise MilestoneError(f"publish: {remote!r} is not a remote name")
+    name = _branch_name(branch, "publish")
+    base = str(planner.get("base_branch") or "")
+    integ = str(planner.get("integration_branch") or "")
+    if name in NEVER_PUBLISH or (base and name == base):
+        raise MilestoneError(f"publish: {name} is the base branch -- a worker never "
+                             "pushes it (master is reached only by 'claunch milestone land')")
+    if integration:
+        if name != integ:
+            raise MilestoneError(f"publish --integration: {name} is not the planner's "
+                                 f"integration_branch ({integ or 'none recorded'})")
+    elif integ and name == integ:
+        raise MilestoneError(f"publish: {name} is the integration branch -- only the "
+                             "scheduler publishes it (--integration)")
+    full = _full(workdir, sha or "HEAD", "publish")
+    spec = f"{full}:refs/heads/{name}" if integration else f"+{full}:refs/heads/{name}"
+    push = _git(workdir, "push", "--no-verify", remote, spec, check=False)
+    if push.returncode != 0:
+        raise MilestoneError(f"git push {remote} {spec}: "
+                             f"{_tail(push.stderr or push.stdout, 5)}")
+    code, lines = commit_ref.check_pushed(workdir, remote, name, full)
+    if code != commit_ref.CONFIRMED:
+        raise MilestoneError("; ".join(lines))
+    return {"remote": remote, "branch": name, "sha": full,
+            "ref": f"{full} @ {remote}/{name}", "line": lines[0]}
+
+
+def fetch_result(worktree: str, remote: str, ref: str, sha: str, *,
+                 protected=()) -> str:
+    """The receiving side: fetch ``<remote>/<ref>`` into ``worktree``'s clone
+    and require its tip to be exactly ``sha`` (a full SHA). Answers the
+    protocol's ``OK ...`` line; raises :class:`MilestoneError` with its
+    ``NOT FOUND ...`` line, nothing guessed. ``protected`` names branches a
+    worker result never arrives on (the integration branch itself)."""
+    name = _branch_name(ref, "--worker-ref")
+    if name in protected or name in NEVER_PUBLISH:
+        raise MilestoneError(f"--worker-ref {name}: a worker result arrives on its scope "
+                             "branch, not on this one")
+    if not commit_ref.FULL_SHA.match(str(sha or "")):
+        raise MilestoneError(f"--worker-sha must be the full 40-hex SHA the worker pushed "
+                             f"(got {sha!r}); a short one is not a cross-host reference")
+    code, lines = commit_ref.check_received(worktree, remote, name, sha, "exact", None)
+    if code != commit_ref.CONFIRMED:
+        raise MilestoneError(" -- ".join(lines))
+    return lines[0]
+
+
 def _run_test(cmd: str, cwd: str, timeout: int) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True,
@@ -877,7 +983,7 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
               worker_sha: str, base_sha: str, test_cmd: str,
               scratch: Optional[str] = None, partial: bool = False,
               limit: int = DEFAULT_FAIL_LIMIT, timeout: int = 3600,
-              unverified: str = "") -> dict:
+              unverified: str = "", worker_ref: str = "", remote: str = "origin") -> dict:
     """Merge one worker result into the integration branch, or leave it.
 
     ``worktree`` is the scheduler's worktree of ``branch``. The candidate is
@@ -898,7 +1004,16 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
     as far as the worker's machine allows (no cmake or MSVC there) is not
     partial: it merges, and ``unverified`` names what was not checked on the
     ``MILESTONE MERGED`` comment for the engine build to confirm
-    (claunch-84jf1)."""
+    (claunch-84jf1).
+
+    ``worker_ref`` is the scope branch the worker pushed (claunch-u5ql1): the
+    worker may be on another host, so the result comes in by ``remote`` and
+    full SHA only (``docs/remote-commit-protocol.md``). Before anything else
+    the integration worktree fetches that branch and requires its tip to be
+    ``worker_sha`` exactly (:func:`commit_ref.check_received`); a miss raises
+    with the protocol's ``NOT FOUND`` line and writes nothing. Without it the
+    worker's commit must already be in this clone -- the same-clone shortcut
+    of a worker on the scheduler's own machine."""
     row = _scope(board, name, scope)
     labels = _labels(row)
     if row.get("status") == "closed":
@@ -915,6 +1030,10 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
     if _git(worktree, "status", "--porcelain", "--untracked-files=no").stdout.strip():
         raise MilestoneError(f"{worktree}: uncommitted changes in the integration "
                              "worktree")
+    fetched = ""
+    if worker_ref:
+        fetched = fetch_result(worktree, remote, worker_ref, worker_sha,
+                               protected=(branch,))
     for sha in (worker_sha, base_sha):
         if _git(worktree, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
             raise MilestoneError(f"{sha}: no such commit in {worktree}")
@@ -963,10 +1082,12 @@ def integrate(board, name: str, scope: str, *, worktree: str, branch: str,
                              f"- worker result: {worker_full}\n"
                              f"- merge: {candidate}\n- integration branch: {branch} "
                              f"(was {head})"
+                             + (f"\n- fetched: {fetched}" if fetched else "")
                              + (f"\n- unverified: {unverified.strip()}"
                                 if unverified.strip() else ""))
         return {"scope": scope, "result": "merged", "head": head,
                 "base": base_full, "worker": worker_full, "merge": candidate,
+                **({"fetched": fetched} if fetched else {}),
                 **({"unverified": unverified.strip()} if unverified.strip() else {})}
     finally:
         _git(worktree, "worktree", "remove", "--force", tmp, check=False)
@@ -1354,9 +1475,11 @@ def land(board, name: str, *, worktree: str, forge=None, scratch: Optional[str] 
 
 
 def _post(url: str, body: dict, timeout: float):
+    from . import planner_http
     req = urllib.request.Request(url, method="POST", data=json.dumps(body).encode("utf-8"),
                                  headers={"content-type": "application/json",
-                                          "accept": "application/json"})
+                                          "accept": "application/json",
+                                          **planner_http.auth_headers()})
     return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 -- http(s), checked
 
 

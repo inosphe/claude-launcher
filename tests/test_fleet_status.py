@@ -386,3 +386,15 @@ def test_an_action_whose_task_is_not_open_is_refused(home):
     _serve(scenario, _deps(_board_with("http://127.0.0.1:9"), "x",
                            run=_run_status(woke=False)), pressed)
     assert pressed == []
+
+
+def test_a_contract_v3_run_from_another_host_is_known_by_its_scope_branch(gds6):
+    # claunch-u5ql1: under planner contract v3 the run's root is gds6's own
+    # clone, so the scope worktree name is not there; the branch scope/<id> is.
+    srv = gds6([_run("run.hand", "s1", root="/gds6/code", branch="feature/x",
+                     created="2026-11-15T07:32:13Z"),
+                _run("run.v3", "s1", root="/gds6/code", branch="scope/s1", questions=2)])
+    panel = planner_http.gds6_panel(dict(PLANNER, server=srv.url, workspace="w"), _rows(),
+                                    public=PUBLIC)
+    s1 = next(r for r in panel["runs"] if r["scope"] == "s1")
+    assert s1["run"] == "run.v3" and s1["decision"] is True

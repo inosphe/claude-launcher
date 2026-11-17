@@ -61,8 +61,9 @@ argparse 오류는 2.
 | `epic` | 외부 참조로 에픽을 찾고 기록된 planner 블록을 돌려준다. 없거나 둘 이상이면 거절한다. 에픽을 만들지 않는다 |
 | `state [--concurrency N]` | `next` 와 범위 분류(closed, deferred, decision, reconcile, held, active, ready, blocked) |
 | `ready` | 고정 조회의 결과 |
-| `assign <범위> --to <워커>` | ready 인 범위 하나에 assignee 와 배정 코멘트. 동시 수를 넘으면 거절 |
-| `integrate <범위> --worktree <dir> --worker-sha <sha> --base-sha <sha> [--partial] [--unverified <확인 못 한 것>] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test` 하나에서 읽는다. `--partial` 은 기능 미완, `--unverified` 는 검증 환경 제한(9절) |
+| `assign <범위> --to <워커> [--host <호스트>]` | ready 인 범위 하나에 assignee 와 배정 코멘트. 동시 수를 넘으면 거절. `--host` 면 `--to` 는 그 호스트의 sub-lead 이고 코멘트가 `MILESTONE ASSIGNED: <sub-lead> @ <호스트>` 다(10절) |
+| `integrate <범위> --worktree <dir> --worker-sha <sha> [--worker-ref <브랜치> [--remote <r>]] --base-sha <sha> [--partial] [--unverified <확인 못 한 것>] [--limit N]` | 병합 후보 시험과 병합(3절). 시험 명령은 에픽의 planner `candidate_test` 하나에서 읽는다. `--partial` 은 기능 미완, `--unverified` 는 검증 환경 제한(9절). `--worker-ref` 면 그 브랜치를 fetch 해 끝이 `--worker-sha`(전체 SHA)와 같을 때만 진행한다(10절) |
+| `publish --workdir <dir> --branch <브랜치> [--sha <sha>] [--remote <r>] [--integration]` | 커밋 하나를 원격 브랜치에 올리고 `git ls-remote` 로 확인한다(10절). master·`main`·base_branch 는 거절, 통합 브랜치는 `--integration` 일 때만(fast-forward) |
 | `fail <범위> --kind worker\|candidate\|unreachable --detail ...` | 실패 하나 기록, 한도면 미룸 |
 | `decision <범위> --url <주소> [--reason ...]` / `--clear` | 결정 대기 표시와 해제 |
 | `hold <범위> --reason <묻는 것>` / `--release [--reason <답 요지>]` | 사용자 질문 동안의 보류와 해제(6절) |
@@ -76,7 +77,7 @@ argparse 오류는 2.
 | `land --worktree <dir> [--new-pr]` | master 반영(8절). 「한 판 확인」이 닫혀야 돈다. exit 0 은 landed·pr-open |
 | `freeze [--by <세션>]` | `MILESTONE ON MASTER` 뒤 gds6 에 결과 동결 요청 |
 | `base [--no-fetch]` | 묶음의 반영 모드가 읽는 기준 master(local: 로컬 `refs/heads/<base>`, pr: fetch 뒤 `refs/remotes/<remote>/<base>`) |
-| `gds6 <op> [--frame --branch --root --stage --run --timeout --poll]` | 범위 워크플로의 gds6 호출(planner 계약 v2). op 는 `scan`·`design`·`wait`·`status`·`packet`. 연결은 에픽 planner 블록의 `server`·`workspace`·`milestone`. 종료 코드는 5절 「gds6 호출의 종료 코드」다(이 표의 0/1/2 와 다르다) |
+| `gds6 <op> [--frame --branch --root \| --remote --sha --stage --run --timeout --poll]` | 범위 워크플로의 gds6 호출(planner 계약 v2, 다른 호스트는 v3 의 `--remote --sha` — 10절). op 는 `scan`·`design`·`wait`·`status`·`packet`. 연결은 에픽 planner 블록의 `server`·`workspace`·`milestone`. 종료 코드는 5절 「gds6 호출의 종료 코드」다(이 표의 0/1/2 와 다르다) |
 
 ### 한 번만 다른 시험 명령 — 보드의 에픽을 고친다
 
@@ -151,7 +152,8 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
 ## 4. 스케줄러 워크플로 `milestone-scheduler-v2`
 
 시작 입력: `spec`(필수), `concurrency`(기본 1), `fail_limit`(기본 3),
-`worktree`(기본 `$CLAUNCH_SCRATCH/integration`). 병합 후보 시험 명령은 시작 입력에서 빠졌고
+`worktree`(기본 `$CLAUNCH_SCRATCH/integration`), `hosts`(기본 빈 값 — 이 세션의 자식 워커만.
+`<호스트>=<sub-lead>:<n>` 을 쉼표로 이으면 그 호스트에도 범위를 준다, 10절). 병합 후보 시험 명령은 시작 입력에서 빠졌고
 (claunch-dwwyx) integrate 가 에픽의 planner 에서 읽는다.
 
 | 노드 | 하는 일 |
@@ -339,4 +341,86 @@ gds6 R4 의 범위 sz-l86.1 은 회피(dodge) 입력 바인딩이 패킷 허용 
 | excluded_globs 의 출처 | 계획 도구 workspace 스캔 규칙의 `excluded_globs` 다. claunch 는 그 값을 계획 도구에서 읽지 않으므로 사람이 에픽에 `planner --set excluded_globs=<glob, ...>` 로 기록한다. 비어 있음은 `none` 으로 적는다 |
 | partial 사유 | 기능 미완(패킷의 일감·완료 정의 가운데 구현하지 못한 것)만 `partial` 이다. 검증 환경 제한(워커 머신에 cmake·MSVC 없음)은 `unverified` 로 보고하고 hold 없이 병합된다. `MILESTONE MERGED` 코멘트의 `- unverified:` 줄을 엔진 빌드 단계가 확인한다 |
 | hold 카드 | 스케줄러의 thread_ask 는 권장안 한 줄과 「(권장)」 선택지를 첫 번째에 두고, 선택지마다 실행 주체(스케줄러·워커·사람)와 할 일을 적는다. 「후속 이슈로 분리」는 스케줄러가 후속 범위 생성(`beads create --parent <에픽>`), 확인 chore 의 의존 추가, hold 해제, `--partial` 없는 integrate 로 범위 종료까지 한다 |
+
+## 10. 여러 호스트 (claunch-u5ql1)
+
+사용자 구성(th-1ee7a9, 2026-11-17): D06 은 보드·gds6·스케줄러·통합 클론을 두고, D06·D09(이후
+추가)가 워커 호스트다. 한 마일스톤의 범위를 여러 호스트에서 동시에 돌린다.
+
+### 위임
+
+- 스케줄러는 범위마다 실행 자리를 고른다: 이 머신의 자식 워커, 또는 시작 입력 `hosts` 의 호스트.
+  호스트마다 동시 수가 있고, 그 호스트의 진행 중 범위는 `MILESTONE ASSIGNED: … @ <호스트>` 로 센다.
+- 다른 호스트의 범위는 그 호스트 데몬에 사는 sub-lead(`milestone-host-v2`)에 메시로 넘긴다.
+  sub-lead 가 자기 데몬의 자식으로 `milestone-worker-v2` 를 띄우고 그 게이트를 받는다. 데몬 사이의
+  spawn·kill·게이트 응답 경로는 쓰지 않는다. sub-lead 는 배정을 워커에게, 워커의 보고·질문을
+  스케줄러에게, 스케줄러의 답을 워커에게 옮기기만 한다 — integrate·close·hold·adopt·decision 은
+  스케줄러만 부른다.
+- 허용 파일 겹침 판정(`outside`)은 호스트를 넘어 같은 보드에서 한다.
+- sub-lead 의 시작 입력: `scheduler`(스케줄러 핸들), `host`, `repo`(이 호스트의 planner 저장소
+  클론), `workspace`(워커가 설 등록 workspace), `workers`.
+- Fleet 프리셋 `milestone` 은 아직 스케줄러와 같은 머신의 워커만 띄운다. 다른 호스트의 sub-lead 는
+  그 호스트에서 사람이 세운다.
+
+### 커밋 반입 — 언제나 push 와 전체 SHA fetch
+
+- 워커는 범위 브랜치 `scope/<범위>` 를 원격에 올린다: `claunch milestone publish`. 명령은
+  `+<sha>:refs/heads/<브랜치>` 로 올리고(범위 브랜치는 그 워커만 쓴다 — 실패 뒤 다시 돈 범위가 끝을
+  바꾼다) `git ls-remote` 로 확인한 `OK <sha> @ <remote>/<브랜치> (pushed)` 를 낸다
+  (`docs/remote-commit-protocol.md` 2절, `claude_launcher.commit_ref`). master·`main`·base_branch
+  는 거절한다(사용자 결정 2026-11-17: 범위 브랜치 push 승인, master 금지).
+- 워커의 보고는 `<SHA 전체> @ <remote>/<브랜치>` 한 줄이다. 스케줄러는 `integrate --worker-ref
+  <브랜치>` 로 부르고, integrate 는 그 브랜치를 fetch 해 끝이 그 SHA 와 정확히 같을 때만 진행한다
+  (`--exact`). 다르면 `NOT FOUND <sha> @ <remote>/<브랜치> (fetched <지금 끝>)` 로 거절하고 아무것도
+  쓰지 않는다. 합쳐지면 `MILESTONE MERGED` 에 `- fetched: OK …` 줄이 붙는다.
+- `--worker-ref` 없는 integrate(같은 클론에 이미 있는 커밋)는 같은 머신 워커의 지름길로 남아 있다.
+  워크플로는 호스트와 관계없이 `--worker-ref` 를 준다.
+- 다른 호스트는 통합 브랜치를 원격에서만 얻는다. 스케줄러는 다른 호스트에 배정하기 전과 병합 뒤에
+  `publish --integration` 으로 통합 HEAD 를 올린다(fast-forward 만).
+  사용자 결정(th-1ee7a9 m-81b70868, 2026-11-17): 스케줄러는 통합 브랜치(`milestone/<이름>`)를
+  원격에 올려도 된다. master push 는 여전히 금지다. `--integration` 은 그 권한을 스케줄러의 호출에만
+  두는 구분이다 — 워커의 publish 는 이 플래그 없이 통합 브랜치를 거절당한다.
+- 배정 전 커밋 검사(3절 2a)는 보드 시각과 워커 호스트의 git 작성 시각을 비교한다. 두 머신의 시계가
+  `ASSIGN_SLACK`(60초)보다 어긋나면 이 검사가 틀린다.
+
+### gds6 호출 — planner 계약 v3
+
+gds6 는 다른 호스트의 경로를 볼 수 없다. gds6-cvgj CONTRACT(코멘트 10670)의 v3 로 부른다:
+`claunch milestone gds6 scan|design --branch <b> --remote <r> --sha <전체 SHA>` — 몸은
+`{remote, branch, sha}` 이고 `root` 는 없다. gds6 가 자기 클론에서 그 브랜치를 fetch 해 끝이 그
+SHA 일 때만 스캔한다. 응답의 `root` 는 gds6 의 경로다. `--root` 와 `--sha` 를 함께, 반쪽 v3, 짧거나
+대문자인 SHA 는 보내기 전에 64(사용법)다. v3 409 의 `remote_sha` 는 「원격 끝 불일치」로 찍히고
+(1), 503(gds6 가 git 호스트에서 fetch 하지 못함)은 다시 시도할 수 있는 2 다. 범위 런은 `<repo>` 가
+planner 의 `repo` 가 아닐 때(다른 호스트) 작업 브랜치를 먼저 publish 하고 v3 로 부른다. 같은
+머신은 v2 `--root` 그대로다. Fleet 의 gds6 현황은 v3 실행을 작업 브랜치 `scope/<범위>` 로 그 범위의
+것으로 본다.
+
+### gds6 인증 — 토큰
+
+다른 호스트의 claunch(scope 런의 gds6 호출, Fleet 현황, freeze)는 `CLAUNCH_PLANNER_TOKEN`, 없으면
+`CLAUNCH_PLANNER_TOKEN_FILE` 의 내용(앞뒤 공백 제거)을 `Authorization: Bearer <token>` 으로 싣는다.
+이름과 규칙은 gds6-dypt CONTRACT dypt-1(코멘트 10687)이고, 서버 쪽 값은 `GDS6_MACHINE_TOKEN` 이다.
+둘 다 없으면 헤더 없이 보낸다(같은 머신 loopback 은 gds6 가 토큰 없이 통과시킨다).
+명세·에픽에는 싣지 않고, 자격증명을 담은 server 주소는 여전히 거절한다. 파일을 읽지 못하거나 비었거나
+토큰 안에 공백·줄바꿈이 남으면 보내지 않고 64(사용법)다. 401 은 재시도하지 않는다: `X-Relay-Auth` 헤더가 없으면
+토큰 거절로, 있으면 relay 로그인 관문으로 적는다.
+
+### 병합 후보 시험과 엔진 빌드의 호스트
+
+`integrate` 의 `candidate_test` 와 `build` 의 `build_command` 는 스케줄러 머신의 임시 워크트리에서
+돈다. 사용자 결정(th-1ee7a9 m-4c67737f, 2026-11-17, claunch-u5ql1 `HOST OPTIONS` 의 B):
+
+- `candidate_test` 는 엔진 없이 도는 명령으로 두고 스케줄러 머신(D06)에서 돈다.
+- 에픽의 `build_command` 는 D09 의 엔진 빌드를 원격으로 부르는 명령이다. 그 명령이 D09 에서
+  통합 브랜치의 그 HEAD(원격에 올린 전체 SHA)를 받아 빌드하고 종료 코드를 돌려준다.
+- 코드는 바뀌지 않는다. 두 명령은 지금처럼 에픽에 적힌 셸 명령이고, 어느 호스트에서 무엇을
+  하는지는 그 명령의 내용이 정한다.
+- 그래서 스케줄러는 `build` 를 부르기 전에 통합 HEAD 를 `publish --integration` 으로 원격에
+  올린다(hosts 가 빈 같은 머신 편성에서도 — D09 는 원격에서만 받는다). build_command 가 없으면
+  올리지 않는다.
+
+같은 머신 편성(hosts 비움)에서는 스케줄러가 배정 때 통합 브랜치를 원격에 올리지 않는다. 그래서
+스케줄러와 같은 클론에서 도는 범위 런의 rebase 는 로컬 통합 브랜치 HEAD 에서 작업 브랜치를 만들고
+fetch 하지 않는다 — 원격에 없는 ref 의 fetch 는 128 로 끝난다. 원격 fetch 는 다른 호스트의 클론만
+한다(`milestone-scope-v2` 의 rebase).
 

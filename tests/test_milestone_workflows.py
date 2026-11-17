@@ -15,7 +15,8 @@ from claude_launcher import milestone
 from claude_launcher.cflow2 import frontend
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "workflows" / "v2"
-NAMES = ("milestone-scheduler-v2", "milestone-worker-v2", "milestone-scope-v2")
+NAMES = ("milestone-scheduler-v2", "milestone-worker-v2", "milestone-scope-v2",
+         "milestone-host-v2")
 #: gds6-worker's commands (gds6 PR #23, issue-gen/bin/gds6-worker.mjs).
 PLANNER_COMMANDS = {"scan", "design", "wait", "status", "packet"}
 ANSWERS = {"answer", "approve", "reject", "skip", "next"}
@@ -187,3 +188,85 @@ def test_outside_allowlist_partial_and_the_hold_card_are_in_the_prose():
                  "claunch beads create", "-t blocks", "허용 파일 밖 보고", "pending",
                  "outside --check"):
         assert want in dispatch, want
+
+
+# --------------------------------------------------------------------------- #
+# several hosts (claunch-u5ql1): delegation to a host's own sub-lead, results
+# in by push and exact fetch, never a path or a cross-daemon spawn
+# --------------------------------------------------------------------------- #
+
+def _prompt(name, node):
+    return " ".join(str(chart(name).nodes[node].props["prompt"]).split())
+
+
+def test_the_scheduler_delegates_a_scope_to_a_hosts_sub_lead():
+    assert "\n  hosts:\n    type: string\n" in text("milestone-scheduler-v2")
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    for want in ("--host <호스트>", "--to <sub-lead>", "${data.inputs.hosts}",
+                 "--integration", "fast-forward 만, master 에는 올리지 않는다",
+                 "@ <그 호스트>"):
+        assert want in dispatch, want
+
+
+def test_every_result_comes_in_by_worker_ref_and_an_exact_fetch():
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    assert "--worker-sha <워커 SHA> --worker-ref <결과 브랜치>" in dispatch
+    assert "NOT FOUND <sha> @" in dispatch and "범위 실패로 세지 않는다" in dispatch
+    build = _prompt("milestone-scope-v2", "build")
+    assert "claunch milestone publish --spec ${params.spec}" in build
+    assert "호스트와 관계없이 언제나" in build
+    body = text("milestone-scope-v2")
+    assert 'worker_ref: "$result.build.value.worker_ref"' in body
+    for name in ("milestone-scope-v2", "milestone-worker-v2"):
+        assert "worker_ref: str" in " ".join(text(name).split()), name
+    report = _prompt("milestone-worker-v2", "report")
+    assert "@ <remote>/<결과 브랜치(worker_ref)>" in report
+
+
+def test_a_scope_on_another_host_designs_by_contract_v3_and_same_host_by_root():
+    design = _prompt("milestone-scope-v2", "design")
+    assert "--root ${result.rebase.value.workdir}" in design
+    assert "--remote <remote> --sha <그 sha>" in design and "gds6-cvgj" in design
+    rebase = _prompt("milestone-scope-v2", "rebase")
+    assert "${params.repo}" in rebase and "scope/${params.issue}" in rebase
+
+
+def test_a_same_machine_scope_cuts_from_the_local_branch_without_a_fetch():
+    # hosts empty: the scheduler never publishes the integration branch, so a
+    # fetch of it from the remote exits 128 (reviewer-u5ql1, 327d573c2)
+    rebase = _prompt("milestone-scope-v2", "rebase")
+    same, other = rebase.split("· 다른 호스트의 클론:")
+    assert "스케줄러의 클론" in same and "로컬 브랜치 `${params.branch}` 의 HEAD 를 쓴다" in same
+    assert "fetch 하지 않는다" in same and "128" in same
+    assert "`git -C <repo> fetch <remote> ${params.branch}`" in other
+    assert "`git -C <repo> fetch" not in same
+
+
+def test_the_scheduler_publishes_the_integration_head_before_the_remote_build():
+    build = _prompt("milestone-scheduler-v2", "build")
+    publish = build.index("--integration --json")
+    assert build.index("claunch milestone publish --spec") < publish
+    assert "부르기 전에 통합 HEAD 를 원격에 올린다" in build
+    assert "출력의 OK 줄이 없으면 빌드를 부르지 않고" in build
+
+
+def test_the_host_sub_lead_spawns_its_own_workers_and_only_relays():
+    nodes = chart("milestone-host-v2").nodes
+    assert {"ready", "relay", "woke", "stopped"} <= set(nodes)
+    assert nodes["wake"].type == "par"
+    assert nodes["wake.stop"].props["criteria"] == ["silent"]
+    relay = _prompt("milestone-host-v2", "relay")
+    assert "`workflow: milestone-worker-v2`" in relay and "issue_pending: true" in relay
+    assert "integrate·close·hold·adopt·decision 을 부르지 않는다" in relay
+    assert "ls-remote" in relay
+    body = text("milestone-host-v2")
+    # no cross-daemon routes and no planner answer
+    for word in ("peer cflow", "/api/daemon", "claunch milestone integrate"):
+        assert word not in body, word
+    assert not set(re.findall(r"`G (\w+)", body)) & ANSWERS
+
+
+def test_the_host_sub_lead_has_no_choice_but_its_silent_stop():
+    nodes = chart("milestone-host-v2").nodes
+    chooses = [k for k, n in nodes.items() if n.type == "choose"]
+    assert chooses == ["wake.stop"]

@@ -74,8 +74,9 @@ def _cmd_ready(args) -> int:
 @_run
 def _cmd_assign(args) -> int:
     out = milestone.assign(_board(args), args.spec, args.scope, args.to,
-                           concurrency=args.concurrency, by=args.by)
-    _emit(args, {"ok": True, **out}, f"{args.scope} -> {args.to}")
+                           concurrency=args.concurrency, by=args.by, host=args.host)
+    _emit(args, {"ok": True, **out}, f"{args.scope} -> {args.to}"
+          + (f" @ {args.host}" if args.host else ""))
     return 0
 
 
@@ -97,12 +98,24 @@ def _cmd_integrate(args) -> int:
         branch=args.branch or str(planner.get("integration_branch") or ""),
         worker_sha=args.worker_sha, base_sha=args.base_sha, test_cmd=test,
         scratch=os.environ.get("CLAUNCH_SCRATCH") or None, partial=args.partial,
-        limit=args.limit, timeout=args.timeout, unverified=args.unverified)
+        limit=args.limit, timeout=args.timeout, unverified=args.unverified,
+        worker_ref=args.worker_ref,
+        remote=args.remote or milestone._remote(planner))
     _emit(args, {"ok": out["result"] == "merged", **out},
           f"{args.scope}: {out['result']}"
           + (f" {out.get('merge')}" if out.get("merge") else "")
           + (f" ({out.get('why')})" if out.get("why") else ""))
     return 0 if out["result"] == "merged" else 1
+
+
+@_run
+def _cmd_publish(args) -> int:
+    board = _board(args)
+    planner = milestone.planner_of(board, milestone.find_epic(board, args.spec)["id"])
+    out = milestone.publish(planner, args.workdir, args.branch, sha=args.sha,
+                            remote=args.remote, integration=args.integration)
+    _emit(args, {"ok": True, **out}, out["line"])
+    return 0
 
 
 @_run
@@ -274,6 +287,7 @@ def _cmd_gds6(args) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return milestone_gds6.EXIT["usage"]
     opts = {"frame": args.frame, "branch": args.branch, "root": args.root,
+            "remote": args.remote, "sha": args.sha,
             "stage": args.stage, "run": args.run, "timeout": args.timeout,
             "poll": args.poll}
     return milestone_gds6.run(args.op, planner, opts, print,
@@ -304,7 +318,11 @@ def register(sub) -> None:
     verb("ready", _cmd_ready, "the fixed ready query (direct children only)")
     s = verb("assign", _cmd_assign, "give one ready scope to one worker")
     s.add_argument("scope")
-    s.add_argument("--to", required=True, help="the worker session")
+    s.add_argument("--to", required=True,
+                   help="the worker session, or with --host that host's sub-lead")
+    s.add_argument("--host", default="",
+                   help="the machine the scope runs on when it is not the scheduler's "
+                        "(claunch-u5ql1); --to is then its milestone-host-v2 sub-lead")
     s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""))
     s.add_argument("--concurrency", type=int, default=milestone.DEFAULT_CONCURRENCY)
     s = verb("integrate", _cmd_integrate,
@@ -324,8 +342,28 @@ def register(sub) -> None:
                    help="what the worker's machine could not check (no cmake/MSVC): "
                         "not partial -- merged, and named on MILESTONE MERGED for "
                         "the engine build")
+    s.add_argument("--worker-ref", default="",
+                   help="the scope branch the worker pushed (claunch-u5ql1): fetch it "
+                        "from --remote and require its tip to be --worker-sha exactly "
+                        "before anything else; without it the commit must already be "
+                        "in this clone (a worker on this machine)")
+    s.add_argument("--remote", default="",
+                   help="the remote --worker-ref was pushed to (default: the planner's "
+                        "remote, else origin)")
     s.add_argument("--limit", type=int, default=milestone.DEFAULT_FAIL_LIMIT)
     s.add_argument("--timeout", type=int, default=3600)
+    s = verb("publish", _cmd_publish,
+             "push one commit to the remote's scope branch and confirm the remote "
+             "holds it (the worker's side of a result crossing hosts); never the "
+             "base branch, the integration branch only with --integration")
+    s.add_argument("--workdir", required=True, help="the clone or worktree holding the commit")
+    s.add_argument("--branch", required=True, help="the branch on the remote")
+    s.add_argument("--sha", default="", help="the commit (default: the workdir's HEAD)")
+    s.add_argument("--remote", default="",
+                   help="default: the planner's remote, else origin")
+    s.add_argument("--integration", action="store_true",
+                   help="the scheduler's publish of the integration branch "
+                        "(fast-forward only) for workers on other hosts")
     s = verb("fail", _cmd_fail, "record one failure; defer at the limit")
     s.add_argument("scope")
     s.add_argument("--kind", required=True, choices=sorted(milestone.FAILURE_KINDS))
@@ -411,7 +449,14 @@ def register(sub) -> None:
     s.add_argument("op", choices=("scan", "design", "wait", "status", "packet"))
     s.add_argument("--frame", default="", help="design: the scope's frame id")
     s.add_argument("--branch", default="", help="scan, design: the work branch")
-    s.add_argument("--root", default="", help="scan, design: the work directory (absolute)")
+    s.add_argument("--root", default="",
+                   help="scan, design (contract v2): the work directory on gds6's machine")
+    s.add_argument("--remote", default="",
+                   help="scan, design (contract v3): the remote name the work branch was "
+                        "pushed to (a remote of gds6's clone, e.g. origin); with --sha")
+    s.add_argument("--sha", default="",
+                   help="scan, design (contract v3): the full SHA pushed at --branch "
+                        "(the branch's exact tip); with --remote, never with --root")
     s.add_argument("--stage", default="wiring", choices=("wiring", "design"))
     s.add_argument("--run", default="", help="wait, status, packet: the design run id")
     s.add_argument("--timeout", type=float, default=1800,
