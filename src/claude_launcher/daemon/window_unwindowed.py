@@ -304,6 +304,31 @@ def scan(
     }
 
 
+def uncovered_members(group: dict, covered) -> Optional[list]:
+    """The group's member rows no window grant covers, or None without rows.
+
+    A holder's or waiter's pid, and every member descending from one, is the
+    window's: the pytest plugin acquires inside the pytest process, whose
+    ``/proc/<pid>/environ`` (fixed at exec) never shows the grant, and a
+    waiting pytest is queued, not running outside the window.
+    """
+    members = group.get("members") or []
+    if not members:
+        return None
+    parent = {int(m[0]): int(m[1]) for m in members}
+
+    def windowed(pid: int) -> bool:
+        seen = set()
+        while pid and pid not in seen:
+            if pid in covered:
+                return True
+            seen.add(pid)
+            pid = parent.get(pid, 0)
+        return False
+
+    return [m for m in members if not windowed(int(m[0]))]
+
+
 def notice_block(group: dict) -> str:
     """The one notice a live session gets for an unwindowed run."""
     mib = int(group.get("rss_bytes") or 0) // (1 << 20)
@@ -338,6 +363,7 @@ class UnwindowedClock:
         instance: Optional[str] = None,
         notify: bool = True,
         charge: Optional[Callable[[], bool]] = None,
+        covered: Optional[Callable[[], set]] = None,
     ) -> None:
         self.manager = manager
         self._interval_src = interval or _interval_from_config
@@ -345,6 +371,9 @@ class UnwindowedClock:
         self._charge_src = charge or charge_enabled_from_config
         self._instance = instance
         self._notify = notify
+        #: The pids the window holds or queues (``TestWindow.covered_pids``);
+        #: a group made only of those is not told it runs outside the window.
+        self._covered_src = covered
         self._snapshot: Optional[dict] = None
         self._interval_seen = DEFAULT_SCAN_INTERVAL
         #: (session, instance, started_ts) already told.
@@ -418,6 +447,12 @@ class UnwindowedClock:
     def accept(self, snap: dict) -> List[dict]:
         """Store an annotated snapshot; return the groups to notify now."""
         self._snapshot = snap
+        covered: set = set()
+        if self._covered_src is not None:
+            try:
+                covered = set(self._covered_src())
+            except Exception:  # a notice is never worth a broken clock
+                log.exception("window: covered pids unreadable")
         due = []
         current = set()
         for group in snap.get("groups") or []:
@@ -425,6 +460,9 @@ class UnwindowedClock:
             current.add(key)
             if not group.get("alive") or group.get("held") or key in self._told:
                 continue
+            left = uncovered_members(group, covered)
+            if left is not None and not left:
+                continue  # all of it is a window holder's or waiter's
             due.append(group)
         # Forget runs that ended, so the set stays as small as the load.
         self._told &= current

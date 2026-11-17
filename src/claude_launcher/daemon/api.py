@@ -1154,7 +1154,8 @@ def build_app(
     # by the clock __main__ starts, charged against the window's budget.
     from . import window_unwindowed
     if getattr(window, "unwindowed", None) is None:
-        window.unwindowed = window_unwindowed.UnwindowedClock(manager)
+        window.unwindowed = window_unwindowed.UnwindowedClock(
+            manager, covered=window.covered_pids)
     app["window_unwindowed"] = window.unwindowed
     manager.exit_hooks.append(window.session_exited)
     _install_window_borrow(app)
