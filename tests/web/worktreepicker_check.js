@@ -98,6 +98,7 @@ for (const id of ["new-worktree", "new-worktree-name-row",
                   "new-worktree-existing-row", "new-worktree-rebase-row",
                   "new-worktree-from-row",
                   "new-worktree-session-row",
+                  "new-worktree-parent-row", "new-worktree-parent-label",
                   "worktree-hint", "worktree-rebase-trunk", "cwd-hint",
                   "worktree-create-mode"]) {
   box_[id] = box(id);
@@ -517,6 +518,31 @@ async function main() {
         box_["worktree-hint"].textContent.endsWith(
           "the child works in lead's checkout; no worktree is sent"), true);
 
+  /* -- the parent's checkout radio: one click into it (claunch-r6m9v) ---- */
+  const parentRadioShown = () =>
+    !box_["new-worktree-parent-row"].classes.has("hidden");
+  check("a child in its parent's directory is offered the parent's radio",
+        [parentRadioShown(), box_["new-worktree-parent-label"].textContent],
+        [true, "parent's checkout — w-alpha (lead)"]);
+  form.worktree_mode.value = "parent";
+  ctx.sync();
+  check("...picked, it asks nothing more: no picker, no rebase, no name",
+        ["new-worktree-existing-row", "new-worktree-session-row",
+         "new-worktree-rebase-row", "new-worktree-name-row",
+         "new-worktree-from-row"].map((id) => box_[id].classes.has("hidden"))
+          .concat([form.worktree_rebase.disabled]),
+        [true, true, true, true, true, true]);
+  check("...and the hint says the child shares the parent's checkout",
+        box_["worktree-hint"].textContent.endsWith(
+          "the child works in lead's checkout; no worktree is sent"), true);
+  form.worktree_mode.value = "";
+  ctx.park("parent");
+  ctx.sync();
+  check("a remembered parent's-checkout answer is applied while it is offered",
+        [form.worktree_mode.value, ctx.parked()], ["parent", ""]);
+  form.worktree_mode.value = "existing";
+  ctx.sync();
+
   /* -- the From session row: this repository's checkouts, by session ----- */
   const sessionRows = () => form.worktree_session.options
     .map((o) => o.value).filter((v) => v !== "");
@@ -580,14 +606,62 @@ async function main() {
   await ctx.refresh();                    // same directory: no fetch
   check("a session of its own gets no parent's entry, only the prompt",
         [head(), names()], ["", ["w-alpha", "w-beta"]]);
+  check("...and no parent's checkout radio", parentRadioShown(), false);
+  ctx.park("parent");
+  ctx.sync();
+  check("a remembered parent's-checkout answer with no parent falls back",
+        [form.worktree_mode.value, ctx.parked()], ["existing", ""]);
 
   /* -- another directory than the parent's has no parent's entry --------- */
   form.parent.value = "lead";
   ctx.policy("lead", { may_choose: ["worktree"] });
+  form.cwd.value = `${WT}/w-alpha`;
+  await ctx.refresh();
+  form.worktree_mode.value = "parent";
+  ctx.sync();
   form.cwd.value = "F:/other";
   await ctx.refresh();
   check("a child sent elsewhere has no parent's checkout on offer",
         [head(), names()], ["", ["o-one"]]);
+  check("...the radio leaves the row, and an answer on it goes back to " +
+        "the default", [parentRadioShown(), form.worktree_mode.value],
+        [false, ""]);
+
+  // A spawn open: the list still describes F:/other while the parent's own
+  // directory is being read, and the spawn policy report lands first. The
+  // remembered "parent" must wait for the parent's list rather than be
+  // spent against the old one (claunch-r6m9v review, s7368-a).
+  form.cwd.value = "";                    // unanswered: the parent's directory
+  form.worktree_mode.value = "";
+  const inFlight = ctx.refresh();         // not awaited: the fetch is in flight
+  ctx.park("parent");
+  ctx.policy("lead", { may_choose: ["worktree"] });
+  ctx.sync();
+  check("a remembered parent's-checkout answer waits while the list " +
+        "describes another directory",
+        [ctx.parked(), form.worktree_mode.value], ["parent", ""]);
+  await inFlight;
+  check("...and is applied once the parent's list lands",
+        [form.worktree_mode.value, ctx.parked(), parentRadioShown()],
+        ["parent", "", true]);
+  form.worktree_mode.value = "";
+  ctx.sync();
+
+  // The same answer, synced before the refresh has even set out: the form
+  // already points at another directory while the list (and the memo) still
+  // describe this one. The answer waits for the new list there too.
+  form.cwd.value = "F:/other";
+  await ctx.refresh();
+  form.cwd.value = "";                    // back to the parent's directory
+  ctx.park("parent");
+  ctx.sync();                             // before refreshNewWorktree
+  check("a parent's-checkout answer synced before the refresh starts waits",
+        [ctx.parked(), form.worktree_mode.value], ["parent", ""]);
+  await ctx.refresh();
+  check("...and is applied once the refresh brings the parent's list",
+        [form.worktree_mode.value, ctx.parked()], ["parent", ""]);
+  form.worktree_mode.value = "";
+  ctx.sync();
 
   /* -- Branch from: a NEW checkout's start, never beside Rebase onto ----- */
   form.parent.value = "";

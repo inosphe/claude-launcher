@@ -16694,22 +16694,50 @@ function syncNewWorktree() {
       f.worktree_name.value = name;
     }
   }
-  if (pendingWorktreeMode && usable) {
+  // A remembered "parent" waits for the list of the directory the row now
+  // points at: until that fetch lands, newWorktreeGit still describes the
+  // previous directory, where the offer reads null, and spending the answer
+  // there drops it. The spawn policy report often lands before the list on
+  // a spawn open (claunch-r6m9v review). The directory is read from the
+  // form, not from `newWorktreeFor`: a sync that runs before
+  // refreshNewWorktree has set out for the new directory would otherwise
+  // compare the old list with the old memo and spend the answer.
+  const listCurrent =
+    worktreePathKey(newWorktreeGit.for) === worktreePathKey(newSessionCwd());
+  if (pendingWorktreeMode && usable &&
+      (pendingWorktreeMode !== "parent" || listCurrent)) {
     // The remembered answer, applied on the first sync that can carry it.
     // "existing" carries no checkout of its own: a directory offering none
     // would leave the row reading "existing" while the launch sends no
     // worktree, so that answer falls back to the row's default.
-    if (pendingWorktreeMode !== "existing" ||
-        (newWorktreeGit.worktrees || []).length || worktreeParentOffer()) {
-      f.worktree_mode.value = pendingWorktreeMode;
-    }
+    // "parent" is the same: it stands only while the list was read from
+    // the parent's directory.
+    const fits = pendingWorktreeMode === "parent"
+      ? !!worktreeParentOffer()
+      : (pendingWorktreeMode !== "existing" ||
+         (newWorktreeGit.worktrees || []).length || worktreeParentOffer());
+    if (fits) f.worktree_mode.value = pendingWorktreeMode;
     pendingWorktreeMode = "";
   }
+  // The "parent's checkout" radio: a child's one-click way into the checkout
+  // its parent stands in (claunch-r6m9v). It is on offer only while the list
+  // describes the parent's directory, and an answer left on it after that
+  // stops (another parent, another directory, a shut row) goes back to the
+  // row's default, so no hidden radio is what the row holds.
+  const offer = usable ? worktreeParentOffer() : null;
+  const parentRow = $("new-worktree-parent-row");
+  if (parentRow) parentRow.classList.toggle("hidden", !offer);
+  const parentLabel = $("new-worktree-parent-label");
+  if (parentLabel && offer) {
+    parentLabel.textContent = "parent's checkout — " +
+      `${offer.name || cwdShort(offer.cwd)} (${offer.parent})`;
+  }
+  if (!offer && newWorktreeMode() === "parent") f.worktree_mode.value = "";
   const mode = newWorktreeMode();
   // The parent's own checkout takes no rebase: nothing is cut or reused by
   // name, and the checkout is the one the parent is editing right now.
-  const inParent = mode === "existing" &&
-    f.worktree_existing.value === PARENT_WORKTREE;
+  const inParent = mode === "parent" || (mode === "existing" &&
+    f.worktree_existing.value === PARENT_WORKTREE);
   box.disabled = !usable;
   for (const radio of f.worktree_mode || []) radio.disabled = !usable;
   f.worktree_name.disabled = !usable || mode !== "new";
@@ -16748,7 +16776,7 @@ function syncNewWorktree() {
   const hint = $("worktree-hint");
   const locked = !usable;
   let shared = "";
-  if (!locked && mode === "existing") {
+  if (!locked && (mode === "existing" || mode === "parent")) {
     const picked = f.worktree_existing.value;
     if (inParent) {
       shared = ` — the child works in ${parent.name}'s checkout; ` +
@@ -16776,7 +16804,7 @@ function syncNewWorktree() {
     ? (parent
         ? "worktree selection is locked by spawn.allow_worktree"
         : "the selected directory is not a git repository")
-    : (mode === "existing" && newWorktreeFor
+    : ((mode === "existing" || mode === "parent") && newWorktreeFor
         ? `checkouts of ${cwdShort(newWorktreeFor)}${shared}`
         : starts);
   hint.classList.toggle("info", !locked);
@@ -18286,6 +18314,8 @@ function decisionSummary(id, f, opts = {}) {
         if (f.worktree_from && f.worktree_from.value) {
           add(`from ${decisionOptionText(f.worktree_from)}`);
         }
+      } else if (mode === "parent") {
+        add("parent's checkout");
       } else if (mode === "existing") {
         add(f.worktree_existing && f.worktree_existing.value
           ? `reuse ${decisionOptionText(f.worktree_existing)}` : "reuse (none picked)");
@@ -20789,6 +20819,8 @@ $("new-session").addEventListener("submit", async (e) => {
     }
     if (picked !== PARENT_WORKTREE) body.worktree = picked;
   }
+  // "parent" (the parent's checkout radio) sends no worktree, the same
+  // launch as "existing" with the parent's checkout entry picked.
   // A greyed rebase box is no answer (the parent's checkout greys it), and
   // a new checkout is never sent one: where it starts is branch_from above.
   if (worktreeMode === "existing" && !f.worktree_rebase.disabled &&
@@ -63079,6 +63111,12 @@ function renderSessionForm() {
   if (tabs) tabs.classList.toggle("hidden", view.modes.length < 2);
   syncSessionModalTabStrip();
   syncSessionModalChrome();
+  // The rows under the Board issue answer follow the checked radio. The
+  // close and the pristine reset put that radio back by assignment, which
+  // fires no change event, so without this the Issue picker of an earlier
+  // "An existing issue" stayed on screen under a checked "New issue"
+  // (claunch-r6m9v). Every one of those paths ends here.
+  syncBeadsRow();
 }
 
 function sessionModalKey(e) {
