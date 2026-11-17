@@ -398,9 +398,12 @@ planner 의 `repo` 가 아닐 때(다른 호스트) 작업 브랜치를 먼저 p
 ### gds6 인증 — 토큰
 
 다른 호스트의 claunch(scope 런의 gds6 호출, Fleet 현황, freeze)는 `CLAUNCH_PLANNER_TOKEN`, 없으면
-`CLAUNCH_PLANNER_TOKEN_FILE` 의 첫 줄을 `Authorization: Bearer <token>` 으로 싣는다(gds6-dypt).
-명세·에픽에는 싣지 않고, 자격증명을 담은 server 주소는 여전히 거절한다. 파일이 없거나 첫 줄이 비면
-보내지 않고 64(사용법)다.
+`CLAUNCH_PLANNER_TOKEN_FILE` 의 내용(앞뒤 공백 제거)을 `Authorization: Bearer <token>` 으로 싣는다.
+이름과 규칙은 gds6-dypt CONTRACT dypt-1(코멘트 10687)이고, 서버 쪽 값은 `GDS6_MACHINE_TOKEN` 이다.
+둘 다 없으면 헤더 없이 보낸다(같은 머신 loopback 은 gds6 가 토큰 없이 통과시킨다).
+명세·에픽에는 싣지 않고, 자격증명을 담은 server 주소는 여전히 거절한다. 파일을 읽지 못하거나 비었거나
+토큰 안에 공백·줄바꿈이 남으면 보내지 않고 64(사용법)다. 401 은 재시도하지 않는다: `X-Relay-Auth` 헤더가 없으면
+토큰 거절로, 있으면 relay 로그인 관문으로 적는다.
 
 ### 병합 후보 시험과 엔진 빌드의 호스트
 

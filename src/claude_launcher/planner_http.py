@@ -77,8 +77,9 @@ def _base(server: str, workspace: str) -> str:
 #: environment of the calling session -- the spec and the epic never carry it,
 #: and a server URL with credentials stays refused (:func:`_base`).
 TOKEN_ENV = "CLAUNCH_PLANNER_TOKEN"
-#: Or a file whose first line is the token (a host keeps it out of the shell's
-#: environment). :data:`TOKEN_ENV` wins when both are set.
+#: Or a file holding the token, its contents trimmed (a host keeps it out of
+#: the shell's environment). :data:`TOKEN_ENV` wins when both are set. The
+#: names and rules are gds6-dypt CONTRACT dypt-1 (comment 10687).
 TOKEN_FILE_ENV = "CLAUNCH_PLANNER_TOKEN_FILE"
 
 
@@ -89,21 +90,23 @@ class TokenError(ValueError):
 
 def auth_headers(environ=None) -> Dict[str, str]:
     """``{"authorization": "Bearer <token>"}`` from :data:`TOKEN_ENV` or the
-    first line of :data:`TOKEN_FILE_ENV`, else ``{}`` (a same-host call needs
-    no token)."""
+    trimmed contents of :data:`TOKEN_FILE_ENV`, else ``{}`` (a same-host call
+    needs no token -- gds6 lets loopback through without one)."""
     env = os.environ if environ is None else environ
     token = str(env.get(TOKEN_ENV) or "").strip()
     path = str(env.get(TOKEN_FILE_ENV) or "").strip()
     if not token and path:
         try:
             with open(path, encoding="utf-8") as fh:
-                token = (fh.readline() or "").strip()
+                token = fh.read().strip()
         except OSError as exc:
             raise TokenError(f"{TOKEN_FILE_ENV}={path}: {exc.strerror or exc}") from None
         if not token:
-            raise TokenError(f"{TOKEN_FILE_ENV}={path}: the first line is empty")
-    if any(c in token for c in "\r\n"):
-        raise TokenError(f"{TOKEN_ENV}: the token spans more than one line")
+            raise TokenError(f"{TOKEN_FILE_ENV}={path}: the file is empty")
+    if any(c.isspace() for c in token):
+        # dypt-1 clarification: trimmed, a token holds no whitespace or line
+        # break (gds6-worker exits 64, the gds6 server refuses to start).
+        raise TokenError("the planner token holds whitespace or spans more than one line")
     return {"authorization": f"Bearer {token}"} if token else {}
 
 
@@ -130,6 +133,14 @@ def _request(req: urllib.request.Request, timeout: float, opener: Opener) -> dic
         if exc.code in (502, 504) and not (isinstance(data, dict) and data.get("error")):
             raise Unreachable(f"HTTP {exc.code}") from None
         msg = data.get("error") if isinstance(data, dict) else body[:200]
+        if exc.code == 401:
+            # dypt-1: a 401 carrying X-Relay-Auth is the relay's login gate;
+            # without it gds6 refused the token. Neither is retried.
+            if (exc.headers.get("X-Relay-Auth") if exc.headers is not None else None):
+                msg = f"the relay login gate refused the call (X-Relay-Auth), not a token problem: {msg}"
+            else:
+                msg = (f"gds6 refused the machine token -- check {TOKEN_ENV} / "
+                       f"{TOKEN_FILE_ENV} against GDS6_MACHINE_TOKEN: {msg}")
         raise Refused(f"HTTP {exc.code}: {msg}", status=exc.code,
                       body=data if isinstance(data, dict) else None) from None
     except (urllib.error.URLError, OSError, TimeoutError) as exc:

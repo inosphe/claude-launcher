@@ -375,14 +375,60 @@ def test_the_token_env_is_sent_as_a_bearer_header(monkeypatch):
     assert "tok-1" not in seen.reqs[0].full_url
 
 
-def test_the_token_file_first_line_is_used_when_the_env_is_empty(monkeypatch, tmp_path):
+def test_the_token_file_contents_trimmed_are_used_when_the_env_is_empty(monkeypatch, tmp_path):
+    # dypt-1 (gds6-dypt comment 10687): file contents, trimmed; the value wins.
     f = tmp_path / "token"
-    f.write_text("tok-file\nignored\n", encoding="utf-8")
+    f.write_text("  tok-file \n\n", encoding="utf-8")
     monkeypatch.delenv(planner_http.TOKEN_ENV, raising=False)
     monkeypatch.setenv(planner_http.TOKEN_FILE_ENV, str(f))
     assert planner_http.auth_headers() == {"authorization": "Bearer tok-file"}
     monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-env")
     assert planner_http.auth_headers() == {"authorization": "Bearer tok-env"}
+
+
+@pytest.mark.parametrize("content", ["tok-a\ntok-b\n", "tok a", "tok\tb"])
+def test_a_token_file_holding_whitespace_is_refused_not_cut(monkeypatch, tmp_path, content):
+    f = tmp_path / "token"
+    f.write_text(content, encoding="utf-8")
+    monkeypatch.delenv(planner_http.TOKEN_ENV, raising=False)
+    monkeypatch.setenv(planner_http.TOKEN_FILE_ENV, str(f))
+    with pytest.raises(planner_http.TokenError, match="whitespace or spans more than one line"):
+        planner_http.auth_headers()
+
+
+def _deny_401(headers):
+    import email.message
+    import io
+    import urllib.error
+
+    def opener(req, timeout):
+        h = email.message.Message()
+        for k, v in headers.items():
+            h[k] = v
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", h,
+                                     io.BytesIO(b'{"ok": false, "error": "bad token"}'))
+    return opener
+
+
+def test_a_401_from_gds6_is_a_token_failure_and_is_not_retried(monkeypatch):
+    monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-x")
+    calls = []
+    deny = _deny_401({"WWW-Authenticate": 'Bearer realm="gds6"'})
+
+    def opener(req, timeout):
+        calls.append(req)
+        return deny(req, timeout)
+    with pytest.raises(planner_http.Refused, match="refused the machine token") as e:
+        planner_http.get("http://gds6.invalid", "ws", "/api/delivery", opener=opener)
+    assert e.value.status == 401 and len(calls) == 1
+
+
+def test_a_401_with_x_relay_auth_is_the_relay_gate_not_the_token(monkeypatch):
+    monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-x")
+    with pytest.raises(planner_http.Refused, match="relay login gate") as e:
+        planner_http.get("http://gds6.invalid", "ws", "/api/delivery",
+                         opener=_deny_401({"X-Relay-Auth": "required"}))
+    assert "machine token" not in str(e.value)
 
 
 def test_no_token_sends_no_header(monkeypatch):
