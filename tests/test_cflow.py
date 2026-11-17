@@ -1406,10 +1406,11 @@ def test_mcp_errors_are_soft(flow_dir):
 # --------------------------------------------------------------------------- #
 # responders: reading the candidate pool out of the mesh
 # --------------------------------------------------------------------------- #
-def _member(handle, session, role, parent=None, local=True):
+def _member(handle, session, role, parent=None, local=True, orphan_of=None):
     return {
         "handle": handle, "session": session, "role": role,
         "parent": parent, "local": local, "reachability": "idle",
+        **({"orphan_of": orphan_of} if orphan_of else {}),
     }
 
 
@@ -1691,6 +1692,91 @@ def test_a_root_scope_leaves_every_other_scope_alone(monkeypatch):
         assert named == found.roots - found.descendants, handle
         assert not named & found.descendants, handle
         assert named <= set(found.in_scope(model.SCOPE_ANY)), handle
+
+
+def test_an_orphan_is_not_a_root_or_a_sibling(monkeypatch):
+    """claunch-u3hmg: a null parent used to mean two different things.
+
+    The roster's default state drops failed and archived members, so a
+    reviewer whose spawning lead has exited arrives with ``parent: null`` —
+    identical to a session the operator started. ``sibling`` and ``root`` both
+    treat a null parent as "the operator's own", so an orphan reviewer was
+    handed another run's question. Measured on mesh ``claunch``: 4 of 279
+    current members were that shape, and two of them were handed s7358's
+    review question.
+    """
+    orphaned = {
+        "name": "fam",
+        "members": [
+            _member("lead", "lead", "leader"),
+            _member("me", "me", "worker"),
+            # both spawned by leads that have since left the roster
+            _member("rev-a", "rev-a", "reviewer", orphan_of="gone-a"),
+            _member("rev-b", "rev-b", "reviewer", orphan_of="gone-b"),
+            # ...and two the same departed lead spawned: still siblings
+            _member("rev-c", "rev-c", "reviewer", orphan_of="gone-a"),
+            _member("mine", "mine", "reviewer", parent="me"),
+        ],
+        "member_links": _links(
+            ("me", "lead", True), ("me", "rev-a", True), ("me", "rev-b", True),
+            ("me", "rev-c", True), ("me", "mine", True),
+        ),
+    }
+    _roster(monkeypatch, orphaned)
+    mine = responders.pool(session="me")
+    assert mine.orphans == {"rev-a", "rev-b", "rev-c"}
+    # the operator's roots and the orphans are no longer the same set
+    assert mine.siblings == {"lead"}
+    assert mine.roots == {"lead"}
+    # an orphan is collateral to a root, so no sibling/root group names one.
+    # (``mine`` is this run's own child — a descendant — so the sibling and
+    # root groups here hold nobody who is a reviewer.)
+    assert {mine.relation(h) for h in ("rev-a", "rev-b", "rev-c")} == {"collateral"}
+    for scope in (model.SCOPE_SIBLING, model.SCOPE_ROOT):
+        hit, _ = mine.match(_candidate("reviewer", scope))
+        assert hit == [], scope
+    # ...and a group that names collateral DOES reach them — the exclusion is
+    # about the relation, not about the session being invisible
+    hit, _ = mine.match(_candidate("reviewer", model.SCOPE_ANY))
+    assert {r.handle for r in hit} == {"rev-a", "rev-b", "rev-c"}
+
+
+def test_two_orphans_of_the_same_lost_parent_stay_siblings(monkeypatch):
+    """The one relation an orphan keeps: the spawn edge that really existed.
+
+    ``rev-a`` and ``rev-c`` were spawned by the same session, which has left
+    the roster. The edge was made, and the parent's departure does not make it
+    somebody else's — so a question between them still routes. ``rev-b``, from
+    a different lost parent, does not join them.
+    """
+    orphaned = {
+        "name": "fam",
+        "members": [
+            _member("rev-a", "rev-a", "reviewer", orphan_of="gone-a"),
+            _member("rev-b", "rev-b", "reviewer", orphan_of="gone-b"),
+            _member("rev-c", "rev-c", "reviewer", orphan_of="gone-a"),
+        ],
+        "member_links": _links(
+            ("rev-a", "rev-b", True), ("rev-a", "rev-c", True),
+        ),
+    }
+    _roster(monkeypatch, orphaned)
+    found = responders.pool(session="rev-a")
+    assert found.siblings == {"rev-c"}
+    assert "rev-b" not in found.siblings
+    assert found.roots == set()  # nobody here is a session the operator started
+
+
+def test_the_orphan_flag_survives_a_roster_without_it(monkeypatch):
+    """A roster from a daemon that predates the field reads as before: no
+    orphans, and every null parent is an operator root. The change is additive
+    on the wire, so an old daemon keeps working.
+    """
+    _roster(monkeypatch, FAMILY)
+    found = responders.pool(session="me")
+    assert found.orphans == set()
+    assert found.siblings == {"lead", "w749"}
+    assert found.roots == {"lead", "w749"}
 
 
 def test_the_new_scopes_parse():
@@ -3438,3 +3524,38 @@ def test_an_asks_own_keys_cannot_rename_the_step():
     round_tripped = json.loads(json.dumps(payload))
     assert round_tripped["digest"] == alone
     assert round_tripped["ask"]["wired"] == ["rev1"]
+
+
+def test_an_orphan_keeps_the_reviewer_it_spawned_itself(monkeypatch):
+    """The reciprocal case the exclusion must not break (claunch-u3hmg).
+
+    An orphan losing its root/sibling standing must not lose what it made: a
+    reviewer it spawned is still a *descendant*, and ``descendant`` is the one
+    scope a run may staff itself. So an orphan worker with a live child
+    reviewer still routes — while a root that never spawned one finds nobody
+    and therefore spawns its own, which is the behaviour the user asked for
+    (「리뷰어 세션 생성해서 초대하는게 맞았던 것 같아」).
+    """
+    orphaned = {
+        "name": "fam",
+        "members": [
+            _member("rev-orphan", "rev-orphan", "reviewer", orphan_of="dead-lead"),
+            _member("its-kid", "its-kid", "reviewer", parent="rev-orphan"),
+            _member("op-root", "op-root", "worker"),
+        ],
+        "member_links": _links(("rev-orphan", "its-kid", True)),
+    }
+    _roster(monkeypatch, orphaned)
+    mine = responders.pool(session="rev-orphan")
+    assert mine.orphans == set()  # the pool drops the asking session itself
+    assert mine.siblings == set()
+    assert mine.descendants == {"its-kid"}
+    hit, reason = mine.match(_candidate("reviewer", model.SCOPE_DESCENDANT))
+    assert reason is None and [r.handle for r in hit] == ["its-kid"]
+
+    # the operator's root has no reviewer beside it any more, so a
+    # descendant-scoped group finds nothing and reviewer-ensure spawns one
+    root = responders.pool(session="op-root")
+    assert root.siblings == set() and root.roots == set()
+    hit, reason = root.match(_candidate("reviewer", model.SCOPE_DESCENDANT))
+    assert hit == [] and "no session op-root spawned" in reason

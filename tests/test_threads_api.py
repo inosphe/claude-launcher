@@ -559,6 +559,34 @@ def test_a_guest_is_invited_told_its_role_and_listed_apart(tmp_path):
     run(tmp_path, scenario, names=("s1", "s2", "s3"))
 
 
+def test_a_mesh_handle_is_not_a_session_name(tmp_path):
+    """claunch-u3hmg: the invite fence is the SESSION NAME, not a mesh handle.
+
+    A mesh handle is unique only inside one mesh, and this request carries no
+    mesh — so the daemon refuses anything that is not a session it hosts
+    rather than guessing which mesh a handle came from. That refusal is what
+    the workflow's `review-invite` reads before it names a guest: it maps the
+    handle to a session through its own roster first.
+
+    Measured (s7358, 2026-11-16): `thread_invite(session="s6535-rev")` — a
+    handle — was refused with exactly this message, and the reviewer's
+    judgement never reached the thread.
+    """
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Plan",
+                                                  "text": "draft"}))["thread"]["id"]
+        # s1 and s2 are sessions here; "s1-rev" is a handle-shaped name that
+        # no session on this daemon answers to.
+        res = await req("POST", f"/api/threads/{tid}/guests",
+                        {"guest": "s1-rev"}, status=404)
+        assert res["error"] == "no session 's1-rev' on this daemon"
+        # ...and the real session name still works, so the fence is the name
+        # and not the dash.
+        ok = await req("POST", f"/api/threads/{tid}/guests", {"guest": "s2"})
+        assert ok["added"] is True
+    run(tmp_path, scenario, names=("s1", "s2"))
+
+
 def test_a_message_without_a_mention_reaches_the_owner_alone(tmp_path):
     """claunch-p9wes.1.1: with no mention a thread with guests behaves like
     one without them -- the owner is typed into, the guests read the thread

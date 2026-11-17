@@ -10173,6 +10173,57 @@ class MeshManager:
             )
         return out
 
+    def _orphan_of(self, member: Member, parent: Optional[str]) -> Optional[str]:
+        """The parent ``member`` has on record but cannot be hung off, or None.
+
+        ``parent`` is what this answer carries. When it is set the tree is
+        intact under this member and there is nothing to report.
+
+        When it is empty the member is one of two things, and the session
+        record is what tells them apart (claunch-u3hmg):
+
+        * a session the operator started — ``sdef.parent`` is empty. That is a
+          root, and ``sibling``/``root`` mean it.
+        * a session whose parent is not in **this** roster — ``sdef.parent``
+          names a session, and that session is not one of the members this
+          answer carries. An *orphan* for routing purposes: the spawn edge was
+          made, and a reader that treats "no parent" as "the operator started
+          it" would hand it work nobody gave it.
+
+        The second case has three shapes and all of them matter here: the
+        parent exited or failed (dropped by the default ``state`` filter — the
+        measured case: two live reviewers on mesh ``claunch``, 4 of 279 current
+        members), the parent was removed outright (its record gone, the child
+        marked ``orphan_of``, claunch-ikiys), and the parent is a session that
+        never joined this mesh. Each leaves the child with no parent in the
+        roster and no operator behind it.
+
+        Read from the record rather than from a second roster read: the
+        definition keeps ``parent`` even after the parent's own record is gone.
+
+        **What the value is.** The parent's *session name*, mirroring
+        ``SessionDef.orphan_of`` and ``SessionDef.parent`` — not the handle the
+        ``parent`` key carries. The two keys are in different namespaces on
+        purpose: a handle is unique only inside one mesh and is meaningless
+        once its member leaves, while the session name is what the record holds
+        and survives the departure. So do not join this value to ``parent`` of
+        another row; compare it to other ``orphan_of`` values (which is how a
+        reader finds two orphans of the same lost spawner).
+        """
+        if parent:
+            return None
+        try:
+            sdef = self.manager.get(member.session).sdef
+        except Exception:  # noqa: BLE001 -- no session behind the member
+            return None
+        raw = str(getattr(sdef, "parent", None) or "")
+        if raw:
+            return raw
+        # A child promoted to root by a deletion keeps the name it lost
+        # (claunch-ikiys), and that is the same fact stated a different way.
+        lost = str(getattr(sdef, "orphan_of", None) or "")
+        return lost or None
+
     def _cflow_declined(self, session: str) -> Optional[dict]:
         """The recorded cflow refusal on a local member's session, or None
         (no session behind the member, or none recorded)."""
@@ -10328,6 +10379,17 @@ class MeshManager:
             members.append(
                 {
                     **m.to_dict(),
+                    # The parent this member HAD, when this answer carries none
+                    # for it (claunch-u3hmg). Without this, an orphan and a
+                    # session the operator started arrive identical — both
+                    # `parent: null` — and a reader that treats a null parent
+                    # as "the operator's own root" hands an orphan's question
+                    # to a session that never asked for it. Stated, not left to
+                    # be re-derived from the all-state roster: the reader here
+                    # asked for a filtered one and cannot see the rest.
+                    "orphan_of": (
+                        self._orphan_of(m, parent) if local else None
+                    ),
                     # Stated, not left to be re-derived from `machine`: the
                     # blank-machine test a reader would reach for is the one
                     # `is_local_member` exists to stop them writing. Same key

@@ -79,6 +79,17 @@ def test_the_threads_pack_says_a_diverged_topic_gets_a_new_thread():
     assert "diverged" in tools["thread_open"]["description"]
 
 
+def test_the_threads_pack_says_a_guest_is_named_by_session_not_handle():
+    """claunch-u3hmg: ``threads_api`` resolves a guest against this daemon's
+    own session names (``known``) and answers 404 for a mesh handle, which is
+    what ``reviewer-ensure`` used to emit. The pack carried only "another
+    session", so a reader chose the handle it had just read off the roster."""
+    body = prompt_packs.shipped("mcp-threads").body
+    assert "**session name**" in body
+    assert "no session '...' on this daemon" in body
+    assert "cannot be a guest at all" in body
+
+
 def test_prompt_pack_reads_a_pack_and_lists_them(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(prompt_packs_mcp, "_workspace", lambda: None)

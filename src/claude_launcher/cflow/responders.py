@@ -38,7 +38,14 @@ session, read off the spawn tree the daemon publishes (each member's
 - *descendant* — it is on theirs;
 - *sibling* — same parent. Members with no parent in the mesh are the roots
   the operator started, and they are siblings of one another: they share the
-  one parent that is not a session;
+  one parent that is not a session. A member whose parent the roster dropped
+  is not one of them — the daemon states an ``orphan_of`` beside the null
+  parent, and an orphan is excluded from ``sibling`` and ``root`` alike
+  (claunch-u3hmg). It is collateral: the fact that makes a root safe to ask
+  (the operator started it, so no run manufactured it) says nothing about a
+  session whose spawner has left. Two orphans of the *same* lost parent stay
+  siblings of each other — that edge was a real spawn edge when it was made,
+  and nothing about the parent's departure invalidates it;
 - *collateral* — none of those: an uncle, a cousin, a sibling's child. No
   scope but ``any`` names them — and ``root`` names the one part of them that
   stands at the top: a run with a parent of its own sees every root as
@@ -185,6 +192,13 @@ class Pool:
     #: ``scope: root`` names them; ``siblings`` already holds them when the
     #: asking session is a root itself.
     roots: Set[str] = field(default_factory=set)
+    #: Handles whose parent this roster could not carry — an orphan, not a
+    #: session the operator started (claunch-u3hmg). Kept out of
+    #: :attr:`siblings` and :attr:`roots`, which is the whole reason the field
+    #: exists: a null parent used to mean both things at once, and a reviewer
+    #: whose spawning lead had exited was handed questions as if the operator
+    #: had started it (measured on mesh ``claunch``: 4 of 279 current members).
+    orphans: Set[str] = field(default_factory=set)
     #: Depth below the asking session, per descendant (child = 1), so a
     #: ``descendant`` group lists its own children before theirs.
     generation: Dict[str, int] = field(default_factory=dict)
@@ -514,6 +528,7 @@ def _pool_from(info: dict, session: str) -> Pool:
         ancestors=_ancestors(raw, me),
         siblings=_siblings(raw, me),
         roots=_roots(raw, me),
+        orphans=_orphaned(raw) - {me},
         generation=_generations(raw, me),
         problem="",
     )
@@ -607,11 +622,43 @@ def _parent_of(members: Dict[str, dict], handle: str) -> str:
 
 def _siblings(members: Dict[str, dict], me: str) -> Set[str]:
     """Handles sharing ``me``'s parent. Roots share the operator, so a root's
-    siblings are the other roots."""
+    siblings are the other roots — the ones the operator started, not the ones
+    whose parent this roster dropped (:func:`_orphaned`, claunch-u3hmg).
+
+    An orphan gets the orphans of the *same* dropped parent and nobody else:
+    "both our parents are gone" is not the shared-operator fact that made
+    roots siblings, but "the same session spawned us both" still is.
+    """
     if not me:
         return set()
     mine = _parent_of(members, me)
-    return {h for h in members if h != me and _parent_of(members, h) == mine}
+    if not mine:
+        lost = str((members.get(me) or {}).get("orphan_of") or "")
+        if lost:
+            return {
+                h for h, m in members.items()
+                if h != me and str(m.get("orphan_of") or "") == lost
+            }
+    orphaned = _orphaned(members)
+    return {
+        h for h in members
+        if h != me and _parent_of(members, h) == mine and h not in orphaned
+    }
+
+
+def _orphaned(members: Dict[str, dict]) -> Set[str]:
+    """Handles the roster marks as having a parent it could not carry.
+
+    A member with no ``parent`` and a non-empty ``orphan_of`` had one once: its
+    spawner has left the roster (exited, failed, archived), so this reading
+    cannot name it. The daemon states the two apart rather than folding both
+    into a null parent, because a reader that treats every null parent as "the
+    operator started it" gives somebody else's reviewer this run's question.
+    """
+    return {
+        h for h, m in members.items()
+        if not str(m.get("parent") or "") and str(m.get("orphan_of") or "")
+    }
 
 
 def _roots(members: Dict[str, dict], me: str) -> Set[str]:
@@ -620,10 +667,17 @@ def _roots(members: Dict[str, dict], me: str) -> Set[str]:
 
     Read off the same :func:`_parent_of` the upward walk uses, so a parent
     that is not enrolled makes a root here exactly where it ends the chain
-    there. A root asking a root-scoped question sees the other roots — the
-    set its ``sibling`` scope names.
+    there. An orphan is not one of these (:func:`_orphaned`): its chain ended
+    because its parent left, which is a different fact from never having had
+    one — the shape this roster cannot tell apart on its own. A root asking a
+    root-scoped question sees the other roots — the set its ``sibling`` scope
+    names.
     """
-    return {h for h in members if h != me and _parent_of(members, h) == ""}
+    orphaned = _orphaned(members)
+    return {
+        h for h in members
+        if h != me and _parent_of(members, h) == "" and h not in orphaned
+    }
 
 
 def _generations(members: Dict[str, dict], me: str) -> Dict[str, int]:
