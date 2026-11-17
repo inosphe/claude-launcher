@@ -1147,10 +1147,13 @@ def rail_entry(cwd: str, scope: str) -> Optional[dict]:
     owed, optional = _owed_by_person(state, chart, inst)
     status = state.get("status")
     answers = _rail_answers(str(st.cwd), st.scope, state) if (owed or optional) else []
+    from .landing_wait import worker_route
+    landing_route = worker_route(state, chart)
     return {
         "cwd": str(st.cwd),
         "scope": st.scope,
         "run": state.get("run_id"),
+        **({"_landing_route": landing_route} if landing_route is not None else {}),
         "workflow": state.get("workflow"),
         "status": status,
         "reason": state.get("reason"),
@@ -1688,6 +1691,8 @@ def rail_entries(sessions: Sequence[Tuple[str, str]], *, registry: Any = None,
             row = dict(hit[1])
             row["answers"] = []
             out[name] = row
+    from .landing_wait import enrich
+    enrich(out, now)
     return out
 
 

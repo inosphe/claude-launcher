@@ -1415,6 +1415,7 @@ def build_app(
     # because a worker may not wire itself (claunch-4ec0k).
     r.add_post("/api/cflow2/landing-target/connect", h_cflow2_landing_target_connect)
     r.add_post("/api/cflow2/collection", h_cflow2_collection)
+    r.add_post("/api/cflow2/landing-ack", h_cflow2_landing_ack)
     r.add_post("/api/cflow2/inputs/check", h_cflow2_inputs_check)
     # Watching another session's cflow run (claunch-ijg51.1): read + subscribe.
     # The board itself is built by the daemon's main and held on the app.
@@ -8099,6 +8100,19 @@ def _cflow2_collections(cwd: str, scope: str) -> dict:
     return view
 
 
+async def h_cflow2_landing_ack(request: web.Request) -> web.Response:
+    """A person's landing plan read/update, with the usual cwd validation."""
+    resolved, err = await _cflow_action_cwd(request)
+    if err:
+        return err
+    cwd, scope, body = resolved
+    result = await asyncio.to_thread(
+        cflow2_runtime.landing_ack, cwd=cwd, scope=scope,
+        principal="person", session=cflow2_runtime.CALLER_USER,
+        owner_run=str(body.get("owner_run") or ""), updates=body.get("updates"))
+    return json_response(result)
+
+
 async def h_cflow2_collection(request: web.Request) -> web.Response:
     """A person's change to a v2 run's collection (principal ``person``,
     docs 2.7): ``op`` ``set`` (``key``, ``fields``) or ``remove`` (``key``).
@@ -8262,6 +8276,12 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     rows = await asyncio.to_thread(read)
     for name, row in rows.items():
         row.update(lifecycle.get(name) or {})
+        landing = row.get("landing_wait")
+        if landing and landing.get("owner"):
+            owner = lifecycle.get(landing["owner"]) or {}
+            landing["owner_state"] = owner.get("session_category", "unknown")
+            if landing["owner_state"] != "running":
+                landing["expected_start"] = None
     body = {"rows": _operator_rail_fields(request.app, rows), "now": time.time()}
     if fleet_partial(request.app):
         # Only the sessions this boot has loaded so far are listed; the page

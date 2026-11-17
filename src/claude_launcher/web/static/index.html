@@ -149,6 +149,9 @@
   <!-- The rail. Only things that move on their own live here: the session
        list is a monitor, not a menu — you watch it while working in a
        terminal beside it. Everything you *do* is a page in #main. -->
+  <details id="mobile-landing" class="term-landing hidden">
+    <summary></summary><pre></pre>
+  </details>
   <aside id="sidebar">
     <header>
       <!-- Two rows, not one: the relay name is arbitrarily long (a machine
@@ -548,6 +551,10 @@
            title. A click opens the sub procedure pane. Rendered by
            SubprocUi.header() (subprocs.js) from the /api/cflow2/rail row. -->
       <span id="term-subproc" class="term-subproc hidden" role="button" tabindex="0"></span>
+      <details id="term-landing" class="term-landing hidden">
+        <summary></summary>
+        <pre></pre>
+      </details>
       <!-- The run's workflow definition moved on and the live run can take it
            without losing its place (claunch-f1og0). A button, not a chip: the
            header is where the reader is when they notice, and applying it is
@@ -2195,6 +2202,7 @@
 <script src="static/category-page.js"></script>
 <script src="static/packs-pane.js"></script>
 <script src="static/subprocs.js"></script>
+<script src="static/landing-wait.js"></script>
 <script src="static/cflow2def.js"></script>
 <script src="static/durable-flow.js"></script>
 <script src="static/qa-pane.js"></script>

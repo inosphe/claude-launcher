@@ -395,6 +395,14 @@ nodes:
     title: 통합 심사
     prompt: |
       통합 창이 열렸다. 이번 배치의 후보를 정한다.
+      착지 접수 응답: `flow_landing_ack`로 현재 owner_run·landing_receipts를
+      읽는다. 후보별 심사 시작 전에 phase=preflight, 미리보기 실행 전에는
+      phase=preview로 기록한다. 각 updates 항목에는 request_id,
+      expected_revision, expected_tip, order_key(처리 순서), message(상황 설명)를
+      준다. owner_run은 조회값 그대로 준다. review_by는 다음 확인 시각이며
+      생략하면 10분 뒤다. 보류 후보는 큐 status를 deferred로 옮긴 뒤
+      phase=deferred와 사유를 기록한다. 충돌 응답은 다시 조회해 갱신한다.
+      접수 응답은 처리 계획이며 머지 승인·git 착지 판정을 대신하지 않는다.
       0. 머지 대상 저장소를 정한다: 후보 브랜치가 있는 저장소의 절대경로이고,
          그 저장소 안에서 `git rev-parse --show-toplevel`이 출력한 값을 그대로
          쓴다(Windows에서는 `F:/...` 형식 — `/f/...` 형식은 절대경로로 읽히지
@@ -468,6 +476,9 @@ nodes:
   integrate:
     title: 배치 머지(PR 후보, 로컬 후보 --no-ff)
     prompt: |
+      각 요청의 머지 실행 전에 `flow_landing_ack`로 최신 접수 기록을 읽고
+      phase=merging·현재 작업 설명을 기록한다. 시작 대기 expected_start는
+      null로 둔다. 이미 landed/rejected인 요청에는 응답을 쓰지 않는다.
       ── 관리 대상 정책 우선 ──
       먼저 repo_sync local_status 또는 claunch cflow2 pr-preflight로 대상 정책을
       조회한다. pr_only=true이면 아래의 로컬 통합·직접 base push·PR 실패 시
@@ -924,6 +935,15 @@ body:
           id: standby
           choose:
             prompt: |
+              먼저 `flow_landing_ack`로 접수 기록을 읽고 신규 요청·변경된
+              처리 계획을 updates 한 번으로 기록한다. owner_run과 각 요청의
+              request_id, expected_revision, expected_tip을 조회값대로 준다.
+              대기 요청은 phase=queued, order_key는 실제 처리 계획 순서,
+              message는 현재 상황이다. 예상 처리 시작 시각 범위를 알면
+              expected_start={earliest: UTC시각, latest: UTC시각}으로 기록하고,
+              추정할 수 없으면 null과 사유를 기록한다. review_by까지 상황을
+              다시 확인한다(기본 10분). 순번은 요청 단위이며 한 배치의 여러
+              이슈는 한 건이다. 현재 상태는 워커 헤더에서 사용자도 읽는다.
               관제 대기. 워커의 요청을 처리하고 증거를 수합한다. 착지 큐
               (collections.landing)에 requested 항목이 있고 그 증거(브랜치, tip,
               표적 테스트 수치)가 찼으면 지체 없이 integrate를 고른다 — 사람의

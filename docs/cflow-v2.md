@@ -1610,6 +1610,35 @@ nodes:
       push: {to: leader:landing, each: "$facts.in_review", item: {…}}
   ```
 
+#### 착지 접수 응답과 사용자 헤더
+
+동일 데몬의 v2 착지 큐는 trigger 제출 한 번을 하나의 접수로 저장한다. 배치의 여러
+이슈는 같은 `request_id`를 가지며, 재전송은 기존 응답을 유지한다. 새 제출의 tip이나
+큐 레코드 seq가 이전 요청을 대체하면 이전 응답을 표시하지 않는다.
+
+리더는 `flow_landing_ack`를 인자 없이 호출해 `owner_run`과 `landing_receipts`를 읽는다.
+갱신할 때는 `owner_run`, `updates` 목록을 보내며 각 항목에 `request_id`,
+`expected_revision`, `expected_tip`, `phase`, `order_key`, `message`를 지정한다.
+`phase`는 `queued`, `preflight`, `preview`, `merging`, `deferred`다. 응답 쓰기는
+리더 드라이버와 사람에게 허용하며, 변경 목록 전체를 검증한 뒤 한 번에 저장한다.
+사람의 HTTP 경로는 인증된 `POST /api/cflow2/landing-ack`이며 `cwd`, `scope`와 같은
+본문 필드를 받는다. `updates`를 생략하면 조회한다.
+
+`expected_start: {earliest, latest}`는 처리 **시작** 시각의 추정 범위다. `queued`에서만
+기록하고, 시각은 epoch 초 또는 시간대가 명시된 ISO 문자열로 준다. 모르면 null로
+둔다. `review_by` 기본값은 갱신 시점부터 10분이며 최대 24시간이다. `order_key`는
+0 이상의 정수, `message`는 1~240자다. `deferred` 응답은 실제 큐 상태와 일치해야 한다.
+
+rail의 `landing_wait`를 읽어 워커 헤더에 상태·순번·예상 시작 시간·설명을 표시한다.
+처리 중인 요청을 우선하며, 접수된 요청은 리더 계획 순서로 정렬한다. 미접수 요청은
+별도의 등록 순 임시 순번이다. 보류·거절·완료·부분 등록은 순번에서 제외한다.
+`review_by`나 예상 범위가 지나거나 담당 세션이 중지되면 예상 시간을 숨긴다.
+명시적으로 큐를 승계하는 새 런은 접수 식별자를 유지하고 이전 응답을 지운다.
+소유 런 변경·구형 요청·v1 큐는 확인 불가 또는 미지원 상태를 표시한다.
+
+이 응답은 큐 상태나 git 착지 판정을 변경하지 않는다. 기존 승인·착지 확인·재촉·대기
+상한은 그대로 적용한다. UI 타이머는 시간 표시만 갱신하며 추가 에이전트 턴을 만들지 않는다.
+
 ### 2.9 side 런
 
 세션이 끝날 때까지 메인 런 옆에서 도는 런이다(v1의 하위 런, 예: `stack`). 한
@@ -3507,6 +3536,7 @@ v1 툴과 이름이 겹치지 않도록 `flow_` 접두어를 쓴다.
 | `flow_answer` | 다른 세션의 런이 라우팅한 ask에 응답자로서 답함(`ask_id`, `decision`, `reason`). 응답자의 도구 목록에는 v1 `answer`도 함께 있으므로 계열은 id가 정한다: `ask2-…`는 이 도구가, `ask-…`는 v1 게이트가 받는다 — 어느 도구로 불러도 그 ask를 받은 세션만 답할 수 있다(claunch-c3vq4) |
 | `flow_asks` | 이 세션의 답을 기다리는 ask 목록 |
 | `flow_collection` | 컬렉션 조회와 연산(`action`: `list`, `push`, `set`, `remove`; `collection`, `key`, `item`, `fields`). 주체는 `driver`이고 `access`를 따른다(2.7) |
+| `flow_landing_ack` | 착지 접수 응답 조회·일괄 갱신(`owner_run`, `updates`). 리더 드라이버 또는 사람만 쓰며 착지 판정·권한은 변경하지 않는다(2.8) |
 | `flow_input` | 시작 뒤에 채우는 입력 쓰기(`name`, `value`). `set_by: [agent]`로 선언되고 비어 있는 입력만, 드라이버만(2.6). `set_by: [user]` 입력은 쓰지 못한다 |
 | `flow_request_move` | `force_target` 노드로의 이동(`node`, `reason`) 또는 활성 작업의 결과 보고(`outcome`, `value`)를 사람에게 요청, 또는 철회(`cancel`). 아무것도 옮기지 않고, 답이 올 때까지 드라이버의 진행을 막는다(2.11) |
 | `flow_nudge` | 자기 런(본 런 또는 `side`)이 사람을 기다릴 때(`chooser: user` 선택, 사람에게 넘어간 ask, 이동 요청, 루프·방문 한도, halt, v1 런의 waiting_selection·approval) 대시보드 알림 채널(코너 카드·알림 기록·벨 대기 수)에 올림(`message`). 사람을 기다리는 것이 없으면 거절하고, 런당 카드는 하나이며 기다리던 것이 풀리면 데몬이 스스로 정산한다(`daemon/flow_nudge.py`, claunch-g08xz). 아무것도 옮기지 않는다 |

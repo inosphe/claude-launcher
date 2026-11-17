@@ -517,7 +517,7 @@ def push_v2(holder: Tuple[str, str], name: str, items: Iterable[Dict[str, Any]],
             session: str, tid: Optional[str] = None) -> Result:
     """Push ``items`` into a v2 run's collection as ``child``. Every record
     is tried; one refusal makes the trigger a skip whose reason counts what
-    went in (those records stay: each push is its own operation). ``tid``
+    went in (those records stay; landing batches commit together). ``tid``
     names the trigger: record ``i`` carries ``<tid>:<i>`` so a second run of
     the same trigger (at least once, doc 2.8) is recognised."""
     hcwd, hscope = holder
@@ -525,11 +525,24 @@ def push_v2(holder: Tuple[str, str], name: str, items: Iterable[Dict[str, Any]],
     pushed: List[str] = []
     replayed: List[str] = []
     refused: List[str] = []
+    if name == LANDING:
+        try:
+            batch_results = runtime.push_landing_batch(cwd=hcwd, scope=hscope, items=items,
+                                                       session=session, tid=tid)
+        except runtime.FlowError as exc:
+            return False, str(exc)
+    else:
+        batch_results = None
     for i, item in enumerate(items):
         try:
-            out = runtime.collection_op("push", name, cwd=hcwd, scope=hscope,
-                                        principal=PRINCIPAL_CHILD, session=session, item=item,
-                                        tid=f"{tid}:{i}" if tid else None)
+            if batch_results is not None:
+                out = batch_results[i]
+                if "error" in out:
+                    raise runtime.FlowError(out["error"])
+            else:
+                out = runtime.collection_op("push", name, cwd=hcwd, scope=hscope,
+                                            principal=PRINCIPAL_CHILD, session=session, item=item,
+                                            tid=f"{tid}:{i}" if tid else None)
         except runtime.FlowError as exc:
             refused.append(f"{_label(item)}: {exc}")
             continue
@@ -795,7 +808,7 @@ def landing_holders(manager: Any, cwds: Sequence[str]) -> Callable[[str, str], L
 
 def push_landing(manager: Any, mesh: Any, *, cwd: str, session: str, target: str,
                  items: Sequence[Dict[str, Any]], cwds: Sequence[str],
-                 tid: Optional[str] = None) -> Result:
+                 tid: Optional[str] = None, origin: Optional[Tuple[str, str]] = None) -> Result:
     """A landing request (``parent:landing`` or ``leader:landing``) onto the
     queue :class:`.landing_route.Router` names: for ``parent`` the nearest
     direct ancestor that can merge, else the mesh leader beside the worker
@@ -813,6 +826,21 @@ def push_landing(manager: Any, mesh: Any, *, cwd: str, session: str, target: str
         ok, detail = push_v2((h.cwd, str(h.run)), LANDING, items, session, tid=tid)
     else:
         ok, detail = push_v1((h.cwd, h.run), str(found.owner), items, session)
+    if origin and tid:
+        from ..cflow2 import landing_receipts
+        from ..cflow2.store import RunStore
+
+        route = {"owner": str(found.owner), "owner_cwd": h.cwd,
+                 "owner_scope": str(h.run or found.owner), "worker": session,
+                 "issues": [i["issue"] for i in items],
+                 "tip": items[0].get("tip") if items else None,
+                 "route_state": "queued" if ok else "partial",
+                 "supported": h.version == "v2"}
+        if h.version == "v2":
+            owner_state = RunStore(h.cwd, str(h.run)).load_state()
+            route["owner_run"] = owner_state["run_id"]
+            route["request_id"] = landing_receipts.routed_request_id(owner_state, tid)
+        runtime.record_landing_route(cwd=origin[0], scope=origin[1], tid=tid, route=route)
     return ok, found.note() + detail
 
 
@@ -994,7 +1022,7 @@ def _push(manager: Any, cwd: str, session: str, push: Dict[str, Any], landing: b
         # session's repository and dropped the round's landing holder
         # (gds6-zvwm.3.3.1.1).
         return push_landing(manager, mesh, cwd=routed_in, session=session, target=target,
-                            items=items, cwds=cwds, tid=tid)
+                            items=items, cwds=cwds, tid=tid, origin=(cwd, scope))
     to = push_to_leader if target == "leader" else push_to_parent
     return to(manager, session=session, name=name, items=items, cwds=cwds, tid=tid)
 

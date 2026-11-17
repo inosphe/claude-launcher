@@ -60,7 +60,8 @@ globalThis.Toolbar = (() => {
   ];
   // Controls that iconify but never leave the row: the goto button is how a
   // session is reached at all, so a narrow column keeps it as `⇱`.
-  const ROW_PINNED = new Set(["term-goto"]);
+  // Landing progress remains readable while the other controls overflow.
+  const ROW_PINNED = new Set(["term-goto", "term-landing"]);
   // Squeeze range: [full, tightest] in px.
   const GAP = [10, 4];
   const PAD = [9, 4];

@@ -7100,6 +7100,9 @@ def describe(r: Run) -> Dict[str, Any]:
         out["acceptance"] = {k: acc.get(k) for k in ("status", "failed", "checked_at")}
     if _col_specs(r):
         out["collections"] = _col_summary(r)
+    if s.get("landing_receipts"):
+        from . import landing_receipts
+        out["landing_receipts"] = landing_receipts.views(s)
     if _col_specs(r) or s.get("triggers"):
         out["pending_triggers"] = len(s.get("triggers") or [])
     if s.get("round"):
@@ -9615,6 +9618,9 @@ def _init_collections(r: "Run", previous: Optional[Dict[str, Any]]) -> None:
                 ev.pop("event", None)
                 r.emit("collection_inherited", run_from=previous.get("run_id"),
                        cursor=cursors.get(name), **ev)
+                if name == "landing":
+                    from . import landing_receipts
+                    landing_receipts.inherit(r, previous)
             continue
         cols[name] = _new_col(r, spec)
     r.state.setdefault("triggers", [])
@@ -9636,6 +9642,10 @@ def _col_apply(r: "Run", op: str, name: str, *, principal: str, by: str, key: An
         raise col_mod.CollectionError(f"unknown collection operation {op!r} "
                                       f"(push, set, remove)")
     ev = dict(ev)
+    if name == "landing" and op == "push":
+        from . import landing_receipts
+        r.state["landing_receipt_target"] = (spec.get("env") or {}).get("TARGET")
+        landing_receipts.observe_push(r, ev, by, tid)
     r.emit(str(ev.pop("event")), **ev)
     return ev
 
@@ -9954,6 +9964,14 @@ def complete_trigger(cwd: Optional[str], scope: Optional[str], tid: str, perform
             return False
         if state is not None:
             recs = state.get("triggers") or []
+            failed = next((rec for rec in recs if str(rec.get("id") or "") == str(tid)), None)
+            if not performed and failed and (failed.get("run") == state.get("run_id")):
+                to = str((failed.get("push") or {}).get("to") or "")
+                if failed.get("do") == "enqueue-landing" or to in ("parent:landing", "leader:landing"):
+                    state["landing_request"] = {
+                        "worker_run": state["run_id"], "worker_round": failed.get("round"),
+                        "failure": str(detail or "landing request was not queued"),
+                    }
             kept = [rec for rec in recs if str(rec.get("id") or "") != str(tid)]
             if len(kept) != len(recs):
                 state["triggers"] = kept
@@ -10073,10 +10091,87 @@ def collection_view(cwd: Optional[str] = None, scope: Optional[str] = None) -> D
         return {"status": "idle", "scope": st.scope, "cwd": str(st.cwd), "collections": {},
                 "pending_triggers": 0}
     r = Run.load(st)
+    from . import landing_receipts
     return {"run": r.state.get("run_id"), "workflow": r.state.get("workflow"),
             "status": r.status, "scope": st.scope, "cwd": str(st.cwd),
             "driver": driver_of(r.state) or None, "collections": _col_summary(r),
-            "pending_triggers": len(r.state.get("triggers") or [])}
+            "pending_triggers": len(r.state.get("triggers") or []),
+            "landing_receipts": landing_receipts.views(r.state)}
+
+
+def landing_ack(*, cwd: Optional[str] = None, scope: Optional[str] = None,
+                session: str = "", principal: str = PR_DRIVER,
+                updates: Any = None, owner_run: str = "",
+                now: Optional[float] = None) -> Dict[str, Any]:
+    """List or atomically update the driver's landing plans. Never sets landed."""
+    from . import landing_receipts
+
+    def fn(r: Run) -> Dict[str, Any]:
+        _require_live(r)
+        if principal not in (PR_DRIVER, "person") or (principal == PR_DRIVER and not may_drive(r.state, session)):
+            raise FlowError("only the landing owner driver or a person may acknowledge requests")
+        if "landing" not in _col_specs(r):
+            raise FlowError("this run has no landing collection")
+        if updates is not None:
+            try:
+                landing_receipts.apply_ack(r, updates, owner_run)
+            except ValueError as exc:
+                raise FlowError(str(exc)) from None
+        return {"owner_run": r.state["run_id"], "scope": r.store.scope,
+                "landing_receipts": landing_receipts.views(r.state)}
+
+    if updates is None:
+        r = Run.load(RunStore(cwd, scope), now)
+        return fn(r)
+    return _mutate(cwd, scope, now, fn)
+
+
+def push_landing_batch(*, cwd: str, scope: str, items: List[Dict[str, Any]],
+                       session: str, tid: Optional[str] = None,
+                       now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Commit all accepted landing rows and receipts in one owner transaction.
+
+    Invalid records are reported individually, preserving the trigger's
+    established partial-success contract; no reader sees a half-built batch.
+    """
+    def fn(r: Run) -> List[Dict[str, Any]]:
+        _require_live(r)
+        results = []
+        for i, item in enumerate(items):
+            try:
+                event = _col_apply(r, "push", "landing", principal="child", by=session,
+                                   item=item, tid=f"{tid}:{i}" if tid else None)
+                results.append({"applied": event})
+            except col_mod.CollectionError as exc:
+                results.append({"error": str(exc)})
+        from . import landing_receipts
+        for i, result in enumerate(results):
+            if "applied" not in result:
+                continue
+            token = landing_receipts.token_of(f"{tid}:{i}" if tid else "", items[i], session)
+            rid = landing_receipts.request_id(r.state["run_id"], token)
+            receipt = r.state.get("landing_receipts", {}).get(rid)
+            if receipt is not None:
+                receipt["batch_complete"] = all("applied" in v for v in results)
+        return results
+    return _mutate(cwd, scope, now, fn)
+
+
+def record_landing_route(*, cwd: str, scope: str, tid: str, route: Dict[str, Any]) -> None:
+    """Checkpoint a structured route after the owner committed the push.
+
+    Replayed trigger pushes recover a crash between these two independent
+    transactions. A trigger from an archived worker run cannot overwrite its
+    successor's route.
+    """
+    def fn(r: Run) -> None:
+        _require_live(r)
+        if not tid.startswith(str(r.state["run_id"]) + "/"):
+            raise FlowError("landing trigger belongs to another worker run")
+        route.update(worker_run=r.state["run_id"], worker_round=round_of(r.state, r.chart))
+        r.state["landing_request"] = route
+        r.emit("landing_request_routed", **route)
+    _mutate(cwd, scope, None, fn)
 
 
 def collection_op(op: str, name: str, *, cwd: Optional[str] = None,
