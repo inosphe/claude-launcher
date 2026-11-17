@@ -23,6 +23,14 @@ from claude_launcher.cflow2.frontend import compile_text
 WF_DIR = Path(claude_launcher.__file__).parent / "workflows"
 V1 = WF_DIR / "improv-worker.yaml"
 V2 = WF_DIR / "v2" / "improv-worker-v2.yaml"
+# reviewer-ensure's steps are one fragment of review-request-common, shared with
+# the pre-review procedure review-request (claunch-72cmk): the node's own prompt
+# is the fragment reference.
+RRC = WF_DIR / "v2" / "review-request-common.yaml"
+
+
+def _reviewer_ensure_text() -> str:
+    return yaml.safe_load(RRC.read_text(encoding="utf-8"))["fragments"]["reviewer-ensure-steps"]
 COMMON = WF_DIR / "v2" / "improv-common.yaml"
 SELF_IMPROVE = WF_DIR / "v2" / "self-improve-common.yaml"
 
@@ -857,8 +865,9 @@ def test_reviewer_ensure_passes_the_model_even_with_no_selector():
     so the rotation cursor still moves once (claunch-cvife.1's lesson).
     """
     chart = _chart()
-    [prompt] = [n.get("prompt") for nid, n in chart.nodes.items()
-                if nid.rsplit("/", 1)[-1] == "reviewer-ensure"]
+    # two places compile it (the item's pre-review ensure and land's), one text
+    [prompt] = list({n.get("prompt") for nid, n in chart.nodes.items()
+                     if nid.rsplit("/", 1)[-1] == "reviewer-ensure"})
     text = " ".join(prompt.split())
     assert "selector`가 비었으면 이 필드를 넣지 않는다" in text  # profile still omitted
     assert "그래도 `model`이 있으면 `model` 필드에는 그 값을 넣는다" in text
@@ -3176,7 +3185,7 @@ def test_reviewer_is_released_at_auto_release_and_recycled_on_new_task():
     assert "`AUTO-RELEASE` 줄에 `reviewer: <이름>`으로 적은 이름을 고른다" in new_task
     assert "끝난 런의 reviewer-ensure 값을 여기서 얻을 수 없다" in new_task
     assert "session.spawn" in nodes["end-new-task"]["effects"]
-    ensure = _words(nodes["reviewer-ensure"]["prompt"])
+    ensure = _words(_reviewer_ensure_text())
     assert "REVIEWER RECYCLE:" in ensure
     assert "`withdraw: true`로 요청을 거둔 뒤" in ensure
     assert "rejected·failed·withdrawn·moot" in ensure
@@ -3234,7 +3243,7 @@ def test_the_review_report_thread_is_opened_and_the_reviewer_invited():
     # ...and the reviewer is told the invite arrives after its answer
     assert "손님 초대는 네 답 뒤에 온다" in ask
     # the spawned reviewer is told its reporting channel before it is invited
-    spawn = _words(nodes["reviewer-ensure"]["prompt"])
+    spawn = _words(_reviewer_ensure_text())
     assert "보고 채널" in spawn and "review-report-thread" in spawn
     assert "손님 초대는 네가 답한 뒤에 온다" in spawn
     # the workflow carries the value between the nodes
@@ -3255,7 +3264,7 @@ def test_reviewer_ensure_returns_a_session_name_not_a_handle():
     필드는 값 하나이고, 설명이 붙으면 다음 노드가 그 문자열을 이름으로 쓴다.
     """
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
-    ensure = _words(doc["nodes"]["reviewer-ensure"]["prompt"])
+    ensure = _words(_reviewer_ensure_text())
     assert "`reviewer` 필드에는 세션 이름을 넣는다 — 핸들이 아니다" in ensure
     assert "claunch mesh members" in ensure
     assert "관계 주석" in ensure

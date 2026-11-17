@@ -21978,6 +21978,42 @@ $("term-retro").addEventListener("click", async () => {
   finally { btn.disabled = false; }
 });
 
+/* Review request (claunch-72cmk.1): start the main run's side run `review`
+   (review-request-v2) through the daemon. The run's slot comes from the cflow
+   rail row the page already polls; a session with no running run is refused
+   here, and the daemon refuses the rest (a finished run, a review already
+   running) -- either way the reason goes up as a notice, since the press
+   otherwise leaves no trace. */
+async function requestSessionReview(name, btn) {
+  if (!name) return;
+  const row = (typeof cflow2RailCache === "object" && cflow2RailCache && cflow2RailCache[name]) || null;
+  const refused = (why) => notify("review request refused", `${name}: ${why}`,
+    { source: "page", kind: "warn", session: name });
+  if (!row || !row.cwd || !row.scope) {
+    refused("no cflow run is running in this session -- the review request starts beside a running improv-worker-v2 run");
+    return;
+  }
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await api("/api/cflow2/review-request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cwd: row.cwd, scope: row.scope }),
+    });
+    const info = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      refused(info.error || `HTTP ${resp.status}`);
+    } else {
+      notify("review request started", `${name}: side run ${(info.side || {}).scope || "review"} -- ` +
+        "the session ensures a reviewer, then the daemon invites and mentions it in the pre-review thread",
+        { source: "page", session: name });
+    }
+  } catch { /* auth overlay is up */ }
+  finally { if (btn) btn.disabled = false; }
+}
+$("term-reviewreq").addEventListener("click", () =>
+  requestSessionReview(currentName, $("term-reviewreq")));
+
 /* ------------------------------------------------------------------ */
 /* terminal attachment                                                */
 /* ------------------------------------------------------------------ */

@@ -176,6 +176,8 @@ def test_worker_v2_groups_the_approval_reviewer_routing_and_pr_inputs():
         # it gates the landing request, not the coding start.
         "require_merge_approval": "착지 승인",
         "reviewer_route": "리뷰어",
+        # claunch-72cmk: the pre-review switch sits with the reviewer route.
+        "initial_reviewer": "리뷰어",
         "session_routing": "라우팅", "delegate_route": "라우팅",
         "bookkeeping_fork": "병렬 작업", "parallel_fork": "병렬 작업",
         "force_pr": "PR", "force_no_pr": "PR",
@@ -285,8 +287,11 @@ def test_worker_v2_routes_its_reviewer_through_the_reviewer_slot():
     # claunch-diyqv: the empty input now falls to `{model: large}` -- the
     # worker's own profile with the large tier, not a bare "session".
     assert chart.meta["routing_slots"]["reviewer"]["default"] == {"model": "large"}
-    [prompt] = [n.get("prompt") for nid, n in chart.nodes.items()
-                if nid.rsplit("/", 1)[-1] == "reviewer-ensure"]
+    # claunch-72cmk: reviewer-ensure compiles at two places (the pre-review
+    # before plan-work and the post-review); both carry the one fragment
+    prompts = {n.get("prompt") for nid, n in chart.nodes.items()
+               if nid.rsplit("/", 1)[-1] == "reviewer-ensure"}
+    [prompt] = prompts
     assert ('claunch route-slot resolve improv-worker-v2/reviewer '
             '--input "${data.inputs.reviewer_route}" --json') in prompt
     # The case-0 exception check must not move a rotation cursor: only the

@@ -1391,6 +1391,9 @@ def build_app(
     # sub procedures (docs 2.12.1-2.12.3, claunch-8t5r0)
     r.add_get("/api/cflow2/procedures", h_cflow2_procedures)
     r.add_post("/api/cflow2/call", h_cflow2_call)
+    # the session header's review button: a side run beside the main run
+    # (claunch-72cmk.1)
+    r.add_post("/api/cflow2/review-request", h_cflow2_review_request)
     r.add_get("/api/cflow2/packs", h_cflow2_packs)
     r.add_post("/api/cflow2/packs/install", h_cflow2_pack_install)
     r.add_post("/api/cflow2/packs/remove", h_cflow2_pack_remove)
@@ -8466,6 +8469,71 @@ async def h_cflow2_call(request: web.Request) -> web.Response:
             who=(f"session {session['name']}" if session and session.get("name")
                  else "a session" if session else "the user from the dashboard"),
             procedure=procedure, call=called.get("call"), mode=mode, label=label, how=how))
+    return json_response(payload)
+
+
+#: The side run the session header's review button starts (claunch-72cmk.1):
+#: improv-worker-v2 declares it under ``sides:`` as review-request-v2.
+REVIEW_SIDE = "review"
+
+NUDGE_CFLOW2_REVIEW_SIDE = (
+    "cflow2: {who} started the review request side run '{side}' beside your main "
+    "run (slot {scope}) - drive it with the flow_* tools and side '{side}': it ensures "
+    "a reviewer, then the daemon invites it into the pre-review thread and mentions it"
+)
+
+
+def _review_side_inputs(cwd: str, scope: str) -> dict:
+    """The side run's start inputs, read from the main run: the issue its
+    round is on (``data.claim.issue``, else the start input) and the reviewer
+    route the person chose for it. A main run that is missing or finished is
+    refused here with the reason a person reads."""
+    st = cflow2_store.RunStore(cwd, scope)
+    if not st.exists():
+        raise cflow2_runtime.FlowError(
+            f"no cflow run in slot {scope!r}: the review request needs this session's "
+            f"improv-worker-v2 run to be running")
+    state = st.load_state()
+    status = state.get("status")
+    if status not in cflow2_runtime.LIVE_STATUSES:
+        raise cflow2_runtime.FlowError(
+            f"the session's cflow run is {status}, not running: the review request "
+            f"starts only beside a running run")
+    data = state.get("data") or {}
+    inputs = data.get("inputs") or {}
+    issue = ((data.get("claim") or {}).get("issue")) or inputs.get("issue") or ""
+    return {"issue": str(issue or ""), "reviewer_route": str(inputs.get("reviewer_route") or "")}
+
+
+async def h_cflow2_review_request(request: web.Request) -> web.Response:
+    """The session header's review button (claunch-72cmk.1): start the side run
+    ``review`` (review-request-v2) beside the session's live main run -- ensure
+    a reviewer, then the daemon's probe opens or reuses the pre-review thread,
+    invites the reviewer and mentions it. A side run rather than a call, so it
+    runs while the main run stands at a gate or the plan wait. Refused (400,
+    the reason in ``error``) when the main run is missing or finished, when it
+    declares no such side, or when the review side is already running. Body:
+    cwd, scope (the main run). The driver is told."""
+    resolved, err = await _cflow_action_cwd(request)
+    if err:
+        return err
+    cwd, scope, _body = resolved
+    if cflow2_store.side_of(cflow2_store.normalize_scope(scope)):
+        return json_error(400, "the review request starts beside the session's main run, "
+                               "not from a side run")
+    inputs = await asyncio.to_thread(_review_side_inputs, cwd, scope)
+    payload = await asyncio.to_thread(
+        cflow2_runtime.start_side, REVIEW_SIDE, cwd=cwd, main=scope, inputs=inputs,
+        caller=cflow2_runtime.CALLER_USER)
+    session = _session_actor(request)
+    side_scope = cflow2_store.side_scope(cflow2_store.normalize_scope(scope), REVIEW_SIDE)
+    payload["nudge_scheduled_sessions"] = await _nudge_sessions(
+        request.app["manager"], cwd, scope,
+        NUDGE_CFLOW2_REVIEW_SIDE.format(
+            who=(f"session {session['name']}" if session and session.get("name")
+                 else "a session" if session else "the user from the dashboard"),
+            side=REVIEW_SIDE, scope=side_scope))
+    payload["side"] = {"name": REVIEW_SIDE, "scope": side_scope}
     return json_response(payload)
 
 
