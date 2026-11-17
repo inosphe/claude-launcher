@@ -22,6 +22,25 @@ The scratch worktree is removed on every path. Exit codes: ``0`` preview left,
 ``1`` the measurement failed (no ref), ``2`` could not run, ``3`` the merge
 conflicts (no ref).
 
+Narrowing and bundling (claunch-hu29j)
+--------------------------------------
+Two options cut the window time a preview costs, neither by measuring less than
+a gate can justify:
+
+``--only m1,m2`` runs just those modules (``changed_tests.py --only``). For a
+candidate whose only overlap with the target's advance is rewritten test
+modules, ``merge_ready`` prints the exact list; ``--auto-narrow`` asks the same
+rules itself (``merge_ready.narrow_modules``) and falls back to the candidate's
+whole selection for any candidate it cannot narrow.
+
+``--branch`` repeated merges all the candidates onto ``--base`` in one worktree,
+measures that tree once -- one wait for the test window instead of one per
+candidate -- and then leaves each candidate its own two-parent preview ref
+(``git merge-tree`` plus ``commit-tree``, no worktree per candidate). If the
+bundle is red the candidates are measured one by one, so the red one is named
+and the others still get their refs. A candidate that does not merge cleanly is
+named and left out of the bundle. The exit code is the worst of the candidates'.
+
 The measurement is ``uv sync`` plus ``tools/changed_tests.py`` run on the
 scratch worktree, both halves with ``--repo``/``--directory`` for the reason
 ``merge_ready.py`` gives (claunch-873ys). ``--measure-cmd`` replaces it with one
@@ -34,6 +53,7 @@ picks its own (``CLAUNCH_TEST_MODE``, else ``full`` under ``CI``, else
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -57,13 +77,15 @@ def _rev(repo: str, ref: str) -> Optional[str]:
 
 
 def _measure(wt: str, base_tip: str, custom: Optional[str],
-             test_mode: Optional[str] = None) -> int:
+             test_mode: Optional[str] = None, only: Optional[List[str]] = None) -> int:
     if custom:
         return subprocess.run(custom, shell=True, cwd=wt).returncode
     gate = ["uv", "run", "--directory", wt, "--no-sync", "python", "tools/changed_tests.py",
             "--repo", wt, "--base", base_tip]
     if test_mode:
         gate += ["--mode", test_mode]
+    for module in only or ():
+        gate += ["--only", module]
     steps: List[List[str]] = [
         ["uv", "sync", "--extra", "test", "--directory", wt],
         gate,
@@ -75,21 +97,155 @@ def _measure(wt: str, base_tip: str, custom: Optional[str],
     return 0
 
 
+def _load_merge_ready():
+    """``tools/merge_ready.py`` by path, for its advance-check rules."""
+    spec = importlib.util.spec_from_file_location(
+        "merge_ready", Path(__file__).resolve().parent / "merge_ready.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _narrow(repo: str, branch: str, tip: str, base_tip: str, ref: str) -> Optional[List[str]]:
+    """The modules the advance check says ``tip`` needs on ``base_tip``, or None."""
+    try:
+        return _load_merge_ready().narrow_modules(Path(repo), ref, tip, base_tip)
+    except Exception as exc:  # a bonus answer: any failure measures the whole selection
+        print(f"narrow: {branch}: cannot ask the advance check ({exc}); measuring the whole selection")
+        return None
+
+
+def _pair_commit(repo: str, name: str, base_tip: str, tip: str) -> Optional[str]:
+    """The merge of ``tip`` onto ``base_tip`` as a commit, without a worktree."""
+    done = _git(repo, "merge-tree", "--write-tree", base_tip, tip)
+    if done.returncode != 0:
+        return None
+    tree = done.stdout.split()[0]
+    made = _git(repo, "-c", "user.name=preview-land", "-c", "user.email=preview@claunch.invalid",
+                "commit-tree", tree, "-p", base_tip, "-p", tip, "-m", f"preview of {name}")
+    return made.stdout.strip() if made.returncode == 0 else None
+
+
+def _preview_one(repo: str, scratch: str, name: str, tip: str, base_tip: str, base_name: str,
+                 ref: str, custom: Optional[str], test_mode: Optional[str],
+                 only: Optional[List[str]]) -> int:
+    Path(scratch).mkdir(parents=True, exist_ok=True)
+    wt = tempfile.mkdtemp(prefix="preview-", dir=scratch)
+    try:
+        added = _git(repo, "worktree", "add", "--detach", wt, base_tip)
+        if added.returncode != 0:
+            print(f"cannot run: git worktree add: {added.stderr.strip()}", file=sys.stderr)
+            return CANNOT_RUN
+        merged = _git(wt, "-c", "user.name=preview-land", "-c", "user.email=preview@claunch.invalid",
+                      "merge", "--no-ff", "-m", f"preview of {name}", tip)
+        if merged.returncode != 0:
+            _git(wt, "merge", "--abort")
+            print(f"conflict: {name} does not merge onto {base_name} ({base_tip[:12]})")
+            return CONFLICT
+        head = _git(wt, "rev-parse", "HEAD").stdout.strip()
+        code = _measure(wt, base_tip, custom, test_mode, only)
+        if code != 0:
+            print(f"measure failed: exit {code} on the merge of {name} onto "
+                  f"{base_name} ({base_tip[:12]}); no preview ref left")
+            return MEASURE_FAILED
+        updated = _git(repo, "update-ref", ref, head)
+        if updated.returncode != 0:
+            print(f"cannot run: update-ref {ref}: {updated.stderr.strip()}", file=sys.stderr)
+            return CANNOT_RUN
+        print(f"preview: {ref} -> {head[:12]} (tip {tip[:12]} + {base_name} {base_tip[:12]})"
+              + (f" [narrowed to {len(only)} module(s)]" if only else ""))
+        return OK
+    finally:
+        _git(repo, "worktree", "remove", "--force", wt)
+        shutil.rmtree(wt, ignore_errors=True)
+        _git(repo, "worktree", "prune")
+
+
+def _bundle(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_name: str,
+            custom: Optional[str], test_mode: Optional[str],
+            only_by: dict) -> int:
+    """One measurement for several candidates; a ref for each that merged."""
+    Path(scratch).mkdir(parents=True, exist_ok=True)
+    wt = tempfile.mkdtemp(prefix="preview-", dir=scratch)
+    code = OK
+    merged: List[tuple] = []
+    try:
+        added = _git(repo, "worktree", "add", "--detach", wt, base_tip)
+        if added.returncode != 0:
+            print(f"cannot run: git worktree add: {added.stderr.strip()}", file=sys.stderr)
+            return CANNOT_RUN
+        for name, tip, ref in cands:
+            done = _git(wt, "-c", "user.name=preview-land", "-c", "user.email=preview@claunch.invalid",
+                        "merge", "--no-ff", "-m", f"preview of {name}", tip)
+            if done.returncode != 0:
+                _git(wt, "merge", "--abort")
+                print(f"conflict: {name} does not merge onto {base_name} ({base_tip[:12]}) "
+                      f"together with {', '.join(n for n, _, _ in merged) or 'the base'}; left out of the bundle")
+                code = CONFLICT
+                continue
+            merged.append((name, tip, ref))
+        if not merged:
+            return code
+        narrowed = [only_by.get(n) for n, _, _ in merged]
+        only = None
+        if all(o is not None for o in narrowed):
+            only = sorted({m for o in narrowed for m in o})
+        measured = _measure(wt, base_tip, custom, test_mode, only)
+        if measured == 0:
+            for name, tip, ref in merged:
+                pair = _pair_commit(repo, name, base_tip, tip)
+                if pair is None or _git(repo, "update-ref", ref, pair).returncode != 0:
+                    print(f"cannot run: no preview commit for {name}", file=sys.stderr)
+                    code = max(code, CANNOT_RUN)
+                    continue
+                print(f"preview: {ref} -> {pair[:12]} (tip {tip[:12]} + {base_name} {base_tip[:12]}) "
+                      f"[bundle of {len(merged)}"
+                      + (f", narrowed to {len(only)} module(s)" if only else "") + "]")
+            return code
+        print(f"bundle measure failed: exit {measured} on {len(merged)} candidate(s) together; "
+              f"measuring them one by one")
+    finally:
+        _git(repo, "worktree", "remove", "--force", wt)
+        shutil.rmtree(wt, ignore_errors=True)
+        _git(repo, "worktree", "prune")
+    for name, tip, ref in merged:
+        one = _preview_one(repo, scratch, name, tip, base_tip, base_name, ref, custom,
+                           test_mode, only_by.get(name))
+        code = max(code, one) if one != OK else code
+    return code
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--repo", default=".", help="a checkout of the repository (default: cwd)")
-    ap.add_argument("--branch", required=True, help="the candidate, as merge_ready is given it")
+    ap.add_argument("--branch", required=True, action="append",
+                    help="the candidate, as merge_ready is given it; repeat it to measure "
+                         "several candidates in one bundle (one window wait)")
     ap.add_argument("--base", default="master", help="what to merge onto (default: master)")
     ap.add_argument("--preview-ref", default=None,
-                    help=f"where to leave the merge (default: {PREVIEW_NS}/<branch>)")
+                    help=f"where to leave the merge (default: {PREVIEW_NS}/<branch>); "
+                         f"one --branch only")
     ap.add_argument("--scratch", default=None,
                     help="directory for the worktree (default: $CLAUNCH_SCRATCH)")
     ap.add_argument("--measure-cmd", default=None,
                     help="shell command run in the worktree instead of the changed-tests measurement")
     ap.add_argument("--test-mode", choices=("sampling", "partial", "full"), default=None,
                     help="changed_tests.py --mode for the measurement (default: its own: "
-                         "CLAUNCH_TEST_MODE, else full under CI, else sampling)")
+                         "CLAUNCH_TEST_MODE, else full under CI, else sampling -- claunch-ce872)")
+    ap.add_argument("--only", default=None, metavar="M1,M2",
+                    help="measure just these test modules (changed_tests.py --only); "
+                         "merge_ready prints the list when the advance allows it")
+    ap.add_argument("--auto-narrow", action="store_true",
+                    help="ask merge_ready's advance check which modules each candidate needs; "
+                         "a candidate it cannot narrow keeps its whole selection")
     args = ap.parse_args(argv)
+    if len(args.branch) > 1 and args.preview_ref:
+        print("cannot run: --preview-ref names one ref and several --branch were given",
+              file=sys.stderr)
+        return CANNOT_RUN
+    if args.only and args.auto_narrow:
+        print("cannot run: --only and --auto-narrow both choose the modules", file=sys.stderr)
+        return CANNOT_RUN
 
     top = _git(args.repo, "rev-parse", "--show-toplevel")
     if top.returncode != 0:
@@ -100,41 +256,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not scratch:
         print("cannot run: no --scratch and CLAUNCH_SCRATCH is not set", file=sys.stderr)
         return CANNOT_RUN
-    tip, base_tip = _rev(repo, args.branch), _rev(repo, args.base)
-    if not tip or not base_tip:
-        print(f"cannot run: cannot resolve {args.branch if not tip else args.base}", file=sys.stderr)
+    base_tip = _rev(repo, args.base)
+    if not base_tip:
+        print(f"cannot run: cannot resolve {args.base}", file=sys.stderr)
         return CANNOT_RUN
-    ref = args.preview_ref or f"{PREVIEW_NS}/{args.branch}"
+    cands: List[tuple] = []
+    for branch in args.branch:
+        tip = _rev(repo, branch)
+        if not tip:
+            print(f"cannot run: cannot resolve {branch}", file=sys.stderr)
+            return CANNOT_RUN
+        cands.append((branch, tip, args.preview_ref or f"{PREVIEW_NS}/{branch}"))
 
-    Path(scratch).mkdir(parents=True, exist_ok=True)
-    wt = tempfile.mkdtemp(prefix="preview-", dir=scratch)
-    try:
-        added = _git(repo, "worktree", "add", "--detach", wt, base_tip)
-        if added.returncode != 0:
-            print(f"cannot run: git worktree add: {added.stderr.strip()}", file=sys.stderr)
-            return CANNOT_RUN
-        merged = _git(wt, "-c", "user.name=preview-land", "-c", "user.email=preview@claunch.invalid",
-                      "merge", "--no-ff", "-m", f"preview of {args.branch}", tip)
-        if merged.returncode != 0:
-            _git(wt, "merge", "--abort")
-            print(f"conflict: {args.branch} does not merge onto {args.base} ({base_tip[:12]})")
-            return CONFLICT
-        head = _git(wt, "rev-parse", "HEAD").stdout.strip()
-        code = _measure(wt, base_tip, args.measure_cmd, args.test_mode)
-        if code != 0:
-            print(f"measure failed: exit {code} on the merge of {args.branch} onto "
-                  f"{args.base} ({base_tip[:12]}); no preview ref left")
-            return MEASURE_FAILED
-        updated = _git(repo, "update-ref", ref, head)
-        if updated.returncode != 0:
-            print(f"cannot run: update-ref {ref}: {updated.stderr.strip()}", file=sys.stderr)
-            return CANNOT_RUN
-        print(f"preview: {ref} -> {head[:12]} (tip {tip[:12]} + {args.base} {base_tip[:12]})")
-        return OK
-    finally:
-        _git(repo, "worktree", "remove", "--force", wt)
-        shutil.rmtree(wt, ignore_errors=True)
-        _git(repo, "worktree", "prune")
+    only_by: dict = {}
+    for name, tip, ref in cands:
+        if args.only:
+            only_by[name] = [m for m in args.only.split(",") if m]
+        elif args.auto_narrow:
+            narrow = _narrow(repo, name, tip, base_tip, ref)
+            if narrow is not None:
+                only_by[name] = narrow
+                print(f"narrow: {name}: {len(narrow)} module(s): {' '.join(narrow)}")
+    if len(cands) == 1:
+        name, tip, ref = cands[0]
+        return _preview_one(repo, scratch, name, tip, base_tip, args.base, ref,
+                            args.measure_cmd, args.test_mode, only_by.get(name))
+    return _bundle(repo, scratch, cands, base_tip, args.base, args.measure_cmd,
+                   args.test_mode, only_by)
 
 
 if __name__ == "__main__":

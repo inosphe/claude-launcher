@@ -3372,6 +3372,37 @@ def test_include_adds_a_module_the_change_does_not_reach(repo, capsys):
     assert "1 of them named by --include" in out
 
 
+# --------------------------------------------------------------------------- #
+# claunch-hu29j: --only runs exactly the named modules, and says so
+# --------------------------------------------------------------------------- #
+def test_only_replaces_the_selection_and_keys_the_receipt_apart(repo, gate, capsys):
+    """A re-measurement narrowed by the advance check runs just the modules
+    that check named. The receipt's selection is that list, so it can never
+    answer for the whole selection (the ``--check`` lookup of the full list
+    finds nothing)."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    tree = changed_tests.worktree_tree(repo)
+    derived = changed_tests.select(repo, changed_tests.changed_paths(repo, "master"))
+
+    assert gate("--only", "tests/test_unrelated.py") == 0
+    out = capsys.readouterr().out
+    assert "narrowed: --only runs 1 module(s) instead of the" in out
+    assert "1 test module(s) selected" in out
+
+    narrow = ["tests/test_unrelated.py"]
+    path = changed_tests.receipt_path(repo, tree, narrow, gate.receipts)
+    assert json.loads(path.read_text(encoding="utf-8"))["selection"] == narrow
+    assert changed_tests.find_receipt(repo, tree, derived, gate.receipts) is None
+
+
+def test_only_refuses_a_missing_module_and_the_full_suite(repo, gate, capsys):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert gate("--only", "tests/test_nope.py") == changed_tests.CANNOT_TELL
+    assert gate("--only", "tests/test_unrelated.py", "--full") == changed_tests.CANNOT_TELL
+    assert gate.runs() == 0
+    assert "--full runs the suite" in capsys.readouterr().out
+
+
 def test_a_missing_include_fails_before_anything_runs(repo, gate, capsys):
     """A selection quietly smaller than what was asked for is the false green
     this file is about: the caller would read the run as covering the module
