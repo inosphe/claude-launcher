@@ -1680,7 +1680,7 @@ def test_an_undecidable_probe_leaves_the_question_open(tmp_path, monkeypatch):
     assert not any(c["label"] == "settle-check" for c in st.get("choices") or [])
     assert not any(x["node"].endswith("closure-wait-timed") for x in st.get("waits") or [])
     # 판정 불가로 서는 wait에도 기한이 없다 — 있으면 「판정 불가 시각 + 300초」가
-    # plan 대기 카드에 실려 질문의 실제 마감과 어긋난다(claunch-kjh99.4).
+    # TIMERS 줄(run_timers)에 칩으로 실려 질문의 실제 마감과 어긋난다(claunch-kjh99.4).
     [unclear] = [x for x in st.get("waits") or [] if x["node"].endswith("closure-probe-unclear")]
     assert unclear["seconds"] is None and unclear["due"] is None
 

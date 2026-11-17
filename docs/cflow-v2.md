@@ -4502,8 +4502,8 @@ PR은 닫고 브랜치는 지웠다.
 
 false 갈래는 60초 대기 뒤 300초 질문으로 이어지는 두 단계였다(claunch-umf88.1). 사용자 지시
 (2026-11-16, claunch-kjh99.2)로 300초 창 하나로 합쳤다. 기한은 바깥 `timeout`의 300초 하나다. 질문 카드의 마감(`enclosing_deadline`)이 이것이고, `wait`에는
-`seconds`를 두지 않는다 — plan 대기 카드의 gate timer는 `seconds`가 있는 wait에만 마감을 싣기
-때문에(claunch-kjh99.1) 두면 실제 마감과 다른 타이머가 선다. `closure-probe-unclear`는 늘 거짓인
+`seconds`를 두지 않는다 — plan 대기 카드의 gate timer(claunch-kjh99.1)와 TIMERS 줄
+(`run_timers`)은 `seconds`가 있는 wait에 마감을 싣기 때문에 두면 실제 마감과 다른 타이머가 선다. `closure-probe-unclear`는 늘 거짓인
 `until`로 경주가 취소될 때까지 선다(claunch-kjh99.4). 질문의 답 가운데 pause와 reject는 `raise`로
 창 밖의 `catch`에 가므로 pause의 기한 없는 대기는 창이 닫혀도 끊기지 않는다.
 
