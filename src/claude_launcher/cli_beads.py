@@ -425,6 +425,10 @@ def normalized_for_policy(words: Sequence[str]) -> Tuple[str, ...]:
             if name in BR_GLOBAL_VALUE_FLAGS:
                 i += 1 if "=" in word else 2
                 continue
+            width = _short_value_width(word, BR_GLOBAL_VALUE_FLAGS)
+            if width:
+                i += width
+                continue
             if name in BR_GLOBAL_FLAGS or word in BR_GLOBAL_SHORT_BOOLEANS:
                 i += 1
                 continue
@@ -506,6 +510,37 @@ BR_GLOBAL_SHORT_BOOLEANS = ("-q", "-v", "-h", "-V")
 BR_GLOBAL_SHORT_LETTERS = frozenset("qvhV")
 
 
+def _short_value_width(word: str, value_options) -> int:
+    """How many words a SHORT option word carrying a value option consumes.
+
+    ``0`` when ``word`` is not one. The scans already read ``-C <dir>`` and
+    ``-C=<dir>``; both split on the option's NAME. bd's parser (cobra/pflag)
+    takes two more spellings, measured on bd 1.3.4 against a missing dir
+    (both answer ``cannot use -C directory "/nonexistent"``):
+
+    - attached: ``-C/nonexistent`` -- the value is the rest of the word;
+    - bundled: ``-qC/nonexistent``, ``-vqC/nonexistent`` -- boolean short
+      flags first, the value option last, its value attached or (``-qC``)
+      in the next word.
+
+    Neither has a name the scans knew, so the word read as the subcommand
+    and ``claunch beads -C<dir> delete <id> --force`` passed the policy
+    (review of claunch-nw6b1 @ 94182def2). Attached, the word consumes only
+    itself; a bundle ending on the value option consumes the next word too.
+    """
+    if len(word) < 2 or word[0] != "-" or word[1] == "-":
+        return 0
+    letters = word[1:]
+    for i, letter in enumerate(letters):
+        if "-" + letter in value_options:
+            if i == 0 and len(letters) == 1:
+                return 0  # plain ``-C``: the name-based reading already has it
+            return 1 if letters[i + 1:] else 2
+        if letter not in BR_GLOBAL_SHORT_LETTERS:
+            return 0
+    return 0
+
+
 def call_subcommand(args: Sequence[str]) -> Tuple[str, ...]:
     """``args`` with its leading global options removed.
 
@@ -533,6 +568,10 @@ def call_subcommand(args: Sequence[str]) -> Tuple[str, ...]:
         name = word.split("=", 1)[0]
         if name in BR_GLOBAL_VALUE_FLAGS:
             i += 2 if "=" not in word else 1
+            continue
+        width = _short_value_width(word, BR_GLOBAL_VALUE_FLAGS)
+        if width:
+            i += width
             continue
         if name in BR_GLOBAL_FLAGS:
             i += 1
