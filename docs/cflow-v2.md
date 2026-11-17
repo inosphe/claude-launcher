@@ -2316,6 +2316,15 @@ v1의 `request_goto`에 해당한다. 드라이버는 런을 직접 옮길 수 �
   선택, ask 답)은 막지 않는다. `flow_status`는 `move_request`와 `next`의 첫 안내로
   이 사실을 알린다.
 - 철회: `flow_request_move {cancel: true}` → 저널 `move_withdrawn`.
+- 부모가 내는 요청(claunch-pubfq): 부모 plan이 바뀌어 자식 plan을 다시 써야 할 때
+  부모 세션은 MCP `flow_request_child_move {child, node(기본 item), reason}`
+  (`runtime.request_child_move`)으로 자식 런에 이동 요청을 올린다. 요청에는
+  `filed_by: parent`가 실린다. 이 요청은 사람만 승인한다 — 부모의 `flow_move`는
+  거절되고(`resolve_move`), 기한 뒤 자동 승인도 없다. 자식(드라이버)은 이 요청을
+  철회하거나 자기 요청으로 바꿀 수 없고, 요청이 열린 동안 자식의 진행 도구는 위의
+  대기 규칙대로 거절된다. 철회는 요청한 부모만 한다
+  (`flow_request_child_move {child, cancel: true}`, `runtime.cancel_child_move`).
+  자식이 이미 자기 요청을 올려 둔 동안에는 부모의 요청을 받지 않는다.
 - v1 도구의 안내: v2 런만 드라이브하는 세션이 v1 MCP 도구(`request_goto`, `select`,
   `report`, `next`, `status` 등)를 호출하면, v1 런이 없다는 오류 대신 대응하는 v2
   도구를 알리는 오류를 받는다(`cflow/mcp.py`의 `call_tool`). `request_goto`의 대응은
