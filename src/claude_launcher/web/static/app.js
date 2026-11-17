@@ -63890,6 +63890,22 @@ async function openThreadChildGuest(thread) {
 }
 globalThis.openThreadChildGuest = openThreadChildGuest;
 
+/* The thread owner's parent and children, for the threads pane's one-click
+   guest invite (claunch-y8fxa). Read from the sessions list the rail already
+   holds; a session that has exited or is archived is left out, since an
+   invite to it reaches no one. */
+function threadGuestKin(owner) {
+  const live = (s) => s && s.name && s.status !== "exited" && !s.archived_at;
+  const me = sessionsCache.find((s) => s.name === owner);
+  const up = me && me.parent ? sessionsCache.find((s) => s.name === me.parent) : null;
+  return {
+    parent: live(up) ? up.name : null,
+    children: sessionsCache.filter((s) => s.parent === owner && s.name !== owner && live(s))
+      .map((s) => s.name),
+  };
+}
+globalThis.threadGuestKin = threadGuestKin;
+
 /* "Spawn same setup": the wizard with both tabs offered. The Child session
    tab is pinned to `s`; the New session tab is the same seed plus the
    directory, which a child inherits from `s` but a top-level session has to

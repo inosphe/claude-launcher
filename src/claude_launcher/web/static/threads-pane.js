@@ -1182,6 +1182,22 @@ globalThis.ThreadsPane = (() => {
     }));
   }
 
+  /* [["parent"|"child", session], ...] the owner's kin that can still be
+     invited: app.js's sessions list (globalThis.threadGuestKin) minus the
+     owner and the thread's current guests. Empty when app.js is absent. */
+  function kinCandidates(t) {
+    const fn = globalThis.threadGuestKin;
+    if (!t || !t.session || typeof fn !== "function") return [];
+    const kin = fn(t.session) || {};
+    const taken = new Set([t.session, ...(t.guests || []).map((g) => g.session)]);
+    const out = [];
+    if (kin.parent && !taken.has(kin.parent)) { out.push(["parent", kin.parent]); taken.add(kin.parent); }
+    for (const c of kin.children || []) {
+      if (c && !taken.has(c)) { out.push(["child", c]); taken.add(c); }
+    }
+    return out;
+  }
+
   function uninvite(tid, guest) {
     return act(() => request(`/api/threads/${encodeURIComponent(tid)}/guests/${encodeURIComponent(guest)}/remove`, {}));
   }
@@ -2408,6 +2424,16 @@ globalThis.ThreadsPane = (() => {
         ok.disabled = inflight.has(INVITE);
         ok.addEventListener("click", go);
         guests.append(box, ok, cands);
+        // The owner's parent and children, one click each (claunch-y8fxa).
+        for (const [rel, who] of kinCandidates(t)) {
+          const b = node("button", "term-btn th-kin-invite", `${rel === "parent" ? "부모" : "자식"} · ${who}`);
+          b.type = "button";
+          b.dataset.session = who;
+          b.title = `${t.session}의 ${rel === "parent" ? "부모" : "자식"} 세션 ${who}를 게스트로 초대합니다`;
+          b.disabled = inflight.has(INVITE);
+          b.addEventListener("click", () => invite(t.id, who));
+          guests.append(b);
+        }
         setTimeout(() => box.focus(), 0);
       }
     }
@@ -2640,6 +2666,7 @@ globalThis.ThreadsPane = (() => {
     const lastUser = convo && [...convo.messages].reverse().find((m) => m.author === "user");
     const mainSig = JSON.stringify(convo ? [convo.id, t.title, t.status, t.links || [], t.guests || [],
                                             inviting === convo.id, inflight.has(INVITE), convo.messages.length,
+                                            inviting === convo.id ? kinCandidates(t) : null,
                                             entrySig(convo.messages),
                                             askInflightSig(convo),
                                             inflight.has(convo.id), pending.get(convo.id) || null,
