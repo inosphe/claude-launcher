@@ -151,6 +151,7 @@ import functools
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 import threading
@@ -243,6 +244,14 @@ REMINDER_POLL = 15.0
 #: with nobody to receive the grant id, and as a session's one targeted grant
 #: blocked that session until someone released it by hand.
 GONE_POLL = 1.0
+#: How long a waiter whose long-poll broke keeps its place for its client to
+#: come back with the same ``request_id`` (claunch daemon restart, a dropped
+#: connection). Before this, every restart sent each queued run to the back
+#: of the queue or out of it: 33 of 34 ``disconnected`` waiters on
+#: 2026-11-17 were the two restarts' (17 and 16). The client side retries
+#: for a little less (``test_window.REJOIN_GRACE``).
+REATTACH_GRACE = 300.0
+_REQUEST_ID = re.compile(r"[0-9a-f]{12}")
 
 #: Remote borrowing (claunch-ohsyx): another machine's daemon runs a waiting
 #: request in its own checkout and sends the result back. The borrower beats
@@ -962,9 +971,11 @@ class WindowManager:
 
         A queued request is a long-poll on a connection, and no connection
         outlives the process that accepted it: the client was answered with a
-        connection error and moved on (``test_window`` falls back to its file
-        locks). An entry restored here has nobody behind it, and granting it
-        later recorded a holder no one would release (claunch-zawnr).
+        connection error. An entry restored here has nobody behind it, and
+        granting it later recorded a holder no one would release
+        (claunch-zawnr) -- unless its client sent a ``request_id`` and still
+        runs: that client asks again with the id, so the entry is kept
+        detached for it (``_detach``, ``_rejoin``).
         Holders are kept -- a grant outlives its request by design.
 
         Only a waiter whose daemon process is gone is dropped. Building a
@@ -979,6 +990,17 @@ class WindowManager:
             q for q in self._queue
             if self._mine(q) and not pid_alive(int(q.get("daemon_pid") or 0))
         ]
+        # A waiter whose client asked to come back (``request_id``) and still
+        # runs keeps its place for REATTACH_GRACE (``_detach``).
+        kept = [q for q in mine if self._reattachable(q)]
+        for entry in kept:
+            entry.setdefault("detached_at", time.time())
+        mine = [q for q in mine if q not in kept]
+        if kept:
+            log.info("window: kept %d waiter(s) of the previous daemon for "
+                     "their clients to rejoin", len(kept))
+            if not mine:
+                self._save()
         if not mine:
             return
         for entry in mine:
@@ -1346,6 +1368,14 @@ class WindowManager:
             self._record(holder, "reaped")
         self._holders = [h for h in self._holders if h not in dead]
         self._queue = [q for q in self._queue if not self._dead(q, waiting=True)]
+        now = time.time()
+        lapsed = [
+            q for q in self._queue
+            if q.get("detached_at") and now - float(q["detached_at"]) > REATTACH_GRACE
+        ]
+        for entry in lapsed:
+            self._record(entry, "disconnected")
+        self._queue = [q for q in self._queue if q not in lapsed]
         dropped = before_h - len(self._holders) + before_q - len(self._queue)
         if dropped:
             log.info("window: reaped %d dead holder/waiter entr(ies)", dropped)
@@ -1499,6 +1529,11 @@ class WindowManager:
                 # Running elsewhere: it neither takes a slot here nor blocks
                 # the entries behind it, and keeps its place for a revoke.
                 continue
+            if entry.get("detached_at"):
+                # Its client is not connected to take a grant; it keeps its
+                # place until it rejoins (``acquire`` with its request_id) or
+                # REATTACH_GRACE runs out (``_reap``).
+                continue
             if self._blocker(
                 entry["cls"], entry.get("session"), ahead, entry.get("instance") or ""
             ) is not None:
@@ -1535,6 +1570,7 @@ class WindowManager:
         gone: Optional[Callable[[], bool]] = None,
         requested_by: Optional[str] = None,
         borrow: Optional[dict] = None,
+        request_id: Optional[str] = None,
     ) -> dict:
         """Grant the window, or queue for it up to ``wait`` seconds.
 
@@ -1564,6 +1600,12 @@ class WindowManager:
         request may be borrowed. A queued request that is borrowed while this
         call waits is answered ``borrowed`` at once; its client then waits
         through :meth:`await_entry`.
+
+        ``request_id`` is an id the client made (12 hex digits) and sends
+        again when its long-poll broke. A bound waiter that sent one is not
+        dropped with its connection: it waits detached (:meth:`_detach`) and
+        a request with the same id and pid takes its place back, or its
+        grant if one was made before the break.
         """
         if cls not in CLASSES:
             return {"granted": False, "error": f"unknown window class {cls!r}"}
@@ -1577,8 +1619,13 @@ class WindowManager:
                 "error": "force is an operator action; a session-held request "
                 "cannot be forced (ask the operator to run `claunch window force`)",
             }
+        rid = request_id if isinstance(request_id, str) and _REQUEST_ID.fullmatch(request_id) else None
+        if rid and wait > 0 and bound and pid > 0 and not force:
+            back = await self._rejoin(rid, pid, wait, gone)
+            if back is not None:
+                return back
         entry = {
-            "grant_id": secrets.token_hex(6),
+            "grant_id": rid if rid and not self._known_id(rid) else secrets.token_hex(6),
             "cls": cls,
             "session": session,
             "pid": pid,
@@ -1592,6 +1639,8 @@ class WindowManager:
             entry["requested_by"] = str(requested_by)[:64]
         if bound:
             entry["bound"] = True
+            if rid and entry["grant_id"] == rid:
+                entry["reattach"] = True
         if workers:
             entry["requested"] = max(1, int(workers))
         if isinstance(borrow, dict) and borrow:
@@ -1644,6 +1693,64 @@ class WindowManager:
             self._process_queue()
             self._save()
         deadline = time.monotonic() + min(wait, MAX_WAIT)
+        return await self._wait_for(grant_id, cls, workers, event, deadline, gone)
+
+    def _known_id(self, grant_id: str) -> bool:
+        return self._holder(grant_id) is not None or self._queued(grant_id) is not None
+
+    def _reattachable(self, entry: dict) -> bool:
+        pid = int(entry.get("pid") or 0)
+        return bool(entry.get("reattach") and entry.get("bound")) and pid > 0 and pid_alive(pid)
+
+    def _detach(self, grant_id: str) -> bool:
+        """A waiter's long-poll broke: keep a rejoinable one, drop the rest.
+
+        True = the state changed (and wants saving)."""
+        entry = self._queued(grant_id)
+        if entry is None:
+            return False
+        if self._reattachable(entry):
+            entry["detached_at"] = time.time()
+            return True
+        return self._unqueue(grant_id, "disconnected")
+
+    async def _rejoin(self, rid: str, pid: int, wait: float, gone) -> Optional[dict]:
+        """Answer a request that came back with its id, or None (a new one)."""
+        with self._locked():
+            changed = self._reap()
+            holder = self._holder(rid)
+            if holder is not None and int(holder.get("pid") or 0) == pid:
+                if changed:
+                    self._save()
+                return {"granted": True, "grant_id": rid, "advisory_n": holder["workers"],
+                        "rejoined": True}
+            entry = self._queued(rid)
+            if entry is None or int(entry.get("pid") or 0) != pid or entry.get("borrow"):
+                if changed:
+                    self._process_queue()
+                    self._save()
+                return None
+            entry.pop("detached_at", None)
+            entry["daemon_pid"] = self._daemon_pid
+            entry["instance"] = self._instance
+            limit = time.time() + min(wait, MAX_WAIT)
+            entry["wait_deadline"] = min(float(entry.get("wait_deadline") or limit), limit)
+            event = asyncio.Event()
+            self._granted_events[rid] = event
+            self._process_queue()
+            self._save()
+            log.info("window: waiter %s rejoined its place", rid)
+            cls = entry["cls"]
+            workers = int(entry.get("requested") or 0)
+            deadline = time.monotonic() + max(0.0, entry["wait_deadline"] - time.time())
+        result = await self._wait_for(rid, cls, workers, event, deadline, gone)
+        if result.get("granted"):
+            result["rejoined"] = True
+        return result
+
+    async def _wait_for(self, grant_id: str, cls: str, workers: int,
+                        event: asyncio.Event, deadline: float, gone) -> dict:
+        """The long-poll of one queued request, until a grant or an end."""
         # The state is shared with every daemon instance on this machine
         # (claunch-afmzw): a grant or a release made by another process sets
         # no event here, so the wait also re-reads the state every poll.
@@ -1666,8 +1773,8 @@ class WindowManager:
                         # Cancelled or reaped while waiting, here or elsewhere.
                         return {"granted": False, "cancelled": True}
                     if gone is not None and gone():
-                        self._unqueue(grant_id, "disconnected")
-                        self._save()
+                        if self._detach(grant_id):
+                            self._save()
                         return {"granted": False, "disconnected": True}
                     if self._reap():
                         self._save()
@@ -1707,7 +1814,7 @@ class WindowManager:
             # A disconnected long-poll must not leave an orphan that can be
             # granted later without a client to receive the grant id.
             with self._locked():
-                if self._unqueue(grant_id, "disconnected"):
+                if self._detach(grant_id):
                     self._save()
             raise
         finally:

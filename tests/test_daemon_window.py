@@ -1133,6 +1133,132 @@ def test_waiters_left_by_a_previous_daemon_are_dropped_and_holders_kept(tmp_path
     asyncio.run(run())
 
 
+RID = "0123456789ab"
+
+
+def _ends(w):
+    return [r["end"] for r in w.history()["entries"]]
+
+
+def test_a_waiter_that_sent_a_request_id_keeps_its_place_and_rejoins(tmp_path, monkeypatch):
+    """The long-poll broke with the client alive: the entry waits detached,
+    is not granted while nobody can take the id, and the same id and pid take
+    the place back."""
+    monkeypatch.setattr(window_mod, "GONE_POLL", 0.05)
+
+    async def run():
+        w = _make(tmp_path)
+        first = await w.acquire("sweep", session="a", pid=os.getpid())
+        left = {"gone": False}
+        waiter = asyncio.create_task(w.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=30, bound=True,
+            request_id=RID, gone=lambda: left["gone"]))
+        await asyncio.sleep(0.1)
+        left["gone"] = True
+        assert await asyncio.wait_for(waiter, 2) == {"granted": False, "disconnected": True}
+        [entry] = w.status()["queue"]
+        assert entry["grant_id"] == RID and entry["detached_at"]
+        # a later request queues behind the detached one
+        later = asyncio.create_task(w.acquire("sweep", session="c", pid=os.getpid(), wait=30))
+        await asyncio.sleep(0.05)
+        assert [q["grant_id"] for q in w.status()["queue"]][0] == RID
+        back = asyncio.create_task(w.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=30, bound=True, request_id=RID))
+        await asyncio.sleep(0.05)
+        assert "detached_at" not in w.status()["queue"][0]
+        w.release(first["grant_id"])
+        result = await asyncio.wait_for(back, 2)
+        assert result["granted"] and result["grant_id"] == RID and result["rejoined"]
+        assert "disconnected" not in _ends(w)
+        w.release(RID)
+        assert (await asyncio.wait_for(later, 3))["granted"]
+
+    asyncio.run(run())
+
+
+def test_a_detached_waiter_is_skipped_by_the_queue_and_lapses(tmp_path, monkeypatch):
+    async def run():
+        w = _make(tmp_path)
+        first = await w.acquire("sweep", session="a", pid=os.getpid())
+        waiter = asyncio.create_task(w.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=30, bound=True, request_id=RID))
+        await asyncio.sleep(0.05)
+        waiter.cancel()                       # the handler is cancelled
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert w.status()["queue"][0]["detached_at"]
+        w.release(first["grant_id"])          # grants nobody: no client to take it
+        assert w.status()["holders"] == []
+        assert len(w.status()["queue"]) == 1
+        monkeypatch.setattr(window_mod, "REATTACH_GRACE", 0.0)
+        await asyncio.sleep(0.01)
+        assert (await w.acquire("targeted", session="c", pid=os.getpid()))["granted"]
+        assert w.status()["queue"] == []
+        assert _ends(w).count("disconnected") == 1
+
+    asyncio.run(run())
+
+
+def test_a_rejoin_with_another_pid_is_a_new_request(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        first = await w.acquire("sweep", session="a", pid=os.getpid())
+        waiter = asyncio.create_task(w.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=30, bound=True, request_id=RID))
+        await asyncio.sleep(0.05)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        other = await w.acquire("sweep", session="b", pid=os.getppid(), wait=0,
+                                bound=True, request_id=RID)
+        assert not other["granted"] and other["position"] == 2
+        assert w.status()["queue"][0].get("detached_at")
+        w.release(first["grant_id"])
+
+    asyncio.run(run())
+
+
+def test_waiters_of_a_previous_daemon_with_a_request_id_are_kept_for_their_clients(tmp_path):
+    """A daemon restart: the waiter's client still runs and sent a
+    request_id, so the next daemon keeps its place for it."""
+    async def run():
+        w = _make(tmp_path)
+        w._daemon_pid = _dead_pid()           # the previous daemon has exited
+        held = await w.acquire("sweep", session="a", pid=os.getpid())
+        waiter = asyncio.create_task(w.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=30, bound=True, request_id=RID))
+        plain = asyncio.create_task(
+            w.acquire("sweep", session="c", pid=os.getpid(), wait=30, bound=True))
+        await asyncio.sleep(0.05)
+        w2 = _make(tmp_path)                  # the next daemon process
+        [kept] = w2.status()["queue"]
+        assert kept["grant_id"] == RID and kept["detached_at"]
+        assert _ends(w2).count("disconnected") == 1   # the one without an id
+        assert w2.release(held["grant_id"]) and w2.status()["holders"] == []
+        back = await w2.acquire("sweep", session="b", pid=os.getpid(), wait=30,
+                                bound=True, request_id=RID)
+        assert back["granted"] and back["grant_id"] == RID and back["rejoined"]
+        waiter.cancel()
+        plain.cancel()
+
+    asyncio.run(run())
+
+
+def test_a_rejoin_after_the_grant_was_made_returns_the_grant(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        got = await w.acquire("targeted", session="b", pid=os.getpid(), wait=30,
+                              bound=True, request_id=RID)
+        assert got["grant_id"] == RID
+        again = await w.acquire("targeted", session="b", pid=os.getpid(), wait=30,
+                                bound=True, request_id=RID)
+        assert again == {"granted": True, "grant_id": RID,
+                         "advisory_n": got["advisory_n"], "rejoined": True}
+        assert len(w.status()["holders"]) == 1
+
+    asyncio.run(run())
+
+
 def test_a_manager_built_while_the_daemon_serves_keeps_its_waiters(tmp_path):
     """claunch-ersj2.1: a pytest of a tree from before claunch-llmi1, run by the
     delayed-sweep runner, opened the machine's window file under the default

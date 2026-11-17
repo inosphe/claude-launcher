@@ -2915,6 +2915,17 @@ repository's `tests/conftest.py`). Any other test command runs under
 `--test-concurrency`, cargo `--test-threads`, ...). When the daemon cannot be
 reached the acquisition fails; there is no file-lock fallback.
 
+A queued run keeps its place across a daemon restart. The client
+(`test_window.acquire`, used by the pytest plugin and `claunch window run`)
+sends an id it made itself (`request_id`). When its long-poll breaks, the
+daemon keeps the entry in the queue as *detached* (`detached_at` in
+`claunch window status`) for 300 s (`REATTACH_GRACE`) as long as the client
+process lives; a detached entry is not granted and does not hold up the
+entries behind it. The client prints `lost the daemon while waiting ...`,
+reconnects every 3 s for up to 240 s and sends the same id; the daemon
+returns the entry to the wait, or the grant if one was made before the break.
+A waiter whose client never comes back ends as `disconnected` in the history.
+
 Four checks catch runs that skip the window (2026-11-17: a session ran node
 and Playwright suites in five workspaces at once outside the window, the
 machine went into swap and the daemon stopped answering):
