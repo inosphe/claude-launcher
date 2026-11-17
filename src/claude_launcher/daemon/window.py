@@ -160,7 +160,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .. import atomic, store
-from . import paths
+from . import paths, window_unwindowed
 from .session import delivery_wake
 
 log = logging.getLogger(__name__)
@@ -878,26 +878,12 @@ class WindowManager:
             return []
         if not snap or not snap.get("charge", True):
             return []
-        covered = {
-            int(e.get("pid") or 0) for e in self._holders + self._queue
-        } - {0}
+        covered = self.covered_pids()
         cap = self._class_width(TARGETED)
         out = []
         for group in snap.get("groups") or []:
-            members = group.get("members") or []
-            parent = {int(m[0]): int(m[1]) for m in members}
-
-            def windowed(pid: int) -> bool:
-                seen = set()
-                while pid and pid not in seen:
-                    if pid in covered:
-                        return True
-                    seen.add(pid)
-                    pid = parent.get(pid, 0)
-                return False
-
-            if members:
-                left = [m for m in members if not windowed(int(m[0]))]
+            left = window_unwindowed.uncovered_members(group, covered)
+            if left is not None:
                 processes = len(left)
                 workers = sum(1 for m in left if m[2])
             else:
@@ -914,6 +900,10 @@ class WindowManager:
                 "orphan": bool(group.get("orphan")),
             })
         return out
+
+    def covered_pids(self) -> set:
+        """The pids of the window's holders and waiters."""
+        return {int(e.get("pid") or 0) for e in self._holders + self._queue} - {0}
 
     def unwindowed_charge(self) -> int:
         return sum(c["charge"] for c in self.unwindowed_charges())

@@ -204,3 +204,32 @@ def test_notice_names_the_wrapper():
     text = wu.notice_block(_g("s"))
     assert "outside the machine test window" in text
     assert "claunch window run --workers N -- <cmd>" in text
+
+
+def test_a_window_waiter_or_holder_is_not_told_it_runs_outside_the_window():
+    # 2026-11-17: a pytest queued for the window (the plugin acquires inside
+    # the pytest process, so its environ never shows a grant) was told it ran
+    # outside the window. Its pid is the waiter's; a child of it is covered too.
+    waiting, outside = _Session(), _Session()
+    manager = _Manager({"waiting": waiting, "outside": outside})
+    covered_group = dict(_g("waiting"), members=[[10, 1, True, 0], [11, 10, True, 0]])
+    mixed_group = dict(_g("outside"), members=[[20, 1, True, 0], [21, 99, True, 0]])
+    clock = wu.UnwindowedClock(
+        manager, interval=lambda: 30,
+        scanner=lambda: _snap(covered_group, mixed_group),
+        instance="", charge=lambda: True, covered=lambda: {10, 20})
+
+    async def run():
+        await clock.tick()
+        assert waiting.queued == []
+        assert len(outside.queued) == 1  # pid 21 is not under a covered pid
+        await clock.shutdown()
+
+    asyncio.run(run())
+
+
+def test_uncovered_members_walks_parents():
+    group = {"members": [[1, 0, True, 0], [2, 1, True, 0], [3, 2, False, 0], [4, 0, True, 0]]}
+    assert [m[0] for m in wu.uncovered_members(group, {1})] == [4]
+    assert wu.uncovered_members(group, set()) == group["members"]
+    assert wu.uncovered_members({"members": []}, {1}) is None
