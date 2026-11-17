@@ -38,7 +38,10 @@ Two kinds of request:
 * **Failed** -- not final (claunch-kt9tq): **Retry** creates it again the
   way the failed create aimed (top-level or under the asker), and
   **Manual** reopens it held for the form, as above. Each failure is kept
-  in ``failures``. A failed resume takes Retry and Spawn instead.
+  in ``failures``. A failed resume takes Retry and Spawn instead (a Retry
+  whose target is running again settles moot). **Reject** drops a failed
+  request: until one of these answers it, the dashboard keeps it on the
+  Waiting on you list beside its card.
 * **Unanswered** -- after :data:`GATE_TIMEOUT` (plus every extension) a
   child request counts as approved (th-d9e343), and a root request creates
   no top-level session: its ``child_spec`` is created as the asker's child
@@ -722,6 +725,13 @@ class SpawnGate:
             row.get("scope") == CHILD
         self._reopen(row)
         if row.get("kind") == RESUME:
+            # The target may have come back since the resume failed (someone
+            # relaunched it by hand). reconcile() closes the reopened row moot
+            # then, and that is the answer -- not the 409 approve() would give
+            # for a request that is no longer pending.
+            self.reconcile()
+            if row.get("status") == MOOT:
+                return dict(row)
             return await self.approve(rid, decided_by=decided_by)
         return await self._create_from(row, decided_by, as_child=as_child,
                                        setup=SETUP_APPROVED)
@@ -787,7 +797,13 @@ class SpawnGate:
         return self._finish(row)
 
     def reject(self, rid: str, *, decided_by: str = "web") -> dict:
+        """Nothing is created. A ``failed`` request is rejected the same way
+        (claunch-kt9tq): it stays on the person's Waiting on you list until it
+        is retried, taken by hand or dropped, and this is the drop."""
         self.reconcile()
+        row = self.records.get(rid)
+        if row is not None and row.get("status") == FAILED:
+            self._reopen(row)
         row = self._pending(rid)
         self._clear(rid)
         self._mark(row, REJECTED, decided_by)

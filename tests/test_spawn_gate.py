@@ -220,6 +220,36 @@ def test_a_failed_resume_can_be_retried_or_spawned_instead(home, tmp_path):
     assert moved["status"] == "spawned" and world.gate.get(moved["followup"])["kind"] == "spawn"
 
 
+def test_a_retried_resume_whose_target_came_back_is_moot(home, tmp_path):
+    # Review of claunch-kt9tq: the target was relaunched by hand after its
+    # resume failed, and Retry answered 409 "no pending spawn request" because
+    # approve() reconciled the reopened row moot under it.
+    world = _World(tmp_path)
+
+    async def broken(name):
+        raise RuntimeError("pty gone")
+
+    world.mgr.respawn_async = broken
+    rid = _resume(world)["id"]
+    assert asyncio.run(world.gate.approve(rid))["status"] == "failed"
+    world.mgr._sessions["old"].exited = False          # back by another hand
+    record = asyncio.run(world.gate.retry(rid))
+    assert record["status"] == "moot" and "running again" in record["note"]
+    assert world.gate.get(rid)["status"] == "moot"
+
+
+def test_a_failed_request_can_be_rejected(home, tmp_path):
+    # A failed request waits on the person until it is retried, taken by hand
+    # or dropped (claunch-kt9tq); Reject is the drop.
+    world = _World(tmp_path, fail="no session named 's7073'")
+    rid = _spawn(world)["id"]
+    assert asyncio.run(world.gate.approve(rid))["status"] == "failed"
+    record = world.gate.reject(rid)
+    assert record["status"] == "rejected" and len(record["failures"]) == 1
+    with pytest.raises(spawn_gate.GateRefused):
+        world.gate.reject(rid)                 # settled now: nothing to drop
+
+
 def test_reject_creates_nothing(home, tmp_path):
     world = _World(tmp_path)
     rid = _spawn(world)["id"]
