@@ -2926,6 +2926,9 @@ machine went into swap and the daemon stopped answering):
 | Runner start | Every managed session's environment carries a node preload (`NODE_OPTIONS=--require .../window_preload.cjs`) and a pytest plugin (`PYTEST_PLUGINS=claunch_window_guard`, its directory last on `PYTHONPATH`; `window_enforce.py`). Without `CLAUNCH_WINDOW_GRANT_ID`, `node --test` (also through tsx), `playwright test`, vitest, jest, mocha, and a pytest that claunch's own plugin does not cover (a venv without claunch, `-p no:claunch_window`, `CLAUNCH_WINDOW_PLUGIN=0`) end at start with exit 4 and say how to wrap the command. A repository tool that drops the window therefore fails instead of running outside it. Refusals are kept in `<session dir>/window-enforce-blocks.jsonl`. `session_env.scrub` takes both out for a child that leaves the session. New sessions only | `daemon.window_enforce` |
 | Process scan | Every `window_unwindowed_scan` seconds (default 30, off the event loop) the daemon reads `/proc` for test processes that carry `CLAUNCH_SESSION` but no grant, groups them by session, shows them in `claunch window status` and on the Window page (live / held / orphan), tells a live session once, and charges them against the worker budget so new grants wait. The wait reason names the session. Linux only | `daemon.window_unwindowed_scan: 0`, `daemon.window_charge_unwindowed: false` |
 
+The four switches are also on the web UI's Settings page (card "Test window
+enforcement", `GET/PUT /api/window-enforcement`); none needs a daemon restart.
+
 A test tree detached with `setsid`/`nohup` keeps running after its session is
 killed; the scan keeps charging it as an orphan until someone ends it.
 

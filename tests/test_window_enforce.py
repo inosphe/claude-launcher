@@ -162,3 +162,56 @@ def test_preload_lets_playwright_non_test_commands_run(tmp_path):
     path.write_text("console.log('installed')\n", encoding="utf-8")
     proc = _node(tmp_path, _child_env(tmp_path), str(path), "install")
     assert proc.returncode == 0 and proc.stdout.strip() == "installed"
+
+
+# ---- the Settings card's endpoint ------------------------------------------- #
+
+def test_settings_endpoint_round_trips_and_refuses_bad_values(home):
+    import asyncio
+    import time
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher import store
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+    from claude_launcher.daemon.mesh import MeshManager
+
+    bearer = {"Authorization": "Bearer sekrit"}
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        app = build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=MeshManager(mgr))
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            resp = await client.get("/api/window-enforcement", headers=bearer)
+            assert resp.status == 200
+            body = await resp.json()
+            assert body["values"] == {"window_guard": True, "window_enforce": True,
+                                      "window_unwindowed_scan": 30,
+                                      "window_charge_unwindowed": True}
+            assert body["defaults"] == body["values"]
+
+            resp = await client.put("/api/window-enforcement", headers=bearer, json={
+                "values": {"window_enforce": False, "window_unwindowed_scan": 60}})
+            assert resp.status == 200
+            assert (await resp.json())["values"]["window_unwindowed_scan"] == 60
+            cfg = store.daemon_config()
+            assert cfg["window_enforce"] is False and cfg["window_unwindowed_scan"] == 60
+            assert window_enforce.enabled() is False
+
+            for bad in ({"window_guard": "yes"}, {"window_unwindowed_scan": -1},
+                        {"window_unwindowed_scan": True}, {"not_a_setting": 1},
+                        {"window_guard": False, "window_unwindowed_scan": 99999}):
+                resp = await client.put("/api/window-enforcement", headers=bearer,
+                                        json={"values": bad})
+                assert resp.status == 400, bad
+            cfg = store.daemon_config()
+            assert cfg["window_guard"] is True  # a refused body writes nothing
+            assert cfg["window_unwindowed_scan"] == 60
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())
