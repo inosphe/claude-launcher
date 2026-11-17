@@ -10168,10 +10168,10 @@ def record_landing_route(*, cwd: str, scope: str, tid: str, route: Dict[str, Any
 
     Replayed trigger pushes recover a crash between these two independent
     transactions. A trigger from an archived worker run cannot overwrite its
-    successor's route.
+    successor's route. A final task may finish before its trigger is delivered;
+    this checkpoint never restarts the worker run.
     """
     def fn(r: Run) -> None:
-        _require_live(r)
         if not tid.startswith(str(r.state["run_id"]) + "/"):
             raise FlowError("landing trigger belongs to another worker run")
         latest = r.state.get("landing_request_trigger")

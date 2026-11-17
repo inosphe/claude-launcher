@@ -826,9 +826,9 @@ def push_landing(manager: Any, mesh: Any, *, cwd: str, session: str, target: str
         ok, detail = push_v2((h.cwd, str(h.run)), LANDING, items, session, tid=tid)
     else:
         ok, detail = push_v1((h.cwd, h.run), str(found.owner), items, session)
-    if origin and tid:
+    from ..cflow2.store import RunStore
+    if origin and tid and RunStore(*origin).exists():
         from ..cflow2 import landing_receipts
-        from ..cflow2.store import RunStore
 
         route = {"owner": str(found.owner), "owner_cwd": h.cwd,
                  "owner_scope": str(h.run or found.owner), "worker": session,

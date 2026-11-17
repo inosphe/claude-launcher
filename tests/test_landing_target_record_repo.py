@@ -154,8 +154,9 @@ def test_the_router_is_handed_the_record_worktree(repos, monkeypatch):
     _patch_state(monkeypatch, {"data": {"landing": {"worktree": str(land)}}})
     seen = {}
 
-    def fake_push_landing(manager, mesh, *, cwd, session, target, items, cwds, tid=None):
+    def fake_push_landing(manager, mesh, *, cwd, session, target, items, cwds, tid=None, origin=None):
         seen["cwd"] = cwd
+        seen["origin"] = origin
         return True, "routed"
 
     monkeypatch.setattr(cflow2_triggers, "push_landing", fake_push_landing)
@@ -165,6 +166,7 @@ def test_the_router_is_handed_the_record_worktree(repos, monkeypatch):
 
     assert ok and detail == "routed"
     assert seen["cwd"] == str(land)
+    assert seen["origin"] == (str(session), "w1")
 
 
 def test_a_run_without_a_record_still_routes_from_its_own_checkout(tmp_path, monkeypatch):
@@ -173,8 +175,9 @@ def test_a_run_without_a_record_still_routes_from_its_own_checkout(tmp_path, mon
     _patch_state(monkeypatch, {"data": {}})
     seen = {}
 
-    def fake_push_landing(manager, mesh, *, cwd, session, target, items, cwds, tid=None):
+    def fake_push_landing(manager, mesh, *, cwd, session, target, items, cwds, tid=None, origin=None):
         seen["cwd"] = cwd
+        seen["origin"] = origin
         return True, "routed"
 
     monkeypatch.setattr(cflow2_triggers, "push_landing", fake_push_landing)
@@ -184,6 +187,7 @@ def test_a_run_without_a_record_still_routes_from_its_own_checkout(tmp_path, mon
 
     assert ok
     assert seen["cwd"] == str(session)
+    assert seen["origin"] == (str(session), "w1")
 
 
 def test_the_endpoint_reports_what_it_measured(tmp_path, monkeypatch):

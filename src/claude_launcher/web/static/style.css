@@ -13739,6 +13739,19 @@ body[data-page="timeline"] #notice-head { display: none; }
 .fl-hold-reason { margin: 0 0 4px; color: color-mix(in srgb, var(--fl-reviewer) 70%, var(--fl-text)); }
 .fl-thread-link { display: inline-block; margin-right: 12px; color: var(--fl-accent); }
 
+/* Landing progress is visible independently of human approval strips. */
+.term-landing { position: relative; min-width: 0; max-width: min(46vw, 680px); color: var(--fg, #dbe6f4); }
+.term-landing summary { cursor: pointer; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.term-landing.landing-warning summary { color: #dca34a; }
+.term-landing pre { position: absolute; z-index: 30; top: 100%; left: 0; margin: 6px 0; padding: 14px; width: min(560px, 85vw); max-height: 45vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #172337; color: #e1e8f4; border: 1px solid #53647d; border-radius: 6px; box-shadow: 0 4px 16px #0005; }
+@media (max-width: 820px) { .term-landing { max-width: 56vw; } .term-landing summary { font-size: 11px; } }
+#mobile-landing { display: none; }
+@media (max-width: 820px) {
+  #mobile-landing:not(.hidden) { display: block; flex: none; z-index: 35; max-width: 100%; padding: 4px 10px; border-bottom: 1px solid #53647d; background: #172337; }
+  body.rail-open #mobile-landing { display: none; }
+  #mobile-landing pre { left: 8px; }
+}
+
 /* ---- The same header, mounted again (a canvas tile) ----
    A canvas tile mounts a second copy of the header, and that copy
    carries `data-sh="term-x"` instead of the ids (an id may appear once
@@ -13808,17 +13821,4 @@ body[data-page="timeline"] #notice-head { display: none; }
 .term-header .term-view-tabs span {padding: 2px var(--tb-pad, 9px);}
 @media (max-width: 820px) {
 .term-header {display: none !important;}
-}
-
-/* Landing progress is visible independently of human approval strips. */
-.term-landing { position: relative; min-width: 0; max-width: min(46vw, 680px); color: var(--fg, #dbe6f4); }
-.term-landing summary { cursor: pointer; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.term-landing.landing-warning summary { color: #dca34a; }
-.term-landing pre { position: absolute; z-index: 30; top: 100%; left: 0; margin: 6px 0; padding: 14px; width: min(560px, 85vw); max-height: 45vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #172337; color: #e1e8f4; border: 1px solid #53647d; border-radius: 6px; box-shadow: 0 4px 16px #0005; }
-@media (max-width: 700px) { .term-landing { max-width: 56vw; } .term-landing summary { font-size: 11px; } }
-#mobile-landing { display: none; }
-@media (max-width: 820px) {
-  #mobile-landing:not(.hidden) { display: block; flex: none; z-index: 35; max-width: 100%; padding: 4px 10px; border-bottom: 1px solid #53647d; background: #172337; }
-  body.rail-open #mobile-landing { display: none; }
-  #mobile-landing pre { left: 8px; }
 }

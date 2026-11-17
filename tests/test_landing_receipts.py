@@ -393,3 +393,16 @@ body:
     assert "failure" not in state(worker, "worker")["landing_request"]
     view = cflow2_web.rail_entries([("worker", str(worker))], now=T + 5)["worker"]["landing_wait"]
     assert view["state"] == "routing" and "expected_start" not in view
+
+
+def test_route_checkpoint_can_follow_completion_but_rejects_another_run(runs):
+    lead, worker = runs
+    push(lead)
+    runtime.select("await-landing", "done", cwd=str(worker), scope="worker", reason="finish", now=T + 2)
+    assert state(worker, "worker")["status"] == "done"
+    value = route(lead, worker)
+    before = state(worker, "worker")
+    assert before["landing_request"]["tip"] == "abc" and before["status"] == "done"
+    with pytest.raises(runtime.FlowError, match="another worker run"):
+        runtime.record_landing_route(cwd=str(worker), scope="worker", tid="previous-run/submit", route=value)
+    assert state(worker, "worker") == before
