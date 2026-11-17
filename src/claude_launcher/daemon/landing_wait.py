@@ -22,6 +22,9 @@ def worker_route(state: dict, chart) -> dict | None:
     if not waiting:
         return None
     route = state.get("landing_request")
+    latest = state.get("landing_request_trigger")
+    if latest and (route or {}).get("trigger_id") != latest:
+        return {"pending": True}
     if not route or route.get("worker_run") != state.get("run_id") or \
             route.get("worker_round") != runtime.round_of(state, chart):
         pending = any(t.get("do") == "enqueue-landing" or

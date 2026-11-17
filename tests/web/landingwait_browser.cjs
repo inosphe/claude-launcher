@@ -1,7 +1,6 @@
 /* Real header geometry, keyboard disclosure, and phone layout. */
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const fs = require('node:fs');
 const { chromium } = require('playwright');
 const { headerMarkup, indexHtml, ROOT } = require('./header_fixture.cjs');
 
@@ -39,10 +38,6 @@ const { headerMarkup, indexHtml, ROOT } = require('./header_fixture.cjs');
     assert.equal(await chip.locator('pre').isVisible(), true);
     assert.match(await chip.locator('pre').innerText(), /<img src=x onerror=alert\(1\)>/);
     assert.equal(await chip.locator('img').count(), 0);
-    if (process.env.CLAUNCH_TEST_DIR) {
-      fs.mkdirSync(process.env.CLAUNCH_TEST_DIR, {recursive: true});
-      await page.screenshot({path: path.join(process.env.CLAUNCH_TEST_DIR, 'landing-wait-desktop.png')});
-    }
     await page.setViewportSize({width: 390, height: 800});
     const phone = page.locator('#mobile-landing');
     assert.equal(await phone.isVisible(), true);
@@ -51,9 +46,6 @@ const { headerMarkup, indexHtml, ROOT } = require('./header_fixture.cjs');
     const panel = await phone.boundingBox();
     const content = await page.locator('#content').boundingBox();
     assert.ok(content.y >= panel.y + panel.height, 'phone progress must reserve layout space');
-    if (process.env.CLAUNCH_TEST_DIR) {
-      await page.screenshot({path: path.join(process.env.CLAUNCH_TEST_DIR, 'landing-wait-phone.png')});
-    }
     await page.evaluate(() => { LandingWaitUi.connection(false); });
     assert.match(await phone.locator('summary').innerText(), /연결 끊김/);
     assert.doesNotMatch(await phone.locator('summary').innerText(), /처리 시작 예상/);

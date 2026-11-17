@@ -24,13 +24,12 @@ body: work
 """
 WORKER = """cflow: 2
 name: worker
-nodes:
-  await-landing:
-    choose:
-      chooser: agent
-      prompt: waiting
-      options: {done: {then: []}}
-body: await-landing
+body:
+  id: await-landing
+  choose:
+    chooser: agent
+    prompt: waiting
+    options: {done: {then: []}}
 """
 
 
@@ -131,7 +130,8 @@ def test_ack_authority_and_daemon_landed_are_independent(runs, monkeypatch):
 @pytest.mark.parametrize("change", [
     {"message": ""}, {"message": "x" * 241}, {"order_key": True}, {"order_key": -1},
     {"review_by": T}, {"review_by": float("nan")}, {"expected_tip": "old"},
-    {"phase": "landed"}, {"phase": "deferred"},
+    {"phase": "landed", "expected_start": None}, {"phase": "deferred", "expected_start": None},
+    {"phase": "preview"}, {"expected_start": []}, {"unexpected": "field"},
     {"expected_start": {"earliest": T + 300, "latest": T + 120}},
     {"review_by": "2026-01-01T00:00:00"},
 ])
@@ -232,10 +232,20 @@ def test_successor_adopts_pending_rows_but_clears_the_old_plan(runs):
 
 def test_failed_trigger_stays_visible_after_the_pending_record_is_removed(runs):
     _, worker = runs
-    text = WORKER.replace("body: await-landing", """  submit:
+    text = """cflow: 2
+name: worker
+nodes:
+  submit:
     prompt: submit
     triggers: [{do: enqueue-landing, at: leave}]
-body: [submit, await-landing]""")
+body:
+  - submit
+  - id: await-landing
+    choose:
+      chooser: agent
+      prompt: waiting
+      options: {done: {then: []}}
+"""
     runtime.start(frontend.compile_text(text), cwd=str(worker), scope="worker",
                   caps={}, driver="worker", now=T, force=True)
     runtime.report("submit", cwd=str(worker), scope="worker", now=T + 1)
@@ -329,3 +339,52 @@ def test_processing_precedes_queued_and_deferred_requests_leave_the_denominator(
     assert view["position"] is None and view["state"] == "deferred"
     second_route = {**r, "request_id": second["request_id"], "issues": ["i2"]}
     assert receipts.project(state(lead), second_route, T + 22)["position"]["total"] == 1
+
+
+def test_same_tip_resubmission_hides_the_previous_plan_before_routing(runs):
+    lead, worker = runs
+    text = """cflow: 2
+name: worker
+nodes:
+  submit:
+    prompt: submit
+    triggers: [{do: enqueue-landing, at: leave}]
+body:
+  loop:
+    max: 3
+    while: "true"
+    do:
+      - submit
+      - id: await-landing
+        choose:
+          chooser: agent
+          prompt: waiting
+          options: {resubmit: {then: []}}
+"""
+    chart = frontend.compile_text(text)
+    runtime.start(chart, cwd=str(worker), scope="worker", caps={}, driver="worker", now=T, force=True)
+    runtime.report("submit", cwd=str(worker), scope="worker", now=T + 1)
+    first = state(worker, "worker")["triggers"][0]
+    first_id = first["run"] + "/" + first["id"]
+    push(lead)
+    owner = state(lead)
+    rec = receipts.views(owner)[0]
+    r = {"owner": "lead", "owner_cwd": str(lead), "owner_scope": "lead",
+         "owner_run": owner["run_id"], "request_id": rec["request_id"], "worker": "worker",
+         "tip": "abc", "issues": ["i1"], "supported": True}
+    runtime.record_landing_route(cwd=str(worker), scope="worker", tid=first_id, route=r)
+    ack(lead)
+    assert cflow2_web.rail_entries([("worker", str(worker))], now=T + 2)["worker"]["landing_wait"]["state"] == "queued"
+    runtime.select("await-landing", "resubmit", cwd=str(worker), scope="worker", now=T + 3)
+    runtime.report("submit", cwd=str(worker), scope="worker", now=T + 4)
+    current = state(worker, "worker")
+    assert current["landing_request_trigger"] != first_id
+    # Tip, run, and round remain identical; the submission marker distinguishes them.
+    assert current["landing_request"]["tip"] == "abc"
+    assert landing_wait.worker_route(current, chart) == {"pending": True}
+    with pytest.raises(runtime.FlowError, match="superseded"):
+        runtime.record_landing_route(cwd=str(worker), scope="worker", tid=first_id, route=r)
+    runtime.complete_trigger(str(worker), "worker", first["id"], False, "older failure")
+    assert "failure" not in state(worker, "worker")["landing_request"]
+    view = cflow2_web.rail_entries([("worker", str(worker))], now=T + 5)["worker"]["landing_wait"]
+    assert view["state"] == "routing" and "expected_start" not in view

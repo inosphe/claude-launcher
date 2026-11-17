@@ -9874,6 +9874,8 @@ def _queue_triggers(r: "Run", iid: str, node: ir.Node, at: str,
                 data = r.state.get("data") or {}
                 rec["data"] = {k: copy.deepcopy(data.get(k)) for k in keys}
         r.state.setdefault("triggers", []).append(rec)
+        if do == "enqueue-landing" or str((push or {}).get("to") or "") in ("parent:landing", "leader:landing"):
+            r.state["landing_request_trigger"] = f"{rec['run']}/{tid}"
         r.emit("trigger_queued", trigger=tid, node=node.id, label=node.label or None,
                instance=iid, at=at, do=do)
 
@@ -9967,8 +9969,12 @@ def complete_trigger(cwd: Optional[str], scope: Optional[str], tid: str, perform
             failed = next((rec for rec in recs if str(rec.get("id") or "") == str(tid)), None)
             if not performed and failed and (failed.get("run") == state.get("run_id")):
                 to = str((failed.get("push") or {}).get("to") or "")
-                if failed.get("do") == "enqueue-landing" or to in ("parent:landing", "leader:landing"):
+                trigger_id = f"{state['run_id']}/{tid}"
+                latest = state.get("landing_request_trigger")
+                if (not latest or latest == trigger_id) and (failed.get("do") == "enqueue-landing" or
+                                                            to in ("parent:landing", "leader:landing")):
                     state["landing_request"] = {
+                        "trigger_id": trigger_id,
                         "worker_run": state["run_id"], "worker_round": failed.get("round"),
                         "failure": str(detail or "landing request was not queued"),
                     }
@@ -10168,7 +10174,10 @@ def record_landing_route(*, cwd: str, scope: str, tid: str, route: Dict[str, Any
         _require_live(r)
         if not tid.startswith(str(r.state["run_id"]) + "/"):
             raise FlowError("landing trigger belongs to another worker run")
-        route.update(worker_run=r.state["run_id"], worker_round=round_of(r.state, r.chart))
+        latest = r.state.get("landing_request_trigger")
+        if latest and latest != tid:
+            raise FlowError("landing trigger was superseded by a newer submission")
+        route.update(trigger_id=tid, worker_run=r.state["run_id"], worker_round=round_of(r.state, r.chart))
         r.state["landing_request"] = route
         r.emit("landing_request_routed", **route)
     _mutate(cwd, scope, None, fn)
