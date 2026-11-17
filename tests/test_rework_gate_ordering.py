@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -564,7 +565,12 @@ def test_the_rereview_is_told_to_write_the_tip(where):
     스폰된 리뷰어의 과제(reviewer-ensure). 한쪽만 고치면 나머지 경로가 tip 없는
     마커를 남긴다."""
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
-    text = _words(" ".join(str(v) for v in _walk(doc["nodes"][where])))
+    text = " ".join(str(v) for v in _walk(doc["nodes"][where]))
+    # claunch-72cmk: reviewer-ensure's text is a fragment of the shared
+    # review-request-common library (the review button runs the same text)
+    lib = yaml.safe_load((V2.parent / "review-request-common.yaml").read_text(encoding="utf-8"))
+    text = _words(re.sub(r"\$\{frag:([\w-]+)\}",
+                         lambda m: str(lib["fragments"].get(m.group(1), m.group(0))), text))
     assert "CHANGES REQUESTED @ <tip>: <무엇을>" in text, text[:400]
 
 

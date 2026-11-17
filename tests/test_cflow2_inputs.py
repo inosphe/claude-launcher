@@ -285,8 +285,11 @@ def test_worker_v2_routes_its_reviewer_through_the_reviewer_slot():
     # claunch-diyqv: the empty input now falls to `{model: large}` -- the
     # worker's own profile with the large tier, not a bare "session".
     assert chart.meta["routing_slots"]["reviewer"]["default"] == {"model": "large"}
-    [prompt] = [n.get("prompt") for nid, n in chart.nodes.items()
-                if nid.rsplit("/", 1)[-1] == "reviewer-ensure"]
+    # claunch-72cmk: reviewer-ensure compiles at two places (the pre-review
+    # before plan-work and the post-review); both carry the one fragment
+    prompts = {n.get("prompt") for nid, n in chart.nodes.items()
+               if nid.rsplit("/", 1)[-1] == "reviewer-ensure"}
+    [prompt] = prompts
     assert ('claunch route-slot resolve improv-worker-v2/reviewer '
             '--input "${data.inputs.reviewer_route}" --json') in prompt
     # The case-0 exception check must not move a rotation cursor: only the
