@@ -852,6 +852,7 @@ BROWSER_CHECKS = [
         "timelinecursor_browser.cjs",
         "bootroute_browser.cjs",
         "ctxsumpage_browser.cjs",
+        "ctxsumwin_browser.cjs",
 ]
 
 

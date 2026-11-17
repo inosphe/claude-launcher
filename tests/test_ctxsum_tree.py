@@ -593,7 +593,8 @@ def test_a_session_on_the_stack_is_not_folded(ledger, no_key):
     ledger.push_stack("a", T0 - 90000, now=T0)
     out = view(tree, now=T0)
     assert find(out["roots"], "g:session:a")["pruned"] is False
-    assert find(out["roots"], "s:a")["in_stack"] is True
+    # the stack is not shown (claunch-5cijd.10): the node carries no mark of it
+    assert "in_stack" not in find(out["roots"], "s:a")
     assert find(out["roots"], "g:session:b")["pruned"] is True
 
 
@@ -617,25 +618,28 @@ def test_siblings_without_a_touch_are_ordered_by_the_records_then_by_number(ledg
     assert by["s:s8"]["recent_at"] is None and by["s:s8"]["created_at"] == T0 - 9000
 
 
-def test_a_session_made_just_now_comes_before_an_older_visit(ledger, no_key):
-    """REVIEW NOTE(s7341, 14:39 UTC): one time per node, the later of its
-    touch/input/visit and its creation. A session spawned a minute ago with
-    nothing typed into it yet goes before one visited ten minutes ago, in
-    the tree and in the flat latest-first list."""
-    fleet = Fleet(FakeSession("old"), FakeSession("new"), FakeSession("bare"))
+def test_a_touched_session_comes_before_one_made_just_now(ledger, no_key):
+    """claunch-5cijd.10 R3 (the person's 「사용한 순서로 최상단에 배열」):
+    the order is last use. A session visited ten minutes ago goes before
+    one spawned a minute ago that nobody touched; the untouched ones follow,
+    newest creation first. (It replaces REVIEW NOTE(s7341, 14:39 UTC), where
+    the creation time counted as a use.)"""
+    fleet = Fleet(FakeSession("old"), FakeSession("new"), FakeSession("bare"),
+                  FakeSession("older"))
     fleet["old"].created_at = iso(T0 - 86400)
     fleet["old"].last_visited_at = iso(T0 - 600)
     fleet["new"].created_at = iso(T0 - 60)
+    fleet["older"].created_at = iso(T0 - 3600)
     tree = make_tree(ledger, fleet)
     out = view(tree, now=T0)
-    assert [n["id"] for n in out["roots"]] == ["s:new", "s:old", "s:bare"]
+    assert [n["id"] for n in out["roots"]] == ["s:old", "s:new", "s:older", "s:bare"]
     by = {n["id"]: n for n in out["roots"]}
-    assert by["s:new"]["recent_at"] is None and by["s:new"]["sort_at"] == T0 - 60
-    assert by["s:old"]["sort_at"] == T0 - 600
+    assert by["s:new"]["recent_at"] is None and "sort_at" not in by["s:new"]
+    assert by["s:old"]["recent_at"] == T0 - 600
     # the flat list holds what was touched, typed into or visited; a live
     # session with nothing on file waits apart, newest first (REVIEW NOTE 3)
     assert [n["session"] for n in out["recent"]] == ["old"]
-    assert [n["session"] for n in out["fresh"]] == ["new", "bare"]
+    assert [n["session"] for n in out["fresh"]] == ["new", "older", "bare"]
 
 
 def test_a_task_that_only_names_its_issue_gives_way_to_the_issue_title(ledger, no_key):
@@ -1227,8 +1231,10 @@ def test_the_screens_touch_settles_the_stack_at_once(ledger, no_key):
     tree.touch("a", "open", T0, {}, T0)
     out = tree.touch("b", "panel", None, {}, T0 + 5)
     assert out["touch"]["kind"] == "panel" and out["touch"]["at"] == T0 + 5
-    assert out["focus"]["session"] == "b" and [e["session"] for e in out["entries"]] == ["a"]
-    assert out["entries"][0]["waiting"] == []
+    # the answer is the touch alone; the stack is still kept in the ledger
+    assert set(out) == {"touch"}
+    assert ledger.state("focus")["session"] == "b" and stack_names(ledger) == ["a"]
+    assert tree.stack_view(now=T0 + 5)["entries"][0]["waiting"] == []
     assert tree.touch("b", "panel", T0 + 5, {}, T0 + 6)["touch"]["new"] is False
     for name, kind, status in (("zz", "open", 404), ("a", "input", 400)):
         with pytest.raises(ctxsum_tree.TreeError) as err:
@@ -1380,8 +1386,10 @@ def test_one_pass_places_files_touches_and_settles_the_stack(ledger, jev_fake, l
     assert out["bundles"]["due"] == 0
     shown = view(tree, flatten_groups=False, prune_branches=False, now=T0 + 60)
     assert find(shown["roots"], "s:s7341-c")["issue_title"] == "3단계 백엔드"
-    assert find(shown["roots"], "s:s7341-c")["focus"] is True
-    assert shown["focus"]["session"] == "s7341-c" and shown["stack"] == ["s7341-a"]
+    # the focus and the stack are kept, and no view carries them (claunch-5cijd.10)
+    assert "focus" not in find(shown["roots"], "s:s7341-c")
+    assert "focus" not in shown and "stack" not in shown
+    assert ledger.state("focus")["session"] == "s7341-c"
     # s7341 was placed by the topic rule: its family stands inside that group.
     topic = ledger.tree_node("s7341")["parent"]
     assert shape(shown["roots"])[topic].keys() == {"g:session:s7341"}
@@ -1456,19 +1464,16 @@ def test_the_routes(home, monkeypatch, no_key, llm_fake, jev_fake):
             assert resp.status == 200
             body = await (await client.post(
                 "/api/ctxsum/touch", json={"session": "s7341-c", "kind": "panel"})).json()
-            assert [e["session"] for e in body["entries"]] == ["s7341-a"]
+            assert set(body) == {"touch"} and body["touch"]["kind"] == "panel"
             for bad in ({"session": "zz"}, {"session": "s29", "kind": "x"}, {"kind": "open"},
                         {"session": "s29", "at": "now"}):
                 resp = await client.post("/api/ctxsum/touch", json=bad)
                 assert resp.status in (400, 404), bad
-            body = await (await client.get("/api/ctxsum/stack")).json()
-            assert body["focus"]["session"] == "s7341-c"
-            assert body["entries"][0]["node"] == "s:s7341-a"
-            body = await (await client.post(
-                "/api/ctxsum/stack/remove", json={"session": "s7341-a"})).json()
-            assert body["entries"] == [] and body["removed"][0]["removed_by"] == "manual"
+            # the stack is kept in the ledger and not routed (claunch-5cijd.10)
+            assert stack_names(tree.ledger) == ["s7341-a"]
+            assert (await client.get("/api/ctxsum/stack")).status in (404, 405)
             assert (await client.post(
-                "/api/ctxsum/stack/remove", json={"session": "s7341-a"})).status == 404
+                "/api/ctxsum/stack/remove", json={"session": "s7341-a"})).status in (404, 405)
 
             body = await (await client.post("/api/ctxsum/tree/move", json={
                 "node": "s:s29", "new_group": "머지"})).json()

@@ -13,25 +13,14 @@
 <header id="top">
   <div class="brand">맥락</div>
   <div class="status"><span id="counts"></span><span id="status"></span></div>
-  <button id="reload" title="트리와 stack을 다시 읽습니다">새로 고침</button>
+  <button id="reload" title="트리를 다시 읽습니다">새로 고침</button>
 </header>
 <div id="notice" hidden></div>
 <div id="movebar" hidden></div>
 <main id="main">
   <div id="page">
-    <section id="now" aria-label="현재 focus와 stack">
-      <h2>현재 focus <span class="count">지금 보고 있는 세션</span></h2>
-      <div id="focus-card"></div>
-      <h2>stack <span class="count">돌아갈 자리 · 최근에 떠난 순</span> <span id="stack-count" class="num"></span> <span id="stack-more"></span></h2>
-      <div id="stack-list"></div>
-    </section>
-    <section id="recent" aria-label="최근 닿은 세션">
-      <h2>최근 닿은 세션 <span class="count">최근순</span> <span id="recent-count" class="num"></span> <span id="recent-more"></span></h2>
-      <div id="recent-list"></div>
-      <div id="fresh"></div>
-    </section>
     <section id="tree-wrap" aria-label="세션 트리">
-      <h2>전체 트리
+      <h2>세션 트리 <span class="count" title="그 세션이나 그 아래 세션을 마지막으로 사용한 시각이 최근인 것부터. 사용한 적 없는 세션은 그 뒤에 최근 생성순">사용한 순서</span>
         <span class="views" role="radiogroup" aria-label="보기">
           <button class="view-btn" data-view="unified" role="radio" title="저장된 배치로 조립한 통합 트리">통합</button>
           <button class="view-btn" data-view="spawn" role="radio" title="spawn 부모 기준 트리">spawn</button>

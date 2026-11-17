@@ -450,13 +450,23 @@ claunch-5cijd.3. 세션들을 트리로 묶고, 사용자의 닿음을 기록해
 - 제외: 자동 선택된 plan decision(`answered_by`가 `agent`), 다른 세션이 답한 gate(`answered_by`가 `session`),
   기계 전달로 열린 교환.
 - `focus = 0`인 닿음은 형제 순서에만 쓰고 stack을 움직이지 않는다. 뷰어 소켓이 닫힐 때의 `last_visited_at`이 여기에 해당한다.
-- 전파와 LRU: 묶음의 `touched_at`은 자손 세션의 닿음 중 최댓값이고 읽을 때 계산한다. 형제 순서는 정렬 시각
-  `sort_at` 내림차순이다(claunch-5cijd.7). `sort_at`은 `recent_at`과 세션 생성 시각(`created_at`) 중 늦은 값이고,
-  `recent_at`은 마지막 닿음, 닿음이 없으면 세션 기록의 `last_input_at`·`last_visited_at` 중 늦은 값이다(묶음은 자손의
-  최댓값). 방금 만든 세션은 입력·방문이 없어도 그보다 먼저 방문한 세션보다 앞에 놓인다. 시각이 하나도 없는 노드는
-  맨 뒤에 id 오름차순으로 놓이고, id 안의 숫자는 숫자로 비교한다(`s2` < `s10`).
+- 전파와 순서: 묶음의 `touched_at`은 자손 세션의 닿음 중 최댓값이고 읽을 때 계산한다. 형제 순서는 마지막 사용
+  순이다(claunch-5cijd.10 R3, 사용자 요청 「사용한 순서로 최상단에 배열」). 모든 층에서 `recent_at`이 있는 노드가 먼저
+  `recent_at` 내림차순으로 놓이고, `recent_at`은 마지막 닿음, 닿음이 없으면 세션 기록의 `last_input_at`·
+  `last_visited_at` 중 늦은 값이다(묶음은 자손의 최댓값이라, 하위 세션을 쓰면 그 상위 묶음 행이 위로 온다).
+  `recent_at`이 없는 노드(닿은 적 없는 노드)는 그 뒤에 생성 시각(`created_at`, 묶음은 자손의 최댓값) 내림차순으로
+  놓인다. 둘 다 없는 노드는 맨 뒤에 id 오름차순으로 놓이고, id 안의 숫자는 숫자로 비교한다(`s2` < `s10`).
+  claunch-5cijd.7의 `sort_at`(생성 시각도 사용으로 치던 정렬 시각)은 없앴다.
 
 ### stack
+
+**화면이 쓰지 않는다(claunch-5cijd.10 R3).** 사용자가 별도 stack 영역 대신 트리 전체를 사용한 순서로 늘어놓기로
+정했다(th-dc1fb9 m-b550feb3). 원장 기록과 패스의 정리(`advance_stack`)는 남기고, API 응답에서는 뺐다: 트리 응답의
+`focus`·`stack`, 노드의 `in_stack`·`focus`, 닿음 응답의 stack 필드가 없고 `GET /api/ctxsum/stack`·
+`POST /api/ctxsum/stack/remove`는 라우트가 없다(`stack_view`·`stack_remove` 메서드는 남아 있고 부르는 곳이 없다).
+남긴 이유: 원장 테이블과 정리 규칙을 지우면 원장 버전과 마이그레이션을 바꿔야 하고, 화면에서 빼는 이번 요청에는 그
+비용이 필요 없다. stack에 든 세션과 focus 세션은 지금도 조용한 가지 제외에서 빠진다(아래 「읽을 때의 정리」 3·4, 노드의
+`attention`). 아래는 그 기록의 규칙이다.
 
 닿음(`focus = 1`)을 시각순으로 읽어 현재 focus 세션(`tree_state`의 `focus`: `{session, at}`)을 옮긴다. focus가 A에서
 B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
@@ -490,9 +500,8 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
   claunch-5cijd.9가 본 라이브 항목(id 2~8 중 4개)은 첫 패스 뒤 패스들이 과거 교환을 이 경로로 넣은 것이고,
   `stack_since` 규칙 뒤에는 과거 기록이 이 경로에 들어오지 않는다.
 - 시간이 지났다는 이유로 빠지는 항목은 없다. 대기 중인 것(`waiting[].open`)이 없고 `stopped_at`이
-  `STACK_STALE_AFTER`(`ctxsum_tree.py`, 7200초 = 2시간)보다 오래된 항목은 응답에서 `stale: true`로 표시되고
-  다른 항목 뒤에 놓인다. 화면은 그 항목을 첫 카드에 넣지 않고 「더 보기」 뒤에 둔다. 원장 행은 바뀌지 않는다
-  (claunch-5cijd.9 R2).
+  `STACK_STALE_AFTER`(`ctxsum_tree.py`, 7200초 = 2시간)보다 오래된 항목은 `stack_view`에서 `stale: true`로 표시되고
+  다른 항목 뒤에 놓인다. 원장 행은 바뀌지 않는다(claunch-5cijd.9 R2. 화면의 「더 보기」는 claunch-5cijd.10에서 없앴다).
 - 행은 지우지 않는다. 빠진 항목은 `removed_at`이 채워진 채 남는다.
 
 ### 묶음 요약
@@ -560,13 +569,11 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
  "recent": [<세션 노드>, ...],
  "fresh": [<세션 노드>, ...],
  "counts": {"live": 4, "unanswered": 1, "last_activity": 1800000000.0, "summarized": 3,
-            "sessions": 6, "groups": 2, "pending": 1, "pruned": 3, "quiet_roots": 0, "quiet_sessions": 0},
- "focus": {"session": "s7341-c", "at": 1800000000.0},
- "stack": ["s7341-a"]}
+            "sessions": 6, "groups": 2, "pending": 1, "pruned": 3, "quiet_roots": 0, "quiet_sessions": 0}}
 ```
 
 `counts`의 `sessions`·`groups`·`pending`은 flattening, 조용한 가지 제외, 가지치기 이전의 수다(제외된 세션을 포함한다).
-`quiet_roots`는 `roots`에서 제외한 가지 수, `quiet_sessions`는 모든 깊이에서 제외한 세션 수다. `focus`는 닿음이 없으면 `null`이다.
+`quiet_roots`는 `roots`에서 제외한 가지 수, `quiet_sessions`는 모든 깊이에서 제외한 세션 수다.
 `live`는 종료되지 않은 세션 수, `unanswered`는 미응답 질문 수의 합, `last_activity`는 세션 `recent_at`의 최댓값,
 `summarized`는 누적 요약이 있는 세션 수다(모두 제외 이전의 수).
 
@@ -574,7 +581,8 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 늘어놓은 평탄 목록이다(최대 12건). `fresh`는 그런 기록이 없는 살아 있는 세션을 생성 시각 내림차순으로 늘어놓은
 목록이다(상한 없음). 기록이 없는 새 세션이 한꺼번에 생겨도 `recent`의 세션이 밀려나지 않도록 둘을 나눈다
 (claunch-5cijd.7 REVIEW NOTE 3). 둘 다 트리의 가지치기·조용한 가지 제외와 무관하게 만들고, 항목은 자식이 없는
-세션 노드 사본이다. 트리의 형제 순서는 위 「닿음」의 `sort_at`을 쓴다.
+세션 노드 사본이다. 화면은 claunch-5cijd.10부터 둘 다 쓰지 않는다(트리가 같은 순서를 담는다). 트리의 형제 순서는 위
+「닿음」의 「전파와 순서」다.
 
 응답 크기(실제 세션 기록 4,387건, 종료되지 않은 세션 32개, 2026-11-16 측정): 통합 보기 기본 응답은 23,573바이트에
 최상위 25개(`quiet_roots` 1,177, `quiet_sessions` 4,347)이고, `quiet=1`은 768,871바이트에 최상위 1,202개다.
@@ -595,11 +603,11 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 | `touched_at`, `touch_kind` | 마지막 닿음. 없으면 `null`, `""` |
 | `task` | 세션 기록의 task 첫 줄(요약이 없을 때 화면이 쓴다). `issue: <id>`만 있는 줄은 건너뛴다. 그런 줄만 있으면 `""` |
 | `briefing` | 세션 브리핑의 한 줄(`briefing.digest(<세션>).one_line`, 브리핑 캐시를 읽기만 한다). 없으면 `""` |
-| `active_at`, `created_at`, `recent_at`, `sort_at` | 세션 기록의 `last_input_at`·`last_visited_at` 중 늦은 값, 생성 시각, 마지막 닿음(없으면 `active_at`), 정렬 시각(위 「닿음」) |
+| `active_at`, `created_at`, `recent_at` | 세션 기록의 `last_input_at`·`last_visited_at` 중 늦은 값, 생성 시각, 마지막 닿음(없으면 `active_at`). 순서는 위 「닿음」 |
 | `touches` | 최근 3일(`TOUCH_WINDOW`) 닿음 수 |
 | `busy`, `live` | 작업 중 여부, 종료되지 않았으면 1 |
 | `summary_state` | 요약이 없거나 낡은 이유. `{"state": "deferred", "error": "budget_exceeded", "at"}`(예산 초과 보류) 또는 `{"state": "failed", "error", "at", "stage"}`(구간·누적 요약의 최신 시도가 실패했고 그 뒤 요약이 없음). 해당 없으면 `null` |
-| `in_stack`, `focus`, `attention` | stack에 있음, 현재 focus임, 둘 중 하나 |
+| `attention` | stack에 있거나 현재 focus임(조용한 가지 제외에서 빠진다. stack·focus 자체는 응답에 없다) |
 | `sessions` | 1 |
 | `ended` | 종료된 세션이면 `true`(`status`가 `exited` 또는 `gone`) |
 | `children`, `pruned` | `[]`, 가지치기 여부 |
@@ -616,32 +624,15 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 | `gone` | `g:session:`의 기준 세션이 트리에 없으면 `true`(이 종류에만 있다) |
 | `summary` | 묶음 요약 `fields`(`title`, `common`, `differences`)에 `id`, `created_at`, `stale`. 없으면 `null` |
 | `touched_at`, `unanswered`, `attention`, `sessions` | 자손에서 올린 값(최댓값, 합, 논리합, 세션 수). `sessions`는 제외된 자손을 포함한다 |
-| `active_at`, `created_at`, `recent_at`, `sort_at`, `touches`, `busy`, `live` | 자식에서 올린 값(최댓값, 합, 논리합, 합) |
+| `active_at`, `created_at`, `recent_at`, `touches`, `busy`, `live` | 자식에서 올린 값(최댓값, 합, 논리합, 합) |
 | `summarized` | 누적 요약이 있는 직계 자식 수. 2 미만이면 묶음 요약을 쓸 수 없다 |
 | `ended` | 자손 세션이 모두 종료됐으면 `true` |
 | `quiet` | 조용한 가지 제외로 빠진 직계 자식 수 `nodes`와 그 안의 세션 수 `sessions`(빠진 것이 있을 때만) |
 | `children`, `pruned`, `merged`, `cycle_cut` | 자식(닿음순), 가지치기 여부, flattening 기록, 순환을 끊은 자리 |
 
-`GET /api/ctxsum/stack`
-
-```json
-{"focus": {"session": "s7341-c", "at": 1800000000.0},
- "entries": [{"id": 3, "session": "s7341-a", "node": "s:s7341-a", "stopped_at": 1799999000.0,
-              "left_for": "s7341-c", "gist": "원장 형식 확정", "gist_source": "segment",
-              "waiting": [{"kind": "gate", "key": "...", "ref": "...", "quote": "...", "ts": 1799998000.0, "open": true}],
-              "goal": "...", "state": "...", "stale": false,
-              "pushed_at": 1800000001.0, "removed_at": null, "removed_by": null}],
- "stale_after": 7200.0,
- "removed": [<빠진 항목, 최신 20건>]}
-```
-
-`entries`는 `stale`이 거짓인 항목, 참인 항목 순이고 각 부분 안에서 `stopped_at` 내림차순이다. `stale`과
-`stale_after`는 위 「stack」 절의 `STACK_STALE_AFTER` 규칙이다. `waiting[].open`은 그 사건이 지금도 미응답인지다. `goal`·`state`·`open`·`progress`는 누적 요약의 값이다.
-
 | 라우트 | 본문 | 응답 |
 |---|---|---|
-| `POST /api/ctxsum/touch` | `{"session", "kind": "open"\|"panel"(기본 open), "at"?: epoch 초}` | `{"touch": {"id", "session", "kind", "at", "new"}, "focus", "entries", "removed"}`. 모르는 세션 404, 모르는 `kind` 400 |
-| `POST /api/ctxsum/stack/remove` | `{"session"}` | stack 응답. stack에 없으면 404 |
+| `POST /api/ctxsum/touch` | `{"session", "kind": "open"\|"panel"(기본 open), "at"?: epoch 초}` | `{"touch": {"id", "session", "kind", "at", "new"}}`. 모르는 세션 404, 모르는 `kind` 400 |
 | `POST /api/ctxsum/tree/move` | `{"node", "parent"}`: `parent`는 노드 id(`s:<세션>`은 `g:session:<세션>`으로 읽는다), `""`·`"root"`는 최상위 | `{"node", "parent"}` |
 | | `{"node", "new_group": "<라벨>", "parent"?}`: 새 `g:user:<n>`을 만들어 그 안으로 옮긴다 | `{"node", "parent": "g:user:<n>"}` |
 | | `{"node": "g:topic:<n>"\|"g:user:<n>", "label"}`: 라벨 변경 | `{"node", "label"}` |
@@ -662,7 +653,7 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 - 통합 트리의 주제 묶음은 세션이 판정될 때의 후보만 본다. 이미 배치된 세션은 나중에 더 맞는 묶음이 생겨도 옮겨지지 않는다(이동 API로 옮긴다).
 - 이슈의 부모는 점 표기 id로만 읽는다. 보드의 `parent-child` 의존으로만 연결된 이슈는 부모로 읽지 않는다.
 - `last_visited_at`은 값 하나만 남으므로 패스 사이(15초)에 열고 닫힌 방문은 닫힌 시각 하나로 기록되고 `focus = 0`이다.
-  화면이 닿음 API를 보내면 이 경우도 stack에 반영된다.
+  화면이 닿음 API를 보내면 이 경우도 순서와 stack 기록에 반영된다.
 
 ## 화면
 
@@ -674,25 +665,24 @@ claunch-5cijd.5. 대시보드 메뉴의 Context(`#/context`)다. 페이지 파�
 
 ### 배치
 
-claunch-5cijd.7에서 다시 구성했다. 위에서 아래로 한 열이며 순서는 고정이다.
+claunch-5cijd.7에서 다시 구성했고 claunch-5cijd.10에서 focus 카드, stack, 최근 닿은 세션 영역을 없앴다(R3). 위에서
+아래로 한 열이며 순서는 고정이다.
 
 | 영역 | 내용 |
 |---|---|
 | 설정 줄 | `#llm-select`. body의 첫 요소. `app.js`는 비워 두고 `settings.js`(claunch-5cijd.8)가 채운다. 기본은 한 줄(요약 생성 스위치, 요약 LLM과 캐시 상태, 대상 세션 수, 24시간 사용량과 캐시 적중률)이고, 나머지 설정(범위, 예산, 제한 시간, 고급)은 「설정」 버튼으로 펼친다. 스위치와 요약 LLM은 바꾸는 즉시 `PUT /api/ctxsum`로 저장하고, 펼친 영역은 저장 버튼으로 바꾼 필드만 보낸다. 거절 사유는 응답의 한국어 문장을 그대로 보인다. 1400×900에서 높이 약 50px이다 |
 | 상단 | 「살아 있는 세션 N · 미응답 N · 마지막 활동 X」와 새로 고침. 전체 세션·묶음·요약 있는 세션·주제 판정 전·접어 둔 가지 수는 툴팁에 있다 |
-| 안내 줄 | 설정이 꺼져 있으면 「요약 생성이 꺼져 있습니다. stack과 최근순 목록은 동작하고, 새 요약만 만들어지지 않습니다.」, 요청 오류, 이동 결과 |
-| 현재 focus · stack | focus 세션 카드 하나와 `GET /api/ctxsum/stack`의 `entries`(기본 3개, 나머지는 「더 보기」). 카드마다 이름, 이슈, 상태 표시, 누적 요약의 목표·상태·미결(경과는 트리 행과 항목 패널에 있다). `stale` 항목은 처음 3개에 들지 않고 「더 보기」 뒤에 흐리게 놓이며, 처음 보이는 항목이 없으면 「대기 중인 것이 없고 2시간 넘게 멈춘 항목 N개는 「더 보기」에 있습니다.」를 표시한다. stack 항목은 「N분 전 떠남 → <left_for>」, 멈춘 지점(`gist`), 대기 중인 질문을 더한다 |
-| 최근 닿은 세션 | 트리 응답의 `recent`에서 focus와 stack 세션을 뺀 목록(최근순, 기본 6개, 나머지는 「더 보기」. 이 버튼과 stack의 「더 보기」는 영역 제목 줄에 있다). 카드 형식은 위와 같다. 그 아래 한 줄 「닿은 적 없는 세션 N개: 이름, 이름, …」(줄 폭에서 자른다)은 `fresh`에서 focus와 stack 세션을 뺀 것이고, 누르면 이름·task·생성 시각을 최근 생성순으로 펼친다. spawn된 워커는 몇 시간이 지나도 닿음이 없을 수 있어 「새」라고 부르지 않는다(REVIEW NOTE 4) |
-| 전체 트리 | 보기 전환(통합, spawn, 이슈), 전체 펼치기·접기, 「종료된 가지 포함」, 트리 행 |
+| 안내 줄 | 설정이 꺼져 있으면 「요약 생성이 꺼져 있습니다. 트리와 사용한 순서는 동작하고, 새 요약만 만들어지지 않습니다.」, 요청 오류, 이동 결과 |
+| 세션 트리 | 제목 「세션 트리 사용한 순서」, 보기 전환(통합, spawn, 이슈), 전체 펼치기·접기, 「종료된 가지 포함」, 트리 행 |
 | 항목 패널 | 선택한 노드의 세부 내용. 오른쪽 열에 열린다. 아래 「항목 패널」 |
 
-stack과 최근순 카드는 폭 330px 이상의 격자로 놓는다. 선택하지 않은 카드는 목표·상태·멈춘 지점·미결·대기 질문을
-각각 한 줄만 보이고, 누른 카드(선택한 카드)는 전부 보이며 「패널」·「세션 창」(stack 항목은 「제거」도) 버튼을 둔다.
-처음에는 focus 카드가 선택되어 있다. 카드를 누르면 아래 트리에서도 그 세션의 행이 선택된다(스크롤은 하지 않는다).
-상한 3·6과 한 줄 표시는 1400×900 화면에서 stack 3개 이상, 최근순 6개 이상, 닿은 적 없는 세션 줄이 있을 때 스크롤 없이 트리
-첫 행이 보이도록 정한 값이다(REVIEW NOTE 3, 하네스 11d가 잰다).
+focus 행은 마지막으로 사용한 세션(행이 나타내는 세션 가운데 `recent_at`이 가장 큰 것)의 행이다. 「현재」 배지와 옅은
+선택색 바탕으로 표시하고, 그 세션의 브리핑 한 줄을 요약 아래에 둔다(요약이 없어 브리핑을 대체 문구로 이미 쓴 행은
+다시 쓰지 않는다). 페이지를 열면 지난 방문의 선택 대신 이 행이 선택된다. 그 뒤의 선택은 사용자가 옮긴다. API가 마지막
+사용 순으로 늘어놓으므로 이 행은 위에서부터 내려가는 첫 경로에 있다. 1400×900에서 트리 첫 행은 스크롤 없이 보인다
+(하네스 11d).
 
-15초마다 트리와 stack을 다시 읽는다. 페이지가 보이지 않을 때와 이동 모드에서는 읽지 않는다. 응답이 직전과 같으면
+15초마다 트리를 다시 읽는다. 페이지가 보이지 않을 때와 이동 모드에서는 읽지 않는다. 응답이 직전과 같으면
 다시 그리지 않는다. 보기, 조용한 가지 포함 여부, 선택한 노드는 브라우저 `localStorage`(`claunch.ctxsum.page`)에 남는다.
 
 ### 행 표시
@@ -703,12 +693,15 @@ stack과 최근순 카드는 폭 330px 이상의 격자로 놓는다. 선택하�
 - 카드 머리의 이슈: id와 제목을 쓰고, 제목이 task와 같으면 id만 쓴다. 머리는 한 줄이고 긴 제목은 그 폭에서 자른다(전체는 툴팁).
 - 요약이 없거나 낡은 이유(`summary_state`): 「요약 보류 · 예산 초과」, 「요약 실패 · <오류 문장>」. 설정이 켜져 있고
   둘 다 아니면 「요약 대기 중」.
-- 최근성: 이름의 굵기와 불투명도 네 단계(`data-heat` 0~3). 기준 시각은 `recent_at`, 없으면 살아 있는
-  세션의 생성 시각이다. 1시간 이내 0, 1일 이내 1, 3일 이내 2, 그 밖 3. 시각 글자는 「N분 전」(닿음이 없으면 「생성 N분 전」).
-- 주황 왼쪽 선: 사람의 응답을 기다리는 항목(미응답 질문이 있음, stack에 있음)에만 둔다. 최근성은 이 선으로 표시하지 않는다.
+- 요약: 모든 행이 같은 줄(목표, 상태, 미결)을 쓴다. 경과는 항목 패널에 있다. claunch-5cijd.7의 최근성 단계(이름의
+  굵기·불투명도와 오래된 행의 줄 수 감소)는 claunch-5cijd.10에서 없앴다. 시각 글자는 「N분 전」(닿음이 없으면 「생성 N분 전」).
+- 버튼(claunch-5cijd.10 R2): 모든 행의 머리 줄 끝에 「패널」(항목 패널, `o`와 같다)을, 세션 행과 세션 묶음 행에는
+  「세션 창」(`Shift+O`와 같다)을 더 둔다. 하위 세션 행도 같다. 버튼은 이름 줄보다 높지 않아 행 높이를 늘리지 않는다.
+  「패널」을 누르면 그 행이 선택된다.
+- 주황 왼쪽 선: 사람의 응답을 기다리는 항목(미응답 질문이 있음)에만 둔다.
 - 빈도: 최근 3일 닿음 수(`touches`)를 막대 1~4개로 표시한다(1회 이상 1, 4회 이상 2, 10회 이상 3, 25회 이상 4).
   툴팁은 「최근 닿은 정도: <응답 생성 시각> 기준 최근 3일 동안 닿은 횟수 N회」다.
-- 배지: 「작업 중」, 「종료」, 「현재」, 「stack」, 「미응답 N」, 묶음의 「살아 있음 N / 전체 M」만 글자로 둔다. 배치 규칙(`via`) 등
+- 배지: 「작업 중」, 「종료」, 「현재」(focus 행), 「미응답 N」, 묶음의 「살아 있음 N / 전체 M」만 글자로 둔다. 배치 규칙(`via`) 등
   내부 상태는 툴팁에 있다.
 - 오류 코드는 한국어 문장으로 바꾼다(`not_enough_members`, `llm_not_configured`, `budget_exceeded`, `summaries_off`,
   `unparsable`).
@@ -729,7 +722,7 @@ stack과 최근순 카드는 폭 330px 이상의 격자로 놓는다. 선택하�
 - 행 수 상한: 300행. 넘는 행은 「나머지 N행 중 300행 더 표시」 버튼으로 이어 그린다. 근거: 실제 세션 기록 4,453건에서
   기본 응답의 트리는 66행이고, `quiet=1`의 최상위는 1,202개다. 상한은 기본 보기가 닿지 않고 전체를 펼친 보기만 자르는
   값으로 정했다. 그리기 시간은 재지 않았다.
-- 주의 표시: focus·stack 세션은 「현재」·「stack」 배지로 표시한다. 종료된 세션(`ended`)은 흐리게 표시한다.
+- 주의 표시: focus 행은 「현재」 배지로 표시한다. 종료된 세션(`ended`)은 흐리게 표시한다.
 - 묶음 요약: 저장된 요약(`summary`)이 있으면 묶음 줄을 펼칠 때 그대로 표시한다. 없으면 설정이 켜져 있고 요약이 있는
   자식이 2개 이상(`summarized >= 2`)일 때만 「공통 요약 만들기」 토글을 두고, 펼칠 때 한 번 `POST /api/ctxsum/tree/bundles`를
   보낸다(LLM 호출). `stale`이면 「다시 요약」 버튼이 `force`로 다시 보낸다. 페이지를 읽는 것만으로는 이 요청을 보내지 않는다.
@@ -767,8 +760,20 @@ stack과 최근순 카드는 폭 330px 이상의 격자로 놓는다. 선택하�
 ### 세션 창
 
 타임라인 페이지의 세션 창과 같은 방식이다. 대시보드를 iframe으로 한 번 띄워 두고(`#/s/<세션>`), 열 때 그 세션의
-탭과 패널 배치를 넘기고 닫을 때 대시보드의 `localStorage` 값을 되돌린다. 코드는 타임라인 페이지에서 옮겨 온 사본이다
-(`timeline/app.js`는 바꾸지 않았다).
+패널 배치를 넘기고 닫을 때 대시보드의 `localStorage` 값을 되돌린다. 창 안의 대시보드는 탭 목록
+(`claunch_session_tabs:<경로>`)을 쓰지 않는다: 창을 열기만 해도 탭이 생기지 않게 하려는 것이다. 코드는 타임라인
+페이지에서 옮겨 온 사본이다.
+
+claunch-5cijd.10 R1에서 두 버튼을 고쳤다(`timeline/app.js`도 같은 구조라 함께 고쳤다).
+
+- 📌(pin): 창 안의 누름은 `claunch_session_pins:<경로>`에 쓰인다(막지 않는 키다). 바깥 대시보드는 이 목록을 로드할 때만
+  읽고 있어서 탭이 서지 않았고, 다음에 자기 목록을 쓸 때 창에서 더한 pin을 지웠다. 대시보드(`app.js`)가 그 키의
+  `storage` 이벤트를 받아 목록을 다시 읽고 탭 막대를 그린다. 그래서 pin은 곧바로 바깥 탭 막대에 서고, 창을 닫은 뒤와
+  새로 고친 뒤에도 남는다. pin된 탭 항목은 바깥 대시보드가 자기 목록에 더한다.
+- ⇱(카드로 이동): 창 안의 rail은 숨겨져 있어(`FRAME_STYLE`) 그 안에서 카드를 찾으면 보이는 것이 없었다. 페이지가 창
+  문서의 `#term-goto` 누름을 capture 단계에서 받아 창을 닫고, 페이지를 넣은 대시보드의
+  `gotoSessionCardFromHeader(<세션>)`(인자를 받으면 그 세션의 카드를 찾는다)를 부른다. 페이지를 대시보드 밖에서 직접
+  열었으면 대시보드의 `#/s/<세션>`으로 간다(도착 때 그 카드를 보여 준다).
 
 ### 이동 모드
 
@@ -779,18 +784,23 @@ stack과 최근순 카드는 폭 330px 이상의 격자로 놓는다. 선택하�
 
 ### 기능이 꺼져 있을 때와 빈 원장
 
-- `enabled`가 거짓이면 안내 줄에 위 문구를 표시한다. 배치·닿음·stack은 패스가 계속 계산하므로(「패스」 절) focus·stack·
-  최근순 목록과 spawn·이슈 구조는 그대로 나온다.
+- `enabled`가 거짓이면 안내 줄에 위 문구를 표시한다. 배치·닿음은 패스가 계속 계산하므로(「패스」 절) 사용한 순서와
+  spawn·이슈 구조는 그대로 나온다.
 - 빈 원장에서는 닿음이 없으므로 정렬은 세션 기록의 입력·방문 시각과 생성 시각을 쓰고, 활동 시각이 오래되지 않은 가지와
   시각을 모르는 가지는 접지 않는다. 살아 있는 세션의 가지는 첫 화면에서 펼쳐져 있다.
 - 세션이 하나도 없으면 트리 자리에 안내 문구를 표시한다.
 
 ### 측정
 
-`tests/web/ctxsumpage_browser.cjs`(`BROWSER_CHECKS`)가 고정 응답 서버로 영역 순서와 `#llm-select`, focus·stack·최근순 카드,
-대체 문구, 요약 상태 문구, 최근성 단계와 주황 선의 대상, 카드 상한과 「더 보기」, 「닿은 적 없는 세션 N개」 줄과 카드 머리 한 줄, 선택한 카드의
-버튼, 1400×900 첫 화면의 트리 첫 행, 세션 묶음 행의 기준 세션 표시, 묶음 토글 조건, 한 줄 표시, 조용한 가지 전환, 접힌 가지, 전체 펼치기·접기,
-묶음 요약 요청 시점, 보기 전환, `o`와 `Shift+O`의 닿음 종류, 사건 링크, 이동, 꺼짐·빈 원장 표시를 잰다.
+`tests/web/ctxsumpage_browser.cjs`(`BROWSER_CHECKS`)가 고정 응답 서버로 영역 순서와 `#llm-select`, stack·최근순·focus
+카드가 없음과 stack을 읽지 않음, focus 행(열 때 선택, 「현재」, 브리핑 줄), 모든 행의 버튼과 머리 줄 높이, 버튼으로 쓴
+하위 세션의 묶음 행이 맨 위로 오는 것과 세 세션의 사용 순서, 대체 문구, 요약 상태 문구, 주황 선의 대상, 1400×900 첫 화면의
+트리 첫 행, 세션 묶음 행의 기준 세션 표시, 묶음 토글 조건, 한 줄 표시, 조용한 가지 전환, 접힌 가지, 전체 펼치기·접기,
+묶음 요약 요청 시점, 보기 전환, `o`와 `Shift+O`의 닿음 종류, 사건 링크, 이동, 꺼짐·빈 원장 표시를 잰다. 고정 응답
+서버는 API와 같은 순서 규칙으로 트리를 늘어놓는다. 순서 규칙 자체는 `tests/test_ctxsum_tree.py`가 잰다.
+`tests/web/ctxsumwin_browser.cjs`(`BROWSER_CHECKS`)는 실제 대시보드(`index.html`, `app.js`)를 두 층으로 띄워 세션 창의
+pin과 ⇱를 잰다: 창을 열기만 해서는 탭이 생기지 않고, 창 안의 pin은 바깥 탭 막대에 곧바로 서고 창을 닫은 뒤와 새로 고친
+뒤에도 남으며, 창 안의 ⇱는 창을 닫고 바깥 rail에서 그 카드를 보이게 한다.
 대시보드 등록은 `tests/test_web_topology.py::test_context_tree_page_is_registered`가 잰다.
 
 ## HTTP

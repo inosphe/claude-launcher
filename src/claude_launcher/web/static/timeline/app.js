@@ -2107,6 +2107,27 @@ function frameKeys(doc) {
     const typing = t && t.closest && t.closest(".xterm, textarea, input, select, [contenteditable=true], dialog[open]");
     if (!typing) closeWin();
   });
+  /* ⇱ card in the window's header scrolls the window's own rail, which
+     FRAME_STYLE hides: the press is taken here, the window closes, and the
+     dashboard around this page shows the card (claunch-5cijd.10 R1). */
+  doc.addEventListener("click", (e) => {
+    const t = e.target;
+    if (!st.win || !(t && t.closest && t.closest("#term-goto"))) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const session = st.win;
+    closeWin();
+    gotoCard(session);
+  }, true);
+}
+/* The session's card in the dashboard this page is framed in; a page opened
+   on its own goes to the dashboard's session page, which shows the card on
+   arrival (app.js armBootGoto). */
+function gotoCard(session) {
+  let host = null;
+  try { if (window.parent !== window && typeof window.parent.gotoSessionCardFromHeader === "function") host = window.parent; } catch { host = null; }
+  if (host) host.gotoSessionCardFromHeader(session);
+  else window.open(dashUrl(session), "_top");
 }
 function ensureWarm() {
   if (st.warm || !st.view || !sameOrigin()) return st.warm;

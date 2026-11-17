@@ -1,7 +1,7 @@
 /* The context page (claunch-5cijd.5, reworked in claunch-5cijd.7). The
    palette is the timeline page's, so the two pages read alike inside the
    dashboard. One column, top to bottom: the settings line (#llm-select),
-   the focus and the stack, the sessions latest first, the tree. */
+   the tree in the order the sessions were used (claunch-5cijd.10). */
 :root {
   --bg: #f6f7f9; --surface: #ffffff; --surface-2: #eef0f4; --line: #d8dce4; --line-2: #e8ebf0;
   --text: #1b2130; --muted: #5f6878; --faint: #98a0ae;
@@ -59,7 +59,7 @@ code { font-size: 12px; }
 #page { flex: 1; min-width: 0; overflow: auto; padding: 10px 14px 24px; }
 #page > section { max-width: 1180px; margin: 0 auto 12px; }
 #page h2 { flex-wrap: wrap; margin: 8px 0 4px; }
-#now h2:first-child, #recent h2, #tree-wrap h2 { margin-top: 0; }
+#tree-wrap h2 { margin-top: 0; }
 #tree { outline: none; }
 #legend { padding: 4px 12px; border-top: 1px solid var(--line); color: var(--faint); font-size: 12px; background: var(--surface); }
 #panel { width: min(480px, 46vw); border-left: 1px solid var(--line); background: var(--surface); padding: 10px 12px; overflow: auto; flex-shrink: 0; }
@@ -74,16 +74,14 @@ code { font-size: 12px; }
 .row.sel > .card { border-color: var(--sel); box-shadow: 0 0 0 1px var(--sel); }
 .row.moving > .card { border-style: dashed; border-color: var(--stack); }
 /* The orange left edge marks what waits on the person: an unanswered
-   question, a place in the stack (REVIEW NOTE 2, A6). */
-.waiting > .card, .entry.waiting { border-left: 4px solid var(--open); }
-/* How recently a node was touched, drawn without words (R5): the weight and
-   opacity of the name. heat-0 within the hour, heat-1 within a day, heat-2
-   within three days, heat-3 older or never. */
-.heat-0 .name { font-size: 14px; font-weight: 700; }
-.heat-1 .name { font-weight: 600; }
-.heat-2 .name { font-weight: 500; opacity: .85; }
-.heat-3 .name { font-weight: 400; color: var(--muted); opacity: .8; }
-.heat-3 .goal { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+   question (REVIEW NOTE 2, A6). */
+.waiting > .card { border-left: 4px solid var(--open); }
+/* The focus: the row of the session used last (claunch-5cijd.10 R3). */
+.row.focus > .card { background: var(--sel-soft); }
+/* The row's buttons sit on its head line and are no taller than the name's
+   line, so a row with them is as high as one without (R2). */
+.racts { display: inline-flex; gap: 4px; margin-left: 4px; }
+.mini.ract { padding: 0 6px; font-size: 11px; line-height: 16px; }
 .freq { display: inline-flex; gap: 2px; align-items: flex-end; height: 11px; }
 .freq i { width: 3px; background: var(--line); border-radius: 1px; }
 .freq i:nth-child(1) { height: 4px; } .freq i:nth-child(2) { height: 6px; }
@@ -98,7 +96,6 @@ code { font-size: 12px; }
 .badge { font-size: 11px; padding: 0 6px; border-radius: 9px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
 .b-open { background: var(--open-soft); color: var(--open); border-color: var(--open); }
 .b-focus { background: var(--sel); color: #fff; border-color: var(--sel); }
-.b-stack { color: var(--stack); border-color: var(--stack); }
 .b-busy { color: var(--ok); border-color: var(--ok); }
 .b-status.ended { color: var(--faint); }
 .touched { margin-left: auto; color: var(--faint); font-size: 12px; white-space: nowrap; display: inline-flex; gap: 6px; align-items: center; }
@@ -108,7 +105,6 @@ code { font-size: 12px; }
 .task .lead, .issue-title .lead, .briefing .lead { color: var(--faint); font-size: 11px; margin-right: 4px; }
 .issue-title { color: var(--muted); font-size: 12px; }
 .briefing { margin-top: 2px; color: var(--muted); }
-.entry.stale { opacity: .7; }
 .sumstate { display: inline-block; margin-top: 3px; font-size: 11px; padding: 0 6px; border-radius: 4px; border: 1px dashed var(--line); color: var(--muted); }
 .sumstate.failed { border-color: var(--bad); color: var(--bad); }
 .sumstate.deferred { border-color: var(--open); color: var(--open); }
@@ -123,44 +119,11 @@ ul.progress { color: var(--muted); }
 .empty { padding: 18px 10px; text-align: center; color: var(--muted); }
 .more { margin: 8px 0 0 22px; }
 
-.entry { border: 1px solid var(--line-2); border-radius: 6px; padding: 5px 9px; margin-bottom: 6px; background: var(--surface); cursor: pointer; min-width: 0; }
-.entry.focus { border-color: var(--sel); }
-.entry.picked { box-shadow: 0 0 0 1px var(--sel); border-color: var(--sel); cursor: default; }
-/* The stack and the latest-first list as a grid of short cards (REVIEW NOTE
-   3: at 1400×900 the tree's first row stays on the first screen). A card
-   that is not selected shows the summary's first lines; the selected one
-   shows all of it. */
-.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 6px; align-items: start; }
-.cards .entry { margin-bottom: 0; }
-.entry:not(.picked) .goal, .entry:not(.picked) .state, .entry:not(.picked) .task, .entry:not(.picked) .stop {
-  display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
-.entry:not(.picked) ul.progress, .entry:not(.picked) .ewait li:nth-child(n+2), .entry:not(.picked) ul.open li:nth-child(n+2) { display: none; }
-.entry:not(.picked) ul.open li, .entry:not(.picked) .ewait li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.entry:not(.picked) .sub { margin-top: 2px; }
-.more-cards { padding: 0 8px; }
-#fresh { margin-top: 4px; }
-#fresh:empty { display: none; }
-.fresh-line { display: flex; align-items: baseline; min-width: 0; }
-.fresh-toggle { flex-shrink: 0; }
-.fresh-names { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; margin-left: 2px; }
-.fresh-list { margin-top: 4px; columns: 2 420px; column-gap: 16px; }
-.fresh-item { padding: 1px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; break-inside: avoid; }
-.fresh-item .touched { margin-left: 6px; }
-.stop { margin: 3px 0; padding: 3px 8px; background: var(--surface-2); border-radius: 4px; }
-.stop .lead { color: var(--faint); font-size: 11px; margin-right: 4px; }
-/* One line: the issue's title is cut to fit, so every card's head is one line high (REVIEW NOTE 4). */
-.ehead { display: flex; gap: 6px; align-items: baseline; flex-wrap: nowrap; min-width: 0; }
-.ehead > * { flex-shrink: 0; }
-.ehead .issue { flex-shrink: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ehead .touched { margin-left: 0; }
 .left { color: var(--faint); font-size: 12px; }
 .link { border: 0; background: none; padding: 0; color: var(--sel); cursor: pointer; font-weight: 600; text-align: left; }
-.ewait { font-size: 12px; }
-.ewait .resolved { color: var(--faint); text-decoration: line-through; }
-.eacts { display: flex; gap: 6px; margin-top: 4px; }
 .ek { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
 .estate { font-size: 12px; color: var(--muted); }
-.estate.waiting, .ewait .waiting .estate { color: var(--open); }
+.estate.waiting { color: var(--open); }
 .etime, .ewho { color: var(--faint); font-size: 12px; }
 
 .seg { border-top: 1px solid var(--line-2); padding: 4px 0; }
