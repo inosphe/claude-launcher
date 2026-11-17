@@ -258,3 +258,25 @@ curl -b jar -X POST -d '{"confirm":true}' \
 |---|---|
 | `tests/web/prpage_check.js` | 터널 접두사(소스 + 실제 요청 경로), repo→경로 조각, 판정 입력, 라우팅 |
 | `tests/test_prs_api.py` | 판정 행렬, 체크 집계, gh 실패 분류, 머지 방식 해석, 충돌 파일 계산, 라우트의 인증·확인·상태 코드, 감사 기록, rebase 요청의 메시 전달과 보드 코멘트(전달 상태 문구·일부 실패 처리 포함), 두 라우트의 오프-루프 기록 읽기 |
+| `tests/web/mergestatus_check.js` | 「머지 상태」 탭의 모델·프리뷰 문구·탭 전환·`api()` 경유 요청·오류 표시 |
+| `tests/test_merge_status.py` | 단계(phase) 판정, 프리뷰 ref 판정, 큐 요약, 대상 세션 선별과 저장소 묶음 |
+
+## 6. 「머지 상태」 탭 (claunch-izik1)
+
+PR 페이지 상단의 탭 바가 `Pull requests`와 `머지 상태`를 고른다. 고른 탭은
+브라우저마다 `localStorage`의 `claunch.pr.tab`에 남는다.
+
+`머지 상태` 탭은 `GET /api/merge-status`(데몬, 10초 캐시, `?project=` 필터)를
+읽는다. 모두 로컬 파일과 git ref에서 읽고 `gh`를 부르지 않는다
+(`daemon/merge_status.py`).
+
+| 자리 | 읽는 것 |
+|---|---|
+| 대상 세션 | 메시 역할(또는 부역할)이 `leader`·`merger`인 세션, 그리고 `improv-leader-v2` 런을 가진 세션. 보관(archived)된 세션은 빠지고, 역할 없는 종료 세션도 빠진다 |
+| 런 단계 | main scope v2 런의 활성 노드 라벨에서 읽은 단계 — 관제 대기, 통합, 머지 일시정지(`merge-paused`), 회귀 처리, 라이브 반영, 착지 통지, 마감 |
+| 머지 요청 | 런의 `landing` 컬렉션. 열린 요청(requested·waiting·deferred)은 행으로, 정리된 요청(landed·rejected)은 건수로 |
+| 프리뷰 측정 | `refs/claunch/preview/<branch>`(또는 `origin/<branch>`). `tools/preview_land.py`는 측정이 통과했을 때만 이 ref를 쓴다. 부모에 요청 tip과 현재 master가 모두 있으면 「프리뷰 통과」, tip이 다르면 「다른 tip 기준」, master가 다르면 「이전 master 기준」 |
+| 스윕 큐 | 저장소(git common dir)별 `claunch delayed-sweep` 큐 — pause(실패 job·SHA·첫 실패 테스트·수정 이슈·그 이슈의 착지 요청 여부), 상태별 작업 수, 실행·대기 작업, 최근 실패 |
+
+pause 중인 저장소의 세션이 목록의 앞에 온다. pause의 리더 쪽 상태 노드는
+`docs/cflow-v2.md`의 `merge-paused` 절이 설명한다.

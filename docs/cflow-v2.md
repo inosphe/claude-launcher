@@ -4837,6 +4837,16 @@ job의 `history`에, 횟수는 `remeasures`에 남는다. 통과하면 pause가 
 한도(`REMEASURE_LIMIT`=1)에 걸려 추가 재측정이 거절되며, 이를 실제 회귀로 보아 `repair`
 경로로 간다. `requeue`는 failed job을 계속 거절한다.
 
+pause 동안 리더 런은 대기 노드 `merge-paused`에 선다(claunch-izik1). 위임된
+`handle-regression`(blocked가 아닌 결과) 뒤에 들어가고, 관제 대기에서 선택지
+`sweep-paused`로도 들어간다. 프로브는 `claunch delayed-sweep check-pause --repo .
+--wake-on-landing`이고 30초마다 돈다. pause가 풀렸거나(exit 0), 수정 이슈의 착지
+요청이 landing 큐에 들어왔으면(같은 exit 0, `repair_requested: true`) 노드가 끝나고
+관제 대기로 돌아간다. 다른 이슈의 요청은 깨우지 않는다 — 큐에 남은 오래된 요청이
+대기를 매번 깨우는 일을 막기 위해서다. 1800초가 지나거나 프로브가 판정하지 못하면
+(exit 0·1 외) 런을 실패시키지 않고 관제 대기로 돌아간다. 대시보드의 런 레일과 PR 탭의
+「머지 상태」 탭(`docs/pr-tab.md` 6절)이 이 노드를 「머지 일시정지」로 보여 준다.
+
 `restart_live=false`이면 배치 뒤 재기동과 반영 확인을 모두 생략한다.
 착지 통지는 머지/사후 검증 상태와 라이브 반영 완료·생략·실패 상태를 구분한다.
 입력은 새 run에서 정하고 자동 recur 시 유지된다. 이미 실행 중인 run의
@@ -4855,6 +4865,7 @@ IR은 변경되지 않으므로 기존 run에는 정의 재로드가 확인된 �
 ```sh
 claunch delayed-sweep status --repo <repo>
 claunch delayed-sweep admit --repo <repo> --issue <issue>   # 0 열림, 2 거절
+claunch delayed-sweep check-pause --repo <repo> [--wake-on-landing]   # 0 pause 없음(또는 수정 이슈 착지 요청 있음), 1 pause 중. 실패 job·SHA·첫 실패 테스트를 JSON으로
 claunch delayed-sweep admit --repo <repo>   # 읽기 전용: pause 상태와 "open"·"paused" 출력. 이 모드의 exit 0은 열림을 뜻하지 않는다
 claunch delayed-sweep enqueue --repo <repo> --merge <sha> --issue <issue> --owner <leader>
 claunch delayed-sweep repair --repo <repo> --job <failed-job> --issue <repair-issue>
