@@ -259,6 +259,187 @@ def ledger_since() -> str:
     return ""
 
 
+# --------------------------------------------------------------------------- #
+# summing
+#
+# A window's figures are sums over its lines, so they are summed once per
+# distinct (day, feature, purpose, provider, model, session) -- a *cell* --
+# and every row of the page (a feature, a provider's model, a session, a day)
+# is a sum of cells. Before claunch-cuc7d each session row re-read every line
+# of the window: with 4,571 sessions and 28,925 lines in one day that was 24 s
+# of the request's 42 s, and the 30-day window did not finish.
+# --------------------------------------------------------------------------- #
+#: A cell's slots. ``*_ONE`` count a request once (an ``extra`` share of it is
+#: not another call); ``*_ALL`` count every line, which is what a session's row
+#: counts (each session took part in that one request).
+(_CALLS_ONE, _CALLS_ALL, _ERR_ONE, _ERR_ALL, _UNREP_ONE, _UNREP_ALL,
+ _IN, _CR, _CW, _OUT, _TOTAL, _LAST) = range(12)
+
+
+def _cell() -> list:
+    return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ""]
+
+
+def _fold_line(cell: list, line: dict) -> None:
+    extra = bool(line.get("extra"))
+    failed = not line.get("ok", True)
+    reported = bool(line.get("reported"))
+    cell[_CALLS_ALL] += 1
+    if failed:
+        cell[_ERR_ALL] += 1
+    if not reported:
+        cell[_UNREP_ALL] += 1
+    if not extra:
+        cell[_CALLS_ONE] += 1
+        if failed:
+            cell[_ERR_ONE] += 1
+        if not reported:
+            cell[_UNREP_ONE] += 1
+    if reported:
+        cell[_IN] += int(line.get("input") or 0)
+        cell[_CR] += int(line.get("cache_read") or 0)
+        cell[_CW] += int(line.get("cache_write") or 0)
+        cell[_OUT] += int(line.get("output") or 0)
+        cell[_TOTAL] += int(line.get("total") or 0)
+    at = str(line.get("at") or "")
+    if at > cell[_LAST]:
+        cell[_LAST] = at
+
+
+def _key(line: dict, day: str) -> tuple:
+    return (day, str(line.get("feature") or ""), str(line.get("purpose") or ""),
+            str(line.get("provider") or ""), str(line.get("model") or ""),
+            str(line.get("session") or ""))
+
+
+class _Days:
+    """The local date of a stamp, remembering the last day's bounds: ledger
+    lines come in time order, so nearly every line falls in the day before
+    it and costs no ``datetime`` call."""
+
+    def __init__(self, zone: Optional[tzinfo] = None):
+        self.zone = zone
+        self.lo = self.hi = 0.0
+        self.label = ""
+
+    def __call__(self, ts: float) -> str:
+        if not (self.lo <= ts < self.hi):
+            here = datetime.fromtimestamp(ts, self.zone).astimezone(self.zone)
+            first = here.replace(hour=0, minute=0, second=0, microsecond=0)
+            # The next midnight is found from an instant inside the next day,
+            # so a DST change between the two takes that day's own offset.
+            later = datetime.fromtimestamp(first.timestamp() + 26 * 3600, self.zone)
+            nxt = later.astimezone(self.zone).replace(hour=0, minute=0, second=0,
+                                                      microsecond=0)
+            self.lo, self.hi = first.timestamp(), nxt.timestamp()
+            self.label = first.strftime("%Y-%m-%d")
+        return self.label
+
+
+def fold(lines: Iterable[dict], zone: Optional[tzinfo] = None) -> Dict[tuple, list]:
+    """``lines`` summed into cells keyed by (day, feature, purpose, provider,
+    model, session)."""
+    cells: Dict[tuple, list] = {}
+    day_of = _Days(zone)
+    for line in lines:
+        ts = line.get("ts")
+        if not isinstance(ts, (int, float)):
+            continue
+        key = _key(line, day_of(ts))
+        cell = cells.get(key)
+        if cell is None:
+            cell = cells[key] = _cell()
+        _fold_line(cell, line)
+    return cells
+
+
+class _Ledger:
+    """One month file read incrementally into cells (claunch-cuc7d).
+
+    The ledger is append-only, so a read keeps the byte offset it reached and
+    the next read parses only what was appended since. A line not yet ended by
+    a newline (a write in progress) is left for the next read. A file that got
+    shorter or was replaced (another inode) is read again from the start."""
+
+    def __init__(self, path: Path, zone: Optional[tzinfo] = None):
+        self.path = path
+        self.zone = zone
+        self.ino: Optional[int] = None
+        self.offset = 0
+        self.max_ts = 0.0
+        self.cells: Dict[tuple, list] = {}
+        self._days = _Days(zone)
+
+    def _reset(self, ino: Optional[int]) -> None:
+        self.ino, self.offset, self.max_ts, self.cells = ino, 0, 0.0, {}
+
+    def refresh(self) -> None:
+        try:
+            st = self.path.stat()
+        except OSError:
+            self._reset(None)
+            return
+        if st.st_ino != self.ino or st.st_size < self.offset:
+            self._reset(st.st_ino)
+        if st.st_size == self.offset:
+            return
+        try:
+            with self.path.open("rb") as fh:
+                fh.seek(self.offset)
+                chunk = fh.read()
+        except OSError:
+            return
+        end = chunk.rfind(b"\n")
+        if end < 0:
+            return
+        self.offset += end + 1
+        cells, day_of = self.cells, self._days
+        for raw in chunk[:end].split(b"\n"):
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue  # a torn write in the middle of the file
+            if not isinstance(line, dict):
+                continue
+            ts = line.get("ts")
+            if not isinstance(ts, (int, float)):
+                continue
+            if ts > self.max_ts:
+                self.max_ts = ts
+            key = _key(line, day_of(ts))
+            cell = cells.get(key)
+            if cell is None:
+                cell = cells[key] = _cell()
+            _fold_line(cell, line)
+
+
+_ledgers: Dict[str, _Ledger] = {}
+_ledgers_lock = threading.Lock()
+
+
+def _cached_cells(start: float, end: float, days: List[str]) -> Optional[Dict[tuple, list]]:
+    """The cells of the days ``days`` from the incremental reader, or
+    ``None`` when the window cannot be answered from whole days: a line
+    stamped after ``end`` (``now`` set in the past) would be counted."""
+    lo = datetime.fromtimestamp(start).astimezone()
+    hi = datetime.fromtimestamp(end).astimezone()
+    wanted = set(days)
+    out: Dict[tuple, list] = {}
+    for month in _months(lo, hi):
+        path = ledger_dir() / f"{month}.jsonl"
+        name = str(path)
+        ledger = _ledgers.get(name)
+        if ledger is None:
+            ledger = _ledgers[name] = _Ledger(path)
+        ledger.refresh()
+        if ledger.max_ts > end:
+            return None
+        for key, cell in ledger.cells.items():
+            if key[0] in wanted:
+                out[key] = cell
+    return out
+
+
 def _blank() -> dict:
     return {"calls": 0, "errors": 0, "unreported": 0, "total": 0,
             **{k: 0 for k in PARTS},
@@ -312,35 +493,38 @@ def line_cost(line: dict, rates: Optional[dict]) -> Optional[float]:
             + _rate(rates, "output") * int(line.get("output") or 0)) / 1e6
 
 
-def _add(acc: dict, line: dict, every: bool = False) -> None:
-    """Add ``line`` to ``acc``. An ``extra`` share of a request adds its
+def _cell_cost(cell: list, rates: Optional[dict]) -> Optional[float]:
+    """A cell's cost at ``rates``: :func:`line_cost` is linear in the token
+    parts, so the cost of a cell's summed parts is the sum of its lines'."""
+    if rates is None:
+        return None
+    return line_cost({"reported": True, "input": cell[_IN], "cache_read": cell[_CR],
+                      "cache_write": cell[_CW], "output": cell[_OUT]}, rates)
+
+
+def _add_cell(acc: dict, cell: list, cost: Optional[float], every: bool) -> None:
+    """Add ``cell`` to ``acc``. An ``extra`` share of a request adds its
     tokens but not another call, unless ``every`` (a per-session row, where
     each of the request's sessions took part in that one call)."""
-    if every or not line.get("extra"):
-        acc["calls"] += 1
-        if not line.get("ok", True):
-            acc["errors"] += 1
-        if not line.get("reported"):
-            acc["unreported"] += 1
-    if not line.get("reported"):
-        return
-    for k in PARTS:
-        acc[k] += int(line.get(k) or 0)
-    total = int(line.get("total") or 0)
+    if every:
+        acc["calls"] += cell[_CALLS_ALL]
+        acc["errors"] += cell[_ERR_ALL]
+        acc["unreported"] += cell[_UNREP_ALL]
+    else:
+        acc["calls"] += cell[_CALLS_ONE]
+        acc["errors"] += cell[_ERR_ONE]
+        acc["unreported"] += cell[_UNREP_ONE]
+    acc["input"] += cell[_IN]
+    acc["cache_read"] += cell[_CR]
+    acc["cache_write"] += cell[_CW]
+    acc["output"] += cell[_OUT]
+    total = cell[_TOTAL]
     acc["total"] += total
-    cost = line.get("cost")
     if cost is None:
         acc["unpriced_tokens"] += total
     else:
         acc["cost"] += cost
         acc["priced_tokens"] += total
-
-
-def _grouped(lines: Iterable[dict], key: str, every: bool = False) -> Dict[str, dict]:
-    out: Dict[str, dict] = {}
-    for line in lines:
-        _add(out.setdefault(str(line.get(key) or ""), _blank()), line, every)
-    return out
 
 
 def _ordered(groups: Dict[str, dict], name: str, order=None) -> List[dict]:
@@ -361,42 +545,82 @@ def priced(lines: List[dict], prices) -> List[dict]:
             for l in lines]
 
 
-def summarize(lines: List[dict], days: List[str], zone: Optional[tzinfo] = None) -> dict:
-    """The window's sums: overall, per feature, per provider (with its
-    models), per session (with its features and providers) and per day.
-    A line carrying ``cost`` (:func:`priced`) adds it to every row it falls
-    in; ``priced_tokens``/``unpriced_tokens`` say how much of a row's total
-    the cost covers."""
+#: The most session rows one answer carries (claunch-cuc7d): a day of search
+#: indexing touches thousands of sessions, and the page drew every one of them
+#: on each 30-second poll. ``sessions_total`` keeps the full count.
+SESSION_ROWS = 200
+
+
+def _summarize_cells(cells: Dict[tuple, list], days: List[str], prices=None,
+                     every_all: bool = False) -> dict:
+    """The window's sums from its cells: overall, per feature (with its
+    purposes), per provider (with its models and features), per session
+    (with its features and providers) and per day. ``every_all`` counts every
+    line as a call everywhere -- one session's view, where each shared
+    request it took part in is a call."""
     totals = _blank()
-    for line in lines:
-        _add(totals, line)
-    features = _ordered(_grouped(lines, "feature"), "feature", FEATURES)
-    for row in features:
-        mine = [l for l in lines if l.get("feature") == row["feature"]]
-        row["purposes"] = _ordered(_grouped(mine, "purpose"), "purpose")
-    providers = _ordered(_grouped(lines, "provider"), "provider")
-    for row in providers:
-        mine = [l for l in lines if l.get("provider") == row["provider"]]
-        row["models"] = _ordered(_grouped(mine, "model"), "model")
-        row["features"] = _ordered(_grouped(mine, "feature"), "feature", FEATURES)
-    sessions = _ordered(_grouped(lines, "session", every=True), "session")
-    for row in sessions:
-        mine = [l for l in lines if (l.get("session") or "") == row["session"]]
-        row["features"] = _ordered(_grouped(mine, "feature", every=True), "feature", FEATURES)
-        row["providers"] = sorted({str(l.get("provider") or "") for l in mine})
-        row["last_at"] = max((str(l.get("at") or "") for l in mine), default="")
+    features: Dict[str, dict] = {}
+    purposes: Dict[str, Dict[str, dict]] = {}
+    providers: Dict[str, dict] = {}
+    models: Dict[str, Dict[str, dict]] = {}
+    prov_features: Dict[str, Dict[str, dict]] = {}
+    sessions: Dict[str, dict] = {}
+    sess_features: Dict[str, Dict[str, dict]] = {}
+    sess_providers: Dict[str, set] = {}
+    sess_last: Dict[str, str] = {}
     by_day: Dict[str, dict] = {d: {"day": d, **_blank(), "features": {}} for d in days}
-    for line in lines:
-        ts = line.get("ts")
-        day = datetime.fromtimestamp(ts, zone).astimezone(zone).strftime("%Y-%m-%d")
+    rates_of: Dict[tuple, Optional[dict]] = {}
+    for key, cell in cells.items():
+        day, feat, purpose, prov, model, sess = key
+        pm = (prov, model)
+        if pm not in rates_of:
+            rates_of[pm] = rate_for(prices, prov, model)
+        cost = _cell_cost(cell, rates_of[pm])
+        one = every_all
+        _add_cell(totals, cell, cost, one)
+        _add_cell(features.get(feat) or features.setdefault(feat, _blank()), cell, cost, one)
+        bucket = purposes.setdefault(feat, {})
+        _add_cell(bucket.get(purpose) or bucket.setdefault(purpose, _blank()), cell, cost, one)
+        _add_cell(providers.get(prov) or providers.setdefault(prov, _blank()), cell, cost, one)
+        bucket = models.setdefault(prov, {})
+        _add_cell(bucket.get(model) or bucket.setdefault(model, _blank()), cell, cost, one)
+        bucket = prov_features.setdefault(prov, {})
+        _add_cell(bucket.get(feat) or bucket.setdefault(feat, _blank()), cell, cost, one)
+        _add_cell(sessions.get(sess) or sessions.setdefault(sess, _blank()), cell, cost, True)
+        bucket = sess_features.setdefault(sess, {})
+        _add_cell(bucket.get(feat) or bucket.setdefault(feat, _blank()), cell, cost, True)
+        sess_providers.setdefault(sess, set()).add(prov)
+        if cell[_LAST] > sess_last.get(sess, ""):
+            sess_last[sess] = cell[_LAST]
         row = by_day.get(day)
-        if row is None:
-            continue
-        _add(row, line)
-        feat = str(line.get("feature") or "")
-        row["features"][feat] = row["features"].get(feat, 0) + int(line.get("total") or 0)
-    return {"totals": totals, "features": features, "providers": providers,
-            "sessions": sessions, "days": list(by_day.values())}
+        if row is not None:
+            _add_cell(row, cell, cost, one)
+            row["features"][feat] = row["features"].get(feat, 0) + cell[_TOTAL]
+    feature_rows = _ordered(features, "feature", FEATURES)
+    for row in feature_rows:
+        row["purposes"] = _ordered(purposes[row["feature"]], "purpose")
+    provider_rows = _ordered(providers, "provider")
+    for row in provider_rows:
+        row["models"] = _ordered(models[row["provider"]], "model")
+        row["features"] = _ordered(prov_features[row["provider"]], "feature", FEATURES)
+    session_rows = _ordered(sessions, "session")
+    for row in session_rows:
+        name = row["session"]
+        row["features"] = _ordered(sess_features[name], "feature", FEATURES)
+        row["providers"] = sorted(sess_providers[name])
+        row["last_at"] = sess_last.get(name, "")
+    return {"totals": totals, "features": feature_rows, "providers": provider_rows,
+            "sessions": session_rows, "days": list(by_day.values())}
+
+
+def summarize(lines: List[dict], days: List[str], zone: Optional[tzinfo] = None,
+              prices=None) -> dict:
+    """The window's sums over ``lines``: overall, per feature (with its
+    purposes), per provider (with its models and features), per session (with
+    its features and providers) and per day. Each row's ``cost`` is estimated
+    from ``prices`` (the Settings price table); ``priced_tokens`` /
+    ``unpriced_tokens`` say how much of a row's total the cost covers."""
+    return _summarize_cells(fold(lines, zone), days, prices)
 
 
 def window_bounds(window: str, now: Optional[float] = None,
@@ -417,6 +641,14 @@ def window_bounds(window: str, now: Optional[float] = None,
     return first.timestamp(), now, days
 
 
+def _narrow(cells: Dict[tuple, list], provider: str, session: str) -> Dict[tuple, list]:
+    if provider:
+        cells = {k: c for k, c in cells.items() if k[3] == provider}
+    if session:
+        cells = {k: c for k, c in cells.items() if k[5] == session}
+    return cells
+
+
 def overview(window: str = "today", *, provider: str = "", session: str = "",
              now: Optional[float] = None, zone: Optional[tzinfo] = None,
              prices=None, currency: str = "$") -> dict:
@@ -426,17 +658,31 @@ def overview(window: str = "today", *, provider: str = "", session: str = "",
     session's calls; ``all_providers`` keeps the unnarrowed provider list so
     the page's strip still offers the others. ``prices`` is the Settings
     price table (``daemon.model_prices``): each row's ``cost`` is estimated
-    from it, in ``currency``.
+    from it, in ``currency``. ``sessions`` holds the first
+    :data:`SESSION_ROWS` session rows; ``sessions_total`` counts them all.
+
+    The local-zone answer (``zone`` left out, the daemon's case) is summed
+    from the incremental reader's cells, so a poll parses only the lines
+    written since the last one. A ``now`` earlier than the ledger's last
+    line, or an explicit ``zone``, reads the window's lines afresh.
     """
     start, end, days = window_bounds(window, now, zone)
-    lines = priced(load(start, end, zone), prices)
-    every = _ordered(_grouped(lines, "provider"), "provider")
-    if provider:
-        lines = [l for l in lines if l.get("provider") == provider]
-    if session:
-        # One session's view: each shared request it took part in is a call.
-        lines = [{k: v for k, v in l.items() if k != "extra"} for l in lines
-                 if (l.get("session") or "") == session]
+    cells = None
+    if zone is None:
+        with _ledgers_lock:
+            cells = _cached_cells(start, end, days)
+            if cells is not None:
+                # Copied: the summing below runs outside the lock while
+                # another poll may be adding to these cells.
+                cells = {k: list(c) for k, c in cells.items()}
+    if cells is None:
+        cells = fold(load(start, end, zone), zone)
+    every = _summarize_cells(cells, [], prices)["providers"]
+    summary = _summarize_cells(_narrow(cells, provider, session), days, prices,
+                               every_all=bool(session))
+    rows = summary["sessions"]
+    summary["sessions_total"] = len(rows)
+    summary["sessions"] = rows[:SESSION_ROWS]
     zone_name = datetime.fromtimestamp(end, zone).astimezone(zone).tzname() or ""
     return {
         "window": window,
@@ -449,5 +695,5 @@ def overview(window: str = "today", *, provider: str = "", session: str = "",
         "currency": currency or "$",
         "all_providers": [{"provider": r["provider"], "total": r["total"],
                            "calls": r["calls"]} for r in every],
-        **summarize(lines, days, zone),
+        **summary,
     }

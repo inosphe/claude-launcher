@@ -10,6 +10,7 @@ in each protocol's shape.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections import OrderedDict
 from datetime import datetime, timedelta
@@ -503,3 +504,183 @@ def test_route_answers_the_window_and_refuses_an_unknown_one():
     body = json.loads(ok.text)
     assert body["window"] == "week" and body["totals"]["calls"] == 1
     assert body["sessions"][0]["session"] == "s1"
+
+
+# --------------------------------------------------------------------------- #
+# reading the ledger fast (claunch-cuc7d)
+# --------------------------------------------------------------------------- #
+def _reference_summary(lines, days, prices):
+    """The sums as the page computed them before claunch-cuc7d: every row
+    re-reads the window's lines one at a time. Kept here as the oracle the
+    cell sums must equal."""
+    lines = llm_usage.priced(lines, prices)
+
+    def add(acc, line, every=False):
+        if every or not line.get("extra"):
+            acc["calls"] += 1
+            acc["errors"] += 0 if line.get("ok", True) else 1
+            acc["unreported"] += 0 if line.get("reported") else 1
+        if not line.get("reported"):
+            return
+        for k in llm_usage.PARTS:
+            acc[k] += int(line.get(k) or 0)
+        total = int(line.get("total") or 0)
+        acc["total"] += total
+        if line.get("cost") is None:
+            acc["unpriced_tokens"] += total
+        else:
+            acc["cost"] += line["cost"]
+            acc["priced_tokens"] += total
+
+    def grouped(ls, key, every=False):
+        out = {}
+        for l in ls:
+            add(out.setdefault(str(l.get(key) or ""), llm_usage._blank()), l, every)
+        return out
+
+    order = llm_usage._ordered
+    totals = llm_usage._blank()
+    for l in lines:
+        add(totals, l)
+    features = order(grouped(lines, "feature"), "feature", llm_usage.FEATURES)
+    for row in features:
+        mine = [l for l in lines if l.get("feature") == row["feature"]]
+        row["purposes"] = order(grouped(mine, "purpose"), "purpose")
+    providers = order(grouped(lines, "provider"), "provider")
+    for row in providers:
+        mine = [l for l in lines if l.get("provider") == row["provider"]]
+        row["models"] = order(grouped(mine, "model"), "model")
+        row["features"] = order(grouped(mine, "feature"), "feature", llm_usage.FEATURES)
+    sessions = order(grouped(lines, "session", True), "session")
+    for row in sessions:
+        mine = [l for l in lines if (l.get("session") or "") == row["session"]]
+        row["features"] = order(grouped(mine, "feature", True), "feature", llm_usage.FEATURES)
+        row["providers"] = sorted({str(l.get("provider") or "") for l in mine})
+        row["last_at"] = max((str(l.get("at") or "") for l in mine), default="")
+    by_day = {d: {"day": d, **llm_usage._blank(), "features": {}} for d in days}
+    for l in lines:
+        row = by_day.get(datetime.fromtimestamp(l["ts"]).strftime("%Y-%m-%d"))
+        if row is None:
+            continue
+        add(row, l)
+        f = str(l.get("feature") or "")
+        row["features"][f] = row["features"].get(f, 0) + int(l.get("total") or 0)
+    return {"totals": totals, "features": features, "providers": providers,
+            "sessions": sessions, "days": list(by_day.values())}
+
+
+def _rounded(value):
+    """Costs summed per cell and per line differ in the last float bits."""
+    if isinstance(value, float):
+        return round(value, 9)
+    if isinstance(value, dict):
+        return {k: _rounded(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_rounded(v) for v in value]
+    return value
+
+
+def _seed_mixed_ledger(now):
+    import random
+    rnd = random.Random(7)
+    feats = ["briefing", "observer", "embedding", "rerank", "jev", "ctxsum"]
+    for i in range(400):
+        at = now - rnd.randint(0, 9 * 86400)
+        feat = rnd.choice(feats)
+        kw = dict(provider=rnd.choice(["ds", "oa", ""]), model=rnd.choice(["m1", "m2", ""]),
+                  purpose=rnd.choice(["index", "query", ""]), at=at,
+                  ok=rnd.random() > 0.1)
+        usage = None if rnd.random() < 0.15 else {
+            "input_tokens": rnd.randint(0, 900), "output_tokens": rnd.randint(0, 90),
+            "cache_read_input_tokens": rnd.randint(0, 50)}
+        if feat == "embedding" and rnd.random() < 0.5:
+            owners = rnd.sample([f"s{n}" for n in range(12)], rnd.randint(1, 4))
+            llm_usage.record_shared(feat, owners, [rnd.randint(1, 9) for _ in owners],
+                                    usage and {"prompt_tokens": usage["input_tokens"]}, **kw)
+        else:
+            llm_usage.record(feat, session=rnd.choice(["", "s1", "s2", "s3", "s4"]),
+                             usage=usage, **kw)
+
+
+def test_cell_sums_equal_the_line_by_line_sums():
+    now = time.time()
+    _seed_mixed_ledger(now)
+    prices = {"ds": {"m1": {"input": 2.0, "output": 8.0}}, "m2": {"input": 1.0}}
+    for window in llm_usage.WINDOWS:
+        start, end, days = llm_usage.window_bounds(window, now + 1)
+        want = _reference_summary(llm_usage.load(start, end), days, prices)
+        got = llm_usage.overview(window, now=now + 1, prices=prices)
+        assert got["sessions_total"] == len(want["sessions"])
+        for key in ("totals", "features", "providers", "sessions", "days"):
+            assert _rounded(got[key]) == _rounded(want[key]), (window, key)
+        for provider in ("ds", "oa", "unknown"):
+            lines = [l for l in llm_usage.load(start, end) if l.get("provider") == provider]
+            narrowed = llm_usage.overview(window, now=now + 1, prices=prices, provider=provider)
+            assert _rounded(narrowed["totals"]) == _rounded(
+                _reference_summary(lines, days, prices)["totals"])
+        lines = [{k: v for k, v in l.items() if k != "extra"}
+                 for l in llm_usage.load(start, end) if (l.get("session") or "") == "s1"]
+        one = llm_usage.overview(window, now=now + 1, prices=prices, session="s1")
+        assert _rounded(one["totals"]) == _rounded(_reference_summary(lines, days, prices)["totals"])
+
+
+def test_the_reader_folds_only_what_was_appended_and_waits_for_a_torn_tail():
+    now = time.time()
+    llm_usage.record("observer", provider="ds", session="s1", usage={"prompt_tokens": 5}, at=now)
+    assert llm_usage.overview("today", now=now + 1)["totals"]["input"] == 5
+    path = llm_usage._month_file(datetime.fromtimestamp(now).astimezone())
+    ledger = llm_usage._ledgers[str(path)]
+    reached = ledger.offset
+    assert reached == path.stat().st_size
+    llm_usage.record("observer", provider="ds", session="s2", usage={"prompt_tokens": 7}, at=now)
+    # A write still in progress: no newline yet, so the reader leaves it.
+    whole = json.dumps({"ts": now, "at": "x", "feature": "jev", "provider": "ds",
+                        "session": "s3", "ok": True, "reported": True,
+                        "input": 100, "total": 100})
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(whole[:20])
+    out = llm_usage.overview("today", now=now + 1)
+    assert out["totals"]["input"] == 12 and out["totals"]["calls"] == 2
+    assert ledger.offset > reached
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(whole[20:] + "\n")
+    out = llm_usage.overview("today", now=now + 1)
+    assert out["totals"]["input"] == 112 and out["totals"]["calls"] == 3
+
+
+def test_a_replaced_ledger_file_is_read_again_from_the_start():
+    now = time.time()
+    for n in range(3):
+        llm_usage.record("observer", provider="ds", session=f"s{n}",
+                         usage={"prompt_tokens": 10}, at=now)
+    assert llm_usage.overview("today", now=now + 1)["totals"]["calls"] == 3
+    path = llm_usage._month_file(datetime.fromtimestamp(now).astimezone())
+    first = path.read_text(encoding="utf-8").splitlines()[0]
+    fresh = path.with_name(path.name + ".new")
+    fresh.write_text(first + "\n", encoding="utf-8")
+    fresh.replace(path)  # a rewrite: shorter, and another inode
+    out = llm_usage.overview("today", now=now + 1)
+    assert out["totals"]["calls"] == 1 and out["totals"]["input"] == 10
+
+
+def test_a_now_before_the_last_line_reads_the_window_afresh():
+    now = time.time()
+    llm_usage.record("observer", provider="ds", session="s1", usage={"prompt_tokens": 5}, at=now - 60)
+    llm_usage.record("observer", provider="ds", session="s2", usage={"prompt_tokens": 7}, at=now)
+    # The cells hold whole days, so a window ending before the ledger's last
+    # line cannot come from them: the line stamped after it must not count.
+    out = llm_usage.overview("today", now=now - 30)
+    assert out["totals"]["input"] == 5 and out["totals"]["calls"] == 1
+
+
+def test_the_session_rows_are_capped_and_the_total_kept(monkeypatch):
+    monkeypatch.setattr(llm_usage, "SESSION_ROWS", 3)
+    now = time.time()
+    for n in range(5):
+        llm_usage.record("embedding", provider="e", session=f"s{n}",
+                         usage={"prompt_tokens": 10 * (n + 1)}, at=now)
+    out = llm_usage.overview("today", now=now + 1)
+    assert out["sessions_total"] == 5
+    assert [r["session"] for r in out["sessions"]] == ["s4", "s3", "s2"]
+    # The other rows still add to every other figure.
+    assert out["totals"]["input"] == 150
