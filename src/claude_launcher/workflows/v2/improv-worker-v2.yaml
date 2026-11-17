@@ -2651,6 +2651,10 @@ nodes:
         답하지 않으면 코드 변경 없이 이 단계에서 기다린다. 변경으로 인한
         리스크는 계획에 기재된 내용과 같다.
       otherwise: human
+      # from을 두지 않는다 — 이 게이트는 사용자 전용이다(claunch-pubfq d3).
+      # 엔진은 from에 부모가 없는 ask에서 부모의 답을 거절하므로
+      # (runtime._parent_declared), 부모의 parent-plan-accept가 이 게이트를
+      # 대신하지 않는다. coding-approval-routing도 같다.
       # 사용자의 응답을 바로 기다리는 승인: 대시보드 알림 채널(코너 카드·알림
       # 기록·종의 대기 수)에 다른 승인 게이트와 같이 뜬다(claunch-x76l8.1).
       urgent: true

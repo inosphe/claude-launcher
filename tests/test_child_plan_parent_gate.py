@@ -437,3 +437,63 @@ def test_parent_accept_node_is_read_from_the_run(tmp_path):
     _do(st, tmp_path, "intake")
     assert cflow2_pause.scope_at(str(tmp_path), "w1", ("accept",)) is True
     assert cflow2_pause.scope_at(str(tmp_path), "w1", cflow2_pause.PARENT_ACCEPT_NODES) is False
+
+
+# -- d3: the user's gate stays the user's (claunch-pubfq) ----------------------
+
+TWO_GATES = """
+cflow: 2
+name: t
+nodes:
+  intake: {prompt: I, force_target: true}
+  accept:
+    prompt: A
+    ask:
+      prompt: "accept?"
+      from: [{role: parent}]
+      otherwise: human
+      options:
+        accept: {outcome: ok, description: go}
+        revise: {outcome: revise, description: again}
+  user-gate:
+    prompt: U
+    ask:
+      prompt: "code?"
+      otherwise: human
+      options:
+        approve-once: {outcome: ok, description: once}
+        reject: {outcome: rejected, description: no}
+  work: {prompt: W}
+body:
+  seq: [intake, accept, user-gate, work]
+"""
+
+
+def test_the_parent_accepts_the_plan_but_not_the_users_gate(tmp_path):
+    st = _start(tmp_path, parent="boss", src=TWO_GATES)
+    st = _do(st, tmp_path, "intake")
+    # (b) the parent's answer on the ask that names it is taken
+    st = runtime.approve("accept", decision="accept", caller=runtime.CALLER_PARENT,
+                         by="boss", **_kw(tmp_path))
+    assert [a["label"] for a in st["asks"]] == ["user-gate"]
+    # (a) the parent's answer on the user's gate is refused, nothing applied
+    with pytest.raises(runtime.FlowError, match="does not name the parent"):
+        runtime.approve("user-gate", decision="approve-once",
+                        caller=runtime.CALLER_PARENT, by="boss", **_kw(tmp_path))
+    st = runtime.status(**_kw(tmp_path), tick=False)
+    assert [a["label"] for a in st["asks"]] == ["user-gate"]
+    # the person answers it
+    st = runtime.approve("user-gate", decision="approve-once", **_kw(tmp_path))
+    assert [t["label"] for t in st["tasks"]] == ["work"]
+
+
+def test_worker_coding_gates_do_not_name_the_parent():
+    """The two coding-approval gates carry no ``from``: the engine refuses the
+    parent there (``_parent_declared``), so the parent's accept never stands in
+    for the user's (decision d3)."""
+    text = _worker_chart()
+    for name, end in (("  coding-approval:\n", "  coding-approval-routing:\n"),
+                      ("  coding-approval-routing:\n", "  merge-approval:\n")):
+        block = text[text.index(name):text.index(end)]
+        assert "otherwise: human" in block, name
+        assert "from:" not in block, name
