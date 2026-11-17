@@ -13,7 +13,12 @@
    4. a list that arrives after the kind's first answer still lets its
       request back (the order of the answers does not decide);
    5. a daemon whose sync answers without the list leaves the page as
-      claunch-0a5nk.1.1 had it: no card for what was there.
+      claunch-0a5nk.1.1 had it: no card for what was there;
+   6. boot() does not wait for the list: with the sync answer held, the
+      page finishes booting, and a sticky notice raised while it loaded
+      comes back once the list lands (one history row, not two);
+   7. the list is the union of every device, so at most
+      NOTICE_STANDING_RESTORE_MAX cards come back -- the newest ones.
 
    The fixture holds /api/daemon, which is the answer boot() waits on: while
    it is held the page is in its loading window. */
@@ -179,6 +184,36 @@ const ask = (id) => ({
     await release();
     assert.equal(await known("ask-late"), true, "the late list lets its request back");
     assert.equal(await known("ask-other"), false, "and only that one");
+
+    // 6. boot() does not wait for a held list; a held-back notice comes back late.
+    standing = ["key:qa-late"];
+    syncHeld = true;
+    await load();
+    await page.evaluate(() => {
+      notify("qa late", "raised while loading", { source: "qa", key: "qa-late", sticky: true });
+    });
+    await release();
+    assert.equal(await page.evaluate(() => noticeStanding.loaded), false, "the list is still out");
+    assert.equal(await noticeUp("qa late"), false, "no card before the list");
+    releaseSync();
+    await listLoaded();
+    await settle();
+    assert.equal(await noticeUp("qa late"), true, "the late list puts the notice back");
+    assert.equal(await page.evaluate(() => noticeHistory.filter(e => e.title === "qa late").length), 1,
+      "and it wrote one history row");
+
+    // 7. the cap: twelve standing, the newest ten come back.
+    const many = Array.from({ length: 12 }, (_, i) => `ask-m${String(i).padStart(2, "0")}`);
+    standing = many.map(id => `gate:ask:${id}`);   // oldest first, as the daemon answers
+    await load();
+    await listLoaded();
+    await firstAnswer(many.map(ask));
+    await release();
+    const max = await page.evaluate(() => NOTICE_STANDING_RESTORE_MAX);
+    const back = [];
+    for (const id of many) if (await known(id)) back.push(id);
+    assert.equal(back.length, max, `at most ${max} come back (${JSON.stringify(back)})`);
+    assert.deepEqual(back, many.slice(-max), "the newest ones");
 
     // 5. a daemon without the list: nothing comes back.
     standing = null;

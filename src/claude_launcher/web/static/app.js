@@ -70151,7 +70151,9 @@ function notify(title, sub, opts) {
   // `source` is the kind in NOTICE_SOURCES (claunch-efpoi.1): the settings
   // overlay hides by it. A call that names none is this page's own result.
   const source = NOTICE_SOURCE.has(o.source) ? o.source : "page";
-  const rec = noticeRecord(Object.assign(
+  // `standRec`: a card put back late (noticeStandingLate) already has the
+  // row it wrote while the page was loading; it is not written twice.
+  const rec = o.standRec || noticeRecord(Object.assign(
     { title, sub: sub || "", kind: o.kind || "", source },
     o.session ? { session: o.session } : {},
     o.session && o.target ? { target: o.target } : {},
@@ -70170,6 +70172,14 @@ function notify(title, sub, opts) {
     ? noticeStandingRefOf(key, o, source) : "";
   const restoring = !!standRef && typeof noticeStandingTake === "function"
     && noticeStandingTake(standRef);
+  // Held back below before the list has arrived: kept, so the list can put
+  // it back when it lands (noticeStandingLate). boot() does not wait for it.
+  const holding = o.historyOnly
+    || (typeof noticeCardsHeld !== "undefined" && noticeCardsHeld);
+  if (standRef && !restoring && holding && typeof noticeStanding !== "undefined"
+      && !noticeStanding.loaded) {
+    noticeStanding.missed.set(standRef, { title, sub, o: Object.assign({}, o, { key, standRec: rec }) });
+  }
   // A notice the page found already standing when it opened: the row above
   // is the record, and no card goes up (claunch-0a5nk.1.1.1). This is what
   // the loading window below does for a notice raised while the page was
@@ -71902,11 +71912,15 @@ async function noticeSyncTick() {
    Delete, Remind, mute and the kinds hidden in settings apply as always.
    The list itself expires on the daemon (24 hours). */
 const NOTICE_STANDING_SOURCES = new Set(["qa", "thread", "vm", "wrapup", "fault"]);
-const NOTICE_STANDING_WAIT_MS = 2500;   // the longest boot() waits for the list
+// At most this many cards come back. The list is the union of every device
+// the reader used, so it can name more cards than any one page had up; the
+// newest ones come back and the rest stay in the bell and the history.
+const NOTICE_STANDING_RESTORE_MAX = 10;
 const noticeStanding = {
   out: new Map(),       // ref -> up, not yet sent
   prev: null,           // Set of refs to put back on this page's first answers
   loaded: false,
+  missed: new Map(),    // ref -> notify() call held back before the list came
 };
 
 /* The ref of a notify() card, "" for one that is not kept. */
@@ -71942,8 +71956,11 @@ function noticeStandingSend(ref, up) {
 function noticeStandingLoaded(rows) {
   if (noticeStanding.loaded) return;
   noticeStanding.loaded = true;
-  noticeStanding.prev = new Set(rows.map((r) => r && r.ref).filter((r) => typeof r === "string"));
+  // The daemon answers oldest first; the newest NOTICE_STANDING_RESTORE_MAX.
+  const refs = rows.map((r) => r && r.ref).filter((r) => typeof r === "string");
+  noticeStanding.prev = new Set(refs.slice(-NOTICE_STANDING_RESTORE_MAX));
   noticeStandingLate();
+  noticeStanding.missed.clear();
 }
 
 /* True once for a ref on the list: its card is put back. */
@@ -71961,6 +71978,15 @@ function noticeStandingTake(ref) {
 function noticeStandingLate() {
   const prev = noticeStanding.prev;
   if (!prev || !prev.size) return;
+  // A notice held back while the list was out comes back the same way: its
+  // call is made again with the row it already wrote.
+  for (const [ref, call] of noticeStanding.missed) {
+    if (!prev.has(ref)) continue;
+    const up = notices.get(call.o.key);
+    if (up && up.node) { prev.delete(ref); continue; }
+    try { notify(call.title, call.sub, Object.assign({}, call.o, { historyOnly: false })); }
+    catch { /* the row stays; no card */ }
+  }
   const kinds = new Set();
   for (const ref of [...prev]) {
     const m = /^gate:([^:]+):(.+)$/.exec(ref);
@@ -71979,18 +72005,14 @@ function noticeStandingLate() {
   }
 }
 
-/* boot()'s first pass waits for the list (bounded), so the first answers
-   it reads already know what to put back. A daemon without the list, or
-   one that does not answer in time, leaves the page as it was. */
-async function noticeStandingReady() {
-  const until = Date.now() + NOTICE_STANDING_WAIT_MS;
-  while (!noticeStanding.loaded && !noticeSync.off && Date.now() < until) {
-    if (!noticeSync.busy) await noticeSyncTick();
-    else await new Promise((r) => setTimeout(r, 50));
-    if (noticeStanding.loaded || noticeSync.off) break;
-    // A failed request leaves `loaded` false: wait a little before trying again.
-    await new Promise((r) => setTimeout(r, 100));
-  }
+/* boot() asks for the list at once and does not wait for it: the rail's
+   first reads go out beside it. Whatever answers first, the list puts back
+   what it names when it lands (noticeStandingLate) -- gate cards through
+   their kind's redraw, notices through the call they were held back from.
+   A daemon without the list, or one that fails, leaves the page as it was. */
+function noticeStandingStart() {
+  if (noticeStanding.loaded || noticeSync.off || noticeSync.busy) return;
+  noticeSyncTick().catch(() => { /* the poll tries again */ });
 }
 
 /* ------------------------------------------------------------------ */
@@ -76359,8 +76381,9 @@ async function boot() {
   if (!booted && !routedWhileBooting && typeof bootEarlyRoute === "function"
       && bootEarlyRoute(location.hash)) route();
   // The cards standing when the reader left come back (claunch-q9hod): the
-  // list is read before the first answers, which put back what it names.
-  if (!booted && typeof noticeStandingReady === "function") await noticeStandingReady();
+  // list is asked for now, beside the rail's reads, and puts back what it
+  // names whenever it lands. Nothing below waits for it.
+  if (!booted && typeof noticeStandingStart === "function") noticeStandingStart();
   // The rail's reads first, ahead of the rest of the dashboard's.
   // `refreshSessions` builds every row itself, so the reader's content is on
   // the page the moment its answer lands -- and that answer used to wait for
