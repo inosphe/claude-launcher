@@ -2916,11 +2916,15 @@ async def h_window_release(request: web.Request) -> web.Response:
     if grant_id:
         if body.get("result") is not None:
             window.report_result(str(grant_id), body.get("result"))
-        ok = window.release(str(grant_id))
+        try:
+            owner_pid = int(body.get("owner_pid") or 0)
+        except (TypeError, ValueError):
+            return json_response({"error": "invalid owner_pid"}, status=400)
+        ok = window.release(str(grant_id), owner_pid=owner_pid, protect_live=True)
         return json_response({"released": 1 if ok else 0})
     session = body.get("session")
     if session:
-        return json_response({"released": window.release_session(str(session))})
+        return json_response({"released": window.release_session(str(session), protect_live=True)})
     return json_response(
         {"released": 0, "error": "release wants a grant_id or a session"},
         status=400,

@@ -153,6 +153,7 @@ import logging
 import os
 import secrets
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -615,6 +616,7 @@ class WindowManager:
         self._owns_limits = bool(owns_limits)
         self._lock_handle = None
         self._lock_depth = 0
+        self._thread_lock = threading.RLock()
         # Decisions taken while the lock was not had: kept here instead of
         # written over a file a peer may be rewriting, and laid over the file
         # at the next locked operation (claunch-f1lk4).
@@ -635,6 +637,12 @@ class WindowManager:
 
     @contextlib.contextmanager
     def _locked(self):
+        with self._thread_lock:
+            with self._locked_state():
+                yield
+
+    @contextlib.contextmanager
+    def _locked_state(self):
         """Hold the state lock and work on the file's current state.
 
         Re-entrant: the public methods nest (``release_session`` releases),
@@ -1230,6 +1238,8 @@ class WindowManager:
         if entry.get("bound") and (entry.get("pid") or 0) > 0:
             if not pid_alive(int(entry["pid"])):
                 return True
+            if not waiting:
+                return False
         if not self._mine(entry):
             # Another daemon instance's entry (claunch-afmzw): its sessions
             # are not in this manager, so their liveness is not ours to
@@ -1658,10 +1668,13 @@ class WindowManager:
         return True
 
     @_shared
-    def release(self, grant_id: str) -> bool:
+    def release(self, grant_id: str, *, owner_pid: int = 0, protect_live: bool = False) -> bool:
         """Hand the window back. False = no such grant (already reaped?)."""
         holder = next((h for h in self._holders if h["grant_id"] == grant_id), None)
         if holder is None:
+            return False
+        pid = int(holder.get("pid") or 0)
+        if protect_live and holder.get("bound") and pid > 0 and pid_alive(pid) and owner_pid != pid:
             return False
         self._holders.remove(holder)
         self._record(holder, "released")
@@ -1670,10 +1683,10 @@ class WindowManager:
         return True
 
     @_shared
-    def release_session(self, session: str) -> int:
+    def release_session(self, session: str, *, protect_live: bool = False) -> int:
         """Everything this session holds, back. Returns how many."""
         ids = [h["grant_id"] for h in self._holders if self._same_session(h, session)]
-        return sum(1 for gid in ids if self.release(gid))
+        return sum(1 for gid in ids if self.release(gid, protect_live=protect_live))
 
     @_shared
     def cancel(self, grant_id: str) -> bool:
@@ -2225,21 +2238,19 @@ class WindowManager:
     def session_exited(self, session) -> None:
         """The manager's exit funnel: a session that ends gives the window back.
 
-        Same funnel, same contract as ``daemon/beads.py``'s hook: called
-        synchronously in the loop, never awaited. A session whose pytest is
-        mid-run when its terminal dies is exactly the stale-holder case this
-        hook exists for -- the child pytest dying with its session is what
-        makes releasing right, and if it somehow outlives the session the pid
-        reaper at the next acquire finishes the job.
+        Called synchronously in the loop. A bound process may outlive its
+        session, so its grant stays until that process exits or releases it.
         """
         name = session.sdef.name
-        held = [h for h in self._holders if self._same_session(h, name)]
+        held = [h for h in self._holders if self._same_session(h, name)
+                and not (h.get("bound") and int(h.get("pid") or 0) > 0
+                         and pid_alive(int(h["pid"])))]
         queued = [q for q in self._queue if self._same_session(q, name)]
         if not held and not queued:
             return
         for entry in held + queued:
             self._record(entry, "session_exited")
-        self._holders = [h for h in self._holders if not self._same_session(h, name)]
+        self._holders = [h for h in self._holders if h not in held]
         self._queue = [q for q in self._queue if not self._same_session(q, name)]
         self._process_queue()
         self._save()
@@ -2251,6 +2262,15 @@ def reminder_block(holder: dict) -> str:
     cls = holder.get("cls") or "unknown"
     label = holder.get("label") or "no label"
     acquired = holder.get("acquired_at") or "unknown time"
+    pid = int(holder.get("pid") or 0)
+    process = (f"pid: {pid} ({'alive' if pid_alive(pid) else 'not alive'})"
+               if holder.get("bound") and pid > 0 else "pid: not bound")
+    guidance = ("This grant is bound to the process. Keep it while the process "
+                "is alive; it releases the grant when it finishes."
+                if holder.get("bound") and pid > 0 else
+                "If the test completed or failed, release it now with "
+                f"`claunch window release --grant-id {grant_id}`. "
+                "If it is still running, keep the grant and continue with its result.")
     return "\n".join(
         [
             "---",
@@ -2259,10 +2279,8 @@ def reminder_block(holder: dict) -> str:
             f"grant: {grant_id} ({cls})",
             f"held since: {acquired}",
             f"label: {label}",
-            "protocol: this test window is still held. If the test completed or "
-            "failed, release it now with `claunch window release --grant-id "
-            f"{grant_id}`. If it is still running, keep the grant and continue "
-            "with its result.",
+            process,
+            f"protocol: {guidance}",
             "---",
         ]
     )

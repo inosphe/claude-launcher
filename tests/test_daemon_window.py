@@ -719,6 +719,23 @@ def test_window_api_status_acquire_release_and_cancel(home, tmp_path):
             ).json()
             assert released == {"released": 1}
 
+            bound = await (await client.post(
+                "/api/window/acquire",
+                json={"class": "targeted", "pid": os.getpid(), "bound": True},
+                headers=headers,
+            )).json()
+            denied = await (await client.post(
+                "/api/window/release", json={"grant_id": bound["grant_id"]},
+                headers=headers,
+            )).json()
+            assert denied == {"released": 0}
+            released = await (await client.post(
+                "/api/window/release",
+                json={"grant_id": bound["grant_id"], "owner_pid": os.getpid()},
+                headers=headers,
+            )).json()
+            assert released == {"released": 1}
+
             held = await app["window"].acquire("sweep", session="holder", pid=os.getpid())
             waiting = asyncio.create_task(
                 app["window"].acquire("sweep", session="waiter", pid=os.getpid(), wait=5)
