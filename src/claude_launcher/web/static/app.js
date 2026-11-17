@@ -18072,6 +18072,7 @@ function syncForkAvailability() {
   // After the borrow row has settled: the model row's labels read whether a
   // borrow is in play, and that is a fact about the row above this line.
   syncNewModelOptions(f, harnessName, capabilities, parent);
+  syncCflowForkInputs();
   if (!claude) {
     f.resume.value = "";
     f.null_token.checked = false;
@@ -20108,6 +20109,7 @@ function syncSpawnMode() {
     : "the parent has no Claude or Codex conversation to copy";
   // The Project row may have just gained or lost the inherit entry.
   if (typeof syncProjectDefaultsButton === "function") syncProjectDefaultsButton();
+  syncCflowForkInputs();
 }
 
 /* The profile row means different things in the two modes: a session of its
@@ -33800,7 +33802,7 @@ function syncCflowInputs() {
   const entry = f.workflow.value ? cflowPickEntry(f.workflow.value, workflowsCache) : null;
   const fields = (entry && Number(entry.version) === 2 && entry.inputs) || [];
   const key = fields.length ? `${entry.name}|${JSON.stringify(fields)}` : "";
-  if (key === newInputsFor) return;
+  if (key === newInputsFor) { syncCflowForkInputs(); return; }
   newInputsFor = key;
   box.innerHTML = "";
   box.classList.toggle("hidden", !fields.length);
@@ -33808,7 +33810,9 @@ function syncCflowInputs() {
     const seeded = pendingSeedInputs;
     if (seeded) pendingSeedInputs = null;
     cflowInputsForm(box, fields, entry.input_constraints || [], seeded);
-    cflowInputsLive(box, f.workflow.value, newSessionCwd, f.profile);
+    syncCflowForkInputs();
+    cflowInputsLive(box, f.workflow.value, newSessionCwd, f.profile, undefined,
+      () => newProfileHarnessName(f) || "claude");
     // TEMPORARY (claunch-z7b0n, v1 -> v2 migration): the daemon writes the
     // issue the Board answer settles into the run's `issue` input. The field
     // stays; it says so. Remove with api.py's overwrite once no v2 workflow
@@ -33821,6 +33825,36 @@ function syncCflowInputs() {
         "instead of a new issue being written; with any other Board answer " +
         "it has to agree, or the create is refused."));
     }
+  }
+}
+
+/* A new session does not yet have a transcript. This checks the selected
+   harness's conversation-copy transport, not a parent's transcript state. */
+function syncCflowForkInputs() {
+  const f = $("new-session"), box = $("new-inputs");
+  if (!f || !box) return;
+  const harness = newProfileHarnessName(f) || "claude";
+  const detail = harnessDetails[harness] || {};
+  cflowForkInputs(box, !!detail.conversation_fork, harness);
+}
+
+function cflowForkInputs(box, supported, harness) {
+  for (const row of box.querySelectorAll('.cf2-input[data-precheck="fork"]')) {
+    const control = row.querySelector(".cf2-input-value");
+    if (!control) continue;
+    let note = row.querySelector(".cf2-fork-note");
+    if (!note) {
+      note = el("p", "wf-note cf2-fork-note");
+      row.appendChild(note);
+    }
+    const reset = !supported && control.checked;
+    if (!supported) control.checked = false;
+    control.disabled = !supported || row.classList.contains("cf2-input-locked");
+    note.textContent = supported
+      ? `${harness}: fork available; off uses inline mode`
+      : `${harness}: conversation fork unavailable; inline mode (false)`;
+    control.title = supported ? "" : note.textContent;
+    if (reset) control.dispatchEvent(new Event("change", { bubbles: true }));
   }
 }
 
@@ -33839,7 +33873,7 @@ let cflowInputsRecheck = null;
    form's (workflowsCache, the default), or the run page's start panel and
    the quick-fork dialog, which fetch their own. The sequence is kept per box
    so a check answered for one box never drops another box's answer. */
-function cflowInputsLive(box, picked, cwdOf, profileEl, list) {
+function cflowInputsLive(box, picked, cwdOf, profileEl, list, harnessOf) {
   let timer = null;
   const run = async () => {
     const seq = ++cflowInputsCheckSeq;
@@ -33847,6 +33881,7 @@ function cflowInputsLive(box, picked, cwdOf, profileEl, list) {
     const body = Object.assign(cflowPickBody(picked, list || workflowsCache), {
       cwd: cwdOf() || undefined, cflow_inputs: cflowInputsValues(box),
       profile: (profileEl && profileEl.value) || undefined,
+      harness: harnessOf ? harnessOf() : undefined,
     });
     try {
       const resp = await api("/api/cflow2/inputs/check", {

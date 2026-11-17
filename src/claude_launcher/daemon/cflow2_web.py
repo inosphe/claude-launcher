@@ -430,12 +430,14 @@ def input_catalog(profile: Optional[str]) -> Any:
     return input_options.Catalog(session_profile=profile or None)
 
 
-def check_inputs(chart: ir.Chart, raw: Any, profile: Optional[str] = None) -> Optional[dict]:
+def check_inputs(chart: ir.Chart, raw: Any, profile: Optional[str] = None,
+                 harness: Optional[str] = None) -> Optional[dict]:
     """The start inputs a request carries (``cflow_inputs``), normalised
     against the chart's ``inputs`` schema (``cflow2/inputs.py``); ``None``
     when the chart declares none and the request sent none. Raises
     :class:`InputsInvalid` with per-field errors. ``profile`` is the run's
-    session's (:func:`input_catalog`)."""
+    session's (:func:`input_catalog`). ``harness`` is the resolved target
+    harness on session creation, for transport-dependent inputs."""
     from ..cflow2 import inputs as inputs_mod
 
     schema = (chart.meta or {}).get("inputs") or {}
@@ -447,6 +449,14 @@ def check_inputs(chart: ir.Chart, raw: Any, profile: Optional[str] = None) -> Op
     values, errors = inputs_mod.normalize(schema, raw or {},
                                           (chart.meta or {}).get("input_constraints"),
                                           input_catalog(profile))
+    if harness is not None:
+        from ..harnesses import supports_conversation_fork
+
+        for name, decl in schema.items():
+            if (decl.get("precheck") == "fork" and values.get(name) is True
+                    and not supports_conversation_fork(harness)):
+                errors[name] = (f"{harness or 'unknown harness'} does not support "
+                                "conversation fork; use false (inline)")
     if errors:
         raise InputsInvalid(
             f"{chart.name}: invalid inputs: " + "; ".join(f"{k}: {v}" for k, v in errors.items()),
@@ -1944,7 +1954,8 @@ def _constraints_view(chart: ir.Chart) -> List[dict]:
     return _copy.deepcopy((chart.meta or {}).get("input_constraints") or [])
 
 
-def inputs_check(chart: ir.Chart, raw: Any, profile: Optional[str] = None) -> dict:
+def inputs_check(chart: ir.Chart, raw: Any, profile: Optional[str] = None,
+                  harness: Optional[str] = None) -> dict:
     """What the start form asks while the user types: ``{ok, values,
     errors, options}`` -- the same :func:`check_inputs` a start runs,
     answered instead of raised. ``options`` is what the form's comboboxes
@@ -1956,7 +1967,7 @@ def inputs_check(chart: ir.Chart, raw: Any, profile: Optional[str] = None) -> di
     typed = dict(raw) if isinstance(raw, dict) else {}
     options = inputs_mod.option_lists(schema, typed, catalog)
     try:
-        values = check_inputs(chart, raw, profile)
+        values = check_inputs(chart, raw, profile, harness)
     except InputsInvalid as exc:
         return {"ok": False, "values": None, "errors": exc.errors, "options": options}
     return {"ok": True, "values": values, "errors": {}, "options": options}

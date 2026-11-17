@@ -8255,7 +8255,9 @@ async def h_cflow2_inputs_check(request: web.Request) -> web.Response:
         if chosen is None:
             return None
         return cflow2_web.inputs_check(chosen[1], body.get("cflow_inputs"),
-                                       str(body.get("profile") or "") or None)
+                                       str(body.get("profile") or "") or None,
+                                       harness=str(body.get("harness") or "")
+                                       if "harness" in body else None)
 
     try:
         out = await asyncio.to_thread(run)

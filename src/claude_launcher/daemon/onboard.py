@@ -784,7 +784,7 @@ def preflight(
                 )
                 cflow2_web.check_params(chart, workflow_params)
                 cflow_inputs = cflow2_web.check_inputs(chart, body.get("cflow_inputs"),
-                                                       profile or None)
+                                                       profile or None, harness=harness)
                 workflow_version = 2
                 passive = chart_is_passive(chart)
         except cflow2_web.InputsInvalid as exc:

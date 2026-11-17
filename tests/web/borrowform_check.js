@@ -43,6 +43,7 @@ new Function(
 function spawnParent() { return null; }
 function renderRoleStance() {}
 function syncSpawnMode() {}
+function syncCflowForkInputs() {}
 function renderNewClaudeRuntime() {}
 function renderNewCodexRuntime() {}
 function renderNewPiRuntime() {}

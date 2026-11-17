@@ -715,6 +715,27 @@ def test_inputs_check_answers_constraints_without_starting(proj):
     assert s4 == 400 and set(start["errors"]) == {"a", "b"}
 
 
+def test_inputs_check_uses_the_create_forms_harness(proj):
+    (proj / ".claunch/workflows/v2/fork-input.yaml").write_text(
+        "cflow: 2\nname: fork-input\n"
+        "inputs: {bookkeeping_fork: {type: bool, default: false, precheck: fork}}\n"
+        "nodes: {w: {prompt: w}}\nbody: w\n", encoding="utf-8")
+
+    async def go(client, bearer):
+        results = []
+        for harness in ("claude", "codex", "pi", "unknown"):
+            r = await client.post("/api/cflow2/inputs/check", headers=bearer, json={
+                "cwd": str(proj), "workflow": "fork-input", "workflow_version": 2,
+                "harness": harness, "cflow_inputs": {"bookkeeping_fork": True}})
+            assert r.status == 200
+            results.append(await r.json())
+        return results
+
+    claude, codex, pi, unknown = _http(go)
+    assert claude["ok"] and codex["ok"]
+    assert set(pi["errors"]) == set(unknown["errors"]) == {"bookkeeping_fork"}
+
+
 @pytest.mark.parametrize("name", ["../../etc/passwd", "/etc/passwd", "pick.yaml", "a/b"])
 def test_the_definition_endpoint_takes_a_name_only(proj, name):
     from urllib.parse import quote

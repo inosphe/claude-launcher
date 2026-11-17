@@ -206,6 +206,7 @@ check("...a run with no inputs seeds none",
     newSessionCwd: () => "C:/repo",
     cflowPickEntry: (v, cache) => cache.find((e) => e.name === v) || null,
     cflowInputsLive() {},
+    syncCflowForkInputs() {},
     el: (tag, cls, text) => ({ tag, className: cls || "", textContent: text,
                                children: [], appendChild() {} }),
   };

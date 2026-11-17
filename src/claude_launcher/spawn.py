@@ -812,7 +812,7 @@ def can_fork(parent: Optional[dict]) -> bool:
     if not parent:
         return False
     return (
-        parent.get("harness") in ("claude", "codex")
+        harnesses.supports_conversation_fork(parent.get("harness"))
         and bool(parent.get("conversation_id"))
         and _on_disk(parent)
     )

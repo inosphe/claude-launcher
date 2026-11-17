@@ -162,6 +162,9 @@ def test_bundled_definitions_declare_inputs():
     assert {"goal", "issue", "scope", "invariants", "acceptance", "max_rounds"} <= set(worker)
     assert worker["invariants"]["type"] == "invariants"
     assert worker["acceptance"]["type"] == "acceptance"
+    fork = worker["bookkeeping_fork"]
+    assert fork["type"] == "bool" and fork["default"] is False
+    assert fork["precheck"] == "fork" and fork["set_by"] == ["user"]
     assert layers.load("sample-v2").meta["inputs"]
 
 
