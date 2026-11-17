@@ -420,6 +420,30 @@ async function main() {
     guestPayload("spawn", {on_created: {thread_guest: "th-review"}}),
     {on_created: {thread_guest: "th-review"}});
 
+  // The thread pane's kin buttons read app.js's sessions list through this
+  // hook (claunch-y8fxa): a live parent and live children only.
+  const kinOf = (cache) => new Function("sessionsCache",
+    `${slice("threadGuestKin")}; return threadGuestKin;`)(cache);
+  const kin = kinOf([
+    {name: "p0", status: "running"},
+    {name: "me", parent: "p0", status: "running"},
+    {name: "c1", parent: "me", status: "running"},
+    {name: "c2", parent: "me", status: "exited"},
+    {name: "c3", parent: "me", status: "running", archived_at: "2026-11-17T00:00:00Z"},
+    {name: "c4", parent: "me", status: "idle"},
+    {name: "x9", parent: "p0", status: "running"},
+  ]);
+  check("thread kin: live parent and live children only", kin("me"),
+        {parent: "p0", children: ["c1", "c4"]});
+  check("thread kin: an unknown owner has none", kin("nobody"),
+        {parent: null, children: []});
+  check("thread kin: an exited parent is left out",
+        kinOf([{name: "p0", status: "exited"}, {name: "me", parent: "p0"}])("me"),
+        {parent: null, children: []});
+  check("thread kin: an archived parent is left out",
+        kinOf([{name: "p0", archived_at: "x"}, {name: "me", parent: "p0"}])("me"),
+        {parent: null, children: []});
+
   await ctx.page();
   check("New session remains on the page without a modal",
         [ctx.modal(), ids["modal-overlay"].classes.has("hidden"),
