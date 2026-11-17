@@ -4527,12 +4527,13 @@ PR은 닫고 브랜치는 지웠다.
 | 값 | 대기 | 만료·판정 불가 |
 |---|---|---|
 | true | `closure-wait`, `seconds` 없음 | 판정 불가 세 번이면 `plan-wait-unclear`(사람이 계속 기다림·진행을 고른다) |
-| false | `closure-race`(`par`, `settle: race`): `closure-wait-timed`(`seconds: 300`)와 pause/skip/reject 질문 `closure-choice`가 같은 300초 창(`closure-choice-deadline`) 안에서 함께 선다 | 미결이 없거나 해소되면 probe 갈래가 먼저 끝나 질문을 닫고 정산으로 진행한다. 300초 동안 답도 해소도 없으면 skip과 같이 정산으로 진행한다. 판정 불가 세 번이면 probe 갈래는 `closure-probe-unclear`로 창이 닫힐 때까지 서 있고 질문은 열린 채 남는다 |
+| false | `closure-race`(`par`, `settle: race`): `closure-wait-timed`(`seconds` 없음)와 pause/skip/reject 질문 `closure-choice`가 같은 300초 창(`closure-choice-deadline`) 안에서 함께 선다 | 미결이 없거나 해소되면 probe 갈래가 먼저 끝나 질문을 닫고 정산으로 진행한다. 300초 동안 답도 해소도 없으면 skip과 같이 정산으로 진행한다. 판정 불가 세 번이면 probe 갈래는 `closure-probe-unclear`로 창이 닫힐 때까지 서 있고 질문은 열린 채 남는다 |
 
 false 갈래는 60초 대기 뒤 300초 질문으로 이어지는 두 단계였다(claunch-umf88.1). 사용자 지시
-(2026-11-16, claunch-kjh99.2)로 300초 창 하나로 합쳤다. 기한은 두 곳에 같은 값으로 적는다:
-바깥 `timeout`의 300초는 질문 카드의 마감(`enclosing_deadline`)이고, `wait`의 300초는 plan 대기
-카드의 gate timer가 읽는 마감이다(claunch-kjh99.1). 질문의 답 가운데 pause와 reject는 `raise`로
+(2026-11-16, claunch-kjh99.2)로 300초 창 하나로 합쳤다. 기한은 바깥 `timeout`의 300초 하나다. 질문 카드의 마감(`enclosing_deadline`)이 이것이고, `wait`에는
+`seconds`를 두지 않는다 — plan 대기 카드의 gate timer(claunch-kjh99.1)와 TIMERS 줄
+(`run_timers`)은 `seconds`가 있는 wait에 마감을 싣기 때문에 두면 실제 마감과 다른 타이머가 선다. `closure-probe-unclear`는 늘 거짓인
+`until`로 경주가 취소될 때까지 선다(claunch-kjh99.4). 질문의 답 가운데 pause와 reject는 `raise`로
 창 밖의 `catch`에 가므로 pause의 기한 없는 대기는 창이 닫혀도 끊기지 않는다.
 
 ## 10f. 라우팅 slot (claunch-cvife.1)
