@@ -75,14 +75,15 @@ def pack_entries(sdef) -> List[dict]:
         text = (rec.get("text") or "").strip()
         if not rec.get("id") or not text:
             continue
-        out.append(
-            {
-                "id": str(rec["id"]),
-                "digest": prompt_packs.text_id(text),
-                "source": rec.get("source") or prompt_packs.WORKSPACE,
-                "required_by": list(rec.get("required_by") or ()),
-            }
-        )
+        entry = {
+            "id": str(rec["id"]),
+            "digest": prompt_packs.text_id(text),
+            "source": rec.get("source") or prompt_packs.WORKSPACE,
+            "required_by": list(rec.get("required_by") or ()),
+        }
+        if rec.get("detected"):
+            entry["detected"] = str(rec["detected"])
+        out.append(entry)
     name = getattr(sdef, "name", "")
     if name:
         try:
@@ -239,6 +240,8 @@ def pack_section(entries: List[dict], notices: List[dict]) -> List[str]:
         why = ""
         if entry.get("required_by"):
             why = f", required by role {', '.join(entry['required_by'])}"
+        elif entry.get("detected"):
+            why = f", {entry['detected']}"
         lines.append(
             f"prompt pack {entry['id']}: text id {entry['digest']} "
             f"({entry['source']}{why})"

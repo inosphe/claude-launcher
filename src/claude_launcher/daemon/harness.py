@@ -584,6 +584,8 @@ def _prompt_packs_field(raw) -> Tuple[dict, ...]:
                 rec["required_by"] = [str(r) for r in item["required_by"]]
             if item.get("ticked") is True:
                 rec["ticked"] = True
+            if isinstance(item.get("detected"), str) and item["detected"]:
+                rec["detected"] = item["detected"]
             # A workspace's own prompt (prompt_packs.ALWAYS).
             if item.get("always") is True:
                 rec["always"] = True
