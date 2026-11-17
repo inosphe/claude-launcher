@@ -55,35 +55,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture(autouse=True)
 def no_outer_test_window(monkeypatch):
-    """Each cmd_run case acquires the class it is testing -- from a stub.
-
-    The real acquire asks the daemon, and this suite's home has none: since
-    the daemon-absent fallback was removed (cf534c425), every cmd_run case
-    stopped at ``cannot sweep: daemon test window unavailable`` (exit 2,
-    claunch-pw0i4). The stub hands out the grant the fallback used to --
-    same id, so ``reportable`` stays false and nothing posts to a daemon,
-    and the same worker count -- without taking the machine's OS locks. A
-    case that tests the window itself patches ``acquire`` over this one.
-    """
+    """Each cmd_run case acquires the class it is testing."""
     for key in (
         sweep.test_window.WINDOW_GRANT_ENV,
         sweep.test_window.WINDOW_CLASS_ENV,
         sweep.test_window.WINDOW_WORKERS_ENV,
     ):
         monkeypatch.delenv(key, raising=False)
-
-    def acquire(cls, **kwargs):
-        return sweep.test_window.WindowGrant(
-            cls=cls,
-            grant_id=f"{cls}-fallback",
-            advisory_n=sweep.test_window.DEFAULT_SWEEP_WORKERS,
-            source="fallback",
-            wait_seconds=0.0,
-            session=None,
-            _owns=False,
-        )
-
-    monkeypatch.setattr(sweep.test_window, "acquire", acquire)
 
 
 @pytest.fixture(autouse=True)
@@ -635,9 +613,9 @@ def test_no_test_window_means_cannot_tell_and_no_receipt(
 ):
     """claunch-pw0i4: with no daemon window there is no fallback to run under.
 
-    The autouse stub hands every other case a grant; this one takes it away
-    so the refusal itself stays measured -- exit 2, the reason on stderr,
-    and no receipt for a run that never happened.
+    The autouse ``local_sweep_grant`` hands every other case a grant; this
+    one takes it away so the refusal itself stays measured -- exit 2, the
+    reason on stderr, and no receipt for a run that never happened.
     """
     def unavailable(cls, **kwargs):
         raise sweep.test_window.WindowUnavailable("daemon test window unavailable")
