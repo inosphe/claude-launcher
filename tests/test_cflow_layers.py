@@ -1114,7 +1114,10 @@ def test_the_worker_review_names_the_fallback_limit():
     targeted fallback used to run unguarded, and the text said so."""
     review = _bundled("improv-worker").steps["review"]
     assert "데몬 또는 창 API를 사용할 수 없으면" in review.instructions
-    assert "슬롯 잠금" in review.instructions
+    # the OS file-lock fallback was removed (cf534c425): an unavailable
+    # window API refuses to start the run instead of falling back to locks
+    assert "WindowUnavailable" in review.instructions
+    assert "슬롯 잠금" not in review.instructions
     assert "targeted는 용량 제한을 적용할 수 없다는" not in review.instructions
 
 

@@ -79,7 +79,12 @@ def test_the_consult_stage_stands_after_the_claim_and_before_the_branch():
     assert ids.index("pre-coding-consult") < ids.index("round-kind") < ids.index("work-setup")
     setup = steps[ids.index("work-setup")]["cond"][1]["else"]
     sids = [s.get("id") if isinstance(s, dict) else s for s in setup]
-    assert "workspace" in sids and "branch-setup" in sids
+    # the workspace call stands inside the retry loop ``workspace-attempts``
+    # (claunch-95a64 follow-up: 1d7cbc3a8), before the branch is set up
+    assert "workspace-attempts" in sids and "branch-setup" in sids
+    assert sids.index("workspace-attempts") < sids.index("branch-setup")
+    attempts = setup[sids.index("workspace-attempts")]["loop"]["do"]["try"]
+    assert {"call": "workspace"} in attempts
     # the batch (feasibility, items, land) is the work round's body
     assert body[1]["id"] == "round-body"
     [b] = [s for s in body[1]["cond"][-1]["else"] if s.get("id") == "batch"]

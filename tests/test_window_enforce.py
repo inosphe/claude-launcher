@@ -24,6 +24,10 @@ GRANT_VARS = ("CLAUNCH_WINDOW_GRANT_ID", "CLAUNCH_WINDOW_CLASS",
 def _child_env(tmp_path, *, session="enforce-probe", grant=None, **extra):
     env = {k: v for k, v in os.environ.items() if k not in GRANT_VARS}
     env.pop("CLAUNCH_SESSION", None)
+    # The guard stands aside inside an xdist worker; a sweep runs this module in
+    # one (gw*), and the copied variables would make the child look like one too.
+    for name in [k for k in env if k.startswith("PYTEST_XDIST_")]:
+        env.pop(name)
     for name in ("NODE_OPTIONS", "PYTEST_PLUGINS", "PYTHONPATH"):
         env.pop(name, None)
     if session:

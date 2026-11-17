@@ -55,7 +55,8 @@ const CARDS = [
   "keyHelpCard", "scoreGoalSettingsCard", "roleWorkflowsCard", "railStaleCard", "modelChoicesCard",
   "llmSettingsCard", "modelPricesCard", "simDefaultsCard", "qaNudgeCard", "megaThreadCard", "faqCard",
   "promptPresetCard", "prompterSettingsCard",
-  "statusCheckCard", "ragCard", "ghCard", "relaySettingsCard", "wslRegStubCard", "ptyHostSettingCard",
+  "statusCheckCard", "ragCard", "ghCard", "relaySettingsCard", "wslRegStubCard", "windowEnforcementCard",
+  "ptyHostSettingCard",
   "testOutputDirCard", "loopLagSettingCard",
   "loginLifetimeCard", "sweepBatchSettingCard",
   "keySwitchSettingCard",
@@ -166,7 +167,7 @@ const REFRESHERS = [
   "refreshVscode", "refreshWsGitSummary", "refreshWsUsage",
   "refreshRoleWorkflowSettings", "refreshWslRegStub", "refreshPtyHostSetting",
   "refreshTestOutputDir", "refreshLoopLagSetting",
-  "refreshLoginLifetime", "refreshSweepBatchSetting",
+  "refreshLoginLifetime", "refreshSweepBatchSetting", "refreshWindowEnforcement",
   "refreshWebdebugSetting",
   "refreshKeySwitchSetting",
   "refreshProviderAffinity", "refreshModelTiers", "refreshRoutingSlots",
@@ -223,6 +224,8 @@ assert.equal(called.includes("refreshLoginLifetime"), true,
              "General fetches the browser login lifetime card's value (claunch-vagw7)");
 assert.equal(called.includes("refreshTestOutputDir"), true,
              "General fetches the test output dir card's data (claunch-pyv3d.1)");
+assert.equal(called.includes("refreshWindowEnforcement"), true,
+             "General fetches the test window enforcement card's values");
 assert.equal(called.includes("refreshLoopLagSetting"), true,
              "General fetches the event loop stall log card's data (claunch-1o4bz.4)");
 assert.equal(called.includes("refreshKeySwitchSetting"), true,
