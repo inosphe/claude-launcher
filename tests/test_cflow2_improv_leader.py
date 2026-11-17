@@ -924,3 +924,23 @@ def test_integrate_gives_each_merge_subagent_call_one_candidate():
     assert "fetch→admit→merge→enqueue를 한 호출 안에서 끝내고" in prompt
     assert "한 호출에 여러 후보의 단계를 섞지 않는다" in prompt
     assert "배치 전체를 한 subagent에" not in prompt
+
+
+def test_mesh_landing_requests_check_the_queue_before_push():
+    # claunch-5z0nm: push replaces the row with the same key (issue) and resets
+    # its status, so a relayed request pushed over the worker's own row loses
+    # the worker's branch/tip. The leader looks the row up first.
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    for label in ("intake", "integrate-preflight", "integrate"):
+        prompt = _flat(by_label[label].get("prompt"))
+        for needle in ("(action list, collection landing)",
+                       "같은 issue의 행이 이미 있는지",
+                       "행이 없다: 위 필드로 push한다",
+                       "push하지 않는다. 할 일이 없다",
+                       "(action set, key <issue>, fields {...})"):
+            assert needle in prompt, (label, needle)
+    stack = {n.label: n for n in layers.load("stack-v2").nodes.values() if n.label}
+    land = _flat(stack["land"].get("prompt"))
+    for needle in ("같은 issue 행을 먼저 찾는다", "행이 있으면 push하지 않고",
+                   "set(key <issue>)", "행이 없을 때만 push한다"):
+        assert needle in land, needle
