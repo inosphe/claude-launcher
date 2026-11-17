@@ -3322,8 +3322,8 @@ nodes:
       · 아래 도구 설명은 claunch 저장소의 도구 기준이다. 다른 저장소의 같은
         이름 도구(`tools/changed_tests.py` 등)가 창을 획득한다고 가정하지
         않는다. 처음 실행하기 전에 도구 소스에 `claunch window`·`test_window`
-        호출이 있는지 확인하고, 없으면 `claunch window run --workers N --
-        <명령>`으로 감싼다(사용법은 프롬프트 팩 `non-pytest-project`).
+        호출이 있는지 확인하고, 없으면 프롬프트 팩 `non-pytest-project`의
+        절차대로 명령 전체를 창 안에서 실행한다.
         실측(2026-11-17): gds6의 `tools/changed_tests.py`는 창을 잡지 않고
         node·chromium 시험을 워크스페이스 5개에서 동시에 실행했다. 두 세션이
         이를 실행하자 node 프로세스 166개, chromium RSS 17.9GB, swap

@@ -1154,7 +1154,8 @@ def build_app(
     # by the clock __main__ starts, charged against the window's budget.
     from . import window_unwindowed
     if getattr(window, "unwindowed", None) is None:
-        window.unwindowed = window_unwindowed.UnwindowedClock(manager)
+        window.unwindowed = window_unwindowed.UnwindowedClock(
+            manager, covered=window.covered_pids)
     app["window_unwindowed"] = window.unwindowed
     manager.exit_hooks.append(window.session_exited)
     _install_window_borrow(app)
@@ -1288,6 +1289,8 @@ def build_app(
     r.add_delete("/api/prompt-presets/{preset_id}", h_prompt_presets_remove)
     r.add_get("/api/prompter", h_prompter_get)
     r.add_put("/api/prompter", h_prompter_set)
+    r.add_get("/api/window-enforcement", h_window_enforcement_get)
+    r.add_put("/api/window-enforcement", h_window_enforcement_set)
     r.add_get("/api/wsl-reg-stub", h_wsl_reg_stub_get)
     r.add_put("/api/wsl-reg-stub", h_wsl_reg_stub_set)
     r.add_get("/api/pty-host-setting", h_pty_host_setting_get)
@@ -5736,6 +5739,71 @@ def _wsl_reg_stub_state() -> dict:
         "enabled": wsl_reg_stub.enabled(store.daemon_config()),
         "wsl": wsl_reg_stub.is_wsl(),
     }
+
+
+#: The settings that keep test runs inside the machine test window
+#: (README "The machine test window"), as the Settings card edits them:
+#: key -> (type, low, high). Read where they act, so none needs a restart:
+#: the Bash hook and the scan read the config on each use, and
+#: ``window_enforce`` is read when a session is spawned.
+WINDOW_ENFORCEMENT_FIELDS = {
+    "window_guard": (bool, None, None),
+    "window_enforce": (bool, None, None),
+    "window_unwindowed_scan": (int, 0, 3600),
+    "window_charge_unwindowed": (bool, None, None),
+}
+
+
+def _window_enforcement_state() -> dict:
+    cfg = store.daemon_config()
+    out = {}
+    for key, (kind, _low, _high) in WINDOW_ENFORCEMENT_FIELDS.items():
+        value = cfg.get(key, store.DAEMON_DEFAULTS.get(key))
+        try:
+            out[key] = kind(value)
+        except (TypeError, ValueError):
+            out[key] = store.DAEMON_DEFAULTS.get(key)
+    return {"values": out,
+            "defaults": {k: store.DAEMON_DEFAULTS.get(k) for k in WINDOW_ENFORCEMENT_FIELDS}}
+
+
+async def h_window_enforcement_get(request: web.Request) -> web.Response:
+    """The window enforcement settings (hook, runner check, scan, charge)."""
+    try:
+        return json_response(_window_enforcement_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_window_enforcement_set(request: web.Request) -> web.Response:
+    """Change some of them: ``{"values": {key: value}}``; a key not listed in
+    :data:`WINDOW_ENFORCEMENT_FIELDS`, a wrong type or an out-of-range number
+    is refused whole (400) before anything is written."""
+    body = await _json_body(request)
+    values = body.get("values")
+    if not isinstance(values, dict) or not values:
+        return json_error(400, "'values' must be a non-empty object")
+    clean = {}
+    for key, value in values.items():
+        spec = WINDOW_ENFORCEMENT_FIELDS.get(key)
+        if spec is None:
+            return json_error(400, f"unknown setting {key!r}")
+        kind, low, high = spec
+        if kind is bool:
+            if not isinstance(value, bool):
+                return json_error(400, f"{key} must be true or false")
+        else:
+            if isinstance(value, bool) or not isinstance(value, int):
+                return json_error(400, f"{key} must be a whole number")
+            if not low <= value <= high:
+                return json_error(400, f"{key} must be between {low} and {high}")
+        clean[key] = value
+    try:
+        for key, value in clean.items():
+            store.set_daemon_field(key, value)
+        return json_response(_window_enforcement_state())
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
 
 
 async def h_wsl_reg_stub_get(request: web.Request) -> web.Response:

@@ -35921,6 +35921,7 @@ function openSettings(section) {
   refreshGhStatus();
   refreshRelaySettings();
   refreshWslRegStub();
+  refreshWindowEnforcement();
   refreshPtyHostSetting();
   refreshTestOutputDir();
   refreshLoopLagSetting();
@@ -43597,6 +43598,7 @@ function renderWorkspaces() {
   view.appendChild(ghCard());
   view.appendChild(relaySettingsCard());
   view.appendChild(wslRegStubCard());
+  view.appendChild(windowEnforcementCard());
   view.appendChild(ptyHostSettingCard());
   view.appendChild(testOutputDirCard());
   view.appendChild(loopLagSettingCard());
@@ -46087,6 +46089,125 @@ function prompterSettingsCard() {
   } else if (st) {
     card.appendChild(el("p", "error", `Not connected: ${st.error || "no answer"}`));
   }
+  return card;
+}
+
+/* Test window enforcement (General) — daemon.window_guard, window_enforce,
+   window_unwindowed_scan and window_charge_unwindowed, read and written with
+   GET/PUT /api/window-enforcement. The four checks that keep test runs inside
+   the machine test window (README "The machine test window"). */
+let windowEnforcement = { values: {}, defaults: {}, loaded: false, error: "", busy: false, notice: "" };
+
+const WINDOW_ENFORCEMENT_ROWS = [
+  ["window_enforce", "bool", "Runner start check",
+   "A managed session's node --test (also through tsx), playwright test, vitest, jest, mocha " +
+   "and a pytest without claunch's plugin end at start (exit 4) when no window grant is set. " +
+   "Applies to sessions started from now on."],
+  ["window_guard", "bool", "Bash hook",
+   "A managed session's Bash call that starts a test runner outside claunch window run is " +
+   "refused with the wrapped form. Applies on the next call; sessions started before the hook " +
+   "existed do not have it."],
+  ["window_unwindowed_scan", "int", "Process scan interval (seconds, 0 = off)",
+   "How often the daemon looks for test processes that run without a grant. Found load is shown " +
+   "on the Window page and the session is told once. Applies from the next scan."],
+  ["window_charge_unwindowed", "bool", "Charge found load against the worker budget",
+   "New grants wait while such load runs, and a sweep waits until it is gone. Off: the load is " +
+   "only shown. Applies from the next scan."],
+];
+
+async function refreshWindowEnforcement() {
+  try {
+    const resp = await api("/api/window-enforcement");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    Object.assign(windowEnforcement, {
+      values: data.values || {}, defaults: data.defaults || {}, loaded: true, error: "",
+    });
+  } catch (err) {
+    windowEnforcement.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function saveWindowEnforcement(values) {
+  windowEnforcement.busy = true;
+  windowEnforcement.notice = "";
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/window-enforcement", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ values }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    Object.assign(windowEnforcement, { values: data.values || {}, defaults: data.defaults || {}, error: "" });
+    windowEnforcement.notice = "Saved.";
+  } catch (err) {
+    windowEnforcement.error = String(err);
+  }
+  windowEnforcement.busy = false;
+  renderWorkspaces();
+}
+
+function windowEnforcementCard() {
+  const card = el("section", "ws-add window-enforcement-settings");
+  card.appendChild(el("h3", null, "Test window enforcement"));
+  card.appendChild(el("p", "wf-note",
+    "Checks that keep test runs inside the machine test window (claunch window). " +
+    "2026-11-17: a repository tool ran node and Playwright suites in five workspaces " +
+    "at once outside the window; the machine went into swap and the daemon stopped answering."));
+  if (windowEnforcement.error) card.appendChild(el("p", "error", windowEnforcement.error));
+  if (!windowEnforcement.loaded) {
+    card.appendChild(el("p", "wf-note", "reading…"));
+    return card;
+  }
+  const values = windowEnforcement.values;
+  const defaults = windowEnforcement.defaults;
+  for (const [key, kind, label, note] of WINDOW_ENFORCEMENT_ROWS) {
+    const row = el("div", "window-enforcement-row");
+    const def = defaults[key];
+    const defText = def === undefined ? "" : ` (default ${kind === "bool" ? (def ? "on" : "off") : def})`;
+    if (kind === "bool") {
+      const toggle = el("label", "qa-nudge-toggle");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.dataset.setting = key;
+      box.checked = !!values[key];
+      box.disabled = windowEnforcement.busy;
+      box.addEventListener("change", () => saveWindowEnforcement({ [key]: box.checked }));
+      toggle.append(box, ` ${label}${defText}`);
+      row.appendChild(toggle);
+    } else {
+      const line = el("label", "window-enforcement-number");
+      line.appendChild(document.createTextNode(`${label}${defText} `));
+      const input = document.createElement("input");
+      input.type = "number";
+      input.min = "0";
+      input.max = "3600";
+      input.step = "1";
+      input.dataset.setting = key;
+      input.value = String(values[key] ?? "");
+      input.disabled = windowEnforcement.busy;
+      const save = el("button", "wf-btn", "Save");
+      save.type = "button";
+      save.disabled = windowEnforcement.busy;
+      save.addEventListener("click", () => {
+        const n = Number(input.value);
+        if (!Number.isInteger(n) || n < 0 || n > 3600) {
+          windowEnforcement.error = `${label}: a whole number from 0 to 3600`;
+          renderWorkspaces();
+          return;
+        }
+        saveWindowEnforcement({ [key]: n });
+      });
+      line.append(input, " ", save);
+      row.appendChild(line);
+    }
+    row.appendChild(el("p", "wf-note", note));
+    card.appendChild(row);
+  }
+  if (windowEnforcement.notice) card.appendChild(el("p", "wf-note", windowEnforcement.notice));
   return card;
 }
 
