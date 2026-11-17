@@ -627,6 +627,26 @@ async function main() {
         "the default", [parentRadioShown(), form.worktree_mode.value],
         [false, ""]);
 
+  // A spawn open: the list still describes F:/other while the parent's own
+  // directory is being read, and the spawn policy report lands first. The
+  // remembered "parent" must wait for the parent's list rather than be
+  // spent against the old one (claunch-r6m9v review, s7368-a).
+  form.cwd.value = "";                    // unanswered: the parent's directory
+  form.worktree_mode.value = "";
+  const inFlight = ctx.refresh();         // not awaited: the fetch is in flight
+  ctx.park("parent");
+  ctx.policy("lead", { may_choose: ["worktree"] });
+  ctx.sync();
+  check("a remembered parent's-checkout answer waits while the list " +
+        "describes another directory",
+        [ctx.parked(), form.worktree_mode.value], ["parent", ""]);
+  await inFlight;
+  check("...and is applied once the parent's list lands",
+        [form.worktree_mode.value, ctx.parked(), parentRadioShown()],
+        ["parent", "", true]);
+  form.worktree_mode.value = "";
+  ctx.sync();
+
   /* -- Branch from: a NEW checkout's start, never beside Rebase onto ----- */
   form.parent.value = "";
   ctx.policy("", null);

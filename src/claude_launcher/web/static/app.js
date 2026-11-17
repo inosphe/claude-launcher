@@ -16694,7 +16694,15 @@ function syncNewWorktree() {
       f.worktree_name.value = name;
     }
   }
-  if (pendingWorktreeMode && usable) {
+  // A remembered "parent" waits for the list of the directory the row now
+  // points at: until that fetch lands, newWorktreeGit still describes the
+  // previous directory, where the offer reads null, and spending the answer
+  // there drops it. The spawn policy report often lands before the list on
+  // a spawn open (claunch-r6m9v review).
+  const listCurrent =
+    worktreePathKey(newWorktreeGit.for) === worktreePathKey(newWorktreeFor);
+  if (pendingWorktreeMode && usable &&
+      (pendingWorktreeMode !== "parent" || listCurrent)) {
     // The remembered answer, applied on the first sync that can carry it.
     // "existing" carries no checkout of its own: a directory offering none
     // would leave the row reading "existing" while the launch sends no
