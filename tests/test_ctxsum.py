@@ -510,7 +510,8 @@ def test_a_subject_change_closes_the_segment_before_the_latest_exchange(
     assert "(없음: 첫 구간이다)" in llm_fake["calls"][1]["prompt"]
     summary = ledger.segment_summary(first["id"])
     assert summary["title"] == "버그 수정" and "결정:\n- 방안 A" in summary["body"]
-    assert (summary["provider"], summary["model"], summary["format"]) == ("local", "sum-model", 1)
+    assert (summary["provider"], summary["model"], summary["format"]) == ("local", "sum-model",
+                                                                     ctxsum.FORMAT)
     assert summary["usage"] == {"completion_tokens": 42, "finish_reason": "stop",
                                 "prompt_tokens": None, "cached_tokens": None}
     total = ledger.session_summary("s1")
