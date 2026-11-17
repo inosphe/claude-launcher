@@ -2903,6 +2903,67 @@ instances are two full daemons that can join the same mesh through a relay,
 exactly like two hosts would (`tests/test_multi_daemon_mesh.py` drives that
 end-to-end).
 
+### The machine test window (`claunch window`)
+
+All test runs on one machine queue for one window held by the daemon:
+targeted runs share it up to `window_targeted_cap`, a sweep runs alone, and
+the xdist width each grant may use comes out of `window_worker_budget`.
+pytest takes the window by itself (the `claunch_window` plugin, or this
+repository's `tests/conftest.py`). Any other test command runs under
+`claunch window run [--workers N] -- <command>`, and the granted width is in
+`$CLAUNCH_WINDOW_ADVISORY_N` for the command's own concurrency option (node
+`--test-concurrency`, cargo `--test-threads`, ...). When the daemon cannot be
+reached the acquisition fails; there is no file-lock fallback.
+
+Three checks catch runs that skip the window (2026-11-17: a session ran node
+and Playwright suites in five workspaces at once outside the window, the
+machine went into swap and the daemon stopped answering):
+
+| Check | What it does | Switch |
+|---|---|---|
+| Opening pack | `non-pytest-project` goes into every opening of a workspace whose root shows it tests without pytest (see [Prompt packs](#prompt-packs-guidance-installed-per-workspace-chosen-per-session)) | `prompt_packs.default_packs: {non-pytest-project: false}` |
+| Bash hook | A PreToolUse hook (`claunch window guard`, `daemon/window_guard.py`) refuses a test runner started in a managed session without a grant (`npm test`, `tsx --test`, `node --test`, playwright, vitest, jest, cargo/go/dotnet test, ...) and shows the `claunch window run` form. It looks through `timeout`, `env`, `nohup`, `setsid`, pipes and `bash -c`; a runner behind a script file or `make` is not seen. Blocks are kept in `<session dir>/window-guard-blocks.jsonl`. Sessions started before the hook existed do not have it | `daemon.window_guard` |
+| Process scan | Every `window_unwindowed_scan` seconds (default 30, off the event loop) the daemon reads `/proc` for test processes that carry `CLAUNCH_SESSION` but no grant, groups them by session, shows them in `claunch window status` and on the Window page (live / held / orphan), tells a live session once, and charges them against the worker budget so new grants wait. The wait reason names the session. Linux only | `daemon.window_unwindowed_scan: 0`, `daemon.window_charge_unwindowed: false` |
+
+A test tree detached with `setsid`/`nohup` keeps running after its session is
+killed; the scan keeps charging it as an orphan until someone ends it.
+
+### When the daemon stops answering (capturing a stall)
+
+Collect evidence **before** asking the operator to restart: a restart replaces
+the process and the evidence goes with it.
+
+```bash
+tools/capture_daemon_stall.sh [PID]        # PID defaults to daemon.json's
+sudo tools/capture_daemon_stall.sh [PID]   # also reads the kernel stacks
+```
+
+The output goes to `~/.claude-launcher/daemon/stall-captures/<time>-<pid>/`:
+
+| File | Content | Needs |
+|---|---|---|
+| `summary.txt` | command line, load average, memory, CPU/IO/memory pressure, which steps failed | - |
+| `threads.txt` | per thread: name, state, `wchan`, CPU ticks, sampled twice 3 s apart | - |
+| `kstack/<tid>` | kernel stack of each thread | root |
+| `gdb.txt` | `thread apply all bt` of every thread (C level) | `gdb`, and `kernel.yama.ptrace_scope=0` or root |
+| `pyspy.txt` | `py-spy dump` | see below |
+
+The script neither stops nor restarts the daemon; gdb pauses it while it is
+attached. Python-level stacks are not available on the free-threaded build:
+py-spy 0.4.2 and 0.4.3 both fail against CPython 3.14.7t (0.4.3: "Failed to
+find a python interpreter in the .data section"), and the loop-lag sampler
+(`StallSampler`, SIGPROF) cannot run while the loop thread waits inside C.
+To let gdb attach without root:
+
+```bash
+sudo apt install -y gdb
+echo 'kernel.yama.ptrace_scope = 0' | sudo tee /etc/sysctl.d/99-claunch-ptrace.conf
+sudo sysctl -w kernel.yama.ptrace_scope=0
+```
+
+`ptrace_scope=0` lets any process of the same user attach a debugger to any
+other; leave it at `1` on machines where that matters.
+
 ### Reaching the daemon from outside the LAN (relay uplink)
 
 The web UI normally binds loopback. To reach it from your phone or another
@@ -3723,7 +3784,7 @@ header (`title`, `description`). Shipped today:
 | `common` | A workspace's common working rules (scratch files, daemon restarts, reporting). Meant to be edited after install. |
 | `beads` | Driving the board through `claunch beads`, issue writing rules, and picking work with `bv --robot-*` (never the bare TUI). Agent Mail is not covered. |
 | `unreal-operator` | Handing Unreal editor-only work (assets, Blueprint wiring, Project Settings, PIE checks) to a person as `--assignee operator` issues. |
-| `non-pytest-project` | For repositories whose tests or builds are not pytest (npm, cargo, go, make, scripts): run them under `claunch window run -- <command>` so they queue for the machine's test window. Not a default; add it with `--prompt-pack non-pytest-project` or a workspace install. `common` and the `improv-worker-v2` canonical only point at it. |
+| `non-pytest-project` | For repositories whose tests or builds are not pytest (npm, cargo, go, make, scripts): run them under `claunch window run -- <command>` so they queue for the machine's test window. The daemon adds it to every opening in a workspace whose root holds `package.json`, `Cargo.toml`, `go.mod`, `CMakeLists.txt`, `Makefile`, `build.gradle(.kts)`, `pom.xml`, `Package.swift`, `*.sln` or `*.uproject` (`prompt_packs.detected_for`; the opening header names the file it found). Stating it `false` in `prompt_packs.default_packs` turns that off. Elsewhere add it with `--prompt-pack non-pytest-project` or a workspace install. `common` and the `improv-worker-v2` canonical only point at it. |
 | `code-engineering` | Code structure: prefer explicit type matching or `if`/`switch` branches over an early abstraction, and keep specialized code together (locality) instead of one file per case. Not a default; tick it at creation or add it with `--prompt-pack code-engineering`. |
 | `role-<name>` | One per packaged mesh role (`role-leader`, `role-worker`, `role-reviewer`, `role-pm`, `role-operator`, `role-specialist`, `role-analyst`, `role-free`, `role-merger`): the role's working rules. The role's stance keeps one or two sentences; the rest is here. |
 | `mcp-<family>` | The guidance for one claunch MCP tool family (`mcp-threads`, `mcp-qa`, `mcp-sim`), ticked by default. The MCP server instructions keep one pointer per family because clients cut them short (Claude Code keeps 4096 characters); ticking one at creation is optional: a session whose opening lacks a pack loads it on demand, like a skill, with the MCP `rebrief` tool's `pack` argument (`claunch rebrief --pack`), which serves the copy an opening would carry under the same text id (the MCP `prompt_pack` tool still reads any pack). `mcp-threads` also says to keep each thread to one topic (content that diverged from a thread's title goes to a new `thread_open` thread) and when and how to alert the user in a thread when they must act now. |
