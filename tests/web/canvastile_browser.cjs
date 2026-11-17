@@ -153,11 +153,24 @@ const HARNESS = [
           project: "claunch" },
         // Opened later by a press (openTile), at a grid no default box has:
         // the tile must start at this size (th-0cdcb8 m-ed983191).
-        { name: "s5", status: "running", project: "claunch", cols: 100, rows: 30 },
+        { name: "s5", status: "running", project: "claunch" },
         // Opened while this page's own session screen holds its size
         // (th-0cdcb8 m-9bbe2df7): the tile takes the size at attach.
-        { name: "s6", status: "running", project: "claunch", cols: 90, rows: 28 },
+        { name: "s6", status: "running", project: "claunch" },
+        // A session screen far larger than a default tile (th-0cdcb8
+        // m-9caafde1 「세션 페이지에서 800x600 … canvas 에서도 800x600」), and
+        // one whose tile is dragged, closed and opened again (m-a8ff5da9).
+        { name: "s7", status: "running", project: "claunch" },
+        { name: "s8", status: "running", project: "claunch" },
       ];
+      // The PTY's grid per session, which only the daemon's `init` carries:
+      // the records above are shaped as the dashboard's poll delivers them,
+      // and that poll has no `cols`/`rows` (the session list's field
+      // whitelist, daemon/api.py). A record carrying them here is what let
+      // this harness pass while every live tile opened at the default box
+      // (th-0cdcb8 m-115e1410: measured 1246 polled records, none with cols).
+      window.__pty = { s5: { cols: 100, rows: 30 }, s6: { cols: 90, rows: 28 },
+        s7: { cols: 150, rows: 45 }, s8: { cols: 70, rows: 18 } };
       // Sessions whose size another viewer holds when a tile attaches: the
       // daemon's `init` says `owner: false` unless the attach asked to steal.
       window.__heldElsewhere = new Set(["s6"]);
@@ -190,6 +203,9 @@ const HARNESS = [
               let msg = null;
               try { msg = JSON.parse(frame); } catch {}
               if (msg) window.__sent.push({ name, type: msg.type, cols: msg.cols, rows: msg.rows });
+              // The daemon's side of a resize: the PTY takes the grid
+              // (session.resize), so the next attach's `init` carries it.
+              if (msg && msg.type === "resize") window.__pty[name] = { cols: msg.cols, rows: msg.rows };
               if (msg && msg.type === "focus") window.__focusFrames.push({ name, on: msg.focused });
             },
             close() { this.readyState = 3; },
@@ -206,7 +222,8 @@ const HARNESS = [
             // or when it asks to steal (session.claim_size(force=steal)).
             const owner = !!(opts && opts.steal) || !window.__heldElsewhere.has(name);
             const init = JSON.stringify({
-              type: "init", cols: rec.cols || 80, rows: rec.rows || 24, status,
+              type: "init", cols: (window.__pty[name] || {}).cols || 80,
+              rows: (window.__pty[name] || {}).rows || 24, status,
               pid: 11, owner, exited: status === "exited", alt: false, mouse: false,
             });
             if (link.onmessage) link.onmessage({ data: init });
@@ -910,6 +927,67 @@ const HARNESS = [
       s6grown.cols > 90 && grownSent.length > 0
         && grownSent[grownSent.length - 1].cols === s6grown.cols,
       { s6grown, grownSent });
+
+
+    /* ---- the opening size is the PTY's, and the grip says it once
+       (th-0cdcb8 m-115e1410, m-a8ff5da9, m-9caafde1) ----
+
+       The page's records carry no size, so the `init` frame is where a tile
+       opened now learns the grid it is sized to. A session screen at 150×45
+       opens as a 150×45 tile at the reader's text size with no resize at
+       all; a grip drag tells the PTY once, at the release; and a tile closed
+       and opened again comes back at the size the drag left. */
+    await page.evaluate(() => { window.__sent.length = 0; CanvasPage.openTile("s7"); });
+    await settle();
+    await wait(400);
+    const s7grid = await measure("s7");
+    const s7stats = await openStats("s7");
+    check("a tile opens at the PTY's grid when the page's records carry no size",
+      s7grid.cols === 150 && s7grid.rows === 45 && s7grid.inside && !s7grid.scroll
+        && s7stats.font === 13,
+      { s7grid, s7stats });
+    check("that tile sends no resize while opening",
+      s7stats.resizes.length === 0, s7stats);
+
+    await page.evaluate(() => { CanvasPage.closeTile("s7"); window.__sent.length = 0; CanvasPage.openTile("s8"); });
+    await settle();
+    await wait(400);
+    const s8open = await measure("s8");
+    const grip = await page.evaluate(() => {
+      window.__sent.length = 0;
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === "s8");
+      const r = tile.querySelector(".split-frame-grip").getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    });
+    // Slower than the grid's refit debounce, so a refit per step would show.
+    await page.mouse.move(grip.x, grip.y);
+    await page.mouse.down();
+    for (let i = 1; i <= 8; i++) {
+      await page.mouse.move(grip.x - i * 20, grip.y - i * 12);
+      await wait(120);
+    }
+    const midDrag = await page.evaluate(() =>
+      window.__sent.filter((m) => m.name === "s8" && m.type === "resize").length);
+    await page.mouse.up();
+    await wait(400);
+    const s8drag = await measure("s8");
+    const dragSent = await page.evaluate(() =>
+      window.__sent.filter((m) => m.name === "s8" && m.type === "resize"));
+    check("a grip drag keeps the PTY out until the release, then says the size once",
+      s8open.cols === 70 && s8drag.cols < 70 && midDrag === 0 && dragSent.length === 1
+        && dragSent[0].cols === s8drag.cols && dragSent[0].rows === s8drag.rows,
+      { s8open, s8drag, midDrag, dragSent });
+
+    await page.evaluate(() => { CanvasPage.closeTile("s8"); window.__sent.length = 0; CanvasPage.openTile("s8"); });
+    await settle();
+    await wait(400);
+    const s8again = await measure("s8");
+    const againSent = await page.evaluate(() =>
+      window.__sent.filter((m) => m.name === "s8" && m.type === "resize"));
+    check("a tile closed and opened again comes back at the size its grip left",
+      s8again.cols === s8drag.cols && s8again.rows === s8drag.rows && againSent.length === 0,
+      { s8again, s8drag, againSent });
 
     for (const r of results) {
       console.log(`${r.ok ? "ok  " : "RED "} ${r.label}`

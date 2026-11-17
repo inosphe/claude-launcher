@@ -308,6 +308,7 @@ function canvasTileTerminal(spec) {
   let owner = false;
   let held = false;
   let applying = false;
+  let settling = false;
   let timer = null;
   const sendable = () => (link && link.readyState === WebSocket.OPEN ? link : null);
   let sizer = null;
@@ -339,6 +340,10 @@ function canvasTileTerminal(spec) {
     owner: { get: () => owner, set: (v) => { owner = !!v; } },
     held: { get: () => held, set: (v) => { held = !!v; } },
     applying: () => applying,
+    // A size drag's live refits keep the PTY out of it (the canvas says when
+    // its grip is held); `settle` sends the size once at the release, as
+    // floatFitSettle does for the session window (claunch-arhf5.1).
+    quiet: () => settling || (typeof s.quiet === "function" && !!s.quiet()),
     // The tile's take-size button, after a steal changed who holds the size.
     sizeChip: () => { if (typeof s.sizeChip === "function") s.sizeChip(); },
     canFit: () => !!term.element && s.host.clientWidth > 0 && s.host.clientHeight > 0,
@@ -378,6 +383,17 @@ function canvasTileTerminal(spec) {
       open.send(JSON.stringify({ type: "repaint" }));
     },
     stealSize: () => sizer.stealSize(),
+    // The end of a size drag: land the grid on the final box, then say that
+    // size once. Sent here rather than by the fit's resize event, because the
+    // live refits may already have left the grid at that size and a
+    // no-change fit fires nothing.
+    settle() {
+      clearTimeout(timer);
+      settling = true;
+      try { presize(); sizer.localFit(); } finally { settling = false; }
+      const open = sendable();
+      if (owner && open) open.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+    },
     writeGrid(bytes) { term.write(new Uint8Array(bytes)); },
     // The host content box this grid needs for `cols` × `rows` (TermFit.boxFor).
     boxFor: (cols, rows) => TermFit.boxFor(term, cols, rows),
