@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -55,6 +56,13 @@ DEFAULT_TARGETED_WORKERS = 4
 
 #: The fallback's targeted capacity: the daemon's default targeted cap.
 FALLBACK_TARGETED_SLOTS = 3
+
+#: How long a queued request keeps trying to reach the daemon after its
+#: long-poll broke (a daemon restart), and how often. The daemon keeps the
+#: place of a waiter that sent a ``request_id`` for ``REATTACH_GRACE``
+#: (300s, ``daemon/window.py``); this stays inside it.
+REJOIN_GRACE = 240.0
+REJOIN_POLL = 3.0
 
 
 class WindowUnavailable(RuntimeError):
@@ -226,6 +234,9 @@ def acquire(
             # exit; a grant left by a run that was killed is reaped by its pid
             # (claunch-zawnr).
             "bound": True,
+            # Sent again if the long-poll breaks, so a daemon restart costs the
+            # run its connection and not its place in the queue.
+            "request_id": secrets.token_hex(6),
         }
         if workers:
             body["workers"] = max(1, int(workers))
@@ -254,11 +265,7 @@ def acquire(
                 flush=True,
             )
         try:
-            result = client.post(
-                "/api/window/acquire",
-                body,
-                timeout=max(5.0, wait + 5.0),
-            )
+            result, client = _post_acquire(client, body, wait, started)
         except daemon_client.DaemonClientError as exc:
             if priority < 0:
                 raise WindowUnavailable("background tests require the daemon priority queue") from exc
@@ -299,6 +306,45 @@ def acquire(
     if priority < 0:
         raise WindowUnavailable("background tests require the daemon priority queue")
     raise WindowUnavailable("daemon test window unavailable")
+
+
+def _post_acquire(client, body: dict, wait: float, started: float):
+    """POST the acquire; after a broken long-poll, ask again with the same id.
+
+    Returns ``(answer, client)``: the client that answered, which may be a new
+    one (a restarted daemon listens on a new port with a new token). A request
+    that does not wait (``wait`` 0) is not repeated.
+    """
+    rejoin_until: Optional[float] = None
+    while True:
+        sent = time.monotonic()
+        try:
+            return client.post(
+                "/api/window/acquire", body, timeout=max(5.0, body["wait"] + 5.0)
+            ), client
+        except daemon_client.DaemonClientError as exc:
+            now = time.monotonic()
+            left = wait - (now - started)
+            if wait <= 0 or left <= 1.0:
+                raise
+            if rejoin_until is None or now - sent > 2 * REJOIN_POLL:
+                # A first break, or one after a connection that held: a new
+                # grace period.
+                rejoin_until = now + REJOIN_GRACE
+                print(
+                    f"lost the daemon while waiting for the test window ({exc}); "
+                    f"asking again with the same request for up to "
+                    f"{min(REJOIN_GRACE, left):.0f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if now >= rejoin_until:
+                raise
+            time.sleep(REJOIN_POLL)
+            fresh = daemon_client.connect()
+            if fresh is not None:
+                client = fresh
+            body["wait"] = max(1.0, wait - (time.monotonic() - started))
 
 
 # ---- remote borrowing (claunch-ohsyx) --------------------------------------- #

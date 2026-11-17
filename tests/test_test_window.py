@@ -129,6 +129,48 @@ def test_acquire_failure_does_not_start_a_fallback(monkeypatch):
         test_window.acquire("targeted", wait=0)
 
 
+def test_a_broken_long_poll_asks_again_with_the_same_request(monkeypatch, capsys):
+    """A daemon restart breaks the long-poll; the client reconnects (a new
+    daemon, a new client) and sends the same request_id."""
+    bodies = []
+
+    class Broken(_Client):
+        def post(self, path, body, **kwargs):
+            bodies.append(dict(body))
+            raise test_window.daemon_client.DaemonClientError("connection reset")
+
+    class Fresh(_Client):
+        def post(self, path, body, **kwargs):
+            bodies.append(dict(body))
+            return super().post(path, body, **kwargs)
+
+    clients = iter([Broken(), Fresh()])
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: next(clients))
+    monkeypatch.setattr(test_window.time, "sleep", lambda _: None)
+    grant = test_window.acquire("targeted", wait=600)
+    assert grant.grant_id == "g-1" and isinstance(grant._client, Fresh)
+    assert len(bodies) == 2
+    assert bodies[0]["request_id"] == bodies[1]["request_id"]
+    assert len(bodies[0]["request_id"]) == 12
+    assert 0 < bodies[1]["wait"] <= 600
+    assert "asking again with the same request" in capsys.readouterr().err
+
+
+def test_the_rejoin_gives_up_after_its_grace(monkeypatch):
+    class Broken(_Client):
+        def post(self, path, body, **kwargs):
+            raise test_window.daemon_client.DaemonClientError("offline")
+
+    clock = {"t": 0.0}
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: Broken())
+    monkeypatch.setattr(test_window.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(test_window.time, "sleep",
+                        lambda s: clock.__setitem__("t", clock["t"] + s))
+    with pytest.raises(test_window.WindowUnavailable, match="offline"):
+        test_window.acquire("targeted", wait=1800)
+    assert test_window.REJOIN_GRACE <= clock["t"] < test_window.REJOIN_GRACE + 2 * test_window.REJOIN_POLL
+
+
 def test_await_failure_does_not_start_a_fallback(monkeypatch):
     class Failed(_Client):
         def post(self, path, body, **kwargs):

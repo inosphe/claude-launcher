@@ -2647,6 +2647,9 @@ async def h_window_acquire(request: web.Request) -> web.Response:
         bound=bool(body.get("bound")) and request.remote in ("127.0.0.1", "::1"),
         gone=gone,
         requested_by=body.get("requested_by") or None,
+        # The client's own id, sent again after a broken long-poll (a daemon
+        # restart) to take its place in the queue back.
+        request_id=body.get("request_id") or None,
         # Paths and a commit of this machine: only a local client's to state.
         borrow=body.get("borrow") if request.remote in ("127.0.0.1", "::1")
         and isinstance(body.get("borrow"), dict) else None,
