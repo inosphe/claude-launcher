@@ -166,7 +166,7 @@ def view(name: str, *, manager) -> dict:
             "source": rec.get("source") or prompt_packs.WORKSPACE,
             "lines": len(text.strip().splitlines()),
         }
-        for key in ("required_by", "ticked", "always"):
+        for key in ("required_by", "ticked", "always", "detected"):
             if rec.get(key):
                 row[key] = rec[key]
         current = prompt_packs.current_copy(workspace, rec, memo=memo)

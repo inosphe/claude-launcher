@@ -478,6 +478,7 @@ def text_id(body: str) -> str:
 def opening_block(
     pack_id: str, body: str, source: str = WORKSPACE, *,
     required_by=None, ticked: bool = False, always: bool = False,
+    detected: str = "",
 ) -> str:
     """One pack as it goes into an opening, with its id beside it.
 
@@ -488,7 +489,9 @@ def opening_block(
     workspace to point at -- and, for that copy, why it is there: the roles
     that require it (``required_by``), else that it was ticked at creation.
     A record from before the reason was kept says neither. A workspace copy
-    that is the workspace's own prompt (``always``) says so.
+    that is the workspace's own prompt (``always``) says so. A copy the
+    daemon added because of what the workspace holds (``detected``,
+    :func:`detected_for`) says what it found.
     """
     if source == PACKAGE:
         if required_by:
@@ -496,6 +499,8 @@ def opening_block(
             why = f"required by role{'s' if n > 1 else ''} {', '.join(required_by)}, "
         elif ticked:
             why = "ticked at session creation, "
+        elif detected:
+            why = f"{detected}, "
         else:
             why = ""
         origin = f"shipped with claunch, {why}not installed in this workspace"
@@ -654,6 +659,7 @@ def sent_block(pack: Pack) -> str:
 def records(
     packs: List[Pack], *,
     required: Optional[Dict[str, List[str]]] = None, asked=(),
+    detected: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, object]]:
     """What a session definition keeps of the packs it was given.
 
@@ -668,6 +674,7 @@ def records(
     """
     required = required or {}
     asked = set(asked or ())
+    detected = detected or {}
     out = []
     for p in packs:
         rec: Dict[str, object] = {"id": p.id, "text": p.body}
@@ -680,6 +687,8 @@ def records(
                 rec["required_by"] = list(required[p.id])
             if p.id in asked:
                 rec["ticked"] = True
+            if detected.get(p.id) and not rec.get("required_by") and not rec.get("ticked"):
+                rec["detected"] = detected[p.id]
         out.append(rec)
     return out
 
@@ -690,7 +699,7 @@ def opening(recorded) -> str:
         opening_block(
             r["id"], r["text"], r.get("source") or WORKSPACE,
             required_by=r.get("required_by"), ticked=bool(r.get("ticked")),
-            always=bool(r.get("always")),
+            always=bool(r.get("always")), detected=str(r.get("detected") or ""),
         )
         for r in recorded or ()
     )
@@ -974,9 +983,63 @@ def required_for(
     return out
 
 
+#: The pack for repositories whose tests are not pytest (claunch's window
+#: rule for npm, cargo, go, make... -- ``claunch window run``).
+NON_PYTEST = "non-pytest-project"
+#: Files at a workspace's root that mean it builds or tests with something
+#: other than pytest. Checked at the root only: a pytest repository with a
+#: ``package.json`` deep inside a fixture is not one of them.
+NON_PYTEST_MARKERS = (
+    "package.json", "Cargo.toml", "go.mod", "CMakeLists.txt", "Makefile",
+    "build.gradle", "build.gradle.kts", "pom.xml", "Package.swift",
+)
+#: Root globs with the same meaning (.NET solutions, Unreal projects).
+NON_PYTEST_GLOBS = ("*.sln", "*.uproject")
+
+
+def non_pytest_marker(workspace: Optional[Path]) -> Optional[str]:
+    """The first root file that says ``workspace`` tests without pytest, or None."""
+    if workspace is None:
+        return None
+    root = Path(workspace)
+    try:
+        for name in NON_PYTEST_MARKERS:
+            if (root / name).is_file():
+                return name
+        for pattern in NON_PYTEST_GLOBS:
+            for hit in sorted(root.glob(pattern)):
+                if hit.is_file():
+                    return hit.name
+    except OSError:
+        return None
+    return None
+
+
+def detected_for(
+    workspace: Optional[Path], doc: Optional[dict] = None,
+) -> Dict[str, str]:
+    """``{pack id: what was found}`` for packs the workspace's files call for.
+
+    Today one rule: a workspace with a root :data:`NON_PYTEST_MARKERS` file
+    gets :data:`NON_PYTEST`, because the pytest plugin cannot take the
+    machine test window for its test commands and the pack says how to
+    (2026-11-17: a gds6 session ran node and chromium suites outside the
+    window and swapped the machine; the pack was opt-in and never reached
+    it). The config turns the rule off by stating the pack ``false`` in
+    ``prompt_packs.default_packs`` (:func:`saved_default_packs`).
+    """
+    marker = non_pytest_marker(workspace)
+    if marker is None:
+        return {}
+    if saved_default_packs(doc).get(NON_PYTEST) is False:
+        return {}
+    return {NON_PYTEST: f"added because this workspace has {marker} at its root"}
+
+
 def choose(
     workspace: Optional[Path], chosen, roles, *,
     mapping: Optional[Dict[str, List[str]]] = None, always: bool = True,
+    detected: Optional[Dict[str, str]] = None,
 ) -> tuple:
     """The packs a session gets: the workspace's own prompt, what was ticked,
     and what its roles require.
@@ -991,6 +1054,8 @@ def choose(
     when a role names it (:func:`offerable`): it is never part of an opening.
     With ``always`` false (the request turned the workspace's prompt off) an
     always copy goes in only when ticked or required, as an ordinary pack.
+    ``detected`` (:func:`detected_for`) adds packs after the required ones,
+    each with the finding that brought it.
     """
     required = required_for(roles, mapping)
     required = {k: v for k, v in required.items()
@@ -1001,18 +1066,22 @@ def choose(
         raise PackError(_on_demand_refusal(bad, "ticked at session creation"))
     packs = always_packs(workspace) if always else []
     given = {p.id for p in packs}
-    for pack_id in dict.fromkeys([*asked, *required]):
+    detected = {k: v for k, v in (detected or {}).items()
+                if not is_on_demand(k, workspace)}
+    for pack_id in dict.fromkeys([*asked, *required, *detected]):
         if pack_id in given:
             continue
         try:
             packs.append(pack_copy(workspace, pack_id))
         except PackError as exc:
+            if pack_id in detected and pack_id not in asked:
+                continue
             if pack_id not in required:
                 raise
             raise PackError(
                 f"{exc} (required by role {', '.join(required[pack_id])})"
             ) from None
-    recs = records(packs, required=required, asked=asked)
+    recs = records(packs, required=required, asked=asked, detected=detected)
     if not always:
         for rec in recs:
             rec.pop("always", None)

@@ -13556,9 +13556,12 @@ def _session_prompt_packs(
     owner = workspaces.owning(str(cflow_state.resolve_cwd(cwd or None)))
     root = Path(owner.path) if owner is not None else None
     always = prompt_packs.always_wanted(body)
-    if not asked and not required and not (always and prompt_packs.always_packs(root)):
+    detected = prompt_packs.detected_for(root)
+    if (not asked and not required and not detected
+            and not (always and prompt_packs.always_packs(root))):
         return head, {}
-    recs, required = prompt_packs.choose(root, asked, roles, always=always)
+    recs, required = prompt_packs.choose(root, asked, roles, always=always,
+                                         detected=detected)
     return head + recs, required
 
 
