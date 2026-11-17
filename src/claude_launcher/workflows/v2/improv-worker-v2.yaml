@@ -4337,6 +4337,13 @@ nodes:
       # unrouted로 끝나 review-unrouted 선택(에이전트)으로 간다(claunch-5itbf).
       on_unroutable: unrouted
       timeout: 900
+      # 기한 관리(claunch-yfgz4): 리뷰어의 남은 시간이 300초 미만이면 아직
+      # 답하지 않은 리뷰어에게 재촉을 한 번 보낸다(ask_reminded). 리뷰어는
+      # flow_ask_extend(reason 필수)로 기한을 늘릴 수 있다 — 한 번에 600초까지,
+      # 질문을 받은 리뷰어마다 2번까지(리뷰어 1인당 기한 상한 2100초). 한도
+      # 안의 요청은 승인 없이 적용되고 ask_extended로 journal에 남는다.
+      remind_before: 300
+      extend: {max: 2, seconds: 600}
       options:
         pass: {outcome: ok, description: 리뷰 통과 — 상위 통합 요청으로 간다}
         changes: {outcome: changes, description: 고칠 것이 있다(무엇을 고칠지는 보드의 CHANGES REQUESTED 코멘트다)}

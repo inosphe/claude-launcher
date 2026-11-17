@@ -149,6 +149,7 @@ def question_text(rec: Dict[str, Any], *, workflow: str, sender: str, cwd: str,
     if rec.get("deadline"):
         lines.append(f"If you do not answer within {float(rec.get('timeout') or 0):g}s, it "
                      f"moves on without you.")
+        lines.extend(_deadline_care_lines(rec))
     allow = (rec.get("delegate") or {}).get("allow") or []
     if allow:
         # Shown on purpose (user decision, thread th-ea5c7c): a delegated
@@ -161,6 +162,68 @@ def question_text(rec: Dict[str, Any], *, workflow: str, sender: str, cwd: str,
                        "picking one is recorded as your abstention and the question goes to "
                        "a person. 'abstain' and 'reframe' are always yours.")
     return "\n".join(lines)
+
+
+def _deadline_care_lines(rec: Dict[str, Any]) -> List[str]:
+    """What the responder is told about the deadline's care (claunch-yfgz4):
+    the reminder it will get and the extension it may ask for. Nothing when
+    the step declares neither."""
+    out: List[str] = []
+    if rec.get("remind_before"):
+        out.append(f"You will get one reminder when {float(rec['remind_before']):g}s are left.")
+    ext = rec.get("extend") or {}
+    if ext:
+        out.append(f"Need more time? Ask with the claunch 'flow_ask_extend' tool: {{ask_id: "
+                   f"{rec['id']!r}, reason: <what you are still checking>}} -- up to "
+                   f"{float(ext.get('seconds') or 0):g}s each, {int(ext.get('max') or 0)} "
+                   f"time(s).")
+    return out
+
+
+def reminder_text(item: Dict[str, Any], *, sender: str) -> str:
+    """The reminder a responder gets as its deadline nears (claunch-yfgz4):
+    which question, how long is left, how to answer, how to ask for time."""
+    opts = "|".join(item.get("options") or []) or "<option>"
+    lines = [
+        f"cflow2 reminder from {sender}: the question I sent you ({item.get('ask')}, "
+        f"{item.get('workflow')}/{item.get('label') or item.get('node')}) closes in about "
+        f"{max(0, int(float(item.get('remaining') or 0)))}s. When it closes it moves on "
+        f"without you.",
+        f"Answer with the claunch 'flow_answer' tool: {{ask_id: {item.get('ask')!r}, "
+        f"decision: <{opts}|abstain>, reason: <why>}}.",
+    ]
+    ext = item.get("extend") or {}
+    if ext and int(ext.get("left") or 0) > 0:
+        lines.append(f"If you need more time, ask with 'flow_ask_extend': {{ask_id: "
+                     f"{item.get('ask')!r}, reason: <what you are still checking>}} -- up to "
+                     f"{float(ext.get('seconds') or 0):g}s, {int(ext['left'])} request(s) left.")
+    elif ext:
+        lines.append("No extension is left on this question; answer or abstain.")
+    return "\n".join(lines)
+
+
+def default_remind(item: Dict[str, Any], *, sender: str) -> Optional[str]:
+    """Post a deadline reminder to ``item['pending']`` through the mesh
+    (claunch-yfgz4). A ``say``, because it asks the responder to act."""
+    from .. import daemon_client
+    from ..cflow import responders
+
+    to = [e.get("handle") for e in item.get("pending") or [] if e.get("handle")]
+    if not to or not item.get("mesh"):
+        return None
+    client, why = daemon_client.connect_with_diagnosis()
+    if client is None:
+        return f"the claunch {daemon_client.unreachable_reason(why)}, so nobody was reminded"
+    try:
+        client.post(f"/api/mesh/{item['mesh']}/messages",
+                    {"from": sender, "to": to, "body": reminder_text(item, sender=sender),
+                     "type": "say",
+                     "ref": {"kind": "cflow2.ask.reminder", "id": item.get("ask"),
+                             "task": item.get("label") or item.get("node")}},
+                    timeout=responders.CALL_TIMEOUT)
+    except daemon_client.DaemonClientError as exc:
+        return f"the reminder could not be delivered: {exc}"
+    return None
 
 
 def default_deliver(rec: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
@@ -541,6 +604,20 @@ def answer_by_id(ask_id: str, decision: str, reason: Optional[str] = None, *,
     return receipt
 
 
+def extend_by_id(ask_id: str, reason: Optional[str], seconds: Optional[float] = None, *,
+                 by_session: str, now: Optional[float] = None) -> Dict[str, Any]:
+    """``flow_ask_extend``: a responder asks for more time on an ask by id,
+    wherever its run lives (claunch-yfgz4). The bounds and the checks are
+    :func:`.runtime.extend_ask`'s."""
+    entry = _index_read(ask_id)
+    if not entry or by_session not in (entry.get("sessions") or []):
+        raise runtime.FlowError(
+            f"no open request {ask_id!r} is waiting on you -- it was answered, it moved past "
+            f"you, or its run left the task. Call flow_asks for what is actually open")
+    return runtime.extend_ask(ask_id, reason, seconds, by_session=by_session,
+                              cwd=entry["cwd"], scope=entry["scope"], now=now)
+
+
 def pending_for(session: str) -> List[Dict[str, Any]]:
     """Open asks addressed to ``session`` on this machine (index + state)."""
     out: List[Dict[str, Any]] = []
@@ -576,6 +653,12 @@ def pending_for(session: str) -> List[Dict[str, Any]]:
             "options": [o["name"] for o in runtime._ask_choices(rec)] + [runtime.ASK_ABSTAIN],
             "delegate": rec.get("delegate"),
             "deadline": rec.get("deadline"), "workflow": state.get("workflow"),
+            # How many extensions this responder may still ask for
+            # (flow_ask_extend, claunch-yfgz4); absent when the step allows none.
+            **({"extensions_left": int((rec.get("extend") or {}).get("max") or 0)
+                - int(rec.get("extensions") or 0),
+                "extend_seconds": float((rec.get("extend") or {}).get("seconds") or 0)}
+               if rec.get("extend") else {}),
             "task": rec.get("label") or rec.get("node"),
             "from_session": runtime.driver_of(state) or entry["scope"],
             "cwd": entry["cwd"],
