@@ -204,6 +204,14 @@ class Graph:
             rows = [_edge(r) for r in db.execute(sql + " ORDER BY id", args)]
         return live(rows)[-limit:]
 
+    def joined(self, a: str, b: str, *, src: str = SRC_CODE) -> bool:
+        """Whether a live ``src`` edge joins ``a`` and ``b``, either way."""
+        with self._db.use() as db:
+            rows = [_edge(r) for r in db.execute(
+                "SELECT * FROM edges WHERE src = ? AND ((src_node = ? AND dst_node = ?) "
+                "OR (src_node = ? AND dst_node = ?)) ORDER BY id", (src, a, b, b, a))]
+        return bool(live(rows))
+
     def between(self, start: float, end: float, *, src: Optional[str] = None,
                 rel: Optional[str] = None, limit: int = 2000) -> List[Dict[str, Any]]:
         """Live edges whose ``at`` falls in ``[start, end)``."""

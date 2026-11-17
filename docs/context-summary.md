@@ -137,14 +137,14 @@ th-b50a20). 마지막 교환 뒤 5분이 지나면 그 세션의 다음 턴은 �
  "summary": "3~5문장: 사용자가 요청한 것, 에이전트가 한 것, 결과",
  "decisions": ["사용자 또는 에이전트가 정한 것, 최대 5개"],
  "open": ["사용자의 답이나 확인을 기다리는 것, 최대 5개"],
- "relations": [{"from": "id", "rel": "mentions|answers|implements|fixes|follows|blocks|duplicates|decides",
+ "relations": [{"from": "id", "rel": "decides|blocks|fixes|follows|caused-by",
                 "to": "id", "quote": "원문 인용", "conf": 0.0}]}
 ```
 
 `relations`는 format 2에서 더해졌다(claunch-5cijd.15). 같은 구간 요약 호출이 참조 그래프의 후보 관계를 함께
 낸다 — 별도 호출은 없다. 구간 요약이 한 번 쓰일 때 한 번 읽히고 고치지 않는다. 이 세션 자신은 `"self"`로
-적는다. 양 끝이 원본에 있는 후보만 `src=model` 간선이 되고, 나머지는 kind별 건수로만 남는다
-(`docs/reference-graph.md`). 누적 요약 호출에는 이 필드를 넘기지 않는다.
+적는다. 기록 규칙(rel 허용 목록, `conf` 0.6 하한, 양 끝 존재, 같은 끝의 code 간선 제외)을 통과한 후보만
+`src=model` 간선이 되고, 나머지는 kind별 건수로만 남는다(`docs/reference-graph.md`). 누적 요약 호출에는 이 필드를 넘기지 않는다.
 
 세션 누적 요약(`session_summaries.fields`). 입력은 이전 개정의 `fields`와 새 구간 요약의 `fields`다.
 

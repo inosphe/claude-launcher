@@ -578,7 +578,7 @@ class Scanner:
         resolver, _ = await self.resolver()
         tally = rg.Tally()
         edges = rg.model_edges(candidates, resolver, tally, session=session,
-                               segment_id=segment_id, at=now)
+                               segment_id=segment_id, at=now, has_code=self.graph.joined)
         added = await asyncio.to_thread(self.graph.add, edges, now=now)
         await asyncio.to_thread(self.graph.count_unresolved, tally.counts,
                                 src=refgraph_store.SRC_MODEL, now=now, samples=tally.samples)

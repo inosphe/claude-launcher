@@ -75,8 +75,12 @@ REL_REFS = "refs"              # knowledge record -> what it cites
 REL_MENTIONS = "mentions"      # record -> an id written in its text
 REL_AUTHORED = "authored"      # session -> message it sent
 
-MODEL_RELS = ("mentions", "answers", "implements", "fixes", "follows", "blocks",
-              "duplicates", "decides")
+#: Relations a model candidate may carry (MODEL SAMPLE JUDGMENT, rule 1: a
+#: person judged 20 samples; ``mentions``, ``answers`` and ``implements``
+#: repeated the deterministic edges or named the wrong relation).
+MODEL_RELS = ("decides", "blocks", "fixes", "follows", "caused-by")
+#: Lowest confidence a model edge is recorded with (rule 3).
+MODEL_MIN_CONF = 0.6
 
 # --------------------------------------------------------------------------- #
 # ids in text
@@ -326,14 +330,18 @@ MODEL_RULE = (
     "- relations에는 이 구간에 원문으로 적힌 id(이슈 id, m-…, qa-…, ask2-…, msg-…, "
     "th-…, 커밋 해시, 세션 이름) 사이의 관계만 적는다. 이 세션 자신은 \"self\"로 적는다. "
     "quote는 그 관계가 드러난 원문을 그대로 옮긴다. 근거가 없으면 빈 목록으로 둔다.\n"
+    "- rel은 decides(결정), blocks(막음), fixes(고침), follows(뒤따름), caused-by(원인) "
+    "가운데 하나다. 단순 언급·스폰·작성·소속처럼 원문의 형식에서 바로 읽히는 관계는 적지 않는다. "
+    "decides의 to는 그 결정이 답한 질문·이슈가 있으면 그 id를 쓴다.\n"
 )
 
 
 def model_candidates(doc: Any) -> List[Dict[str, Any]]:
-    """The relation candidates of a parsed segment answer: dicts with
-    ``from``, ``rel``, ``to``, ``quote`` and ``conf`` (0..1). A candidate
-    missing an end, a known relation or a quote is dropped; at most
-    :data:`MODEL_MAX`."""
+    """The relation candidates of a parsed segment answer, as the model gave
+    them: dicts with ``from``, ``rel``, ``to``, ``quote`` and ``conf``
+    (0..1). A candidate missing an end, a relation, a quote or a confidence
+    is dropped; at most :data:`MODEL_MAX`. Which become edges is
+    :func:`model_edges`' rule."""
     raw = doc.get("relations") if isinstance(doc, dict) else None
     if not isinstance(raw, list):
         return []
@@ -342,13 +350,13 @@ def model_candidates(doc: Any) -> List[Dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         a, b = str(item.get("from") or "").strip(), str(item.get("to") or "").strip()
-        rel = str(item.get("rel") or "").strip().lower()
+        rel = str(item.get("rel") or "").strip().lower().replace("_", "-")
         quote = re.sub(r"\s+", " ", str(item.get("quote") or "")).strip()[:QUOTE_MAX]
         try:
             conf = float(item.get("conf"))
         except (TypeError, ValueError):
             conf = None
-        if not (a and b and quote) or rel not in MODEL_RELS or conf is None:
+        if not (a and b and quote and rel) or conf is None:
             continue
         out.append({"from": a, "rel": rel, "to": b, "quote": quote,
                     "conf": max(0.0, min(1.0, conf))})
@@ -357,13 +365,31 @@ def model_candidates(doc: Any) -> List[Dict[str, Any]]:
     return out
 
 
+#: Tally kinds of the candidates the rules drop (counted with the
+#: unresolved ends, ``src=model``).
+DROP_REL, DROP_CONF, DROP_CODE = "drop:rel", "drop:conf", "drop:code"
+
+
 def model_edges(candidates: Sequence[Dict[str, Any]], resolver: Resolver, tally: Tally, *,
-                session: str, segment_id: Any, at: float) -> List[Dict[str, Any]]:
-    """Edges of the candidates whose two ends exist (``self`` is the
-    session), with ``src=model`` and the segment as evidence. A candidate
-    with an end that does not resolve is counted under ``model:<kind>``."""
+                session: str, segment_id: Any, at: float,
+                has_code: Optional[Callable[[str, str], bool]] = None) -> List[Dict[str, Any]]:
+    """Edges of the candidates that pass the rules, with ``src=model`` and
+    the segment as evidence (MODEL SAMPLE JUDGMENT):
+
+    1. ``rel`` is one of :data:`MODEL_RELS` -- else counted ``drop:rel``;
+    2. ``conf`` is at least :data:`MODEL_MIN_CONF` -- else ``drop:conf``;
+    3. both ends exist (``self`` is the session) -- an end that does not is
+       counted under its kind;
+    4. no ``src=code`` edge joins the two nodes, either way (``has_code``)
+       -- else ``drop:code``."""
     out = []
     for c in candidates:
+        if c["rel"] not in MODEL_RELS:
+            tally.miss(DROP_REL, c["rel"])
+            continue
+        if c["conf"] < MODEL_MIN_CONF:
+            tally.miss(DROP_CONF, f"{c['rel']} {c['conf']}")
+            continue
         ends = []
         for raw in (c["from"], c["to"]):
             if raw.lower() == "self":
@@ -375,6 +401,9 @@ def model_edges(candidates: Sequence[Dict[str, Any]], resolver: Resolver, tally:
                 tally.miss(kinds[0][0] if kinds else "unknown", raw)
             ends.append(got)
         if None in ends or ends[0] == ends[1]:
+            continue
+        if has_code is not None and has_code(ends[0], ends[1]):
+            tally.miss(DROP_CODE, f"{ends[0]} {ends[1]}")
             continue
         out.append(edge(ends[0], c["rel"], ends[1], at=at, src=SRC_MODEL,
                         evidence=node("segment", segment_id), conf=c["conf"],

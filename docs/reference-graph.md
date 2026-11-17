@@ -56,8 +56,23 @@
 ## 모델 추정 간선(`src=model`)
 
 ctxsum 구간 요약 호출의 응답에 `relations` 필드가 있다(`docs/context-summary.md`의 format 2). 후보는
-`{from, rel, to, quote, conf}`이고 `rel`은 `mentions|answers|implements|fixes|follows|blocks|duplicates|decides`
-가운데 하나다. 구간 요약이 기록될 때 한 번 읽히고 `evidence`는 `segment:<구간 id>`다. 소급 변경은 하지 않는다.
+`{from, rel, to, quote, conf}`다. 구간 요약이 기록될 때 한 번 읽히고 `evidence`는 `segment:<구간 id>`다.
+소급 변경은 하지 않는다.
+
+후보는 다음 규칙을 순서대로 통과할 때만 간선이 된다(이슈 코멘트 MODEL SAMPLE JUDGMENT,
+`refgraph.model_edges`). 걸린 후보는 `unresolved`에 `src=model`로 센다.
+
+| 순서 | 규칙 | 걸렸을 때의 kind |
+|---|---|---|
+| 1 | `rel`이 `decides`, `blocks`, `fixes`, `follows`, `caused-by` 가운데 하나(`refgraph.MODEL_RELS`). `mentions`·`answers`·`implements`는 MODEL SAMPLE JUDGMENT에서 제외됐다 | `drop:rel` |
+| 2 | `conf`가 0.6 이상(`refgraph.MODEL_MIN_CONF`) | `drop:conf` |
+| 3 | 양 끝이 원본에 있음(`self`는 그 세션) | 끝의 kind |
+| 4 | 같은 두 노드를 잇는 살아 있는 `src=code` 간선이 방향과 관계없이 없음(`Graph.joined`) | `drop:code` |
+
+규칙 4는 기록 시점의 그래프를 본다. 결정적 추출이 나중에 같은 두 노드를 이어도 이미 기록한 model 간선은
+남는다.
+
+프롬프트는 `decides`의 `to`를 결정된 질문이나 이슈로 적으라고 지시한다(규칙이 아니라 문구다).
 
 ## 존재 확인
 

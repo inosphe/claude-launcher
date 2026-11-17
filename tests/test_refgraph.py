@@ -244,12 +244,13 @@ def test_knowledge_refs():
 FAKE_ANSWER = json.dumps({
     "title": "t", "summary": "s", "decisions": [], "open": [],
     "relations": [
-        {"from": "m-00000002", "rel": "answers", "to": "qa-11111111",
-         "quote": "qa-11111111 에 대한 답", "conf": 0.8},
-        {"from": "self", "rel": "implements", "to": "claunch-c1d", "quote": "구현한다", "conf": 1.4},
+        {"from": "m-00000002", "rel": "decides", "to": "qa-11111111",
+         "quote": "qa-11111111 은 A로 정한다", "conf": 0.8},
+        {"from": "self", "rel": "fixes", "to": "claunch-c1d", "quote": "고쳤다", "conf": 1.4},
         {"from": "self", "rel": "fixes", "to": "claunch-zz9", "quote": "없는 이슈", "conf": 0.6},
-        {"from": "self", "rel": "likes", "to": "claunch-c1d", "quote": "q", "conf": 0.5},
-        {"from": "self", "rel": "fixes", "to": "claunch-c1d", "quote": "", "conf": 0.5},
+        {"from": "self", "rel": "Mentions", "to": "claunch-c1d", "quote": "q", "conf": 0.9},
+        {"from": "self", "rel": "blocks", "to": "claunch-c1d", "quote": "q", "conf": 0.5},
+        {"from": "self", "rel": "fixes", "to": "claunch-c1d", "quote": "", "conf": 0.9},
         "garbage",
     ]}, ensure_ascii=False)
 
@@ -257,18 +258,22 @@ FAKE_ANSWER = json.dumps({
 def test_model_candidates_parse_and_filter():
     cands = rg.model_candidates(ctxsum.parse_json(FAKE_ANSWER))
     assert [(c["from"], c["rel"], c["to"], c["conf"]) for c in cands] == [
-        ("m-00000002", "answers", "qa-11111111", 0.8),
-        ("self", "implements", "claunch-c1d", 1.0),
-        ("self", "fixes", "claunch-zz9", 0.6)]
+        ("m-00000002", "decides", "qa-11111111", 0.8),
+        ("self", "fixes", "claunch-c1d", 1.0),
+        ("self", "fixes", "claunch-zz9", 0.6),
+        ("self", "mentions", "claunch-c1d", 0.9),
+        ("self", "blocks", "claunch-c1d", 0.5)]
     assert rg.model_candidates({"relations": "x"}) == []
     assert rg.model_candidates(None) == []
 
 
 def test_segment_fields_carry_relations_and_prompt_asks_for_them():
     fields = ctxsum.segment_fields(ctxsum.parse_json(FAKE_ANSWER))
-    assert len(fields["relations"]) == 3
+    assert len(fields["relations"]) == 5
     instructions, _ = ctxsum.segment_parts(["d"], "", "default")
     assert '"relations"' in instructions and "self" in instructions
+    # the prompt offers exactly the rels the rules keep
+    assert "|".join(rg.MODEL_RELS) in instructions and "mentions" not in rg.MODEL_RELS
 
 
 def test_model_edges_need_both_ends():
@@ -278,10 +283,53 @@ def test_model_edges_need_both_ends():
     cands = rg.model_candidates(ctxsum.parse_json(FAKE_ANSWER))
     edges = rg.model_edges(cands, r, t, session="s7341-h", segment_id=42, at=NOW)
     assert [(e["from"], e["rel"], e["to"], e["src"], e["evidence"]) for e in edges] == [
-        ("tmsg:m-00000002", "answers", "qa:qa-11111111", "model", "segment:42"),
-        ("session:s7341-h", "implements", "issue:claunch-c1d", "model", "segment:42")]
-    assert edges[0]["quote"] == "qa-11111111 에 대한 답" and edges[0]["conf"] == 0.8
-    assert t.counts == {"issue": 1}
+        ("tmsg:m-00000002", "decides", "qa:qa-11111111", "model", "segment:42"),
+        ("session:s7341-h", "fixes", "issue:claunch-c1d", "model", "segment:42")]
+    assert edges[0]["quote"] == "qa-11111111 은 A로 정한다" and edges[0]["conf"] == 0.8
+    # rule 1 (rel allowlist) and rule 3 (conf floor) are counted, not recorded
+    assert t.counts == {"issue": 1, rg.DROP_REL: 1, rg.DROP_CONF: 1}
+
+
+def test_model_edges_floor_is_inclusive():
+    r = _resolver(session=["s7341-h"], boards={"claunch": ["claunch-c1d"]})
+    t = rg.Tally()
+    at_floor = [{"from": "self", "rel": "follows", "to": "claunch-c1d", "quote": "q",
+                 "conf": rg.MODEL_MIN_CONF}]
+    assert len(rg.model_edges(at_floor, r, t, session="s7341-h", segment_id=1, at=NOW)) == 1
+    below = [{**at_floor[0], "conf": rg.MODEL_MIN_CONF - 0.01}]
+    assert rg.model_edges(below, r, t, session="s7341-h", segment_id=1, at=NOW) == []
+    assert t.counts == {rg.DROP_CONF: 1}
+
+
+def test_model_edges_skip_pairs_a_code_edge_joins():
+    """Rule 2: a code edge between the same two nodes, either direction."""
+    r = _resolver(session=["s7341-h"], boards={"claunch": ["claunch-c1d", "claunch-p1d"]})
+    t = rg.Tally()
+    seen = []
+
+    def has_code(a, b):
+        seen.append((a, b))
+        return {a, b} == {"issue:claunch-p1d", "issue:claunch-c1d"}
+    cands = [{"from": "claunch-c1d", "rel": "follows", "to": "claunch-p1d", "quote": "q", "conf": 0.8},
+             {"from": "self", "rel": "fixes", "to": "claunch-c1d", "quote": "q", "conf": 0.8}]
+    edges = rg.model_edges(cands, r, t, session="s7341-h", segment_id=3, at=NOW,
+                           has_code=has_code)
+    assert [(e["from"], e["to"]) for e in edges] == [("session:s7341-h", "issue:claunch-c1d")]
+    assert t.counts == {rg.DROP_CODE: 1}
+    assert seen[0] == ("issue:claunch-c1d", "issue:claunch-p1d")
+
+
+def test_graph_joined_either_way_and_respects_retraction(graph):
+    e = {"from": "issue:claunch-p1d", "rel": "parent_of", "to": "issue:claunch-c1d",
+         "src": "code", "evidence": "issue:claunch-c1d"}
+    graph.add([e], now=NOW)
+    graph.add([{**e, "from": "session:s1", "to": "issue:claunch-x1y", "src": "model",
+                "conf": 0.9}], now=NOW)
+    assert graph.joined("issue:claunch-c1d", "issue:claunch-p1d")
+    assert graph.joined("issue:claunch-p1d", "issue:claunch-c1d")
+    assert not graph.joined("session:s1", "issue:claunch-x1y")      # model only
+    graph.retract(e, evidence="test", now=NOW + 1)
+    assert not graph.joined("issue:claunch-c1d", "issue:claunch-p1d")
 
 
 # --------------------------------------------------------------------------- #
@@ -348,12 +396,16 @@ def test_scan_records_and_counts(graph):
 
 def test_record_model_through_scanner(graph):
     app, scanner = _app(graph)
-    cands = [{"from": "self", "rel": "implements", "to": "claunch-c1d", "quote": "q", "conf": 0.9},
+    cands = [{"from": "self", "rel": "fixes", "to": "claunch-c1d", "quote": "q", "conf": 0.9},
              {"from": "self", "rel": "fixes", "to": "claunch-zz9", "quote": "q", "conf": 0.9}]
     out = run(scanner.record_model("s7341-h", 7, cands, now=NOW))
     assert out == {"added": 1, "unresolved": {"issue": 1}}
     [e] = graph.neighbors("session:s7341-h", src="model")
     assert e["evidence"] == "segment:7"
+    # after the scan the board's assignee edge joins the same two nodes
+    run(scanner.scan(now=NOW))
+    out = run(scanner.record_model("s7341-h", 8, cands[:1], now=NOW))
+    assert out == {"added": 0, "unresolved": {rg.DROP_CODE: 1}}
 
 
 def test_api_node_edges_stats(graph):
@@ -424,7 +476,7 @@ def test_summarizer_hands_relations_to_the_graph(tmp_path, monkeypatch):
         led.close_segment(seg_id, "test", NOW + 1)
         out = run(s._summarize("s1", {}))
         assert out["segments"] == 1
-        assert got == [("s1", seg_id, ["qa-11111111", "claunch-c1d", "claunch-zz9"])]
+        assert got == [("s1", seg_id, ["qa-11111111", "claunch-c1d", "claunch-zz9", "claunch-c1d", "claunch-c1d"])]
         assert calls.count("segment") == 1
     finally:
         led.close()
