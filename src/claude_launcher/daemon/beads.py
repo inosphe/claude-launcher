@@ -2188,6 +2188,13 @@ class Board:
         #: (claunch-nw6b1, A'). Read per call, like :attr:`_remote_for`;
         #: no entry keeps the board on the ``br`` path.
         self._bd_serve_for = bd_serve_for or beads_db.bd_serve_url
+        #: ``board key -> why it is unusable`` (claunch-nw6b1, decision 2:
+        #: "start, but mark the board unusable"). A marked board refuses
+        #: every read and write with that reason instead of answering from
+        #: a half-migrated database; every other board is untouched.
+        #: MECHANISM ONLY in this round -- the migration runner that sets it
+        #: on failure is phase P3, and setting it there is P3's done test.
+        self._unusable: Dict[str, str] = {}
         if isinstance(self._backend, LocalBackend):
             self._backend.serve_url_for = self._serve_url_of
         #: ``board name -> the relay machine hosting it``, or ``None`` when
@@ -2343,6 +2350,9 @@ class Board:
         what fills the Beads page's ``error`` field, so the five failure
         layers stay distinguishable instead of collapsing into one False.
         """
+        marked = self.unusable_reason(root)
+        if marked:
+            return marked
         backend = self.backend_for(root)
         reason = getattr(backend, "unavailable_reason", None)
         if reason is None:
@@ -2655,6 +2665,9 @@ class Board:
         (``br`` rebuilds it from the tracked JSONL), and ``init``.
         """
         backend = self.backend_for(root)
+        marked = self.unusable_reason(root, ref)
+        if marked:
+            raise BeadsUnavailable(marked)
         if not backend.available():
             reason = self.unavailable_reason(root)
             raise BeadsUnavailable(
@@ -3022,6 +3035,37 @@ class Board:
         cache[key] = (now, out)
         return out
 
+    def _board_key(self, root: Optional[Path]) -> Optional[str]:
+        ref = self.ref_for(root) if root is not None else None
+        return ref.name if ref is not None else (str(root) if root else None)
+
+    def mark_unusable(self, root: Path, reason: str) -> None:
+        """Refuse every call to ``root``'s board, naming ``reason``.
+
+        Drops what is cached for the board too: a listing read before the
+        mark would otherwise keep answering from the database the mark says
+        not to trust.
+        """
+        key = self._board_key(root)
+        if key:
+            self._unusable[key] = str(reason or "migration failed").strip()
+            self.invalidate(root)
+
+    def clear_unusable(self, root: Path) -> None:
+        key = self._board_key(root)
+        if key and self._unusable.pop(key, None) is not None:
+            self.invalidate(root)
+
+    def unusable_reason(
+        self, root: Optional[Path], ref: Optional[beads_db.BoardRef] = None,
+    ) -> Optional[str]:
+        """The reason ``root``'s board (or ``ref``'s) is marked unusable."""
+        key = ref.name if ref is not None else self._board_key(root)
+        why = self._unusable.get(key) if key else None
+        if why is None:
+            return None
+        return f"board {key!r} is unusable: {why}"
+
     def _serve_url_of(self, root: Path) -> Optional[str]:
         """The ``bd serve`` URL configured for ``root``'s board, or ``None``."""
         ref = self.ref_for(root)
@@ -3037,6 +3081,8 @@ class Board:
         remote backend that happens to grow a method of the same name does
         not route the scan through it.
         """
+        if self.unusable_reason(root):
+            return None
         backend = self.backend_for(root)
         if getattr(backend, "transport", None) != "local":
             return None
