@@ -2188,13 +2188,13 @@ class Board:
         #: (claunch-nw6b1, A'). Read per call, like :attr:`_remote_for`;
         #: no entry keeps the board on the ``br`` path.
         self._bd_serve_for = bd_serve_for or beads_db.bd_serve_url
-        #: ``board key -> why it is unusable`` (claunch-nw6b1, decision 2:
+        #: ``board database path -> (board name, why it is unusable)`` (claunch-nw6b1, decision 2:
         #: "start, but mark the board unusable"). A marked board refuses
         #: every read and write with that reason instead of answering from
         #: a half-migrated database; every other board is untouched.
         #: MECHANISM ONLY in this round -- the migration runner that sets it
         #: on failure is phase P3, and setting it there is P3's done test.
-        self._unusable: Dict[str, str] = {}
+        self._unusable: Dict[str, Tuple[str, str]] = {}
         if isinstance(self._backend, LocalBackend):
             self._backend.serve_url_for = self._serve_url_of
         #: ``board name -> the relay machine hosting it``, or ``None`` when
@@ -3035,9 +3035,8 @@ class Board:
         cache[key] = (now, out)
         return out
 
-    def _board_key(self, root: Optional[Path]) -> Optional[str]:
-        ref = self.ref_for(root) if root is not None else None
-        return ref.name if ref is not None else (str(root) if root else None)
+    def _board_ref(self, root: Optional[Path]) -> Optional[beads_db.BoardRef]:
+        return self.ref_for(root) if root is not None else None
 
     def mark_unusable(self, root: Path, reason: str) -> None:
         """Refuse every call to ``root``'s board, naming ``reason``.
@@ -3046,25 +3045,34 @@ class Board:
         mark would otherwise keep answering from the database the mark says
         not to trust.
         """
-        key = self._board_key(root)
-        if key:
-            self._unusable[key] = str(reason or "migration failed").strip()
+        # Keyed by the database FILE, because that is the unit a migration
+        # converts. Not by the board name: every unregistered repository
+        # resolves to the default board's name (beads_db.ref_for_root's
+        # default branch), so a name key marked every such board at once
+        # (measured, claunch-nw6b1). Not by directory name either -- this
+        # changes no rule of what a board is called or where it is filed
+        # (plain_ref's rule stands); it only stops the mark from spreading.
+        ref = self._board_ref(root)
+        if ref is not None:
+            self._unusable[ref.db] = (
+                ref.name, str(reason or "migration failed").strip())
             self.invalidate(root)
 
     def clear_unusable(self, root: Path) -> None:
-        key = self._board_key(root)
-        if key and self._unusable.pop(key, None) is not None:
+        ref = self._board_ref(root)
+        if ref is not None and self._unusable.pop(ref.db, None) is not None:
             self.invalidate(root)
 
     def unusable_reason(
         self, root: Optional[Path], ref: Optional[beads_db.BoardRef] = None,
     ) -> Optional[str]:
         """The reason ``root``'s board (or ``ref``'s) is marked unusable."""
-        key = ref.name if ref is not None else self._board_key(root)
-        why = self._unusable.get(key) if key else None
-        if why is None:
+        ref = ref if ref is not None else self._board_ref(root)
+        hit = self._unusable.get(ref.db) if ref is not None else None
+        if hit is None:
             return None
-        return f"board {key!r} is unusable: {why}"
+        name, why = hit
+        return f"board {name!r} is unusable: {why}"
 
     def _serve_url_of(self, root: Path) -> Optional[str]:
         """The ``bd serve`` URL configured for ``root``'s board, or ``None``."""

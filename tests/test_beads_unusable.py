@@ -108,3 +108,23 @@ def test_clearing_the_mark_restores_the_board(repo, other):
 
 def test_unusable_is_a_beads_error_so_every_existing_catch_sees_it():
     assert issubclass(beads_mod.BeadsUnavailable, cli_beads.BeadsError)
+
+
+def test_two_unregistered_boards_share_a_name_but_not_a_database(repo, other):
+    """Why the mark is keyed by the database file. If a later edit keys it
+    by name again, the two tests above and this one go red together."""
+    from claude_launcher import beads_db
+    a, b = beads_db.ref_for_root(repo), beads_db.ref_for_root(other)
+    assert a.name == b.name == beads_db.DEFAULT_BOARD
+    assert a.db != b.db
+
+
+def test_marking_one_unregistered_board_leaves_the_other_usable(repo, other):
+    br, board = _two_boards(repo, other)
+    board.mark_unusable(repo, WHY)
+    assert board.unusable_reason(repo)
+    assert board.unusable_reason(other) is None
+    board.mark_unusable(other, "second")
+    board.clear_unusable(repo)
+    assert board.unusable_reason(repo) is None
+    assert "second" in board.unusable_reason(other)
