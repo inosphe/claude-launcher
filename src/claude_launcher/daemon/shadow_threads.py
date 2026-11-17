@@ -26,6 +26,12 @@ and writes as the qualified guest.
 
 Both are switched by ``daemon.shadow_threads`` (on unless false) on the
 daemon that keeps the thread and on the daemon that hosts the guest.
+``daemon.shadow_input`` does not gate them (claunch-e3j7m): that switch is
+for the session line a peer types unframed (``/peer/shadow/line``), while a
+thread block is framed. The guest's daemon builds the frame itself
+(:func:`framed_block`): its own head line naming the thread and the daemon
+the block came from, and the peer's text below it only as quoted lines, so
+nothing a peer sends can open a block of its own in the session.
 
 Not crossing: creating a thread, answering a thread_ask, attachments (their
 ``path`` is cut, ``shadow.thread_cut``), the person's read mark, closing,
@@ -103,6 +109,54 @@ def _text_of(body: dict) -> Optional[str]:
 def _reply_to(body: dict) -> Optional[str]:
     r = body.get("reply_to")
     return str(r).strip() if isinstance(r, str) and r.strip() else None
+
+
+#: The prefix of every line of a peer's block as the guest's daemon types
+#: it (:func:`framed_block`).
+RELAY_QUOTE = "  | "
+
+
+def _one_line(value, limit: int = thread_store.MAX_TITLE) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def framed_block(machine: str, meta: dict, text: str, *, removed: bool = False) -> str:
+    """The block a guest's daemon types for a thread of daemon ``machine``
+    (claunch-e3j7m). The head line is this daemon's -- the thread id, title
+    and owner from the peer are folded onto one line -- and every line the
+    peer sent is quoted under it, so a peer cannot type a line that starts a
+    ``[claunch ...]`` block of its own."""
+    tid = _one_line(meta.get("id"), 80)
+    title = _one_line(meta.get("title")).replace('"', "'")
+    owner = _one_line(meta.get("session"), 80)
+    what = ("says you were removed as a guest" if removed
+            else "sent this for you as a guest")
+    head = (f"[claunch thread {tid} \"{title}\"] (relayed from daemon {_one_line(machine, 80)}) "
+            f"Daemon {_one_line(machine, 80)}, which keeps this thread"
+            + (f" of session {owner}" if owner else "") + f", {what}:")
+    lines = (text or "").splitlines() or ["(empty)"]
+    return "\n".join([head, *(RELAY_QUOTE + line for line in lines)])
+
+
+def known_machines(app) -> set[str]:
+    """Every other daemon this one knows on any mesh: a link's far end or the
+    daemon a member runs on. A qualified mention ``@<s>@<machine>`` names a
+    remote session only when ``machine`` is one of these (claunch-e3j7m) --
+    ``@bob@example.com`` is an e-mail address, not a mention."""
+    mm = app.get("mesh")
+    if mm is None:
+        return set()
+    out: set[str] = set()
+    try:
+        for mesh in mm.list():
+            out.update(str(m) for m in (mesh.links or {}))
+            for member in mesh.members.values():
+                machine = mm.host_machine(mesh, member)
+                if machine:
+                    out.add(machine)
+    except Exception:  # noqa: BLE001 -- a roster that cannot be read knows nobody
+        log.info("threads: could not read the mesh roster for mentions", exc_info=True)
+    return out
 
 
 def remote_guests(thread: dict) -> list[str]:
@@ -424,7 +478,8 @@ def install(app, core: dict) -> None:
                                         status=str(meta.get("status") or "open"))
             except thread_store.ThreadError as exc:
                 return _json_error(400, str(exc))
-        delivered = await asyncio.to_thread(core["deliver"], session, text)
+        block = framed_block(machine, meta, text, removed=body.get("removed") is True)
+        delivered = await asyncio.to_thread(core["deliver"], session, block)
         return web.json_response({"delivered": bool(delivered)})
 
     r = app.router

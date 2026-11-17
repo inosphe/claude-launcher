@@ -920,6 +920,8 @@ DAEMON_DEFAULTS = {
     # this daemon's mesh members from their remote-shadow view
     # (daemon/shadow.py). Viewing -- the card and the output-only terminal --
     # is not switchable: it is what sharing a mesh with that daemon means.
+    # A thread block from a peer is framed by this daemon and is switched by
+    # shadow_threads below, not by this key (claunch-e3j7m).
     # Read LIVE on every request.
     "shadow_input": True,
     # Whether that operator may read those members' transcripts -- the

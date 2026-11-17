@@ -106,6 +106,10 @@ of delivered (daemon/threads_api.session_mentions, threads/store.py
 ``parse_mentions``). ``@user`` (claunch-ikcvw) names the person reading the
 thread and no session: a guest writes it to answer the user alone, and a
 message carrying only ``@user`` is typed into nobody, the owner included.
+``@<session>@<daemon>`` names a session of another daemon (claunch-zh0l8);
+it counts as a mention only when it is a guest of the thread or names a
+daemon this one knows on a mesh, so an e-mail address like
+``@bob@example.com`` is no mention at all (claunch-e3j7m).
 
 Fork mode (claunch-uaxp8). ``fork: true`` on open starts the thread in a
 COPY of the session's conversation: the daemon quick-forks the session
@@ -775,6 +779,16 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         owner = thread["session"]
         guests = [g["session"] for g in thread.get("guests") or []]
         everyone = [owner, *guests]
+        # A qualified token is a mention only when it names a guest of this
+        # thread or a session of a daemon this one knows; any other
+        # ``@a@b.c`` is an e-mail address and no mention at all -- it is not
+        # reported and does not cancel the no-mention default
+        # (claunch-p9wes.1.1, claunch-e3j7m).
+        if any(thread_store.split_remote(t) and t not in everyone for t in tokens):
+            known = shadow_threads.known_machines(app)
+            tokens = [t for t in tokens
+                      if not thread_store.split_remote(t) or t in everyone
+                      or thread_store.split_remote(t)[1] in known]
         all_named = thread_store.MENTION_ALL in tokens
         # ``@user`` is the user even when a session of this thread is named
         # ``user`` (claunch-ikcvw): the alias is reserved, so it never names
