@@ -3721,15 +3721,36 @@ class RunEventClock:
         (claunch-5aysr). Runs in scan()'s thread: it only reads. Nothing is
         queued while no reviewer child is alive, so a run that waits an hour
         in settle costs one children read per pass after its reviewer is
-        gone. A reviewer with an open ask addressed to it is kept for this
-        pass -- it is mid-answer, and the next pass looks again."""
+        gone.
+
+        Two kinds of reviewer are kept for this pass:
+
+        * one with an open ask addressed to it -- it is mid-answer, and the
+          next pass looks again;
+        * one a person marked with ``claunch keep-alive <name> on``
+          (``sdef.keep_alive``, claunch-settle-keepalive-reviewer-jxd57).
+          The flag is a person's standing "leave this session alone", and the
+          settle reap is the moment it would otherwise be spent without the
+          person asking. The exemption belongs to this reap only: the
+          kill-on-end points keep their own rule (claunch-472wq.1 -- a done
+          run's reviewers go even when their driver is keep-alive), and only
+          ``keep-alive off`` brings a kept reviewer back into this reap.
+
+        The kept set is read here, in the scan pass, not beside the kill;
+        a flag flipped between the two is honoured by the next pass."""
         reviewers = self._reviewer_children(driver)
         if not reviewers:
             return
         keep = set()
+        for name in reviewers:
+            child = self._live(name)
+            if child is not None and getattr(child.sdef, "keep_alive", False):
+                keep.add(name)
         try:
             from ..cflow2 import asks as cflow2_asks
             for name in reviewers:
+                if name in keep:
+                    continue
                 if cflow2_asks.pending_for(name):
                     keep.add(name)
         except Exception:  # noqa: BLE001 -- unreadable asks: keep them all
@@ -3779,7 +3800,9 @@ class RunEventClock:
         waits for a person, claunch-5aysr) -- at four moments: when the run
         is in its settle phase (:func:`settle_signalled` -- not once it has
         moved back into its rounds -- the reviewer kept
-        while an ask is still addressed to it), right
+        while an ask is still addressed to it, or while a person has marked
+        it keep-alive; that exemption is this moment's only, see
+        :meth:`_queue_settle_reap`), right
         before the kill-on-end of a done run's driver, when that kill is
         withheld (keep-alive, respawned by a person) because the run is done
         all the same, and when the parent exits for any other reason
