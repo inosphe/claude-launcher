@@ -1823,7 +1823,14 @@ globalThis.ThreadsPane = (() => {
     field.placeholder = type === "text" ? "답변을 입력하세요" : "덧붙일 말 (선택)";
     field.value = askDrafts.get(draftKey) || "";
     field.setAttribute("aria-label", "질문에 대한 답변");
-    field.addEventListener("input", () => askDrafts.set(draftKey, field.value));
+    field.addEventListener("input", () => {
+      askDrafts.set(draftKey, field.value);
+      const empty = !field.value.trim();
+      const rediscuss = buttons.querySelector(".th-ask-rediscuss");
+      if (rediscuss) rediscuss.disabled = busy || empty;
+      const send = type === "text" && buttons.querySelector(".th-ask-btn");
+      if (send) send.disabled = busy || empty;
+    });
     field.addEventListener("keydown", (e) => {
       if (sendKey(e) && type === "text" && field.value.trim()) {
         e.preventDefault();
