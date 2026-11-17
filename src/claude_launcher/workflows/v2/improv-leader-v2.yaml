@@ -139,6 +139,21 @@ fragments:
       enqueue-landing은 skipped다). 리더가 `flow_collection`(action push,
       collection landing)으로 직접 넣는다: issue, branch(`<remote>/<브랜치>`),
       tip(40자 sha), requested_by.
+    · 메시로 온 착지 요청(원격 워커의 것이든, 다른 세션이 워커 대신 전한
+      중계 요청이든)은 push 전에 `flow_collection`(action list, collection
+      landing)으로 같은 issue의 행이 이미 있는지 본다. 이 큐의 key는 issue이고
+      push는 같은 key의 행을 통째로 교체하며 status를 requested로 되돌린다
+      — 워커의 enqueue-landing이 이미 넣은 행이 있으면 그 branch·tip·review가
+      메시지에서 옮겨 적은 값으로 덮인다(round 860, th-7397df: 2건이 덮였고
+      1건은 branch가 추측값으로 적혔다). list는 key 인자가 없으므로
+      collection을 지정해 받은 items에서 issue로 그 행을 찾는다.
+      - 행이 없다: 위 필드로 push한다.
+      - 행이 있고 필드가 메시지와 같다: push하지 않는다. 할 일이 없다.
+      - 행이 있고 필드가 어긋난다(tip이 다르다 등): push하지 않는다. 어느
+        쪽이 맞는지 워커의 보드 코멘트(`LANDING REQUEST @ <tip>`)와 브랜치
+        tip으로 확인한 뒤, 틀린 필드만 `flow_collection`(action set, key
+        <issue>, fields {...})으로 고친다. 확인이 서지 않으면 고치지 않고
+        워커에게 묻는다.
     · rebase 기준은 언제나 `<remote>/<base>`로 지시한다.
   remote-sync: |
     ── 원격 동기화 (remote_sync=${data.inputs.remote_sync}, claunch-z4yqk) ──
