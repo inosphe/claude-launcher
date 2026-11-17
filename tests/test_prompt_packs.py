@@ -52,8 +52,9 @@ def test_the_catalog_ships_the_packs_and_the_default_packs():
 
 def test_the_non_pytest_pack_is_opt_in_and_only_pointed_at(home):
     # claunch-ersj2.2: the `claunch window run` guidance ships as its own
-    # pack, chosen at creation, never a default; common.md and the worker
-    # canonical name it without carrying its body.
+    # pack, never a default for every workspace (a workspace whose root shows
+    # it tests without pytest gets it through prompt_packs.detected_for);
+    # common.md and the worker canonical name it without carrying its body.
     pack = prompt_packs.shipped("non-pytest-project")
     assert "claunch window run" in pack.body
     assert not prompt_packs.is_on_demand("non-pytest-project")
