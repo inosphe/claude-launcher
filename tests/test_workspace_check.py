@@ -522,9 +522,25 @@ def test_the_long_path_prefix_is_taken_off_before_comparing(gate, repos, capsys)
     assert "[ok  ] issue" in capsys.readouterr().out
 
 
-#: ``source_repo_path`` as another machine's ``br`` wrote it -- 1351 of 3087
-#: rows on the claunch board carry exactly this (claunch-workspace-check-issue-axis-fails-on-foreign-sour-tgvri, 11-13 comment).
-FOREIGN_BOARD = "\\\\?\\F:\\works\\claude-launcher"
+#: ``source_repo_path`` in the shape another machine's ``br`` writes it --
+#: 1351 of 3087 rows on the claunch board carry ``\\?\F:\works\claude-launcher``
+#: (claunch-workspace-check-issue-axis-fails-on-foreign-sour-tgvri, 11-13
+#: comment). That real path IS a directory on the Windows host that minted
+#: those rows, where the suite also runs, so the constant keeps the shape
+#: (long-path prefix, drive letter) but names a directory no host has.
+FOREIGN_BOARD = "\\\\?\\F:\\no-such-machine-tgvri\\claude-launcher"
+
+
+def _foreign(board: str) -> str:
+    """Skip, not fail, on a host where ``board`` happens to be a directory.
+
+    The tests below are about a path that is *not* a directory here; on a host
+    where it is one, they would measure the other branch of ``_local_dir``.
+    """
+    bare = board[len("\\\\?\\"):] if board.startswith("\\\\?\\") else board
+    if os.path.isabs(bare) and os.path.isdir(bare):
+        pytest.skip(f"{bare} is a directory on this host")
+    return board
 
 
 @pytest.mark.parametrize("board", [
@@ -543,7 +559,7 @@ def test_issue_axis_foreign_source_path_is_unmeasurable(gate, repos, capsys, boa
     """
     gate({
         "/api/sessions/s1": _session(repos["mine"]),
-        "/api/beads/claunch-aaaaa": _issue(repos["mine"], name="elsewhere", known=False, board=board),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"], name="elsewhere", known=False, board=_foreign(board)),
         "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 0
@@ -561,7 +577,7 @@ def test_issue_axis_foreign_source_path_defers_to_the_registered_workspace(gate,
     """
     gate({
         "/api/sessions/s1": _session(repos["mine"]),
-        "/api/beads/claunch-aaaaa": _issue(repos["mine"], board=FOREIGN_BOARD),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"], board=_foreign(FOREIGN_BOARD)),
         "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 0
@@ -593,7 +609,7 @@ def test_issue_axis_foreign_source_path_with_nothing_else_is_exit_2(gate, repos,
     gate({
         "/api/sessions/s1": workspace_check.daemon_client.DaemonClientError("no record"),
         "/api/beads/claunch-aaaaa": _issue(repos["mine"], name="elsewhere", known=False,
-                                           board=FOREIGN_BOARD),
+                                           board=_foreign(FOREIGN_BOARD)),
         "/api/sessions": _sessions(),
     })
     assert _run(workspace_check, cwd=repos["mine"], issue="claunch-aaaaa") == 2
