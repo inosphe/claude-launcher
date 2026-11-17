@@ -82,6 +82,28 @@ def test_only_a_milestone_spec_with_a_workspace_is_queued():
     assert milestone_queue.parse("spec: [", "ws")[0] is None
 
 
+def test_a_spec_that_would_start_sessions_is_not_queued():
+    # The turn starts without a person, so nothing it imports may spawn.
+    assert milestone_queue.parse(_text())[0] is not None
+    with_agent = copy.deepcopy(milestone_spec())
+    with_agent["workspace"] = "ws"
+    with_agent["agents"] = [{"id": "w1", "role": "worker", "task": "x", "parent": "none"}]
+    doc, errs = milestone_queue.parse(yaml.safe_dump(with_agent, sort_keys=False))
+    assert doc is None and "must not declare agents (w1)" in errs[0]
+    for mode in ("own", "shared", "ask"):
+        led = copy.deepcopy(milestone_spec())
+        led["workspace"] = "ws"
+        led["leader"] = {"mode": mode}
+        doc, errs = milestone_queue.parse(yaml.safe_dump(led, sort_keys=False))
+        assert doc is None and "leader.mode: none" in "".join(errs), (mode, errs)
+    # No leader block at all: workspec defaults the mode to ``ask``.
+    bare = copy.deepcopy(milestone_spec())
+    bare["workspace"] = "ws"
+    bare.pop("leader")
+    doc, errs = milestone_queue.parse(yaml.safe_dump(bare, sort_keys=False))
+    assert doc is None and "leader.mode: none" in "".join(errs), errs
+
+
 def test_move_reorders_only_the_queued_rows(home):
     q = milestone_queue.MilestoneQueue()
     _queued(q, "a-m1", "b-m1", "c-m1")
@@ -254,6 +276,37 @@ def test_queue_routes_refuse_an_agent_and_a_bad_spec(home, tmp_path):
         assert got["rows"] == []
 
     _go(_app(_board(tmp_path), fleet_proposals.FleetProposals()), scenario)
+
+
+def test_the_enqueue_route_refuses_a_spec_that_would_spawn(home, tmp_path):
+    # Reviewer @ 52e970ccd: an ``agents`` spec, or one with no ``leader``
+    # block (workspec defaults it to ``ask``), must be refused at upload --
+    # 400, no row, and the backend never spawns or joins anything.
+    _workspace(tmp_path)
+    backend = FakeBackend()
+    app = web.Application()
+    fleet_api.install(app, backend=lambda *a, **k: backend,
+                      proposals=fleet_proposals.FleetProposals(),
+                      board=lambda _d: _board(tmp_path), http_probe=_ok_http,
+                      queue_timer=False)
+    with_agent = yaml.safe_load(_text())
+    with_agent["agents"] = [{"id": "w1", "role": "worker", "task": "x", "parent": "none"}]
+    no_leader = yaml.safe_load(_text())
+    no_leader.pop("leader", None)
+
+    async def scenario(client, app):
+        for doc, says in ((with_agent, "must not declare agents"),
+                          (no_leader, "leader.mode: none")):
+            r = await client.post("/api/fleet/milestone-queue",
+                                  json={"yaml": yaml.safe_dump(doc, sort_keys=False)})
+            body = await r.json()
+            assert r.status == 400 and says in str(body), body
+        await app["milestone_queue_tick"]()
+        got = await (await client.get("/api/fleet/milestone-queue")).json()
+        assert got["rows"] == []
+        assert not [c for c in backend.calls if c[0] in ("spawn", "join")], backend.calls
+
+    _go(app, scenario)
 
 
 def test_move_remove_and_next_routes(home, tmp_path):

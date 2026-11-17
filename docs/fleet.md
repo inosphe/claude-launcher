@@ -279,7 +279,7 @@ actions:
 | `POST /api/fleet/proposals/{id}/withdraw` | 제안한 세션의 철회 `{session}` |
 | `POST /api/fleet/import-proposal` | `{name, workspace, project, profile}` → import 한 마일스톤 명세의 실행 제안. `{status: filed\|skipped\|refused, why, epic, ...}`(7a절). `claunch spec import` 가 부른다 |
 | `GET /api/fleet/milestone-queue` | 마일스톤 대기열 `{rows, wait}`(7b절). 행에는 명세 원문이 없고 `size` 만 있다 |
-| `POST /api/fleet/milestone-queue` | `{yaml, workspace?, profile?, filename?}` → 대기열 끝에 넣는다. 마일스톤 명세가 아니거나 검사 실패면 400, 같은 이름이 대기·실행 중이거나 그 에픽의 스케줄러가 돌면 409, 에이전트는 403(`permissions.spec.import`) |
+| `POST /api/fleet/milestone-queue` | `{yaml, workspace?, profile?, filename?}` → 대기열 끝에 넣는다. 마일스톤 명세가 아니거나 검사 실패거나 세션을 세우는 명세(agents, leader.mode ≠ none)면 400, 같은 이름이 대기·실행 중이거나 그 에픽의 스케줄러가 돌면 409, 에이전트는 403(`permissions.spec.import`) |
 | `POST /api/fleet/milestone-queue/{id}/move` | `{to: up\|down\|<index>}` 대기 중인 행끼리 순서를 바꾼다. 시작한 행은 409 |
 | `DELETE /api/fleet/milestone-queue/{id}` | 행을 뺀다. `starting`·`running` 은 409. 보드에는 아무것도 쓰지 않는다 |
 | `POST /api/fleet/milestone-queue/next` | 「다음 시작」: 실행 중인 행을 끝남으로 두고 다음 행을 시작한다 |
@@ -370,6 +370,10 @@ name·prefix·params·profiles·models·default_profile), 이유(`reason`)로 �
 
 - 저장: `<런처 홈>/fleet/milestone-queue.json`(`daemon/milestone_queue.py`). 올릴 때는
   `/api/spec/check` 와 같은 검사만 하고 보드에 쓰지 않는다. 순서 변경·빼기도 보드에 흔적이 없다.
+- 받는 명세: `planner` 블록이 있고 `leader.mode: none` 이며 `agents` 가 없는 명세만 받는다
+  (그 밖은 400). 차례는 사람 없이 시작되므로, import 가 세션을 만들거나(agents, `own` 리더)
+  리더를 고르게 하는(`ask`, `shared`) 명세는 사람이 고르지 않은 시각에 사람의 권한으로 세션을
+  세우게 된다. 그런 명세는 `#/spec` 에서 직접 import 한다.
 - 차례: 데몬이 60초마다(그리고 넣기·「다음 시작」 직후) 맨 앞을 본다. 실행 중인 행의 마일스톤이
   `milestone.state` 의 `next == done`(모든 범위와 「한 판 확인」 닫힘)이면 그 행을 `done` 으로
   두고 다음 `queued` 행을 시작한다. 대기열 밖에서 시작한 마일스톤 스케줄러가 살아 있으면 맨 앞은

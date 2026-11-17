@@ -114,6 +114,19 @@ def parse(text, workspace: str = "") -> Tuple[Optional[dict], List[str]]:
     if not doc.get("planner"):
         return None, ["only a milestone spec (with a 'planner' block) can be queued; "
                       "import other specs on #/spec"]
+    # The queue starts a turn without a person (d-auto: it imports and files a
+    # proposal, it never launches). A spec that would start sessions on import
+    # -- agents, or a leader it spawns or joins -- would do exactly that, under
+    # the person's authority, at a moment nobody chose (claunch-ptgkg review).
+    agents = [a.get("id", "?") for a in workspec._list(doc, "agents")]
+    if agents:
+        return None, [f"a queued milestone spec must not declare agents ({', '.join(agents)}): "
+                      "its turn starts without a person, so it may not spawn sessions; "
+                      "the Fleet proposal is the launch"]
+    mode = (doc.get("leader") or {}).get("mode", "ask")
+    if mode != "none":
+        return None, [f"a queued milestone spec needs leader.mode: none (it has {mode!r}): "
+                      "its turn starts without a person to choose or start a leader"]
     chosen = str(workspace or "")
     named = str(doc.get("workspace") or "")
     if chosen and named and chosen != named:
