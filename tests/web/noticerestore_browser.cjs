@@ -1,0 +1,197 @@
+/* Entering the page puts back the cards that were standing when the reader
+   left, and nothing else (claunch-q9hod). claunch-0a5nk.1.1 put up no card at
+   all for what was already there, which kept the corner from filling at once
+   and also emptied the stack the reader was working through on every reload.
+   The daemon keeps which cards are up (POST /api/notices/sync, `standing`).
+
+   Pinned here, in a real browser against the shipped app.js:
+   1. a request on the standing list comes back as a card; one the first
+      answer lists that is not on it stays quiet (history, bell); one on the
+      list that is no longer pending builds nothing;
+   2. a sticky notice on the list comes back; one not on it is history only;
+   3. a card that goes up is sent as `up`, and × sends `down`;
+   4. a list that arrives after the kind's first answer still lets its
+      request back (the order of the answers does not decide);
+   5. a daemon whose sync answers without the list leaves the page as
+      claunch-0a5nk.1.1 had it: no card for what was there.
+
+   The fixture holds /api/daemon, which is the answer boot() waits on: while
+   it is held the page is in its loading window. */
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+const { chromium } = require("playwright");
+const { safeListen } = require("./safe_listen.cjs");
+const root = path.join(__dirname, "../../src/claude_launcher/web/static");
+
+let daemonHeld = true;
+const daemonWaiters = [];
+let syncHeld = false;
+const syncWaiters = [];
+let standing = [];          // what the fixture's sync answers; null: no field
+const sent = [];            // standing changes the page posted
+function holdDaemon() { daemonHeld = true; daemonWaiters.length = 0; }
+function releaseDaemon() {
+  daemonHeld = false;
+  while (daemonWaiters.length) daemonWaiters.pop()();
+}
+function releaseSync() {
+  syncHeld = false;
+  while (syncWaiters.length) syncWaiters.pop()();
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://fixture");
+  if (url.pathname.startsWith("/api/")) {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      const answer = () => {
+        res.setHeader("Content-Type", "application/json");
+        if (url.pathname === "/api/batch") { res.statusCode = 404; return res.end("{}"); }
+        let data = {};
+        if (url.pathname === "/api/daemon") data = { version: "fixture", boot_id: "test" };
+        else if (url.pathname === "/api/sessions") data = { sessions: [], llm_configured: false };
+        else if (/^\/api\/(profiles|workspaces|mesh|cflow|harnesses|roles)$/.test(url.pathname)) data = [];
+        else if (url.pathname === "/api/notices/sync") {
+          try {
+            const body = JSON.parse(raw || "{}");
+            for (const ch of body.standing || []) sent.push(ch);
+          } catch { /* not JSON: nothing recorded */ }
+          data = { epoch: "e1", seq: 0, changes: [], conflicts: [] };
+          if (standing !== null) data.standing = standing.map((ref) => ({ ref, at: "" }));
+        }
+        res.end(JSON.stringify(data));
+      };
+      if (url.pathname === "/api/daemon" && daemonHeld) { daemonWaiters.push(answer); return; }
+      if (url.pathname === "/api/notices/sync" && syncHeld) { syncWaiters.push(answer); return; }
+      return answer();
+    });
+    return;
+  }
+  const file = path.join(root, url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/static\//, ""));
+  try {
+    res.setHeader("Content-Type", file.endsWith(".js") ? "text/javascript"
+      : file.endsWith(".css") ? "text/css" : "text/html");
+    res.end(fs.readFileSync(file));
+  } catch { res.statusCode = 404; res.end(); }
+});
+
+const press = (label) => ({ label, path: `/api/cflow2/answer/${label}`, body: { option: label } });
+const ask = (id) => ({
+  id, session: "s6261", label: "settle/closure-choice/ask-pose",
+  node: "settle/closure-choice/ask-pose", workflow: "improv-worker-v2",
+  prompt: `문제: ${id} — 이 세션을 끝낼지 정한다.`,
+  presses: ["end", "hold"].map(press),
+});
+
+(async () => {
+  await safeListen(server);
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const errors = [];
+    let page;
+    const load = async () => {
+      holdDaemon();
+      if (page) await page.context().close();
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      page = await ctx.newPage();
+      page.on("pageerror", e => errors.push(String(e)));
+      await page.addInitScript(() => localStorage.setItem("claunch_token:/", "fixture-token"));
+      await page.goto(`http://127.0.0.1:${server.address().port}`);
+      await page.waitForFunction(() => typeof applyRunGate === "function" && !!document.getElementById("notices"));
+      await page.evaluate(() => { window.runGateFeed = () => {}; });
+    };
+    const settle = () => page.evaluate(() => new Promise(done => {
+      let n = 3; const step = () => (--n ? requestAnimationFrame(step) : done());
+      requestAnimationFrame(step);
+    }));
+    const release = async () => {
+      releaseDaemon();
+      await page.waitForFunction(() => booted === true, null, { timeout: 10000 });
+      await settle();
+    };
+    const known = (id) => page.evaluate((rid) => !!notices.get(RUN_GATE_PREFIX + rid), id);
+    const noticeUp = (text) => page.evaluate((t) => [...document.querySelectorAll("#notices .notice")]
+      .some(n => n.textContent.includes(t)), text);
+    const listLoaded = () => page.waitForFunction(() => noticeStanding.loaded === true, null, { timeout: 10000 });
+    // Both feeds of the ask kind answer, so the kind is primed now.
+    const firstAnswer = (recs) => page.evaluate((rs) => {
+      gateFirstLoadPrimeAsk("v1", rs, true);
+      applyRunGate(rs, []);
+    }, recs);
+
+    // 1 + 2. the standing list decides what comes back.
+    standing = ["gate:ask:ask-a", "gate:ask:ask-b", "gate:ask:ask-gone", "key:qa-q1"];
+    sent.length = 0;
+    await load();
+    await listLoaded();
+    await firstAnswer([ask("ask-a"), ask("ask-b"), ask("ask-c"), ask("ask-d")]);
+    await page.evaluate(() => {
+      notify("qa standing", "was up when the reader left", { source: "qa", key: "qa-q1", sticky: true });
+      notify("qa new", "arrived while nobody looked", { source: "qa", key: "qa-q2", sticky: true });
+    });
+    await release();
+    assert.equal(await known("ask-a"), true, "a standing request comes back");
+    assert.equal(await known("ask-b"), true, "and the other one");
+    assert.equal(await known("ask-c"), false, "a request not on the list stays quiet");
+    assert.equal(await known("ask-d"), false, "so does the other one");
+    assert.equal(await known("ask-gone"), false, "a standing ref no longer pending builds nothing");
+    const quiet = await page.evaluate(() => ({
+      history: noticeHistory.some(e => e.gate && e.gate.rid === "ask-c" && e.status === "pending"),
+      pending: (gatePending.ask || []).map(r => String(r.id)).sort(),
+    }));
+    assert.equal(quiet.history, true, "the quiet request is in the history");
+    assert.deepEqual(quiet.pending, ["ask-a", "ask-b", "ask-c", "ask-d"],
+      "every request is still waiting, quiet or not");
+    assert.equal(await noticeUp("qa standing"), true, "a standing notice comes back");
+    assert.equal(await noticeUp("qa new"), false, "a notice not on the list is history only");
+    assert.equal(await page.evaluate(() => noticeHistory.some(e => e.title === "qa new")), true,
+      "and it is in the history");
+
+    // 3. up for what is placed, down for ×.
+    await page.waitForFunction(() => noticeStanding.out.size === 0 && !noticeSync.busy, null, { timeout: 10000 });
+    await page.waitForTimeout(200);
+    const ups = sent.filter(c => c.up).map(c => c.ref);
+    for (const ref of ["gate:ask:ask-a", "gate:ask:ask-b", "key:qa-q1"]) {
+      assert.ok(ups.includes(ref), `${ref} was sent up (${JSON.stringify(ups)})`);
+    }
+    assert.ok(!ups.includes("gate:ask:ask-c"), "a quiet request is not sent up");
+    sent.length = 0;
+    await page.evaluate(() => {
+      const card = notices.get(RUN_GATE_PREFIX + "ask-a");
+      card.node.querySelector(".notice-close").click();
+    });
+    await page.waitForFunction(() => noticeStanding.out.size === 0 && !noticeSync.busy, null, { timeout: 10000 });
+    await page.waitForTimeout(200);
+    assert.deepEqual(sent.filter(c => !c.up).map(c => c.ref), ["gate:ask:ask-a"], "× sent ask-a down");
+
+    // 4. the list arrives after the kind's first answer.
+    standing = ["gate:ask:ask-late"];
+    syncHeld = true;
+    await load();
+    await firstAnswer([ask("ask-late"), ask("ask-other")]);
+    await settle();
+    assert.equal(await known("ask-late"), false, "before the list, the first answer is quiet");
+    releaseSync();
+    await listLoaded();
+    await release();
+    assert.equal(await known("ask-late"), true, "the late list lets its request back");
+    assert.equal(await known("ask-other"), false, "and only that one");
+
+    // 5. a daemon without the list: nothing comes back.
+    standing = null;
+    await load();
+    await listLoaded();
+    await firstAnswer([ask("ask-a")]);
+    await release();
+    assert.equal(await known("ask-a"), false, "no list, no card for what was there");
+
+    assert.deepEqual(errors, [], `no page errors: ${errors.join(" | ")}`);
+    console.log("noticerestore_browser: ok");
+  } finally {
+    await browser.close();
+    server.close();
+  }
+})().catch((e) => { console.error(e); process.exitCode = 1; });

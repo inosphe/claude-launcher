@@ -840,6 +840,7 @@ BROWSER_CHECKS = [
         "noticewrap_browser.cjs",
         "noticefold_browser.cjs",
         "noticeload_browser.cjs",
+        "noticerestore_browser.cjs",
         "noticestack_browser.cjs",
         "noticehead_browser.cjs",
         "noticephonefold_browser.cjs",

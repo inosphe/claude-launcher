@@ -70160,6 +70160,16 @@ function notify(title, sub, opts) {
     o.routine ? { read: true } : {}
   ));
   if (remote && (remote.dismissed || remote.read === true)) return null;
+  // A card that was standing when the reader last left (claunch-q9hod): the
+  // loading window and the first-answer rule below put up nothing for what
+  // was already there, and that is what emptied the stack on every reload.
+  // The daemon's standing list names the cards that were up and not put
+  // away; those, and only those, come back. Everything else that was already
+  // there still goes to the history alone, so there is no burst.
+  const standRef = typeof noticeStandingRefOf === "function"
+    ? noticeStandingRefOf(key, o, source) : "";
+  const restoring = !!standRef && typeof noticeStandingTake === "function"
+    && noticeStandingTake(standRef);
   // A notice the page found already standing when it opened: the row above
   // is the record, and no card goes up (claunch-0a5nk.1.1.1). This is what
   // the loading window below does for a notice raised while the page was
@@ -70168,12 +70178,12 @@ function notify(title, sub, opts) {
   // the caller records its own signature for the row it put down, so the
   // next poll does not put the card up a few seconds later; only a change in
   // what an alert says raises a card after this.
-  if (o.historyOnly) return rec;
+  if (o.historyOnly && !restoring) return rec;
   // Raised while the page is still loading: it was there before the page
   // was, so it goes to the history only and puts up no card
   // (claunch-0a5nk.1.1). The row above is the record. Guarded: reduced
   // harnesses slice notify() without the hold.
-  if (typeof noticeCardsHeld !== "undefined" && noticeCardsHeld) return null;
+  if (typeof noticeCardsHeld !== "undefined" && noticeCardsHeld && !restoring) return null;
   // With the history panel open the notice goes to the panel only: no card
   // now, and none left behind to pop up once the panel closes (claunch-k2khb).
   if (noticePanelOpen()) return null;
@@ -70189,6 +70199,7 @@ function notify(title, sub, opts) {
   // (claunch-lolft): the page it is drawn on is the one the bars belong to.
   placeNoticeStrip();
   const node = el("div", "notice" + (o.kind ? ` ${o.kind}` : ""));
+  if (standRef) node.__noticeStandRef = standRef;
   // A click on the card goes where it points; × only puts it away
   // (claunch-x76l8). The history keeps the row either way.
   // `dismissable: false` is for a card that has to stay read even when it is
@@ -70236,7 +70247,7 @@ function notify(title, sub, opts) {
   return node;
 }
 
-function dismissNotice(key) {
+function dismissNotice(key, opts) {
   const rec = notices.get(key);
   if (!rec) return;
   notices.delete(key);
@@ -70250,6 +70261,13 @@ function dismissNotice(key) {
   // the page yet, and the release that puts held cards up must not revive
   // one that was put away while it waited (claunch-zrf3n).
   if (rec.node) rec.node.__noticeDropped = true;
+  // Put away or settled: it is no longer standing anywhere (claunch-q9hod).
+  // Leaving the page is not this call, so the list keeps what was up.
+  // `keep` is for a card taken down by this browser's view alone (a kind
+  // hidden in settings): it is still standing for the other devices.
+  if (rec.node && !(opts && opts.keep) && typeof noticeStandingSend === "function") {
+    noticeStandingSend(noticeStandingRefOfNode(rec.node), false);
+  }
   if (rec.node && rec.node.parentNode) rec.node.parentNode.removeChild(rec.node);
   if (typeof noticeHeadSync === "function") noticeHeadSync();
 }
@@ -70960,8 +70978,9 @@ function noticeFoldScan() {
 function noticeCardAdd(host, node, at, opts) {
   // Delete stays reachable when the card's secondary actions are folded.
   const hide = typeof node.querySelector === "function" && node.querySelector(".gate-hide");
+  // The gate a card answers, read by Delete below and by the standing list.
+  if (hide && hide.__noticeGate) node.__noticeGate = hide.__noticeGate;
   if (hide && hide.__noticeGate && !node.querySelector(".notice-close")) {
-    node.__noticeGate = hide.__noticeGate;
     const close = el("button", "notice-close", "×");
     close.type = "button";
     close.ariaLabel = "Delete notification";
@@ -71240,6 +71259,10 @@ function noticeCardPlace(host, node, at, opts) {
   // counting it — and it is not dropped: unmute brings it back. A card that
   // was already standing when mute was pressed stays where it is (the
   // recommended answer to the mute scope decision).
+  // On the page, here or in the muted box: standing (claunch-q9hod).
+  if (typeof noticeStandingSend === "function") {
+    noticeStandingSend(noticeStandingRefOfNode(node), true);
+  }
   const muted = typeof noticeMuted === "function" && noticeMuted();
   const box = muted ? noticeMutedHost() : null;
   if (box) {
@@ -71801,6 +71824,10 @@ async function noticeSyncTick() {
   noticeSync.busy = true;
   const sent = new Map(noticeSync.out);
   noticeSync.out.clear();
+  // Guarded: harnesses slice the sync without the standing block below.
+  const standing = typeof noticeStanding === "undefined" ? null : noticeStanding;
+  const stood = new Map(standing ? standing.out : []);
+  if (standing) standing.out.clear();
   try {
     const resp = await api("/api/notices/sync", {
       method: "POST",
@@ -71811,6 +71838,7 @@ async function noticeSyncTick() {
           const r = noticeSync.remote.get(id);
           return Object.assign({ id }, c, { base: (r && r.read_seq) || 0 });
         }),
+        standing: [...stood].map(([ref, up]) => ({ ref, up })),
       }),
     });
     // A daemon from before this route: stay local, as the page always was.
@@ -71828,14 +71856,140 @@ async function noticeSyncTick() {
     }
     noticeSyncApply(doc.conflicts);
     noticeSyncApply(doc.changes);
+    // A daemon from before the standing list answers without it: an empty
+    // list, so nothing comes back, as before (claunch-q9hod).
+    if (standing) noticeStandingLoaded(Array.isArray(doc.standing) ? doc.standing : []);
   } catch {
     // Offline or refused: what was not sent goes out with the next request,
     // behind anything changed here since.
     for (const [id, c] of sent) {
       noticeSync.out.set(id, Object.assign(c, noticeSync.out.get(id) || {}));
     }
+    for (const [ref, up] of stood) {
+      if (!standing.out.has(ref)) standing.out.set(ref, up);
+    }
   } finally {
     noticeSync.busy = false;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* standing cards — what was up when the reader left (claunch-q9hod)    */
+/* ------------------------------------------------------------------ */
+/* A page that opens put up no card for anything already there
+   (claunch-0a5nk.1.1): that kept the corner from filling at once, and it
+   also emptied the stack the reader was working through on every reload.
+   The cards that were up and not yet put away are kept on the daemon's
+   standing list (daemon/notice_sync.py), the reader's answer on where it
+   lives, so another device puts them back too. On opening, those cards
+   come back and nothing else does: a request or notice that arrived while
+   nobody looked still goes to the bell and the history alone.
+
+   Each card is written by itself -- `up` when it is placed (noticeCardPlace,
+   the muted box included), `down` when it is taken down (dismissNotice: ×,
+   a click, Hide, Delete, Remind, the panel opened, the request settled).
+   Leaving the page writes nothing. No page replaces the list, so two
+   devices add up instead of overwriting each other.
+
+   Only cards that stay until someone acts are on it: a gate card, and a
+   sticky notice of a kind the reader works through (NOTICE_STANDING_SOURCES).
+   A card that goes by itself after a few seconds, or one about this page's
+   own state (the daemon link, a failed copy), is not work left to resume.
+
+   What comes back is still checked against everything else the page knows:
+   a request answered meanwhile is not pending and builds no card, one put
+   away in another browser is dismissed in the sync records, and Hide,
+   Delete, Remind, mute and the kinds hidden in settings apply as always.
+   The list itself expires on the daemon (24 hours). */
+const NOTICE_STANDING_SOURCES = new Set(["qa", "thread", "vm", "wrapup", "fault"]);
+const NOTICE_STANDING_WAIT_MS = 2500;   // the longest boot() waits for the list
+const noticeStanding = {
+  out: new Map(),       // ref -> up, not yet sent
+  prev: null,           // Set of refs to put back on this page's first answers
+  loaded: false,
+};
+
+/* The ref of a notify() card, "" for one that is not kept. */
+function noticeStandingRefOf(key, o, source) {
+  if (!o || !o.sticky || !NOTICE_STANDING_SOURCES.has(source)) return "";
+  return o.sync ? String(o.sync) : `key:${key}`;
+}
+
+/* The ref a placed card is kept under: its gate, or what notify() stamped. */
+function noticeStandingRefOfNode(node) {
+  if (!node) return "";
+  const gate = node.__noticeGate;
+  if (gate && gate.type) {
+    const rid = typeof gate.rid === "function" ? gate.rid() : gate.rid;
+    if (rid !== undefined && rid !== null && rid !== "") return `gate:${gate.type}:${String(rid)}`;
+  }
+  return node.__noticeStandRef || "";
+}
+
+function noticeStandingSend(ref, up) {
+  if (!ref || noticeSync.off) return;
+  noticeStanding.out.set(ref, !!up);
+  if (noticeSync.soon) return;
+  noticeSync.soon = setTimeout(() => {
+    noticeSync.soon = null;
+    noticeSyncTick();
+  }, NOTICE_SYNC_SOON_MS);
+}
+
+/* The daemon's list arrived. The first one is what this page puts back;
+   later answers change nothing here (the cards on screen are the page's
+   own from then on). */
+function noticeStandingLoaded(rows) {
+  if (noticeStanding.loaded) return;
+  noticeStanding.loaded = true;
+  noticeStanding.prev = new Set(rows.map((r) => r && r.ref).filter((r) => typeof r === "string"));
+  noticeStandingLate();
+}
+
+/* True once for a ref on the list: its card is put back. */
+function noticeStandingTake(ref) {
+  const prev = noticeStanding.prev;
+  if (!prev || !ref || !prev.has(ref)) return false;
+  prev.delete(ref);
+  return true;
+}
+
+/* A kind whose first answer came before the list did has quieted every
+   request it listed. The ones on the list are let back and the kind is
+   redrawn, so the order the answers arrive in does not decide what comes
+   back. */
+function noticeStandingLate() {
+  const prev = noticeStanding.prev;
+  if (!prev || !prev.size) return;
+  const kinds = new Set();
+  for (const ref of [...prev]) {
+    const m = /^gate:([^:]+):(.+)$/.exec(ref);
+    if (!m || !gateFirstLoadPrimed.has(m[1])) continue;
+    const quiet = `${m[1]}:${m[2]}`;
+    if (!gateFirstLoadQuiet.has(quiet)) continue;
+    gateFirstLoadQuiet.delete(quiet);
+    prev.delete(ref);
+    kinds.add(m[1]);
+  }
+  for (const kind of kinds) {
+    const src = NOTICE_SOURCE.get(kind);
+    if (src && typeof src.refresh === "function") {
+      try { src.refresh(); } catch { /* the next poll redraws it */ }
+    }
+  }
+}
+
+/* boot()'s first pass waits for the list (bounded), so the first answers
+   it reads already know what to put back. A daemon without the list, or
+   one that does not answer in time, leaves the page as it was. */
+async function noticeStandingReady() {
+  const until = Date.now() + NOTICE_STANDING_WAIT_MS;
+  while (!noticeStanding.loaded && !noticeSync.off && Date.now() < until) {
+    if (!noticeSync.busy) await noticeSyncTick();
+    else await new Promise((r) => setTimeout(r, 50));
+    if (noticeStanding.loaded || noticeSync.off) break;
+    // A failed request leaves `loaded` false: wait a little before trying again.
+    await new Promise((r) => setTimeout(r, 100));
   }
 }
 
@@ -72124,6 +72278,9 @@ function gateCardAside(type, rid) {
    first answer lists were already waiting before this page was opened: they
    go to the bell and the panel's Waiting on you, and put up no card. A
    request that arrives after that answer puts up its card as before.
+   One exception (claunch-q9hod): a request whose card was up when the
+   reader left is on the daemon's standing list and is left out of this
+   set, so its card comes back; see "standing cards" below.
 
    The set is this page's own and is not stored. It is not Hide: Hide is
    per request, kept across reloads, and takes the request off the bell's
@@ -72142,7 +72299,12 @@ const gateFirstLoadPrimed = new Set();
 function gateFirstLoadPrime(type, pending) {
   if (gateFirstLoadPrimed.has(type)) return;
   gateFirstLoadPrimed.add(type);
-  for (const rec of pending || []) gateFirstLoadQuiet.add(`${type}:${String(rec.id)}`);
+  for (const rec of pending || []) {
+    const id = String(rec.id);
+    // Standing when the reader left: its card comes back (claunch-q9hod).
+    if (typeof noticeStandingTake === "function" && noticeStandingTake(`gate:${type}:${id}`)) continue;
+    gateFirstLoadQuiet.add(`${type}:${id}`);
+  }
 }
 
 /* The "ask" kind is the one kind with two feeds (claunch-0a5nk.1.1.1). The
@@ -73063,7 +73225,7 @@ function noticeSourceSet(id, shown) {
    `storage` event). `only` names the kind that changed, when one did. */
 function noticeSourcesApplied(only) {
   for (const [key, card] of [...notices]) {
-    if (card.source && !noticeSourceShown(card.source)) dismissNotice(key);
+    if (card.source && !noticeSourceShown(card.source)) dismissNotice(key, { keep: true });
   }
   for (const s of NOTICE_SOURCES) {
     if (s.gate && (!only || only === s.id)) noticeGateRefresh(s.id);
@@ -76196,6 +76358,9 @@ async function boot() {
   // Guarded: reduced harnesses slice boot() without it (it sits by route()).
   if (!booted && !routedWhileBooting && typeof bootEarlyRoute === "function"
       && bootEarlyRoute(location.hash)) route();
+  // The cards standing when the reader left come back (claunch-q9hod): the
+  // list is read before the first answers, which put back what it names.
+  if (!booted && typeof noticeStandingReady === "function") await noticeStandingReady();
   // The rail's reads first, ahead of the rest of the dashboard's.
   // `refreshSessions` builds every row itself, so the reader's content is on
   // the page the moment its answer lands -- and that answer used to wait for
