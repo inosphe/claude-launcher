@@ -16698,9 +16698,12 @@ function syncNewWorktree() {
   // points at: until that fetch lands, newWorktreeGit still describes the
   // previous directory, where the offer reads null, and spending the answer
   // there drops it. The spawn policy report often lands before the list on
-  // a spawn open (claunch-r6m9v review).
+  // a spawn open (claunch-r6m9v review). The directory is read from the
+  // form, not from `newWorktreeFor`: a sync that runs before
+  // refreshNewWorktree has set out for the new directory would otherwise
+  // compare the old list with the old memo and spend the answer.
   const listCurrent =
-    worktreePathKey(newWorktreeGit.for) === worktreePathKey(newWorktreeFor);
+    worktreePathKey(newWorktreeGit.for) === worktreePathKey(newSessionCwd());
   if (pendingWorktreeMode && usable &&
       (pendingWorktreeMode !== "parent" || listCurrent)) {
     // The remembered answer, applied on the first sync that can carry it.

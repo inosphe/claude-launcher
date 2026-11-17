@@ -647,6 +647,22 @@ async function main() {
   form.worktree_mode.value = "";
   ctx.sync();
 
+  // The same answer, synced before the refresh has even set out: the form
+  // already points at another directory while the list (and the memo) still
+  // describe this one. The answer waits for the new list there too.
+  form.cwd.value = "F:/other";
+  await ctx.refresh();
+  form.cwd.value = "";                    // back to the parent's directory
+  ctx.park("parent");
+  ctx.sync();                             // before refreshNewWorktree
+  check("a parent's-checkout answer synced before the refresh starts waits",
+        [ctx.parked(), form.worktree_mode.value], ["parent", ""]);
+  await ctx.refresh();
+  check("...and is applied once the refresh brings the parent's list",
+        [form.worktree_mode.value, ctx.parked()], ["parent", ""]);
+  form.worktree_mode.value = "";
+  ctx.sync();
+
   /* -- Branch from: a NEW checkout's start, never beside Rebase onto ----- */
   form.parent.value = "";
   ctx.policy("", null);
