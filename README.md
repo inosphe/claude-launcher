@@ -2952,7 +2952,10 @@ The output goes to `~/.claude-launcher/daemon/stall-captures/<time>-<pid>/`:
 | `gdb.txt` | `thread apply all bt` of every thread (C level) | `gdb`, and `kernel.yama.ptrace_scope=0` or root |
 | `pyspy.txt` | `py-spy dump` | see below |
 
-The script neither stops nor restarts the daemon; gdb pauses it while it is
+Run it from an operator terminal: a sandboxed agent shell (Claude Code's
+Bash sandbox) is in another user namespace and can read neither the threads'
+`wchan` nor attach gdb; the script says so in `summary.txt`
+(`traceable from this shell: 0`). The script neither stops nor restarts the daemon; gdb pauses it while it is
 attached. Python-level stacks are not available on the free-threaded build:
 py-spy 0.4.2 and 0.4.3 both fail against CPython 3.14.7t (0.4.3: "Failed to
 find a python interpreter in the .data section"), and the loop-lag sampler

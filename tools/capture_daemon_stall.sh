@@ -33,6 +33,18 @@ if [ -z "$pid" ] || [ ! -d "/proc/$pid" ]; then
     exit 2
 fi
 
+# A shell that cannot read the daemon's environ cannot trace it either: it
+# runs in another user namespace (a sandboxed agent shell, bubblewrap) or the
+# daemon is not dumpable. Then wchan, kernel stacks and gdb all come back
+# empty -- measured 2026-11-17 20:25 from a sandboxed Claude Code Bash: gdb
+# "ptrace: Inappropriate ioctl for device", every wchan "0".
+traceable=1
+if ! head -c 1 "/proc/$pid/environ" > /dev/null 2>&1; then
+    traceable=0
+    echo "capture_daemon_stall: this shell cannot trace pid $pid (other user namespace," \
+         "e.g. a sandboxed agent shell). Run it from an operator terminal; continuing" \
+         "with what /proc still shows." >&2
+fi
 out="$home/daemon/stall-captures/$(date +%Y%m%dT%H%M%S)-$pid"
 mkdir -p "$out/kstack"
 echo "capture_daemon_stall: pid $pid -> $out"
@@ -42,6 +54,7 @@ echo "capture_daemon_stall: pid $pid -> $out"
     echo "at: $(date -Is)"
     echo "cmdline: $(tr '\0' ' ' < "/proc/$pid/cmdline")"
     echo "ptrace_scope: $(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null)"
+    echo "traceable from this shell: $traceable"
     echo "uptime: $(cat /proc/uptime)"
     echo "loadavg: $(cat /proc/loadavg)"
     echo "--- meminfo"
