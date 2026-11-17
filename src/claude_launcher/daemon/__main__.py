@@ -433,6 +433,11 @@ async def _serve(
     reminder_clock.start()
     window_reminder_clock = window_mod.WindowReminderClock(manager, app["window"])
     window_reminder_clock.start()
+    # The unwindowed-load scan (daemon/window_unwindowed.py): its own thread,
+    # never the loop's.
+    unwindowed_clock = app.get("window_unwindowed")
+    if unwindowed_clock is not None and hasattr(unwindowed_clock, "start"):
+        unwindowed_clock.start()
     # A cleanup refused for a busy window is retried here instead of by the
     # session that asked: its turn is over by then (claunch-q4cqy.2).
     from . import artifact_cleanup_api
@@ -711,6 +716,8 @@ async def _serve(
             await teardown.step("cflow2_clock", cflow2_clock.shutdown())
         await teardown.step("ping_clock", ping_clock.shutdown())
         await teardown.step("window_reminder_clock", window_reminder_clock.shutdown())
+        if unwindowed_clock is not None and hasattr(unwindowed_clock, "shutdown"):
+            await teardown.step("window_unwindowed_clock", unwindowed_clock.shutdown())
         await teardown.step("artifact_cleanup_clock", _stop_clock(app["artifact_cleanup_clock"]))
         await teardown.step("delayed_sweep_clock", delayed_sweep_clock.shutdown())
         await teardown.step("reminder_clock", reminder_clock.shutdown())

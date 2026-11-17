@@ -125,7 +125,38 @@ def _cmd_status(args) -> int:
         print(f"  {i}. {_fmt_holder(entry)}")
     if not holders and not queue:
         print("  free")
+    _print_unwindowed(status.get("unwindowed") or {})
     return 0
+
+
+def _print_unwindowed(view: dict) -> None:
+    """Test load running without a grant (daemon/window_unwindowed.py)."""
+    groups = view.get("groups") or []
+    if not groups:
+        return
+    charges = {
+        (c.get("session"), c.get("instance") or ""): c for c in view.get("charges") or []
+    }
+    charged = view.get("charged_workers") or 0
+    print(
+        f"unwindowed load (scanned {view.get('scanned_at') or '?'}): "
+        f"{len(groups)} session(s), {charged} worker(s) charged against the budget"
+        + ("" if view.get("charge", True) else " (charging off)")
+    )
+    for group in groups:
+        who = _who(group)
+        mib = int(group.get("rss_bytes") or 0) // (1 << 20)
+        state = "orphan" if group.get("orphan") else (
+            "held" if group.get("held") else ("live" if group.get("alive") else "?"))
+        charge = charges.get((group.get("session"), group.get("instance") or ""))
+        cost = f", charged {charge['charge']}" if charge else ", not charged"
+        print(
+            f"  {who} [{state}]: {group.get('processes')} process(es), "
+            f"{group.get('workers')} worker(s), {mib} MiB, since {group.get('started_at') or '?'}"
+            f"{cost}"
+        )
+        if group.get("sample"):
+            print(f"    {group['sample']}")
 
 
 def _cmd_acquire(args) -> int:
