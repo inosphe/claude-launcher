@@ -253,6 +253,11 @@ const HARNESS = [
         session, w: 460, h: 300, right: 24 + i * 26, bottom: 24 + i * 26,
         scale: 1, use: 10 - i, z: 0,
       }));
+      // s2 was saved with its own box and text size. A restored tile does not
+      // take them (plan q2, user decision 2026-11-18): it opens at its
+      // session's PTY grid and the page font, so opening the canvas resizes
+      // no session.
+      Object.assign(members[1], { w: 540, h: 340, font: 17 });
       localStorage.setItem("claunch_canvaslayout:/", JSON.stringify({
         v: 1,
         projects: {
@@ -274,6 +279,24 @@ const HARNESS = [
     }));
     await settle();
     await settle();
+    await page.waitForTimeout(400);
+
+    // The restored tile with a saved box and font (decision Q2), read before
+    // anything below touches it.
+    const restoredS2 = await page.evaluate(() => {
+      const node = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === "s2");
+      const t = window.__terms.s2;
+      return {
+        w: node ? Math.round(node.getBoundingClientRect().width) : null,
+        h: node ? Math.round(node.getBoundingClientRect().height) : null,
+        font: t ? t.grid.options.fontSize : null,
+        cols: t ? t.grid.cols : null,
+        rows: t ? t.grid.rows : null,
+        resizes: window.__sent.filter((m) => m.name === "s2" && m.type === "resize"),
+        allSent: window.__sent.slice(),
+      };
+    });
 
     // Make the focus move visibly: the last tile opened was the held one,
     // which attaches nothing, so the focus is moved to a live tile here and
@@ -988,6 +1011,33 @@ const HARNESS = [
     check("a tile closed and opened again comes back at the size its grip left",
       s8again.cols === s8drag.cols && s8again.rows === s8drag.rows && againSent.length === 0,
       { s8again, s8drag, againSent });
+
+    /* ---- a restored tile keeps the preset's box and font; a press does not
+       take them (decision Q2, issue evidence 3) ---- */
+    check("a restored tile opens at its session's grid and the page font, not the preset's box, and sends no resize",
+      restoredS2.font === 13 && restoredS2.w !== 540
+        && restoredS2.cols === 80 && restoredS2.rows === 24
+        && restoredS2.allSent.filter((m) => m.type === "resize").length === 0,
+      restoredS2);
+    await page.evaluate(() => { CanvasPage.closeTile("s2"); window.__sent.length = 0; CanvasPage.openTile("s2"); });
+    await settle();
+    await wait(400);
+    const s2again = await measure("s2");
+    const s2reopen = await page.evaluate(() => {
+      const node = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === "s2");
+      return {
+        w: node ? Math.round(node.getBoundingClientRect().width) : null,
+        font: window.__terms.s2 ? window.__terms.s2.grid.options.fontSize : null,
+        pty: window.__pty.s2 || { cols: 80, rows: 24 },
+        resizes: window.__sent.filter((m) => m.name === "s2" && m.type === "resize"),
+      };
+    });
+    check("a tile closed and opened by a press takes the page font and the PTY's grid, not the preset's",
+      s2reopen.font === 13 && s2reopen.w !== 540
+        && s2again.cols === s2reopen.pty.cols && s2again.rows === s2reopen.pty.rows
+        && s2reopen.resizes.length === 0,
+      { s2again, s2reopen });
 
     for (const r of results) {
       console.log(`${r.ok ? "ok  " : "RED "} ${r.label}`

@@ -1451,8 +1451,15 @@ globalThis.CanvasPage = (() => {
       // tile the reader touched last comes back holding a slot.
       const members = (p.members || []).filter((m) => m && m.session)
         .slice().sort((a, b) => (Number(b.use) || 0) - (Number(a.use) || 0));
+      // A restored tile opens the way a pressed one does: at its session's
+      // PTY grid and the page's text size, with only its saved place kept
+      // (plan q2, user decision 2026-11-18). Keeping the saved box had every
+      // restored tile resize its session to that box the moment the canvas
+      // opened — 460×300 shrank a session to 55×14.
       members.forEach((m, i) => {
-        addTile(m.session, { ...m, use: Number.isFinite(Number(m.use)) ? Number(m.use) : i });
+        const t = addTile(m.session, { ...m, font: null,
+          use: Number.isFinite(Number(m.use)) ? Number(m.use) : i });
+        if (t) t.sizeToSession = true;
       });
       // The rank each tile paints at, restored from the saved numbers: the
       // pool only needs the order, never the exact values, so a gap between
