@@ -31590,9 +31590,11 @@ function openSplit(name, kind = "run", opts) {
   // The attention log (claunch-5cijd.11): this pane opened, and a focus that
   // lands in it later is the reader coming back to it. `rec.kind`, not
   // `kind`: the conversation pane's tabs rename it in place.
-  attnNote("panel.open", { session: name, pane: kind, ref: kind + ":" + name });
-  if (rec.body && rec.body.addEventListener) {
-    rec.body.addEventListener("focusin", () => attnNote("panel.focus",
+  // Guarded: reduced harnesses slice openSplit() without the helper.
+  const noteAttn = typeof attnNote === "function" ? attnNote : null;
+  if (noteAttn) noteAttn("panel.open", { session: name, pane: kind, ref: kind + ":" + name });
+  if (noteAttn && rec.body && rec.body.addEventListener) {
+    rec.body.addEventListener("focusin", () => noteAttn("panel.focus",
       { session: rec.name, pane: rec.kind, ref: rec.kind + ":" + rec.name }));
   }
   const body = rec.body;
@@ -33453,7 +33455,10 @@ function route() {
         // relied on — that is the link's job now.
         reconnectNow();
       } else attach(r.name);
-      attnNote("session.open", { session: r.name, pane: "terminal", ref: "s:" + r.name });
+      // Guarded: reduced harnesses slice route() without the attention helper.
+      if (typeof attnNote === "function") {
+        attnNote("session.open", { session: r.name, pane: "terminal", ref: "s:" + r.name });
+      }
       // Every link to a session says #/s/<name>; which of its two views
       // opens is the session's own remembered choice (sessLayoutFor().view).
       // Only for a link just followed from another session: walking from
@@ -33487,7 +33492,9 @@ function route() {
       const sessView = !r.machine && !!(history.state && history.state.sessView);
       if (sessView && r.name !== currentName && typeof attach === "function") attach(r.name);
       openTranscript(r.name, r.machine);
-      if (!r.machine) attnNote("session.open", { session: r.name, pane: "log", ref: "s:" + r.name });
+      if (!r.machine && typeof attnNote === "function") {
+        attnNote("session.open", { session: r.name, pane: "log", ref: "s:" + r.name });
+      }
       // The attached session's own conversation is its HTML view; another
       // session's or a shadow's transcript is a page of its own and says
       // nothing about how the reader likes that session.
