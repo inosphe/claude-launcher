@@ -231,6 +231,25 @@ def test_a_scope_on_another_host_designs_by_contract_v3_and_same_host_by_root():
     assert "${params.repo}" in rebase and "scope/${params.issue}" in rebase
 
 
+def test_a_same_machine_scope_cuts_from_the_local_branch_without_a_fetch():
+    # hosts empty: the scheduler never publishes the integration branch, so a
+    # fetch of it from the remote exits 128 (reviewer-u5ql1, 327d573c2)
+    rebase = _prompt("milestone-scope-v2", "rebase")
+    same, other = rebase.split("· 다른 호스트의 클론:")
+    assert "스케줄러의 클론" in same and "로컬 브랜치 `${params.branch}` 의 HEAD 를 쓴다" in same
+    assert "fetch 하지 않는다" in same and "128" in same
+    assert "`git -C <repo> fetch <remote> ${params.branch}`" in other
+    assert "`git -C <repo> fetch" not in same
+
+
+def test_the_scheduler_publishes_the_integration_head_before_the_remote_build():
+    build = _prompt("milestone-scheduler-v2", "build")
+    publish = build.index("--integration --json")
+    assert build.index("claunch milestone publish --spec") < publish
+    assert "부르기 전에 통합 HEAD 를 원격에 올린다" in build
+    assert "출력의 OK 줄이 없으면 빌드를 부르지 않고" in build
+
+
 def test_the_host_sub_lead_spawns_its_own_workers_and_only_relays():
     nodes = chart("milestone-host-v2").nodes
     assert {"ready", "relay", "woke", "stopped"} <= set(nodes)

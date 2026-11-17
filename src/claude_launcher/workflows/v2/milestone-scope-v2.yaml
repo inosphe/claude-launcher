@@ -62,11 +62,21 @@ nodes:
       않는다 — 같은 명세의 워커들은 cwd 로 같은 workspace 디렉터리를 쓰고, 그
       디렉터리는 planner 의 저장소가 아니거나 다른 저장소의 메인 checkout 이다
       (claunch-1yeul). 작업 브랜치 이름은 `scope/${params.issue}` 이다 — 결과를 그 이름으로
-      원격에 올린다(build). 작업 브랜치를 통합 브랜치 ${params.branch} 의 끝(`git -C
-      <repo> fetch <remote> ${params.branch}` 뒤의 그 브랜치 HEAD — 로컬 브랜치가 없는
-      클론에서는 `<remote>/${params.branch}` — 스케줄러가 알린 값 「${params.head}」와
-      다르면 최신 쪽. 알린 값이 그 클론에 없으면 만들지 않고 스케줄러에 그 SHA 와 fetch
-      결과를 보낸다)에서 그 워크트리에 새로 만든다: 없으면 `git -C <repo> worktree add -B
+      원격에 올린다(build). 작업 브랜치는 통합 브랜치 ${params.branch} 의 끝에서 만든다.
+      그 끝을 얻는 방법은 `<repo>` 가 어느 클론인가로 갈린다:
+      · 스케줄러의 클론(「${params.repo}」가 비었거나 planner 의 `repo` 와 같은 경로 — 같은
+        머신 편성, 시작 입력 hosts 가 빈 런은 언제나 이 경우다): 로컬 브랜치
+        `${params.branch}` 의 HEAD 를 쓴다. fetch 하지 않는다 — hosts 가 비면 스케줄러는
+        통합 브랜치를 원격에 올리지 않으므로(publish --integration 은 다른 호스트가 있을
+        때만) 원격에는 그 ref 가 없고 `git fetch <remote> ${params.branch}` 는 128
+        (couldn't find remote ref)로 끝난다.
+      · 다른 호스트의 클론: `git -C <repo> fetch <remote> ${params.branch}` 뒤의
+        `<remote>/${params.branch}`(로컬 브랜치도 있으면 둘 중 최신 쪽). 그 fetch 가 실패하면
+        (128 포함) 만들지 않고 스케줄러에 fetch 출력을 보낸다 — 통합 브랜치가 아직 원격에
+        없다는 뜻이고, 스케줄러의 publish --integration 이 먼저다.
+      어느 쪽이든 스케줄러가 알린 값 「${params.head}」와 다르면 최신 쪽을 쓴다. 알린 값이
+      그 클론에 없으면 만들지 않고 스케줄러에 그 SHA 와 fetch 결과를 보낸다. 그 SHA 에서
+      그 워크트리에 새로 만든다: 없으면 `git -C <repo> worktree add -B
       <작업 브랜치> <작업 디렉터리> <그 SHA>`, 있으면 `git -C <작업 디렉터리> switch -C
       <작업 브랜치> <그 SHA>`. 이 SHA 는 작업 브랜치의 출발점이다 — 설계 기준(패킷이
       선 커밋)은 design 이 설계 기준 줄에서 읽는다. 아래 design·build 의 명령과

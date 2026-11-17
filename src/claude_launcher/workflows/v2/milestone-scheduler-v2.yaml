@@ -267,6 +267,11 @@ nodes:
       ${data.inputs.spec} --worktree <통합 디렉터리> --json` 을 부른다. 명령은 에픽
       planner 의 build_command 하나이고 빌드 서버를 부르는 명령이다 — 이 머신에서
       엔진을 직접 빌드하는 명령을 스스로 만들어 돌리지 않는다.
+      빌드 서버(D09)는 원격에서 통합 브랜치를 받아 빌드하므로, 부르기 전에 통합 HEAD 를
+      원격에 올린다: `claunch milestone publish --spec ${data.inputs.spec} --workdir
+      <통합 디렉터리> --branch <integration_branch> --integration --json`(fast-forward 만, master
+      에는 올리지 않는다 — 사용자 결정 m-81b70868). 에픽에 build_command 가 없으면(not-run)
+      올릴 일이 없다. 출력의 OK 줄이 없으면 빌드를 부르지 않고 그 출력을 사용자에게 알린다.
       MILESTONE MERGED 코멘트에 `- unverified:` 줄이 있는 범위(워커 머신의 검증 환경
       제한으로 컴파일·실행을 확인하지 못하고 통합된 범위)는 이 빌드가 그 확인이다.
       · not-run: 에픽에 build_command 가 없다. 확인 요청이 「build not run」을 적는다.
