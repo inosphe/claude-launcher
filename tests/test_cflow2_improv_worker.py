@@ -5920,3 +5920,69 @@ def test_remeasured_comment_names_the_tests_a_sampled_run_executed():
     assert "실행 모드(sampling·partial·full)를 적고" in rebase
     assert ("표본으로 고른 모듈 가운데 실제로 실행된 테스트의 수와, "
             "그 목록 또는 영수증 경로") in rebase
+
+
+# -- claunch-95a64: a round with no selected work location reaches medium
+
+def _else_less_conds(node, path=""):
+    """Every ``cond`` list under ``node`` that has no ``else`` branch.
+
+    The runtime fails such a cond when no guard matches
+    (``cflow2/runtime.py`` ``_en_cond``), and the failure carries the whole
+    round to settle."""
+    out = []
+    if isinstance(node, dict):
+        branches = node.get("cond")
+        if isinstance(branches, list) and not any(
+                isinstance(b, dict) and "else" in b for b in branches):
+            out.append(f"{path}/{node.get('id', '?')}")
+        for key, value in node.items():
+            out += _else_less_conds(value, f"{path}/{node.get('id', key)}")
+    elif isinstance(node, list):
+        for value in node:
+            out += _else_less_conds(value, path)
+    return out
+
+
+@pytest.mark.parametrize("path", sorted((WF_DIR / "v2").glob("*.yaml")),
+                         ids=lambda p: p.name)
+def test_no_v2_cond_lacks_an_else(path):
+    doc = yaml.load(path.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    assert _else_less_conds(doc) == []
+
+
+def _work_setup_location_cond():
+    """The real cond that follows branch-setup inside work-setup."""
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+
+    def find(node):
+        if isinstance(node, dict):
+            if node.get("id") == "work-setup":
+                return node
+            for value in node.values():
+                hit = find(value)
+                if hit is not None:
+                    return hit
+        elif isinstance(node, list):
+            for value in node:
+                hit = find(value)
+                if hit is not None:
+                    return hit
+        return None
+
+    setup = find(doc)
+    [steps] = [b["else"] for b in setup["cond"] if "else" in b]
+    at = steps.index("branch-setup")
+    nxt = steps[at + 1]
+    assert "cond" in nxt and "workspace_move.worktree" in nxt["cond"][0]["if"]
+    return nxt
+
+
+def test_round_without_selected_location_passes_the_location_cond(tmp_path, monkeypatch):
+    body = ["branch-setup", _work_setup_location_cond(), "wrapup"]
+    st, kw = _procedure_run(tmp_path, monkeypatch, body, {})
+    st = _branch_setup(st, kw, "new")
+    # workspace_move.worktree is null: the cond passes on, the round goes on
+    assert [t["label"] for t in st["tasks"]] == ["wrapup"]
+    assert st["status"] == "running"
+    assert "work-setup" not in str(st.get("result") or {})

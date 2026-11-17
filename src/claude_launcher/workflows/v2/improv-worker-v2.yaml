@@ -9167,6 +9167,9 @@ procedures:
                               - workspace-refresh
                               - {seq: [workspace-restore], bind: workspace_move}
                               - workspace-restore-check
+                          # 작업 위치를 고르지 않은 회차(worktree null)는 그대로 지나간다.
+                          # else가 없으면 cond가 실패해 회차가 settle로 떨어진다(claunch-95a64).
+                          - else: []
                       - id: medium
                         call: landing-medium
                         bind: landing
