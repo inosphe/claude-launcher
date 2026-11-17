@@ -176,6 +176,8 @@ def test_worker_v2_groups_the_approval_reviewer_routing_and_pr_inputs():
         # it gates the landing request, not the coding start.
         "require_merge_approval": "착지 승인",
         "reviewer_route": "리뷰어",
+        # claunch-72cmk: the pre-review switch sits with the reviewer route.
+        "initial_reviewer": "리뷰어",
         "session_routing": "라우팅", "delegate_route": "라우팅",
         "bookkeeping_fork": "병렬 작업", "parallel_fork": "병렬 작업",
         "force_pr": "PR", "force_no_pr": "PR",
