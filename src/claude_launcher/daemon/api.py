@@ -1618,6 +1618,10 @@ def build_app(
     # Recorded PRs across every session, for the PR page (#/pr). Read-only and
     # local: no gh call, so it answers without gh installed or logged in.
     r.add_get("/api/prs", h_prs)
+    # The PR page's second tab: where each leader / merger stands in merging
+    # (landing queue, preview merges, delayed sweep queue and its pause).
+    # Read-only and local, like /api/prs (daemon/merge_status.py).
+    r.add_get("/api/merge-status", h_merge_status)
     # One PR, read from the forge by the daemon (daemon/pr_actions.py). The
     # page never calls gh and never leaves the daemon's origin: a browser
     # behind a relay tunnel cannot reach github.ncsoft.com at all.
@@ -12382,6 +12386,47 @@ async def h_prs(request: web.Request) -> web.Response:
     if project:
         rows = [r for r in rows if r.get("project") == project]
     return json_response({"prs": rows, "projects": projects, "count": len(rows)})
+
+
+#: How long one merge-status answer is reused. The tab polls; one answer reads
+#: every leader run, the sweep queue database and the preview refs.
+MERGE_STATUS_CACHE_SECONDS = 10.0
+_merge_status_cache: Dict[str, Any] = {"at": 0.0, "body": None}
+
+
+def _merge_status(app) -> Dict[str, Any]:
+    from . import merge_status
+
+    now = time.monotonic()
+    if (_merge_status_cache["body"] is not None
+            and now - _merge_status_cache["at"] < MERGE_STATUS_CACHE_SECONDS):
+        return _merge_status_cache["body"]
+    candidates = merge_status.session_candidates(app["manager"], app.get("mesh"))
+    body = merge_status.collect(candidates)
+    body["at"] = time.time()
+    _merge_status_cache.update(at=now, body=body)
+    return body
+
+
+async def h_merge_status(request: web.Request) -> web.Response:
+    """Merge state of every leader / merger on this daemon, for the PR page's
+    「머지 상태」 tab (claunch-izik1): each session's improv-leader-v2 run
+    (phase, active nodes, landing queue with the preview of each row) and,
+    per repository, the delayed sweep queue with its regression pause.
+
+    ``?project=`` keeps one project's sessions. No gh call is made."""
+    try:
+        body = await asyncio.to_thread(_merge_status, request.app)
+    except Exception as exc:  # noqa: BLE001 -- the tab shows the reason
+        log.exception("merge status failed")
+        return json_error(500, f"머지 상태를 읽지 못했습니다: {exc}")
+    project = str(request.query.get("project") or "").strip()
+    if project:
+        sessions = [s for s in body["sessions"] if s.get("project") == project]
+        keep = {s.get("repo") for s in sessions}
+        body = {**body, "sessions": sessions,
+                "repos": [r for r in body["repos"] if r.get("common") in keep]}
+    return json_response(body)
 
 
 #: A repository coordinate in a PR route: host, owner and name are one path

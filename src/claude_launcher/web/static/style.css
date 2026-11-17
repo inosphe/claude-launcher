@@ -13397,6 +13397,62 @@ body[data-page="timeline"] #notice-head { display: none; }
   margin-top: 8px; padding: 8px 10px; border: 1px solid #f8514966;
   border-radius: 6px; background: #2d1517; color: #ffa198; font-size: 12px;
 }
+/* PR page tabs: the recorded list and the leaders' merge state
+   (merge-status.js, claunch-izik1). */
+.pr-tabs { flex: none; display: flex; gap: 4px; border-bottom: 1px solid #262c36; margin-bottom: 10px; }
+.pr-tab {
+  background: none; border: none; border-bottom: 2px solid transparent; color: #8b949e;
+  padding: 6px 12px; font-size: 13px; cursor: pointer;
+}
+.pr-tab:hover { color: #c9d1d9; }
+.pr-tab.active { color: #e6edf3; border-bottom-color: #f78166; }
+.ms-wrap { display: grid; grid-template-columns: minmax(280px, 1fr) minmax(320px, 1.4fr); gap: 14px; align-items: start; }
+@media (max-width: 900px) { .ms-wrap { grid-template-columns: 1fr; } }
+.ms-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.ms-col-head { font-size: 13px; color: #8b949e; letter-spacing: 0.3px; }
+.ms-repo, .ms-session {
+  border: 1px solid #262c36; border-radius: 8px; background: #0f141b; padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+}
+.ms-session.ms-paused { border-color: #f8514966; }
+.ms-repo-head, .ms-session-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 13px; }
+.ms-repo-name { color: #e6edf3; overflow-wrap: anywhere; }
+.ms-roles, .ms-state, .ms-workflow, .ms-owner, .ms-when { color: #8b949e; font-size: 11px; }
+.ms-sha { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #8b949e; font-size: 11px; }
+.ms-note { color: #8b949e; font-size: 11px; }
+.ms-ok { color: #3fb950; font-size: 12px; }
+.ms-pause {
+  border: 1px solid #f8514966; border-radius: 6px; background: #2d1517; color: #ffa198;
+  padding: 8px 10px; font-size: 12px;
+}
+.ms-pause-lines { margin-top: 4px; display: flex; flex-direction: column; gap: 2px; color: #ffc4bf; }
+.ms-fails { margin: 4px 0 0 16px; padding: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; overflow-wrap: anywhere; }
+.ms-counts { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.ms-count, .ms-job-status, .ms-landing-status, .ms-phase {
+  border: 1px solid #30363d; border-radius: 999px; padding: 0 7px;
+  font-size: 10px; line-height: 16px; white-space: nowrap;
+}
+.ms-sub { font-size: 11px; color: #58a6ff; margin-top: 4px; }
+.ms-job { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 11px; padding: 2px 0; }
+.ms-job-running { color: #58a6ff; }
+.ms-job-queued, .ms-job-covered { color: #d29922; }
+.ms-job-failed, .ms-job-stuck { color: #ff7b72; }
+.ms-job-passed { color: #3fb950; }
+.ms-run { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.ms-nodes { color: #c9d1d9; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.ms-phase-paused { color: #ff7b72; border-color: #f8514966; }
+.ms-phase-repairing { color: #ffa657; border-color: #db6d2866; }
+.ms-phase-integrating, .ms-phase-notifying { color: #58a6ff; border-color: #1f6feb66; }
+.ms-phase-reflecting { color: #bc8cff; border-color: #8957e566; }
+.ms-phase-standby, .ms-phase-intake { color: #3fb950; border-color: #2ea04366; }
+.ms-landings { display: flex; flex-direction: column; }
+.ms-landing { display: flex; gap: 8px; padding: 4px 2px; border-bottom: 1px solid #161b22; }
+.ms-landing:last-child { border-bottom: none; }
+.ms-landing-requested .ms-landing-status { color: #58a6ff; }
+.ms-landing-waiting .ms-landing-status, .ms-landing-deferred .ms-landing-status { color: #d29922; }
+.ms-preview-ok { color: #3fb950; }
+.ms-preview-stale { color: #d29922; }
+.ms-preview-none { color: #8b949e; }
 /* One row's panel: live state from the daemon, and the merge. */
 .pr-clickable { cursor: pointer; }
 .pr-detail-box {

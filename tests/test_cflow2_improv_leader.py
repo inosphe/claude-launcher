@@ -352,7 +352,25 @@ def test_a_pause_between_preflight_and_merge_returns_to_standby(tmp_path):
     ld.select("handle-regression")
     assert ld.tasks() == ["handle-regression"]
     ld.report("handle-regression")
+    _paused_until(ld, 0)
     assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+
+
+def _merge_paused_wait(ld):
+    """The one open wait, which must be the merge-paused state node."""
+    waits = ld.st.get("waits") or []
+    assert ld.tasks() == [] and not ld.st.get("choices")
+    assert [w["node"].rsplit("/", 1)[-1] for w in waits] == ["merge-paused"]
+    return waits[0]
+
+
+def _paused_until(ld, code, seconds=30):
+    """Hold the run in merge-paused, then let its probe answer ``code``."""
+    wait = _merge_paused_wait(ld)
+    assert wait["probe"] == ["claunch", "delayed-sweep", "check-pause", "--repo", ".",
+                             "--wake-on-landing"]
+    ld.now += seconds
+    ld.tick(lambda cmd, cwd: (code, "check-pause"))
 
 
 def _regression_standby(tmp_path):
@@ -381,7 +399,66 @@ def test_a_blocked_regression_with_a_notice_thread_returns_to_standby(tmp_path):
 def test_a_regression_with_nothing_blocked_still_reports_ok(tmp_path):
     ld = _regression_standby(tmp_path)
     ld.report("handle-regression")
+    _paused_until(ld, 0)
     assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+
+
+# --- merge-paused: the regression pause as a node of the run (claunch-izik1) ---
+
+def test_a_delegated_regression_stands_in_merge_paused_until_the_pause_clears(tmp_path):
+    ld = _regression_standby(tmp_path)
+    ld.report("handle-regression")
+    _paused_until(ld, 1)           # still paused: the run stays in the node
+    _merge_paused_wait(ld)
+    _paused_until(ld, 1, 600)
+    _merge_paused_wait(ld)
+    _paused_until(ld, 0)           # cleared (or the repair's request arrived)
+    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+
+
+def test_the_leader_can_enter_merge_paused_from_standby(tmp_path):
+    ld = Leader(tmp_path)
+    ld.report("intake")
+    opts = {o["name"] for c in ld.st["choices"] for o in c["options"]}
+    assert "sweep-paused" in opts
+    ld.select("sweep-paused")
+    _paused_until(ld, 0)
+    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+
+
+def test_merge_paused_expires_back_to_standby_instead_of_failing_the_run(tmp_path):
+    ld = Leader(tmp_path)
+    ld.report("intake")
+    ld.select("sweep-paused")
+    _paused_until(ld, 1)
+    _paused_until(ld, 1, 1800)     # past the node's 1800 s bound
+    assert ld.st["status"] == "running"
+    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+
+
+def test_an_unreadable_pause_state_returns_to_standby(tmp_path):
+    ld = Leader(tmp_path)
+    ld.report("intake")
+    ld.select("sweep-paused")
+    for _ in range(3):             # undecided_max defaults to 3
+        _paused_until(ld, 2)
+        if ld.st.get("choices"):
+            break
+    assert ld.st["status"] == "running"
+    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+
+
+def test_a_blocked_regression_does_not_enter_merge_paused(tmp_path):
+    ld = _regression_standby(tmp_path)
+    ld.report("handle-regression", "blocked",
+              {"kind": "no_slot", "thread": "th-4acf1b", "reason": "no slot"})
+    assert not ld.st.get("waits")
+    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+
+
+def test_standby_tells_the_leader_when_to_pick_sweep_paused():
+    prompt = _chart().node("standby").get("prompt")
+    assert "sweep-paused" in prompt and "check-pause" in prompt
 
 
 def test_an_empty_preflight_or_dropped_batch_returns_to_standby(tmp_path):

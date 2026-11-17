@@ -83,6 +83,16 @@ globalThis.PrPage = (() => {
   }
 
   let timer = null;
+  /* Which tab the page shows: "prs" (the recorded PR list) or "merge" (the
+     leaders' merge state, merge-status.js -- claunch-izik1). Kept per viewer
+     in localStorage so a reload stays on the tab the person was reading. */
+  const TABS = [["prs", "Pull requests"], ["merge", "머지 상태"]];
+  const TAB_KEY = "claunch.pr.tab";
+  let tab = "prs";
+  try {
+    const saved = globalThis.localStorage && globalThis.localStorage.getItem(TAB_KEY);
+    if (saved === "merge" || saved === "prs") tab = saved;
+  } catch (_e) { /* no storage: start on the list */ }
   let payload = null;
   let project = "";
   let status = "";
@@ -623,10 +633,43 @@ globalThis.PrPage = (() => {
     return line;
   }
 
+  function mergeModule() {
+    return globalThis.MergeStatus || null;
+  }
+
+  function setTab(next) {
+    if (next === tab) return;
+    tab = next;
+    try {
+      if (globalThis.localStorage) globalThis.localStorage.setItem(TAB_KEY, tab);
+    } catch (_e) { /* the choice just is not remembered */ }
+    render();
+    load();
+  }
+
+  function tabBar(host) {
+    const bar = el("div", "pr-tabs");
+    for (const [name, label] of TABS) {
+      const button = el("button", `pr-tab${name === tab ? " active" : ""}`, label);
+      button.type = "button";
+      button.dataset.tab = name;
+      button.addEventListener("click", () => setTab(name));
+      bar.appendChild(button);
+    }
+    host.appendChild(bar);
+  }
+
   function render() {
     const host = document.getElementById(VIEW);
     if (!host) return;
     host.textContent = "";
+    tabBar(host);
+    if (tab === "merge") {
+      const mod = mergeModule();
+      if (mod) mod.render(host);
+      else host.appendChild(el("div", "pr-error", "merge-status.js가 로드되지 않았습니다."));
+      return;
+    }
     const head = el("div", "pr-head");
     head.appendChild(el("h2", null, "Pull requests"));
     const count = payload && typeof payload.count === "number" ? payload.count : 0;
@@ -681,6 +724,11 @@ globalThis.PrPage = (() => {
   }
 
   async function load() {
+    if (tab === "merge") {
+      const mod = mergeModule();
+      if (mod) await mod.load(render);
+      return;
+    }
     loading = true;
     render();
     try {
@@ -714,11 +762,11 @@ globalThis.PrPage = (() => {
   /* What the panel is showing, for tests/web/prpage_check.js: the error lines
      are drawn into the DOM, and a stub document cannot be read back. */
   function state() {
-    return { loading, error, detailLoading, detailError, mergeError, detail, payload };
+    return { loading, error, detailLoading, detailError, mergeError, detail, payload, tab };
   }
 
   return {
-    create, state, doMerge, askRebase,
+    create, state, doMerge, askRebase, setTab, TABS,
     open, stop, load, render, buildModel, prState, dayOf, VIEW,
     splitRepo, endpoint, canMerge, openDetail, closeDetail, loadDetail,
   };

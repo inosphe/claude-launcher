@@ -222,6 +222,77 @@ def admit_state(queue, repo, sync_pause=daemon_sync_pause):
             "regression_pause": regression, "sync_pause": sync}
 
 
+#: How many failing test lines ``check-pause`` carries from the pause job's detail.
+PAUSE_FAILURES_SHOWN = 5
+
+
+def failure_lines(detail, limit=PAUSE_FAILURES_SHOWN):
+    """The first ``limit`` failing-test lines of a job's ``detail``, and how many
+    there were. ``detail`` is a JSON list of ``FAILED ...`` lines for a sweep
+    that ran, or free text (a runner error, a remeasure note): free text is one
+    line."""
+    if not detail:
+        return [], 0
+    try:
+        lines = json.loads(detail)
+    except (TypeError, ValueError):
+        lines = None
+    if not isinstance(lines, list):
+        lines = [str(detail)]
+    lines = [str(line) for line in lines]
+    return lines[:limit], len(lines)
+
+
+def landing_requested(cwd, scope):
+    """The issues of the ``requested`` rows in the ``landing`` collection of the
+    v2 run in (``cwd``, ``scope``); an empty set when there is no such run.
+
+    ``check-pause --wake-on-landing`` reads it from the probe of
+    improv-leader-v2's ``merge-paused`` wait, whose environment names the run
+    (``CFLOW2_SCOPE``) and whose working directory is the run's own."""
+    from .cflow2 import store as store2
+
+    if not scope:
+        return set()
+    st = store2.RunStore(cwd, scope)
+    if not st.exists():
+        return set()
+    landing = (st.load_state().get("collections") or {}).get("landing") or {}
+    return {str(item.get("issue") or "") for item in landing.get("items") or []
+            if isinstance(item, dict) and item.get("status") == "requested"} - {""}
+
+
+def pause_state(queue, repo, requested=None):
+    """What ``check-pause`` prints: the repository's regression pause.
+
+    ``paused`` is True while a failed post-merge sweep stops every merge but
+    the repair issue's (``pauses.job`` set). The pause job's SHA, issue and
+    first failing tests ride along so a reader does not need the whole
+    ``status`` dump. ``requested`` (the landing queue's requested issues, or
+    None when not read) sets ``repair_requested``: the repair issue's landing
+    request is waiting -- the one merge a paused leader can still make."""
+    pause = next(iter(queue.status(repo)["pauses"]), None)
+    state = {"paused": bool(pause and pause["job"]), "job": None, "sha": None, "issue": None,
+             "repair_issue": None, "cleared_sha": (pause or {}).get("cleared_sha"),
+             "failures": [], "failure_count": 0, "repair_requested": None}
+    if not state["paused"]:
+        return state
+    state["job"] = pause["job"]
+    state["repair_issue"] = pause["repair_issue"]
+    try:
+        row = queue.get(pause["job"])
+    except ValueError:
+        row = None
+    if row is not None:
+        state["sha"] = row["sha"]
+        state["issue"] = row["issue"]
+        state["failures"], state["failure_count"] = failure_lines(row["detail"])
+    if requested is not None:
+        state["repair_requested"] = bool(pause["repair_issue"]
+                                         and pause["repair_issue"] in requested)
+    return state
+
+
 def admit(queue, repo, issue, sync_pause=daemon_sync_pause):
     """The regression pause (``Queue.admit``), then the sync merge pause
     (claunch-z6da6): while a Workspaces sync agent stands in prepare..execute,
@@ -372,6 +443,12 @@ def main(argv=None):
     p.add_argument("--reason", required=True)
     p = sub.add_parser("check-batch")
     p.add_argument("--env", required=True)
+    p = sub.add_parser("check-pause",
+                       help="exit 0 when no failed sweep pauses the repository, 1 while one does")
+    p.add_argument("--repo", type=Path, required=True)
+    p.add_argument("--wake-on-landing", action="store_true",
+                   help="exit 0 as well while the pause's repair issue has a requested landing "
+                        "row in the v2 run named by CFLOW2_SCOPE (the probe's own run)")
     for action in ("check-enqueued", "check-merges"):
         p = sub.add_parser(action)
         source = p.add_mutually_exclusive_group(required=True)
@@ -438,6 +515,13 @@ def main(argv=None):
             result = queue.get(args.job)
         elif args.action == "status":
             result = queue.status(args.repo)
+        elif args.action == "check-pause":
+            requested = None
+            if args.wake_on_landing:
+                requested = landing_requested(os.getcwd(), os.environ.get("CFLOW2_SCOPE", ""))
+            result = pause_state(queue, args.repo, requested)
+            print(json.dumps(result, ensure_ascii=False))
+            return 1 if result["paused"] and not result["repair_requested"] else 0
         elif args.action == "check-merges":
             result = check_merges(queue, load_record(args))
         elif args.action == "check-enqueued" and args.classify:
