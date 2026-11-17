@@ -17,7 +17,8 @@ claunch-workspec-ready-dispatcher-uegb4.2 다.
 | 워크플로 시험 | `tests/test_milestone_workflows.py` |
 | Fleet 프리셋 | `fleet.BUILTIN["milestone"]` (`src/claude_launcher/fleet.py`), `tests/test_fleet.py` |
 
-범위 밖: 업로드 화면, 마일스톤 사이 자동 연결.
+마일스톤 명세 파일 업로드와 마일스톤 사이의 차례는 Fleet 현황 탭의 마일스톤 대기열이 맡는다
+(docs/fleet.md 7b절, claunch-ptgkg) — 앞 마일스톤이 `done` 이면 다음 명세를 import 하고 실행 제안을 올린다.
 
 ## 1. 보드의 모양
 

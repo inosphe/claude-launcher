@@ -13708,6 +13708,14 @@ body[data-page="timeline"] #notice-head { display: none; }
 /* Fleet status tab (fleet-page.js statusTab, claunch-n5fvj). */
 .fl-grid-status { grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); }
 @container (max-width: 1100px) { .fl-grid-status { grid-template-columns: minmax(0, 1fr); } }
+/* The milestone queue above the launch records (claunch-ptgkg). */
+.fl-queue { margin: 0 0 14px; }
+.fl-queue-upload { flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+.fl-queue-wait { border-color: var(--fl-accent); background: color-mix(in srgb, var(--fl-accent) 12%, transparent); }
+.fl-queue-running { background: color-mix(in srgb, var(--fl-accent) 10%, transparent); }
+.fl-qst-running, .fl-qst-starting { color: color-mix(in srgb, var(--fl-accent) 70%, var(--fl-text)); font-weight: 650; }
+.fl-qst-done { color: color-mix(in srgb, var(--fl-worker) 70%, var(--fl-text)); }
+.fl-qst-failed { color: color-mix(in srgb, var(--fl-bad) 70%, var(--fl-text)); }
 .fl-launch-row { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; text-align: left; margin: 0 0 6px; }
 .fl-launch-row.fl-on { border-color: var(--fl-accent); }
 .fl-st-block { margin: 14px 0 0; }

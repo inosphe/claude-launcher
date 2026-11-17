@@ -45,7 +45,7 @@ import yaml
 from aiohttp import web
 
 from .. import fleet, fleet_preflight, milestone, permissions, workspec, workspec_import
-from . import actors, fleet_launches, fleet_proposals, fleet_status
+from . import actors, fleet_launches, fleet_proposals, fleet_status, milestone_queue
 
 
 def dump(doc: dict) -> str:
@@ -122,13 +122,18 @@ def _default_board(board_dir: str):
 def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = None,
             proposals: Optional[fleet_proposals.FleetProposals] = None,
             board: Optional[Callable[[str], object]] = None,
-            http_probe: Optional[fleet_preflight.HttpProbe] = None):
+            http_probe: Optional[fleet_preflight.HttpProbe] = None,
+            queue: Optional[milestone_queue.MilestoneQueue] = None,
+            queue_timer: bool = True):
     """Add the routes. ``backend(doc, board_dir, app=, loop=, actor=)``
     builds the executor's backend (tests pass a fake). ``proposals`` is the
     proposal store (default: one in memory, without a terminal to tell); its
     thread mirror is wired here when it has none. ``board(board_dir)`` is the
     board a preset's candidates and checks read (default: ``claunch beads``
-    there), ``http_probe(url)`` the ``http`` check's request."""
+    there), ``http_probe(url)`` the ``http`` check's request. ``queue`` is
+    the milestone queue (default: one in memory); ``queue_timer`` False keeps
+    the daemon's periodic look at it off (tests call
+    ``app["milestone_queue_tick"]`` themselves)."""
     make_backend = backend or _default_backend
     make_board = board or _default_board
     if proposals is None:
@@ -484,26 +489,34 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         launch, resolved, err, extra = proposal_check(doc, launch)
         return launch, resolved, (fail(400, err, **extra) if err else None)
 
-    def running_for(epic_name: str) -> Optional[dict]:
-        """The latest recorded milestone launch for ``epic_name`` whose root
-        session is still alive, or None."""
+    def live_milestones(epic_name: Optional[str] = None) -> list:
+        """The recorded milestone launches (newest first) whose root session
+        is still alive -- for ``epic_name`` only when it is given."""
         lookup = fleet_status._default_lookup(app)
         try:
             doc = fleet.get_preset(fleet.MILESTONE_NAME)[0]
         except fleet.FleetError:
-            return None
+            return []
+        out = []
         for rec in fleet_launches.list_records(fleet_launches.MAX_LIST):
             if rec.get("preset") != fleet.MILESTONE_NAME or not rec.get("ok"):
                 continue
             given = fleet.normalize_inputs(doc, {"inputs": dict(rec.get("inputs") or {})})
-            if str(given["inputs"].get(fleet.planner_source(doc)) or "") != epic_name:
+            epic = str(given["inputs"].get(fleet.planner_source(doc)) or "")
+            if epic_name is not None and epic != epic_name:
                 continue
             root = next(iter(rec.get("sessions") or []), "")
             info = lookup(root) if root else None
             if info and str(info.get("status") or "") not in GONE:
-                return {"launch": rec.get("id"), "root": root, "mesh": rec.get("mesh"),
-                        "status": info.get("status")}
-        return None
+                out.append({"launch": rec.get("id"), "root": root, "mesh": rec.get("mesh"),
+                            "status": info.get("status"), "epic": epic})
+        return out
+
+    def running_for(epic_name: str) -> Optional[dict]:
+        """The latest recorded milestone launch for ``epic_name`` whose root
+        session is still alive, or None."""
+        live = live_milestones(epic_name)
+        return {k: v for k, v in live[0].items() if k != "epic"} if live else None
 
     def import_proposal(doc: dict, *, profile: str = "", session: str = "") -> Optional[dict]:
         """After a spec import (claunch-dwwyx, requirement 4): for a
@@ -570,6 +583,170 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
             return {"status": "refused", "why": str(exc)}
 
     app["fleet_import_proposal"] = import_proposal
+
+    # ------------------------------------------------ the milestone queue
+    # (claunch-ptgkg, daemon/milestone_queue.py): uploaded milestone specs
+    # wait here; a row's turn imports it and files its proposal.
+    if queue is None:
+        queue = milestone_queue.MilestoneQueue()
+    app["milestone_queue"] = queue
+
+    def queue_outside() -> str:
+        """A live milestone the queue did not start, which the head waits
+        for. A finished row's scheduler (still landing, freezing) does not
+        hold the next turn."""
+        mine = {r["name"] for r in queue.list() if r["status"] == milestone_queue.DONE}
+        for live in live_milestones():
+            if live["epic"] not in mine:
+                return (f"마일스톤 {live['epic'] or '?'} 의 스케줄러 {live['root']} 가 실행 중이다"
+                        f"(실행 기록 {live['launch']}) — 끝나면 다음 차례가 시작된다")
+        return ""
+
+    def queue_finished(row: dict):
+        """(finished?, why) for the running row: its milestone is done, or
+        its proposal was declined or withdrawn (then ``why`` says so)."""
+        rid = row.get("proposal") or ""
+        rec = proposals.get(rid) if rid else None
+        if rec is not None and rec.get("status") in (fleet_proposals.DECLINED,
+                                                     fleet_proposals.WITHDRAWN):
+            return True, f"실행 제안 {rid} 이 {rec['status']} 되었다 — 마일스톤은 시작되지 않았다"
+        b, _where, err = board_of(row.get("workspace") or "")
+        if b is None:
+            return False, err
+        st = milestone.state(b, row["name"])
+        if st.get("next") == "done":
+            return True, ""
+        closed = len(st.get("closed") or [])
+        return False, f"{row['name']} 진행 중 — 범위 {closed}/{st.get('scopes', 0)} 닫힘, next {st.get('next')}"
+
+    def queue_start(row: dict, loop) -> dict:
+        """Import the row's spec (the #/spec executor) and file its Fleet
+        proposal. The import is the daemon's, so the actor says so."""
+        doc, errs = milestone_queue.parse(row.get("yaml") or "", row.get("workspace") or "")
+        if doc is None:
+            return {"ok": False, "error": "; ".join(errs)}
+        try:
+            where = workspec_import.board_dir(doc)
+        except workspec.SpecError as exc:
+            return {"ok": False, "error": str(exc)}
+        actor = actors.make(actors.DAEMON, "milestone-queue")
+        built = make_backend(doc, where, app=app, loop=loop, actor=actor)
+        try:
+            workspec_import.execute(doc, built, leader_choice="",
+                                    profile=row.get("profile") or "", base_dir=where)
+        except Exception as exc:  # a refused or stopped import: the row fails
+            return {"ok": False, "error": f"import: {exc}"}
+        out = import_proposal(doc, profile=row.get("profile") or "", session="") or {}
+        status = out.get("status")
+        if status == "refused":
+            return {"ok": False, "epic": out.get("epic", ""),
+                    "error": f"실행 제안을 올리지 못했다: {out.get('why')}"}
+        prop = out.get("proposal") or {}
+        return {"ok": True, "epic": out.get("epic", ""), "proposal": prop.get("id", ""),
+                "note": "" if status == "filed" else str(out.get("why") or "")}
+
+    queue_lock = asyncio.Lock()
+
+    async def queue_tick() -> dict:
+        loop = asyncio.get_running_loop()
+        async with queue_lock:
+            return await asyncio.to_thread(
+                queue.tick, start=lambda row: queue_start(row, loop),
+                finished=queue_finished, outside=queue_outside)
+
+    app["milestone_queue_tick"] = queue_tick
+
+    def queue_view(extra: Optional[dict] = None) -> web.Response:
+        return web.json_response({"rows": queue.list(), "wait": queue.wait, **(extra or {})})
+
+    def queue_refused(exc: milestone_queue.QueueRefused) -> web.Response:
+        return fail(exc.status, exc.message, **exc.extra)
+
+    def person_only(request, what: str):
+        actor = actors.from_request(request)
+        allowed, why = permissions.allows("spec.import", actor)
+        if not allowed:
+            return fail(403, f"{what}: {why}", permission_error=True,
+                        permission_action="spec.import")
+        return None
+
+    async def queue_list(_request):
+        return queue_view()
+
+    async def queue_enqueue(request):
+        bad = person_only(request, "queueing a milestone spec imports it later")
+        if bad:
+            return bad
+        body = await body_of(request)
+        text = body.get("yaml")
+        doc, errs = milestone_queue.parse(text, str(body.get("workspace") or ""))
+        if doc is None:
+            lines = workspec.locate(text, errs) if isinstance(text, str) else []
+            return fail(400, errs[0] if len(errs) == 1 else f"{len(errs)} problem(s) in the spec",
+                        errors=errs, lines=lines)
+        live = running_for(str(doc.get("name") or ""))
+        if live:
+            return fail(409, f"명세 {doc['name']} 의 스케줄러 {live['root']} 가 이미 실행 중이다"
+                             f"(실행 기록 {live['launch']})", running=live)
+        try:
+            row = queue.enqueue(text=text, doc=doc, by=str(actors.from_request(request).get("name") or "web"),
+                                profile=str(body.get("profile") or ""),
+                                filename=str(body.get("filename") or ""))
+        except milestone_queue.QueueRefused as exc:
+            return queue_refused(exc)
+        moved = await queue_tick()
+        now = next((r for r in queue.list() if r["id"] == row["id"]), row)
+        return queue_view({"ok": True, "row": now, "tick": moved})
+
+    async def queue_move(request):
+        bad = person_only(request, "reordering the milestone queue")
+        if bad:
+            return bad
+        body = await body_of(request)
+        try:
+            queue.move(request.match_info["rid"], body.get("to"))
+        except milestone_queue.QueueRefused as exc:
+            return queue_refused(exc)
+        return queue_view({"ok": True})
+
+    async def queue_remove(request):
+        bad = person_only(request, "removing a milestone from the queue")
+        if bad:
+            return bad
+        try:
+            row = queue.remove(request.match_info["rid"])
+        except milestone_queue.QueueRefused as exc:
+            return queue_refused(exc)
+        return queue_view({"ok": True, "removed": row})
+
+    async def queue_next(request):
+        """「다음 시작」: end the running row by hand and give the next its turn."""
+        bad = person_only(request, "starting the next milestone")
+        if bad:
+            return bad
+        ended = queue.advance(by=str(actors.from_request(request).get("name") or "web"))
+        moved = await queue_tick()
+        return queue_view({"ok": True, "ended": ended, "tick": moved})
+
+    async def queue_loop(app_):
+        while True:
+            await asyncio.sleep(milestone_queue.TICK_SECONDS)
+            try:
+                await queue_tick()
+            except Exception:
+                milestone_queue.log.exception("milestone queue tick failed")
+
+    async def queue_started(app_):
+        if queue_timer:
+            app_["milestone_queue_task"] = asyncio.ensure_future(queue_loop(app_))
+
+    async def queue_stopped(app_):
+        task = app_.get("milestone_queue_task")
+        if task is not None:
+            task.cancel()
+
+    app.on_startup.append(queue_started)
+    app.on_shutdown.append(queue_stopped)
 
     async def post_import_proposal(request):
         """``POST /api/fleet/import-proposal`` -- the CLI's ``claunch spec
@@ -680,5 +857,11 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
     app.router.add_post("/api/fleet/import-proposal", post_import_proposal)
     app.router.add_post("/api/fleet/proposals/{rid}/decline", decline)
     app.router.add_post("/api/fleet/proposals/{rid}/withdraw", withdraw)
+    # The milestone queue (claunch-ptgkg).
+    app.router.add_get("/api/fleet/milestone-queue", queue_list)
+    app.router.add_post("/api/fleet/milestone-queue", queue_enqueue)
+    app.router.add_post("/api/fleet/milestone-queue/next", queue_next)
+    app.router.add_post("/api/fleet/milestone-queue/{rid}/move", queue_move)
+    app.router.add_delete("/api/fleet/milestone-queue/{rid}", queue_remove)
     # The status view of a recorded launch and its actions (claunch-n5fvj).
     fleet_status.install(app, board=make_board)

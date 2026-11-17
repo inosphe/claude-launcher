@@ -979,10 +979,13 @@ def build_app(
     # expand into a work spec and launch through its import.
     # An agent's fleet launch proposal (daemon/fleet_proposals.py,
     # claunch-9t953) waits there for a person, with no deadline.
-    from . import fleet_api, fleet_proposals
+    # The milestone queue (daemon/milestone_queue.py, claunch-ptgkg): uploaded
+    # milestone specs wait their turn; a turn imports and files a proposal.
+    from . import fleet_api, fleet_proposals, milestone_queue
     fleet_api.install(app, proposals=fleet_proposals.FleetProposals(
         path=fleet_proposals.path(),
-        notify=functools.partial(_deliver_to_session, manager)))
+        notify=functools.partial(_deliver_to_session, manager)),
+        queue=milestone_queue.MilestoneQueue(path=milestone_queue.path()))
     # World-model simulations (daemon/sim_api.py, claunch-efnbt): records,
     # ownership (released by an exit hook it adds), rounds, owner notices.
     from . import sim_api
