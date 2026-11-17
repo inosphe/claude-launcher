@@ -8885,6 +8885,50 @@ class MeshManager:
             )
         return member
 
+    def peer_remote_member(
+        self, name: str, machine: str, token: str, session: str,
+    ) -> Member:
+        """The member ``session`` of the CALLING daemon ``machine`` wears in
+        mesh ``name`` -- the check a remote thread guest's daemon passes when
+        it reads or answers a thread here on that session's behalf
+        (claunch-zh0l8). The link token authenticates ``machine``; the row
+        must say the session runs there, so a peer cannot speak for a session
+        of a third daemon (or for one of ours)."""
+        mesh = self._inbound(name, machine, token)
+        self._check_link_token(mesh, machine, token)
+        for member in mesh.members.values():
+            if member.session == session and self.host_machine(mesh, member) == machine:
+                return member
+        raise MeshError(
+            f"session {session!r} of daemon {machine!r} is not a member of "
+            f"mesh {mesh.name!r} here"
+        )
+
+    def guest_route(self, machine: str, session: str) -> Mesh:
+        """The mesh through which THIS daemon's ``session`` reaches the daemon
+        ``machine`` -- one where the session is a local member and a link to
+        ``machine`` is held. Used to read and answer a thread of ``machine``
+        the session is a remote guest of (claunch-zh0l8)."""
+        unlinked = False
+        for mesh in self.list():
+            if self.member_for_session(mesh, session) is None:
+                continue
+            if machine in mesh.links:
+                return mesh
+            unlinked = True
+        if unlinked:
+            raise MeshError(
+                f"no link to daemon {machine!r} in any mesh {session!r} is in"
+            )
+        raise MeshError(f"session {session!r} is not a member of any mesh here")
+
+    async def guest_call(self, machine: str, session: str, path: str,
+                         body: dict) -> dict:
+        """One ``/peer/shadow/guest/*`` request to ``machine`` on behalf of
+        this daemon's ``session``."""
+        mesh = self.guest_route(machine, session)
+        return await self._peer_call(mesh, machine, path, {"session": session, **body})
+
     def host_machine(self, mesh: Mesh, member: Member) -> str:
         """The daemon ``member``'s session runs on — "" when it is this one.
 

@@ -911,6 +911,11 @@ DAEMON_DEFAULTS = {
     # ever showed: the whole history, thinking blocks the TUI folds away,
     # and tool results the screen cut short. Read LIVE on every request.
     "shadow_transcript": True,
+    # Whether those members' threads cross daemons (daemon/shadow_threads.py,
+    # claunch-zh0l8): that operator reads and answers them, and a session of
+    # another daemon is a guest of a thread here (or ours of one there). Read
+    # LIVE on every request.
+    "shadow_threads": True,
     # The cflow v2 clock (daemon/cflow2_clock.py): wait probes, delegation
     # budgets, spec.monitors, and serving session delegations. Off = v2
     # delegations fall back to the next executor (no heartbeat is written)

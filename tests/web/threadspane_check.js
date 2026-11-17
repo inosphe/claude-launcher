@@ -1271,6 +1271,65 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     P.unmount();
   }
 
+  /* remote mode (claunch-zh0l8): a member of another daemon, read and
+     answered through /api/shadows/<machine>/<session>/threads. The person's
+     read mark is not sent, a reply carries only its text, and what does not
+     cross (new thread, title, guests, close, resend/revert) is hidden. */
+  {
+    const where = {machine: "pcA", session: "sa"};
+    assert.equal(P.remotePath("/api/threads?session=sa", undefined, where), "/api/shadows/pcA/sa/threads");
+    assert.equal(P.remotePath("/api/threads/th-r?before=0&limit=50&mark_read=1", undefined, where),
+                 "/api/shadows/pcA/sa/threads/th-r?before=0&limit=50");
+    assert.equal(P.remotePath("/api/threads/th-r/messages", {text: "x"}, where),
+                 "/api/shadows/pcA/sa/threads/th-r/messages");
+    for (const [path, body] of [["/api/threads", {to: "sa"}], ["/api/threads/th-r/close", {}],
+                                ["/api/threads/th-r/guests", {guest: "x"}], ["/api/threads/th-r/title", {title: "t"}],
+                                ["/api/threads/images", {}], ["/api/threads/forkable?session=sa", undefined]]) {
+      assert.equal(P.remotePath(path, body, where), null, `${path} does not cross`);
+    }
+    const rt = {id: "th-r", session: "sa", title: "Remote", status: "open", last_seq: 1, guests: [],
+                last: {author: "agent", body: "hi"}};
+    const rcalls = [];
+    const rapi = async (p, opts = {}) => {
+      rcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
+      let doc = {};
+      if (p === "/api/shadows/pcA/sa/threads") doc = {session: "sa", threads: [rt], guest_threads: [], open: 1, agent_seq: 1};
+      else if (p.startsWith("/api/shadows/pcA/sa/threads/th-r?")) doc = {thread: rt, messages: [
+        {seq: 1, author: "agent", body: "hi", at: "2026-11-17T00:00:00+00:00"}]};
+      else if (p === "/api/shadows/pcA/sa/threads/th-r/messages") doc = {thread: rt, message:
+        {seq: 2, author: "user", body: "answer", at: "2026-11-17T00:00:01+00:00"}, delivered: true};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const rh = document.createElement("div");
+    P.mount(rh, "sa", {api: rapi, storageKey: "rk", remote: {machine: "pcA"}});
+    await settle();
+    assert.equal(rcalls[0][1], "/api/shadows/pcA/sa/threads", "the list comes from the host through this daemon");
+    assert.ok(rcalls.every((c) => c[1].startsWith("/api/shadows/pcA/sa/")), "nothing asks the local threads routes");
+    assert.ok(rcalls.every((c) => !c[1].includes("mark_read")), "the person's read mark stays here");
+    assert.ok(rh.querySelector(".th-pane").classList.contains("th-remote"), "the remote pane hides what does not cross");
+    const rbox = rh.querySelector(".th-compose .th-text");
+    rbox.value = "answer";
+    rbox.fire("input");
+    rbox.fire("keydown", {key: "Enter"});
+    await settle();
+    assert.deepEqual(rcalls.find((c) => c[0] === "POST"),
+                     ["POST", "/api/shadows/pcA/sa/threads/th-r/messages", {text: "answer"}]);
+    P.unmount();
+    // the same name mounted locally is a different list, and asks the local routes
+    const lcalls = [];
+    const lapi = async (p, opts = {}) => {
+      lcalls.push(p);
+      return {ok: true, status: 200, json: async () => ({session: "sa", threads: [], guest_threads: [], open: 0, agent_seq: 0})};
+    };
+    const lh = document.createElement("div");
+    P.mount(lh, "sa", {api: lapi, storageKey: "lk"});
+    await settle();
+    assert.equal(lcalls[0], "/api/threads?session=sa");
+    assert.ok(!lh.querySelector(".th-pane").classList.contains("th-remote"));
+    assert.equal(lh.querySelectorAll(".th-item").length, 0, "the remote list is not drawn for the local session");
+    P.unmount();
+  }
+
   /* guest marks (claunch-br084): with two guests in one thread each guest's
      message and chip carries a numbered mark, and the two differ; a thread
      with a single guest keeps the plain bubble. */
@@ -2251,6 +2310,10 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   assert.ok(app.includes('if (isTalkPane(kind)) globalThis.TalkPane?.unmount();'));
   assert.ok(app.includes('$("term-threadsbtn").addEventListener("click", () => toggleSplitPane("threads"));'));
   assert.equal(app.split("refreshThreadsRail(),").length - 1, 2, "boot and the poll both read the rail");
+  // The remote-shadow view's thread panel (claunch-zh0l8).
+  assert.ok(html.includes('id="shadow-threads-toggle"') && html.includes('id="shadow-threads"'));
+  assert.ok(/ThreadsPane\?\.mount\(box, shadowOpen\.name, \{[\s\S]{0,120}remote: \{ machine: shadowOpen\.machine \}/.test(app),
+            "the shadow view mounts the pane in its remote mode");
   assert.ok(!/innerHTML/.test(src), "threads-pane.js never assigns HTML");
   console.log("threads pane checks passed");
 })().catch((e) => { console.error(e); process.exitCode = 1; });

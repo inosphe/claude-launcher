@@ -703,6 +703,7 @@ def build_app(
     gate_timeout: float = restart_gate.GATE_TIMEOUT,
     goto_timeout: float = goto_gate.GATE_TIMEOUT,
     shared_read_max_age: float = 0.0,
+    threads_store=None,
 ) -> web.Application:
     cookie_sessions = login_sessions.LoginSessions()
     # Identifies this daemon *process*, and is handed out by /api/health (which
@@ -1019,7 +1020,9 @@ def build_app(
     # Session threads (daemon/threads_api.py, claunch-doj98): sub-topic
     # conversations beside the terminal, typed into the session by id.
     from . import threads_api
-    threads_api.install(app)
+    # ``threads_store``: a test standing up two daemons in one process gives
+    # each its own store, as two machines have (claunch-zh0l8).
+    threads_api.install(app, threads_store)
     # Each session's own shell (daemon/session_shells.py), and its agent
     # face (daemon/shell_api.py). The CLI tab's shell above is the user's
     # alone — no agent route reaches it (claunch-jg8pt rolled that back).
