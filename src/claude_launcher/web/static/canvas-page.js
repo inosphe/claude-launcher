@@ -713,7 +713,14 @@ globalThis.CanvasPage = (() => {
     frame.body.append(t.screen, t.termHost);
     frame.grip.addEventListener("pointerdown", (ev) => startDrag(ev, t, "size"));
     frame.head.addEventListener("pointerdown", (ev) => startDrag(ev, t, "move"));
-    node.addEventListener("pointerdown", () => focusTile(name), true);
+    node.addEventListener("pointerdown", () => {
+      attn("tile.click", name);
+      focusTile(name);
+    }, true);
+    // Keyboard focus into the tile (its grid's textarea, a header control):
+    // the attention log's `tile.focus`. A tile that is only visible files
+    // nothing (claunch-5cijd.11).
+    node.addEventListener("focusin", () => attn("tile.focus", name));
     // Every way the grid's box can change — the grip, ⤢, a header that grows
     // or folds above it, the window, the capture giving way to the grid —
     // refits it, the way the session window's `#terminal` does (the same
@@ -1277,9 +1284,19 @@ globalThis.CanvasPage = (() => {
     savePreset();
   }
 
+  /* One attention event about a tile (attention.js); nothing when the
+     module is not on the page. */
+  function attn(kind, name) {
+    const a = globalThis.ClaunchAttention;
+    if (a && typeof a.note === "function") {
+      a.note(kind, { session: name, pane: "canvas", ref: "s:" + name });
+    }
+  }
+
   function toggleMax(t) {
     if (!t) return;
     if (!t.maxed) {
+      attn("tile.maximize", t.session);
       t.before = { ...t.box };
       const rect = boardRect();
       t.box = { w: Math.max(pool.MIN_W, Math.round(rect.width - 24)),
