@@ -1551,6 +1551,13 @@
         <fieldset id="new-worktree" class="new-worktree">
           <legend><span class="sess-spawn-step">6</span> Worktree</legend>
           <p class="sess-spawn-group-blurb">the checkout this session works in</p>
+          <!-- A spawned child's one-click answer for "work in my parent's
+               checkout". Shown only while the list was read from the
+               parent's directory (worktreeParentOffer in app.js); the
+               launch sends no worktree, as "existing" + the parent's
+               checkout entry does. (claunch-r6m9v) -->
+          <label id="new-worktree-parent-row" class="check hidden"><input type="radio" name="worktree_mode" value="parent">
+            <span id="new-worktree-parent-label">parent's checkout</span></label>
           <label class="check"><input type="radio" name="worktree_mode" value="" checked>
             <span>no worktree — use the selected directory</span></label>
           <label class="check"><input type="radio" name="worktree_mode" value="new">
