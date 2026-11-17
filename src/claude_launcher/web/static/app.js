@@ -31587,6 +31587,16 @@ function openSplit(name, kind = "run", opts) {
   rec.frame = frame;
   rec.body = frame.body;
   splitPanes.set(kind, rec);
+  // The attention log (claunch-5cijd.11): this pane opened, and a focus that
+  // lands in it later is the reader coming back to it. `rec.kind`, not
+  // `kind`: the conversation pane's tabs rename it in place.
+  // Guarded: reduced harnesses slice openSplit() without the helper.
+  const noteAttn = typeof attnNote === "function" ? attnNote : null;
+  if (noteAttn) noteAttn("panel.open", { session: name, pane: kind, ref: kind + ":" + name });
+  if (noteAttn && rec.body && rec.body.addEventListener) {
+    rec.body.addEventListener("focusin", () => noteAttn("panel.focus",
+      { session: rec.name, pane: rec.kind, ref: rec.kind + ":" + rec.name }));
+  }
   const body = rec.body;
   // The briefing card (claunch-arhf5.5): the surface the header's ▸ draws as
   // a strip in the column is a pane here, so floating gives it a window. Its
@@ -33445,6 +33455,10 @@ function route() {
         // relied on — that is the link's job now.
         reconnectNow();
       } else attach(r.name);
+      // Guarded: reduced harnesses slice route() without the attention helper.
+      if (typeof attnNote === "function") {
+        attnNote("session.open", { session: r.name, pane: "terminal", ref: "s:" + r.name });
+      }
       // Every link to a session says #/s/<name>; which of its two views
       // opens is the session's own remembered choice (sessLayoutFor().view).
       // Only for a link just followed from another session: walking from
@@ -33478,6 +33492,9 @@ function route() {
       const sessView = !r.machine && !!(history.state && history.state.sessView);
       if (sessView && r.name !== currentName && typeof attach === "function") attach(r.name);
       openTranscript(r.name, r.machine);
+      if (!r.machine && typeof attnNote === "function") {
+        attnNote("session.open", { session: r.name, pane: "log", ref: "s:" + r.name });
+      }
       // The attached session's own conversation is its HTML view; another
       // session's or a shadow's transcript is a page of its own and says
       // nothing about how the reader likes that session.
@@ -33542,6 +33559,7 @@ function route() {
 window.addEventListener("hashchange", () => route());
 // The one place a session link's own `href` is caught (see the function).
 bindSessionLinkClicks();
+bindAttention();
 
 /* Navigate, even when the URL already says where we are: assigning the hash
    the browser already has is discarded as a no-op, and the callers here mean
@@ -33579,6 +33597,33 @@ function openSession(name, opts) {
    canvas. It is a no-op outside the canvas: there the browser's own hash
    navigation is already the right answer, and a page that is not the canvas
    must not have its clicks intercepted at all. */
+/* The attention event log (attention.js, claunch-5cijd.11): one call per
+   place the person's attention moved. A no-op when the module is not on the
+   page (reduced harnesses slice this file without it). */
+function attnNote(kind, fields) {
+  const a = globalThis.ClaunchAttention;
+  if (a && typeof a.note === "function") a.note(kind, fields || {});
+}
+
+/* Posts go through the page's own fetch (its base path and login cookie),
+   and a focus that lands in the session's terminal is `session.focus`. */
+function bindAttention() {
+  const a = globalThis.ClaunchAttention;
+  if (!a || typeof a.configure !== "function") return;
+  a.configure({ send: (events) => apiFetch("/api/attention/events", {
+    method: "POST", keepalive: true,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ events }),
+  }) });
+  document.addEventListener("focusin", (ev) => {
+    const host = $("terminal");
+    if (host && currentName && ev.target && host.contains(ev.target)) {
+      attnNote("session.focus", { session: currentName, pane: "terminal",
+                                  ref: "s:" + currentName });
+    }
+  });
+}
+
 function bindSessionLinkClicks() {
   document.addEventListener("click", (ev) => {
     if (ev.defaultPrevented || ev.button !== 0) return;
@@ -70457,6 +70502,9 @@ function notify(title, sub, opts) {
     close.title = "dismiss (the history keeps it)";
     close.addEventListener("click", (ev) => {
       if (ev && ev.stopPropagation) ev.stopPropagation();
+      if (typeof attnNote === "function") {
+        attnNote("notice.dismiss", { session: o.session || "", pane: source, ref: o.sync || key });
+      }
       noticeSyncDismiss(key);
       dismissNotice(key);
     });
@@ -70469,6 +70517,9 @@ function notify(title, sub, opts) {
   node.title = o.session ? sessionInfoTooltip(o.session, `open ${o.session}`)
     : dismissable ? "click to dismiss" : "stays until the alert clears";
   node.addEventListener("click", () => {
+    if (typeof attnNote === "function") {
+      attnNote("notice.click", { session: o.session || "", pane: source, ref: o.sync || key });
+    }
     if (dismissable) {
       noticeSyncDismiss(key);
       dismissNotice(key);

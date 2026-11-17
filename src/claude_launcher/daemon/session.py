@@ -2276,6 +2276,10 @@ class Session:
         # typed here 20 seconds ago" because a script did would be worse
         # than saying nothing.
         self.last_input_at = _utcnow()
+        # One attention row per burst of typing (claunch-5cijd.11); the
+        # hook does nothing when no daemon installed the log.
+        from . import attention_log
+        attention_log.note_terminal_input(str(self.sdef.name))
         if composing:
             # A mark only *opens* a draft as uncommitted: one arriving after
             # the commit's own bytes must not downgrade text that is

@@ -1025,6 +1025,10 @@ def build_app(
     from . import refgraph_api
     _refgraph = refgraph_api.install(app)
     app["ctxsum"].refgraph = _refgraph.record_model
+    # The attention event log (daemon/attention_log.py, claunch-5cijd.11):
+    # where the person looked, appended in order, beside the ctxsum ledger.
+    from . import attention_log
+    attention_log.install(app)
     # Session threads (daemon/threads_api.py, claunch-doj98): sub-topic
     # conversations beside the terminal, typed into the session by id.
     from . import threads_api

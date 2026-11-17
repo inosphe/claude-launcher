@@ -23,6 +23,7 @@ operators v2(`operators_v2.py`)는 읽지 않고 호출하지 않는다.
 | 설정 | `src/claude_launcher/store.py` `DAEMON_DEFAULTS` | `ctxsum*` 키와 `jev_model_ctxsum` |
 | 사건 수집 | `src/claude_launcher/daemon/ctxsum_events.py` | thread·QA·plan 저장소와 cflow2 런 파일을 읽어 사건 행을 만든다. LLM·Jev 호출이 없다 |
 | 트리 | `src/claude_launcher/daemon/ctxsum_tree.py` | 배치, 보기, 닿음, stack, 묶음 요약, 그 라우트. Jev 주제 판정은 feature `jev`(purpose `ctxsum_tree`), 묶음 요약은 feature `ctxsum`(purpose `bundle`) |
+| 주의 사건 로그 | `src/claude_launcher/daemon/attention_log.py`, `web/static/attention.js` | SQLite `daemon_dir()/attention.sqlite`, 수집·합류·기간 API. 아래 「주의 사건 로그」 절 |
 | 테스트 | `tests/test_ctxsum.py`, `tests/test_ctxsum_events.py`, `tests/test_ctxsum_tree.py` | Jev와 LLM 호출을 대체해서 실행한다 |
 
 ## 세 단위
@@ -1041,6 +1042,67 @@ harness 1)을 교환 하나씩 늘려 가며 턴 종료 패스를 27회 실행�
 - `SessionDef.task`가 비어 있거나 전달된 문구와 첫 줄이 다르면 오프닝 전달은 일반 전달로 처리된다.
 - 기계 전달(mesh, notice, cflow)도 교환을 연다. 실측한 세션 하나에서 교환 25개 가운데 `opener`가 `user`인 교환은
   1개였다. 범위 설정과 호출 예산은 「비용」 절에 있다.
+
+## 주의 사건 로그 (claunch-5cijd.11)
+
+주의 경로 복기 화면의 1단계다. 사람의 주의가 옮겨 간 순간을 시각순으로 추가만 하는 로그에 모은다. 화면은 만들지 않는다(렌더링 .12, 상호작용 .13).
+
+### 저장
+
+- 위치: `daemon_dir()/attention.sqlite`. ctxsum 원장(`ctxsum.sqlite`) 옆의 별도 파일이다. 코드는 `src/claude_launcher/daemon/attention_log.py`다.
+- 테이블 `events` 하나. 행은 `{at, kind, session, pane, ref, refs, src}`이고, 합류 행의 중복을 막는 `key`(UNIQUE, 대시보드 행은 NULL)와 `created_at`이 붙는다.
+- 추가 전용이다. 트리거가 `UPDATE`와 `DELETE`를 거절한다. 이미 쓴 행은 고치지 않는다.
+
+| 열 | 내용 |
+|---|---|
+| `at` | 일어난 시각(epoch 초). 대시보드 사건은 브라우저 시계, 합류 사건은 원본 기록의 시각. 데몬 시계와 1시간 넘게 차이 나면 데몬 시각으로 쓴다 |
+| `kind` | 아래 표의 값 |
+| `session` | 관련 세션 이름. 없으면 빈 문자열 |
+| `pane` | 사건이 난 화면 부분이나 원본: `terminal`, `log`, `canvas`, 패널 종류(`run`, `plan`, `threads`, `qa` 등), 알림 출처, timeline 원본(`gate`, `qa`, `thread` 등), `session` |
+| `ref` | 대상 id. 보낸 쪽이 정한다: `s:<세션>`, `<패널>:<세션>`, 알림의 sync 키, timeline 사건 키 |
+| `refs` | 데몬이 채우는 관련 id 목록: `issue:<id>`, `parent:<세션>`, timeline 응답은 `by:<closer>`. 대시보드는 보내지 않는다(보내면 400) |
+| `src` | `dashboard`, `terminal`, `timeline`, `daemon` |
+
+### 사건 종류
+
+코드의 정본은 `attention_log.ATTN_KINDS` 하나다. 이 표와 그 상수가 같은지는 `tests/test_attention_log.py`가 확인한다.
+
+| kind | src | 기록하는 것 |
+|---|---|---|
+| `session.open` | dashboard | 세션 페이지(카드 상세)를 열었다 |
+| `session.focus` | dashboard | 열려 있던 세션 페이지의 터미널에 포커스가 들어왔다 |
+| `tile.focus` | dashboard | canvas 타일에 키보드 포커스가 들어왔다 |
+| `tile.click` | dashboard | canvas 타일을 눌렀다 |
+| `tile.maximize` | dashboard | canvas 타일을 최대화했다 |
+| `panel.open` | dashboard | 패널(thread·QA·plan·run 등)을 열었다 |
+| `panel.focus` | dashboard | 열려 있던 패널에 포커스가 들어왔다 |
+| `notice.click` | dashboard | 알림 카드를 눌렀다 |
+| `notice.dismiss` | dashboard | 알림 카드를 닫았다 |
+| `terminal.input` | terminal | 세션 터미널에 사람이 입력했다(입력 묶음 하나에 한 행) |
+| `respond` | timeline | 사람이 게이트·QA·thread·승인 요청에 답했다 |
+| `session.spawn` | daemon | 세션이 시작됐다 |
+| `session.exit` | daemon | 세션이 끝났다 |
+
+화면에 보이기만 한 것(타일이 보드에 떠 있음, 알림 카드가 표시됨)은 기록하지 않는다.
+
+### 수집
+
+- 대시보드(`web/static/attention.js`): `ClaunchAttention.note(kind, {session, pane, ref})`. `document.hidden`인 동안에는 아무것도 기록하지 않는다. 같은 `(kind, session, pane, ref)`가 2초 안에 다시 오면 버린다. 3초마다(페이지가 숨겨질 때는 즉시) 최대 100건씩 `POST /api/attention/events`로 보낸다. 호출 위치는 `app.js`의 `route()`(세션 페이지), `bindAttention()`(터미널 포커스), `openSplit()`(패널 열기·포커스), `notify()`(알림 클릭·닫기)와 `canvas-page.js`의 타일 `pointerdown`·`focusin`·`toggleMax`다.
+- 데몬도 같은 키로 2초 debounce를 한 번 더 건다(탭 두 개가 같은 사건을 보낼 때).
+- 터미널 입력: 세션의 입력 경로(`session.py`, 사람이 터미널에서 친 키에서만 갱신되는 `last_input_at` 자리)가 `attention_log.note_terminal_input`을 부른다. 세션마다 60초 동안 입력이 없다가 들어온 첫 키가 한 행이다. `send-keys`는 세지 않는다.
+- 합류 패스(30초마다): 세션 기록의 `created_at`·`exited_at`으로 `session.spawn`·`session.exit`를 만들고, timeline 원장(`daemon_dir()/timeline/ledger.sqlite3`)을 읽기 전용으로 열어 `kind='decision'`, `state='user'`인 사건을 `t_close` 시각의 `respond`로 옮긴다. 두 원본은 바꾸지 않는다. timeline 수집기는 누군가 timeline 페이지를 보는 동안에만 돌므로, 그동안 원장에 들어온 응답만 합류된다.
+
+### API
+
+| 경로 | 내용 |
+|---|---|
+| `GET /api/attention/events?since=&until=&kind=&session=&limit=` | `since <= at < until`인 행을 시각순(`at`, `id`)으로. `since`는 필수, epoch 초나 ISO 8601. `kind`는 쉼표로 여럿. `limit` 기본 1000, 최대 5000. 응답 `{since, until, events, truncated}` |
+| `POST /api/attention/events` | 바디 `{events: [{kind, session?, pane?, ref?, at?}]}`. 대시보드 kind만 받는다. 응답 `{added, debounced}` |
+| `GET /api/attention/kinds` | 위 표를 `{kinds: [{kind, src, what}]}`로 |
+
+### 측정
+
+하루치 kind별 건수와 파일 크기는 실제 데몬에 이 코드가 올라간 뒤 claunch-5cijd.11 코멘트로 남긴다. 그 수가 2단계의 압축 규칙과 저장 기간을 정한다.
 
 ## 범위 밖
 
