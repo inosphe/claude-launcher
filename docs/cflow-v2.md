@@ -2057,8 +2057,14 @@ Finding이다.
 choose(`proceed` | `act`, `require_reason`)이고, 남은 항목의 처분은 그 다음의
 `end-decision`이 사람에게 묻는다.
 예외 하나: `test-skip-gate`(claunch-dsr4o)는 `chooser: user` choose로 남는다 — 표적 테스트 루프 `tests`와 `settle: race` par로 묶인 멈춤 버튼(옵션 `skip` 하나, `raise: user-skipped` → `test-skipped`)이라 브리프가 필요한 결정이 아니고, `ask-user`로 쓰면 테스트와 나란히 `ask-frame` 작업이 하나 더 서고 테스트 내내 런이 `waiting_approval`이 된다. 허용 목록은 이 이름 하나다(`tests/test_cflow2_improv_worker.py`의 `USER_CHOOSE_ALLOWED`).
-`workspace-gate`는 바꾸지 않았다: 답이 승인 하나이고 보류는 답하지 않는 것이므로
-선택지가 둘 이상인 `decision` 형식에 맞지 않는 승인(ask, `options` 없음)이다.
+`workspace-gate`는 작업 위치의 불합치나 판정 불가에 대해 `current`,
+`new-worktree`, `retry`, `stop` 중 하나를 사람이 선택한다. `new-worktree`의
+사유에는 대상 저장소의 절대 경로를 적는다. 선택한 워크트리는 세션의 작업
+위치로 기록하고, 런 저장 위치와 이슈 보드는 유지한다. `stop`은 사람이
+`resume`을 선택할 때까지 기다린다. 저장된 위치가 Git 저장소나 브랜치와
+일치하지 않으면 검사와 착지 판정이 중단된다.
+터미널 빠른 선택은 `new-worktree`를 누르면 경로 입력창을 열고, 실행 화면은
+사유 입력란에 경로가 있어야 해당 선택을 전송한다.
 같은 형태의 승인 둘이 뒤에 더해졌다(claunch-101wi). 둘 다 에이전트의 자체 판정
 (`chooser: agent`, `require_reason`)이 부정일 때만 서고, 거절(`decline`)은
 `on_decline` 결과로 끝나 감싸는 `try`가 받는다:
@@ -2805,13 +2811,14 @@ improv-worker-v2는 회차의 작업 본체를 동적 호출로 부른다. 호�
   사용자 질문 `round-kind-ask`(ask-user, 선택지 coding·design·investigation, 대시보드 알림)가
   열리고 그 답이 회차 성격이 된다(`by: user`, `reason`은 답의 이유, claunch-5h24e.3).
   세 번 reframe으로 답하면 coding이다. investigation이면 회차 본문(`round-body`)이 batch
-  (일감 루프·착지) 대신 `investigation` 하나이고, 작업 위치·브랜치·착지 매체·코딩 전
+  (일감 루프·착지) 대신 `investigation` 하나이고, 작업 위치 게이트·브랜치·착지 매체·코딩 전
   시뮬레이션(`work-setup`)도 건너뛴다. 이슈는 wrapup이 조건부 규칙
   `investigation-round`에 따라 `answered (investigation round)` 사유로 닫는다.
 - design(architect)은 요구사항·제약·구조·인터페이스·대안·검증 계획을 작성한다.
-  작업 위치·브랜치·착지 매체·코딩 전 시뮬레이션과 구현 batch를 건너뛰고
+  작업 위치 게이트·브랜치·착지 매체·코딩 전 시뮬레이션과 구현 batch를 건너뛰고
   `improv-design-v2`를 호출한다. wrapup이 `DESIGN:` 기록을 확인한 뒤
   `designed (design round)` 사유로 이슈를 닫는다. 후속 구현 이슈는 별도로 관리한다.
+  두 회차도 저장된 세션 작업 경로는 복원해 조사와 설계에 사용한다.
   design·investigation 입력은 코딩 승인을 false로 잠근다. auto와 다음 회차의
   auto 리셋은 유지된다. 기존 `work` 회차 입력은 새 런에서 `coding`으로 지정한다.
   이미 실행 중인 런은 시작할 때 고정된 정의를 계속 사용한다.

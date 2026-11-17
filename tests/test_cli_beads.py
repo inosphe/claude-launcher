@@ -218,6 +218,63 @@ def test_the_cli_registers_the_subcommand():
     assert ns.func is cli_beads._cmd
 
 
+def test_explicit_board_directory_uses_original_board_from_another_repo(
+    repo, tmp_path, fake_br, monkeypatch
+):
+    from claude_launcher import cli
+
+    beads = repo / ".beads"
+    beads.mkdir()
+    (beads / "beads.db").write_bytes(b"")
+    other = tmp_path / "other"
+    other.mkdir()
+    _build_repo(other)
+    (other / ".beads").mkdir()
+    (other / ".beads" / "beads.db").write_bytes(b"")
+    monkeypatch.chdir(other)
+    ns = cli.build_parser().parse_args(
+        ["beads", "--board-cwd", str(repo), "show", "claunch-1"]
+    )
+    assert ns.func(ns) == 0
+    assert _resolved(Path(fake_br[-1]["cmd"][2])) == _resolved(beads / "beads.db")
+
+
+def test_explicit_board_directory_must_exist(tmp_path, fake_br, capsys):
+    from claude_launcher import cli
+
+    ns = cli.build_parser().parse_args(
+        ["beads", "--board-cwd", str(tmp_path / "missing"), "list"]
+    )
+    assert ns.func(ns) == 2
+    assert "board directory does not exist" in capsys.readouterr().err
+    assert not fake_br
+
+
+def test_selected_worktree_defaults_to_original_board_and_checks_identity(
+        repo, tmp_path, fake_br, monkeypatch, capsys):
+    from claude_launcher import cli
+    from claude_launcher.daemon import work_location
+
+    beads = repo / ".beads"
+    beads.mkdir()
+    (beads / "beads.db").write_bytes(b"")
+    other = tmp_path / "other"
+    other.mkdir()
+    _build_repo(other)
+    (other / ".beads").mkdir()
+    (other / ".beads" / "beads.db").write_bytes(b"")
+    monkeypatch.chdir(other)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    record = {"board_cwd": str(repo), "board_db": str(beads / "beads.db")}
+    monkeypatch.setattr(work_location, "read", lambda session: record)
+    ns = cli.build_parser().parse_args(["beads", "show", "claunch-1"])
+    assert ns.func(ns) == 0
+    assert _resolved(Path(fake_br[-1]["cmd"][2])) == _resolved(beads / "beads.db")
+    record["board_db"] = str(other / ".beads" / "beads.db")
+    assert ns.func(ns) == 2
+    assert "different database" in capsys.readouterr().err
+
+
 # --------------------------------------------------------------------------- #
 # --status: the one value the passthrough checks
 #

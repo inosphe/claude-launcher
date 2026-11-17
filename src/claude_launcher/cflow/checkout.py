@@ -25,6 +25,7 @@ must never fail because a best-effort lookup did.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -303,6 +304,17 @@ def own_checkout(
     """
     if explicit is not None:
         return str(Path(explicit).resolve()), NAMED
+    # A user-selected checkout belongs to the session, even when the gate
+    # was launched from the run directory or the daemon is unavailable. An
+    # invalid saved record must never fall back to the run's checkout.
+    from ..daemon import work_location
+    selected_session = session if session is not None else os.environ.get("CLAUNCH_SESSION", "")
+    if selected_session:
+        record = work_location.read(selected_session)
+        if record is not None:
+            selected = work_location.validated(selected_session, record["run_cwd"])
+            if selected:
+                return selected, SESSION
     who = session if session is not None else state_mod.current_scope()
     here = state_mod.resolve_cwd(cwd)
     occ = inspect(session=who, cwd=cwd)

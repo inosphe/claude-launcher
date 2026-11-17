@@ -218,7 +218,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help=f"how long the daemon call may take (default {TIMEOUT:g}s)")
     args = parser.parse_args(argv)
 
-    cwd = args.repo or _own_checkout()
+    from ..daemon.work_location import WorkLocationError
+    try:
+        cwd = args.repo or _own_checkout()
+    except WorkLocationError as exc:
+        print(f"cannot tell: {exc}", file=sys.stderr)
+        return CANNOT_TELL
     scope = args.scope or _session_from_env()
     doc, why = ask(cwd, scope, (args.relation or "").strip(), args.timeout,
                    connect=args.connect)
@@ -241,7 +246,11 @@ def _own_checkout() -> str:
         from ..cflow import checkout
 
         return checkout.own_checkout(None)[0]
-    except Exception:  # noqa: BLE001 - no package, no daemon, no session
+    except Exception as exc:  # noqa: BLE001 - no package, no daemon, no session
+        from ..config import RealHomeInTest
+        from ..daemon.work_location import WorkLocationError
+        if isinstance(exc, (WorkLocationError, RealHomeInTest)):
+            raise
         return os.getcwd()
 
 

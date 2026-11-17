@@ -608,6 +608,24 @@ const RUN = {
           && !ctx.asked().some((q) => q.includes("required")), [ctx.actions(), ctx.asked()]);
   ctx.reset();
 
+  ctx.setRail({ s16: { ...ROW, status: "waiting_approval", gated: true,
+    owed: ["ask: workspace-gate"], answers: [
+    { kind: "ask", instance: "workspace@7", label: "round/workspace/workspace-gate",
+      options: [{ name: "new-worktree" }, { name: "retry" }] }] } });
+  ctx.renderTermCflow();
+  bs = buttons(strip);
+  ctx.setPrompt("");
+  await bs[0].fire("click");
+  check("workspace: empty repository path does not answer", ctx.actions().length === 0,
+        ctx.actions());
+  ctx.setPrompt("/repo/other");
+  await bs[0].fire("click");
+  check("workspace: repository path is sent with the selected option",
+        JSON.stringify(ctx.actions()) === JSON.stringify([["/api/cflow2/approve",
+          { cwd: "/repo", scope: "s16", node: "workspace@7", decision: "new-worktree",
+            reason: "/repo/other" }, "after"]]), ctx.actions());
+  ctx.reset();
+
   /* a loop limit: the two raises scale with the loop's max (claunch-gpgw1) --
      a 5-max loop offers 1 and 3, not the 5 / 15 a 25-max loop gets */
   ctx.setRail({ s16: { ...ROW, status: "waiting_approval", gated: true,

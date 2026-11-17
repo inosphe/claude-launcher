@@ -26648,6 +26648,11 @@ function termCflow2Answers(r, a, session) {
           "the agent frames the question again from it (required, journaled):";
         out.reasonRequired = true;
       }
+      if (isAsk && name === "new-worktree" &&
+          /(^|\/)workspace-gate$/.test(String(a.label || a.node || ""))) {
+        out.reason = "새 워크트리를 만들 저장소의 절대 경로를 입력하세요:";
+        out.reasonRequired = true;
+      }
       return out;
     }));
   }
@@ -52649,9 +52654,13 @@ function cf2LimitPresses(visitsKind, max) {
 /* Why an ask answer may not be sent yet, or "" when it may. reframe sends
    the agent back to re-ask from the reason, and the engine takes a person's
    answer without one, so the page asks for it before posting. */
-function cf2AnswerHeld(name, isBrief, reason) {
+function cf2AnswerHeld(name, isBrief, reason, label) {
   if (name === "reframe" && isBrief && !String(reason || "").trim()) {
     return "reframe needs a reason: write what the options miss in the reason box.";
+  }
+  if (name === "new-worktree" && /(^|\/)workspace-gate$/.test(String(label || "")) &&
+      !String(reason || "").trim()) {
+    return "새 워크트리를 만들 저장소의 절대 경로를 입력하세요.";
   }
   return "";
 }
@@ -55251,9 +55260,12 @@ function renderCflow2Into(box, data, ui, force = false) {
     });
     const { row, reason } = answerRow(key, presses);
     if (q) reason.placeholder = "reason (optional; required for reframe)";
+    if (/(^|\/)workspace-gate$/.test(String(a.label || a.node || ""))) {
+      reason.placeholder = "새 워크트리 선택 시 저장소 절대 경로";
+    }
     for (const b of presses) {
       b.addEventListener("click", async () => {
-        const held = cf2AnswerHeld(b.dataset.value, !!q, reason.value);
+        const held = cf2AnswerHeld(b.dataset.value, !!q, reason.value, a.label || a.node);
         if (held) {
           alert(held);
           reason.focus();

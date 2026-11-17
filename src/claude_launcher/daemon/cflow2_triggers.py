@@ -39,6 +39,7 @@ The v1 side of the same bridge (a v1 worker whose parent holds a v2
 from __future__ import annotations
 
 import asyncio
+import os
 import logging
 import subprocess
 from pathlib import Path
@@ -199,7 +200,8 @@ def both_warning(parent: str, name: str, role: str = "parent") -> str:
 # -- facts and expressions -----------------------------------------------------
 
 
-def measure_facts(cwd: str, session: str, work: Optional[str] = None) -> Dict[str, Any]:
+def measure_facts(cwd: str, session: str, work: Optional[str] = None,
+                  expected_db: Optional[str] = None) -> Dict[str, Any]:
     """``$facts`` (docs 2.8), measured now. Blocking (git, the issue board).
     ``in_review`` is None when the board could not be read.
 
@@ -213,7 +215,8 @@ def measure_facts(cwd: str, session: str, work: Optional[str] = None) -> Dict[st
     return {
         "head": cflow_landing.head(where),
         "branch": cflow_landing.branch(where),
-        "in_review": cflow_landing.in_review_of(cwd, session),
+        "in_review": (cflow_landing.in_review_of(cwd, session) if expected_db is None else
+                      cflow_landing.in_review_of(cwd, session, expected_db=expected_db)),
         "session": session,
         "checkout": where,
     }
@@ -235,13 +238,40 @@ def session_facts(manager: Any) -> Callable[[str, str], Dict[str, Any]]:
     worktree would then be measured there and refused. When the measured
     checkout is not on a feature branch and the run's checkout is, the run's
     checkout is the better answer and is measured instead."""
-    from . import work_checkout
+    from . import work_checkout, work_location
 
     def facts(cwd: str, session: str) -> Dict[str, Any]:
-        work = work_checkout.of_session(manager, session)
-        if work and not _on_feature_branch(work) and _on_feature_branch(cwd):
+        try:
+            work = work_checkout.of_session(manager, session)
+            selected = work_location.read(session) if session else None
+        except work_location.WorkLocationError as exc:
+            return {"head": None, "branch": None, "in_review": None,
+                    "session": session, "checkout": None,
+                    "work_location_error": str(exc)}
+        if selected is not None and not work:
+            return {"head": None, "branch": None, "in_review": None,
+                    "session": session, "checkout": None,
+                    "work_location_error": "selected session is unavailable"}
+        if selected is not None:
+            from .. import cli_beads
+            try:
+                board = cli_beads.resolve(cwd)
+                current_db = os.path.normcase(os.path.abspath(board.db)) if board else ""
+                saved_db = (os.path.normcase(os.path.abspath(selected["board_db"]))
+                            if selected["board_db"] else "")
+            except (OSError, ValueError, KeyError) as exc:
+                return {"head": None, "branch": None, "in_review": None,
+                        "session": session, "checkout": None, "work_location_error": str(exc)}
+            if current_db != saved_db:
+                return {"head": None, "branch": None, "in_review": None,
+                        "session": session, "checkout": None,
+                        "work_location_error": "original board now resolves to a different database"}
+        if selected is None and work and not _on_feature_branch(work) and _on_feature_branch(cwd):
             work = None
-        return measure_facts(cwd, session, work)
+        facts = measure_facts(cwd, session, work, expected_db=saved_db if selected is not None else None)
+        if selected is not None:
+            facts["selected_worktree"] = work
+        return facts
 
     return facts
 
@@ -926,6 +956,8 @@ def _push(manager: Any, cwd: str, session: str, push: Dict[str, Any], landing: b
         return False, ("a trigger pushes to 'parent:<collection>' or 'leader:<collection>', "
                        f"not {push.get('to')!r}")
     facts = facts_fn(cwd, session)
+    if facts.get("work_location_error"):
+        return False, f"work location cannot be used: {facts['work_location_error']}"
     routed_in = cwd
     if landing:
         # The run's landing record names the checkout it lands from. A round
@@ -933,6 +965,10 @@ def _push(manager: Any, cwd: str, session: str, push: Dict[str, Any], landing: b
         # its session checkout's tip is no evidence about the round's tip
         # (gds6-zvwm.3.3.1.1).
         recorded = landing_checkout(cwd, scope)
+        selected = facts.get("selected_worktree")
+        if (selected and recorded and
+                os.path.normcase(os.path.realpath(selected)) != os.path.normcase(os.path.realpath(recorded))):
+            return False, "landing record does not match the selected worktree"
         if recorded:
             routed_in = recorded
             facts = facts_in(recorded, facts, session)

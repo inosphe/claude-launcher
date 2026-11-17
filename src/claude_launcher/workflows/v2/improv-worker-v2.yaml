@@ -588,6 +588,8 @@ data:
   # 시작 입력 inputs.issue는 런을 시작할 때 준 값(데몬이 주입한 Board 이슈)으로
   # 남고, 회차가 실제로 귀속된 이슈는 이 값이 말한다.
   claim: {issue: null, how: null}
+  workspace_move: {worktree: null, repository: null, branch: null, base: null,
+                   base_hash: null, board_cwd: null, run_cwd: null}
   # 이 회차의 착지 매체(landing-medium이 회차 시작에, pr-publish가 PR을 연 뒤
   # 채운다). integration-request의 push trigger가 pr_url·pr_number를 착지
   # 큐 레코드에 싣는다(claunch-yq80p.5). `at`은 착지 시각이다 — PR 탭이 이
@@ -666,6 +668,25 @@ data:
   sim: {sim_id: null, run_seq: null, assessment: null, findings: null, open: null, limits: []}
 
 rules:
+  selected-worktree:
+    when: "$data.workspace_move.worktree != null"
+    text: |
+      ── 사용자가 선택한 작업 위치 ──
+      이 회차의 작업 워크트리와 기준 경로: ${data.workspace_move}.
+      Git·코드·대상 테스트는 worktree에서 실행한다. `claunch cflow2`의
+      런 조회·조작은 run_cwd에서 실행한다. 이슈 조회와 기록은
+      `claunch beads --board-cwd <board_cwd>`로 원래 보드를 지정한다.
+      PR 사전 검사는 `claunch cflow2 pr-preflight --cwd <worktree>`로 한다.
+      작업 위치 검사는 `claunch workspace check --cwd <worktree>
+      --board-cwd <board_cwd>`로 하고, 회차 이슈가 있으면
+      `--issue <회차 이슈 id>`, 없으면 `--no-issue`를 함께 지정한다.
+      각 명령에 해당 경로를 명시하고 결과에서 저장소와 브랜치를 확인한다.
+      자식 작업 세션은 이 위치를 자동으로 상속하지 않는다. 자식에게 작업을
+      맡기기 전에 실제 작업 경로와 원래 보드를 전달하고 확인해야 한다.
+    why: 사용자가 다른 저장소의 새 워크트리를 선택해도 런과 이슈 보드의 위치는 유지한다.
+    deliver: [workspace-check, workspace-ok, workspace-override, branch-setup, remote-setup, implement, work, design, investigation,
+              architect, investigate, design-record, answer-record, test-decision, targeted-test,
+              review, commit, stack-cut, stack-merge, merge-ready, rebase, reviewer-ensure, integration-request, landed, wrapup]
   no-master-merge:
     text: |
       ── 금지: 워커는 master를 직접 머지하지 않는다 ──
@@ -1452,6 +1473,8 @@ nodes:
       장치다: `claunch workspace check`를 실행한다
       (0 합치 / 1 불합치 / 2 판정 불가). 검사 구현은 claunch에 내장되어 있어
       워크스페이스에 별도 스크립트를 설치할 필요가 없다.
+      회차 이슈가 있으면 `--issue <회차 이슈 id>`, 없으면 `--no-issue`를
+      지정한다. 세션 시작 시의 이슈와 이번 회차 이슈가 다를 수 있다.
 
       보고에는 축별 줄과 종료 코드를 그대로 옮긴다. 어느 축이 「재지 못함」
       이었는지도 적는다: 합치 판정이 세 축 전부로 섰는지 한 축으로 섰는지는
@@ -1471,33 +1494,39 @@ nodes:
     effects: [fs.read]
 
   workspace-gate:
-    title: 작업 위치 불합치 — 사용자 승인
+    title: 작업 위치 불합치 — 처리 선택
     # 응답자는 사람뿐이다(from 없음). timeout을 두지 않는다 — 시간으로
     # 저절로 열리면 틀린 위치의 회차가 승인 없이 돈다.
     ask:
       prompt: |
-        이 회차의 작업 위치 판정이 합치하지 않았다. 워커가 서 있는 저장소가
-        이 일감이 속한 저장소와 다르거나(불합치), 어느 축도 재지 못했다
-        (판정 불가). 다음 스텝이 브랜치를 파는 자리이므로, 승인하지 않는
-        동안에는 아무것도 만들어지지 않는다.
+        작업 위치 검사에서 불합치 또는 판정 불가가 나왔다. 판정의 각 축과
+        종료 코드는 앞 스텝의 보고에 있다. 처리 방법을 선택한다.
 
-        지금 서 있는 위치 그대로 이 회차를 진행하는 것을 승인하는가?
+        - current: 현재 위치에서 진행한다. 이슈에 선택과 축별 결과를 기록한다.
+        - new-worktree: 선택한 저장소에서 새 워크트리와 브랜치를 만든다.
+          응답 사유에 대상 저장소의 절대 경로만 적는다. 경로가 비었거나
+          유효하지 않으면 생성하지 않고 다시 묻는다.
+        - retry: 검사를 다시 한다. 불합치 또는 판정 불가면 다시 묻는다.
+        - stop: 이 회차의 작업을 중단하고 미완료 상태로 둔다.
 
-        허가하면: 런이 브랜치 준비로 넘어가 이 디렉터리에서 작업 브랜치를
-        정하고, 이 회차의 커밋이 그 트리에 쌓인다. 위치가 실제로 틀렸다면 그
-        커밋들은 통합 대상이 없는 저장소에 있으므로 착지하지 못하고, 회차
-        하나를 맞는 자리에서 다시 세워야 한다.
-        보류하면: 런은 이 게이트에 서 있고 세션은 살아 있다. 아직 브랜치도
-        커밋도 만들지 않았으므로 잃는 것은 없다. 위치를 바로잡은 뒤 — 맞는
-        워크스페이스에서 세션을 다시 띄우거나, 점유가 사유였다면 그 워크트리를
-        쓰던 세션을 정리한 뒤 — 승인하면 그때의 위치에서 이어진다.
-        이 세션이 여기서 일해서는 안 된다고 판단되면 런을 접는다:
-        `claunch cflow2 abort --reason <사유>`, 또는 대시보드의 Archive.
+        응답하지 않으면 이 자리에서 대기한다. 현재 위치가 잘못되었는데
+        current를 고르면 잘못된 저장소에 변경이 생길 수 있다.
 
         판단 근거: 판정 명령의 출력이 앞 스텝의 보고에 축별로 들어 있다
         (`claunch cflow2 journal -n 3`). 다시 재려면
         `claunch workspace check`를 실행한다. 세 축은
         일감의 저장소 / 세션의 등록 위치 / 링크된 워크트리의 점유다.
+      otherwise: human
+      options:
+        current: {outcome: current, description: 현재 작업 위치에서 진행하고 불합치와 선택을 기록한다}
+        new-worktree: {outcome: relocate, description: 지정한 저장소에 새 워크트리와 브랜치를 만든다 — 사유에 저장소 절대 경로를 적는다}
+        retry: {outcome: retry, description: 작업 위치를 다시 검사한다}
+        stop: {outcome: stopped, description: 이번 회차의 작업을 중단한다}
+    prompt: 사용자의 선택을 기다린다.
+    effects: []
+
+  workspace-override:
+    title: 현재 작업 위치 선택 기록
     prompt: |
       사용자가 지금 위치에서 진행하는 것을 승인했다. 이 스텝에서 할 일은
       기록 둘이다.
@@ -1517,6 +1546,89 @@ nodes:
       (이슈 없는 회차면 그 사실이 보고에 있다), 상위 세션에 fyi가 나갔다
       (상위가 없거나 닿지 않으면 그 사실을 적는다).
     effects: [board.write, mesh.send]
+
+  workspace-prepare:
+    title: 선택한 저장소에 새 작업 워크트리 준비
+    prompt: |
+      사용자가 새 워크트리를 선택했다. 대상 저장소는 직전 선택의 사유
+      `${result['workspace-gate'].value.reason}`에 적힌 절대 경로다.
+      경로가 비었거나 모호하거나 존재하는 Git 저장소가 아니면 아무것도
+      생성하지 않고 retry를 반환한다. 런 저장 위치와 이슈 보드 위치는
+      이동하지 않는다.
+
+      대상 저장소의 기준 브랜치와 해시를 확인한다. relation이 stacked이면
+      상위가 지정한 통합 대상(부모 스택 또는 master), independent이면 master를
+      사용한다. 대상 저장소에 그 기준이 없거나 판단할 수 없으면 추측하지 않고
+      retry를 반환한다. 세션 접두사의 새 이름을
+      고르고 기존 디렉터리나 브랜치와 충돌하면 다른 이름을 쓴다. 기존
+      워크트리와 브랜치를 재사용하거나 수정하지 않는다. `git worktree add
+      -b`로 전용 워크트리와 브랜치를 만들고 그 경로의 Git 저장소, 브랜치,
+      점유 상태를 확인한다. 만들기 또는 검사에 실패하면 원인과 만들어진
+      경로를 기록하고 retry를 반환한다. 생성된 파일을 임의로 삭제하지 않는다.
+
+      이슈 보드는 원래 런이 사용한 보드다. 그 기준 디렉터리에서
+      `claunch beads where`로 확인하고 board_cwd에 기록한다. run_cwd는 이
+      런을 찾는 원래 디렉터리다. 사용자의 선택과 원래 축별 검사, 새 경로와
+      기준 해시를 이슈에 기록하고 결과를 반환한다. 다른 저장소를 선택한
+      경우 세션 등록 위치와 일감 저장소 축의 차이도 기록한다.
+    done_when: |
+      사용자가 지정한 저장소에 새 워크트리와 브랜치가 만들어졌고 Git과 점유
+      상태가 확인되었으며 원래 런·보드 경로와 새 경로가 보고에 있다.
+    returns:
+      ok: {worktree: str, repository: str, branch: str, base: str, base_hash: str,
+           board_cwd: str, run_cwd: str}
+      retry: {reason: str}
+    effects: [fs.write, git.branch, board.write]
+
+  workspace-stopped-hold:
+    title: 작업 위치 선택 — 작업 중단
+    ask:
+      prompt: |
+        이번 회차의 작업이 중단됐다. 다시 시작하려면 재개를 선택한다.
+        재개하면 작업 위치 처리 선택으로 돌아간다. 응답 전에는 브랜치 생성,
+        코드 수정, 착지 요청과 자동 재시도를 하지 않는다.
+      otherwise: human
+      options:
+        resume: {outcome: ok, description: 작업 위치 처리 선택으로 돌아간다}
+    prompt: 사용자가 재개를 선택할 때까지 대기한다.
+    effects: []
+
+  workspace-activate:
+    title: 선택한 작업 위치를 세션에 기록
+    prompt: |
+      준비된 작업 경로를 세션에 기록한다. 런 저장 위치에서 이 작업을 보고하면
+      검증 명령이 사용자 선택, Git 상태와 기존 보드를 확인한 뒤 기록한다.
+      실패하면 원인을 확인하고 다시 보고한다. 검증이 실패한 상태에서는
+      작업을 시작하지 않는다.
+    verify: [claunch, workspace, activate]
+    effects: [fs.write]
+
+  workspace-restore:
+    title: 세션 작업 위치 복원
+    prompt: |
+      런 저장 위치에서 `claunch workspace location`을 실행하고 JSON 객체를
+      그대로 보고한다. 저장된 작업 위치가 없으면 모든 필드가 null이다.
+      명령이 실패하면 보고하지 말고 오류를 해결한다. 다음 검증은 보고값과
+      세션 기록을 비교한다.
+    returns:
+      ok: {worktree: "str?", repository: "str?", branch: "str?", base: "str?",
+           base_hash: "str?", board_cwd: "str?", run_cwd: "str?"}
+    effects: [fs.read]
+
+  workspace-restore-check:
+    title: 복원한 작업 위치 검증
+    prompt: 세션 기록과 복원된 런 데이터의 일치를 검증한다.
+    verify: [claunch, workspace, verify-location]
+    effects: [fs.read]
+
+  workspace-refresh:
+    title: 이번 회차의 작업 브랜치 기록
+    prompt: |
+      branch-setup의 결과를 선택한 저장소의 세션 작업 위치에 반영한다.
+      검증 명령은 저장소, 브랜치, 점유와 기준 해시를 확인한다. 실패하면
+      오류를 해결하고 다시 보고한다.
+    verify: [claunch, workspace, refresh-location]
+    effects: [fs.write]
 
   pre-coding-consult-hold:
     title: 코딩 전 사용자 협의 — 작업 지시를 기다린다
@@ -1634,6 +1746,12 @@ nodes:
   branch-setup:
     title: 작업 브랜치 준비
     prompt: |
+      workspace_move의 worktree가 있으면 사용자가 선택한 저장소의 작업
+      위치다: ${data.workspace_move}. 그 위치에서 아래 브랜치 재사용·생성
+      조건을 판정한다. 같은 저장소에서 준비한 결과를 보고하며 다른 세션의
+      워크트리를 사용하지 않는다. cflow 런 조회는 run_cwd, 이슈 보드 명령은
+      `claunch beads --board-cwd <board_cwd>`를 사용한다.
+
       목표·범위와 이슈 귀속이 확정됐다. 구현 전에 이 회차가 어느 브랜치에서
       일할지 정한다. 먼저 지금 있는 브랜치로 이 회차를 받을 수 있는지 보고,
       받을 수 없을 때만 새로 판다. 회차마다 새 브랜치를 파는 이유는 이
@@ -4116,6 +4234,12 @@ nodes:
           브랜치: ${result['branch-setup'].value.branch}
           이 브랜치에 함께 실린 이슈: ${result['items-pass'].value}
           보고 쓰레드: ${data.review_thread.thread_id}
+          작업 위치와 원래 보드: ${data.workspace_move}
+        위 값의 `worktree`가 있으면 리뷰어의 현재 디렉터리와 관계없이
+        그 경로에서 `git -C <worktree>`로 브랜치와 tip을 확인하고 diff를
+        읽는다. 이슈 조회와 판정 기록에는 `claunch beads --board-cwd
+        <board_cwd>`를 사용한다. 경로에 접근할 수 없거나 브랜치·tip이
+        일치하지 않으면 심사 범위를 추측하지 말고 abstain한다.
         주 이슈는 이 회차가 처음 잡은 일감이고, 아래 「함께 실린 이슈」는
         같은 회차가 같은 브랜치에 배치로 더 실은 일감이다(claunch-7r1qr).
         이 값은 `items-pass` 노드의 것이다 — 그 노드는 회차마다 완료되므로
@@ -6452,6 +6576,34 @@ procedures:
       - return: ok
         value: {how: late-create, issue: "$result['issue-create'].value.issue"}
 
+  workspace-resolution:
+    description: 위치 불합치에 대한 사용자의 선택을 적용한다.
+    returns:
+      ok: {}
+      retry: {}
+    body:
+      id: workspace-decision-loop
+      loop:
+        while: "true"
+        max: 10
+        do:
+          try: [workspace-gate]
+          catch:
+            current:
+              - workspace-override
+              - {break: workspace-decision-loop}
+            retry: {return: retry}
+            relocate:
+              try:
+                - {seq: [workspace-prepare], bind: workspace_move}
+                - workspace-activate
+                - {break: workspace-decision-loop}
+              catch:
+                retry: {continue: workspace-decision-loop}
+            stopped:
+              - workspace-stopped-hold
+              - {continue: workspace-decision-loop}
+
   workspace:
     description: >-
       작업 브랜치를 정하기 전에 지금 위치가 이 회차의 일이 속한 저장소인지
@@ -6466,6 +6618,12 @@ procedures:
         # 간다. 거짓 match로 아낄 수 있는 것이 없다.
         chooser: agent
         prompt: |
+          세션에 저장된 작업 위치는 ${data.workspace_move}다. worktree가 있으면
+          `claunch workspace check --cwd <worktree> --board-cwd <board_cwd>`로
+          그 위치를 검사한다. 회차 이슈가 있으면 `--issue <회차 이슈 id>`도
+          지정하고 없으면 `--no-issue`를 지정한다. worktree가 null이면 현재
+          위치를 검사하며 회차 이슈 유무에 따라 같은 인자를 지정한다.
+
           일감 귀속이 끝났다. 작업 브랜치를 정하기 전에 「지금 서 있는 곳이 이
           회차의 일이 속한 저장소인가」를 한 번 판정한다. 위치가 틀렸을 때 잃는
           것은 브랜치가 아니라 회차다: 엉뚱한 체크아웃에서 쌓은 커밋은 아무도
@@ -6514,10 +6672,10 @@ procedures:
             then:
               seq: [workspace-ok]
               on:
-                mismatch: workspace-gate
+                mismatch: {call: workspace-resolution}
           mismatch:
             description: 판정이 불합치이거나 어느 축도 재지 못했다 — 지금 위치에서 진행할지를 사용자에게 묻는다
-            then: workspace-gate
+            then: {call: workspace-resolution}
 
   item:
     description: >-
@@ -8740,6 +8898,8 @@ procedures:
         cond:
           - if: "$params.mode == 'stack-only'"
             then:
+            - {seq: [workspace-restore], bind: workspace_move}
+            - workspace-restore-check
             - {call: round-kind-set, with: {kind: coding, by: default}, bind: round_kind}
             - id: stack-round
               choose:
@@ -8748,6 +8908,10 @@ procedures:
                 chooser: agent
                 require_reason: true
                 prompt: |
+                  세션의 작업 위치는 ${data.workspace_move}다. worktree가 있으면
+                  그 경로에서 Git 명령을 실행하고, 이슈는 board_cwd의 보드를
+                  사용하며 cflow 런 조회는 run_cwd에서 한다.
+
                   이 세션에 배정된 일감은 없고, stack side 런에 넘어간 자식(작업 중)이
                   남아 있다. 이 회차는 자기 코드 없이 스택만 착지시킨다. 처음
                   들어왔으면 준비한다(다시 들어온 것이면 이미 있다):
@@ -8977,15 +9141,32 @@ procedures:
                                   call: round-kind-set
                                   with: {kind: coding, by: user, reason: "$result['ask-pose'].value.reason"}
                                   bind: round_kind
-              # 설계·조사 회차에는 작업 위치·브랜치·착지 매체·코딩 전 시뮬레이션이 없다.
+              # 저장된 작업 경로는 설계·조사에서도 읽는다. 위치 게이트와
+              # 브랜치·착지 준비는 코딩 회차에만 적용한다.
+              - {seq: [workspace-restore], bind: workspace_move}
+              - workspace-restore-check
               - id: work-setup
                 cond:
                   - if: "$data.round_kind.kind == 'design' or $data.round_kind.kind == 'investigation'"
                     then: []
                   - else:
-                      - id: workspace
-                        call: workspace
+                      - id: workspace-attempts
+                        loop:
+                          while: "true"
+                          max: 10
+                          do:
+                            try:
+                              - {call: workspace}
+                              - {break: workspace-attempts}
+                            catch:
+                              retry: {continue: workspace-attempts}
                       - branch-setup
+                      - cond:
+                          - if: "$data.workspace_move.worktree != null"
+                            then:
+                              - workspace-refresh
+                              - {seq: [workspace-restore], bind: workspace_move}
+                              - workspace-restore-check
                       - id: medium
                         call: landing-medium
                         bind: landing

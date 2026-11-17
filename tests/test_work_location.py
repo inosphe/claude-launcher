@@ -1,0 +1,126 @@
+"""The session's selected checkout is stored independently of its run."""
+
+import argparse
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from claude_launcher import cli_beads, cli_workspace, daemon_client, workspace_check
+from claude_launcher.cflow2 import store
+from claude_launcher.daemon import paths, work_checkout, work_location
+
+
+def _record(tmp_path):
+    return {"worktree": str(tmp_path / "tree"), "repository": str(tmp_path / "repo"),
+            "branch": "s1-feature", "base": "master", "base_hash": "a" * 40,
+            "run_cwd": str(tmp_path), "board_cwd": str(tmp_path), "board_db": str(tmp_path / "board.db")}
+
+
+def test_record_survives_reads_and_corruption_is_not_absence(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "session_dir", lambda session: tmp_path / session)
+    (tmp_path / "s1").mkdir()
+    assert work_location.read("s1") is None
+    work_location.write("s1", _record(tmp_path))
+    assert work_location.read("s1") == {**_record(tmp_path), "version": 1}
+    (tmp_path / "s1" / "work-location.json").unlink()
+    with pytest.raises(work_location.WorkLocationError):
+        work_location.read("s1")
+    work_location.write("s1", _record(tmp_path))
+    (tmp_path / "s1" / "work-location.json").write_text("{", encoding="utf-8")
+    with pytest.raises(work_location.WorkLocationError):
+        work_location.read("s1")
+    (tmp_path / "s1" / "work-location.json").write_bytes(b"\xff")
+    with pytest.raises(work_location.WorkLocationError):
+        work_location.read("s1")
+    invalid = {**_record(tmp_path), "issue": "c-1", "board_db": "", "version": 1}
+    (tmp_path / "s1" / "work-location.json").write_text(json.dumps(invalid), encoding="utf-8")
+    with pytest.raises(work_location.WorkLocationError):
+        work_location.read("s1")
+    with pytest.raises(work_location.WorkLocationError):
+        work_location.read("../other")
+    with pytest.raises(work_location.WorkLocationError):
+        work_location.write("s1", {**_record(tmp_path), "issue": "c-1", "board_db": ""})
+
+
+def test_activate_requires_user_choice_and_keeps_run_board(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(paths, "session_dir", lambda session: tmp_path / session)
+    (tmp_path / "s1").mkdir()
+    record = _record(tmp_path)
+    state = {"data": {"workspace_move": record}}
+
+    class Run:
+        def __init__(self, cwd, scope):
+            assert cwd == str(tmp_path) and scope == "s1"
+
+        def load_state(self):
+            return state
+
+    monkeypatch.setattr(store, "RunStore", Run)
+    monkeypatch.setattr(cli_beads, "resolve", lambda cwd: SimpleNamespace(db=record["board_db"]))
+    monkeypatch.setattr(daemon_client, "connect", lambda: object())
+    monkeypatch.setattr(workspace_check, "occupancy_axis", lambda *args, **kwargs: SimpleNamespace(ok=True))
+    monkeypatch.setattr(work_checkout, "approved_move", lambda state, cwd: None)
+    assert cli_workspace._cmd_activate(argparse.Namespace()) == 2
+    assert work_location.read("s1") is None
+    monkeypatch.setattr(work_checkout, "approved_move", lambda state, cwd: record["worktree"])
+    monkeypatch.setattr(work_checkout, "_git", lambda *args: SimpleNamespace(
+        returncode=0, stdout="" if "status" in args else record["base_hash"]))
+    assert cli_workspace._cmd_activate(argparse.Namespace()) == 0
+    assert work_location.read("s1") == {**record, "issue": "", "version": 1}
+    assert json.loads((tmp_path / "s1" / "work-location.json").read_text())["run_cwd"] == str(tmp_path)
+    monkeypatch.setattr(work_location, "validated", lambda session, cwd: record["worktree"])
+    move = {key: record[key] for key in cli_workspace._LOCATION_FIELDS}
+    monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps(move))
+    assert cli_workspace._cmd_verify_location(argparse.Namespace()) == 0
+    monkeypatch.setenv("CFLOW_DATA_WORKSPACE_MOVE", json.dumps({**move, "branch": "wrong"}))
+    assert cli_workspace._cmd_verify_location(argparse.Namespace()) == 2
+
+
+def test_invalid_saved_location_refuses_landing_gates(tmp_path, monkeypatch):
+    from claude_launcher.cflow import checkout
+    from claude_launcher.gates import landed_check, landing_target
+
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    monkeypatch.setattr(paths, "session_dir", lambda session: tmp_path / session)
+    (tmp_path / "s1").mkdir()
+    work_location.write("s1", _record(tmp_path))
+    with pytest.raises(work_location.WorkLocationError):
+        checkout.own_checkout()
+    assert landed_check.main([]) == landed_check.CANNOT_TELL
+    assert landing_target.main([]) == landing_target.CANNOT_TELL
+
+
+def test_landing_helpers_do_not_swallow_real_home_guard(monkeypatch):
+    from claude_launcher.config import RealHomeInTest
+    from claude_launcher.cflow import checkout
+    from claude_launcher.gates import landed_check, landing_target
+
+    def rejected(*args, **kwargs):
+        raise RealHomeInTest("isolated home required")
+
+    monkeypatch.setattr(checkout, "own_checkout", rejected)
+    with pytest.raises(RealHomeInTest):
+        landed_check._resolve_repo(None)
+    with pytest.raises(RealHomeInTest):
+        landing_target._own_checkout()
+
+
+def test_local_landing_policy_checks_selected_repository(tmp_path, monkeypatch):
+    from claude_launcher import local_sync
+
+    record = _record(tmp_path)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    monkeypatch.setattr(work_location, "read", lambda session: record)
+    monkeypatch.setattr(work_location, "validated", lambda session, cwd: record["worktree"])
+    seen = []
+    monkeypatch.setattr(local_sync, "allow_local", lambda repo: seen.append(repo))
+    assert local_sync.main(["allow-local"]) == 0
+    assert seen == [record["worktree"]]
+    def invalid(*args):
+        raise work_location.WorkLocationError("checkout unavailable")
+    monkeypatch.setattr(work_location, "validated", invalid)
+    assert local_sync.main(["allow-local"]) == 1
+    assert seen == [record["worktree"]]

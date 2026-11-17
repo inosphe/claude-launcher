@@ -87,7 +87,7 @@ def landed(repo: str, tip: str, target: str) -> Optional[bool]:
     return None
 
 
-def _board_rows(repo: str, args: Sequence[str]) -> Optional[List[dict]]:
+def _board_rows(repo: str, args: Sequence[str], expected_db: Optional[str] = None) -> Optional[List[dict]]:
     """Run one ``br`` read against the board of ``repo``; None if it failed."""
     from .. import cli_beads
 
@@ -97,9 +97,14 @@ def _board_rows(repo: str, args: Sequence[str]) -> Optional[List[dict]]:
     # its board wherever the operator set it, not necessarily under the root.
     try:
         ref = cli_beads.resolve(repo)
-    except Exception:
+    except Exception as exc:
+        from ..config import RealHomeInTest
+        if isinstance(exc, RealHomeInTest):
+            raise
         return None
     if ref is None or not ref.exists():
+        return None
+    if expected_db is not None and os.path.normcase(os.path.abspath(ref.db)) != expected_db:
         return None
     # br 0.7 refuses a filter on a status the board's policy does not declare
     # while no issue is in it -- in_review_of's own `--status in_review` on a
@@ -139,16 +144,16 @@ def _board_rows(repo: str, args: Sequence[str]) -> Optional[List[dict]]:
     return [r for r in (rows or []) if isinstance(r, dict)]
 
 
-def in_review_of(repo: str, session: str) -> Optional[List[str]]:
+def in_review_of(repo: str, session: str, *, expected_db: Optional[str] = None) -> Optional[List[str]]:
     """The issues ``session`` holds in review: what its landing request is for.
 
     Read from the board and not from the worker's words -- the request's
     marker comment goes on exactly these (a batch round moves every carried
     issue to ``in_review``), so this is the list the parent judges.
     """
-    rows = _board_rows(
-        repo, ["list", "--assignee", session, "--status", "in_review", "--limit", "0"]
-    )
+    args = ["list", "--assignee", session, "--status", "in_review", "--limit", "0"]
+    rows = (_board_rows(repo, args) if expected_db is None else
+            _board_rows(repo, args, expected_db=expected_db))
     if rows is None:
         return None
     return sorted(str(r["id"]) for r in rows if r.get("id"))

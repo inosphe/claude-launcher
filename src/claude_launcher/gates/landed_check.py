@@ -161,7 +161,11 @@ def _resolve_repo(explicit: Optional[str]) -> Tuple[Path, str]:
 
         where, how = checkout.own_checkout(explicit)
         return Path(where), how
-    except Exception:
+    except Exception as exc:
+        from ..config import RealHomeInTest
+        from ..daemon.work_location import WorkLocationError
+        if isinstance(exc, (WorkLocationError, RealHomeInTest)):
+            raise
         # No package, no daemon, no managed session: the answer every caller
         # gave before this existed.
         return Path(explicit or ".").resolve(), "named" if explicit else "run cwd"
@@ -1039,7 +1043,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         if why:
             print(f"cannot tell: {why}", file=sys.stderr)
             return CANNOT_TELL
-    repo, how = _resolve_repo(args.repo)
+    try:
+        repo, how = _resolve_repo(args.repo)
+    except Exception as exc:
+        from ..daemon.work_location import WorkLocationError
+        if not isinstance(exc, WorkLocationError):
+            raise
+        print(f"cannot tell: {exc}", file=sys.stderr)
+        return CANNOT_TELL
     record = None
     if args.landing is not None:
         rec, _ = _parse_landing(args.landing)
