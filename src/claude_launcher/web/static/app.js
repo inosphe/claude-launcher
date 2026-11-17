@@ -8643,6 +8643,14 @@ function syncSessionResourceButtons() {
     if (btn && btn.classList.contains("hidden") !== hide[id])
       btn.classList.toggle("hidden", hide[id]);
   }
+  // The ⚑ fleet button is offered only to a session a milestone fleet
+  // launch named, its scheduler or a worker (claunch-zjbjs). The member map
+  // is read in the background; its answer re-runs this function.
+  const fleetBtn = $("term-fleetbtn");
+  if (fleetBtn) {
+    const member = !!name && !!globalThis.FleetPane?.memberOf(name, syncSessionResourceButtons);
+    if (fleetBtn.classList.contains("hidden") === member) fleetBtn.classList.toggle("hidden", !member);
+  }
   const present = {
     "term-simsbtn": !!name && sessionSimCache.some(s => s.owner === name),
     "term-splitbtn": !!name && !!(sessCflowRun(name) || cflow2RailCache[name]),
@@ -27672,6 +27680,7 @@ const DETAIL_WIN = "detail";
 const FLOAT_PANE_KINDS = [
   "run", "sims", "category", "chart", "packs", "subprocs", "cli",
   "vm", "wrapup", "plan", "chat", "threads", "qa", "both", "briefing", "beadstree",
+  "fleet",
 ];
 
 /* The Details panel's sub-tabs: `all` draws every section in one column,
@@ -27818,6 +27827,16 @@ const SPLIT_PANES = {
     on: "close the beads tree pane — the terminal takes the column back",
     off: "the beads issues this session and its child sessions hold, as a tree",
   },
+  // The milestone fleet launch this session is the scheduler or a worker of
+  // (fleet-pane.js, daemon/fleet_status.py members, claunch-zjbjs): the
+  // #/fleet status tab's scopes, planner panel, sessions and actions, drawn
+  // by the same function. The button shows only on a session a milestone
+  // launch named (syncSessionResourceButtons).
+  fleet: {
+    btn: "term-fleetbtn", title: "⚑ fleet",
+    on: "close the Fleet pane — the terminal takes the column back",
+    off: "the milestone fleet this session belongs to — its scopes, planner and actions",
+  },
 };
 
 function sessLayoutFor(name) {
@@ -27839,7 +27858,7 @@ function sessLayoutFor(name) {
     const b = { w: pxLen(v.w), h: pxLen(v.h), right: pxLen(v.right), bottom: pxLen(v.bottom) };
     return b.w == null && b.h == null && b.right == null && b.bottom == null ? null : b;
   };
-  const pane = ["sims", "category", "chart", "packs", "subprocs", "cli", "vm", "wrapup", "plan", "chat", "qa", "threads", "both", "beadstree"].includes(raw.pane)
+  const pane = ["sims", "category", "chart", "packs", "subprocs", "cli", "vm", "wrapup", "plan", "chat", "qa", "threads", "both", "beadstree", "fleet"].includes(raw.pane)
     ? raw.pane : "run";
   const rawFloats = raw.floats && typeof raw.floats === "object" && !Array.isArray(raw.floats)
     ? raw.floats : null;
@@ -31107,7 +31126,7 @@ const MOBILE_HEADER_PANE_BUTTONS = new Set([
   "term-splitbtn", "term-simsbtn", "term-categorybtn", "term-clibtn",
   "term-wrapupbtn", "term-planbtn", "term-subprocbtn", "term-vmbtn",
   "term-qabtn", "term-threadsbtn", "term-rebrief", "term-chatbtn",
-  "term-beadstreebtn",
+  "term-beadstreebtn", "term-fleetbtn",
 ]);
 const MOBILE_HEADER_NO_TARGET = new Set(["term-goto"]);
 const phonePaneOverlay = () => globalThis.PHONE_PANE_OVERLAY === true;
@@ -31699,6 +31718,10 @@ function openSplit(name, kind = "run", opts) {
   // And the session's beads tree (beads-tree-pane.js): the issues it and its
   // children hold. Read-only, so there is no change callback to wire.
   if (kind === "beadstree") { globalThis.BeadsTreePane?.mount(body, name); return rec; }
+  // And the milestone fleet the session belongs to (fleet-pane.js): the
+  // #/fleet status renderer over that launch, its actions behind the same
+  // confirmation.
+  if (kind === "fleet") { globalThis.FleetPane?.mount(body, name); return rec; }
   // And chat mode (chat-mode.js): its own poll of /api/sessions/<name>/chat.
   if (kind === "chat") { globalThis.ChatMode?.mount(body, name); return rec; }
   // And the session's conversation (talk-pane.js): its threads, its
@@ -31821,6 +31844,7 @@ function closeSplitKind(kind) {
   if (kind === "wrapup") globalThis.WrapupPane?.unmount();
   if (kind === "plan") globalThis.PlanPane?.unmount();
   if (kind === "beadstree") globalThis.BeadsTreePane?.unmount();
+  if (kind === "fleet") globalThis.FleetPane?.unmount();
   if (kind === "chat") globalThis.ChatMode?.unmount();
   if (isTalkPane(kind)) globalThis.TalkPane?.unmount();
   if (rec.durable) { rec.durable.unmount(); rec.durable = null; }
@@ -31924,6 +31948,7 @@ $("term-chatbtn").addEventListener("click", () => toggleSplitPane("chat"));
 $("term-qabtn").addEventListener("click", () => toggleSplitPane("qa"));
 $("term-threadsbtn").addEventListener("click", () => toggleSplitPane("threads"));
 $("term-beadstreebtn").addEventListener("click", () => toggleSplitPane("beadstree"));
+$("term-fleetbtn").addEventListener("click", () => toggleSplitPane("fleet"));
 
 /* One pane, two contents: pressing the lit button closes it, pressing the
    other one switches what the open pane shows. */

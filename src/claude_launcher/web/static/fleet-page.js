@@ -1392,18 +1392,32 @@ globalThis.FleetPage = (() => {
     loadStatus();
   }
 
-  async function press(a) {
+  /* One press of a declared action, wherever the status is drawn (the
+     #/fleet status tab and the session's Fleet pane, claunch-zjbjs): a
+     confirmation first, then the POST. `onBusy(id)` marks the button while
+     it runs; the answer is the notice line to show, or null when the person
+     said no. */
+  async function pressAction(launchId, a, onBusy = () => {}) {
     const q = `${a.label}\n${a.help || ""}\n\n지금 실행할까?`;
-    if (typeof confirm === "function" && !confirm(q)) return;
-    ST.busy = a.id; ST.notice = ""; render();
-    const got = await call(`/api/fleet/launches/${encodeURIComponent(ST.selected)}/actions/${encodeURIComponent(a.id)}`, "POST", {});
-    ST.busy = "";
-    ST.notice = got.ok ? `${a.label}: 반영됨` : `${a.label}: ${got.body.error || `HTTP ${got.status}`}`;
+    if (typeof confirm === "function" && !confirm(q)) return null;
+    onBusy(a.id);
+    const got = await call(`/api/fleet/launches/${encodeURIComponent(launchId)}/actions/${encodeURIComponent(a.id)}`, "POST", {});
+    onBusy("");
+    return got.ok ? `${a.label}: 반영됨` : `${a.label}: ${got.body.error || `HTTP ${got.status}`}`;
+  }
+
+  async function press(a) {
+    const notice = await pressAction(ST.selected, a, (id) => { ST.busy = id; if (id) { ST.notice = ""; render(); } });
+    if (notice === null) return;
+    ST.notice = notice;
     await loadStatus({ quiet: true });
     render();
   }
 
-  function scopeTable(ms) {
+  /* `me`: the worker session the table is drawn for (the session's Fleet
+     pane on a worker, claunch-zjbjs). The scopes milestone.state assigns it
+     go first, marked, under a line that names them. */
+  function scopeTable(ms, me = "") {
     const box = node("section", "fl-st-block");
     box.setAttribute("aria-label", "범위 현황");
     box.appendChild(node("h3", "fl-step", "범위 현황"));
@@ -1417,12 +1431,23 @@ globalThis.FleetPage = (() => {
       b.setAttribute("role", "status");
       box.appendChild(b);
     }
+    const mine = me ? ((st.assignments || {})[me] || []) : [];
+    if (me) {
+      const p = node("p", "fl-st-mine", mine.length
+        ? `${me} 이 맡은 범위: ${mine.join(", ")}`
+        : `${me} 에게 지금 배정된 범위가 없다`);
+      p.setAttribute("aria-label", "내 범위");
+      box.appendChild(p);
+    }
+    const rows = (ms.rows || []).slice();
+    if (mine.length) rows.sort((a, b) => (mine.includes(b.id) ? 1 : 0) - (mine.includes(a.id) ? 1 : 0));
     const t = node("table", "fl-st-table");
     const head = node("tr");
     for (const h of ["범위", "상태", "담당 워커", "브랜치", "설계 기준 SHA", "설계 run"]) head.appendChild(node("th", null, h));
     t.appendChild(head);
-    for (const r of ms.rows || []) {
-      const tr = node("tr", `fl-scope fl-scope-${r.state}`);
+    for (const r of rows) {
+      const tr = node("tr", `fl-scope fl-scope-${r.state}${mine.includes(r.id) ? " fl-mine" : ""}`);
+      if (mine.includes(r.id)) tr.dataset.mine = "true";
       tr.dataset.state = r.state;
       tr.setAttribute("aria-label", `범위 ${r.id}`);
       const name = node("td");
@@ -1536,22 +1561,42 @@ globalThis.FleetPage = (() => {
     return box;
   }
 
-  function actionBar(actions) {
+  function actionBar(actions, ctx) {
     const box = node("section", "fl-st-block");
     box.setAttribute("aria-label", "동작");
     box.appendChild(node("h3", "fl-step", "동작"));
     const bar = node("div", "fl-row");
     for (const a of actions || []) {
-      const b = button(ST.busy === a.id ? `${a.label}…` : a.label, () => press(a), "fl-action",
-        !a.available || !!ST.busy);
+      const b = button(ctx.busy === a.id ? `${a.label}…` : a.label, () => ctx.press(a), "fl-action",
+        !a.available || !!ctx.busy);
       b.setAttribute("aria-label", `동작 ${a.id}`);
       b.title = a.available ? (a.help || "") : (a.why || "");
       bar.appendChild(b);
       if (!a.available && a.why) bar.appendChild(node("span", "fl-muted", a.why));
     }
     box.appendChild(bar);
-    if (ST.notice) box.appendChild(node("p", "wt-notice", ST.notice));
+    if (ctx.notice) box.appendChild(node("p", "wt-notice", ctx.notice));
     return box;
+  }
+
+  /* A launch's status as one column (claunch-zjbjs): the head, the
+     milestone's scopes, the planner panel, the sessions and the actions.
+     The #/fleet status tab and the session's Fleet pane both draw it, so
+     the two cannot drift. `ctx`: { press(a), refresh(), busy, notice, me }. */
+  function statusView(S, ctx) {
+    const out = [];
+    const L = S.launch || {};
+    const head = node("div", "fl-row");
+    head.appendChild(node("h3", "fl-step", `${L.preset} · ${L.id}`));
+    head.appendChild(button("새로 읽기", () => ctx.refresh(), "fl-refresh"));
+    out.push(head);
+    out.push(node("p", "fl-muted", `${L.at} · mesh ${L.mesh || "-"} · workspace ${L.workspace || "-"} · 읽은 시각 ${S.at}`));
+    if (!S.preset_found) out.push(node("p", "wt-error", `프리셋 ${L.preset}이 없다 — 선언된 현황을 그릴 수 없다`));
+    if (S.milestone) out.push(scopeTable(S.milestone, ctx.me || ""));
+    if (S.planner) out.push(plannerPanel(S.planner));
+    out.push(sessionList(S.sessions));
+    if ((S.actions || []).length) out.push(actionBar(S.actions, ctx));
+    return out;
   }
 
   function statusTab() {
@@ -1578,17 +1623,8 @@ globalThis.FleetPage = (() => {
     if (ST.error) side.appendChild(node("p", "wt-error", ST.error));
     if (!S) side.appendChild(node("p", "fl-muted", ST.loading ? "읽는 중…" : "실행 기록을 고른다"));
     else {
-      const L = S.launch || {};
-      const head = node("div", "fl-row");
-      head.appendChild(node("h3", "fl-step", `${L.preset} · ${L.id}`));
-      head.appendChild(button("새로 읽기", () => loadStatus(), "fl-refresh"));
-      side.appendChild(head);
-      side.appendChild(node("p", "fl-muted", `${L.at} · mesh ${L.mesh || "-"} · workspace ${L.workspace || "-"} · 읽은 시각 ${S.at}`));
-      if (!S.preset_found) side.appendChild(node("p", "wt-error", `프리셋 ${L.preset}이 없다 — 선언된 현황을 그릴 수 없다`));
-      if (S.milestone) side.appendChild(scopeTable(S.milestone));
-      if (S.planner) side.appendChild(plannerPanel(S.planner));
-      side.appendChild(sessionList(S.sessions));
-      if ((S.actions || []).length) side.appendChild(actionBar(S.actions));
+      for (const n of statusView(S, { press, refresh: () => loadStatus(), busy: ST.busy, notice: ST.notice }))
+        side.appendChild(n);
     }
     grid.appendChild(side);
     return page;
@@ -1750,6 +1786,6 @@ globalThis.FleetPage = (() => {
     timer = null;
   }
 
-  return { open, stop, openProposal, _state: () => ({ L, E, tab, M: modal && modal.S, ST }), _refresh: () => tabForm.refresh(),
+  return { open, stop, openProposal, statusView, pressAction, _state: () => ({ L, E, tab, M: modal && modal.S, ST }), _refresh: () => tabForm.refresh(),
     _status: () => loadStatus({ quiet: true }) };
 })();

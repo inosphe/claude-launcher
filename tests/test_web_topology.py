@@ -834,6 +834,7 @@ BROWSER_CHECKS = [
         "fleetproposal_browser.cjs",
         "fleetpreflight_browser.cjs",
         "fleetstatus_browser.cjs",
+        "fleetpane_browser.cjs",
         "spawnmanualfirst_browser.cjs",
         "gateaside_browser.cjs",
         "filldefault_browser.cjs",

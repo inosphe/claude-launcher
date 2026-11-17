@@ -13507,7 +13507,7 @@ body[data-page="timeline"] #notice-head { display: none; }
 /* relation colour is mixed toward --fl-text, which keeps it readable on */
 /* the derived light page as well (custom properties get no text cap).  */
 /* ------------------------------------------------------------------ */
-#fleet-view, .fl-modal-back {
+#fleet-view, .fl-modal-back, .fleet-pane-host {
   --fl-background: #0f1318; --fl-panel-background: #161b22; --fl-raise-background: #1c232d; --fl-border: #2a323d;
   --fl-text: #e3e9f0; --fl-muted: #93a0b0; --fl-line: #3a4553; --fl-accent: #6aa6ff;
   --fl-coordinator: #b48cff; --fl-sub-lead: #58a6ff; --fl-worker: #3fb950; --fl-reviewer: #e3b341;
@@ -13794,6 +13794,16 @@ body[data-page="timeline"] #notice-head { display: none; }
 .fl-scope-note td { padding-top: 0; border-top: none; }
 .fl-hold-reason { margin: 0 0 4px; color: color-mix(in srgb, var(--fl-reviewer) 70%, var(--fl-text)); }
 .fl-thread-link { display: inline-block; margin-right: 12px; color: var(--fl-accent); }
+/* The session's Fleet pane (fleet-pane.js, claunch-zjbjs): the status tab's
+   tokens on a host that fills the split frame, and a worker's own scopes
+   first and marked. */
+.fleet-pane-host { height: 100%; padding: 12px 16px; box-sizing: border-box; }
+.fl-pane-role { margin: 0 0 6px; font-weight: 650; }
+.fl-pane-role[data-role="worker"] { color: color-mix(in srgb, var(--fl-worker) 70%, var(--fl-text)); }
+.fl-pane-role[data-role="scheduler"] { color: color-mix(in srgb, var(--fl-coordinator) 70%, var(--fl-text)); }
+.fl-st-mine { margin: 8px 0; padding: 8px 12px; border-radius: 9px; font-weight: 650;
+  border: 1px solid var(--fl-accent); background: color-mix(in srgb, var(--fl-accent) 14%, transparent); }
+.fl-scope.fl-mine { box-shadow: inset 3px 0 0 var(--fl-accent); background: color-mix(in srgb, var(--fl-accent) 8%, transparent); }
 
 /* Landing progress is visible independently of human approval strips. */
 .term-landing { position: relative; min-width: 0; max-width: min(46vw, 680px); color: var(--fg, #dbe6f4); }

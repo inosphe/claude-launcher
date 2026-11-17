@@ -398,3 +398,48 @@ def test_a_contract_v3_run_from_another_host_is_known_by_its_scope_branch(gds6):
                                     public=PUBLIC)
     s1 = next(r for r in panel["runs"] if r["scope"] == "s1")
     assert s1["run"] == "run.v3" and s1["decision"] is True
+
+
+# --------------------------------------------------------------------------- #
+# claunch-zjbjs: which milestone fleet a session belongs to
+# --------------------------------------------------------------------------- #
+
+def _members(records, looks):
+    presets = {"milestone": fleet.get_preset("milestone")[0], "plain": {"fleet": 1, "status": []}}
+    return fleet_status.members(records, preset_of=lambda r: presets.get(r.get("preset")),
+                                lookup=looks.get)
+
+
+def test_members_name_the_scheduler_and_its_workers_of_a_milestone_launch():
+    looks = {"sched": {"parent": "boss"}, "w1": {"parent": "sched"}, "w2": {"parent": "sched"}}
+    out = _members([{"id": "fl-1", "preset": "milestone", "sessions": ["sched", "w1", "w2"]}], looks)
+    assert {n: (m["launch"], m["role"]) for n, m in out.items()} == {
+        "sched": ("fl-1", "scheduler"), "w1": ("fl-1", "worker"), "w2": ("fl-1", "worker")}
+    assert out["w1"]["root"] == "sched"
+
+
+def test_members_skip_a_preset_without_the_milestone_status_and_keep_the_newest():
+    recs = [{"id": "fl-new", "preset": "milestone", "sessions": ["s2", "w9"]},
+            {"id": "fl-plain", "preset": "plain", "sessions": ["p1"]},
+            {"id": "fl-old", "preset": "milestone", "sessions": ["s1", "w9"]}]
+    out = _members(recs, {})
+    assert "p1" not in out, "a launch whose preset draws no milestone offers no Fleet pane"
+    assert out["w9"]["launch"] == "fl-new", "records come newest first; the newer launch wins"
+    # No registry record: the launch order names the root.
+    assert out["s1"]["role"] == "scheduler" and out["s2"]["role"] == "scheduler"
+
+
+def test_members_of_a_deleted_preset_are_not_offered():
+    assert fleet_status.members([{"id": "fl-x", "preset": "gone", "sessions": ["a"]}],
+                                preset_of=lambda _r: None, lookup=lambda _n: None) == {}
+
+
+def test_the_members_route_answers_the_map(home):
+    _record(launch={"inputs": {"spec": NAME}})
+
+    async def scenario(client):
+        r = await client.get("/api/fleet/members")
+        assert r.status == 200
+        got = (await r.json())["members"]
+        assert {n: m["role"] for n, m in got.items()} == {"sched": "scheduler", "w1": "worker"}
+    _serve(scenario, _deps(_board_with("http://127.0.0.1:9"), "x"), [])
