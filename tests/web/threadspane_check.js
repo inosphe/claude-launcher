@@ -1231,6 +1231,9 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       else if (p.startsWith("/api/threads/th-o?")) doc = {thread: own, messages: []};
       else if (p.endsWith("/guests")) doc = {thread: guestT, guest: "s3", added: true, delivered: true};
       else if (p.endsWith("/remove")) doc = {thread: guestT, guest: "s2", removed: true};
+      else if (p === "/api/shadows") doc = {shadows: [
+        {machine: "pcB", session: "s29", meshes: [{mesh: "m", linked: true}]},
+        {machine: "pcC", session: "s40", meshes: [{mesh: "m", linked: false}]}]};
       return {ok: true, status: 200, json: async () => doc};
     };
     const gh = document.createElement("div");
@@ -1258,8 +1261,15 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.equal(childGuests.at(-1).id, "th-g");
     assert.equal(childGuests.at(-1).session, "s1", "spawn under the thread owner even in a guest pane");
     gh.querySelector(".th-invite").fire("click");
-    const ibox = gh.querySelector(".th-invite-input");
+    let ibox = gh.querySelector(".th-invite-input");
     assert.ok(ibox, "게스트 초대 opens a box");
+    // claunch-zh0l8: members of linked daemons are offered as session@machine
+    await settle();
+    ibox = gh.querySelector(".th-invite-input");
+    assert.ok(gcalls.some((c) => c[1] === "/api/shadows"), "the box asks for the other daemons' members");
+    assert.equal(ibox.attrs.list, "th-invite-cands");
+    assert.deepEqual(gh.querySelectorAll(".th-invite-cands option").map((o) => o.value), ["s29@pcB"],
+                     "only a member of a linked daemon is offered");
     ibox.value = " s3 ";
     ibox.fire("input");
     ibox.fire("keydown", {key: "Enter"});

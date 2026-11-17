@@ -715,6 +715,23 @@ globalThis.ThreadsPane = (() => {
 
   /* ---- talking to the daemon ---- */
 
+  /* The invite box's candidates from other daemons: each linked mesh
+     member as `<session>@<machine>` (GET /api/shadows, claunch-zh0l8). Read
+     once per page; null until asked, [] when there is none or it failed. */
+  let remoteCands = null;
+  async function loadRemoteCands() {
+    if (!api || remote) { remoteCands = []; return; }
+    remoteCands = [];
+    try {
+      const resp = await api("/api/shadows");
+      const doc = await resp.json().catch(() => ({}));
+      remoteCands = ((resp.ok && doc.shadows) || [])
+        .filter((r) => r && r.session && r.machine && (r.meshes || []).some((m) => m.linked))
+        .map((r) => `${r.session}@${r.machine}`);
+    } catch { remoteCands = []; }
+    if (host && inviting) { drawn.main = ""; render(); }
+  }
+
   /* A local /api/threads path as the remote-shadow route that serves it,
      or null when the action does not cross to another daemon. */
   function remotePath(path, body) {
@@ -2367,7 +2384,18 @@ globalThis.ThreadsPane = (() => {
       }
       if (inviting === t.id) {
         const box = node("input", "th-invite-input");
-        box.placeholder = "초대할 세션 이름";
+        box.placeholder = "초대할 세션 이름 (다른 데몬: 세션@데몬)";
+        box.title = "이 데몬의 세션 이름, 또는 메시로 연결된 다른 데몬의 세션을 세션@데몬으로 적습니다";
+        // Members of linked daemons, as `<session>@<machine>` (claunch-zh0l8).
+        const cands = node("datalist", "th-invite-cands");
+        cands.id = "th-invite-cands";
+        for (const c of remoteCands || []) {
+          const o = node("option");
+          o.value = c;
+          cands.append(o);
+        }
+        box.setAttribute("list", cands.id);
+        if (remoteCands === null) loadRemoteCands();
         box.value = drafts.get(INVITE) || "";
         box.addEventListener("input", () => drafts.set(INVITE, box.value));
         const go = () => invite(t.id, box.value.trim());
@@ -2379,7 +2407,7 @@ globalThis.ThreadsPane = (() => {
         ok.type = "button";
         ok.disabled = inflight.has(INVITE);
         ok.addEventListener("click", go);
-        guests.append(box, ok);
+        guests.append(box, ok, cands);
         setTimeout(() => box.focus(), 0);
       }
     }
