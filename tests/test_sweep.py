@@ -699,7 +699,10 @@ def test_parse_skips_names_each_skipped_node_and_its_reason(tmp_path):
     subprocess.run(
         [sys.executable, "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider",
          "-p", "no:claunch_window", f"--rootdir={tmp_path}", f"--basetemp={tmp_path / 'bt'}"],
-        cwd=str(tmp_path), env=sweep.junit_env(dict(os.environ), report),
+        cwd=str(tmp_path),
+        env=sweep.junit_env(
+            sweep.test_window.WindowGrant("targeted", "g-local", 1, "test", 0.0, None)
+            .child_env(), report),
         capture_output=True,
     )
     assert sweep.parse_skips(report) == _SKIPS
