@@ -264,3 +264,78 @@ def test_the_cli_reads_the_connection_from_the_epic(fake, monkeypatch, capsys):
     args = p.parse_args(["milestone", "gds6", "--spec", "sz", "status", "--run", "run.a"])
     assert args.func(args) == 0
     assert "설계 기준 — 실측 scan.1" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# planner contract v3 (gds6-cvgj CONTRACT comment 10670, claunch-u5ql1):
+# a worker on another host names the pushed commit, never its own path.
+# --------------------------------------------------------------------------- #
+
+SHA = "a" * 40
+
+
+def test_v3_scan_sends_remote_branch_and_sha_and_no_root(fake):
+    fake.on("POST", "/api/scan",
+            (201, {"ok": True, "scan_id": "scan.3", "branch": "b", "commit_sha": SHA,
+                   "root": "/gds6/code", "remote": "origin", "remote_ref": "origin/b"}))
+    code, out, _ = _go("scan", _planner(fake.url), branch="b", remote="origin", sha=SHA)
+    assert code == 0
+    assert [b for m, p, b in fake.seen] == [{"remote": "origin", "sha": SHA, "branch": "b"}]
+    assert out == [f"실측 scan.3 · 브랜치 b · 커밋 {SHA} · 루트 /gds6/code · 원격 origin/b"]
+
+
+def test_v3_design_carries_the_same_shape_and_rescans_it_on_a_409(fake):
+    _milestone(fake, FRAME)
+    fake.on("POST", "/api/delivery",
+            (409, {"error": "no scan for this branch and sha"}),
+            (201, {"ok": True, "run": {"run_id": "run.a", "scan_id": "scan.3", "branch": "b"},
+                   "reused": False, "base": BASE}))
+    fake.on("POST", "/api/scan",
+            (201, {"ok": True, "scan_id": "scan.3", "branch": "b", "commit_sha": SHA,
+                   "root": "/gds6/code", "remote_ref": "origin/b"}))
+    code, _, _ = _go("design", _planner(fake.url), frame=FRAME, branch="b",
+                     remote="origin", sha=SHA)
+    assert code == 0
+    posts = [b for m, p, b in fake.seen if m == "POST"]
+    assert posts[0] == {"frame_id": FRAME, "stage": "wiring", "branch": "b",
+                        "remote": "origin", "sha": SHA, "source": "queue",
+                        "policy": "auto_until_question", "reuse": "same_base"}
+    assert posts[1] == {"remote": "origin", "sha": SHA, "branch": "b"}
+    assert posts[2] == posts[0]
+    assert not any("root" in b for b in posts)
+
+
+@pytest.mark.parametrize("opts, why", [
+    ({"root": "/r", "remote": "origin", "sha": SHA}, "two request shapes"),
+    ({"remote": "origin"}, "both --remote and --sha"),
+    ({"sha": SHA}, "both --remote and --sha"),
+    ({"remote": "origin", "sha": "abc1234"}, "full 40-hex"),
+    ({"remote": "origin", "sha": SHA.upper()}, "full 40-hex"),
+    ({}, "needs --root"),
+])
+def test_v3_shapes_the_server_refuses_are_usage_errors_before_any_call(fake, opts, why):
+    code, _, err = _go("scan", _planner(fake.url), branch="b", **opts)
+    assert code == planner_http.EXIT["usage"] and why in err[0]
+    assert fake.seen == []
+
+
+def test_v3_sha_mismatch_says_push_first_and_is_a_refusal(fake):
+    fake.on("POST", "/api/scan",
+            (409, {"error": "sha mismatch", "remote_sha": "b" * 40}))
+    code, out, err = _go("scan", _planner(fake.url), branch="b", remote="origin", sha=SHA)
+    assert code == planner_http.EXIT["refused"]
+    assert out == [f"원격 끝 불일치 — origin/b 는 {'b' * 40}, 요청은 {SHA}: push 한 뒤 다시 부른다"]
+
+
+def test_v3_a_failed_fetch_on_gds6_is_retryable_like_unreachable(fake):
+    fake.on("POST", "/api/scan", (503, {"error": "fetch failed: auth"}))
+    code, _, err = _go("scan", _planner(fake.url), branch="b", remote="origin", sha=SHA)
+    assert code == planner_http.EXIT["unreachable"] and "fetch failed: auth" in err[0]
+
+
+def test_v2_root_requests_are_unchanged(fake):
+    fake.on("POST", "/api/scan",
+            (201, {"ok": True, "scan_id": "scan.1", "branch": "b", "commit_sha": "c", "root": "/r"}))
+    code, out, _ = _go("scan", _planner(fake.url), branch="b", root="/r")
+    assert code == 0 and [b for m, p, b in fake.seen] == [{"root": "/r", "branch": "b"}]
+    assert out == ["실측 scan.1 · 브랜치 b · 커밋 c · 루트 /r"]

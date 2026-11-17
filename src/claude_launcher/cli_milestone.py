@@ -274,6 +274,7 @@ def _cmd_gds6(args) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return milestone_gds6.EXIT["usage"]
     opts = {"frame": args.frame, "branch": args.branch, "root": args.root,
+            "remote": args.remote, "sha": args.sha,
             "stage": args.stage, "run": args.run, "timeout": args.timeout,
             "poll": args.poll}
     return milestone_gds6.run(args.op, planner, opts, print,
@@ -411,7 +412,14 @@ def register(sub) -> None:
     s.add_argument("op", choices=("scan", "design", "wait", "status", "packet"))
     s.add_argument("--frame", default="", help="design: the scope's frame id")
     s.add_argument("--branch", default="", help="scan, design: the work branch")
-    s.add_argument("--root", default="", help="scan, design: the work directory (absolute)")
+    s.add_argument("--root", default="",
+                   help="scan, design (contract v2): the work directory on gds6's machine")
+    s.add_argument("--remote", default="",
+                   help="scan, design (contract v3): the remote name the work branch was "
+                        "pushed to (a remote of gds6's clone, e.g. origin); with --sha")
+    s.add_argument("--sha", default="",
+                   help="scan, design (contract v3): the full SHA pushed at --branch "
+                        "(the branch's exact tip); with --remote, never with --root")
     s.add_argument("--stage", default="wiring", choices=("wiring", "design"))
     s.add_argument("--run", default="", help="wait, status, packet: the design run id")
     s.add_argument("--timeout", type=float, default=1800,
