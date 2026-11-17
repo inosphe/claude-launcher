@@ -191,6 +191,10 @@ DRIVER_PARENT = "driver_parent"
 #: pending until a person answers; a refusal stays until the driver files
 #: another request or the run moves.
 MOVE_REQUEST = "move_request"
+#: ``filed_by`` of a move request the driver's parent filed on the child's
+#: run (claunch-pubfq, flow_request_child_move). Only a person answers it --
+#: never the parent that filed it -- and only that parent withdraws it.
+FILED_BY_PARENT = "parent"
 
 #: State key of the choices a person took for the driver (``select`` with
 #: ``caller: user``), newest last, with the note they typed. The nudge that
@@ -351,6 +355,12 @@ class Run:
             "visits": self.state.get("visits", {}),
             "caps": {k: _cap_on(v) for k, v in self.caps.items()},
             "probe": self.state.get("probe", {}),
+            # ``$session.parent`` (claunch-pubfq): a step that exists only
+            # for a delegated run -- the parent's plan accept -- reads it in
+            # a cond. "" (never null) when the driver has no parent, so
+            # ``$session.parent != ''`` is false there.
+            "session": {"driver": driver_of(self.state),
+                        "parent": driver_parent_of(self.state)},
         })
         if _col_specs(self):
             # ``${col.<name>}`` (prompts)
@@ -2476,7 +2486,7 @@ def _data_env_name(name: str) -> str:
 #: these (or with a ``.``/``[`` path) is a cflow value reference. Anything
 #: else -- ``${HOME}``, ``${CFLOW_IN_X}``, ``${VAR:-x}`` -- is the shell's own.
 _VALUE_ROOTS = ("params", "data", "prev", "item", "result", "visits", "caps", "probe",
-                "inputs", "col")
+                "inputs", "col", "session")
 
 
 def _is_value_ref(inner: str) -> bool:
@@ -5984,6 +5994,13 @@ def _require_no_move_request(r: Run) -> None:
     """A pending move request holds the driver: the run does not advance by
     the driver's hand until a person answers it (v1's ``waiting_goto``)."""
     pending = pending_move(r.state)
+    if pending is not None and pending.get("filed_by") == FILED_BY_PARENT:
+        raise FlowError(
+            f"your parent session {pending.get('by')} asked a person to move this run to "
+            f"{pending.get('node')!r} ({pending.get('id')}): {pending.get('reason')}. The run "
+            f"does not advance by your hand until a person answers. Stop your turn. The "
+            f"request is your parent's: you cannot withdraw it -- if it is wrong, say so to "
+            f"{pending.get('by')} in your parent-child thread")
     if pending is not None:
         what = (f"a person to report {pending.get('label') or pending.get('node')!r} as "
                 f"{pending.get('outcome')!r}" if pending.get("kind") == MOVE_KIND_REPORT
@@ -6041,6 +6058,7 @@ def request_move(target: str, reason: str, *, by: str, cwd: Optional[str] = None
             raise FlowError(f"cannot move to {target!r}: " + "; ".join(problems))
         node = r.chart.node(tid)
         previous = pending_move(r.state)
+        _refuse_over_parent_request(previous)
         request = {
             "id": f"mr-{secrets.token_hex(3)}", "kind": MOVE_KIND_MOVE,
             "node": tid, "label": node.label or None,
@@ -6090,6 +6108,7 @@ def _request_report(target: str, reason: str, outcome: str, value: Any, *, by: s
         iid = _task_for_report(r, target)
         n = _check_report(r, iid, outcome, value)
         previous = pending_move(r.state)
+        _refuse_over_parent_request(previous)
         last = r.inst[iid]["frame"].get("last_verify") or None
         request = {
             "id": f"mr-{secrets.token_hex(3)}", "kind": MOVE_KIND_REPORT,
@@ -6118,6 +6137,108 @@ def _request_report(target: str, reason: str, outcome: str, value: Any, *, by: s
     return payload
 
 
+def _refuse_over_parent_request(previous: Optional[Dict[str, Any]]) -> None:
+    """A driver's request does not replace one its parent filed."""
+    if previous is not None and previous.get("filed_by") == FILED_BY_PARENT:
+        raise FlowError(
+            f"your parent session {previous.get('by')} has a move request waiting on this run "
+            f"({previous.get('id')}); yours cannot replace it. Wait for a person's answer, or "
+            f"ask {previous.get('by')} to withdraw it")
+
+
+def request_child_move(target: str, reason: str, *, parent: str, cwd: Optional[str] = None,
+                       scope: Optional[str] = None,
+                       now: Optional[float] = None) -> Dict[str, Any]:
+    """The parent's side of an off-route move on its child's run
+    (claunch-pubfq): the parent's plan changed and the child's plan has to be
+    redone, so the parent asks a person to move the child's run to
+    ``target`` (a ``force_target`` node, typically ``item`` -- plan again).
+
+    It is a request like the driver's (:func:`request_move`) and moves
+    nothing. Three things differ, all because the asker is the one session
+    that may otherwise answer move requests: the request is marked
+    ``filed_by: parent`` and no gate ask routes it back to that parent; only
+    a person answers it (:func:`resolve_move` refuses the parent's hand); and
+    only the parent withdraws it (:func:`cancel_child_move`). A request the
+    driver filed already is not replaced -- the parent is told to wait. No
+    deadline approves it: it waits for a person's answer."""
+    parent = str(parent or "").strip()
+    note = (reason or "").strip()
+    if not parent:
+        raise FlowError("the requesting parent session is required")
+    if not note:
+        raise FlowError("'reason' is required: what changed in your plan and why the child's "
+                        "plan has to be redone -- the person answering has not watched either")
+    filed: Dict[str, Any] = {}
+
+    def op(r: Run) -> None:
+        if driver_parent_of(r.state) != parent or parent == driver_of(r.state):
+            raise FlowError(
+                f"{parent} is not the parent of this run's driver "
+                f"({driver_of(r.state) or 'none'}; its parent is "
+                f"{driver_parent_of(r.state) or 'none'}): only the parent asks to move a "
+                f"child's run")
+        _require_progress(r)
+        previous = pending_move(r.state)
+        if previous is not None and previous.get("filed_by") != FILED_BY_PARENT:
+            raise FlowError(
+                f"the child already has its own move request waiting ({previous.get('id')}, "
+                f"to {previous.get('node')!r}: {previous.get('reason')}); yours would replace "
+                f"it. Wait until a person answers it, or answer it yourself with flow_move")
+        tid = _force_target_id(r.chart, target)
+        _path, problems = ir.force_path(r.chart, tid)
+        if problems:
+            raise FlowError(f"cannot move to {target!r}: " + "; ".join(problems))
+        node = r.chart.node(tid)
+        request = {
+            "id": f"mr-{secrets.token_hex(3)}", "kind": MOVE_KIND_MOVE,
+            "node": tid, "label": node.label or None,
+            "title": node.get("title") or None, "reason": note, "by": parent,
+            "filed_by": FILED_BY_PARENT,
+            "from": sorted(rec["node"] for rec in r.inst.values() if rec.get("await")),
+            "at": _iso(r.now),
+        }
+        r.state[MOVE_REQUEST] = request
+        r.emit("move_requested", request=request["id"], node=tid, label=node.label or None,
+               by=parent, filed_by=FILED_BY_PARENT, reason=note, left=request["from"],
+               **({"replaces": previous.get("id")} if previous else {}))
+        filed.update(request)
+
+    _mutate(cwd, scope, now, op)
+    payload = status(cwd=cwd, scope=scope, now=now, tick=False)
+    payload["move_request"] = filed
+    payload["note"] = (
+        "recorded on the child's run; a person answers it (the child's run page Move / "
+        "Refuse, or 'claunch cflow2 move --approve|--deny' in the child's directory). You "
+        "cannot grant it yourself, and nothing approves it on a deadline. The child's run "
+        "does not advance by its hand until then. Tell the person why (a thread, or "
+        "flow_nudge on your own run is not this); withdraw it with "
+        "flow_request_child_move(cancel=true) if the reason stops being true")
+    return payload
+
+
+def cancel_child_move(*, parent: str, cwd: Optional[str] = None, scope: Optional[str] = None,
+                      now: Optional[float] = None) -> Dict[str, Any]:
+    """Withdraw the move request ``parent`` filed on its child's run."""
+    parent = str(parent or "").strip()
+
+    def op(r: Run) -> None:
+        pending = pending_move(r.state)
+        if pending is None or pending.get("filed_by") != FILED_BY_PARENT:
+            raise FlowError("no move request of yours is pending on this run")
+        if pending.get("by") != parent or driver_parent_of(r.state) != parent:
+            raise FlowError(f"the pending request was filed by {pending.get('by')}; only it "
+                            f"withdraws it")
+        r.state.pop(MOVE_REQUEST, None)
+        r.emit("move_withdrawn", request=pending.get("id"), node=pending.get("node"), by=parent,
+               filed_by=FILED_BY_PARENT)
+
+    _mutate(cwd, scope, now, op)
+    payload = status(cwd=cwd, scope=scope, now=now, tick=False)
+    payload["note"] = "your request is withdrawn; the child's run continues from where it stands"
+    return payload
+
+
 def cancel_move_request(*, by: str, cwd: Optional[str] = None, scope: Optional[str] = None,
                         now: Optional[float] = None) -> Dict[str, Any]:
     """Withdraw the driver's pending move request (the reason stopped being
@@ -6126,6 +6247,11 @@ def cancel_move_request(*, by: str, cwd: Optional[str] = None, scope: Optional[s
         pending = pending_move(r.state)
         if pending is None:
             raise FlowError("no pending move request on this run")
+        if pending.get("filed_by") == FILED_BY_PARENT:
+            raise FlowError(
+                f"the pending request ({pending.get('id')}) is your parent session "
+                f"{pending.get('by')}'s, not yours: you cannot withdraw it. A person answers "
+                f"it; if it is wrong, tell {pending.get('by')} in your parent-child thread")
         r.state.pop(MOVE_REQUEST, None)
         r.emit("move_withdrawn", request=pending.get("id"), node=pending.get("node"), by=by)
         _gate_close(r, target=GATE_MOVE, instance=str(pending.get("id")),
@@ -6174,6 +6300,11 @@ def resolve_move(decision: str, *, by: str = CALLER_USER, reason: Optional[str] 
         pending = pending_move(r.state)
         if pending is None:
             raise FlowError("no pending move request on this run")
+        if caller != CALLER_USER and pending.get("filed_by") == FILED_BY_PARENT:
+            raise FlowError(
+                f"this move request ({pending.get('id')}) was filed by the parent session "
+                f"{pending.get('by')}; only a person answers it -- a grant its asker gives "
+                f"itself is not a grant")
         out.update(_apply_move_verdict(r, pending, verdict, by=by, note=note,
                                        verify_runner=verify_runner, now=now, job=job))
         # a person's or the parent's own answer closes the gate ask that

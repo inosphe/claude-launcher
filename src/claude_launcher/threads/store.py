@@ -797,6 +797,80 @@ class ThreadStore:
             row = self._row(db, tid)
             return {"thread": self._view(db, row, message, find_last=False), "message": message}
 
+    def parent_channel(self, child: str, parent: str) -> Optional[dict]:
+        """The thread of ``child`` that ``parent`` sits in as a guest, the
+        most recently active first (claunch-pubfq) -- the parent-child
+        channel, open or closed. None when there is none."""
+        with self._connect() as db:
+            r = db.execute(
+                "SELECT t.* FROM threads t JOIN guests g ON g.thread = t.id "
+                "WHERE t.session = ? AND g.session = ? ORDER BY t.updated_at DESC, t.id LIMIT 1",
+                (str(child or ""), str(parent or "")),
+            ).fetchone()
+            return self._view(db, r) if r is not None else None
+
+    def open_for_parent(self, parent: str, child: str, title=None, text=None) -> dict:
+        """``parent``'s channel into ``child``'s conversation (claunch-pubfq).
+
+        The caller (the daemon) has checked that ``parent`` is an ancestor of
+        ``child`` in the session tree; the store has no tree and does not
+        decide that. The channel is reused when there is one
+        (:meth:`parent_channel`) and reopened if it was closed; otherwise a
+        new thread is opened in ``child`` with ``parent`` in its guest seat.
+        Either way the record names the parent, not the person: the guest
+        row's ``invited_by`` is ``parent`` and a first ``text`` is the
+        parent's guest message. ``opened_by`` of a new thread is ``agent`` --
+        the column admits only user/agent, and the thread is a session's.
+
+        ``{"thread", "message", "created", "reopened"}``."""
+        parent = str(parent or "").strip()
+        child = str(child or "").strip()
+        if not parent or not child:
+            raise ThreadError("parent and child are required")
+        if parent == child:
+            raise ThreadError(f"{child} cannot be its own parent's guest")
+        if parent.startswith(OPERATOR_PREFIX) or child.startswith(OPERATOR_PREFIX):
+            raise ThreadError("an operator has no parent-child thread")
+        title = _text(title, "title", MAX_TITLE, required=False)
+        body = _text(text, "text", MAX_BODY, required=False)
+        with self._write() as db:
+            r = db.execute(
+                "SELECT t.* FROM threads t JOIN guests g ON g.thread = t.id "
+                "WHERE t.session = ? AND g.session = ? ORDER BY t.updated_at DESC, t.id LIMIT 1",
+                (child, parent),
+            ).fetchone()
+            created = reopened = False
+            now = _now()
+            if r is not None:
+                tid = r["id"]
+                if r["status"] != "open":
+                    db.execute("UPDATE threads SET status = 'open', updated_at = ? WHERE id = ?", (now, tid))
+                    reopened = True
+            else:
+                if not title:
+                    title = _default_title(db, child)
+                live = db.execute(
+                    "SELECT COUNT(*) FROM threads WHERE session = ? AND status = 'open'", (child,)
+                ).fetchone()[0]
+                if live >= MAX_OPEN_PER_SESSION:
+                    raise Conflict(f"session {child} already has {live} open threads; close some first")
+                tid = "th-" + secrets.token_hex(3)
+                while db.execute("SELECT 1 FROM threads WHERE id = ?", (tid,)).fetchone():
+                    tid = "th-" + secrets.token_hex(3)
+                db.execute(
+                    "INSERT INTO threads (id, session, title, opened_by, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (tid, child, title, AGENT, now, now),
+                )
+                db.execute("INSERT INTO guests (thread, session, invited_by, invited_at) VALUES (?,?,?,?)",
+                           (tid, parent, parent, now))
+                created = True
+            message = (self._append(db, self._row(db, tid), parent, body, author=GUEST, guest=parent)
+                       if body else None)
+            row = self._row(db, tid)
+            return {"thread": self._view(db, row, message, find_last=message is None),
+                    "message": message, "created": created, "reopened": reopened}
+
     def post(self, actor: str, tid: str, text, *, images=None, kind=None, ref=None, data=None,
              system: bool = False, files=None, reply_to=None) -> dict:
         """A message: text, attached ``images``, or both. ``kind``, ``ref``

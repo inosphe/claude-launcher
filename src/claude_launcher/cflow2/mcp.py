@@ -239,6 +239,34 @@ TOOLS = [
         },
     },
     {
+        "name": "flow_request_child_move",
+        "description": (
+            "As a parent session: ask a person to move your child's run back to a "
+            "force_target node -- by default 'item', where its plan is written again -- "
+            "because a change in your plan makes the child's plan need redoing "
+            "(claunch-pubfq). It files a request on the child's run and moves nothing; "
+            "the child's run waits until a PERSON answers it (the child's run page, or "
+            "'claunch cflow2 move --approve|--deny' there). You cannot grant it yourself "
+            "with flow_move, the child cannot withdraw it, and no deadline approves it. "
+            "Refused when the child's own move request is already waiting. 'cancel: true' "
+            "withdraws yours. Only the child's spawn parent may call it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "child": {"type": "string", "description": "the child session (its run's driver)"},
+                "node": {"type": "string",
+                         "description": "the force_target node's id or label (default 'item')"},
+                "reason": {"type": "string",
+                           "description": "what changed in your plan and why the child's plan "
+                                          "must be redone (required unless cancel)"},
+                "cancel": {"type": "boolean",
+                           "description": "withdraw your pending request instead"},
+            },
+            "required": ["child"],
+        },
+    },
+    {
         "name": "flow_fork",
         "description": (
             "Add a member to a running group (flow_status 'groups' with "
@@ -704,6 +732,43 @@ def _live_children(session: str):
     return out
 
 
+def _request_child_move(args: dict, session: str) -> Dict[str, Any]:
+    """``flow_request_child_move`` (claunch-pubfq): the child's run is found
+    by the daemon's child list (its cwd); the parent check is the run's own
+    (``runtime.request_child_move`` reads ``driver_parent``)."""
+    if not session:
+        raise runtime.FlowError("flow_request_child_move works inside a managed claunch "
+                                "session ($CLAUNCH_SESSION is not set)")
+    child = str(args.get("child") or "").strip()
+    if not child:
+        raise runtime.FlowError("'child' is required: the child session whose run to move")
+    cwd = next((c for name, c in _live_children(session) if name == child), "")
+    if not cwd:
+        raise runtime.FlowError(f"{child} is not a live child of {session} (the daemon's "
+                                f"child list does not hold it)")
+    authority = runtime.authorize(cwd=cwd, scope=child, session=session, gate=True)
+    if authority != runtime.CALLER_PARENT:
+        raise runtime.FlowError(f"{session} is not the parent of {child}'s run")
+    if args.get("cancel"):
+        out = runtime.cancel_child_move(parent=session, cwd=cwd, scope=child)
+        what = "withdrew its move request"
+    else:
+        node = str(args.get("node") or "").strip() or "item"
+        out = runtime.request_child_move(node, str(args.get("reason") or ""), parent=session,
+                                         cwd=cwd, scope=child)
+        what = f"asked a person to move this run to {node!r} (plan again)"
+    _wake_driver(cwd, child, CHILD_MOVE_FILED.format(parent=session, what=what))
+    return out
+
+
+#: The line typed into a child after its parent filed (or withdrew) a move
+#: request on its run (claunch-pubfq).
+CHILD_MOVE_FILED = (
+    "cflow2: your parent session {parent} {what} -- call the flow_status tool; the run "
+    "does not advance by your hand while that request waits for a person"
+)
+
+
 def _child_gates(session: str) -> Dict[str, Any]:
     """What ``session``'s live or held children's runs wait on a person for
     (``flow_gates``). Read from each child's own run files, the same payload
@@ -992,6 +1057,8 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
             what=f"{req.get('decision') or 'answered'}: {what}"
                  f"{req.get('label') or req.get('node') or ''}"))
         return out
+    if name == "flow_request_child_move":
+        return _request_child_move(args, session)
     if name == "flow_fork":
         cwd, scope = _where(args)
         return runtime.fork(str(args.get("group") or "").strip() or None,

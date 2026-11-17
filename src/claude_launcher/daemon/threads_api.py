@@ -450,6 +450,40 @@ def remote_guest_note(thread: dict) -> str:
             "and thread_uninvite does not reach it -- ask the user to remove you.")
 
 
+def parent_channel_guest_text(thread: dict, parent: str, *, at_spawn: bool, reopened: bool = False) -> str:
+    """The block the parent gets for its seat in a child's parent-child
+    thread (claunch-pubfq). Its role there is the plan's: discuss the child's
+    plan and give the parent's accept -- not the reviewer's seat
+    (:func:`guest_invited_text`)."""
+    tid, child = thread["id"], thread["session"]
+    how = ("The daemon opened this thread for you as your child session started"
+           if at_spawn else ("You reopened your parent-child thread" if reopened
+                             else "You opened your parent-child thread"))
+    return "\n".join([
+        f"{PREFIX} {tid} \"{thread['title']}\"] {how}: you are the guest of child session {child} here, "
+        f"as its parent.",
+        f"Your role here is the parent's: discuss {child}'s plan with it and give your accept when its run "
+        f"asks (parent-plan-accept, answered with flow_answer on {child}'s scope). Read its plan with "
+        f"plan_get session={child}; plan changes and the user's picks on it are sent to you as "
+        f"[claunch plan] notices. {child} does its own work -- do not carry it out yourself.",
+        f"A message is typed in here only when it names you (@<your session>) or @all; read the rest with "
+        f"thread_read(thread_id=\"{tid}\"). Write with thread_reply(thread_id=\"{tid}\", text=...). "
+        f"If this thread is closed later, thread_open_child(child=\"{child}\") reopens it and seats you again."])
+
+
+def parent_channel_owner_text(thread: dict, parent: str, *, at_spawn: bool, reopened: bool = False) -> str:
+    """The block the child gets about its parent-child thread (claunch-pubfq)."""
+    tid = thread["id"]
+    how = ("This thread is your channel with your parent session" if at_spawn
+           else (f"Your parent session {parent} reopened your parent-child thread" if reopened
+                 else f"Your parent session {parent} opened a parent-child thread in your conversation"))
+    return (f"{PREFIX} {tid} \"{thread['title']}\"] {how} ({parent} is its guest). Discuss your plan with "
+            f"{parent} here -- name it (@{parent}) so the message is typed into it -- and do not open "
+            f"another thread for that. When your run asks for the parent's plan accept, {parent} answers it; "
+            f"the user's gates after it stay as they are. Answer here with "
+            f"thread_reply(thread_id=\"{tid}\", text=...).")
+
+
 def guest_removed_text(thread: dict) -> str:
     return (f"{PREFIX} {thread['id']} \"{thread['title']}\"] You are no longer a guest of this thread of session "
             f"{thread['session']}: nothing more from it is typed in here, and you cannot write in it.")
@@ -1605,6 +1639,58 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     app["thread_invite"] = invite_guest
 
+    async def parent_channel(parent: str, child: str, *, title=None, text=None,
+                             at_spawn: bool = False) -> dict:
+        """Open (or reuse and reopen) ``parent``'s channel into ``child``'s
+        conversation and tell both (claunch-pubfq). The caller has checked the
+        tree. Shared by the spawn path and ``POST /api/threads/parent-channel``."""
+        res = await asyncio.to_thread(threads.open_for_parent, parent, child, title, text)
+        t = res["thread"]
+        await asyncio.to_thread(link, [t], t["session"])
+        fresh = res["created"] or res["reopened"]
+        if fresh:
+            res["parent_delivered"] = deliver(parent, parent_channel_guest_text(
+                t, parent, at_spawn=at_spawn, reopened=res["reopened"]))
+        if not at_spawn:
+            # At spawn the child's opening carries its own block (api.py);
+            # otherwise the child learns of the channel here, with the
+            # parent's first message when there is one.
+            note = parent_channel_owner_text(t, parent, at_spawn=False, reopened=res["reopened"])
+            if res.get("message"):
+                note += "\n" + f"{parent} wrote:\n" + "\n".join(
+                    "  > " + line for line in (res["message"].get("body") or "").splitlines())
+            tell(res, child, note)
+        return res
+
+    app["thread_parent_channel"] = parent_channel
+
+    async def h_parent_channel(request):
+        """``{child, session: <parent>, title?, text?}``: a parent session's
+        own way into its child's conversation. Only an ancestor of ``child``
+        may call it (the session tree, ``manager.require_commands``); the user
+        has the pane and its invite button instead."""
+        body = await body_of(request)
+        actor = actor_of(body)
+        child = str(body.get("child") or "").strip()
+        if actor == thread_store.USER:
+            return web.json_response({"error": "this route is a parent session's: name it as 'session'"},
+                                     status=400)
+        if not child or not known(child):
+            return web.json_response({"error": f"no session {child!r} on this daemon"}, status=404)
+        if not known(actor):
+            return web.json_response({"error": f"no session {actor!r} on this daemon"}, status=404)
+        try:
+            manager.require_commands(actor, child)
+        except Exception as exc:  # noqa: BLE001 -- ManagerError: not an ancestor
+            return web.json_response({"error": str(exc)}, status=403)
+        if actor == child:
+            return web.json_response({"error": "a session is not its own parent"}, status=400)
+        try:
+            res = await parent_channel(actor, child, title=body.get("title"), text=body.get("text"))
+        except thread_store.ThreadError as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+        return web.json_response(res)
+
     async def h_invite(request):
         body = await body_of(request)
         actor = actor_of(body)
@@ -1689,6 +1775,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     r.add_get("/api/threads/index", h_index)
     r.add_get("/api/threads/forkable", h_forkable)
     r.add_post("/api/threads", h_open)
+    r.add_post("/api/threads/parent-channel", h_parent_channel)
     r.add_get("/api/threads/{id}", h_read)
     r.add_post("/api/threads/{id}/messages", h_post)
     r.add_post("/api/threads/{id}/messages/{seq}/resend", h_resend)

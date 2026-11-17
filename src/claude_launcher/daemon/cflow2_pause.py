@@ -61,6 +61,12 @@ PAUSE_NODES = ("closure-pause-wait", "plan-gate-paused")
 PAUSE_NODE = PAUSE_NODES[0]
 
 
+#: The parent's plan accept (claunch-pubfq). While the child's run stands on
+#: it the parent already holds a question about the child's plan, so the
+#: plan-change notices to the parent are not sent (they would repeat it).
+PARENT_ACCEPT_NODES = ("parent-plan-accept",)
+
+
 def scope_paused(cwd: Optional[str], scope: Optional[str]) -> bool:
     """Whether the run in ``(cwd, scope)`` is waiting in the plan gate's pause.
 
@@ -68,6 +74,12 @@ def scope_paused(cwd: Optional[str], scope: Optional[str]) -> bool:
     measured is not a pause, and holding a session's reminders because its
     run file was unreadable would silence it for the wrong reason.
     """
+    return scope_at(cwd, scope, PAUSE_NODES)
+
+
+def scope_at(cwd: Optional[str], scope: Optional[str], nodes) -> bool:
+    """Whether an active instance of the run in ``(cwd, scope)`` is one of
+    ``nodes`` (matched on the node id's last segment). Unreadable: False."""
     if not cwd or not scope:
         return False
     try:
@@ -86,7 +98,7 @@ def scope_paused(cwd: Optional[str], scope: Optional[str]) -> bool:
         if not isinstance(rec, dict):
             continue
         node = str(rec.get("node") or "")
-        if node.rsplit("/", 1)[-1] in PAUSE_NODES:
+        if node.rsplit("/", 1)[-1] in nodes:
             return True
     return False
 
@@ -106,6 +118,18 @@ def session_paused(manager, name: str) -> bool:
         return False
     cwd = getattr(getattr(session, "sdef", None), "cwd", "") or ""
     return scope_paused(cwd, name)
+
+
+def session_at_parent_accept(manager, name: str) -> bool:
+    """Whether ``name``'s main run stands on the parent's plan accept."""
+    try:
+        session = manager.get(name)
+    except Exception:  # noqa: BLE001 - unknown: not there
+        return False
+    if getattr(session, "exited", False):
+        return False
+    cwd = getattr(getattr(session, "sdef", None), "cwd", "") or ""
+    return scope_at(cwd, name, PARENT_ACCEPT_NODES)
 
 
 def scope_on_user_gate(cwd: Optional[str], scope: Optional[str]) -> bool:

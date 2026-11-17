@@ -195,6 +195,18 @@ TOOLS = [
          **_TID, "session": {"type": "string", "description": "the session to invite: its session name on this daemon, "
                                                      "or <session>@<daemon> for a mesh member of a linked daemon"}},
          "required": ["thread_id", "session"]}},
+    {"name": "thread_open_child",
+     "description": "As a parent session: open your parent-child thread in a child's conversation and take "
+                    "your guest seat in it (claunch-pubfq). The thread a child got at spawn is reused, and "
+                    "reopened if it was closed; a child with none (an older session, a thread removed) gets "
+                    "a new one. Only an ancestor of the child may call it. Use it to discuss the child's "
+                    "plan before answering its parent-plan-accept. The child is told; your first message "
+                    "('text') is written as yours.",
+     "inputSchema": {"type": "object", "properties": {
+         "child": {"type": "string", "description": "the child session"},
+         "title": {"type": "string", "description": "title of a new thread (ignored when one is reused)"},
+         "text": {"type": "string", "description": "your first message, in markdown"}},
+         "required": ["child"]}},
     {"name": "thread_uninvite",
      "description": "Remove a guest from one of your threads; without 'session', leave a thread you are a "
                     "guest in.",
@@ -351,6 +363,15 @@ def call_tool(name: str, args: dict) -> dict:
         if not guest:
             raise ThreadMcpError("session is required: the session to invite")
         return c.post(f"/api/threads/{_tid(args)}/guests", {"session": me, "guest": guest})
+    if name == "thread_open_child":
+        child = str(args.get("child") or "").strip()
+        if not child:
+            raise ThreadMcpError("child is required: the child session")
+        body = {"session": me, "child": child}
+        for k in ("title", "text"):
+            if args.get(k):
+                body[k] = args[k]
+        return _masked(c.post("/api/threads/parent-channel", body))
     if name == "thread_uninvite":
         guest = str(args.get("session") or "").strip() or me
         return c.post(f"/api/threads/{_tid(args)}/guests/{urllib.parse.quote(guest, safe='')}/remove",
