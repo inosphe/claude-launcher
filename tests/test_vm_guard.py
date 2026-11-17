@@ -178,7 +178,7 @@ def test_every_claude_spawn_carries_the_pre_tool_use_hook(home, tmp_path):
         settings = json.loads(argv[argv.index("--settings") + 1])
         (entry,) = settings["hooks"]["PreToolUse"]
         assert entry["matcher"] == "Bash"
-        assert entry["hooks"] == [{"type": "command", "command": vm_guard.HOOK_COMMAND}]
+        assert entry["hooks"][0] == {"type": "command", "command": vm_guard.HOOK_COMMAND}
         assert settings["hooks"]["SessionStart"][0]["hooks"][0]["command"] == "claunch rebrief"
     steered = harness.normalize(harness.SessionDef(name="y", profile="work", cwd=str(tmp_path), args=["--settings", "{}"]))
     argv, _, _ = harness.build_command(steered, restoring=False)

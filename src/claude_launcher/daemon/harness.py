@@ -78,6 +78,12 @@ _DAEMON_ONLY_ENV = (
 #: (see :mod:`rebrief`); this is only the trigger.
 #: See :mod:`vm_guard` (kept literal here: harness is imported before it).
 VM_GUARD_COMMAND = 'if [ -e "$CLAUNCH_SCRATCH/../vm-only.json" ]; then exec claunch vm guard; fi'
+#: See :mod:`window_guard` (literal for the same reason; a test pins the two equal).
+WINDOW_GUARD_COMMAND = (
+    'if [ -n "$CLAUNCH_SESSION" ] && [ -z "$CLAUNCH_WINDOW_GRANT_ID" ]; then p=$(cat); case "$p" in '
+    '*" test"[!A-Za-z0-9_./]*|*--test[!A-Za-z0-9_-]*|*vitest*|*jest*|*mocha*|*ctest*) '
+    'printf \'%s\' "$p" | claunch window guard;; esac; fi'
+)
 
 REBRIEF_HOOK_SETTINGS = {
     "hooks": {
@@ -90,10 +96,15 @@ REBRIEF_HOOK_SETTINGS = {
         # VM-only mode (daemon/vm_guard.py): the command starts claunch only when the
         # session's switch file exists, so a session that never turns it on pays one
         # shell test per Bash call. A hook that fails allows the call.
+        # Window guard (daemon/window_guard.py): non-pytest test runners outside
+        # `claunch window run`; claunch starts only when the payload holds a runner word.
         "PreToolUse": [
             {
                 "matcher": "Bash",
-                "hooks": [{"type": "command", "command": VM_GUARD_COMMAND}],
+                "hooks": [
+                    {"type": "command", "command": VM_GUARD_COMMAND},
+                    {"type": "command", "command": WINDOW_GUARD_COMMAND},
+                ],
             }
         ],
     }
