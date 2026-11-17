@@ -23,7 +23,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
-from .. import borrowing, harnesses as harness_registry, pytest_basetemp, session_env
+from .. import borrowing, harnesses as harness_registry, pytest_basetemp, session_env, window_enforce
 from .. import (
     credentials, lineage, pi_provider, profile as profile_mod, profile_keys,
     projects, providers, routing, runner,
@@ -1475,6 +1475,10 @@ def build_command(
     # itself is created by ``Session.__init__``, like the scratch above.
     env["CLAUNCH_TEST_DIR"] = str(pytest_basetemp.session_test_dir(sdef.name))
     env.update(sdef.env)
+    # Test runners refuse to start without a window grant (window_enforce):
+    # node through NODE_OPTIONS, pytest through PYTEST_PLUGINS. After the
+    # session's own env, so a NODE_OPTIONS or PYTHONPATH it sets is kept.
+    window_enforce.apply(env)
     if prof is not None and entry is not None:
         try:
             runner.finalize_harness_env(

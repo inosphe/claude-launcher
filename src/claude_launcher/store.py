@@ -740,6 +740,10 @@ DAEMON_DEFAULTS = {
     # wrapped command. Read LIVE by the hook, and only for the calls whose text
     # holds a runner word, so an edit applies to the next such call. Off = allow.
     "window_guard": True,
+    # Test runners refuse to start without a window grant (window_enforce.py):
+    # new sessions get a node preload in NODE_OPTIONS and a pytest guard in
+    # PYTEST_PLUGINS. false = new sessions do not get them.
+    "window_enforce": True,
     # The resume nudge's machine switch: after a daemon restart, whether the
     # sessions that were mid-turn when it went down are told to carry on.
     # Restored sessions come back alive but idle — nothing is driving them —

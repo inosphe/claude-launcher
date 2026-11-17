@@ -2915,7 +2915,7 @@ repository's `tests/conftest.py`). Any other test command runs under
 `--test-concurrency`, cargo `--test-threads`, ...). When the daemon cannot be
 reached the acquisition fails; there is no file-lock fallback.
 
-Three checks catch runs that skip the window (2026-11-17: a session ran node
+Four checks catch runs that skip the window (2026-11-17: a session ran node
 and Playwright suites in five workspaces at once outside the window, the
 machine went into swap and the daemon stopped answering):
 
@@ -2923,6 +2923,7 @@ machine went into swap and the daemon stopped answering):
 |---|---|---|
 | Opening pack | `non-pytest-project` goes into every opening of a workspace whose root shows it tests without pytest (see [Prompt packs](#prompt-packs-guidance-installed-per-workspace-chosen-per-session)) | `prompt_packs.default_packs: {non-pytest-project: false}` |
 | Bash hook | A PreToolUse hook (`claunch window guard`, `daemon/window_guard.py`) refuses a test runner started in a managed session without a grant (`npm test`, `tsx --test`, `node --test`, playwright, vitest, jest, cargo/go/dotnet test, ...) and shows the `claunch window run` form. It looks through `timeout`, `env`, `nohup`, `setsid`, pipes and `bash -c`; a runner behind a script file or `make` is not seen. Blocks are kept in `<session dir>/window-guard-blocks.jsonl`. Sessions started before the hook existed do not have it | `daemon.window_guard` |
+| Runner start | Every managed session's environment carries a node preload (`NODE_OPTIONS=--require .../window_preload.cjs`) and a pytest plugin (`PYTEST_PLUGINS=claunch_window_guard`, its directory last on `PYTHONPATH`; `window_enforce.py`). Without `CLAUNCH_WINDOW_GRANT_ID`, `node --test` (also through tsx), `playwright test`, vitest, jest, mocha, and a pytest that claunch's own plugin does not cover (a venv without claunch, `-p no:claunch_window`, `CLAUNCH_WINDOW_PLUGIN=0`) end at start with exit 4 and say how to wrap the command. A repository tool that drops the window therefore fails instead of running outside it. Refusals are kept in `<session dir>/window-enforce-blocks.jsonl`. `session_env.scrub` takes both out for a child that leaves the session. New sessions only | `daemon.window_enforce` |
 | Process scan | Every `window_unwindowed_scan` seconds (default 30, off the event loop) the daemon reads `/proc` for test processes that carry `CLAUNCH_SESSION` but no grant, groups them by session, shows them in `claunch window status` and on the Window page (live / held / orphan), tells a live session once, and charges them against the worker budget so new grants wait. The wait reason names the session. Linux only | `daemon.window_unwindowed_scan: 0`, `daemon.window_charge_unwindowed: false` |
 
 A test tree detached with `setsid`/`nohup` keeps running after its session is
