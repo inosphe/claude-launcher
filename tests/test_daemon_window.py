@@ -1224,3 +1224,150 @@ def test_the_api_drops_a_long_poll_whose_client_hung_up(home, tmp_path, monkeypa
     # bounded: without the fix the handler outlives the client and the server
     # close waits on it for the whole 60s long-poll
     asyncio.run(asyncio.wait_for(run(), 15))
+
+
+# ---- unwindowed test load (daemon/window_unwindowed.py, 2026-11-17) ------- #
+
+
+class _Unwindowed:
+    """A scanner's stored snapshot, as UnwindowedClock.snapshot() gives it."""
+
+    def __init__(self, groups, charge=True):
+        self.snap = {"supported": True, "scanned_at": "now", "scanned_ts": time.time(),
+                     "charge": charge, "groups": groups}
+
+    def snapshot(self):
+        return self.snap
+
+    def view(self):
+        return {"enabled": True, "supported": True, "scanned_at": "now",
+                "charge": self.snap["charge"],
+                "groups": [{k: v for k, v in g.items() if k != "members"}
+                           for g in self.snap["groups"]]}
+
+
+def _group(session, members, orphan=False):
+    return {
+        "session": session, "instance": "", "orphan": orphan,
+        "processes": len(members), "workers": sum(1 for m in members if m[2]),
+        "rss_bytes": 0, "sample": "node --test", "started_at": "t", "started_ts": 1.0,
+        "members": [list(m) for m in members],
+    }
+
+
+def test_unwindowed_load_is_charged_against_the_worker_budget(tmp_path):
+    async def run():
+        w = _make(tmp_path, worker_budget=8, targeted_width=4, targeted_per_session=0)
+        # 166 node workers in one session cost one targeted width, not 166.
+        w.unwindowed = _Unwindowed(
+            [_group("s6451-qf4-4", [(100 + i, 1, True, 0) for i in range(166)])])
+        assert w.unwindowed_charge() == 4
+        first = await w.acquire("targeted", session="a", pid=os.getpid())
+        assert first["granted"] and first["advisory_n"] == 4
+        refused = await w.acquire("targeted", session="b", pid=os.getpid())
+        assert not refused["granted"]
+        assert "unwindowed load" in refused["reason"]
+        assert "s6451-qf4-4" in refused["reason"]
+        status = w.status()
+        assert status["unwindowed"]["charged_workers"] == 4
+        assert status["unwindowed"]["charges"][0]["session"] == "s6451-qf4-4"
+        # The load ends: the budget is whole again.
+        w.unwindowed.snap["groups"] = []
+        again = await w.acquire("targeted", session="b", pid=os.getpid())
+        assert again["granted"]
+
+    asyncio.run(run())
+
+
+def test_a_group_with_few_workers_is_charged_its_workers_and_at_least_one(tmp_path):
+    w = _make(tmp_path)
+    w.unwindowed = _Unwindowed([
+        _group("two", [(10, 1, True, 0), (11, 10, True, 0)]),
+        # chromium renderers only: load, no worker -- still charged 1.
+        _group("renderers", [(20, 1, False, 0), (21, 20, False, 0)]),
+    ])
+    charges = {c["session"]: c["charge"] for c in w.unwindowed_charges()}
+    assert charges == {"two": 2, "renderers": 1}
+
+
+def test_charging_off_leaves_the_budget_alone(tmp_path):
+    w = _make(tmp_path, worker_budget=4)
+    w.unwindowed = _Unwindowed([_group("s", [(10 + i, 1, True, 0) for i in range(4)])],
+                               charge=False)
+    assert w.unwindowed_charge() == 0
+    assert w._budget_left() == 4
+
+
+def test_a_windowed_pytest_process_and_its_children_are_not_charged(tmp_path):
+    """The pytest plugin acquires inside pytest: that process's environ never
+    shows the grant, so a holder's pid (and what descends from it) is left out."""
+    async def run():
+        w = _make(tmp_path)
+        held = await w.acquire("targeted", session="a", pid=os.getpid())
+        assert held["granted"]
+        me = os.getpid()
+        w.unwindowed = _Unwindowed([
+            _group("a", [(me, 1, True, 0), (me + 100000, me, True, 0)]),
+        ])
+        assert w.unwindowed_charges() == []
+
+    asyncio.run(run())
+
+
+def test_unwindowed_load_holds_a_sweep(tmp_path):
+    async def run():
+        w = _make(tmp_path)
+        w.unwindowed = _Unwindowed([_group("busy", [(10, 1, True, 0)], orphan=True)])
+        refused = await w.acquire("sweep", session="leader", pid=os.getpid())
+        assert not refused["granted"]
+        assert "unwindowed load session busy (orphaned)" in refused["reason"]
+
+    asyncio.run(run())
+
+
+def test_window_api_status_carries_the_unwindowed_snapshot(home, tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        window = _make(tmp_path)
+        window.unwindowed = _Unwindowed([_group("s9", [(10, 1, True, 0)])])
+        app = build_app(manager, "secret", started_at=time.monotonic(), window=window)
+        assert app["window_unwindowed"] is window.unwindowed
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            status = await (await client.get(
+                "/api/window", headers={"Authorization": "Bearer secret"})).json()
+            unwindowed = status["unwindowed"]
+            assert [g["session"] for g in unwindowed["groups"]] == ["s9"]
+            assert "members" not in unwindowed["groups"][0]
+            assert unwindowed["charged_workers"] == 1
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_the_app_attaches_a_clock_that_charges_nothing_before_a_scan(home, tmp_path):
+    from claude_launcher.daemon import window_unwindowed
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        window = _make(tmp_path)
+        try:
+            app = build_app(manager, "secret", started_at=time.monotonic(), window=window)
+            assert isinstance(app["window_unwindowed"], window_unwindowed.UnwindowedClock)
+            assert app["window_unwindowed"] is window.unwindowed
+            assert window.unwindowed_charge() == 0
+            assert window.status()["unwindowed"]["groups"] == []
+        finally:
+            await manager.shutdown_all()
+
+    asyncio.run(run())

@@ -719,6 +719,13 @@ DAEMON_DEFAULTS = {
     # run adds one back up to window_worker_budget. 0 turns it off.
     "window_adaptive": 1,
     "window_adaptive_floor": 4,
+    # Test load outside the window (2026-11-17, daemon/window_unwindowed.py):
+    # every window_unwindowed_scan seconds (0 = off) a thread walks /proc for
+    # this uid's test runners whose environment has CLAUNCH_SESSION and no
+    # window grant. With window_charge_unwindowed each such session costs the
+    # worker budget min(its workers, window_targeted_width) while it runs.
+    "window_unwindowed_scan": 30,
+    "window_charge_unwindowed": True,
     # Remote borrowing (claunch-ohsyx, daemon/window_borrow.py): a person on
     # another machine's Window page may run a test waiting in this window.
     # window_borrow off refuses both lending and borrowing. The borrower

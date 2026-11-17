@@ -1150,6 +1150,12 @@ def build_app(
     # reason: a holder that dies must release without a human noticing.
     window = window if window is not None else window_mod.WindowManager(manager)
     app["window"] = window
+    # Test load running without a grant (2026-11-17): scanned off the loop
+    # by the clock __main__ starts, charged against the window's budget.
+    from . import window_unwindowed
+    if getattr(window, "unwindowed", None) is None:
+        window.unwindowed = window_unwindowed.UnwindowedClock(manager)
+    app["window_unwindowed"] = window.unwindowed
     manager.exit_hooks.append(window.session_exited)
     _install_window_borrow(app)
     from . import artifact_cleanup_api

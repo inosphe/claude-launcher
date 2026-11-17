@@ -564,8 +564,13 @@ class WindowManager:
         instance: Optional[str] = None,
         owns_limits: Optional[bool] = None,
         borrow_timeout: Optional[float] = None,
+        unwindowed=None,
     ) -> None:
         self._manager = manager
+        #: The unwindowed-load scanner (``window_unwindowed.UnwindowedClock``
+        #: or anything with ``snapshot()``/``view()``): test load that runs
+        #: without a grant, charged against the worker budget. None = none.
+        self.unwindowed = unwindowed
         self._caps_src = caps or self._caps_from_config
         if borrow_timeout is not None:
             self._borrow_timeout_src = lambda: float(borrow_timeout)
@@ -840,11 +845,86 @@ class WindowManager:
         return max(self._adaptive_floor(), min(configured, int(current)))
 
     def _budget_left(self) -> Optional[int]:
-        """Workers the budget still allows; None when the budget is off."""
+        """Workers the budget still allows; None when the budget is off.
+
+        Unwindowed test load (:meth:`unwindowed_charges`) is spent from the
+        budget here, the one place grants read it.
+        """
         budget = self._budget()
         if budget <= 0:
             return None
-        return budget - self.workers_in_use()
+        return budget - self.workers_in_use() - self.unwindowed_charge()
+
+    def unwindowed_charges(self) -> List[dict]:
+        """What the unwindowed load costs the budget, per session group.
+
+        The scan's snapshot comes from a worker thread (it is never taken
+        here). A process covered by the window is left out even when its own
+        environment lacks the grant: the pytest plugin acquires inside the
+        pytest process, so that process's ``/proc/<pid>/environ`` (fixed at
+        exec) never shows it -- a holder's or waiter's pid, and every member
+        process descending from one, is the window's already. The charge per
+        group is its worker count (at least 1), capped at the targeted
+        class's width: one unwindowed run costs at most what one targeted
+        grant could have spent.
+        """
+        source = self.unwindowed
+        if source is None:
+            return []
+        try:
+            snap = source.snapshot()
+        except Exception:  # a broken scanner must not stop grants
+            log.exception("window: unwindowed snapshot unreadable")
+            return []
+        if not snap or not snap.get("charge", True):
+            return []
+        covered = {
+            int(e.get("pid") or 0) for e in self._holders + self._queue
+        } - {0}
+        cap = self._class_width(TARGETED)
+        out = []
+        for group in snap.get("groups") or []:
+            members = group.get("members") or []
+            parent = {int(m[0]): int(m[1]) for m in members}
+
+            def windowed(pid: int) -> bool:
+                seen = set()
+                while pid and pid not in seen:
+                    if pid in covered:
+                        return True
+                    seen.add(pid)
+                    pid = parent.get(pid, 0)
+                return False
+
+            if members:
+                left = [m for m in members if not windowed(int(m[0]))]
+                processes = len(left)
+                workers = sum(1 for m in left if m[2])
+            else:
+                processes = int(group.get("processes") or 0)
+                workers = int(group.get("workers") or 0)
+            if processes <= 0:
+                continue
+            out.append({
+                "session": group.get("session"),
+                "instance": group.get("instance") or "",
+                "processes": processes,
+                "workers": workers,
+                "charge": min(max(1, workers), cap),
+                "orphan": bool(group.get("orphan")),
+            })
+        return out
+
+    def unwindowed_charge(self) -> int:
+        return sum(c["charge"] for c in self.unwindowed_charges())
+
+    def _unwindowed_reason(self) -> str:
+        parts = [
+            f"session {c['session']}{' (orphaned)' if c['orphan'] else ''}: "
+            f"{c['processes']} process(es), charged {c['charge']}"
+            for c in self.unwindowed_charges()[:4]
+        ]
+        return "unwindowed load " + "; ".join(parts) if parts else ""
 
     def _width(self, cls: str, requested: Optional[int]) -> int:
         """The xdist width a grant made now would carry."""
@@ -1329,6 +1409,11 @@ class WindowManager:
                 )
                 more = "" if len(self._holders) <= 4 else f" (+{len(self._holders) - 4})"
                 return f"the window is held by {who}{more}; a sweep needs it empty"
+            unwindowed = self._unwindowed_reason()
+            if unwindowed:
+                # Test load running without a grant: a sweep is exclusive,
+                # and it would run beside that load all the same.
+                return f"{unwindowed}; a sweep needs the machine free of test load"
             return None
         if any(h["cls"] == SWEEP for h in self._holders):
             return "a sweep holds the window"
@@ -1357,6 +1442,9 @@ class WindowManager:
                 )
         left = self._budget_left()
         if left is not None and left < 1:
+            unwindowed = self._unwindowed_reason()
+            if unwindowed:
+                return f"the worker budget ({self._budget()}) is spent ({unwindowed})"
             return f"the worker budget ({self._budget()}) is spent"
         return None
 
@@ -2098,7 +2186,23 @@ class WindowManager:
             "instance": self._instance,
             "state_path": str(self._state_path),
             "history_retention_days": HISTORY_RETENTION_DAYS,
+            # Test load running without a grant (daemon/window_unwindowed.py):
+            # the last scan, and what of it is charged against the budget.
+            "unwindowed": self.unwindowed_view(),
         }
+
+    def unwindowed_view(self) -> dict:
+        source = self.unwindowed
+        view: dict = {"enabled": False, "supported": False, "scanned_at": None, "groups": []}
+        if source is not None:
+            try:
+                view = dict(source.view())
+            except Exception:
+                log.exception("window: unwindowed view unreadable")
+        charges = self.unwindowed_charges()
+        view["charges"] = charges
+        view["charged_workers"] = sum(c["charge"] for c in charges)
+        return view
 
     # ---- one session's view (the terminal header's strip) ------------------ #
 
@@ -2229,6 +2333,7 @@ class WindowManager:
                 "caps": {"sweep": sweep_cap, "targeted": targeted_cap},
                 "workers_in_use": self.workers_in_use(),
                 "worker_budget": budget if budget > 0 else None,
+                "unwindowed_charge": self.unwindowed_charge(),
             },
         }
 

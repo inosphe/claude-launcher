@@ -39500,6 +39500,8 @@ async function refreshWindow() {
           worker_budget: data.worker_budget,
           adaptive: data.adaptive || {},
           limits_control: data.limits_control || null,
+          // Test load running without a grant (daemon/window_unwindowed.py).
+          unwindowed: data.unwindowed || null,
         };
         windowError = "";
       }
@@ -39976,6 +39978,35 @@ function windowLimitsSection(ctl) {
   return box;
 }
 
+/* Test load running without a grant: sessions whose test processes the
+   daemon's /proc scan found with no CLAUNCH_WINDOW_GRANT_ID. Each charged
+   group spends the worker budget while it runs. */
+function windowUnwindowedSection(u) {
+  const box = el("section", "window-section");
+  const boxHead = el("div", "window-section-head");
+  boxHead.appendChild(el("h3", null, "Unwindowed test load"));
+  boxHead.appendChild(el("span", "window-count", String(u.groups.length)));
+  box.appendChild(boxHead);
+  box.appendChild(el("p", "wf-note",
+    `scanned ${u.scanned_at || "?"}; ${u.charged_workers || 0} worker(s) ` +
+    "charged against the budget"));
+  const charges = new Map((u.charges || []).map(
+    (c) => [`${c.session}\u0000${c.instance || ""}`, c]));
+  for (const g of u.groups) {
+    const charge = charges.get(`${g.session}\u0000${g.instance || ""}`);
+    const mib = Math.round(Number(g.rss_bytes || 0) / 1048576);
+    const flag = g.orphan ? "orphan" : g.held ? "held" : g.alive ? "live" : "unknown";
+    const row = el("div", "window-entry" + (g.orphan ? " window-orphan" : ""));
+    row.appendChild(el("div", null,
+      `${g.session} [${flag}] — ${g.processes} process(es), ` +
+      `${g.workers} worker(s), ${mib} MiB, since ${g.started_at || "?"}` +
+      (charge ? `, charged ${charge.charge}` : ", not charged")));
+    if (g.sample) row.appendChild(el("code", "wf-note", g.sample));
+    box.appendChild(row);
+  }
+  return box;
+}
+
 function renderWindow() {
   const view = $("window-view");
   // The poll re-renders every 5 s; keep the caret in the limit being typed.
@@ -40059,6 +40090,10 @@ function renderWindow() {
   };
   view.appendChild(section("Holders", holders, "no grants are held", false));
   view.appendChild(section("Queue", queue, "nothing is waiting", true));
+  const unwindowed = windowCache.unwindowed;
+  if (unwindowed && (unwindowed.groups || []).length) {
+    view.appendChild(windowUnwindowedSection(unwindowed));
+  }
   if (windowRemote) view.appendChild(windowRemoteSection(windowRemote));
   if (windowBorrows.length) view.appendChild(windowBorrowsSection(windowBorrows));
   if (windowCache.limits_control) {
