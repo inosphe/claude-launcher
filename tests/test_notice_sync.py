@@ -161,3 +161,88 @@ def test_route_answers_and_refuses(tmp_path):
     asyncio.run(run())
     saved = json.loads((tmp_path / "notice-sync.json").read_text(encoding="utf-8"))
     assert saved["records"]["thread:th-a:5"]["dismissed"] is True
+
+
+# --- standing cards (claunch-q9hod) -----------------------------------------
+# Which cards are up in some browser, so a page that opens puts back those and
+# only those. Each ref is written by itself; no browser replaces the list.
+
+
+def _refs(doc):
+    return [r["ref"] for r in doc["standing"]]
+
+
+def test_standing_up_is_answered_to_every_browser(tmp_path):
+    s = _store(tmp_path)
+    s.sync({"epoch": "", "since": 0, "standing": [{"ref": "gate:goto:7", "up": True}]})
+    other = s.sync({"epoch": "", "since": 0})
+    assert _refs(other) == ["gate:goto:7"]
+
+
+def test_standing_from_two_browsers_is_a_union(tmp_path):
+    """A phone and a desktop each send only their own up/down: neither list
+    replaces the other."""
+    s = _store(tmp_path)
+    s.stand([{"ref": "a", "up": True}], now=100.0)
+    s.stand([{"ref": "b", "up": True}], now=101.0)
+    assert [r["ref"] for r in s.standing(now=102.0)] == ["a", "b"]
+    s.stand([{"ref": "a", "up": False}], now=103.0)
+    assert [r["ref"] for r in s.standing(now=104.0)] == ["b"]
+
+
+def test_standing_down_of_an_unknown_ref_moves_nothing(tmp_path):
+    s = _store(tmp_path)
+    s.stand([{"ref": "nope", "up": False}], now=1.0)
+    assert s.standing(now=2.0) == []
+    assert not (tmp_path / "notice-sync.json").exists()
+
+
+def test_standing_expires_after_the_ttl(tmp_path):
+    s = _store(tmp_path)
+    s.stand([{"ref": "old", "up": True}], now=1000.0)
+    s.stand([{"ref": "new", "up": True}], now=1000.0 + notice_sync.STANDING_TTL)
+    later = 1000.0 + notice_sync.STANDING_TTL + 1
+    assert [r["ref"] for r in s.standing(now=later)] == ["new"]
+
+
+def test_standing_up_again_renews_its_time(tmp_path):
+    s = _store(tmp_path)
+    s.stand([{"ref": "a", "up": True}], now=0.0)
+    s.stand([{"ref": "a", "up": True}], now=notice_sync.STANDING_TTL)
+    assert [r["ref"] for r in s.standing(now=notice_sync.STANDING_TTL + 10)] == ["a"]
+
+
+def test_standing_keeps_the_newest_up_to_the_cap(tmp_path):
+    s = _store(tmp_path)
+    n = notice_sync.STANDING_MAX + 5
+    for i in range(n):
+        s.stand([{"ref": f"r{i}", "up": True}], now=float(i))
+    refs = [r["ref"] for r in s.standing(now=float(n))]
+    assert len(refs) == notice_sync.STANDING_MAX
+    assert refs[0] == "r5" and refs[-1] == f"r{n - 1}"
+
+
+def test_standing_survives_a_restart(tmp_path):
+    s = _store(tmp_path)
+    s.sync({"epoch": "", "since": 0, "standing": [{"ref": "qa:q1:open", "up": True}]})
+    again = _store(tmp_path)
+    assert _refs(again.sync({"epoch": "", "since": 0})) == ["qa:q1:open"]
+
+
+def test_a_file_from_before_standing_still_loads(tmp_path):
+    path = tmp_path / "notice-sync.json"
+    path.write_text(json.dumps({"epoch": "e1", "seq": 3, "records": {
+        "a": {"read": True, "read_seq": 3, "dismissed": False, "seq": 3, "at": ""}}}))
+    s = NoticeSyncStore(path)
+    doc = s.sync({"epoch": "e1", "since": 0})
+    assert doc["standing"] == [] and _rec(doc["changes"], "a")["read"] is True
+
+
+@pytest.mark.parametrize("bad", [
+    "x", [1], [{"ref": "", "up": True}], [{"ref": "a"}], [{"ref": "a", "up": 1}],
+    [{"ref": "a" * (notice_sync.MAX_ID + 1), "up": True}],
+])
+def test_malformed_standing_is_refused(tmp_path, bad):
+    s = _store(tmp_path)
+    with pytest.raises(ValueError):
+        s.sync({"epoch": "", "since": 0, "standing": bad})
