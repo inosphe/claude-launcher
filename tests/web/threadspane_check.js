@@ -138,6 +138,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
   const mdInto = (n, text) => { rendered.push(text); n.textContent = text; return n; };
   const winKeys = [];    // [type, listener, capture] mounted on the window
   const childGuests = [];
+  const kinOf = {};   // owner -> {parent, children} the threadGuestKin hook answers
   const opened = [];   // [session, thread] the fork path asked app.js to open
   const ctx = vm.createContext({
     addEventListener: (type, fn, capture) => winKeys.push([type, fn, capture]),
@@ -145,6 +146,9 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     // to the session with its threads pane on the thread.
     claunchOpenThread: (session, tid) => { opened.push([session, tid]); return Promise.resolve(); },
     openThreadChildGuest: (thread) => childGuests.push(thread),
+    // app.js's hook (app.js threadGuestKin, claunch-y8fxa): the owner's
+    // parent and children from the sessions list.
+    threadGuestKin: (owner) => kinOf[owner] || {parent: null, children: []},
     document, localStorage, console, JSON, Date, Map, Set, Error, Promise, mdInto,
     setInterval: (fn, ms) => { timers.push(fn); return timers.length; },
     clearInterval: (id) => { timers[id - 1] = null; },
@@ -1275,6 +1279,26 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     ibox.fire("keydown", {key: "Enter"});
     await settle();
     assert.deepEqual(gcalls.find((c) => c[1].endsWith("/guests")), ["POST", "/api/threads/th-g/guests", {guest: "s3"}]);
+    // claunch-y8fxa: the owner's parent and children are one click each;
+    // the owner and a current guest are not offered again.
+    kinOf.s1 = {parent: "s0", children: ["s2", "s4", "s1"]};
+    gh.querySelector(".th-invite").fire("click");
+    await settle();
+    const kin = gh.querySelectorAll(".th-kin-invite");
+    assert.deepEqual(kin.map((k) => k.textContent), ["부모 · s0", "자식 · s4"],
+                     "the owner's parent and children, without the owner or a guest");
+    assert.ok(kin[0].title.includes("s1의 부모"), "the button says whose parent");
+    kin[1].fire("click");
+    await settle();
+    assert.deepEqual(gcalls.filter((c) => c[1].endsWith("/guests")).at(-1),
+                     ["POST", "/api/threads/th-g/guests", {guest: "s4"}], "a kin button invites that session");
+    assert.ok(!gh.querySelector(".th-invite-input"), "the invite closes the box like a typed one");
+    kinOf.s1 = {parent: null, children: []};
+    gh.querySelector(".th-invite").fire("click");
+    await settle();
+    assert.equal(gh.querySelectorAll(".th-kin-invite").length, 0, "no kin, no buttons");
+    gh.querySelector(".th-invite").fire("click");
+    await settle();
     gh.querySelector(".th-guest-x").fire("click");
     await settle();
     assert.deepEqual(gcalls.find((c) => c[1].endsWith("/remove")), ["POST", "/api/threads/th-g/guests/s2/remove", {}]);
