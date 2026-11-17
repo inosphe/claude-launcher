@@ -27,7 +27,7 @@ from claude_launcher.cflow2 import frontend, layers
 
 V2 = Path(claude_launcher.__file__).parent / "workflows" / "v2" / "improv-worker-v2.yaml"
 
-SENTENCE = "정의 참조: 이름 K개(생략 S개), 찾은 파일 N개 / 그중 실행한 파일 R개"
+SENTENCE = "정의 참조: 이름 K개(생략 S개, 광범위 W개), 찾은 파일 N개 / 그중 실행한 파일 R개"
 
 
 def _doc() -> dict:
@@ -52,6 +52,28 @@ def test_the_review_step_names_the_commands_and_the_cap():
     # every hit is disposed of in one of three ways
     for way in ("이번 diff에서 고쳤다", "표적 실행 모듈 목록(modules)에 더했다", "그대로 유효: <사유>"):
         assert way in prompt
+
+
+def test_an_added_name_is_searched_through_its_neighbours():
+    """A new name has no test calling it yet, so its own grep is always 0;
+    the harness that lists the file's definitions is found through the
+    nearest existing ones (review of a64cc2554: windowEnforcementCard 0 files,
+    its neighbour wslRegStubCard 1 -- the harness that lacked the stub)."""
+    prompt = _flat(_doc()["nodes"]["review"]["prompt"])
+    assert "추가된 이름은 이웃 이름으로 찾는다" in prompt
+    assert "가장 가까운 **기존** 정의 이름 앞뒤 하나씩" in prompt
+    assert "git diff <기준> -U3" in prompt
+    assert "`wslRegStubCard`" in prompt
+
+
+def test_a_name_with_many_hits_is_narrowed_then_reported_as_broad():
+    """A per-name file cap with two narrowing steps and a visible remainder
+    (review of a64cc2554: `workspace` hits 151 files)."""
+    prompt = _flat(_doc()["nodes"]["review"]["prompt"])
+    assert "이름 하나당 파일은 20개까지다" in prompt
+    assert """git grep -l -F -e "'<이름>'" -e '"<이름>"' -- tests/""" in prompt
+    assert "이름이 정의된 파일의 이름(확장자 없는 stem" in prompt
+    assert "`광범위: <이름> <파일 수>개`" in prompt
 
 
 def test_the_review_step_reports_the_sentence():
