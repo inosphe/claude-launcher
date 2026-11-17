@@ -48,7 +48,7 @@ from aiohttp import web
 
 from .. import store
 from . import (briefing, chat_stream, ctxsum_events, ctxsum_store, ctxsum_tree, jev,
-               transcript_view)
+               refgraph, transcript_view)
 from .harness import CLAUDE_HARNESS
 from .session import STATUS_BUSY, STATUS_EXITED, STATUS_IDLE
 
@@ -62,7 +62,7 @@ TREE_JOB = "__tree__"
 SETTLE = 5.0
 #: Summary format version, stored on every summary row. Raise it when the
 #: prompts or the fields change.
-FORMAT = 1
+FORMAT = 2   # 2: the segment answer carries "relations" (claunch-5cijd.15)
 #: Transcript records read from the tail the first time a session is seen
 #: (and after its transcript file changes).
 BACKFILL_RECORDS = 300
@@ -686,12 +686,13 @@ def segment_parts(digests: Sequence[str], goal: str, length: str,
     instructions = (
         "아래는 사용자와 AI 코딩 에이전트 세션이 나눈 대화의 한 구간이다. "
         "교환마다 입력([user], [mesh], [thread] 등)과 에이전트의 답([agent])이 있다. "
-        "이 구간을 요약하라.\n\n" + _RULES + _EVENT_RULE +
+        "이 구간을 요약하라.\n\n" + _RULES + _EVENT_RULE + refgraph.MODEL_RULE +
         "\n출력 형식:\n"
         '{"title": "40자 이내 한 줄", '
         f'"summary": "3~5문장, {limit}자 이내: 사용자가 요청한 것, 에이전트가 한 것, 결과", '
         '"decisions": ["사용자 또는 에이전트가 정한 것, 항목당 80자 이내, 최대 5개"], '
-        '"open": ["사용자의 답이나 확인을 기다리는 것, 최대 5개"]}\n'
+        '"open": ["사용자의 답이나 확인을 기다리는 것, 최대 5개"], '
+        + refgraph.MODEL_FORMAT + '}\n'
     )
     content = ((f"세션의 목표: {goal}\n\n" if goal else "")
                + "## 구간\n" + body + "\n")
@@ -720,7 +721,11 @@ def session_parts(previous: Optional[Dict[str, Any]], segment: Dict[str, Any],
     content = (
         "## 이전 누적 요약\n"
         + (json.dumps(previous, ensure_ascii=False) if previous else "(없음: 첫 구간이다)")
-        + "\n\n## 새 구간 요약\n" + json.dumps(segment, ensure_ascii=False) + "\n"
+        # The relation candidates are the reference graph's (claunch-5cijd.15),
+        # not part of what the session summary folds in.
+        + "\n\n## 새 구간 요약\n"
+        + json.dumps({k: v for k, v in segment.items() if k != "relations"},
+                     ensure_ascii=False) + "\n"
     )
     return instructions, content
 
@@ -757,7 +762,10 @@ def segment_fields(doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
     return {"title": str(doc.get("title") or "").strip()[:80], "summary": summary,
             "decisions": _strings(doc.get("decisions"), 5),
-            "open": _strings(doc.get("open"), 5)}
+            "open": _strings(doc.get("open"), 5),
+            # Relation candidates for the reference graph (claunch-5cijd.15),
+            # read once from this answer and never asked for again.
+            "relations": refgraph.model_candidates(doc)}
 
 
 def session_fields(doc: Dict[str, Any], length: str) -> Optional[Dict[str, Any]]:
@@ -800,6 +808,11 @@ class Summarizer:
         #: Reads the session's events from their stores (stage 2). ``None``
         #: files no events; the summaries are then stage 1's.
         self.collector = collector
+        #: ``async (session, segment_id, candidates)`` that records a closed
+        #: segment's relation candidates in the reference graph
+        #: (:meth:`refgraph_extract.Scanner.record_model`). ``None``: none
+        #: are recorded.
+        self.refgraph = None
 
     @property
     def ledger(self) -> ctxsum_store.Ledger:
@@ -1165,6 +1178,7 @@ class Summarizer:
                 now=time.time(), title=fields["title"], body=segment_body(fields),
                 fields=fields, usage=usage, **meta)
             out["segments"] += 1
+            await self._record_relations(name, segment["id"], fields["relations"])
         for segment in await asyncio.to_thread(led.unfolded, name):
             if await over_budget():
                 return out
@@ -1188,6 +1202,20 @@ class Summarizer:
             out["revisions"] += 1
         await asyncio.to_thread(led.delete_state, deferred_key)
         return out
+
+    async def _record_relations(self, name: str, segment_id: int,
+                                candidates: Sequence[Dict[str, Any]]) -> None:
+        """Hand the segment's relation candidates to the reference graph
+        (:attr:`refgraph`, set by the graph's install). Once per segment:
+        a summary is written once, and so are its candidates. A failure
+        here never fails the summary."""
+        if not candidates or self.refgraph is None:
+            return
+        try:
+            await self.refgraph(name, segment_id, candidates)
+        except Exception:  # noqa: BLE001 -- the graph is an extra
+            log.warning("refgraph: model relations of %s/%s not recorded", name,
+                        segment_id, exc_info=True)
 
     async def catch_up(self, name: str, cfg: Optional[Dict[str, Any]] = None
                        ) -> Dict[str, Any]:

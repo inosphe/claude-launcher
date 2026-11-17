@@ -1017,6 +1017,11 @@ def build_app(
     # default (daemon.ctxsum); the routes answer either way.
     from . import ctxsum
     ctxsum.install(app)
+    # Reference graph (daemon/refgraph*.py, claunch-5cijd.15): which record
+    # points at which, read from the stores and from the segment summaries.
+    from . import refgraph_api
+    _refgraph = refgraph_api.install(app)
+    app["ctxsum"].refgraph = _refgraph.record_model
     # Session threads (daemon/threads_api.py, claunch-doj98): sub-topic
     # conversations beside the terminal, typed into the session by id.
     from . import threads_api

@@ -1,0 +1,430 @@
+"""Reference graph (claunch-5cijd.15): store, ids, existence, extractors,
+model candidates, read API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from claude_launcher.daemon import ctxsum, refgraph as rg, refgraph_api, refgraph_extract as rx
+from claude_launcher.daemon import refgraph_store as rs
+
+NOW = 1_794_000_000.0
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+@pytest.fixture
+def graph(tmp_path):
+    g = rs.Graph(tmp_path / "rg" / "refgraph.sqlite")
+    yield g
+    g.close()
+
+
+def _resolver(**sets):
+    """A resolver over fixed id sets; ``boards`` maps a prefix to its ids."""
+    boards = sets.pop("boards", {})
+    lookups = {k: (lambda ids: lambda raw: raw if raw in ids else None)(set(v))
+               for k, v in sets.items()}
+    return rg.Resolver(lookups, boards={p: (lambda ids: lambda raw: raw if raw in ids else None)(set(v))
+                                        for p, v in boards.items()})
+
+
+# --------------------------------------------------------------------------- #
+# store
+# --------------------------------------------------------------------------- #
+def test_store_is_append_only_and_dedupes_same_evidence(graph):
+    e = rg.edge("session:a", "spawned", "session:b", at=NOW, evidence="session:b")
+    assert graph.add([e], now=NOW) == 1
+    assert graph.add([e], now=NOW + 1) == 0
+    assert graph.add([{**e, "evidence": "other"}], now=NOW) == 1
+    assert len(graph.neighbors("session:a")) == 2
+
+
+def test_retraction_hides_the_edge_and_keeps_rows(graph):
+    e = rg.edge("issue:x-1a2", "blocks", "issue:x-3b4", at=NOW, evidence="e")
+    graph.add([e], now=NOW)
+    graph.retract(e, evidence="user", now=NOW + 5)
+    assert graph.neighbors("issue:x-1a2") == []
+    # a later re-record (new evidence) is live again
+    graph.add([{**e, "evidence": "e2"}], now=NOW + 10)
+    assert [r["evidence"] for r in graph.neighbors("issue:x-1a2")] == ["e2"]
+
+
+def test_conf_and_quote_only_on_model_edges(graph):
+    graph.add([rg.edge("a:1", "mentions", "b:2", at=NOW, conf=0.9, quote="q"),
+               rg.edge("a:1", "fixes", "b:2", at=NOW, src="model", conf=0.7, quote="q")],
+              now=NOW)
+    rows = {r["src"]: r for r in graph.neighbors("a:1")}
+    assert rows["code"]["conf"] is None and rows["code"]["quote"] == ""
+    assert rows["model"]["conf"] == 0.7 and rows["model"]["quote"] == "q"
+
+
+def test_between_and_stats_count_by_src_and_rel(graph):
+    graph.add([rg.edge("a:1", "mentions", "b:2", at=NOW),
+               rg.edge("a:1", "mentions", "b:3", at=NOW + 10),
+               rg.edge("a:1", "fixes", "b:2", at=NOW + 20, src="model", conf=0.5, quote="q"),
+               rg.edge("a:1", "mentions", "b:4", at=NOW + 99999)], now=NOW)
+    assert len(graph.between(NOW, NOW + 100)) == 3
+    graph.count_unresolved({"issue": 2, "commit": 1}, src="code", now=NOW, samples={"issue": "x-zzz"})
+    graph.count_unresolved({"issue": 1}, src="code", now=NOW)
+    st = graph.stats(NOW, NOW + 100)
+    assert st["edges"] == {"code": {"mentions": 2}, "model": {"fixes": 1}}
+    tally = {(u["src"], u["kind"]): u["count"] for u in st["unresolved"]}
+    assert tally == {("code", "issue"): 3, ("code", "commit"): 1}
+
+
+def test_add_refuses_a_row_without_src(graph):
+    with pytest.raises(ValueError):
+        graph.add([{"from": "a:1", "rel": "x", "to": "b:2", "src": "user"}])
+
+
+# --------------------------------------------------------------------------- #
+# ids in text, existence
+# --------------------------------------------------------------------------- #
+def test_ids_in_text_finds_each_kind_once():
+    text = ("claunch-5cijd.15 와 gds6-szil.24, qa-1a2b3c4d, th-6b1831, m-61fe899b, "
+            "msg-392af4ef7845, ask2-0a1b2c3d, 212c1964e 다시 claunch-5cijd.15")
+    got = rg.ids_in(text, board_prefixes=["claunch", "gds6"])
+    assert got == [("issue", "claunch-5cijd.15"), ("issue", "gds6-szil.24"),
+                   ("qa", "qa-1a2b3c4d"), ("thread", "th-6b1831"), ("tmsg", "m-61fe899b"),
+                   ("mesh", "msg-392af4ef7845"), ("gate", "ask2-0a1b2c3d"),
+                   ("commit", "212c1964e")]
+
+
+def test_short_hash_and_hex_words_are_not_commits():
+    assert rg.ids_in("abc1234 abc123 defaced 1234567 cafe12") == [("commit", "abc1234")]
+    r = _resolver(commit=["abc123"])
+    assert r.resolve("commit", "abc123") is None          # 6 chars: refused before lookup
+
+
+def test_board_prefix_picks_the_board():
+    r = _resolver(boards={"claunch": ["claunch-5cijd"], "gds6": ["gds6-szil"]})
+    assert r.resolve("issue", "claunch-5cijd") == "issue:claunch-5cijd"
+    assert r.resolve("issue", "gds6-szil") == "issue:gds6-szil"
+    # an id on the wrong board, and a prefix no board has
+    assert r.resolve("issue", "gds6-5cijd") is None
+    assert r.resolve("issue", "other-5cijd") is None
+    # only known prefixes are read out of text
+    assert rg.ids_in("other-5cijd claunch-5cijd", board_prefixes=r.board_prefixes) == [
+        ("issue", "claunch-5cijd")]
+
+
+def test_longest_prefix_wins():
+    r = _resolver(boards={"gds": ["gds-a1b"], "gds6": ["gds6-a1b"]})
+    assert r.board_of("gds6-a1b") == "gds6"
+    assert r.resolve("issue", "gds6-a1b") == "issue:gds6-a1b"
+
+
+def test_nonexistent_ids_are_counted_not_recorded():
+    r = _resolver(qa=["qa-1a2b3c4d"])
+    tally = rg.Tally()
+    edges = rg.mention_edges(r, tally, "tmsg:m-00000001",
+                             "qa-1a2b3c4d and qa-ffffffff", at=NOW)
+    assert [e["to"] for e in edges] == ["qa:qa-1a2b3c4d"]
+    assert tally.counts == {"qa": 1} and tally.samples == {"qa": "qa-ffffffff"}
+
+
+def test_a_failing_lookup_resolves_nothing():
+    def boom(raw):
+        raise RuntimeError("store gone")
+    r = rg.Resolver({"qa": boom})
+    assert r.resolve("qa", "qa-1a2b3c4d") is None
+
+
+# --------------------------------------------------------------------------- #
+# extractors
+# --------------------------------------------------------------------------- #
+def test_spawn_edges():
+    r = _resolver(session=["s1", "s2", "s3"])
+    t = rg.Tally()
+    edges = rx.spawn_edges([{"name": "s2", "parent": "s1"}, {"name": "s3", "parent": "gone"},
+                            {"name": "s1", "parent": None}], r, t, now=NOW)
+    assert [(e["from"], e["rel"], e["to"]) for e in edges] == [
+        ("session:s1", "spawned", "session:s2")]
+    assert t.counts == {"session": 1}
+
+
+def test_board_edges_assignee_deps_and_mentions():
+    r = _resolver(session=["s7341-h"], qa=["qa-1a2b3c4d"],
+                  boards={"claunch": ["claunch-p1d", "claunch-c1d", "claunch-b1d"]})
+    t = rg.Tally()
+    issues = [{"id": "claunch-p1d", "created_at": "2026-11-17T05:00:00Z"},
+              {"id": "claunch-c1d", "assignee": "s7341-h",
+               "description": "see qa-1a2b3c4d and claunch-zz9"},
+              {"id": "claunch-b1d"}]
+    deps = [{"from": "claunch-c1d", "to": "claunch-p1d", "type": "parent-child"},
+            {"from": "claunch-c1d", "to": "claunch-b1d", "type": "blocks"},
+            {"from": "claunch-b1d", "to": "claunch-p1d", "type": "related"}]
+    got = {(e["from"], e["rel"], e["to"]) for e in rx.board_edges(issues, deps, r, t, now=NOW)}
+    assert got == {("issue:claunch-c1d", "assigned", "session:s7341-h"),
+                   ("issue:claunch-c1d", "mentions", "qa:qa-1a2b3c4d"),
+                   ("issue:claunch-p1d", "parent_of", "issue:claunch-c1d"),
+                   ("issue:claunch-b1d", "blocks", "issue:claunch-c1d"),
+                   ("issue:claunch-b1d", "related", "issue:claunch-p1d")}
+    assert t.counts == {"issue": 1}          # claunch-zz9
+
+
+def test_commit_edges_from_trailer(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(git[:3] + ["init", "-q"], check=True)
+    (repo / "f").write_text("1")
+    subprocess.run(git + ["add", "f"], check=True)
+    subprocess.run(git + ["commit", "-q", "-m",
+                          "first\n\nfixes claunch-c1d\n\nClaunch-Session: s7341-h"], check=True)
+    commits = rx.git_commits(str(repo))
+    assert len(commits) == 1 and commits[0]["session"] == "s7341-h"
+    sha = commits[0]["sha"]
+    lookup = rx.git_lookup([str(repo)])
+    assert lookup(sha[:7]) == sha
+    assert lookup("0000000") is None
+    r = rg.Resolver({"session": lambda x: x if x == "s7341-h" else None, "commit": lookup},
+                    boards={"claunch": lambda x: x if x == "claunch-c1d" else None})
+    t = rg.Tally()
+    got = {(e["from"], e["rel"], e["to"]) for e in rx.commit_edges(commits, r, t, now=NOW)}
+    assert got == {("session:s7341-h", "committed", f"commit:{sha}"),
+                   (f"commit:{sha}", "mentions", "issue:claunch-c1d")}
+    # a short hash in text resolves to the full sha
+    assert r.resolve_any(sha[:9]) == f"commit:{sha}"
+
+
+def test_mesh_edges_reply_and_author():
+    r = _resolver(session=["s7341"], mesh=["msg-aaaaaaaaaaaa", "msg-bbbbbbbbbbbb"])
+    t = rg.Tally()
+    msgs = [{"id": "msg-bbbbbbbbbbbb", "from": "s7341", "reply_to": "msg-aaaaaaaaaaaa",
+             "ts": NOW, "body": "ack msg-cccccccccccc"}]
+    got = {(e["from"], e["rel"], e["to"]) for e in rx.mesh_edges(
+        msgs, lambda h: {"s7341": "s7341"}.get(h), r, t, now=NOW)}
+    assert got == {("session:s7341", "authored", "mesh:msg-bbbbbbbbbbbb"),
+                   ("mesh:msg-bbbbbbbbbbbb", "reply_to", "mesh:msg-aaaaaaaaaaaa")}
+    assert t.counts == {"mesh": 1}
+
+
+def test_thread_and_qa_edges():
+    r = _resolver(thread=["th-aaaaaa"], tmsg=["m-00000001", "m-00000002"], qa=["qa-11111111"])
+    t = rg.Tally()
+    got = {(e["from"], e["rel"], e["to"]) for e in rx.thread_edges(
+        [{"id": "th-aaaaaa", "qa": "qa-11111111"}],
+        [{"mid": "m-00000002", "thread": "th-aaaaaa", "reply_to": "m-00000001",
+          "body": "re qa-11111111", "at": "2026-11-17T05:00:00Z"}], r, t, now=NOW)}
+    assert got == {("thread:th-aaaaaa", "subject", "qa:qa-11111111"),
+                   ("tmsg:m-00000002", "in", "thread:th-aaaaaa"),
+                   ("tmsg:m-00000002", "reply_to", "tmsg:m-00000001"),
+                   ("tmsg:m-00000002", "mentions", "qa:qa-11111111")}
+    got = {(e["from"], e["rel"], e["to"]) for e in rx.qa_edges(
+        [{"id": "qa-11111111", "thread": "th-aaaaaa", "title": "x", "body": ""}], r, t, now=NOW)}
+    assert got == {("qa:qa-11111111", "filed_from", "thread:th-aaaaaa")}
+
+
+def test_knowledge_refs():
+    r = _resolver(knowledge=["k1"], session=["s29"], file=["docs/knowledge.md"],
+                  boards={"claunch": ["claunch-c1d"]})
+    t = rg.Tally()
+    got = {(e["from"], e["rel"], e["to"]) for e in rx.knowledge_edges(
+        [{"id": "k1", "refs": ["claunch-c1d", "s29", "docs/knowledge.md", "nowhere/x"]}],
+        r, t, now=NOW)}
+    assert got == {("knowledge:k1", "refs", "issue:claunch-c1d"),
+                   ("knowledge:k1", "refs", "session:s29"),
+                   ("knowledge:k1", "refs", "file:docs/knowledge.md")}
+    assert t.counts == {"ref": 1}
+
+
+# --------------------------------------------------------------------------- #
+# model candidates
+# --------------------------------------------------------------------------- #
+FAKE_ANSWER = json.dumps({
+    "title": "t", "summary": "s", "decisions": [], "open": [],
+    "relations": [
+        {"from": "m-00000002", "rel": "answers", "to": "qa-11111111",
+         "quote": "qa-11111111 에 대한 답", "conf": 0.8},
+        {"from": "self", "rel": "implements", "to": "claunch-c1d", "quote": "구현한다", "conf": 1.4},
+        {"from": "self", "rel": "fixes", "to": "claunch-zz9", "quote": "없는 이슈", "conf": 0.6},
+        {"from": "self", "rel": "likes", "to": "claunch-c1d", "quote": "q", "conf": 0.5},
+        {"from": "self", "rel": "fixes", "to": "claunch-c1d", "quote": "", "conf": 0.5},
+        "garbage",
+    ]}, ensure_ascii=False)
+
+
+def test_model_candidates_parse_and_filter():
+    cands = rg.model_candidates(ctxsum.parse_json(FAKE_ANSWER))
+    assert [(c["from"], c["rel"], c["to"], c["conf"]) for c in cands] == [
+        ("m-00000002", "answers", "qa-11111111", 0.8),
+        ("self", "implements", "claunch-c1d", 1.0),
+        ("self", "fixes", "claunch-zz9", 0.6)]
+    assert rg.model_candidates({"relations": "x"}) == []
+    assert rg.model_candidates(None) == []
+
+
+def test_segment_fields_carry_relations_and_prompt_asks_for_them():
+    fields = ctxsum.segment_fields(ctxsum.parse_json(FAKE_ANSWER))
+    assert len(fields["relations"]) == 3
+    instructions, _ = ctxsum.segment_parts(["d"], "", "default")
+    assert '"relations"' in instructions and "self" in instructions
+
+
+def test_model_edges_need_both_ends():
+    r = _resolver(session=["s7341-h"], tmsg=["m-00000002"], qa=["qa-11111111"],
+                  boards={"claunch": ["claunch-c1d"]})
+    t = rg.Tally()
+    cands = rg.model_candidates(ctxsum.parse_json(FAKE_ANSWER))
+    edges = rg.model_edges(cands, r, t, session="s7341-h", segment_id=42, at=NOW)
+    assert [(e["from"], e["rel"], e["to"], e["src"], e["evidence"]) for e in edges] == [
+        ("tmsg:m-00000002", "answers", "qa:qa-11111111", "model", "segment:42"),
+        ("session:s7341-h", "implements", "issue:claunch-c1d", "model", "segment:42")]
+    assert edges[0]["quote"] == "qa-11111111 에 대한 답" and edges[0]["conf"] == 0.8
+    assert t.counts == {"issue": 1}
+
+
+# --------------------------------------------------------------------------- #
+# scanner + API over fake stores
+# --------------------------------------------------------------------------- #
+class _Def:
+    def __init__(self, name, parent=None, cwd=None):
+        self.name, self.parent, self.cwd = name, parent, cwd
+
+
+class _Sess:
+    def __init__(self, name, parent=None):
+        self.sdef = _Def(name, parent)
+
+    def status(self):
+        return "idle"
+
+
+class _Mgr:
+    def __init__(self, sessions):
+        self._s = sessions
+
+    def list(self):
+        return self._s
+
+
+class _Board:
+    def __init__(self, rows, deps):
+        self.rows, self.deps = rows, deps
+
+    async def boards_view(self, sessions):
+        return {"boards": [{"issue_prefix": "claunch", "root": "/nonexistent-board"}]}
+
+    async def issues(self, root):
+        return self.rows
+
+    async def edges(self, root, rows):
+        return self.deps
+
+
+def _app(graph):
+    app = web.Application()
+    app["manager"] = _Mgr([_Sess("s7341"), _Sess("s7341-h", parent="s7341")])
+    app["beads"] = _Board(
+        [{"id": "claunch-p1d", "title": "부모", "status": "open"},
+         {"id": "claunch-c1d", "title": "자식", "status": "in_progress", "assignee": "s7341-h",
+          "description": "claunch-nope 참조"}],
+        [{"from": "claunch-c1d", "to": "claunch-p1d", "type": "parent-child"}])
+    scanner = refgraph_api.install(app)
+    scanner._graph = graph
+    return app, scanner
+
+
+def test_scan_records_and_counts(graph):
+    app, scanner = _app(graph)
+    out = run(scanner.scan(now=NOW))
+    assert out["added"]["spawn"] == 1 and out["added"]["board"] == 2
+    assert out["unresolved"] == {"issue": 1}
+    # a second pass records nothing new
+    assert sum(run(scanner.scan(now=NOW + 1))["added"].values()) == 0
+    st = graph.stats(NOW - 10, NOW + 10)
+    assert st["unresolved"][0]["count"] == 2 and st["unresolved"][0]["sample"] == "claunch-nope"
+
+
+def test_record_model_through_scanner(graph):
+    app, scanner = _app(graph)
+    cands = [{"from": "self", "rel": "implements", "to": "claunch-c1d", "quote": "q", "conf": 0.9},
+             {"from": "self", "rel": "fixes", "to": "claunch-zz9", "quote": "q", "conf": 0.9}]
+    out = run(scanner.record_model("s7341-h", 7, cands, now=NOW))
+    assert out == {"added": 1, "unresolved": {"issue": 1}}
+    [e] = graph.neighbors("session:s7341-h", src="model")
+    assert e["evidence"] == "segment:7"
+
+
+def test_api_node_edges_stats(graph):
+    app, scanner = _app(graph)
+
+    async def go():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await scanner.scan(now=NOW)
+            r = await client.get("/api/refgraph/node", params={"id": "issue:claunch-c1d"})
+            body = await r.json()
+            assert r.status == 200
+            rels = {(e["from"], e["rel"], e["to"]) for e in body["edges"]}
+            assert ("issue:claunch-p1d", "parent_of", "issue:claunch-c1d") in rels
+            assert ("issue:claunch-c1d", "assigned", "session:s7341-h") in rels
+            # title/status read from the board at answer time
+            assert body["nodes"]["issue:claunch-p1d"] == {"title": "부모", "status": "open"}
+            r = await client.get("/api/refgraph/node",
+                                 params={"id": "issue:claunch-c1d", "direction": "in"})
+            assert {e["rel"] for e in (await r.json())["edges"]} == {"parent_of"}
+            r = await client.get("/api/refgraph/node", params={"id": "nokind"})
+            assert r.status == 400
+            r = await client.get("/api/refgraph/edges", params={
+                "since": str(NOW - 1), "until": str(NOW + 1), "src": "code"})
+            assert len((await r.json())["edges"]) == 3
+            r = await client.get("/api/refgraph/edges", params={"src": "user"})
+            assert r.status == 400
+            r = await client.get("/api/refgraph/stats", params={
+                "since": str(NOW - 1), "until": str(NOW + 1)})
+            st = await r.json()
+            assert st["edges"]["code"] == {"spawned": 1, "parent_of": 1, "assigned": 1}
+            r = await client.post("/api/refgraph/scan")
+            assert r.status == 200
+        finally:
+            await client.close()
+
+    run(go())
+
+
+def test_summarizer_hands_relations_to_the_graph(tmp_path, monkeypatch):
+    """The segment pass records candidates once, from the same call."""
+    from claude_launcher.daemon import briefing, ctxsum_store
+    calls = []
+
+    async def fake_llm(llm, content, **kw):
+        calls.append(kw.get("purpose"))
+        if kw.get("purpose") == "segment":
+            return briefing.LlmAnswer(FAKE_ANSWER, "stop", 42)
+        return briefing.LlmAnswer(json.dumps({"goal": "g", "state": "s", "progress": [],
+                                              "open": []}), "stop", 42)
+
+    monkeypatch.setattr(briefing, "call_llm", fake_llm)
+    monkeypatch.setattr(briefing, "llm_configured", lambda llm: True)
+    monkeypatch.setattr(ctxsum, "llm_for", lambda cfg: {"provider": "p", "model": "m"})
+    led = ctxsum_store.Ledger(tmp_path / "l" / "ctxsum.sqlite")
+    try:
+        s = ctxsum.Summarizer(ledger=led)
+        got = []
+
+        async def hook(name, seg, cands):
+            got.append((name, seg, [c["to"] for c in cands]))
+        s.refgraph = hook
+        seg_id = led.new_segment("s1", "src", 0, "2026-11-17T05:00:00Z", NOW)
+        led.add_exchange(seg_id, "s1", "src", {"seq_start": 0, "seq_end": 1,
+                                               "digest": "[user] 고쳐 줘\n[agent] 고쳤다"},
+                         noise=False, now=NOW)
+        led.close_segment(seg_id, "test", NOW + 1)
+        out = run(s._summarize("s1", {}))
+        assert out["segments"] == 1
+        assert got == [("s1", seg_id, ["qa-11111111", "claunch-c1d", "claunch-zz9"])]
+        assert calls.count("segment") == 1
+    finally:
+        led.close()
