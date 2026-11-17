@@ -154,7 +154,15 @@ const HARNESS = [
         // Opened later by a press (openTile), at a grid no default box has:
         // the tile must start at this size (th-0cdcb8 m-ed983191).
         { name: "s5", status: "running", project: "claunch", cols: 100, rows: 30 },
+        // Opened while this page's own session screen holds its size
+        // (th-0cdcb8 m-9bbe2df7): the tile takes the size at attach.
+        { name: "s6", status: "running", project: "claunch", cols: 90, rows: 28 },
       ];
+      // Sessions whose size another viewer holds when a tile attaches: the
+      // daemon's `init` says `owner: false` unless the attach asked to steal.
+      window.__heldElsewhere = new Set(["s6"]);
+      // The session the page's own session screen holds the size of.
+      window.__screenHolds = "s6";
       globalThis.railMetaText = (s) => {
         if (!s) return "";
         if (s.held_at) return "hold";
@@ -194,9 +202,12 @@ const HARNESS = [
             // The session's own status, as the daemon's `init` carries it.
             const rec = globalThis.sessionsCache.find((r) => r.name === name) || {};
             const status = rec.status || "running";
+            // daemon/ws.py: the attach claims the size when nobody holds it,
+            // or when it asks to steal (session.claim_size(force=steal)).
+            const owner = !!(opts && opts.steal) || !window.__heldElsewhere.has(name);
             const init = JSON.stringify({
               type: "init", cols: rec.cols || 80, rows: rec.rows || 24, status,
-              pid: 11, owner: true, exited: status === "exited", alt: false, mouse: false,
+              pid: 11, owner, exited: status === "exited", alt: false, mouse: false,
             });
             if (link.onmessage) link.onmessage({ data: init });
           }, 0);
@@ -207,6 +218,7 @@ const HARNESS = [
         },
         action: (verb, name) => { window.__actions.push({ verb, name }); },
         forward: (name, id, value) => { window.__forwarded.push({ name, id, value }); },
+        screenHoldsSize: (name) => name === window.__screenHolds,
         maxChannels: () => 16,
         pause: (node, on, onPress) => window.__paintWinPause(node, on, onPress),
         header: (name, status, find) => window.__paintHeader(name, status, find),
@@ -662,6 +674,43 @@ const HARNESS = [
       foreign);
     check("a tile without the size does not send a resize", claims.length === 0, claims);
 
+    /* ---- contention: another viewer holds the size (th-0cdcb8 m-9bbe2df7)
+
+       The tile's own take-size button is up while it mirrors, and pressing it
+       takes the size for THIS tile — it is not forwarded to the session
+       screen, whose button would size the session to that screen. */
+    const chipOf = (n) => page.evaluate((name) => {
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === name);
+      const chip = tile && tile.querySelector('.canvas-tile-head [data-sh="term-size"]');
+      const t = window.__terms[name];
+      return {
+        exists: !!chip,
+        shown: !!chip && !chip.classList.contains("hidden"),
+        owner: t ? t.owner.get() : null,
+      };
+    }, n);
+    const contested = await chipOf("s2");
+    check("a tile mirroring another viewer's size shows its take-size button",
+      contested.exists && contested.shown && contested.owner === false, contested);
+    const stolen = await page.evaluate(() => {
+      window.__sent.length = 0;
+      window.__forwarded.length = 0;
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === "s2");
+      tile.querySelector('.canvas-tile-head [data-sh="term-size"]').click();
+      return {
+        sent: window.__sent.filter((m) => m.name === "s2").map((m) => m.type),
+        forwarded: window.__forwarded.slice(),
+      };
+    });
+    const afterSteal = await chipOf("s2");
+    check("the tile's take-size button takes the size for the tile itself",
+      stolen.sent[0] === "steal" && stolen.sent.includes("resize")
+        && stolen.forwarded.length === 0
+        && afterSteal.owner === true && !afterSteal.shown,
+      { stolen, afterSteal });
+
     /* ---- the tile's header (review m-8374a6f6, 지시 4; th-0cdcb8 m-8872ca3c) ----
 
        A tile's bar is the session screen's bar, painted by the session
@@ -807,6 +856,60 @@ const HARNESS = [
       opened.cols === 100 && opened.rows === 30 && opened.inside && !opened.scroll
         && s5sent.every((m) => m.cols === 100 && m.rows === 30),
       { opened, s5sent });
+
+    /* ---- the opening size and the size ownership (th-0cdcb8 m-9bbe2df7)
+
+       「세션 pty를 original DPI로 redraw 필요 없는 사이즈로」: the tile opens at
+       the reader's text size (13px here) with the grid the PTY has, and says
+       no resize at all while opening. 「tile window에서 ownership을」: the tile
+       holds the size, and its grip resizes the PTY. s6's size is held by this
+       page's own session screen, which is what a canvas opened from a session
+       meets: the attach takes it (`steal`), since both viewers are the reader. */
+    const openStats = (n) => page.evaluate((name) => {
+      const t = window.__terms[name];
+      const ask = window.__asked.filter((a) => a.name === name).pop();
+      return {
+        font: t ? t.grid.options.fontSize : null,
+        owner: t ? t.owner.get() : null,
+        steal: ask ? ask.opts.steal : null,
+        resizes: window.__sent.filter((m) => m.name === name && m.type === "resize"),
+      };
+    }, n);
+    const s5stats = await openStats("s5");
+    check("a tile opens at the reader's text size, owns the size, and sends no resize",
+      s5stats.font === 13 && s5stats.owner === true && s5stats.resizes.length === 0,
+      s5stats);
+
+    await page.evaluate(() => { window.__sent.length = 0; CanvasPage.openTile("s6"); });
+    await settle();
+    await wait(400);
+    const s6grid = await measure("s6");
+    const s6stats = await openStats("s6");
+    check("a tile on a session this page's screen sizes takes the size at attach",
+      s6stats.steal === true && s6stats.owner === true, s6stats);
+    check("that tile opens at the session's grid and the reader's text size, with no resize",
+      s6grid.cols === 90 && s6grid.rows === 28 && s6grid.inside && !s6grid.scroll
+        && s6stats.font === 13 && s6stats.resizes.length === 0,
+      { s6grid, s6stats });
+    const s5ask = await openStats("s5");
+    check("a tile on a session nobody else on this page sizes does not steal",
+      s5ask.steal === false, s5ask);
+
+    // The tile's window owns the size: growing it resizes the PTY.
+    await page.evaluate(() => {
+      window.__sent.length = 0;
+      const tile = [...document.querySelectorAll(".canvas-tile")]
+        .find((t) => t.dataset.session === "s6");
+      tile.style.width = `${tile.getBoundingClientRect().width + 160}px`;
+    });
+    await wait(500);
+    const s6grown = await measure("s6");
+    const grownSent = await page.evaluate(() =>
+      window.__sent.filter((m) => m.name === "s6" && m.type === "resize"));
+    check("growing an owning tile resizes the session to the tile's grid",
+      s6grown.cols > 90 && grownSent.length > 0
+        && grownSent[grownSent.length - 1].cols === s6grown.cols,
+      { s6grown, grownSent });
 
     for (const r of results) {
       console.log(`${r.ok ? "ok  " : "RED "} ${r.label}`

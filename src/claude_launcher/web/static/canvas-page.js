@@ -154,6 +154,10 @@ globalThis.CanvasPage = (() => {
       // makes the press on that session's own screen (app.js
       // forwardHeaderPress), where the control reads the right session.
       forward: typeof s.forward === "function" ? s.forward : null,
+      // `screenHoldsSize(session)`: this page's session screen is attached to
+      // that session and holds its size, so a tile on it takes the size at
+      // attach (the same reader, no contention).
+      screenHoldsSize: typeof s.screenHoldsSize === "function" ? s.screenHoldsSize : null,
       // How many session terminals one control socket carries, as the daemon
       // reports it (`/api/daemon`, contract 2.1 「상한 Tmax」).
       maxChannels: typeof s.maxChannels === "function" ? s.maxChannels : null,
@@ -756,6 +760,13 @@ globalThis.CanvasPage = (() => {
     // The title copies the session's name, as the session screen's does.
     "term-title": (name) => hooks.action("copy-name", name),
   };
+  /* Controls a tile runs on its own grid rather than through a page verb:
+     `take size` takes the session's size for THIS tile's window — forwarded,
+     it would press the session screen's button and size the session to the
+     session screen instead. */
+  const TILE_OWN = {
+    "term-size": (t) => { if (t && t.term && t.link) t.term.stealSize(); },
+  };
   /* The elements a press means something on. A title or a badge is text, and
      a press on it must not take the reader off the canvas. */
   const PRESSABLE = "button, a[href], summary, select, input, [role=button], [role=menuitem]";
@@ -771,6 +782,12 @@ globalThis.CanvasPage = (() => {
       if (!el) return;
       const name = el.dataset.sh;
       const run = TILE_ACTIONS[name];
+      const own = TILE_OWN[name];
+      if (own) {
+        focusTile(sessionName);
+        own(tiles.get(sessionName));
+        return;
+      }
       // The press is the tile's, so the tile comes forward first — the
       // reader's next press should land on what they just acted on.
       if (run) {
@@ -916,6 +933,7 @@ globalThis.CanvasPage = (() => {
       focused: () => focused === t.session,
       fontSize: () => tileFont(t),
       presize: () => sizeToSession(t),
+      sizeChip: () => paintTileSize(t),
     });
     if (!term) return null;
     const fresh = term !== t.term;
@@ -924,6 +942,13 @@ globalThis.CanvasPage = (() => {
       focused: !!o.focused,
       wake: !!o.wake,
       visit: false,
+      // The tile owns its session's size (th-0cdcb8 m-9bbe2df7): the daemon
+      // hands it over at attach when nobody holds it, and when this page's own
+      // session screen holds it the tile takes it from there — both are this
+      // reader. A size held by another viewer (another tab, a remote daemon,
+      // `claunch attach`) is not taken: the tile mirrors that grid and offers
+      // the take-size button (paintTileSize).
+      steal: !!(hooks.screenHoldsSize && hooks.screenHoldsSize(t.session)),
       // The seed is what the tile's wheel browses (contract 2.4 「시드」), and
       // the daemon sends none on the alternate screen whatever is asked, so
       // asking always is the same rule the session screen follows without a
@@ -960,6 +985,7 @@ globalThis.CanvasPage = (() => {
       pageHidden: () => doc().hidden === true,
       screen: () => active && !pool.isSuspended(t.session),
       owns: { owner: term.owner, held: term.held },
+      sizeChip: () => paintTileSize(t),
       status: (s) => paintTileStatus(t, s),
       onExit: () => { t.attachedPid = null; paintState(t, pool.isSuspended(t.session)); },
       refitSoon: (ms) => t.term.refitSoon(ms),
@@ -1058,6 +1084,8 @@ globalThis.CanvasPage = (() => {
     t.view = null;
     t.attachedPid = null;
     if (t.term && typeof t.term.setLink === "function") t.term.setLink(null);
+    // No channel, nothing to take: the button goes with the link.
+    paintTileSize(t);
     if (!o.keepTerm && t.term) {
       t.term.dispose();
       t.term = null;
@@ -1082,6 +1110,18 @@ globalThis.CanvasPage = (() => {
      rather than on the next dashboard tick. The rail's spelling is not in the
      frame (it carries the bare status), so the badge says the status and the
      record's fuller word lands on the next `paintState`. */
+  /* The tile's take-size button, by the session screen's rule
+     (app.js renderSizeChip): up only while another viewer holds the size, so
+     this tile mirrors a grid it did not choose. */
+  function paintTileSize(t) {
+    if (!t || !t.header) return;
+    const chip = t.header.find("term-size");
+    if (!chip) return;
+    const term = t.term;
+    const hide = !term || !t.link || !term.owner || term.owner.get() || !term.held.get();
+    chip.classList.toggle("hidden", hide);
+  }
+
   function paintTileStatus(t, status) {
     if (!t || !status) return;
     const live = { status };
