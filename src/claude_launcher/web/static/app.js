@@ -41592,7 +41592,12 @@ function statsLlmSection() {
 
   const sessions = d.sessions || [];
   const today = (d.until || "").slice(0, 10);
-  body.appendChild(el("h4", "stats-llm-sub", `By session (${sessions.length})`));
+  // The daemon sends the busiest rows only (llm_usage.SESSION_ROWS) and
+  // counts the rest in sessions_total (claunch-cuc7d).
+  const sessionsTotal = Number.isFinite(d.sessions_total) ? d.sessions_total : sessions.length;
+  body.appendChild(el("h4", "stats-llm-sub", sessionsTotal > sessions.length
+    ? `By session (top ${sessions.length.toLocaleString()} of ${sessionsTotal.toLocaleString()})`
+    : `By session (${sessions.length})`));
   body.appendChild(statsScroll(statsLlmTable(
     ["session", "feature", "provider", ...statsLlmFigureHeads(t), "last call"], sessions,
     (r, peak) => {
