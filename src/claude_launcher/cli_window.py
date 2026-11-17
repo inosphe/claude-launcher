@@ -477,6 +477,21 @@ def _cmd_run(args) -> int:
     return code
 
 
+def _cmd_guard(args) -> int:
+    """The Claude Code PreToolUse hook (``daemon/window_guard``): the tool call on
+    stdin, a deny decision on stdout or nothing. Any failure allows the call."""
+    try:
+        import json
+
+        from .daemon import window_guard
+        reply = window_guard.decide(json.loads(sys.stdin.read() or "{}"))
+        if reply is not None:
+            print(json.dumps(reply, ensure_ascii=False))
+    except Exception:  # noqa: BLE001 - fail-open
+        pass
+    return 0
+
+
 def register(sub) -> None:
     p_window = sub.add_parser(
         "window",
@@ -611,3 +626,6 @@ def register(sub) -> None:
     p.add_argument("--limit", type=int, default=20, help="entries to list (default 20)")
     p.add_argument("--json", action="store_true", help="the API answer as JSON")
     p.set_defaults(func=_cmd_history)
+
+    p = wsub.add_parser("guard", help=argparse.SUPPRESS)   # the PreToolUse hook; not for people
+    p.set_defaults(func=_cmd_guard)

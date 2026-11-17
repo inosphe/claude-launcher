@@ -727,6 +727,12 @@ DAEMON_DEFAULTS = {
     "window_borrow": True,
     "window_borrow_heartbeat": 15,
     "window_borrow_timeout": 60,
+    # Window guard (daemon/window_guard.py): a managed claude session's Bash call
+    # that starts a non-pytest test runner (npm test, node --test, playwright,
+    # vitest, cargo/go test ...) outside `claunch window run` is refused with the
+    # wrapped command. Read LIVE by the hook, and only for the calls whose text
+    # holds a runner word, so an edit applies to the next such call. Off = allow.
+    "window_guard": True,
     # The resume nudge's machine switch: after a daemon restart, whether the
     # sessions that were mid-turn when it went down are told to carry on.
     # Restored sessions come back alive but idle — nothing is driving them —
