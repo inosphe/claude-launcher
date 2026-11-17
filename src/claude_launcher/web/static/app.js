@@ -63079,6 +63079,12 @@ function renderSessionForm() {
   if (tabs) tabs.classList.toggle("hidden", view.modes.length < 2);
   syncSessionModalTabStrip();
   syncSessionModalChrome();
+  // The rows under the Board issue answer follow the checked radio. The
+  // close and the pristine reset put that radio back by assignment, which
+  // fires no change event, so without this the Issue picker of an earlier
+  // "An existing issue" stayed on screen under a checked "New issue"
+  // (claunch-r6m9v). Every one of those paths ends here.
+  syncBeadsRow();
 }
 
 function sessionModalKey(e) {

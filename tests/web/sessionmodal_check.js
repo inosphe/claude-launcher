@@ -341,7 +341,10 @@ function promptPackFormOpened() { state.calls.push("packs-opened"); }
 function syncOnboardPickers() { state.calls.push("pickers"); }
 function go(hash) { state.calls.push("go:" + hash); }
 function applySessionCwdChange() { state.calls.push("cwd-change"); }
-function syncBeadsRow() { state.calls.push("beads-row"); }
+function syncBeadsRow() {
+  state.calls.push("beads-row");
+  if (state.onBeadsRow) state.onBeadsRow();
+}
 function refreshIssueChoices() { state.calls.push("issues"); }
 let pendingSeedIssue = "";
 let workspacesCache = state.workspaces;
@@ -525,6 +528,28 @@ async function main() {
   form.querySelectorAll = () => [];
   form.task = pageTask;
   form.issue_text = pageIssueText;
+
+  /* ---- the Board issue rows after a close (claunch-r6m9v) ---------------
+     The close puts the beads radios back by assignment, which fires no
+     change event. The rows under them (the Issue filter and picker) follow
+     the checked radio only through syncBeadsRow, so the close has to run it
+     AFTER the radios are back -- otherwise an "An existing issue" picked
+     inside the box leaves its picker on screen under a checked "New issue". */
+  const beadsNew = Object.assign(node("input"),
+    { name: "beads", type: "radio", value: "new", checked: true });
+  const beadsExisting = Object.assign(node("input"),
+    { name: "beads", type: "radio", value: "existing", checked: false });
+  form.querySelectorAll = () => [beadsNew, beadsExisting];
+  await ctx.spawn("lead");
+  beadsNew.checked = false; beadsExisting.checked = true;  // picked in the box
+  const beadsSeen = [];
+  state.onBeadsRow = () => beadsSeen.push(beadsNew.checked && !beadsExisting.checked);
+  ctx.close();
+  check("closing re-syncs the Board issue rows once the radios are put back",
+        [beadsNew.checked, beadsSeen.length > 0, beadsSeen[beadsSeen.length - 1]],
+        [true, true, true]);
+  state.onBeadsRow = null;
+  form.querySelectorAll = () => [];
 
   /* ---- the seed --------------------------------------------------------- */
   form.task.value = ""; form.name.value = "";
