@@ -1183,7 +1183,181 @@ globalThis.FleetPage = (() => {
 
   function statusPoll() {
     if (ST.timer !== null || typeof setInterval !== "function") return;
-    ST.timer = setInterval(() => { if (tab === "status") loadStatus({ quiet: true }); }, POLL_MS);
+    ST.timer = setInterval(() => { if (tab === "status") { loadStatus({ quiet: true }); loadQueue(); } }, POLL_MS);
+  }
+
+  // ------------------------------------------------- the milestone queue
+  /* Milestone specs waiting their turn (claunch-ptgkg,
+     daemon/milestone_queue.py): a spec file is read here, checked with
+     POST /api/spec/check and queued with POST /api/fleet/milestone-queue.
+     The daemon imports the head when the running milestone is done and
+     files its Fleet proposal; launching stays the person's. */
+  const Q = { rows: null, wait: "", file: null, workspace: "", profile: "", check: null,
+    errors: [], error: "", notice: "", busy: false, seq: 0 };
+  const QUEUE_STATE = { queued: "대기", starting: "import 중", running: "실행 중", done: "끝남", failed: "실패" };
+
+  async function loadQueue() {
+    const mine = ++Q.seq;
+    const got = await call("/api/fleet/milestone-queue");
+    if (mine !== Q.seq) return;
+    if (!got.ok) Q.error = got.body.error || `HTTP ${got.status}`;
+    else { Q.rows = got.body.rows || []; Q.wait = got.body.wait || ""; }
+    if (tab === "status") render();
+  }
+
+  function queueAnswer(got, done) {
+    Q.busy = false;
+    if (got.ok) {
+      Q.rows = got.body.rows || Q.rows; Q.wait = got.body.wait || "";
+      Q.error = ""; Q.errors = []; Q.notice = done;
+    } else {
+      Q.error = got.body.error || `HTTP ${got.status}`; Q.errors = got.body.errors || []; Q.notice = "";
+    }
+    render();
+    return got.ok;
+  }
+
+  async function pickFile(files) {
+    const f = files && files[0];
+    if (!f) return;
+    const text = typeof f.text === "function" ? await f.text()
+      : await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = no; r.readAsText(f); });
+    Q.file = { name: f.name || "", text }; Q.check = null; Q.notice = ""; Q.error = ""; Q.errors = [];
+    await checkFile();
+  }
+
+  async function checkFile() {
+    if (!Q.file) return;
+    const got = await call("/api/spec/check", "POST", { yaml: Q.file.text, workspace: Q.workspace || undefined });
+    if (got.ok) { Q.check = got.body.spec || {}; Q.errors = []; Q.error = ""; }
+    else { Q.check = null; Q.error = got.body.error || `HTTP ${got.status}`; Q.errors = got.body.errors || []; }
+    render();
+  }
+
+  async function enqueue() {
+    if (!Q.file || Q.busy) return;
+    Q.busy = true; render();
+    const got = await call("/api/fleet/milestone-queue", "POST", { yaml: Q.file.text,
+      workspace: Q.workspace || undefined, profile: Q.profile || undefined, filename: Q.file.name });
+    const name = (Q.check || {}).name || Q.file.name;
+    if (queueAnswer(got, `대기열에 넣었다 — ${name}`)) { Q.file = null; Q.check = null; }
+  }
+
+  async function moveRow(r, to) {
+    Q.busy = true; render();
+    queueAnswer(await call(`/api/fleet/milestone-queue/${encodeURIComponent(r.id)}/move`, "POST", { to }),
+      `${r.name} 순서를 옮겼다`);
+  }
+
+  async function removeRow(r) {
+    if (typeof confirm === "function" && !confirm(`${r.name} 을 대기열에서 뺄까?\n보드에는 아무것도 쓰지 않는다.`)) return;
+    Q.busy = true; render();
+    queueAnswer(await call(`/api/fleet/milestone-queue/${encodeURIComponent(r.id)}`, "DELETE"), `${r.name} 을 뺐다`);
+  }
+
+  async function nextTurn() {
+    const cur = (Q.rows || []).find(r => r.status === "running");
+    const q = cur ? `${cur.name} 을 끝난 것으로 보고 다음 마일스톤을 시작할까?\n(실행 중인 스케줄러는 멈추지 않는다)`
+      : "다음 마일스톤을 시작할까?";
+    if (typeof confirm === "function" && !confirm(q)) return;
+    Q.busy = true; render();
+    queueAnswer(await call("/api/fleet/milestone-queue/next", "POST", {}), "다음 차례를 진행했다");
+  }
+
+  function queueBlock() {
+    const box = node("section", "fl-panel fl-queue");
+    box.setAttribute("aria-label", "마일스톤 대기열");
+    const head = node("div", "fl-row");
+    head.appendChild(node("h3", "fl-step", "마일스톤 대기열"));
+    const running = (Q.rows || []).some(r => r.status === "running");
+    const waiting = (Q.rows || []).some(r => r.status === "queued");
+    const nb = button("다음 시작", nextTurn, "fl-queue-next", Q.busy || !(running || waiting));
+    nb.title = "실행 중인 마일스톤을 끝난 것으로 보고 다음 명세를 import·제안한다";
+    head.appendChild(nb);
+    box.appendChild(head);
+    box.appendChild(node("p", "fl-muted",
+      "gds6 에서 내보낸 마일스톤 명세를 올리면 차례대로 import 되고 Fleet 실행 제안이 올라온다. 실행은 제안 카드에서 사람이 한다."));
+    if (Q.wait) {
+      const w = node("p", "fl-st-alert fl-queue-wait", `대기: ${Q.wait}`);
+      w.setAttribute("role", "status");
+      box.appendChild(w);
+    }
+    // Upload.
+    const up = node("div", "fl-row fl-queue-upload");
+    const file = node("input");
+    file.type = "file"; file.accept = ".yaml,.yml,text/yaml";
+    file.setAttribute("aria-label", "명세 파일");
+    file.onchange = () => pickFile(file.files);
+    up.appendChild(file);
+    up.appendChild(select("대기열 workspace", [["", "명세의 workspace"], ...catalog.workspaces.map(w => [w, w])],
+      Q.workspace, v => { Q.workspace = v; checkFile(); }));
+    up.appendChild(select("대기열 기본 프로필", [["", "기본 프로필 없음"], ...catalog.profiles.map(p => [p, p])],
+      Q.profile, v => { Q.profile = v; }));
+    up.appendChild(button(Q.busy ? "넣는 중…" : "대기열에 넣기", enqueue, "fl-queue-add", Q.busy || !Q.file || !Q.check));
+    box.appendChild(up);
+    if (Q.file) {
+      const c = Q.check;
+      box.appendChild(node("p", c ? "fl-muted fl-queue-check" : "fl-muted",
+        c ? `${Q.file.name} — 명세 ${c.name} · 일감 ${c.issues}개 · workspace ${c.workspace || "?"}`
+          : `${Q.file.name} — 검사 중…`));
+    }
+    if (Q.error) box.appendChild(node("p", "wt-error", Q.error));
+    if (Q.errors.length > 1 || (Q.errors.length === 1 && Q.errors[0] !== Q.error)) {
+      const ul = node("ul", "wt-error");
+      for (const e of Q.errors) ul.appendChild(node("li", null, e));
+      box.appendChild(ul);
+    }
+    if (Q.notice) box.appendChild(node("p", "wt-notice", Q.notice));
+    // Rows.
+    if (Q.rows === null) { box.appendChild(node("p", "fl-muted", "읽는 중…")); return box; }
+    if (!Q.rows.length) { box.appendChild(node("p", "fl-muted", "대기열이 비어 있다")); return box; }
+    const t = node("table", "fl-st-table fl-queue-table");
+    const hr = node("tr");
+    for (const h of ["순서", "명세", "상태", "에픽 · 제안", "올린 시각", ""]) hr.appendChild(node("th", null, h));
+    t.appendChild(hr);
+    const queued = Q.rows.filter(r => r.status === "queued");
+    Q.rows.forEach((r, i) => {
+      const tr = node("tr", `fl-queue-row fl-queue-${r.status}`);
+      tr.dataset.state = r.status;
+      tr.setAttribute("aria-label", `대기열 ${r.name}`);
+      tr.appendChild(node("td", "fl-mono", String(i + 1)));
+      const name = node("td");
+      name.appendChild(node("strong", null, r.name));
+      name.appendChild(node("div", "fl-muted", [r.title, r.workspace && `workspace ${r.workspace}`, r.filename].filter(Boolean).join(" · ")));
+      tr.appendChild(name);
+      const st = node("td");
+      st.appendChild(node("span", `fl-chip fl-qst-${r.status}`, QUEUE_STATE[r.status] || r.status));
+      if (r.error) st.appendChild(node("div", "wt-error", r.error));
+      if (r.note) st.appendChild(node("div", "fl-muted", r.note));
+      tr.appendChild(st);
+      const ep = node("td", "fl-mono");
+      ep.textContent = [r.epic, r.proposal].filter(Boolean).join(" · ") || "—";
+      if (r.proposal && r.status === "running") {
+        const b = button("제안 열기", () => openProposal(r.proposal), "fl-queue-proposal");
+        b.setAttribute("aria-label", `${r.name} 제안 열기`);
+        ep.appendChild(b);
+      }
+      tr.appendChild(ep);
+      tr.appendChild(node("td", "fl-muted", (r.queued_at || "").replace("T", " ").replace("+00:00", "Z")));
+      const act = node("td", "fl-row");
+      if (r.status === "queued") {
+        const at = queued.indexOf(r);
+        const up_ = button("▲", () => moveRow(r, "up"), "fl-queue-up", Q.busy || at === 0);
+        up_.setAttribute("aria-label", `${r.name} 위로`);
+        const dn = button("▼", () => moveRow(r, "down"), "fl-queue-down", Q.busy || at === queued.length - 1);
+        dn.setAttribute("aria-label", `${r.name} 아래로`);
+        act.append(up_, dn);
+      }
+      if (r.status !== "running" && r.status !== "starting") {
+        const rm = button("빼기", () => removeRow(r), "fl-queue-remove", Q.busy);
+        rm.setAttribute("aria-label", `${r.name} 빼기`);
+        act.appendChild(rm);
+      }
+      tr.appendChild(act);
+      t.appendChild(tr);
+    });
+    box.appendChild(t);
+    return box;
   }
   function statusStop() {
     ST.seq++;
@@ -1197,6 +1371,7 @@ globalThis.FleetPage = (() => {
     ST.launches = got.body.launches || [];
     if (!ST.selected && ST.launches.length) ST.selected = ST.launches[0].id;
     render();
+    loadQueue();
     if (ST.selected) await loadStatus();
   }
 
@@ -1382,7 +1557,10 @@ globalThis.FleetPage = (() => {
   function statusTab() {
     statusPoll();
     if (ST.launches === null) { loadLaunches(); return node("p", "fl-muted", "읽는 중…"); }
+    const page = node("div", "fl-status-page");
+    page.appendChild(queueBlock());
     const grid = node("div", "fl-grid fl-grid-status");
+    page.appendChild(grid);
     const list = node("section", "fl-panel");
     list.appendChild(node("h3", "fl-step", "실행 기록"));
     if (!ST.launches.length) list.appendChild(node("p", "fl-muted", "기록된 실행이 없다"));
@@ -1413,7 +1591,7 @@ globalThis.FleetPage = (() => {
       if ((S.actions || []).length) side.appendChild(actionBar(S.actions));
     }
     grid.appendChild(side);
-    return grid;
+    return page;
   }
 
   // ------------------------------------------------------ proposal modal

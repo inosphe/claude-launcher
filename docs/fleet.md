@@ -278,6 +278,11 @@ actions:
 | `POST /api/fleet/proposals/{id}/decline` | 사람의 거절 `{reason}`. 에이전트 호출자는 403 |
 | `POST /api/fleet/proposals/{id}/withdraw` | 제안한 세션의 철회 `{session}` |
 | `POST /api/fleet/import-proposal` | `{name, workspace, project, profile}` → import 한 마일스톤 명세의 실행 제안. `{status: filed\|skipped\|refused, why, epic, ...}`(7a절). `claunch spec import` 가 부른다 |
+| `GET /api/fleet/milestone-queue` | 마일스톤 대기열 `{rows, wait}`(7b절). 행에는 명세 원문이 없고 `size` 만 있다 |
+| `POST /api/fleet/milestone-queue` | `{yaml, workspace?, profile?, filename?}` → 대기열 끝에 넣는다. 마일스톤 명세가 아니거나 검사 실패면 400, 같은 이름이 대기·실행 중이거나 그 에픽의 스케줄러가 돌면 409, 에이전트는 403(`permissions.spec.import`) |
+| `POST /api/fleet/milestone-queue/{id}/move` | `{to: up\|down\|<index>}` 대기 중인 행끼리 순서를 바꾼다. 시작한 행은 409 |
+| `DELETE /api/fleet/milestone-queue/{id}` | 행을 뺀다. `starting`·`running` 은 409. 보드에는 아무것도 쓰지 않는다 |
+| `POST /api/fleet/milestone-queue/next` | 「다음 시작」: 실행 중인 행을 끝남으로 두고 다음 행을 시작한다 |
 
 launch 는 사람의 동작이다. 자식은 데몬 안에서 `api.spawn_child_as_person` 으로 만들어지고,
 `spawn.check(person_fields=True)` 로 사람이 고른 profile·model·effort 가 `spawn.allow_profile`
@@ -357,6 +362,24 @@ name·prefix·params·profiles·models·default_profile), 이유(`reason`)로 �
   만든 세션 이름과 메시, 사람이 값을 고쳤는지 여부를, 거절됐으면 이유를 싣는다.
 - `fleet_proposal_withdraw` 는 제안한 세션이 자기 대기 중 제안을 거둔다. 한 세션의 대기 중 제안은
   최대 5건이다.
+
+## 7b. 마일스톤 대기열 (claunch-ptgkg)
+
+현황 탭 맨 위의 「마일스톤 대기열」 블록에서 gds6 가 내보낸 마일스톤 명세 파일을 올려 차례를
+세운다. 결정 셋은 th-dbcdf0 m-d3d9b866 에서 사용자가 승인했다.
+
+- 저장: `<런처 홈>/fleet/milestone-queue.json`(`daemon/milestone_queue.py`). 올릴 때는
+  `/api/spec/check` 와 같은 검사만 하고 보드에 쓰지 않는다. 순서 변경·빼기도 보드에 흔적이 없다.
+- 차례: 데몬이 60초마다(그리고 넣기·「다음 시작」 직후) 맨 앞을 본다. 실행 중인 행의 마일스톤이
+  `milestone.state` 의 `next == done`(모든 범위와 「한 판 확인」 닫힘)이면 그 행을 `done` 으로
+  두고 다음 `queued` 행을 시작한다. 대기열 밖에서 시작한 마일스톤 스케줄러가 살아 있으면 맨 앞은
+  기다리고, 블록의 「대기:」 줄이 그 이유를 적는다.
+- 시작: 그 명세를 `#/spec` 의 import 와 같은 실행기로 import 하고, 7a절의 실행 제안을 올린다.
+  **launch 는 하지 않는다** — 사람이 제안 카드에서 워커 수·프로필을 확인하고 시작한다.
+  import 나 제안이 거절되면 그 행은 `failed` 와 이유를 남기고 다음 행으로 넘어간다. 제안이
+  거절(declined)·철회되면 실행 중이던 행도 `failed` 가 된다.
+- 「다음 시작」은 스케줄러가 에픽을 닫지 못하고 멈췄을 때 쓴다. 실행 중인 행을 `done` 으로
+  두기만 하고 그 스케줄러를 멈추지 않는다.
 
 ## 7a. spec import 뒤의 자동 실행 제안 (claunch-dwwyx)
 
