@@ -9525,10 +9525,14 @@ procedures:
                                   on:
                                     # 판정 불가는 「미결 없음」이 아니다 — 이 갈래가
                                     # 끝나면 경주가 끝나 질문이 닫히므로, 창이 닫힐
-                                    # 때까지 이 갈래를 세워 두고 질문에 맡긴다.
+                                    # 때까지 이 갈래를 세워 두고 질문에 맡긴다. 닫는 것은
+                                    # 바깥 timeout 300 하나라 여기에는 기한(seconds)을 두지
+                                    # 않는다 — 두면 판정 불가 시각 + 300초가 카드에 실려
+                                    # 실제 마감과 다른 타이머가 선다. until이 늘 거짓이라
+                                    # 이 wait는 경주가 취소할 때까지 선다.
                                     undecidable:
                                       id: closure-probe-unclear
-                                      wait: {seconds: 300}
+                                      wait: {until: "false"}
                                 ask:
                                   id: closure-choice
                                   call: ask-user
