@@ -9499,10 +9499,12 @@ procedures:
               # 질문을 감싼 timeout 창 안에서 돌아 창이 닫히면 함께 끊긴다(실측:
               # 360초에 pause 대기가 취소되고 정산이 열렸다). 갈래는 창 밖의
               # catch에 있다.
-              # 기한을 두 곳에 적는다: 바깥 timeout의 300초는 질문 카드가 읽는
-              # 마감(`enclosing_deadline`)이고, wait의 300초는 plan 대기 카드의
-              # gate timer가 읽는 마감(`cflow2_web._rail_answers`, claunch-kjh99.1)
-              # 이다. 두 값은 같아야 한다 — 어느 쪽이 먼저 닫혀도 결과는 skip이다.
+              # 기한은 바깥 timeout의 300초 하나다(claunch-kjh99.4). 질문 카드는
+              # 그 마감을 `enclosing_deadline`으로 읽는다. probe 갈래의 wait에는
+              # `seconds`를 적지 않는다 — 적으면 plan 대기 카드가 자기 마감
+              # (`cflow2_web._rail_answers`, claunch-kjh99.1)을 따로 싣고, 두
+              # 값을 같게 맞춰 둬야 하는 두 번째 기한이 생긴다. 창이 닫히면
+              # timeout이 race 전체를 취소하므로 probe 갈래는 그 전까지 서 있다.
               seq:
                 - try:
                     - id: closure-choice-deadline
@@ -9518,11 +9520,9 @@ procedures:
                                   wait:
                                     probe: [claunch, gate, plan-waiting, --notify]
                                     poll: 30
-                                    seconds: 300
                                     undecided_max: 3
                                     describe: "계획 패널의 미결이 해소되기를 5분 기다린다 — 그동안 pause/skip/reject 질문이 함께 열린다(require_plan_closure=false)"
                                   on:
-                                    timeout: []
                                     # 판정 불가는 「미결 없음」이 아니다 — 이 갈래가
                                     # 끝나면 경주가 끝나 질문이 닫히므로, 창이 닫힐
                                     # 때까지 이 갈래를 세워 두고 질문에 맡긴다.

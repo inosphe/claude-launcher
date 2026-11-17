@@ -1594,7 +1594,7 @@ def test_settle_asks_pause_skip_reject_at_once_when_closure_is_not_required(
 
     st, kw = _procedure_run(tmp_path, monkeypatch, [{"call": "settle"}], {})
     [w] = st["waits"]
-    assert w["node"].endswith("closure-wait-timed") and w["seconds"] == 300
+    assert w["node"].endswith("closure-wait-timed") and w["seconds"] is None
     assert w["probe"] == ["claunch", "gate", "plan-waiting", "--notify"]
     # 질문은 대기가 끝나기를 기다리지 않고 이미 서 있다 — 정산은 아직 열리지 않았다.
     [frame] = st["tasks"]
@@ -1651,19 +1651,21 @@ def test_the_plan_gate_goes_on_to_settle_after_five_unanswered_minutes(tmp_path,
     assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
 
 
-def test_the_question_and_the_plan_wait_close_at_the_same_moment(tmp_path, monkeypatch):
-    """기한은 두 곳에 적힌다(claunch-kjh99.3): 질문 카드는 바깥 timeout의 마감
-    (`closes_at`)을, plan 대기 카드는 wait의 마감(`due`)을 읽는다. 둘이 어긋나면
-    한 카드는 게이트가 실제로 닫히는 시각과 다른 시각을 보여 준다 — 바깥
-    timeout만 360으로 바꾸면 질문 카드는 361초, 게이트의 종결은 301초였다."""
+def test_the_closure_gate_has_one_timer_the_outer_timeout(tmp_path, monkeypatch):
+    """기한은 바깥 timeout 하나다(claunch-kjh99.4). 질문 카드는 그 마감을
+    (`closes_at`) 읽고, probe 갈래의 wait에는 `seconds`가 없어 plan 대기 카드가
+    따로 싣는 마감(`due`)이 없다. wait에 `seconds`를 다시 적으면 두 번째 기한이
+    생겨 두 값을 맞춰 둬야 한다 — 이 시험이 그것을 막는다. 질문 카드의 마감이
+    게이트가 실제로 닫히는 시각(300초)과 같은지도 함께 재서, 바깥 timeout만
+    바꿔도 이 시험이 실패한다."""
     from datetime import datetime
 
     st, kw = _gate_open(tmp_path, monkeypatch)
     [w] = st["waits"]
     [ask] = st["asks"]
     assert w["node"].endswith("closure-wait-timed")
-    assert w["due"] == kw["now"] + 300
-    assert datetime.fromisoformat(ask["closes_at"]).timestamp() == w["due"]
+    assert w["seconds"] is None and w["due"] is None
+    assert datetime.fromisoformat(ask["closes_at"]).timestamp() == kw["now"] + 300
 
 
 def test_an_undecidable_probe_leaves_the_question_open(tmp_path, monkeypatch):
