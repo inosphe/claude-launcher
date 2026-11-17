@@ -301,7 +301,7 @@ def run(op: str, planner: dict, opts: dict, out: Out, err: Out, *,
         return wait(conn, opts["run"], out, opener=opener,
                     wait_timeout=WAIT_TIMEOUT if timeout is None else float(timeout),
                     poll=POLL if poll is None else float(poll))
-    except Usage as exc:
+    except (Usage, planner_http.TokenError) as exc:
         err(f"usage: {exc}")
         return EXIT["usage"]
     except Unreachable as exc:

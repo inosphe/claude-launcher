@@ -339,3 +339,79 @@ def test_v2_root_requests_are_unchanged(fake):
     code, out, _ = _go("scan", _planner(fake.url), branch="b", root="/r")
     assert code == 0 and [b for m, p, b in fake.seen] == [{"root": "/r", "branch": "b"}]
     assert out == ["실측 scan.1 · 브랜치 b · 커밋 c · 루트 /r"]
+
+
+# --------------------------------------------------------------------------- #
+# machine token (gds6-dypt, claunch-u5ql1): from the caller's environment,
+# as a Bearer header; never in the URL, never from the epic.
+# --------------------------------------------------------------------------- #
+
+class _Seen:
+    def __init__(self):
+        self.reqs = []
+
+    def __call__(self, req, timeout):
+        import io
+        self.reqs.append(req)
+
+        class R(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        return R(json.dumps({"ok": True, "text": "p"}).encode())
+
+
+def test_the_token_env_is_sent_as_a_bearer_header(monkeypatch):
+    monkeypatch.setenv(planner_http.TOKEN_ENV, " tok-1 ")
+    monkeypatch.delenv(planner_http.TOKEN_FILE_ENV, raising=False)
+    seen = _Seen()
+    out, err = [], []
+    code = milestone_gds6.run("packet", _planner("http://gds6.invalid"), {"run": "run.a"},
+                              out.append, err.append, opener=seen)
+    assert code == 0
+    assert seen.reqs[0].get_header("Authorization") == "Bearer tok-1"
+    assert "tok-1" not in seen.reqs[0].full_url
+
+
+def test_the_token_file_first_line_is_used_when_the_env_is_empty(monkeypatch, tmp_path):
+    f = tmp_path / "token"
+    f.write_text("tok-file\nignored\n", encoding="utf-8")
+    monkeypatch.delenv(planner_http.TOKEN_ENV, raising=False)
+    monkeypatch.setenv(planner_http.TOKEN_FILE_ENV, str(f))
+    assert planner_http.auth_headers() == {"authorization": "Bearer tok-file"}
+    monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-env")
+    assert planner_http.auth_headers() == {"authorization": "Bearer tok-env"}
+
+
+def test_no_token_sends_no_header(monkeypatch):
+    monkeypatch.delenv(planner_http.TOKEN_ENV, raising=False)
+    monkeypatch.delenv(planner_http.TOKEN_FILE_ENV, raising=False)
+    seen = _Seen()
+    milestone_gds6.run("packet", _planner("http://gds6.invalid"), {"run": "run.a"},
+                       [].append, [].append, opener=seen)
+    assert seen.reqs[0].get_header("Authorization") is None
+
+
+@pytest.mark.parametrize("content", [None, "", "\n"])
+def test_an_unreadable_or_empty_token_file_is_a_usage_error_and_nothing_is_sent(
+        monkeypatch, tmp_path, content):
+    f = tmp_path / "token"
+    if content is not None:
+        f.write_text(content, encoding="utf-8")
+    monkeypatch.delenv(planner_http.TOKEN_ENV, raising=False)
+    monkeypatch.setenv(planner_http.TOKEN_FILE_ENV, str(f))
+    seen = _Seen()
+    err = []
+    code = milestone_gds6.run("packet", _planner("http://gds6.invalid"), {"run": "run.a"},
+                              [].append, err.append, opener=seen)
+    assert code == planner_http.EXIT["usage"] and planner_http.TOKEN_FILE_ENV in err[0]
+    assert seen.reqs == []
+
+
+def test_the_fleet_panel_reads_also_carry_the_token(monkeypatch):
+    monkeypatch.setenv(planner_http.TOKEN_ENV, "tok-2")
+    seen = _Seen()
+    planner_http.get("http://gds6.invalid", "ws", "/api/delivery", opener=seen)
+    assert seen.reqs[0].get_header("Authorization") == "Bearer tok-2"

@@ -28,6 +28,7 @@ v1 exit meanings, first match wins, as gds6-worker.mjs ``judge`` does.
 from __future__ import annotations
 
 import json
+import os
 import re
 import urllib.error
 import urllib.parse
@@ -71,6 +72,41 @@ def _base(server: str, workspace: str) -> str:
     return f"{server}/w/{urllib.parse.quote(str(workspace), safe='')}"
 
 
+#: The machine token a client on another host sends to gds6 (gds6-dypt,
+#: claunch-u5ql1): ``Authorization: Bearer <token>``. The value comes from the
+#: environment of the calling session -- the spec and the epic never carry it,
+#: and a server URL with credentials stays refused (:func:`_base`).
+TOKEN_ENV = "CLAUNCH_PLANNER_TOKEN"
+#: Or a file whose first line is the token (a host keeps it out of the shell's
+#: environment). :data:`TOKEN_ENV` wins when both are set.
+TOKEN_FILE_ENV = "CLAUNCH_PLANNER_TOKEN_FILE"
+
+
+class TokenError(ValueError):
+    """:data:`TOKEN_FILE_ENV` names a file that cannot be read or is empty --
+    a setup error, never sent as an anonymous call."""
+
+
+def auth_headers(environ=None) -> Dict[str, str]:
+    """``{"authorization": "Bearer <token>"}`` from :data:`TOKEN_ENV` or the
+    first line of :data:`TOKEN_FILE_ENV`, else ``{}`` (a same-host call needs
+    no token)."""
+    env = os.environ if environ is None else environ
+    token = str(env.get(TOKEN_ENV) or "").strip()
+    path = str(env.get(TOKEN_FILE_ENV) or "").strip()
+    if not token and path:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                token = (fh.readline() or "").strip()
+        except OSError as exc:
+            raise TokenError(f"{TOKEN_FILE_ENV}={path}: {exc.strerror or exc}") from None
+        if not token:
+            raise TokenError(f"{TOKEN_FILE_ENV}={path}: the first line is empty")
+    if any(c in token for c in "\r\n"):
+        raise TokenError(f"{TOKEN_ENV}: the token spans more than one line")
+    return {"authorization": f"Bearer {token}"} if token else {}
+
+
 Opener = Callable[[urllib.request.Request, float], object]
 
 
@@ -79,6 +115,9 @@ def _open(req: urllib.request.Request, timeout: float):
 
 
 def _request(req: urllib.request.Request, timeout: float, opener: Opener) -> dict:
+    for key, value in auth_headers().items():
+        if not req.has_header(key.capitalize()):
+            req.add_header(key.capitalize(), value)
     try:
         with opener(req, timeout) as res:  # type: ignore[attr-defined]
             text = res.read().decode("utf-8", "replace")
@@ -175,9 +214,13 @@ def delivery_link(public: str, workspace: str, frame: str) -> str:
 def _owned(run: dict, row: dict) -> bool:
     """Whether a run of the frame is this scope's: started from its worker's
     scope worktree (``…/scope-<id>``, milestone-scope-v2's rebase) or on its
-    branch. A run someone opened on the same frame by hand is not."""
+    branch. A run someone opened on the same frame by hand is not. Under
+    planner contract v3 the run's root is gds6's own clone, so a scope run on
+    another host is known by its work branch ``scope/<id>`` (claunch-u5ql1)."""
     root = str(run.get("root") or "").rstrip("/")
     if root and root.rsplit("/", 1)[-1] == f"scope-{row['id']}":
+        return True
+    if run.get("branch") == f"scope/{row['id']}":
         return True
     return bool(row.get("branch")) and run.get("branch") == row.get("branch")
 
