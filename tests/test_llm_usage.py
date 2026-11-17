@@ -16,6 +16,7 @@ from collections import OrderedDict
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
+import pytest
 from aiohttp import web as aioweb
 from aiohttp.test_utils import TestServer, make_mocked_request
 
@@ -671,6 +672,32 @@ def test_a_now_before_the_last_line_reads_the_window_afresh():
     # line cannot come from them: the line stamped after it must not count.
     out = llm_usage.overview("today", now=now - 30)
     assert out["totals"]["input"] == 5 and out["totals"]["calls"] == 1
+
+
+@pytest.fixture
+def new_york_tz(monkeypatch):
+    """The process's local zone set to one with DST; the KST default has none,
+    so the day bounds across a change were never exercised."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is POSIX-only")
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize("start", ["2026-10-31T20:00:00-04:00",   # DST ends 11-01
+                                   "2026-03-07T20:00:00-05:00"])  # DST starts 03-08
+def test_day_labels_match_the_local_date_across_a_dst_change(new_york_tz, start):
+    from zoneinfo import ZoneInfo
+    t0 = datetime.fromisoformat(start).timestamp()
+    stamps = [t0 + 300 * n for n in range(12 * 30)]  # 30 hours in 5-minute steps
+    local, zoned = llm_usage._Days(), llm_usage._Days(ZoneInfo("America/New_York"))
+    for ts in stamps:
+        want = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+        assert local(ts) == want, datetime.fromtimestamp(ts).isoformat()
+        assert zoned(ts) == want
 
 
 def test_the_session_rows_are_capped_and_the_total_kept(monkeypatch):

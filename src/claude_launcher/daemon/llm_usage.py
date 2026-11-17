@@ -324,16 +324,20 @@ class _Days:
 
     def __call__(self, ts: float) -> str:
         if not (self.lo <= ts < self.hi):
-            here = datetime.fromtimestamp(ts, self.zone).astimezone(self.zone)
-            first = here.replace(hour=0, minute=0, second=0, microsecond=0)
-            # The next midnight is found from an instant inside the next day,
-            # so a DST change between the two takes that day's own offset.
-            later = datetime.fromtimestamp(first.timestamp() + 26 * 3600, self.zone)
-            nxt = later.astimezone(self.zone).replace(hour=0, minute=0, second=0,
-                                                      microsecond=0)
-            self.lo, self.hi = first.timestamp(), nxt.timestamp()
-            self.label = first.strftime("%Y-%m-%d")
+            day = datetime.fromtimestamp(ts, self.zone).date()
+            # Both bounds come from the calendar date. Shifting the instant's
+            # own offset to midnight is wrong on a DST change day: with
+            # zone=None astimezone() yields a fixed offset, so the change day's
+            # midnight was placed an hour off (review of claunch-cuc7d).
+            self.lo = self._midnight(day)
+            self.hi = self._midnight(day + timedelta(days=1))
+            self.label = day.strftime("%Y-%m-%d")
         return self.label
+
+    def _midnight(self, day) -> float:
+        if self.zone is None:
+            return time.mktime((day.year, day.month, day.day, 0, 0, 0, 0, 0, -1))
+        return datetime(day.year, day.month, day.day, tzinfo=self.zone).timestamp()
 
 
 def fold(lines: Iterable[dict], zone: Optional[tzinfo] = None) -> Dict[tuple, list]:
