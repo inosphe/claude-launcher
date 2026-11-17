@@ -1456,6 +1456,8 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     ];
     const qcalls = [];
     let listDown = false;
+    let releaseAnswer;
+    let answerWait = new Promise((resolve) => { releaseAnswer = resolve; });
     const qapi = async (p, opts = {}) => {
       qcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       if (listDown && p.startsWith("/api/threads?session=")) return {ok: false, status: 503, json: async () => ({error: "down"})};
@@ -1465,6 +1467,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...askT}], open: 1, agent_seq: 0};
       else if (p.startsWith("/api/threads/th-q?")) doc = {thread: {...askT}, messages: askMsgs()};
       else if (p.endsWith("/answer")) {
+        if (answerWait) await answerWait;
         answered = {decision: "approve", text: "go", at: "2026-10-21T00:00:02+00:00"};
         askT.updated_at = `answered ${qcalls.length}`;   // an entry changed in place
         doc = {message: askMsgs()[1]};
@@ -1485,6 +1488,12 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     const btns = ask.querySelectorAll(".th-ask-btn");
     assert.deepEqual(btns.map((b) => b.textContent), ["승인", "거절"]);
     btns[0].fire("click");
+    assert.ok(qh.querySelectorAll(".th-ask-btn").every((b) => b.disabled && b.textContent === "전송 중…"),
+              "ordinary ask answers immediately show the pending state");
+    assert.ok(qh.querySelectorAll(".th-ask-withdraw").every((b) => b.disabled),
+              "withdrawal controls are disabled while answering");
+    releaseAnswer();
+    answerWait = null;
     await settle();
     assert.deepEqual(qcalls.find((c) => c[1].endsWith("/answer")),
                      ["POST", "/api/threads/th-q/asks/3/answer", {decision: "approve", text: "go"}]);
@@ -1521,21 +1530,25 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
      redraws the entry as withdrawn -- no answer buttons left. */
   {
     let withdrawal = null;
+    let askType = "approve";
     const wT = {id: "th-w", session: "s1", title: "Withdraw?", status: "open", last_seq: 2,
                 last: {author: "agent", body: "이대로 할까요?"}};
     const wMsgs = () => [
       {seq: 1, author: "user", body: "준비됐습니다", at: "2026-11-01T00:00:00+00:00"},
       {seq: 2, author: "agent", kind: "ask", body: "이대로 할까요?",
        at: "2026-11-01T00:00:01+00:00",
-       data: {type: "approve", choices: [], answer: null, withdrawal}},
+       data: {type: askType, choices: [], answer: null, withdrawal}},
     ];
     const wcalls = [];
+    let releaseWithdrawal;
+    let withdrawalWait = new Promise((resolve) => { releaseWithdrawal = resolve; });
     const wapi = async (p, opts = {}) => {
       wcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...wT}], open: 1, agent_seq: 0};
       else if (p.startsWith("/api/threads/th-w?")) doc = {thread: {...wT}, messages: wMsgs()};
       else if (p.endsWith("/withdraw")) {
+        if (withdrawalWait) await withdrawalWait;
         const body = JSON.parse(opts.body);
         withdrawal = {kind: body.kind, text: body.text || null, at: "2026-11-01T00:00:02+00:00"};
         wT.updated_at = `withdrawn ${wcalls.length}`;
@@ -1552,11 +1565,22 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.ok(cancel && cancel.textContent === "질문 취소", "the ask offers 취소");
     assert.ok(rediscuss && rediscuss.textContent === "재논의 요청", "and 재논의 요청");
     assert.ok(rediscuss.disabled, "재논의 needs a comment first");
+    bubble.querySelector(".th-ask-note").value = "   ";
+    bubble.querySelector(".th-ask-note").fire("input");
+    assert.ok(rediscuss.disabled, "whitespace does not enable 재논의");
     bubble.querySelector(".th-ask-note").value = "다시 설계해 주세요";
     bubble.querySelector(".th-ask-note").fire("input");
-    P.mount(wh, "s1", {api: wapi, storageKey: "wk"});
-    await settle();
+    assert.ok(!rediscuss.disabled, "typing a reason immediately enables 재논의");
+    bubble.querySelector(".th-ask-note").value = "";
+    bubble.querySelector(".th-ask-note").fire("input");
+    assert.ok(rediscuss.disabled, "clearing the reason disables 재논의 again");
+    bubble.querySelector(".th-ask-note").value = "다시 설계해 주세요";
+    bubble.querySelector(".th-ask-note").fire("input");
     wh.querySelector(".th-ask-rediscuss").fire("click");
+    assert.ok(wh.querySelectorAll(".th-ask-withdraw").every((b) => b.disabled && b.textContent === "전송 중…"),
+              "withdrawal immediately shows the pending state");
+    releaseWithdrawal();
+    withdrawalWait = null;
     await settle();
     assert.deepEqual(wcalls.find((c) => c[1].endsWith("/withdraw")),
                      ["POST", "/api/threads/th-w/asks/2/withdraw",
@@ -1576,6 +1600,23 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.deepEqual(wcalls.filter((c) => c[1].endsWith("/withdraw")).pop(),
                      ["POST", "/api/threads/th-w/asks/2/withdraw", {kind: "cancel"}]);
     assert.ok(wh.querySelector(".th-ask-withdrawn").text().includes("질문 취소"));
+    P.unmount();
+
+    // A free-text answer has the same live empty/non-empty rule.
+    withdrawal = null;
+    askType = "text";
+    wT.updated_at = "text question";
+    P.mount(wh, "s1", {api: wapi, storageKey: "wk-text"});
+    await settle();
+    const textField = wh.querySelector(".th-ask-note");
+    const send = wh.querySelector(".th-ask-btn");
+    assert.ok(send.disabled, "empty text answer is disabled");
+    textField.value = "답변";
+    textField.fire("input");
+    assert.ok(!send.disabled, "typing immediately enables text answer");
+    textField.value = "  ";
+    textField.fire("input");
+    assert.ok(send.disabled, "whitespace disables text answer");
     P.unmount();
   }
 
