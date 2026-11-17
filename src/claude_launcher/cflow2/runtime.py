@@ -249,6 +249,9 @@ class Run:
         #: Questions closed without an answer (timeout hop, cancellation,
         #: abstention): their responders are told after the lock is released.
         self.withdrawals: List[Dict[str, Any]] = []
+        #: Responders whose deadline nears (``ask.remind_before``,
+        #: claunch-yfgz4): reminded after the lock is released.
+        self.reminders: List[Dict[str, Any]] = []
         #: Work that must happen after this run's lock is released (verify
         #: jobs, a nested run's result for its parent).
         self.after: List[Callable[[], Any]] = []
@@ -287,6 +290,10 @@ class Run:
             pending, self.withdrawals = self.withdrawals, []
             sender = driver_of(self.state)
             self.after.append(lambda: _send_withdrawals(pending, sender))
+        if self.reminders:
+            due, self.reminders = self.reminders, []
+            sender = driver_of(self.state)
+            self.after.append(lambda: _send_reminders(due, sender))
 
     def run_after(self) -> None:
         """Run the work queued for after the lock (best effort)."""
@@ -7550,6 +7557,11 @@ def _ask_spec(node: ir.Node) -> Dict[str, Any]:
         "default_option": raw.get("default_option") or (default or None),
         "timeout": float(raw["timeout"]) if raw.get("timeout") else None,
         "timeout_param": raw.get("timeout_param"),
+        # What happens as a routed responder's deadline nears (claunch-yfgz4):
+        # charts compiled before these keys existed carry neither, and an ask
+        # that declares neither behaves exactly as before.
+        "remind_before": float(raw["remind_before"]) if raw.get("remind_before") else None,
+        "extend": _ask_extend_spec(raw.get("extend")),
         "on_decline": raw.get("on_decline") or ASK_DECLINED,
         "on_unroutable": raw.get("on_unroutable") or None,
         "urgent": raw.get("urgent") is True,
@@ -7563,6 +7575,13 @@ def _ask_spec(node: ir.Node) -> Dict[str, Any]:
         "criteria_param": raw.get("criteria_param"),
         "options": list(options) if options else None,
     }
+
+
+def _ask_extend_spec(raw: Any) -> Optional[Dict[str, Any]]:
+    """``ask.extend`` as stored by the frontend, or ``None``."""
+    if not isinstance(raw, dict) or not raw.get("max") or not raw.get("seconds"):
+        return None
+    return {"max": int(raw["max"]), "seconds": float(raw["seconds"])}
 
 
 def _ask_criteria_value(raw: Any, errors: List[str]) -> List[str]:
@@ -8047,6 +8066,7 @@ def _open_ask(r: Run, iid: str, node: ir.Node) -> None:
         "prompt": render(spec["prompt"], r.env(iid)),
         "from": spec["from"], "otherwise": spec["otherwise"],
         "default_option": spec["default_option"], "timeout": spec["timeout"],
+        "remind_before": spec.get("remind_before"), "extend": spec.get("extend"),
         "on_decline": None if spec["options"] else spec["on_decline"],
         "on_unroutable": spec.get("on_unroutable"), "urgent": bool(spec.get("urgent")),
         "criteria": list(spec.get("criteria") or []),
@@ -8596,7 +8616,10 @@ def _expire_asks(r: Run) -> bool:
     for rec in list((r.state.get("asks") or {}).values()):
         if rec.get("status") != "open" or rec.get("resolution") != RES_ASKED:
             continue
-        if rec.get("deadline") is None or r.now < float(rec["deadline"]):
+        if rec.get("deadline") is None:
+            continue
+        if r.now < float(rec["deadline"]):
+            _ask_remind(r, rec)
             continue
         who = [e.get("handle") or e.get("session") for e in rec.get("asked") or []]
         r.emit("ask_timeout", ask=rec["id"], node=rec["node"], instance=rec["instance"],
@@ -8606,6 +8629,137 @@ def _expire_asks(r: Run) -> bool:
                               f"{float(rec.get('timeout') or 0):g}s")
         moved = True
     return moved
+
+
+def _ask_remind(r: Run, rec: Dict[str, Any]) -> None:
+    """``ask.remind_before`` (claunch-yfgz4): once fewer than that many
+    seconds of an asked group's deadline remain, the responders who have not
+    abstained get one reminder. Answering closes the ask, so whoever is left
+    in ``asked`` has not answered. ``rec['reminded']`` holds who was reminded
+    for the current deadline; routing and an extension clear it.
+
+    A reminder is a notice, not a move: it does not count toward the clock's
+    moves, so it wakes nobody but the responders it goes to."""
+    before = rec.get("remind_before")
+    if not before or not rec.get("timeout") or float(before) >= float(rec["timeout"]):
+        return  # undeclared, or a param-given timeout shorter than the window
+    remaining = float(rec["deadline"]) - r.now
+    if remaining >= float(before):
+        return
+    done = set(rec.get("reminded") or []) | set(rec.get("abstained") or [])
+    due = [dict(e) for e in rec.get("asked") or [] if e.get("session") not in done]
+    if not due:
+        return
+    rec["reminded"] = list(rec.get("reminded") or []) + [e.get("session") for e in due]
+    r.emit("ask_reminded", ask=rec["id"], node=rec["node"], instance=rec["instance"],
+           to=[e.get("handle") for e in due], remaining=round(remaining),
+           deadline=rec["deadline"])
+    if not rec.get("mesh"):
+        return
+    ext = rec.get("extend") or {}
+    r.reminders.append({
+        "ask": rec["id"], "instance": rec.get("instance"), "node": rec.get("node"),
+        "label": rec.get("label"), "workflow": r.state.get("workflow"),
+        "mesh": rec.get("mesh"), "pending": due, "remaining": remaining,
+        "options": [o["name"] for o in _ask_choices(rec)],
+        "extend": ({"seconds": ext.get("seconds"),
+                    "left": int(ext.get("max") or 0) - int(rec.get("extensions") or 0)}
+                   if ext else None),
+    })
+
+
+#: ``(item, sender=...)`` -- how reminders go out; ``None`` is
+#: :func:`.asks.default_remind` (the mesh). Tests replace it.
+REMIND_FN: Optional[Callable[..., Any]] = None
+
+
+def _send_reminders(items: List[Dict[str, Any]], sender: str) -> None:
+    fn = REMIND_FN
+    if fn is None:
+        from . import asks as asks_mod
+        fn = asks_mod.default_remind
+    for item in items:
+        try:
+            fn(item, sender=sender)
+        except Exception:  # noqa: BLE001 - a notice; the state is recorded
+            pass
+
+
+def extend_ask(ask_id: str, reason: Optional[str], seconds: Optional[float] = None, *,
+               by_session: str, cwd: Optional[str] = None, scope: Optional[str] = None,
+               now: Optional[float] = None) -> Dict[str, Any]:
+    """A responder asks for more time on a question it was asked
+    (``flow_ask_extend``, claunch-yfgz4).
+
+    Granted inside the ask's declared ``extend`` bounds without anyone's
+    approval: at most ``extend.max`` requests per routing and at most
+    ``extend.seconds`` each. ``reason`` is required and journaled
+    (``ask_extended``). The caller's identity is its session, read by the MCP
+    layer from the environment, and it must be one of the responders the
+    question is with -- not the run's own session, not one that abstained.
+    Anything else is refused and nothing changes."""
+    receipt: Dict[str, Any] = {}
+
+    def op(r: Run) -> None:
+        rec = (r.state.get("asks") or {}).get(ask_id)
+        if r.status not in LIVE_STATUSES or not rec or rec.get("status") != "open" \
+                or rec.get("resolution") != RES_ASKED or rec.get("deadline") is None:
+            raise FlowError(
+                f"request {ask_id!r} has no deadline of yours to extend -- it was answered, "
+                f"it moved on to another responder or a person, or the run left the task. "
+                f"Nothing was changed")
+        session = str(by_session or "").strip()
+        if not session:
+            raise FlowError("this call carries no session identity, so it cannot be "
+                            "attributed; ask from a managed session")
+        if session in (driver_of(r.state), str(r.state.get("scope") or "")):
+            raise FlowError("this is your own run's question -- only the responder it was "
+                            "asked of may ask for more time")
+        mine = [e for e in rec.get("asked") or [] if e.get("session") == session]
+        if not mine:
+            who = ", ".join(e.get("handle") or "?" for e in rec.get("asked") or []) or "nobody"
+            raise FlowError(f"{session!r} was not asked this -- it is with {who}")
+        if session in (rec.get("abstained") or []):
+            raise FlowError(f"you already abstained on {ask_id}; there is nothing to extend")
+        why = str(reason or "").strip()
+        if not why:
+            raise FlowError("an extension needs a reason: say what you are still checking "
+                            "and why it needs the time")
+        ext = rec.get("extend") or {}
+        if not ext:
+            raise FlowError(f"{ask_id} does not allow extensions (its step declares no "
+                            f"ask.extend); answer it, or abstain if you cannot judge it in "
+                            f"time")
+        used, cap = int(rec.get("extensions") or 0), int(ext.get("max") or 0)
+        if used >= cap:
+            raise FlowError(f"{ask_id} was already extended {used} time(s), the most this "
+                            f"step allows ({cap}); answer it now, or abstain")
+        most = float(ext.get("seconds") or 0)
+        if seconds is None:
+            add = most
+        else:
+            try:
+                add = float(seconds)
+            except (TypeError, ValueError):
+                raise FlowError(f"seconds must be a number, got {seconds!r}") from None
+            if add <= 0 or add > most:
+                raise FlowError(f"seconds must be above 0 and at most {most:g} for {ask_id}")
+        handle = str(mine[0].get("handle") or session)
+        rec["deadline"] = float(rec["deadline"]) + add
+        rec["extensions"] = used + 1
+        # the new deadline gets its own reminder
+        rec["reminded"] = []
+        _ask_sync_approval(r, rec)
+        r.emit("ask_extended", ask=ask_id, node=rec["node"], instance=rec["instance"],
+               by=handle, by_session=session, reason=why, seconds=add,
+               deadline=rec["deadline"], count=rec["extensions"], max=cap)
+        receipt.update({"ask": ask_id, "as": handle, "seconds": add,
+                        "deadline": _iso(rec["deadline"]),
+                        "remaining": round(float(rec["deadline"]) - r.now),
+                        "extensions_used": rec["extensions"], "extensions_max": cap,
+                        "note": "deadline extended; answer with flow_answer before it"})
+    _mutate(cwd, scope, now, op)
+    return receipt
 
 
 def _gate_sweep(r: Run) -> bool:
@@ -8685,6 +8839,10 @@ def ask_apply_route(plans: List[Dict[str, Any]], *, cwd: Optional[str] = None,
                 rec["resolution"] = RES_ASKED
                 rec["deadline"] = r.now + float(rec["timeout"]) if rec.get("timeout") else None
                 rec["retry_at"] = None
+                # A new responder gets its own reminder and its own extensions
+                # (claunch-yfgz4): both are counted per routing, like the
+                # timeout they act on.
+                rec["reminded"], rec["extensions"] = [], 0
                 _ask_sync_approval(r, rec)
                 r.emit("ask_routed", ask=rec["id"], node=rec["node"], instance=rec["instance"],
                        group=rec["group"], mesh=rec.get("mesh"),

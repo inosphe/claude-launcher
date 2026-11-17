@@ -317,6 +317,8 @@ ask:
   on_unroutable: unrouted # 선택. 명단을 읽지 못해 아무도 찾지 못했을 때의 결과 이름
   urgent: true            # 선택. 사람의 응답을 바로 기다리는 승인(기본 false)
   criteria: [deferrable]  # 선택. 이 질문의 알림이 갖는 기준 키워드(기본 없음)
+  remind_before: 300      # 선택. 남은 시간이 300초 미만이면 미응답 응답자에게 재촉 1회
+  extend: {max: 2, seconds: 600}  # 선택. 응답자의 기한 연장 요청 한도
   # options: {pass: {outcome: ok, description: …}, changes: {description: …}}
 ```
 
@@ -358,6 +360,33 @@ ask:
   direct-changes / skip, reason 필수)로 받는다 — 리뷰 없이 지나가는 경우가
   기본값이 아니라 기록된 선택이 된다. 사람의 답은 해소 단계와 관계없이 적용되고,
   질문을 받고 있던 응답자에게는 질문이 닫혔다는 `fyi` 메시지가 간다.
+
+#### 기한 임박 재촉과 응답자의 기한 연장 (claunch-yfgz4)
+
+`remind_before`와 `extend`는 응답자 그룹의 기한(`timeout`)을 다룬다. 둘 다 리터럴
+`timeout`이 있어야 선언할 수 있고, 선언하지 않은 ask의 동작은 바뀌지 않는다.
+
+- `remind_before: N`(초, `0 < N < timeout`): 질문이 응답자에게 나간 뒤(resolution
+  `asked`) 남은 시간이 N초 미만이 되면, 아직 답하지도 기권하지도 않은 응답자에게 메시
+  `say` 메시지를 한 번 보낸다(ref kind `cflow2.ask.reminder`). 본문은 ask id, 남은 초,
+  `flow_answer` 호출 형식, 연장이 남아 있으면 `flow_ask_extend` 호출 형식이다. 저널에는
+  `ask_reminded {ask, to, remaining, deadline}`이 남는다. 판정은 데몬 클럭의 틱(기본
+  10초 간격)에서 하며, 재촉은 런의 이동으로 세지 않으므로 드라이버를 깨우지 않는다.
+  같은 기한에 두 번 보내지 않는다(`rec.reminded`). 질문이 다음 응답자로 라우팅되거나
+  기한이 연장되면 그 기한에 대해 다시 한 번 보낸다.
+- `extend: {max, seconds}`: 질문을 받은 응답자가 MCP `flow_ask_extend {ask_id, reason,
+  seconds?}`로 기한을 늘린다. `reason`은 필수이고 저널 `ask_extended {ask, by,
+  by_session, reason, seconds, deadline, count, max}`에 남는다. `seconds`를 생략하면
+  `extend.seconds`이고, 지정하면 `0 < seconds ≤ extend.seconds`다. 요청 횟수는 질문이
+  응답자에게 라우팅될 때마다 0에서 시작하며 `max`를 넘으면 거절된다. 한도 안의 요청은
+  누구의 승인도 거치지 않고 적용된다 — 드라이버는 그 동안 턴을 끝내고 기다리는
+  단계이고, 사람도 남은 시간 안에 답한다는 보장이 없으므로, 승인은 선언한 한도가
+  대신한다. 호출자는 `CLAUNCH_SESSION`으로 식별되며, 질문을 받은 응답자가 아니거나
+  기권했거나 런 자신의 세션이면 거절된다. 거절은 상태를 바꾸지 않는다.
+- 응답자에게 가는 질문 메시지에 재촉 시점과 연장 방법이 한 줄씩 붙고,
+  `flow_asks`의 항목에 `extensions_left`·`extend_seconds`가 실린다.
+- 예: `improv-worker-v2`의 peer-review는 `timeout: 900`, `remind_before: 300`,
+  `extend: {max: 2, seconds: 600}`이다 — 리뷰어 1인당 기한 상한은 2100초다.
 
 #### 응답자 위계에서 고아 제외 (claunch-u3hmg)
 

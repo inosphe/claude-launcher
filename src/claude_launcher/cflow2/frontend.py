@@ -1025,7 +1025,11 @@ def _narrow_task_marks(ctx: _Ctx, chart: ir.Chart) -> None:
 VERIFY_KEYS = ("run", "command", "timeout")
 ASK_KEYS = ("prompt", "from", "otherwise", "timeout", "on_decline", "options",
             "brief", "format", "choices", "require_reason", "on_unroutable", "urgent",
-            "criteria", "delegate")
+            "criteria", "delegate", "remind_before", "extend")
+#: ``ask.extend`` keys: how far a responder may push the deadline of the
+#: question it was asked (claunch-yfgz4). ``max`` is how many times per
+#: responder the question was routed to, ``seconds`` the most one request adds.
+ASK_EXTEND_KEYS = ("max", "seconds")
 #: ``ask.delegate`` keys: the options a delegated answerer may take
 #: (claunch-vjp4y.2). An agent-side answerer -- the driver's parent session --
 #: sees every option but may only land the ones named here; anything else is
@@ -1190,6 +1194,57 @@ def _ask_urgent(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int
     return value
 
 
+def _ask_deadline_care(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int,
+                       timeout: Optional[float]) -> Dict[str, Any]:
+    """``ask.remind_before`` and ``ask.extend`` (claunch-yfgz4): what happens
+    as a routed responder's deadline nears. Both need the ask's own
+    ``timeout`` -- they act on the deadline it sets -- so an ask that leaves
+    the deadline to a param or has none cannot declare them.
+
+    ``remind_before: N``: once fewer than N seconds of the responder's
+    deadline remain, the responders who have neither answered nor abstained
+    are reminded once (``ask_reminded``). N must be below the timeout, or the
+    reminder would go out with the question.
+
+    ``extend: {max, seconds}``: a responder may ask for more time with a
+    reason (``flow_ask_extend``); each request adds at most ``seconds`` and a
+    responder gets ``max`` of them. Granted without anyone's approval inside
+    those bounds -- the bounds are the approval (design comment on
+    claunch-yfgz4)."""
+    out: Dict[str, Any] = {"remind_before": None, "extend": None}
+    what = f"task {name!r}"
+    if ask.get("remind_before") is not None:
+        n = _number(ctx, file, ask["remind_before"], f"{what}: ask.remind_before", aline)
+        if not n:
+            raise ctx.err(file, aline, f"{what}: ask.remind_before must be above 0")
+        if not timeout:
+            raise ctx.err(file, aline, f"{what}: ask.remind_before needs a literal ask.timeout "
+                          f"-- the reminder is timed against that deadline")
+        if n >= float(timeout):
+            raise ctx.err(file, aline, f"{what}: ask.remind_before ({n:g}) must be below "
+                          f"ask.timeout ({float(timeout):g})")
+        out["remind_before"] = float(n)
+    if ask.get("extend") is not None:
+        spec = _need_map(ctx, file, ask["extend"], f"{what} ask.extend", aline)
+        _check_keys(ctx, file, spec, ASK_EXTEND_KEYS, f"{what} ask.extend")
+        if not timeout:
+            raise ctx.err(file, aline, f"{what}: ask.extend needs a literal ask.timeout -- it "
+                          f"pushes that deadline")
+        for key in ASK_EXTEND_KEYS:
+            if key not in spec:
+                raise ctx.err(file, aline, f"{what}: ask.extend needs {key!r}")
+        count = spec["max"]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise ctx.err(file, aline, f"{what}: ask.extend.max must be a whole number above 0")
+        secs = _number(ctx, file, spec["seconds"], f"{what}: ask.extend.seconds", aline)
+        if not secs:
+            raise ctx.err(file, aline, f"{what}: ask.extend.seconds must be above 0")
+        out["extend"] = {"max": int(count), "seconds": float(secs)}
+    # Only what was declared: an ask without deadline care compiles to the
+    # same chart it did before these keys existed.
+    return {k: v for k, v in out.items() if v is not None}
+
+
 def _ask_criteria(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int,
                   key: str = "ask.criteria") -> list:
     """``ask.criteria``: keywords the step says about its own notice, beyond
@@ -1351,6 +1406,7 @@ def _ask(ctx: _Ctx, file: str, name: str, value: Any, line: int) -> Dict[str, An
         "otherwise": delegate.otherwise,
         "default_option": default,
         "timeout": delegate.timeout,
+        **_ask_deadline_care(ctx, file, name, ask, aline, delegate.timeout),
         "on_decline": on_decline,
         "on_unroutable": _ask_unroutable(ctx, file, name, ask, aline),
         "urgent": _ask_urgent(ctx, file, name, ask, aline),
@@ -2500,6 +2556,8 @@ def _ask_brief(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int)
         "default_option": default,
         "timeout": delegate.timeout,
         "timeout_param": timeout_param,
+        **_ask_deadline_care(ctx, file, name, ask, aline,
+                             None if timeout_param else delegate.timeout),
         "on_decline": None,
         "on_unroutable": _ask_unroutable(ctx, file, name, ask, aline),
         "urgent": _ask_urgent(ctx, file, name, ask, aline),

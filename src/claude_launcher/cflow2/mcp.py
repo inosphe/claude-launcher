@@ -397,6 +397,27 @@ TOOLS = [
         },
     },
     {
+        "name": "flow_ask_extend",
+        "description": (
+            "Ask for more time on a cflow2 question routed to you (an ask2-... id from a "
+            "'decide' message or flow_asks), when you are still checking and its deadline "
+            "is near. Only a step that declares ask.extend allows it; the step bounds how "
+            "many times and how many seconds each, and inside those bounds the extension is "
+            "granted at once. 'reason' is required and journaled in the asking run: say "
+            "what you are still checking. 'seconds' defaults to the most the step allows. "
+            "Your identity is your session; only a responder the question is with may ask."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ask_id": {"type": "string"},
+                "reason": {"type": "string", "description": "what you are still checking and why it needs the time; journaled"},
+                "seconds": {"type": "number", "description": "how much to add (default: the most the step allows)"},
+            },
+            "required": ["ask_id", "reason"],
+        },
+    },
+    {
         "name": "flow_asks",
         "description": (
             "cflow2 questions waiting on this session's answer (from other sessions' "
@@ -1033,6 +1054,13 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
             return v1_engine.answer_ask(ask_id, decision, args.get("reason"),
                                         by_session=session)
         return asks.answer_by_id(ask_id, decision, args.get("reason"),
+                                 by_session=session)
+    if name == "flow_ask_extend":
+        from . import asks
+
+        seconds = args.get("seconds")
+        return asks.extend_by_id(str(args.get("ask_id") or "").strip(), args.get("reason"),
+                                 None if seconds in (None, "") else seconds,
                                  by_session=session)
     if name == "flow_asks":
         from . import asks
