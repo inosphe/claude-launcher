@@ -698,7 +698,7 @@ def test_parse_skips_names_each_skipped_node_and_its_reason(tmp_path):
     report = tmp_path / "out" / "junit.xml"
     subprocess.run(
         [sys.executable, "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider",
-         f"--rootdir={tmp_path}", f"--basetemp={tmp_path / 'bt'}"],
+         "-p", "no:claunch_window", f"--rootdir={tmp_path}", f"--basetemp={tmp_path / 'bt'}"],
         cwd=str(tmp_path), env=sweep.junit_env(dict(os.environ), report),
         capture_output=True,
     )
@@ -753,7 +753,7 @@ def test_the_sweep_receipt_names_what_was_skipped(repo, receipts):
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "suite")
     command = (f'"{sys.executable}" -m pytest tests -q -p no:cacheprovider '
-               f'--basetemp="{(repo.parent / "bt").as_posix()}"')
+               f'-p no:claunch_window --basetemp="{(repo.parent / "bt").as_posix()}"')
     assert _run(repo, receipts, "--command", command) == 0
     commit = _git(repo, "rev-parse", "master").strip()
     receipt = json.loads(
