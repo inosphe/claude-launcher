@@ -113,53 +113,29 @@ def test_a_refusal_reason_reaches_the_caller(monkeypatch):
         test_window.acquire("targeted", wait=0)
 
 
-def test_targeted_fallback_holds_one_of_a_fixed_number_of_slots(monkeypatch, capsys):
-    """Daemon down: targeted runs are still capped, by slot lock files."""
+def test_daemon_unavailable_does_not_start_a_fallback(monkeypatch):
     monkeypatch.setattr(test_window.daemon_client, "connect", lambda: None)
-    grants = [
+    for cls in ("targeted", "sweep"):
+        with pytest.raises(test_window.WindowUnavailable, match="daemon test window unavailable"):
+            test_window.acquire(cls, wait=0)
+
+
+def test_acquire_failure_does_not_start_a_fallback(monkeypatch):
+    class Failed(_Client):
+        def post(self, path, body, **kwargs):
+            raise test_window.daemon_client.DaemonClientError("offline")
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: Failed())
+    with pytest.raises(test_window.WindowUnavailable, match="offline"):
         test_window.acquire("targeted", wait=0)
-        for _ in range(test_window.FALLBACK_TARGETED_SLOTS)
-    ]
-    try:
-        assert all(g.source == "fallback" for g in grants)
-        assert "slot lock" in capsys.readouterr().err
-        with pytest.raises(test_window.WindowUnavailable, match="slots are held"):
-            test_window.acquire("targeted", wait=0)
-    finally:
-        for grant in grants:
-            grant.release()
-    test_window.acquire("targeted", wait=0).release()
 
 
-def test_sweep_fallback_excludes_fallback_targeted_runs(monkeypatch):
-    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: None)
-    targeted = test_window.acquire("targeted", wait=0)
-    try:
-        # A slot is taken, so the sweep cannot collect every slot lock.
-        with pytest.raises(test_window.WindowUnavailable):
-            test_window.acquire("sweep", wait=0)
-    finally:
-        targeted.release()
-    sweep = test_window.acquire("sweep", wait=0)
-    try:
-        with pytest.raises(test_window.WindowUnavailable):
-            test_window.acquire("targeted", wait=0)
-    finally:
-        sweep.release()
-    # A failed sweep attempt kept nothing: the slots are all free again.
-    test_window.acquire("sweep", wait=0).release()
-
-
-def test_sweep_fallback_is_an_os_lock(monkeypatch):
-    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: None)
-    first = test_window.acquire("sweep", wait=0)
-    try:
-        with pytest.raises(test_window.WindowUnavailable):
-            test_window.acquire("sweep", wait=0)
-    finally:
-        first.release()
-    again = test_window.acquire("sweep", wait=0)
-    again.release()
+def test_await_failure_does_not_start_a_fallback(monkeypatch):
+    class Failed(_Client):
+        def post(self, path, body, **kwargs):
+            raise test_window.daemon_client.DaemonClientError("offline")
+    monkeypatch.setattr(test_window.time, "sleep", lambda _: None)
+    with pytest.raises(test_window.WindowUnavailable, match="while waiting"):
+        test_window._await_borrowed(Failed(), {"grant_id": "g"}, "targeted", None, 0, 10, 0)
 
 
 def test_operator_override_is_reported(monkeypatch, capsys):

@@ -1,15 +1,7 @@
 """Client-side acquisition for the machine test window.
 
-The daemon is the primary arbiter.  When the daemon or the endpoint is
-unavailable both classes fall back to OS file locks, so callers on this
-version still respect the window during a deployment (claunch-8kald):
-
-* a targeted run takes one of ``FALLBACK_TARGETED_SLOTS`` slot locks -- the
-  shared capacity is a fixed number of files, one per slot;
-* a sweep takes the sweep lock and then every slot lock, so it excludes the
-  fallback targeted runs the way the daemon's sweep excludes granted ones.
-  It keeps each slot it wins while it waits for the rest, so rotating
-  targeted runs cannot starve it.
+The daemon arbitrates all guarded runs. When it is unavailable, acquisition
+fails: independent file locks cannot account for existing daemon grants.
 
 ``CLAUNCH_WINDOW=off`` disables the guard only in an operator shell. Inside a
 managed session (``$CLAUNCH_SESSION`` set) it is ignored with a warning: the
@@ -135,7 +127,7 @@ class WindowGrant:
             if self._client is not None and self.grant_id:
                 self._client.post(
                     "/api/window/release",
-                    {"grant_id": self.grant_id},
+                    {"grant_id": self.grant_id, "owner_pid": os.getpid()},
                     timeout=5.0,
                 )
         except (daemon_client.DaemonClientError, OSError) as exc:
@@ -177,7 +169,7 @@ def acquire(
     borrow_args: Optional[Sequence[str]] = None,
     borrow_cwd: Optional[str] = None,
 ) -> WindowGrant:
-    """Acquire a daemon grant, or the documented deployment fallback.
+    """Acquire a daemon grant or fail if the daemon is unavailable.
 
     ``workers`` is the xdist width the run wants (0 = the class ceiling); a
     run that will not use xdist should say 1, so the machine's worker budget
@@ -270,7 +262,7 @@ def acquire(
         except daemon_client.DaemonClientError as exc:
             if priority < 0:
                 raise WindowUnavailable("background tests require the daemon priority queue") from exc
-            return _fallback(cls, owner, started, wait, reason=str(exc))
+            raise WindowUnavailable(f"daemon test window unavailable: {exc}") from exc
         if result.get("borrowed"):
             result = _await_borrowed(client, result, cls, owner, started, wait, priority)
             if isinstance(result, WindowGrant):
@@ -306,7 +298,7 @@ def acquire(
 
     if priority < 0:
         raise WindowUnavailable("background tests require the daemon priority queue")
-    return _fallback(cls, owner, started, wait, reason="daemon unavailable")
+    raise WindowUnavailable("daemon test window unavailable")
 
 
 # ---- remote borrowing (claunch-ohsyx) --------------------------------------- #
@@ -465,8 +457,7 @@ def _await_borrowed(client, answer: dict, cls: str, owner: Optional[str],
                 continue
             if priority < 0:
                 raise WindowUnavailable("background tests require the daemon priority queue") from exc
-            left = max(0.0, wait - (time.monotonic() - started))
-            return _fallback(cls, owner, started, left, reason=str(exc))
+            raise WindowUnavailable(f"daemon test window unavailable while waiting: {exc}") from exc
         if answer.get("remote"):
             raise RemoteResult(answer["remote"])
         if answer.get("pending"):

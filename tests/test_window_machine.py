@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -64,6 +65,51 @@ def _dead_pid() -> int:
 
 def _session(name: str):
     return SimpleNamespace(sdef=SimpleNamespace(name=name))
+
+
+def test_live_bound_grant_requires_owner_for_manual_release(tmp_path):
+    async def run():
+        manager = _Manager(a=False)
+        w = _make(tmp_path / "window.json", manager=manager)
+        grant = await w.acquire("targeted", session="a", pid=os.getpid(), bound=True)
+        gid = grant["grant_id"]
+        assert not w.release(gid, protect_live=True)
+        assert w.release_session("a", protect_live=True) == 0
+        manager.states["a"] = True
+        w.session_exited(_session("a"))
+        assert w.status()["holders"]
+        assert w.release(gid, owner_pid=os.getpid(), protect_live=True)
+    asyncio.run(run())
+
+
+def test_shared_state_lock_serializes_threads(tmp_path):
+    w = _make(tmp_path / "window.json")
+    entered = threading.Event()
+    release = threading.Event()
+    second = threading.Event()
+
+    def first():
+        with w._locked():
+            entered.set()
+            release.wait(5)
+
+    def other():
+        with w._locked():
+            second.set()
+
+    one = threading.Thread(target=first)
+    two = threading.Thread(target=other)
+    one.start()
+    try:
+        assert entered.wait(5)
+        two.start()
+        assert not second.wait(0.1)
+    finally:
+        release.set()
+        one.join(5)
+        if two.ident is not None:
+            two.join(5)
+    assert second.is_set()
 
 
 # --------------------------------------------------------------------------- #
