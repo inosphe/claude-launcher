@@ -838,7 +838,8 @@ function jumpMarks(m, by) {
     const runs = [];
     for (const p of list) {
       const run = runs[runs.length - 1];
-      if (run && p.g.first.x - run[run.length - 1].g.first.x <= gap) run.push(p); else runs.push([p]);
+      // ?densegap=0 turns condensing off: two groups that share a node are 0 px apart
+      if (run && gap > 0 && p.g.first.x - run[run.length - 1].g.first.x <= gap) run.push(p); else runs.push([p]);
     }
     // two condensed marks whose texts would touch are one
     for (let k = runs.length - 1; k > 0; k--) {

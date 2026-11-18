@@ -72,6 +72,8 @@ const EVENTS = [
   ev(T + 2080, "session.open", "e"),
   ...["v1", "v2", "v3", "v4", "v5", "v6"].map((s, i) => kid(T + 2100 + i, s)),
   ev(T + 2106, "session.open", "a"),
+  // a move of exactly JUMP_ROWS rows (a -> v2): the boundary is a jump
+  ev(T + 2200, "session.open", "v2"),
 ];
 const EDGES = [
   { at: T + 1, from: "session:a", rel: "spawned", to: "session:b", src: "code", conf: null },
@@ -266,6 +268,10 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
       drawn.push({ x: (x0 + x1) / 2, y0: Math.min(y0, y1), y1: Math.max(y0, y1) });
     }
     assert.ok(M.jumps.some(([f, t, r]) => f === "v5" && t === "v6" && r === 1), "the short move that would make the line too long is a jump");
+    // 경계: 정확히 JUMP_ROWS행 떨어진 단일 이동도 꺾임 표지 한 쌍이다(사용자 결정값 5행)
+    assert.deepEqual(M.jumps.filter(([f, t]) => f === "a" && t === "v2"), [["a", "v2", JR]], "a move of exactly JUMP_ROWS rows is a jump");
+    assert.ok(await page.$('svg.tree-svg [data-session="a"][data-to="v2"][data-rows="5"]'), "the leaving row has a mark to v2");
+    assert.ok(await page.$('svg.tree-svg [data-session="v2"][data-to="a"][data-rows="5"]'), "the arriving row has a mark back to a");
     assert.ok(M.jumps.filter(([, , r]) => r >= JR).length >= 20, "the alternation's moves are jumps");
     // 이어진 세로선은 ±JUMP_X 안의 한 x에서만 센다. 행을 차례로 훑으며 x가 2·JUMP_X 넘게
     // 밀리는 사슬은 경로로 보고 세지 않는다(th-ae189f m-266c9171).
@@ -302,7 +308,7 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
 
     // 6. condensed marks: a's two runs, only marks with no room for text
     const dense = await page.$$eval("g.jump-dense", (ds) => ds.map((g) => [g.dataset.session, g.dataset.groups, g.dataset.n, g.querySelector(".dense-text").textContent]));
-    assert.deepEqual(dense, [["a", "5", "10", "⋯ ×10"], ["a", "5", "10", "⋯ ×10"]]);
+    assert.deepEqual(dense, [["a", "5", "9", "⋯ ×9"], ["a", "5", "9", "⋯ ×9"]]);
     // with no condensing the same marks stand alone, without text
     const bare = new Set(await (async () => {
       const pp = await open(ctx, "?range=1&densegap=0");
