@@ -71,7 +71,11 @@ globalThis.ChatFilter = (() => {
   return { DEFAULT, parse, load, save, groupOf, shows, onlyOf, visibleBlocks, keyOf };
 })();
 
-globalThis.ChatMode = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `ChatMode.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function ChatModeModule(deps) {
   "use strict";
   const POLL_MS = 1500;
   const LIMIT_START = 300;     // records read from the end; the daemon's RECORDS_DEFAULT
@@ -387,4 +391,6 @@ globalThis.ChatMode = (() => {
   }
   function unmount() { if (view) view.stop(); view = null; if (el) el.remove(); el = host = null; name = ""; }
   return { mount, unmount, renderMessage, toolSummary };
-})();
+}
+globalThis.ChatMode = ChatModeModule();
+globalThis.ChatMode.create = (deps) => ChatModeModule(deps);

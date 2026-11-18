@@ -95,7 +95,11 @@
    daemon answers, and the read that follows is only what came after it. The
    thread list is drawn a page at a time too (PAGE_THREADS), growing as the
    column is scrolled or by 「쓰레드 더 보기」. */
-globalThis.ThreadsPane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `ThreadsPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function ThreadsPaneModule(deps) {
   "use strict";
   const POLL_MS = 3000;
   const REMEMBER = 64;       // sessions whose last-shown thread is kept
@@ -2823,4 +2827,6 @@ globalThis.ThreadsPane = (() => {
   return {mount, unmount, remotePath: (path, body, where) => { const was = remote; remote = where; try { return remotePath(path, body); } finally { remote = was; } }, refresh: () => host && load(), select, focus, compose, composeQuote: composeFrom, excerpt, unseen, speaker, guestTags, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
           imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY,
           GATE_FOLD_KEY, gateSettled, gateFoldedOnArrival, gateFoldSet, gateFoldRemember};
-})();
+}
+globalThis.ThreadsPane = ThreadsPaneModule();
+globalThis.ThreadsPane.create = (deps) => ThreadsPaneModule(deps);

@@ -575,7 +575,11 @@ async function planRequest(path, method = "GET", body) {
   return result;
 }
 
-globalThis.PlanPane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `PlanPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function PlanPaneModule(deps) {
   let view = null, el = null, host = null, name = "";
   function mount(target, session, opts = {}) {
     if (view && host === target && name === session && target.contains(el)) return;
@@ -587,4 +591,6 @@ globalThis.PlanPane = (() => {
   }
   function unmount() { if (view) view.stop(); view = null; if (el) el.remove(); el = host = null; name = ""; }
   return {mount, unmount, _view: () => view};
-})();
+}
+globalThis.PlanPane = PlanPaneModule();
+globalThis.PlanPane.create = (deps) => PlanPaneModule(deps);

@@ -615,7 +615,11 @@ globalThis.SimPage = makeSimView({
 
 /* The terminal's split pane (app.js syncSplitPane): one view at a time,
    bound to the session the terminal shows. */
-globalThis.SimPane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `SimPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function SimPaneModule(deps) {
   let view = null, el = null, host = null, name = "";
   function mount(target, session) {
     if (view && host === target && name === session && target.contains(el)) return;
@@ -627,4 +631,6 @@ globalThis.SimPane = (() => {
   }
   function unmount() { if (view) view.stop(); view = null; if (el) el.remove(); el = host = null; name = ""; }
   return {mount, unmount};
-})();
+}
+globalThis.SimPane = SimPaneModule();
+globalThis.SimPane.create = (deps) => SimPaneModule(deps);

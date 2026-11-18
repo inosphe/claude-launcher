@@ -61,7 +61,11 @@ globalThis.CanvasPage = (() => {
   // and the ones behind the pressed tile could swap. The session screen sets
   // the same hook on its own pool for the same reason.
 
-  const FORMAT = 1;
+  // 2: a preset also carries its panel windows (`panels`, claunch-canvas-
+  // implement-lntx1.5). A version-1 blob is the same shape without them, so
+  // it is read as it is rather than dropped (its presets have no panels).
+  const FORMAT = 2;
+  const READABLE = [1, 2];
   // The layout key: one entry below `${BASE}` per project, as the contract's
   // 1절 table spells it. The selected preset is per tab (sessionStorage), so
   // two tabs can look at two presets of the same project; the last preset
@@ -108,6 +112,11 @@ globalThis.CanvasPage = (() => {
   let presets = [];           // its presets, oldest first
   let presetId = "";          // the one on screen
   let tiles = new Map();      // session -> tile record
+  // The panel windows: one per (session, slot), keyed `${session}\u0001${slot}`.
+  // The slot is the pane's kind, except that threads, questions and both are
+  // one conversation window with three modes (slot "talk"), as on the
+  // session screen.
+  let panels = new Map();
   let focused = "";           // the tile a press last raised
   let order = 0;              // a counter, so "used before" survives a reload
   // Repaints write nothing: saving happens on the reader's actions, and a
@@ -172,6 +181,14 @@ globalThis.CanvasPage = (() => {
       // The page's text-size rule: `{min(), max(), size()}` (FONT_MIN,
       // FONT_MAX and the reader's chosen size).
       font: s.font && typeof s.font === "object" ? s.font : null,
+      // A tile's session panes, drawn as canvas windows (claunch-canvas-
+      // implement-lntx1.5): `pane(kind, body, session, opts)` returns a handle
+      // with `unmount()` (app.js mountPaneInstance), one instance per window;
+      // `paneKinds()` names the kinds it draws and `paneTitle(kind)` the name
+      // the session screen's frame gives each one.
+      pane: typeof s.pane === "function" ? s.pane : null,
+      paneKinds: typeof s.paneKinds === "function" ? s.paneKinds : null,
+      paneTitle: typeof s.paneTitle === "function" ? s.paneTitle : null,
     };
     return hooks;
   }
@@ -206,9 +223,11 @@ globalThis.CanvasPage = (() => {
       const raw = localStorage.getItem(LAYOUT + base());
       if (!raw) return { v: FORMAT, projects: {} };
       const data = JSON.parse(raw);
-      if (!data || data.v !== FORMAT || typeof data.projects !== "object") {
+      if (!data || !READABLE.includes(data.v) || typeof data.projects !== "object"
+          || data.projects === null) {
         return { v: FORMAT, projects: {} };
       }
+      data.v = FORMAT;
       return data;
     } catch {
       // A blob that will not parse is not an error to report: the canvas
@@ -306,6 +325,16 @@ globalThis.CanvasPage = (() => {
       font: t.font,
       z: Number(t.node.style.zIndex) || 0,
       use: t.use,
+    }));
+    p.panels = [...panels.values()].map((w) => ({
+      session: w.session,
+      kind: w.kind,
+      w: w.box.w,
+      h: w.box.h,
+      right: w.box.right,
+      bottom: w.box.bottom,
+      scale: w.scale,
+      z: Number(w.node.style.zIndex) || 0,
     }));
     p.focus = focused;
     p.budget = budget();
@@ -412,6 +441,7 @@ globalThis.CanvasPage = (() => {
     globalThis.addEventListener("resize", () => {
       if (!active) return;
       for (const [, t] of tiles) clampTile(t);
+      for (const [, w] of panels) paintPanelBox(w);
     });
   }
 
@@ -774,6 +804,27 @@ globalThis.CanvasPage = (() => {
   const TILE_OWN = {
     "term-size": (t) => { if (t && t.term && t.link) t.term.stealSize(); },
   };
+  /* The header buttons that open one of the session's panes. On the session
+     screen each toggles that pane under (or beside) the terminal; on a tile
+     each toggles a canvas window of the tile's session (claunch-canvas-
+     implement-lntx1.5) — the page does not change. Keyed by the control's
+     name (the session screen's id, the tile copy's `data-sh`). */
+  const TILE_PANES = {
+    "term-splitbtn": "run",
+    "term-simsbtn": "sims",
+    "term-categorybtn": "category",
+    "term-chartbtn": "chart",
+    "term-rebrief": "packs",
+    "term-subprocbtn": "subprocs",
+    "term-clibtn": "cli",
+    "term-vmbtn": "vm",
+    "term-wrapupbtn": "wrapup",
+    "term-planbtn": "plan",
+    "term-chatbtn": "chat",
+    "term-qabtn": "qa",
+    "term-threadsbtn": "threads",
+    "term-beadstreebtn": "beadstree",
+  };
   /* The elements a press means something on. A title or a badge is text, and
      a press on it must not take the reader off the canvas. */
   const PRESSABLE = "button, a[href], summary, select, input, [role=button], [role=menuitem]";
@@ -790,6 +841,12 @@ globalThis.CanvasPage = (() => {
       const name = el.dataset.sh;
       const run = TILE_ACTIONS[name];
       const own = TILE_OWN[name];
+      const pane = TILE_PANES[name];
+      if (pane && canDraw(pane)) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        togglePanel(sessionName, pane);
+        return;
+      }
       if (own) {
         focusTile(sessionName);
         own(tiles.get(sessionName));
@@ -1309,10 +1366,15 @@ globalThis.CanvasPage = (() => {
 
   /* One attention event about a tile (attention.js); nothing when the
      module is not on the page. */
-  function attn(kind, name) {
+  function attn(kind, name, pane) {
     const a = globalThis.ClaunchAttention;
     if (a && typeof a.note === "function") {
-      a.note(kind, { session: name, pane: "canvas", ref: "s:" + name });
+      // A tile is the session itself (`pane: "canvas"`); a panel window names
+      // its pane, with the same ref shape the session screen's panes file
+      // (`<kind>:<session>`).
+      a.note(kind, pane
+        ? { session: name, pane, ref: pane + ":" + name }
+        : { session: name, pane: "canvas", ref: "s:" + name });
     }
   }
 
@@ -1355,6 +1417,9 @@ globalThis.CanvasPage = (() => {
   function closeTile(name) {
     const t = tiles.get(name);
     if (!t) return;
+    // A pane window belongs to its tile's session: closing the tile closes
+    // them, so no window is left on the canvas for a session that is not.
+    for (const w of [...panels.values()]) if (w.session === name) closePanel(w.key);
     // The grid goes before the node: a channel left attached to a tile that
     // is no longer on the canvas is a viewer nobody is looking at, which is
     // exactly what the daemon's viewer count is not supposed to hold.
@@ -1378,6 +1443,226 @@ globalThis.CanvasPage = (() => {
     drawHead();
   }
 
+  /* ---------------------------------------------------------------- */
+  /* panel windows (contract e6w1s 4절 2단계, claunch-canvas-implement-  */
+  /* lntx1.5)                                                           */
+  /* ---------------------------------------------------------------- */
+
+  /* A tile's session panes — its threads, its run, its plan, its shell and
+     the rest — open on the canvas as windows of their own instead of taking
+     the reader to the session screen. Each window is one (session, slot):
+     the conversation pane's three modes share the slot "talk", as they share
+     one window on the session screen. What a window draws is an instance of
+     its own (app.js mountPaneInstance), so two windows of the same kind --
+     two sessions' threads, or this canvas's run and the session screen's --
+     never stop each other's polls or draw over each other.
+
+     A window is not a member of the pool: the budget counts terminal
+     channels, and a pane holds none. It shares the tiles' band of ranks, so a
+     press raises it over the tiles the same way. */
+  const PANEL_W = 420;
+  const PANEL_H = 360;
+  const TALK = ["threads", "qa", "both"];
+
+  function slotOf(kind) { return TALK.includes(kind) ? "talk" : kind; }
+  function panelKey(session, kind) { return `${session}\u0001${slotOf(kind)}`; }
+
+  function canDraw(kind) {
+    if (!hooks.pane) return false;
+    const kinds = hooks.paneKinds ? hooks.paneKinds() : [];
+    return Array.isArray(kinds) && kinds.includes(kind);
+  }
+
+  function panelTitle(session, kind) {
+    const name = hooks.paneTitle ? hooks.paneTitle(kind) : kind;
+    return `${name} · ${session}`;
+  }
+
+  /* The box a window opens in when nothing was saved: beside its tile, on the
+     tile's left, so the pane and the session it belongs to are read together. */
+  function panelBox(session) {
+    const t = tiles.get(session);
+    const off = (panels.size % 6) * STEP;
+    if (!t) return { w: PANEL_W, h: PANEL_H, right: 24 + off, bottom: 24 + off };
+    return { w: PANEL_W, h: Math.max(PANEL_H, t.box.h),
+             right: t.box.right + t.box.w + 12 + off, bottom: t.box.bottom + off };
+  }
+
+  function paintPanelBox(w) {
+    w.box = pool.clampBox(w.box, w.box, boardRect(), 0);
+    const n = w.node;
+    n.style.width = `${w.box.w}px`;
+    n.style.height = `${w.box.h}px`;
+    n.style.right = `${w.box.right}px`;
+    n.style.bottom = `${w.box.bottom}px`;
+  }
+
+  /* Open (or bring forward) one pane of a tile's session. `spec` is a saved
+     window: its box, its scale and, for the conversation window, the mode it
+     was in. */
+  function openPanel(session, kind, spec) {
+    if (!board || !session || !canDraw(kind)) return null;
+    const key = panelKey(session, kind);
+    const had = panels.get(key);
+    if (had) {
+      if (had.kind !== kind) setPanelMode(had, kind);
+      focusPanel(had);
+      return had;
+    }
+    const s = spec || {};
+    const node = el("div", "float-win canvas-panel");
+    node.dataset.session = session;
+    node.dataset.slot = slotOf(kind);
+    board.append(node);
+    const def = panelBox(session);
+    const w = {
+      panel: true, key, session, kind, node, frame: null, handle: null,
+      scale: Number(s.scale) > 0 ? Number(s.scale) : 1,
+      box: { w: Number(s.w) || def.w, h: Number(s.h) || def.h,
+             right: s.right != null ? Number(s.right) : def.right,
+             bottom: s.bottom != null ? Number(s.bottom) : def.bottom },
+    };
+    panels.set(key, w);
+    const frame = globalThis.SplitFrame ? SplitFrame.mount(node, {
+      kind: slotOf(kind),
+      title: panelTitle(session, kind),
+      float: true,
+      scale: w.scale,
+      onScale: (z) => { w.scale = z; savePreset(); },
+      onClose: () => closePanel(key),
+      // The canvas is already the floating surface: a pane window has no
+      // column to dock back into, so the float box says nothing here.
+      onFloat: () => { if (w.frame) w.frame.setFloat(true); },
+    }) : null;
+    w.frame = frame || { root: node, head: node, body: node, lead: null, grip: null,
+                         setFloat() {}, setScale() {} };
+    const floatBox = node.querySelector ? node.querySelector(".split-frame-float") : null;
+    if (floatBox) floatBox.hidden = true;
+    w.body = w.frame.body;
+    if (w.frame.head && w.frame.head !== node) {
+      w.frame.head.addEventListener("pointerdown", (ev) => startDrag(ev, w, "move"));
+    }
+    if (w.frame.grip) w.frame.grip.addEventListener("pointerdown", (ev) => startDrag(ev, w, "size"));
+    node.addEventListener("pointerdown", () => focusPanel(w, { quiet: true }), true);
+    node.addEventListener("focusin", () => attn("panel.focus", session, w.kind));
+    if (Number.isFinite(Number(s.z)) && Number(s.z) > 0) node.style.zIndex = String(s.z);
+    else pool.raise(null, node);
+    paintPanelBox(w);
+    drawPanel(w);
+    attn("panel.open", session, w.kind);
+    paintPaneButtons(session);
+    savePreset();
+    return w;
+  }
+
+  /* Draw the window's content: one instance of that pane, of this session.
+     Called when it opens and when the canvas comes back on screen. */
+  function drawPanel(w) {
+    if (!w || w.handle || !active || !hooks.pane) return;
+    try {
+      w.handle = hooks.pane(w.kind, w.body, w.session, {
+        lead: w.frame.lead || null,
+        // A conversation tab press moves this window's mode; it is this
+        // window's choice, so the canvas writes it down.
+        onMode: (m) => setPanelMode(w, m),
+      }) || null;
+    } catch {
+      w.handle = null;
+    }
+    if (!w.handle && w.body) {
+      w.body.replaceChildren(el("p", "wf-note", "이 패널을 그릴 수 없다"));
+    }
+  }
+
+  /* Stop what the window draws and keep the window: its poll, its socket. */
+  function stopPanel(w) {
+    if (!w || !w.handle) return;
+    try { w.handle.unmount(); } catch { /* the pane is gone already */ }
+    w.handle = null;
+  }
+
+  function closePanel(key) {
+    const w = panels.get(key);
+    if (!w) return;
+    stopPanel(w);
+    if (globalThis.SplitFrame) SplitFrame.unmount(w.node);
+    if (w.node.parentNode) w.node.parentNode.removeChild(w.node);
+    panels.delete(key);
+    paintPaneButtons(w.session);
+    savePreset();
+  }
+
+  /* The conversation window's tabs: the same window, another mode. */
+  function setPanelMode(w, mode) {
+    if (!w || w.kind === mode || !TALK.includes(mode)) return;
+    w.kind = mode;
+    if (w.handle && typeof w.handle.setMode === "function") w.handle.setMode(mode);
+    const title = w.frame && w.frame.root && w.frame.root.querySelector
+      ? w.frame.root.querySelector(".split-frame-title") : null;
+    if (title) title.textContent = panelTitle(w.session, mode);
+    paintPaneButtons(w.session);
+    savePreset();
+  }
+
+  /* A header button press on a tile: the session screen's toggle, made on
+     the canvas. Pressing the lit button closes its window; the two
+     conversation buttons share one window, as `splitAfterPress` does on the
+     session screen (a press on the one that is on in "both" takes only its
+     column away, a press on the other one adds its column). */
+  function togglePanel(session, kind) {
+    const w = panels.get(panelKey(session, kind));
+    if (!w) { openPanel(session, kind); return; }
+    if (!TALK.includes(kind) || w.kind === kind) { closePanel(w.key); return; }
+    if (w.kind === "both") { setPanelMode(w, kind === "qa" ? "threads" : "qa"); return; }
+    setPanelMode(w, "both");
+    focusPanel(w);
+  }
+
+  function focusPanel(w, opts) {
+    if (!w) return;
+    pool.raise(null, w.node);
+    if (!(opts && opts.quiet)) savePreset();
+  }
+
+  /* A card or a rail pill that points at one pane of a session (contract
+     2.5 「패널 동반」): the session's tile and that pane's window come up
+     together. Unlike a header press this never closes anything — a window
+     already up comes forward, and a conversation window gains the column it
+     was asked for ("both"), as `showPaneChoice` does on the session screen.
+     Returns the window, or null when the pane cannot be drawn here. */
+  function showPanel(session, kind) {
+    if (!active || !session || !canDraw(kind)) return null;
+    if (!tiles.has(session)) openTile(session, {});
+    if (!tiles.has(session)) return null;
+    const w = panels.get(panelKey(session, kind));
+    if (!w) return openPanel(session, kind);
+    if (TALK.includes(kind) && !panelShows(session, kind)) {
+      setPanelMode(w, "both");
+    }
+    focusPanel(w);
+    return w;
+  }
+
+  /* Is this pane of this session up on the canvas? (The conversation buttons
+     read the window's mode: "both" lights both.) */
+  function panelShows(session, kind) {
+    const w = panels.get(panelKey(session, kind));
+    if (!w) return false;
+    if (!TALK.includes(kind)) return true;
+    return w.kind === kind || w.kind === "both";
+  }
+
+  /* The tile's pane buttons read pressed while their window is up, the way
+     the session screen's do while their pane is (`aria-pressed`). */
+  function paintPaneButtons(session) {
+    const t = tiles.get(session);
+    if (!t || !t.header) return;
+    for (const [id, kind] of Object.entries(TILE_PANES)) {
+      const b = t.header.find(id);
+      if (b && b.setAttribute) b.setAttribute("aria-pressed", String(panelShows(session, kind)));
+    }
+  }
+
   /* ---- drag and resize ---- */
 
   function startDrag(ev, t, kind) {
@@ -1387,7 +1672,10 @@ globalThis.CanvasPage = (() => {
     if (kind === "move" && /^(BUTTON|INPUT|SELECT|TEXTAREA|A)$/.test(tag)) return;
     const rect = boardRect();
     const start = { x: ev.clientX, y: ev.clientY, ...t.box };
-    focusTile(t.session);
+    // A panel window is dragged with the same rules; pressing it raises the
+    // panel, not its session's tile.
+    if (t.panel) focusPanel(t);
+    else focusTile(t.session);
     t.node.classList.add(kind === "move" ? "moving" : "sizing");
     const move = (e) => {
       const dx = e.clientX - start.x;
@@ -1408,7 +1696,7 @@ globalThis.CanvasPage = (() => {
       // The box changed, so two things have to be measured again: the header
       // gives up or takes back space in the new column (4절 단계 B), and the
       // grid asks the PTY for the new cols/rows (2.3, one frame per settle).
-      if (kind === "size") {
+      if (kind === "size" && !t.panel) {
         refitTile(t);
         if (t.term && typeof t.term.settle === "function") t.term.settle();
       }
@@ -1449,11 +1737,13 @@ globalThis.CanvasPage = (() => {
   function clearBoard() {
     quiet += 1;
     try {
+      for (const key of [...panels.keys()]) closePanel(key);
       for (const name of [...tiles.keys()]) closeTile(name);
     } finally {
       quiet -= 1;
     }
     tiles = new Map();
+    panels = new Map();
     focused = "";
   }
 
@@ -1478,16 +1768,23 @@ globalThis.CanvasPage = (() => {
           use: Number.isFinite(Number(m.use)) ? Number(m.use) : i });
         if (t) t.sizeToSession = true;
       });
-      // The rank each tile paints at, restored from the saved numbers: the
-      // pool only needs the order, never the exact values, so a gap between
-      // them is harmless.
-      const ranks = members.map((m) => ({ name: m.session, z: Number(m.z) || 0 }));
+      // The panel windows, each with its saved box and scale. One whose tile
+      // is not on this canvas is not restored: a pane window is a pane of a
+      // tile's session (claunch-canvas-implement-lntx1.5).
+      const saved = (Array.isArray(p.panels) ? p.panels : [])
+        .filter((w) => w && w.session && w.kind && tiles.has(w.session));
+      for (const w of saved) openPanel(w.session, w.kind, w);
+      // The rank each window paints at, restored from the saved numbers, tiles
+      // and panels on one band: the pool only needs the order, never the exact
+      // values, so a gap between them is harmless.
+      const ranks = [
+        ...members.map((m) => ({ node: (tiles.get(m.session) || {}).node, z: Number(m.z) || 0 })),
+        ...saved.map((w) => ({ node: (panels.get(panelKey(w.session, w.kind)) || {}).node,
+                               z: Number(w.z) || 0 })),
+      ].filter((r) => r.node);
       if (ranks.some((r) => r.z > 0)) {
         ranks.sort((a, b) => a.z - b.z);
-        ranks.forEach((r, i) => {
-          const t = tiles.get(r.name);
-          if (t) t.node.style.zIndex = String(pool.Z_MIN + i);
-        });
+        ranks.forEach((r, i) => { r.node.style.zIndex = String(pool.Z_MIN + i); });
       }
     } finally {
       quiet -= 1;
@@ -1564,6 +1861,7 @@ globalThis.CanvasPage = (() => {
       syncBudget();
       restoreAttach();
       drawHead();
+      for (const [, w] of panels) drawPanel(w);
     }
   }
 
@@ -1577,6 +1875,10 @@ globalThis.CanvasPage = (() => {
     // screen's parked sockets follow). The tiles keep their DOM and their last
     // frame; coming back attaches them again with `wake: false`.
     for (const [, t] of tiles) detachTile(t, { keepTerm: true });
+    // A pane window keeps its frame and box; what it draws (a poll, a shell
+    // socket) stops with the page, as a tile's channel does, and comes back
+    // when the canvas is on screen again.
+    for (const [, w] of panels) stopPanel(w);
   }
 
   /* Is the canvas the surface on screen? The one question app.js asks this
@@ -1637,6 +1939,15 @@ globalThis.CanvasPage = (() => {
     // over through a spec rather than read off a global.
     create,
     open, stop, covers, openTile, refresh, closeTile, focusTile, switchTo,
+    // The panel windows (claunch-canvas-implement-lntx1.5): a header press's
+    // toggle, a card's "bring it up", and the reads the checks compare.
+    togglePanel, showPanel,
+    closePanel: (session, kind) => closePanel(panelKey(session, kind)),
+    panelShows,
+    panel: (session, kind) => panels.get(panelKey(session, kind)) || null,
+    get panels() {
+      return [...panels.values()].map((w) => ({ session: w.session, kind: w.kind }));
+    },
     // The control socket came back: app.js calls this from its `onopen`
     // (contract 2.2 「1006」), which is the ONE place a canvas reattaches.
     reattach: reattachAll,
