@@ -22,6 +22,7 @@ import json
 import pathlib
 import re
 import stat
+import time
 from pathlib import Path
 
 import pytest
@@ -462,9 +463,21 @@ def test_a_scrolled_element_is_captured_where_it_is(tmp_path, monkeypatch):
             info = await hub.agent(win, "rect", {"selector": "#deep"})
             # the element is deep in the document but on screen once scrolled
             assert info["page"]["y"] >= 1500 and info["rect"]["y"] < 800
-            # two identical red squares: the captures must show the same thing
-            assert (Path(far["value"]["image"]).read_bytes()
-                    == Path(near["value"]["image"]).read_bytes())
+            # two identical red squares: the captures must show the same thing.
+            # A capture taken before the scroll was painted differs by a few
+            # bytes (claunch-gotap: -n 4/-n 8 sweeps, index 36 of the PNG), so
+            # a mismatch is retaken for a few seconds. The offset bug this
+            # guards shows the empty region above the element on every
+            # capture, which never converges.
+            want = Path(near["value"]["image"]).read_bytes()
+            got = Path(far["value"]["image"]).read_bytes()
+            deadline = time.monotonic() + 5.0
+            while got != want and time.monotonic() < deadline:
+                await asyncio.sleep(0.2)
+                far = await hub.command("s1", "screenshot", {"selector": "#deep"},
+                                        window="w-scrl")
+                got = Path(far["value"]["image"]).read_bytes()
+            assert got == want, (len(got), len(want))
         finally:
             await hub.stop_all()
 
