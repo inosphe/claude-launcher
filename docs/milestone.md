@@ -338,6 +338,19 @@ pr 모드에서 병합을 감지하면 로컬 기준 브랜치가 원격의 조�
 milestone` 에 승인 동사가 없고, 데몬의 승인 경로는 대시보드 로그인 쿠키 요청만 받는다. bearer
 토큰(모든 세션, MCP 서버, 셸이 가진 것) 요청과 `X-Claunch-Actor` 가 agent·cflow 인 요청은 403 이다.
 
+**승인 장부(claunch-6swj3).** 승인 경로는 `CONFIRM APPROVED` 코멘트와 함께 런처 기준 홈의
+`milestone-approvals.jsonl`(`milestone.approval_ledger()`, `paths.base_home()` 아래)에 한 줄
+(chore, 승인 id, 두 HEAD, 승인자, 시각)을 남긴다. `check_request`·`land`·`closed_unapproved` 는
+장부에 같은 (chore, id, 두 HEAD) 줄이 있는 코멘트만 승인으로 센다. 손으로 쓴 코멘트
+(`claunch beads comments add`, `--author` 는 아무 값이나 받는다)는 승인이 아니고, 그 승인 id 의
+`CONFIRM LANDED`·`CONFIRM LAND FAILED` 줄도 읽지 않는다. 기록에는 장부에 없는 코멘트 수가
+`unsealed` 로 실리고, `land` 는 `held`(`unapproved`)의 `why` 에 그 수와 장부 경로를 적는다.
+장부는 머신마다 하나다. Fleet 카드의 데몬이 그 실행의 세션을 직접 만들므로 `land` 를 부르는
+스케줄러는 같은 머신에 있다. 다른 머신의 `land` 는 그 장부를 보지 못하고 `held` 로 남는다.
+모든 세션이 같은 OS 사용자로 돌므로 세션이 장부 파일에 직접 쓰는 것은 기술적으로 막히지 않는다 —
+규칙으로만 금지된다. 이 변경 전에 쓴 승인 코멘트는 장부에 없으므로 카드에서 다시 승인한다
+(2026-11-18 기준 claunch·gds6 보드에 실제 승인 코멘트는 없다).
+
 - 기록: `milestone.check_request` 가 chore 와 그 코멘트, 통합·master HEAD 를 한 기록으로 만든다
   — 대상 이슈, 마일스톤, 통합 브랜치와 HEAD, 지금 master HEAD, 닫힌 범위와 분할된 범위, 확인
   항목(chore 본문의 목록 줄), 빌드 상태(`passed` / `not-run` / `unknown` — `build not run` 은

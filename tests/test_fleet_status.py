@@ -540,6 +540,13 @@ def test_only_the_dashboard_cookie_approves_and_the_server_names_the_person(home
     approved = [c for c in b.rows["check"]["comments"] if c.startswith("CONFIRM APPROVED")]
     assert len(approved) == 1
     assert f"- by: {fleet_status.DASHBOARD_PERSON}" in approved[0] and "s9" not in approved[0]
+    # The press also wrote the approval ledger, once (claunch-6swj3): the
+    # comment alone would read as no approval.
+    lines = milestone.approval_ledger().read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    row = json.loads(lines[0])
+    assert row["approval"] == milestone.approval_id(H1, M1)
+    assert row["by"] == fleet_status.DASHBOARD_PERSON
 
 
 def test_moved_heads_are_a_409_with_the_new_heads_and_build_not_run_needs_the_second_ok(home):

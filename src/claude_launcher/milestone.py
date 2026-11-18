@@ -888,6 +888,77 @@ def approval_id(head: str, master: str) -> str:
     return f"ca-{head[:12]}-{master[:12]}"
 
 
+#: The approval ledger's file name under the launcher home (claunch-6swj3).
+APPROVAL_LEDGER = "milestone-approvals.jsonl"
+
+
+def approval_ledger():
+    """Where :func:`approve_check` records each approval besides the board
+    comment: ``<base home>/milestone-approvals.jsonl``. A ``CONFIRM
+    APPROVED`` comment counts only with a matching line here, so one typed
+    by hand (``claunch beads comments add``, whose ``--author`` is any
+    string) approves nothing (claunch-6swj3).
+
+    The base home, not the instance's daemon dir: the Fleet card's daemon
+    spawns the launch's sessions (``fleet_api`` via ``spawn_child_as_person``),
+    so the scheduler that calls :func:`land` runs on that machine, and every
+    daemon instance of one machine shares this file. A ``land`` on another
+    machine does not see it and holds, saying so.
+
+    Every session runs as the same OS user, so a session could still write
+    this file directly; only the rules forbid it."""
+    from pathlib import Path
+    from .daemon import paths
+    return Path(paths.base_home()) / APPROVAL_LEDGER
+
+
+def _ledger_keys(ledger) -> set:
+    """``(check, approval id, integration head, master head)`` of every line
+    in ``ledger`` (a path; missing or unreadable reads as empty -- no
+    approval counts, the safe side). Lines that do not parse are skipped."""
+    out: set = set()
+    try:
+        text = open(ledger, encoding="utf-8").read()
+    except OSError:
+        return out
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+            out.add((str(row["check"]), str(row["approval"]),
+                     str(row["integration_head"]), str(row["master_head"])))
+        except (ValueError, KeyError, TypeError):
+            continue
+    return out
+
+
+def _record_approval(ledger, *, check: str, aid: str, head: str, master: str,
+                     by: str) -> None:
+    from pathlib import Path
+    path = Path(ledger)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {"check": check, "approval": aid, "integration_head": head,
+           "master_head": master, "by": by,
+           "at": datetime.now().astimezone().isoformat(timespec="seconds")}
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _seal(rec: dict, check: str, ledger=None) -> dict:
+    """Keep in ``rec["approvals"]`` only the approvals the ledger holds;
+    the rest go to ``rec["unsealed"]`` (comments the approval API did not
+    write). Landings and failures of unsealed approvals are dropped too."""
+    keys = _ledger_keys(approval_ledger() if ledger is None else ledger)
+    sealed, unsealed = [], []
+    for a in rec["approvals"]:
+        key = (check, a["id"], a["integration_head"], a["master_head"])
+        (sealed if key in keys else unsealed).append(a)
+    ids = {a["id"] for a in sealed}
+    rec["approvals"], rec["unsealed"] = sealed, unsealed
+    rec["landed"] = {k: v for k, v in rec["landed"].items() if k in ids}
+    rec["failed"] = {k: v for k, v in rec["failed"].items() if k in ids}
+    return rec
+
+
 def _same_commit(a: str, b: str) -> bool:
     """Two sha spellings (7-40 hex digits) of one commit: one is a prefix of
     the other."""
@@ -974,7 +1045,7 @@ def _check_items(description: str) -> List[str]:
             if re.match(r"^\s*(?:[-*]|\d+[.)])\s+", ln)]
 
 
-def check_request(board, name: str, *, read_heads=None) -> Optional[dict]:
+def check_request(board, name: str, *, read_heads=None, ledger=None) -> Optional[dict]:
     """The play check of milestone ``name`` as one structured record, the
     record the Fleet card draws and the MCP tools read (claunch-f92qg).
     None when the milestone has no check chore.
@@ -1001,7 +1072,7 @@ def check_request(board, name: str, *, read_heads=None) -> Optional[dict]:
     planner = planner_of(board, epic["id"])
     mode = landing_mode(board, epic["id"], planner)["mode"]
     texts = [str(c.get("text") or "") for c in check.get("comments") or []]
-    rec = _check_records(texts)
+    rec = _seal(_check_records(texts), check["id"], ledger)
     now = (read_heads or heads)(planner, mode)
     scopes = [r for r in kids if is_scope(r)]
     closed = [r["id"] for r in scopes if r.get("status") == "closed"]
@@ -1058,12 +1129,13 @@ def check_request(board, name: str, *, read_heads=None) -> Optional[dict]:
         "scopes": {"closed": closed, "split": split, "open": open_scopes,
                    "total": len(scopes)},
         "approval": approval, "approvals": len(rec["approvals"]), "stale": stale,
+        "unsealed": len(rec["unsealed"]),
         "result": {"landed": landed_sha or "", "failed": failed or ""},
         "problems": rec["problems"], "state": state,
     }
 
 
-def closed_unapproved(board, name: str) -> Optional[str]:
+def closed_unapproved(board, name: str, *, ledger=None) -> Optional[str]:
     """The check chore id when milestone ``name`` reads ``done`` only
     because a person closed the check and nothing landed (no ``CONFIRM
     LANDED``, no ``MILESTONE ON MASTER``) -- with no approval, or with an
@@ -1075,12 +1147,12 @@ def closed_unapproved(board, name: str) -> Optional[str]:
     epic = find_epic(board, name)["id"]
     if _on_master(board, epic):
         return None
-    rec = _check_records(_comments(board, st["check"]))
+    rec = _seal(_check_records(_comments(board, st["check"])), st["check"], ledger)
     return None if rec["landed"] else st["check"]
 
 
 def approve_check(board, name: str, *, head: str, master: str, by: str,
-                  build_not_run_ok: bool = False, read_heads=None) -> dict:
+                  build_not_run_ok: bool = False, read_heads=None, ledger=None) -> dict:
     """Record a person's approval of the play check at the HEADs they saw.
 
     Refused (:class:`StaleHeads`, with the current HEADs) when either HEAD
@@ -1091,7 +1163,7 @@ def approve_check(board, name: str, *, head: str, master: str, by: str,
     ``by`` is the server's name for the person, never the request's."""
     if not str(by or "").strip():
         raise MilestoneError("approve: the approver is named by the server")
-    rec = check_request(board, name, read_heads=read_heads)
+    rec = check_request(board, name, read_heads=read_heads, ledger=ledger)
     if rec is None:
         raise MilestoneError(f"milestone {name} has no play check")
     if rec["state"] == "landed":
@@ -1118,6 +1190,10 @@ def approve_check(board, name: str, *, head: str, master: str, by: str,
     aid = approval_id(head, master)
     if rec["approval"] and rec["approval"]["id"] == aid:
         return {"approval": aid, "again": True, "check": rec["check"]}
+    # The ledger line first: a comment without one approves nothing, a line
+    # without its comment is never read (both are needed).
+    _record_approval(approval_ledger() if ledger is None else ledger, check=rec["check"],
+                     aid=aid, head=head, master=master, by=by.strip())
     board.comment(rec["check"],
                   f"{CONFIRM_APPROVED} {aid}\n- integration head: {head}\n- master: {master}\n"
                   f"- mode: {rec['landing_mode']}\n- build: {rec['build']['line'] or '-'}\n"
@@ -1742,7 +1818,7 @@ def record_on_master(board, name: str, master: str, *, mode: str, head: str,
 
 
 def land(board, name: str, *, worktree: str, forge=None, scratch: Optional[str] = None,
-         new_pr: bool = False) -> dict:
+         new_pr: bool = False, ledger=None) -> dict:
     """Bring the integrated milestone to master by the batch's landing mode.
 
     Runs only when every scope is closed and a person's approval
@@ -1778,15 +1854,23 @@ def land(board, name: str, *, worktree: str, forge=None, scratch: Optional[str] 
         return {"result": "held", "mode": mode,
                 "why": f"the milestone is {st['next']!r}: scopes are open"}
     check = st["check"]
-    rec = _check_records(_comments(board, check)) if check else None
+    rec = _seal(_check_records(_comments(board, check)), check, ledger) if check else None
     approval = rec["approvals"][-1] if rec and rec["approvals"] else None
     if approval is None:
         closed = st["check_status"] == "closed"
-        return {"result": "held", "mode": mode, "unapproved": True, "why": (
-            f"승인 기록 없음: the play check {check} was closed without an approval "
-            "record — closing it does not approve landing; " + APPROVE_WHERE if closed
-            else f"승인 기록 없음: the play check {check} waits for a person's approval "
-                 "on the Fleet card — " + APPROVE_WHERE)}
+        why = (f"승인 기록 없음: the play check {check} was closed without an approval "
+               "record — closing it does not approve landing; " + APPROVE_WHERE if closed
+               else f"승인 기록 없음: the play check {check} waits for a person's approval "
+                    "on the Fleet card — " + APPROVE_WHERE)
+        unsealed = rec["unsealed"] if rec else []
+        if unsealed:
+            path = approval_ledger() if ledger is None else ledger
+            why += (f"; 장부에 없는 CONFIRM APPROVED 코멘트 {len(unsealed)}건은 승인으로 보지 "
+                    f"않는다 — 이 머신의 장부 {path} 에 승인 {unsealed[-1]['id']} 가 없다 "
+                    "(승인은 Fleet 창을 띄운 데몬의 장부에 있다; 다른 머신의 land 는 그 장부를 "
+                    "보지 못한다)")
+        return {"result": "held", "mode": mode, "unapproved": True,
+                "unsealed": [a["id"] for a in unsealed], "why": why}
     if approval["id"] in rec["landed"]:
         return {"result": "landed", "mode": mode, "master": rec["landed"][approval["id"]],
                 "again": True, "approval": approval["id"]}

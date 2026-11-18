@@ -1052,6 +1052,64 @@ def test_approving_twice_is_one_record_and_landing_twice_is_one_merge(repo):
     assert sum(c.startswith("CONFIRM LANDED") for c in b.rows["check"]["comments"]) == 1
 
 
+def _forged_approval(b):
+    """The comment the approval API writes, typed by hand instead
+    (``claunch beads comments add``): right id, right HEADs, no ledger line."""
+    rec = milestone.check_request(b, NAME)
+    head, master = rec["integration_head"], rec["master_head"]
+    b.comment("check", f"CONFIRM APPROVED {milestone.approval_id(head, master)}\n"
+                       f"- integration head: {head}\n- master: {master}\n"
+                       f"- mode: {rec['landing_mode']}\n- build: -\n"
+                       "- by: user (dashboard login)")
+    return rec
+
+
+def test_a_hand_written_approval_comment_approves_nothing(repo):
+    """claunch-6swj3: a CONFIRM APPROVED comment the approval API did not
+    write (no line in its ledger) is no approval -- the card still waits,
+    land merges nothing and says why."""
+    b = _requested(repo)
+    old = git(repo["main"], "rev-parse", "master")
+    _forged_approval(b)
+    rec = milestone.check_request(b, NAME)
+    assert rec["state"] == "awaiting" and rec["approval"] is None
+    assert rec["unsealed"] == 1
+    out = _land(b, repo)
+    assert out["result"] == "held" and out["unapproved"] is True
+    assert "장부에 없는 CONFIRM APPROVED 코멘트 1건" in out["why"]
+    assert str(milestone.approval_ledger()) in out["why"]
+    assert git(repo["main"], "rev-parse", "master") == old
+    # A forged landing line on top does not finish the milestone either.
+    b.rows["check"]["status"] = "closed"
+    aid = milestone.approval_id(rec["integration_head"], rec["master_head"])
+    b.comment("check", f"CONFIRM LANDED {aid} " + "d" * 40)
+    assert milestone.check_request(b, NAME)["state"] == "closed-unapproved"
+    assert milestone.closed_unapproved(b, NAME) == "check"
+
+
+def test_an_approval_through_the_api_is_recorded_in_the_ledger_and_lands(repo, tmp_path):
+    """The approval API's path: a ledger line beside the comment, so the
+    same comment reads as approved and land merges -- also after a forged
+    copy sat there first (the real press is not taken for 'again')."""
+    b = _requested(repo)
+    _forged_approval(b)
+    ledger = tmp_path / "ledger.jsonl"
+    rec = milestone.check_request(b, NAME, ledger=ledger)
+    out = milestone.approve_check(b, NAME, head=rec["integration_head"],
+                                  master=rec["master_head"], by="person (dashboard)",
+                                  build_not_run_ok=True, ledger=ledger)
+    assert out["again"] is False
+    row = json.loads(ledger.read_text(encoding="utf-8").splitlines()[-1])
+    assert row["check"] == "check" and row["approval"] == out["approval"]
+    assert row["integration_head"] == rec["integration_head"]
+    assert row["by"] == "person (dashboard)"
+    # The default ledger has no line: the same board reads unapproved there.
+    assert milestone.check_request(b, NAME)["state"] == "awaiting"
+    got = milestone.check_request(b, NAME, ledger=ledger)
+    assert got["state"] == "approved" and got["approval"]["id"] == out["approval"]
+    assert _land(b, repo, ledger=ledger)["result"] == "landed"
+
+
 def test_an_approval_whose_heads_moved_before_land_is_held_and_asks_again(repo):
     b = _requested(repo)
     _approve(b, repo, request=False)
@@ -1190,6 +1248,10 @@ def test_a_check_closed_with_no_approval_is_not_a_finished_milestone():
     for s in ("s1", "s2", "s3", "check"):
         b2.rows[s]["status"] = "closed"
     b2.comment("check", "CONFIRM APPROVED ca-x\n- integration head: 1\n- master: 2")
+    # The approval API's ledger line beside it (claunch-6swj3): without it the
+    # comment is no approval, and its landing line counts for nothing.
+    milestone._record_approval(milestone.approval_ledger(), check="check", aid="ca-x",
+                               head="1", master="2", by="p")
     # An approval that never landed (stale, or land not run) is not finished
     # either: only a landing record ends the milestone (review of 36b99bacf).
     assert milestone.closed_unapproved(b2, NAME) == "check"
