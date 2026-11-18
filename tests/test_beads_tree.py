@@ -329,14 +329,17 @@ def test_the_pane_is_reachable_from_the_session_header():
     toolbar = (STATIC / "toolbar.js").read_text(encoding="utf-8")
     assert '"term-beadstreebtn"' in toolbar
     assert '"term-beadstreebtn": "🗂"' in toolbar
-    # A canvas tile keeps only the controls whose verbs take a session name
-    # (TILE_KEEP/TILE_ACTIONS) and hides the rest, so this pane's button must
-    # NOT be added to the tile's opens-screen list — `7b573f260` removed
-    # `TILE_OPENS_SCREEN` altogether because a tile's copy of that button
-    # would open a pane of whichever session `currentName` names. Pin the
-    # absence: a branch that re-adds the button there reintroduces the bug.
+    # A canvas tile's copy of the button opens a canvas window of the TILE's
+    # session (claunch-canvas-implement-lntx1.5): canvas-page.js maps it to
+    # the pane kind, and app.js mounts an instance of its own for the name the
+    # tile hands over. `7b573f260` removed `TILE_OPENS_SCREEN` because a
+    # tile's copy used to open the pane of whichever session `currentName`
+    # names; pin that the tile route never goes through the session screen.
     canvas = (STATIC / "canvas-page.js").read_text(encoding="utf-8")
-    assert "term-beadstreebtn" not in canvas
+    assert '"term-beadstreebtn": "beadstree",' in canvas
+    assert "TILE_OPENS_SCREEN" not in canvas
+    assert 'beadstree: "BeadsTreePane"' in app
+    assert "const inst = mod.create();" in app
 
 
 def test_the_harness_is_registered_so_a_sweep_runs_it():
