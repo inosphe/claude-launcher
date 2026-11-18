@@ -687,3 +687,240 @@ def test_a_card_is_posted_once_per_heads_and_only_while_a_person_is_awaited(home
             assert r.status == 409
     asyncio.run(go())
     assert not any(c.startswith("CONFIRM APPROVED") for c in b.rows["check"]["comments"])
+
+
+# --------------------------------------------------------------------------- #
+# the progress bar (claunch-t9sda)
+# --------------------------------------------------------------------------- #
+
+def contract_v1_row(milestone="M1", *, blocker=None, counts=True):
+    """One ``milestones[]`` row in the shape gds6-8mndu CONTRACT v1 (comment
+    11137) names, every field present."""
+    return {
+        "milestone": milestone, "kind": "segment",
+        "design": {"counts": ({"features": 10, "covered": 6, "excluded": 1, "remaining": 3}
+                              if counts else None),
+                   "scopes": 4, "excluded_scopes": 1, "exportable": True},
+        "implementation": {"runs": {"done": 1, "running": 1, "waiting": 1, "failed": 0,
+                                    "stopped": 0, "none": 0},
+                           "rules": 8, "implement_here": 8,
+                           "status": {"implemented": 3, "in_progress": 2, "unimplemented": 3,
+                                      "unknown": 0},
+                           "off_master": 1, "unassigned": 0},
+        "blocker": blocker,
+    }
+
+
+def contract_v1_body(rows):
+    return {"ok": True, "computed_at": "2026-11-18T07:00:00Z", "stages": "ok",
+            "board_error": None, "milestones": rows}
+
+
+class ProgressServer:
+    """``GET /w/w/api/milestone-progress``: answers ``body`` with ``code``
+    after ``delay`` seconds. ``hits`` counts that path only; ``other`` counts
+    the build's other planner reads (404 here)."""
+
+    def __init__(self, body, code=200, delay=0.0):
+        self.body, self.code, self.delay, self.hits, self.other = body, code, delay, 0, 0
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                ok = self.path == "/w/w/api/milestone-progress"
+                if ok:
+                    outer.hits += 1
+                else:
+                    outer.other += 1
+                import time as _t
+                _t.sleep(outer.delay if ok else 0)
+                data = json.dumps(outer.body if ok else {"error": "no"}).encode()
+                self.send_response(outer.code if ok else 404)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.fixture
+def progress_srv():
+    planner_http.progress_reset()
+    made = []
+
+    def make(*a, **kw):
+        s = ProgressServer(*a, **kw)
+        made.append(s)
+        return s
+    yield make
+    for s in made:
+        s.close()
+    planner_http.progress_reset()
+
+
+def _progress_build(srv_url, board=None, **dep):
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    d = _deps(board or _board_with(srv_url), srv_url)
+    d["heads"] = lambda _p, _m: {"integration_head": H1, "master_head": M1, "error": ""}
+    d.update(dep)
+    return fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **d)
+
+
+def _cells(out):
+    return {c["key"]: c for c in out["progress"]["cells"]}
+
+
+def test_the_four_cells_count_from_gds6_and_the_board(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row("M0"), contract_v1_row("M1")]))
+    out = _progress_build(srv.url)
+    c = _cells(out)
+    assert [x["key"] for x in out["progress"]["cells"]] == [
+        "design", "implementation", "landing", "confirm"]
+    assert (c["design"]["done"], c["design"]["total"]) == (7, 10), "covered + excluded / features"
+    assert (c["implementation"]["done"], c["implementation"]["total"]) == (1, 3), "runs done / all"
+    assert "규칙 구현 3/8" in c["implementation"]["sub"] and "master 밖 1" in c["implementation"]["sub"]
+    # The R2 board: s4 closed of six scopes; the epic is the source.
+    assert (c["landing"]["done"], c["landing"]["total"]) == (1, 6)
+    assert c["landing"]["link"] == "#/beads/E"
+    assert c["confirm"]["state"] == "ok" and c["confirm"]["done"] == 0
+    # The gds6 screen is linked under the public address only.
+    assert c["design"]["link"] == (f"{PUBLIC}/w/w/plane/#/frames/saved?items=rules&milestone=M1")
+    assert out["progress"]["gds6"]["state"] == "ok"
+
+
+def test_no_public_address_gives_the_gds6_cells_no_link(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row()]))
+    out = _progress_build(srv.url, public_for=lambda _s: "")
+    assert _cells(out)["design"]["link"] == "" and _cells(out)["implementation"]["link"] == ""
+
+
+def test_an_unreachable_gds6_empties_only_its_two_cells(home):
+    planner_http.progress_reset()
+    out = _progress_build("http://127.0.0.1:9")
+    c = _cells(out)
+    assert out["progress"]["gds6"]["state"] == "unreachable"
+    assert [c[k]["state"] for k in ("design", "implementation")] == ["down", "down"]
+    assert c["design"]["note"] == "gds6 응답 없음" and c["design"]["done"] is None
+    assert (c["landing"]["done"], c["landing"]["total"]) == (1, 6), "the board's cells are drawn"
+    assert len(out["milestone"]["rows"]) == 6
+    planner_http.progress_reset()
+
+
+def test_a_401_is_an_auth_refusal_not_no_answer(home, progress_srv):
+    srv = progress_srv({"error": "machine token refused"}, code=401)
+    out = _progress_build(srv.url)
+    c = _cells(out)
+    assert out["progress"]["gds6"]["state"] == "auth"
+    assert c["design"]["note"] == "gds6 인증 거절" != fleet_status.GDS6_DOWN["unreachable"]
+    assert "machine token" in c["design"]["sub"]
+
+
+def test_an_answer_without_the_milestone_row_says_so(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row("M7")]))
+    out = _progress_build(srv.url)
+    assert out["progress"]["gds6"]["state"] == "missing"
+    assert _cells(out)["design"]["note"] == "gds6 에 이 마일스톤 없음"
+
+
+def test_null_counts_leave_the_design_cell_unknown(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row(counts=False)]))
+    c = _cells(_progress_build(srv.url))
+    assert c["design"]["state"] == "unknown" and c["design"]["done"] is None
+    assert c["implementation"]["state"] == "ok"
+
+
+def test_redraws_inside_the_ttl_ask_gds6_once(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row()]))
+    for _ in range(5):
+        out = _progress_build(srv.url)
+    assert srv.hits == 1, "five redraws, one GET"
+    assert out["progress"]["gds6"]["cached"] is True
+
+
+def test_the_ttl_runs_out_and_a_failure_is_cached_too(home, progress_srv):
+    srv = progress_srv({"error": "x"}, code=401)
+    now = [100.0]
+    planner = dict(PLANNER, server=srv.url, workspace="w")
+    for _ in range(3):
+        got = planner_http.milestone_progress(planner, clock=lambda: now[0])
+    assert (got["state"], srv.hits) == ("auth", 1)
+    now[0] += planner_http.PROGRESS_TTL + 1
+    planner_http.milestone_progress(planner, clock=lambda: now[0])
+    assert srv.hits == 2
+
+
+def test_concurrent_builds_on_an_empty_cache_ask_once(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row()]), delay=0.3)
+    planner = dict(PLANNER, server=srv.url, workspace="w")
+    got, start = [], threading.Barrier(4)
+
+    def one():
+        start.wait()
+        got.append(planner_http.milestone_progress(planner)["state"])
+    ts = [threading.Thread(target=one) for _ in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert got == ["ok"] * 4 and srv.hits == 1
+
+
+def test_the_progress_read_is_a_get_on_the_allowed_path_only():
+    assert any(p.match("/api/milestone-progress") for p in planner_http.ENDPOINTS)
+    with pytest.raises(ValueError):
+        planner_http.get("http://127.0.0.1:9", "w", "/api/milestone-progress/x")
+
+
+def test_the_blocker_is_gds6s_first_with_its_turn_and_public_link(home, progress_srv):
+    gb = {"code": "decision_wait", "turn": "human",
+          "message": "전달 실행이 사람의 답을 기다린다", "path": "/w/w/plane/#/frames/f1?tab=delivery",
+          "frame_id": "f1", "count": 1}
+    srv = progress_srv(contract_v1_body([contract_v1_row(blocker=gb)]))
+    b = _progress_build(srv.url)["progress"]["blocker"]
+    assert (b["code"], b["turn"], b["stage"]) == ("decision_wait", "human", "implementation")
+    assert b["link"] == f"{PUBLIC}/w/w/plane/#/frames/f1?tab=delivery"
+
+
+def test_with_gds6_clear_the_scopes_decision_holds_it(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row()]))
+    b = _progress_build(srv.url)["progress"]["blocker"]
+    assert (b["code"], b["turn"], b["stage"]) == ("scope_decision", "human", "landing")
+    assert "s1" in b["message"] and b["link"].endswith("/frames/s1?tab=delivery")
+
+
+def test_gds6_down_still_names_the_boards_blocker(home):
+    planner_http.progress_reset()
+    b = _progress_build("http://127.0.0.1:9")["progress"]["blocker"]
+    assert b["code"] == "scope_decision"
+    planner_http.progress_reset()
+
+
+def test_the_play_check_drives_the_confirm_cell_and_the_blocker(home, progress_srv):
+    srv = progress_srv(contract_v1_body([contract_v1_row()]))
+    b = _check_board()
+    from claude_launcher import workspec_import
+    planner = dict(PLANNER, server=srv.url, workspace="w")
+    b.rows["E"]["description"] = (f"## 목표\nM1\n\n{workspec_import.PLANNER_HEADING}\n"
+                                  + workspec_import.planner_block(planner))
+    out = _progress_build(srv.url, board=b)
+    c, blk = _cells(out), out["progress"]["blocker"]
+    assert (c["confirm"]["done"], c["confirm"]["total"], c["confirm"]["note"]) == (0, 2, "확인 대기")
+    assert c["confirm"]["link"] == "#fl-hstep-check"
+    assert (blk["code"], blk["turn"], blk["link"]) == ("confirm_wait", "human", "#fl-hstep-check")
+    milestone.approve_check(b, NAME, head=H1, master=M1, by="user (dashboard login)",
+                            build_not_run_ok=True, read_heads=lambda _p, _m: {
+                                "integration_head": H1, "master_head": M1, "error": ""})
+    out = _progress_build(srv.url, board=b)
+    c, blk = _cells(out), out["progress"]["blocker"]
+    assert c["confirm"]["done"] == 1 and c["confirm"]["note"] == "승인됨 · 병합 대기"
+    assert (blk["code"], blk["turn"], blk["who"]) == ("land_wait", "agent", "sched"), \
+        "the scheduler session is named as the one whose turn it is"

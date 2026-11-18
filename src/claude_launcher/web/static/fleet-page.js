@@ -1636,6 +1636,7 @@ globalThis.FleetPage = (() => {
 
   function humanStepCard(step, launchId, ctx) {
     const box = node("section", "fl-st-block fl-hstep");
+    if (step.check) box.id = `fl-hstep-${step.check}`;
     box.setAttribute("aria-label", `사람 단계 ${step.check || step.kind}`);
     const head = node("div", "fl-row");
     head.appendChild(node("h3", "fl-step", `「한 판 확인」 ${step.check || ""}`));
@@ -1705,6 +1706,142 @@ globalThis.FleetPage = (() => {
     return box;
   }
 
+  // ------------------------------------------------------ progress bar
+  /* The milestone's progress (claunch-t9sda): four cells -- 설계 and 구현
+     from gds6's milestone-progress (gds6-8mndu CONTRACT v1), 착지 and 확인
+     from the board -- each with its count and the screen it comes from, and
+     the one thing holding the milestone with whose turn it is. When gds6
+     does not answer, its two cells say why (no answer, token refused) and
+     the board's two are drawn regardless. Reads only: nothing here presses. */
+  const TURN_LABEL = { human: "사람 차례", agent: "에이전트 차례" };
+
+  function goTo(link) {
+    if (!link) return;
+    if (link.startsWith("#fl-hstep-")) {
+      const el = document.getElementById(link.slice(1));
+      if (el) {
+        if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center" });
+        el.classList.add("fl-flash");
+        setTimeout(() => el.classList.remove("fl-flash"), 1500);
+      }
+      return;
+    }
+    location.hash = link;
+  }
+
+  function linkTo(text, link, cls) {
+    if (!link) return node("span", cls, text);
+    const a = node("a", cls, text);
+    a.href = link;
+    if (/^https?:/.test(link)) { a.target = "_blank"; a.rel = "noopener noreferrer"; }
+    else if (link.startsWith("#fl-hstep-")) a.addEventListener("click", ev => { ev.preventDefault(); goTo(link); });
+    return a;
+  }
+
+  function progressCell(c) {
+    const cell = node("div", `fl-pg-cell fl-pg-${c.state}`);
+    cell.dataset.key = c.key;
+    cell.dataset.state = c.state;
+    cell.setAttribute("aria-label", `진행률 ${c.label}`);
+    const known = c.done !== null && c.done !== undefined && c.total !== null && c.total !== undefined;
+    const pct = known && c.total > 0 ? Math.round((100 * c.done) / c.total) : 0;
+    const head = node("div", "fl-pg-head");
+    head.appendChild(node("strong", null, c.label));
+    head.appendChild(linkTo(known ? `${c.done}/${c.total}` : (c.note || "—"), c.link, "fl-pg-count"));
+    cell.appendChild(head);
+    const track = node("div", "fl-pg-track");
+    const fill = node("div", "fl-pg-fill");
+    fill.style.width = `${pct}%`;
+    track.appendChild(fill);
+    track.setAttribute("role", "progressbar");
+    track.setAttribute("aria-valuemin", "0");
+    track.setAttribute("aria-valuemax", "100");
+    track.setAttribute("aria-valuenow", String(pct));
+    cell.appendChild(track);
+    const line = [known && c.note ? c.note : "", c.sub || ""].filter(Boolean).join(" · ");
+    if (line) cell.appendChild(node("span", "fl-muted fl-pg-sub", line));
+    return cell;
+  }
+
+  function progressBlock(pg) {
+    const box = node("section", "fl-st-block fl-progress");
+    box.setAttribute("aria-label", "마일스톤 진행률");
+    box.appendChild(node("h3", "fl-step", `진행률${pg.milestone ? ` — ${pg.milestone}` : ""}`));
+    const bar = node("div", "fl-pg-bar");
+    for (const c of pg.cells || []) bar.appendChild(progressCell(c));
+    box.appendChild(bar);
+    const b = pg.blocker;
+    const why = node("p", `fl-pg-blocker${b ? ` fl-turn-${b.turn}` : ""}`);
+    why.setAttribute("aria-label", "막힌 이유");
+    if (!b) why.textContent = "막힌 것 없음";
+    else {
+      why.dataset.code = b.code;
+      why.appendChild(node("span", `fl-chip fl-turn-chip`, `${TURN_LABEL[b.turn] || b.turn}${b.who && b.turn === "agent" ? ` · ${b.who}` : ""}`));
+      why.appendChild(linkTo(` ${b.message}`, b.link, "fl-pg-why"));
+    }
+    box.appendChild(why);
+    return box;
+  }
+
+  // ------------------------------------------------------- to press
+  /* 「누를 것 N건」 (claunch-t9sda): what a person must press for this
+     launch, gathered at the top -- the dashboard's waiting spawn and kill
+     requests and run gates (questions, picks, loop limits, move requests)
+     of this launch's sessions, and the launch's play check while it waits
+     on a person. Each item goes to its card (the notice panel's row; the
+     play check card on this screen); none is pressed from here. The gate
+     records are the page's own (app.js gatePending), so a page without them
+     (the reduced harnesses) lists the play check only. */
+  const PRESS_KINDS = { spawn: "spawn 승인", kill: "kill 승인", ask: "런 게이트" };
+  const ASK_WORD = { loop_limit: "연장", visit_limit: "연장", ask: "답", choose: "선택", move: "이동 요청",
+    halt: "멈춤 해제", acceptance: "수락 확인", "plan-wait": "계획 결정", "closure-wait": "계획 마무리" };
+  const STEP_WAITS = ["awaiting", "closed-unapproved", "land-failed"];
+
+  function pressables(S) {
+    const names = new Set((S.sessions || []).map(s => s.session));
+    for (const n of (S.launch || {}).sessions || []) names.add(n);
+    const out = [];
+    for (const st of S.human_steps || []) {
+      if (!STEP_WAITS.includes(st.state)) continue;
+      out.push({ kind: "check", id: st.check, label: `「한 판 확인」 ${STEP_STATE[st.state] || st.state}`,
+        who: st.milestone || st.spec || "", go: () => goTo(`#fl-hstep-${st.check}`) });
+    }
+    const pending = typeof globalThis.FleetGates === "function" ? globalThis.FleetGates() : {};
+    for (const type of Object.keys(PRESS_KINDS)) {
+      for (const rec of pending[type] || []) {
+        const mine = names.has(rec.session) || (type === "kill" && names.has(rec.target));
+        if (!mine) continue;
+        const what = type === "ask" ? (ASK_WORD[rec.kind] || "게이트") + (rec.label ? `: ${rec.label}` : "")
+          : type === "kill" ? `${rec.target || "?"} 종료` : (rec.target || rec.handle || "새 세션");
+        out.push({ kind: type, id: String(rec.id), label: `${PRESS_KINDS[type]} — ${what}`, who: rec.session || "",
+          go: () => typeof globalThis.gateGoTo === "function" && globalThis.gateGoTo(type, String(rec.id)) });
+      }
+    }
+    return out;
+  }
+
+  function pressBlock(S) {
+    const items = pressables(S);
+    const box = node("section", `fl-st-block fl-press${items.length ? " fl-press-on" : ""}`);
+    box.setAttribute("aria-label", "누를 것");
+    box.dataset.count = String(items.length);
+    box.appendChild(node("h3", "fl-step", items.length ? `누를 것 ${items.length}건` : "누를 것 없음"));
+    if (!items.length) return box;
+    const ul = node("ul", "fl-press-list");
+    for (const it of items) {
+      const li = node("li", "fl-press-item");
+      li.dataset.kind = it.kind;
+      li.dataset.id = it.id;
+      const b = button(it.label, it.go, "fl-press-go");
+      b.setAttribute("aria-label", `카드로: ${it.label}`);
+      li.appendChild(b);
+      if (it.who) li.appendChild(node("span", "fl-muted", ` ${it.who}`));
+      ul.appendChild(li);
+    }
+    box.appendChild(ul);
+    return box;
+  }
+
   /* A launch's status as one column (claunch-zjbjs): the head, the
      milestone's scopes, the planner panel, the sessions and the actions.
      The #/fleet status tab and the session's Fleet pane both draw it, so
@@ -1712,12 +1849,14 @@ globalThis.FleetPage = (() => {
   function statusView(S, ctx) {
     const out = [];
     const L = S.launch || {};
+    if (S.milestone) out.push(pressBlock(S));
     const head = node("div", "fl-row");
     head.appendChild(node("h3", "fl-step", `${L.preset} · ${L.id}`));
     head.appendChild(button("새로 읽기", () => ctx.refresh(), "fl-refresh"));
     out.push(head);
     out.push(node("p", "fl-muted", `${L.at} · mesh ${L.mesh || "-"} · workspace ${L.workspace || "-"} · 읽은 시각 ${S.at}`));
     if (!S.preset_found) out.push(node("p", "wt-error", `프리셋 ${L.preset}이 없다 — 선언된 현황을 그릴 수 없다`));
+    if (S.progress) out.push(progressBlock(S.progress));
     for (const step of S.human_steps || [])
       out.push(humanStepCard(step, L.id, { refresh: ctx.refresh, rerender: ctx.rerender || (() => {}) }));
     if (S.milestone) out.push(scopeTable(S.milestone, ctx.me || ""));

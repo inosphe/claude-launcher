@@ -13819,6 +13819,28 @@ body[data-page="timeline"] #notice-head { display: none; }
 .fl-hs-landed { border-color: var(--fl-worker); color: color-mix(in srgb, var(--fl-worker) 70%, var(--fl-text)); }
 .fl-hs-land-failed, .fl-hs-closed-unapproved { border-color: var(--fl-bad); color: color-mix(in srgb, var(--fl-bad) 70%, var(--fl-text)); }
 .fl-hs-approved { border-color: var(--fl-accent); color: color-mix(in srgb, var(--fl-accent) 70%, var(--fl-text)); }
+/* The milestone's progress bar and 「누를 것」 (fleet-page.js progressBlock,
+   pressBlock, claunch-t9sda). Tokens only, so theme.js derives the light page. */
+.fl-pg-bar { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin: 6px 0; }
+.fl-pg-cell { display: flex; flex-direction: column; gap: 4px; padding: 7px 9px; min-width: 0;
+  border: 1px solid var(--fl-border); border-radius: 8px; background: var(--fl-raise-background); }
+.fl-pg-head { display: flex; justify-content: space-between; gap: 6px; font-size: 12.5px; }
+.fl-pg-count { font-variant-numeric: tabular-nums; color: var(--fl-text); }
+a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var(--fl-text)); }
+.fl-pg-track { height: 6px; border-radius: 999px; background: var(--fl-line); overflow: hidden; }
+.fl-pg-fill { height: 100%; background: var(--fl-worker); border-radius: 999px; }
+.fl-pg-sub { font-size: 11.5px; overflow-wrap: anywhere; }
+.fl-pg-down, .fl-pg-unknown, .fl-pg-none { border-style: dashed; }
+.fl-pg-down .fl-pg-count { color: color-mix(in srgb, var(--fl-bad) 70%, var(--fl-text)); }
+.fl-pg-error { border-color: var(--fl-bad); }
+.fl-pg-blocker { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; margin: 4px 0 0; font-size: 12.5px; }
+.fl-turn-human .fl-turn-chip { border-color: var(--fl-bad); color: color-mix(in srgb, var(--fl-bad) 70%, var(--fl-text)); }
+.fl-turn-agent .fl-turn-chip { border-color: var(--fl-accent); color: color-mix(in srgb, var(--fl-accent) 70%, var(--fl-text)); }
+.fl-press-on { border: 1px solid var(--fl-bad); border-radius: 9px; padding: 8px 12px; }
+.fl-press-list { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.fl-press-go { text-align: left; }
+.fl-flash { outline: 2px solid var(--fl-accent); outline-offset: 2px; }
+.notice-row-flash { outline: 2px solid #6aa6ff; outline-offset: -2px; }
 .fl-st-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .fl-st-table th, .fl-st-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--fl-border); vertical-align: top; }
 .fl-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
