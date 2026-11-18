@@ -180,7 +180,10 @@ nodes:
       스택 워크트리에서 자식 브랜치 하나를 착지한다. 대상은 landing
       컬렉션의 요청(`flow_collection` action list, side stack)이거나 메시
       메시지로 온 요청(다른 머신의 자식 — 그 자식의 trigger는 이 데몬에
-      닿지 않으므로 `flow_collection` push로 직접 등록한다)이다:
+      닿지 않으므로 `flow_collection` push로 직접 등록한다)이다. 메시 요청을
+      push하기 전에는 list(side stack)의 items에서 같은 issue 행을 먼저 찾는다:
+      push는 같은 key(issue)의 행을 교체하므로, 행이 있으면 push하지 않고
+      어긋난 필드만 set(key <issue>)으로 고친다. 행이 없을 때만 push한다:
       ${col.landing}
 
       - 심사(기준 브랜치 대비 — master 대비가 아니다): (a) 기준 대비 양방향
