@@ -4121,17 +4121,16 @@ def test_the_tail_count_survives_a_real_pytest(tmp_path, monkeypatch):
     back. It is a few tenths of a second: one module, three tests, collection
     only.
 
-    The counter spawns ``uv run --no-sync pytest`` in ``repo``, and this
-    throwaway repo has no ``pyproject.toml``: uv has no project to resolve an
-    environment from, so it falls back to the active ``VIRTUAL_ENV`` -- and
-    with none set it spawns a bare ``pytest`` from PATH, which fails
-    (``Failed to spawn: pytest``) and the count comes back None
-    (claunch-unah0). The test therefore names the interpreter it is running
-    under as that environment, which is the one that has pytest.
+    ``PYTHONPATH`` is *prepended* to, not replaced (claunch-unah0). A managed
+    session's environment names a pytest plugin in ``PYTEST_PLUGINS``
+    (``claunch_window_guard``, ``window_enforce.apply``) and puts its
+    directory on ``PYTHONPATH``; overwriting the variable left the spawned
+    pytest unable to import the plugin it was told to load, so it ended with
+    exit 4 and the count came back None -- on master, in every managed
+    session, since the guard landed (e97a3ef1d).
     """
     if shutil.which("uv") is None:
         pytest.skip("uv is not on PATH: count_tail_tests spawns `uv run`")
-    monkeypatch.setenv("VIRTUAL_ENV", sys.prefix)
     repo = tmp_path / "tiny"
     repo.mkdir()
     (repo / "tests").mkdir()
@@ -4158,7 +4157,11 @@ def test_the_tail_count_survives_a_real_pytest(tmp_path, monkeypatch):
         changed_tests, "build_command",
         lambda files, **kw: [sys.executable, "-m", "pytest", *files, "-q"],
     )
-    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    inherited = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join([str(tmp_path), inherited]) if inherited else str(tmp_path),
+    )
 
     # The three tests carry the marker but not the promoted ``slow_tail`` one
     # -- that is ``tests/conftest.py``'s job in the real suite, and this
