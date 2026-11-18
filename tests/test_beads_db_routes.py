@@ -261,12 +261,16 @@ def test_create_runs_init_under_the_boards_own_name(tmp_path, ws, repo):
             assert resp.status == 200, doc
             assert doc["created"] is True
             assert [i["prefix"] for i in br.inits] == ["alpha"]
-            # br init writes where it stands, so it is run in the board's own
-            # root and the file lands at the board's own path with no move.
+            # ``bd init --db <path>`` writes Dolt's ``embeddeddolt`` DIRECTORY
+            # beside the path it is given, so it is run in the board's own
+            # root and the board appears at its own path with no move
+            # (claunch-06xx6). br's ``.beads/beads.db`` under the cwd is the
+            # old layout and would be measuring the old binary.
             assert Path(br.inits[0]["cwd"]) == Path(ws.path)
-            assert Path(br.inits[0]["made"]) == Path(ws.path) / ".beads" / "beads.db"
+            assert (Path(br.inits[0]["made"])
+                    == Path(ws.path) / ".beads" / "embeddeddolt")
             # The row that comes back says the board is there now, set up
-            # with the files br 0.7 needs beside it.
+            # with what bd needs beside it.
             assert doc["board"]["exists"] is True
             assert doc["policy"] is True and doc["gitignore"] is True
             assert doc["board"]["setup"]["complete"] is True
@@ -320,10 +324,16 @@ def test_setting_up_a_board_that_exists_finishes_it_and_leaves_the_database(
     _run(run)
 
 
-def test_a_relocated_board_is_created_and_moved_onto_its_path(tmp_path, ws, repo):
-    """``br init`` ignores ``--db``, so a board set to another path is
-    initialised where ``br`` will accept it and the file it wrote is moved
-    onto the path the board is set to."""
+def test_a_relocated_board_is_created_at_the_path_it_is_set_to(tmp_path, ws, repo):
+    """A board set to another path is created THERE.
+
+    ``bd init`` honours ``--db`` and writes Dolt's ``embeddeddolt`` beside the
+    path it was handed (measured, claunch-06xx6), so a board pointed at
+    ``<elsewhere>/alpha.db`` appears at ``<elsewhere>/embeddeddolt`` with no
+    staging directory and no post-init move. What this replaces -- a board
+    built where ``br`` would accept it and then renamed onto its path -- was
+    the old binary's workaround.
+    """
     br = FakeBr()
     board = _board(br, repo)
     elsewhere = tmp_path / "boards"
@@ -338,14 +348,11 @@ def test_a_relocated_board_is_created_and_moved_onto_its_path(tmp_path, ws, repo
             doc = await resp.json()
             assert resp.status == 200, doc
             assert doc["created"] is True
-            assert target.is_file()
-            # br was run in the relocated board's own directory, and what it
-            # wrote there was moved to the name the board is set to.
+            # The board was created where it is set to, and it is THERE --
+            # reading only ``beads.db`` would call a Dolt board absent.
             assert Path(br.inits[0]["cwd"]) == elsewhere
-            assert not Path(br.inits[0]["made"]).exists()
-            # The .beads directory br makes stays: every other subcommand
-            # needs one discoverable from the directory it runs in.
-            assert (elsewhere / ".beads").is_dir()
+            assert Path(br.inits[0]["made"]) == elsewhere / "embeddeddolt"
+            assert Path(br.inits[0]["made"]).is_dir()
             assert doc["board"]["exists"] is True
         finally:
             await client.close()
@@ -479,7 +486,10 @@ def test_reset_then_set_and_init_work_while_the_default_board_is_unpinned(
             assert resp.status == 200, doc
             assert doc["board"] is not None, doc
             assert doc["board"]["exists"] is True
-            assert (bare / ".beads" / "beads.db").is_file()
+            # The board is a Dolt DIRECTORY beside the db path, not a file at
+            # it (measured, claunch-06xx6) -- ``is_file()`` on ``beads.db``
+            # would read a created bd board as absent.
+            assert (bare / ".beads" / "embeddeddolt").is_dir()
         finally:
             await client.close()
 
@@ -577,7 +587,10 @@ def test_a_root_with_no_database_yet_gets_a_row_and_init_makes_the_file(
             assert [i["prefix"] for i in br.inits] == [
                 beads_db.prefix_for(beads_db.DEFAULT_BOARD)
             ]
-            assert (fresh / ".beads" / "beads.db").is_file()
+            # bd writes its Dolt directory beside the db path, so the board is
+            # there as a DIRECTORY. ``beads.db`` is br's layout and
+            # ``is_file()`` on it would call a created board absent.
+            assert (fresh / ".beads" / "embeddeddolt").is_dir()
         finally:
             await client.close()
 

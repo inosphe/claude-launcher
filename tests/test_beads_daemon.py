@@ -46,8 +46,17 @@ BEARER = {"Authorization": "Bearer sekrit"}
 # a board in memory, answering br's argv
 # --------------------------------------------------------------------------- #
 class FakeBr:
-    """Enough of ``br`` for the daemon: list/show/comments/dep/create/update/
-    close, keyed by the ``--db`` the daemon names, remembering every call."""
+    """Enough of ``bd`` for the daemon: list/show/comments/dep/create/update/
+    close/config, keyed by the ``--db`` the daemon names, remembering every
+    call.
+
+    The name is kept because the daemon's collaborator is still spelled ``br``
+    in this module; what it models is ``bd``, the binary the daemon actually
+    runs (claunch-06xx6). Two behaviours follow from that and are modelled
+    below: ``config set``/``config get`` write and read a per-board value
+    store, and ``init`` writes Dolt's ``embeddeddolt`` beside ``--db`` rather
+    than a ``.beads/beads.db`` under the cwd.
+    """
 
     def __init__(self):
         self.issues: dict = {}
@@ -55,9 +64,13 @@ class FakeBr:
         #: edges by the DEPENDING issue, which is where ``br`` stores them
         self.deps: dict = {}
         self.calls: list = []
-        #: Every ``br init`` this fake was asked for: which database, under
-        #: which issue prefix.
+        #: Every ``bd init`` this fake was asked for: which database, under
+        #: which issue prefix, and the Dolt directory it made.
         self.inits: list = []
+        #: board database path -> {config key: value}, the way ``bd config
+        #: set`` stores it (in the DATABASE, not a ``config.yaml`` line --
+        #: measured)
+        self.config: dict = {}
         self._n = 0
 
     def link(self, child: str, parent: str, kind: str = "parent-child") -> None:
@@ -305,22 +318,38 @@ class FakeBr:
             i["close_reason"] = _opts(rest[1:]).get("--reason")
             return 0, json.dumps([i]), ""
         if cmd == "init":
-            # The real `br init` ignores --db and writes <cwd>/.beads/beads.db,
-            # which is the whole reason creating a board is a step with a move
-            # in it rather than another argv. This fake does the same, so a
-            # test of that step reads the layout the real binary produces. The
-            # prefix is recorded so a test can say which name ids would be
-            # minted under.
-            made = Path(cwd) / ".beads" / "beads.db"
+            # ``bd init --db <path>`` writes Dolt's ``embeddeddolt`` DIRECTORY
+            # beside the path it was given, wherever that is -- measured
+            # (claunch-06xx6). Nothing is moved afterwards, so this fake makes
+            # the same directory; a test that reads ``.beads/beads.db`` is
+            # reading br's layout and would be measuring the old binary.
+            made = (Path(db).parent / "embeddeddolt" if db
+                    else Path(cwd) / ".beads" / "beads.db")
             self.inits.append({
                 "cwd": str(cwd), "prefix": _opts(rest).get("--prefix"),
                 "made": str(made),
             })
-            if made.is_file():
-                return 1, "", r"Error: Already initialized at '.\.beads\beads.db'"
-            made.parent.mkdir(parents=True, exist_ok=True)
-            made.write_bytes(b"")
+            if made.exists():
+                return 1, "", "Error: Found existing Dolt database"
+            made.mkdir(parents=True, exist_ok=True)
             return 0, json.dumps({"ok": True}), ""
+        if cmd == "config":
+            # ``bd config set <key> <value>`` / ``bd config get <key>``. The
+            # value lives in the board's DATABASE (measured: no config.yaml
+            # line), and ``get`` exits 0 in BOTH cases -- answering
+            # ``<key> (not set)`` when it was never set. claunch's caller
+            # reads that text, so a fake that exited 1 on a miss would let a
+            # broken "ask before declaring" path stay green.
+            key = rest[1] if len(rest) > 1 else None
+            store = self.config.setdefault(db, {})
+            if rest[0] == "get":
+                if key in store:
+                    return 0, store[key], ""
+                return 0, f"{key} (not set)", ""
+            if rest[0] == "set":
+                store[key] = rest[2] if len(rest) > 2 else ""
+                return 0, "", ""
+            return 1, "", f"unknown config subcommand {rest[0]}"
         return 1, "", f"unknown command {cmd}"
 
 
