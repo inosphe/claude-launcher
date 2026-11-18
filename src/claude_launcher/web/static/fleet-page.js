@@ -1652,7 +1652,9 @@ globalThis.FleetPage = (() => {
     fact("범위", `닫힘 ${step.scopes.closed.length}/${step.scopes.total}` +
       (step.scopes.split.length ? ` · 분할 ${step.scopes.split.join(", ")}` : "") +
       (step.scopes.open.length ? ` · 열림 ${step.scopes.open.join(", ")}` : ""));
-    fact("빌드", step.build.state === "passed" ? step.build.line : `실행 안 됨 — ${step.build.line || "기록 없음"}`);
+    fact("빌드", step.build.state === "passed" ? step.build.line
+      : step.build.state === "stale" ? `요청 HEAD 의 결과(지금 HEAD 의 것이 아니다) — ${step.build.line || "기록 없음"}`
+      : `실행 안 됨 — ${step.build.line || "기록 없음"}`);
     fact("반영 방식", `${step.landing_mode} — ${step.effect}`);
     box.appendChild(facts);
     if (step.heads_error) box.appendChild(node("p", "wt-error", `HEAD 를 읽지 못했다: ${step.heads_error}`));
@@ -1670,6 +1672,8 @@ globalThis.FleetPage = (() => {
       box.appendChild(node("p", "fl-hs-result", `승인됨 · 병합 대기 — 승인 ${ap.id}, ${ap.by}`));
     else if (step.state === "closed-unapproved")
       box.appendChild(node("p", "wt-error", "확인 chore 가 승인 기록 없이 닫혔다 — 병합하지 않았다. 확인했다면 아래에서 승인한다."));
+    else if (step.request_stale)
+      box.appendChild(node("p", "wt-error", `확인 요청 뒤 통합 HEAD 가 ${sha12(step.integration_head)} 로 움직였다 — 새 HEAD 의 빌드와 확인 요청을 기다린다. 승인할 수 없다.`));
     if (step.stale && ap)
       box.appendChild(node("p", "wt-error", `승인(${ap.id}) 뒤 HEAD 가 움직였다 — 통합 ${sha12(step.integration_head)} · master ${sha12(step.master_head)}. 다시 확인해 주세요`));
     const canAct = ["awaiting", "closed-unapproved"].includes(step.state) && !step.heads_error;

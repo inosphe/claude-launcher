@@ -960,7 +960,11 @@ def check_request(board, name: str, *, read_heads=None) -> Optional[dict]:
     ``landed`` (master holds it), ``closed-unapproved`` (a person closed the
     chore with no approval record: nothing is merged). ``stale`` is true when
     the newest approval was made at other HEADs than the ones there now.
-    ``read_heads(planner, mode)`` replaces :func:`heads` in tests."""
+    A request made at another integration HEAD than the one there now does
+    not ask about this HEAD: the state is ``not-requested`` (``request_stale``
+    true, ``build.state`` ``stale``) until the scheduler asks again, so an
+    old HEAD's build line never stands for the new HEAD (claunch-f92qg
+    review). ``read_heads(planner, mode)`` replaces :func:`heads` in tests."""
     epic = find_epic(board, name)
     kids = children(board, name, epic["id"])
     checks = [r for r in kids if is_check(r)]
@@ -987,11 +991,15 @@ def check_request(board, name: str, *, read_heads=None) -> Optional[dict]:
     stale = bool(approval and current_id and (
         approval["id"] != current_id if mode == "local"
         else approval["integration_head"] != now["integration_head"]))
+    request_stale = bool(rec["requested_head"] and now["integration_head"]
+                         and rec["requested_head"] != now["integration_head"])
     if landed_sha:
         state = "landed"
     elif open_scopes:
         state = "scopes-open"
     elif not rec["requested_head"] and not any(t.startswith(CONFIRM_REQUESTED) for t in texts):
+        state = "not-requested"
+    elif request_stale and not (approval and not stale):
         state = "not-requested"
     elif approval and not stale and failed is not None:
         state = "land-failed"
@@ -1015,7 +1023,9 @@ def check_request(board, name: str, *, read_heads=None) -> Optional[dict]:
         "landing_mode": mode,
         "effect": ("로컬 master 에 --no-ff 병합(push 하지 않는다)" if mode == "local"
                    else "통합 브랜치를 push 하고 PR 을 연다(병합은 사람이 한다)"),
-        "build": {"state": _build_state(build_line_), "line": build_line_},
+        "build": {"state": "stale" if request_stale else _build_state(build_line_),
+                  "line": build_line_},
+        "request_stale": request_stale,
         "scopes": {"closed": closed, "split": split, "open": open_scopes,
                    "total": len(scopes)},
         "approval": approval, "approvals": len(rec["approvals"]), "stale": stale,
@@ -1026,9 +1036,10 @@ def check_request(board, name: str, *, read_heads=None) -> Optional[dict]:
 
 def closed_unapproved(board, name: str) -> Optional[str]:
     """The check chore id when milestone ``name`` reads ``done`` only
-    because a person closed the check with no approval record and nothing
-    landed (claunch-f92qg): such a milestone is not finished. None
-    otherwise. Reads the board only (no git)."""
+    because a person closed the check and nothing landed (no ``CONFIRM
+    LANDED``, no ``MILESTONE ON MASTER``) -- with no approval, or with an
+    approval that never landed (claunch-f92qg): such a milestone is not
+    finished. None otherwise. Reads the board only (no git)."""
     st = state(board, name)
     if st["next"] != "done" or not st.get("check"):
         return None
@@ -1036,7 +1047,7 @@ def closed_unapproved(board, name: str) -> Optional[str]:
     if _on_master(board, epic):
         return None
     rec = _check_records(_comments(board, st["check"]))
-    return None if rec["approvals"] or rec["landed"] else st["check"]
+    return None if rec["landed"] else st["check"]
 
 
 def approve_check(board, name: str, *, head: str, master: str, by: str,
@@ -1057,6 +1068,12 @@ def approve_check(board, name: str, *, head: str, master: str, by: str,
     if rec["state"] == "landed":
         raise MilestoneError(f"milestone {name} is on master already "
                              f"({rec['result']['landed'][:12]})")
+    if rec["state"] == "not-requested" and rec["request_stale"]:
+        raise StaleHeads(f"확인 요청은 통합 HEAD {rec['requested_head'][:12]} 에서 나왔고 지금은 "
+                         f"{rec['integration_head'][:12]} 다 — 새 HEAD 의 빌드와 요청을 기다린 뒤 "
+                         "다시 확인해 주세요",
+                         {"integration_head": rec["integration_head"],
+                          "master_head": rec["master_head"]})
     if rec["state"] in ("scopes-open", "not-requested"):
         raise MilestoneError(f"milestone {name}: the play check is {rec['state']}")
     if rec["heads_error"]:

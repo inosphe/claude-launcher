@@ -617,8 +617,9 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
         if st.get("next") == "done":
             check = milestone.closed_unapproved(b, row["name"])
             if check:   # closing the check approves nothing (claunch-f92qg)
-                return False, (f"{row['name']}: 승인 기록 없음 — 확인 chore {check} 가 승인 없이 "
-                               f"닫혔고 master 에 반영되지 않았다. {milestone.APPROVE_WHERE}")
+                return False, (f"{row['name']}: 승인 기록 없음 — 확인 chore {check} 가 반영(CONFIRM "
+                               f"LANDED) 없이 닫혔다(승인이 없거나 승인한 HEAD 가 병합되지 않았다). "
+                               f"{milestone.APPROVE_WHERE}")
             return True, ""
         closed = len(st.get("closed") or [])
         return False, f"{row['name']} 진행 중 — 범위 {closed}/{st.get('scopes', 0)} 닫힘, next {st.get('next')}"

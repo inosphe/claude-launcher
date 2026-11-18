@@ -12,9 +12,11 @@
         after a redraw at the new HEADs, the press approves and the card says
         「승인됨 · 병합 대기」;
      4. 「문제 있음」 with no text posts nothing; with text it posts the text;
-     5. the result states: 병합됨 <sha>, LAND FAILED <why> and 승인 기록 없음,
-        none drawn as a success it is not (no approve button after landing,
-        the failed merge is an error line).
+     5. the result states: a request made at an older integration HEAD (no
+        approve button, the build line marked as the old HEAD's), 병합됨
+        <sha>, LAND FAILED <why> and 승인 기록 없음, none drawn as a success
+        it is not (no approve button after landing, the failed merge is an
+        error line).
    Set FLEETHUMANSTEP_NO_SECOND_ASK=1 to make the fixture's build passed and
    watch step 2 go red (the second ask is then absent). */
 const assert = require("node:assert/strict");
@@ -174,6 +176,12 @@ const server = http.createServer((req, res) => {
       await view.locator(".fl-refresh").click();
       await waitText(re);
     };
+    await redraw({ state: "not-requested", request_stale: true, requested_head: H1, integration_head: "2".repeat(40),
+      build: { state: "stale", line: `passed @ ${H1}` } },
+      /확인 요청 뒤 통합 HEAD 가 222222222222 로 움직였다 — 새 HEAD 의 빌드와 확인 요청을 기다린다/);
+    assert.match(await text(), /요청 HEAD 의 결과\(지금 HEAD 의 것이 아니다\) — passed @ 1111/);
+    assert.equal(await card.locator('[aria-label="확인 완료 승인"]').count(), 0,
+      "an old HEAD's request offers no approval at the new HEAD");
     await redraw({ approval: APPROVAL, state: "land-failed", result: { landed: "", failed: "git merge: conflict in b.txt" } },
       /LAND FAILED \(승인 ca-111111111111-bbbbbbbbbbbb\): git merge: conflict in b\.txt/);
     assert.equal(await card.locator(".fl-hs-result").count(), 0, "a failed merge is not drawn as a result");

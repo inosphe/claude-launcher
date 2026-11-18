@@ -1071,6 +1071,35 @@ def test_an_approval_whose_heads_moved_before_land_is_held_and_asks_again(repo):
     assert out["result"] == "held" and "integration HEAD" in out["why"]
 
 
+def test_a_request_at_an_older_integration_head_cannot_be_approved_at_the_new_one(repo):
+    """The build line of the request belongs to the HEAD it was asked at: once
+    the integration HEAD moves (a 「문제 있음」 follow-up merged), that line
+    does not vouch for the new HEAD, and approving there is refused until the
+    scheduler asks again at the new HEAD (review of 36b99bacf)."""
+    b, _ = _landing_board(repo)
+    h1 = git(repo["wt"], "rev-parse", "HEAD")
+    b.comment("check", f"CONFIRM REQUESTED @ {h1}\n- build: passed @ {h1}")
+    assert milestone.check_request(b, NAME)["build"]["state"] == "passed"
+    h2 = commit(repo["wt"], "d.txt", "a follow-up scope lands on the integration branch")
+    rec = milestone.check_request(b, NAME)
+    assert rec["requested_head"] == h1 and rec["integration_head"] == h2
+    assert rec["state"] == "not-requested" and rec["request_stale"] is True
+    assert rec["build"] == {"state": "stale", "line": f"passed @ {h1}"}
+    n = len(b.writes())
+    with pytest.raises(milestone.StaleHeads, match="다시 확인해 주세요") as e:
+        milestone.approve_check(b, NAME, head=h2, master=rec["master_head"], by="p")
+    assert e.value.current["integration_head"] == h2
+    assert len(b.writes()) == n
+    assert _land(b, repo)["result"] == "held"
+    # Asked again at h2: the new request's own build line is what counts.
+    milestone.request_confirm(b, NAME, h2)
+    rec = milestone.check_request(b, NAME)
+    assert rec["state"] == "awaiting" and rec["request_stale"] is False
+    assert rec["build"]["state"] == "not-run"
+    with pytest.raises(milestone.MilestoneError, match="build was not run"):
+        milestone.approve_check(b, NAME, head=h2, master=rec["master_head"], by="p")
+
+
 def test_a_failed_merge_is_recorded_and_not_shown_as_landed(repo):
     b = _requested(repo)
     old = git(repo["main"], "rev-parse", "master")
@@ -1124,7 +1153,11 @@ def test_a_check_closed_with_no_approval_is_not_a_finished_milestone():
     for s in ("s1", "s2", "s3", "check"):
         b2.rows[s]["status"] = "closed"
     b2.comment("check", "CONFIRM APPROVED ca-x\n- integration head: 1\n- master: 2")
-    assert milestone.closed_unapproved(b2, NAME) is None     # approved, land pending
+    # An approval that never landed (stale, or land not run) is not finished
+    # either: only a landing record ends the milestone (review of 36b99bacf).
+    assert milestone.closed_unapproved(b2, NAME) == "check"
+    b2.comment("check", "CONFIRM LANDED ca-x " + "d" * 40)
+    assert milestone.closed_unapproved(b2, NAME) is None     # landed
 
 
 def test_the_shell_cli_reads_the_check_and_has_no_verb_that_approves(repo, monkeypatch, capsys):
