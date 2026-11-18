@@ -800,6 +800,25 @@ def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
     return {**base, "result": "recorded"}
 
 
+def _full_head(board, name: str, head: str) -> str:
+    """``head`` as the 40-digit sha the planner's repo resolves it to, so the
+    request line names the HEAD the way :func:`heads` reads it
+    (claunch-f92qg review of dbdb60f93: ``confirm --head`` takes a short
+    sha). Unchanged when it is empty or the repo cannot resolve it."""
+    head = str(head or "").strip()
+    if not head or re.fullmatch(r"[0-9a-f]{40}", head):
+        return head
+    try:
+        repo = str(planner_of(board, find_epic(board, name)["id"]).get("repo") or "")
+        if not repo:
+            return head
+        full = _git(repo, "rev-parse", "--verify", "--quiet", f"{head}^{{commit}}",
+                    check=False).stdout.strip()
+    except (MilestoneError, OSError):
+        return head
+    return full if re.fullmatch(r"[0-9a-f]{40}", full) else head
+
+
 def request_confirm(board, name: str, head: str = "") -> dict:
     """Ask for the human check once every scope is closed. Refused while any
     scope is open -- deferred and decision-wait scopes included -- and, when
@@ -814,6 +833,7 @@ def request_confirm(board, name: str, head: str = "") -> dict:
             "when every scope is closed and the check is open "
             f"(deferred {st['deferred']}, decision {st['decision']}, "
             f"active {st['active']}, blocked {st['blocked']}, ready {st['ready']})")
+    head = _full_head(board, name, head)
     line = f"{CONFIRM_REQUESTED} @ {head}".rstrip(" @") + "\n" + build_line(board, name, head)
     # Once per HEAD: after 「문제 있음」 the follow-up scope moves the
     # integration HEAD, and the card must show the new HEAD's build line
@@ -866,6 +886,13 @@ def approval_id(head: str, master: str) -> str:
     """One id per (integration HEAD, master HEAD): approving the same pair
     twice is the same approval."""
     return f"ca-{head[:12]}-{master[:12]}"
+
+
+def _same_commit(a: str, b: str) -> bool:
+    """Two sha spellings (7-40 hex digits) of one commit: one is a prefix of
+    the other."""
+    a, b = a.strip().lower(), b.strip().lower()
+    return bool(a and b) and (a.startswith(b) or b.startswith(a))
 
 
 def _fields(text: str) -> Dict[str, str]:
@@ -991,8 +1018,10 @@ def check_request(board, name: str, *, read_heads=None) -> Optional[dict]:
     stale = bool(approval and current_id and (
         approval["id"] != current_id if mode == "local"
         else approval["integration_head"] != now["integration_head"]))
+    # ``confirm --head`` may name the HEAD by a short sha (the request line
+    # takes 7-40 hex digits): a prefix of the HEAD there now is that HEAD.
     request_stale = bool(rec["requested_head"] and now["integration_head"]
-                         and rec["requested_head"] != now["integration_head"])
+                         and not _same_commit(rec["requested_head"], now["integration_head"]))
     if landed_sha:
         state = "landed"
     elif open_scopes:

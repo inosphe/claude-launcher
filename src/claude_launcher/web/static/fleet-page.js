@@ -1647,7 +1647,7 @@ globalThis.FleetPage = (() => {
     fact("마일스톤", `${step.milestone || step.spec} (${step.epic})`);
     fact("통합 브랜치", `${step.integration_branch} @ ${sha12(step.integration_head)}`);
     fact("master", `${step.base_branch} @ ${sha12(step.master_head)}`);
-    if (step.requested_head && step.requested_head !== step.integration_head)
+    if (step.requested_head && step.request_stale)
       fact("요청 HEAD", `${sha12(step.requested_head)} (이후 통합 HEAD 가 움직였다)`);
     fact("범위", `닫힘 ${step.scopes.closed.length}/${step.scopes.total}` +
       (step.scopes.split.length ? ` · 분할 ${step.scopes.split.join(", ")}` : "") +

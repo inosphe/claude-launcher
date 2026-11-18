@@ -1100,6 +1100,43 @@ def test_a_request_at_an_older_integration_head_cannot_be_approved_at_the_new_on
         milestone.approve_check(b, NAME, head=h2, master=rec["master_head"], by="p")
 
 
+def test_a_request_named_by_a_short_sha_is_approved_at_that_head(repo):
+    """``confirm --head`` may name the integration HEAD by a short sha (the
+    request line takes 7-40 hex digits). That request asks about the HEAD
+    there now, so it is approvable there; a short sha of another commit is
+    still a request at another HEAD (review of dbdb60f93)."""
+    b, _ = _landing_board(repo)
+    h1 = git(repo["wt"], "rev-parse", "HEAD")
+    b.comment("check", f"CONFIRM REQUESTED @ {h1[:7]}\n- build: passed @ {h1[:7]}")
+    rec = milestone.check_request(b, NAME)
+    assert rec["request_stale"] is False and rec["state"] == "awaiting"
+    assert rec["build"]["state"] == "passed"
+    out = milestone.approve_check(b, NAME, head=h1, master=rec["master_head"], by="p")
+    assert out["approval"] == milestone.approval_id(h1, rec["master_head"])
+    h2 = commit(repo["wt"], "d.txt", "a follow-up scope lands on the integration branch")
+    rec = milestone.check_request(b, NAME)
+    assert rec["integration_head"] == h2 and rec["request_stale"] is True
+
+
+def test_confirm_writes_a_short_head_as_the_full_sha(repo):
+    """``confirm --head <short sha>`` records the 40-digit sha the planner's
+    repo resolves it to, so the request, its build line and the HEAD read
+    now are one spelling; approving at that HEAD goes through."""
+    b, _ = _landing_board(repo)
+    h1 = git(repo["wt"], "rev-parse", "HEAD")
+    assert milestone.request_confirm(b, NAME, h1[:8])["requested"] is True
+    asked = [c for c in b.rows["check"]["comments"] if c.startswith("CONFIRM REQUESTED")]
+    assert asked[-1].splitlines()[0] == f"CONFIRM REQUESTED @ {h1}"
+    # The same HEAD asked again, short or full, writes nothing new.
+    assert milestone.request_confirm(b, NAME, h1[:10])["requested"] is False
+    assert milestone.request_confirm(b, NAME, h1)["requested"] is False
+    rec = milestone.check_request(b, NAME)
+    assert rec["requested_head"] == h1 and rec["state"] == "awaiting"
+    out = milestone.approve_check(b, NAME, head=h1, master=rec["master_head"], by="p",
+                                  build_not_run_ok=True)
+    assert out["again"] is False
+
+
 def test_a_failed_merge_is_recorded_and_not_shown_as_landed(repo):
     b = _requested(repo)
     old = git(repo["main"], "rev-parse", "master")
