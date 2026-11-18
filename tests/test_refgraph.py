@@ -454,6 +454,47 @@ def test_api_node_edges_stats(graph):
     run(go())
 
 
+def test_thread_owners_names_the_thread_session(tmp_path):
+    """claunch-5cijd.12: ``owners`` maps a thread and a message of it to the
+    session that owns the thread; an id the store does not hold is left out."""
+    from claude_launcher.threads.store import ThreadStore
+    store = ThreadStore(tmp_path / "threads.sqlite3")
+    t = store.open("user", "s-own", "주제", "첫 메시지")["thread"]
+    msg = store.post("user", t["id"], "둘째")
+    mid = msg["message"]["id"]
+    got = refgraph_api.thread_owners(store, [f"thread:{t['id']}", f"tmsg:{mid}",
+                                             "tmsg:m-00000000", "session:s-own"])
+    assert got == {f"thread:{t['id']}": "s-own", f"tmsg:{mid}": "s-own"}
+    assert refgraph_api.thread_owners(None, [f"thread:{t['id']}"]) == {}
+
+
+def test_api_edges_owners(graph, tmp_path):
+    """``owners=1`` answers the owner of each thread/tmsg end; without it the
+    key is absent."""
+    from claude_launcher.threads.store import ThreadStore
+    app, scanner = _app(graph)
+    store = ThreadStore(tmp_path / "threads.sqlite3")
+    app["threads"] = store
+    t = store.open("user", "s-own", "주제", "첫 메시지")["thread"]
+    graph.add([{"at": NOW, "from": f"thread:{t['id']}", "rel": "mentions",
+                "to": "session:s7341-h", "src": "code", "evidence": "x"}])
+
+    async def go():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            window = {"since": str(NOW - 1), "until": str(NOW + 1)}
+            body = await (await client.get("/api/refgraph/edges", params=window)).json()
+            assert "owners" not in body
+            body = await (await client.get("/api/refgraph/edges",
+                                           params={**window, "owners": "1"})).json()
+            assert body["owners"] == {f"thread:{t['id']}": "s-own"}
+        finally:
+            await client.close()
+
+    run(go())
+
+
 def test_summarizer_hands_relations_to_the_graph(tmp_path, monkeypatch):
     """The segment pass records candidates once, from the same call."""
     from claude_launcher.daemon import briefing, ctxsum_store

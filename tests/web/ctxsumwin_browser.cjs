@@ -111,10 +111,15 @@ const server = http.createServer((req, res) => {
     const page = await ctx.newPage();
     page.on("pageerror", (e) => errors.push(String(e)));
     await page.goto(`${base}#/context`);
+    // #/context frames the attention path page (static/ctxsum/index.html)
+    // since claunch-5cijd.12; the tree whose session window this measures is
+    // static/ctxsum/tree.html, opened in the same frame.
     const ctxFrame = async () => {
       const el = await page.waitForSelector("iframe.context-frame");
+      await el.evaluate((f) => { if (!/tree\.html$/.test(f.src)) f.src = "static/ctxsum/tree.html"; });
       const f = await el.contentFrame();
-      await f.waitForFunction(() => document.documentElement.dataset.booted === "1" && window.ctxsumPage.st.busy === 0);
+      await f.waitForFunction(() => /tree\.html$/.test(location.pathname) && document.documentElement.dataset.booted === "1"
+        && window.ctxsumPage && window.ctxsumPage.st.busy === 0);
       return f;
     };
     let cf = await ctxFrame();

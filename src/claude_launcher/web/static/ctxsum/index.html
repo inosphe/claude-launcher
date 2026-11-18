@@ -3,42 +3,34 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>맥락 트리</title>
-<link rel="stylesheet" href="style.css">
+<title>주의 경로</title>
+<!-- The context page (#/context) since claunch-5cijd.12: the person's
+     attention path over one day, drawn from /api/attention/events and
+     /api/refgraph/*. path.js says how; the old tree is tree.html. -->
+<link rel="stylesheet" href="path.css">
 </head>
 <body>
-<!-- The settings line (claunch-5cijd.8): settings.js fills it; app.js leaves
-     it empty and keeps it first. -->
-<div id="llm-select"></div>
 <header id="top">
-  <div class="brand">맥락</div>
-  <div class="status"><span id="counts"></span><span id="status"></span></div>
-  <button id="reload" title="트리를 다시 읽습니다">새로 고침</button>
-</header>
-<div id="notice" hidden></div>
-<div id="movebar" hidden></div>
-<main id="main">
-  <div id="page">
-    <section id="tree-wrap" aria-label="세션 트리">
-      <h2>세션 트리 <span class="count" title="그 세션이나 그 아래 세션을 마지막으로 사용한 시각이 최근인 것부터. 사용한 적 없는 세션은 그 뒤에 최근 생성순">사용한 순서</span>
-        <span class="views" role="radiogroup" aria-label="보기">
-          <button class="view-btn" data-view="unified" role="radio" title="저장된 배치로 조립한 통합 트리">통합</button>
-          <button class="view-btn" data-view="spawn" role="radio" title="spawn 부모 기준 트리">spawn</button>
-          <button class="view-btn" data-view="issue" role="radio" title="이슈 부모 기준 트리">이슈</button>
-        </span>
-        <button class="mini" id="expand-all" title="모든 가지를 펼칩니다 (e)">전체 펼치기</button>
-        <button class="mini" id="collapse-all" title="모든 가지를 접습니다 (c)">전체 접기</button>
-        <label class="tog" title="종료되고 최근 활동·미응답 질문이 없는 가지는 기본으로 제외합니다. 켜면 전부 받습니다"><input type="checkbox" id="quiet"> 종료된 가지 포함 <span id="quiet-count" class="count"></span></label>
-      </h2>
-      <div id="tree" tabindex="0" role="tree"></div>
-    </section>
+  <div class="brand">주의 경로</div>
+  <div class="day"><span id="day"></span> <span id="counts" class="muted"></span></div>
+  <div class="tools">
+    <a id="tree-link" href="tree.html" title="이전 맥락 트리 화면(claunch-5cijd.14에서 제거 예정)">맥락 트리</a>
+    <button id="reload" title="다시 읽습니다">새로 고침</button>
   </div>
-  <aside id="panel" aria-label="항목 패널" hidden></aside>
+</header>
+<div id="legend" aria-label="범례"></div>
+<div id="notice" hidden></div>
+<main id="main">
+  <section id="chart-wrap" aria-label="주의 경로">
+    <div id="scroller"><div id="chart"></div></div>
+    <div id="folded" class="muted"></div>
+    <div id="unresolved" class="muted"></div>
+  </section>
+  <aside id="waits" aria-label="열린 기다림">
+    <h2>열린 기다림 <span id="waits-count" class="muted"></span></h2>
+    <ol id="waits-list"></ol>
+  </aside>
 </main>
-<div id="legend">
-  <span class="hint">↑/↓(j/k): 이동 · ←/→: 접기/펼치기 · e: 전체 펼치기 · c: 전체 접기 · o: 항목 패널 · Shift+O: 세션 창 · m: 노드 이동 · Esc: 닫기</span>
-</div>
-<script src="settings.js"></script>
-<script src="app.js"></script>
+<script src="path.js"></script>
 </body>
 </html>
