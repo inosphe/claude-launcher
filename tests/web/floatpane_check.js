@@ -158,12 +158,27 @@ function threadsNews() { return false; }
 function markThreadsSeen() {}
 function threadNoticeClear() {}
 function applyTalkRows() {}
+// The click's own destination (threadNoticeOpen reads both): the notice block
+// is the subject here only through its last line, so the page's other modules
+// are stubs.
+globalThis.ThreadsPane = { focus(session, tid) { focusCalls.push([session, tid]); } };
+const focusCalls = [];
+let openedSession = "";
+function openSession(name) { openedSession = name; }
 `;
 const expose = `
 Object.assign(exports, {
   winBox, paintWinBox, clampFloatWins, writeWinBox, raiseFloatWin, winShows,
   sessLayoutFor, setSessLayout, syncSplitPane, toggleSplitPane, splitAfterPress,
   floatPanesAfterPress, showPaneChoice, setPaneMode,
+  frontFloatPane, floatWindowKind, threadNoticeOpen,
+  noticeFocus: () => focusCalls.slice(),
+  noticeTarget: () => openedSession,
+  // A function, not a getter: Object.assign copies the value a getter gives
+  // once, so a getter here would freeze the null it had at expose time and
+  // every check of it would read that instead of the live request. (No
+  // backticks in this comment: the block it sits in is a template literal.)
+  floatFrontWanted: () => floatFrontWanted,
   openSessionWindow, closeSessionWindow, openSplit, closeSplitKind, closeSplit,
   paneFor, paneKinds, splitPanes, pool: FloatPool,
   resizeObservers, paintFloatTop,
@@ -229,6 +244,10 @@ function build(o = {}) {
     sliceFn("syncSplitPane") +
     sliceFn("splitAfterPress") +
     sliceFn("floatPanesAfterPress") +
+    // The click a thread notice makes (claunch-ozwp0): the page's own
+    // destination for it, so a change to what the click asks for is measured
+    // here rather than only in the helper it calls.
+    sliceFn("threadNoticeOpen") +
     sliceFn("toggleSplitPane") +
     sliceFn("showPaneChoice") +
     sliceFn("setPaneMode") +
@@ -725,6 +744,159 @@ function inWin(win, part) {
   check("a burst of moves lands on the last delta, not their sum",
         w.ctx.sessLayoutFor("s15").floats.run.right === 140,
         w.ctx.sessLayoutFor("s15").floats.run.right);
+}
+
+/* --- a notice asks for a window, in front (claunch-ozwp0) ----------------- */
+/* Clicking a thread notification opens the session with its threads pane up.
+   On a canvas that pane is a window, and the click has to reach the window:
+   opening it when it is down, and raising it above the others when it is up.
+   The request outlives the call, because the window can only be raised once
+   the session it belongs to is the one on screen. */
+{
+  const w = build({ stored: { s15: { float: true, floatPanes: ["run"],
+                                     floats: { run: { w: 400, h: 300, right: 40, bottom: 30 },
+                                               threads: { w: 400, h: 300, right: 80, bottom: 60 } } } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  const runHost = w.ctx.paneFor("run").host;
+  check("the request is answered only on a canvas",
+        w.ctx.frontFloatPane("s15", "threads") === true);
+  const lay = w.ctx.sessLayoutFor("s15");
+  check("a window that was down comes up", lay.floatPanes.includes("threads"), lay.floatPanes);
+  check("...not taking the ones already up down with it", lay.floatPanes.includes("run"), lay.floatPanes);
+  const threadHost = w.ctx.paneFor("threads").host;
+  check("...and it is drawn in front of them",
+        Number(threadHost.style.zIndex) > Number(runHost.style.zIndex),
+        [threadHost.style.zIndex, runHost.style.zIndex]);
+  check("the request is spent once it lands", w.ctx.floatFrontWanted() === null,
+        w.ctx.floatFrontWanted());
+}
+{
+  const w = build({ stored: { s15: { float: true, floatPanes: ["run", "threads"],
+                                     floats: { run: { w: 400, h: 300, right: 40, bottom: 30 },
+                                               threads: { w: 400, h: 300, right: 80, bottom: 60 } } } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  const runHost = w.ctx.paneFor("run").host;
+  const threadHost = w.ctx.paneFor("threads").host;
+  // A press on the run window is the reader using it: the thread window is
+  // now behind, which is the case the notice's click has to undo.
+  w.nodes["main"].fire("pointerdown", ev(inWin(runHost, "head"), 500, 400));
+  check("the case starts with another window in front",
+        Number(runHost.style.zIndex) > Number(threadHost.style.zIndex),
+        [runHost.style.zIndex, threadHost.style.zIndex]);
+  check("a window already up is raised, not reopened",
+        w.ctx.frontFloatPane("s15", "threads") === true
+        && w.ctx.sessLayoutFor("s15").floatPanes.join() === "run,threads",
+        w.ctx.sessLayoutFor("s15").floatPanes);
+  check("...above the window that was in front",
+        Number(threadHost.style.zIndex) > Number(runHost.style.zIndex),
+        [threadHost.style.zIndex, runHost.style.zIndex]);
+}
+{
+  const w = build({ stored: { s15: { split: true, pane: "run" } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  check("docked, the pane is a column and the request is refused",
+        w.ctx.frontFloatPane("s15", "threads") === false);
+  check("...leaving the docked layout for the caller to write",
+        w.ctx.sessLayoutFor("s15").pane === "run"
+        && w.ctx.sessLayoutFor("s15").floatPanes.length === 0,
+        w.ctx.sessLayoutFor("s15"));
+}
+{
+  // The click's session is not always the one on screen: a notice about a
+  // session the reader is not looking at navigates first and reconciles
+  // after. The window is only up once that reconcile has run, so the raise
+  // has to survive until then — this is what the request is kept for.
+  const w = build({ stored: { s16: { float: true, floatPanes: ["run"],
+                                     floats: { run: { w: 400, h: 300, right: 40, bottom: 30 },
+                                               threads: { w: 400, h: 300, right: 80, bottom: 60 } } } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  check("a request for another session's window is kept",
+        w.ctx.frontFloatPane("s16", "threads") === true
+        && w.ctx.floatFrontWanted() && w.ctx.floatFrontWanted().session === "s16",
+        w.ctx.floatFrontWanted());
+  // The reader arrives on s16: the canvas reconciles for it.
+  w.ctx.setName("s16");
+  w.ctx.syncSplitPane();
+  const runHost = w.ctx.paneFor("run").host;
+  const threadHost = w.ctx.paneFor("threads").host;
+  check("...and lands when that session is the one on screen",
+        w.ctx.sessLayoutFor("s16").floatPanes.includes("threads")
+        && Number(threadHost.style.zIndex) > Number(runHost.style.zIndex),
+        { panes: w.ctx.sessLayoutFor("s16").floatPanes,
+          z: [threadHost.style.zIndex, runHost.style.zIndex] });
+  check("...spending it there", w.ctx.floatFrontWanted() === null, w.ctx.floatFrontWanted());
+}
+{
+  // The click itself, end to end: a thread notice on a floating session asks
+  // for the threads window, and the reader lands on the session with it.
+  const w = build({ stored: { s15: { float: true, floatPanes: ["run"],
+                                     floats: { run: { w: 400, h: 300, right: 40, bottom: 30 },
+                                               threads: { w: 400, h: 300, right: 80, bottom: 60 } } } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  const runHost = w.ctx.paneFor("run").host;
+  w.ctx.threadNoticeOpen("s15", "th-a");
+  const lay = w.ctx.sessLayoutFor("s15");
+  check("the notice's click asks for the threads window", lay.floatPanes.includes("threads"),
+        lay.floatPanes);
+  check("...opens the session it is about", w.ctx.noticeTarget() === "s15",
+        w.ctx.noticeTarget());
+  check("...and puts that thread on the pane", w.ctx.noticeFocus().length === 1
+        && w.ctx.noticeFocus()[0].join() === "s15,th-a", w.ctx.noticeFocus());
+  const threadRec = w.ctx.paneFor("threads");
+  check("...with the window in front of the one that was up",
+        !!threadRec && threadRec.win
+        && Number(threadRec.host.style.zIndex) > Number(runHost.style.zIndex),
+        threadRec ? [threadRec.host.style.zIndex, runHost.style.zIndex] : "no threads window");
+}
+{
+  // A thread notice for a session the reader is not on: the split the click
+  // writes must not be what the click relies on for a floating session, and
+  // the window comes up when the reader arrives.
+  const w = build({ stored: { s16: { float: true, floatPanes: ["run"] } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  w.ctx.threadNoticeOpen("s16", "th-b");
+  check("a notice about another floating session still asks for its window",
+        w.ctx.sessLayoutFor("s16").floatPanes.includes("threads"),
+        w.ctx.sessLayoutFor("s16"));
+  w.ctx.setName("s16");
+  w.ctx.syncSplitPane();
+  const laterThread = w.ctx.paneFor("threads");
+  const laterRun = w.ctx.paneFor("run");
+  check("...which is in front by the time the reader is there",
+        !!laterThread && !!laterRun
+        && Number(laterThread.host.style.zIndex) > Number(laterRun.host.style.zIndex),
+        laterThread && laterRun
+          ? [laterThread.host.style.zIndex, laterRun.host.style.zIndex]
+          : "a window is missing");
+}
+{
+  // Docked, the click keeps writing the split it always wrote: a floating
+  // request would be refused, and the column is the pane's home there.
+  const w = build({ stored: { s15: { split: true, pane: "qa" } } });
+  w.ctx.setName("s15");
+  w.ctx.syncSplitPane();
+  w.ctx.threadNoticeOpen("s15", "th-a");
+  const lay = w.ctx.sessLayoutFor("s15");
+  check("a docked notice opens the threads beside the questions",
+        lay.split === true && lay.pane === "both", lay);
+  check("...and stays docked", lay.floatPanes.length === 0, lay.floatPanes);
+}
+{
+  // The two conversation columns are one window: a notice about the threads
+  // asks for the window that shows them, whether it shows one column or both.
+  const w = build({});
+  const panes = ["run", "both"];
+  check("a request for threads resolves to the window showing them",
+        w.ctx.floatWindowKind(panes, "threads") === "both"
+        && w.ctx.floatWindowKind(["run", "threads"], "threads") === "threads"
+        && w.ctx.floatWindowKind(panes, "qa") === "both"
+        && w.ctx.floatWindowKind(["run"], "threads") === null);
 }
 {
   const w = build({ stored: { s15: { float: true, floatPanes: ["run"],

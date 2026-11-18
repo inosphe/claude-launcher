@@ -30399,6 +30399,11 @@ function syncSplitPane() {
       if (!paneFor(kind)) openSplit(name, kind, { win: true });
       paintWinBox(paneFor(kind).host, winBox(name, kind));
     }
+    // A notice asked for one of these windows (claunch-ozwp0): now that it is
+    // up on the session it belongs to, it goes in front — the same raise a
+    // press gives it. The request is spent here, so the next reconcile (a
+    // poll, a session switch) leaves the rank where the reader's click put it.
+    applyFloatFront(floatFrontWanted);
     // Whatever went up, the budget has the last word on what actually draws
     // (claunch-arhf5.3): every reconcile — a window opened, one closed, the
     // session changed under the canvas — passes through here.
@@ -32308,6 +32313,51 @@ function raiseFloatWin(host) {
   // so touching a window is the one thing that moves it (claunch-arhf5.3).
   FloatPool.raise(key, host);
   if (key) syncRenderBudget();
+}
+
+/* Which open kind draws `pane`: the two conversation columns share one window,
+   so asking for "threads" on a canvas that shows "both" means that window. */
+function floatWindowKind(panes, pane) {
+  const list = panes || [];
+  if (isTalkPane(pane)) return list.find((k) => talkShows(k, pane)) || null;
+  return list.includes(pane) ? pane : null;
+}
+
+/* A notice about a pane asks for that pane's window, in front of the others
+   (claunch-ozwp0). The request outlives this call: the session the notice is
+   about may not be on screen yet, and the window may not be up yet, so the
+   canvas's own reconcile (syncSplitPane) raises it once the window exists on
+   the session it belongs to. One request at a time — a later notice is the
+   reader's newer subject, and the older ask is no longer what they clicked. */
+let floatFrontWanted = null;   // {session, pane}: the window a notice asked for
+
+/* Raise the requested window if it is up on the session on screen; that is
+   what spends the request. Returns whether it moved something. */
+function applyFloatFront(want) {
+  if (!want || want.session !== currentName) return false;
+  const kind = floatWindowKind(openFloatWinKeys(), want.pane);
+  const rec = kind ? paneFor(kind) : null;
+  if (!rec || !rec.win) return false;
+  raiseFloatWin(rec.host);
+  if (floatFrontWanted === want) floatFrontWanted = null;
+  return true;
+}
+
+function frontFloatPane(session, pane) {
+  if (!session || !pane) return false;
+  const lay = sessLayoutFor(session);
+  // Docked, the pane is a column and has no rank of its own: the split is the
+  // caller's to write (threadNoticeOpen).
+  if (!lay.float) return false;
+  const want = {session, pane};
+  floatFrontWanted = want;
+  // Put the window up without taking another down, exactly as the header's
+  // button does. When the window is already up the layout does not move, so
+  // there is no reconcile to raise it — and when the session on screen is
+  // another one, the reconcile comes with the navigation, not here.
+  showPaneChoice(session, pane);
+  applyFloatFront(want);
+  return true;
 }
 
 /* Where a window's rank comes from is the page's to say — the z a node paints
@@ -74726,13 +74776,24 @@ function threadNoticeOpen(session, tid) {
     return;
   }
   globalThis.ThreadsPane?.focus(session, tid);
-  const lay = sessLayoutFor(session);
-  if (!(lay.split && talkShows(lay.pane, "threads"))) {
-    try {
-      setSessLayout(session, {
-        split: true, pane: lay.split && lay.pane === "qa" ? "both" : "threads",
-      });
-    } catch { /* storage off: the session still opens */ }
+  // Floating, the pane is a window on a canvas and the split layout below is
+  // not what is on screen (syncSplitPane reads float first): the request has
+  // to name the window itself, or the click changes the stored split that
+  // nothing paints and the reader sees nothing move (claunch-ozwp0).
+  // Guarded: the node harnesses slice this function without the floating
+  // canvas (noticehistory_check.js), and without it there is no window to
+  // raise — the split below is the whole of the click, as it was before.
+  const floating = typeof frontFloatPane === "function"
+    && frontFloatPane(session, "threads");
+  if (!floating) {
+    const lay = sessLayoutFor(session);
+    if (!(lay.split && talkShows(lay.pane, "threads"))) {
+      try {
+        setSessLayout(session, {
+          split: true, pane: lay.split && lay.pane === "qa" ? "both" : "threads",
+        });
+      } catch { /* storage off: the session still opens */ }
+    }
   }
   openSession(session);
 }
