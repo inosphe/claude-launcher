@@ -370,6 +370,24 @@ def test_requests_the_daemon_stopped_listing_are_closed(tmp_path):
     assert led.event("restart:r2")["state"] == "other"
 
 
+def test_a_failed_run_start_card_is_named_for_what_it_is(tmp_path):
+    """claunch-jlr6m: the dashboard's start-failure card rides the same
+    /api/flow-nudges list as a flow_nudge; the timeline row says which one."""
+    from claude_launcher.timeline.collect import Collector
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    stub = _StubClient()
+    stub.answers["/api/flow-nudges"] = {"requests": [
+        {"id": "n1", "session": "w1", "kind": "start-failure", "workflow": "improv-worker-v2",
+         "message": "x.yaml:255: unknown precheck 'fork'", "status": "pending"},
+        {"id": "n2", "session": "w2", "kind": "flow", "message": "pick one", "status": "pending"},
+    ]}
+    asyncio.run(Collector(stub, led).requests())
+    assert led.event("nudge:n1")["title"] == "런 시작 실패 (improv-worker-v2)"
+    assert "unknown precheck" in led.event("nudge:n1")["body"]
+    assert led.event("nudge:n2")["title"] == "사람 응답 재촉 (flow_nudge)"
+
+
 def test_a_lagging_source_read_does_not_reopen_an_answered_decision(tmp_path):
     led = Ledger(tmp_path / "ledger.sqlite3")
     led.upsert_events([_decision("kill:k1")])
