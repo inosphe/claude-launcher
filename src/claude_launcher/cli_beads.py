@@ -387,27 +387,62 @@ BOARD_CALL_ALLOWED_OPERATIONS: Tuple[str, ...] = (
 #: folding them into one column is what makes a reader think one of the two
 #: has been missed.
 #:
-#: ``init`` is the reason this table exists. ``bd init --force`` -- and its
-#: siblings ``--reinit-local``, ``--destroy-token`` and ``--discard-remote``
-#: -- destroy a board that is already there. ``bd`` ships a whole command
-#: (``init-safety``) to explain those flags, which is how destructive they
-#: are. Allowing the verb without this narrowing would allow the destruction
-#: with it.
+#: ``init`` is the reason this table exists, and it is also the entry that
+#: taught the lesson twice. It began as a DENY list -- ``--force`` and its
+#: siblings destroy a board that is already there, and ``bd`` ships a whole
+#: command (``init-safety``) to explain those flags. But the stated reason
+#: was broader than the list: ``--server`` is refused because it changes the
+#: board's STORAGE MODE, and a board initialised that way cannot be read by
+#: the embedded engine this repository runs. The same reason covers
+#: ``--proxied-server`` (and its six tunables), ``--external``,
+#: ``--shared-server``, ``--server-host``/``--server-port``/``--server-socket``/
+#: ``--server-user``/``--server-tls``, ``--team-server``, ``--backend``
+#: (which can name a removed backend) and ``--debug`` (it starts ITS OWN
+#: managed server). ``--remote <url>`` clones a different database before
+#: this board exists, and ``--from-jsonl`` imports rows -- which is the
+#: ``import`` verb, refused by the allow list, reached through ``init``.
 #:
-#: ``--server`` is here although it destroys nothing: it changes the board's
-#: STORAGE MODE, and a board initialised that way cannot be read by the
-#: embedded engine this repository runs -- so an ``init --server`` from a
-#: session would make a board the daemon cannot answer for.
-BOARD_CALL_REFUSED_FLAGS: Tuple[dict, ...] = (
-    {
-        "verb": "init",
-        "flags": ("--force", "--reinit-local", "--destroy-token",
-                  "--discard-remote", "--server"),
-        "why": "these flags reinitialise an existing board. A first init "
-               "(init_plan's [BINARY, 'init', '--prefix', <p>]) is allowed; "
-               "replacing a board is not",
-    },
-)
+#: A deny list cannot carry that reason, because the reason is about what
+#: the flags DO and ``bd init --help`` grows new spellings of it. So ``init``
+#: is judged by SHAPE: only the flags :func:`init_plan` itself writes are
+#: allowed, and everything else is refused without having to be named. This
+#: is the same inversion the verb table already made, applied one level down.
+#:
+#: Measured on bd 1.3.4: ``bd init --help`` carries 45 flags, of which
+#: claunch passes 3 (``--prefix``, and the value-carrying ``--db`` global).
+#: Named refusals therefore would have had to anticipate 42 spellings, and
+#: the next ``bd`` release adds more.
+BOARD_CALL_ALLOWED_FLAGS: dict = {
+    # ``init``: the shape ``init_plan`` writes is
+    # ``[BINARY, "--db", <path>, "init", "--prefix", <p>]`` -- the global
+    # ``--db`` is dropped by the normalizer before this is read, leaving
+    # ``("init", "--prefix", <p>)``. ``--non-interactive`` is listed because
+    # a session's init must never block on a prompt and a future caller may
+    # add it; ``-p`` is ``--prefix``'s short. ``-q``/``--quiet``/``--json``
+    # are output shaping and change nothing about the board.
+    "init": ("--prefix", "-p", "--non-interactive", "-q", "--quiet",
+             "--json"),
+}
+
+#: The reason text for a refused flag of an allowed verb, by verb. Separate
+#: from the tuples above so the two refusals (a flag that is not in the
+#: shape, and a flag named as destructive) do not read as one.
+BOARD_CALL_FLAG_REFUSAL: dict = {
+    "init": (
+        "init is allowed only in the shape claunch itself writes "
+        "(init_plan's [BINARY, --db <path>, init, --prefix <p>]). Every "
+        "other init flag changes what the board IS -- its storage mode "
+        "(--server, --proxied-server, --external, --shared-server, "
+        "--server-host/port/socket/user/tls, --team-server, --backend, "
+        "--debug), which database it clones (--remote), whether rows are "
+        "imported (--from-jsonl, which is the refused 'import' verb "
+        "reached another way), or whether an existing board is destroyed "
+        "(--force, --reinit-local, --destroy-token, --discard-remote). "
+        "bd 1.3.4 has 45 init flags and adds more; naming the bad ones is "
+        "what let six of them through"
+    ),
+}
+
 
 #: Global options refused at the VERY FRONT of the check, before
 #: :func:`normalized_for_policy` runs.
@@ -723,9 +758,12 @@ def call_policy_reason(args: Sequence[str],
     2. **The verb.** :func:`normalized_for_policy` strips global options from
        every position and rewrites ``br``'s aliases; the first word of the
        result is the verb. It must be one of :data:`BOARD_CALL_ALLOWED`.
-    3. **Refused flags** of allowed verbs (:data:`BOARD_CALL_REFUSED_FLAGS`):
-       ``init --force`` is the case -- the verb is allowed, the destruction
-       is not.
+    3. **The shape** of a verb whose flags change what the call does
+       (:data:`BOARD_CALL_ALLOWED_FLAGS`). ``init`` is judged this way: only
+       the flags :func:`init_plan` writes are allowed, so ``init --force``
+       (destruction) and ``init --proxied-server`` (a board the embedded
+       engine cannot read) are refused without either being named. Naming
+       the bad flags is what let six of them through.
 
     The normalized words are used for the DECISION and never for execution.
     :func:`run` and :func:`plan` keep the caller's original argv, so the
@@ -759,10 +797,47 @@ def call_policy_reason(args: Sequence[str],
             f"claunch uses {len(allowed)})"
         )
 
-    names = {w.split("=", 1)[0] for w in rest}
-    for rule in BOARD_CALL_REFUSED_FLAGS:
-        if rule["verb"] == verb and names.intersection(rule["flags"]):
-            return str(rule["why"])
+    allowed_flags = BOARD_CALL_ALLOWED_FLAGS.get(verb)
+    if allowed_flags is not None:
+        # An ALLOW list of flags, for the verbs whose danger is a shape
+        # rather than a word. ``init`` is the only one today: a deny list
+        # could not carry bd's reason (the flags change what the board IS),
+        # and six spellings of that reason got through before this
+        # inversion. Options that take a value are dropped WITH their
+        # value so a value that looks like a flag is not read as one.
+        stray = _flags_outside_shape(rest, allowed_flags)
+        if stray:
+            return f"{stray} is not the shape claunch runs. " + (
+                str(BOARD_CALL_FLAG_REFUSAL[verb])
+            )
+    return None
+
+
+def _flags_outside_shape(rest: Sequence[str],
+                         allowed: Sequence[str]) -> Optional[str]:
+    """The first option in ``rest`` that is not in ``allowed``, or ``None``.
+
+    Values are skipped: ``["--prefix", "--x"]`` names the prefix ``--x``, not
+    the option ``--x``. Only the options claunch writes take a value here,
+    so the value of any OTHER option is not skipped -- that is deliberate,
+    because the shape is refusing the option itself and the walk must see
+    the next word too.
+    """
+    allowed_set = set(allowed)
+    i = 0
+    words = list(rest)
+    while i < len(words):
+        word = words[i]
+        if not word.startswith("-"):
+            i += 1
+            continue
+        name = word.split("=", 1)[0]
+        if name not in allowed_set:
+            return name
+        if "=" not in word and name in ("--prefix", "-p"):
+            i += 2          # its value is the next word, whatever it looks like
+            continue
+        i += 1
     return None
 
 

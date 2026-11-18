@@ -535,30 +535,60 @@ def test_readonly_is_left_to_bd_because_bd_refuses_the_write_itself():
 # --------------------------------------------------------------------------- #
 # the flags of an allowed verb that change what it does
 # --------------------------------------------------------------------------- #
-def test_init_allows_the_first_init_and_refuses_the_destructive_flags():
-    """``init`` is the reason the flag table exists.
+def test_init_allows_the_first_init_and_refuses_every_other_shape():
+    """``init`` is judged by SHAPE, and this is the test that made it so.
 
-    ``bd init --force`` (and ``--reinit-local``, ``--destroy-token``,
-    ``--discard-remote``) destroy a board that is already there; ``bd`` ships
-    a whole command (``init-safety``) to explain them, which is how
-    destructive they are. The bare verb and the ``--prefix`` form are how a
-    board is first made and must stay allowed.
+    It began as a deny list of five destructive flags. ``bd``'s own reason
+    for refusing ``--server`` is broader than destruction -- it changes the
+    board's STORAGE MODE, and a board made that way cannot be read by the
+    embedded engine this repository runs. The same reason covers
+    ``--proxied-server``, ``--external``, ``--server-socket`` and the rest,
+    none of which were named, and ``plan()`` hands ``init`` straight through
+    on a first board creation. So the table became an allow list of the
+    flags :func:`init_plan` writes.
+
+    The standalone form here is the shape claunch actually composes:
+    ``init_plan`` writes ``[BINARY, "--db", <path>, "init", "--prefix", <p>]``
+    and the normalizer drops the ``--db`` global, so what the policy sees is
+    ``("init", "--prefix", <p>)``.
     """
     assert cli_beads.call_policy_reason(["init", "--prefix", "p"]) is None
     assert cli_beads.call_policy_reason(["init"]) is None
-    for flag in ("--force", "--reinit-local", "--destroy-token",
-                 "--discard-remote", "--server"):
-        assert cli_beads.call_policy_reason(["init", flag]) is not None, flag
-    # The flag is matched as a word, so ``--force=true`` is refused too.
-    assert cli_beads.call_policy_reason(["init", "--force=true"]) is not None
+    # A prefix whose VALUE looks like a flag is still a prefix, not a flag.
+    assert cli_beads.call_policy_reason(["init", "--prefix", "--weird"]) is None
+    assert cli_beads.call_policy_reason(["init", "--non-interactive"]) is None
+
+
+@pytest.mark.parametrize("flag", [
+    # destruction of an existing board
+    "--force", "--reinit-local", "--destroy-token", "--discard-remote",
+    # storage mode: a board the embedded engine cannot read
+    "--server", "--proxied-server", "--external", "--shared-server",
+    "--server-host", "--server-port", "--server-socket", "--server-user",
+    "--server-tls", "--team-server", "--backend", "--debug",
+    # which database / which rows
+    "--remote", "--from-jsonl",
+    # a proxied-server tunable, to keep one of the six in the list
+    "--proxied-server-root-path",
+])
+def test_every_init_flag_outside_the_shape_is_refused(flag):
+    """The reason named five flags and six more walked through.
+
+    Each of these is a spelling of the SAME reason ``--server`` is refused
+    for, which is why the shape has to carry it rather than a list. A deny
+    list can only refuse what someone thought of; the next ``bd`` release
+    adds more of these (1.3.4 already has 45 init flags).
+    """
+    assert cli_beads.call_policy_reason(["init", flag, "x"]) is not None, flag
+    assert cli_beads.call_policy_reason(["init", f"{flag}=x"]) is not None, flag
 
 
 def test_a_refused_flag_does_not_refuse_the_verb_that_does_not_own_it():
-    """The flags belong to ``init``, not to every verb.
+    """The shape belongs to ``init``, not to every verb.
 
     ``--force`` is also a real ``bd create``/``delete`` flag. Refusing it on
     every verb would refuse a legitimate ``create --force`` (used when the
-    prefix does not match the database), which is why the rule carries its
+    prefix does not match the database), which is why the shape carries its
     verb.
     """
     assert cli_beads.call_policy_reason(["create", "--title", "t", "--force"]) is None
