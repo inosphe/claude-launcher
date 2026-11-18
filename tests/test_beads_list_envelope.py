@@ -25,11 +25,10 @@ import pytest
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "workflows"
 
-#: Every bundled workflow that reads a board listing over a pipe.
-WORKFLOW_FILES = (
-    WORKFLOWS / "improv-worker.yaml",
-    WORKFLOWS / "v2" / "improv-worker-v2.yaml",
-)
+#: Every bundled workflow. The read side is checked across all of them, not only
+#: the two that carry the scripts today: a new one added tomorrow with the same
+#: one-shape spelling must turn this red, not slip in because nobody listed it.
+WORKFLOW_FILES = tuple(sorted(WORKFLOWS.rglob("*.yaml")))
 
 ROWS = [
     {"id": "a", "created_by": "me", "assignee": None, "status": "open", "issue_type": "task"},
@@ -42,22 +41,30 @@ DICT_ENVELOPE = {"issues": ROWS, "total": len(ROWS), "limit": 0, "offset": 0,
 BARE_ARRAY = ROWS
 
 
-def _inline_scripts(path: Path) -> list[str]:
-    """The ``python -c "..."`` bodies the workflow text hands to a shell.
+def _listing_scripts(path: Path) -> list[str]:
+    """The ``python -c`` bodies this file feeds from ``beads list --json``.
 
-    The commands live in YAML block scalars, and YAML folds a block's line
-    breaks into single spaces. The text is folded the same way here before it
-    is matched, so what this hands to a shell is what the workflow hands to a
-    shell — the newlines in the source are not Python's newlines.
+    Only a *listing* has the ambiguous envelope. ``show --json`` and
+    ``ready --json`` are bare arrays on both backends, so a script reading one
+    of those is correct as it stands and must not be forced into the
+    shape-agnostic form — widening the check to "any script that reads stdin"
+    would turn a correct file red and teach the next reader to ignore this test.
+
+    The feeding command is read from the pipe that precedes the script, folded
+    the same way YAML folds it (see ``_inline_scripts``).
     """
     text = path.read_text(encoding="utf-8")
     scripts = []
-    for script in re.findall(r'python -c "(.*?)"', text, re.S):
-        folded = " ".join(script.split())
+    for match in re.finditer(r'python -c "(.*?)"', text, re.S):
+        # The command that feeds this script: the text between the previous
+        # backtick/newline-delimited command boundary and the pipe.
+        back = " ".join(text[max(0, match.start() - 400):match.start()].split())
+        if not re.search(r"beads\s+list\b[^|]*--json\s*\|\s*[^|]*$", back):
+            continue
+        script = match.group(1)
         lines = [ln.strip() for ln in script.splitlines()]
-        scripts.append(" ".join(n for n in lines if n) or folded)
+        scripts.append(" ".join(n for n in lines if n))
     return scripts
-
 
 
 def _run(script: str, payload) -> list:
@@ -70,19 +77,26 @@ def _run(script: str, payload) -> list:
     return json.loads(proc.stdout)
 
 
-@pytest.mark.parametrize("path", WORKFLOW_FILES, ids=lambda p: p.name)
-def test_every_board_listing_reads_both_envelope_shapes(path: Path):
+def test_every_board_listing_reads_both_envelope_shapes():
     """A listing script must give the same rows for a dict and for an array."""
-    scripts = [s for s in _inline_scripts(path) if "json.load(sys.stdin)" in s]
-    assert scripts, f"{path.name}: no board-listing script found — did they move?"
+    found = {path: _listing_scripts(path) for path in WORKFLOW_FILES}
+    found = {path: scripts for path, scripts in found.items() if scripts}
 
-    for script in scripts:
-        assert _run(script, DICT_ENVELOPE) == _run(script, BARE_ARRAY), (
-            f"{path.name}: this script reads one envelope shape only:\n{script}"
-        )
+    # The four sites this test was written for. If the way the workflows reach
+    # the board changes, this is what says so instead of the test going quietly
+    # vacuous.
+    assert sum(len(s) for s in found.values()) >= 4, (
+        "no board-listing script found in any workflow — did they move?"
+    )
+
+    for path, scripts in found.items():
+        for script in scripts:
+            assert _run(script, DICT_ENVELOPE) == _run(script, BARE_ARRAY), (
+                f"{path.name}: this script reads one envelope shape only:\n{script}"
+            )
 
 
-@pytest.mark.parametrize("path", WORKFLOW_FILES, ids=lambda p: p.name)
+@pytest.mark.parametrize("path", WORKFLOW_FILES, ids=lambda p: p.relative_to(WORKFLOWS).as_posix())
 def test_no_workflow_hard_codes_one_envelope(path: Path):
     """The one-shape spelling is the regression this whole file exists for."""
     text = path.read_text(encoding="utf-8")
