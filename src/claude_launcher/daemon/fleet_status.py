@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+import urllib.parse
 from typing import Callable, Dict, List, Optional
 
 from .. import fleet, milestone, planner_http
@@ -127,7 +128,8 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
           public_for: Callable[[str], str],
           threads_of: Optional[Callable[[str], List[dict]]] = None,
           opener: planner_http.Opener = planner_http._open,
-          heads: Optional[Callable[[dict, str], dict]] = None) -> dict:
+          heads: Optional[Callable[[dict, str], dict]] = None,
+          progress_of: Optional[Callable[[dict], dict]] = None) -> dict:
     """The status payload of launch record ``rec``. ``preset`` is the parsed
     preset document (``None`` when it no longer exists). ``board(dir)`` makes
     a milestone board, ``lookup(name)`` answers a session's info,
@@ -140,14 +142,18 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
 
     ``human_steps`` lists the person's steps of the launch -- today the
     milestone's play check (:func:`human_steps`), the record the Fleet card
-    and the MCP tools both read (claunch-f92qg)."""
+    and the MCP tools both read (claunch-f92qg).
+
+    ``progress`` is the milestone's progress bar and the one thing holding
+    it (:func:`progress`, claunch-t9sda); ``progress_of(planner)`` replaces
+    :func:`claude_launcher.planner_http.milestone_progress` (tests)."""
     decl = fleet.status_declaration(preset or {})
     out: Dict[str, object] = {
         "launch": {k: rec.get(k) for k in ("id", "at", "by", "preset", "spec", "mesh",
                                             "workspace", "board", "sessions", "ok", "inputs")},
         "preset_found": preset is not None, "status": decl["status"],
         "milestone": None, "planner": None, "sessions": [], "actions": [],
-        "human_steps": [],
+        "human_steps": [], "progress": None,
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     sessions = _session_rows(list(rec.get("sessions") or []), lookup, runs_of)
@@ -155,6 +161,7 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
     kinds = {s["run"] for s in decl["status"]}
     planner: dict = {}
     rows: List[dict] = []
+    st: dict = {}
     if kinds & {"milestone", "planner"}:
         # A record from before claunch-dwwyx keeps the value under the run
         # input's name (``spec``); normalize_inputs moves it to ``epic``.
@@ -179,6 +186,12 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
             out["milestone"] = ms
             if not ms["error"]:
                 out["human_steps"] = human_steps(rec, b, spec, heads=heads)
+                out["progress"] = progress(
+                    planner, epic=str(ms.get("epic") or ""), state=st, rows=rows,
+                    steps=out["human_steps"],
+                    public=public_for(str(planner.get("server") or "")),
+                    read=progress_of or (lambda p: planner_http.milestone_progress(
+                        p, opener=opener)))
     if "planner" in kinds:
         kind = str(planner.get("kind") or "")
         if not planner:
@@ -191,6 +204,10 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
             out["planner"] = planner_http.gds6_panel(
                 planner, rows, public=public_for(str(planner.get("server") or "")), opener=opener)
     root = root_session(sessions)
+    if out["progress"] and out["progress"].get("blocker") and root:
+        b_ = out["progress"]["blocker"]
+        if b_.get("turn") == "agent" and b_.get("stage") in ("landing", "confirm"):
+            b_["who"] = root["session"]
     if rows and root and threads_of is not None:
         try:
             threads = list(threads_of(root["session"]) or [])
@@ -208,6 +225,165 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
     out["root_run"] = slot
     out["actions"] = [_action_state(a, run) for a in decl["actions"]]
     return out
+
+
+# --------------------------------------------------------------------------- #
+# the progress bar (claunch-t9sda)
+# --------------------------------------------------------------------------- #
+
+#: What the gds6 cells say when they could not be read: an unreachable server
+#: and a refused token are different fixes, so they are different words.
+GDS6_DOWN = {"unreachable": "gds6 응답 없음", "auth": "gds6 인증 거절",
+             "refused": "gds6 응답 오류", "missing": "gds6 에 이 마일스톤 없음",
+             "unset": "gds6 연결 없음"}
+#: The play check's state words (the card's own, fleet-page.js STEP_STATE).
+CHECK_WORD = {"awaiting": "확인 대기", "approved": "승인됨 · 병합 대기", "landed": "병합됨",
+              "land-failed": "LAND FAILED", "closed-unapproved": "승인 기록 없음",
+              "scopes-open": "범위 진행 중", "not-requested": "확인 요청 전",
+              "unreadable": "읽지 못함"}
+
+
+def _cell(key: str, label: str, done=None, total=None, *, state: str = "ok",
+          note: str = "", link: str = "", sub: str = "") -> dict:
+    return {"key": key, "label": label, "done": done, "total": total, "state": state,
+            "note": note, "link": link, "sub": sub}
+
+
+def _gds6_cells(got: dict, ws: str, name: str, public: str) -> List[dict]:
+    """The design and implementation cells from one milestone-progress row
+    (gds6-8mndu CONTRACT v1). Design = (covered + excluded) / features;
+    implementation = delivery runs done / all runs (the issue's rule, plan
+    d1), with the rules implemented beside it as a sub line."""
+    if got.get("state") != "ok" or not isinstance(got.get("row"), dict):
+        word = GDS6_DOWN.get(str(got.get("state")), "gds6 응답 오류")
+        return [_cell(k, lbl, state="down", note=word, sub=str(got.get("error") or ""))
+                for k, lbl in (("design", "설계"), ("implementation", "구현"))]
+    row = got["row"]
+    link = planner_http.public_path(
+        public, f"/w/{urllib.parse.quote(ws, safe='')}/plane/#/frames/saved?items=rules&milestone="
+        f"{urllib.parse.quote(name, safe='')}")
+    d = row.get("design") if isinstance(row.get("design"), dict) else {}
+    counts = d.get("counts") if isinstance(d.get("counts"), dict) else None
+    if counts is None:
+        design = _cell("design", "설계", state="unknown", link=link,
+                       note="기능 수 없음" + (f" (stages {got.get('stages')})"
+                                            if got.get("stages") not in (None, "ok") else ""),
+                       sub=f"범위 {int(d.get('scopes') or 0)}개")
+    else:
+        design = _cell("design", "설계",
+                       int(counts.get("covered") or 0) + int(counts.get("excluded") or 0),
+                       int(counts.get("features") or 0), link=link,
+                       sub=f"남음 {int(counts.get('remaining') or 0)} · 제외 {int(counts.get('excluded') or 0)}")
+    im = row.get("implementation") if isinstance(row.get("implementation"), dict) else {}
+    runs = im.get("runs") if isinstance(im.get("runs"), dict) else {}
+    total = sum(int(v or 0) for v in runs.values())
+    status = im.get("status") if isinstance(im.get("status"), dict) else {}
+    sub = f"규칙 구현 {int(status.get('implemented') or 0)}/{int(im.get('rules') or 0)}"
+    if im.get("off_master"):
+        sub += f" · master 밖 {int(im['off_master'])}"
+    if got.get("board_error"):
+        sub += " · 원장 읽기 실패"
+    impl = _cell("implementation", "구현", int(runs.get("done") or 0), total, link=link,
+                 note="" if total else "전달 실행 없음", sub=sub)
+    return [design, impl]
+
+
+def _step_of(steps: List[dict]) -> Optional[dict]:
+    return next((s for s in steps if s.get("kind") == milestone.KIND_CHECK), None)
+
+
+def _confirm_cell(step: Optional[dict]) -> dict:
+    """승인 then 병합: 2 steps of the play check (claunch-f92qg records)."""
+    if step is None:
+        return _cell("confirm", "확인", state="none", note="확인 chore 없음")
+    if step.get("error"):
+        return _cell("confirm", "확인", state="down", note="읽지 못함", sub=str(step["error"]))
+    st = str(step.get("state") or "")
+    done = 2 if st == "landed" else 1 if st in ("approved", "land-failed") else 0
+    return _cell("confirm", "확인", done, 2, note=CHECK_WORD.get(st, st),
+                 link=f"#fl-hstep-{step.get('check') or ''}",
+                 state="error" if st in ("land-failed", "closed-unapproved") else "ok")
+
+
+def _blocker(got: dict, ws: str, public: str, rows: List[dict], step: Optional[dict],
+             state: dict) -> Optional[dict]:
+    """The one thing holding the milestone, front first: gds6's own blocker
+    (design and delivery), then the scopes (a decision, a failure, a hold, a
+    result the scheduler has to merge), then the play check. ``turn`` is
+    ``human`` or ``agent``; ``who`` names the agent when known (the caller
+    fills the scheduler's session)."""
+    row = got.get("row") if got.get("state") == "ok" else None
+    gb = row.get("blocker") if isinstance(row, dict) else None
+    if isinstance(gb, dict) and gb.get("code"):
+        stage = "design" if gb["code"] in ("no_scopes", "all_excluded", "unassigned_rules") \
+            else "implementation"
+        return {"stage": stage, "code": str(gb["code"]), "turn": str(gb.get("turn") or "human"),
+                "who": "사람" if gb.get("turn") != "agent" else "에이전트",
+                "message": str(gb.get("message") or gb["code"]),
+                "count": int(gb.get("count") or 0),
+                "link": planner_http.public_path(public, str(gb.get("path") or ""))}
+
+    def scopes(pred) -> List[dict]:
+        return [r for r in rows if pred(r)]
+    for code, pred, turn, word in (
+            ("scope_decision", lambda r: r.get("state") == "decision", "human", "결정 대기"),
+            ("scope_failed", lambda r: r.get("state") == "failed", "human", "범위 실패 — 다시 시작"),
+            ("scope_held", lambda r: r.get("held") and r.get("state") != "merged", "human", "보류"),
+            ("landing_wait", lambda r: r.get("state") == "candidate", "agent",
+             "착지 대기 — 스케줄러가 범위 결과를 병합한다")):
+        hit = scopes(pred)
+        if hit:
+            first = hit[0]
+            return {"stage": "landing", "code": code, "turn": turn,
+                    "who": "사람" if turn == "human" else "에이전트",
+                    "message": f"{word}: {', '.join(r['id'] for r in hit)}",
+                    "count": len(hit),
+                    "link": str(first.get("decision_url") or "") if code == "scope_decision" else ""}
+    if step is None or step.get("error"):
+        return None
+    st = str(step.get("state") or "")
+    link = f"#fl-hstep-{step.get('check') or ''}"
+    table = {
+        "awaiting": ("confirm_wait", "human", "확인 대기 — 「한 판 확인」을 승인하거나 문제를 남긴다"),
+        "closed-unapproved": ("confirm_wait", "human", "확인 chore 가 승인 없이 닫혔다 — 승인이 필요하다"),
+        "land-failed": ("land_failed", "human", "LAND FAILED — 병합이 실패했다"),
+        "approved": ("land_wait", "agent", "승인됨 — 스케줄러의 병합을 기다린다"),
+        "not-requested": ("confirm_request", "agent", "확인 요청 대기 — 스케줄러가 확인을 요청한다"),
+    }
+    if st not in table or (st == "not-requested" and state.get("next") != "confirm"):
+        return None
+    code, turn, msg = table[st]
+    return {"stage": "confirm", "code": code, "turn": turn,
+            "who": "사람" if turn == "human" else "에이전트", "message": msg, "count": 1,
+            "link": link}
+
+
+def progress(planner: dict, *, epic: str, state: dict, rows: List[dict], steps: List[dict],
+             public: str, read: Callable[[dict], dict]) -> dict:
+    """The milestone's progress bar: four cells (설계 · 구현 · 착지 · 확인),
+    each with its count and the screen it comes from, and the one thing
+    holding it. The design and implementation cells are gds6's
+    (:func:`planner_http.milestone_progress`); when gds6 does not answer
+    they say so and the board's two cells are drawn regardless."""
+    ws, name = str(planner.get("workspace") or ""), str(planner.get("milestone") or "")
+    if str(planner.get("kind") or "") != "gds6" or not planner.get("server"):
+        got = {"state": "unset", "error": "planner 가 gds6 이 아니거나 server 가 없다"}
+    else:
+        got = read(planner)
+    closed = len(state.get("closed") or [])
+    total = int(state.get("scopes") or 0)
+    landing = _cell("landing", "착지", closed, total,
+                    link=f"#/beads/{urllib.parse.quote(epic, safe='')}" if epic else "",
+                    note="" if total else "범위 없음",
+                    sub=f"에픽 {epic}" + (f" · 진행 {len(state.get('active') or [])}"
+                                          if state.get("active") else ""))
+    step = _step_of(steps)
+    cells = _gds6_cells(got, ws, name, public) + [landing, _confirm_cell(step)]
+    blocker = None if step is not None and step.get("state") == "landed" else \
+        _blocker(got, ws, public, rows, step, state)
+    return {"milestone": name, "gds6": {k: got.get(k) for k in (
+                "state", "error", "computed_at", "cached")},
+            "cells": cells, "blocker": blocker}
 
 
 def human_steps(rec: dict, b, spec: str, *, heads=None) -> List[dict]:

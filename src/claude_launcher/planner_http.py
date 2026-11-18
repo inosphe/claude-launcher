@@ -30,6 +30,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,7 +40,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 from . import planner_token
 
 #: The only paths a request may name (under ``/w/<workspace>``), all GET.
-ENDPOINTS = (re.compile(r"^/api/delivery/[^/?#]+$"), re.compile(r"^/api/delivery$"))
+ENDPOINTS = (re.compile(r"^/api/delivery/[^/?#]+$"), re.compile(r"^/api/delivery$"),
+             # The milestone progress summary (gds6-8mndu CONTRACT v1, claunch-t9sda).
+             re.compile(r"^/api/milestone-progress$"))
 #: Seconds one GET may take before the server counts as unreachable.
 TIMEOUT = 3.0
 #: Planner kinds this panel can read.
@@ -288,3 +292,105 @@ def gds6_panel(planner: dict, rows: List[dict], *, public: str = "",
             item["error"] = str(exc)
         out["runs"].append(item)
     return out
+
+
+# --------------------------------------------------------------------------- #
+# the milestone progress summary (claunch-t9sda)
+# --------------------------------------------------------------------------- #
+
+#: Seconds one answer of ``GET /api/milestone-progress`` (gds6-8mndu CONTRACT
+#: v1) is reused for. The live answer takes 1.1-2.1 s and the Fleet pane
+#: redraws every 30 s per open pane, so every redraw asking again would put
+#: that wait on each one; a failed answer is kept as long, so an unreachable
+#: server is not asked once per redraw either.
+PROGRESS_TTL = 30.0
+PROGRESS_PATH = "/api/milestone-progress"
+
+_progress_cache: Dict[Tuple[str, str], Tuple[float, dict]] = {}
+_progress_locks: Dict[Tuple[str, str], threading.Lock] = {}
+_progress_guard = threading.Lock()
+
+
+def _progress_lock(key: Tuple[str, str]) -> threading.Lock:
+    with _progress_guard:
+        return _progress_locks.setdefault(key, threading.Lock())
+
+
+def progress_reset() -> None:
+    """Forget every cached progress answer (tests)."""
+    with _progress_guard:
+        _progress_cache.clear()
+
+
+def _progress_fetch(server: str, ws: str, *, opener: Opener, timeout: float) -> dict:
+    """One ``GET`` of the summary as ``{state, error, body}``. ``state``:
+    ``ok``; ``unreachable`` (no answer, a relay 502/504, the timeout);
+    ``auth`` (401: the relay's login gate or gds6 refusing the machine
+    token -- not the same thing as no answer); ``refused`` (any other
+    error, or an answer that is not the contract's)."""
+    try:
+        body = get(server, ws, PROGRESS_PATH, timeout=timeout, opener=opener)
+    except TokenError as exc:   # a ValueError: before the address check below
+        return {"state": "auth", "error": str(exc), "body": None}
+    except ValueError as exc:
+        return {"state": "refused", "error": str(exc), "body": None}
+    except Unreachable as exc:
+        return {"state": "unreachable", "error": str(exc) or "응답 없음", "body": None}
+    except Refused as exc:
+        return {"state": "auth" if exc.status == 401 else "refused", "error": str(exc),
+                "body": None}
+    if body.get("ok") is not True or not isinstance(body.get("milestones"), list):
+        return {"state": "refused", "error": "the answer is not milestone-progress v1",
+                "body": None}
+    return {"state": "ok", "error": "", "body": body}
+
+
+def milestone_progress(planner: dict, *, opener: Opener = _open, timeout: float = TIMEOUT,
+                       ttl: float = PROGRESS_TTL, clock: Callable[[], float] = time.monotonic
+                       ) -> dict:
+    """The progress row of the planner's milestone, read from its server.
+
+    ``{state, error, row, computed_at, stages, board_error, cached}``:
+    ``state`` is :func:`_progress_fetch`'s, or ``missing`` when the server
+    answered without a row named ``planner.milestone``. One answer per
+    (server, workspace) is kept for ``ttl`` seconds and shared by every
+    milestone on that server; callers that miss the cache at the same time
+    wait on one lock per key, so the server is asked once (s6451 m-aabab0b5)."""
+    server, ws = str(planner.get("server") or ""), str(planner.get("workspace") or "")
+    name = str(planner.get("milestone") or "")
+    key = (server, ws)
+    with _progress_lock(key):
+        hit = _progress_cache.get(key)
+        cached = bool(hit and clock() - hit[0] < ttl)
+        if cached:
+            got = hit[1]
+        else:
+            got = _progress_fetch(server, ws, opener=opener, timeout=timeout)
+            _progress_cache[key] = (clock(), got)
+    out = {"state": got["state"], "error": got["error"], "row": None, "computed_at": "",
+           "stages": None, "board_error": None, "cached": cached}
+    body = got.get("body")
+    if got["state"] == "ok" and isinstance(body, dict):
+        out.update(computed_at=str(body.get("computed_at") or ""), stages=body.get("stages"),
+                   board_error=body.get("board_error"))
+        row = next((r for r in body["milestones"]
+                    if isinstance(r, dict) and r.get("milestone") == name), None)
+        if row is None:
+            out.update(state="missing", error=f"gds6 의 milestone-progress 에 {name!r} 행이 없다")
+        else:
+            out["row"] = row
+    return out
+
+
+def public_path(public: str, path: str) -> str:
+    """A screen path gds6 names relative to its server root (``/w/<ws>/...``,
+    CONTRACT v1 ``blocker.path``) under the public address, or ``""`` when no
+    public address is configured or the path is not one of gds6's."""
+    public = str(public or "").rstrip("/")
+    path = str(path or "")
+    if not public or not path.startswith("/w/"):
+        return ""
+    parts = urllib.parse.urlsplit(public)
+    if parts.scheme not in ("http", "https") or parts.username or parts.password:
+        return ""
+    return public + path

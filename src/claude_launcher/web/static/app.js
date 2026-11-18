@@ -73699,6 +73699,8 @@ function noticePanelGateRow(type, rec) {
   const rid = String(rec.id);
   const read = gateIsRead(type, rid);
   const row = el("div", "notice-row pending" + (read ? " read" : ""));
+  // gateGoTo finds the row by this (claunch-t9sda: the Fleet pane's 누를 것).
+  if (row.dataset) row.dataset.gate = `${type}:${rid}`;
   const hidden = gateIsHidden(type, rid);
   const head = el("div", "notice-row-head");
   const actions = el("div", "gate-actions");
@@ -73750,6 +73752,37 @@ function noticePanelGateRow(type, rec) {
   row.appendChild(noticeAgeLine(gateSeenAt(type, rid), !!rec.optional));
   return row;
 }
+
+/* The waiting requests a Fleet status lists under 「누를 것」 (claunch-t9sda,
+   fleet-page.js pressables): each kind's pending records as its last poll
+   answered them, without the deleted ones and the gates a step declared
+   silent -- the same set the bell counts. */
+globalThis.FleetGates = () => {
+  const out = {};
+  for (const [type, recs] of Object.entries(gatePending)) {
+    out[type] = recs.filter((r) => !gateIsDeleted(type, r.id) && noticeGatePlacement(r) !== "silent");
+  }
+  return out;
+};
+
+/* Go to one waiting request's card: the notice panel opens on Waiting on
+   you and its row is scrolled to and marked for a moment. The panel row
+   carries the card's own buttons, so the press stays the card's. */
+function gateGoTo(type, rid) {
+  noticePanelToggle(true);
+  noticePanelTabSet("waiting");
+  const find = () => {
+    const panel = $("notice-panel");
+    const row = panel && panel.querySelector(`[data-gate="${CSS.escape(`${type}:${rid}`)}"]`);
+    if (!row) return false;
+    if (typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "center" });
+    row.classList.add("notice-row-flash");
+    setTimeout(() => row.classList.remove("notice-row-flash"), 1500);
+    return true;
+  };
+  if (!find()) setTimeout(find, 50);
+}
+globalThis.gateGoTo = gateGoTo;
 
 /* The panel rows of the gate kinds, one per kind, each named by its
    NOTICE_SOURCES entry: what the card says, with the card's buttons. */
