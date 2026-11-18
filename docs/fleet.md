@@ -255,6 +255,21 @@ actions:
 - 내장 `milestone` 프리셋은 `scopes`(milestone)·`planner` 현황과 `wake`(스케줄러 깨우기,
   `report woke`)·`stop`(스케줄러 정지, `select stop`) 동작을 선언한다.
 
+### 4d. 세션 화면의 Fleet 창 (claunch-zjbjs)
+
+마일스톤 fleet 실행의 스케줄러나 워커 세션의 머리줄에는 **⚑ fleet** 버튼이 있다. 누르면 그
+세션이 속한 실행의 현황(4c절)이 분할 창으로 열린다. 띄우기·전체 화면은 다른 창과 같다.
+
+- 창을 그리는 함수는 현황 탭과 같다(`FleetPage.statusView`, 동작은 `FleetPage.pressAction`).
+  범위 표·planner 패널·세션·동작과 동작의 확인 단계, 공개 주소 미설정이면 링크를 내지 않는
+  규칙이 두 곳에서 같다.
+- 어느 세션에 버튼을 낼지는 `GET /api/fleet/members`(`fleet_status.members`)가 정한다. 실행
+  기록(4b절)의 `sessions` 에 이름이 있고 그 프리셋이 `milestone` 현황을 선언한 세션만 답에
+  든다. 한 세션이 두 기록에 있으면 최신 기록이다. 역할은 루트(부모가 그 실행 밖)가
+  `scheduler`, 나머지가 `worker` 다. 기록에 없는 세션에는 버튼이 없다.
+- 워커 세션의 창에서는 `milestone.state` 의 `assignments` 가 그 세션에 준 범위가 표의 맨 위로
+  오고 강조되며, 표 위에 「<세션> 이 맡은 범위」 줄이 선다.
+
 ## 5. 저장 위치와 HTTP
 
 사용자 프리셋은 `<런처 홈>/fleet-presets/<name>.yaml` 에 저장된다. 내장 프리셋과 같은 이름으로
@@ -271,6 +286,7 @@ actions:
 | `POST /api/fleet/preflight` | `{preset, launch}` → `{checks: [{id, label, check, ok, detail}], ok}` (4a절) |
 | `POST /api/fleet/launch` | 같은 입력으로 import. 에이전트 호출자는 기본값에서 403(`permissions.fleet.launch`). 사전 점검 실패는 400 + `preflight_error`. 중간 정지는 409 + `log`, `resumable` |
 | `GET /api/fleet/launches` | 실행 기록(4b절), 최신순 |
+| `GET /api/fleet/members` | 세션별 소속 마일스톤 실행 `{members: {<세션>: {launch, preset, role, root, at}}}`(4d절) |
 | `GET /api/fleet/launches/{id}/status` | 그 기록의 현황: 범위 표·planner 패널·세션·동작(4c절). 없는 기록은 404 |
 | `POST /api/fleet/launches/{id}/actions/{aid}` | 선언된 동작. 에이전트 호출자는 403, 없는 동작 404, 열려 있지 않으면 409(4c절) |
 | `POST /api/fleet/proposals` | 에이전트의 실행 제안 `{session, preset, launch, reason}`. launch 와 같은 검사를 거친다(7절) |

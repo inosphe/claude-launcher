@@ -251,7 +251,8 @@ sched (coordinator, milestone-scheduler-v2)   ← 이슈 없음, 시작 입력 s
 - 워커는 `start_issue: pending` 으로 뜨고, 스케줄러의 배정 메시지로 첫 범위를 받는다.
 - 시작한 뒤에는 Fleet 페이지의 현황 탭이 범위별 상태(`milestone.scope_rows`: 대기·진행·결정
   대기·병합 후보·통합됨·실패), 워커별 배정, gds6 설계 run 과 결정 대기 링크를 보여 준다
-  (`docs/fleet.md` 4c절).
+  (`docs/fleet.md` 4c절). 같은 현황은 스케줄러·워커 세션 화면의 ⚑ fleet 창에도 나오고, 워커 창은
+  그 워커에게 배정된 범위를 맨 위에 표시한다(`docs/fleet.md` 4d절).
 
 ## 7. 사용자 결정으로 올리는 것과 보류 (claunch-60fzx, quu9f)
 

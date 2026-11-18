@@ -201,6 +201,42 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
     return out
 
 
+def members(records: List[dict], *, preset_of: Callable[[dict], Optional[dict]],
+            lookup: Callable[[str], Optional[dict]]) -> Dict[str, dict]:
+    """Which milestone fleet each session belongs to (claunch-zjbjs): the
+    session's Fleet pane is offered only to a session a launch named, and it
+    draws that launch. ``records`` newest first (:func:`fleet_launches.
+    list_records`); a session in two launches answers the newer. Only a
+    launch whose preset declares the ``milestone`` status counts. The role
+    is ``scheduler`` for the launch's root (its parent is outside the
+    launch, as :func:`root_session` reads it) and ``worker`` for the rest."""
+    out: Dict[str, dict] = {}
+    kinds_of: Dict[str, bool] = {}
+    for rec in records:
+        names = [str(n) for n in rec.get("sessions") or [] if n]
+        if not names or all(n in out for n in names):
+            continue
+        pname = str(rec.get("preset") or "")
+        if pname not in kinds_of:
+            decl = fleet.status_declaration(preset_of(rec) or {})
+            kinds_of[pname] = any(s.get("run") == "milestone" for s in decl["status"])
+        if not kinds_of[pname]:
+            continue
+        names_set = set(names)
+        parents = {n: str((lookup(n) or {}).get("parent") or "") for n in names}
+        # A session gone from the registry has no parent and reads as outside
+        # the launch; the launch order breaks the tie (the root is spawned
+        # first), so a record with no registry left answers its first name.
+        root = next((n for n in names if parents[n] not in names_set), names[0])
+        for n in names:
+            if n in out:
+                continue
+            out[n] = {"launch": str(rec.get("id") or ""), "preset": pname,
+                      "role": "scheduler" if n == root else "worker",
+                      "root": root, "at": rec.get("at")}
+    return out
+
+
 def apply_action(action: dict, run_slot: Dict[str, str], *, by: str = "") -> dict:
     """Press ``action`` (an entry of :func:`build`'s ``actions`` that is
     ``available``) on the root run ``run_slot`` ({cwd, scope}) as a person."""
@@ -334,5 +370,14 @@ def install(app, *, board: Callable[[str], object]) -> None:
         return web.json_response({"ok": True, "action": action, "status": result.get("status"),
                                   "nudge_scheduled_sessions": nudged})
 
+    async def member_map(_request):
+        d = deps()
+
+        def read() -> Dict[str, dict]:
+            return members(fleet_launches.list_records(fleet_launches.MAX_LIST),
+                           preset_of=preset_of, lookup=d["lookup"])
+        return web.json_response({"members": await asyncio.to_thread(read)})
+
+    app.router.add_get("/api/fleet/members", member_map)
     app.router.add_get("/api/fleet/launches/{lid}/status", status)
     app.router.add_post("/api/fleet/launches/{lid}/actions/{aid}", act)

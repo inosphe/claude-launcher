@@ -319,11 +319,11 @@ def test_the_pane_is_reachable_from_the_session_header():
     assert 'btn: "term-beadstreebtn", title: "🗂 beads"' in app
     assert '  beadstree: {\n' in app
     assert '"vm", "wrapup", "plan", "chat", "threads", "qa", "both", "briefing", "beadstree",' in app
-    assert '"chat", "qa", "threads", "both", "beadstree"]' in app   # pane allow-list
+    assert '"chat", "qa", "threads", "both", "beadstree", "fleet"]' in app   # pane allow-list
     assert 'if (kind === "beadstree") { globalThis.BeadsTreePane?.mount(body, name); return rec; }' in app
     assert 'if (kind === "beadstree") globalThis.BeadsTreePane?.unmount();' in app
     assert '$("term-beadstreebtn").addEventListener("click", () => toggleSplitPane("beadstree"));' in app
-    assert '  "term-beadstreebtn",\n' in app                     # MOBILE_HEADER_PANE_BUTTONS
+    assert '  "term-beadstreebtn", "term-fleetbtn",\n' in app    # MOBILE_HEADER_PANE_BUTTONS
     # The toolbar's fit order and its overflow glyph, or the button stays in
     # the row when the column narrows (or vanishes from the ⋯ menu's icon).
     toolbar = (STATIC / "toolbar.js").read_text(encoding="utf-8")

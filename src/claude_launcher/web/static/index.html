@@ -855,6 +855,12 @@
            a board is written. -->
       <button id="term-beadstreebtn" class="term-btn split-btn" type="button" aria-pressed="false"
               title="the beads issues this session and its child sessions hold, as a tree">🗂 beads</button>
+      <!-- The same pane, holding the milestone fleet launch this session is
+           the scheduler or a worker of (fleet-pane.js, claunch-zjbjs): the
+           #/fleet status tab's renderer over that launch. Hidden unless a
+           milestone launch named the session (/api/fleet/members). -->
+      <button id="term-fleetbtn" class="term-btn split-btn hidden" type="button" aria-pressed="false"
+              title="the milestone fleet this session belongs to — its scopes, planner and actions">⚑ fleet</button>
       <!-- Review request (claunch-72cmk.1): one press ensures a reviewer
            (the improv-worker-v2 reviewer-ensure steps), and the daemon opens
            or reuses the '사전 리뷰 — <issue>' thread, invites the reviewer and
@@ -2225,6 +2231,7 @@
 <script src="static/wrapup-pane.js"></script>
 <script src="static/plan-pane.js"></script>
 <script src="static/beads-tree-pane.js"></script>
+<script src="static/fleet-pane.js"></script>
 <script src="static/talk-pane.js"></script>
 <script src="static/glossary-composer.js"></script>
 <script src="static/operator_fab.js"></script>
