@@ -110,7 +110,7 @@ const server = http.createServer((req, res) => {
         // a page all of one second: the page cannot move past it by `at`
         return json({ events: Array.from({ length: limit }, (_, k) => ({ ...EVENTS[2], id: 100000 + k })), truncated: true });
       }
-      const rows = EVENTS.filter((e) => e.at >= since && e.at <= until);
+      const rows = (mode === "empty" ? [] : mode === "one" ? [ev(NOW - 1800, "session.open", "a")] : EVENTS).filter((e) => e.at >= since && e.at <= until);
       return json({ since, until, events: rows.slice(0, limit), truncated: rows.length > limit });
     }
     if (p === "/api/refgraph/edges") {
@@ -443,7 +443,34 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     assert.equal(spans.length, 15, "3600 s halved down to EDGE_SPLIT_MIN: 1 + 2 + 4 + 8 reads");
     assert.equal(Math.min(...spans), 450);
     mode = "base";
-    await page.close(); await ctx.close();
+    await page.close();
+
+    // 8. the legend's scale is the px per minute of the unfolded axis: a range
+    // without events folds nothing (the whole width over the range), a range
+    // of one event folds the silences before and after it (claunch-5cijd.18)
+    for (const [m0, folds] of [["empty", 0], ["one", 2]]) {
+      mode = m0;
+      page = await open(ctx, "?range=1");
+      const S = await page.evaluate(() => {
+        const m = window.attnPath.st.model;
+        return { legend: document.querySelector('#legend [data-lg="scale"]').textContent, pxPerMin: m.pxPerMin, axisX: m.axisX,
+          gaps: m.gaps.map((g) => [g.a, g.b, g.x0, g.x1]), since: m.since, until: m.until, ticks: m.ticks.length };
+      });
+      const livePx = S.axisX[1] - S.axisX[0] - S.gaps.reduce((s, g) => s + g[3] - g[2], 0);
+      const liveMin = (S.until - S.since - S.gaps.reduce((s, g) => s + g[1] - g[0], 0)) / 60;
+      // an empty range: the whole axis over the range's minutes, whatever it folded
+      const want = m0 === "empty" ? (S.axisX[1] - S.axisX[0]) / ((S.until - S.since) / 60) : livePx / liveMin;
+      assert.ok(Math.abs(S.pxPerMin - want) < 0.05, `${m0}: scale ${S.pxPerMin} is the unfolded px per minute ${want}`);
+      const shown = Number(/분당 ([0-9.]+)px/.exec(S.legend)[1]);
+      assert.ok(Math.abs(shown - want) <= 0.05, `${m0}: the legend shows ${shown}, the axis is ${want} px per minute`);
+      assert.equal(S.gaps.length, folds, `${m0}: folds`);
+      if (m0 === "empty") {
+        assert.ok(S.ticks > 0, "an empty range still has its ticks");
+      }
+      await page.close();
+    }
+    mode = "base";
+    await ctx.close();
 
     assert.deepEqual(errors, []);
     console.log("attnpath_browser: ok");
