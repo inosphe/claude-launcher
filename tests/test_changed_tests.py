@@ -4120,7 +4120,17 @@ def test_the_tail_count_survives_a_real_pytest(tmp_path, monkeypatch):
     runs one real module through :func:`count_tail_tests` and reads the number
     back. It is a few tenths of a second: one module, three tests, collection
     only.
+
+    ``PYTHONPATH`` is *prepended* to, not replaced (claunch-unah0). A managed
+    session's environment names a pytest plugin in ``PYTEST_PLUGINS``
+    (``claunch_window_guard``, ``window_enforce.apply``) and puts its
+    directory on ``PYTHONPATH``; overwriting the variable left the spawned
+    pytest unable to import the plugin it was told to load, so it ended with
+    exit 4 and the count came back None -- on master, in every managed
+    session, since the guard landed (e97a3ef1d).
     """
+    if shutil.which("uv") is None:
+        pytest.skip("uv is not on PATH: count_tail_tests spawns `uv run`")
     repo = tmp_path / "tiny"
     repo.mkdir()
     (repo / "tests").mkdir()
@@ -4147,7 +4157,11 @@ def test_the_tail_count_survives_a_real_pytest(tmp_path, monkeypatch):
         changed_tests, "build_command",
         lambda files, **kw: [sys.executable, "-m", "pytest", *files, "-q"],
     )
-    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    inherited = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join([str(tmp_path), inherited]) if inherited else str(tmp_path),
+    )
 
     # The three tests carry the marker but not the promoted ``slow_tail`` one
     # -- that is ``tests/conftest.py``'s job in the real suite, and this
