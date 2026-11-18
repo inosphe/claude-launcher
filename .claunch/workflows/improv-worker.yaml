@@ -3288,7 +3288,8 @@ steps:
         새로 짜지 않는다:
         `claunch beads list --status open --status in_ready --limit 0
         --json | uv run --no-sync python -c "import json,os,sys; d =
-        json.load(sys.stdin)['issues']; print(json.dumps([i for i in d if
+        json.load(sys.stdin); d = d.get('issues', []) if isinstance(d, dict)
+        else d; print(json.dumps([i for i in d if
         i.get('created_by') == os.environ['CLAUNCH_SESSION']],
         ensure_ascii=False))"`
         (settle-check가 세션 종료 전에 같은 명령으로 다시 읽는다 — 두
@@ -3668,7 +3669,8 @@ steps:
         wrapup의 정산 절과 같은 명령(`br`에 생성자 필터가 없어 못박은
         것): `claunch beads list --status open --status in_ready --limit 0
         --json | uv run --no-sync python -c "import json,os,sys; d =
-        json.load(sys.stdin)['issues']; print(json.dumps([i for i in d if
+        json.load(sys.stdin); d = d.get('issues', []) if isinstance(d, dict)
+        else d; print(json.dumps([i for i in d if
         i.get('created_by') == os.environ['CLAUNCH_SESSION']],
         ensure_ascii=False))"`. 항목마다 판정한다 —
         정산됨: (a) assignee가 있고 그 세션이 살아 있다(`claunch sessions`
