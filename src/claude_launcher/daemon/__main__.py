@@ -472,6 +472,21 @@ async def _serve(
         lambda driver, reviewer, reason:
         app["kill_gate"].note_auto(driver, reviewer, reason)
     )
+    # The next run of the same driver asks for the reviewers the settle reap
+    # ended (claunch-4hpjw): the daemon files it, with a five-minute card.
+    from . import reviewer_recycle
+    from .api import _deliver_to_session
+
+    async def _recycle(driver, run_id, successor, slot, reviewers):
+        board = app.get("beads")
+        await reviewer_recycle.recycle(
+            gate=app["resume_gate"], driver=driver, run_id=run_id,
+            successor=successor, slot=slot, reviewers=reviewers,
+            comment=reviewer_recycle.board_comment(board) if board is not None else None,
+            tell=lambda name, text: _deliver_to_session(manager, name, text),
+        )
+
+    event_clock.on_successor = _recycle
     # A crashed driver is reported to its parent from the exit itself, once
     # -- never re-read off state, which re-sent every dead run at each boot.
     manager.exit_hooks.append(event_clock.session_exited)
