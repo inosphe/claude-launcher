@@ -446,6 +446,20 @@ async function main() {
   check("thread kin: an archived parent is left out",
         kinOf([{name: "p0", archived_at: "x"}, {name: "me", parent: "p0"}])("me"),
         {parent: null, children: []});
+  // A paused or held session is a record whose process is down: Session.pause
+  // and Session.hold set paused_at / held_at and the record's status is
+  // "exited" (claunch-y8fxa.1).
+  const paused = {status: "exited", paused_at: "2026-11-17T00:00:00Z"};
+  const held = {status: "exited", held_at: "2026-11-17T00:00:00Z"};
+  check("thread kin: paused and held children are left out",
+        kinOf([{name: "me", status: "running"},
+               {name: "c1", parent: "me", ...paused},
+               {name: "c2", parent: "me", status: "running"},
+               {name: "c3", parent: "me", ...held}])("me"),
+        {parent: null, children: ["c2"]});
+  check("thread kin: a paused parent is left out",
+        kinOf([{name: "p0", ...paused}, {name: "me", parent: "p0"}])("me"),
+        {parent: null, children: []});
 
   await ctx.page();
   check("New session remains on the page without a modal",
