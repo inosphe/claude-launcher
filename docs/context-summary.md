@@ -663,11 +663,100 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 - `last_visited_at`은 값 하나만 남으므로 패스 사이(15초)에 열고 닫힌 방문은 닫힌 시각 하나로 기록되고 `focus = 0`이다.
   화면이 닿음 API를 보내면 이 경우도 순서와 stack 기록에 반영된다.
 
+## 주의 경로 화면
+
+claunch-5cijd.12. 대시보드 메뉴의 Context(`#/context`)가 여는 페이지(`web/static/ctxsum/index.html`, `path.js`,
+`path.css`)다. 대시보드의 iframe 경로(`static/ctxsum/index.html`)는 바뀌지 않았다. 아래 「화면」 절의 트리 페이지는
+`tree.html`로 옮겨 남아 있고 이 페이지 머리의 「맥락 트리」 링크로 연다. 트리 코드의 제거는 claunch-5cijd.14,
+레인 펼치기와 상호작용은 claunch-5cijd.13이다.
+
+### 읽는 것
+
+새 저장소는 없다. 네 읽기 API만 쓴다. 기간은 오늘 0시부터 지금까지이고, `?day=YYYY-MM-DD`로 지난 하루를 연다.
+
+| API | 쓰는 것 |
+|---|---|
+| `GET /api/attention/events?since=&until=&limit=5000` | 사람의 사건(`src`가 `daemon`이 아니고 `session`이 있는 것)이 노드와 경로다. `session.spawn`·`session.exit`은 표지다 |
+| `GET /api/refgraph/edges?…&describe=1&owners=1` | 참조 표지. `owners`로 `thread`·`tmsg` 끝을 세션에 놓는다 |
+| `GET /api/refgraph/stats` | rel별 간선 수(체크박스 옆 숫자, 0이면 회색·비활성)와 미확인 참조의 kind별 건수 |
+| `GET /api/timeline/view?hours=` | 결정(대기 구간, 열린 기다림 목록)과 세션별 활동 시각(작업 중 추정) |
+
+`attention/events`가 실패하면 화면 전체가 실패한다. 나머지 셋의 실패는 안내 줄에 적고 그 부분 없이 그린다.
+
+### 에피소드
+
+하루를 에피소드로 나누고(`episodes`), 에피소드마다 레퍼런스 그림(th-6b1831 m-e38ecf6f) 형식의 그림 하나를 시간
+순으로 위에서 아래로 쌓는다(th-ae189f m-b09dc3ff).
+
+- 경계: 사람 사건 사이가 `EPISODE_GAP`(600초)을 넘을 때, 또는 에피소드에 7번째 세션이 들어올 때
+  (`MAX_BRANCHES` 6). 방문 루트가 바뀌는 지점에서 나누는 규칙은 `SPLIT_ON_ROOT`로 있고 꺼져 있다. 2026-11-18 라이브
+  데이터에서 켜면 에피소드가 145개(루트 변경 134)이고 대부분 갈래가 1개였다. 끄면 25개(공백 10, 6개 초과 14)다.
+- 제목: 「시작–끝 · 루트 세션(최대 3개, 나머지는 「외 N」) · 방문 세션 N개」. 루트는 spawn 사슬의 맨 위 세션이다.
+- 에피소드 사이 줄: 「N시간 M분 공백」 또는 「세션 6개 초과로 나눔」.
+- 처음 열 때 기간이 지금까지 이어지면 마지막 에피소드가 보이도록 내린다. 지난 하루는 맨 위에서 연다.
+
+### 그림 하나의 규칙
+
+- 갈래: 방문한 세션마다 하나, 첫 방문 순으로 위에서 아래로 `BRANCH_DY`(90 px) 간격이다. 이름은 왼쪽 열의 같은 높이에
+  둔다. 갈래 선은 그 세션의 첫 노드 왼쪽 `BRANCH_LEAD`(24 px)에서 시작해 마지막 노드에서 끝난다. 두 갈래를 잇는 선은
+  없다(갈래 사이 세로 이동은 주의 경로만 그린다, th-ae189f m-62d49262).
+- 가로 위치: 노드 사이를 분당 `PX_PER_MIN`(12 px)으로 두되 `NODE_DX`(64 px)보다 가깝게 두지 않는다. 그 그림이 페이지
+  폭보다 넓으면 간격 전체를 같은 비율로 줄여 폭에 맞추고, 두 노드는 `MIN_NODE_DX`(30 px)보다 가깝게 두지 않는다. 그래도
+  넓은 그림만 가로로 스크롤된다(2026-11-18 라이브 26개 가운데 1개). 창 크기가 바뀌면 다시 그린다. 시간축 눈금은 없고
+  시각은 노드 아래에 쓴다(방문의 첫 노드와 갈래의 마지막 노드).
+- 주의 경로: 강조색 선이 첫 갈래의 시작점에서 출발해 모든 노드를 시간 순으로 잇는다. 다른 세션으로 옮기면 그 갈래로 곡선으로
+  옮기고, 같은 세션을 다시 방문하면 그 갈래로 돌아온다.
+- 노드(`classify`):
+
+  | 기호 | 사건 |
+  |---|---|
+  | ○ 읽음 | `session.open`·`session.focus`·`tile.*`·`panel.open`·`panel.focus`·`notice.click`, 그리고 `respond` 가운데 `by:…읽음` ref가 있는 것(타임라인이 사람이 읽기만 한 스레드를 닫은 기록) |
+  | ◆ 되돌릴 수 있는 변경 | `terminal.input`·`notice.dismiss`, `respond` 가운데 thread·QA 답 |
+  | 빨간 ◆ 되돌릴 수 없는 승인 | `respond`의 `pane`이 `ask`·`gate`·`spawn`·`kill`·`plan`·`run`·`approval` |
+
+  한 방문 안에서 같은 기호가 이어지면 노드 하나로 합친다(툴팁에 각 사건). 빨간 ◆는 합치지 않는다. 노드의 `refs` 수는
+  툴팁에 「참조 N」으로 있다.
+- 노드 라벨은 그 노드의 내용이다(`LABEL_CHARS` 24자, 합친 노드는 끝에 「×N」, 전체는 툴팁). 고르는 순서:
+  1. 사건 `ref`가 타임라인 결정의 `key`와 같으면 그 결정의 `title`(게이트 이름, 질문, 스레드 메시지). 앞의 `[…]`와
+     마크다운 기호는 지운다.
+  2. `ref`가 스레드(`th-…`)를 가리키면 그 스레드의 가장 최근 결정 `title`.
+  3. 그 세션의 이슈 id(사건 refs의 `issue:` 또는 세션 기록)와 task 첫 줄(`issue:` 줄 제외).
+  4. 종류 이름(「알림 · thread」 등).
+  라벨은 방문의 첫 노드, 합친 노드, 빨간 ◆ 위에 노드 왼쪽부터 두고, 같은 갈래의 앞 라벨과 겹치면 두지 않는다. 갈래의
+  마지막 노드는 라벨을 오른쪽에 굵게 둔다. 그 세션이 에피소드 끝 뒤 `EPISODE_GAP` 안에 종료됐으면 갈래 끝에 ▏를 둔다.
+  하네스가 그림마다 글자 상자와 노드 상자의 겹침이 없는지, 글자 상자가 모두 그림의 viewBox 안에 있는지 `getBBox`로
+  확인한다(2026-11-18 라이브 26개 에피소드에서 둘 다 0건).
+- 갈래 선 종류는 그 세션 상태의 추정이다. 데몬은 세션 상태의 시간별 기록을 남기지 않는다(후속 claunch-vzg5l).
+  - 사용자 대기(주황 파선): 타임라인 결정 가운데 이 기간에 열린 것의 `t`~`t_close`(열려 있으면 기간 끝). `ignored`인
+    결정은 제외한다.
+  - 작업 중(실선): 그 세션의 타임라인 활동 시각 사이가 `BUSY_GAP`(600초, `path.js`의 상수 하나) 이하인 구간과 각
+    시각의 앞뒤 60초.
+  - 유휴(점선): 나머지. 겹치면 대기 > 작업 중 > 유휴 순이다.
+  범례가 두 상태 옆에 「추정」을 적는다.
+- 표지(갈래 아래 12–20 px의 한 줄, 서로 `MARK_DX` 10 px 이상, 상세는 툴팁): spawn(부모 갈래, 없으면 자식 갈래), 이 기간에 열린 대기(`BUSY_GAP` 안에 닫힌 것은 답
+  노드로 이미 보이므로 빼고, 열려 있으면 끝에 점), 참조 간선(코드 추출은 직선, 모델 추정은 물결선이고 `conf`가 투명도).
+  참조 간선의 끝은 세션으로 놓는다: `session:`은 그대로, `thread`·`tmsg`는 `owners`, `issue`는 `assigned`의 세션,
+  `commit`은 `committed`의 세션, `mesh`는 `authored`의 세션, `gate`(`ask2-…`)는 타임라인 결정의 `payload.item`이
+  같은 세션이다. 한 세션 안의 간선과, spawn 사건이 있는 `spawned` 간선(spawn 표지와 같음)은 표지로 두지 않는다.
+- 기본으로 켜는 rel: `spawned`, `blocks`, 모델 rel(`decides`·`fixes`·`follows`·`caused-by`). `mentions`·`assigned`·
+  `committed`·`parent_of` 등은 끈다(2026-11-18 하루 측정: mentions 114 이상, assigned 63, committed 62). 체크박스 선택은
+  `localStorage`(`claunch.ctxsum.path`)에 남는다.
+
+### 그림 밖
+
+- 범례는 위에 고정된다(`position: sticky`). 오른쪽 기다림 목록은 범례 바로 아래에 붙는다.
+- 「이전부터 대기 N건 · 세션 M개」: 방문한 세션의 결정 가운데 기간 전에 열려 기간 안까지 열린 것. 갈래에는 그리지 않는다.
+- 오른쪽 「열린 기다림」: 살아 있는 세션의 열린 결정. 이 기간에 열린 것을 최근 순으로, 그 전부터 열린 것은 접힌 묶음 하나로 둔다.
+- 「주의 경로가 지나지 않은 그 밖 N개 세션」: 오늘 사건이 있으나 사람 사건이 없는 세션. 접혀 있다.
+- 「미확인 참조(그리지 않음)」: `stats.unresolved`의 kind별 합.
+
+하네스는 `tests/web/attnpath_browser.cjs`다(지난 하루의 고정 데이터).
+
 ## 화면
 
-claunch-5cijd.5. 대시보드 메뉴의 Context(`#/context`)다. 페이지 파일은 `web/static/ctxsum/`(`index.html`, `app.js`,
-`style.css`)이고 기존 `/static` 라우트가 제공한다. 서버 쪽 라우트 추가는 없다. 대시보드는 이 페이지를 iframe으로
-넣고(`app.js`의 `openContextPage`) 첫 방문 뒤 유지한다. 페이지는 위 3단계 라우트와 `GET /api/ctxsum/sessions/{name}`,
+claunch-5cijd.5. 이 절은 claunch-5cijd.12 이후 `tree.html`로 옮긴 맥락 트리 페이지다. 페이지 파일은
+`web/static/ctxsum/`(`tree.html`, `app.js`, `style.css`)이고 기존 `/static` 라우트가 제공한다. 서버 쪽 라우트 추가는 없다. 대시보드는 `#/context`를 iframe으로
+넣고(`app.js`의 `openContextPage`) 첫 방문 뒤 유지한다. 그 iframe이 여는 것은 claunch-5cijd.12부터 위의 주의 경로 화면이다. 페이지는 위 3단계 라우트와 `GET /api/ctxsum/sessions/{name}`,
 `GET /api/ctxsum/sessions/{name}/segments/{id}`만 읽는다. 인증은 타임라인 페이지와 같은 방식이다(대시보드가 저장한
 토큰, 401이면 `api/auth/session`으로 다시 받는다).
 

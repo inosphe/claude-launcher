@@ -862,6 +862,7 @@ BROWSER_CHECKS = [
         "bootroute_browser.cjs",
         "ctxsumpage_browser.cjs",
         "ctxsumwin_browser.cjs",
+        "attnpath_browser.cjs",
 ]
 
 
@@ -1089,8 +1090,16 @@ def test_context_tree_page_is_registered():
     ctxsumpage_browser.cjs; this pins the registration that harness does not
     load (the dashboard's own index.html and app.js)."""
     static = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "web" / "static"
-    for name in ("index.html", "app.js", "style.css"):
+    # claunch-5cijd.12: index.html is the attention path page (path.js,
+    # path.css, measured by attnpath_browser.cjs); the tree moved to tree.html
+    # and stays, linked from the new page, until .14 removes it
+    for name in ("index.html", "path.js", "path.css", "tree.html", "app.js", "style.css"):
         assert (static / "ctxsum" / name).is_file(), name
+    entry = (static / "ctxsum" / "index.html").read_text(encoding="utf-8")
+    assert '<script src="path.js"></script>' in entry
+    assert 'href="tree.html"' in entry
+    tree = (static / "ctxsum" / "tree.html").read_text(encoding="utf-8")
+    assert '<script src="app.js"></script>' in tree
     html = (static / "index.html").read_text(encoding="utf-8")
     nav = re.findall(r'<a href="(#/[^"]*)" data-page="([^"]+)"', html)
     assert ("#/context", "context") in nav

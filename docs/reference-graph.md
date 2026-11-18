@@ -98,7 +98,7 @@ ctxsum 구간 요약 호출의 응답에 `relations` 필드가 있다(`docs/cont
 | 경로 | 응답 |
 |---|---|
 | `GET /api/refgraph/node?id=<kind:id>[&direction=out\|in\|both][&src=]` | 그 노드에 닿는 살아 있는 간선과, 양 끝 노드의 `title`·`status`(원본에서 지금 읽음) |
-| `GET /api/refgraph/edges?since=&until=[&src=][&rel=][&describe=1]` | `at`이 창 안인 간선. 기본 창은 최근 하루 |
+| `GET /api/refgraph/edges?since=&until=[&src=][&rel=][&describe=1][&owners=1]` | `at`이 창 안인 간선. 기본 창은 최근 하루. `owners=1`이면 간선 끝 가운데 `thread:`·`tmsg:` 노드의 소유 세션을 `owners`(`{노드: 세션}`)로 함께 준다. 스레드 저장소의 `threads.session`을 읽기만 하고, 저장소에 없는 id는 빠진다(claunch-5cijd.12, `refgraph_api.thread_owners`) |
 | `GET /api/refgraph/stats?since=&until=` | `src`·`rel`별 간선 수와 미확인 건수 |
 | `POST /api/refgraph/scan` | 결정적 추출 한 번 |
 

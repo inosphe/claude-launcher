@@ -4,8 +4,11 @@
     The live edges touching one node, each with the other end's ``title``
     and ``status`` read from its source now (nothing is copied into the
     graph).
-``GET  /api/refgraph/edges?since=<epoch|ISO>&until=<epoch|ISO>[&src=][&rel=]``
+``GET  /api/refgraph/edges?since=<epoch|ISO>&until=<epoch|ISO>[&src=][&rel=][&describe=1][&owners=1]``
     The live edges whose ``at`` falls in the window (default: the last day).
+    ``owners=1`` adds ``owners``: for every ``thread``/``tmsg`` end, the
+    session that owns its thread (the attention path page,
+    claunch-5cijd.12, draws such an edge on that session's lane).
 ``GET  /api/refgraph/stats?since=&until=``
     Edge counts by ``src`` and ``rel`` and the unresolved tally per kind.
 ``POST /api/refgraph/scan``
@@ -73,6 +76,36 @@ async def _describe(scanner: refgraph_extract.Scanner, edges, *, center: Optiona
     return {n: resolver.describe(n) for n in sorted(nodes)}
 
 
+def thread_owners(threads, node_ids) -> Dict[str, str]:
+    """``{node: session}`` for the ``thread:``/``tmsg:`` ids among
+    ``node_ids``: the session column of the thread store's ``threads`` row
+    (a ``tmsg`` through its ``messages`` row). Read only; an id the store
+    does not hold is left out."""
+    tids, mids = {}, {}
+    for n in node_ids:
+        kind, ident = rg.split(n)
+        if kind == "thread":
+            tids[ident] = n
+        elif kind == "tmsg":
+            mids[ident] = n
+    if threads is None or not (tids or mids):
+        return {}
+    out: Dict[str, str] = {}
+    with threads._connect() as db:
+        if tids:
+            q = ",".join("?" * len(tids))
+            for tid, session in db.execute(
+                    f"SELECT id, session FROM threads WHERE id IN ({q})", list(tids)):
+                out[tids[tid]] = session
+        if mids:
+            q = ",".join("?" * len(mids))
+            for mid, session in db.execute(
+                    "SELECT m.mid, t.session FROM messages m JOIN threads t ON t.id = m.thread "
+                    f"WHERE m.mid IN ({q})", list(mids)):
+                out[mids[mid]] = session
+    return out
+
+
 async def h_node(request: web.Request) -> web.Response:
     scanner: refgraph_extract.Scanner = request.app["refgraph"]
     q = request.query
@@ -107,6 +140,9 @@ async def h_edges(request: web.Request) -> web.Response:
     out: Dict[str, Any] = {"since": since, "until": until, "edges": edges}
     if q.get("describe") in ("1", "true"):
         out["nodes"] = await _describe(scanner, edges)
+    if q.get("owners") in ("1", "true"):
+        ends = {e["from"] for e in edges} | {e["to"] for e in edges}
+        out["owners"] = await asyncio.to_thread(thread_owners, request.app.get("threads"), ends)
     return web.json_response(out)
 
 

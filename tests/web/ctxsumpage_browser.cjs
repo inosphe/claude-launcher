@@ -1,5 +1,7 @@
 /* The context page in a real browser (claunch-5cijd.5, reworked in
-   claunch-5cijd.7 and claunch-5cijd.10).
+   claunch-5cijd.7 and claunch-5cijd.10). Since claunch-5cijd.12 the page is
+   static/ctxsum/tree.html (index.html is the attention path page,
+   attnpath_browser.cjs); it is removed with claunch-5cijd.14.
 
    Serves the real static/ctxsum/ page against a fixture of /api/ctxsum/*, so
    what is measured is the page's own code. The fixture orders the tree the
@@ -285,7 +287,7 @@ const frameState = (page) => page.evaluate(() => {
   // the 409 is step 5's refused bundle summary, which the fixture answers on purpose
   page.on("console", (m) => { if (m.type() === "error" && !/status of (404|409)/.test(m.text())) errors.push(m.text()); });
   const open = async () => {
-    await page.goto(`http://127.0.0.1:${port}/static/ctxsum/index.html`, { waitUntil: "networkidle" });
+    await page.goto(`http://127.0.0.1:${port}/static/ctxsum/tree.html`, { waitUntil: "networkidle" });
     await page.waitForFunction(() => document.documentElement.dataset.booted === "1");
   };
   try {
