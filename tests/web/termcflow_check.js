@@ -576,6 +576,44 @@ const RUN = {
           "after"]]), ctx.actions());
   ctx.reset();
 
+  /* a plan wait listed ahead of an ask the same par opened (settle's
+     closure-race, claunch-r7jy6.1): the strip shows the ask, which it can
+     press, and still counts the wait as the rest */
+  ctx.setRail({ s16: { ...ROW, status: "waiting_approval", gated: true,
+    owed: ["plan: closure-wait-timed", "ask: closure-choice"], answers: [
+    { kind: "plan-wait", gate: "closure", label: "closure",
+      instance: "settle/closure-wait-timed@9", prompt: "5분 기다린다" },
+    { kind: "ask", instance: "settle/closure-choice@10", label: "closure-choice",
+      prompt: "pause, skip or reject?", require_reason: false,
+      options: [{ name: "skip" }, { name: "pause" }, { name: "reject" }] }] } });
+  ctx.renderTermCflow();
+  bs = buttons(strip);
+  check("v2 race: the strip offers the ask's presses behind a plan wait",
+        bs.map((b) => b.text).join() === "skip,pause,reject", bs.map((b) => b.text));
+  check("v2 race: the head names the ask and counts the wait",
+        texts(strip).includes("improv-worker-v2 · v2 · closure-choice — ask (+1 more)"),
+        texts(strip));
+  check("v2 race: it does not send the reader to the plan pane",
+        !texts(strip).includes("plan pane"), texts(strip));
+  await bs[0].fire("click");
+  check("v2 race: the press answers the ask",
+        JSON.stringify(ctx.actions()) === JSON.stringify([["/api/cflow2/approve",
+          { cwd: "/repo", scope: "s16", node: "settle/closure-choice@10", decision: "skip",
+            reason: "" }, "after"]]), ctx.actions());
+  ctx.reset();
+  // only press-less answers: the first one stays, pointing at the plan pane
+  ctx.setRail({ s16: { ...ROW, gated: true, owed: ["plan: plan-wait", "plan: closure"],
+    answers: [
+    { kind: "plan-wait", gate: "start", label: "plan", instance: "round/item/plan-wait@4",
+      prompt: "p" },
+    { kind: "plan-wait", gate: "closure", label: "closure",
+      instance: "settle/closure-wait-timed@9", prompt: "q" }] } });
+  ctx.renderTermCflow();
+  check("v2 race: with no press anywhere the first answer stays",
+        buttons(strip).length === 0
+          && texts(strip).includes("improv-worker-v2 · v2 · plan — plan-wait (+1 more)")
+          && texts(strip).includes("plan pane"), texts(strip));
+
   /* a brief ask's reframe always asks for the reason (claunch-omph3): the
      engine takes a person's answer without one, and reframe re-asks from it.
      The other options still need none when require_reason is off. */

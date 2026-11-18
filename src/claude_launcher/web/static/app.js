@@ -26803,7 +26803,8 @@ function runGateKindWord(a) {
 
 /* What the strip draws for the attached session, from whichever run waits
    on the reader: the v1 run first (its strip predates this one and its
-   gate stops the session outright), else the v2 run's first answer.
+   gate stops the session outright), else the v2 run's first answer that
+   the strip can press (its first answer when none can).
    `null` when neither does.
 
    A v2 run whose answers are all optional (`blocking === false`,
@@ -26831,10 +26832,21 @@ function termCflowView() {
   // Absent `blocking` is an older payload: read it as the run being held.
   const optional = r2.blocking === false;
   const owed = r2.answers || [];
-  const a = owed[0] || { kind: "", prompt: (r2.owed || []).join(" · ") };
+  // The rail lists a plan wait (no press) ahead of an ask the same par opens
+  // beside it -- settle's closure-race holds closure-wait-timed and the
+  // closure-choice ask together -- so the first answer is not always one the
+  // strip can press. Show the first answer that has presses; a run whose
+  // answers all lack them keeps its first (claunch-r7jy6.1).
+  let a = owed[0] || { kind: "", prompt: (r2.owed || []).join(" · ") };
+  let presses = termCflow2Answers(r2, a, currentName);
+  if (!presses.length) {
+    for (const o of owed.slice(1)) {
+      const p = termCflow2Answers(r2, o, currentName);
+      if (p.length) { a = o; presses = p; break; }
+    }
+  }
   const more = owed.length > 1 ? ` (+${owed.length - 1} more)` : "";
   const question = termCflow2Question(a);
-  const presses = termCflow2Answers(r2, a, currentName);
   return {
     key: [r2.run, r2.status, a.kind, a.instance || "", owed.length, optional],
     href: "#/wf/" + encodeURIComponent(`${r2.scope}|${r2.cwd}`),
