@@ -1,22 +1,21 @@
-/* The attention path page (claunch-5cijd.12): one day of where the person
-   looked, drawn as the reference picture (th-dc1fb9, th-6b1831
-   m-e38ecf6f) draws a flow, one picture per episode (th-ae189f m-b09dc3ff,
-   th-6b1831 m-768a64ea).
+/* The attention path page (claunch-5cijd.12, .17): where the person looked
+   over a focus range they pick (RANGES, 1h to 168h; th-6b1831 m-678fc43f),
+   drawn as the reference picture (th-dc1fb9, th-6b1831 m-e38ecf6f) draws a
+   flow -- the range as one tree (th-6b1831 m-44dd829d).
 
-   An episode is a run of the person's events with no silence longer than
-   EPISODE_GAP and one root session (the top of the visited session's spawn
-   chain); an episode that would hold more than MAX_BRANCHES sessions is
-   cut where the next one would enter. The episodes stack top to bottom in
-   time order, a line between two of them saying the silence or the root
-   change. Inside one: every visited session is a branch, in order of first
-   visit, BRANCH_DY apart; the first is the trunk the others curve off at
-   their first visit. The branch's line kind is the session's estimated
-   state; the highlighted path runs through the person's nodes in order,
-   curving to another branch when the person moved there and back when the
-   person returned. A branch ends with its last node's label (and ▏ when
-   the session exited); spawns, waits and reference edges are small marks
-   on the branch, the detail in their tooltip. docs/context-summary.md
-   「주의 경로 화면」 is the rule this file implements.
+   x is time over the range, linear and fitted to the screen's width, with
+   the present at the right end; a silence of the person longer than
+   IDLE_GAP folds to one narrow band. Every visited session is a row; the rows are
+   the spawn tree in depth-first order (orderRows), so a child sits under
+   its parent and forks off the parent's row with a curve where it was
+   spawned. A row's line kind is the session's estimated state; the
+   highlighted path runs through the person's nodes in order, the whole range
+   as one line; on a row, nodes of one shape closer than MERGE_PX are one
+   (×N). A row ends with its last node's label (and ▏ when the
+   session exited); sessions the path did not pass through fold into their
+   nearest visited ancestor's row (+N); spawns of those, waits and reference
+   edges are small marks on the row, the detail in their tooltip.
+   docs/context-summary.md 「주의 경로 화면」 is the rule this file implements.
 
    Read only, from four existing APIs (no store of its own):
      GET /api/attention/events   the person's events (claunch-5cijd.11)
@@ -31,7 +30,8 @@
    timeline activity comes at most BUSY_GAP apart; the rest is idle. The
    legend says so.
 
-   What is pure (buildModel, episodes, classify, laneStates) is exposed on
+   What is pure (buildModel, makeAxis, orderRows, crossings, classify,
+   laneStates) is exposed on
    window.attnPath so the browser harness (tests/web/attnpath_browser.cjs)
    measures the same code that draws. */
 "use strict";
@@ -39,22 +39,52 @@
 /* Activity this close together counts as one working span (seconds). The
    one place the estimate's threshold lives (th-ae189f m-1e5734fd). */
 const BUSY_GAP = 600;
-/* A silence longer than this ends an episode (seconds). */
-const EPISODE_GAP = 600;
-const MAX_BRANCHES = 6;    // sessions in one episode before it is cut
-/* A change of the visited root session also ends an episode when true.
-   Off: on 2026-11-18 the person changed root between two consecutive
-   events 134 times, which made 145 episodes of mostly one branch. */
-const SPLIT_ON_ROOT = false;
-const BRANCH_DY = 90;      // px between two branches
-const NODE_DX = 64;        // px at least between two nodes of a picture
-const MIN_NODE_DX = 30;    // ... when the picture is scaled to the page's width
-const PX_PER_MIN = 12;     // px per minute where nodes are further apart
-const LEFT = 150;          // px of the branch-name column
+/* The focus range (th-6b1831 m-678fc43f): the presets in hours, the one a
+   first visit opens with. ?range=<hours> picks one; the last pick is kept
+   in localStorage. */
+const RANGES = [1, 3, 6, 12, 24, 72, 168];
+const RANGE_DEFAULT = 1;
+/* The time axis: linear over the range, the picture as wide as the screen
+   leaves it (at least MIN_W px); a silence of the person longer than
+   IDLE_GAP folds to GAP_PX. */
+const MIN_W = 600;
+/* The path's line is drawn for a range of at most this many hours; a longer
+   range keeps the nodes (the visits) and drops the moves between rows,
+   which cross tens of rows there (th-ae189f m-ae9201c8, option E;
+   th-6b1831 m-7111bc12). */
+const PATH_MAX_HOURS = 6;
+/* Where the line is drawn, a move across at least this many rows is not
+   drawn through them: a jump mark on the row it leaves (→ the other
+   session) and one on the row it reaches (← the first), each a click away
+   from the other (option D, th-6b1831 m-7111bc12). */
+const JUMP_ROWS = 5;
+/* jump marks on one row to one other session, neighbours and at most this
+   far apart, are one group (×N); th-6b1831 m-c1611946 */
+const JUMP_GROUP_PX = 40;
+const JUMP_X = 4;           // px: vertical moves this close in x read as one line
+const JUMP_FONT = 10;      // px of a jump mark's text
+// Marks left without text on one row, each at most DENSE_GAP_PX from the
+// next, are drawn as one condensed mark "⋯ ×N" that opens on hover or focus
+// (th-ae189f m-1e08b5e6).
+const DENSE_GAP_PX = 30;
+/* the axis' tick steps (seconds) and the least room between two ticks */
+const TICK_STEPS = [300, 600, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400];
+const TICK_PX = 60;
+const IDLE_GAP = 600;
+const GAP_PX = 30;
+const GAP_SHARE = 0.2;     // the folds' share of the width at most
+const MERGE_PX = 14;       // two nodes of one shape on a row closer than this are one (×N)
+/* The order of a parent's children: "branch" (the latest fork on top) or
+   "attention" (the latest attention on top). See orderRows. */
+const CHILD_ORDER = "branch";
+const ROW_DY = 46;         // px between two rows
+const NAME_W = 170;        // px of the row-name column (it does not scroll)
+const LEFT_PAD = 24;       // px of the picture before its first time
 const RIGHT = 290;         // room for the last node's label (LABEL_CHARS wide)
-const TOP = 34;            // px above the first branch
-const BRANCH_LEAD = 24;    // px of a branch before its first node
-const MARK_DX = 10;        // px between two marks under one branch
+const TOP = 40;            // px above the first row (the axis' labels)
+const BRANCH_LEAD = 18;    // px of a row before its first node
+const FORK_DX = 16;        // px a fork curve takes from the parent row to its own
+const MARK_DX = 10;        // px between two marks under one row
 const LABEL_CHARS = 24;    // a node label's length; the whole is in the tooltip
 
 /* The rels drawn when the page opens, from the day's counts measured on
@@ -81,6 +111,7 @@ const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&":
 const trunc = (s, n) => { s = String(s == null ? "" : s); return s.length > n ? `${s.slice(0, n - 1)}…` : s; };
 const toEpoch = (v) => (v == null ? null : typeof v === "number" ? v : (Date.parse(v) / 1000) || null);
 const hhmm = (t) => { const d = new Date(t * 1000); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+const mmdd = (t) => { const d = new Date(t * 1000); return `${d.getMonth() + 1}/${d.getDate()}`; };
 function span(sec) {
   sec = Math.max(0, Math.round(sec));
   const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
@@ -91,19 +122,14 @@ const DASH = new URL("../../", location.href);
 const API = new URL("api/", DASH).href;
 
 /* ------------------------------------------------------------------ */
-/* the day                                                            */
+/* the range                                                          */
 /* ------------------------------------------------------------------ */
-function dayWindow(now, dayParam) {
-  let start;
-  if (dayParam && /^\d{4}-\d{2}-\d{2}$/.test(dayParam)) {
-    const [y, m, d] = dayParam.split("-").map(Number);
-    start = new Date(y, m - 1, d).getTime() / 1000;
-  } else {
-    const d = new Date(now * 1000);
-    start = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000;
-  }
-  const end = Math.min(now, start + 86400);
-  return { since: start, until: Math.max(end, start + 60) };
+function rangeOf(param, saved) {
+  const pick = (v) => { const n = Number(v); return RANGES.includes(n) ? n : null; };
+  return pick(param) || pick(saved) || RANGE_DEFAULT;
+}
+function rangeWindow(now, hours) {
+  return { since: now - hours * 3600, until: now, hours };
 }
 
 /* ------------------------------------------------------------------ */
@@ -180,66 +206,137 @@ function laneStates(start, end, waits, activity) {
 }
 
 /* ------------------------------------------------------------------ */
-/* pure model                                                         */
+/* the time axis                                                      */
 /* ------------------------------------------------------------------ */
-/* The person's events cut into episodes: a new one starts after a silence
-   longer than EPISODE_GAP, where the visited root changes, or where a
-   session beyond MAX_BRANCHES would enter. */
-function episodes(person, rootOf) {
-  const out = [];
-  let cur = null;
-  for (const e of person) {
-    const root = rootOf(e.session);
-    const why = !cur ? "start"
-      : e.at - cur.t1 > EPISODE_GAP ? "gap"
-        : SPLIT_ON_ROOT && root !== cur.root ? "root"
-          : !cur.sessions.includes(e.session) && cur.sessions.length >= MAX_BRANCHES ? "full" : null;
-    if (why) {
-      cur = { t0: e.at, t1: e.at, root, roots: [], sessions: [], events: [], why, gap: out.length ? e.at - out[out.length - 1].t1 : 0 };
-      out.push(cur);
-    }
-    if (!cur.sessions.includes(e.session)) cur.sessions.push(e.session);
-    if (!cur.roots.includes(root)) cur.roots.push(root);
-    cur.events.push(e);
-    cur.t1 = e.at;
+/* x of a time over [t0, until], linear, `width` px from the first time
+   to the last, a silence of the person longer than IDLE_GAP folded to
+   GAP_PX whatever its length (narrower when many folds would take more
+   than GAP_SHARE of the width). `gaps` are the person's silences,
+   epoch-second spans. */
+function makeAxis(t0, until, gaps, width) {
+  const cut = new Set([t0, until]);
+  for (const [a, b] of gaps) { cut.add(a); cut.add(b); }
+  const pts = [...cut].filter((t) => t >= t0 && t <= until).sort((a, b) => a - b);
+  const pieces = [];
+  let live = 0, folded = 0;
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const gap = gaps.find(([ga, gb]) => a >= ga && b <= gb);
+    pieces.push({ a, b, gap });
+    if (gap) folded += 1; else live += b - a;
   }
+  // the folds take GAP_PX each, all of them at most GAP_SHARE of the width
+  const W = Math.max(MIN_W, width);
+  const gapN = new Set(pieces.filter((p) => p.gap).map((p) => p.gap)).size;
+  const gapPx = gapN ? Math.min(GAP_PX, (W * GAP_SHARE) / gapN) : 0;
+  const pxPerSec = Math.max(1e-6, (W - gapN * gapPx) / Math.max(1, live));
+  const segs = [];
+  let x = LEFT_PAD;
+  for (const { a, b, gap } of pieces) {
+    const px = gap ? gapPx * ((b - a) / (gap[1] - gap[0])) : (b - a) * pxPerSec;
+    segs.push({ a, b, x0: x, x1: x + px, gap: !!gap });
+    x += px;
+  }
+  const xOf = (t) => {
+    if (t <= t0) return LEFT_PAD;
+    for (const sg of segs) if (t <= sg.b) return sg.x0 + ((t - sg.a) / Math.max(1e-9, sg.b - sg.a)) * (sg.x1 - sg.x0);
+    return x;
+  };
+  return { t0, until, xOf, end: x, segs, pxPerSec };
+}
+
+/* ------------------------------------------------------------------ */
+/* the rows                                                           */
+/* ------------------------------------------------------------------ */
+/* The visited sessions as a tree: a session's parent is its nearest
+   visited ancestor on the spawn chain. Rows are the tree in depth-first
+   order, so a parent comes before its children (a topological order of the
+   spawn DAG) and a child sits right under its parent. Roots: the latest
+   attention on top. Children: by CHILD_ORDER -- "branch" puts the latest
+   branch point on top, which keeps every fork curve clear of the rows it
+   passes (a row below the parent and above the child starts later than the
+   fork); "attention" puts the latest attention on top. */
+function orderRows(rows, parentOf, order) {
+  const kids = new Map(rows.map((r) => [r.session, []]));
+  const roots = [];
+  for (const r of rows) (r.parent ? kids.get(r.parent) : roots).push(r);
+  const byAttn = (a, b) => b.lastAt - a.lastAt || (a.session < b.session ? -1 : 1);
+  const byBranch = (a, b) => b.bx - a.bx || byAttn(a, b);
+  roots.sort(byAttn);
+  const out = [];
+  const walk = (r, depth) => {
+    r.depth = depth;
+    out.push(r);
+    const ks = kids.get(r.session).sort(order === "attention" ? byAttn : byBranch);
+    for (const k of ks) walk(k, depth + 1);
+  };
+  for (const r of roots) walk(r, 0);
   return out;
 }
 
+/* Fork curves that run through another row: the rows between a child and
+   its parent that are already drawn where the curve leaves the parent. */
+function crossings(rows) {
+  const idx = new Map(rows.map((r, k) => [r.session, k]));
+  const hits = [];
+  for (const r of rows) {
+    if (!r.parent) continue;
+    const p = idx.get(r.parent), c = idx.get(r.session);
+    for (let k = Math.min(p, c) + 1; k < Math.max(p, c); k++) {
+      const o = rows[k];
+      if (o.x0 < r.bx + FORK_DX && o.x1 > r.bx) hits.push(`${r.parent}>${r.session} × ${o.session}`);
+    }
+  }
+  return hits;
+}
+
 /* data: {since, until, events, edges, owners, stats, timeline}. */
-function buildModel(data, rels, fitWidth) {
+function buildModel(data, rels, opts) {
+  const order = (opts && opts.order) || CHILD_ORDER;
+  const fitW = (opts && opts.width) || 1000;
+  const pathMax = opts && opts.pathMaxHours != null ? opts.pathMaxHours : PATH_MAX_HOURS;
   const { since, until } = data;
   const events = (data.events || []).filter((e) => e.at >= since && e.at <= until)
     .sort((a, b) => a.at - b.at || (a.id || 0) - (b.id || 0));
   const person = events.filter(isPerson);
   const parentOf = new Map();
-  for (const e of events) for (const r of e.refs || []) if (r.startsWith("parent:")) parentOf.set(e.session, r.slice(7));
-  for (const ed of data.edges || []) {
-    if (ed.rel === "spawned" && ed.from.startsWith("session:") && ed.to.startsWith("session:"))
-      parentOf.set(ed.to.slice(8), ed.from.slice(8));
+  const spawnAt = new Map();
+  for (const e of events) {
+    for (const r of e.refs || []) if (r.startsWith("parent:")) parentOf.set(e.session, r.slice(7));
+    if (e.kind === "session.spawn" && !spawnAt.has(e.session)) spawnAt.set(e.session, e.at);
   }
-  const rootOf = (n) => {
-    let r = n;
+  for (const ed of data.edges || []) {
+    if (ed.rel === "spawned" && ed.from.startsWith("session:") && ed.to.startsWith("session:")) {
+      parentOf.set(ed.to.slice(8), ed.from.slice(8));
+      const s = ed.to.slice(8);
+      if (ed.at >= since && ed.at <= until && !spawnAt.has(s)) spawnAt.set(s, ed.at);
+    }
+  }
+  // a spawn before the range: the session record still names the parent
+  for (const [s, rec] of Object.entries((data.timeline || {}).sessions || {})) {
+    if (rec && rec.parent && !parentOf.has(s)) parentOf.set(s, rec.parent);
+  }
+  const visited = new Set(person.map((e) => e.session));
+  // the nearest visited ancestor
+  const upTo = (n) => {
+    let r = parentOf.get(n);
     const seen = new Set([n]);
-    while (parentOf.has(r) && !seen.has(parentOf.get(r))) { r = parentOf.get(r); seen.add(r); }
-    return r;
+    while (r && !seen.has(r)) {
+      if (visited.has(r)) return r;
+      seen.add(r);
+      r = parentOf.get(r);
+    }
+    return null;
   };
 
   const tl = data.timeline || {};
-  // a decision the timeline marks ignored waits on nobody
   const decisions = (tl.decisions || []).filter((d) => !d.ignored);
   const activity = (tl.events || []).concat(tl.spans || []);
   const span0 = (d) => [toEpoch(d.t), d.t_close ? toEpoch(d.t_close) : until];
-  // only a decision opened in the period draws a waiting span; the ones
-  // open since before it are counted once above the pictures (m-b040e087)
   const waitsOf = (s) => decisions.filter((d) => d.session === s).map(span0)
     .filter(([a, b]) => a != null && b != null && a >= since && b > a);
   const actsOf = (s) => activity.filter((a) => a.session === s).map((a) => toEpoch(a.t)).filter((t) => t != null);
 
-  // the end of an edge is placed on a session: thread/tmsg by the thread's
-  // owner (owners=1), an issue by its assignee, a commit by its committer,
-  // a mesh message by its author, a gate (ask2-…) by the session of the run
-  // that asked it (the timeline's decision for it)
   const owner = new Map(Object.entries(data.owners || {}));
   for (const ed of data.edges || []) {
     if (!ed.from.startsWith("session:")) {
@@ -254,22 +351,16 @@ function buildModel(data, rels, fitWidth) {
   }
   const sessionOf = (n) => (n.startsWith("session:") ? n.slice(8) : owner.get(n) || null);
   const on = new Set(rels || DEFAULT_RELS);
-  // a spawned edge whose spawn event is in the log is already its spawn mark
-  const spawnPairs = new Set(events.filter((e) => e.kind === "session.spawn" && parentOf.has(e.session))
-    .map((e) => `${parentOf.get(e.session)}>${e.session}`));
   const refs = [];
   for (const ed of data.edges || []) {
     if (!on.has(ed.rel) || ed.at < since || ed.at > until) continue;
     const a = sessionOf(ed.from), b = sessionOf(ed.to);
     if (!a || !b || a === b) continue;
-    if (ed.rel === "spawned" && spawnPairs.has(`${a}>${b}`)) continue;
+    // a spawn between two drawn rows is already the fork curve
+    if (ed.rel === "spawned" && visited.has(b) && upTo(b) === a) continue;
     refs.push({ at: ed.at, rel: ed.rel, src: ed.src, conf: ed.conf, from: a, to: b, quote: ed.quote || "" });
   }
 
-  // what a node is about (th-ae189f m-62d49262 3): the title of the
-  // timeline decision the event answered (its ref is the decision's key),
-  // else the title of the thread it is in, else the session's issue and
-  // task; the kind is already the node's shape
   const clean = (t) => String(t || "").replace(/^\[[^\]]*\]\s*/, "").replace(/[*`#>]/g, "").replace(/\s+/g, " ").trim();
   const byKey = new Map();
   const threadTitle = new Map();
@@ -293,106 +384,219 @@ function buildModel(data, rels, fitWidth) {
     return sessionInfo(e.session, e) || nodeLabel(e);
   };
 
-  const eps = episodes(person, rootOf).map((ep, i) => {
-    // nodes: a run of one shape within one visit is one node with its count
-    // (○×5); a red ◆ is never merged
-    const nodes = [];
-    let prev = null;
-    for (const e of ep.events) {
-      const shape = classify(e);
-      if (prev && prev.session === e.session && prev.shape === shape && shape !== "irreversible") {
-        prev.n += 1; prev.refs = Math.max(prev.refs, (e.refs || []).length); prev.members.push(e); prev.t1 = e.at;
-        continue;
-      }
-      prev = { at: e.at, t1: e.at, kind: e.kind, pane: e.pane, ref: e.ref, session: e.session, shape,
-        label: nodeLabel(e), content: contentOf(e), refs: (e.refs || []).length, n: 1, members: [e] };
-      nodes.push(prev);
-    }
-    // x: time at PX_PER_MIN, but never closer than NODE_DX to the last
-    // node; a picture wider than fitWidth (the page's width) is scaled to
-    // it, two nodes kept at least MIN_NODE_DX apart (th-ae189f m-3209685a)
-    const gaps = nodes.map((n, k) => (k ? Math.max(NODE_DX, ((n.at - nodes[k - 1].t1) / 60) * PX_PER_MIN) : 0));
-    const room = (fitWidth || Infinity) - RIGHT - (LEFT + 40);
-    const total = gaps.reduce((a, g) => a + g, 0);
-    const f = total > room && room > 0 ? room / total : 1;
-    let x = LEFT + 40;
-    nodes.forEach((n, k) => {
-      if (k) x += Math.max(MIN_NODE_DX, gaps[k] * f);
-      n.x = x;
-    });
-    const xOf = (t) => {
-      if (t <= nodes[0].at) return nodes[0].x - Math.min(30, ((nodes[0].at - t) / 60) * PX_PER_MIN);
-      for (let k = 0; k < nodes.length; k++) {
-        const n = nodes[k], nx = nodes[k + 1];
-        if (t <= n.t1) return n.x;
-        if (!nx) return n.x + Math.min(30, ((t - n.t1) / 60) * PX_PER_MIN);
-        if (t < nx.at) return n.x + ((t - n.t1) / Math.max(1, nx.at - n.t1)) * (nx.x - n.x);
-      }
-      return x;
-    };
-    const t1 = ep.t1, end = t1 + EPISODE_GAP;
-    const branches = ep.sessions.map((s, k) => {
-      const mine = nodes.filter((n) => n.session === s);
-      const first = mine[0], last = mine[mine.length - 1];
-      const exit = events.find((e) => e.kind === "session.exit" && e.session === s && e.at >= first.at && e.at <= end);
-      // the branch runs from BRANCH_LEAD px before its first node to its
-      // last node; nothing joins it to another branch but the path
-      const b = {
-        session: s, k, y: TOP + 26 + k * BRANCH_DY, t0: first.at, t1: last.t1,
-        x0: first.x - BRANCH_LEAD, x1: last.x, last, exit: exit ? exit.at : null,
-      };
-      b.states = laneStates(b.t0 - 60, Math.max(b.t1, b.t0 + 1), waitsOf(s), actsOf(s)).map((p) => ({
-        ...p, x0: p.t0 <= b.t0 ? b.x0 : xOf(p.t0), x1: p.t1 >= b.t1 ? b.x1 : xOf(p.t1) }));
-      if (b.exit) b.exitX = b.x1 + 9;
-      return b;
-    });
-    const by = new Map(branches.map((b) => [b.session, b]));
-    for (const n of nodes) n.y = by.get(n.session).y;
-    // marks on a branch: spawns by or of its session, waits it opened, the
-    // reference edges with an end on it -- in the episode's time
-    const marks = [];
-    const inEp = (t) => t >= ep.t0 - 60 && t <= end;
-    for (const e of events) {
-      if (e.kind !== "session.spawn" || !inEp(e.at)) continue;
-      const parent = parentOf.get(e.session);
-      const b = by.get(parent) || by.get(e.session);
-      if (b) marks.push({ kind: "spawn", at: e.at, session: b.session, title: `${hhmm(e.at)} spawn ${parent ? `${parent} → ` : ""}${e.session}` });
-    }
-    for (const d of decisions) {
-      const b = by.get(d.session);
-      const [a, z] = span0(d);
-      if (!b || a == null || a < since || !inEp(a)) continue;
-      // a wait answered within BUSY_GAP is already the answer's node
-      if (d.t_close && z - a < BUSY_GAP) continue;
-      marks.push({ kind: "wait", at: a, session: b.session, open: !d.t_close,
-        title: `${hhmm(a)} ${SOURCE_KO[d.source] || d.source} 대기 ${d.t_close ? span(z - a) : "중"} — ${d.title || ""}` });
-    }
-    for (const r of refs) {
-      if (!inEp(r.at)) continue;
-      const b = by.get(r.from) || by.get(r.to);
-      if (!b) continue;
-      marks.push({ kind: "ref", at: r.at, session: b.session, rel: r.rel, src: r.src, conf: r.conf,
-        title: `${hhmm(r.at)} ${r.from} ${r.rel} ${r.to}${r.quote ? ` — ${r.quote}` : ""}` });
-    }
-    marks.sort((p, q) => p.at - q.at);
-    for (const mk of marks) {
-      const b = by.get(mk.session);
-      mk.x = Math.max(b.x0, Math.min(b.x1, xOf(mk.at)));
-      mk.y = b.y;
-    }
-    // marks sit on one row under their branch, at least MARK_DX apart
-    const lastMark = new Map();
-    for (const mk of marks) {
-      const prev = lastMark.get(mk.session);
-      if (prev != null && mk.x < prev + MARK_DX) mk.x = prev + MARK_DX;
-      lastMark.set(mk.session, mk.x);
-    }
-    const width = Math.max(...branches.map((b) => Math.max(b.exitX || b.x1, lastMark.get(b.session) || 0))) + RIGHT;
-    return { i, t0: ep.t0, t1, root: ep.root, roots: ep.roots, why: ep.why, gap: ep.gap, sessions: ep.sessions, nodes, branches, marks,
-      width, height: TOP + 26 + (branches.length - 1) * BRANCH_DY + 44 };
-  });
+  // the axis: the range, the person's silences longer than IDLE_GAP folded
+  // (before the first event and after the last one too)
+  const t0 = since;
+  const stamps = [since - 60, ...person.map((e) => e.at), until + 60];
+  const gaps = [];
+  for (let i = 1; i < stamps.length; i++) if (stamps[i] - stamps[i - 1] > IDLE_GAP) gaps.push([stamps[i - 1] + 60, stamps[i] - 60]);
+  const axis = makeAxis(t0, until, gaps.filter(([a, b]) => b > a), fitW);
+  const xOf = axis.xOf;
 
-  const visited = new Set(person.map((e) => e.session));
+  // nodes: a run of one shape within one visit is one node (○×5); on a row,
+  // two nodes of one shape closer than MERGE_PX are one too (a long range);
+  // a red ◆ is never merged
+  const nodes = [];
+  let prev = null;
+  for (const e of person) {
+    const shape = classify(e);
+    if (prev && prev.session === e.session && prev.shape === shape && shape !== "irreversible") {
+      prev.n += 1; prev.refs = Math.max(prev.refs, (e.refs || []).length); prev.members.push(e); prev.t1 = e.at;
+      continue;
+    }
+    prev = { at: e.at, t1: e.at, kind: e.kind, pane: e.pane, ref: e.ref, session: e.session, shape,
+      label: nodeLabel(e), content: contentOf(e), refs: (e.refs || []).length, n: 1, members: [e], x: xOf(e.at) };
+    nodes.push(prev);
+  }
+  const lastOnRow = new Map();
+  const shown = [];
+  for (const n of nodes) {
+    const p = lastOnRow.get(n.session);
+    if (p && p.shape === n.shape && n.shape !== "irreversible" && n.x - p.x < MERGE_PX) {
+      p.n += n.n; p.members.push(...n.members); p.t1 = n.t1; p.refs = Math.max(p.refs, n.refs);
+      n.into = p;
+      continue;
+    }
+    lastOnRow.set(n.session, n);
+    shown.push(n);
+  }
+  // the path: every visit in order, through the node it was merged into
+  const path = [];
+  for (const n of nodes) {
+    const v = n.into || n;
+    if (path[path.length - 1] !== v) path.push(v);
+  }
+
+  // rows
+  const rowMap = new Map();
+  for (const n of shown) {
+    let r = rowMap.get(n.session);
+    if (!r) { r = { session: n.session, nodes: [], parent: upTo(n.session) }; rowMap.set(n.session, r); }
+    r.nodes.push(n);
+  }
+  for (const r of rowMap.values()) {
+    r.first = r.nodes[0];
+    r.last = r.nodes[r.nodes.length - 1];
+    r.lastAt = r.last.t1;
+    const exit = events.find((e) => e.kind === "session.exit" && e.session === r.session && e.at >= r.last.t1);
+    r.exit = exit ? exit.at : null;
+    r.x1 = r.last.x;
+    if (r.exit) r.exitX = Math.max(r.x1 + 9, xOf(r.exit));
+    // where it forks off its parent: its spawn, when the spawn is drawn and
+    // comes before its first node; else just before its first node
+    const sp = spawnAt.get(r.session);
+    r.bx = r.parent && sp != null && sp >= t0 && xOf(sp) < r.first.x - 4 ? xOf(sp) : r.first.x - BRANCH_LEAD;
+    r.spawnAt = sp != null && sp >= t0 ? sp : null;
+  }
+  // a row starts at its fork and reaches back to its children's forks; a
+  // child seen before its parent's fork moves that fork back to it (a
+  // subtree is never older than the curve it hangs from)
+  const rowsAll = [...rowMap.values()];
+  const startOf = (r) => {
+    if (r.x0 != null) return r.x0;
+    r.x0 = r.parent ? r.bx : r.first.x - BRANCH_LEAD;
+    for (const c of rowsAll) if (c.parent === r.session) r.x0 = Math.min(r.x0, startOf(c) - FORK_DX);
+    if (r.parent && r.x0 < r.bx) { r.bx = r.x0; r.spawnAt = null; }
+    return r.x0;
+  };
+  for (const r of rowsAll) startOf(r);
+  const rows = orderRows(rowsAll, parentOf, order);
+  rows.forEach((r, k) => { r.k = k; r.y = TOP + 22 + k * ROW_DY; });
+  const by = new Map(rows.map((r) => [r.session, r]));
+  // a fork whose curve would still be bending where a row between the
+  // parent and the child begins moves left of that row; the parent's line
+  // (and its own fork) reach back to it. A few passes settle the cascade.
+  for (let pass = 0; pass < 4; pass++) {
+    let moved = false;
+    for (const r of rows) {
+      if (!r.parent) continue;
+      const p = by.get(r.parent);
+      let lim = Infinity;
+      for (let k = p.k + 1; k < r.k; k++) lim = Math.min(lim, rows[k].x0);
+      if (r.bx + FORK_DX > lim) { r.bx = lim - FORK_DX; r.x0 = Math.min(r.x0, r.bx); r.spawnAt = null; moved = true; }
+      if (p.x0 > r.bx) {
+        p.x0 = r.bx;
+        if (p.parent && p.bx > p.x0) { p.bx = p.x0; p.spawnAt = null; }
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+  for (const n of shown) n.y = by.get(n.session).y;
+  // the moves the line does not draw (JUMP_ROWS rows or more)
+  const pathShown = (data.hours || (until - since) / 3600) <= pathMax;
+  // and the short moves that would join the line already drawn at their x
+  // (JUMP_X px either side) into a vertical run of more than JUMP_ROWS rows
+  const jumps = [];
+  if (pathShown) {
+    const drawn = [];   // {x, y0, y1} of the vertical moves drawn so far
+    const runWith = (x, y0, y1) => {
+      // twice JUMP_X: two moves read as one line when both lie within JUMP_X of
+      // some x, i.e. up to 2 * JUMP_X apart
+      const near = drawn.filter((d) => Math.abs(d.x - x) <= 2 * JUMP_X).concat([{ x, y0, y1 }]).sort((p, q) => p.y0 - q.y0);
+      let lo = null, hi = null, out = 0;
+      for (const d of near) {
+        if (hi != null && d.y0 <= hi + 1) hi = Math.max(hi, d.y1);
+        else { lo = d.y0; hi = d.y1; }
+        if (lo <= y0 && hi >= y1) out = Math.max(out, hi - lo);
+      }
+      return out;
+    };
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1], b = path[i];
+      const rowsApart = Math.abs(by.get(a.session).k - by.get(b.session).k);
+      if (!rowsApart) continue;
+      const x = (a.x + b.x) / 2, y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y);
+      if (rowsApart >= JUMP_ROWS || runWith(x, y0, y1) > JUMP_ROWS * ROW_DY) {
+        jumps.push({ i, from: a, to: b, rows: rowsApart, at: b.at });
+      } else drawn.push({ x, y0, y1 });
+    }
+  }
+  // line kinds: the estimated state from the row's start to its end
+  const tOfX = (px) => {
+    for (const s of axis.segs) if (px <= s.x1) return s.a + ((px - s.x0) / Math.max(1e-9, s.x1 - s.x0)) * (s.b - s.a);
+    return until;
+  };
+  for (const r of rows) {
+    const ta = tOfX(Math.max(LEFT_PAD, r.x0)), tb = Math.max(r.last.t1, ta + 1);
+    r.states = laneStates(ta, tb, waitsOf(r.session), actsOf(r.session)).map((p) => ({
+      ...p, x0: Math.max(r.x0, xOf(p.t0)), x1: Math.min(r.x1, xOf(p.t1)) }));
+  }
+
+  // sessions the path did not pass through fold into their nearest visited
+  // ancestor's row; the rest are listed under the picture
+  const others = new Set();
+  const seenSessions = new Set();
+  for (const e of events) if (e.session) seenSessions.add(e.session);
+  for (const s of seenSessions) {
+    if (visited.has(s)) continue;
+    const up = upTo(s);
+    if (up && by.has(up)) { const r = by.get(up); (r.folded = r.folded || []).push(s); }
+    else others.add(s);
+  }
+
+  // marks on a row: spawns of sessions folded into it, waits it opened, the
+  // reference edges with an end on it
+  const marks = [];
+  for (const e of events) {
+    if (e.kind !== "session.spawn" || visited.has(e.session)) continue;
+    const parent = parentOf.get(e.session);
+    const r = by.get(parent) || by.get(upTo(e.session));
+    if (r) marks.push({ kind: "spawn", at: e.at, session: r.session, title: `${hhmm(e.at)} spawn ${parent ? `${parent} → ` : ""}${e.session}` });
+  }
+  for (const d of decisions) {
+    const r = by.get(d.session);
+    const [a, z] = span0(d);
+    if (!r || a == null || a < since) continue;
+    if (d.t_close && z - a < BUSY_GAP) continue;
+    marks.push({ kind: "wait", at: a, session: r.session, open: !d.t_close,
+      title: `${hhmm(a)} ${SOURCE_KO[d.source] || d.source} 대기 ${d.t_close ? span(z - a) : "중"} — ${d.title || ""}` });
+  }
+  for (const rf of refs) {
+    const r = by.get(rf.from) || by.get(rf.to);
+    if (!r) continue;
+    marks.push({ kind: "ref", at: rf.at, session: r.session, rel: rf.rel, src: rf.src, conf: rf.conf,
+      title: `${hhmm(rf.at)} ${rf.from} ${rf.rel} ${rf.to}${rf.quote ? ` — ${rf.quote}` : ""}` });
+  }
+  // a mark closer than MARK_DX to the row's previous one joins it (its
+  // symbol stays the first one's, the tooltip lists them all), so a long
+  // range never pushes marks past the row's end
+  marks.sort((p, q) => p.at - q.at);
+  const refCount = marks.filter((mk) => mk.kind === "ref").length;
+  const lastMark = new Map();
+  const kept = [];
+  for (const mk of marks) {
+    const r = by.get(mk.session);
+    mk.x = Math.max(r.x0, Math.min(r.x1, xOf(mk.at)));
+    mk.y = r.y;
+    const pm = lastMark.get(mk.session);
+    if (pm && mk.x < pm.x + MARK_DX) { pm.n += 1; pm.titles.push(mk.title); continue; }
+    mk.n = 1; mk.titles = [mk.title];
+    lastMark.set(mk.session, mk);
+    kept.push(mk);
+  }
+  for (const mk of kept) {
+    if (mk.n > 1) mk.title = [...mk.titles.slice(0, 12), ...(mk.n > 12 ? [`… 외 ${mk.n - 12}건`] : [])].join("\n");
+    delete mk.titles;
+  }
+  marks.length = 0;
+  marks.push(...kept);
+
+  // the axis' ticks: the shortest step that leaves TICK_PX between two
+  const step = TICK_STEPS.find((sec) => sec * axis.pxPerSec >= TICK_PX) || TICK_STEPS[TICK_STEPS.length - 1];
+  const ticks = [];
+  const h0 = new Date(t0 * 1000); h0.setMinutes(0, 0, 0); if (step >= 86400) h0.setHours(0);
+  for (let t = h0.getTime() / 1000; t <= until; t += step) {
+    if (t < t0) continue;
+    if (gaps.some(([a, b]) => t > a && t < b)) continue;
+    const d = new Date(t * 1000);
+    ticks.push({ t, x: xOf(t), hour: d.getMinutes() === 0, day: d.getHours() === 0 && d.getMinutes() === 0 });
+  }
+  const gapMarks = gaps.filter(([a, b]) => b > a && a >= t0).map(([a, b]) => ({ a, b, x0: xOf(a), x1: xOf(b), len: b - a + 120 }));
+
+  const width = Math.max(axis.end, ...rows.map((r) => Math.max(r.exitX || r.x1, (lastMark.get(r.session) || { x: 0 }).x))) + RIGHT;
+  const height = TOP + 22 + Math.max(0, rows.length - 1) * ROW_DY + 40;
+
   let priorWaits = 0;
   const priorBy = new Set();
   for (const d of decisions) {
@@ -400,17 +604,10 @@ function buildModel(data, rels, fitWidth) {
     const [a, b] = span0(d);
     if (a != null && a < since && b > since) { priorWaits += 1; priorBy.add(d.session); }
   }
-  // sessions of the day the path did not pass through
-  const others = new Set();
-  for (const e of events) if (e.session && !visited.has(e.session)) others.add(e.session);
-
-  // waits still open now, sessions alive
   const alive = (s) => { const r = (tl.sessions || {})[s]; return !r || r.status !== "exited"; };
   const openWaits = decisions.filter((d) => d.state === "open" && d.session && alive(d.session))
     .map((d) => ({ session: d.session, source: d.source, title: d.title || "", t: toEpoch(d.t), key: d.key }))
     .filter((d) => d.t != null).sort((a, b) => a.t - b.t);
-
-  // rel counts of the day (stats) and the unresolved tally per kind
   const relCounts = {};
   const st = data.stats || {};
   for (const src of Object.keys(st.edges || {})) for (const [rel, n] of Object.entries(st.edges[src])) relCounts[rel] = (relCounts[rel] || 0) + n;
@@ -418,9 +615,10 @@ function buildModel(data, rels, fitWidth) {
   for (const r of st.unresolved || []) unresolved[r.kind] = (unresolved[r.kind] || 0) + (r.count || 0);
 
   return {
-    since, until, episodes: eps, visited: [...visited], priorWaits, priorSessions: priorBy.size,
-    nodes: eps.reduce((a, ep) => a + ep.nodes.length, 0), events: person.length,
-    refs: eps.reduce((a, ep) => a + ep.marks.filter((mk) => mk.kind === "ref").length, 0),
+    since, until, t0, hours: data.hours || Math.round((until - since) / 3600),
+    pathMax, pathShown, jumps, pxPerMin: axis.pxPerSec * 60, order, rows, nodes: shown, path, marks, ticks, gaps: gapMarks, width, height,
+    visited: [...visited], priorWaits, priorSessions: priorBy.size, events: person.length,
+    refs: refCount, crossings: crossings(rows),
     folded: [...others].sort(), openWaits, relCounts, unresolved,
   };
 }
@@ -439,15 +637,15 @@ function wavy(x, y0, y1, amp = 4, step = 8) {
   return d;
 }
 function curve(x0, y0, x1, y1) {
-  if (y0 === y1) return ` L${x1},${y1}`;
-  const mx = (x0 + x1) / 2;
-  return ` C${mx},${y0} ${mx},${y1} ${x1},${y1}`;
+  if (y0 === y1) return ` L${fmtN(x1)},${y1}`;
+  const dx = Math.max(6, Math.min(24, Math.abs(x1 - x0) / 2));
+  return ` C${fmtN(x0 + dx)},${y0} ${fmtN(x1 - dx)},${y1} ${fmtN(x1)},${y1}`;
 }
 function shapeSvg(n) {
-  const { x, y } = n;
+  const x = fmtN(n.x), y = n.y;
   if (n.shape === "read") return `<circle class="nd nd-read" cx="${x}" cy="${y}" r="5"/>`;
   const cls = n.shape === "irreversible" ? "nd nd-irrev" : "nd nd-change";
-  return `<path class="${cls}" d="M${x},${y - 6} L${x + 6},${y} L${x},${y + 6} L${x - 6},${y} Z"/>`;
+  return `<path class="${cls}" d="M${x},${y - 6} L${fmtN(n.x + 6)},${y} L${x},${y + 6} L${fmtN(n.x - 6)},${y} Z"/>`;
 }
 const fmtN = (x) => Math.round(x * 10) / 10;
 
@@ -455,29 +653,63 @@ const fmtN = (x) => Math.round(x * 10) / 10;
    character about 11px, the rest about 6.5px. */
 const textW = (t) => [...String(t)].reduce((a, c) => a + (c.charCodeAt(0) > 0x2e80 ? 11 : 6.5), 0);
 
-function renderEpisode(ep) {
+function renderNames(m) {
+  const out = [`<svg class="names" xmlns="http://www.w3.org/2000/svg" width="${NAME_W}" height="${m.height}" viewBox="0 0 ${NAME_W} ${m.height}">`];
+  for (const r of m.rows) {
+    const name = `${" ".repeat(r.depth * 2)}${trunc(r.session, 18 - Math.min(8, r.depth * 2))}`;
+    out.push(`<text class="lane-name" data-session="${esc(r.session)}" x="8" y="${r.y + 4}">${esc(name)}</text>`);
+    if (r.folded) out.push(`<text class="folded-n" x="${NAME_W - 6}" y="${r.y + 4}" text-anchor="end"><title>${esc(`접힌 세션 ${r.folded.length}개: ${r.folded.join(", ")}`)}</title>+${r.folded.length}</text>`);
+  }
+  out.push("</svg>");
+  return out.join("");
+}
+
+function renderTree(m) {
   const out = [];
-  out.push(`<svg class="ep-svg" xmlns="http://www.w3.org/2000/svg" width="${fmtN(ep.width)}" height="${ep.height}" viewBox="0 0 ${fmtN(ep.width)} ${ep.height}">`);
-  // branches: a line from just before the session's first node to its last
-  // one, the line kind its estimated state; nothing vertical joins them
-  for (const b of ep.branches) {
-    out.push(`<g class="branch" data-session="${esc(b.session)}" data-k="${b.k}">`);
-    out.push(`<text class="lane-name" x="12" y="${b.y + 4}">${esc(trunc(b.session, 18))}</text>`);
-    for (const p of b.states) {
-      if (p.x1 - p.x0 < 0.5) continue;
-      out.push(`<line class="st st-${p.state}" data-state="${p.state}" x1="${fmtN(p.x0)}" y1="${b.y}" x2="${fmtN(p.x1)}" y2="${b.y}"${STATE_DASH[p.state] ? ` stroke-dasharray="${STATE_DASH[p.state]}"` : ""}/>`);
-    }
-    if (b.exit) out.push(`<line class="exit" data-session="${esc(b.session)}" x1="${fmtN(b.exitX)}" y1="${b.y - 8}" x2="${fmtN(b.exitX)}" y2="${b.y + 8}"><title>${esc(`${hhmm(b.exit)} ${b.session} 종료`)}</title></line>`);
+  out.push(`<svg class="ep-svg tree-svg" xmlns="http://www.w3.org/2000/svg" width="${fmtN(m.width)}" height="${m.height}" viewBox="0 0 ${fmtN(m.width)} ${m.height}">`);
+  // the axis: folded silences, hour ticks, ten-minute ticks in the last hour
+  const yb = m.height - 10;
+  for (const g of m.gaps) {
+    out.push(`<g class="gap" data-len="${Math.round(g.len)}"><rect x="${fmtN(g.x0)}" y="${TOP - 6}" width="${fmtN(Math.max(2, g.x1 - g.x0))}" height="${yb - TOP + 6}"/><title>${esc(`${hhmm(g.a - 60)}–${hhmm(g.b + 60)} ${span(g.len)} 공백`)}</title></g>`);
+  }
+  let lastTick = -Infinity;
+  for (const t of m.ticks) {
+    out.push(`<g class="tick${t.hour ? " tick-hour" : ""}"><line x1="${fmtN(t.x)}" y1="${TOP - 6}" x2="${fmtN(t.x)}" y2="${yb}"/>`);
+    if (t.x - lastTick >= 40) { out.push(`<text x="${fmtN(t.x)}" y="${TOP - 12}" text-anchor="middle">${t.day ? mmdd(t.t) : hhmm(t.t)}</text>`); lastTick = t.x; }
     out.push("</g>");
   }
-  // the attention path: the only thing that moves between branches
-  const b0 = ep.branches[0];
-  let d = `M${fmtN(b0.x0)},${b0.y}`;
-  let px = b0.x0, py = b0.y;
-  for (const n of ep.nodes) { d += curve(px, py, n.x, n.y); px = n.x; py = n.y; }
-  out.push(`<path class="attn" d="${d}"/>`);
-  // marks: one row under the branch, the detail in the tooltip
-  for (const mk of ep.marks) {
+  // rows: a fork curve off the parent row, then the line kinds
+  const by = new Map(m.rows.map((r) => [r.session, r]));
+  for (const r of m.rows) {
+    out.push(`<g class="branch" data-session="${esc(r.session)}" data-k="${r.k}" data-parent="${esc(r.parent || "")}">`);
+    if (r.parent) {
+      const p = by.get(r.parent);
+      out.push(`<path class="fork" d="M${fmtN(r.bx)},${p.y} C${fmtN(r.bx + FORK_DX / 2)},${p.y} ${fmtN(r.bx + FORK_DX / 2)},${r.y} ${fmtN(r.bx + FORK_DX)},${r.y}"><title>${esc(`${r.spawnAt ? `${hhmm(r.spawnAt)} spawn ` : ""}${r.parent} → ${r.session}`)}</title></path>`);
+    }
+    for (const p of r.states) {
+      const x0 = r.parent ? Math.max(p.x0, r.bx + FORK_DX) : p.x0;
+      if (p.x1 - x0 < 0.5) continue;
+      out.push(`<line class="st st-${p.state}" data-state="${p.state}" x1="${fmtN(x0)}" y1="${r.y}" x2="${fmtN(p.x1)}" y2="${r.y}"${STATE_DASH[p.state] ? ` stroke-dasharray="${STATE_DASH[p.state]}"` : ""}/>`);
+    }
+    if (r.exit) out.push(`<line class="exit" data-session="${esc(r.session)}" x1="${fmtN(r.exitX)}" y1="${r.y - 8}" x2="${fmtN(r.exitX)}" y2="${r.y + 8}"><title>${esc(`${hhmm(r.exit)} ${r.session} 종료`)}</title></line>`);
+    out.push("</g>");
+  }
+  // the attention path, the whole range as one line (a range longer than
+  // PATH_MAX_HOURS keeps only the nodes)
+  // and a move across JUMP_ROWS rows or more broken into two jump marks
+  if (m.pathShown && m.path.length) {
+    const cut = new Set(m.jumps.map((j) => j.i));
+    const f = m.path[0];
+    let d = `M${fmtN(f.x - 10)},${f.y}`;
+    let px = f.x - 10, py = f.y;
+    m.path.forEach((n, i) => {
+      if (cut.has(i)) d += ` M${fmtN(n.x)},${n.y}`;
+      else d += curve(px, py, n.x, n.y);
+      px = n.x; py = n.y;
+    });
+    out.push(`<path class="attn" d="${d}"/>`);
+  }
+  for (const mk of m.marks) {
     const x = fmtN(mk.x), y = mk.y + 12;
     let g;
     if (mk.kind === "spawn") g = `<path class="mk-spawn" d="M${x - 4},${y} C${x},${y} ${x},${y + 8} ${x + 4},${y + 8}"/>`;
@@ -486,54 +718,185 @@ function renderEpisode(ep) {
       const op = mk.src === "model" ? Math.max(0.25, Math.min(1, mk.conf || 0.6)) : 0.75;
       g = `<path class="ref ref-${mk.src}" opacity="${op.toFixed(2)}" d="${mk.src === "model" ? wavy(x, y, y + 8, 2, 4) : `M${x},${y} L${x},${y + 8}`}"/>`;
     }
-    out.push(`<g class="mark mk-${mk.kind}" data-kind="${mk.kind}" data-session="${esc(mk.session)}"${mk.rel ? ` data-rel="${esc(mk.rel)}" data-src="${mk.src}"` : ""}>${g}<title>${esc(mk.title)}</title></g>`);
+    out.push(`<g class="mark mk-${mk.kind}" data-kind="${mk.kind}" data-session="${esc(mk.session)}" data-n="${mk.n}"${mk.rel ? ` data-rel="${esc(mk.rel)}" data-src="${mk.src}"` : ""}>${g}<title>${esc(mk.title)}</title></g>`);
   }
-  // nodes. A label is what the node is about, LABEL_CHARS long, with ×N;
-  // it sits above the node from its left, and only where it does not run
-  // into the branch's previous label. The branch's last node carries its
-  // label to the right. The time is under a visit's first node.
-  const labelEnd = new Map(), timeEnd = new Map();
+  // nodes; a label (what the node is about, ×N) sits above a visit's first
+  // node and above a red ◆, only where it does not run into the row's
+  // previous label; the row's last node carries its label to the right
+  const labelEnd = new Map();
   let prevSession = null;
-  for (const n of ep.nodes) {
+  const visitStarts = new Set();
+  for (const n of m.path) { if (n.session !== prevSession) visitStarts.add(n); prevSession = n.session; }
+  for (const n of m.nodes) {
+    const r = by.get(n.session);
     const head = `${hhmm(n.at)} ${n.label} · ${n.session}${n.refs ? ` · 참조 ${n.refs}` : ""}\n${n.content}`;
-    const rest = n.members.slice(1).map((e) => `${hhmm(e.at)} ${nodeLabel(e)} · ${e.session}${e.ref ? ` · ${e.ref}` : ""}`);
-    out.push(`<g class="node" data-shape="${n.shape}" data-kind="${esc(n.kind)}" data-session="${esc(n.session)}" data-n="${n.n}">${shapeSvg(n)}<title>${esc([head, ...rest].join("\n"))}</title>`);
+    const rest = n.members.slice(1, 12).map((e) => `${hhmm(e.at)} ${nodeLabel(e)} · ${e.session}${e.ref ? ` · ${e.ref}` : ""}`);
+    if (n.members.length > 12) rest.push(`… 외 ${n.members.length - 12}건`);
+    out.push(`<g class="node" data-shape="${n.shape}" data-kind="${esc(n.kind)}" data-session="${esc(n.session)}" data-n="${n.n}" data-x="${fmtN(n.x)}">${shapeSvg(n)}<title>${esc([head, ...rest].join("\n"))}</title>`);
     const text = `${trunc(n.content, LABEL_CHARS)}${n.n > 1 ? ` ×${n.n}` : ""}`;
-    const branch = ep.branches.find((b) => b.session === n.session);
-    const isEnd = branch.last === n;
-    const visitStart = n.session !== prevSession;
-    if (isEnd) {
-      const lx = n.x + (branch.exit ? 16 : 10);
+    if (r.last === n) {
+      const lx = (r.exit ? r.exitX + 6 : n.x + 10);
       out.push(`<text class="lbl lbl-end lbl-${n.shape}" x="${fmtN(lx)}" y="${n.y + 4}">${esc(text)}</text>`);
-    } else if (visitStart || n.n > 1 || n.shape === "irreversible") {
+    } else if (visitStarts.has(n) || n.shape === "irreversible") {
       const lx = n.x - 6;
-      if (lx >= (labelEnd.get(n.session) || -Infinity) + 8) {
-        labelEnd.set(n.session, lx + textW(text));
+      const end = lx + textW(text);
+      if (lx >= (labelEnd.get(n.session) || -Infinity) + 8 && end < r.last.x - 12) {
+        labelEnd.set(n.session, end);
         out.push(`<text class="lbl lbl-${n.shape}" x="${fmtN(lx)}" y="${n.y - 11}">${esc(text)}</text>`);
       }
     }
-    if (visitStart && n.x - 15 >= (timeEnd.get(n.session) || -Infinity) + 4) {
-      timeEnd.set(n.session, n.x + 15);
-      out.push(`<text class="when" x="${fmtN(n.x)}" y="${n.y + 33}" text-anchor="middle">${hhmm(n.at)}</text>`);
-    }
     out.push("</g>");
-    prevSession = n.session;
   }
+  out.push(...jumpMarks(m, by));
   out.push("</svg>");
   return out.join("");
+}
+
+/* A jump's two marks: a short stub of the path's line bent toward the other
+   row, and its text (→ session on the row the move leaves, ← session on the
+   row it reaches). Marks on one row to the same other session, next to each
+   other among that row's marks and at most JUMP_GROUP_PX apart, are one
+   group whatever their direction (a back-and-forth between two sessions
+   alternates → and ←): "→ s ×N", "← s ×N", or "⇄ s ×N" when mixed, at the
+   first mark's place. The text sits on the row's line where the row leaves
+   it room -- between the node and its neighbour, clear of the row's end
+   label and of another group's text; with no room the stub alone stands,
+   the text in its tooltip. A click goes to the other end of the group's
+   last move (data-jump-x, data-jump-y). */
+function jumpGroups(m, by) {
+  const perRow = new Map();
+  for (const j of m.jumps) {
+    for (const end of ["from", "to"]) {
+      const n = end === "from" ? j.from : j.to;
+      const other = end === "from" ? j.to : j.from;
+      const list = perRow.get(n.session) || perRow.set(n.session, []).get(n.session);
+      list.push({ j, end, n, other, x: n.x });
+    }
+  }
+  const groups = [];
+  for (const [session, list] of perRow) {
+    list.sort((a, b) => a.x - b.x || a.j.i - b.j.i);
+    let cur = null;
+    for (const mk of list) {
+      if (cur && mk.other.session === cur.other && mk.x - cur.last.x <= JUMP_GROUP_PX) {
+        cur.marks.push(mk); cur.last = mk;
+      } else {
+        cur = { session, other: mk.other.session, marks: [mk], first: mk, last: mk };
+        groups.push(cur);
+      }
+    }
+  }
+  for (const g of groups) {
+    const ends = new Set(g.marks.map((mk) => mk.end));
+    g.sym = ends.size > 1 ? "⇄" : ends.has("from") ? "→" : "←";
+    // the last move in time is where a click goes
+    g.target = g.marks.reduce((a, b) => (b.j.at > a.j.at ? b : a));
+    g.n = g.marks.length;
+    g.row = by.get(g.session);
+  }
+  return groups;
+}
+function jumpMarks(m, by) {
+  if (!m.jumps.length) return [];
+  const xs = new Map();
+  for (const n of m.nodes) (xs.get(n.session) || xs.set(n.session, []).get(n.session)).push(n.x);
+  for (const l of xs.values()) l.sort((a, b) => a - b);
+  const taken = new Map();   // session -> [[x0, x1]] of text already placed
+  const endLabelAt = (r) => (r.exit ? r.exitX + 6 : r.last.x + 10);
+  const free = (session, x0, x1) => !(taken.get(session) || []).some(([a, b]) => x0 < b + 4 && a < x1 + 4);
+  const out = [], placed = [];
+  for (const g of jumpGroups(m, by)) {
+    const { n } = g.first;
+    const r = g.row;
+    const right = g.first.end === "from";
+    const label = `${g.sym} ${trunc(g.other, 14)}${g.n > 1 ? ` ×${g.n}` : ""}`;
+    const w = textW(label) * (JUMP_FONT / 11) * 1.15;   // the estimate's margin
+    const list = xs.get(n.session) || [];
+    let x0, x1;
+    if (right) {
+      const next = list.find((x) => x > n.x + 0.5);
+      const stop = Math.min(next != null ? next - 8 : Infinity, n === r.last ? n.x : endLabelAt(r) - 4);
+      x0 = n.x + 9; x1 = x0 + w;
+      if (x1 > stop) x0 = x1 = null;
+    } else {
+      const prev = [...list].reverse().find((x) => x < n.x - 0.5);
+      const start = Math.max(prev != null ? prev + 8 : 2, 2);
+      x1 = n.x - 9; x0 = x1 - w;
+      if (x0 < start) x0 = x1 = null;
+    }
+    if (x0 != null && !free(n.session, x0, x1)) x0 = x1 = null;
+    if (x0 != null) (taken.get(n.session) || taken.set(n.session, []).get(n.session)).push([x0, x1]);
+    placed.push({ g, right, label, x0, x1 });
+  }
+  // the marks left without text, row by row, in runs DENSE_GAP_PX apart
+  const gap = m.denseGap != null ? m.denseGap : DENSE_GAP_PX;
+  const bare = new Map();
+  for (const p of placed) if (p.x0 == null) (bare.get(p.g.session) || bare.set(p.g.session, []).get(p.g.session)).push(p);
+  const dense = new Set();
+  for (const list of bare.values()) {
+    list.sort((a, b) => a.g.first.x - b.g.first.x);
+    const runs = [];
+    for (const p of list) {
+      const run = runs[runs.length - 1];
+      if (run && p.g.first.x - run[run.length - 1].g.first.x <= gap) run.push(p); else runs.push([p]);
+    }
+    // two condensed marks whose texts would touch are one
+    for (let k = runs.length - 1; k > 0; k--) {
+      const a = runs[k - 1], b = runs[k];
+      if (a.length > 1 && b.length > 1 && denseSpan(b)[0] < denseSpan(a)[1] + 4) runs.splice(k - 1, 2, a.concat(b));
+    }
+    for (const run of runs) if (run.length > 1) { out.push(denseMark(run)); for (const p of run) dense.add(p); }
+  }
+  for (const p of placed) if (!dense.has(p)) out.push(jumpMark(p));
+  return out;
+}
+function jumpStubs(g) {
+  return g.marks.map((mk) => {
+    const dir = mk.other.y > mk.n.y ? 1 : -1, toRight = mk.end === "from";
+    const sx = toRight ? mk.n.x + 6 : mk.n.x - 6;
+    return `M${fmtN(mk.n.x)},${mk.n.y} C${fmtN(sx)},${mk.n.y} ${fmtN(sx)},${mk.n.y + dir * 12} ${fmtN(sx + (toRight ? 4 : -4))},${mk.n.y + dir * 14}`;
+  }).join(" ");
+}
+function jumpTarget(g) {
+  const t = g.target;
+  return `data-to="${esc(g.other)}" data-rows="${t.j.rows}" data-jump-x="${fmtN(t.other.x)}" data-jump-y="${t.other.y}"`;
+}
+function jumpMark({ g, right, label, x0, x1 }) {
+  const { n } = g.first, t = g.target;
+  const lines = g.marks.slice(0, 12).map((mk) => `${hhmm(mk.j.at)} ${mk.j.from.session} → ${mk.j.to.session} (${mk.j.rows}행 떨어짐)`);
+  if (g.n > 12) lines.push(`… 외 ${g.n - 12}건`);
+  lines.push(`클릭: ${g.n > 1 ? `마지막 이동(${hhmm(t.j.at)})으로 이동` : `${g.other} 행으로 이동`}`);
+  return `<g class="jump jump-${right ? "from" : "to"}" data-session="${esc(n.session)}" data-n="${g.n}" data-sym="${g.sym}" ${jumpTarget(g)} role="button" tabindex="0"><path class="attn jump-stub" d="${jumpStubs(g)}"/>${x0 != null ? `<text class="jump-text" x="${fmtN(right ? x0 : x1)}" y="${n.y + 4}"${right ? "" : ` text-anchor="end"`}>${esc(label)}</text>` : ""}<title>${esc(lines.join("\n"))}</title></g>`;
+}
+/* A run of text-less marks on one row: one bracket under the row's line
+   from the run's first mark to its last, "⋯ ×N" (N moves) under it on a
+   plate of the page's colour, drawn after the path so a line crossing it
+   passes under the text (th-ae189f m-8d744963). The
+   members' stubs are drawn only while it is open; the list of them, each a
+   link to its other row, opens as a popover above the row (openDense). */
+function denseText(run) {
+  return `⋯ ×${run.reduce((a, p) => a + p.g.n, 0)}`;
+}
+function denseSpan(run) {   // the x extent of the run's text, estimated
+  const mid = (run[0].g.first.x + run[run.length - 1].g.first.x) / 2, w = textW(denseText(run)) * (9 / 11) * 1.15;
+  return [mid - w / 2, mid + w / 2];
+}
+function denseMark(run) {
+  const y = run[0].g.first.n.y;
+  const xa = run[0].g.first.x, xb = run[run.length - 1].g.first.x;
+  const n = run.reduce((a, p) => a + p.g.n, 0);
+  const items = run.map((p) => {
+    const g = p.g, t = g.target;
+    return `<g class="jump-item" data-sym="${g.sym}" data-n="${g.n}" data-at="${t.j.at}" ${jumpTarget(g)}><path class="attn jump-stub" d="${jumpStubs(g)}"/></g>`;
+  }).join("");
+  const mid = (xa + xb) / 2, [sx0, sx1] = denseSpan(run);
+  return `<g class="jump-dense" data-session="${esc(run[0].g.session)}" data-n="${n}" data-groups="${run.length}" data-x0="${fmtN(xa)}" data-x1="${fmtN(xb)}" role="button" tabindex="0" aria-haspopup="true" aria-expanded="false" aria-label="떨어진 이동 ${n}건(펼치기)"><path class="dense-hit" d="M${fmtN(xa - 6)},${y - 6} H${fmtN(xb + 6)} V${y + 20} H${fmtN(xa - 6)} Z"/><g class="dense-items">${items}</g><path class="dense-bracket" d="M${fmtN(xa)},${y + 5} V${y + 8} H${fmtN(xb)} V${y + 5}"/><rect class="dense-bg" x="${fmtN(sx0 - 2)}" y="${y + 9}" width="${fmtN(sx1 - sx0 + 4)}" height="12" rx="3"/><text class="dense-text" x="${fmtN(mid)}" y="${y + 18}" text-anchor="middle">${denseText(run)}</text></g>`;
 }
 
 function render(m) {
   const out = [];
   if (m.priorWaits) out.push(`<div class="prior-wait" data-n="${m.priorWaits}">이전부터 대기 ${m.priorWaits}건 · 세션 ${m.priorSessions}개 (목록은 오른쪽 「이전부터 열린 기다림」)</div>`);
-  for (const ep of m.episodes) {
-    if (ep.i) {
-      const why = ep.why === "gap" ? `${span(ep.gap)} 공백` : ep.why === "root" ? "루트 세션 바뀜" : `세션 ${MAX_BRANCHES}개 초과로 나눔`;
-      out.push(`<div class="ep-sep" data-why="${ep.why}" data-gap="${Math.round(ep.gap)}"><span>${esc(why)}</span></div>`);
-    }
-    out.push(`<section class="ep" data-i="${ep.i}" data-root="${esc(ep.root)}"><h3 class="ep-title">${hhmm(ep.t0)}–${hhmm(ep.t1)} · ${esc(ep.roots.slice(0, 3).join(", "))}${ep.roots.length > 3 ? ` 외 ${ep.roots.length - 3}` : ""} · 방문 세션 ${ep.sessions.length}개</h3>`
-      + `<div class="ep-scroll">${renderEpisode(ep)}</div></section>`);
-  }
+  out.push(`<section class="ep tree" data-order="${m.order}"><div class="tree-wrap">${renderNames(m)}<div class="ep-scroll" id="tree-scroll">${renderTree(m)}</div></div></section>`);
   return out.join("");
 }
 
@@ -543,13 +906,17 @@ function legendHtml(m, rels) {
     `<span class="lg" data-lg="work">${sample("st st-work", "")}작업 중(활동 간격 ≤${BUSY_GAP / 60}분 기준 추정)</span>`,
     `<span class="lg" data-lg="wait">${sample("st st-wait", STATE_DASH.wait)}사용자 대기(열린 게이트·질문 기준 추정)</span>`,
     `<span class="lg" data-lg="idle">${sample("st st-idle", STATE_DASH.idle)}유휴</span>`,
-    `<span class="lg" data-lg="attn">${sample("attn", "")}사용자의 주의 경로</span>`,
+    `<span class="lg" data-lg="attn">${sample("attn", "")}사용자의 주의 경로${m.pathShown ? "" : `(${m.pathMax}시간 넘는 범위에서는 숨김, 노드만)`}</span>`,
+    ...(m.pathShown ? [`<span class="lg" data-lg="jump"><svg width="22" height="16" aria-hidden="true"><path class="attn" d="M2,4 C8,4 8,13 12,15"/></svg>→ / ← / ⇄ 세션 ×N: ≥${JUMP_ROWS}행 떨어진 이동(누르면 상대 행으로)</span>`, `<span class="lg" data-lg="dense"><svg width="24" height="16" aria-hidden="true"><path class="dense-bracket" d="M3,2 V5 H21 V2"/><text class="dense-text" x="12" y="15" text-anchor="middle">⋯</text></svg>⋯ ×N: 글자 자리가 없는 떨어진 이동 N건(마우스를 올리거나 포커스하면 목록)</span>`] : []),
     `<span class="lg"><svg width="14" height="14" aria-hidden="true"><circle class="nd nd-read" cx="7" cy="7" r="5"/></svg>읽음</span>`,
     `<span class="lg"><svg width="14" height="14" aria-hidden="true"><path class="nd nd-change" d="M7,1 L13,7 L7,13 L1,7 Z"/></svg>되돌릴 수 있는 변경</span>`,
     `<span class="lg"><svg width="14" height="14" aria-hidden="true"><path class="nd nd-irrev" d="M7,1 L13,7 L7,13 L1,7 Z"/></svg>되돌릴 수 없는 승인</span>`,
     `<span class="lg">라벨의 ×N: 같은 종류 연속 N건</span>`,
     `<span class="lg"><svg width="10" height="14" aria-hidden="true"><line class="exit" x1="5" y1="1" x2="5" y2="13"/></svg>세션 종료</span>`,
-    `<span class="lg"><svg width="20" height="16" aria-hidden="true"><path class="mk-spawn" d="M2,3 C8,3 8,14 16,14"/></svg>spawn</span>`,
+    `<span class="lg" data-lg="fork"><svg width="22" height="16" aria-hidden="true"><path class="fork" d="M2,3 C10,3 10,14 20,14"/></svg>spawn(부모 행에서 갈라짐)</span>`,
+    `<span class="lg"><svg width="20" height="16" aria-hidden="true"><path class="mk-spawn" d="M2,3 C8,3 8,14 16,14"/></svg>접힌 세션의 spawn</span>`,
+    `<span class="lg"><svg width="14" height="14" aria-hidden="true"><rect class="gap-sample" x="4" y="1" width="6" height="12"/></svg>${IDLE_GAP / 60}분 넘는 공백(접음)</span>`,
+    `<span class="lg" data-lg="scale">가로: 범위 ${m.hours}시간 선형(분당 ${fmtN(m.pxPerMin)}px)</span>`,
     `<span class="lg"><svg width="10" height="16" aria-hidden="true"><line class="mk-wait" x1="5" y1="1" x2="5" y2="15" stroke-dasharray="3 2"/></svg>이 기간에 열린 대기</span>`,
     `<span class="lg" data-lg="ref-code"><svg width="14" height="16" aria-hidden="true"><path class="ref ref-code" d="M7,1 L7,15"/></svg>참조(코드 추출)</span>`,
     `<span class="lg" data-lg="ref-model"><svg width="14" height="16" aria-hidden="true"><path class="ref ref-model" d="${wavy(7, 1, 15, 3, 4)}"/></svg>참조(모델 추정, 투명도=확신도)</span>`,
@@ -565,12 +932,17 @@ function legendHtml(m, rels) {
 /* ------------------------------------------------------------------ */
 /* loading                                                            */
 /* ------------------------------------------------------------------ */
-const st = { busy: 0, data: null, model: null, rels: new Set(DEFAULT_RELS), error: "" };
+const st = { busy: 0, data: null, model: null, rels: new Set(DEFAULT_RELS), range: null, error: "" };
 const STORE = "claunch.ctxsum.path";
 try {
   const saved = JSON.parse(localStorage.getItem(STORE) || "null");
   if (saved && Array.isArray(saved.rels)) st.rels = new Set(saved.rels);
+  if (saved && saved.range) st.range = saved.range;
 } catch { /* storage off */ }
+/* the page's choices, kept for the next visit; the page works without */
+function save() {
+  try { localStorage.setItem(STORE, JSON.stringify({ rels: [...st.rels], range: st.range })); } catch { /* storage off */ }
+}
 
 let relogging = null;
 function relogin() {
@@ -599,49 +971,100 @@ async function get(path) {
   } finally { st.busy -= 1; }
 }
 
+/* Both APIs answer at most PAGE rows, oldest first, so a long range is
+   read in pieces: the events again from the last one read, the edges in
+   halves of the span (their API has no cursor). A piece still full at
+   EDGE_SPLIT_MIN seconds is drawn as read and the page says so. */
+const PAGE = 5000;
+const EVENT_PAGES = 20;
+const EDGE_SPLIT_MIN = 600;
+async function readEvents(since, until) {
+  const out = new Map();
+  let from = since, full = false, lost = false;
+  for (let k = 0; k < EVENT_PAGES; k++) {
+    const d = await get(`attention/events?since=${from}&until=${until}&limit=${PAGE}`);
+    const rows = d.events || [];
+    for (const e of rows) out.set(e.id, e);
+    full = !!d.truncated;
+    if (!full || !rows.length) break;
+    const last = rows[rows.length - 1].at;
+    // rows of the last second may run past the page: read that second
+    // again. A page all of one second cannot move on: the rest of that
+    // second is skipped and the read says so.
+    if (last > from) from = last;
+    else { lost = true; from = last + 1; }
+  }
+  return { events: [...out.values()], truncated: full || lost, full, lost };
+}
+async function readEdges(since, until) {
+  const d = await get(`refgraph/edges?since=${since}&until=${until}&owners=1&limit=${PAGE}`);
+  const edges = d.edges || [];
+  if (edges.length < PAGE) return { edges, owners: d.owners || {}, truncated: false };
+  if (until - since <= EDGE_SPLIT_MIN) return { edges, owners: d.owners || {}, truncated: true };
+  const mid = Math.round((since + until) / 2);
+  const [a, b] = await Promise.all([readEdges(since, mid), readEdges(mid, until)]);
+  return { edges: a.edges.concat(b.edges), owners: { ...a.owners, ...b.owners }, truncated: a.truncated || b.truncated };
+}
+
 async function load() {
   const params = new URLSearchParams(location.search);
-  const now = Date.now() / 1000;
-  const { since, until } = dayWindow(now, params.get("day"));
+  st.range = rangeOf(params.get("range"), st.range);
+  const { since, until, hours } = rangeWindow(Math.floor(Date.now() / 1000), st.range);
   const w = `since=${since}&until=${until}`;
-  const hours = Math.min(24 * 14, Math.max(0.5, Math.ceil((now - since) / 3600)));
   const notes = [];
   const soft = (p, what) => p.catch((e) => { notes.push(`${what}: ${e.message}`); return null; });
   const [ev, edges, stats, tl] = await Promise.all([
-    get(`attention/events?${w}&limit=5000`),
-    soft(get(`refgraph/edges?${w}&describe=1&owners=1&limit=5000`), "참조 그래프"),
+    readEvents(since, until),
+    soft(readEdges(since, until), "참조 그래프"),
     soft(get(`refgraph/stats?${w}`), "참조 통계"),
     soft(get(`timeline/view?hours=${hours}`), "세션 상태"),
   ]);
-  if (ev.truncated) notes.push("사건이 5000건을 넘어 앞부분만 그렸습니다");
+  if (ev.full) notes.push(`주의 사건이 ${PAGE * EVENT_PAGES}건을 넘어 ${hours}시간 전체를 읽지 못했습니다(앞부분만 그림)`);
+  if (ev.lost) notes.push(`한 초 안에 주의 사건이 ${PAGE}건을 넘는 때가 있어 그 초의 나머지를 건너뛰었습니다`);
+  if (edges && edges.truncated) notes.push(`참조 간선이 ${EDGE_SPLIT_MIN / 60}분 안에 ${PAGE}건을 넘는 구간이 있어 그 구간의 일부만 그렸습니다`);
   st.data = {
-    since, until, events: ev.events || [], edges: (edges && edges.edges) || [],
+    since, until, hours, events: ev.events, edges: (edges && edges.edges) || [],
     owners: (edges && edges.owners) || {}, stats: stats || {}, timeline: tl || {},
+    truncated: { events: ev.truncated, edges: !!(edges && edges.truncated) },
   };
   st.notes = notes;
 }
 
+function rangesHtml() {
+  return RANGES.map((h) => `<button type="button" data-range="${h}" aria-pressed="${h === st.range}">${h}h</button>`).join("");
+}
+
 function draw() {
-  const m = buildModel(st.data, [...st.rels], $("#scroller").clientWidth);
+  const order = new URLSearchParams(location.search).get("order");
+  // the picture as wide as the column leaves it, the names and the last
+  // labels' room aside
+  const wrap = $("#chart-wrap");
+  const fit = (wrap && wrap.clientWidth ? wrap.clientWidth : 1000) - NAME_W - LEFT_PAD - RIGHT - 4;
+  const pm = Number(new URLSearchParams(location.search).get("pathmax"));
+  const m = buildModel(st.data, [...st.rels], { order: order === "attention" ? "attention" : CHILD_ORDER, width: fit,
+    pathMaxHours: pm > 0 ? pm : PATH_MAX_HOURS });
+  const dgap = new URLSearchParams(location.search).get("densegap");
+  if (dgap != null && Number(dgap) >= 0) m.denseGap = Number(dgap);
   st.model = m;
-  const d = new Date(m.since * 1000);
-  $("#day").textContent = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${hhmm(m.since)}–${hhmm(m.until)}`;
-  $("#counts").textContent = `에피소드 ${m.episodes.length} · 방문 세션 ${m.visited.length} · 주의 사건 ${m.events} · 참조 ${m.refs}`;
+  $("#ranges").innerHTML = rangesHtml();
+  $("#day").textContent = `${mmdd(m.since)} ${hhmm(m.since)} – ${mmdd(m.until)} ${hhmm(m.until)}`;
+  $("#counts").textContent = `세션 ${m.rows.length} · 주의 사건 ${m.events} · 노드 ${m.nodes.length} · 참조 ${m.refs}`;
   $("#legend").innerHTML = legendHtml(m, st.rels);
   // the legend stays on top while the pictures scroll; the waits column
   // sticks under it
   document.documentElement.style.setProperty("--legend-h", `${$("#legend").offsetHeight}px`);
   const first = !st.drawn;
   const keep = window.scrollY;
-  $("#chart").innerHTML = m.episodes.length ? render(m)
+  const old = $("#tree-scroll");
+  const keepX = old ? old.scrollLeft : null;
+  closeDense();
+  $("#chart").innerHTML = m.rows.length ? render(m)
     : `<p class="empty">이 기간에 기록된 주의 사건이 없습니다.</p>`;
-  // the first draw of a period that runs up to now opens at the latest
-  // episode (the present); a redraw keeps where the person scrolled
-  if (!first) window.scrollTo(0, keep);
-  else if (Date.now() / 1000 - m.until < 120 && m.episodes.length) {
-    const last = document.querySelector("section.ep:last-of-type");
-    if (last) last.scrollIntoView({ block: "end" });
-  }
+  // the first draw opens at the right end (the present); a redraw keeps
+  // where the person scrolled
+  const sc = $("#tree-scroll");
+  if (!first) { window.scrollTo(0, keep); if (sc && keepX != null) sc.scrollLeft = keepX; }
+  else if (sc) sc.scrollLeft = sc.scrollWidth;
   st.drawn = true;
   $("#folded").innerHTML = m.folded.length
     ? `<details><summary>주의 경로가 지나지 않은 그 밖 ${m.folded.length}개 세션</summary><div class="folded-list">${m.folded.map(esc).join(", ")}</div></details>` : "";
@@ -672,20 +1095,145 @@ async function refresh() {
   document.documentElement.dataset.booted = "1";
 }
 
+/* a jump mark: bring the other end of the move to the middle of the view
+   and flash its node */
+function followJump(g) {
+  const sc = $("#tree-scroll"), svg = sc && sc.querySelector("svg.tree-svg");
+  if (!sc || !svg) return;
+  const x = Number(g.dataset.jumpX), y = Number(g.dataset.jumpY);
+  const top = svg.getBoundingClientRect().top + window.scrollY;
+  window.scrollTo(0, Math.max(0, top + y - window.innerHeight / 2));
+  sc.scrollLeft = Math.max(0, x - sc.clientWidth / 2);
+  const hit = [...svg.querySelectorAll(`.node[data-session="${CSS.escape(g.dataset.to)}"]`)]
+    .find((nd) => Math.abs(Number(nd.dataset.x) - x) < 1) || null;
+  for (const old of svg.querySelectorAll(".jump-hit")) old.classList.remove("jump-hit");
+  if (hit) hit.classList.add("jump-hit");
+  st.jumped = { to: g.dataset.to, x, y };
+}
+
+/* The condensed mark's popover: one button per member (its direction,
+   other session, count and last time), above the row, inside the window.
+   It stays while the pointer or the focus is on the mark or on it. */
+let denseOpen = null, denseTimer = 0, denseQuiet = null;   // quiet: refocused after Escape, stays shut
+// After a jump scrolls the page another condensed mark may come to lie under
+// the still pointer, and the browser reports that as a hover: no hover opens
+// a popover until the pointer itself moves from where it clicked.
+let denseStill = null;
+function denseItems(dg) {
+  return [...dg.querySelectorAll(".jump-item")];
+}
+function openDense(dg) {
+  if (denseOpen === dg) { clearTimeout(denseTimer); return; }
+  closeDense();
+  denseOpen = dg;
+  dg.classList.add("open");
+  dg.setAttribute("aria-expanded", "true");
+  const pop = document.createElement("div");
+  pop.id = "jump-pop";
+  pop.className = "jump-pop";
+  pop.setAttribute("role", "menu");
+  pop.innerHTML = denseItems(dg).map((it, k) => {
+    const d = it.dataset;
+    return `<button type="button" role="menuitem" data-k="${k}">${d.sym} ${esc(d.to)}${Number(d.n) > 1 ? ` ×${d.n}` : ""} <span class="muted">${hhmm(Number(d.at))}</span></button>`;
+  }).join("");
+  document.body.appendChild(pop);
+  const r = dg.getBoundingClientRect(), pw = pop.offsetWidth, ph = pop.offsetHeight;
+  const left = Math.min(Math.max(4, r.left + r.width / 2 - pw / 2), window.innerWidth - pw - 4);
+  const above = r.top - ph - 6;
+  pop.style.left = `${left + window.scrollX}px`;
+  pop.style.top = `${(above >= 4 ? above : r.bottom + 6) + window.scrollY}px`;
+}
+function closeDense() {
+  clearTimeout(denseTimer);
+  const pop = $("#jump-pop");
+  if (pop) pop.remove();
+  if (denseOpen) { denseOpen.classList.remove("open"); denseOpen.setAttribute("aria-expanded", "false"); }
+  denseOpen = null;
+}
+function laterClose() {
+  clearTimeout(denseTimer);
+  denseTimer = setTimeout(closeDense, 250);
+}
+const inPop = (el) => !!(el && el.closest && (el.closest(".jump-dense") === denseOpen || el.closest("#jump-pop")));
+document.addEventListener("mousemove", (e) => {
+  if (denseStill && (e.clientX !== denseStill.x || e.clientY !== denseStill.y)) denseStill = null;
+});
+document.addEventListener("mouseover", (e) => {
+  // a real move reports new coordinates; mouseover comes before mousemove
+  if (denseStill && e.clientX === denseStill.x && e.clientY === denseStill.y) return;
+  denseStill = null;
+  const dg = e.target.closest && e.target.closest(".jump-dense");
+  if (dg) openDense(dg);
+  else if (denseOpen && inPop(e.target)) clearTimeout(denseTimer);
+});
+document.addEventListener("mouseout", (e) => {
+  if (denseOpen && inPop(e.target) && !inPop(e.relatedTarget) && !inPop(document.activeElement)) laterClose();
+});
+document.addEventListener("focusin", (e) => {
+  const dg = e.target.closest && e.target.closest(".jump-dense");
+  if (dg && dg === denseQuiet) { denseQuiet = null; return; }
+  denseQuiet = null;
+  if (dg) openDense(dg);
+  else if (denseOpen && !inPop(e.target)) closeDense();
+});
+document.addEventListener("click", (e) => {
+  const b = e.target.closest && e.target.closest("#jump-pop button");
+  if (b && denseOpen) {
+    const it = denseItems(denseOpen)[Number(b.dataset.k)];
+    closeDense();
+    denseStill = { x: e.clientX, y: e.clientY };
+    if (it) followJump(it);
+    return;
+  }
+  const dg = e.target.closest && e.target.closest(".jump-dense");
+  if (dg) { openDense(dg); return; }
+  const g = e.target.closest && e.target.closest(".jump");
+  if (g) { denseStill = { x: e.clientX, y: e.clientY }; followJump(g); }
+  if (denseOpen && !inPop(e.target)) closeDense();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && denseOpen) {
+    const dg = denseOpen;
+    const back = inPop(document.activeElement) && document.activeElement !== dg;
+    closeDense();
+    if (back) { denseQuiet = dg; dg.focus(); }
+    return;
+  }
+  const dg = e.target.closest && e.target.closest(".jump-dense");
+  if (dg && (e.key === "Enter" || e.key === " " || e.key === "ArrowDown")) {
+    e.preventDefault(); openDense(dg);
+    const first = $("#jump-pop button");
+    if (first) first.focus();
+    return;
+  }
+  const g = e.target.closest && e.target.closest(".jump");
+  if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); followJump(g); }
+});
 document.addEventListener("change", (e) => {
   const rel = e.target && e.target.dataset && e.target.dataset.rel;
   if (!rel) return;
   if (e.target.checked) st.rels.add(rel); else st.rels.delete(rel);
-  try { localStorage.setItem(STORE, JSON.stringify({ rels: [...st.rels] })); } catch { /* storage off */ }
+  save();
   if (st.data) draw();
 });
 $("#reload").addEventListener("click", () => { refresh(); });
+$("#ranges").addEventListener("click", (e) => {
+  const b = e.target.closest && e.target.closest("[data-range]");
+  if (!b) return;
+  const h = Number(b.dataset.range);
+  const u = new URL(location.href);
+  u.searchParams.set("range", String(h));
+  try { history.replaceState(null, "", u.href); } catch { /* a frame that refuses */ }
+  st.range = h;
+  save();
+  refresh();
+});
 let resizing = null;
 window.addEventListener("resize", () => {
   clearTimeout(resizing);
   resizing = setTimeout(() => { if (st.data) draw(); }, 200);
 });
 
-window.attnPath = { st, buildModel, episodes, classify, laneStates, dayWindow,
-  BUSY_GAP, EPISODE_GAP, MAX_BRANCHES, DEFAULT_RELS };
+window.attnPath = { st, buildModel, makeAxis, orderRows, crossings, classify, laneStates, rangeOf, rangeWindow,
+  BUSY_GAP, IDLE_GAP, GAP_PX, MERGE_PX, MIN_W, CHILD_ORDER, RANGES, RANGE_DEFAULT, PAGE, PATH_MAX_HOURS, JUMP_ROWS, JUMP_GROUP_PX, JUMP_X, DENSE_GAP_PX, jumpGroups, openDense, closeDense, DEFAULT_RELS };
 refresh();
