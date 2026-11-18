@@ -1851,6 +1851,11 @@ def failed_nodeids(output: str) -> List[str]:
     for line in sweep._failure_lines(output, limit=None):
         rest = line.split(" ", 1)[1] if " " in line else ""
         nodeid = rest.split(" - ", 1)[0].strip()
+        # Captured logs also start with ERROR, followed by logger:source:line
+        # and a message. The selected tests have Python module node ids;
+        # accept both collection errors and test/parameter ids in that module.
+        if not nodeid.split("::", 1)[0].endswith(".py"):
+            continue
         if nodeid and nodeid not in out:
             out.append(nodeid)
     return out
