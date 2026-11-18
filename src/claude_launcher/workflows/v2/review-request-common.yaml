@@ -52,6 +52,17 @@ fragments:
         붙이면 다음 노드가 그 문자열을 세션 이름으로 쓴다. 세션 이름을 못
         얻으면(명부에 그 핸들이 없다) `reviewer`를 비우고 그 사실을 보고에
         적는다 — 추측한 이름을 넣지 않는다.
+        **누구에게 닿는지는 `relation`·`orphan_of`에 옮긴다**(claunch-7yo1g).
+        같은 명령에 `--json`을 붙이면 `first`가 peer-review가 처음 물을
+        응답자 하나를 싣는다 — `handle`, `session`(세션 이름 — 위 명부 대신
+        이 값을 `reviewer`에 쓸 수 있다), `relation`(`descendant` 자식 리뷰어 /
+        `sibling` 형제 / `ancestor` 조상 / `collateral`), `orphan`·`orphan_of`
+        (그 리뷰어를 세운 세션이 명부에서 사라졌으면 true와 그 세션 이름).
+        `relation`에 `first.relation`을, `orphan_of`에 `first.orphan_of`를
+        (고아가 아니면 비운다) 그대로 넣는다. 이 둘이 다음 단계의 사용자
+        게이트(형제·조상 리뷰어를 쓸지 묻는다)를 세운다 — 비우면 게이트가
+        서지 않고 그 리뷰어를 묻지 않은 채 쓴다. `first`가 없는 옛 설치면
+        텍스트 출력의 관계 주석을 `relation`에 옮긴다.
         예외: 리뷰어 slot이 profile을 정해 두었는데 0이 형제·조상 리뷰어로만
         닿으면(자식 리뷰어 그룹이 비어 있으면) 그 리뷰어는 사람이 고른
         profile로 서 있지 않다 — 1과 같이 자식 리뷰어를 세운다. peer-review는
@@ -130,7 +141,10 @@ fragments:
           더 단순한 대안)을 적는다. 판정 마커(REVIEWED 등)와 `answer`는 남기지
           않는다 — 그것은 구현 뒤 peer-review의 몫이다.
         스폰 뒤 같은 명령을 다시 돌려 0을 확인한다(자식은 부모와 연결된
-        채 태어나므로 배선할 것이 없다). 스폰이 정책으로 거절되면
+        채 태어나므로 배선할 것이 없다). 이때 `relation`·`orphan_of`는 다시
+        잰 `--json`의 `first`에서 옮긴다 — 새로 세운 자식 리뷰어라
+        `descendant`이고, 사용자 게이트는 서지 않는다(직접 세운 리뷰어를
+        다시 묻지 않는다). 스폰이 정책으로 거절되면
         (`spawn.<키>`) 재시도하지 않는다 — 거절 문구를 보고에 옮기고
         넘어간다: peer-review는 리더에게 가거나 리뷰 없이 통과한다.
         profile을 넣은 스폰이 `spawn.allow_profile`로 거절됐을 때도
@@ -185,7 +199,8 @@ fragments:
       리뷰어에게도 질문은 그대로 닿는다.
   reviewer-ensure-done: |
       `claunch cflow2 responders peer-review --role reviewer`의 출력과 종료
-      코드가 보고에 있다. 1이었으면 스폰한 자식 리뷰어의 세션·핸들과
+      코드가 보고에 있다. 0이었으면 `relation`(그리고 고아면 `orphan_of`)이
+      `--json`의 `first`에서 옮겨져 있다. 1이었으면 스폰한 자식 리뷰어의 세션·핸들과
       스폰 뒤 다시 잰 출력(0)이, 또는 스폰 거절 문구가 함께 있다.
       리뷰어 slot이 profile을 정했으면 resolve 출력(source·selector·model)과 넘긴 selector와
       스폰된 리뷰어의 profile·harness(또는 거절 문구)가 있다.
@@ -210,7 +225,7 @@ procedures:
         done_when: |
           ${frag:reviewer-ensure-done}
         returns:
-          ok: {code: int, reviewer: "str?", profile: "str?"}
+          ok: {code: int, reviewer: "str?", profile: "str?", relation: "str?", orphan_of: "str?"}
         effects: [session.spawn]
     body:
       - cond:

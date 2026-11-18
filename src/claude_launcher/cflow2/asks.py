@@ -457,10 +457,19 @@ def who_answers(node_ref: str, *, role: str = "", cwd: Optional[str] = None,
                  if m.answerable and (m.handle in pool.reachable or cand.connect)]
         if one and would:
             would = [pool.pick_one(would)]
+        answerable = [m for m in named if m.answerable]
+        orphan_of = getattr(pool, "orphan_of", None) or {}
         entry = {
             "candidate": cand.describe(),
             "asks": [m.handle for m in would],
-            "relations": {m.handle: pool.relation(m.handle) for m in named if m.answerable},
+            "relations": {m.handle: pool.relation(m.handle) for m in answerable},
+            # the session name behind each handle: a handle is unique only in
+            # its mesh, and what a step hands on (thread_invite) takes a name
+            "sessions": {m.handle: m.session for m in answerable},
+            # an orphan's lost spawner, so a person deciding whether to use it
+            # sees that its parent has left (claunch-7yo1g)
+            "orphans": {m.handle: orphan_of.get(m.handle) or ""
+                        for m in answerable if m.handle in (pool.orphans or ())},
         }
         if reason and not entry["asks"]:
             entry["reason"] = reason
@@ -468,10 +477,33 @@ def who_answers(node_ref: str, *, role: str = "", cwd: Optional[str] = None,
     return {
         "node": node.label or node.id, "role": wanted, "me": pool.me, "mesh": pool.mesh,
         "groups": groups, "resolves": any(g["asks"] for g in groups),
+        "first": _first_responder(groups),
         "unreadable": bool(getattr(pool, "unreadable", False)),
         "problem": getattr(pool, "problem", ""),
         "ambiguous": list(getattr(pool, "ambiguous", ()) or ()),
     }
+
+
+def _first_responder(groups: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The member the ask would go to first: the first handle of the first
+    group that reaches anyone, with its relation, session and orphan mark --
+    or None when no group does. Groups are a preference order, so this is
+    who a step is about to rely on (claunch-7yo1g: a worker asks a person
+    before it relies on a sibling's or an ancestor's reviewer)."""
+    for g in groups:
+        if not g.get("asks"):
+            continue
+        handle = g["asks"][0]
+        orphans = g.get("orphans") or {}
+        return {
+            "handle": handle,
+            "session": (g.get("sessions") or {}).get(handle) or "",
+            "relation": (g.get("relations") or {}).get(handle) or "",
+            "orphan": handle in orphans,
+            "orphan_of": orphans.get(handle) or "",
+            "candidate": g.get("candidate") or "",
+        }
+    return None
 
 
 def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
