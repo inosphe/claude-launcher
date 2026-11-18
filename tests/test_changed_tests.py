@@ -4120,7 +4120,18 @@ def test_the_tail_count_survives_a_real_pytest(tmp_path, monkeypatch):
     runs one real module through :func:`count_tail_tests` and reads the number
     back. It is a few tenths of a second: one module, three tests, collection
     only.
+
+    The counter spawns ``uv run --no-sync pytest`` in ``repo``, and this
+    throwaway repo has no ``pyproject.toml``: uv has no project to resolve an
+    environment from, so it falls back to the active ``VIRTUAL_ENV`` -- and
+    with none set it spawns a bare ``pytest`` from PATH, which fails
+    (``Failed to spawn: pytest``) and the count comes back None
+    (claunch-unah0). The test therefore names the interpreter it is running
+    under as that environment, which is the one that has pytest.
     """
+    if shutil.which("uv") is None:
+        pytest.skip("uv is not on PATH: count_tail_tests spawns `uv run`")
+    monkeypatch.setenv("VIRTUAL_ENV", sys.prefix)
     repo = tmp_path / "tiny"
     repo.mkdir()
     (repo / "tests").mkdir()
