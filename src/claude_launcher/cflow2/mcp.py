@@ -993,17 +993,21 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
         force = bool(args.get("force"))
         if force:
             runtime.authorize(cwd=cwd, scope=own, session=session)
-        chart = runtime.load_definition(workflow, cwd)
-        mesh = str(args.get("mesh") or "").strip()
-        if not mesh:
-            from . import asks
+        try:
+            chart = runtime.load_definition(workflow, cwd)
+            mesh = str(args.get("mesh") or "").strip()
+            if not mesh:
+                from . import asks
 
-            mesh = asks.home_mesh(session, cwd=cwd)
-        return runtime.start(chart, cwd=cwd, scope=own, params=params, inputs=inputs,
-                             caps=runtime.resolve_caps(), force=force,
-                             driver=session, caller=runtime.CALLER_AGENT, mesh=mesh,
-                             catalog=_input_catalog(),
-                             driver_parent=_daemon_parent(session))
+                mesh = asks.home_mesh(session, cwd=cwd)
+            return runtime.start(chart, cwd=cwd, scope=own, params=params, inputs=inputs,
+                                 caps=runtime.resolve_caps(), force=force,
+                                 driver=session, caller=runtime.CALLER_AGENT, mesh=mesh,
+                                 catalog=_input_catalog(),
+                                 driver_parent=_daemon_parent(session))
+        except Exception as exc:
+            _start_failed(cwd, own, session, workflow, exc)
+            raise
     if name == "flow_status":
         cwd, scope, authority = _where_gate(args)
         if authority == runtime.CALLER_PARENT:
@@ -1235,6 +1239,36 @@ def _nudge(args: dict, session: str) -> Dict[str, Any]:
     except daemon_client.DaemonClientError as exc:
         raise runtime.FlowError(f"nudge not raised: {exc}") from None
     return flow_nudge.reply(result)
+
+
+def _start_failed(cwd: str, scope: str, session: str, workflow: str,
+                  exc: BaseException) -> None:
+    """A main-slot ``flow_start`` that raised (claunch-jlr6m): when the slot
+    is left without a live run, write the failure where the daemon's
+    kill-on-end reads it (:mod:`.start_failure`) and raise it on the
+    dashboard as an error card. Best effort on both halves -- the caller
+    re-raises the original error either way, so the agent still sees it."""
+    from . import start_failure
+
+    try:
+        rec = start_failure.record(cwd, scope, workflow=workflow, error=exc,
+                                   session=session,
+                                   live_statuses=runtime.LIVE_STATUSES)
+    except Exception:  # noqa: BLE001 -- the start's own error is what matters
+        return
+    if rec is None or not session:
+        return
+    from .. import daemon_client
+
+    try:
+        client = daemon_client.connect()
+        client.post("/api/flow-nudges", {
+            "session": session, "cwd": cwd, "scope": scope,
+            "start_failure": True, "workflow": rec["workflow"],
+            "message": rec["error"],
+        })
+    except Exception:  # noqa: BLE001 -- the file still holds the kill-on-end
+        pass
 
 
 def _start_side(side: str, args: dict, cwd: str, own: str, session: str) -> Dict[str, Any]:

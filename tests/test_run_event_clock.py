@@ -1128,6 +1128,54 @@ def test_a_successor_run_has_the_settle_reaped_reviewers_asked_back(proj):
     assert clock._settle_reaped == {}
 
 
+def test_v2_end_is_held_when_the_next_run_failed_to_start(proj):
+    """claunch-jlr6m (s7098, 2026-11-18 14:02): the run finished, the driver's
+    flow_start of the next run was refused (a definition that did not
+    compile), and kill-on-end ended the session three minutes later with
+    nobody told. A failed start recorded in the slot after the run holds the
+    end for a person; the record gets the correction and the viewer an
+    error notice."""
+    from claude_launcher.cflow2 import runtime as v2, start_failure
+
+    cwd = str(proj)
+    old = _v2_finish(cwd, "w1")
+    clock, sessions, order = _reviewer_tree(cwd)
+    notices: list = []
+    sessions["w1"].notify = lambda text, **kw: notices.append((text, kw)) or 1
+    clock.scan()
+    [queued] = clock._end_pending
+    start_failure.record(cwd, "w1", workflow="improv-worker-v2",
+                         error="improv-worker-v2.yaml:255: unknown precheck 'fork'",
+                         session="w1", live_statuses=v2.LIVE_STATUSES)
+    asyncio.run(clock._finish_end(*queued[:4], reap_reviewers=queued[4],
+                                  v2_slot=queued[5]))
+    assert "w1" not in order and sessions["w1"].ended_by is None
+    assert order == ["w1-rev"]          # the done run's reviewer still goes
+    recorded = sessions["w1"].recorded
+    assert len(recorded) == 2 and "session ended" in recorded[0]
+    assert "withdrawn" in recorded[1] and f"run: {old}" in recorded[1]
+    assert "unknown precheck 'fork'" in recorded[1]
+    [(text, kw)] = notices
+    assert kw.get("level") == "error" and "run start failed" in text
+
+
+def test_v2_end_goes_ahead_when_the_recorded_failure_is_older_than_the_run(proj):
+    # A failure written before this run started belongs to another run: it
+    # does not hold this run's end.
+    from claude_launcher.cflow2 import runtime as v2, start_failure
+
+    cwd = str(proj)
+    start_failure.record(cwd, "w1", workflow="w", error="old",
+                         live_statuses=v2.LIVE_STATUSES)
+    _v2_finish(cwd, "w1")
+    clock, sessions, order = _reviewer_tree(cwd)
+    clock.scan()
+    [queued] = clock._end_pending
+    asyncio.run(clock._finish_end(*queued[:4], reap_reviewers=queued[4],
+                                  v2_slot=queued[5]))
+    assert "w1" in order
+
+
 def test_a_finished_run_without_a_successor_asks_nobody_back(proj):
     cwd = str(proj)
     old = _v2_finish(cwd, "w1")

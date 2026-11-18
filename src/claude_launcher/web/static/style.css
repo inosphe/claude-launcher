@@ -13751,6 +13751,22 @@ body[data-page="timeline"] #notice-head { display: none; }
   pointer-events: none;
 }
 .term-btn.defupdate-chip.busy { opacity: 0.6; cursor: progress; }
+/* A failed run start (claunch-jlr6m): the header's fatal badge. Keyed on
+   the class, so a canvas tile's anonymised copy of the header matches too. */
+.fatal-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 4px 1px 8px; border-radius: 4px;
+  background: #b62324; color: #fff; font-weight: 700; font-size: 12px;
+  white-space: nowrap; cursor: help;
+}
+.fatal-chip.hidden { display: none; }
+.fatal-chip .fatal-dismiss {
+  background: none; border: none; color: #fff; cursor: pointer;
+  font-size: 14px; line-height: 1; padding: 0 2px; opacity: 0.8;
+}
+.fatal-chip .fatal-dismiss:hover { opacity: 1; }
+.fatal-chip .fatal-dismiss:disabled { opacity: 0.4; cursor: progress; }
+.notice.start-failure { background: #3d1214; }
 .subproc-host { padding: 8px 12px; overflow: auto; height: 100%; box-sizing: border-box; }
 .subproc-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 12px; }
 .subproc-task { font-weight: 600; }

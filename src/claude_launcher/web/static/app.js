@@ -8345,6 +8345,9 @@ function renderTermNote() {
   globalThis.SubprocUi?.header();
   globalThis.LandingWaitUi?.header();
   globalThis.DefinitionUpdateUi?.header();
+  // Guarded like the boot-time call above: harnesses slice renderTermNote
+  // without the nudge poll's helpers.
+  if (typeof renderTermFatal === "function") renderTermFatal();
   const chip = $("term-note");
   if (!chip) return;
   const s = currentName
@@ -73927,7 +73930,7 @@ function noticeRowAsk(row, head, actions, rec) {
 
 function noticeRowNudge(row, head, actions, rec) {
   head.appendChild(gateSessionLink(rec.session));
-  head.appendChild(el("span", "notice-title", ` needs you: ${nudgeWhat(rec)}`));
+  head.appendChild(el("span", "notice-title", nudgeHeadline(rec)));
   row.appendChild(head);
   if (rec.message) row.appendChild(el("div", "notice-sub gate-reason", rec.message));
   actions.appendChild(noticePanelButton(
@@ -77177,6 +77180,70 @@ function nudgeWhat(rec) {
   return (rec.items || []).join(", ") || "its run";
 }
 
+/* A failed run start (claunch-jlr6m): flow_start raised and left the
+   session's slot without a live run -- the kill-on-end condition. The daemon
+   files it as a nudge of kind "start-failure"; it is drawn as an error, not
+   as "needs you", and it also lights the session header's fatal badge. */
+const NUDGE_START_FAILURE = "start-failure";
+
+function nudgeIsStartFailure(rec) {
+  return !!rec && rec.kind === NUDGE_START_FAILURE;
+}
+
+function nudgeHeadline(rec) {
+  return nudgeIsStartFailure(rec)
+    ? ` run start failed: ${rec.workflow || "?"}`
+    : ` needs you: ${nudgeWhat(rec)}`;
+}
+
+/* session -> its pending start-failure record, from the last nudge poll. */
+let startFailures = new Map();
+
+/* The session header's red fatal badge (claunch-jlr6m, th-e0f327): up while
+   the attached session has a pending start-failure record. It goes down by
+   itself when the daemon settles the record (the slot's run moved, the
+   session ended), and by hand: its x resolves the record on the daemon
+   (POST /api/flow-nudges/<id>/resolve, a person's answer), which takes the
+   corner card down with it -- the manual way out of a record the daemon
+   judged wrong. */
+function renderTermFatal() {
+  const chip = $("term-fatal");
+  if (!chip) return;
+  const rec = currentName ? startFailures.get(currentName) : null;
+  const sig = rec ? `${rec.id}|${rec.message || ""}` : "";
+  if (chip.dataset.sig === sig) return;
+  chip.dataset.sig = sig;
+  chip.classList.toggle("hidden", !rec);
+  chip.replaceChildren();
+  if (!rec) { chip.title = ""; return; }
+  chip.appendChild(el("span", "fatal-text",
+    `fatal: run start failed (${rec.workflow || "?"})`));
+  chip.title = `${rec.message || ""}\n\nThe session was kept alive instead of ` +
+    "being ended. Fix the error and start the run again, or end the session.";
+  const close = el("button", "fatal-dismiss", "×");
+  close.type = "button";
+  close.title = "dismiss: mark this failure handled (the corner card goes too)";
+  close.addEventListener("click", async (ev) => {
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    close.disabled = true;
+    try {
+      const resp = await api(`/api/flow-nudges/${encodeURIComponent(rec.id)}/resolve`,
+        { method: "POST" });
+      if (!resp.ok && resp.status !== 409 && resp.status !== 404) {
+        close.disabled = false;
+        return;
+      }
+    } catch {
+      close.disabled = false;
+      return;
+    }
+    startFailures.delete(rec.session);
+    renderTermFatal();
+    refreshNudgeGate();
+  });
+  chip.appendChild(close);
+}
+
 function nudgeOpen(rec) {
     openSession(rec.session);
 }
@@ -77209,18 +77276,20 @@ async function refreshNudgeGate() {
   runGateNudgeNotes = {};
   const all = (body && body.requests ? body.requests : []).map((r) => {
     if (r.status !== "pending") return { ...r, status: r.status || "settled" };
-    if (!covered.has(r.session)) return r;
+    if (nudgeIsStartFailure(r) || !covered.has(r.session)) return r;
     if (r.message) runGateNudgeNotes[r.session] = `${r.session}: ${r.message}`;
     return { ...r, status: "shown on its run's own card" };
   });
   const pending = all.filter((r) => r.status === "pending");
+  startFailures = new Map(pending.filter(nudgeIsStartFailure).map((r) => [r.session, r]));
+  renderTermFatal();
   gateHistorySync("nudge", pending, all);
   const seen = new Set();
   for (const rec of pending) {
     const key = NUDGE_PREFIX + rec.id;
     gateHistoryOpen(
       "nudge", String(rec.id),
-      `${rec.session} needs you: ${nudgeWhat(rec)}`,
+      `${rec.session}${nudgeHeadline(rec)}`,
       rec.message || "", { session: rec.session }
     );
     if (gateCardAside("nudge", rec.id)) continue;
@@ -77233,10 +77302,11 @@ async function refreshNudgeGate() {
       continue;
     }
     dismissNotice(key);
-    const node = el("div", "notice warn gate nudge");
+    const node = el("div", nudgeIsStartFailure(rec)
+      ? "notice bad gate nudge start-failure" : "notice warn gate nudge");
     const title = el("div", "notice-title");
     title.appendChild(gateSessionLink(rec.session));
-    title.appendChild(el("span", null, ` needs you: ${nudgeWhat(rec)}`));
+    title.appendChild(el("span", null, nudgeHeadline(rec)));
     node.appendChild(title);
     if (rec.message) node.appendChild(el("div", "notice-sub gate-reason", rec.message));
     if (rec.workflow) {

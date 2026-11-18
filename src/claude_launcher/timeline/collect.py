@@ -342,7 +342,10 @@ class Collector:
             rows.append({
                 "key": f"nudge:{r['id']}", "kind": "report", "source": "nudge",
                 "session": r.get("session") or "", "t": norm_t(r.get("opened")) or now_iso(),
-                "title": "사람 응답 재촉 (flow_nudge)", "body": r.get("message") or "",
+                "title": (f"런 시작 실패 ({r.get('workflow') or '?'})"
+                          if r.get("kind") == "start-failure"
+                          else "사람 응답 재촉 (flow_nudge)"),
+                "body": r.get("message") or "",
                 "payload": {"items": r.get("items"), "status": r.get("status")},
             })
         n = self.l.upsert_events(rows)

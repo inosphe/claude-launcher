@@ -3579,6 +3579,17 @@ v1 툴과 이름이 겹치지 않도록 `flow_` 접두어를 쓴다.
 | `flow_request_move` | `force_target` 노드로의 이동(`node`, `reason`) 또는 활성 작업의 결과 보고(`outcome`, `value`)를 사람에게 요청, 또는 철회(`cancel`). 아무것도 옮기지 않고, 답이 올 때까지 드라이버의 진행을 막는다(2.11) |
 | `flow_nudge` | 자기 런(본 런 또는 `side`)이 사람을 기다릴 때(`chooser: user` 선택, 사람에게 넘어간 ask, 이동 요청, 루프·방문 한도, halt, v1 런의 waiting_selection·approval) 대시보드 알림 채널(코너 카드·알림 기록·벨 대기 수)에 올림(`message`). 사람을 기다리는 것이 없으면 거절하고, 런당 카드는 하나이며 기다리던 것이 풀리면 데몬이 스스로 정산한다(`daemon/flow_nudge.py`, claunch-g08xz). 아무것도 옮기지 않는다 |
 
+`flow_start`가 실패하고(컴파일 오류, 입력 거절 등) 그 슬롯에 살아 있는 런이 없으면,
+도구는 오류를 그대로 돌려주는 것과 함께 두 가지를 남긴다(claunch-jlr6m). (1) 슬롯
+디렉터리의 `start-failure.json`(`cflow2/start_failure.py`): 실패한 워크플로, 오류
+본문, 그 시점 슬롯의 런 id(`after_run`)를 담는다. 다음 시작이 성공해 슬롯의 런이
+바뀌면 그 기록은 더 읽히지 않는다. (2) 대시보드의 오류 카드(`kind: start-failure`,
+`daemon/flow_nudge.py`): 알림 카드·알림 기록과 세션 헤더의 빨간 `fatal` 배지로
+보인다. 슬롯 위치가 바뀌거나(다음 시작 성공) 세션이 끝나면 데몬이 정산하고, 사람은
+배지의 ×(`POST /api/flow-nudges/{id}/resolve`)로 직접 내릴 수 있다. 데몬의 v2
+kill-on-end는 끝난 런의 id와 같은 `after_run` 기록이 있으면 세션을 종료하지 않고
+보류하며, WAL에 보류 블록을, 세션에 error 알림을 남긴다.
+
 상태를 돌려주는 `flow_*` 툴은 상태를 요약판으로 돌려준다(`mcp.brief`, claunch-ejvoy.1).
 `runtime.status`는 바뀌지 않으므로 웹 UI·CLI·데몬은 전체 payload를 읽는다.
 

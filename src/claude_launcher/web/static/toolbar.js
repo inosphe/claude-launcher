@@ -57,11 +57,14 @@ globalThis.Toolbar = (() => {
     "term-qabtn", "term-threadsbtn", "term-brief", "term-details",
     "term-reminder", "term-hold", "term-link", "term-scroll", "term-size",
     "term-tps", "term-note", "term-handle", "term-status", "term-defupdate",
+    "term-fatal",
   ];
   // Controls that iconify but never leave the row: the goto button is how a
   // session is reached at all, so a narrow column keeps it as `⇱`.
   // Landing progress remains readable while the other controls overflow.
-  const ROW_PINNED = new Set(["term-goto", "term-landing"]);
+  // The fatal badge (claunch-jlr6m) is an alarm: in the overflow menu it
+  // would be up where nobody sees it.
+  const ROW_PINNED = new Set(["term-goto", "term-landing", "term-fatal"]);
   // Squeeze range: [full, tightest] in px.
   const GAP = [10, 4];
   const PAD = [9, 4];
