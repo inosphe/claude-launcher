@@ -674,6 +674,20 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _responder_label(group: Dict[str, Any], handle: str) -> str:
+    """``handle (relation[, session s1][, orphan of s0])`` -- the orphan mark
+    names the spawner that left, so a reader choosing whether to rely on that
+    member sees it (claunch-7yo1g)."""
+    bits = [str((group.get("relations") or {}).get(handle) or "?")]
+    session = str((group.get("sessions") or {}).get(handle) or "")
+    if session and session != handle:
+        bits.append(f"session {session}")
+    orphans = group.get("orphans") or {}
+    if handle in orphans:
+        bits.append(f"orphan of {orphans[handle]}" if orphans[handle] else "orphan")
+    return f"{handle} ({', '.join(bits)})"
+
+
 def _cmd_responders(args: argparse.Namespace) -> int:
     """Who a task's ask would go to right now, group by group (read-only).
 
@@ -698,7 +712,7 @@ def _cmd_responders(args: argparse.Namespace) -> int:
             f", role {payload['role']!r}" if payload["role"] else "")
         print(f"{label} as {payload['me'] or '?'} in mesh {payload['mesh'] or '?'}:")
         for group in payload["groups"]:
-            who = ", ".join(f"{h} ({group['relations'].get(h, '?')})" for h in group["asks"])
+            who = ", ".join(_responder_label(group, h) for h in group["asks"])
             print(f"  {group['candidate']}: " + (who or f"nobody -- {group.get('reason')}"))
     if payload["unreadable"]:
         return 2

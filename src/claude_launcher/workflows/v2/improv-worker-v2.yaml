@@ -649,7 +649,11 @@ data:
   # 사전 리뷰(claunch-72cmk, initial_reviewer): item의 pre-review-ensure가 묶는
   # reviewer-ensure 보고 {code, reviewer, profile}. reviewer는 세션 이름이고, wait
   # probe `claunch cflow2 pre-review`가 CFLOW_DATA_PRE_REVIEW로 읽어 초대·멘션한다.
-  pre_review: {code: null, reviewer: null, profile: null}
+  pre_review: {code: null, reviewer: null, profile: null, relation: null, orphan_of: null}
+  # 찾은 형제·조상 리뷰어를 사용자가 명시적으로 쓰기로 한 기록(claunch-7yo1g):
+  # procedure reviewer-remember가 accept 답 뒤에 묶는다. 같은 리뷰어를 이 런에서
+  # 다시 묻지 않는 근거다. 기한 경과(무응답)는 묶지 않는다.
+  reviewer_gate: {reviewer: null, decision: null}
   # 그 probe의 마지막 결과(`bind: pre_review_req`): {output}이면 처리됨(게시·생략·
   # 실패 사유가 output에 있다), 판정 불가로 끝났으면 {exit, output, undecided}.
   pre_review_req: {exit: null, output: null, undecided: null}
@@ -1055,6 +1059,26 @@ rules:
     deliver: [wrapup, round-report]
 
 fragments:
+  # 찾은 형제·조상 리뷰어를 쓸지 묻는 질문의 본문(claunch-7yo1g). 고아 여부로
+  # 갈리는 두 게이트(reviewer-reuse-gate, reviewer-reuse-gate-orphan)가 함께 쓴다.
+  reviewer-reuse-ask: |
+    리뷰어 확보(reviewer-ensure)가 이 세션이 세우지 않은 리뷰어를 찾았다.
+    다음 단계의 리뷰 질문(peer-review)이 그 리뷰어에게 먼저 간다.
+
+    - 리뷰어: `${result['reviewer-ensure'].value.reviewer}`
+    - 관계: `${result['reviewer-ensure'].value.relation}` (sibling = 형제 —
+      부모가 같은 세션, ancestor = 조상 — 이 세션을 세운 쪽)
+    - 회차 이슈: `${data.claim.issue}`
+
+    ## 선택지
+
+    - **accept** — 이 리뷰어를 쓴다(승인). 이 런에서 같은 리뷰어를 다시 묻지
+      않는다.
+    - **reject** — 쓰지 않는다. 이 세션의 자식 리뷰어를 새로 세우고, 리뷰
+      질문은 그 자식에게 먼저 간다(찾은 리뷰어는 그대로 둔다).
+
+    **300초 안에 답하지 않으면 accept와 같이 진행한다** — 다만 답하지
+    않은 승인은 기억하지 않아 다음 리뷰어 확보 때 다시 묻는다.
   category-tag: |
     이 세션과 그 이슈를 워크스페이스 카테고리 트리의 어디에 둘지 정해
     **임시본으로 남긴다**. 카테고리 임시본은 `auto: true`로 남겨 데몬이 즉시
@@ -4137,8 +4161,74 @@ nodes:
     done_when: |
       ${frag:reviewer-ensure-done}
     returns:
-      ok: {code: int, reviewer: "str?", profile: "str?"}
+      ok: {code: int, reviewer: "str?", profile: "str?", relation: "str?", orphan_of: "str?"}
     effects: [session.spawn]
+
+  # 찾은 형제·조상 리뷰어를 쓸지 사용자에게 묻는다(claunch-7yo1g). 서는 조건과
+  # 기한은 procedure reviewer-reuse가 정한다 — 리뷰어를 못 찾아 세운 경우와
+  # 자식 리뷰어(descendant)에는 서지 않는다. 고아면 -orphan 쪽이 선다.
+  reviewer-reuse-gate:
+    title: 찾은 형제·조상 리뷰어를 쓸지 사용자에게 묻는다
+    ask:
+      prompt: |
+        ${frag:reviewer-reuse-ask}
+      otherwise: human
+      # 사용자 전용 게이트다 — from을 두지 않는다(부모·리뷰어가 대신 답하지 않는다).
+      urgent: true
+      options:
+        accept: {outcome: ok, description: 이 리뷰어를 쓴다(승인) — 이 런에서 다시 묻지 않는다}
+        reject: {outcome: reuse-reject, description: 쓰지 않고 자식 리뷰어를 새로 세운다}
+    prompt: |
+      이 작업은 ask가 답을 받거나 기한이 지나면 끝난다. 답을 기다리지 말고
+      곧바로 보고한다 — 기한의 else가 무응답을 처리하므로(accept와 같다), 답이
+      오지 않은 것을 실패로 읽지 않는다.
+    effects: [fs.read]
+
+  reviewer-reuse-gate-orphan:
+    title: 찾은 고아 리뷰어를 쓸지 사용자에게 묻는다
+    ask:
+      prompt: |
+        **이 리뷰어는 고아다** — 그 리뷰어를 세운 세션
+        `${result['reviewer-ensure'].value.orphan_of}`가 명부에서 사라졌다
+        (종료·실패·보관). 그 세션을 위해 세워진 리뷰어라 이 일의 맥락이 없을
+        수 있다.
+
+        ${frag:reviewer-reuse-ask}
+      otherwise: human
+      urgent: true
+      options:
+        accept: {outcome: ok, description: 이 고아 리뷰어를 쓴다(승인) — 이 런에서 다시 묻지 않는다}
+        reject: {outcome: reuse-reject, description: 쓰지 않고 자식 리뷰어를 새로 세운다}
+    prompt: |
+      이 작업은 ask가 답을 받거나 기한이 지나면 끝난다. 답을 기다리지 말고
+      곧바로 보고한다 — 기한의 else가 무응답을 처리하므로(accept와 같다), 답이
+      오지 않은 것을 실패로 읽지 않는다.
+    effects: [fs.read]
+
+  reviewer-reuse-spawn:
+    title: 사용자가 찾은 리뷰어를 거절했다 — 자식 리뷰어를 세운다
+    prompt: |
+      사용자가 reviewer-ensure가 찾은 리뷰어
+      `${result['reviewer-ensure'].value.reviewer}`(관계
+      `${result['reviewer-ensure'].value.relation}`)를 쓰지 않기로 했다.
+      아래 지문의 **「· 1 — 자식 리뷰어를 세운다」 갈래를 그대로 실행한다** —
+      응답자 명령이 0을 내더라도 1처럼 스폰한다(그 0은 거절된 리뷰어다).
+      handle·role·workflow·no_issue·profile·task 문안과 스폰 거절 처리도 그
+      갈래와 같다. 재활용 절(REVIEWER RECYCLE)도 그대로 적용한다.
+      거절된 리뷰어 세션은 끝내거나 연결을 끊지 않는다 — 이 세션의 것이
+      아니다. 스폰 뒤 다시 잰 출력의 첫 응답자가 새 자식(`descendant`)인지
+      확인하고, 그 세션 이름을 `reviewer`에 넣는다. 이슈
+      `${data.claim.issue}`에 `REVIEWER REUSE REJECTED: <거절된 리뷰어> -> <새 자식>`
+      코멘트를 남긴다.
+
+      ${frag:reviewer-ensure-steps}
+    done_when: |
+      ${frag:reviewer-ensure-done}
+      거절된 리뷰어 이름과 새로 세운 자식 리뷰어(또는 스폰 거절 문구)가
+      보고와 이슈 코멘트에 있다.
+    returns:
+      ok: {code: int, reviewer: "str?", profile: "str?", relation: "str?", orphan_of: "str?"}
+    effects: [session.spawn, board.write]
 
   review-report-thread:
     title: 리뷰 보고 쓰레드 (연다 — 초대는 답한 뒤에)
@@ -6167,6 +6257,64 @@ nodes:
     effects: [fs.read, board.write]
 
 procedures:
+  # 리뷰어 재사용 사용자 게이트(claunch-7yo1g, 사용자 지시: 「형제(혹은 조상 중)
+  # reviewer를 발견했는데 사용할지 여부 - approve/reject. 거절하면 새 reviewer
+  # 생성. timeout 기본값은 승인. 불변식: reviewer를 못찾아서 생성 루트 탈때는
+  # 게이트 없음. 고아라면 고아 여부도 같이 표시」).
+  reviewer-reuse:
+    description: >-
+      reviewer-ensure 바로 뒤에 선다. 그 보고가 형제·조상 리뷰어에 닿았다고
+      말할 때만(code 0, relation sibling|ancestor) 사용자에게 쓸지 묻는다 —
+      못 찾아 자식을 세운 경우(code 1 → 다시 잰 relation descendant)와 앞서
+      세운 자식 리뷰어(descendant), 명부를 못 읽은 경우(code 2)에는 서지 않는다.
+      300초 무응답은 accept와 같다. reject면 자식 리뷰어를 세운다. accept한
+      리뷰어는 data.reviewer_gate에 남아 이 런에서 다시 묻지 않는다.
+    params:
+      # 사전 리뷰(initial_reviewer)의 확보 뒤면 true: 새로 세운 자식 리뷰어를
+      # data.pre_review에 묶는다 — 그 값을 사전 리뷰 요청 probe가 초대·멘션한다.
+      pre: {type: bool, default: false}
+    body:
+      - cond:
+          - if: >-
+              $result['reviewer-ensure'].value.code == 0
+              and $result['reviewer-ensure'].value.relation in ['sibling', 'ancestor']
+              and not ($data.reviewer_gate.decision == 'accept'
+                       and $data.reviewer_gate.reviewer == $result['reviewer-ensure'].value.reviewer)
+            then:
+              id: reviewer-reuse-ask
+              try:
+                - id: reviewer-reuse-deadline
+                  timeout:
+                    seconds: 300
+                    do:
+                      - cond:
+                          - if: "not empty($result['reviewer-ensure'].value.orphan_of)"
+                            then: reviewer-reuse-gate-orphan
+                          - else: reviewer-reuse-gate
+                      - call: reviewer-remember
+                        bind: reviewer_gate
+                        with: {reviewer: "$result['reviewer-ensure'].value.reviewer"}
+                    # 무응답은 accept와 같은 「진행」이다 — 빈 seq. 기억하지 않는다.
+                    else: []
+              catch:
+                reuse-reject:
+                  cond:
+                    - if: "$params.pre == true"
+                      then: {seq: [reviewer-reuse-spawn], bind: pre_review}
+                    - else: reviewer-reuse-spawn
+          - else: []
+
+  reviewer-remember:
+    description: >-
+      reviewer-reuse에서 사용자가 accept한 리뷰어를 data.reviewer_gate로 돌려준다
+      (호출부가 bind한다). 엔진만으로 값을 옮긴다 — landing-status와 같은 모양.
+    params:
+      reviewer: {type: "str?", default: null}
+    returns:
+      ok: {reviewer: "str?", decision: "str?"}
+    body:
+      - return: ok
+        value: {reviewer: "$params.reviewer", decision: "accept"}
   fork-slice:
     description: >-
       작업 병렬 fork의 조각 하나(claunch-dm09i). work가 그룹 `slices`에
@@ -6744,9 +6892,14 @@ procedures:
       # 일감마다 한 번이다 — 계획 거절(reject)로 루프를 다시 돌 때마다 에이전트 턴을
       # 쓰지 않는다. 지문은 착지의 reviewer-ensure와 같은 fragment이고, 세운 자식
       # 리뷰어는 착지의 peer-review가 그대로 다시 쓴다(0이 나온다).
+      # 찾은 리뷰어가 형제·조상이면 사용자에게 쓸지 묻는다(claunch-7yo1g). 거절해
+      # 세운 자식 리뷰어는 pre_review에 다시 묶인다(pre: true).
       - cond:
           - if: "$data.inputs.initial_reviewer == true"
-            then: {seq: [reviewer-ensure], bind: pre_review}
+            then:
+              - {seq: [reviewer-ensure], bind: pre_review}
+              - call: reviewer-reuse
+                with: {pre: true}
           - else: []
       # 계획 → 구현 → 표적 테스트. reject(계획 거절, 위임 재작업의 reject)는
       # continue로 이 루프의 처음, 즉 계획부터 다시 돈다.
@@ -8365,6 +8518,9 @@ procedures:
                       value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
                 - else: []
             - reviewer-ensure
+            # 찾은 리뷰어가 형제·조상이면 쓸지 사용자에게 묻는다(claunch-7yo1g). 못 찾아
+            # 세운 경우와 자식 리뷰어에는 서지 않는다 — 조건은 procedure가 쥔다.
+            - call: reviewer-reuse
             # 리뷰 보고 쓰레드 (claunch-ui7wj): 리뷰어의 판정이 사용자에게
             # 보이는 자리를 만든다. 이 노드는 쓰레드를 열기만 하고, 손님은
             # peer-review 답을 확인한 뒤 review-invite가 세운다(claunch-u3hmg).

@@ -3274,7 +3274,9 @@ def test_reviewer_ensure_returns_a_session_name_not_a_handle():
     assert "`reviewer`를 비우고" in ensure
     # the schema still declares the one string field
     assert doc["nodes"]["reviewer-ensure"]["returns"]["ok"] == {
-        "code": "int", "reviewer": "str?", "profile": "str?"}
+        "code": "int", "reviewer": "str?", "profile": "str?",
+        # who the ask reaches first and whether it is an orphan (claunch-7yo1g)
+        "relation": "str?", "orphan_of": "str?"}
 
 
 def test_the_review_thread_stands_between_reviewer_ensure_and_peer_review():

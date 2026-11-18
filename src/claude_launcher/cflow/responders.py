@@ -199,6 +199,10 @@ class Pool:
     #: whose spawning lead had exited was handed questions as if the operator
     #: had started it (measured on mesh ``claunch``: 4 of 279 current members).
     orphans: Set[str] = field(default_factory=set)
+    #: For each handle in :attr:`orphans`, the session it was spawned by --
+    #: the parent this roster no longer carries. A reader that shows a person
+    #: "this reviewer is an orphan" names the session that left (claunch-7yo1g).
+    orphan_of: Dict[str, str] = field(default_factory=dict)
     #: Depth below the asking session, per descendant (child = 1), so a
     #: ``descendant`` group lists its own children before theirs.
     generation: Dict[str, int] = field(default_factory=dict)
@@ -529,6 +533,7 @@ def _pool_from(info: dict, session: str) -> Pool:
         siblings=_siblings(raw, me),
         roots=_roots(raw, me),
         orphans=_orphaned(raw) - {me},
+        orphan_of={h: str(raw[h].get("orphan_of") or "") for h in _orphaned(raw) - {me}},
         generation=_generations(raw, me),
         problem="",
     )
