@@ -710,6 +710,44 @@ def test_a_model_row_counts_the_sessions_that_used_it(tmp_path, ledger):
     assert payload["estimate"]["unpriced_tokens"] == payload["totals"]["total"]
 
 
+def test_a_model_row_splits_into_the_sessions_that_used_it(tmp_path, ledger):
+    """Each model row carries its sessions' parts, priced at the model's row.
+
+    The parts sum back to the model row, the biggest spender comes first,
+    and a session that never used the model has no part under it.
+    """
+    write_ledger(tmp_path / "metering", [
+        record("a", hour=9, model="m1", fresh=1_000_000, cached=0, output=0),
+        record("b", hour=10, model="m1", fresh=3_000_000, cached=0, output=0),
+        record("b", hour=11, model="m1", fresh=1_000_000, cached=0, output=0),
+        record("b", hour=12, model="m2", fresh=500, cached=0, output=0),
+    ])
+    ledger.refresh(NOW)
+    prices = {"fireworks": {"m1": {"input": 2.0}}}
+    payload = statsboard.overview(window="today", now=NOW, zone=KST,
+                                  sessions=[meta("a"), meta("b")],
+                                  ledger=ledger, labels={}, prices=prices)
+    rows = {r["model"]: r for r in payload["models"]}
+    m1 = rows["m1"]
+    assert [p["session"] for p in m1["session_rows"]] == ["b", "a"]
+    parts = {p["session"]: p for p in m1["session_rows"]}
+    assert parts["b"]["input"] == 4_000_000 and parts["b"]["requests"] == 2
+    assert parts["a"]["input"] == 1_000_000 and parts["a"]["requests"] == 1
+    for key in ("input", "cache_read", "cache_write", "output", "total",
+                "requests"):
+        assert sum(p[key] for p in m1["session_rows"]) == m1[key]
+    assert parts["b"]["cost"] == pytest.approx(8.0)
+    assert parts["a"]["cost"] == pytest.approx(2.0)
+    assert sum(p["cost"] for p in m1["session_rows"]) == pytest.approx(m1["cost"])
+    assert parts["a"]["priced_tokens"] == parts["a"]["total"]
+    assert m1["sessions"] == len(m1["session_rows"]) == 2
+    # m2 has no price row: its one session is unpriced, never free.
+    m2 = rows["m2"]
+    assert [p["session"] for p in m2["session_rows"]] == ["b"]
+    assert m2["session_rows"][0]["cost"] is None
+    assert m2["session_rows"][0]["unpriced_tokens"] == m2["total"]
+
+
 def test_a_transcript_rows_tokens_ride_its_declared_provider_unpriced(
         tmp_path, ledger, monkeypatch):
     """No ledger line means no model: the row names the provider it declares.
@@ -736,6 +774,10 @@ def test_a_transcript_rows_tokens_ride_its_declared_provider_unpriced(
     assert row["provider"] == "claude" and row["declared"] is True
     assert row["total"] == 1050 and row["sessions"] == 1
     assert row["cost"] is None and row["unpriced_tokens"] == 1050
+    assert row["session_rows"] == [{
+        "session": "oauth", "input": 100, "cache_read": 900, "cache_write": 0,
+        "output": 50, "total": 1050, "requests": 4, "cost": None,
+        "priced_tokens": 0, "unpriced_tokens": 1050}]
 
 
 def test_each_session_row_carries_its_own_estimate(tmp_path, ledger):

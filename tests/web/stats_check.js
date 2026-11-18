@@ -116,6 +116,7 @@ let statsIncludeArchived = false;
 let statsOverview = null;
 let statsOverviewError = "";
 let statsProvider = "";
+let statsModelOpen = new Set();
 let statsLlm = null;
 let statsLlmError = "";
 let statsLlmProvider = "";
@@ -173,6 +174,8 @@ new Function(
      "statsSummaryFigures", "statsOverviewRows",
      "statsModelRows", "statsModelTotals", "statsModelBar", "statsModelCost",
      "statsModelTable", "statsModelEstimate", "statsModelSection",
+     "statsModelKey", "statsModelSessionRows", "statsModelToggle",
+     "statsDetailModels", "statsDetailModelTable",
      "statsOverviewTable", "statsOverviewRow", "statsSwitchList",
      "statsDetailWindow", "statsReadingSections", "statsDetailPanel",
      "statsControls", "renderStatsOverview", "renderStats", "parseHash",
@@ -274,10 +277,20 @@ const overview = {
   models: [
     { provider: "fireworks", model: "m1", input: 100, cache_read: 900,
       cache_write: 0, output: 0, total: 1000, requests: 4, sessions: 1,
-      cost: 0.0012, priced_tokens: 1000, unpriced_tokens: 0, declared: false },
+      cost: 0.0012, priced_tokens: 1000, unpriced_tokens: 0, declared: false,
+      session_rows: [
+        { session: "s1", input: 100, cache_read: 900, cache_write: 0,
+          output: 0, total: 1000, requests: 4, cost: 0.0012,
+          priced_tokens: 1000, unpriced_tokens: 0 },
+      ] },
     { provider: "kimi", model: "k3", input: 10, cache_read: 90,
       cache_write: 0, output: 0, total: 100, requests: 1, sessions: 1,
-      cost: null, priced_tokens: 0, unpriced_tokens: 100, declared: false },
+      cost: null, priced_tokens: 0, unpriced_tokens: 100, declared: false,
+      session_rows: [
+        { session: "s2", input: 10, cache_read: 90, cache_write: 0,
+          output: 0, total: 100, requests: 1, cost: null,
+          priced_tokens: 0, unpriced_tokens: 100 },
+      ] },
   ],
   estimate: { cost: 0.0012, priced_tokens: 1000, unpriced_tokens: 100,
               total: 1100, requests: 5 },
@@ -585,6 +598,47 @@ const byUrl = (over) => (url) => url.includes("/api/stats/overview")
         withClass("window-summary")[0].words().includes("100 tokens unpriced"),
         withClass("window-summary")[0].words());
 
+  // A model row opens into the sessions that used it (gds6-do61p).
+  check("a model row starts closed with no session rows",
+        withClass("stats-model-session-row").length === 0 &&
+        withClass("stats-model-expandable").length === 2,
+        withClass("stats-model-session-row").length);
+  const m1row = () => withClass("stats-model-row")
+    .find((r) => r.words().includes("m1"));
+  m1row().handlers.click[0]();
+  const m1subs = withClass("stats-model-session-row");
+  check("clicking a model row lists its sessions, linked to their panels",
+        m1subs.length === 1 && m1subs[0].dataset.session === "s1" &&
+        m1subs[0].all().some((n) => n.tag === "a" && n.href === "#/stats/s1") &&
+        m1row().attrs["aria-expanded"] === "true",
+        m1subs.map((r) => r.words()));
+  check("a session row carries its parts, estimate and share of the model",
+        m1subs[0].words().includes("≈ ₩0.0012") &&
+        m1subs[0].words().includes("100.0%") &&
+        m1subs[0].all().filter((n) => classesOf(n).has("stats-llm-part"))
+          .map((n) => n.text).join() === "100,900,0",
+        m1subs[0].words());
+  ctx.refresh();
+  await tick();
+  check("an opened model row stays open across a refresh",
+        withClass("stats-model-session-row").length === 1,
+        withClass("stats-model-session-row").length);
+  withClass("stats-model-row").find((r) => r.words().includes("k3"))
+    .handlers.click[0]();
+  const k3sub = withClass("stats-model-session-row")
+    .find((r) => r.dataset.session === "s2");
+  check("an unpriced model's session shows —, never 0",
+        k3sub && k3sub.all().some((n) => classesOf(n).has("stats-model-unpriced") &&
+                                         n.text === "—"),
+        k3sub && k3sub.words());
+  m1row().handlers.click[0]();
+  check("clicking it again closes only that model",
+        withClass("stats-model-session-row").map((r) => r.dataset.session)
+          .join() === "s2",
+        withClass("stats-model-session-row").map((r) => r.dataset.session));
+  withClass("stats-model-row").find((r) => r.words().includes("k3"))
+    .handlers.click[0]();
+
   // A provider narrows the table to the rows that used it.
   withClass("stats-provider").find((b) => b.dataset.provider === "kimi")
     .handlers.click[0]();
@@ -737,6 +791,15 @@ const byUrl = (over) => (url) => url.includes("/api/stats/overview")
            "output", "est. cost", "requests", "share"]) &&
         withClass("stats-detail-providers")[0].words().includes("≈ ₩0.0012"),
         windowHeads);
+  const detailModels = withClass("stats-detail-models")[0];
+  check("the panel splits the session's window by provider and model",
+        detailModels &&
+        withClass("stats-detail-model-row").length === 1 &&
+        detailModels.words().includes("fireworks") &&
+        detailModels.words().includes("m1") &&
+        detailModels.words().includes("≈ ₩0.0012") &&
+        detailModels.words().includes("100.0%"),
+        detailModels && detailModels.words());
   check("the transcript reading names each token part in its tiles",
         ["Fresh input", "Cache read", "Cache write", "Output"].every((t) =>
           panel.all().some((n) => classesOf(n).has("window-stat-title") &&
