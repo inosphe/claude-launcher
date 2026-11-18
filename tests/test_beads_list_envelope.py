@@ -64,9 +64,12 @@ def _listing_scripts(path: Path) -> list[str]:
       sit inside the window, so a script reading a different input would be
       judged a listing script and turned red.
 
-    Both fail loudly enough in review (the second as red, the first because the
-    script count drops); keep them in mind if a workflow starts piping through
-    an intermediate command.
+    The two edges do not fail the same way. The second turns red. The first
+    does *not* signal on its own: the count floor below catches it only when an
+    intermediate pipe replaces one of the four sites this test was written for.
+    A *new* script that pipes through an intermediate command leaves the count
+    at four and is skipped without a word — so if a workflow starts piping
+    through one, this window has to be widened by hand.
     """
     text = path.read_text(encoding="utf-8")
     scripts = []
