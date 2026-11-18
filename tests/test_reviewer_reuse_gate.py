@@ -289,3 +289,15 @@ def test_the_pool_carries_each_orphans_lost_parent():
     pool = responders._pool_from(info, "w1")
     assert pool.orphans == {"rev"}
     assert pool.orphan_of == {"rev": "s7"}
+
+
+def test_the_text_listing_keeps_its_head_and_adds_session_and_orphan():
+    from claude_launcher import cli_cflow2
+
+    group = {"relations": {"rev": "sibling", "boss": "ancestor"},
+             "sessions": {"rev": "s-rev", "boss": "boss"},
+             "orphans": {"rev": "s7"}}
+    assert cli_cflow2._responder_label(group, "rev") == \
+        "rev (sibling) [session s-rev] [orphan of s7]"
+    # a handle that is its own session name adds nothing
+    assert cli_cflow2._responder_label(group, "boss") == "boss (ancestor)"

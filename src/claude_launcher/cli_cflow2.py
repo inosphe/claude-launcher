@@ -675,17 +675,18 @@ def _cmd_approve(args: argparse.Namespace) -> int:
 
 
 def _responder_label(group: Dict[str, Any], handle: str) -> str:
-    """``handle (relation[, session s1][, orphan of s0])`` -- the orphan mark
-    names the spawner that left, so a reader choosing whether to rely on that
-    member sees it (claunch-7yo1g)."""
-    bits = [str((group.get("relations") or {}).get(handle) or "?")]
+    """``handle (relation)[ [session s1]][ [orphan of s0]]`` -- the orphan
+    mark names the spawner that left, so a reader choosing whether to rely on
+    that member sees it (claunch-7yo1g). The ``handle (relation)`` head is the
+    line's old form and stays as it was: what reads it keeps matching."""
+    out = f"{handle} ({(group.get('relations') or {}).get(handle) or '?'})"
     session = str((group.get("sessions") or {}).get(handle) or "")
     if session and session != handle:
-        bits.append(f"session {session}")
+        out += f" [session {session}]"
     orphans = group.get("orphans") or {}
     if handle in orphans:
-        bits.append(f"orphan of {orphans[handle]}" if orphans[handle] else "orphan")
-    return f"{handle} ({', '.join(bits)})"
+        out += f" [orphan of {orphans[handle]}]" if orphans[handle] else " [orphan]"
+    return out
 
 
 def _cmd_responders(args: argparse.Namespace) -> int:
