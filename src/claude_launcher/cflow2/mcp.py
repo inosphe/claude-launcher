@@ -59,6 +59,20 @@ _CWD = {
 
 TOOLS = [
     {
+        "name": "flow_landing_ack",
+        "description": "Read the landing owner's structured receipts, or atomically acknowledge/reorder them. "
+        "Omit updates to list. Each update needs request_id, expected_revision, expected_tip, phase "
+        "(queued/preflight/preview/merging/deferred), order_key (nonnegative int), message (1..240 chars). "
+        "Optional review_by and expected_start {earliest,latest} take epoch seconds or timezone-qualified ISO timestamps. "
+        "review_by defaults to ten minutes. expected_start is the estimated processing START, only for queued. "
+        "Pass owner_run from the list when updating. Does not change queue status, merge permission or git's landed verdict.",
+        "inputSchema": {"type": "object", "properties": {
+            "cwd": _CWD, "scope": _SCOPE, "side": _SIDE,
+            "owner_run": {"type": "string"},
+            "updates": {"type": "array", "items": {"type": "object"}},
+        }},
+    },
+    {
         "name": "flow_start",
         "description": (
             "Start a cflow v2 run here. 'workflow' is a v2 definition name (found "
@@ -1066,6 +1080,11 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
         from . import asks
 
         return {"session": session or None, "asks": asks.pending_for(session)}
+    if name == "flow_landing_ack":
+        cwd, scope = _where(args)
+        return runtime.landing_ack(cwd=cwd, scope=scope, session=session,
+                                   owner_run=str(args.get("owner_run") or ""),
+                                   updates=args.get("updates"))
     if name == "flow_collection":
         cwd, scope = _where(args)
         action = str(args.get("action") or "list").strip()

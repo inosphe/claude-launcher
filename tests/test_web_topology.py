@@ -695,6 +695,7 @@ CHECKS = [
         "categorypage_check.js",
         "packspane_check.js",
         "subprocs_check.js",
+        "landingwait_check.js",
         "simpage_check.js",
         "durableflow_check.js",
         "qapane_check.js",
@@ -738,6 +739,7 @@ CHECKS = [
 # tests/ rather than tests/web, and `sessiontabs_browser.cjs` and
 # `toolbar_browser.cjs` sat in tests/web unlisted (claunch-6jerx).
 BROWSER_CHECKS = [
+        "landingwait_browser.cjs",
     "chart_browser.cjs",
     "pageassets_browser.cjs",
     "chartdetail_browser.cjs",

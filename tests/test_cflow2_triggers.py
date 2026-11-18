@@ -264,6 +264,12 @@ def test_enqueue_landing_pushes_into_the_v2_parents_collection_once(tmp_path):
     assert items["c-1"]["tip"] == "abc123" and items["c-1"]["branch"] == "w1-feature"
     assert items["c-1"]["requested_by"] == "w1" and items["c-1"]["status"] == "requested"
     assert _events(work, "w1", "trigger_done")
+    route = _state(work, "w1")["landing_request"]
+    assert route["trigger_id"] == _state(work, "w1")["landing_request_trigger"]
+    assert route["owner"] == "lead" and route["tip"] == "abc123"
+    receipts = runtime.collection_view(str(lead), "lead")["landing_receipts"]
+    assert len(receipts) == 1 and set(receipts[0]["issues"]) == {"c-1", "c-2"}
+    assert route["request_id"] == receipts[0]["request_id"]
     # claimed once: a second pass performs nothing
     clock.scan(now=T0 + 3)
     assert asyncio.run(clock.run_triggers()) == []

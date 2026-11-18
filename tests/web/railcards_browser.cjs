@@ -819,11 +819,17 @@ const READ = `(() => {
     assert.equal(rows.find((r) => r.name === "rev-b").mode, "min",
       "and its unpinned neighbour stays a one-line card");
 
-    /* The pool response redraws rows after reload; focus the final row. */
+    /* The pool response redraws rows after reload. An attached session key
+       only establishes the row, not the painted workflow label. Wait for
+       the link's visible text before checking its destination and focus. */
     await page.locator('#session-list li[data-name="lead"] .sess-key')
       .waitFor({ state: "attached" });
     const runLink = page.locator('#session-list li[data-name="lead"] a.sess-cflow2');
     await runLink.scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => {
+      const link = document.querySelector('#session-list li[data-name="lead"] a.sess-cflow2');
+      return link && /Run ↗/.test(link.innerText);
+    });
     assert.match(await runLink.innerText(), /Run ↗/);
     assert.equal(await runLink.getAttribute("href"), "#/wf/" + encodeURIComponent("lead@main|/repo"));
     await runLink.focus();

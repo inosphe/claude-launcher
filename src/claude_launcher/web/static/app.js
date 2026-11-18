@@ -8331,6 +8331,7 @@ function renderTermNote() {
   // right (claunch-wlk4s). This function is called by all three attach
   // paths (freshAttach, restoreTerminal, snapshotAttach) and on every poll.
   globalThis.SubprocUi?.header();
+  globalThis.LandingWaitUi?.header();
   globalThis.DefinitionUpdateUi?.header();
   const chip = $("term-note");
   if (!chip) return;
@@ -9068,9 +9069,10 @@ async function refreshCflow2Rail() {
   let data;
   try {
     const resp = await api("/api/cflow2/rail");
-    if (!resp.ok) return;
+    if (!resp.ok) { globalThis.LandingWaitUi?.connection(false); return; }
     data = await resp.json();
   } catch {
+    globalThis.LandingWaitUi?.connection(false);
     return;
   }
   // A daemon still restoring its fleet lists only the sessions it has loaded
@@ -9081,6 +9083,7 @@ async function refreshCflow2Rail() {
   const sig = JSON.stringify(rows);
   cflow2RailCache = rows;
   railClockSkew = railSkewOf(data && data.now, railClockSkew);
+  globalThis.LandingWaitUi?.connection(true);
   // every person gate joins the notification channel, every poll
   // (claunch-whm4e.1; urgent asks only, before: claunch-x76l8.1). "v2" is
   // the feed's name to the ask kind's first-answer rule (claunch-0a5nk.1.1.1).
@@ -9095,6 +9098,7 @@ async function refreshCflow2Rail() {
   if (typeof renderTermCflow === "function") renderTermCflow();
   // and so does the header's sub procedure chip (subprocs.js)
   globalThis.SubprocUi?.header();
+  globalThis.LandingWaitUi?.header();
   // and the header's definition-update control (cflow2def.js, claunch-f1og0)
   globalThis.DefinitionUpdateUi?.header();
 }
