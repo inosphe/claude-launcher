@@ -49,7 +49,12 @@ The plan is one JSON document per session, written whole by the session
 
 A node rewritten under a result loses it: the result moves to ``previous``
 and the node waits on the user again -- the same rule as an edited QA
-question (qa/store.py). Node ids are the session's (or minted here) and
+question (qa/store.py). Two kinds of result are not lost to a rewording: a
+settled closure node keeps its result (:func:`_kept`), and a decision the
+user answered refuses the write instead (:func:`_user_answered`,
+claunch-qbrii) -- a whole-plan rewrite for an unrelated edit used to set
+such answers aside unseen. Either is asked again only on purpose, with
+``patch(..., reopen=<reason>)``. Node ids are the session's (or minted here) and
 carry results across whole-plan rewrites, so a session rewrites its plan
 from ``plan_get`` keeping the ids.
 
@@ -146,6 +151,27 @@ def _kept(node: Optional[dict]) -> bool:
     if node["kind"] == "verify":
         return res.get("verdict") in ("passed", "deferred")
     return bool(res.get("action"))
+
+
+def _user_answered(node: Optional[dict]) -> bool:
+    """A decision the user (not the session's default) answered. Rewording
+    one would set the answer aside without the user or the session seeing
+    it go -- s7073 lost four that way rewriting its plan for a title
+    (claunch-qbrii) -- so a write that changes its words is refused unless
+    it reopens it (``patch(..., reopen=<reason>)``)."""
+    if not node or node.get("kind") != "decision":
+        return False
+    res = node.get("result") or {}
+    return bool(res.get("choice")) and res.get("by") != "agent"
+
+
+def _answered_error(ids: list) -> "PlanError":
+    names = ", ".join(ids)
+    return PlanError(
+        f"the user already answered decision {names}; this write changes its title, detail, options or "
+        "under and would set that answer aside. Keep its words exactly as plan_get returns them, or -- when "
+        "the question itself changed and the user must answer again -- reopen it on purpose: "
+        "plan_node(id=<id>, reopen=<what changed>, ...the new words).")
 
 
 class PlanError(Exception):
@@ -327,6 +353,9 @@ class _Builder:
         self.ids: set = set()
         self.count = 0
         self.reworded: list = []
+        #: decisions the user answered whose words this write changes: the
+        #: write is refused over them unless it reopens them (claunch-qbrii)
+        self.answered: list = []
 
     def node(self, raw, kinds: tuple, depth: int, parent: Optional[dict] = None) -> dict:
         if not isinstance(raw, dict):
@@ -396,11 +425,14 @@ class _Builder:
             node["children"] = [self.node(c, STEP_KINDS, depth + 1, node) for c in children]
         return node
 
-    @staticmethod
-    def carry(node: dict, old: Optional[dict]) -> bool:
+    def carry(self, node: dict, old: Optional[dict]) -> bool:
         """The user's result survives only on the content it was given for,
         or on a settled closure node (:func:`_kept`) whatever its words.
-        True when the words changed under a result that was kept."""
+        True when the words changed under a result that was kept.
+
+        A decision the user answered is noted in :attr:`answered` when its
+        words change: the caller refuses that write unless it reopens the
+        decision on purpose (:func:`_user_answered`, claunch-qbrii)."""
         if old is None or old["kind"] != node["kind"]:
             node["rev"] = 1
             node["result"] = None
@@ -416,6 +448,8 @@ class _Builder:
                 if old.get(key):
                     node[key] = old[key]
             return not same
+        if _user_answered(old):
+            self.answered.append(node["id"])
         node["rev"] = old["rev"] + 1
         node["result"] = None
         gone = old.get("result") or old.get("previous")
@@ -727,6 +761,8 @@ class PlanStore:
                    "steps": [build.node(n, STEP_KINDS, 1) for n in steps or []],
                    "closure": [build.node(n, CLOSURE_KINDS, 1) for n in closure or []],
                    "run": (before or {}).get("run"), "round": (before or {}).get("round")}
+            if build.answered:
+                raise _answered_error(build.answered)
             # A node carried from an earlier round that the user still owes
             # stays even when this write leaves it out.
             for old in (before or {}).get("closure") or []:
@@ -746,9 +782,11 @@ class PlanStore:
         names), so it cannot land on a decision taken against other text.
 
         ``reopen`` (a reason) asks the user again about a settled closure
-        node -- the one way to do that now that rewording keeps the result
-        (:func:`_kept`). The old result moves to ``previous`` and the reason
-        is kept on the node for the pane to show."""
+        node or an answered decision -- the one way to do that, now that
+        rewording keeps a closure result (:func:`_kept`) and is refused over
+        a user's decision (:func:`_user_answered`). It may carry the new
+        words in the same call. The old result moves to ``previous`` and the
+        reason is kept on the node for the pane to show."""
         self._owner(session, actor)
         fields = {k: v for k, v in fields.items() if v is not None}
         unknown = set(fields) - {"title", "detail", "status", "options"}
@@ -773,6 +811,8 @@ class PlanStore:
             build = _Builder({node_id: old})
             fresh = build.node({**raw, "children": []}, (target["kind"],), 1, _parents(doc).get(node_id))
             fresh.pop("children", None)
+            if build.answered and not reason:
+                raise _answered_error(build.answered)
             if fresh["kind"] == "decision":
                 for child in target.get("children") or []:
                     opt = next((o for o in fresh["options"] if o["label"] == child.get("under")), None)
@@ -780,9 +820,9 @@ class PlanStore:
                         raise PlanError(f"node {child['id']} sits under option {child['under']!r}, which these "
                                         f"options drop or reject; move it with plan_set first")
             if reason:
-                if not old.get("result") or old["kind"] not in CLOSURE_KINDS:
-                    raise PlanError(f"node {node_id} has no settled result to reopen (only a checked verify item "
-                                    "or a disposed followup reopens)")
+                if not old.get("result") or old["kind"] not in (*CLOSURE_KINDS, "decision"):
+                    raise PlanError(f"node {node_id} has no settled result to reopen (only an answered decision, "
+                                    "a checked verify item or a disposed followup reopens)")
                 fresh["previous"] = old["result"]
                 fresh["result"] = None
                 fresh["rev"] = old["rev"] + 1

@@ -93,7 +93,10 @@ TOOLS = [
                     "one choice the store adds -- '결정 불가 - 재논의 요망': the user could not pick and asks you "
                     "to rework the decision, which stays open until you rewrite it. Do not list that label "
                     "as an option (it is reserved). The user's choices arrive as "
-                    "'[claunch plan]' blocks. revision: the plan's revision as you last read it (0 for the "
+                    "'[claunch plan]' blocks. A decision the user answered keeps its answer only on the words "
+                    "it was given for: send its title, detail and options exactly as plan_get returns them, "
+                    "or the write is refused (to ask it again on purpose, plan_node with reopen). "
+                    "revision: the plan's revision as you last read it (0 for the "
                     "first plan); a refusal carries the current plan -- the user may have just decided. " + LANGUAGE,
      "inputSchema": {"type": "object", "properties": {
          "revision": {"type": "integer"},
@@ -106,9 +109,12 @@ TOOLS = [
     {"name": "plan_node",
      "description": "Change one node of your plan: a step's status as you work (no revision needed), or its "
                     "title, detail or options. Changing what the user decides on (title, detail, options) "
-                    "asks the user again: a decision made on the old text, or a failed or unchecked check, is "
-                    "set aside. That is also how you answer the user's 「결정 불가 - 재논의 요망」 on a "
-                    "decision: rewrite its options (keeping the node id) and it waits on the user again. "
+                    "asks the user again: your own default on a decision, or a failed or unchecked check, is "
+                    "set aside. A decision the user answered is not: a change to its words is refused (here "
+                    "and in plan_set) unless you give reopen with the reason the question changed -- then the "
+                    "answer is set aside and the user answers the new words. That is also how you answer the "
+                    "user's 「결정 불가 - 재논의 요망」 on a decision: rewrite its options (keeping the node "
+                    "id) and it waits on the user again (no reopen needed: it holds no answer). "
                     "A settled closure item -- a passed or deferred verify item, a disposed "
                     "followup -- keeps its result when you only reword it; when what was checked actually "
                     "changed (you edited the code it checked, the procedure changed), give reopen with the "
@@ -119,7 +125,9 @@ TOOLS = [
          "title": {"type": "string"}, "detail": {"type": "string"},
          "options": {"type": "array", "items": _OPTION},
          "reopen": {"type": "string", "description": "ask the user again about a settled verify item or "
-                                                     "followup: why (what changed in what was checked)"},
+                                                     "followup, or a decision the user answered: why (what "
+                                                     "changed in what was checked or asked). Give the new "
+                                                     "title/detail/options in the same call"},
      }, "required": ["id"]}},
     {"name": "plan_get",
      "description": "Read a plan: yours (default) or another session's (a leader reading a worker's). It "

@@ -108,7 +108,9 @@ def test_conflicts_carry_the_current_plan(tmp_path):
         await req("POST", "/api/plan/node/d1/decide", {"session": "s1", "rev": 1, "choice": "A"})
         res = await req("POST", "/api/plan", {**PLAN, "revision": 1}, status=409)
         assert res["current"]["revision"] == 2
-        await req("POST", "/api/plan/node/d1", {"session": "s1", "by": "s1", "detail": "reworded"})
+        await req("POST", "/api/plan/node/d1", {"session": "s1", "by": "s1", "detail": "reworded"}, status=400)
+        await req("POST", "/api/plan/node/d1", {"session": "s1", "by": "s1", "detail": "reworded",
+                                                "reopen": "asked again"})
         res = await req("POST", "/api/plan/node/d1/decide", {"session": "s1", "rev": 1, "choice": "B"},
                         status=409)
         assert res["current"]["steps"][0]["rev"] == 2
