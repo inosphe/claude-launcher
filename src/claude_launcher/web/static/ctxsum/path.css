@@ -93,4 +93,34 @@ line.attn { stroke-opacity: 0.6; }
 .count { font-size: 10px; fill: var(--muted); font-weight: 600; }
 .lbl-end { font-weight: 600; }
 #folded summary { cursor: pointer; }
+
+/* the day as one tree (claunch-5cijd.17) */
+.tree-wrap { display: flex; align-items: flex-start; }
+.tree-wrap .names { flex: none; background: var(--surface); border-right: 1px solid var(--line-2); }
+.tree-wrap .ep-scroll { flex: 1; min-width: 0; }
+.fork { fill: none; stroke: var(--text); stroke-width: 2; }
+.gap rect, .gap-sample { fill: var(--gap); }
+.tick-hour line { stroke: var(--line); }
+.folded-n { fill: var(--muted); font-size: 10px; }
 .folded-list { padding: 4px 0 0 14px; }
+.ranges { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.ranges button { border: 0; border-radius: 0; border-left: 1px solid var(--line); padding: 3px 9px; }
+.ranges button:first-child { border-left: 0; }
+.ranges button[aria-pressed="true"] { background: var(--text); color: var(--surface); }
+.jump { cursor: pointer; }
+.jump-stub { stroke-opacity: 0.8; }
+.jump-text { font-size: 10px; fill: var(--attn); font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; }
+.jump:hover .jump-text, .jump:focus .jump-text { text-decoration: underline; }
+.node.jump-hit .nd { stroke: var(--attn); stroke-width: 4; }
+.jump-dense { cursor: pointer; outline: none; }
+.dense-hit { fill: transparent; stroke: none; }
+.dense-bracket { fill: none; stroke: var(--attn); stroke-width: 1.5; stroke-opacity: 0.8; }
+.dense-text { font-size: 9px; fill: var(--attn); font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; }
+.jump-dense .dense-items { display: none; }
+.jump-dense.open .dense-items { display: inline; }
+.jump-dense.open .dense-bracket, .jump-dense:focus .dense-bracket { stroke-width: 2.5; }
+.jump-dense:focus-visible .dense-hit { stroke: var(--attn); stroke-dasharray: 2 2; }
+.jump-pop { position: absolute; z-index: 20; display: flex; flex-direction: column; min-width: 140px; max-height: 260px; overflow-y: auto; padding: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,0.18); }
+.jump-pop button { border: 0; border-radius: 4px; text-align: left; padding: 2px 8px; font-size: 12px; color: var(--attn); white-space: nowrap; }
+.jump-pop button:hover, .jump-pop button:focus { background: var(--line-2); outline: none; }
+.dense-bg { fill: var(--surface); fill-opacity: 0.92; }

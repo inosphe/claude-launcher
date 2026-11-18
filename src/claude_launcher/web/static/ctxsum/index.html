@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>주의 경로</title>
 <!-- The context page (#/context) since claunch-5cijd.12: the person's
-     attention path over one day, drawn from /api/attention/events and
+     attention path over a focus range (1h to 168h), drawn from /api/attention/events and
      /api/refgraph/*. path.js says how; the old tree is tree.html. -->
 <link rel="stylesheet" href="path.css">
 </head>
@@ -13,6 +13,7 @@
 <header id="top">
   <div class="brand">주의 경로</div>
   <div class="day"><span id="day"></span> <span id="counts" class="muted"></span></div>
+  <div id="ranges" class="ranges" role="group" aria-label="포커스 범위"></div>
   <div class="tools">
     <a id="tree-link" href="tree.html" title="이전 맥락 트리 화면(claunch-5cijd.14에서 제거 예정)">맥락 트리</a>
     <button id="reload" title="다시 읽습니다">새로 고침</button>
