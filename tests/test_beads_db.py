@@ -280,54 +280,81 @@ def test_the_stored_path_is_the_one_every_command_names(ws, tmp_path):
         ["list", "--json"], Path(ws["outer"].path), None,
         db_exists=True, jsonl_exists=True,
     )
-    assert cmd[:3] == ["br", "--db", str(target)]
+    assert cmd[:3] == ["bd", "--db", str(target)]
 
 
-def test_a_vouched_board_is_created_where_br_writes_it(ws):
-    """``br init`` ignores ``--db`` and writes ``<cwd>/.beads/beads.db``, so a
-    board on the default layout is initialised in its own root and nothing has
-    to be moved. The prefix is the board's name, so the ids it mints read as
-    that workspace's."""
+def test_a_vouched_board_is_initialised_where_its_own_path_names_it(ws):
+    """``bd init`` writes ``embeddeddolt`` beside the ``--db`` it is given,
+    so the board's own path is in the argv and nothing has to be moved. The
+    prefix is the board's name, so the ids it mints read as that workspace's.
+
+    Measured on bd 1.3.4: ``bd --db <root>/.beads/beads.db init --prefix da``
+    exits 0 and leaves ``<root>/.beads/embeddeddolt`` -- the same directory a
+    plain ``bd init`` makes. (``br`` 0.2.14 ignored ``--db`` outright, which
+    is what the move and the staging directory used to be for.)"""
     ref = beads_db.workspace_ref(ws["inner"])
-    plan_ = cli_beads.init_plan(ref, default_db_exists=False)
-    assert plan_.argv == ["br", "init", "--prefix", "inner"]
+    plan_ = cli_beads.init_plan(ref)
+    assert plan_.argv == [
+        "bd", "--db", ref.db, "init", "--prefix", "inner"]
     assert Path(plan_.cwd) == Path(ws["inner"].path)
-    assert plan_.move_from is None and plan_.discard is None
 
 
-def test_a_relocated_board_is_initialised_then_moved_onto_its_path(ws, tmp_path):
-    """The same init, run where ``br`` will accept it, and the file it wrote
-    moved onto the name the board is set to."""
+def test_a_relocated_board_is_initialised_at_the_path_it_is_set_to(ws, tmp_path):
+    """A board pointed elsewhere in the settings is initialised there, with
+    its own path in the argv. Nothing is moved afterwards.
+
+    Measured: ``bd --db <elsewhere>/inner.db init --prefix rc`` from the
+    repository root exits 0 and leaves ``<elsewhere>/embeddeddolt`` -- which
+    is exactly ``BoardRef.dolt_dir()``, so the board then reads as present."""
     elsewhere = tmp_path / "boards"
     elsewhere.mkdir()
     beads_db.set_db("inner", str(elsewhere / "inner.db"))
     ref = beads_db.workspace_ref(ws["inner"])
-    plan_ = cli_beads.init_plan(ref, default_db_exists=False)
+    plan_ = cli_beads.init_plan(ref)
     assert Path(plan_.cwd) == elsewhere
-    assert Path(plan_.move_from) == elsewhere / ".beads" / "beads.db"
-    assert plan_.discard is None
+    assert plan_.argv == [
+        "bd", "--db", ref.db, "init", "--prefix", "inner"]
+    assert Path(ref.dolt_dir()) == elsewhere / "embeddeddolt"
 
 
-def test_a_root_that_already_holds_a_database_is_initialised_in_a_staging_dir(
-    ws, tmp_path
-):
-    """``br init`` refuses outright when ``<cwd>/.beads/beads.db`` is there, so
-    a second board under the same root is made beside it and moved in."""
+def test_a_board_that_is_already_on_disk_is_not_created_again(ws, tmp_path):
+    """``bd init`` refuses an existing board rather than overwriting it, so
+    ``create_board`` must not spend the call. Both layouts count as present:
+    Dolt's ``embeddeddolt`` directory (which has no ``beads.db`` file at all)
+    and a br-era ``beads.db``.
+
+    This is the one judgement that matters -- reading only the file made
+    every Dolt board look absent, and "absent" is the branch that creates
+    one."""
     root = Path(ws["outer"].path)
-    (root / ".beads").mkdir(parents=True)
-    beads_db.set_db("outer", str(root / ".beads" / "second.db"))
+    beads = root / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "embeddeddolt").mkdir()
     ref = beads_db.workspace_ref(ws["outer"])
-    plan_ = cli_beads.init_plan(ref, default_db_exists=True)
-    assert Path(plan_.cwd) == root / cli_beads.STAGING_DIR
-    assert Path(plan_.move_from) == root / cli_beads.STAGING_DIR / ".beads" / "beads.db"
-    assert Path(plan_.discard) == root / cli_beads.STAGING_DIR
+    assert ref.exists() is True
+
+    seen = []
+    cli_beads.create_board(ref, lambda argv, cwd: (seen.append(argv), (0, "", ""))[1])
+    assert seen == [], seen
+
+    # And with the br-era layout, whose file is named by the board's path.
+    (beads / "embeddeddolt").rmdir()
+    (beads / "beads.db").write_bytes(b"br era")
+    seen.clear()
+    cli_beads.create_board(ref, lambda argv, cwd: (seen.append(argv), (0, "", ""))[1])
+    assert seen == [], seen
 
 
-def test_creating_a_board_runs_the_init_and_leaves_the_database_in_place(
-    ws, tmp_path
-):
-    """The filesystem half, with a runner standing in for ``br``: the staging
-    directory goes, the database stays where the board is set."""
+def test_creating_a_board_runs_the_init_where_the_board_lives(ws, tmp_path):
+    """The filesystem half, with a runner standing in for ``bd``: the init
+    runs in the board's own directory and nothing is moved afterwards.
+
+    Measured on bd 1.3.4: ``bd init`` writes ``embeddeddolt`` beside the
+    ``--db`` it was given, so a relocated board needs no move step. The dirs
+    the board needs are made before the call, and a runner that writes on
+    every invocation must not be able to invent a second board -- the
+    declaration calls after the init name the same ``--db``.
+    """
     elsewhere = tmp_path / "boards"
     elsewhere.mkdir()
     (elsewhere / ".beads").mkdir()
@@ -338,26 +365,38 @@ def test_creating_a_board_runs_the_init_and_leaves_the_database_in_place(
 
     def runner(argv, cwd):
         seen.append((argv, cwd))
-        made = Path(cwd) / ".beads" / "beads.db"
-        made.parent.mkdir(parents=True, exist_ok=True)
-        made.write_bytes(b"new board")
+        # Only ``init`` writes a database -- measured on bd 1.3.4:
+        # ``bd --db <elsewhere> config set ...`` leaves the ``.beads/beads.db``
+        # beside its cwd untouched. ``create_board`` follows the init with
+        # ``bd config set`` calls (the status/type declaration), so a stub
+        # that writes on every call turns those declarations into a second
+        # board.
+        if "init" in argv:
+            (elsewhere / "embeddeddolt").mkdir(exist_ok=True)
         return 0, "", ""
 
     cli_beads.create_board(ref, runner)
-    assert (elsewhere / "inner.db").read_bytes() == b"new board"
-    # The board that was already there is untouched, and nothing is left over.
+    init = [a for a, _ in seen if "init" in a]
+    assert len(init) == 1, seen
+    assert init[0] == [
+        "bd", "--db", str(elsewhere / "inner.db"),
+        "init", "--prefix", "inner",
+    ]
+    # The init ran in the board's own root, so a board already beside it was
+    # not consulted and the new one landed at the path the board names.
+    assert seen[0][1] == str(elsewhere)
+    assert (elsewhere / "embeddeddolt").is_dir()
     assert (elsewhere / ".beads" / "beads.db").read_bytes() == b"other board"
-    assert not (elsewhere / cli_beads.STAGING_DIR).exists()
 
 
-def test_a_failed_init_moves_nothing(ws, tmp_path):
+def test_a_failed_init_raises_in_the_binaries_words(ws, tmp_path):
     elsewhere = tmp_path / "boards"
     elsewhere.mkdir()
     beads_db.set_db("inner", str(elsewhere / "inner.db"))
     ref = beads_db.workspace_ref(ws["inner"])
     with pytest.raises(cli_beads.BeadsError, match="creating the board inner"):
         cli_beads.create_board(ref, lambda argv, cwd: (1, "", "boom"))
-    assert not (elsewhere / "inner.db").exists()
+    assert not (elsewhere / "embeddeddolt").exists()
 
 
 def test_a_directory_nobody_vouched_for_still_gets_the_refusal(tmp_path):
@@ -379,8 +418,19 @@ def test_a_tracked_jsonl_is_still_rebuilt_rather_than_started_empty(ws, tmp_path
         ["list"], Path(ws["outer"].path), None,
         db_exists=False, jsonl_exists=True,
     )
-    assert [c[3] for c in cmds] == ["init", "sync", "list"]
-    assert "--import-only" in cmds[1]
+    # init, then the one import sequence (cli_beads.import_plan), then the
+    # caller's own command. The steps are spelled out because each of them
+    # is a thing bd refuses to do without. Every one names the board with
+    # ``--db`` -- ``bd init`` writes its Dolt directory beside that path, so
+    # leaving it off would put the board somewhere else entirely.
+    assert cmds[0][1:3] == ["--db", str(beads / "beads.db")]
+    assert cmds[0][3:] == ["init", "--prefix", "outer"]
+    assert [c[3] for c in cmds[1:]] == ["config", "config", "import", "dolt", "list"]
+    # ``bd config set status.custom <value>`` -- the value is the 7th word,
+    # after the ``--db`` the whole plan always carries.
+    assert cmds[2][4:7] == ["set", "status.custom", cli_beads.BD_STATUS_CUSTOM]
+    assert "--allow-stale" in cmds[3]
+    assert cmds[3][-2] == "-i" and cmds[3][-1].endswith("issues.jsonl")
 
 
 def test_only_a_vouched_board_may_be_created(ws, tmp_path, monkeypatch):
@@ -400,8 +450,8 @@ def test_a_remote_board_is_never_created_on_this_machine(ws, tmp_path, monkeypat
     the board's NAME in ``workspace``. ``autocreatable`` used to answer
     ``bool(ref.workspace)``, so that row said YES; ``create_board`` then ran
     with ``Path("")`` — which is ``Path(".")`` — and built ``.beads/`` in
-    whatever directory the caller stood in, before ``move_db(..., "")`` died
-    with ``FileNotFoundError``. Measured on the reviewed tip: 14 entries.
+    whatever directory the caller stood in, before the board's own path (also
+    ``""``) was handed on. Measured on the reviewed tip: 14 entries.
 
     The HTTP path was already safe (``Board.init_board`` refuses a remote
     name first); this is the command line's half.
@@ -449,30 +499,42 @@ def test_setting_up_a_remote_board_is_refused_before_anything_is_written(
 # setting a board up in full: claunch beads init --workspace / the Settings button
 # --------------------------------------------------------------------------- #
 def _making_runner(seen=None):
-    """A runner standing in for ``br``: ``init`` writes ``<cwd>/.beads/beads.db``
-    as the real one does, anything else succeeds silently."""
+    """A runner standing in for ``bd``: ``init`` writes the database the
+    ``--db`` names, anything else succeeds silently.
+
+    ``bd init`` writes ``embeddeddolt`` beside ``--db`` (measured on 1.3.4),
+    so this writes there rather than to ``<cwd>/.beads/`` -- otherwise the
+    stub would put the board somewhere the real binary never would, and a
+    test that passes on the stub would say nothing about bd.
+    """
 
     def runner(argv, cwd):
         if seen is not None:
             seen.append((list(argv), cwd))
         if "init" in argv:
-            made = Path(cwd) / ".beads" / "beads.db"
-            made.parent.mkdir(parents=True, exist_ok=True)
-            made.write_bytes(b"new board")
+            db = Path(argv[argv.index("--db") + 1])
+            (db.parent / beads_db.DOLT_DIR_NAME).mkdir(parents=True, exist_ok=True)
         return 0, "", ""
 
     return runner
 
 
 def test_setting_a_board_up_makes_the_database_the_policy_and_the_gitignore(ws):
-    """What br 0.7 needs beside a board comes with it: without the policy a
+    """What a board needs beside it comes with it: without the declaration a
     status filter on in_ready/in_review is refused, without the .gitignore
     lines the engine's files show up for 'git add .'."""
     ref = beads_db.workspace_ref(ws["inner"])
     beads = Path(ref.root) / ".beads"
     seen = []
     result = cli_beads.init_board(ref, _making_runner(seen))
-    assert [argv for argv, _cwd in seen] == [["br", "init", "--prefix", "inner"]]
+    argvs = [argv for argv, _cwd in seen]
+    assert argvs[0] == [
+        "bd", "--db", str(beads / "beads.db"), "init", "--prefix", "inner"]
+    # Then the declaration bd actually reads (the policy.yaml below is not).
+    # Exactly once each: import is not involved here, so create_board is the
+    # only declarer.
+    assert [a[4:6] for a in argvs[1:]] == [["set", "types.custom"],
+                                           ["set", "status.custom"]]
     assert result["created"] is True and result["imported"] is False
     assert result["prefix"] == "inner"
     assert result["policy"] is True and result["gitignore"] is True
@@ -484,28 +546,107 @@ def test_setting_a_board_up_makes_the_database_the_policy_and_the_gitignore(ws):
     assert ".br-wal-index-*/" in (beads / ".gitignore").read_text(encoding="utf-8")
 
 
+def test_the_jsonl_rebuild_path_declares_the_statuses_exactly_once(ws):
+    """The declaration is written once, from ONE of the two functions that
+    compose it.
+
+    ``create_board`` sets both keys and ``import_plan`` opens with the same
+    two ``config set`` calls, so a rebuild that ran both declared them twice
+    -- measured argv order before this was fixed: init, config, config,
+    config, config, import, dolt commit. Nothing caught it: the ``plan()``
+    test counts the words in ONE composed list, which was correct all along,
+    while ``init_board`` passed that list alongside a second declaration.
+
+    ``create_board(declare=False)`` is the fix, and this is what bites if it
+    is reverted.
+    """
+    ref = beads_db.workspace_ref(ws["outer"])
+    beads = Path(ref.root) / ".beads"
+    beads.mkdir(parents=True)
+    (beads / "issues.jsonl").write_text("", encoding="utf-8")
+    seen = []
+    result = cli_beads.init_board(ref, _making_runner(seen))
+    argvs = [argv for argv, _cwd in seen]
+    declares = [a for a in argvs if a[3] == "config" and a[4] == "set"]
+    assert len(declares) == 2, [a[3:] for a in argvs]
+    assert [a[5] for a in declares] == ["types.custom", "status.custom"]
+    # And they all precede the import: bd validates each row against them.
+    assert argvs.index(declares[1]) < next(
+        i for i, a in enumerate(argvs) if a[3] == "import")
+    assert result["created"] is True and result["imported"] is True
+
+
+def test_a_first_board_that_needs_no_import_is_still_declared_exactly_once(ws):
+    """The other ``init_board`` branch: no JSONL, so ``create_board`` is the
+    only declarer and it must NOT be given ``declare=False``.
+
+    Its default is ``True`` today, so this passes by luck. It is here because
+    the natural-looking cleanup -- "``create_board`` never declares, let the
+    caller do it" -- would silently leave this board undeclared, and then
+    every ``--status in_ready`` on it is refused. That refactor is the one to
+    bite, not a mutation.
+    """
+    ref = beads_db.workspace_ref(ws["inner"])
+    seen = []
+    result = cli_beads.init_board(ref, _making_runner(seen))
+    argvs = [argv for argv, _cwd in seen]
+    declares = [a for a in argvs if a[3] == "config" and a[4] == "set"]
+    assert len(declares) == 2, [a[3:] for a in argvs]
+    assert [a[5] for a in declares] == ["types.custom", "status.custom"]
+    assert result["created"] is True and result["imported"] is False
+
+
 def test_setting_up_a_board_that_is_there_finishes_it_and_leaves_the_database(ws):
-    """A board made before br 0.7 has its database and neither file. Setting
-    it up adds the two and never runs br init, which would refuse anyway."""
+    """A board that is already there has its declaration asked for and gets
+    the files it lacks; ``init`` never runs, which bd would refuse anyway.
+
+    The runner is narrow on purpose: ``init`` raises, everything else
+    answers. A stub that raised on EVERY call would silently become a test
+    of "no board command runs at all", and ``init_board`` does ask
+    (``bd config get`` per key) before deciding what to set.
+
+    It also REMEMBERS what it was told to set, because that is the property
+    the second half of the test is about: bd answers ``config get`` with the
+    value once it is set, so a stub frozen at "(not set)" would re-declare on
+    every call and make "doing it again changes nothing" untestable. Measured
+    on 1.3.4: ``get`` exits 0 both before and after, so the value text is
+    what a real declaration_commands reads."""
     ref = beads_db.workspace_ref(ws["outer"])
     beads = Path(ref.root) / ".beads"
     beads.mkdir(parents=True)
     (beads / "beads.db").write_bytes(b"mine")
     (beads / ".gitignore").write_text("*.db\n", encoding="utf-8")
+    seen = []
+    stored = {}
 
-    def refuse(argv, cwd):
-        raise AssertionError(f"br ran on a board that exists: {argv}")
+    def runner(argv, cwd):
+        seen.append((list(argv), cwd))
+        assert "init" not in argv, f"init ran on a board that exists: {argv}"
+        if argv[3:5] == ["config", "get"]:
+            key = argv[5]
+            # "not set" with exit 0 is how bd answers a missing key, which is
+            # why declaration_commands reads the text and not the code.
+            return 0, stored.get(key, f"{key} (not set)"), ""
+        if argv[3:5] == ["config", "set"]:
+            stored[argv[5]] = argv[6]
+        return 0, "", ""
 
     assert cli_beads.setup_state(ref)["complete"] is False
-    result = cli_beads.init_board(ref, refuse)
+    result = cli_beads.init_board(ref, runner)
     assert result["created"] is False and result["prefix"] is None
     assert result["policy"] is True and result["gitignore"] is True
+    gets = [a for a, _ in seen if a[3:5] == ["config", "get"]]
+    sets = [a for a, _ in seen if a[3:5] == ["config", "set"]]
+    assert len(gets) == 2 and len(sets) == 2, seen
     assert (beads / "beads.db").read_bytes() == b"mine"
     assert (beads / ".gitignore").read_text(encoding="utf-8").startswith("*.db\n")
-    # Once set up, doing it again changes nothing.
-    again = cli_beads.init_board(ref, refuse)
+    # Once set up, doing it again changes nothing -- it asks, and writes
+    # nothing because the answer says the keys are already there.
+    seen.clear()
+    again = cli_beads.init_board(ref, runner)
     assert (again["created"], again["policy"], again["gitignore"]) == (False, False, False)
     assert again["state"]["complete"] is True
+    assert [a for a, _ in seen if a[3:5] == ["config", "set"]] == [], seen
 
 
 def test_a_clone_with_a_tracked_jsonl_is_rebuilt_under_its_own_prefix(ws):
@@ -519,15 +660,21 @@ def test_a_clone_with_a_tracked_jsonl_is_rebuilt_under_its_own_prefix(ws):
     (beads / "config.yaml").write_text("issue_prefix: legacy\n", encoding="utf-8")
     seen = []
     result = cli_beads.init_board(ref, _making_runner(seen))
-    assert [argv for argv, _cwd in seen] == [
-        ["br", "init", "--prefix", "legacy"],
-        ["br", "--db", ref.db, "sync", "--import-only"],
-    ]
+    argvs = [argv for argv, _cwd in seen]
+    assert argvs[0] == [
+        "bd", "--db", str(beads / "beads.db"), "init", "--prefix", "legacy"]
+    # The import half is cli_beads.import_plan -- the same function plan()
+    # uses, so a rebuild from either door runs the same four steps. The
+    # declaration is NOT run twice: create_board takes declare=False on this
+    # path because import_plan opens with the same two ``config set`` calls.
+    assert argvs[1:5] == cli_beads.import_plan(ref)
+    assert [a[3] for a in argvs[1:5]] == ["config", "config", "import", "dolt"]
+    assert "--allow-stale" in argvs[3]
     assert result["created"] is True and result["imported"] is True
     assert result["prefix"] == "legacy"
 
 
-def test_a_failed_import_is_reported_in_br_s_words(ws):
+def test_a_failed_import_is_reported_in_the_binaries_words(ws):
     ref = beads_db.workspace_ref(ws["outer"])
     beads = Path(ref.root) / ".beads"
     beads.mkdir(parents=True)
@@ -535,7 +682,7 @@ def test_a_failed_import_is_reported_in_br_s_words(ws):
     making = _making_runner()
 
     def runner(argv, cwd):
-        return (1, "", "bad line 1") if "sync" in argv else making(argv, cwd)
+        return (1, "", "bad line 1") if "import" in argv else making(argv, cwd)
 
     with pytest.raises(cli_beads.BeadsError, match="bad line 1"):
         cli_beads.init_board(ref, runner)
@@ -612,12 +759,21 @@ def test_claunch_beads_init_with_a_workspace_sets_that_board_up(ws, fake_br, cap
     assert "created (prefix inner)" in out
     assert "declares in_ready, in_review (written)" in out
     assert "br 0.7 lines added" in out
-    assert [argv for argv, _cwd in fake_br] == [["br", "init", "--prefix", "inner"]]
-    # A second run finds everything there and says so.
+    assert [argv for argv, _cwd in fake_br][0] == [
+        "bd", "--db", str(Path(ws["inner"].path) / ".beads" / "beads.db"),
+        "init", "--prefix", "inner"]
+    # The declaration bd actually reads, in the same run -- see
+    # cli_beads.declaration_commands. It comes from create_board here, so a
+    # new board is declared exactly once.
+    sets = [a for a, _ in fake_br if a[3] == "config" and "set" in a]
+    assert len(sets) == 2, sets
+    # A second run finds everything there and says so. It asks (two
+    # ``config get``) but the fake answers "not set", so it writes again --
+    # what must not happen is a second ``init``.
     assert cli_beads.run(["init", "--workspace=inner"]) == 0
     out = capsys.readouterr().out
-    assert "already there" in out and "(written)" not in out
-    assert len(fake_br) == 1
+    assert "already there" in out
+    assert len([a for a, _ in fake_br if "init" in a]) == 1
 
 
 def test_claunch_beads_init_with_a_workspace_answers_json(ws, fake_br, capsys):

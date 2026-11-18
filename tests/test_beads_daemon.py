@@ -46,8 +46,17 @@ BEARER = {"Authorization": "Bearer sekrit"}
 # a board in memory, answering br's argv
 # --------------------------------------------------------------------------- #
 class FakeBr:
-    """Enough of ``br`` for the daemon: list/show/comments/dep/create/update/
-    close, keyed by the ``--db`` the daemon names, remembering every call."""
+    """Enough of ``bd`` for the daemon: list/show/comments/dep/create/update/
+    close/config, keyed by the ``--db`` the daemon names, remembering every
+    call.
+
+    The name is kept because the daemon's collaborator is still spelled ``br``
+    in this module; what it models is ``bd``, the binary the daemon actually
+    runs (claunch-06xx6). Two behaviours follow from that and are modelled
+    below: ``config set``/``config get`` write and read a per-board value
+    store, and ``init`` writes Dolt's ``embeddeddolt`` beside ``--db`` rather
+    than a ``.beads/beads.db`` under the cwd.
+    """
 
     def __init__(self):
         self.issues: dict = {}
@@ -55,9 +64,13 @@ class FakeBr:
         #: edges by the DEPENDING issue, which is where ``br`` stores them
         self.deps: dict = {}
         self.calls: list = []
-        #: Every ``br init`` this fake was asked for: which database, under
-        #: which issue prefix.
+        #: Every ``bd init`` this fake was asked for: which database, under
+        #: which issue prefix, and the Dolt directory it made.
         self.inits: list = []
+        #: board database path -> {config key: value}, the way ``bd config
+        #: set`` stores it (in the DATABASE, not a ``config.yaml`` line --
+        #: measured)
+        self.config: dict = {}
         self._n = 0
 
     def link(self, child: str, parent: str, kind: str = "parent-child") -> None:
@@ -142,11 +155,19 @@ class FakeBr:
             rows = list(self.issues.values())
             if "--priority" in opts:
                 rows = [r for r in rows if r.get("priority") == int(opts["--priority"])]
-            # `--status` is repeatable and the real br ORs the values; a
-            # comma-joined single value matches nothing, which is the bug
-            # claunch-beads-list-comma-status-tmh records, so the fake is
-            # literal about it and only ever matches whole values.
-            wanted = _opts_all(rest, "--status")
+            # ``--status`` follows **bd**'s semantics, because bd is the
+            # binary this code runs (claunch-06xx6). Measured on 1.3.4:
+            #   bd list --status open --status closed --all  -> only closed
+            #   bd list --status open,closed --all           -> both
+            # so a repeated flag keeps only the LAST value, and the comma
+            # form is the only multi-status filter. The fake used to model
+            # br's OR, which made the daemon's repeated-flag argv look right
+            # on a board it would silently narrow. cli_beads.plan joins the
+            # repeated form before the binary sees it, so what reaches here
+            # is normally one comma value.
+            wanted = []
+            for value in _opts_all(rest, "--status"):
+                wanted = [p.strip() for p in value.split(",") if p.strip()]
             if wanted:
                 rows = [r for r in rows if r.get("status") in wanted]
             elif "--all" not in rest:
@@ -165,6 +186,34 @@ class FakeBr:
                 "issues": rows, "total": total,
                 "offset": offset, "limit": limit,
             }), ""
+        if cmd == "count":
+            # ``bd count --json`` -> ``{"count": N, "schema_version": 1}``
+            # (measured on 1.3.4), and it is NOT the same filter language
+            # ``list`` speaks:
+            #
+            #   --status open --status closed   list 1 / count 1  (last wins)
+            #   --status open,closed            list 4 / count 0  (!!!)
+            #   --status open                   list 3 / count 3
+            #
+            # So the fake matches a comma value against NOTHING, which is
+            # what bd does -- a fake that ORed it would let the daemon's
+            # total ship at 0 while every test stayed green.
+            # ``--all`` is not accepted here (bd: rc=1 "unknown flag"), and
+            # its default range is the whole board.
+            if "--all" in rest:
+                return 1, "", "unknown flag: --all"
+            opts = _opts(rest)
+            rows = list(self.issues.values())
+            if "--priority" in opts:
+                rows = [r for r in rows if r.get("priority") == int(opts["--priority"])]
+            for value in _opts_all(rest, "--status"):
+                if "," in value:
+                    return 0, json.dumps(
+                        {"count": 0, "schema_version": 1}), ""
+                rows = [r for r in rows if r.get("status") == value]
+            if "--assignee" in opts:
+                rows = [r for r in rows if r.get("assignee") == opts["--assignee"]]
+            return 0, json.dumps({"count": len(rows), "schema_version": 1}), ""
         if cmd == "show":
             i = self.issues.get(rest[0])
             return (0, json.dumps([i]), "") if i else (1, "", f"no issue {rest[0]}")
@@ -216,8 +265,13 @@ class FakeBr:
                 return 0, json.dumps({"ok": True}), ""
             return 1, "", f"fake br has no dep {rest[0]}"
         if cmd == "comments":
-            if rest[0] == "list":
-                return 0, json.dumps(self.comments.get(rest[1], [])), ""
+            # bd spells the READ as ``comments <id>`` and the WRITE as
+            # ``comments add <id> <text>`` -- there is no ``comments list``
+            # (measured: rc=1 on bd 1.3.4). The daemon composes ``comments
+            # <id>`` since claunch-06xx6; a fake that still says ``list``
+            # crashes on ``rest[2]`` for the read.
+            if rest[0] != "add":
+                return 0, json.dumps(self.comments.get(rest[0], [])), ""
             iid, text = rest[1], rest[2]
             if iid not in self.issues:
                 return 1, "", f"no issue {iid}"
@@ -264,22 +318,38 @@ class FakeBr:
             i["close_reason"] = _opts(rest[1:]).get("--reason")
             return 0, json.dumps([i]), ""
         if cmd == "init":
-            # The real `br init` ignores --db and writes <cwd>/.beads/beads.db,
-            # which is the whole reason creating a board is a step with a move
-            # in it rather than another argv. This fake does the same, so a
-            # test of that step reads the layout the real binary produces. The
-            # prefix is recorded so a test can say which name ids would be
-            # minted under.
-            made = Path(cwd) / ".beads" / "beads.db"
+            # ``bd init --db <path>`` writes Dolt's ``embeddeddolt`` DIRECTORY
+            # beside the path it was given, wherever that is -- measured
+            # (claunch-06xx6). Nothing is moved afterwards, so this fake makes
+            # the same directory; a test that reads ``.beads/beads.db`` is
+            # reading br's layout and would be measuring the old binary.
+            made = (Path(db).parent / "embeddeddolt" if db
+                    else Path(cwd) / ".beads" / "beads.db")
             self.inits.append({
                 "cwd": str(cwd), "prefix": _opts(rest).get("--prefix"),
                 "made": str(made),
             })
-            if made.is_file():
-                return 1, "", r"Error: Already initialized at '.\.beads\beads.db'"
-            made.parent.mkdir(parents=True, exist_ok=True)
-            made.write_bytes(b"")
+            if made.exists():
+                return 1, "", "Error: Found existing Dolt database"
+            made.mkdir(parents=True, exist_ok=True)
             return 0, json.dumps({"ok": True}), ""
+        if cmd == "config":
+            # ``bd config set <key> <value>`` / ``bd config get <key>``. The
+            # value lives in the board's DATABASE (measured: no config.yaml
+            # line), and ``get`` exits 0 in BOTH cases -- answering
+            # ``<key> (not set)`` when it was never set. claunch's caller
+            # reads that text, so a fake that exited 1 on a miss would let a
+            # broken "ask before declaring" path stay green.
+            key = rest[1] if len(rest) > 1 else None
+            store = self.config.setdefault(db, {})
+            if rest[0] == "get":
+                if key in store:
+                    return 0, store[key], ""
+                return 0, f"{key} (not set)", ""
+            if rest[0] == "set":
+                store[key] = rest[2] if len(rest) > 2 else ""
+                return 0, "", ""
+            return 1, "", f"unknown config subcommand {rest[0]}"
         return 1, "", f"unknown command {cmd}"
 
 
@@ -547,7 +617,7 @@ def test_every_br_call_names_the_board_and_stamps_the_actor(repo):
             "why": "minted from the opening task",
         }
         create = br.calls[-1]
-        assert create[:5] == ["br", "--db", str(repo / ".beads" / "beads.db"), "--actor", "s3"]
+        assert create[:5] == ["bd", "--db", str(repo / ".beads" / "beads.db"), "--actor", "s3"]
         assert create[5:7] == ["create", "Build the widget"]
         assert "--json" in create
 
@@ -1355,7 +1425,10 @@ def test_stream_sort_direction_and_cache_are_separate(repo, field):
         for direction in ("asc", "desc"):
             await board.stream_view([], [str(repo)], sort=field, direction=direction)
             listing = [c for c in br.calls if "list" in c][-1]
-            assert listing[listing.index("--sort") + 1] == field
+            # the page API names sorts ``updated_at``/``created_at``; bd
+            # spells them ``updated``/``created`` (PAGE_SORT_ALIASES).
+            assert listing[listing.index("--sort") + 1] == {
+                "updated_at": "updated", "created_at": "created"}.get(field, field)
             assert ("--reverse" in listing) == (
                 (direction == "asc") == (field in {"created_at", "updated_at"})
             )
@@ -1433,8 +1506,11 @@ def test_a_page_is_a_page_of_what_the_filter_shows(repo):
         # counts pages with -- three open, not five on the board.
         assert entry["total"] == 3 and view["total"] == 3
         listing = [c for c in br.calls if "list" in c][-1]
+        # bd takes the multi-status filter as ONE comma value (``--status=a,b``);
+        # repeating the flag keeps only the last value, which is the silent
+        # narrowing the join exists to prevent (cli_beads.join_status_values).
         assert _opts_all(listing, "--status") == [
-            "open", "in_ready", "in_progress", "in_review", "blocked",
+            "open,in_ready,in_progress,in_review,blocked",
         ]
 
         board.invalidate(repo)

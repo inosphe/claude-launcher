@@ -705,7 +705,17 @@ def _beads(repo: str, *args: str) -> Tuple[int, str]:
 
 def board_citations(repo: str, olds: Iterable[str]) -> List[Tuple[str, str]]:
     """``(issue id, old sha)`` for every closed issue whose close reason names
-    one of ``olds`` (by any prefix of 7+ characters)."""
+    one of ``olds`` (by any prefix of 7+ characters).
+
+    The envelope is read in BOTH shapes. ``claunch beads list --json`` passes
+    the board binary's output through unchanged, and the two backends differ:
+    ``br`` wraps the rows (``{"issues": [...]}``) and ``bd`` prints a bare
+    array. This used to call ``json.loads(out).get("issues")``, which raises
+    ``AttributeError`` on a list -- caught by the ``except`` below and
+    answered with ``[]``. So on a ``bd`` board every citation search returned
+    nothing and ``annotate_board`` wrote nothing, silently. The rule is the
+    one ``daemon/beads.py`` and ``cflow/landing.py`` already use.
+    """
     olds = list(olds)
     if not olds or not os.path.isdir(os.path.join(repo, ".beads")):
         return []
@@ -713,11 +723,19 @@ def board_citations(repo: str, olds: Iterable[str]) -> List[Tuple[str, str]]:
     if code != 0:
         return []
     try:
-        issues = json.loads(out).get("issues") or []
-    except (ValueError, AttributeError):
+        parsed = json.loads(out)
+    except ValueError:
+        return []
+    if isinstance(parsed, dict):
+        issues = parsed.get("issues") or []
+    elif isinstance(parsed, list):
+        issues = parsed
+    else:
         return []
     found = []
     for issue in issues:
+        if not isinstance(issue, dict):
+            continue
         reason = str(issue.get("close_reason") or "")
         for token in reason.replace(",", " ").split():
             if len(token) < 7:

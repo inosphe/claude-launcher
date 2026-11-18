@@ -247,8 +247,10 @@ def test_readiness_uses_the_real_query_not_healthz(bd):
 def test_sweep_is_refused_before_a_request_is_composed(bd, monkeypatch):
     """Line 5: the call policy's entries never reach bd.
 
-    The pool of refused operations is :data:`cli_beads.BOARD_CALL_POLICY`, and
-    the relay reads it -- one policy, not a second list that can drift.
+    The pool of allowed operations is :data:`cli_beads.BOARD_CALL_ALLOWED_OPERATIONS`,
+    and the relay reads it -- one policy, not a second list that can drift.
+    ``issues.sweep`` is outside it, and with the table an ALLOW list that is
+    what "refused" means: absent.
 
     ``sweep`` is registered in the relay's operation table for this test, so
     the ONLY thing that can refuse it is the policy check. Without that, the
@@ -1002,13 +1004,19 @@ def test_the_five_reasons_do_not_collapse_into_one_false():
 
 
 def test_a_404_from_bd_is_a_no_route_failure(bd, monkeypatch):
-    """A board host with no such route is its own reason, not "not ready"."""
+    """A board host with no such route is its own reason, not "not ready".
+
+    The operation has to be one the call policy ALLOWS, or the whitelist
+    refuses it before a socket is opened and the 404 this test is about never
+    happens (claunch-06xx6). So the route is redirected here under the
+    allowed name ``stats`` rather than registered under a made-up one.
+    """
     route = _route()
     monkeypatch.setattr(beads_relay, "OPERATIONS",
                         {**beads_relay.OPERATIONS,
-                         "missing": ("GET", "/v0/beads/no-such-thing")})
+                         "stats": ("GET", "/v0/beads/no-such-thing")})
     with pytest.raises(beads_relay.RelayError) as caught:
-        route.request("missing", {})
+        route.request("stats", {})
     assert caught.value.reason == "no_route"
 
 
@@ -1066,7 +1074,7 @@ def test_an_unmapped_argv_is_refused_not_answered_empty():
     """
     backend = beads_mod.RemoteBackend("host", "board")
     with pytest.raises(beads_mod.RemoteUnsupported) as caught:
-        backend._operation(["br", "--db", "/x/beads.db", "close", "x-1"])
+        backend._operation([cli_beads.BINARY, "--db", "/x/beads.db", "close", "x-1"])
     assert "step 4" in str(caught.value)
     assert "claunch-6hhbz" in str(caught.value)
 
@@ -1080,7 +1088,7 @@ def test_list_is_mapped_onto_bds_query_vocabulary():
     """
     backend = beads_mod.RemoteBackend("host", "board")
     op, payload = backend._operation(
-        ["br", "--db", "/x/beads.db", "list", "--all", "--limit", "5",
+        [cli_beads.BINARY, "--db", "/x/beads.db", "list", "--all", "--limit", "5",
          "--sort", "updated_at", "--status", "open"]
     )
     assert op == "list"
@@ -1093,13 +1101,13 @@ def test_list_is_mapped_onto_bds_query_vocabulary():
 def test_a_sort_name_bd_knows_is_carried():
     """The control: a mappable sort still travels."""
     backend = beads_mod.RemoteBackend("host", "board")
-    _, payload = backend._operation(["br", "list", "--sort", "created_at"])
+    _, payload = backend._operation([cli_beads.BINARY, "list", "--sort", "created_at"])
     assert payload["sort"] == "created"
 
 
 def test_show_is_mapped_to_a_single_issue_get():
     backend = beads_mod.RemoteBackend("host", "board")
-    assert backend._operation(["br", "show", "x-1"]) == ("get", {"id": "x-1"})
+    assert backend._operation([cli_beads.BINARY, "show", "x-1"]) == ("get", {"id": "x-1"})
 
 
 def test_a_run_carries_the_board_in_the_path_and_returns_json_text():
@@ -1108,7 +1116,7 @@ def test_a_run_carries_the_board_in_the_path_and_returns_json_text():
     backend = beads_mod.RemoteBackend("host", "board", transport=link)
 
     import asyncio
-    code, out, err = asyncio.run(backend.run(["br", "list", "--all"], "/x"))
+    code, out, err = asyncio.run(backend.run([cli_beads.BINARY, "list", "--all"], "/x"))
     assert code == 0 and err == ""
     assert json.loads(out) == {"items": [{"id": "x-1"}]}
     machine, path, body = link.calls[0]
@@ -1295,16 +1303,20 @@ def test_the_board_host_puts_the_reason_on_the_wire(bd, monkeypatch):
     other test in this file would stay green -- measured: reverting the hop
     left all eight reason tests passing.
     """
+    # ``stats`` is in the call policy's ALLOW list, so the request reaches
+    # the socket and the 404 this test is about can happen. A made-up name
+    # would be refused by the whitelist first, and the hop under test would
+    # never run (claunch-06xx6).
     monkeypatch.setattr(beads_relay, "OPERATIONS",
                         {**beads_relay.OPERATIONS,
-                         "forged": ("GET", "/v0/beads/no-such-route")})
+                         "stats": ("GET", "/v0/beads/no-such-route")})
     mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
                                                "token_out": "out"}})
     manager = _manager(mesh)
 
     async def accept():
         return await manager.peer_beads_accept(
-            "gds6", "yusanghyun-D09", "right", "shelter-zero", "forged", {})
+            "gds6", "yusanghyun-D09", "right", "shelter-zero", "stats", {})
 
     import asyncio
     with pytest.raises(mesh_mod.MeshError) as caught:
@@ -1491,11 +1503,15 @@ def test_a_tracker_error_body_cannot_write_the_reason_token(bd, monkeypatch):
     ``not_ready`` -- the status -- rather than becoming ``unauthorized``.
     """
     route = _route()
+    # ``stats`` is allowed by the call policy, so the 503 body below is what
+    # the caller actually sees. Under a made-up name the whitelist would
+    # refuse first and this test would measure the whitelist instead of the
+    # body-echo guard (claunch-06xx6).
     monkeypatch.setattr(beads_relay, "OPERATIONS",
                         {**beads_relay.OPERATIONS,
-                         "forged": ("GET", "/v0/beads/forged")})
+                         "stats": ("GET", "/v0/beads/forged")})
     with pytest.raises(beads_relay.RelayError) as caught:
-        route.request("forged", {})
+        route.request("stats", {})
     assert caught.value.reason == "not_ready", caught.value.reason
     assert beads_relay.WIRE_PREFIX not in caught.value.detail
     assert beads_relay.reason_of(caught.value.detail) is None

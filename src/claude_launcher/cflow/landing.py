@@ -126,6 +126,23 @@ def _board_rows(repo: str, args: Sequence[str], expected_db: Optional[str] = Non
         cli_beads.ensure_policy(Path(ref.root) / cli_beads.BEADS_DIR)
     except OSError:
         pass
+    # ``policy.yaml`` above is not what bd reads; this is (see
+    # cli_beads.declaration_commands). Callers here pass ``--status
+    # in_review``, which bd refuses on a board that has not declared it --
+    # and the refusal arrives as ``returncode != 0``, which this function
+    # answers as ``None`` ("the board could not answer"), not as an empty
+    # list.
+    #
+    # Gated on the argv for cost: this runs inside the cflow2 trigger poll
+    # (``measure_facts`` -> ``in_review_of``), and asking the board costs two
+    # invocations (~1.4s measured). An argv that cannot carry a custom status
+    # asks nothing, and :func:`cli_beads.declare_for_board` remembers an
+    # answer it already gave for this board.
+    try:
+        if cli_beads.needs_declaration(args):
+            cli_beads.declare_for_board(ref)
+    except OSError:
+        pass
     try:
         proc = subprocess.run(
             [cli_beads.BINARY, "--db", str(ref.db), *args, "--json"],

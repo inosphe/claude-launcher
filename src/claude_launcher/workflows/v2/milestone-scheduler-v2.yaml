@@ -14,7 +14,7 @@ description: >-
 # 합의: gds6 스레드 th-1a6429 seq 8234·8237·8239. 판정과 보드 쓰기는 에이전트의
 # 보드 읽기에 기대지 않도록 `claunch milestone` 명령(src/claude_launcher/milestone.py)이
 # 한다 — 이 정의의 작업은 그 명령을 언제 부르는지와 그 사이의 메시·스레드 일을 적는다.
-# · 조회는 한 줄로 고정이다: `br ready --parent <에픽> --unassigned --type task
+# · 조회는 한 줄로 고정이다: `bd ready --parent <에픽> --unassigned --type task
 #   --sort priority` (milestone.ready_args). 재귀 옵션을 쓰지 않으므로 워커가 범위
 #   아래에 만든 손자 일감은 배정되지 않는다.
 # · ready 가 0 이어도 미룸·결정 대기·막힌 범위가 남으면 `wait` 이다(완료 아님).

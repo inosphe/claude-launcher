@@ -49,7 +49,8 @@
 ## 일감의 정본은 beads다
 
 - 세션이 한 회차를 쓸 일, 다른 세션·회차로 넘어갈 일은 이슈로 존재한다. 호출은
-  항상 `claunch beads <br 인자>` — 워크트리에서도 저장소 루트의 보드 하나를 쓴다.
+  항상 `claunch beads <bd 인자>` — 워크트리에서도 저장소 루트의 보드 하나를 쓴다
+  (`.beads/embeddeddolt/` 디렉터리다, SQLite 파일이 아니다).
 - 누가 만들고 누가 상태를 옮기는지는 워크플로 정본(improv-worker/leader/mid의
   intake에 있는 「beads(br) 규칙 — 공통」 절)이 말한다. 여기에 다시 적지 않는다 —
   두 자리에 적으면 갈린다.
