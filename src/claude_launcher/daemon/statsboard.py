@@ -1622,21 +1622,39 @@ def overview(*, window: str = "today", include_ended: bool = False,
                     "input": 0, "cache_read": 0, "cache_write": 0,
                     "output": 0, "total": 0, "requests": 0,
                     "declared": bool(item.get("declared")),
-                    "_sessions": set(),
+                    "_sessions": {},
                 })
                 if item.get("model_basis"):
                     acc["model_basis"] = item["model_basis"]
+                part = acc["_sessions"].setdefault(row["session"], {
+                    "session": row["session"],
+                    "input": 0, "cache_read": 0, "cache_write": 0,
+                    "output": 0, "total": 0, "requests": 0,
+                })
                 for k in ("input", "cache_read", "cache_write", "output",
                           "total", "requests"):
-                    acc[k] += int(item.get(k) or 0)
-                acc["_sessions"].add(row["session"])
+                    value = int(item.get(k) or 0)
+                    acc[k] += value
+                    part[k] += value
     models_out: List[dict] = []
     estimate = {"cost": 0.0, "priced_tokens": 0, "unpriced_tokens": 0,
                 "total": 0, "requests": 0}
     for acc in by_model.values():
         total_tokens = acc["total"]
         cost = estimate_cost(prices, acc["provider"], acc["model"], acc)
-        acc["sessions"] = len(acc.pop("_sessions"))
+        # Which sessions spent this model's tokens, each priced at the same
+        # row as the model, so the table can open a model into its sessions
+        # and the detail panel can split one session by model.
+        session_rows = list(acc.pop("_sessions").values())
+        for part in session_rows:
+            part_cost = estimate_cost(prices, acc["provider"], acc["model"],
+                                      part)
+            part["cost"] = part_cost
+            part["priced_tokens"] = part["total"] if part_cost is not None else 0
+            part["unpriced_tokens"] = 0 if part_cost is not None else part["total"]
+        session_rows.sort(key=lambda p: (-p["total"], p["session"]))
+        acc["sessions"] = len(session_rows)
+        acc["session_rows"] = session_rows
         acc["cost"] = cost
         acc["priced_tokens"] = total_tokens if cost is not None else 0
         acc["unpriced_tokens"] = 0 if cost is not None else total_tokens

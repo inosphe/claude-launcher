@@ -9657,6 +9657,12 @@ a.window-owner:hover { color: #79c0ff; text-decoration: underline; }
 .stats-model-cost { white-space: nowrap; }
 .stats-model-cost-partial::after { content: "*"; margin-left: 2px; color: #d29922; }
 .stats-model-unpriced { color: #6e7681; }
+/* A model row opens into the sessions that used it (gds6-do61p). */
+.stats-model-expandable { cursor: pointer; }
+.stats-model-expandable:hover { background: rgba(110, 118, 129, 0.08); }
+.stats-model-caret { display: inline-block; width: 12px; color: #8b949e; }
+.stats-model-session-row td { font-size: 11px; color: #8b949e; }
+.stats-model-session-cell { padding-left: 24px; }
 .stats-llm-errors { margin-left: 6px; color: #ff7b72; border-color: #4a2a2a; }
 .stats-llm-days {
   display: flex; align-items: flex-end; gap: 3px; height: 96px;

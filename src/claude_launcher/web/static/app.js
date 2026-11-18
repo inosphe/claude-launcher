@@ -40450,6 +40450,7 @@ let statsIncludeArchived = false; // archived rows in the table
 let statsOverview = null;     // the window payload
 let statsOverviewError = "";
 let statsProvider = "";       // "" every provider, else one label
+let statsModelOpen = new Set(); // provider/model keys opened into their sessions
 let statsLlm = null;          // GET /api/stats/llm-usage: the daemon's own LLM calls
 let statsLlmError = "";
 let statsLlmProvider = "";    // that section's own provider filter
@@ -41320,7 +41321,24 @@ function statsModelTable(d) {
   const currency = d.currency || "$";
   for (const r of rows) {
     const row = el("tr", "stats-model-row");
-    row.appendChild(el("td", "stats-provider-cell", r.provider || ""));
+    const key = statsModelKey(r);
+    row.dataset.model = key;
+    const sessions = Array.isArray(r.session_rows) ? r.session_rows : null;
+    const provider = el("td", "stats-provider-cell");
+    if (sessions && sessions.length) {
+      // The row opens into the sessions that spent its tokens; the open set
+      // outlives the page's refresh, so a re-render keeps it open.
+      const open = statsModelOpen.has(key);
+      row.className = "stats-model-row stats-model-expandable" +
+        (open ? " open" : "");
+      provider.appendChild(el("span", "stats-model-caret", open ? "▾" : "▸"));
+      row.title = `show the ${sessions.length.toLocaleString()} session(s) ` +
+        "that used this model";
+      row.setAttribute("aria-expanded", open ? "true" : "false");
+      row.addEventListener("click", () => statsModelToggle(key));
+    }
+    provider.appendChild(el("span", null, r.provider || ""));
+    row.appendChild(provider);
     const model = el("td", "stats-model-cell");
     if (r.model) {
       model.textContent = r.model;
@@ -41340,8 +41358,62 @@ function statsModelTable(d) {
     row.appendChild(el("td", "num", (r.requests || 0).toLocaleString()));
     row.appendChild(el("td", "num", (r.sessions || 0).toLocaleString()));
     table.appendChild(row);
+    if (sessions && statsModelOpen.has(key)) {
+      for (const sub of statsModelSessionRows(r, parts, priced, currency)) {
+        table.appendChild(sub);
+      }
+    }
   }
   return table;
+}
+
+/* A model row's identity across renders: provider and model together, since
+   two providers can serve the same model name. */
+function statsModelKey(r) {
+  return `${r.provider || ""}\u0000${r.model || ""}`;
+}
+
+/* The sub-rows a model row opens into: one per session that used it, its
+   tokens, parts and estimate at the model's own price row, linked to that
+   session's detail panel. Same columns as the model row. */
+function statsModelSessionRows(r, parts, priced, currency) {
+  const out = [];
+  const list = r.session_rows || [];
+  const peak = Math.max(1, ...list.map((p) => p.total || 0));
+  const key = statsModelKey(r);
+  for (const p of list) {
+    const sub = el("tr", "stats-model-session-row");
+    sub.dataset.model = key;
+    sub.dataset.session = p.session;
+    const name = el("td", "stats-model-session-cell");
+    name.colSpan = 2;
+    const link = el("a", null, p.session);
+    link.href = `#/stats/${encodeURIComponent(p.session)}`;
+    link.title = sessionInfoTooltip(p.session,
+      `open ${p.session}'s detail panel`);
+    name.appendChild(link);
+    sub.appendChild(name);
+    sub.appendChild(statsModelBar(p, peak));
+    for (const [k] of parts) {
+      sub.appendChild(el("td", "num stats-llm-part", usageShort(p[k] || 0)));
+    }
+    if (priced) sub.appendChild(statsModelCost({ ...p, model: r.model }, currency));
+    sub.appendChild(el("td", "num", (p.requests || 0).toLocaleString()));
+    const share = el("td", "num stats-model-session-share",
+      r.total ? statsPct((p.total || 0) / r.total) : "");
+    share.title = "this session's share of the model's tokens";
+    sub.appendChild(share);
+    out.push(sub);
+  }
+  return out;
+}
+
+/* Open or close one model row; the open set remembers it for the next
+   refresh, the way the provider strip's pick does. */
+function statsModelToggle(key) {
+  if (statsModelOpen.has(key)) statsModelOpen.delete(key);
+  else statsModelOpen.add(key);
+  renderStats();
 }
 
 /* The shown rows' estimate, for the summary tile: the provider filter
@@ -41464,7 +41536,55 @@ function statsDetailWindow(row, currency = "$") {
   } else {
     box.appendChild(statsScroll(table));
   }
+  const models = statsDetailModels(row.session);
+  if (models.length) {
+    box.appendChild(el("div", "stats-llm-sub", "By provider and model"));
+    box.appendChild(statsScroll(statsDetailModelTable(models, currency)));
+  }
   return box;
+}
+
+/* This session's part of every model row in the window payload: the same
+   figures the model table opens into, gathered the other way round. */
+function statsDetailModels(name) {
+  const out = [];
+  for (const m of (statsOverview && statsOverview.models) || []) {
+    const part = (m.session_rows || []).find((p) => p.session === name);
+    if (part) out.push({ ...part, provider: m.provider, model: m.model });
+  }
+  out.sort((a, b) => (b.total || 0) - (a.total || 0));
+  return out;
+}
+
+function statsDetailModelTable(models, currency) {
+  const table = el("table", "stats-table stats-detail-models");
+  const head = el("tr");
+  for (const h of ["provider", "model", "tokens", ...USAGE_PARTS.map(([, l]) => l),
+                   "est. cost", "requests", "share"]) {
+    head.appendChild(el("th", null, h));
+  }
+  table.appendChild(head);
+  const sum = models.reduce((n, m) => n + (m.total || 0), 0);
+  for (const m of models) {
+    const line = el("tr", "stats-detail-model-row");
+    line.appendChild(el("td", null, m.provider || ""));
+    const model = el("td", "stats-model-cell");
+    if (m.model) {
+      model.textContent = m.model;
+    } else {
+      model.appendChild(el("span", "stats-model-unpriced", "(model not recorded)"));
+    }
+    line.appendChild(model);
+    line.appendChild(el("td", "num", usageShort(m.total || 0)));
+    for (const [key] of USAGE_PARTS) {
+      line.appendChild(el("td", "num stats-part-cell", usageShort(m[key] || 0)));
+    }
+    line.appendChild(statsModelCost(m, currency));
+    line.appendChild(el("td", "num", (m.requests || 0).toLocaleString()));
+    line.appendChild(el("td", "num", sum ? statsPct((m.total || 0) / sum) : ""));
+    table.appendChild(line);
+  }
+  return table;
 }
 
 /* The transcript reading: the conversation as a whole, not the window. */
