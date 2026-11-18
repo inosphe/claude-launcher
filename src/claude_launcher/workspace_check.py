@@ -39,7 +39,10 @@ only when *none* of them produced one.
 1. **The board's repository.** The issue names a workspace in its description
    frontmatter and carries the path of the board that minted it
    (``source_repo_path``). Either one is the repository the round belongs to,
-   and the directory this tool runs in has to be inside it.
+   and the directory this tool runs in has to be inside it. The board path
+   counts only when it is a directory on this machine: the board is shared
+   between machines, and another machine's checkout path is no evidence about
+   this one, so such an issue leaves the axis unmeasured rather than failed.
 
 2. **The session's registered directory.** The daemon records the directory a
    session was spawned in. The work may legitimately move *within* that
@@ -114,6 +117,29 @@ def _norm(path: str) -> str:
         return os.path.normcase(os.path.realpath(path))
     except OSError:
         return os.path.normcase(path)
+
+
+def _local_dir(path: str) -> str:
+    """``path`` normalised when it names a directory on this machine, else ``""``.
+
+    ``source_repo_path`` is written by whichever machine's ``br`` minted the
+    issue, and one board is shared between machines: on this board 1351 of
+    3087 rows carry ``\\\\?\\F:\\works\\claude-launcher``, a Windows checkout,
+    and are read here on Linux (claunch-workspace-check-issue-axis-fails-on-foreign-sour-tgvri). Stripped of its prefix
+    that string is not absolute on POSIX, so :func:`_norm`'s ``realpath``
+    glues it onto the working directory and the result can never equal any
+    repository -- the axis failed every round on those issues. A path that is
+    not an existing directory here says nothing about where this machine's
+    copy of the repository is, so it is not a candidate. That includes a local
+    checkout that has since been deleted: from this side the two cannot be
+    told apart, and "cannot measure" is the answer that holds for both.
+    """
+    if not path:
+        return ""
+    bare = path[len(LONG_PATH_PREFIX):] if path.startswith(LONG_PATH_PREFIX) else path
+    if not os.path.isabs(bare) or not os.path.isdir(bare):
+        return ""
+    return _norm(bare)
 
 
 def _oneline(exc: Exception, limit: int = 160) -> str:
@@ -221,9 +247,21 @@ def issue_axis(client, issue_id: str, here_repo: str, board_cwd: str = "", expec
                 wanted[f"workspace {name!r}"] = _norm(str(row["path"]))
     issue = payload.get("issue") if isinstance(payload.get("issue"), dict) else {}
     board = str((issue or {}).get("source_repo_path") or "")
+    elsewhere = ""
     if board:
-        wanted["the board that minted it"] = _norm(board)
+        local = _local_dir(board)
+        if local:
+            wanted["the board that minted it"] = local
+        else:
+            elsewhere = board
 
+    if not wanted and elsewhere:
+        return Axis(
+            "issue",
+            None,
+            f"{issue_id} was minted by a board at {elsewhere}, which is not a directory "
+            f"on this machine (another machine's checkout) -- nothing here to compare against",
+        )
     if not wanted:
         return Axis(
             "issue",

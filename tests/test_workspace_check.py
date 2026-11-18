@@ -522,6 +522,103 @@ def test_the_long_path_prefix_is_taken_off_before_comparing(gate, repos, capsys)
     assert "[ok  ] issue" in capsys.readouterr().out
 
 
+#: ``source_repo_path`` in the shape another machine's ``br`` writes it --
+#: 1351 of 3087 rows on the claunch board carry ``\\?\F:\works\claude-launcher``
+#: (claunch-workspace-check-issue-axis-fails-on-foreign-sour-tgvri, 11-13
+#: comment). That real path IS a directory on the Windows host that minted
+#: those rows, where the suite also runs, so the constant keeps the shape
+#: (long-path prefix, drive letter) but names a directory no host has.
+FOREIGN_BOARD = "\\\\?\\F:\\no-such-machine-tgvri\\claude-launcher"
+
+
+def _foreign(board: str) -> str:
+    """Skip, not fail, on a host where ``board`` happens to be a directory.
+
+    The tests below are about a path that is *not* a directory here; on a host
+    where it is one, they would measure the other branch of ``_local_dir``.
+    """
+    bare = board[len("\\\\?\\"):] if board.startswith("\\\\?\\") else board
+    if os.path.isabs(bare) and os.path.isdir(bare):
+        pytest.skip(f"{bare} is a directory on this host")
+    return board
+
+
+@pytest.mark.parametrize("board", [
+    FOREIGN_BOARD,
+    # A POSIX-shaped path that is no directory on this machine: the same
+    # question on the other side of the shared board.
+    "/no/such/machine/works/claunch",
+])
+def test_issue_axis_foreign_source_path_is_unmeasurable(gate, repos, capsys, board):
+    """A board path that is not a directory here is no evidence about here.
+
+    Before the fix the Windows spelling went through ``realpath`` as a
+    relative path, got glued onto the working directory, and the axis
+    FAILed every round on 44% of the board while the other two axes said ok
+    (claunch-workspace-check-issue-axis-fails-on-foreign-sour-tgvri).
+    """
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"], name="elsewhere", known=False, board=_foreign(board)),
+        "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"]) == 0
+    out = capsys.readouterr().out
+    assert "[?   ] issue" in out and "not a directory on this machine" in out
+    assert "[FAIL]" not in out and "MATCH" in out
+    assert out.count("[ok  ]") == 2
+
+
+def test_issue_axis_foreign_source_path_defers_to_the_registered_workspace(gate, repos, capsys):
+    """With a registered workspace beside a foreign board path, the workspace decides.
+
+    The foreign path is dropped as a candidate, so it neither contradicts the
+    workspace nor makes the axis unmeasurable.
+    """
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"], board=_foreign(FOREIGN_BOARD)),
+        "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"]) == 0
+    assert "[ok  ] issue" in capsys.readouterr().out
+
+
+def test_issue_axis_local_source_path_mismatch_still_fails(gate, repos, capsys):
+    """The regression side: a board path that *is* a directory here is compared.
+
+    ``other`` exists on this machine and is a different repository, so the
+    axis still says no and the check exits 1.
+    """
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["other"], name="gds6", known=False),
+        "/api/sessions": _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"]) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] issue" in out and "MISMATCH:" in out
+
+
+def test_issue_axis_foreign_source_path_with_nothing_else_is_exit_2(gate, repos, capsys):
+    """All three unmeasurable stays ``2``: the foreign path adds no verdict.
+
+    No session record and the main checkout (occupancy not judged), with the
+    only issue evidence a foreign board path.
+    """
+    gate({
+        "/api/sessions/s1": workspace_check.daemon_client.DaemonClientError("no record"),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"], name="elsewhere", known=False,
+                                           board=_foreign(FOREIGN_BOARD)),
+        "/api/sessions": _sessions(),
+    })
+    assert _run(workspace_check, cwd=repos["mine"], issue="claunch-aaaaa") == 2
+    out = capsys.readouterr().out
+    assert "[?   ] issue" in out and "not a directory on this machine" in out
+    assert "[?   ] session" in out and "[?   ] occupancy" in out
+    assert "cannot tell" in out
+
+
 def test_an_unregistered_workspace_name_falls_back_to_the_board(gate, repos, capsys):
     """``workspace_known: false`` means the name resolves to no path here.
 
