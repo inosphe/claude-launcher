@@ -67,8 +67,8 @@ def test_a_step_status_does_not_refuse_the_users_click(store):
     res = store.decide(P.USER, "s1", "d1", 1, choice="A")
     assert res["node"]["result"]["choice"] == "A"
     assert res["plan"]["summary"]["current"] == "write store"
-    # the children survive a patch on their parent
-    after = store.patch("s1", "s1", "d1", detail="more")["plan"]
+    # the children survive a patch on their parent (an answered decision rewords only on reopen)
+    after = store.patch("s1", "s1", "d1", detail="more", reopen="more context")["plan"]
     assert after["steps"][1]["children"][0]["id"] == "s2"
 
 

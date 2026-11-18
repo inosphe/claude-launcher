@@ -29,8 +29,8 @@ def _decision(**kw):
     return {"id": "d1", "kind": "decision", "title": "storage", "detail": "which store", "options": [A, B], **kw}
 
 
-def _set(store, rev, title="Ship X", **d):
-    return store.set("s1", "s1", rev, title=title,
+def _set(store, rev, plan_title="Ship X", **d):
+    return store.set("s1", "s1", rev, title=plan_title,
                      steps=[{"id": "s1", "title": "read code"}, _decision(**d)])
 
 
@@ -42,7 +42,7 @@ def _answered(store):
 def test_a_whole_plan_rewrite_that_rewords_an_answered_decision_is_refused(store):
     p = _answered(store)
     with pytest.raises(P.PlanError) as exc:
-        _set(store, p["revision"], title="Ship X, renamed", detail="which store (measured)")
+        _set(store, p["revision"], plan_title="Ship X, renamed", detail="which store (measured)")
     assert "d1" in str(exc.value) and "reopen" in str(exc.value)
     after = store.get("s1")
     assert after["revision"] == p["revision"] and after["title"] == "Ship X"     # nothing written
@@ -64,7 +64,7 @@ def test_title_and_options_are_guarded_too(store, change):
 def test_the_same_words_resent_keep_the_answer(store):
     """The s7073 rewrite done right: only the plan's title changes."""
     p = _answered(store)
-    p = _set(store, p["revision"], title="Ship X, renamed")
+    p = _set(store, p["revision"], plan_title="Ship X, renamed")
     d1 = p["steps"][1]
     assert p["title"] == "Ship X, renamed"
     assert d1["result"]["choice"] == "B" and d1["result"]["by"] == P.USER and d1["rev"] == 1
