@@ -940,6 +940,9 @@ globalThis.CanvasPage = (() => {
       focused: () => focused === t.session,
       fontSize: () => tileFont(t),
       presize: () => sizeToSession(t),
+      // The grip is held: the grid follows the box, the PTY waits for the
+      // release (startDrag's `settle`).
+      quiet: () => !!(t.node && t.node.classList.contains("sizing")),
       sizeChip: () => paintTileSize(t),
     });
     if (!term) return null;
@@ -1009,7 +1012,19 @@ globalThis.CanvasPage = (() => {
       }
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
+      // The PTY's grid as the daemon has it at this attach: what a tile
+      // opened now is sized to (sizeToSession). The poll's records carry no
+      // `cols`/`rows` (the session list's field whitelist, daemon/api.py), so
+      // this frame is the only place the page learns the size before the
+      // tile's own fit claims one.
+      if (msg && msg.type === "init" && msg.cols > 0 && msg.rows > 0) {
+        t.ptySize = { cols: msg.cols, rows: msg.rows };
+      }
       t.view.handleFrame(msg);
+      // One chance per open: the `init` fit has run, sized or not, and a
+      // later attach (a budget return, a control socket that came back) must
+      // not move a box the reader may have dragged since.
+      if (msg && msg.type === "init") t.sizeToSession = false;
     };
     link.onopen = () => {
       // The grid shows; its size waits for the daemon's `init`, which says
@@ -1054,10 +1069,18 @@ globalThis.CanvasPage = (() => {
      canvas is cut to the canvas (clampTile), and then the fit does resize. */
   function sizeToSession(t) {
     if (!t || !t.sizeToSession || !t.term || typeof t.term.boxFor !== "function") return;
+    // The `init` frame's grid first: the dashboard's poll does not carry the
+    // size, so a record is read only where a caller's list does (a harness, a
+    // daemon that adds the fields). With neither, this waits for `init` — a
+    // fit before it (the grid's first mount) has nothing to size to, and
+    // giving up there is what opened every tile at the default box and had
+    // its fit shrink the PTY to it (th-0cdcb8 m-115e1410, m-4c3c9e39).
     const row = record(t.session);
-    const cols = row && Number(row.cols);
-    const rows = row && Number(row.rows);
-    if (!(cols > 0) || !(rows > 0)) { t.sizeToSession = false; return; }
+    const known = t.ptySize
+      || (row && Number(row.cols) > 0 && Number(row.rows) > 0 ? row : null);
+    if (!known) return;
+    const cols = Number(known.cols);
+    const rows = Number(known.rows);
     const need = t.term.boxFor(cols, rows);
     if (!need) return; // no cell yet: the next fit tries again
     t.sizeToSession = false;
@@ -1385,7 +1408,10 @@ globalThis.CanvasPage = (() => {
       // The box changed, so two things have to be measured again: the header
       // gives up or takes back space in the new column (4절 단계 B), and the
       // grid asks the PTY for the new cols/rows (2.3, one frame per settle).
-      if (kind === "size") refitTile(t);
+      if (kind === "size") {
+        refitTile(t);
+        if (t.term && typeof t.term.settle === "function") t.term.settle();
+      }
       savePreset();
     };
     globalThis.addEventListener("pointermove", move);
@@ -1442,8 +1468,15 @@ globalThis.CanvasPage = (() => {
       // tile the reader touched last comes back holding a slot.
       const members = (p.members || []).filter((m) => m && m.session)
         .slice().sort((a, b) => (Number(b.use) || 0) - (Number(a.use) || 0));
+      // A restored tile opens the way a pressed one does: at its session's
+      // PTY grid and the page's text size, with only its saved place kept
+      // (plan q2, user decision 2026-11-18). Keeping the saved box had every
+      // restored tile resize its session to that box the moment the canvas
+      // opened — 460×300 shrank a session to 55×14.
       members.forEach((m, i) => {
-        addTile(m.session, { ...m, use: Number.isFinite(Number(m.use)) ? Number(m.use) : i });
+        const t = addTile(m.session, { ...m, font: null,
+          use: Number.isFinite(Number(m.use)) ? Number(m.use) : i });
+        if (t) t.sizeToSession = true;
       });
       // The rank each tile paints at, restored from the saved numbers: the
       // pool only needs the order, never the exact values, so a gap between
