@@ -3733,6 +3733,7 @@ def _select_check(r: Run, node: Optional[str], option: str, *, caller: str, who:
     if (n.get("require_reason") and not person
             and not (reason or "").strip()):
         raise FlowError(f"choice {n.label or n.id} requires a reason")
+    _option_input_check([opt], option, reason, f"choice {n.label or n.id}")
     if opt.get("fields"):
         problems = option_value_problems(opt["fields"], value)
         if problems:
@@ -7323,7 +7324,8 @@ def describe(r: Run) -> Dict[str, Any]:
                     ok = _guard(r, iid, opt.get("guard"))
                 except expr_mod.ExprError:
                     ok = False
-                entry = {"name": opt["name"], "description": opt.get("description") or ""}
+                entry = {"name": opt["name"], "description": opt.get("description") or "",
+                         **option_view(opt)}
                 if opt.get("fields"):
                     entry["fields"] = opt["fields"]
                 if opt.get("interval"):
@@ -8703,7 +8705,10 @@ def _ask_decision(rec: Dict[str, Any], decision: Optional[str], *,
 def _ask_need_reason(rec: Dict[str, Any], choice: str, reason: Optional[str], *,
                      by_user: bool = False) -> None:
     """An agent's or a responder's answer must carry the reason the ask asks
-    for; a person's never has to (docs 2.11)."""
+    for; a person's never has to (docs 2.11) -- except for an option that
+    declares ``input: required`` (claunch-9wghc), whose text is what the run
+    reads next, from whoever answers."""
+    _option_input_check(_ask_choices(rec), choice, reason, rec.get("id") or "ask")
     if (by_user or rec.get("brief") is None or str(reason or "").strip()
             or choice == ASK_ABSTAIN):
         return
@@ -8713,6 +8718,33 @@ def _ask_need_reason(rec: Dict[str, Any], choice: str, reason: Optional[str], *,
     if rec.get("require_reason"):
         raise FlowError(f"{rec['id']} needs a reason with the answer: say what you looked at "
                         f"to choose {choice!r}")
+
+
+def _option_input_check(options: List[Dict[str, Any]], choice: str, reason: Optional[str],
+                        where: str) -> None:
+    """Refuse ``choice`` with no text when its option declares ``input:
+    required`` (frontend.OPTION_INPUTS, claunch-9wghc). Applies to every
+    caller, a person included: the declaration says the next step reads the
+    text, so an answer without it could only be sent back."""
+    for opt in options or []:
+        if str(opt.get("name") or "").lower() != str(choice or "").lower():
+            continue
+        if opt.get("input") == "required" and not str(reason or "").strip():
+            what = opt.get("input_label") or "the text this option needs"
+            raise FlowError(f"{where}: option {opt.get('name')!r} needs input with the answer "
+                            f"(the reason): {what}")
+        return
+
+
+def option_view(opt: Dict[str, Any]) -> Dict[str, Any]:
+    """An option's ``input`` / ``input_label`` for status payloads -- only the
+    keys it declares, so a payload for an older chart is unchanged."""
+    out: Dict[str, Any] = {}
+    if opt.get("input"):
+        out["input"] = opt["input"]
+    if opt.get("input_label"):
+        out["input_label"] = opt["input_label"]
+    return out
 
 
 def _ask_resolve(r: Run, rec: Dict[str, Any], decision: str, *, by: str,
@@ -9033,7 +9065,8 @@ def _describe_ask(r: Run, iid: str, node: ir.Node, rec: Dict[str, Any],
         "title": node.get("title"), "ask": rec["id"], "kind": rec.get("kind"),
         "prompt": rec.get("prompt"),
         "task_prompt": node_prompt(r, node, env, _src_of(r, iid)),
-        "options": [{"name": o["name"], "description": o.get("description") or ""}
+        "options": [{"name": o["name"], "description": o.get("description") or "",
+                     **option_view(o)}
                     for o in _ask_choices(rec)],
         "resolution": rec.get("resolution"), "urgent": bool(rec.get("urgent")),
         "criteria": [str(c) for c in (rec.get("criteria") or [])],

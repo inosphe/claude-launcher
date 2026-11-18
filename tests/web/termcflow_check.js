@@ -109,12 +109,14 @@ new Function(
      "sessCflowGated", "sessCflowLabel", "sessCflowGateStep", "fmtOpensAt",
      "sessionCategory", "gateWakeNote",
      "sessionInfoTooltip",
-     "termCflowAnswers", "termCflowQuestion", "cf2LimitPresses", "termCflow2Answers",
+     "termCflowAnswers", "termCflowQuestion", "cf2LimitPresses", "cf2OptionInput", "termCflow2Answers",
      "termCflow2Question", "sessionLineOnPage", "runGateKindWord", "termCflowView", "pressGateAnswer", "renderTermCflow",
      "personGateRecords", "railOpenedSecs", "gateFeedPartialNote", "runGateFeed",
      "gateSessionState",
      "gateSessionLink", "gateSessionStateSet", "refreshGateSessionStates"]
-    .map(slice).join("\n") + `
+    .map(slice).join("\n") + "\n"
+  // the option-input label constant is a one-line const beside cf2OptionInput (claunch-9wghc)
+  + src.match(/^const CF2_WORKTREE_INPUT = .*;$/m)[0] + `
 // Which poll's last answer was partial (claunch-3jw1i); app.js declares it
 // beside gateFeedPartialNote, outside any function the slicer can take.
 const gateFeedPartial = new Set();
@@ -224,6 +226,7 @@ function cf2NodePane() { return pageEl("div"); }
 function cf2QuestionView() { return pageEl("div"); }
 function cf2MovePlanView() { return pageEl("div"); }
 function cf2AnswerHeld() { return ""; }
+function cf2OptionInput() { return { need: "", label: "" }; }
 function cf2AnswerLegend() { return pageEl("div"); }
 function cf2AskLegendItems() { return []; }
 function cf2AskWhy() { return []; }

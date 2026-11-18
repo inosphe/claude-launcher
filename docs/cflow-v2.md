@@ -329,6 +329,19 @@ ask:
   | 승인(`options` 없음) | `approve`, `decline` | `approve`면 작업이 활성화된다. `decline`이면 작업이 `on_decline` 결과(기본 `declined`)로 끝난다 |
   | 결정(`options` 있음) | 옵션 이름 | 작업이 그 옵션의 `outcome`(기본은 옵션 이름)으로 끝난다. 값은 `{decision, reason, by, ask}` |
 
+- 옵션의 입력 선언(claunch-9wghc): 결정 ask의 옵션과 `choose`의 옵션은
+  `input: required | optional`과 `input_label: "<입력창 안내문>"`을 가질 수 있다.
+  `input`은 그 옵션을 고르는 답이 함께 보내는 글(답의 `reason`)을 다음 단계가
+  읽는다는 선언이다.
+  - `required`: 사유가 비어 있는 답을 런이 거절한다. 사람의 답도 거절한다. 이것이
+    「사람은 사유 없이 답해도 된다」(2.11)의 유일한 예외다. 이 옵션을 고르면 대시보드의
+    알림 카드와 스레드 카드가 보내기 전에 입력창을 띄운다. 터미널 빠른 선택과 run
+    페이지도 사유 칸을 채워야 보낸다.
+  - `optional`: 글을 줄 수도 있고 비워 둘 수도 있다. 카드는 입력창 없이 바로 보낸다.
+  - `input_label`은 입력창에 보이는 한 줄이다. `input` 없이 쓰면 컴파일 오류다.
+  - status 페이로드(`asks[].options[]`, `choices[].options[]`, 대시보드 rail,
+    `thread_ask gate=`의 옵션)는 선언된 키만 싣는다. 선언하지 않은 옵션은 전과 같다.
+
 - `on_decline`의 대응: v2에는 goto가 없으므로 `on_decline`은 노드 라벨 대신 결과
   이름을 받는다. 작업 이름은 조합자 매핑이 아니어서 `on`을 붙일 수 없으므로, 거절된
   작업은 그 결과로 끝나고 감싸는 `try`의 `catch`(또는 감싸는 조합자의 `on`)가 그

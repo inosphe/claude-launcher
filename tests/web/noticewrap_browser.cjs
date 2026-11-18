@@ -42,7 +42,7 @@ const server = http.createServer((req, res) => {
 });
 
 // The question of the reported screenshot: a round-end decision with five
-// answers a card can press and one that needs a reason (left to the session).
+// answers a card can press, one of them needing text (it opens the card input box, claunch-9wghc).
 // The step is `closure-choice` — the same shape of question and still one
 // that raises a card; the two closing questions (end-decision,
 // release-decision) went quiet on 2026-11-12 and draw none.

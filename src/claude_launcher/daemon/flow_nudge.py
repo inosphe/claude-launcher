@@ -149,7 +149,9 @@ def v2_presses(entry: dict, answer: dict) -> list:
     (cflow2_web ``_rail_answers``): ``{label, path, body}`` each, the same
     endpoint and body the terminal strip posts (app.js ``termCflow2Answers``).
     ``reason_required`` marks the press that needs text from the person:
-    ``reframe``, as on the strip. ``require_reason`` is the agent's
+    ``reframe``, as on the strip, and an option declaring ``input: required``
+    (claunch-9wghc, which also sets ``reason_optional`` for ``input:
+    optional`` and carries ``input_label``). ``require_reason`` is the agent's
     constraint -- a person may answer without it (docs 2.11), so it marks
     nothing. ``reason_optional`` marks one whose reason the driver reads. A
     halt and an acceptance hold have none -- the dashboard has no endpoint
@@ -176,8 +178,13 @@ def v2_presses(entry: dict, answer: dict) -> list:
                       "body": {**body, "decision": name, "reason": ""}} if kind == "ask" else
                      {"label": name, "path": "/api/cflow2/select",
                       "body": {**body, "option": name, "reason": ""}})
-            if kind == "ask" and name == "reframe":
+            need = o.get("input") if isinstance(o, dict) else None
+            if (kind == "ask" and name == "reframe") or need == "required":
                 press["reason_required"] = True
+            elif need == "optional":
+                press["reason_optional"] = True
+            if isinstance(o, dict) and o.get("input_label"):
+                press["input_label"] = o["input_label"]
             if kind == "ask" and answer.get("recommended") == name:
                 press["recommended"] = True
             out.append(press)
@@ -217,7 +224,9 @@ def v2_gates(entry: dict) -> list:
             # a reader of these gates can tell a door from a stop.
             "optional": bool(a.get("optional")),
             "criteria": [str(c) for c in (a.get("criteria") or [])],
-            "options": [{"name": o.get("name"), "description": o.get("description") or ""}
+            "options": [{"name": o.get("name"), "description": o.get("description") or "",
+                         **({"input": o["input"]} if o.get("input") else {}),
+                         **({"input_label": o["input_label"]} if o.get("input_label") else {})}
                         for o in a.get("options") or [] if isinstance(o, dict)],
             "presses": v2_presses(entry, a),
         })

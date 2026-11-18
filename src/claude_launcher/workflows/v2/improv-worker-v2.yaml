@@ -1564,8 +1564,9 @@ nodes:
 
         - current: 현재 위치에서 진행한다. 이슈에 선택과 축별 결과를 기록한다.
         - new-worktree: 선택한 저장소에서 새 워크트리와 브랜치를 만든다.
-          응답 사유에 대상 저장소의 절대 경로만 적는다. 경로가 비었거나
-          유효하지 않으면 생성하지 않고 다시 묻는다.
+          응답 사유에 대상 저장소의 경로만 적는다(절대 경로, 또는 `~`로
+          시작하는 홈 기준 경로). 사유 없이는 이 선택이 받아들여지지 않는다.
+          경로가 유효하지 않으면 생성하지 않고 다시 묻는다.
         - retry: 검사를 다시 한다. 불합치 또는 판정 불가면 다시 묻는다.
         - stop: 이 회차의 작업을 중단하고 미완료 상태로 둔다.
 
@@ -1579,7 +1580,10 @@ nodes:
       otherwise: human
       options:
         current: {outcome: current, description: 현재 작업 위치에서 진행하고 불합치와 선택을 기록한다}
-        new-worktree: {outcome: relocate, description: 지정한 저장소에 새 워크트리와 브랜치를 만든다 — 사유에 저장소 절대 경로를 적는다}
+        # input: required -- 경로 없는 답은 런이 거절하고, 알림·스레드 카드가
+        # 보내기 전에 입력창을 띄운다(claunch-9wghc).
+        new-worktree: {outcome: relocate, description: 지정한 저장소에 새 워크트리와 브랜치를 만든다 — 사유에 저장소 경로를 적는다,
+                       input: required, input_label: "새 워크트리를 만들 저장소 경로 (절대 경로 또는 ~/...)"}
         retry: {outcome: retry, description: 작업 위치를 다시 검사한다}
         stop: {outcome: stopped, description: 이번 회차의 작업을 중단한다}
     prompt: 사용자의 선택을 기다린다.
@@ -1611,8 +1615,10 @@ nodes:
     title: 선택한 저장소에 새 작업 워크트리 준비
     prompt: |
       사용자가 새 워크트리를 선택했다. 대상 저장소는 직전 선택의 사유
-      `${result['workspace-gate'].value.reason}`에 적힌 절대 경로다.
-      경로가 비었거나 모호하거나 존재하는 Git 저장소가 아니면 아무것도
+      `${result['workspace-gate'].value.reason}`에 적힌 경로다. 앞뒤 공백을
+      떼고, `~`로 시작하면 홈 디렉터리로 펼쳐 읽는다(`~/x` → `$HOME/x`) —
+      다음 단계의 검증(`claunch workspace activate`)도 같은 규칙으로 읽는다.
+      펼친 경로가 절대 경로가 아니거나, 모호하거나 존재하는 Git 저장소가 아니면 아무것도
       생성하지 않고 retry를 반환한다. 런 저장 위치와 이슈 보드 위치는
       이동하지 않는다.
 

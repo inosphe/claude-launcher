@@ -187,6 +187,10 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 - ask의 `options`가 `approve`/`decline` 두 개면 쓰레드 `type`은 `approve`(승인/거절 버튼), 그 밖에는
   `choice`다. 선택지가 1개거나 10개를 넘거나 이름이 300자를 넘으면 쓰레드 카드로 그릴 수 없으므로 400으로
   거절하고 런 패널에서 답하라고 알린다.
+- 옵션이 `input: required`를 선언하면(claunch-9wghc, `docs/cflow-v2.md`의 「옵션의 입력 선언」) 카드의 그 버튼은
+  덧붙일 말 칸이 비어 있을 때 보내지 않고 칸 아래에 `input_label`을 안내한다. 서버도
+  `threads_api._gate_answer_check`에서 같은 경우를 400으로 거절하고, 런(`runtime._option_input_check`)도
+  사람의 답이라도 받지 않는다. `optional`은 칸이 비어도 보낸다.
 - 다루지 않는 게이트: move 요청, loop/visit limit. 각자의 런 페이지 조작으로 답한다.
 - 데몬 코드 변경이므로 라이브 대시보드에서의 확인은 데몬 재기동 뒤에 가능하다(재기동은 사용자 명령).
 

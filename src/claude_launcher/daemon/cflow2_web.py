@@ -1495,7 +1495,8 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
             # so, and its age reads as how long the door has been open
             # rather than how long the person has held the run.
             "optional": bool(c.get("optional")),
-            "options": [{"name": o.get("name"), "description": o.get("description") or ""}
+            "options": [{"name": o.get("name"), "description": o.get("description") or "",
+                         **runtime.option_view(o)}
                         for o in c.get("options") or []],
             **_rail_opened(c.get("opened_at")),
             **_rail_closes(c.get("closes_at")),
@@ -1527,7 +1528,8 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
             "prompt_md": _rail_markdown(a.get("question_text") or a.get("prompt")
                                         or a.get("title")),
             "require_reason": bool(a.get("require_reason")),
-            "options": [{"name": o.get("name"), "description": o.get("description") or ""}
+            "options": [{"name": o.get("name"), "description": o.get("description") or "",
+                         **runtime.option_view(o)}
                         for o in a.get("options") or []]
             or [{"name": runtime.ASK_APPROVE, "description": "enter the task"},
                 {"name": runtime.ASK_DECLINE, "description": "the task finishes declined"}],
