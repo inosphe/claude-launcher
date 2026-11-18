@@ -53,7 +53,6 @@ def _flow(*, pre=False, seed_gate=None):
     return {
         "cflow": 2, "name": "reviewer-reuse-probe",
         "data": data,
-        "fragments": {"reviewer-reuse-ask": doc["fragments"]["reviewer-reuse-ask"]},
         "nodes": nodes,
         "procedures": {name: doc["procedures"][name]
                        for name in ("reviewer-reuse", "reviewer-remember")},
@@ -124,6 +123,8 @@ def test_a_found_sibling_or_ancestor_opens_the_person_gate(tmp_path, relation):
     assert "`s10-rev`" in ask["prompt"]
     assert f"`{relation}`" in ask["prompt"]
     assert "고아" not in ask["prompt"].split("## 선택지")[0]
+    # the body is the card's own text: an ask prompt does not expand ${frag:}
+    assert "${" not in ask["prompt"]
     # nobody but a person answers it
     assert ask["asked"] == [] and ask["route"] == []
 
@@ -135,6 +136,7 @@ def test_an_orphan_is_named_on_the_card(tmp_path):
     assert ask["label"] == "reviewer-reuse-gate-orphan"
     assert "**이 리뷰어는 고아다**" in ask["prompt"]
     assert "`s7`" in ask["prompt"]
+    assert "`s10-rev`" in ask["prompt"] and "${" not in ask["prompt"]
 
 
 def test_accept_goes_on_and_is_remembered(tmp_path):
@@ -143,15 +145,15 @@ def test_accept_goes_on_and_is_remembered(tmp_path):
     st = asks.human_approve(st["asks"][0]["instance"], decision="accept", nudge_fn=lambda *a: None,
                             now=T0 + 2, **r.kw)
     assert r.labels(st) == ["after"]
-    assert r.data()["reviewer_gate"] == {"reviewer": "s10-rev", "decision": "accept"}
+    assert r.data()["reviewer_gate"] == {"accepted": "s10-rev"}
 
 
 def test_an_accepted_reviewer_is_not_asked_again_in_the_run(tmp_path):
-    r = Run(tmp_path, seed_gate={"reviewer": "s10-rev", "decision": "accept"})
+    r = Run(tmp_path, seed_gate={"accepted": "s10-rev"})
     st = r.ensure(SIBLING)
     assert r.labels(st) == ["after"]
     # another reviewer is asked about
-    r2 = Run(tmp_path / "b", seed_gate={"reviewer": "s10-rev", "decision": "accept"})
+    r2 = Run(tmp_path / "b", seed_gate={"accepted": "s10-rev"})
     st = r2.ensure({**SIBLING, "reviewer": "s11-rev"})
     assert st["asks"][0]["label"] == "reviewer-reuse-gate"
 
@@ -162,7 +164,7 @@ def test_silence_is_accept_but_is_not_remembered(tmp_path):
     assert r.status(now=T0 + 200).get("asks")
     st = r.status(now=T0 + 1 + 301)
     assert r.labels(st) == ["after"]
-    assert r.data()["reviewer_gate"] == {"reviewer": None, "decision": None}
+    assert r.data()["reviewer_gate"] == {"accepted": None}
 
 
 def test_reject_spawns_a_child_reviewer(tmp_path):
@@ -175,7 +177,7 @@ def test_reject_spawns_a_child_reviewer(tmp_path):
                         {"code": 0, "reviewer": "s99", "relation": "descendant"},
                         now=T0 + 3, **r.kw)
     assert r.labels(st) == ["after"]
-    assert r.data()["reviewer_gate"]["decision"] is None
+    assert r.data()["reviewer_gate"]["accepted"] is None
 
 
 def test_on_the_pre_review_path_the_new_child_is_bound_to_pre_review(tmp_path):

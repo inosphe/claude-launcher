@@ -272,7 +272,9 @@ def test_the_requests_stand_before_plan_wait_and_the_approval_gate():
     body = v2["procedures"]["item"]["body"]
     ensure = body[0]
     assert ensure["cond"][0]["if"] == "$data.inputs.initial_reviewer == true"
-    assert ensure["cond"][0]["then"] == {"seq": ["reviewer-ensure"], "bind": "pre_review"}
+    # claunch-7yo1g: a found sibling's or ancestor's reviewer is asked about next
+    assert ensure["cond"][0]["then"] == [{"seq": ["reviewer-ensure"], "bind": "pre_review"},
+                                         {"call": "reviewer-reuse", "with": {"pre": True}}]
     loop = body[1]
     assert loop["id"] == "plan-work"
     plan = loop["loop"]["do"][0]["cond"][1]["else"]
