@@ -1028,6 +1028,35 @@ TOOLS = [
         },
     },
     {
+        "name": "human_steps",
+        "description": (
+            "Read a Fleet launch's human steps (claunch-f92qg) -- today the "
+            "milestone's 「한 판 확인」 play check -- as the one record the "
+            "dashboard's Fleet card draws: integration branch and HEAD, master "
+            "HEAD, closed and split scopes, the check items, the build state "
+            "('not-run' is never a pass), the landing mode, the approval and "
+            "the result (landed sha, or LAND FAILED and why). No arguments: "
+            "every launch's steps. 'launch': that launch's. 'launch' + "
+            "'check': one step. Add 'post': true to post the step as an "
+            "approval card into your session's thread (once per step and "
+            "HEADs; refused when nothing awaits a person). There is no way "
+            "to approve or report a problem here: approval is a person's, "
+            "pressed on the dashboard's Fleet card behind the login; this "
+            "tool, the shell CLI and any token-authenticated call are "
+            "refused there. Closing the check chore approves nothing."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "launch": {"type": "string", "description": "a fleet launch id (fl-...)"},
+                "check": {"type": "string", "description": "the check chore's issue id"},
+                "post": {"type": "boolean",
+                         "description": "with launch + check: post the approval card"},
+            },
+            "required": [],
+        },
+    },
+    {
         "name": "fleet_proposal_withdraw",
         "description": (
             "Take back one of your pending Fleet launch proposals "
@@ -1540,6 +1569,8 @@ def call_tool(name: str, args: dict) -> dict:
         return _resume_session(args)
     if name == "fleet_propose":
         return _fleet_propose(args)
+    if name == "human_steps":
+        return _human_steps(args)
     if name == "fleet_proposal_withdraw":
         rid = str(args.get("proposal") or "").strip()
         if not rid:
@@ -1845,6 +1876,24 @@ def _resume_session(args: dict) -> dict:
         "a '[claunch resume-request <id>]' block."
     )
     return reply
+
+
+def _human_steps(args: dict) -> dict:
+    """Read the human steps, or post one as a card. Never approves: the
+    approve route answers 403 to every token caller (claunch-f92qg)."""
+    lid = str(args.get("launch") or "").strip()
+    check = str(args.get("check") or "").strip()
+    if args.get("post"):
+        if not (lid and check):
+            raise MeshMcpError("'post' needs 'launch' and 'check'")
+        return _client().post(f"/api/fleet/launches/{quote(lid, safe='')}/human-steps/"
+                              f"{quote(check, safe='')}/card", {"session": _session()})
+    if check and not lid:
+        raise MeshMcpError("'check' needs 'launch'")
+    if not lid:
+        return _client().get("/api/fleet/human-steps")
+    base = f"/api/fleet/launches/{quote(lid, safe='')}/human-steps"
+    return _client().get(base + (f"/{quote(check, safe='')}" if check else ""))
 
 
 def _fleet_propose(args: dict) -> dict:

@@ -187,6 +187,20 @@ def _cmd_confirm(args) -> int:
 
 
 @_run
+def _cmd_check(args) -> int:
+    """The play check's request record (read only). There is no verb that
+    approves: approval is a person's, on the dashboard's Fleet card."""
+    rec = milestone.check_request(_board(args), args.spec)
+    if rec is None:
+        raise milestone.MilestoneError(f"milestone {args.spec} has no play check")
+    _emit(args, {"ok": True, "step": rec, "approve": milestone.APPROVE_WHERE},
+          f"{rec['check']}: {rec['state']} — 통합 {rec['integration_head'][:12] or '-'} · "
+          f"master {rec['master_head'][:12] or '-'} · build {rec['build']['state']}\n"
+          f"{milestone.APPROVE_WHERE}")
+    return 0
+
+
+@_run
 def _cmd_planner(args) -> int:
     board = _board(args)
     if not args.set:
@@ -316,6 +330,9 @@ def register(sub) -> None:
                                   "confirm or done")
     s.add_argument("--concurrency", type=int, default=milestone.DEFAULT_CONCURRENCY)
     verb("ready", _cmd_ready, "the fixed ready query (direct children only)")
+    verb("check", _cmd_check, "the play check's request record: HEADs, build, scopes, "
+                              "approval and result (read only; approval is the dashboard "
+                              "Fleet card's)")
     s = verb("assign", _cmd_assign, "give one ready scope to one worker")
     s.add_argument("scope")
     s.add_argument("--to", required=True,

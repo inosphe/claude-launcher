@@ -16,7 +16,9 @@ Decisions (plan of s6451-aj, approved by the user in th-dbcdf0 m-d3d9b866):
   Reordering and removing leave nothing on any board.
 - d-pick: the daemon picks the next row when the running one's milestone is
   finished (``milestone.state`` answers ``next == "done"``: every scope and
-  the human check closed), checked every :data:`TICK_SECONDS`. A person can
+  the human check closed -- and, since claunch-f92qg, not a check closed
+  with no approval record and nothing landed), checked every
+  :data:`TICK_SECONDS`. A person can
   also move on by hand (:meth:`MilestoneQueue.advance`) when a scheduler
   stopped without closing its epic.
 - d-auto: the turn ends in a proposal, never in a launch.

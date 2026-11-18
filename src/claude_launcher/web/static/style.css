@@ -13807,6 +13807,18 @@ body[data-page="timeline"] #notice-head { display: none; }
 .fl-launch-row { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; text-align: left; margin: 0 0 6px; }
 .fl-launch-row.fl-on { border-color: var(--fl-accent); }
 .fl-st-block { margin: 14px 0 0; }
+/* The human step card (claunch-f92qg): the play check a person approves. */
+.fl-hstep { padding: 10px 12px; border: 1px solid var(--fl-accent); border-radius: 9px; }
+.fl-hs-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 10px; font-size: 12.5px; margin: 6px 0; }
+.fl-hs-fact { display: contents; }
+.fl-hs-fact code { overflow-wrap: anywhere; }
+.fl-hs-items { margin: 6px 0; padding-left: 18px; font-size: 12.5px; }
+.fl-hs-result { font-weight: 650; color: color-mix(in srgb, var(--fl-worker) 70%, var(--fl-text)); }
+.fl-hs-warn { color: color-mix(in srgb, var(--fl-bad) 70%, var(--fl-text)); font-size: 12px; }
+.fl-hs-text { flex: 1 1 220px; min-height: 44px; font: inherit; font-size: 12.5px; }
+.fl-hs-landed { border-color: var(--fl-worker); color: color-mix(in srgb, var(--fl-worker) 70%, var(--fl-text)); }
+.fl-hs-land-failed, .fl-hs-closed-unapproved { border-color: var(--fl-bad); color: color-mix(in srgb, var(--fl-bad) 70%, var(--fl-text)); }
+.fl-hs-approved { border-color: var(--fl-accent); color: color-mix(in srgb, var(--fl-accent) 70%, var(--fl-text)); }
 .fl-st-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .fl-st-table th, .fl-st-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--fl-border); vertical-align: top; }
 .fl-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }

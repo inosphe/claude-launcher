@@ -237,10 +237,20 @@ def test_enqueue_route_imports_the_head_and_files_its_proposal(home, tmp_path):
         got = await (await client.get("/api/fleet/milestone-queue")).json()
         assert [x["name"] for x in got["rows"]] == [NAME]
         assert got["wait"] == f"{NAME} 진행 중 — 범위 0/2 닫힘, next assign"
-        # Every scope and the check closed: the next tick finishes the row.
+        # Every scope and the check closed with no approval: not finished
+        # (closing the check approves nothing, claunch-f92qg).
+        board.add("check", type="chore", parent="E", labels=["human"],
+                  ref=f"spec:{NAME}:check")
+        board.rows["check"]["labels"] = [f"spec:{NAME}", "human"]
         for row_ in board.rows.values():
             if row_["id"] != "E":
                 row_["status"] = "closed"
+        await app["milestone_queue_tick"]()
+        got = await (await client.get("/api/fleet/milestone-queue")).json()
+        assert got["rows"][0]["status"] == "running"
+        assert "승인 기록 없음" in got["wait"]
+        # Landed (MILESTONE ON MASTER on the epic): the next tick finishes the row.
+        board.comment("E", "MILESTONE ON MASTER\n- master: " + "c" * 40)
         await app["milestone_queue_tick"]()
         got = await (await client.get("/api/fleet/milestone-queue")).json()
         assert got["rows"][0]["status"] == "done"

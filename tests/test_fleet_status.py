@@ -443,3 +443,247 @@ def test_the_members_route_answers_the_map(home):
         got = (await r.json())["members"]
         assert {n: m["role"] for n, m in got.items()} == {"sched": "scheduler", "w1": "worker"}
     _serve(scenario, _deps(_board_with("http://127.0.0.1:9"), "x"), [])
+
+
+# --------------------------------------------------------------------------- #
+# human steps: the play check approved on the Fleet card (claunch-f92qg)
+# --------------------------------------------------------------------------- #
+
+H1, H2 = "1" * 40, "2" * 40
+M1, M2 = "a" * 40, "b" * 40
+
+
+def _check_board(build="build not run (the epic records no build_command)"):
+    b = milestone_board(scopes=("s1",))
+    b.rows["s1"]["status"] = "closed"
+    b.rows["check"]["description"] = "- 첫 판을 끝까지 한다\n- 저장·불러오기"
+    b.comment("check", f"CONFIRM REQUESTED @ {H1}\n- build: {build}")
+    return b
+
+
+def _step_deps(b, now):
+    d = _deps(b, "x")
+    d["heads"] = lambda _planner, _mode: dict(now, error="")
+    return d
+
+
+@web.middleware
+async def _auth_as(request, handler):
+    """The daemon's auth middleware, reduced: ``X-Test-Auth: cookie`` is a
+    dashboard login, anything else a bearer token."""
+    request[actors.AUTH_VIA_KEY] = ("cookie" if request.headers.get("X-Test-Auth") == "cookie"
+                                    else "token")
+    return await handler(request)
+
+
+def _serve_steps(scenario, deps):
+    async def go():
+        app = web.Application(middlewares=[_auth_as])
+        app["fleet_status_deps"] = deps
+        fleet_api.install(app, board=deps["board"])
+        async with TestClient(TestServer(app)) as client:
+            await scenario(client)
+    asyncio.run(go())
+
+
+COOKIE = {"X-Test-Auth": "cookie"}
+
+
+def test_the_status_payload_and_the_steps_route_carry_one_record(home):
+    b = _check_board()
+    now = {"integration_head": H1, "master_head": M1}
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    out = fleet_status.build(rec, preset=fleet.get_preset("milestone")[0], **_step_deps(b, now))
+    [step] = out["human_steps"]
+    assert step["state"] == "awaiting" and step["launch"] == rec["id"]
+    assert step["items"] == ["첫 판을 끝까지 한다", "저장·불러오기"]
+    assert step["build"]["state"] == "not-run" and step["landing_mode"] == "local"
+    assert (step["integration_head"], step["master_head"]) == (H1, M1)
+
+    async def scenario(client):
+        lst = await (await client.get(f"/api/fleet/launches/{rec['id']}/human-steps")).json()
+        one = await (await client.get(
+            f"/api/fleet/launches/{rec['id']}/human-steps/check")).json()
+        every = await (await client.get("/api/fleet/human-steps")).json()
+        # The card (status), the list, the detail and every-launch read one record.
+        assert lst["steps"] == [step] and one["step"] == step and every["steps"] == [step]
+        assert (await client.get(
+            f"/api/fleet/launches/{rec['id']}/human-steps/nope")).status == 404
+    _serve_steps(scenario, _step_deps(b, now))
+
+
+def test_only_the_dashboard_cookie_approves_and_the_server_names_the_person(home):
+    b = _check_board()
+    now = {"integration_head": H1, "master_head": M1}
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    url = f"/api/fleet/launches/{rec['id']}/human-steps/check/approve"
+    body = {"head": H1, "master": M1, "build_not_run_ok": True, "by": "s9"}
+
+    async def scenario(client):
+        # A bearer token (a shell, the MCP server, an agent session's CLI).
+        r = await client.post(url, json=body)
+        assert r.status == 403 and milestone.APPROVE_WHERE in (await r.json())["error"]
+        # A declared agent or cflow actor, even with the cookie.
+        for kind in (actors.AGENT, actors.CFLOW):
+            r = await client.post(url, json=body, headers={
+                **COOKIE, actors.HEADER: actors.header_value(kind, "s9")})
+            assert r.status == 403
+        assert not any(c.startswith("CONFIRM APPROVED") for c in b.rows["check"]["comments"])
+        r = await client.post(url, json=body, headers=COOKIE)
+        assert r.status == 200, await r.text()
+        got = await r.json()
+        assert got["again"] is False and got["step"]["state"] == "approved"
+        # The double click: the same approval, one record.
+        r2 = await (await client.post(url, json=body, headers=COOKIE)).json()
+        assert r2["again"] is True and r2["approval"] == got["approval"]
+    _serve_steps(scenario, _step_deps(b, now))
+    approved = [c for c in b.rows["check"]["comments"] if c.startswith("CONFIRM APPROVED")]
+    assert len(approved) == 1
+    assert f"- by: {fleet_status.DASHBOARD_PERSON}" in approved[0] and "s9" not in approved[0]
+
+
+def test_moved_heads_are_a_409_with_the_new_heads_and_build_not_run_needs_the_second_ok(home):
+    b = _check_board()
+    now = {"integration_head": H1, "master_head": M2}  # only master moved
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    url = f"/api/fleet/launches/{rec['id']}/human-steps/check/approve"
+
+    async def scenario(client):
+        r = await client.post(url, json={"head": H1, "master": M1, "build_not_run_ok": True},
+                              headers=COOKIE)
+        got = await r.json()
+        assert r.status == 409 and got["stale"] is True
+        assert got["current"] == {"integration_head": H1, "master_head": M2}
+        assert "다시 확인해 주세요" in got["error"]
+        r = await client.post(url, json={"head": H1, "master": M2}, headers=COOKIE)
+        assert r.status == 409 and "build was not run" in (await r.json())["error"]
+        assert (await client.post(url, json={}, headers=COOKIE)).status == 400
+    _serve_steps(scenario, _step_deps(b, now))
+    assert not any(c.startswith("CONFIRM APPROVED") for c in b.rows["check"]["comments"])
+
+
+def test_a_problem_from_the_card_splits_a_scope_and_only_a_person_reports_it(home):
+    b = _check_board()
+    now = {"integration_head": H1, "master_head": M1}
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    url = f"/api/fleet/launches/{rec['id']}/human-steps/check/problem"
+
+    async def scenario(client):
+        assert (await client.post(url, json={"text": "x"})).status == 403
+        r = await client.post(url, json={"text": "2판에서 멈춘다"}, headers=COOKIE)
+        assert r.status == 200, await r.text()
+        new = (await r.json())["scope"]
+        assert new in b.rows["check"]["blocked_by"]
+        step = (await (await client.get(
+            f"/api/fleet/launches/{rec['id']}/human-steps/check")).json())["step"]
+        assert step["state"] == "scopes-open" and new in step["scopes"]["split"]
+    _serve_steps(scenario, _step_deps(b, now))
+
+
+def test_through_the_real_daemon_a_token_is_refused_and_the_cookie_approves(home):
+    """The daemon's own auth: the bearer token every session and the MCP
+    server hold cannot approve; the dashboard login cookie can."""
+    import time
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+    from claude_launcher.daemon.mesh import MeshManager
+    b = _check_board()
+    now = {"integration_head": H1, "master_head": M1}
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    url = f"/api/fleet/launches/{rec['id']}/human-steps/check/approve"
+    body = {"head": H1, "master": M1, "build_not_run_ok": True}
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        app = build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=MeshManager(mgr))
+        app["fleet_status_deps"] = _step_deps(b, now)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        app["cookie_sessions"].add("dash-cookie")
+        try:
+            bearer = {"Authorization": "Bearer sekrit"}
+            r = await client.post(url, json=body, headers=bearer)
+            assert r.status == 403, await r.text()
+            r = await client.post(url, json=body, headers={
+                **bearer, actors.HEADER: actors.header_value(actors.AGENT, "s9")})
+            assert r.status == 403
+            # Reading is open to the token (the MCP tools read the same record).
+            r = await client.get(f"/api/fleet/launches/{rec['id']}/human-steps", headers=bearer)
+            assert r.status == 200 and (await r.json())["steps"][0]["state"] == "awaiting"
+            r = await client.post(url, json=body,
+                                  headers={"Cookie": f"{app['cookie_name']}=dash-cookie"})
+            assert r.status == 200, await r.text()
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+    asyncio.run(run())
+    assert sum(c.startswith("CONFIRM APPROVED") for c in b.rows["check"]["comments"]) == 1
+
+
+class _FakeDaemonClient:
+    def __init__(self):
+        self.calls = []
+
+    def post(self, path, body=None, **kw):
+        self.calls.append(("POST", path, body))
+        return {"ok": True}
+
+    def get(self, path, **kw):
+        self.calls.append(("GET", path, None))
+        return {"steps": []}
+
+
+def test_the_mcp_tool_reads_and_posts_a_card_and_has_no_way_to_approve(home, monkeypatch):
+    from claude_launcher import mesh_mcp
+    fake = _FakeDaemonClient()
+    monkeypatch.setattr(mesh_mcp, "_client", lambda: fake)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    mesh_mcp.call_tool("human_steps", {})
+    mesh_mcp.call_tool("human_steps", {"launch": "fl-1"})
+    mesh_mcp.call_tool("human_steps", {"launch": "fl-1", "check": "chk"})
+    mesh_mcp.call_tool("human_steps", {"launch": "fl-1", "check": "chk", "post": True})
+    assert fake.calls == [
+        ("GET", "/api/fleet/human-steps", None),
+        ("GET", "/api/fleet/launches/fl-1/human-steps", None),
+        ("GET", "/api/fleet/launches/fl-1/human-steps/chk", None),
+        ("POST", "/api/fleet/launches/fl-1/human-steps/chk/card", {"session": "s1"})]
+    # Whatever arguments it is given, no call reaches approve or problem.
+    for args in ({"launch": "fl-1", "check": "chk", "approve": True},
+                 {"launch": "fl-1", "check": "chk/approve"}):
+        mesh_mcp.call_tool("human_steps", args)
+    assert not any(p.endswith(("/approve", "/problem")) for _m, p, _b in fake.calls)
+    assert fake.calls[-1][1] == "/api/fleet/launches/fl-1/human-steps/chk%2Fapprove"
+    tool = next(t for t in mesh_mcp.TOOLS if t["name"] == "human_steps")
+    assert set(tool["inputSchema"]["properties"]) == {"launch", "check", "post"}
+    assert not [t["name"] for t in mesh_mcp.TOOLS
+                if re.search(r"approv", t["name"]) and "flow" not in t["name"]]
+
+
+def test_a_card_is_posted_once_per_heads_and_only_while_a_person_is_awaited(home):
+    from claude_launcher.threads.store import ThreadStore
+    b = _check_board()
+    now = {"integration_head": H1, "master_head": M1}
+    rec = _record(launch={"inputs": {"spec": NAME}})
+    url = f"/api/fleet/launches/{rec['id']}/human-steps/check/card"
+    store = ThreadStore(home / "threads.db")
+
+    async def go():
+        app = web.Application(middlewares=[_auth_as])
+        app["fleet_status_deps"] = _step_deps(b, now)
+        app["threads"] = store
+        fleet_api.install(app, board=lambda _d: b)
+        async with TestClient(TestServer(app)) as client:
+            r = await client.post(url, json={"session": "sched"})
+            assert r.status == 200, await r.text()
+            got = await r.json()
+            assert got["posted"] is True and milestone.APPROVE_WHERE in got["note"]
+            again = await (await client.post(url, json={"session": "sched"})).json()
+            assert again["again"] is True
+            now["master_head"] = M2   # new HEADs: a new card
+            assert (await (await client.post(url, json={"session": "sched"})).json())["posted"]
+            b.comment("check", "CONFIRM LANDED ca-x " + "c" * 40)
+            b.rows["E"]["comments"].append("MILESTONE ON MASTER\n- master: " + "c" * 40)
+            r = await client.post(url, json={"session": "sched"})
+            assert r.status == 409
+    asyncio.run(go())
+    assert not any(c.startswith("CONFIRM APPROVED") for c in b.rows["check"]["comments"])

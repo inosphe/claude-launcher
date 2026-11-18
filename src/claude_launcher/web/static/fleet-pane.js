@@ -94,7 +94,7 @@ globalThis.FleetPane = (() => {
       const view = globalThis.FleetPage && globalThis.FleetPage.statusView;
       if (typeof view !== "function") box.appendChild(node("p", "wt-error", "fleet-page.js 가 없다"));
       else for (const n of view(P.status, {
-        press, refresh: () => loadStatus(), busy: P.busy, notice: P.notice,
+        press, refresh: () => loadStatus({ quiet: true }), rerender: draw, busy: P.busy, notice: P.notice,
         me: m.role === "worker" ? P.name : "",
       })) box.appendChild(n);
     }

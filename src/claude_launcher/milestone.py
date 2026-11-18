@@ -176,6 +176,22 @@ class CliBoard:
     def defer(self, issue: str) -> None:
         self.run(["defer", issue])
 
+    def create(self, title: str, *, parent: str, labels: List[str], description: str,
+               type: str = "task") -> str:
+        """A new issue under ``parent``; answers its id."""
+        data = self.run(["create", title, "--type", type, "--parent", parent,
+                         "--labels", ",".join(labels), "--description", description])
+        if isinstance(data, list):
+            data = data[0] if data else None
+        iid = str((data or {}).get("id") or "") if isinstance(data, dict) else ""
+        if not iid:
+            raise MilestoneError(f"claunch beads create {title!r}: no id in the answer")
+        return iid
+
+    def dep_add(self, issue: str, blocker: str) -> None:
+        """``issue`` waits on ``blocker`` (a blocks dependency)."""
+        self.run(["dep", "add", issue, blocker, "-t", "blocks"])
+
 
 # --------------------------------------------------------------------------- #
 # reading the milestone
@@ -784,12 +800,32 @@ def outside(board, name: str, scope: str, paths: List[str], reason: str, *,
     return {**base, "result": "recorded"}
 
 
+def _full_head(board, name: str, head: str) -> str:
+    """``head`` as the 40-digit sha the planner's repo resolves it to, so the
+    request line names the HEAD the way :func:`heads` reads it
+    (claunch-f92qg review of dbdb60f93: ``confirm --head`` takes a short
+    sha). Unchanged when it is empty or the repo cannot resolve it."""
+    head = str(head or "").strip()
+    if not head or re.fullmatch(r"[0-9a-f]{40}", head):
+        return head
+    try:
+        repo = str(planner_of(board, find_epic(board, name)["id"]).get("repo") or "")
+        if not repo:
+            return head
+        full = _git(repo, "rev-parse", "--verify", "--quiet", f"{head}^{{commit}}",
+                    check=False).stdout.strip()
+    except (MilestoneError, OSError):
+        return head
+    return full if re.fullmatch(r"[0-9a-f]{40}", full) else head
+
+
 def request_confirm(board, name: str, head: str = "") -> dict:
     """Ask for the human check once every scope is closed. Refused while any
     scope is open -- deferred and decision-wait scopes included -- and, when
     the epic records a ``build_command``, while the engine build at ``head``
     has not passed (:func:`build_line`). The request names the build: passed,
-    or ``build not run`` for an epic with no build command."""
+    or ``build not run`` for an epic with no build command. Asked again at
+    a new ``head`` (the newest request is the one the card reads)."""
     st = state(board, name)
     if st["next"] != "confirm":
         raise MilestoneError(
@@ -797,11 +833,323 @@ def request_confirm(board, name: str, head: str = "") -> dict:
             "when every scope is closed and the check is open "
             f"(deferred {st['deferred']}, decision {st['decision']}, "
             f"active {st['active']}, blocked {st['blocked']}, ready {st['ready']})")
+    head = _full_head(board, name, head)
     line = f"{CONFIRM_REQUESTED} @ {head}".rstrip(" @") + "\n" + build_line(board, name, head)
-    if not any(t.startswith(CONFIRM_REQUESTED) for t in _comments(board, st["check"])):
+    # Once per HEAD: after 「문제 있음」 the follow-up scope moves the
+    # integration HEAD, and the card must show the new HEAD's build line
+    # (claunch-f92qg). Without a head the request is made once.
+    asked = [t for t in _comments(board, st["check"]) if t.startswith(CONFIRM_REQUESTED)]
+    if not any(t.split("\n", 1)[0] == line.split("\n", 1)[0] for t in asked) \
+            and not (asked and not head):
         board.comment(st["check"], line)
         return {"check": st["check"], "requested": True}
     return {"check": st["check"], "requested": False}
+
+
+# --------------------------------------------------------------------------- #
+# the human check as a record (claunch-f92qg)
+# --------------------------------------------------------------------------- #
+#
+# A person approves the play check on the Fleet card, bound to the two HEADs
+# they looked at. Closing the chore by hand is not an approval: ``land``
+# reads the approval record, merges once per approval id, and closes the
+# chore itself when master holds the result. The board comments are the
+# record; nothing here parses a chat message.
+
+CONFIRM_APPROVED = "CONFIRM APPROVED"
+CONFIRM_LANDED = "CONFIRM LANDED"
+CONFIRM_LAND_FAILED = "CONFIRM LAND FAILED"
+CONFIRM_PROBLEM = "CONFIRM PROBLEM"
+#: The one kind of human step this module records so far. hold decisions,
+#: push pending and PR merges share the record's shape later (other kinds).
+KIND_CHECK = "milestone-check"
+#: Where a person approves. Said in every refusal a shell or a session meets.
+APPROVE_WHERE = "승인은 대시보드 Fleet 창에서만 한다(세션·MCP·셸 CLI 로는 승인할 수 없다)"
+_APPROVED_LINE = re.compile(rf"^{CONFIRM_APPROVED} (\S+)")
+_LANDED_LINE = re.compile(rf"^{CONFIRM_LANDED} (\S+) ([0-9a-f]{{40}})")
+_FAILED_LINE = re.compile(rf"^{CONFIRM_LAND_FAILED} (\S+): (.*)", re.S)
+_PROBLEM_LINE = re.compile(rf"^{CONFIRM_PROBLEM} @ (\S*) -> (\S+): (.*)", re.S)
+_REQUESTED_LINE = re.compile(rf"^{CONFIRM_REQUESTED} @ ([0-9a-f]{{7,40}})")
+_FIELD = re.compile(r"^- ([a-z ]+): (.*)$", re.M)
+
+
+class StaleHeads(MilestoneError):
+    """The HEADs a person looked at are not the ones there now. ``current``
+    holds the new ``{integration_head, master_head}``."""
+
+    def __init__(self, message: str, current: dict):
+        super().__init__(message)
+        self.current = current
+
+
+def approval_id(head: str, master: str) -> str:
+    """One id per (integration HEAD, master HEAD): approving the same pair
+    twice is the same approval."""
+    return f"ca-{head[:12]}-{master[:12]}"
+
+
+def _same_commit(a: str, b: str) -> bool:
+    """Two sha spellings (7-40 hex digits) of one commit: one is a prefix of
+    the other."""
+    a, b = a.strip().lower(), b.strip().lower()
+    return bool(a and b) and (a.startswith(b) or b.startswith(a))
+
+
+def _fields(text: str) -> Dict[str, str]:
+    return {k.strip(): v.strip() for k, v in _FIELD.findall(text)}
+
+
+def _check_records(texts: List[str]) -> dict:
+    """What the check chore's comments say: the request's HEAD and build
+    line, the approvals (oldest first), the landings and failures by
+    approval id, and the problems reported."""
+    out: dict = {"requested_head": "", "requested_build": "", "approvals": [],
+                 "landed": {}, "failed": {}, "problems": []}
+    for t in texts:
+        m = _REQUESTED_LINE.match(t)
+        if m or t.startswith(CONFIRM_REQUESTED):
+            out["requested_head"] = m.group(1) if m else out["requested_head"]
+            b = re.search(r"^- build: (.*)$", t, re.M)
+            out["requested_build"] = b.group(1).strip() if b else ""
+            continue
+        m = _APPROVED_LINE.match(t)
+        if m:
+            f = _fields(t)
+            out["approvals"].append({"id": m.group(1),
+                                     "integration_head": f.get("integration head", ""),
+                                     "master_head": f.get("master", ""),
+                                     "by": f.get("by", ""), "build": f.get("build", ""),
+                                     "mode": f.get("mode", "")})
+            continue
+        m = _LANDED_LINE.match(t)
+        if m:
+            out["landed"][m.group(1)] = m.group(2)
+            continue
+        m = _FAILED_LINE.match(t)
+        if m:
+            out["failed"][m.group(1)] = m.group(2).strip()
+            continue
+        m = _PROBLEM_LINE.match(t)
+        if m:
+            out["problems"].append({"head": m.group(1), "scope": m.group(2),
+                                    "text": m.group(3).strip()})
+    return out
+
+
+def heads(planner: dict, mode: str) -> dict:
+    """``{integration_head, master_head, error}`` now, read from the
+    planner's repo without fetching. ``error`` names what could not be read
+    (the heads are then empty)."""
+    repo = str(planner.get("repo") or "")
+    branch = str(planner.get("integration_branch") or "")
+    out = {"integration_head": "", "master_head": "", "error": ""}
+    try:
+        if not (repo and branch):
+            raise MilestoneError("planner: repo and integration_branch are required")
+        sha = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}",
+                   check=False).stdout.strip()
+        if not sha:
+            raise MilestoneError(f"{repo}: no refs/heads/{branch}")
+        out["integration_head"] = sha
+        out["master_head"] = base_master(planner, mode, fetch=False)["sha"]
+    except (MilestoneError, OSError) as exc:
+        out["error"] = str(exc)
+    return out
+
+
+def _build_state(line: str) -> str:
+    """``passed`` / ``not-run`` / ``unknown`` from the request's build line.
+    ``build not run`` is never read as a pass."""
+    if line.startswith("passed"):
+        return "passed"
+    if line.startswith("build not run"):
+        return "not-run"
+    return "unknown"
+
+
+def _check_items(description: str) -> List[str]:
+    """The check's items: the chore body's list lines, as written."""
+    return [re.sub(r"^\s*(?:[-*]|\d+[.)])\s+(?:\[[ xX]\]\s*)?", "", ln).strip()
+            for ln in (description or "").splitlines()
+            if re.match(r"^\s*(?:[-*]|\d+[.)])\s+", ln)]
+
+
+def check_request(board, name: str, *, read_heads=None) -> Optional[dict]:
+    """The play check of milestone ``name`` as one structured record, the
+    record the Fleet card draws and the MCP tools read (claunch-f92qg).
+    None when the milestone has no check chore.
+
+    ``state`` is one of ``scopes-open`` (not every scope is closed),
+    ``not-requested`` (no ``CONFIRM REQUESTED`` yet), ``awaiting`` (asked;
+    no approval at the HEADs there now), ``approved`` (approved at the HEADs
+    there now; the scheduler's land has not merged it yet), ``land-failed``
+    (the last land under this approval failed; the chore stays open),
+    ``landed`` (master holds it), ``closed-unapproved`` (a person closed the
+    chore with no approval record: nothing is merged). ``stale`` is true when
+    the newest approval was made at other HEADs than the ones there now.
+    A request made at another integration HEAD than the one there now does
+    not ask about this HEAD: the state is ``not-requested`` (``request_stale``
+    true, ``build.state`` ``stale``) until the scheduler asks again, so an
+    old HEAD's build line never stands for the new HEAD (claunch-f92qg
+    review). ``read_heads(planner, mode)`` replaces :func:`heads` in tests."""
+    epic = find_epic(board, name)
+    kids = children(board, name, epic["id"])
+    checks = [r for r in kids if is_check(r)]
+    if not checks:
+        return None
+    check = board.show(checks[0]["id"])
+    planner = planner_of(board, epic["id"])
+    mode = landing_mode(board, epic["id"], planner)["mode"]
+    texts = [str(c.get("text") or "") for c in check.get("comments") or []]
+    rec = _check_records(texts)
+    now = (read_heads or heads)(planner, mode)
+    scopes = [r for r in kids if is_scope(r)]
+    closed = [r["id"] for r in scopes if r.get("status") == "closed"]
+    split = sorted({p["scope"] for p in rec["problems"]}
+                   | {r["id"] for r in scopes if r.get("status") == "deferred"})
+    open_scopes = [r["id"] for r in scopes if r.get("status") not in ("closed",)]
+    approval = rec["approvals"][-1] if rec["approvals"] else None
+    on_master = _on_master(board, epic["id"])
+    landed_sha = (rec["landed"].get(approval["id"]) if approval else None) or on_master
+    failed = rec["failed"].get(approval["id"]) if approval else None
+    current_id = (approval_id(now["integration_head"], now["master_head"])
+                  if now["integration_head"] and now["master_head"] else "")
+    # In pr mode the merge is the forge's: only the integration HEAD binds.
+    stale = bool(approval and current_id and (
+        approval["id"] != current_id if mode == "local"
+        else approval["integration_head"] != now["integration_head"]))
+    # ``confirm --head`` may name the HEAD by a short sha (the request line
+    # takes 7-40 hex digits): a prefix of the HEAD there now is that HEAD.
+    request_stale = bool(rec["requested_head"] and now["integration_head"]
+                         and not _same_commit(rec["requested_head"], now["integration_head"]))
+    if landed_sha:
+        state = "landed"
+    elif open_scopes:
+        state = "scopes-open"
+    elif not rec["requested_head"] and not any(t.startswith(CONFIRM_REQUESTED) for t in texts):
+        state = "not-requested"
+    elif request_stale and not (approval and not stale):
+        state = "not-requested"
+    elif approval and not stale and failed is not None:
+        state = "land-failed"
+    elif approval and not stale:
+        state = "approved"
+    elif check.get("status") == "closed":
+        state = "closed-unapproved"
+    else:
+        state = "awaiting"
+    build_line_ = rec["requested_build"]
+    return {
+        "kind": KIND_CHECK, "id": f"{KIND_CHECK}:{check['id']}", "spec": name,
+        "epic": epic["id"], "milestone": str(planner.get("milestone") or ""),
+        "check": check["id"], "title": check.get("title") or "",
+        "check_status": check.get("status"), "items": _check_items(check.get("description") or ""),
+        "integration_branch": str(planner.get("integration_branch") or ""),
+        "base_branch": str(planner.get("base_branch") or ""),
+        "requested_head": rec["requested_head"],
+        "integration_head": now["integration_head"], "master_head": now["master_head"],
+        "heads_error": now["error"],
+        "landing_mode": mode,
+        "effect": ("로컬 master 에 --no-ff 병합(push 하지 않는다)" if mode == "local"
+                   else "통합 브랜치를 push 하고 PR 을 연다(병합은 사람이 한다)"),
+        "build": {"state": "stale" if request_stale else _build_state(build_line_),
+                  "line": build_line_},
+        "request_stale": request_stale,
+        "scopes": {"closed": closed, "split": split, "open": open_scopes,
+                   "total": len(scopes)},
+        "approval": approval, "approvals": len(rec["approvals"]), "stale": stale,
+        "result": {"landed": landed_sha or "", "failed": failed or ""},
+        "problems": rec["problems"], "state": state,
+    }
+
+
+def closed_unapproved(board, name: str) -> Optional[str]:
+    """The check chore id when milestone ``name`` reads ``done`` only
+    because a person closed the check and nothing landed (no ``CONFIRM
+    LANDED``, no ``MILESTONE ON MASTER``) -- with no approval, or with an
+    approval that never landed (claunch-f92qg): such a milestone is not
+    finished. None otherwise. Reads the board only (no git)."""
+    st = state(board, name)
+    if st["next"] != "done" or not st.get("check"):
+        return None
+    epic = find_epic(board, name)["id"]
+    if _on_master(board, epic):
+        return None
+    rec = _check_records(_comments(board, st["check"]))
+    return None if rec["landed"] else st["check"]
+
+
+def approve_check(board, name: str, *, head: str, master: str, by: str,
+                  build_not_run_ok: bool = False, read_heads=None) -> dict:
+    """Record a person's approval of the play check at the HEADs they saw.
+
+    Refused (:class:`StaleHeads`, with the current HEADs) when either HEAD
+    moved since; refused while scopes are open, before the check was
+    requested, after the milestone landed, and -- unless
+    ``build_not_run_ok`` -- when the request says ``build not run``. The same
+    pair approved again writes nothing and answers the same id (``again``).
+    ``by`` is the server's name for the person, never the request's."""
+    if not str(by or "").strip():
+        raise MilestoneError("approve: the approver is named by the server")
+    rec = check_request(board, name, read_heads=read_heads)
+    if rec is None:
+        raise MilestoneError(f"milestone {name} has no play check")
+    if rec["state"] == "landed":
+        raise MilestoneError(f"milestone {name} is on master already "
+                             f"({rec['result']['landed'][:12]})")
+    if rec["state"] == "not-requested" and rec["request_stale"]:
+        raise StaleHeads(f"확인 요청은 통합 HEAD {rec['requested_head'][:12]} 에서 나왔고 지금은 "
+                         f"{rec['integration_head'][:12]} 다 — 새 HEAD 의 빌드와 요청을 기다린 뒤 "
+                         "다시 확인해 주세요",
+                         {"integration_head": rec["integration_head"],
+                          "master_head": rec["master_head"]})
+    if rec["state"] in ("scopes-open", "not-requested"):
+        raise MilestoneError(f"milestone {name}: the play check is {rec['state']}")
+    if rec["heads_error"]:
+        raise MilestoneError(f"the HEADs cannot be read now: {rec['heads_error']}")
+    current = {"integration_head": rec["integration_head"], "master_head": rec["master_head"]}
+    if head != current["integration_head"] or master != current["master_head"]:
+        moved = [w for w, a, b in (("통합 HEAD", head, current["integration_head"]),
+                                   ("master HEAD", master, current["master_head"])) if a != b]
+        raise StaleHeads(f"{' · '.join(moved)} 가 확인한 뒤 움직였다 — 다시 확인해 주세요", current)
+    if rec["build"]["state"] != "passed" and not build_not_run_ok:
+        raise MilestoneError("the request says the build was not run: confirm that "
+                             "you approve without an engine build")
+    aid = approval_id(head, master)
+    if rec["approval"] and rec["approval"]["id"] == aid:
+        return {"approval": aid, "again": True, "check": rec["check"]}
+    board.comment(rec["check"],
+                  f"{CONFIRM_APPROVED} {aid}\n- integration head: {head}\n- master: {master}\n"
+                  f"- mode: {rec['landing_mode']}\n- build: {rec['build']['line'] or '-'}\n"
+                  f"- by: {by.strip()}")
+    return {"approval": aid, "again": False, "check": rec["check"]}
+
+
+def report_problem(board, name: str, *, text: str, by: str, read_heads=None) -> dict:
+    """「문제 있음」: a follow-up scope under the epic for what the person
+    found, and the check made to wait on it -- the scheduler's partial split
+    (``claunch beads create --parent <epic>`` then ``dep add <check> <new>``).
+    The check stays open; the next confirm asks again at the new HEAD."""
+    body = str(text or "").strip()
+    if not body:
+        raise MilestoneError("problem: say what is wrong")
+    if not str(by or "").strip():
+        raise MilestoneError("problem: the reporter is named by the server")
+    rec = check_request(board, name, read_heads=read_heads)
+    if rec is None:
+        raise MilestoneError(f"milestone {name} has no play check")
+    if rec["state"] == "landed":
+        raise MilestoneError(f"milestone {name} is on master already")
+    title = body.splitlines()[0][:80]
+    new = board.create(f"한 판 확인 후속: {title}", parent=rec["epic"],
+                       labels=[f"spec:{name}"],
+                       description=(f"## 목표\n한 판 확인({rec['check']})에서 나온 문제를 고친다.\n\n"
+                                    f"## 문제\n{body}\n\n## 출처\n{by.strip()} — 확인 HEAD "
+                                    f"{rec['integration_head'] or rec['requested_head'] or '?'}"))
+    board.dep_add(rec["check"], new)
+    board.comment(rec["check"], f"{CONFIRM_PROBLEM} @ {rec['integration_head']} -> {new}: "
+                                f"{body} (by {by.strip()})")
+    return {"scope": new, "check": rec["check"]}
 
 
 # --------------------------------------------------------------------------- #
@@ -1397,10 +1745,17 @@ def land(board, name: str, *, worktree: str, forge=None, scratch: Optional[str] 
          new_pr: bool = False) -> dict:
     """Bring the integrated milestone to master by the batch's landing mode.
 
-    Runs only when the milestone is ``done`` (every scope and the play check
-    closed -- a person closing the check is the approval). ``result``:
+    Runs only when every scope is closed and a person's approval
+    (``CONFIRM APPROVED``, :func:`approve_check`) names the integration
+    HEAD there now -- and, in local mode, the master HEAD there now. Closing
+    the check by hand approves nothing (claunch-f92qg). ``result``:
 
-    - ``held``: the check (or a scope) is still open; nothing written.
+    - ``held``: a scope is open, no approval is recorded (``why`` says so,
+      also for a check closed with no approval), or the approval is for
+      other HEADs (``stale``); nothing written.
+    - ``failed``: the merge was refused (a conflict, a moved or dirty base);
+      ``CONFIRM LAND FAILED <approval>: <why>`` is on the check, which stays
+      open. Calling again retries under the same approval.
     - ``landed``: master holds it; ``MILESTONE ON MASTER`` is on every merged
       scope and the epic. Local: the integration HEAD merged ``--no-ff`` into
       the base branch, nothing pushed (``push_pending`` counts what the remote
@@ -1410,7 +1765,8 @@ def land(board, name: str, *, worktree: str, forge=None, scratch: Optional[str] 
     - ``pr-closed``: closed without merging. The scheduler tells the user;
       nothing is discarded. ``new_pr`` opens a fresh one after that.
 
-    Calling it again after ``landed`` changes nothing."""
+    Calling it again after ``landed`` changes nothing: the merge runs once
+    per approval."""
     epic = find_epic(board, name)["id"]
     planner = planner_of(board, epic)
     mode = landing_mode(board, epic, planner)["mode"]
@@ -1418,24 +1774,52 @@ def land(board, name: str, *, worktree: str, forge=None, scratch: Optional[str] 
     if already:
         return {"result": "landed", "mode": mode, "master": already, "again": True}
     st = state(board, name)
-    if st["next"] != "done":
-        return {"result": "held", "mode": mode, "why": (
-            f"the play check {st['check']} is open: closing it approves landing on master"
-            if st["next"] == "confirm" else f"the milestone is {st['next']!r}: scopes are open")}
+    if st["next"] not in ("confirm", "done"):
+        return {"result": "held", "mode": mode,
+                "why": f"the milestone is {st['next']!r}: scopes are open"}
+    check = st["check"]
+    rec = _check_records(_comments(board, check)) if check else None
+    approval = rec["approvals"][-1] if rec and rec["approvals"] else None
+    if approval is None:
+        closed = st["check_status"] == "closed"
+        return {"result": "held", "mode": mode, "unapproved": True, "why": (
+            f"승인 기록 없음: the play check {check} was closed without an approval "
+            "record — closing it does not approve landing; " + APPROVE_WHERE if closed
+            else f"승인 기록 없음: the play check {check} waits for a person's approval "
+                 "on the Fleet card — " + APPROVE_WHERE)}
+    if approval["id"] in rec["landed"]:
+        return {"result": "landed", "mode": mode, "master": rec["landed"][approval["id"]],
+                "again": True, "approval": approval["id"]}
     branch = str(planner.get("integration_branch") or "")
     have = _git(worktree, "symbolic-ref", "--short", "HEAD", check=False).stdout.strip()
     if have != branch:
         raise MilestoneError(f"{worktree}: HEAD is {have or 'detached'}, not {branch}")
     head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
+    master_now = base_master(planner, "local")["sha"] if mode == "local" else ""
+    moved = [w for w, a, b in (("integration HEAD", approval["integration_head"], head),
+                               ("master HEAD", approval["master_head"], master_now))
+             if b and a != b]
+    if moved:
+        return {"result": "held", "mode": mode, "stale": True, "approval": approval["id"],
+                "head": head, "master": master_now or None,
+                "why": f"the approval {approval['id']} was given at other HEADs "
+                       f"({', '.join(moved)} moved): 다시 확인해 주세요"}
+    aid = approval["id"]
     if mode == "local":
-        out = _land_local(planner, head, name=name, scratch=scratch)
+        try:
+            out = _land_local(planner, head, name=name, scratch=scratch)
+        except MilestoneError as exc:
+            board.comment(check, f"{CONFIRM_LAND_FAILED} {aid}: {_tail(str(exc), 8)}")
+            return {"result": "failed", "mode": mode, "approval": aid, "head": head,
+                    "why": str(exc)}
         pend = out["push_pending"]
         line = ("- push pending: no remote ref" if pend is None
                 else f"- push pending: {pend} commits")
         scopes = record_on_master(board, name, out["master"], mode=mode, head=head,
                                   extra=line)
+        _close_check(board, check, aid, out["master"])
         return {"result": "landed", "mode": mode, "master": out["master"], "head": head,
-                "push_pending": pend, "scopes": scopes}
+                "push_pending": pend, "scopes": scopes, "approval": aid}
     forge = forge or GhForge(str(planner.get("repo")))
     base, remote = str(planner.get("base_branch")), _remote(planner)
     pr = _last_pr(board, epic)
@@ -1464,14 +1848,23 @@ def land(board, name: str, *, worktree: str, forge=None, scratch: Optional[str] 
                           "moved (a person reconciles it)")
         scopes = record_on_master(board, name, master, mode=mode, head=pr["head"],
                                   extra=f"- pr: {pr['url']}\n{local_line}")
+        _close_check(board, check, aid, master)
         return {"result": "landed", "mode": mode, "master": master, "url": pr["url"],
-                "head": pr["head"], "scopes": scopes}
+                "head": pr["head"], "scopes": scopes, "approval": aid}
     if seen["state"] == "CLOSED":
         board.comment(epic, f"{MILESTONE_PR_CLOSED}: {pr['url']} (not merged). 원장은 "
                             "자동으로 버리지 않는다 — 버리는 것은 사람의 일이다. 새 PR 은 "
                             "claunch milestone land --new-pr.")
         return {"result": "pr-closed", "mode": mode, "url": pr["url"], "head": pr["head"]}
     return {"result": "pr-open", "mode": mode, "url": pr["url"], "head": pr["head"]}
+
+
+def _close_check(board, check: str, aid: str, master: str) -> None:
+    """The completion write: ``CONFIRM LANDED <approval> <master>`` on the
+    check, then the check closed (unless a person closed it already)."""
+    board.comment(check, f"{CONFIRM_LANDED} {aid} {master}")
+    if board.show(check).get("status") != "closed":
+        board.close(check, f"landed {master} (approval {aid})")
 
 
 def _post(url: str, body: dict, timeout: float):

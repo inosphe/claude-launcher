@@ -43,7 +43,11 @@ claunch-workspec-ready-dispatcher-uegb4.2 다.
 | `GDS6 UNREACHABLE: ...` | 코멘트 | 계획 도구에 연결할 수 없었다. 실패 수에 들지 않는다 |
 | `DEFERRED: ...` | 코멘트 + 상태 deferred | 실패 수가 한도에 닿았다 |
 | `MILESTONE MERGED` | 코멘트 | SHA 3개: 설계 기준, 워커 결과, 병합 결과(+ 이전 통합 HEAD) |
-| `CONFIRM REQUESTED @ <HEAD>` | 「한 판 확인」 코멘트 | 확인 요청. 한 번만 남는다 |
+| `CONFIRM REQUESTED @ <HEAD>` | 「한 판 확인」 코멘트 | 확인 요청. HEAD 하나에 한 번 남는다(「문제 있음」 뒤 새 HEAD 에서 다시 요청한다). 카드는 마지막 요청을 읽는다 |
+| `CONFIRM APPROVED <승인 id>` | 「한 판 확인」 코멘트 | 사람의 승인(8절의 「사람 단계」). `- integration head:`, `- master:`, `- mode:`, `- build:`, `- by:`(서버가 적는다). id 는 두 HEAD 의 쌍 하나에 하나다 |
+| `CONFIRM LANDED <승인 id> <master sha>` | 「한 판 확인」 코멘트 | 그 승인으로 병합됐다. 남긴 뒤 chore 를 닫는다 |
+| `CONFIRM LAND FAILED <승인 id>: <이유>` | 「한 판 확인」 코멘트 | 그 승인의 병합이 거절됐다. chore 는 열려 있다 |
+| `CONFIRM PROBLEM @ <HEAD> -> <새 범위>: <내용>` | 「한 판 확인」 코멘트 | 「문제 있음」. 후속 범위를 만들고 chore 가 그것을 기다린다 |
 | `PLANNER CHANGED by <세션>: <키>: '<이전>' -> '<새 값>'` | 에픽 코멘트 | `claunch milestone planner --set` 이 에픽 본문의 planner 블록을 고쳤다 |
 | `LANDING MODE: <local\|pr>` | 에픽 코멘트 | 묶음의 반영 모드. `worktree` 가 처음 한 번 남기고, 그 뒤 에픽 값이 바뀌어도 이 묶음은 이 모드다 |
 | `ENGINE BUILD passed @ <HEAD>` / `ENGINE BUILD FAILED (<compile\|environment>) @ <HEAD>` | 에픽 코멘트 | 엔진 빌드 결과(8절) |
@@ -75,7 +79,7 @@ argparse 오류는 2.
 | `worktree --dir <dir>` | planner 의 repo 에서 통합 브랜치 워크트리를 만들거나 재사용. 묶음의 `LANDING MODE` 를 처음 한 번 남긴다. 새 통합 브랜치는 그 모드의 기준 master 에서 자른다(pr 이면 fetch 뒤 원격 기준 브랜치) |
 | `planner [--set KEY=VALUE ...] [--by <세션>]` | 에픽의 planner 값을 보인다. `--set` 은 `candidate_test`·`command`·`server`·`repo`·`base_branch`·`integration_branch`·`landing`·`build_command`·`remote`·`excluded_globs` 를 고치고 `PLANNER CHANGED` 코멘트를 남긴다. `landing` 은 `local`·`pr` 만 받는다. `--by` 기본값은 `CLAUNCH_SESSION` 이고 비면 거절한다 |
 | `build --worktree <dir>` | 엔진 빌드(8절). 에픽에 build_command 가 없으면 돌지 않는다(not-run). 실패면 exit 1 |
-| `land --worktree <dir> [--new-pr]` | master 반영(8절). 「한 판 확인」이 닫혀야 돈다. exit 0 은 landed·pr-open |
+| `land --worktree <dir> [--new-pr]` | master 반영(8절). 지금 HEAD 에 묶인 사람의 승인(`CONFIRM APPROVED`)이 있어야 돈다. chore 를 닫는 것만으로는 돌지 않는다. exit 0 은 landed·pr-open |
 | `freeze [--by <세션>]` | `MILESTONE ON MASTER` 뒤 gds6 에 결과 동결 요청 |
 | `base [--no-fetch]` | 묶음의 반영 모드가 읽는 기준 master(local: 로컬 `refs/heads/<base>`, pr: fetch 뒤 `refs/remotes/<remote>/<base>`) |
 | `gds6 <op> [--frame --branch --root \| --remote --sha --stage --run --timeout --poll]` | 범위 워크플로의 gds6 호출(planner 계약 v2, 다른 호스트는 v3 의 `--remote --sha` — 10절). op 는 `scan`·`design`·`wait`·`status`·`packet`. 연결은 에픽 planner 블록의 `server`·`workspace`·`milestone`. 종료 코드는 5절 「gds6 호출의 종료 코드」다(이 표의 0/1/2 와 다르다) |
@@ -164,7 +168,7 @@ br ready --parent <에픽> --unassigned --type task --sort priority --json
 | `dispatch` | 쌓인 사건 처리(워커 보고 → integrate·fail·decision), 배정(assign + 워커에게 메시), `state` 의 next 보고 |
 | `wake` | `par race`: 600초 타이머(주기적 재조회), `woke`(워커 메시 보고·사용자 지시), 사람·부모의 정지 선택(`criteria: [silent]` — 대시보드 알림을 만들지 않고 런 페이지·터미널 스트립에서 고른다, claunch-9s0qb) |
 | `build` | next 가 confirm 이면 먼저 `claunch milestone build`. 실패면 확인을 요청하지 않고 사용자에게 알린 뒤 답(재빌드)을 기다린다 |
-| `confirm` | `claunch milestone confirm` 과 사용자 알림(확인을 닫는 것이 master 반영 승인이다) |
+| `confirm` | `claunch milestone confirm` 과 사용자 알림(승인은 대시보드 Fleet 창의 카드에서만 한다. chore 를 닫는 것은 승인이 아니다) |
 | `landing` | `loop`: `land` → landed 가 아니면 `land-wait`(600초 타이머, `land-woke`, 정지 선택의 race) |
 | `freeze` | `claunch milestone freeze` 결과를 사용자에게 알린다 |
 | `stopped` | 정지 기록. 범위·배정은 그대로 |
@@ -303,7 +307,22 @@ pr 은 `git fetch <remote> <base_branch>` 뒤 `refs/remotes/<remote>/<base_branc
 
 ### master 반영 (`land`)
 
-「한 판 확인」이 닫혀야(사람의 승인) 돈다. 열려 있으면 아무것도 쓰지 않고 `held`.
+사람의 승인(`CONFIRM APPROVED`, 아래 「사람 단계」)이 있고 그 승인의 HEAD 가 지금 HEAD 와 같을
+때만 돈다(local 은 통합 HEAD 와 master HEAD, pr 은 통합 HEAD). 그 밖에는 아무것도 쓰지 않고
+`held` 이고, 결과가 까닭을 싣는다:
+
+- `unapproved: true` — 승인 기록 없음. chore 가 승인 없이 닫혔어도 같다.
+- `stale: true` — 승인 뒤 HEAD 가 움직였다. `why` 가 「다시 확인해 주세요」를 싣는다.
+- 그 밖 — 범위가 열려 있다.
+
+병합이 거절되면(충돌, 기준 브랜치의 미커밋 변경) `failed` 이고 chore 에
+`CONFIRM LAND FAILED <승인 id>: <이유>` 를 남긴다. chore 는 열린 채로 있고, 같은 승인으로 다시
+부르면 다시 시도한다. landed 가 되면 `CONFIRM LANDED <승인 id> <master>` 를 남기고 chore 를 닫는다.
+같은 승인으로 다시 부르면 아무것도 하지 않는다 — 병합은 승인 하나에 한 번 돈다.
+
+**동작 변경(claunch-f92qg).** 이전에는 chore 를 닫는 것이 반영 승인이었다. 이제는 닫힌 chore
+라도 승인 기록이 없으면 병합하지 않는다(`held`, `unapproved`). 이미 닫힌 chore 의 묶음은 Fleet
+카드가 「승인 기록 없음」으로 보이고, 사람이 그 카드에서 승인하면 반영된다.
 
 | 모드 | 하는 일 | 결과 |
 |---|---|---|
@@ -312,6 +331,38 @@ pr 은 `git fetch <remote> <base_branch>` 뒤 `refs/remotes/<remote>/<base_branc
 
 pr 모드에서 병합을 감지하면 로컬 기준 브랜치가 원격의 조상일 때만 원격 끝으로 fast-forward
 한다. 아니면 옮기지 않고 그 사실을 에픽 코멘트에 적는다.
+
+### 사람 단계: Fleet 창의 「한 판 확인」 카드 (claunch-f92qg)
+
+**승인은 대시보드 Fleet 창에서만 한다.** 세션·MCP·셸 CLI 로는 승인할 수 없다 — `claunch
+milestone` 에 승인 동사가 없고, 데몬의 승인 경로는 대시보드 로그인 쿠키 요청만 받는다. bearer
+토큰(모든 세션, MCP 서버, 셸이 가진 것) 요청과 `X-Claunch-Actor` 가 agent·cflow 인 요청은 403 이다.
+
+- 기록: `milestone.check_request` 가 chore 와 그 코멘트, 통합·master HEAD 를 한 기록으로 만든다
+  — 대상 이슈, 마일스톤, 통합 브랜치와 HEAD, 지금 master HEAD, 닫힌 범위와 분할된 범위, 확인
+  항목(chore 본문의 목록 줄), 빌드 상태(`passed` / `not-run` / `unknown` — `build not run` 은
+  통과로 읽지 않는다), 반영 방식과 그 효과, 승인과 결과. 상태는 `scopes-open`, `not-requested`,
+  `awaiting`, `approved`(승인됨 · 병합 대기), `land-failed`, `landed`, `closed-unapproved`(승인
+  기록 없음) 가운데 하나다.
+- 경로: `GET /api/fleet/human-steps`(모든 실행 기록), `GET /api/fleet/launches/<id>/human-steps`,
+  `.../human-steps/<chore>`; 실행 기록 현황(`.../status`)의 `human_steps` 도 같은 기록이다. 쓰기는
+  `POST .../human-steps/<chore>/approve`(`{head, master, build_not_run_ok}`, 사람만),
+  `.../problem`(`{text}`, 사람만), `.../card`(`{session}`, 누구나 — 기록을 그 세션의 thread 에
+  승인 카드로 올린다. 같은 HEAD 로는 한 번).
+- 승인은 카드가 보인 두 HEAD 에 묶인다. 그 사이 하나라도 움직였으면 409 와 새 HEAD 를 돌려주고
+  카드가 「다시 확인해 주세요」를 보인다. 빌드 결과가 없으면 버튼 옆에 경고가 서고, 누를 때 한 번
+  더 묻는다. 확인 요청(`CONFIRM REQUESTED`)이 지금과 다른 통합 HEAD 에서 나왔으면 상태는
+  `not-requested`, `request_stale: true`, 빌드는 `stale`(요청 HEAD 의 결과)이고 승인은 409 로
+  거절된다 — 새 HEAD 의 빌드와 확인 요청이 선 뒤에 승인한다. `confirm --head` 가 짧은 sha 를 받으면
+  계획 저장소에서 40자리로 풀어 요청 줄에 적는다. 이전에 짧은 sha 로 적힌 요청은 지금 통합 HEAD 의
+  접두사일 때 같은 HEAD 로 본다. 같은 HEAD 쌍을 다시 승인하면(두 번 누름, 재시도) 기록은 하나다(`again`). 승인자는
+  서버가 적는다(`user (dashboard login)`).
+- 병합은 스케줄러의 `land` 가 한다. 승인하면 데몬이 스케줄러 세션에 `[claunch fleet]` 줄을 보내고,
+  카드는 CONFIRM LANDED 가 남을 때까지 「승인됨 · 병합 대기」, 그 뒤 「병합됨 <sha>」, 병합이
+  거절되면 「LAND FAILED <이유>」를 보인다.
+- 「문제 있음 + 내용」은 에픽 아래 후속 범위를 만들고(`한 판 확인 후속: <첫 줄>`), chore 가 그
+  범위를 기다리게 한다(`dep add <chore> <새 범위>`). 스케줄러의 partial 분리와 같은 두 쓰기다.
+- MCP 도구 `human_steps` 는 읽기와 승인 카드 올리기만 한다(인자 `launch`, `check`, `post`).
 
 landed 가 되면 병합된 범위마다 `MILESTONE ON MASTER` / `- master: <sha>` / `- merge: <그 범위의
 MILESTONE MERGED 병합 sha>` 를, 에픽에 한 번 더 남긴다. 그 뒤 `land` 는 아무것도 쓰지 않는다.
@@ -323,7 +374,9 @@ MILESTONE MERGED 병합 sha>` 를, 에픽에 한 번 더 남긴다. 그 뒤 `lan
 already m`, 오류 응답이면 `MILESTONE FREEZE REFUSED: HTTP <코드>` 를 남긴다. 같은 요청을 다시
 보내도 이미 동결된 것은 건너뛴다(gds6 쪽).
 
-시험: `tests/test_milestone.py` 의 claunch-mrfkg 절(모드마다 정상 경로와 빌드 실패, pr 의 병합
+시험: `tests/test_milestone.py` 의 claunch-f92qg 절(승인 없이 닫힌 chore, HEAD 결속, 두 번 승인·두 번
+반영, 병합 실패 기록, 문제 있음), `tests/test_fleet_status.py` 의 사람 단계 절(쿠키만 승인, 토큰·agent
+403, 실제 데몬 인증, MCP 도구), `tests/web/fleethumanstep_browser.cjs`(카드), claunch-mrfkg 절(모드마다 정상 경로와 빌드 실패, pr 의 병합
 없이 닫힘, landing 값이 없는 에픽, squash 병합의 master 커밋, 동결 호출), `tests/test_milestone_workflows.py`,
 `tests/test_workspec_milestone.py`(내보내기 값이 에픽과 Fleet 표시에 닿는다).
 

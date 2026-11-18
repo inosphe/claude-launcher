@@ -126,7 +126,8 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
           run_status: Callable[[str, str], Optional[dict]],
           public_for: Callable[[str], str],
           threads_of: Optional[Callable[[str], List[dict]]] = None,
-          opener: planner_http.Opener = planner_http._open) -> dict:
+          opener: planner_http.Opener = planner_http._open,
+          heads: Optional[Callable[[dict, str], dict]] = None) -> dict:
     """The status payload of launch record ``rec``. ``preset`` is the parsed
     preset document (``None`` when it no longer exists). ``board(dir)`` makes
     a milestone board, ``lookup(name)`` answers a session's info,
@@ -134,13 +135,19 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
     scope)`` a run's status payload, ``public_for(server)`` the public
     address configured for a planner server, ``threads_of(session)`` the
     session's open threads (the root's: the questions the scheduler put to
-    the user, each titled with the scope it is about)."""
+    the user, each titled with the scope it is about). ``heads(planner,
+    mode)`` replaces :func:`claude_launcher.milestone.heads` (tests).
+
+    ``human_steps`` lists the person's steps of the launch -- today the
+    milestone's play check (:func:`human_steps`), the record the Fleet card
+    and the MCP tools both read (claunch-f92qg)."""
     decl = fleet.status_declaration(preset or {})
     out: Dict[str, object] = {
         "launch": {k: rec.get(k) for k in ("id", "at", "by", "preset", "spec", "mesh",
                                             "workspace", "board", "sessions", "ok", "inputs")},
         "preset_found": preset is not None, "status": decl["status"],
         "milestone": None, "planner": None, "sessions": [], "actions": [],
+        "human_steps": [],
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     sessions = _session_rows(list(rec.get("sessions") or []), lookup, runs_of)
@@ -170,6 +177,8 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
             ms["error"] = str(exc)
         if "milestone" in kinds:
             out["milestone"] = ms
+            if not ms["error"]:
+                out["human_steps"] = human_steps(rec, b, spec, heads=heads)
     if "planner" in kinds:
         kind = str(planner.get("kind") or "")
         if not planner:
@@ -199,6 +208,69 @@ def build(rec: dict, *, preset: Optional[dict], board: Callable[[str], object],
     out["root_run"] = slot
     out["actions"] = [_action_state(a, run) for a in decl["actions"]]
     return out
+
+
+def human_steps(rec: dict, b, spec: str, *, heads=None) -> List[dict]:
+    """The human steps of launch ``rec`` on board ``b``: the play check of
+    milestone ``spec`` (:func:`claude_launcher.milestone.check_request`), as
+    one record with the launch id. A board that cannot be read gives one row
+    with ``error`` (the card says so; nothing is shown as approvable)."""
+    try:
+        step = milestone.check_request(b, spec, read_heads=heads)
+    except (milestone.MilestoneError, OSError) as exc:
+        return [{"kind": milestone.KIND_CHECK, "launch": rec.get("id"), "spec": spec,
+                 "error": str(exc), "state": "unreadable"}]
+    return [] if step is None else [{**step, "launch": rec.get("id"), "error": ""}]
+
+
+#: The approver/reporter a dashboard press is recorded as. The server names
+#: it; a request body cannot.
+DASHBOARD_PERSON = "user (dashboard login)"
+
+
+def card_text(step: dict) -> str:
+    """The thread message an approval card is posted as (markdown): the
+    request record and where a person approves. It carries no button -- the
+    press is the Fleet card's, behind the dashboard login."""
+    sc = step.get("scopes") or {}
+    b = step.get("build") or {}
+    lines = [
+        f"**「한 판 확인」 승인 요청** — 마일스톤 {step.get('milestone') or step.get('spec')} "
+        f"(에픽 {step.get('epic')}, 확인 chore {step.get('check')})",
+        "",
+        f"- 통합 브랜치: `{step.get('integration_branch')}` @ `{step.get('integration_head')}`",
+        f"- master: `{step.get('base_branch')}` @ `{step.get('master_head')}`",
+        f"- 범위: 닫힘 {len(sc.get('closed') or [])}/{sc.get('total', 0)}"
+        + (f", 분할 {', '.join(sc['split'])}" if sc.get("split") else ""),
+        f"- 빌드: {b.get('line') or '-'}" + ("" if b.get("state") == "passed"
+                                              else " — **빌드 결과 없음**"),
+        f"- 반영 방식: {step.get('landing_mode')} — {step.get('effect')}",
+    ]
+    if step.get("items"):
+        lines += ["", "확인 항목:"] + [f"- {it}" for it in step["items"]]
+    lines += ["", f"{milestone.APPROVE_WHERE}: 실행 기록 `{step.get('launch')}` 의 현황 "
+                  "(#/fleet 현황 탭 또는 스케줄러 세션의 Fleet 창). 승인은 위 두 HEAD 에 묶인다."]
+    return "\n".join(lines)
+
+
+def person_refusal(request) -> Optional[str]:
+    """Why ``request`` may not approve or report a human step, or None.
+    Only the dashboard's login cookie is a person: the bearer token is what
+    every session, MCP server and shell holds, and a request that declares
+    an agent or a cflow actor is refused even with the cookie."""
+    from . import actors
+    declared = actors.from_request(request).get("kind")
+    if declared in (actors.AGENT, actors.CFLOW):
+        return f"a human step is a person's; a {declared} caller may not press it — " \
+               + milestone.APPROVE_WHERE
+    try:
+        via = request.get(actors.AUTH_VIA_KEY)
+    except Exception:  # noqa: BLE001 -- a test double without a mapping
+        via = None
+    if via != actors.AUTH_COOKIE:
+        return "a token-authenticated request (a shell, an MCP server or an agent session) " \
+               "cannot approve — " + milestone.APPROVE_WHERE
+    return None
 
 
 def members(records: List[dict], *, preset_of: Callable[[dict], Optional[dict]],
@@ -299,9 +371,29 @@ def _default_public_for(server: str) -> str:
     return str(table.get(server) or table.get(server.rstrip("/")) or "")
 
 
+def _steps_of(rec: dict, preset: Optional[dict], d: dict):
+    """``(steps, board, spec)`` of launch ``rec``: no planner HTTP, no run
+    reads -- only the board and the git HEADs."""
+    decl = fleet.status_declaration(preset or {})
+    if "milestone" not in {s["run"] for s in decl["status"]}:
+        return [], None, ""
+    given = fleet.normalize_inputs(preset or {}, {"inputs": dict(rec.get("inputs") or {})})
+    spec = str(given["inputs"].get(fleet.planner_source(preset or {}) or "spec") or "")
+    if not spec:
+        return [], None, ""
+    b = d["board"](str(rec.get("board") or ""))
+    return human_steps(rec, b, spec, heads=d.get("heads")), b, spec
+
+
 def install(app, *, board: Callable[[str], object]) -> None:
-    """``GET /api/fleet/launches/{lid}/status`` and ``POST
-    /api/fleet/launches/{lid}/actions/{aid}``. Tests replace the readers
+    """``GET /api/fleet/launches/{lid}/status``, ``POST
+    /api/fleet/launches/{lid}/actions/{aid}`` and the human steps
+    (claunch-f92qg): ``GET /api/fleet/human-steps`` (every launch), ``GET
+    .../launches/{lid}/human-steps[/{check}]``, and the two presses ``POST
+    .../human-steps/{check}/approve`` (``{head, master, build_not_run_ok}``)
+    and ``.../problem`` (``{text}``) -- a person's only
+    (:func:`person_refusal`) -- and ``.../card`` (``{session}``), which posts
+    the record into a session's thread for anyone (the MCP tool's write). Tests replace the readers
     with ``app["fleet_status_deps"]`` (keys of :func:`build`)."""
     from aiohttp import web
     from . import actors, fleet_launches
@@ -370,6 +462,161 @@ def install(app, *, board: Callable[[str], object]) -> None:
         return web.json_response({"ok": True, "action": action, "status": result.get("status"),
                                   "nudge_scheduled_sessions": nudged})
 
+    async def step_of(request):
+        """The launch payload and its human step ``{check}`` (or an error)."""
+        lid = request.match_info["lid"]
+        rec = await asyncio.to_thread(fleet_launches.get, lid)
+        if rec is None:
+            return None, None, web.json_response({"error": f"no fleet launch {lid!r}"},
+                                                 status=404)
+        d = deps()
+        steps, b, spec = await asyncio.to_thread(_steps_of, rec, preset_of(rec), d)
+        check = request.match_info.get("check")
+        if check is None:
+            return rec, {"steps": steps, "board": b, "spec": spec}, None
+        step = next((s for s in steps if s.get("check") == check), None)
+        if step is None:
+            return rec, None, web.json_response(
+                {"error": f"launch {lid} has no human step on {check!r}"}, status=404)
+        return rec, {"step": step, "board": b, "spec": spec}, None
+
+    async def steps_list(request):
+        _rec, got, err = await step_of(request)
+        return err or web.json_response({"steps": got["steps"]})
+
+    async def step_detail(request):
+        _rec, got, err = await step_of(request)
+        return err or web.json_response({"step": got["step"]})
+
+    async def all_steps(_request):
+        d = deps()
+
+        def read() -> List[dict]:
+            out: List[dict] = []
+            for rec in fleet_launches.list_records(fleet_launches.MAX_LIST):
+                out.extend(_steps_of(rec, preset_of(rec), d)[0])
+            return out
+        return web.json_response({"steps": await asyncio.to_thread(read)})
+
+    async def wake_root(rec, text: str) -> list:
+        """Type ``text`` into the scheduler (the launch's root run): the
+        merge itself is the scheduler's ``land`` (claunch-f92qg d1)."""
+        manager = app.get("manager")
+        if manager is None:
+            return []
+        d = deps()
+        try:
+            out = await asyncio.to_thread(build, rec, preset=preset_of(rec), **d)
+            slot = out.get("root_run")
+            if not slot:
+                return []
+            from . import api as _api
+            return await _api._nudge_sessions(manager, slot["cwd"], slot["scope"], text)
+        except Exception:  # noqa: BLE001 -- the record stands; the scheduler's timer re-reads
+            return []
+
+    async def approve(request):
+        why = person_refusal(request)
+        if why:
+            return web.json_response({"error": why}, status=403)
+        rec, got, err = await step_of(request)
+        if err:
+            return err
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        head, master = str(body.get("head") or ""), str(body.get("master") or "")
+        if not (head and master):
+            return web.json_response({"error": "approve names the integration HEAD and the "
+                                               "master HEAD the person checked"}, status=400)
+        d = deps()
+        try:
+            res = await asyncio.to_thread(
+                milestone.approve_check, got["board"], got["spec"], head=head, master=master,
+                by=DASHBOARD_PERSON, build_not_run_ok=bool(body.get("build_not_run_ok")),
+                read_heads=d.get("heads"))
+        except milestone.StaleHeads as exc:
+            return web.json_response({"error": str(exc), "stale": True,
+                                      "current": exc.current}, status=409)
+        except milestone.MilestoneError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        nudged: list = []
+        if not res["again"]:
+            nudged = await wake_root(rec, (
+                f"[claunch fleet] 사람이 Fleet 창에서 「한 판 확인」({res['check']})을 승인했다 — "
+                f"승인 {res['approval']}, 통합 HEAD {head[:12]}, master {master[:12]}. "
+                f"land 를 다시 부른다(`claunch milestone land --spec {got['spec']} ...`)."))
+        step = await asyncio.to_thread(milestone.check_request, got["board"], got["spec"],
+                                       read_heads=d.get("heads"))
+        return web.json_response({"ok": True, **res, "step": step,
+                                  "nudge_scheduled_sessions": nudged})
+
+    async def problem(request):
+        why = person_refusal(request)
+        if why:
+            return web.json_response({"error": why}, status=403)
+        rec, got, err = await step_of(request)
+        if err:
+            return err
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        d = deps()
+        try:
+            res = await asyncio.to_thread(
+                milestone.report_problem, got["board"], got["spec"],
+                text=str(body.get("text") or ""), by=DASHBOARD_PERSON,
+                read_heads=d.get("heads"))
+        except milestone.MilestoneError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        nudged = await wake_root(rec, (
+            f"[claunch fleet] 사람이 Fleet 창에서 「한 판 확인」({res['check']})에 문제를 남겼다 — "
+            f"후속 범위 {res['scope']} 를 만들었고 확인 chore 가 그것을 기다린다. "
+            f"state 를 다시 읽고 그 범위를 배정한다."))
+        return web.json_response({"ok": True, **res, "nudge_scheduled_sessions": nudged})
+
+    async def post_card(request):
+        """Post the approval card into a session's thread (the MCP tool's
+        write): the record as a message, once per (step, HEADs). Any caller
+        may post it; nothing about the check changes."""
+        rec, got, err = await step_of(request)
+        if err:
+            return err
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        session = str(body.get("session") or actors.from_request(request).get("name") or "")
+        store = app.get("threads")
+        if not session or store is None:
+            return web.json_response({"error": "posting a card needs a session and the "
+                                               "daemon's thread store"}, status=400)
+        step = got["step"]
+        if step.get("state") not in ("awaiting", "closed-unapproved"):
+            return web.json_response({"error": f"the step is {step.get('state')}: there is "
+                                               "nothing for a person to approve now",
+                                      "step": step}, status=409)
+        ref = f"human-step:{step['id']}:{step.get('integration_head')}:{step.get('master_head')}"
+
+        def post() -> dict:
+            if store.by_ref(session, ref) is not None:
+                return {"posted": False, "again": True}
+            opened = store.open(session, session, f"「한 판 확인」 승인 요청 {step['check']}")
+            tid = opened["thread"]["id"]
+            store.post(session, tid, card_text(step), kind="system", ref=ref, system=True,
+                       data={"human_step": step["id"], "launch": rec.get("id"),
+                             "integration_head": step.get("integration_head"),
+                             "master_head": step.get("master_head")})
+            return {"posted": True, "thread": tid}
+        try:
+            out = await asyncio.to_thread(post)
+        except Exception as exc:  # noqa: BLE001 -- the store's refusal, said back
+            return web.json_response({"error": str(exc)}, status=409)
+        return web.json_response({"ok": True, **out, "step": step,
+                                  "note": milestone.APPROVE_WHERE})
+
     async def member_map(_request):
         d = deps()
 
@@ -381,3 +628,9 @@ def install(app, *, board: Callable[[str], object]) -> None:
     app.router.add_get("/api/fleet/members", member_map)
     app.router.add_get("/api/fleet/launches/{lid}/status", status)
     app.router.add_post("/api/fleet/launches/{lid}/actions/{aid}", act)
+    app.router.add_get("/api/fleet/human-steps", all_steps)
+    app.router.add_get("/api/fleet/launches/{lid}/human-steps", steps_list)
+    app.router.add_get("/api/fleet/launches/{lid}/human-steps/{check}", step_detail)
+    app.router.add_post("/api/fleet/launches/{lid}/human-steps/{check}/approve", approve)
+    app.router.add_post("/api/fleet/launches/{lid}/human-steps/{check}/problem", problem)
+    app.router.add_post("/api/fleet/launches/{lid}/human-steps/{check}/card", post_card)

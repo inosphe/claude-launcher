@@ -2003,7 +2003,10 @@ def test_mesh_mcp_tools(home, monkeypatch):
         "daemon_prompt",
         "rebrief", "kill", "resume_session",
         # (a fleet is the person's to launch: an agent proposes one)
-        "fleet_propose", "fleet_proposal_withdraw",
+        "fleet_propose",
+        # (a human step is read and posted as a card, never approved: claunch-f92qg)
+        "human_steps",
+        "fleet_proposal_withdraw",
         "handoff", "deep_think",
         "detach", "reparent", "connect",
         "disconnect",
