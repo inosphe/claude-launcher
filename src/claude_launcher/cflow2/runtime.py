@@ -8708,7 +8708,7 @@ def _ask_need_reason(rec: Dict[str, Any], choice: str, reason: Optional[str], *,
     for; a person's never has to (docs 2.11) -- except for an option that
     declares ``input: required`` (claunch-9wghc), whose text is what the run
     reads next, from whoever answers."""
-    _option_input_check(_ask_choices(rec), choice, reason, rec["id"])
+    _option_input_check(_ask_choices(rec), choice, reason, rec.get("id") or "ask")
     if (by_user or rec.get("brief") is None or str(reason or "").strip()
             or choice == ASK_ABSTAIN):
         return
