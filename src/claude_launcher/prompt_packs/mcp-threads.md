@@ -209,6 +209,26 @@ thread and no session.
   the thread stays closed); `thread_uninvite` with only the thread id
   leaves it.
 
+### The parent-child thread
+
+A child session that runs `improv-worker-v2` under a parent gets one thread
+at spawn: it belongs to the child, and the parent sits in it as a guest. It
+is where the two discuss the child's plan before the parent answers the
+child's `parent-plan-accept` (claunch-pubfq). The parent's seat there is the
+parent's, not a reviewer's: it discusses the plan and gives its accept; the
+child still does the work.
+
+- As the child: discuss your plan there, naming the parent (`@<parent>`) so
+  it is typed in. Do not open a second thread for the same talk.
+- As the parent: `thread_open_child(child=...)` takes you into that thread.
+  It reuses the child's thread (reopening it if it was closed) or, for a
+  child that has none -- an older session, a thread removed -- opens one.
+  Only an ancestor of the child may call it; the child is told, and your
+  `text` is written as your message.
+- The parent is told of the child's plan changes and of the user's picks
+  on it as `[claunch plan] child ...` notices. The child is not told of the
+  parent's plan.
+
 ### Threads and QA questions
 
 Threads and QA questions link to each other: a thread opened about a question

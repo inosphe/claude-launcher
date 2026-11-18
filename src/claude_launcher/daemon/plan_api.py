@@ -177,6 +177,38 @@ def decided_text(session: str, node: dict, previous: Optional[dict]) -> str:
     return "\n".join(lines)
 
 
+def child_changed_text(child: str, plan: Optional[dict], what: str) -> str:
+    """The block a parent gets when its child's plan changed (claunch-pubfq).
+
+    Built when it is typed, from the plan as it stands then: a burst of
+    writes collapses into one block (the outbox keeps one per child) that
+    reads the latest revision, not the first one."""
+    if not plan:
+        return (f"{PREFIX} child {child} cleared its plan ({what}). "
+                f"Read it: plan_get session={child}")
+    summ = plan.get("summary") or {}
+    lines = [f"{PREFIX} child {child} changed its plan ({what}): rev {plan.get('revision')} "
+             f"\"{plan.get('title') or ''}\"",
+             f"  steps {summ.get('done', 0)}/{summ.get('steps', 0)} done, "
+             f"decisions waiting on the user {summ.get('waiting_decisions', summ.get('waiting', 0))}"]
+    lines.append(f"Read it: plan_get session={child}. This is a notice only -- your own plan is "
+                 f"not changed and the child is not told about yours. Discuss it in the child's "
+                 f"parent-child thread (thread_open_child child={child}) if it needs your word.")
+    return "\n".join(lines)
+
+
+def child_decided_text(child: str, node: dict) -> str:
+    """The block a parent gets when the user decided on its child's plan."""
+    res = node.get("result") or {}
+    pick = res.get("choice") or res.get("verdict") or res.get("action") or ""
+    lines = [f"{PREFIX} the user decided on child {child}'s plan: {node['kind']} {node['id']} "
+             f"\"{node.get('title') or ''}\" -> \"{pick}\""]
+    if res.get("note"):
+        lines += ["their note:", _quote(res["note"])]
+    lines.append(f"Read it: plan_get session={child}. Notice only -- the child acts on it.")
+    return "\n".join(lines)
+
+
 def rediscuss_text(session: str, node: dict, previous: Optional[dict], rediscuss: dict) -> str:
     """The block for the user's 「결정 불가 - 재논의 요망」 (claunch-fiv0g):
     they could not pick among the session's options, so the decision was not
@@ -312,6 +344,34 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
         except Exception:  # noqa: BLE001
             return None
         return None if s.exited else s
+
+    def notify_parent(session: str, kind: str, make) -> None:
+        """Tell ``session``'s live spawn parent about its plan (claunch-pubfq).
+
+        Only the parent is told, never the other way round. ``kind``
+        ``child-plan`` (a change the child wrote) keeps one waiting block per
+        child, so a burst of writes types once; it is not sent while the
+        child's run stands on the parent's plan accept, whose own question
+        already carries the plan. ``child-decide`` (the user's pick) keeps its
+        own slot and is always sent. Best effort: a failure here never fails
+        the plan write."""
+        try:
+            parent = parent_of(session)
+            if not parent or live(parent) is None:
+                return
+            if kind == "child-plan":
+                from . import cflow2_pause
+                if cflow2_pause.session_at_parent_accept(manager, session):
+                    return
+            outbox.send(f"{parent}:{kind}:{session}", parent, kind, make)
+        except Exception:  # noqa: BLE001 -- a notice, not part of the write
+            log.debug("plan: parent notice for %s failed", session, exc_info=True)
+
+    def notify_change(session: str, actor: str, what: str) -> None:
+        if actor != session:
+            return
+        notify_parent(session, "child-plan",
+                      lambda: child_changed_text(session, with_delivery(plans.get(session)), what))
 
     def mesh_of(project: str, asked: str) -> tuple:
         """``(mesh, why)``: the mesh an aggregator of ``project`` joins --
@@ -570,14 +630,21 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
         res, err = await call(plans.set, actor, session, body.get("revision"), title=body.get("title"),
                               goal=body.get("goal"), issue=body.get("issue"), steps=body.get("steps"),
                               closure=body.get("closure"), context=context_of(session))
-        return err or web.json_response({"plan": res})
+        if err:
+            return err
+        notify_change(session, actor, "plan_set")
+        return web.json_response({"plan": res})
 
     async def h_patch(request):
         body = await body_of(request)
         fields = {k: body.get(k) for k in ("title", "detail", "status", "options")}
-        res, err = await call(plans.patch, actor_of(body), session_of(body), request.match_info["id"],
+        actor, session = actor_of(body), session_of(body)
+        res, err = await call(plans.patch, actor, session, request.match_info["id"],
                               reopen=body.get("reopen"), **fields)
-        return err or web.json_response(res)
+        if err:
+            return err
+        notify_change(session, actor, f"node {request.match_info['id']}")
+        return web.json_response(res)
 
     async def h_clear(request):
         body = await body_of(request)
@@ -591,7 +658,10 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
                               round=body.get("round"), title=body.get("title"), goal=body.get("goal"),
                               issue=body.get("issue"), context=context_of(session),
                               leftover=body.get("leftover"))
-        return err or web.json_response(res)
+        if err:
+            return err
+        notify_change(session, actor_of(body), f"new round {body.get('round')}")
+        return web.json_response(res)
 
     async def h_decide(request):
         body = await body_of(request)
@@ -602,6 +672,8 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
         if err:
             return err
         node = res["node"]
+        if not res.get("rediscuss"):
+            notify_parent(session, "child-decide", lambda: child_decided_text(session, node))
         text = (rediscuss_text(session, node, res["previous"], res["rediscuss"]) if res.get("rediscuss")
                 else decided_text(session, node, res["previous"]))
         key = f"{session}:{node['id']}"

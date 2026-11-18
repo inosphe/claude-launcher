@@ -255,6 +255,22 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   `qa_ask thread=`는 쓰레드 소유 세션만 할 수 있어 게스트는 400을 받는다. 그 밖의 「작업을 직접 하지 않음」,
   「QA 도구를 쓰지 않음」은 전달 블록과 `mcp-threads` 프롬프트 팩의 지시로만 제한된다.
 
+
+### 부모-자식 쓰레드 (claunch-pubfq)
+
+부모가 있는 `improv-worker-v2` 자식 세션을 만들면 데몬이 자식 세션에 부모와의 쓰레드를 하나 열고 부모를 게스트로
+넣는다(`daemon/api.py`의 `_onboard_and_launch`, 제목 `부모 <부모> ↔ <자식>: plan 협의`). 리뷰어 자식, fork·quick-fork
+자식, 다른 워크플로의 자식에는 열지 않는다(`_wants_parent_channel`). 자식은 이 쓰레드에서 plan을 부모와 협의하고,
+부모는 자식의 plan 승인(`parent-plan-accept`)에 답한다.
+
+| 동작 | 경로 | 할 수 있는 쪽 |
+|---|---|---|
+| 열기·다시 열기 | `POST /api/threads/parent-channel {session, child, title?, text?}`, MCP `thread_open_child` | 자식의 조상 세션(사용자 400, 조상이 아니면 403) |
+
+- 쓰레드가 닫혔거나 이 기능 이전에 만든 자식이면 부모가 위 경로로 연다. 부모가 이미 게스트인 쓰레드가 있으면 그
+  쓰레드를 다시 쓰고(닫혀 있으면 다시 연다), 없으면 새로 만든다(`ThreadStore.open_for_parent`). 게스트 행의
+  초대한 쪽은 부모 세션이다. `text`는 부모의 게스트 메시지로 남는다.
+
 ## 멘션 (claunch-p9wes.1.1)
 
 메시지 본문의 `@<세션 id>`, `@all`, `@user`가 그 메시지를 어느 세션의 터미널에 타자할지 정한다. 파싱은

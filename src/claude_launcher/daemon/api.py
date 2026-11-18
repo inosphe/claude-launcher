@@ -14280,6 +14280,24 @@ async def _onboard_and_launch(
             raise
         opening = (opening + "\n\n" if opening else "") + thread.pop("block")
         report["thread"] = thread
+    # The parent-child thread (claunch-pubfq): a child that plans under its
+    # parent's accept gets its channel with the parent before it starts, the
+    # parent seated as its guest. Opened ahead of the launch so the child's
+    # opening names it; never a reason to refuse the session (logged and
+    # reported instead -- the parent can open it later, thread_open_child).
+    parent_thread = None
+    if _wants_parent_channel(parent, plan, session, body):
+        try:
+            parent_thread = await request.app["thread_parent_channel"](
+                parent, name, title=f"부모 {parent} ↔ {name}: plan 협의", at_spawn=True)
+            pt = parent_thread["thread"]
+            from . import threads_api
+            opening = ((opening + "\n\n" if opening else "")
+                       + threads_api.parent_channel_owner_text(pt, parent, at_spawn=True))
+            report["parent_thread"] = {"id": pt["id"], "parent": parent}
+        except Exception as exc:  # noqa: BLE001 -- the channel is optional
+            log.warning("parent-child thread for %r failed", name, exc_info=True)
+            report["parent_thread"] = {"error": str(exc), "parent": parent}
     # Keep the block before it goes out: the panel's "re-inject" hands over
     # exactly this text when a start did not land (daemon/session_opening.py),
     # and a copy made after the launch could miss a create that died mid-way.
@@ -14302,6 +14320,8 @@ async def _onboard_and_launch(
             # The thread belongs to a session that never started: leaving it
             # behind puts a conversation in a pane whose owner does not exist.
             _drop_initial_thread(request, thread.get("id") or "")
+        if parent_thread is not None and parent_thread.get("created"):
+            _drop_initial_thread(request, parent_thread["thread"]["id"])
         manager.discard(name)
         await onboard.unwind(report, name=name, cwd=cwd, mesh_mgr=_mesh_mgr(request))
         raise
@@ -17914,6 +17934,29 @@ def _checked_on_created(request, body: dict, name: str):
     except thread_store.ThreadError as exc:
         raise onboard.OnboardError(str(exc)) from None
     return tid, actor, thread
+
+
+#: The workflows whose plan stage asks the parent's accept
+#: (``parent-plan-accept``, claunch-pubfq): a child that runs one of them is
+#: given its parent-child thread at spawn.
+PARENT_CHANNEL_WORKFLOWS = frozenset({"improv-worker-v2"})
+
+
+def _wants_parent_channel(parent: Optional[str], plan, session, body: dict) -> bool:
+    """Whether a new session gets a parent-child thread at spawn: it has a
+    parent and runs a workflow that plans under the parent's accept, and it
+    is not a reviewer child, a quick-fork (its parent already holds the
+    conversation it copies) or a fork in general (down-delegate)."""
+    if not parent:
+        return False
+    if str(getattr(plan, "workflow", "") or "").strip() not in PARENT_CHANNEL_WORKFLOWS:
+        return False
+    role = str(getattr(plan, "role", "") or body.get("role") or "").strip().lower()
+    if role == "reviewer":
+        return False
+    if body.get("fork") or getattr(session.sdef, "quick_fork_of", None):
+        return False
+    return True
 
 
 def _initial_thread(body: dict, name: str, manager) -> Optional[dict]:
