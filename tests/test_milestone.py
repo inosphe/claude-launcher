@@ -99,6 +99,19 @@ class FakeBoard:
         self.calls.append(("defer", iid))
         self.rows[iid]["status"] = "deferred"
 
+    def create(self, title, *, parent, labels, description, type="task"):
+        iid = f"new{len([r for r in self.rows if r.startswith('new')]) + 1}"
+        self.calls.append(("create", iid, title, parent, tuple(labels)))
+        self.add(iid, type=type, parent=parent,
+                 labels=[x for x in labels if x != f"spec:{NAME}"],
+                 description=description)
+        self.rows[iid]["title"] = title
+        return iid
+
+    def dep_add(self, issue, blocker):
+        self.calls.append(("dep_add", issue, blocker))
+        self.rows[issue]["blocked_by"].append(blocker)
+
     def writes(self):
         return [c for c in self.calls if c[0] not in ("list", "ready")]
 
@@ -275,8 +288,12 @@ def test_confirm_is_requested_once_when_every_scope_is_closed():
     assert milestone.state(b, NAME)["next"] == "confirm"
     assert milestone.request_confirm(b, NAME, "abc123")["requested"] is True
     assert milestone.request_confirm(b, NAME, "abc123")["requested"] is False
+    # A new HEAD (a follow-up scope merged after 「문제 있음」) asks again.
+    assert milestone.request_confirm(b, NAME, "def456")["requested"] is True
+    assert milestone.request_confirm(b, NAME, "def456")["requested"] is False
     assert b.rows["check"]["comments"] == [
-        "CONFIRM REQUESTED @ abc123\n- build: build not run (the epic records no build_command)"]
+        f"CONFIRM REQUESTED @ {h}\n- build: build not run (the epic records no build_command)"
+        for h in ("abc123", "def456")]
     b.rows["check"]["status"] = "closed"
     assert milestone.state(b, NAME)["next"] == "done"
 
@@ -308,7 +325,7 @@ def test_nothing_in_the_milestone_cli_answers_a_decision():
                 ._subparsers._group_actions[0].choices)
     assert verbs == {"epic", "state", "ready", "assign", "integrate", "fail",
                      "decision", "hold", "adopt", "outside", "confirm", "worktree", "planner",
-                     "build", "land", "freeze", "base", "gds6", "publish"}
+                     "build", "land", "freeze", "base", "gds6", "publish", "check"}
     assert not verbs & {"answer", "approve", "reject", "skip", "next"}
 
 
@@ -696,6 +713,16 @@ def _land(b, repo, **kw):
                           **kw)
 
 
+def _approve(b, repo, *, request=True):
+    """A person's approval at the HEADs there now (the Fleet card's press)."""
+    if request:
+        milestone.request_confirm(b, NAME, git(repo["wt"], "rev-parse", "HEAD"))
+    rec = milestone.check_request(b, NAME)
+    return milestone.approve_check(b, NAME, head=rec["integration_head"],
+                                   master=rec["master_head"], by="person (dashboard)",
+                                   build_not_run_ok=True)
+
+
 def _with_origin(repo, tmp_path):
     bare = tmp_path / "origin.git"
     git(tmp_path, "init", "-q", "--bare", "-b", "master", str(bare))
@@ -735,14 +762,15 @@ def test_local_landing_merges_no_ff_records_on_master_and_pushes_nothing(repo, t
     b, merge = _landing_board(repo)
     old = git(repo["main"], "rev-parse", "master")
     head = git(repo["wt"], "rev-parse", "HEAD")
-    # The milestone is not done until a person closes the play check.
+    # The milestone does not land until a person approves the play check.
     assert milestone.request_confirm(b, NAME, head)["requested"] is True
     assert b.rows["check"]["comments"][-1].endswith(
         "- build: build not run (the epic records no build_command)")
     held = _land(b, repo)
-    assert held["result"] == "held" and "closing it approves" in held["why"]
+    assert held["result"] == "held" and held["unapproved"] is True
+    assert "승인 기록 없음" in held["why"] and milestone.APPROVE_WHERE in held["why"]
     assert git(repo["main"], "rev-parse", "master") == old
-    b.rows["check"]["status"] = "closed"
+    aid = _approve(b, repo, request=False)["approval"]
     out = _land(b, repo)
     assert out["result"] == "landed" and out["mode"] == "local"
     master = git(repo["main"], "rev-parse", "master")
@@ -758,6 +786,11 @@ def test_local_landing_merges_no_ff_records_on_master_and_pushes_nothing(repo, t
     assert note.splitlines()[0] == "MILESTONE ON MASTER"
     assert f"- master: {master}" in note and f"- merge: {merge}" in note
     assert "- push pending: 4 commits" in b.rows["E"]["comments"][-1]
+    # The completion is on the check, which the landing closed.
+    assert out["approval"] == aid
+    assert f"CONFIRM LANDED {aid} {master}" in b.rows["check"]["comments"]
+    assert b.rows["check"]["status"] == "closed"
+    assert milestone.check_request(b, NAME)["state"] == "landed"
     # Again: nothing more is written.
     n = len(b.writes())
     assert _land(b, repo)["again"] is True and len(b.writes()) == n
@@ -831,7 +864,7 @@ def _squash_on_origin(bare, tmp_path, branch="milestone/shelter-M1"):
 def test_pr_landing_pushes_opens_detects_a_squash_merge_and_brings_master_up(repo, tmp_path):
     bare = _with_origin(repo, tmp_path)
     b, merge = _landing_board(repo, landing="pr")
-    b.rows["check"]["status"] = "closed"
+    _approve(b, repo)
     head = git(repo["wt"], "rev-parse", "HEAD")
     forge = FakeForge()
     out = _land(b, repo, forge=forge)
@@ -855,7 +888,7 @@ def test_pr_landing_pushes_opens_detects_a_squash_merge_and_brings_master_up(rep
 def test_a_pr_closed_without_merging_is_told_once_and_nothing_is_discarded(repo, tmp_path):
     _with_origin(repo, tmp_path)
     b, _ = _landing_board(repo, landing="pr")
-    b.rows["check"]["status"] = "closed"
+    _approve(b, repo)
     forge = FakeForge()
     url = _land(b, repo, forge=forge)["url"]
     old = git(repo["main"], "rev-parse", "master")
@@ -907,7 +940,7 @@ def test_freeze_posts_the_milestone_after_it_is_on_master(repo):
     with pytest.raises(milestone.MilestoneError, match="land the milestone first"):
         milestone.freeze(b, NAME, by="sched", poster=poster)
     assert sent == []
-    b.rows["check"]["status"] = "closed"
+    _approve(b, repo)
     _land(b, repo)
     out = milestone.freeze(b, NAME, by="sched", poster=poster)
     assert out["result"] == "frozen" and out["frozen"] == ["r1", "r2"]
@@ -920,7 +953,7 @@ def test_a_refused_or_unreachable_freeze_is_reported(repo):
     import io
     import urllib.error
     b, _ = _landing_board(repo)
-    b.rows["check"]["status"] = "closed"
+    _approve(b, repo)
     _land(b, repo)
 
     def refused(url, body, timeout):
@@ -935,6 +968,158 @@ def test_a_refused_or_unreachable_freeze_is_reported(repo):
         raise urllib.error.URLError("refused")
 
     assert milestone.freeze(b, NAME, by="sched", poster=down)["result"] == "unreachable"
+
+
+# --------------------------------------------------------------------------- #
+# the play check as a person's approval (claunch-f92qg)
+# --------------------------------------------------------------------------- #
+
+def _requested(repo, **planner):
+    b, _ = _landing_board(repo, **planner)
+    milestone.request_confirm(b, NAME, git(repo["wt"], "rev-parse", "HEAD"))
+    return b
+
+
+def test_closing_the_check_without_an_approval_merges_nothing(repo):
+    b = _requested(repo)
+    old = git(repo["main"], "rev-parse", "master")
+    b.rows["check"]["status"] = "closed"
+    out = _land(b, repo)
+    assert out["result"] == "held" and out["unapproved"] is True
+    assert "승인 기록 없음" in out["why"] and "closed without an approval" in out["why"]
+    assert git(repo["main"], "rev-parse", "master") == old
+    assert not any(c.startswith("MILESTONE ON MASTER") for c in b.rows["s1"]["comments"])
+    assert milestone.check_request(b, NAME)["state"] == "closed-unapproved"
+
+
+def test_the_request_record_carries_heads_build_scopes_and_mode(repo):
+    b = _requested(repo)
+    rec = milestone.check_request(b, NAME)
+    head = git(repo["wt"], "rev-parse", "HEAD")
+    assert rec["state"] == "awaiting" and rec["id"] == "milestone-check:check"
+    assert rec["integration_head"] == head == rec["requested_head"]
+    assert rec["master_head"] == git(repo["main"], "rev-parse", "master")
+    assert rec["integration_branch"] == "milestone/shelter-M1"
+    assert rec["build"]["state"] == "not-run"  # never read as passed
+    assert rec["scopes"] == {"closed": ["s1"], "split": [], "open": [], "total": 1}
+    assert rec["landing_mode"] == "local" and "--no-ff" in rec["effect"]
+    assert rec["approval"] is None and rec["result"] == {"landed": "", "failed": ""}
+
+
+def test_an_approval_at_heads_that_moved_is_refused_with_the_new_heads(repo):
+    b = _requested(repo)
+    rec = milestone.check_request(b, NAME)
+    n = len(b.writes())
+    with pytest.raises(milestone.StaleHeads, match="통합 HEAD") as e:
+        milestone.approve_check(b, NAME, head=repo["base"], master=rec["master_head"],
+                                by="p", build_not_run_ok=True)
+    assert e.value.current["integration_head"] == rec["integration_head"]
+    # Only master moved: the same refusal, naming master and its new HEAD.
+    new_master = commit(repo["main"], "m.txt", "master moves")
+    with pytest.raises(milestone.StaleHeads, match="master HEAD") as e:
+        milestone.approve_check(b, NAME, head=rec["integration_head"],
+                                master=rec["master_head"], by="p", build_not_run_ok=True)
+    assert "통합 HEAD" not in str(e.value) and "다시 확인해 주세요" in str(e.value)
+    assert e.value.current["master_head"] == new_master
+    assert len(b.writes()) == n
+
+
+def test_a_build_not_run_needs_the_second_confirmation_and_the_server_names_the_approver(repo):
+    b = _requested(repo)
+    rec = milestone.check_request(b, NAME)
+    kw = dict(head=rec["integration_head"], master=rec["master_head"])
+    with pytest.raises(milestone.MilestoneError, match="build was not run"):
+        milestone.approve_check(b, NAME, by="p", **kw)
+    with pytest.raises(milestone.MilestoneError, match="named by the server"):
+        milestone.approve_check(b, NAME, by=" ", build_not_run_ok=True, **kw)
+    assert not any(c.startswith("CONFIRM APPROVED") for c in b.rows["check"]["comments"])
+
+
+def test_approving_twice_is_one_record_and_landing_twice_is_one_merge(repo):
+    b = _requested(repo)
+    first = _approve(b, repo, request=False)
+    again = _approve(b, repo, request=False)
+    assert again == {**first, "again": True}
+    approved = [c for c in b.rows["check"]["comments"] if c.startswith("CONFIRM APPROVED")]
+    assert len(approved) == 1 and "- by: person (dashboard)" in approved[0]
+    assert milestone.check_request(b, NAME)["state"] == "approved"
+    out = _land(b, repo)
+    assert out["result"] == "landed"
+    master = git(repo["main"], "rev-parse", "master")
+    # A retry of the same land (the scheduler woken twice) merges nothing more.
+    assert _land(b, repo)["again"] is True
+    assert git(repo["main"], "rev-parse", "master") == master
+    assert sum(c.startswith("CONFIRM LANDED") for c in b.rows["check"]["comments"]) == 1
+
+
+def test_an_approval_whose_heads_moved_before_land_is_held_and_asks_again(repo):
+    b = _requested(repo)
+    _approve(b, repo, request=False)
+    old = git(repo["main"], "rev-parse", "master")
+    commit(repo["main"], "m.txt", "master moves after the approval")
+    out = _land(b, repo)
+    assert out["result"] == "held" and out["stale"] is True
+    assert "master HEAD" in out["why"] and "다시 확인해 주세요" in out["why"]
+    rec = milestone.check_request(b, NAME)
+    assert rec["stale"] is True and rec["state"] == "awaiting"
+    assert rec["master_head"] == git(repo["main"], "rev-parse", "master") != old
+    # The integration HEAD moving is held the same way.
+    b2 = _requested(repo)
+    _approve(b2, repo, request=False)
+    commit(repo["wt"], "d.txt", "integration moves")
+    out = _land(b2, repo)
+    assert out["result"] == "held" and "integration HEAD" in out["why"]
+
+
+def test_a_failed_merge_is_recorded_and_not_shown_as_landed(repo):
+    b = _requested(repo)
+    old = git(repo["main"], "rev-parse", "master")
+    (repo["main"] / "b.txt").write_text("conflicting", encoding="utf-8")
+    git(repo["main"], "add", "b.txt")
+    git(repo["main"], "commit", "-q", "-m", "master conflicts with b")
+    moved = git(repo["main"], "rev-parse", "master")
+    aid = _approve(b, repo, request=False)["approval"]
+    out = _land(b, repo)
+    assert out["result"] == "failed" and out["approval"] == aid
+    assert git(repo["main"], "rev-parse", "master") == moved != old
+    assert b.rows["check"]["comments"][-1].startswith(f"CONFIRM LAND FAILED {aid}: ")
+    assert b.rows["check"]["status"] == "open"
+    rec = milestone.check_request(b, NAME)
+    assert rec["state"] == "land-failed" and rec["result"]["landed"] == ""
+    assert rec["result"]["failed"]
+    assert not any(c.startswith("MILESTONE ON MASTER") for c in b.rows["s1"]["comments"])
+
+
+def test_a_problem_makes_a_follow_up_scope_the_check_waits_on(repo):
+    b = _requested(repo)
+    out = milestone.report_problem(b, NAME, text="점프가 안 된다\n2판에서", by="p")
+    new = out["scope"]
+    assert b.rows[new]["parent"] == "E" and f"spec:{NAME}" in b.rows[new]["labels"]
+    assert b.rows[new]["title"] == "한 판 확인 후속: 점프가 안 된다"
+    assert new in b.rows["check"]["blocked_by"]
+    assert b.rows["check"]["comments"][-1].startswith(
+        f"CONFIRM PROBLEM @ {git(repo['wt'], 'rev-parse', 'HEAD')} -> {new}: 점프가 안 된다")
+    rec = milestone.check_request(b, NAME)
+    assert rec["state"] == "scopes-open" and new in rec["scopes"]["open"]
+    assert new in rec["scopes"]["split"]
+    with pytest.raises(milestone.MilestoneError, match="scopes-open"):
+        milestone.approve_check(b, NAME, head=rec["integration_head"],
+                                master=rec["master_head"], by="p", build_not_run_ok=True)
+    assert _land(b, repo)["result"] == "held"
+    with pytest.raises(milestone.MilestoneError, match="say what is wrong"):
+        milestone.report_problem(b, NAME, text=" ", by="p")
+
+
+def test_the_shell_cli_reads_the_check_and_has_no_verb_that_approves(repo, monkeypatch, capsys):
+    b = _requested(repo)
+    assert _cli(monkeypatch, b, "check", "--spec", NAME, "--json") == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["step"]["state"] == "awaiting" and got["approve"] == milestone.APPROVE_WHERE
+    for verb in ("approve", "accept"):
+        with pytest.raises(SystemExit):
+            _cli(monkeypatch, b, verb, "--spec", NAME)
+    capsys.readouterr()
+    assert not any(c.startswith("CONFIRM APPROVED") for c in b.rows["check"]["comments"])
 
 
 def test_in_pr_mode_the_integration_branch_is_cut_from_the_remote_master(tmp_path, monkeypatch, capsys):

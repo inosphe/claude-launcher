@@ -1579,6 +1579,128 @@ globalThis.FleetPage = (() => {
     return box;
   }
 
+  // ------------------------------------------------------- human steps
+  /* A person's step of the launch (claunch-f92qg) -- today the milestone's
+     「한 판 확인」: the record GET /api/fleet/launches/{id}/human-steps
+     answers (the MCP tools read the same one), drawn as one card. The
+     approval is bound to the HEADs the card shows: the press sends them and
+     the server refuses (409, with the new HEADs) when either moved. The
+     merge is the scheduler's land, so after a press the card says
+     「승인됨 · 병합 대기」 until the board records CONFIRM LANDED. `HS` keeps
+     each card's notice, busy flag and problem text across the redraws. */
+  const HS = { notice: {}, busy: "", text: {} };
+  const STEP_STATE = {
+    awaiting: "확인 대기", approved: "승인됨 · 병합 대기", landed: "병합됨",
+    "land-failed": "LAND FAILED", "closed-unapproved": "승인 기록 없음",
+    "scopes-open": "범위 진행 중", "not-requested": "확인 요청 전", unreadable: "읽지 못함",
+  };
+  const sha12 = (sha) => short(sha) || "-";
+
+  function approveLabel(step) {
+    return step.landing_mode === "pr" ? "확인 완료 · master 반영 승인 (PR)"
+      : "확인 완료 · 로컬 master 반영 승인";
+  }
+
+  async function stepPress(launchId, step, verb, ctx) {
+    const base = `/api/fleet/launches/${encodeURIComponent(launchId)}/human-steps/${encodeURIComponent(step.check)}`;
+    const has = typeof confirm === "function";
+    let body;
+    if (verb === "approve") {
+      const q = `${approveLabel(step)}\n통합 ${step.integration_branch} @ ${sha12(step.integration_head)}\nmaster @ ${sha12(step.master_head)}\n${step.effect}\n\n이 HEAD 에서 확인을 마쳤고 반영을 승인할까?`;
+      if (has && !confirm(q)) return;
+      const notRun = step.build.state !== "passed";
+      if (notRun && has && !confirm(`엔진 빌드 결과가 없다 (${step.build.line || "build not run"}).\n빌드 없이 승인할까?`)) return;
+      body = { head: step.integration_head, master: step.master_head, build_not_run_ok: notRun };
+    } else {
+      const text = (HS.text[step.id] || "").trim();
+      if (!text) { HS.notice[step.id] = "문제 내용을 적는다"; ctx.rerender(); return; }
+      if (has && !confirm(`문제를 남긴다 — 후속 범위를 만들고 「한 판 확인」이 그것을 기다린다.\n\n${text}`)) return;
+      body = { text };
+    }
+    HS.busy = step.id; HS.notice[step.id] = ""; ctx.rerender();
+    const got = await call(`${base}/${verb}`, "POST", body);
+    HS.busy = "";
+    if (got.ok) {
+      HS.notice[step.id] = verb === "approve"
+        ? (got.body.again ? `이미 승인됨 (${got.body.approval})` : `승인됨 (${got.body.approval}) — 스케줄러의 병합을 기다린다`)
+        : `후속 범위 ${got.body.scope} 를 만들었다`;
+      if (verb === "problem") HS.text[step.id] = "";
+    } else if (got.body.stale) {
+      const c = got.body.current || {};
+      HS.notice[step.id] = `HEAD 가 움직였다 — 통합 ${sha12(c.integration_head)} · master ${sha12(c.master_head)}. 다시 확인해 주세요`;
+    } else {
+      HS.notice[step.id] = got.body.error || `HTTP ${got.status}`;
+    }
+    await ctx.refresh();
+  }
+
+  function humanStepCard(step, launchId, ctx) {
+    const box = node("section", "fl-st-block fl-hstep");
+    box.setAttribute("aria-label", `사람 단계 ${step.check || step.kind}`);
+    const head = node("div", "fl-row");
+    head.appendChild(node("h3", "fl-step", `「한 판 확인」 ${step.check || ""}`));
+    head.appendChild(node("span", `fl-chip fl-hs-${step.state}`, STEP_STATE[step.state] || step.state));
+    box.appendChild(head);
+    if (step.error) { box.appendChild(node("p", "wt-error", step.error)); return box; }
+    const facts = node("div", "fl-hs-facts");
+    const fact = (k, v) => { const r = node("div", "fl-hs-fact"); r.appendChild(node("span", "fl-muted", k)); r.appendChild(node("code", null, v)); facts.appendChild(r); };
+    fact("마일스톤", `${step.milestone || step.spec} (${step.epic})`);
+    fact("통합 브랜치", `${step.integration_branch} @ ${sha12(step.integration_head)}`);
+    fact("master", `${step.base_branch} @ ${sha12(step.master_head)}`);
+    if (step.requested_head && step.requested_head !== step.integration_head)
+      fact("요청 HEAD", `${sha12(step.requested_head)} (이후 통합 HEAD 가 움직였다)`);
+    fact("범위", `닫힘 ${step.scopes.closed.length}/${step.scopes.total}` +
+      (step.scopes.split.length ? ` · 분할 ${step.scopes.split.join(", ")}` : "") +
+      (step.scopes.open.length ? ` · 열림 ${step.scopes.open.join(", ")}` : ""));
+    fact("빌드", step.build.state === "passed" ? step.build.line : `실행 안 됨 — ${step.build.line || "기록 없음"}`);
+    fact("반영 방식", `${step.landing_mode} — ${step.effect}`);
+    box.appendChild(facts);
+    if (step.heads_error) box.appendChild(node("p", "wt-error", `HEAD 를 읽지 못했다: ${step.heads_error}`));
+    if ((step.items || []).length) {
+      const ul = node("ul", "fl-hs-items");
+      for (const it of step.items) ul.appendChild(node("li", null, it));
+      box.appendChild(ul);
+    }
+    const ap = step.approval;
+    if (step.state === "landed")
+      box.appendChild(node("p", "fl-hs-result", `병합됨 ${step.result.landed}` + (ap ? ` (승인 ${ap.id})` : "")));
+    else if (step.state === "land-failed")
+      box.appendChild(node("p", "wt-error", `LAND FAILED (승인 ${ap.id}): ${step.result.failed}`));
+    else if (step.state === "approved")
+      box.appendChild(node("p", "fl-hs-result", `승인됨 · 병합 대기 — 승인 ${ap.id}, ${ap.by}`));
+    else if (step.state === "closed-unapproved")
+      box.appendChild(node("p", "wt-error", "확인 chore 가 승인 기록 없이 닫혔다 — 병합하지 않았다. 확인했다면 아래에서 승인한다."));
+    if (step.stale && ap)
+      box.appendChild(node("p", "wt-error", `승인(${ap.id}) 뒤 HEAD 가 움직였다 — 통합 ${sha12(step.integration_head)} · master ${sha12(step.master_head)}. 다시 확인해 주세요`));
+    const canAct = ["awaiting", "closed-unapproved"].includes(step.state) && !step.heads_error;
+    if (canAct || step.state === "land-failed" || step.state === "approved") {
+      const bar = node("div", "fl-row");
+      const busy = HS.busy === step.id;
+      if (canAct) {
+        const b = button(busy ? `${approveLabel(step)}…` : approveLabel(step),
+          () => stepPress(launchId, step, "approve", ctx), "fl-action fl-hs-approve", busy);
+        b.setAttribute("aria-label", "확인 완료 승인");
+        bar.appendChild(b);
+        if (step.build.state !== "passed")
+          bar.appendChild(node("span", "fl-hs-warn", "⚠ 엔진 빌드가 돌지 않았다 — 승인 때 한 번 더 묻는다"));
+      }
+      const ta = node("textarea", "fl-hs-text");
+      ta.setAttribute("aria-label", "문제 내용");
+      ta.placeholder = "문제 있음: 무엇이 잘못됐는지";
+      ta.value = HS.text[step.id] || "";
+      ta.oninput = () => { HS.text[step.id] = ta.value; };
+      const pb = button("문제 있음", () => stepPress(launchId, step, "problem", ctx), "fl-action fl-hs-problem", busy);
+      pb.setAttribute("aria-label", "문제 있음");
+      box.appendChild(bar);
+      const prow = node("div", "fl-row");
+      prow.appendChild(ta);
+      prow.appendChild(pb);
+      box.appendChild(prow);
+    }
+    if (HS.notice[step.id]) box.appendChild(node("p", "wt-notice", HS.notice[step.id]));
+    return box;
+  }
+
   /* A launch's status as one column (claunch-zjbjs): the head, the
      milestone's scopes, the planner panel, the sessions and the actions.
      The #/fleet status tab and the session's Fleet pane both draw it, so
@@ -1592,6 +1714,8 @@ globalThis.FleetPage = (() => {
     out.push(head);
     out.push(node("p", "fl-muted", `${L.at} · mesh ${L.mesh || "-"} · workspace ${L.workspace || "-"} · 읽은 시각 ${S.at}`));
     if (!S.preset_found) out.push(node("p", "wt-error", `프리셋 ${L.preset}이 없다 — 선언된 현황을 그릴 수 없다`));
+    for (const step of S.human_steps || [])
+      out.push(humanStepCard(step, L.id, { refresh: ctx.refresh, rerender: ctx.rerender || (() => {}) }));
     if (S.milestone) out.push(scopeTable(S.milestone, ctx.me || ""));
     if (S.planner) out.push(plannerPanel(S.planner));
     out.push(sessionList(S.sessions));
@@ -1623,7 +1747,7 @@ globalThis.FleetPage = (() => {
     if (ST.error) side.appendChild(node("p", "wt-error", ST.error));
     if (!S) side.appendChild(node("p", "fl-muted", ST.loading ? "읽는 중…" : "실행 기록을 고른다"));
     else {
-      for (const n of statusView(S, { press, refresh: () => loadStatus(), busy: ST.busy, notice: ST.notice }))
+      for (const n of statusView(S, { press, refresh: () => loadStatus(), rerender: render, busy: ST.busy, notice: ST.notice }))
         side.appendChild(n);
     }
     grid.appendChild(side);
