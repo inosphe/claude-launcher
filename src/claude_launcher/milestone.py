@@ -1024,6 +1024,21 @@ def check_request(board, name: str, *, read_heads=None) -> Optional[dict]:
     }
 
 
+def closed_unapproved(board, name: str) -> Optional[str]:
+    """The check chore id when milestone ``name`` reads ``done`` only
+    because a person closed the check with no approval record and nothing
+    landed (claunch-f92qg): such a milestone is not finished. None
+    otherwise. Reads the board only (no git)."""
+    st = state(board, name)
+    if st["next"] != "done" or not st.get("check"):
+        return None
+    epic = find_epic(board, name)["id"]
+    if _on_master(board, epic):
+        return None
+    rec = _check_records(_comments(board, st["check"]))
+    return None if rec["approvals"] or rec["landed"] else st["check"]
+
+
 def approve_check(board, name: str, *, head: str, master: str, by: str,
                   build_not_run_ok: bool = False, read_heads=None) -> dict:
     """Record a person's approval of the play check at the HEADs they saw.

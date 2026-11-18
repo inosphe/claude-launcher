@@ -1110,6 +1110,23 @@ def test_a_problem_makes_a_follow_up_scope_the_check_waits_on(repo):
         milestone.report_problem(b, NAME, text=" ", by="p")
 
 
+def test_a_check_closed_with_no_approval_is_not_a_finished_milestone():
+    """The queue's finish test (fleet_api.queue_finished) reads this."""
+    b = milestone_board()
+    for s in ("s1", "s2", "s3"):
+        b.rows[s]["status"] = "closed"
+    assert milestone.closed_unapproved(b, NAME) is None      # check still open
+    b.rows["check"]["status"] = "closed"
+    assert milestone.closed_unapproved(b, NAME) == "check"
+    b.comment("E", "MILESTONE ON MASTER\n- master: " + "c" * 40)
+    assert milestone.closed_unapproved(b, NAME) is None      # landed
+    b2 = milestone_board()
+    for s in ("s1", "s2", "s3", "check"):
+        b2.rows[s]["status"] = "closed"
+    b2.comment("check", "CONFIRM APPROVED ca-x\n- integration head: 1\n- master: 2")
+    assert milestone.closed_unapproved(b2, NAME) is None     # approved, land pending
+
+
 def test_the_shell_cli_reads_the_check_and_has_no_verb_that_approves(repo, monkeypatch, capsys):
     b = _requested(repo)
     assert _cli(monkeypatch, b, "check", "--spec", NAME, "--json") == 0

@@ -615,6 +615,10 @@ def install(app, backend: Optional[Callable[..., workspec_import.Backend]] = Non
             return False, err
         st = milestone.state(b, row["name"])
         if st.get("next") == "done":
+            check = milestone.closed_unapproved(b, row["name"])
+            if check:   # closing the check approves nothing (claunch-f92qg)
+                return False, (f"{row['name']}: 승인 기록 없음 — 확인 chore {check} 가 승인 없이 "
+                               f"닫혔고 master 에 반영되지 않았다. {milestone.APPROVE_WHERE}")
             return True, ""
         closed = len(st.get("closed") or [])
         return False, f"{row['name']} 진행 중 — 범위 {closed}/{st.get('scopes', 0)} 닫힘, next {st.get('next')}"
