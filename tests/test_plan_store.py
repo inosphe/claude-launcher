@@ -67,16 +67,20 @@ def test_a_step_status_does_not_refuse_the_users_click(store):
     res = store.decide(P.USER, "s1", "d1", 1, choice="A")
     assert res["node"]["result"]["choice"] == "A"
     assert res["plan"]["summary"]["current"] == "write store"
-    # the children survive a patch on their parent
-    after = store.patch("s1", "s1", "d1", detail="more")["plan"]
+    # the children survive a patch on their parent (an answered decision rewords only on reopen)
+    after = store.patch("s1", "s1", "d1", detail="more", reopen="more context")["plan"]
     assert after["steps"][1]["children"][0]["id"] == "s2"
 
 
 def test_rewording_sets_the_result_aside_and_asks_again(store):
     plan(store)
     store.decide(P.USER, "s1", "d1", 1, choice="A")
-    out = store.patch("s1", "s1", "d1", options=[*OPTS, {"label": "C", "effect": "e", "risk": "r"}])
+    more = [*OPTS, {"label": "C", "effect": "e", "risk": "r"}]
+    with pytest.raises(P.PlanError, match="already answered decision d1"):
+        store.patch("s1", "s1", "d1", options=more)             # the user's answer is not dropped unasked
+    out = store.patch("s1", "s1", "d1", options=more, reopen="C 를 더했다")
     node = out["node"]
+    assert node["reopened"]["reason"] == "C 를 더했다"
     assert node["rev"] == 2 and node["result"] is None and node["previous"]["choice"] == "A"
     with pytest.raises(P.Conflict):
         store.decide(P.USER, "s1", "d1", 1, choice="A")

@@ -126,7 +126,9 @@ def decided_text(session: str, node: dict, previous: Optional[dict]) -> str:
             head = f"{PREFIX} The user chose \"{res.get('choice')}\" on your plan's decision {node['id']}:"
             body = _what(node) + [f"  expected effect: {opt.get('effect', '')}", f"  risk: {opt.get('risk', '')}"]
             then = ("Follow that branch: rewrite the steps under it with plan_set (or patch them with plan_node) "
-                    "so the plan shows the path you now take.")
+                    "so the plan shows the path you now take. Send this decision's own words back exactly as "
+                    "plan_get returns them: a rewrite that rewords an answered decision is refused, and asking "
+                    "again is plan_node reopen=<what changed>.")
             if was:
                 then = ("They confirmed " + ("your default" if previous.get("by") == "agent" else
                                              "their earlier choice") + "; nothing changes. " + then)
