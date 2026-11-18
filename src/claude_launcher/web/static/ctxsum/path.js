@@ -385,11 +385,15 @@ function buildModel(data, rels, opts) {
   };
 
   // the axis: the range, the person's silences longer than IDLE_GAP folded
-  // (before the first event and after the last one too)
+  // (before the first event and after the last one too). A range without
+  // any event of the person folds nothing: one fold over the whole range
+  // left no unfolded second, and the scale was the width per one second
+  // (claunch-5cijd.18).
   const t0 = since;
   const stamps = [since - 60, ...person.map((e) => e.at), until + 60];
   const gaps = [];
-  for (let i = 1; i < stamps.length; i++) if (stamps[i] - stamps[i - 1] > IDLE_GAP) gaps.push([stamps[i - 1] + 60, stamps[i] - 60]);
+  if (person.length)
+    for (let i = 1; i < stamps.length; i++) if (stamps[i] - stamps[i - 1] > IDLE_GAP) gaps.push([stamps[i - 1] + 60, stamps[i] - 60]);
   const axis = makeAxis(t0, until, gaps.filter(([a, b]) => b > a), fitW);
   const xOf = axis.xOf;
 
@@ -616,7 +620,7 @@ function buildModel(data, rels, opts) {
 
   return {
     since, until, t0, hours: data.hours || Math.round((until - since) / 3600),
-    pathMax, pathShown, jumps, pxPerMin: axis.pxPerSec * 60, order, rows, nodes: shown, path, marks, ticks, gaps: gapMarks, width, height,
+    pathMax, pathShown, jumps, pxPerMin: axis.pxPerSec * 60, axisX: [LEFT_PAD, axis.end], order, rows, nodes: shown, path, marks, ticks, gaps: gapMarks, width, height,
     visited: [...visited], priorWaits, priorSessions: priorBy.size, events: person.length,
     refs: refCount, crossings: crossings(rows),
     folded: [...others].sort(), openWaits, relCounts, unresolved,
