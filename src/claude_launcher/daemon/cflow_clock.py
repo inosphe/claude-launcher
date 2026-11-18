@@ -3124,6 +3124,21 @@ class RunEventClock:
         #: notification channel (kill_gate.KillGate.note_auto). Set by the
         #: daemon's main; None in tests that do not care.
         self.on_reviewer_ended: Optional[Callable[[str, str, str], None]] = None
+        #: ``(driver, run) -> reviewers the settle reap ended`` (claunch-4hpjw):
+        #: kept until that run's end-sequence reads it, so a run that settles
+        #: into ``new-task`` can have the same reviewers asked back for its
+        #: successor. In memory: a daemon restart in between forgets them, and
+        #: the successor's reviewer-ensure then spawns a fresh one.
+        self._settle_reaped: Dict[Tuple[str, str], List[str]] = {}
+        #: ``(driver, run, successor run, slot, reviewers) -> awaitable``:
+        #: called when
+        #: a finished run's slot holds a new run and the settle reap had ended
+        #: reviewers of the finished one (claunch-4hpjw,
+        #: :mod:`reviewer_recycle`). Set by the daemon's main; None in tests
+        #: that do not care.
+        self.on_successor: Optional[
+            Callable[[str, str, str, Tuple[str, str], List[str]], Awaitable[None]]
+        ] = None
 
     def start(self) -> None:
         if self._task is None:
@@ -3583,7 +3598,10 @@ class RunEventClock:
         """
         while self._settle_pending:
             driver, run_id, keep = self._settle_pending.pop(0)
-            self._end_reviewers(driver, run_id, reason=SETTLE_REAP, keep=keep)
+            ended = self._end_reviewers(driver, run_id, reason=SETTLE_REAP, keep=keep)
+            if ended:
+                kept = self._settle_reaped.setdefault((driver, run_id), [])
+                kept.extend(n for n in ended if n not in kept)
         while self._end_pending:
             cwd, scope, run_id, workflow, *rest = self._end_pending.pop(0)
             task = asyncio.get_running_loop().create_task(
@@ -3643,12 +3661,23 @@ class RunEventClock:
         if session.exited:
             return
         successor = _v2_successor(v2_slot, run_id) if v2_slot else None
+        reaped = self._settle_reaped.pop((scope, run_id), [])
         if successor:
             log.info(
                 "cflow kill-on-end: %r started run %s in slot %s after run %s "
                 "finished; leaving it running", scope, successor, v2_slot[1], run_id,
             )
             session.append_wal(superseded_block(scope, run_id, successor))
+            # The settle reap ended this run's reviewers; the next run of the
+            # same driver asks for them back (claunch-4hpjw).
+            if reaped and self.on_successor is not None:
+                try:
+                    await self.on_successor(
+                        scope, run_id, successor, v2_slot, list(reaped))
+                except Exception:  # noqa: BLE001 -- the run spawns a fresh one
+                    log.exception(
+                        "cflow reviewer recycle for %r (run %s) failed", scope, successor,
+                    )
             return
         if session.sdef.keep_alive:
             log.info(

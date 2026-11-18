@@ -71048,6 +71048,7 @@ const NOTICE_SOURCES = [
     deadline: "settles itself at its deadline: a child request is created as asked, a top-level request is created as the asker's child instead, a resume request is not resumed and files a spawn request; one held by Manual has no countdown and waits",
     refresh: () => refreshSpawnGate(), row: noticeRowSpawn },
   { id: "resume", label: "session resume requests", gate: true,
+    deadline: "an agent's request has no deadline; the daemon's reviewer recycle approves itself at its deadline",
     refresh: () => refreshResumeGate(), row: noticeRowResume },
   { id: "kill", label: "session kill requests", gate: true,
     refresh: () => refreshKillGate(), row: noticeRowKill },
@@ -73490,7 +73491,9 @@ function noticeRowResume(row, head, actions, rec) {
   row.appendChild(el(
     "div", "notice-sub gate-reason", `reason: ${rec.reason || "(no reason given)"}`
   ));
-  row.appendChild(el("div", "notice-sub gate-clock", RESUME_GATE_WAIT));
+  row.appendChild(rec.deadline
+    ? noticeClockLine(RESUME_GATE_AUTO, rec.deadline)
+    : el("div", "notice-sub gate-clock", RESUME_GATE_WAIT));
   actions.appendChild(noticePanelButton(
     "Approve", "approve", RESUME_GATE_APPROVE_TITLE,
     async (btn) => {
@@ -75049,12 +75052,22 @@ async function refreshReposyncGate() {
 /* the resume gate: an agent asks for an exited session back           */
 /* ------------------------------------------------------------------ */
 /* An agent's resume_session tool files a request with daemon/resume_gate.py
-   (claunch-yjhgx); nothing is relaunched until a person answers here. The
-   card has no countdown: the request has no deadline and waits until it is
-   approved or rejected (or the asker withdraws it, or the session comes back
-   some other way). The answer is typed into the asking session's terminal. */
+   (claunch-yjhgx); nothing is relaunched until a person answers here. An
+   agent's request has no deadline and waits until it is approved or rejected
+   (or the asker withdraws it, or the session comes back some other way). The
+   daemon's own reviewer recycle (daemon/reviewer_recycle.py, claunch-4hpjw)
+   files one with a deadline: its card counts down and, unanswered, the
+   request is approved. The answer is typed into the asking session's
+   terminal. */
 const RESUME_GATE_PREFIX = "resume-gate-";
 const RESUME_GATE_WAIT = "no deadline: waits until you answer";
+const RESUME_GATE_AUTO = "auto-approves in ";
+
+function resumeGateClockText(rec) {
+  return rec && rec.deadline
+    ? `${RESUME_GATE_AUTO}${gateCountdown(rec.deadline)}`
+    : RESUME_GATE_WAIT;
+}
 const RESUME_GATE_APPROVE_TITLE =
   "relaunch the session on its own conversation now, as the Respawn button does";
 const RESUME_GATE_REJECT_TITLE =
@@ -75128,7 +75141,12 @@ async function refreshResumeGate() {
     if (gateCardAside("resume", rec.id)) continue;
     seen.add(key);
     const card = notices.get(key);
-    if (card && card.node.isConnected) continue;   // nothing on it changes
+    if (card && card.node.isConnected) {
+      // Only the countdown moves on a standing card (a timed request).
+      const clock = card.node.querySelector(".gate-clock");
+      if (clock && rec.deadline) clock.textContent = resumeGateClockText(rec);
+      continue;
+    }
     dismissNotice(key);
     const node = el("div", "notice warn gate");
     const title = el("div", "notice-title");
@@ -75154,12 +75172,16 @@ async function refreshResumeGate() {
     actions.appendChild(approve);
     actions.appendChild(reject);
     actions.appendChild(gateAsideActions("resume", rec.id, key,
-      "close this card only — the request stays open with no deadline; the " +
-      "bell keeps it in the notification history"));
+      rec.deadline
+        ? "close this card only — nothing is answered, the request stays " +
+          "open and still auto-approves at its deadline; the bell keeps it " +
+          "in the notification history"
+        : "close this card only — the request stays open with no deadline; " +
+          "the bell keeps it in the notification history"));
     node.appendChild(title);
     node.appendChild(resumeGateSub(rec));
     node.appendChild(why);
-    node.appendChild(el("div", "notice-sub gate-clock", RESUME_GATE_WAIT));
+    node.appendChild(el("div", "notice-sub gate-clock", resumeGateClockText(rec)));
     node.appendChild(actions);
     noticeCardAdd(host, node, gateSeenAt("resume", rec.id));
     notices.set(key, { node, timer: null });

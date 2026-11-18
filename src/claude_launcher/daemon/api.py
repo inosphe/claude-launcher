@@ -784,12 +784,16 @@ def build_app(
     #: reposync_gate. Unanswered expires as a refusal.
     app["reposync_gate"] = reposync_gate.ReposyncGate()
     #: The approval gate an agent's request to resume an exited session
-    #: waits behind; see resume_gate. No deadline, kept on disk.
+    #: waits behind; see resume_gate. An agent's request has no deadline;
+    #: the daemon's own reviewer recycle carries one (claunch-4hpjw), whose
+    #: timers are armed here at startup. Kept on disk.
     app["resume_gate"] = resume_gate.ResumeGate(
         manager=manager,
         path=resume_gate.path(),
         notify=functools.partial(_deliver_to_session, manager),
     )
+    app.on_startup.append(app["resume_gate"].start)
+    app.on_shutdown.append(app["resume_gate"].cancel)
     #: The approval gate an agent's kill of another session waits behind
     #: (claunch-5aysr); see kill_gate. No deadline, kept on disk.
     app["kill_gate"] = kill_gate.KillGate(

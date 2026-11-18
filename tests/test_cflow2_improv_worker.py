@@ -3155,8 +3155,10 @@ def test_reviewer_is_released_at_auto_release_and_recycled_on_new_task():
     """claunch-phkt1: auto-release records the child reviewer the settle reap
     already ended and asks to kill only one still alive; end-new-task asks to
     resume that reviewer (a person's card, resume_gate) and leaves a
-    REVIEWER RECYCLE marker the next run's reviewer-ensure reads -- withdrawing
-    a still-pending request before it spawns, so two reviewers never stand."""
+    REVIEWER RECYCLE marker the next run's reviewer-ensure reads.
+    claunch-4hpjw moved the filing to the daemon (daemon/reviewer_recycle.py,
+    a five-minute card approved when unanswered); reviewer-ensure waits out a
+    still-pending request instead of withdrawing it."""
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
     nodes = doc["nodes"]
     release = _words(nodes["auto-release"]["prompt"])
@@ -3173,21 +3175,21 @@ def test_reviewer_is_released_at_auto_release_and_recycled_on_new_task():
     assert "`/` 뒤의 세션 이름과 비교한다" in release
     assert "`+`로 나눈 조각 가운데 reviewer가 있는지 본다" in release
     new_task = _words(nodes["end-new-task"]["prompt"])
-    assert "MCP `resume_session`" in new_task
+    # claunch-4hpjw: the daemon files the resume (it ended the reviewer), so
+    # the agent does not -- a second request on the same target is refused
+    assert "데몬이 한다" in new_task
+    assert "`daemon/reviewer_recycle.py`" in new_task
+    assert "이 세션은 `resume_session`을 부르지 않는다" in new_task
     assert "REVIEWER RECYCLE: <리뷰어 이름> resume-request <요청 id>" in new_task
+    assert "답이 없으면 승인으로 처리된다" in new_task
     assert "operator의 경로이므로 쓰지 않는다" in new_task
-    # filed after the new run stands: a resume approved while this run is
-    # still in settle would be reaped again by settle-reap
-    assert "새 런이 선 **뒤에** 같은 턴에서 되살리기를 요청한다" in new_task
-    assert "보고 전에 요청하지 않는다" in new_task
-    # a tie is broken by the name auto-release wrote, read before the new run
-    # replaces what cflow2 status shows
-    assert "`AUTO-RELEASE` 줄에 `reviewer: <이름>`으로 적은 이름을 고른다" in new_task
-    assert "끝난 런의 reviewer-ensure 값을 여기서 얻을 수 없다" in new_task
     assert "session.spawn" in nodes["end-new-task"]["effects"]
     ensure = _words(_reviewer_ensure_text())
     assert "REVIEWER RECYCLE:" in ensure
-    assert "`withdraw: true`로 요청을 거둔 뒤" in ensure
+    # pending is waited out (at most five minutes) instead of withdrawn
+    assert "`withdraw: true`로 요청을 거둔 뒤" not in ensure
+    assert "요청을 거두지 않고 기한(`deadline`)까지 기다린다" in ensure
+    assert "`decided_by: timeout`" in ensure
     assert "rejected·failed·withdrawn·moot" in ensure
 
 

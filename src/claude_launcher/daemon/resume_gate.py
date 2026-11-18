@@ -20,27 +20,38 @@ Settlement:
 * **Withdrawn** -- the asker took it back (only the asker can).
 * **Moot** -- the target is running again by some other way (an operator's
   respawn, a wake) or its record is gone; there is nothing left to answer.
-* **Unanswered** -- stays pending. There is no deadline: the user asked for
-  the request to wait as long as it takes. Unlike the restart gate, holding
-  it costs nothing that is running -- the target is already stopped, and the
-  asker is not blocked on a call; it is told the answer in its terminal.
+* **Unanswered** -- stays pending. An agent's request has no deadline: the
+  user asked for it to wait as long as it takes. Unlike the restart gate,
+  holding it costs nothing that is running -- the target is already
+  stopped, and the asker is not blocked on a call; it is told the answer in
+  its terminal.
+* **Timed out** -- only a request filed with a ``timeout`` (the daemon's own
+  reviewer recycle, :mod:`reviewer_recycle`, claunch-4hpjw): when its
+  deadline passes unanswered it is approved as if a person had pressed
+  Approve (``decided_by: timeout``). The user's decision: a reviewer the
+  daemon ended between two runs of the same worker comes back unless
+  somebody says no within five minutes.
 
 Every settlement is typed into the asking session's terminal (``notify``), so
 an agent never polls for it.
 
-Because a pending request has no deadline it has to outlive the daemon that
-took it, or a restart would silently drop the question: the records are kept
-in ``resume-requests.json`` beside the daemon's other state. One pending
+Because a pending request may have no deadline it has to outlive the daemon
+that took it, or a restart would silently drop the question: the records are
+kept in ``resume-requests.json`` beside the daemon's other state. A deadline
+is re-armed when the daemon's loop starts (:meth:`ResumeGate.start`); one
+that passed while the daemon was down gets :data:`BOOT_GRACE` seconds so the
+person can see the card before the clock answers. One pending
 request per target -- a second asker is refused (``GateBusy`` -> 409) with
 the first one's id, rather than stacking two cards for one decision.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
@@ -57,6 +68,12 @@ KEEP_SETTLED = 20
 #: The longest reason a request keeps; past it the rest is cut with a marker
 #: (a request must not fail over its prose).
 REASON_MAX = 4000
+
+#: The least time a deadline re-armed at daemon start is given.
+BOOT_GRACE = 60.0
+
+#: ``decided_by`` of a request its own deadline approved.
+TIMEOUT = "timeout"
 
 PENDING = "pending"
 RESUMING = "resuming"
@@ -86,6 +103,18 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _stamp(when: datetime) -> str:
+    return when.isoformat(timespec="seconds")
+
+
+def _parse(value) -> Optional[datetime]:
+    try:
+        when = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
 def clean_reason(text) -> str:
     reason = str(text or "").strip()
     if len(reason) > REASON_MAX:
@@ -99,7 +128,14 @@ def outcome_message(record: dict) -> str:
     target = record.get("target") or "?"
     status = record.get("status")
     head = f"[claunch resume-request {rid}]"
-    if status == APPROVED:
+    if status == APPROVED and record.get("decided_by") == TIMEOUT:
+        body = (
+            f"approved: nobody answered before the deadline, so session "
+            f"{target} was resumed by the clock. It comes back on its own "
+            "conversation and knows nothing of your request -- message it if "
+            "it should act on something."
+        )
+    elif status == APPROVED:
         body = (
             f"approved: session {target} was resumed (by "
             f"{record.get('decided_by') or '?'}). It comes back on its own "
@@ -146,6 +182,8 @@ class ResumeGate:
         #: asking session. Injected by api.build_app; None disables it.
         self._notify = notify
         self.records: Dict[str, dict] = {}
+        #: Armed deadlines, by request id (only requests filed with one).
+        self._timers: Dict[str, asyncio.TimerHandle] = {}
         self._load()
 
     # ------------------------------------------------------------------ #
@@ -188,6 +226,64 @@ class ResumeGate:
             self.records.pop(row["id"], None)
 
     # ------------------------------------------------------------------ #
+    # the clock (requests filed with a timeout only)
+    # ------------------------------------------------------------------ #
+    async def start(self, _app=None) -> None:
+        """Arm the deadlines of the pending requests read from disk (aiohttp
+        ``on_startup``: the loop is running from here on)."""
+        floor = datetime.now(timezone.utc) + timedelta(seconds=BOOT_GRACE)
+        changed = False
+        for row in self.records.values():
+            if row.get("status") != PENDING or not row.get("deadline"):
+                continue
+            deadline = _parse(row.get("deadline"))
+            if deadline is None or deadline < floor:
+                row["deadline"] = _stamp(floor)
+                changed = True
+            self._arm(row)
+        if changed:
+            self._save()
+
+    async def cancel(self, _app=None) -> None:
+        """The daemon is going down: free the timers. The records stay on
+        disk and the next daemon's :meth:`start` re-arms them."""
+        for rid in list(self._timers):
+            self._clear(rid)
+
+    def _arm(self, row: dict) -> None:
+        self._clear(row["id"])
+        deadline = _parse(row.get("deadline"))
+        if deadline is None:
+            return
+        delay = max(0.0, (deadline - datetime.now(timezone.utc)).total_seconds())
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # no loop yet: start() arms it
+        self._timers[row["id"]] = loop.call_later(delay, self._fire, row["id"])
+
+    def _clear(self, rid: str) -> None:
+        timer = self._timers.pop(rid, None)
+        if timer is not None:
+            timer.cancel()
+
+    def _fire(self, rid: str) -> None:
+        self._timers.pop(rid, None)
+        row = self.records.get(rid)
+        if row is None or row.get("status") != PENDING:
+            return
+        asyncio.ensure_future(self.expire(rid))
+
+    async def expire(self, rid: str) -> Optional[dict]:
+        """The deadline passed with no answer: the request is approved as a
+        person's Approve would (claunch-4hpjw). None when it is no longer
+        pending."""
+        row = self.records.get(rid)
+        if row is None or row.get("status") != PENDING:
+            return None
+        return await self.approve(rid, decided_by=TIMEOUT)
+
+    # ------------------------------------------------------------------ #
     # the ask
     # ------------------------------------------------------------------ #
     def _target(self, name: str):
@@ -196,7 +292,13 @@ class ResumeGate:
         except Exception:  # noqa: BLE001 -- ManagerError: no such record
             return None
 
-    def submit(self, *, session: str, target: str, reason: str) -> dict:
+    def submit(self, *, session: str, target: str, reason: str,
+               timeout: Optional[float] = None,
+               origin: Optional[str] = None) -> dict:
+        """File a request. ``timeout`` (seconds) gives it a deadline after
+        which it is approved unanswered; None keeps it waiting for a person
+        as long as it takes. ``origin`` names who filed it when that is not
+        the asking agent (``reviewer-recycle``)."""
         session = str(session or "").strip()
         target = str(target or "").strip()
         reason = clean_reason(reason)
@@ -212,6 +314,13 @@ class ResumeGate:
             )
         if target == session:
             raise GateRefused(400, "a session cannot ask to resume itself")
+        if timeout is not None:
+            try:
+                timeout = float(timeout)
+            except (TypeError, ValueError):
+                raise GateRefused(400, "timeout must be a number of seconds") from None
+            if timeout <= 0:
+                raise GateRefused(400, "timeout must be positive")
         found = self._target(target)
         if found is None:
             raise GateRefused(400, f"no session named {target!r}")
@@ -245,8 +354,15 @@ class ResumeGate:
             "decided_by": None,
             "decided_at": None,
         }
+        if timeout is not None:
+            now = datetime.now(timezone.utc)
+            record["timeout"] = timeout
+            record["deadline"] = _stamp(now + timedelta(seconds=timeout))
+        if origin:
+            record["origin"] = str(origin)
         self.records[record["id"]] = record
         self._save()
+        self._arm(record)
         return dict(record)
 
     # ------------------------------------------------------------------ #
@@ -265,6 +381,7 @@ class ResumeGate:
                 continue
             found = self._target(row.get("target") or "")
             if found is not None and not found.exited:
+                self._clear(row["id"])
                 row["status"] = MOOT
                 row["decided_by"] = "daemon"
                 row["decided_at"] = _utcnow()
@@ -297,6 +414,7 @@ class ResumeGate:
         row = self.records.get(rid)
         if row is None or row.get("status") != PENDING:
             return None
+        self._clear(rid)
         row["status"] = RESUMING
         try:
             await self.manager.respawn_async(row["target"])
@@ -332,6 +450,7 @@ class ResumeGate:
         row = self.records.get(rid)
         if row is None or row.get("status") != PENDING:
             return None
+        self._clear(rid)
         row["status"] = status
         row["decided_by"] = decided_by
         row["decided_at"] = _utcnow()

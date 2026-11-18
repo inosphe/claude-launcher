@@ -383,3 +383,171 @@ def test_the_mcp_tool_files_under_the_calling_session(home, monkeypatch):
         mesh_mcp.call_tool("resume_session", {"reason": "x"})
     with pytest.raises(mesh_mcp.MeshMcpError, match="request"):
         mesh_mcp.call_tool("resume_session", {"withdraw": True})
+
+
+# --------------------------------------------------------------------------- #
+# the deadline (claunch-4hpjw): only requests filed with a timeout
+# --------------------------------------------------------------------------- #
+def test_a_timed_request_is_approved_when_nobody_answers(home, tmp_path):
+    mgr = _manager(_FakeSession("lead"), _FakeSession("rev", exited=True))
+    calls = _fake_respawn(mgr)
+    notes = []
+    gate = _gate(mgr, tmp_path, notes)
+
+    async def go():
+        record = gate.submit(session="lead", target="rev", reason="r",
+                             timeout=0.05, origin="reviewer-recycle")
+        assert record["status"] == "pending"
+        assert record["timeout"] == 0.05 and record["deadline"]
+        assert record["origin"] == "reviewer-recycle"
+        assert calls == []
+        await asyncio.sleep(0.3)
+        return record["id"]
+
+    rid = asyncio.run(go())
+    settled = gate.get(rid)
+    assert settled["status"] == "approved"
+    assert settled["decided_by"] == resume_gate.TIMEOUT
+    assert calls == ["rev"]
+    assert "resumed by the clock" in notes[0][1]
+    assert gate._timers == {}
+
+
+def test_an_answer_before_the_deadline_stops_the_clock(home, tmp_path):
+    mgr = _manager(_FakeSession("lead"), _FakeSession("rev", exited=True))
+    calls = _fake_respawn(mgr)
+    gate = _gate(mgr, tmp_path)
+
+    async def go():
+        rid = gate.submit(session="lead", target="rev", reason="r",
+                          timeout=0.1)["id"]
+        assert rid in gate._timers
+        gate.reject(rid)
+        assert gate._timers == {}
+        await asyncio.sleep(0.3)
+        return rid
+
+    rid = asyncio.run(go())
+    assert gate.get(rid)["status"] == "rejected"
+    assert calls == []
+
+
+def test_a_deadline_is_rearmed_with_grace_when_the_daemon_starts(
+    home, tmp_path, monkeypatch,
+):
+    """The deadline outlives the daemon: a new gate's ``start`` arms it, and
+    one that passed while the daemon was down is moved to BOOT_GRACE from
+    now, so the card is seen before the clock answers it."""
+    mgr = _manager(_FakeSession("lead"), _FakeSession("rev", exited=True))
+    calls = _fake_respawn(mgr)
+    first = _gate(mgr, tmp_path)
+    rid = first.submit(session="lead", target="rev", reason="r", timeout=300)["id"]
+    assert first._timers == {}          # no loop: nothing armed yet
+    first.records[rid]["deadline"] = "2020-01-01T00:00:00+00:00"
+    first._save()
+
+    monkeypatch.setattr(resume_gate, "BOOT_GRACE", 0.05)
+    again = _gate(mgr, tmp_path)
+
+    async def go():
+        await again.start()
+        assert rid in again._timers
+        assert again.get(rid)["deadline"] > "2020-01-01T00:00:00+00:00"
+        await asyncio.sleep(0.4)
+
+    asyncio.run(go())
+    assert again.get(rid)["status"] == "approved"
+    assert calls == ["rev"]
+
+
+def test_an_untimed_request_is_not_armed_by_start(home, tmp_path):
+    mgr = _manager(_FakeSession("lead"), _FakeSession("rev", exited=True))
+    gate = _gate(mgr, tmp_path)
+    rid = gate.submit(session="lead", target="rev", reason="r")["id"]
+    asyncio.run(gate.start())
+    assert gate._timers == {}
+    assert gate.get(rid)["status"] == "pending"
+
+
+@pytest.mark.parametrize("timeout", ["soon", 0, -5])
+def test_a_bad_timeout_is_refused(home, tmp_path, timeout):
+    mgr = _manager(_FakeSession("lead"), _FakeSession("rev", exited=True))
+    gate = _gate(mgr, tmp_path)
+    with pytest.raises(resume_gate.GateRefused, match="timeout") as info:
+        gate.submit(session="lead", target="rev", reason="r", timeout=timeout)
+    assert info.value.status == 400
+    assert gate.list() == []
+
+
+# --------------------------------------------------------------------------- #
+# the daemon's reviewer recycle (claunch-4hpjw)
+# --------------------------------------------------------------------------- #
+def _recycle(gate, monkeypatch, reviewers, issue="claunch-x1"):
+    from claude_launcher.daemon import reviewer_recycle
+
+    monkeypatch.setattr(reviewer_recycle, "run_issue", lambda slot: issue)
+    comments, told = [], []
+
+    async def comment(cwd, iss, text):
+        comments.append((cwd, iss, text))
+
+    def tell(name, text):
+        told.append((name, text))
+        return True
+
+    out = asyncio.run(reviewer_recycle.recycle(
+        gate=gate, driver="lead", run_id="r1", successor="r2",
+        slot=("/w/lead", "lead"), reviewers=reviewers,
+        comment=comment, tell=tell))
+    return out, comments, told
+
+
+def test_recycle_files_a_timed_request_and_records_it(home, tmp_path, monkeypatch):
+    from claude_launcher.daemon import reviewer_recycle
+
+    mgr = _manager(_FakeSession("lead"), _FakeSession("rev", exited=True))
+    calls = _fake_respawn(mgr)
+    gate = _gate(mgr, tmp_path)
+    out, comments, told = _recycle(gate, monkeypatch, ["rev"])
+
+    [row] = out
+    record = gate.get(row["request"])
+    assert record["session"] == "lead" and record["target"] == "rev"
+    assert record["timeout"] == reviewer_recycle.TIMEOUT == 300.0
+    assert record["origin"] == reviewer_recycle.ORIGIN
+    assert "r2" in record["reason"] and "claunch-x1" in record["reason"]
+    assert calls == []                  # filed, not resumed
+    assert comments == [("/w/lead", "claunch-x1",
+                         f"REVIEWER RECYCLE: rev resume-request {record['id']} "
+                         f"(filed by the claunch daemon; auto-approves at "
+                         f"{record['deadline']} if nobody answers)")]
+    assert told[0][0] == "lead"
+    assert told[0][1].startswith("[claunch reviewer-recycle]")
+    assert record["id"] in told[0][1]
+
+
+def test_recycle_records_a_refusal_and_files_nothing(home, tmp_path, monkeypatch):
+    mgr = _manager(_FakeSession("lead"), _FakeSession("live"),
+                   _FakeSession("rev", exited=True), _FakeSession("other"))
+    gate = _gate(mgr, tmp_path)
+    gate.submit(session="other", target="rev", reason="mine")
+    out, comments, told = _recycle(gate, monkeypatch, ["live", "rev"])
+
+    assert [r["reviewer"] for r in out] == ["live", "rev"]
+    assert all("request" not in r for r in out)
+    assert "running" in out[0]["refused"]
+    assert [c[2].split(" -- ")[0] for c in comments] == [
+        "REVIEWER RECYCLE: live not requested",
+        "REVIEWER RECYCLE: rev not requested",
+    ]
+    assert all("spawns a fresh one" in t[1] for t in told)
+    assert len(gate.list()) == 1        # only the other asker's request
+
+
+def test_recycle_without_an_issue_still_tells_the_driver(home, tmp_path, monkeypatch):
+    mgr = _manager(_FakeSession("lead"), _FakeSession("rev", exited=True))
+    gate = _gate(mgr, tmp_path)
+    out, comments, told = _recycle(gate, monkeypatch, ["rev"], issue="")
+    assert out[0]["request"]
+    assert comments == []
+    assert len(told) == 1

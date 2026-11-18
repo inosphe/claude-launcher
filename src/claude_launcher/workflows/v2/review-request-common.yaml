@@ -149,19 +149,23 @@ fragments:
         남기고 스폰 없이 넘어간다. 넘어간 peer-review가 명단을 못 읽으면
         review-unrouted 선택으로 온다.
 
-      ── 재활용: 앞 런의 리뷰어를 되살렸는가 (claunch-phkt1) ──
+      ── 재활용: 앞 런의 리뷰어를 되살렸는가 (claunch-phkt1, claunch-4hpjw) ──
       1이 나왔으면 스폰하기 전에 이 런의 이슈(`claunch beads comments
-      ${data.claim.issue}`)에 앞 런의 end-new-task가 남긴 `REVIEWER RECYCLE:
-      <리뷰어> resume-request <요청 id>`가 있는지 본다. 없으면 위 1대로
-      스폰한다. 있으면 MCP `resume_session`에 `request: <요청 id>`만 주어
-      처분을 읽는다:
-      · approved — 그 리뷰어가 다시 살아 있다. 응답자 명령을 다시 돌린다.
-        0이면 스폰하지 않는다(그 리뷰어는 여전히 내 직속 자식이고 role
-        reviewer다). 그래도 1이면 위 1대로 스폰한다.
-      · pending — `withdraw: true`로 요청을 거둔 뒤 위 1대로 스폰한다.
-        기다리지 않는다(되살리기는 기한이 없고, 리뷰를 그 답에 묶으면 런이
-        사람 앞에 선다). 거두지 않고 스폰하면 승인이 늦게 났을 때 리뷰어가
-        둘이 된다.
+      ${data.claim.issue}`)에 데몬이 남긴 `REVIEWER RECYCLE: <리뷰어>
+      resume-request <요청 id>`가 있는지 본다. 그 요청은 앞 런이 new-task로
+      이 런을 세웠을 때 데몬이 낸 것이다(`daemon/reviewer_recycle.py`). 기한은
+      5분이고, 답이 없으면 승인으로 처리된다. 없거나 `not requested`면 위
+      1대로 스폰한다. 있으면 MCP `resume_session`에 `request: <요청 id>`만
+      주어 처분을 읽는다:
+      · approved — 그 리뷰어가 다시 살아 있다(사람이 승인했거나 기한이
+        지나 자동 승인됐다, `decided_by: timeout`). 응답자 명령을 다시
+        돌린다. 0이면 스폰하지 않는다(그 리뷰어는 여전히 내 직속 자식이고
+        role reviewer다). 그래도 1이면 위 1대로 스폰한다.
+      · pending — 요청을 거두지 않고 기한(`deadline`)까지 기다린다. 이 턴을
+        끝내면 처분이 `[claunch resume-request <요청 id>]` 블록으로 터미널에
+        온다. 기한이 지나면 승인되므로 기다림은 최대 5분이다. 블록을 받으면
+        이 절을 처음부터 다시 돈다. 거두고 스폰하지 않는다 — 사용자에게 준
+        5분이 줄어든다.
       · rejected·failed·withdrawn·moot — 위 1대로 스폰한다.
       어느 경우든 처분과 그 결과(재활용한 리뷰어 이름 또는 새로 세운
       리뷰어)를 보고에 적는다. 이 절은 런마다 첫 1에서 한 번이다 — 같은
