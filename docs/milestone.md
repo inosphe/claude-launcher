@@ -398,11 +398,22 @@ planner 의 `repo` 가 아닐 때(다른 호스트) 작업 브랜치를 먼저 p
 
 ### gds6 인증 — 토큰
 
-다른 호스트의 claunch(scope 런의 gds6 호출, Fleet 현황, freeze)는 `CLAUNCH_PLANNER_TOKEN`, 없으면
-`CLAUNCH_PLANNER_TOKEN_FILE` 의 내용(앞뒤 공백 제거)을 `Authorization: Bearer <token>` 으로 싣는다.
+다른 호스트의 claunch(scope 런의 gds6 호출, Fleet 현황, freeze)는 다음 원천 가운데 먼저 설정된 것을
+`Authorization: Bearer <token>` 으로 싣는다(`planner_token.resolve`, claunch-vmll8):
+
+1. `CLAUNCH_PLANNER_TOKEN`
+2. `CLAUNCH_PLANNER_TOKEN_FILE` 이 가리키는 파일의 내용(앞뒤 공백 제거)
+3. 데몬이 자기 디렉터리에 저장한 값 `<데몬 디렉터리>/secrets/planner-token`(디렉터리 0700, 파일 0600)
+
+3 은 데몬마다 따로다(`daemon/paths.daemon_dir`: 기본 인스턴스 `daemon/`, 이름 붙은 인스턴스
+`daemons/<이름>/`). 데몬이 띄운 세션·워크플로는 데몬의 인스턴스 환경변수를 물려받으므로 같은 파일을
+읽는다. 대시보드 Settings 의 「Planner machine token」 카드에서 붙여 넣어 저장하고 지우며, 카드는 세
+원천의 설정 여부·가린 값과 이기는 원천을 보여 준다(`GET/PUT/DELETE /api/planner-token`; 응답은 가린
+값만 싣는다). 저장과 삭제는 로그인 쿠키로 인증한 대시보드 요청만 받고, 데몬 토큰(Bearer)으로 인증한
+셸·세션 요청은 403 이다.
 이름과 규칙은 gds6-dypt CONTRACT dypt-1(코멘트 10687)이고, 서버 쪽 값은 `GDS6_MACHINE_TOKEN` 이다.
-둘 다 없으면 헤더 없이 보낸다(같은 머신 loopback 은 gds6 가 토큰 없이 통과시킨다).
-명세·에픽에는 싣지 않고, 자격증명을 담은 server 주소는 여전히 거절한다. 파일을 읽지 못하거나 비었거나
+셋 다 없으면 헤더 없이 보낸다(같은 머신 loopback 은 gds6 가 토큰 없이 통과시킨다).
+명세·에픽에는 싣지 않고, 자격증명을 담은 server 주소는 여전히 거절한다. 이기는 원천의 파일을 읽지 못하거나 비었거나
 토큰 안에 공백·줄바꿈이 남으면 보내지 않고 64(사용법)다. 401 은 재시도하지 않는다: `X-Relay-Auth` 헤더가 없으면
 토큰 거절로, 있으면 relay 로그인 관문으로 적는다.
 

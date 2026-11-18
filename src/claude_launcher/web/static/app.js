@@ -36060,6 +36060,7 @@ function openSettings(section) {
   refreshWindowEnforcement();
   refreshPtyHostSetting();
   refreshTestOutputDir();
+  refreshPlannerToken();
   refreshLoopLagSetting();
   refreshLoginLifetime();
   refreshSweepBatchSetting();
@@ -43742,6 +43743,7 @@ function renderWorkspaces() {
   view.appendChild(windowEnforcementCard());
   view.appendChild(ptyHostSettingCard());
   view.appendChild(testOutputDirCard());
+  view.appendChild(plannerTokenCard());
   view.appendChild(loopLagSettingCard());
   view.appendChild(loginLifetimeCard());
   view.appendChild(sweepBatchSettingCard());
@@ -46574,6 +46576,127 @@ function testOutputDirCard() {
       ? `daemon.test_output_dir: ${st.configured}`
       : "daemon.test_output_dir: (not set — the built-in default root)"));
   card.appendChild(el("p", "wf-note", `Root now: ${st.resolved}`));
+  return card;
+}
+
+/* Planner machine token (claunch-vmll8) -- GET/PUT/DELETE
+   /api/planner-token. The gds6 planner token this daemon keeps in its own
+   directory (<daemon dir>/secrets/planner-token, 0600); sessions and
+   workflows the daemon starts send it as Authorization: Bearer when neither
+   CLAUNCH_PLANNER_TOKEN nor CLAUNCH_PLANNER_TOKEN_FILE is set. The daemon
+   only ever answers a masked form; the field below is write-only and is
+   cleared once the save answers. */
+let plannerToken = { data: null, loaded: false, error: "", busy: false, draft: "" };
+
+const PLANNER_TOKEN_SOURCES = [
+  ["env", "CLAUNCH_PLANNER_TOKEN"],
+  ["file_env", "CLAUNCH_PLANNER_TOKEN_FILE"],
+  ["stored", "Stored in this daemon"],
+];
+
+async function refreshPlannerToken() {
+  try {
+    const resp = await api("/api/planner-token");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    Object.assign(plannerToken, { data, loaded: true, error: "" });
+  } catch (err) {
+    plannerToken.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function changePlannerToken(method, body) {
+  plannerToken.busy = true;
+  renderWorkspaces();
+  try {
+    const opts = { method };
+    if (body) {
+      opts.headers = { "Content-Type": "application/json" };
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await api("/api/planner-token", opts);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    Object.assign(plannerToken, { data, loaded: true, error: "", draft: "" });
+  } catch (err) {
+    plannerToken.error = String(err);
+  }
+  plannerToken.busy = false;
+  renderWorkspaces();
+}
+
+function plannerTokenCard() {
+  const st = plannerToken;
+  const card = el("section", "ws-add planner-token-settings");
+  card.appendChild(el("h3", null, "Planner machine token"));
+  card.appendChild(el("p", "wf-note",
+    "The gds6 machine token this daemon's sessions and workflows send to the " +
+    "planner server (Authorization: Bearer). Kept in this daemon's own " +
+    "directory, readable by its owner only. CLAUNCH_PLANNER_TOKEN, then " +
+    "CLAUNCH_PLANNER_TOKEN_FILE, win over the stored value when set. Only a " +
+    "masked form is ever shown."));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded || !st.data) {
+    card.appendChild(el("p", "wf-note", "reading…"));
+    return card;
+  }
+  const d = st.data;
+  const winner = d.winner || "";
+  const list = el("ul", "planner-token-sources");
+  for (const [key, label] of PLANNER_TOKEN_SOURCES) {
+    const src = (d.sources || {})[key] || {};
+    let text = `${label}: `;
+    if (!src.set) text += "not set";
+    else if (src.error) text += `set, unusable — ${src.error}`;
+    else text += src.masked || "set";
+    if (key === "file_env" && src.file) text += ` (${src.file})`;
+    if (key === "stored" && src.mode) text += ` [mode ${src.mode}]`;
+    if (key === winner) text += " ← used";
+    const li = el("li", key === winner ? "planner-token-winner" : null, text);
+    li.dataset.source = key;
+    list.appendChild(li);
+  }
+  card.appendChild(list);
+  card.appendChild(el("p", "wf-note",
+    winner ? `In use: ${(PLANNER_TOKEN_SOURCES.find((s) => s[0] === winner) || [winner, winner])[1]}.`
+      : "In use: none — calls go out without a token (a same-host gds6 lets loopback through)."));
+  if (d.path) card.appendChild(el("p", "wf-note", `Stored file: ${d.path}`));
+  const row = el("div", "ws-add-row");
+  const input = document.createElement("input");
+  input.type = "password";
+  input.id = "planner-token-input";
+  input.autocomplete = "off";
+  input.placeholder = "paste the machine token";
+  input.value = st.draft;
+  input.disabled = st.busy;
+  input.addEventListener("input", () => { st.draft = input.value; });
+  row.appendChild(input);
+  const save = el("button", null, "Save");
+  save.type = "button";
+  save.id = "planner-token-save";
+  save.disabled = st.busy;
+  save.addEventListener("click", () => {
+    const t = String(input.value || "").trim();
+    if (!t) { st.error = "Paste a token first."; renderWorkspaces(); return; }
+    if (/\s/.test(t)) {
+      st.error = "The planner token holds whitespace or spans more than one line.";
+      renderWorkspaces();
+      return;
+    }
+    changePlannerToken("PUT", { token: t });
+  });
+  row.appendChild(save);
+  const clear = el("button", null, "Clear stored");
+  clear.type = "button";
+  clear.id = "planner-token-clear";
+  clear.disabled = st.busy || !((d.sources || {}).stored || {}).set;
+  clear.addEventListener("click", () => {
+    if (!confirm("Remove the planner token stored in this daemon?")) return;
+    changePlannerToken("DELETE");
+  });
+  row.appendChild(clear);
+  card.appendChild(row);
   return card;
 }
 

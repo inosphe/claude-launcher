@@ -1300,6 +1300,9 @@ def build_app(
     r.add_get("/api/pty-host-setting", h_pty_host_setting_get)
     r.add_put("/api/pty-host-setting", h_pty_host_setting_set)
     r.add_get("/api/test-output-dir", h_test_output_dir)
+    r.add_get("/api/planner-token", h_planner_token)
+    r.add_put("/api/planner-token", h_planner_token_save)
+    r.add_delete("/api/planner-token", h_planner_token_clear)
     r.add_get("/api/loop-lag-setting", h_loop_lag_setting_get)
     r.add_put("/api/loop-lag-setting", h_loop_lag_setting_set)
     # How long a browser login lasts (daemon/web_login_lifetime_days,
@@ -5901,6 +5904,75 @@ async def h_test_output_dir(request: web.Request) -> web.Response:
         return json_response(_test_output_dir_state())
     except store.StoreError as exc:
         return json_error(500, str(exc))
+
+
+def _planner_token_state() -> dict:
+    from .. import planner_token
+
+    return planner_token.state()
+
+
+async def h_planner_token(request: web.Request) -> web.Response:
+    """The planner machine token's sources as this daemon sees them
+    (claunch-vmll8): ``CLAUNCH_PLANNER_TOKEN``, ``CLAUNCH_PLANNER_TOKEN_FILE``
+    and the value stored in ``<daemon dir>/secrets/planner-token``, each
+    with whether it is set and a masked form, and which one wins. Never
+    the token itself. Sessions the daemon starts inherit its environment,
+    so the winner here is what their ``planner_http`` calls send unless a
+    session sets its own variable."""
+    return json_response(_planner_token_state())
+
+
+def _planner_token_from_dashboard(request: web.Request) -> Optional[web.Response]:
+    """A refusal unless the request came from the dashboard (the login
+    cookie). The bearer token is what every session holds, and a session
+    must not be able to replace the token other sessions send."""
+    if request.get(actors.AUTH_VIA_KEY) != actors.AUTH_COOKIE:
+        return json_error(
+            403, "the planner token is set and cleared from this daemon's dashboard "
+                 "(Settings) only; a token-authenticated request (a shell or an "
+                 "agent session) cannot change it")
+    return None
+
+
+async def h_planner_token_save(request: web.Request) -> web.Response:
+    """Store the planner token (body ``{"token": "..."}``) in this daemon's
+    directory, 0600. A value dypt-1 refuses (empty, whitespace, a line
+    break) is 400 and nothing is written. Answers the masked state."""
+    from .. import planner_token
+
+    refused = _planner_token_from_dashboard(request)
+    if refused is not None:
+        return refused
+    body = await _json_body(request)
+    token = body.get("token") if isinstance(body, dict) else None
+    if not isinstance(token, str):
+        return json_error(400, "token must be a string")
+    try:
+        planner_token.save(token)
+    except planner_token.TokenError as exc:
+        return json_error(400, str(exc))
+    except OSError as exc:
+        return json_error(500, f"could not write the stored planner token: {exc.strerror or exc}")
+    log.info("planner token stored in %s", planner_token.stored_path())
+    return json_response(_planner_token_state())
+
+
+async def h_planner_token_clear(request: web.Request) -> web.Response:
+    """Remove the stored planner token. The environment sources are not
+    this daemon's to change and stay as they are."""
+    from .. import planner_token
+
+    refused = _planner_token_from_dashboard(request)
+    if refused is not None:
+        return refused
+    try:
+        removed = planner_token.clear()
+    except OSError as exc:
+        return json_error(500, f"could not remove the stored planner token: {exc.strerror or exc}")
+    if removed:
+        log.info("planner token removed from %s", planner_token.stored_path())
+    return json_response({**_planner_token_state(), "removed": removed})
 
 
 def _loop_lag_setting_state(app: web.Application) -> dict:

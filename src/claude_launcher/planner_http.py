@@ -35,6 +35,8 @@ import urllib.parse
 import urllib.request
 from typing import Callable, Dict, List, Optional, Tuple
 
+from . import planner_token
+
 #: The only paths a request may name (under ``/w/<workspace>``), all GET.
 ENDPOINTS = (re.compile(r"^/api/delivery/[^/?#]+$"), re.compile(r"^/api/delivery$"))
 #: Seconds one GET may take before the server counts as unreachable.
@@ -73,40 +75,27 @@ def _base(server: str, workspace: str) -> str:
 
 
 #: The machine token a client on another host sends to gds6 (gds6-dypt,
-#: claunch-u5ql1): ``Authorization: Bearer <token>``. The value comes from the
-#: environment of the calling session -- the spec and the epic never carry it,
-#: and a server URL with credentials stays refused (:func:`_base`).
-TOKEN_ENV = "CLAUNCH_PLANNER_TOKEN"
-#: Or a file holding the token, its contents trimmed (a host keeps it out of
-#: the shell's environment). :data:`TOKEN_ENV` wins when both are set. The
-#: names and rules are gds6-dypt CONTRACT dypt-1 (comment 10687).
-TOKEN_FILE_ENV = "CLAUNCH_PLANNER_TOKEN_FILE"
+#: claunch-u5ql1): ``Authorization: Bearer <token>``. The spec and the epic
+#: never carry it, and a server URL with credentials stays refused
+#: (:func:`_base`). Sources, first wins (claunch-vmll8, :mod:`planner_token`):
+#: this variable, then the file :data:`TOKEN_FILE_ENV` names (its contents
+#: trimmed -- a host keeps it out of the shell's environment), then the token
+#: the daemon stores in its own directory (``<daemon dir>/secrets/
+#: planner-token``, set on the dashboard's Settings page). The names and
+#: rules are gds6-dypt CONTRACT dypt-1 (comment 10687).
+TOKEN_ENV = planner_token.TOKEN_ENV
+TOKEN_FILE_ENV = planner_token.TOKEN_FILE_ENV
 
-
-class TokenError(ValueError):
-    """:data:`TOKEN_FILE_ENV` names a file that cannot be read or is empty --
-    a setup error, never sent as an anonymous call."""
+#: A token source is set but unusable -- a setup error, never sent as an
+#: anonymous call.
+TokenError = planner_token.TokenError
 
 
 def auth_headers(environ=None) -> Dict[str, str]:
-    """``{"authorization": "Bearer <token>"}`` from :data:`TOKEN_ENV` or the
-    trimmed contents of :data:`TOKEN_FILE_ENV`, else ``{}`` (a same-host call
-    needs no token -- gds6 lets loopback through without one)."""
-    env = os.environ if environ is None else environ
-    token = str(env.get(TOKEN_ENV) or "").strip()
-    path = str(env.get(TOKEN_FILE_ENV) or "").strip()
-    if not token and path:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                token = fh.read().strip()
-        except OSError as exc:
-            raise TokenError(f"{TOKEN_FILE_ENV}={path}: {exc.strerror or exc}") from None
-        if not token:
-            raise TokenError(f"{TOKEN_FILE_ENV}={path}: the file is empty")
-    if any(c.isspace() for c in token):
-        # dypt-1 clarification: trimmed, a token holds no whitespace or line
-        # break (gds6-worker exits 64, the gds6 server refuses to start).
-        raise TokenError("the planner token holds whitespace or spans more than one line")
+    """``{"authorization": "Bearer <token>"}`` from the first token source
+    that is set (:func:`planner_token.resolve`), else ``{}`` (a same-host
+    call needs no token -- gds6 lets loopback through without one)."""
+    token, _source = planner_token.resolve(environ)
     return {"authorization": f"Bearer {token}"} if token else {}
 
 
@@ -140,7 +129,8 @@ def _request(req: urllib.request.Request, timeout: float, opener: Opener) -> dic
                 msg = f"the relay login gate refused the call (X-Relay-Auth), not a token problem: {msg}"
             else:
                 msg = (f"gds6 refused the machine token -- check {TOKEN_ENV} / "
-                       f"{TOKEN_FILE_ENV} against GDS6_MACHINE_TOKEN: {msg}")
+                       f"{TOKEN_FILE_ENV} / the daemon's stored planner token "
+                       f"(Settings) against GDS6_MACHINE_TOKEN: {msg}")
         raise Refused(f"HTTP {exc.code}: {msg}", status=exc.code,
                       body=data if isinstance(data, dict) else None) from None
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
