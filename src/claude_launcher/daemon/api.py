@@ -11434,7 +11434,15 @@ async def h_flow_nudge_file(request: web.Request) -> web.Response:
     if scope.split("@")[0].split("+")[0] != name:
         return json_error(403, f"scope {scope!r} is not {name}'s own run")
     try:
-        if body.get("emergency") in (True, "1", "true", 1):
+        if body.get("start_failure") in (True, "1", "true", 1):
+            # Filed by flow_start itself when it failed and left the slot
+            # runless (claunch-jlr6m): an error card, not a request the
+            # agent makes, so nothing about the run's owed list applies.
+            result = await asyncio.to_thread(
+                request.app["flow_nudge"].start_failure, session=name, cwd=cwd,
+                scope=scope, workflow=str(body.get("workflow") or ""),
+                error=str(body.get("message") or ""))
+        elif body.get("emergency") in (True, "1", "true", 1):
             result = await asyncio.to_thread(
                 request.app["flow_nudge"].emergency, session=name, cwd=cwd, scope=scope,
                 message=str(body.get("message") or ""),

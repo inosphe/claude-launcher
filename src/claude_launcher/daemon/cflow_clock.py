@@ -3679,6 +3679,31 @@ class RunEventClock:
                         "cflow reviewer recycle for %r (run %s) failed", scope, successor,
                     )
             return
+        failed = _v2_start_failure(v2_slot, run_id) if v2_slot else None
+        if failed:
+            # The driver tried to start its next run and the start failed
+            # (claunch-jlr6m: s7098's flow_start refused by a definition that
+            # did not compile, then ended three minutes later with nobody
+            # told). The session is not done -- it is stuck -- so the end is
+            # held for a person, the record gets its correction, and the
+            # dashboard card flow_start raised says why.
+            log.warning(
+                "cflow kill-on-end: %r failed to start %s after run %s "
+                "finished (%s); leaving it running for a person",
+                scope, failed.get("workflow"), run_id, failed.get("error"),
+            )
+            session.append_wal(start_failed_block(scope, run_id, failed))
+            try:
+                session.notify(
+                    f"run start failed ({failed.get('workflow')}): "
+                    f"{failed.get('error')} -- the session was kept alive",
+                    ttl=60.0, level="error",
+                )
+            except Exception:  # noqa: BLE001 -- the record above is the durable half
+                pass
+            if reap_reviewers:
+                self._end_reviewers(scope, run_id)
+            return
         if session.sdef.keep_alive:
             log.info(
                 "cflow kill-on-end: %r recorded but left running (keep-alive)",
@@ -4050,6 +4075,41 @@ def _v2_successor(slot: Tuple[str, str], run_id: str) -> Optional[str]:
     except Exception:  # noqa: BLE001 -- no slot state: nothing to compare
         return None
     return current if current and current != run_id else None
+
+
+def _v2_start_failure(slot: Tuple[str, str], run_id: str) -> Optional[dict]:
+    """The failed start recorded in v2 ``slot`` after run ``run_id``
+    finished, or None (claunch-jlr6m). Written by ``flow_start``
+    (:mod:`claude_launcher.cflow2.start_failure`); it stands only while the
+    slot still holds ``run_id``, so a later start that worked clears it."""
+    from ..cflow2 import start_failure
+
+    try:
+        return start_failure.current(slot[0], slot[1], run_id)
+    except Exception:  # noqa: BLE001 -- unreadable: the end goes ahead as before
+        return None
+
+
+def start_failed_block(scope: str, run_id: str, failure: dict) -> str:
+    """Correction to a session's own :func:`end_block`: the driver's next
+    run failed to start after ``run_id`` finished (claunch-jlr6m), so the
+    pending end was held for a person. Appended the same durable way as
+    :func:`superseded_block`."""
+    lines = [
+        "---",
+        "# claunch: session ended notice withdrawn -- machine-generated, "
+        "not typed by the user",
+        f"session: {scope}",
+        f"run: {run_id}",
+        f"failed start: {failure.get('workflow') or '?'}",
+        f"error: {failure.get('error') or '?'}",
+        "outcome: the next run failed to start after the notice above was "
+        "written, so the pending end was called off and the session is kept "
+        "for a person. Fix the error and start the run again "
+        "(flow_start), or ask the user to end the session",
+        "---",
+    ]
+    return "\n".join(lines)
 
 
 def superseded_block(scope: str, run_id: str, successor: str) -> str:

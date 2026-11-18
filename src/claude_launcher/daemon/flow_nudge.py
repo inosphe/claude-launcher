@@ -64,6 +64,12 @@ EMERGENCY = "emergency"
 #: one per run slot either way, so the extra calls carried nothing.
 EMERGENCY_MIN_INTERVAL = 60.0
 
+#: A failed run start (claunch-jlr6m): ``flow_start`` raised and left the
+#: session's slot without a live run. Filed by the tool, not the agent, and
+#: drawn as an error card; its one item is what the card names.
+START_FAILURE = "start-failure"
+START_FAILURE_ITEM = "run start failed"
+
 PENDING = "pending"
 SETTLED = "settled"
 SUPERSEDED = "superseded"
@@ -529,6 +535,51 @@ class NudgeBoard:
                          "person resolves it or you withdraw it (cancel). Stop your turn and "
                          "wait; call again about every 20 minutes with the current message")}
 
+    def start_failure(self, *, session: str, cwd: str, scope: str, workflow: str,
+                      error: str) -> dict:
+        """Raise ``session``'s failed run start as an error card
+        (claunch-jlr6m). Filed by ``flow_start`` itself, not asked for by the
+        agent: a start that failed with the slot left runless (a definition
+        that does not compile, a refused input) is the moment the session is
+        about to be ended by kill-on-end with nobody told why.
+
+        One card per run slot, apart from the other two kinds. A second
+        failure while it is up replaces its message (the newest error is the
+        one to fix) and adds no history row. It settles as an emergency card
+        does: the slot's run moved (a start that worked), the session ended,
+        or a person resolved it."""
+        error = " ".join(str(error or "").split()) or "the start failed with no message"
+        if len(error) > MESSAGE_MAX:
+            error = error[:MESSAGE_MAX - 1] + "…"
+        workflow = str(workflow or "").strip() or "?"
+        now = self._clock()
+        try:
+            where = self._read_position(cwd, scope)
+        except Exception:  # noqa: BLE001 - an unreadable slot still gets its card
+            log.exception("start-failure card: position unreadable for %s", scope)
+            where = None
+        with self._lock:
+            live = self._live_for(cwd, scope, START_FAILURE)
+            if live is not None:
+                live.update(message=error, workflow=workflow, updated=now,
+                            position=where, asked=live.get("asked", 1) + 1)
+                return {"raised": False, "request": dict(live),
+                        "note": "the start-failure card is already up; its error is updated"}
+            rec = {
+                "id": self._new_id(), "session": session, "cwd": cwd, "scope": scope,
+                "kind": START_FAILURE, "version": 2,
+                "run": where[1] if where else None, "workflow": workflow,
+                "items": [START_FAILURE_ITEM], "position": where, "message": error,
+                "status": PENDING, "opened": now, "updated": now, "closed": None,
+                "asked": 1, "by": session, "level": "error",
+            }
+            self._records[rec["id"]] = rec
+            self._prune()
+        log.warning("start-failure card %s: %s could not start %s: %s",
+                    rec["id"], session, workflow, error)
+        return {"raised": True, "request": dict(rec),
+                "note": "raised on the dashboard as an error card"}
+
     def resolve(self, nudge_id: str) -> dict:
         """A person's answer to a pending nudge: close it as settled."""
         with self._lock:
@@ -552,7 +603,7 @@ class NudgeBoard:
                 verdicts[rec["id"]] = ENDED
                 continue
             try:
-                if rec.get("kind") == EMERGENCY:
+                if rec.get("kind") in (EMERGENCY, START_FAILURE):
                     moved = rec.get("position") is not None \
                         and self._read_position(rec["cwd"], rec["scope"]) != rec["position"]
                     if moved:

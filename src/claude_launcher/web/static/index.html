@@ -565,6 +565,14 @@
            nothing. Owned by DefinitionUpdateUi.header() (cflow2def.js). -->
       <button id="term-defupdate" class="term-btn defupdate-chip hidden" type="button"
               title="apply the updated workflow definition to this live run"></button>
+      <!-- The session's next run failed to start (claunch-jlr6m): flow_start
+           raised -- a definition that does not compile, a refused input --
+           and left the session holding a finished run, which kill-on-end
+           would otherwise end. Red, with the error in the title. It goes
+           down when the daemon settles the failure (a start that worked, the
+           session ended) and by its x, a person's dismissal. Rendered by
+           renderTermFatal() from the /api/flow-nudges poll. -->
+      <span id="term-fatal" class="fatal-chip hidden" role="alert"></span>
       <!-- The name, and beside it the way back to that name in the rail. The
            list is a monitor of twenty-odd sessions in a 260px column: the row
            for the one you are typing in is as likely to be scrolled out of
