@@ -50,8 +50,23 @@ def _listing_scripts(path: Path) -> list[str]:
     shape-agnostic form — widening the check to "any script that reads stdin"
     would turn a correct file red and teach the next reader to ignore this test.
 
-    The feeding command is read from the pipe that precedes the script, folded
-    the same way YAML folds it (see ``_inline_scripts``).
+    The feeding command is read from the 400 characters before the script, with
+    the block scalar's line breaks folded into single spaces the way YAML folds
+    them — the shell never sees the source newlines.
+
+    The 400-character window is a judgement with two known edges, neither of
+    which the bundled workflows currently hit:
+
+    * ``beads list --json | jq … | python -c`` — a second pipe between the
+      listing and the script — is *not* recognised, so that script goes
+      unchecked and the test is silently narrower than it looks.
+    * A ``beads list … --json |`` belonging to an *earlier* command can still
+      sit inside the window, so a script reading a different input would be
+      judged a listing script and turned red.
+
+    Both fail loudly enough in review (the second as red, the first because the
+    script count drops); keep them in mind if a workflow starts piping through
+    an intermediate command.
     """
     text = path.read_text(encoding="utf-8")
     scripts = []
