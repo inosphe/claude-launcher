@@ -2173,3 +2173,99 @@ def test_admit_state_reads_the_sync_pause_and_does_not_guess_when_it_cannot(repo
     assert state["open"] is None and state["paused"] is None
     assert state["sync_pause"]["state"] == "unknown"
     assert "did not answer" in state["sync_pause"]["error"]
+
+
+# --------------------------------------------------------------------------- #
+# check-pause: the probe of improv-leader-v2's merge-paused wait (claunch-izik1)
+# --------------------------------------------------------------------------- #
+def check_pause_cli(tmp_path, repo, capsys, *extra):
+    from claude_launcher import delayed_sweep_cli
+    argv = ["check-pause", "--repo", str(repo), "--database", str(tmp_path / "jobs.sqlite3")]
+    code = delayed_sweep_cli.main(argv + list(extra))
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_check_pause_exits_0_on_an_unpaused_repository(repo, tmp_path, capsys):
+    queue(tmp_path)
+    code, state = check_pause_cli(tmp_path, repo, capsys)
+    assert code == 0
+    assert state["paused"] is False and state["job"] is None and state["failures"] == []
+
+
+def test_check_pause_exits_1_while_a_failed_sweep_holds_the_pause(repo, tmp_path, capsys):
+    q = queue(tmp_path)
+    bad, _ = enqueue(q, repo, "bad")
+    failing = [f"FAILED tests/test_x.py::t{i}" for i in range(7)]
+    q.finish(bad["id"], "failed", "receipt", json.dumps(failing))
+    code, state = check_pause_cli(tmp_path, repo, capsys)
+    assert code == 1
+    assert state["paused"] is True and state["job"] == bad["id"]
+    assert state["sha"] == bad["sha"] and state["issue"] == "bad"
+    from claude_launcher.delayed_sweep_cli import PAUSE_FAILURES_SHOWN
+    assert state["failures"] == failing[:PAUSE_FAILURES_SHOWN]
+    assert state["failure_count"] == 7
+    # without --wake-on-landing the landing queue is not read
+    assert state["repair_requested"] is None
+
+
+def test_check_pause_reads_free_text_detail_as_one_line():
+    from claude_launcher.delayed_sweep_cli import failure_lines
+    assert failure_lines("runner died") == (["runner died"], 1)
+    assert failure_lines("") == ([], 0)
+    assert failure_lines('{"not": "a list"}') == (['{"not": "a list"}'], 1)
+
+
+def test_check_pause_exits_0_once_the_pause_clears(repo, tmp_path, capsys):
+    q = queue(tmp_path)
+    bad, _ = enqueue(q, repo, "bad")
+    q.finish(bad["id"], "failed", "receipt", "x")
+    q.repair(repo, bad["id"], "fix")
+    repair, _ = enqueue(q, repo, "fix-merge", "fix")
+    q.finish(repair["id"], "passed", "green receipt")
+    code, state = check_pause_cli(tmp_path, repo, capsys)
+    assert code == 0 and state["paused"] is False
+    assert state["cleared_sha"] == repair["sha"]
+
+
+def _leader_run_with_landing(cwd, scope, items):
+    from claude_launcher.cflow2 import store as store2
+    st = store2.RunStore(str(cwd), scope)
+    st.state_path.parent.mkdir(parents=True, exist_ok=True)
+    st.state_path.write_text(json.dumps({"collections": {"landing": {"items": items}}}),
+                             encoding="utf-8")
+
+
+def test_check_pause_wakes_on_the_repair_issues_landing_request_only(
+        repo, tmp_path, capsys, monkeypatch):
+    q = queue(tmp_path)
+    bad, _ = enqueue(q, repo, "bad")
+    q.finish(bad["id"], "failed", "receipt", "x")
+    q.repair(repo, bad["id"], "fix")
+    run_cwd = tmp_path / "leader"
+    run_cwd.mkdir()
+    monkeypatch.chdir(run_cwd)
+    monkeypatch.setenv("CFLOW2_SCOPE", "s1@main")
+    # a stale request for another issue does not wake the wait
+    _leader_run_with_landing(run_cwd, "s1@main", [
+        {"issue": "other", "status": "requested"},
+        {"issue": "fix", "status": "landed"},
+    ])
+    code, state = check_pause_cli(tmp_path, repo, capsys, "--wake-on-landing")
+    assert code == 1 and state["repair_requested"] is False
+    _leader_run_with_landing(run_cwd, "s1@main", [
+        {"issue": "other", "status": "requested"},
+        {"issue": "fix", "status": "requested"},
+    ])
+    code, state = check_pause_cli(tmp_path, repo, capsys, "--wake-on-landing")
+    assert code == 0 and state["paused"] is True and state["repair_requested"] is True
+
+
+def test_check_pause_without_a_run_reads_no_request(repo, tmp_path, capsys, monkeypatch):
+    q = queue(tmp_path)
+    bad, _ = enqueue(q, repo, "bad")
+    q.finish(bad["id"], "failed", "receipt", "x")
+    q.repair(repo, bad["id"], "fix")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CFLOW2_SCOPE", raising=False)
+    code, state = check_pause_cli(tmp_path, repo, capsys, "--wake-on-landing")
+    assert code == 1 and state["repair_requested"] is False

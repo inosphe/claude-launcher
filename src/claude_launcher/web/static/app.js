@@ -228,6 +228,7 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   font: { min: () => FONT_MIN, max: () => FONT_MAX, size: () => fontSize },
 });
 if (globalThis.PrPage) globalThis.PrPage.create({ api });
+if (globalThis.MergeStatus) globalThis.MergeStatus.create({ api });
 
 /* A press on a canvas tile's header control that reads `currentName` or opens
    a pane of the session screen (canvas-page.js bindTileHeader). It is made on

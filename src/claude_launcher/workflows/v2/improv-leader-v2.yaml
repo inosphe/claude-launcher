@@ -903,6 +903,25 @@ nodes:
     effects: [fs.write, board.write]
 
 procedures:
+  merge-paused:
+    description: 스윕 실패 pause로 일반 머지가 멈춘 동안 머무는 상태 노드 — pause 해제나 수정 이슈의 착지 요청을 기다린다
+    body:
+      # 회귀 pause를 런 그래프의 노드로 드러낸다(claunch-izik1). 전에는 admission
+      # 거절 뒤 standby로 돌아갈 뿐이라 pause 중인 리더가 「관제 대기」로만 보였다.
+      # 0 = pause 없음(해제됨) 또는 수정 이슈의 착지 요청이 들어왔다, 1 = pause 중,
+      # 2 = 판정 불가. 어느 결과든 standby로 돌아간다 — 해제면 일반 머지를 다시
+      # 고르고, 수정 요청이면 integrate로 그 하나를 통합하고, 만료면 다시 고른다.
+      - id: merge-paused
+        wait:
+          describe: 스윕 실패 pause가 해제됐거나 수정 이슈의 착지 요청이 들어왔다
+          probe: [claunch, delayed-sweep, check-pause, --repo, ., --wake-on-landing]
+          poll: 30
+          seconds: 1800
+        # 만료·판정 불가는 런을 실패시키지 않고 호출자(standby)로 돌아간다.
+        on:
+          timeout: {return: ok}
+          undecidable: {return: ok}
+
   reflect-live:
     description: restart_live 입력에 따라 기존 재기동·반영 확인·재시도 경로를 수행한다
     body:
@@ -984,6 +1003,10 @@ body:
               확정해 이 터미널을 깨운다 — 턴을 끝내고 기다린다. 그사이 후보가 늘면 같은
               옵션을 다시 골라 reason을 갱신한다. 교대 종료 지시가 오면 wind-down.
               활성 회귀 실패의 수정 자식이 아직 없으면 handle-regression을 고른다.
+              활성 회귀 pause가 있고(`claunch delayed-sweep check-pause --repo .`가 exit 1)
+              수정 자식이 이미 있으며 통합할 수정 이슈의 착지 요청도 반영할 머지도 없으면
+              sweep-paused를 고른다 — 턴을 끝내지 않는다. 이 선택이 「머지 일시정지(스윕
+              실패)」를 런 그래프의 노드(merge-paused)로 보이게 한다.
               restart_live=true이고 이미 머지된 코드가 아직 라이브에 반영되지
               않았으면 reflect-pending을 고른다. pause가 있어도 이 경로는 허용된다.
               고를 후보가 없으면 flow_select를 하지 않고 턴을 끝낸다 — `wait`
@@ -1105,11 +1128,17 @@ body:
                 then:
                   call: reflect-live
               handle-regression:
-                description: 활성 회귀 실패의 수정 작업을 자식 세션에 위임한다
+                description: 활성 회귀 실패의 수정 작업을 자식 세션에 위임한다 — 위임 뒤 머지 일시정지 노드로
                 then:
-                  seq: [handle-regression]
-                  on:
-                    blocked: {continue: null}
+                  seq:
+                    - seq: [handle-regression]
+                      on:
+                        blocked: {continue: null}
+                    - call: merge-paused
+              sweep-paused:
+                description: 스윕 실패 pause 중이고 수정 자식이 이미 있으며 할 일이 없다 — 머지 일시정지 노드(merge-paused)에서 해제나 수정 착지 요청을 기다린다
+                then:
+                  call: merge-paused
               wind-down:
                 description: 사용자가 교대 종료를 지시했다 — 사용자에게 종료를 확정받는다
                 then:
