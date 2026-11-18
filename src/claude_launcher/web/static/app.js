@@ -75210,6 +75210,13 @@ function noticeRowFleet(row, head, actions, rec) {
 const SPAWN_GATE_PREFIX = "spawn-gate-";
 
 function spawnGateTitle(rec) {
+  if (rec.status === "failed") {
+    if (rec.kind === "resume") return "session resume failed: ";
+    if (rec.created_as === "child" || (!rec.created_as && rec.scope === "child")) {
+      return "child session create failed under ";
+    }
+    return "session create failed";
+  }
   if (rec.kind === "resume") return "session resume requested: ";
   if (rec.scope === "child") return "child session requested under ";
   if (rec.scope === "root") return "new top-level session requested";
@@ -75217,6 +75224,15 @@ function spawnGateTitle(rec) {
 }
 
 function spawnGateClock(rec) {
+  // A failed request has no clock (claunch-kt9tq): nothing happens to it
+  // until the person retries it, takes it by hand or rejects it, and it
+  // stays on Waiting on you until then.
+  if (rec.status === "failed") {
+    const tries = (rec.failures || []).length + 1;
+    return `failed${tries > 1 ? ` (${tries} tries)` : ""}: ${rec.error || "unknown error"} — ` +
+      (rec.kind === "resume" ? "retry, ask for a new session, or reject"
+        : "retry, take it by hand, or reject");
+  }
   const more = (rec.extensions || 0) ? ` (extended ${rec.extensions}×)` : "";
   // Manual is a pause (claunch-uzo40): the request stays pending with no
   // timer, so there is no countdown to show until a press restarts it.
@@ -75315,7 +75331,7 @@ function spawnGateBody(node, rec, head) {
   const title = head || el("div", "notice-title");
   title.appendChild(el("span", head ? "notice-title" : null, spawnGateTitle(rec)));
   if (rec.kind === "resume") title.appendChild(gateSessionLink(rec.target));
-  else if (rec.scope === "child") title.appendChild(gateSessionLink(rec.session));
+  else if (/ under $/.test(spawnGateTitle(rec))) title.appendChild(gateSessionLink(rec.session));
   if (!head) node.appendChild(title);
   else node.appendChild(head);
   const basis = rec.basis || {};
@@ -75368,10 +75384,9 @@ async function spawnGatePost(rec, verb, btn, body) {
     notify("세션 생성 완료 · 게스트 초대 실패", settled.on_created.error || "unknown error",
       { source: "page", kind: "warn", sticky: true });
   }
-  if (settled.status === "failed") {
-    notify(rec.kind === "resume" ? `resume of ${rec.target} failed` : "session create failed",
-      settled.error || "unknown error", { source: "page", kind: "warn", sticky: true });
-  }
+  // A failed answer needs no card of its own (claunch-kt9tq): the caller's
+  // refresh redraws this request's card and panel row in its failed state,
+  // with Retry and Manual on them.
   return settled;
 }
 
@@ -75506,20 +75521,34 @@ function spawnGateButtons(rec, done) {
     });
     out.push(btn);
   };
+  const failed = rec.status === "failed";
+  if (failed) {
+    add("Retry", "approve",
+      rec.kind === "resume" ? `relaunch ${rec.target || "the session"} on its own conversation again`
+        : "create the session again from this request, as it was approved",
+      (btn) => spawnGatePost(rec, "retry", btn));
+  }
   if (rec.kind === "resume") {
-    add("Resume", "approve", "relaunch the session on its own conversation now",
-      (btn) => spawnGatePost(rec, "approve", btn));
+    if (!failed) {
+      add("Resume", "approve", "relaunch the session on its own conversation now",
+        (btn) => spawnGatePost(rec, "approve", btn));
+    }
     add("New session", "", "leave it exited and ask for a new session from the fallback instead",
       (btn) => spawnGatePost(rec, "spawn", btn));
   } else {
-    add("Approve", "approve",
-      rec.scope === "child" ? `create the child of ${rec.session} now, as asked`
-        : "create the top-level session now, as asked",
-      (btn) => spawnGatePost(rec, "approve", btn));
+    if (!failed) {
+      add("Approve", "approve",
+        rec.scope === "child" ? `create the child of ${rec.session} now, as asked`
+          : "create the top-level session now, as asked",
+        (btn) => spawnGatePost(rec, "approve", btn));
+    }
     const held = rec.hold === "manual";
     add(held ? "Open form" : "Manual", "",
       held ? "open the form again with this request's spec — the request stays open "
           + "and its clock stays paused until you create it or reject it"
+        : failed
+          ? "open the form filled with this request, edit it and create it yourself — " +
+            "the request reopens and waits, clock paused, until you create it or reject it"
         : rec.scope === "child"
           ? `open the spawn child form under ${rec.session} filled with this request, ` +
             "edit it and create it yourself — the New session tab makes it a top-level " +
@@ -75541,11 +75570,13 @@ function spawnGateButtons(rec, done) {
   add("Reject", "clear",
     rec.kind === "resume" ? "nothing is resumed and nothing is created" : "nothing is created",
     (btn) => spawnGatePost(rec, "reject", btn));
-  add("+5 min", "gate-extend",
-    rec.hold === "manual"
-      ? "start the countdown again with five more minutes — the request stays open"
-      : "not a decision: the deadline moves out and the request stays open",
-    (btn) => spawnGatePost(rec, "extend", btn));
+  if (!failed) {
+    add("+5 min", "gate-extend",
+      rec.hold === "manual"
+        ? "start the countdown again with five more minutes — the request stays open"
+        : "not a decision: the deadline moves out and the request stays open",
+      (btn) => spawnGatePost(rec, "extend", btn));
+  }
   return out;
 }
 
@@ -75558,12 +75589,18 @@ async function refreshSpawnGate() {
   } catch {
     return;
   }
-  const pending = (body && body.requests ? body.requests : []).filter(
-    (r) => r.status === "pending"
+  // A failed request is still waiting on the person (claunch-kt9tq): it
+  // keeps its card, its panel row under Waiting on you and its place on the
+  // bell, all answering Retry / Manual / Reject, until one of them settles
+  // it. Its card is put away and brought back like any other gate card
+  // (Hide, Remind, Show card), so closing it or reloading the page does not
+  // lose the only way to retry it.
+  const open = (body && body.requests ? body.requests : []).filter(
+    (r) => r.status === "pending" || r.status === "failed"
   );
-  gateHistorySync("spawn", pending, body && body.requests);
+  gateHistorySync("spawn", open, body && body.requests);
   const seen = new Set();
-  for (const rec of pending) {
+  for (const rec of open) {
     const key = SPAWN_GATE_PREFIX + rec.id;
     gateHistoryOpen(
       "spawn", String(rec.id),
@@ -75573,8 +75610,12 @@ async function refreshSpawnGate() {
     );
     if (gateCardAside("spawn", rec.id)) continue;
     seen.add(key);
+    // The card is rebuilt when the request changes state, not only when it
+    // is missing: a pending card whose create failed shows Retry in place
+    // of Approve, and a held one Open form in place of Manual.
+    const sig = `${rec.status}:${(rec.failures || []).length}:${rec.hold || ""}`;
     let card = notices.get(key);
-    if (!card || !card.node.isConnected) {
+    if (!card || !card.node.isConnected || card.sig !== sig) {
       dismissNotice(key);
       const node = el("div", "notice warn gate spawn-gate");
       spawnGateBody(node, rec);
@@ -75584,11 +75625,14 @@ async function refreshSpawnGate() {
         rec.hold === "manual"
           ? "close this card only — the request stays open with its clock paused; " +
             "the bell keeps it in the notification history"
+          : rec.status === "failed"
+            ? "close this card only — the request stays failed and waits for Retry, " +
+              "Manual or Reject; the bell keeps it in the notification history"
           : "close this card only — the request stays open and its deadline runs; " +
             "the bell keeps it in the notification history"));
       node.appendChild(actions);
       noticeCardAdd(host, node, gateSeenAt("spawn", rec.id));
-      notices.set(key, { node, timer: null });
+      notices.set(key, { node, timer: null, sig });
       card = notices.get(key);
     }
     const clock = card.node.querySelector(".gate-clock");

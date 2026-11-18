@@ -11460,7 +11460,7 @@ async def h_kill_request_withdraw(request: web.Request) -> web.Response:
 
 def spawn_gate_verbs() -> Tuple[str, ...]:
     """The answers ``POST /api/spawn-requests/{rid}/<verb>`` takes."""
-    return ("approve", "reject", "extend", "manual", "spawn", "created", "withdraw")
+    return ("approve", "reject", "extend", "manual", "spawn", "created", "withdraw", "retry")
 
 
 class _GateRequest:
@@ -11561,6 +11561,8 @@ async def h_spawn_request_settle(request: web.Request) -> web.Response:
             record = gate.reject(rid, decided_by="web")
         elif verb == "extend":
             record = gate.extend(rid, decided_by="web")
+        elif verb == "retry":
+            record = await gate.retry(rid, decided_by="web")
         elif verb == "manual":
             record = gate.manual(rid, decided_by="web")
         elif verb == "spawn":

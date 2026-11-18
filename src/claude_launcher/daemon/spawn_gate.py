@@ -35,6 +35,13 @@ Two kinds of request:
   child request top-level (or the reverse); the link says which it made
   (``created_as``) — claunch-oaxni.
 * **Rejected** -- nothing is created.
+* **Failed** -- not final (claunch-kt9tq): **Retry** creates it again the
+  way the failed create aimed (top-level or under the asker), and
+  **Manual** reopens it held for the form, as above. Each failure is kept
+  in ``failures``. A failed resume takes Retry and Spawn instead (a Retry
+  whose target is running again settles moot). **Reject** drops a failed
+  request: until one of these answers it, the dashboard keeps it on the
+  Waiting on you list beside its card.
 * **Unanswered** -- after :data:`GATE_TIMEOUT` (plus every extension) a
   child request counts as approved (th-d9e343), and a root request creates
   no top-level session: its ``child_spec`` is created as the asker's child
@@ -680,6 +687,55 @@ class SpawnGate:
             raise GateRefused(400, f"request {rid} is a {row.get('kind')} request")
         return row
 
+    def _failed(self, rid: str, kind: Optional[str] = None) -> dict:
+        row = self.records.get(rid)
+        if row is None or row.get("status") != FAILED:
+            raise GateRefused(409, "no failed spawn request with that id")
+        if kind is not None and row.get("kind") != kind:
+            raise GateRefused(400, f"request {rid} is a {row.get('kind')} request")
+        return row
+
+    def _reopen(self, row: dict) -> None:
+        """A ``failed`` request back to ``pending`` so the person can answer
+        it again (claunch-kt9tq): the create or resume that failed is kept in
+        ``failures``, and nothing of the failed answer stays on the row. No
+        timer is armed -- the caller answers it at once (retry) or holds it
+        for the form (manual), and a reopened request must not be created by
+        a clock the person never saw restart."""
+        failures = list(row.get("failures") or [])
+        failures.append({"error": row.get("error") or "", "at": row.get("decided_at") or "",
+                         "by": row.get("decided_by") or "",
+                         "created_as": row.get("created_as") or ""})
+        row["failures"] = failures
+        for key in ("error", "decided_by", "decided_at", "told", "on_created", "created",
+                    "hold", "held_at", "held_by", "opened"):
+            row.pop(key, None)
+        row["status"] = PENDING
+        row["reopened_at"] = _stamp()
+
+    async def retry(self, rid: str, *, decided_by: str = "web") -> dict:
+        """Answer a ``failed`` request again the way it was answered: the
+        session is created once more (in the place the failed create aimed
+        at -- top-level or under the asker) or the target is resumed once
+        more. A create that fails again settles ``failed`` again, and can be
+        retried again (claunch-kt9tq)."""
+        row = self._failed(rid)
+        self._clear(rid)
+        as_child = row.get("created_as") == CHILD if row.get("created_as") else \
+            row.get("scope") == CHILD
+        self._reopen(row)
+        if row.get("kind") == RESUME:
+            # The target may have come back since the resume failed (someone
+            # relaunched it by hand). reconcile() closes the reopened row moot
+            # then, and that is the answer -- not the 409 approve() would give
+            # for a request that is no longer pending.
+            self.reconcile()
+            if row.get("status") == MOOT:
+                return dict(row)
+            return await self.approve(rid, decided_by=decided_by)
+        return await self._create_from(row, decided_by, as_child=as_child,
+                                       setup=SETUP_APPROVED)
+
     @staticmethod
     def _mark(row: dict, status: str, decided_by: str) -> None:
         row["status"] = status
@@ -741,7 +797,13 @@ class SpawnGate:
         return self._finish(row)
 
     def reject(self, rid: str, *, decided_by: str = "web") -> dict:
+        """Nothing is created. A ``failed`` request is rejected the same way
+        (claunch-kt9tq): it stays on the person's Waiting on you list until it
+        is retried, taken by hand or dropped, and this is the drop."""
         self.reconcile()
+        row = self.records.get(rid)
+        if row is not None and row.get("status") == FAILED:
+            self._reopen(row)
         row = self._pending(rid)
         self._clear(rid)
         self._mark(row, REJECTED, decided_by)
@@ -758,6 +820,13 @@ class SpawnGate:
         asker is told the take-over is not an answer, and is told the
         outcome when the request really ends (claunch-uzo40)."""
         self.reconcile()
+        failed = self.records.get(rid)
+        if failed is not None and failed.get("status") == FAILED:
+            # A request whose create failed can still be taken over by hand
+            # (claunch-kt9tq): it reopens, held, and the form's create links
+            # back to it as for any held request.
+            self._failed(rid, SPAWN)
+            self._reopen(failed)
         row = self._pending(rid, SPAWN)
         if row.get("hold") == HOLD_MANUAL:
             return dict(row)      # already taken over: no second note, same spec
@@ -779,6 +848,12 @@ class SpawnGate:
     def spawn_instead(self, rid: str, *, decided_by: str = "web") -> dict:
         """A resume request answered with a new session instead."""
         self.reconcile()
+        failed = self.records.get(rid)
+        if failed is not None and failed.get("status") == FAILED:
+            # A resume that failed can still be answered with a new session
+            # (claunch-kt9tq).
+            self._failed(rid, RESUME)
+            self._reopen(failed)
         row = self._pending(rid, RESUME)
         return self._resume_to_spawn(row, SPAWNED, decided_by)
 
