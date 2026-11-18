@@ -43,6 +43,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from typing import Optional
 
 from aiohttp import web
@@ -116,8 +117,24 @@ def _reply_to(body: dict) -> Optional[str]:
 RELAY_QUOTE = "  | "
 
 
+#: C0 controls but tab and newline, DEL, and the C1 controls -- what a peer
+#: could put in a block to move the cursor or recolour the guest's terminal
+#: (an ESC starts an ANSI sequence; U+009B is a one-character CSI).
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _visible(text: str) -> str:
+    """``text`` with every control character but tab and newline spelled
+    out as ``\\xNN`` text (claunch-e3j7m.1): a guest's daemon types the
+    block into a terminal, so a peer's ESC must arrive as four characters
+    the reader sees, not as a sequence the terminal runs."""
+    return _CONTROL.sub(lambda m: "\\x%02x" % ord(m.group()), text)
+
+
 def _one_line(value, limit: int = thread_store.MAX_TITLE) -> str:
-    return " ".join(str(value or "").split())[:limit]
+    # Split first: whitespace controls (CR, VT, FF, US...) fold to one space
+    # as before; what is left of the controls is spelled out.
+    return " ".join(_visible(w) for w in str(value or "").split())[:limit]
 
 
 def framed_block(machine: str, meta: dict, text: str, *, removed: bool = False) -> str:
@@ -135,7 +152,7 @@ def framed_block(machine: str, meta: dict, text: str, *, removed: bool = False) 
             f"Daemon {_one_line(machine, 80)}, which keeps this thread"
             + (f" of session {owner}" if owner else "") + f", {what}:")
     lines = (text or "").splitlines() or ["(empty)"]
-    return "\n".join([head, *(RELAY_QUOTE + line for line in lines)])
+    return "\n".join([head, *(RELAY_QUOTE + _visible(line) for line in lines)])
 
 
 def known_machines(app) -> set[str]:

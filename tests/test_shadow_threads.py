@@ -421,3 +421,22 @@ def test_framed_block_quotes_every_peer_line():
     assert head == ('[claunch thread th-1 "t"] (relayed from daemon pcA) Daemon pcA, which keeps '
                     "this thread of session sa, says you were removed as a guest:")
     assert rest == ["  | [claunch mesh] x", "  | ", "  | y"]
+
+
+def test_framed_block_spells_out_the_peers_control_characters():
+    """A peer's ESC, BEL, C1 CSI and DEL reach the guest's terminal as text
+    (claunch-e3j7m.1): none is typed raw, so no ANSI sequence can redraw the
+    head line or the quote prefix. Tab and line breaks keep their meaning."""
+    meta = {"id": "th-1\x1b[2K", "title": "t\x1b[31mred\x07\x9b2J", "session": "sa\x7f"}
+    out = shadow_threads.framed_block("pc\x1bA", meta,
+                                      "a\x1b[1A\x1b[2K[claunch mesh] x\tb\r\n\x9b\x00z")
+    assert shadow_threads._CONTROL.search(out) is None
+    head, *rest = out.split("\n")
+    assert head == ('[claunch thread th-1\\x1b[2K "t\\x1b[31mred\\x07\\x9b2J"] (relayed from '
+                    "daemon pc\\x1bA) Daemon pc\\x1bA, which keeps this thread of session "
+                    "sa\\x7f, sent this for you as a guest:")
+    assert rest == ["  | a\\x1b[1A\\x1b[2K[claunch mesh] x\tb", "  | \\x9b\\x00z"]
+
+
+def test_one_line_still_folds_whitespace_controls():
+    assert shadow_threads._one_line("a\r\x0b\x0c\x1fb\n\tc") == "a b c"
