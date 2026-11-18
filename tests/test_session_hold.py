@@ -1006,7 +1006,12 @@ def test_a_sweep_pass_writes_the_registry_once(home, tmp_path, monkeypatch):
     from claude_launcher.daemon.manager import SessionManager
 
     _register_py_harness()
-    monkeypatch.setattr(SessionManager, "PERSIST_COALESCE_SECONDS", 1.0)
+    # The window only has to outlast the three exits. 1.0s did not on a loaded
+    # runner (claunch-uw5hm: the timer fired while the loop still waited for
+    # the second exit, 23 of 48 runs under CPU load), so the "nothing at once"
+    # assertion ran after the write it denies. The timer itself is not under
+    # test here, so it is not waited for: the one pending handle is fired by hand.
+    monkeypatch.setattr(SessionManager, "PERSIST_COALESCE_SECONDS", 600.0)
     writes = []
     real = SessionManager.persist
     monkeypatch.setattr(SessionManager, "persist",
@@ -1029,12 +1034,14 @@ def test_a_sweep_pass_writes_the_registry_once(home, tmp_path, monkeypatch):
         for name in names:
             await mgr.get(name).wait_for("exited", timeout=10.0, threshold=0.5)
         assert writes == [], "a hold or a held exit persisted at once"
-        for _ in range(100):
-            if writes:
-                break
-            await asyncio.sleep(0.05)
-        await asyncio.sleep(0.3)
+        # all of them share one pending write ...
+        handle = mgr._persist_handle
+        assert handle is not None, "no coalesced write was scheduled"
+        # ... which runs once when its time comes
+        handle.cancel()
+        mgr._persist_due()
         assert writes == [1]
+        assert mgr._persist_handle is None
         mgr.flush_persist()  # the registry write runs off the loop (claunch-4p0st.4)
         entries = {e["def"]["name"]: e for e in db.open_default().load_all()}
         for name in names:
