@@ -86,7 +86,17 @@ def _pytest(tmp_path, env, *args):
     )
 
 
-def test_guard_refuses_a_session_pytest_without_the_plugin_or_a_grant(tmp_path):
+@pytest.fixture(params=[False, True], ids=["ambient", "inherited-worker"])
+def inherited_xdist_env(request, monkeypatch):
+    if request.param:
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+        monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", "2")
+        monkeypatch.setenv("PYTEST_XDIST_TESTRUNUID", "parent-test-run")
+
+
+def test_guard_refuses_a_session_pytest_without_the_plugin_or_a_grant(
+    tmp_path, inherited_xdist_env,
+):
     proc = _pytest(tmp_path, _child_env(tmp_path), "-p", "no:claunch_window")
     assert proc.returncode == 4, proc.stdout + proc.stderr
     assert "claunch window run" in proc.stdout + proc.stderr
@@ -94,7 +104,9 @@ def test_guard_refuses_a_session_pytest_without_the_plugin_or_a_grant(tmp_path):
     assert '"runner": "pytest"' in log.read_text(encoding="utf-8")
 
 
-def test_guard_refuses_when_the_plugin_is_switched_off_by_env(tmp_path):
+def test_guard_refuses_when_the_plugin_is_switched_off_by_env(
+    tmp_path, inherited_xdist_env,
+):
     env = _child_env(tmp_path, CLAUNCH_WINDOW_PLUGIN="0")
     assert _pytest(tmp_path, env).returncode == 4
 
