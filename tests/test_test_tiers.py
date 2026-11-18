@@ -14,7 +14,9 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from _pytest.mark.expression import Expression
 
 from claude_launcher import test_tiers
@@ -87,11 +89,31 @@ def test_browser_harness_nodes_are_all_in_the_tail(request):
     are in the tail" and "the harnesses did not run" stopped being the same
     sentence. Both are pinned, apart, so neither can be mistaken for the other
     (claunch-swoah).
+
+    Selection may omit harnesses via paths, sampling or --deselect. Registry
+    completeness is checked by test_every_harness_is_registered, against the
+    registry itself, independently of which items this run selected.
     """
     harnesses = [i for i in request.session.items if "::test_browser_harness[" in i.nodeid]
     assert all(test_tiers.is_tail(_names(i)) for i in harnesses)
-    if harnesses:
-        assert len(harnesses) == len(list((ROOT / "tests" / "web").glob("*_browser.cjs")))
+
+
+def _harness_request(markers):
+    item = SimpleNamespace(
+        nodeid="tests/test_web_topology.py::test_browser_harness[one_browser.cjs]",
+        iter_markers=lambda: [SimpleNamespace(name=name) for name in markers],
+    )
+    return SimpleNamespace(session=SimpleNamespace(items=[item]))
+
+
+def test_browser_tail_check_accepts_a_selected_subset():
+    test_browser_harness_nodes_are_all_in_the_tail(_harness_request(["browser"]))
+
+
+@pytest.mark.parametrize("markers", [[], ["unit"]])
+def test_browser_tail_check_rejects_a_harness_outside_the_tail(markers):
+    with pytest.raises(AssertionError):
+        test_browser_harness_nodes_are_all_in_the_tail(_harness_request(markers))
 
 
 def test_a_harness_change_promotes_the_tail():

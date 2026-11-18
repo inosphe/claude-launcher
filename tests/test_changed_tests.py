@@ -3708,6 +3708,20 @@ def test_failed_nodeids_keep_the_id_and_drop_the_message(line, nodeid):
     assert changed_tests.failed_nodeids(f"...\n{line}\n1 failed\n") == [nodeid]
 
 
+def test_failed_nodeids_ignore_captured_daemon_errors_and_deduplicate():
+    # The same trigger exception appears in captured logging and the pytest
+    # summary. Only the latter identifies a failed test (claunch-1pmux.1.3).
+    nodeids = [f"tests/test_trigger.py::test_push[{i}]" for i in range(17)]
+    output = "\n".join([
+        "ERROR    claunch.daemon.cflow2.triggers:cflow2_triggers.py:1041 "
+        "cflow2 trigger push of /isolated/work/w1@main failed",
+        "ERROR unrelated.logger:worker.py:42 background job failed",
+        *(f"FAILED {nodeid} - RuntimeError: trigger failed" for nodeid in nodeids),
+        f"FAILED {nodeids[0]} - RuntimeError: repeated report",
+    ])
+    assert changed_tests.failed_nodeids(output) == nodeids
+
+
 # -- sampling mode (claunch-ce872) -----------------------------------------
 
 
