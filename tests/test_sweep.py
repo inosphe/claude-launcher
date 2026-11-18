@@ -608,6 +608,27 @@ def test_a_dirty_tree_refuses_to_produce_a_receipt(repo, receipts, capsys):
     assert _check(repo, receipts) == 1, "a refused sweep must leave the gate red"
 
 
+def test_no_test_window_means_cannot_tell_and_no_receipt(
+    repo, receipts, monkeypatch, capsys
+):
+    """claunch-pw0i4: with no daemon window there is no fallback to run under.
+
+    The autouse ``local_sweep_grant`` hands every other case a grant; this
+    one takes it away so the refusal itself stays measured -- exit 2, the
+    reason on stderr, and no receipt for a run that never happened.
+    """
+    def unavailable(cls, **kwargs):
+        raise sweep.test_window.WindowUnavailable("daemon test window unavailable")
+
+    monkeypatch.setattr(sweep.test_window, "acquire", unavailable)
+    assert _run(repo, receipts, "--command", GREEN) == sweep.CANNOT_TELL
+    err = capsys.readouterr().err
+    assert "cannot sweep: daemon test window unavailable" in err
+
+    commit = _git(repo, "rev-parse", "master").strip()
+    assert not sweep.receipt_path(repo, commit, receipts).exists()
+
+
 def test_an_explicitly_dirty_receipt_is_still_rejected_by_the_gate(
     repo, receipts, capsys
 ):
