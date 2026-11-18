@@ -111,10 +111,30 @@ log = logging.getLogger("claude_launcher.daemon.beads")
 #: Issue statuses that mean "somebody still means to do this".
 ACTIVE_STATUSES = ("open", "in_ready", "in_progress", "in_review", "blocked")
 
-#: Every status a board issue can hold -- the active ones plus ``closed``.
-#: What a status filter coming in over the API is checked against, so a
-#: typo answers 400 instead of silently listing nothing.
-KNOWN_STATUSES = ACTIVE_STATUSES + ("closed",)
+#: Every status a board issue can hold -- the active ones plus ``closed``, the
+#: statuses ``bd`` learns only because claunch declares them
+#: (:data:`cli_beads.BD_STATUS_CUSTOM`), and the rest of ``bd``'s own built-ins
+#: that the protocol never writes.
+#:
+#: What a status filter coming in over the API is checked against, so a typo
+#: answers 400 instead of silently listing nothing.
+#:
+#: DERIVED, not retyped. It used to be ``ACTIVE_STATUSES + ("closed",)``, which
+#: is a second hand-written copy of a vocabulary that :mod:`cli_beads` already
+#: owns -- and the two had drifted: ``tombstone`` is DECLARED to every board
+#: (``BD_STATUS_CUSTOM``) and is what ``bd delete`` leaves behind, and claunch
+#: keeps this board's 8 tombstones deliberately, yet ``?status=tombstone``
+#: answered 400. ``draft`` was refused the same way. One concept written in two
+#: places means one of them goes stale; the test below pins them together.
+#:
+#: Read WIDE on purpose. This set only decides whether a filter is *askable*;
+#: whether a name is meaningful is the board's own answer. An unaskable real
+#: status is the defect described above; an askable bogus one lists nothing.
+KNOWN_STATUSES = tuple(dict.fromkeys(
+    cli_beads.STATUSES
+    + tuple(p for p in cli_beads.BD_STATUS_CUSTOM.split(",") if p)
+    + cli_beads.BD_BUILTIN_STATUSES
+))
 
 #: The label every issue the daemon mints carries, so the sweep can tell its
 #: own placeholder from an issue an agent or a human wrote.
@@ -203,14 +223,49 @@ DEPS_TTL = 30.0
 #: past this many cards a folded view answers the count and not the cards.
 QUEUES_POOL_CAP = 24
 
+#: The sort fields ``bd list --sort`` accepts, read off its own refusal on
+#: 1.3.4: ``invalid sort field "updated_at" (valid: priority, created,
+#: updated, closed, status, id, title, type, assignee)``.
+#:
+#: This is not br's set. claunch's page API speaks ``updated_at``/
+#: ``created_at`` (the names the rows carry, and the names the dashboard's
+#: page control sends), while bd spells those two ``updated``/``created`` --
+#: so the two vocabularies meet in :data:`PAGE_SORT_ALIASES` rather than in
+#: a caller. Measured: ``bd list --sort updated_at`` is rc=1 while
+#: ``--sort updated`` is rc=0.
+#:
+#: It is a CLOSED set on purpose, and the consequence is worth stating: this
+#: list is one bd version's refusal text, so a later bd that accepts a new
+#: field would still have it REFUSED here (``ValueError``) until it is added.
+#: That is the direction to want -- the value arrives from an HTTP query, and
+#: passing an unknown one through would turn a bad parameter into bd's rc=1,
+#: which the page renders as "the board could not be read". A refused value
+#: is a 400 the caller can act on, and the fix is one line here rather than a
+#: debugging session on the board screen.
+BD_SORT_FIELDS = frozenset({
+    "priority", "created", "updated", "closed", "status", "id", "title",
+    "type", "assignee",
+})
+
+#: The page API's sort names -> what ``bd list --sort`` calls them.
+#:
+#: Only the two that differ are listed; every other name is passed through,
+#: which is why ``priority``/``title`` need no entry. A name here is accepted
+#: by :meth:`Board.issue_page` although bd does not know it.
+PAGE_SORT_ALIASES = {
+    "updated_at": "updated",
+    "created_at": "created",
+}
+
 #: The board's call policy lives in :mod:`claude_launcher.cli_beads`, which
-#: this module imports; see its ``BOARD_CALL_POLICY`` for the table and why
-#: it holds two vocabularies. It is defined there rather than here because
+#: this module imports; see its ``BOARD_CALL_ALLOWED`` for the allow list and
+#: why the default flipped. It is defined there rather than here because
 #: BOTH entry points need it -- the daemon reaches a board through
 #: :meth:`Board.br`, and ``claunch beads`` in a session shells out from
 #: :func:`cli_beads.run` without ever building a ``Board`` -- and a table in
 #: this module would have the lower layer importing the higher one.
-BOARD_CALL_POLICY = cli_beads.BOARD_CALL_POLICY
+BOARD_CALL_ALLOWED = cli_beads.BOARD_CALL_ALLOWED
+BOARD_CALL_ALLOWED_OPERATIONS = cli_beads.BOARD_CALL_ALLOWED_OPERATIONS
 
 #: Where a refused call was stopped, for the error text. Named here so every
 #: refusal says the same thing and a reader (or a test) can match on it
@@ -238,11 +293,21 @@ call_policy_operation_reason = cli_beads.call_policy_operation_reason
 def exposed_capabilities(advertised: Set[str]) -> Set[str]:
     """What claunch will say a board can do, given what the tracker claims.
 
-    ``advertised`` minus everything the call policy refuses. Anything the
-    policy would reject is not a capability this daemon offers, so listing it
-    would be a claim the next call breaks. Everything else the tracker says
-    it can do is passed through unchanged -- this is a filter, not a second
-    source of truth about the tracker.
+    The INTERSECTION of the two: a name is advertised only when the call
+    policy would also permit it. Anything the policy refuses is not a
+    capability this daemon offers, so listing it would be a claim the next
+    call breaks.
+
+    That shape changed with the allow list, and the change is deliberate. A
+    deny list passed unknown names through -- a tracker's new capability was
+    advertised until someone named it as refused. An allow list drops them
+    instead: a name nobody catalogued is one the relay would also refuse
+    (:func:`cli_beads.call_policy_operation_reason` is the single answer
+    both read), so advertising it would be the exact claim-breaks-on-use
+    this function exists to prevent. The cost is that a genuine new
+    ``bd serve`` operation stays hidden until it is added to
+    :data:`cli_beads.BOARD_CALL_ALLOWED_OPERATIONS` -- which is the same
+    edit that makes it work, so the two cannot disagree.
     """
     return {
         name for name in advertised
@@ -2269,6 +2334,9 @@ class Board:
         #: Per board directory, how its ``policy.yaml`` looked when the custom
         #: statuses were last made sure of (:meth:`_ensure_policy`).
         self._policy_seen: Dict[str, tuple] = {}
+        #: roots whose board was already asked for (and given) claunch's
+        #: custom status/type declarations. See :meth:`_ensure_declared`.
+        self._declared: Dict[str, bool] = {}
 
     # ---- availability -------------------------------------------------- #
     def backend_for(self, root: Optional[Path]) -> BoardBackend:
@@ -2396,7 +2464,7 @@ class Board:
         (:meth:`BoardBackend.capabilities`). Publishing that verbatim would
         make "this board can do X" mean "this daemon permits X", and those
         are different claims: a tracker that advertises a bulk delete still
-        has that delete refused here (:data:`BOARD_CALL_POLICY`). So the
+        has that delete refused here (:data:`BOARD_CALL_ALLOWED`). So the
         answer is filtered through :func:`exposed_capabilities` — the
         tracker's set minus everything the call policy would reject.
 
@@ -2570,12 +2638,22 @@ class Board:
             result = await asyncio.to_thread(cli_beads.init_board, ref, runner)
         self._refs.pop(str(ref.root), None)
         self._policy_seen.pop(str(root / cli_beads.BEADS_DIR), None)
+        self._declared.pop(str(ref.root), None)
         self.invalidate(root)
         return result
 
     async def _ensure_policy(self, beads_dir: Path,
                              root: Optional[Path] = None) -> None:
-        """Make sure ``beads_dir``'s policy declares the custom statuses.
+        """Make sure ``beads_dir``'s ``policy.yaml`` declares the custom statuses.
+
+        **This is the br-era declaration and ``bd`` does not read the file.**
+        It is kept because a br-era checkout and the Settings page's state
+        report both read ``policy.yaml``, and because :func:`cli_beads.
+        policy_state` is what the setup report answers from. The declaration
+        that makes a status usable on a ``bd`` board is
+        :meth:`_ensure_declared` beside this one -- separate rather than
+        folded in, because one is a file write in this process and the other
+        is a board invocation, and their costs and failure modes differ.
 
         :meth:`BoardBackend.ensure`, looked at again only when the file or
         the directory changed since the last look -- every ``br`` call comes
@@ -2596,7 +2674,7 @@ class Board:
         it there is the host doing its own housekeeping. A remote transport
         has no such claim -- the host already has a policy, and a process
         across a network writing it is exactly the case
-        :data:`BOARD_CALL_POLICY` names -- so a remote backend's ``ensure``
+        :data:`BOARD_CALL_ALLOWED` refuses -- so a remote backend's ``ensure``
         is never called at all. That is what "the call itself is refused"
         means: no request to write the board's configuration is composed.
 
@@ -2642,6 +2720,69 @@ class Board:
             log.warning("beads: could not declare statuses in %s: %s", target, exc)
         self._policy_seen[key] = stamp()
 
+    async def _ensure_declared(self, ref: beads_db.BoardRef,
+                               root: Optional[Path]) -> None:
+        """Declare claunch's custom statuses/types the way ``bd`` reads them.
+
+        :meth:`_ensure_policy` writes ``policy.yaml``, which ``bd`` does not
+        read at all (measured -- see :func:`cli_beads.declaration_commands`).
+        This is the declaration that works: ``bd config set
+        status.custom``/``types.custom``, stored in the board's database.
+
+        Asked of the board and written only when it lacks something, because
+        each question is a ``bd`` invocation (~0.7s measured) and this runs
+        in front of every board call on the event loop's critical path. The
+        answer is remembered per root for the daemon's life: it is a fact
+        about the board's database that nothing inside this process changes.
+
+        A remote backend is skipped for the same reason ``ensure`` is: the
+        board's configuration belongs to the host it lives on.
+
+        Never raises. Like ``_ensure_policy`` this is preparation, and a
+        failure here must not take the call it sits in front of down with it
+        -- the call then answers with ``bd``'s own ``invalid status`` words,
+        which name the value.
+        """
+        backend = self.backend_for(root) if root is not None else self._backend
+        if backend.transport != "local":
+            return
+        key = str(ref.root)
+        if key in self._declared:
+            return
+        try:
+            commands = await asyncio.to_thread(
+                cli_beads.declaration_commands, ref, self._sync_runner(backend),
+            )
+            for cmd in commands:
+                code, out, err = await backend.run(cmd, str(ref.root))
+                if code != 0:
+                    log.warning(
+                        "beads: could not declare %s on %s: %s",
+                        cli_beads.BD_STATUS_CUSTOM, ref.name,
+                        (err or out).strip()[:200],
+                    )
+                    return
+        except (OSError, cli_beads.BeadsError) as exc:
+            log.warning("beads: declaring statuses for %s failed: %s", ref.name, exc)
+            return
+        self._declared[key] = True
+
+    def _sync_runner(self, backend) -> Callable[[List[str], str], tuple]:
+        """``backend.run`` as a blocking callable, for the thread.
+
+        :func:`cli_beads.declaration_commands` is written against the
+        synchronous ``runner(argv, cwd)`` shape every other board helper in
+        that module uses, so the daemon adapts rather than growing a second
+        copy of the read-then-write logic.
+        """
+        loop = asyncio.get_running_loop()
+
+        def run(argv: List[str], cwd: str):
+            future = asyncio.run_coroutine_threadsafe(backend.run(argv, cwd), loop)
+            return future.result()
+
+        return run
+
     async def br(
         self, root: Path, args: List[str], *, actor: Optional[str] = None,
         ref: Optional[beads_db.BoardRef] = None,
@@ -2677,7 +2818,7 @@ class Board:
         # The one place a command is refused. It is here rather than at a
         # route because there are several ways in (this daemon's own sweep,
         # the dashboard's routes, a session's shell) and a check at any one
-        # of them leaves the others open. See BOARD_CALL_POLICY.
+        # of them leaves the others open. See BOARD_CALL_ALLOWED.
         #
         # The backend's transport goes in because some entries are refused on
         # one side only -- a remote caller does not write a board's
@@ -2692,8 +2833,14 @@ class Board:
         assert ref is not None  # root is not None here; ref_for only nulls on that
         beads_dir = Path(ref.root) / cli_beads.BEADS_DIR
         key = str(root)
+        # The declaration `bd` actually reads, only for the argvs it can be
+        # refused over. Asking costs two board invocations, and this method
+        # is in front of every dashboard poll.
+        needs_declaration = cli_beads.needs_declaration(args)
         if args and _reads_only(args) and await backend.exists(ref):
             await self._ensure_policy(beads_dir, root)
+            if needs_declaration:
+                await self._ensure_declared(ref, root)
             out = await self._run_planned(ref, root, args, actor)
         else:
             lock = self._locks.setdefault(key, asyncio.Lock())
@@ -2709,6 +2856,8 @@ class Board:
                 ):
                     await self.create_board(ref)
                 await self._ensure_policy(beads_dir, root)
+                if needs_declaration:
+                    await self._ensure_declared(ref, root)
                 out = await self._run_planned(ref, root, args, actor)
         if args and not _reads_only(args):
             self.invalidate(root)
@@ -2875,31 +3024,52 @@ class Board:
         """
         offset = max(0, offset)
         limit = max(1, limit)
-        if sort not in {"updated_at", "created_at", "priority", "title"}:
+        if sort not in BD_SORT_FIELDS and sort not in PAGE_SORT_ALIASES:
             raise ValueError("unsupported sort field")
         if direction not in {"asc", "desc"}:
             raise ValueError("unsupported sort direction")
-        wanted = tuple(dict.fromkeys(statuses or ()))
+        wanted = tuple(dict.fromkeys(
+            s.strip() for s in (statuses or ()) if s and s.strip()
+        ))
         key = (str(root), offset, limit, priority, sort, direction, wanted, assignee)
         now = self._clock()
         hit = self._page_cache.get(key)
         if hit and now - hit[0] < CACHE_TTL:
             return hit[1], hit[2], hit[3]
-        args = [
-            "list", "--all", "--limit", str(limit + 1), "--offset", str(offset),
-            "--sort", sort,
-        ]
-        # br defaults dates to newest first, priority/title to ascending.
+        args = ["list", "--all", "--limit", str(limit + 1 + offset),
+                "--sort", PAGE_SORT_ALIASES.get(sort, sort)]
+        # ``--offset`` only under bd's proxied server: measured on 1.3.4,
+        # ``bd list --all --offset 0 --json`` is rc=0 but ``--offset 1`` is
+        # rc=1 "only supported under --proxied-server". So the page window
+        # is taken HERE, from a full read, rather than asked of the board --
+        # the alternative is a board screen that answers an error for every
+        # page after the first.
+        # br's default order differs by field (dates newest first, priority
+        # and title ascending), and bd's ``--reverse`` is the same flag.
         if (direction == "asc") == (sort in {"updated_at", "created_at"}):
             args.append("--reverse")
         if priority is not None:
             args.extend(["--priority", str(priority)])
         if assignee:
             args.extend(["--assignee", assignee])
-        for status in wanted:
-            # Repeated, never comma-joined: a comma list is accepted and
-            # matches nothing (claunch-beads-list-comma-status-tmh).
-            args.extend(["--status", status])
+        # The filter is composed HERE, in the one form bd filters with, and
+        # not as one flag per status.
+        #
+        # A repeated ``--status`` keeps only its LAST value on bd (measured:
+        # open 3 + closed 1, ``--status open --status closed`` answers 1 row
+        # while ``--status open,closed`` answers 4). ``cli_beads.plan``
+        # already joins the repeated form, so the LOCAL path was right by
+        # luck of that rewrite -- but a REMOTE board skips ``plan`` entirely
+        # (see :meth:`_run_planned`) and would have sent the repeated form
+        # verbatim: a page of 1 row beside a total of 4, the one shape where
+        # the count and the rows disagree and neither looks broken.
+        #
+        # Composing it here means BOTH transports get the joined form, and
+        # ``plan``'s join becomes the shell path's own defence rather than
+        # this caller's requirement.
+        if wanted:
+            args.append("--status=" + ",".join(wanted))
+        _ = offset  # applied locally below; see the --offset note above
         data = await self.br(root, args)
         rows = data.get("issues") if isinstance(data, dict) else data
         rows = [r for r in (rows or []) if isinstance(r, dict)]
@@ -2912,8 +3082,14 @@ class Board:
             rows = [r for r in rows if r.get("status") in wanted]
         if assignee:
             rows = [r for r in rows if r.get("assignee") == assignee]
-        # A compatible but pre-pagination ``br`` can return the full list.
-        # Its response is larger than the requested extra row, which is an
+        # The page window is taken locally now: ``--offset`` is proxied-only
+        # on bd, so the read asks for ``limit + 1`` rows from the start and
+        # this slice is what makes page N page N. ``limit + 1`` is asked so
+        # ``has_more`` stays a one-row answer rather than a second query.
+        if offset:
+            rows = rows[offset:offset + limit + 1]
+        # A compatible but pre-pagination board can return the full list. Its
+        # response is larger than the requested extra row, which is an
         # unambiguous signal to apply the requested window locally -- and
         # then the rows in hand ARE the whole match, so they are the count.
         if len(rows) > limit + 1:
@@ -2921,8 +3097,78 @@ class Board:
             rows = rows[offset:offset + limit + 1]
         has_more = len(rows) > limit
         page = rows[:limit]
+        if total is None:
+            # bd's ``list --json`` carries no total (a bare array), and
+            # ``--offset`` cannot count for us -- so ask ``bd count`` with
+            # the same filters. One extra invocation, and only when the
+            # board did not answer the question itself.
+            total = await self._page_total(root, priority, wanted, assignee)
         self._page_cache[key] = (now, page, has_more, total)
         return page, has_more, total
+
+    async def _page_total(self, root: Path, priority: Optional[int],
+                          wanted: Sequence[str], assignee: str) -> Optional[int]:
+        """How many issues match the page's filters, or ``None``.
+
+        **One ``bd count`` per status, summed** -- and the measurement that
+        forces that shape is the important part of this docstring, because
+        the obvious implementation is wrong in a way that looks right.
+
+        Measured on bd 1.3.4 against a board of 3 open + 1 closed + 1
+        in_ready issue. ``list`` and ``count`` do NOT agree about the comma:
+
+        ================================= ========= =========
+        argv                              ``list``  ``count``
+        ================================= ========= =========
+        ``--status open --status closed``     1         1
+        ``--status open,closed``              4         **0**
+        ``--status open``                     3         3
+        ================================= ========= =========
+
+        So: a comma list is an OR for ``list`` and matches NOTHING for
+        ``count``; a repeated flag keeps only its LAST value for both (the
+        same issue the list side has, before :func:`cli_beads.plan` joins
+        it). Neither multi-status form gives the union to ``count``.
+
+        Since ``list`` here is called with the JOINED comma form
+        (``cli_beads.join_status_values``), passing that same string to
+        ``count`` would answer 0 while the page holds rows -- a total of 0
+        and a page control that disables its own next-page button on a board
+        with pages. One invocation per status is the only form that is
+        correct on both, and the status count is bounded by
+        ``cli_beads.STATUSES`` (ten), which is what makes summing affordable.
+
+        ``--all`` is NOT passed: ``bd count`` rejects it (rc=1 ``unknown
+        flag: --all``) and its default range is the whole board, while
+        ``list``'s default is open-only. That asymmetry is why the page's
+        ``list`` carries ``--all`` and this does not.
+
+        ``None`` when any count cannot be read -- a page control that says
+        "unknown" is better than one that says zero.
+        """
+        base = ["count", "--json"]
+        if priority is not None:
+            base.extend(["--priority", str(priority)])
+        if assignee:
+            base.extend(["--assignee", assignee])
+        # No status filter means every status, so one unfiltered count is
+        # the answer -- and it is the same call in both cases: bd's default
+        # range for ``count`` is the whole board.
+        wanted = tuple(wanted) or (None,)
+        total = 0
+        for status in wanted:
+            args = list(base)
+            if status is not None:
+                args.extend(["--status", status])
+            try:
+                data = await self.br(root, args)
+            except cli_beads.BeadsError as exc:
+                log.debug("beads: no count for %s: %s", root, exc)
+                return None
+            if not (isinstance(data, dict) and isinstance(data.get("count"), int)):
+                return None
+            total += data["count"]
+        return total
 
     async def edges(
         self, root: Path, rows: Sequence[dict], *, cache_key: Optional[tuple] = None,
@@ -3386,12 +3632,54 @@ class Board:
         """One issue in full, with its comments."""
         data = await self.br(root, ["show", issue_id])
         issue = data[0] if isinstance(data, list) and data else data
-        if not isinstance(issue, dict):
-            raise cli_beads.BeadsError(f"no issue {issue_id!r}")
+        if not isinstance(issue, dict) or "error" in issue:
+            # ``bd --json`` puts a FAILURE on stdout as ``{"error": ...}``
+            # (measured on 1.3.4: empty stderr, rc=1). Both transports raise
+            # on a non-zero exit, so this is the belt to that braces -- but
+            # without it the error dict is indistinguishable from a row by
+            # ``isinstance(..., dict)`` alone and gets handed back as an
+            # issue with no ``id``. A caller then reads ``issue["id"]`` and
+            # gets a KeyError far from the real cause.
+            raise cli_beads.BeadsError(
+                f"no issue {issue_id!r}"
+                + (f": {issue['error']}" if isinstance(issue, dict) else "")
+            )
         try:
-            comments = await self.br(root, ["comments", "list", issue_id])
-        except cli_beads.BeadsError:
+            # ``bd comments <id>`` -- bd has no ``comments list``.
+            #
+            # Measured on bd 1.3.4, rc read without a pipe or assignment
+            # (``bd ... >out 2>err; echo rc=$?``):
+            #
+            #   bd comments list <id> --json  -> rc=1
+            #   bd comments list <id>         -> rc=1
+            #   bd comments <id> --json       -> rc=0, the comment array
+            #
+            # So the wrong verb failed LOUDLY at the binary, and what made it
+            # silent is the ``except`` right below: ``br()`` raises
+            # ``BeadsError`` on a non-zero exit and this caught it, turning a
+            # real failure into an empty comment list. The defect is the wrong
+            # verb name AND a catch that hid it -- not an rc=0 answer.
+            comments = await self.br(root, ["comments", issue_id])
+        except cli_beads.BeadsError as exc:
+            # An issue with no comments and an issue whose comments could not
+            # be READ look the same to every caller -- ``.get("comments") or
+            # []`` is what they all write. That matters here because some of
+            # them DECIDE on the result: the review marker gate asks whether a
+            # ``REVIEWED`` comment exists and answers "no" for an empty list,
+            # so a swallowed read failure becomes a false negative rather than
+            # a visible one.
+            #
+            # The list stays empty (the issue itself is still worth returning),
+            # but the failure is now NAMED in the payload and logged, so a
+            # caller that cares can tell the two apart.
+            log.warning("beads: comments for %r could not be read: %s",
+                        issue_id, exc)
             comments = []
+            return {
+                **issue,
+                "comments": [] if not isinstance(comments, list) else comments,
+                "comments_error": str(exc),
+            }
         if isinstance(comments, dict):
             comments = comments.get("comments") or []
         return {**issue, "comments": comments if isinstance(comments, list) else []}

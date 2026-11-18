@@ -180,20 +180,24 @@ steps:
       (`claunch-qj03` 실측).
       전원 브로드캐스트로 규칙을 배포하지 않는다 — 수신자 수만큼 곱해지는 데다
       나중에 합류한 사람에게는 닿지 않는다. 배포는 doc 이슈 id 한 줄이다.
-      호출은 항상 `claunch beads <br 인자>` — 워크트리에서도 저장소 루트의
-      .beads/beads.db 하나를 쓰고(--db를 대신 붙인다), 쓰기에 --actor
-      $CLAUNCH_SESSION을 붙이며, DB가 없으면 `claunch beads`가 issues.jsonl에서
-      스스로 만든다. 조회는 --json.
+      호출은 항상 `claunch beads <bd 인자>` — 워크트리에서도 저장소 루트의
+      board 하나를 쓰고(보드는 `.beads/embeddeddolt/` 디렉터리다, 파일이 아니다),
+      쓰기에 --actor $CLAUNCH_SESSION을 붙이며, DB가 없으면 `claunch beads`가
+      issues.jsonl에서 스스로 만든다. 조회는 --json.
       **`.beads/issues.jsonl`을 직접 고치는 것은 금지다.** 보드의 실체는
-      `.beads/beads.db`이고 jsonl은 그것을 내보낸 산출물이다. 손으로 쓴 줄은
-      DB에 들어가지 않는다. 다음에 어느 세션이든 `claunch beads sync
-      --flush-only`를 돌리면 DB 내용이 그 파일을 덮어쓰고, 손으로 쓴 내용은
-      에러도 경고도 없이 사라진다. 반대로 jsonl에만 있고 DB에 없는 이슈가
-      생기면 export의 stale 가드가 걸려 그 저장소의 flush가 전부 멈춘다
-      (`claunch beads sync --help`). Edit·Write·`sed -i`·리다이렉션 어느
+      `.beads/embeddeddolt/`(Dolt)이고 jsonl은 `bd export`가 내보낸
+      산출물이다. 손으로 쓴 줄은 DB에 들어가지 않고, 다음 export가 그 파일을
+      덮어써 에러도 경고도 없이 사라진다. Edit·Write·`sed -i`·리다이렉션 어느
       것으로도 그 파일에 쓰지 않는다. 이슈를 만들고 고치고 닫는 길은
-      `claunch beads` 하나다. jsonl에서 DB로 되돌리는 것이 정말 필요하면
-      `claunch beads sync --import-only`이고, 그것도 사람의 판단이 있을 때다.
+      `claunch beads` 하나다. jsonl로 내보내는 것은 `bd export -o
+      .beads/issues.jsonl`, jsonl에서 DB로 되돌리는 것은 `bd import -i <파일>`
+      이고 둘 다 저장소 루트에서 손으로 치며, 되돌리기는 사람의 판단이 있을
+      때만이다 — 이 둘은 `claunch beads` 를 지나지 않는다(보드를 다시 세우는
+      일은 호출 정책 밖에 있다).
+      **커스텀 status/type 은 보드에 선언돼 있어야 한다** — `bd` 는 `br` 의
+      `policy.yaml` 을 읽지 않는다. `claunch beads` 가 부르는 자리에서
+      `bd config set status.custom`/`types.custom` 로 선언하며, 선언 없이
+      `--status in_review` 를 걸면 `invalid status` 로 exit 1 이다.
       이슈가 없을 때 만드는 자 = 그 일을 사람에게서 처음 받은 세션, 또는
       발견한 세션이다 — 리더가 아니다. 만들기 전에 `claunch beads search
       "<핵심어>" --json`과 open/in_ready/in_progress/in_review 목록으로 중복을 본다;
@@ -1116,12 +1120,12 @@ steps:
       `git ls-files --error-unmatch .beads/issues.jsonl`.
       · 실패하면(추적하지 않는 저장소 — `.beads/.gitignore`가 그 파일을
         무시한다) 싣지 않는다. 보드의 기록은 DB 하나이고, 이 자리에서
-        할 일은 `claunch beads sync --flush-only`로 로컬 export를 맞추는
-        것뿐이다. `git add`를 하지 않는다(무시된 경로라 실패하고, `-f`로
+        할 일은 `bd export -o .beads/issues.jsonl`(보드 bin 기준, `claunch
+        beads export` 가 같은 일을 한다)로 로컬 export를 맞추는 것뿐이다. `git add`를 하지 않는다(무시된 경로라 실패하고, `-f`로
         다시 추적시키는 것은 그 저장소의 결정을 뒤집는 일이다).
         chore(beads) 커밋은 없다.
-      · 성공하면 보드를 저장소에 싣는다 — `claunch beads sync --flush-only`
-        후 master에서 `git add .beads/issues.jsonl`,
+      · 성공하면 보드를 저장소에 싣는다 — `claunch beads export
+        -o .beads/issues.jsonl` 후 master에서 `git add .beads/issues.jsonl`,
         `git commit -m "chore(beads): close <id들>"`; 이 커밋도 subagent가
         실행하고 리더가 해시를 되확인한다. `.beads/`를 커밋하는 자리는 여기
         하나다(워커 브랜치는 그 파일을 건드리지 않으므로 충돌이 없다).

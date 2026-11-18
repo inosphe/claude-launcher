@@ -67,6 +67,20 @@ DEFAULT_BOARD = "claunch-default"
 BEADS_DIR = ".beads"
 DB_NAME = "beads.db"
 
+#: What ``bd`` (Dolt) puts in ``.beads/`` where ``br`` put ``beads.db``: a
+#: DIRECTORY, not a file. ``bd where --json`` reports it as ``database_path``
+#: (measured on 1.3.4 against a scratch board:
+#: ``<root>/.beads/embeddeddolt``).
+#:
+#: Both have to be recognised. ``bd`` reads an old ``beads.db`` with
+#: ``--db <path>`` and refuses it WITHOUT one (``historical SQLite workspace
+#: detected; explicit migration is required``), so a checkout can hold either
+#: during the migration claunch-nw6b1 describes. A board test that knew only
+#: one of the two shapes would answer "there is no board here" for the other
+#: -- and the code that reads that answer CREATES a board, so the failure
+#: would not be "no board", it would be a second one.
+DOLT_DIR_NAME = "embeddeddolt"
+
 #: The one suffix a board database may carry. Checked rather than appended:
 #: appending would turn a mistyped directory into a new empty board named
 #: after the typo, which is the mistake the check exists to prevent.
@@ -129,7 +143,20 @@ class BoardRef:
         return Path(self.root)
 
     def exists(self) -> bool:
-        return Path(self.db).is_file()
+        """Whether this board's database is on disk.
+
+        Two layouts answer yes: ``br``'s single ``beads.db`` file, and
+        ``bd``'s ``embeddeddolt`` directory beside it (:data:`DOLT_DIR_NAME`).
+        Recognizing only the file is what made every ``bd`` board read as
+        absent -- and "absent" is the branch that CREATES a board.
+        """
+        return Path(self.db).is_file() or self.dolt_dir().is_dir()
+
+    def dolt_dir(self) -> Path:
+        """Where ``bd`` keeps this board's Dolt database, whether or not it
+        is there. ````<beads dir>/embeddeddolt``, derived from whichever path
+        this board's ``db`` names."""
+        return Path(self.db).parent / DOLT_DIR_NAME
 
     def to_dict(self) -> dict:
         return {

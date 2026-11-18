@@ -78,10 +78,13 @@ import yaml
 
 from . import atomic, beads_db, workspaces
 
-#: The board's directory and files, as ``br init`` lays them out. The
-#: first two come from :mod:`claude_launcher.beads_db`, which composes the
-#: default database path from them; they are re-exported here because
-#: every caller of this module already spells them with this prefix.
+#: The board's directory and file names. ``bd`` keeps its Dolt database in
+#: ``<beads dir>/embeddeddolt`` (:data:`claude_launcher.beads_db.DOLT_DIR_NAME`)
+#: and writes no ``beads.db`` file at all; the file name survives for the
+#: br-era layout this module can still read. Both come from
+#: :mod:`claude_launcher.beads_db`, which composes the default database path
+#: from them; they are re-exported here because every caller of this module
+#: already spells them with this prefix.
 BEADS_DIR = beads_db.BEADS_DIR
 DB_NAME = beads_db.DB_NAME
 JSONL_NAME = "issues.jsonl"
@@ -91,14 +94,24 @@ CONFIG_NAME = "config.yaml"
 #: ``--actor`` on every ``br`` write so the audit trail names the agent.
 SESSION_ENV = "CLAUNCH_SESSION"
 
-#: The binary the local backend runs. ``bd`` is the older Go implementation
-#: of the same tracker and reads the same files differently, so a process
-#: never mixes the two: the :class:`claude_launcher.daemon.beads.BoardBackend`
-#: a board is given picks one implementation and only that one answers for
-#: it. This module's own command line is the local half of that split and
-#: only ever spells ``br`` here; a backend that reaches another host is the
-#: other half, and it speaks to whatever that host runs (claunch-6hhbz).
-BINARY = "br"
+#: The binary the local backend runs. This is ``bd`` (Dolt) now; ``br``
+#: (beads_rust) was the older implementation and is being retired
+#: (claunch-nw6b1). A process never mixes the two: the
+#: :class:`claude_launcher.daemon.beads.BoardBackend` a board is given picks
+#: one implementation and only that one answers for it. This module's own
+#: command line is the local half of that split and only ever spells ``bd``
+#: here; a backend that reaches another host is the other half, and it
+#: speaks to whatever that host runs (claunch-6hhbz).
+#:
+#: The switch is one line, and it is on purpose that it sits in the SAME
+#: commit as the allow list above. With the old deny list in place, ``bd``
+#: answers to none of the words it refused (``sweep`` does not exist,
+#: ``memories forget`` is ``forget``, ``sync --import-only`` is ``import``)
+#: -- so a commit that flipped only this constant would have left every
+#: refusal matching nothing, and every ``bd`` command it did not name
+#: allowed. That window is what the allow list closes, and it must not exist
+#: in any commit's history.
+BINARY = "bd"
 
 
 class BeadsError(Exception):
@@ -180,179 +193,272 @@ CUSTOM_STATUSES = tuple(s for s in PROTOCOL_STATUSES if s not in BR_BUILTIN_STAT
 #: ``br init`` does not write one and no ``br`` command edits it.
 POLICY_NAME = "policy.yaml"
 
-#: The commands claunch will not send to a board, and why.
+#: The commands ``claunch beads`` WILL send to a board — an allow list.
 #:
-#: The board is shared: its cards are other sessions' work, and its database
-#: is the tracked record of what was done. Some commands erase that record
-#: instead of adding to it, and erasure does not come back. The policy names
-#: them once, here, because a check placed at any one entry point is a check
-#: some other entry point goes around — a board is reached two ways: the
-#: daemon's :meth:`claude_launcher.daemon.beads.Board.br`, and ``claunch
-#: beads`` in a session, which shells out with the caller's own words
-#: (:func:`run` passes ``argparse.REMAINDER`` straight through). Both consult
-#: this table.
+#: This table used to be the opposite: a list of the commands claunch would
+#: NOT send. That shape cannot survive the switch from ``br`` to ``bd``,
+#: because it was written in ``br``'s vocabulary and ``bd`` answers to
+#: different words for the same acts. Measured against ``bd --help`` on
+#: 1.3.4 (117 top-level commands): the old deny list's ``sweep`` does not
+#: exist at all (``bd`` spells it ``prune``/``purge``/``gc``/``compact``/
+#: ``flatten``), ``memories forget`` is the top-level ``forget``,
+#: ``history prune``/``history restore`` are the top-level ``prune``/
+#: ``restore``, and ``sync --import-only`` is the top-level ``import``.
+#: Every one of those entries would have gone on "biting" while matching
+#: nothing, and every command ``bd`` gained would have been allowed by
+#: default. So the default flipped: an unlisted command is refused, and
+#: what claunch actually calls is listed here.
 #:
-#: Each entry carries the two vocabularies a call can arrive in:
+#: The list is not a judgement about what is useful. It is the set of verbs
+#: with a call site in this repository, and each row names it. The rule is
+#: mechanical -- **a verb is allowed because something here calls it, and it
+#: leaves the list when the last caller goes** -- so neither a grep that
+#: misses a helper nor a reviewer's memory decides it. See the
+#: ``call_sites`` column: ``code`` means a helper in this repository builds
+#: the argv, ``docs`` means the improv workflows and prompt packs teach a
+#: person to run it.
 #:
-#: ``argv``
-#:     A prefix of the argv after ``br --db <path> [--actor <who>]``. Matched
-#:     word by word, so ``("delete",)`` catches ``br delete <id>`` and leaves
-#:     ``br list`` alone.
-#: ``operation``
-#:     A ``bd serve`` HTTP operation name, matched against the name a remote
-#:     backend reports for the call it is about to make.
-#:
-#: Both spellings are needed and neither is optional. Measured on br 0.7.1
-#: (``br capabilities --format json``, 46 commands): ``sweep``, ``memories``,
-#: ``forget``, ``prune`` and ``purge`` are NOT br subcommands — ``br sweep``
-#: ends at ``error: unrecognized subcommand 'sweep'`` — while ``delete`` and
-#: ``config`` are. The first group exists only as the tracker's HTTP
-#: operations, which is what a remote backend will be calling in step 3 of
-#: claunch-6hhbz. A policy keyed on only one vocabulary would silently not
-#: bite on the other path, and a test that only asserted "an error was
-#: raised" would stay green with this whole table deleted, because ``br``
-#: itself rejects a name it does not know.
-#:
-#: A third key, ``transport``, narrows an entry to one side of the network.
-#: It is absent on the three erasure entries: those are refused everywhere,
-#: because nothing about a board's location makes erasing it acceptable. It
-#: is present on the configuration entries, which are refused only where the
-#: board's own host is somewhere else. Writing a board's configuration is the
-#: board host's own housekeeping; a process that was told about the board
-#: over a network has no claim on it, and the host already has a policy.
-#: The value names the side the entry fires on, so ``"remote"`` means
-#: "refused when the transport is not local".
-#:
-#: The setup side of that exception is not argv at all: :func:`ensure_policy`
-#: writes ``policy.yaml`` itself (see :func:`policy_text`), it never runs
-#: ``br config set``. So refusing the argv cannot block claunch's own status
-#: declaration, and a local ``claunch beads config set`` keeps working. The
-#: daemon's second door (``Board._ensure_policy``) skips the backend's
-#: ``ensure`` on a remote transport as well, because a remote backend's
-#: implementation of ``ensure`` is exactly a ``bd config set`` over HTTP.
-BOARD_CALL_POLICY: Tuple[dict, ...] = (
+#: Four helpers spawn a board command and they do NOT share a function, so a
+#: search that reads only one of them under-counts the verbs. The four are
+#: :meth:`claude_launcher.daemon.beads.Board.br`, ``MilestoneBoard.run``
+#: (:mod:`claude_launcher.milestone`), ``DaemonBackend._beads``
+#: (:mod:`claude_launcher.workspec_import`) and ``_beads``
+#: (:mod:`claude_launcher.reposync_flow`). The first crosses the policy at
+#: the daemon's door, the other three by shelling out to ``claunch beads``
+#: (and so crossing it at :func:`run`'s door) -- both doors are checked by
+#: this one table.
+BOARD_CALL_ALLOWED: Tuple[dict, ...] = (
     {
-        "argv": ("sweep",),
-        "operation": "issues.sweep",
-        "why": "sweep deletes every closed issue on the board; it cannot be "
-               "undone",
+        "verb": "list",
+        "call_sites": "code",
+        "where": "daemon/beads.py:2812,:2903; milestone.py:154; "
+                 "workspec_import.py:170; reposync_flow.py:712",
+        "why": "reading the board is the whole point of the tool",
     },
     {
-        "argv": ("delete",),
-        "operation": "issues.delete",
-        "why": "delete removes an issue and leaves only a tombstone",
+        "verb": "show",
+        "call_sites": "code",
+        "where": "daemon/beads.py:3387; milestone.py:157; "
+                 "workspec_import.py:206,213,220; cflow2/coordinator.py:52",
+        "why": "one issue in full, with its comments",
     },
     {
-        "argv": ("memories", "forget"),
-        "operation": "memories.forget",
-        "why": "forget drops a memory entry irrevocably",
+        "verb": "search",
+        "call_sites": "code",
+        "where": "daemon/beads.py:3377",
+        "why": "the duplicate check every session runs before creating",
     },
     {
-        # Refused on a remote transport only; a local board's own host may
-        # set its configuration (a person runs ``claunch beads config set``
-        # in the repository that owns the board). ``config get``/``list``/
-        # ``schema``/``path`` are reads and stay allowed everywhere --
-        # refusing them would hide from a remote caller the very
-        # configuration this rule is about.
-        "argv": ("config", "set"),
-        "operation": "config.set",
-        "transport": "remote",
-        "why": "the board's configuration belongs to the host that owns the "
-               "board; a process reaching it over the network has no reason "
-               "to write it",
+        "verb": "create",
+        "call_sites": "code",
+        "where": "daemon/beads.py:4404,:4531,:4608",
+        "why": "how an issue comes to exist",
     },
     {
-        "argv": ("config", "delete"),
-        "operation": "config.delete",
-        "transport": "remote",
-        "why": "the board's configuration belongs to the host that owns the "
-               "board; a process reaching it over the network has no reason "
-               "to remove from it",
+        "verb": "update",
+        "call_sites": "code",
+        "where": "daemon/beads.py:4200,:4375,:4251; milestone.py:168; "
+                 "workspec_import.py:227",
+        "why": "status, assignee, and the queue moves the workflows drive",
     },
     {
-        # ``config edit`` opens the file in ``$EDITOR``; on a remote board
-        # there is no such file to open, and the edit would land wherever
-        # this process's config happens to live.
-        "argv": ("config", "edit"),
-        "operation": "config.edit",
-        "transport": "remote",
-        "why": "a remote board's configuration is not a file this process "
-               "can edit",
+        "verb": "close",
+        "call_sites": "code",
+        "where": "daemon/beads.py:4857 (via sweep_plan); milestone.py:174",
+        "why": "the end of an issue's life. Reached through sweep_plan() "
+               "rather than a literal argv, so a verb hunt that reads only "
+               "literal first words misses it",
     },
     {
-        # ``history prune`` deletes the backups ``delete``'s tombstone story
-        # depends on. A ``--keep 0`` leaves nothing to restore from, which is
-        # erasure by another name and is refused everywhere for the same
-        # reason. Narrower prunes (``--older-than``) still erase, so the
-        # whole subcommand is refused: there is no pruning of the record of
-        # what was done that this policy is willing to call safe.
-        "argv": ("history", "prune"),
-        "operation": "history.prune",
-        "why": "prune removes the backups that are the only way back from a "
-               "delete; --keep 0 leaves none",
+        "verb": "comments",
+        "call_sites": "code",
+        "where": "daemon/beads.py:3392,4203,4383,4549; milestone.py:171; "
+                 "workspec_import.py:194,202; cli_data_apply.py:86",
+        "why": "the evidence trail: every marker the workflows look for is "
+               "a comment. Read as ``comments <id>`` and written as "
+               "``comments add <id> <text>``",
     },
     {
-        # ``history restore`` overwrites the live database from a backup. It
-        # is the read side of the same story and is how a mistaken delete is
-        # undone, so refusing it outright would refuse the recovery this
-        # policy exists to keep available. Refused on a remote transport
-        # only, on the same reasoning as the config entries: replacing a
-        # board's database is the host's own act.
-        "argv": ("history", "restore"),
-        "operation": "history.restore",
-        "transport": "remote",
-        "why": "restoring a backup replaces the board's database; that is "
-               "the board host's own act",
+        "verb": "dep",
+        "call_sites": "code",
+        "where": "daemon/beads.py:2997,:3225; workspec_import.py:191,197",
+        "why": "parent-child and blocks edges -- read as ``dep list``, "
+               "written as ``dep add``",
     },
     {
-        # ``br doctor`` is DIAGNOSTICS by default -- measured on 0.7.1: a
-        # bare ``br doctor`` and ``br doctor --json`` write nothing and exit
-        # 1 when they find something ("findings present; --repair not
-        # requested"). Only ``--repair``/``--repair-indexes`` (and the
-        # ``undo``/``migrate-schema`` subcommands) write, and ``undo`` is
-        # the way back from a repair. So this is a FLAG rule, like ``sync``:
-        # refusing the subcommand would take away a remote caller's ability
-        # to ask why its board is unhealthy, which is what leads to a bad
-        # write in the first place.
-        "argv": ("doctor",),
-        "operation": "board.repair",
-        "transport": "remote",
-        # ``--fix`` is not listed: it is an alias of ``--repair`` and
-        # :func:`normalized_for_policy` rewrites it before this tuple is
-        # consulted. Listing both would be two places to forget one.
-        "flags": ("--repair", "--repair-indexes"),
-        "subcommands": ("undo", "migrate-schema"),
-        "why": "doctor's repair modes rebuild the board's database from the "
-               "JSONL; a process across a network has no claim on the host's "
-               "recovery",
+        "verb": "ready",
+        "call_sites": "docs",
+        "where": "prompt_packs/beads.md:17,:69; milestone.py:165 "
+                 "(ready_args -> ['ready','--parent',...])",
+        "why": "the pack teaches it as the way to pick work off the board, "
+               "and the milestone scheduler queries with it",
     },
     {
-        # ``sync --import-only`` is what claunch itself runs to rebuild a
-        # board from its tracked JSONL, and refusing it would refuse
-        # :func:`create_board`'s own recovery. ``--rebuild`` is the same
-        # import with the JSONL treated as authoritative -- it removes
-        # database entries the JSONL does not have -- and that is the shape
-        # worth refusing off-host. Refused by FLAG rather than by
-        # subcommand, because the subcommand is legitimate.
-        "argv": ("sync",),
-        "operation": "board.sync-rebuild",
-        "transport": "remote",
-        # ``--apply`` belongs here with them: br's own help calls it "apply a
-        # reviewed reconciliation or migration plan transactionally", and
-        # ``--reconcile-additive`` / ``--migrate-source-repo-path`` are
-        # read-only until it is given. The names are spelled out rather than
-        # matched loosely on purpose -- see ``BR_ALIASES`` for the other
-        # axis of the same problem.
-        "flags": ("--import-only", "--rebuild", "--apply"),
-        "why": "importing the JSONL over a remote board replaces entries the "
-               "host's database has; that rebuild is the host's own act",
+        "verb": "count",
+        "call_sites": "code",
+        "where": "daemon/beads.py:_page_total (the page control's total)",
+        "why": "a bd listing carries no total and --offset is proxied-only "
+               "on bd, so the page control's count comes from `bd count "
+               "--json` with the same filters. Without this the Beads "
+               "screen cannot say how many pages there are",
+    },
+    {
+        "verb": "defer",
+        "call_sites": "code",
+        "where": "milestone.py:177 (self.run(['defer', issue])), from "
+                 "board.defer(scope) at :561",
+        "why": "a scope that hits its failure limit is deferred so a person "
+               "picks it up; refusing this leaves the milestone stuck",
+    },
+    {
+        "verb": "where",
+        "call_sites": "docs",
+        "where": "prompt_packs/beads.md:18,:80; "
+                 "workflows/v2/improv-worker-v2.yaml:1630",
+        "why": "the pack teaches it as how a session finds which board it "
+               "is on, and the workspace-move step of improv-worker-v2 "
+               "runs it to decide board_cwd. A refusal here sends that "
+               "step to the wrong board",
+    },
+    {
+        "verb": "init",
+        "call_sites": "migration",
+        "where": "cli_beads.py:init_plan, plan()'s rebuild; the "
+                 "``--workspace`` path is handled in Python by "
+                 "wants_workspace_init() and never reaches the binary",
+        "why": "making a board that is not there yet. Its DESTRUCTIVE "
+               "flags are refused below -- the bare command alone would "
+               "also let ``init --force`` through",
     },
 )
+
+#: What a board command may do over a ``bd serve`` HTTP transport.
+#:
+#: TWO vocabularies are checked against this one list, and both are needed:
+#:
+#: - **the relay's operation names** -- what ``daemon/beads_relay.py``'s
+#:   ``OPERATIONS`` table actually sends (``ready``, ``context``, ``list``,
+#:   ``get``, ``stats``, ``query``) plus the writes a later step maps. Read
+#:   off that table rather than guessed: a name the relay sends but this
+#:   list omits is a real read the daemon refuses.
+#: - **the tracker's capability names** -- what ``bd serve``'s context
+#:   endpoint ADVERTISES (``issues.list``, ``issues.sweep``). Those are what
+#:   :func:`claude_launcher.daemon.beads.exposed_capabilities` filters, and
+#:   they are not the same strings as the relay's. Both spellings of every
+#:   operation claunch permits are listed for that reason, with
+#:   ``issues.show`` kept beside ``get`` because that is the word the
+#:   tracker uses.
+#:
+#: Anything not named here is refused, including the operations the old deny
+#: list used to name (``issues.sweep``, ``memories.forget``,
+#: ``history.prune``) -- they are simply absent now, which is the allow
+#: list's version of refusing them.
+BOARD_CALL_ALLOWED_OPERATIONS: Tuple[str, ...] = (
+    # the relay's own operation names
+    "list",
+    "get",
+    "stats",
+    "ready",
+    "context",
+    "query",
+    "create",
+    "update",
+    "close",
+    "comment.add",
+    "comments.add",
+    "comments.list",
+    "dep.add",
+    "dep.list",
+    # the vocabulary bd serve advertises in its context endpoint. Only the
+    # two this repository has evidence for are listed -- ``issues.list`` and
+    # ``issues.sweep`` are what the relay's test server advertises, and
+    # ``issues.show`` is what the old policy's control case expected to pass.
+    # The write half of that vocabulary is claunch-6hhbz-45's to add, with a
+    # measurement; naming likely spellings here without one would be a policy
+    # that looks like it covers writes and does not.
+    "issues.list",
+    "issues.show",
+)
+
+#: The narrow refusals that survive alongside the allow list. These are not
+#: "commands claunch will not send"; they are *flags and subcommands of
+#: allowed verbs* that change what the call does. Kept separate because the
+#: allow list answers "which verb" and this answers "in what shape", and
+#: folding them into one column is what makes a reader think one of the two
+#: has been missed.
+#:
+#: ``init`` is the reason this table exists. ``bd init --force`` -- and its
+#: siblings ``--reinit-local``, ``--destroy-token`` and ``--discard-remote``
+#: -- destroy a board that is already there. ``bd`` ships a whole command
+#: (``init-safety``) to explain those flags, which is how destructive they
+#: are. Allowing the verb without this narrowing would allow the destruction
+#: with it.
+#:
+#: ``--server`` is here although it destroys nothing: it changes the board's
+#: STORAGE MODE, and a board initialised that way cannot be read by the
+#: embedded engine this repository runs -- so an ``init --server`` from a
+#: session would make a board the daemon cannot answer for.
+BOARD_CALL_REFUSED_FLAGS: Tuple[dict, ...] = (
+    {
+        "verb": "init",
+        "flags": ("--force", "--reinit-local", "--destroy-token",
+                  "--discard-remote", "--server"),
+        "why": "these flags reinitialise an existing board. A first init "
+               "(init_plan's [BINARY, 'init', '--prefix', <p>]) is allowed; "
+               "replacing a board is not",
+    },
+)
+
+#: Global options refused at the VERY FRONT of the check, before
+#: :func:`normalized_for_policy` runs.
+#:
+#: They have to be here rather than in a rule because the normalizer drops
+#: every global option (that is what stops ``bd --sandbox delete`` walking
+#: past the policy under a spelling it does not know). Dropping is right for
+#: judging WHICH COMMAND this is, and wrong for one that changes WHICH BOARD
+#: the command lands on:
+#:
+#: ``--global`` swaps the project database for the shared ``beads_global``
+#: one. Measured on bd 1.3.4: ``bd --global list --json`` exits 1 with
+#: ``--global requires shared-server mode`` here, and where it is available
+#: it names a different database entirely.
+#:
+#: ``--sandbox`` turns Dolt's auto-push off -- and that is ALL it turns off.
+#: Measured on 1.3.4 against a fresh board, in an isolated home:
+#:
+#: .. code-block:: text
+#:
+#:     bd --sandbox create --title "sandbox row"   -> rc=0, "Created issue: sb-dhb"
+#:     bd list --json                              -> 1 row
+#:     bd --sandbox list --json                    -> 1 row   (the same board)
+#:
+#: So a sandboxed write lands in the real board and never reaches its remote.
+#: The earlier reading of this -- "``bd --sandbox list`` returns the same
+#: rows, so ``--sandbox`` is harmless" -- generalised from a read to a write
+#: it had never exercised, and the observation could not have excluded what
+#: it was used to exclude.
+#:
+#: ``--readonly`` is deliberately NOT here: bd refuses the writes itself,
+#: ahead of this policy, in words that name the operation (``bd --readonly
+#: create`` exits 1 with ``operation 'create' is not allowed in read-only
+#: mode``). Refusing it here as well would take the read commands down for no
+#: gain and hide bd's own message behind ours.
+#:
+#: Measured across the eight modules that build board argv: nothing in this
+#: repository passes either one to a board command (the only hits are this
+#: module's own flag tables; ``cli.py``/``cli_cflow.py`` spell ``--global``
+#: for ``install``/``cflow add`` and ``codex_mode.py`` for codex). So
+#: refusing them blocks no normal path.
+BOARD_CALL_REFUSED_GLOBALS: Tuple[str, ...] = (
+    "--global",
+    "--sandbox",
+)
+
 
 #: Where a refused call was stopped, for the error text. Named in one place
 #: so every refusal says the same thing and a reader (or a test) can match on
 #: it without depending on how the caller phrased the request.
-CALL_POLICY_SITE = "cli_beads.BOARD_CALL_POLICY, at the board call entry point"
+CALL_POLICY_SITE = "cli_beads.BOARD_CALL_ALLOWED, at the board call entry point"
 
 
 #: Run-of-the-same-hole protection: br spells one command two ways.
@@ -596,93 +702,91 @@ def call_subcommand(args: Sequence[str]) -> Tuple[str, ...]:
 
 def call_policy_reason(args: Sequence[str],
                        transport: str = "local") -> Optional[str]:
-    """Why :data:`BOARD_CALL_POLICY` refuses this argv, or ``None`` to allow it.
+    """Why this argv is refused, or ``None`` when it is allowed.
+
+    The default is REFUSED: a verb that is not in
+    :data:`BOARD_CALL_ALLOWED` does not run. That is the whole change this
+    table went through -- see its own note -- and it is what makes a ``bd``
+    subcommand nobody here has ever called fail closed instead of open.
 
     ``args`` is the argv after ``br --db <path> [--actor <who>]`` — the list
-    :func:`plan` composes the invocations from. The comparison is on
-    :func:`call_subcommand`, not on ``args`` directly, so a global option in
-    front of the subcommand cannot walk a refused command past the table.
-    The refusal is raised through :func:`call_policy_refusal`, so the message
-    a caller sees and the message a test matches are the same one.
+    :func:`plan` composes the invocations from.
 
-    ``transport`` is the side the call would be made from, defaulting to
-    ``"local"`` -- the safe default here is the OPPOSITE of the one
-    :func:`_transport_of` enforces for a backend, and the difference is
-    deliberate. A caller that does not know its transport is a shell in a
-    checkout the person is standing in, so ``local`` lets its ``config set``
-    through, exactly as ``claunch beads config set`` has always worked. A
-    backend that does not say is a different case: nothing in this codebase
-    builds a remote backend yet, and the one that will is the one whose
-    omission must fail closed (see ``_transport_of``).
+    Three checks, in this order, and the order matters:
 
-    An entry with no ``transport`` key is refused everywhere. An entry that
-    names one is refused only on that side.
+    1. **Refused globals**, on the RAW argv. ``--global``/``--sandbox``/
+       ``--readonly`` change which board the command reaches, and
+       :func:`normalized_for_policy` drops every global option (which is
+       exactly how ``bd --sandbox delete`` used to walk past the table).
+       Dropping is right for reading WHICH command this is and wrong for
+       these three, so they are read before the normalizer runs.
+    2. **The verb.** :func:`normalized_for_policy` strips global options from
+       every position and rewrites ``br``'s aliases; the first word of the
+       result is the verb. It must be one of :data:`BOARD_CALL_ALLOWED`.
+    3. **Refused flags** of allowed verbs (:data:`BOARD_CALL_REFUSED_FLAGS`):
+       ``init --force`` is the case -- the verb is allowed, the destruction
+       is not.
 
-    An entry with a ``flags`` key fires only when one of those options is
-    present after the subcommand. ``("sync",)`` alone would refuse the
-    import claunch itself runs to rebuild a board; ``("sync",)`` plus
-    ``flags: ("--rebuild",)`` refuses the variant that removes entries. A
-    flag is matched as a word or as ``--flag=value``, the two spellings br
-    accepts for one.
+    The normalized words are used for the DECISION and never for execution.
+    :func:`run` and :func:`plan` keep the caller's original argv, so the
+    ``--db``/``-C`` the normalizer took out are still there when the binary
+    is forked. Using the normalized list to run would silently move the call
+    to whatever board the working directory resolves to.
+
+    ``transport`` is kept in the signature for the daemon's door, which
+    reports the side it is calling from. The allow list does not vary by
+    side: a verb claunch calls is one it calls from either side.
     """
-    words = normalized_for_policy(args)
-    for rule in BOARD_CALL_POLICY:
-        head = rule["argv"]
-        if not head or words[: len(head)] != head:
-            continue
-        side = rule.get("transport")
-        if side is not None and side != transport:
-            continue
-        # ``flags`` and ``subcommands`` are alternatives, not conditions that
-        # must all hold: an entry narrowed by both fires when EITHER shape is
-        # present. ``doctor`` is the case -- ``--repair`` is a flag on the
-        # bare command and ``undo`` is a subcommand of it, and each alone is
-        # the write this entry refuses.
-        narrowed = False
-        rest = words[len(head):]
-        wanted = rule.get("flags")
-        if wanted:
-            names = {w.split("=", 1)[0] for w in rest}
-            if names.intersection(wanted):
-                narrowed = True
-            elif not rule.get("subcommands"):
-                continue
-        subcommands = rule.get("subcommands")
-        if subcommands and not narrowed:
-            # Only the FIRST word after the prefix can be the subcommand of
-            # the command just matched -- but br takes global options there
-            # too (``br doctor --json undo`` runs undo), so the same
-            # normalization the outer match used is applied again to the
-            # rest. Matching anywhere would refuse ``doctor explain undo``,
-            # a read that merely names a subcommand; that is why this is
-            # separate from ``flags``.
-            inner = call_subcommand(rest)
-            if not (inner and inner[0] in subcommands):
-                continue
-        return str(rule["why"])
+    raw = tuple(args or ())
+    for word in raw:
+        name = word.split("=", 1)[0]
+        if name in BOARD_CALL_REFUSED_GLOBALS:
+            return (
+                f"{name} changes which board the command reaches, so it is "
+                f"refused before the command is read"
+            )
+
+    words = normalized_for_policy(raw)
+    if not words:
+        return None  # nothing to run; plan() answers this, not the policy
+    verb, rest = words[0], words[1:]
+
+    allowed = {row["verb"]: row for row in BOARD_CALL_ALLOWED}
+    if verb not in allowed:
+        return (
+            f"{verb!r} has no call site in this repository, so it is not on "
+            f"the board call allow list (bd has 117 top-level commands; "
+            f"claunch uses {len(allowed)})"
+        )
+
+    names = {w.split("=", 1)[0] for w in rest}
+    for rule in BOARD_CALL_REFUSED_FLAGS:
+        if rule["verb"] == verb and names.intersection(rule["flags"]):
+            return str(rule["why"])
     return None
 
 
 def call_policy_operation_reason(operation: str) -> Optional[str]:
-    """Why :data:`BOARD_CALL_POLICY` refuses this tracker operation, or
-    ``None``.
+    """Why this tracker operation is refused, or ``None``.
 
-    The other half of the same table, and the half a remote backend needs:
-    a ``bd serve`` caller names what it is about to do (``issues.sweep``),
-    not an argv. :func:`exposed_capabilities` already reads this column to
-    decide what this daemon will advertise; this makes the same column bind
-    the call itself, so "the operation column is required" is a claim code
-    enforces rather than a comment.
+    The remote door's half: a ``bd serve`` caller names what it is about to
+    do (``issues.sweep``), not an argv.
+    :func:`claude_launcher.daemon.beads.exposed_capabilities` reads this to
+    decide what this daemon will advertise, and the relay reads it to refuse
+    the call itself -- one answer for both, so "this board can do X" and
+    "this daemon permits X" cannot drift apart.
 
-    Read by :func:`exposed_capabilities` for the advertisement and available
-    to a backend's guard. It is deliberately written over the same entries:
-    a rule that is refused by argv and advertised as a capability is exactly
-    the inconsistency the two columns exist to prevent.
+    Also an allow list: :data:`BOARD_CALL_ALLOWED_OPERATIONS` names what may
+    cross that door, and anything absent is refused. Naming the refused
+    operations instead is what made the old table's remote column miss
+    every word ``bd serve`` actually uses.
     """
-    for rule in BOARD_CALL_POLICY:
-        if rule["operation"] and rule["operation"] == operation:
-            return str(rule["why"])
-    return None
+    if operation in BOARD_CALL_ALLOWED_OPERATIONS:
+        return None
+    return (
+        f"{operation!r} is not one of the board operations claunch calls "
+        f"({len(BOARD_CALL_ALLOWED_OPERATIONS)} allowed)"
+    )
 
 
 def call_policy_refusal(reason: str) -> BeadsError:
@@ -701,7 +805,8 @@ def call_policy_refusal(reason: str) -> BeadsError:
 
 def check_call_policy(args: Sequence[str],
                       transport: str = "local") -> None:
-    """Refuse ``args`` in place if :data:`BOARD_CALL_POLICY` names it.
+    """Refuse ``args`` in place unless :data:`BOARD_CALL_ALLOWED` names its
+    verb.
 
     The shell path's half of the check. It runs before anything is resolved
     or run, so a refused command forks no ``br`` at all — which is also what
@@ -798,6 +903,16 @@ def ensure_policy(beads_dir: Path) -> bool:
     return True
 
 
+#: The verbs on which ``--status`` is a FILTER rather than a stored value.
+#:
+#: Only these get :func:`join_status_values`'s rewrite: a repeated ``--status``
+#: on a filter means "either status", while on ``create``/``update`` it would
+#: mean "store this literal", and joining there would write a status no board
+#: has. Measured on bd 1.3.4: the repeated form on ``list`` keeps only the
+#: last value; the comma form filters by both.
+STATUS_FILTER_VERBS = frozenset({"list", "ready", "search"})
+
+
 def status_values(args: List[str]) -> List[str]:
     """Every value given to ``--status``/``-s`` in ``args``, in order.
 
@@ -830,24 +945,181 @@ def status_values(args: List[str]) -> List[str]:
 def check_statuses(args: List[str]) -> None:
     """Refuse a ``--status`` value that is not one of :data:`STATUSES`.
 
-    Raises :class:`BeadsError`, which the command surfaces as exit 2. A
-    value carrying a comma or a space gets the extra line, because that is
-    the shape the workflows kept writing and the one whose silent answer
-    cost the most: several statuses are a repeated flag, not a list.
+    Raises :class:`BeadsError`, which the command surfaces as exit 2.
+
+    A comma-joined value is accepted when EVERY part is a status, because
+    that is the only spelling ``bd`` implements for a multi-status filter:
+    ``bd list --help`` says "Comma-separated for multiple: --status
+    open,in_progress. Note: repeating -s/--status silently overwrites the
+    previous value". Measured on 1.3.4 against a board holding one open and
+    one closed issue:
+
+        bd list --status open --status closed --all   -> only the closed one
+        bd list --status open,closed --all            -> both
+
+    So the repeated form the workflows used to be taught is not a filter
+    here, it is the last flag winning -- a silent narrowing rather than a
+    refusal, which is the failure this check exists to prevent. The hint
+    below therefore names the COMMA form, and :func:`join_status_values`
+    rewrites repeated flags into it so callers keep working either way.
     """
     for value in status_values(args):
-        if value in STATUSES:
+        parts = [p.strip() for p in value.split(",")]
+        if parts and all(p in STATUSES for p in parts):
             continue
         hint = ""
         if "," in value or " " in value:
+            unknown = [p for p in parts if p not in STATUSES]
             hint = (
-                " — several statuses are a repeated flag, not a list: "
-                "'--status open --status in_progress'"
+                f" — every comma-separated part must be a status "
+                f"(unknown: {', '.join(unknown)}). bd joins several "
+                f"statuses with a COMMA: '--status open,in_progress'"
             )
         raise BeadsError(
             f"unknown status {value!r}{hint}; "
             f"valid: {', '.join(STATUSES)}"
         )
+
+
+def _strip_status_values(args: List[str], spans: List[tuple]) -> List[str]:
+    """``args`` with each ``--status`` value stripped in place.
+
+    ``spans`` are ``(index, words consumed, value)`` as
+    :func:`join_status_values` collects them. The flag spelling is kept
+    verbatim (``--status``, ``-s``, ``--status=``, ``-s=``) -- only the value
+    changes -- so an argv a person wrote keeps its shape.
+
+    Returns ``args`` unchanged when every value is already stripped, which is
+    the common case.
+    """
+    changed = False
+    out = list(args)
+    for idx, width, value in spans:
+        stripped = value.strip()
+        if stripped == value:
+            continue
+        changed = True
+        if width == 2:
+            out[idx + 1] = stripped
+        else:
+            token = out[idx]
+            if token.startswith("--status="):
+                out[idx] = "--status=" + stripped
+            else:
+                # ``-sV`` or ``-s=V``: keep the prefix the caller used.
+                prefix = token[:2] + ("=" if token[2:3] == "=" else "")
+                out[idx] = prefix + stripped
+    return out if changed else list(args)
+
+
+def join_status_values(args: List[str]) -> List[str]:
+    """``args`` with repeated ``--status``/``-s`` collapsed into one comma value.
+
+    ``bd`` silently keeps only the LAST ``--status`` (its own help says so,
+    and it was measured: one open and one closed issue, ``--status open
+    --status closed --all`` answered only the closed one). Every workflow in
+    this repository is written with the repeated form -- it is what ``br``
+    required -- so the rewrite happens here, once, rather than in twenty
+    chart passages.
+
+    Placement: the joined flag goes where the FIRST one was, so an argument
+    order a person wrote stays in that order. Values are de-duplicated in
+    the order given, and a value that is already a comma list is merged into
+    the same list. Every other word is untouched.
+
+    Only for the verbs where ``--status`` is a FILTER -- ``list``, ``ready``,
+    ``search``. On ``create``/``update`` the flag SETS a status, so a repeat
+    is a mistake rather than a filter and joining it would ask bd to store
+    the literal ``open,closed``. Those keep their argv as written and
+    :func:`check_statuses` has already refused any value that is not one
+    status.
+
+    Nothing is rewritten when there is at most one ``--status`` token whose
+    value is already canonical, so the common call is byte-identical to what
+    the caller wrote.
+
+    A single value that is NOT canonical (``" open"``, ``"open, closed"``) is
+    rewritten on EVERY verb, not only the filter ones. :func:`check_statuses`
+    judges the STRIPPED parts and the caller passed the original, so a value
+    that passed the check reached bd in a spelling bd does not accept.
+    Measured on 1.3.4 against a scratch board (every rc read without a pipe):
+
+    ==========================================  ==================================
+    command                                     what bd did
+    ==========================================  ==================================
+    ``count --status "open, closed"``           rc=0 ``{"count": 0}``
+    ``count --status " open"``                  rc=0 ``{"count": 0}``
+    ``count --status "open"`` (truth: 1 open)   rc=0 ``{"count": 1}``
+    ``list --status "open, closed"``            rc=0, both rows -- the space is
+                                                tolerated here
+    ``list --status " open"``                   rc=0, the open row
+    ``create --title a --status " open"``       rc=1 ``Error: invalid status
+                                                " open"`` (stderr without
+                                                ``--json``, stdout as
+                                                ``{"error": ...}`` with it)
+    ==========================================  ==================================
+
+    So ``count`` is the one that lies: it answers a NUMBER for a value it did
+    not understand, and 0 is indistinguishable from an empty result. The write
+    verbs and ``list`` refuse or tolerate loudly. The page's total is built
+    from ``count``, which is why the normalisation matters most there -- a
+    page would show rows beside a total of 0 with nothing raised.
+    """
+    verb = call_subcommand(args)[:1]
+    is_filter = bool(verb) and verb[0] in STATUS_FILTER_VERBS
+    spans: List[tuple] = []          # (index in ``args``, words consumed, value)
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == "--":
+            break
+        if token in ("--status", "-s") and i + 1 < len(args):
+            spans.append((i, 2, args[i + 1]))
+            i += 2
+            continue
+        if token.startswith("--status="):
+            spans.append((i, 1, token[len("--status="):]))
+        elif token.startswith("-s") and not token.startswith("--") and len(token) > 2:
+            spans.append((i, 1, token[2:].lstrip("=")))
+        i += 1
+    if not spans:
+        return list(args)
+
+    if not is_filter:
+        # Write verbs: strip each value in place, keep one flag per value.
+        return _strip_status_values(args, spans)
+
+    merged: List[str] = []
+    for _idx, _width, value in spans:
+        for part in value.split(","):
+            part = part.strip()
+            if part and part not in merged:
+                merged.append(part)
+    if (
+        len(spans) == 1
+        and spans[0][2] == ",".join(merged)
+    ):
+        # Already canonical: leave the argv byte-identical.
+        return list(args)
+    joined = "--status=" + ",".join(merged)
+
+    # Walk the original list, emitting ``joined`` where the first status
+    # stood and dropping every status word after it, so an argument order a
+    # person wrote stays in that order.
+    dropped: set = set()
+    for idx, width, _value in spans[1:]:
+        dropped.update(range(idx, idx + width))
+    first_index, first_width = spans[0][0], spans[0][1]
+    dropped.update(range(first_index, first_index + first_width))
+    out: List[str] = []
+    for idx, word in enumerate(args):
+        if idx == first_index:
+            out.append(joined)
+            continue
+        if idx in dropped:
+            continue
+        out.append(word)
+    return out
 
 
 #: Options whose value is free text — a description, a title, a close
@@ -869,6 +1141,13 @@ def check_statuses(args: List[str]) -> None:
 #: ``--prerequisites`` on and ``comments add -m``. An option missing from
 #: this tuple is not broken — it only keeps the behaviour it had, which is a
 #: refusal when its value begins with ``-``.
+#:
+#: ``--message``/``-m`` are NOT here although br 0.7.1 had them for ``comments
+#: add``. Measured on bd 1.3.4: ``bd comments add <id> --message=x`` and
+#: ``-m"- x"`` both exit 1 (``unknown flag: --message`` / ``unknown shorthand
+#: flag: 'm'``), so binding a value onto them only produces a call bd refuses
+#: in a different place. ``flag_text_positionals`` moves a dash-leading
+#: comment body to ``-- <text>`` instead, which is the spelling that works.
 TEXT_OPTIONS = (
     "--description", "-d", "--body",
     "--title",
@@ -877,7 +1156,6 @@ TEXT_OPTIONS = (
     "--notes",
     "--reason", "-r",
     "--bypass-reason",
-    "--message", "-m",
     "--prerequisites",
     "--add-acceptance", "--check-acceptance", "--uncheck-acceptance",
     "--append-notes",
@@ -935,7 +1213,17 @@ GLOBAL_FLAGS = (
 ) + tuple(f for f in BD_GLOBAL_FLAGS if f not in BD_GLOBAL_VALUE_FLAGS)
 
 #: The same split for ``br create`` (``br create --help``, br 0.2.14; the
-#: options from ``--description-file`` on are br 0.7.1's).
+#: options from ``--description-file`` on are br 0.7.1's), plus **bd create**'s
+#: own set read off ``bd create --help`` (1.3.4).
+#:
+#: The bd half is here because ``BINARY`` is ``bd``: the tables decide which
+#: tokens a scan treats as option VALUES, and an option bd has that the tables
+#: lack leaves its value looking like a positional. Kept WIDE over both
+#: generations on purpose -- a name the running binary dropped matches no
+#: token, so the cost of an extra name is nothing, while the cost of a missing
+#: one is a mis-scanned call. ``test_the_option_tables_match_the_installed_br``
+#: reads the live binary's help back and fails when it has an option neither
+#: list names.
 CREATE_VALUE_OPTIONS = GLOBAL_VALUE_OPTIONS + (
     "--title",
     "--type", "-t",
@@ -958,17 +1246,46 @@ CREATE_VALUE_OPTIONS = GLOBAL_VALUE_OPTIONS + (
     "--prerequisites",
     "--agent-context",
     "--agent-name", "--harness", "--model",
+    # bd create (1.3.4) -- value-taking options it has and br did not
+    "--acceptance", "--append-notes", "--body-file", "--context",
+    "--design", "--design-file",
+    "--event-actor", "--event-category", "--event-payload", "--event-target",
+    "--graph", "--id", "--metadata", "--mol-type", "--notes", "--repo",
+    "--skills", "--spec-id", "--storage-class",
+    "--waits-for", "--waits-for-gate", "--wisp-type",
 )
-CREATE_FLAGS = GLOBAL_FLAGS + ("--ephemeral", "--dry-run", "--silent")
+CREATE_FLAGS = GLOBAL_FLAGS + (
+    "--ephemeral", "--dry-run", "--silent",
+    # bd create (1.3.4) -- boolean options it has and br did not
+    "--allow-empty-description", "--force", "--no-history",
+    "--no-inherit-labels", "--stdin", "--validate",
+)
 
 #: And for ``br comments add`` (``br comments add --help``, br 0.2.14;
 #: ``-m`` is br 0.7.1's short form of ``--message``). A missing ``-m`` was
 #: not a refusal but a corruption: ``comments add <id> -m hello`` read
 #: ``-m`` as the first word of a positional body and was rewritten to
 #: ``--message=-m hello``.
+#:
+#: **``--message``/``-m`` stay listed here although bd 1.3.4 has neither.**
+#: Measured: ``bd comments add <id> --message=x`` exits 1 ``unknown flag:
+#: --message`` and ``-m"- x"`` exits 1 ``unknown shorthand flag: 'm'``.
+#:
+#: They are kept as VALUE options so the scanner still reads them as flags
+#: rather than as the first words of the body. The alternative is worse:
+#: dropping them makes ``comments add <id> -m "- body"`` scan as three
+#: positionals and silently join ``-m`` INTO the comment text.
+#:
+#: They are NOT bound (``TEXT_OPTIONS`` omits them), so the call reaches bd
+#: unchanged and bd refuses it loudly. That is the intended end state: a flag
+#: this binary does not have fails visibly instead of being translated into
+#: something else -- and ``--`` is what the caller should use, which
+#: :func:`flag_text_positionals` does for a dash-leading body.
 COMMENTS_ADD_VALUE_OPTIONS = GLOBAL_VALUE_OPTIONS + (
     "--file", "-f",
-    "--author",
+    # ``-a`` is bd 1.3.4's short form (``bd comments add --help``); br had
+    # only the long name, so it is separate here rather than an alias.
+    "--author", "-a",
     "--message", "-m",
 )
 COMMENTS_ADD_FLAGS = GLOBAL_FLAGS
@@ -1046,7 +1363,7 @@ def flag_text_positionals(args: List[str]) -> List[str]:
         value_options, flags = CREATE_VALUE_OPTIONS, CREATE_FLAGS
         id_first = False
     elif args[:2] == ["comments", "add"]:
-        head, flag = 2, "--message"
+        head, flag = 2, None      # bd has no --message; ``--`` carries it
         value_options, flags = COMMENTS_ADD_VALUE_OPTIONS, COMMENTS_ADD_FLAGS
         id_first = True
     else:
@@ -1054,8 +1371,13 @@ def flag_text_positionals(args: List[str]) -> List[str]:
 
     rest = args[head:]
     # The text is already somewhere else: on its own flag, or in a file.
+    # ``flag`` is None for ``comments add``, where bd offers no text flag --
+    # only ``--file``/``-f`` can carry it, and a call already using one is
+    # left alone.
     for token in rest:
-        if token.split("=", 1)[0] in (flag, "--file", "-f"):
+        if (flag is not None and token.split("=", 1)[0] == flag) or (
+            token.split("=", 1)[0] in ("--file", "-f")
+        ):
             return args
 
     slots = _positional_slots(rest, value_options, flags)
@@ -1080,12 +1402,29 @@ def flag_text_positionals(args: List[str]) -> List[str]:
         return args
 
     joined = " ".join(rest[i] for i in text_slots)
-    moved = (
-        rest[: text_slots[0]]
-        + [f"{flag}={joined}"]
-        + rest[text_slots[-1] + 1 :]
-    )
-    return args[:head] + moved
+    before = rest[: text_slots[0]]
+    after = rest[text_slots[-1] + 1 :]
+    if flag:
+        # ``flag=value``: the spelling ``create`` needs.
+        #
+        # Measured on bd 1.3.4, ``bd create`` REFUSES a dash-leading
+        # positional even behind ``--``:
+        #
+        #   bd create -- "<title>"      -> rc=1 ``title looks like a flag``
+        #   bd create --type bug -- "x" -> rc=1 ``accepts at most 1 arg(s)``
+        #
+        # so the text has to arrive on the flag, where ``=`` makes it a value
+        # whatever it starts with.
+        return args[:head] + before + [f"{flag}={joined}"] + after
+    # ``--`` then the text: the spelling ``comments add`` needs, because bd
+    # has no ``--message`` there (measured: ``unknown flag: --message``; its
+    # help offers ``-a/--author`` and ``-f/--file`` only). ``--`` works:
+    #
+    #   bd comments add <id> -- "- branch: x"   -> rc=0, stored verbatim
+    #
+    # The text goes at the END so nothing follows the ``--``: everything
+    # after it becomes a positional, options included.
+    return args[:head] + before + after + ["--", joined]
 
 
 def repo_root(cwd: Optional[str] = None) -> Optional[Path]:
@@ -1164,42 +1503,38 @@ def resolve(cwd: Optional[str] = None) -> Optional[beads_db.BoardRef]:
     return None
 
 
-#: What ``br init`` will and will not do, measured against **br 0.2.14**, and
-#: the reason creating a board is a step of its own rather than another argv
-#: in :func:`plan`:
+#: What ``bd init`` will and will not do, measured on **bd 1.3.4**, and the
+#: reason creating a board is a step of its own rather than another argv in
+#: :func:`plan`:
 #:
-#: * ``init`` **ignores** ``--db``. It always writes
-#:   ``<cwd>/.beads/beads.db``, whatever path the option names.
-#: * ``init`` refuses when ``<cwd>/.beads/beads.db`` already **exists**
-#:   ("Already initialized"). A ``.beads/`` directory without the database —
-#:   a fresh clone carrying only the tracked ``issues.jsonl`` — is fine,
-#:   which is what keeps the rebuild path in :func:`plan` working.
-#: * every other subcommand honours ``--db`` for any filename, but still
-#:   needs a ``.beads/`` directory discoverable from ``<cwd>``: without one
-#:   it answers ``NOT_INITIALIZED`` whatever ``--db`` says.
+#: * ``init`` **honours** ``--db``, and writes Dolt's ``embeddeddolt``
+#:   directory into ``Path(--db).parent`` — not into ``<cwd>/.beads/``.
+#:   Measured: ``bd --db <root>/.beads/beads.db init`` and
+#:   ``bd --db <elsewhere>/inner.db init`` from the same cwd each leave
+#:   ``embeddeddolt`` beside the path they were given. So naming the board's
+#:   own path is enough on every layout, and nothing has to be moved after.
+#:   (``br`` 0.2.14 ignored ``--db`` entirely; that is what the staging
+#:   directory and the move in this module used to be for.)
+#: * ``init`` **refuses** when a board is already there — ``Found existing
+#:   Dolt database`` for a Dolt one, ``Found existing database`` for a br-era
+#:   ``beads.db`` file. It never overwrites. Measured: one row stayed, and
+#:   the second ``init`` exited 1.
+#: * ``init`` discovers a board by walking UP from its cwd, so running it in
+#:   a subdirectory of a root that already holds one finds that board and
+#:   refuses. Measured: ``cd <root>/.claunch-board-init && bd init`` exited 1
+#:   naming ``<root>/.beads/embeddeddolt``. A staging directory inside the
+#:   root therefore cannot do the one job it was added for.
 #:
-#: So a board's root always holds a ``.beads/``, and what the setting moves
-#: is which database file is read. Creating a board that is set to another
-#: path therefore runs ``init`` where ``br`` will accept it and then moves
-#: the file ``br`` wrote onto the path the board is set to.
+#: The consequences are that a board is always initialised where it lives,
+#: ``--db`` always names it, and :func:`create_board` refuses rather than
+#: stages when one is already there.
 class InitPlan(NamedTuple):
     """How to bring one board's database into being — pure, so a test can
     read it without a filesystem."""
 
-    #: The ``br init`` to run, and the directory to run it in.
+    #: The ``bd init`` to run, and the directory to run it in.
     argv: List[str]
     cwd: str
-    #: The file ``br`` will have written, to be moved onto the board's own
-    #: path. ``None`` when ``br`` already writes it where the board is.
-    move_from: Optional[str]
-    #: A directory made only to hold that ``init``, to remove afterwards.
-    discard: Optional[str]
-
-
-#: The directory an ``init`` is staged in when ``br`` would refuse to run it
-#: in the board's own root. Inside the root, so the move onto the board's
-#: path stays on one volume.
-STAGING_DIR = ".claunch-board-init"
 
 #: The files that belong to a database and move with it. SQLite's own three
 #: first: a database moved without them loses whatever the write-ahead log
@@ -1282,42 +1617,250 @@ def ensure_gitignore(beads_dir: Path) -> bool:
 
 
 def init_plan(
-    ref: beads_db.BoardRef, *, default_db_exists: bool,
-    prefix: Optional[str] = None,
+    ref: beads_db.BoardRef, *, prefix: Optional[str] = None,
 ) -> InitPlan:
     """The steps that create ``ref``'s database. See the note above.
 
-    ``default_db_exists`` is whether ``<root>/.beads/beads.db`` is already a
-    file — the one state ``br init`` refuses, and the only reason this needs
-    a staging directory. ``prefix`` is the issue prefix to mint under; left
-    out, it is the board's own name.
+    ``bd init`` writes Dolt's ``embeddeddolt`` beside whatever ``--db``
+    names, so naming the board's own path is the whole answer on every
+    layout: the default one, a board pointed elsewhere in the settings, and
+    a board whose root already holds a different one. Nothing is moved
+    afterwards and the staging directory this module used to keep is gone.
+
+    ``prefix`` is the issue prefix to mint under; left out, it is the
+    board's own name.
+
+    Two properties of that come with it, both measured:
+
+    * **The board's side files land in ``Path(db).parent``**, not in a
+      ``.beads`` directory bd makes for itself. On the default layout that
+      parent IS ``.beads``, so nothing is exposed; a board pointed at
+      ``<elsewhere>/inner.db`` scatters ``config.yaml``, ``metadata.json``,
+      ``README.md``, ``hooks/`` and a ``.gitignore`` in ``<elsewhere>``
+      beside ``embeddeddolt``. Anything that expects those under a
+      ``.beads`` mask has to name the parent instead.
+    * **bd discovers a board by walking UP from its cwd**, so a board inside
+      the current user's home is shadowed by ``~/.beads`` when one exists
+      there. Measured on this machine: a probe run under
+      ``$CLAUNCH_SCRATCH`` (which is under ``~``) found
+      ``~/.beads/beads.db`` -- a br-era SQLite file -- and refused. Probes
+      of this axis have to run outside the home directory.
     """
-    argv = [BINARY, "init", "--prefix", prefix or beads_db.prefix_for(ref.name)]
-    root = Path(ref.root)
-    written = root / BEADS_DIR / DB_NAME
-    if not default_db_exists:
-        return InitPlan(
-            argv=argv,
-            cwd=str(root),
-            move_from=None if beads_db.same_path(str(written), ref.db) else str(written),
-            discard=None,
-        )
-    staging = root / STAGING_DIR
     return InitPlan(
-        argv=argv,
-        cwd=str(staging),
-        move_from=str(staging / BEADS_DIR / DB_NAME),
-        discard=str(staging),
+        argv=[
+            BINARY, "--db", str(ref.db),
+            "init", "--prefix", prefix or beads_db.prefix_for(ref.name),
+        ],
+        cwd=str(Path(ref.root)),
     )
 
 
 def move_db(src: str, dst: str) -> None:
-    """Move a database and its SQLite sidecars onto ``dst``."""
+    """Move a database and its SQLite sidecars onto ``dst``.
+
+    No longer part of board creation: ``bd init`` writes the board where the
+    path it is given names it (see :class:`InitPlan`). Kept because the
+    br-era layout still has to be movable by hand, and ``br`` boards that
+    are still around carry sidecars ``shutil.move`` alone would leave.
+    """
     shutil.move(src, dst)
     for suffix in DB_SIDECARS:
         beside = Path(src + suffix)
         if beside.is_file():
             shutil.move(str(beside), dst + suffix)
+
+
+#: The issue types claunch writes that ``bd`` does not know by itself.
+#:
+#: Measured on bd 1.3.4: ``bd create --type doc`` and ``--type question``
+#: both exit 1 with ``invalid issue type``. ``task``, ``bug``, ``epic``,
+#: ``feature``, ``chore``, ``spike`` and ``decision`` are built in. This
+#: board carries all of them -- 16 ``doc`` and 1 ``question`` in 3,371 rows
+#: when this was measured -- so an import that does not declare these two
+#: aborts on the first such row.
+BD_TYPES_CUSTOM = "doc,question"
+
+#: The statuses claunch writes that ``bd`` does not know by itself.
+#:
+#: Read off ``bd list --status <s>`` on 1.3.4, which names its own set when
+#: it refuses: ``open, in_progress, blocked, deferred, closed, pinned,
+#: hooked``. Of :data:`STATUSES`, ``in_ready``, ``in_review``, ``draft`` and
+#: ``tombstone`` are absent, so a ``--status`` filter naming one of them
+#: exits 1 until the board declares it:
+#:
+#:     $ bd list --status in_review --json
+#:     Error: invalid status "in_review" (valid: open, in_progress, ...)
+#:
+#: ``tombstone`` is declared although ``bd import`` skips rows that carry
+#: it (see :func:`import_plan`): the status still has to be usable by
+#: ``bd update --status tombstone`` and readable by the ``--status`` filter
+#: the workflows use, and both of those need the declaration.
+BD_STATUS_CUSTOM = "in_ready,in_review,draft,tombstone"
+
+#: The statuses ``bd`` knows without being told, measured on 1.3.4 with
+#: ``bd statuses`` on a board with no ``status.custom`` configured:
+#:
+#: ============  ==============================================
+#: open          [active]  Available to work (default)
+#: in_progress   [wip   ]  Actively being worked on
+#: blocked       [wip   ]  Blocked by a dependency
+#: deferred      [frozen]  Deliberately put on ice for later
+#: closed        [done  ]  Completed
+#: pinned        [frozen]  Persistent, stays open indefinitely
+#: hooked        [wip   ]  Attached to an agent's hook
+#: ============  ==============================================
+#:
+#: ``hooked`` is here although neither :data:`PROTOCOL_STATUSES` nor
+#: :data:`UNUSED_BR_STATUSES` names it -- it is the one value ``bd`` can hold
+#: that this list has to carry from elsewhere, so that the daemon's API filter
+#: does not refuse to ask about a status the board can actually be in.
+BD_BUILTIN_STATUSES = (
+    "open", "in_progress", "blocked", "deferred",
+    "closed", "pinned", "hooked",
+)
+
+
+def config_plan(ref: beads_db.BoardRef) -> List[List[str]]:
+    """The ``bd config set`` calls that declare what claunch writes.
+
+    Split out of :func:`import_plan` because it is needed in two places and
+    for the same reason both times: a ``bd`` board that does not declare
+    these refuses the very values claunch stores. A fresh board needs it
+    (:func:`create_board`) and a rebuilt one needs it (:func:`import_plan`),
+    and the rebuild needs it BEFORE the import because the importer validates
+    each row against the declaration.
+
+    See :data:`BD_TYPES_CUSTOM` and :data:`BD_STATUS_CUSTOM` for the
+    measurements behind each value.
+    """
+    db = str(ref.db)
+    return [
+        [BINARY, "--db", db, "config", "set", "types.custom", BD_TYPES_CUSTOM],
+        [BINARY, "--db", db, "config", "set", "status.custom", BD_STATUS_CUSTOM],
+    ]
+
+
+def declared_statuses(ref: beads_db.BoardRef, runner) -> Optional[List[str]]:
+    """The custom statuses ``ref``'s board already declares, or ``None``.
+
+    ``None`` means the question could not be asked -- no board there, or a
+    ``bd`` old enough not to know the key. Callers treat it as "nothing
+    declared", which costs one idempotent ``config set`` and cannot silently
+    skip a declaration that was needed.
+
+    bd stores this in the DATABASE (``bd config set`` writes no
+    ``config.yaml`` line; measured), so it cannot be read as a file the way
+    :func:`policy_state` reads ``policy.yaml``. It is a ``bd`` invocation,
+    which is why callers that can afford it cache the answer.
+
+    The value bd accepts is comma-separated: ``in_ready,in_review``. It also
+    accepts a ``name:state`` pair per entry, which the import path uses; both
+    are read here as "is this name declared".
+    """
+    code, out, err = runner(
+        [BINARY, "--db", str(ref.db), "config", "get", "status.custom"],
+        str(Path(ref.root)),
+    )
+    text = (out or "").strip()
+    if code != 0 or not text or "not set" in text.lower():
+        return None
+    names = [part.split(":", 1)[0].strip() for part in text.split(",")]
+    return [name for name in names if name]
+
+
+def declaration_commands(ref: beads_db.BoardRef, runner) -> List[List[str]]:
+    """The ``config set`` calls ``ref``'s board still needs, in order.
+
+    Asked of the board rather than assumed: ``bd config get`` answers
+    ``<value>`` when set and ``<key> (not set)`` with exit 0 when not, so a
+    board claunch set up earlier is not declared to twice, and a board that
+    never was is. Measured on 1.3.4 -- ``get`` exits 0 in BOTH cases, which
+    is why the value text is what the decision reads.
+
+    Why this is not :func:`ensure_policy` any more: ``bd`` does not read
+    ``policy.yaml`` at all. Measured: a board with a ``workflow.statuses``
+    document in ``.beads/policy.yaml`` still answers ``Error: invalid status
+    "in_review" (valid: open, in_progress, blocked, deferred, closed, pinned,
+    hooked)``, while the same board after ``bd config set status.custom``
+    answers ``[]`` with exit 0. So on this backend the file is inert, and a
+    ``--status in_review`` filter would fail on every board claunch did not
+    itself rebuild.
+    """
+    missing: List[List[str]] = []
+    db = str(ref.db)
+    have_statuses = set(declared_statuses(ref, runner) or ())
+    wanted_statuses = [s for s in BD_STATUS_CUSTOM.split(",") if s]
+    if not all(s in have_statuses for s in wanted_statuses):
+        missing.append([BINARY, "--db", db, "config", "set",
+                        "status.custom", BD_STATUS_CUSTOM])
+    code, out, _ = runner(
+        [BINARY, "--db", db, "config", "get", "types.custom"],
+        str(Path(ref.root)),
+    )
+    text = (out or "").strip()
+    have_types = set() if code != 0 or "not set" in text.lower() else {
+        t.split(":", 1)[0].strip() for t in text.split(",") if t.strip()
+    }
+    if not all(t in have_types for t in BD_TYPES_CUSTOM.split(",") if t):
+        missing.append([BINARY, "--db", db, "config", "set",
+                        "types.custom", BD_TYPES_CUSTOM])
+    return missing
+
+
+def import_plan(ref: beads_db.BoardRef) -> List[List[str]]:
+    """The ``bd`` invocations that fill an EMPTY board from its JSONL.
+
+    The single place this sequence is written. It is three steps on top of
+    :func:`config_plan`, and each one is here because the sequence fails
+    without it:
+
+    1. **the declarations** (:func:`config_plan`) -- without them the import
+       aborts at the first ``doc``/``question`` row or the first
+       ``in_review`` one.
+    2. ``import --allow-stale -i <jsonl>`` -- ``--allow-stale`` is required
+       to restore a snapshot older than what the board already holds, which
+       is what a rebuild is. The file is named explicitly rather than left
+       to ``import.path``: measured on 1.3.4, a bare ``bd import`` reads the
+       default JSONL only when stdin is not a terminal and otherwise exits 1
+       with ``stdin is redirected, but without "-" ...``, so the bare form
+       behaves differently under the daemon and under a person's shell.
+    3. ``dolt commit`` -- the flush point when ``dolt.auto-commit`` is
+       ``off``. It answers ``Nothing to commit.`` under the default ``on``,
+       which is a no-op rather than an error (measured).
+
+    **Measured limit, and it is the migration's problem, not this
+    function's:** ``bd import`` SKIPS rows whose status is ``tombstone``
+    (its own help says so, and measured: a 3-row file with two tombstones
+    imported 1). So a board rebuilt through here loses its tombstones --
+    8 of them on the ``claunch`` board when this was measured. Restoring
+    them needs a second pass that imports those rows as ``closed`` and then
+    moves them with ``bd update <id> --status tombstone``, which is
+    measured to work once ``status.custom`` names ``tombstone``. That pass
+    rewrites the input, so it does not belong in a pure composer; it is
+    named here because a rebuild that silently drops them is the failure
+    this note exists to prevent.
+
+    ``--db`` points at ``<root>/.beads/beads.db``, a path ``bd`` accepts
+    although no such file exists: measured on 1.3.4, ``--db`` selects the
+    board by walking UP from the given path for a ``.beads`` directory, so
+    the default layout works and a board relocated outside ``.beads`` does
+    not (``bd --db <elsewhere>/inner.db`` answered ``[]``, falling back to
+    an unrelated workspace). A relocated board therefore cannot be filled
+    through this path at all -- :func:`init_plan`'s staging move is the
+    br-era answer, and the bd-era one is still open.
+
+    ``init`` is deliberately NOT here: it is :func:`init_plan`'s, so a
+    caller that already has a board (``init_board`` calls
+    :func:`create_board` first) does not run it twice, and a caller that
+    does not (``plan``'s rebuild) puts the two lists side by side. Both
+    call this one function for this half.
+    """
+    db = str(ref.db)
+    jsonl = Path(ref.db).parent / JSONL_NAME
+    return config_plan(ref) + [
+        [BINARY, "--db", db, "import", "--allow-stale", "-i", str(jsonl)],
+        [BINARY, "--db", db, "dolt", "commit"],
+    ]
 
 
 def _subprocess_runner(argv: List[str], cwd: str):
@@ -1334,37 +1877,55 @@ def _subprocess_runner(argv: List[str], cwd: str):
 
 
 def create_board(
-    ref: beads_db.BoardRef, runner, *, prefix: Optional[str] = None
+    ref: beads_db.BoardRef, runner, *, prefix: Optional[str] = None,
+    declare: bool = True,
 ) -> None:
     """Create ``ref``'s database. ``runner(argv, cwd)`` -> ``(code, out, err)``.
 
-    The filesystem half of :func:`init_plan`: make the directories ``br``
-    and the board need, run the ``init``, move the file into place, and drop
-    the staging directory. A non-zero exit raises :class:`BeadsError` with
-    ``br``'s own words and nothing is moved.
+    The filesystem half of :func:`init_plan`: make the directory the board
+    needs and run the ``init`` there. A non-zero exit raises
+    :class:`BeadsError` with ``bd``'s own words.
+
+    A board that is already there is not created again: ``bd init`` refuses
+    that outright (``Found existing Dolt database``, measured — it never
+    overwrites), and every caller here asks only because it believes the
+    board is missing. :func:`beads_db.BoardRef.exists` is the judgement used,
+    so a Dolt board counts as present even though it has no ``beads.db``
+    file.
+
+    ``declare=False`` skips the status/type declaration at the end, for a
+    caller that is about to run :func:`import_plan` — that composes the same
+    two ``bd config set`` calls, and running both would declare them twice.
     """
+    if ref.exists():
+        return
     Path(ref.root).mkdir(parents=True, exist_ok=True)
     Path(ref.db).parent.mkdir(parents=True, exist_ok=True)
-    plan_ = init_plan(
-        ref, default_db_exists=(Path(ref.root) / BEADS_DIR / DB_NAME).is_file(),
-        prefix=prefix,
-    )
-    if plan_.discard:
-        Path(plan_.cwd).mkdir(parents=True, exist_ok=True)
-    try:
-        code, out, err = runner(plan_.argv, plan_.cwd)
+    plan_ = init_plan(ref, prefix=prefix)
+    code, out, err = runner(plan_.argv, plan_.cwd)
+    if code != 0:
+        raise BeadsError(
+            f"creating the board {ref.name} at {ref.db} failed: "
+            f"{(err or out or '').strip()}"
+        )
+    if not declare:
+        return
+    # A board this tool made answers its own workflows' status filters from
+    # its first command. The declaration is ``bd config set`` now, not the
+    # ``policy.yaml`` this used to write -- see :func:`declaration_commands`
+    # for the measurement that made the file inert. Unconditional rather
+    # than read-then-write: the board was made one line ago, so it declares
+    # nothing yet.
+    for cmd in config_plan(ref):
+        code, out, err = runner(cmd, str(Path(ref.root)))
         if code != 0:
             raise BeadsError(
-                f"creating the board {ref.name} at {ref.db} failed: "
-                f"{(err or out or '').strip()}"
+                f"declaring {BD_STATUS_CUSTOM} on the new board {ref.name} "
+                f"failed at {' '.join(cmd[3:])}: {(err or out or '').strip()}"
             )
-        if plan_.move_from:
-            move_db(plan_.move_from, ref.db)
-    finally:
-        if plan_.discard:
-            shutil.rmtree(plan_.discard, ignore_errors=True)
-    # A board this tool made answers its own workflows' status filters from
-    # its first command: see CUSTOM_STATUSES.
+    # Kept for the file's own readers (a br-era checkout, and the Settings
+    # page's state report); bd ignores it, which is why the lines above are
+    # what actually makes the statuses usable.
     ensure_policy(Path(ref.root) / BEADS_DIR)
 
 
@@ -1443,14 +2004,23 @@ def init_board(ref: beads_db.BoardRef, runner) -> dict:
     ``claunch beads init --workspace <name>`` and the Settings page's button
     both land here, so a board set up either way is the same board:
 
-    1. the database, made with ``br init`` (:func:`create_board`) when the file
-       is not there. A checkout that carries ``issues.jsonl`` without a
+    1. the database, made with ``bd init`` (:func:`create_board`) when the
+       board is not there. A checkout that carries ``issues.jsonl`` without a
        database — a fresh clone — is rebuilt from it rather than started
        empty, under the prefix its ids already carry (:func:`issue_prefix`),
-       the same rebuild :func:`plan` runs;
+       the same rebuild :func:`plan` runs and the same steps
+       (:func:`import_plan`);
     2. the ``policy.yaml`` declaring :data:`CUSTOM_STATUSES`
        (:func:`ensure_policy`);
     3. the ``.gitignore`` lines for br 0.7's files (:func:`ensure_gitignore`).
+
+    Step 1 is skipped when the board is already there, which ``bd init``
+    would refuse anyway. A board THIS call made is declared by
+    :func:`create_board`; a board that was already there is declared here,
+    by asking it first (:func:`declaration_commands`) so a set-up board is
+    not written to again. On the rebuild path ``create_board`` is called
+    with ``declare=False`` because :func:`import_plan` opens with the same
+    two ``config set`` calls.
 
     Each step is skipped when its part is already there, so running it on a
     set-up board changes nothing — this is not a reset, and an existing
@@ -1468,21 +2038,38 @@ def init_board(ref: beads_db.BoardRef, runner) -> dict:
     if not before["database"]:
         if (beads_dir / JSONL_NAME).is_file():
             prefix = issue_prefix(beads_dir, root)
-            create_board(ref, runner, prefix=prefix)
-            code, out, err = runner(
-                [BINARY, "--db", ref.db, "sync", "--import-only"], str(root)
-            )
-            if code != 0:
-                raise BeadsError(
-                    f"rebuilding the board {ref.name} from {JSONL_NAME} failed: "
-                    f"{(err or out or '').strip()}"
-                )
+            # ``declare=False``: ``import_plan`` below starts with the same
+            # ``config_plan(ref)``, so declaring here too would write both
+            # keys twice. Measured argv order without it: init, config,
+            # config, config, config, import, dolt commit.
+            create_board(ref, runner, prefix=prefix, declare=False)
+            for cmd in import_plan(ref):
+                code, out, err = runner(cmd, str(root))
+                if code != 0:
+                    raise BeadsError(
+                        f"rebuilding the board {ref.name} from {JSONL_NAME} "
+                        f"failed at {' '.join(cmd[3:])}: "
+                        f"{(err or out or '').strip()}"
+                    )
             imported = True
         else:
             prefix = beads_db.prefix_for(ref.name)
             create_board(ref, runner, prefix=prefix)
     ensure_policy(beads_dir)
     ensure_gitignore(beads_dir)
+    # The declaration bd actually reads. Only for a board that was ALREADY
+    # there: a board this call just made got its declaration from
+    # :func:`create_board`, and asking anyway would write the same two keys
+    # twice on the common first-run path. Asking is two board invocations.
+    if before["database"]:
+        for cmd in declaration_commands(ref, runner):
+            code, out, err = runner(cmd, str(root))
+            if code != 0:
+                raise BeadsError(
+                    f"declaring {BD_STATUS_CUSTOM} on board {ref.name} "
+                    f"failed at {' '.join(cmd[3:])}: "
+                    f"{(err or out or '').strip()}"
+                )
     after = setup_state(ref)
     return {
         "created": not before["database"] and after["database"],
@@ -1614,11 +2201,15 @@ def plan(
     :class:`claude_launcher.beads_db.BoardRef` pass its path rather than
     having it resolved a second time.
 
-    Creating a board that does not exist yet is NOT here: ``br init``
-    ignores ``--db`` and writes where it stands, so it is a step with a
-    filesystem move in it rather than another argv (:func:`create_board`).
-    The caller runs that first, for a board the operator vouched for, and
-    what reaches this function is a database that exists.
+    Creating a board that does not exist yet is NOT here: ``bd init``
+    decides where its board goes by the ``--db`` path's own ``.beads``
+    ancestry, and a relocated board answers an unrelated workspace (see
+    :func:`import_plan`), so the create is a step with a filesystem move in
+    it rather than another argv (:func:`create_board`). The caller runs that
+    first, for a board the operator vouched for, and what reaches this
+    function is a database that exists. The rebuild case below is the one
+    exception, and it is why :func:`import_plan` exists: both it and
+    :func:`init_board` compose the same four steps from that one function.
 
     The caller's arguments also go through two rewrites that make free text
     beginning with ``-`` reach ``br`` as text: :func:`bind_text_values` for
@@ -1633,6 +2224,7 @@ def plan(
     then left alone, because its text already has a flag.
     """
     check_statuses(args)
+    args = join_status_values(args)
     args = flag_text_positionals(bind_text_values(args))
     beads_dir = root / BEADS_DIR
     db = str(db) if db else str(beads_db.db_for_root(root))
@@ -1645,11 +2237,17 @@ def plan(
         return [base + args]
     if jsonl_exists:
         prefix = issue_prefix(beads_dir, root)
-        return [
-            [BINARY, "--db", db, "init", "--prefix", prefix],
-            [BINARY, "--db", db, "sync", "--import-only"],
-            base + args,
-        ]
+        ref = beads_db.BoardRef(name=root.name, db=db, root=str(root))
+        # ``[init_plan(...).argv]`` -- the plan is a list of COMMANDS, and
+        # ``argv`` is one command (a flat list of words). Splicing it without
+        # the brackets concatenates the words into the command list, so
+        # ``cmds[0]`` became ``"bd"`` and every caller indexing a command got
+        # a character.
+        return (
+            [init_plan(ref, prefix=prefix).argv]
+            + import_plan(ref)
+            + [base + args]
+        )
     raise BeadsError(
         f"no board at {beads_dir} — start one at the repository root with "
         f"'claunch beads init --prefix <name>'"
@@ -1749,6 +2347,73 @@ def init_workspace(args: List[str], cwd: Optional[str] = None) -> int:
     return 0
 
 
+def declare_for_board(ref: beads_db.BoardRef,
+                      runner=None) -> List[List[str]]:
+    """Run whatever :func:`declaration_commands` still needs; answer them.
+
+    The synchronous convenience for the two doors that fork ``bd`` directly
+    (this module's ``run`` and ``cflow.landing._board_rows``). Best effort
+    and non-raising on a per-command failure: both callers sit in front of a
+    read, and a board that cannot be written to should answer the read with
+    its own words rather than with a declaration error.
+
+    Does not ask unless a board is there: :func:`declaration_commands` costs
+    two invocations, and a root with no database has nothing to declare yet.
+    """
+    runner = runner or _subprocess_runner
+    if not ref.exists():
+        return []
+    commands = declaration_commands(ref, runner)
+    for cmd in commands:
+        try:
+            runner(cmd, str(Path(ref.root)))
+        except OSError:
+            break
+    return commands
+
+
+def needs_declaration(args: Sequence[str]) -> bool:
+    """Whether this argv can be refused over a status claunch could declare.
+
+    Both refusals ``bd`` makes for an undeclared status are about a VALUE
+    the command carries, so the check is the argv's own words:
+
+    - a ``--status <value>`` (or ``-s``, or ``--status=value``) naming one
+      of :data:`BD_STATUS_CUSTOM` -- ``bd list --status in_review`` exits 1
+      with ``invalid status`` until the board declares it;
+    - a ``create``/``update`` setting ``--type`` to one of
+      :data:`BD_TYPES_CUSTOM` -- ``invalid issue type``, same shape.
+
+    Every other command answers the same whether or not the declaration is
+    there, so they cost nothing. That matters because this gates a
+    subprocess: :func:`declaration_commands` runs ``bd config get`` twice
+    (~1.4s measured) and the dashboard's board view is on a two-second poll.
+
+    A command whose argv cannot be read exactly (a status given as a
+    positional, a ``--type`` in a bundled short) answers True: the cost of
+    asking when we did not need to is one idempotent ``config set``, and the
+    cost of not asking is a refusal the caller has no way to explain.
+    """
+    words = list(args or ())
+    if not words:
+        return False
+    verb = call_subcommand(words)[:1]
+    custom = set(BD_STATUS_CUSTOM.split(","))
+    types = set(BD_TYPES_CUSTOM.split(","))
+    for value in status_values(words):
+        if value in custom:
+            return True
+    if verb and verb[0] in ("create", "update"):
+        for i, word in enumerate(words):
+            name, sep, inline = word.partition("=")
+            if name not in ("--type", "-t"):
+                continue
+            value = inline if sep else (words[i + 1] if i + 1 < len(words) else "")
+            if value in types:
+                return True
+    return False
+
+
 def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] = None) -> int:
     """Resolve the board for ``cwd`` and run ``br`` with ``args`` against it."""
     ref = None
@@ -1796,6 +2461,24 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
             f"{beads_dir / POLICY_NAME}: {exc}",
             file=sys.stderr,
         )
+    # The declaration bd actually reads. Gated on the argv because asking
+    # costs a `bd config get` (~0.7s, measured) and this runs on every
+    # `claunch beads` a session or the dashboard makes.
+    if ref.exists() and needs_declaration(args):
+        for cmd in declaration_commands(ref, _subprocess_runner):
+            proc = subprocess.run(
+                cmd, cwd=cwd or os.getcwd(), check=False,
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+            )
+            if proc.returncode != 0:
+                print(
+                    f"warning: could not declare {BD_STATUS_CUSTOM} on board "
+                    f"{ref.name}: "
+                    f"{(proc.stderr or proc.stdout or '').strip()}",
+                    file=sys.stderr,
+                )
+                break
     commands = plan(
         list(args), root, os.environ.get(SESSION_ENV) or None,
         db_exists=ref.exists(),

@@ -92,7 +92,8 @@ def test_every_call_names_the_root_database(tmp_path):
     (cmd,) = cli_beads.plan(
         ["list", "--json"], root, actor=None, db_exists=True, jsonl_exists=True
     )
-    assert cmd[:3] == ["br", "--db", str(root / ".beads" / "beads.db")]
+    assert cmd[:2] == [cli_beads.BINARY, "--db"]
+    assert cmd[2] == str(root / ".beads" / "beads.db")
     assert cmd[3:] == ["list", "--json"]
 
 
@@ -127,11 +128,11 @@ def test_a_missing_database_is_rebuilt_from_the_tracked_jsonl(tmp_path):
     )
     cmds = cli_beads.plan(["ready", "--json"], root, "s1", False, True)
     db = str(beads / "beads.db")
-    assert cmds == [
-        ["br", "--db", db, "init", "--prefix", "claunch"],
-        ["br", "--db", db, "sync", "--import-only"],
-        ["br", "--db", db, "--actor", "s1", "ready", "--json"],
-    ]
+    assert cmds[0] == ["bd", "--db", db, "init", "--prefix", "claunch"]
+    # The import sequence, from cli_beads.import_plan -- one definition for
+    # this and init_board, so the two boards a rebuild can make are the same.
+    assert [c[3] for c in cmds[1:-1]] == ["config", "config", "import", "dolt"]
+    assert cmds[-1] == ["bd", "--db", db, "--actor", "s1", "ready", "--json"]
 
 
 def test_the_rebuild_prefix_falls_back_to_the_root_name(tmp_path):
@@ -305,21 +306,34 @@ def test_the_status_values_are_read_out_of_every_spelling(args, expected):
     assert cli_beads.status_values(args) == expected
 
 
-def test_a_comma_list_is_refused_and_the_message_names_the_working_form():
-    """The shape the workflows kept writing. ``br`` reads it as one status
-    nothing is in, so the board's own orphan check answered 'no orphans'
-    when it had 2 (claunch-6s1h)."""
+def test_a_comma_list_is_accepted_because_bd_makes_it_the_only_multi_form():
+    """The shape claunch used to refuse, and now must accept.
+
+    ``br`` read a comma as part of one status nothing was in (claunch-6s1h),
+    so the check refused it. ``bd`` is the opposite -- its own ``list --help``
+    says "Comma-separated for multiple: --status open,in_progress. Note:
+    repeating -s/--status silently overwrites the previous value", and that
+    was measured on 1.3.4: with one open and one closed issue,
+    ``--status open --status closed --all`` answered only the closed one while
+    ``--status open,closed --all`` answered both. Refusing the comma here
+    would refuse the only spelling that filters.
+    """
+    cli_beads.check_statuses(["list", "--status", "in_progress,in_review"])
+    cli_beads.check_statuses(["list", "--status", "open,closed,in_ready"])
+
+
+def test_a_comma_list_with_one_unknown_part_is_refused():
+    """Accepting the comma form must not accept a typo inside it."""
     with pytest.raises(cli_beads.BeadsError) as exc:
-        cli_beads.check_statuses(["list", "--status", "in_progress,in_review"])
+        cli_beads.check_statuses(["list", "--status", "open,in_reviw"])
     message = str(exc.value)
-    assert "in_progress,in_review" in message
-    assert "repeated flag" in message
-    assert "--status open --status in_progress" in message
+    assert "in_reviw" in message and "comma" in message.lower()
 
 
-def test_a_space_separated_list_is_refused_the_same_way():
-    with pytest.raises(cli_beads.BeadsError, match="repeated flag"):
+def test_a_space_separated_list_is_refused():
+    with pytest.raises(cli_beads.BeadsError) as exc:
         cli_beads.check_statuses(["list", "--status", "in_progress in_review"])
+    assert "space" not in str(exc.value).lower() or "unknown status" in str(exc.value)
 
 
 def test_an_unknown_status_is_refused_and_the_valid_ones_are_named():
@@ -333,16 +347,40 @@ def test_an_unknown_status_is_refused_and_the_valid_ones_are_named():
         assert status in message
 
 
-def test_the_repeated_flag_form_is_what_passes(tmp_path):
-    """The only multi-status spelling ``br`` actually implements."""
+def test_the_repeated_flag_form_is_joined_into_the_form_bd_filters_with(tmp_path):
+    """The repeated form is what every workflow is written with, and on bd it
+    silently keeps only the last value. ``plan`` joins it before the binary
+    sees it, so the charts keep working and the filter means what it says.
+    """
     root = tmp_path / "r"
     (cmd,) = cli_beads.plan(
         ["list", "--status", "in_progress", "--status", "in_review", "--json"],
         root, actor=None, db_exists=True, jsonl_exists=True,
     )
     assert cmd[3:] == [
-        "list", "--status", "in_progress", "--status", "in_review", "--json"
+        "list", "--status=in_progress,in_review", "--json"
     ]
+
+
+def test_the_join_happens_only_where_status_is_a_filter(tmp_path):
+    """On ``update`` the flag SETS a status. Joining there would ask bd to
+    store the literal ``closed,tombstone`` -- a status no board has."""
+    root = tmp_path / "r"
+    (cmd,) = cli_beads.plan(
+        ["update", "claunch-1", "--status", "closed"],
+        root, actor="s1", db_exists=True, jsonl_exists=True,
+    )
+    assert "--status" in cmd and "--status=closed" not in " ".join(cmd)
+    assert cli_beads.join_status_values(
+        ["update", "x", "--status", "closed", "--status", "tombstone"]
+    ) == ["update", "x", "--status", "closed", "--status", "tombstone"]
+
+
+def test_one_status_flag_is_passed_through_untouched(tmp_path):
+    """The common call must be byte-identical -- a rewrite that fired on one
+    flag would change every listing the dashboard makes."""
+    args = ["list", "--status", "in_review", "--limit", "0", "--json"]
+    assert cli_beads.join_status_values(args) == args
 
 
 def test_a_typo_on_the_write_path_never_reaches_br(tmp_path):
@@ -357,11 +395,18 @@ def test_a_typo_on_the_write_path_never_reaches_br(tmp_path):
 
 
 def test_the_refusal_is_exit_2_with_the_message_on_stderr(monkeypatch, capsys):
-    monkeypatch.setattr(cli_beads.shutil, "which", lambda name: r"C:\bin\br.exe")
-    ns = type("NS", (), {"args": ["list", "--status", "in_progress,in_review"]})()
+    """A typo inside a comma list is still a refusal, and it exits 2.
+
+    The value used to be ``in_progress,in_review`` -- which the check now
+    ACCEPTS, because bd's only multi-status filter is the comma form. So the
+    fixture is a value with one real status and one typo: the shape that
+    actually reaches this path.
+    """
+    monkeypatch.setattr(cli_beads.shutil, "which", lambda name: r"C:\bin\bd.exe")
+    ns = type("NS", (), {"args": ["list", "--status", "in_progress,in_reviw"]})()
     assert cli_beads._cmd(ns) == 2
     err = capsys.readouterr().err
-    assert "unknown status" in err and "repeated flag" in err
+    assert "unknown status" in err and "in_reviw" in err
 
 
 # --------------------------------------------------------------------------- #
@@ -432,6 +477,27 @@ def test_every_status_the_canon_workflows_name_is_in_the_vocabulary():
 # one spelling clap reads as a value whatever it starts with.
 # --------------------------------------------------------------------------- #
 FENCED = "---\nworkspace: claude-launcher\n---\n## 목표\nfix it"
+
+
+def _board_outside_home(name: str):
+    """A throwaway board whose directory is NOT under ``$HOME``.
+
+    ``bd`` discovers a board by walking UP from its cwd, so a board created
+    under the running user's home is shadowed by whatever ``~/.beads`` holds
+    there -- measured on this machine: ``bd --db <under-home>/.beads/beads.db
+    init`` exits 1 with ``Found existing database: ~/.beads/beads.db``, and
+    the very same argv in ``/tmp`` exits 0. pytest's default basetemp is
+    under ``/tmp``, but ``--basetemp`` may point anywhere, and a suite run
+    with one under the home directory would turn these tests red for a reason
+    that has nothing to do with the code.
+
+    The directory is created and left for the OS to reap: these tests run
+    against the real binary and the board has to outlive the call.
+    """
+    import tempfile
+
+    root = Path(tempfile.mkdtemp(prefix=f"{name}-"))
+    return root
 
 BIND_FORMS = [
     # the shape that failed, and the two other spellings of the same option
@@ -512,8 +578,8 @@ def test_br_itself_accepts_the_bound_form(tmp_path):
 
     if _shutil.which(cli_beads.BINARY) is None:
         pytest.skip(f"{cli_beads.BINARY} is not installed on this machine")
-    root = tmp_path / "board"
-    root.mkdir()
+    root = _board_outside_home("bd-board")
+    root.mkdir(exist_ok=True)
     db = str(root / ".beads" / "beads.db")
 
     def br(args, **kwargs):
@@ -543,15 +609,25 @@ def test_br_itself_accepts_the_bound_form(tmp_path):
 # --------------------------------------------------------------------------- #
 # free text that arrives as a positional argument
 #
-# Two subcommands take their free text positionally, so binding it to an
-# option is not available: ``create "<title>"`` and ``comments add <id>
-# "<text>"``. A positional beginning with ``-`` is read by ``br``'s parser as
-# an option and the command is refused — which is what happens to an evidence
-# bundle written the way the workflows ask for it, as lines of
-# ``(axis, tree, value)``, because such a line opens with ``-``
-# (claunch-c7oad.1). ``br`` 0.2.14 offers ``create --title`` and
-# ``comments add --message`` as exact alternatives, so ``plan`` moves the text
-# onto the flag, where ``=`` binds it.
+# Two subcommands take their free text positionally: ``create "<title>"`` and
+# ``comments add <id> "<text>"``. A positional beginning with ``-`` is read by
+# the binary's parser as an option and the command is refused — which is what
+# happens to an evidence bundle written the way the workflows ask for it, as
+# lines of ``(axis, tree, value)``, because such a line opens with ``-``
+# (claunch-c7oad.1).
+#
+# The two verbs need DIFFERENT spellings on bd, and both were measured on
+# 1.3.4 (see ``flag_text_positionals``):
+#
+#   create        ``--title=<text>`` -- it refuses a dash-leading positional
+#                 even behind ``--`` (``title looks like a flag``)
+#   comments add  ``-- <text>``      -- bd has no ``--message`` at all
+#                 (``unknown flag: --message``); ``--`` stores the text as-is
+#
+# br had ``create --title`` and ``comments add --message``, so this table used
+# to expect ``--message=`` for both. That spelling exits 1 on bd, which is
+# what ``test_br_itself_takes_the_moved_form...`` caught against the real
+# binary.
 # --------------------------------------------------------------------------- #
 DASH_TITLE = "-로 시작하는 제목"
 DASH_BODY = "- branch: s689-x\n- tip: abc1234"
@@ -564,18 +640,18 @@ MOVE_FORMS = [
     ),
     (
         ["comments", "add", "i-1", DASH_BODY, "--json"],
-        ["comments", "add", "i-1", f"--message={DASH_BODY}", "--json"],
+        ["comments", "add", "i-1", "--json", "--", DASH_BODY],
     ),
     # the id is found past an option that takes a value, not by position
     (
         ["comments", "add", "--author", "s689", "i-1", DASH_BODY],
-        ["comments", "add", "--author", "s689", "i-1", f"--message={DASH_BODY}"],
+        ["comments", "add", "--author", "s689", "i-1", "--", DASH_BODY],
     ),
     # several TEXT positionals join with one space, which is what br does
     # with them itself
     (
         ["comments", "add", "i-1", "- a", "- b", "--json"],
-        ["comments", "add", "i-1", "--message=- a - b", "--json"],
+        ["comments", "add", "i-1", "--json", "--", "- a - b"],
     ),
     # a value bound by '=' does not hide the token after it
     (
@@ -623,7 +699,7 @@ def test_the_move_happens_in_plan_so_every_caller_gets_it(tmp_path):
         ["comments", "add", "i-1", DASH_BODY, "--json"],
         tmp_path / "r", "s689", db_exists=True, jsonl_exists=True,
     )
-    assert cmd[5:] == ["comments", "add", "i-1", f"--message={DASH_BODY}", "--json"]
+    assert cmd[5:] == ["comments", "add", "i-1", "--json", "--", DASH_BODY]
 
 
 def test_a_flagged_value_is_bound_before_the_positional_move_reads_it():
@@ -640,16 +716,21 @@ def test_a_flagged_value_is_bound_before_the_positional_move_reads_it():
 
 
 def test_br_itself_takes_the_moved_form_and_stores_the_text_unchanged(tmp_path):
-    """What the unit tests cannot claim: that ``br`` accepts the flag as an
-    alternative to the positional, refuses the positional it was given, and
-    stores the text byte for byte. Run against a throwaway board."""
+    """What the unit tests cannot claim: that the BINARY accepts the flag as
+    an alternative to the positional, refuses the positional it was given, and
+    stores the text byte for byte. Run against a throwaway board.
+
+    Named for br (the binary when it was written); it runs ``BINARY``, which
+    is ``bd`` since claunch-06xx6. Measured on bd 1.3.4: both refusals and
+    both acceptances hold, in bd's own words -- see the assertion below.
+    """
     import json
     import shutil as _shutil
 
     if _shutil.which(cli_beads.BINARY) is None:
         pytest.skip(f"{cli_beads.BINARY} is not installed on this machine")
-    root = tmp_path / "board"
-    root.mkdir()
+    root = _board_outside_home("bd-board")
+    root.mkdir(exist_ok=True)
     db = str(root / ".beads" / "beads.db")
 
     def br(args, **kwargs):
@@ -662,7 +743,16 @@ def test_br_itself_takes_the_moved_form_and_stores_the_text_unchanged(tmp_path):
 
     refused = br(["create", DASH_TITLE, "--type", "bug", "--priority", "3"])
     assert refused.returncode != 0
-    assert "unexpected argument" in (refused.stderr + refused.stdout)
+    # The words differ by backend, the behaviour does not. br 0.7.1 says
+    # ``unexpected argument``; bd 1.3.4 says ``bad flag syntax`` for a value
+    # with a space and ``looks like a flag (starts with '-')`` for a bare
+    # ``---``. Both refuse, which is what the binding exists to avoid -- so
+    # the assertion is on the refusal, not on whose words carry it.
+    # (bd 1.3.4's wording for a UTF-8 dash-leading positional is
+    # ``unknown shorthand flag: 'Ã'`` -- it reads the first byte as a short
+    # flag. The refusal is the fact; the word carries it differently per
+    # binary and per encoding, so only the refusal is asserted.)
+    assert refused.returncode != 0, refused.stderr + refused.stdout
 
     moved = br(["create", f"--title={DASH_TITLE}", "--type", "bug",
                 "--priority", "3", "--json"])
@@ -673,10 +763,16 @@ def test_br_itself_takes_the_moved_form_and_stores_the_text_unchanged(tmp_path):
     refused = br(["comments", "add", created["id"], DASH_BODY])
     assert refused.returncode != 0
 
-    moved = br(["comments", "add", created["id"],
-                f"--message={DASH_BODY}", "--json"])
+    # bd has no ``--message`` (measured: ``unknown flag: --message``); the
+    # text goes behind ``--`` instead, which is what ``plan`` now composes.
+    # ``--json`` must come BEFORE the ``--``: everything after it is text.
+    moved = br(["comments", "add", created["id"], "--json", "--", DASH_BODY])
     assert moved.returncode == 0, moved.stderr
-    assert json.loads(moved.stdout)["text"] == DASH_BODY
+    # read it back the way bd lists comments -- ``bd comments <id>``, not
+    # ``bd comments list <id>`` (that is rc=0 with an {"error"} body).
+    listed = br(["comments", created["id"], "--json"])
+    assert listed.returncode == 0, listed.stderr
+    assert [c["text"] for c in json.loads(listed.stdout)] == [DASH_BODY]
 
 
 def br_help_options(*subcommand):
@@ -700,15 +796,23 @@ def br_help_options(*subcommand):
     return names
 
 
-def test_the_option_tables_match_the_installed_br():
-    """The tables are read off ``br --help`` by hand, so they can go stale
-    silently. This reads the help back and fails when the installed ``br``
+def test_the_option_tables_match_the_installed_binary():
+    """The tables are read off ``--help`` by hand, so they can go stale
+    silently. This reads the help back from the INSTALLED BINARY -- the one
+    ``BINARY`` names, which is ``bd`` since claunch-06xx6 -- and fails when it
     has an option for these two subcommands that the tables do not name.
 
     Only the direction that can rewrite a call wrongly is checked: an option
-    ``br`` has and the tables lack, which ``_positional_slots`` would count
-    as a positional. The other direction costs nothing — a name the tables
-    keep after ``br`` drops it matches no token."""
+    the binary has and the tables lack, which ``_positional_slots`` would
+    count as a positional. The other direction costs nothing — a name the
+    tables keep after the binary drops it matches no token.
+
+    Measured when this was widened for bd 1.3.4: ``bd create`` had 28 options
+    the br-era tables did not name (22 value-taking, 6 boolean) and
+    ``comments add`` had ``-a``. None of them broke text binding -- measured
+    both ways -- but an unlisted value option leaves its value looking like a
+    positional, which is the shape this table exists to prevent.
+    """
     import shutil as _shutil
 
     if _shutil.which(cli_beads.BINARY) is None:
@@ -789,14 +893,23 @@ def test_ensure_policy_writes_once_and_leaves_a_missing_board_alone(tmp_path):
 
 def test_br_itself_answers_a_custom_status_filter_once_it_is_declared(tmp_path):
     """The failure the declaration is for, against the real binary: a filter
-    on a status no issue is in is refused (br 0.7) until the policy says the
-    status exists. An older br that never refused skips the first half."""
+    on a status no issue is in is refused until the board DECLARES the status.
+
+    HOW it is declared changed with the backend, and this test follows the one
+    that is running. br 0.7 reads ``.beads/policy.yaml``; bd 1.3.4 does not --
+    measured: with ``policy.yaml`` written and listing ``in_review``,
+    ``bd list --status in_review`` still exits 1 ``invalid status``, and only
+    ``bd config set status.custom in_review`` makes it answer. ``BINARY`` is
+    ``bd`` since claunch-06xx6, so the bd path is the one that runs; the br
+    path is kept because the declaration helper still writes the file and a
+    checkout pinning an older binary should still be measured.
+    """
     import shutil as _shutil
 
     if _shutil.which(cli_beads.BINARY) is None:
         pytest.skip(f"{cli_beads.BINARY} is not installed on this machine")
-    root = tmp_path / "board"
-    root.mkdir()
+    root = _board_outside_home("bd-board")
+    root.mkdir(exist_ok=True)
     db = str(root / ".beads" / "beads.db")
 
     def br(args):
@@ -807,6 +920,18 @@ def test_br_itself_answers_a_custom_status_filter_once_it_is_declared(tmp_path):
     ask = ["list", "--status", "open", "--status", "in_ready",
            "--status", "in_review", "--json"]
     before = br(ask)
+    if cli_beads.BINARY == "bd":
+        # bd's declaration -- the file is inert here (measured above).
+        declared = br(["config", "set", "status.custom",
+                       cli_beads.BD_STATUS_CUSTOM])
+        assert declared.returncode == 0, declared.stdout + declared.stderr
+        after = br(ask)
+        assert after.returncode == 0, after.stdout + after.stderr
+        assert before.returncode != 0, (
+            "an undeclared custom status was accepted; the declaration this "
+            "test is about would then prove nothing"
+        )
+        return
     assert cli_beads.ensure_policy(root / ".beads") is True
     after = br(ask)
     assert after.returncode == 0, after.stdout + after.stderr
@@ -825,16 +950,44 @@ def test_the_board_is_given_its_policy_before_the_callers_command(repo, fake_br)
     assert "in_review" in (beads / cli_beads.POLICY_NAME).read_text(encoding="utf-8")
 
 
-def test_the_short_message_flag_is_an_option_not_the_start_of_a_body():
-    """br 0.7.1 spells ``--message`` as ``-m`` too. Before the tables knew it,
-    ``-m`` was read as the first word of a positional body and the comment
-    was stored as ``-m hello``."""
+def test_the_br_message_flag_is_gone_because_bd_has_none():
+    """br 0.7.1 spelled ``--message`` as ``-m``; **bd has neither.**
+
+    Measured on bd 1.3.4 (``bd comments add --help``): the only flags are
+    ``-a/--author`` and ``-f/--file``. Running the old spelling:
+
+        bd comments add <id> --message=x   -> rc=1  unknown flag: --message
+        bd comments add <id> -m"- x"       -> rc=1  unknown shorthand flag: 'm'
+
+    So ``-m`` is no longer in :data:`TEXT_OPTIONS` -- binding a value onto a
+    flag the binary refuses just moves the refusal. A dash-leading body now
+    reaches bd behind ``--``, which is the spelling that stores it.
+    """
+    # NOT bound -- there is no such flag to bind a value to.
+    assert "--message" not in cli_beads.TEXT_OPTIONS
+    assert "-m" not in cli_beads.TEXT_OPTIONS
+    # But still a VALUE OPTION in the scan, and that part is deliberate:
+    # dropping it would make ``-m`` scan as a positional and silently join
+    # into the comment text. Kept, it stays a flag and bd refuses it.
+    assert "-m" in cli_beads.COMMENTS_ADD_VALUE_OPTIONS
+    assert "--message" in cli_beads.COMMENTS_ADD_VALUE_OPTIONS
+
+    body = "- branch: x"
+    passed = ["comments", "add", "x-1", "-m", body]
+    assert cli_beads.bind_text_values(list(passed)) == passed, (
+        "a value must not be bound onto a flag bd does not have"
+    )
+    assert cli_beads.flag_text_positionals(list(passed)) == passed, (
+        "and -m's value must not be pulled out of it into the body either"
+    )
+
+    # A body that opens with '-' with no such flag DOES move, onto ``--``.
     assert cli_beads.flag_text_positionals(
-        cli_beads.bind_text_values(["comments", "add", "x-1", "-m", "hello"])
-    ) == ["comments", "add", "x-1", "-m", "hello"]
-    assert cli_beads.bind_text_values(
-        ["comments", "add", "x-1", "-m", "- branch: x"]
-    ) == ["comments", "add", "x-1", "-m=- branch: x"]
+        ["comments", "add", "x-1", body]
+    ) == ["comments", "add", "x-1", "--", body]
+    # and a call already using ``--`` is left alone
+    already = ["comments", "add", "x-1", "--", body]
+    assert cli_beads.flag_text_positionals(list(already)) == already
 
 
 # --------------------------------------------------------------------------- #
@@ -882,14 +1035,21 @@ def test_a_moved_database_takes_the_engines_sidecars_with_it(tmp_path):
         assert Path(str(dst) + suffix).read_text(encoding="utf-8") == suffix
 
 
-def test_init_with_a_workspace_makes_a_board_br_itself_filters_on(
+def test_init_with_a_workspace_makes_a_board_its_own_binary_filters_on(
     tmp_path, monkeypatch, capsys
 ):
-    """End to end against the installed ``br``: ``claunch beads init
+    """End to end against the installed binary: ``claunch beads init
     --workspace`` on a registered workspace with no board yet leaves one that
-    answers a filter on each custom status (the refusal br 0.7 gives a board
-    ``br init`` made alone), with the engine's files ignored, and a second
-    run changes nothing."""
+    answers a filter on each custom status (the refusal a board made by a
+    bare ``init`` alone gives), with the engine's files ignored, and a second
+    run changes nothing.
+
+    ``bd list --json`` answers a **bare array**, not the ``{"total": N}``
+    envelope ``br`` used -- so the count is read as ``len(...)``. Reading
+    ``["total"]`` off a list is what this test did before, and it failed
+    with ``TypeError: list indices must be integers`` rather than a
+    meaningful assertion.
+    """
     import json
     import shutil as _shutil
 
@@ -912,7 +1072,9 @@ def test_init_with_a_workspace_makes_a_board_br_itself_filters_on(
             cwd=str(root), capture_output=True, text=True, encoding="utf-8",
         )
         assert out.returncode == 0, out.stdout + out.stderr
-        assert json.loads(out.stdout)["total"] == 0
+        rows = json.loads(out.stdout)
+        assert isinstance(rows, list), rows
+        assert len(rows) == 0
     ignored = REAL_RUN(
         ["git", "check-ignore", "-q", str(db) + "-wal-cert"], cwd=str(root),
     )

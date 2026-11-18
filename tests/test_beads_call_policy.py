@@ -1,4 +1,4 @@
-"""The board's call policy, and the transport exception beneath it.
+"""The board's call policy — an ALLOW list — and the transport rules beside it.
 
 A board is shared: its cards are other sessions' work and its database is the
 tracked record of what was done. Some tracker commands erase that record and
@@ -6,25 +6,30 @@ erasure does not come back, so claunch refuses them -- in one place, for both
 ways a board is reached (the daemon's ``Board.br`` and ``claunch beads`` in a
 shell).
 
-What these tests are careful about, and why
--------------------------------------------
-Two of the refused names are NOT br subcommands. Measured on br 0.7.1
-(``br capabilities --format json``, 46 commands): ``sweep``, ``memories``,
-``forget``, ``prune`` and ``purge`` are absent, and ``br sweep`` ends at
-``error: unrecognized subcommand 'sweep'``. Only ``delete`` and ``config``
-exist locally; the rest are the tracker's HTTP operation names, which a remote
-backend will call in a later step.
+Why this file changed shape
+---------------------------
+It used to test a DENY list: a table of ``br`` commands claunch would not
+send. That table cannot survive the move to ``bd``. It was written in ``br``'s
+vocabulary and ``bd`` answers to different words for the same acts --
+``sweep`` does not exist at all, ``memories forget`` is the top-level
+``forget``, ``sync --import-only`` is ``import``. Every entry would have gone
+on "biting" while matching nothing, and every command ``bd`` gained would
+have been allowed by default.
 
-So a test that asserts "an error was raised" would pass with the whole policy
-deleted -- ``br`` itself rejects a name it does not know. Every refusal here
-is therefore measured twice: the message says what was refused and where, AND
-the backend's ``run`` was never called. A rejection that let the command
-through to a tracker which happens to refuse it too is not this policy
-working.
+So the table inverted: :data:`cli_beads.BOARD_CALL_ALLOWED` names the verbs
+claunch calls, and anything else is refused. The tests that measured the old
+table's per-command rules (``history prune`` is erasure, ``sync --repair``
+writes, ``config unset`` is ``config delete``) are gone with the rules --
+those verbs are now simply not on the list. What survives is everything that
+measures the mechanism rather than the table: the normalizer's shape
+coverage, the two doors, the transport rules, and the capability filter.
 
-Measured that way, the two vocabularies cannot silently drift apart: drop
-``"sweep"`` from the argv column and the ``run == 0`` assertion fails, because
-the fake runner is happy to accept any argv.
+Measured, not asserted
+----------------------
+``br`` and ``bd`` both reject a name they do not know, so a test that asserts
+"an error was raised" would pass with the whole policy deleted. Every refusal
+here is therefore measured twice: the message says what was refused and
+where, AND the backend's ``run`` was never called.
 """
 
 from __future__ import annotations
@@ -114,56 +119,48 @@ def _populated(root: Path) -> Path:
 # --------------------------------------------------------------------------- #
 # the table itself
 # --------------------------------------------------------------------------- #
-def test_every_refused_entry_names_both_vocabularies():
-    """Each entry says which argv it refuses AND which operation it refuses.
+def test_every_allowed_verb_names_a_call_site():
+    """Each row says WHERE this repository calls the verb, and why.
 
-    Two columns, and every row fills both. A row whose ``argv`` is empty
-    cannot be reached from a shell at all, and a row whose ``operation`` is
-    empty cannot be reached by a remote backend -- either shape is a rule
-    that silently does not bite on one of the two paths.
+    The allow list's whole claim is mechanical -- "a verb is allowed because
+    something here calls it" -- and a row without a ``where`` breaks that
+    claim: it would be a permission nobody could re-check, and the next
+    reader could not tell it from a guess.
     """
-    for rule in cli_beads.BOARD_CALL_POLICY:
-        assert rule["operation"], rule
-        assert rule["why"].strip(), rule
-        assert rule["argv"], (
-            f"{rule['operation']} needs an argv prefix or it cannot be "
-            f"refused on the local path"
-        )
+    seen = set()
+    for row in cli_beads.BOARD_CALL_ALLOWED:
+        assert row["verb"], row
+        assert row["where"].strip(), f"{row['verb']} names no call site"
+        assert row["why"].strip(), f"{row['verb']} says nothing about why"
+        assert row["call_sites"] in ("code", "docs", "migration"), row
+        assert row["verb"] not in seen, f"{row['verb']} is listed twice"
+        seen.add(row["verb"])
+    # The four helpers that spawn a board command are named in the table's
+    # own note; a verb whose only caller is one of them must still be here.
+    assert {"list", "show", "create", "update", "close", "comments",
+            "dep"} <= seen
 
 
-def test_a_side_limited_entry_says_which_side():
-    """``transport`` is the third column, and it is what keeps the config
-    entries from breaking claunch's own board use.
+def test_the_allow_list_refuses_by_default():
+    """A verb nobody here calls does not run.
 
-    Two facts are asserted together because either alone is a policy that
-    reads right and does the wrong thing: every off-host entry is limited to
-    the remote side (so a person in the board's own repository can still
-    configure and repair it), and no erasure entry is limited at all (so
-    moving a board behind a network cannot make erasing it acceptable).
+    This is the inversion itself, measured on names ``bd`` really has rather
+    than on invented ones: ``delete``, ``prune``, ``purge``, ``gc``,
+    ``rename-prefix`` and ``sql`` are all top-level ``bd`` commands, and each
+    of them erases or rewrites something a board keeps.
     """
-    erasure = {"issues.sweep", "issues.delete", "memories.forget",
-               "history.prune"}
-    off_host = {"config.set", "config.delete", "config.edit",
-                "history.restore", "board.repair", "board.sync-rebuild"}
-    for rule in cli_beads.BOARD_CALL_POLICY:
-        op = rule["operation"]
-        if op in erasure:
-            assert "transport" not in rule, (
-                f"{op} must be refused on BOTH sides; limiting it to "
-                f"{rule.get('transport')!r} lets the other side erase"
-            )
-        elif op in off_host:
-            assert rule.get("transport") == "remote", (
-                f"{op} is a host-side operation; refused only off-host"
-            )
-        else:
-            pytest.fail(f"unclassified operation {op!r} -- say which side")
+    for verb in ("delete", "prune", "purge", "gc", "compact", "flatten",
+                 "rename-prefix", "sql", "admin", "backup", "forget",
+                 "restore", "sync", "import", "batch", "mol"):
+        assert cli_beads.call_policy_reason([verb]) is not None, verb
 
 
-def test_the_policy_is_shared_not_copied():
+def test_the_allow_list_is_shared_not_copied():
     """``daemon.beads`` reads the table from ``cli_beads``; it does not keep
     a second copy that can drift from the CLI's."""
-    assert beads_mod.BOARD_CALL_POLICY is cli_beads.BOARD_CALL_POLICY
+    assert beads_mod.BOARD_CALL_ALLOWED is cli_beads.BOARD_CALL_ALLOWED
+    assert (beads_mod.BOARD_CALL_ALLOWED_OPERATIONS
+            is cli_beads.BOARD_CALL_ALLOWED_OPERATIONS)
     assert beads_mod.call_policy_reason is cli_beads.call_policy_reason
     assert (
         beads_mod.call_policy_operation_reason
@@ -174,10 +171,16 @@ def test_the_policy_is_shared_not_copied():
 # --------------------------------------------------------------------------- #
 # refusal, and — just as important — everything that is NOT refused
 # --------------------------------------------------------------------------- #
+#: (argv, a phrase the refusal must carry). The phrase is the verb itself:
+#: the message quotes it, so a table typo that refuses the wrong word fails.
 REFUSED = [
-    (["sweep"], "undo"),
-    (["delete", "cl-abc"], "tombstone"),
-    (["memories", "forget", "k"], "irrevocably"),
+    (["delete", "cl-abc"], "'delete'"),
+    (["prune"], "'prune'"),
+    (["purge", "cl-abc"], "'purge'"),
+    (["sql", "select 1"], "'sql'"),
+    (["rename-prefix", "x", "y"], "'rename-prefix'"),
+    (["forget", "k"], "'forget'"),
+    (["sync"], "'sync'"),
 ]
 
 
@@ -185,10 +188,10 @@ REFUSED = [
 def test_a_refused_command_is_never_sent_to_the_backend(args, phrase, tmp_path):
     """The refusal happens before any tracker sees the command.
 
-    Both halves matter. The message must say WHY ("undo"/"tombstone"/...)
-    and WHERE (the policy site). And the backend's ``run`` count must be
-    zero: br would refuse ``sweep`` and ``memories`` on its own with a
-    different message, so "an error was raised" alone proves nothing.
+    Both halves matter. The message must say WHY and WHERE (the policy site),
+    and the backend's ``run`` count must be zero: ``bd`` would refuse an
+    invented name on its own with a different message, so "an error was
+    raised" alone proves nothing.
     """
     remote = FakeRemote()
     board = _board(remote, tmp_path)
@@ -203,17 +206,16 @@ def test_a_refused_command_is_never_sent_to_the_backend(args, phrase, tmp_path):
     assert remote.runs == [], f"the command reached the backend: {remote.runs}"
 
 
-def test_sweep_and_memories_are_refused_locally_too():
+def test_a_refused_verb_is_refused_on_the_boards_own_host_too():
     """The policy is not a remote-only courtesy.
 
     The whole point of putting it at ``Board.br`` rather than at a relay route
     is that the board's own host is refused too -- otherwise the two paths
-    have different policies and the local one is an open door. This board's
-    backend IS local; the refusal must be identical.
+    have different policies and the local one is an open door.
     """
     local = FakeLocal()
     board = _board(local, Path("/tmp/does-not-matter"))
-    for args in (["sweep"], ["delete", "x"], ["memories", "forget", "k"]):
+    for args in (["delete", "x"], ["prune"], ["sql", "select 1"]):
         with pytest.raises(cli_beads.BeadsError) as caught:
             asyncio.run(board.br(Path("/tmp/does-not-matter"), list(args)))
         assert "call policy" in str(caught.value)
@@ -223,20 +225,25 @@ def test_sweep_and_memories_are_refused_locally_too():
 ALLOWED = [
     ["list", "--all", "--limit", "0"],
     ["show", "cl-abc"],
+    ["search", "query", "--json"],
     ["comments", "add", "cl-abc", "a note"],
+    ["comments", "cl-abc"],
     ["update", "cl-abc", "--assignee", "s1"],
     ["close", "cl-abc", "--reason", "done"],
     ["dep", "add", "cl-a", "cl-b"],
+    ["dep", "list", "cl-a"],
+    ["ready", "--json"],
+    ["where", "--json"],
+    ["create", "--title", "t"],
 ]
 
 
 @pytest.mark.parametrize("args", ALLOWED)
 def test_ordinary_commands_still_pass(args, tmp_path):
     """The regression the issue names: the commands sessions use every day
-    are untouched. This is what would break if the refusal were written too
-    loosely -- a prefix match on ``c`` would catch ``comments``/``close``,
-    and a substring match anywhere would catch ``delete`` inside a version
-    string."""
+    are untouched. This is what would break if the list were written too
+    narrowly -- a missing verb is a refusal on the path the daemon takes for
+    every board page."""
     local = FakeLocal()
     board = _board(local, _populated(tmp_path))
     asyncio.run(board.br(tmp_path, list(args)))
@@ -247,9 +254,9 @@ def test_ordinary_commands_still_pass(args, tmp_path):
 def test_a_word_that_merely_contains_a_refused_name_passes():
     """ ``update <id> --description '...delete...'`` is ordinary work.
 
-    The match is a word-by-word prefix on the argv, so a refused name
-    appearing inside a value is not a refusal. Getting this wrong would
-    refuse edits that merely mention a blocked command.
+    The match is on the verb -- the first word after the globals -- so a
+    refused name appearing inside a value is not a refusal. Getting this
+    wrong would refuse edits that merely mention a blocked command.
     """
     assert cli_beads.call_policy_reason(
         ["update", "cl-a", "--description", "we must never delete this"]
@@ -259,64 +266,45 @@ def test_a_word_that_merely_contains_a_refused_name_passes():
     ) is None
 
 
-#: Every shape a refused command can arrive in. ``br`` parses global options
-#: on either side of the subcommand (``br --json delete --help`` exits 0), and
-#: ``plan`` appends the caller's argv to its own ``br --db …`` base without
+#: Every shape a refused command can arrive in. ``bd`` parses global options
+#: on either side of the verb (``bd --json delete --help`` exits 0), and
+#: ``plan`` appends the caller's argv to its own ``bd --db …`` base without
 #: reordering it, so ``claunch beads --json delete <id>`` really does reach
 #: the tracker. A policy that matched only the first word refused the plain
-#: spelling and let every one of these through -- measured by the reviewer
-#: before any of it was written.
+#: spelling and let every one of these through.
 LEADING_FLAG_SHAPES = [
     ["--json", "delete", "cl-abc"],
     ["--actor", "me", "delete", "cl-abc"],
     ["--db", "/x/beads.db", "delete", "cl-abc"],
     ["--db=/x/beads.db", "delete", "cl-abc"],
     ["-q", "delete", "cl-abc"],
-    ["--no-color", "sweep"],
-    ["--lock-timeout", "500", "delete", "cl-abc"],
-    ["--json", "memories", "forget", "k"],
-    ["-vv", "sweep"],
-    # Bundled short booleans. br accepts any RUN of its short global letters
-    # before a subcommand, not just a repeated one: ``br -vq delete <id>``
-    # was run on a scratch board and left a tombstone. An earlier version of
-    # this policy dropped ``-vv`` and let every one of these through.
+    ["--no-color", "prune"],
+    ["--json", "sql", "select 1"],
+    ["-v", "delete", "cl-abc"],
+    # Bundled short booleans: bd accepts any RUN of its short global letters
+    # before a verb, not just a repeated one.
     ["-qv", "delete", "cl-abc"],
-    ["-vq", "sweep"],
+    ["-vq", "prune"],
     ["-qvv", "delete", "cl-abc"],
-    ["-vqv", "sweep"],
-    ["-qvvv", "memories", "forget", "k"],
     ["-h", "delete", "cl-abc"],
     ["-V", "delete", "cl-abc"],
 ]
 
 
 def test_a_global_flag_INSIDE_the_command_words_does_not_bypass():
-    """The eighth form of the same hole, and the first about POSITION.
+    """The axis: every refused verb × every global option × every position.
 
-    ``br`` parses its global options on either side of any word, so
-    ``br config --json set k v`` runs a ``config set`` exactly as
-    ``br config set k v`` does -- measured on 0.7.1: it exits 0 and writes
-    the key. The reader stripped only the LEADING run of options, so a flag
-    sitting between two words of a two-word prefix survived, no prefix
-    matched, and the rule never fired.
-
-    ``LEADING_FLAG_SHAPES`` could not catch it by construction: every shape
-    there is at the FRONT. So this is an axis test -- every refused prefix
-    × every documented global option × every insertion position, with the
-    read controls asserted in the same loop. Enumerated here rather than
-    hand-listed because the hand-list is what kept missing.
+    ``bd`` parses its global options on either side of any word, so
+    ``bd --json delete`` and ``bd delete`` are the same command however the
+    options are interleaved. The reader strips globals from every position,
+    and this enumerates that rather than listing the spellings someone
+    happened to try -- the hand-list is what kept missing.
     """
-    prefixes = (
-        ["config", "set"], ["config", "delete"], ["config", "edit"],
-        ["history", "prune"], ["history", "restore"],
-        ["memories", "forget"], ["sweep"], ["delete"],
-    )
+    verbs = (["delete"], ["prune"], ["sql"], ["rename-prefix"],
+             ["forget"], ["sync"], ["import"])
     forms = []
     for flag in cli_beads.BR_GLOBAL_FLAGS:
         if flag in cli_beads.BR_GLOBAL_VALUE_FLAGS:
-            # Both spellings of a value-taking flag, and both well-formed:
-            # a value-taking flag with NO value consumes the next word, which
-            # is a malformed call br itself refuses.
             forms += [[flag, "/x"], [flag + "=/x"]]
         else:
             forms.append([flag])
@@ -324,12 +312,12 @@ def test_a_global_flag_INSIDE_the_command_words_does_not_bypass():
         forms.append([short])
 
     leaked = []
-    for prefix in prefixes:
+    for prefix in verbs:
         for position in range(len(prefix) + 1):
             for form in forms:
                 argv = list(prefix)
                 argv[position:position] = form
-                argv += ["k", "v"]
+                argv += ["k"]
                 if cli_beads.call_policy_reason(argv, "remote") is None:
                     leaked.append(argv)
     assert not leaked, (
@@ -341,20 +329,19 @@ def test_a_global_flag_INSIDE_the_command_words_does_not_bypass():
 def test_a_global_flag_inside_an_ordinary_command_still_passes():
     """The control for the test above.
 
-    Dropping options everywhere would also be able to drop a VALUE or a
-    subcommand word if the option table were wrong. These are the reads the
-    daemon and the dashboard actually run, with a global option interposed
-    -- a false refusal here takes the board page down for whoever is
-    reaching it over a network.
+    Dropping options everywhere would also be able to drop a VALUE or a verb
+    if the option table were wrong. These are the reads the daemon and the
+    dashboard actually run, with a global option interposed -- a false
+    refusal here takes the board page down for whoever is reaching it over a
+    network.
     """
     ordinary = (
-        ["config", "get"], ["config", "list"], ["config", "schema"],
-        ["history", "list"], ["history", "diff"], ["show"], ["list"],
-        ["update"], ["comments", "add"],
+        ["show"], ["list"], ["update"], ["comments", "add"], ["dep", "list"],
+        ["ready"], ["where"], ["search"],
     )
     for prefix in ordinary:
         for flag in ("--json", "--no-color", "-q", "-vq"):
-            argv = list(prefix) + [flag] + ["k", "v"]
+            argv = list(prefix) + [flag] + ["k"]
             assert cli_beads.call_policy_reason(argv, "remote") is None, argv
             assert cli_beads.call_policy_reason(argv, "local") is None, argv
 
@@ -363,45 +350,32 @@ def test_every_short_global_letter_is_covered():
     """The axis, closed rather than patched.
 
     Three rounds of review found the same shape: a rule written against the
-    forms the author happened to know, with a neighbour left outside. So
-    this asserts the LETTER SET, not a list of spellings — every single-letter
-    form br documents as a boolean must be in it, and every bundle made of
-    those letters must be dropped by the reader.
-
-    ``br --help``'s Options block lists the shorts: ``-v/--verbose``,
-    ``-q/--quiet``, ``-h/--help``, ``-V/--version``. br has no value-taking
-    short global, so a bundle is always made of booleans alone.
+    forms the author happened to know, with a neighbour left outside. So this
+    asserts the LETTER SET, not a list of spellings -- every single-letter
+    form the parser documents as a boolean must be in it, and every bundle
+    made of those letters must be dropped by the reader.
     """
     documented = {"v", "q", "h", "V"}
     assert cli_beads.BR_GLOBAL_SHORT_LETTERS == documented
     for letter in documented:
         assert f"-{letter}" in cli_beads.BR_GLOBAL_SHORT_BOOLEANS
         assert cli_beads.call_subcommand([f"-{letter}", "delete"]) == ("delete",)
-    # Every two-letter bundle, both orders and repeats.
     for a in documented:
         for b in documented:
             bundle = f"-{a}{b}"
             assert cli_beads.call_subcommand([bundle, "delete"]) == ("delete",), bundle
     # A letter outside the set is NOT silently dropped -- that would hide a
-    # subcommand behind a typo. br refuses such a word itself.
+    # verb behind a typo. bd refuses such a word itself.
     assert cli_beads.call_subcommand(["-k", "list"]) == ("-k", "list")
     assert cli_beads.call_subcommand(["-qk", "list"]) == ("-qk", "list")
 
 
-def test_the_global_flag_lists_match_what_br_itself_documents():
-    """The axis, read off br rather than off memory.
+def test_the_global_flag_lists_match_what_the_binaries_document():
+    """The axis, read off the binary rather than off memory.
 
-    Three reviews found the same failure shape: a rule written against the
-    forms the author knew, leaving a neighbour outside. The neighbours are
-    not guessable -- they are whatever ``br --help`` lists -- so this reads
-    that list and compares. A br upgrade that adds a global option, a short,
-    or a value-taking flag fails here instead of quietly opening a way past
-    the policy.
-
-    Skipped (not failed) when br is not installed: the policy is still
-    exercised by the shape tests, and a machine without br cannot answer
-    this question. That is a weaker check, not a false green -- the tests
-    that actually refuse commands run either way.
+    Skipped (not failed) when neither binary is installed: the policy is
+    still exercised by the shape tests, and a machine without one cannot
+    answer this question.
     """
     import re
     import shutil
@@ -418,8 +392,8 @@ def test_the_global_flag_lists_match_what_br_itself_documents():
     shorts = set(re.findall(r"(?<![\w-])-[A-Za-z](?![\w-])", options))
     value_flags = set(re.findall(r"(--[a-z-]+) <[A-Z_]+>", options))
 
-    # bd's globals are read too (claunch-nw6b1; tests/test_beads_bd_globals.py
-    # pins them against ``bd --help``), so br's own are the list minus those.
+    # bd's globals are read too (tests/test_beads_bd_globals.py pins them
+    # against ``bd --help``), so br's own are the list minus those.
     br_longs = set(cli_beads.BR_GLOBAL_FLAGS) - set(cli_beads.BD_GLOBAL_FLAGS)
     assert longs == br_longs, (
         "br documents global options the policy does not read: "
@@ -435,88 +409,28 @@ def test_the_global_flag_lists_match_what_br_itself_documents():
         "the value-taking globals changed: "
         f"{sorted(value_flags ^ br_values)}"
     )
-    # The bundle set follows from the shorts, so a new short opens a new
-    # bundle by definition -- which is why the assertion above is the one
-    # that matters and this is only its restatement.
-    assert cli_beads.BR_GLOBAL_SHORT_LETTERS == {
-        s[1] for s in shorts
-    }, "the bundle letters must be exactly br's documented shorts"
 
 
-def test_every_alias_br_documents_is_normalized():
-    """The third spelling axis, read off br rather than off memory.
+def test_the_alias_table_still_makes_the_normalizer_read_the_real_verb():
+    """``config unset`` is ``config delete``; the normalizer rewrites it.
 
-    ``config unset`` is ``config delete``; ``doctor --fix`` is
-    ``doctor --repair``. br documents both in its own ``--help``. Each was
-    found by someone trying it after the previous one was fixed -- a leading
-    global flag, then a bundled short, then an alias -- so this reads br's
-    list instead of trusting a hand-written one.
-
-    The test walks every subcommand that carries an ``[alias: …]`` line and
-    requires the policy's alias table to know it. A br upgrade that adds one
-    fails here rather than quietly reopening the hole.
+    The verb is refused either way now (neither ``config`` nor ``delete`` is
+    on the allow list), so this no longer measures a policy rule -- it
+    measures that the rewrite still happens, which is what keeps a future
+    alias of an ALLOWED verb from being read as an unknown one.
     """
-    import re
-    import shutil
-    import subprocess
-
-    if shutil.which("br") is None:
-        pytest.skip("br is not installed here; the shape tests still run")
-
-    # The subcommands whose aliases matter to this policy: the ones it
-    # refuses or narrows. Others' aliases cannot open a hole.
-    guarded = ("config", "doctor", "history", "sync", "delete", "memories")
-    documented = {}
-    for cmd in guarded:
-        proc = subprocess.run(["br", cmd, "--help"], capture_output=True, text=True)
-        if proc.returncode != 0:
-            continue
-        # One line at a time, and the alias may be a bare word (`unset`) or a
-        # long flag (`--fix`) -- so the dash is optional. Both mistakes were
-        # in the first version of this parse: `--?` required a dash and
-        # dropped `config unset`, and `\s+` crossed newlines and matched the
-        # word `skeletons` in `doctor --help`'s prose. A parser that finds
-        # the wrong answer is worse than none, so the found set is asserted
-        # non-empty below.
-        for line in proc.stdout.splitlines():
-            found = re.search(r"\[alias: (--?[\w-]+)\]", line)
-            if not found:
-                continue
-            word = line.strip().split()[0]
-            documented[(cmd, found.group(1))] = word
-
-    assert documented, "the alias parse found nothing; br's help changed shape"
-    known_words = {
-        (cmd, alias) for cmd, alias in documented
-        if not alias.startswith("--")
-    }
-    known_flags = {alias for _, alias in documented if alias.startswith("--")}
-
-    missing_words = known_words - set(cli_beads.BR_ALIASES)
-    assert not missing_words, (
-        "br documents word aliases the policy does not normalize: "
-        f"{sorted(missing_words)} -- add them to BR_ALIASES"
-    )
-    assert known_flags <= set(cli_beads.BR_FLAG_ALIASES), (
-        "br documents flag aliases the policy does not normalize: "
-        f"{sorted(known_flags - set(cli_beads.BR_FLAG_ALIASES))} -- add "
-        f"them to BR_FLAG_ALIASES"
-    )
-    # And the normalization actually reaches the refusal, both sides.
-    assert cli_beads.call_policy_reason(["config", "unset", "k"], "remote")
-    assert cli_beads.call_policy_reason(["doctor", "--fix"], "remote")
-    assert cli_beads.call_policy_reason(["config", "unset", "k"], "local") is None
+    assert cli_beads.normalized_for_policy(["config", "unset", "k"]) == (
+        "config", "delete", "k")
+    assert cli_beads.normalized_for_policy(["doctor", "--fix"]) == (
+        "doctor", "--repair")
+    # And a refused verb stays refused whichever spelling arrives.
+    assert cli_beads.call_policy_reason(["config", "unset", "k"]) is not None
+    assert cli_beads.call_policy_reason(["doctor", "--fix"]) is not None
 
 
 @pytest.mark.parametrize("args", LEADING_FLAG_SHAPES)
 def test_a_global_flag_in_front_does_not_smuggle_a_refused_command(args, tmp_path):
-    """The bypass the reviewer found, pinned.
-
-    ``--json delete x`` and ``delete x`` are the same br command. Matching on
-    the literal first word refused one and allowed the other, so this test
-    exists to make that difference fail loudly if the reading ever goes back
-    to ``args[0]``.
-    """
+    """``--json delete x`` and ``delete x`` are the same bd command."""
     remote = FakeRemote()
     board = _board(remote, tmp_path)
     with pytest.raises(cli_beads.BeadsError) as caught:
@@ -541,9 +455,8 @@ def test_a_global_flag_in_front_does_not_block_ordinary_commands(args, tmp_path)
 
 
 def test_the_subcommand_reader_stops_at_the_first_word_that_is_not_a_flag():
-    """Only LEADING globals are dropped. A ``--json`` after the subcommand
-    belongs to that subcommand, and a word after ``--`` is the subcommand by
-    definition."""
+    """Only LEADING globals are dropped. A ``--json`` after the verb belongs
+    to that verb, and a word after ``--`` is the verb by definition."""
     assert cli_beads.call_subcommand(["--json", "delete", "x"]) == ("delete", "x")
     assert cli_beads.call_subcommand(["delete", "--json", "x"]) == (
         "delete", "--json", "x")
@@ -553,66 +466,109 @@ def test_the_subcommand_reader_stops_at_the_first_word_that_is_not_a_flag():
 
 def test_a_value_taking_global_does_not_swallow_the_subcommand():
     """``--db`` takes the NEXT word as its value. Reading it as a boolean
-    would make ``--db delete x`` look like the subcommand ``delete`` -- a
-    false refusal -- and reading a boolean as value-taking would skip past a
-    real subcommand -- a missed one. Both directions are wrong, so the two
-    lists are kept apart and this pins them."""
+    would make ``--db delete x`` look like the verb ``delete`` -- a false
+    refusal -- and reading a boolean as value-taking would skip past a real
+    verb -- a missed one. Both directions are wrong, so the two lists are
+    kept apart and this pins them."""
     assert cli_beads.call_subcommand(["--db", "/x/y.db", "list"]) == ("list",)
     assert cli_beads.call_subcommand(["--lock-timeout", "500", "list"]) == ("list",)
     assert cli_beads.call_subcommand(["--actor", "me", "list"]) == ("list",)
-    # A boolean global consumes only itself.
     assert cli_beads.call_subcommand(["--json", "delete"]) == ("delete",)
 
 
-def test_config_writes_pass_on_the_board_host_and_are_refused_off_it():
-    """The same argv, two sides, two answers -- the whole point of the
-    ``transport`` column.
+# --------------------------------------------------------------------------- #
+# the refused globals -- they change WHICH board the command reaches, or let a
+# write through that the session believes was stopped
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("flag", ["--global", "--sandbox"])
+def test_a_board_switching_global_is_refused_before_the_verb_is_read(flag):
+    """``bd --sandbox delete x`` deleted an issue for real.
 
-    A person running ``claunch beads config set`` in the checkout that owns
-    the board is the board's host configuring itself; that has always been
-    allowed and still is. The same call arriving with a remote transport is
-    the case the policy names. Both halves are asserted here because the
-    permissive half alone passes with the column deleted, and the refusing
-    half alone passes with a rule that breaks local use.
+    The normalizer drops every global option -- correct for reading WHICH
+    command this is, wrong for these, which the normalizer must not be
+    allowed to hide.
+
+    ``--global`` names a different database. ``--sandbox`` suppresses Dolt's
+    auto-PUSH and nothing else: measured on 1.3.4, ``bd --sandbox delete <id>
+    --force`` exits 0 and the row is gone, and ``assign``/``priority``/``tag``
+    /``note`` likewise change the row. So a sandboxed write lands in the real
+    board and its remote never hears of it.
+
+    ``--readonly`` is deliberately NOT here -- see
+    ``test_readonly_is_left_to_bd_because_bd_refuses_the_write_itself``. bd
+    refuses that write itself, ahead of this policy, in words that name the
+    operation.
     """
-    argv = ["config", "set", "status.custom", "in_ready:active"]
-    assert cli_beads.call_policy_reason(argv, "local") is None
-    assert cli_beads.call_policy_reason(argv) is None, (
-        "the default must stay 'local': a shell is a person's own checkout"
-    )
-    refused = cli_beads.call_policy_reason(argv, "remote")
-    assert refused is not None and "configuration" in refused
-
-    for other in (["config", "delete", "status.custom"], ["config", "edit"]):
-        assert cli_beads.call_policy_reason(other, "local") is None, other
-        assert cli_beads.call_policy_reason(other, "remote") is not None, other
-
-    # Reads are not restricted anywhere: hiding a board's configuration from
-    # a remote caller would hide the very thing this rule is about.
-    for read in (["config", "get", "output.format"], ["config", "list"],
-                 ["config", "schema"], ["config", "path"]):
-        assert cli_beads.call_policy_reason(read, "remote") is None, read
+    reason = cli_beads.call_policy_reason([flag, "list"])
+    assert reason is not None
+    assert flag in reason
+    # And it is the GLOBAL that is named, not the verb behind it: the message
+    # must not claim ``list`` was refused when ``list`` is allowed.
+    assert "list" not in reason
 
 
-def test_an_erasure_entry_ignores_the_transport():
-    """``delete`` is not a configuration write.
+def test_a_board_switching_global_in_any_position_is_refused():
+    """Position does not matter -- the check reads every word.
 
-    A board behind a network is still a board, and erasing it is no more
-    acceptable from across the wire than from beside it. If the transport
-    column ever leaked into these rows, one side would start letting a
-    delete through.
+    ``bd list --sandbox`` and ``bd --sandbox list`` are one command to bd (the
+    flag is persistent), and ``--db=x --global`` reaches the global board.
     """
-    for args in (["delete", "cl-a"], ["sweep"], ["memories", "forget", "k"]):
-        assert cli_beads.call_policy_reason(args, "local") is not None, args
-        assert cli_beads.call_policy_reason(args, "remote") is not None, args
+    for argv in (["--global", "list"], ["list", "--global"],
+                 ["--sandbox", "delete", "x"], ["delete", "x", "--sandbox"],
+                 ["--sandbox=1", "create", "--title", "t"],
+                 ["--db", "/x", "--global", "list"]):
+        assert cli_beads.call_policy_reason(argv) is not None, argv
+
+
+def test_readonly_is_left_to_bd_because_bd_refuses_the_write_itself():
+    """``--readonly`` is not ours to refuse: bd already does.
+
+    Measured on 1.3.4: ``bd --readonly create`` exits 1 with ``operation
+    'create' is not allowed in read-only mode`` and no row is written. That
+    refusal stands ahead of this policy, so the two need not agree -- and
+    refusing ``--readonly`` reads here would also stop the READ commands,
+    moving a clear failure to a place nobody can act on."""
+    assert cli_beads.call_policy_reason(["--readonly", "list"]) is None
+    assert cli_beads.call_policy_reason(["--readonly", "create", "--title", "t"]) is None
+
+
+# --------------------------------------------------------------------------- #
+# the flags of an allowed verb that change what it does
+# --------------------------------------------------------------------------- #
+def test_init_allows_the_first_init_and_refuses_the_destructive_flags():
+    """``init`` is the reason the flag table exists.
+
+    ``bd init --force`` (and ``--reinit-local``, ``--destroy-token``,
+    ``--discard-remote``) destroy a board that is already there; ``bd`` ships
+    a whole command (``init-safety``) to explain them, which is how
+    destructive they are. The bare verb and the ``--prefix`` form are how a
+    board is first made and must stay allowed.
+    """
+    assert cli_beads.call_policy_reason(["init", "--prefix", "p"]) is None
+    assert cli_beads.call_policy_reason(["init"]) is None
+    for flag in ("--force", "--reinit-local", "--destroy-token",
+                 "--discard-remote", "--server"):
+        assert cli_beads.call_policy_reason(["init", flag]) is not None, flag
+    # The flag is matched as a word, so ``--force=true`` is refused too.
+    assert cli_beads.call_policy_reason(["init", "--force=true"]) is not None
+
+
+def test_a_refused_flag_does_not_refuse_the_verb_that_does_not_own_it():
+    """The flags belong to ``init``, not to every verb.
+
+    ``--force`` is also a real ``bd create``/``delete`` flag. Refusing it on
+    every verb would refuse a legitimate ``create --force`` (used when the
+    prefix does not match the database), which is why the rule carries its
+    verb.
+    """
+    assert cli_beads.call_policy_reason(["create", "--title", "t", "--force"]) is None
 
 
 # --------------------------------------------------------------------------- #
 # the operation vocabulary — the column a remote backend calls
 # --------------------------------------------------------------------------- #
 def test_the_operation_column_actually_refuses():
-    """The table says it holds two vocabularies; this is the second one
-    biting.
+    """The table holds two vocabularies; this is the second one biting.
 
     Before this, ``operation`` was read only to filter the advertised
     capability list, so a remote backend naming ``issues.sweep`` had no
@@ -621,218 +577,35 @@ def test_the_operation_column_actually_refuses():
     assert cli_beads.call_policy_operation_reason("issues.sweep")
     assert cli_beads.call_policy_operation_reason("issues.delete")
     assert cli_beads.call_policy_operation_reason("memories.forget")
-    assert cli_beads.call_policy_operation_reason("config.set")
     assert cli_beads.call_policy_operation_reason("issues.list") is None
     assert cli_beads.call_policy_operation_reason("comments.add") is None
 
 
-def test_the_two_columns_cannot_disagree():
-    """Every entry answers by operation and by argv, from the same row.
+def test_the_operation_list_names_what_the_relay_actually_sends():
+    """Read off ``daemon/beads_relay.py``'s ``OPERATIONS`` table, not guessed.
 
-    A row added with a name in one column only is a rule that bites on one
-    path; this fails on it rather than waiting for a remote backend to be
-    written and to find the hole.
-
-    A row that carries ``flags`` is measured with one of its flags attached,
-    because its argv prefix alone is a command the policy means to allow
-    (``br sync`` is how claunch rebuilds a board; only ``--rebuild`` is
-    refused).
+    A name the relay sends but the policy omits is a real read the daemon
+    refuses -- the same failure the old deny list had, in the other
+    direction. This is the assertion that catches it.
     """
-    for rule in cli_beads.BOARD_CALL_POLICY:
-        by_operation = cli_beads.call_policy_operation_reason(rule["operation"])
-        assert by_operation is not None, rule["operation"]
-        argv = list(rule["argv"]) + list(rule.get("flags") or ())
-        by_argv = cli_beads.call_policy_reason(argv, "remote")
-        assert by_argv is not None, (
-            f"{rule['operation']} names {rule['argv']} "
-            f"{'with ' + str(rule.get('flags')) if rule.get('flags') else ''}"
-            f" but argv does not refuse it"
+    from claude_launcher.daemon import beads_relay
+
+    for operation in beads_relay.OPERATIONS:
+        assert cli_beads.call_policy_operation_reason(operation) is None, (
+            f"the relay sends {operation!r} and the policy refuses it"
         )
-        # And the bare prefix on its own must NOT be refused when flags
-        # narrow the rule -- otherwise the narrow rule is really a broad one
-        # and the "legitimate sync" it exists to spare is blocked anyway.
-        if rule.get("flags"):
-            assert cli_beads.call_policy_reason(rule["argv"], "remote") is None, (
-                f"{rule['operation']} refuses its own bare prefix; "
-                f"claunch's rebuild of a board is blocked by it"
-            )
 
 
 # --------------------------------------------------------------------------- #
-# the destructive verbs beside the four -- measured, then scoped in or out
-# --------------------------------------------------------------------------- #
-def test_history_prune_is_refused_because_it_removes_the_way_back():
-    """``history prune --keep 0`` deletes every backup, and a backup is the
-    only thing ``delete``'s tombstone story has to restore from.
-
-    Measured on br 0.7.1: ``br history prune --keep 100`` is the default and
-    ``--keep 0`` is accepted, printing ``Pruned 1 backup(s)``. That is
-    erasure, so it is refused on BOTH sides like ``delete`` -- a board behind
-    a network is still a board.
-    """
-    for args in (["history", "prune"], ["history", "prune", "--keep", "0"],
-                 ["history", "prune", "--older-than", "0"]):
-        assert cli_beads.call_policy_reason(args, "local") is not None, args
-        assert cli_beads.call_policy_reason(args, "remote") is not None, args
-
-
-def test_history_restore_is_refused_off_host_and_allowed_on_it():
-    """The recovery side of the same story.
-
-    ``history restore`` overwrites the database from a backup -- exactly how
-    a mistaken delete is undone, so refusing it outright would refuse the
-    recovery. Off-host it is replacing the host's database, which is the
-    host's own act.
-    """
-    assert cli_beads.call_policy_reason(["history", "restore", "b1"], "local") is None
-    assert cli_beads.call_policy_reason(["history", "restore", "b1"], "remote") is not None
-    # Reads around it stay allowed everywhere.
-    for read in (["history", "list"], ["history", "diff", "b1"]):
-        assert cli_beads.call_policy_reason(read, "local") is None, read
-        assert cli_beads.call_policy_reason(read, "remote") is None, read
-
-
-def test_doctor_repair_is_refused_off_host_but_diagnosis_is_not():
-    """``br doctor`` is DIAGNOSTICS; only its repair modes write.
-
-    Measured on br 0.7.1: a bare ``br doctor`` and ``br doctor --json``
-    write nothing and exit 1 for "findings present; --repair not
-    requested". Refusing the whole subcommand off-host -- the first version
-    of this rule -- took away a remote caller's ability to ask why its board
-    is unhealthy, which is the question that precedes a bad write rather
-    than following one. So the rule narrows to the writing shapes, like
-    ``sync``.
-
-    ``undo`` is a subcommand rather than a flag, and ``doctor explain undo``
-    is a read that merely NAMES it -- both facts are asserted here because
-    matching a subcommand anywhere in the argv would refuse that read.
-    """
-    reads = (["doctor"], ["doctor", "--json"], ["doctor", "health"],
-             ["doctor", "capabilities"], ["doctor", "ls"],
-             ["doctor", "explain", "x"], ["doctor", "explain", "undo"],
-             ["doctor", "robot-docs"])
-    for read in reads:
-        assert cli_beads.call_policy_reason(read, "local") is None, read
-        assert cli_beads.call_policy_reason(read, "remote") is None, read
-
-    writes = (["doctor", "--repair"], ["doctor", "--repair=true"],
-              ["doctor", "-v", "--repair"], ["doctor", "--repair-indexes"],
-              ["doctor", "undo"], ["doctor", "undo", "latest"],
-              ["doctor", "--json", "undo"], ["doctor", "migrate-schema"])
-    for write in writes:
-        # Allowed on the board's own host (a person repairing their board),
-        # refused across the network.
-        assert cli_beads.call_policy_reason(write, "local") is None, write
-        assert cli_beads.call_policy_reason(write, "remote") is not None, write
-
-
-def test_sync_is_refused_by_flag_not_by_subcommand():
-    """The narrowest of the four, and the one that had to be checked by hand.
-
-    claunch itself runs ``br sync --import-only`` to rebuild a board from its
-    tracked JSONL (:func:`cli_beads.create_board`, and ``init_board``'s
-    path). Refusing the subcommand would refuse the daemon's own recovery.
-    ``--rebuild`` is the variant that treats the JSONL as authoritative and
-    removes database entries the JSONL lacks, so the flag is what is refused.
-
-    Both spellings of the flag are matched because br accepts both.
-    """
-    assert cli_beads.call_policy_reason(["sync", "--import-only"], "local") is None
-    assert cli_beads.call_policy_reason(["sync", "--import-only"], "remote") is not None
-    assert cli_beads.call_policy_reason(["sync", "--rebuild"], "remote") is not None
-    assert cli_beads.call_policy_reason(
-        ["sync", "--import-only", "--skip-invalid-records"], "remote") is not None
-    # The bare subcommand and its export/read modes stay open: they are how
-    # a board is written out, not how it is replaced.
-    assert cli_beads.call_policy_reason(["sync", "--flush-only"], "remote") is None
-    assert cli_beads.call_policy_reason(["sync", "--status"], "remote") is None
-    assert cli_beads.call_policy_reason(["sync", "--witness"], "remote") is None
-
-
-def test_sync_apply_is_refused_because_it_commits_the_plan():
-    """The reviewed modes are read-only UNTIL ``--apply``.
-
-    br's own help: "Apply a reviewed reconciliation or migration plan
-    transactionally ... Without this flag, reviewed migration/reconciliation
-    modes only print their dry-run plan." So the dry run is legitimate off
-    host and the apply is not -- the same split ``--import-only`` has, one
-    level further in.
-    """
-    for dry in (["sync", "--reconcile-additive"],
-                ["sync", "--reconcile"],
-                ["sync", "--migrate-source-repo-path", "/p"],
-                ["sync", "--reconcile", "--dry-run"]):
-        assert cli_beads.call_policy_reason(dry, "remote") is None, dry
-        assert cli_beads.call_policy_reason(dry, "local") is None, dry
-    for apply in (["sync", "--reconcile-additive", "--apply"],
-                  ["sync", "--reconcile", "--apply", "--expect-plan-sha256", "x"],
-                  ["sync", "--migrate-source-repo-path", "/p", "--apply"],
-                  ["sync", "--apply"]):
-        assert cli_beads.call_policy_reason(apply, "remote") is not None, apply
-        assert cli_beads.call_policy_reason(apply, "local") is None, apply
-
-
-def test_the_help_alias_is_refused_like_the_flag_it_aliases():
-    """``--fix`` is ``--repair``.
-
-    br documents it as ``[alias: --fix]`` right on the ``--repair`` option.
-    A rule keyed on ``--repair`` alone let the alias through -- which is the
-    fourth spelling of the same hole (global flag, bundled short, subcommand
-    alias, flag alias), so the normalization table closes all of them rather
-    than adding one more name to one more rule.
-    """
-    assert cli_beads.call_policy_reason(["doctor", "--fix"], "remote") is not None
-    assert cli_beads.call_policy_reason(["doctor", "--fix=true"], "remote") is not None
-    assert cli_beads.call_policy_reason(["doctor", "--repair"], "remote") is not None
-    # And --fix alone is still a plain word to a read.
-    assert cli_beads.call_policy_reason(["show", "--fix"], "remote") is None
-
-
-def test_a_glued_alias_the_parser_rejects_needs_no_refusal():
-    """``config unset=k`` is not a ``config delete``, and br says so.
-
-    The alias table keys on whole words, so ``unset=k`` does not normalize.
-    That surface hole is harmless: br parses ``config`` subcommands as
-    separate words and rejects the glued form as ``unrecognized subcommand``
-    (measured on 0.7.1), so the call never reaches the write. Pinned here so
-    a later reader does not "fix" it by splitting on ``=`` and accidentally
-    start refusing ``config get k=v``-shaped reads.
-    """
-    assert cli_beads.call_policy_reason(["config", "unset=k"], "remote") is None
-    # The word forms do normalize, so the alias axis itself is still closed.
-    assert cli_beads.call_policy_reason(["config", "unset", "k"], "remote") is not None
-
-
-def test_the_narrow_rules_do_not_touch_the_ordinary_commands():
-    """The direction the erasure tests cannot measure: a rule that refuses
-    too much passes every "it was refused" test.
-
-    Every command the daemon and the dashboard actually run, on the remote
-    side where the narrow rules are live. A false refusal here would take
-    the board page down for whoever is reaching it over a network.
-    """
-    ordinary = (
-        ["list"], ["show", "x"], ["comments", "add", "x", "-m", "y"],
-        ["update", "x", "--status", "open"], ["close", "x"],
-        ["dep", "add", "a", "b"], ["dep", "list", "x"], ["create", "--title", "t"],
-        ["config", "get", "k"], ["config", "list"], ["config", "schema"],
-        ["config", "path"], ["history", "list"], ["history", "diff", "b"],
-    )
-    for args in ordinary:
-        assert cli_beads.call_policy_reason(args, "local") is None, args
-        assert cli_beads.call_policy_reason(args, "remote") is None, args
-
-
-# --------------------------------------------------------------------------- #
-# the transport exception — the shell path
+# the shell path
 # --------------------------------------------------------------------------- #
 def test_the_shell_path_refuses_before_resolving_a_board(tmp_path, monkeypatch):
-    """``claunch beads delete`` never reaches ``br``.
+    """``claunch beads delete`` never reaches ``bd``.
 
     ``cli_beads.run`` passes the caller's own words straight through
     (``argparse.REMAINDER``), so without this check ``claunch beads delete
     <id>`` had nothing in its way. The runner is replaced with one that
-    records, so "refused" means "forked nothing" rather than "br said no".
+    records, so "refused" means "forked nothing" rather than "bd said no".
     """
     forked = []
 
@@ -855,46 +628,17 @@ def test_the_shell_path_refusal_names_the_same_site():
     """One message, both doors. A reader who sees a refusal in a log should
     not have to work out which entry point produced it."""
     with pytest.raises(cli_beads.BeadsError) as caught:
-        cli_beads.check_call_policy(["sweep"])
+        cli_beads.check_call_policy(["delete"])
     assert cli_beads.CALL_POLICY_SITE in str(caught.value)
 
 
 # --------------------------------------------------------------------------- #
 # the transport exception — the daemon path
 # --------------------------------------------------------------------------- #
-def test_a_remote_board_never_receives_a_config_write(tmp_path):
-    """``config set`` on a remote board is refused BEFORE the backend runs.
-
-    This is the case the first version of this policy missed: skipping the
-    automatic ``ensure`` meant a *caller's* ``config set`` still reached the
-    tracker. Measured the only way that distinguishes the two implementations
-    -- the backend's ``run`` never sees the argv -- because a fake backend
-    would happily accept it.
-
-    The local control is in this test rather than in its own because the two
-    halves must hold at once: a rule that refuses centrally would break the
-    board host's own configuration.
-    """
-    for verb in (["config", "set", "status.custom", "x"],
-                 ["config", "delete", "status.custom"],
-                 ["config", "edit"]):
-        remote = FakeRemote()
-        with pytest.raises(cli_beads.BeadsError) as caught:
-            asyncio.run(_board(remote, _populated(tmp_path)).br(tmp_path, list(verb)))
-        assert "configuration" in str(caught.value) or "can edit" in str(caught.value)
-        assert remote.runs == [], f"{verb} reached the backend: {remote.runs}"
-
-        local = FakeLocal()
-        asyncio.run(_board(local, _populated(tmp_path)).br(tmp_path, list(verb)))
-        assert len(local.runs) == 1, f"{verb} was blocked on the board's own host"
-
-
 def test_a_remote_board_does_not_declare_statuses_but_still_reads(tmp_path):
-    """The ``config.set`` exception, measured where it happens.
+    """The status declaration is skipped on a remote backend, and that is a
+    SKIP rather than a raise.
 
-    A remote backend must not write the board's configuration -- the host
-    already has a policy and a process across a network has no claim on it.
-    So ``ensure`` is never called. But this must be a SKIP, not a raise:
     :meth:`Board._ensure_policy` runs in front of every ``br`` call, and
     raising there would take every read and write down with the one command
     it means to refuse. The test therefore asserts both halves at once --
@@ -927,9 +671,9 @@ def test_a_local_board_does_declare_statuses(tmp_path):
 class FakeSilent:
     """A backend that forgot to declare ``transport``.
 
-    This is what step 3's ``RemoteBackend`` looks like on the day someone
-    writes it from the method list and misses the class attribute. The
-    question these tests answer is which way that omission falls.
+    This is what a ``RemoteBackend`` looks like on the day someone writes it
+    from the method list and misses the class attribute. The question these
+    tests answer is which way that omission falls.
     """
 
     def __init__(self):
@@ -959,9 +703,8 @@ def test_a_backend_that_does_not_declare_its_transport_is_refused():
 
     The permissive default would be ``"local"``, and what that means in
     practice is that a remote backend someone forgot to annotate gets to
-    write another host's board configuration -- a policy whose whole purpose
-    is "not from across the network" failing open on exactly the backend it
-    was written for. Refusing puts the omission where its author sees it.
+    write another host's board configuration. Refusing puts the omission
+    where its author sees it.
     """
     with pytest.raises(cli_beads.BeadsError) as caught:
         _board(FakeSilent(), "/repo")
@@ -972,13 +715,7 @@ def test_a_backend_that_does_not_declare_its_transport_is_refused():
 
 
 def test_a_transport_that_is_not_one_of_the_two_is_refused():
-    """A typo must not land in the permissive branch either.
-
-    ``"Remote"`` or ``"http"`` is neither ``"local"`` nor the value the
-    remote entries name, so a naive implementation would treat it as local
-    and let the write through -- the same fail-open shape, arrived at by a
-    different mistake.
-    """
+    """A typo must not land in the permissive branch either."""
     class Misspelt(FakeSilent):
         transport = "Remote"
 
@@ -999,7 +736,7 @@ def test_the_declared_transport_is_what_the_board_reads(tmp_path):
     assert len(silent.runs) == 1
 
 
-def test_a_remote_writes_are_not_blocked_by_the_skip(tmp_path):
+def test_a_remote_write_is_not_blocked_by_the_skip(tmp_path):
     """The other half of "not a gate": a remote ``update`` must still run.
 
     Reading is the easy case. A write is what would break first if the skip
@@ -1028,16 +765,27 @@ def test_advertised_capabilities_are_filtered_through_the_policy():
     assert asserted == {"issues.list", "issues.show"}
 
 
-def test_hiding_is_not_the_same_as_refusing():
-    """Everything not refused passes through untouched.
+def test_an_uncatalogued_capability_is_dropped_with_the_allow_list():
+    """The shape changed with the allow list, and this pins the new one.
 
-    This is a filter, not a second opinion about the tracker: a capability
-    claunch has no policy about is reported exactly as the tracker reported
-    it. An implementation that returned a fixed allow-list instead would
-    quietly drop every future capability nobody had thought about yet.
+    Under the DENY list an unknown name passed through -- "the tracker says
+    it can do this and we have no rule against it". Under the ALLOW list the
+    same name is refused by :func:`cli_beads.call_policy_operation_reason`,
+    which is the single answer the RELAY also reads; advertising it would be
+    a claim that breaks on use, which is the opposite of what this filter is
+    for.
+
+    The cost is real and named: a genuine new ``bd serve`` operation is
+    hidden until it is added to the allow list -- and that is the same edit
+    that makes it callable, so a board and the daemon cannot disagree about
+    it.
     """
-    passed = {"issues.list", "issues.create", "comments.add", "some.future"}
+    passed = {"issues.list", "context"}
     assert beads_mod.exposed_capabilities(passed) == passed
+    # The known-bad half still works in the same call.
+    assert beads_mod.exposed_capabilities(
+        passed | {"some.future"}
+    ) == passed
 
 
 def test_board_capabilities_reports_the_intersection(tmp_path):
@@ -1055,19 +803,16 @@ def test_board_capabilities_reports_the_intersection(tmp_path):
 def test_the_landing_helpers_third_entry_point_also_consults_the_policy(
     tmp_path, monkeypatch
 ):
-    """``cflow/landing.py`` forks ``br`` itself.
+    """``cflow/landing.py`` forks the tracker itself.
 
     There are three ways this codebase reaches a board: ``Board.br``,
     ``cli_beads.run``, and ``cflow.landing._board_rows``, which builds its
     own argv and calls ``subprocess``. The first two consult the policy; the
     third did not, so "the refusal is in one place" was true of two places.
-    Its callers pass a hard-coded ``list`` today, so nothing could go wrong
-    yet -- which is exactly the kind of gap that becomes real when someone
-    later widens the helper.
 
     Measured, not asserted from the reading: the subprocess is replaced with
-    one that records, so a return of ``None`` alone would not prove anything
-    (the helper answers ``None`` for half a dozen reasons).
+    one that records, so ``None`` alone would not prove anything (the helper
+    answers ``None`` for half a dozen reasons).
     """
     from claude_launcher.cflow import landing
 
@@ -1084,7 +829,7 @@ def test_the_landing_helpers_third_entry_point_also_consults_the_policy(
     (tmp_path / ".beads").mkdir()
     (tmp_path / ".beads" / "beads.db").write_bytes(b"")
     monkeypatch.setattr(landing.subprocess, "run", counting)
-    monkeypatch.setattr(landing.shutil, "which", lambda name: "/usr/bin/br")
+    monkeypatch.setattr(landing.shutil, "which", lambda name: "/usr/bin/bd")
 
     class Ref:
         root = str(tmp_path)
@@ -1094,6 +839,7 @@ def test_the_landing_helpers_third_entry_point_also_consults_the_policy(
 
     monkeypatch.setattr(cli_beads, "resolve", lambda repo: Ref())
     monkeypatch.setattr(cli_beads, "ensure_policy", lambda d: False)
+    monkeypatch.setattr(cli_beads, "declaration_commands", lambda ref, runner: [])
 
     assert landing._board_rows(str(tmp_path), ["delete", "cl-a"]) is None
     assert forked == [], f"the third door forked: {forked}"

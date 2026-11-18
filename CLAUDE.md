@@ -27,14 +27,13 @@
 ## 일감의 정본은 beads다
 
 - 세션이 한 회차를 쓸 일, 다른 세션·회차로 넘어갈 일은 이슈로 존재한다. 호출은
-  항상 `claunch beads <br 인자>` — 워크트리에서도 저장소 루트의 보드 하나를 쓴다.
+  항상 `claunch beads <bd 인자>` — 워크트리에서도 저장소 루트의 보드 하나를 쓴다
+  (`.beads/embeddeddolt/` 디렉터리다, SQLite 파일이 아니다).
 - **`.beads/issues.jsonl`을 직접 고치는 것은 금지다.** 보드의 실체는
   `.beads/beads.db`이고 jsonl은 그것을 내보낸 산출물이다. 손으로 쓴 줄은 DB에
-  들어가지 않는다. 다음에 어느 세션이든 `claunch beads sync --flush-only`를
+  들어가지 않는다. 다음에 어느 세션이든 `bd export -o .beads/issues.jsonl`을
   돌리면 DB 내용이 그 파일을 덮어쓰고, 손으로 쓴 내용은 에러도 경고도 없이
-  사라진다. 반대로 jsonl에만 있고 DB에 없는 이슈가 생기면 export의 stale 가드가
-  걸려 그 저장소의 flush가 전부 멈춘다. Edit·Write·`sed -i`·리다이렉션 어느
-  것으로도 그 파일에 쓰지 않는다. 이 저장소는 그 파일을 git에 추적하지 않는다
+  사라진다. Edit·Write·`sed -i`·리다이렉션 어느 것으로도 그 파일에 쓰지 않는다. 이 저장소는 그 파일을 git에 추적하지 않는다
   (`.beads/.gitignore`) — 디스크의 사본은 데몬과 세션이 보드를 쓸
   때마다 갱신되는 로컬 내보내기이고, `git add -f`로 다시 추적에 올리지 않는다.
 - 누가 만들고 누가 상태를 옮기는지는 워크플로 정본(improv-worker/leader/mid의

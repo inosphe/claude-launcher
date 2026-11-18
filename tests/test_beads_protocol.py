@@ -311,7 +311,10 @@ def test_the_leader_owns_the_board_lifecycle(layer):
     # merge itself.
     sweep = wf.steps["sweep"].instructions
     assert "claunch beads close" in sweep
-    assert "sync --flush-only" in sweep
+    # What carries the board's writes out to the export file. It was
+    # ``br sync --flush-only``; on bd it is an explicit export, measured on
+    # 1.3.4 to be the only thing that writes ``issues.jsonl``.
+    assert "bd export -o .beads/issues.jsonl" in sweep
     assert "chore(beads)" in sweep
     assert "chore(beads)" in wf.steps["sweep"].done_when
     assert "claunch beads close" not in wf.steps["integrate"].instructions
@@ -491,9 +494,12 @@ def test_every_layer_forbids_editing_the_export_file(layer):
             continue
         block = _flat(_block(path))
         assert "`.beads/issues.jsonl`을 직접 고치는 것은 금지다" in block
-        assert "sync --flush-only" in block          # what overwrites it
-        assert "stale 가드" in block                 # what the reverse breaks
-        assert "sed -i" in block                     # the shell spelling too
+        # What overwrites a hand-written line. It was `br sync --flush-only`;
+        # on bd the export is an explicit command, so the danger is named by
+        # the export that replaces the file.
+        assert "다음 export가 그 파일을" in block
+        assert "bd import -i" in block              # what the reverse breaks
+        assert "sed -i" in block                    # the shell spelling too
 
 
 def test_the_mesh_skill_forbids_it_in_the_layer_every_session_reads():
@@ -504,8 +510,11 @@ def test_the_mesh_skill_forbids_it_in_the_layer_every_session_reads():
 
     md = mesh_install.SKILL_MD
     assert "Never write to `.beads/issues.jsonl` yourself." in md
-    assert "claunch beads sync --flush-only" in md
-    assert "stale guard" in md
+    # The command that overwrites a hand-written line. It was
+    # ``claunch beads sync --flush-only`` under br; on bd the export is
+    # ``bd export -o .beads/issues.jsonl``.
+    assert "bd export -o .beads/issues.jsonl" in md
+    assert "overwrites the file from the database" in md
 
 
 def test_the_packaged_stances_know_a_record_has_a_home():

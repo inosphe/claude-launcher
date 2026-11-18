@@ -247,8 +247,10 @@ def test_readiness_uses_the_real_query_not_healthz(bd):
 def test_sweep_is_refused_before_a_request_is_composed(bd, monkeypatch):
     """Line 5: the call policy's entries never reach bd.
 
-    The pool of refused operations is :data:`cli_beads.BOARD_CALL_POLICY`, and
-    the relay reads it -- one policy, not a second list that can drift.
+    The pool of allowed operations is :data:`cli_beads.BOARD_CALL_ALLOWED_OPERATIONS`,
+    and the relay reads it -- one policy, not a second list that can drift.
+    ``issues.sweep`` is outside it, and with the table an ALLOW list that is
+    what "refused" means: absent.
 
     ``sweep`` is registered in the relay's operation table for this test, so
     the ONLY thing that can refuse it is the policy check. Without that, the

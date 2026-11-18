@@ -142,11 +142,19 @@ class FakeBr:
             rows = list(self.issues.values())
             if "--priority" in opts:
                 rows = [r for r in rows if r.get("priority") == int(opts["--priority"])]
-            # `--status` is repeatable and the real br ORs the values; a
-            # comma-joined single value matches nothing, which is the bug
-            # claunch-beads-list-comma-status-tmh records, so the fake is
-            # literal about it and only ever matches whole values.
-            wanted = _opts_all(rest, "--status")
+            # ``--status`` follows **bd**'s semantics, because bd is the
+            # binary this code runs (claunch-06xx6). Measured on 1.3.4:
+            #   bd list --status open --status closed --all  -> only closed
+            #   bd list --status open,closed --all           -> both
+            # so a repeated flag keeps only the LAST value, and the comma
+            # form is the only multi-status filter. The fake used to model
+            # br's OR, which made the daemon's repeated-flag argv look right
+            # on a board it would silently narrow. cli_beads.plan joins the
+            # repeated form before the binary sees it, so what reaches here
+            # is normally one comma value.
+            wanted = []
+            for value in _opts_all(rest, "--status"):
+                wanted = [p.strip() for p in value.split(",") if p.strip()]
             if wanted:
                 rows = [r for r in rows if r.get("status") in wanted]
             elif "--all" not in rest:
@@ -165,6 +173,34 @@ class FakeBr:
                 "issues": rows, "total": total,
                 "offset": offset, "limit": limit,
             }), ""
+        if cmd == "count":
+            # ``bd count --json`` -> ``{"count": N, "schema_version": 1}``
+            # (measured on 1.3.4), and it is NOT the same filter language
+            # ``list`` speaks:
+            #
+            #   --status open --status closed   list 1 / count 1  (last wins)
+            #   --status open,closed            list 4 / count 0  (!!!)
+            #   --status open                   list 3 / count 3
+            #
+            # So the fake matches a comma value against NOTHING, which is
+            # what bd does -- a fake that ORed it would let the daemon's
+            # total ship at 0 while every test stayed green.
+            # ``--all`` is not accepted here (bd: rc=1 "unknown flag"), and
+            # its default range is the whole board.
+            if "--all" in rest:
+                return 1, "", "unknown flag: --all"
+            opts = _opts(rest)
+            rows = list(self.issues.values())
+            if "--priority" in opts:
+                rows = [r for r in rows if r.get("priority") == int(opts["--priority"])]
+            for value in _opts_all(rest, "--status"):
+                if "," in value:
+                    return 0, json.dumps(
+                        {"count": 0, "schema_version": 1}), ""
+                rows = [r for r in rows if r.get("status") == value]
+            if "--assignee" in opts:
+                rows = [r for r in rows if r.get("assignee") == opts["--assignee"]]
+            return 0, json.dumps({"count": len(rows), "schema_version": 1}), ""
         if cmd == "show":
             i = self.issues.get(rest[0])
             return (0, json.dumps([i]), "") if i else (1, "", f"no issue {rest[0]}")
@@ -216,8 +252,13 @@ class FakeBr:
                 return 0, json.dumps({"ok": True}), ""
             return 1, "", f"fake br has no dep {rest[0]}"
         if cmd == "comments":
-            if rest[0] == "list":
-                return 0, json.dumps(self.comments.get(rest[1], [])), ""
+            # bd spells the READ as ``comments <id>`` and the WRITE as
+            # ``comments add <id> <text>`` -- there is no ``comments list``
+            # (measured: rc=1 on bd 1.3.4). The daemon composes ``comments
+            # <id>`` since claunch-06xx6; a fake that still says ``list``
+            # crashes on ``rest[2]`` for the read.
+            if rest[0] != "add":
+                return 0, json.dumps(self.comments.get(rest[0], [])), ""
             iid, text = rest[1], rest[2]
             if iid not in self.issues:
                 return 1, "", f"no issue {iid}"
@@ -547,7 +588,7 @@ def test_every_br_call_names_the_board_and_stamps_the_actor(repo):
             "why": "minted from the opening task",
         }
         create = br.calls[-1]
-        assert create[:5] == ["br", "--db", str(repo / ".beads" / "beads.db"), "--actor", "s3"]
+        assert create[:5] == ["bd", "--db", str(repo / ".beads" / "beads.db"), "--actor", "s3"]
         assert create[5:7] == ["create", "Build the widget"]
         assert "--json" in create
 
@@ -1355,7 +1396,10 @@ def test_stream_sort_direction_and_cache_are_separate(repo, field):
         for direction in ("asc", "desc"):
             await board.stream_view([], [str(repo)], sort=field, direction=direction)
             listing = [c for c in br.calls if "list" in c][-1]
-            assert listing[listing.index("--sort") + 1] == field
+            # the page API names sorts ``updated_at``/``created_at``; bd
+            # spells them ``updated``/``created`` (PAGE_SORT_ALIASES).
+            assert listing[listing.index("--sort") + 1] == {
+                "updated_at": "updated", "created_at": "created"}.get(field, field)
             assert ("--reverse" in listing) == (
                 (direction == "asc") == (field in {"created_at", "updated_at"})
             )
@@ -1433,8 +1477,11 @@ def test_a_page_is_a_page_of_what_the_filter_shows(repo):
         # counts pages with -- three open, not five on the board.
         assert entry["total"] == 3 and view["total"] == 3
         listing = [c for c in br.calls if "list" in c][-1]
+        # bd takes the multi-status filter as ONE comma value (``--status=a,b``);
+        # repeating the flag keeps only the last value, which is the silent
+        # narrowing the join exists to prevent (cli_beads.join_status_values).
         assert _opts_all(listing, "--status") == [
-            "open", "in_ready", "in_progress", "in_review", "blocked",
+            "open,in_ready,in_progress,in_review,blocked",
         ]
 
         board.invalidate(repo)

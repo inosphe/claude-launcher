@@ -1,5 +1,5 @@
 ---
-title: Beads board (br · bv)
+title: Beads board (bd · bv)
 description: 이 워크스페이스의 beads 보드를 claunch beads로 읽고 쓰는 규칙, bv로 다음 일감을 고르는 방법. Agent Mail은 다루지 않는다.
 ---
 ## beads 보드 — 이 워크스페이스의 일감 기록
@@ -10,14 +10,22 @@ description: 이 워크스페이스의 beads 보드를 claunch beads로 읽고 �
 
 ### 호출
 
-- 보드 명령은 `claunch beads <br 인자>`로 부른다. claunch가 이 워크스페이스의 보드
-  파일을 찾아 `--db`를 붙이고, 쓰기에는 `--actor $CLAUNCH_SESSION`을 붙이도록 한다.
-  claunch 세션 밖(데몬이 없는 셸)에서만 `br`을 직접 쓴다.
+- 보드 명령은 `claunch beads <bd 인자>`로 부른다. claunch가 이 워크스페이스의 보드
+  를 찾아 `--db`를 붙이고, 쓰기에는 `--actor $CLAUNCH_SESSION`을 붙이도록 한다.
+  보드는 `.beads/embeddeddolt/` 디렉터리(Dolt)다 — SQLite 파일이 아니다.
+  claunch 세션 밖(데몬이 없는 셸)에서만 `bd`를 직접 쓴다.
 - 조회는 항상 `--json`으로 받는다: `claunch beads show <id> --json`,
   `claunch beads list --status open --json`, `claunch beads ready --json`.
 - 보드 파일 위치는 `claunch beads where`의 `database:` 줄이다.
 - **`.beads/issues.jsonl`을 직접 고치지 않는다.** 보드의 실체는 DB이고 jsonl은
-  내보낸 산출물이다. 손으로 쓴 줄은 다음 동기화에서 경고 없이 사라진다.
+  `bd export`가 내보낸 산출물이다. 손으로 쓴 줄은 다음 export에서 경고 없이
+  사라진다. 내보내기는 `bd export -o .beads/issues.jsonl`, 되돌리기는
+  `bd import -i <파일>`(사람의 판단이 있을 때만) — 둘 다 `claunch beads` 를
+  지나지 않는다.
+- **커스텀 status 는 보드에 선언돼 있어야 한다.** bd 는 `policy.yaml` 을 읽지
+  않는다. `claunch beads` 가 `--status in_review` 를 만나면 그 자리에서
+  `bd config set status.custom` 으로 선언한다. 선언 전에는 그 값이
+  `invalid status` 로 exit 1 이다.
 
 ### 이슈를 만들 때
 
@@ -82,7 +90,11 @@ bv가 읽는 것은 `dep`로 건 관계(parent-child, blocks)이고, 본문에 �
   - 전체 분류: `bv --db "<database 경로>" --robot-triage -f json --robot-max-results 10`
   - 실행 순서: `bv --db "<database 경로>" --robot-plan -f json`
 - bv 출력의 `claim_command`(`br update ... --status=in_progress`)는 그대로 실행하지
-  않는다. 위의 `claunch beads update`로 맡는다.
+  않는다. 위의 `claunch beads update`로 맡는다. (그 문면의 `br` 은 bv 쪽 표기다 —
+  이 저장소의 보드 바이너리는 `bd` 다.) bv는 `issues.jsonl`을 읽는다(실측: bv v0.25.0이
+  `source_kind: jsonl_local`로 답했다). 그러므로 그 출력은 마지막 export 시점의 보드이고,
+  보드의 실체인 bd Dolt 디렉터리를 읽지 않는다 — 판정의 근거로 쓰려면 `claunch beads`로
+  다시 읽는다.
 - bv의 추천은 참고 자료다. 사람에게 넘긴 이슈, 이미 다른 세션이 맡은 이슈는
   추천되더라도 건너뛴다.
 - 이슈가 많은 보드에서는 첫 실행에 수십 초가 걸릴 수 있다. 같은 턴 안에서
