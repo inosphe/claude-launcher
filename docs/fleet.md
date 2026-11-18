@@ -270,6 +270,36 @@ actions:
 - 워커 세션의 창에서는 `milestone.state` 의 `assignments` 가 그 세션에 준 범위가 표의 맨 위로
   오고 강조되며, 표 위에 「<세션> 이 맡은 범위」 줄이 선다.
 
+### 4e. 진행률 막대·막힌 이유·누를 것 (claunch-t9sda)
+
+현황의 `progress`(`fleet_status.progress`)가 마일스톤 하나의 진행을 네 칸으로 싣고, 창이 그것을
+막대로 그린다. 모두 읽기 전용이다. 승인은 각 카드의 사람 경로 그대로다(docs/milestone.md 「사람
+단계」).
+
+| 칸 | 수 | 출처·링크 |
+|---|---|---|
+| 설계 | `design.counts` 의 (covered + excluded) / features, 보조 줄 「남음 N · 제외 N」 | gds6 `GET /w/<ws>/api/milestone-progress`, 링크는 공개 주소 아래 규칙 목록 |
+| 구현 | `implementation.runs` 의 done / 전체, 보조 줄 「규칙 구현 I/R」(master 밖, 원장 읽기 실패) | 같은 gds6 응답 |
+| 착지 | 에픽 범위 닫힘 / 전체, 보조 줄 「에픽 E · 진행 N」 | 보드, 링크 `#/beads/<에픽>` |
+| 확인 | 「한 판 확인」 승인·병합 두 단계 | 같은 화면의 확인 카드 |
+
+- gds6 응답 모양은 gds6-8mndu 의 CONTRACT v1 이다. `planner_http.milestone_progress` 가 읽고
+  timeout 은 3초, (server, workspace)마다 30초 캐시한다(오류 결과도 캐시). 캐시가 빈 때 여러
+  build 가 함께 들어와도 키별 lock 으로 gds6 요청은 한 번이다. 창이 다시 그려질 때마다 gds6 를
+  부르지 않는다.
+- gds6 가 답하지 않으면 설계·구현 칸만 비우고 사유를 적는다: 「gds6 응답 없음」(닿지 않음),
+  「gds6 인증 거절」(401·토큰 오류), 「gds6 응답 오류」, 「gds6 에 이 마일스톤 없음」. 착지·확인
+  칸은 그대로 그린다.
+- 막힌 이유 한 줄은 앞에서부터 하나다: gds6 의 blocker(no_scopes, all_excluded, unassigned_rules,
+  run_failed, decision_wait, landing_wait) → 범위 결정 대기·실패·보류·착지 대기 → 확인 대기·LAND
+  FAILED·병합 대기·확인 요청. 차례(사람·에이전트)와 그 일을 하는 자리의 링크가 함께 선다.
+  에이전트 차례의 병합·확인 요청에는 스케줄러 세션 이름이 붙는다.
+- 창 맨 위 「누를 것 N건」은 이 실행 세션(기록의 `sessions` 와 현황의 세션)의 대기 중 spawn·kill
+  요청과 런 게이트(답, 선택, 연장, 이동 요청 등), 그리고 사람을 기다리는 「한 판 확인」
+  (`awaiting`, `closed-unapproved`, `land-failed`)을 모은다. 항목을 누르면 게이트는 알림 패널의
+  그 행으로(`gateGoTo`), 확인은 같은 화면의 카드로 이동한다. 여기서 승인하지 않는다.
+- 시험: `tests/test_fleet_status.py` 의 progress 절, `tests/web/fleetprogress_browser.cjs`(다크·라이트).
+
 ## 5. 저장 위치와 HTTP
 
 사용자 프리셋은 `<런처 홈>/fleet-presets/<name>.yaml` 에 저장된다. 내장 프리셋과 같은 이름으로
@@ -287,7 +317,7 @@ actions:
 | `POST /api/fleet/launch` | 같은 입력으로 import. 에이전트 호출자는 기본값에서 403(`permissions.fleet.launch`). 사전 점검 실패는 400 + `preflight_error`. 중간 정지는 409 + `log`, `resumable` |
 | `GET /api/fleet/launches` | 실행 기록(4b절), 최신순 |
 | `GET /api/fleet/members` | 세션별 소속 마일스톤 실행 `{members: {<세션>: {launch, preset, role, root, at}}}`(4d절) |
-| `GET /api/fleet/launches/{id}/status` | 그 기록의 현황: 범위 표·planner 패널·세션·동작(4c절). 없는 기록은 404 |
+| `GET /api/fleet/launches/{id}/status` | 그 기록의 현황: 범위 표·planner 패널·세션·동작(4c절), 사람 단계(`human_steps`), 진행률(`progress`, 4e절). 없는 기록은 404 |
 | `POST /api/fleet/launches/{id}/actions/{aid}` | 선언된 동작. 에이전트 호출자는 403, 없는 동작 404, 열려 있지 않으면 409(4c절) |
 | `POST /api/fleet/proposals` | 에이전트의 실행 제안 `{session, preset, launch, reason}`. launch 와 같은 검사를 거친다(7절) |
 | `GET /api/fleet/proposals[/{id}]` | 제안 목록(`?status=pending`)·한 건 |
