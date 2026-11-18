@@ -1332,7 +1332,52 @@ function gotoRec(rec) {
       [reloaded.panel(), reloaded.apiBodies, reloaded.loc.hash]);
   }
   {
-    // an ask whose reframe needs text: the others are offered, reframe is not
+    // a press whose answer needs text opens an input box on the card
+    // (claunch-9wghc): Send stays off until text is typed, Cancel posts nothing
+    const w = build();
+    const p = (name, extra) => ({ label: name, path: "/api/cflow2/approve",
+      body: { cwd: "/w/s8", scope: "s8", node: "i1", decision: name, reason: "" }, ...(extra || {}) });
+    const rec = { id: "ask2-in", session: "s8", cwd: "/w/s8", scope: "s8", version: 2,
+      kind: "ask", label: "workspace-gate", prompt: "where?",
+      presses: [p("here"), p("new-worktree", { reasonRequired: true, reason: "where?\n\npath:",
+                                               inputLabel: "repository path" })] };
+    w.api.runGateSync([rec], []);
+    const btn = w.press(w.nodes.notices, "new-worktree");
+    check("a required-input press is offered on the card", !!btn && !/not offered/.test(w.said()),
+          w.said());
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+    if (btn) btn.click();
+    await tick();
+    let box = w.nodes.notices.querySelector(".run-gate-input");
+    const send = box && box.querySelector(".run-gate-input-send");
+    const field = box && box.querySelector(".run-gate-input-field");
+    check("the press opens an input box with Send disabled",
+          !!box && !!field && !!send && send.disabled === true &&
+            /repository path/.test(box.text ? box.text() : JSON.stringify(box.children.map((c) => c.textContent))),
+          box && box.children.map((c) => c.textContent));
+    check("nothing is posted before the text", w.apiBodies.length === 0, w.apiBodies);
+    if (box) box.querySelector(".run-gate-input-cancel").click();
+    for (let k = 0; k < 5; k++) await tick();
+    check("Cancel removes the box and posts nothing",
+          !w.nodes.notices.querySelector(".run-gate-input") && w.apiBodies.length === 0,
+          w.apiBodies);
+    w.press(w.nodes.notices, "new-worktree").click();
+    await tick();
+    box = w.nodes.notices.querySelector(".run-gate-input");
+    const f2 = box.querySelector(".run-gate-input-field");
+    const s2 = box.querySelector(".run-gate-input-send");
+    f2.value = "  ~/works/claunch ";
+    f2.on.input && f2.on.input({});
+    check("typing turns Send on", s2.disabled === false, s2.disabled);
+    s2.click();
+    for (let k = 0; k < 10; k++) await tick();
+    const posted = w.apiBodies.find(([q]) => q === "/api/cflow2/approve");
+    check("Send posts the answer with the typed text as its reason",
+          !!posted && posted[1].decision === "new-worktree" &&
+            posted[1].reason === "~/works/claunch", w.apiBodies);
+  }
+  {
+    // an ask whose reframe needs text: every option is offered on the card
     const w = build();
     const p = (name, extra) => ({ label: name, path: "/api/cflow2/approve",
       body: { cwd: "/w/s6", scope: "s6", node: "i1", decision: name, reason: "" }, ...(extra || {}) });
@@ -1340,9 +1385,9 @@ function gotoRec(rec) {
       kind: "ask", label: "plan", prompt: "which plan?",
       presses: [p("a"), p("b"), p("reframe", { reasonRequired: true, reason: "say why" })] };
     w.api.runGateSync([rec], []);
-    check("a brief ask's card offers the options but not reframe",
+    check("a brief ask's card offers the options and reframe",
           w.strip().length === 1 && !!w.press(w.nodes.notices, "a") &&
-            !w.press(w.nodes.notices, "reframe") && /needs a reason/.test(w.said()), w.said());
+            !!w.press(w.nodes.notices, "reframe"), w.said());
     w.api.noticePanelToggle(true);
     check("the panel lists it as waiting with an Open press",
           w.waitingBadge() === 1 && !!w.press(w.nodes["notice-panel-body"], "Open"),

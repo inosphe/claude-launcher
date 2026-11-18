@@ -1058,7 +1058,14 @@ _PARAM_REF = re.compile(r"^\$\{\s*\$?params\.([A-Za-z_][A-Za-z0-9_]*)\s*\}$")
 _PARAM_REF_BARE = re.compile(r"^\$params\.([A-Za-z_][A-Za-z0-9_]*)$")
 #: A whole-string value reference (``ask.brief``).
 _WHOLE_REF = re.compile(r"^\$\{([^{}]+)\}$")
-ASK_OPTION_KEYS = ("outcome", "description")
+ASK_OPTION_KEYS = ("outcome", "description", "input", "input_label")
+#: ``input:`` of an ask or choose option (claunch-9wghc): whether the answer
+#: that picks it carries text (the reason) the run reads. ``required`` -- the
+#: run refuses that option with an empty reason, from a person too, and the
+#: dashboard's cards open an input box before they send it; ``optional`` --
+#: the text may be given and may be left out. An option without ``input``
+#: behaves as every option did before the key existed.
+OPTION_INPUTS = ("required", "optional")
 #: The outcome a declined approval finishes its task with, unless
 #: ``on_decline`` names another.
 ASK_DECLINED = "declined"
@@ -1380,8 +1387,11 @@ def _ask(ctx: _Ctx, file: str, name: str, value: Any, line: int) -> Dict[str, An
             _check_keys(ctx, file, body, ASK_OPTION_KEYS, f"ask option {oname!r}")
             outcome = _outcome_name(ctx, file, oline, body.get("outcome", oname),
                                     f"task {name!r}: ask option {oname!r} outcome")
-            options.append({"name": oname, "outcome": outcome,
-                            "description": str(body.get("description") or "")})
+            entry = {"name": oname, "outcome": outcome,
+                     "description": str(body.get("description") or "")}
+            entry.update(_option_input(ctx, file, body, f"task {name!r}: ask option {oname!r}",
+                                       oline))
+            options.append(entry)
         if ask.get("on_decline") is not None:
             raise ctx.err(file, aline, f"task {name!r}: ask.on_decline applies to an approval; "
                           f"an ask with options routes each option to its outcome")
@@ -1694,7 +1704,7 @@ def _b_choose(ctx, sc, node, value, m, line):
         oline = _key_line(opts, name, line)
         opt = _need_map(ctx, sc.file, opt, f"choose option {name!r}", oline)
         _check_keys(ctx, sc.file, opt, ("description", "then", "when", "interval", "batch",
-                                        "fields"),
+                                        "fields", "input", "input_label"),
                     f"choose option {name!r}")
         guard = (_expr_text(ctx, sc.file, opt["when"], f"choose.options.{name}.when", oline)
                  if opt.get("when") is not None else None)
@@ -1726,12 +1736,35 @@ def _b_choose(ctx, sc, node, value, m, line):
                 raise ctx.err(sc.file, oline, f"choose option {name!r}: fields and interval "
                                               f"do not combine (a held pick keeps no value)")
             entry["fields"] = _option_fields(ctx, sc.file, opt["fields"], str(name), oline)
+        entry.update(_option_input(ctx, sc.file, opt, f"choose option {name!r}", oline))
         options.append(entry)
     if not options:
         raise ctx.err(sc.file, line, "choose needs at least one option")
     gate = _choose_gate(ctx, sc, spec, options, chooser, line)
     if gate:
         node.props.update(gate)
+
+
+def _option_input(ctx, file: str, body: Dict[str, Any], what: str, line: int) -> Dict[str, Any]:
+    """``input`` / ``input_label`` of an ask or choose option
+    (:data:`OPTION_INPUTS`, claunch-9wghc), as the keys the option carries in
+    the chart -- nothing when neither is declared, so an older definition
+    compiles to the chart it always did. ``input_label`` is the line the
+    dashboard's input box shows (what to type); it needs ``input``."""
+    need = body.get("input")
+    label = body.get("input_label")
+    if need is None:
+        if label is not None:
+            raise ctx.err(file, line, f"{what}: input_label needs input: required or optional")
+        return {}
+    if need not in OPTION_INPUTS:
+        raise ctx.err(file, line, f"{what}: input must be one of {', '.join(OPTION_INPUTS)}")
+    out: Dict[str, Any] = {"input": need}
+    if label is not None:
+        if not isinstance(label, str) or not label.strip():
+            raise ctx.err(file, line, f"{what}: input_label must be a non-empty string")
+        out["input_label"] = label.strip()
+    return out
 
 
 def _option_fields(ctx, file: str, value: Any, name: str, line: int) -> Dict[str, Any]:

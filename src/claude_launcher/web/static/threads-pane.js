@@ -1884,7 +1884,15 @@ globalThis.ThreadsPane = (() => {
     const busy = inflight.has(`ask:${t.id}:${m.seq}`);
     const field = node("textarea", "th-ask-note");
     field.rows = 1;
-    field.placeholder = type === "text" ? "답변을 입력하세요" : "덧붙일 말 (선택)";
+    /* A gate option that declares `input: required` (claunch-9wghc) sends
+       this box as the run's reason, and the run refuses it empty: the
+       placeholder names what to type, and a press on such an option with
+       the box empty sends nothing and points at the box instead. */
+    const required = gate ? (gate.options || []).filter((o) => o.input === "required") : [];
+    field.placeholder = type === "text" ? "답변을 입력하세요"
+      : required.length
+        ? `${required.map((o) => `${o.name}: ${o.input_label || "입력 필요"}`).join(" · ")} (그 밖의 선택은 덧붙일 말, 선택)`
+        : "덧붙일 말 (선택)";
     field.value = askDrafts.get(draftKey) || "";
     field.setAttribute("aria-label", "질문에 대한 답변");
     field.addEventListener("input", () => {
@@ -1902,12 +1910,23 @@ globalThis.ThreadsPane = (() => {
       }
     });
     const buttons = node("div", "th-ask-buttons");
-    const button = (labelText, decision, title) => {
+    const hint = node("small", "th-ask-need hidden", "");
+    const button = (labelText, decision, title, need) => {
       const b = node("button", "term-btn th-ask-btn", busy ? "전송 중…" : labelText);
       b.type = "button";
       b.disabled = busy || (decision === undefined && !(askDrafts.get(draftKey) || "").trim());
       if (title) b.title = title;
-      b.addEventListener("click", () => answerAsk(t.id, m.seq, decision));
+      if (need) b.dataset.input = "required";
+      b.addEventListener("click", () => {
+        if (need && !(askDrafts.get(draftKey) || "").trim()) {
+          hint.textContent = `'${labelText}'은(는) 입력이 필요합니다 — 위 칸에 적은 뒤 다시 누르세요: ${need}`;
+          hint.classList.remove("hidden");
+          field.classList.add("th-ask-note-need");
+          if (field.focus) field.focus();
+          return;
+        }
+        answerAsk(t.id, m.seq, decision);
+      });
       buttons.append(b);
     };
     if (gate) {
@@ -1921,7 +1940,8 @@ globalThis.ThreadsPane = (() => {
           buttons.lastChild.disabled = true;
           continue;
         }
-        button(GATE_DECISION_LABEL[o.name] || o.name, decision, o.description || "");
+        button(GATE_DECISION_LABEL[o.name] || o.name, decision, o.description || "",
+               o.input === "required" ? (o.input_label || "입력 필요") : "");
       }
     } else if (type === "approve") { button("승인", "approve"); button("거절", "deny"); }
     else if (type === "choice") for (const c of data.choices || []) button(c, c);
@@ -1944,7 +1964,7 @@ globalThis.ThreadsPane = (() => {
       rediscuss.addEventListener("click", () => withdrawAsk(t.id, m.seq, "rediscuss"));
       buttons.append(cancel, rediscuss);
     }
-    box.append(field, buttons);
+    box.append(field, hint, buttons);
     row.append(box);
     return row;
   }

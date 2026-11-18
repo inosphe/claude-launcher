@@ -792,7 +792,8 @@ def _child_gates(session: str) -> Dict[str, Any]:
                 "label": c.get("label"), "prompt": c.get("prompt"),
                 "require_reason": bool(c.get("require_reason")),
                 "options": [{"name": o.get("name"), "description": o.get("description"),
-                             "available": str(o.get("name")) not in unavailable}
+                             "available": str(o.get("name")) not in unavailable,
+                             **runtime.option_view(o)}
                             for o in c.get("options") or []],
                 # When the enclosing ``timeout`` window shuts (claunch-pgsuo.1):
                 # past it the run moves on without this answer, so a parent

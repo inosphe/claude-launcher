@@ -26763,10 +26763,15 @@ function termCflow2Answers(r, a, session) {
           "the agent frames the question again from it (required, journaled):";
         out.reasonRequired = true;
       }
-      if (isAsk && name === "new-worktree" &&
-          /(^|\/)workspace-gate$/.test(String(a.label || a.node || ""))) {
-        out.reason = "새 워크트리를 만들 저장소의 절대 경로를 입력하세요:";
+      // An option that declares `input: required` (claunch-9wghc): the
+      // run refuses it without text, so every surface that presses it asks
+      // for the text first -- the strip with a prompt, the notification card
+      // with a box of its own (runGatePost).
+      const input = cf2OptionInput(o, a.label || a.node);
+      if (input.need === "required") {
+        out.reason = `${out.ask}\n\n${input.label || "이 선택지는 입력이 필요합니다"}:`;
         out.reasonRequired = true;
+        out.inputLabel = input.label || "";
       }
       return out;
     }));
@@ -53157,16 +53162,35 @@ function cf2LimitPresses(visitsKind, max) {
           ["Stop the loop", ...stop]];
 }
 
+/* An option's declared input (claunch-9wghc): `need` is "required",
+   "optional" or "" (the option takes no text), `label` the line an input box
+   shows. The run declares it on the option (`input:` / `input_label:`) and
+   refuses a required one without text. A chart compiled before the key
+   existed still carries workspace-gate's new-worktree without it, so that
+   one option keeps the requirement it had here before (claunch-bn7ij). */
+const CF2_WORKTREE_INPUT = "새 워크트리를 만들 저장소 경로 (절대 경로 또는 ~/...)";
+function cf2OptionInput(o, gateLabel) {
+  const name = o && typeof o === "object" ? o.name : String(o || "");
+  const need = (o && typeof o === "object" && o.input) || "";
+  if (need) return { need, label: (o && o.input_label) || "" };
+  if (name === "new-worktree" && /(^|\/)workspace-gate$/.test(String(gateLabel || ""))) {
+    return { need: "required", label: CF2_WORKTREE_INPUT };
+  }
+  return { need: "", label: "" };
+}
+
 /* Why an ask answer may not be sent yet, or "" when it may. reframe sends
-   the agent back to re-ask from the reason, and the engine takes a person's
-   answer without one, so the page asks for it before posting. */
-function cf2AnswerHeld(name, isBrief, reason, label) {
+   the agent back to re-ask from the reason, and an option that declares
+   `input: required` is refused by the run without text, so the page asks for
+   it before posting. `option` is the option record when the caller has it;
+   without it only the name is known (the legacy workspace-gate rule). */
+function cf2AnswerHeld(name, isBrief, reason, label, option) {
   if (name === "reframe" && isBrief && !String(reason || "").trim()) {
     return "reframe needs a reason: write what the options miss in the reason box.";
   }
-  if (name === "new-worktree" && /(^|\/)workspace-gate$/.test(String(label || "")) &&
-      !String(reason || "").trim()) {
-    return "새 워크트리를 만들 저장소의 절대 경로를 입력하세요.";
+  const input = cf2OptionInput(option || name, label);
+  if (input.need === "required" && !String(reason || "").trim()) {
+    return `'${name}'은(는) 입력이 필요합니다 — 사유 칸에 적어 주세요: ${input.label || "이 선택지가 읽는 내용"}`;
   }
   return "";
 }
@@ -55717,8 +55741,19 @@ function renderCflow2Into(box, data, ui, force = false) {
       return b;
     });
     const { row, reason } = answerRow(key, presses);
+    const needs = (c.options || []).filter((o) => o.input === "required");
+    if (needs.length) {
+      reason.placeholder = needs.map((o) => `${o.name}: ${o.input_label || "입력 필요"}`).join(" · ");
+    }
     for (const b of presses) {
       b.addEventListener("click", async () => {
+        const picked = (c.options || []).find((o) => o.name === b.dataset.value);
+        const held = cf2AnswerHeld(b.dataset.value, false, reason.value, c.label || c.node, picked);
+        if (held) {
+          alert(held);
+          reason.focus();
+          return;
+        }
         if (!confirm(`Pick '${b.dataset.value}' for ${c.label || c.node}?`)) return;
         b.disabled = true;
         delete cf2Drafts[key];
@@ -55766,12 +55801,15 @@ function renderCflow2Into(box, data, ui, force = false) {
     });
     const { row, reason } = answerRow(key, presses);
     if (q) reason.placeholder = "reason (optional; required for reframe)";
-    if (/(^|\/)workspace-gate$/.test(String(a.label || a.node || ""))) {
-      reason.placeholder = "새 워크트리 선택 시 저장소 절대 경로";
+    const needs = opts.map((o) => [o.name, cf2OptionInput(o, a.label || a.node)])
+      .filter(([, i]) => i.need === "required");
+    if (needs.length) {
+      reason.placeholder = needs.map(([n, i]) => `${n}: ${i.label || "입력 필요"}`).join(" · ");
     }
     for (const b of presses) {
       b.addEventListener("click", async () => {
-        const held = cf2AnswerHeld(b.dataset.value, !!q, reason.value, a.label || a.node);
+        const picked = opts.find((o) => o.name === b.dataset.value);
+        const held = cf2AnswerHeld(b.dataset.value, !!q, reason.value, a.label || a.node, picked);
         if (held) {
           alert(held);
           reason.focus();
@@ -76290,16 +76328,81 @@ function runGateTitle(rec) {
   return `${RUN_GATE_WORDS[rec.kind] || "waits on you"}: ${rec.label}`;
 }
 
-/* The presses a card can make without asking for text. */
+/* The presses a card can make. One that needs text (`reasonRequired`: an
+   option declaring `input: required`, reframe) is offered too, and opens an
+   input box in the card when pressed (runGateInput, claunch-9wghc) -- before
+   that it was left off the card, and the person answering from the card
+   could only open the session for it. */
 function runGatePresses(rec) {
-  return (rec.presses || []).filter((p) => p && p.path && !p.reasonRequired);
+  return (rec.presses || []).filter((p) => p && p.path);
+}
+
+/* The card's input box for a press that needs text (claunch-9wghc): drawn
+   under the card's buttons, with the press's own question, a Send that stays
+   disabled while the box is empty, and a Cancel. Resolves with the trimmed
+   text, or null when the reader cancelled. A card with no place to draw it
+   (no button row) falls back to the strip's prompt dialog. */
+function runGateInput(press, btn) {
+  const host = btn && btn.parentNode;
+  const ask = String(press.inputLabel || press.reason || "입력이 필요합니다").trim();
+  if (!host || typeof host.appendChild !== "function") {
+    const why = prompt(press.reason || ask, "");
+    return Promise.resolve(why === null || !String(why).trim() ? null : String(why).trim());
+  }
+  const old = host.querySelector ? host.querySelector(".run-gate-input") : null;
+  if (old && old.parentNode) old.parentNode.removeChild(old);
+  return new Promise((resolve) => {
+    const box = el("div", "run-gate-input");
+    // a click in the box is not a click on the card (which opens the session)
+    box.addEventListener("click", (ev) => { if (ev && ev.stopPropagation) ev.stopPropagation(); });
+    box.appendChild(el("div", "run-gate-input-label", `'${press.label}' — ${ask}`));
+    const field = el("input", "run-gate-input-field");
+    field.type = "text";
+    field.placeholder = ask;
+    if (field.setAttribute) field.setAttribute("aria-label", ask);
+    const send = el("button", "wf-btn approve run-gate-input-send", "보내기");
+    send.type = "button";
+    send.disabled = true;
+    const cancel = el("button", "wf-btn run-gate-input-cancel", "취소");
+    cancel.type = "button";
+    const typed = () => String(field.value || "").trim();
+    const done = (value) => {
+      if (box.parentNode) box.parentNode.removeChild(box);
+      resolve(value);
+    };
+    field.addEventListener("input", () => { send.disabled = !typed(); });
+    field.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && typed()) { ev.preventDefault(); done(typed()); }
+      if (ev.key === "Escape") { ev.preventDefault(); done(null); }
+    });
+    send.addEventListener("click", (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      if (typed()) done(typed());
+    });
+    cancel.addEventListener("click", (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      done(null);
+    });
+    const row = el("div", "run-gate-input-row");
+    row.appendChild(field);
+    row.appendChild(send);
+    row.appendChild(cancel);
+    box.appendChild(row);
+    host.appendChild(box);
+    if (field.focus) field.focus();
+  });
 }
 
 async function runGatePost(rec, press, btn) {
   // the strip's own order (renderTermCflow): a press with a reason asks for
-  // it, one with an ask confirms first -- a card press is the same act
+  // it, one with an ask confirms first -- a card press is the same act. A
+  // press that needs text asks for it in the card itself (runGateInput).
   let payload = press.body || {};
-  if (press.reason) {
+  if (press.reasonRequired) {
+    const why = await runGateInput(press, btn);
+    if (why === null) return false;
+    payload = { ...payload, reason: why };
+  } else if (press.reason) {
     const why = prompt(press.reason, "");
     if (why === null) return false;
     payload = { ...payload, reason: why };
@@ -76389,7 +76492,7 @@ function runGateShortfall(rec) {
   }
   if (!all.length) return "this one has no press here — open the session to settle it";
   if (here.length < all.length) {
-    return "an answer that needs a reason is not offered here — open the session for it";
+    return "some answers are not offered here — open the session for them";
   }
   return "";
 }

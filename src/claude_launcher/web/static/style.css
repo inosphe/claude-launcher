@@ -8938,6 +8938,13 @@ body.embed #main { width: 100%; }
    the panel row alike. */
 .gate-remind { display: inline-flex; align-items: center; gap: 0; }
 .gate-actions .gate-remind { order: 1; flex-basis: 100%; }
+/* The box a press that needs text opens in the card (claunch-9wghc,
+   app.js runGateInput): a line of its own under the answers, before Remind. */
+.gate-actions .run-gate-input { order: 0; flex-basis: 100%; display: flex; flex-direction: column; gap: 4px; }
+.run-gate-input-label { color: var(--muted, #9da5b0); font-size: 11px; overflow-wrap: anywhere; }
+.run-gate-input-row { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.run-gate-input-field { flex: 1 1 auto; min-width: 0; font-size: 12px; padding: 3px 6px;
+  border: 1px solid var(--border, #30363d); border-radius: 4px; background: transparent; color: inherit; }
 .gate-remind-label { color: #9da5b0; font-size: 11px; margin-right: 6px; }
 .gate-actions .gate-remind .wf-btn { padding: 3px 7px; border-radius: 0; }
 .gate-actions .gate-remind .wf-btn + .wf-btn { border-left-width: 0; }
@@ -12091,6 +12098,9 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
   border-radius: 6px; background: #0d1117; color: #e6edf3; padding: 5px 8px; resize: vertical;
   min-height: 28px; font: inherit; font-size: 12.5px; }
 .th-ask-note:focus { outline: none; border-color: #1f6feb; }
+/* A gate option that needs text was pressed with the box empty (claunch-9wghc). */
+.th-ask-note.th-ask-note-need { border-color: #d29922; }
+.th-ask-need { display: block; margin-top: 4px; color: #d29922; font-size: 12px; }
 .th-ask-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .th-ask-btn { padding: 3px 12px; }
 /* Calling an ask off instead of answering it (claunch-c6wtt): set apart from

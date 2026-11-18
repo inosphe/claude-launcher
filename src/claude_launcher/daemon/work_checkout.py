@@ -257,6 +257,17 @@ def by_branch(home: str, session: str) -> Optional[str]:
     return os.path.abspath(best[1]) if best else None
 
 
+def selected_repository(reason: Any) -> str:
+    """The repository path a person typed as the reason of a ``new-worktree``
+    answer, as the move reads it: surrounding whitespace dropped and a leading
+    ``~`` / ``~user`` expanded to that home (claunch-9wghc -- an answer of
+    ``~/works/claunch`` used to fail ``os.path.isabs`` and stop the move after
+    the worktree was already made). Anything else is left as typed, so a
+    relative path still fails the absolute-path check."""
+    text = str(reason or "").strip()
+    return os.path.expanduser(text) if text.startswith("~") else text
+
+
 def approved_move(state: dict, home: str) -> Optional[str]:
     """Validate the current run's user-selected checkout against Git."""
     if state.get("status") in ("done", "aborted", "failed"):
@@ -271,7 +282,7 @@ def approved_move(state: dict, home: str) -> Optional[str]:
         return None
     tree = str(move.get("worktree") or "")
     repository = str(move.get("repository") or "")
-    selected = str(answer.get("reason") or "").strip()
+    selected = selected_repository(answer.get("reason"))
     if not all(os.path.isabs(p) and os.path.isdir(p) for p in (tree, repository, selected)):
         return None
     # Re-read the repository identity here: these paths may have been removed

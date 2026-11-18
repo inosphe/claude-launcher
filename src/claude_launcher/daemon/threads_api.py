@@ -295,6 +295,16 @@ def _gate_answer_check(data: dict, decision, text) -> None:
             raise thread_store.ThreadError("decision must be one of the ask's choices")
     elif not (isinstance(text, str) and text.strip()):
         raise thread_store.ThreadError("answer is required")
+    # A gate option that declares ``input: required`` (claunch-9wghc) takes
+    # the card's note as the run's reason; the run would refuse it without
+    # one, so the press is refused here with the option's own label.
+    gate = data.get("gate") if isinstance(data.get("gate"), dict) else None
+    for o in (gate or {}).get("options") or []:
+        if o.get("name") == decision and o.get("input") == "required" \
+                and not (isinstance(text, str) and text.strip()):
+            raise thread_store.ThreadError(
+                f"'{decision}' needs text in the note box: "
+                f"{o.get('input_label') or 'the reason this option reads'}")
 
 
 def _subject_line(thread: dict) -> list[str]:

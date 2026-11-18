@@ -657,3 +657,26 @@ def test_a_session_already_on_its_own_round_branch_has_not_moved(
     path = _transcript(tmp_path / "t.jsonl", {"cwd": str(worker)})
     monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: path)
     assert work_checkout.of(_spawned("s2", worker)) is None
+
+
+def test_a_tilde_reason_names_the_same_repository(repo, tmp_path, monkeypatch):
+    """claunch-9wghc: a person answering new-worktree with ``~/<path>`` meant
+    their home; the move used to refuse it on ``os.path.isabs`` after the
+    worktree had already been made (thread th-9e9cb1)."""
+    selected, tree = repo
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q")
+    monkeypatch.setenv("HOME", str(selected.parent))
+    state = {
+        "status": "running",
+        "data": {"workspace_move": {"repository": str(selected), "worktree": str(tree),
+                                     "branch": "w1-feature", "run_cwd": str(origin)}},
+        "result": {"workspace-gate": {"value": {
+            "by": "user", "decision": "new-worktree", "reason": f"  ~/{selected.name} "}}},
+    }
+    assert work_checkout.selected_repository(f"~/{selected.name}") == str(selected)
+    assert work_checkout.approved_move(state, str(origin)) == str(tree)
+    # a relative path is still not a repository the person named
+    state["result"]["workspace-gate"]["value"]["reason"] = selected.name
+    assert work_checkout.approved_move(state, str(origin)) is None

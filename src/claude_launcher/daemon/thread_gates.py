@@ -97,6 +97,7 @@ def _options_of(gate: Dict[str, Any]) -> List[Dict[str, Any]]:
         if not name:
             continue
         out.append({"name": name, "description": str(o.get("description") or ""),
+                    **cflow_runtime.option_view(o),
                     "unavailable": name in set(gate.get("unavailable") or [])})
     return out
 
@@ -214,7 +215,8 @@ def resolve(owner: str, spec: Any, *, cwd: Optional[str] = None,
         return {**common, "kind": KIND_ASK, "ask": ask.get("ask"),
                 "instance": ask.get("instance"), "label": ask.get("label"),
                 "prompt": ask.get("prompt") or "", "title": ask.get("title"),
-                "options": [{"name": o.get("name"), "description": o.get("description") or ""}
+                "options": [{"name": o.get("name"), "description": o.get("description") or "",
+                             **cflow_runtime.option_view(o)}
                             for o in ask.get("options") or []],
                 "unavailable": [], "resolution": ask.get("resolution"),
                 "require_reason": False, "urgent": bool(ask.get("urgent"))}
@@ -222,7 +224,8 @@ def resolve(owner: str, spec: Any, *, cwd: Optional[str] = None,
     return {**common, "kind": KIND_CHOICE, "ask": None,
             "instance": choice.get("instance"), "label": choice.get("label"),
             "prompt": choice.get("prompt") or "", "title": None,
-            "options": [{"name": o.get("name"), "description": o.get("description") or ""}
+            "options": [{"name": o.get("name"), "description": o.get("description") or "",
+                         **cflow_runtime.option_view(o)}
                         for o in choice.get("options") or []],
             "unavailable": unavailable, "resolution": None,
             "require_reason": bool(choice.get("require_reason")),
