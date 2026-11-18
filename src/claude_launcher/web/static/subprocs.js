@@ -422,7 +422,11 @@ function makeSubprocPane({ root, session }) {
   return { open: load, stop: () => { ++seq; } };
 }
 
-globalThis.SubprocPane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `SubprocPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function SubprocPaneModule(deps) {
   let view = null, el = null, host = null, name = "";
   function mount(target, session) {
     if (view && host === target && name === session && target.contains(el)) return;
@@ -443,4 +447,6 @@ globalThis.SubprocPane = (() => {
     name = "";
   }
   return { mount, unmount };
-})();
+}
+globalThis.SubprocPane = SubprocPaneModule();
+globalThis.SubprocPane.create = (deps) => SubprocPaneModule(deps);

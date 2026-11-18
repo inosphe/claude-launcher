@@ -27,7 +27,11 @@
    written down once at release (QA_W_KEY, every session); a double click
    forgets it. With nothing stored the two columns split the width evenly.
    The bar is shown only in "both" and not on a phone. */
-globalThis.TalkPane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `TalkPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function TalkPaneModule(deps) {
   "use strict";
   const MODES = [
     ["threads", "쓰레드"],
@@ -35,6 +39,22 @@ globalThis.TalkPane = (() => {
     ["both", "둘 다"],
   ];
   let host = null, name = "", mode = "threads", opts = {}, tabs = null;
+  // The two panes this one draws. The page's conversation pane draws the
+  // page's own ThreadsPane and QaPane; an instance made by create() holds a
+  // pair of its own, made on first use, so a canvas window's tabs never move
+  // the page's threads or another window's (claunch-canvas-implement-lntx1.5).
+  const own = !!(deps && deps.own);
+  let ownThreads = null, ownQa = null;
+  function threadsPane() {
+    if (!own) return globalThis.ThreadsPane;
+    if (!ownThreads && globalThis.ThreadsPane) ownThreads = globalThis.ThreadsPane.create();
+    return ownThreads;
+  }
+  function qaPane() {
+    if (!own) return globalThis.QaPane;
+    if (!ownQa && globalThis.QaPane) ownQa = globalThis.QaPane.create();
+    return ownQa;
+  }
   const QA_W_KEY = "claunch_talkqaw";  // localStorage: the QA column's width in px
   const QA_W_MIN = 220;      // a QA card's buttons still fit on one row
   const THREADS_W_MIN = 400; // the threads column keeps its list and a conversation
@@ -169,21 +189,21 @@ globalThis.TalkPane = (() => {
     // A pane mounted on a column it already holds keeps its state (both
     // mount() calls return early), so a tab press does not reload it.
     if (see.threads) {
-      globalThis.ThreadsPane?.mount(tcol, name, {
+      threadsPane()?.mount(tcol, name, {
         api: opts.api, storageKey: opts.storageKey, onChange: opts.onThreadsChange,
-        onQuestion: (id) => follow("qa", () => globalThis.QaPane?.focus(id)),
+        onQuestion: (id) => follow("qa", () => qaPane()?.focus(id)),
       });
     } else if (tcol.firstChild) {
-      globalThis.ThreadsPane?.unmount();
+      threadsPane()?.unmount();
     }
     if (see.qa) {
-      globalThis.QaPane?.mount(qcol, name, {
+      qaPane()?.mount(qcol, name, {
         api: opts.api, onChange: opts.onQaChange,
-        onThread: (id) => follow("threads", () => globalThis.ThreadsPane?.select(id)),
-        onDiscuss: (q) => follow("threads", () => globalThis.ThreadsPane?.compose(q)),
+        onThread: (id) => follow("threads", () => threadsPane()?.select(id)),
+        onDiscuss: (q) => follow("threads", () => threadsPane()?.compose(q)),
       });
     } else if (qcol.firstChild) {
-      globalThis.QaPane?.unmount();
+      qaPane()?.unmount();
     }
   }
 
@@ -221,8 +241,8 @@ globalThis.TalkPane = (() => {
   }
 
   function unmount() {
-    globalThis.ThreadsPane?.unmount();
-    globalThis.QaPane?.unmount();
+    threadsPane()?.unmount();
+    qaPane()?.unmount();
     if (host) host.replaceChildren();
     if (tabs) tabs.remove();
     host = null;
@@ -233,6 +253,10 @@ globalThis.TalkPane = (() => {
   return {
     mount, unmount, setMode, isMode, shows, modeFor, clampQaW,
     mode: () => mode,
-    refreshQa: () => { if (host && shows(mode).qa) globalThis.QaPane?.refresh(); },
+    threads: () => threadsPane(),
+    qa: () => qaPane(),
+    refreshQa: () => { if (host && shows(mode).qa) qaPane()?.refresh(); },
   };
-})();
+}
+globalThis.TalkPane = TalkPaneModule();
+globalThis.TalkPane.create = (deps) => TalkPaneModule({ ...(deps || {}), own: true });

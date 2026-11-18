@@ -26,7 +26,11 @@
    frames at all; it is not this pane and this pane does not share it.
 
    All user- and agent-supplied text goes through textContent. */
-globalThis.CliPane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `CliPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function CliPaneModule(deps) {
   "use strict";
 
   let host = null;          // the split frame's body we mounted into
@@ -321,4 +325,6 @@ globalThis.CliPane = (() => {
   }
 
   return { mount, unmount };
-})();
+}
+globalThis.CliPane = CliPaneModule();
+globalThis.CliPane.create = (deps) => CliPaneModule(deps);

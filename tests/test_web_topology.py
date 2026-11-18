@@ -713,6 +713,7 @@ CHECKS = [
         "floatpane_check.js",
         "termview_check.js",
         "canvaspage_check.js",
+        "canvaspanel_check.js",
         "sessioncli_check.js",
         "specpage_check.js",
         "specpage_tools_check.js",

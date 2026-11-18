@@ -180,7 +180,11 @@ function makePacksPane({root, session}) {
   return {open: load, stop: () => { ++seq; }};
 }
 
-globalThis.PacksPane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `PacksPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function PacksPaneModule(deps) {
   let view = null, el = null, host = null, name = "";
   function mount(target, session) {
     if (view && host === target && name === session && target.contains(el)) return;
@@ -191,4 +195,6 @@ globalThis.PacksPane = (() => {
   }
   function unmount() { if (view) view.stop(); view = null; if (el) el.remove(); el = host = null; name = ""; }
   return {mount, unmount};
-})();
+}
+globalThis.PacksPane = PacksPaneModule();
+globalThis.PacksPane.create = (deps) => PacksPaneModule(deps);

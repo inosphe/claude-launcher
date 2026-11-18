@@ -212,7 +212,11 @@ async function beadsTreeRequest(path) {
   return result;
 }
 
-globalThis.BeadsTreePane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `BeadsTreePane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function BeadsTreePaneModule(deps) {
   let view = null, el = null, host = null, name = "";
   function mount(target, session, opts = {}) {
     if (view && host === target && name === session && target.contains(el)) return;
@@ -237,4 +241,6 @@ globalThis.BeadsTreePane = (() => {
   return {
     mount, unmount, _view: () => view, _make: makeBeadsTreePane,
   };
-})();
+}
+globalThis.BeadsTreePane = BeadsTreePaneModule();
+globalThis.BeadsTreePane.create = (deps) => BeadsTreePaneModule(deps);

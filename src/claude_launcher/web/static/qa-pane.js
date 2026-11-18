@@ -32,7 +32,11 @@
    "쓰레드로 논의" calls opts.onDiscuss(question) to open a new thread about
    it (talk-pane.js), closed questions included -- a settled question can
    be taken up again in a thread (claunch-236ei). focus(id) scrolls a card into view and marks it. */
-globalThis.QaPane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `QaPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function QaPaneModule(deps) {
   const POLL_MS = 3000;
   const REDISCUSS = "질문 재논의 (질문 취소)";   // qa/store.py REDISCUSS; rows carry it as q.rediscuss
   const STATUS = {
@@ -637,4 +641,6 @@ globalThis.QaPane = (() => {
   }
 
   return {mount, unmount, focus, reveal, refresh: () => { if (host) load(); }};
-})();
+}
+globalThis.QaPane = QaPaneModule();
+globalThis.QaPane.create = (deps) => QaPaneModule(deps);

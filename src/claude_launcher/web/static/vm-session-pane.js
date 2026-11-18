@@ -4,7 +4,11 @@
    new VM, and every call it makes is a user-only route, so the pane adds no
    route and a session cannot invoke any of it. Mounting creates the frame and
    unmounting removes it, which also stops the page's own timers. */
-globalThis.VmSessionPane = (() => {
+/* One instance per call (claunch-canvas-implement-lntx1.5): the page's
+   own panes use the default instance below, and a canvas panel window
+   asks `VmSessionPane.create()` for one of its own, so two windows of this
+   kind never share a view, a poll or a selection. */
+function VmSessionPaneModule(deps) {
   const base = () => location.pathname.replace(/[^/]*$/, "");
   const src = (name) => `${base()}vm?embed=1&session=${encodeURIComponent(name)}`;
 
@@ -20,4 +24,6 @@ globalThis.VmSessionPane = (() => {
   function unmount() {}
 
   return { mount, unmount, src };
-})();
+}
+globalThis.VmSessionPane = VmSessionPaneModule();
+globalThis.VmSessionPane.create = (deps) => VmSessionPaneModule(deps);

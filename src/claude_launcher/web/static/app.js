@@ -226,6 +226,17 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   // reader's size a tile starts at. Read when a tile asks — these constants
   // are declared further down this script, after this call has run.
   font: { min: () => FONT_MIN, max: () => FONT_MAX, size: () => fontSize },
+  // A tile's session panes as canvas windows (claunch-canvas-implement-
+  // lntx1.5): `pane(kind, body, name, opts)` draws one pane of one session as
+  // an instance of its own (mountPaneInstance), `paneKinds()` names the kinds
+  // it can draw, and `paneTitle(kind)` is the name the session screen's frame
+  // gives that pane. Read when a window opens — SPLIT_PANES is declared
+  // further down this script.
+  pane: (kind, body, name, opts) => mountPaneInstance(kind, body, name, opts),
+  paneKinds: () => paneInstanceKinds(),
+  paneTitle: (kind) => (kind === "threads" ? "🗪 threads"
+    : kind === "qa" ? "? qa" : kind === "both" ? "🗪 threads · ? qa"
+    : (SPLIT_PANES[kind] && SPLIT_PANES[kind].title) || kind),
 });
 if (globalThis.PrPage) globalThis.PrPage.create({ api });
 if (globalThis.MergeStatus) globalThis.MergeStatus.create({ api });
@@ -9004,9 +9015,25 @@ function talkRowState(name) {
   return { questions, replies };
 }
 
+/* A card or a rail pill that points at one pane of a session, while the
+   canvas is the surface on screen: the session's tile and that pane's
+   window come up together on the canvas (contract e6w1s 2.5 「패널 동반」,
+   claunch-canvas-implement-lntx1.5), and the page stays where it is. The
+   window, or null when the canvas is not up or cannot draw that pane — the
+   caller then opens the session screen with the pane, as before.
+   Each call site guards on `typeof canvasShowPane`: reduced harnesses slice
+   the openers without this helper, and they open the session screen. */
+function canvasShowPane(name, pane) {
+  const canvas = globalThis.CanvasPage;
+  if (!canvas || typeof canvas.covers !== "function" || !canvas.covers()) return null;
+  if (typeof canvas.showPanel !== "function") return null;
+  return canvas.showPanel(name, pane) || null;
+}
+
 /* Open the session with the pane a pill names — the same layout write the
    pane buttons and the notice cards use. */
 function openTalkFromRail(name, pane) {
+  if (typeof canvasShowPane === "function" && canvasShowPane(name, pane)) return;
   try {
     showPaneChoice(name, pane);
   } catch { /* storage off: the session still opens */ }
@@ -31568,8 +31595,30 @@ const splitUi = {
   actions: { after: () => refreshSplit("run") },
 };
 
+/* The same identity for a run pane that is not the session screen's: a
+   canvas panel window keeps its own record, so its step selection, its
+   refresh and its "still here" answer are that record's and never the
+   session screen's run pane (claunch-canvas-implement-lntx1.5). `rec.isLive`
+   says whether the window is still up; a reply that lands after it closed
+   draws nothing. */
+function splitUiFor(rec) {
+  return {
+    host: "split",
+    getStep: () => rec.selectedStep ?? null,
+    putStep: (s) => { rec.selectedStep = s; },
+    select(step) {
+      this.putStep(step);
+      if (rec.lastData) renderSplit(rec, rec.lastData);
+    },
+    refresh: () => refreshSplit("run", rec),
+    stillHere: (cwd) => rec.isLive() && rec.cwd === cwd,
+    fullLink: true,
+    actions: { after: () => refreshSplit("run", rec) },
+  };
+}
+
 function renderSplit(rec, data) {
-  renderWfInto(rec.body, data, splitUi);
+  renderWfInto(rec.body, data, rec.ui || splitUi);
 }
 
 /* The frame every kind of pane sits in (split-frame.js): the head row with
@@ -31833,12 +31882,87 @@ function closeSplit() {
   for (const kind of paneKinds()) closeSplitKind(kind);
 }
 
-async function refreshSplit(kind = "run") {
-  const rec = paneFor(kind);
+/* The kinds a pane can be drawn as somewhere other than the session screen,
+   and the module each one draws with. `run` and `chart` are drawn here
+   (refreshSplit, DurableFlow); the rest are a module's own create(). */
+const PANE_INSTANCE_MODULES = {
+  sims: "SimPane", category: "CategoryPane", packs: "PacksPane",
+  subprocs: "SubprocPane", cli: "CliPane", vm: "VmSessionPane",
+  wrapup: "WrapupPane", plan: "PlanPane", beadstree: "BeadsTreePane",
+  chat: "ChatMode",
+};
+function paneInstanceKinds() {
+  return ["run", "chart", "threads", "qa", "both", ...Object.keys(PANE_INSTANCE_MODULES)];
+}
+
+/* One pane of one session, drawn into `body` as an instance of its own (the
+   canvas's panel windows, claunch-canvas-implement-lntx1.5, contract e6w1s
+   4절 2단계). It shares nothing with the session screen's panes: the module
+   instance, the poll and the run record are this call's, so two windows of
+   the same kind -- two sessions' threads, or the session screen's run and a
+   canvas window's -- never stop or overwrite each other.
+
+   Returns a handle: `unmount()` stops it, and a conversation pane also has
+   `setMode(mode)` for its tabs. `opts.lead` is the frame's lead (where the
+   conversation pane puts its tabs), `opts.onMode(mode)` hears a tab press. */
+function mountPaneInstance(kind, body, name, opts = {}) {
+  if (!body || !name) return null;
+  if (kind === "run") {
+    let timer = null;
+    const rec = {
+      kind: "run", name, body, live: true,
+      cwd: null, scope: null, selectedStep: null, lastData: null,
+    };
+    rec.isLive = () => rec.live;
+    rec.ui = splitUiFor(rec);
+    body.innerHTML = "<p class='wf-note'>loading…</p>";
+    refreshSplit("run", rec);
+    timer = setInterval(visiblePoll(() => refreshSplit("run", rec), () => timer), 5000);
+    return {
+      kind, rec,
+      unmount() {
+        rec.live = false;
+        if (timer) { clearInterval(timer); timer = null; }
+        body.replaceChildren();
+      },
+    };
+  }
+  if (kind === "chart") {
+    const flow = globalThis.DurableFlow?.mount(body, name, { api }) || null;
+    return { kind, unmount() { if (flow) flow.unmount(); } };
+  }
+  if (isTalkPane(kind)) {
+    const inst = globalThis.TalkPane?.create ? globalThis.TalkPane.create() : null;
+    if (!inst) return null;
+    inst.mount(body, name, {
+      mode: kind, api, storageKey: threadsReadKey(), lead: opts.lead || null,
+      onQaChange: () => refreshQaRail(),
+      onThreadsChange: () => { refreshThreadsRail(); },
+      onMode: (m) => { if (typeof opts.onMode === "function") opts.onMode(m); },
+    });
+    return {
+      kind, inst,
+      setMode: (m) => inst.setMode(m),
+      unmount() { inst.unmount(); },
+    };
+  }
+  const modName = PANE_INSTANCE_MODULES[kind];
+  const mod = modName ? globalThis[modName] : null;
+  if (!mod || typeof mod.create !== "function") return null;
+  const inst = mod.create();
+  if (kind === "plan") inst.mount(body, name, { onChange: () => refreshPlanRail() });
+  else inst.mount(body, name);
+  return { kind, inst, unmount() { inst.unmount(); } };
+}
+
+async function refreshSplit(kind = "run", target) {
+  // `target` is a run record that is not the session screen's (a canvas
+  // panel window, splitUiFor): it answers for itself whether it is still up.
+  const rec = target || paneFor(kind);
   if (!rec || rec.kind !== "run" || !rec.name) return;
   const want = rec.name;
   const view = rec.body;
-  const stale = () => paneFor(kind) !== rec;
+  const stale = () => (target ? !target.isLive() : paneFor(kind) !== rec);
   // A run is keyed by (cwd, scope) and the meta endpoint already answers
   // that resolution for a session — ask it rather than re-deriving the slot
   // rules here. null is "not asked yet"; "" is "asked, and there is none",
@@ -31899,7 +32023,7 @@ async function refreshSplit(kind = "run") {
     }
     rec.lastData = null;
     renderCflow2Into(view, v2,
-                     { after: () => refreshSplit(kind), host: "split", fullLink: true });
+                     { after: () => refreshSplit(kind, target), host: "split", fullLink: true });
     return;
   }
   rec.lastData = data;
@@ -74203,6 +74327,13 @@ function qaNoticeKey(q) {
 /* The session, with its QA pane on question `qid`. Over an open threads
    view it joins it (both) rather than replacing it, as maybeOpenQaPane does. */
 function qaNoticeOpen(session, qid) {
+  const win = typeof canvasShowPane === "function" && canvasShowPane(session, "qa");
+  if (win) {
+    // The question is revealed in that window's own QA pane, not the page's.
+    const talk = win.handle && win.handle.inst;
+    talk?.qa?.()?.reveal(session, qid);
+    return;
+  }
   globalThis.QaPane?.reveal(session, qid);
   const lay = sessLayoutFor(session);
   if (!(lay.split && talkShows(lay.pane, "qa"))) {
@@ -74344,6 +74475,7 @@ const WRAPUP_NOTICED_KEY = "claunch.wrapupNoticed";
 let wrapupNoticed = null;
 
 function wrapupNoticeOpen(session) {
+  if (typeof canvasShowPane === "function" && canvasShowPane(session, "wrapup")) return;
   try { showPaneChoice(session, "wrapup"); } catch { /* storage off */ }
   openSession(session);
 }
@@ -74397,6 +74529,13 @@ let threadNoticed = null;    // session -> highest reply seq announced
 const threadNoticeKeys = new Map();   // session -> card keys still up
 
 function threadNoticeOpen(session, tid) {
+  const win = typeof canvasShowPane === "function" && canvasShowPane(session, "threads");
+  if (win) {
+    // The thread is selected in that window's own threads pane.
+    const talk = win.handle && win.handle.inst;
+    talk?.threads?.()?.focus(session, tid);
+    return;
+  }
   globalThis.ThreadsPane?.focus(session, tid);
   const lay = sessLayoutFor(session);
   if (!(lay.split && talkShows(lay.pane, "threads"))) {
@@ -76314,6 +76453,7 @@ function runGateOpen(rec) {
    the session (syncLayout -> syncSplitPane) rather than being toggled at
    whichever session happened to be attached. */
 function runGateOpenPlan(rec) {
+  if (typeof canvasShowPane === "function" && canvasShowPane(rec.session, "plan")) return;
   try {
     showPaneChoice(rec.session, "plan");
   } catch { /* storage off */ }
