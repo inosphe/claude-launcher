@@ -177,6 +177,7 @@ new Function(
   "syncRuntimeFold", "renderRuntimeSummary", "renderProfileHint",
   "syncNewBorrowOptions", "syncNewWorktree", "currentProject", "localStorage",
   [`let newProfileOptions = profileOptions, newHarnessFor = null;`,
+   `function syncCflowForkInputs() {}`,
    `const BASE = "t";`,
    src.match(/const SPAWN_MODEL_KEY = [^\n]*;/)[0],
    slice("spawnModelRecallKey"), slice("readSpawnModelRecall"),

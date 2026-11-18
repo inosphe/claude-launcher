@@ -462,6 +462,7 @@ inputs:
   bookkeeping_fork:
     type: bool
     default: false
+    precheck: fork
     label: 소규모 카테고리 절차 fork
     group: 병렬 작업
     help: >-

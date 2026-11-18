@@ -92,6 +92,8 @@ const OPTIONS = {
     });
     await page.goto('http://session.test/');
     await page.evaluate(() => {
+      window.realSyncForkAvailability = syncForkAvailability;
+      window.realSyncSpawnMode = syncSpawnMode;
       sessionsCache = [{ name: 'lead', status: 'idle', harness: 'claude',
                          conversation_id: 'c1', cwd: 'F:/repo' }];
       for (const name of ['refreshWorkspaces', 'refreshNewWorktree', 'refreshWorkflowChoices',
@@ -502,6 +504,86 @@ const OPTIONS = {
       assert.equal(host.overflow, false, `${label}: the box does not overflow`);
     }
 
+    // Use the real create/spawn harness change handlers for fork inputs.
+    // Geometry above uses one stable mocked form; these checks exercise the
+    // selected harness, including an inherited child's harness with no
+    // conversation yet. A transport capability must not require a transcript.
+    await page.evaluate(() => {
+      syncForkAvailability = window.realSyncForkAvailability;
+      syncSpawnMode = window.realSyncSpawnMode;
+      harnessDetails = {
+        claude: { conversation_fork: true }, codex: { conversation_fork: true },
+        pi: { conversation_fork: false },
+      };
+      newProfileOptions = ['claude', 'codex', 'pi'].map((harness) => ({
+        value: `work:${harness}`, profile: 'work', harness, default: harness === 'claude',
+        harness_available: true,
+      }));
+      profileDetails = Object.fromEntries(newProfileOptions.map((o) => [o.value, o]));
+      sessionsCache = [
+        { name: 'lead', status: 'idle', harness: 'claude', profile: 'work:claude', cwd: 'F:/repo' },
+        { name: 'pi-parent', status: 'idle', harness: 'pi', profile: 'work:pi', cwd: 'F:/repo' },
+      ];
+      const f = document.getElementById('new-session');
+      f.parent.replaceChildren(new Option('none', ''), new Option('lead', 'lead'),
+        new Option('pi-parent', 'pi-parent'));
+      f.parent.value = '';
+      f.profile.replaceChildren(new Option('work', 'work'));
+      refillNewHarnessOptions(f, 'claude', true);
+      workflowsCache = [{ name: 'fork-ui', version: 2, inputs: [
+        { name: 'bookkeeping_fork', type: 'bool', default: false, precheck: 'fork',
+          label: 'Small procedures fork' },
+        { name: 'goal', type: 'text', default: '' },
+      ] }];
+      f.workflow.replaceChildren(new Option('fork-ui', 'fork-ui'));
+      newInputsFor = null;
+      syncCflowInputs();
+      syncSpawnMode();
+    });
+    const fork = rowOf('bookkeeping_fork').locator('input');
+    assert.equal(await fork.isChecked(), false, 'new sessions default to inline');
+    assert.equal(await fork.isDisabled(), false, 'Claude can opt in without a transcript');
+    await rowOf('goal').locator('textarea').fill('keep this edit');
+    await fork.check();
+    await page.locator('#new-session select[name=harness]').selectOption('pi');
+    assert.equal(await fork.isDisabled(), true, 'unsupported harness disables editing');
+    assert.equal(await fork.isChecked(), false, 'changing to pi clears a true value');
+    assert.equal(await page.evaluate(() => cflowInputsValues(
+      document.getElementById('new-inputs')).bookkeeping_fork), false,
+      'new session input payload carries inline mode on pi');
+    await page.locator('#new-session select[name=harness]').selectOption('codex');
+    assert.equal(await fork.isDisabled(), false, 'Codex can opt in');
+    assert.equal(await fork.isChecked(), false, 'returning to a supported harness stays false');
+    assert.equal(await rowOf('goal').locator('textarea').inputValue(), 'keep this edit');
+    await fork.check();
+    // The actual Spawn Child form shares these rows and inherits its parent.
+    await page.evaluate(() => {
+      const f = document.getElementById('new-session');
+      f.parent.value = 'pi-parent';
+      f.profile.value = '';
+      syncSpawnMode();
+      f.profile.value = '';
+      syncSpawnMode();
+    });
+    assert.equal(await fork.isDisabled(), true, 'child inherits the unsupported pi harness');
+    assert.equal(await fork.isChecked(), false);
+    await page.evaluate(() => {
+      pendingSeedInputs = { bookkeeping_fork: true };
+      newInputsFor = null;
+      syncCflowInputs();
+    });
+    assert.equal(await fork.isChecked(), false, 'unsupported child clears a seeded true value');
+    assert.equal(await fork.isDisabled(), true);
+    await page.evaluate(() => {
+      const f = document.getElementById('new-session');
+      f.parent.value = 'lead';
+      syncSpawnMode();
+    });
+    assert.equal(await fork.isDisabled(), false, 'child inherits Claude fork support');
+    assert.equal(await fork.isChecked(), false);
+    await fork.check();
+    const submitted = await page.evaluate(() => cflowInputsValues(document.getElementById('new-inputs')));
+    assert.equal(submitted.bookkeeping_fork, true, 'spawn input payload carries the opt-in');
     assert.deepEqual(errors, [], `the page ran without errors: ${errors.join('; ')}`);
     console.log('cflow2inputs_browser: ok');
   } finally {

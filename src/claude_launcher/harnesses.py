@@ -53,6 +53,15 @@ import yaml
 
 from . import config, store
 
+
+def supports_conversation_fork(name: str) -> bool:
+    """Whether claunch implements conversation copying for this harness.
+
+    This describes the transport; an existing conversation is checked
+    separately when an actual fork is requested.
+    """
+    return name in ("claude", "codex")
+
 #: How long a "not on PATH" answer is trusted before the walk is repeated
 #: (see :func:`_which_cached`).
 WHICH_MISS_TTL = 30.0
@@ -377,6 +386,7 @@ class Harness:
     def to_dict(self) -> dict:
         return {
             "name": self.name,
+            "conversation_fork": supports_conversation_fork(self.name),
             "command": list(self.command),
             "args": list(self.args),
             "models": list(self.models),

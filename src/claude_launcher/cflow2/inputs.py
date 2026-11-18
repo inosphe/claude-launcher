@@ -159,9 +159,10 @@ def _unknown_input(name: str, schema_: Dict[str, Any]) -> str:
     return f"unknown input {name!r} (declared: {', '.join(schema_ or {}) or 'none'})"
 #: What ``precheck:`` may name: a readiness check the start form runs before
 #: the user may turn the input on (``gh``: GET /api/tools/gh?cwd= says the
-#: client is installed and signed in to the repository's host). Advisory --
-#: the run checks again when it acts on the value.
-PRECHECKS = ("gh",)
+#: client is installed and signed in to the repository's host; ``fork``:
+#: the selected harness supports conversation copying). The session creation
+#: boundary enforces fork; the workflow rechecks gh when it acts.
+PRECHECKS = ("gh", "fork")
 #: Who ``set_by:`` may let write an input after the run started
 #: (:func:`settle`): ``agent`` is the run's driver, through ``flow_input`` or
 #: ``claunch cflow2 input``, and fills an empty input once; ``user`` is a
@@ -261,6 +262,8 @@ def schema(raw: Any) -> Dict[str, Dict[str, Any]]:
         if precheck is not None and precheck not in PRECHECKS:
             raise InputsError(f"input {name!r}: unknown precheck {precheck!r} "
                               f"(allowed: {', '.join(PRECHECKS)})")
+        if precheck == "fork" and typ != T_BOOL:
+            raise InputsError(f"input {name!r}: precheck fork requires type bool")
         set_by = decl.get("set_by")
         if set_by is not None:
             if isinstance(set_by, str):
