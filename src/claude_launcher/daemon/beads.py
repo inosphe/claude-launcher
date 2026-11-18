@@ -69,6 +69,7 @@ reached from any worktree.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import re
@@ -76,6 +77,9 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -306,6 +310,22 @@ DEPS_SCAN_LIMIT = 200
 #: process fan-out against a wide board without giving up the concurrency
 #: that makes a 200-issue scan seconds instead of a minute.
 DEPS_CONCURRENCY = 16
+
+#: How many ``issue_id`` values one ``/v0/beads/dependencies`` request may
+#: carry. bd's own limit, measured on bd 1.3.4: 101 ids is a 400 ``at most
+#: 100 issue_id values per request, got 101`` -- refused, never truncated
+#: (claunch-nw6b1 comment, 2026-11-17 09:02Z).
+DEPS_BATCH = 100
+
+#: The most ``/v0/beads/dependencies`` requests one bulk edge read makes
+#: (claunch-nw6b1). Each carries ``DEPS_BATCH`` ids, so this is
+#: a 4,000-issue board -- the measured board is 3,319 (34 requests, 0.64 s).
+#: The requests run one after another so a scan never takes more than one of
+#: ``bd serve``'s ``max_inflight`` 16 slots. Reaching the cap is NOT a quiet
+#: truncation: the rows past it would lose their edges exactly the way the
+#: ``dependency_count`` filter lost them, so a capped scan is reported as
+#: incomplete -- logged at warning and never cached.
+DEPS_REQUEST_LIMIT = 40
 
 #: How far one issue's family is walked when the detail pane asks for it:
 #: up the parent chain and down the subtree. The caps exist so a malformed or
@@ -1733,6 +1753,103 @@ class LocalBackend:
         """
         return set()
 
+    # ------------------------------------------------------------------ #
+    # bulk reads through a loopback ``bd serve`` (claunch-nw6b1, A')
+    # ------------------------------------------------------------------ #
+    #: ``root -> the bd serve URL for that board, or None``. :class:`Board`
+    #: sets it (one LocalBackend answers for every local board, so the
+    #: address is per board, per call -- :func:`beads_db.bd_serve_url`).
+    serve_url_for: Optional[Callable[[Path], Optional[str]]] = None
+
+    def serves(self, root: Path) -> bool:
+        """Whether ``root``'s board has a ``bd serve`` configured."""
+        return bool(self.serve_url_for and self.serve_url_for(root))
+
+    async def dependencies(self, root: Path, ids: Sequence[str]) -> dict:
+        """``GET /v0/beads/dependencies`` for ``ids`` (at most
+        :data:`DEPS_BATCH`): ``{"items": [...], "missing": [...]}``."""
+        doc = await self._serve_get(
+            root, "/v0/beads/dependencies", [("issue_id", str(i)) for i in ids])
+        missing = doc.get("missing") if isinstance(doc, dict) else None
+        return {"items": _envelope_rows(doc), "missing": list(missing or [])}
+
+    async def family_row(self, root: Path, issue_id: str) -> dict:
+        """``GET /v0/beads/issues/<id>?include_dependents=true``: the issue
+        with ``dependencies[]`` (what it depends on) and ``dependents[]``
+        (what depends on it)."""
+        doc = await self._serve_get(
+            root, f"/v0/beads/issues/{urllib.parse.quote(str(issue_id), safe='')}",
+            [("include_dependents", "true")])
+        if isinstance(doc, dict):
+            for key in ("issue", "item"):
+                if isinstance(doc.get(key), dict):
+                    return doc[key]
+            return doc
+        return {}
+
+    async def _serve_get(self, root: Path, path: str, query) -> object:
+        """One GET against ``root``'s ``bd serve``; raises
+        :class:`cli_beads.BeadsError` on anything but a 2xx JSON answer.
+
+        No token is sent: whether a loopback serve keeps a token file is
+        open decision 7. A 401 is therefore a failed read (the caller logs
+        it and does not cache) and never an empty answer.
+        """
+        url = self.serve_url_for(root) if self.serve_url_for else None
+        if not url:
+            raise cli_beads.BeadsError(f"no bd serve configured for {root}")
+        base = _loopback_base(url)
+        full = f"{base}{path}?{urllib.parse.urlencode(query, doseq=True)}"
+        deadline = self._deadline
+
+        def fetch():
+            req = urllib.request.Request(full, headers={"Accept": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=deadline) as resp:
+                    return json.loads(resp.read() or b"null")
+            except urllib.error.HTTPError as exc:
+                body = (exc.read() or b"")[:200].decode("utf-8", "replace")
+                hint = (" (the serve wants a token; whether to send one is "
+                        "open decision 7)") if exc.code == 401 else ""
+                raise cli_beads.BeadsError(
+                    f"bd serve {path} answered {exc.code}{hint}: {body}") from None
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                raise cli_beads.BeadsError(f"bd serve {path} unreachable: {exc}") from None
+
+        return await asyncio.to_thread(fetch)
+
+
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _loopback_base(url: str) -> str:
+    """``url`` without a trailing slash, or :class:`cli_beads.BeadsError` when
+    it is not plain http to a loopback address. The daemon reads a local
+    board's own server; anything else would be a remote read, which goes
+    through the relay (steps 4-5), never straight to a ``bd serve``."""
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        host = (parts.hostname or "").lower()
+        loopback = host in _LOOPBACK_HOSTS or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback or parts.scheme != "http" or parts.username or parts.password:
+        raise cli_beads.BeadsError(f"bd serve URL is not loopback http: {url!r}")
+    return f"http://{parts.netloc}{parts.path.rstrip('/')}"
+
+
+def _envelope_rows(doc) -> List[dict]:
+    """The rows of a bd list answer in any of its three envelopes: a bare
+    array, ``{"items": [...]}`` or ``{"issues": [...]}``."""
+    if isinstance(doc, list):
+        rows = doc
+    elif isinstance(doc, dict):
+        rows = next((doc[k] for k in ("items", "issues")
+                     if isinstance(doc.get(k), list)), [])
+    else:
+        rows = []
+    return [r for r in rows if isinstance(r, dict)]
+
 
 class RemoteUnavailable(cli_beads.BeadsError):
     """The board could not be reached at all, naming the layer that failed."""
@@ -2062,10 +2179,24 @@ class Board:
         backend: Optional[BoardBackend] = None,
         remote_for: Optional[Callable[[str], Optional[str]]] = None,
         remote_transport: Optional[Callable] = None,
+        bd_serve_for: Optional[Callable[[str], Optional[str]]] = None,
     ) -> None:
         self._backend: BoardBackend = backend or LocalBackend(
             runner, clock=clock, deadline=deadline
         )
+        #: ``board name -> the loopback bd serve URL for it``, or ``None``
+        #: (claunch-nw6b1, A'). Read per call, like :attr:`_remote_for`;
+        #: no entry keeps the board on the ``br`` path.
+        self._bd_serve_for = bd_serve_for or beads_db.bd_serve_url
+        #: ``board database path -> (board name, why it is unusable)`` (claunch-nw6b1, decision 2:
+        #: "start, but mark the board unusable"). A marked board refuses
+        #: every read and write with that reason instead of answering from
+        #: a half-migrated database; every other board is untouched.
+        #: MECHANISM ONLY in this round -- the migration runner that sets it
+        #: on failure is phase P3, and setting it there is P3's done test.
+        self._unusable: Dict[str, Tuple[str, str]] = {}
+        if isinstance(self._backend, LocalBackend):
+            self._backend.serve_url_for = self._serve_url_of
         #: ``board name -> the relay machine hosting it``, or ``None`` when
         #: this daemon hosts every board it knows. A board with no entry is
         #: LOCAL: that is what every board was before remote access existed,
@@ -2219,6 +2350,9 @@ class Board:
         what fills the Beads page's ``error`` field, so the five failure
         layers stay distinguishable instead of collapsing into one False.
         """
+        marked = self.unusable_reason(root)
+        if marked:
+            return marked
         backend = self.backend_for(root)
         reason = getattr(backend, "unavailable_reason", None)
         if reason is None:
@@ -2531,6 +2665,9 @@ class Board:
         (``br`` rebuilds it from the tracked JSONL), and ``init``.
         """
         backend = self.backend_for(root)
+        marked = self.unusable_reason(root, ref)
+        if marked:
+            raise BeadsUnavailable(marked)
         if not backend.available():
             reason = self.unavailable_reason(root)
             raise BeadsUnavailable(
@@ -2817,6 +2954,12 @@ class Board:
         hit = cache.get(key)
         if hit and now - hit[0] < DEPS_TTL:
             return hit[1]
+        bulk = self._local_bulk_read(root, "dependencies")
+        if bulk is not None:
+            out, complete = await self._bulk_edges(key, root, rows, bulk)
+            if complete:
+                cache[key] = (now, out)
+            return out
         # Read through br, never out of the database file: br 0.7's engine
         # (frankensqlite) keeps its own WAL index, and a SQLite reader that
         # opened the file made br's next call set that index aside as
@@ -2837,13 +2980,27 @@ class Board:
             )
             wanted = wanted[:DEPS_SCAN_LIMIT]
         sem = asyncio.Semaphore(DEPS_CONCURRENCY)
+        # "This issue has no edges" and "this issue's edges could not be
+        # read" used to be one empty list: the second was logged at debug
+        # and cached for DEPS_TTL, so a graph missing edges looked exactly
+        # like a graph without them -- the shape claunch-nw6b1 fixes on the
+        # bulk path. A failed read is now counted, logged once per scan at
+        # warning, and keeps the scan out of the cache. RemoteUnsupported is
+        # the one expected failure (a remote board refuses ``dep list`` by
+        # design until steps 4-5 give it an edge read) and stays at debug,
+        # so a remote board does not warn on every page load.
+        failed: List[str] = []
 
         async def read_one(issue_id: str) -> List[dict]:
             async with sem:
                 try:
                     data = await self.br(root, ["dep", "list", issue_id])
+                except RemoteUnsupported as exc:
+                    log.debug("beads: no edges for %r: %s", issue_id, exc)
+                    return []
                 except cli_beads.BeadsError as exc:
                     log.debug("beads: no edges for %r: %s", issue_id, exc)
+                    failed.append(issue_id)
                     return []
             rows_out: List[dict] = []
             if isinstance(data, dict):
@@ -2868,8 +3025,146 @@ class Board:
 
         parts = await asyncio.gather(*(read_one(i) for i in wanted))
         out = [edge for part in parts for edge in part]
+        if failed:
+            log.warning(
+                "beads: %s: the edges of %d of %d issues could not be read "
+                "(first: %s); this edge set is incomplete and not cached",
+                key, len(failed), len(wanted), failed[:5],
+            )
+            return out
         cache[key] = (now, out)
         return out
+
+    def _board_ref(self, root: Optional[Path]) -> Optional[beads_db.BoardRef]:
+        return self.ref_for(root) if root is not None else None
+
+    def mark_unusable(self, root: Path, reason: str) -> None:
+        """Refuse every call to ``root``'s board, naming ``reason``.
+
+        Drops what is cached for the board too: a listing read before the
+        mark would otherwise keep answering from the database the mark says
+        not to trust.
+        """
+        # Keyed by the database FILE, because that is the unit a migration
+        # converts. Not by the board name: every unregistered repository
+        # resolves to the default board's name (beads_db.ref_for_root's
+        # default branch), so a name key marked every such board at once
+        # (measured, claunch-nw6b1). Not by directory name either -- this
+        # changes no rule of what a board is called or where it is filed
+        # (plain_ref's rule stands); it only stops the mark from spreading.
+        ref = self._board_ref(root)
+        if ref is not None:
+            self._unusable[ref.db] = (
+                ref.name, str(reason or "migration failed").strip())
+            self.invalidate(root)
+
+    def clear_unusable(self, root: Path) -> None:
+        ref = self._board_ref(root)
+        if ref is not None and self._unusable.pop(ref.db, None) is not None:
+            self.invalidate(root)
+
+    def unusable_reason(
+        self, root: Optional[Path], ref: Optional[beads_db.BoardRef] = None,
+    ) -> Optional[str]:
+        """The reason ``root``'s board (or ``ref``'s) is marked unusable."""
+        ref = ref if ref is not None else self._board_ref(root)
+        hit = self._unusable.get(ref.db) if ref is not None else None
+        if hit is None:
+            return None
+        name, why = hit
+        return f"board {name!r} is unusable: {why}"
+
+    def _serve_url_of(self, root: Path) -> Optional[str]:
+        """The ``bd serve`` URL configured for ``root``'s board, or ``None``."""
+        ref = self.ref_for(root)
+        return self._bd_serve_for(ref.name) if ref is not None else None
+
+    def _local_bulk_read(self, root: Path, name: str) -> Optional[Callable]:
+        """The backend's bulk read ``name`` for ``root``, or ``None``.
+
+        Only a LOCAL backend's (claunch-nw6b1, decision A'): the bulk reads
+        are the local daemon talking to its own ``bd serve``. A remote
+        board's edges go through the peer relay, which is steps 4-5
+        (claunch-6hhbz.1); until those steps widen this check on purpose, a
+        remote backend that happens to grow a method of the same name does
+        not route the scan through it.
+        """
+        if self.unusable_reason(root):
+            return None
+        backend = self.backend_for(root)
+        if getattr(backend, "transport", None) != "local":
+            return None
+        fn = getattr(backend, name, None)
+        if not callable(fn):
+            return None
+        # LocalBackend always has the methods; whether this board has a
+        # bd serve to answer them is the setting (beads.bd_serve.<board>).
+        serves = getattr(backend, "serves", None)
+        if callable(serves) and not serves(root):
+            return None
+        return fn
+
+    @staticmethod
+    async def _bulk_edges(
+        key, root: Path, rows: Sequence[dict], bulk: Callable,
+    ) -> Tuple[List[dict], bool]:
+        """Every row's stored edges through a bulk read; ``(edges, complete)``.
+
+        The path for a board on ``bd`` (claunch-nw6b1, decision A'). It asks
+        about EVERY row, with no ``dependency_count`` filter: on ``bd`` that
+        count is ``blocks`` alone (measured: 68 rows, sum 81 = the ``blocks``
+        rows, on a board with 1,012 edges), so filtering by it kept 133 of
+        1,012 edges. And it asks about every row rather than the open ones,
+        because an edge is stored on the depending side: dropping a closed
+        child's id would drop the edge that draws it under its open parent.
+
+        ``complete`` is ``False`` when a request failed or the row count
+        passed :data:`DEPS_REQUEST_LIMIT` requests. The caller must not
+        cache such a result -- a partial edge set held for :data:`DEPS_TTL`
+        draws a wrong graph with nothing to say so, which is the defect this
+        path replaces. ``missing`` ids are not a failure: a row listed and
+        then deleted before its edges were read is an ordinary race.
+        """
+        batch = DEPS_BATCH
+        ids = [str(r.get("id")) for r in rows if r.get("id")]
+        chunks = [ids[i:i + batch] for i in range(0, len(ids), batch)]
+        complete = True
+        if len(chunks) > DEPS_REQUEST_LIMIT:
+            log.warning(
+                "beads: %s has %d issues, more than %d edge requests of %d "
+                "cover; the edges past them are not read and this edge set "
+                "is not cached", key, len(ids), DEPS_REQUEST_LIMIT, batch,
+            )
+            chunks = chunks[:DEPS_REQUEST_LIMIT]
+            complete = False
+        out: List[dict] = []
+        for chunk in chunks:
+            try:
+                doc = await bulk(root, chunk)
+            except cli_beads.BeadsError as exc:
+                log.warning(
+                    "beads: an edge read of %d issues on %s failed; this edge "
+                    "set is incomplete and not cached: %s", len(chunk), key, exc,
+                )
+                complete = False
+                continue
+            doc = doc if isinstance(doc, dict) else {}
+            for row in doc.get("items") or []:
+                if not isinstance(row, dict):
+                    continue
+                src, dst = row.get("issue_id"), row.get("depends_on_id")
+                if not src or not dst:
+                    continue
+                out.append({
+                    "from": src,
+                    "to": dst,
+                    "type": row.get("type") or row.get("dependency_type") or "",
+                })
+            missing = doc.get("missing") or []
+            if missing:
+                log.debug("beads: %s: %d issues gone before their edges were "
+                          "read: %s", key, len(missing), missing[:5])
+        return out, complete
 
     #: One issue's family, keyed by ``<root>\n<id>`` and dropped with the
     #: listing it was read beside (:meth:`invalidate`).
@@ -2894,7 +3189,38 @@ class Board:
         both the edge and the row the pane prints. A failed read answers no
         edges: the pane loses its family box, and the issue itself is already
         on its way back from :meth:`show`.
+
+        A backend with ``family_row`` (a board on ``bd``) has no ``dep list
+        --direction``; one ``get ?include_dependents=true`` answers both ends
+        (claunch-nw6b1). The directions map as ``br``'s did here: ``down``
+        is what the issue depends on -- its parent -- and that is
+        ``dependencies[]``; ``up`` is what depends on it -- its children --
+        and that is ``dependents[]``. Both lists carry every type, so the
+        ``parent-child`` filter below is what keeps a ``related`` or
+        ``blocks`` neighbour out of the family.
         """
+        family_row = self._local_bulk_read(root, "family_row")
+        if family_row is not None:
+            try:
+                doc = await family_row(root, issue_id)
+            except cli_beads.BeadsError as exc:
+                log.debug("beads: no %s family edges for %r: %s",
+                          direction, issue_id, exc)
+                return []
+            doc = doc if isinstance(doc, dict) else {}
+            side = "dependencies" if direction == "down" else "dependents"
+            out: List[tuple] = []
+            for row in doc.get(side) or []:
+                if not isinstance(row, dict):
+                    continue
+                other = row.get("id")
+                if not other or other == issue_id:
+                    continue
+                kind = row.get("dependency_type") or row.get("type") or ""
+                if kind != "parent-child":
+                    continue
+                out.append((other, row))
+            return out
         try:
             data = await self.br(
                 root, ["dep", "list", issue_id, "--direction", direction,

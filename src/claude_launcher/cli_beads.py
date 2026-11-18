@@ -425,6 +425,10 @@ def normalized_for_policy(words: Sequence[str]) -> Tuple[str, ...]:
             if name in BR_GLOBAL_VALUE_FLAGS:
                 i += 1 if "=" in word else 2
                 continue
+            width = _short_value_width(word, BR_GLOBAL_VALUE_FLAGS)
+            if width:
+                i += width
+                continue
             if name in BR_GLOBAL_FLAGS or word in BR_GLOBAL_SHORT_BOOLEANS:
                 i += 1
                 continue
@@ -462,17 +466,34 @@ def normalized_for_policy(words: Sequence[str]) -> Tuple[str, ...]:
 #: ``claunch beads --json delete <id>`` through, which is the same shape of
 #: hole as the two vocabularies above -- a rule that looks right and does not
 #: bite on the path callers actually take.
+#:
+#: ``bd``'s globals are here too (claunch-nw6b1, read from ``bd --help`` on
+#: 1.3.4). The two binaries coexist through the migration, and a global the
+#: policy does not know reads as the SUBCOMMAND: measured on a scratch
+#: board, ``bd --sandbox delete <id> --force`` deleted the issue for good
+#: while this policy, missing ``--sandbox``, answered no reason to refuse.
+#: A union is safe in the other direction: a bd-only global handed to br
+#: is an unknown flag br refuses on its own.
+BD_GLOBAL_FLAGS = (
+    "--database", "--directory", "--dolt-auto-commit", "--mem-profile",
+    "--cpu-profile", "--global", "--ignore-schema-skew", "--readonly",
+    "--sandbox",
+)
 BR_GLOBAL_FLAGS = (
     "--db", "--actor", "--json", "--no-daemon", "--no-auto-flush",
     "--no-auto-import", "--allow-stale", "--lock-timeout", "--no-db",
     "--verbose", "--quiet", "--no-color", "--help", "--version",
-)
+) + BD_GLOBAL_FLAGS
 
 #: The global options above that take a value in the NEXT word. Everything
 #: else is a boolean. Spelled out separately because getting one wrong moves
 #: the policy's reading of the argv by a word: treating ``--json`` as
-#: value-taking would swallow ``delete`` as its value.
-BR_GLOBAL_VALUE_FLAGS = ("--db", "--actor", "--lock-timeout")
+#: value-taking would swallow ``delete`` as its value. ``-C`` is bd's short
+#: ``--directory``; it is the one short global that takes a value.
+BD_GLOBAL_VALUE_FLAGS = (
+    "--database", "--directory", "-C", "--dolt-auto-commit", "--mem-profile",
+)
+BR_GLOBAL_VALUE_FLAGS = ("--db", "--actor", "--lock-timeout") + BD_GLOBAL_VALUE_FLAGS
 
 #: Short forms of the boolean globals. Any BUNDLE of these is also a global
 #: run of flags in br -- ``-vq``, ``-qvv``, ``-vqv`` all parse and all are
@@ -487,6 +508,37 @@ BR_GLOBAL_SHORT_BOOLEANS = ("-q", "-v", "-h", "-V")
 #: ``claunch beads -vq delete <id>`` deleted an issue while the policy
 #: reported no reason to refuse it.
 BR_GLOBAL_SHORT_LETTERS = frozenset("qvhV")
+
+
+def _short_value_width(word: str, value_options) -> int:
+    """How many words a SHORT option word carrying a value option consumes.
+
+    ``0`` when ``word`` is not one. The scans already read ``-C <dir>`` and
+    ``-C=<dir>``; both split on the option's NAME. bd's parser (cobra/pflag)
+    takes two more spellings, measured on bd 1.3.4 against a missing dir
+    (both answer ``cannot use -C directory "/nonexistent"``):
+
+    - attached: ``-C/nonexistent`` -- the value is the rest of the word;
+    - bundled: ``-qC/nonexistent``, ``-vqC/nonexistent`` -- boolean short
+      flags first, the value option last, its value attached or (``-qC``)
+      in the next word.
+
+    Neither has a name the scans knew, so the word read as the subcommand
+    and ``claunch beads -C<dir> delete <id> --force`` passed the policy
+    (review of claunch-nw6b1 @ 94182def2). Attached, the word consumes only
+    itself; a bundle ending on the value option consumes the next word too.
+    """
+    if len(word) < 2 or word[0] != "-" or word[1] == "-":
+        return 0
+    letters = word[1:]
+    for i, letter in enumerate(letters):
+        if "-" + letter in value_options:
+            if i == 0 and len(letters) == 1:
+                return 0  # plain ``-C``: the name-based reading already has it
+            return 1 if letters[i + 1:] else 2
+        if letter not in BR_GLOBAL_SHORT_LETTERS:
+            return 0
+    return 0
 
 
 def call_subcommand(args: Sequence[str]) -> Tuple[str, ...]:
@@ -516,6 +568,10 @@ def call_subcommand(args: Sequence[str]) -> Tuple[str, ...]:
         name = word.split("=", 1)[0]
         if name in BR_GLOBAL_VALUE_FLAGS:
             i += 2 if "=" not in word else 1
+            continue
+        width = _short_value_width(word, BR_GLOBAL_VALUE_FLAGS)
+        if width:
+            i += width
             continue
         if name in BR_GLOBAL_FLAGS:
             i += 1
@@ -868,12 +924,15 @@ def bind_text_values(args: List[str]) -> List[str]:
 #: :func:`_positional_slots` needs from them: an option that takes a value
 #: hides the token behind it, and reading that token as a positional is how
 #: a scan goes wrong. Read against **br 0.2.14**; unchanged in **br 0.7.1**.
-GLOBAL_VALUE_OPTIONS = ("--db", "--actor", "--lock-timeout")
+#: ``bd``'s globals (1.3.4) are added for the same reason as in
+#: :data:`BR_GLOBAL_FLAGS`: an unknown value-taking global would leave its
+#: value to be read as a positional.
+GLOBAL_VALUE_OPTIONS = ("--db", "--actor", "--lock-timeout") + BD_GLOBAL_VALUE_FLAGS
 GLOBAL_FLAGS = (
     "--json", "--no-daemon", "--no-auto-flush", "--no-auto-import",
     "--allow-stale", "--no-db", "--verbose", "-v", "--quiet", "-q",
     "--no-color", "--help", "-h",
-)
+) + tuple(f for f in BD_GLOBAL_FLAGS if f not in BD_GLOBAL_VALUE_FLAGS)
 
 #: The same split for ``br create`` (``br create --help``, br 0.2.14; the
 #: options from ``--description-file`` on are br 0.7.1's).
