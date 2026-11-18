@@ -1797,6 +1797,56 @@ def test_an_advance_that_reaches_the_candidate_re_measures(tmp_path, capsys, bra
     assert f"advance check: overlap -- " in out and why in out, out
 
 
+# --- claunch-hu29j: an overlap that only rewritten test modules cause is narrowed
+def test_an_advance_through_a_rewritten_test_module_narrows_the_re_measurement(tmp_path, capsys):
+    repo, _ = _layout_repo(
+        tmp_path,
+        branch={"src/pkg/alpha.py": "A = 2\n", "src/pkg/beta.py": "B = 2\n"},
+        advance={"tests/test_alpha.py": "from pkg import alpha\nX = 1\n"},
+    )
+    code, out = _advance_verdict(repo, capsys)
+    assert code == merge_ready.REMEASURE, out
+    # the old overlap line stays, and the narrowed list is machine readable
+    assert "advance check: overlap -- " in out
+    assert "includes advanced test module(s): tests/test_alpha.py" in out
+    assert "advance check: narrow -- only 1 of 2 selected module(s)" in out
+    assert "narrow-modules: tests/test_alpha.py\n" in out
+    assert "--only tests/test_alpha.py" in out
+    assert merge_ready.narrow_modules(
+        repo, None, _git(repo, "rev-parse", "cand").strip(),
+        _git(repo, "rev-parse", "master").strip(),
+    ) == ["tests/test_alpha.py"]
+
+
+def test_a_selected_module_that_imports_an_advanced_test_module_is_not_skipped(tmp_path, capsys):
+    # review of 719e729f8: test_beta (selected) imports test_alpha (advanced,
+    # outside the selection). The base ruled this overlap; it must never be skip
+    repo, _ = _layout_repo(
+        tmp_path,
+        branch={"src/pkg/beta.py": "B = 2\n",
+                "tests/test_beta.py": "from test_alpha import helper\nY = 1\n"},
+        advance={"tests/test_alpha.py": "def helper(x):\n    return x\n"},
+    )
+    code, out = _advance_verdict(repo, capsys)
+    assert code == merge_ready.REMEASURE, out
+    assert "advance check: skip" not in out and "ready" not in out.splitlines()[0]
+    assert "selected module(s) import an advanced test module: tests/test_beta.py" in out
+
+
+def test_a_source_the_selection_reads_keeps_the_whole_re_measurement(tmp_path, capsys):
+    # the advance rewrites a test module AND a source a selected module reads:
+    # narrowing would hide the second, so it is a plain overlap
+    repo, _ = _layout_repo(
+        tmp_path,
+        branch={"src/pkg/alpha.py": "A = 2\n", "tests/test_beta.py": "from pkg import beta\nY = 1\n"},
+        advance={"tests/test_alpha.py": "from pkg import alpha\nX = 1\n", "src/pkg/beta.py": "B = 2\n"},
+    )
+    code, out = _advance_verdict(repo, capsys)
+    assert code == merge_ready.REMEASURE, out
+    assert "read by selected module(s): tests/test_beta.py" in out
+    assert "narrow-modules:" not in out
+
+
 @pytest.mark.parametrize(
     "branch, advance, why",
     [

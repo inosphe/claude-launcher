@@ -590,6 +590,14 @@ SUITE_WIDE = frozenset(
 #: verdict; the other two keep the re-measurement and say why.
 SKIP, OVERLAP, UNSURE = "skip", "overlap", "unsure"
 
+#: The fourth answer (claunch-hu29j). The advance reaches the candidate only
+#: through test modules it rewrote that the candidate's selection runs; no
+#: source the selection reads, no import hop from one. The re-measurement is
+#: still required, but only for those modules and the selected modules that
+#: import them (:func:`_advance_verdict` returns them). Everything else the
+#: selection runs read the same files when it was green.
+NARROW = "narrow"
+
 
 def _suite_wide(path: str) -> bool:
     p = Path(path)
@@ -673,6 +681,26 @@ def _candidate_receipt(ct, repo: Path, tree: str, needed: set) -> Optional[Path]
 def _disjoint_advance(
     repo: Path, ref: str, tip: str, target_tip: str
 ) -> Tuple[str, List[str]]:
+    """:func:`_advance_verdict` without the narrowed module list."""
+    verdict, lines, _ = _advance_verdict(repo, ref, tip, target_tip)
+    return verdict, lines
+
+
+def narrow_modules(
+    repo: Path, ref: Optional[str], tip: str, target_tip: str
+) -> Optional[List[str]]:
+    """The modules a re-measurement of ``tip`` on ``target_tip`` must run, or None.
+
+    ``None`` means the advance check could not narrow the run (it would skip,
+    overlap, or is unsure): the caller measures the whole selection, as before.
+    """
+    verdict, _, rerun = _advance_verdict(repo, ref or "", tip, target_tip)
+    return rerun if verdict == NARROW else None
+
+
+def _advance_verdict(
+    repo: Path, ref: str, tip: str, target_tip: str
+) -> Tuple[str, List[str], Optional[List[str]]]:
     """Does the target's advance reach nothing this candidate's tests read?
 
     The re-measurement this gate asks for re-runs the candidate's own
@@ -701,9 +729,16 @@ def _disjoint_advance(
       ten modules).
     * an empty candidate selection: there is no measurement to carry over.
 
-    Returns ``(SKIP | OVERLAP | UNSURE, lines)``; the lines are the evidence
-    -- advance paths, candidate paths, the rule that decided -- and are
-    printed either way.
+    A fourth answer, ``NARROW`` (claunch-hu29j), is an overlap whose only
+    cause is the first rule below: the advance rewrote test modules the
+    candidate's selection runs and touched nothing else the selection reads.
+    The measurement still stands for every selected module except those test
+    modules and the selected modules that import them, so only those need to
+    run again. The third element is that module list (None for the others).
+
+    Returns ``(SKIP | NARROW | OVERLAP | UNSURE, lines, modules)``; the lines
+    are the evidence -- advance paths, candidate paths, the rule that decided
+    -- and are printed either way.
     """
     preview = _resolve(repo, ref)
     parents: List[str] = []
@@ -720,17 +755,17 @@ def _disjoint_advance(
         measured = _tree(repo, tip)
         anchor = None
     if not base or measured is None:
-        return UNSURE, ["advance check: cannot find what the candidate was measured on"]
+        return UNSURE, ["advance check: cannot find what the candidate was measured on"], None
     if _git(repo, "merge-base", "--is-ancestor", base, target_tip).returncode != 0:
         return UNSURE, [
             f"advance check: {base[:12]} is not an ancestor of the target "
             f"{target_tip[:12]}, so there is no advance to read"
-        ]
+        ], None
     advance = _code_paths(repo, base, target_tip)
     candidate = _code_paths(repo, base, measured)
     landing, _ = _landing_tree(repo, tip, target_tip)
     if advance is None or candidate is None or landing is None:
-        return UNSURE, ["advance check: git could not list the two diffs"]
+        return UNSURE, ["advance check: git could not list the two diffs"], None
     adv = sorted({p for _, paths in advance for p in paths})
     cand = sorted({p for _, paths in candidate for p in paths})
     lines = [
@@ -739,11 +774,11 @@ def _disjoint_advance(
         f"candidate: {len(cand)} code path(s): {', '.join(cand) or '-'}",
     ]
 
-    def unsure(why: str) -> Tuple[str, List[str]]:
-        return UNSURE, lines + [f"advance check: unsure, re-measuring -- {why}"]
+    def unsure(why: str) -> Tuple[str, List[str], Optional[List[str]]]:
+        return UNSURE, lines + [f"advance check: unsure, re-measuring -- {why}"], None
 
-    def overlap(why: str) -> Tuple[str, List[str]]:
-        return OVERLAP, lines + [f"advance check: overlap -- {why}"]
+    def overlap(why: str) -> Tuple[str, List[str], Optional[List[str]]]:
+        return OVERLAP, lines + [f"advance check: overlap -- {why}"], None
 
     structural = sorted(p for status, paths in advance if status != "M" for p in paths)
     if structural:
@@ -767,8 +802,27 @@ def _disjoint_advance(
                 return unsure(f"could not read the landing tree {landing[:12]}")
             cand_sel = set(ct.select(root, cand))
             adv_map = {p: set(ct.map_one(root, p)) for p in adv}
-            adv_sel = set().union(*adv_map.values()) if adv_map else set()
-            hop = {name for name, _, _ in ct.reached_indirectly(root, adv, adv_sel)}
+            # The advance's test modules and the rest are asked apart: a
+            # rewritten test module is read by itself and by what imports
+            # it, while a source path is read by every module the rules map
+            # it to (claunch-hu29j).
+            adv_tests = [p for p in adv if _is_test_module(p)]
+            adv_src = [p for p in adv if p not in adv_tests]
+            src_sel = set().union(*(adv_map[p] for p in adv_src)) if adv_src else set()
+            hop_src = (
+                {name for name, _, _ in ct.reached_indirectly(root, adv_src, src_sel)}
+                if adv_src else set()
+            )
+            hit_tests = set(adv_tests) & cand_sel
+            # The hop starts from every advanced test module, selected or
+            # not: a selected module that imports a rewritten helper module
+            # outside the selection is read by the advance (review of
+            # 719e729f8; the base ruled it overlap, never skip).
+            tests_sel = set().union(*(adv_map[p] for p in adv_tests)) if adv_tests else set()
+            hop_tests = (
+                {name for name, _, _ in ct.reached_indirectly(root, adv_tests, tests_sel)}
+                if adv_tests else set()
+            )
     except Exception as exc:  # the rules are a bonus answer; never break the gate
         return unsure(f"the selection rules could not run ({exc})")
     lines.append(
@@ -781,12 +835,12 @@ def _disjoint_advance(
     if unmapped:
         return unsure(f"no rule maps {', '.join(unmapped)} to a test, so who reads it is unknown")
     for label, names in (
-        ("the candidate's selection includes advanced test module(s)", set(adv) & cand_sel),
-        ("advanced paths are read by selected module(s)", adv_sel & cand_sel),
-        ("advanced paths are one import hop from selected module(s)", hop & cand_sel),
+        ("advanced paths are read by selected module(s)", src_sel & cand_sel),
+        ("advanced paths are one import hop from selected module(s)", hop_src & cand_sel),
     ):
         if names:
             return overlap(f"{label}: {', '.join(sorted(names))}")
+    rerun = sorted(hit_tests | (hop_tests & cand_sel))
     if anchor is None:
         receipt = _candidate_receipt(ct, repo, measured, cand_sel)
         if receipt is None:
@@ -796,12 +850,39 @@ def _disjoint_advance(
             )
         anchor = f"receipt {receipt.name} for the tip's tree, measured on {base[:12]}"
     lines.append(f"measured: {anchor}")
+    if rerun:
+        parts = []
+        if hit_tests:
+            parts.append(
+                f"the candidate's selection includes advanced test module(s): "
+                f"{', '.join(sorted(hit_tests))}"
+            )
+        hop_hit = sorted(hop_tests & cand_sel - hit_tests)
+        if hop_hit:
+            parts.append(
+                f"selected module(s) import an advanced test module: {', '.join(hop_hit)}"
+            )
+        why = "; ".join(parts)
+        if len(rerun) >= len(cand_sel):
+            return overlap(why)
+        return NARROW, lines + [
+            f"advance check: overlap -- {why}",
+            f"advance check: narrow -- only {len(rerun)} of {len(cand_sel)} selected "
+            f"module(s) need the re-measurement; the other {len(cand_sel) - len(rerun)} "
+            f"read nothing the advance changed",
+            "narrow-modules: " + " ".join(rerun),
+        ], rerun
     lines.append(
         f"rule: no advanced path is a candidate path, a selected module, read by "
-        f"one ({len(adv_sel)} module(s) read the advance), or one import hop "
-        f"from one ({len(hop)})"
+        f"one ({len(src_sel)} module(s) read the advance), or one import hop "
+        f"from one ({len(hop_src)})"
     )
-    return SKIP, lines
+    return SKIP, lines, None
+
+
+def _is_test_module(path: str) -> bool:
+    p = Path(path)
+    return p.parts[:1] == ("tests",) and p.suffix == ".py" and p.name.startswith("test_")
 
 
 def _landing_tree(repo: Path, tip: str, target_tip: str) -> Tuple[Optional[str], str]:
@@ -1277,6 +1358,18 @@ def _checkout_note(
         )
 
 
+def _narrow_recipe(branch: str, target: str, modules: List[str]) -> str:
+    """The cheaper re-measurement an overlap on advanced test modules allows."""
+    return (
+        "  the advance overlaps only through rewritten test modules, so the "
+        "re-measurement may run just these (claunch-hu29j):\n"
+        f"    uv run --no-sync python tools/preview_land.py --branch {branch} "
+        f"--base {target} --only {','.join(modules)}\n"
+        "  several candidates at once: repeat --branch; one measurement covers "
+        "the bundle and each candidate keeps its own preview ref"
+    )
+
+
 def _recipe(branch: str, target: str, ref: str) -> str:
     """The cheaper remedy, spelled out where the verdict is read."""
     return (
@@ -1580,7 +1673,7 @@ def _answer(argv: Optional[List[str]] = None) -> int:
                 f"-- {where} [{asked_by}]"
             )
             return _ready(repo, args.checkout, branch_name, target, tip)
-        verdict, advance_lines = _disjoint_advance(repo, ref, tip, target_tip)
+        verdict, advance_lines, narrow = _advance_verdict(repo, ref, tip, target_tip)
         if verdict == SKIP:
             print(
                 f"ready: target advance does not reach this candidate's tests "
@@ -1590,7 +1683,7 @@ def _answer(argv: Optional[List[str]] = None) -> int:
                 print(f"  {line}")
             return _ready(repo, args.checkout, branch_name, target, tip)
     else:
-        advance_lines = []
+        advance_lines, narrow = [], None
 
     swept, note = _swept_green(repo, tip, target_tip)
     if swept is not None:
@@ -1627,6 +1720,8 @@ def _answer(argv: Optional[List[str]] = None) -> int:
     for line in advance_lines:
         print(f"  {line}")
     print(_recipe(branch_name, target, ref))
+    if narrow:
+        print(_narrow_recipe(branch_name, target, narrow))
     _checkout_note(repo, args.checkout, branch_name, target, tip)
     return REMEASURE
 

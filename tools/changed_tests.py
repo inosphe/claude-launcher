@@ -2967,6 +2967,20 @@ def main(argv: Optional[list] = None) -> int:
         ),
     )
     ap.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="MODULE",
+        help=(
+            "run exactly these modules instead of the ones the change selects "
+            "(repeatable; claunch-hu29j). For a re-measurement whose advance "
+            "check (tools/merge_ready.py) proved the rest of the selection "
+            "reads nothing that moved. Recorded in the receipt's selection and "
+            "part of its key, so it never answers for the whole selection. "
+            "Refused with --full: the suite is not a module list"
+        ),
+    )
+    ap.add_argument(
         "--known-failures",
         type=Path,
         default=None,
@@ -3123,6 +3137,19 @@ def main(argv: Optional[list] = None) -> int:
     included = [f for f in named if f not in derived]
     if named:
         files = sorted(derived | set(named))
+    if args.only:
+        if mode == test_tree.FULL:
+            print("cannot tell: --only names modules and --full runs the suite")
+            return CANNOT_TELL
+        only, problem = resolve_includes(repo, args.only)
+        if problem is not None:
+            print(f"cannot tell: --only {problem}")
+            return CANNOT_TELL
+        print(
+            f"narrowed: --only runs {len(only)} module(s) instead of the "
+            f"{len(files)} the change selects (claunch-hu29j)"
+        )
+        files, included = sorted(set(only)), []
     deselect = list(args.deselect)
     if args.known_failures is not None:
         try:

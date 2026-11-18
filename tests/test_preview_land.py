@@ -3,6 +3,9 @@
 D1 a green measurement leaves refs/claunch/preview/<branch> on a merge whose
    parents are the candidate's tip and --base, and no worktree is left
 D2 a failed measurement or a conflict leaves no ref and no worktree
+D4 several --branch are measured once and each gets its own two-parent ref; a
+   red bundle falls back to one by one, a conflicting candidate is left out
+D5 --only reaches changed_tests.py --only
 D3 a preview made before another change landed on other paths is accepted by
    merge_ready --allow-target-advance after the target moved
 """
@@ -99,3 +102,92 @@ def test_older_preview_is_accepted_after_the_target_moves_on_other_paths(repo, t
         [sys.executable, str(READY), "--repo", str(repo), "--branch", "b"],
         capture_output=True, text=True)
     assert without.returncode == 1, without.stdout + without.stderr
+
+
+def run_bundle(repo, scratch, branches, measure=PASS, *extra):
+    argv = [sys.executable, str(PREVIEW), "--repo", str(repo), "--base", "master",
+            "--scratch", str(scratch), "--measure-cmd", measure, *extra]
+    for b in branches:
+        argv += ["--branch", b]
+    return subprocess.run(argv, capture_output=True, text=True)
+
+
+def counting(tmp_path, body=""):
+    """A measure command that logs each run, optionally failing on ``body``."""
+    log = tmp_path / "runs.log"
+    code = f"open({str(log)!r}, 'a').write('x'); " + (body or "pass")
+    return log, shlex.join([Path(sys.executable).as_posix(), "-c", code])
+
+
+def test_a_bundle_is_measured_once_and_each_candidate_gets_its_own_ref(repo, tmp_path):
+    log, measure = counting(tmp_path)
+    done = run_bundle(repo, tmp_path / "scratch", ["a", "b"], measure)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert log.read_text() == "x", "one measurement for the bundle"
+    for name in ("a", "b"):
+        head = git(repo, "rev-parse", f"refs/claunch/preview/{name}")
+        parents = git(repo, "log", "-1", "--format=%P", head).split()
+        assert set(parents) == {git(repo, "rev-parse", "master"), git(repo, "rev-parse", name)}
+    assert len(worktrees(repo)) == 1
+
+
+def test_a_red_bundle_is_measured_one_by_one(repo, tmp_path):
+    # red only when both candidates are present together
+    log, measure = counting(
+        tmp_path, "import os; raise SystemExit(1 if os.path.exists('a.txt') and os.path.exists('b.txt') else 0)")
+    done = run_bundle(repo, tmp_path / "scratch", ["a", "b"], measure)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "measuring them one by one" in done.stdout
+    assert log.read_text() == "xxx", "the bundle, then each candidate"
+    for name in ("a", "b"):
+        git(repo, "rev-parse", "--verify", f"refs/claunch/preview/{name}")
+    assert len(worktrees(repo)) == 1
+
+
+def test_a_candidate_that_conflicts_is_left_out_of_the_bundle(repo, tmp_path):
+    git(repo, "switch", "-q", "-c", "clash", "master")
+    commit(repo, "a.txt", "other\n", "clash with a")
+    git(repo, "switch", "-q", "master")
+    done = run_bundle(repo, tmp_path / "scratch", ["a", "clash", "b"])
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "left out of the bundle" in done.stdout
+    git(repo, "rev-parse", "--verify", "refs/claunch/preview/a")
+    git(repo, "rev-parse", "--verify", "refs/claunch/preview/b")
+    assert subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+                           "refs/claunch/preview/clash"], capture_output=True).returncode != 0
+
+
+def test_preview_ref_with_several_branches_is_refused(repo, tmp_path):
+    done = run_bundle(repo, tmp_path / "scratch", ["a", "b"], PASS, "--preview-ref", "refs/x")
+    assert done.returncode == 2
+    assert "names one ref" in done.stderr
+
+
+def test_only_is_passed_to_the_changed_tests_gate(tmp_path):
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import preview_land
+    finally:
+        sys.path.remove(str(ROOT / "tools"))
+    seen = []
+    real = subprocess.run
+    preview_land.subprocess.run = lambda step, *a, **k: (
+        seen.append(step) or subprocess.CompletedProcess(step, 0))
+    try:
+        assert preview_land._measure("/w", "base", None, None, ["tests/test_x.py", "tests/test_y.py"]) == 0
+    finally:
+        preview_land.subprocess.run = real
+    gate = seen[-1]
+    assert gate[gate.index("--only") + 1] == "tests/test_x.py"
+    assert gate.count("--only") == 2
+
+
+def test_the_leader_workflow_names_the_flags_and_the_line_the_tools_print():
+    """The canonical text and the tools are one contract (claunch-hu29j): the
+    flag the leader is told to pass, and the line it is told to look for."""
+    text = (ROOT / "src" / "claude_launcher" / "workflows" / "v2"
+            / "improv-leader-v2.yaml").read_text(encoding="utf-8")
+    assert "--auto-narrow" in text and "narrow-modules:" in text
+    helped = subprocess.run([sys.executable, str(PREVIEW), "--help"], capture_output=True, text=True)
+    assert "--auto-narrow" in helped.stdout
+    assert "narrow-modules: " in (ROOT / "tools" / "merge_ready.py").read_text(encoding="utf-8")
