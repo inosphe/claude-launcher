@@ -80,9 +80,9 @@ def _entry(cfg: Optional[dict]) -> dict:
     if res.forced or res.fallback or res.strategy != "immediate":
         return {}
     kinds = raw.get("kinds") if isinstance(raw.get("kinds"), dict) else {}
-    # Keys folded the way the normalizer folds them, so the entry read here
-    # is the one the resolver judged ("Session_Reminder" is session_reminder).
-    kinds = {str(k).strip().lower(): v for k, v in kinds.items()}
+    # Kind keys are exact: the normalizer refuses any other spelling
+    # ("Session_Reminder" is an unknown kind), so the raw lookup reads the
+    # entry the resolver judged.
     entry = kinds.get(KIND) or kinds.get("default")
     if isinstance(entry, str) or not isinstance(entry, dict) or not entry.get("backoff"):
         return {}

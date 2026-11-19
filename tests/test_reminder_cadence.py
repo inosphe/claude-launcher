@@ -15,7 +15,7 @@ import asyncio
 import pytest
 
 from claude_launcher import store
-from claude_launcher.daemon import compaction_state, mesh_roles, reminder_cadence, session_reminder
+from claude_launcher.daemon import compaction_state, delivery_strategy, mesh_roles, reminder_cadence, session_reminder
 from claude_launcher.daemon.harness import SessionDef
 
 BACKOFF = {
@@ -121,18 +121,22 @@ def test_whether_the_backoff_applies_is_the_resolver_s_answer():
         assert reminder_cadence.policy(cfg)["backoff"] is False, cfg
 
 
-def test_the_entry_is_read_under_the_key_the_resolver_folded():
-    """claunch-2ybw3.2.2 (b): the normalizer folds kind keys to lower case
-    and the resolver applies a ``Session_Reminder`` entry; the cadence reads
-    the same entry, so its backoff and its ``base`` take effect."""
-    cfg = {"notice_delivery": {"enabled": True, "kinds": {" Session_Reminder ": {
+def test_a_misspelt_kind_key_backs_nothing_off_on_either_side():
+    """claunch-2ybw3.2.2 (b): kind keys are exact. The normalizer refuses a
+    ``Session_Reminder`` key as an unknown kind, so the resolver treats the
+    block as the default and the cadence backs nothing off -- the two agree.
+    The exact key is read, base included."""
+    for key in ("Session_Reminder", " session_reminder ", "DEFAULT"):
+        cfg = {"notice_delivery": {"enabled": True, "kinds": {key: {
+            "mode": "immediate", "backoff": {"factor": 2, "max": 3000}}}}}
+        with pytest.raises(delivery_strategy.StrategyError):
+            delivery_strategy.normalize_notice_delivery(cfg["notice_delivery"])
+        assert reminder_cadence.policy(cfg)["backoff"] is False, key
+    cfg = {"notice_delivery": {"enabled": True, "kinds": {"session_reminder": {
         "mode": "immediate", "backoff": {"base": 900, "factor": 2, "max": 3000}}}}}
     pol = reminder_cadence.policy(cfg)
     assert pol["backoff"] is True and pol["base"] == 900.0
     assert reminder_cadence.interval(600.0, {"backoff": 1}, cfg) == 1800.0
-    via_default = {"notice_delivery": {"enabled": True, "kinds": {"DEFAULT": {
-        "mode": "immediate", "backoff": {"factor": 2, "max": 3000}}}}}
-    assert reminder_cadence.policy(via_default)["backoff"] is True
 
 
 # --------------------------------------------------------------------------- #

@@ -191,7 +191,7 @@ def test_a_default_backoff_warns_only_for_the_kinds_it_does_not_reach():
     # the default backoff then reaches no applied kind, as before.
     warnings = []
     ds.normalize_notice_delivery(
-        {"kinds": {"default": entry, "Session_Reminder": {"mode": "immediate"}}},
+        {"kinds": {"default": entry, "session_reminder": {"mode": "immediate"}}},
         warnings)
     assert any("notice_delivery.kinds.default: backoff is not applied yet" in w
                for w in warnings), warnings
