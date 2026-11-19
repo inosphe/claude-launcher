@@ -3029,9 +3029,9 @@ def _cmd_daemon_config(args: argparse.Namespace) -> int:
     if args.value is None:
         print(cfg[args.key])
         return 0
-    if isinstance(store.DAEMON_DEFAULTS.get(args.key), dict):
-        print(f"error: {args.key} is a nested block -- edit it with "
-              f"'claunch daemon {args.key.replace('_', '-')} --set <path>=<value>'",
+    if args.key == "notice_delivery":
+        print("error: notice_delivery is a nested block -- edit it with "
+              "'claunch daemon notice-delivery --set <path>=<value>'",
               file=sys.stderr)
         return 1
     if args.key in _PERSON_ONLY_KEYS and os.environ.get("CLAUNCH_SESSION"):
