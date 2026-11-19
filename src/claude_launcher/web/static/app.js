@@ -71487,6 +71487,8 @@ function refreshGateSessionStates() {
 const NOTICE_HISTORY_KEY = "claunch.noticeHistory";
 const NOTICE_HIDDEN_KEY = "claunch.noticeHidden";
 const NOTICE_DELETED_KEY = "claunch.noticeDeleted";
+/* Requests this browser brought back after deleting them; see gateRestore. */
+const NOTICE_RESTORED_KEY = "claunch.noticeRestored";
 /* A request put aside until a chosen time comes back (claunch-6scxn). Its
    own key, not NOTICE_HIDDEN_KEY: Hide means "I have dealt with this", a
    reminder means "bring this back to me at 1h", and a set that mixes them
@@ -72421,24 +72423,156 @@ const gateHiddenIds = new Set(
   })()
 );
 /* Deleted notifications stay deleted even if a stale feed returns them.
-   The gate itself, including its deadline, remains on the daemon. */
-const gateDeletedIds = new Set((() => {
-  const saved = noticeLoad(NOTICE_DELETED_KEY, []);
-  return Array.isArray(saved) ? saved.filter((k) => typeof k === "string") : [];
-})());
+   The gate itself, including its deadline, remains on the daemon.
+
+   Two sets, and the reason is claunch-nc3lk: `gateDeletedIds` is this
+   browser's own memory (localStorage, as it has been since claunch-hdlfs),
+   and `gateDeletedRemote` is what the daemon's notice store says was
+   deleted anywhere (daemon/notice_sync.py `deleted`). Before the second
+   one the delete lived in one browser only, so the same reader opening the
+   dashboard in another browser — or on another device — got the card back
+   and read that as the delete not working. A request counts as deleted if
+   either set names it.
+
+   The local set is stored with the time each id was deleted
+   (`{"<kind>:<id>": <epoch ms>}`). An array of bare ids is the shape
+   written before claunch-nc3lk and is still read; those ids have no stamp
+   and are taken as deleted now, so an upgrade expires them one TTL from the
+   first load after it rather than keeping them for ever. */
+const NOTICE_DELETED_TTL_MS = 7 * 24 * 3600 * 1000;
+const NOTICE_DELETED_MAX = 400;
+
+const gateDeletedAt = (() => {
+  const saved = noticeLoad(NOTICE_DELETED_KEY, null);
+  const out = new Map();
+  if (Array.isArray(saved)) {
+    for (const k of saved) if (typeof k === "string") out.set(k, Date.now());
+    // The stamps above are computed once and are the upgrade's one TTL; the
+    // prune only writes after something expires, so without this write the
+    // next load would read the same array again and reset the age to zero.
+    noticeSave(NOTICE_DELETED_KEY, Object.fromEntries(out));
+  } else if (saved && typeof saved === "object") {
+    for (const [k, at] of Object.entries(saved)) {
+      if (typeof k === "string") out.set(k, Number.isFinite(at) ? at : Date.now());
+    }
+  }
+  return out;
+})();
+const gateDeletedIds = new Set(gateDeletedAt.keys());
+
+/* Keeps the local set from growing without bound: an id is dropped once its
+   delete is older than NOTICE_DELETED_TTL_MS (a prompt that has stood a week
+   is not coming back as a card), and the oldest go first past
+   NOTICE_DELETED_MAX. The daemon's record has its own, longer life
+   (notice_sync.MAX_RECORDS); this one is only the copy that keeps the card
+   away between polls. */
+function noticeDeletedPrune(now) {
+  const t = Number.isFinite(now) ? now : Date.now();
+  let moved = false;
+  for (const [key, at] of [...gateDeletedAt]) {
+    if (t - at > NOTICE_DELETED_TTL_MS) { gateDeletedAt.delete(key); gateDeletedIds.delete(key); moved = true; }
+  }
+  if (gateDeletedAt.size > NOTICE_DELETED_MAX) {
+    const over = gateDeletedAt.size - NOTICE_DELETED_MAX;
+    for (const [key] of [...gateDeletedAt].sort((a, b) => a[1] - b[1]).slice(0, over)) {
+      gateDeletedAt.delete(key);
+      gateDeletedIds.delete(key);
+      moved = true;
+    }
+  }
+  if (moved) noticeSave(NOTICE_DELETED_KEY, Object.fromEntries(gateDeletedAt));
+  return moved;
+}
+
+function noticeDeletedSave() {
+  noticeSave(NOTICE_DELETED_KEY, Object.fromEntries(gateDeletedAt));
+}
+/* "<type>:<request id>" deleted in some browser of this daemon. Filled from
+   the notice sync's answers (noticeSyncApply), never saved here: the
+   daemon's record is the copy that outlives this page.
+   `gateDeletedSeen` is the plain "<type>:<id>" of everything this page has
+   acted on because the daemon said so, so the panel's state signature and
+   the cards' reconciliation both move when a delete arrives from another
+   browser — without it the strip was redrawn but the panel, whose state is
+   a string, saw nothing change. */
+const gateDeletedRemote = new Set();
+const gateDeletedSeen = new Set();
+/* Requests this browser deleted and whose send to the daemon has not been
+   confirmed yet. Only a bookkeeping set: the local `gateDeletedIds` is what
+   keeps the card away meanwhile, and a failed send already goes back into
+   `noticeSync.out` on its own (noticeSyncTick's catch), so nothing has to
+   be retried from here. */
+const gateDeleteSending = new Set();
+
+/* The sync id a deleted gate is filed under on the daemon. A gate's card is
+   the same request in every browser, so the id is the pair the panel and the
+   strip already key it by — `gate:<kind>:<id>` — the same shape the standing
+   list uses for a gate ref (noticeStandingRefOf). */
+function gateDeleteSyncId(type, rid) {
+  return `gate:${type}:${String(rid)}`;
+}
+
+/* "<type>:<request id>" the reader brought back after deleting it by mistake.
+   The daemon's `deleted` only goes one way (it is one decision all browsers
+   share), so a restore cannot be written there; it is this browser's
+   override, kept like the delete itself, and the panel says so on the press
+   (claunch-nc3lk's risk note: a delete shared between devices cannot be
+   undone from the daemon's side). */
+const gateRestoredIds = new Set(
+  (() => {
+    const saved = noticeLoad(NOTICE_RESTORED_KEY, []);
+    return Array.isArray(saved) ? saved.filter((k) => typeof k === "string") : [];
+  })()
+);
 
 function gateIsDeleted(type, rid) {
-  return gateDeletedIds.has(`${type}:${rid}`);
+  const key = `${type}:${rid}`;
+  if (gateRestoredIds.has(key)) return false;
+  return gateDeletedIds.has(key) || gateDeletedRemote.has(gateDeleteSyncId(type, rid));
+}
+
+/* Brings a deleted request back on this browser: it leaves both the local
+   delete set and the restored-from-the-daemon set, and the row stands in the
+   panel again. The other browsers of this daemon keep their delete — the
+   daemon's record is theirs to see, and this page cannot write it away. */
+function gateRestore(type, rid) {
+  rid = String(rid);
+  const key = `${type}:${rid}`;
+  gateRestoredIds.add(key);
+  // Bounded like the delete set: the oldest restore is forgotten first, and
+  // forgetting one only means the daemon's `deleted` answers for it again.
+  while (gateRestoredIds.size > NOTICE_DELETED_MAX) {
+    gateRestoredIds.delete(gateRestoredIds.values().next().value);
+  }
+  noticeSave(NOTICE_RESTORED_KEY, [...gateRestoredIds]);
+  gateDeletedIds.delete(key);
+  gateDeletedAt.delete(key);
+  noticeDeletedSave();
+  gateDeletedSeen.delete(key);
+  gateDeletedRemote.delete(gateDeleteSyncId(type, rid));
+  noticeGateRefresh(type);
+  noticeTabsPost({ t: "gate-restore", type, rid });
+  noticeBellPaint();
+  noticePanelPaint();
 }
 
 function gateDelete(type, rid) {
   rid = String(rid);
-  const saved = noticeLoad(NOTICE_DELETED_KEY, []);
-  if (Array.isArray(saved)) {
-    for (const key of saved) if (typeof key === "string") gateDeletedIds.add(key);
-  }
+  // A request brought back with Restore and deleted again: the restore is
+  // this browser's override and would otherwise outrank this newer press.
+  if (gateRestoredIds.delete(`${type}:${rid}`)) noticeSave(NOTICE_RESTORED_KEY, [...gateRestoredIds]);
+  gateDeletedAt.set(`${type}:${rid}`, Date.now());
   gateDeletedIds.add(`${type}:${rid}`);
-  noticeSave(NOTICE_DELETED_KEY, [...gateDeletedIds]);
+  noticeDeletedSave();
+  // The daemon hears it too (claunch-nc3lk): the delete is not this
+  // browser's private note any more, it is the answer every browser of this
+  // daemon gets. The local set stays as well, so the delete keeps working
+  // while the request is in flight and on a daemon too old for the field.
+  gateDeleteSending.add(gateDeleteSyncId(type, rid));
+  noticeSyncQueue(gateDeleteSyncId(type, rid), { deleted: true });
+  // The panel and the bell read the union of both sets, so a delete of a
+  // request another browser already deleted still has to move them.
+  gateDeletedSeen.add(`${type}:${rid}`);
   gateRemindClear(type, rid);
   for (const [ids, key] of [[gateHiddenIds, NOTICE_HIDDEN_KEY], [gateReadIds, NOTICE_READ_KEY]]) {
     if (ids.delete(`${type}:${rid}`)) noticeSave(key, [...ids]);
@@ -72878,6 +73012,39 @@ function noticeSyncApply(rows) {
     if (r.dismissed || r.read === true) {
       for (const [key, card] of [...notices]) if (card.sync === r.id) dismissNotice(key);
     }
+    // A gate another browser deleted (claunch-nc3lk): the id is
+    // `gate:<kind>:<id>`, which is the same pair this page keys the card,
+    // the bell and the panel row by. The card goes here; the panel and the
+    // bell are repainted once at the end, and the seen-set is what makes
+    // them (and a redraw) notice.
+    if (r.deleted === true && r.id.startsWith("gate:")) {
+      const [, kind, ...rest] = r.id.split(":");
+      if (!gateDeletedRemote.has(r.id)) {
+        gateDeletedRemote.add(r.id);
+        gateDeletedSeen.add(`${kind}:${rest.join(":")}`);
+        changed = true;
+      }
+      // The history row goes with the card, as it does for a delete made
+      // here (gateDelete): the row is the same request, and this page did
+      // not record it after the daemon said the notification was deleted.
+      for (let i = noticeHistory.length - 1; i >= 0; i -= 1) {
+        const gate = noticeHistory[i].gate;
+        if (gate && gateIsDeleted(gate.type, gate.rid)) {
+          noticeHistory.splice(i, 1);
+          changed = true;
+        }
+      }
+      for (const [key, card] of [...notices]) {
+        const gate = card.node && card.node.__noticeGate;
+        if (!gate) continue;
+        const rid = String(typeof gate.rid === "function" ? gate.rid() : gate.rid);
+        // gateIsDeleted, not the raw pair: a request this browser restored
+        // stays back even though the daemon keeps answering `deleted` for it
+        // (the flag only goes one way and every answer carries it again).
+        if (gateIsDeleted(gate.type, rid)) dismissNotice(key);
+      }
+      continue;
+    }
     // A change still waiting to go out is newer than what the daemon said.
     const pending = noticeSync.out.get(r.id);
     if (typeof r.read !== "boolean" || (pending && "read" in pending)) continue;
@@ -72928,6 +73095,12 @@ async function noticeSyncTick() {
     }
     noticeSyncApply(doc.conflicts);
     noticeSyncApply(doc.changes);
+    // A delete the daemon took is on its record now; this browser's local
+    // copy stays as a second witness, but the id no longer needs chasing.
+    for (const id of [...gateDeleteSending]) {
+      const r = noticeSync.remote.get(id);
+      if (r && r.deleted === true) gateDeleteSending.delete(id);
+    }
     // A daemon from before the standing list answers without it: an empty
     // list, so nothing comes back, as before (claunch-q9hod).
     if (standing) noticeStandingLoaded(Array.isArray(doc.standing) ? doc.standing : []);
@@ -73216,6 +73389,8 @@ function noticeTabsApply(msg) {
       }
     } else if (msg.t === "gate-delete" && msg.type && typeof msg.rid === "string") {
       gateDelete(msg.type, msg.rid);
+    } else if (msg.t === "gate-restore" && msg.type && typeof msg.rid === "string") {
+      gateRestore(msg.type, msg.rid);
     } else if (msg.t === "gate-hide" && msg.type) {
       if (!gateIsHidden(msg.type, msg.rid)) {
         gateHide(msg.type, String(msg.rid));
@@ -73359,6 +73534,11 @@ function gateHistorySync(type, pending, all, opts) {
   }
   // Hidden and read ids are forgotten with the request they name, so a
   // request the daemon reuses the id of does not come back hidden or read.
+  // A partial answer never reaches this call (gateFeedPartialNote holds the
+  // records back), so absence here is the daemon's own word that the request
+  // is gone. Several gate endpoints answer one record and carry no settled
+  // word at all (the restart request), so absence is the only signal they
+  // give and it has to be read (claunch-3jw1i).
   for (const [ids, key] of [[gateHiddenIds, NOTICE_HIDDEN_KEY],
                             [gateReadIds, NOTICE_READ_KEY]]) {
     const before = ids.size;
@@ -73382,6 +73562,12 @@ function gateHistorySync(type, pending, all, opts) {
     const [kind, ...rest] = id.split(":");
     if (kind === type && !live.has(rest.join(":"))) gateFirstLoadQuiet.delete(id);
   }
+  // The delete set is deliberately NOT trimmed here (claunch-nc3lk): Hide,
+  // read and the quiet set above are given up as soon as this kind's answer
+  // stops listing the request, and test `only the deleted request is
+  // excluded` pins the opposite for a delete — an answer that drops a
+  // request for one poll and lists it again must not bring the card back.
+  // Its growth is bounded by age instead (noticeDeletedPrune).
   noticeBellPaint();
   noticePanelPaint();
 }
@@ -73941,6 +74127,31 @@ function noticePanelTabsRow(waitingCount) {
     bar.appendChild(tab);
   }
   return bar;
+}
+
+/* One row of "Deleted, still waiting" (claunch-nc3lk): a request whose
+   notification was deleted — here or in another browser of this daemon — and
+   which the daemon still lists as pending. It shows what the request is and
+   the one press that puts it back, without the answers: the reader took the
+   card out of the way on purpose, and this section is not asking again. */
+function noticePanelDeletedRow(type, rec) {
+  const rid = String(rec.id);
+  const row = el("div", "notice-row pending deleted");
+  if (row.dataset) row.dataset.gate = `${type}:${rid}`;
+  const head = el("div", "notice-row-head");
+  const actions = el("div", "gate-actions");
+  const label = NOTICE_SOURCE.get(type).label || type;
+  head.appendChild(el("span", "notice-title", `${label}: ${rec.session || rec.target || "?"}`));
+  row.appendChild(head);
+  const detail = String(rec.prompt || rec.reason || rec.label || "").trim();
+  if (detail) row.appendChild(el("div", "notice-sub", detail.split("\n")[0].slice(0, 200)));
+  row.appendChild(el("div", "notice-sub", "deleted — the request is still open on the daemon"));
+  actions.appendChild(noticePanelButton(
+    "Restore", "", "bring this notification back in this browser",
+    () => gateRestore(type, rid)
+  ));
+  row.appendChild(actions);
+  return row;
 }
 
 /* One waiting request in the panel: what the card says, with its buttons.
@@ -74517,6 +74728,7 @@ function noticePanelState() {
     [...gateHiddenIds],
     [...gateReadIds],
     [...gateDeletedIds],
+    [...gateDeletedSeen],
     // The reminders are part of what the panel draws (claunch-6scxn): a row
     // says which step it is waiting on, and a reminder that fires changes
     // that without any other field moving.
@@ -74566,14 +74778,19 @@ function noticePanelPaint() {
   // the same stamp the row shows as its age, so the panel reads top to
   // bottom as "newest first" the way the strip and History do.
   const waiting = [];
+  // Requests taken out of the strip and the waiting list by a delete, still
+  // pending on the daemon (claunch-nc3lk). They get their own section with a
+  // Restore press, because the decision to delete is shared by every browser
+  // of this daemon and there was no way back from a wrong press.
+  const deleted = [];
   for (const [type, recs] of Object.entries(gatePending)) {
     if (!noticeSourceShown(type)) continue;
     // A silent gate gets no row here either (claunch-o1ubj): the panel is
     // the dashboard's other surface for the same notice.
     for (const rec of recs) {
-      if (gateIsDeleted(type, rec.id)) continue;
       if (noticeGatePlacement(rec) === "silent") continue;
-      waiting.push([type, rec]);
+      if (gateIsDeleted(type, rec.id)) deleted.push([type, rec]);
+      else waiting.push([type, rec]);
     }
   }
   const openedAt = ([type, rec]) => {
@@ -74613,6 +74830,18 @@ function noticePanelPaint() {
       for (const [type, rec] of read) {
         keep(`gate:${type}:${rec.id}:read:${noticeGateRowShape(rec)}:${noticeGateRemindShape(type, rec.id)}`,
              () => noticePanelGateRow(type, rec));
+      }
+    }
+    // Deleted but still waiting (claunch-nc3lk): the card is gone from the
+    // strip that this daemon's every browser shares, and this is the one
+    // place it can be brought back. Folded under its own heading so it does
+    // not compete with what still asks for an answer.
+    if (deleted.length) {
+      keep(`head:deleted:${deleted.length}`, () => el(
+        "h3", "notice-panel-section", `Deleted, still waiting (${deleted.length})`
+      ));
+      for (const [type, rec] of deleted) {
+        keep(`gate:${type}:${rec.id}:deleted`, () => noticePanelDeletedRow(type, rec));
       }
     }
   };
@@ -77821,6 +78050,10 @@ async function boot() {
   // list is asked for now, beside the rail's reads, and puts back what it
   // names whenever it lands. Nothing below waits for it.
   if (!booted && typeof noticeStandingStart === "function") noticeStandingStart();
+  // A delete is kept in this browser while its request is open, but not for
+  // ever: the local set is pruned once per page so a store written by
+  // months of use does not carry every id it ever saw (claunch-nc3lk).
+  if (typeof noticeDeletedPrune === "function") noticeDeletedPrune();
   // The rail's reads first, ahead of the rest of the dashboard's.
   // `refreshSessions` builds every row itself, so the reader's content is on
   // the page the moment its answer lands -- and that answer used to wait for

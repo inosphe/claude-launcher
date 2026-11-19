@@ -15,6 +15,14 @@ Two fields per id, with different rules:
 - ``dismissed`` only goes one way. Once any browser put the card away it is
   away everywhere; a ``false`` is not a change and is ignored. Two browsers
   dismissing the same card is the same write twice.
+- ``deleted`` also goes one way, and it is the stronger of the two
+  (claunch-nc3lk): a dismissed card is still listed in the panel, while a
+  deleted one is taken out of the card strip, the waiting list and the bell
+  in every browser on this daemon. The gate itself is untouched — it stays
+  pending on the daemon with its deadline, exactly as ``dismissed`` leaves
+  it. Before this field the delete was kept in one browser's localStorage,
+  so a second browser (or the same reader on another device) got the card
+  back and the request read as "it did not work".
 - ``read`` can be set and cleared (Mark read / Mark unread in the panel), so
   two browsers can disagree. Every change is stamped with the store's
   sequence number (``read_seq``) and a writer says which ``base`` it last
@@ -82,7 +90,7 @@ def _now() -> str:
 
 def clean_change(raw) -> dict:
     """One change as the page sent it, checked: ``{id, read?, dismissed?,
-    base?}``. Raises ``ValueError`` naming the rule that failed."""
+    deleted?, base?}``. Raises ``ValueError`` naming the rule that failed."""
     if not isinstance(raw, dict):
         raise ValueError("a change must be an object")
     nid = raw.get("id")
@@ -95,6 +103,8 @@ def clean_change(raw) -> dict:
         out["read"] = raw["read"]
     if raw.get("dismissed") is True:
         out["dismissed"] = True
+    if raw.get("deleted") is True:
+        out["deleted"] = True
     base = raw.get("base", 0)
     if isinstance(base, bool) or not isinstance(base, int) or base < 0:
         raise ValueError("base must be a non-negative integer")
@@ -152,6 +162,7 @@ class NoticeSyncStore:
                 "read": read if isinstance(read, bool) else None,
                 "read_seq": rec.get("read_seq") if isinstance(rec.get("read_seq"), int) else 0,
                 "dismissed": rec.get("dismissed") is True,
+                "deleted": rec.get("deleted") is True,
                 "seq": rec["seq"],
                 "at": str(rec.get("at") or ""),
             }
@@ -207,10 +218,14 @@ class NoticeSyncStore:
                 rec = self._records.get(nid)
                 fresh = rec is None
                 if fresh:
-                    rec = {"read": None, "read_seq": 0, "dismissed": False, "seq": 0, "at": ""}
+                    rec = {"read": None, "read_seq": 0, "dismissed": False,
+                           "deleted": False, "seq": 0, "at": ""}
                 moved = False
                 if ch.get("dismissed") and not rec["dismissed"]:
                     rec["dismissed"] = True
+                    moved = True
+                if ch.get("deleted") and not rec["deleted"]:
+                    rec["deleted"] = True
                     moved = True
                 read_moved = False
                 if "read" in ch and rec["read"] != ch["read"]:
