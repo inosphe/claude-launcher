@@ -8991,15 +8991,18 @@ body.embed #main { width: 100%; }
    height on the card followed the body's length and two cards in the strip
    put the same three presses at two different heights.
 
-   The row is drawn by noticeControlsCollect in app.js just above the title,
-   and it is right-aligned so it sits opposite the title rather than over it.
+   The row is drawn by noticeControlsCollect in app.js just above the title.
+   It is left-aligned (user, 2026-11-19: 「카드의 왼쪽 정렬로 변경해줘」), so
+   the three presses start where the title starts — the card's own padding
+   in from its left edge — and line up with the title below them instead of
+   sitting opposite it.
    `margin: -2px -4px 4px` pulls it into the card's own padding so the row
    costs one line of height and not also a padded band above the title.
 
    Scoped to the strip (`#notices >`): a notification-history row keeps its
    presses in its own head where they have always been. */
 #notices > .notice > .notice-controls {
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start;
   gap: 4px; margin: -2px -4px 4px;
 }
 #notices > .notice > .notice-controls > button { margin: 0; }
