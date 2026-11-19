@@ -952,6 +952,16 @@ DAEMON_DEFAULTS = {
     # nudge. 0 or less disables the re-nudge. Read live by the clock on every
     # pass.
     "cflow2_renudge_interval": 600.0,
+    # The delivery strategy per daemon notice kind (claunch-2ybw3.1):
+    # ``{enabled, kinds: {<kind>: {mode, ...}}, attach_max_delay}``, validated
+    # and read at each delivery by ``daemon.delivery_strategy.notice_config``.
+    # Every default is ``immediate``. Edited with ``claunch daemon
+    # notice-delivery`` (nested, so ``daemon config`` does not set it).
+    "notice_delivery": {
+        "enabled": True,
+        "kinds": {"default": {"mode": "immediate"}},
+        "attach_max_delay": 3000.0,
+    },
     # A cflow v2 ``fork`` delegation (a quick-fork of the run's driver per
     # group member, claunch-dm09i): the tokens that must be left before the
     # driver's auto-compact for the copy to start. Below it, or when the

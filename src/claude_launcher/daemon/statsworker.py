@@ -88,6 +88,15 @@ def handle(request: dict) -> Any:
         return sessionstats.series_located(
             request["head"], request.get("path"),
             request.get("window", "cap"), int(request.get("points", 120)))
+    if op == "turns":
+        # Delivery statistics (delivery_strategy.overview): each session's
+        # (turn start, tokens) list, keyed by session name.
+        out = {}
+        for item in request["items"]:
+            turns = sessionstats.turns_located(item["head"], item.get("path"))
+            if turns:
+                out[item["head"].get("session") or ""] = turns
+        return out
     if op == "compare":
         readings = [sessionstats.read_located(i["head"], i.get("path"), unit, zone)
                     for i in request["items"]]

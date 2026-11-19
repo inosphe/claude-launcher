@@ -1039,7 +1039,9 @@ def _cmd_members(args: argparse.Namespace) -> int:
 def _parse_policy_value(key: str, raw: str):
     if raw.lower() in ("true", "false"):
         return raw.lower() == "true"
-    if key == "roles":
+    if raw.lower() in ("null", "none"):
+        return None
+    if key in ("roles", "optional", "immediate_on"):
         return [r.strip() for r in raw.split(",") if r.strip()]
     try:
         return float(raw)
@@ -1047,32 +1049,52 @@ def _parse_policy_value(key: str, raw: str):
         return raw
 
 
+def _dotted_patch(items, parse=_parse_policy_value):
+    """``a.b.c=v`` items -> one nested patch dict, or an error string."""
+    patch: dict = {}
+    for item in items:
+        path, sep, raw = item.partition("=")
+        parts = [p for p in path.split(".") if p]
+        if not sep or len(parts) < 2:
+            return None, (f"--set needs section.key=value, got {item!r}")
+        node = patch
+        for part in parts[:-1]:
+            nxt = node.setdefault(part, {})
+            if not isinstance(nxt, dict):
+                return None, f"bad policy path {path!r}"
+            node = nxt
+        key = parts[-1]
+        # task_poll.bodies.<role> is free text, never a number.
+        node[key] = raw if parts[:2] == ["task_poll", "bodies"] else parse(key, raw)
+    return patch, None
+
+
+def _print_warnings(payload: dict) -> None:
+    for line in payload.get("warnings") or []:
+        print(f"warning: {line}", file=sys.stderr)
+
+
 def _cmd_policy(args: argparse.Namespace) -> int:
-    client = daemon_client.ensure_running()
-    if args.set:
-        patch: dict = {}
-        for item in args.set:
-            path, sep, raw = item.partition("=")
-            if not sep:
-                print(f"error: --set needs section.key=value, got {item!r}",
-                      file=sys.stderr)
-                return 1
-            parts = path.split(".")
-            if len(parts) == 2:
-                section, key = parts
-                patch.setdefault(section, {})[key] = _parse_policy_value(key, raw)
-            elif len(parts) == 3 and parts[1] == "bodies":
-                section, _, role = parts
-                patch.setdefault(section, {}).setdefault("bodies", {})[role] = raw
-            else:
-                print(f"error: bad policy path {path!r} (use section.key or "
-                      "task_poll.bodies.<role>)", file=sys.stderr)
-                return 1
-        payload = client.put(f"/api/mesh/{args.mesh}/policy", patch)
-    else:
-        payload = client.get(f"/api/mesh/{args.mesh}/policy")
     import json as _json
 
+    client = daemon_client.ensure_running()
+    if getattr(args, "history", False):
+        payload = client.get(f"/api/mesh/{args.mesh}/policy/history")
+        print(_json.dumps(payload.get("history", []), indent=2, ensure_ascii=False))
+        return 0
+    if getattr(args, "revert", False):
+        payload = client.post(f"/api/mesh/{args.mesh}/policy/revert", {})
+        _print_warnings(payload)
+    elif args.set:
+        patch, err = _dotted_patch(args.set)
+        if err:
+            print(f"error: {err} (use section.key=value, e.g. "
+                  "delivery.strategies.fyi.mode=observe)", file=sys.stderr)
+            return 1
+        payload = client.put(f"/api/mesh/{args.mesh}/policy", patch)
+        _print_warnings(payload)
+    else:
+        payload = client.get(f"/api/mesh/{args.mesh}/policy")
     print(_json.dumps(payload.get("policy", {}), indent=2, ensure_ascii=False))
     return 0
 
@@ -1838,8 +1860,15 @@ def register(sub) -> None:
     p.add_argument(
         "--set", action="append", metavar="SECTION.KEY=VALUE",
         help="e.g. --set heartbeat.enabled=true --set task_poll.roles=worker "
-             "--set task_poll.bodies.worker='pull a task'",
+             "--set task_poll.bodies.worker='pull a task' "
+             "--set delivery.strategies.fyi.mode=observe "
+             "--set delivery.strategies.fyi.as=window (a value of null removes a key)",
     )
+    p.add_argument("--revert", action="store_true",
+                   help="put the delivery/reply blocks back as they were before "
+                        "the last recorded change")
+    p.add_argument("--history", action="store_true",
+                   help="print the recorded changes of the delivery/reply blocks")
     p.set_defaults(func=_cmd_policy)
 
     p = msub.add_parser(

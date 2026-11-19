@@ -30,7 +30,7 @@ from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union
 from .. import atomic
 from .. import harnesses as harness_registry
 from .. import pytest_basetemp, wsl_reg_stub
-from . import compacting, keys as keys_mod, process_priority, progress, session_fault
+from . import compacting, delivery_strategy, keys as keys_mod, process_priority, progress, session_fault
 from . import paths, pty_backend
 from .harness import CLAUDE_HARNESS, SessionDef
 from .idle import RESIZE_REPAINT_GRACE, IdleTracker
@@ -1979,12 +1979,25 @@ class Session:
             return await _deliver_after_hold(
                 self, text, force=force, wait_for_draft=wait_for_draft, before=before
             )
+        # The delivery strategy for this block, read from the configuration
+        # now (claunch-2ybw3.1). Every strategy it can name is still typed in
+        # immediately; it decides what the delivery log records.
+        wake = _DELIVERY_WAKE.get()
+        started = time.time()
+        try:
+            strategy = delivery_strategy.resolve_current(text, wake)
+        except Exception:  # noqa: BLE001 - a resolver bug must not stop a delivery
+            log.exception("delivery strategy for %r failed", self.sdef.name)
+            strategy = None
         while True:
             async with self._delivery_lock:
                 result = await self._deliver(
                     text, force=force, wait_for_draft=wait_for_draft, before=before
                 )
             if result is not None:
+                if result and strategy is not None:
+                    delivery_strategy.record(self.sdef.name, strategy, text=text,
+                                             started=started, wake=wake)
                 return result
             # Release the lock between safe retries, so an explicit forced
             # delivery can still submit the draft and release this wait.

@@ -121,6 +121,9 @@ let statsLlm = null;
 let statsLlmError = "";
 let statsLlmProvider = "";
 let statsLlmSeq = 0;
+let statsDelivery = null;
+let statsDeliveryError = "";
+let statsDeliverySeq = 0;
 const STATS_COMPARE_MAX = 12;
 const document = { createElementNS: (_ns, tag) => el(tag) };
 let currentName = "s1";
@@ -142,7 +145,8 @@ function state() {
            compare: statsCompare, overview: statsOverview,
            window: statsWindow, killed: statsIncludeKilled,
            archived: statsIncludeArchived,
-           provider: statsProvider, overviewError: statsOverviewError };
+           provider: statsProvider, overviewError: statsOverviewError,
+           delivery: statsDelivery, deliveryError: statsDeliveryError };
 }
 `;
 
@@ -164,6 +168,8 @@ new Function(
      "statsLlmCalls", "statsLlmParts", "statsLlmCost", "statsLlmFigureHeads",
      "statsLlmFigures", "statsLlmChips", "statsLlmProviderStrip", "statsLlmDays",
      "statsLlmSection",
+     "refreshStatsDelivery", "statsDeliverySecs", "statsDeliveryTable",
+     "statsDeliverySection",
      "statsPct", "statsBucketLabel", "statsStamp", "statsCard", "statsChart",
      "statsBucketTable", "statsFigures", "statsSourceTable", "statsSenderTable",
      "statsScroll", "statsSection", "statsWindowTabs", "statsEndedToggle",
@@ -369,11 +375,33 @@ const llm = {
            features: { briefing: 300, observer: 600 } }],
 };
 
+/* GET /api/stats/delivery (daemon/delivery_strategy.overview). */
+const delivery = {
+  window: "today", deliveries: 7, unclassified: 1,
+  transcripts: { read: 2, sessions: 2, cap: 40 },
+  config: { warnings: ["kinds.cflow2_renudge: window is not applied yet"] },
+  strategies: {
+    immediate: { deliveries: 4, turns: 4, messages: 5, fallback: 0,
+                 tokens_per_turn: 12000, delay_median: 0.4, delay_p90: 1.2 },
+    observe: { deliveries: 3, turns: 3, messages: 3, fallback: 0,
+               tokens_per_turn: null, delay_median: 0.2, delay_p90: 0.3 },
+  },
+  kinds: {
+    "mesh:fyi": { deliveries: 3, turns: 3, messages: 3, tokens_per_turn: 9000,
+                  delay_median: 0.2, delay_p90: 0.3 },
+  },
+  observed: [{ kind: "notice:cflow2_renudge", strategy: "window", deliveries: 3,
+               turns: 1, turns_saved: 2, tokens_per_turn: null, delay_median: 20,
+               delay_p90: 40, cap_hits: 0, pending: 0 }],
+};
+
 const byUrl = (over) => (url) => url.includes("/api/stats/overview")
   ? { ok: true, status: 200, body: { ...overview, ...(over || {}) } }
   : url.includes("/api/stats/llm-usage")
     ? { ok: true, status: 200, body: llm }
-    : { ok: true, status: 200, body: reading };
+    : url.includes("/api/stats/delivery")
+      ? { ok: true, status: 200, body: delivery }
+      : { ok: true, status: 200, body: reading };
 
 (async () => {
   check("the rail has a Stats tab next to Window",
@@ -398,6 +426,19 @@ const byUrl = (over) => (url) => url.includes("/api/stats/overview")
         !fetched.some((u) => u.includes("/stats?unit=")), fetched);
   check("a finished overview polls slowly",
         timers.length === 1 && timers[0].ms === 30000, timers.map((t) => t.ms));
+
+  // ---- delivery strategies (claunch-2ybw3.1) --------------------------
+  check("the delivery section is asked for the same window",
+        fetched.includes("/api/stats/delivery?window=today"), fetched);
+  const dlvBox = withClass("stats-delivery")[0];
+  check("the delivery section draws strategies, kinds, the unclassified count and the estimates",
+        dlvBox && ["By strategy", "By kind (1 unclassified)", "Observe estimates",
+                   "immediate", "observe", "mesh:fyi", "notice:cflow2_renudge"]
+          .every((w) => dlvBox.words().includes(w)),
+        dlvBox && dlvBox.words());
+  check("a configuration warning is shown on the page",
+        dlvBox && dlvBox.words().includes("kinds.cflow2_renudge: window is not applied yet"),
+        dlvBox && dlvBox.words());
 
   // ---- the daemon's own LLM calls -------------------------------------
   check("the daemon-LLM section is asked for the same window",

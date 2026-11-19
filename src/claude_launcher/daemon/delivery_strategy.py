@@ -1,0 +1,925 @@
+"""Delivery strategies: how a mesh message or a daemon notice reaches a
+terminal, chosen by configuration instead of by a constant in the code
+(claunch-2ybw3.1, B9 steps 1-3).
+
+Two configuration blocks name a strategy per kind of delivery:
+
+* the mesh policy's ``delivery`` block (``mesh.json`` ``policy``), keyed by the
+  message type a recipient experiences (``say``, ``fyi``, ``ack``, ...), with an
+  optional per-role override (``by_role``), and its ``reply`` block, which
+  holds the types that do not owe a reply;
+* the daemon setting ``notice_delivery`` (``.claunch.yaml`` ``daemon:``), keyed
+  by notice kind (:data:`NOTICE_KINDS`).
+
+A strategy entry is ``{mode, window_secs?, max_delay?, backoff?, as?,
+immediate_on?}``. ``mode`` is one of :data:`STRATEGIES`. Every default is
+``immediate``, which is what :meth:`Session.deliver` has always done.
+
+What this module does NOT do yet is apply the other strategies: ``window``,
+``attach``, ``receipt`` and ``backoff`` are accepted as configuration, but a
+delivery configured with one of them is still typed in at once and its record
+says ``fallback: true`` (their behaviour is the follow-up issues
+claunch-2ybw3.6 and .7). ``observe`` is implemented: the delivery goes out as
+before and the record carries what the strategy named by ``as`` would have
+done -- whether it would have started a turn of its own, how many deliveries
+it would have batched, how long it would have held this one, and whether it
+would have hit its cap (:class:`Estimator`).
+
+Every delivery that goes through :meth:`Session.deliver` is written to the
+delivery log (:func:`log_path`), one JSON line per delivered block; the
+Stats page's delivery section (:func:`overview`) reads it back. Every change
+to either configuration block is written to the change history
+(:func:`history_path`) with its time and the value before and after, and the
+``--revert`` commands put the previous value back from there.
+
+The values are read at every delivery (:func:`notice_config` caches the
+parsed block for :data:`CONFIG_TTL` seconds, the mesh policy is the live
+object), so a change applies to the next delivery without a daemon restart.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import copy
+import json
+import logging
+import os
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+log = logging.getLogger("claunch.daemon.delivery")
+
+#: Every strategy name a configuration may use.
+STRATEGIES = ("immediate", "window", "attach", "receipt", "observe")
+#: The strategies :meth:`Session.deliver` carries out today. Any other mode
+#: is delivered immediately and recorded as a ``fallback``.
+APPLIED = frozenset({"immediate", "observe"})
+#: What ``observe`` may estimate (``as:``).
+ESTIMATES = ("immediate", "window", "attach", "receipt")
+#: Entry fields and the modes they belong to.
+ENTRY_FIELDS = ("mode", "window_secs", "max_delay", "backoff", "as", "immediate_on")
+BACKOFF_FIELDS = ("base", "factor", "max")
+
+#: Mesh message types that must be typed in at once: a question or a
+#: decision request that waits in a batch holds up whoever asked it.
+FORCED_MESH_TYPES = frozenset({"ask", "decide"})
+#: Notice kinds that must be typed in at once: a parent's gate stops the
+#: child's run until the parent answers.
+FORCED_NOTICE_KINDS = frozenset({"parent_gate"})
+
+#: The prompt cache keeps a context for an hour. A delay at or past it means
+#: the next request rewrites the whole context instead of reading it, which
+#: costs more than the turn the delay saved; configuring one draws a warning.
+CACHE_TTL_SECS = 3600.0
+DEFAULT_WINDOW_SECS = 60.0
+DEFAULT_ATTACH_MAX_DELAY = 3000.0
+_MAX_SECS = 86400.0
+
+#: Copy of ``mesh.REPLY_OPTIONAL_TYPES`` (imported the other way round would
+#: be circular: mesh -> mesh_policy -> here). A test holds the two equal.
+REPLY_OPTIONAL_DEFAULT = ("ack", "decide", "fyi", "nudge", "ping")
+#: Types that may never be made reply-optional.
+REPLY_REQUIRED = frozenset({"ask"})
+
+#: Daemon notices, by the header line their sender writes (the first line of
+#: the block that carries words, after ``---``). Longest prefix wins. The
+#: third column is the module that writes the header; a test reads that
+#: module and checks the header is still there, so a reworded header shows up
+#: as a failing test instead of as deliveries counted ``unclassified``.
+NOTICE_KINDS: Tuple[Tuple[str, str, str], ...] = (
+    ("# claunch: session resume", "session_resume", "daemon/resume.py"),
+    ("# claunch: daemon restart", "daemon_restart", "daemon/restart_notice.py"),
+    ("# claunch session: reminder", "session_reminder", "daemon/session_reminder.py"),
+    ("# claunch cflow2: the run moved", "cflow2_renudge", "daemon/cflow2_clock.py"),
+    ("# claunch cflow2: reminder", "cflow2_reminder", "daemon/cflow_clock.py"),
+    ("# claunch cflow2: restart result", "cflow2_restart_result", "daemon/cflow2_clock.py"),
+    ("# claunch cflow2: restart", "cflow2_restart", "daemon/cflow2_clock.py"),
+    ("# claunch cflow2: a run you parent is waiting on you", "parent_gate",
+     "daemon/cflow_clock.py"),
+    ("# claunch cflow2: session ended", "cflow2_session_ended", "daemon/cflow2_clock.py"),
+    ("# claunch cflow2: next round started", "cflow2_next_round", "daemon/cflow2_clock.py"),
+    ("# claunch cflow2: landing request routed", "cflow2_landing_routed",
+     "daemon/cflow2_clock.py"),
+    ("# claunch cflow: watch", "cflow_watch", "cflow_watch.py"),
+    ("# claunch cflow: reminder", "cflow_reminder", "daemon/cflow_clock.py"),
+    ("# claunch cflow: run event", "cflow_run_event", "daemon/cflow_clock.py"),
+    ("# claunch cflow: stall ping", "cflow_stall_ping", "daemon/cflow_clock.py"),
+    ("# claunch cflow: timer fired", "cflow_timer", "daemon/cflow_clock.py"),
+    ("# claunch cflow: signal", "cflow_signal", "daemon/cflow_clock.py"),
+    ("# claunch window: release reminder", "window_release", "daemon/window.py"),
+    ("# claunch timer: scheduled message", "timer", "daemon/agent_timers.py"),
+    ("# claunch mesh policy: automated nudge", "mesh_policy_nudge", "daemon/mesh_policy.py"),
+    ("# claunch loops: what you were waiting on", "loops", "daemon/loops.py"),
+)
+_NOTICE_BY_PREFIX = sorted(NOTICE_KINDS, key=lambda row: -len(row[0]))
+#: Every kind a ``notice_delivery`` entry may name, plus ``default``.
+NOTICE_KIND_NAMES = frozenset(row[1] for row in NOTICE_KINDS)
+
+#: How long a parsed ``notice_delivery`` block is reused.
+CONFIG_TTL = 1.0
+#: The delivery log rotates to ``.1`` past this size.
+LOG_MAX_BYTES = 16 * 1024 * 1024
+LOG_NAME = "delivery-log.jsonl"
+HISTORY_NAME = "delivery-config-history.jsonl"
+
+
+class StrategyError(ValueError):
+    """A configuration the delivery path must refuse."""
+
+
+# --------------------------------------------------------------------------- #
+# defaults
+# --------------------------------------------------------------------------- #
+def default_mesh_delivery() -> dict:
+    return {
+        # The switch for the whole block: false delivers every type
+        # immediately, whatever ``strategies`` says.
+        "enabled": True,
+        "strategies": {"default": {"mode": "immediate"}},
+        "attach_max_delay": DEFAULT_ATTACH_MAX_DELAY,
+        "by_role": {},
+    }
+
+
+def default_reply() -> dict:
+    return {"optional": list(REPLY_OPTIONAL_DEFAULT)}
+
+
+def default_notice_delivery() -> dict:
+    return {
+        "enabled": True,
+        "kinds": {"default": {"mode": "immediate"}},
+        "attach_max_delay": DEFAULT_ATTACH_MAX_DELAY,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# validation
+# --------------------------------------------------------------------------- #
+def _secs(value, where: str, lo: float = 1.0) -> float:
+    if isinstance(value, bool):
+        raise StrategyError(f"{where}: not a number: {value!r}")
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        raise StrategyError(f"{where}: not a number: {value!r}") from None
+    if not (lo <= f <= _MAX_SECS):
+        raise StrategyError(f"{where}: {f} out of range [{lo}, {_MAX_SECS}]")
+    return f
+
+
+def _ttl_warning(value: float, where: str, warnings: List[str]) -> None:
+    if value >= CACHE_TTL_SECS:
+        warnings.append(
+            f"{where}={value:g}s is at or past the prompt cache's {CACHE_TTL_SECS:g}s "
+            "lifetime: the next request after such a delay rewrites the context "
+            "instead of reading it from the cache")
+
+
+def normalize_entry(raw: Any, where: str, *, forced: bool = False,
+                    warnings: Optional[List[str]] = None) -> dict:
+    """One strategy entry, validated. ``forced`` kinds accept only
+    ``immediate`` (no backoff, no observe). Warnings go to ``warnings``."""
+    warnings = warnings if warnings is not None else []
+    if isinstance(raw, str):
+        raw = {"mode": raw}
+    if not isinstance(raw, dict):
+        raise StrategyError(f"{where} must be an object or a strategy name")
+    unknown = set(raw) - set(ENTRY_FIELDS)
+    if unknown:
+        raise StrategyError(f"{where}: unknown field(s) {', '.join(sorted(unknown))}")
+    mode = str(raw.get("mode") or "immediate").strip().lower()
+    if mode not in STRATEGIES:
+        raise StrategyError(
+            f"{where}.mode: {mode!r} is not a strategy ({', '.join(STRATEGIES)})")
+    if forced and (mode != "immediate" or raw.get("backoff")):
+        raise StrategyError(
+            f"{where}: this kind is delivered immediately only (a delayed question, "
+            "decision or parent gate stops the run that waits on it)")
+    out: Dict[str, Any] = {"mode": mode}
+    shape = mode
+    if mode == "observe":
+        target = str(raw.get("as") or "").strip().lower()
+        if target not in ESTIMATES:
+            raise StrategyError(
+                f"{where}.as: observe needs the strategy to estimate "
+                f"({', '.join(ESTIMATES)}), got {target or 'nothing'!r}")
+        out["as"] = target
+        shape = target
+    elif raw.get("as"):
+        raise StrategyError(f"{where}.as: only an observe entry names a strategy to estimate")
+    if "window_secs" in raw or shape == "window":
+        if shape != "window":
+            raise StrategyError(f"{where}.window_secs belongs to a window entry")
+        out["window_secs"] = _secs(raw.get("window_secs", DEFAULT_WINDOW_SECS),
+                                   f"{where}.window_secs")
+        _ttl_warning(out["window_secs"], f"{where}.window_secs", warnings)
+    if "max_delay" in raw:
+        if shape != "attach":
+            raise StrategyError(f"{where}.max_delay belongs to an attach entry")
+        out["max_delay"] = _secs(raw["max_delay"], f"{where}.max_delay")
+        _ttl_warning(out["max_delay"], f"{where}.max_delay", warnings)
+    if raw.get("backoff") is not None:
+        bo = raw["backoff"]
+        if not isinstance(bo, dict):
+            raise StrategyError(f"{where}.backoff must be {{base, factor, max}}")
+        unknown = set(bo) - set(BACKOFF_FIELDS)
+        if unknown:
+            raise StrategyError(
+                f"{where}.backoff: unknown field(s) {', '.join(sorted(unknown))}")
+        base = _secs(bo.get("base", 600.0), f"{where}.backoff.base")
+        try:
+            factor = float(bo.get("factor", 2.0))
+        except (TypeError, ValueError):
+            raise StrategyError(f"{where}.backoff.factor: not a number") from None
+        if not (1.0 <= factor <= 100.0):
+            raise StrategyError(f"{where}.backoff.factor: {factor} out of range [1, 100]")
+        cap = _secs(bo.get("max", max(base, 3000.0)), f"{where}.backoff.max")
+        if cap < base:
+            raise StrategyError(f"{where}.backoff.max ({cap:g}) is below its base ({base:g})")
+        out["backoff"] = {"base": base, "factor": factor, "max": cap}
+        _ttl_warning(cap, f"{where}.backoff.max", warnings)
+    if raw.get("immediate_on") is not None:
+        val = raw["immediate_on"]
+        if not isinstance(val, list) or not all(isinstance(v, str) and v for v in val):
+            raise StrategyError(f"{where}.immediate_on must be a list of event names")
+        out["immediate_on"] = [v.strip() for v in val]
+    if mode not in APPLIED or (out.get("backoff") and mode != "observe"):
+        named = mode if mode not in APPLIED else "backoff"
+        warnings.append(
+            f"{where}: {named} is not applied yet -- deliveries of this kind are "
+            "still typed in immediately and their records say fallback: true "
+            "(use mode: observe to measure it)")
+    return out
+
+
+def _check_kind_keys(keys: Iterable[str], allowed: Optional[frozenset], where: str) -> None:
+    if allowed is None:
+        return
+    for key in keys:
+        if key != "default" and key not in allowed:
+            raise StrategyError(
+                f"{where}: unknown kind {key!r} (known: default, "
+                f"{', '.join(sorted(allowed))})")
+
+
+def _normalize_table(raw: Any, where: str, forced: frozenset,
+                     allowed: Optional[frozenset], warnings: List[str]) -> dict:
+    if not isinstance(raw, dict):
+        raise StrategyError(f"{where} must be {{kind: strategy}}")
+    _check_kind_keys(raw, allowed, where)
+    return {
+        str(k).strip().lower(): normalize_entry(
+            v, f"{where}.{k}", forced=str(k).strip().lower() in forced,
+            warnings=warnings)
+        for k, v in raw.items()
+    }
+
+
+def normalize_mesh_delivery(raw: Any, warnings: Optional[List[str]] = None) -> dict:
+    warnings = warnings if warnings is not None else []
+    if not isinstance(raw, dict):
+        raise StrategyError("delivery must be an object")
+    unknown = set(raw) - set(default_mesh_delivery())
+    if unknown:
+        raise StrategyError(f"unknown key delivery.{sorted(unknown)[0]}")
+    out = default_mesh_delivery()
+    out["enabled"] = bool(raw.get("enabled", True))
+    if "strategies" in raw:
+        out["strategies"] = _normalize_table(
+            raw["strategies"], "delivery.strategies", FORCED_MESH_TYPES, None, warnings)
+    if "attach_max_delay" in raw:
+        out["attach_max_delay"] = _secs(raw["attach_max_delay"], "delivery.attach_max_delay")
+    _ttl_warning(out["attach_max_delay"], "delivery.attach_max_delay", warnings)
+    by_role = raw.get("by_role") or {}
+    if not isinstance(by_role, dict):
+        raise StrategyError("delivery.by_role must be {role: {type: strategy}}")
+    out["by_role"] = {
+        str(role).strip().lower(): _normalize_table(
+            table, f"delivery.by_role.{role}", FORCED_MESH_TYPES, None, warnings)
+        for role, table in by_role.items()
+    }
+    return out
+
+
+def normalize_reply(raw: Any) -> dict:
+    if not isinstance(raw, dict):
+        raise StrategyError("reply must be an object")
+    unknown = set(raw) - {"optional"}
+    if unknown:
+        raise StrategyError(f"unknown key reply.{sorted(unknown)[0]}")
+    optional = raw.get("optional", list(REPLY_OPTIONAL_DEFAULT))
+    if not isinstance(optional, list) or not all(isinstance(t, str) and t for t in optional):
+        raise StrategyError("reply.optional must be a list of message types")
+    types = sorted({t.strip().lower() for t in optional})
+    bad = REPLY_REQUIRED.intersection(types)
+    if bad:
+        raise StrategyError(
+            f"reply.optional: {', '.join(sorted(bad))} always expects a reply")
+    return {"optional": types}
+
+
+def normalize_notice_delivery(raw: Any, warnings: Optional[List[str]] = None) -> dict:
+    warnings = warnings if warnings is not None else []
+    if raw is None:
+        return default_notice_delivery()
+    if not isinstance(raw, dict):
+        raise StrategyError("notice_delivery must be an object")
+    unknown = set(raw) - set(default_notice_delivery())
+    if unknown:
+        raise StrategyError(f"unknown key notice_delivery.{sorted(unknown)[0]}")
+    out = default_notice_delivery()
+    out["enabled"] = bool(raw.get("enabled", True))
+    if "kinds" in raw:
+        out["kinds"] = _normalize_table(raw["kinds"], "notice_delivery.kinds",
+                                        FORCED_NOTICE_KINDS, NOTICE_KIND_NAMES, warnings)
+    if "attach_max_delay" in raw:
+        out["attach_max_delay"] = _secs(raw["attach_max_delay"],
+                                        "notice_delivery.attach_max_delay")
+    _ttl_warning(out["attach_max_delay"], "notice_delivery.attach_max_delay", warnings)
+    return out
+
+
+def merge_block(base: dict, patch: Any) -> dict:
+    """Deep merge of a partial edit over a block (validation is the
+    normalizer's). A ``None`` value deletes that key -- the way a strategy
+    entry is taken back out of a table."""
+    if not isinstance(patch, dict):
+        raise StrategyError("a delivery block patch must be an object")
+    # A strategy entry whose mode (or estimated strategy) changes is replaced,
+    # not merged: ``...ack.mode=immediate`` alone must undo an attach entry,
+    # and the attach entry's ``max_delay`` would otherwise be refused on an
+    # immediate one.
+    if any(k in patch and k in base and patch[k] != base[k] for k in ("mode", "as")):
+        return copy.deepcopy({k: v for k, v in patch.items() if v is not None})
+    out = copy.deepcopy(base)
+    for key, value in patch.items():
+        if value is None:
+            out.pop(key, None)
+        elif isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = merge_block(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def mesh_warnings(policy: dict) -> List[str]:
+    """The warnings the mesh policy's delivery block draws, recomputed."""
+    warnings: List[str] = []
+    with contextlib.suppress(StrategyError):
+        normalize_mesh_delivery(policy.get("delivery") or {}, warnings)
+    return warnings
+
+
+def notice_warnings(block: Any) -> List[str]:
+    warnings: List[str] = []
+    with contextlib.suppress(StrategyError):
+        normalize_notice_delivery(block, warnings)
+    return warnings
+
+
+def reply_optional(policy: Optional[dict]) -> frozenset:
+    """The message types that owe no reply under ``policy``. Read API for the
+    ``reply`` block; the mesh's own ``expects_reply`` does not consult it yet
+    (that is the receipt follow-up)."""
+    block = (policy or {}).get("reply") or {}
+    try:
+        return frozenset(normalize_reply(block)["optional"])
+    except StrategyError:
+        return frozenset(REPLY_OPTIONAL_DEFAULT)
+
+
+# --------------------------------------------------------------------------- #
+# reading the notice configuration at delivery time
+# --------------------------------------------------------------------------- #
+_notice_cache: Tuple[float, Any, dict] = (0.0, None, default_notice_delivery())
+_notice_lock = threading.Lock()
+
+
+def notice_config(now: Optional[float] = None) -> dict:
+    """The effective ``notice_delivery`` block, re-read from the config file
+    at most every :data:`CONFIG_TTL` seconds. A block that no longer parses is
+    logged and treated as the default (immediate), never as an error on the
+    delivery path."""
+    global _notice_cache
+    now = time.monotonic() if now is None else now
+    with _notice_lock:
+        at, raw, parsed = _notice_cache
+        if now - at < CONFIG_TTL and at:
+            return parsed
+    try:
+        from .. import store
+
+        raw = store.daemon_config().get("notice_delivery")
+    except Exception:  # noqa: BLE001 - an unreadable config delivers as before
+        raw = None
+    try:
+        parsed = normalize_notice_delivery(raw)
+    except StrategyError as exc:
+        log.warning("ignoring bad daemon.notice_delivery: %s", exc)
+        parsed = default_notice_delivery()
+    with _notice_lock:
+        _notice_cache = (now, raw, parsed)
+    return parsed
+
+
+def reset_cache() -> None:
+    global _notice_cache
+    with _notice_lock:
+        _notice_cache = (0.0, None, default_notice_delivery())
+
+
+# --------------------------------------------------------------------------- #
+# resolution
+# --------------------------------------------------------------------------- #
+_RANK = {"immediate": 0, "observe": 1, "window": 2, "attach": 3, "receipt": 4}
+
+
+@dataclass
+class Resolution:
+    """What the configuration says for one delivery, and what happens."""
+
+    source: str                 # mesh | notice
+    kind: str
+    strategy: str               # the configured mode
+    applied: str = "immediate"  # what Session.deliver actually does
+    fallback: bool = False      # configured mode not applied yet
+    forced: bool = False        # a kind that may only be immediate
+    observe: List[Tuple[str, dict]] = field(default_factory=list)  # (key, entry)
+    attach_max_delay: float = DEFAULT_ATTACH_MAX_DELAY
+
+
+def _immediate(source: str, kind: str) -> Resolution:
+    return Resolution(source, kind, "immediate")
+
+
+def _entry_for(table: dict, key: str) -> dict:
+    entry = table.get(key) or table.get("default") or {"mode": "immediate"}
+    return entry
+
+
+def resolve_mesh(policy: Optional[dict], types: Sequence[str], role: str = "") -> Resolution:
+    """The strategy for one mesh block holding messages of ``types``.
+
+    A block is one delivery, so it gets one strategy: the most immediate of
+    its messages' (a block that carries a question goes now). A forced type
+    (:data:`FORCED_MESH_TYPES`) makes the whole block immediate."""
+    types = [str(t or "say").strip().lower() for t in types] or ["say"]
+    kind = "mesh:" + ",".join(sorted(set(types)))
+    try:
+        block = normalize_mesh_delivery((policy or {}).get("delivery") or {})
+    except StrategyError as exc:
+        log.warning("ignoring bad mesh delivery policy: %s", exc)
+        return _immediate("mesh", kind)
+    res = _immediate("mesh", kind)
+    res.attach_max_delay = block["attach_max_delay"]
+    if not block["enabled"]:
+        return res
+    if FORCED_MESH_TYPES.intersection(types):
+        res.forced = True
+        return res
+    override = block["by_role"].get(str(role or "").strip().lower()) or {}
+    entries = {}
+    for t in sorted(set(types)):
+        entries[t] = override.get(t) or _entry_for(block["strategies"], t)
+    mode = min((e["mode"] for e in entries.values()), key=lambda m: _RANK[m])
+    res.strategy = mode
+    if mode == "observe":
+        res.observe = [(f"mesh:{t}", e) for t, e in entries.items() if e["mode"] == "observe"]
+    elif mode not in APPLIED or any(e.get("backoff") for e in entries.values()):
+        res.fallback = True
+    return res
+
+
+def notice_kind(text: str, wake: str = "") -> str:
+    """The notice kind of a delivery's text, from its header line; a header
+    the table does not know is ``unclassified:<wake>:<header>``."""
+    header = ""
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if stripped and stripped != "---":
+            header = stripped
+            break
+    for prefix, kind, _module in _NOTICE_BY_PREFIX:
+        if header.startswith(prefix):
+            return kind
+    head = header.split(" -- ")[0].split(" — ")[0][:60]
+    return f"unclassified:{wake or 'message'}:{head}"
+
+
+def resolve_notice(kind: str, config: Optional[dict] = None) -> Resolution:
+    block = config if config is not None else notice_config()
+    res = _immediate("notice", kind)
+    res.attach_max_delay = block.get("attach_max_delay", DEFAULT_ATTACH_MAX_DELAY)
+    if not block.get("enabled", True):
+        return res
+    if kind in FORCED_NOTICE_KINDS:
+        res.forced = True
+        return res
+    lookup = kind if kind in NOTICE_KIND_NAMES else "default"
+    entry = _entry_for(block.get("kinds") or {}, lookup)
+    res.strategy = entry["mode"]
+    if entry["mode"] == "observe":
+        res.observe = [(f"notice:{kind}", entry)]
+    elif entry["mode"] not in APPLIED or entry.get("backoff"):
+        res.fallback = True
+    return res
+
+
+# --------------------------------------------------------------------------- #
+# the context a sender hands Session.deliver
+# --------------------------------------------------------------------------- #
+_CONTEXT: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "claunch_delivery_context", default=None)
+
+
+@contextlib.contextmanager
+def delivery_context(**fields):
+    """Deliveries inside this block carry ``fields`` to the resolver: the mesh
+    passes ``source='mesh'``, ``types``, ``policy``, ``role``, ``messages`` and
+    ``since`` (the epoch the oldest message of the block arrived)."""
+    token = _CONTEXT.set(dict(fields))
+    try:
+        yield
+    finally:
+        _CONTEXT.reset(token)
+
+
+def current_context() -> Optional[dict]:
+    return _CONTEXT.get()
+
+
+def resolve_current(text: Any, wake: str = "") -> Resolution:
+    """The resolution for the delivery about to be made in this context."""
+    ctx = _CONTEXT.get() or {}
+    if ctx.get("source") == "mesh":
+        return resolve_mesh(ctx.get("policy"), ctx.get("types") or [], ctx.get("role") or "")
+    if isinstance(text, str):
+        kind = notice_kind(text, wake)
+    else:
+        kind = f"unclassified:{wake or 'message'}:factory"
+    return resolve_notice(kind)
+
+
+# --------------------------------------------------------------------------- #
+# observe: what a strategy would have done
+# --------------------------------------------------------------------------- #
+class Estimator:
+    """Per-recipient state for the ``observe`` estimates. In memory: it
+    restarts with the daemon, which costs at most one window's worth of
+    estimates."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._windows: Dict[Tuple[str, str], float] = {}
+        self._backoff: Dict[Tuple[str, str], Tuple[float, int]] = {}
+        #: session -> [(record id, arrived epoch, max delay)]
+        self._attached: Dict[str, List[Tuple[str, float, float]]] = {}
+
+    def reset(self) -> None:
+        with self._lock:
+            self._windows.clear()
+            self._backoff.clear()
+            self._attached.clear()
+
+    def estimate(self, session: str, key: str, entry: dict, now: float,
+                 record_id: str, attach_max_delay: float) -> dict:
+        target = entry.get("as", "immediate")
+        out: Dict[str, Any] = {"as": target, "key": key}
+        with self._lock:
+            if target == "window":
+                width = float(entry.get("window_secs", DEFAULT_WINDOW_SECS))
+                opened = self._windows.get((session, key))
+                if opened is not None and now < opened + width:
+                    out.update(turn=0, batched=True, delay=round(opened + width - now, 3))
+                else:
+                    self._windows[(session, key)] = now
+                    out.update(turn=1, batched=False, delay=width)
+                out["cap_hit"] = False
+            elif target == "attach":
+                limit = float(entry.get("max_delay", attach_max_delay))
+                self._attached.setdefault(session, []).append((record_id, now, limit))
+                out.update(pending=True, max_delay=limit)
+            elif target == "receipt":
+                out.update(turn=0, batched=False, delay=0.0, cap_hit=False)
+            else:
+                out.update(turn=1, batched=False, delay=0.0, cap_hit=False)
+            bo = entry.get("backoff")
+            if bo and target in ("immediate", "window"):
+                last, n = self._backoff.get((session, key), (None, 0))
+                interval = min(bo["base"] * (bo["factor"] ** n), bo["max"])
+                if last is not None and now - last < interval:
+                    out.update(turn=0, suppressed=True,
+                               delay=round(interval - (now - last), 3))
+                    out["cap_hit"] = interval >= bo["max"]
+                    self._backoff[(session, key)] = (last, n)
+                else:
+                    if last is not None and now - last > 2 * bo["max"]:
+                        n = 0
+                    self._backoff[(session, key)] = (now, n + 1 if last is not None else 0)
+                out["interval"] = interval
+        return out
+
+    def settle(self, session: str, now: float, own_turn: bool,
+               exclude: str = "") -> List[dict]:
+        """Close the attach estimates waiting on ``session``: a delivery that
+        starts a turn of its own carries them (attached), and one that waited
+        past its limit would have gone alone (cap hit). ``exclude`` is the
+        delivery being recorded: its own attach estimate waits for the next."""
+        if not own_turn:
+            return []
+        with self._lock:
+            waiting = self._attached.pop(session, [])
+            kept = [w for w in waiting if w[0] == exclude]
+            if kept:
+                self._attached[session] = kept
+            waiting = [w for w in waiting if w[0] != exclude]
+        out = []
+        for ref, arrived, limit in waiting:
+            age = now - arrived
+            if age <= limit:
+                out.append({"ref": ref, "turn": 0, "batched": True,
+                            "delay": round(age, 3), "cap_hit": False})
+            else:
+                out.append({"ref": ref, "turn": 1, "batched": False,
+                            "delay": limit, "cap_hit": True})
+        return out
+
+
+ESTIMATOR = Estimator()
+
+
+# --------------------------------------------------------------------------- #
+# the delivery log
+# --------------------------------------------------------------------------- #
+_log_lock = threading.Lock()
+_log_dir_override: Optional[Path] = None
+
+
+def _dir() -> Path:
+    if _log_dir_override is not None:
+        return _log_dir_override
+    from . import paths
+
+    return paths.daemon_dir()
+
+
+def log_path() -> Path:
+    return _dir() / LOG_NAME
+
+
+def history_path() -> Path:
+    return _dir() / HISTORY_NAME
+
+
+def _iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds")
+
+
+def _append(path: Path, row: dict, rotate: bool = False) -> None:
+    line = json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
+    with _log_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if rotate:
+            with contextlib.suppress(OSError):
+                if path.stat().st_size > LOG_MAX_BYTES:
+                    os.replace(path, path.with_name(path.name + ".1"))
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+
+
+def record(session: str, res: Resolution, *, text: Any, started: float,
+           wake: str = "", now: Optional[float] = None) -> Optional[dict]:
+    """Write one delivered block to the log (and the observe estimates it
+    settles). Never raises: a full disk must not fail a delivery."""
+    try:
+        now = time.time() if now is None else now
+        ctx = _CONTEXT.get() or {}
+        rid = "d-" + uuid.uuid4().hex[:12]
+        since = ctx.get("since")
+        begin = min(float(since), started) if since else started
+        messages = int(ctx.get("messages") or 1)
+        observed = [ESTIMATOR.estimate(session, key, entry, now, rid, res.attach_max_delay)
+                    for key, entry in res.observe]
+        # A block estimated as attach would not have started a turn itself.
+        own_turn = not observed or any(
+            o.get("turn", 1) for o in observed if not o.get("pending"))
+        settled = ESTIMATOR.settle(session, now, own_turn, exclude=rid)
+        row = {
+            "v": 1, "type": "delivery", "id": rid, "at": _iso(now), "t": round(now, 3),
+            "session": session, "source": res.source, "kind": res.kind,
+            "wake": wake, "strategy": res.strategy, "applied": res.applied,
+            "fallback": res.fallback, "forced": res.forced,
+            "messages": messages, "batched": messages,
+            "chars": len(text) if isinstance(text, str) else None,
+            "delay": round(max(0.0, now - begin), 3), "cap_hit": False,
+            "observe": observed or None,
+        }
+        if ctx.get("types"):
+            row["types"] = sorted({str(t) for t in ctx["types"]})
+        path = log_path()
+        _append(path, row, rotate=True)
+        for item in settled:
+            _append(path, {"v": 1, "type": "observe-settle", "at": _iso(now),
+                           "t": round(now, 3), "session": session, **item})
+        return row
+    except Exception:  # noqa: BLE001 - the record is never worth a delivery
+        log.exception("delivery log write for %r failed", session)
+        return None
+
+
+def read_log(since: float = 0.0, path: Optional[Path] = None) -> List[dict]:
+    path = path or log_path()
+    rows: List[dict] = []
+    for candidate in (path.with_name(path.name + ".1"), path):
+        try:
+            with open(candidate, encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict) and float(row.get("t") or 0) >= since:
+                        rows.append(row)
+        except OSError:
+            continue
+    return rows
+
+
+# --------------------------------------------------------------------------- #
+# change history and revert
+# --------------------------------------------------------------------------- #
+def record_change(scope: str, before: Any, after: Any, *, by: str = "",
+                  now: Optional[float] = None) -> Optional[dict]:
+    """One configuration change. ``scope`` is ``mesh:<name>`` or
+    ``notice_delivery``. A change that changes nothing is not recorded."""
+    if before == after:
+        return None
+    now = time.time() if now is None else now
+    row = {"v": 1, "at": _iso(now), "t": round(now, 3), "scope": scope,
+           "by": by or os.environ.get("CLAUNCH_SESSION", "") or "user",
+           "before": before, "after": after}
+    try:
+        _append(history_path(), row)
+    except OSError:
+        log.exception("delivery config history write failed")
+        return None
+    return row
+
+
+def history(scope: Optional[str] = None, path: Optional[Path] = None) -> List[dict]:
+    path = path or history_path()
+    out: List[dict] = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and (scope is None or row.get("scope") == scope):
+                    out.append(row)
+    except OSError:
+        pass
+    return out
+
+
+def previous_value(scope: str) -> Tuple[bool, Any]:
+    """``(found, value)``: the value the last change of ``scope`` replaced."""
+    rows = history(scope)
+    if not rows:
+        return False, None
+    return True, copy.deepcopy(rows[-1].get("before"))
+
+
+def mesh_history_view(policy: dict) -> dict:
+    """The parts of a mesh policy the history records: the two delivery
+    blocks (the nudge sections have their own controls and no revert)."""
+    return {"delivery": copy.deepcopy(policy.get("delivery")),
+            "reply": copy.deepcopy(policy.get("reply"))}
+
+
+# --------------------------------------------------------------------------- #
+# statistics
+# --------------------------------------------------------------------------- #
+def _quantile(values: Sequence[float], q: float) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    pos = (len(ordered) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(ordered) - 1)
+    return round(ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo), 3)
+
+
+def _row() -> dict:
+    return {"deliveries": 0, "turns": 0, "messages": 0, "fallback": 0,
+            "cap_hits": 0, "_delays": [], "_tokens": [], "sessions": set()}
+
+
+def _finish(row: dict) -> dict:
+    delays = row.pop("_delays")
+    tokens = row.pop("_tokens")
+    row["sessions"] = len(row["sessions"])
+    row["delay_median"] = _quantile(delays, 0.5)
+    row["delay_p90"] = _quantile(delays, 0.9)
+    row["tokens_measured"] = len(tokens)
+    row["tokens_per_turn"] = round(sum(tokens) / len(tokens)) if tokens else None
+    return row
+
+
+def overview(since: float, *, until: Optional[float] = None,
+             turn_tokens: Optional[Dict[str, List[Tuple[float, int]]]] = None,
+             rows: Optional[List[dict]] = None, now: Optional[float] = None) -> dict:
+    """The Stats page's delivery section over ``[since, until]``.
+
+    ``strategies``: per configured strategy, the deliveries, the turns they
+    started (each delivered block is one turn today), the messages they held,
+    the fallback count, delay median and p90, and tokens per turn where a
+    transcript could be matched (``turn_tokens``: session -> [(turn start
+    epoch, tokens)]). ``kinds``: the same per kind, so ``unclassified:*``
+    deliveries can be counted. ``observed``: per (kind, estimated strategy),
+    the deliveries, the turns the strategy would have left, delay median/p90
+    and cap hits; attach estimates still waiting are ``pending``."""
+    now = time.time() if now is None else now
+    until = now if until is None else until
+    rows = read_log(since) if rows is None else rows
+    deliveries = [r for r in rows if r.get("type") == "delivery"
+                  and since <= float(r.get("t") or 0) <= until]
+    settles = {r.get("ref"): r for r in rows if r.get("type") == "observe-settle"}
+    by_strategy: Dict[str, dict] = {}
+    by_kind: Dict[str, dict] = {}
+    observed: Dict[Tuple[str, str], dict] = {}
+    turn_tokens = turn_tokens or {}
+    for r in deliveries:
+        tokens = _match_tokens(turn_tokens.get(r.get("session") or ""), float(r["t"]))
+        for table, key in ((by_strategy, r.get("strategy") or "immediate"),
+                           (by_kind, r.get("kind") or "?")):
+            row = table.setdefault(key, _row())
+            row["deliveries"] += 1
+            row["turns"] += 1
+            row["messages"] += int(r.get("messages") or 1)
+            row["fallback"] += bool(r.get("fallback"))
+            row["_delays"].append(float(r.get("delay") or 0.0))
+            row["sessions"].add(r.get("session"))
+            if tokens is not None:
+                row["_tokens"].append(tokens)
+        for est in r.get("observe") or []:
+            key = (est.get("key") or r.get("kind") or "?", est.get("as") or "?")
+            row = observed.setdefault(key, {**_row(), "pending": 0, "suppressed": 0})
+            row["deliveries"] += 1
+            row["messages"] += int(r.get("messages") or 1)
+            row["sessions"].add(r.get("session"))
+            if est.get("pending"):
+                done = settles.get(r.get("id"))
+                if done is None:
+                    limit = float(est.get("max_delay") or DEFAULT_ATTACH_MAX_DELAY)
+                    if now - float(r["t"]) <= limit:
+                        row["pending"] += 1
+                        continue
+                    done = {"turn": 1, "delay": limit, "cap_hit": True}
+                est = {**est, **done}
+            row["turns"] += int(est.get("turn", 1))
+            row["cap_hits"] += bool(est.get("cap_hit"))
+            row["suppressed"] += bool(est.get("suppressed"))
+            row["_delays"].append(float(est.get("delay") or 0.0))
+            if tokens is not None and est.get("turn", 1):
+                row["_tokens"].append(tokens)
+    observed_rows = []
+    for (kind, target), row in sorted(observed.items()):
+        out = _finish(row)
+        out.update(kind=kind, strategy=target,
+                   turns_saved=out["deliveries"] - out["turns"] - out["pending"])
+        observed_rows.append(out)
+    return {
+        "since": _iso(since), "until": _iso(until),
+        "deliveries": len(deliveries),
+        "strategies": {k: _finish(v) for k, v in sorted(by_strategy.items())},
+        "kinds": {k: _finish(v) for k, v in sorted(by_kind.items())},
+        "observed": observed_rows,
+        "unclassified": sum(1 for r in deliveries
+                            if str(r.get("kind") or "").startswith("unclassified:")),
+    }
+
+
+#: How long after a delivery a transcript's turn may start and still be the
+#: turn that delivery opened (the harness writes the user entry after the
+#: paste lands; a delivery queued into a running turn has no turn of its own).
+TURN_MATCH_SECS = 30.0
+
+
+def _match_tokens(turns: Optional[List[Tuple[float, int]]], at: float) -> Optional[int]:
+    if not turns:
+        return None
+    best = None
+    for start, tokens in turns:
+        if at - 2.0 <= start <= at + TURN_MATCH_SECS:
+            if best is None or abs(start - at) < abs(best[0] - at):
+                best = (start, tokens)
+    return best[1] if best else None

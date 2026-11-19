@@ -40589,6 +40589,9 @@ let statsLlm = null;          // GET /api/stats/llm-usage: the daemon's own LLM 
 let statsLlmError = "";
 let statsLlmProvider = "";    // that section's own provider filter
 let statsLlmSeq = 0;
+let statsDelivery = null;     // GET /api/stats/delivery: delivery strategies (claunch-2ybw3.1)
+let statsDeliveryError = "";
+let statsDeliverySeq = 0;
 /* The API's own cap (statscompare.MAX_SESSIONS). */
 const STATS_COMPARE_MAX = 12;
 
@@ -40655,7 +40658,7 @@ async function refreshStats() {
   if (statsCompare) return refreshStatsCompare();
   // The section's request goes out first so the overview's stays the last
   // one sent: both are one round trip and neither waits on the other.
-  await Promise.all([refreshStatsLlm(), refreshStatsOverview()]);
+  await Promise.all([refreshStatsLlm(), refreshStatsDelivery(), refreshStatsOverview()]);
   if (statsSession) await refreshStatsDetail();
   statsSchedule(!!(statsCache && statsCache.partial));
   if (statsPageOpen) renderStats();
@@ -40704,6 +40707,26 @@ async function refreshStatsLlm() {
       statsLlmError = data.error || `HTTP ${resp.status}`;
       statsLlm = null;
     } else { statsLlm = data; statsLlmError = ""; }
+  } catch { /* api() owns auth and recovery */ }
+}
+
+/* Delivery strategies for the same window: what each configured strategy
+   delivered, and what the `observe` entries estimated
+   (daemon/delivery_strategy.py). */
+async function refreshStatsDelivery() {
+  const seq = ++statsDeliverySeq;
+  try {
+    const resp = await api(`/api/stats/delivery?window=${statsWindow}`);
+    if (seq !== statsDeliverySeq) return;
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status === 404 && !data.error) {
+      statsDeliveryError = "this daemon predates the delivery log — ask the " +
+        "operator to restart the daemon to pick up this version";
+      statsDelivery = null;
+    } else if (!resp.ok) {
+      statsDeliveryError = data.error || `HTTP ${resp.status}`;
+      statsDelivery = null;
+    } else { statsDelivery = data; statsDeliveryError = ""; }
   } catch { /* api() owns auth and recovery */ }
 }
 
@@ -41006,6 +41029,7 @@ function statsWindowTabs() {
       statsWindow = key;
       statsOverview = null;
       statsLlm = null;
+      statsDelivery = null;
       renderStats();
       refreshStats();
     });
@@ -42080,6 +42104,85 @@ function statsLlmDays(d) {
   return wrap;
 }
 
+function statsDeliverySecs(v) {
+  return v === null || v === undefined ? "—" : `${(+v).toFixed(v < 10 ? 1 : 0)}s`;
+}
+
+function statsDeliveryTable(heads, rows, cells) {
+  const table = el("table", "stats-table stats-delivery-table");
+  const head = el("tr");
+  for (const h of heads) head.appendChild(el("th", null, h));
+  table.appendChild(head);
+  for (const r of rows) {
+    const tr = el("tr");
+    for (const c of cells(r)) tr.appendChild(typeof c === "string" || typeof c === "number"
+      ? el("td", null, String(c)) : c);
+    table.appendChild(tr);
+  }
+  return table;
+}
+
+function statsDeliverySection() {
+  const body = el("div", "stats-delivery");
+  if (statsDeliveryError) body.appendChild(el("p", "wf-warning", statsDeliveryError));
+  const d = statsDelivery;
+  if (!d) {
+    if (!statsDeliveryError) body.appendChild(el("p", "wf-note", "loading…"));
+    return statsSection("Delivery strategies", null, body);
+  }
+  body.appendChild(el("p", "wf-note",
+    "What claunch typed into terminals in this window, by the delivery strategy " +
+    "configured for it (mesh policy delivery block, daemon notice_delivery). " +
+    "A strategy that is not applied yet is still delivered immediately and counted " +
+    "as fallback. Tokens per turn come from the transcripts of up to " +
+    `${(d.transcripts || {}).cap || 0} sessions ` +
+    `(${(d.transcripts || {}).read || 0} of ${(d.transcripts || {}).sessions || 0} read).`));
+  for (const w of ((d.config || {}).warnings || [])) {
+    body.appendChild(el("p", "wf-warning", w));
+  }
+  if (!d.deliveries) {
+    body.appendChild(el("p", "wf-note", "no delivery recorded in this window"));
+    return statsSection("Delivery strategies", 0, body);
+  }
+  const figures = (r) => [
+    (r.deliveries || 0).toLocaleString(), (r.turns || 0).toLocaleString(),
+    (r.messages || 0).toLocaleString(),
+    r.tokens_per_turn === null || r.tokens_per_turn === undefined
+      ? "—" : usageShort(r.tokens_per_turn),
+    statsDeliverySecs(r.delay_median), statsDeliverySecs(r.delay_p90),
+  ];
+  const heads = ["deliveries", "turns", "messages", "tokens / turn", "delay median", "delay p90"];
+  const strategies = Object.entries(d.strategies || {});
+  body.appendChild(el("h4", "stats-llm-sub", "By strategy"));
+  body.appendChild(statsScroll(statsDeliveryTable(
+    ["strategy", ...heads, "fallback"], strategies,
+    ([name, r]) => [el("td", "stats-session-cell", name), ...figures(r),
+                    (r.fallback || 0).toLocaleString()])));
+  const kinds = Object.entries(d.kinds || {});
+  body.appendChild(el("h4", "stats-llm-sub",
+    d.unclassified ? `By kind (${d.unclassified.toLocaleString()} unclassified)` : "By kind"));
+  body.appendChild(statsScroll(statsDeliveryTable(
+    ["kind", ...heads], kinds,
+    ([name, r]) => [el("td", "stats-session-cell", name), ...figures(r)])));
+  const observed = d.observed || [];
+  if (observed.length) {
+    body.appendChild(el("h4", "stats-llm-sub", "Observe estimates"));
+    body.appendChild(el("p", "wf-note",
+      "Delivered as before; these rows are what the named strategy would have done."));
+    body.appendChild(statsScroll(statsDeliveryTable(
+      ["kind", "estimated as", "deliveries", "turns", "turns saved", "tokens / turn",
+       "delay median", "delay p90", "cap hits", "pending"], observed,
+      (r) => [el("td", "stats-session-cell", r.kind), r.strategy,
+              (r.deliveries || 0).toLocaleString(), (r.turns || 0).toLocaleString(),
+              (r.turns_saved || 0).toLocaleString(),
+              r.tokens_per_turn === null || r.tokens_per_turn === undefined
+                ? "—" : usageShort(r.tokens_per_turn),
+              statsDeliverySecs(r.delay_median), statsDeliverySecs(r.delay_p90),
+              (r.cap_hits || 0).toLocaleString(), (r.pending || 0).toLocaleString()])));
+  }
+  return statsSection("Delivery strategies", d.deliveries, body);
+}
+
 function statsLlmSection() {
   const body = el("div", "stats-llm");
   if (statsLlmError) body.appendChild(el("p", "wf-warning", statsLlmError));
@@ -42562,6 +42665,7 @@ function renderStatsOverview(main) {
   if (models) main.appendChild(models);
 
   main.appendChild(statsLlmSection());
+  main.appendChild(statsDeliverySection());
 
   const notes = el("ul", "stats-method");
   for (const line of STATS_WINDOW_METHOD) notes.appendChild(el("li", null, line));
