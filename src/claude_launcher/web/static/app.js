@@ -636,13 +636,13 @@ function openControlSocket() {
     if (typeof linkLog === "function") linkLog("control.opened");
     controlOpenedAt = Date.now();
     controlTry = 0;
-    // the attention path panel reads by the ledger's frames again, and once
-    // now for what changed while the socket was down
-    if (globalThis.AttnPanel) globalThis.AttnPanel.link(true);
     latencyStart();
     // A terminal that reconnected while this socket was down did so on a
     // socket of its own; move it onto a channel now there is one again.
     if (typeof linkPreferChannel === "function") linkPreferChannel();
+    // the attention path panel reads by the ledger's frames again, and once
+    // now for what changed while the socket was down
+    if (globalThis.AttnPanel) globalThis.AttnPanel.link(true);
     // And the canvas reattaches the tiles that hold a budget slot, once, here
     // (contract `claunch-canvas-view-mode-e6w1s` 2.2 「1006」): the control
     // socket's own onopen is the one place a canvas comes back, so a tile
