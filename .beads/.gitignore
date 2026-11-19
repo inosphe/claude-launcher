@@ -114,3 +114,8 @@ beads.right.meta.json
 # Files a bd init wrote locally (2026-11-19); not part of this repository.
 README.md
 hooks/
+
+# Per-machine board settings (untracked 2026-11-20 at the user's request): each
+# checkout's bd/br tooling writes its own.
+config.yaml
+metadata.json
