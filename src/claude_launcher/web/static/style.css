@@ -8984,6 +8984,34 @@ body.embed #main { width: 100%; }
   display: block; margin-top: 4px; text-align: right;
 }
 .notice-back { padding: 2px 7px; font-size: 11px; white-space: nowrap; }
+/* The card's own controls in one row at its top (user, 2026-11-19:
+   「less(more), back, hide 버튼들을 항상 같은 위치에 표시되도록 해줘.
+   (카드의 최상단?)」). The fold toggle, the send-to-back press and Hide used to
+   ride `.gate-actions`, the row of answer presses under the body, so their
+   height on the card followed the body's length and two cards in the strip
+   put the same three presses at two different heights.
+
+   The row is drawn by noticeControlsCollect in app.js just above the title,
+   and it is right-aligned so it sits opposite the title rather than over it.
+   `margin: -2px -4px 4px` pulls it into the card's own padding so the row
+   costs one line of height and not also a padded band above the title.
+
+   Scoped to the strip (`#notices >`): a notification-history row keeps its
+   presses in its own head where they have always been. */
+#notices > .notice > .notice-controls {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end;
+  gap: 4px; margin: -2px -4px 4px;
+}
+#notices > .notice > .notice-controls > button { margin: 0; }
+/* The three presses the row gathers are moved into it from three different
+   builders, so their own rules must not assume the actions row's geometry
+   any more: the toggle and the back press keep the compact wf-btn sizing the
+   actions row gave them, and Hide keeps the aside group's. */
+#notices > .notice .notice-controls .notice-fold-toggle,
+#notices > .notice .notice-controls .notice-back,
+#notices > .notice .notice-controls .gate-hide {
+  padding: 3px 7px; font-size: 11px;
+}
 /* A card being dragged down and away (noticeDragArm): the move is set from
    app.js as a transform, so this only says the card is being carried.
    `touch-action: none` on the TITLE is what makes the gesture ours on a
@@ -9277,8 +9305,14 @@ body.embed #main { width: 100%; }
   -webkit-mask-image: linear-gradient(to bottom, #000 62%, transparent);
   mask-image: linear-gradient(to bottom, #000 62%, transparent);
 }
+/* What a folded strip card puts away with the body. Since the three card
+   controls (toggle, back, Hide) moved into `.notice-controls` at the top of
+   the card they are NOT in this list: the user asked for them at a place
+   that does not move, and a control that disappears when the card folds is
+   the extreme case of a place that moves (claunch-0uwor). What still goes
+   behind the fold is the secondary presses that ride the actions row — the
+   extend press, the reminder waits, and the aside box they live in. */
 #notices > .notice.fold-two-row.folded > .notice-when,
-#notices > .notice.fold-two-row.folded .notice-back-box,
 #notices > .notice.fold-two-row.folded > .gate-actions > .gate-extend,
 #notices > .notice.fold-two-row.folded > .gate-actions > .gate-aside,
 #notices > .notice.fold-two-row.folded > .gate-actions > .gate-remind {
@@ -9289,10 +9323,10 @@ body.embed #main { width: 100%; }
   scrollbar-width: none;
 }
 #notices > .notice.fold-two-row.folded > .gate-actions > .wf-btn { flex: none; }
-#notices > .notice.fold-two-row.folded .notice-fold-toggle {
-  position: sticky; right: 0; margin-left: auto; flex: none;
-  background: #1b1e24;
-}
+/* The toggle no longer rides the answers row (it is in `.notice-controls`
+   above), so the sticky rule that kept it in view at the row's right end has
+   nothing to hold: the controls row has its own width to wrap in, declared
+   with the base rule. */
 /* On the phone the restart card's three answers and the toggle are wider
    than the folded row (claunch-8czp7.11, measured on 3b76eab57: the row
    overflowed by 8px at 390, 23px at 375 and 38px at 360, and the sticky

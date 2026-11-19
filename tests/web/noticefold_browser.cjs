@@ -133,8 +133,24 @@ const SHORT_ASK = {
           .filter(b => b.getClientRects().length > 0 && !b.closest(".gate-remind"))
           .map(b => b.textContent.trim()) : [],
         toggle: (() => {
-          const t = actions && actions.querySelector(":scope > .notice-fold-toggle-box .notice-fold-toggle");
+          const t = node.querySelector(".notice-controls .notice-fold-toggle");
           return t && shown(t) ? t.textContent.trim() : null;
+        })(),
+        /** The card's own three presses and where they stand (claunch-0uwor). */
+        controls: (() => {
+          const dock = node.querySelector(":scope > .notice-controls");
+          if (!dock) return null;
+          const r = named => {
+            const b = dock.querySelector(named);
+            return b && shown(b) ? Math.round(b.getBoundingClientRect().top - node.getBoundingClientRect().top) : null;
+          };
+          return {
+            top: Math.round(dock.getBoundingClientRect().top - node.getBoundingClientRect().top),
+            presses: [...dock.querySelectorAll("button")].filter(shown).map(b => b.textContent.trim()),
+            toggle: r(".notice-fold-toggle"),
+            back: r(".notice-back"),
+            hide: r(".gate-hide"),
+          };
         })(),
       };
     });
@@ -167,8 +183,18 @@ const SHORT_ASK = {
       assert(c.presses.includes(want), `folded: the answer ${want} is drawn`);
     }
     assert(c.toggle === "▸ more", `folded: the toggle offers more (${c.toggle})`);
-    assert.deepEqual(c.presses, [...ANSWERS, "▸ more"],
-      `folded: the answers and the toggle only — Hide, Remind and the back press are behind it (${c.presses})`);
+    // The three card controls stand in one row at the card's top, above the
+    // title, and every one of them is drawn while the card is folded
+    // (claunch-0uwor: 「less(more), back, hide 버튼들을 항상 같은 위치에」).
+    assert(c.controls, "folded: the card carries a controls row");
+    assert.deepEqual(c.controls.presses, ["▸ more", "▾ back", "Hide"],
+      `folded: the controls row draws the toggle, back and Hide in that order (${c.controls.presses})`);
+    for (const name of ["toggle", "back", "hide"]) {
+      assert.equal(c.controls[name], c.controls.top,
+        `folded: ${name} stands on the controls row (${c.controls[name]} vs ${c.controls.top})`);
+    }
+    assert.deepEqual(c.presses, ANSWERS,
+      `folded: the answers row carries the answers and nothing else (${c.presses})`);
     // The title line, the two-line preview, the answers row, the card's own
     // padding and borders, and the actions row's top margin.
     assert(c.height <= 150, `folded: title and answers plus the two-line preview (${c.height})`);
@@ -301,6 +327,43 @@ const SHORT_ASK = {
     assert(h.foldShown && !(h.foldScrollH > h.foldClientH + 1),
       "history row toggle: the body is back");
     assert(h.toggle === "▾ less", `history row toggle: the label flips (${h.toggle})`);
+
+    // 6. the point of the round (user, 2026-11-19): the three card controls
+    //    stand at the SAME height on a card whose body is a page and on one
+    //    whose body is a sentence. Before claunch-0uwor all three rode the
+    //    answers row under the body, so the long card put them hundreds of
+    //    pixels below where the short card put them.
+    //
+    //    The two cards are measured one strip at a time: from its second card
+    //    the strip shows edges, not whole cards (noticestack's rule), and an
+    //    edge would give a body-length comparison nothing to compare.
+    const controlOffsets = async (rec) => {
+      await load();
+      await page.evaluate((r) => applyRunGate([r], []), rec);
+      await settle();
+      return page.evaluate(() => {
+        const node = document.querySelector("#notices > .run-gate");
+        const base = node.getBoundingClientRect().top;
+        const dock = node.querySelector(":scope > .notice-controls");
+        const at = (b) => (b ? Math.round(b.getBoundingClientRect().top - base) : null);
+        return {
+          height: Math.round(node.getBoundingClientRect().height),
+          dock: at(dock),
+          inDock: dock ? [...dock.querySelectorAll("button")]
+            .map(b => Math.round(b.getBoundingClientRect().top - base)) : null,
+        };
+      });
+    };
+    const longAt = await controlOffsets(LONG_ASK);
+    const shortAt = await controlOffsets(SHORT_ASK);
+    assert(shortAt.height !== longAt.height,
+      `the two cards differ in body length, or this measures nothing (${longAt.height} vs ${shortAt.height})`);
+    assert(longAt.inDock && longAt.inDock.length === 3,
+      `the long card's three controls are in one row (${JSON.stringify(longAt.inDock)})`);
+    assert(shortAt.inDock && shortAt.inDock.length === 3,
+      `the short card's three controls are in one row (${JSON.stringify(shortAt.inDock)})`);
+    assert.deepEqual(shortAt.inDock, longAt.inDock,
+      `all three controls stand at the same height on both cards (${JSON.stringify([longAt, shortAt])})`);
 
     assert.deepEqual(errors, [], "no page errors");
     console.log("noticefold_browser: ok");

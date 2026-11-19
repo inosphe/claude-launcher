@@ -71819,7 +71819,7 @@ function noticeFoldClassify(node) {
   const twoRow = noticeFoldTwoRow(node);
   if (!twoRow && height <= noticeFoldMaxPx()) return;
   const keep = (child) =>
-    /(?:^|\s)(?:notice-title|notice-row-head|gate-actions|notice-when|notice-close)(?:\s|$)/
+    /(?:^|\s)(?:notice-title|notice-row-head|gate-actions|notice-when|notice-close|notice-controls)(?:\s|$)/
       .test(child.className || "");
   const actions = [...node.children].find((c) =>
     /(?:^|\s)gate-actions(?:\s|$)/.test(c.className || ""));
@@ -71877,7 +71877,10 @@ function noticeFoldClassify(node) {
 function noticeFoldScan() {
   const strip = $("notices");
   if (!strip) return;
-  for (const node of strip.children) noticeFoldClassify(node);
+  for (const node of strip.children) {
+    noticeFoldClassify(node);
+    noticeControlsCollect(node);
+  }
 }
 
 /* New cards go into the corner strip in the feed's order (claunch-efpoi,
@@ -72227,6 +72230,7 @@ function noticeCardPlace(host, node, at, opts) {
     node.insertBefore(noticeBackBox(node), when || null);
   }
   noticeFoldClassify(node);
+  noticeControlsCollect(node);
   noticeDragArm(node);
   if (typeof noticeHeadSync === "function") noticeHeadSync();
 }
@@ -73502,6 +73506,75 @@ function gateAsideActions(type, rid, key, hideTitle) {
   box.appendChild(gateHideButton(type, rid, key, hideTitle));
   box.appendChild(gateRemindChoices(type, rid, () => dismissNotice(key)));
   return box;
+}
+
+/* The card's own controls — the fold toggle, the send-to-back press and Hide
+   — ride ONE row at the top of the card (user, 2026-11-19: 「less(more), back,
+   hide 버튼들을 항상 같은 위치에 표시되도록 해줘. (카드의 최상단?)」). Before
+   this row they sat inside `.gate-actions`, the row of answer presses under
+   the body, so their place on the card moved with the length of the body:
+   two cards in the strip put the same three presses at two different heights,
+   and a reader reaching for one had to look for it every time.
+
+   The row sits directly above the title, under the floated ×. noticeCardPlace
+   runs noticeControlsCollect for every strip card after the fold
+   classification, so the row is filled on a card that is folded, on one that
+   is not, and on one whose fold classification was deferred until the strip
+   is shown again (noticeFoldScan repeats both passes). Only the strip's cards
+   take it: a notification-history row keeps its presses in its own head
+   (noticePanelGateRow).
+
+   The answer presses stay where they were. `.gate-actions` keeps the rule
+   that its direct `> button` children are answers and nothing else
+   (tests/web/spawngate_browser.cjs pins that list), and this row is not part
+   of that row at all. */
+function noticeControlsDock(node) {
+  if (!node) return null;
+  if (node.__noticeDock) return node.__noticeDock;
+  const dock = el("div", "notice-controls");
+  // Above the title but below ×: × is floated to the card's top-right and
+  // belongs on the title's line, not under a block of its own.
+  const title = [...node.children].find((c) =>
+    /(?:^|\s)notice-title(?:\s|$)/.test(c.className || ""));
+  node.insertBefore(dock, title || node.firstChild);
+  node.__noticeDock = dock;
+  return dock;
+}
+
+/* Gathers the card's own presses into that row, in the order the reader asked
+   for them (「less(more), back, hide」). Called once per placement, after the
+   fold classification has drawn the toggle: the three presses are built by
+   three different places (`noticeBackBox` here, `gateHideButton` in a gate's
+   own builder, the toggle in noticeFoldClassify), so the row is what makes
+   them one thing rather than three lines that happen to be near each other.
+
+   A card that carries none of the three keeps no row — an empty row would be
+   a blank line on every plain notice. A press is MOVED, not rebuilt: Hide's
+   click listener and its `__noticeGate` travel with the node. */
+function noticeControlsCollect(node) {
+  if (!node) return null;
+  // A world with no DOM query machinery (the check harness's stub nodes) has
+  // no controls to gather; the strip itself always has them.
+  if (typeof node.querySelector !== "function") return null;
+  const toggle = node.querySelector(".notice-fold-toggle");
+  const back = node.querySelector(".notice-back-box")
+    || node.querySelector(".notice-back");
+  const hide = node.querySelector(".gate-hide");
+  if (!toggle && !back && !hide) return null;
+  const dock = noticeControlsDock(node);
+  for (const part of [toggle, back, hide]) {
+    if (!part || !part.parentNode) continue;
+    const wrapper = part.parentNode;
+    dock.appendChild(part);
+    // A press that rode a display:contents box leaves its wrapper behind;
+    // an empty wrapper is a stray span among the card's children. A world
+    // with no childNodes to count (the check harness's stub DOM) keeps it.
+    if (wrapper !== dock && wrapper.remove && !(wrapper.childNodes || []).length
+        && /(?:notice-fold-toggle-box|notice-back-box)/.test(wrapper.className || "")) {
+      wrapper.remove();
+    }
+  }
+  return dock;
 }
 
 function noticeGateRefresh(type) {

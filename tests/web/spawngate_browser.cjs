@@ -211,11 +211,17 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
     // The aside group, written once: Hide, then the three reminder waits in
     // the order the card draws them. Every other card must draw this exact
     // group — a kind that lost the helper loses Hide and Remind together,
-    // which is the gap `gateAsideActions` was introduced to close.
-    assert.deepEqual(await asideButtons(spawnCard), ['Hide', '1h', '6h', '24h'],
+    // which is the gap `gateAsideActions` was introduced to close. Since
+    // claunch-0uwor Hide is MOVED into the card's fixed controls row at the
+    // top (`.notice-controls`), so it is counted there; the waits stay on the
+    // answers row. A kind that lost either one still fails below.
+    const hideButtons = card => texts(card, '.notice-controls .gate-hide');
+    assert.deepEqual([...(await hideButtons(spawnCard)), ...(await asideButtons(spawnCard))],
+      ['Hide', '1h', '6h', '24h'],
       'the aside group is Hide and the reminder waits');
     for (const [card, name] of [[resumeCard, 'resume'], [childCard, 'child'], [heldCard, 'held']]) {
-      assert.deepEqual(await asideButtons(card), await asideButtons(spawnCard),
+      assert.deepEqual([...(await hideButtons(card)), ...(await asideButtons(card))],
+        [...(await hideButtons(spawnCard)), ...(await asideButtons(spawnCard))],
         `the ${name} card draws the same aside group as the spawn card`);
     }
     // An empty row says which empty it is (claunch-8fvr5)
@@ -240,7 +246,7 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
       return { answers: texts('.gate-actions > button'), remind: texts('.gate-actions > .gate-remind button') };
     });
     assert.deepEqual(panelRow.answers, ['Resume', 'New session', 'Reject', '+5 min']);
-    assert.deepEqual(panelRow.remind, (await asideButtons(resumeCard)).slice(1),
+    assert.deepEqual(panelRow.remind, await asideButtons(resumeCard),
       'the panel row offers the card\'s reminder waits, in the same order');
 
     // New session on the resume card files the fallback; the card goes

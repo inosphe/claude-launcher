@@ -372,15 +372,24 @@ const ask = (id) => ({
             .map((b) => b.textContent.trim()) : [],
           hide: shown(n.querySelector(".gate-hide")),
           back: shown(n.querySelector(".notice-back")),
+          controls: (() => {
+            const dock = n.querySelector(":scope > .notice-controls");
+            return dock ? [...dock.querySelectorAll("button")].filter(shown).map(b => b.textContent.trim()) : null;
+          })(),
         };
       });
       assert.match(shape.classes, /fold-two-row/, `${w}px: the strip's collapsed mode`);
       assert.equal(shape.folded, true, `${w}px: the card opens collapsed`);
       assert.equal(shape.title, true, `${w}px: the title is up`);
-      assert.equal(shape.hide, false, `${w}px: Hide is behind the fold`);
-      assert.equal(shape.back, false, `${w}px: the back press is behind the fold`);
-      assert.deepEqual(shape.presses, ["end", "hold", "new-task", "▸ more"],
-        `${w}px: the answers and the toggle are what a collapsed card draws`);
+      assert.equal(shape.hide, true, `${w}px: Hide is on the fixed controls row`);
+      assert.equal(shape.back, true, `${w}px: the back press is on the fixed controls row`);
+      // claunch-0uwor: the card's own three presses stand in one row at the
+      // top and stay drawn while the card is folded; the answers row under
+      // the body carries the answers and nothing else.
+      assert.deepEqual(shape.controls, ["▸ more", "▾ back", "Hide"],
+        `${w}px: the fixed controls row is the toggle, back and Hide (${shape.controls})`);
+      assert.deepEqual(shape.presses, ["end", "hold", "new-task"],
+        `${w}px: the answers row carries the answers (${shape.presses})`);
       // Opening it brings the rest back, and the toggle says so.
       await one.locator(".notice-fold-toggle").click();
       await settle();
