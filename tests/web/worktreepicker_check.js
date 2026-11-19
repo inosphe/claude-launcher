@@ -109,8 +109,11 @@ const form = {
   cwd: picker([["(daemon cwd)", ""], ["repo — F:/repo", "F:/repo"],
                ["other — F:/other", "F:/other"]]),
   parent: picker([["(none — a session of its own)", ""], ["lead — idle", "lead"]]),
-  worktree_mode: Object.assign([control(""), control(""), control("")],
-                              { value: "" }),
+  // The four radios the markup ships, with the values it gives them: the
+  // sync greys each one separately, and the parent's has a reason of its own.
+  worktree_mode: Object.assign(
+    [control("parent"), control(""), control("new"), control("existing")],
+    { value: "" }),
   worktree_name: control(""),
   worktree_filter: control(""),
   worktree_existing: picker(),
@@ -154,10 +157,12 @@ new Function(
    // A seeded checkout name waits for this same list (claunch-8x6v2).
    sliceLet("pendingWorktreeSeed"),
    slice("cwdSplit"), slice("shortenPath"), slice("cwdShort"),
-   slice("spawnParent"), slice("newSessionCwd"), slice("newWorktreeMode"),
+   slice("spawnParent"), slice("spawnParentName"),
+   slice("newSessionCwd"), slice("newWorktreeMode"),
    slice("worktreeTrunkBranch"), slice("syncWorktreeTrunkButton"),
    slice("updateWorktreeOptions"),
    slice("renderWorktreeOptions"), slice("worktreeRowUsable"),
+   slice("worktreeWhy"),
    `const PARENT_WORKTREE = "@parent";`,
    slice("worktreePathKey"), slice("worktreeParentOffer"),
    slice("worktreeSessions"), slice("worktreeOfSession"),
@@ -245,6 +250,12 @@ const head = () => form.worktree_existing.options[0] &&
    refreshNewWorktree without awaiting it — one macrotask turn lets the fetch
    it started settle, the way it would on a live page before the next frame. */
 const settle = () => new Promise((r) => setTimeout(r, 0));
+/* The parent's-checkout radio: whether its row is on screen, and the control
+   the sync greys. Read by several cases, so defined with the other helpers. */
+const parentRadioShown = () =>
+  !box_["new-worktree-parent-row"].classes.has("hidden");
+const parentRadio = () =>
+  form.worktree_mode.find((r) => r.value === "parent");
 
 async function main() {
   ctx.setSessions([{ name: "lead", status: "idle", cwd: "F:/repo" }]);
@@ -434,12 +445,61 @@ async function main() {
   check("a locked row keeps its warning rather than a caption",
         [locked.textContent, locked.classes.has("info")],
         ["worktree selection is locked by spawn.allow_worktree", false]);
+  // …and the parent's radio stays on the row with that reason on it, rather
+  // than vanishing with the rest of the locked controls (claunch-36kwf).
+  check("a locked row still shows the parent's radio, disabled, with why",
+        [parentRadioShown(), parentRadio().disabled,
+         box_["new-worktree-parent-label"].textContent],
+        [true, true,
+         "parent's checkout — unavailable: " +
+         "worktree selection is locked by spawn.allow_worktree"]);
+
+  /* -- a parent whose policy has not landed yet ------------------------- */
+  // The form is open, the parent is picked, and the report is still in
+  // flight: the row is on screen and says what it is waiting for. A row that
+  // hid here is what made the option un-findable on a fresh spawn open.
+  ctx.policy("", null);                   // no report for this parent
+  ctx.sync();
+  check("a row waiting on the policy still shows the radio and names the wait",
+        [parentRadioShown(), parentRadio().disabled,
+         box_["new-worktree-parent-label"].textContent],
+        [true, true,
+         "parent's checkout — unavailable: waiting for lead's spawn policy"]);
+  // The caption under the group reads the same reason off the same function
+  // (worktreeWhy): two spellings of it would drift, and the row and the
+  // caption are read side by side.
+  check("...and the caption under it says the same thing",
+        box_["worktree-hint"].textContent, "waiting for lead's spawn policy");
+  ctx.policy("lead", { may_choose: ["worktree"] });
+  ctx.sync();
+  check("...and the same row turns usable the moment the policy lands",
+        [parentRadioShown(), parentRadio().disabled], [true, false]);
+
+  /* -- a parent NAMED before the poll has carried its record ------------- */
+  // The spawn box can open on a pinned parent while the session list is a
+  // tick behind it: the row names a parent, `spawnParent()` finds no record.
+  // Keying the row's visibility on the RECORD is what hid it outright
+  // (claunch-36kwf) — the identity is the row's own value, not the cache.
+  ctx.setSessions([]);                    // named, not (yet) in hand
+  form.parent.value = "lead";
+  ctx.sync();
+  check("a parent named but not yet polled still shows the radio, and says " +
+        "what it is waiting for",
+        [parentRadioShown(), parentRadio().disabled,
+         box_["new-worktree-parent-label"].textContent],
+        [true, true,
+         "parent's checkout — unavailable: waiting for lead's session record"]);
+  ctx.setSessions([{ name: "lead", status: "idle", cwd: "F:/repo" }]);
+  ctx.sync();
+  check("...and the record landing turns it usable",
+        [parentRadioShown(), parentRadio().disabled], [true, false]);
 
   /* -- a remembered mode waits for a row that can carry it ------------- */
-  // Still the locked parent from the case above. A remembered answer put
+  // Back to the locked parent from the case above. A remembered answer put
   // on the radios here would be sent at submit as a worktree the policy
   // refused, so it stays parked until the row can say otherwise.
   form.worktree_mode.value = "";
+  ctx.policy("lead", { may_choose: [] });   // the locked parent again
   ctx.park("new");
   ctx.sync();
   check("a locked row does not take the remembered answer, and holds it",
@@ -519,8 +579,6 @@ async function main() {
           "the child works in lead's checkout; no worktree is sent"), true);
 
   /* -- the parent's checkout radio: one click into it (claunch-r6m9v) ---- */
-  const parentRadioShown = () =>
-    !box_["new-worktree-parent-row"].classes.has("hidden");
   check("a child in its parent's directory is offered the parent's radio",
         [parentRadioShown(), box_["new-worktree-parent-label"].textContent],
         [true, "parent's checkout — w-alpha (lead)"]);
@@ -623,9 +681,17 @@ async function main() {
   await ctx.refresh();
   check("a child sent elsewhere has no parent's checkout on offer",
         [head(), names()], ["", ["o-one"]]);
-  check("...the radio leaves the row, and an answer on it goes back to " +
-        "the default", [parentRadioShown(), form.worktree_mode.value],
-        [false, ""]);
+  // The radio stays on screen and says why it cannot be taken: a child in
+  // another directory has no parent's checkout among the ones listed
+  // (claunch-36kwf). A row that vanished was the report this replaces.
+  check("...the radio stays, disabled, and names the reason, and an answer " +
+        "on it goes back to the default",
+        [parentRadioShown(), parentRadio().disabled,
+         box_["new-worktree-parent-label"].textContent,
+         form.worktree_mode.value],
+        [true, true,
+         "parent's checkout — unavailable: " +
+         "the child is sent to another directory than its parent's", ""]);
 
   // A spawn open: the list still describes F:/other while the parent's own
   // directory is being read, and the spawn policy report lands first. The
