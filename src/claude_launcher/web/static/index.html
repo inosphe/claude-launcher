@@ -1574,10 +1574,13 @@
           <legend><span class="sess-spawn-step">6</span> Worktree</legend>
           <p class="sess-spawn-group-blurb">the checkout this session works in</p>
           <!-- A spawned child's one-click answer for "work in my parent's
-               checkout". Shown only while the list was read from the
-               parent's directory (worktreeParentOffer in app.js); the
-               launch sends no worktree, as "existing" + the parent's
-               checkout entry does. (claunch-r6m9v) -->
+               checkout". Shown whenever a parent is picked — the launch
+               sends no worktree, as "existing" + the parent's checkout entry
+               does. Hidden only on a form with no parent, and disabled with
+               its reason on the label when the checkout cannot be offered
+               (claunch-r6m9v, claunch-36kwf). The `hidden` here is the
+               starting state: syncNewWorktree takes it off as soon as a
+               parent is on the row. -->
           <label id="new-worktree-parent-row" class="check hidden"><input type="radio" name="worktree_mode" value="parent">
             <span id="new-worktree-parent-label">parent's checkout</span></label>
           <label class="check"><input type="radio" name="worktree_mode" value="" checked>

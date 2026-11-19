@@ -16709,21 +16709,55 @@ function pickWorktreeSession(session) {
   syncNewWorktree();
 }
 
-/* Whether the Worktree row is the operator's to answer at all: the picked
-   directory has to be a git repository, and a child's spawn policy has to
-   have named `worktree` among the fields it may choose. Read both by the
-   sync that greys the row and by the submit that builds the payload,
-   because those two have to agree — a value left standing on a greyed row
-   is not an answer anybody gave, and sending it asks the daemon for a
-   checkout the form itself said could not be chosen. A parent whose report
-   has not landed reads as not usable, which is why a remembered answer
-   waits rather than being written on arrival. */
-function worktreeRowUsable() {
+/* Why the Worktree row is not the operator's to answer right now, "" when it
+   is: the picked directory has to be a git repository, and a child's spawn
+   policy has to have named `worktree` among the fields it may choose.
+
+   One function because three readers have to agree — the sync that greys the
+   row, the caption under it, and the submit that builds the payload. A value
+   left standing on a greyed row is not an answer anybody gave, and sending
+   it asks the daemon for a checkout the form itself said could not be
+   chosen. A parent whose report has not landed reads as not usable, which is
+   why a remembered answer waits rather than being written on arrival.
+
+   The wording is the reply: a row that cannot be used says WHICH fact shut
+   it, because "waiting for the policy" and "spawn.allow_worktree is shut"
+   call for different actions from the person reading it. */
+function worktreeWhy() {
   const parent = spawnParent();
+  const named = spawnParentName();
+  if (named && !parent) {
+    // The row names a parent the session poll has not carried yet: there is
+    // no directory of its own to read a checkout list from.
+    return `waiting for ${named}'s session record`;
+  }
   const report = parent && newSpawnReportFor === parent.name
     ? newSpawnReport : null;
-  return !!newWorktreeGit.repo &&
-    (!parent || !!(report && (report.may_choose || []).includes("worktree")));
+  if (parent) {
+    if (!report) return `waiting for ${parent.name}'s spawn policy`;
+    if (!(report.may_choose || []).includes("worktree")) {
+      return "worktree selection is locked by spawn.allow_worktree";
+    }
+  }
+  if (!newWorktreeGit.repo) {
+    return "the selected directory is not a git repository";
+  }
+  return "";
+}
+
+function worktreeRowUsable() {
+  return !worktreeWhy();
+}
+
+/* The parent the Identity row NAMES, which is not always a session record in
+   hand: the spawn form opens on a pinned parent before the session poll has
+   carried it, and on such a tick `spawnParent()` is null while the row
+   plainly reads a parent. The parent's-checkout row is drawn off this rather
+   than off the record — keying its visibility on a thing that can be
+   temporarily absent is what hid it (claunch-36kwf). */
+function spawnParentName() {
+  const f = $("new-session");
+  return (f && f.parent && f.parent.value) || "";
 }
 
 function syncNewWorktree() {
@@ -16731,6 +16765,7 @@ function syncNewWorktree() {
   const box = $("new-worktree");
   if (!f || !box) return;
   const parent = spawnParent();
+  const named = spawnParentName();
   const usable = worktreeRowUsable();
   // A seeded checkout name, once the list describes this directory
   // (newWorktreeGit.for is stamped by refreshNewWorktree when the read
@@ -16776,17 +16811,26 @@ function syncNewWorktree() {
     pendingWorktreeMode = "";
   }
   // The "parent's checkout" radio: a child's one-click way into the checkout
-  // its parent stands in (claunch-r6m9v). It is on offer only while the list
-  // describes the parent's directory, and an answer left on it after that
-  // stops (another parent, another directory, a shut row) goes back to the
-  // row's default, so no hidden radio is what the row holds.
+  // its parent stands in (claunch-r6m9v). It is on screen for every child —
+  // hiding it until four conditions held at once is why an operator who had
+  // a parent selected reported the option missing (claunch-36kwf). When it
+  // cannot be taken the row stays, disabled, and says which fact shut it;
+  // the only thing to hide is a form with no parent, where there is no
+  // checkout to name. An answer left on it after the row stops carrying it
+  // (another parent, another directory, a shut row) goes back to the row's
+  // default, so no dead radio is what the row holds.
   const offer = usable ? worktreeParentOffer() : null;
+  const whyParent = offer ? "" : (usable
+    ? "the child is sent to another directory than its parent's"
+    : worktreeWhy());
   const parentRow = $("new-worktree-parent-row");
-  if (parentRow) parentRow.classList.toggle("hidden", !offer);
+  if (parentRow) parentRow.classList.toggle("hidden", !named);
   const parentLabel = $("new-worktree-parent-label");
-  if (parentLabel && offer) {
-    parentLabel.textContent = "parent's checkout — " +
-      `${offer.name || cwdShort(offer.cwd)} (${offer.parent})`;
+  if (parentLabel && named) {
+    parentLabel.textContent = offer
+      ? "parent's checkout — " +
+        `${offer.name || cwdShort(offer.cwd)} (${offer.parent})`
+      : `parent's checkout — unavailable: ${whyParent}`;
   }
   if (!offer && newWorktreeMode() === "parent") f.worktree_mode.value = "";
   const mode = newWorktreeMode();
@@ -16796,6 +16840,12 @@ function syncNewWorktree() {
     f.worktree_existing.value === PARENT_WORKTREE);
   box.disabled = !usable;
   for (const radio of f.worktree_mode || []) radio.disabled = !usable;
+  // The parent's own radio has a second reason to be shut: a usable row can
+  // still offer no parent's checkout, when the child is sent elsewhere. The
+  // row above says which of the two it is.
+  for (const radio of f.worktree_mode || []) {
+    if (radio && radio.value === "parent") radio.disabled = !offer;
+  }
   f.worktree_name.disabled = !usable || mode !== "new";
   f.worktree_existing.disabled = !usable || mode !== "existing";
   if (f.worktree_session) {
@@ -16857,9 +16907,7 @@ function syncNewWorktree() {
       : "the new branch starts at the main checkout's detached HEAD";
   }
   hint.textContent = locked
-    ? (parent
-        ? "worktree selection is locked by spawn.allow_worktree"
-        : "the selected directory is not a git repository")
+    ? worktreeWhy()
     : ((mode === "existing" || mode === "parent") && newWorktreeFor
         ? `checkouts of ${cwdShort(newWorktreeFor)}${shared}`
         : starts);
