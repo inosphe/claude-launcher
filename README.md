@@ -4455,6 +4455,13 @@ result already tells it; one that was relaunched after all (`--with-pty-host`,
 notice. While it waits the tool sends MCP progress notifications once a
 minute, which is what keeps Claude Code from ending a call that has been
 silent for 1800 seconds (`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`).
+Known limit: the record that leaves a session off the resume notice lasts
+until the call's deadline and is removed only by a timeout or a cancel
+notification that reaches a running daemon. A call that ends any other way
+(the harness drops it without a cancel notification, or it is cancelled while
+the daemon is down) leaves the record in place, and a kept restart inside the
+remaining time then gives that session neither the tool result nor the resume
+notice. A shorter `timeout` shortens that interval.
 
 **A profiled restart.** The web UI's daemon card has a third button,
 *Restart with profiling*, and a session's gated restart request offers
