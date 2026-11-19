@@ -1098,6 +1098,38 @@ what the terminal header's delivery chip and the session panel's
 **Mesh backpressure** box read: past the cap the backlog *stops growing*,
 which looks exactly like calm on every other field.
 
+### Delivery strategies (`delivery`, `reply`)
+
+The `delivery` block names, per message type (`strategies.<type>`) and per
+recipient role (`by_role.<role>.<type>`), how a block is typed in:
+`immediate`, `window`, `attach`, `receipt`, or `observe` (with `as: <one of
+the others>`), plus an optional `backoff` (`base`, `factor`, `max`). A block
+of several messages takes its most immediate member's strategy. Every default
+is `immediate`, and `enabled: false` turns the block off. `ask` and `decide`
+accept `immediate` only; a `window_secs`, `max_delay` or `backoff.max` of
+3600s or more is accepted with a warning (it reaches the prompt-cache
+lifetime). The daemon's own notices have the same shape in
+`daemon.notice_delivery` (`kinds.<kind>`, where the kind is read from the
+notice's header line; `parent_gate` is `immediate` only), set with
+`claunch daemon notice-delivery --set kinds.<kind>.mode=...`.
+
+Only `immediate` and `observe` are applied so far (claunch-2ybw3.1). Any
+other strategy is still typed in immediately, its delivery record says
+`fallback: true`, and setting it prints a warning. `observe` delivers as
+before and records what the named strategy would have done (turns, delay,
+cap hits). Every delivery is a row in `<daemon dir>/delivery-log.jsonl`,
+and `#/stats` (`GET /api/stats/delivery`) shows them per strategy and per
+kind. Changes to `delivery`, `reply` and `notice_delivery` are kept in
+`delivery-config-history.jsonl`; `claunch mesh policy <mesh> --history`
+lists them and `--revert` restores the previous value (the same flags exist
+on `claunch daemon notice-delivery`). Values are read at delivery time, so
+no restart is needed.
+
+The `reply` block (`optional: [types]`) names the message types that owe no
+reply. It is validated (`ask` cannot be optional) and readable
+(`delivery_strategy.reply_optional`), but the mesh's own reply bookkeeping
+does not read it yet.
+
 ## Unanswered mail
 
 The heartbeat above knows which members owe an answer, but it only ever told

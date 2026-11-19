@@ -63,7 +63,7 @@ from .. import model_prices as model_prices_mod
 from .. import plugins, prompt_packs, settings
 from .. import worktree as worktree_mod
 from .. import wsl_reg_stub
-from . import actors, beads as beads_mod, channel, clipboard, connections
+from . import actors, beads as beads_mod, channel, clipboard, connections, delivery_strategy
 from . import p2p
 from . import opening_contexts, opening_images
 from . import uploads
@@ -1475,6 +1475,8 @@ def build_app(
     r.add_post("/api/mesh/{mesh}/rewire", h_mesh_rewire)
     r.add_get("/api/mesh/{mesh}/policy", h_mesh_policy_get)
     r.add_put("/api/mesh/{mesh}/policy", h_mesh_policy_set)
+    r.add_post("/api/mesh/{mesh}/policy/revert", h_mesh_policy_revert)
+    r.add_get("/api/mesh/{mesh}/policy/history", h_mesh_policy_history)
     r.add_get("/api/mesh/{mesh}/roles", h_mesh_roles_get)
     r.add_put("/api/mesh/{mesh}/roles", h_mesh_roles_set)
     r.add_post("/api/mesh/{mesh}/invitations", h_mesh_invitation)
@@ -1674,6 +1676,7 @@ def build_app(
     r.add_get("/api/stats/compare", h_stats_compare)
     r.add_get("/api/stats/overview", h_stats_overview)
     r.add_get("/api/stats/llm-usage", h_stats_llm_usage)
+    r.add_get("/api/stats/delivery", h_stats_delivery)
     r.add_get("/api/stats/series", h_stats_series)
     r.add_get("/api/sessions/{name}/input-journal", h_session_input_journal)
     r.add_delete("/api/sessions/{name}/input-journal/{request_id}",
@@ -10323,8 +10326,24 @@ async def h_mesh_policy_get(request: web.Request) -> web.Response:
 
 async def h_mesh_policy_set(request: web.Request) -> web.Response:
     body = await _json_body(request)
-    policy = _mesh_mgr(request).set_policy(request.match_info["mesh"], body)
-    return json_response({"policy": policy})
+    policy = _mesh_mgr(request).set_policy(
+        request.match_info["mesh"], body, by="api")
+    return json_response({"policy": policy,
+                          "warnings": delivery_strategy.mesh_warnings(policy)})
+
+
+async def h_mesh_policy_revert(request: web.Request) -> web.Response:
+    """Put back the mesh's delivery blocks as they were before the last
+    recorded change (claunch-2ybw3.1)."""
+    policy = _mesh_mgr(request).revert_policy(
+        request.match_info["mesh"], by="api")
+    return json_response({"policy": policy,
+                          "warnings": delivery_strategy.mesh_warnings(policy)})
+
+
+async def h_mesh_policy_history(request: web.Request) -> web.Response:
+    return json_response(
+        {"history": _mesh_mgr(request).policy_history(request.match_info["mesh"])})
 
 
 async def h_mesh_roles_get(request: web.Request) -> web.Response:
@@ -15451,6 +15470,57 @@ async def h_stats_llm_usage(request: web.Request) -> web.Response:
         log.warning("stats llm usage: %s", exc, exc_info=True)
         return json_error(500, f"reading the daemon LLM ledger failed: {exc}")
     return json_response(payload)
+
+
+#: How many sessions one delivery-statistics call reads transcripts for.
+DELIVERY_STATS_MAX_TRANSCRIPTS = 40
+
+
+async def h_stats_delivery(request: web.Request) -> web.Response:
+    """Delivery strategies over one window (``?window=today|week|month``):
+    per configured strategy and per kind the deliveries, turns, delay median
+    and p90, fallbacks and, where a transcript could be read, tokens per turn;
+    and what the ``observe`` entries estimated (claunch-2ybw3.1)."""
+    window = request.query.get("window", "today")
+    try:
+        since, until = statsboard.window_bounds(window)
+    except ValueError as exc:
+        return json_error(400, str(exc))
+    manager = request.app["manager"]
+    try:
+        rows = await asyncio.to_thread(delivery_strategy.read_log, since)
+        names: List[str] = []
+        for r in rows:
+            name = r.get("session")
+            if r.get("type") == "delivery" and name and name not in names:
+                names.append(name)
+        items = []
+        for name in names[-DELIVERY_STATS_MAX_TRANSCRIPTS:]:
+            try:
+                sdef = manager.get(name).sdef
+            except Exception:  # noqa: BLE001 - a removed session has no transcript
+                continue
+            head, path = await asyncio.to_thread(sessionstats.locate, sdef)
+            if path is not None:
+                items.append({"head": head, "path": str(path)})
+        tokens: Dict[str, list] = {}
+        if items:
+            try:
+                found, _reader = await _stats_call(request.app, {"op": "turns", "items": items})
+                tokens = {k: [tuple(t) for t in v] for k, v in (found or {}).items()}
+            except statsworker.WorkerError as exc:
+                log.warning("stats delivery: transcripts unreadable: %s", exc)
+        out = delivery_strategy.overview(since, until=until, turn_tokens=tokens, rows=rows)
+        raw = await asyncio.to_thread(lambda: store.daemon_config().get("notice_delivery"))
+    except Exception as exc:  # noqa: BLE001 - one log read must not 500 the page
+        log.warning("stats delivery: %s", exc, exc_info=True)
+        return json_error(500, f"reading the delivery log failed: {exc}")
+    out["window"] = window
+    out["transcripts"] = {"read": len(tokens), "sessions": len(names),
+                          "cap": DELIVERY_STATS_MAX_TRANSCRIPTS}
+    out["config"] = {"notice_delivery": delivery_strategy.notice_config(),
+                     "warnings": delivery_strategy.notice_warnings(raw)}
+    return json_response(out)
 
 
 async def h_usage_profile_series(request: web.Request) -> web.Response:

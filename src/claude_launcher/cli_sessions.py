@@ -3029,6 +3029,11 @@ def _cmd_daemon_config(args: argparse.Namespace) -> int:
     if args.value is None:
         print(cfg[args.key])
         return 0
+    if args.key == "notice_delivery":
+        print("error: notice_delivery is a nested block -- edit it with "
+              "'claunch daemon notice-delivery --set <path>=<value>'",
+              file=sys.stderr)
+        return 1
     if args.key in _PERSON_ONLY_KEYS and os.environ.get("CLAUNCH_SESSION"):
         print(
             f"error: {args.key} is the person's to set (it decides what an agent "
@@ -3054,6 +3059,66 @@ def _cmd_daemon_config(args: argparse.Namespace) -> int:
         else:
             print(f"(restart the daemon to apply: {RESTART_HINT})",
                   file=sys.stderr)
+    return 0
+
+
+def _cmd_daemon_notice_delivery(args: argparse.Namespace) -> int:
+    """``claunch daemon notice-delivery``: the notice strategy table
+    (claunch-2ybw3.1). Written straight to the config file like ``daemon
+    config``; the daemon reads it at each delivery, so nothing restarts."""
+    import json as _json
+
+    from .daemon import delivery_strategy as ds
+
+    if args.kinds:
+        for prefix, kind, module in ds.NOTICE_KINDS:
+            forced = "  (immediate only)" if kind in ds.FORCED_NOTICE_KINDS else ""
+            print(f"{kind:24} {prefix}  [{module}]{forced}")
+        return 0
+    if args.history:
+        print(_json.dumps(ds.history("notice_delivery"), indent=2, ensure_ascii=False))
+        return 0
+    raw = store.daemon_config().get("notice_delivery")
+    before = ds.normalize_notice_delivery(raw)
+    if args.revert:
+        found, value = ds.previous_value("notice_delivery")
+        if not found:
+            print("error: no recorded notice_delivery change to revert", file=sys.stderr)
+            return 1
+        after = ds.normalize_notice_delivery(value)
+    elif args.set:
+        from .cli_mesh import _dotted_patch
+
+        patch: dict = {}
+        for item in args.set:
+            path, sep, value = item.partition("=")
+            if not sep or not path:
+                print(f"error: --set needs path=value, got {item!r}", file=sys.stderr)
+                return 1
+            if "." not in path:
+                patch[path] = _parse_value(value) if value.lower() not in ("null", "none") else None
+                continue
+            part, err = _dotted_patch([item])
+            if err:
+                print(f"error: {err}", file=sys.stderr)
+                return 1
+            patch = ds.merge_block(patch, part)
+        try:
+            after = ds.normalize_notice_delivery(ds.merge_block(before, patch))
+        except ds.StrategyError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+    else:
+        print(_json.dumps(before, indent=2, ensure_ascii=False))
+        return 0
+    warnings: list = []
+    ds.normalize_notice_delivery(after, warnings)
+    store.set_daemon_field(
+        "notice_delivery", None if after == ds.default_notice_delivery() else after)
+    ds.record_change("notice_delivery", before, after)
+    for line in warnings:
+        print(f"warning: {line}", file=sys.stderr)
+    print(_json.dumps(after, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -4304,6 +4369,25 @@ def register(sub) -> None:
     p_cfg.add_argument("key", nargs="?")
     p_cfg.add_argument("value", nargs="?")
     p_cfg.set_defaults(func=_cmd_daemon_config)
+    p_nd = dsub.add_parser(
+        "notice-delivery",
+        help="show or edit daemon.notice_delivery, the delivery strategy per "
+             "notice kind (applies at the next delivery, no restart)",
+    )
+    p_nd.add_argument(
+        "--set", action="append", metavar="PATH=VALUE",
+        help="e.g. --set kinds.cflow2_renudge.mode=observe "
+             "--set kinds.cflow2_renudge.as=immediate "
+             "--set kinds.cflow2_renudge.backoff.base=600 "
+             "--set enabled=false (null removes a key)",
+    )
+    p_nd.add_argument("--revert", action="store_true",
+                      help="put back the value the last recorded change replaced")
+    p_nd.add_argument("--history", action="store_true",
+                      help="print the recorded changes")
+    p_nd.add_argument("--kinds", action="store_true",
+                      help="list the notice kinds and the headers they are read from")
+    p_nd.set_defaults(func=_cmd_daemon_notice_delivery)
 
     p_relay = dsub.add_parser(
         "relay",

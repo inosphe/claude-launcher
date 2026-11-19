@@ -30,6 +30,7 @@ import asyncio
 import base64
 import bisect
 import contextlib
+import copy
 import json
 import logging
 import re
@@ -43,7 +44,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tupl
 import yaml
 
 from .. import atomic, digests, projects, prompt_packs
-from . import loops, mesh_ops, mesh_policy, mesh_roles, paths, wire
+from . import delivery_strategy, loops, mesh_ops, mesh_policy, mesh_roles, paths, wire
 from .manager import AnySession, ManagerError, SessionManager
 from .session import STATUS_IDLE, delivery_wake, session_category
 
@@ -5290,7 +5291,7 @@ class MeshManager:
     # ------------------------------------------------------------------ #
     # policy config
     # ------------------------------------------------------------------ #
-    def set_policy(self, name: str, patch: dict) -> dict:
+    def set_policy(self, name: str, patch: dict, *, by: str = "") -> dict:
         """Apply a partial policy edit (validated deep-merge) and persist.
 
         Primary-only: the policy engine runs on the mesh's owner, so a
@@ -5303,12 +5304,51 @@ class MeshManager:
                 f"daemon ({mesh.primary}); edit it there"
             )
         try:
-            mesh.policy = mesh_policy.merge_policy(mesh.policy, patch)
+            merged = mesh_policy.merge_policy(mesh.policy, patch)
         except mesh_policy.PolicyError as exc:
             raise MeshError(f"bad policy: {exc}") from None
+        self._commit_policy(mesh, merged, by=by)
+        return mesh.policy
+
+    def _commit_policy(self, mesh: Mesh, merged: dict, *, by: str = "") -> None:
+        """Install a validated policy, persist it and record the change of
+        its delivery blocks in the history (claunch-2ybw3.1)."""
+        before = delivery_strategy.mesh_history_view(mesh.policy)
+        mesh.policy = merged
+        delivery_strategy.record_change(
+            f"mesh:{mesh.name}", before, delivery_strategy.mesh_history_view(merged), by=by)
         self._persist_def(mesh)
         self._flush_guests_soon(mesh)
+
+    def revert_policy(self, name: str, *, by: str = "") -> dict:
+        """Put back the delivery blocks the last recorded change replaced.
+
+        The revert is itself a change, so a second revert undoes the first.
+        Only ``delivery`` and ``reply`` are history-kept; the nudge sections
+        keep their own controls."""
+        mesh = self.get(name)
+        if mesh.primary:
+            raise MeshError(
+                f"mesh {name!r} is a mirror — policy is owned by the primary "
+                f"daemon ({mesh.primary}); revert it there"
+            )
+        found, before = delivery_strategy.previous_value(f"mesh:{mesh.name}")
+        if not found:
+            raise MeshError(f"mesh {name!r} has no recorded delivery policy change")
+        merged = copy.deepcopy(mesh.policy)
+        defaults = mesh_policy.default_policy()
+        for section in ("delivery", "reply"):
+            merged[section] = (before or {}).get(section) or defaults[section]
+        try:
+            merged = mesh_policy.merge_policy(mesh_policy.default_policy(), merged)
+        except mesh_policy.PolicyError as exc:
+            raise MeshError(f"recorded policy no longer validates: {exc}") from None
+        self._commit_policy(mesh, merged, by=by)
         return mesh.policy
+
+    def policy_history(self, name: str) -> List[dict]:
+        mesh = self.get(name)
+        return delivery_strategy.history(f"mesh:{mesh.name}")
 
     # ------------------------------------------------------------------ #
     # roles: the vocabulary this mesh's handles resolve into
@@ -10904,8 +10944,18 @@ class MeshManager:
             mesh.name, member.handle, pending,
             origins=self._delivery_origins(mesh, pending),
         )
+        # What the delivery strategy resolver needs to know about this block
+        # (claunch-2ybw3.1): the types the recipient experiences, the policy,
+        # the recipient's role, and when the oldest message started waiting.
+        first = mesh._first_pending.get(member.handle)
+        since = time.time() - (time.monotonic() - first) if first is not None else None
         # "deliver now" (force) is the operator's own press, a person's wake.
-        with delivery_wake("message" if force else "mesh"):
+        with delivery_wake("message" if force else "mesh"), \
+                delivery_strategy.delivery_context(
+                    source="mesh", policy=mesh.policy,
+                    types=[msg_type_for(m, member.handle) for m in pending],
+                    role=getattr(member, "role", "") or "", messages=len(pending),
+                    since=since):
             delivered = await session.deliver(block, force=force)
         if not delivered:
             return  # undelivered: hold the cursor, the next tick retries

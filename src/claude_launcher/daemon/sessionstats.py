@@ -752,6 +752,51 @@ def follow_requests(sdef, spend: tokenusage.Budget
     return [(f.key, f.reader) for f in followers], partial
 
 
+def turn_tokens(main: StatsReader, sides: List[StatsReader]) -> List[Tuple[float, int]]:
+    """``(turn start, tokens)`` per turn of one conversation: the requests
+    after each turn-starting input until the next one, summed over all four
+    usage components -- the same attribution as :func:`summarize`'s
+    ``triggered``. The delivery statistics (``delivery_strategy.overview``)
+    match a delivery to the turn that starts at its time."""
+    requests = sorted(main.requests + [r for s in sides for r in s.requests])
+    starts: List[float] = []
+    for item in sorted(main.inputs, key=lambda i: i.at):
+        if item.joins or (item.messages == 0 and item.category == "mesh"):
+            continue
+        if not starts or starts[-1] != item.at:
+            starts.append(item.at)
+    totals = [0] * len(starts)
+    for at, fresh, cr, cw, out, _side in requests:
+        pos = bisect_right(starts, at) - 1
+        if pos >= 0:
+            totals[pos] += fresh + cr + cw + out
+    return list(zip(starts, totals))
+
+
+def turns_located(head: dict, path: Optional[Path],
+                  spend: Optional[tokenusage.Budget] = None
+                  ) -> Optional[List[Tuple[float, int]]]:
+    """:func:`turn_tokens` for a session :func:`locate` found, or ``None``
+    when there is no transcript (or no reader for its harness)."""
+    if path is None:
+        return None
+    cls = READERS.get(head.get("harness") or CLAUDE_HARNESS)
+    if cls is None:
+        return None
+    own = spend is None
+    if own:
+        spend = tokenusage.Budget(STATS_BUDGET)
+    try:
+        followed = _follow_all(Path(path), cls, spend)
+        if followed is None:
+            return None
+        followers, _partial = followed
+        return turn_tokens(followers[0].reader, [f.reader for f in followers[1:]])
+    finally:
+        if own:
+            spend.release()
+
+
 def read_file(path: Path, harness: str, unit: str = "day",
               zone: Optional[tzinfo] = None,
               spend: Optional[tokenusage.Budget] = None) -> Optional[dict]:
