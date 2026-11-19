@@ -1150,8 +1150,7 @@ check("the pool loads before the page that uses it",
         && html.indexOf('src="static/term-view.js"') < html.indexOf('src="static/app.js"'));
 check("...counting windows, not channels",
       /function openFloatWinKeys\(\)/.test(app)
-      && /function sessionNotDrawing\(name\)/.test(app)
-      && /const budget = sleeping \? 0 : clampBudget\(opts\.budget\);/.test(poolSrc));
+      && /budget = clampBudget\(opts\.budget/.test(poolSrc));
 check("a suspended window keeps its frame and says so",
       /classList\.add\(SUSPENDED_CLASS\)/.test(poolSrc)
       && /function paintWinPause\(node, on, onPress\)/.test(app)
@@ -1167,12 +1166,17 @@ check("...a press or a focus is what resumes it",
       && /badge\.addEventListener|fresh\.addEventListener\("click"/.test(app));
 check("...and nothing promotes one on its own",
       /never resumed here/.test(poolSrc.replace(/\s+/g, " ")));
-// A session's state arrives on the poll: hold, pause and wake are answered
-// here and nowhere else, so the budget has to be re-read where the cache is
-// replaced. Every other trigger is a window or a press, which never fires for
-// a session that went to sleep on its own (claunch-arhf5.3 review).
+// The poll answers "which windows are up" and is the only caller that fires on
+// its own — every other trigger is a window or a press. So the budget is
+// re-read where the session cache is replaced (claunch-arhf5.3 review). What
+// the state itself may not do is narrow the budget (claunch-gptzz.1): the
+// press below carries the last named number forward.
 check("...and the session poll re-reads the budget",
-      /sessionsCache = \[\s*\.\.\.incoming,[\s\S]{0,600}?if \(typeof syncRenderBudget === "function"\) syncRenderBudget\(\);/.test(app));
+      /sessionsCache = \[\s*\.\.\.incoming,[\s\S]{0,700}?if \(typeof syncRenderBudget === "function"\) syncRenderBudget\(\);/.test(app));
+check("...a press takes its slot under the budget the reader set, not the default",
+      /budget = clampBudget\(opts\.budget != null \? opts\.budget : budget\)/.test(poolSrc)
+      && !/sessionNotDrawing/.test(app)
+      && !/sleeping/.test(poolSrc));
 check("the markup carries the budget's readout in the session window's head",
       /id="term-budget-level"/.test(html)
       && /id="term-session"[\s\S]{0,900}term-budget-level/.test(html));

@@ -18,10 +18,11 @@
                 slot of the window touched longest ago, never the pressed one;
      stream  -- the session's window is the one with a stream: suspending it
                 closes the link, resuming it opens one again;
-     asleep  -- a session that is held or paused is not drawing, so its
-                windows cost no slot: they are all suspended. Both directions
-                are driven by the session poll (refreshSessions), because that
-                is the only place the state arrives on its own;
+     state   -- a session's state buys no slot and costs none: a held session's
+                windows draw under the same budget as any other's, and a press
+                under it stands through the next poll (claunch-gptzz.1). A
+                press also takes its slot under the budget the reader set, not
+                the default;
      press2  -- the budget's own two presses move it (five to four suspends
                 one more window) and the number is written per session;
      zoom    -- the session's text-size pill is in the session window's head
@@ -174,41 +175,89 @@ let rail = { sessions: [] };
     assert.ok(resumed.opened >= 1, "resuming the session window did not open a link");
     assert.equal(resumed.suspended, false, "the session window stayed suspended after the resume");
 
-    // ---- a session that is not drawing costs no slot ----
+    // ---- a session's state does not buy or cost a slot ----
     // Driven through the poll, not by calling syncRenderBudget here: the
-    // question is whether a state change that arrives on /api/sessions reaches
+    // question is whether a state change that arrives on /api/sessions moves
     // the budget on its own (claunch-arhf5.3 review). Every other trigger is a
     // window or a press, so a hand call would measure the wrong door.
+    //
+    // held and paused used to be special: such a session's windows were all
+    // suspended and cost no slot. That let the state take every window down and
+    // a press could not keep one up — the next poll closed it again
+    // (claunch-gptzz.1). Now the windows are counted like any other's.
     rail = { sessions: [{ name: "budget", status: "exited", held_at: "2026-11-13T00:00:00Z" }] };
-    const asleep = await page.evaluate(async () => {
-      await refreshSessions({ direct: true });
-      return {
-        notDrawing: sessionNotDrawing("budget"),
-        suspended: [...document.querySelectorAll(".float-win")]
-          .filter((n) => !n.classList.contains("hidden"))
-          .every((n) => n.classList.contains("win-suspended")),
-        closed: window.__calls.close,
-      };
-    });
-    assert.equal(asleep.notDrawing, true, "a held session was read as drawing");
-    assert.equal(asleep.suspended, true,
-                 "a held session's windows kept drawing until a window was touched");
-
-    // ---- and the wake direction: the same poll brings them back ----
-    rail = { sessions: [{ name: "budget", status: "running" }] };
-    const woke = await page.evaluate(async () => {
+    const held = await page.evaluate(async () => {
       await refreshSessions({ direct: true });
       const wins = [...document.querySelectorAll(".float-win")]
         .filter((n) => !n.classList.contains("hidden"));
+      const level = (document.getElementById("term-budget-level") || {}).textContent || "";
       return {
-        notDrawing: sessionNotDrawing("budget"),
+        level,
+        budget: renderBudgetFor("budget"),
         live: wins.filter((n) => !n.classList.contains("win-suspended")).length,
-        opened: window.__calls.open,
+        open: wins.length,
       };
     });
-    assert.equal(woke.notDrawing, false, "the waking session was still read as asleep");
-    assert.ok(woke.live > 0,
-              "a waking session's windows stayed suspended until a window was touched");
+    // Six windows are up from the press section, so budget 5 leaves exactly one
+    // suspended — the same one any other session's state would leave. Held used
+    // to mean zero live.
+    assert.equal(held.level, "5/5",
+                 `a held session's readout says ${held.level}, not 5/5 — its state changed the budget`);
+    assert.equal(held.live, held.budget,
+                 `a held session left ${held.live} of ${held.open} windows drawing under budget ${held.budget}; its state must not cost a slot`);
+
+    // ---- and the press under it holds: the same poll does not close it ----
+    // The churn claunch-gptzz.1 removed. Pressing a suspended window brought it
+    // back only until the next poll re-applied the session's state; now the
+    // poll re-applies nothing but the budget, so the press stands.
+    const pressedUnderHold = await page.evaluate(async () => {
+      const suspendedWin = [...document.querySelectorAll(".float-win")]
+        .find((n) => !n.classList.contains("hidden") && n.classList.contains("win-suspended"));
+      if (!suspendedWin) return { skipped: true };
+      const badge = suspendedWin.querySelector(":scope > .win-pause");
+      if (badge) badge.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      const afterPress = suspendedWin.classList.contains("win-suspended");
+      await refreshSessions({ direct: true });
+      return { skipped: false, afterPress, afterPoll: suspendedWin.classList.contains("win-suspended") };
+    });
+    assert.equal(pressedUnderHold.skipped, false, "no suspended window was up to press");
+    assert.equal(pressedUnderHold.afterPress, false, "the press did not resume the window");
+    assert.equal(pressedUnderHold.afterPoll, false,
+                 "the next poll suspended a window the reader had just pressed — the session's state still governs the budget");
+
+    // ---- the press never widens a budget the reader lowered ----
+    // Back to a running record first: this section is about the budget the pool
+    // remembers, not about a session's state.
+    rail = { sessions: [{ name: "budget", status: "running" }] };
+    const narrowed = await page.evaluate(async () => {
+      await refreshSessions({ direct: true });
+      setRenderBudget("budget", 2);
+      const liveNow = () => [...document.querySelectorAll(".float-win")]
+        .filter((n) => !n.classList.contains("hidden") && !n.classList.contains("win-suspended")).length;
+      const before = liveNow();
+      const victim = [...document.querySelectorAll(".float-win")]
+        .find((n) => !n.classList.contains("hidden") && n.classList.contains("win-suspended"));
+      if (victim) {
+        const badge = victim.querySelector(":scope > .win-pause");
+        if (badge) badge.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      }
+      const after = liveNow();
+      setRenderBudget("budget", 5);
+      // Only a press brings a window back, so put the ones this section took
+      // down back up: the later sections measure the budget's own presses and
+      // assume a full canvas.
+      for (const n of [...document.querySelectorAll(".float-win")]) {
+        if (!n.classList.contains("hidden") && n.classList.contains("win-suspended")) {
+          const badge = n.querySelector(":scope > .win-pause");
+          if (badge) badge.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        }
+      }
+      return { before, after, restored: liveNow() };
+    });
+    assert.equal(narrowed.before, 2,
+                 `budget 2 left ${narrowed.before} windows drawing, not 2`);
+    assert.equal(narrowed.after, 2,
+                 `pressing one window at budget 2 left ${narrowed.after} drawing — a press raised the budget`);
 
     // ---- the budget's own presses, and the number is the session's ----
     const budget = await page.evaluate(() => {
