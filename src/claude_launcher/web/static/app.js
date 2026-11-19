@@ -205,6 +205,17 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   // name here; handing them over by name is what lets a tile's control act on
   // its own session instead of on whatever the session screen shows.
   action: tileSessionAction,
+  // A press on a tile is the reader going to that session: the session tab
+  // bar records it as `showView("terminal")` does for the session's page
+  // (th-0cdcb8 m-e3be14c1). Read when the press comes — `sessionTabHistory`
+  // is declared further down this script.
+  visit: (name) => {
+    let tabs = null;
+    try { tabs = sessionTabHistory; } catch { return; /* not declared yet */ }
+    if (!tabs || !name) return;
+    tabs.visit(name);
+    renderSessionTabs();
+  },
   // Every other control of a tile's header: the press is carried to that
   // session's own screen and made there, on the control it copies.
   forward: (name, id, value) => forwardHeaderPress(name, id, value),
