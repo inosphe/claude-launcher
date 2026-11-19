@@ -345,12 +345,25 @@ const SHORT_ASK = {
         const node = document.querySelector("#notices > .run-gate");
         const base = node.getBoundingClientRect().top;
         const dock = node.querySelector(":scope > .notice-controls");
+        const title = node.querySelector(":scope > .notice-title");
         const at = (b) => (b ? Math.round(b.getBoundingClientRect().top - base) : null);
         return {
           height: Math.round(node.getBoundingClientRect().height),
           dock: at(dock),
           inDock: dock ? [...dock.querySelectorAll("button")]
             .map(b => Math.round(b.getBoundingClientRect().top - base)) : null,
+          // claunch-0uwor.1: the row is left-aligned (user, 2026-11-19
+          // 「카드의 왼쪽 정렬로 변경해줘」), so the first press starts where
+          // the title starts and the card's right edge stays free. Both
+          // numbers are needed: the title's own left inset is the card's
+          // padding (8px around + 3px left border = 14px), so comparing
+          // against 0 would pin the padding, not the alignment.
+          titleLeft: title ? Math.round(title.getBoundingClientRect().left
+            - node.getBoundingClientRect().left) : null,
+          firstLeft: dock ? Math.round(dock.querySelector("button").getBoundingClientRect().left
+            - node.getBoundingClientRect().left) : null,
+          lastRightGap: dock ? Math.round(node.getBoundingClientRect().right
+            - [...dock.querySelectorAll("button")].pop().getBoundingClientRect().right) : null,
         };
       });
     };
@@ -364,6 +377,22 @@ const SHORT_ASK = {
       `the short card's three controls are in one row (${JSON.stringify(shortAt.inDock)})`);
     assert.deepEqual(shortAt.inDock, longAt.inDock,
       `all three controls stand at the same height on both cards (${JSON.stringify([longAt, shortAt])})`);
+
+    // 7. claunch-0uwor.1: the row is left-aligned, so the three presses start
+    //    where the title starts and the card's right side stays free. Measured
+    //    for real: at 1440px the strip card is 340px wide, its padding puts
+    //    the title at 14px, and the three presses end 167px short of the right
+    //    edge when left-aligned — right-aligned they start at 148px instead
+    //    and end 33px short. Reverting `justify-content` to flex-end moves the
+    //    first press off the title's left edge and turns these red.
+    for (const [name, at] of [["long", longAt], ["short", shortAt]]) {
+      assert(at.firstLeft !== null && at.titleLeft !== null && at.lastRightGap !== null,
+        `the ${name} card's dock is measurable (${JSON.stringify(at)})`);
+      assert.equal(at.firstLeft, at.titleLeft,
+        `the ${name} card's first control starts on the title's left edge (${at.firstLeft} vs ${at.titleLeft})`);
+      assert(at.lastRightGap > at.firstLeft + 60,
+        `the ${name} card's row leaves its right side free (left ${at.firstLeft}px, right ${at.lastRightGap}px)`);
+    }
 
     assert.deepEqual(errors, [], "no page errors");
     console.log("noticefold_browser: ok");
