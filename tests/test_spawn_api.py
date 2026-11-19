@@ -1653,6 +1653,46 @@ def test_a_child_runs_in_a_worktree_of_its_parents_repository(home, tmp_path, re
     asyncio.run(run())
 
 
+def test_the_worktree_is_cut_off_the_event_loop(home, tmp_path, repo_template, monkeypatch):
+    """A child's worktree is several git calls; on 2026-11-20 they ran on the
+    daemon's event loop and stalled every page for as long as git took. The
+    spawn route cuts it on a worker thread."""
+    import threading
+
+    from claude_launcher import spawn as spawn_mod
+
+    _register_py_harness()
+    repo = _repo(repo_template, tmp_path / "repo")
+    threads = []
+    real = spawn_mod.make_worktree
+
+    def spy(*a, **kw):
+        threads.append(threading.current_thread() is threading.main_thread())
+        return real(*a, **kw)
+
+    monkeypatch.setattr(spawn_mod, "make_worktree", spy)
+
+    async def run():
+        mgr = _manager()
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(repo)))
+            resp = await client.post(
+                "/api/sessions/lead/children",
+                json={"name": "w1", "worktree": "helper"},
+                headers=BEARER,
+            )
+            assert resp.status == 201, await resp.text()
+            assert (repo / ".claude" / "worktrees" / "helper" / "a.txt").exists()
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    assert threads == [False]
+
+
 def test_the_worktree_is_cut_from_the_workspace_a_child_was_sent_to(home, tmp_path, repo_template):
     """'A worktree of the workspace I sent it to' has to mean what it says, so
     the checkout is cut from whatever directory the other fields settled on."""

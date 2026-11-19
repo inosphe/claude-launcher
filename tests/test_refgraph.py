@@ -529,3 +529,23 @@ def test_summarizer_hands_relations_to_the_graph(tmp_path, monkeypatch):
         assert calls.count("segment") == 1
     finally:
         led.close()
+
+
+def test_a_scan_writes_the_graph_off_the_event_loop(graph, monkeypatch):
+    """Every graph write and cursor read in a pass runs in a worker thread:
+    on 2026-11-20 graph.add on the loop was ~20% of its stall samples."""
+    import threading
+
+    threads = set()
+    for method in ("add", "cursor", "set_cursor", "count_unresolved"):
+        real = getattr(type(graph), method)
+
+        def spy(self, *a, _real=real, **kw):
+            threads.add(threading.current_thread() is threading.main_thread())
+            return _real(self, *a, **kw)
+
+        monkeypatch.setattr(type(graph), method, spy)
+    app, scanner = _app(graph)
+    out = run(scanner.scan(now=NOW))
+    assert out["added"]["spawn"] == 1
+    assert threads == {False}

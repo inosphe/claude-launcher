@@ -11064,7 +11064,7 @@ async def _ws_start_agent(request: web.Request, card: dict, body: dict, *, error
         # A held parent comes back first: staging refuses an exited parent,
         # and the child reports to it over the mesh.
         await manager.wake_async(parent, by="workspace-sync")
-        child = manager.stage_child(
+        child = await manager.stage_child_async(
             parent, assignment, warnings=warnings,
             created_by=actors.with_reason(actors.from_request(request), "workspace-sync"),
         )
@@ -14810,7 +14810,7 @@ async def _spawn_child(request, parent: str, body: dict, *,
     manager: SessionManager = request.app["manager"]
     warnings: list = []
     try:
-        session = manager.stage_child(parent, body, warnings=warnings, created_by=created_by,
+        session = await manager.stage_child_async(parent, body, warnings=warnings, created_by=created_by,
                                       person_fields=person_fields)
     except spawn_mod.SpawnDenied as exc:
         return 403, {"error": str(exc)}
@@ -17155,7 +17155,7 @@ async def stage_quick_fork(
         spawn_body.setdefault(key, value)
     warnings: list = []
     try:
-        session = manager.stage_child(
+        session = await manager.stage_child_async(
             parent, spawn_body, warnings=warnings,
             place_under=None if not sibling else placed,
             created_by=created_by or actors.from_request(request),
@@ -19060,7 +19060,7 @@ async def _spawn_pr_monitor(
         ),
     }
     try:
-        child = manager.stage_child(
+        child = await manager.stage_child_async(
             parent, body, warnings=warnings, exempt_depth=True,
             created_by=actors.with_reason(actors.from_request(request), "pr-monitor"),
         )

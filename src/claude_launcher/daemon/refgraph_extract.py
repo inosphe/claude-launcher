@@ -528,43 +528,52 @@ class Scanner:
             tally = rg.Tally()
             added: Dict[str, int] = {}
 
-            def put(name: str, edges: List[dict]) -> None:
-                added[name] = added.get(name, 0) + graph.add(edges, now=now)
+            # Every graph read and write runs in a worker thread: on
+            # 2026-11-20 graph.add on the loop was about 20% of the event
+            # loop's stall samples (thousands of INSERTs per pass). The
+            # connection is shared across threads (sqlite_shared), as
+            # record_model already relies on.
+            async def put(name: str, edges: List[dict]) -> None:
+                n = await asyncio.to_thread(graph.add, edges, now=now)
+                added[name] = added.get(name, 0) + n
 
             sessions = [{"name": s.sdef.name, "parent": getattr(s.sdef, "parent", None),
                          "created_at": getattr(s, "created_at", None)}
                         for s in read["sessions"]]
-            put("spawn", await asyncio.to_thread(spawn_edges, sessions, resolver, tally, now=now))
+            await put("spawn", await asyncio.to_thread(spawn_edges, sessions, resolver, tally, now=now))
             for rows, deps in await self._edges_for_board(read["boards"]):
-                put("board", await asyncio.to_thread(board_edges, rows, deps, resolver, tally,
+                await put("board", await asyncio.to_thread(board_edges, rows, deps, resolver, tally,
                                                      now=now))
             for repo in read["repos"]:
                 key = "git:" + repo
-                since = graph.cursor(key)
+                since = await asyncio.to_thread(graph.cursor, key)
                 commits = await asyncio.to_thread(git_commits, repo, since)
-                put("git", await asyncio.to_thread(commit_edges, commits, resolver, tally,
+                await put("git", await asyncio.to_thread(commit_edges, commits, resolver, tally,
                                                    now=now))
                 if commits:
-                    graph.set_cursor(key, max(c["at"] for c in commits), now=now)
+                    await asyncio.to_thread(graph.set_cursor, key,
+                                            max(c["at"] for c in commits), now=now)
             for mesh, messages in read["meshes"]:
                 def member(handle: str, m=mesh) -> Optional[str]:
                     mem = (getattr(m, "members", None) or {}).get(handle)
                     return getattr(mem, "session", None)
-                put("mesh", await asyncio.to_thread(mesh_edges, messages, member, resolver,
+                await put("mesh", await asyncio.to_thread(mesh_edges, messages, member, resolver,
                                                     tally, now=now))
-            after = graph.cursor("threads") or 0
+            after = (await asyncio.to_thread(graph.cursor, "threads")) or 0
             threads, msgs = await asyncio.to_thread(_safe, lambda: self._thread_rows(after),
                                                     ([], []))
-            put("thread", await asyncio.to_thread(thread_edges, threads, msgs, resolver, tally,
+            await put("thread", await asyncio.to_thread(thread_edges, threads, msgs, resolver, tally,
                                                   now=now))
             if msgs:
-                graph.set_cursor("threads", max(int(m["seq"]) for m in msgs), now=now)
+                await asyncio.to_thread(graph.set_cursor, "threads",
+                                        max(int(m["seq"]) for m in msgs), now=now)
             questions = await asyncio.to_thread(_safe, self._qa_rows, [])
-            put("qa", await asyncio.to_thread(qa_edges, questions, resolver, tally, now=now))
-            put("knowledge", await asyncio.to_thread(knowledge_edges, read["knowledge"],
+            await put("qa", await asyncio.to_thread(qa_edges, questions, resolver, tally, now=now))
+            await put("knowledge", await asyncio.to_thread(knowledge_edges, read["knowledge"],
                                                      resolver, tally, now=now))
-            graph.count_unresolved(tally.raws, src=refgraph_store.SRC_CODE, now=now,
-                                   samples=tally.samples)
+            await asyncio.to_thread(graph.count_unresolved, tally.raws,
+                                    src=refgraph_store.SRC_CODE, now=now,
+                                    samples=tally.samples)
             return {"added": added, "unresolved": tally.counts}
 
     async def record_model(self, session: str, segment_id: Any,

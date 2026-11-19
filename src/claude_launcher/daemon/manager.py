@@ -32,7 +32,7 @@ from time import perf_counter as _perf_counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from .. import borrowing, credentials, harnesses as harness_registry
 from .. import profile as profile_mod
@@ -243,6 +243,20 @@ def ended_by_os(exit_code: Optional[int]) -> bool:
 
 class ManagerError(Exception):
     """Raised for bad session names, duplicates, or unknown sessions."""
+
+
+@dataclass
+class _ChildPlan:
+    """A child the spawn policy allowed, before its checkout and record."""
+    session: Any
+    child: dict
+    request: dict
+    parent: str
+    placed: Optional[str]
+    name: str
+    requested: str
+    identity: str
+    created_by: Optional[dict]
 
 
 class MemoryRefused(ManagerError):
@@ -545,6 +559,8 @@ class SessionManager:
         #: Per name: (refusals in a row, monotonic time before which no
         #: automatic wake tries again) -- see :meth:`_note_memory_refusal`.
         self._memory_backoff: Dict[str, Tuple[int, float]] = {}
+        #: Serialises :meth:`stage_child_async` (its checkout is cut off the loop).
+        self._child_stage_lock = asyncio.Lock()
         self._wake_tasks: Set[asyncio.Task] = set()
         # Notifications belong to a name while its replacement is staged.
         # A staged Session is registered before launch_async finishes.
@@ -1669,6 +1685,52 @@ class SessionManager:
         place_under: Optional[str] = None,
         created_by: Optional[dict] = None,
     ) -> Session:
+        """See :meth:`_plan_child` (the policy half, whose docstring this
+        was). Blocking: the checkout is cut on the calling thread."""
+        plan = self._plan_child(
+            parent, request, identity=identity, warnings=warnings,
+            exempt_depth=exempt_depth, person_fields=person_fields,
+            place_under=place_under, created_by=created_by)
+        self._cut_child(plan)
+        return self._stage_planned_child(plan)
+
+    async def stage_child_async(
+        self,
+        parent: str,
+        request: dict,
+        *,
+        identity: str = "",
+        warnings: Optional[List[str]] = None,
+        exempt_depth: bool = False,
+        person_fields: bool = False,
+        place_under: Optional[str] = None,
+        created_by: Optional[dict] = None,
+    ) -> Session:
+        """:meth:`stage_child` with the checkout cut in a worker thread. On
+        2026-11-20 ``git worktree add`` run by a spawn on the loop was about
+        8% of the event loop's stall samples. Async stagings run one at a
+        time: a name settled for one child must not be settled again for
+        another while the first checkout is being cut."""
+        async with self._child_stage_lock:
+            plan = self._plan_child(
+                parent, request, identity=identity, warnings=warnings,
+                exempt_depth=exempt_depth, person_fields=person_fields,
+                place_under=place_under, created_by=created_by)
+            await asyncio.to_thread(self._cut_child, plan)
+            return self._stage_planned_child(plan)
+
+    def _plan_child(
+        self,
+        parent: str,
+        request: dict,
+        *,
+        identity: str = "",
+        warnings: Optional[List[str]] = None,
+        exempt_depth: bool = False,
+        person_fields: bool = False,
+        place_under: Optional[str] = None,
+        created_by: Optional[dict] = None,
+    ) -> "_ChildPlan":
         """Register a child of ``parent`` under the spawn policy, unstarted.
 
         ``place_under`` separates the session the child is BUILT from (always
@@ -1744,13 +1806,29 @@ class SessionManager:
         # with the name already filled in cannot say so on its own.
         requested = str(request.get("name") or "")
         name = self.settle_name(requested, parent=parent)
+        return _ChildPlan(session=session, child=child, request=request, parent=parent,
+                          placed=placed, name=name, requested=requested,
+                          identity=identity, created_by=created_by)
+
+    @staticmethod
+    def _cut_child(plan: "_ChildPlan") -> None:
+        """The disk half of a child: its checkout and a fork's conversation
+        copy. Blocking (``git worktree add``, file copies), so the async
+        path runs it in a worker thread."""
         # After the policy and before the record: a checkout is a thing on
         # disk, so it is made only once nothing left can refuse the request.
-        child = spawn_mod.make_worktree(child, request, parent=parent, name=name)
+        plan.child = spawn_mod.make_worktree(plan.child, plan.request,
+                                             parent=plan.parent, name=plan.name)
         # Same moment, same reason: a fork onto another profile needs the
         # parent's conversation copied into that profile, and only once
         # nothing can refuse the request (claunch-yl0to).
-        spawn_mod.carry_forked_conversation(child, request, parent=session.sdef.to_dict())
+        spawn_mod.carry_forked_conversation(plan.child, plan.request,
+                                            parent=plan.session.sdef.to_dict())
+
+    def _stage_planned_child(self, plan: "_ChildPlan") -> Session:
+        session, child, request = plan.session, plan.child, plan.request
+        name, placed, requested = plan.name, plan.placed, plan.requested
+        parent, identity, created_by = plan.parent, plan.identity, plan.created_by
         return self.stage(
             SessionDef.from_dict(
                 {
