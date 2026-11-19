@@ -29297,6 +29297,163 @@ async function refreshTermProcs() {
   renderTermProcs(v);
 }
 
+/* ---- session sweep line (#term-sweeps, claunch-h1gi4) ----
+   The delayed-sweep jobs the attached session enqueued that have not reached
+   a verdict yet: the merges it asked the daemon to verify, the runner the
+   daemon started for each, and a `stop` that ends that runner and the pytest
+   tree under it. The same shape as the process line above (`#term-procs`,
+   claunch-ihwel) -- one line per job, a button that folds it away -- because
+   that is the row a reader already knows how to use.
+
+   A job's state lives in three places (the queue row, the runner pid and the
+   test window), so the row says which of them it is waiting on: `queued` and
+   `retry` have no runner yet, `running` has one and says how long, and a
+   batch tip says how many merges it answers for. `live` is the daemon's
+   measurement of the pid, not a state the row remembers -- a runner that
+   died without reporting keeps its pid. */
+const TERM_SWEEPS_KEY = `claunch_term_sweeps:${BASE}`;
+let termSweepsOpen = (() => {
+  try { return localStorage.getItem(TERM_SWEEPS_KEY) !== "off"; } catch {}
+  return true;
+})();
+let termSweepsView = null;   // the last GET /api/sessions/<name>/sweeps
+
+/* What one job's line says, as data: the words the reader needs, kept apart
+   from the DOM so a check can read them without a page. */
+function sweepRow(job, now) {
+  const parts = [String(job.status || "")];
+  if (job.sha) parts.push(String(job.sha));
+  if (job.issue) parts.push(String(job.issue));
+  if (job.status === "running" && job.live) {
+    // The runner's own start, not the merge's enqueue time: a job can wait in
+    // the queue for hours before it is claimed, and "running 3h" would be a
+    // reading of the wait rather than of the sweep.
+    const since = Number(job.started);
+    if (Number.isFinite(since) && since > 0) {
+      parts.push(`running ${fmtSpan(Math.max(0, (now || Date.now()) / 1000 - since))}`);
+    }
+  } else if (job.status === "running" && !job.live) {
+    parts.push("runner gone");
+  } else if (job.attempts) {
+    parts.push(`attempt ${job.attempts}`);
+  }
+  if (job.covered) parts.push(`covers ${job.covered} more`);
+  if (job.promoted) parts.push("promoted");
+  return {
+    status: String(job.status || ""),
+    parts,
+    detail: String(job.detail || ""),
+    stoppable: !!job.live && job.status === "running",
+    job,
+  };
+}
+
+function sweepTitle(job) {
+  const lines = [`job ${job.job}`];
+  if (job.sha) lines.push(`merge ${job.sha}`);
+  if (job.issue) lines.push(`issue ${job.issue}`);
+  lines.push(`status ${job.status}` + (job.live ? ` · pid ${job.pid} alive` : ""));
+  if (job.pid) lines.push(`runner pid ${job.pid}`);
+  if (job.child) lines.push(`watcher ${job.child}`);
+  if (job.covered) lines.push(`${job.covered} merge(s) covered by this batch tip`);
+  if (job.detail) lines.push(job.detail);
+  return lines.join("\n");
+}
+
+function setTermSweepsOpen(on) {
+  termSweepsOpen = !!on;
+  try { localStorage.setItem(TERM_SWEEPS_KEY, termSweepsOpen ? "on" : "off"); } catch {}
+  renderTermSweeps(termSweepsView);
+}
+
+async function stopSessionSweep(name, job) {
+  const ok = await modalConfirm(
+    `Stop sweep ${job.job}?`,
+    `${job.sha || "this merge"}${job.covered ? ` (and the ${job.covered} merge(s) it covers)` : ""}\n\n` +
+      `The sweep's runner${job.live ? ` (pid ${job.pid})` : ""} and every process under it will be ` +
+      `terminated, and the job is cancelled: it gets no verdict, and the merge it was checking ` +
+      `has to be swept again. The session '${name}' keeps running.`,
+    "stop");
+  if (!ok) return;
+  try {
+    const resp = await api(
+      `/api/sessions/${encodeURIComponent(name)}/sweeps/${encodeURIComponent(job.job)}/stop`,
+      { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "stopped from the session header" }) });
+    const info = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      await modalInfo(`Could not stop sweep ${job.job}`, info.error || `HTTP ${resp.status}`);
+    } else if (name === currentName) {
+      renderTermSweeps({ session: name, sweeps: info.sweeps || [] });
+    }
+  } catch (err) {
+    await modalInfo(`Could not stop sweep ${job.job}`, err.message);
+  } finally {
+    await refreshSessions({ state: "current" });
+  }
+}
+
+function renderTermSweeps(v) {
+  const box = $("term-sweeps");
+  const button = $("term-sweepsbtn");
+  if (!box) return;
+  if (v && v.session !== currentName) v = null;   // a previous session's read
+  termSweepsView = v;
+  const rows = v && Array.isArray(v.sweeps) ? v.sweeps : [];
+  const any = rows.length > 0 && currentPage === "terminal" && !!currentName;
+  if (button) {
+    button.classList.toggle("hidden", !any);
+    button.setAttribute("aria-pressed", termSweepsOpen ? "true" : "false");
+    button.textContent = any ? `sweeps ${rows.length} ${termSweepsOpen ? "▾" : "▸"}` : "sweeps";
+  }
+  const show = any && termSweepsOpen;
+  const sig = show
+    ? rows.map((r) => `${r.job}:${r.status}:${r.live}:${r.covered}:${r.detail}`).join(",")
+    : "hidden";
+  const changed = box.dataset.sig !== sig;
+  box.dataset.sig = sig;
+  if (!changed) return;
+  box.innerHTML = "";
+  box.classList.toggle("hidden", !show);
+  if (show) {
+    const name = currentName;
+    for (const job of rows) {
+      const r = sweepRow(job);
+      const line = el("div", `ts-line ts-${r.status || "unknown"}`);
+      line.title = sweepTitle(job);
+      line.appendChild(el("span", "ts-state", r.parts[0] || ""));
+      for (const part of r.parts.slice(1)) line.appendChild(el("span", "ts-part", part));
+      if (r.detail) line.appendChild(el("span", "ts-detail", r.detail));
+      if (r.stoppable) {
+        const stop = el("button", "ts-stop", "stop");
+        stop.type = "button";
+        stop.title = `end the sweep's runner (pid ${job.pid}) and the pytest tree under it`;
+        stop.addEventListener("click", () => stopSessionSweep(name, job));
+        line.appendChild(stop);
+      }
+      box.appendChild(line);
+    }
+  }
+  refitSoon(60);
+}
+
+async function refreshTermSweeps() {
+  const name = currentName;
+  if (!name || currentPage !== "terminal") { renderTermSweeps(null); return; }
+  let v = null;
+  try {
+    const resp = await api(`/api/sessions/${encodeURIComponent(name)}/sweeps`);
+    if (!resp.ok) { renderTermSweeps(null); return; } // older daemon: no route
+    v = await resp.json();
+  } catch {
+    return; // offline — the health poll owns saying so; keep the last truth
+  }
+  if (name !== currentName || currentPage !== "terminal") return;
+  renderTermSweeps(v);
+}
+$("term-sweepsbtn")?.addEventListener("click", () => setTermSweepsOpen(!termSweepsOpen));
+
 /* The session header on the page on screen. It is up wherever the session
    line is (sessionLineOnPage): the terminal (the CLI view) and the attached
    session's own transcript (the HTML view). A transcript of another session
@@ -31150,7 +31307,8 @@ const MOBILE_HEADER_MIRRORED = new Set([
   "term-resume", "term-pause", "term-kill", "term-archive", "term-more",
 ]);
 const MOBILE_HEADER_PANELS = new Set([
-  "term-details", "term-brief", "term-blockbar", "term-procsbtn", "term-subproc",
+  "term-details", "term-brief", "term-blockbar", "term-procsbtn", "term-sweepsbtn",
+  "term-subproc",
 ]);
 const MOBILE_HEADER_LIT = ["has-news", "has-resource"];
 // Header controls that show nothing on a phone today (claunch-8czp7.2,
@@ -31497,6 +31655,9 @@ function showView(name) {
   // The process line, the same way.
   if (!showTerm) renderTermProcs(null);
   else refreshTermProcs();
+  // The sweep line, likewise: the session's delayed-sweep jobs.
+  if (!showTerm) renderTermSweeps(null);
+  else refreshTermSweeps();
   for (const [page, id] of Object.entries(VIEWS)) {
     $(id).classList.toggle("hidden", name !== page);
   }
@@ -70505,7 +70666,8 @@ let noticeSeq = 0;
    part of this stack either. */
 const NOTICE_BARS = [
   "#mobile-top", "#session-tabs", "#term-header",
-  "#term-queued", "#term-window", "#term-timers", "#term-procs", "#term-cflow",
+  "#term-queued", "#term-window", "#term-timers", "#term-procs", "#term-sweeps",
+  "#term-cflow",
   ".wf-head", ".page-head",
 ].join(", ");
 const NOTICE_TOP = 12;         // no bar at all: the corner it always had
@@ -78385,6 +78547,7 @@ async function pollOnce() {
     refreshTermWindow(),
     refreshTermTimers(),
     refreshTermProcs(),
+    refreshTermSweeps(),
     // A stopped leader is the one fault the operator cannot wait to read off
     // the rail; the daemon decides which rows count (claunch-9djny).
     refreshLeaderFaults(),

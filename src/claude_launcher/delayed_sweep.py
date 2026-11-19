@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -106,6 +107,72 @@ def group_alive(pgid):
     return True
 
 
+def stop_runner(pid):
+    """End a job's runner and everything under it (claunch-h1gi4).
+
+    The runner leads its own process group (``spawn_runner`` starts it with
+    ``start_new_session=True``), and the sweep's pytest tree inherits that
+    group, so one signal to the group ends the whole run -- what
+    ``Queue.cancel`` deliberately does not do ("A running runner is left to
+    finish"). POSIX sends SIGTERM first and SIGKILL after
+    :data:`STOP_GRACE` for whatever is left; Windows has no group id, so
+    ``taskkill /T`` walks the tree.
+
+    Two conditions have to hold before the group is signalled, and both are
+    the probes ``Queue.claim`` already uses to decide a job is still running:
+    the pid leads its own group (``os.getpgid(pid) == pid``), or the group it
+    leads still has members. A runner that died without reporting leaves the
+    second true -- its pytest tree is still sweeping -- and that is exactly
+    the case this has to end.
+
+    A pid is not a durable name, so a recycled pid that happens to lead its
+    own group is still indistinguishable from the runner's. That race is
+    bounded by the same thing that bounds it for ``claim``: the row is
+    cancelled first, so nothing here runs except at this route's request.
+
+    Returns the pid it signalled, or 0 when there was nothing to end.
+    """
+    pid = int(pid)
+    if pid <= 0:
+        return 0
+    if os.name == "nt":  # pragma: no cover - windows
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return pid
+    if not _leads_own_group(pid) and not group_alive(pid):
+        return 0
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        return 0
+    deadline = time.monotonic() + STOP_GRACE
+    while time.monotonic() < deadline:
+        if not group_alive(pid):
+            return pid
+        time.sleep(0.1)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    return pid
+
+
+def _leads_own_group(pid):
+    """Whether ``pid`` is alive and is its own process group's leader."""
+    try:
+        return os.getpgid(pid) == pid
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+#: A stopped runner's grace before SIGKILL (POSIX), in seconds.
+STOP_GRACE = 5.0
+
+
 def git(repo, *args):
     return subprocess.check_output(
         ["git", "-C", str(repo), *args], encoding="utf-8", errors="replace"
@@ -165,9 +232,13 @@ class Queue:
             # ``bisect_of`` is the failed tip a member is swept alone to narrow.
             # ``promoted``: the current claim took a background job past
             # STARVE_LIMIT; its runner asks the window at priority 0.
+            # ``started``: when the current attempt's runner was started, so
+            # the session's sweep line can say how long the sweep has run
+            # rather than how long the merge has been queued (claunch-h1gi4).
             for name, ddl in (("covered_by", "TEXT"), ("formed", "INTEGER NOT NULL DEFAULT 0"),
                               ("child", "TEXT NOT NULL DEFAULT ''"), ("bisect_of", "TEXT"),
-                              ("promoted", "INTEGER NOT NULL DEFAULT 0")):
+                              ("promoted", "INTEGER NOT NULL DEFAULT 0"),
+                              ("started", "REAL NOT NULL DEFAULT 0")):
                 if name not in columns:
                     db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
 
@@ -268,6 +339,88 @@ class Queue:
                 raise ValueError("a repair issue is already assigned")
             db.execute("UPDATE pauses SET repair_issue=? WHERE common=?", (issue, common))
             self._promote_repair(db, common, issue)
+
+    def for_session(self, owner, limit=10):
+        """This session's jobs that have not reached a verdict yet (claunch-h1gi4).
+
+        The rows the session's header line shows: it enqueued the merge, so
+        the sweep it waits on is its own. ``pid`` is the runner the daemon
+        started, ``covered_by`` the batch tip that answers for a merge swept
+        inside a batch, and ``child`` the watcher session. Read-only: it takes
+        no lock the clock needs and reaps nothing.
+
+        ``live`` is measured here rather than stored, because a runner can die
+        without reporting and the row would keep its pid: the same two probes
+        ``Queue.claim`` uses (``pid_alive`` for the runner itself,
+        ``group_alive`` for a group still running after its reporter is gone).
+        """
+        from .daemon.window import pid_alive
+
+        if not owner:
+            return []
+        marks = ",".join("?" * len(WATCHABLE))
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM jobs WHERE owner=? AND status IN (" + marks + ") "
+                "ORDER BY created,rowid", (owner, *WATCHABLE)).fetchall()
+            # The merges a batch tip answers for are ``covered`` rows, which the
+            # filter above drops: count them from the table, not from what is
+            # left, or every tip would claim it covers nobody.
+            covered = {}
+            for row in db.execute(
+                    "SELECT covered_by, COUNT(*) AS n FROM jobs "
+                    "WHERE covered_by IS NOT NULL AND covered_by<>'' GROUP BY covered_by"):
+                covered[row["covered_by"]] = int(row["n"])
+        out = []
+        for row in rows[:limit]:
+            pid = int(row["pid"] or 0)
+            own = pid and (pid_alive(pid) or group_alive(pid))
+            batch_tip = row["status"] == "running" and covered.get(row["id"], 0) > 0
+            out.append({
+                "job": row["id"],
+                "sha": (row["sha"] or "")[:12],
+                "issue": row["issue"],
+                "status": row["status"],
+                "pid": pid,
+                "live": bool(own),
+                "attempts": int(row["attempts"] or 0),
+                "created": row["created"],
+                "started": float(row["started"] or 0),
+                "available": row["available"],
+                "covered": covered.get(row["id"], 0),
+                "batch_tip": batch_tip,
+                "child": row["child"] or "",
+                "detail": row["detail"] or "",
+                "promoted": bool(row["promoted"]),
+            })
+        return out
+
+    def stop(self, owner, job, reason):
+        """End this session's sweep: cancel the row, then end its runner.
+
+        The order is the point. ``cancel`` first, so ``Queue.claim``'s dead-runner
+        path cannot start the same sweep again on the next tick while the
+        process is still dying; then the process group goes. A job that
+        already has a verdict is refused -- there is nothing left to stop and
+        its result must stand.
+
+        Only a job the session owns is touched: the caller passes the session
+        it authenticated as, so this route cannot end another session's sweep.
+        """
+        try:
+            row = self.get(job) if job else None
+        except ValueError:
+            row = None
+        if row is None:
+            raise LookupError(f"unknown verification job {job}")
+        if row["owner"] != owner:
+            raise LookupError(f"job {job} is not this session's")
+        if row["status"] in ("passed", "failed", "cancelled"):
+            raise ValueError(f"job already has a verdict: {row['status']}")
+        pid = int(row["pid"] or 0)
+        self.cancel(job, reason or "stopped from the session header")
+        killed = stop_runner(pid)
+        return {"job": job, "pid": pid, "stopped": killed, "cancel": True}
 
     @staticmethod
     def _promote_repair(db, common, issue):
@@ -432,7 +585,8 @@ class Queue:
 
     def spawned(self, ident, pid):
         with self.connect() as db:
-            db.execute("UPDATE jobs SET pid=? WHERE id=? AND status='running'", (pid, ident))
+            db.execute("UPDATE jobs SET pid=?,started=? WHERE id=? AND status='running'",
+                       (pid, time.time(), ident))
 
     def finish(self, ident, status, receipt=None, detail="", auto_remeasure=False):
         if status not in ("passed", "failed", "retry"):
@@ -451,8 +605,8 @@ class Queue:
                 detail = f"no verdict after {failures} attempts; last: {detail}"
             elif status == "retry":
                 available = time.time() + retry_delay(failures)
-            db.execute("UPDATE jobs SET status=?,receipt=?,detail=?,pid=0,available=?,notified=0,"
-                       "failures=? WHERE id=?",
+            db.execute("UPDATE jobs SET status=?,receipt=?,detail=?,pid=0,started=0,available=?,"
+                       "notified=0,failures=? WHERE id=?",
                        (status, receipt, detail, available, failures, ident))
             if status == "passed":
                 # The tip contains every merge it covers: their verdict is its verdict.
