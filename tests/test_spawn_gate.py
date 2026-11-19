@@ -270,7 +270,10 @@ def test_model_permission_timeout_cancels_and_allows_corrected_retry(home, tmp_p
     # in SpawnDenied (claunch-1x549.2; test_spawn_api measures that path). So
     # the sentence offers the person's approval, and names the key for
     # whoever wants the other route.
-    assert "ask the person" in note
+    # The sentence starts a new clause, so it is capitalised: match the middle
+    # of the phrase, not its first word (an earlier version of this test read
+    # "ask the person" and went red on the real wording, claunch-1x549.1).
+    assert "person to approve the original request" in note
     assert "spawn.allow_args" in note
     assert "small or large" not in note
 
