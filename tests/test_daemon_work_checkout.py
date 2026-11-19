@@ -413,6 +413,161 @@ def test_a_tip_already_in_the_trunk_is_refused_on_a_feature_branch(repo):
     assert cflow2_triggers.landing_refusal(facts) is None
 
 
+# -- the landing medium decides which ref is measured (claunch-pv0ej) -------------
+
+
+def _remote_with_master_behind(root, tree, tmp_path):
+    """A real remote whose master stays behind the local one.
+
+    Built the way the defect was observed: the operator merges the feature
+    branch into local master without pushing, so local master holds the tip
+    and the remote tracking ref does not."""
+    bare = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "master", str(bare))
+    _git(root, "remote", "add", "origin", str(bare))
+    _git(root, "push", "-q", "origin", "master")          # the base commit
+    _git(root, "merge", "-q", "--no-ff", "-m", "merge feature",
+         "w1-feature")                                    # local only
+    _git(tree, "fetch", "-q", "origin")
+    return bare
+
+
+def test_a_pr_medium_measures_the_remote_base_not_the_local_trunk(repo, tmp_path):
+    """The defect as it was observed on 2026-11-19: the round's medium was
+    `pr`, local master had been merged (unpushed) and held the tip, and
+    origin/master did not. The local reading refused the request as "already
+    contained in master" and it was dropped -- while the PR was open and
+    there was everything to land."""
+    root, tree = repo
+    _remote_with_master_behind(root, tree, tmp_path)
+    tip = _git(tree, "rev-parse", "HEAD")
+    facts = {"head": tip, "branch": "w1-feature",
+             "in_review": ["c-1"], "session": "w1", "checkout": str(tree)}
+
+    # The local trunk does hold it, so the medium decides the answer.
+    assert cflow_landing.landed(str(tree), tip, "master") is True
+    assert cflow_landing.landed(str(tree), tip, "origin/master") is False
+
+    assert cflow2_triggers.landing_refusal(facts) is not None          # local: refused
+    pr = {"landing": {"medium": "pr", "remote": "origin", "base": "master"}}
+    assert cflow2_triggers.landing_refusal(facts, pr) is None          # pr: pushed
+
+
+def test_a_local_medium_still_measures_the_local_trunk(repo):
+    """Behavior unchanged for the local medium: the trunk holds the tip, so
+    the request is refused."""
+    root, tree = repo
+    facts = {"head": _git(root, "rev-parse", "HEAD"), "branch": "w1-feature",
+             "in_review": ["c-1"], "session": "w1", "checkout": str(tree)}
+    local = {"landing": {"medium": "local", "reason": "", "remote": None, "base": None}}
+    refused = cflow2_triggers.landing_refusal(facts, local)
+    assert "already contained in master" in refused
+
+
+def test_a_pr_medium_with_no_recorded_remote_or_base_measures_origin_master(repo, tmp_path):
+    """The workflow declares `remote: null, base: null` as the landing
+    record's defaults (`improv-worker-v2.yaml:636`) and carries them through
+    without filling them in (`:4768`), so a `pr` run can reach here with both
+    null. Two things ride on this one case:
+
+    * the fallbacks (`origin`, `master`) are the rule the workflow states in
+      prose (`:806`, `:6061`), and
+    * the answer is NOT a refusal. Hardcoding `origin/<base>` would build the
+      ref `origin/None`, which git cannot resolve -- `landed` would answer
+      None there and the refusal would pass for the wrong reason, so the
+      defect would flip from a wrong refusal to a wrong pass, which reads
+      green."""
+    root, tree = repo
+    _remote_with_master_behind(root, tree, tmp_path)
+    facts = {"head": _git(tree, "rev-parse", "HEAD"), "branch": "w1-feature",
+             "in_review": ["c-1"], "session": "w1", "checkout": str(tree)}
+    unset = {"landing": {"medium": "pr", "remote": None, "base": None}}
+    assert cflow2_triggers.landing_refusal(facts, unset) is None
+
+
+def test_the_refusal_hands_the_medias_ref_to_git(repo, tmp_path, monkeypatch):
+    """The ref actually measured, not the one the message happens to name.
+
+    A message check ages with the wording; this captures the argument."""
+    root, tree = repo
+    _remote_with_master_behind(root, tree, tmp_path)
+    facts = {"head": _git(tree, "rev-parse", "HEAD"), "branch": "w1-feature",
+             "in_review": ["c-1"], "session": "w1", "checkout": str(tree)}
+    seen = []
+
+    def _record(repo_path, tip, target):
+        seen.append((repo_path, tip, target))
+        return False
+
+    monkeypatch.setattr(cflow_landing, "landed", _record)
+    unset = {"landing": {"medium": "pr", "remote": None, "base": None}}
+    assert cflow2_triggers.landing_refusal(facts, unset) is None
+    assert [target for _repo, _tip, target in seen] == ["origin/master"]
+
+    seen.clear()
+    cflow2_triggers.landing_refusal(facts, {"landing": {"medium": "local"}})
+    assert [target for _repo, _tip, target in seen] == ["master", "main"]
+
+
+def test_the_landing_data_is_read_from_the_runs_state(tmp_path, monkeypatch):
+    """The v1 clock's path builds no trigger record: it reads the run's
+    `data.landing` from the slot, and a run with no state answers None (which
+    the refusal reads as "no medium recorded")."""
+    class _Store:
+        def __init__(self, state):
+            self._state = state
+
+        def load_state(self):
+            return self._state
+
+    monkeypatch.setattr(cflow2_triggers.cflow2_store, "RunStore",
+                        lambda cwd, scope: _Store(
+                            {"data": {"landing": {"medium": "pr", "base": "release"}}}))
+    assert cflow2_triggers.landing_data("/session", "w1")["landing"]["base"] == "release"
+
+    monkeypatch.setattr(cflow2_triggers.cflow2_store, "RunStore",
+                        lambda cwd, scope: _Store({"data": {}}))
+    assert cflow2_triggers.landing_data("/session", "w1") == {}
+
+
+def test_the_v1_clock_hands_the_run_recorded_medium_to_the_refusal(repo, monkeypatch):
+    """The second caller (claunch-pv0ej): `_landing_facts` used to pass only
+    `facts`, so a `pr` medium fell back to the local trunk silently. It now
+    reads the run's `data.landing` and passes it -- so a tip the local master
+    holds and the remote base does not is filed, not refused."""
+    root, tree = repo
+    monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: None)
+    monkeypatch.setattr(cflow_landing, "in_review_of", lambda cwd, s: ["c-1"])
+    clock, filed = _v1_clock(_Manager(_Session("w1", root)), monkeypatch)
+
+    class _Store:
+        def __init__(self, state):
+            self._state = state
+
+        def load_state(self):
+            return self._state
+
+    state = {"data": {"landing": {"medium": "pr", "remote": "origin",
+                                  "base": "master"}}}
+    monkeypatch.setattr(cflow2_triggers.cflow2_store, "RunStore",
+                        lambda cwd, scope: _Store(state))
+    # Measured in the worktree: local master holds the tip, origin/master
+    # does not exist here at all (git cannot answer -> None -> pass).
+    facts = {"head": _git(root, "rev-parse", "HEAD"), "branch": "w1-feature",
+             "in_review": ["c-1"], "session": "w1", "checkout": str(tree)}
+    monkeypatch.setattr(cflow2_triggers, "session_facts",
+                        lambda manager: (lambda cwd, session: facts))
+    _, refused = asyncio.run(clock._landing_facts(str(root), "w1"))
+    assert refused is None
+
+    # The same facts with no recorded medium keep the local reading, which
+    # refuses -- the control that shows the medium is what moved the answer.
+    state["data"] = {}
+    _, refused = asyncio.run(clock._landing_facts(str(root), "w1"))
+    assert refused is not None and "already contained in master" in refused
+
+
+
 def test_a_session_that_cd_ed_to_the_trunk_is_measured_in_its_run_checkout(
         repo, tmp_path, monkeypatch):
     """Started in the worktree, last cd-ed to the main checkout: the trunk
