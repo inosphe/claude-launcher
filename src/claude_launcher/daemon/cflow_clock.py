@@ -65,6 +65,7 @@ from ..cflow import engine as cflow_engine, landing as cflow_landing, model as c
 from ..cflow2 import runtime as cflow2_runtime, store as cflow2_store
 from . import actors, briefing, instance_manifest, landing_route, pools, restart_notice, session_fault, session_procs, status_checks
 from . import paths as daemon_paths
+from . import reminder_cadence
 from .session import STATUS_BUSY, STATUS_IDLE, delivery_wake
 
 log = logging.getLogger("claunch.daemon.cflow")
@@ -616,7 +617,11 @@ class CflowReminderSource:
             # land after ``deliver`` returned, so the baseline recorded then
             # is stale.  Move it onto the screen the delivery actually left
             # behind, once, before any comparison is made against it.
-            due_now = interval > 0 and now - entry["at"] >= interval
+            # ``reminder_cadence.interval`` is ``interval`` itself unless the
+            # opt-in backoff is on (claunch-2ybw3.2).
+            due_now = interval > 0 and now - entry["at"] >= reminder_cadence.interval(
+                interval, entry, cfg
+            )
             session = self._session_for(cwd, scope)
             settle_activity(session, entry, now, due=due_now)
             observe_movement(session, entry, now)

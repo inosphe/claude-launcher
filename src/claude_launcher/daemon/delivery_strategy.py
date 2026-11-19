@@ -19,7 +19,10 @@ What this module does NOT do yet is apply the other strategies: ``window``,
 ``attach``, ``receipt`` and ``backoff`` are accepted as configuration, but a
 delivery configured with one of them is still typed in at once and its record
 says ``fallback: true`` (their behaviour is the follow-up issues
-claunch-2ybw3.6 and .7). ``observe`` is implemented: the delivery goes out as
+claunch-2ybw3.6 and .7). The one exception is ``backoff`` on the
+``session_reminder`` kind (:data:`APPLIED_BACKOFF_KINDS`): the reminder
+service spaces its own repeats (``daemon/reminder_cadence.py``,
+claunch-2ybw3.2), so that entry is applied and not a fallback. ``observe`` is implemented: the delivery goes out as
 before and the record carries what the strategy named by ``as`` would have
 done -- whether it would have started a turn of its own, how many deliveries
 it would have batched, how long it would have held this one, and whether it
@@ -60,6 +63,11 @@ STRATEGIES = ("immediate", "window", "attach", "receipt", "observe")
 #: The strategies :meth:`Session.deliver` carries out today. Any other mode
 #: is delivered immediately and recorded as a ``fallback``.
 APPLIED = frozenset({"immediate", "observe"})
+#: Notice kinds whose ``backoff`` is carried out today, by the sender rather
+#: than by :meth:`Session.deliver`: the session reminder spaces its repeats
+#: itself (``daemon/reminder_cadence.py``, claunch-2ybw3.2). A backoff on any
+#: other kind is accepted, delivered immediately and recorded as a fallback.
+APPLIED_BACKOFF_KINDS = frozenset({"session_reminder"})
 #: What ``observe`` may estimate (``as:``).
 ESTIMATES = ("immediate", "window", "attach", "receipt")
 #: Entry fields and the modes they belong to.
@@ -183,9 +191,12 @@ def _ttl_warning(value: float, where: str, warnings: List[str]) -> None:
 
 
 def normalize_entry(raw: Any, where: str, *, forced: bool = False,
-                    warnings: Optional[List[str]] = None) -> dict:
+                    warnings: Optional[List[str]] = None,
+                    backoff_applied: bool = False) -> dict:
     """One strategy entry, validated. ``forced`` kinds accept only
-    ``immediate`` (no backoff, no observe). Warnings go to ``warnings``."""
+    ``immediate`` (no backoff, no observe). ``backoff_applied`` kinds
+    (:data:`APPLIED_BACKOFF_KINDS`) carry out an ``immediate`` entry's
+    backoff, so it draws no warning. Warnings go to ``warnings``."""
     warnings = warnings if warnings is not None else []
     if isinstance(raw, str):
         raw = {"mode": raw}
@@ -250,7 +261,8 @@ def normalize_entry(raw: Any, where: str, *, forced: bool = False,
         if not isinstance(val, list) or not all(isinstance(v, str) and v for v in val):
             raise StrategyError(f"{where}.immediate_on must be a list of event names")
         out["immediate_on"] = [v.strip() for v in val]
-    if mode not in APPLIED or (out.get("backoff") and mode != "observe"):
+    if mode not in APPLIED or (out.get("backoff") and mode != "observe"
+                               and not (backoff_applied and mode == "immediate")):
         named = mode if mode not in APPLIED else "backoff"
         warnings.append(
             f"{where}: {named} is not applied yet -- deliveries of this kind are "
@@ -270,14 +282,16 @@ def _check_kind_keys(keys: Iterable[str], allowed: Optional[frozenset], where: s
 
 
 def _normalize_table(raw: Any, where: str, forced: frozenset,
-                     allowed: Optional[frozenset], warnings: List[str]) -> dict:
+                     allowed: Optional[frozenset], warnings: List[str],
+                     backoff_applied: frozenset = frozenset()) -> dict:
     if not isinstance(raw, dict):
         raise StrategyError(f"{where} must be {{kind: strategy}}")
     _check_kind_keys(raw, allowed, where)
     return {
         str(k).strip().lower(): normalize_entry(
             v, f"{where}.{k}", forced=str(k).strip().lower() in forced,
-            warnings=warnings)
+            warnings=warnings,
+            backoff_applied=str(k).strip().lower() in backoff_applied)
         for k, v in raw.items()
     }
 
@@ -338,7 +352,8 @@ def normalize_notice_delivery(raw: Any, warnings: Optional[List[str]] = None) ->
     out["enabled"] = bool(raw.get("enabled", True))
     if "kinds" in raw:
         out["kinds"] = _normalize_table(raw["kinds"], "notice_delivery.kinds",
-                                        FORCED_NOTICE_KINDS, NOTICE_KIND_NAMES, warnings)
+                                        FORCED_NOTICE_KINDS, NOTICE_KIND_NAMES, warnings,
+                                        APPLIED_BACKOFF_KINDS)
     if "attach_max_delay" in raw:
         out["attach_max_delay"] = _secs(raw["attach_max_delay"],
                                         "notice_delivery.attach_max_delay")
@@ -527,7 +542,8 @@ def resolve_notice(kind: str, config: Optional[dict] = None) -> Resolution:
     res.strategy = entry["mode"]
     if entry["mode"] == "observe":
         res.observe = [(f"notice:{kind}", entry)]
-    elif entry["mode"] not in APPLIED or entry.get("backoff"):
+    elif entry["mode"] not in APPLIED or (
+            entry.get("backoff") and kind not in APPLIED_BACKOFF_KINDS):
         res.fallback = True
     return res
 

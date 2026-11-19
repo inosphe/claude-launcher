@@ -812,7 +812,7 @@ class Session:
         #: Compaction-notice scanner (see :mod:`compacting`): fed every pty
         #: chunk in :meth:`_on_output`, read by the dashboard row as the
         #: session's ``compacting`` flag.
-        self._compacting = compacting.Detector(sdef.harness)
+        self._compacting = compacting.Detector(sdef.harness, name=lambda: self.sdef.name)
         #: Fault scanner (see :mod:`session_fault`): reads the bottom of the
         #: rendered screen for harness messages that say the account, the
         #: credentials or the service has stopped this session. Read by the

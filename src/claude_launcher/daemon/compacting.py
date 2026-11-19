@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Dict, Optional, Pattern, Tuple
+from typing import Callable, Dict, Optional, Pattern, Tuple
 
 #: How long the flag lingers after the last notice paint when the notice
 #: carries no self-declared elapsed time (older claude paints, or a harness
@@ -93,10 +93,16 @@ class Detector:
     anymore.
     """
 
-    def __init__(self, harness: str) -> None:
+    def __init__(self, harness: str, *,
+                 name: Optional[Callable[[], str]] = None) -> None:
         self._patterns = HARNESS_NOTICES.get(harness, ())
         self._tail = b""
         self._until = 0.0  # monotonic; 0.0 = no compaction seen
+        #: The session's name, read when a compaction starts: the first
+        #: notice after the flag was down is reported to the session-wide
+        #: compaction estimate (:mod:`compaction_state`, signal ``pty``).
+        #: Repaints of the same notice keep the flag up and report nothing.
+        self._name = name
 
     def feed(self, chunk: bytes) -> None:
         """Scan one raw pty chunk; extend the flag when a notice lands."""
@@ -107,9 +113,25 @@ class Detector:
         for pattern in self._patterns:
             match = pattern.search(clean)
             if match:
-                self._until = time.monotonic() + _window_from(match)
+                now = time.monotonic()
+                started = now >= self._until
+                self._until = now + _window_from(match)
+                if started:
+                    self._report_start()
                 break
         self._tail = scan[-TAIL_BYTES:]
+
+    def _report_start(self) -> None:
+        if self._name is None:
+            return
+        try:
+            from . import compaction_state
+
+            compaction_state.TRACKER.record(
+                self._name(), compaction_state.SIGNAL_PTY, detail="notice painted"
+            )
+        except Exception:  # noqa: BLE001 - the estimate never sinks the pty path
+            pass
 
     @property
     def compacting(self) -> bool:
