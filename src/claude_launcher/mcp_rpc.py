@@ -147,6 +147,25 @@ def _record_crash(server: str, msg: object) -> None:
         print(f"claunch mcp: crash recorded in {path}", file=sys.stderr)
 
 
+def _progress_sender(msg: dict, write: Callable[[dict], None]):
+    """What :func:`progress` calls for this request, or None when the host
+    sent no ``_meta.progressToken`` with it (it did not ask for progress)."""
+    meta = (msg.get("params") or {}).get("_meta")
+    token = meta.get("progressToken") if isinstance(meta, dict) else None
+    if isinstance(token, bool) or not isinstance(token, (str, int)):
+        return None
+
+    def send(done: float, total: Optional[float], message: str) -> None:
+        params: dict = {"progressToken": token, "progress": done}
+        if total is not None:
+            params["total"] = total
+        if message:
+            params["message"] = message
+        write({"jsonrpc": "2.0", "method": "notifications/progress", "params": params})
+
+    return send
+
+
 def cancel_event() -> threading.Event:
     """The event set when the host cancels the call this thread is running.
 
@@ -155,6 +174,24 @@ def cancel_event() -> threading.Event:
     """
     event = getattr(_current, "cancel", None)
     return event if event is not None else threading.Event()
+
+
+def progress(done: float, total: Optional[float] = None, message: str = "") -> bool:
+    """Send ``notifications/progress`` for the call this thread is running.
+
+    A host that cuts a call off after a stretch with no response and no
+    progress (Claude Code: ``CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT``, 1800 s for a
+    stdio server) restarts that stretch on each of these, so a tool that waits
+    longer than the limit sends one now and then (claunch-2ybw3.4). Nothing is
+    sent, and False is returned, when the host gave the call no
+    ``progressToken``, when the call was cancelled, or outside
+    :meth:`Server.serve` (a direct :meth:`Server.handle`, a test).
+    """
+    send = getattr(_current, "progress", None)
+    if send is None or cancel_event().is_set():
+        return False
+    send(done, total, message)
+    return True
 
 
 class ToolNameCollision(Exception):
@@ -283,6 +320,7 @@ class Server:
                 if cancel.is_set():
                     return
                 _current.cancel = cancel
+                _current.progress = _progress_sender(msg, write)
                 response = self.handle(msg)
             except BaseException:
                 # An exception outside ``errors`` is a bug and kills the
@@ -294,6 +332,7 @@ class Server:
                 os._exit(1)
             finally:
                 _current.cancel = None
+                _current.progress = None
                 with pending_lock:
                     if pending.get(msg_id) is cancel:
                         del pending[msg_id]

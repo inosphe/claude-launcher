@@ -92,6 +92,17 @@ instead, which already says more. And one that is working when it comes back
 is not dropped as driven: the turn it is in was started by somebody else's
 line, not by this notice, so the notice waits for that turn to end. The
 ``resume_nudge`` switch still decides for operators too.
+
+**Who is left out: a session waiting on the restart itself (claunch-2ybw3.4).**
+A session that called the ``await_daemon_restart`` MCP tool and was *adopted*
+from the PTY host still has that call running, and the call returns the
+restart as its result. Typing the notice into it as well would tell it twice,
+the second time as a turn of its own. :func:`restart_waiters` reads the
+markers those calls left (:mod:`.restart_wait`) and the boot's nudge takes the
+names as ``exclude``: they are dropped from the working, recently-idle and
+operator lists. Not from the blank list, and never a relaunched session --
+its process ended with the restart and took the call with it, so this notice
+is the only one it gets.
 """
 
 from __future__ import annotations
@@ -107,7 +118,7 @@ from .. import store
 from ..cflow import engine as cflow_engine, state as cflow_state
 from ..cflow2 import runtime as cflow2_runtime
 from ..harnesses import CLAUDE_HARNESS
-from . import cflow2_clock, cflow_clock, rebrief
+from . import cflow2_clock, cflow_clock, rebrief, restart_wait
 from .session import INPUT_SETTLE, STATUS_BUSY, STATUS_IDLE, STATUS_STARTING, delivery_wake
 
 log = logging.getLogger("claunch.daemon.resume")
@@ -259,6 +270,27 @@ def _turn_began(session, since: float) -> bool:
     return activity.turn_started_since(since)
 
 
+def restart_waiters(manager) -> set:
+    """The restored sessions that are waiting on this restart with the
+    ``await_daemon_restart`` tool and whose call lived through it
+    (claunch-2ybw3.4): adopted from the PTY host, wait not yet run out.
+
+    Reads and removes the markers (:func:`restart_wait.consume`), so it is
+    called once per boot, where the boot's nudge is built. A session that was
+    relaunched is never returned -- its call ended with its process, and the
+    nudge is the only notice of the restart it gets.
+    """
+    # The adopted names as well: a session on neither list still had its
+    # marker written against the previous daemon, and it must not be found by
+    # the restart after this one.
+    names = [*manager.resumed_busy, *manager.resumed_idle, *manager.adopted]
+    try:
+        return restart_wait.consume(names, manager.adopted)
+    except Exception:  # noqa: BLE001 -- a marker must not cost anyone the nudge
+        log.exception("could not read the restart-wait markers; nudging everyone")
+        return set()
+
+
 class ResumeNudge:
     """Tells the sessions a restart interrupted to carry on. One shot."""
 
@@ -270,12 +302,21 @@ class ResumeNudge:
         blank: Iterable[str] = (),
         recent: Iterable[str] = (),
         operators: Iterable[str] = (),
+        exclude: Iterable[str] = (),
         mesh_mgr=None,
         poll: float = POLL,
         window: float = WINDOW,
         enabled: Optional[bool] = None,
     ) -> None:
         self.manager = manager
+        #: Sessions that hear of this restart as the result of their own
+        #: ``await_daemon_restart`` call (:func:`restart_waiters`). They are
+        #: left off every list below except the blank one: a session that
+        #: came back empty has no call left to hear it from.
+        self.excluded = set(exclude) - set(blank)
+        names = [n for n in names if n not in self.excluded]
+        recent = [n for n in recent if n not in self.excluded]
+        operators = [n for n in operators if n not in self.excluded]
         self.mesh_mgr = mesh_mgr
         self.poll = poll
         self.window = window

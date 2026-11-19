@@ -567,6 +567,9 @@ async def _serve(
     resume_nudge = resume.ResumeNudge(
         manager,
         manager.resumed_busy,
+        # Sessions whose await_daemon_restart call lived through this restart
+        # get it as that call's result, not as a typed notice (claunch-2ybw3.4).
+        exclude=resume.restart_waiters(manager),
         # The sessions whose conversation was not there to reopen. They get a
         # different message and the re-briefing, which is why the mesh manager
         # comes along — it is half of what a re-briefing is made of.
