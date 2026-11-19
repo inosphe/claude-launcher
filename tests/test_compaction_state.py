@@ -266,3 +266,47 @@ def test_the_hook_report_records_compact_and_clear_and_the_api_shows_it(home, tm
         await mgr.shutdown_all()
 
     asyncio.run(scenario())
+
+
+def test_the_consume_endpoint_answers_and_acknowledges_a_flow_consumer(home, tmp_path):
+    """``POST /api/compaction/consume`` (claunch-2ybw3.8): the flow_* replies
+    ask it whether to answer in full; a hook verdict is answered once."""
+    _register_py_harness()
+    mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+
+    async def scenario():
+        from aiohttp.test_utils import TestClient, TestServer
+
+        app = build_app(mgr, "sekrit", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            resp = await client.post(
+                "/api/sessions", headers=BEARER,
+                json={"name": "s1", "profile": "py", "cwd": str(tmp_path)},
+            )
+            assert resp.status == 201, await resp.text()
+
+            async def consume(**body):
+                resp = await client.post("/api/compaction/consume", headers=BEARER,
+                                         json={"session": "s1", "consumer": "flow:r", **body})
+                assert resp.status == 200, await resp.text()
+                return (await resp.json())["full"]
+
+            # A harness with no hook and no readable context size: nothing
+            # can see it compact, so every answer is full.
+            assert await consume() == "first"
+            assert await consume() == "uncertain"
+            compaction_state.TRACKER.record("s1", compaction_state.SIGNAL_HOOK, detail="t")
+            assert await consume() == "compaction"
+            assert await consume() == "uncertain"
+            resp = await client.post("/api/compaction/consume", headers=BEARER,
+                                     json={"session": "nobody", "consumer": "flow:r"})
+            assert (await resp.json())["full"] in ("first", "uncertain")
+            resp = await client.post("/api/compaction/consume", headers=BEARER, json={})
+            assert resp.status == 400
+        finally:
+            await client.close()
+        await mgr.shutdown_all()
+
+    asyncio.run(scenario())

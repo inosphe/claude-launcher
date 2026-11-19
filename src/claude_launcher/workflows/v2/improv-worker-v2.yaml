@@ -4590,7 +4590,7 @@ nodes:
         리더 — claunch-0ka8c) 묶음 첫머리에 「relation: stacked였으나 <demoted의
         사유>로 리더 큐로 라우팅(independent로 강등)」 한 줄을 싣는다. 받는
         리더가 이 요청이 부모의 스택을 거치지 않았다는 것을 그 줄로 안다.
-      - 리뷰 판정이 누구에 의한 것인지 — flow_status의
+      - 리뷰 판정이 누구에 의한 것인지 — `flow_status(results=['peer-review'])`의
         `result['peer-review'].value.by`를 본다. 응답자의 핸들이면 묶음에
         「리뷰: REVIEWED: pass @ <tip> (<핸들>, peer-review <ask id>)」를
         싣는다. `unanswered`이면 이 통과는 심사자 0명의 무응답 통과
