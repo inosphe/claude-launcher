@@ -153,6 +153,28 @@ def test_a_strategy_not_applied_yet_warns_and_records_fallback():
     assert ds.resolve_mesh(pol, ["fyi"]).fallback is False
 
 
+def test_the_session_reminder_backoff_is_applied_and_no_other_kind_s_is():
+    """claunch-2ybw3.2: the reminder service spaces its own repeats, so an
+    immediate session_reminder entry with a backoff neither warns nor records
+    a fallback; the same entry on another kind still does both."""
+    entry = {"mode": "immediate", "backoff": {"factor": 2, "max": 3000}}
+    warnings: list = []
+    block = ds.normalize_notice_delivery({"kinds": {"session_reminder": entry}}, warnings)
+    assert warnings == []
+    res = ds.resolve_notice("session_reminder", block)
+    assert (res.strategy, res.applied, res.fallback) == ("immediate", "immediate", False)
+    warnings = []
+    block = ds.normalize_notice_delivery({"kinds": {"cflow2_renudge": entry}}, warnings)
+    assert any("backoff is not applied yet" in w for w in warnings)
+    assert ds.resolve_notice("cflow2_renudge", block).fallback is True
+    # Applied only on top of immediate: a window entry is still a fallback.
+    warnings = []
+    block = ds.normalize_notice_delivery({"kinds": {"session_reminder": {
+        "mode": "window", "window_secs": 60, "backoff": {"factor": 2}}}}, warnings)
+    assert any("window is not applied yet" in w for w in warnings)
+    assert ds.resolve_notice("session_reminder", block).fallback is True
+
+
 def test_a_mode_change_replaces_the_entry_so_one_key_undoes_it():
     pol = mesh_policy.merge_policy(
         mesh_policy.default_policy(),

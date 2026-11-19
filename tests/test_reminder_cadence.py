@@ -95,6 +95,32 @@ def test_a_configured_base_replaces_the_source_interval():
     assert reminder_cadence.interval(600.0, {"backoff": 2}, cfg) == 3000.0
 
 
+def test_whether_the_backoff_applies_is_the_resolver_s_answer():
+    """claunch-2ybw3.2.1: the block is read through delivery_strategy's
+    normalize_notice_delivery + resolve_notice, so a block the resolver
+    would refuse or call a fallback backs nothing off, and a ``default``
+    entry the resolver hands session_reminder does."""
+    via_default = {"notice_delivery": {"enabled": True, "kinds": {"default": {
+        "mode": "immediate", "backoff": {"factor": 2, "max": 3000}}}}}
+    assert reminder_cadence.policy(via_default)["backoff"] is True
+    assert reminder_cadence.interval(600.0, {"backoff": 1}, via_default) == 1200.0
+    for cfg in (
+        # window is not applied: the resolver records a fallback.
+        {"notice_delivery": {"enabled": True, "kinds": {"session_reminder": {
+            "mode": "window", "window_secs": 60, "backoff": {"factor": 2}}}}},
+        # does not validate (max below the default base): the default block.
+        {"notice_delivery": {"enabled": True, "kinds": {"session_reminder": {
+            "backoff": {"factor": 2, "max": 300}}}}},
+        {"notice_delivery": {"enabled": True, "kinds": {"no_such_kind": {
+            "backoff": {"factor": 2}}}}},
+        # session_reminder's own immediate entry wins over a default backoff.
+        {"notice_delivery": {"enabled": True, "kinds": {
+            "default": {"mode": "immediate", "backoff": {"factor": 2}},
+            "session_reminder": {"mode": "immediate"}}}},
+    ):
+        assert reminder_cadence.policy(cfg)["backoff"] is False, cfg
+
+
 # --------------------------------------------------------------------------- #
 # the service
 # --------------------------------------------------------------------------- #

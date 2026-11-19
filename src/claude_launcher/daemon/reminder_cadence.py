@@ -18,7 +18,8 @@ Where the settings live:
 
 * backoff -- ``daemon.notice_delivery.kinds.session_reminder.backoff``
   ``{base, factor, max}``, a block the delivery strategy resolver of
-  claunch-2ybw3.1 defines; this module only reads it. ``base`` given
+  claunch-2ybw3.1 defines and whose ``resolve_notice`` decides whether it
+  applies; this module carries the backoff out. ``base`` given
   replaces each source's interval as the start; absent, each source starts
   from its own configured interval.
 * reduce -- ``daemon.session_reminder_reduce`` (bool) and
@@ -32,6 +33,11 @@ full body.
 from __future__ import annotations
 
 from typing import Optional
+
+from . import delivery_strategy
+
+#: The notice kind this module reads its backoff under.
+KIND = "session_reminder"
 
 #: Backoff defaults used when the block enables it without naming them.
 DEFAULT_FACTOR = 2.0
@@ -50,17 +56,28 @@ CONSUMER_CADENCE = "session-reminder-cadence"
 def _entry(cfg: Optional[dict]) -> dict:
     """``notice_delivery.kinds.session_reminder`` when it applies, else ``{}``.
 
-    The same applicability rule as the delivery strategy resolver of
-    claunch-2ybw3.1 (``delivery_strategy.resolve_notice``): the block is
-    enabled, the kind's entry carries a ``backoff`` and its mode is not
-    ``observe``. Read raw here because that resolver is not on master yet.
+    Whether it applies is the delivery strategy resolver's answer
+    (claunch-2ybw3.1, ``delivery_strategy.resolve_notice``): the block is
+    enabled and valid, and the entry it resolves for ``session_reminder``
+    (its own, else ``default``) is ``immediate`` with a ``backoff`` the
+    resolver counts as applied (:data:`delivery_strategy.APPLIED_BACKOFF_KINDS`).
+    A block that does not validate is the default (no backoff), as on the
+    delivery path. The values are returned as written, so an absent ``base``
+    still means "each source starts from its own interval".
     """
-    delivery = (cfg or {}).get("notice_delivery")
-    if not isinstance(delivery, dict) or delivery.get("enabled") is not True:
+    raw = (cfg or {}).get("notice_delivery")
+    if not isinstance(raw, dict):
         return {}
-    kinds = delivery.get("kinds")
-    entry = kinds.get("session_reminder") if isinstance(kinds, dict) else None
-    if not isinstance(entry, dict) or entry.get("mode") == "observe":
+    try:
+        block = delivery_strategy.normalize_notice_delivery(raw)
+    except delivery_strategy.StrategyError:
+        return {}
+    res = delivery_strategy.resolve_notice(KIND, block)
+    if res.forced or res.fallback or res.strategy != "immediate":
+        return {}
+    kinds = raw.get("kinds") if isinstance(raw.get("kinds"), dict) else {}
+    entry = kinds.get(KIND) or kinds.get("default")
+    if isinstance(entry, str) or not isinstance(entry, dict) or not entry.get("backoff"):
         return {}
     return entry
 
