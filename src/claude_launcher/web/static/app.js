@@ -6747,12 +6747,13 @@ async function refreshSessions(options) {
       ...sessionsCache.filter((s) =>
         !incomingNames.has(s.name) && !matchesPollState(s)),
     ];
-    // The poll is where a session's state arrives — a hold, a pause, a wake —
-    // and the render budget reads exactly that state (sessionNotDrawing).
-    // Without this line a session that went to sleep kept its windows live,
-    // and the ones it woke with stayed badged, until the reader touched a
-    // window: every other caller of syncRenderBudget is a window or a press
-    // (claunch-arhf5.3 review).
+    // The poll is where a session's state arrives — a hold, a pause, a wake.
+    // The budget is re-read here too, because the poll is the only caller that
+    // fires on its own: every other caller of syncRenderBudget is a window or
+    // a press. What the poll changes is not the state's effect on the budget
+    // (a session's state does not narrow it, claunch-gptzz.1) but which
+    // windows are up — a session that ended closed its windows, and the freed
+    // slots wait for whoever opens next (claunch-arhf5.3 review).
     if (typeof syncRenderBudget === "function") syncRenderBudget();
     // The canvas draws its tiles' states from this very list, so it is
     // repainted by the poll that refreshes it rather than by a request of its
@@ -32482,9 +32483,10 @@ function dockFromFloat(kind) {
    promote a suspended one either — only the next window that opens takes
    the free slot.
 
-   A session that is held, paused or waiting to come back is not drawing
-   anything, so its windows cost no slot: they are suspended and the budget
-   is left to the sessions that are actually on screen. */
+   A session's state does not enter the budget. A held or paused session's
+   windows cost a slot like any other session's; excluding them let that state
+   suspend every window of the session, and a press could not keep one up —
+   the next poll closed it again (claunch-gptzz.1). */
 const RENDER_BUDGET_DEFAULT = FloatPool.BUDGET_DEFAULT;
 const RENDER_BUDGET_MIN = FloatPool.BUDGET_MIN;
 /* A budget is a window count, not a channel one, but a page cannot carry
@@ -32502,18 +32504,6 @@ function clampBudget(n) { return FloatPool.clampBudget(n); }
 function renderBudgetFor(name) {
   const lay = name ? sessLayoutFor(name) : null;
   return clampBudget(lay && lay.budget != null ? lay.budget : RENDER_BUDGET_DEFAULT);
-}
-
-/* A session that is not drawing: `hold`, `paused` and `delayed` all mean the
-   process is not running (sessionCategory reads the rail's own record), so
-   its windows are excluded from the budget rather than counted at their
-   expense. */
-function sessionNotDrawing(name) {
-  if (typeof sessionsCache === "undefined" || !Array.isArray(sessionsCache)) return false;
-  const rec = sessionsCache.find((s) => s && s.name === name);
-  if (!rec) return false;
-  const cat = typeof sessionCategory === "function" ? sessionCategory(rec) : "";
-  return cat === "hold" || cat === "paused" || cat === "delayed";
 }
 
 function floatWinKeyOf(node) {
@@ -32623,19 +32613,14 @@ function resumeFloatWin(key) { return FloatPool.resume(key); }
 /* Put the whole canvas in line with the budget: prune the order, then
    suspend what must give up its slot and leave the rest alone. A window the
    reader suspended by ignoring it is never resumed here — a press is the only
-   thing that brings one back. The exception is the windows a sleeping session
-   took down with it: those were suspended because the session was not
-   drawing, so they come back when it is (closing the reason closes them).
-   The pool holds the order, the sets and the LRU rule; this file says which
-   surface is on screen, which session it shows and whether that session is
-   drawing. */
+   thing that brings one back. The pool holds the order, the sets and the LRU
+   rule; this file says which surface is on screen and what its budget is.
+   A session's state plays no part: a held or paused session's windows cost a
+   slot like any other session's (claunch-gptzz.1). */
 function syncRenderBudget() {
   FloatPool.setActive(floatCanvasOn());
   const name = currentName;
-  FloatPool.sync({
-    budget: renderBudgetFor(name),
-    sleeping: sessionNotDrawing(name),
-  });
+  FloatPool.sync({ budget: renderBudgetFor(name) });
   // The pill is the canvas's own readout: with no canvas on screen there is
   // nothing to say, and the numbers hold still between polls.
   if (floatCanvasOn()) paintBudgetReadout();

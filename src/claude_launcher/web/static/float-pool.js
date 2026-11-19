@@ -60,12 +60,13 @@ globalThis.FloatPool = (() => {
     const members = new Map();   // key -> member {key, node, suspend, resume, paint, session}
     const order = [];            // keys, most recently used first; open keys only
     const suspended = new Set();
-    // The subset a sleeping session took down: they come back when the session
-    // draws again, not on a press.
-    const sleepSuspended = new Set();
     let z = Z_MIN;               // last rank handed out; higher is nearer the reader
     let active = true;           // is the surface that owns these windows on screen
     let syncing = false;         // apply() is running; resume()'s sync is a no-op
+    // The last budget a caller named. A press resumes one window and must take
+    // its slot under the same number the surface last drew with — reading the
+    // default instead would raise a budget the reader had lowered.
+    let budget = BUDGET_DEFAULT;
     let hooks = {rankOf: null};  // rankOf(node) -> the z the node paints at now
 
   /* What the pool cannot know: how to read a node's current rank (only the
@@ -94,7 +95,6 @@ globalThis.FloatPool = (() => {
      coming back on the canvas (it closed), so nothing may start drawing. */
   function forget(key) {
     suspended.delete(key);
-    sleepSuspended.delete(key);
     const at = order.indexOf(key);
     if (at >= 0) order.splice(at, 1);
   }
@@ -109,7 +109,6 @@ globalThis.FloatPool = (() => {
     const at = order.indexOf(from);
     if (at >= 0) order[at] = to;
     if (suspended.delete(from)) suspended.add(to);
-    if (sleepSuspended.delete(from)) sleepSuspended.add(to);
     return true;
   }
 
@@ -199,14 +198,15 @@ globalThis.FloatPool = (() => {
     const n = m && m.node;
     if (!n || !suspended.has(key)) return false;
     suspended.delete(key);
-    sleepSuspended.delete(key);
     if (n.classList) n.classList.remove(SUSPENDED_CLASS);
     if (n.removeAttribute) n.removeAttribute("aria-busy");
     if (typeof m.paint === "function") m.paint(false);
     touch(key);
     if (typeof m.resume === "function") m.resume();
     // The window draws again, so the budget has one more claimant: someone
-    // else gives up the slot (the one touched longest ago).
+    // else gives up the slot (the one touched longest ago). No budget is named
+    // here — the pool re-applies the number it last drew with, so a press never
+    // widens a budget the reader lowered (claunch-gptzz.1).
     sync();
     return true;
   }
@@ -214,41 +214,36 @@ globalThis.FloatPool = (() => {
   /* Put the whole canvas in line with the budget: prune the order, then
      suspend what must give up its slot and leave the rest alone. A window the
      reader suspended by ignoring it is never resumed here — a press is the
-     only thing that brings one back. The exception is the windows a sleeping
-     session took down with it: those were suspended because the session was
-     not drawing, so they come back when it is. */
+     only thing that brings one back.
+
+     No session state enters this. A held, paused or delayed session's windows
+     are counted like any other window's (claunch-gptzz.1): excluding them let
+     the state take every window of a session down, and a press could not keep
+     one up — the next poll closed it again. */
   function apply(opts) {
     const open = openKeys();
     const live = new Set(open);
     for (const key of [...suspended]) if (!live.has(key)) suspended.delete(key);
-    for (const key of [...sleepSuspended]) if (!live.has(key)) sleepSuspended.delete(key);
     for (let i = order.length - 1; i >= 0; i--) if (!live.has(order[i])) order.splice(i, 1);
     for (const key of open) if (order.indexOf(key) < 0) order.push(key);
 
-    if (!active) return {open: 0, live: 0, budget: 0, sleeping: false};
-    const sleeping = !!opts.sleeping;
-    if (!sleeping) {
-      for (const key of [...sleepSuspended]) {
-        sleepSuspended.delete(key);
-        resume(key);
-      }
-    }
-    const budget = sleeping ? 0 : clampBudget(opts.budget);
+    if (!active) return {open: 0, live: 0, budget: 0};
+    // A caller that names no budget (a press resuming one window) keeps the
+    // number the surface last drew with. Falling back to the default here
+    // would raise a budget the reader had lowered.
+    budget = clampBudget(opts.budget != null ? opts.budget : budget);
     // An open window with no slot that is not yet suspended is either one that
-    // just opened or one whose session just went to sleep: it draws while
-    // there is room and gives up when there is not. What gives up its slot is
-    // the window the reader touched longest ago — never the one they just
-    // pressed, which is at the front of the order.
+    // just opened or one whose surface just came back: it draws while there is
+    // room and gives up when there is not. What gives up its slot is the
+    // window the reader touched longest ago — never the one they just pressed,
+    // which is at the front of the order.
     let drawing = open.filter((k) => !suspended.has(k)).length;
     for (const key of [...order].reverse()) {
       if (drawing <= budget) break;
       if (suspended.has(key)) continue;
-      if (suspend(key)) {
-        drawing -= 1;
-        if (sleeping) sleepSuspended.add(key);
-      }
+      if (suspend(key)) drawing -= 1;
     }
-    return {open: open.length, live: drawing, budget, sleeping};
+    return {open: open.length, live: drawing, budget};
   }
 
   function sync(opts) {
