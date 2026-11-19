@@ -1700,6 +1700,80 @@ def test_a_direct_scope_goes_through_the_same_candidate_test(repo):
     assert _integrate(b, repo, "true")["result"] == "merged"
 
 
+def _worker_in_dir(repo):
+    """The worker's result is one file under ``src/dodge/`` (on top of b.txt)."""
+    git(repo["main"], "checkout", "-q", "worker")
+    (repo["main"] / "src" / "dodge").mkdir(parents=True)
+    repo["worker"] = commit(repo["main"], "src/dodge/x.py", "worker adds src/dodge/x.py")
+    git(repo["main"], "checkout", "-q", "master")
+
+
+@pytest.mark.parametrize("entry", ["src/dodge", "src/dodge/", "src/dodge/**"])
+def test_a_direct_scopes_directory_entry_holds_the_files_beneath_it(repo, entry):
+    """The request names files *or directories* (--paths). A directory entry,
+    with or without a trailing slash, holds every file beneath it: integrate
+    merges a result inside it, and a file beside it is still outside."""
+    _worker_in_dir(repo)
+    b = milestone_board()
+    _direct_s1(b, f"b.txt, {entry}")
+    milestone.assign(b, NAME, "s1", "w1")
+    assert _integrate(b, repo, "true")["result"] == "merged"
+
+
+def test_a_directory_entry_does_not_hold_a_sibling_with_the_same_prefix(repo):
+    """``src/dodge`` holds ``src/dodge/x.py`` and not ``src/dodgeball.py``."""
+    b = milestone_board()
+    _direct_s1(b, "src/dodge")
+    assert milestone.direct_outside(b, "s1", str(repo["main"]), repo["base"],
+                                    repo["worker"]) == ["b.txt"]
+
+
+@pytest.mark.parametrize("path, entry, held", [
+    # a directory
+    ("src/a/x.py", "src/a", True),
+    ("src/a/deep/y.py", "src/a", True),
+    # a directory with a trailing slash
+    ("src/a/x.py", "src/a/", True),
+    # a sibling that only shares the name's start
+    ("src/ab/x.py", "src/a", False),
+    ("src/ab.py", "src/a", False),
+    ("src/ab/x.py", "src/a/", False),
+    # a file, exactly
+    ("src/a.py", "src/a.py", True),
+    ("src/a.pyc", "src/a.py", False),
+    ("src/a.py/x", "src/a.py", True),  # the entry is then a directory by that name
+    # a path with ..
+    ("src/a/../b.py", "src/a", False),
+    ("src/a/../b.py", "src/b.py", True),
+    ("src/a/../a/x.py", "src/a", True),
+    ("../src/a/x.py", "src/a", False),
+    ("src/a/x.py", "src/b/../a", True),
+    # globs keep their meaning
+    ("src/a/x.py", "src/a/*", True),
+    ("src/a/d/x.py", "src/a/*", False),
+    ("src/a/d/x.py", "src/a/**", True),
+])
+def test_an_allowlist_entry_covers_by_path_shape(path, entry, held):
+    assert milestone._covers(path, entry) is held
+    # Read both ways: a recorded directory holds a listed file just the same.
+    assert milestone._covers(entry, path) is held
+
+
+def test_a_direct_scopes_directory_entry_overlaps_a_file_beneath_it():
+    """outside: another scope wanting a file under the direct scope's
+    directory is an overlap -- and a recorded directory overlaps a file."""
+    b = milestone_board()
+    key = _open(b)["key"]
+    scope = _in(b, key, paths=["Source/Dodge/"])["scope"]
+    milestone.assign(b, NAME, scope, "w9")
+    milestone.assign(b, NAME, "s1", "w1", concurrency=2)
+    b.comment("s1", "DESIGN run.a @ " + "a" * 40 + "\n허용 파일: Source/Other.cpp")
+    out = milestone.outside(b, NAME, "s1", ["Source/Dodge/Roll.cpp"], "need it",
+                            excluded=["Content/**"])
+    assert out["result"] == "overlap" and out["overlaps"][0]["scope"] == scope
+    assert milestone._covers("Source/Dodge", "Source/Dodge/Roll.cpp")
+
+
 def test_a_scope_added_by_a_request_after_the_confirm_request_makes_it_stale(repo):
     """The confirm was asked at h1; an in-scope request then becomes a scope.
     The check reads scopes-open, and once that scope lands at h2 the h1

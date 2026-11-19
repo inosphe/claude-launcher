@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -709,8 +710,30 @@ def _matches(path: str, glob: str) -> bool:
     return bool(glob_re(_path(glob)).match(path))
 
 
+def _under(path: str, entry: str) -> bool:
+    """``path`` lies beneath ``entry`` read as a directory (``src/foo`` and
+    ``src/foo/`` both hold ``src/foo/x.py``). A glob entry is left to
+    :func:`_matches`; a file entry holds nothing beneath it, so the prefix
+    never fires for it."""
+    head = entry.rstrip("/")
+    return bool(head) and not any(c in head for c in "*?[") and path.startswith(head + "/")
+
+
 def _covers(path: str, entry: str) -> bool:
-    return path == entry or _matches(path, entry) or _matches(entry, path)
+    """Does an allowlist ``entry`` (a file, a directory or a glob) hold
+    ``path``, or ``path`` (itself possibly a directory) hold ``entry``? Read
+    both ways because :func:`outside` and :func:`allowlist_check` compare two
+    recorded lists, either of which may name a directory."""
+    path, entry = _normal(path), _normal(entry)
+    return (path == entry or _matches(path, entry) or _matches(entry, path)
+            or _under(path, entry) or _under(entry, path))
+
+
+def _normal(p: str) -> str:
+    """``src/a/../b.py`` is ``src/b.py``: a ``..`` must not carry a path out
+    of a directory entry it only names as a prefix. A path that climbs above
+    the repository keeps its leading ``..`` and so matches no entry."""
+    return posixpath.normpath(p) if p else p
 
 
 def _designed(board, scope: str) -> bool:
@@ -1457,7 +1480,7 @@ def confirm_request(board, name: str, key: str, verdict: str, *, title: str = ""
         scope = found[0]
     else:
         checks = [r["id"] for r in children(board, name, epic) if is_check(r)]
-        head = (title or rec["text"].splitlines()[0] if rec["text"] else key).strip()[:80]
+        head = (title or (rec["text"].splitlines()[0] if rec["text"] else key)).strip()[:80]
         scope = board.create(
             f"추가 요청: {head}", parent=epic,
             labels=[f"spec:{name}", LABEL_DIRECT, f"request:{key}"],

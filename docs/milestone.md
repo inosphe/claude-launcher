@@ -405,7 +405,7 @@ already m`, 오류 응답이면 `MILESTONE FREEZE REFUSED: HTTP <코드>` 를 �
 
 gds6 R4 의 범위 sz-l86.1 은 회피(dodge) 입력 바인딩이 패킷 허용 파일 밖의
 `MasterCharacter.cpp` 에 있어 partial 로 멈췄다(th-0eeefa, th-1a6429 m-8db08c13 의 제안 1·3·4).
-`integrate` 는 허용 파일을 검사하지 않는다. 허용 파일은 워커의 약속이었고, 그 밖의 파일이
+`integrate` 는 허용 파일을 검사하지 않는다(그 뒤 직접 범위만 예외가 됐다 — 11절, claunch-pirmt). 허용 파일은 워커의 약속이었고, 그 밖의 파일이
 필요할 때의 규칙이 없었다.
 
 | 항목 | 규칙 |
@@ -413,7 +413,7 @@ gds6 R4 의 범위 sz-l86.1 은 회피(dodge) 입력 바인딩이 패킷 허용 
 | 허용 파일 기록 | scope 런의 `DESIGN` 코멘트가 패킷의 「허용 파일: …」 줄을 그대로 싣는다. `OUTSIDE ALLOWLIST` 코멘트의 경로도 그 범위의 허용 파일로 센다(`milestone.allowlist_of`) |
 | 허용 파일 밖 수정 | 워커가 고치기 전에 `outside` 를 부른다. 경로가 excluded_globs 에 걸리면 `excluded`, 배정되고 닫히지 않은(미룸 제외) 다른 범위의 허용 파일과 겹치면(같은 경로나 glob 일치) `overlap`, 그런 범위 가운데 아직 `DESIGN` 코멘트가 없는 것이 있으면(허용 파일을 모른다) `pending`, 에픽 planner 에 `excluded_globs` 가 없고 `--excluded` 도 없으면 `unknown` 이다. 넷 다 아니면 `recorded` — 코멘트를 남기고 워커가 진행한다. 나머지 넷은 아무것도 쓰지 않고, 워커가 스케줄러에게 보내면 스케줄러가 hold 하고 묻는다 |
 | 반대 방향 | 나중에 설계된 범위의 패킷이 다른 범위가 이미 `OUTSIDE ALLOWLIST` 로 기록한 파일을 허용 파일로 실을 수 있다. 그 범위의 워커는 자기 허용 파일에 `outside` 를 부르지 않으므로, scope 런의 design 이 `DESIGN` 코멘트 뒤 `outside --check` 를 부른다. `overlap` 이면 구현하지 않고 스케줄러가 hold 한다 |
-| glob 규칙 | excluded_globs 의 정본은 gds6 issue-gen 의 `globToRe`(`src/scan.ts`)다. `milestone.glob_re` 가 같은 변환이다: `**/` 는 0개 이상의 디렉터리(루트 포함), `**` 는 아무 문자열, `*` 는 `/` 를 넘지 않는다. 그래서 `**/Generated/**` 는 루트의 `Generated/a.h` 에도 걸리고 `Source/*.h` 는 `Source/Game/a.h` 에 걸리지 않는다. 허용 파일 겹침 판정도 같은 규칙을 쓴다 |
+| glob 규칙 | excluded_globs 의 정본은 gds6 issue-gen 의 `globToRe`(`src/scan.ts`)다. `milestone.glob_re` 가 같은 변환이다: `**/` 는 0개 이상의 디렉터리(루트 포함), `**` 는 아무 문자열, `*` 는 `/` 를 넘지 않는다. 그래서 `**/Generated/**` 는 루트의 `Generated/a.h` 에도 걸리고 `Source/*.h` 는 `Source/Game/a.h` 에 걸리지 않는다. 허용 파일 겹침 판정도 같은 규칙을 쓴다. 그 위에 glob 이 아닌 항목은 디렉터리로도 읽는다: `src/a` 와 `src/a/` 는 `src/a/x.py` 를 덮고 이름 앞부분만 같은 `src/ab/x.py` 는 덮지 않는다. 비교 전에 `..` 를 접으므로 `src/a/../b.py` 는 `src/b.py` 다(`milestone._covers`, claunch-pirmt 검수) |
 | excluded_globs 의 출처 | 계획 도구 workspace 스캔 규칙의 `excluded_globs` 다. claunch 는 그 값을 계획 도구에서 읽지 않으므로 사람이 에픽에 `planner --set excluded_globs=<glob, ...>` 로 기록한다. 비어 있음은 `none` 으로 적는다 |
 | partial 사유 | 기능 미완(패킷의 일감·완료 정의 가운데 구현하지 못한 것)만 `partial` 이다. 검증 환경 제한(워커 머신에 cmake·MSVC 없음)은 `unverified` 로 보고하고 hold 없이 병합된다. `MILESTONE MERGED` 코멘트의 `- unverified:` 줄을 엔진 빌드 단계가 확인한다 |
 | hold 카드 | 스케줄러의 thread_ask 는 권장안 한 줄과 「(권장)」 선택지를 첫 번째에 두고, 선택지마다 실행 주체(스케줄러·워커·사람)와 할 일을 적는다. 「후속 이슈로 분리」는 스케줄러가 후속 범위 생성(`beads create --parent <에픽>`), 확인 chore 의 의존 추가, hold 해제, `--partial` 없는 integrate 로 범위 종료까지 한다 |

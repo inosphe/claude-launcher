@@ -175,7 +175,8 @@ nodes:
       · 허용 파일 밖 파일(패킷의 「허용 파일」에 없는 파일)을 고쳐야 하면, 고치기
         전에 `claunch milestone outside ${params.issue} --spec ${params.spec} --paths
         <파일...> --reason "<이 범위에 왜 필요한가>" --json` 을 부른다. integrate 는
-        허용 파일을 검사하지 않으므로 이 명령이 그 판정이다(claunch-84jf1, gds6
+        패킷이 있는 범위의 허용 파일을 검사하지 않으므로(직접 범위만 검사한다) 이
+        명령이 그 판정이다(claunch-84jf1, gds6
         sz-l86.1: 회피 입력 바인딩이 허용 파일 밖 MasterCharacter.cpp 에 있어 범위가
         partial 로 멈췄다).
         - recorded: excluded_globs 에 걸리지 않고 다른 진행 중 범위의 허용 파일과
