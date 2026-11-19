@@ -67,7 +67,18 @@
    clears a reminder, Show card ends one, and a reminder whose request
    settles is forgotten with it — and the one-second tick that carries it
    writes nothing while nothing is due, which is the cost contract
-   claunch-qnq1c. */
+   claunch-qnq1c.
+
+   A deleted request stays deleted on every browser of the daemon
+   (claunch-nc3lk): × files `gate:<kind>:<id>` with `deleted: true` on the
+   notice sync, and a browser that pressed nothing takes the card, the bell
+   count and the history row down from that answer alone — the gap
+   claunch-hdlfs left open, when the delete lived in one browser's
+   localStorage and a second browser put the card back. The panel lists such
+   a request under "Deleted, still waiting" with a Restore press that brings
+   it back in that browser only (the daemon's flag goes one way), and a later
+   delete wins over a restore. The local delete set is stamped and expires
+   after a week, or past four hundred entries, oldest first. */
 const fs = require("fs");
 const path = require("path");
 const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web",
@@ -315,6 +326,14 @@ function build(opts) {
     " noticeClocksPaint," +
     " noticeCardAdd, noticeFlipRead, noticeFlipMove, noticeNewerFirst," +
     " noticePanelTabSet, noticeCriteriaOf," +
+    // A delete shared by every browser of the daemon (claunch-nc3lk): the
+    // record the daemon answers with, what this page does with it, and the
+    // local set's expiry.
+    " noticeSyncApply, gateIsDeleted, gateDelete, gateRestore," +
+    " noticeDeletedPrune, gateDeletedAt," +
+    " get gateDeletedRemote() { return [...gateDeletedRemote]; }," +
+    " get gateDeletedIds() { return [...gateDeletedIds]; }," +
+    " get gateRestoredIds() { return [...gateRestoredIds]; }," +
     " get noticePanelTab() { return noticePanelTab; }," +
     " mk: (cls, text) => el(\"div\", cls, text)," +
     " get cards() { return [...notices.keys()]; }};"
@@ -363,8 +382,8 @@ function build(opts) {
 }
 
 /* The daemon's notice store (daemon/notice_sync.py), its rules only:
-   dismissed goes one way, a read change made against an older base than
-   the stored read is refused and the stored record comes back. */
+   dismissed and deleted each go one way, a read change made against an older
+   base than the stored read is refused and the stored record comes back. */
 function fakeNoticeDaemon() {
   const d = { epoch: "e1", seq: 0, records: new Map(), bodies: [], down: false, missing: false };
   d.sync = (body) => {
@@ -372,10 +391,11 @@ function fakeNoticeDaemon() {
     const conflicts = [];
     for (const ch of body.changes || []) {
       const rec = d.records.get(ch.id) ||
-        { id: ch.id, read: null, read_seq: 0, dismissed: false, seq: 0 };
+        { id: ch.id, read: null, read_seq: 0, dismissed: false, deleted: false, seq: 0 };
       let moved = false;
       let readMoved = false;
       if (ch.dismissed && !rec.dismissed) { rec.dismissed = true; moved = true; }
+      if (ch.deleted && !rec.deleted) { rec.deleted = true; moved = true; }
       if ("read" in ch && rec.read !== ch.read) {
         if (rec.read !== null && rec.read_seq > (ch.base || 0)) conflicts.push({ ...rec });
         else { rec.read = ch.read; moved = readMoved = true; }
@@ -1330,6 +1350,118 @@ function gotoRec(rec) {
     check("panel Delete removes the request without a response", reloaded.waitingBadge() === 0 &&
       reloaded.badge() === "" && reloaded.apiBodies.length === 0 && !reloaded.loc.hash,
       [reloaded.panel(), reloaded.apiBodies, reloaded.loc.hash]);
+  }
+  {
+    // A delete is one decision every browser of this daemon shares
+    // (claunch-nc3lk). The browser that presses it files the request under
+    // `gate:<kind>:<id>`; every other browser on the same daemon takes its
+    // card, bell and panel row down from the daemon's own answer, and the
+    // panel offers the one press that brings the row back here.
+    const daemon = fakeNoticeDaemon();
+    const rec = { id: "ask2-shared", session: "s8", cwd: "/w/s8", scope: "s8", version: 2,
+      kind: "ask", label: "coding-approval", prompt: "start?",
+      presses: [{ label: "approve", path: "/api/cflow2/approve", body: { decision: "approve" } }] };
+    const browsers = () => {
+      const made = [build({ daemon }), build({ daemon })];
+      for (const w of made) {
+        w.api.qaNoticeSync({});
+        w.api.threadNoticeSync({ s1: { open: 0, agent_seq: 1, replies: [] } });
+        w.api.runGateSync([rec], []);
+      }
+      return made;
+    };
+    const [a, b] = browsers();
+    check("both browsers of the daemon put up the gate card",
+      a.strip().length === 1 && b.strip().length === 1, [a.said(), b.said()]);
+    const close = a.nodes.notices.querySelector(".notice-close");
+    if (close) close.click();
+    check("the press is queued under the pair both browsers key the card by",
+      a.api.noticeSync.out.has("gate:ask:ask2-shared"), [...a.api.noticeSync.out]);
+    await a.api.noticeSyncTick();
+    check("the delete reaches the daemon as a one-way flag",
+      daemon.records.get("gate:ask:ask2-shared") &&
+        daemon.records.get("gate:ask:ask2-shared").deleted === true,
+      [...daemon.records].map(([k, v]) => [k, v]));
+    check("the sending browser keeps its local copy as a second witness",
+      a.api.gateDeletedIds.includes("ask:ask2-shared"), a.api.gateDeletedIds);
+    check("and stops chasing a send the daemon confirmed",
+      !a.api.noticeSync.out.has("gate:ask:ask2-shared"), [...a.api.noticeSync.out]);
+    check("a delete never answers the gate",
+      !a.apiCalls.some((p) => /approve|select|move\/resolve|extend/.test(p)) && !a.loc.hash,
+      [a.apiCalls, a.loc.hash]);
+
+    check("the other browser still shows the card until its own poll",
+      b.strip().length === 1, b.said());
+    await b.api.noticeSyncTick();
+    check("the daemon's record takes the card down in the other browser",
+      b.strip().length === 0 && b.badge() === "", [b.said(), b.badge()]);
+    check("without this browser deleting anything itself",
+      b.api.gateDeletedIds.length === 0 && b.api.gateRestoredIds.length === 0,
+      [b.api.gateDeletedIds, b.api.gateRestoredIds]);
+    check("the delete is read off the daemon, not guessed from an absence",
+      b.api.gateDeletedRemote.includes("gate:ask:ask2-shared"), b.api.gateDeletedRemote);
+    check("the other browser's history row goes too",
+      !b.api.noticeHistory.some((e) => e.gate && e.gate.rid === rec.id), b.api.noticeHistory);
+
+    b.api.noticePanelToggle(true);
+    // The panel opens on History when nothing counts as waiting (every
+    // request here is deleted); the section lives under the Waiting tab.
+    b.api.noticePanelTabSet("waiting");
+    b.api.noticePanelPaint();
+    check("its panel lists the request as deleted, not as waiting",
+      /Deleted, still waiting \(1\)/.test(b.panel()) && b.waitingBadge() === 0,
+      [b.panel(), b.waitingBadge()]);
+    const restore = b.press(b.nodes["notice-panel-body"], "Restore");
+    check("the deleted row offers the one press that brings it back", !!restore, b.panel());
+    if (restore) restore.click();
+    check("Restore brings the request back in this browser alone",
+      b.api.gateIsDeleted("ask", "ask2-shared") === false &&
+        b.api.gateRestoredIds.includes("ask:ask2-shared") &&
+        !b.api.gateDeletedRemote.includes("gate:ask:ask2-shared"),
+      [b.api.gateDeletedIds, b.api.gateDeletedRemote, b.api.gateRestoredIds]);
+    check("and the row is out of the deleted section now",
+      !/Deleted, still waiting/.test(b.panel()), b.panel());
+    // The daemon's flag is one way, so it keeps answering with `deleted` for
+    // this request (a page whose epoch changed reads every record again). The
+    // restore is this browser's standing override against exactly that.
+    b.api.runGateSync([rec], []);
+    b.api.noticeSyncApply([{ id: "gate:ask:ask2-shared", read: null, read_seq: 0,
+      dismissed: false, deleted: true, seq: 99, at: "t" }]);
+    check("a restored request stays back when the daemon says it again",
+      b.api.gateIsDeleted("ask", "ask2-shared") === false && b.strip().length === 1,
+      [b.api.gateDeletedRemote, b.said()]);
+    check("the restored pair is remembered for the next load",
+      JSON.parse(b.storage.getItem("claunch.noticeRestored")).includes("ask:ask2-shared"),
+      b.storage.getItem("claunch.noticeRestored"));
+    // Deleting it again is the newer press, so the restore must not outrank it.
+    b.api.gateDelete("ask", "ask2-shared");
+    check("deleting a restored request again wins over the restore",
+      b.api.gateIsDeleted("ask", "ask2-shared") === true &&
+        !b.api.gateRestoredIds.includes("ask:ask2-shared"),
+      [b.api.gateRestoredIds, b.api.gateDeletedIds]);
+
+    // The local set keeps the card away between polls, and has a life of its
+    // own: past the TTL it is dropped. The daemon's record is what still
+    // answers after that, so nothing comes back on this page either.
+    const w = build();
+    w.api.gateDelete("ask", "ask2-old");
+    const stamped = w.api.gateDeletedAt.get("ask:ask2-old");
+    check("a delete is stamped with when it was made", Number.isFinite(stamped), stamped);
+    w.clock.at = stamped + 6 * 24 * 3600 * 1000;
+    check("a delete younger than a week is kept", !w.api.noticeDeletedPrune() &&
+      w.api.gateIsDeleted("ask", "ask2-old"), w.clock.at - stamped);
+    w.clock.at = stamped + 8 * 24 * 3600 * 1000;
+    check("a delete older than a week is forgotten",
+      w.api.noticeDeletedPrune() && !w.api.gateIsDeleted("ask", "ask2-old"),
+      w.clock.at - stamped);
+
+    const capped = build();
+    for (let i = 0; i < 405; i += 1) capped.api.gateDelete("ask", `ask2-${i}`);
+    capped.api.noticeDeletedPrune();
+    check("the local set stops at its cap, dropping the oldest first",
+      capped.api.gateDeletedAt.size === 400 &&
+        !capped.api.gateIsDeleted("ask", "ask2-0") &&
+        capped.api.gateIsDeleted("ask", "ask2-404"), capped.api.gateDeletedAt.size);
   }
   {
     // a press whose answer needs text opens an input box on the card

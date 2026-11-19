@@ -246,3 +246,94 @@ def test_malformed_standing_is_refused(tmp_path, bad):
     s = _store(tmp_path)
     with pytest.raises(ValueError):
         s.sync({"epoch": "", "since": 0, "standing": bad})
+
+
+# --- deleted: a gate card taken out of every browser (claunch-nc3lk) --------
+
+
+def test_delete_reaches_another_browser(tmp_path):
+    s = _store(tmp_path)
+    first = s.sync({"epoch": "", "since": 0, "changes": []})
+    s.sync({"epoch": first["epoch"], "since": 0,
+            "changes": [{"id": "gate:ask:ask2-1", "deleted": True}]})
+    other = s.sync({"epoch": first["epoch"], "since": first["seq"], "changes": []})
+    rec = _rec(other["changes"], "gate:ask:ask2-1")
+    assert rec["deleted"] is True and rec["dismissed"] is False
+
+
+def test_deleted_only_goes_one_way(tmp_path):
+    """The daemon will not take a delete back: no browser can write the
+    one-way field off, so a restore is that browser's own override."""
+    s = _store(tmp_path)
+    s.apply([notice_sync.clean_change({"id": "gate:ask:a", "deleted": True})])
+    applied, conflicts = s.apply([notice_sync.clean_change({"id": "gate:ask:a", "deleted": False})])
+    assert applied == [] and conflicts == []
+    assert s.since(0)[0]["deleted"] is True
+
+
+def test_a_delete_and_a_dismiss_are_separate_flags(tmp_path):
+    s = _store(tmp_path)
+    s.apply([notice_sync.clean_change({"id": "gate:ask:a", "dismissed": True})])
+    s.apply([notice_sync.clean_change({"id": "gate:ask:a", "deleted": True})])
+    rec = s.since(0)[0]
+    assert rec["dismissed"] is True and rec["deleted"] is True
+
+
+def test_the_same_delete_twice_moves_nothing(tmp_path):
+    s = _store(tmp_path)
+    s.apply([notice_sync.clean_change({"id": "gate:ask:a", "deleted": True})])
+    seq = s.seq
+    applied, conflicts = s.apply([notice_sync.clean_change({"id": "gate:ask:a", "deleted": True})])
+    assert applied == [] and conflicts == [] and s.seq == seq
+
+
+def test_delete_survives_a_restart(tmp_path):
+    s = _store(tmp_path)
+    s.sync({"epoch": "", "since": 0, "changes": [{"id": "gate:ask:a", "deleted": True}]})
+    again = _store(tmp_path)
+    assert _rec(again.sync({"epoch": "", "since": 0})["changes"], "gate:ask:a")["deleted"] is True
+
+
+def test_the_route_carries_a_delete(tmp_path):
+    """The page sends the delete over `POST /api/notices/sync`; a browser
+    that pressed nothing reads it back from the same route."""
+    async def run():
+        app = web.Application()
+        notice_sync.install(app, _store(tmp_path))
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            resp = await client.post("/api/notices/sync", json={
+                "epoch": "", "since": 0,
+                "changes": [{"id": "gate:ask:ask2-9", "deleted": True}]})
+            assert resp.status == 200
+            first = await resp.json()
+            assert first["changes"][0]["deleted"] is True
+            resp = await client.post("/api/notices/sync", json={
+                "epoch": first["epoch"], "since": 0, "changes": []})
+            doc = await resp.json()
+            rec = _rec(doc["changes"], "gate:ask:ask2-9")
+            assert rec["deleted"] is True and rec["dismissed"] is False
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_file_from_before_deleted_still_loads(tmp_path):
+    """A record written before the field existed has none; it reads as not
+    deleted rather than as malformed."""
+    path = tmp_path / "notice-sync.json"
+    path.write_text(json.dumps({"epoch": "e1", "seq": 3, "records": {
+        "a": {"read": None, "read_seq": 0, "dismissed": True, "seq": 3, "at": ""}}}))
+    s = NoticeSyncStore(path)
+    rec = _rec(s.sync({"epoch": "e1", "since": 0})["changes"], "a")
+    assert rec["deleted"] is False and rec["dismissed"] is True
+
+
+@pytest.mark.parametrize("bad", [{"id": "a", "deleted": "yes"}, {"id": "a", "deleted": 1}])
+def test_a_non_bool_deleted_is_ignored_not_stored(tmp_path, bad):
+    """clean_change only takes an explicit true; anything else is not a
+    delete, which is how `dismissed` has always been read."""
+    ch = notice_sync.clean_change(bad)
+    assert "deleted" not in ch

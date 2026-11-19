@@ -24,7 +24,11 @@
    9. refs that name nothing waiting take no place under the cap: the
       newest waiting ones fill it (claunch-q9hod.1);
   10. the same when the list lands after the first answer: a quieted
-      request answered meanwhile takes no place (claunch-q9hod.1).
+      request answered meanwhile takes no place (claunch-q9hod.1);
+  11. a delete the daemon holds (claunch-nc3lk): a browser that pressed
+      nothing keeps the card down even with the request on the standing
+      list, the panel names it as deleted with a Restore press, and Restore
+      stands the card back up in this browser.
 
    The fixture holds /api/daemon, which is the answer boot() waits on: while
    it is held the page is in its loading window. */
@@ -41,6 +45,7 @@ const daemonWaiters = [];
 let syncHeld = false;
 const syncWaiters = [];
 let standing = [];          // what the fixture's sync answers; null: no field
+let deleted = [];           // `gate:<kind>:<id>` records the fixture answers as deleted
 const sent = [];            // standing changes the page posted
 function holdDaemon() { daemonHeld = true; daemonWaiters.length = 0; }
 function releaseDaemon() {
@@ -71,6 +76,11 @@ const server = http.createServer((req, res) => {
             for (const ch of body.standing || []) sent.push(ch);
           } catch { /* not JSON: nothing recorded */ }
           data = { epoch: "e1", seq: 0, changes: [], conflicts: [] };
+          if (deleted.length) {
+            data.seq = 1;
+            data.changes = deleted.map((id) => ({ id, read: null, read_seq: 0,
+              dismissed: false, deleted: true, seq: 1, at: "" }));
+          }
           if (standing !== null) data.standing = standing.map((ref) => ({ ref, at: "" }));
         }
         res.end(JSON.stringify(data));
@@ -276,6 +286,50 @@ const ask = (id) => ({
     await firstAnswer([ask("ask-a")]);
     await release();
     assert.equal(await known("ask-a"), false, "no list, no card for what was there");
+
+    // 11. a delete is the daemon's, so a browser that never pressed it keeps
+    //     the card away (claunch-nc3lk). This context has its own empty
+    //     localStorage: the only thing that can keep the card down is the
+    //     daemon's record. The standing list alone would put it back, so this
+    //     is the case the per-browser delete could not answer.
+    standing = ["gate:ask:ask-d1", "gate:ask:ask-d2"];
+    deleted = ["gate:ask:ask-d1"];
+    await load();
+    assert.equal(await page.evaluate(() => localStorage.getItem("claunch.noticeDeleted")), null,
+      "this browser has deleted nothing itself");
+    await listLoaded();
+    await firstAnswer([ask("ask-d1"), ask("ask-d2")]);
+    await release();
+    await page.waitForFunction(() => noticeSync.seq > 0 && !noticeSync.busy, null, { timeout: 10000 });
+    await settle();
+    await page.waitForTimeout(300);
+    assert.equal(await known("ask-d1"), false,
+      "a request deleted on the daemon builds no card here, standing list or not");
+    assert.equal(await known("ask-d2"), true, "the other standing request comes back as usual");
+    assert.equal(await page.evaluate(() => gateIsDeleted("ask", "ask-d1")), true,
+      "the daemon's delete is what says so");
+    assert.equal(await page.evaluate(() =>
+      noticeHistory.some(e => e.gate && e.gate.rid === "ask-d1")), false,
+      "and no history row was written for it");
+    const row = await page.evaluate(() => {
+      noticePanelToggle(true);
+      if (typeof noticePanelTabSet === "function") noticePanelTabSet("waiting");
+      noticePanelPaint();
+      const body = document.getElementById("notice-panel-body");
+      return (body && body.textContent) || "";
+    });
+    assert.ok(row.includes("Deleted, still waiting (1)"),
+      `the panel names it as deleted, not waiting (${row.replace(/\s+/g, " ").slice(0, 260)})`);
+    await page.evaluate(() => {
+      const press = [...document.querySelectorAll("#notice-panel-body button")]
+        .find(b => b.textContent.trim() === "Restore");
+      if (press) press.click();
+    });
+    await settle();
+    assert.equal(await page.evaluate(() => gateIsDeleted("ask", "ask-d1")), false,
+      "Restore brings it back in this browser");
+    assert.equal(await known("ask-d1"), true, "and the card stands again");
+    deleted = [];
 
     assert.deepEqual(errors, [], `no page errors: ${errors.join(" | ")}`);
     console.log("noticerestore_browser: ok");
