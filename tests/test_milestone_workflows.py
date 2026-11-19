@@ -82,7 +82,7 @@ def test_the_planner_is_called_over_http_and_never_through_planner_command():
 
 def test_the_scheduler_names_the_fixed_query_without_recursion():
     body = text("milestone-scheduler-v2")
-    assert "br ready --parent <에픽> --unassigned --type task" in body
+    assert "bd ready --parent <에픽> --unassigned --type task" in body
     assert "--recursive" not in body.replace("재귀 옵션", "")
     assert " ".join(milestone.ready_args("<에픽>")) in body.replace("\n#   ", " ")
 

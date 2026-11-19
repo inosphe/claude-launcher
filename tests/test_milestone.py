@@ -26,7 +26,7 @@ PLANNER = {"format": 1, "kind": "gds6", "server": "http://127.0.0.1:4317",
 
 class FakeBoard:
     """The methods :class:`milestone.CliBoard` has, over a dict. ``ready``
-    keeps what ``br ready --parent`` answers: direct children only."""
+    keeps what ``bd ready --parent`` answers: direct children only."""
 
     def __init__(self):
         self.rows = {}
