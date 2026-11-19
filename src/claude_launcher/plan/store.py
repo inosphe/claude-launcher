@@ -168,10 +168,19 @@ def _user_answered(node: Optional[dict]) -> bool:
 def _answered_error(ids: list) -> "PlanError":
     names = ", ".join(ids)
     return PlanError(
-        f"the user already answered decision {names}; this write changes its title, detail, options or "
-        "under and would set that answer aside. Keep its words exactly as plan_get returns them, or -- when "
-        "the question itself changed and the user must answer again -- reopen it on purpose: "
-        "plan_node(id=<id>, reopen=<what changed>, ...the new words).")
+        f"the user already answered decision {names}; this write changes its title, detail, options, "
+        "under or kind and would set that answer aside. Keep it a decision with its words exactly as "
+        "plan_get returns them, or -- when the question itself changed and the user must answer again -- "
+        "reopen it on purpose: plan_node(id=<id>, reopen=<what changed>, ...the new words).")
+
+
+def _dropped_error(ids: list) -> "PlanError":
+    names = ", ".join(ids)
+    return PlanError(
+        f"the user already answered decision {names}; this plan_set leaves it out (or gives it another id) "
+        "and would lose that answer without a trace. Send it back with the id and words plan_get returns. "
+        "To take it out on purpose, reopen it first -- plan_node(id=<id>, reopen=<why it goes>) moves the "
+        "answer to previous -- then leave it out of the next plan_set (claunch-uvs3q).")
 
 
 class PlanError(Exception):
@@ -432,7 +441,11 @@ class _Builder:
 
         A decision the user answered is noted in :attr:`answered` when its
         words change: the caller refuses that write unless it reopens the
-        decision on purpose (:func:`_user_answered`, claunch-qbrii)."""
+        decision on purpose (:func:`_user_answered`, claunch-qbrii). So is
+        one rewritten as another kind under the same id -- s7073's way round
+        the reword refusal was to turn it into a done step (claunch-uvs3q)."""
+        if old is not None and old["kind"] != node["kind"] and _user_answered(old):
+            self.answered.append(node["id"])
         if old is None or old["kind"] != node["kind"]:
             node["rev"] = 1
             node["result"] = None
@@ -763,6 +776,12 @@ class PlanStore:
                    "run": (before or {}).get("run"), "round": (before or {}).get("round")}
             if build.answered:
                 raise _answered_error(build.answered)
+            # An answered decision this write leaves out -- or sends under
+            # another id -- would go without even a ``previous``: refused
+            # like a reword; taking it out goes through reopen (claunch-uvs3q).
+            dropped = [n["id"] for n in _index(before).values() if _user_answered(n) and n["id"] not in build.ids]
+            if dropped:
+                raise _dropped_error(dropped)
             # A node carried from an earlier round that the user still owes
             # stays even when this write leaves it out.
             for old in (before or {}).get("closure") or []:
@@ -821,8 +840,9 @@ class PlanStore:
                                         f"options drop or reject; move it with plan_set first")
             if reason:
                 if not old.get("result") or old["kind"] not in (*CLOSURE_KINDS, "decision"):
-                    raise PlanError(f"node {node_id} has no settled result to reopen (only an answered decision, "
-                                    "a checked verify item or a disposed followup reopens)")
+                    raise PlanError(f"node {node_id} has no settled result to reopen (only an answered decision "
+                                    "-- the user's answer or your own default -- a checked verify item or a "
+                                    "disposed followup reopens)")
                 fresh["previous"] = old["result"]
                 fresh["result"] = None
                 fresh["rev"] = old["rev"] + 1

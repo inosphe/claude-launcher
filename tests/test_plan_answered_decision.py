@@ -112,3 +112,77 @@ def test_a_decision_under_rediscussion_is_rewritten_without_reopen(store):
     p = _set(store, res["plan"]["revision"], options=[A, B, {"label": "C", "effect": "e", "risk": "r"}])
     d1 = p["steps"][1]
     assert d1["result"] is None and d1["rev"] == 2
+
+
+# -- kind change, id change, leaving out (claunch-uvs3q) ----------------------
+
+def _unchanged(store, p):
+    after = store.get("s1")
+    assert after["revision"] == p["revision"]
+    d1 = after["steps"][1]
+    assert d1["kind"] == "decision" and d1["result"]["choice"] == "B" and d1["rev"] == 1
+    assert "previous" not in d1 and after["summary"]["waiting_decisions"] == 0
+
+
+def test_rewriting_an_answered_decision_as_a_done_step_is_refused(store):
+    """s7073's workaround: same id, kind: step, status done, the answer moved into detail."""
+    p = _answered(store)
+    with pytest.raises(P.PlanError) as exc:
+        store.set("s1", "s1", p["revision"], title="Ship X",
+                  steps=[{"id": "s1", "title": "read code"},
+                         {"id": "d1", "kind": "step", "title": "storage: B", "detail": "user chose B", "status": "done"}])
+    assert "d1" in str(exc.value) and "reopen" in str(exc.value)
+    _unchanged(store, p)
+
+
+def test_giving_an_answered_decision_another_id_is_refused(store):
+    p = _answered(store)
+    with pytest.raises(P.PlanError) as exc:
+        store.set("s1", "s1", p["revision"], title="Ship X",
+                  steps=[{"id": "s1", "title": "read code"}, {**_decision(), "id": "d-storage"}])
+    assert "d1" in str(exc.value) and "reopen" in str(exc.value)
+    _unchanged(store, p)
+
+
+def test_leaving_an_answered_decision_out_is_refused(store):
+    p = _answered(store)
+    with pytest.raises(P.PlanError) as exc:
+        store.set("s1", "s1", p["revision"], title="Ship X", steps=[{"id": "s1", "title": "read code"}])
+    assert "d1" in str(exc.value) and "reopen" in str(exc.value)
+    _unchanged(store, p)
+
+
+def test_dropping_the_step_that_holds_an_answered_decision_is_refused(store):
+    p = store.set("s1", "s1", 0, title="Ship X",
+                  steps=[{"id": "s1", "title": "phase", "children": [_decision()]}])
+    p = store.decide(P.USER, "s1", "d1", 1, choice="B")["plan"]
+    with pytest.raises(P.PlanError, match="d1"):
+        store.set("s1", "s1", p["revision"], title="Ship X", steps=[{"id": "s2", "title": "other"}])
+    assert store.get("s1")["revision"] == p["revision"]
+
+
+def test_a_reopened_decision_may_then_be_left_out(store):
+    _answered(store)
+    res = store.patch("s1", "s1", "d1", reopen="이 결정은 더 필요 없다")
+    p = store.set("s1", "s1", res["plan"]["revision"], title="Ship X", steps=[{"id": "s1", "title": "read code"}])
+    assert [n["id"] for n in p["steps"]] == ["s1"]
+
+
+def test_a_decision_holding_only_the_sessions_default_may_be_left_out(store):
+    p = _set(store, 0, options=[{**A, "default": True}, B])
+    p = store.set("s1", "s1", p["revision"], title="Ship X", steps=[{"id": "s1", "title": "read code"}])
+    assert [n["id"] for n in p["steps"]] == ["s1"]
+
+
+def test_reopen_takes_a_decision_answered_by_the_sessions_default(store):
+    """claunch-gh58z: the wording says so now; the behaviour was already this."""
+    _set(store, 0, options=[{**A, "default": True}, B])
+    d1 = store.patch("s1", "s1", "d1", reopen="사용자에게 직접 묻는다")["node"]
+    assert d1["result"] is None and d1["previous"]["by"] == "agent" and d1["reopened"]
+
+
+def test_reopen_error_names_the_default_too(store):
+    _set(store, 0)
+    with pytest.raises(P.PlanError) as exc:
+        store.patch("s1", "s1", "d1", reopen="why")
+    assert "own default" in str(exc.value)
