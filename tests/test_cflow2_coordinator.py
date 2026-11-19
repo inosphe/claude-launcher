@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import argparse
 import subprocess
-from types import SimpleNamespace
 
 import pytest
 
-from claude_launcher import cli_cflow2
+from claude_launcher import beads_db, cli_cflow2
 from claude_launcher.cflow2 import check, coordinator, frontend, layers, runtime
 from claude_launcher.cflow2.store import RunStore
 
@@ -336,16 +335,42 @@ def test_unavailable_board_never_passes(tmp_path, monkeypatch, failure):
 
 
 def test_missing_or_fallback_board_is_rejected_before_command(tmp_path, monkeypatch):
-    db = tmp_path / "board.db"
-    monkeypatch.setattr(coordinator.cli_beads, "resolve", lambda _: SimpleNamespace(
-        db_path=db, root_path=tmp_path))
+    board = str(tmp_path)
+    db = tmp_path / ".beads" / "beads.db"
+    monkeypatch.setattr(coordinator.cli_beads, "resolve", lambda _: beads_db.BoardRef(
+        name="board", db=str(db), root=board))
     with pytest.raises(coordinator.CheckError, match="existing beads"):
-        coordinator.read_issue(str(tmp_path), "job-A")
+        coordinator.read_issue(board, "job-A")
+    db.parent.mkdir(parents=True)
     db.touch()
-    monkeypatch.setattr(coordinator.cli_beads, "resolve", lambda _: SimpleNamespace(
-        db_path=db, root_path=tmp_path / "other"))
+    monkeypatch.setattr(coordinator.cli_beads, "resolve", lambda _: beads_db.BoardRef(
+        name="board", db=str(db), root=str(tmp_path / "other")))
     with pytest.raises(coordinator.CheckError, match="actual board root"):
-        coordinator.read_issue(str(tmp_path), "job-A")
+        coordinator.read_issue(board, "job-A")
+
+
+@pytest.mark.parametrize("layout", ["br-file", "bd-dir"])
+def test_board_root_accepts_both_on_disk_layouts(tmp_path, monkeypatch, layout):
+    """``br`` keeps a single ``beads.db`` file; ``bd`` keeps an
+    ``embeddeddolt`` directory and no file at all. Both are boards.
+
+    Recognizing only the file is what made every ``bd`` board read as
+    absent, and "absent" is the branch that refuses the run -- the board
+    here is a ``bd`` one, so a one-shape test cannot catch this
+    (claunch-v3d4i).
+    """
+    board = tmp_path / "repo"
+    db = board / ".beads" / "beads.db"
+    if layout == "br-file":
+        db.parent.mkdir(parents=True)
+        db.touch()
+    else:
+        (board / ".beads" / beads_db.DOLT_DIR_NAME).mkdir(parents=True)
+    assert db.is_file() == (layout == "br-file")   # the layouts really differ
+    monkeypatch.setattr(coordinator.cli_beads, "resolve", lambda _: beads_db.BoardRef(
+        name="repo", db=str(db), root=str(board)))
+    assert coordinator.board_root(str(board)) == str(board.resolve())
+
 
 
 def test_direct_probe_checks_repository_branch_and_clean_tree(tmp_path, monkeypatch):

@@ -3085,9 +3085,25 @@ def verify_env(r: Run, iid: str, node: Optional[ir.Node] = None,
     terminal that started it): the gates under ``tools/`` that resolve "my
     checkout" and "my report" from that name answered about no session, or
     the wrong one (claunch-2yiij.2). A probe has the same rule
-    (:func:`_probe_session`)."""
+    (:func:`_probe_session`).
+
+    The daemon's interpreter configuration stays with the daemon. A
+    free-threading build is started with ``PYTHON_GIL=0``, and a plain
+    (GIL) CPython refuses that variable during preinit -- before any of
+    this code runs -- so a verify that inherited it never started at all
+    (claunch-t9xko, claunch-jakfg). ``instance_manifest.engine_env`` takes
+    it out for the v1 verify and the v2 probe; this is the same rule for
+    cflow2's verify, which was the one caller left out (claunch-v3d4i)."""
     node = node or r.node_of(iid)
     env = dict(os.environ)
+    # The import stays inside the function, the way this module's other
+    # daemon reaches do (:func:`default_probe_runner`): importing it at
+    # module scope would make every ``cflow2`` user pay for a daemon module
+    # it never touches.
+    from ..daemon import instance_manifest
+
+    for _var in instance_manifest.INTERPRETER_ONLY_ENV:
+        env.pop(_var, None)
     env.update({
         "CFLOW2_RUN": str(r.state.get("run_id") or ""),
         "CFLOW2_NODE": node.label or node.id,
