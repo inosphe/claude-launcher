@@ -308,6 +308,48 @@ def _cmd_gds6(args) -> int:
                               lambda line: print(line, file=sys.stderr))
 
 
+@_run
+def _cmd_request(args) -> int:
+    """One user addition request (claunch-pirmt): ``open`` records it once,
+    ``confirm`` the requester's in/out answer (in: a direct scope, no gds6
+    frame), ``poll`` ends an unanswered one at the deadline, ``end`` cancels
+    or withdraws it, ``list`` reads them all."""
+    board = _board(args)
+    op = args.op
+    kw = {"deadline_hours": args.deadline_hours}
+    if op == "list":
+        rows = milestone.requests(board, args.spec, **kw)
+        _emit(args, {"ok": True, "requests": rows},
+              "\n".join(f"{r['key']} {r['state']}{' expired' if r['expired'] else ''} "
+                        f"{r['how'] or ''} {r['scope'] or ''}".rstrip() for r in rows)
+              or "no requests")
+        return 0
+    if op == "open":
+        out = milestone.open_request(board, args.spec, text=args.text, thread=args.thread,
+                                     by=args.by, key=args.key)
+        _emit(args, {"ok": True, **out},
+              f"{out['key']}: {'opened' if out['opened'] else 'on the epic already'} "
+              f"({out['request']['state']})")
+        return 0
+    if not args.key:
+        raise milestone.MilestoneError(f"request {op}: --key is required")
+    if op == "confirm":
+        if args.verdict not in ("in", "out"):
+            raise milestone.MilestoneError("request confirm: --verdict in or out")
+        out = milestone.confirm_request(board, args.spec, args.key, args.verdict,
+                                        title=args.title, paths=args.paths or [],
+                                        frame=args.frame, reason=args.reason)
+    elif op == "poll":
+        out = milestone.poll_request(board, args.spec, args.key, **kw)
+    else:  # end
+        out = milestone.end_request(board, args.spec, args.key, args.how,
+                                    reason=args.reason)
+        out = {**out, "result": args.how if out["ended"] else "ended"}
+    _emit(args, {"ok": True, **out},
+          f"{args.key}: {out['result']}" + (f" -- {out['notice']}" if out.get("notice") else ""))
+    return 0
+
+
 def register(sub) -> None:
     p = sub.add_parser(
         "milestone",
@@ -417,6 +459,32 @@ def register(sub) -> None:
                    help="an excluded glob (the planner workspace's excluded_globs) "
                         "in addition to the epic planner's; repeatable")
     s.add_argument("--by", default=os.environ.get("CLAUNCH_SESSION", ""))
+    s = verb("request", _cmd_request,
+             "a user's addition request (milestone-request-v2): open it once per "
+             "key, record the in/out answer (in: a direct scope with no gds6 "
+             "frame), expire an unanswered one, end it")
+    s.add_argument("op", choices=["open", "list", "confirm", "poll", "end"])
+    s.add_argument("--key", default="",
+                   help="the request's key (open: default from the text, "
+                        "milestone.request_key)")
+    s.add_argument("--text", default="", help="open: the request as the user wrote it")
+    s.add_argument("--thread", default="", help="open: the thread the request came from")
+    s.add_argument("--by", default="", help="open: who asked")
+    s.add_argument("--verdict", default="", help="confirm: in or out")
+    s.add_argument("--paths", nargs="+",
+                   help="confirm in: the files and directories the request will touch "
+                        "-- the direct scope's allowlist (space or comma separated)")
+    s.add_argument("--title", default="", help="confirm in: the scope's title "
+                                               "(default: the request's first line)")
+    s.add_argument("--frame", default="",
+                   help="confirm in: a gds6 frame whose imported scope "
+                        "(external ref spec:<name>:<frame>) stands for the request "
+                        "already -- used instead of a new scope")
+    s.add_argument("--how", default="", choices=["", "cancelled", "withdrawn"],
+                   help="end: cancelled (the user said no) or withdrawn")
+    s.add_argument("--reason", default="", help="confirm out / end: why, for the thread")
+    s.add_argument("--deadline-hours", type=float,
+                   default=milestone.REQUEST_DEADLINE_HOURS)
     s = verb("adopt", _cmd_adopt,
              "record the user's approval to adopt commits made before the assignment")
     s.add_argument("scope")

@@ -16,7 +16,7 @@ from claude_launcher.cflow2 import frontend
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "workflows" / "v2"
 NAMES = ("milestone-scheduler-v2", "milestone-worker-v2", "milestone-scope-v2",
-         "milestone-host-v2")
+         "milestone-host-v2", "milestone-request-v2")
 #: gds6-worker's commands (gds6 PR #23, issue-gen/bin/gds6-worker.mjs).
 PLANNER_COMMANDS = {"scan", "design", "wait", "status", "packet"}
 ANSWERS = {"answer", "approve", "reject", "skip", "next"}
@@ -270,3 +270,87 @@ def test_the_host_sub_lead_has_no_choice_but_its_silent_stop():
     nodes = chart("milestone-host-v2").nodes
     chooses = [k for k, n in nodes.items() if n.type == "choose"]
     assert chooses == ["wake.stop"]
+
+
+# --------------------------------------------------------------------------- #
+# a user's addition request (claunch-pirmt): the side run milestone-request-v2,
+# an in-scope request as a direct scope with no gds6 frame (th-9914f6 m-3bc941f8)
+# --------------------------------------------------------------------------- #
+
+def test_the_request_side_run_compiles_and_is_declared_by_the_scheduler():
+    nodes = chart("milestone-request-v2").nodes
+    assert {"pick", "classify", "answered", "poll", "notify"} <= set(nodes)
+    assert nodes["request-wake"].type == "par"
+    assert chart("milestone-scheduler-v2").meta["sides"] == {"request": "milestone-request-v2"}
+
+
+def test_dispatch_opens_the_request_and_never_waits_on_the_side_run():
+    """While the side run asks the user, dispatch goes on to assignment: no
+    node of the scheduler waits on side('request')."""
+    dispatch = _prompt("milestone-scheduler-v2", "dispatch")
+    for want in ("claunch milestone request open --spec ${data.inputs.spec}",
+                 "`side: request`", "기다리지 않고 아래 배정으로 넘어간다",
+                 "opened 가 false 면", "이 dispatch 는 요청으로 범위를 만들지 않는다"):
+        assert want in dispatch, want
+    body = text("milestone-scheduler-v2")
+    assert "side('request')" not in body and "side:request:" not in body
+    assert dispatch.index("request open") < dispatch.index("2. 배정")
+
+
+def test_the_request_run_makes_a_direct_scope_only_through_the_command():
+    """In scope: `request confirm --verdict in --paths` makes the direct scope
+    (the command, not a hand `beads create`); out of scope ends with a notice
+    only -- no session, no run."""
+    prose = " ".join(" ".join(str(n.props.get("prompt") or "").split())
+                     for n in chart("milestone-request-v2").nodes.values())
+    for word in ("beads create", "spawn", "flow_start", "new-session", "gds6 design"):
+        assert word not in prose, word
+    answered = _prompt("milestone-request-v2", "answered")
+    assert "--verdict in --paths <건드릴 파일...>" in answered
+    assert "`--paths` 없이는 거절한다" in answered
+    assert "세션을 띄우거나 런을 시작하지 않는다" in answered
+    classify = _prompt("milestone-request-v2", "classify")
+    assert "thread_ask" in classify and "(권장)" in classify
+    assert "scope:direct" in classify and "허용 파일" in classify
+
+
+def test_every_end_of_a_request_is_told_to_its_thread():
+    notify = _prompt("milestone-request-v2", "notify")
+    assert "thread_reply" in notify
+    assert "범위가 되지 않고 끝났다(<how>): <이유>" in notify
+    for how in ("out", "cancelled", "withdrawn", "expired"):
+        assert how in notify, how
+    assert "--how cancelled|withdrawn" in _prompt("milestone-request-v2", "answered")
+    assert "${data.inputs.deadline_hours}" in _prompt("milestone-request-v2", "poll")
+
+
+def test_the_request_notice_text_in_the_prose_is_the_commands():
+    key = "mr-x"
+    out = milestone.request_notice({"key": key, "how": "expired", "reason": "r"})
+    assert out.startswith(f"요청 {key} 는 범위가 되지 않고 끝났다(expired)")
+    assert milestone.request_notice({"key": key, "how": "scoped", "scope": "s9"}) \
+        == f"요청 {key} 는 범위 s9 가 되었다."
+
+
+def test_the_scope_run_skips_gds6_only_for_a_direct_scope():
+    """The branch is one label (scope:direct, read by rebase). A scope
+    without it keeps the planner road unchanged: design -> wait -> status ->
+    packet, the DESIGN comment, outside --check."""
+    nodes = chart("milestone-scope-v2").nodes
+    assert "direct" in str(nodes["rebase"].props.get("returns"))
+    rebase = _prompt("milestone-scope-v2", "rebase")
+    assert "`scope:direct`" in rebase
+    design = _prompt("milestone-scope-v2", "design")
+    direct, planner = design.split("false 면 아래를 그대로 한다.", 1)
+    assert "${result.rebase.value.direct}" in direct and "gds6 를 부르지 않는다" in direct
+    assert "새 DESIGN 코멘트를 쓰지 않는다" in direct and "--check --json" in direct
+    assert "`G" not in direct
+    # the planner road, as it was
+    for want in ("`G design --frame <범위의 frame>", "`G wait --run <run id>`",
+                 "`G status --run <run id>`", "`G packet --run <run id>`",
+                 "`DESIGN <run id> @", "claunch milestone outside ${params.issue} "
+                 "--spec ${params.spec} --check --json"):
+        assert want in planner, want
+    assert "  - rebase\n  - design\n  - id: build-step\n" in text("milestone-scope-v2")
+    build = _prompt("milestone-scope-v2", "build")
+    assert "직접 범위(direct)는 패킷이 없다" in build
