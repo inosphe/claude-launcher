@@ -526,12 +526,16 @@ DAEMON_DEFAULTS = {
     # the harness's pty notice, a context-size drop of ``ctx_drop`` or more
     # read at most every ``ctx_cooltime`` seconds. A file's ``compaction``
     # block replaces this one whole; missing keys fall back to these values.
+    # The size is read only while a reminder rule above is on or
+    # ``measure`` is set; ``measure`` alone reads it for the detection-rate
+    # record (``/api/compaction``) and changes no reminder.
     "compaction": {
         "hook": True,
         "pty": True,
         "ctxsize": True,
         "ctx_drop": 0.3,
         "ctx_cooltime": 300.0,
+        "measure": False,
     },
     "score_goal_default": False,
     # The run event clock's machine switch: whether an overseer session (the

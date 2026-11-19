@@ -57,7 +57,7 @@ CODEX = SessionDef(name="c1", cwd="/x", harness="codex")
 def test_policy_defaults_and_a_partial_block():
     pol = compaction_state.policy(store.DAEMON_DEFAULTS)
     assert pol == {"hook": True, "pty": True, "ctxsize": True,
-                   "ctx_drop": 0.3, "ctx_cooltime": 300.0}
+                   "ctx_drop": 0.3, "ctx_cooltime": 300.0, "measure": False}
     # A file's block replaces the default block whole; missing keys fall back.
     pol = compaction_state.policy({"compaction": {"pty": False}})
     assert pol["pty"] is False and pol["hook"] is True
@@ -119,9 +119,28 @@ def test_a_size_drop_after_a_hook_counts_toward_the_detection_rate():
     assert st["seq"] == 1
     assert st["verdicts"][0]["signals"] == ["hook", "ctxsize"]
     assert st["detection"] == {
-        "hook_verdicts": 1, "hook_seen_by_ctxsize": 1, "ctxsize_only": 0,
+        "hook_verdicts": 1, "hook_compared": 1, "hook_not_compared": 0,
+        "hook_seen_by_ctxsize": 1, "ctxsize_only": 0,
     }
     assert t.unconfirmed("s1") is False
+
+
+def test_a_hook_no_reading_compared_is_counted_apart_from_a_miss():
+    t = _tracker()
+    # No reading at all (the default: no consumer rule, no measure).
+    t.record("s1", "hook", at=100.0, cfg=ON)
+    det = t.state("s1")["detection"]
+    assert det["hook_verdicts"] == 1 and det["hook_compared"] == 0
+    assert det["hook_not_compared"] == 1 and det["hook_seen_by_ctxsize"] == 0
+    # A baseline, a hook, then a reading that does not see the drop: a miss.
+    t = _tracker()
+    read = _reader([300_000, 280_000])
+    t.observe("s1", CLAUDE, cfg=ON, at=0.0, reader=read)
+    t.record("s1", "hook", at=200.0, cfg=ON)
+    t.observe("s1", CLAUDE, cfg=ON, at=400.0, reader=read)
+    det = t.state("s1")["detection"]
+    assert det == {"hook_verdicts": 1, "hook_compared": 1, "hook_not_compared": 0,
+                   "hook_seen_by_ctxsize": 0, "ctxsize_only": 0}
 
 
 def test_a_disabled_size_signal_reads_nothing():

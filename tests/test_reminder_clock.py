@@ -2129,3 +2129,92 @@ def test_a_v2_run_driven_from_another_session_is_left_out(proj):
         _FakeManager({"w1": _FakeSession("w1", cwd)}))
     clock.scan(1000.0)
     assert clock.scan(99999.0) == []
+
+
+# --------------------------------------------------------------------------- #
+# the opt-in backoff on the cflow source (claunch-2ybw3.2)
+# --------------------------------------------------------------------------- #
+def test_cflow_backoff_spaces_repeats_and_a_compaction_restores_the_full_step(proj):
+    """``cflow_clock`` reads the backed-off interval; a verdict resets it.
+
+    With ``notice_delivery.kinds.session_reminder.backoff`` on, the cflow
+    source's repeats at one position double (600, 1200, 2400 s). A
+    compaction verdict brings the next repeat back to the base interval and,
+    with the reduced body on, restates the step in full once.
+    """
+    from claude_launcher.daemon import compaction_state
+
+    compaction_state.TRACKER.reset()
+    store.update(lambda doc: doc.setdefault("daemon", {}).update({
+        "notice_delivery": {"enabled": True, "kinds": {"session_reminder": {
+            "mode": "immediate", "backoff": {"factor": 2, "max": 3000}}}},
+        "session_reminder_reduce": True,
+    }))
+    cwd = str(proj)
+    cflow_engine.start("linear", cwd=cwd, scope="w1")
+    sess = _FakeSession("w1", cwd)
+    service = session_reminder.SessionReminderService(_FakeManager({"w1": sess}))
+
+    def fire(start, until):
+        times, now = [], start
+        while now <= until:
+            before = len(sess.delivered)
+            asyncio.run(service.tick(now))
+            if len(sess.delivered) > before:
+                times.append(now)
+            now += 60.0
+        return times
+
+    try:
+        fired = fire(1000.0, 1000.0 + 600 + 1200 + 2400 + 60)
+        assert [b - a for a, b in zip(fired, fired[1:])] == [1200.0, 2400.0], fired
+        entry = next(e for (c, s), e in service._seen.items() if s == "w1")
+        assert entry["backoff"] == 3 and entry["restated"] is True
+        last = fired[-1]
+        compaction_state.TRACKER.record("w1", "hook", detail="SessionStart:compact")
+        # The next pass resets the count and hands the step its full form.
+        asyncio.run(service.tick(last + 60.0))
+        assert entry["backoff"] == 0 and entry["restated"] is False
+        fired = fire(last + 120.0, last + 700.0)
+        assert fired == [last + 600.0]
+        assert "## Cflow" in sess.delivered[-1]
+        assert entry["restated"] is True
+    finally:
+        compaction_state.TRACKER.reset()
+
+
+def test_compaction_measure_reads_the_size_without_changing_a_reminder(proj):
+    """``compaction.measure`` alone runs the size read; reminders stay fixed."""
+    from claude_launcher.daemon import compaction_state
+
+    compaction_state.TRACKER.reset()
+    store.update(lambda doc: doc.setdefault("daemon", {}).update({
+        "compaction": {"measure": True},
+    }))
+    cwd = str(proj)
+    cflow_engine.start("linear", cwd=cwd, scope="w1")
+    sess = _FakeSession("w1", cwd)
+    service = session_reminder.SessionReminderService(_FakeManager({"w1": sess}))
+    reads = []
+
+    def reader(sdef):
+        reads.append(sdef.name)
+        return {"tokens": 200_000}
+
+    real = compaction_state._default_reader
+    compaction_state._default_reader = reader
+    try:
+        now, fired = 1000.0, []
+        while now <= 1000.0 + 3 * 600 + 60:
+            before = len(sess.delivered)
+            asyncio.run(service.tick(now))
+            if len(sess.delivered) > before:
+                fired.append(now)
+            now += 60.0
+        assert [b - a for a, b in zip(fired, fired[1:])] == [600.0, 600.0], fired
+        assert reads and set(reads) == {"w1"}
+        entry = next(e for (c, s), e in service._seen.items() if s == "w1")
+        assert "backoff" not in entry
+    finally:
+        compaction_state._default_reader = real
+        compaction_state.TRACKER.reset()

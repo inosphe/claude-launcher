@@ -1291,10 +1291,15 @@ class SessionReminderService:
 
     async def tick(self, now: float) -> None:
         """One coordinated pass, grouping due sources by session."""
-        if self._cfg is not None and reminder_cadence.active(self._cfg):
+        if self._cfg is not None and (
+            reminder_cadence.active(self._cfg)
+            or compaction_state.policy(self._cfg)["measure"]
+        ):
             # Before the scan, so a compaction verdict's reset (backoff
             # count, the cflow step's full form) shapes this very pass.
             # Off by default: the opt-in rules read the last tick's config.
+            # ``compaction.measure`` alone reads the size for the
+            # detection-rate record and changes no reminder.
             await asyncio.to_thread(self.observe_compaction, now, self._cfg)
         cflow_due, cfg = await asyncio.gather(
             asyncio.to_thread(self.cflow.scan, now),

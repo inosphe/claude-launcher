@@ -25,7 +25,19 @@ notice paints at the start, the hook fires at the end, the size drop is seen
 on the next read) fold into one verdict: a signal within ``MERGE_WINDOW`` of
 the previous verdict corroborates it instead of opening a new one. Each
 verdict keeps the signals that saw it, and the counters derived from them
-answer how often signal 3 also saw what the hook saw.
+answer how often signal 3 also saw what the hook saw. A verdict counts in
+that rate only once signal 3 was actually compared against it -- a reading
+taken after the verdict, with an earlier reading to compare to (the
+verdict's ``compared`` flag). Hook verdicts no reading compared are counted
+apart (``hook_not_compared``): "not read" and "read but missed" are
+different facts and the rate is ``hook_seen_by_ctxsize / hook_compared``.
+
+When signal 3 is read: only while a consumer rule is on (the session
+reminder's ``backoff`` or ``reduce``) or ``compaction.measure`` is set. Then
+the session reminder reads it for a session whose reminder source is past
+its base interval -- that reading is the baseline (the peak) -- and again,
+under the cooltime, after a hook or pty verdict no reading has compared yet
+(:meth:`Tracker.unconfirmed`). With all of them off it is never read.
 
 Consumers -- the session reminder now, the ``flow_*`` replies of
 claunch-2ybw3.8 later -- read the state through one small API: a session's
@@ -96,6 +108,11 @@ def policy(cfg: Optional[dict]) -> dict:
         SIGNAL_CTX: bool(block.get("ctxsize", True)),
         "ctx_drop": min(drop, 0.95) if drop > 0 else DEFAULT_CTX_DROP,
         "ctx_cooltime": num("ctx_cooltime", DEFAULT_CTX_COOLTIME, 0.0),
+        # Read signal 3 for the detection-rate record even when no consumer
+        # rule (reminder backoff/reduce) is on. Off by default: with it off
+        # and no consumer on, signal 3 is never read and every hook verdict
+        # is counted as ``hook_not_compared``.
+        "measure": bool(block.get("measure", False)),
     }
 
 
@@ -185,6 +202,8 @@ class Tracker:
             {"seq": st["seq"], "at": at, "signals": [signal], "detail": detail}
         )
         del st["verdicts"][:-KEEP_VERDICTS]
+        if signal == SIGNAL_CTX:
+            st["verdicts"][-1]["compared"] = True
         self._append({"at": at, "session": name, "event": "verdict",
                       "seq": st["seq"], "signal": signal, "detail": detail})
         log.info("compaction of %r estimated from %s (%s)", name, signal, detail)
@@ -243,6 +262,12 @@ class Tracker:
                 return False
             ctx["tokens"] = tokens
             peak = ctx["peak"]
+            last = st["verdicts"][-1] if st["verdicts"] else None
+            if (peak and last is not None and last_read is not None
+                    and last["at"] >= last_read - 60.0):
+                # This reading is compared against a verdict newer than the
+                # previous reading: whatever it finds, it was looked for.
+                last["compared"] = True
             if peak and tokens <= (1.0 - pol["ctx_drop"]) * peak:
                 detail = f"{peak} -> {tokens} tokens"
                 ctx["peak"] = tokens
@@ -344,6 +369,7 @@ class Tracker:
 def _view(st: dict) -> dict:
     verdicts = [dict(v, signals=list(v["signals"])) for v in st["verdicts"]]
     hooked = [v for v in verdicts if SIGNAL_HOOK in v["signals"]]
+    compared = [v for v in hooked if v.get("compared")]
     return {
         "seq": st["seq"],
         "last_at": st["last_at"],
@@ -356,7 +382,10 @@ def _view(st: dict) -> dict:
         # Signal 3 against the hook, over the verdicts kept in memory.
         "detection": {
             "hook_verdicts": len(hooked),
-            "hook_seen_by_ctxsize": sum(1 for v in hooked if SIGNAL_CTX in v["signals"]),
+            # Rate = hook_seen_by_ctxsize / hook_compared.
+            "hook_compared": len(compared),
+            "hook_not_compared": len(hooked) - len(compared),
+            "hook_seen_by_ctxsize": sum(1 for v in compared if SIGNAL_CTX in v["signals"]),
             "ctxsize_only": sum(1 for v in verdicts if v["signals"] == [SIGNAL_CTX]),
         },
     }
