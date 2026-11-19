@@ -76352,7 +76352,7 @@ function spawnGateSpecText(spec) {
 
 // workspace (the registered directory) and worktree (the git checkout in
 // it) are separate rows: claunch-8x6v2, where one row read as both.
-const SPAWN_GATE_FACTS = ["project", "profile", "workspace", "worktree", "role", "workflow"];
+const SPAWN_GATE_FACTS = ["project", "profile", "model", "workspace", "worktree", "role", "workflow"];
 
 /* A row's answer read off the spec itself, for a record from an older
    daemon that sends no `facts`. Mirrors spawn_gate.card_facts: `workspace`
@@ -76379,10 +76379,10 @@ function spawnGateSpecFact(rec, spec, key) {
   return spec[key] === "-" ? "" : String(spec[key] || "");
 }
 
-/* The six things the session would run as, one labelled row each
-   (claunch-mgope, claunch-8x6v2). The daemon's `facts` resolve what the
-   spec leaves to the asker and mark those rows inherited; a record without
-   them (an older daemon) shows the spec's own values. */
+/* The seven things the session would run as, one labelled row each
+   (claunch-mgope, claunch-8x6v2, claunch-1x549.1). The daemon's `facts`
+   resolve what the spec leaves to the asker and mark those rows inherited;
+   a record without them (an older daemon) shows the spec's own values. */
 function spawnGateFacts(rec, spec) {
   const facts = rec.facts || {};
   const box = el("div", "notice-sub gate-facts");

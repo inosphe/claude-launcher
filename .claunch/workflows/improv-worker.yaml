@@ -2353,6 +2353,18 @@ steps:
                           만들지 않는 세션이다)
           fork 없음, worktree 없음 (내 대화를 물려받은 리뷰어는 독립된
                           눈이 아니다; 읽기만 하므로 체크아웃도 필요 없다)
+          model: large    (claunch-1x549.4) 모델을 비우면 데몬이
+                          「The default model requires explicit person approval.」로
+                          승인 카드를 세우고, 5분 무응답이면 취소된다. 등급은
+                          improv-worker-v2의 reviewer slot 기본값(`large`,
+                          claunch-diyqv)과 같다 — 리뷰는 읽기와 판정이라
+                          상위 등급이 필요 없다. `model`은 `spawn.check`에서
+                          `spawn.allow_args` 게이트에 묶이므로(spawn._GATED_FIELDS)
+                          그 키가 꺼진 데몬에서는 이 스폰이 403으로 거절된다 —
+                          아래 「스폰이 정책으로 거절되면」 갈래가 그 경우다.
+                          카드를 거치는 쪽도 같은 문에 닿는다(승인도 같은
+                          `spawn.check`를 지난다): 5분을 기다린 뒤 403이 되느니
+                          지금 403과 그 키 이름을 받는 편이 낫다.
           task: 아래 문안
         task 문안(그대로 쓰되 <> 안을 채운다):
           너는 <내 세션>의 리뷰어다 — 이 세션이 너를 세운 이유는 리뷰

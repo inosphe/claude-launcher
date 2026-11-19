@@ -40,13 +40,16 @@ const resumeRec = () => ({ id: 'bbb222', kind: 'resume', session: 'op1', status:
   basis: { operator_name: 'Alpha' }, requested_at: new Date().toISOString() });
 // What the rail knows: both askers, so the Spawn child tab finds its parent
 // after the rail is refreshed by a create.
-const SESSIONS = [{ name: 'w1', status: 'idle', harness: 'claude', profile: 'p', cwd: '/repo/alpha' },
+const SESSIONS = [{ name: 'w1', status: 'idle', harness: 'claude', profile: 'p', cwd: '/repo/alpha', model: 'opus' },
   { name: 'op1', status: 'idle', harness: 'claude', profile: 'p', cwd: '/repo/alpha' }];
 const CHILD = { task: 'Write the parser tests\nall of them', role: 'worker', name: 'kid',
   workflow: 'improv-worker-v2', project: 'alpha', worktree: 'kid-wt', beads: false };
 // The daemon's resolution of what the child spec leaves to its asker
-// (claunch-mgope): profile and directory come from w1.
+// (claunch-mgope): profile, model and directory come from w1. The model is
+// a row of its own (claunch-1x549.1) because a child that names none runs on
+// its asker's model, which is not the same answer as the profile's default.
 const CHILD_FACTS = { project: { value: 'alpha', inherited: false }, profile: { value: 'p', inherited: true },
+  model: { value: 'opus', inherited: true },
   workspace: { value: 'alpha', inherited: true }, role: { value: 'worker', inherited: false },
   workflow: { value: 'improv-worker-v2', inherited: false } };
 const childRec = () => ({ id: 'ccc333', kind: 'spawn', scope: 'child', session: 'w1', status: 'pending',
@@ -58,6 +61,7 @@ const childRec = () => ({ id: 'ccc333', kind: 'spawn', scope: 'child', session: 
 // free-role and an empty workflow is no run, so the card does not draw a bare
 // dash a person reads as "the daemon lost it" (claunch-8fvr5).
 const HELD_FACTS = { project: { value: 'alpha', inherited: true }, profile: { value: 'p', inherited: true },
+  model: { value: '', inherited: false, note: "the profile's own model" },
   workspace: { value: 'alpha', inherited: true }, worktree: { value: 'new (generated name)', inherited: false },
   role: { value: '', inherited: false, note: 'from the handle, else free-role' },
   workflow: { value: '', inherited: false, note: 'no run' } };
@@ -171,6 +175,7 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
     // The directory and the checkout are two rows (claunch-8x6v2): the
     // workspace is where, the worktree is which checkout of it.
     assert.deepEqual(await factRows(spawnCard), [['project', 'alpha'], ['profile', 'p'],
+      ['model', '—'],
       ['workspace', '/repo/alpha'], ['worktree', 'new (generated name)'],
       ['role', '—'], ['workflow', 'improv-worker-v2']]);
     assert.match(spawnText, /no answer in 4:[0-3]\d: no top-level session — created as op1's child instead/);
@@ -198,6 +203,7 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
     assert.match(childText, /child session requested under w1/);
     assert.match(childText, /name kid — Write the parser tests/);
     assert.deepEqual(await factRows(childCard), [['project', 'alpha'], ['profile', 'p (inherited from w1)'],
+      ['model', 'opus (inherited from w1)'],
       ['workspace', 'alpha (inherited from w1)'], ['worktree', 'kid-wt'],
       ['role', 'worker'], ['workflow', 'improv-worker-v2']]);
     assert.match(childText, /auto-approves in 4:[0-3]\d — created as asked/);
@@ -233,6 +239,7 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
     const heldRows = Object.fromEntries(await factRows(heldCard));
     assert.equal(heldRows.role, '— (from the handle, else free-role)');
     assert.equal(heldRows.workflow, '— (no run)');
+    assert.equal(heldRows.model, '— (the profile\'s own model)');
     if (process.env.CLAUNCH_SCRATCH) {
       await page.screenshot({ path: path.join(process.env.CLAUNCH_SCRATCH, 'spawngate-cards.png') });
     }

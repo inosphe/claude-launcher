@@ -129,10 +129,10 @@ check("root builders do not seed a child's mesh/role",
 check("a declined workflow seeds the empty pick",
       spawnRequestSeed({ workflow: "-" }, { scope: "root" }).workflow, "");
 
-/* ---- the card's two rows ---------------------------------------------- */
+/* ---- the card's rows --------------------------------------------------- */
 const FACTS = constant("SPAWN_GATE_FACTS");
-check("workspace and worktree are separate rows",
-      FACTS, ["project", "profile", "workspace", "worktree", "role", "workflow"]);
+check("workspace and worktree are separate rows, and a child's model is one",
+      FACTS, ["project", "profile", "model", "workspace", "worktree", "role", "workflow"]);
 
 const rootSpec = { profile: "p", cwd: "/repo/alpha", worktree: "" };
 check("a root spec's workspace is the directory alone",

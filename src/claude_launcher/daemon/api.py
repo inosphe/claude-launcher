@@ -11622,10 +11622,10 @@ async def _spawn_gate_create(app, spec: dict, asker: str, record: dict) -> Tuple
 
 
 def _with_card_facts(manager: SessionManager, record: dict) -> dict:
-    """``record`` plus ``facts``: the project, profile, workspace, role and
-    workflow its session would run as, inherited values resolved against
-    the asker (claunch-mgope). Read-time only -- the stored record keeps
-    the spec as the agent sent it."""
+    """``record`` plus ``facts``: the project, profile, model, workspace,
+    role and workflow its session would run as, inherited values resolved
+    against the asker (claunch-mgope, claunch-1x549.1). Read-time only --
+    the stored record keeps the spec as the agent sent it."""
     resume = record.get("kind") == spawn_gate.RESUME
     spec = record.get("fallback") if resume else record.get("spec")
     child = not resume and record.get("scope") == spawn_gate.CHILD
@@ -14697,7 +14697,11 @@ async def _file_spawn_request(request: web.Request, parent: str, body: dict, *,
                                        check_model_permission=True)
     except spawn_gate.GateRefused as exc:
         return json_error(exc.status, str(exc))
-    unanswered = ("cancelled; retry with an explicitly selected small or large model"
+    # The same rule as the card's own expiry sentence (spawn_gate.
+    # outcome_message): a retry naming a model is gated by spawn.allow_args,
+    # so the always-open route is the person's approval (claunch-1x549.2).
+    unanswered = ("cancelled; ask the person to approve this request, or set "
+                  "'spawn.allow_args: true' before retrying with a model named"
                   if permission_reason else
                   "created as your child from this spec" if root else "created as asked")
     return json_response({
