@@ -13099,9 +13099,48 @@ a.category-ref:hover { text-decoration: underline; }
    laid out like #vm-view's frame. */
 #timeline-view { flex: 1; display: flex; min-height: 0; padding: 0; position: relative; overflow: hidden; }
 #timeline-view > iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; }
-/* The context tree (claunch-5cijd.5) is framed the same way. */
-#context-view { flex: 1; display: flex; min-height: 0; padding: 0; position: relative; overflow: hidden; }
-#context-view > iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; }
+/* The attention path panel (claunch-5cijd.19, static/attnpanel.js): one
+   window of the dashboard's own, outside float-pool, over every page. Its
+   body is the picture's scroll box and the popover's host, so it is
+   position: relative; the picture's own rules are ctxsum/path.css under
+   .attnpath. Maximized it covers the window less a margin (the wide view of
+   d19-page); minimized only its head is left. */
+.attn-panel {
+  position: fixed; z-index: 900; display: flex; flex-direction: column;
+  min-width: 0; min-height: 0; overflow: hidden;
+  background: #0d1117; border: 1px solid #30363d; border-radius: 8px;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, .6);
+}
+.attn-panel[hidden] { display: none; }
+.attn-panel.attn-panel-max { inset: 8px; width: auto; height: auto; }
+.attn-panel-head {
+  flex: none; display: flex; align-items: center; gap: 6px; padding: 3px 6px 3px 10px;
+  border-bottom: 1px solid #21262d; background: #11151b; color: #c9d1d9;
+  cursor: grab; user-select: none; font-size: 12px;
+}
+.attn-panel.attn-panel-max .attn-panel-head { cursor: default; }
+.attn-panel.attn-panel-dragging .attn-panel-head { cursor: grabbing; }
+.attn-panel-title { flex: 1 1 auto; font-weight: 600; }
+.attn-panel-live { font-size: 11px; color: #8b949e; }
+.attn-panel-live[data-live="push"]::before { content: "● 실시간"; color: #3fb950; }
+.attn-panel-live[data-live="poll"]::before { content: "○ 폴링"; }
+.attn-panel-head button {
+  flex: none; width: 24px; height: 22px; padding: 0; border: 1px solid transparent; border-radius: 4px;
+  background: transparent; color: #c9d1d9; cursor: pointer; font: inherit; line-height: 1;
+}
+.attn-panel-head button:hover, .attn-panel-head button:focus-visible { border-color: #30363d; background: #21262d; }
+.attn-panel-body { flex: 1 1 0; min-height: 0; overflow: auto; position: relative; overscroll-behavior: contain; }
+.attn-panel-body[hidden] { display: none; }
+.attn-panel-grip {
+  position: absolute; right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 50%, #30363d 50%);
+}
+.attn-panel.attn-panel-min .attn-panel-grip, .attn-panel.attn-panel-max .attn-panel-grip { display: none; }
+@keyframes attn-panel-appear { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
+.attn-panel.attn-panel-appear { animation: attn-panel-appear 200ms ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .attn-panel.attn-panel-appear { animation: none; }
+}
 /* The floating notice cards are the decisions the timeline already lists,
    and on this page they covered its detail panel and took its clicks
    (measured on the live daemon, th-4c735a 2026-11-10). */

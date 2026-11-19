@@ -651,6 +651,9 @@ function openControlSocket() {
     // A terminal that reconnected while this socket was down did so on a
     // socket of its own; move it onto a channel now there is one again.
     if (typeof linkPreferChannel === "function") linkPreferChannel();
+    // the attention path panel reads by the ledger's frames again, and once
+    // now for what changed while the socket was down
+    if (globalThis.AttnPanel) globalThis.AttnPanel.link(true);
     // And the canvas reattaches the tiles that hold a budget slot, once, here
     // (contract `claunch-canvas-view-mode-e6w1s` 2.2 「1006」): the control
     // socket's own onopen is the one place a canvas comes back, so a tile
@@ -689,7 +692,15 @@ function controlMessage(sock, ev) {
     // Only the phase is read here, never replayed: it is the field that
     // changes under this socket (claunch-r35k1).
     controlBootRestoring = !!(msg.boot && msg.boot.phase === "restoring");
+    // whether this daemon says when the context ledger changes
+    if (globalThis.AttnPanel) globalThis.AttnPanel.link(true, msg.ledger === true);
     p2pInit(sock, msg);
+    return;
+  }
+  // The context ledger changed (daemon/ledger_push.py, claunch-5cijd.19):
+  // the attention path panel re-reads the parts it names.
+  if (msg.type === "ledger") {
+    if (globalThis.AttnPanel) globalThis.AttnPanel.ledger(msg);
     return;
   }
   if (msg.type === "p2p_answer" || msg.type === "p2p_error") p2pSignal(msg);
@@ -720,6 +731,8 @@ function controlClosed(sock, ev) {
   controlBoot = null;
   controlBootRestoring = false;
   lastBootSeen = null;
+  // the attention path panel polls until the socket is back
+  if (globalThis.AttnPanel) globalThis.AttnPanel.link(false);
   controlAbort("control socket closed");
   latencyStop();
   channelsCarrierGone();
@@ -31511,7 +31524,6 @@ const VIEWS = {
   flows: "flows-view",
   window: "window-view",
   timeline: "timeline-view",
-  context: "context-view",
   stats: "stats-view",
   chart: "chart-view",
   hive: "hive-view",
@@ -33720,9 +33732,10 @@ function parseHash(h) {
    it before its own call to route(), which sets it. */
 let routedWhileBooting = false;
 
-/* The pages boot() routes before its reads instead of after them: each is an
-   iframe with its own reads (openContextPage, openTimelinePage), so nothing
-   on it waits for the rail's caches. Every other page renders against those
+/* The pages boot() routes before its reads instead of after them: each has
+   its own reads (openContextPage opens the attention path panel,
+   openTimelinePage frames its page), so nothing on it waits for the rail's
+   caches. Every other page renders against those
    caches and is routed at the tail. An address with a `?detail=` names a
    session's rail, which does need them. */
 const BOOT_EARLY_PAGES = new Set(["context", "timeline"]);
@@ -33734,6 +33747,8 @@ function route() {
   routedWhileBooting = true;
   const r = parseHash(location.hash);
   r.detail = hashDetail(location.hash);
+  // where #/context goes back to (openContextPage)
+  if (r.page !== "context") lastPageHash = location.hash || "#/";
   // Guarded: reduced harnesses slice route() without the project state.
   if (typeof syncRouteProject === "function") syncRouteProject();
   // Guarded: reduced harnesses slice route() without the group tab state.
@@ -79086,17 +79101,18 @@ function openTimelinePage() {
   host.appendChild(frame);
 }
 
-/* The context tree (#/context, claunch-5cijd.5): the sessions as a tree, the
-   stack of places to go back to and an item panel, read from the context
-   summary ledger (docs/context-summary.md). The page is static/ctxsum/,
-   framed here like the timeline and kept after the first visit. */
+/* #/context (claunch-5cijd.19 d19-page): the attention path is a panel of
+   the dashboard (static/attnpanel.js) that stays open across pages, so the
+   address opens the panel and goes back to the page it came from -- replaced,
+   not pushed, so Back still means the page before. Entered directly, there
+   is no page before: it goes to Home. During boot the address is only
+   rewritten: the tail routes it (routedWhileBooting is cleared for that),
+   since Home draws from the caches boot is still reading. */
+let lastPageHash = "";
 function openContextPage() {
-  showView("context");
-  const host = document.getElementById("context-view");
-  if (!host || host.querySelector("iframe.context-frame")) return;
-  const frame = document.createElement("iframe");
-  frame.className = "context-frame";
-  frame.title = "맥락 트리";
-  frame.src = "static/ctxsum/index.html";
-  host.appendChild(frame);
+  if (globalThis.AttnPanel) globalThis.AttnPanel.open();
+  const back = lastPageHash || "#/";
+  try { history.replaceState(null, "", back); } catch { location.hash = back; return; }
+  if (!booted) { routedWhileBooting = false; return; }
+  route();
 }

@@ -1,7 +1,8 @@
 /* The session window of the context page against the real dashboard
    (claunch-5cijd.10 R1).
 
-   The context page (#/context) frames static/ctxsum/, and its session window
+   The context tree (static/ctxsum/tree.html, framed by the harness since
+   claunch-5cijd.19 moved #/context to a panel) has a session window that
    (Shift+O) frames the dashboard once more at #/s/<name> with the rail
    hidden. The window shares localStorage with the dashboard around it, and
    the window's tab list is not written from inside it (opening a window is
@@ -110,13 +111,22 @@ const server = http.createServer((req, res) => {
     await ctx.addInitScript(() => { try { localStorage.setItem("claunch_token:/", "fixture-token"); } catch { /* */ } });
     const page = await ctx.newPage();
     page.on("pageerror", (e) => errors.push(String(e)));
-    await page.goto(`${base}#/context`);
-    // #/context frames the attention path page (static/ctxsum/index.html)
-    // since claunch-5cijd.12; the tree whose session window this measures is
-    // static/ctxsum/tree.html, opened in the same frame.
+    await page.goto(`${base}#/`);
+    // The dashboard framed static/ctxsum/ at #/context until claunch-5cijd.19;
+    // since then #/context opens the attention path panel and frames
+    // nothing. The tree (static/ctxsum/tree.html, removed by .14) is framed
+    // here by the harness, as the dashboard framed it, so its session
+    // window is still measured against the dashboard around it.
     const ctxFrame = async () => {
+      await page.evaluate(() => {
+        if (document.querySelector("iframe.context-frame")) return;
+        const f = document.createElement("iframe");
+        f.className = "context-frame";
+        f.style.cssText = "position:fixed;left:320px;top:40px;width:1000px;height:820px;border:0;z-index:50";
+        f.src = "static/ctxsum/tree.html";
+        document.body.appendChild(f);
+      });
       const el = await page.waitForSelector("iframe.context-frame");
-      await el.evaluate((f) => { if (!/tree\.html$/.test(f.src)) f.src = "static/ctxsum/tree.html"; });
       const f = await el.contentFrame();
       await f.waitForFunction(() => /tree\.html$/.test(location.pathname) && document.documentElement.dataset.booted === "1"
         && window.ctxsumPage && window.ctxsumPage.st.busy === 0);

@@ -10,6 +10,7 @@
 <link rel="stylesheet" href="static/operator_fab.css">
 <link rel="stylesheet" href="static/chat.css">
 <link rel="stylesheet" href="static/chat-mode.css">
+<link rel="stylesheet" href="static/ctxsum/path.css">
 <!-- After the sheets: it rewrites their colours for the light theme before
      the first paint (theme.js). -->
 <script src="static/theme.js"></script>
@@ -2031,8 +2032,6 @@
          acquire/release stay with the processes whose test runs own grants. -->
     <div id="window-view" class="hidden"></div>
     <div id="timeline-view" class="hidden"></div>
-    <!-- The context tree (claunch-5cijd.5): static/ctxsum/, framed whole. -->
-    <div id="context-view" class="hidden"></div>
     <div id="stats-view" class="hidden"></div>
     <!-- Every session on one time axis: creation to exit, state, lifetime
          and cflow state, narrowed by project and mesh/workspace; drawn by
@@ -2256,6 +2255,8 @@
 <script src="static/render-meter.js"></script>
 <script src="static/p2p.js"></script>
 <script src="static/float-pool.js"></script>
+<script src="static/ctxsum/path.js"></script>
+<script src="static/attnpanel.js"></script>
 <script src="static/session-header.js"></script>
 <script src="static/term-view.js"></script>
 <script src="static/term-fit.js"></script>

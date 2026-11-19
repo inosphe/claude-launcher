@@ -4,34 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>주의 경로</title>
-<!-- The context page (#/context) since claunch-5cijd.12: the person's
+<!-- The attention path as a page of its own (claunch-5cijd.12); the dashboard
+     shows it in its panel since claunch-5cijd.19: the person's
      attention path over a focus range (1h to 168h), drawn from /api/attention/events and
      /api/refgraph/*. path.js says how; the old tree is tree.html. -->
 <link rel="stylesheet" href="path.css">
 </head>
-<body>
-<header id="top">
-  <div class="brand">주의 경로</div>
-  <div class="day"><span id="day"></span> <span id="counts" class="muted"></span></div>
-  <div id="ranges" class="ranges" role="group" aria-label="포커스 범위"></div>
-  <div class="tools">
-    <a id="tree-link" href="tree.html" title="이전 맥락 트리 화면(claunch-5cijd.14에서 제거 예정)">맥락 트리</a>
-    <button id="reload" title="다시 읽습니다">새로 고침</button>
-  </div>
-</header>
-<div id="legend" aria-label="범례"></div>
-<div id="notice" hidden></div>
-<main id="main">
-  <section id="chart-wrap" aria-label="주의 경로">
-    <div id="scroller"><div id="chart"></div></div>
-    <div id="folded" class="muted"></div>
-    <div id="unresolved" class="muted"></div>
-  </section>
-  <aside id="waits" aria-label="열린 기다림">
-    <h2>열린 기다림 <span id="waits-count" class="muted"></span></h2>
-    <ol id="waits-list"></ol>
-  </aside>
-</main>
+<body data-attnpath-standalone>
+<!-- path.js draws the page here (mount); the dashboard mounts the same
+     code in its panel (static/attnpanel.js, claunch-5cijd.19). -->
 <script src="path.js"></script>
 </body>
 </html>

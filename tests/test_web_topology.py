@@ -868,6 +868,7 @@ BROWSER_CHECKS = [
         "ctxsumpage_browser.cjs",
         "ctxsumwin_browser.cjs",
         "attnpath_browser.cjs",
+        "attnpanel_browser.cjs",
 ]
 
 
@@ -1090,10 +1091,12 @@ def test_the_browser_harness_keyword_selects_every_harness():
 
 
 def test_context_tree_page_is_registered():
-    """claunch-5cijd.5: the context tree is its own page under static/ctxsum/,
-    framed by the dashboard at #/context. What the page does is measured by
-    ctxsumpage_browser.cjs; this pins the registration that harness does not
-    load (the dashboard's own index.html and app.js)."""
+    """claunch-5cijd.5: the context tree is its own page under static/ctxsum/.
+    Since claunch-5cijd.19 the dashboard shows the attention path in a panel
+    of its own document (attnpanel.js mounts ctxsum/path.js, no iframe) and
+    #/context opens it. What the page and the panel do is measured by
+    ctxsumpage_browser.cjs, attnpath_browser.cjs and attnpanel_browser.cjs;
+    this pins the registration."""
     static = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "web" / "static"
     # claunch-5cijd.12: index.html is the attention path page (path.js,
     # path.css, measured by attnpath_browser.cjs); the tree moved to tree.html
@@ -1102,18 +1105,26 @@ def test_context_tree_page_is_registered():
         assert (static / "ctxsum" / name).is_file(), name
     entry = (static / "ctxsum" / "index.html").read_text(encoding="utf-8")
     assert '<script src="path.js"></script>' in entry
-    assert 'href="tree.html"' in entry
+    assert "<body data-attnpath-standalone>" in entry
+    # the page's header (and its link to the tree) is path.js's SKELETON
+    path_js = (static / "ctxsum" / "path.js").read_text(encoding="utf-8")
+    assert 'SKELETON(opts.treeHref || "tree.html")' in path_js
     tree = (static / "ctxsum" / "tree.html").read_text(encoding="utf-8")
     assert '<script src="app.js"></script>' in tree
     html = (static / "index.html").read_text(encoding="utf-8")
     nav = re.findall(r'<a href="(#/[^"]*)" data-page="([^"]+)"', html)
     assert ("#/context", "context") in nav
-    assert 'id="context-view"' in html
+    assert 'id="context-view"' not in html
+    assert '<link rel="stylesheet" href="static/ctxsum/path.css">' in html
+    scripts = re.findall(r'<script src="([^"]+)"></script>', html)
+    # the panel's module before the panel, both before app.js
+    assert scripts.index("static/ctxsum/path.js") < scripts.index("static/attnpanel.js") < scripts.index("static/app.js")
     js = (static / "app.js").read_text(encoding="utf-8")
     assert 'if (parts[0] === "context") return { page: "context" };' in js
     assert 'case "context": openContextPage(); break;' in js
-    assert 'context: "context-view",' in js
-    assert 'frame.src = "static/ctxsum/index.html";' in js
+    assert 'context: "context-view",' not in js
+    assert 'globalThis.AttnPanel.open();' in js
+    assert 'frame.src = "static/ctxsum/index.html";' not in js
     page = (static / "ctxsum" / "app.js").read_text(encoding="utf-8")
     # the two touch kinds the ASSIGN names: the window is "open", the panel "panel"
     assert 'touch(session, "open")' in page or 'kind: "open"' in page

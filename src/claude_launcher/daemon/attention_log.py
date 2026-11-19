@@ -42,7 +42,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from aiohttp import web
 
 from .. import sqlite_shared
-from . import paths
+from . import ledger_push, paths
 
 log = logging.getLogger(__name__)
 
@@ -165,7 +165,10 @@ class AttentionLog:
                 "INSERT OR IGNORE INTO events "
                 "(at, kind, session, pane, ref, refs, src, key, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
-            return int(db.total_changes - before)
+            added = int(db.total_changes - before)
+        if added:
+            ledger_push.bump("events")
+        return added
 
     def range(self, since: float, until: Optional[float] = None, *,
               kinds: Optional[Iterable[str]] = None, session: Optional[str] = None,
