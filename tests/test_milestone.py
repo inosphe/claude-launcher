@@ -9,6 +9,7 @@ and the fixed ready query returns no grandchild.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -26,7 +27,7 @@ PLANNER = {"format": 1, "kind": "gds6", "server": "http://127.0.0.1:4317",
 
 class FakeBoard:
     """The methods :class:`milestone.CliBoard` has, over a dict. ``ready``
-    keeps what ``bd ready --parent`` answers: direct children only."""
+    keeps what ``br ready --parent`` answers: direct children only (bd answers descendants)."""
 
     def __init__(self):
         self.rows = {}
@@ -172,49 +173,82 @@ def test_state_assigns_in_priority_order_and_counts_blocked_scopes():
     assert st["check"] == "check"
 
 
-def _br_board(path: Path):
-    """A real br board in ``path``: epic -> scope -> grandchild."""
+def _bd_board(path: Path):
+    """A real bd board in ``path``: epic -> scope -> grandchild, a comment on
+    the epic. ``bd`` is what ``claunch beads`` runs (``cli_beads.BINARY``)."""
+    env = {**os.environ, "BD_NON_INTERACTIVE": "1"}
     subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["bd", "init", "--skip-agents", "-p", "t"], cwd=path, env=env,
+                   check=True, capture_output=True, timeout=120)
 
-    def br(*args):
-        out = subprocess.run(["br", *args, "--json"], cwd=path, check=True,
-                             capture_output=True, text=True).stdout
+    def bd(*args):
+        out = subprocess.run(["bd", *args, "--json"], cwd=path, env=env, check=True,
+                             capture_output=True, text=True, timeout=60).stdout
         data = json.loads(out) if out.strip() else None
         return data[0] if isinstance(data, list) and data else data
 
-    subprocess.run(["br", "init", "--prefix", "t"], cwd=path, check=True,
-                   capture_output=True)
     lab = f"spec:{NAME}"
-    epic = br("create", "epic", "--type", "epic", "--labels", lab,
+    epic = bd("create", "epic", "--type", "epic", "--labels", lab,
               "--external-ref", milestone.epic_ref(NAME))["id"]
-    scope = br("create", "scope", "--type", "task", "--parent", epic,
+    scope = bd("create", "scope", "--type", "task", "--parent", epic,
                "--labels", lab, "--external-ref", f"spec:{NAME}:s1")["id"]
-    grand = br("create", "grand", "--type", "task", "--parent", scope,
+    grand = bd("create", "grand", "--type", "task", "--parent", scope,
                "--labels", lab)["id"]
+    bd("comments", "add", epic, "MILESTONE NOTE: on the epic")
     return epic, scope, grand
 
 
-class BrBoard(milestone.CliBoard):
-    """CliBoard over ``br`` itself, so the query is the binary's answer."""
+class BdBoard(milestone.CliBoard):
+    """CliBoard over ``bd`` itself, so the query and ``show`` are the
+    binary's answers."""
 
     def run(self, args):
-        proc = subprocess.run(["br", *args, "--json"], cwd=self.cwd,
-                              capture_output=True, text=True, check=True)
+        proc = subprocess.run(["bd", *args, "--json"], cwd=self.cwd,
+                              env={**os.environ, "BD_NON_INTERACTIVE": "1"},
+                              capture_output=True, text=True, check=True, timeout=60)
         return json.loads(proc.stdout) if proc.stdout.strip() else None
 
 
-@pytest.mark.skipif(shutil.which("br") is None, reason="br is not installed")
+needs_bd = pytest.mark.skipif(shutil.which("bd") is None, reason="bd is not installed")
+
+
+@needs_bd
 def test_the_fixed_query_returns_no_grandchild_on_a_real_board(tmp_path):
-    epic, scope, grand = _br_board(tmp_path)
-    board = BrBoard(str(tmp_path))
-    assert [r["id"] for r in board.ready(epic)] == [scope]
-    # The recursive form would have handed the grandchild out.
-    rec = board.run(["ready", "--parent", epic, "--recursive", "--unassigned",
-                     "--type", "task"])
-    assert grand in [r["id"] for r in milestone._rows(rec)]
+    epic, scope, grand = _bd_board(tmp_path)
+    board = BdBoard(str(tmp_path))
+    # bd 1.3.4's --parent is "descendants": the raw query carries the grandchild,
+    # so the direct-children filter in milestone.ready is what keeps it out.
+    assert grand in [r["id"] for r in board.ready(epic)]
+    assert [r["id"] for r in milestone.ready(board, NAME)] == [scope]
     st = milestone.state(board, NAME)
     assert st["ready"] == [scope] and grand not in sum(
         (st[k] for k in ("ready", "blocked", "active", "closed")), [])
+
+
+@needs_bd
+def test_show_carries_dependents_and_comments_on_a_real_bd_board(tmp_path):
+    """claunch-wlf4x: bd 1.3.4's ``show --json`` leaves both out unless asked,
+    and the milestone then reads 0 scopes and ``next=done``."""
+    epic, scope, _ = _bd_board(tmp_path)
+    board = BdBoard(str(tmp_path))
+    row = board.show(epic)
+    assert scope in [d.get("id") for d in row.get("dependents") or []]
+    assert "MILESTONE NOTE: on the epic" in [c.get("text") for c in row.get("comments") or []]
+    st = milestone.state(board, NAME)
+    assert st["scopes"] == 1 and st["next"] == "assign"
+    # The answer without the flags -- what CliBoard.show asked before the fix.
+    bare = board.run(["show", epic])
+    bare = bare[0] if isinstance(bare, list) else bare
+    assert not bare.get("dependents") and not bare.get("comments")
+
+
+def test_cli_board_show_asks_bd_for_dependents_and_comments(monkeypatch):
+    asked = []
+    board = milestone.CliBoard("/nowhere")
+    monkeypatch.setattr(board, "run", lambda args: asked.append(args) or [{"id": "e"}])
+    assert board.show("e") == {"id": "e"}
+    assert asked == [["show", "e", "--include-dependents", "--brief-deps",
+                      "--include-comments"]]
 
 
 # --------------------------------------------------------------------------- #

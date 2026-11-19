@@ -15,8 +15,9 @@ an agent's reading of the board:
   ``confirm`` or ``done``. ``ready`` being empty is not ``done``: deferred,
   decision-wait and blocked scopes keep the milestone waiting.
 - :func:`ready` -- the one fixed query, :func:`ready_args`. It names the epic
-  as ``--parent`` and never ``--recursive``/``--epic``, so a grandchild (a
-  worker's own sub-issue under a scope) is never handed out.
+  as ``--parent`` and never ``--recursive``/``--epic``, and keeps the rows to
+  the epic's direct children (bd's ``--parent`` returns descendants), so a
+  grandchild (a worker's own sub-issue under a scope) is never handed out.
 - :func:`assign` -- one ready scope to one worker, with a board comment.
 - :func:`integrate` -- the merge: integration HEAD + the worker's result into
   a candidate, tested in a temporary worktree. Only a passing candidate moves
@@ -153,8 +154,18 @@ class CliBoard:
     def list_label(self, label: str) -> List[dict]:
         return _rows(self.run(["list", "--all", "--limit", "0", "--label", label]))
 
+    #: What :meth:`show` asks for beyond the row. ``bd`` (1.3.4, the binary
+    #: ``claunch beads`` runs since 2a8e32ef6) answers ``show --json``
+    #: without ``dependents`` or ``comments`` unless asked; ``br`` carried
+    #: both by default. :func:`children` reads the first and every comment
+    #: check (``request_confirm``, ``scope_rows``, the review markers) the
+    #: second, so without these the board's milestone reads 0 scopes and
+    #: ``next=done`` (claunch-wlf4x). ``--brief-deps`` keeps the dependents
+    #: to their rows.
+    SHOW_FLAGS = ("--include-dependents", "--brief-deps", "--include-comments")
+
     def show(self, issue: str) -> dict:
-        data = self.run(["show", issue])
+        data = self.run(["show", issue, *self.SHOW_FLAGS])
         if isinstance(data, list):
             data = data[0] if data else None
         if not isinstance(data, dict):
@@ -475,9 +486,15 @@ def scope_rows(board, name: str) -> List[dict]:
 
 
 def ready(board, name: str) -> List[dict]:
-    """The fixed query's rows: the epic's direct, unassigned task children."""
+    """The fixed query's rows: the epic's direct, unassigned task children.
+
+    br's ``ready --parent`` answers direct children; bd 1.3.4's answers every
+    descendant ("Filter to descendants", no direct-only flag), so the rows are
+    kept to the epic's parent-child dependents (:func:`children`) -- a
+    worker's sub-issue under a scope is not handed out on either binary."""
     epic = find_epic(board, name)
-    return [r for r in board.ready(epic["id"]) if is_scope(r)]
+    direct = {r.get("id") for r in children(board, name, epic["id"])}
+    return [r for r in board.ready(epic["id"]) if is_scope(r) and r.get("id") in direct]
 
 
 def _scope(board, name: str, scope: str) -> dict:

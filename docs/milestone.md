@@ -112,9 +112,12 @@ claunch milestone planner --spec shelter-M1 --set candidate_test='uv run pytest 
 br ready --parent <에픽> --unassigned --type task --sort priority --json
 ```
 
-`milestone.ready_args` 한 곳에 있다. `--recursive`·`--epic` 을 쓰지 않으므로 워커가 범위 아래에
-만든 손자 일감은 나오지 않는다(`test_the_fixed_query_returns_no_grandchild_on_a_real_board`
-가 실제 br 보드에서 잰다 — 같은 보드에서 `--recursive` 는 손자를 돌려준다). `--type task` 라서
+`milestone.ready_args` 한 곳에 있다. `--recursive`·`--epic` 을 쓰지 않는다. br 의 `--parent` 는
+직계 자식만 돌려주지만 bd 1.3.4 의 `--parent` 는 자손 전체를 돌려주고 직계만 고르는 플래그가
+없다. 그래서 `milestone.ready` 가 조회 결과를 에픽의 직계 자식(`children`, parent-child
+dependents)으로 거른다 — 워커가 범위 아래에 만든 손자 일감은 어느 바이너리에서도 배정되지
+않는다(`test_the_fixed_query_returns_no_grandchild_on_a_real_board` 가 실제 bd 보드에서 잰다 —
+같은 보드에서 조회 원문에는 손자가 있다). `--type task` 라서
 「한 판 확인」(chore)도 나오지 않는다.
 
 ### state 의 next
