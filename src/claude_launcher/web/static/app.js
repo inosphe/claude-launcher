@@ -16753,6 +16753,48 @@ function worktreeRowUsable() {
   return !worktreeWhy();
 }
 
+/* Why the parent's own checkout is not on offer, read off the same
+   conditions `worktreeParentOffer()` answers null for. The row-level
+   `worktreeWhy()` above says which fact shuts the whole row; this says which
+   fact leaves the row usable but the parent's radio empty, and those facts
+   call for different actions:
+   · the list on screen still describes the previous directory, so the
+     parent's directory has not been read yet (a fresh spawn open, or a
+     directory change whose fetch is in flight) -- waiting is the answer;
+   · the parent's session record carries no directory at all -- nothing to
+     read a checkout list from;
+   · the list really was read from the parent's directory and the child is
+     being sent elsewhere -- the radio cannot be taken by design.
+   One caption for all three is what told an operator their child was sent
+   elsewhere while the list was merely a tick behind (claunch-36kwf.1). */
+function worktreeParentWhy() {
+  if (worktreeParentOffer()) return "";
+  const parent = spawnParent();
+  if (!parent) {
+    // No parent named at all: the row itself is hidden, and there is no
+    // checkout to name. A parent NAMED before the poll carried its record
+    // never reaches here -- `worktreeWhy()` already shut the whole row.
+    const named = spawnParentName();
+    return named ? `waiting for ${named}'s session record` : "";
+  }
+  if (!parent.cwd) {
+    return `${parent.name}'s session record carries no directory`;
+  }
+  if (!newWorktreeGit.repo) {
+    return "the selected directory is not a git repository";
+  }
+  // The list on screen is not the parent's directory's. When the form already
+  // points at that directory, the read is on its way -- a wait, not a
+  // different destination. `newWorktreeGit.for` is what refreshNewWorktree
+  // stamps the landed list with, so this compares against what is on screen
+  // and the form's own directory is the destination.
+  if (worktreePathKey(newWorktreeGit.for) !== worktreePathKey(parent.cwd) &&
+      worktreePathKey(newSessionCwd()) === worktreePathKey(parent.cwd)) {
+    return `waiting for the list of ${parent.name}'s directory`;
+  }
+  return "the child is sent to another directory than its parent's";
+}
+
 /* The parent the Identity row NAMES, which is not always a session record in
    hand: the spawn form opens on a pinned parent before the session poll has
    carried it, and on such a tick `spawnParent()` is null while the row
@@ -16824,9 +16866,10 @@ function syncNewWorktree() {
   // (another parent, another directory, a shut row) goes back to the row's
   // default, so no dead radio is what the row holds.
   const offer = usable ? worktreeParentOffer() : null;
-  const whyParent = offer ? "" : (usable
-    ? "the child is sent to another directory than its parent's"
-    : worktreeWhy());
+  // The row-level reason when the whole row is shut; otherwise the reason the
+  // parent's own checkout is missing, which is one of three facts and not
+  // always "sent elsewhere" (claunch-36kwf.1).
+  const whyParent = offer ? "" : (usable ? worktreeParentWhy() : worktreeWhy());
   const parentRow = $("new-worktree-parent-row");
   if (parentRow) parentRow.classList.toggle("hidden", !named);
   const parentLabel = $("new-worktree-parent-label");
