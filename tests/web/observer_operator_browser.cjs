@@ -206,7 +206,7 @@ const lastSent = (method, suffix) => sent.filter(r => r.method === method && r.u
       // measured. A second is still far faster than the wait, and slow enough
       // that a press lands on the node it was aimed at.
       const interval = window.setInterval;
-      window.setInterval = (fn, ms, ...args) => interval(fn, ms === 10000 ? 1000 : ms, ...args);
+      window.setInterval = (fn, ms, ...args) => interval(fn, (ms === 10000 || ms === 3600000) ? 1000 : ms, ...args);
       // Chromium will not settle an action on an element whose box moves
       // between paints, so the page's own animations go off as well.
       //

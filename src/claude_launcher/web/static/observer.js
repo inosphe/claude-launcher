@@ -1201,6 +1201,8 @@ async function send(interrupt) {
   }catch(err){$("input-status").textContent=err.message;}finally{pending=false;controls();}
 }
 $("send").onclick=()=>send(false);$("interrupt").onclick=()=>send(true);
+/* Observer page poll period. Temporarily 3600s (was 10s); see the poll below. */
+const OBSERVER_POLL_MS = 3600 * 1000;
 let poll = null, routeScope = "global", routeName = "", generation = 0;
 function stop() { clearInterval(poll); poll=null; generation++; document.body.classList.remove("observer-active"); }
 async function open(scope = "global", name = "") {
@@ -1221,7 +1223,9 @@ async function open(scope = "global", name = "") {
   }
   render();
   operators()?.refresh();
-  poll=setInterval(()=>{if(!document.hidden){refresh();operators()?.refresh();}},10000);
+  // Temporarily 3600s (2026-11-20): each /api/observer answer is ~5.6 MB for
+  // ~4,900 sessions and was ~60% of the daemon's event-loop stall samples.
+  poll=setInterval(()=>{if(!document.hidden){refresh();operators()?.refresh();}},OBSERVER_POLL_MS);
 }
 composerState();
 dockState();

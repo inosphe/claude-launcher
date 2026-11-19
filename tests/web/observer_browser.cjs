@@ -218,7 +218,7 @@ async function fadeCost(page, selector, fade) {
     await page.addInitScript(() => {
       localStorage.setItem("claunch_token:/", "fixture-token");
       const interval=window.setInterval;
-      window.setInterval=(fn,ms,...args)=>interval(fn,ms===10000?100:ms,...args);
+      window.setInterval=(fn,ms,...args)=>interval(fn,(ms===10000||ms===3600000)?100:ms,...args);
     });
     const errors = []; page.on("pageerror", error => errors.push(error.message));
     await page.goto(`http://127.0.0.1:${server.address().port}/#/observer`);
