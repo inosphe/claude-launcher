@@ -31,7 +31,10 @@
         records the tail they used to wait for came 26 s and more after
         /api/daemon answered (claunch-5cijd.7.1). The tail then routes
         nothing a second time, and a page that renders against the rail's
-        caches (#/sysperf here) still waits for the tail.
+        caches (#/sysperf here) still waits for the tail. Since
+        claunch-5cijd.19 #/context frames nothing: it opens the attention
+        path panel at once and the address goes to Home, which the tail
+        routes after the rail's reads.
 
    The fixture holds /api/daemon, which is the answer boot() waits on, so the
    page is inside its boot window until the test releases it. It can also hold
@@ -308,8 +311,7 @@ const server = http.createServer((req, res) => {
 
     // 5. Entered directly at a framed page: the frame is up while boot() is
     //    still reading the rail, and the tail adds nothing to it.
-    for (const [hash, view, frame] of [["#/context", "context-view", "iframe.context-frame"],
-                                       ["#/timeline", "timeline-view", "iframe.timeline-frame"]]) {
+    for (const [hash, view, frame] of [["#/timeline", "timeline-view", "iframe.timeline-frame"]]) {
       await load(hash, { holdSessions: true });
       releaseDaemon();
       await until(() => sessionsWaiters.length >= 1, `the rail's sessions read (${hash})`);
@@ -327,6 +329,20 @@ const server = http.createServer((req, res) => {
                    .classList.contains("hidden"), view), false,
                    `${hash}: the page is still the one on screen after the tail`);
     }
+    // #/context opens the attention path panel (claunch-5cijd.19) as boot()
+    // starts reading, and the address goes to Home, which the tail routes
+    // once the rail's reads are in.
+    await load("#/context", { holdSessions: true });
+    releaseDaemon();
+    await until(() => sessionsWaiters.length >= 1, "the rail's sessions read (#/context)");
+    await page.waitForSelector("#attn-panel:not([hidden])", { timeout: 5000 });
+    assert.equal(await page.evaluate(() => booted), false, "#/context: the panel stands while boot() is still reading");
+    assert.equal(await page.evaluate(() => location.hash), "#/", "#/context: the address went to Home");
+    releaseSessions();
+    await page.waitForFunction(() => booted === true, null, { timeout: 15000 });
+    await page.waitForFunction(() => !document.getElementById("home-view").classList.contains("hidden"), null, { timeout: 5000 });
+    assert.equal(await page.evaluate(() => document.querySelectorAll("iframe.context-frame").length), 0, "#/context frames nothing");
+    assert.equal(await page.evaluate(() => document.getElementById("attn-panel").hidden), false, "the panel is still open after the tail");
     // A page drawn from the rail's caches is not routed early: with the same
     // read held, #/sysperf is not opened until the tail.
     await load("#/sysperf", { holdSessions: true });
