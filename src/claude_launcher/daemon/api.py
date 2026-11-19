@@ -812,6 +812,7 @@ def build_app(
         manager=manager,
         path=spawn_gate.path(),
         create=functools.partial(_spawn_gate_create, app),
+        model_permission=functools.partial(_spawn_model_permission, manager),
         notify=functools.partial(_deliver_to_session, manager),
         on_settle=lambda row: app["operators_v2"].spawn_settled(row),
     )
@@ -13718,6 +13719,14 @@ async def h_sessions_check(request: web.Request) -> web.Response:
     out: dict = {"ok": True, "warnings": warnings, "errors": errors}
 
     parent = str(body.get("parent") or "").strip()
+    actor = actors.from_request(request)
+    if actor.get("kind") == actors.AGENT:
+        asker = parent or str(actor.get("name") or "")
+        if asker:
+            permission = _spawn_model_permission(manager, asker, body)
+            out["model_permission"] = {
+                "requires_user_approval": bool(permission), "reason": permission,
+            }
     name = ""
     try:
         name = manager.settle_name(str(body.get("name") or ""),
@@ -14572,7 +14581,9 @@ async def h_session_spawn(request: web.Request) -> web.Response:
     # An agent's spawn waits behind the person's approval (claunch-iw5i8.16)
     # -- except a reviewer, which a workflow stands up at every landing and
     # the user chose to keep off the card.
-    if actor.get("kind") == actors.AGENT and (root or not spawn_gate_exempt(body)):
+    permission_reason = (_spawn_model_permission(manager, parent, body)
+                         if actor.get("kind") == actors.AGENT else "")
+    if actor.get("kind") == actors.AGENT and (root or permission_reason or not spawn_gate_exempt(body)):
         return await _file_spawn_request(request, parent, body, root=root, reason=reason)
     status, payload = await _spawn_child_reported(request, parent, body, created_by=actor)
     return json_response(payload, status=status)
@@ -14610,6 +14621,34 @@ def spawn_gate_exempt(body: dict) -> bool:
     return str(body.get("role") or "").strip().lower() == "reviewer"
 
 
+def _spawn_model_permission(manager, parent: str, body: dict) -> str:
+    """Why this agent request needs an explicit person decision.
+
+    Unknown model IDs are treated conservatively: their tier is not known.
+    Explicit small/large presets are authoritative even if their IDs overlap
+    with a higher preset.
+    """
+    model = str(body.get("model") or "").strip()
+    if not model or model.lower() == "default":
+        return "The default model requires explicit person approval."
+    if model.lower() in ("small", "large"):
+        return ""
+    if model.lower() in ("xlarge", "fable"):
+        return "The xlarge model requires explicit person approval."
+    try:
+        parent_def = manager.get(parent).sdef
+        selector = str(body.get("profile") or parent_def.profile)
+        borrow = str(body.get("borrow") or getattr(parent_def, "borrow", "") or "")
+        spec = providers.launch_spec(profile_mod.require_selector(selector),
+                                     borrow=profile_mod.require(borrow) if borrow else None)
+        selected = spec.model("subagent") if model.lower() == "subagent" else model
+        if selected and selected in (spec.model("small"), spec.model("large")):
+            return ""
+    except (profile_mod.ProfileError, providers.ProviderError, ManagerError, ValueError):
+        pass
+    return "The model is xlarge or its tier cannot be verified; explicit person approval is required."
+
+
 #: The children-body keys a top-level ask carries over to its
 #: ``POST /api/sessions`` spec; profile, project, cwd and worktree are set
 #: from the asker (:func:`_root_spec`).
@@ -14642,20 +14681,24 @@ async def _file_spawn_request(request: web.Request, parent: str, body: dict, *,
                               root: bool, reason) -> web.Response:
     gate: spawn_gate.SpawnGate = request.app["spawn_gate"]
     manager: SessionManager = request.app["manager"]
+    permission_reason = _spawn_model_permission(manager, parent, body)
     reason = spawn_gate.clean_reason(reason) or _first_line(body.get("task")) or (
         f"{parent} asks for a {'top-level session' if root else 'child session'}")
     try:
         if root:
             record = gate.submit_spawn(session=parent, spec=_root_spec(manager, parent, body),
                                        child_spec=dict(body), reason=reason,
-                                       scope=spawn_gate.ROOT)
+                                       scope=spawn_gate.ROOT, permission_reason=permission_reason,
+                                       check_model_permission=True)
         else:
             record = gate.submit_spawn(session=parent, spec=dict(body), reason=reason,
-                                       scope=spawn_gate.CHILD)
+                                       scope=spawn_gate.CHILD, permission_reason=permission_reason,
+                                       check_model_permission=True)
     except spawn_gate.GateRefused as exc:
         return json_error(exc.status, str(exc))
-    unanswered = ("created as your child from this spec" if root
-                  else "created as asked")
+    unanswered = ("cancelled; retry with an explicitly selected small or large model"
+                  if permission_reason else
+                  "created as your child from this spec" if root else "created as asked")
     return json_response({
         "pending": True,
         "request": record,

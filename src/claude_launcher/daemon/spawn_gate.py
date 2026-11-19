@@ -42,8 +42,9 @@ Two kinds of request:
   whose target is running again settles moot). **Reject** drops a failed
   request: until one of these answers it, the dashboard keeps it on the
   Waiting on you list beside its card.
-* **Unanswered** -- after :data:`GATE_TIMEOUT` (plus every extension) a
-  child request counts as approved (th-d9e343), and a root request creates
+* **Unanswered** -- after :data:`GATE_TIMEOUT` (plus every extension) an
+  agent request requiring model permission expires without creating anything.
+  Other child requests count as approved (th-d9e343), and a root request creates
   no top-level session: its ``child_spec`` is created as the asker's child
   instead (claunch-iw5i8.16).
 
@@ -399,6 +400,10 @@ def outcome_message(record: dict) -> str:
                 "It starts on the task you gave; follow it from your poll.")
     elif status == REJECTED:
         body = f"rejected (by {by}): nothing was created. Do not ask again for the same work."
+    elif status == EXPIRED and record.get("permission_reason"):
+        body = (f"cancelled: {record['permission_reason']} No session was created. "
+                "You may retry with an explicitly selected small or large model, "
+                "or ask the person to approve the original request.")
     elif status == FAILED:
         body = f"approved, but the create failed: {record.get('error') or 'unknown error'}"
     else:
@@ -425,12 +430,14 @@ class SpawnGate:
         create: Optional[Create] = None,
         notify: Optional[Callable[[str, str], bool]] = None,
         on_settle: Optional[Callable[[dict], None]] = None,
+        model_permission: Optional[Callable[[str, dict], str]] = None,
         timeout: float = GATE_TIMEOUT,
     ) -> None:
         self.manager = manager
         self.path = Path(path) if path is not None else None
         self._create = create
         self._notify = notify
+        self._model_permission = model_permission
         #: Called with every settled record (the operator's feed line).
         self.on_settle = on_settle
         self.timeout = timeout
@@ -527,15 +534,19 @@ class SpawnGate:
         asyncio.ensure_future(self.expire(rid))
 
     async def expire(self, rid: str) -> Optional[dict]:
-        """The deadline passed with no answer: a child spawn is created as
-        asked, a root spawn is created as the asker's child instead, and a
-        resume request expires into its fallback spawn."""
+        """Settle an unanswered request, checking model permission before creation."""
         row = self.records.get(rid)
         if row is None or row.get("status") != PENDING or row.get("hold"):
             return None
         if row.get("kind") == RESUME:
             return self._resume_to_spawn(row, EXPIRED, "timeout")
         self._clear(rid)
+        if row.get("check_model_permission") and self._model_permission:
+            spec = row.get("child_spec") if row.get("scope") == ROOT else row.get("spec")
+            row["permission_reason"] = self._model_permission(row["session"], spec or {})
+        if row.get("permission_reason"):
+            self._mark(row, EXPIRED, "timeout")
+            return self._finish(row)
         return await self._create_from(row, "timeout", as_child=True, setup=SETUP_AGENT)
 
     # ------------------------------------------------------------------ #
@@ -569,7 +580,8 @@ class SpawnGate:
 
     def submit_spawn(self, *, session: str, spec: dict, reason: str,
                      basis: Optional[dict] = None, origin: Optional[str] = None,
-                     scope: str = ROOT, child_spec: Optional[dict] = None) -> dict:
+                     scope: str = ROOT, child_spec: Optional[dict] = None,
+                     permission_reason: str = "", check_model_permission: bool = False) -> dict:
         """File a request to create a session from ``spec``: top-level
         (``scope`` root; ``child_spec``, default ``spec``, is what an
         unanswered request creates under the asker instead) or as the
@@ -588,6 +600,10 @@ class SpawnGate:
         record = self._record(SPAWN, session, reason, basis)
         record["scope"] = scope
         record["spec"] = dict(spec)
+        if check_model_permission:
+            record["check_model_permission"] = True
+        if permission_reason:
+            record["permission_reason"] = permission_reason
         if scope == ROOT:
             record["child_spec"] = dict(child_spec or spec)
         if origin:

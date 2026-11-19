@@ -185,6 +185,11 @@ def test_a_spawn_records_the_agent_the_dashboard_or_the_run(home, tmp_path, monk
     # exempt (a reviewer, which needs a mesh this test does not set up): the
     # exempt one is created at once and recorded as the agent's.
     monkeypatch.setattr(api, "spawn_gate_exempt", lambda body: body.get("name") == "byagent")
+    # The model gate (claunch-gyxz7) is a second reason an agent's spawn waits
+    # for a person, and this body names no model. Naming one instead is a
+    # separate agent policy ("spawn.allow_args") this test does not set up, so
+    # the gate is stubbed here and pinned by tests/test_spawn_gate.py.
+    monkeypatch.setattr(api, "_spawn_model_permission", lambda manager, parent, body: "")
 
     async def run():
         mgr = _manager()

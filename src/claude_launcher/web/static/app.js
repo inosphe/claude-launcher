@@ -76318,6 +76318,9 @@ function spawnGateClock(rec) {
   if (rec.kind === "resume") {
     return `not resumed — a new session is asked for instead — in ${left}${more}`;
   }
+  if (rec.permission_reason) {
+    return `user approval required — cancelled in ${left} if unanswered${more}`;
+  }
   if (rec.scope === "child") return `auto-approves in ${left} — created as asked${more}`;
   if (rec.scope === "root") {
     return `no answer in ${left}: no top-level session — created as ` +

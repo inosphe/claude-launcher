@@ -257,6 +257,82 @@ def test_reject_creates_nothing(home, tmp_path):
     assert world.created == [] and "rejected" in world.notes[0][1]
 
 
+def test_model_permission_timeout_cancels_and_allows_corrected_retry(home, tmp_path):
+    world = _World(tmp_path)
+    row = world.gate.submit_spawn(session="op", spec=SPEC, reason="work",
+                                  permission_reason="The default model requires approval.")
+    result = asyncio.run(world.gate.expire(row["id"]))
+    assert result["status"] == "expired"
+    assert not world.created
+    assert "retry" in world.notes[0][1]
+    assert "small or large" in world.notes[0][1]
+
+
+def test_model_permission_person_can_approve(home, tmp_path):
+    world = _World(tmp_path)
+    row = world.gate.submit_spawn(session="op", spec=SPEC, reason="work",
+                                  permission_reason="The default model requires approval.")
+    result = asyncio.run(world.gate.approve(row["id"]))
+    assert result["status"] == "approved"
+    assert len(world.created) == 1
+
+
+@pytest.mark.parametrize("model,allowed", [
+    (None, False), ("default", False), ("xlarge", False),
+    ("small", True), ("large", True), ("unknown-model", False),
+])
+def test_spawn_model_permission_presets(home, model, allowed):
+    from claude_launcher.daemon.api import _spawn_model_permission
+    manager = _manager(_FakeSession("op"))
+    assert bool(_spawn_model_permission(manager, "op", {"model": model})) is not allowed
+
+
+@pytest.mark.parametrize("body", [
+    {},                                       # the s7388 request: no model key
+    {"handle": "worker-x", "role": "worker"},
+    {"model": None},
+    {"model": ""},
+])
+def test_a_request_naming_no_model_is_blocked_though_the_parent_is_fable(home, body):
+    """The reported shape (claunch-1x549): a spawn body with no ``model`` key
+    inherits the parent's selection at create time (``spawn.validate``:
+    ``child["model"] = parent.get("model")``). With a fable parent that is an
+    xlarge session nobody chose. The empty-model branch covers it — this test
+    names that branch, so deleting the inheritance path's guard goes red."""
+    from claude_launcher.daemon.api import _spawn_model_permission
+    manager = _manager(_FakeSession("op"))
+    manager.get("op").sdef = SessionDef(name="op", harness="claude", cwd="/w/op",
+                                        profile="nc:claude", model="fable")
+    assert _spawn_model_permission(manager, "op", body)
+
+
+def test_spawn_model_permission_resolves_profile_ids(home, monkeypatch):
+    from claude_launcher.daemon import api
+    from claude_launcher.provider_spec import ProviderSpec
+    manager = _manager(_FakeSession("op"))
+    manager.get("op").sdef = SessionDef(name="op", harness="py", cwd="/w/op", profile="p")
+    monkeypatch.setattr(api.profile_mod, "require_selector", lambda name: name)
+    monkeypatch.setattr(api.providers, "launch_spec", lambda *args, **kwargs: ProviderSpec(
+        models={"small": "cheap", "large": "shared", "xlarge": "shared",
+                "subagent": "default"}))
+    assert api._spawn_model_permission(manager, "op", {"model": "shared"}) == ""
+    assert api._spawn_model_permission(manager, "op", {"model": "xlarge"})
+    assert "default model" in api._spawn_model_permission(manager, "op", {"model": "default"})
+    assert api._spawn_model_permission(manager, "op", {"model": "subagent"})
+    assert api._spawn_model_permission(manager, "op", {"model": "unknown"})
+    assert api._spawn_model_permission(manager, "op", {"model": "opus"})
+
+
+def test_model_permission_rechecked_at_timeout(home, tmp_path):
+    world = _World(tmp_path)
+    world.gate._model_permission = lambda session, spec: "Model now requires approval."
+    row = world.gate.submit_spawn(session="op", spec=SPEC, reason="work",
+                                  check_model_permission=True)
+    result = asyncio.run(world.gate.expire(row["id"]))
+    assert result["status"] == "expired"
+    assert world.created == []
+
+
 def test_manual_holds_the_request_open_until_the_form_links_its_session(home, tmp_path):
     world = _World(tmp_path)
     rid = _spawn(world)["id"]
@@ -832,6 +908,10 @@ def test_an_agents_spawn_files_a_request_and_a_reviewer_does_not(home, tmp_path,
         client = await _client(app)
         agent = {**AUTH, "X-Claunch-Actor": "agent:op"}
         try:
+            resp = await client.post("/api/sessions/check", headers=agent,
+                                     json={"parent": "op", "model": "default"})
+            checked = await resp.json()
+            assert checked["model_permission"]["requires_user_approval"] is True
             # an agent's child spawn: a pending request, nothing made
             resp = await client.post("/api/sessions/op/children", headers=agent,
                                      json={"task": "fix it\nin detail", "name": "kid"})
@@ -841,6 +921,8 @@ def test_an_agents_spawn_files_a_request_and_a_reviewer_does_not(home, tmp_path,
             assert record["scope"] == "child" and record["session"] == "op"
             assert record["spec"] == {"task": "fix it\nin detail", "name": "kid"}
             assert record["reason"] == "fix it" and made == []
+            expired = await gate.expire(record["id"])
+            assert expired["status"] == "expired" and not made
 
             # a root ask: the top-level spec from the asker, the body as the child
             resp = await client.post("/api/sessions/op/children", headers=agent,
@@ -853,11 +935,17 @@ def test_an_agents_spawn_files_a_request_and_a_reviewer_does_not(home, tmp_path,
                                       "cwd": "/w/op", "worktree": ""}
             assert record["child_spec"] == {"task": "new line of work"}
 
-            # a reviewer child is not gated
+            # A reviewer with a permitted model keeps the gate exemption.
             resp = await client.post("/api/sessions/op/children", headers=agent,
-                                     json={"role": "reviewer", "handle": "op-rev"})
+                                     json={"role": "reviewer", "handle": "op-rev", "model": "large"})
             assert resp.status == 201 and made[0][0] == "op"
             assert made[0][2] == {"kind": "agent", "name": "op"}
+
+            # Default still requires a person's approval for a reviewer.
+            resp = await client.post("/api/sessions/op/children", headers=agent,
+                                     json={"role": "reviewer", "handle": "op-rev2"})
+            assert resp.status == 202
+            assert (await resp.json())["request"]["permission_reason"]
 
             # a person's spawn is not gated; a person cannot ask for 'root' here
             resp = await client.post("/api/sessions/op/children", headers=AUTH,
