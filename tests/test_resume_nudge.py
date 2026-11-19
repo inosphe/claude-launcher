@@ -22,7 +22,7 @@ import pytest
 
 from claude_launcher import store
 from claude_launcher.cflow import engine as cflow_engine
-from claude_launcher.daemon import activity, db, paths, resume
+from claude_launcher.daemon import activity, db, paths, restart_wait, resume
 from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.manager import SessionManager
 
@@ -752,6 +752,132 @@ def test_a_non_tui_harness_is_not_waited_on_for_bracketed_paste(home, tmp_path,
 # --------------------------------------------------------------------------- #
 # the whole chain, on a real PTY
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# a session waiting on the restart with await_daemon_restart (claunch-2ybw3.4)
+# --------------------------------------------------------------------------- #
+def _restored(*, busy=(), idle=(), adopted=()):
+    """A manager as the boot reads one after ``restore_all``."""
+    return types.SimpleNamespace(
+        resumed_busy=list(busy), resumed_idle=list(idle), adopted=list(adopted))
+
+
+def test_an_adopted_session_waiting_on_the_restart_is_not_typed_into(
+        home, tmp_path, monkeypatch, instant):
+    """Its tool call lived through the restart and returns the news itself."""
+    monkeypatch.setattr(resume, "gate", lambda cwd, scope: True)
+    restart_wait.register("w1", timeout=1800.0, boot_id="boot-a")
+    restored = _restored(busy=["w1", "w2"], adopted=["w1", "w2"])
+
+    waiters = resume.restart_waiters(restored)
+    assert waiters == {"w1"}
+
+    waiting, working = _Session("w1", str(tmp_path)), _Session("w2", str(tmp_path))
+    nudge = resume.ResumeNudge(
+        _Manager({"w1": waiting, "w2": working}), restored.resumed_busy,
+        exclude=waiters, poll=0.01, window=5.0,
+    )
+    asyncio.run(_drain(nudge))
+
+    assert waiting.delivered == [], "session resume was typed into a waiting session"
+    assert nudge.delivered == ["w2"] and len(working.delivered) == 1
+    assert "session resume" in working.delivered[0]
+    assert nudge.excluded == {"w1"}
+
+
+def test_a_relaunched_session_that_was_waiting_is_still_nudged(
+        home, tmp_path, monkeypatch, instant):
+    """Its process ended with the restart and took the call with it: the
+    nudge is the only notice of the restart it gets."""
+    monkeypatch.setattr(resume, "gate", lambda cwd, scope: True)
+    restart_wait.register("w1", timeout=1800.0, boot_id="boot-a")
+    restored = _restored(busy=["w1"], adopted=[])
+
+    waiters = resume.restart_waiters(restored)
+    assert waiters == set()
+
+    session = _Session("w1", str(tmp_path))
+    nudge = resume.ResumeNudge(
+        _Manager({"w1": session}), restored.resumed_busy,
+        exclude=waiters, poll=0.01, window=5.0,
+    )
+    asyncio.run(_drain(nudge))
+
+    assert nudge.delivered == ["w1"]
+    assert "session resume" in session.delivered[0]
+    assert restart_wait.read("w1") is None
+
+
+def test_a_wait_that_already_timed_out_does_not_excuse_the_session(
+        home, tmp_path, monkeypatch, instant):
+    monkeypatch.setattr(resume, "gate", lambda cwd, scope: True)
+    restart_wait.register("w1", timeout=60.0, boot_id="boot-a", now=time.time() - 3600)
+    restored = _restored(busy=["w1"], adopted=["w1"])
+
+    waiters = resume.restart_waiters(restored)
+    assert waiters == set()
+
+    session = _Session("w1", str(tmp_path))
+    nudge = resume.ResumeNudge(
+        _Manager({"w1": session}), restored.resumed_busy,
+        exclude=waiters, poll=0.01, window=5.0,
+    )
+    asyncio.run(_drain(nudge))
+    assert nudge.delivered == ["w1"]
+
+
+def test_a_waiting_session_recorded_idle_is_left_off_the_recent_list_too(
+        home, tmp_path, monkeypatch, instant):
+    """The host moves a long tool call to the background after a minute, so a
+    waiting session can be recorded idle; it is found there as well."""
+    gate, calls = _recorded_gate(True)
+    monkeypatch.setattr(resume, "gate", gate)
+    restart_wait.register("w2", timeout=1800.0, boot_id="boot-a")
+    restored = _restored(busy=["w1"], idle=["w2", "w3"], adopted=["w1", "w2", "w3"])
+
+    waiters = resume.restart_waiters(restored)
+    assert waiters == {"w2"}
+
+    sessions = {n: _Session(n, str(tmp_path)) for n in ("w1", "w2", "w3")}
+    nudge = resume.ResumeNudge(
+        _Manager(sessions), restored.resumed_busy, recent=["w2", "w3"],
+        operators=["w2"], exclude=waiters, poll=0.01, window=5.0,
+    )
+    asyncio.run(_drain(nudge))
+
+    assert sessions["w2"].delivered == []
+    assert sorted(nudge.delivered) == ["w1", "w3"]
+    assert "w2" not in [name for name, _ in calls]
+
+
+def test_a_blank_session_is_told_even_when_it_was_waiting(home, tmp_path):
+    """A session that came back with nothing in it has no call to hear from."""
+    nudge = resume.ResumeNudge(
+        _Manager({}), ["w1"], blank=["w1"], exclude=["w1", "w2"], enabled=False)
+    assert nudge.excluded == {"w2"}
+
+
+def test_unreadable_markers_cost_nobody_the_nudge(home, monkeypatch):
+    def boom(names, adopted):
+        raise OSError("disk")
+
+    monkeypatch.setattr(restart_wait, "consume", boom)
+    assert resume.restart_waiters(_restored(busy=["w1"], adopted=["w1"])) == set()
+
+
+def test_the_boot_builds_its_nudge_without_the_waiters():
+    """The wiring: the boot's nudge takes ``restart_waiters`` as ``exclude``.
+    The nudge built after a late PTY-host relaunch does not: every session it
+    names was relaunched, so none of them still has the call."""
+    import inspect
+
+    from claude_launcher.daemon import __main__ as daemon_main
+
+    source = inspect.getsource(daemon_main)
+    assert source.count("resume.restart_waiters(manager)") == 1
+    boot = source.index("resume_nudge = resume.ResumeNudge(")
+    assert "exclude=resume.restart_waiters(manager)" in source[boot:boot + 1200]
+
+
 CHILD = (
     "import sys\n"
     "print('READY')\n"

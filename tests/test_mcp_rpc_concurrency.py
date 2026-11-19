@@ -1,5 +1,6 @@
 """``mcp_rpc.Server.serve`` answers a call while another is still running, and
-a cancelled call stops (claunch-368ef)."""
+a cancelled call stops (claunch-368ef). A call may also send
+``notifications/progress`` while it runs (claunch-2ybw3.4)."""
 
 from __future__ import annotations
 
@@ -21,12 +22,16 @@ def _slow(name: str, args: dict) -> dict:
     if name == "slow":
         cancelled = mcp_rpc.cancel_event().wait(30)
         return {"cancelled": cancelled}
+    if name == "tick":
+        sent = [mcp_rpc.progress(1, 3, "one"), mcp_rpc.progress(2)]
+        mcp_rpc.cancel_event().wait(float(args.get("hold", 0)))
+        return {"sent": sent, "late": mcp_rpc.progress(3, 3)}
     return {"tool": name}
 
 
 SERVER = mcp_rpc.Server(
     name="test",
-    tools=({"name": "slow"}, {"name": "fast"}),
+    tools=({"name": "slow"}, {"name": "fast"}, {"name": "tick"}),
     dispatch=_slow,
     errors=(_Boom,),
 )
@@ -122,3 +127,93 @@ def test_requests_other_than_tools_call_are_answered_in_order(monkeypatch):
     assert [wire.read()["id"], wire.read()["id"]] == [2, 3]
     wire.cancel(1)
     wire.close()
+
+
+# -- progress (claunch-2ybw3.4) --------------------------------------------------------------
+
+def _tick(wire, msg_id, *, meta=None, hold=0):
+    params = {"name": "tick", "arguments": {"hold": hold}}
+    if meta is not None:
+        params["_meta"] = meta
+    wire.send({"jsonrpc": "2.0", "id": msg_id, "method": "tools/call", "params": params})
+
+
+def _result(response) -> dict:
+    return json.loads(response["result"]["content"][0]["text"])
+
+
+def test_a_call_sends_progress_under_the_token_the_host_gave(monkeypatch):
+    wire = _Wire(monkeypatch)
+    _tick(wire, 1, meta={"progressToken": "tok-7"})
+
+    first, second, third, response = wire.read(), wire.read(), wire.read(), wire.read()
+
+    assert first == {
+        "jsonrpc": "2.0", "method": "notifications/progress",
+        "params": {"progressToken": "tok-7", "progress": 1, "total": 3, "message": "one"},
+    }
+    # no total and no message: neither key is sent
+    assert second["params"] == {"progressToken": "tok-7", "progress": 2}
+    assert third["params"] == {"progressToken": "tok-7", "progress": 3, "total": 3}
+    assert "id" not in first, "a notification carries no id"
+    assert response["id"] == 1
+    assert _result(response) == {"sent": [True, True], "late": True}
+    wire.close()
+
+
+def test_an_integer_token_is_echoed_as_an_integer(monkeypatch):
+    wire = _Wire(monkeypatch)
+    _tick(wire, 1, meta={"progressToken": 42})
+    assert wire.read()["params"]["progressToken"] == 42
+    wire.close()
+
+
+def test_a_call_without_a_token_sends_no_progress(monkeypatch):
+    wire = _Wire(monkeypatch)
+    _tick(wire, 1)
+    _tick(wire, 2, meta={})
+    _tick(wire, 3, meta={"progressToken": True})
+
+    # The only lines on the wire are the three answers.
+    answers = sorted((wire.read() for _ in range(3)), key=lambda r: r["id"])
+    assert [r["id"] for r in answers] == [1, 2, 3]
+    for response in answers:
+        assert _result(response) == {"sent": [False, False], "late": False}
+    wire.close()
+
+
+def test_progress_belongs_to_the_call_that_sent_it(monkeypatch):
+    wire = _Wire(monkeypatch)
+    _tick(wire, 1, meta={"progressToken": "a"})
+    assert [wire.read()["params"]["progressToken"] for _ in range(3)] == ["a"] * 3
+    assert wire.read()["id"] == 1
+    # The next call on the wire has no token: the first one's does not leak
+    # into it, whichever worker thread runs it.
+    _tick(wire, 2)
+    response = wire.read()
+    assert response["id"] == 2 and _result(response)["sent"] == [False, False]
+    wire.close()
+
+
+def test_a_cancelled_call_sends_no_further_progress(monkeypatch):
+    wire = _Wire(monkeypatch)
+    _tick(wire, 1, meta={"progressToken": "a"}, hold=30)
+    assert [wire.read()["params"]["progress"] for _ in range(2)] == [1, 2]
+    wire.cancel(1)
+    wire.call(2, "fast")
+
+    # Call 1 was cancelled while it held: neither its last progress nor an
+    # answer follows.
+    assert wire.read()["id"] == 2
+    wire.close()
+    assert not wire.thread.is_alive()
+
+
+def test_progress_outside_serve_sends_nothing():
+    assert mcp_rpc.progress(1, 2, "x") is False
+    # ...and a direct handle() is such a call: it has no wire to write to.
+    response = SERVER.handle({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "tick", "arguments": {}, "_meta": {"progressToken": "t"}},
+    })
+    assert _result(response) == {"sent": [False, False], "late": False}

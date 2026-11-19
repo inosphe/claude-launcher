@@ -4437,6 +4437,25 @@ and its sessions with SIGTERM before it relaunches them, so no conversation
 runs twice; if the host cannot be ended, the sessions it runs are left there,
 are not relaunched, and the daemon log says so.
 
+**Waiting for a restart from inside a session.** The MCP tool
+`await_daemon_restart` is one call that returns when a different daemon is
+serving (`restarted: true`, with the new `boot_id` and start time, once that
+daemon has finished restoring its sessions) or says `restarted: false,
+reason: "timeout"` when none did in time. It only waits: restarting and
+stopping the daemon stay the user's commands and the tool starts neither. The
+timeout is the call's `timeout` (30 to 86400 seconds) or the daemon setting
+`restart_wait_timeout` (`claunch daemon config restart_wait_timeout 1800`,
+the default). The call can only outlive the restart where the session does,
+so it needs `pty_host` on and a restart that keeps sessions: a session whose
+process a restart would end is answered `supported: false` with the reason at
+once, and hears of the restart through the resume notice as before. A session
+that waits in the tool and is kept is left off that notice, because the tool's
+result already tells it; one that was relaunched after all (`--with-pty-host`,
+`daemon stop` then `start`, a host that died) lost the call and gets the
+notice. While it waits the tool sends MCP progress notifications once a
+minute, which is what keeps Claude Code from ending a call that has been
+silent for 1800 seconds (`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`).
+
 **A profiled restart.** The web UI's daemon card has a third button,
 *Restart with profiling*, and a session's gated restart request offers
 *Approve, with profiling* beside Approve. Either one restarts exactly as its

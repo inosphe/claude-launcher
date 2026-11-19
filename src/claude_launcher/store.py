@@ -471,6 +471,11 @@ DAEMON_DEFAULTS = {
     # Run session PTYs in a separate PTY host process (claunch-xnnct, stage
     # 1: POSIX only; a daemon exit still ends its sessions). Read at start.
     "pty_host": False,
+    # How long the await_daemon_restart MCP tool waits for a restart when its
+    # call names no timeout, in seconds (daemon/restart_wait.py,
+    # claunch-2ybw3.4). 30 to 86400; anything else reads as 1800. Read on
+    # every call.
+    "restart_wait_timeout": 1800.0,
     # How long an agent-requested daemon restart may wait on the web UI's
     # approval before it counts as approved and goes out (see
     # daemon/restart_gate.py). Seconds. Read when the daemon constructs its

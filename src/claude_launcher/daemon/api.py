@@ -81,6 +81,7 @@ from . import vscode as vscode_mod
 from . import cflow2_approve, cflow2_web
 from . import cflow2_definition
 from . import agent_timers
+from . import restart_wait
 from . import rail_superseded, session_timers, session_prs, session_procs
 from . import pr_actions, pr_stamps
 from ..cflow2 import expr as cflow2_expr, frontend as cflow2_frontend
@@ -1691,6 +1692,11 @@ def build_app(
     # Creating the one kind the API owns: a report timer the agent set for
     # itself (daemon/agent_timers.py). The GET above reads every source.
     r.add_post("/api/sessions/{name}/timers", h_session_timer_add)
+    # A session waiting for the daemon to restart (daemon/restart_wait.py):
+    # the await_daemon_restart MCP tool registers before it waits and clears
+    # when its wait ends without a restart.
+    r.add_post("/api/sessions/{name}/restart-wait", h_session_restart_wait_add)
+    r.add_delete("/api/sessions/{name}/restart-wait", h_session_restart_wait_clear)
     r.add_get("/api/sessions/{name}/procs", h_session_procs)
     r.add_get("/api/sessions/{name}/rail-commits", h_session_rail_commits)
     r.add_post("/api/sessions/{name}/procs/{pid}/kill", h_session_proc_kill)
@@ -15919,6 +15925,48 @@ async def h_session_timer_add(request: web.Request) -> web.Response:
         return json_error(400, str(exc))
     return json_response(
         {"session": session.sdef.name, "timer": record}, status=201)
+
+
+async def h_session_restart_wait_add(request: web.Request) -> web.Response:
+    """Register this session's wait for a daemon restart (claunch-2ybw3.4).
+
+    Answers what the ``await_daemon_restart`` MCP tool needs before it waits:
+    which daemon this is (``boot_id`` -- a different one answering later is
+    the restart), how long to wait, and whether the call can outlive a
+    restart at all (``supported``, :func:`restart_wait.kept`). When it
+    cannot, nothing is recorded and the tool returns at once. Otherwise the
+    marker written here is what keeps the next daemon's resume nudge from
+    typing the same news into a session that already has it as a tool result.
+    This route starts no restart: that stays the user's command.
+    """
+    session = _session(request)
+    name = session.sdef.name
+    body = await _json_body(request)
+    try:
+        timeout = restart_wait.timeout_from(body.get("timeout"))
+    except ValueError as exc:
+        return json_error(400, str(exc))
+    out = {
+        "session": name,
+        "boot_id": request.app["boot_id"],
+        "started_at": request.app["started_wall"],
+        "timeout": timeout,
+    }
+    supported, reason = restart_wait.kept(session)
+    if not supported:
+        return json_response({**out, "supported": False, "reason": reason})
+    record = await asyncio.to_thread(
+        restart_wait.register, name, timeout=timeout, boot_id=request.app["boot_id"],
+    )
+    return json_response({**out, "supported": True, "deadline": record["deadline"]},
+                         status=201)
+
+
+async def h_session_restart_wait_clear(request: web.Request) -> web.Response:
+    """Drop this session's restart wait: its call timed out or was cancelled."""
+    session = _session(request)
+    cleared = await asyncio.to_thread(restart_wait.clear, session.sdef.name)
+    return json_response({"session": session.sdef.name, "cleared": cleared})
 
 
 async def h_session_procs(request: web.Request) -> web.Response:
