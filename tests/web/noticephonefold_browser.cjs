@@ -147,6 +147,8 @@ const SHORT_ASK = {
       const tops = new Set(visibleButtons.map(b => Math.round(b.getBoundingClientRect().top)));
       const tRect = toggle && shown(toggle) ? toggle.getBoundingClientRect() : null;
       const close = node.querySelector(":scope > .notice-close");
+      const controls = node.querySelector(":scope > .notice-controls");
+      const controlsShown = shown(controls);
       const closeRect = close && shown(close) ? close.getBoundingClientRect() : null;
       // The strip's own clamp (style.css, the fold-two-row block): a folded
       // card keeps up to two lines of its body, measured in the box's own
@@ -171,13 +173,38 @@ const SHORT_ASK = {
         // on (claunch-8czp7.11: at 375 and 360 it covered Reject).
         rowOverflow: aRect ? actions.scrollWidth - actions.clientWidth : 0,
         pressesInside: aRect ? pRects.every(r => r.right <= aRect.right + 0.5) : false,
+        // Whether any answer press is actually under the toggle. Both axes
+        // count since claunch-0uwor: the toggle moved to the card's fixed
+        // controls row, so a horizontal overlap alone is two presses on two
+        // different rows, not one covering the other.
         toggleCovers: tRect ? pRects.filter(r => r.right > tRect.left + 0.5
-          && r.left < tRect.right - 0.5).length : 0,
+          && r.left < tRect.right - 0.5 && r.bottom > tRect.top + 0.5
+          && r.top < tRect.bottom - 0.5).length : 0,
         toggle: tRect ? toggle.textContent.trim() : null,
         toggleInside: tRect ? tRect.left >= box.left - 1 && tRect.right <= box.right + 1 : false,
         closeInside: closeRect ? closeRect.left >= box.left - 1
           && closeRect.right <= box.right + 1 && closeRect.top >= box.top - 1 : false,
         text: node.innerText,
+        controlsShown,
+        controlsPresses: controls ? [...controls.querySelectorAll("button")].filter(shown)
+          .map(b => b.textContent.trim()) : null,
+        controlsTop: controlsShown
+          ? Math.round(controls.getBoundingClientRect().top - node.getBoundingClientRect().top) : null,
+        controlsH: controlsShown ? controls.getBoundingClientRect().height : 0,
+        // The three card presses read from wherever they now stand, so the
+        // assertions below name a press rather than a container
+        // (claunch-0uwor moved them to the card's fixed controls row).
+        hideTop: (() => {
+          const b = node.querySelector(".gate-hide");
+          return b && shown(b) ? Math.round(b.getBoundingClientRect().top - node.getBoundingClientRect().top) : null;
+        })(),
+        backTop: (() => {
+          const b = node.querySelector(".notice-back");
+          return b && shown(b) ? Math.round(b.getBoundingClientRect().top - node.getBoundingClientRect().top) : null;
+        })(),
+        toggleTop: tRect ? Math.round(tRect.top - node.getBoundingClientRect().top) : null,
+        titleTop: title && shown(title)
+          ? Math.round(title.getBoundingClientRect().top - node.getBoundingClientRect().top) : null,
         whenShown: shown(node.querySelector(":scope > .notice-when")),
         foldShown,
         foldLineH,
@@ -189,9 +216,13 @@ const SHORT_ASK = {
     // Two rows: the title line and one row of buttons, plus the card's own
     // padding and borders and the actions row's top margin.
     const twoRowsMax = (m) => m.titleLineH * 1.5 + m.buttonH + 6 + 2 * 8 + 2 + 4;
-    // The collapsed card is those two rows plus the body preview it keeps
-    // (none when the card has no body to preview).
-    const collapsedMax = (m) => twoRowsMax(m) + (m.foldShown ? m.foldLineH * 2 + 1 : 0);
+    // The collapsed card is those two rows plus what the card now also
+    // carries: the fixed controls row at its top (claunch-0uwor — the reader
+    // asked for the toggle, back and Hide to stop moving, and accepted the
+    // extra line that costs on a phone), and the body preview it keeps (none
+    // when the card has no body to preview).
+    const collapsedMax = (m) => twoRowsMax(m) + (m.controlsH || 0) + 4
+      + (m.foldShown ? m.foldLineH * 2 + 1 : 0);
     const clickToggle = async (sel) => {
       await page.evaluate((sel) => document.querySelector(`${sel} .notice-fold-toggle`).click(), sel);
       await settle();
@@ -210,8 +241,18 @@ const SHORT_ASK = {
     let m = await measure(R);
     assert.match(m.classes, /\bfold-two-row\b/, `restart: marked two-row (${m.classes})`);
     assert.match(m.classes, /\bfolded\b/, "restart: folded by default");
-    assert.deepEqual(m.shownChildren, ["notice-close", "notice-title", "notice-fold", "gate-actions"],
-      "restart folded: Delete, the title, the body preview and the actions row are drawn");
+    assert.deepEqual(m.shownChildren, ["notice-close", "notice-controls", "notice-title", "notice-fold", "gate-actions"],
+      "restart folded: Delete, the controls row, the title, the body preview and the actions row are drawn");
+    // claunch-0uwor: the three card presses stand on the controls row at the
+    // card's top, drawn while the card is folded, and they all sit at the
+    // same offset — the point of the request.
+    assert.equal(m.controlsPresses && m.controlsPresses.join(","), "▸ more,▾ back,Hide",
+      `restart folded: the controls row is ▸ more, ▾ back, Hide (${m.controlsPresses})`);
+    assert.equal(m.toggleTop, m.controlsTop, `restart folded: the toggle is on the controls row (${m.toggleTop} vs ${m.controlsTop})`);
+    assert.equal(m.backTop, m.controlsTop, `restart folded: back is on the controls row (${m.backTop})`);
+    assert.equal(m.hideTop, m.controlsTop, `restart folded: Hide is on the controls row (${m.hideTop})`);
+    assert.ok(m.controlsTop < m.titleTop,
+      `restart folded: the controls row is above the title (${m.controlsTop} vs ${m.titleTop})`);
     assert.ok(m.closeInside, "restart folded: Delete is reachable inside the card");
     assert.ok(m.titleH <= m.titleLineH * 1.5, `restart folded: the title is one line (${m.titleH} vs ${m.titleLineH})`);
     assert.equal(m.buttonRows, 1, "restart folded: the presses are one row");
@@ -250,6 +291,20 @@ const SHORT_ASK = {
       assert.ok(f.pressesInside, `restart at ${width}: every answer is inside the row`);
       assert.equal(f.toggleCovers, 0, `restart at ${width}: the toggle covers no answer`);
       assert.ok(f.toggleInside, `restart at ${width}: the toggle is inside the card`);
+      // claunch-0uwor: on the narrowest phone the controls row still fits
+      // the card — the three presses wrap inside it rather than run past the
+      // card's right edge, and every one of them is drawn.
+      assert.equal(f.controlsPresses && f.controlsPresses.length, 3,
+        `restart at ${width}: all three controls are drawn (${f.controlsPresses})`);
+      const dockFits = await page.evaluate((sel) => {
+        const node = document.querySelector(sel);
+        const dock = node.querySelector(":scope > .notice-controls");
+        const b = node.getBoundingClientRect();
+        return [...dock.querySelectorAll("button")]
+          .every(x => { const r = x.getBoundingClientRect();
+            return r.left >= b.left - 1 && r.right <= b.right + 1; });
+      }, R);
+      assert.ok(dockFits, `restart at ${width}: every control is inside the card`);
     }
     await page.setViewportSize({ width: 390, height: 844 });
     await settle();
@@ -260,7 +315,7 @@ const SHORT_ASK = {
     assert.ok(!/\bfolded\b/.test(m.classes), "restart open: not folded");
     assert.ok(m.text.includes("reason: apply the new build"), "restart open: the reason is drawn");
     assert.ok(m.text.includes("auto-approves in"), "restart open: the session line is drawn");
-    for (const label of ["Approve", "Approve, with profiling", "+5 min", "Reject", "Hide", "1h", "6h", "24h"]) {
+    for (const label of ["Approve", "Approve, with profiling", "+5 min", "Reject", "1h", "6h", "24h"]) {
       assert.ok(m.presses.includes(label), `restart open: ${label} is drawn (${m.presses})`);
     }
     assert.ok(m.whenShown, "restart open: the age line is drawn");
@@ -278,8 +333,8 @@ const SHORT_ASK = {
     m = await measure(G);
     assert.match(m.classes, /\bfold-two-row\b/, `many: marked two-row (${m.classes})`);
     assert.match(m.classes, /\bfolded\b/, `many: folded (${m.classes})`);
-    assert.deepEqual(m.shownChildren, ["notice-close", "notice-title", "notice-fold", "gate-actions"],
-      "many folded: Delete, title, preview and actions");
+    assert.deepEqual(m.shownChildren, ["notice-close", "notice-controls", "notice-title", "notice-fold", "gate-actions"],
+      "many folded: Delete, the controls row, title, preview and actions");
     assert.ok(m.closeInside, "many folded: Delete is reachable inside the card");
     assert.ok(m.titleH <= m.titleLineH * 1.5, `many folded: the title is one line (${m.titleH})`);
     assert.ok(m.titleCut, "many folded: the long title is cut");
@@ -291,9 +346,12 @@ const SHORT_ASK = {
     await clickToggle(G);
     m = await measure(G);
     assert.ok(m.text.includes("회차 정리가 끝났다"), "many open: the body is drawn");
-    for (const label of ["Hide", "1h", "6h", "24h"]) {
+    // Hide moved to the fixed controls row (claunch-0uwor); the waits stay
+    // on the answers row.
+    for (const label of ["1h", "6h", "24h"]) {
       assert.ok(m.presses.includes(label), `many open: ${label} is drawn`);
     }
+    assert.ok((m.controlsPresses || []).includes("Hide"), `many open: Hide is drawn (${m.controlsPresses})`);
 
     // 4. a short card still folds its aside presses away.
     await load(390, 844);
@@ -308,7 +366,7 @@ const SHORT_ASK = {
     assert.ok(m.height <= collapsedMax(m), `short folded: two rows and the preview (${m.height})`);
     await clickToggle(G);
     m = await measure(G);
-    assert.ok(m.presses.includes("Hide"), "short open: Hide is drawn");
+    assert.ok((m.controlsPresses || []).includes("Hide"), "short open: Hide is drawn");
     await clickToggle(G);
     const beforeDelete = page.url();
     const answers = [];
@@ -416,8 +474,12 @@ const SHORT_ASK = {
     m = await measure(G);
     assert.match(m.classes, /\bfold-two-row\b/, `desktop: two-row (${m.classes})`);
     assert.match(m.classes, /\bfolded\b/, `desktop: the long card opens collapsed (${m.classes})`);
+    // claunch-0uwor: Hide is on the fixed controls row and stays drawn while
+    // folded; the reminder waits are still behind the fold.
+    assert.ok((m.controlsPresses || []).includes("Hide"),
+      `desktop collapsed: Hide is on the controls row (${m.controlsPresses})`);
     assert.ok(!m.presses.includes("Hide") && !m.presses.includes("1h"),
-      `desktop collapsed: Hide and the waits are behind the fold (${m.presses})`);
+      `desktop collapsed: the waits are behind the fold (${m.presses})`);
     for (const want of ["end", "hold"]) {
       assert.ok(m.presses.includes(want), `desktop collapsed: the answer ${want} is drawn`);
     }
@@ -425,7 +487,7 @@ const SHORT_ASK = {
       `desktop collapsed: the body is previewed in two lines (${m.foldLines})`);
     await clickToggle(G);
     m = await measure(G);
-    assert.ok(m.presses.includes("Hide"), "desktop open: Hide is drawn");
+    assert.ok((m.controlsPresses || []).includes("Hide"), "desktop open: Hide is drawn");
     assert.ok(m.text.includes("회차 정리가 끝났다"), "desktop open: the body is drawn");
     await clickToggle(G);
     await settle();

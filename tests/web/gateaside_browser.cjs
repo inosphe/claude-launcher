@@ -181,8 +181,15 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
       // The assertion this file was written for: this kind's own builder drew
       // the aside group. A builder that stops calling `gateAsideActions` — or
       // reaches for `gateHideButton` alone — leaves this empty or short here.
-      assert.deepEqual(await texts(card, '.gate-actions > .gate-aside button'), ASIDE,
-        `${kind}: the card carries Hide and the three reminder waits`);
+      // Since claunch-0uwor the group's Hide is MOVED into the card's fixed
+      // controls row (`.notice-controls`, the top of the card) and the waits
+      // stay on the answers row, so the group in `.gate-actions` is the waits
+      // and Hide is counted where it now stands — a builder that stops
+      // drawing either one still fails here.
+      assert.deepEqual(await texts(card, '.gate-actions > .gate-aside button'), ASIDE.slice(1),
+        `${kind}: the card carries the three reminder waits`);
+      assert.deepEqual(await texts(card, '.notice-controls .gate-hide'), ['Hide'],
+        `${kind}: the card carries Hide, in the fixed controls row`);
       // The panel row answers for the same card, and the waits it offers are
       // the card's own, in the card's order (claunch-gnlui).
       const row = await page.evaluate(({ kind, rec }) => {
