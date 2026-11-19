@@ -163,6 +163,10 @@ new Function(
    slice("updateWorktreeOptions"),
    slice("renderWorktreeOptions"), slice("worktreeRowUsable"),
    slice("worktreeWhy"),
+   // Why the parent's own checkout is missing, which the row's caption reads
+   // (claunch-36kwf.1): "waiting for the list" and "sent elsewhere" are two
+   // facts, and a single caption for both is what this check pins apart.
+   slice("worktreeParentWhy"),
    `const PARENT_WORKTREE = "@parent";`,
    slice("worktreePathKey"), slice("worktreeParentOffer"),
    slice("worktreeSessions"), slice("worktreeOfSession"),
@@ -692,6 +696,67 @@ async function main() {
         [true, true,
          "parent's checkout — unavailable: " +
          "the child is sent to another directory than its parent's", ""]);
+
+  /* -- the list a tick behind is a wait, not a destination ---------------- */
+  // The other way the offer reads null while the row is usable: the list on
+  // screen still describes the directory the row just moved OFF, and the
+  // parent's own directory has not been read yet. Nothing has been sent
+  // anywhere — the child is going exactly where the parent stands. Telling
+  // an operator "another directory" here is the defect claunch-36kwf.1
+  // reports: the same caption stood for two different facts.
+  form.cwd.value = "";                    // unanswered: the parent's directory
+  ctx.sync();                             // list still F:/other (no refresh)
+  check("a list read from the previous directory says it is waiting, and " +
+        "does not claim the child went elsewhere",
+        [parentRadioShown(), parentRadio().disabled,
+         box_["new-worktree-parent-label"].textContent],
+        [true, true,
+         "parent's checkout — unavailable: waiting for the list of lead's " +
+         "directory"]);
+  check("...and that caption is not the other fact's wording",
+        box_["new-worktree-parent-label"].textContent
+          .includes("another directory"), false);
+  // The wait ends with the read it is waiting for, and the answer is the
+  // parent's checkout — not a caption that lingers.
+  await ctx.refresh();
+  check("...and the read landing offers the checkout instead of a reason",
+        [box_["new-worktree-parent-label"].textContent, parentRadio().disabled],
+        ["parent's checkout — w-alpha (lead)", false]);
+  // Back to a destination that really is another one, so the two captions
+  // are read against the same form: whichever fact is true is what is said.
+  form.cwd.value = "F:/other";
+  await ctx.refresh();
+  ctx.sync();
+  check("...while a genuinely other directory keeps its own wording",
+        box_["new-worktree-parent-label"].textContent,
+        "parent's checkout — unavailable: " +
+        "the child is sent to another directory than its parent's");
+  check("...and neither reading borrows the other's phrase",
+        [box_["new-worktree-parent-label"].textContent
+           .includes("waiting for the list"),
+         box_["new-worktree-parent-label"].textContent
+           .includes("another directory")],
+        [false, true]);
+
+  /* -- a parent record with no directory has nothing to read ------------- */
+  // Third branch of the same null: the record landed, but it carries no
+  // directory, so there is no checkout list to read at all. This is not a
+  // wait (the answer is in hand) and not a destination (nothing was moved).
+  ctx.setSessions([{ name: "lead", status: "idle" }]);
+  form.cwd.value = "";
+  ctx.sync();
+  check("a parent with no directory on its record says so",
+        box_["new-worktree-parent-label"].textContent,
+        "parent's checkout — unavailable: " +
+        "lead's session record carries no directory");
+  ctx.setSessions([
+    { name: "lead", status: "idle", cwd: `${WT}/w-alpha` },
+    { name: "s13", status: "busy", cwd: `${WT}/w-beta` },
+  ]);
+  form.cwd.value = "F:/other";
+  await ctx.refresh();
+  form.worktree_mode.value = "existing";
+  ctx.sync();
 
   // A spawn open: the list still describes F:/other while the parent's own
   // directory is being read, and the spawn policy report lands first. The
