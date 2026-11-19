@@ -154,12 +154,12 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     // 1. the range: default, ?range=, the buttons, the kept choice
     let ctx = await newCtx();
     let page = await open(ctx);
-    const pressed = () => page.$$eval("#ranges button", (bs) => bs.filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.range));
-    assert.deepEqual(await page.$$eval("#ranges button", (bs) => bs.map((b) => b.textContent)), ["1h", "3h", "6h", "12h", "24h", "72h", "168h"]);
+    const pressed = () => page.$$eval("#ap-ranges button", (bs) => bs.filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.range));
+    assert.deepEqual(await page.$$eval("#ap-ranges button", (bs) => bs.map((b) => b.textContent)), ["1h", "3h", "6h", "12h", "24h", "72h", "168h"]);
     assert.deepEqual(await pressed(), ["1"], "the default range is 1h");
     assert.equal(eventsSince().pop(), NOW - 3600);
     log.length = 0;
-    await page.click('#ranges button[data-range="3"]');
+    await page.click('#ap-ranges button[data-range="3"]');
     await page.waitForFunction(() => window.attnPath.st.range === 3 && window.attnPath.st.busy === 0 && window.attnPath.st.model.hours === 3);
     assert.equal(new URL(page.url()).searchParams.get("range"), "3", "the choice is in the URL");
     assert.equal(eventsSince().pop(), NOW - 3 * 3600);
@@ -180,7 +180,7 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     ctx = await newCtx(noStorage);
     page = await open(ctx);
     assert.deepEqual(await pressed(), ["1"]);
-    await page.click('#ranges button[data-range="6"]');
+    await page.click('#ap-ranges button[data-range="6"]');
     await page.waitForFunction(() => window.attnPath.st.range === 6 && window.attnPath.st.busy === 0 && window.attnPath.st.model.hours === 6);
     await page.close(); await ctx.close();
 
@@ -218,7 +218,7 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     assert.deepEqual(M.crossings, [], "no fork curve crosses a row");
     assert.deepEqual(await page.$eval('svg.names text.folded-n', (e) => [e.lastChild.textContent, e.querySelector("title").textContent]), ["+1", "접힌 세션 1개: z"], "z folds into a");
     assert.deepEqual(M.folded, ["w"]);
-    assert.equal(await page.$eval("#folded summary", (e) => e.textContent), "주의 경로가 지나지 않은 그 밖 1개 세션");
+    assert.equal(await page.$eval("#ap-folded summary", (e) => e.textContent), "주의 경로가 지나지 않은 그 밖 1개 세션");
     const names = await page.$$eval("svg.names text.lane-name", (els) => els.map((e) => e.textContent));
     assert.equal(names[1], "\u00a0\u00a0v6", "a child's name is indented by its depth");
     // no text box runs into another text box or a node; all inside
@@ -295,7 +295,7 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     assert.ok(ga, "a's first node is reached from g");
     assert.equal(await ga.$eval(".jump-text", (e) => e.textContent), "← g");
     assert.match(await ga.$eval("title", (e) => e.textContent), /클릭: g 행으로 이동$/);
-    await page.evaluate(() => { window.scrollTo(0, 0); document.querySelector("#tree-scroll").scrollLeft = 0; });
+    await page.evaluate(() => { window.scrollTo(0, 0); document.querySelector("#ap-tree-scroll").scrollLeft = 0; });
     await ga.click();
     const hit = await page.evaluate(() => {
       const h = document.querySelector(".node.jump-hit"), r = h.getBoundingClientRect();
@@ -341,14 +341,14 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
       for (let j = 0; j < k; j++) {
         await page.evaluate((i) => document.querySelectorAll("g.jump-dense")[i].scrollIntoView({ block: "center", inline: "center" }), i);
         await (await page.$$("g.jump-dense"))[i].hover();
-        await page.waitForSelector("#jump-pop");
-        const items = await page.$$eval("#jump-pop button", (bs) => bs.map((b) => b.textContent));
+        await page.waitForSelector("#ap-jump-pop");
+        const items = await page.$$eval("#ap-jump-pop button", (bs) => bs.map((b) => b.textContent));
         assert.equal(items.length, k);
         const want = await page.evaluate(([i, j]) => { const it = document.querySelectorAll("g.jump-dense")[i].querySelectorAll(".jump-item")[j]; return { to: it.dataset.to, x: Number(it.dataset.jumpX) }; }, [i, j]);
         assert.match(items[j], new RegExp(`^[→←⇄] ${want.to}( ×\\d+)? \\d\\d:\\d\\d$`));
-        await (await page.$$("#jump-pop button"))[j].click();
+        await (await page.$$("#ap-jump-pop button"))[j].click();
         const got = await page.evaluate(() => ({ j: window.attnPath.st.jumped, hit: (document.querySelector(".node.jump-hit") || { dataset: {} }).dataset.session,
-          pops: document.querySelectorAll("#jump-pop").length, open: document.querySelectorAll(".jump-dense.open").length }));
+          pops: document.querySelectorAll("#ap-jump-pop").length, open: document.querySelectorAll(".jump-dense.open").length }));
         assert.deepEqual([got.j.to, Math.round(got.j.x * 10), got.hit, got.pops, got.open], [want.to, Math.round(want.x * 10), want.to, 0, 0], `dense ${i} item ${j}`);
         await page.mouse.move(1, 1);
       }
@@ -356,24 +356,24 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     // the pointer from one condensed mark to the other: one popover, the second's
     await page.evaluate(() => document.querySelectorAll("g.jump-dense")[0].scrollIntoView({ block: "center", inline: "center" }));
     const [d0, d1] = await page.$$("g.jump-dense");
-    await d0.hover(); await page.waitForSelector("#jump-pop");
+    await d0.hover(); await page.waitForSelector("#ap-jump-pop");
     await d1.hover(); await page.waitForTimeout(300);
     assert.deepEqual(await page.evaluate(() => {
       const ds = [...document.querySelectorAll("g.jump-dense")];
-      return [document.querySelectorAll("#jump-pop").length, ds.map((g) => g.classList.contains("open"))];
+      return [document.querySelectorAll("#ap-jump-pop").length, ds.map((g) => g.classList.contains("open"))];
     }), [1, [false, true]]);
     await page.mouse.move(1, 1);
-    await page.waitForFunction(() => !document.querySelector("#jump-pop"));
+    await page.waitForFunction(() => !document.querySelector("#ap-jump-pop"));
     // focus: Tab from one to the next condensed mark keeps one popover, its own
     await page.evaluate(() => document.querySelectorAll("g.jump-dense")[0].focus());
-    assert.equal(await page.$$eval("#jump-pop", (p) => p.length), 1, "focus opens");
+    assert.equal(await page.$$eval("#ap-jump-pop", (p) => p.length), 1, "focus opens");
     let seen = 0;
     for (let k = 0; k < 60 && seen < 1; k++) {
       await page.keyboard.press("Tab");
       const st = await page.evaluate(() => {
         const g = document.activeElement.closest && document.activeElement.closest("g.jump-dense");
         const open = [...document.querySelectorAll("g.jump-dense.open")];
-        return { dense: !!g, pops: document.querySelectorAll("#jump-pop").length, own: g ? open.length === 1 && open[0] === g : open.length === 0 };
+        return { dense: !!g, pops: document.querySelectorAll("#ap-jump-pop").length, own: g ? open.length === 1 && open[0] === g : open.length === 0 };
       });
       if (st.dense) seen += 1;
       assert.ok(st.own && st.pops === (st.dense ? 1 : 0), `Tab step ${k}: ${JSON.stringify(st)}`);
@@ -382,49 +382,49 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     assert.ok(await page.evaluate(() => document.activeElement === document.querySelectorAll("g.jump-dense")[1]), "Tab reaches the second condensed mark");
     // keyboard: Enter goes into the list, Esc shuts it and gives the focus back
     await page.keyboard.press("Enter");
-    assert.ok(await page.evaluate(() => !!document.activeElement.closest("#jump-pop")));
+    assert.ok(await page.evaluate(() => !!document.activeElement.closest("#ap-jump-pop")));
     await page.keyboard.press("Escape");
-    assert.deepEqual(await page.evaluate(() => [document.querySelectorAll("#jump-pop").length, document.activeElement.classList.contains("jump-dense")]), [0, true]);
+    assert.deepEqual(await page.evaluate(() => [document.querySelectorAll("#ap-jump-pop").length, document.activeElement.classList.contains("jump-dense")]), [0, true]);
     // a jump's scroll under a still pointer opens nothing: the browser's
     // mouseover at the click's own coordinates is ignored, a real move is not
     await page.evaluate(() => document.querySelectorAll("g.jump-dense")[0].scrollIntoView({ block: "center", inline: "center" }));
-    await d0.hover(); await page.waitForSelector("#jump-pop");
-    const btn = await (await page.$$("#jump-pop button"))[0].boundingBox();
+    await d0.hover(); await page.waitForSelector("#ap-jump-pop");
+    const btn = await (await page.$$("#ap-jump-pop button"))[0].boundingBox();
     const cx = btn.x + btn.width / 2, cy = btn.y + btn.height / 2;
     await page.mouse.click(cx, cy);
     const fake = (x, y) => page.evaluate(([x, y]) => {
       document.querySelectorAll("g.jump-dense")[1].querySelector(".dense-text")
         .dispatchEvent(new MouseEvent("mouseover", { bubbles: true, clientX: x, clientY: y }));
-      return document.querySelectorAll("#jump-pop").length;
+      return document.querySelectorAll("#ap-jump-pop").length;
     }, [x, y]);
     assert.equal(await fake(cx, cy), 0, "no popover under the still pointer");
     assert.equal(await fake(cx + 5, cy), 1, "the pointer moved: the popover opens");
     await page.mouse.move(1, 1);
 
     // 8. legend, waits, rels, the unresolved tally, the tree link
-    const legend = await page.$eval("#legend", (e) => e.textContent);
+    const legend = await page.$eval("#ap-legend", (e) => e.textContent);
     for (const word of ["작업 중(활동 간격 ≤10분 기준 추정)", "사용자의 주의 경로", "≥5행 떨어진 이동(누르면 상대 행으로)",
       "⋯ ×N: 글자 자리가 없는 떨어진 이동 N건", "10분 넘는 공백(접음)", "가로: 범위 1시간 선형", "참조(모델 추정"])
       assert.ok(legend.includes(word), word);
-    assert.deepEqual(await page.$$eval("#waits-list > li", (els) => els.map((e) => e.className || e.dataset.session)), ["a", "older"]);
-    const waitsText = await page.$eval("#waits-list", (e) => e.textContent);
+    assert.deepEqual(await page.$$eval("#ap-waits-list > li", (els) => els.map((e) => e.className || e.dataset.session)), ["a", "older"]);
+    const waitsText = await page.$eval("#ap-waits-list", (e) => e.textContent);
     assert.ok(waitsText.includes("이 기간에 열린 질문") && !waitsText.includes("종료된 세션") && !waitsText.includes("무시됨"));
     assert.match(await page.$eval(".prior-wait", (e) => e.textContent), /^이전부터 대기 1건 · 세션 1개/);
-    assert.equal(await page.$eval("#unresolved", (e) => e.textContent), "미확인 참조(그리지 않음): issue 3");
+    assert.equal(await page.$eval("#ap-unresolved", (e) => e.textContent), "미확인 참조(그리지 않음): issue 3");
     assert.equal(await page.$$eval('g.mark[data-rel="follows"]', (els) => els.length), 1);
-    assert.equal(await (await page.$('#legend input[data-rel="mentions"]')).isChecked(), false);
-    await page.click('#legend input[data-rel="mentions"]');
+    assert.equal(await (await page.$('#ap-legend input[data-rel="mentions"]')).isChecked(), false);
+    await page.click('#ap-legend input[data-rel="mentions"]');
     await page.waitForFunction(() => document.querySelectorAll('g.mark[data-rel="mentions"]').length === 1);
-    assert.equal(await page.$eval("#tree-link", (e) => e.getAttribute("href")), "tree.html");
-    assert.equal(await page.$eval("#notice", (e) => e.hidden), true);
+    assert.equal(await page.$eval("#ap-tree-link", (e) => e.getAttribute("href")), "tree.html");
+    assert.equal(await page.$eval("#ap-notice", (e) => e.hidden), true);
     await page.close();
 
     // 5. past PATH_MAX_HOURS: the nodes, no path, no jump marks
     page = await open(ctx, "?range=12");
     assert.deepEqual(await page.evaluate(() => [window.attnPath.st.model.pathShown, document.querySelectorAll("svg.tree-svg path.attn, g.jump, g.jump-dense").length,
       document.querySelectorAll("g.node").length > 0]), [false, 0, true]);
-    assert.match(await page.$eval('#legend [data-lg="attn"]', (e) => e.textContent), /6시간 넘는 범위에서는 숨김, 노드만/);
-    assert.equal(await page.$$eval('#legend [data-lg="dense"], #legend [data-lg="jump"]', (e) => e.length), 0);
+    assert.match(await page.$eval('#ap-legend [data-lg="attn"]', (e) => e.textContent), /6시간 넘는 범위에서는 숨김, 노드만/);
+    assert.equal(await page.$$eval('#ap-legend [data-lg="dense"], #ap-legend [data-lg="jump"]', (e) => e.length), 0);
     await page.close();
     page = await open(ctx, "?range=6");
     assert.equal(await page.evaluate(() => window.attnPath.st.model.pathShown), true, "6h still draws the path");
@@ -433,7 +433,7 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     // 7. reads that cannot be whole
     mode = "trunc"; log.length = 0;
     page = await open(ctx, "?range=1");
-    const note = await page.$eval("#notice", (e) => (e.hidden ? "" : e.textContent));
+    const note = await page.$eval("#ap-notice", (e) => (e.hidden ? "" : e.textContent));
     assert.match(note, /한 초 안에 주의 사건이 5000건을 넘는 때가 있어 그 초의 나머지를 건너뛰었습니다/);
     assert.match(note, /참조 간선이 10분 안에 5000건을 넘는 구간이 있어 그 구간의 일부만 그렸습니다/);
     assert.doesNotMatch(note, /100000건을 넘어/, "one lost second is not a range read short");
@@ -453,7 +453,7 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
       page = await open(ctx, "?range=1");
       const S = await page.evaluate(() => {
         const m = window.attnPath.st.model;
-        return { legend: document.querySelector('#legend [data-lg="scale"]').textContent, pxPerMin: m.pxPerMin, axisX: m.axisX,
+        return { legend: document.querySelector('#ap-legend [data-lg="scale"]').textContent, pxPerMin: m.pxPerMin, axisX: m.axisX,
           gaps: m.gaps.map((g) => [g.a, g.b, g.x0, g.x1]), since: m.since, until: m.until, ticks: m.ticks.length };
       });
       const livePx = S.axisX[1] - S.axisX[0] - S.gaps.reduce((s, g) => s + g[3] - g[2], 0);

@@ -35,6 +35,7 @@
    window.attnPath so the browser harness (tests/web/attnpath_browser.cjs)
    measures the same code that draws. */
 "use strict";
+(function () {
 
 /* Activity this close together counts as one working span (seconds). The
    one place the estimate's threshold lives (th-ae189f m-1e5734fd). */
@@ -106,7 +107,18 @@ const PANE_KO = { threads: "thread", thread: "thread", qa: "QA", plan: "plan", r
 const SOURCE_KO = { thread: "thread", ask: "게이트", gate: "게이트", wrapup: "마무리", kill: "kill",
   plan: "plan", qa: "QA", spawn: "spawn" };
 
-const $ = (sel) => document.querySelector(sel);
+/* Where the page is drawn, set by mount() (claunch-5cijd.19): the element it
+   draws in (the standalone page's <body>, or the dashboard panel's body),
+   the element that scrolls it (null: the window), the element a popover is
+   placed in, the element its listeners sit on, and the URL parameters. One
+   mount at a time: the dashboard has one panel. */
+const env = { root: document.documentElement, scroller: null, popHost: null, listen: document,
+  standalone: true, params: () => new URLSearchParams(location.search), treeHref: "tree.html" };
+const $ = (sel) => env.root.querySelector(sel);
+const viewY = () => (env.scroller ? env.scroller.scrollTop : window.scrollY);
+const setViewY = (y) => { if (env.scroller) env.scroller.scrollTop = y; else window.scrollTo(0, y); };
+const viewTop = () => (env.scroller ? env.scroller.getBoundingClientRect().top : 0);
+const viewH = () => (env.scroller ? env.scroller.clientHeight : window.innerHeight);
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const trunc = (s, n) => { s = String(s == null ? "" : s); return s.length > n ? `${s.slice(0, n - 1)}…` : s; };
 const toEpoch = (v) => (v == null ? null : typeof v === "number" ? v : (Date.parse(v) / 1000) || null);
@@ -118,8 +130,8 @@ function span(sec) {
   return h ? `${h}시간 ${m}분` : `${m}분`;
 }
 
-const DASH = new URL("../../", location.href);
-const API = new URL("api/", DASH).href;
+let DASH = new URL("../../", location.href);
+let API = new URL("api/", DASH).href;
 
 /* ------------------------------------------------------------------ */
 /* the range                                                          */
@@ -736,7 +748,7 @@ function renderTree(m) {
     const head = `${hhmm(n.at)} ${n.label} · ${n.session}${n.refs ? ` · 참조 ${n.refs}` : ""}\n${n.content}`;
     const rest = n.members.slice(1, 12).map((e) => `${hhmm(e.at)} ${nodeLabel(e)} · ${e.session}${e.ref ? ` · ${e.ref}` : ""}`);
     if (n.members.length > 12) rest.push(`… 외 ${n.members.length - 12}건`);
-    out.push(`<g class="node" data-shape="${n.shape}" data-kind="${esc(n.kind)}" data-session="${esc(n.session)}" data-n="${n.n}" data-x="${fmtN(n.x)}">${shapeSvg(n)}<title>${esc([head, ...rest].join("\n"))}</title>`);
+    out.push(`<g class="node" data-shape="${n.shape}" data-kind="${esc(n.kind)}" data-session="${esc(n.session)}" data-n="${n.n}" data-x="${fmtN(n.x)}" data-at="${n.at}">${shapeSvg(n)}<title>${esc([head, ...rest].join("\n"))}</title>`);
     const text = `${trunc(n.content, LABEL_CHARS)}${n.n > 1 ? ` ×${n.n}` : ""}`;
     if (r.last === n) {
       const lx = (r.exit ? r.exitX + 6 : n.x + 10);
@@ -901,7 +913,7 @@ function denseMark(run) {
 function render(m) {
   const out = [];
   if (m.priorWaits) out.push(`<div class="prior-wait" data-n="${m.priorWaits}">이전부터 대기 ${m.priorWaits}건 · 세션 ${m.priorSessions}개 (목록은 오른쪽 「이전부터 열린 기다림」)</div>`);
-  out.push(`<section class="ep tree" data-order="${m.order}"><div class="tree-wrap">${renderNames(m)}<div class="ep-scroll" id="tree-scroll">${renderTree(m)}</div></div></section>`);
+  out.push(`<section class="ep tree" data-order="${m.order}"><div class="tree-wrap">${renderNames(m)}<div class="ep-scroll" id="ap-tree-scroll">${renderTree(m)}</div></div></section>`);
   return out.join("");
 }
 
@@ -1011,28 +1023,59 @@ async function readEdges(since, until) {
   return { edges: a.edges.concat(b.edges), owners: { ...a.owners, ...b.owners }, truncated: a.truncated || b.truncated };
 }
 
-async function load() {
-  const params = new URLSearchParams(location.search);
-  st.range = rangeOf(params.get("range"), st.range);
+/* What a ledger change names (the control socket's "ledger" frame,
+   claunch-5cijd.19) and what it re-reads: an attention event moves the events
+   and the sessions' state, a reference edge moves the edges and their counts,
+   a context-ledger write moves the sessions' state. */
+const PART_READS = { events: ["events", "timeline"], edges: ["edges", "stats"], ledger: ["timeline"], timeline: ["timeline"] };
+function readsOf(parts) {
+  if (!parts) return null;
+  const out = new Set();
+  for (const p of parts) for (const r of (PART_READS[p] || [])) out.add(r);
+  return out;
+}
+
+/* Read the range. parts (a list of ledger part names) re-reads only those
+   and keeps the rest of the last read; none, a first read or a changed range
+   reads everything. */
+async function load(parts) {
+  st.range = rangeOf(env.params().get("range"), st.range);
   const { since, until, hours } = rangeWindow(Math.floor(Date.now() / 1000), st.range);
+  const prev = st.data;
+  const only = prev && prev.hours === hours ? readsOf(parts) : null;
+  const want = (r) => !only || only.has(r);
   const w = `since=${since}&until=${until}`;
-  const notes = [];
-  const soft = (p, what) => p.catch((e) => { notes.push(`${what}: ${e.message}`); return null; });
+  const notes = { ...(only ? st.notesBy || {} : {}) };
+  const soft = (p, what, key) => p.catch((e) => { notes[key] = (notes[key] || []).concat(`${what}: ${e.message}`); return null; });
+  for (const r of ["events", "edges", "stats", "timeline"]) if (want(r)) delete notes[r];
+  const keep = Symbol("keep");
   const [ev, edges, stats, tl] = await Promise.all([
-    readEvents(since, until),
-    soft(readEdges(since, until), "참조 그래프"),
-    soft(get(`refgraph/stats?${w}`), "참조 통계"),
-    soft(get(`timeline/view?hours=${hours}`), "세션 상태"),
+    want("events") ? readEvents(since, until) : keep,
+    want("edges") ? soft(readEdges(since, until), "참조 그래프", "edges") : keep,
+    want("stats") ? soft(get(`refgraph/stats?${w}`), "참조 통계", "stats") : keep,
+    want("timeline") ? soft(get(`timeline/view?hours=${hours}`), "세션 상태", "timeline") : keep,
   ]);
-  if (ev.full) notes.push(`주의 사건이 ${PAGE * EVENT_PAGES}건을 넘어 ${hours}시간 전체를 읽지 못했습니다(앞부분만 그림)`);
-  if (ev.lost) notes.push(`한 초 안에 주의 사건이 ${PAGE}건을 넘는 때가 있어 그 초의 나머지를 건너뛰었습니다`);
-  if (edges && edges.truncated) notes.push(`참조 간선이 ${EDGE_SPLIT_MIN / 60}분 안에 ${PAGE}건을 넘는 구간이 있어 그 구간의 일부만 그렸습니다`);
+  if (ev !== keep) {
+    const en = [];
+    if (ev.full) en.push(`주의 사건이 ${PAGE * EVENT_PAGES}건을 넘어 ${hours}시간 전체를 읽지 못했습니다(앞부분만 그림)`);
+    if (ev.lost) en.push(`한 초 안에 주의 사건이 ${PAGE}건을 넘는 때가 있어 그 초의 나머지를 건너뛰었습니다`);
+    notes.events = en;
+  }
+  if (edges !== keep && edges && edges.truncated) notes.edges = (notes.edges || []).concat(`참조 간선이 ${EDGE_SPLIT_MIN / 60}분 안에 ${PAGE}건을 넘는 구간이 있어 그 구간의 일부만 그렸습니다`);
+  const edgesOf = edges === keep ? null : edges;
   st.data = {
-    since, until, hours, events: ev.events, edges: (edges && edges.edges) || [],
-    owners: (edges && edges.owners) || {}, stats: stats || {}, timeline: tl || {},
-    truncated: { events: ev.truncated, edges: !!(edges && edges.truncated) },
+    since, until, hours,
+    events: ev === keep ? prev.events : ev.events,
+    edges: edges === keep ? prev.edges : (edgesOf && edgesOf.edges) || [],
+    owners: edges === keep ? prev.owners : (edgesOf && edgesOf.owners) || {},
+    stats: stats === keep ? prev.stats : stats || {},
+    timeline: tl === keep ? prev.timeline : tl || {},
+    truncated: { events: ev === keep ? prev.truncated.events : ev.truncated,
+      edges: edges === keep ? prev.truncated.edges : !!(edgesOf && edgesOf.truncated) },
   };
-  st.notes = notes;
+  st.notesBy = notes;
+  st.notes = ["events", "edges", "stats", "timeline"].flatMap((k) => notes[k] || []);
+  st.reads = only ? [...only] : ["events", "edges", "stats", "timeline"];
 }
 
 function rangesHtml() {
@@ -1040,74 +1083,99 @@ function rangesHtml() {
 }
 
 function draw() {
-  const order = new URLSearchParams(location.search).get("order");
+  const order = env.params().get("order");
   // the picture as wide as the column leaves it, the names and the last
   // labels' room aside
-  const wrap = $("#chart-wrap");
+  const wrap = $("#ap-chart-wrap");
   const fit = (wrap && wrap.clientWidth ? wrap.clientWidth : 1000) - NAME_W - LEFT_PAD - RIGHT - 4;
-  const pm = Number(new URLSearchParams(location.search).get("pathmax"));
+  const pm = Number(env.params().get("pathmax"));
   const m = buildModel(st.data, [...st.rels], { order: order === "attention" ? "attention" : CHILD_ORDER, width: fit,
     pathMaxHours: pm > 0 ? pm : PATH_MAX_HOURS });
-  const dgap = new URLSearchParams(location.search).get("densegap");
+  const dgap = env.params().get("densegap");
   if (dgap != null && Number(dgap) >= 0) m.denseGap = Number(dgap);
   st.model = m;
-  $("#ranges").innerHTML = rangesHtml();
-  $("#day").textContent = `${mmdd(m.since)} ${hhmm(m.since)} – ${mmdd(m.until)} ${hhmm(m.until)}`;
-  $("#counts").textContent = `세션 ${m.rows.length} · 주의 사건 ${m.events} · 노드 ${m.nodes.length} · 참조 ${m.refs}`;
-  $("#legend").innerHTML = legendHtml(m, st.rels);
+  $("#ap-ranges").innerHTML = rangesHtml();
+  $("#ap-day").textContent = `${mmdd(m.since)} ${hhmm(m.since)} – ${mmdd(m.until)} ${hhmm(m.until)}`;
+  $("#ap-counts").textContent = `세션 ${m.rows.length} · 주의 사건 ${m.events} · 노드 ${m.nodes.length} · 참조 ${m.refs}`;
+  $("#ap-legend").innerHTML = legendHtml(m, st.rels);
   // the legend stays on top while the pictures scroll; the waits column
   // sticks under it
-  document.documentElement.style.setProperty("--legend-h", `${$("#legend").offsetHeight}px`);
+  env.root.style.setProperty("--legend-h", `${$("#ap-legend").offsetHeight}px`);
   const first = !st.drawn;
-  const keep = window.scrollY;
-  const old = $("#tree-scroll");
+  const keep = viewY();
+  const old = $("#ap-tree-scroll");
   const keepX = old ? old.scrollLeft : null;
+  // a person reading the present (the right end) keeps reading it as the
+  // range grows
+  const atEnd = !!old && old.scrollLeft + old.clientWidth >= old.scrollWidth - 4;
+  const before = first ? null : snapshot();
   closeDense();
-  $("#chart").innerHTML = m.rows.length ? render(m)
+  $("#ap-chart").innerHTML = m.rows.length ? render(m)
     : `<p class="empty">이 기간에 기록된 주의 사건이 없습니다.</p>`;
   // the first draw opens at the right end (the present); a redraw keeps
   // where the person scrolled
-  const sc = $("#tree-scroll");
-  if (!first) { window.scrollTo(0, keep); if (sc && keepX != null) sc.scrollLeft = keepX; }
+  const sc = $("#ap-tree-scroll");
+  if (!first) { setViewY(keep); if (sc && keepX != null) sc.scrollLeft = atEnd ? sc.scrollWidth : keepX; }
   else if (sc) sc.scrollLeft = sc.scrollWidth;
   st.drawn = true;
-  $("#folded").innerHTML = m.folded.length
+  $("#ap-folded").innerHTML = m.folded.length
     ? `<details><summary>주의 경로가 지나지 않은 그 밖 ${m.folded.length}개 세션</summary><div class="folded-list">${m.folded.map(esc).join(", ")}</div></details>` : "";
   const un = Object.entries(m.unresolved);
-  $("#unresolved").textContent = un.length ? `미확인 참조(그리지 않음): ${un.map(([k, n]) => `${k} ${n}`).join(" · ")}` : "";
-  $("#waits-count").textContent = String(m.openWaits.length);
+  $("#ap-unresolved").textContent = un.length ? `미확인 참조(그리지 않음): ${un.map(([k, n]) => `${k} ${n}`).join(" · ")}` : "";
+  $("#ap-waits-count").textContent = String(m.openWaits.length);
   // waits opened in this period first; the ones open since an earlier day
   // are folded under one line (they are still open, only older)
   const waitLi = (w) => `<li data-session="${esc(w.session)}"><span class="w-src">${esc(SOURCE_KO[w.source] || w.source)}</span> <b>${esc(w.session)}</b> <span class="muted">${esc(span(m.until - w.t))} 전부터</span><div class="w-title">${esc(trunc(w.title, 90))}</div></li>`;
   const recent = m.openWaits.filter((w) => w.t >= m.since).reverse();
   const older = m.openWaits.filter((w) => w.t < m.since);
-  $("#waits-list").innerHTML = (recent.map(waitLi).join("") || `<li class="muted">이 기간에 열린 기다림이 없습니다.</li>`)
+  $("#ap-waits-list").innerHTML = (recent.map(waitLi).join("") || `<li class="muted">이 기간에 열린 기다림이 없습니다.</li>`)
     + (older.length ? `<li class="older"><details><summary>이전부터 열린 기다림 ${older.length}건</summary><ol>${older.map(waitLi).join("")}</ol></details></li>` : "");
-  const notice = $("#notice");
+  const notice = $("#ap-notice");
   notice.hidden = !(st.notes && st.notes.length);
   notice.textContent = (st.notes || []).join(" · ");
+  animate(before);
 }
 
-async function refresh() {
-  st.drawn = false;
-  try {
-    await load();
-    draw();
-  } catch (e) {
-    $("#notice").hidden = false;
-    $("#notice").textContent = `읽지 못했습니다: ${e.message}`;
+/* One read at a time: a change that comes while a read runs is kept and
+   read after it, the parts of several changes as one. */
+let reading = null, queued = undefined;
+const ALL = "all";
+function refresh(parts) {
+  if (reading) {
+    queued = queued === ALL || !parts ? ALL : [...new Set([...(queued || []), ...parts])];
+    return reading;
   }
-  document.documentElement.dataset.booted = "1";
+  reading = (async () => {
+    try {
+      await load(parts);
+      draw();
+    } catch (e) {
+      $("#ap-notice").hidden = false;
+      $("#ap-notice").textContent = `읽지 못했습니다: ${e.message}`;
+    }
+    st.refreshes = (st.refreshes || 0) + 1;
+    env.root.dataset.booted = "1";
+    if (env.standalone) document.documentElement.dataset.booted = "1";
+  })().finally(() => {
+    reading = null;
+    if (queued !== undefined) { const q = queued; queued = undefined; refresh(q === ALL ? undefined : q); }
+  });
+  return reading;
+}
+/* A read that starts over: the first draw opens at the right end. */
+function reload() {
+  st.drawn = false;
+  return refresh();
 }
 
 /* a jump mark: bring the other end of the move to the middle of the view
    and flash its node */
 function followJump(g) {
-  const sc = $("#tree-scroll"), svg = sc && sc.querySelector("svg.tree-svg");
+  const sc = $("#ap-tree-scroll"), svg = sc && sc.querySelector("svg.tree-svg");
   if (!sc || !svg) return;
   const x = Number(g.dataset.jumpX), y = Number(g.dataset.jumpY);
-  const top = svg.getBoundingClientRect().top + window.scrollY;
-  window.scrollTo(0, Math.max(0, top + y - window.innerHeight / 2));
+  const top = svg.getBoundingClientRect().top - viewTop() + viewY();
+  setViewY(Math.max(0, top + y - viewH() / 2));
   sc.scrollLeft = Math.max(0, x - sc.clientWidth / 2);
   const hit = [...svg.querySelectorAll(`.node[data-session="${CSS.escape(g.dataset.to)}"]`)]
     .find((nd) => Math.abs(Number(nd.dataset.x) - x) < 1) || null;
@@ -1134,23 +1202,28 @@ function openDense(dg) {
   dg.classList.add("open");
   dg.setAttribute("aria-expanded", "true");
   const pop = document.createElement("div");
-  pop.id = "jump-pop";
+  pop.id = "ap-jump-pop";
   pop.className = "jump-pop";
   pop.setAttribute("role", "menu");
   pop.innerHTML = denseItems(dg).map((it, k) => {
     const d = it.dataset;
     return `<button type="button" role="menuitem" data-k="${k}">${d.sym} ${esc(d.to)}${Number(d.n) > 1 ? ` ×${d.n}` : ""} <span class="muted">${hhmm(Number(d.at))}</span></button>`;
   }).join("");
-  document.body.appendChild(pop);
+  const host = env.popHost || document.body;
+  host.appendChild(pop);
   const r = dg.getBoundingClientRect(), pw = pop.offsetWidth, ph = pop.offsetHeight;
-  const left = Math.min(Math.max(4, r.left + r.width / 2 - pw / 2), window.innerWidth - pw - 4);
+  // the page places it in page coordinates; the panel in its own scrolling
+  // box (position: relative), inside that box's visible part
+  const box = host === document.body ? { left: 0, top: 0, right: window.innerWidth, sx: window.scrollX, sy: window.scrollY }
+    : (() => { const b = host.getBoundingClientRect(); return { left: b.left, top: b.top, right: b.right, sx: host.scrollLeft - b.left, sy: host.scrollTop - b.top }; })();
+  const left = Math.min(Math.max(box.left + 4, r.left + r.width / 2 - pw / 2), box.right - pw - 4);
   const above = r.top - ph - 6;
-  pop.style.left = `${left + window.scrollX}px`;
-  pop.style.top = `${(above >= 4 ? above : r.bottom + 6) + window.scrollY}px`;
+  pop.style.left = `${left + box.sx}px`;
+  pop.style.top = `${(above >= box.top + 4 ? above : r.bottom + 6) + box.sy}px`;
 }
 function closeDense() {
   clearTimeout(denseTimer);
-  const pop = $("#jump-pop");
+  const pop = $("#ap-jump-pop");
   if (pop) pop.remove();
   if (denseOpen) { denseOpen.classList.remove("open"); denseOpen.setAttribute("aria-expanded", "false"); }
   denseOpen = null;
@@ -1159,86 +1232,234 @@ function laterClose() {
   clearTimeout(denseTimer);
   denseTimer = setTimeout(closeDense, 250);
 }
-const inPop = (el) => !!(el && el.closest && (el.closest(".jump-dense") === denseOpen || el.closest("#jump-pop")));
-document.addEventListener("mousemove", (e) => {
-  if (denseStill && (e.clientX !== denseStill.x || e.clientY !== denseStill.y)) denseStill = null;
-});
-document.addEventListener("mouseover", (e) => {
-  // a real move reports new coordinates; mouseover comes before mousemove
-  if (denseStill && e.clientX === denseStill.x && e.clientY === denseStill.y) return;
-  denseStill = null;
-  const dg = e.target.closest && e.target.closest(".jump-dense");
-  if (dg) openDense(dg);
-  else if (denseOpen && inPop(e.target)) clearTimeout(denseTimer);
-});
-document.addEventListener("mouseout", (e) => {
-  if (denseOpen && inPop(e.target) && !inPop(e.relatedTarget) && !inPop(document.activeElement)) laterClose();
-});
-document.addEventListener("focusin", (e) => {
-  const dg = e.target.closest && e.target.closest(".jump-dense");
-  if (dg && dg === denseQuiet) { denseQuiet = null; return; }
-  denseQuiet = null;
-  if (dg) openDense(dg);
-  else if (denseOpen && !inPop(e.target)) closeDense();
-});
-document.addEventListener("click", (e) => {
-  const b = e.target.closest && e.target.closest("#jump-pop button");
-  if (b && denseOpen) {
-    const it = denseItems(denseOpen)[Number(b.dataset.k)];
-    closeDense();
-    denseStill = { x: e.clientX, y: e.clientY };
-    if (it) followJump(it);
-    return;
+const inPop = (el) => !!(el && el.closest && (el.closest(".jump-dense") === denseOpen || el.closest("#ap-jump-pop")));
+/* ------------------------------------------------------------------ */
+/* the update's motion (claunch-5cijd.19 d19-motion)                  */
+/* ------------------------------------------------------------------ */
+/* A redraw that follows a read is compared with the picture it replaces:
+   what is new appears (ap-enter, ANIM.enter ms) and is marked changed
+   (ap-changed, ANIM.highlight ms); what is in both and moved slides from its
+   old place (FLIP, ANIM.move ms). Under prefers-reduced-motion nothing
+   slides or fades; the changed mark is drawn without motion for the same
+   time (path.css). Keys are what stays the same across reads: a node is its
+   session, time and shape; a row its session; a wait its session and title. */
+const ANIM = { enter: 200, move: 300, highlight: 1500, maxMoves: 400 };
+const KEYED = [
+  ["#ap-chart .node", (e) => `n|${e.dataset.session}|${e.dataset.at}|${e.dataset.shape}`, true],
+  ["#ap-chart .branch", (e) => `b|${e.dataset.session}`, false],
+  ["#ap-chart .lane-name", (e) => `l|${e.dataset.session}`, false],
+  ["#ap-chart .mark", (e) => `m|${e.dataset.kind}|${e.dataset.session}|${e.dataset.rel || ""}|${e.dataset.src || ""}`, true],
+  ["#ap-waits-list li[data-session]", (e) => `w|${e.dataset.session}|${(e.querySelector(".w-title") || e).textContent}`, true],
+];
+function keyedEls() {
+  const out = new Map();
+  for (const [sel, keyOf, flag] of KEYED) {
+    const seen = new Map();
+    for (const el of env.root.querySelectorAll(sel)) {
+      const k0 = keyOf(el), n = seen.get(k0) || 0;
+      seen.set(k0, n + 1);
+      out.set(n ? `${k0}#${n}` : k0, { el, flag });
+    }
   }
-  const dg = e.target.closest && e.target.closest(".jump-dense");
-  if (dg) { openDense(dg); return; }
-  const g = e.target.closest && e.target.closest(".jump");
-  if (g) { denseStill = { x: e.clientX, y: e.clientY }; followJump(g); }
-  if (denseOpen && !inPop(e.target)) closeDense();
-});
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && denseOpen) {
-    const dg = denseOpen;
-    const back = inPop(document.activeElement) && document.activeElement !== dg;
-    closeDense();
-    if (back) { denseQuiet = dg; dg.focus(); }
-    return;
+  return out;
+}
+/* where each keyed element is before a redraw */
+function snapshot() {
+  const out = new Map();
+  for (const [k, { el }] of keyedEls()) { const r = el.getBoundingClientRect(); out.set(k, { x: r.left, y: r.top }); }
+  return out;
+}
+const reducedMotion = () => !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+function animate(before) {
+  const res = { entered: 0, moved: 0, changed: 0, reduced: reducedMotion() };
+  st.anim = res;
+  if (!before) return res;
+  const after = keyedEls();
+  const moves = [];
+  for (const [k, { el, flag }] of after) {
+    const was = before.get(k);
+    if (!was) {
+      res.entered += 1;
+      el.classList.add("ap-enter");
+      if (flag) { el.classList.add("ap-changed"); res.changed += 1; }
+      setTimeout(() => el.classList.remove("ap-enter"), ANIM.enter + 50);
+      if (flag) setTimeout(() => el.classList.remove("ap-changed"), ANIM.highlight);
+      continue;
+    }
+    if (res.reduced) continue;
+    const r = el.getBoundingClientRect(), dx = was.x - r.left, dy = was.y - r.top;
+    if (Math.abs(dx) >= 1 || Math.abs(dy) >= 1) moves.push([el, dx, dy]);
   }
-  const dg = e.target.closest && e.target.closest(".jump-dense");
-  if (dg && (e.key === "Enter" || e.key === " " || e.key === "ArrowDown")) {
-    e.preventDefault(); openDense(dg);
-    const first = $("#jump-pop button");
-    if (first) first.focus();
-    return;
+  if (moves.length > ANIM.maxMoves) return res;
+  for (const [el, dx, dy] of moves) {
+    el.style.transition = "none";
+    el.style.transform = `translate(${dx}px, ${dy}px)`;
+    el.classList.add("ap-moving");
   }
-  const g = e.target.closest && e.target.closest(".jump");
-  if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); followJump(g); }
-});
-document.addEventListener("change", (e) => {
-  const rel = e.target && e.target.dataset && e.target.dataset.rel;
-  if (!rel) return;
-  if (e.target.checked) st.rels.add(rel); else st.rels.delete(rel);
-  save();
-  if (st.data) draw();
-});
-$("#reload").addEventListener("click", () => { refresh(); });
-$("#ranges").addEventListener("click", (e) => {
-  const b = e.target.closest && e.target.closest("[data-range]");
-  if (!b) return;
-  const h = Number(b.dataset.range);
-  const u = new URL(location.href);
-  u.searchParams.set("range", String(h));
-  try { history.replaceState(null, "", u.href); } catch { /* a frame that refuses */ }
-  st.range = h;
-  save();
-  refresh();
-});
+  res.moved = moves.length;
+  if (moves.length) {
+    void env.root.offsetWidth;   // the old place is laid out before the slide starts
+    for (const [el] of moves) {
+      el.style.transition = `transform ${ANIM.move}ms ease`;
+      el.style.transform = "";
+      setTimeout(() => { el.style.transition = ""; el.classList.remove("ap-moving"); }, ANIM.move + 50);
+    }
+  }
+  return res;
+}
+
+/* ------------------------------------------------------------------ */
+/* mounting                                                           */
+/* ------------------------------------------------------------------ */
+const SKELETON = (treeHref) => `<header id="ap-top">
+  <div class="brand">주의 경로</div>
+  <div class="day"><span id="ap-day"></span> <span id="ap-counts" class="muted"></span></div>
+  <div id="ap-ranges" class="ranges" role="group" aria-label="포커스 범위"></div>
+  <div class="tools">
+    <a id="ap-tree-link" href="${esc(treeHref)}" target="${treeHref === "tree.html" ? "_self" : "_blank"}" title="이전 맥락 트리 화면(claunch-5cijd.14에서 제거 예정)">맥락 트리</a>
+    <button type="button" id="ap-reload" title="다시 읽습니다">새로 고침</button>
+  </div>
+</header>
+<div id="ap-legend" aria-label="범례"></div>
+<div id="ap-notice" hidden></div>
+<main id="ap-main">
+  <section id="ap-chart-wrap" aria-label="주의 경로">
+    <div id="ap-scroller"><div id="ap-chart"></div></div>
+    <div id="ap-folded" class="muted"></div>
+    <div id="ap-unresolved" class="muted"></div>
+  </section>
+  <aside id="ap-waits" aria-label="열린 기다림">
+    <h2>열린 기다림 <span id="ap-waits-count" class="muted"></span></h2>
+    <ol id="ap-waits-list"></ol>
+  </aside>
+</main>`;
+
+/* Draw the page in root. opts: standalone (the page of its own: the URL's
+   parameters, the window scrolls), scroller (the element that scrolls it),
+   popHost (where the popover goes; it must be position: relative unless it
+   is <body>), listen (where its listeners sit; default root, or document
+   for the standalone page), dash (the dashboard's base URL), query (the
+   parameters a panel keeps instead of the URL's), treeHref. Returns the
+   controller: refresh(parts) re-reads those ledger parts, reload() reads
+   all again, redraw() draws the last read again, destroy(). */
+let current = null;
+function mount(root, opts = {}) {
+  if (current) current.destroy();
+  const ac = new AbortController();
+  env.root = root;
+  env.standalone = !!opts.standalone;
+  env.scroller = opts.scroller || null;
+  env.popHost = opts.popHost || (env.standalone ? document.body : root);
+  env.listen = opts.listen || (env.standalone ? document : root);
+  env.query = new URLSearchParams(opts.query || "");
+  env.params = env.standalone ? () => new URLSearchParams(location.search) : () => env.query;
+  if (opts.dash) { DASH = new URL(opts.dash, location.href); API = new URL("api/", DASH).href; }
+  root.classList.add("attnpath");
+  if (!root.querySelector("#ap-chart")) root.insertAdjacentHTML("afterbegin", SKELETON(opts.treeHref || "tree.html"));
+  wire(ac.signal);
+  st.data = null;
+  const ctl = {
+    st, root,
+    refresh: (parts) => refresh(parts),
+    reload,
+    redraw: () => { if (st.data) draw(); },
+    destroy() { ac.abort(); closeDense(); clearTimeout(resizing); if (current === ctl) current = null; },
+  };
+  current = ctl;
+  reload();
+  return ctl;
+}
+
+/* The listeners of one mount, taken off together when it ends. */
 let resizing = null;
-window.addEventListener("resize", () => {
-  clearTimeout(resizing);
-  resizing = setTimeout(() => { if (st.data) draw(); }, 200);
-});
+function wire(signal) {
+  const on = (el, type, fn) => el.addEventListener(type, fn, { signal });
+  on(env.listen, "mousemove", (e) => {
+    if (denseStill && (e.clientX !== denseStill.x || e.clientY !== denseStill.y)) denseStill = null;
+  });
+  on(env.listen, "mouseover", (e) => {
+    // a real move reports new coordinates; mouseover comes before mousemove
+    if (denseStill && e.clientX === denseStill.x && e.clientY === denseStill.y) return;
+    denseStill = null;
+    const dg = e.target.closest && e.target.closest(".jump-dense");
+    if (dg) openDense(dg);
+    else if (denseOpen && inPop(e.target)) clearTimeout(denseTimer);
+  });
+  on(env.listen, "mouseout", (e) => {
+    if (denseOpen && inPop(e.target) && !inPop(e.relatedTarget) && !inPop(document.activeElement)) laterClose();
+  });
+  on(env.listen, "focusin", (e) => {
+    const dg = e.target.closest && e.target.closest(".jump-dense");
+    if (dg && dg === denseQuiet) { denseQuiet = null; return; }
+    denseQuiet = null;
+    if (dg) openDense(dg);
+    else if (denseOpen && !inPop(e.target)) closeDense();
+  });
+  on(env.listen, "click", (e) => {
+    const b = e.target.closest && e.target.closest("#ap-jump-pop button");
+    if (b && denseOpen) {
+      const it = denseItems(denseOpen)[Number(b.dataset.k)];
+      closeDense();
+      denseStill = { x: e.clientX, y: e.clientY };
+      if (it) followJump(it);
+      return;
+    }
+    const dg = e.target.closest && e.target.closest(".jump-dense");
+    if (dg) { openDense(dg); return; }
+    const g = e.target.closest && e.target.closest(".jump");
+    if (g) { denseStill = { x: e.clientX, y: e.clientY }; followJump(g); }
+    if (denseOpen && !inPop(e.target)) closeDense();
+  });
+  on(env.listen, "keydown", (e) => {
+    if (e.key === "Escape" && denseOpen) {
+      const dg = denseOpen;
+      const back = inPop(document.activeElement) && document.activeElement !== dg;
+      closeDense();
+      if (back) { denseQuiet = dg; dg.focus(); }
+      return;
+    }
+    const dg = e.target.closest && e.target.closest(".jump-dense");
+    if (dg && (e.key === "Enter" || e.key === " " || e.key === "ArrowDown")) {
+      e.preventDefault(); openDense(dg);
+      const first = $("#ap-jump-pop button");
+      if (first) first.focus();
+      return;
+    }
+    const g = e.target.closest && e.target.closest(".jump");
+    if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); followJump(g); }
+  });
+  on(env.listen, "change", (e) => {
+    const rel = e.target && e.target.dataset && e.target.dataset.rel;
+    if (!rel) return;
+    if (e.target.checked) st.rels.add(rel); else st.rels.delete(rel);
+    save();
+    if (st.data) draw();
+  });
+  on($("#ap-reload"), "click", () => { reload(); });
+  on($("#ap-ranges"), "click", (e) => {
+    const b = e.target.closest && e.target.closest("[data-range]");
+    if (!b) return;
+    const h = Number(b.dataset.range);
+    if (env.standalone) {
+      const u = new URL(location.href);
+      u.searchParams.set("range", String(h));
+      try { history.replaceState(null, "", u.href); } catch { /* a frame that refuses */ }
+    } else env.query.set("range", String(h));
+    st.range = h;
+    save();
+    reload();
+  });
+  on(window, "resize", () => {
+    clearTimeout(resizing);
+    resizing = setTimeout(() => { if (st.data) draw(); }, 200);
+  });
+}
 
 window.attnPath = { st, buildModel, makeAxis, orderRows, crossings, classify, laneStates, rangeOf, rangeWindow,
+  mount, refresh, reload, animate, snapshot, readsOf, PART_READS, ANIM,
   BUSY_GAP, IDLE_GAP, GAP_PX, MERGE_PX, MIN_W, CHILD_ORDER, RANGES, RANGE_DEFAULT, PAGE, PATH_MAX_HOURS, JUMP_ROWS, JUMP_GROUP_PX, JUMP_X, DENSE_GAP_PX, jumpGroups, openDense, closeDense, DEFAULT_RELS };
-refresh();
+globalThis.AttnPath = window.attnPath;
+// the standalone page (index.html) mounts itself; the dashboard mounts it
+// in its panel (attnpanel.js)
+if (document.body && document.body.hasAttribute("data-attnpath-standalone")) mount(document.body, { standalone: true });
+})();
