@@ -460,6 +460,37 @@ def test_consume_after_a_hook_verdict_answers_full_once_per_consumer():
     assert t.consume("s1", "flow:a", CLAUDE, cfg=FLOW_ONLY, reader=_reader([])) is None
 
 
+def test_a_flow_read_of_the_size_leaves_the_reminder_consumers_verdict_intact():
+    """The flow consumer's size read and the reminder's share one peak and one
+    verdict list: a drop the flow read finds is a verdict the reminder
+    consumers (body and cadence) still see once, and the reminder's own read
+    under the cooltime neither re-reads nor makes a second verdict."""
+    from claude_launcher.daemon import reminder_cadence
+
+    body, cadence = reminder_cadence.CONSUMER_BODY, reminder_cadence.CONSUMER_CADENCE
+    cfg = {"flow_reply_reduce": True, "session_reminder_reduce": True,
+           "compaction": {"ctx_cooltime": 300.0}}
+    t = compaction_state.Tracker(log_path=None)
+    # The reminder reads the baseline (the peak) and both its consumers ack.
+    t.observe("c1", CODEX, cfg=cfg, at=0.0, reader=_reader([100_000]))
+    t.mark_full("c1", body)
+    t.mark_full("c1", cadence)
+    assert t.consume("c1", "flow:a", CODEX, cfg=cfg, at=10.0, reader=_reader([])) == "first"
+    # The flow read past the cooltime finds the drop.
+    assert t.consume("c1", "flow:a", CODEX, cfg=cfg, at=400.0,
+                     reader=_reader([30_000])) == "compaction"
+    # The reminder's read right after is under the cooltime: no second read.
+    assert t.observe("c1", CODEX, cfg=cfg, at=410.0, reader=_reader([])) is False
+    assert t.state("c1")["counts"]["ctxsize"] == 1
+    assert t.needs_full("c1", body, CODEX, cfg) == "compaction"
+    assert t.pending("c1", cadence) is True
+    t.mark_full("c1", body)
+    t.mark_full("c1", cadence)
+    assert t.needs_full("c1", body, CODEX, cfg) is None
+    assert t.pending("c1", cadence) is False
+    assert t.consume("c1", "flow:a", CODEX, cfg=cfg, at=420.0, reader=_reader([])) is None
+
+
 # -- the packaged workflows: a driver finds its next step ---------------------
 
 def _value(spec):
