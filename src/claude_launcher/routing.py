@@ -59,6 +59,7 @@ stderr and skips the header rather than breaking traffic.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -929,13 +930,19 @@ def apply_session(env: dict, session: Optional[str], *, affinity: Optional[str] 
 
 
 def health(port: int, timeout: float = 0.6) -> Optional[dict]:
-    """Ask whatever listens on ``port`` whether it is a claunch shim."""
+    """Ask whatever listens on ``port`` whether it is a claunch shim.
+
+    ``_find`` probes ports machine-wide, so the listener may be a stranger that
+    answers with non-HTTP bytes. urllib lets ``http.client.HTTPException``
+    (``BadStatusLine``, ``LineTooLong``, ...) through unwrapped, and it is not
+    an ``OSError``; it must read as "not a shim" like any other failed probe.
+    """
     try:
         with urllib.request.urlopen(
             f"http://127.0.0.1:{port}{HEALTH_PATH}", timeout=timeout
         ) as resp:
             info = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return None
     if not isinstance(info, dict) or info.get("marker") != MARKER:
         return None
