@@ -124,6 +124,84 @@ globalThis.CanvasPage = (() => {
   // preset it is rebuilding from.
   let quiet = 0;
 
+  /* ---- the stacking order (claunch-gjy42) ----
+
+     Which window paints over which is ONE list, back to front: every tile and
+     every pane window of this canvas, by id. `front(ids)` takes those ids out
+     and puts them back at the end in the order given; `paintStack()` writes
+     every window's z-index from its index. Nothing else on this canvas writes
+     `style.zIndex` -- not the pool (`FloatPool.raise` is not called here),
+     not a preset restore -- so the number a window paints at is always its
+     place in this list: no counter to fall behind, no renumber that skips a
+     kind of window, no two windows on one number (th-0cdcb8 m-97b73558).
+     The board isolates its stacking context (style.css `.canvas-board`), so
+     however many windows there are they stay under the notice strip.
+
+     A window over the budget (suspended) keeps its place: it stops drawing,
+     not being where it is. */
+  const Z_BASE = 1;
+  let stack = [];
+  const TILE_ID = "t\u0001";
+  const PANEL_ID = "p\u0001";
+  function tileId(name) { return TILE_ID + name; }
+  function panelId(key) { return PANEL_ID + key; }
+  function stackNode(id) {
+    if (id.startsWith(TILE_ID)) {
+      const t = tiles.get(id.slice(TILE_ID.length));
+      return t ? t.node : null;
+    }
+    const w = panels.get(id.slice(PANEL_ID.length));
+    return w ? w.node : null;
+  }
+  /* Closing a window takes it out (`dropFromStack`) and a cleared canvas
+     empties the list, so every id here names a window on the board. */
+  function paintStack() {
+    stack.forEach((id, i) => {
+      const n = stackNode(id);
+      if (n && n.style) n.style.zIndex = String(Z_BASE + i);
+    });
+  }
+  function front(ids) {
+    const want = ids.filter(Boolean);
+    stack = stack.filter((id) => !want.includes(id)).concat(want);
+    paintStack();
+  }
+  function dropFromStack(id) {
+    stack = stack.filter((x) => x !== id);
+    paintStack();
+  }
+  /* A session's pane windows, back to front, leaving `except` out. */
+  function panelIdsOf(session, except) {
+    return stack.filter((id) => {
+      if (!id.startsWith(PANEL_ID) || id === except) return false;
+      const w = panels.get(id.slice(PANEL_ID.length));
+      return !!w && w.session === session;
+    });
+  }
+  /* The two things a press can mean (th-0cdcb8):
+     a session -- its tile, a new tile, its tab while the canvas is up: the
+       session's pane windows come forward in the order they had, and the
+       tile one above them (m-96dc0a43, m-fbfb1700, m-2a179001);
+     one of its panes -- clicked, or opened or brought up from the tile's
+       header: the session's other panes, then the tile, then that pane on
+       top (m-576b67d9, m-390fcc00).
+
+     A press on a tile header's pane button runs both: the tile's capture
+     listener (focusTile -> frontSession) and then the button
+     (togglePanel -> frontPanel). That ends in the order frontPanel alone
+     gives: `front` keeps the relative order of every window it does not
+     move, frontSession moves only this session's windows, and frontPanel
+     moves all of them again -- so the windows of other sessions are where
+     they were and this session's are in frontPanel's order. */
+  function frontSession(name) {
+    front([...panelIdsOf(name), tileId(name)]);
+  }
+  function frontPanel(w) {
+    const id = panelId(w.key);
+    const tile = tiles.has(w.session) ? tileId(w.session) : null;
+    front([...panelIdsOf(w.session, id), tile, id]);
+  }
+
   /* ---- app.js's hooks ------------------------------------------------
 
      A static module does not read app.js's functions off a page-wide
@@ -159,6 +237,10 @@ globalThis.CanvasPage = (() => {
       // `action(verb, session)`. A tile's header control passes its own
       // tile's session, never whatever the session screen is attached to.
       action: typeof s.action === "function" ? s.action : null,
+      // `visit(session)`: a press on a tile is the reader going to that
+      // session, so the page's session tab list records it the way opening
+      // the session's own page does (app.js showView).
+      visit: typeof s.visit === "function" ? s.visit : null,
       // Every other control of a tile's bar: `forward(session, id, value)`
       // makes the press on that session's own screen (app.js
       // forwardHeaderPress), where the control reads the right session.
@@ -759,11 +841,11 @@ globalThis.CanvasPage = (() => {
       t.unwatch = TermFit.watch(t.termHost, () => { if (t.term) t.term.refitSoon(60); });
     }
 
-    if (Number.isFinite(Number(s.z)) && Number(s.z) > 0) {
-      node.style.zIndex = String(s.z);
-    } else {
-      pool.raise(name, node);
-    }
+    // On the stack at once, in front: a preset restore puts every window in
+    // its saved order afterwards (`placePreset`). A tile opened by the reader
+    // is the most recently used, which is what the press did before.
+    if (!(Number.isFinite(Number(s.z)) && Number(s.z) > 0)) pool.touch(name);
+    front([tileId(name)]);
     clampTile(t);
     paintState(t, pool.isSuspended(name));
     return t;
@@ -1331,8 +1413,13 @@ globalThis.CanvasPage = (() => {
     if (!t) return;
     const was = focused;
     focused = name;
-    pool.raise(name, t.node);
+    pool.touch(name);
+    frontSession(name);
     if (pool.isSuspended(name)) pool.resume(name);
+    // The session tab bar reads a press on a tile the way it reads opening
+    // the session's page: that session becomes the most recently used tab
+    // (th-0cdcb8 m-e3be14c1). app.js owns the tab list.
+    if (hooks.visit) hooks.visit(name);
     for (const [key, other] of tiles) {
       const mine = key === name;
       other.node.classList.toggle("focused", mine);
@@ -1435,6 +1522,7 @@ globalThis.CanvasPage = (() => {
     if (t.unwatch) t.unwatch();
     if (t.node.parentNode) t.node.parentNode.removeChild(t.node);
     tiles.delete(name);
+    dropFromStack(tileId(name));
     if (focused === name) focused = "";
     // A tile is removed only when the reader closes it — a session that
     // disappears from the daemon keeps its place (2.6 「사라진 세션」).
@@ -1543,10 +1631,14 @@ globalThis.CanvasPage = (() => {
       w.frame.head.addEventListener("pointerdown", (ev) => startDrag(ev, w, "move"));
     }
     if (w.frame.grip) w.frame.grip.addEventListener("pointerdown", (ev) => startDrag(ev, w, "size"));
-    node.addEventListener("pointerdown", () => focusPanel(w, { quiet: true }), true);
+    // A press on the window is a change of the stacking order, so it is saved
+    // like a press on a tile is (focusTile): a reload restores the order the
+    // reader left, panels included.
+    node.addEventListener("pointerdown", () => focusPanel(w), true);
     node.addEventListener("focusin", () => attn("panel.focus", session, w.kind));
-    if (Number.isFinite(Number(s.z)) && Number(s.z) > 0) node.style.zIndex = String(s.z);
-    else pool.raise(null, node);
+    // A window that opens is the pane the reader asked for, so it comes up
+    // the way a press on it does; a restore re-orders everything afterwards.
+    frontPanel(w);
     paintPanelBox(w);
     drawPanel(w);
     attn("panel.open", session, w.kind);
@@ -1588,6 +1680,7 @@ globalThis.CanvasPage = (() => {
     if (globalThis.SplitFrame) SplitFrame.unmount(w.node);
     if (w.node.parentNode) w.node.parentNode.removeChild(w.node);
     panels.delete(key);
+    dropFromStack(panelId(key));
     paintPaneButtons(w.session);
     savePreset();
   }
@@ -1620,7 +1713,7 @@ globalThis.CanvasPage = (() => {
 
   function focusPanel(w, opts) {
     if (!w) return;
-    pool.raise(null, w.node);
+    frontPanel(w);
     if (!(opts && opts.quiet)) savePreset();
   }
 
@@ -1744,6 +1837,7 @@ globalThis.CanvasPage = (() => {
     }
     tiles = new Map();
     panels = new Map();
+    stack = [];
     focused = "";
   }
 
@@ -1774,18 +1868,30 @@ globalThis.CanvasPage = (() => {
       const saved = (Array.isArray(p.panels) ? p.panels : [])
         .filter((w) => w && w.session && w.kind && tiles.has(w.session));
       for (const w of saved) openPanel(w.session, w.kind, w);
-      // The rank each window paints at, restored from the saved numbers, tiles
-      // and panels on one band: the pool only needs the order, never the exact
-      // values, so a gap between them is harmless.
+      // The stack, rebuilt from the saved numbers: back to front by the z each
+      // window was saved at. An older preset can carry numbers the stack did
+      // not write -- two windows on one value, or values off the old band --
+      // so a tie keeps the saved order (tiles as `members` lists them, then
+      // panels as `panels` lists them) and the numbers themselves are only
+      // read for their order: `paintStack` writes fresh ones from the index.
       const ranks = [
-        ...members.map((m) => ({ node: (tiles.get(m.session) || {}).node, z: Number(m.z) || 0 })),
-        ...saved.map((w) => ({ node: (panels.get(panelKey(w.session, w.kind)) || {}).node,
-                               z: Number(w.z) || 0 })),
-      ].filter((r) => r.node);
-      if (ranks.some((r) => r.z > 0)) {
-        ranks.sort((a, b) => a.z - b.z);
-        ranks.forEach((r, i) => { r.node.style.zIndex = String(pool.Z_MIN + i); });
+        ...(p.members || []).filter((m) => m && m.session)
+          .map((m, i) => ({ id: tileId(m.session), z: Number(m.z) || 0, i })),
+        ...saved.map((w, j) => ({ id: panelId(panelKey(w.session, w.kind)),
+                                  z: Number(w.z) || 0, i: 100000 + j })),
+      ].filter((r) => stackNode(r.id));
+      ranks.sort((a, b) => (a.z - b.z) || (a.i - b.i));
+      // Two saved entries of one conversation window (its threads and qa
+      // modes) are one window: it keeps the place of the later one.
+      const seen = new Set();
+      const back = [];
+      for (let i = ranks.length - 1; i >= 0; i -= 1) {
+        if (seen.has(ranks[i].id)) continue;
+        seen.add(ranks[i].id);
+        back.unshift(ranks[i].id);
       }
+      stack = [...stack.filter((id) => !seen.has(id)), ...back];
+      paintStack();
     } finally {
       quiet -= 1;
     }
@@ -1939,6 +2045,7 @@ globalThis.CanvasPage = (() => {
     // over through a spec rather than read off a global.
     create,
     open, stop, covers, openTile, refresh, closeTile, focusTile, switchTo,
+    stackOrder: () => stack.slice(),
     // The panel windows (claunch-canvas-implement-lntx1.5): a header press's
     // toggle, a card's "bring it up", and the reads the checks compare.
     togglePanel, showPanel,

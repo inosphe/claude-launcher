@@ -4709,7 +4709,11 @@ body.split-float #term-wf {
   padding: 3px 6px; font: inherit; font-size: 12px;
 }
 .canvas-count { color: #7d8590; font-size: 11px; margin-left: auto; }
-.canvas-board { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+/* `isolation: isolate`: the windows' z-indexes (canvas-page.js paintStack,
+   1 + their place in the stack) compare only with each other, so however many
+   windows the canvas holds none of them climbs over the notice strip
+   (#notices 30) -- the cap the FloatPool band (Z_MAX 26) used to stand in for. */
+.canvas-board { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; isolation: isolate; }
 /* A tile IS a session window: the `.float-win` frame, head, body and grip
    (canvas-page.js clones `#term-session`), with the session window's own
    rules. What a tile adds: its box is set inline (canvas-page.js paint),
