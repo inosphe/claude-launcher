@@ -319,7 +319,9 @@ class Cflow2Clock:
         #: ``(session, cwd)`` of exits heard since the last pass: their side
         #: runs are aborted by :meth:`end_sides` (filled on the loop by
         #: :meth:`session_exited`, drained in the scan thread).
-        self._exits: "collections.deque[Tuple[str, str]]" = collections.deque()
+        #: ``(name, cwd, failed)`` per exit; ``failed`` is a record that ended
+        #: without anyone asking (``failed_at``).
+        self._exits: "collections.deque[Tuple[str, str, bool]]" = collections.deque()
         #: ``(cwd, scope) -> {delegation id}`` open at the end of the last pass,
         #: excluding subagent delegations (their driver submits them itself,
         #: so it is awake). A delegation that was open and is now closed was
@@ -472,7 +474,7 @@ class Cflow2Clock:
         cwd = str(getattr(sdef, "cwd", "") or "")
         if not name or not cwd:
             return
-        self._exits.append((name, cwd))
+        self._exits.append((name, cwd, bool(getattr(session, "failed_at", None))))
         loop, wake = self._loop, self._wake
         if loop is not None and wake is not None:
             with contextlib.suppress(RuntimeError):
@@ -487,7 +489,7 @@ class Cflow2Clock:
         """
         out: List[Tuple[str, str]] = []
         while self._exits:
-            name, cwd = self._exits.popleft()
+            name, cwd, failed = self._exits.popleft()
             if self._live(name) is not None:
                 continue  # back already (redefine, respawn): the sides go on
             try:
@@ -497,7 +499,15 @@ class Cflow2Clock:
                     out.append((resolved, scope))
             except Exception:
                 log.exception("cflow2 clock could not end the side runs of %r", name)
-            self._end_run_at_gate(name, cwd, now=now)
+            if failed:
+                # Nobody ended it -- the program crashed, or its relaunch was
+                # refused (memory pressure) -- so nobody answered the end
+                # gate either; the run waits for the session to come back.
+                # On 2026-11-20 seven runs were finished this way while their
+                # sessions were only refused a restore.
+                log.info("cflow2 clock: %r failed; its run is left at its gate", name)
+            else:
+                self._end_run_at_gate(name, cwd, now=now)
             # An ending can settle a gate (the end gate above): the ended
             # session's run is compared once more, since no pass drives it now.
             self.sync_gates([name])

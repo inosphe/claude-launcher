@@ -324,10 +324,10 @@ def test_the_backoff_doubles_from_30_seconds_up_to_60_minutes():
     assert memory_guard.backoff_delay(500) == 3600.0
 
 
-def _held(mgr, name, **markers):
+def _held(mgr, name, cwd="/work", harness="claude", **markers):
     from claude_launcher.daemon.session import DeadSession
 
-    record = DeadSession(SessionDef(name=name, harness="claude", cwd="/work",
+    record = DeadSession(SessionDef(name=name, harness=harness, cwd=str(cwd),
                                     conversation_id="c-1"),
                          exit_code=0, held_at="2026-11-20T00:00:00+00:00", **markers)
     mgr._sessions[name] = record
@@ -358,8 +358,6 @@ def test_an_automatic_wake_refused_for_memory_backs_off_and_resumes(home):
         # inside the wait no automatic caller tries again
         assert (await mgr.wake_async("h", by="mesh")).held_at
         assert mgr.wake_soon("h", by="mesh") is False
-        assert mgr.wake_soon("h", by="cflow2", deliver="notice") is False
-        assert mgr.queue_message("h", "hi", by="notice") is False
         assert attempts == ["h"]
         # a person's wake tries anyway and sees the refusal; the wait doubles
         with pytest.raises(MemoryRefused):
@@ -419,5 +417,83 @@ def test_the_restore_queue_keeps_a_memory_refused_record_delayed_and_retries(hom
         assert attempts.count("d") == 3
         assert queue.started == ["ok", "d"] or queue.started == ["d", "ok"]
         assert mgr.get("d").delayed_at is None and not mgr.get("d").failed_at
+
+    asyncio.run(run())
+
+
+def test_a_refused_relaunch_keeps_the_session_s_briefing(home, tmp_path):
+    """A failed relaunch discards only the staged incarnation: the briefing
+    of the record it replaces stays (2026-11-20: every memory-refused wake
+    erased the refused session's briefing)."""
+    from claude_launcher.daemon import briefing
+    from claude_launcher.daemon.manager import MemoryRefused
+
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        _held(mgr, "h", cwd=tmp_path, harness="py")
+        briefing._restore_cache()
+        briefing._cache["h"] = (("k",), {"briefing": {
+            "one-line-job-description": "sweep 헤더바 표시", "state": "working"}})
+        _use(85)
+        with pytest.raises(MemoryRefused):
+            await mgr.wake_async("h", by="api")
+        assert mgr.get("h").held_at
+        assert (briefing.digest("h") or {}).get("one_line") == "sweep 헤더바 표시"
+        # a brand-new name that never started still leaves nothing behind
+        briefing._cache["fresh"] = (("k",), {"briefing": {
+            "one-line-job-description": "old", "state": "idle"}})
+        with pytest.raises(MemoryRefused):
+            mgr.create(SessionDef(name="fresh", harness="py", cwd=str(tmp_path)))
+        assert briefing.digest("fresh") is None
+        briefing._cache.pop("h", None)
+
+    asyncio.run(run())
+
+
+def test_messages_for_a_refused_wake_wait_out_the_backoff(home, monkeypatch):
+    """A notice that wakes a held session is kept while memory refuses the
+    wake and delivered once a retry gets through (2026-11-20: the queue was
+    dropped at the first refusal)."""
+    monkeypatch.setattr(memory_guard, "BACKOFF_FIRST", 0.05)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        _held(mgr, "h")
+        attempts = []
+        delivered = []
+
+        class Live:
+            exited = False
+            held_at = None
+
+            def queue_delivery(self, text):
+                delivered.append(text)
+                return True
+
+        async def respawn(name):
+            attempts.append(name)
+            mgr._admit_launch(mgr.get(name), True)
+            live = Live()
+            mgr._sessions[name] = live
+            return live
+
+        mgr.respawn_async = respawn
+        _use(85)
+        assert mgr.wake_soon("h", by="cflow2", deliver="notice 1") is True
+        assert mgr.queue_message("h", "message 2", by="thread") is True
+        for _ in range(50):
+            if len(attempts) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        assert len(attempts) >= 2 and delivered == []
+        _use(40)
+        for _ in range(200):
+            if delivered:
+                break
+            await asyncio.sleep(0.02)
+        assert delivered == ["notice 1", "message 2"]
+        assert "h" not in mgr._wake_messages
 
     asyncio.run(run())

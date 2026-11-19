@@ -1525,8 +1525,16 @@ class SessionManager:
         except Exception:  # a notice must never break the manager
             log.debug("claim give-up notice for %r failed", name, exc_info=True)
 
-    def discard(self, name: str) -> None:
+    def discard(self, name: str, *, keep_state: bool = False) -> None:
         """Drop a staged session that will never start.
+
+        ``keep_state`` is for a relaunch of an existing session (a respawn,
+        a wake, a restore: ``restoring``) whose launch raised. The record it
+        replaces comes back, and so must what belongs to that name -- its
+        briefing and its shared session line. Forgetting them is right only
+        for a brand-new name (claunch-lluxq); on 2026-11-20 every memory
+        refusal of a wake went through here and erased the briefing of each
+        refused session.
 
         The number it took is *not* handed back: the counter never rewinds (see
         :mod:`session_seq`), so an attempt that failed mid-way costs one number
@@ -1537,8 +1545,9 @@ class SessionManager:
         session = self._sessions.get(name)
         if session is not None and getattr(session, "pty", None) is None:
             self._sessions.pop(name, None)
-            line_sync.forget(name)
-            briefing.forget([name])
+            if not keep_state:
+                line_sync.forget(name)
+                briefing.forget([name])
 
     def _check_name(self, name: str) -> None:
         if not _NAME_RE.match(name):
@@ -1584,7 +1593,7 @@ class SessionManager:
         try:
             return self.launch(session, restoring=restoring, opening=opening)
         except Exception:
-            self.discard(session.sdef.name)
+            self.discard(session.sdef.name, keep_state=restoring)
             raise
 
     async def create_async(
@@ -1596,7 +1605,7 @@ class SessionManager:
         try:
             return await self.launch_async(session, restoring=restoring, opening=opening)
         except Exception:
-            self.discard(session.sdef.name)
+            self.discard(session.sdef.name, keep_state=restoring)
             raise
 
     def _resolve_resume(self, sdef: SessionDef) -> SessionDef:
@@ -2545,8 +2554,6 @@ class SessionManager:
             # Nothing queued for a pinned hold: a queue whose wake never
             # comes would drop it anyway. The sender sees "not delivered".
             return False
-        if self._memory_backing_off(name, by):
-            return False  # the sender's retry comes back after the backoff
         if not getattr(session, "held_at", None) and not self.message_restore_pending(name):
             if session.exited:
                 return False
@@ -2567,7 +2574,7 @@ class SessionManager:
         async def run() -> None:
             try:
                 held = self.get(name)
-                current = await self.wake_async(name, by=by)
+                current = await self._wake_through_backoff(name, by)
                 # Only a relaunch is anyone's incarnation: a record that was
                 # merely restoring comes back as the same object.
                 if name in self._wake_message_people and current is not held:
@@ -2591,6 +2598,26 @@ class SessionManager:
         task.add_done_callback(self._wake_tasks.discard)
         return True
 
+    async def _wake_through_backoff(self, name: str, by: str) -> AnySession:
+        """:meth:`wake_async` for a wake that carries messages: a refusal for
+        memory keeps them queued and tries again when the backoff ends,
+        until the record wakes or stops being a hold (killed, archived,
+        pinned). Before this the queue was dropped at the first refusal --
+        on 2026-11-20 the notices of 12 sessions were lost that way."""
+        while True:
+            try:
+                current = await self.wake_async(name, by=by)
+            except MemoryRefused:
+                current = self.get(name)
+            if not current.exited or not getattr(current, "held_at", None):
+                return current
+            if self.hold_pinned(name) and not is_manual_wake(by):
+                return current
+            wait = self.memory_backoff_wait(name)
+            if wait <= 0:
+                return current  # not held back by memory: nothing to wait for
+            await asyncio.sleep(wait + 0.01)
+
     def wake_soon(self, name: str, *, by: str = "", deliver: str = "") -> bool:
         """Schedule :meth:`wake_async` from synchronous code on the loop, and
         queue ``deliver`` into the woken session. Returns whether a wake was
@@ -2601,11 +2628,13 @@ class SessionManager:
             return False
         if self.hold_pinned(name) and not is_manual_wake(by):
             return False
-        if self._memory_backing_off(name, by):
-            return False
         if deliver:
+            # queue_message keeps it through a memory backoff (one wake task
+            # waits it out); only a bare wake is skipped inside the wait.
             if getattr(session, "held_at", None) or self.message_restore_pending(name):
                 return self.queue_message(name, deliver, by=by)
+            return False
+        if self._memory_backing_off(name, by):
             return False
         if not getattr(session, "held_at", None):
             return False
