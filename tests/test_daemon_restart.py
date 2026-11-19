@@ -32,6 +32,7 @@ def _manager() -> SessionManager:
 # --------------------------------------------------------------------------- #
 # the endpoint: mark intent, trip the ordinary shutdown
 # --------------------------------------------------------------------------- #
+@pytest.mark.usefixtures("daemon_config")
 def test_restart_marks_intent_and_trips_the_shutdown_event(home):
     from aiohttp.test_utils import TestClient, TestServer
 

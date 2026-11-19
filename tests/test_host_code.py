@@ -24,6 +24,10 @@ from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.ptyhost import changed_files, code_files, code_id
 
+# The restart endpoints refuse (409) in a home with no config file
+# (config.missing_config_error): the successor would not start.
+pytestmark = pytest.mark.usefixtures("daemon_config")
+
 AUTH = {"Authorization": "Bearer sekrit"}
 
 
