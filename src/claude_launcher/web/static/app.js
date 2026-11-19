@@ -2726,7 +2726,7 @@ function railMetaText(s) {
   // the pause is the operator's. A marker on a still-running row is a pause
   // whose signal has not landed yet — the same window a kill has.
   const state = s.archived_at ? "archived" : s.status === "exited"
-    ? (s.delayed_at ? restoreQueueText(s) : s.held_at ? "hold" : s.failed_at ? `failed ${s.exit_code ?? "?"}`
+    ? (s.delayed_at ? restoreQueueText(s) : s.held_at ? (s.hold_pinned_at ? "hold (pinned)" : "hold") : s.failed_at ? `failed ${s.exit_code ?? "?"}`
       : s.paused_at ? "paused" : `exit ${s.exit_code ?? "?"}`)
     : s.paused_at ? "pausing" : s.winddown ? "winding down" : "";
   // The kind the session declared at creation (``pi-durable``) follows the

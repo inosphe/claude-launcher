@@ -1437,10 +1437,24 @@ def _cmd_hold(args: argparse.Namespace) -> int:
     (claunch-5l35i); attaching to it, a mesh message or a cflow notice wakes
     it, and ``claunch respawn`` is the manual way back."""
     client = daemon_client.ensure_running()
+    pin = bool(getattr(args, "pin", False))
     path = f"/api/sessions/{args.session}/hold"
-    info = client.post(path + ("?force=1" if args.force else ""))
+    query = [q for q, on in (("force=1", args.force), ("pin=1", pin)) if on]
+    info = client.post(path + ("?" + "&".join(query) if query else ""))
     if info.get("already_exited"):
-        print(f"session {info['name']!r} has already exited — nothing to hold")
+        if pin and info.get("pinned"):
+            print(f"session {info['name']!r} is held and now pinned — no automatic "
+                  f"wake ends it; 'claunch hold --wake {info['name']}' or "
+                  f"'claunch respawn {info['name']}' brings it back")
+        else:
+            print(f"session {info['name']!r} has already exited — nothing to hold")
+        return 0
+    if pin:
+        print(
+            f"session {info['name']!r} is on a pinned hold — messages, notices "
+            f"and attaches do not wake it; 'claunch hold --wake {info['name']}' "
+            f"or 'claunch respawn {info['name']}' brings it back"
+        )
         return 0
     print(
         f"session {info['name']!r} is on hold — it wakes on attach or a "
@@ -1449,9 +1463,46 @@ def _cmd_hold(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_hold_many(args: argparse.Namespace) -> int:
+    """``claunch hold --pin --names-file FILE``: one bulk request."""
+    text = (sys.stdin.read() if args.names_file == "-"
+            else open(args.names_file, encoding="utf-8").read())
+    names = [line.strip() for line in text.splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    if args.session:
+        names.insert(0, args.session)
+    client = daemon_client.ensure_running()
+    out = client.post("/api/sessions/hold-pinned",
+                      {"names": names, "force": bool(args.force)}, timeout=300.0)
+    for key in ("held", "pinned", "skipped", "missing"):
+        rows = out.get(key) or []
+        print(f"{key}: {len(rows)}" + (f" ({', '.join(rows)})"
+                                       if rows and key != "held" and key != "pinned" else ""))
+    for row in out.get("errors") or []:
+        print(f"error: {row.get('name')}: {row.get('error')}", file=sys.stderr)
+    return 1 if out.get("errors") else 0
+
+
+def _cmd_hold_wake(args: argparse.Namespace) -> int:
+    client = daemon_client.ensure_running()
+    info = client.post(f"/api/sessions/{args.session}/wake", timeout=120.0)
+    if info.get("woken"):
+        print(f"session {info['name']!r} woken (pid {info.get('pid')})")
+    else:
+        print(f"session {info['name']!r} was not held — nothing to wake")
+    return 0
+
+
 def _cmd_hold_dispatch(args: argparse.Namespace) -> int:
+    if getattr(args, "names_file", None):
+        if not args.pin:
+            print("error: --names-file needs --pin", file=sys.stderr)
+            return 2
+        return _cmd_hold_many(args)
     if not _resolve_target(args):
         return 1
+    if getattr(args, "wake", False):
+        return _cmd_hold_wake(args)
     return _cmd_hold(args)
 
 
@@ -3911,6 +3962,20 @@ def register(sub) -> None:
     p_hold.add_argument("session", nargs="?")
     p_hold.add_argument(
         "-f", "--force", action="store_true", help="SIGKILL instead of SIGTERM"
+    )
+    p_hold.add_argument(
+        "--pin", action="store_true",
+        help="pinned hold: no mesh message, notice, attach or restore wakes it "
+        "(only --wake or 'claunch respawn'); also pins an already held record",
+    )
+    p_hold.add_argument(
+        "--names-file", metavar="FILE",
+        help="with --pin: pinned-hold every session named in FILE (one per "
+        "line, '-' for stdin) in one request",
+    )
+    p_hold.add_argument(
+        "--wake", action="store_true",
+        help="bring a held (or pinned) session back now",
     )
     p_hold.set_defaults(func=_cmd_hold_dispatch)
 

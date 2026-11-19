@@ -1682,6 +1682,7 @@ def build_app(
     r.add_post("/api/sessions/pause", h_sessions_pause_all)
     r.add_post("/api/sessions/resume", h_sessions_resume_all)
     r.add_post("/api/sessions/respawn", h_sessions_respawn_all)
+    r.add_post("/api/sessions/hold-pinned", h_sessions_hold_pinned)
     r.add_post("/api/sessions/archive", h_sessions_archive_all)
     # What a create would be told before it is asked for (claunch-lrdva): the
     # same request body, checked and answered, with nothing created. One
@@ -16404,16 +16405,66 @@ async def h_session_idle_hold(request: web.Request) -> web.Response:
     for the board. 400 for a session a respawn would bring back blank.
 
     On an exited session the reply says ``already_exited``, as pause does.
+
+    ``?pin=1`` (claunch-oq0a8) asks for a pinned hold: no automatic wake (a
+    mesh message, a notice, an attach, the restore queue) ends it, only this
+    API's ``/wake`` or a respawn; the blank-respawn refusal is skipped. An
+    exited held or delayed record is pinned in place (``pinned: true``).
     """
     manager: SessionManager = request.app["manager"]
     name = request.match_info["name"]
     force = request.query.get("force") in ("1", "true")
+    pin = request.query.get("pin") in ("1", "true")
     session = manager.get(name)
     if session.exited:
-        return json_response({**session.info(), "already_exited": True})
+        if pin:
+            session = manager.hold(name, pin=True, reason="manual",
+                                   by=actors.from_request(request))
+        return json_response({**session.info(), "already_exited": True,
+                              "pinned": manager.hold_pinned(name)})
     session = manager.hold(name, force=force, reason="manual",
-                           by=actors.from_request(request))
-    return json_response(session.info())
+                           by=actors.from_request(request), pin=pin)
+    return json_response({**session.info(), "pinned": pin})
+
+
+async def h_sessions_hold_pinned(request: web.Request) -> web.Response:
+    """Pinned-hold many sessions at once (claunch-oq0a8): body
+    ``{"names": [...], "force": bool}``. Each name is handled as
+    ``POST /api/sessions/{name}/hold?pin=1``; the reply sorts them into
+    ``held`` (a running program was ended), ``pinned`` (an exited held or
+    delayed record was pinned), ``skipped`` (exited without a hold: killed,
+    paused, failed, archived -- nothing to hold) and ``missing``/``errors``."""
+    manager: SessionManager = request.app["manager"]
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    names = body.get("names") if isinstance(body, dict) else None
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        return json_response({"error": "names: a list of session names"}, status=400)
+    force = bool(body.get("force"))
+    by = actors.from_request(request)
+    out: Dict[str, list] = {"held": [], "pinned": [], "skipped": [],
+                            "missing": [], "errors": []}
+    for name in dict.fromkeys(n.strip() for n in names if n.strip()):
+        try:
+            session = manager.get(name)
+        except ManagerError:
+            out["missing"].append(name)
+            continue
+        try:
+            was_exited = session.exited
+            manager.hold(name, force=force, reason="manual", by=by, pin=True)
+        except Exception as exc:  # noqa: BLE001 -- one bad record must not stop the rest
+            out["errors"].append({"name": name, "error": str(exc)})
+            continue
+        if not was_exited:
+            out["held"].append(name)
+        elif manager.hold_pinned(name):
+            out["pinned"].append(name)
+        else:
+            out["skipped"].append(name)
+    return json_response(out)
 
 
 async def h_session_wake(request: web.Request) -> web.Response:

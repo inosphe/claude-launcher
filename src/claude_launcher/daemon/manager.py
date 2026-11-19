@@ -106,6 +106,18 @@ AUTOMATIC_WAKES = frozenset({
 })
 
 
+#: The wakes that end a pinned hold (claunch-oq0a8): the explicit wake route
+#: (``POST /api/sessions/{name}/wake``, the web UI's Wake button) and nothing
+#: else. A viewer's attach is not one -- the web UI attaches to whatever it
+#: shows -- and neither is typing to it or any daemon clock.
+MANUAL_WAKES = frozenset({"api"})
+
+
+def is_manual_wake(by: str) -> bool:
+    """Whether a wake ``by`` may end a pinned hold."""
+    return by in MANUAL_WAKES
+
+
 def _on_running_loop() -> bool:
     """Whether the caller is on a thread with a running event loop."""
     try:
@@ -2276,15 +2288,32 @@ class SessionManager:
         return sdef.harness == "codex"
 
     def hold(self, name: str, *, force: bool = False, reason: str = "",
-             by: Optional[dict] = None) -> AnySession:
+             by: Optional[dict] = None, pin: bool = False) -> AnySession:
         """Free a running session's program and file the record as held.
 
         The session stays what it was everywhere else — its issue, its mesh
         row, its runs — and comes back through :meth:`wake_async`. Refuses a
         session :meth:`resumable` says would come back blank.
+
+        ``pin`` (claunch-oq0a8) makes it a pinned hold: no automatic wake
+        (:func:`is_manual_wake`) ends it, and the resumable check is skipped
+        -- a person asked for this program to stop whatever it would come
+        back as. An exited record is pinned in place: a held one keeps its
+        hold and gains the pin, a delayed one leaves the restore queue, and
+        a killed, paused or failed one is returned as it is.
         """
         session = self.get(name)
         if session.exited:
+            if pin and getattr(session, "held_at", None):
+                self._pin_hold(session, reason=reason, by=by)
+            return session
+        if pin:
+            actors.note(session, actors.with_reason(by, reason))
+            self._asked_to_end(session)
+            session.hold(force=force, pin=True)
+            self.events.record(session, "hold", "세션 고정 hold 요청", force=force,
+                               reason=reason, pinned=True, **_known(by=by))
+            self.persist_soon()
             return session
         if not self.resumable(session):
             raise ManagerError(
@@ -2301,6 +2330,34 @@ class SessionManager:
         # leaves behind.
         self.persist_soon()
         return session
+
+    def _pin_hold(self, session: AnySession, *, reason: str = "",
+                  by: Optional[dict] = None) -> None:
+        """Pin an exited held record (see :meth:`hold`)."""
+        name = session.sdef.name
+        changed = not getattr(session, "hold_pinned_at", None)
+        session.hold_pinned_at = getattr(session, "hold_pinned_at", None) or _now_iso()
+        if getattr(session, "delayed_at", None):
+            session.delayed_at = None
+            changed = True
+            try:
+                self.restore_queue.remove(name)
+            except ValueError:
+                pass
+            self._delayed_busy.discard(name)
+        if changed:
+            self.events.record(session, "hold", "hold 고정", reason=reason,
+                               pinned=True, **_known(by=by))
+            self.persist_soon()
+
+    def hold_pinned(self, name: str) -> bool:
+        """Whether ``name`` is a pinned hold (claunch-oq0a8)."""
+        try:
+            session = self.get(name)
+        except ManagerError:
+            return False
+        return bool(getattr(session, "held_at", None)
+                    and getattr(session, "hold_pinned_at", None))
 
     def unhold(self, name: str, *, by: Optional[dict] = None) -> bool:
         """Turn a hold into a real ending: the operator killed (or archived)
@@ -2358,6 +2415,11 @@ class SessionManager:
         async with lock:
             session = self.get(name)
             if not getattr(session, "held_at", None):
+                return session
+            if getattr(session, "hold_pinned_at", None) and not is_manual_wake(by):
+                # A pinned hold (claunch-oq0a8): only a person's explicit
+                # wake or respawn ends it.
+                log.debug("pinned hold %r not woken (%s)", name, by or "?")
                 return session
             # hold marks the record before the asynchronous process exit.
             # Messages in that interval must wait rather than enter the dying PTY.
@@ -2433,6 +2495,10 @@ class SessionManager:
     def queue_message(self, name: str, text: str, *, by: str = "message") -> bool:
         """Keep notifications in arrival order across replacement staging."""
         session = self.get(name)
+        if self.hold_pinned(name) and not is_manual_wake(by):
+            # Nothing queued for a pinned hold: a queue whose wake never
+            # comes would drop it anyway. The sender sees "not delivered".
+            return False
         if not getattr(session, "held_at", None) and not self.message_restore_pending(name):
             if session.exited:
                 return False
@@ -2484,6 +2550,8 @@ class SessionManager:
         try:
             session = self.get(name)
         except ManagerError:
+            return False
+        if self.hold_pinned(name) and not is_manual_wake(by):
             return False
         if deliver:
             if getattr(session, "held_at", None) or self.message_restore_pending(name):
@@ -3986,6 +4054,9 @@ class SessionManager:
             # back from a restart as a plain kill would lose its wake
             # and owe a board sweep it must not make.
             "held_at": getattr(session, "held_at", None),
+            # The pinned-hold marker (claunch-oq0a8): no automatic wake
+            # ends this hold, across restarts too.
+            "hold_pinned_at": getattr(session, "hold_pinned_at", None),
             # The restore queue's marker (claunch-0j6gb.2): a boot
             # that finds it relaunches the record through the queue
             # again rather than leaving it a plain hold.
@@ -4375,6 +4446,7 @@ class SessionManager:
                     **work.entry, "exited_at": _now_iso(),
                     "paused_at": getattr(ended, "paused_at", None),
                     "held_at": getattr(ended, "held_at", None),
+                    "hold_pinned_at": getattr(ended, "hold_pinned_at", None),
                     "ended_by": getattr(ended, "ended_by", None),
                 })
             else:
@@ -4649,6 +4721,7 @@ class SessionManager:
             archived_at=entry.get("archived_at"),
             paused_at=entry.get("paused_at"),
             held_at=entry.get("held_at"),
+            hold_pinned_at=entry.get("hold_pinned_at"),
             delayed_at=entry.get("delayed_at"),
             failed_at=entry.get("failed_at"),
             swept_at=entry.get("swept_at"),

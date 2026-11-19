@@ -890,6 +890,13 @@ class Session:
         #: a respawn (fresh Session), or by a kill of the held record, which
         #: is when those hooks finally run (:meth:`SessionManager.unhold`).
         self.held_at: Optional[str] = None
+        #: The pinned-hold marker (claunch-oq0a8), only ever set together with
+        #: :attr:`held_at`: a hold no automatic wake ends. A mesh message, a
+        #: cflow notice, a timer, a viewer's attach and the restore queue all
+        #: leave the record held (their messages are not queued for it); only
+        #: a person's explicit wake or respawn brings it back, and the fresh
+        #: Session that comes back carries no pin.
+        self.hold_pinned_at: Optional[str] = None
         #: The restore-queue marker (claunch-0j6gb.2), only ever set together
         #: with :attr:`held_at` and only on a retired record: the boot's
         #: restore put this session in the queue instead of relaunching it,
@@ -2848,8 +2855,10 @@ class Session:
         self.paused_at = _utcnow()
         self.kill(force=force, by=by)
 
-    def hold(self, *, force: bool = False, by: Optional[dict] = None) -> None:
-        """Kill, and mark the record as held (see :attr:`held_at`).
+    def hold(self, *, force: bool = False, by: Optional[dict] = None,
+             pin: bool = False) -> None:
+        """Kill, and mark the record as held (see :attr:`held_at`;
+        ``pin`` also sets :attr:`hold_pinned_at`).
 
         Marker before signal, for the reason :meth:`pause` gives: the exit
         funnel reads it to decide that nothing has ended.
@@ -2857,6 +2866,8 @@ class Session:
         if self.exited or not _signallable(self):
             return
         self.held_at = _utcnow()
+        if pin:
+            self.hold_pinned_at = self.held_at
         self.kill(force=force, by=by)
 
     async def shutdown(self, grace: float = 5.0) -> None:
@@ -3186,6 +3197,7 @@ class Session:
             "archived_at": self.archived_at,
             "paused_at": self.paused_at,
             "held_at": self.held_at,
+            "hold_pinned_at": self.hold_pinned_at,
             "delayed_at": self.delayed_at,
             "failed_at": self.failed_at,
             "ended_by": self.ended_by,
@@ -3258,6 +3270,7 @@ class DeadSession:
         archived_at: Optional[str] = None,
         paused_at: Optional[str] = None,
         held_at: Optional[str] = None,
+        hold_pinned_at: Optional[str] = None,
         delayed_at: Optional[str] = None,
         failed_at: Optional[str] = None,
         swept_at: Optional[str] = None,
@@ -3279,6 +3292,7 @@ class DeadSession:
         self.archived_at = archived_at
         self.paused_at = paused_at
         self.held_at = held_at
+        self.hold_pinned_at = hold_pinned_at if held_at else None
         self.delayed_at = delayed_at
         self.failed_at = failed_at
         self.swept_at = swept_at
@@ -3465,6 +3479,7 @@ class DeadSession:
             "archived_at": self.archived_at,
             "paused_at": self.paused_at,
             "held_at": self.held_at,
+            "hold_pinned_at": self.hold_pinned_at,
             "delayed_at": self.delayed_at,
             "failed_at": self.failed_at,
             "ended_by": self.ended_by,
