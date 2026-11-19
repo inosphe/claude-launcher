@@ -72,6 +72,10 @@ def _entry(cfg: Optional[dict]) -> dict:
         block = delivery_strategy.normalize_notice_delivery(raw)
     except delivery_strategy.StrategyError:
         return {}
+    # A disabled block resolves to a bare immediate (no marker), so the
+    # switch is read here.
+    if not block.get("enabled", True):
+        return {}
     res = delivery_strategy.resolve_notice(KIND, block)
     if res.forced or res.fallback or res.strategy != "immediate":
         return {}
