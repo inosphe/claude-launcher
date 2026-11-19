@@ -64,6 +64,14 @@ DEFAULT_HEARTBEAT_BODY = (
     "if you already handled them, send a brief ack so the mesh knows. "
     "Do NOT reply to this notice itself."
 )
+#: The same notice on a mesh that keeps receipts instead of acks
+#: (:func:`delivery_strategy.receipt_on`): what is owed there is an answer to
+#: a question, and an ack would not be typed into anyone's terminal.
+RECEIPT_HEARTBEAT_BODY = (
+    "heartbeat: you have an unanswered mesh question. Answer it NOW "
+    "(--reply-to its id); a bare ack is not delivered on this mesh. "
+    "Do NOT reply to this notice itself."
+)
 #: Per-role task-poll text now belongs to the ROLE, in the mesh's role set
 #: (``mesh_roles``), so a mesh that defines its own roles gets bodies to match
 #: without a second edit here. ``task_poll.bodies`` stays as the per-mesh
@@ -389,8 +397,13 @@ async def tick(mm, mesh) -> None:
         if hb["enabled"] and unanswered and idle:
             due = st.get("hb_next", hb_base + hb["interval"])
             if now >= due:
+                body = hb["body"]
+                if body == DEFAULT_HEARTBEAT_BODY and delivery_strategy.receipt_on(
+                    mesh.policy
+                ):
+                    body = RECEIPT_HEARTBEAT_BODY
                 await dispatch(
-                    mm, mesh, member, session, "heartbeat", handle, hb["body"]
+                    mm, mesh, member, session, "heartbeat", handle, body
                 )
                 backoff = min(
                     st.get("hb_backoff", hb["interval"]) * 2, hb["max_interval"]
