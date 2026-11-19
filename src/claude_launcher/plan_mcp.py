@@ -94,8 +94,9 @@ TOOLS = [
                     "to rework the decision, which stays open until you rewrite it. Do not list that label "
                     "as an option (it is reserved). The user's choices arrive as "
                     "'[claunch plan]' blocks. A decision the user answered keeps its answer only on the words "
-                    "it was given for: send its title, detail and options exactly as plan_get returns them, "
-                    "or the write is refused (to ask it again on purpose, plan_node with reopen). "
+                    "it was given for: send it back as a decision with the id, title, detail and options plan_get "
+                    "returns, or the write is refused -- leaving it out or changing its id or kind is refused "
+                    "too (to ask it again or take it out on purpose, plan_node with reopen first). "
                     "revision: the plan's revision as you last read it (0 for the "
                     "first plan); a refusal carries the current plan -- the user may have just decided. " + LANGUAGE,
      "inputSchema": {"type": "object", "properties": {
@@ -125,9 +126,10 @@ TOOLS = [
          "title": {"type": "string"}, "detail": {"type": "string"},
          "options": {"type": "array", "items": _OPTION},
          "reopen": {"type": "string", "description": "ask the user again about a settled verify item or "
-                                                     "followup, or a decision the user answered: why (what "
-                                                     "changed in what was checked or asked). Give the new "
-                                                     "title/detail/options in the same call"},
+                                                     "followup, or an answered decision (the user's answer "
+                                                     "or your own default): why (what changed in what was "
+                                                     "checked or asked). Give the new title/detail/options "
+                                                     "in the same call"},
      }, "required": ["id"]}},
     {"name": "plan_get",
      "description": "Read a plan: yours (default) or another session's (a leader reading a worker's). It "
