@@ -513,6 +513,26 @@ DAEMON_DEFAULTS = {
     # (session_reminder.scan_packs). The record refresh runs even when off.
     "prompt_pack_reminder": True,
     "prompt_pack_reminder_interval": 600.0,
+    # The session reminder's reduced body (daemon/reminder_cadence.py,
+    # claunch-2ybw3.2): restate only the sections that changed since the
+    # last reminder, and every ``full_every``-th one, the first after a
+    # compaction and one for a session no compaction signal watches in
+    # full. Off keeps the full body every time. Its interval backoff lives
+    # in ``notice_delivery`` (claunch-2ybw3.1). Read LIVE.
+    "session_reminder_reduce": False,
+    "session_reminder_full_every": 8,
+    # The session-wide compaction estimate (daemon/compaction_state.py):
+    # which signals count -- the SessionStart hook (``compact``/``clear``),
+    # the harness's pty notice, a context-size drop of ``ctx_drop`` or more
+    # read at most every ``ctx_cooltime`` seconds. A file's ``compaction``
+    # block replaces this one whole; missing keys fall back to these values.
+    "compaction": {
+        "hook": True,
+        "pty": True,
+        "ctxsize": True,
+        "ctx_drop": 0.3,
+        "ctx_cooltime": 300.0,
+    },
     "score_goal_default": False,
     # The run event clock's machine switch: whether an overseer session (the
     # driver's spawn parent, else its mesh leader) is told when a run it

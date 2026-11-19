@@ -87,7 +87,7 @@ from ..cflow2 import expr as cflow2_expr, frontend as cflow2_frontend
 from ..cflow2 import inputs as cflow2_inputs, ir as cflow2_ir, runtime as cflow2_runtime, store as cflow2_store
 from ..cflow2 import layers as cflow2_layers
 from . import (
-    briefing, cflow_clock, clipty, ctxsize, loops, model_tiers, onboard,
+    briefing, cflow_clock, clipty, compaction_state, ctxsize, loops, model_tiers, onboard,
     prompt_presets, prompter, rebrief, session_input, session_packs, status_checks,
 )
 from . import paths
@@ -1749,6 +1749,7 @@ def build_app(
         "/api/sessions/{name}/skip-permissions", h_session_skip_permissions
     )
     r.add_post("/api/sessions/{name}/auto-compact", h_session_auto_compact)
+    r.add_get("/api/compaction", h_compaction)
     r.add_post("/api/sessions/{name}/runtime-mode", h_session_runtime_mode)
     r.add_post("/api/sessions/{name}/keys", h_session_keys)
     r.add_post("/api/sessions/{name}/paste-image", h_session_paste_image)
@@ -19317,13 +19318,39 @@ async def h_session_conversation(request: web.Request) -> web.Response:
     conversation_id = str(body.get("conversation_id") or "").strip()
     if not conversation_id:
         return json_error(400, "'conversation_id' is required")
+    source = str(body.get("source") or "")
     try:
         outcome = manager.repin_conversation(
-            name, conversation_id, source=str(body.get("source") or ""),
+            name, conversation_id, source=source,
         )
     except ManagerError as exc:
         return json_error(404, str(exc))
+    if source in ("compact", "clear"):
+        # Signal 1 of the session-wide compaction estimate: the hook fires
+        # once the context was compacted or cleared (``/clear`` counts as a
+        # compaction, compaction_state).
+        try:
+            compaction_state.TRACKER.record(
+                name, compaction_state.SIGNAL_HOOK, detail=f"SessionStart:{source}",
+            )
+        except Exception:  # noqa: BLE001 - the estimate never fails the pin
+            log.debug("compaction hook signal for %r not recorded", name, exc_info=True)
     return json_response({"ok": True, "session": name, **outcome})
+
+
+async def h_compaction(request: web.Request) -> web.Response:
+    """The session-wide compaction estimate (:mod:`compaction_state`).
+
+    One row per session the daemon has heard a signal for: the verdict seq,
+    when and from which signal the last compaction was estimated, signal
+    counts, the consumers' acknowledgements, and the ``detection`` counters
+    (hook verdicts the context size also saw). ``?session=<name>`` narrows
+    it to one session. The full history is ``<daemon dir>/compaction.jsonl``.
+    """
+    name = (request.query.get("session") or "").strip()
+    if name:
+        return json_response({"sessions": {name: compaction_state.TRACKER.state(name)}})
+    return json_response({"sessions": compaction_state.TRACKER.snapshot()})
 
 
 async def h_session_loops(request: web.Request) -> web.Response:
