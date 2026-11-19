@@ -98,6 +98,10 @@ function frontSession(s) { front([...panesOf(s), tid(s)]); }
 function frontPane(s, slot) { front([...panesOf(s, pid(s, slot)), tid(s), pid(s, slot)]); }
 const openTiles = () => NAMES.filter((s) => model.includes(tid(s)));
 const openPanes = () => model.filter((id) => id.startsWith("p:"));
+// Pane-button presses made while another session's pane was up: the case
+// where the press's two steps (frontSession, then frontPanel) could leave the
+// other session's windows out of place.
+let crossPress = 0;
 
 (async () => {
   await safeListen(server);
@@ -134,6 +138,10 @@ const openPanes = () => model.filter((id) => id.startsWith("p:"));
       assert.ok(zs.every(Number.isFinite), `${where} ${what}: a window paints at z auto ${JSON.stringify(got)}`);
       const order = got.slice().sort((a, b) => a.z - b.z).map((w) => w.id);
       assert.deepEqual(order, model, `${where} ${what}: painted order differs from the rule`);
+      // The page's own list holds exactly the windows on the board: a closed
+      // window that stayed in it would hold an index nobody paints.
+      assert.deepEqual(await page.evaluate(() => CanvasPage.stackOrder().map((id) => id.split("\u0001").join(":"))), model,
+        `${where} ${what}: CanvasPage's stack differs from the board`);
     }
     const waitPane = (s, slot, up) => page.waitForFunction(([n, sl, u]) =>
       [...document.querySelectorAll(".canvas-panel")]
@@ -179,6 +187,7 @@ const openPanes = () => model.filter((id) => id.startsWith("p:"));
           btn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
           btn.click();
         }, [s, PANES[slot]]);
+        if (model.some((id) => id.startsWith("p:") && !id.startsWith(`p:${s}:`))) crossPress += 1;
         if (was) { frontSession(s); model = model.filter((id) => id !== pid(s, slot)); }
         else frontPane(s, slot);
         await waitPane(s, slot, !was);
@@ -325,7 +334,8 @@ const openPanes = () => model.filter((id) => id.startsWith("p:"));
     assert.equal(writes.length, 1, `canvas-page.js writes style.zIndex in one place: ${JSON.stringify(writes)}`);
 
     assert.deepEqual(errors, [], "no page errors");
-    console.log(`canvasstack_browser: ok (seed ${SEED}, ${STEPS} steps)`);
+    assert.ok(crossPress > 0, "the sequence pressed a pane button while another session's pane was up");
+    console.log(`canvasstack_browser: ok (seed ${SEED}, ${STEPS} steps, ${crossPress} cross-session pane presses)`);
   } finally {
     await browser.close();
     server.close();

@@ -153,8 +153,9 @@ globalThis.CanvasPage = (() => {
     const w = panels.get(id.slice(PANEL_ID.length));
     return w ? w.node : null;
   }
+  /* Closing a window takes it out (`dropFromStack`) and a cleared canvas
+     empties the list, so every id here names a window on the board. */
   function paintStack() {
-    stack = stack.filter((id, i) => stackNode(id) && stack.indexOf(id) === i);
     stack.forEach((id, i) => {
       const n = stackNode(id);
       if (n && n.style) n.style.zIndex = String(Z_BASE + i);
@@ -183,7 +184,15 @@ globalThis.CanvasPage = (() => {
        tile one above them (m-96dc0a43, m-fbfb1700, m-2a179001);
      one of its panes -- clicked, or opened or brought up from the tile's
        header: the session's other panes, then the tile, then that pane on
-       top (m-576b67d9, m-390fcc00). */
+       top (m-576b67d9, m-390fcc00).
+
+     A press on a tile header's pane button runs both: the tile's capture
+     listener (focusTile -> frontSession) and then the button
+     (togglePanel -> frontPanel). That ends in the order frontPanel alone
+     gives: `front` keeps the relative order of every window it does not
+     move, frontSession moves only this session's windows, and frontPanel
+     moves all of them again -- so the windows of other sessions are where
+     they were and this session's are in frontPanel's order. */
   function frontSession(name) {
     front([...panelIdsOf(name), tileId(name)]);
   }
