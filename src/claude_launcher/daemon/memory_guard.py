@@ -50,6 +50,19 @@ CACHE_TTL = 2.0
 POLL = 5.0
 #: Seconds a SIGTERMed process tree is given before SIGKILL.
 KILL_GRACE = 5.0
+#: The first wait after an automatic relaunch is refused for memory, doubled
+#: on each refusal after that up to :data:`BACKOFF_MAX` (claunch-oq0a8
+#: follow-up): 30s, 1m, 2m, ... 32m, 60m, 60m. Memory is not short forever,
+#: so the retries go on; a launch that gets through clears it.
+BACKOFF_FIRST = 30.0
+BACKOFF_MAX = 3600.0
+
+
+def backoff_delay(attempts: int) -> float:
+    """Seconds to wait after the ``attempts``-th refusal in a row."""
+    if attempts <= 0:
+        return 0.0
+    return min(BACKOFF_MAX, BACKOFF_FIRST * (2.0 ** min(attempts - 1, 32)))
 
 Reading = Optional[Tuple[int, int]]  # (total bytes, available bytes)
 

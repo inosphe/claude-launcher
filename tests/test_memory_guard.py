@@ -314,3 +314,110 @@ def test_rehold_marks_named_records_held_and_not_running(tmp_path):
     assert woke["was_running"] is False and woke["was_busy"] is False
     assert woke["delayed_at"] is None
     assert gone["was_running"] is True  # an archived record is left alone
+
+
+# ---- backoff of refused automatic relaunches (claunch-oq0a8 follow-up) ---- #
+
+def test_the_backoff_doubles_from_30_seconds_up_to_60_minutes():
+    steps = [memory_guard.backoff_delay(n) for n in range(0, 10)]
+    assert steps == [0.0, 30.0, 60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 3600.0, 3600.0]
+    assert memory_guard.backoff_delay(500) == 3600.0
+
+
+def _held(mgr, name, **markers):
+    from claude_launcher.daemon.session import DeadSession
+
+    record = DeadSession(SessionDef(name=name, harness="claude", cwd="/work",
+                                    conversation_id="c-1"),
+                         exit_code=0, held_at="2026-11-20T00:00:00+00:00", **markers)
+    mgr._sessions[name] = record
+    return record
+
+
+def test_an_automatic_wake_refused_for_memory_backs_off_and_resumes(home):
+    from claude_launcher.daemon.manager import MemoryRefused
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        _held(mgr, "h")
+        attempts = []
+
+        async def respawn(name):
+            attempts.append(name)
+            mgr._admit_launch(mgr.get(name), True)  # what launch_async does first
+            fresh = mgr.get(name)
+            fresh.held_at = None
+            return fresh
+
+        mgr.respawn_async = respawn
+        _use(85)
+        # the automatic wake is answered with the held record, no error
+        assert (await mgr.wake_async("h", by="mesh")).held_at
+        assert attempts == ["h"]
+        assert 29 < mgr.memory_backoff_wait("h") <= 30
+        # inside the wait no automatic caller tries again
+        assert (await mgr.wake_async("h", by="mesh")).held_at
+        assert mgr.wake_soon("h", by="mesh") is False
+        assert mgr.wake_soon("h", by="cflow2", deliver="notice") is False
+        assert mgr.queue_message("h", "hi", by="notice") is False
+        assert attempts == ["h"]
+        # a person's wake tries anyway and sees the refusal; the wait doubles
+        with pytest.raises(MemoryRefused):
+            await mgr.wake_async("h", by="attach")
+        assert attempts == ["h", "h"]
+        assert 59 < mgr.memory_backoff_wait("h") <= 60
+        assert mgr.get("h").held_at  # still held, not failed or killed
+
+        # the wait ends and memory is back: the next automatic wake starts it
+        _use(40)
+        n, _ = mgr._memory_backoff["h"]
+        mgr._memory_backoff["h"] = (n, 0.0)
+        assert (await mgr.wake_async("h", by="mesh")).held_at is None
+        assert mgr.memory_backoff_wait("h") == 0.0 and "h" not in mgr._memory_backoff
+
+    asyncio.run(run())
+
+
+def test_the_restore_queue_keeps_a_memory_refused_record_delayed_and_retries(home, monkeypatch):
+    from claude_launcher.daemon import restore_queue
+    from claude_launcher.daemon import session as session_mod
+
+    monkeypatch.setattr(memory_guard, "BACKOFF_FIRST", 0.01)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True,
+                             restore_stagger=0.01)
+        _held(mgr, "d", delayed_at="2026-11-20T00:00:00+00:00")
+        _held(mgr, "ok", delayed_at="2026-11-20T00:00:00+00:00")
+        mgr.restore_queue.extend(["d", "ok"])
+        attempts = []
+
+        async def respawn(name):
+            attempts.append(name)
+            if name == "d" and len([a for a in attempts if a == "d"]) < 3:
+                _use(85)
+            else:
+                _use(40)
+            mgr._admit_launch(mgr.get(name), True)
+            fresh = mgr.get(name)
+            fresh.held_at = fresh.delayed_at = None
+            return fresh
+
+        mgr.respawn_async = respawn
+        queue = restore_queue.RestoreQueue(mgr, interval=0.0)
+        queue.start()
+        # while it waits out the backoff the record is delayed, not failed
+        for _ in range(100):
+            if attempts.count("d") == 1 and "ok" in attempts:
+                break
+            await asyncio.sleep(0.01)
+        rec = mgr.get("d")
+        assert rec.delayed_at and not rec.failed_at
+        assert session_mod.session_category(rec) == "delayed"
+        assert "d" in queue.waiting()
+        await asyncio.wait_for(queue._task, timeout=20)
+        assert attempts.count("d") == 3
+        assert queue.started == ["ok", "d"] or queue.started == ["d", "ok"]
+        assert mgr.get("d").delayed_at is None and not mgr.get("d").failed_at
+
+    asyncio.run(run())

@@ -245,6 +245,11 @@ class ManagerError(Exception):
     """Raised for bad session names, duplicates, or unknown sessions."""
 
 
+class MemoryRefused(ManagerError):
+    """A launch refused under memory pressure (claunch-eqhdk); the automatic
+    callers back off and retry (:meth:`SessionManager.memory_backoff_wait`)."""
+
+
 @dataclass
 class _PendingClaim:
     """A conversation the daemon is still waiting for a harness to name.
@@ -537,6 +542,9 @@ class SessionManager:
         #: One lock per name for :meth:`wake_async`, and the tasks
         #: :meth:`wake_soon` scheduled (kept so they are not collected).
         self._wake_locks: Dict[str, asyncio.Lock] = {}
+        #: Per name: (refusals in a row, monotonic time before which no
+        #: automatic wake tries again) -- see :meth:`_note_memory_refusal`.
+        self._memory_backoff: Dict[str, Tuple[int, float]] = {}
         self._wake_tasks: Set[asyncio.Task] = set()
         # Notifications belong to a name while its replacement is staged.
         # A staged Session is registered before launch_async finishes.
@@ -1154,9 +1162,37 @@ class SessionManager:
             f"a restore of session {session.sdef.name!r}" if restoring
             else f"a new session {session.sdef.name!r}"
         )
+        name = session.sdef.name
         if refusal:
-            log.warning("launch refused: %s", refusal)
-            raise ManagerError(refusal)
+            self._note_memory_refusal(name, refusal)
+            raise MemoryRefused(refusal)
+        if self._memory_backoff.pop(name, None) is not None:
+            log.info("launch of %r admitted after memory backoff", name)
+
+    def _note_memory_refusal(self, name: str, refusal: str) -> None:
+        """Count a refusal and set when an automatic wake may try again.
+        One log line per refusal; the automatic callers do not retry inside
+        the wait, so this is one line per backoff step, not per pass."""
+        from . import memory_guard
+
+        attempts = self._memory_backoff.get(name, (0, 0.0))[0] + 1
+        delay = memory_guard.backoff_delay(attempts)
+        self._memory_backoff[name] = (attempts, time.monotonic() + delay)
+        log.warning("launch refused (attempt %d; automatic retry in %.0fs): %s",
+                    attempts, delay, refusal)
+
+    def memory_backoff_wait(self, name: str) -> float:
+        """Seconds until an automatic wake of ``name`` may try again after a
+        memory refusal; 0 when it may try now (or was never refused)."""
+        state = self._memory_backoff.get(name)
+        if state is None:
+            return 0.0
+        return max(0.0, state[1] - time.monotonic())
+
+    def _memory_backing_off(self, name: str, by: str) -> bool:
+        """Whether an automatic wake ``by`` must skip ``name`` for now. A
+        person's wake (attach, typing, the wake route) always tries."""
+        return by in AUTOMATIC_WAKES and self.memory_backoff_wait(name) > 0
 
     def _prepare_launch(self, session: Session, *, restoring: bool, opening: str):
         """Everything :meth:`launch` does before the spawn: returns
@@ -2421,6 +2457,8 @@ class SessionManager:
                 # wake or respawn ends it.
                 log.debug("pinned hold %r not woken (%s)", name, by or "?")
                 return session
+            if self._memory_backing_off(name, by):
+                return session  # refused for memory a moment ago: wait it out
             # hold marks the record before the asynchronous process exit.
             # Messages in that interval must wait rather than enter the dying PTY.
             if not session.exited:
@@ -2432,6 +2470,14 @@ class SessionManager:
             self._waking.add(name)
             try:
                 relaunched = await self.respawn_async(name)
+            except MemoryRefused:
+                # Not a failure: memory will free up. The record stays held
+                # (a delayed one stays delayed, for the queue to retry), and
+                # an automatic caller is answered with it instead of an
+                # error it would only log; a person sees the refusal.
+                if by in AUTOMATIC_WAKES:
+                    return self.get(name)
+                raise
             except Exception as exc:
                 # A delayed record whose relaunch raised is failed, whoever
                 # woke it (claunch-f9ene). Left delayed, nothing would try it
@@ -2499,6 +2545,8 @@ class SessionManager:
             # Nothing queued for a pinned hold: a queue whose wake never
             # comes would drop it anyway. The sender sees "not delivered".
             return False
+        if self._memory_backing_off(name, by):
+            return False  # the sender's retry comes back after the backoff
         if not getattr(session, "held_at", None) and not self.message_restore_pending(name):
             if session.exited:
                 return False
@@ -2552,6 +2600,8 @@ class SessionManager:
         except ManagerError:
             return False
         if self.hold_pinned(name) and not is_manual_wake(by):
+            return False
+        if self._memory_backing_off(name, by):
             return False
         if deliver:
             if getattr(session, "held_at", None) or self.message_restore_pending(name):
@@ -4530,6 +4580,14 @@ class SessionManager:
                 if blank:
                     self.resumed_blank.append(sdef.name)
                 return
+            except MemoryRefused:
+                if self._resumable_def(sdef):
+                    # The restore queue retries it with the backoff.
+                    self._defer_restore(sdef, entry, why=why)
+                    return
+                log.warning("session %r not restored: memory pressure, and a "
+                            "relaunch would not reopen its conversation", sdef.name)
+                failed.append(sdef.name)
             except Exception:
                 # The traceback is the only record this failure will
                 # ever have: the record is retired on the next line
