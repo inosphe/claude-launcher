@@ -400,6 +400,26 @@ def landing_checkout(cwd: str, scope: str) -> str:
     return ""
 
 
+def landing_data(cwd: str, scope: str) -> Optional[Dict[str, Any]]:
+    """The run data a landing refusal reads (``data.landing``), or None.
+
+    The v2 trigger record carries the ``$data`` keys its push expressions
+    read, so ``_push`` already hands the refusal the medium. The v1 clock's
+    enqueue-landing path builds no such record and used to pass nothing, which
+    left a ``pr`` medium measured against the local trunk (claunch-pv0ej).
+    The run's own state answers the same question from the same slot.
+
+    None for a run with no state (or an unreadable one, or no dict ``data``):
+    :func:`landing_targets` reads that as "no medium recorded" and measures
+    the local trunks, which is what this path did before."""
+    try:
+        state = cflow2_store.RunStore(cwd, scope).load_state()
+    except Exception:  # noqa: BLE001 - no run, unreadable run: no medium
+        return None
+    data = state.get("data")
+    return data if isinstance(data, dict) else None
+
+
 def facts_in(where: str, facts: Dict[str, Any], session: str) -> Dict[str, Any]:
     """``facts`` with the head, branch and checkout measured in ``where``.
 
@@ -422,19 +442,70 @@ TRUNKS = ("master", "main")
 RETRY_HINT = "cd into the feature checkout and request the landing again"
 
 
-def landing_refusal(facts: Dict[str, Any]) -> Optional[str]:
+def landing_targets(data: Optional[Dict[str, Any]]) -> Tuple[str, ...]:
+    """The refs a refusal measures: the landing medium's target when the run
+    records one, else the local trunks.
+
+    A ``pr`` medium lands into the remote base, not into the local trunk: the
+    two drift apart whenever the operator merges locally without pushing, and
+    while local ``master`` is ahead the local reading calls a tip "already
+    contained" that the remote base does not hold -- the request is dropped
+    although there is everything to land (claunch-pv0ej). The remote-tracking
+    ref is readable from the worker's checkout alone, so the docstring reason
+    for reading the worker's checkout (the holder's is not read) still holds.
+
+    ``remote`` and ``base`` are declared null in the workflow's landing record
+    (``improv-worker-v2.yaml:636``) and carried through without a default, so
+    the fallbacks here are the rule that workflow already states in prose
+    ("$data.landing.base, 비었으면 master" at ``:806``/``:6061``) -- not a new
+    one. Hardcoding ``origin/<base>`` instead would turn a null base into the
+    ref ``origin/None``, which git cannot resolve: ``landed`` then answers
+    ``None`` and the refusal silently passes, folding this defect's opposite
+    (a wrong pass) into a green test run.
+
+    A run that records no medium keeps the local trunks. The built-in
+    ``ENQUEUE_LANDING_PUSH`` is one such run: it carries no ``$data`` key at
+    all (``runtime._push_data_keys`` returns ``[]`` for it), so a medium rule
+    keyed on "the medium is pr" would never fire for it and a rule keyed on
+    its absence would misfire; the record is the only place that answers.
+
+    No ``git fetch``: a stale tracking ref answers ``False`` ("not landed"),
+    which does not refuse, and that is the safe direction -- the holder makes
+    the final call. A network call in this path would also put latency on
+    every trigger evaluation."""
+    landing = ((data or {}).get("landing") or {}) if isinstance(data, dict) else {}
+    if not isinstance(landing, dict):
+        return TRUNKS
+    if str(landing.get("medium") or "") != "pr":
+        return TRUNKS
+    remote = str(landing.get("remote") or "origin")
+    base = str(landing.get("base") or "master")
+    return (f"{remote}/{base}",)
+
+
+def landing_refusal(facts: Dict[str, Any],
+                    data: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """Why a measured landing request must not be pushed, or None.
 
     Besides the branch name, the tip itself: a tip that is already an
-    ancestor of a trunk has nothing left to merge, and the queue would mark
-    the request landed at once -- the claunch-4zc51.1.2 outcome reached
-    through a branch whose name is not a trunk (a branch with no commit of
-    its own, a request raised before anything was committed). The trunks are
-    the target that can be read from the worker's checkout alone; the
-    holder's checkout is not read, because its HEAD moves while it merges
-    and a stacked request's target (the parent's stack branch) is not what
-    that checkout has checked out. A trunk git cannot answer for (no such
-    branch here) is skipped."""
+    ancestor of the landing target has nothing left to merge, and the queue
+    would mark the request landed at once -- the claunch-4zc51.1.2 outcome
+    reached through a branch whose name is not a trunk (a branch with no
+    commit of its own, a request raised before anything was committed). The
+    targets are the ones the worker's checkout can read alone
+    (:func:`landing_targets`); the holder's checkout is not read, because its
+    HEAD moves while it merges and a stacked request's target (the parent's
+    stack branch) is not what that checkout has checked out. A target git
+    cannot answer for (no such ref here) is skipped, and ``landed`` answering
+    ``None`` (cannot tell) is not a refusal either -- only ``True`` is, via
+    truthiness, so the three-valued answer keeps its meaning.
+
+    ``data`` is the run data the trigger record carries. Two callers pass
+    ``None`` for two different reasons and the default serves both: the v1
+    clock path used to measure without it (a gap, not a decision -- it now
+    reads the run's ``data.landing`` and passes it), while a push that
+    records no medium at all (the built-in ``ENQUEUE_LANDING_PUSH``) has
+    nothing to pass and belongs on the local trunks."""
     where = facts.get("checkout") or "the run's checkout"
     branch = facts.get("branch")
     if not branch:
@@ -445,9 +516,9 @@ def landing_refusal(facts: Dict[str, Any]) -> Optional[str]:
                 f"not the session's feature checkout, nothing was pushed ({RETRY_HINT})")
     head = facts.get("head")
     if head and facts.get("checkout"):
-        for trunk in TRUNKS:
-            if cflow_landing.landed(str(facts["checkout"]), str(head), trunk):
-                return (f"{branch} @ {str(head)[:12]} is already contained in {trunk}: "
+        for target in landing_targets(data):
+            if cflow_landing.landed(str(facts["checkout"]), str(head), target):
+                return (f"{branch} @ {str(head)[:12]} is already contained in {target}: "
                         f"there is nothing to land, nothing was pushed "
                         f"(measured in {where})")
     return None
@@ -1007,7 +1078,7 @@ def _push(manager: Any, cwd: str, session: str, push: Dict[str, Any], landing: b
             return False, "the issue board could not be read"
         if not facts.get("in_review"):
             return False, f"{session} holds no issue in_review (no landing request on the board)"
-        refused = landing_refusal(facts)
+        refused = landing_refusal(facts, data)
         if refused:
             log.warning("cflow2 enqueue-landing from %s refused: %s", session, refused)
             return False, refused

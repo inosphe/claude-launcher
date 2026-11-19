@@ -2490,7 +2490,18 @@ class TriggerClock:
         otherwise file the integration branch and its tip, and the queue
         marks that landed at once (claunch-4zc51.1.2, claunch-4zc51.1.3).
         A request measured on a trunk, on a detached HEAD or at a tip the
-        trunk already holds is refused (:func:`.cflow2_triggers.landing_refusal`).
+        landing target already holds is refused
+        (:func:`.cflow2_triggers.landing_refusal`).
+
+        The run's ``data.landing`` is read here and handed to the refusal: a
+        ``pr`` medium lands into the remote base, and measuring the local
+        trunk instead refused a tip the remote did not hold, dropping the
+        request (claunch-pv0ej). This caller used to pass only ``facts``, and
+        the ``data=None`` default then fell back to the local trunks
+        silently -- the same kind of quiet this issue is about. A run with no
+        readable state (or no landing record) yields ``None``, which the
+        refusal reads as "no medium recorded" and measures the local trunks
+        again, the behavior before this change.
         """
         from . import cflow2_triggers as v2
 
@@ -2501,7 +2512,8 @@ class TriggerClock:
             return facts, "the issue board could not be read"
         if not facts["in_review"]:
             return facts, f"{scope} holds no issue in_review (no landing request on the board)"
-        refused = await asyncio.to_thread(v2.landing_refusal, facts)
+        data = await asyncio.to_thread(v2.landing_data, cwd, scope)
+        refused = await asyncio.to_thread(v2.landing_refusal, facts, data)
         if refused:
             log.warning("cflow enqueue-landing from %s refused: %s", scope, refused)
         return facts, refused
