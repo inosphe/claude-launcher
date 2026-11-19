@@ -10,6 +10,7 @@ from being silently dropped, and only an end-to-end request can show it isn't.
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import time
 import urllib.error
@@ -744,6 +745,77 @@ def test_a_changed_spec_gets_its_own_shim(upstream, shims):
     second = routing.ensure_shim(upstream.url, {"order": ["together"]})
     assert first != second
     assert len(routing.instances()) == 2
+
+
+def test_a_listener_speaking_non_http_is_not_a_shim():
+    """A stranger on a probed port answering raw bytes (sweep 5d86b26f:
+    BadStatusLine 'J\\x00\\x00\\x00') reads as "not a shim", not as a crash."""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    port = srv.getsockname()[1]
+
+    def serve():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(1024)
+                conn.sendall(b"J\x00\x00\x00")
+            finally:
+                conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        assert routing.health(port, timeout=2.0) is None
+    finally:
+        srv.close()
+
+
+def test_find_goes_on_past_a_non_http_listener(monkeypatch):
+    """``_find`` walks the candidate ports; a stranger answering raw bytes on
+    an earlier one must not stop it from reaching the shim on a later one."""
+    fp = "f" * 16
+    stranger = socket.socket()
+    stranger.bind(("127.0.0.1", 0))
+    stranger.listen(5)
+
+    def serve():
+        while True:
+            try:
+                conn, _ = stranger.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(1024)
+                conn.sendall(b"J\x00\x00\x00")
+            finally:
+                conn.close()
+
+    class Shim(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"marker": routing.MARKER, "fingerprint": fp}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    shim = ThreadingHTTPServer(("127.0.0.1", 0), Shim)
+    threading.Thread(target=serve, daemon=True).start()
+    threading.Thread(target=shim.serve_forever, daemon=True).start()
+    ports = [stranger.getsockname()[1], shim.server_address[1]]
+    monkeypatch.setattr(routing, "candidate_ports", lambda _fp: ports)
+    try:
+        assert routing._find(fp) == ports[1]
+    finally:
+        shim.shutdown()
+        shim.server_close()
+        stranger.close()
 
 
 @pytest.mark.slow_shim
