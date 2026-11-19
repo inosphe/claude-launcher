@@ -65,6 +65,7 @@ from .. import worktree as worktree_mod
 from .. import wsl_reg_stub
 from . import actors, beads as beads_mod, channel, clipboard, connections
 from . import p2p
+from . import ledger_push
 from . import opening_contexts, opening_images
 from . import uploads
 from . import handoff as handoff_mod
@@ -2297,6 +2298,12 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
       ``"args": {path: {...}}`` hands a route arguments that do not belong in
       its path (see :func:`_batch_one`): the sessions rail's row digests.
 
+    Frames, server to client, unasked:
+
+    - ``{"type":"ledger","seq":N,"parts":[...]}``: the context ledger
+      changed (:mod:`.ledger_push`, claunch-5cijd.19); the attention path
+      panel re-reads those parts.
+
     The socket being open is itself the liveness answer, which is what
     retires the probe the page used to spend a connection on.
     """
@@ -2309,6 +2316,11 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
     conns = connections.install(request.app)
     record = conns.opened("control", "(control)", request, ws=ws)
     carrier = channel.Carrier(ws, request.app, request)
+    # the context ledger's change frames (claunch-5cijd.19, ledger_push)
+    pusher = ledger_push.current()
+    if pusher is None or pusher.loop is not asyncio.get_running_loop():
+        pusher = ledger_push.install()
+    pusher.register(carrier)
     reads: set[asyncio.Task] = set()
     # P2P signalling (claunch-mhzt4): offered only on a socket that is not
     # itself a P2P bridge, and only when the daemon has a hub.
@@ -2370,6 +2382,10 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
             "started_at": request.app["started_wall"],
             "assets": request.app.get("assets", ""),
             "boot": boot_status(request.app),
+            # this daemon sends "ledger" frames (ledger_push,
+            # claunch-5cijd.19): a page that reads this keeps polling the
+            # attention path only against a daemon that does not
+            "ledger": True,
         }
         if hub is not None and p2p.available():
             init["p2p"] = hub.browser_info()
@@ -2450,6 +2466,7 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
             task.cancel()
         if hub is not None:
             await hub.socket_gone(owner)
+        pusher.unregister(carrier)
         await carrier.shutdown(ws.exception())
         request.app["websockets"].discard(ws)
         if not ws.closed:

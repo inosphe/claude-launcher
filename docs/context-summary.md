@@ -665,9 +665,10 @@ B로 옮겨 가면 A를 stack에 넣는다(`stack_entries`).
 
 ## 주의 경로 화면
 
-claunch-5cijd.12. 대시보드 메뉴의 Context(`#/context`)가 여는 페이지(`web/static/ctxsum/index.html`, `path.js`,
-`path.css`)다. 대시보드의 iframe 경로(`static/ctxsum/index.html`)는 바뀌지 않았다. 아래 「화면」 절의 트리 페이지는
-`tree.html`로 옮겨 남아 있고 이 페이지 머리의 「맥락 트리」 링크로 연다. 트리 코드의 제거는 claunch-5cijd.14,
+claunch-5cijd.12. 그림 코드는 `web/static/ctxsum/path.js`·`path.css`다. claunch-5cijd.19부터 대시보드는 이 그림을
+iframe 없이 자기 문서 안의 패널 하나(아래 「패널」 절)에 그리고, 메뉴의 Context(`#/context`)는 그 패널을 연다.
+`web/static/ctxsum/index.html`은 같은 코드를 단독 페이지로 띄우는 진입점으로 남는다. 아래 「화면」 절의 트리 페이지는
+`tree.html`로 옮겨 남아 있고 그림 머리의 「맥락 트리」 링크로 연다(패널에서는 새 탭). 트리 코드의 제거는 claunch-5cijd.14,
 레인 펼치기와 상호작용은 claunch-5cijd.13이다.
 
 ### 읽는 것
@@ -813,11 +814,53 @@ claunch-5cijd.17. 범위 전체를 그림 하나로 그린다. 행은 방문한 
 이동과 닫힘, 마우스·Tab 이동 시 팝오버 1개, Esc, 정지 포인터), 12시간에서 경로 없음, 읽기 잘림 두 가지를 잰다. 각 규칙을
 하나씩 끈 변이 12개가 모두 이 하네스를 빨갛게 만든다(2026-11-18).
 
+### 패널
+
+claunch-5cijd.19. 결정은 이슈의 DECISIONS 코멘트(2026-11-19)이고 이 절은 그 구현이다.
+
+- 마운트: `path.js`는 IIFE 하나이고 `AttnPath.mount(root, opts)`로 그린다. 조회·리스너·스크롤·팝오버는 `root`
+  아래로 한정된다. id는 `ap-` 접두를 쓰고 `path.css`의 규칙은 모두 `.attnpath` 아래에 있어 대시보드의
+  `#main`·`#notice`·`#chart` 규칙과 겹치지 않는다. 단독 페이지(`index.html`)는 `<body data-attnpath-standalone>`에
+  스스로 마운트한다.
+- 창: `web/static/attnpanel.js`. 대시보드 문서에 `#attn-panel` 하나를 두고(`position: fixed`), float-pool에 등록하지
+  않는다. 머리 끌기로 이동, 오른쪽 아래 손잡이로 크기 조절, 최소화(머리만 남음), 최대화(창에서 8px 여백을 뺀
+  크기, 넓은 보기), 닫기. 열림·위치·크기·최소화·최대화는 `localStorage`(`claunch.attnpanel`)에 남고, 저장소를
+  쓸 수 없으면 기본값으로 연다. 페이지 이동은 패널을 건드리지 않는다.
+- `#/context`: 패널을 열고 주소를 직전 페이지로 되돌린다(`history.replaceState`, 뒤로 가기 기록은 늘지 않는다).
+  직전 페이지가 없으면(주소로 바로 들어온 경우) Home이다. 부팅 중에는 패널만 열고 Home은 부팅 끝에서 그린다.
+- 갱신: 데몬이 맥락 원장을 쓰면 control 소켓(`/api/control/ws`)에 `{"type":"ledger","seq":N,"parts":[...]}`를 보낸다
+  (`daemon/ledger_push.py`). 부분 이름과 패널이 다시 읽는 API는 다음과 같다.
+
+  | 부분 | 데몬에서 부르는 곳 | 다시 읽는 것 |
+  |---|---|---|
+  | `events` | `AttentionLog.append`가 새 행을 넣었을 때 | `attention/events`, `timeline/view` |
+  | `edges` | `Graph.add`가 새 간선을 넣었을 때 | `refgraph/edges`, `refgraph/stats` |
+  | `ledger` | `Ledger`의 닿음·구간·구간 요약·세션 요약·사건 인용이 새로 들어가거나 바뀌었을 때 | `timeline/view` |
+
+  0.5초(`DEBOUNCE`) 안의 알림은 한 프레임이다. `seq`는 데몬 수명 동안 프레임마다 1씩 오르고, 패널은 이미 읽은 `seq`를
+  다시 읽지 않는다. 범위가 바뀌었거나 첫 읽기면 부분과 무관하게 전부 읽는다. 데몬 밖(CLI, 시험)에서 저장소를 쓰면
+  `install` 전이므로 아무것도 보내지 않는다.
+- 데몬은 control 소켓의 `init` 프레임에 `"ledger": true`를 싣는다. 소켓이 끊긴 동안과, 붙어 있어도 `init`이 그 값을
+  싣지 않은 동안(이 변경 이전에 기동한 데몬, `init`을 협상이 소비하는 P2P 소켓)은 `pollMs`(15초)마다 전부 읽는다.
+  다시 붙으면 한 번 전부 읽는다. 패널 머리의 표시는 「● 실시간」 또는
+  「○ 폴링」이다. 이 프레임 종류를 모르는 페이지는 무시한다(`app.js controlMessage`의 분기 밖, P2P 다리는 글 프레임을
+  읽지 않고 넘긴다).
+- 움직임: 패널은 약 200ms에 걸쳐 나타난다. 다시 그릴 때 이전 그림과 키(노드: 세션·시각·모양, 행: 세션, 기다림:
+  세션·제목)로 맞춰 새 요소에 `ap-enter`(200ms)와 `ap-changed`(1.5초 강조)를 붙이고, 자리가 바뀐 요소는 이전 자리에서
+  300ms 동안 옮긴다(FLIP, 400개 넘으면 생략). `prefers-reduced-motion: reduce`이면 옮김·나타남이 없고 강조는 움직임 없는
+  표시로 1.5초 남는다. 오른쪽 끝(현재)을 보던 사람은 갱신 뒤에도 오른쪽 끝에 있다.
+- 프레임에 의한 갱신은 데몬 재기동 뒤부터다(데몬 코드 변경). 재기동 전의 데몬에서 패널은 위의 폴링으로 갱신된다.
+
+하네스는 `tests/web/attnpanel_browser.cjs`다. 실제 `index.html`과 `app.js`를 띄우고 control 소켓을 하네스가
+직접 연다. `#/context`의 열기와 주소 되돌림, `init`에 `ledger`가 없는 소켓에서의 폴링, 페이지 이동과 다시 읽기 뒤의 유지·위치 복원, `ledger` 프레임의 부분 읽기와
+같은 `seq` 무시, 새 노드의 `ap-enter`·`ap-changed`와 1.5초 뒤 제거, 소켓 끊김 동안의 폴링과 다시 붙은 뒤의 한 번 읽기,
+reduced-motion, 최대화·최소화·닫기, 대시보드 규칙의 비침투를 잰다. 데몬 쪽은 `tests/test_ledger_push.py`다.
+
 ## 화면
 
 claunch-5cijd.5. 이 절은 claunch-5cijd.12 이후 `tree.html`로 옮긴 맥락 트리 페이지다. 페이지 파일은
-`web/static/ctxsum/`(`tree.html`, `app.js`, `style.css`)이고 기존 `/static` 라우트가 제공한다. 서버 쪽 라우트 추가는 없다. 대시보드는 `#/context`를 iframe으로
-넣고(`app.js`의 `openContextPage`) 첫 방문 뒤 유지한다. 그 iframe이 여는 것은 claunch-5cijd.12부터 위의 주의 경로 화면이다. 페이지는 위 3단계 라우트와 `GET /api/ctxsum/sessions/{name}`,
+`web/static/ctxsum/`(`tree.html`, `app.js`, `style.css`)이고 기존 `/static` 라우트가 제공한다. 서버 쪽 라우트 추가는 없다. 대시보드는 claunch-5cijd.19부터 이 페이지를
+iframe으로 넣지 않는다(`#/context`는 위 「패널」을 연다). 페이지는 위 3단계 라우트와 `GET /api/ctxsum/sessions/{name}`,
 `GET /api/ctxsum/sessions/{name}/segments/{id}`만 읽는다. 인증은 타임라인 페이지와 같은 방식이다(대시보드가 저장한
 토큰, 401이면 `api/auth/session`으로 다시 받는다).
 

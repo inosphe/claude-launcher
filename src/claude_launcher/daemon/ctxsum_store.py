@@ -20,6 +20,7 @@ seq)``: ``source`` is the transcript file and ``seq`` the record index
 
 from __future__ import annotations
 
+import functools
 import json
 import sqlite3
 import time
@@ -27,7 +28,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .. import sqlite_shared
-from . import llm_usage, paths
+from . import ledger_push, llm_usage, paths
 
 SCHEMA_VERSION = 5
 
@@ -415,6 +416,34 @@ def cache_of(usage: Any) -> Tuple[Optional[int], Optional[int]]:
     return prompt, cached
 
 
+# The writes the dashboard is told about (claunch-5cijd.19, ledger_push): a
+# segment opened, a summary filed, a touch or an event citation filed or
+# changed. Each says "ledger" once it has returned; a write that filed
+# nothing new says nothing.
+def _always(_out: Any) -> bool:
+    return True
+
+
+def _filed(out: Any) -> bool:
+    return bool(out)
+
+
+def _moved(out: Any) -> bool:
+    return out != "same"
+
+
+def _tells(changed):
+    def wrap(fn):
+        @functools.wraps(fn)
+        def inner(*args, **kwargs):
+            out = fn(*args, **kwargs)
+            if changed(out):
+                ledger_push.bump("ledger")
+            return out
+        return inner
+    return wrap
+
+
 class Ledger:
     """The file, opened once (:mod:`sqlite_shared` says why it stays open)."""
 
@@ -489,6 +518,7 @@ class Ledger:
                 "SELECT * FROM segments WHERE session = ? ORDER BY ordinal",
                 (session,))]
 
+    @_tells(_always)
     def new_segment(self, session: str, source: str, seq_start: int,
                     ts_start: str, now: float) -> int:
         with self._db.write() as db:
@@ -564,6 +594,7 @@ class Ledger:
                 (segment_id,))]
 
     # summaries ---------------------------------------------------------- #
+    @_tells(_always)
     def add_segment_summary(self, segment_id: int, session: str, *, fmt: int,
                             ok: bool, now: float, title: str = "", body: str = "",
                             fields: Optional[dict] = None, provider: str = "",
@@ -594,6 +625,7 @@ class Ledger:
                 "WHERE m.segment_id = s.id AND m.ok = 1) ORDER BY s.ordinal",
                 (session,))]
 
+    @_tells(_always)
     def add_session_summary(self, session: str, through_segment: int, *, fmt: int,
                             ok: bool, now: float, body: str = "",
                             fields: Optional[dict] = None, provider: str = "",
@@ -663,6 +695,7 @@ class Ledger:
                 (session, max(1, int(limit))))]
 
     # events (claunch-5cijd.2) --------------------------------------------- #
+    @_tells(_moved)
     def upsert_event(self, session: str, event: Dict[str, Any], *, now: float) -> str:
         """File one event, or update the row it already has.
 
@@ -971,6 +1004,7 @@ class Ledger:
             db.execute("DELETE FROM tree_state WHERE key = ?", (key,))
 
     # touches -------------------------------------------------------------- #
+    @_tells(_filed)
     def add_touch(self, session: str, kind: str, ref: str, at: float, *,
                   now: float, focus: bool = True) -> Optional[int]:
         """File one touch; ``None`` when ``(session, kind, ref)`` is on file."""
@@ -981,6 +1015,7 @@ class Ledger:
                 (session, kind, str(ref), float(at), 1 if focus else 0, now))
             return int(cur.lastrowid) if cur.rowcount > 0 else None
 
+    @_tells(_filed)
     def add_touches(self, rows: Sequence[Tuple[str, str, str, float, bool]], *,
                     now: float) -> int:
         """File several touches ``(session, kind, ref, at, focus)`` in one

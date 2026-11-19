@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .. import sqlite_shared
-from . import paths
+from . import ledger_push, paths
 
 SCHEMA_VERSION = 1
 SRC_CODE = "code"
@@ -157,6 +157,8 @@ class Graph:
                      None if conf is None else float(conf),
                      str(e.get("quote") or "") if src == SRC_MODEL else "", now))
                 added += cur.rowcount
+        if added:
+            ledger_push.bump("edges")
         return added
 
     def retract(self, edge: Dict[str, Any], *, evidence: str, now: Optional[float] = None) -> int:
