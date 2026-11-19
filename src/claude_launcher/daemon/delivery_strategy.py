@@ -22,7 +22,9 @@ says ``fallback: true`` (their behaviour is the follow-up issues
 claunch-2ybw3.6 and .7). The one exception is ``backoff`` on the
 ``session_reminder`` kind (:data:`APPLIED_BACKOFF_KINDS`): the reminder
 service spaces its own repeats (``daemon/reminder_cadence.py``,
-claunch-2ybw3.2), so that entry is applied and not a fallback. ``observe`` is implemented: the delivery goes out as
+claunch-2ybw3.2), so that entry is applied and not a fallback; a backoff
+under ``kinds.default`` reaches it too when it has no entry of its own, and
+the normalizer's warning then names the kinds it applies to. ``observe`` is implemented: the delivery goes out as
 before and the record carries what the strategy named by ``as`` would have
 done -- whether it would have started a turn of its own, how many deliveries
 it would have batched, how long it would have held this one, and whether it
@@ -192,11 +194,15 @@ def _ttl_warning(value: float, where: str, warnings: List[str]) -> None:
 
 def normalize_entry(raw: Any, where: str, *, forced: bool = False,
                     warnings: Optional[List[str]] = None,
-                    backoff_applied: bool = False) -> dict:
+                    backoff_applied: bool = False,
+                    backoff_applied_for: Iterable[str] = ()) -> dict:
     """One strategy entry, validated. ``forced`` kinds accept only
     ``immediate`` (no backoff, no observe). ``backoff_applied`` kinds
     (:data:`APPLIED_BACKOFF_KINDS`) carry out an ``immediate`` entry's
-    backoff, so it draws no warning. Warnings go to ``warnings``."""
+    backoff, so it draws no warning. ``backoff_applied_for`` names the
+    kinds a shared entry (``default``) stands in for that carry out its
+    backoff: the warning then says the backoff applies to those kinds only.
+    Warnings go to ``warnings``."""
     warnings = warnings if warnings is not None else []
     if isinstance(raw, str):
         raw = {"mode": raw}
@@ -261,8 +267,15 @@ def normalize_entry(raw: Any, where: str, *, forced: bool = False,
         if not isinstance(val, list) or not all(isinstance(v, str) and v for v in val):
             raise StrategyError(f"{where}.immediate_on must be a list of event names")
         out["immediate_on"] = [v.strip() for v in val]
-    if mode not in APPLIED or (out.get("backoff") and mode != "observe"
-                               and not (backoff_applied and mode == "immediate")):
+    applied_for = sorted(backoff_applied_for)
+    if (mode == "immediate" and out.get("backoff") and not backoff_applied
+            and applied_for):
+        warnings.append(
+            f"{where}: backoff is applied only to {', '.join(applied_for)} -- "
+            "other kinds this entry covers are still typed in immediately and "
+            "their records say fallback: true")
+    elif mode not in APPLIED or (out.get("backoff") and mode != "observe"
+                                 and not (backoff_applied and mode == "immediate")):
         named = mode if mode not in APPLIED else "backoff"
         warnings.append(
             f"{where}: {named} is not applied yet -- deliveries of this kind are "
@@ -287,11 +300,17 @@ def _normalize_table(raw: Any, where: str, forced: frozenset,
     if not isinstance(raw, dict):
         raise StrategyError(f"{where} must be {{kind: strategy}}")
     _check_kind_keys(raw, allowed, where)
+    keys = {str(k).strip().lower() for k in raw}
+    # A ``default`` entry stands in for every kind without its own entry; of
+    # those, the backoff-applied ones carry out its backoff.
+    default_for = frozenset(k for k in backoff_applied if k not in keys)
     return {
         str(k).strip().lower(): normalize_entry(
             v, f"{where}.{k}", forced=str(k).strip().lower() in forced,
             warnings=warnings,
-            backoff_applied=str(k).strip().lower() in backoff_applied)
+            backoff_applied=str(k).strip().lower() in backoff_applied,
+            backoff_applied_for=(default_for if str(k).strip().lower() == "default"
+                                 else ()))
         for k, v in raw.items()
     }
 

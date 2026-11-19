@@ -611,6 +611,22 @@ class SessionReminderService:
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
 
+    def session_exited(self, session) -> None:
+        """Exit hook (``SessionManager.exit_hooks``): drop what this service
+        and the compaction estimate keep for the session that ended.
+
+        The reduced-body memory (``_bodies``) and the session's
+        :data:`compaction_state.TRACKER` row are per process: a session that
+        comes back starts with no acknowledgement, so its first reminder is
+        stated in full. The estimate's history stays in
+        ``<daemon dir>/compaction.jsonl``.
+        """
+        name = getattr(getattr(session, "sdef", None), "name", None)
+        if not name:
+            return
+        self._bodies.pop(name, None)
+        compaction_state.TRACKER.forget(name)
+
     async def _run(self) -> None:
         while True:
             try:
