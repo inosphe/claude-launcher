@@ -337,6 +337,19 @@ class Clock:
         policy = (self.policy or batch_policy(cfg)) if self.batch else None
         if policy:
             await self.attend(queue, policy)
+        # No new sweep under memory pressure (claunch-44qww): the job stays
+        # queued and is claimed on a later tick, once memory is free again.
+        from . import memory_guard
+
+        refusal = memory_guard.admission_refusal("a new sweep")
+        if refusal:
+            if not getattr(self, "_memory_refused", False):
+                log.warning("delayed sweep: not claiming a job: %s", refusal)
+            self._memory_refused = True
+            return
+        if getattr(self, "_memory_refused", False):
+            log.info("delayed sweep: memory is below the limit again; claiming resumes")
+        self._memory_refused = False
         # Queue.claim persists runner leases and permits one repair to wait
         # ahead of the background runner. Resource exclusivity belongs to Window.
         window = self.window.status() if self.window is not None else {}

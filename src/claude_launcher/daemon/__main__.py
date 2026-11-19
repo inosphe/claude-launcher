@@ -433,6 +433,11 @@ async def _serve(
     reminder_clock.start()
     window_reminder_clock = window_mod.WindowReminderClock(manager, app["window"])
     window_reminder_clock.start()
+    # Ends the window's holders at 90% memory in use (claunch-yl2gy).
+    from . import memory_guard
+
+    memory_guard_clock = memory_guard.MemoryGuardClock(app["window"], manager)
+    memory_guard_clock.start()
     # The unwindowed-load scan (daemon/window_unwindowed.py): its own thread,
     # never the loop's.
     unwindowed_clock = app.get("window_unwindowed")
@@ -734,6 +739,7 @@ async def _serve(
             await teardown.step("cflow2_clock", cflow2_clock.shutdown())
         await teardown.step("ping_clock", ping_clock.shutdown())
         await teardown.step("window_reminder_clock", window_reminder_clock.shutdown())
+        await teardown.step("memory_guard_clock", memory_guard_clock.shutdown())
         if unwindowed_clock is not None and hasattr(unwindowed_clock, "shutdown"):
             await teardown.step("window_unwindowed_clock", unwindowed_clock.shutdown())
         await teardown.step("artifact_cleanup_clock", _stop_clock(app["artifact_cleanup_clock"]))

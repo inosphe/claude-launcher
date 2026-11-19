@@ -1,0 +1,316 @@
+"""Memory-pressure guards (claunch-eqhdk, claunch-44qww, claunch-yl2gy) and the
+broadcast approval gate (claunch-gaz90)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from claude_launcher.daemon import broadcast_gate as bg
+from claude_launcher.daemon import memory_guard
+from claude_launcher.daemon.harness import SessionDef
+from claude_launcher.daemon.manager import ManagerError, SessionManager
+from claude_launcher.daemon.mesh import MeshManager
+from claude_launcher.daemon.window import WindowManager
+
+from test_mesh import _register_py_harness
+
+GIB = 1024 ** 3
+
+
+def _use(pct: float) -> None:
+    """Make the machine read ``pct`` percent of 100 GiB in use."""
+    total = 100 * GIB
+    memory_guard.set_reader(lambda: (total, int(total * (100 - pct) / 100)))
+
+
+# ---- the reading ---------------------------------------------------------- #
+
+def test_the_reading_is_the_used_share_and_unknown_refuses_nothing():
+    _use(79.5)
+    assert memory_guard.used_pct() == pytest.approx(79.5)
+    assert memory_guard.admission_refusal("a new session") is None
+    _use(80.0)
+    why = memory_guard.admission_refusal("a new session")
+    assert why and "80%" in why and "a new session" in why
+    memory_guard.set_reader(lambda: None)
+    assert memory_guard.used_pct() is None
+    assert memory_guard.admission_refusal("a new session") is None
+
+    def broken():
+        raise OSError("no /proc")
+
+    memory_guard.set_reader(broken)
+    assert memory_guard.admission_refusal("a new session") is None
+
+
+def test_the_platform_reader_answers_on_this_machine():
+    memory_guard.set_reader(None)
+    pct = memory_guard.used_pct(fresh=True)
+    assert pct is None or 0.0 <= pct <= 100.0
+    memory_guard.set_reader(lambda: None)
+
+
+# ---- sessions: new and restored (claunch-eqhdk) --------------------------- #
+
+def test_no_session_starts_or_comes_back_above_80_percent(home, tmp_path):
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        try:
+            _use(85)
+            with pytest.raises(ManagerError, match="memory pressure"):
+                mgr.create(SessionDef(name="fresh", harness="py", cwd=str(tmp_path)))
+            # a refused create leaves no record behind
+            assert "fresh" not in [s.sdef.name for s in mgr.list()]
+
+            _use(10)
+            mgr.create(SessionDef(name="kept", harness="py", cwd=str(tmp_path)))
+            mgr.kill("kept", force=True)
+            deadline = time.monotonic() + 15
+            while not mgr.get("kept").exited and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert mgr.get("kept").exited
+
+            _use(91)
+            with pytest.raises(ManagerError, match="a restore of session 'kept'"):
+                mgr.respawn("kept")
+            # the exited record is kept for a later respawn
+            assert mgr.get("kept").exited
+
+            _use(10)
+            assert not mgr.respawn("kept").exited
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+# ---- the window: new sweeps (claunch-44qww) ------------------------------- #
+
+def test_a_new_sweep_is_refused_above_80_percent_and_targeted_is_not(tmp_path):
+    w = WindowManager(None, state_path=tmp_path / "window.json", cores=32)
+
+    async def run():
+        _use(81)
+        refused = await w.acquire("sweep", session=None, pid=os.getpid())
+        assert refused["granted"] is False
+        assert refused["reason"] == "memory"
+        assert "memory pressure" in refused["error"]
+        assert not w.status()["holders"]
+        targeted = await w.acquire("targeted", session=None, pid=os.getpid())
+        assert targeted["granted"] is True
+        w.release(targeted["grant_id"])
+        _use(50)
+        sweep = await w.acquire("sweep", session=None, pid=os.getpid())
+        assert sweep["granted"] is True
+
+    asyncio.run(run())
+
+
+# ---- the clock: holders ended at 90% (claunch-yl2gy) ---------------------- #
+
+def _sleeper_tree():
+    """A parent that starts a child, both sleeping; returns the parent."""
+    code = ("import subprocess,sys,time\n"
+            "subprocess.Popen([sys.executable,'-c','import time; time.sleep(120)'])\n"
+            "time.sleep(120)\n")
+    return subprocess.Popen([sys.executable, "-c", code])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process tree read from /proc or psutil")
+def test_window_holders_are_ended_with_their_tree_at_90_percent(tmp_path):
+    w = WindowManager(None, state_path=tmp_path / "window.json", cores=32)
+    proc = _sleeper_tree()
+    try:
+        deadline = time.monotonic() + 10
+        while len(memory_guard.process_tree(proc.pid)) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        tree = memory_guard.process_tree(proc.pid)
+        assert len(tree) >= 2
+
+        async def run():
+            _use(50)
+            grant = await w.acquire("targeted", session=None, pid=proc.pid, label="t1")
+            assert grant["granted"]
+            clock = memory_guard.MemoryGuardClock(w)
+            _use(89)
+            assert await clock.tick() == []
+            assert w.status()["holders"]
+            _use(92)
+            ended = await clock.tick()
+            assert [h["grant_id"] for h in ended] == [grant["grant_id"]]
+            assert not w.status()["holders"]
+
+        asyncio.run(run())
+        proc.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        while any(memory_guard._alive(p) for p in tree[1:]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not any(memory_guard._alive(p) for p in tree[1:])
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_a_holder_without_a_process_is_not_a_victim(tmp_path):
+    w = WindowManager(None, state_path=tmp_path / "window.json", cores=32)
+
+    async def run():
+        _use(10)
+        await w.acquire("targeted", session=None, pid=0)
+        assert w.memory_victims() == []
+        _use(95)
+        assert await memory_guard.MemoryGuardClock(w, ender=lambda pid: 0).tick() == []
+
+    asyncio.run(run())
+
+
+# ---- the broadcast gate (claunch-gaz90) ----------------------------------- #
+
+def test_the_gate_sends_only_on_approval(tmp_path):
+    told = []
+    sent = []
+
+    async def send(record):
+        sent.append(record)
+        return {"id": "msg-1"}
+
+    async def run():
+        gate = bg.BroadcastGate(path=tmp_path / "b.json",
+                                notify=lambda s, m: told.append((s, m)) or True,
+                                send=send)
+        rec = gate.submit(mesh="m", session="s1", sender="s1", from_handle="lead",
+                          to="*", body="hello", recipients=["a", "b"], session_count=6)
+        assert gate.get(rec["id"])["status"] == bg.PENDING
+        assert "body" not in gate.get(rec["id"])
+        done = await gate.approve(rec["id"])
+        assert done["status"] == bg.APPROVED and done["message_id"] == "msg-1"
+        assert sent[0]["body"] == "hello"
+        assert told and "approved" in told[-1][1]
+        assert await gate.approve(rec["id"]) is None  # settled once
+
+        other = gate.submit(mesh="m", session="s1", sender="s1", from_handle="lead",
+                            to="*", body="x", recipients=[], session_count=5)
+        assert gate.reject(other["id"])["status"] == bg.REJECTED
+        assert "rejected" in told[-1][1]
+        assert len(sent) == 1
+        # persisted
+        rows = json.loads((tmp_path / "b.json").read_text())
+        assert {r["status"] for r in rows} == {bg.APPROVED, bg.REJECTED}
+
+    asyncio.run(run())
+
+
+def test_an_unanswered_request_expires_unsent(tmp_path):
+    told = []
+
+    async def send(record):
+        raise AssertionError("must not send")
+
+    async def run():
+        gate = bg.BroadcastGate(path=tmp_path / "b.json", timeout=0.2,
+                                notify=lambda s, m: told.append(m) or True, send=send)
+        rec = gate.submit(mesh="m", session="s1", sender="s1", from_handle="lead",
+                          to="*", body="x", recipients=[], session_count=9)
+        await asyncio.sleep(0.5)
+        assert gate.get(rec["id"])["status"] == bg.EXPIRED
+        assert told and "expired" in told[-1] and "nothing was sent" in told[-1]
+
+    asyncio.run(run())
+    assert bg.GATE_TIMEOUT == 300.0 and bg.MIN_SESSIONS == 5
+
+
+def test_an_agent_send_to_five_sessions_waits_and_four_do_not(home, tmp_path):
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr)
+        sent = []
+
+        async def send(record):
+            result = await mm.send(record["mesh"], record["sender"], record["to"],
+                                   record["body"], broadcast_approved=True)
+            sent.append(result)
+            return result
+
+        gate = bg.BroadcastGate(path=tmp_path / "b.json", send=send)
+        mm.broadcast_gate = gate
+        mesh = mm.create("b")
+        for i, h in enumerate(["leader", "worker_a", "worker_b", "worker_c", "worker_d", "worker_e"]):
+            mgr.create(SessionDef(name=f"s{i}", harness="py", cwd=str(tmp_path)))
+            await mm.join("b", f"s{i}", handle=h)
+        before = len(mesh.messages)
+
+        four = await mm.send("b", "leader", ["worker_a", "worker_b", "worker_c", "worker_d"], "four")
+        assert not four.get("pending") and len(mesh.messages) == before + 1
+
+        held = await mm.send("b", "leader", "*", "everyone")
+        assert held["pending"] is True and held["session_count"] == 5
+        assert held["broadcast_request"] and "approval" in held["notice"]
+        assert len(mesh.messages) == before + 1  # nothing logged
+
+        human = await mm.send("b", "operator", "*", "from the person", external=True)
+        assert not human.get("pending")
+        assert len(mesh.messages) == before + 2
+
+        done = await gate.approve(held["broadcast_request"])
+        assert done["status"] == bg.APPROVED
+        assert mesh.messages[-1]["body"] == "everyone"
+        assert len(mesh.messages) == before + 3
+
+        await mm.shutdown()
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+# ---- tools/rehold_sessions.py --------------------------------------------- #
+
+def test_rehold_marks_named_records_held_and_not_running(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    try:
+        import rehold_sessions
+    finally:
+        sys.path.pop(0)
+    db = tmp_path / "sessions.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE sessions (name TEXT PRIMARY KEY, data TEXT NOT NULL)")
+    rows = {
+        "woke": {"was_running": True, "was_busy": True, "held_at": None, "delayed_at": None},
+        "held": {"was_running": False, "was_busy": False, "delayed_at": None,
+                 "failed_at": None, "held_at": "2026-11-19T00:00:00+00:00",
+                 "exited_at": "2026-11-19T00:00:00+00:00"},
+        "gone": {"was_running": True, "archived_at": "2026-11-18T00:00:00+00:00"},
+    }
+    with conn:
+        for name, entry in rows.items():
+            conn.execute("INSERT INTO sessions VALUES (?, ?)", (name, json.dumps(entry)))
+    conn.close()
+
+    dry = rehold_sessions.rehold(db, ["woke", "held", "gone", "nobody"], dry_run=True)
+    assert dry == {"changed": ["woke"], "unchanged": ["held"], "archived": ["gone"],
+                   "missing": ["nobody"]}
+    conn = sqlite3.connect(str(db))
+    assert json.loads(conn.execute("SELECT data FROM sessions WHERE name='woke'").fetchone()[0])["was_running"]
+    conn.close()
+
+    rehold_sessions.rehold(db, ["woke", "held", "gone"])
+    conn = sqlite3.connect(str(db))
+    woke = json.loads(conn.execute("SELECT data FROM sessions WHERE name='woke'").fetchone()[0])
+    gone = json.loads(conn.execute("SELECT data FROM sessions WHERE name='gone'").fetchone()[0])
+    conn.close()
+    assert woke["held_at"] and woke["exited_at"]
+    assert woke["was_running"] is False and woke["was_busy"] is False
+    assert woke["delayed_at"] is None
+    assert gone["was_running"] is True  # an archived record is left alone

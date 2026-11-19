@@ -1098,6 +1098,7 @@ class SessionManager:
         """Start a staged session. ``opening`` is a first user message for the
         harnesses that take one on their command line (see
         :func:`harness.takes_opening_argv`)."""
+        self._admit_launch(session, restoring)
         clock = self._restore_clock if restoring and self._loading else None
         t0 = _perf_counter()
         prepared = self._prepare_launch(session, restoring=restoring, opening=opening)
@@ -1117,12 +1118,33 @@ class SessionManager:
     ) -> Session:
         """:meth:`launch` with the process spawn off the event loop (see
         :meth:`Session.start_async`); what the HTTP handlers call."""
+        self._admit_launch(session, restoring)
         prepared = self._prepare_launch(session, restoring=restoring, opening=opening)
         if restoring:
             # The replay off the loop (claunch-7l7b7), still before the spawn.
             await session.seed_screen_from_log_async()
         await session.start_async(*prepared[:3])
         return self._launched(session, restoring, *prepared[2:])
+
+    def _admit_launch(self, session: Session, restoring: bool) -> None:
+        """Refuse to start a program under memory pressure (claunch-eqhdk).
+
+        Every new session and every restore -- a resume of a paused record,
+        a wake of a held one, a respawn of a killed one, the boot's restore
+        and the PTY host relaunch -- reaches the spawn through :meth:`launch`
+        or :meth:`launch_async`, so this one check covers them all. Each
+        caller already handles a launch that raises: a create discards the
+        staged record, a respawn keeps the exited one, a restore files it as
+        failed to relaunch."""
+        from . import memory_guard
+
+        refusal = memory_guard.admission_refusal(
+            f"a restore of session {session.sdef.name!r}" if restoring
+            else f"a new session {session.sdef.name!r}"
+        )
+        if refusal:
+            log.warning("launch refused: %s", refusal)
+            raise ManagerError(refusal)
 
     def _prepare_launch(self, session: Session, *, restoring: bool, opening: str):
         """Everything :meth:`launch` does before the spawn: returns

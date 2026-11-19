@@ -419,6 +419,23 @@ def no_installed_gate_registry(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_machine_memory_reading():
+    """No test is refused because the machine running it is short of memory.
+
+    The daemon refuses new sessions, restores and sweeps at 80% memory in
+    use and ends window holders at 90% (``daemon/memory_guard``, claunch-
+    eqhdk/44qww/yl2gy). Read from the real machine, a suite run on a loaded
+    host would fail every launch at random; the reading is "unknown" here,
+    which the guard never refuses. Tests of the guard set their own reader.
+    """
+    from claude_launcher.daemon import memory_guard
+
+    memory_guard.set_reader(lambda: None)
+    yield
+    memory_guard.set_reader(lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def no_linux_clipboard_reads(monkeypatch):
     """Keep the daemon's clipboard history off the developer's clipboard on Linux.
 

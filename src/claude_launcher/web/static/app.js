@@ -71632,6 +71632,9 @@ const NOTICE_SOURCES = [
     refresh: () => refreshResumeGate(), row: noticeRowResume },
   { id: "kill", label: "session kill requests", gate: true,
     refresh: () => refreshKillGate(), row: noticeRowKill },
+  { id: "broadcast", label: "agent messages to five or more sessions", gate: true,
+    deadline: "expires as a refusal at its deadline (5 minutes): nothing is sent",
+    refresh: () => refreshBroadcastGate(), row: noticeRowBroadcast },
   { id: "fleet", label: "fleet launch proposals from agents", gate: true,
     refresh: () => refreshFleetGate(), row: noticeRowFleet },
   { id: "meshjoin", label: "mesh join requests from other machines", gate: true,
@@ -76893,6 +76896,160 @@ async function refreshKillGate() {
     if (key.startsWith(KILL_GATE_PREFIX) && !seen.has(key)) {
       dismissNotice(key);
     }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* the broadcast gate: an agent's message to five or more sessions    */
+/* ------------------------------------------------------------------ */
+/* An agent's mesh send that would reach five or more sessions is not sent:
+   daemon/broadcast_gate.py files it (claunch-gaz90) and only an answer here
+   sends it. Unanswered for five minutes it expires and nothing is sent. The
+   answer is typed into the sending session's terminal. */
+const BROADCAST_GATE_PREFIX = "broadcast-gate-";
+const BROADCAST_GATE_APPROVE_TITLE =
+  "send the message now to every session it names (held sessions among them wake for it)";
+const BROADCAST_GATE_REJECT_TITLE =
+  "nothing is sent; the sending session is told no";
+
+function broadcastGateClock(rec) {
+  const end = rec.deadline ? new Date(rec.deadline).getTime() : NaN;
+  if (isNaN(end)) return "expires unanswered: nothing is sent";
+  const left = Math.max(0, Math.round((end - Date.now()) / 1000));
+  return `expires in ${Math.floor(left / 60)}m ${left % 60}s — unanswered, nothing is sent`;
+}
+
+function broadcastGateSub(rec) {
+  const sub = el("div", "notice-sub");
+  sub.appendChild(gateSessionLink(rec.session));
+  sub.appendChild(el(
+    "span", null,
+    ` → ${rec.session_count || "?"} sessions in mesh ${rec.mesh || "?"}` +
+      ` (as ${rec.from_handle || rec.sender || "?"}, to ${
+        Array.isArray(rec.to) ? rec.to.join(", ") : rec.to || "?"})`
+  ));
+  return sub;
+}
+
+function broadcastGateDetail(rec) {
+  const box = el("div", "notice-sub gate-reason");
+  box.appendChild(el("div", null, `message: ${rec.preview || "(empty)"}`));
+  const names = rec.recipients || [];
+  box.appendChild(el(
+    "div", null,
+    `recipients: ${names.slice(0, 20).join(", ")}${names.length > 20 ? ` … (+${names.length - 20})` : ""}`
+  ));
+  return box;
+}
+
+async function broadcastGatePost(rec, verb, btn) {
+  btn.disabled = true;
+  let resp;
+  let doc = {};
+  try {
+    resp = await api(`/api/broadcast-requests/${rec.id}/${verb}`, { method: "POST" });
+    doc = await resp.json().catch(() => ({}));
+  } catch {
+    btn.disabled = false;
+    return false;
+  }
+  if (!resp.ok) {
+    btn.disabled = false;
+    notify(`broadcast request ${rec.id}: ${verb} refused`, doc.error || `HTTP ${resp.status}`,
+      { source: "page", kind: "warn" });
+    return false;
+  }
+  const settled = doc.request || {};
+  if (settled.status === "failed") {
+    notify(`broadcast ${rec.id} failed`, settled.error || "unknown error",
+      { source: "page", kind: "warn", session: rec.session, sticky: true });
+  }
+  return true;
+}
+
+function noticeRowBroadcast(row, head, actions, rec) {
+  head.appendChild(el("span", "notice-title", "broadcast to many sessions requested"));
+  row.appendChild(head);
+  row.appendChild(broadcastGateSub(rec));
+  row.appendChild(broadcastGateDetail(rec));
+  row.appendChild(el("div", "notice-sub gate-clock", broadcastGateClock(rec)));
+  actions.appendChild(noticePanelButton(
+    "Approve", "approve", BROADCAST_GATE_APPROVE_TITLE,
+    async (btn) => {
+      await broadcastGatePost(rec, "approve", btn);
+      refreshBroadcastGate();
+    }
+  ));
+  actions.appendChild(noticePanelButton(
+    "Reject", "clear", BROADCAST_GATE_REJECT_TITLE,
+    async (btn) => {
+      await broadcastGatePost(rec, "reject", btn);
+      refreshBroadcastGate();
+    }
+  ));
+}
+
+async function refreshBroadcastGate() {
+  const host = $("notices");
+  if (!host) return;
+  let body;
+  try {
+    body = await (await api("/api/broadcast-requests")).json();
+  } catch {
+    return;
+  }
+  const all = body && body.requests ? body.requests : [];
+  const pending = all.filter((r) => r.status === "pending");
+  gateHistorySync("broadcast", pending, all);
+  const seen = new Set();
+  for (const rec of pending) {
+    const key = BROADCAST_GATE_PREFIX + rec.id;
+    gateHistoryOpen(
+      "broadcast", String(rec.id),
+      `broadcast to ${rec.session_count || "?"} sessions requested`,
+      `${rec.session || "?"} in mesh ${rec.mesh || "?"}: ${rec.preview || ""}`,
+      { session: rec.session }
+    );
+    if (gateCardAside("broadcast", rec.id)) continue;
+    seen.add(key);
+    let card = notices.get(key);
+    if (!card || !card.node.isConnected) {
+      dismissNotice(key);
+      const node = el("div", "notice warn gate");
+      node.appendChild(el(
+        "div", "notice-title", `broadcast to ${rec.session_count || "?"} sessions requested`
+      ));
+      node.appendChild(broadcastGateSub(rec));
+      node.appendChild(broadcastGateDetail(rec));
+      node.appendChild(el("div", "notice-sub gate-clock", broadcastGateClock(rec)));
+      const actions = el("div", "gate-actions");
+      const approve = el("button", "wf-btn approve", "Approve");
+      const reject = el("button", "wf-btn clear", "Reject");
+      approve.title = BROADCAST_GATE_APPROVE_TITLE;
+      reject.title = BROADCAST_GATE_REJECT_TITLE;
+      approve.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        if (await broadcastGatePost(rec, "approve", approve)) dismissNotice(key);
+      });
+      reject.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        if (await broadcastGatePost(rec, "reject", reject)) dismissNotice(key);
+      });
+      actions.appendChild(approve);
+      actions.appendChild(reject);
+      actions.appendChild(gateAsideActions("broadcast", rec.id, key,
+        "close this card only — the request stays open and its deadline runs; " +
+        "the bell keeps it in the notification history"));
+      node.appendChild(actions);
+      noticeCardAdd(host, node, gateSeenAt("broadcast", rec.id));
+      notices.set(key, { node, timer: null });
+      card = notices.get(key);
+    }
+    const clock = card.node.querySelector(".gate-clock");
+    if (clock) clock.textContent = broadcastGateClock(rec);
+  }
+  for (const key of [...notices.keys()]) {
+    if (key.startsWith(BROADCAST_GATE_PREFIX) && !seen.has(key)) dismissNotice(key);
   }
 }
 

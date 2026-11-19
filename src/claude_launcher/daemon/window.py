@@ -1624,6 +1624,15 @@ class WindowManager:
             back = await self._rejoin(rid, pid, wait, gone)
             if back is not None:
                 return back
+        if cls == SWEEP:
+            # A new sweep is refused under memory pressure (claunch-44qww).
+            # Answered as an error, not a timeout: the client then raises
+            # WindowUnavailable and does not fall back to the file locks.
+            from . import memory_guard
+
+            refusal = memory_guard.admission_refusal("a new sweep")
+            if refusal:
+                return {"granted": False, "error": refusal, "reason": "memory"}
         entry = {
             "grant_id": rid if rid and not self._known_id(rid) else secrets.token_hex(6),
             "cls": cls,
@@ -1863,6 +1872,28 @@ class WindowManager:
             return False
         self._holders.remove(holder)
         self._record(holder, "released")
+        self._process_queue()
+        self._save()
+        return True
+
+    @_shared
+    def memory_victims(self) -> List[dict]:
+        """The holders the memory guard ends (claunch-yl2gy): this
+        instance's grants that name a process. Copies; the caller ends the
+        process and then calls :meth:`evict`."""
+        return [
+            dict(h) for h in self._holders
+            if self._mine(h) and int(h.get("pid") or 0) > 0 and not h.get("borrowed")
+        ]
+
+    @_shared
+    def evict(self, grant_id: str, *, end: str = "evicted") -> bool:
+        """Take a grant back whatever its holder's state, recording ``end``."""
+        holder = next((h for h in self._holders if h["grant_id"] == grant_id), None)
+        if holder is None:
+            return False
+        self._holders.remove(holder)
+        self._record(holder, end)
         self._process_queue()
         self._save()
         return True

@@ -293,6 +293,13 @@ def _cmd_send(args: argparse.Namespace) -> int:
     # sender acts on, and it is a lie about c. A send refused for EVERY
     # recipient is a 429 and never reaches this line at all.
     busy = [str(e.get("handle")) for e in (result.get("deferred") or [])]
+    if result.get("pending") and result.get("broadcast_request"):
+        # Five or more sessions: held for a person's approval (claunch-gaz90).
+        print(f"NOT SENT yet -- waits for approval as broadcast request "
+              f"{result['broadcast_request']} ({result.get('session_count')} sessions)")
+        _print_notice(result)
+        _print_relay(result.get("relay"))
+        return 0
     if result.get("queued"):
         # mirror with its primary unreachable: durably queued, not yet sent
         line = (f"queued {result.get('id')} -- primary daemon unreachable; "

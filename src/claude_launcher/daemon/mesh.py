@@ -1886,6 +1886,9 @@ class MeshManager:
         #: board; None means ``to`` selectors are refused (see
         #: :data:`AUDIENCE_SELECTORS`).
         self.audience_resolver: Optional[Callable] = None
+        #: The approval gate a send to many sessions waits behind
+        #: (claunch-gaz90, :mod:`broadcast_gate`); None = not gated.
+        self.broadcast_gate = None
         #: How often (seconds) a policy-enabled primary syncs each guest even
         #: with nothing to send, so activity reports stay fresh.
         self.report_interval: float = 10.0
@@ -4240,6 +4243,7 @@ class MeshManager:
         sections: Optional[dict] = None,
         ref: Optional[dict] = None,
         sender_is_handle: bool = False,
+        broadcast_approved: bool = False,
     ) -> dict:
         """Send a message into the mesh.
 
@@ -4275,6 +4279,21 @@ class MeshManager:
             mesh, sender, to, external=external,
             sender_is_handle=sender_is_handle,
         )
+        if not external and not broadcast_approved and self.broadcast_gate is not None:
+            gated = self._broadcast_gated(mesh, sender, to, sender_is_handle)
+            if gated is not None:
+                from . import broadcast_gate
+
+                member, recipients, count = gated
+                record = self.broadcast_gate.submit(
+                    mesh=mesh.name, session=member.session or "", sender=sender,
+                    from_handle=member.handle, to=to, body=body,
+                    recipients=recipients, session_count=count,
+                    options={"type": type, "reply_to": reply_to,
+                             "sections": sections, "ref": ref,
+                             "sender_is_handle": sender_is_handle},
+                )
+                return broadcast_gate.pending_reply(record)
         if mesh.primary:
             result = await self._send_from_mirror(
                 mesh, sender, to, body, external=external, type=type,
@@ -4299,6 +4318,30 @@ class MeshManager:
         if kin_sent:
             result = {**result, "rerouted": kin_sent}
         return result
+
+    def _broadcast_gated(self, mesh: Mesh, sender: str, to, sender_is_handle: bool):
+        """``(member, recipients, session count)`` when an agent's send
+        reaches :data:`broadcast_gate.MIN_SESSIONS` or more distinct sessions
+        (claunch-gaz90), else None. A send that cannot be resolved is left to
+        the ordinary path, which refuses it with its own error."""
+        from . import broadcast_gate
+
+        try:
+            member = self._sender_member(
+                mesh, sender, session_first=True, sender_is_handle=sender_is_handle,
+            )
+            if member is None:
+                return None
+            recipients = self._resolve_recipients(mesh, member.handle, to)
+        except MeshError:
+            return None
+        sessions = {
+            (mesh.members[h].session or h) if h in mesh.members else h
+            for h in recipients
+        }
+        if len(sessions) < broadcast_gate.MIN_SESSIONS:
+            return None
+        return member, recipients, len(sessions)
 
     async def _send_to_kin_elsewhere(
         self,

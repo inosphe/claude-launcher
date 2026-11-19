@@ -114,6 +114,7 @@ from . import mesh_roles
 from . import reposync_gate
 from . import resume_gate
 from . import kill_gate
+from . import broadcast_gate
 from . import flow_nudge
 from . import spawn_gate
 from . import reposync_agent, reposync_pause
@@ -804,6 +805,20 @@ def build_app(
         notify=functools.partial(_deliver_to_session, manager),
         end=functools.partial(_kill_gate_end, app),
     )
+    #: The approval gate an agent's send to five or more sessions waits
+    #: behind (claunch-gaz90); see broadcast_gate. Five minutes, unanswered
+    #: means not sent; kept on disk.
+    app["broadcast_gate"] = broadcast_gate.BroadcastGate(
+        path=broadcast_gate.path(),
+        notify=functools.partial(_deliver_to_session, manager),
+        send=functools.partial(_broadcast_gate_send, app),
+    )
+    app["mesh"].broadcast_gate = app["broadcast_gate"]
+
+    async def _arm_broadcast_gate(_app: web.Application) -> None:
+        _app["broadcast_gate"].start()
+
+    app.on_startup.append(_arm_broadcast_gate)
     #: A driver's request that its person act on its cflow run
     #: (claunch-g08xz); see flow_nudge. In memory, settled from the run files.
     app["flow_nudge"] = flow_nudge.NudgeBoard(alive=functools.partial(_nudge_alive, manager))
@@ -1530,6 +1545,10 @@ def build_app(
     # Agents' kills of other sessions (claunch-5aysr, :mod:`kill_gate`):
     # filed by the kill routes themselves, read and answered from the web
     # UI's notification card; the asker may withdraw its own.
+    # Agents' sends to five or more sessions (claunch-gaz90, :mod:`broadcast_gate`).
+    r.add_get("/api/broadcast-requests", h_broadcast_requests_list)
+    r.add_post("/api/broadcast-requests/{rid}/approve", h_broadcast_request_approve)
+    r.add_post("/api/broadcast-requests/{rid}/reject", h_broadcast_request_reject)
     r.add_get("/api/kill-requests", h_kill_requests_list)
     r.add_get("/api/kill-requests/{rid}", h_kill_request_get)
     r.add_post("/api/kill-requests/{rid}/approve", h_kill_request_approve)
@@ -11561,6 +11580,47 @@ async def _end_instead_of_kill(request: web.Request, target, by: dict,
     return json_response({**target.info(),
                           **flow_nudge.end_request_reply(name, decision, result)},
                          status=202)
+
+
+async def _broadcast_gate_send(app: web.Application, record: dict) -> dict:
+    """Send an approved gated message as its sender asked (claunch-gaz90)."""
+    opts = record.get("options") or {}
+    return await app["mesh"].send(
+        record["mesh"],
+        record.get("sender") or record.get("from_handle") or "",
+        record.get("to"),
+        record.get("body") or "",
+        type=str(opts.get("type") or "say"),
+        reply_to=opts.get("reply_to") or None,
+        sections=opts.get("sections") if isinstance(opts.get("sections"), dict) else None,
+        ref=opts.get("ref") if isinstance(opts.get("ref"), dict) else None,
+        sender_is_handle=bool(opts.get("sender_is_handle")),
+        broadcast_approved=True,
+    )
+
+
+async def h_broadcast_requests_list(request: web.Request) -> web.Response:
+    return json_response({"requests": request.app["broadcast_gate"].list()})
+
+
+async def h_broadcast_request_approve(request: web.Request) -> web.Response:
+    try:
+        record = await request.app["broadcast_gate"].approve(
+            request.match_info["rid"], decided_by="web"
+        )
+    except broadcast_gate.GateRefused as exc:
+        return json_error(exc.status, str(exc))
+    if record is None:
+        return json_error(409, "no pending broadcast request with that id")
+    return json_response({"ok": record["status"] == broadcast_gate.APPROVED,
+                          "request": record})
+
+
+async def h_broadcast_request_reject(request: web.Request) -> web.Response:
+    record = request.app["broadcast_gate"].reject(request.match_info["rid"], decided_by="web")
+    if record is None:
+        return json_error(409, "no pending broadcast request with that id")
+    return json_response({"ok": True, "request": record})
 
 
 async def h_kill_requests_list(request: web.Request) -> web.Response:
