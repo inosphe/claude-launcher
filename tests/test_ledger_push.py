@@ -108,6 +108,30 @@ def test_the_stores_bump_only_when_they_filed_something(tmp_path, monkeypatch):
     assert seen == ["ledger", "ledger", "ledger"]
 
 
+def test_an_event_bumps_when_it_is_new_or_updated_and_not_when_it_is_the_same(
+        tmp_path, monkeypatch):
+    """ctxsum_events.collect upserts every event it reads on every pass and
+    most of them come back "same": a bump on "same" would send a ledger frame,
+    and make the panel read again, on every pass with nothing changed."""
+    seen = []
+    monkeypatch.setattr(ledger_push, "bump", seen.append)
+    led = ctxsum_store.Ledger(tmp_path / "ledger" / "ctxsum.sqlite")
+    try:
+        event = {"kind": "qa", "key": "qa-1", "ref": "qa-1", "author": "agent", "ts": 100.0,
+                 "quote": "어느 안인가", "needs_answer": True, "status": "open"}
+        assert led.upsert_event("s1", event, now=200.0) == "new"
+        assert seen == ["ledger"], "a new event bumps once"
+        assert led.upsert_event("s1", dict(event), now=201.0) == "same"
+        assert led.upsert_event("s1", dict(event), now=202.0) == "same"
+        assert seen == ["ledger"], "an event filed as it was says nothing"
+        answered = {**event, "status": "answered", "answer": "A",
+                    "answered_by": "user", "answered_at": 300.0}
+        assert led.upsert_event("s1", answered, now=301.0) == "updated"
+        assert seen == ["ledger", "ledger"], "an event that changed bumps once"
+    finally:
+        led.close()
+
+
 def test_the_frame_reaches_a_control_socket(home, tmp_path):
     async def run():
         mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
