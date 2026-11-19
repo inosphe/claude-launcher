@@ -23,7 +23,12 @@ class CheckError(ValueError):
 
 def board_root(cwd: str) -> str:
     ref = cli_beads.resolve(cwd)
-    if ref is None or not ref.db_path.is_file():
+    # ``BoardRef.exists`` is the one place that knows both layouts a board
+    # has on disk: ``br``'s single ``beads.db`` file and ``bd``'s
+    # ``embeddeddolt`` directory. Asking only for the file made every ``bd``
+    # board read as absent, and a gate that answers "no board" fails on the
+    # very repository it was asked about (claunch-v3d4i).
+    if ref is None or not ref.exists():
         raise CheckError("no existing beads database for this repository")
     return str(ref.root_path.resolve())
 
