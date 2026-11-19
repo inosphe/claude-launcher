@@ -3779,6 +3779,9 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
 #term-sweeps .ts-running .ts-state { color: #79c0ff; }
 #term-sweeps .ts-queued .ts-state,
 #term-sweeps .ts-retry .ts-state { color: #e3b341; }
+/* A merge a batch absorbed: not this session's runner to watch or stop, but
+   still unswept, so it is dimmer than a live row and not hidden. */
+#term-sweeps .ts-covered .ts-state { color: #8b949e; }
 #term-sweeps .ts-part {
   flex: none; min-width: 0; font-family: ui-monospace, monospace; font-size: 11px;
   color: #8b949e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

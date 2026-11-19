@@ -62,6 +62,15 @@ NOTIFIED = ("passed", "failed", "stuck")
 #: had bumped and no watcher could ever read it (claunch-k3acp.1).
 WATCHABLE = ("queued", "retry", "running")
 
+#: Statuses a batch tip can be in while it still owes an answer. A job whose
+#: ``covered_by`` names one of these has not reached a verdict either -- the
+#: tip answers for it later -- so the session that enqueued it still waits on
+#: it and its header line must not drop it (claunch-h1gi4 review, finding 2).
+#: Kept apart from :data:`WATCHABLE` on purpose: ``unattended`` and
+#: ``retry_watcher`` select on that tuple to decide who may be given a
+#: watcher, and a ``covered`` job is never given one -- the tip is.
+TIP_UNDECIDED = ("pending", "queued", "retry", "running")
+
 
 def retry_delay(failures):
     return min(RETRY_BASE_DELAY * 2 ** max(0, failures - 1), RETRY_MAX_DELAY)
@@ -353,16 +362,36 @@ class Queue:
         without reporting and the row would keep its pid: the same two probes
         ``Queue.claim`` uses (``pid_alive`` for the runner itself,
         ``group_alive`` for a group still running after its reporter is gone).
+
+        A ``covered`` job is included while the batch tip that answers for it
+        has no verdict yet (claunch-h1gi4 review, finding 2). ``dispatch``
+        moves a batch's non-tip merges to ``covered``, and until that was in
+        the filter the session that enqueued one lost its row the moment its
+        merge joined somebody else's batch -- the header said nothing while
+        the merge was still unswept. The tip's own row is unaffected: it
+        keeps counting them with ``covered``.
         """
         from .daemon.window import pid_alive
 
         if not owner:
             return []
         marks = ",".join("?" * len(WATCHABLE))
+        tip_marks = ",".join("?" * len(TIP_UNDECIDED))
         with self.connect() as db:
+            # ``rowid`` is selected explicitly: ``sqlite3.Row`` only exposes the
+            # columns the query names, and the merge below orders the union of
+            # the two queries by (created, rowid) so a line keeps the order the
+            # merges were enqueued in whichever batch they landed in.
             rows = db.execute(
-                "SELECT * FROM jobs WHERE owner=? AND status IN (" + marks + ") "
+                "SELECT rowid AS rowid, * FROM jobs WHERE owner=? AND status IN (" + marks + ") "
                 "ORDER BY created,rowid", (owner, *WATCHABLE)).fetchall()
+            # The merges this session enqueued that a batch absorbed: they are
+            # ``covered``, so the filter above drops them, and they belong on
+            # this session's line for as long as the tip owes an answer.
+            covered_rows = db.execute(
+                "SELECT j.rowid AS rowid, j.* FROM jobs j JOIN jobs tip ON tip.id = j.covered_by "
+                "WHERE j.owner=? AND j.status='covered' AND tip.status IN (" + tip_marks + ") "
+                "ORDER BY j.created,j.rowid", (owner, *TIP_UNDECIDED)).fetchall()
             # The merges a batch tip answers for are ``covered`` rows, which the
             # filter above drops: count them from the table, not from what is
             # left, or every tip would claim it covers nobody.
@@ -372,7 +401,13 @@ class Queue:
                     "WHERE covered_by IS NOT NULL AND covered_by<>'' GROUP BY covered_by"):
                 covered[row["covered_by"]] = int(row["n"])
         out = []
-        for row in rows[:limit]:
+        # One line per job the session waits on, in the order the merges were
+        # enqueued. ``covered`` rows join the undecided ones rather than
+        # following them, so the line reads in merge order whichever batch a
+        # merge landed in.
+        combined = sorted(list(rows) + list(covered_rows),
+                          key=lambda r: (r["created"] or 0, r["rowid"]))
+        for row in combined[:limit]:
             pid = int(row["pid"] or 0)
             own = pid and (pid_alive(pid) or group_alive(pid))
             batch_tip = row["status"] == "running" and covered.get(row["id"], 0) > 0
@@ -388,6 +423,7 @@ class Queue:
                 "started": float(row["started"] or 0),
                 "available": row["available"],
                 "covered": covered.get(row["id"], 0),
+                "covered_by": row["covered_by"] or "",
                 "batch_tip": batch_tip,
                 "child": row["child"] or "",
                 "detail": row["detail"] or "",
@@ -406,6 +442,12 @@ class Queue:
 
         Only a job the session owns is touched: the caller passes the session
         it authenticated as, so this route cannot end another session's sweep.
+
+        A ``covered`` member is refused too. Its line is on the session's
+        header (``for_session`` includes it while the tip is undecided), but
+        the runner to end is the tip's: whichever session owns the tip. So
+        the refusal names that job, and the alternative when the member really
+        should be swept on its own.
         """
         try:
             row = self.get(job) if job else None
@@ -417,6 +459,17 @@ class Queue:
             raise LookupError(f"job {job} is not this session's")
         if row["status"] in ("passed", "failed", "cancelled"):
             raise ValueError(f"job already has a verdict: {row['status']}")
+        if row["status"] == "covered":
+            # The batch tip sweeps this merge; the row has no runner of its
+            # own, and cancelling it here would drop it out of the tip's
+            # verdict sweep (``finish`` only passes members still 'covered').
+            # Point at the job that can actually be stopped instead. ``unbatch``
+            # is not that job's alternative while it is live -- it only accepts
+            # a failed, stuck or cancelled tip -- so the message says just what
+            # works: end the tip.
+            raise ValueError(
+                f"job {job} is covered by the batch tip {row['covered_by']}; "
+                f"that tip's sweep answers for this merge, so stop job {row['covered_by']} instead")
         pid = int(row["pid"] or 0)
         self.cancel(job, reason or "stopped from the session header")
         killed = stop_runner(pid)

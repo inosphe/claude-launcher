@@ -180,15 +180,80 @@ def test_the_batch_tips_covered_count_is_on_its_own_row(home, repo):
         data = await (await client.get("/api/sessions/s16/sweeps", headers=BEARER)).json()
         rows = {r["job"]: r for r in data["sweeps"]}
         assert rows[second["id"]]["covered"] == 1
-        # The covered merge is not a job of its own any more -- the tip's
-        # verdict is its verdict -- so it is not a row, and the tip carries
-        # the count instead.
-        assert first["id"] not in rows
+        # The covered merge keeps its own line -- it is unswept until the tip
+        # answers -- and names the batch that will answer for it
+        # (claunch-h1gi4 review, finding 2). The tip carries the count.
+        assert first["id"] in rows
+        assert rows[first["id"]]["status"] == "covered"
+        assert rows[first["id"]]["covered_by"] == second["id"]
+        assert rows[first["id"]]["covered"] == 0
 
     with_client(["s16"], body)
 
 
+def test_a_covered_merge_stays_on_the_line_of_the_session_that_enqueued_it(home, repo):
+    """The batch tip belongs to another session; the covered merge is mine.
+
+    ``dispatch`` gives the tip to the newest merge's owner, so a merge that
+    joined somebody else's batch used to vanish from its own session's line
+    while the merge was still unswept (claunch-h1gi4 review, finding 2).
+    """
+    q = mod.Queue()
+    mine = enqueue(repo, "s1", "s16")
+    theirs = enqueue(repo, "s2", "s99")          # newer, so s99 gets the tip
+    q.dispatch(size=2, settle=0, now=time.time() + 10_000)
+    assert q.get(mine["id"])["status"] == "covered"
+    assert q.get(theirs["id"])["status"] == "queued"
+
+    async def body(client):
+        data = await (await client.get("/api/sessions/s16/sweeps", headers=BEARER)).json()
+        rows = {r["job"]: r for r in data["sweeps"]}
+        assert mine["id"] in rows, rows            # still mine to wait on
+        assert theirs["id"] not in rows            # not my job
+        assert rows[mine["id"]]["covered_by"] == theirs["id"]
+
+    with_client(["s16", "s99"], body)
+
+
+def test_a_covered_merge_leaves_the_line_once_the_tip_has_a_verdict(home, repo):
+    """Covered is only "not yet": a decided tip is the merge's verdict too."""
+    q = mod.Queue()
+    mine = enqueue(repo, "s1", "s16")
+    theirs = enqueue(repo, "s2", "s99")
+    q.dispatch(size=2, settle=0, now=time.time() + 10_000)
+    assert q.get(mine["id"])["status"] == "covered"
+    q.finish(theirs["id"], "passed", receipt="r.json")
+
+    async def body(client):
+        data = await (await client.get("/api/sessions/s16/sweeps", headers=BEARER)).json()
+        assert [r["job"] for r in data["sweeps"]] == []
+
+    with_client(["s16", "s99"], body)
+
+
 # -- the stop ------------------------------------------------------------------
+
+def test_a_covered_merge_is_not_stopped_through_its_own_row(home, repo, monkeypatch):
+    """The batch tip owns the runner; stopping the member would leave it unswept."""
+    q = mod.Queue()
+    mine = enqueue(repo, "s1", "s16")
+    theirs = enqueue(repo, "s2", "s99")
+    q.dispatch(size=2, settle=0, now=time.time() + 10_000)
+    assert q.get(mine["id"])["status"] == "covered"
+    signalled = []
+    monkeypatch.setattr(mod, "stop_runner", lambda pid: signalled.append(pid) or 0)
+
+    async def body(client):
+        resp = await client.post(f"/api/sessions/s16/sweeps/{mine['id']}/stop",
+                                 headers=BEARER, json={"reason": "x"})
+        assert resp.status == 409, await resp.text()
+        assert "covered" in (await resp.json()).get("error", "")
+        # The row must still be covered: a refused stop changes nothing.
+        assert mod.Queue().get(mine["id"])["status"] == "covered"
+        assert signalled == []
+
+    with_client(["s16", "s99"], body)
+
 
 def test_stop_cancels_the_job_and_signals_its_runner(home, repo, monkeypatch):
     job = enqueue(repo, "s1", "s16")

@@ -29317,6 +29317,18 @@ let termSweepsOpen = (() => {
   return true;
 })();
 let termSweepsView = null;   // the last GET /api/sessions/<name>/sweeps
+let termSweepsTick = null;   // the 1s clock tick, while a live runner is up
+
+/* How long a live runner has been going, in whole seconds, or null.
+   One function so the row's words and the render signature cannot disagree:
+   the signature needs the same number the line prints, or the line would keep
+   the value it was first drawn with (claunch-h1gi4 review). */
+function sweepElapsed(job, now) {
+  if (!job || job.status !== "running" || !job.live) return null;
+  const since = Number(job.started);
+  if (!Number.isFinite(since) || since <= 0) return null;
+  return Math.max(0, Math.floor((now || Date.now()) / 1000 - since));
+}
 
 /* What one job's line says, as data: the words the reader needs, kept apart
    from the DOM so a check can read them without a page. */
@@ -29324,14 +29336,16 @@ function sweepRow(job, now) {
   const parts = [String(job.status || "")];
   if (job.sha) parts.push(String(job.sha));
   if (job.issue) parts.push(String(job.issue));
-  if (job.status === "running" && job.live) {
+  if (job.status === "covered") {
+    // A batch absorbed this merge: the tip sweeps it, so there is no runner of
+    // its own to wait on or to stop, and its verdict arrives with the tip's.
+    if (job.covered_by) parts.push(`in batch ${String(job.covered_by).slice(0, 12)}`);
+  } else if (job.status === "running" && job.live) {
     // The runner's own start, not the merge's enqueue time: a job can wait in
     // the queue for hours before it is claimed, and "running 3h" would be a
     // reading of the wait rather than of the sweep.
-    const since = Number(job.started);
-    if (Number.isFinite(since) && since > 0) {
-      parts.push(`running ${fmtSpan(Math.max(0, (now || Date.now()) / 1000 - since))}`);
-    }
+    const elapsed = sweepElapsed(job, now);
+    if (elapsed !== null) parts.push(`running ${fmtSpan(elapsed)}`);
   } else if (job.status === "running" && !job.live) {
     parts.push("runner gone");
   } else if (job.attempts) {
@@ -29394,6 +29408,29 @@ async function stopSessionSweep(name, job) {
   }
 }
 
+/* Rewrite the running rows' clocks in place, once a second.
+
+   `renderTermSweeps` only rebuilds the line when the signature changes, and
+   the signature is made of the facts the daemon reported. A runner that is
+   still going reports the same facts every two seconds, so without this the
+   elapsed time would stay at whatever it read on the first draw and a sweep
+   running for half an hour would still say `running 5s` (claunch-h1gi4
+   review, finding 1). Same shape as the session timer line's tick
+   (`renderTermTimers`): the clock moves, the set of nodes does not. */
+function tickTermSweeps() {
+  const box = $("term-sweeps");
+  if (!box) return;
+  const rows = termSweepsView && Array.isArray(termSweepsView.sweeps) ? termSweepsView.sweeps : [];
+  const byJob = {};
+  for (const job of rows) byJob[String(job.job)] = job;
+  for (const span of box.querySelectorAll(".ts-elapsed")) {
+    const job = byJob[span.dataset.job];
+    const elapsed = sweepElapsed(job);
+    if (elapsed === null) continue;   // the next read owns a row that stopped
+    span.textContent = `running ${fmtSpan(elapsed)}`;
+  }
+}
+
 function renderTermSweeps(v) {
   const box = $("term-sweeps");
   const button = $("term-sweepsbtn");
@@ -29408,12 +29445,21 @@ function renderTermSweeps(v) {
     button.textContent = any ? `sweeps ${rows.length} ${termSweepsOpen ? "▾" : "▸"}` : "sweeps";
   }
   const show = any && termSweepsOpen;
+  // `started` is in the signature so a retry that restarts the runner on the
+  // same job redraws the row: the clock has to begin again from the new start.
   const sig = show
-    ? rows.map((r) => `${r.job}:${r.status}:${r.live}:${r.covered}:${r.detail}`).join(",")
+    ? rows.map((r) => `${r.job}:${r.status}:${r.live}:${r.covered}:${r.promoted}:${r.started}:${r.detail}`).join(",")
     : "hidden";
   const changed = box.dataset.sig !== sig;
   box.dataset.sig = sig;
-  if (!changed) return;
+  // A live runner is the only thing whose words move without the daemon's
+  // facts moving; nothing else needs the tick.
+  const ticking = show && rows.some((r) => sweepElapsed(r) !== null);
+  if (!changed) {
+    if (ticking && !termSweepsTick) termSweepsTick = setInterval(tickTermSweeps, 1000);
+    else if (!ticking && termSweepsTick) { clearInterval(termSweepsTick); termSweepsTick = null; }
+    return;
+  }
   box.innerHTML = "";
   box.classList.toggle("hidden", !show);
   if (show) {
@@ -29423,7 +29469,15 @@ function renderTermSweeps(v) {
       const line = el("div", `ts-line ts-${r.status || "unknown"}`);
       line.title = sweepTitle(job);
       line.appendChild(el("span", "ts-state", r.parts[0] || ""));
-      for (const part of r.parts.slice(1)) line.appendChild(el("span", "ts-part", part));
+      const clock = sweepElapsed(job) !== null;
+      for (const part of r.parts.slice(1)) {
+        const span = el("span", "ts-part", part);
+        if (clock && String(part).startsWith("running ")) {
+          span.classList.add("ts-elapsed");
+          span.dataset.job = String(job.job);
+        }
+        line.appendChild(span);
+      }
       if (r.detail) line.appendChild(el("span", "ts-detail", r.detail));
       if (r.stoppable) {
         const stop = el("button", "ts-stop", "stop");
@@ -29435,6 +29489,8 @@ function renderTermSweeps(v) {
       box.appendChild(line);
     }
   }
+  if (ticking && !termSweepsTick) termSweepsTick = setInterval(tickTermSweeps, 1000);
+  else if (!ticking && termSweepsTick) { clearInterval(termSweepsTick); termSweepsTick = null; }
   refitSoon(60);
 }
 

@@ -31,7 +31,7 @@ function slice(name) {
 /* ---- stub DOM ---------------------------------------------------------- */
 function node(tag) {
   const n = {
-    tag, kids: [], text: "", classes: new Set(), handlers: {}, attrs: {},
+    tag, kids: [], text: "", _cs: new Set(), handlers: {}, attrs: {},
     dataset: {}, title: "", type: "", removed: false,
     get textContent() { return n.text; },
     set textContent(v) { n.text = String(v); },
@@ -39,14 +39,17 @@ function node(tag) {
     addEventListener(k, fn) { (n.handlers[k] ||= []).push(fn); },
     fire(k, ev) { return Promise.all((n.handlers[k] || []).map((fn) => fn(ev))); },
     setAttribute(k, v) { n.attrs[k] = String(v); },
-    querySelector(sel) { return walk(n).find((k) => !k.removed && k.classes.has(sel.slice(1))) || null; },
+    querySelector(sel) { return walk(n).find((k) => !k.removed && k._cs.has(sel.slice(1))) || null; },
+    querySelectorAll(sel) {
+      return walk(n).filter((k) => !k.removed && k._cs.has(sel.slice(1)));
+    },
     remove() { n.removed = true; },
     set innerHTML(v) { if (v === "") this.kids = []; },
     classList: {
-      add: (...cs) => cs.forEach((c) => n.classes.add(c)),
-      remove: (...cs) => cs.forEach((c) => n.classes.delete(c)),
-      contains: (c) => n.classes.has(c),
-      toggle: (c, on) => { if (on) n.classes.add(c); else n.classes.delete(c); },
+      add: (...cs) => cs.forEach((c) => n._cs.add(c)),
+      remove: (...cs) => cs.forEach((c) => n._cs.delete(c)),
+      contains: (c) => n._cs.has(c),
+      toggle: (c, on) => { if (on) n._cs.add(c); else n._cs.delete(c); },
     },
   };
   return n;
@@ -56,12 +59,12 @@ function walk(n, out = []) {
   return out;
 }
 const texts = (n) => walk(n).map((k) => k.text).join(" | ");
-const byClass = (n, cls) => walk(n).filter((k) => k.classes.has(cls));
+const byClass = (n, cls) => walk(n).filter((k) => k._cs.has(cls));
 
 const box = node("div");
-box.classes.add("hidden");
+box._cs.add("hidden");
 const button = node("button");
-button.classes.add("hidden");
+button._cs.add("hidden");
 const $ = (id) => {
   if (id === "term-sweeps") return box;
   if (id === "term-sweepsbtn") return button;
@@ -69,7 +72,7 @@ const $ = (id) => {
 };
 function el(tag, cls, text) {
   const n = node(tag);
-  if (cls) String(cls).split(/\s+/).forEach((c) => c && n.classes.add(c));
+  if (cls) String(cls).split(/\s+/).forEach((c) => c && n._cs.add(c));
   if (text !== undefined) n.text = String(text);
   return n;
 }
@@ -81,6 +84,12 @@ let refits = 0;
 function refitSoon() { refits++; }
 let termSweepsOpen = true;
 let termSweepsView = null;
+/* The 1s clock tick the line starts for a live runner. Stub the timer so the
+   check can fire it by hand and count what is still scheduled. */
+let termSweepsTick = null;
+const timers = [];
+function setInterval(fn, ms) { timers.push({ fn, ms, live: true }); return timers.length; }
+function clearInterval(id) { if (timers[id - 1]) timers[id - 1].live = false; }
 const localStorage = { setItem() {} };
 const calls = [];
 let confirmAnswer = true;
@@ -97,12 +106,13 @@ const ctx = {};
 new Function(
   "exports", "$", "el",
   stubs
-  + slice("fmtSpan") + slice("fmtAge")
+  + slice("fmtSpan") + slice("fmtAge") + slice("sweepElapsed")
   + slice("sweepRow") + slice("sweepTitle") + slice("stopSessionSweep")
-  + slice("setTermSweepsOpen") + slice("renderTermSweeps") + `
+  + slice("tickTermSweeps") + slice("setTermSweepsOpen") + slice("renderTermSweeps") + `
 Object.assign(exports, {
-  renderTermSweeps, setTermSweepsOpen, sweepRow, sweepTitle,
+  renderTermSweeps, setTermSweepsOpen, sweepRow, sweepTitle, sweepElapsed, tickTermSweeps,
   refits: () => refits,
+  timers: () => timers.filter((t) => t.live),
   calls,
   setPage: (p) => { currentPage = p; },
   setName: (n) => { currentName = n; },
@@ -131,17 +141,17 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
 (async () => {
   /* ---- nothing running: no line, no button ---- */
   ctx.renderTermSweeps(VIEW([]));
-  check("no job, no line", box.classes.has("hidden"));
-  check("no job, no button", button.classes.has("hidden"));
+  check("no job, no line", box._cs.has("hidden"));
+  check("no job, no button", button._cs.has("hidden"));
   ctx.renderTermSweeps(null);
   check("no payload (old daemon) leaves both hidden",
-        box.classes.has("hidden") && button.classes.has("hidden"));
+        box._cs.has("hidden") && button._cs.has("hidden"));
 
   /* ---- a running sweep ---- */
   const before = ctx.refits();
   ctx.renderTermSweeps(VIEW([RUN]));
-  check("a job shows the line", !box.classes.has("hidden"));
-  check("and the header button, with the count", !button.classes.has("hidden")
+  check("a job shows the line", !box._cs.has("hidden"));
+  check("and the header button, with the count", !button._cs.has("hidden")
         && button.text.startsWith("sweeps 1"), button.text);
   check("the button says the line is open", button.attrs["aria-pressed"] === "true");
   check("appearing refits the terminal", ctx.refits() === before + 1);
@@ -160,19 +170,19 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
 
   /* ---- a fold ---- */
   ctx.setTermSweepsOpen(false);
-  check("folded: the line goes", box.classes.has("hidden"));
-  check("folded: the button stays to bring it back", !button.classes.has("hidden")
+  check("folded: the line goes", box._cs.has("hidden"));
+  check("folded: the button stays to bring it back", !button._cs.has("hidden")
         && button.attrs["aria-pressed"] === "false", button.attrs);
   ctx.setTermSweepsOpen(true);
-  check("unfolded: the line is back", !box.classes.has("hidden") && texts(box).includes("running"));
+  check("unfolded: the line is back", !box._cs.has("hidden") && texts(box).includes("running"));
 
   /* ---- a read for the session we left, and other pages ---- */
   ctx.renderTermSweeps(VIEW([RUN], { session: "s99" }));
-  check("another session's read is ignored", box.classes.has("hidden") && button.classes.has("hidden"));
+  check("another session's read is ignored", box._cs.has("hidden") && button._cs.has("hidden"));
   ctx.renderTermSweeps(VIEW([RUN]));
   ctx.setPage("transcript");
   ctx.renderTermSweeps(VIEW([RUN]));
-  check("no line off the terminal page", box.classes.has("hidden"));
+  check("no line off the terminal page", box._cs.has("hidden"));
   ctx.setPage("terminal");
   ctx.renderTermSweeps(VIEW([RUN]));
 
@@ -208,7 +218,7 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
   check("stop asks, then posts the job's route",
         ctx.calls[0][0] === "confirm" && ctx.calls.some((c) => c[0] === "api"
           && c[1] === "/api/sessions/s16/sweeps/abc123def456/stop" && c[2] === "POST"), ctx.calls);
-  check("the answer redraws the line (nothing left)", box.classes.has("hidden"));
+  check("the answer redraws the line (nothing left)", box._cs.has("hidden"));
   check("and the rail is refreshed", ctx.calls.some((c) => c[0] === "refresh"));
 
   /* ---- what the row says, as data (no page) ---- */
@@ -220,6 +230,70 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
         && title.includes("0123456789ab") && title.includes("4242"), title);
   check("the hover names the watcher when there is one",
         ctx.sweepTitle({ ...RUN, child: "s77" }).includes("s77"));
+
+  /* ---- the clock moves, the row does not have to be rebuilt ----
+     claunch-h1gi4 review, finding 1: the signature is built from what the
+     daemon reported, and a runner that is still going reports the same facts
+     every poll. Without a tick the elapsed time froze at its first value. */
+  ctx.renderTermSweeps(VIEW([RUN]));
+  check("a live runner schedules the clock tick", ctx.timers().length === 1,
+        ctx.timers().map((t) => t.ms));
+  check("the tick runs once a second", ctx.timers()[0] && ctx.timers()[0].ms === 1000,
+        ctx.timers().map((t) => t.ms));
+  check("the running part is marked so the tick can find it",
+        byClass(box, "ts-elapsed").length === 1, byClass(box, "ts-elapsed").length);
+  {
+    // Same rows, same facts, ten minutes later: the signature is unchanged,
+    // so nothing is rebuilt -- and the words still have to move.
+    const clock = byClass(box, "ts-elapsed")[0];
+    const before = clock.text;
+    const seen = Date.now;
+    Date.now = () => NOW + 600000;
+    ctx.tickTermSweeps();
+    Date.now = seen;
+    check("the tick advances the elapsed time", clock.text !== before, [before, clock.text]);
+    check("and reads it as minutes, not the old seconds",
+          /running \d+m/.test(clock.text), clock.text);
+    check("the tick rebuilds nothing", byClass(box, "ts-elapsed")[0] === clock);
+  }
+  ctx.renderTermSweeps(VIEW([RUN]));
+  check("redrawing the same rows does not schedule a second tick",
+        ctx.timers().length === 1, ctx.timers().length);
+
+  /* ---- the tick stops with the last live runner ---- */
+  ctx.renderTermSweeps(VIEW([{ ...RUN, live: false }]));
+  check("a runner that is gone stops the tick", ctx.timers().length === 0,
+        ctx.timers().length);
+  check("and the row says so instead of counting",
+        texts(box).includes("runner gone") && !/running \d/.test(texts(box)), texts(box));
+  ctx.renderTermSweeps(VIEW([{ ...RUN, status: "queued", pid: 0, live: false, attempts: 0 }]));
+  check("a queued job does not start the tick either", ctx.timers().length === 0);
+
+  /* ---- a merge a batch absorbed (claunch-h1gi4 review, finding 2) ---- */
+  ctx.renderTermSweeps(VIEW([
+    { ...RUN, job: "tip1", covered: 2 },
+    { ...RUN, job: "mem1", status: "covered", pid: 0, live: false, covered: 0,
+      covered_by: "tip1" },
+  ]));
+  t = texts(box);
+  check("a covered merge stays on its own session's line", t.includes("covered"), t);
+  check("and names the batch that answers for it", t.includes("in batch tip1"), t);
+  check("a covered merge is never stoppable",
+        byClass(box, "ts-stop").length === 1, byClass(box, "ts-stop").length);
+  check("it carries its state as a class", byClass(box, "ts-covered").length === 1);
+  ctx.renderTermSweeps(VIEW([{ ...RUN, job: "mem1", status: "covered", pid: 0,
+                               live: false, covered: 0, covered_by: "tip1" }]));
+  check("a line of covered merges alone starts no tick", ctx.timers().length === 0);
+
+  /* ---- the row as data: elapsed is one function, not two ---- */
+  check("sweepElapsed is null for a job with no live runner",
+        ctx.sweepElapsed({ ...RUN, live: false }) === null
+        && ctx.sweepElapsed({ ...RUN, status: "queued" }) === null);
+  check("sweepElapsed counts from the runner's start",
+        ctx.sweepElapsed({ ...RUN, started: T - 90 }, NOW) === 90,
+        ctx.sweepElapsed({ ...RUN, started: T - 90 }, NOW));
+  check("a job with no recorded start has no elapsed",
+        ctx.sweepElapsed({ ...RUN, started: 0 }, NOW) === null);
 
   if (failures) {
     console.log(`${failures} check(s) failed`);
