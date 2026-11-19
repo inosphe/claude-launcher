@@ -593,7 +593,7 @@ nodes:
   checkpoint-check:
     title: 머지 단계별 검증 작업 기록 확인
     prompt: |
-      data.merged.repo의 merges 각 행(issue, tip, merge_sha)에 대해 고정 브랜치와
+      flow_status(full=true)의 data.merged.repo에서 merges 각 행(issue, tip, merge_sha)에 대해 고정 브랜치와
       지속 검증 작업이 존재하는지 확인한다. 한 머지 = 행 하나 = 검증 작업 하나다 —
       같은 브랜치·tip의 다른 이슈는 그 행의 `also`에 있다. 작업의 issue는 소유 귀속이라
       다른 이슈로 같은 SHA를 다시 등록하지 못한다(의도된 검사다).
@@ -691,7 +691,7 @@ nodes:
 
       선행 심사: 재기동 결과를 기다리는 동안 리더의 턴은 비어 있고 master는
       움직이지 않는다. 이 시간에 다음 회차의 후보를 미리 심사한다.
-      collections.landing에서 status가 requested이고 증거(브랜치, tip, 표적
+      flow_status(full=true)의 collections.landing에서 status가 requested이고 증거(브랜치, tip, 표적
       테스트 수치)가 찬 후보마다 integrate-preflight의 2와 같은 merge_ready
       심사를 돌리고, 재측정이 필요하다는 답(exit 1)이면
       `uv run --no-sync python tools/preview_land.py --branch <브랜치>`로
@@ -995,7 +995,7 @@ body:
               다시 확인한다(기본 10분). 순번은 요청 단위이며 한 배치의 여러
               이슈는 한 건이다. 현재 상태는 워커 헤더에서 사용자도 읽는다.
               관제 대기. 워커의 요청을 처리하고 증거를 수합한다. 착지 큐
-              (collections.landing)에 requested 항목이 있고 그 증거(브랜치, tip,
+              (flow_status(full=true)의 collections.landing)에 requested 항목이 있고 그 증거(브랜치, tip,
               표적 테스트 수치)가 찼으면 지체 없이 integrate를 고른다 — 사람의
               지시를 기다리지 않는다. 대기 요청이 5건 미만이고 가장 오래된
               요청이 들어온 지 300초가 안 됐으면 엔진이 선택을 보류하고
@@ -1159,7 +1159,7 @@ body:
                           (in_review)와 착지 큐(collections.landing)에 남는다.
                           keep: 종료하지 않고 관제 대기로 돌아간다.
 
-                          판단 근거: 착지 큐의 requested 항목 수, 진행 중인 워커
+                          판단 근거: 착지 큐(flow_status(full=true)의 collections.landing)의 requested 항목 수, 진행 중인 워커
                           (`claunch cflow2 status -t <세션>`), 보드의 in_review 잔량.
                       cases:
                         end-shift:
