@@ -1455,6 +1455,28 @@ function gotoRec(rec) {
       w.api.noticeDeletedPrune() && !w.api.gateIsDeleted("ask", "ask2-old"),
       w.clock.at - stamped);
 
+    // What a browser on the previous release has stored is a bare array of
+    // ids with no stamp. Reading it stamps them once, and that stamped copy
+    // has to be written back — otherwise the next load reads the same array
+    // and the age starts over, so the TTL never fires on an upgraded browser.
+    const upgraded = memoryStorage();
+    upgraded.setItem("claunch.noticeDeleted", JSON.stringify(["ask:ask2-legacy"]));
+    const u1 = build({ storage: upgraded });
+    const migrated = JSON.parse(upgraded.getItem("claunch.noticeDeleted"));
+    check("an old bare-array delete set is rewritten with stamps at load",
+      migrated && !Array.isArray(migrated) && typeof migrated["ask:ask2-legacy"] === "number",
+      upgraded.getItem("claunch.noticeDeleted"));
+    check("and the legacy id counts as deleted on that load",
+      u1.api.gateIsDeleted("ask", "ask2-legacy") === true, u1.api.gateDeletedIds);
+    const u2 = build({ storage: upgraded });
+    u2.clock.at = BASE + 8 * 24 * 3600 * 1000;
+    check("a legacy delete is forgotten once it is a week old, across loads",
+      u2.api.noticeDeletedPrune() === true && !u2.api.gateIsDeleted("ask", "ask2-legacy"),
+      [u2.clock.at - BASE, u2.api.gateDeletedAt]);
+    check("and the expired id is gone from storage too",
+      !("ask:ask2-legacy" in JSON.parse(upgraded.getItem("claunch.noticeDeleted"))),
+      upgraded.getItem("claunch.noticeDeleted"));
+
     const capped = build();
     for (let i = 0; i < 405; i += 1) capped.api.gateDelete("ask", `ask2-${i}`);
     capped.api.noticeDeletedPrune();

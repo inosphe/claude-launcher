@@ -72343,6 +72343,10 @@ const gateDeletedAt = (() => {
   const out = new Map();
   if (Array.isArray(saved)) {
     for (const k of saved) if (typeof k === "string") out.set(k, Date.now());
+    // The stamps above are computed once and are the upgrade's one TTL; the
+    // prune only writes after something expires, so without this write the
+    // next load would read the same array again and reset the age to zero.
+    noticeSave(NOTICE_DELETED_KEY, Object.fromEntries(out));
   } else if (saved && typeof saved === "object") {
     for (const [k, at] of Object.entries(saved)) {
       if (typeof k === "string") out.set(k, Number.isFinite(at) ? at : Date.now());
