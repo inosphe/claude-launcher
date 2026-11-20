@@ -306,7 +306,7 @@ def test_every_try_being_refused_runs_out_of_tries(tmp_path):
     assert caught.value.attempts == 3
 
 
-def test_the_time_budget_stops_it_before_the_tries_do(tmp_path):
+def test_the_time_budget_stops_it_before_the_tries_do(tmp_path):  # noqa: D401
     """A clock that moves at the backoff rate must hit the cap, not the tries."""
     now = {"t": 0.0}
 
@@ -323,7 +323,9 @@ def test_the_time_budget_stops_it_before_the_tries_do(tmp_path):
         return 1, "", REFUSAL
 
     with pytest.raises(beads_gate.GateRefused) as caught:
-        beads_gate.run_init(attempt, pauser=Recorder(), lock_path=None,
+        beads_gate.run_init(attempt, pauser=Recorder(),
+                            lock_path=tmp_path / "budget.lock",
+                            locks_path=tmp_path / "none",
                             tries=99, cap=5.0, abort_after=99,
                             clock=clock, sleep=sleep)
     assert caught.value.attempts < 99
@@ -925,7 +927,7 @@ def test_a_successful_init_s_silence_about_the_pause_is_not_silence(tmp_path):
     assert "nothing was paused" in result[2]
 
 
-def test_the_refusal_wording_is_pinned():
+def test_the_refusal_wording_is_pinned(tmp_path):
     """The reword for the single-writer guard narrowed an assertion once; the
     operator-facing sentence is what a refusal is worth, so pin the whole
     shape rather than one fragment of it.
@@ -933,11 +935,19 @@ def test_the_refusal_wording_is_pinned():
     The lock's PATH contains the hyphenated directory name, and that is
     fine -- it comes from ``gate_path()`` at runtime, not from a literal
     bound to a name, so the single-writer guard has nothing to read.
+
+    **``lock_path`` is a temp file, never None.** ``None`` falls back to the
+    machine's real gate lock, so this test failed whenever another session
+    happened to hold it -- measured once in a combined run and green on the
+    same tree a minute later, which is the shape of a test reading the live
+    machine rather than its own fixture.
     """
+    lock = _lockfile(tmp_path)
     with pytest.raises(beads_gate.GateRefused) as caught:
         beads_gate.run_init(
             lambda: (1, "", REFUSAL), pauser=beads_gate.NoDaemonPauser(),
-            lock_path=None, tries=1, abort_after=99, sleep=lambda _s: None)
+            lock_path=lock, locks_path=tmp_path / "empty-locks",
+            tries=1, abort_after=99, sleep=lambda _s: None)
     message = str(caught.value)
     assert message.startswith(
         "the gate for this shared board's init stayed held after 1 attempt(s)")
