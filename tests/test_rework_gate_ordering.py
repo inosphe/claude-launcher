@@ -55,6 +55,9 @@ STUB = {
     "integration-request": {"prompt": "integration-request",
                             "returns": {"ok": {"tip": "str", "issues": "list"},
                                         "blocked": {"reason": "str"}}},
+    "integration-validation": {"prompt": "integration-validation",
+                               "returns": {"ok": {"state": "str", "tip": "str",
+                                                  "target": "str", "evidence": "str"}}},
     "pr-publish": {"prompt": "pr-publish", "returns": {"ok": {}}},
     "ensure-issue": {"prompt": "ensure-issue", "returns": {"ok": {"issue": "str"}}},
     "landing-nudge": {"prompt": "landing-nudge", "returns": {"ok": {}}},
@@ -77,6 +80,8 @@ VALUES = {
     "review-invite": {"reviewer": "s7091-rev", "invited": True},
     "confirm-landed": {"merge": "m"},
     "integration-request": {"tip": "abc", "issues": ["i"]},
+    "integration-validation": {"state": "ready", "tip": "abc",
+                               "target": "base", "evidence": "measured"},
     "landed": {"tip": "abc", "merge": "m", "target": "master"},
 }
 
@@ -143,12 +148,13 @@ def _drive(tmp_path, monkeypatch, review_answer):
             # 상위 세션의 질문이고, ask-user는 사람의 문이다).
             humans.append(st["asks"][0]["label"].rsplit("/", 1)[-1])
             break
-        if st.get("choices"):
-            names = [o["name"] for o in st["choices"][0]["options"]]
+        choices = [c for c in st.get("choices", []) if not c.get("optional")]
+        if choices:
+            names = [o["name"] for o in choices[0]["options"]]
             # already-merged(claunch-yzwut.2): 이 회차는 아직 통합 대상에 없다
             pick = next((n for n in ("request", "not-landed") if n in names), names[0])
             path.append("CHOICE:" + pick)
-            st = runtime.select(st["choices"][0]["instance"], pick, "확인 셋이 참", **kw)
+            st = runtime.select(choices[0]["instance"], pick, "확인 셋이 참", **kw)
             continue
         if not st.get("tasks"):
             path.append("END:" + str(st.get("outcome")))
