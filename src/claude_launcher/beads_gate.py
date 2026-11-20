@@ -37,7 +37,6 @@ never gated — an embedded init does not take this lock at all.
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import os
 import time
