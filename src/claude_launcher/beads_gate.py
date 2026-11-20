@@ -37,6 +37,7 @@ never gated — an embedded init does not take this lock at all.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import time
@@ -81,6 +82,13 @@ BACKOFF = (0.5, 1.0, 2.0, 4.0, 8.0)
 #: in this window is cached or dropped, and holding the init behind it would
 #: turn one slow read into a refused migration.
 DRAIN_TIMEOUT = 15.0
+
+#: The longest a closed window may stand before it opens itself. The resume
+#: is a separate request from the pause, so any way of losing the process in
+#: between (SIGKILL, a closed shell, a daemon that restarted) leaves a window
+#: nobody will close. Five minutes is longer than a migration's init and short
+#: enough that an operator notices the log line rather than a dead board.
+DRAIN_TTL = 300.0
 
 
 class GateRefused(Exception):
@@ -130,19 +138,36 @@ def gate_path(directory: Optional[Path] = None) -> Path:
     return Path(directory or shared_dir()) / GATE_NAME
 
 
-def _lock_id(path: Path) -> Optional[str]:
-    """``major:minor:inode`` in the hex ``/proc/locks`` prints for a file.
+def lock_ident(path: Path) -> Optional[str]:
+    """``/proc/locks``'s identity for ``path``: hex ``major:minor`` + DECIMAL inode.
 
-    Both halves are measured against the same ``stat``: the kernel prints
-    the device split as two hex fields and the inode as a third, so a probe
-    that formatted the device decimal would match nothing and answer "no
-    holders" for a lock that is plainly held.
+    **The two halves print in different bases, and that is the whole trap.**
+    Measured 2026-11-21 on this machine, with a real ``flock -s`` held on a
+    temp file::
+
+        st_ino = 7021863 -> hex 6b2527
+        kernel line: FLOCK  ADVISORY  READ 1681722 08:30:7021863 0 EOF
+
+    So the kernel writes the device as two hex fields and the inode as a
+    plain decimal integer. Formatting the inode in hex too -- what this
+    function did first -- matches nothing, and the reader answers "no
+    holder" for a lock that is plainly held. The first version's docstring
+    asserted the opposite from reading only the first two fields.
+
+    The reviewer found this from a real flock, not from a fixture; the
+    fixtures now carry a verbatim kernel line for the same reason.
     """
     try:
         st = os.stat(path)
     except OSError:
         return None
-    return f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino:x}"
+    return "%02x:%02x:%d" % (os.major(st.st_dev), os.minor(st.st_dev),
+                             st.st_ino)
+
+
+#: The name the first version used. Kept so an older caller keeps working;
+#: same function, so the base fix reaches both names.
+_lock_id = lock_ident
 
 
 def _command_of(pid: int) -> str:
@@ -372,17 +397,23 @@ def run_init(
     on a report rather than on more waiting.
     """
     start = clock()
-    token = pauser.pause_all()
     last: Tuple[int, str, str] = (1, "", "")
     last_holders: Optional[List[tuple]] = None
     identical = 0
     made = 0
+    token: Optional[Paused] = None
+    pause_error: Optional[BaseException] = None
+    # ``pause_all()`` is INSIDE the try. It used to be above it, and that is
+    # a leak with the exact shape this module exists to prevent: a pause that
+    # stops three serves and then raises on the fourth left all three stopped
+    # forever, because the only thing that resumes them is the ``finally``.
     try:
+        token = pauser.pause_all()
         for made in range(1, max(1, tries) + 1):
             code, out, err = attempt()
             last = (code, out, err)
             if code == 0 or not is_refusal(code, err, out):
-                return last
+                return _with_pause_note(last, token)
             seen = holders(lock_path, locks=locks_path)
             signature = sorted((h.pid, h.mode) for h in seen)
             identical = identical + 1 if signature == last_holders else 1
@@ -390,27 +421,67 @@ def run_init(
             if identical >= abort_after:
                 raise _refused(seen, made, why=(
                     f"the same {len(seen)} holder(s) refused {identical} tries "
-                    f"in a row, so they are resident rather than racing"))
+                    f"in a row, so they are resident rather than racing"),
+                    token=token)
             if made >= tries:
                 break
             if clock() - start + _gap(made) >= cap:
                 raise _refused(seen, made, why=(
                     f"the {cap:g}s budget was spent before another try could "
-                    f"finish"))
+                    f"finish"), token=token)
             sleep(_gap(made))
         raise _refused(holders(lock_path, locks=locks_path), made, why=(
-            f"all {made} tries were refused"))
+            f"all {made} tries were refused"), token=token)
+    except BaseException as exc:
+        # A pause that raised part-way has stopped some serves already. The
+        # pauser rolls those back itself (it owns what it stopped); this
+        # remembers the failure so the caller's error can say so, and the
+        # ``finally`` below still runs.
+        pause_error = exc if token is None else pause_error
+        raise
     finally:
         # Resume unconditionally: a raise above, an `attempt` that blew up,
         # and a success all leave the same obligation.
-        pauser.resume(token)
+        if token is not None:
+            pauser.resume(token)
 
 
 def _gap(made: int) -> float:
     return BACKOFF[min(made - 1, len(BACKOFF) - 1)]
 
 
-def _refused(seen: Sequence[Holder], attempts: int, *, why: str) -> GateRefused:
+#: What the caller's output says about the pause, per outcome. Kept out of
+#: the assigned message literals above for the single-writer guard's sake,
+#: and short enough to read as a clause.
+def _pause_note(token: Optional["Paused"]) -> str:
+    """The sentence that tells the operator whether anything was paused.
+
+    Two states an operator cannot tell apart without it: "the tool stopped
+    the serves for this window" and "there was no daemon to stop them".
+    Silent about neither -- a refusal that does not say which is a refusal
+    the operator diagnoses in the wrong direction.
+    """
+    if token is None:
+        return ""
+    if token.why:
+        return f" ({token.why})"
+    if token.boards:
+        return f" (paused {len(token.boards)} serve(s): {', '.join(token.boards)})"
+    return " (no serves were running)"
+
+
+def _with_pause_note(answer: Tuple[int, str, str],
+                     token: Optional["Paused"]) -> Tuple[int, str, str]:
+    """``answer`` with the pause situation appended to its stderr."""
+    code, out, err = answer
+    note = _pause_note(token)
+    if not note:
+        return answer
+    return code, out, (err or "") + note
+
+
+def _refused(seen: Sequence[Holder], attempts: int, *, why: str,
+             token: Optional["Paused"] = None) -> GateRefused:
     # No assigned literal here may spell the mode key with its hyphen. Nothing
     # in this module writes a board's mode, but the AST guard that keeps the
     # one writer single reads any string bound to a name as a candidate file
@@ -423,7 +494,8 @@ def _refused(seen: Sequence[Holder], attempts: int, *, why: str) -> GateRefused:
         f"The gate is {gate_path()}; a holder claunch does not own is not "
         f"ours to stop — wait for it to finish, or stop it yourself.",
     ])
-    return GateRefused(message, holders=seen, attempts=attempts)
+    return GateRefused(message + _pause_note(token), holders=seen,
+                       attempts=attempts)
 
 
 # --------------------------------------------------------------------------- #
@@ -442,12 +514,16 @@ class BoardDrain:
     loop. ``enter``/``leave`` must be paired; the caller uses ``try/finally``.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, ttl: float = DRAIN_TTL,
+                 clock: Optional[Callable[[], float]] = None) -> None:
         import asyncio
 
         self._asyncio = asyncio
         self.paused = False
         self.inflight = 0
+        self._ttl = ttl
+        self._clock = clock or time.monotonic
+        self._closed_at: Optional[float] = None
         self._idle = asyncio.Event()
         self._idle.set()
         self._open = asyncio.Event()
@@ -455,9 +531,36 @@ class BoardDrain:
 
     async def enter(self) -> None:
         if self.paused:
-            await self._open.wait()
+            # **A window nobody closed is not an infinite window.** The
+            # resume route is a separate HTTP request: a CLI killed between
+            # pause and resume (SIGKILL, closed shell) leaves the drain shut
+            # with nothing left that can open it, and then EVERY
+            # shared-server board read in this daemon stops until a restart
+            # -- the same class of accident this module exists to prevent,
+            # arriving from the other side. So a window past its TTL opens
+            # itself, loudly.
+            left = self._remaining()
+            if left <= 0:
+                self._expire()
+            else:
+                with contextlib.suppress(self._asyncio.TimeoutError):
+                    await self._asyncio.wait_for(self._open.wait(), left)
+                if self.paused:
+                    self._expire()
         self.inflight += 1
         self._idle.clear()
+
+    def _remaining(self) -> float:
+        if self._closed_at is None:
+            return 0.0
+        return self._ttl - (self._clock() - self._closed_at)
+
+    def _expire(self) -> None:
+        log.warning(
+            "beads gate: the init window was left open for %.0fs and has "
+            "expired; board reads are admitted again. A resume that never "
+            "arrived means the process that opened the window died.", self._ttl)
+        self.reopen()
 
     async def leave(self) -> None:
         self.inflight -= 1
@@ -472,6 +575,7 @@ class BoardDrain:
         ``False`` is how the caller says so in its output.
         """
         self.paused = True
+        self._closed_at = self._clock()
         self._open.clear()
         if self.inflight <= 0:
             return True
@@ -483,11 +587,12 @@ class BoardDrain:
 
     def reopen(self) -> None:
         self.paused = False
+        self._closed_at = None
         self._open.set()
 
 
 __all__ = [
-    "BACKOFF", "BoardDrain", "DRAIN_TIMEOUT", "GateRefused", "GATE_NAME",
+    "BACKOFF", "BoardDrain", "DRAIN_TIMEOUT", "DRAIN_TTL", "GateRefused", "GATE_NAME",
     "Holder", "IDENTICAL_ABORT", "NoDaemonPauser", "Paused", "Pauser",
     "REFUSAL_MARKERS", "RETRY_CAP", "RETRY_TRIES", "describe_holders",
     "gate_path", "holders", "is_refusal", "run_init", "shared_dir",

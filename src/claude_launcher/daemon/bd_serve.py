@@ -977,26 +977,46 @@ class ServePauser:
         return refs
 
     def pause_all(self):
+        """Pause every running serve and close the drain; a PARTIAL pause is
+        undone here before the error leaves.
+
+        ``run_init`` now calls this inside its ``try``, so a failure is
+        resumed -- but only from a token it was handed. Nothing was handed
+        back when the raise happened, so this method is the one place that
+        knows which serves it stopped before the failure. Rolling them back
+        here is what makes the promise true on that path; leaving it to the
+        caller would need the token delivered by a raise.
+        """
         from .. import beads_gate
 
         paused = beads_gate.Paused()
-        for ref in self._boards():
-            board = ref.name
-            url = beads_db.bd_serve_url(board)
-            if not url:
-                continue
-            state = self._manager.state(board)
-            if state.state not in ("running", "starting"):
-                continue
-            self._manager.pause(board)
-            paused.boards.append(board)
-            paused.urls[board] = url
-        if self._drain is not None:
-            self.drained = self._await(self._drain.close())
-            if not self.drained:
-                paused.why = (
-                    "some board reads were still running when the window "
-                    "opened; the retry covers them")
+        try:
+            for ref in self._boards():
+                board = ref.name
+                url = beads_db.bd_serve_url(board)
+                if not url:
+                    continue
+                state = self._manager.state(board)
+                if state.state not in ("running", "starting"):
+                    continue
+                # Recorded BEFORE the pause: if ``pause`` raises halfway, this
+                # board is on the list and the rollback below tries it too.
+                paused.boards.append(board)
+                paused.urls[board] = url
+                self._manager.pause(board)
+            if self._drain is not None:
+                self.drained = self._await(self._drain.close())
+                if not self.drained:
+                    paused.why = (
+                        "some board reads were still running when the window "
+                        "opened; the retry covers them")
+        except BaseException:
+            log.warning(
+                "bd serve: pausing for an init failed after stopping %s; "
+                "starting them again", ", ".join(paused.boards) or "nothing")
+            with contextlib.suppress(Exception):
+                self.resume(paused)
+            raise
         return paused
 
     def resume(self, token) -> None:

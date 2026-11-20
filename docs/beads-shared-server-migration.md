@@ -316,12 +316,21 @@ workspacegate: ~/.beads/shared-server/dolt.gate.lock (exclusive mode) held by an
 **누가 쥐고 있는지 찾는 법** — 읽기 전용이다:
 
 ```
-grep dolt.gate.lock /proc/locks        # 6번째 필드가 major:minor:inode (16진)
-ls -l /proc/<pid>/cmdline              # 5번째 필드(pid)의 정체
+grep dolt.gate.lock /proc/locks        # 6번째 필드 = 장치(16진 2개) : inode(10진)
+tr '\0' ' ' < /proc/<pid>/cmdline       # 5번째 필드(pid)의 정체
 ```
 
-`/proc/locks` 의 6번째 필드를 10진수로 만들면 같은 파일을 가리키면서도 아무것도
-찾지 못한다. 그러면 「홀더 없음」이라는 틀린 답이 나온다.
+**6번째 필드의 진법이 갈린다.** 장치 major/minor 는 16진, inode 는 **10진**이다.
+실측(2026-11-21):
+
+```
+st_ino = 7021863            (16진으로 쓰면 6b2527)
+커널이 찍는 값 : 08:30:7021863
+```
+
+inode 까지 16진으로 만들면 같은 파일을 가리키면서도 아무것도 찾지 못하고,
+「홀더 없음」이라는 틀린 답이 나온다. 이 문서의 첫 판과 코드의 첫 판이 함께 그
+실수를 했다 — 픽스처도 코드와 같은 형식으로 손수 만들었기 때문에 시험은 초록이었다.
 
 `proxy.lock` 은 **다른 락**이다. 이 게이트와 무관하다.
 
@@ -356,8 +365,13 @@ ls -l /proc/<pid>/cmdline              # 5번째 필드(pid)의 정체
    원인 중 claunch 가 없앨 수 있는 유일한 몫이다.
 4. **bounded retry.** 6회 / 180초 상한. 같은 홀더 집합이 3회 연속 거절하면
    상주 홀더로 판단해 일찍 멈춘다.
-5. **resume.** `finally` 에서 무조건. 성공·거절·예외 셋 다.
-6. **남의 것은 죽이지 않는다.** 다른 세션의 `bd list` 는 우리 것이 아니다.
+5. **resume.** `finally` 에서 무조건. 성공·거절·예외 셋 다. `pause_all()` 도
+   `try` 안에 있다 — pause 도중 실패해도 이미 내려간 serve 를 다시 올린다.
+6. **창에 TTL(300초).** pause 와 resume 은 서로 다른 요청이다. 그 사이에 CLI 가
+   죽으면(SIGKILL, 셸 종료) 창을 닫을 것이 없으므로, TTL 이 지나면 스스로 열리고
+   로그 한 줄을 남긴다. 그렇지 않으면 모든 shared-server 보드 읽기가 데몬 재기동까지
+   멈춘다.
+7. **남의 것은 죽이지 않는다.** 다른 세션의 `bd list` 는 우리 것이 아니다.
    거절 문면이 본 홀더(pid + cmd)를 이름으로 적는다.
 
 CLI(이관 실행기, `claunch beads init`)는 데몬 API 로 pause/resume 을 부른다

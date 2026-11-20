@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from typing import List, Optional
 from pathlib import Path
 
 import pytest
@@ -59,18 +60,40 @@ def _lockfile(tmp_path: Path) -> Path:
     return path
 
 
-def _locks_file(tmp_path: Path, path: Path, holders) -> Path:
-    """A ``/proc/locks`` image naming ``path``'s inode, as the kernel would.
+#: One VERBATIM line from this machine's ``/proc/locks``, held 2026-11-21
+#: while a real ``flock -s`` was taken on a temp file::
+#:
+#:     FLOCK  ADVISORY  READ 1681722 08:30:7021863 0 EOF
+#:
+#: The field this module reads is the sixth. It is copied, not formatted,
+#: because the first fixture formatted it itself with the same wrong base as
+#: the code -- both were hex for the inode, the kernel's is decimal, and the
+#: pair agreed with each other while agreeing with nothing real. A fixture
+#: built by the function under test proves only that it is self-consistent.
+KERNEL_LINE = "327: FLOCK  ADVISORY  READ {pid} {ident} 0 EOF"
 
-    ``holders`` is ``[(pid, mode), ...]``. A pid of ``0`` writes a line whose
-    process is gone (no ``/proc/0/cmdline``), which is the short-lived case.
+
+def _kernel_ident(st: os.stat_result) -> str:
+    """What the kernel WOULD print for ``st``: hex dev, decimal inode."""
+    return "%02x:%02x:%d" % (os.major(st.st_dev), os.minor(st.st_dev),
+                             st.st_ino)
+
+
+def _locks_file(tmp_path: Path, path: Path, holders) -> Path:
+    """A ``/proc/locks`` image naming ``path``'s inode, in the kernel's format.
+
+    ``holders`` is ``[(pid, mode), ...]``. A pid that does not exist writes a
+    line whose process is gone (no ``/proc/<pid>/cmdline``), which is the
+    short-lived case. The identity is built to the kernel's own spelling and
+    the line keeps the kernel's own shape, so a code change that drifts from
+    either one fails here instead of agreeing with the fixture.
     """
-    st = os.stat(path)
-    ident = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino:x}"
+    ident = _kernel_ident(os.stat(path))
     lines = []
     for n, (pid, mode) in enumerate(holders, start=1):
-        lines.append(
-            f"{n}: FLOCK  ADVISORY  {mode} {pid} {ident} 0 EOF\n")
+        line = KERNEL_LINE.format(pid=pid, ident=ident)
+        head, rest = line.split(" FLOCK", 1)
+        lines.append(f"{n}: FLOCK{rest}\n")
     out = tmp_path / "locks"
     out.write_text("".join(lines))
     return out
@@ -117,26 +140,78 @@ def _run(attempt, *, holder_lines=(), tmp_path=None, **kw):
 # --------------------------------------------------------------------------- #
 # the holder reader
 # --------------------------------------------------------------------------- #
-def test_the_holder_reader_matches_the_hex_dev_and_inode(tmp_path):
-    lock = _lockfile(tmp_path)
-    locks = _locks_file(tmp_path, lock, [(4242, "READ")])
-    found = beads_gate.holders(lock, locks=locks)
-    assert [h.pid for h in found] == [4242]
-    assert found[0].mode == "READ"
+POSIX = os.name != "nt"
 
 
-def test_a_decimal_device_would_match_nothing(tmp_path):
-    """The control for the test above: the same file, a decimal device.
+@pytest.mark.skipif(not POSIX, reason="/proc/locks is the Linux holder source")
+def test_the_holder_reader_finds_a_real_flock_on_a_real_file(tmp_path):
+    """**No fixture.** A real ``flock -s`` on a real file, read from the real
+    ``/proc/locks``, must come back with our own pid.
 
-    Without this, the hex formatting could be wrong and the reader would
-    still look right on a machine where the two happen to agree.
+    This is the test the first version did not have, and its absence is why
+    the inode base bug shipped: the fixture was built by the same wrong
+    format as the code, so the pair was self-consistent and green while the
+    module found zero holders on every real lock. Checked against the kernel
+    itself, a wrong format cannot hide.
     """
-    lock = _lockfile(tmp_path)
-    st = os.stat(lock)
-    decimal = f"{st.st_dev}:{st.st_dev}:{st.st_ino}"
-    locks = tmp_path / "locks-dec"
-    locks.write_text(f"1: FLOCK  ADVISORY  READ 4242 {decimal} 0 EOF\n")
-    assert beads_gate.holders(lock, locks=locks) == []
+    import subprocess
+    import time
+
+    lock = tmp_path / "real.lock"
+    lock.write_text("")
+    child = subprocess.Popen(["flock", "-s", str(lock), "sleep", "10"])
+    try:
+        deadline = time.time() + 5.0
+        found = []
+        while time.time() < deadline:
+            found = beads_gate.holders(lock)
+            if found:
+                break
+            time.sleep(0.05)
+        assert found, "a real shared flock was held and no holder was found"
+        assert [h.pid for h in found] == [child.pid]
+        assert found[0].mode == "READ"
+        assert found[0].command, "a live holder's cmdline must be readable"
+    finally:
+        child.kill()
+        child.wait(timeout=5)
+
+
+@pytest.mark.skipif(not POSIX, reason="/proc/locks is the Linux holder source")
+def test_the_lock_identity_is_hex_dev_and_decimal_inode(tmp_path):
+    """The base split, measured against the kernel's own line for the file.
+
+    Read from ``/proc/locks`` rather than computed twice: the whole failure
+    was a format the code and its fixture agreed on and the kernel did not.
+    """
+    import subprocess
+    import time
+
+    lock = tmp_path / "id.lock"
+    lock.write_text("")
+    child = subprocess.Popen(["flock", "-s", str(lock), "sleep", "10"])
+    try:
+        ident = beads_gate.lock_ident(lock)
+        st = os.stat(lock)
+        assert ident == "%02x:%02x:%d" % (
+            os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+        deadline = time.time() + 5.0
+        line = ""
+        while time.time() < deadline:
+            for raw in open("/proc/locks"):
+                parts = raw.split()
+                if len(parts) > 5 and parts[4] == str(child.pid):
+                    line = raw
+                    break
+            if line:
+                break
+            time.sleep(0.05)
+        assert line, "the kernel never printed our flock"
+        assert line.split()[5] == ident, (
+            f"the module builds {ident}; the kernel printed {line.split()[5]}")
+    finally:
+        child.kill()
+        child.wait(timeout=5)
 
 
 def test_a_holder_that_exited_is_still_reported(tmp_path):
@@ -300,7 +375,10 @@ def test_resume_runs_when_the_attempt_raises():
 def test_resume_runs_after_a_successful_init(tmp_path):
     pauser = Recorder()
     result, _ = _run(lambda: (0, "ok", ""), tmp_path=tmp_path, pauser=pauser)
-    assert result == (0, "ok", "")
+    # The exit code and stdout are the init's own; stderr carries the note
+    # about what the window did (F4), so compare the first two fields.
+    assert result[0] == 0
+    assert result[1] == "ok"
     assert pauser.resumed == 1
 
 
@@ -697,3 +775,171 @@ def test_the_drain_is_left_even_when_the_read_raises(tmp_path):
     asyncio.run(run())
     assert drain.entered == 1
     assert drain.left == 1
+
+
+# --------------------------------------------------------------------------- #
+# F2 -- a pause that raises part-way is undone
+# --------------------------------------------------------------------------- #
+class _RaisingPauser:
+    """Stops two boards, then raises, as `ServePauser.pause_all` can."""
+
+    def __init__(self) -> None:
+        self.stopped: List[str] = []
+        self.rolled_back: Optional[List[str]] = None
+
+    def pause_all(self):
+        self.stopped.append("alpha")
+        self.stopped.append("beta")
+        raise RuntimeError("serve manager blew up on board gamma")
+
+    def resume(self, token):
+        self.rolled_back = list(token.boards)
+
+
+def test_a_pause_that_raises_does_not_leave_serves_stopped():
+    """The reviewer's F2: `pause_all()` used to sit above the `try`, so a
+    raise left every serve it had stopped down with nothing to restart them.
+
+    Two things have to hold, and the second is the one this module owns:
+    the failure still reaches the caller, and the rollback happens.
+    """
+    from claude_launcher.daemon import bd_serve
+
+    class Boom:
+        def state(self, board):
+            from claude_launcher.daemon.bd_serve import ServeState
+
+            return ServeState(board=board, state="running",
+                              url=f"http://127.0.0.1:1/{board}")
+
+        def pause(self, board):
+            paused.append(board)
+            if board == "beta":
+                raise RuntimeError("cannot stop beta")
+
+        def resume(self, board):
+            resumed.append(board)
+
+    paused: List[str] = []
+    resumed: List[str] = []
+    refs = [
+        beads_db.BoardRef(name=n, db=f"/tmp/{n}/.beads/beads.db",
+                          root=f"/tmp/{n}")
+        for n in ("alpha", "beta", "gamma")
+    ]
+
+    class FakeSettings:
+        pass
+
+    import claude_launcher.beads_db as bdb
+    orig = bdb.bd_serve_url
+    orig_listing = bdb.listing
+    bdb.bd_serve_url = lambda name: f"http://127.0.0.1:1/{name}"
+    try:
+        pauser = bd_serve.ServePauser(Boom(), boards=lambda: refs)
+        with pytest.raises(RuntimeError):
+            pauser.pause_all()
+    finally:
+        bdb.bd_serve_url = orig
+    # beta raised; alpha was already stopped and MUST be started again.
+    # beta is on the rollback list too, on purpose: `pause` raised MID-call,
+    # so whether it stopped anything is unknown, and `resume` on a still-
+    # running board adopts it rather than duplicating it.
+    assert paused == ["alpha", "beta"]
+    assert resumed == ["alpha", "beta"]
+
+
+def test_run_init_still_raises_when_the_pause_raises():
+    with pytest.raises(RuntimeError):
+        beads_gate.run_init(lambda: (0, "", ""), pauser=_RaisingPauser(),
+                            lock_path=None)
+
+
+# --------------------------------------------------------------------------- #
+# F3 -- a window nobody closes opens itself
+# --------------------------------------------------------------------------- #
+def test_a_window_left_open_expires_and_admits_reads_again():
+    """The reviewer's F3: a CLI killed between pause and resume left the
+    drain shut forever, stopping every shared-server read in the daemon
+    until a restart."""
+    now = {"t": 0.0}
+
+    async def scenario():
+        drain = beads_gate.BoardDrain(ttl=10.0, clock=lambda: now["t"])
+        await drain.close(timeout=0.1)
+        assert drain.paused
+        now["t"] = 11.0                     # the resume never arrived
+        await asyncio.wait_for(drain.enter(), timeout=1.0)
+        assert drain.inflight == 1
+        # Expiry OPENS the window, so the next read is admitted at once.
+        assert drain.paused is False
+
+    asyncio.run(scenario())
+
+
+def test_a_window_still_within_its_ttl_keeps_parking():
+    """The control: before the TTL the door is still shut."""
+    now = {"t": 0.0}
+
+    async def scenario():
+        drain = beads_gate.BoardDrain(ttl=100.0, clock=lambda: now["t"])
+        await drain.close(timeout=0.1)
+        now["t"] = 1.0
+        park = asyncio.ensure_future(drain.enter())
+        await asyncio.sleep(0.05)
+        assert not park.done()
+        drain.reopen()
+        await asyncio.wait_for(park, timeout=1.0)
+
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# F4 -- the output says whether anything was paused
+# --------------------------------------------------------------------------- #
+def test_a_refusal_says_nothing_was_paused_when_there_was_no_daemon(tmp_path):
+    """The SCOPE requires this sentence and the first version never printed
+    it: `why` was carried in the token and read by nobody."""
+    with pytest.raises(beads_gate.GateRefused) as caught:
+        _run(lambda: (1, "", REFUSAL), tries=1, tmp_path=tmp_path,
+             pauser=beads_gate.NoDaemonPauser())
+    assert "nothing was paused" in str(caught.value)
+
+
+def test_a_refusal_names_the_serves_it_paused(tmp_path):
+    pauser = Recorder(boards=("alpha", "beta"))
+    with pytest.raises(beads_gate.GateRefused) as caught:
+        _run(lambda: (1, "", REFUSAL), tries=1, tmp_path=tmp_path,
+             pauser=pauser)
+    message = str(caught.value)
+    assert "paused 2 serve(s)" in message
+    assert "alpha" in message
+
+
+def test_a_successful_init_s_silence_about_the_pause_is_not_silence(tmp_path):
+    """A success carries the note too, on stderr, where the operator reads it."""
+    pauser = beads_gate.NoDaemonPauser()
+    result, _ = _run(lambda: (0, "made", ""), tmp_path=tmp_path, pauser=pauser)
+    assert "nothing was paused" in result[2]
+
+
+def test_the_refusal_wording_is_pinned():
+    """The reword for the single-writer guard narrowed an assertion once; the
+    operator-facing sentence is what a refusal is worth, so pin the whole
+    shape rather than one fragment of it.
+
+    The lock's PATH contains the hyphenated directory name, and that is
+    fine -- it comes from ``gate_path()`` at runtime, not from a literal
+    bound to a name, so the single-writer guard has nothing to read.
+    """
+    with pytest.raises(beads_gate.GateRefused) as caught:
+        beads_gate.run_init(
+            lambda: (1, "", REFUSAL), pauser=beads_gate.NoDaemonPauser(),
+            lock_path=None, tries=1, abort_after=99, sleep=lambda _s: None)
+    message = str(caught.value)
+    assert message.startswith(
+        "the gate for this shared board's init stayed held after 1 attempt(s)")
+    assert "Holders: no holder visible." in message
+    assert f"The gate is {beads_gate.GATE_NAME}" in message or \
+        str(beads_gate.gate_path()) in message
+    assert "a holder claunch does not own is not ours to stop" in message
