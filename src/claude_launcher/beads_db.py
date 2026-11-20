@@ -167,14 +167,58 @@ class BoardRef:
         return Path(self.root)
 
     def exists(self) -> bool:
-        """Whether this board's database is on disk.
+        """Whether this board is there -- asked of the mode's own record,
+        not of a file layout.
 
-        Two layouts answer yes: ``br``'s single ``beads.db`` file, and
-        ``bd``'s ``embeddeddolt`` directory beside it (:data:`DOLT_DIR_NAME`).
-        Recognizing only the file is what made every ``bd`` board read as
-        absent -- and "absent" is the branch that CREATES a board.
+        **The layout is not the answer.** bd has made three shapes on this
+        machine and they do not share a marker (all measured 2026-11-20):
+
+        * br era: a ``beads.db`` FILE;
+        * embedded Dolt: an ``embeddeddolt`` DIRECTORY
+          (:data:`DOLT_DIR_NAME`), no ``beads.db`` file;
+        * a ``--server --server-port N`` board: a ``beads.db`` DIRECTORY
+          plus ``dolt-server.port``, no ``embeddeddolt``;
+        * a SHARED-SERVER board -- the migration's actual target -- has
+          NONE of those: ``.beads/`` holds only ``README.md``,
+          ``config.yaml``, ``hooks/`` and ``metadata.json``, because the
+          database lives on the machine's server and not in this directory.
+
+        A predicate written against layouts keeps missing one; the fourth
+        was missed by the fix to the third, in the same session. So the
+        question is asked of the CANON instead: ``metadata.json``'s
+        ``dolt_mode`` and ``config.yaml``'s ``dolt.shared-server`` -- the
+        same two files :func:`beads_service.write_board_mode` writes and
+        :func:`beads_service.board_board_mode` reads. A board is there when
+        that answer is anything but embedded, or when one of the two
+        layouts that keep their data here exists.
+
+        **The empty husk still reads as absent.** A refused ``bd init``
+        leaves an empty ``beads.db`` DIRECTORY; the canon says embedded and
+        no layout marker is present, so this stays False and the retry is
+        not refused as "already there".
         """
-        return Path(self.db).is_file() or self.dolt_dir().is_dir()
+        db = Path(self.db)
+        if db.is_file() or self.dolt_dir().is_dir():
+            return True
+        if db.is_dir() and self.server_marker().exists():
+            return True
+        # The canon: a board whose database lives on a server has no local
+        # layout to look at.
+        from . import beads_service
+
+        return beads_service.board_board_mode(db.parent) != (
+            beads_service.BOARD_EMBEDDED)
+
+    def server_marker(self) -> Path:
+        """Where bd records a server-mode board's port.
+
+        ``<beads dir>/dolt-server.port``. Written by bd when a board reads
+        through a Dolt server; its presence is what makes the ``beads.db``
+        DIRECTORY a board rather than an empty husk. A refused ``bd init``
+        leaves precisely that empty directory, and the difference between
+        the two is this file.
+        """
+        return Path(self.db).parent / "dolt-server.port"
 
     def dolt_dir(self) -> Path:
         """Where ``bd`` keeps this board's Dolt database, whether or not it
@@ -598,8 +642,12 @@ def pick_default_root(candidates: Iterable[Optional[Path]]) -> Optional[Path]:
     empty board as the home of everything filed so far.
     """
     for root in candidates:
-        if root is not None and default_db_for(Path(root)).is_file():
-            return Path(root)
+        if root is not None:
+            candidate = BoardRef(
+                name=Path(root).name, db=str(default_db_for(Path(root))),
+                root=str(root), workspace=str(root))
+            if candidate.exists():
+                return Path(root)
     return None
 
 

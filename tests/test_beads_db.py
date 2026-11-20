@@ -944,3 +944,165 @@ def test_the_command_line_runner_reads_utf8_output_whole():
 
     assert rc == 0
     assert out == "보드를 만들었다"
+
+
+# --------------------------------------------------------------------------- #
+# a board migrated to a Dolt server is a board (claunch-d4z32)
+# --------------------------------------------------------------------------- #
+def _server_mode_board(beads, *, port_file=True):
+    """The shape a migrated board has, measured on bd 1.3.4 (2026-11-20).
+
+    ``beads.db`` is a DIRECTORY, there is no ``embeddeddolt``, and
+    ``dolt-server.port`` records the port. Nothing about it looks like either
+    of the two layouts this module used to know.
+    """
+    beads.mkdir(parents=True, exist_ok=True)
+    (beads / "beads.db").mkdir()
+    if port_file:
+        (beads / "dolt-server.port").write_text("3308\n", encoding="utf-8")
+        mode = "server"
+    else:
+        # A hull is a REFUSED init: metadata never got its mode written, or
+        # still says embedded. Writing "server" here would make the canon
+        # (rightly) call it a board and this fixture would be testing the
+        # wrong thing -- it was, when the canon branch landed.
+        mode = "embedded"
+    (beads / "metadata.json").write_text(
+        '{"dolt_mode": "%s", "dolt_server_port": 3308}' % mode,
+        encoding="utf-8")
+    return beads
+
+
+def test_a_migrated_server_board_is_present(ws):
+    """**Measured failure, not a hypothetical.**
+
+    After a board is migrated to a Dolt server, ``beads.db`` is a directory
+    and ``embeddeddolt`` does not exist, so the two layouts this predicate
+    knew both answered False. ``False`` is the branch that CREATES a board,
+    so ``claunch beads list`` refused a board ``bd`` reads fine with "start
+    one at the repository root".
+    """
+    root = Path(ws["outer"].path)
+    beads = _server_mode_board(root / ".beads")
+    assert (beads / "beads.db").is_dir()
+    assert not (beads / "embeddeddolt").exists()
+    assert beads_db.workspace_ref(ws["outer"]).exists() is True
+
+
+def test_a_migrated_server_board_is_not_created_again(ws):
+    """The consequence the parent's brief named: the first ``claunch beads``
+    against a migrated workspace must not mint a new board over it."""
+    root = Path(ws["outer"].path)
+    _server_mode_board(root / ".beads")
+    ref = beads_db.workspace_ref(ws["outer"])
+    seen = []
+    cli_beads.create_board(
+        ref, lambda argv, cwd: (seen.append(argv), (0, "", ""))[1])
+    assert seen == [], f"a board was created over a migrated one: {seen}"
+
+
+def test_the_empty_husk_a_refused_init_leaves_is_not_a_board(ws):
+    """The other side of the same test: ``beads.db`` as an EMPTY directory,
+    with no port file, is what a failed ``bd init`` leaves -- and it must
+    keep reading as absent, or the retry that would fix it is refused as
+    "board already there"."""
+    root = Path(ws["outer"].path)
+    beads = _server_mode_board(root / ".beads", port_file=False)
+    assert (beads / "beads.db").is_dir()
+    assert beads_db.workspace_ref(ws["outer"]).exists() is False
+
+
+def test_the_cli_finds_a_migrated_board_and_reads_it(ws, monkeypatch, capsys):
+    """Through ``cli_beads.run`` -- the path a session actually takes.
+
+    This is the assertion the brief asked for: "claunch finds the board and
+    does not create it". It failed before the fix with ``no board at ... --
+    start one at the repository root``.
+    """
+    root = Path(ws["outer"].path)
+    _server_mode_board(root / ".beads")
+    ran = []
+
+    class _Done:
+        returncode = 0
+        stdout = "[]"
+        stderr = ""
+
+    def fake_run(argv, **kwargs):
+        ran.append(list(argv))
+        return _Done()
+
+    # ``run()`` forks ``subprocess.run`` DIRECTLY (it needs the caller's
+    # stdio), not through ``_subprocess_runner`` -- so the seam to replace is
+    # this one. Measured: patching the other let the real bd run and try to
+    # dial 3308.
+    monkeypatch.setattr(cli_beads.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli_beads.shutil, "which", lambda name: "/usr/bin/bd")
+    assert cli_beads.run(["list", "--json"], cwd=str(root)) == 0
+    assert ran, "the board was never read"
+    assert not any("init" in a for a in ran), f"a board was created: {ran}"
+
+
+def _shared_server_board(beads):
+    """The shape the migration actually TARGETS -- and the one the first fix
+    to ``exists()`` still missed.
+
+    Measured on this machine (bd 1.3.4, 2026-11-20), a shared-server board's
+    ``.beads/`` holds ``README.md``, ``config.yaml``, ``hooks/`` and
+    ``metadata.json`` and nothing else: there is no ``beads.db`` (file OR
+    directory), no ``dolt-server.port`` and no ``embeddeddolt``, because the
+    database lives on the machine's shared server.
+
+    The earlier fix keyed on ``beads.db`` being a directory with a port
+    file, which is the ``--server --server-port N`` shape -- the one claunch
+    FORBIDS on its own creation paths. So the tests passed while the real
+    target read as absent.
+    """
+    beads.mkdir(parents=True, exist_ok=True)
+    (beads / "metadata.json").write_text(
+        '{"dolt_mode": "server", "dolt_database": "gds6"}', encoding="utf-8")
+    (beads / "config.yaml").write_text(
+        "dolt:\n    shared-server: true\n", encoding="utf-8")
+    (beads / "hooks").mkdir()
+    return beads
+
+
+def test_a_shared_server_board_is_present_with_no_local_layout(ws):
+    """The migration's actual destination: no ``beads.db``, no ``embeddeddolt``."""
+    root = Path(ws["outer"].path)
+    beads = _shared_server_board(root / ".beads")
+    assert not (beads / "beads.db").exists()
+    assert not (beads / "embeddeddolt").exists()
+    assert not (beads / "dolt-server.port").exists()
+    assert beads_db.workspace_ref(ws["outer"]).exists() is True
+
+
+def test_the_cli_does_not_call_a_shared_server_board_absent(ws, monkeypatch):
+    """``cli_beads.run`` must not take the "no board -- create one" branch.
+
+    A connection failure is FINE here -- the server is not running in this
+    test. What must not happen is the refusal that tells the operator to
+    create a board over one that already exists on a server.
+    """
+    root = Path(ws["outer"].path)
+    _shared_server_board(root / ".beads")
+    ran = []
+
+    class _Done:
+        returncode = 1
+        stdout = ""
+        stderr = "Error: failed to open database: Dolt server unreachable"
+
+    def fake_run(argv, **kwargs):
+        ran.append(list(argv))
+        return _Done()
+
+    monkeypatch.setattr(cli_beads.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli_beads.shutil, "which", lambda name: "/usr/bin/bd")
+    # It may return non-zero (the server is down); it must not RAISE the
+    # no-board error, which is the branch that creates a board.
+    try:
+        cli_beads.run(["list", "--json"], cwd=str(root))
+    except cli_beads.BeadsError as exc:
+        assert "no board at" not in str(exc), exc
+    assert not any("init" in a for a in ran), f"a board was created: {ran}"

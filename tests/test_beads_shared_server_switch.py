@@ -418,7 +418,15 @@ def test_a_server_board_under_a_live_switch_says_nothing(tmp_path, capsys):
     root.mkdir(parents=True)
     beads = Path(root) / ".beads"
     beads.mkdir(parents=True)
+    # BOTH files: a board genuinely on the shared server since claunch-d4z32.
+    # This fixture used to write metadata alone -- which is a MISMATCH, and
+    # the test passed only because `exists()` then said False, so
+    # `create_board` took the creation path and the warning branch never ran.
+    # Fixing `exists()` turned the warning on and showed the fixture was
+    # never describing the board the test names.
     (beads / "metadata.json").write_text(json.dumps({"dolt_mode": "server"}))
+    (beads / "config.yaml").write_text(
+        "dolt:\n    shared-server: true\n", encoding="utf-8")
     ref = beads_db.BoardRef(
         name="on-server", db=str(beads / "beads.db"),
         root=str(root), workspace=str(root))

@@ -1582,7 +1582,12 @@ def resolve(cwd: Optional[str] = None) -> Optional[beads_db.BoardRef]:
     root = repo_root(here)
     if root is not None:
         beads_dir = root / BEADS_DIR
-        if (beads_dir / DB_NAME).is_file() or (beads_dir / JSONL_NAME).is_file():
+        # ``plain_ref(root).exists()`` and not a bare DB_NAME file check: a
+        # board migrated to a Dolt server has ``beads.db`` as a DIRECTORY and
+        # no ``embeddeddolt`` (measured 2026-11-20), so the file test said
+        # "no board" about a board ``bd`` reads fine.
+        if (beads_db.plain_ref(root).exists()
+                or (beads_dir / JSONL_NAME).is_file()):
             return beads_db.plain_ref(root)
     fallback = beads_db.default_ref(root)
     if fallback is not None and beads_db.within(here, fallback.root):
