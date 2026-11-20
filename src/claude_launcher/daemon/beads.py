@@ -2959,8 +2959,10 @@ class Board:
         if hit and now - hit[0] < CACHE_TTL:
             return hit[1]
         data = await self.br(root, ["list", "--all", "--limit", "0"])
-        rows = data.get("issues") if isinstance(data, dict) else data
-        rows = [r for r in (rows or []) if isinstance(r, dict)]
+        # All three envelopes: a bare array (local bd/br), ``{"issues": ...}``
+        # or bd serve's ``{"items": ...}``. Reading only ``issues`` here
+        # answered an empty board over HTTP, which is the shape ③ fixes.
+        rows = _envelope_rows(data)
         self._cache[key] = (now, rows)
         return rows
 
@@ -3071,11 +3073,14 @@ class Board:
             args.append("--status=" + ",".join(wanted))
         _ = offset  # applied locally below; see the --offset note above
         data = await self.br(root, args)
-        rows = data.get("issues") if isinstance(data, dict) else data
-        rows = [r for r in (rows or []) if isinstance(r, dict)]
+        # ``total`` lives OUTSIDE the envelope in bd serve's page
+        # (``{"items": [...], "has_more": …}`` has no total at all, but a
+        # paginated bd answer carries it beside the rows). Read it before
+        # unwrapping, or it is lost.
         total = data.get("total") if isinstance(data, dict) else None
         if not isinstance(total, int):
             total = None
+        rows = _envelope_rows(data)
         if priority is not None:
             rows = [r for r in rows if r.get("priority") == priority]
         if wanted:
@@ -3623,8 +3628,10 @@ class Board:
         data = await self.br(
             root, ["search", query, "--all", "--limit", str(limit)],
         )
-        rows = data.get("issues") if isinstance(data, dict) else data
-        rows = [r for r in (rows or []) if isinstance(r, dict)]
+        # Unreachable today (a remote board answers ``search`` with
+        # ``RemoteUnsupported`` before a reader sees it), fixed anyway: the
+        # same envelope defect is latent on this path.
+        rows = _envelope_rows(data)
         self._text_searches[key] = (now, rows)
         return rows
 

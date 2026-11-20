@@ -1,13 +1,14 @@
-"""Reproduction only (claunch-dxo7j step ③ investigation) — NOT a fix.
+"""The three listing readers accept every envelope a producer emits (③).
 
-The three sites that read a listing by hand -- ``Board.issues``,
-``Board.issue_page`` and ``Board.text_search`` -- do
+The three sites that read a listing -- ``Board.issues``,
+``Board.issue_page`` and ``Board.text_search`` -- used to do
 
     rows = data.get("issues") if isinstance(data, dict) else data
 
-instead of :func:`beads_mod._envelope_rows`, which already accepts the third
-envelope ``{"items": [...]}``. Question this module answers, and nothing else:
-does that third envelope ever ARRIVE today?
+by hand, which reads the local envelopes (a bare array from ``bd list``,
+``{"issues": [...]}`` from ``br list``) and silently answers an EMPTY LIST
+for the third one, ``bd serve``'s ``{"items": [...]}``. They now call
+:func:`beads_mod._envelope_rows`, the one function that knows all three.
 
 Two producers exist, and they answer differently:
 
@@ -23,15 +24,16 @@ Two producers exist, and they answer differently:
 machine is LOCAL. ``.claunch.yaml`` declares ``beads.boards =
 ['claunch-default']`` and has no ``beads.remote`` key, and
 :meth:`beads_mod.Board.backend_for` returns the local backend whenever
-``_remote_for(name)`` is empty. So the ``items`` envelope cannot arrive on
-this machine at all.
+``_remote_for(name)`` is empty. So before this fix the ``items`` envelope
+could not arrive on this machine at all -- the defect was latent and would
+have surfaced on **the day a board is first declared remote**, which is
+exactly what this issue builds. That is why the envelope fix lands BEFORE
+remote access is switched on.
 
-The accurate sentence is therefore **"the day a board is first declared
-remote"**, not "today". That day is exactly what this issue builds, which is
-why the envelope fix has to land BEFORE remote access is switched on.
-
-Every assertion below pins CURRENT behaviour, so this module goes red the
-moment the fix lands -- it is evidence, not a guard.
+``issue_page``'s ``total`` has a SECOND wall this module still measures:
+``bd serve``'s page has ``has_more`` and ``next_cursor``, no total, so the
+page falls back to ``bd count``, whose remote mapping does not exist. Rows
+now paint; the page numbering stays unknown until that decision is made.
 """
 
 from __future__ import annotations
@@ -172,41 +174,42 @@ def test_the_remote_backend_hands_bd_serves_items_envelope_through(
     assert body["op"] == "list"
 
 
-def test_issues_answers_an_empty_list_for_the_items_envelope(
+def test_issues_reaches_the_row_in_bd_serves_items_envelope(
         tmp_path, monkeypatch):
-    """``Board.issues`` -- the DEFECT. One row in, nothing out, no error.
+    """``Board.issues`` -- the defect ③ fixed, and what it cost when it bit.
 
-    The consequence the day a board is declared remote: it reaches ``bd
-    serve`` through the relay, gets painted empty on the dashboard, and no
-    caller can tell it from a board with no issues. ``_envelope_rows``
-    returns the row; the hand-written ``data.get("issues")`` does not.
+    Before the fix this answered ``[]`` for a one-row board: the dashboard
+    would have painted a remote board empty and no caller could tell it from
+    a board with no issues. ``_envelope_rows`` returns the row; the
+    hand-written ``data.get("issues")`` did not.
     """
     board, _link = _remote_board(tmp_path, monkeypatch, BD_SERVE_LIST)
     rows = asyncio.run(board.issues(tmp_path))
-    assert rows == [], (
-        "if this fails the defect is FIXED -- remove this module and keep a "
-        "guard for the real behaviour"
-    )
-    # and the reader that was already there reads the same body correctly:
+    assert [r["id"] for r in rows] == ["x-1"]
+    # and the reader both paths now share reads the other envelopes too:
     assert [r["id"] for r in beads_mod._envelope_rows(BD_SERVE_LIST)] == ["x-1"]
+    assert [r["id"] for r in beads_mod._envelope_rows({"issues": [{"id": "x-1"}]})]
+    assert [r["id"] for r in beads_mod._envelope_rows([{"id": "x-1"}])]
 
 
-def test_the_page_answers_no_rows_and_no_total_for_the_items_envelope(
+def test_the_page_paints_the_items_envelope_and_still_lacks_a_total(
         tmp_path, monkeypatch):
-    """``Board.issue_page`` -- the same defect, plus a lost continuation.
+    """``Board.issue_page`` -- rows fixed, ``total`` still unknown.
 
-    ``bd serve`` puts ``has_more`` beside ``items``; this reader looks for
-    ``total`` and finds nothing, so the page control loses both the rows and
-    the count. Both are inside the hand-written read, not the envelope.
+    ``bd serve`` puts ``has_more`` beside ``items`` and no total at all
+    (``apigen.IssuesPage{Items, HasMore, NextCursor}``). Before the fix BOTH
+    the rows and the count were empty, because one hand-written read did
+    both. The rows are fixed; the total has a second wall of its own --
+    see :func:`test_the_page_total_has_a_second_wall_beside_the_envelope`.
     """
     board, _link = _remote_board(tmp_path, monkeypatch, BD_SERVE_LIST)
     page, has_more, total = asyncio.run(board.issue_page(tmp_path, limit=50))
-    assert page == []
+    assert [r["id"] for r in page] == ["x-1"]
     assert has_more is False
     assert total is None
 
 
-def test_fixing_the_envelope_alone_still_leaves_total_unknown(
+def test_the_page_total_has_a_second_wall_beside_the_envelope(
         tmp_path, monkeypatch):
     """The SECOND wall behind ``total``, and it is not the envelope.
 
@@ -219,10 +222,10 @@ def test_fixing_the_envelope_alone_still_leaves_total_unknown(
 
     So the repair order is three steps, not one:
 
-    1. the envelope (``data.get("issues")`` -> ``_envelope_rows``);
+    1. the envelope (``data.get("issues")`` -> ``_envelope_rows``) -- done;
     2. ``count`` gets a remote mapping, OR the page gives up its total --
-       a decision, not a repair; ``bd serve`` does not put a total in the list
-       envelope (``apigen.IssuesPage{Items, HasMore, NextCursor}``);
+       a decision, not a repair; ``bd serve`` answers ``next_cursor`` instead
+       of a count in the list envelope;
     3. only then switch remote boards on.
 
     Doing 1 and then 3 paints rows with no page numbering.
@@ -247,13 +250,27 @@ def test_text_search_refuses_the_remote_command_before_a_reader_sees_it(
 
     ``RemoteBackend._operation`` has no mapping for ``search``, so a remote
     text search raises :class:`RemoteUnsupported` instead of answering ``[]``.
-    That makes the third site a latent defect only: nothing reaches its
-    ``data.get("issues")`` through the remote path today.
+    That made the third site latent only: no remote body ever reached its
+    reader. The reader was fixed with the other two anyway (same defect,
+    same one function), and this pins the reason it cannot be exercised over
+    the remote path today.
     """
     board, link = _remote_board(tmp_path, monkeypatch, BD_SERVE_LIST)
     with pytest.raises(beads_mod.RemoteUnsupported):
         asyncio.run(board.text_search(tmp_path, "one"))
     assert not link.calls, "the refusal happens before any request is made"
+
+
+def test_text_search_reads_the_items_envelope_on_a_local_answer(tmp_path):
+    """The third site's reader, exercised where it IS reachable.
+
+    Driven through the LOCAL backend so the ``{"items": [...]}`` body really
+    arrives at ``text_search``'s reader. This is the assertion the remote
+    refusal above cannot make.
+    """
+    board = _local_board(tmp_path, json.dumps(BD_SERVE_LIST))
+    rows = asyncio.run(board.text_search(tmp_path, "one"))
+    assert [r["id"] for r in rows] == ["x-1"]
 
 
 # --------------------------------------------------------------------------- #
