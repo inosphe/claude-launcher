@@ -2607,6 +2607,24 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
 
 
 def _cmd(args: argparse.Namespace) -> int:
+    # ``claunch beads service`` is the one verb under ``beads`` that is NOT
+    # forwarded to br: this command hands every other word to ``bd`` as-is
+    # (``args`` is a REMAINDER), so a subparser cannot sit beside it without
+    # swallowing br's own verbs. Dispatch on the first word instead -- and
+    # only for the exact word, so a board whose br grew a ``service`` verb
+    # later is reached with ``--`` like any other collision.
+    words = list(args.args)
+    if words[:1] == ["service"]:
+        from . import beads_service
+        parser = argparse.ArgumentParser(
+            prog="claunch beads service",
+            description=beads_service.SERVICE_DESCRIPTION)
+        beads_service.add_arguments(parser)
+        try:
+            parsed = parser.parse_args(words[1:])
+        except SystemExit as exc:
+            return int(exc.code or 0)
+        return beads_service.run(parsed)
     try:
         board_cwd = getattr(args, "board_cwd", None)
         expected_db = None
