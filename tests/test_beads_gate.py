@@ -109,11 +109,13 @@ class Recorder:
         self.why = why
         self.seen = None
 
-    def pause_all(self):
+    def pause_all(self, token=None):
         self.paused += 1
-        return beads_gate.Paused(boards=list(self.boards),
-                                 urls={b: "http://127.0.0.1:1" for b in self.boards},
-                                 why=self.why)
+        token = token if token is not None else beads_gate.Paused()
+        token.boards = list(self.boards)
+        token.urls = {b: "http://127.0.0.1:1" for b in self.boards}
+        token.why = self.why
+        return token
 
     def resume(self, token):
         self.resumed += 1
@@ -612,7 +614,7 @@ def test_an_embedded_init_does_not_ask_the_pauser(monkeypatch):
     calls = []
 
     class Pauser:
-        def pause_all(self):
+        def pause_all(self, token=None):
             calls.append("pause")
             return beads_gate.Paused()
 
@@ -632,7 +634,7 @@ def test_a_shared_server_init_does_ask_it(monkeypatch):
     calls = []
 
     class Pauser:
-        def pause_all(self):
+        def pause_all(self, token=None):
             calls.append("pause")
             return beads_gate.Paused(boards=["alpha"])
 
@@ -655,7 +657,7 @@ def test_a_gate_refusal_reaches_the_caller_as_a_failure(monkeypatch):
     from claude_launcher import cli_beads
 
     class Pauser:
-        def pause_all(self):
+        def pause_all(self, token=None):
             return beads_gate.Paused()
 
         def resume(self, token):
@@ -787,7 +789,7 @@ class _RaisingPauser:
         self.stopped: List[str] = []
         self.rolled_back: Optional[List[str]] = None
 
-    def pause_all(self):
+    def pause_all(self, token=None):
         self.stopped.append("alpha")
         self.stopped.append("beta")
         raise RuntimeError("serve manager blew up on board gamma")
@@ -943,3 +945,30 @@ def test_the_refusal_wording_is_pinned():
     assert f"The gate is {beads_gate.GATE_NAME}" in message or \
         str(beads_gate.gate_path()) in message
     assert "a holder claunch does not own is not ours to stop" in message
+
+
+def test_run_init_resumes_what_a_half_done_pause_stopped():
+    """The token belongs to ``run_init``, not to the pauser.
+
+    A pauser that stops boards into the token it is handed and then raises
+    cannot resume them itself -- it never returns. Nothing but the caller's
+    own reference can undo that, which is why the token is built before the
+    window opens. This is the mutation that survived when only
+    ``ServePauser``'s internal rollback covered the case: move
+    ``pause_all()`` out of the ``try`` and this test goes red.
+    """
+    resumed: List[str] = []
+
+    class Halfway:
+        def pause_all(self, token=None):
+            token.boards.append("alpha")
+            token.boards.append("beta")
+            raise RuntimeError("stopped two, then broke")
+
+        def resume(self, token):
+            resumed.extend(token.boards)
+
+    with pytest.raises(RuntimeError):
+        beads_gate.run_init(lambda: (0, "", ""), pauser=Halfway(),
+                            lock_path=None)
+    assert resumed == ["alpha", "beta"]

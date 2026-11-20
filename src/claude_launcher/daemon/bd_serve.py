@@ -976,9 +976,13 @@ class ServePauser:
             ))
         return refs
 
-    def pause_all(self):
+    def pause_all(self, token=None):
         """Pause every running serve and close the drain; a PARTIAL pause is
         undone here before the error leaves.
+
+        ``token`` is filled in place when given -- the caller holds it across
+        the window, so the boards stopped before a raise are reachable even
+        though the raise carries nothing.
 
         ``run_init`` now calls this inside its ``try``, so a failure is
         resumed -- but only from a token it was handed. Nothing was handed
@@ -989,7 +993,7 @@ class ServePauser:
         """
         from .. import beads_gate
 
-        paused = beads_gate.Paused()
+        paused = token if token is not None else beads_gate.Paused()
         try:
             for ref in self._boards():
                 board = ref.name

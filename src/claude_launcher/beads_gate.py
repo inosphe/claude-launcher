@@ -268,7 +268,18 @@ class Pauser:
     uses :class:`NoDaemonPauser`.
     """
 
-    def pause_all(self) -> Paused:      # pragma: no cover - interface
+    def pause_all(self, token: Optional[Paused] = None) -> Paused:  # pragma: no cover
+        """Stop the serves; **fill and return ``token`` if one is given**.
+
+        The optional token is what makes a PARTIAL pause resumable by the
+        caller. ``run_init`` builds one before the window opens and keeps
+        its own reference, so when a pauser raises half-way the boards it
+        had already recorded are still reachable — the exception need not
+        carry them. A pauser that ignores the argument still works (it
+        returns its own token), it just loses that guarantee, and
+        :meth:`ServePauser.pause_all` keeps its internal rollback for the
+        callers that do not pass one.
+        """
         raise NotImplementedError
 
     def resume(self, token: Paused) -> None:   # pragma: no cover - interface
@@ -288,7 +299,10 @@ class NoDaemonPauser(Pauser):
     def __init__(self, why: str = "no daemon is running; nothing was paused") -> None:
         self._why = why
 
-    def pause_all(self) -> Paused:
+    def pause_all(self, token: Optional["Paused"] = None) -> Paused:
+        if token is not None:
+            token.why = self._why
+            return token
         return Paused(why=self._why)
 
     def resume(self, token: Paused) -> None:
@@ -327,22 +341,25 @@ class CliPauser(Pauser):
         self._token: Optional[str] = None
         self._fell_back = False
 
-    def pause_all(self) -> Paused:
+    def pause_all(self, token: Optional["Paused"] = None) -> Paused:
+        if token is None:
+            token = Paused()
         client = self._connect()
         if client is None:
             self._fell_back = True
-            return Paused(why="no daemon is running; nothing was paused")
+            token.why = "no daemon is running; nothing was paused"
+            return token
         try:
             doc = client.post(PAUSE_PATH, {})
         except Exception as exc:      # noqa: BLE001 — see the class note
             log.info("beads gate: pause could not reach the daemon: %s", exc)
-            return Paused(why=f"the daemon did not pause anything: {exc}")
+            token.why = f"the daemon did not pause anything: {exc}"
+            return token
         self._token = str(doc.get("token") or "") or None
-        return Paused(
-            boards=list(doc.get("boards") or []),
-            urls=dict(doc.get("urls") or {}),
-            why=str(doc.get("why") or ""),
-        )
+        token.boards = list(doc.get("boards") or [])
+        token.urls = dict(doc.get("urls") or {})
+        token.why = str(doc.get("why") or "")
+        return token
 
     def resume(self, token: Paused) -> None:
         if not self._token:
@@ -401,14 +418,20 @@ def run_init(
     last_holders: Optional[List[tuple]] = None
     identical = 0
     made = 0
-    token: Optional[Paused] = None
+    # The token is built HERE, before the pauser runs, so a pause that
+    # stops some serves and then raises still leaves the caller holding the
+    # record of which ones. The pauser fills it (see the protocol note); a
+    # pauser that returns its own token instead is still honoured.
+    token: Paused = Paused()
     pause_error: Optional[BaseException] = None
     # ``pause_all()`` is INSIDE the try. It used to be above it, and that is
     # a leak with the exact shape this module exists to prevent: a pause that
     # stops three serves and then raises on the fourth left all three stopped
     # forever, because the only thing that resumes them is the ``finally``.
     try:
-        token = pauser.pause_all()
+        filled = pauser.pause_all(token)
+        if filled is not None:
+            token = filled
         for made in range(1, max(1, tries) + 1):
             code, out, err = attempt()
             last = (code, out, err)
@@ -437,13 +460,12 @@ def run_init(
         # pauser rolls those back itself (it owns what it stopped); this
         # remembers the failure so the caller's error can say so, and the
         # ``finally`` below still runs.
-        pause_error = exc if token is None else pause_error
+        pause_error = exc if not token.boards and not token.why else pause_error
         raise
     finally:
         # Resume unconditionally: a raise above, an `attempt` that blew up,
         # and a success all leave the same obligation.
-        if token is not None:
-            pauser.resume(token)
+        pauser.resume(token)
 
 
 def _gap(made: int) -> float:
@@ -539,14 +561,17 @@ class BoardDrain:
             # -- the same class of accident this module exists to prevent,
             # arriving from the other side. So a window past its TTL opens
             # itself, loudly.
-            left = self._remaining()
-            if left <= 0:
+            #
+            # ONE path, not two. An earlier version had an ``if left <= 0``
+            # branch beside this wait; it was dead, because ``wait_for`` with
+            # a non-positive timeout raises immediately and the check below
+            # expires the window anyway. A branch that cannot be reached is
+            # a branch no test can fail on, so it went.
+            with contextlib.suppress(self._asyncio.TimeoutError):
+                await self._asyncio.wait_for(self._open.wait(),
+                                             self._remaining())
+            if self.paused:
                 self._expire()
-            else:
-                with contextlib.suppress(self._asyncio.TimeoutError):
-                    await self._asyncio.wait_for(self._open.wait(), left)
-                if self.paused:
-                    self._expire()
         self.inflight += 1
         self._idle.clear()
 
