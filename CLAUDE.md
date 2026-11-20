@@ -28,9 +28,11 @@
 
 - 세션이 한 회차를 쓸 일, 다른 세션·회차로 넘어갈 일은 이슈로 존재한다. 호출은
   항상 `claunch beads <bd 인자>` — 워크트리에서도 저장소 루트의 보드 하나를 쓴다
-  (`.beads/embeddeddolt/` 디렉터리다, SQLite 파일이 아니다).
+  (보드의 저장소는 데이터베이스이고, 이 저장소의 보드는 embedded 라
+  `.beads/embeddeddolt/` 다. shared-server 보드면 이 머신의 서버 안에 있다.
+  `claunch beads where` 가 그 위치를 알려 준다).
 - **`.beads/issues.jsonl`을 직접 고치는 것은 금지다.** 보드의 실체는
-  `.beads/beads.db`이고 jsonl은 그것을 내보낸 산출물이다. 손으로 쓴 줄은 DB에
+  데이터베이스이고 jsonl은 그것을 내보낸 산출물이다. 손으로 쓴 줄은 DB에
   들어가지 않는다. 다음에 어느 세션이든 `bd export -o .beads/issues.jsonl`을
   돌리면 DB 내용이 그 파일을 덮어쓰고, 손으로 쓴 내용은 에러도 경고도 없이
   사라진다. Edit·Write·`sed -i`·리다이렉션 어느 것으로도 그 파일에 쓰지 않는다. 이 저장소는 그 파일을 git에 추적하지 않는다

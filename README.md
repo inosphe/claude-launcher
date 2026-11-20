@@ -3381,7 +3381,8 @@ result lists every local branch still built on the old ones with the
 `REBASED <old> -> <new>` on board issues whose close reason cited a rewritten
 merge. A conflict aborts with nothing moved; when the only conflict is the
 board export `.beads/issues.jsonl`, untrack it (the repository's board lives
-in `.beads/beads.db`) or merge the boards with `claunch beads sync --merge`.
+on the shared Dolt server, not in that file) or merge the boards with
+`claunch beads sync --merge`.
 
 A push waits for a person by default (`daemon.reposync_push: ask`): at your
 own terminal you answer y/N (or pass `--yes`); an agent session's push files
@@ -3651,16 +3652,27 @@ vscode:
 
 ### Each workspace's issue board
 
-A workspace has **one issue board**, and the board is a SQLite file:
+A workspace has **one issue board**, and the board's data lives in a Dolt
+database — in this machine's **shared Dolt server** for a board that has been
+migrated onto it, or locally in `.beads/embeddeddolt/` for an embedded bd
+board. `.beads/` itself holds no SQLite file:
 
 ```
-<workspace>/.beads/beads.db
+<workspace>/.beads/embeddeddolt/     # an EMBEDDED board's database lives here
+<workspace>/.beads/metadata.json     # dolt_mode, dolt_database (the board's name)
+<workspace>/.beads/config.yaml       # dolt.shared-server: true once migrated
+<workspace>/.beads/issues.jsonl      # an export, not the store
 ```
 
-That is the default, and it is the file `br` and `claunch beads` were already
-using for a workspace that is a git checkout — nothing moves when you upgrade.
-What is new is that the choice is per workspace and can be changed:
-**Settings ▸ Beads** (`#/settings/beads`) lists one row per registered workspace and lets you
+An older board (br/`beads_rust`) was a **SQLite file** at `.beads/beads.db`;
+that file is never the store now, and a shared-server board keeps no SQLite
+file at all. `claunch beads where` and `claunch beads migrate <board> --dry-run`
+tell you which shape a board is in, and
+[docs/beads-shared-server-migration.md](docs/beads-shared-server-migration.md)
+covers moving either kind onto the shared server.
+
+What is per workspace is the choice and the identity: **Settings ▸ Beads**
+(`#/settings/beads`) lists one row per registered workspace and lets you
 point any of them at a different database.
 
 That tab is the one place a board's identity is set up and checked. A board's

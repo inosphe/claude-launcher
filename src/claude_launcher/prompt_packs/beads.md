@@ -12,7 +12,9 @@ description: 이 워크스페이스의 beads 보드를 claunch beads로 읽고 �
 
 - 보드 명령은 `claunch beads <bd 인자>`로 부른다. claunch가 이 워크스페이스의 보드
   를 찾아 `--db`를 붙이고, 쓰기에는 `--actor $CLAUNCH_SESSION`을 붙이도록 한다.
-  보드는 `.beads/embeddeddolt/` 디렉터리(Dolt)다 — SQLite 파일이 아니다.
+  보드의 저장소는 `.beads/` 안의 SQLite 파일이 아니다. embedded 보드는
+  `.beads/embeddeddolt/` 에, shared-server 보드는 이 머신의 shared Dolt server
+  안에 데이터를 둔다. `claunch beads where` 가 그 위치를 알려 준다.
   claunch 세션 밖(데몬이 없는 셸)에서만 `bd`를 직접 쓴다.
 - 조회는 항상 `--json`으로 받는다: `claunch beads show <id> --json`,
   `claunch beads list --status open --json`, `claunch beads ready --json`.
