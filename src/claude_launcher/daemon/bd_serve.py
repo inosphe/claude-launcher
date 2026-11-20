@@ -317,7 +317,17 @@ class ServeState:
             # would draw the row as "not served here" forever. Reports the bad
             # value instead of a 500 — this answer is one JSON document for a
             # whole screen, and one broken row must not blank the others.
-            log.error("bd serve: board %s reported state %r, not one of %s",
+            #
+            # NOTE what this branch does, because it is not free: it draws
+            # "I do not know" as "failed". A state added on the server without
+            # a matching card change therefore appears to the operator as a
+            # FAILURE, and this log line is the only way to tell the two apart.
+            # That is deliberate (a wrong `failed` row is rejected loudly at
+            # the first report, an invisible row is not) and it is why
+            # SERVE_STATES above is pinned by test on both sides.
+            log.error("bd serve: board %s reported state %r, not one of %s — "
+                      "reporting it as failed; a sixth state needs a card "
+                      "change and a SERVE_STATES entry, not a rename",
                       self.board, state, SERVE_STATES)
             state = "failed"
         return {

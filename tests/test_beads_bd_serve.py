@@ -444,6 +444,12 @@ def test_the_state_set_is_the_contract_the_card_switches_on(tmp_path, caplog):
             "state"] == state
     # A state outside it is REPORTED, not served: one broken row must not
     # blank the other boards on the same answer.
+    #
+    # This branch draws "I do not know" as "failed" — so a sixth state added
+    # on the server without a card change shows up to the operator as a
+    # FAILURE, and the log line is the only thing that tells the two apart.
+    # That is the trade: a wrong `failed` row is rejected at the first report,
+    # an invisible row is not.
     row = bd_serve.ServeState(board="alpha", state="exploded").to_dict()
     assert row["state"] == "failed"
     assert row["board"] == "alpha"
