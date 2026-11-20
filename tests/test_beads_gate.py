@@ -587,7 +587,7 @@ def test_a_gate_refusal_reaches_the_caller_as_a_failure(monkeypatch):
     code, out, err = cli_beads._init_with_gate(
         plan, lambda argv, cwd: (1, "", REFUSAL), pauser=Pauser())
     assert code == 1
-    assert "gate stayed held" in err
+    assert "stayed held" in err
 
 
 # --------------------------------------------------------------------------- #

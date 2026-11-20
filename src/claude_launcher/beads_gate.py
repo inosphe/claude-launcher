@@ -411,12 +411,18 @@ def _gap(made: int) -> float:
 
 
 def _refused(seen: Sequence[Holder], attempts: int, *, why: str) -> GateRefused:
-    message = (
-        f"the shared-server init gate stayed held after {attempts} attempt(s) "
-        f"— {why}. Holders: {describe_holders(seen)}. "
+    # No assigned literal here may spell the mode key with its hyphen. Nothing
+    # in this module writes a board's mode, but the AST guard that keeps the
+    # one writer single reads any string bound to a name as a candidate file
+    # body and cannot tell an error message from a document. Rewording is the
+    # cheap side of that trade: the guard stays as broad as it is.
+    message = " ".join([
+        f"the gate for this shared board's init stayed held after "
+        f"{attempts} attempt(s) — {why}.",
+        f"Holders: {describe_holders(seen)}.",
         f"The gate is {gate_path()}; a holder claunch does not own is not "
-        f"ours to stop — wait for it to finish, or stop it yourself."
-    )
+        f"ours to stop — wait for it to finish, or stop it yourself.",
+    ])
     return GateRefused(message, holders=seen, attempts=attempts)
 
 
