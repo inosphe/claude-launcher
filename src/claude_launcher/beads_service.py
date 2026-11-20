@@ -71,6 +71,18 @@ POLL_SECONDS = 30.0
 #: not slow.
 START_TIMEOUT = 120.0
 
+#: Exit code of a supervisor that found no board in server mode. ``bd dolt
+#: start`` answers "not supported in embedded mode (no Dolt server)" on every
+#: such board, deterministically, so the polling loop can only repeat that
+#: answer forever -- measured 2026-11-20: the same line every poll for 5m49s,
+#: no exit, no warning, and nothing telling the operator the bootstrap was
+#: missing. The code is 5 rather than 3 or 4 because the daemon already uses
+#: those (``daemon.NO_CONFIG_EXIT`` and ``daemon.SHARED_SERVER_EXIT``) and
+#: "no configuration" and "bootstrap not run" need different hands from
+#: whoever reads a service manager's log. Fixed so it can be named in
+#: ``RestartPreventExitStatus`` instead of a ``Restart=always`` loop.
+BOOTSTRAP_REQUIRED_EXIT = 5
+
 
 def shared_dir() -> Path:
     return Path(os.path.expanduser(os.path.join(*SHARED_DIR)))
@@ -294,7 +306,8 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
               out: Callable[[str], None] = None,
               port_probe: Callable[[], bool] = None,
               pid_alive: Callable[[], bool] = None,
-              starter: Callable[[Path], subprocess.CompletedProcess] = None
+              starter: Callable[[Path], subprocess.CompletedProcess] = None,
+              beads_dirs: Optional[Iterable[Path]] = None
               ) -> int:
     """Keep the shared server answering. Returns an exit code.
 
@@ -304,6 +317,25 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
     The decision comes from ``shared_server_verdict`` and nowhere else, so a
     caller reading this log line and a caller reading the function get the
     same three cases.
+
+    **A start that cannot succeed is not retried.** ``bd dolt start``
+    refuses, deterministically, on a board that is not in server mode
+    ("not supported in embedded mode (no Dolt server)"): the same input
+    gets the same answer forever, so the polling loop turns it into a
+    silent infinite retry that looks like "it will come up soon". Measured
+    2026-11-20: the line repeated every poll for 5m49s with no exit code
+    and no warning.
+
+    ``beads_dirs`` is what separates the two cases, and ``None`` means
+    *unknown* rather than *none*: a caller that could not read the board
+    registry must not turn a failed read into a refusal, so it keeps the
+    retrying behaviour. A list is checked with
+    :func:`any_board_uses_shared_server` -- the supervisor's own fact,
+    rather than parsing the child's stderr. With no board in server mode
+    the starter is **not called at all** (we already know the answer it
+    would give; calling it only adds "bd said no" noise to the log), the
+    bootstrap sentence is printed once, and the function returns
+    :data:`BOOTSTRAP_REQUIRED_EXIT`.
     """
     out = out or (lambda line: print(line, flush=True))
     port_probe = port_probe or port_open
@@ -324,6 +356,20 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
                     f"answers but {shared_dir() / 'dolt-server.pid'} names no "
                     f"live process; another program may own this port")
         else:
+            if beads_dirs is not None and not any_board_uses_shared_server(
+                    beads_dirs):
+                # ``bd dolt start`` refuses on every board of a machine with
+                # no server-mode board, and nothing this process does changes
+                # that -- so the loop below would repeat the same refusal
+                # forever, which reads to an operator as "it will come up
+                # soon". Say what is missing once and stop with a code a
+                # service manager can be told not to restart on.
+                out("beads service: no board reads through the shared Dolt "
+                    "server, so 'bd dolt start' cannot succeed (it refuses "
+                    "on an embedded board)")
+                out("beads service: run 'bd init --shared-server' for one "
+                    "board first, then start this again")
+                return BOOTSTRAP_REQUIRED_EXIT
             out(f"beads service: starting the shared server "
                 f"(from {from_dir})")
             try:
@@ -343,6 +389,28 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
         time.sleep(poll)
 
 
+def board_beads_dirs() -> Optional[list]:
+    """The ``.beads/`` directory of every registered workspace's board, or
+    ``None`` when the registry cannot be read.
+
+    ``None`` is a different answer from ``[]``: an empty list is "I looked
+    and no board is registered", which means no board can be in server mode
+    and ``bd dolt start`` cannot succeed. A registry read that fails says
+    nothing about the boards, so it must not turn into that refusal --
+    :func:`supervise` keeps its polling behaviour when it is handed ``None``.
+
+    Kept here rather than imported from ``daemon.__main__``: the daemon
+    imports this module, so reaching back the other way would invert the
+    dependency.
+    """
+    try:
+        from . import workspaces
+        found = workspaces.list_all()
+    except Exception:  # noqa: BLE001 - a read failure means "unknown"
+        return None
+    return [Path(ws.path) / ".beads" for ws in found]
+
+
 def run(args: argparse.Namespace) -> int:
     from_dir = Path(args.from_dir or os.getcwd()).expanduser().resolve()
     if not from_dir.is_dir():
@@ -356,7 +424,8 @@ def run(args: argparse.Namespace) -> int:
         return 1
     pid_path().write_text(f"{os.getpid()}\n")
     try:
-        return supervise(from_dir, poll=args.poll, once=args.once)
+        return supervise(from_dir, poll=args.poll, once=args.once,
+                         beads_dirs=board_beads_dirs())
     except KeyboardInterrupt:
         return 0
     finally:
