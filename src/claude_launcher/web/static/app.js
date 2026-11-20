@@ -104,9 +104,9 @@ function relogin() {
    reason and in its own words. 30 s is between that probe's 10 s and
    POLL_STUCK_MS: long enough for the slowest page read on a loaded daemon
    (the run page's read took seconds, claunch-02w8s), short enough that a
-   hang does not outlive the reader's patience. Mutating requests use the
-   longer action deadline below. A caller with its own budget passes
-   `timeout` (0 turns this off) or its own `signal`. */
+   hang does not outlive the reader's patience. Session creation and
+   termination use the longer deadline below. A caller with its own budget
+   passes `timeout` (0 turns this off) or its own `signal`. */
 const API_TIMEOUT_MS = 30000;
 // Session creation and termination can wait for board operations (whose own
 // deadline is 60 s) and onboarding. Aborting their response at the poll-read
@@ -116,9 +116,9 @@ const API_ACTION_TIMEOUT_MS = 180000;
 function apiFetch(path, opts) {
   const o = opts || {};
   const method = String(o.method || "GET").toUpperCase();
-  // /api/batch is a POST transport for reads and keeps the polling deadline.
-  const action = !["GET", "HEAD", "OPTIONS"].includes(method) && path !== "/api/batch";
-  const defaultLimit = action ? API_ACTION_TIMEOUT_MS : API_TIMEOUT_MS;
+  const sessionAction = method === "POST" &&
+    /^\/api\/sessions(?:\/[^/?]+\/(?:children|kill))?(?:\?.*)?$/.test(path);
+  const defaultLimit = sessionAction ? API_ACTION_TIMEOUT_MS : API_TIMEOUT_MS;
   // `timeout: 0` turns the deadline off; a value that is not a number keeps
   // the default rather than silently meaning "no limit".
   const asked = o.timeout === undefined ? defaultLimit : Number(o.timeout);
@@ -132,8 +132,12 @@ function apiFetch(path, opts) {
   }
   const abort = new AbortController();
   const timer = setTimeout(() => {
+    if (!sessionAction) {
+      abort.abort();
+      return;
+    }
     const error = new Error(`Request timed out after ${limit / 1000} seconds.` +
-      (action ? " The daemon may still complete this action; check its status before trying again." : ""));
+      " The daemon may still complete this action; check its status before trying again.");
     error.name = "TimeoutError";
     abort.abort(error);
   }, limit);

@@ -377,7 +377,7 @@ async function aRequestNobodyAnswersStillSettles() {
   const hung = (u, opts = {}) => new Promise((resolve, reject) => {
     const sig = opts.signal;
     if (!sig || typeof sig.addEventListener !== "function") return;   // never settles
-    sig.addEventListener("abort", () => reject(sig.reason));
+    sig.addEventListener("abort", () => reject(new Error("aborted")));
   });
   // The deadline is not waited for: the timer fires on the next turn.
   const app = build(hung, {
@@ -393,7 +393,7 @@ async function aRequestNobodyAnswersStillSettles() {
       .then((resp) => `answered ${resp.status}`, (err) => `rejected ${err.message}`),
     new Promise((resolve) => setTimeout(() => resolve("never settled"), 2000)),
   ]);
-  assert.strictEqual(outcome, `rejected Request timed out after ${Number(API_TIMEOUT[1]) / 1000} seconds.`,
+  assert.strictEqual(outcome, "rejected aborted",
     "a request that is never answered is cut at the deadline");
   assert.ok(delays.includes(Number(API_TIMEOUT[1])),
             `the deadline is the constant app.js declares (${API_TIMEOUT[1]}), saw ${delays}`);
@@ -423,15 +423,19 @@ async function aRequestNobodyAnswersStillSettles() {
             "the deadline is the page's, not an option handed to fetch");
 }
 
-async function actionsOutliveTheReadDeadline() {
+async function sessionActionsOutliveTheReadDeadline() {
   assert.ok(Number(ACTION_TIMEOUT[1]) > Number(API_TIMEOUT[1]));
-  for (const [url, opts, limit] of [
-    ["/api/sessions", { method: "POST" }, Number(ACTION_TIMEOUT[1])],
-    ["/api/sessions/parent/children", { method: "POST" }, Number(ACTION_TIMEOUT[1])],
-    ["/api/sessions/s1/kill", { method: "POST" }, Number(ACTION_TIMEOUT[1])],
-    ["/api/batch", { method: "POST" }, Number(API_TIMEOUT[1])],
-    ["/api/sessions/s1", { method: "DELETE" }, Number(ACTION_TIMEOUT[1])],
-    ["/api/sessions", { method: "POST", timeout: 42 }, 42],
+  for (const [url, opts, limit, sessionAction] of [
+    ["/api/sessions", { method: "POST" }, Number(ACTION_TIMEOUT[1]), true],
+    ["/api/sessions/parent/children", { method: "POST" }, Number(ACTION_TIMEOUT[1]), true],
+    ["/api/sessions/s1/kill", { method: "POST" }, Number(ACTION_TIMEOUT[1]), true],
+    ["/api/sessions/s1/kill?winddown=0", { method: "POST" }, Number(ACTION_TIMEOUT[1]), true],
+    ["/api/sessions", { method: "GET", noBatch: true }, Number(API_TIMEOUT[1]), false],
+    ["/api/sessions/check", { method: "POST" }, Number(API_TIMEOUT[1]), false],
+    ["/api/settings", { method: "POST" }, Number(API_TIMEOUT[1]), false],
+    ["/api/batch", { method: "POST" }, Number(API_TIMEOUT[1]), false],
+    ["/api/sessions/s1", { method: "DELETE" }, Number(API_TIMEOUT[1]), false],
+    ["/api/sessions", { method: "POST", timeout: 42 }, 42, true],
   ]) {
     let expire, delay, finish, cleared = false;
     const app = build((u, init) => new Promise((resolve, reject) => {
@@ -454,8 +458,9 @@ async function actionsOutliveTheReadDeadline() {
     const timed = app.api(url, opts);
     await Promise.resolve();
     expire();
-    await assert.rejects(timed, (err) => err.name === "TimeoutError" &&
-      (url === "/api/batch" || /may still complete.*check its status/.test(err.message)));
+    await assert.rejects(timed, (err) => sessionAction
+      ? err.name === "TimeoutError" && /may still complete.*check its status/.test(err.message)
+      : err.name === "AbortError");
   }
 }
 
@@ -469,6 +474,6 @@ async function actionsOutliveTheReadDeadline() {
   await anOlderDaemonStillServesThePage();
   await twoCallersOfOnePathEachReadTheirOwnAnswer();
   await aRequestNobodyAnswersStillSettles();
-  await actionsOutliveTheReadDeadline();
+  await sessionActionsOutliveTheReadDeadline();
   console.log("batchpoll_check ok");
 })().catch((err) => { console.error(err); process.exit(1); });
