@@ -1720,6 +1720,11 @@ def build_app(
     r.add_post("/api/sessions/{name}/restart-wait", h_session_restart_wait_add)
     r.add_delete("/api/sessions/{name}/restart-wait", h_session_restart_wait_clear)
     r.add_get("/api/sessions/{name}/procs", h_session_procs)
+    # This session's delayed-sweep jobs and the way to stop one
+    # (claunch-h1gi4): the merges it enqueued, and the runner the daemon
+    # started for them. Read by the terminal header's sweep line.
+    r.add_get("/api/sessions/{name}/sweeps", h_session_sweeps)
+    r.add_post("/api/sessions/{name}/sweeps/{job}/stop", h_session_sweep_stop)
     r.add_get("/api/sessions/{name}/rail-commits", h_session_rail_commits)
     r.add_post("/api/sessions/{name}/procs/{pid}/kill", h_session_proc_kill)
     r.add_post("/api/sessions/{name}/queued/flush", h_session_queued_flush)
@@ -16100,6 +16105,56 @@ async def h_session_procs(request: web.Request) -> web.Response:
     await asyncio.to_thread(found.refresh)
     return json_response({"session": session.sdef.name,
                           "procs": found.listing(session.sdef.name)})
+
+
+def delayed_sweep_queue():
+    """The delayed sweep queue this daemon's jobs live in (claunch-h1gi4).
+
+    Built per call rather than cached: ``Queue`` opens the database lazily and
+    closes it again, and its path follows the launcher home, which a test can
+    move under the daemon. The clock's own instance is not reachable from
+    here, and it does not need to be -- the queue file is the shared state."""
+    from ..delayed_sweep import Queue
+
+    return Queue()
+
+
+async def h_session_sweeps(request: web.Request) -> web.Response:
+    """This session's delayed-sweep jobs that have not reached a verdict
+    (claunch-h1gi4): the merges it enqueued and the runner the daemon
+    started for each. The terminal's sweep line (#term-sweeps) polls it.
+    A read, like ``GET /api/sessions/<name>/procs``."""
+    session = _session(request)
+    name = session.sdef.name
+    rows = await asyncio.to_thread(delayed_sweep_queue().for_session, name)
+    return json_response({"session": name, "sweeps": rows})
+
+
+async def h_session_sweep_stop(request: web.Request) -> web.Response:
+    """End one of this session's sweeps: cancel the queue row, then stop its
+    runner and the pytest tree under it (claunch-h1gi4).
+
+    Only a job this session owns is touched -- any other job, or one that
+    already reached a verdict, is refused, so this route cannot end another
+    session's sweep or rewrite a result. ``delayed-sweep cancel`` alone is
+    not this: it deliberately leaves a running runner to finish.
+    """
+    session = _session(request)
+    job = request.match_info["job"]
+    body = {}
+    if request.can_read_body:
+        body = await request.json() if request.content_type == "application/json" else {}
+    reason = str((body or {}).get("reason") or "").strip()
+    try:
+        result = await asyncio.to_thread(
+            delayed_sweep_queue().stop, session.sdef.name, job, reason)
+    except LookupError as exc:
+        return json_error(404, str(exc))
+    except ValueError as exc:
+        return json_error(409, str(exc))
+    return json_response({"session": session.sdef.name, **result,
+                          "sweeps": await asyncio.to_thread(
+                              delayed_sweep_queue().for_session, session.sdef.name)})
 
 
 async def h_session_rail_commits(request: web.Request) -> web.Response:

@@ -725,6 +725,13 @@
         <button id="term-procsbtn" class="term-btn hidden" type="button" aria-pressed="true"
                 aria-controls="term-procs"
                 title="show or hide the processes the daemon started for this session (a restart command and what it left running)">procs</button>
+        <!-- The sweep line (#term-sweeps): the delayed-sweep jobs this
+             session enqueued that have not reached a verdict yet. Up only
+             while there is one; shows or hides the line, remembered per
+             browser (claunch-h1gi4). -->
+        <button id="term-sweepsbtn" class="term-btn hidden" type="button" aria-pressed="true"
+                aria-controls="term-sweeps"
+                title="show or hide this session's delayed-sweep jobs (the merges it enqueued, their runner and a stop control)">sweeps</button>
         <!-- rebrief: opens the briefing and prompt packs pane in the split
              (packs-pane.js, SPLIT_PANES.packs); the briefing and each pack
              are previewed and sent into the terminal from there. -->
@@ -912,6 +919,14 @@
          hidden while there is none or when #term-procsbtn folds it. -->
     <div id="term-procs" class="hidden" role="status"
          aria-label="session processes"></div>
+    <!-- This session's delayed-sweep jobs: the merges it enqueued whose
+         sweep has not reached a verdict yet, from
+         GET /api/sessions/<name>/sweeps, one line each with a `stop` button
+         that ends the runner and the pytest tree under it. Rendered by
+         renderTermSweeps(); hidden while there is none or when
+         #term-sweepsbtn folds it (claunch-h1gi4). -->
+    <div id="term-sweeps" class="hidden" role="status"
+         aria-label="session sweep jobs"></div>
     <!-- The attached session's cflow run is stopped on a person: one line
          with the step, the question and a button per answer, the same
          presses the run page makes. Rendered by renderTermCflow(); hidden
