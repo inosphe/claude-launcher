@@ -57,6 +57,7 @@ from .. import install
 from .. import install_plan
 from .. import commit_detail, session_commits
 from .. import beads_db, beads_meta
+from .. import beads_service
 from .. import ghcli, prflow, projects, reposync, reposync_flow, spawn as spawn_mod, store, workspaces
 from .. import workspace_usage
 from .. import model_prices as model_prices_mod
@@ -4722,9 +4723,43 @@ async def h_project_remove(request: web.Request) -> web.Response:
 
 
 async def h_workspaces(request: web.Request) -> web.Response:
-    """The directories a session may be spawned in, for the pickers."""
+    """The directories a session may be spawned in, for the pickers.
+
+    Each row also answers two questions about its BOARD, because the
+    workspaces page draws a setup hint from them (claunch-9jgr2):
+
+    ``board_missing``
+        No database under that directory. The row offers ``init_command``.
+    ``board_mode``
+        ``"server"``, ``"embedded"`` or ``null`` — what
+        :func:`beads_service.board_uses_shared_server` reads out of the
+        board's ``metadata.json``. Without it the hint cannot say WHY a board
+        needs setting up again, which is the half that makes it actionable.
+
+    Both are a ``stat`` and a small file read per row; this route is a poll,
+    so neither may become a board invocation. A row whose directory is gone
+    gets ``board_missing: false`` and ``board_mode: null`` — "missing
+    directory" is already said by ``exists``, and reporting its board as
+    absent would double the same fact with a different remedy.
+    """
+    rows = []
+    for w in workspaces.list_all():
+        row = w.to_dict()
+        row["board_missing"] = False
+        row["board_mode"] = None
+        if w.exists:
+            try:
+                ref = beads_db.workspace_ref(w)
+                row["board_missing"] = not ref.exists()
+                row["board_mode"] = (
+                    "server" if beads_service.board_uses_shared_server(
+                        Path(ref.root) / cli_beads.BEADS_DIR) else "embedded"
+                ) if ref.exists() else None
+            except Exception:      # noqa: BLE001 -- a row must still draw
+                pass
+        rows.append(row)
     return json_response(
-        {"workspaces": [w.to_dict() for w in workspaces.list_all()]}
+        {"workspaces": rows, "init_command": _init_workspace_command()}
     )
 
 
@@ -4931,6 +4966,30 @@ async def h_worktrees_remove(request: web.Request) -> web.Response:
     )
 
 
+#: The command a workspace's board is set up with, as the workspace screen
+#: shows it (claunch-9jgr2). One constant, read out through
+#: ``/api/workspaces`` and drawn by ``app.js`` — the card has no copy of it.
+#:
+#: It names ``--shared-server`` because that is the command the operator is
+#: asking people to run (th-820326 m-2b329e75: showing the flagless command
+#: would recommend the very spelling that produces an embedded board).
+#:
+#: **This text is not accepted by ``init_workspace`` yet, and that is
+#: intended.** ``cli_beads.init_workspace`` refuses every option it does not
+#: declare (``init --workspace takes no other options``), and ``w7s0y`` is the
+#: change that makes it declare ``--shared-server``. So this issue is stacked
+#: behind that one, and the cross-check in
+#: ``tests/test_workspace_board_init.py`` asserts the DISPLAYED command against
+#: the real parser: red until w7s0y lands, green after. The dependency is a
+#: red test rather than a note in a brief.
+INIT_WORKSPACE_COMMAND = "claunch beads init --workspace <name> --shared-server"
+
+
+def _init_workspace_command() -> str:
+    """The one place the displayed command is spelled."""
+    return INIT_WORKSPACE_COMMAND
+
+
 async def h_workspace_add(request: web.Request) -> web.Response:
     """Register a directory — the browser's ``claunch workspace add``.
 
@@ -4945,6 +5004,28 @@ async def h_workspace_add(request: web.Request) -> web.Response:
     The path is resolved on the **daemon**, which is what a workspace means —
     a browser on another machine is describing the daemon's filesystem, not
     its own.
+
+    **Registering also sets the board up** (claunch-9jgr2). Until this
+    existed, a directory registered here had no database, and the first
+    ``claunch beads`` call in it minted one on the spot
+    (:func:`cli_beads.autocreatable`) — which is why the answer now says what
+    happened to the board and not only to the registry.
+
+    Three rules govern the second half, and each is a decision rather than a
+    detail:
+
+    * **``init_board`` is called only when the board is missing.** That
+      function is idempotent by construction (``create_board`` returns early
+      on an existing database), but skipping the call keeps a registration
+      from paying for board invocations that can only answer "already there".
+    * **A failed setup does NOT undo the registration.** Registering is the
+      operator saying a directory belongs here; a database that could not be
+      made is a separate fact with its own remedies (``bd`` missing, the
+      directory unwritable). Rolling back would make them retype the path. So
+      the answer is still 201 and carries ``board_error`` instead.
+    * **The failure is reported, not raised.** ``bd`` not being installed is
+      the ordinary case on a fresh machine, and it must not read as a broken
+      registry.
     """
     body = await _json_body(request)
     try:
@@ -4953,7 +5034,49 @@ async def h_workspace_add(request: web.Request) -> web.Response:
         )
     except workspaces.WorkspaceError as exc:
         return json_error(400, str(exc))
-    return json_response({"workspace": workspace.to_dict()}, status=201)
+    answer = {"workspace": workspace.to_dict()}
+    answer.update(await _workspace_setup_board(request, workspace))
+    # The setup command belongs to the REGISTRY answer, not to one board: the
+    # workspace screen offers it for every row whose board is missing or
+    # embedded, and a card that had to fetch it per row would draw a row
+    # before it could say how to fix it.
+    answer["init_command"] = _init_workspace_command()
+    return json_response(answer, status=201)
+
+
+async def _workspace_setup_board(request: web.Request, workspace) -> dict:
+    """Make the new workspace's board, and say what happened either way.
+
+    Split out of :func:`h_workspace_add` so the registration answer is written
+    in one place and the board half can fail without touching it.
+
+    ``board`` carries ``init_board``'s own answer (``created``, ``imported``,
+    ``prefix``, ``policy``, ``gitignore``) when the call ran, the word
+    ``"present"`` when the database was already there and nothing was called,
+    and ``None`` when the call failed. ``board_error`` is the sentence a
+    screen shows in that last case — ``beads_mod.BeadsUnavailable`` is
+    deliberately caught here rather than at the route, because "bd is not
+    installed" is not a reason to refuse a registration.
+    """
+    try:
+        ref = beads_db.workspace_ref(workspace)
+    except Exception as exc:      # noqa: BLE001 -- reported, never raised
+        # ``workspace_ref`` can only fail on a settings document it cannot
+        # read, and that is exactly the case a screen needs to hear about.
+        return {"board": None, "board_error": str(exc)}
+    if ref.exists():
+        # Already there: no board invocation, and the answer still says so,
+        # so the screen can tell "registered" from "registered and set up".
+        return {"board": "present", "board_error": None}
+    board = request.app["beads"]
+    try:
+        result = await board.init_board(ref)
+    except (beads_mod.BeadsUnavailable, BeadsError, OSError) as exc:
+        log.warning("workspace %s registered; its board was not set up: %s",
+                    workspace.name, exc)
+        return {"board": None, "board_error": str(exc)}
+    result.pop("state", None)
+    return {"board": result, "board_error": None}
 
 
 async def h_workspace_remove(request: web.Request) -> web.Response:

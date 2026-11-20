@@ -15826,6 +15826,13 @@ let workspacesRendered = null;
    form (claunch-p3i0n.1): one signature for both would let the poll's
    answer mark the form as drawn when it was not. */
 let workspacesFormRendered = null;
+/* The "set this workspace's board up" command, exactly as the daemon spells
+   it (claunch-9jgr2). Deliberately NOT a literal here: the card and the CLI
+   must recommend one sentence, and a copy in this file would drift from the
+   parser with nothing going red. Empty until the first /api/workspaces
+   answer carries it — an older daemon sends none, and the card then says
+   nothing rather than guessing. */
+let wsInitCommand = "";
 
 /* Projects: the tier above meshes and sessions (see projects.py). The rail's
    selector picks one, or "" for every project; the choice narrows the rail's
@@ -17109,10 +17116,17 @@ async function refreshWorkspaces(opts) {
   const form = !(opts && opts.form === false);
   const select = document.querySelector("#new-session select[name=cwd]");
   let list;
+  let command = "";
   try {
     const resp = await api("/api/workspaces");
     if (!resp.ok) throw new Error(String(resp.status));
-    list = (await resp.json()).workspaces || [];
+    const doc = await resp.json();
+    list = doc.workspaces || [];
+    // The command the workspaces page recommends: the daemon's one constant,
+    // never a spelling of this file's own (claunch-9jgr2). Empty from a
+    // daemon older than this route, and the card then draws no hint rather
+    // than a guess.
+    command = doc.init_command || "";
   } catch {
     // A daemon older than these assets has no /api/workspaces (it serves
     // static files from disk but runs the Python it started with). Leave the
@@ -17127,6 +17141,7 @@ async function refreshWorkspaces(opts) {
     return;
   }
   const signature = JSON.stringify(list);
+  wsInitCommand = command;
   if (signature !== workspacesRendered) {
     workspacesRendered = signature;
     // The manage page reads the same poll: the registry is also edited from a
@@ -36495,6 +36510,7 @@ async function restartClicked(btn, label, mode, sessionsLine, profiling) {
 /* ------------------------------------------------------------------ */
 let wsOpen = false;
 let wsError = "";                    // last add/remove failure
+let wsNotice = "";                   // what the last add did to the board
 let wsDraft = { path: "", name: "" }; // survives a poll-driven rebuild
 let faqCache = [];
 let faqError = "";
@@ -49784,6 +49800,11 @@ function wsAddCard() {
   card.appendChild(row);
 
   if (wsError) card.appendChild(el("p", "error", wsError));
+  // What the registration did to the board (claunch-9jgr2). Its own line
+  // rather than a footnote on the button: "registered" and "registered AND
+  // the board was created" are different outcomes, and a board that failed
+  // to be set up still leaves the registration standing.
+  if (wsNotice) card.appendChild(el("p", "wf-note ws-board-notice", wsNotice));
 
   card.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -51206,6 +51227,30 @@ function wsRow(w) {
   if (progress) status.appendChild(progress);
   head.appendChild(status);
   row.appendChild(head);
+
+  // A row whose directory exists but whose board does not: say so, and say
+  // the command that fixes it (claunch-9jgr2). The sentence comes from the
+  // daemon (`/api/workspaces`'s `init_command`), so an operator who copies it
+  // pastes exactly what `claunch beads init --workspace` accepts. No command
+  // from an older daemon means no hint — a guess here would be a second
+  // spelling, which is the defect this shape exists to prevent.
+  if (w.exists && w.board_missing && wsInitCommand) {
+    const note = el("p", "wf-note ws-board-missing");
+    note.appendChild(el(
+      "span", null,
+      `${w.name} has no board yet. Set one up on the daemon's machine:`
+    ));
+    const line = el("code", "mono ws-board-init-command", wsInitCommand);
+    note.appendChild(line);
+    const copy = el("button", "wf-btn clear", "copy");
+    copy.type = "button";
+    copy.title = "copy the command";
+    copy.addEventListener("click", () => {
+      if (navigator.clipboard) navigator.clipboard.writeText(wsInitCommand);
+    });
+    note.appendChild(copy);
+    row.appendChild(note);
+  }
 
   const bar = el("div", "ws-row-actions");
   const group = (cls) => bar.appendChild(el("div", "ws-action-group " + cls));
@@ -52712,6 +52757,7 @@ function wsSyncPanel(w) {
 
 async function wsAdd(rawPath, rawName) {
   wsError = "";
+  wsNotice = "";
   const path = (rawPath || "").trim();
   if (!path) {
     wsError = "a workspace needs a directory path";
@@ -52735,14 +52781,52 @@ async function wsAdd(rawPath, rawName) {
       renderWorkspaces();
       return;
     }
+    wsNotice = wsBoardNotice(doc);
     wsDraft = { path: "", name: "" };
   } catch (err) {
-    wsError = String(err);
+    // A TIMEOUT IS NOT A REFUSAL (claunch-9jgr2). Registering now sets a
+    // board up, so the request can outlast the fetch deadline while the
+    // daemon is still working. Drawing that as a failure invites the
+    // operator to re-register the same directory, which is the duplicate
+    // this branch exists to avoid; a refusal, by contrast, means nothing
+    // was stored. apiFetch marks the first with name "TimeoutError".
+    if ((err && err.name) === "TimeoutError") {
+      wsError =
+        "the daemon has not answered yet — it may still be registering " +
+        "and setting up the board. Reload the list before registering " +
+        "this directory again.";
+      wsDraft = { path: rawPath || "", name: rawName || "" };
+    } else {
+      wsError = String(err);
+    }
     renderWorkspaces();
     return;
   }
   await refreshWorkspaces();
   renderWorkspaces();
+}
+
+/* What the registration did to the board, in one line. Three answers, kept
+   apart because the operator's next move differs for each: a board was made,
+   one was already there, or the board half failed while the registration
+   stood (the daemon's `board` and `board_error`). */
+function wsBoardNotice(doc) {
+  const name = (doc.workspace || {}).name || "the workspace";
+  if (doc.board_error) {
+    return `${name} was registered, but its board was not set up: ` +
+      `${doc.board_error}. The registration stands — run the setup command ` +
+      "from the list below when the cause is fixed.";
+  }
+  if (doc.board === "present") {
+    return `${name} was registered; its board was already there.`;
+  }
+  const made = [];
+  if (doc.board && doc.board.imported) made.push("database rebuilt from issues.jsonl");
+  else if (doc.board && doc.board.created) made.push("database created");
+  if (doc.board && doc.board.policy) made.push("policy.yaml written");
+  if (doc.board && doc.board.gitignore) made.push(".gitignore lines added");
+  if (!made.length) return `${name} was registered.`;
+  return `${name} was registered and its board set up: ${made.join(", ")}.`;
 }
 
 async function wsRemove(w, here) {
