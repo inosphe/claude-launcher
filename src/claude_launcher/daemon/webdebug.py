@@ -132,6 +132,14 @@ VIEWER_GRACE = 45.0
 MAX_WRITE_BUFFER = 4 * 1024 * 1024
 
 BROWSER_ENV = "CLAUNCH_CHROMIUM"
+#: Playwright cache builds from this revision on (Chrome for Testing 153 and
+#: later; 1243 and 1248 measured) do not deliver ``Page.screencastFrame`` under
+#: ``--headless=new`` reliably, so the viewer, screenshots and typed input of
+#: the web debug page stop working (claunch-gjy42.2). Chromium 141 (revision
+#: 1194) delivers them. The cause inside Chrome is not known. Those builds are
+#: still listed, after every build below this revision, so a machine that has
+#: only them keeps working as far as it can.
+SCREENCAST_UNRELIABLE_FROM_REVISION = 1243
 #: A dev server on https with a self-signed certificate (or a proxy whose CA the
 #: browser does not trust) fails every navigation with
 #: ERR_CERT_AUTHORITY_INVALID. Turning this on makes the debug browser accept
@@ -291,6 +299,24 @@ def target_url(raw: str) -> str:
 # --------------------------------------------------------------------------- #
 # the browser
 # --------------------------------------------------------------------------- #
+def _playwright_revision(path: str) -> int:
+    """The cache directory's build number (``chromium-1194`` -> 1194), 0 if none."""
+    for part in Path(path).parts:
+        match = re.search(r"-(\d+)$", part)
+        if match and part.startswith("chromium"):
+            return int(match.group(1))
+    return 0
+
+
+def order_playwright_builds(paths: List[str]) -> List[str]:
+    """Newest build first among the builds that deliver screencast frames, then
+    the newer ones that do not (SCREENCAST_UNRELIABLE_FROM_REVISION)."""
+    good = [p for p in paths if _playwright_revision(p) < SCREENCAST_UNRELIABLE_FROM_REVISION]
+    bad = [p for p in paths if _playwright_revision(p) >= SCREENCAST_UNRELIABLE_FROM_REVISION]
+    key = _playwright_revision
+    return sorted(good, key=key, reverse=True) + sorted(bad, key=key, reverse=True)
+
+
 def browser_candidates() -> List[str]:
     """Every browser this machine might have, best first.
 
@@ -303,9 +329,14 @@ def browser_candidates() -> List[str]:
     if env:
         out.append(env)
     home = Path.home()
-    for pattern in ("chromium-*/chrome-linux64/chrome", "chromium-*/chrome-linux/chrome",
-                    "chromium_headless_shell-*/chrome-linux*/headless_shell"):
-        out.extend(sorted(glob.glob(str(home / ".cache" / "ms-playwright" / pattern)), reverse=True))
+    cache = home / ".cache" / "ms-playwright"
+    # One ordering across both Chromium layouts: the directory layout changed
+    # between revisions (chrome-linux, then chrome-linux64), so ordering each
+    # pattern on its own would put every chrome-linux64 build first.
+    chromium = [p for pattern in ("chromium-*/chrome-linux64/chrome", "chromium-*/chrome-linux/chrome")
+                for p in glob.glob(str(cache / pattern))]
+    out.extend(order_playwright_builds(chromium))
+    out.extend(order_playwright_builds(glob.glob(str(cache / "chromium_headless_shell-*/chrome-linux*/headless_shell"))))
     out.extend(["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome",
                 "/usr/bin/google-chrome-stable", "/snap/bin/chromium"])
     return [p for p in out if p]
