@@ -391,6 +391,27 @@ OPERATIONS = {
 
 #: The operations above that WRITE. The gate is split on this, and so is
 #: actor stamping: everything here changes the board and must be attributable.
+#:
+#: EACH WRITE'S BODY SHAPE IS ITS OWN. This table maps a name to a route and
+#: stops there -- it does not reshape a caller's payload -- so whoever calls
+#: a write has to send what ``bd serve`` declares, and the sets are not
+#: similar to each other. Measured against a live bd 1.3.4 by sending one
+#: unknown member (bd answers ``unknown_parameter`` and lists the accepted
+#: set in ``detail``):
+#:
+#:   create      26 members, including ``id``
+#:   update      actor, expected_assignee, expected_status, expected_version,
+#:               force_assignee_transfer, force_close_policy, patch
+#:   close       actor, reason, session, force, expected_version
+#:   comment.add author, text
+#:   dep.add     actor, edges[] -- and an edge is issue_id, depends_on_id,
+#:               type, NOT a flat issue/depends_on pair
+#:
+#: ``dep.add`` is the one a reasonable guess gets wrong: the flat
+#: ``{"issue": ..., "depends_on": ...}`` shape is a 400, so the edges array
+#: is the shape to send. A fake server that answers any body with 200 will
+#: not tell you -- ``tests/test_peer_beads_relay.py`` pins the sets so that
+#: a wrong shape fails here rather than at a customer's board.
 WRITE_OPERATIONS = frozenset({
     "create", "update", "close", "comment.add", "dep.add",
 })
@@ -487,7 +508,14 @@ class BoardRoute:
         return True
 
     def _send(self, operation: str, payload: dict) -> dict:
-        method, path = _compose(operation, payload)
+        # ``_compose`` returns the body, not just the route: it is the thing
+        # that takes ``id`` out of the payload for the path, so the body it
+        # hands back is the one to write. Serializing ``payload`` here instead
+        # would put the id back in -- ``CreateIssueRequest`` has an ``id``
+        # member, and ``AddCommentRequest`` refuses every member it does not
+        # declare, so the caller would get bd's 400 for a key this module
+        # itself had already decided not to send.
+        method, path, body = _compose(operation, payload)
         host, port = serve_addr()
         url = f"http://{host}:{port}{path}"
         data = None
@@ -498,7 +526,7 @@ class BoardRoute:
             "Accept": "application/json",
         }
         if method != "GET":
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         token = token_value()
         if token is not None:
@@ -531,14 +559,16 @@ class BoardRoute:
 
 
 def _compose(operation: str, payload: dict) -> tuple:
-    """``(method, path)`` for one named operation, or a refusal.
+    """``(method, path, body)`` for one named operation, or a refusal.
 
-    A ``{id}`` in the template takes the path, whatever the method: the four
-    write paths that carry one (``update``, ``close``, ``comment.add``) name
-    the issue they act on, and ``get`` names the one it reads. Removing it
-    from the payload first is what stops the id from ALSO appearing in a body
-    -- ``CreateIssueRequest`` has an ``id`` member, and a write that 400s for
-    an unknown member is the friendlier half of this mistake.
+    ``body`` is what ``_send`` writes on a non-GET request, and returning it
+    from HERE is the point: a ``{id}`` in the template takes the path, so this
+    function is the place that removes it from the body. A caller that
+    serialized its own ``payload`` instead would put the id back --
+    ``CreateIssueRequest`` has an ``id`` member, and ``AddCommentRequest``
+    refuses every member it does not declare.
+
+    A GET takes its arguments in the query string and carries no body.
     """
     entry = OPERATIONS.get(operation)
     if entry is None:
@@ -557,11 +587,12 @@ def _compose(operation: str, payload: dict) -> tuple:
         # reach another endpoint.
         template = template.replace("{id}", quote(issue, safe=""))
         if method == "GET":
-            return method, template
-        # Everything else the caller passed is the BODY, and ``_send`` writes
-        # it -- a write's arguments never go in the query string.
-        return method, template
-    if method == "GET" and payload:
+            return method, template, {}
+        # Everything the caller passed besides the id is the BODY, and
+        # ``_send`` writes it -- a write's arguments never go in the query
+        # string.
+        return method, template, body
+    if method == "GET":
         # A GET takes its arguments in the query string, so no free-form body
         # reaches bd on a read.
         args = {
@@ -569,8 +600,8 @@ def _compose(operation: str, payload: dict) -> tuple:
             for k, v in payload.items() if v is not None
         }
         if args:
-            return method, f"{template}?{urlencode(args)}"
-    return method, template
+            return method, f"{template}?{urlencode(args)}", {}
+    return method, template, body
 
 
 def _error_detail(exc: "urllib.error.HTTPError") -> str:

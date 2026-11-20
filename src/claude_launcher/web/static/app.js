@@ -50697,6 +50697,11 @@ function beadsGateCard() {
       const box = el("input");
       box.type = "checkbox";
       box.id = `beads-gate-${relay.id}-${b.board}`;
+      // The board this box stands for, carried on the element so the payload
+      // never depends on how a label is decorated. `dataset` is a getter-only
+      // accessor on the real DOM -- assigning the whole object throws a
+      // TypeError in strict mode -- so the key is set THROUGH it.
+      box.dataset.board = b.board;
       box.checked = (relay.allow_boards || []).includes(b.board);
       box.disabled = busy;
       const label = el("label", "wf-note");
@@ -50710,6 +50715,7 @@ function beadsGateCard() {
       const wbox = el("input");
       wbox.type = "checkbox";
       wbox.id = `beads-gate-write-${relay.id}-${b.board}`;
+      wbox.dataset.board = b.board;
       wbox.checked = (relay.allow_writes || []).includes(b.board);
       // The subset rule, drawn: a board that cannot be read cannot be
       // written, so the tick is unavailable rather than refused on save.
@@ -50753,10 +50759,12 @@ function beadsGateTicked(boxes) {
   const picked = [];
   for (const box of boxes.querySelectorAll("input[type=checkbox]")) {
     if (box.checked) {
-      // The label's text is the board name; the id is `beads-gate-<relay>-<b>`
-      // and a board name may contain '-' too, so read the label not the id.
-      const label = boxes.querySelector(`label[for="${CSS.escape(box.id)}"]`);
-      if (label) picked.push(label.textContent);
+      // Each box carries the board name it stands for, so the payload never
+      // depends on how a label is decorated. Reading it off the label also
+      // works today -- the write column's label is `write <board>` and
+      // stripping one anchored prefix is its exact inverse -- but that
+      // couples the request body to a presentational string.
+      if (box.dataset && box.dataset.board) picked.push(box.dataset.board);
     }
   }
   return picked;
@@ -50785,12 +50793,10 @@ async function beadsSaveGate(relay, boxes) {
   }
 }
 
-/* Save the write column. The labels read `write <board>`, so the picker cuts
-   that prefix back off — the name that goes on the wire is the board, not the
-   column heading. */
+/* Save the write column. beadGateTicked reads each box's own board name, so
+   the `write <board>` label heading never reaches the wire. */
 async function beadsSaveGateWrites(relay, boxes) {
-  const picked = beadsGateTicked(boxes)
-    .map((name) => name.replace(/^write /, ""));
+  const picked = beadsGateTicked(boxes);
   beadsConnBusy = `gate:${relay.id}`;
   beadsConnError = "";
   renderWorkspaces();

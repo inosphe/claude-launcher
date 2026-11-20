@@ -42,8 +42,14 @@ function slice(name) {
 }
 
 /* ---- a DOM just rich enough for these builders ------------------------- */
+/* `dataset` is modelled as a READ-ONLY accessor, the way the real DOM has it:
+   `HTMLElement.prototype.dataset` is a getter with no setter, so assigning a
+   whole object to it throws a TypeError under "use strict" (which app.js is).
+   A plain data property here would let `el.dataset = {...}` pass in this
+   harness and blank the card in a real browser -- measured, so the shape is
+   copied rather than simplified. Keys are set THROUGH it: `el.dataset.x = v`. */
 function el(tag, cls, text) {
-  return {
+  const node = {
     tag, cls: cls || "", text: text === undefined ? "" : String(text),
     children: [], handlers: {}, attrs: {}, title: "", value: "",
     appendChild(c) { this.children.push(c); return c; },
@@ -57,6 +63,10 @@ function el(tag, cls, text) {
       return all(this).find((n) => n.tag === "label" && n.htmlFor === m[1]) || null;
     },
   };
+  // A fresh holder per element, exposed only through a getter.
+  const data = {};
+  Object.defineProperty(node, "dataset", { get: () => data });
+  return node;
 }
 function all(node, out) {
   out = out || [];
@@ -222,8 +232,33 @@ assert.equal(sent.length, 2, "Save write did not issue its own request");
 assert.equal(sent[1].url, "/api/relays/relay1/allow-writes",
   "the write save posted to the READ route");
 assert.deepEqual(JSON.parse(sent[1].opts.body), { boards: ["alpha"] },
-  "the write save posted something other than the ticked board names -- "
-  + "the column's `write ` label prefix must be cut off before the request");
+  "the write save posted something other than the ticked board names");
+
+/* ---- 3c. a board named `write ...` survives the write save ------------ */
+/* The write column's label reads `write <board>` so the column has a
+   heading, so a board called `write beta` gets the label
+   `write write beta`. Measured: the anchored single-strip form is an exact
+   inverse of that prefixing (`write beta` -> `write write beta` ->
+   `write beta`), so this passes either way. It is kept because the property
+   is worth pinning -- a future change to an UNANCHORED or global strip, or
+   to a different decoration, breaks it -- not because it separates two
+   implementations. The box carries its own board name so the label need
+   never be parsed at all. */
+ctx.beadsConn = {
+  boards: [local, { ...local, board: "write beta" }],
+  relays: [{ id: "relay1", name: "host", url: "wss://r.example",
+             allow_boards: ["alpha", "write beta"],
+             allow_writes: ["alpha", "write beta"],
+             editable: true, environment_only: false, reason: "" }],
+};
+const gateL = ctx.beadsGateCard();
+const lsave = all(gateL).find((n) => n.tag === "button" && n.text === "Save write");
+await lsave.handlers.click[0]();
+assert.deepEqual(
+  JSON.parse(sent[sent.length - 1].opts.body),
+  { boards: ["alpha", "write beta"] },
+  "a board named `write beta` did not survive the write save"
+);
 
 /* ---- 4. an environment-only relay names its reason -------------------- */
 ctx.beadsConn = {

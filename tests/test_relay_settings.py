@@ -358,15 +358,34 @@ def test_allow_writes_is_reported_alone_and_requires_the_read_tick():
 
 
 def test_an_environment_only_row_offers_no_write_toggle():
-    """A relay with no config row cannot hold either key."""
+    """A relay with no config row cannot hold either key.
+
+    The row is BUILT here rather than hoped for: without the uplink below,
+    the loop finds nothing, asserts nothing, and passes -- the shape of
+    green that says the test ran but not that it looked at anything.
+    """
+    from claude_launcher.daemon import relay_uplink
+
     async def run():
         service = RelaySettings(9876, lambda pool: None)
         try:
-            service.state()
-            for row in service.state()["relays"]:
-                if row.get("environment_only"):
-                    assert row.get("allow_writes_editable") is False
-                    assert row["allow_writes"] == []
+            await service.save(payload("work"))
+            service.pool.uplinks = [
+                relay_uplink.config_from_env_and_dict(
+                    {"url": "wss://env.example", "name": "env", "token": "t"},
+                    local_host="127.0.0.1", local_port=1,
+                )
+            ]
+            env_rows = [r for r in service.state()["relays"]
+                        if r.get("environment_only")]
+            assert env_rows, (
+                "no environment-only row was drawn, so this test would have "
+                "asserted nothing"
+            )
+            for row in env_rows:
+                assert row.get("allow_writes_editable") is False
+                assert row["allow_writes"] == []
+                assert row.get("allow_boards_editable") is False
         finally:
             await service.close()
     asyncio.run(run())

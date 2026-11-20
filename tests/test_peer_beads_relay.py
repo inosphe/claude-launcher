@@ -72,6 +72,15 @@ class _BDHandler(BaseHTTPRequestHandler):
         self._record(self.rfile.read(length) if length else b"")
         self._dispatch()
 
+    def do_PATCH(self):
+        # ``update`` is the one write bd serves as PATCH. A fake server with
+        # no PATCH handler answers 501 and the operation never reaches the
+        # wire, so tests for the other four would be the only ones grounded
+        # in a real request.
+        length = int(self.headers.get("Content-Length") or 0)
+        self._record(self.rfile.read(length) if length else b"")
+        self._dispatch()
+
     def _dispatch(self):
         # The DNS-rebinding check, reproduced: bd only answers loopback
         # spellings and the address it bound. A relay bridge passes the
@@ -92,6 +101,12 @@ class _BDHandler(BaseHTTPRequestHandler):
             return
         if self.command == "POST" and self.path.startswith("/v0/beads/issues"):
             self._answer(200, {"id": "x-new", "title": "t"})
+            return
+        if self.command == "POST" and self.path.startswith("/v0/beads/dependencies"):
+            self._answer(200, {"ok": True})
+            return
+        if self.command == "PATCH" and self.path.startswith("/v0/beads/issues"):
+            self._answer(200, {"id": "x-1", "title": "t"})
             return
         if self.path.startswith("/v0/beads/issues"):
             self._answer(200, {"has_more": False,
@@ -268,6 +283,145 @@ def test_every_operation_s_method_is_the_one_bd_serves(bd):
         assert beads_relay.OPERATIONS[operation][0] == method, (
             f"{operation} is spelled {beads_relay.OPERATIONS[operation][0]}, "
             f"not {method}"
+        )
+
+
+def test_the_id_in_the_path_is_not_also_left_in_the_body(bd):
+    """``{id}`` takes the path, and only the path, on every write.
+
+    ``_compose`` is what removes it, which is why it returns the body rather
+    than the caller serializing its own payload. Both halves of that matter
+    upstream: ``CreateIssueRequest`` HAS an ``id`` member, so a duplicate
+    there changes what the create means; ``AddCommentRequest`` has none and
+    bd refuses unknown members BY NAME, so the same duplicate is a 400. A
+    relay that composed a correct path and then sent the untouched payload
+    would be right about the route and wrong about the request.
+
+    Measured on the wire rather than in the return value: only the body bd
+    actually received proves what was sent.
+    """
+    route = _route()
+    route.request("comment.add", {"id": "cl-1", "text": "hi"}, "machine-a")
+    assert bd.seen[-1]["path"] == "/v0/beads/issues/cl-1/comments"
+    assert "id" not in bd.seen[-1]["body"], bd.seen[-1]["body"]
+
+    route.request("close", {"id": "cl-1", "reason": "done"}, "machine-a")
+    assert bd.seen[-1]["path"] == "/v0/beads/issues/cl-1:close"
+    assert "id" not in bd.seen[-1]["body"], bd.seen[-1]["body"]
+
+    # ``update`` is the third write that carries a {id}, and the one whose
+    # duplicate id fails QUIETLY: UpdateIssueRequest does declare an `id`
+    # member, so a body carrying it is not refused -- it is a second place
+    # the issue is named, and a PATCH that disagrees with its own path is
+    # the shape that edits the wrong row rather than erroring. The comment
+    # and close assertions above cover the loud half (400 on an unknown
+    # member); this one covers the silent half.
+    route.request("update", {"id": "cl-1", "patch": {"title": "t"}}, "machine-a")
+    assert bd.seen[-1]["path"] == "/v0/beads/issues/cl-1"
+    assert "id" not in bd.seen[-1]["body"], bd.seen[-1]["body"]
+
+
+def test_every_write_reaches_the_wire_with_its_own_method(bd):
+    """All five writes actually SENT, each with the method the table names.
+
+    ``test_every_operation_s_method_is_the_one_bd_serves`` reads the table
+    against a literal, which pins the value but not that the value is what
+    composes a request: an entry could be right and _compose could ignore it.
+    This drives each write through ``request`` and reads the method bd
+    actually received.
+
+    It also closes the GET failure the whole change is about. A write
+    spelled GET is not an error anywhere: ``_compose`` folds the payload into
+    the query string and ``_send`` attaches no body, so bd answers a READ and
+    the caller's rc=0 says the write landed. Here that spells out as
+    ``seen["method"] == "GET"`` with an empty body, so the assertion must be
+    on the received method, not on "no exception was raised".
+    """
+    store.set_allow_writes("relay1", ["shelter-zero"])
+    route = beads_relay.route_for("shelter-zero", operation="create")
+    cases = [
+        ("create", {"title": "t"}, "POST", "/v0/beads/issues"),
+        ("update", {"id": "cl-1", "patch": {"title": "t"}}, "PATCH",
+         "/v0/beads/issues/cl-1"),
+        ("close", {"id": "cl-1"}, "POST", "/v0/beads/issues/cl-1:close"),
+        ("comment.add", {"id": "cl-1", "text": "hi"}, "POST",
+         "/v0/beads/issues/cl-1/comments"),
+        # ``dep.add`` takes ``{actor, edges}`` and nothing else, and each edge
+        # is ``{issue_id, depends_on_id, type}``. The flat ``{issue,
+        # depends_on}`` shape is a 400 with ``unknown_parameter`` -- measured
+        # against a live bd 1.3.4 serve, not read off a document.
+        ("dep.add", {"edges": [{"issue_id": "cl-2",
+                                "depends_on_id": "cl-1",
+                                "type": "blocks"}]}, "POST",
+         "/v0/beads/dependencies:add"),
+    ]
+    for operation, payload, method, path in cases:
+        route.request(operation, payload, "machine-a")
+        seen = bd.seen[-1]
+        assert seen["method"] == method, (
+            f"{operation} reached bd as {seen['method']}, not {method} -- "
+            f"spelled GET it becomes a successful read: {seen}"
+        )
+        assert seen["path"] == path, f"{operation} went to {seen['path']}"
+        assert seen["body"], (
+            f"{operation} sent no body; a non-GET write must carry its "
+            f"arguments there, not in the query string: {seen}"
+        )
+        assert seen["body"].get(beads_relay.ACTOR_FIELD[operation]) == \
+            "machine-a", f"{operation} lost its actor: {seen['body']}"
+
+
+def test_every_write_body_carries_only_members_bd_declares(bd):
+    """Each write's body is within the member set bd 1.3.4 accepts.
+
+    Measured against a LIVE ``bd serve``, not read off a document: sending one
+    unknown member makes bd answer ``unknown_parameter`` and enumerate the
+    whole accepted set in ``detail``. Those enumerations are the values
+    below.
+
+    This is the test the ``id`` leak failed. ``id`` is absent from all four
+    of these sets -- including ``update`` (``UpdateIssueRequest`` does NOT
+    declare it, so a duplicate is a 400 rather than a silent second naming)
+    -- which is why ``_compose`` has to remove it before ``_send``
+    serializes. A body that carries one is refused BY NAME.
+    """
+    declared = {
+        "create": {"acceptance_criteria", "actor", "assignee", "defer_until",
+                   "dependencies", "description", "design", "due_at",
+                   "ephemeral", "estimated_minutes", "external_ref",
+                   "force_id_prefix", "id", "inherit_labels_from_parent",
+                   "issue_type", "labels", "metadata", "no_history", "notes",
+                   "owner", "parent_id", "priority", "sender", "status",
+                   "title", "waits_for"},
+        "update": {"actor", "expected_assignee", "expected_status",
+                   "expected_version", "force_assignee_transfer",
+                   "force_close_policy", "patch"},
+        "close": {"actor", "reason", "session", "force", "expected_version"},
+        "comment.add": {"author", "text"},
+        "dep.add": {"actor", "edges"},
+    }
+    assert set(declared) == set(beads_relay.WRITE_OPERATIONS), (
+        "this table and WRITE_OPERATIONS disagree about which writes exist"
+    )
+    store.set_allow_writes("relay1", ["shelter-zero"])
+    route = beads_relay.route_for("shelter-zero", operation="create")
+    payloads = {
+        "create": {"title": "t", "issue_type": "task"},
+        "update": {"id": "cl-1", "patch": {"title": "t"}},
+        "close": {"id": "cl-1", "reason": "done"},
+        "comment.add": {"id": "cl-1", "text": "hi"},
+        "dep.add": {"edges": [{"issue_id": "cl-2",
+                               "depends_on_id": "cl-1",
+                               "type": "blocks"}]},
+    }
+    for operation, payload in payloads.items():
+        route.request(operation, payload, "machine-a")
+        body = bd.seen[-1]["body"]
+        assert body, f"{operation} sent no body"
+        unknown = set(body) - declared[operation]
+        assert not unknown, (
+            f"{operation} sent {sorted(unknown)}, which bd refuses BY NAME "
+            f"-- its body carries {sorted(declared[operation])}: {body}"
         )
 
 
@@ -1956,13 +2110,28 @@ def test_dropping_a_board_from_the_read_list_drops_its_write(home):
 
 
 def test_a_hand_written_write_entry_that_is_not_readable_is_ignored(home):
-    """The subset rule holds for a file edited outside this code too."""
+    """The subset rule holds for a file edited outside this code too.
+
+    Read through the NORMALIZED row, not only through ``allow_writes()``.
+    Three sites intersect (``_normalize_relay``, ``allow_writes``,
+    ``allowed_writes``) and a test that goes through the reader alone stays
+    green with the normalizer's intersection deleted -- measured: deleting
+    only that one leaves this file's values unchanged. The normalizer is the
+    site that matters for ``relay_settings.state()``, which reports the row
+    straight to the screen without going through ``allow_writes()``, so a
+    grant there would be drawn as ticked while every call refused it.
+    """
     from claude_launcher import store as st
 
     st.add_relay("relay1", url="wss://relay.example/", name="host")
     st.set_allow_boards("relay1", ["alpha"])
     st.update(lambda doc: doc["daemon"]["relays"][0].update(
         {"allow_writes": ["alpha", "beta"]}))
+    row = [r for r in st.relays_config() if r["id"] == "relay1"][0]
+    assert row["allow_writes"] == ["alpha"], (
+        "the normalized row still carries 'beta', which this relay does not "
+        f"hand out for reading -- the screen would show it as writable: {row}"
+    )
     assert st.allow_writes("relay1") == ["alpha"]
     assert st.allowed_writes() == ["alpha"]
 
