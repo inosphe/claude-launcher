@@ -86,6 +86,19 @@ def test_the_browser_is_taken_from_the_environment_first(tmp_path, monkeypatch):
     assert webdebug.find_browser() == str(binary)
 
 
+def test_playwright_builds_that_lose_screencast_frames_come_after_the_ones_that_keep_them():
+    """Chrome for Testing 153 and 156 (cache revisions 1243, 1248) stop
+    delivering Page.screencastFrame under --headless=new; Chromium 141 (1194)
+    delivers them (claunch-gjy42.2). The newest build is no longer the first."""
+    root = "/h/.cache/ms-playwright/"
+    paths = [root + d + "/chrome-linux64/chrome"
+             for d in ("chromium-1134", "chromium-1248", "chromium-1194", "chromium-1243", "chromium-999")]
+    ordered = webdebug.order_playwright_builds(paths)
+    assert [Path(p).parts[-3] for p in ordered] == [
+        "chromium-1194", "chromium-1134", "chromium-999", "chromium-1248", "chromium-1243"]
+    assert webdebug.SCREENCAST_UNRELIABLE_FROM_REVISION == 1243
+
+
 def test_a_browser_that_is_not_there_is_named_not_guessed(monkeypatch):
     monkeypatch.setenv(webdebug.BROWSER_ENV, "/nonexistent/chrome")
     monkeypatch.setattr(webdebug, "browser_candidates", lambda: ["/nonexistent/chrome"])
