@@ -187,6 +187,19 @@ const factRows = card => card.locator('.gate-facts').evaluate(box => {
     // first answer, with nothing in it: these requests arrive after it.
     await page.evaluate(() => gateFirstLoadPrime("spawn", []));
     await page.evaluate(() => refreshSpawnGate());
+    // The state word beside a session's name (` · idle`) is written by
+    // refreshGateSessionStates, which the dashboard poll runs every 5s — not
+    // by the card's own build. A harness that only primed the spawn feed read
+    // the card before that poll ever fired and saw the name alone, so the
+    // assertion below flipped on whichever finished first: this harness ran
+    // in 0.68s in the suite (no poll yet) and passed four hand runs that each
+    // outlasted the tick (claunch-fczbe). Prime what that tick primes,
+    // rather than racing it: the poll's own two steps are the cache it reads
+    // and the pass that writes the words.
+    await page.evaluate(sessions => {
+      sessionsCache = structuredClone(sessions);
+      refreshGateSessionStates();
+    }, SESSIONS);
 
     const spawnCard = page.locator('.notice.spawn-gate', { hasText: 'no running session does it' });
     const childCard = page.locator('.notice.spawn-gate', { hasText: 'child session requested under' });
