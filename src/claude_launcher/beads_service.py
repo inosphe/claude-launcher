@@ -168,25 +168,77 @@ def shared_pid_alive() -> bool:
     return True
 
 
+#: The three answers ``shared_server_verdict`` can give. Kept as literal
+#: strings rather than an enum so they read the same in a log line, a test
+#: assertion and an operator's grep.
+OK = "ok"
+NO_SUPERVISOR = "no_supervisor"
+FOREIGN_OWNER = "foreign_owner"
+
+
+def shared_server_verdict(port_probe: Callable[[], bool] = None,
+                          pid_alive: Callable[[], bool] = None) -> str:
+    """Whether the shared server on the port is *ours*. Returns one of the
+    three literals above.
+
+    A caller that only asked "does 3308 answer?" cannot tell our server from
+    a squatter: on 2026-11-20 an orphaned ``dolt sql-server`` whose config
+    directory had been deleted held 3308 for 3h19m, and neither ``ss`` nor
+    ``lsof`` could name its owner. Port-only is what let it read as healthy.
+
+    The distinction the third answer carries is the whole point. A daemon
+    that took the port's word for it would read boards through a server it
+    does not own; refusing to start is the lesser failure. The supervisor
+    itself keeps running and warns (it must not kill a stranger's process),
+    but it needs to *say* which of the two cases it is in, and
+    ``supervise`` was previously doing that with a bare ``if not
+    shared_pid_alive()`` that no caller could branch on.
+
+    Both probes are injected so a test never touches the real 3308 or the
+    real ``/proc`` -- the same style as ``supervise``.
+    """
+    port_probe = port_probe or port_open
+    pid_alive = pid_alive or shared_pid_alive
+    if not port_probe():
+        # Nothing answers. Whether a stale pid file survives is irrelevant:
+        # a server we cannot reach is not a server.
+        return NO_SUPERVISOR
+    if not pid_alive():
+        # Something answers and it is not the process bd recorded. Also the
+        # case of no pid file at all -- a fresh machine has none, but a
+        # fresh machine also has no listener, so reaching here means a
+        # stranger took the port.
+        return FOREIGN_OWNER
+    return OK
+
+
 def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
               once: bool = False,
               out: Callable[[str], None] = None,
               port_probe: Callable[[], bool] = None,
+              pid_alive: Callable[[], bool] = None,
               starter: Callable[[Path], subprocess.CompletedProcess] = None
               ) -> int:
     """Keep the shared server answering. Returns an exit code.
 
     ``once`` makes one pass and returns -- for a unit test, or for a timer
     that wants "make sure it is up" rather than a resident process.
+
+    The decision comes from ``shared_server_verdict`` and nowhere else, so a
+    caller reading this log line and a caller reading the function get the
+    same three cases.
     """
     out = out or (lambda line: print(line, flush=True))
     port_probe = port_probe or port_open
+    pid_alive = pid_alive or shared_pid_alive
     starter = starter or start_server
     while True:
-        if port_probe():
+        verdict = shared_server_verdict(port_probe=port_probe,
+                                        pid_alive=pid_alive)
+        if verdict in (OK, FOREIGN_OWNER):
             out(f"beads service: shared server answering on "
                 f"{SHARED_HOST}:{SHARED_PORT}")
-            if not shared_pid_alive():
+            if verdict == FOREIGN_OWNER:
                 # The port answers but bd's recorded pid is not running, so
                 # whatever holds 3308 is not the shared server. Starting over
                 # it is impossible (the bind would fail) and pretending it is

@@ -176,3 +176,51 @@ def test_an_answering_port_with_a_dead_pid_warns(shared):
     assert any("another program may own this port" in ln for ln in lines), (
         "the port answers but bd's pid is not running; silence would let a "
         "squatter read as our own server")
+
+
+# --------------------------------------------------------------------------- #
+# shared_server_verdict
+# --------------------------------------------------------------------------- #
+
+def test_a_closed_port_is_no_supervisor_whatever_the_pid_file_says():
+    # A stale pid file outlives its process; a server we cannot reach is not
+    # a server, and calling that "foreign" would send an operator hunting for
+    # a squatter that is not there.
+    for pid_alive in (lambda: True, lambda: False):
+        assert beads_service.shared_server_verdict(
+            port_probe=lambda: False, pid_alive=pid_alive
+        ) == beads_service.NO_SUPERVISOR
+
+
+def test_an_answering_port_with_the_recorded_pid_is_ok():
+    assert beads_service.shared_server_verdict(
+        port_probe=lambda: True, pid_alive=lambda: True
+    ) == beads_service.OK
+
+
+def test_an_answering_port_with_a_foreign_process_is_foreign_owner():
+    # The measured failure this exists for: an orphaned `dolt sql-server`
+    # held 3308 for 3h19m with its config directory deleted, so `ss`/`lsof`
+    # could not name it. A port-only check calls that healthy.
+    assert beads_service.shared_server_verdict(
+        port_probe=lambda: True, pid_alive=lambda: False
+    ) == beads_service.FOREIGN_OWNER
+
+
+def test_an_answering_port_with_no_pid_file_is_foreign_owner(shared):
+    # No pid file at all, but something answers: a fresh machine has no pid
+    # file AND no listener, so a listener without one is a stranger. The real
+    # shared_pid_alive is used here -- no injection -- so the missing-file
+    # branch is the one under test.
+    assert not (shared / "dolt-server.pid").exists()
+    assert beads_service.shared_server_verdict(
+        port_probe=lambda: True
+    ) == beads_service.FOREIGN_OWNER
+
+
+def test_the_three_verdicts_are_distinct():
+    # supervise branches on these literals; a typo shared between two of them
+    # would silently merge "start the server" with "warn about a squatter".
+    literals = {beads_service.OK, beads_service.NO_SUPERVISOR,
+                beads_service.FOREIGN_OWNER}
+    assert len(literals) == 3
