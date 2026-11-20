@@ -31,6 +31,8 @@ import subprocess
 
 import pytest
 
+from pathlib import Path
+
 from claude_launcher import beads_service
 
 
@@ -1182,3 +1184,106 @@ def test_the_first_enumerated_board_is_used_when_from_is_not_server_mode(
     assert started == [a], (
         "an embedded --from board cannot be started in; the first server "
         "board in registry order is the deterministic answer")
+
+
+# --------------------------------------------------------------------------- #
+# the three-valued board mode (claunch-d4z32)
+# --------------------------------------------------------------------------- #
+def _board_both(tmp_path, *, metadata_mode, yaml_shared, name="b"):
+    """A ``.beads/`` with EITHER file written, or both.
+
+    ``None`` means "do not write that file at all", which is the state that
+    makes the two files disagree -- the whole reason the verdict has three
+    values.
+    """
+    import yaml as _yaml
+
+    beads = tmp_path / name / ".beads"
+    beads.mkdir(parents=True)
+    if metadata_mode is not None:
+        (beads / "metadata.json").write_text(
+            json.dumps({"dolt_mode": metadata_mode}))
+    if yaml_shared is not None:
+        (beads / "config.yaml").write_text(
+            _yaml.safe_dump({"dolt": {"shared-server": yaml_shared}}))
+    return beads
+
+
+@pytest.mark.parametrize("label, metadata_mode, yaml_shared, expected", [
+    # the three shapes measured on bd 1.3.4 -- see claunch-d4z32's comment
+    ("embedded", "embedded", None, beads_service.BOARD_EMBEDDED),
+    ("shared-server", "server", True, beads_service.BOARD_SERVER),
+    ("--server --server-port 3391", "server", None,
+     beads_service.BOARD_MODE_MISMATCH),
+    # and the two disagreements, one file at a time
+    ("yaml asks, metadata never recorded", "embedded", True,
+     beads_service.BOARD_MODE_MISMATCH),
+    ("metadata says server, yaml says no", "server", False,
+     beads_service.BOARD_MODE_MISMATCH),
+])
+def test_the_five_board_shapes_decide_to_their_own_answers(
+        tmp_path, label, metadata_mode, yaml_shared, expected):
+    """**Both files are read, and disagreement is its own answer.**
+
+    The measured facts this pins (bd 1.3.4, 2026-11-20):
+
+    * a ``--server --server-port 3391`` board writes ``dolt_mode: "server"``
+      and NO ``dolt.shared-server`` -- so metadata alone calls it a
+      shared-server board, which it is not;
+    * ``bd config set dolt.shared-server true`` writes only ``config.yaml``
+      and leaves metadata alone -- the mirror image;
+    * when both are present and disagree, ``bd`` obeys ``config.yaml``
+      (measured: metadata naming 3391, yaml saying shared-server, bd dials
+      3308).
+
+    A boolean predicate cannot carry that, which is why the third value
+    exists. Each row is a separate shape rather than a loop over "server",
+    because the answer differs by WHICH file said it.
+    """
+    beads = _board_both(tmp_path, metadata_mode=metadata_mode,
+                        yaml_shared=yaml_shared, name=label.replace(" ", "_"))
+    assert beads_service.board_board_mode(beads) == expected, label
+
+
+def test_a_mismatch_counts_as_server_for_the_daemons_refusal(tmp_path):
+    """The bool predicate is CONSERVATIVE over the three-valued one.
+
+    The B rule uses it to decide whether to refuse starting without a
+    server. Refusing is recoverable (start the supervisor); reading boards
+    through a stranger's server is not -- so a board that only MIGHT need
+    the server is counted as needing it.
+    """
+    beads = _board_both(tmp_path, metadata_mode="server", yaml_shared=None)
+    assert beads_service.board_board_mode(beads) == beads_service.BOARD_MODE_MISMATCH
+    assert beads_service.board_uses_shared_server(beads) is True
+    # And the truly-embedded board is not swept up by that.
+    plain = _board_both(tmp_path, metadata_mode="embedded", yaml_shared=None,
+                        name="plain")
+    assert beads_service.board_uses_shared_server(plain) is False
+
+
+def test_a_server_board_without_the_yaml_key_is_a_mismatch_not_a_server():
+    """The defect this issue fixes, stated as the assertion that bleeds.
+
+    Before claunch-d4z32, ``board_uses_shared_server`` returned True for a
+    ``--server --server-port 3391`` board, so the daemon's B rule counted it
+    as reading the machine-wide shared server and refused to start when 3308
+    was empty. Every real board is embedded today, so the false positive
+    could not fire -- and the boards this migration creates are exactly the
+    ones that would make it fire.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        beads = _board_both(Path(tmp), metadata_mode="server",
+                            yaml_shared=None)
+        assert beads_service.board_board_mode(beads) != beads_service.BOARD_SERVER
+
+
+def test_the_three_board_modes_are_distinct():
+    # api.py's mode column and the migration's comparison both branch on
+    # these literals; a typo shared between two would merge "on the server"
+    # with "the files disagree".
+    literals = {beads_service.BOARD_EMBEDDED, beads_service.BOARD_SERVER,
+                beads_service.BOARD_MODE_MISMATCH}
+    assert len(literals) == 3

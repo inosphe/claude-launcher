@@ -2032,7 +2032,23 @@ def _warn_if_switch_left_the_board_alone(
     beads_dir = Path(ref.root) / BEADS_DIR
     if not (beads_dir / "metadata.json").is_file():
         return
-    if beads_service.board_uses_shared_server(beads_dir):
+    mode = beads_service.board_board_mode(beads_dir)
+    if mode == beads_service.BOARD_SERVER:
+        return
+    if mode == beads_service.BOARD_MODE_MISMATCH:
+        # The two files disagree, so which one is wrong is what an operator
+        # has to be told; "embedded" would send them looking at the wrong
+        # half, and silence would leave bd and claunch believing different
+        # things about one board (claunch-d4z32).
+        print(
+            f"warn: board {ref.name} is in a mixed state -- its "
+            f"metadata.json and config.yaml disagree about whether it reads "
+            f"through the shared server, so bd and claunch will act on "
+            f"different beliefs. It was left alone. Settle it before "
+            f"migrating: the migration's comparison step reports both "
+            f"files (see claunch-e0sop)",
+            file=sys.stderr,
+        )
         return
     print(
         f"warn: board {ref.name} already exists and is embedded, so it was "

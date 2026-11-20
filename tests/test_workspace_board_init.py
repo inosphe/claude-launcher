@@ -162,7 +162,15 @@ def test_the_workspaces_list_carries_the_command_and_the_board_facts(tmp_path, f
 
 
 def test_an_existing_board_reports_its_mode(tmp_path, fresh):
-    """The hint says WHY a board needs setting up, so the mode is the value."""
+    """The hint says WHY a board needs setting up, so the mode is the value.
+
+    **Both files, since claunch-d4z32.** This test used to write only
+    ``metadata.json`` and expect ``"server"``. That is now
+    ``"mismatch"``: metadata says server and ``config.yaml`` carries no
+    ``dolt.shared-server``, which is exactly the ``--server --server-port N``
+    shape that ``bd`` does NOT read through the shared server. A board that
+    is genuinely on the shared server has both (the third assertion).
+    """
     (fresh / ".beads").mkdir()
     (fresh / ".beads" / "beads.db").write_bytes(b"")
     (fresh / ".beads" / "metadata.json").write_text(
@@ -185,7 +193,26 @@ def test_an_existing_board_reports_its_mode(tmp_path, fresh):
     doc = _run(run)
     row = [w for w in doc["workspaces"] if w["name"] == "alpha"][0]
     assert row["board_missing"] is False
-    assert row["board_mode"] == "server"
+    assert row["board_mode"] == "mismatch"
+
+    # The two agreeing states, each from the same route. Written here rather
+    # than as a separate test because the row is rebuilt per request and the
+    # question is what the ROUTE reports, not what the predicate answers.
+    for yaml_body, expected in (
+        ("dolt:\n    shared-server: true\n", "server"),
+        (None, "embedded"),
+    ):
+        (fresh / ".beads" / "metadata.json").write_text(
+            '{"dolt_mode": "embedded"}' if yaml_body is None
+            else '{"dolt_mode": "server"}', encoding="utf-8")
+        config = fresh / ".beads" / "config.yaml"
+        if yaml_body is None:
+            config.write_text("# no dolt block\n", encoding="utf-8")
+        else:
+            config.write_text(yaml_body, encoding="utf-8")
+        doc = _run(run)
+        row = [w for w in doc["workspaces"] if w["name"] == "alpha"][0]
+        assert row["board_mode"] == expected, (yaml_body, row["board_mode"])
 
 
 # --------------------------------------------------------------------------- #

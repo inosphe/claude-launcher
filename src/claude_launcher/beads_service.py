@@ -225,13 +225,127 @@ def shared_server_verdict(port_probe: Callable[[], bool] = None,
     return OK
 
 
+#: What a board's two files can say about its storage mode, as one answer.
+#: Three values rather than a bool because the two files can DISAGREE, and
+#: that state has to survive the predicate: a board whose ``metadata.json``
+#: says server but whose ``config.yaml`` does not switch is one bd will not
+#: read through the server, and folding it into True would make the daemon
+#: refuse to start over a server that board never uses (claunch-d4z32).
+BOARD_EMBEDDED = "embedded"
+BOARD_SERVER = "server"
+BOARD_MODE_MISMATCH = "mismatch"
+
+
+def _metadata_says_server(beads_dir: Path) -> Optional[bool]:
+    """``metadata.json``'s answer, or ``None`` when it cannot answer.
+
+    ``None`` is DIFFERENT from False: a missing or half-written file is a
+    board that has not said anything yet, and a board that cannot describe
+    itself must not be the reason a daemon refuses to start.
+    """
+    meta = Path(beads_dir) / "metadata.json"
+    try:
+        doc = json.loads(meta.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    return doc.get("dolt_mode") == "server"
+
+
+def _config_says_shared_server(beads_dir: Path) -> Optional[bool]:
+    """``config.yaml``'s ``dolt.shared-server``, or ``None`` when absent.
+
+    This is the file ``bd`` actually obeys: measured on 1.3.4, with
+    ``metadata.json`` naming port 3391 and ``config.yaml`` carrying
+    ``dolt.shared-server: true``, ``bd`` dials 3308 -- the yaml wins. So a
+    board is only ON the shared server when this says so, whatever metadata
+    records.
+
+    Absent is ``None``, not False: an embedded board has no ``dolt:`` block
+    at all, and so does a file that could not be parsed. The caller decides
+    what to do with "cannot say" (see :func:`board_board_mode`).
+    """
+    config = Path(beads_dir) / "config.yaml"
+    try:
+        # Imported here: beads_service is imported by the CLI's help path,
+        # and a YAML import at module scope would pay for it on every
+        # `claunch beads --help`.
+        import yaml
+    except ImportError:  # pragma: no cover -- yaml ships with claunch
+        return None
+    try:
+        doc = yaml.safe_load(config.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    block = doc.get("dolt")
+    if not isinstance(block, dict) or "shared-server" not in block:
+        return None
+    return block.get("shared-server") is True
+
+
+def board_board_mode(beads_dir: Path) -> str:
+    """Which storage mode this board is actually in: one of the three
+    ``BOARD_*`` literals.
+
+    **Both files, and a disagreement is its own answer.** Three measured
+    facts make this necessary:
+
+    * ``metadata.json``'s ``dolt_mode`` is what CLAUNCH reads today, and it
+      cannot tell a ``--server --server-port 3391`` board from a
+      ``--shared-server`` one -- both say ``"server"``.
+    * ``config.yaml``'s ``dolt.shared-server`` is what BD obeys, and it
+      OVERRIDES metadata's port.
+    * Neither file updates the other. ``bd init --shared-server`` writes
+      both, but ``bd config set dolt.shared-server true`` writes only the
+      yaml, and a hand-run ``--server`` writes only the metadata.
+
+    So a board can say "server" in one file and nothing in the other, and
+    the honest answer for that board is ``BOARD_MODE_MISMATCH`` -- not
+    "server", because bd would not read it through the server, and not
+    "embedded", because claunch already believes otherwise.
+    """
+    in_metadata = _metadata_says_server(beads_dir)
+    in_config = _config_says_shared_server(beads_dir)
+    if in_metadata is None:
+        # A board that cannot describe itself is embedded for every purpose
+        # claunch has: it must never be the reason a daemon refuses to
+        # start, and a half-written metadata.json is mid-creation, not
+        # mid-migration. Reported as embedded even when the yaml asks for
+        # the server -- such a board has no database claunch can name yet,
+        # and the migration's own comparison reads the yaml separately.
+        return BOARD_EMBEDDED
+    if in_metadata and in_config is True:
+        return BOARD_SERVER
+    if in_metadata or in_config is True:
+        # Exactly one file says server. Three measured ways to get here:
+        # a `--server --server-port 3391` board (metadata only), a
+        # `bd config set dolt.shared-server true` on an embedded board
+        # (yaml only), and a half-migrated board. All three are boards whose
+        # two files disagree about what bd will do, which is the state this
+        # value exists to name rather than guess at.
+        return BOARD_MODE_MISMATCH
+    return BOARD_EMBEDDED
+
+
 def board_uses_shared_server(beads_dir: Path) -> bool:
     """Whether one board's ``.beads/`` says it reads through a Dolt server.
 
-    ``bd`` records this in ``metadata.json`` as ``"dolt_mode": "server"``
-    for a shared-server board and ``"embedded"`` for the default layout. The
-    config file (``config.yaml``) is the *request*; ``metadata.json`` is what
-    ``bd init`` actually established, so that is what is read.
+    **Conservative over :func:`board_board_mode`**: a mismatch counts as
+    True. The daemon's B rule asks this question to decide whether to refuse
+    starting without a server, and refusing is the recoverable direction --
+    the operator can start the supervisor. Reading boards through a
+    stranger's server is not recoverable. A caller that needs to DISTINGUISH
+    the mismatch (the migration's comparison step, the workspaces page's
+    mode column) calls :func:`board_board_mode` instead.
+
+    ``bd`` records the mode in ``metadata.json`` as ``"dolt_mode": "server"``
+    and the request in ``config.yaml`` as ``dolt.shared-server: true``; this
+    predicate is true only when the two agree. Before claunch-d4z32 it read
+    metadata alone, which called every ``--server`` board a shared-server
+    board -- and the boards the migration creates are exactly those.
 
     **Do not substitute a file-existence check.** A ``bd`` board's database
     is the ``embeddeddolt`` *directory* beside ``beads.db`` (see
@@ -245,14 +359,7 @@ def board_uses_shared_server(beads_dir: Path) -> bool:
     refuses to start, or a half-migrated checkout could not be repaired by
     starting the daemon.
     """
-    meta = Path(beads_dir) / "metadata.json"
-    try:
-        doc = json.loads(meta.read_text())
-    except (OSError, ValueError):
-        return False
-    if not isinstance(doc, dict):
-        return False
-    return doc.get("dolt_mode") == "server"
+    return board_board_mode(beads_dir) != BOARD_EMBEDDED
 
 
 def any_board_uses_shared_server(beads_dirs: Iterable[Path]) -> bool:
