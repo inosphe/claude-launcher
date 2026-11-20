@@ -897,6 +897,71 @@ def test_foreground_does_not_detach(shared, tmp_path, monkeypatch):
         _args(from_dir=str(tmp_path), once=True, foreground=True)) == 0
 
 
+def test_once_still_exits_five_when_the_bootstrap_is_missing(
+        shared, tmp_path, monkeypatch):
+    # ``--once`` is not the same question as ``--foreground``: it asks "one
+    # pass or many", not "is a person reading". The mode split introduced
+    # ``stop_when_bootstrap_missing`` and folded ``--once`` into the
+    # foreground arm, so a single pass with no server-mode board started
+    # returning 0 where 7521c47a5 returned BOOTSTRAP_REQUIRED_EXIT.
+    #
+    # 0 is the dangerous answer here: a timer that runs ``--once`` reads it
+    # as "the server is up", while the bootstrap makes ``bd dolt start`` fail
+    # deterministically forever. That is the silent-never-comes-up failure
+    # this whole branch exists to remove, so the exit code is pinned.
+    #
+    # Found by the reviewer (s7073-k) at a6536629d; nothing in the suite
+    # covered it -- ``test_no_server_board_exits_on_the_first_pass`` calls
+    # ``supervise(once=False)``.
+    monkeypatch.setattr(beads_service, "port_open", lambda: False)
+    monkeypatch.setattr(beads_service, "shared_pid_alive", lambda: False)
+    # A registry that reads fine and holds no server-mode board: a known
+    # "nothing", which is the refusal branch (None would mean "unknown").
+    monkeypatch.setattr(beads_service, "board_beads_dirs",
+                        lambda: [_board(tmp_path, "embedded")])
+    started = []
+
+    def boom(*a, **kw):         # pragma: no cover - must not be reached
+        started.append(1)
+        raise AssertionError("--once must not detach")
+
+    monkeypatch.setattr(beads_service, "_popen_detached", boom)
+    rc = beads_service.run(_args(from_dir=str(tmp_path), once=True))
+    assert rc == beads_service.BOOTSTRAP_REQUIRED_EXIT
+    assert started == [], "--once must not spawn a supervisor either"
+
+
+def test_the_cli_default_reaches_detach(shared, tmp_path, monkeypatch):
+    # The one path the operator actually types: ``claunch beads service``
+    # with neither ``--foreground`` nor ``--once``. Every other detach test
+    # calls ``detach()`` itself, so the branch in ``run()`` that decides to
+    # call it had no test of its own -- the reviewer (s7073-k) found that
+    # replacing that branch with ``if False:`` still left the module green.
+    #
+    # So this walks ``run(_args())`` with the CLI defaults and pins that
+    # ``_popen_detached`` was reached. ``detach`` is monkeypatched to record
+    # rather than spawn, so no process starts and the lock is never taken.
+    reached = []
+
+    def fake_detach(from_dir, args, **kw):
+        reached.append(from_dir)
+        return 0
+
+    monkeypatch.setattr(beads_service, "detach", fake_detach)
+    monkeypatch.setattr(beads_service, "port_open", lambda: False)
+    monkeypatch.setattr(beads_service, "shared_pid_alive", lambda: False)
+
+    def boom(*a, **kw):         # pragma: no cover - must not be reached
+        raise AssertionError(
+            "the default mode must hand off to detach, not supervise")
+
+    monkeypatch.setattr(beads_service, "supervise", boom)
+    rc = beads_service.run(_args(from_dir=str(tmp_path)))
+    assert rc == 0
+    assert reached == [tmp_path.resolve()], (
+        "the CLI default (no --foreground, no --once) must detach")
+
+
 def test_the_bootstrap_sentence_is_said_once_when_detached(shared, tmp_path):
     # Requirement 4, the half whose meaning changed with ④. A detached
     # supervisor has nobody watching and nothing that restarts it, so stopping
