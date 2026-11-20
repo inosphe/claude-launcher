@@ -40,6 +40,8 @@ const src = fs.readFileSync(
    rather than with a number retyped here. */
 const API_TIMEOUT = src.match(/const API_TIMEOUT_MS = (\d+);/);
 if (!API_TIMEOUT) throw new Error("cannot locate API_TIMEOUT_MS");
+const ACTION_TIMEOUT = src.match(/const API_ACTION_TIMEOUT_MS = (\d+);/);
+if (!ACTION_TIMEOUT) throw new Error("cannot locate API_ACTION_TIMEOUT_MS");
 
 function slice(name) {
   const start = src.indexOf(`function ${name}(`);
@@ -74,6 +76,7 @@ function build(handler, extra = {}) {
   }, extra);
   const code = [
     `const API_TIMEOUT_MS = ${API_TIMEOUT[1]};`,
+    `const API_ACTION_TIMEOUT_MS = ${ACTION_TIMEOUT[1]};`,
     slice("api"),
     slice("apiFetch"),
     slice("budgeted"),
@@ -386,7 +389,7 @@ async function aRequestNobodyAnswersStillSettles() {
   // failing it (the pass line is printed at the end, and node exits 0 when
   // the loop drains).
   const outcome = await Promise.race([
-    app.api("/api/hangs", { method: "POST", body: "{}" })
+    app.api("/api/hangs", { method: "GET", noBatch: true })
       .then((resp) => `answered ${resp.status}`, (err) => `rejected ${err.message}`),
     new Promise((resolve) => setTimeout(() => resolve("never settled"), 2000)),
   ]);
@@ -413,11 +416,52 @@ async function aRequestNobodyAnswersStillSettles() {
   assert.strictEqual(seen[0], own.signal, "a caller's own signal is the one used");
   await plain.api("/api/free", { method: "POST", body: "{}", timeout: 0 });
   assert.strictEqual(seen[1], undefined, "timeout: 0 leaves the request unbounded");
-  await plain.api("/api/bounded", { method: "POST", body: "{}" });
+  await plain.api("/api/bounded", { method: "GET", noBatch: true });
   assert.ok(seen[2] && typeof seen[2].aborted === "boolean",
             "an ordinary read carries a deadline signal");
   assert.ok(!("timeout" in plain.calls[2].opts),
             "the deadline is the page's, not an option handed to fetch");
+}
+
+async function sessionActionsOutliveTheReadDeadline() {
+  assert.ok(Number(ACTION_TIMEOUT[1]) > Number(API_TIMEOUT[1]));
+  for (const [url, opts, limit, sessionAction] of [
+    ["/api/sessions", { method: "POST" }, Number(ACTION_TIMEOUT[1]), true],
+    ["/api/sessions/parent/children", { method: "POST" }, Number(ACTION_TIMEOUT[1]), true],
+    ["/api/sessions/s1/kill", { method: "POST" }, Number(ACTION_TIMEOUT[1]), true],
+    ["/api/sessions/s1/kill?winddown=0", { method: "POST" }, Number(ACTION_TIMEOUT[1]), true],
+    ["/api/sessions", { method: "GET", noBatch: true }, Number(API_TIMEOUT[1]), false],
+    ["/api/sessions/check", { method: "POST" }, Number(API_TIMEOUT[1]), false],
+    ["/api/settings", { method: "POST" }, Number(API_TIMEOUT[1]), false],
+    ["/api/batch", { method: "POST" }, Number(API_TIMEOUT[1]), false],
+    ["/api/sessions/s1", { method: "DELETE" }, Number(API_TIMEOUT[1]), false],
+    ["/api/sessions", { method: "POST", timeout: 42 }, 42, true],
+  ]) {
+    let expire, delay, finish, cleared = false;
+    const app = build((u, init) => new Promise((resolve, reject) => {
+      finish = () => resolve(jsonResponse({ name: "s1", status: "exited" }));
+      init.signal.addEventListener("abort", () => reject(init.signal.reason));
+    }), {
+      setTimeout: (fn, ms) => { expire = fn; delay = ms; cleared = false; return 1; },
+      clearTimeout: () => { cleared = true; },
+    });
+    const response = app.api(url, opts);
+    await Promise.resolve();
+    assert.strictEqual(delay, limit, `${url} uses its operation's deadline`);
+    // A response arriving after the old 30 s limit still reaches the caller.
+    const elapsed = Number(API_TIMEOUT[1]) + 1;
+    if (limit > Number(API_TIMEOUT[1]) && delay <= elapsed) expire();
+    finish();
+    assert.strictEqual((await response).status, 200);
+    assert.ok(cleared, "a completed request removes its deadline timer");
+
+    const timed = app.api(url, opts);
+    await Promise.resolve();
+    expire();
+    await assert.rejects(timed, (err) => sessionAction
+      ? err.name === "TimeoutError" && /may still complete.*check its status/.test(err.message)
+      : err.name === "AbortError");
+  }
 }
 
 (async () => {
@@ -430,5 +474,6 @@ async function aRequestNobodyAnswersStillSettles() {
   await anOlderDaemonStillServesThePage();
   await twoCallersOfOnePathEachReadTheirOwnAnswer();
   await aRequestNobodyAnswersStillSettles();
+  await sessionActionsOutliveTheReadDeadline();
   console.log("batchpoll_check ok");
 })().catch((err) => { console.error(err); process.exit(1); });

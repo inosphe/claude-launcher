@@ -104,16 +104,25 @@ function relogin() {
    reason and in its own words. 30 s is between that probe's 10 s and
    POLL_STUCK_MS: long enough for the slowest page read on a loaded daemon
    (the run page's read took seconds, claunch-02w8s), short enough that a
-   hang does not outlive the reader's patience. A caller with its own budget
+   hang does not outlive the reader's patience. Session creation and
+   termination use the longer deadline below. A caller with its own budget
    passes `timeout` (0 turns this off) or its own `signal`. */
 const API_TIMEOUT_MS = 30000;
+// Session creation and termination can wait for board operations (whose own
+// deadline is 60 s) and onboarding. Aborting their response at the poll-read
+// deadline loses the result even when the daemon completes the action.
+const API_ACTION_TIMEOUT_MS = 180000;
 
 function apiFetch(path, opts) {
   const o = opts || {};
+  const method = String(o.method || "GET").toUpperCase();
+  const sessionAction = method === "POST" &&
+    /^\/api\/sessions(?:\/[^/?]+\/(?:children|kill))?(?:\?.*)?$/.test(path);
+  const defaultLimit = sessionAction ? API_ACTION_TIMEOUT_MS : API_TIMEOUT_MS;
   // `timeout: 0` turns the deadline off; a value that is not a number keeps
   // the default rather than silently meaning "no limit".
-  const asked = o.timeout === undefined ? API_TIMEOUT_MS : Number(o.timeout);
-  const limit = asked === 0 ? 0 : (asked > 0 ? asked : API_TIMEOUT_MS);
+  const asked = o.timeout === undefined ? defaultLimit : Number(o.timeout);
+  const limit = asked === 0 ? 0 : (asked > 0 ? asked : defaultLimit);
   const init = { credentials: "same-origin", ...o };
   delete init.timeout;
   // A caller's signal wins: it bounds the request for a reason of its own,
@@ -122,7 +131,16 @@ function apiFetch(path, opts) {
     return fetch(url(path), init);
   }
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), limit);
+  const timer = setTimeout(() => {
+    if (!sessionAction) {
+      abort.abort();
+      return;
+    }
+    const error = new Error(`Request timed out after ${limit / 1000} seconds.` +
+      " The daemon may still complete this action; check its status before trying again.");
+    error.name = "TimeoutError";
+    abort.abort(error);
+  }, limit);
   init.signal = abort.signal;
   return fetch(url(path), init).finally(() => clearTimeout(timer));
 }
