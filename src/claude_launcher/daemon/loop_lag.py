@@ -350,6 +350,18 @@ class LoopLag:
                 self.interval,
                 time.strftime("%H:%M:%S"),
             )
+            # These are the queue sizes at the first wake-up after the stall,
+            # not counts captured during it. Some event-loop implementations
+            # do not expose asyncio's internal queues.
+            try:
+                loop = asyncio.get_running_loop()
+                scheduled = len(loop._scheduled)
+                ready = len(loop._ready)
+            except (RuntimeError, AttributeError, TypeError):
+                pass
+            else:
+                log.warning("event loop queues after stall: scheduled=%d ready=%d",
+                            scheduled, ready)
         self._samples.append((now, late))
         horizon = now - self.window
         while self._samples and self._samples[0][0] < horizon:
