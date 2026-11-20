@@ -264,8 +264,18 @@ def test_model_permission_timeout_cancels_and_allows_corrected_retry(home, tmp_p
     result = asyncio.run(world.gate.expire(row["id"]))
     assert result["status"] == "expired"
     assert not world.created
-    assert "retry" in world.notes[0][1]
-    assert "small or large" in world.notes[0][1]
+    note = world.notes[0][1]
+    # Everything this sentence offers has to work under spawn.DEFAULTS, and
+    # under those the model gate is shut: a retry naming small or large ends
+    # in SpawnDenied (claunch-1x549.2; test_spawn_api measures that path). So
+    # the sentence offers the person's approval, and names the key for
+    # whoever wants the other route.
+    # The sentence starts a new clause, so it is capitalised: match the middle
+    # of the phrase, not its first word (an earlier version of this test read
+    # "ask the person" and went red on the real wording, claunch-1x549.1).
+    assert "person to approve the original request" in note
+    assert "spawn.allow_args" in note
+    assert "small or large" not in note
 
 
 def test_model_permission_person_can_approve(home, tmp_path):
@@ -996,13 +1006,17 @@ def test_card_facts_fill_a_childs_blanks_from_its_asker(home, tmp_path):
 
     (tmp_path / "repo").mkdir()
     workspaces.add(str(tmp_path / "repo"), "repo")
-    asker = {"profile": "work", "cwd": str(tmp_path / "repo" / ".claude" / "worktrees" / "w1"),
+    asker = {"profile": "work", "model": "opus",
+             "cwd": str(tmp_path / "repo" / ".claude" / "worktrees" / "w1"),
              "project": "alpha"}
     facts = spawn_gate.card_facts({"role": "worker", "workflow": "improv-worker-v2",
                                    "worktree": "w1-kid"}, asker)
     assert list(facts) == list(spawn_gate.CARD_FIELDS)
     assert facts["project"] == {"value": "alpha", "inherited": True}
     assert facts["profile"] == {"value": "work", "inherited": True}
+    # A child that names no model runs on its asker's (claunch-1x549.1):
+    # the row says which model that is, not where the profile defaults.
+    assert facts["model"] == {"value": "opus", "inherited": True}
     # the workspace is the DIRECTORY the child would run in; the checkout it
     # asked for is its own row (claunch-8x6v2)
     assert facts["workspace"] == {"value": "repo/.claude/worktrees/w1",
@@ -1010,6 +1024,30 @@ def test_card_facts_fill_a_childs_blanks_from_its_asker(home, tmp_path):
     assert facts["worktree"] == {"value": "w1-kid", "inherited": False}
     assert facts["role"] == {"value": "worker", "inherited": False}
     assert facts["workflow"] == {"value": "improv-worker-v2", "inherited": False}
+
+
+def test_card_facts_name_the_model_a_request_asks_for(home, tmp_path):
+    from claude_launcher import workspaces
+
+    (tmp_path / "repo").mkdir()
+    workspaces.add(str(tmp_path / "repo"), "repo")
+    asker = {"profile": "work", "model": "opus", "cwd": str(tmp_path / "repo")}
+    facts = spawn_gate.card_facts({"model": "small"}, asker)
+    assert facts["model"] == {"value": "small", "inherited": False}
+    # An asker with no model of its own leaves the row empty, and the empty
+    # says WHICH empty (claunch-8fvr5): the profile's own model, not a dash
+    # the daemon lost.
+    bare = spawn_gate.card_facts({}, {"profile": "work", "cwd": str(tmp_path / "repo")})
+    assert bare["model"] == {"value": "", "inherited": False,
+                             "note": "the profile's own model"}
+    # A top-level request is not this inheritance: `api._root_spec` carries
+    # the asker's profile over and nothing about its model, so an unnamed
+    # model there really is the profile's own.
+    top = spawn_gate.card_facts({}, asker, top_level=True)
+    assert top["model"] == {"value": "", "inherited": False,
+                            "note": "the profile's own model"}
+    named_top = spawn_gate.card_facts({"model": "large"}, asker, top_level=True)
+    assert named_top["model"] == {"value": "large", "inherited": False}
 
 
 def test_card_facts_keep_what_the_spec_names(home, tmp_path):
@@ -1029,6 +1067,8 @@ def test_card_facts_keep_what_the_spec_names(home, tmp_path):
     assert facts["workflow"] == {"value": "", "inherited": False, "note": "no run"}
     assert facts["role"] == {"value": "", "inherited": False,
                              "note": "from the handle, else free-role"}
+    assert facts["model"] == {"value": "", "inherited": False,
+                              "note": "the profile's own model"}
     named = spawn_gate.card_facts({"workspace": "hq"}, asker)["workspace"]
     assert named == {"value": "hq", "inherited": False}
 

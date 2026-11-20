@@ -2293,3 +2293,62 @@ def test_children_stay_in_creation_order_when_the_clock_steps_back(home, tmp_pat
             await mgr.shutdown_all()
 
     asyncio.run(run())
+
+
+def test_a_permitted_model_passes_the_gate_and_then_the_policy(home, tmp_path):
+    """The two doors that can refuse a spawn, measured together
+    (claunch-1x549.3).
+
+    ``test_an_agents_spawn_files_a_request_and_a_reviewer_does_not`` stands a
+    stub in for ``_spawn_child``, so its 201 answers "was this ROUTED to the
+    create path" — never "did :func:`spawn.check` allow it". The gate letting
+    a request through and the policy refusing it are different verdicts, and
+    the expiry wording that told an agent to retry with ``small`` went
+    straight into the second (claunch-1x549.2). Both are real here: the
+    reviewer names a preset tier, so ``_spawn_model_permission`` says
+    nothing, and what happens next is decided by ``spawn.check`` alone.
+
+    The preset resolves through the profile's own model table rather than
+    Claude's aliases, so no claude binary is involved: the stand-in harness
+    declares the id it resolves to.
+    """
+    _register_py_harness()
+    store.update(lambda doc: doc.update({
+        "harnesses": {"py": {"command": [sys.executable, "-u", "-c", CHILD],
+                             "models": ["tiny-model"]}},
+    }))
+    store.set_profile_field("py", "models", {"small": "tiny-model"})
+
+    async def run():
+        mgr = _manager()
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mgr.create(SessionDef(name="op", harness="py", cwd=str(tmp_path), profile="py"))
+            agent = {**BEARER, "X-Claunch-Actor": "agent:op"}
+            ask = {"name": "op-rev", "role": "reviewer", "handle": "op-rev",
+                   "model": "small", "task": "review the branch"}
+            # The stock policy: `model` rides the `allow_args` gate
+            # (spawn._GATED_FIELDS), so a request the GATE permitted still
+            # ends 403 — and the refusal has to name the key that unlocks it.
+            store.update(lambda doc: doc.update({"spawn": {"allow_args": False}}))
+            resp = await client.post("/api/sessions/op/children", headers=agent, json=dict(ask))
+            assert resp.status == 403, await resp.text()
+            assert "spawn.allow_args" in (await resp.json())["error"]
+            assert mgr.children("op") == []
+
+            # And with the key open the same request really is created — the
+            # other half of the junction, and the one the old expiry sentence
+            # promised could not be reached.
+            store.update(lambda doc: doc.update({"spawn": {"allow_args": True}}))
+            resp = await client.post("/api/sessions/op/children", headers=agent, json=dict(ask))
+            doc = await resp.json()
+            assert resp.status == 201, doc
+            child = mgr.get(doc["session"]["name"])
+            assert child.sdef.model == "tiny-model", child.sdef.model
+            assert child.sdef.parent == "op"
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())

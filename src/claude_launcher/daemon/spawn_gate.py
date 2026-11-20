@@ -183,12 +183,14 @@ def clean_reason(text) -> str:
     return reason
 
 
-#: The six rows a spawn card spells out (claunch-mgope, claunch-8x6v2), in
-#: display order. ``workspace`` and ``worktree`` are two rows on purpose: a
-#: workspace is a registered DIRECTORY, a worktree is a git CHECKOUT of the
-#: repository inside one, and one row carrying both ("alpha (new worktree)")
-#: read as if the workspace were the checkout.
-CARD_FIELDS = ("project", "profile", "workspace", "worktree", "role", "workflow")
+#: The seven rows a spawn card spells out (claunch-mgope, claunch-8x6v2,
+#: claunch-1x549.1), in display order. ``workspace`` and ``worktree`` are two
+#: rows on purpose: a workspace is a registered DIRECTORY, a worktree is a git
+#: CHECKOUT of the repository inside one, and one row carrying both ("alpha
+#: (new worktree)") read as if the workspace were the checkout. ``model`` sits
+#: beside ``profile`` because the two are the same question asked twice --
+#: whose login the child holds, and which model it runs as.
+CARD_FIELDS = ("project", "profile", "model", "workspace", "worktree", "role", "workflow")
 
 #: What an EMPTY row means, for the rows where empty is a real answer. The
 #: card renders these beside the dash; a person reading "role —" cannot tell
@@ -201,6 +203,7 @@ CARD_FIELDS = ("project", "profile", "workspace", "worktree", "role", "workflow"
 _EMPTY_MEANS = {
     "role": "from the handle, else free-role",
     "workflow": "no run",
+    "model": "the profile's own model",
 }
 
 
@@ -264,9 +267,9 @@ def card_facts(spec: Optional[dict], asker: Optional[dict] = None, *,
     ``spec`` is the request's spec; ``asker`` the asking session's
     definition (``SessionDef.to_dict()``), or ``None`` when it is gone. A
     field the spec leaves out is filled the way the spawn path fills it
-    (:func:`claude_launcher.spawn.validate`): profile, directory and project
-    from the asker, a ``:HARNESS`` profile onto the asker's profile, a named
-    project with no directory to its default workspace when
+    (:func:`claude_launcher.spawn.validate`): profile, model, directory and
+    project from the asker, a ``:HARNESS`` profile onto the asker's profile, a
+    named project with no directory to its default workspace when
     ``project_home`` (``spawn.allow_workspace``) lets it. Those rows say
     ``inherited`` so the card can tell the person which values the agent
     chose and which it merely did not touch. An empty ``value`` means there
@@ -299,6 +302,14 @@ def card_facts(spec: Optional[dict], asker: Optional[dict] = None, *,
         return row(own, not named(key)) if own else row(str(asker.get(key) or "").strip(), True)
 
     facts = {"project": pick("project"), "profile": pick("profile")}
+    # Which model the child runs as is a separate row from the profile: a
+    # CHILD that names none inherits its asker's model (``spawn.validate``'s
+    # ``child["model"] = parent.get("model")``), so "no model named" is not
+    # "the profile's default" there. A top-level request is the other way
+    # round: ``api._root_spec`` carries the asker's profile over and nothing
+    # about its model, so an unnamed model really is the profile's own
+    # (claunch-1x549.1).
+    facts["model"] = row(str(spec.get("model") or "").strip()) if top_level else pick("model")
     if not facts["project"]["value"]:
         facts["project"] = row(projects.DEFAULT)
     chosen = facts["profile"]["value"]
@@ -329,7 +340,7 @@ def card_facts(spec: Optional[dict], asker: Optional[dict] = None, *,
         facts["workflow"] = row(paired_workflow.strip(), True)
     # An empty row is an answer, and the card has to say WHICH one: a dash
     # read as "the daemon could not fill this in" (claunch-8fvr5). These are
-    # the two rows where empty is a real outcome rather than a missing value.
+    # the rows where empty is a real outcome rather than a missing value.
     for key, note in _EMPTY_MEANS.items():
         if not facts[key]["value"]:
             facts[key]["note"] = note
@@ -401,9 +412,17 @@ def outcome_message(record: dict) -> str:
     elif status == REJECTED:
         body = f"rejected (by {by}): nothing was created. Do not ask again for the same work."
     elif status == EXPIRED and record.get("permission_reason"):
+        # What this sentence may offer is what WORKS under the policy in
+        # force. A model named in a retry is gated by ``spawn.allow_args``
+        # (``spawn._GATED_FIELDS``), which defaults to False, so "retry with
+        # small or large" sent the agent into a 403 on the default daemon
+        # (claunch-1x549.2). The person's approval is the one route that is
+        # always open, and the config key is named for whoever would rather
+        # open the other one.
         body = (f"cancelled: {record['permission_reason']} No session was created. "
-                "You may retry with an explicitly selected small or large model, "
-                "or ask the person to approve the original request.")
+                "Ask the person to approve the original request; a retry that names "
+                "a model itself needs 'spawn.allow_args: true' in "
+                "~/.claude-launcher/.claunch.yaml.")
     elif status == FAILED:
         body = f"approved, but the create failed: {record.get('error') or 'unknown error'}"
     else:
