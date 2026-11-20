@@ -462,3 +462,111 @@ def test_a_board_that_cannot_say_what_it_is_says_nothing(tmp_path, capsys):
         root=str(root), workspace=str(root))
     cli_beads.create_board(ref, lambda a, c: (0, "", ""), shared_server=True)
     assert capsys.readouterr().err == ""
+
+
+# --------------------------------------------------------------------------- #
+# the single writer (claunch-d4z32 item 1)
+# --------------------------------------------------------------------------- #
+def test_only_one_function_writes_a_boards_mode():
+    """**The writer is one function, and this is the check that keeps it so.**
+
+    A board's mode lives in two files that do not update each other:
+    ``config.yaml``'s ``dolt.shared-server`` (what bd obeys) and
+    ``metadata.json``'s ``dolt_mode`` (the copy claunch reads). Every writer
+    that shipped before this touched one of them -- ``bd config set`` the
+    yaml alone, a hand-run ``bd init --server`` the metadata alone -- and the
+    result was a board the two disagreed about.
+
+    Asserted over the AST rather than by grep, because the thing being
+    forbidden is a WRITE and the words appear in help text and docstrings.
+    Two narrower readings were tried and discarded:
+
+    * matching the whole containing statement flagged
+      ``shared_server_command``'s ``argparse.ArgumentParser(description=...)``
+      -- help text that names the setting, not a board write;
+    * matching every string inside the statement had the same problem, since
+      the argparse call is nested in its assignment.
+
+    So each candidate is reduced to the strings that can reach the file: the
+    right-hand side of an assignment (its own constants, not those of calls
+    inside it), or the arguments of a ``write_text``/``dump`` call.
+    """
+    import ast
+    import pathlib
+
+    def written_strings(node):
+        out = set()
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            value = node.value
+            # A call on the RHS is constructing something (`argparse.
+            # ArgumentParser(description=...)`) -- its strings are inputs to
+            # that call, not to the file. Only a literal that IS the assigned
+            # value, or sits inside a dict/subscript being built, counts.
+            if isinstance(value, ast.Call):
+                return out
+            for sub in ast.walk(value):
+                if isinstance(sub, ast.Call):
+                    continue
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    out.add(sub.value)
+            # ``doc["dolt_mode"] = ...`` -- the KEY is a constant too.
+            for target in (node.targets if isinstance(node, ast.Assign)
+                           else [node.target]):
+                for sub in ast.walk(target):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        out.add(sub.value)
+            return out
+        for arg in node.args:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                out.add(arg.value)
+        return out
+
+    root = pathlib.Path(__file__).resolve().parents[1] / "src" / "claude_launcher"
+    offenders = []
+    for path in sorted(root.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        if "dolt_mode" not in source and "shared-server" not in source:
+            continue
+        tree = ast.parse(source)
+        for func in ast.walk(tree):
+            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if path.name == "beads_service.py" and func.name == "write_board_mode":
+                continue
+            for inner in ast.walk(func):
+                writes_text = (
+                    isinstance(inner, ast.Call)
+                    and isinstance(inner.func, ast.Attribute)
+                    and inner.func.attr in ("write_text", "dump", "safe_dump"))
+                if not (isinstance(inner, (ast.Assign, ast.AnnAssign))
+                        or writes_text):
+                    continue
+                if any("dolt_mode" in s or "shared-server" in s
+                       for s in written_strings(inner)):
+                    offenders.append(
+                        f"{path.name}:{func.name}: "
+                        f"{(ast.get_source_segment(source, inner) or '')[:70]}")
+    assert offenders == [], (
+        "a board's mode must be written only by "
+        "beads_service.write_board_mode; found:\n" + "\n".join(offenders))
+
+
+def test_the_single_writer_writes_both_files_every_time(tmp_path):
+    """Whatever the mode, BOTH files are written -- including for a new
+    embedded board, which is what ``bd init`` alone leaves half-recorded."""
+    from claude_launcher import beads_service
+
+    beads = tmp_path / ".beads"
+    beads.mkdir()
+    (beads / "metadata.json").write_text('{"dolt_mode": "embedded"}')
+    (beads / "config.yaml").write_text("issue-prefix: ''\n")
+
+    beads_service.write_board_mode(beads, shared_server=True)
+    assert "shared-server: true" in (beads / "config.yaml").read_text()
+    assert '"server"' in (beads / "metadata.json").read_text()
+    assert beads_service.board_board_mode(beads) == beads_service.BOARD_SERVER
+
+    beads_service.write_board_mode(beads, shared_server=False)
+    assert "shared-server" not in (beads / "config.yaml").read_text()
+    assert '"embedded"' in (beads / "metadata.json").read_text()
+    assert beads_service.board_board_mode(beads) == beads_service.BOARD_EMBEDDED

@@ -4731,10 +4731,18 @@ async def h_workspaces(request: web.Request) -> web.Response:
     ``board_missing``
         No database under that directory. The row offers ``init_command``.
     ``board_mode``
-        ``"server"``, ``"embedded"`` or ``null`` — what
-        :func:`beads_service.board_uses_shared_server` reads out of the
-        board's ``metadata.json``. Without it the hint cannot say WHY a board
-        needs setting up again, which is the half that makes it actionable.
+        ``"server"``, ``"embedded"``, ``"mismatch"`` or ``null`` — what
+        :func:`beads_service.board_board_mode` reads out of the board's
+        ``metadata.json`` AND ``config.yaml``. Without it the hint cannot say
+        WHY a board needs setting up again, which is the half that makes it
+        actionable.
+
+        ``"mismatch"`` is the third state (claunch-d4z32): the two files
+        disagree, so ``bd`` and claunch believe different things about the
+        same board. It is reported rather than folded into one of the other
+        two — a board in that state is neither correctly on the server nor
+        correctly embedded, and a boolean column would hide which half to
+        fix.
 
     Both are a ``stat`` and a small file read per row; this route is a poll,
     so neither may become a board invocation. A row whose directory is gone
@@ -4752,8 +4760,8 @@ async def h_workspaces(request: web.Request) -> web.Response:
                 ref = beads_db.workspace_ref(w)
                 row["board_missing"] = not ref.exists()
                 row["board_mode"] = (
-                    "server" if beads_service.board_uses_shared_server(
-                        Path(ref.root) / cli_beads.BEADS_DIR) else "embedded"
+                    beads_service.board_board_mode(
+                        Path(ref.root) / cli_beads.BEADS_DIR)
                 ) if ref.exists() else None
             except Exception:      # noqa: BLE001 -- a row must still draw
                 pass
