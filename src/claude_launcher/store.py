@@ -1149,6 +1149,27 @@ def daemon_config(doc: Optional[dict] = None) -> dict:
 #: An old config file has no such key, so an upgrade changes nothing.
 ALLOW_BOARDS_KEY = "allow_boards"
 
+#: The relay entry key naming the boards that relay may WRITE to
+#: (claunch-0rz8h). A list of board NAMES, a SUBSET of ``allow_boards``.
+#:
+#: The read gate and the write gate are separate keys because the two costs
+#: are separate: handing out a board for reading costs a query, and handing it
+#: out for writing lets another machine change the tracked record of what was
+#: done. An operator who wants one without the other should not have to give
+#: up both.
+#:
+#: THE SUBSET RULE IS AN INVARIANT, NOT A CONVENTION. ``allow_writes`` is
+#: intersected with ``allow_boards`` on every read and enforced on every
+#: write, so "write without read" is unreachable rather than merely
+#: discouraged -- a state nobody can observe cannot be relied on by accident.
+#: The reason is not aesthetic: a write needs the board route to resolve, and
+#: the route is what the read gate gates. A write permission on a board that
+#: cannot be read would be a permission to act on something the holder is not
+#: allowed to look at.
+#:
+#: ABSENT MEANS NONE, like ``allow_boards``, and an upgrade changes nothing.
+ALLOW_WRITES_KEY = "allow_writes"
+
 
 def _normalize_allow_boards(raw) -> List[str]:
     """The board names a relay may hand out, stripped of anything unusable.
@@ -1195,6 +1216,14 @@ def _normalize_relay(entry: dict, index: int) -> dict:
         out[ALLOW_BOARDS_KEY] = _normalize_allow_boards(
             out.get(ALLOW_BOARDS_KEY)
         )
+    if ALLOW_WRITES_KEY in out:
+        # Intersected HERE as well as at the call sites: a file edited by hand
+        # can carry a name the read list does not, and every reader of a
+        # normalized row should see the same, already-consistent answer.
+        out[ALLOW_WRITES_KEY] = [
+            n for n in _normalize_allow_boards(out.get(ALLOW_WRITES_KEY))
+            if n in (out.get(ALLOW_BOARDS_KEY) or [])
+        ]
     return out
 
 
@@ -1456,6 +1485,12 @@ def set_allow_boards(relay: str, boards) -> List[str]:
     key and an empty list mean the same thing by the contract above, and
     writing the empty form keeps a config file that never used this feature
     from growing a line for it.
+
+    A board REMOVED from the read list is removed from this row's
+    ``allow_writes`` too (claunch-0rz8h). Leaving it behind would not grant
+    anything -- every reader intersects the two -- but it would leave a name
+    in the file that the operator believes they turned off, and re-adding the
+    board later would silently restore write access nobody re-decided.
     """
     ident = str(relay or "").strip()
     if not ident:
@@ -1473,9 +1508,94 @@ def set_allow_boards(relay: str, boards) -> List[str]:
             target[ALLOW_BOARDS_KEY] = list(names)
         else:
             target.pop(ALLOW_BOARDS_KEY, None)
+        _prune_writes(target, names)
 
     update(_mutate)
     return names
+
+
+def allow_writes(relay: str, doc: Optional[dict] = None) -> List[str]:
+    """The boards relay row ``relay`` may WRITE to; ``[]`` when it may not.
+
+    Intersected with :func:`allow_boards` on every read, so the subset rule
+    holds even for a config file edited by hand or written by a version that
+    did not enforce it. See :data:`ALLOW_WRITES_KEY` for why the two are
+    separate keys and why one must imply the other.
+    """
+    ident = str(relay or "").strip()
+    if not ident:
+        return []
+    readable = allow_boards(ident, doc)
+    for row in relays_config(doc):
+        if row["id"] == ident:
+            return [n for n in (row.get(ALLOW_WRITES_KEY) or [])
+                    if n in readable]
+    return []
+
+
+def allowed_writes(doc: Optional[dict] = None) -> List[str]:
+    """Every board ANY configured relay may write to. The inbound union.
+
+    The write twin of :func:`allowed_boards`, and the same shape on purpose:
+    an inbound peer call cannot name the relay it arrived on, so the union
+    across rows decides. A row that names nothing contributes nothing, so the
+    key being unset keeps every board closed for writing.
+    """
+    seen: List[str] = []
+    for row in relays_config(doc):
+        for name in row.get(ALLOW_WRITES_KEY) or []:
+            if name not in seen and name in (row.get(ALLOW_BOARDS_KEY) or []):
+                seen.append(name)
+    return seen
+
+
+def set_allow_writes(relay: str, boards) -> List[str]:
+    """Set which boards relay row ``relay`` may write to; returns the stored
+    list.
+
+    REFUSES a board the same row does not also hand out for reading, with the
+    names in the message. Silently dropping it would make a save look like it
+    worked while the checkbox stayed off on the next render -- and the
+    operator would have no way to tell that from a save that failed.
+    """
+    ident = str(relay or "").strip()
+    if not ident:
+        raise ValueError("a relay handle is required")
+    names = _normalize_allow_boards(list(boards or []))
+    readable = allow_boards(ident)
+
+    def _mutate(doc: dict) -> None:
+        target = _find_relay_raw(doc, ident)
+        if target is None:
+            raise ValueError(f"relay {ident!r} is not configured")
+        current = [n for n in (target.get(ALLOW_BOARDS_KEY) or [])]
+        unreadable = [n for n in names if n not in current]
+        if unreadable:
+            raise ValueError(
+                f"relay {ident!r} does not hand out "
+                f"{', '.join(sorted(unreadable))} for reading, so it cannot "
+                f"be given write access to it -- a board is writable only "
+                f"while it is readable (tick it under allow_boards first)"
+            )
+        if names:
+            target[ALLOW_WRITES_KEY] = list(names)
+        else:
+            target.pop(ALLOW_WRITES_KEY, None)
+
+    update(_mutate)
+    return [n for n in names if n in readable]
+
+
+def _prune_writes(row: dict, readable: List[str]) -> None:
+    """Drop this row's ``allow_writes`` entries that are no longer readable."""
+    writes = row.get(ALLOW_WRITES_KEY)
+    if not isinstance(writes, list):
+        return
+    kept = [n for n in writes if n in readable]
+    if kept:
+        row[ALLOW_WRITES_KEY] = kept
+    else:
+        row.pop(ALLOW_WRITES_KEY, None)
 
 
 def drop_board_settings(board: str) -> None:
@@ -1517,13 +1637,23 @@ def drop_board_settings(board: str) -> None:
             candidates.append(legacy)
         for row in candidates:
             names = row.get(ALLOW_BOARDS_KEY)
-            if not isinstance(names, list):
-                continue
-            kept = [n for n in names if n != name]
-            if kept:
-                row[ALLOW_BOARDS_KEY] = kept
-            else:
-                row.pop(ALLOW_BOARDS_KEY, None)
+            if isinstance(names, list):
+                kept = [n for n in names if n != name]
+                if kept:
+                    row[ALLOW_BOARDS_KEY] = kept
+                else:
+                    row.pop(ALLOW_BOARDS_KEY, None)
+            # The write list dies with the read list, for the same reason: the
+            # directory is leaving the registry, and a stale name in either key
+            # would come back on the wire if the same name were re-registered
+            # (see ALLOW_WRITES_KEY on the subset rule).
+            writes = row.get(ALLOW_WRITES_KEY)
+            if isinstance(writes, list):
+                kept_writes = [n for n in writes if n != name]
+                if kept_writes:
+                    row[ALLOW_WRITES_KEY] = kept_writes
+                else:
+                    row.pop(ALLOW_WRITES_KEY, None)
 
     update(_mutate)
 

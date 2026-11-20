@@ -8916,7 +8916,12 @@ class MeshManager:
         mesh = self._inbound(name, machine, token)
         self._check_link_token(mesh, machine, token)
         try:
-            route = beads_relay.route_for(board)
+            # ``op`` is passed to the gate as well as to the call: a write is
+            # checked against ``allow_writes`` and a read against
+            # ``allow_boards`` (claunch-0rz8h). Without it the write gate
+            # would never be consulted and every write would be judged by the
+            # read list.
+            route = beads_relay.route_for(board, operation=op)
         except beads_relay.BoardRouteUnknown as exc:
             raise MeshError(str(exc)) from None
         except beads_relay.BoardRouteRemote as exc:
@@ -8933,7 +8938,12 @@ class MeshManager:
             # ``refused`` rather than re-guessing it from prose.
             raise MeshError(beads_relay.wire_reason(exc)) from None
         try:
-            return await beads_relay.call(route, op, payload)
+            # ``machine`` is the daemon this call was admitted from
+            # (``_check_link_token`` just checked the edge's token against
+            # it), so it is the name a write is attributed to. The caller
+            # cannot choose it: ``_with_actor`` overwrites whatever the
+            # payload carried.
+            return await beads_relay.call(route, op, payload, machine)
         except beads_relay.RelayError as exc:
             # ``str(exc)`` alone would drop the reason and leave the caller to
             # re-guess the layer from prose -- measured: 401, 503 and 404 all

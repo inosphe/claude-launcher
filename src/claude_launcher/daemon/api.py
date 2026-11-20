@@ -1520,6 +1520,7 @@ def build_app(
     # Settings screen's gate is a checkbox list that shows none of the row's
     # other fields — a full-row save from it would blank them.
     r.add_put("/api/relays/{relay}/allow-boards", h_relay_allow_boards)
+    r.add_put("/api/relays/{relay}/allow-writes", h_relay_allow_writes)
     r.add_get("/api/relay/peers", h_relay_peers)
     r.add_get("/api/relay/peers/{machine}/sessions", h_relay_peer_sessions)
     # Repository sync across machines (reposync, claunch-dh73y): what a peer's
@@ -10514,6 +10515,31 @@ async def h_relay_allow_boards(request: web.Request) -> web.Response:
     body = await _json_body(request)
     try:
         result = await service.save_allow_boards(
+            request.match_info["relay"], body.get("boards"),
+        )
+    except ValueError as exc:
+        return json_error(400, str(exc))
+    return json_response(result)
+
+
+async def h_relay_allow_writes(request: web.Request) -> web.Response:
+    """Set the boards ONE relay may WRITE to (claunch-0rz8h).
+
+    Body: ``{"boards": ["<board>", ...]}``. ``[]`` turns writes off for that
+    relay. A board the row does not also hand out for reading is refused with
+    400 and named — see ``store.set_allow_writes`` for why that is a refusal
+    rather than a silent drop.
+
+    Separate from the read route because the two keys are separate: a save of
+    one must not touch the other, or a screen showing both tick columns would
+    clear one of them on every save.
+    """
+    service = request.app.get("relay_settings")
+    if service is None:
+        return json_error(503, "Relay settings are not available yet")
+    body = await _json_body(request)
+    try:
+        result = await service.save_allow_writes(
             request.match_info["relay"], body.get("boards"),
         )
     except ValueError as exc:
@@ -20343,6 +20369,11 @@ def _beads_gate_rows(app=None) -> list:
             "name": row.get("name", ""),
             "url": row.get("url", ""),
             "allow_boards": list(row.get("allow_boards") or []),
+            # The write column reads from this same document (claunch-0rz8h).
+            # ``relays_config`` has already intersected it with the read list,
+            # so the two tick columns the card draws agree with what the
+            # daemon would accept.
+            "allow_writes": list(row.get("allow_writes") or []),
             "editable": True,
             "environment_only": False,
             "reason": "",
@@ -20366,6 +20397,7 @@ def _beads_gate_rows(app=None) -> list:
             # Nowhere to store the key (D6=A): the row reports nothing, and
             # says why instead of offering a toggle that would refuse a save.
             "allow_boards": [],
+            "allow_writes": [],
             "editable": False,
             "environment_only": True,
             "reason": "no_row",

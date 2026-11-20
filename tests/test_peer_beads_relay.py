@@ -205,19 +205,85 @@ def test_every_write_carries_an_actor(bd):
     on the wire, because a body assembled with the key missing is exactly the
     shape bd answers 400 to.
 
-    The write itself is carried by the relay's table rather than by a
-    ``RemoteBackend`` argv mapping (that is step 4), so this adds the route
-    to the table on the test's own copy and checks the body that reaches bd.
+    Since claunch-0rz8h the write comes from the relay's OWN table rather than
+    a monkeypatched copy: the table carries the five writes, and the actor
+    arrives as ``route.request``'s argument (which is what
+    ``mesh.peer_beads_accept`` passes -- the admitting machine).
+
+    The caller's ``actor`` in the payload is OVERWRITTEN, and that is the
+    assertion that matters: a stamp a caller could choose is not attribution.
     """
     route = _route()
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(beads_relay, "OPERATIONS",
-                   {**beads_relay.OPERATIONS,
-                    "create": ("POST", "/v0/beads/issues")})
-        body = route.request("create", {"title": "t", "actor": "s7227"})
+    body = route.request("create", {"title": "t", "actor": "spoofed"}, "s7227")
     assert body is not None
     assert bd.seen[-1]["method"] == "POST"
     assert bd.seen[-1]["body"]["actor"] == "s7227"
+    assert bd.seen[-1]["body"]["title"] == "t"
+
+
+def test_a_comment_write_stamps_author_not_actor(bd):
+    """The one write whose actor field is spelled differently upstream.
+
+    ``AddCommentRequest`` is ``{author, text}`` -- there is no ``actor``
+    member, and bd decodes write bodies as raw members and refuses anything
+    outside the schema BY NAME. Stamping ``actor`` here would 400 rather than
+    misattribute, but the failure this pins is quieter: a comment that lands
+    with nobody's name on it because the field name was wrong.
+
+    ``id`` goes in the path, so it must NOT also appear in the body --
+    ``AddCommentRequest`` has no ``id`` member either.
+    """
+    route = _route()
+    route.request("comment.add", {"id": "cl-1", "text": "hi"}, "machine-a")
+    seen = bd.seen[-1]
+    assert seen["method"] == "POST"
+    assert seen["path"] == "/v0/beads/issues/cl-1/comments", seen["path"]
+    assert seen["body"] == {"text": "hi", "author": "machine-a"}, seen["body"]
+
+
+def test_every_operation_s_method_is_the_one_bd_serves(bd):
+    """Every entry's method, asserted against bd's own route table.
+
+    A write spelled GET does not fail loudly: ``_compose`` folds the payload
+    into the query string only for GET and ``_send`` attaches a body only for
+    anything else, so the call becomes a SUCCESSFUL READ and the caller reads
+    rc=0 as "the write landed". That is why the method is asserted rather than
+    merely exercised.
+
+    The values come from upstream ``internal/httpapi/routes.go``:
+    OpCreateIssue is a plain collection POST, OpUpdateIssue is the plain
+    PATCH on the issue path, OpCloseIssue and OpAddDependencies are POST
+    custom methods on shared patterns, OpAddComment is a POST sub-resource.
+    """
+    expected = {
+        "ready": "GET", "context": "GET", "list": "GET", "get": "GET",
+        "stats": "GET", "query": "GET",
+        "create": "POST", "update": "PATCH", "close": "POST",
+        "comment.add": "POST", "dep.add": "POST",
+    }
+    assert set(beads_relay.OPERATIONS) == set(expected), (
+        "the table and this assertion disagree about which operations exist"
+    )
+    for operation, method in expected.items():
+        assert beads_relay.OPERATIONS[operation][0] == method, (
+            f"{operation} is spelled {beads_relay.OPERATIONS[operation][0]}, "
+            f"not {method}"
+        )
+
+
+def test_delete_is_not_carried_by_the_relay(bd):
+    """The board's record does not come back, so erasure is not on the table.
+
+    Two doors, refused separately: the call policy refuses the word ``delete``
+    and the table has no entry for it. A test that only checked one would pass
+    with the other deleted.
+    """
+    assert "delete" not in beads_relay.OPERATIONS
+    assert cli_beads.call_policy_operation_reason("delete") is not None
+    with pytest.raises(beads_relay.RelayError) as caught:
+        _route().request("delete", {"id": "cl-1"})
+    assert caught.value.reason == "refused"
+    assert not bd.seen, "a refused delete still reached bd"
 
 
 def test_the_bearer_token_is_sent_and_is_not_the_relay_token(bd):
@@ -1814,3 +1880,159 @@ def test_dropping_the_last_entry_takes_the_section_with_it(home):
 def test_a_board_name_is_required(home):
     with pytest.raises(beads_db.BoardPathError):
         beads_db.set_remote("  ", "host")
+
+
+# --------------------------------------------------------------------------- #
+# the write gate (claunch-0rz8h)
+# --------------------------------------------------------------------------- #
+def test_a_write_is_refused_when_only_reading_was_granted(bd):
+    """The normal state after this change: readable, not writable.
+
+    The fixture grants ``allow_boards`` and nothing else, so every write must
+    be refused. The refusal happens at the ROUTE, before a request is
+    composed -- which is what makes it measurable rather than a claim: bd
+    never sees it.
+    """
+    before = len(bd.seen)
+    with pytest.raises(beads_relay.BoardRouteNotAllowed) as caught:
+        beads_relay.route_for("shelter-zero", operation="create")
+    assert caught.value.reason == "refused"
+    assert "allow_writes" in str(caught.value), (
+        "the refusal must name the key that is shut, or an operator ticks the "
+        "wrong one"
+    )
+    assert len(bd.seen) == before, "a refused write still reached bd"
+
+
+def test_granting_write_opens_the_write_and_leaves_the_read_alone(bd):
+    """The grant is additive: reading keeps working, writing starts working."""
+    store.set_allow_writes("relay1", ["shelter-zero"])
+    assert beads_relay.route_for("shelter-zero", operation="create").board == \
+        "shelter-zero"
+    assert beads_relay.route_for("shelter-zero", operation="ready").board == \
+        "shelter-zero"
+    route = beads_relay.route_for("shelter-zero", operation="create")
+    route.request("create", {"title": "t"}, "m")
+    assert bd.seen[-1]["method"] == "POST"
+
+
+def test_a_write_on_a_board_that_is_not_readable_is_refused_at_save_time(home):
+    """Write-without-read cannot be CREATED, not merely ignored.
+
+    Silently dropping the name would make a save look successful while the
+    tick came back off on the next render, and the operator could not tell
+    that from a failed save.
+    """
+    from claude_launcher import store as st
+
+    st.add_relay("relay1", url="wss://relay.example/", name="host")
+    st.set_allow_boards("relay1", ["alpha"])
+    with pytest.raises(ValueError) as caught:
+        st.set_allow_writes("relay1", ["beta"])
+    assert "beta" in str(caught.value)
+    assert st.allow_writes("relay1") == []
+
+
+def test_dropping_a_board_from_the_read_list_drops_its_write(home):
+    """Unticking read clears write, in the FILE and not only at the reader.
+
+    A name left behind in ``allow_writes`` grants nothing (every reader
+    intersects), but it would be restored silently if the board were later
+    made readable again -- a permission nobody re-decided.
+    """
+    from claude_launcher import store as st
+
+    st.add_relay("relay1", url="wss://relay.example/", name="host")
+    st.set_allow_boards("relay1", ["alpha", "beta"])
+    st.set_allow_writes("relay1", ["alpha"])
+    assert st.allow_writes("relay1") == ["alpha"]
+    st.set_allow_boards("relay1", ["beta"])
+    assert st.allow_writes("relay1") == []
+    row = [r for r in st.relays_config() if r["id"] == "relay1"][0]
+    assert "allow_writes" not in row, (
+        "the name is still in the file, so re-ticking alpha would restore a "
+        f"write grant nobody made: {row}"
+    )
+
+
+def test_a_hand_written_write_entry_that_is_not_readable_is_ignored(home):
+    """The subset rule holds for a file edited outside this code too."""
+    from claude_launcher import store as st
+
+    st.add_relay("relay1", url="wss://relay.example/", name="host")
+    st.set_allow_boards("relay1", ["alpha"])
+    st.update(lambda doc: doc["daemon"]["relays"][0].update(
+        {"allow_writes": ["alpha", "beta"]}))
+    assert st.allow_writes("relay1") == ["alpha"]
+    assert st.allowed_writes() == ["alpha"]
+
+
+def test_removing_a_workspace_drops_its_write_entry(home):
+    """The write key dies with the read key when a board leaves the registry."""
+    from claude_launcher import store as st
+
+    st.add_relay("relay1", url="wss://relay.example/", name="host")
+    st.set_allow_boards("relay1", ["alpha"])
+    st.set_allow_writes("relay1", ["alpha"])
+    st.drop_board_settings("alpha")
+    row = [r for r in st.relays_config() if r["id"] == "relay1"][0]
+    assert "allow_writes" not in row
+    assert "allow_boards" not in row
+
+
+def test_the_inbound_route_passes_the_operation_to_the_gate(bd):
+    """A peer's ``op`` must reach the gate, or every write is judged by read.
+
+    ``peer_beads_accept`` is what actually receives a peer call; a test of
+    ``route_for`` alone would stay green with that call site reverted.
+    """
+    import asyncio
+
+    mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
+                                               "token_out": "out"}})
+    manager = _manager(mesh)
+
+    async def accept():
+        return await manager.peer_beads_accept(
+            "gds6", "yusanghyun-D09", "right", "shelter-zero", "create",
+            {"title": "t"},
+        )
+
+    before = len(bd.seen)
+    with pytest.raises(mesh_mod.MeshError) as caught:
+        asyncio.run(accept())
+    assert "allow_writes" in str(caught.value), (
+        "the write was refused for the wrong reason -- the operation did not "
+        f"reach the gate: {caught.value}"
+    )
+    assert len(bd.seen) == before, "a refused write still reached bd"
+
+
+def test_the_admitted_machine_is_what_lands_on_the_wire(bd):
+    """End to end: the actor bd records is the machine the link admitted.
+
+    Not a payload value and not ``route.request``'s argument read in
+    isolation -- this drives ``peer_beads_accept``, so the value has crossed
+    the hop that carries it. ``test_every_write_carries_an_actor`` would stay
+    green if the call site passed nothing and the payload happened to carry a
+    string.
+    """
+    import asyncio
+
+    store.set_allow_writes("relay1", ["shelter-zero"])
+    mesh = _FakeMesh(links={"yusanghyun-D09": {"token_in": "right",
+                                               "token_out": "out"}})
+    manager = _manager(mesh)
+
+    async def accept():
+        return await manager.peer_beads_accept(
+            "gds6", "yusanghyun-D09", "right", "shelter-zero", "create",
+            {"title": "t", "actor": "spoofed-by-the-caller"},
+        )
+
+    asyncio.run(accept())
+    assert bd.seen[-1]["method"] == "POST"
+    assert bd.seen[-1]["body"]["actor"] == "yusanghyun-D09", (
+        f"the actor on the wire is {bd.seen[-1]['body'].get('actor')!r} -- "
+        "either the call site passed nothing or a caller-supplied value won"
+    )

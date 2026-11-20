@@ -171,19 +171,37 @@ class BoardRouteNotAllowed(RelayError):
     Measured, not assumed: ``tests/test_peer_beads_relay.py``'s
     ``test_the_route_answers_400_and_the_refused_wire_reason`` drives the
     real handler through ``TestClient`` and reads the status off the wire.
+
+    Since claunch-0rz8h there are TWO doors and the message says which one
+    was shut. The wire reason stays ``refused`` for both — from the caller's
+    side "this host will not do that" is one answer — but an operator reading
+    the detail needs to know whether to tick ``allow_boards`` or
+    ``allow_writes``, and "refused by policy" alone sends them to the wrong
+    key: a board can be readable and still not writable, which is the normal
+    state after this change.
     """
 
-    def __init__(self, board: str, relay: Optional[str] = None):
+    def __init__(self, board: str, relay: Optional[str] = None,
+                 operation: Optional[str] = None):
         self.board = board
         self.relay = relay
+        self.operation = operation
         where = f"relay {relay!r}" if relay else "no configured relay"
-        super().__init__(
-            "refused",
-            f"board {board!r} exists on this host, but no relay may hand it "
-            f"out ({where} does not name it) — a board goes out only when "
-            f"'daemon.relays[].allow_boards' names it (the key is off by "
-            f"default)",
-        )
+        if operation is not None and is_write(operation):
+            what = (
+                f"'{operation}' on board {board!r} is a WRITE, and {where} "
+                f"does not name it in 'daemon.relays[].allow_writes' "
+                f"(the key is off by default, and a board is writable only "
+                f"while it is also listed under 'allow_boards')"
+            )
+        else:
+            what = (
+                f"board {board!r} exists on this host, but no relay may hand "
+                f"it out ({where} does not name it) — a board goes out only "
+                f"when 'daemon.relays[].allow_boards' names it (the key is "
+                f"off by default)"
+            )
+        super().__init__("refused", what)
 
 
 #: Every reason, spelled as the view prints it. The spelling is part of the
@@ -336,21 +354,89 @@ def token_value() -> Optional[str]:
 #: this table does not name is unreachable from a peer, and the whitelist
 #: above has one list to check instead of a URL grammar to reason about.
 #:
-#: Only read operations are here on purpose. The write shapes bd's HTTP
-#: surface expects differ from what ``br``'s argv means (``PATCH
-#: /v0/beads/issues/<id>`` takes a ``patch`` object, ``issues:list`` does not
-#: exist, ``sort`` names ``created``/``priority`` rather than
-#: ``updated_at``), and reconciling those is step 4 of claunch-6hhbz --
-#: ``RemoteBackend`` refuses what it cannot map in argv terms, and this table
-#: grows when that step lands. The operations here map one-to-one today.
+#: Read operations carry no body, so ``_compose`` folds their arguments into
+#: the query string. Writes are here since claunch-0rz8h: the user reversed
+#: ``dec-bd-write-path-step`` (2026-11-18, "writes go through the CLI, remote
+#: is read-only") with "읽기와 쓰기도 모두 api를 통해서 수행" (2026-11-20T06:32Z),
+#: so the relay carries the five writes that decision opened.
+#:
+#: EACH WRITE'S METHOD IS MEASURED, NOT GUESSED. A wrong one here does not
+#: fail loudly: ``_compose`` folds a payload into the query string only when
+#: the method is GET, and ``_send`` attaches a body only when it is not. A
+#: write spelled GET therefore becomes a SUCCESSFUL READ, and the caller sees
+#: rc=0 and believes the write landed. ``tests/test_peer_beads_relay.py``
+#: asserts the method of every entry for that reason.
+#:
+#: ``delete`` is deliberately ABSENT and must stay absent: the board is the
+#: tracked record of what was done and erasure does not come back. The call
+#: policy (``cli_beads.BOARD_CALL_ALLOWED_OPERATIONS``) refuses it too; two
+#: closed doors rather than one, because this table is what composes the URL.
 OPERATIONS = {
+    # reads
     "ready": ("GET", "/v0/beads/ready"),
     "context": ("GET", "/v0/beads/context"),
     "list": ("GET", "/v0/beads/issues"),
     "get": ("GET", "/v0/beads/issues/{id}"),
     "stats": ("GET", "/v0/beads/stats"),
     "query": ("GET", "/v0/beads/issues:query"),
+    # writes -- upstream internal/httpapi/routes.go: OpCreateIssue, OpUpdateIssue,
+    # OpCloseIssue (a `:close` custom method on the issue path), OpAddComment,
+    # OpAddDependencies (a `:add` custom method on the dependency collection).
+    "create": ("POST", "/v0/beads/issues"),
+    "update": ("PATCH", "/v0/beads/issues/{id}"),
+    "close": ("POST", "/v0/beads/issues/{id}:close"),
+    "comment.add": ("POST", "/v0/beads/issues/{id}/comments"),
+    "dep.add": ("POST", "/v0/beads/dependencies:add"),
 }
+
+#: The operations above that WRITE. The gate is split on this, and so is
+#: actor stamping: everything here changes the board and must be attributable.
+WRITE_OPERATIONS = frozenset({
+    "create", "update", "close", "comment.add", "dep.add",
+})
+
+#: Where each write carries the actor.
+#:
+#: ``comment.add`` is the odd one and the reason this is a table: its request
+#: body is ``AddCommentRequest{author, text}`` upstream, so stamping ``actor``
+#: there would be an UNKNOWN MEMBER -- bd decodes create/update/close/comment
+#: bodies as raw members and refuses anything not in the schema BY NAME (see
+#: `createRequestMembers` in upstream create.go). A write that 400s is at
+#: least visible; the failure this table prevents is a comment that lands with
+#: nobody's name on it.
+#:
+#: ``update`` adds ``actor`` at the TOP level, beside a ``patch`` object --
+#: the fields being edited live under ``patch``, the attribution does not.
+ACTOR_FIELD = {
+    "create": "actor",
+    "update": "actor",
+    "close": "actor",
+    "comment.add": "author",
+    "dep.add": "actor",
+}
+
+
+def is_write(operation: str) -> bool:
+    """Whether ``operation`` changes the board (and so needs the write gate)."""
+    return operation in WRITE_OPERATIONS
+
+
+def _with_actor(operation: str, payload: dict, actor: Optional[str]) -> dict:
+    """``payload`` with the caller's ``actor`` stamped where bd reads it.
+
+    The caller's own value is OVERWRITTEN, never merged with: the point of
+    stamping is that the attribution is the machine this daemon admitted the
+    call from (``mesh.peer_beads_accept``'s ``machine``), not a string the
+    caller chose. A caller that could name itself could attribute its writes
+    to another machine, which is worse than no attribution at all.
+
+    ``None`` stamps nothing, and that is for the local caller -- a write this
+    daemon makes on its own behalf has no peer to name.
+    """
+    if actor is None or not is_write(operation):
+        return payload
+    field = ACTOR_FIELD.get(operation, "actor")
+    return {**payload, field: actor}
 
 
 @dataclass(frozen=True)
@@ -372,11 +458,17 @@ class BoardRoute:
         """
         return Path(self.db).parent.parent
 
-    def request(self, operation: str, payload: Optional[dict] = None) -> dict:
+    def request(self, operation: str, payload: Optional[dict] = None,
+                actor: Optional[str] = None) -> dict:
         """One tracker operation, answered by ``bd serve``.
 
         Blocking (``urllib``): callers on the event loop hand this to a
         thread -- see :func:`call`.
+
+        ``actor`` is the machine this daemon admitted the call from. On a
+        WRITE it is stamped into the body where bd reads it (:func:`_with_actor`),
+        so the board's history says which machine made the change rather than
+        which string the caller chose to send.
         """
         # The whitelist runs before a socket is opened: a refused operation
         # must not reach the tracker at all, or the refusal is only a claim
@@ -384,7 +476,7 @@ class BoardRoute:
         refused = cli_beads.call_policy_operation_reason(operation)
         if refused is not None:
             raise RelayError("refused", f"{operation}: {refused}")
-        return self._send(operation, payload or {})
+        return self._send(operation, _with_actor(operation, payload or {}, actor))
 
     def ready(self) -> bool:
         """Whether the board is actually readable right now."""
@@ -439,7 +531,15 @@ class BoardRoute:
 
 
 def _compose(operation: str, payload: dict) -> tuple:
-    """``(method, path)`` for one named operation, or a refusal."""
+    """``(method, path)`` for one named operation, or a refusal.
+
+    A ``{id}`` in the template takes the path, whatever the method: the four
+    write paths that carry one (``update``, ``close``, ``comment.add``) name
+    the issue they act on, and ``get`` names the one it reads. Removing it
+    from the payload first is what stops the id from ALSO appearing in a body
+    -- ``CreateIssueRequest`` has an ``id`` member, and a write that 400s for
+    an unknown member is the friendlier half of this mistake.
+    """
     entry = OPERATIONS.get(operation)
     if entry is None:
         raise RelayError(
@@ -448,13 +548,19 @@ def _compose(operation: str, payload: dict) -> tuple:
             f"(it carries: {', '.join(sorted(OPERATIONS))})",
         )
     method, template = entry
+    body = dict(payload)
     if "{id}" in template:
-        issue = str(payload.get("id") or "").strip()
+        issue = str(body.pop("id", "") or "").strip()
         if not issue:
             raise RelayError("refused", f"{operation} needs an issue 'id'")
         # One path segment: an id is a name, and a slash inside it must not
         # reach another endpoint.
-        return method, template.replace("{id}", quote(issue, safe=""))
+        template = template.replace("{id}", quote(issue, safe=""))
+        if method == "GET":
+            return method, template
+        # Everything else the caller passed is the BODY, and ``_send`` writes
+        # it -- a write's arguments never go in the query string.
+        return method, template
     if method == "GET" and payload:
         # A GET takes its arguments in the query string, so no free-form body
         # reaches bd on a read.
@@ -492,14 +598,18 @@ def _error_detail(exc: "urllib.error.HTTPError") -> str:
 
 
 async def call(route: BoardRoute, operation: str,
-               payload: Optional[dict] = None) -> dict:
+               payload: Optional[dict] = None,
+               actor: Optional[str] = None) -> dict:
     """``route.request`` off the event loop.
 
     The hop is a blocking socket read of up to :data:`CALL_TIMEOUT` seconds
     and the caller is a peer request the daemon must keep serving other work
     during, so it runs in a thread.
+
+    ``actor`` rides through to :meth:`BoardRoute.request`, which stamps it on
+    a write.
     """
-    return await asyncio.to_thread(route.request, operation, payload)
+    return await asyncio.to_thread(route.request, operation, payload, actor)
 
 
 def _workspace_board(name: str, doc: Optional[dict] = None) -> Optional[BoardRoute]:
@@ -564,7 +674,8 @@ def _route_for_name(name: str, doc: Optional[dict] = None) -> Optional[BoardRout
     return _workspace_board(name, doc)
 
 
-def route_for(board: str, relay: Optional[str] = None) -> BoardRoute:
+def route_for(board: str, relay: Optional[str] = None,
+              operation: Optional[str] = None) -> BoardRoute:
     """The route for ``board``, or :class:`BoardRouteUnknown`.
 
     The registry is read fresh: it is a setting the operator edits while the
@@ -584,22 +695,39 @@ def route_for(board: str, relay: Optional[str] = None) -> BoardRoute:
     union across every row decides (:func:`store.allowed_boards`). Both
     answers keep the contract's default: a row with no ``allow_boards`` hands
     out nothing, so the gate being unset closes the route.
+
+    ``operation`` picks WHICH gate the board must be in. A write
+    (:func:`is_write`) is checked against ``allow_writes`` instead, and that
+    list is already intersected with ``allow_boards`` by the store
+    (:data:`store.ALLOW_WRITES_KEY`), so a board that can be written can
+    always be read -- the refusal here says which of the two was missing.
+
+    ``None`` means "a read, or ask before composing": the read gate answers.
+    That is the conservative default for a caller that has not said what it
+    is about to do, and it is what every pre-existing call site meant.
     """
     name = str(board or "").strip()
     doc = store.load()
     route = _route_for_name(name, doc)
     if route is None:
         raise BoardRouteUnknown(name)
-    permitted = (
-        store.allow_boards(relay, doc) if relay is not None
-        else store.allowed_boards(doc)
-    )
+    writing = operation is not None and is_write(operation)
+    if writing:
+        permitted = (
+            store.allow_writes(relay, doc) if relay is not None
+            else store.allowed_writes(doc)
+        )
+    else:
+        permitted = (
+            store.allow_boards(relay, doc) if relay is not None
+            else store.allowed_boards(doc)
+        )
     if name not in permitted:
-        raise BoardRouteNotAllowed(name, relay)
+        raise BoardRouteNotAllowed(name, relay, operation=operation)
     return route
 
 
-def routes(relay: Optional[str] = None) -> list:
+def routes(relay: Optional[str] = None, operation: Optional[str] = None) -> list:
     """Every board this host will answer for ``relay``, by name.
 
     ``relay`` is REQUIRED IN SPIRIT: the argument-less form means "the union
@@ -608,12 +736,24 @@ def routes(relay: Optional[str] = None) -> list:
     board" would keep exactly the door the gate exists to close, so this
     function has no such mode — ``None`` is the union of the GATES, not the
     absence of one.
+
+    ``operation`` picks the gate, as in :func:`route_for`: a write lists the
+    boards this host would accept that write for. The probe
+    (``mesh.peer_beads_probe``) calls this with ``ready`` and gets the READ
+    list, which is what it asks about.
     """
     doc = store.load()
-    permitted = (
-        store.allow_boards(relay, doc) if relay is not None
-        else store.allowed_boards(doc)
-    )
+    writing = operation is not None and is_write(operation)
+    if writing:
+        permitted = (
+            store.allow_writes(relay, doc) if relay is not None
+            else store.allowed_writes(doc)
+        )
+    else:
+        permitted = (
+            store.allow_boards(relay, doc) if relay is not None
+            else store.allowed_boards(doc)
+        )
     out = []
     for name in sorted(permitted):
         try:

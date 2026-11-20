@@ -50625,10 +50625,12 @@ function beadsServeCard() {
   return card;
 }
 
-/* Which relays may hand out which boards. One row per relay: its name and
-   url, then a checkbox per board. A relay with no config row (declared by
-   the environment) has nowhere to store the key, so its row says that
-   instead of offering a toggle that would refuse every save (D6=A). */
+/* Which relays may hand out which boards, and which may WRITE to them.
+   One row per relay: its name and url, then two tick columns — a checkbox
+   per board for reading and another for writing (claunch-0rz8h). A relay
+   with no config row (declared by the environment) has nowhere to store
+   either key, so its row says that instead of offering toggles that would
+   refuse every save (D6=A). */
 function beadsGateCard() {
   const card = el("section", "ws-add beads-gate-card");
   card.appendChild(el("h3", null, "Hand a board out"));
@@ -50651,6 +50653,17 @@ function beadsGateCard() {
     "tell which relay a call arrived on, so it goes out if any row still " +
     "ticks it. To stop a board leaving this machine entirely, untick it on " +
     "every relay."
+  ));
+  // The write column (claunch-0rz8h). Two things must be said, because the
+  // screen's shape alone cannot convey either: writes are a separate key, and
+  // write access never turns read access on behind the operator's back.
+  card.appendChild(el(
+    "p", "wf-note",
+    "The second column is WRITING. Reading and writing are separate keys: a " +
+    "board can be readable and still not writable, and that is the normal " +
+    "state after this screen first appears. A board can never be writable " +
+    "while it is unreadable, so the write tick stays disabled until the read " +
+    "tick is on — untick reading first, and the write tick clears with it."
   ));
   const relays = (beadsConn && beadsConn.relays) || [];
   if (!relays.length) {
@@ -50677,13 +50690,15 @@ function beadsGateCard() {
       card.appendChild(row);
       continue;
     }
+    const busy = beadsConnBusy === `gate:${relay.id}`;
     const boxes = el("div", "beads-gate-boards");
+    const writeBoxes = el("div", "beads-gate-writes");
     for (const b of boards) {
       const box = el("input");
       box.type = "checkbox";
       box.id = `beads-gate-${relay.id}-${b.board}`;
       box.checked = (relay.allow_boards || []).includes(b.board);
-      box.disabled = beadsConnBusy === `gate:${relay.id}`;
+      box.disabled = busy;
       const label = el("label", "wf-note");
       label.htmlFor = box.id;
       label.textContent = b.board;
@@ -50691,19 +50706,50 @@ function beadsGateCard() {
       wrap.appendChild(box);
       wrap.appendChild(label);
       boxes.appendChild(wrap);
+
+      const wbox = el("input");
+      wbox.type = "checkbox";
+      wbox.id = `beads-gate-write-${relay.id}-${b.board}`;
+      wbox.checked = (relay.allow_writes || []).includes(b.board);
+      // The subset rule, drawn: a board that cannot be read cannot be
+      // written, so the tick is unavailable rather than refused on save.
+      wbox.disabled = busy || !box.checked;
+      // A read tick turned OFF takes the write tick with it. Leaving a
+      // checked-but-disabled box would show a permission the daemon will
+      // refuse, which is the state this whole change exists to prevent.
+      box.addEventListener("change", () => {
+        if (!box.checked) wbox.checked = false;
+        wbox.disabled = busy || !box.checked;
+      });
+      const wlabel = el("label", "wf-note");
+      wlabel.htmlFor = wbox.id;
+      wlabel.textContent = `write ${b.board}`;
+      const wwrap = el("span", "beads-gate-board");
+      wwrap.appendChild(wbox);
+      wwrap.appendChild(wlabel);
+      writeBoxes.appendChild(wwrap);
     }
     row.appendChild(boxes);
-    const save = el("button", "wf-btn approve", "Save");
+    row.appendChild(writeBoxes);
+    const save = el("button", "wf-btn approve", "Save read");
     save.type = "button";
-    save.disabled = beadsConnBusy === `gate:${relay.id}`;
+    save.disabled = busy;
     save.addEventListener("click", () => beadsSaveGate(relay, boxes));
     row.appendChild(save);
+    // A SEPARATE button, because the two saves touch two keys: one form
+    // posting both would blank the column it did not render if the other
+    // ever failed halfway.
+    const wsave = el("button", "wf-btn approve", "Save write");
+    wsave.type = "button";
+    wsave.disabled = busy;
+    wsave.addEventListener("click", () => beadsSaveGateWrites(relay, writeBoxes));
+    row.appendChild(wsave);
     card.appendChild(row);
   }
   return card;
 }
 
-async function beadsSaveGate(relay, boxes) {
+function beadsGateTicked(boxes) {
   const picked = [];
   for (const box of boxes.querySelectorAll("input[type=checkbox]")) {
     if (box.checked) {
@@ -50713,12 +50759,44 @@ async function beadsSaveGate(relay, boxes) {
       if (label) picked.push(label.textContent);
     }
   }
+  return picked;
+}
+
+async function beadsSaveGate(relay, boxes) {
+  const picked = beadsGateTicked(boxes);
   beadsConnBusy = `gate:${relay.id}`;
   beadsConnError = "";
   renderWorkspaces();
   try {
     const resp = await api(
       `/api/relays/${encodeURIComponent(relay.id)}/allow-boards`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ boards: picked }),
+      });
+    const doc = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(doc.error || `HTTP ${resp.status}`);
+  } catch (err) {
+    beadsConnError = String(err);
+  } finally {
+    beadsConnBusy = "";
+    await refreshBeadsConnection();
+  }
+}
+
+/* Save the write column. The labels read `write <board>`, so the picker cuts
+   that prefix back off — the name that goes on the wire is the board, not the
+   column heading. */
+async function beadsSaveGateWrites(relay, boxes) {
+  const picked = beadsGateTicked(boxes)
+    .map((name) => name.replace(/^write /, ""));
+  beadsConnBusy = `gate:${relay.id}`;
+  beadsConnError = "";
+  renderWorkspaces();
+  try {
+    const resp = await api(
+      `/api/relays/${encodeURIComponent(relay.id)}/allow-writes`,
       {
         method: "PUT",
         headers: { "Content-Type": "application/json" },

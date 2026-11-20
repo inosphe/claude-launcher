@@ -797,6 +797,7 @@ def test_the_connection_view_joins_boards_serve_and_gates(tmp_path, ws, repo):
     board = _board(FakeBr(), repo)
     store.add_relay("relay1", url="wss://relay.example/", name="host")
     store.set_allow_boards("relay1", [beads_db.DEFAULT_BOARD])
+    store.set_allow_writes("relay1", [beads_db.DEFAULT_BOARD])
     beads_db.set_remote("stray", "wsl-host")
 
     async def run():
@@ -817,6 +818,11 @@ def test_the_connection_view_joins_boards_serve_and_gates(tmp_path, ws, repo):
             # The gates ride along: one row per configured relay.
             gates = {r["id"]: r for r in doc["relays"]}
             assert gates["relay1"]["allow_boards"] == [beads_db.DEFAULT_BOARD]
+            # The write column rides the SAME document (claunch-0rz8h): the
+            # card draws both tick columns from this one answer, so a key
+            # missing here would make every write box render unticked no
+            # matter what the operator saved.
+            assert gates["relay1"]["allow_writes"] == [beads_db.DEFAULT_BOARD]
             assert gates["relay1"]["editable"] is True
         finally:
             await client.close()

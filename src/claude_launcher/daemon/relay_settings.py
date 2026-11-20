@@ -81,6 +81,13 @@ class RelaySettings:
                 # Reported on every row, including one this daemon cannot
                 # connect: the gate is a setting, not a liveness fact.
                 "allow_boards": list(row.get("allow_boards") or []),
+                # The subset it may WRITE to (claunch-0rz8h). Already
+                # intersected with allow_boards by store.relays_config, so a
+                # client rendering both tick columns sees a state the daemon
+                # would actually accept. Existing keys above are untouched:
+                # two cards read this one response, and dropping a key here
+                # blanks the other card.
+                "allow_writes": list(row.get("allow_writes") or []),
             })
         # An environment-only connection has no editable config row.
         for up in live.values():
@@ -91,7 +98,9 @@ class RelaySettings:
                            # (D6): the row says so instead of showing a
                            # toggle that would refuse every save.
                            "allow_boards": [],
-                           "allow_boards_editable": False})
+                           "allow_boards_editable": False,
+                           "allow_writes": [],
+                           "allow_writes_editable": False})
         return {"relays": result, "relay": self.pool.state()}
 
     async def save_allow_boards(self, ident: str, boards):
@@ -116,6 +125,30 @@ class RelaySettings:
             except ValueError as exc:
                 raise ValueError(str(exc)) from None
         return {"id": ident, "allow_boards": names}
+
+    async def save_allow_writes(self, ident: str, boards):
+        """Set which boards relay row ``ident`` may WRITE to (claunch-0rz8h).
+
+        The write twin of :meth:`save_allow_boards`, and separate for the same
+        reason: this touches ONE key, so a screen showing two tick columns
+        cannot blank the field it does not render.
+
+        ``store.set_allow_writes`` refuses a board the row does not also hand
+        out for reading, and that refusal is carried through as a 400 by the
+        route -- a save that would create write-without-read has to be
+        VISIBLE, not silently corrected, or the operator reopens the screen
+        and finds their tick gone with no explanation.
+        """
+        if not isinstance(ident, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ident):
+            raise ValueError("Relay ID must contain 1–64 letters, digits, underscores or hyphens")
+        if boards is not None and not isinstance(boards, (list, tuple)):
+            raise ValueError("allow_writes must be a list of board names")
+        async with self.lock:
+            try:
+                names = store.set_allow_writes(ident, boards or [])
+            except ValueError as exc:
+                raise ValueError(str(exc)) from None
+        return {"id": ident, "allow_writes": names}
 
     async def save(self, body):
         ident = body.get("id")

@@ -313,3 +313,60 @@ def test_the_beads_tab_receives_the_environment_only_relay():
         finally:
             await service.close()
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# the allow_writes gate (claunch-0rz8h)
+# --------------------------------------------------------------------------- #
+def test_allow_writes_is_reported_alone_and_requires_the_read_tick():
+    """Two properties the read gate's test does not cover.
+
+    (1) The write list is reported on EVERY row, like ``allow_boards``, and
+        the keys the other card reads stay in the response -- two cards draw
+        from this one document, and dropping a key blanks the other.
+    (2) A save naming a board the row does not hand out for reading is
+        REFUSED with the names, not silently narrowed: a screen that
+        corrected the tick quietly would look like a failed save.
+    """
+    async def run():
+        service = RelaySettings(9876, lambda pool: None)
+        try:
+            await service.save(payload("work"))
+            row = service.state()["relays"][0]
+            assert row["allow_writes"] == []
+            # The keys the other card renders are all still here.
+            for key in ("allow_boards", "url", "name", "token_set",
+                        "connected", "verify_tls"):
+                assert key in row, f"{key} vanished from the row other cards read"
+
+            await service.save_allow_boards("work", ["alpha"])
+            with pytest.raises(ValueError) as caught:
+                await service.save_allow_writes("work", ["beta"])
+            assert "beta" in str(caught.value)
+            assert "allow_boards" in str(caught.value), (
+                "the refusal must say which tick is missing"
+            )
+
+            got = await service.save_allow_writes("work", ["alpha"])
+            assert got == {"id": "work", "allow_writes": ["alpha"]}
+            assert service.state()["relays"][0]["allow_writes"] == ["alpha"]
+            # The read column was not touched by the write save.
+            assert service.state()["relays"][0]["allow_boards"] == ["alpha"]
+        finally:
+            await service.close()
+    asyncio.run(run())
+
+
+def test_an_environment_only_row_offers_no_write_toggle():
+    """A relay with no config row cannot hold either key."""
+    async def run():
+        service = RelaySettings(9876, lambda pool: None)
+        try:
+            service.state()
+            for row in service.state()["relays"]:
+                if row.get("environment_only"):
+                    assert row.get("allow_writes_editable") is False
+                    assert row["allow_writes"] == []
+        finally:
+            await service.close()
+    asyncio.run(run())
