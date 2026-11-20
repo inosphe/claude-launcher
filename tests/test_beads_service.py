@@ -395,3 +395,127 @@ def test_supervise_uses_the_pid_probe_it_was_handed(shared):
         port_probe=lambda: True, pid_alive=lambda: True,
         starter=lambda d: None)
     assert not any("another program may own this port" in ln for ln in live)
+
+
+# --------------------------------------------------------------------------- #
+# a start that cannot succeed is not retried (claunch-pujx6, 후속 ④)
+# --------------------------------------------------------------------------- #
+#
+# Measured 2026-11-20: with every board embedded, ``bd dolt start`` answered
+# "not supported in embedded mode (no Dolt server)" and the supervisor printed
+# that line every poll for 5m49s -- no exit code, no warning. A deployment
+# step that was forgotten wore the shape of a harmless log line.
+
+def test_no_server_board_exits_on_the_first_pass(shared, tmp_path):
+    # The regression test. Before the split this looped forever, so a test
+    # that only asserted "returns non-zero" would hang instead of failing:
+    # the starter here raises, so an implementation that reaches it fails
+    # loudly on the first pass rather than sleeping through the poll.
+    calls = []
+
+    def starter(from_dir):
+        calls.append(from_dir)
+        raise AssertionError(
+            "bd must not be called when the boards already answer the "
+            "question -- and reaching it here means the loop was entered")
+
+    lines = []
+    rc = beads_service.supervise(
+        shared, once=False, poll=0.01, out=lines.append,
+        port_probe=lambda: False, pid_alive=lambda: False,
+        starter=starter,
+        beads_dirs=[_board(tmp_path, "embedded")])
+    assert rc == beads_service.BOOTSTRAP_REQUIRED_EXIT
+    assert rc != 0
+    assert calls == [], (
+        "the failure is already known from the boards; calling the starter "
+        "only adds 'bd said no' noise to the operator's log")
+
+
+def test_the_bootstrap_branch_says_the_command_to_run(shared, tmp_path):
+    # An operator reads one line at the end of a service log. "not answering"
+    # would leave them probing 3308; the next action has to be in the line.
+    lines = []
+    beads_service.supervise(
+        shared, once=False, poll=3600.0, out=lines.append,
+        port_probe=lambda: False, pid_alive=lambda: False,
+        starter=lambda d: None,
+        beads_dirs=[_board(tmp_path, "embedded")])
+    joined = "\n".join(lines)
+    assert "bd init --shared-server" in joined
+    assert "no board reads through the shared Dolt server" in joined
+
+
+def test_a_server_board_still_polls_through_a_failed_start(shared, tmp_path):
+    # The other half of the split, and the reason it is a branch and not a
+    # removal: when a board IS in server mode the failure can be transient
+    # (the server died, the board is fine), so the loop must keep retrying.
+    # ``once=True`` proves the starter ran and the pass completed normally;
+    # the rc must be 0, not the bootstrap code.
+    started = []
+
+    def starter(from_dir):
+        started.append(from_dir)
+        return subprocess.CompletedProcess(["bd", "dolt", "start"], 1, "",
+                                           "connection refused")
+
+    lines = []
+    rc = beads_service.supervise(
+        shared, once=True, out=lines.append,
+        port_probe=lambda: False, pid_alive=lambda: False,
+        starter=starter,
+        beads_dirs=[_board(tmp_path, "server")])
+    assert rc == 0
+    assert started == [shared], "a server-mode board must still reach 'bd'"
+    assert any("start failed (1)" in ln for ln in lines)
+
+
+def test_an_unknown_board_list_keeps_the_old_behaviour(shared):
+    # ``None`` is "the registry could not be read", and turning that into a
+    # refusal would stop a machine whose boards nobody managed to list. The
+    # default is ``None`` for the same reason: every caller that predates
+    # this argument keeps the polling behaviour it had.
+    started = []
+
+    def starter(from_dir):
+        started.append(from_dir)
+        return subprocess.CompletedProcess(["bd", "dolt", "start"], 1, "", "x")
+
+    lines = []
+    rc = beads_service.supervise(
+        shared, once=True, out=lines.append,
+        port_probe=lambda: False, pid_alive=lambda: False, starter=starter)
+    assert rc == 0
+    assert started == [shared]
+
+
+def test_an_empty_board_list_is_not_the_same_as_unknown(shared):
+    # ``[]`` is "I looked, nothing is registered" -- no board can be in
+    # server mode, so the refusal is right. This pins that the two are told
+    # apart rather than collapsing onto one default.
+    rc = beads_service.supervise(
+        shared, once=False, poll=3600.0, out=lambda ln: None,
+        port_probe=lambda: False, pid_alive=lambda: False,
+        starter=lambda d: None, beads_dirs=[])
+    assert rc == beads_service.BOOTSTRAP_REQUIRED_EXIT
+
+
+def test_an_unreadable_registry_is_reported_as_unknown(monkeypatch):
+    # ``board_beads_dirs`` must answer None (unknown), never [] (none), when
+    # the registry raises: a failed read that became [] would make the
+    # supervisor refuse on a machine that may well have a server board.
+    from claude_launcher import workspaces
+
+    def boom(*a, **kw):
+        raise RuntimeError("registry unreadable")
+
+    monkeypatch.setattr(workspaces, "list_all", boom)
+    assert beads_service.board_beads_dirs() is None
+
+
+def test_the_registry_answer_names_each_board_beads_dir(monkeypatch, tmp_path):
+    from claude_launcher import workspaces
+
+    ws = workspaces.Workspace(name="w", path=str(tmp_path / "repo"))
+    monkeypatch.setattr(workspaces, "list_all", lambda *a, **kw: [ws])
+    assert beads_service.board_beads_dirs() == [tmp_path / "repo" / ".beads"]
